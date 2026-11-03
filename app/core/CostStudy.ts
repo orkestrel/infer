@@ -2,7 +2,6 @@ import type { Regression, RegressionSample, RegressionStep } from '@src/core'
 import type {
 	CostEvent,
 	CostExecutorInterface,
-	CostFormula,
 	CostMetric,
 	CostModel,
 	CostPair,
@@ -17,12 +16,13 @@ import type {
 	CostVenue,
 	CostWork,
 } from './types.js'
-import { RegressionTrainer, cloneRegression } from '@src/core'
+import { RegressionTrainer, Regressor, cloneRegression, yieldRegressionTurn } from '@src/core'
 import {
 	COST_EPOCHS,
 	COST_FEATURES,
 	COST_PROTOCOL,
 	COST_REPETITIONS,
+	COST_STRIDE,
 	COST_TRAINING,
 } from './constants.js'
 import { CostEngine } from './CostEngine.js'
@@ -33,10 +33,10 @@ import {
 	buildCostSelection,
 	buildCostWork,
 	computeCostFeatures,
-	fitCostLine,
+	computeCostTarget,
+	findCostDisputes,
 	fitCostRule,
 	matchesCostResults,
-	predictCostFormula,
 	selectCostRule,
 	summarizeCostSelections,
 } from './helpers.js'
@@ -88,32 +88,28 @@ export class CostStudy {
 				.flatMap((row): readonly RegressionSample[] => [
 					{
 						input: computeCostFeatures(row.count, row.factors, 'inline'),
-						output: Math.log1p(row.inline),
+						output: computeCostTarget(row.inline),
 					},
 					{
 						input: computeCostFeatures(row.count, row.factors, 'worker'),
-						output: Math.log1p(row.worker),
+						output: computeCostTarget(row.worker),
 					},
 				])
 			const linear = yield* this.#train('linear', 0, samples, signal)
 			const dense = yield* this.#train('dense', 8, samples, signal)
-			const baselines = Object.freeze({
-				threshold: fitCostRule(rows),
-				formula: Object.freeze({
-					inline: fitCostLine(rows, 'inline'),
-					worker: fitCostLine(rows, 'worker'),
-				}),
-			})
+			const threshold = fitCostRule(rows)
 			const held = rows.filter((row) => row.split === 'test')
+			const linearMetric = this.#gradeModel('linear', linear.artifact, held)
+			const denseMetric = this.#gradeModel('dense', dense.artifact, held)
 			const metrics = Object.freeze([
 				this.#gradeFixed('inline', held),
 				this.#gradeFixed('worker', held),
-				...this.#gradeControls(held, baselines.threshold, baselines.formula),
-				this.#gradeModel('linear', linear.artifact, held),
-				this.#gradeModel('dense', dense.artifact, held),
+				this.#gradeThreshold(held, threshold),
+				linearMetric,
+				denseMetric,
 			])
 			const result: CostResult = Object.freeze({
-				version: 2,
+				version: 3,
 				protocol: COST_PROTOCOL,
 				method: 'paired-replay',
 				profile: this.#profile,
@@ -127,7 +123,8 @@ export class CostStudy {
 					linear: cloneRegression(linear.artifact),
 					dense: cloneRegression(dense.artifact),
 				}),
-				baselines,
+				threshold,
+				disputed: findCostDisputes(linearMetric, denseMetric),
 				parity: true,
 			})
 			signal.throwIfAborted()
@@ -167,10 +164,10 @@ export class CostStudy {
 			...COST_TRAINING,
 			hidden,
 			epochs: COST_EPOCHS,
-			yield: () => this.#yield(signal),
 		})
 		const steps: RegressionStep[] = []
 		for await (const step of trainer.fit(samples, signal)) {
+			if (step.epoch % COST_STRIDE !== 0) continue
 			steps.push(step)
 			yield Object.freeze({
 				phase: 'train',
@@ -198,28 +195,20 @@ export class CostStudy {
 		)
 	}
 
-	#gradeControls(
-		rows: readonly CostRow[],
-		rule: CostRule,
-		formula: CostFormula,
-	): readonly CostMetric[] {
-		return ['threshold', 'formula'].map((policy) => {
-			const selections = rows.map((row) => {
-				const started = performance.now()
-				const choice =
-					policy === 'threshold'
-						? selectCostRule(rule, row.count, row.factors)
-						: predictCostFormula(formula, row.count, row.factors).choice
-				return buildCostSelection(row, choice, performance.now() - started)
-			})
-			return summarizeCostSelections(policy === 'threshold' ? 'threshold' : 'formula', selections)
+	#gradeThreshold(rows: readonly CostRow[], rule: CostRule): CostMetric {
+		const selections = rows.map((row) => {
+			const started = performance.now()
+			const choice = selectCostRule(rule, row.count, row.factors)
+			return buildCostSelection(row, choice, performance.now() - started)
 		})
+		return summarizeCostSelections('threshold', selections)
 	}
 
 	#gradeModel(policy: CostPolicy, artifact: Regression, rows: readonly CostRow[]): CostMetric {
+		const predictor = new Regressor(artifact)
 		const selections = rows.map((row): CostSelection => {
 			const started = performance.now()
-			const prediction = predictCosts(artifact, row.count, row.factors)
+			const prediction = predictCosts(predictor, row.count, row.factors)
 			const overhead = performance.now() - started
 			return buildCostSelection(row, prediction.choice, overhead)
 		})
@@ -228,7 +217,7 @@ export class CostStudy {
 
 	async #yield(signal: AbortSignal): Promise<void> {
 		signal.throwIfAborted()
-		await new Promise((resolve) => setTimeout(resolve, 0))
+		await yieldRegressionTurn()
 		signal.throwIfAborted()
 	}
 }

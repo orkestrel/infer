@@ -1,7 +1,10 @@
 import type { CostEvent, CostRow } from '@app/core'
 import { describe, expect, it } from 'vitest'
 import {
+	COST_EPOCHS,
 	COST_FEATURES,
+	COST_FLOOR,
+	COST_STRIDE,
 	CostStudy,
 	buildCostCases,
 	buildCostWork,
@@ -39,8 +42,8 @@ describe('CostStudy', () => {
 		const complete = events.find((event) => event.phase === 'complete')
 		if (complete === undefined) throw new Error('The study must produce a completed report.')
 		const result = complete.result
-		expect(result.version).toBe(2)
-		expect(result.protocol.id).toBe('reason-cost-v2')
+		expect(result.version).toBe(3)
+		expect(result.protocol.id).toBe('reason-cost-v3')
 		expect(result.method).toBe('paired-replay')
 		expect(result.rows).toHaveLength(buildCostCases().length)
 		expect(result.rows).toEqual(observations)
@@ -66,7 +69,6 @@ describe('CostStudy', () => {
 			'inline',
 			'worker',
 			'threshold',
-			'formula',
 			'linear',
 			'dense',
 		])
@@ -80,17 +82,41 @@ describe('CostStudy', () => {
 			expect(Object.isFrozen(metric.selections)).toBe(true)
 			expect(metric.selections.every(Object.isFrozen)).toBe(true)
 		}
-		expect(Object.isFrozen(result.baselines.threshold)).toBe(true)
-		expect(Object.isFrozen(result.baselines.formula.inline)).toBe(true)
+		expect(Object.isFrozen(result.threshold)).toBe(true)
+		expect(Object.isFrozen(result.disputed)).toBe(true)
+		const linearChoices = result.metrics.find((metric) => metric.policy === 'linear')?.selections
+		const denseChoices = result.metrics.find((metric) => metric.policy === 'dense')?.selections
+		expect(result.disputed).toEqual(
+			linearChoices
+				?.filter((selection, index) => selection.choice !== denseChoices?.[index]?.choice)
+				.map((selection) => selection.id),
+		)
 		expect(isRegression(result.artifacts.dense)).toBe(true)
 		expect(result.losses.every((loss) => Number.isFinite(loss.loss))).toBe(true)
+		const reported = Array.from(
+			{ length: COST_EPOCHS / COST_STRIDE + 1 },
+			(_, index) => index * COST_STRIDE,
+		)
+		expect(reported.at(-1)).toBe(COST_EPOCHS)
+		for (const model of ['linear', 'dense']) {
+			expect(
+				result.losses.filter((loss) => loss.model === model).map((loss) => loss.epoch),
+			).toEqual(reported)
+		}
+		expect(events.filter((event) => event.phase === 'train')).toHaveLength(result.losses.length)
 		const [training, contaminated] = [
 			result.rows.filter((row) => row.split === 'train'),
 			result.rows,
 		].map((rows) => {
 			const samples = rows.flatMap((row) => [
-				[...computeCostFeatures(row.count, row.factors, 'inline'), Math.log1p(row.inline)],
-				[...computeCostFeatures(row.count, row.factors, 'worker'), Math.log1p(row.worker)],
+				[
+					...computeCostFeatures(row.count, row.factors, 'inline'),
+					Math.log(Math.max(row.inline, COST_FLOOR)),
+				],
+				[
+					...computeCostFeatures(row.count, row.factors, 'worker'),
+					Math.log(Math.max(row.worker, COST_FLOOR)),
+				],
 			])
 			return Array.from({ length: COST_FEATURES.length + 1 }, (_, column) => {
 				const values = samples.map((sample) => {

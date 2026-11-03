@@ -102,7 +102,9 @@ describe('browser execution study journey', () => {
 			expect(readPage()).toContain('Linear model')
 			expect(readPage()).toContain('Small dense')
 			expect(readPage()).toContain('Fitted threshold')
-			expect(readPage()).toContain('Cost formula')
+			expect(readPage()).not.toContain('Cost formula')
+			expect(readPage()).toContain('than the fitted threshold')
+			expect(readPage()).toContain('fastest route')
 			expect(readPage()).toContain('route regret')
 			expect(readPage()).toContain('No confidence or calibrated acceptance rate is claimed.')
 			expect(readPage()).not.toContain('No observations collected.')
@@ -144,6 +146,7 @@ describe('browser execution study journey', () => {
 			expect(resolveAccessible('spinbutton', 'Subjects').getAttribute('aria-invalid')).toBeNull()
 			expect(readPage()).not.toContain('Enter one measured subject count:')
 			expect(readPage()).toContain('held-out row was recorded before this prediction.')
+			expect(readPage()).toContain('linear and small dense models')
 			await portfolio.place('study-inspection')
 			placed.push('study-inspection')
 

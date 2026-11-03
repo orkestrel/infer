@@ -7,6 +7,7 @@ import {
 	REGRESSION_LINEAR_ARTIFACT,
 	REGRESSION_NONLINEAR_SAMPLES,
 	RegressionDerivedError,
+	createCostArtifact,
 	createRegressionCycle,
 	createRegressionOptions,
 	createRegressionRevoked,
@@ -36,6 +37,12 @@ describe('regression fixtures', () => {
 		expect(() => shiftRegressionParameter(REGRESSION_GRADIENT_ARTIFACT, 9, 1)).toThrow(
 			'Expected an existing coefficient index.',
 		)
+	})
+
+	it('provides a valid constant cost artifact at the supplied target', () => {
+		const artifact = createCostArtifact(2)
+		expect(isRegression(artifact)).toBe(true)
+		expect(artifact.target.mean).toBe(2)
 	})
 
 	it('provides off-contract controls and a real subclass', () => {

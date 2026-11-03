@@ -51,7 +51,7 @@ export class CostCommand {
 						await writeFile(output, `${JSON.stringify(event.result, undefined, 2)}\n`)
 					}
 					process.stdout.write(
-						`${JSON.stringify({ phase: event.phase, method: event.result.method, profile: event.result.profile, duration: event.result.duration, parity: event.result.parity, metrics: event.result.metrics, output: options.output }, undefined, 2)}\n`,
+						`${JSON.stringify({ phase: event.phase, method: event.result.method, profile: event.result.profile, duration: event.result.duration, parity: event.result.parity, metrics: event.result.metrics, disputed: event.result.disputed, output: options.output }, undefined, 2)}\n`,
 					)
 				}
 			}

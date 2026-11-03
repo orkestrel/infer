@@ -208,12 +208,14 @@
 						aria-label="Regret including decision overhead by policy"
 					></div>
 					<p id="comparison-verdict" class="comparison-verdict"></p>
+					<p id="comparison-agreement" class="comparison-verdict"></p>
 				</div>
 				<p id="comparison-caption" class="chart-caption">
 					Bars show total regret: selected held-out median minus the faster observed route, plus
-					decision overhead. Thresholds and cost formulas fit training rows only. Fixed policies
-					have zero modeled selection overhead. This is paired replay from one session, not a live
-					routing benchmark. No confidence or calibrated acceptance rate is claimed.
+					decision overhead. The threshold and both models fit training rows only. Fixed policies
+					have zero modeled selection overhead and show what each route alone would have cost. This
+					is paired replay from one session, not a live routing benchmark. No confidence or
+					calibrated acceptance rate is claimed.
 				</p>
 			</section>
 			<div class="detail-grid">
@@ -275,6 +277,7 @@
 						</div>
 					</dl>
 					<p id="predict-choice" class="prediction-choice">No fitted model</p>
+					<p id="predict-agreement" class="chart-caption"></p>
 					<p id="predict-evidence" class="chart-caption">
 						Predictions will be shown separately from recorded timings.
 					</p>

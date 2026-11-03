@@ -3,9 +3,8 @@ import { describe, expect, it } from 'vitest'
 import {
 	buildCostCases,
 	buildCostSelection,
-	fitCostLine,
+	findCostDisputes,
 	fitCostRule,
-	predictCostFormula,
 	readCostTraining,
 	selectCostRule,
 	selectCostVenue,
@@ -13,9 +12,11 @@ import {
 	buildCostWork,
 	computeCostFeatures,
 	computeCostMedian,
+	computeCostTarget,
 	matchesCostResults,
 	partitionCostWork,
 	summarizeCostSelections,
+	tallyCostAgreement,
 } from '@app/core'
 import { COST_DECISION_CASES } from '../../setup.js'
 
@@ -62,6 +63,20 @@ describe('cost workload helpers', () => {
 		expect(() => computeCostFeatures(0, 4, 'worker')).toThrow(
 			'Prediction needs positive subject and factor counts.',
 		)
+	})
+
+	it('takes the natural log of a cost, so a change of unit only shifts the target', () => {
+		expect(computeCostTarget(3)).toBe(Math.log(3))
+		expect(computeCostTarget(3000) - computeCostTarget(3)).toBeCloseTo(Math.log(1000), 12)
+	})
+
+	it('keeps a zero clock reading finite and beside its neighbors', () => {
+		expect(computeCostTarget(0)).toBe(Math.log(0.05))
+		expect(computeCostTarget(0.04)).toBe(computeCostTarget(0))
+		expect(computeCostTarget(0.1)).toBe(Math.log(0.1))
+		for (const value of [-1, Number.NaN, Infinity]) {
+			expect(() => computeCostTarget(value)).toThrow('finite nonnegative duration')
+		}
 	})
 
 	it('retains paired timings and computes a median without replacing raw evidence', () => {
@@ -215,18 +230,13 @@ it('test outcomes are never read by baseline fitting', () => {
 				),
 	)
 	expect(fitCostRule(poisoned)).toEqual(fitCostRule(rows))
-	expect(fitCostLine(poisoned, 'inline')).toEqual(fitCostLine(rows, 'inline'))
-	expect(fitCostLine(poisoned, 'worker')).toEqual(fitCostLine(rows, 'worker'))
 })
 
 it('missing training data is rejected rather than fitted from test rows', () => {
 	expect(() => fitCostRule([])).toThrow(/training workloads/)
-	expect(() =>
-		fitCostLine(
-			DECISION_ROWS.filter((row) => row.split === 'test'),
-			'inline',
-		),
-	).toThrow(/training workloads/)
+	expect(() => fitCostRule(DECISION_ROWS.filter((row) => row.split === 'test'))).toThrow(
+		/training workloads/,
+	)
 })
 
 it('sparse observation collections cannot silently drop missing cases', () => {
@@ -243,67 +253,70 @@ it('nonfinite or negative training costs are refused', () => {
 
 it('bounded dimensions are enforced before a baseline is fitted', () => {
 	for (const count of [0, 513, 1.5, Infinity]) {
-		expect(() =>
-			fitCostLine(
-				DECISION_ROWS.map((row) => ({ ...row, count })),
-				'inline',
-			),
-		).toThrow(/bounded training/)
+		expect(() => fitCostRule(DECISION_ROWS.map((row) => ({ ...row, count })))).toThrow(
+			/bounded training/,
+		)
 	}
 })
 
-it('the affine baseline recovers an independent linear cost surface', () => {
-	const rows = DECISION_ROWS
-	const formula = { inline: fitCostLine(rows, 'inline'), worker: fitCostLine(rows, 'worker') }
-	expect(Math.abs(formula.inline.offset) < 1e-10).toBeTruthy()
-	expect(Math.abs(formula.inline.rate - 1) < 1e-10).toBeTruthy()
-	expect(Math.abs(formula.worker.offset - 200) < 1e-10).toBeTruthy()
-	expect(Math.abs(formula.worker.rate - 0.25) < 1e-10).toBeTruthy()
-	expect(predictCostFormula(formula, 64, 4).choice).toBe('inline')
-	expect(predictCostFormula(formula, 256, 4).choice).toBe('worker')
-	expect(Object.isFrozen(formula.inline)).toBeTruthy()
+it('the rule survives JSON restoration', () => {
+	const rule = fitCostRule(DECISION_ROWS)
+	expect(JSON.parse(JSON.stringify(rule))).toEqual(rule)
 })
 
-it('constant work counts produce a mean-cost intercept and zero slope', () => {
-	const rows = DECISION_ROWS.map((row) => ({ ...row, count: 8, split: 'train' as const }))
-	const line = fitCostLine(rows, 'inline')
-	expect(line.rate).toBe(0)
-	expect(line.offset).toBe(rows.reduce((sum, row) => sum + row.inline / rows.length, 0))
-})
-
-it('the formula and rule survive JSON restoration', () => {
-	const rows = DECISION_ROWS
-	const formula = { inline: fitCostLine(rows, 'inline'), worker: fitCostLine(rows, 'worker') }
-	expect(JSON.parse(JSON.stringify(formula))).toEqual(formula)
-	expect(JSON.parse(JSON.stringify(fitCostRule(rows)))).toEqual(fitCostRule(rows))
-})
-
-it('formula predictions are nonnegative point estimates, never probability scores', () => {
-	const prediction = predictCostFormula(
-		{ inline: { offset: -10, rate: 0 }, worker: { offset: -1, rate: 0 } },
-		8,
-		4,
-	)
-	expect(prediction).toEqual({ inline: 0, worker: 0, choice: 'inline' })
-	expect('confidence' in prediction).toBe(false)
-})
-
-it('invalid dimensions and overflow fail before a route estimate is returned', () => {
+it('invalid dimensions fail before a route is selected', () => {
 	const rule = fitCostRule(DECISION_ROWS)
 	expect(() => selectCostRule(rule, 1.5, 4)).toThrow(/bounded integer/)
-	expect(() =>
-		predictCostFormula({ inline: { offset: 0, rate: 1 }, worker: { offset: 1, rate: 1 } }, 8, 49),
-	).toThrow(/bounded integer/)
-	expect(() =>
-		predictCostFormula(
-			{
-				inline: { offset: Number.MAX_VALUE, rate: Number.MAX_VALUE },
-				worker: { offset: 1, rate: 0 },
-			},
-			8,
-			4,
-		),
-	).toThrow(/numerical range/)
+	expect(() => selectCostRule(rule, 8, 49)).toThrow(/bounded integer/)
+})
+
+it('finds the workloads two policies routed differently', () => {
+	const held = DECISION_ROWS.filter((row) => row.split === 'test')
+	const inline = summarizeCostSelections(
+		'linear',
+		held.map((row) => buildCostSelection(row, 'inline', 0)),
+	)
+	const split = summarizeCostSelections('dense', [
+		...held.slice(0, -1).map((row) => buildCostSelection(row, 'inline', 0)),
+		...held.slice(-1).map((row) => buildCostSelection(row, 'worker', 0)),
+	])
+	expect(findCostDisputes(inline, inline)).toEqual([])
+	expect(findCostDisputes(inline, split)).toEqual(['case-256'])
+	expect(Object.isFrozen(findCostDisputes(inline, split))).toBe(true)
+})
+
+it('refuses a dispute over different workloads, which would compare nothing', () => {
+	const [first, second] = DECISION_ROWS.filter((row) => row.split === 'test')
+	if (first === undefined || second === undefined) throw new Error('Expected two held-out rows.')
+	const left = summarizeCostSelections('linear', [buildCostSelection(first, 'inline', 0)])
+	const right = summarizeCostSelections('dense', [buildCostSelection(second, 'inline', 0)])
+	const both = summarizeCostSelections('dense', [
+		buildCostSelection(first, 'inline', 0),
+		buildCostSelection(second, 'inline', 0),
+	])
+	expect(() => findCostDisputes(left, right)).toThrow(/same workloads/)
+	expect(() => findCostDisputes(left, both)).toThrow(/same workloads/)
+})
+
+it('counts a policy record separately where the models agreed and disagreed', () => {
+	const held = DECISION_ROWS.filter((row) => row.split === 'test')
+	const metric = summarizeCostSelections(
+		'dense',
+		held.map((row) => buildCostSelection(row, 'inline', 0)),
+	)
+	expect(metric.selections.map((selection) => selection.correct)).toEqual([true, false])
+	expect(tallyCostAgreement(metric, [])).toEqual({
+		agreed: { correct: 1, count: 2 },
+		disputed: { correct: 0, count: 0 },
+	})
+	expect(tallyCostAgreement(metric, ['case-256'])).toEqual({
+		agreed: { correct: 1, count: 1 },
+		disputed: { correct: 0, count: 1 },
+	})
+	expect(tallyCostAgreement(metric, ['case-64'])).toEqual({
+		agreed: { correct: 0, count: 1 },
+		disputed: { correct: 1, count: 1 },
+	})
 })
 
 it('decision overhead is charged exactly once and route errors remain separate', () => {
@@ -318,7 +331,7 @@ it('decision overhead is charged exactly once and route errors remain separate',
 		overhead: 0.25,
 		correct: false,
 	})
-	const metric = summarizeCostSelections('formula', [
+	const metric = summarizeCostSelections('threshold', [
 		buildCostSelection(row, 'worker', 0.25),
 		buildCostSelection(row, 'inline', 0.25),
 	])

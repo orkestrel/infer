@@ -77,6 +77,17 @@ export const REGRESSION_NONLINEAR_SAMPLES: readonly RegressionSample[] = Object.
 	),
 )
 
+/** Creates a five-feature artifact that predicts one constant target for every workload. */
+export function createCostArtifact(target: number): Regression {
+	return {
+		version: 1,
+		features: Array.from({ length: 5 }, () => ({ mean: 0, deviation: 1 })),
+		target: { mean: target, deviation: 1 },
+		hidden: [],
+		output: { weights: [0, 0, 0, 0, 0], bias: 0 },
+	}
+}
+
 /** Creates a one-epoch linear fit whose first full-batch update is exact. */
 export function createRegressionOptions(
 	overrides: Partial<RegressionOptions> = {},

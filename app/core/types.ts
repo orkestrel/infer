@@ -97,18 +97,6 @@ export type CostRule =
 			readonly upper: CostVenue
 	  }
 
-/** Carries a fitted elapsed-cost line in untransformed milliseconds. */
-export interface CostLine {
-	readonly offset: number
-	readonly rate: number
-}
-
-/** Carries independent training-fitted affine cost formulas for the legal routes. */
-export interface CostFormula {
-	readonly inline: CostLine
-	readonly worker: CostLine
-}
-
 /** Carries one policy's choice over an already measured held-out workload. */
 export interface CostSelection {
 	readonly id: string
@@ -135,9 +123,21 @@ export interface CostMetric {
 	readonly selections: readonly CostSelection[]
 }
 
+/** Counts the fastest routes a policy chose among a group of workloads. */
+export interface CostTally {
+	readonly correct: number
+	readonly count: number
+}
+
+/** Separates a policy's record where the fitted models agreed from where they disagreed. */
+export interface CostAgreement {
+	readonly agreed: CostTally
+	readonly disputed: CostTally
+}
+
 /** Carries the frozen output of a completed study. */
 export interface CostResult {
-	readonly version: 2
+	readonly version: 3
 	readonly protocol: typeof COST_PROTOCOL
 	readonly method: 'paired-replay'
 	readonly profile: string
@@ -151,10 +151,8 @@ export interface CostResult {
 		readonly linear: Regression
 		readonly dense: Regression
 	}
-	readonly baselines: {
-		readonly threshold: CostRule
-		readonly formula: CostFormula
-	}
+	readonly threshold: CostRule
+	readonly disputed: readonly string[]
 	readonly parity: true
 }
 

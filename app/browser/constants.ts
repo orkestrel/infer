@@ -23,7 +23,7 @@ export const COST_PLOT = Object.freeze({
  */
 export const COST_SVG_NAMESPACE = 'http://www.w3.org/2000/svg'
 
-/** Names the fixed, fitted-rule, formula, and model controls in the measured comparison.
+/** Names the fixed, fitted-rule, and model controls in the measured comparison.
  * @example
  * COST_POLICY_LABELS.dense // 'Small dense'
  */
@@ -31,7 +31,6 @@ export const COST_POLICY_LABELS = Object.freeze({
 	inline: 'Always inline',
 	worker: 'Always workers',
 	threshold: 'Fitted threshold',
-	formula: 'Cost formula',
 	linear: 'Linear model',
 	dense: 'Small dense',
 })

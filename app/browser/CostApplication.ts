@@ -1,10 +1,23 @@
 import type { CostResult, CostRow } from '@app/core'
 import type { CostSnapshot } from './types.js'
-import { COST_COUNTS, COST_FACTORS, COST_REPETITIONS, predictCosts } from '@app/core'
+import {
+	COST_COUNTS,
+	COST_FACTORS,
+	COST_REPETITIONS,
+	predictCosts,
+	tallyCostAgreement,
+} from '@app/core'
+import { Regressor } from '@src/core'
 import { CostChart } from './CostChart.js'
 import { CostSession } from './CostSession.js'
 import { COST_PAGE_SIZE, COST_POLICY_LABELS } from './constants.js'
-import { formatCostDuration, readCostElement } from './helpers.js'
+import {
+	formatCostAgreement,
+	formatCostDuration,
+	formatCostRecord,
+	formatCostVerdict,
+	readCostElement,
+} from './helpers.js'
 import { parseCostInspection } from './parsers.js'
 
 /** Connects the shipped browser controls to a real local execution study.
@@ -152,11 +165,17 @@ export class CostApplication {
 		count.removeAttribute('aria-invalid')
 		this.#text('predict-error', '')
 		const model = readCostElement<HTMLSelectElement>(this.#root, 'select#model').value
-		const prediction = predictCosts(
-			model === 'linear' ? result.artifacts.linear : result.artifacts.dense,
+		const linear = predictCosts(
+			new Regressor(result.artifacts.linear),
 			request.count,
 			request.factors,
 		)
+		const dense = predictCosts(
+			new Regressor(result.artifacts.dense),
+			request.count,
+			request.factors,
+		)
+		const prediction = model === 'linear' ? linear : dense
 		const maximum = Math.max(prediction.inline, prediction.worker, Number.EPSILON)
 		this.#text('predict-inline', formatCostDuration(prediction.inline))
 		this.#text('predict-worker', formatCostDuration(prediction.worker))
@@ -168,6 +187,7 @@ export class CostApplication {
 			'predict-choice',
 			`${model === 'linear' ? 'Linear' : 'Small dense'} model selects ${prediction.choice === 'inline' ? 'the calling thread' : 'the worker pool'}.`,
 		)
+		this.#text('predict-agreement', formatCostAgreement(linear.choice, dense.choice))
 		const observed = result.rows.find(
 			(row) => row.count === request.count && row.factors === request.factors,
 		)
@@ -184,7 +204,7 @@ export class CostApplication {
 		const snapshot = this.#session?.snapshot
 		if (snapshot === undefined || snapshot.rows.length === 0) return
 		const payload = snapshot.result ?? {
-			version: 2,
+			version: 3,
 			method: 'incomplete',
 			phase: snapshot.phase,
 			profile: this.#profile,
@@ -444,19 +464,14 @@ export class CostApplication {
 			}),
 		)
 		const dense = result.metrics.find((metric) => metric.policy === 'dense')
-		const baseline = Math.min(
-			...result.metrics
-				.filter((metric) => metric.policy !== 'linear' && metric.policy !== 'dense')
-				.map((metric) => metric.duration),
-		)
-		this.#text(
-			'comparison-verdict',
-			dense === undefined
-				? 'The completed result contains no dense model metric.'
-				: dense.duration < baseline
-					? `The small dense model selected ${formatCostDuration(baseline - dense.duration)} less total replay time than the best displayed baseline in this run. Confirm on independent sessions before deployment.`
-					: `The best displayed baseline used ${formatCostDuration(dense.duration - baseline)} less total replay time than the small dense model in this run. Keep the baseline.`,
-		)
+		const threshold = result.metrics.find((metric) => metric.policy === 'threshold')
+		if (dense === undefined || threshold === undefined) {
+			this.#text('comparison-verdict', 'The completed result lacks a dense or threshold metric.')
+			this.#text('comparison-agreement', '')
+			return
+		}
+		this.#text('comparison-verdict', formatCostVerdict(dense.duration, threshold.duration))
+		this.#text('comparison-agreement', formatCostRecord(tallyCostAgreement(dense, result.disputed)))
 	}
 
 	#select(change: number): void {
@@ -480,6 +495,7 @@ export class CostApplication {
 				? 'No fitted model'
 				: 'Choose Predict cost to update the estimate.',
 		)
+		this.#text('predict-agreement', '')
 		this.#text('predict-evidence', 'Predictions will be shown separately from recorded timings.')
 	}
 

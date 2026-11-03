@@ -4,22 +4,25 @@ export const COST_VENUES = Object.freeze(['inline', 'worker'] as const)
 /** Lists the fitted architectures compared by this pilot. */
 export const COST_MODELS = Object.freeze(['linear', 'dense'] as const)
 
-/** Lists the fixed and fitted policies compared by this pilot. */
+/**
+ * Lists the policies compared by this pilot: the fixed routes regret is read against, the fitted
+ * threshold the dense model is measured against, and the linear model that can dispute its choice.
+ */
 export const COST_POLICIES = Object.freeze([
 	'inline',
 	'worker',
 	'threshold',
-	'formula',
 	'linear',
 	'dense',
 ] as const)
 
 /** Identifies the decision protocol independently of the scalar artifact version. */
 export const COST_PROTOCOL = Object.freeze({
-	id: 'reason-cost-v2',
-	objective: 'selected milliseconds plus decision overhead',
-	target: 'log1p(milliseconds)',
-	selection: 'models/formula: minimum cost with inline ties; threshold: training-cost minimizer',
+	id: 'reason-cost-v3',
+	objective: 'selected milliseconds plus warm decision overhead',
+	target: 'log(milliseconds), floored at COST_FLOOR',
+	selection:
+		'models: minimum cost with inline ties; threshold: training-cost minimizer; disputed: models differ',
 	split: 'subject-count groups; train 8,32,128; test 64,256',
 	calibration: 'not fitted; point estimates are not probabilities',
 })
@@ -46,10 +49,19 @@ export const COST_REPETITIONS = 3
 export const COST_WORKERS = 2
 
 /** Bounds fitting epochs for each architecture. */
-export const COST_EPOCHS = 160
+export const COST_EPOCHS = 2000
+
+/** Reports every this many fitting epochs, and divides `COST_EPOCHS` so the last epoch is reported. */
+export const COST_STRIDE = 25
 
 /** Pins the fitting controls this protocol measures, independently of the learner's defaults. */
-export const COST_TRAINING = Object.freeze({ rate: 0.03, seed: 20261102, decay: 0.0001 })
+export const COST_TRAINING = Object.freeze({ rate: 0.1, seed: 20261102, decay: 0.0001 })
+
+/**
+ * Floors a duration in milliseconds before its logarithm, at half a coarsened browser clock's 0.1 ms
+ * tick, because a zero reading only means less than one tick and its logarithm is not finite.
+ */
+export const COST_FLOOR = 0.05
 
 /** Names the shared feature layout carried by both model artifacts. */
 export const COST_FEATURES = Object.freeze([

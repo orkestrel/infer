@@ -1,9 +1,7 @@
 import type {
+	CostAgreement,
 	CostCase,
-	CostFormula,
-	CostLine,
 	CostPair,
-	CostPrediction,
 	CostRow,
 	CostRule,
 	CostSelection,
@@ -13,7 +11,14 @@ import type {
 	CostWork,
 } from './types.js'
 import type { QuantitativeDefinition } from '@orkestrel/reason'
-import { COST_COUNTS, COST_FACTORS, COST_FIELDS, COST_HOLDOUT, COST_VENUES } from './constants.js'
+import {
+	COST_COUNTS,
+	COST_FACTORS,
+	COST_FIELDS,
+	COST_FLOOR,
+	COST_HOLDOUT,
+	COST_VENUES,
+} from './constants.js'
 import { CostError } from './errors.js'
 
 /** Builds the declared cases with complete size groups held out from fitting. */
@@ -108,6 +113,13 @@ export function computeCostFeatures(
 	const complexity = Math.log1p(factors)
 	const worker = Number(venue === 'worker')
 	return [subjects, complexity, worker, subjects * worker, complexity * worker]
+}
+
+/** Converts a measured duration to the fitted target, so a change of unit only shifts the target. */
+export function computeCostTarget(duration: number): number {
+	if (!Number.isFinite(duration) || duration < 0)
+		throw new CostError('A cost target needs a finite nonnegative duration.', 'INPUT')
+	return Math.log(Math.max(duration, COST_FLOOR))
 }
 
 /** Computes the median of finite nonnegative elapsed times. */
@@ -297,52 +309,36 @@ export function fitCostRule(rows: readonly CostRow[]): CostRule {
 	return Object.freeze(chosen.rule)
 }
 
-/** Fits one ordinary least-squares line over operation count using training rows only. */
-export function fitCostLine(rows: readonly CostRow[], venue: CostVenue): CostLine {
-	const training = readCostTraining(rows)
-	const mean = training.reduce((sum, row) => sum + (row.count * row.factors) / training.length, 0)
-	const duration = training.reduce((sum, row) => sum + row[venue] / training.length, 0)
-	const variance = training.reduce(
-		(sum, row) => sum + (row.count * row.factors - mean) ** 2 / training.length,
-		0,
-	)
-	const covariance = training.reduce(
-		(sum, row) =>
-			sum + ((row.count * row.factors - mean) * (row[venue] - duration)) / training.length,
-		0,
-	)
-	const rate = variance === 0 ? 0 : covariance / variance
-	const offset = duration - rate * mean
-	if (!Number.isFinite(rate) || !Number.isFinite(offset))
-		throw new CostError('Cost-line fitting exceeded the numerical range.', 'INPUT')
-	return Object.freeze({ offset, rate })
-}
-
 /** Selects the venue with the smaller estimate; an exact tie stays inline. */
 export function selectCostVenue(inline: number, worker: number): CostVenue {
 	return inline <= worker ? 'inline' : 'worker'
 }
 
-/** Predicts costs from the affine control; negative extrapolations are clipped to zero. */
-export function predictCostFormula(
-	formula: CostFormula,
-	count: number,
-	factors: number,
-): CostPrediction {
+/** Lists the workloads two policies routed differently, which marks a choice as less certain. */
+export function findCostDisputes(left: CostMetric, right: CostMetric): readonly string[] {
 	if (
-		!Number.isSafeInteger(count) ||
-		count < 1 ||
-		count > 512 ||
-		!Number.isSafeInteger(factors) ||
-		factors < 1 ||
-		factors > 48
+		left.selections.length !== right.selections.length ||
+		left.selections.some((selection, index) => selection.id !== right.selections[index]?.id)
 	)
-		throw new CostError('Formula prediction needs bounded integer workload dimensions.', 'INPUT')
-	const inline = Math.max(0, formula.inline.offset + formula.inline.rate * count * factors)
-	const worker = Math.max(0, formula.worker.offset + formula.worker.rate * count * factors)
-	if (!Number.isFinite(inline) || !Number.isFinite(worker))
-		throw new CostError('Cost-formula prediction exceeded the numerical range.', 'INPUT')
-	return Object.freeze({ inline, worker, choice: selectCostVenue(inline, worker) })
+		throw new CostError('Disputes compare the same workloads in the same order.', 'STATE')
+	return Object.freeze(
+		left.selections
+			.filter((selection, index) => selection.choice !== right.selections[index]?.choice)
+			.map((selection) => selection.id),
+	)
+}
+
+/** Counts a policy's fastest routes separately where the fitted models agreed and disagreed. */
+export function tallyCostAgreement(metric: CostMetric, disputed: readonly string[]): CostAgreement {
+	const contested = metric.selections.filter((selection) => disputed.includes(selection.id))
+	const correct = contested.filter((selection) => selection.correct).length
+	return Object.freeze({
+		agreed: Object.freeze({
+			correct: metric.correct - correct,
+			count: metric.count - contested.length,
+		}),
+		disputed: Object.freeze({ correct, count: contested.length }),
+	})
 }
 
 /** Charges decision overhead once and records the oracle-relative route outcome. */

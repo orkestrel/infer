@@ -53,11 +53,20 @@ describe('browser study lifecycle', () => {
 			expect(fixture.host.querySelector('#evaluation-count')?.textContent).toBe(
 				'6 held-out workloads',
 			)
-			expect(fixture.host.querySelectorAll('#comparison-bars .comparison-row')).toHaveLength(6)
+			expect(fixture.host.querySelectorAll('#comparison-bars .comparison-row')).toHaveLength(5)
 			expect(fixture.host.querySelectorAll('#loss-chart path')).toHaveLength(2)
+			expect(fixture.host.querySelector('#comparison-verdict')?.textContent).toContain(
+				'fitted threshold',
+			)
+			expect(fixture.host.querySelector('#comparison-agreement')?.textContent).toContain(
+				'fastest route',
+			)
 			fixture.application.inspect()
 			expect(fixture.host.querySelector('#predict-choice')?.textContent).toContain(
 				'Small dense model selects',
+			)
+			expect(fixture.host.querySelector('#predict-agreement')?.textContent).toContain(
+				'linear and small dense models',
 			)
 			expect(fixture.host.querySelector('#predict-evidence')?.textContent).toContain('held-out row')
 			expect(fixture.host.querySelector('#predict-inline')?.textContent).toMatch(/\d.* ms$/)
