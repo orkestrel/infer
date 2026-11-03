@@ -1,0 +1,9 @@
+npm error code EBADDEVENGINES
+npm error EBADDEVENGINES The developer of this package has specified the following through devEngines
+npm error EBADDEVENGINES Invalid engine "packageManager"
+npm error EBADDEVENGINES Invalid semver version ">=11.6.0" does not match "10.9.2" for "packageManager"
+npm error EBADDEVENGINES {
+npm error EBADDEVENGINES   current: { name: 'npm', version: '10.9.2' },
+npm error EBADDEVENGINES   required: { name: 'npm', version: '>=11.6.0', onFail: 'error' }
+npm error EBADDEVENGINES }
+npm error A complete log of this run can be found in: /home/oai/.npm/_logs/2026-11-03T08_54_17_564Z-debug-0.log

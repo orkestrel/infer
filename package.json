@@ -1,0 +1,125 @@
+{
+	"name": "@orkestrel/learn",
+	"version": "0.0.1",
+	"description": "Portable TypeScript regression with a measured execution-cost study.",
+	"keywords": [],
+	"license": "MIT",
+	"files": [
+		"dist/src",
+		"!dist/src/styles/index.js",
+		"src/styles/**/*.scss",
+		"README.md"
+	],
+	"type": "module",
+	"sideEffects": [
+		"**/*.css",
+		"**/*.scss"
+	],
+	"main": "./dist/src/core/index.cjs",
+	"module": "./dist/src/core/index.js",
+	"types": "./dist/src/core/index.d.ts",
+	"exports": {
+		".": {
+			"import": {
+				"types": "./dist/src/core/index.d.ts",
+				"default": "./dist/src/core/index.js"
+			},
+			"require": {
+				"types": "./dist/src/core/index.d.cts",
+				"default": "./dist/src/core/index.cjs"
+			}
+		},
+		"./package.json": "./package.json",
+		"./styles": "./dist/src/styles/index.css",
+		"./styles/scss": "./src/styles/index.scss"
+	},
+	"scripts": {
+		"clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+		"copy": "node -e \"const fs=require('node:fs'),p=require('node:path'),a=process.argv[1],b=process.argv[2];fs.mkdirSync(p.dirname(b),{recursive:true});fs.cpSync(a,b,{force:true});console.log('Copied: '+a+' to '+b)\"",
+		"format": "oxfmt --config .oxfmtrc.json --write .",
+		"format:check": "oxfmt --config .oxfmtrc.json --check .",
+		"lint": "oxlint --config .oxlintrc.json --fix .",
+		"lint:check": "oxlint --config .oxlintrc.json --deny-warnings .",
+		"check": "tsc --noEmit --project tsconfig.json && npm run check:src && npm run check:app",
+		"check:src": "npm run check:src:core && npm run check:src:styles",
+		"check:src:core": "tsc --noEmit -p configs/src/tsconfig.core.json",
+		"check:src:styles": "tsc --noEmit -p configs/src/tsconfig.styles.json",
+		"check:app": "npm run check:app:core && npm run check:app:browser && npm run check:app:server",
+		"check:app:core": "tsc --noEmit -p configs/app/tsconfig.core.json",
+		"check:app:browser": "tsc --noEmit -p configs/app/tsconfig.browser.json",
+		"check:app:server": "tsc --noEmit -p configs/app/tsconfig.server.json",
+		"test": "npm run test:src && npm run test:app && npm run test:journey && npm run test:policy && npm run test:config && npm run test:setup && npm run test:setup:browser && npm run test:guides",
+		"test:src": "vitest run --config vite.config.ts --no-cache --reporter=dot --project src:core && npm run test:src:styles",
+		"test:src:core": "vitest run --config vite.config.ts --no-cache --reporter=dot --project src:core",
+		"test:src:styles": "npm run build:src:styles && vitest run --config vite.config.ts --no-cache --reporter=dot --project src:styles",
+		"test:app": "vitest run --config vite.config.ts --no-cache --reporter=dot --project app:core --project app:browser --project app:server",
+		"test:app:core": "vitest run --config vite.config.ts --no-cache --reporter=dot --project app:core",
+		"test:app:browser": "vitest run --config vite.config.ts --no-cache --reporter=dot --project app:browser",
+		"test:app:server": "vitest run --config vite.config.ts --no-cache --reporter=dot --project app:server",
+		"test:policy": "vitest run --config vite.config.ts --no-cache --reporter=dot --project policy",
+		"test:config": "vitest run --config vite.config.ts --no-cache --reporter=dot --project config",
+		"test:guides": "node --experimental-strip-types tests/guides.test.ts",
+		"test:setup": "vitest run --config vite.config.ts --no-cache --reporter=dot --project setup",
+		"test:setup:browser": "vitest run --config vite.config.ts --no-cache --reporter=dot --project setup:browser",
+		"test:journey": "vitest run --config configs/app/vite.journey.config.ts --no-cache --reporter=dot",
+		"journey": "capture journey",
+		"capture": "capture frames",
+		"test:probe": "vitest run --config vite.config.ts --no-cache --reporter=verbose --project probe",
+		"test:bench": "vitest bench --config vite.config.ts --no-cache --project \"probe (bench)\" --mode benchmark",
+		"test:distribution": "vitest run --config vite.config.ts --no-cache --reporter=dot --project distribution",
+		"test:studies": "vitest run --config vite.config.ts --no-cache --reporter=dot --project studies",
+		"build": "npm run clean && npm run build:src && npm run build:app",
+		"build:src": "npm run build:src:core && npm run build:src:styles",
+		"build:src:core": "vite build --config configs/src/vite.core.config.ts && npm run copy dist/src/core/index.d.ts dist/src/core/index.d.cts",
+		"build:src:styles": "vite build --config configs/src/vite.styles.config.ts",
+		"build:app": "npm run build:app:browser && npm run build:app:server",
+		"build:app:browser": "vite build --config configs/app/vite.browser.config.ts",
+		"build:app:server": "vite build --config configs/app/vite.server.config.ts",
+		"postbuild:app:server": "vite build --config configs/vite.worker.config.ts",
+		"dev": "vite --config configs/app/vite.browser.config.ts",
+		"preview": "vite preview --config configs/app/vite.browser.config.ts",
+		"serve": "node dist/app/server/main.cjs",
+		"serve:build": "npm run build:app:server && npm run serve",
+		"prepack": "npm run build",
+		"prepublishOnly": "npm run format:check && npm run lint:check && npm run check && npm run build && npm test && npm run test:distribution -- --mode release"
+	},
+	"dependencies": {
+		"@orkestrel/contract": "^0.0.21",
+		"@orkestrel/reason": "^0.0.16",
+		"@orkestrel/worker": "^0.0.19"
+	},
+	"devDependencies": {
+		"@microsoft/api-extractor": "^7.60.1",
+		"@orkestrel/browser": "^0.0.31",
+		"@orkestrel/capture": "^0.0.1",
+		"@orkestrel/emitter": "^0.0.14",
+		"@orkestrel/guide": "^0.0.29",
+		"@orkestrel/html": "^0.0.14",
+		"@orkestrel/middleware": "^0.0.16",
+		"@orkestrel/probe": "^0.0.27",
+		"@orkestrel/router": "^0.0.10",
+		"@orkestrel/scaffold": "^0.0.122",
+		"@orkestrel/server": "^0.0.14",
+		"@orkestrel/study": "^0.0.9",
+		"@orkestrel/test": "^0.0.32",
+		"@types/node": "^24.19.2",
+		"@vitest/browser-playwright": "^5.0.5",
+		"oxfmt": "^0.75.0",
+		"oxlint": "^1.90.0",
+		"playwright": "^1.64.1",
+		"sass": "^1.105.1",
+		"typescript": "^7.0.2",
+		"vite": "^8.3.5",
+		"vitest": "^5.0.5"
+	},
+	"devEngines": {
+		"packageManager": {
+			"name": "npm",
+			"version": ">=11.6.0",
+			"onFail": "error"
+		}
+	},
+	"engines": {
+		"node": ">=22.18.0"
+	}
+}

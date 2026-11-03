@@ -1,0 +1,8 @@
+@layer utilities {
+	[hidden] {
+		display: none;
+	}
+	.muted {
+		color: var(--learn-muted);
+	}
+}

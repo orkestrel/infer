@@ -1,0 +1,19 @@
+Orkestrel Learn — research-aligned source handoff
+
+Read HANDBOOK.pdf or HANDBOOK.html on a phone.
+Full research: research/deep-research-report.md.
+
+Start with AGENTS.md, HANDOFF.md, RESEARCH.md, MODEL.md and PLAN.md.
+
+Use Node >=22.18 and npm >=11.6. Run npm ci, then npm run dev.
+Select Start study.
+
+The app compares fixed routes, fitted threshold/formula controls and small
+linear/neural regressors. Outputs are time estimates, not probabilities.
+
+Read reports/revision.md before relying on verification claims. New focused
+checks passed; the complete locked gate chain remains pending for this revision.
+Historical evidence is unchanged.
+
+The ZIP contains no node_modules, build output, caches, Git history or temporary
+probes. Restore dependencies from package-lock.json.

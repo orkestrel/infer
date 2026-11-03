@@ -1,0 +1,424 @@
+Recorded command output. The initial aggregate test log includes the failure later repaired and covered by the following successful app log. All final suite results are summarized in verification.md.
+
+FILE: 13-lint-after-abort-fix.log
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 lint:check
+> oxlint --config .oxlintrc.json --deny-warnings .
+
+
+
+FILE: 30-check-final.log
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 check
+> tsc --noEmit --project tsconfig.json && npm run check:src && npm run check:app
+
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 check:src
+> npm run check:src:core && npm run check:src:styles
+
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 check:src:core
+> tsc --noEmit -p configs/src/tsconfig.core.json
+
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 check:src:styles
+> tsc --noEmit -p configs/src/tsconfig.styles.json
+
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 check:app
+> npm run check:app:core && npm run check:app:browser && npm run check:app:server
+
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 check:app:core
+> tsc --noEmit -p configs/app/tsconfig.core.json
+
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 check:app:browser
+> tsc --noEmit -p configs/app/tsconfig.browser.json
+
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 check:app:server
+> tsc --noEmit -p configs/app/tsconfig.server.json
+
+
+
+FILE: 11-build.log
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 build
+> npm run clean && npm run build:src && npm run build:app
+
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 clean
+> node -e "require('node:fs').rmSync('dist',{recursive:true,force:true})"
+
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 build:src
+> npm run build:src:core && npm run build:src:styles
+
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 build:src:core
+> vite build --config configs/src/vite.core.config.ts && npm run copy dist/src/core/index.d.ts dist/src/core/index.d.cts
+
+vite v8.3.5 building client environment for production...
+transforming...
+✓ 11 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/src/core/index.js  19.26 kB │ gzip: 5.09 kB │ map: 33.27 kB
+
+transforming...
+✓ 11 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/src/core/index.cjs  20.70 kB │ gzip: 5.23 kB │ map: 33.93 kB
+
+✓ built in 82ms
+Analysis will use the bundled TypeScript version 6.0.3
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 copy
+> node -e "const fs=require('node:fs'),p=require('node:path'),a=process.argv[1],b=process.argv[2];fs.mkdirSync(p.dirname(b),{recursive:true});fs.cpSync(a,b,{force:true});console.log('Copied: '+a+' to '+b)" dist/src/core/index.d.ts dist/src/core/index.d.cts
+
+Copied: dist/src/core/index.d.ts to dist/src/core/index.d.cts
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 build:src:styles
+> vite build --config configs/src/vite.styles.config.ts
+
+vite v8.3.5 building client environment for production...
+transforming...
+✓ 3 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/src/styles/index.css  19.64 kB │ gzip: 3.95 kB
+dist/src/styles/index.js    0.00 kB │ gzip: 0.02 kB
+
+✓ built in 310ms
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 build:app
+> npm run build:app:browser && npm run build:app:server
+
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 build:app:browser
+> vite build --config configs/app/vite.browser.config.ts
+
+vite v8.3.5 building client environment for production...
+transforming...
+✓ 36 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/app/browser/index.html                  12.49 kB │ gzip:  3.60 kB
+dist/app/browser/assets/main-CxJv3_IL.js    102.20 kB
+dist/app/browser/assets/index-DJTkF5dD.css   14.48 kB │ gzip:  3.67 kB
+dist/app/browser/assets/index-BEZdAanl.js   135.58 kB │ gzip: 34.60 kB
+
+✓ built in 426ms
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 build:app:server
+> vite build --config configs/app/vite.server.config.ts
+
+vite v8.3.5 building client environment for production...
+transforming...
+✓ 38 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/app/server/main.cjs  153.38 kB │ gzip: 38.32 kB
+
+✓ built in 165ms
+
+> @orkestrel/learn@0.0.1 postbuild:app:server
+> vite build --config configs/vite.worker.config.ts
+
+
+
+FILE: 15-build-app-server.log
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 build:app:server
+> vite build --config configs/app/vite.server.config.ts
+
+vite v8.3.5 building client environment for production...
+transforming...
+✓ 38 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/app/server/main.cjs  153.45 kB │ gzip: 38.33 kB
+
+✓ built in 163ms
+
+> @orkestrel/learn@0.0.1 postbuild:app:server
+> vite build --config configs/vite.worker.config.ts
+
+vite v8.3.5 building client environment for production...
+transforming...
+✓ 34 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/app/server/worker.cjs  102.93 kB │ gzip: 24.97 kB
+
+✓ built in 129ms
+
+
+FILE: 12-npm-test.log
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 test
+> npm run test:src && npm run test:app && npm run test:journey && npm run test:policy && npm run test:config && npm run test:setup && npm run test:setup:browser && npm run test:guides && npm run test:distribution
+
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 test:src
+> vitest run --config vite.config.ts --no-cache --reporter=dot --project src:core && npm run test:src:styles
+
+
+ RUN  v5.1.0 /workspace/scratch/c597c4edf3ff/orkestrel-cost-study
+
+························
+
+ Test Files  6 passed (6)
+      Tests  24 passed (24)
+   Start at  06:17:42
+   Duration  991ms (tests 52%, transform 32%, setup 12%, import 2%, worker 2%)
+
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 test:src:styles
+> npm run build:src:styles && vitest run --config vite.config.ts --no-cache --reporter=dot --project src:styles
+
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 build:src:styles
+> vite build --config configs/src/vite.styles.config.ts
+
+vite v8.3.5 building client environment for production...
+transforming...
+✓ 3 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/src/styles/index.css  19.64 kB │ gzip: 3.95 kB
+dist/src/styles/index.js    0.00 kB │ gzip: 0.02 kB
+
+✓ built in 240ms
+
+ RUN  v5.1.0 /workspace/scratch/c597c4edf3ff/orkestrel-cost-study
+
+·
+
+ Test Files  1 passed (1)
+      Tests  1 passed (1)
+   Start at  06:17:45
+   Duration  1.59s (worker 52%, setup 45%, import 2%, tests 1%)
+
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 test:app
+> vitest run --config vite.config.ts --no-cache --reporter=dot --project app:core --project app:browser --project app:server
+
+
+ RUN  v5.1.0 /workspace/scratch/c597c4edf3ff/orkestrel-cost-study
+
+·················x··········
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  |app:server| tests/app/server/executors/CostNodeExecutor.test.ts > CostNodeExecutor > propagates abort and exposes the real worker cleanup barrier
+AssertionError: expected QueueError: Requested stop { …(2) } to be Error: Requested stop // Object.is equality
+
+- Expected
++ Received
+
+- Error {
++ QueueError {
+    "message": "Requested stop",
++   "name": "QueueError",
++   "code": "aborted",
++   "context": {
++     "id": "183254ee-8a36-44b1-830e-b6edcbb2cf15",
++   },
+  }
+
+ ❯ tests/app/server/executors/CostNodeExecutor.test.ts:30:24
+     28|   const pending = executor.execute(buildCostWork(256, 24), controller.…
+     29|   controller.abort(reason)
+     30|   await expect(pending).rejects.toBe(reason)
+       |                        ^
+     31|   const destruction = executor.destroy()
+     32|   expect(executor.destroy()).toBe(destruction)
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯
+
+
+ Test Files  1 failed | 13 passed (14)
+      Tests  1 failed | 27 passed (28)
+   Start at  06:17:48
+   Duration  7.63s (tests 61%, transform 20%, worker 10%, setup 7%, import 2%)
+
+
+
+FILE: 16-test-app-after-abort-fix.log
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 test:app
+> vitest run --config vite.config.ts --no-cache --reporter=dot --project app:core --project app:browser --project app:server
+
+
+ RUN  v5.1.0 /workspace/scratch/c597c4edf3ff/orkestrel-cost-study
+
+····························
+
+ Test Files  14 passed (14)
+      Tests  28 passed (28)
+   Start at  06:19:12
+   Duration  8.40s (tests 64%, transform 17%, worker 9%, setup 7%, import 1%)
+
+
+
+FILE: 17-test-journey.log
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 test:journey
+> vitest run --config configs/app/vite.journey.config.ts --no-cache --reporter=dot
+
+
+ RUN  v5.1.0 /workspace/scratch/c597c4edf3ff/orkestrel-cost-study
+
+··
+
+ Test Files  2 passed (2)
+      Tests  2 passed (2)
+   Start at  06:19:25
+   Duration  10.17s (tests 86%, worker 10%, setup 4%)
+
+
+
+FILE: 21-test-policy-after-fix.log
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 test:policy
+> vitest run --config vite.config.ts --no-cache --reporter=dot --project policy
+
+
+ RUN  v5.1.0 /workspace/scratch/c597c4edf3ff/orkestrel-cost-study
+
+·········································································································································································-··········
+
+ Test Files  1 passed (1)
+      Tests  179 passed | 1 skipped (180)
+   Start at  06:21:15
+   Duration  3.14s (tests 86%, transform 7%, import 6%, setup 1%)
+
+
+
+FILE: 24-test-config-after-manifest-fix.log
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 test:config
+> vitest run --config vite.config.ts --no-cache --reporter=dot --project config
+
+
+ RUN  v5.1.0 /workspace/scratch/c597c4edf3ff/orkestrel-cost-study
+
+·······················································································································································································································································································································································································································································································································-stdout | tests/config.test.ts > configuration helpers > rolls one face into a single declaration and rewrites its core and browser specifiers
+Analysis will use the bundled TypeScript version 6.0.3
+
+stdout | tests/config.test.ts > configuration helpers > rolls one face into a single declaration and rewrites its core and browser specifiers
+Analysis will use the bundled TypeScript version 6.0.3
+
+·········································
+
+ Test Files  1 passed (1)
+      Tests  544 passed | 1 skipped (545)
+   Start at  06:22:45
+   Duration  7.01s (tests 87%, import 8%, transform 5%)
+
+
+
+FILE: 26-test-setup-after-float-fix.log
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 test:setup
+> vitest run --config vite.config.ts --no-cache --reporter=dot --project setup
+
+
+ RUN  v5.1.0 /workspace/scratch/c597c4edf3ff/orkestrel-cost-study
+
+······
+
+ Test Files  3 passed (3)
+      Tests  6 passed (6)
+   Start at  06:23:48
+   Duration  396ms (transform 57%, import 20%, tests 11%, setup 10%, worker 2%)
+
+
+
+FILE: 27-test-setup-browser.log
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 test:setup:browser
+> vitest run --config vite.config.ts --no-cache --reporter=dot --project setup:browser
+
+
+ RUN  v5.1.0 /workspace/scratch/c597c4edf3ff/orkestrel-cost-study
+
+·
+
+ Test Files  1 passed (1)
+      Tests  1 passed (1)
+   Start at  06:23:54
+   Duration  2.19s (worker 77%, setup 21%, import 1%, tests 1%)
+
+
+
+FILE: 28-test-guides-final.log
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 test:guides
+> node --experimental-strip-types tests/guides.test.ts
+
+
+ RUN  v5.1.0 /workspace/scratch/c597c4edf3ff/orkestrel-cost-study
+
+·····
+
+ Test Files  1 passed (1)
+      Tests  5 passed (5)
+   Start at  06:24:02
+   Duration  653ms (import 77%, transform 16%, setup 4%, tests 2%, worker 1%)
+
+
+
+FILE: 29-test-distribution.log
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+> @orkestrel/learn@0.0.1 test:distribution
+> vitest run --config vite.config.ts --no-cache --reporter=dot --project distribution
+
+
+ RUN  v5.1.0 /workspace/scratch/c597c4edf3ff/orkestrel-cost-study
+
+stdout | tests/distribution.test.ts > installed package consumer > declares each installed name in one environment [requires the registry]
+Fewer than two declaration faces are installed, so no cross-face copy exists
+
+·············
+
+ Test Files  1 passed (1)
+      Tests  13 passed (13)
+   Start at  06:24:08
+   Duration  5.17s (tests 92%, transform 4%, import 3%)
+

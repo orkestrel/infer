@@ -1,0 +1,23 @@
+{
+	"extends": "../../tsconfig.json",
+	"compilerOptions": {
+		"lib": ["ESNext", "DOM", "DOM.Iterable"],
+		"types": ["vite/client"]
+	},
+	"include": [
+		"../../app/browser/**/*.cts",
+		"../../app/browser/**/*.mts",
+		"../../app/browser/**/*.ts",
+		"../../app/browser/**/*.tsx",
+		"../../app/core/**/*.cts",
+		"../../app/core/**/*.mts",
+		"../../app/core/**/*.ts",
+		"../../app/core/**/*.tsx",
+		"../../tests/app/browser/**/*.cts",
+		"../../tests/app/browser/**/*.mts",
+		"../../tests/app/browser/**/*.ts",
+		"../../tests/app/browser/**/*.tsx",
+		"../../tests/setup.ts",
+		"../../tests/setupBrowser.ts"
+	]
+}

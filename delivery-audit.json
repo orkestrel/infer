@@ -1,0 +1,89 @@
+{
+  "date": "2026-11-03",
+  "input": {
+    "archive": "orkestrel-cost-study(2).zip",
+    "sha256": "6a538dc2802a9ee92931041390444940f9e992da19851a78c78bd4888d62a08f",
+    "research": "deep-research-report.md",
+    "researchSha256": "179c12be543a7a98ac908cfb15afdb3eb2c87d32ec48104c5d3908e8901cfb3a"
+  },
+  "protectedFilesByteIdentical": 22,
+  "changedOriginalFiles": [
+    "APPLICATION.md",
+    "DESIGN.md",
+    "HANDBOOK.pdf",
+    "HANDOFF.md",
+    "README.md",
+    "RESEARCH.md",
+    "START-HERE.txt",
+    "STUDY.md",
+    "app/browser/CostApplication.ts",
+    "app/browser/constants.ts",
+    "app/browser/index.html",
+    "app/core/CostStudy.ts",
+    "app/core/constants.ts",
+    "app/core/helpers.ts",
+    "app/core/types.ts",
+    "guides/README.md",
+    "reference/README.md",
+    "tests/app/browser/CostApplication.test.ts",
+    "tests/app/browser/integration.test.ts",
+    "tests/app/core/helpers.test.ts",
+    "tests/app/server/integration.test.ts"
+  ],
+  "deletedOriginalFiles": [],
+  "originalResearchByteIdentical": true,
+  "nestedArchives": [
+    {
+      "path": "reports/regression-study-evidence.tar.gz",
+      "files": 10,
+      "sha256": "d6a6c2a98b19555ff62337ee52b2e696f048c08453ed20fa3dbbd1070cc959ad"
+    },
+    {
+      "path": "reference/orkestrel-feasibility-study-original.tar.gz",
+      "files": 12,
+      "sha256": "29bcc3978d90937d8b3e6d7305f37691a05f94e0d5adc0a2b04ba0e99c1224f7"
+    }
+  ],
+  "excludedDirectories": [
+    ".cache",
+    ".git",
+    ".venv",
+    ".vite",
+    ".vitest",
+    "__pycache__",
+    "coverage",
+    "dist",
+    "node_modules",
+    "playwright-report",
+    "test-results",
+    "tmp",
+    "venv"
+  ],
+  "authoredDocumentLinks": {
+    "documents": [
+      "README.md",
+      "HANDOFF.md",
+      "RESEARCH.md",
+      "MODEL.md",
+      "PLAN.md",
+      "APPLICATION.md",
+      "STUDY.md",
+      "DESIGN.md",
+      "CHANGELOG.md",
+      "guides/README.md",
+      "guides/learn.md",
+      "reference/README.md",
+      "research/sources.md",
+      "reports/revision.md"
+    ],
+    "issues": []
+  },
+  "handbook": {
+    "pages": 27,
+    "browser": "144.0.7559.96",
+    "viewport": 390,
+    "width": 390,
+    "chapters": 6
+  },
+  "scope": "Source handoff; full locked toolchain verification remains pending. Historical evidence is not recounted as current."
+}

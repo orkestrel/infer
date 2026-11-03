@@ -1,0 +1,448 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Orkestrel Learn — Research handoff</title><style>
+:root{color-scheme:light}*{box-sizing:border-box}body{margin:0;background:#edf1f4;color:#172c3b;font-family:Arial,Helvetica,sans-serif;font-size:17px;line-height:1.6}main{max-width:900px;margin:0 auto;background:white;padding:40px 44px}header{border-bottom:4px solid #22716c;padding-bottom:24px;margin-bottom:34px}.eyebrow{font-size:13px;letter-spacing:.13em;text-transform:uppercase;color:#26716d;font-weight:700}h1{font-size:34px;line-height:1.15;letter-spacing:-.025em}h2{font-size:25px;line-height:1.2;margin:30px 0 14px}h3{font-size:21px}p{margin:12px 0}a{color:#146d71;text-underline-offset:3px}nav{background:#eef6f5;border:1px solid #c4ddda;padding:18px;border-radius:8px}nav a{display:inline-block;margin:5px 16px 5px 0}section{margin-top:42px;border-top:1px solid #ccd7db;padding-top:24px}code{font-family:Consolas,'DejaVu Sans Mono',monospace;font-size:.86em;overflow-wrap:anywhere}pre{background:#f0f4f6;border-left:3px solid #598883;padding:15px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px;line-height:1.5}table{border-collapse:collapse;width:100%;font-size:14px;table-layout:fixed;margin:20px 0}th,td{text-align:left;vertical-align:top;padding:10px;border-bottom:1px solid #d7e1e5;overflow-wrap:anywhere}th{background:#eaf3f2}blockquote{margin:18px 0;padding:10px 17px;background:#f4f5e9;border-left:3px solid #a6ac66}li{margin:5px 0}.note{font-size:15px;color:#415b69}.status{padding:16px;background:#fff6e8;border:1px solid #efd6ab;border-radius:8px}.print-source{font-size:13px;color:#5f727b}.brand{font-size:26px;font-weight:700;letter-spacing:-.03em}svg{max-width:100%;height:auto}.model{padding:18px 10px;background:#edf6f5;border:1px solid #c4dcda;border-radius:8px}.stage{display:inline-block;padding:9px 12px;background:white;border:1px solid #bdd1cf;margin:4px;border-radius:6px}.footer{font-size:13px;color:#5b6a72;margin-top:35px;padding-top:20px;border-top:1px solid #ccc} @media(max-width:600px){body{font-size:16px}main{padding:22px 17px}h1{font-size:28px}h2{font-size:23px}table{display:block;overflow-x:auto;table-layout:auto}th,td{min-width:130px}pre{font-size:12px}.stage{display:block;text-align:center}section{padding-top:20px}} @media print{@page{size:A5;margin:15mm 13mm 16mm}body{background:white;font-size:10.3pt;line-height:1.45}main{max-width:none;padding:0}header{break-after:page;border-bottom:none}h1{font-size:24pt}h2{font-size:16pt;break-after:avoid}h3{font-size:13pt;break-after:avoid}p,li{orphans:3;widows:3}section{break-before:page;margin-top:0;padding-top:0;border:none}table{display:table;table-layout:fixed;font-size:8pt}th,td{padding:6px;min-width:0}tr{break-inside:avoid}pre{font-size:8pt;break-inside:avoid}nav{font-size:10pt}a{color:#165c60;text-decoration:none}.status,.model{break-inside:avoid}.note{font-size:9pt}.footer{font-size:8pt}}
+</style></head><body><main><header><p class="eyebrow">Orkestrel / Learn</p><h1>Small decisions.<br>Explicit evidence.</h1><p>Research-aligned source handoff · 3 November 2026</p><div class="status"><strong>Working scope</strong><p>Scalar models, stronger simple controls, and a regret-first cost study. Focused checks passed. The full locked toolchain gate chain remains pending.</p></div><div class="model"><span class="stage">5 numerical features</span> → <span class="stage">8 tanh units</span> → <span class="stage">1 cost estimate</span><p class="note">57 trainable parameters. Not a language model or calibrated semantic judge.</p></div><p>Read the source guides for API details. The complete supplied research is included separately, unchanged in Markdown and in a readable HTML copy.</p><nav aria-label="Handbook chapters"><a href="#handoff">Handoff</a><a href="#research">Research</a><a href="#model">Model</a><a href="#plan">Plan</a><a href="#verification">Revision</a><a href="#sources">Sources</a></nav><p class="note"><a href="research/deep-research-report.html">Read the complete research report</a> · <a href="README.md">Project README</a></p></header><section id="handoff"><p class="print-source">Source: HANDOFF.md</p><h1>Handoff: research-aligned revision</h1>
+<p>Start with <a href="AGENTS.md">AGENTS.md</a>. Use Node &gt;=22.18 and npm &gt;=11.6 to restore the unchanged lockfile. Read the installed Scaffold authority and matching rules before editing.</p>
+<p><strong>Status:</strong> research and plan are integrated; baseline/regret code is revised; focused direct-source checks passed. The complete locked build, type, lint, browser, Study and distribution gates were not rerun here. Do not call this source release-verified until those gates pass. See <a href="#verification">current verification</a>.</p>
+<h2>Read in this order</h2>
+<p><a href="#research">RESEARCH.md</a> explains intent and applied research. <a href="#model">MODEL.md</a> explains the actual numerical mechanism. <a href="#plan">PLAN.md</a> separates implemented work from later experiments. <a href="APPLICATION.md">APPLICATION.md</a> explains measurements and visual controls. <a href="STUDY.md">STUDY.md</a> explains the independent numerical Study. <a href="guides/learn.md">guides/learn.md</a> remains the public API guide. The unmodified research is <a href="research/deep-research-report.md">research/deep-research-report.md</a>.</p>
+<p>The phone-readable <a href="HANDBOOK.pdf">HANDBOOK.pdf</a> and <a href="HANDBOOK.html">HANDBOOK.html</a> cover this handoff, the model, applied research, plan and current verification. Detailed API/experiment guides and the full report remain separate files in the archive.</p>
+<h2>What changed</h2>
+<p>The application compares fixed inline, fixed worker, a training-fitted threshold, a training-fitted affine formula, linear regression and the small MLP. It exports per-case selections and total/mean/median/p95/maximum regret, distinguishes route regret from decision overhead, and renders regret bars. The browser explains the feature/parameter layout.</p>
+<p>Completed reports use version 2 and carry protocol text and fitted controls. Numerical Regression artifacts remain version 1. Public core, manifest, dependencies, lockfile, prior measurements and prior Study evidence are unchanged. No classifier, local judge, confidence estimator, tree, generator or GPU backend was added.</p>
+<p><a href="CHANGELOG.md">CHANGELOG.md</a> maps changes. <a href="MANIFEST.json">MANIFEST.json</a> records delivered file hashes and input identities. Its own hash is excluded to avoid circularity.</p>
+<h2>Architecture map</h2>
+<table>
+<thead>
+<tr>
+<th>Area</th>
+<th>Responsibility</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>src/core</td>
+<td>Scalar fitting, prediction, numerical validation and frozen artifacts</td>
+</tr>
+<tr>
+<td>app/core</td>
+<td>Reason workloads, features, controls, paired measurement and replay</td>
+</tr>
+<tr>
+<td>app/browser</td>
+<td>Browser workers, controls, charts and export</td>
+</tr>
+<tr>
+<td>app/server</td>
+<td>Node command and existing worker adapter</td>
+</tr>
+<tr>
+<td>tests/setupStudy.ts</td>
+<td>Actual Orkestrel Study declaration, execution and independent grading</td>
+</tr>
+<tr>
+<td>tests/studies/regression.test.ts</td>
+<td>Explicit numerical Study comparison</td>
+</tr>
+<tr>
+<td>tests/app/core/helpers.test.ts</td>
+<td>Baseline, leakage, bounds, regret and ownership proofs</td>
+</tr>
+<tr>
+<td>tests/setupDecisions.ts</td>
+<td>Artificial paired fixture, not hardware performance evidence</td>
+</tr>
+<tr>
+<td>reports</td>
+<td>Historical records and clearly separated revision evidence</td>
+</tr>
+</tbody>
+</table>
+<p>The cost regressor is not a Jev-like semantic probability model. Bounded typed decision learning is the direction, but candidate semantics and calibration need real consumers and data.</p>
+<h2>Run and inspect</h2>
+<p>After installation:</p>
+<pre><code class="language-sh">npm run dev
+</code></pre>
+<p>Select <strong>Start study</strong>. Measurements and model fits are local. The comparison now includes threshold and formula controls. Regret values expose descriptive mean, median, p95 and maximum in tooltips; JSON exports retain those values and individual choices. The prediction inspector still compares linear/dense point estimates with measured costs. It does not display fabricated confidence.</p>
+<p>For a new Node session, preserve delivered evidence:</p>
+<pre><code class="language-sh">npm run build:app:server
+npm run serve -- --output tmp/studies/node-study.json
+</code></pre>
+<h2>Verify the revision</h2>
+<p>Use declared versions and existing scripts. Do not weaken constraints or substitute dependency versions to make a gate green.</p>
+<pre><code class="language-sh">npm ci
+node node_modules/playwright/cli.js install chromium
+npm run format:check
+npm run lint:check
+npm run check
+npm run build
+npm test
+npm run test:studies
+npm run test:distribution
+</code></pre>
+<p>The compatible-browser override is documented in APPLICATION.md. The separate Study command is intentional. Prior 797-test and Study results describe earlier source, not this revision.</p>
+<p>Canonical formatting may need normalization once the locked formatter is restored. Temporary native probes are excluded; their behavioral assertions were promoted into the mirrored Vitest helper suite, and execution/mutation transcripts are retained under reports/.</p>
+<h2>Continue the experiment</h2>
+<p>Restore the gates first, then follow <a href="#plan">PLAN.md</a>: collect a real route crossover across independent sessions, compare the new controls, and keep a simpler policy when it is equivalent or better. Only then compare trees, add calibrated deferral and prove another task. Keep new output under tmp/ until deliberately retained with identity and collection notes.</p>
+<p>Retrospective replay still favors inline. That is not a result about all learning; it is a reason not to deploy a learned scheduler for this measured population.</p>
+<h2>Instruction for the next session</h2>
+<p>Read AGENTS.md and restore the locked Scaffold toolchain. Read HANDOFF.md, RESEARCH.md, MODEL.md, PLAN.md and reports/revision.md. Treat the Deep Research report as source material, not code authority. Finish pending canonical checks before expanding this revision. Preserve historical measurements and retain the simplest policy that wins independent evaluation. Do not claim calibrated probabilities, language understanding, live scheduling gains or cross-host transfer without corresponding evidence.</p>
+</section><section id="research"><p class="print-source">Source: RESEARCH.md</p><h1>Research applied to the decision-model project</h1>
+<p>This revision keeps one portable numerical package and strengthens the application that tests it. The question is whether a cheap learned decision improves a real Orkestrel operation after paying for features, loading, prediction and selection. Lower training loss alone does not answer that question.</p>
+<p>The supplied <a href="research/deep-research-report.md">Deep Research report</a> is preserved byte for byte. This document is the implementation-oriented interpretation. <a href="#sources">Sources</a> distinguishes primary-source checks from report-only proposals. <a href="reference/RESEARCH-before-revision.md">The previous research note</a> remains historical context.</p>
+<h2>User intent</h2>
+<p>Build small, focused, fast models through a complete JavaScript/TypeScript lifecycle: data preparation, training, testing, artifact export, loading and use. Keep the numerical mechanism host-independent. Use browser and server capabilities through explicit seams when measurements justify them. Orkestrel is the ecosystem; the earlier inference repository is not a dependency or architectural requirement.</p>
+<p>Type strictness makes inputs, outputs, supported tasks and failure states explicit. It does not make a learned answer correct, a probability calibrated, or an action authorized. Deterministic application code keeps those responsibilities.</p>
+<h2>Research decisions and current status</h2>
+<table>
+<thead>
+<tr>
+<th>Direction</th>
+<th>Applied decision</th>
+<th>Status</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Bounded decisions before general generation</td>
+<td>Preserve scalar regression; keep route selection in the application</td>
+<td>Implemented; not a language judge</td>
+</tr>
+<tr>
+<td>Credible simple alternatives</td>
+<td>Add training-only threshold and affine cost controls</td>
+<td>Implemented and directly tested</td>
+</tr>
+<tr>
+<td>Downstream decision quality</td>
+<td>Export per-case choices and regret; display regret and overhead</td>
+<td>Implemented; full revised app gate pending</td>
+</tr>
+<tr>
+<td>Independent evaluation</td>
+<td>Preserve size-group holdout; specify session and calibration splits</td>
+<td>Expanded protocol planned</td>
+</tr>
+<tr>
+<td>Trees before a larger neural runtime</td>
+<td>Compare bounded trees after realistic crossover data exists</td>
+<td>Planned; no tree code shipped</td>
+</tr>
+<tr>
+<td>Reusable candidate scoring</td>
+<td>Design the smallest task adapter with a real second consumer</td>
+<td>Planned; no universal API shipped</td>
+</tr>
+<tr>
+<td>Actionable uncertainty</td>
+<td>Require separate calibration, coverage/risk evidence and fallback</td>
+<td>Planned; no confidence invented</td>
+</tr>
+<tr>
+<td>Portable execution</td>
+<td>Leave the public core and dependency declarations unchanged</td>
+<td>New pure helpers checked in Node and Chromium</td>
+</tr>
+<tr>
+<td>Reproducibility</td>
+<td>Preserve raw research, historical reports, Study evidence and lockfile</td>
+<td>Implemented</td>
+</tr>
+</tbody>
+</table>
+<h2>What Jev contributes</h2>
+<p>TypeSafe's official introduction describes state plus typed questions and probabilistic answers. The relevant product shape is choosing among supplied alternatives, answering a yes/no question, or returning a score while ordinary software controls action. The current prototype is not equivalent: it estimates elapsed milliseconds from numerical features, cannot understand arbitrary questions, and has no calibrated semantic probabilities.</p>
+<p>A later local adapter may implement the agent judge contract only for a declared supported task. Structural compatibility with a choice question is insufficient. Task semantics, features, weights, candidate labels, calibration and refusal behavior all affect model identity. A cost model belongs inside a deterministic tool handler unless a separate probability-learning task has actually been trained.</p>
+<p>The preceding handoff left “Jev” unresolved. In the supplied report and this revision it refers to TypeSafe's Jev, checked against the official introduction. Vendor interface descriptions are not evidence of a tiny locally reproducible architecture. See source S1.</p>
+<h2>Model selection and data</h2>
+<p>Linear regression and a small tanh MLP remain economical numerical baselines. Tabular research supports comparing bounded trees rather than assuming a neural model is best. TabM concerns its own parameter-efficient ensemble design; this project's plain eight-unit MLP does not inherit those results. Sources S2 and S3 motivate a comparison, not a predetermined winner.</p>
+<p>The new threshold minimizes training route cost over fixed routes and boundaries of subjects times factors. The affine control fits a separate least-squares line for each route. They ask whether the useful relationship is simpler than a neural predictor. Neither removes the need for independent-session testing.</p>
+<p>For text, the failed historical lexical classifier remains a warning: fitting a narrow synthetic vocabulary did not establish semantic generalization. Reviewed labels, frozen pretrained representations or distillation may help later. Charge tokenization, encoder download, representation generation and retained memory to the whole system. Teacher outputs are fallible labels, not truth.</p>
+<p>Retrieval can supply evidence candidates and features without becoming a generative chatbot. Pairwise/listwise learning becomes relevant if measured candidate interactions require it. Start with a fixed candidate feature schema and compare against the original retrieval order. Contextual-bandit or online updates require explicit exploration cost, logged propensities and counterfactual evaluation. None is enabled here.</p>
+<h2>Lessons from other runtimes</h2>
+<table>
+<thead>
+<tr>
+<th>Pattern</th>
+<th>Translation</th>
+<th>Boundary</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Learned compiler costs</td>
+<td>Evaluate the choice made from a prediction</td>
+<td>Total cost and regret, not only prediction error; S4</td>
+</tr>
+<tr>
+<td>Python training pipelines</td>
+<td>Version features, splits, training settings and artifacts</td>
+<td>Actual fitting stays TypeScript</td>
+</tr>
+<tr>
+<td>C++/Rust/TinyML deployment</td>
+<td>Bound dimensions, memory and artifact sizes</td>
+<td>No native/WASM backend without a measured need</td>
+</tr>
+<tr>
+<td>Data-only tensor formats</td>
+<td>Serialize data, not executable deserialization</td>
+<td>JSON is adequate for these tiny artifacts</td>
+</tr>
+<tr>
+<td>Worker systems</td>
+<td>Reuse pools and measure communication</td>
+<td>Responsiveness does not imply speedup</td>
+</tr>
+<tr>
+<td>GPU numerical programs</td>
+<td>Amortize setup over compatible batches</td>
+<td>No GPU backend in this revision</td>
+</tr>
+<tr>
+<td>Structured LLM outputs</td>
+<td>Close and validate allowed outputs</td>
+<td>Valid syntax is not calibrated accuracy</td>
+</tr>
+</tbody>
+</table>
+<p>These are engineering translations of the report, not new benchmarks of those runtimes. Browser compatibility, numerical equivalence, cold loading, memory and device performance each need their own evidence.</p>
+<h2>Calibration and refusal</h2>
+<p>There is no calibration split or uncertainty estimator in the current study. Do not turn negative predicted costs into softmax “confidence”: rescaling costs changes that distribution without establishing correctness probabilities.</p>
+<p>A later cost model may use residual calibration or prediction intervals, with an application rule that defers when predicted advantage is small relative to observed uncertainty. Conformal methods require their stated assumptions; changed hosts and timing sessions may violate exchangeability. Name the population and collection process behind any coverage claim. See S5.</p>
+<p>For classification/ranking, measure probability quality and risk versus coverage on untouched data. Raising a threshold need not improve empirical risk monotonically. Report failures and subgroups rather than asserting a monotonic guarantee.</p>
+<h2>Evidence ledger</h2>
+<p>The original cost reports favored always inline across all held-out workloads. The new controls also select inline when retrospectively fitted to the archived training rows. That replay sets selector overhead to zero only to isolate route choice. It is not a fresh benchmark and supports no new speed claim.</p>
+<p>The preserved synthetic Study shows a longer fit passing its bounded curve criterion. It does not establish scheduling utility, language understanding, cross-host transfer or calibration. No prior evidence was overwritten.</p>
+<p>This revision adds stronger controls and clearer semantics. It does not manufacture a crossover to make learning look useful. <a href="#plan">PLAN.md</a> defines experiments and stop conditions; <a href="#verification">reports/revision.md</a> records the checks actually run.</p>
+</section><section id="model"><p class="print-source">Source: MODEL.md</p><h1>How the current model is built</h1>
+<p>The package exports scalar regression. The application evaluates a fitted regressor for each legal route, then chooses the smaller estimated elapsed time. This is a decision system composed around a cost model, not a trained probabilistic choice model.</p>
+<h2>Computation</h2>
+<p>For subject count n, factor count f and worker indicator w:</p>
+<pre><code class="language-text">x = [log1p(n), log1p(f), w, w*log1p(n), w*log1p(f)]
+y = log1p(elapsed milliseconds)
+</code></pre>
+<p>Training fits feature and target means and deviations from training samples only. Constant dimensions use deviation one. Normalized inputs feed either an affine output or a tanh hidden layer followed by an affine output. The output is inverse-scaled, transformed with expm1 and clipped to nonnegative milliseconds.</p>
+<pre><code class="language-text">validated workload
+  -&gt; five fixed numerical features
+  -&gt; training-fitted normalization
+  -&gt; linear 5 -&gt; 1, or dense 5 -&gt; 8 tanh -&gt; 1
+  -&gt; inverse target scale and expm1
+  -&gt; two elapsed-time estimates
+  -&gt; application selects a legal route
+</code></pre>
+<p>The linear fit has six trainable numbers: five weights and one bias. The dense fit has 57: 40 hidden weights, eight hidden biases, eight output weights and one output bias. Normalization statistics are additional artifact data, not trainable coefficients.</p>
+<h2>Training</h2>
+<p>The grid uses subject counts 8, 32, 64, 128 and 256 and factor counts 4, 12 and 24. Counts 64 and 256 are held out. Each training workload supplies inline and worker samples. The application uses 160 epochs, rate 0.03, decay 0.0001 and seed 20261102. Hidden width zero selects linear regression; width eight selects the dense model.</p>
+<p>The trainer uses full-batch derivatives of mean half-squared error in normalized target units. Weight decay contributes to weight updates, not displayed data loss; biases are not decayed. Yielded epochs own frozen snapshots. Cancellation is checked between cooperative steps, not inside a synchronous arithmetic operation.</p>
+<p>The implementation uses ordinary JavaScript number arrays and numbers. It is not a Float32Array tensor engine, quantized model, tokenizer, autodifferentiation framework or transformer runtime. This corrects the report's shorthand about typed-array math: the TypeScript contracts are strict, but the numerical arrays are ordinary arrays.</p>
+<p>Code: <a href="src/core/types.ts">types</a>, <a href="src/core/RegressionTrainer.ts">trainer</a>, <a href="src/core/RegressionFit.ts">fit state</a>, <a href="src/core/helpers.ts">numerical helpers</a>, <a href="app/core/helpers.ts">cost features</a> and <a href="app/core/inferers.ts">prediction adapter</a>.</p>
+<h2>New simple controls</h2>
+<p>The threshold compares fixed inline, fixed worker and both directions of a boundary over n*f. Boundaries use distinct training operation counts. It minimizes mean training elapsed cost. Exact training ties prefer fixed policies before thresholds, and inline before worker. Held-out outcomes are not read while fitting.</p>
+<p>The formula fits a line for each route:</p>
+<pre><code class="language-text">estimated milliseconds = max(0, offset + rate * subjects * factors)
+</code></pre>
+<p>Coefficients use ordinary least squares in milliseconds, unlike the neural log-duration objective. Constant operation counts produce a mean-cost intercept and zero slope. The differing objective is deliberate: controls should challenge the neural model. A line may extrapolate poorly and is not a calibrated physical law.</p>
+<h2>Reports and artifacts</h2>
+<p>Scalar Regression JSON remains version 1. It contains feature/target normalization and hidden/output parameters. Numerical validation and owned snapshots exist; a complete semantic task identity, dataset hash, host profile and calibration envelope do not.</p>
+<p>Completed application reports are version 2. They contain descriptive protocol metadata, feature names, paired raw timings, split labels, fitted controls, both scalar artifacts, per-case choices and regret summaries. The protocol string is not a cryptographic model identity. No new report importer or unknown-JSON classifier is added. Prediction consumes already-owned typed artifacts.</p>
+<h2>Decision accounting</h2>
+<p>For a held-out row, best is the lower observed route median. Total cost is the selected median plus measured selector overhead. Total regret is that cost minus best. Route regret excludes selector overhead. Either route counts as correct on an exact observed tie.</p>
+<p>The summary retains total, mean, median, nearest-rank p95 and maximum regret and every selected route. With six held-out rows, nearest-rank p95 equals the maximum. This is descriptive, not a population-tail estimate.</p>
+<p>Fixed policies have zero modeled selector overhead. Threshold/formula timing covers in-memory selection. Model timing retains the earlier broader region: construction and validation/copying of the predictor, feature calculation and both route predictions. That asymmetry is disclosed. A future reused-predictor benchmark must name a different region, not silently relabel these totals. Fitting and collection are excluded from per-decision totals and remain part of overall experiment duration.</p>
+<h2>What is not learned</h2>
+<p>The model does not create routes, authorize side effects, understand language, infer arbitrary intents or emit calibrated probabilities. The application supplies legal candidates and exact execution. The core does not import agent, reason, browser APIs or Node APIs. Preserve that ownership when adding a real second consumer.</p>
+</section><section id="plan"><p class="print-source">Source: PLAN.md</p><h1>Aligned implementation and research plan</h1>
+<p>The target is a small portable decision-learning capability that improves an Orkestrel operation. The deliverable is a research revision, not a released scheduler. Every stage can stop with a simpler policy.</p>
+<h2>Restore the locked gates</h2>
+<p>Use Node &gt;=22.18 and npm &gt;=11.6, restore the unchanged lockfile, and read the installed Scaffold authority. Run <a href="#handoff">HANDOFF.md's checks</a>. Resolve formatting, lint, type, browser, Study and distribution findings before declaring release readiness. The present environment ran direct-source checks but could not restore the declared toolchain. No dependency constraint was weakened.</p>
+<p>Acceptance: the declared gates pass on revised source; browser and Node reports include all controls and version-2 metadata. Record exact commands, versions and results separately from historical evidence.</p>
+<h2>Establish a useful decision population</h2>
+<p>Keep reason as the deterministic correctness oracle and the existing worker capability as execution machinery. Choose a real workload where parallel computation could repay transfer and queue costs. Vary subjects, definition complexity and actual resource conditions within declared bounds. Do not insert artificial delays into production measurements.</p>
+<p>Collect complete paired costs, preserve raw observations and parity, counterbalance or preregister randomized route order, and collect independent sessions. Split related rows by workload family and session before fitting. Keep repeated measurements together. The current size-group holdout does not prove host/session transfer.</p>
+<p>Compare fixed routes, fitted threshold, affine formula, linear regression and dense model. Fit controls on training data only. Freeze hyperparameters and a minimum useful improvement before confirmation. Define thresholds from development data, not the final outcome.</p>
+<p>Acceptance: real routes trade places; a claimed advantage survives independent evaluation with selector overhead and correctness checks. Report session-level paired differences and uncertainty. If a fixed route or simple control matches within noise, keep it and stop expanding placement learning.</p>
+<h2>Compare compact trees</h2>
+<p>After the decision population is informative, add a bounded tree arm with explicit depth, node count, leaf behavior and artifact limits. Reuse contract at imported boundaries. Train and evaluate in TypeScript. Compare training cost, artifact bytes, cold loading, warm prediction and decision regret.</p>
+<p>Acceptance: the tree earns its implementation surface against existing controls on the frozen protocol. A tree win is a successful outcome; this is not a neural-only project. No tree is implemented in this revision.</p>
+<h2>Add calibrated deferral</h2>
+<p>Create separate training, development, calibration and final-test populations. For costs, compare residual intervals or held-out decision-margin rules. Define refusal for unsupported task, feature range or host profile. Keep fallback in application policy.</p>
+<p>Compare accepted risk, coverage and full cost with no-deferral baselines. Inspect subgroups and changed sessions. Conformal coverage depends on its assumptions, not static types. Do not claim empirical monotonic risk as a theorem.</p>
+<p>Acceptance: untouched data shows useful, nontrivial coverage and acceptable risk. Rejected cases follow a declared deterministic policy. No softmax-on-cost confidence shortcut.</p>
+<h2>Prove reuse with another task</h2>
+<p>Keep features and candidate meaning outside the numerical core. Select one consumer with available labels and downstream value: already-retrieved repository evidence, supported recipes or already-authorized actions. Do not implement all adapters speculatively.</p>
+<p>For evidence ranking, preserve retrieval order as a baseline. Use reviewed relevance labels and hold out repositories or task families, not neighboring snippets. Start with fixed lexical/structural features. Introduce pairwise/listwise training only for a measured deficiency. Charge retrieval and feature cost.</p>
+<p>Acceptance: the mechanism serves genuinely different task semantics, with useful held-out outcomes. Then introduce the smallest task/candidate contract in types.ts and check fleet naming. No predeclared universal predictor interface without its consumer.</p>
+<h2>Connect the correct ecosystem seam</h2>
+<table>
+<thead>
+<tr>
+<th>Capability</th>
+<th>Decision</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>agent tool</td>
+<td>Put a cost predictor inside a validated deterministic tool handler</td>
+</tr>
+<tr>
+<td>agent JudgeInterface</td>
+<td>Support only genuinely trained question semantics; refuse other questions</td>
+</tr>
+<tr>
+<td>reason</td>
+<td>Keep exact evaluation; learning may estimate cost or rank eligible definitions</td>
+</tr>
+<tr>
+<td>interpret</td>
+<td>Preserve synchronous extraction; async encoding is a separate stage</td>
+</tr>
+<tr>
+<td>contract</td>
+<td>Reuse exact guards, shapes and ownership at untrusted boundaries</td>
+</tr>
+<tr>
+<td>study</td>
+<td>Execute real arms, seal evidence, grade separately; preserve failed/unknown results</td>
+</tr>
+<tr>
+<td>worker</td>
+<td>Reuse resources rather than building another pool</td>
+</tr>
+</tbody>
+</table>
+<p>A judge identity must bind task, features, labels, weights, calibration and refusal policy. A protocol string is not enough for answer-cache identity. This semantic envelope is not already implemented.</p>
+<h2>Language and generative expansion</h2>
+<p>Revisit language with representative data that addresses the historical classifier's vocabulary and compositional failures. Compare deterministic parsing and reviewed lexical baselines first. A frozen encoder plus small head or teacher-distilled classifier is a candidate when cheap features plateau. Preserve teacher identity, prompt revision, review and disagreements. Include encoder/tokenizer/index size and latency.</p>
+<p>Generation enters only when necessary outputs cannot be represented as bounded decisions plus code. Keep it at the agent provider seam. ONNX, Transformers.js, WASM and native runtimes are interoperability candidates, not dependencies added here. GPU support requires a whole-batch advantage including initialization and data transfers.</p>
+<h2>Handoff rule</h2>
+<p>Promote a capability with authoritative types, a real consumer, negative controls, independent evaluation, artifact semantics and exact checks. Keep unsupported proposals in this plan. Do not erase failed evidence or infer production utility from synthetic curve fitting.</p>
+</section><section id="verification"><p class="print-source">Source: reports/revision.md</p><h1>Research revision verification — 2026-11-03</h1>
+<p>This is a source handoff with focused checks, not a release-certified build. The public numerical core and dependency lock are unchanged. New application controls, metrics, UI and tests still require the complete locked Scaffold gate chain on a compatible installed toolchain.</p>
+<h2>Checks actually performed</h2>
+<table>
+<thead>
+<tr>
+<th>Check</th>
+<th>Result and boundary</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Native direct-source behavior</td>
+<td>21 passed, 0 failed, 0 skipped on Node 22.16.0: 20 baseline/metric cases and one retrospective replay</td>
+</tr>
+<tr>
+<td>Negative control</td>
+<td>Removing selector overhead from regret caused the named overhead proof to fail; source restored byte-identically; all 21 passed again</td>
+</tr>
+<tr>
+<td>Syntax transpilation</td>
+<td>96 TypeScript files transpiled with TypeScript 5.8.3 and no syntax diagnostics; not a semantic typecheck</td>
+</tr>
+<tr>
+<td>Real Chromium helper check</td>
+<td>Chromium 144.0.7559.96 executed the actual transpiled pure helpers as in-memory ES modules and matched the declared rule, formula, prediction and regret</td>
+</tr>
+<tr>
+<td>Locked dependency installation</td>
+<td>Attempted; blocked by npm devEngines and older Node/npm; registry DNS also unavailable for a separate toolchain install</td>
+</tr>
+<tr>
+<td>Full canonical gates</td>
+<td>Not run: locked formatter/linter, semantic typecheck, build, Vitest/Study, complete browser journeys and package distribution</td>
+</tr>
+</tbody>
+</table>
+<p>The Chromium check did not execute the full application, train the neural model, serve HTTP, run workers or prove device performance. Local HTTP navigation was blocked by this environment's browser policy, so the pure-helper check used in-memory modules instead. No browser or package behavior was replaced by a fake.</p>
+<p>The native resolver only mapped relative .js source specifiers to their existing .ts files. It supplied no fake dependency or replacement implementation. The exercised helper module has no external runtime dependency. Equivalent behavioral assertions are promoted into tests/app/core/helpers.test.ts. The temporary probes are excluded from delivery, as Scaffold requires.</p>
+<p>Raw records: <a href="reports/verification-decisions.txt">native proofs</a>, <a href="reports/verification-mutation.txt">mutation</a>, <a href="reports/verification-browser-helpers.json">browser helper result</a>, <a href="reports/verification-revision.json">syntax and scope</a>, <a href="reports/verification-install.txt">install failure</a>. Tool versions differ from the declared release toolchain; do not equate these checks with that toolchain's gates.</p>
+<h2>Retrospective application of the new controls</h2>
+<p><a href="reports/research-replay.json">research-replay.json</a> records original source hashes, fitted controls, individual selected routes and metric summaries. The archived paired timings were reconstructed without changing their medians. Only archived training rows were used for fitting; held-out outcomes were used for evaluation.</p>
+<p>These data were already inspected in previous development. This is not fresh confirmation, a live scheduler trial or a new hardware benchmark. Selector overhead is deliberately set to zero only to compare route choices. Do not compare these figures with previously reported model overhead as if they were a new complete-cost benchmark.</p>
+<table>
+<thead>
+<tr>
+<th>Archived population</th>
+<th>Inline route total</th>
+<th>Worker route total</th>
+<th>Threshold/formula route total</th>
+<th>Threshold/formula route regret</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Node, six held-out workloads</td>
+<td>36.009316 ms</td>
+<td>110.503735 ms</td>
+<td>36.009316 ms</td>
+<td>0 ms</td>
+</tr>
+<tr>
+<td>Browser, six held-out workloads</td>
+<td>35.300000 ms</td>
+<td>76.700000 ms</td>
+<td>35.300000 ms</td>
+<td>0 ms</td>
+</tr>
+</tbody>
+</table>
+<p>The fitted threshold reduces to fixed-inline in both archives. The affine control chooses inline for every held-out row. The new controls therefore reinforce the existing conclusion: no learned-scheduler deployment is justified for this archived workload.</p>
+<h2>Deliberate adverse fixture</h2>
+<p>The helper tests use artificial costs inline = 4*n and worker = 200+n, with four factors. At n=64, the training-fitted threshold chooses worker and incurs 8 units of route regret; the affine control selects inline. The mistake is retained and asserted. These numbers are test data, not measured milliseconds from a device. This fixture proves the comparison can expose a deficient decision rule; it does not establish a real execution crossover.</p>
+<h2>Source and evidence preservation</h2>
+<p>The manifest, lockfile and every public src/core file are unchanged. All pre-existing files under reports/ and both original evidence archives remain byte-identical to the supplied ZIP. New reports use distinct filenames. The full uploaded research Markdown is also byte-identical. MANIFEST.json and delivery-audit.json record the final identities and packaging checks.</p>
+<p>Historical 797-test and separate Study results remain in the original records. They describe the previous source and were not rerun or recounted as this revision's results. No independent second reviewer is claimed for this revision.</p>
+<h2>Required next verification</h2>
+<p>Restore declared Node/npm versions and run the command chain in <a href="#handoff">HANDOFF.md</a>. Apply canonical formatting as needed; fix actual lint/type/build findings rather than suppressing them. Run the revised browser comparison and export a version-2 result on a real machine. Only then promote the source as fully gate-verified. New independent-session data is required before any policy-performance claim.</p>
+</section><section id="sources"><p class="print-source">Source: research/sources.md</p><h1>Sources and provenance</h1>
+<p>The supplied <a href="research/deep-research-report.md">deep-research-report.md</a> is preserved unchanged. Original Deep Research citation tokens depend on that session; they are not independently resolvable links in a standalone archive. They were not silently replaced with invented references.</p>
+<p>The sources below were checked during this revision through official public material or connected GitHub reads. This is focused application of the supplied report, not another exhaustive review. No source's performance numbers are represented as measurements of this project.</p>
+<table>
+<thead>
+<tr>
+<th>ID</th>
+<th>Source</th>
+<th>Support</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>S1</td>
+<td><a href="https://docs.typesafe.ai/introduction">TypeSafe introduction</a></td>
+<td>State, typed questions and probability-oriented interface; vendor material, not a tiny local architecture disclosure</td>
+</tr>
+<tr>
+<td>S2</td>
+<td><a href="https://papers.nips.cc/paper_files/paper/2022/hash/0378c7692da36807bdec87ab043cdadc-Abstract.html">Why do tree-based models still outperform deep learning on typical tabular data?</a></td>
+<td>Strong motivation to include trees; not a universal guarantee</td>
+</tr>
+<tr>
+<td>S3</td>
+<td><a href="https://arxiv.org/abs/2410.24210">TabM</a></td>
+<td>MLP ensemble research; distinct from this project's plain MLP</td>
+</tr>
+<tr>
+<td>S4</td>
+<td><a href="https://research.google/pubs/a-learned-performance-model-for-tensor-processing-units/">A Learned Performance Model for Tensor Processing Units</a></td>
+<td>Evaluate predictions through downstream decisions, not loss alone</td>
+</tr>
+<tr>
+<td>S5</td>
+<td><a href="https://arxiv.org/abs/2107.07511">A Gentle Introduction to Conformal Prediction</a></td>
+<td>Prediction sets/intervals and their assumptions</td>
+</tr>
+<tr>
+<td>S6</td>
+<td><a href="https://github.com/orkestrel/scaffold/blob/1f73afbf3bdc93a54669af8e976eeb62ba52a11b/AGENTS.md">Pinned Scaffold AGENTS.md</a></td>
+<td>Types-first, centralized files, host boundaries and ecosystem reuse</td>
+</tr>
+</tbody>
+</table>
+<p>Architecture, TypeScript, patterns and testing rules were read at the same Scaffold commit. Installed 0.0.122 authority remains decisive; the report's sample APIs are illustrative, not canonical.</p>
+<h2>Report-derived proposals not reproduced here</h2>
+<p>Handwired numerical programs, SetFit-style encoder heads, distillation, selective classification, TinyML, MobileLLM, ONNX Runtime Web, Transformers.js, SafeTensors, GGUF and WebGPU are discussed in the raw report. Their results were not rerun. No implementation or transferred performance claim is added here.</p>
+<p>Exact contemporary API versions, browser support and standards status must be rechecked when choosing a backend. The supplied report's status statements should not be promoted into implementation facts without checking the official source then.</p>
+<h2>Local evidence</h2>
+<p>Archived measurements and numerical Study evidence remain in reports/. The new <a href="reports/research-replay.json">retrospective replay</a> uses original paired timings and split membership. It is not fresh performance data. <a href="#verification">Revision verification</a> identifies current checks and pending gates.</p>
+</section><p class="footer">No remote scripts, fonts, analytics or model services are used by this handbook.</p></main></body></html>

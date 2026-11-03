@@ -1,0 +1,832 @@
+--- a/app/browser/CostApplication.ts
++++ b/app/browser/CostApplication.ts
+@@ -184,7 +184,7 @@
+ 		const snapshot = this.#session?.snapshot
+ 		if (snapshot === undefined || snapshot.rows.length === 0) return
+ 		const payload = snapshot.result ?? {
+-			version: 1,
++			version: 2,
+ 			method: 'incomplete',
+ 			phase: snapshot.phase,
+ 			profile: this.#profile,
+@@ -417,7 +417,7 @@
+ 			'evaluation-count',
+ 			`${result.rows.filter((row) => row.split === 'test').length} held-out workloads`,
+ 		)
+-		const maximum = Math.max(Number.EPSILON, ...result.metrics.map((metric) => metric.duration))
++		const maximum = Math.max(Number.EPSILON, ...result.metrics.map((metric) => metric.regret))
+ 		readCostElement<HTMLElement>(this.#root, '#comparison-bars').replaceChildren(
+ 			...result.metrics.map((metric) => {
+ 				const row = document.createElement('div')
+@@ -426,36 +426,36 @@
+ 				label.textContent = COST_POLICY_LABELS[metric.policy]
+ 				const detail = document.createElement('span')
+ 				detail.className = 'policy-details'
+-				detail.textContent = `${metric.correct}/${metric.count} fastest routes`
++				detail.textContent = `${metric.correct}/${metric.count} fastest routes · total ${formatCostDuration(metric.duration)} · route regret ${formatCostDuration(metric.route)} · overhead ${formatCostDuration(metric.overhead)}`
+ 				label.append(detail)
+ 				const track = document.createElement('div')
+ 				track.className = 'bar-track'
+ 				track.setAttribute('aria-hidden', 'true')
+ 				const bar = document.createElement('div')
+ 				bar.className = `bar ${metric.policy === 'worker' ? 'worker' : metric.policy === 'dense' ? 'learned' : 'baseline'}`
+-				bar.style.width = `${(metric.duration / maximum) * 100}%`
++				bar.style.width = `${(metric.regret / maximum) * 100}%`
+ 				track.append(bar)
+ 				const value = document.createElement('strong')
+ 				value.className = 'mono'
+-				value.textContent = formatCostDuration(metric.duration)
+-				value.title = `Feature and prediction overhead: ${formatCostDuration(metric.overhead)}. Regret including overhead: ${formatCostDuration(metric.regret)}.`
++				value.textContent = formatCostDuration(metric.regret)
++				value.title = `Mean regret: ${formatCostDuration(metric.mean)}. Median: ${formatCostDuration(metric.median)}. Nearest-rank p95: ${formatCostDuration(metric.p95)}. Maximum: ${formatCostDuration(metric.maximum)}.`
+ 				row.append(label, track, value)
+ 				return row
+ 			}),
+ 		)
+ 		const dense = result.metrics.find((metric) => metric.policy === 'dense')
+-		const fixed = Math.min(
++		const baseline = Math.min(
+ 			...result.metrics
+-				.filter((metric) => metric.policy === 'inline' || metric.policy === 'worker')
++				.filter((metric) => metric.policy !== 'linear' && metric.policy !== 'dense')
+ 				.map((metric) => metric.duration),
+ 		)
+ 		this.#text(
+ 			'comparison-verdict',
+ 			dense === undefined
+ 				? 'The completed result contains no dense model metric.'
+-				: dense.duration < fixed
+-					? `The small dense model selected ${formatCostDuration(fixed - dense.duration)} less total measured time than the better fixed policy in this run.`
+-					: `The better fixed policy used ${formatCostDuration(dense.duration - fixed)} less total measured time than the small dense model in this run. Keep the baseline.`,
++				: dense.duration < baseline
++					? `The small dense model selected ${formatCostDuration(baseline - dense.duration)} less total replay time than the best displayed baseline in this run. Confirm on independent sessions before deployment.`
++					: `The best displayed baseline used ${formatCostDuration(dense.duration - baseline)} less total replay time than the small dense model in this run. Keep the baseline.`,
+ 		)
+ 	}
+ 
+--- a/app/browser/constants.ts
++++ b/app/browser/constants.ts
+@@ -23,13 +23,15 @@
+  */
+ export const COST_SVG_NAMESPACE = 'http://www.w3.org/2000/svg'
+ 
+-/** Names the four policies in the browser's measured comparison.
++/** Names the fixed, fitted-rule, formula, and model controls in the measured comparison.
+  * @example
+  * COST_POLICY_LABELS.dense // 'Small dense'
+  */
+ export const COST_POLICY_LABELS = Object.freeze({
+ 	inline: 'Always inline',
+ 	worker: 'Always workers',
++	threshold: 'Fitted threshold',
++	formula: 'Cost formula',
+ 	linear: 'Linear model',
+ 	dense: 'Small dense',
+ })
+--- a/app/browser/index.html
++++ b/app/browser/index.html
+@@ -32,6 +32,11 @@
+ 						Measure equivalent work inline and in browser workers. Train a TypeScript model on this
+ 						device, then inspect whether its choices improve on a baseline.
+ 					</p>
++					<p class="chart-caption">
++						Model: 5 numerical features → 8 tanh units → 1 log-cost estimate; 57 learned
++						parameters. Linear control: 6 parameters. These are cost estimates, not
++						Jev-like probabilities or language understanding.
++					</p>
+ 				</div>
+ 				<dl class="profile">
+ 					<div>
+@@ -200,14 +205,15 @@
+ 					<div
+ 						id="comparison-bars"
+ 						class="comparison-bars"
+-						aria-label="Selected measured time by policy"
++						aria-label="Regret including decision overhead by policy"
+ 					></div>
+ 					<p id="comparison-verdict" class="comparison-verdict"></p>
+ 				</div>
+ 				<p id="comparison-caption" class="chart-caption">
+-					Selected measured time adds each policy's selected held-out median and its measured
+-					feature and prediction overhead. This paired replay is evidence from one run, not a live
+-					routing benchmark or a statistically established winner.
++					Bars show total regret: selected held-out median minus the faster observed route, plus
++					decision overhead. Thresholds and cost formulas fit training rows only. Fixed policies
++					have zero modeled selection overhead. This is paired replay from one session, not a live
++					routing benchmark. No confidence or calibrated acceptance rate is claimed.
+ 				</p>
+ 			</section>
+ 			<div class="detail-grid">
+--- a/app/core/CostStudy.ts
++++ b/app/core/CostStudy.ts
+@@ -2,12 +2,14 @@
+ import type {
+ 	CostEvent,
+ 	CostExecutorInterface,
++	CostFormula,
+ 	CostMetric,
+ 	CostModel,
+ 	CostPair,
+ 	CostPolicy,
+ 	CostResult,
+ 	CostRow,
++	CostRule,
+ 	CostSelection,
+ 	CostStudyOptions,
+ 	CostTraining,
+@@ -16,15 +18,20 @@
+ 	CostWork,
+ } from './types.js'
+ import { RegressionTrainer, cloneRegression } from '@src/core'
+-import { COST_EPOCHS, COST_FEATURES, COST_REPETITIONS } from './constants.js'
++import { COST_EPOCHS, COST_FEATURES, COST_PROTOCOL, COST_REPETITIONS } from './constants.js'
+ import { CostEngine } from './CostEngine.js'
+ import { CostError } from './errors.js'
+ import {
+ 	buildCostCases,
+ 	buildCostRow,
++	buildCostSelection,
+ 	buildCostWork,
+ 	computeCostFeatures,
++	fitCostLine,
++	fitCostRule,
+ 	matchesCostResults,
++	predictCostFormula,
++	selectCostRule,
+ 	summarizeCostSelections,
+ } from './helpers.js'
+ import { predictCosts } from './inferers.js'
+@@ -84,15 +91,24 @@
+ 				])
+ 			const linear = yield* this.#train('linear', 0, samples, signal)
+ 			const dense = yield* this.#train('dense', 8, samples, signal)
++			const baselines = Object.freeze({
++				threshold: fitCostRule(rows),
++				formula: Object.freeze({
++					inline: fitCostLine(rows, 'inline'),
++					worker: fitCostLine(rows, 'worker'),
++				}),
++			})
+ 			const held = rows.filter((row) => row.split === 'test')
+ 			const metrics = Object.freeze([
+ 				this.#gradeFixed('inline', held),
+ 				this.#gradeFixed('worker', held),
++				...this.#gradeControls(held, baselines.threshold, baselines.formula),
+ 				this.#gradeModel('linear', linear.artifact, held),
+ 				this.#gradeModel('dense', dense.artifact, held),
+ 			])
+ 			const result: CostResult = Object.freeze({
+-				version: 1,
++				version: 2,
++				protocol: COST_PROTOCOL,
+ 				method: 'paired-replay',
+ 				profile: this.#profile,
+ 				date: new Date().toISOString(),
+@@ -105,6 +121,7 @@
+ 					linear: cloneRegression(linear.artifact),
+ 					dense: cloneRegression(dense.artifact),
+ 				}),
++				baselines,
+ 				parity: true,
+ 			})
+ 			signal.throwIfAborted()
+@@ -173,12 +190,26 @@
+ 	#gradeFixed(venue: CostVenue, rows: readonly CostRow[]): CostMetric {
+ 		return summarizeCostSelections(
+ 			venue,
+-			rows.map((row) => {
+-				const duration = row[venue]
+-				const best = Math.min(row.inline, row.worker)
+-				return { duration, regret: duration - best, overhead: 0, correct: duration === best }
+-			}),
++			rows.map((row) => buildCostSelection(row, venue, 0)),
+ 		)
++	}
++
++	#gradeControls(
++		rows: readonly CostRow[],
++		rule: CostRule,
++		formula: CostFormula,
++	): readonly CostMetric[] {
++		return ['threshold', 'formula'].map((policy) => {
++			const selections = rows.map((row) => {
++				const started = performance.now()
++				const choice =
++					policy === 'threshold'
++						? selectCostRule(rule, row.count, row.factors)
++						: predictCostFormula(formula, row.count, row.factors).choice
++				return buildCostSelection(row, choice, performance.now() - started)
++			})
++			return summarizeCostSelections(policy === 'threshold' ? 'threshold' : 'formula', selections)
++		})
+ 	}
+ 
+ 	#gradeModel(policy: CostPolicy, artifact: Regression, rows: readonly CostRow[]): CostMetric {
+@@ -186,14 +217,7 @@
+ 			const started = performance.now()
+ 			const prediction = predictCosts(artifact, row.count, row.factors)
+ 			const overhead = performance.now() - started
+-			const duration = row[prediction.choice]
+-			const best = Math.min(row.inline, row.worker)
+-			return {
+-				duration: duration + overhead,
+-				regret: duration - best + overhead,
+-				overhead,
+-				correct: duration === best,
+-			}
++			return buildCostSelection(row, prediction.choice, overhead)
+ 		})
+ 		return summarizeCostSelections(policy, selections)
+ 	}
+--- a/app/core/constants.ts
++++ b/app/core/constants.ts
+@@ -5,7 +5,24 @@
+ export const COST_MODELS = Object.freeze(['linear', 'dense'] as const)
+ 
+ /** Lists the fixed and fitted policies compared by this pilot. */
+-export const COST_POLICIES = Object.freeze(['inline', 'worker', 'linear', 'dense'] as const)
++export const COST_POLICIES = Object.freeze([
++	'inline',
++	'worker',
++	'threshold',
++	'formula',
++	'linear',
++	'dense',
++] as const)
++
++/** Identifies the decision protocol independently of the scalar artifact version. */
++export const COST_PROTOCOL = Object.freeze({
++	id: 'reason-cost-v2',
++	objective: 'selected milliseconds plus decision overhead',
++	target: 'log1p(milliseconds)',
++	selection: 'models/formula: minimum cost with inline ties; threshold: training-cost minimizer',
++	split: 'subject-count groups; train 8,32,128; test 64,256',
++	calibration: 'not fitted; point estimates are not probabilities',
++})
+ 
+ /** Lists the failure conditions emitted by the application. */
+ export const COST_ERRORS = Object.freeze(['INPUT', 'PARITY', 'STATE', 'WORKER'] as const)
+--- a/app/core/helpers.ts
++++ b/app/core/helpers.ts
+@@ -1,7 +1,11 @@
+ import type {
+ 	CostCase,
++	CostFormula,
++	CostLine,
+ 	CostPair,
++	CostPrediction,
+ 	CostRow,
++	CostRule,
+ 	CostSelection,
+ 	CostMetric,
+ 	CostPolicy,
+@@ -9,7 +13,7 @@
+ 	CostWork,
+ } from './types.js'
+ import type { QuantitativeDefinition } from '@orkestrel/reason'
+-import { COST_COUNTS, COST_FACTORS, COST_FIELDS, COST_HOLDOUT } from './constants.js'
++import { COST_COUNTS, COST_FACTORS, COST_FIELDS, COST_HOLDOUT, COST_VENUES } from './constants.js'
+ import { CostError } from './errors.js'
+ 
+ /** Builds the declared cases with complete size groups held out from fitting. */
+@@ -178,12 +182,177 @@
+ 	policy: CostPolicy,
+ 	selections: readonly CostSelection[],
+ ): CostMetric {
++	if (
++		selections.length === 0 ||
++		Array.from(selections).some(
++			(selection) =>
++				selection === undefined ||
++				![selection.duration, selection.regret, selection.overhead].every(
++					(value) => Number.isFinite(value) && value >= 0,
++				) ||
++				selection.regret < selection.overhead ||
++				selection.duration < selection.regret,
++		)
++	)
++		throw new CostError('Replay needs nonempty finite selections with consistent costs.', 'INPUT')
++	const ordered = selections
++		.map((selection) => selection.regret)
++		.toSorted((left, right) => left - right)
++	const maximum = ordered.at(-1)
++	const p95 = ordered[Math.ceil(ordered.length * 0.95) - 1]
++	if (maximum === undefined || p95 === undefined)
++		throw new CostError('Replay has no regret observations.', 'STATE')
++	const regret = selections.reduce((sum, selection) => sum + selection.regret, 0)
++	const duration = selections.reduce((sum, selection) => sum + selection.duration, 0)
++	const overhead = selections.reduce((sum, selection) => sum + selection.overhead, 0)
++	if (![regret, duration, overhead].every(Number.isFinite))
++		throw new CostError('Replay totals exceeded the numerical range.', 'INPUT')
+ 	return Object.freeze({
+ 		policy,
+-		duration: selections.reduce((sum, selection) => sum + selection.duration, 0),
+-		regret: selections.reduce((sum, selection) => sum + selection.regret, 0),
+-		overhead: selections.reduce((sum, selection) => sum + selection.overhead, 0),
++		duration,
++		regret,
++		overhead,
+ 		correct: selections.filter((selection) => selection.correct).length,
+ 		count: selections.length,
++		route: selections.reduce((sum, selection) => sum + selection.regret - selection.overhead, 0),
++		mean: regret / selections.length,
++		median: computeCostMedian(ordered),
++		p95,
++		maximum,
++		selections: Object.freeze(selections.map((selection) => Object.freeze({ ...selection }))),
+ 	})
+ }
++
++/** Reads only training observations; test timings cannot influence fitted controls. */
++export function readCostTraining(rows: readonly CostRow[]): readonly CostRow[] {
++	if (Array.from(rows).some((row) => row === undefined))
++		throw new CostError('Training observations must form a dense collection.', 'INPUT')
++	const training = rows.filter((row) => row.split === 'train')
++	if (
++		training.length === 0 ||
++		training.some(
++			(row) =>
++				!Number.isSafeInteger(row.count) ||
++				row.count < 1 ||
++				row.count > 512 ||
++				!Number.isSafeInteger(row.factors) ||
++				row.factors < 1 ||
++				row.factors > 48 ||
++				![row.inline, row.worker].every((value) => Number.isFinite(value) && value >= 0),
++		)
++	)
++		throw new CostError(
++			'Baselines need bounded training workloads and finite nonnegative timings.',
++			'INPUT',
++		)
++	return Object.freeze(training)
++}
++
++/** Selects a legal route from a fitted rule without reading any measured outcome. */
++export function selectCostRule(rule: CostRule, count: number, factors: number): CostVenue {
++	if (
++		!Number.isSafeInteger(count) ||
++		count < 1 ||
++		count > 512 ||
++		!Number.isSafeInteger(factors) ||
++		factors < 1 ||
++		factors > 48
++	)
++		throw new CostError('Rule selection needs bounded integer workload dimensions.', 'INPUT')
++	return rule.strategy === 'fixed'
++		? rule.choice
++		: count * factors <= rule.limit
++			? rule.lower
++			: rule.upper
++}
++
++/** Fits a cost-minimizing threshold, admitting fixed policies and both boundary orientations. */
++export function fitCostRule(rows: readonly CostRow[]): CostRule {
++	const training = readCostTraining(rows)
++	const limits = [...new Set(training.map((row) => row.count * row.factors))]
++		.toSorted((left, right) => left - right)
++		.slice(0, -1)
++	const candidates: readonly CostRule[] = [
++		{ strategy: 'fixed', choice: 'inline' },
++		{ strategy: 'fixed', choice: 'worker' },
++		...limits.flatMap((limit) =>
++			COST_VENUES.map((lower): CostRule => ({
++				strategy: 'threshold',
++				limit,
++				lower,
++				upper: lower === 'inline' ? 'worker' : 'inline',
++			})),
++		),
++	]
++	const chosen = candidates
++		.map((rule) => ({
++			rule,
++			cost: training.reduce(
++				(sum, row) => sum + row[selectCostRule(rule, row.count, row.factors)] / training.length,
++				0,
++			),
++		}))
++		.toSorted((left, right) => left.cost - right.cost)[0]
++	if (chosen === undefined) throw new CostError('No baseline rule was fitted.', 'STATE')
++	return Object.freeze(chosen.rule)
++}
++
++/** Fits one ordinary least-squares line over operation count using training rows only. */
++export function fitCostLine(rows: readonly CostRow[], venue: CostVenue): CostLine {
++	const training = readCostTraining(rows)
++	const mean = training.reduce((sum, row) => sum + row.count * row.factors / training.length, 0)
++	const duration = training.reduce((sum, row) => sum + row[venue] / training.length, 0)
++	const variance = training.reduce(
++		(sum, row) => sum + (row.count * row.factors - mean) ** 2 / training.length,
++		0,
++	)
++	const covariance = training.reduce(
++		(sum, row) =>
++			sum + ((row.count * row.factors - mean) * (row[venue] - duration)) / training.length,
++		0,
++	)
++	const rate = variance === 0 ? 0 : covariance / variance
++	const offset = duration - rate * mean
++	if (!Number.isFinite(rate) || !Number.isFinite(offset))
++		throw new CostError('Cost-line fitting exceeded the numerical range.', 'INPUT')
++	return Object.freeze({ offset, rate })
++}
++
++/** Predicts costs from the affine control; negative extrapolations are clipped to zero. */
++export function predictCostFormula(
++	formula: CostFormula,
++	count: number,
++	factors: number,
++): CostPrediction {
++	if (
++		!Number.isSafeInteger(count) ||
++		count < 1 ||
++		count > 512 ||
++		!Number.isSafeInteger(factors) ||
++		factors < 1 ||
++		factors > 48
++	)
++		throw new CostError('Formula prediction needs bounded integer workload dimensions.', 'INPUT')
++	const inline = Math.max(0, formula.inline.offset + formula.inline.rate * count * factors)
++	const worker = Math.max(0, formula.worker.offset + formula.worker.rate * count * factors)
++	if (!Number.isFinite(inline) || !Number.isFinite(worker))
++		throw new CostError('Cost-formula prediction exceeded the numerical range.', 'INPUT')
++	return Object.freeze({ inline, worker, choice: inline <= worker ? 'inline' : 'worker' })
++}
++
++/** Charges decision overhead once and records the oracle-relative route outcome. */
++export function buildCostSelection(
++	row: CostRow,
++	choice: CostVenue,
++	overhead: number,
++): CostSelection {
++	if (![row.inline, row.worker, overhead].every((value) => Number.isFinite(value) && value >= 0))
++		throw new CostError('Replay needs finite nonnegative timings and decision overhead.', 'INPUT')
++	const observed = row[choice]
++	const best = Math.min(row.inline, row.worker)
++	const duration = observed + overhead
++	const regret = observed - best + overhead
++	if (!Number.isFinite(duration) || !Number.isFinite(regret))
++		throw new CostError('Replay cost exceeded the numerical range.', 'INPUT')
++	return Object.freeze({ id: row.id, choice, duration, regret, overhead, correct: observed === best })
++}
+--- a/app/core/types.ts
++++ b/app/core/types.ts
+@@ -1,6 +1,12 @@
+ import type { QuantitativeDefinition, ReasonResult, Subject } from '@orkestrel/reason'
+ import type { Regression } from '@src/core'
+-import type { COST_ERRORS, COST_MODELS, COST_POLICIES, COST_VENUES } from './constants.js'
++import type {
++	COST_ERRORS,
++	COST_MODELS,
++	COST_POLICIES,
++	COST_PROTOCOL,
++	COST_VENUES,
++} from './constants.js'
+ 
+ /** Names an eligible execution location. */
+ export type CostVenue = (typeof COST_VENUES)[number]
+@@ -81,8 +87,32 @@
+ 	readonly choice: CostVenue
+ }
+ 
++/** Carries a fixed route or a training-fitted boundary over subjects times factors. */
++export type CostRule =
++	| { readonly strategy: 'fixed'; readonly choice: CostVenue }
++	| {
++			readonly strategy: 'threshold'
++			readonly limit: number
++			readonly lower: CostVenue
++			readonly upper: CostVenue
++	  }
++
++/** Carries a fitted elapsed-cost line in untransformed milliseconds. */
++export interface CostLine {
++	readonly offset: number
++	readonly rate: number
++}
++
++/** Carries independent training-fitted affine cost formulas for the legal routes. */
++export interface CostFormula {
++	readonly inline: CostLine
++	readonly worker: CostLine
++}
++
+ /** Carries one policy's choice over an already measured held-out workload. */
+ export interface CostSelection {
++	readonly id: string
++	readonly choice: CostVenue
+ 	readonly duration: number
+ 	readonly regret: number
+ 	readonly overhead: number
+@@ -97,11 +127,18 @@
+ 	readonly overhead: number
+ 	readonly correct: number
+ 	readonly count: number
++	readonly route: number
++	readonly mean: number
++	readonly median: number
++	readonly p95: number
++	readonly maximum: number
++	readonly selections: readonly CostSelection[]
+ }
+ 
+ /** Carries the frozen output of a completed study. */
+ export interface CostResult {
+-	readonly version: 1
++	readonly version: 2
++	readonly protocol: typeof COST_PROTOCOL
+ 	readonly method: 'paired-replay'
+ 	readonly profile: string
+ 	readonly date: string
+@@ -113,6 +150,10 @@
+ 	readonly artifacts: {
+ 		readonly linear: Regression
+ 		readonly dense: Regression
++	}
++	readonly baselines: {
++		readonly threshold: CostRule
++		readonly formula: CostFormula
+ 	}
+ 	readonly parity: true
+ }
+--- a/tests/app/browser/CostApplication.test.ts
++++ b/tests/app/browser/CostApplication.test.ts
+@@ -53,7 +53,7 @@
+ 			expect(fixture.host.querySelector('#evaluation-count')?.textContent).toBe(
+ 				'6 held-out workloads',
+ 			)
+-			expect(fixture.host.querySelectorAll('#comparison-bars .comparison-row')).toHaveLength(4)
++			expect(fixture.host.querySelectorAll('#comparison-bars .comparison-row')).toHaveLength(6)
+ 			expect(fixture.host.querySelectorAll('#loss-chart path')).toHaveLength(2)
+ 			fixture.application.inspect()
+ 			expect(fixture.host.querySelector('#predict-choice')?.textContent).toContain(
+--- a/tests/app/browser/integration.test.ts
++++ b/tests/app/browser/integration.test.ts
+@@ -101,6 +101,10 @@
+ 			expect(readPage()).toContain('Always workers')
+ 			expect(readPage()).toContain('Linear model')
+ 			expect(readPage()).toContain('Small dense')
++			expect(readPage()).toContain('Fitted threshold')
++			expect(readPage()).toContain('Cost formula')
++			expect(readPage()).toContain('route regret')
++			expect(readPage()).toContain('No confidence or calibrated acceptance rate is claimed.')
+ 			expect(readPage()).not.toContain('No observations collected.')
+ 			expect(readPage()).not.toContain('No study collected')
+ 			expect(readRefusal('button', 'Export result')).toBeUndefined()
+--- a/tests/app/core/helpers.test.ts
++++ b/tests/app/core/helpers.test.ts
+@@ -1,7 +1,14 @@
+-import type { CostCase, CostVenue } from '@app/core'
++import type { CostCase, CostRow, CostSelection, CostVenue } from '@app/core'
+ import { describe, expect, it } from 'vitest'
++import { buildDecisionRows } from '../../setupDecisions.js'
+ import {
+ 	buildCostCases,
++	buildCostSelection,
++	fitCostLine,
++	fitCostRule,
++	predictCostFormula,
++	readCostTraining,
++	selectCostRule,
+ 	buildCostRow,
+ 	buildCostWork,
+ 	computeCostFeatures,
+@@ -119,9 +126,162 @@
+ 	it('charges measured decision overhead to paired replay totals', () => {
+ 		expect(
+ 			summarizeCostSelections('dense', [
+-				{ duration: 4.2, regret: 1.2, overhead: 0.2, correct: false },
+-				{ duration: 2.1, regret: 0.1, overhead: 0.1, correct: true },
++				{ id: 'slow', choice: 'worker', duration: 4.2, regret: 1.2, overhead: 0.2, correct: false },
++				{ id: 'fast', choice: 'inline', duration: 2.1, regret: 0.1, overhead: 0.1, correct: true },
+ 			]),
+ 		).toMatchObject({ policy: 'dense', duration: 6.300000000000001, correct: 1, count: 2 })
+ 	})
+ })
++
++it('the declared paired fixture has untouched test size groups', () => {
++	const rows = buildDecisionRows()
++	expect(readCostTraining(rows).map((row) => row.count)).toEqual([8, 32, 128])
++	expect(rows.filter((row) => row.split === 'test').map((row) => row.count)).toEqual([64, 256])
++})
++
++it('the threshold fits cost and exposes an imperfect withheld boundary', () => {
++	const rows = buildDecisionRows()
++	const rule = fitCostRule(rows)
++	expect(rule).toEqual({ strategy: 'threshold', limit: 128, lower: 'inline', upper: 'worker' })
++	expect(selectCostRule(rule, 32, 4)).toBe('inline')
++	expect(selectCostRule(rule, 64, 4)).toBe('worker')
++	const held = rows.find((row) => row.count === 64)
++	if (held === undefined) throw new Error('The declared held-out case is missing.')
++	expect(buildCostSelection(held, selectCostRule(rule, 64, 4), 0).regret).toBe(8)
++})
++
++it('the threshold admits reverse orientations rather than assuming bigger means parallel', () => {
++	const rows = buildDecisionRows().map((row) => ({ ...row, inline: row.worker, worker: row.inline }))
++	expect(fitCostRule(rows)).toEqual({ strategy: 'threshold', limit: 128, lower: 'worker', upper: 'inline' })
++})
++
++it('exact training ties prefer the simpler fixed-inline policy', () => {
++	const rows = buildDecisionRows().map((row) => ({ ...row, worker: row.inline }))
++	expect(fitCostRule(rows)).toEqual({ strategy: 'fixed', choice: 'inline' })
++})
++
++it('a uniformly faster worker route can win without a numeric sentinel threshold', () => {
++	const rows = buildDecisionRows().map((row) => ({ ...row, worker: 0 }))
++	expect(fitCostRule(rows)).toEqual({ strategy: 'fixed', choice: 'worker' })
++})
++
++it('fitted rules are independent of row ordering and caller mutation', () => {
++	const rows = buildDecisionRows()
++	const before = JSON.stringify(rows)
++	const rule = fitCostRule(rows)
++	expect(rule).toEqual(fitCostRule(rows.toReversed()))
++	expect(JSON.stringify(rows)).toBe(before)
++	expect(Object.isFrozen(rule)).toBeTruthy()
++})
++
++it('test outcomes are never read by baseline fitting', () => {
++	const rows = buildDecisionRows()
++	const poisoned = rows.map((row) => row.split === 'train' ? row : Object.defineProperties(
++		{ ...row },
++		{
++			inline: { get() { throw new Error('Test outcome leakage') } },
++			worker: { get() { throw new Error('Test outcome leakage') } },
++		},
++	))
++	expect(fitCostRule(poisoned)).toEqual(fitCostRule(rows))
++	expect(fitCostLine(poisoned, 'inline')).toEqual(fitCostLine(rows, 'inline'))
++	expect(fitCostLine(poisoned, 'worker')).toEqual(fitCostLine(rows, 'worker'))
++})
++
++it('missing training data is rejected rather than fitted from test rows', () => {
++	expect(() => fitCostRule([])).toThrow(/training workloads/)
++	expect(() => fitCostLine(buildDecisionRows().filter((row) => row.split === 'test'), 'inline')).toThrow(/training workloads/)
++})
++
++it('sparse observation collections cannot silently drop missing cases', () => {
++	expect(() => readCostTraining(new Array<CostRow>(2))).toThrow(/dense collection/)
++})
++
++it('nonfinite or negative training costs are refused', () => {
++	for (const value of [NaN, Infinity, -1]) {
++		expect(() => fitCostRule(buildDecisionRows().map((row) => ({ ...row, inline: value })))).toThrow(/finite nonnegative/)
++	}
++})
++
++it('bounded dimensions are enforced before a baseline is fitted', () => {
++	for (const count of [0, 513, 1.5, Infinity]) {
++		expect(() => fitCostLine(buildDecisionRows().map((row) => ({ ...row, count })), 'inline')).toThrow(/bounded training/)
++	}
++})
++
++it('the affine baseline recovers an independent linear cost surface', () => {
++	const rows = buildDecisionRows()
++	const formula = { inline: fitCostLine(rows, 'inline'), worker: fitCostLine(rows, 'worker') }
++	expect(Math.abs(formula.inline.offset) < 1e-10).toBeTruthy()
++	expect(Math.abs(formula.inline.rate - 1) < 1e-10).toBeTruthy()
++	expect(Math.abs(formula.worker.offset - 200) < 1e-10).toBeTruthy()
++	expect(Math.abs(formula.worker.rate - 0.25) < 1e-10).toBeTruthy()
++	expect(predictCostFormula(formula, 64, 4).choice).toBe('inline')
++	expect(predictCostFormula(formula, 256, 4).choice).toBe('worker')
++	expect(Object.isFrozen(formula.inline)).toBeTruthy()
++})
++
++it('constant work counts produce a mean-cost intercept and zero slope', () => {
++	const rows = buildDecisionRows().map((row) => ({ ...row, count: 8, split: 'train' as const }))
++	const line = fitCostLine(rows, 'inline')
++	expect(line.rate).toBe(0)
++	expect(line.offset).toBe(rows.reduce((sum, row) => sum + row.inline / rows.length, 0))
++})
++
++it('the formula and rule survive JSON restoration', () => {
++	const rows = buildDecisionRows()
++	const formula = { inline: fitCostLine(rows, 'inline'), worker: fitCostLine(rows, 'worker') }
++	expect(JSON.parse(JSON.stringify(formula))).toEqual(formula)
++	expect(JSON.parse(JSON.stringify(fitCostRule(rows)))).toEqual(fitCostRule(rows))
++})
++
++it('formula predictions are nonnegative point estimates, never probability scores', () => {
++	const prediction = predictCostFormula({ inline: { offset: -10, rate: 0 }, worker: { offset: -1, rate: 0 } }, 8, 4)
++	expect(prediction).toEqual({ inline: 0, worker: 0, choice: 'inline' })
++	expect('confidence' in prediction).toBe(false)
++})
++
++it('invalid dimensions and overflow fail before a route estimate is returned', () => {
++	const rule = fitCostRule(buildDecisionRows())
++	expect(() => selectCostRule(rule, 1.5, 4)).toThrow(/bounded integer/)
++	expect(() => predictCostFormula({ inline: { offset: 0, rate: 1 }, worker: { offset: 1, rate: 1 } }, 8, 49)).toThrow(/bounded integer/)
++	expect(() => predictCostFormula({ inline: { offset: Number.MAX_VALUE, rate: Number.MAX_VALUE }, worker: { offset: 1, rate: 0 } }, 8, 4)).toThrow(/numerical range/)
++})
++
++it('decision overhead is charged exactly once and route errors remain separate', () => {
++	const row = buildCostRow({ id: 'held', family: 'held', split: 'test', count: 64, factors: 4 }, [{ inline: 2, worker: 5, order: ['inline', 'worker'] }])
++	expect(buildCostSelection(row, 'worker', 0.25)).toEqual({ id: 'held', choice: 'worker', duration: 5.25, regret: 3.25, overhead: 0.25, correct: false })
++	const metric = summarizeCostSelections('formula', [buildCostSelection(row, 'worker', 0.25), buildCostSelection(row, 'inline', 0.25)])
++	expect(metric.route).toBe(3)
++	expect(metric.overhead).toBe(0.5)
++	expect(metric.regret).toBe(3.5)
++	expect(metric.duration).toBe(7.5)
++	expect(metric.correct).toBe(1)
++	expect(metric.mean).toBe(1.75)
++	expect(metric.median).toBe(1.75)
++	expect(metric.p95).toBe(3.25)
++	expect(metric.maximum).toBe(3.25)
++	expect(Object.isFrozen(metric.selections)).toBeTruthy()
++	expect(metric.selections.every(Object.isFrozen)).toBeTruthy()
++})
++
++it('nearest-rank p95 is descriptive and equals the maximum on a small evaluation', () => {
++	const selections = Array.from({ length: 6 }, (_, index): CostSelection => ({ id: String(index), choice: 'inline', duration: index + 1, regret: index, overhead: 0, correct: index === 0 }))
++	const metric = summarizeCostSelections('threshold', selections)
++	expect(metric.p95).toBe(5)
++	expect(metric.maximum).toBe(5)
++	expect(metric.median).toBe(2.5)
++})
++
++it('all-equal route costs count both routes as correct, without erasing overhead', () => {
++	const row = buildCostRow({ id: 'ties', family: 'ties', split: 'test', count: 8, factors: 4 }, [{ inline: 2, worker: 2, order: ['inline', 'worker'] }])
++	expect(buildCostSelection(row, 'worker', 0.1).correct).toBe(true)
++	expect(buildCostSelection(row, 'worker', 0.1).regret).toBe(0.1)
++})
++
++it('invalid replay entries and total overflow are refused', () => {
++	expect(() => summarizeCostSelections('inline', [])).toThrow(/nonempty/)
++	expect(() => summarizeCostSelections('inline', new Array<CostSelection>(1))).toThrow(/nonempty/)
++	expect(() => summarizeCostSelections('inline', [{ id: 'bad', choice: 'inline', duration: 1, regret: 0, overhead: 1, correct: true }])).toThrow(/consistent costs/)
++	expect(() => summarizeCostSelections('inline', Array.from({ length: 2 }, (_, index): CostSelection => ({ id: String(index), choice: 'inline', duration: Number.MAX_VALUE, regret: 0, overhead: 0, correct: true })))).toThrow(/totals exceeded/)
++})
+--- a/tests/app/server/integration.test.ts
++++ b/tests/app/server/integration.test.ts
+@@ -39,6 +39,8 @@
+ 		const complete = events.find((event) => event.phase === 'complete')
+ 		if (complete === undefined) throw new Error('The study must produce a completed report.')
+ 		const result = complete.result
++		expect(result.version).toBe(2)
++		expect(result.protocol.id).toBe('reason-cost-v2')
+ 		expect(result.method).toBe('paired-replay')
+ 		expect(result.rows).toHaveLength(buildCostCases().length)
+ 		expect(result.rows).toEqual(observations)
+@@ -60,6 +62,21 @@
+ 			),
+ 		).toBe(true)
+ 		expect(isRegression(result.artifacts.linear)).toBe(true)
++		expect(result.metrics.map((metric) => metric.policy)).toEqual([
++			'inline', 'worker', 'threshold', 'formula', 'linear', 'dense',
++		])
++		for (const metric of result.metrics) {
++			expect(metric.selections.map((selection) => selection.id)).toEqual(
++				result.rows.filter((row) => row.split === 'test').map((row) => row.id),
++			)
++			expect(metric.route + metric.overhead).toBeCloseTo(metric.regret, 9)
++			expect(metric.mean * metric.count).toBeCloseTo(metric.regret, 9)
++			expect(metric.p95).toBe(metric.maximum)
++			expect(Object.isFrozen(metric.selections)).toBe(true)
++			expect(metric.selections.every(Object.isFrozen)).toBe(true)
++		}
++		expect(Object.isFrozen(result.baselines.threshold)).toBe(true)
++		expect(Object.isFrozen(result.baselines.formula.inline)).toBe(true)
+ 		expect(isRegression(result.artifacts.dense)).toBe(true)
+ 		expect(result.losses.every((loss) => Number.isFinite(loss.loss))).toBe(true)
+ 		const [training, contaminated] = [
+--- /dev/null
++++ b/tests/setupDecisions.ts
+@@ -0,0 +1,20 @@
++import type { CostRow } from '../app/core/types.js'
++import { buildCostRow } from '../app/core/helpers.js'
++
++/** Supplies artificial paired costs for helper proofs, not hardware performance evidence. */
++export function buildDecisionRows(): readonly CostRow[] {
++	return Object.freeze(
++		[8, 32, 64, 128, 256].map((count) =>
++			buildCostRow(
++				{
++					id: `case-${count}`,
++					family: `size-${count}`,
++					split: count === 64 || count === 256 ? 'test' : 'train',
++					count,
++					factors: 4,
++				},
++				[{ inline: count * 4, worker: 200 + count, order: ['inline', 'worker'] }],
++			),
++		),
++	)
++}
+--- /dev/null
++++ b/tests/setupDecisions.test.ts
+@@ -0,0 +1,14 @@
++import { describe, expect, it } from 'vitest'
++import { buildDecisionRows } from './setupDecisions.js'
++
++describe('decision-study data', () => {
++	it('declares paired deterministic costs and preserves untouched size groups', () => {
++		const rows = buildDecisionRows()
++		expect(rows.map((row) => row.count)).toEqual([8, 32, 64, 128, 256])
++		expect(rows.filter((row) => row.split === 'train').map((row) => row.count)).toEqual([8, 32, 128])
++		expect(rows.filter((row) => row.split === 'test').map((row) => row.count)).toEqual([64, 256])
++		expect(rows.map((row) => row.inline)).toEqual([32, 128, 256, 512, 1024])
++		expect(rows.map((row) => row.worker)).toEqual([208, 232, 264, 328, 456])
++		expect(rows.every(Object.isFrozen)).toBe(true)
++	})
++})

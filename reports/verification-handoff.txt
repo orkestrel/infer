@@ -1,0 +1,178 @@
+# Handoff verification
+
+Verifier: native Codex Luna. Scope: logs in this directory and generated outputs under `tmp/studies` only. No authored source or documentation changed. No installs, full-suite reruns, builds, or subagents.
+
+## Pre-run report identity
+
+`sha256sum reports/node-study.json reports/browser-study.json`
+
+```text
+e98824b378337333f90088990c20c394c85fe4b64ecf11f385fd76bcdc0afa35  reports/node-study.json
+d160202a4baa5b4f80a92e5d0904c20f76268f2ae78848ae7bd81abd99495cc7  reports/browser-study.json
+```
+
+## Sequential gates
+
+Each command ran through the installed Scaffold dispatch launcher with a 60-second cap. The launcher journal is complete stdout; the matching errors file is complete stderr and ends with the exact exit, signal, cap status, and duration. Each gate passed, so the sequence continued.
+
+1. `node node_modules/oxfmt/bin/oxfmt --config .oxfmtrc.json --check README.md HANDOFF.md RESEARCH.md APPLICATION.md STUDY.md guides/README.md reference/README.md tmp/probes/retain-study.test.ts` — exit 0, 63 ms, uncapped. Output: formatter reports all eight files matched.
+2. `node node_modules/oxlint/bin/oxlint --config .oxlintrc.json --deny-warnings tmp/probes/retain-study.test.ts` — exit 0, 201 ms, uncapped. No diagnostics.
+3. `npm run test:guides` — exit 0, 2382 ms, uncapped. 1 test file and 5 tests passed.
+4. `npm run test:probe -- tmp/probes/retain-study.test.ts` — exit 0, 3872 ms, uncapped. The one retained-study test passed and printed `tmp/studies/regression-XME1IW`.
+5. `npm run serve -- --output tmp/studies/node-study.json` — exit 0, 1923 ms, uncapped. The process emitted 15/15 measure rows and completed training, then wrote the result.
+
+The five stdout journals are `01-format.stdout.txt` through `05-node-study.stdout.txt`; paired stderr/exit records are `01-format.stderr.txt` through `05-node-study.stderr.txt`.
+
+## Documentation and report checks
+
+The `retain-study-fence.ts` extraction was byte-for-byte equal to `tmp/probes/retain-study.test.ts` (`diff -u` exit 0). The retained probe report at `tmp/studies/regression-XME1IW/report.json` records initial 2/4, baseline 2/4, and trained 4/4. It records 3/3 completed trials and 9/9 completed goals/products.
+
+The fresh Node output `tmp/studies/node-study.json` is valid JSON (50,234 bytes) and passed a structural completeness assertion: version 1, method `paired-replay`, overall parity true, 15 rows all with parity true, four metrics, and both linear and dense trained artifacts present. The run's terminal output showed 15/15 measured rows and ended with phase `complete` and parity true.
+
+## Post-run report identity
+
+`sha256sum reports/node-study.json reports/browser-study.json`
+
+```text
+e98824b378337333f90088990c20c394c85fe4b64ecf11f385fd76bcdc0afa35  reports/node-study.json
+d160202a4baa5b4f80a92e5d0904c20f76268f2ae78848ae7bd81abd99495cc7  reports/browser-study.json
+```
+
+Both retained report hashes are unchanged. No missing evidence or scope conflict.
+Checking formatting...
+
+All matched files use the correct format.
+Finished in 2ms on 8 files using 8 threads.
+
+exit=0 signal=none capped=false duration_ms=63
+
+exit=0 signal=none capped=false duration_ms=201
+
+> @orkestrel/learn@0.0.1 test:guides
+> node --experimental-strip-types tests/guides.test.ts
+
+
+ RUN  v5.1.0 /workspace/scratch/c597c4edf3ff/orkestrel-cost-study
+
+·····
+
+ Test Files  1 passed (1)
+      Tests  5 passed (5)
+   Start at  08:05:56
+   Duration  924ms (import 74%, transform 17%, setup 6%, tests 2%, worker 1%)
+
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+exit=0 signal=none capped=false duration_ms=2382
+
+> @orkestrel/learn@0.0.1 test:probe
+> vitest run --config vite.config.ts --no-cache --reporter=verbose --project probe tmp/probes/retain-study.test.ts
+
+
+ RUN  v5.1.0 /workspace/scratch/c597c4edf3ff/orkestrel-cost-study
+
+stdout | tmp/probes/retain-study.test.ts > retains a complete numerical study
+Retained study: tmp/studies/regression-XME1IW
+
+ ✓ |probe| tmp/probes/retain-study.test.ts > retains a complete numerical study 2255ms
+
+ Test Files  1 passed (1)
+      Tests  1 passed (1)
+   Start at  08:06:03
+   Duration  2.51s (tests 94%, transform 4%, import 1%, setup 1%)
+
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+exit=0 signal=none capped=false duration_ms=3872
+
+> @orkestrel/learn@0.0.1 serve
+> node dist/app/server/main.cjs --output tmp/studies/node-study.json
+
+{"phase":"measure","completed":1,"total":15,"row":{"id":"subjects-8-factors-4","family":"subjects-8","split":"train","count":8,"factors":4,"inline":1.0166140000000041,"worker":6.106166999999999,"samples":{"inline":[1.6110720000000072,0.7044130000000024,1.0166140000000041],"worker":[10.294539,6.106166999999999,5.872534999999999]},"pairs":[{"inline":1.6110720000000072,"worker":10.294539,"order":["inline","worker"]},{"inline":0.7044130000000024,"worker":6.106166999999999,"order":["worker","inline"]},{"inline":1.0166140000000041,"worker":5.872534999999999,"order":["inline","worker"]}],"parity":true}}
+{"phase":"measure","completed":2,"total":15,"row":{"id":"subjects-8-factors-12","family":"subjects-8","split":"train","count":8,"factors":12,"inline":2.3298169999999914,"worker":11.204674000000011,"samples":{"inline":[1.5548159999999882,2.9556419999999832,2.3298169999999914],"worker":[13.108952000000002,10.338956999999994,11.204674000000011]},"pairs":[{"inline":1.5548159999999882,"worker":13.108952000000002,"order":["worker","inline"]},{"inline":2.9556419999999832,"worker":10.338956999999994,"order":["inline","worker"]},{"inline":2.3298169999999914,"worker":11.204674000000011,"order":["worker","inline"]}],"parity":true}}
+{"phase":"measure","completed":3,"total":15,"row":{"id":"subjects-8-factors-24","family":"subjects-8","split":"train","count":8,"factors":24,"inline":3.7533050000000117,"worker":20.13602499999999,"samples":{"inline":[3.372591,3.7533050000000117,4.354523],"worker":[19.705505000000016,20.13602499999999,23.300591999999995]},"pairs":[{"inline":3.372591,"worker":19.705505000000016,"order":["inline","worker"]},{"inline":3.7533050000000117,"worker":20.13602499999999,"order":["worker","inline"]},{"inline":4.354523,"worker":23.300591999999995,"order":["inline","worker"]}],"parity":true}}
+{"phase":"measure","completed":4,"total":15,"row":{"id":"subjects-32-factors-4","family":"subjects-32","split":"train","count":32,"factors":4,"inline":1.4118919999999946,"worker":4.278018000000031,"samples":{"inline":[1.4118919999999946,0.8198380000000043,1.5876360000000318],"worker":[4.780014999999992,3.866255999999993,4.278018000000031]},"pairs":[{"inline":1.4118919999999946,"worker":4.780014999999992,"order":["worker","inline"]},{"inline":0.8198380000000043,"worker":3.866255999999993,"order":["inline","worker"]},{"inline":1.5876360000000318,"worker":4.278018000000031,"order":["worker","inline"]}],"parity":true}}
+{"phase":"measure","completed":5,"total":15,"row":{"id":"subjects-32-factors-12","family":"subjects-32","split":"train","count":32,"factors":12,"inline":2.614535999999987,"worker":10.396965000000023,"samples":{"inline":[2.3465229999999906,2.614535999999987,2.7746680000000197],"worker":[10.14396099999999,10.396965000000023,11.49410499999999]},"pairs":[{"inline":2.3465229999999906,"worker":10.14396099999999,"order":["inline","worker"]},{"inline":2.614535999999987,"worker":10.396965000000023,"order":["worker","inline"]},{"inline":2.7746680000000197,"worker":11.49410499999999,"order":["inline","worker"]}],"parity":true}}
+{"phase":"measure","completed":6,"total":15,"row":{"id":"subjects-32-factors-24","family":"subjects-32","split":"train","count":32,"factors":24,"inline":7.888137000000029,"worker":23.057394999999985,"samples":{"inline":[8.76500100000004,7.888137000000029,4.633834999999976],"worker":[18.035955,23.057394999999985,38.61491799999999]},"pairs":[{"inline":8.76500100000004,"worker":18.035955,"order":["worker","inline"]},{"inline":7.888137000000029,"worker":23.057394999999985,"order":["inline","worker"]},{"inline":4.633834999999976,"worker":38.61491799999999,"order":["worker","inline"]}],"parity":true}}
+{"phase":"measure","completed":7,"total":15,"row":{"id":"subjects-64-factors-4","family":"subjects-64","split":"test","count":64,"factors":4,"inline":1.6522739999999771,"worker":6.130393999999967,"samples":{"inline":[1.6522739999999771,2.242646000000036,1.6516829999999914],"worker":[6.130393999999967,6.609597000000008,5.281603000000018]},"pairs":[{"inline":1.6522739999999771,"worker":6.130393999999967,"order":["inline","worker"]},{"inline":2.242646000000036,"worker":6.609597000000008,"order":["worker","inline"]},{"inline":1.6516829999999914,"worker":5.281603000000018,"order":["inline","worker"]}],"parity":true}}
+{"phase":"measure","completed":8,"total":15,"row":{"id":"subjects-64-factors-12","family":"subjects-64","split":"test","count":64,"factors":12,"inline":2.8840730000000008,"worker":10.033244999999965,"samples":{"inline":[6.337316000000044,2.8616499999999974,2.8840730000000008],"worker":[12.302745000000016,9.839081999999962,10.033244999999965]},"pairs":[{"inline":6.337316000000044,"worker":12.302745000000016,"order":["worker","inline"]},{"inline":2.8616499999999974,"worker":9.839081999999962,"order":["inline","worker"]},{"inline":2.8840730000000008,"worker":10.033244999999965,"order":["worker","inline"]}],"parity":true}}
+{"phase":"measure","completed":9,"total":15,"row":{"id":"subjects-64-factors-24","family":"subjects-64","split":"test","count":64,"factors":24,"inline":6.513622999999939,"worker":23.60528099999999,"samples":{"inline":[6.181982000000005,6.513622999999939,6.905824000000052],"worker":[23.60528099999999,19.762209999999982,25.278007000000002]},"pairs":[{"inline":6.181982000000005,"worker":23.60528099999999,"order":["inline","worker"]},{"inline":6.513622999999939,"worker":19.762209999999982,"order":["worker","inline"]},{"inline":6.905824000000052,"worker":25.278007000000002,"order":["inline","worker"]}],"parity":true}}
+{"phase":"measure","completed":10,"total":15,"row":{"id":"subjects-128-factors-4","family":"subjects-128","split":"train","count":128,"factors":4,"inline":2.2406619999999293,"worker":7.227900999999974,"samples":{"inline":[4.138997000000018,1.9065580000000182,2.2406619999999293],"worker":[8.761556000000041,7.227900999999974,6.7473549999999705]},"pairs":[{"inline":4.138997000000018,"worker":8.761556000000041,"order":["worker","inline"]},{"inline":1.9065580000000182,"worker":7.227900999999974,"order":["inline","worker"]},{"inline":2.2406619999999293,"worker":6.7473549999999705,"order":["worker","inline"]}],"parity":true}}
+{"phase":"measure","completed":11,"total":15,"row":{"id":"subjects-128-factors-12","family":"subjects-128","split":"train","count":128,"factors":12,"inline":5.073757999999998,"worker":14.13116100000002,"samples":{"inline":[5.793073999999933,5.073757999999998,4.027415000000019],"worker":[14.13116100000002,21.89441899999997,11.680911999999921]},"pairs":[{"inline":5.793073999999933,"worker":14.13116100000002,"order":["inline","worker"]},{"inline":5.073757999999998,"worker":21.89441899999997,"order":["worker","inline"]},{"inline":4.027415000000019,"worker":11.680911999999921,"order":["inline","worker"]}],"parity":true}}
+{"phase":"measure","completed":12,"total":15,"row":{"id":"subjects-128-factors-24","family":"subjects-128","split":"train","count":128,"factors":24,"inline":15.401859000000059,"worker":31.347557999999935,"samples":{"inline":[28.50038100000006,15.401859000000059,8.38257299999998],"worker":[24.139814,37.87364000000002,31.347557999999935]},"pairs":[{"inline":28.50038100000006,"worker":24.139814,"order":["worker","inline"]},{"inline":15.401859000000059,"worker":37.87364000000002,"order":["inline","worker"]},{"inline":8.38257299999998,"worker":31.347557999999935,"order":["worker","inline"]}],"parity":true}}
+{"phase":"measure","completed":13,"total":15,"row":{"id":"subjects-256-factors-4","family":"subjects-256","split":"test","count":256,"factors":4,"inline":3.3570969999999534,"worker":8.86095499999999,"samples":{"inline":[4.158397000000036,3.3570969999999534,3.204778000000033],"worker":[8.86095499999999,8.941866999999888,8.389213999999924]},"pairs":[{"inline":4.158397000000036,"worker":8.86095499999999,"order":["inline","worker"]},{"inline":3.3570969999999534,"worker":8.941866999999888,"order":["worker","inline"]},{"inline":3.204778000000033,"worker":8.389213999999924,"order":["inline","worker"]}],"parity":true}}
+{"phase":"measure","completed":14,"total":15,"row":{"id":"subjects-256-factors-12","family":"subjects-256","split":"test","count":256,"factors":12,"inline":10.795926000000009,"worker":17.297319000000016,"samples":{"inline":[10.795926000000009,6.694535000000087,16.424752000000012],"worker":[19.91995899999995,17.297319000000016,15.995904999999993]},"pairs":[{"inline":10.795926000000009,"worker":19.91995899999995,"order":["worker","inline"]},{"inline":6.694535000000087,"worker":17.297319000000016,"order":["inline","worker"]},{"inline":16.424752000000012,"worker":15.995904999999993,"order":["worker","inline"]}],"parity":true}}
+{"phase":"measure","completed":15,"total":15,"row":{"id":"subjects-256-factors-24","family":"subjects-256","split":"test","count":256,"factors":24,"inline":12.443933000000015,"worker":37.79206199999999,"samples":{"inline":[11.267947999999933,19.854900000000043,12.443933000000015],"worker":[44.821857000000136,37.79206199999999,34.475369999999884]},"pairs":[{"inline":11.267947999999933,"worker":44.821857000000136,"order":["inline","worker"]},{"inline":19.854900000000043,"worker":37.79206199999999,"order":["worker","inline"]},{"inline":12.443933000000015,"worker":34.475369999999884,"order":["inline","worker"]}],"parity":true}}
+{"phase":"train","model":"linear","epoch":0,"loss":0.49999999999999994}
+{"phase":"train","model":"linear","epoch":160,"loss":0.035279835988776424}
+{"phase":"train","model":"dense","epoch":0,"loss":0.35457349167806096}
+{"phase":"train","model":"dense","epoch":160,"loss":0.023868537926693106}
+{
+  "phase": "complete",
+  "method": "paired-replay",
+  "profile": "Node v24.22.1 · linux x64 · parallelism 8 · start load 0.16, 0.09, 0.03",
+  "duration": 1730.404851,
+  "parity": true,
+  "metrics": [
+    {
+      "policy": "inline",
+      "duration": 37.646925999999894,
+      "regret": 0,
+      "overhead": 0,
+      "correct": 6,
+      "count": 6
+    },
+    {
+      "policy": "worker",
+      "duration": 103.71925599999992,
+      "regret": 66.07233000000002,
+      "overhead": 0,
+      "correct": 0,
+      "count": 6
+    },
+    {
+      "policy": "linear",
+      "duration": 38.6759099999997,
+      "regret": 1.0289839999998094,
+      "overhead": 1.0289839999998094,
+      "correct": 6,
+      "count": 6
+    },
+    {
+      "policy": "dense",
+      "duration": 39.53046100000006,
+      "regret": 1.8835350000001654,
+      "overhead": 1.8835350000001654,
+      "correct": 6,
+      "count": 6
+    }
+  ],
+  "output": "tmp/studies/node-study.json"
+}
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm.
+
+exit=0 signal=none capped=false duration_ms=1923
+Finished in 2ms on 3 files using 8 threads.
+
+exit=0 signal=none capped=false duration_ms=76
+Checking formatting...
+
+All matched files use the correct format.
+Finished in 3ms on 3 files using 8 threads.
+
+exit=0 signal=none capped=false duration_ms=67
+{
+  "prior_source_entries_compared": 173,
+  "changed_prior_entries": [
+    "APPLICATION.md",
+    "HANDOFF.md",
+    "README.md",
+    "STUDY.md",
+    "guides/README.md",
+    "reference/README.md",
+    "reports/refinement.md"
+  ],
+  "non_document_prior_entries_unchanged": true,
+  "authored_local_links_checked": 113,
+  "broken_authored_local_links": []
+}

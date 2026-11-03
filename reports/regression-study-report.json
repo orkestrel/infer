@@ -1,0 +1,253 @@
+{
+	"command": "report",
+	"result": "26c08cb6-2f12-4acc-8855-df209f6d173a",
+	"seal": "2632ef2da66e72e0428b959c8d82e431f870e25693fd3d43e5d36e94e4947735",
+	"identity": {
+		"agent": "01c4972f4a89e88269c94bad03f9869683d255bd7d08725426ea586228da002b",
+		"subject": "01c4972f4a89e88269c94bad03f9869683d255bd7d08725426ea586228da002b",
+		"instrument": "edc57719ec75f7fdd11f2663fa56fb82a86e25239261807fb9614685b01a8cc3",
+		"fixtures": "d2a480a3355b573ab966074e1c023310928d7ff9535d05cda6864e9d5544302f",
+		"profile": "a726e3c94737b471385450fafccf27da25bf3bf299a73a64db1c16a6c36c4517"
+	},
+	"purpose": "mechanism",
+	"population": "Complete declared trial and criterion horizon",
+	"uncertainty": "One repetition is descriptive and does not establish replicated capacity or quality.",
+	"scores": [
+		{
+			"arm": "initial",
+			"total": 4,
+			"achieved": 2,
+			"unsuccessful": 2,
+			"unknown": 0,
+			"critical": 2,
+			"lower": 0.5,
+			"upper": 0.5,
+			"coverage": 1
+		},
+		{
+			"arm": "baseline",
+			"total": 4,
+			"achieved": 2,
+			"unsuccessful": 2,
+			"unknown": 0,
+			"critical": 2,
+			"lower": 0.5,
+			"upper": 0.5,
+			"coverage": 1
+		},
+		{
+			"arm": "trained",
+			"total": 4,
+			"achieved": 4,
+			"unsuccessful": 0,
+			"unknown": 0,
+			"critical": 0,
+			"lower": 1,
+			"upper": 1,
+			"coverage": 1
+		}
+	],
+	"repetitions": [
+		{
+			"repetition": 0,
+			"order": ["initial", "baseline", "trained"],
+			"arms": [
+				{
+					"arm": "initial",
+					"total": 4,
+					"achieved": 2,
+					"unsuccessful": 2,
+					"unknown": 0,
+					"critical": 2,
+					"lower": 0.5,
+					"upper": 0.5,
+					"coverage": 1
+				},
+				{
+					"arm": "baseline",
+					"total": 4,
+					"achieved": 2,
+					"unsuccessful": 2,
+					"unknown": 0,
+					"critical": 2,
+					"lower": 0.5,
+					"upper": 0.5,
+					"coverage": 1
+				},
+				{
+					"arm": "trained",
+					"total": 4,
+					"achieved": 4,
+					"unsuccessful": 0,
+					"unknown": 0,
+					"critical": 0,
+					"lower": 1,
+					"upper": 1,
+					"coverage": 1
+				}
+			]
+		}
+	],
+	"operations": {
+		"trials": {
+			"scheduled": 3,
+			"terminal": 3,
+			"executed": 3,
+			"unexecuted": 0,
+			"completed": 3,
+			"faults": [
+				{
+					"cause": "capacity",
+					"executed": 0,
+					"unexecuted": 0
+				},
+				{
+					"cause": "infrastructure",
+					"executed": 0,
+					"unexecuted": 0
+				},
+				{
+					"cause": "deadline",
+					"executed": 0,
+					"unexecuted": 0
+				},
+				{
+					"cause": "interrupted",
+					"executed": 0,
+					"unexecuted": 0
+				},
+				{
+					"cause": "content",
+					"executed": 0,
+					"unexecuted": 0
+				}
+			],
+			"attributions": []
+		},
+		"goals": {
+			"scheduled": 9,
+			"executed": 9,
+			"unexecuted": 0,
+			"products": 9,
+			"partial": 0,
+			"completed": 9,
+			"faults": [
+				{
+					"cause": "capacity",
+					"executed": 0,
+					"unexecuted": 0
+				},
+				{
+					"cause": "infrastructure",
+					"executed": 0,
+					"unexecuted": 0
+				},
+				{
+					"cause": "deadline",
+					"executed": 0,
+					"unexecuted": 0
+				},
+				{
+					"cause": "interrupted",
+					"executed": 0,
+					"unexecuted": 0
+				},
+				{
+					"cause": "content",
+					"executed": 0,
+					"unexecuted": 0
+				}
+			],
+			"attributions": []
+		}
+	},
+	"costs": {
+		"duration": 1845,
+		"roles": [
+			{
+				"role": "agent",
+				"measurements": 0,
+				"calls": 0,
+				"duration": 0,
+				"tokens": {
+					"known": 0,
+					"unknown": 0
+				},
+				"bytes": {
+					"known": 0,
+					"unknown": 0
+				}
+			},
+			{
+				"role": "judge",
+				"measurements": 0,
+				"calls": 0,
+				"duration": 0,
+				"tokens": {
+					"known": 0,
+					"unknown": 0
+				},
+				"bytes": {
+					"known": 0,
+					"unknown": 0
+				}
+			},
+			{
+				"role": "summary",
+				"measurements": 0,
+				"calls": 0,
+				"duration": 0,
+				"tokens": {
+					"known": 0,
+					"unknown": 0
+				},
+				"bytes": {
+					"known": 0,
+					"unknown": 0
+				}
+			},
+			{
+				"role": "metadata",
+				"measurements": 0,
+				"calls": 0,
+				"duration": 0,
+				"tokens": {
+					"known": 0,
+					"unknown": 0
+				},
+				"bytes": {
+					"known": 0,
+					"unknown": 0
+				}
+			},
+			{
+				"role": "maintenance",
+				"measurements": 0,
+				"calls": 0,
+				"duration": 0,
+				"tokens": {
+					"known": 0,
+					"unknown": 0
+				},
+				"bytes": {
+					"known": 0,
+					"unknown": 0
+				}
+			},
+			{
+				"role": "tool",
+				"measurements": 0,
+				"calls": 0,
+				"duration": 0,
+				"tokens": {
+					"known": 0,
+					"unknown": 0
+				},
+				"bytes": {
+					"known": 0,
+					"unknown": 0
+				}
+			}
+		]
+	}
+}

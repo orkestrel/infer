@@ -1,0 +1,555 @@
+{
+  "method": "retrospective-route-only",
+  "date": "2026-11-03T09:30:01.774Z",
+  "runtime": "v22.16.0",
+  "overhead": "Not measured. Zero is used only to isolate historical route regret.",
+  "limitation": "These data were already inspected; this is not fresh confirmation, a new hardware benchmark, or a live policy trial.",
+  "results": [
+    {
+      "file": "reports/node-study.json",
+      "sha256": "e98824b378337333f90088990c20c394c85fe4b64ecf11f385fd76bcdc0afa35",
+      "profile": "Node v24.22.1 · linux x64 · parallelism 8 · start load 0.18, 0.35, 0.26",
+      "threshold": {
+        "strategy": "fixed",
+        "choice": "inline"
+      },
+      "formula": {
+        "inline": {
+          "offset": 2.3209610335161557,
+          "rate": 0.002018271532493238
+        },
+        "worker": {
+          "offset": 11.878729605118831,
+          "rate": 0.0041389786538587004
+        }
+      },
+      "metrics": [
+        {
+          "policy": "inline",
+          "duration": 36.00931599999984,
+          "regret": 0,
+          "overhead": 0,
+          "correct": 6,
+          "count": 6,
+          "route": 0,
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "maximum": 0,
+          "selections": [
+            {
+              "id": "subjects-64-factors-4",
+              "choice": "inline",
+              "duration": 1.497681,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-64-factors-12",
+              "choice": "inline",
+              "duration": 3.3689749999999776,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-64-factors-24",
+              "choice": "inline",
+              "duration": 7.705451000000039,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-256-factors-4",
+              "choice": "inline",
+              "duration": 2.5302900000000363,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-256-factors-12",
+              "choice": "inline",
+              "duration": 6.611750999999913,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-256-factors-24",
+              "choice": "inline",
+              "duration": 14.295167999999876,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            }
+          ]
+        },
+        {
+          "policy": "worker",
+          "duration": 110.503735,
+          "regret": 74.49441900000016,
+          "overhead": 0,
+          "correct": 0,
+          "count": 6,
+          "route": 74.49441900000016,
+          "mean": 12.415736500000028,
+          "median": 10.251427000000092,
+          "p95": 25.713826000000154,
+          "maximum": 25.713826000000154,
+          "selections": [
+            {
+              "id": "subjects-64-factors-4",
+              "choice": "worker",
+              "duration": 6.023903000000018,
+              "regret": 4.526222000000018,
+              "overhead": 0,
+              "correct": false
+            },
+            {
+              "id": "subjects-64-factors-12",
+              "choice": "worker",
+              "duration": 11.83168999999998,
+              "regret": 8.462715000000003,
+              "overhead": 0,
+              "correct": false
+            },
+            {
+              "id": "subjects-64-factors-24",
+              "choice": "worker",
+              "duration": 24.951177999999913,
+              "regret": 17.245726999999874,
+              "overhead": 0,
+              "correct": false
+            },
+            {
+              "id": "subjects-256-factors-4",
+              "choice": "worker",
+              "duration": 9.03607999999997,
+              "regret": 6.505789999999934,
+              "overhead": 0,
+              "correct": false
+            },
+            {
+              "id": "subjects-256-factors-12",
+              "choice": "worker",
+              "duration": 18.651890000000094,
+              "regret": 12.040139000000181,
+              "overhead": 0,
+              "correct": false
+            },
+            {
+              "id": "subjects-256-factors-24",
+              "choice": "worker",
+              "duration": 40.00899400000003,
+              "regret": 25.713826000000154,
+              "overhead": 0,
+              "correct": false
+            }
+          ]
+        },
+        {
+          "policy": "threshold",
+          "duration": 36.00931599999984,
+          "regret": 0,
+          "overhead": 0,
+          "correct": 6,
+          "count": 6,
+          "route": 0,
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "maximum": 0,
+          "selections": [
+            {
+              "id": "subjects-64-factors-4",
+              "choice": "inline",
+              "duration": 1.497681,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-64-factors-12",
+              "choice": "inline",
+              "duration": 3.3689749999999776,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-64-factors-24",
+              "choice": "inline",
+              "duration": 7.705451000000039,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-256-factors-4",
+              "choice": "inline",
+              "duration": 2.5302900000000363,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-256-factors-12",
+              "choice": "inline",
+              "duration": 6.611750999999913,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-256-factors-24",
+              "choice": "inline",
+              "duration": 14.295167999999876,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            }
+          ]
+        },
+        {
+          "policy": "formula",
+          "duration": 36.00931599999984,
+          "regret": 0,
+          "overhead": 0,
+          "correct": 6,
+          "count": 6,
+          "route": 0,
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "maximum": 0,
+          "selections": [
+            {
+              "id": "subjects-64-factors-4",
+              "choice": "inline",
+              "duration": 1.497681,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-64-factors-12",
+              "choice": "inline",
+              "duration": 3.3689749999999776,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-64-factors-24",
+              "choice": "inline",
+              "duration": 7.705451000000039,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-256-factors-4",
+              "choice": "inline",
+              "duration": 2.5302900000000363,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-256-factors-12",
+              "choice": "inline",
+              "duration": 6.611750999999913,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-256-factors-24",
+              "choice": "inline",
+              "duration": 14.295167999999876,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "file": "reports/browser-study.json",
+      "sha256": "d160202a4baa5b4f80a92e5d0904c20f76268f2ae78848ae7bd81abd99495cc7",
+      "profile": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/156.0.0.0 Safari/537.36",
+      "threshold": {
+        "strategy": "fixed",
+        "choice": "inline"
+      },
+      "formula": {
+        "inline": {
+          "offset": 1.9861669694501987,
+          "rate": 0.0021316216165219175
+        },
+        "worker": {
+          "offset": 6.434125534005095,
+          "rate": 0.004939415206546678
+        }
+      },
+      "metrics": [
+        {
+          "policy": "inline",
+          "duration": 35.29999998211861,
+          "regret": 0,
+          "overhead": 0,
+          "correct": 6,
+          "count": 6,
+          "route": 0,
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "maximum": 0,
+          "selections": [
+            {
+              "id": "subjects-64-factors-4",
+              "choice": "inline",
+              "duration": 1.3999999910593033,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-64-factors-12",
+              "choice": "inline",
+              "duration": 3.2000000029802322,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-64-factors-24",
+              "choice": "inline",
+              "duration": 4.799999997019768,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-256-factors-4",
+              "choice": "inline",
+              "duration": 2.2999999970197678,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-256-factors-12",
+              "choice": "inline",
+              "duration": 5.200000002980232,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-256-factors-24",
+              "choice": "inline",
+              "duration": 18.399999991059303,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            }
+          ]
+        },
+        {
+          "policy": "worker",
+          "duration": 76.69999998807907,
+          "regret": 41.400000005960464,
+          "overhead": 0,
+          "correct": 0,
+          "count": 6,
+          "route": 41.400000005960464,
+          "mean": 6.900000000993411,
+          "median": 7,
+          "p95": 11.599999994039536,
+          "maximum": 11.599999994039536,
+          "selections": [
+            {
+              "id": "subjects-64-factors-4",
+              "choice": "worker",
+              "duration": 2.7999999970197678,
+              "regret": 1.4000000059604645,
+              "overhead": 0,
+              "correct": false
+            },
+            {
+              "id": "subjects-64-factors-12",
+              "choice": "worker",
+              "duration": 7.9000000059604645,
+              "regret": 4.700000002980232,
+              "overhead": 0,
+              "correct": false
+            },
+            {
+              "id": "subjects-64-factors-24",
+              "choice": "worker",
+              "duration": 11.899999991059303,
+              "regret": 7.0999999940395355,
+              "overhead": 0,
+              "correct": false
+            },
+            {
+              "id": "subjects-256-factors-4",
+              "choice": "worker",
+              "duration": 9.200000002980232,
+              "regret": 6.9000000059604645,
+              "overhead": 0,
+              "correct": false
+            },
+            {
+              "id": "subjects-256-factors-12",
+              "choice": "worker",
+              "duration": 16.799999997019768,
+              "regret": 11.599999994039536,
+              "overhead": 0,
+              "correct": false
+            },
+            {
+              "id": "subjects-256-factors-24",
+              "choice": "worker",
+              "duration": 28.099999994039536,
+              "regret": 9.700000002980232,
+              "overhead": 0,
+              "correct": false
+            }
+          ]
+        },
+        {
+          "policy": "threshold",
+          "duration": 35.29999998211861,
+          "regret": 0,
+          "overhead": 0,
+          "correct": 6,
+          "count": 6,
+          "route": 0,
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "maximum": 0,
+          "selections": [
+            {
+              "id": "subjects-64-factors-4",
+              "choice": "inline",
+              "duration": 1.3999999910593033,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-64-factors-12",
+              "choice": "inline",
+              "duration": 3.2000000029802322,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-64-factors-24",
+              "choice": "inline",
+              "duration": 4.799999997019768,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-256-factors-4",
+              "choice": "inline",
+              "duration": 2.2999999970197678,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-256-factors-12",
+              "choice": "inline",
+              "duration": 5.200000002980232,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-256-factors-24",
+              "choice": "inline",
+              "duration": 18.399999991059303,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            }
+          ]
+        },
+        {
+          "policy": "formula",
+          "duration": 35.29999998211861,
+          "regret": 0,
+          "overhead": 0,
+          "correct": 6,
+          "count": 6,
+          "route": 0,
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "maximum": 0,
+          "selections": [
+            {
+              "id": "subjects-64-factors-4",
+              "choice": "inline",
+              "duration": 1.3999999910593033,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-64-factors-12",
+              "choice": "inline",
+              "duration": 3.2000000029802322,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-64-factors-24",
+              "choice": "inline",
+              "duration": 4.799999997019768,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-256-factors-4",
+              "choice": "inline",
+              "duration": 2.2999999970197678,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-256-factors-12",
+              "choice": "inline",
+              "duration": 5.200000002980232,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            },
+            {
+              "id": "subjects-256-factors-24",
+              "choice": "inline",
+              "duration": 18.399999991059303,
+              "regret": 0,
+              "overhead": 0,
+              "correct": true
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

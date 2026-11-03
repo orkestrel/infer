@@ -1,0 +1,140 @@
+TAP version 13
+# (node:1950) ExperimentalWarning: Type Stripping is an experimental feature and might change at any time
+# (Use `node --trace-warnings ...` to show where the warning was created)
+# Subtest: the declared paired fixture has untouched test size groups
+ok 1 - the declared paired fixture has untouched test size groups
+  ---
+  duration_ms: 2.470858
+  type: 'test'
+  ...
+# Subtest: the threshold fits cost and exposes an imperfect withheld boundary
+ok 2 - the threshold fits cost and exposes an imperfect withheld boundary
+  ---
+  duration_ms: 0.959181
+  type: 'test'
+  ...
+# Subtest: the threshold admits reverse orientations rather than assuming bigger means parallel
+ok 3 - the threshold admits reverse orientations rather than assuming bigger means parallel
+  ---
+  duration_ms: 0.28792
+  type: 'test'
+  ...
+# Subtest: exact training ties prefer the simpler fixed-inline policy
+ok 4 - exact training ties prefer the simpler fixed-inline policy
+  ---
+  duration_ms: 0.231421
+  type: 'test'
+  ...
+# Subtest: a uniformly faster worker route can win without a numeric sentinel threshold
+ok 5 - a uniformly faster worker route can win without a numeric sentinel threshold
+  ---
+  duration_ms: 0.16997
+  type: 'test'
+  ...
+# Subtest: fitted rules are independent of row ordering and caller mutation
+ok 6 - fitted rules are independent of row ordering and caller mutation
+  ---
+  duration_ms: 0.269874
+  type: 'test'
+  ...
+# Subtest: test outcomes are never read by baseline fitting
+ok 7 - test outcomes are never read by baseline fitting
+  ---
+  duration_ms: 0.62328
+  type: 'test'
+  ...
+# Subtest: missing training data is rejected rather than fitted from test rows
+ok 8 - missing training data is rejected rather than fitted from test rows
+  ---
+  duration_ms: 0.785254
+  type: 'test'
+  ...
+# Subtest: sparse observation collections cannot silently drop missing cases
+ok 9 - sparse observation collections cannot silently drop missing cases
+  ---
+  duration_ms: 1.046309
+  type: 'test'
+  ...
+# Subtest: nonfinite or negative training costs are refused
+ok 10 - nonfinite or negative training costs are refused
+  ---
+  duration_ms: 0.566531
+  type: 'test'
+  ...
+# Subtest: bounded dimensions are enforced before a baseline is fitted
+ok 11 - bounded dimensions are enforced before a baseline is fitted
+  ---
+  duration_ms: 0.400708
+  type: 'test'
+  ...
+# Subtest: the affine baseline recovers an independent linear cost surface
+ok 12 - the affine baseline recovers an independent linear cost surface
+  ---
+  duration_ms: 0.736849
+  type: 'test'
+  ...
+# Subtest: constant work counts produce a mean-cost intercept and zero slope
+ok 13 - constant work counts produce a mean-cost intercept and zero slope
+  ---
+  duration_ms: 0.296616
+  type: 'test'
+  ...
+# Subtest: the formula and rule survive JSON restoration
+ok 14 - the formula and rule survive JSON restoration
+  ---
+  duration_ms: 1.271804
+  type: 'test'
+  ...
+# Subtest: formula predictions are nonnegative point estimates, never probability scores
+ok 15 - formula predictions are nonnegative point estimates, never probability scores
+  ---
+  duration_ms: 0.130727
+  type: 'test'
+  ...
+# Subtest: invalid dimensions and overflow fail before a route estimate is returned
+ok 16 - invalid dimensions and overflow fail before a route estimate is returned
+  ---
+  duration_ms: 0.361795
+  type: 'test'
+  ...
+# Subtest: decision overhead is charged exactly once and route errors remain separate
+ok 17 - decision overhead is charged exactly once and route errors remain separate
+  ---
+  duration_ms: 0.536835
+  type: 'test'
+  ...
+# Subtest: nearest-rank p95 is descriptive and equals the maximum on a small evaluation
+ok 18 - nearest-rank p95 is descriptive and equals the maximum on a small evaluation
+  ---
+  duration_ms: 0.356385
+  type: 'test'
+  ...
+# Subtest: all-equal route costs count both routes as correct, without erasing overhead
+ok 19 - all-equal route costs count both routes as correct, without erasing overhead
+  ---
+  duration_ms: 0.136488
+  type: 'test'
+  ...
+# Subtest: invalid replay entries and total overflow are refused
+ok 20 - invalid replay entries and total overflow are refused
+  ---
+  duration_ms: 1.333843
+  type: 'test'
+  ...
+# (node:1956) ExperimentalWarning: Type Stripping is an experimental feature and might change at any time
+# (Use `node --trace-warnings ...` to show where the warning was created)
+# Subtest: retrospective replay retains original timings and distinguishes route cost from overhead
+ok 21 - retrospective replay retains original timings and distinguishes route cost from overhead
+  ---
+  duration_ms: 15.496956
+  type: 'test'
+  ...
+1..21
+# tests 21
+# suites 0
+# pass 21
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 718.654914
