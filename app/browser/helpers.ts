@@ -33,7 +33,10 @@ export function formatCostVerdict(dense: CostMetric, threshold: CostMetric): str
 	const winner = won ? 'small dense model' : 'fitted threshold'
 	const loser = won ? 'fitted threshold' : 'small dense model'
 	const gap = formatCostDuration(Math.abs(threshold.duration - dense.duration))
-	return findCostDisputes(dense, threshold).length === 0
+	const same = findCostDisputes(dense, threshold).length === 0
+	if (gap === formatCostDuration(0))
+		return `The small dense model and the fitted threshold chose ${same ? 'the same route on every held-out workload' : 'different routes'}, and their total replay times match at this page's precision in this run.`
+	return same
 		? `The small dense model and the fitted threshold chose the same route on every held-out workload, so decision overhead alone separates them: the ${winner} used ${gap} less in this run.`
 		: `The ${winner} used ${gap} less total replay time than the ${loser} in this run. Confirm on independent sessions before deployment.`
 }

@@ -58,6 +58,37 @@ describe('browser evidence helpers', () => {
 		).toContain('the small dense model used 0.100 ms less')
 	})
 
+	it('names no winner when the totals match at the displayed precision', () => {
+		const row = buildCostRow({ id: 'case', family: 'f', split: 'test', count: 64, factors: 4 }, [
+			{ inline: 2, worker: 2, order: ['inline', 'worker'] },
+		])
+		const inline = buildCostSelection(row, 'inline', 0)
+		const worker = buildCostSelection(row, 'worker', 0)
+		const below = buildCostSelection(row, 'inline', 0.0001)
+		expect(
+			formatCostVerdict(
+				summarizeCostSelections('dense', [inline]),
+				summarizeCostSelections('threshold', [inline]),
+			),
+		).toBe(
+			"The small dense model and the fitted threshold chose the same route on every held-out workload, and their total replay times match at this page's precision in this run.",
+		)
+		expect(
+			formatCostVerdict(
+				summarizeCostSelections('dense', [below]),
+				summarizeCostSelections('threshold', [inline]),
+			),
+		).toContain('match at this page')
+		expect(
+			formatCostVerdict(
+				summarizeCostSelections('dense', [inline]),
+				summarizeCostSelections('threshold', [worker]),
+			),
+		).toBe(
+			"The small dense model and the fitted threshold chose different routes, and their total replay times match at this page's precision in this run.",
+		)
+	})
+
 	it('reports the dense record by agreement, and says so when the models never disagreed', () => {
 		expect(
 			formatCostRecord({ agreed: { correct: 4, count: 5 }, disputed: { correct: 0, count: 1 } }),
