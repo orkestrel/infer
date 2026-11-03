@@ -1,4 +1,4 @@
-import { RegressionError, RegressionTrainer, Regressor } from '@src/core'
+import { RegressionError, RegressionTrainer, Regressor, yieldRegressionTurn } from '@src/core'
 import { collect, createRecorder } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 import {
@@ -52,7 +52,26 @@ describe('RegressionTrainer', () => {
 		}
 	})
 
-	it('awaits a supplied yield once between each pair of epochs', async () => {
+	it('refuses a bare number in place of options', () => {
+		expect(() => Reflect.construct(RegressionTrainer, [1000])).toThrow(RegressionError)
+	})
+
+	it('holds the next epoch until the supplied yield resolves', async () => {
+		const gate = Promise.withResolvers<void>()
+		const order: string[] = []
+		const fit = new RegressionTrainer(createRegressionOptions({ yield: () => gate.promise })).fit(
+			REGRESSION_IDENTITY_SAMPLES,
+		)
+		await fit.next()
+		const epoch = fit.next().then(() => order.push('epoch'))
+		await yieldRegressionTurn()
+		expect(order).toEqual([])
+		gate.resolve()
+		await epoch
+		expect(order).toEqual(['epoch'])
+	})
+
+	it('calls a supplied yield once between each pair of epochs', async () => {
 		const recorder = createRecorder<readonly []>()
 		const steps = await collect(
 			new RegressionTrainer(

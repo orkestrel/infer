@@ -76,7 +76,7 @@ export type RegressionYieldFunction = () => Promise<void>
  * @remarks
  * Hidden is the hidden-unit count; zero fits a linear model. Epochs bounds updates.
  * Rate is the gradient step, seed fixes initialization, and decay penalizes weights.
- * Yield defaults to `yieldRegressionTurn`; a replacement must return control to the host.
+ * A replacement yield must return control to the host. Default: `yieldRegressionTurn`.
  * @example
  * const options: RegressionOptions = { hidden: 0, epochs: 80 }
  */

@@ -71,19 +71,19 @@ Training standardizes each feature and the scalar target using the training rows
 
 The trainer yields epoch zero before updates and one snapshot after every completed epoch. Each fit owns its samples and parameters. Earlier artifacts remain unchanged when the fit advances. The same samples, seed, options, and arithmetic produce the same weights; real timing observations vary between runs.
 
-With no options, the trainer fits one 8-unit `tanh` layer for 2000 epochs at rate 0.1. On a logarithmic cost target, these settings beat a fitted threshold on fresh real tasks, measured on one host over five tasks. Set `hidden` to 0 for a linear model when the decision boundary is a straight line.
+With no options, the trainer fits one 8-unit `tanh` layer for 2000 epochs at rate 0.1. On a logarithmic cost target, these settings beat a fitted threshold on fresh real tasks, measured on one host over four tasks with a real choice to make. Set `hidden` to 0 for a linear model when the decision boundary is a straight line.
 
 Between epochs the trainer awaits `yieldRegressionTurn`, which returns control to the host's event loop without a timer's minimum delay. A zero-delay timer measured 15.4 ms per call on a Windows host, which would add about 30 seconds of idle waiting to a default fit. Supply your own yield to pace a fit differently; a replacement must return control to the host, because a resolved promise alone does not let a browser paint or an abort arrive. Cancellation is checked before the fit and between epochs; a single synchronous epoch is not interrupted. Keep dataset size and width within the declared limits.
 
 Prediction validates feature length and finite values. Importing an artifact through the predictor validates its version and dimensions, copies the data, and freezes the owned model. JSON serialization preserves the artifact's parameters and normalization state. Numeric overflow is refused with a coded error; the core does not silently turn an invalid numerical result into a prediction.
+
+Build one `Regressor` and reuse it. Importing an artifact takes far longer than a prediction: about 200 µs against about 4 µs per prediction for the default width, measured on one host.
 
 The core does not learn categorical semantics, tokenize language, discover features, or estimate uncertainty. The application owns feature meaning, target transforms, split policy, scheduling, and persistence.
 
 ## Fit a cost
 
 Fit a positive cost on its natural logarithm with `Math.log`. A change of unit then only shifts the target, which training's normalization removes, so the fitted model's choices do not depend on whether you measure in milliseconds or microseconds. `Math.log1p` does not have this property: it flattens costs much smaller than 1, so the same data can fit differently in another unit. Convert a prediction back with `Math.exp`, or compare predicted logarithms directly when you only need the cheaper option.
-
-Build one `Regressor` and reuse it. Importing an artifact validates, copies, and freezes it, which takes far longer than a prediction: about 200 µs against about 4 µs per prediction for the default width, measured on one host.
 
 ## Examples
 

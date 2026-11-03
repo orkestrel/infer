@@ -114,6 +114,14 @@ describe('regression arithmetic', () => {
 		expect(resolveRegressionOptions({ yield: yieldAtOnce }).yield).toBe(yieldAtOnce)
 	})
 
+	it('refuses options that are not a record, instead of fitting on the defaults', () => {
+		for (const options of [5, 'later', true, [], yieldAtOnce, null]) {
+			expect(() => Reflect.apply(resolveRegressionOptions, undefined, [options])).toThrow(
+				RegressionError,
+			)
+		}
+	})
+
 	it('refuses a yield that is not a function', () => {
 		expect(() => Reflect.apply(resolveRegressionOptions, undefined, [{ yield: null }])).toThrow(
 			RegressionError,

@@ -8,7 +8,7 @@ import type {
 	RegressionSettings,
 	RegressionUnit,
 } from './types.js'
-import { arrayOf, isFiniteNumber } from '@orkestrel/contract'
+import { arrayOf, isFiniteNumber, isRecord } from '@orkestrel/contract'
 import { REGRESSION_DEFAULTS, REGRESSION_LIMITS } from './constants.js'
 import { RegressionError, isRegressionError } from './errors.js'
 
@@ -44,6 +44,10 @@ export function yieldRegressionTurn(): Promise<void> {
  */
 export function resolveRegressionOptions(options: RegressionOptions = {}): RegressionSettings {
 	try {
+		const supplied: unknown = options
+		if (!isRecord(supplied)) {
+			throw new RegressionError('Expected a record of fitting options.', 'OPTIONS')
+		}
 		const {
 			hidden = REGRESSION_DEFAULTS.hidden,
 			epochs = REGRESSION_DEFAULTS.epochs,
