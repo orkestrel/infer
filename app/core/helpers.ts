@@ -254,7 +254,7 @@ export function readCostTraining(rows: readonly CostRow[]): readonly CostRow[] {
 		)
 	)
 		throw new CostError(
-			'Baselines need bounded training workloads and finite nonnegative timings.',
+			'A threshold needs bounded training workloads and finite nonnegative timings.',
 			'INPUT',
 		)
 	return Object.freeze(training)
@@ -314,7 +314,7 @@ export function selectCostVenue(inline: number, worker: number): CostVenue {
 	return inline <= worker ? 'inline' : 'worker'
 }
 
-/** Lists the workloads two policies routed differently, which marks a choice as less certain. */
+/** Lists the workloads two policies routed differently, by position over the same workloads. */
 export function findCostDisputes(left: CostMetric, right: CostMetric): readonly string[] {
 	if (
 		left.selections.length !== right.selections.length ||
@@ -330,6 +330,9 @@ export function findCostDisputes(left: CostMetric, right: CostMetric): readonly 
 
 /** Counts a policy's fastest routes separately where the fitted models agreed and disagreed. */
 export function tallyCostAgreement(metric: CostMetric, disputed: readonly string[]): CostAgreement {
+	const ids = new Set(metric.selections.map((selection) => selection.id))
+	if (ids.size !== metric.selections.length || disputed.some((id) => !ids.has(id)))
+		throw new CostError('A tally needs unique workloads and disputes among them.', 'STATE')
 	const contested = metric.selections.filter((selection) => disputed.includes(selection.id))
 	const correct = contested.filter((selection) => selection.correct).length
 	return Object.freeze({

@@ -19,8 +19,8 @@ export const COST_POLICIES = Object.freeze([
 /** Identifies the decision protocol independently of the scalar artifact version. */
 export const COST_PROTOCOL = Object.freeze({
 	id: 'reason-cost-v3',
-	objective: 'selected milliseconds plus warm decision overhead',
-	target: 'log(milliseconds), floored at COST_FLOOR',
+	objective: 'selected milliseconds plus decision overhead, excluding artifact import',
+	target: 'log(milliseconds), floored at 0.05 ms',
 	selection:
 		'models: minimum cost with inline ties; threshold: training-cost minimizer; disputed: models differ',
 	split: 'subject-count groups; train 8,32,128; test 64,256',
@@ -58,7 +58,7 @@ export const COST_STRIDE = 25
 export const COST_TRAINING = Object.freeze({ rate: 0.1, seed: 20261102, decay: 0.0001 })
 
 /**
- * Floors a duration in milliseconds before its logarithm, at half a coarsened browser clock's 0.1 ms
+ * Floors a duration in milliseconds before its logarithm, at half of Chromium's coarsened 0.1 ms clock
  * tick, because a zero reading only means less than one tick and its logarithm is not finite.
  */
 export const COST_FLOOR = 0.05

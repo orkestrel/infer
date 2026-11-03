@@ -8,16 +8,54 @@ import {
 	projectCostPoint,
 	readCostElement,
 } from '@app/browser'
+import { buildCostRow, buildCostSelection, summarizeCostSelections } from '@app/core'
 import { describe, expect, it } from 'vitest'
 
 describe('browser evidence helpers', () => {
-	it('names the winner of the replay and tells a reader what to do about it', () => {
-		expect(formatCostVerdict(10, 12)).toBe(
-			'The small dense model selected 2.000 ms less total replay time than the fitted threshold in this run. Confirm on independent sessions before deployment.',
+	it('names the winner when routes differ, and asks for independent sessions either way', () => {
+		const row = buildCostRow({ id: 'case', family: 'f', split: 'test', count: 64, factors: 4 }, [
+			{ inline: 2, worker: 5, order: ['inline', 'worker'] },
+		])
+		const inline = buildCostSelection(row, 'inline', 0)
+		const worker = buildCostSelection(row, 'worker', 0)
+		expect(
+			formatCostVerdict(
+				summarizeCostSelections('dense', [inline]),
+				summarizeCostSelections('threshold', [worker]),
+			),
+		).toBe(
+			'The small dense model used 3.000 ms less total replay time than the fitted threshold in this run. Confirm on independent sessions before deployment.',
 		)
-		expect(formatCostVerdict(12, 10)).toBe(
-			'The fitted threshold used 2.000 ms less total replay time than the small dense model in this run. Keep the threshold.',
+		expect(
+			formatCostVerdict(
+				summarizeCostSelections('dense', [worker]),
+				summarizeCostSelections('threshold', [inline]),
+			),
+		).toBe(
+			'The fitted threshold used 3.000 ms less total replay time than the small dense model in this run. Confirm on independent sessions before deployment.',
 		)
+	})
+
+	it('says overhead alone decided the replay when both chose the same routes', () => {
+		const row = buildCostRow({ id: 'case', family: 'f', split: 'test', count: 64, factors: 4 }, [
+			{ inline: 2, worker: 5, order: ['inline', 'worker'] },
+		])
+		const cheap = buildCostSelection(row, 'inline', 0.1)
+		const costly = buildCostSelection(row, 'inline', 0.2)
+		expect(
+			formatCostVerdict(
+				summarizeCostSelections('dense', [costly]),
+				summarizeCostSelections('threshold', [cheap]),
+			),
+		).toBe(
+			'The small dense model and the fitted threshold chose the same route on every held-out workload, so decision overhead alone separates them: the fitted threshold used 0.100 ms less in this run.',
+		)
+		expect(
+			formatCostVerdict(
+				summarizeCostSelections('dense', [cheap]),
+				summarizeCostSelections('threshold', [costly]),
+			),
+		).toContain('the small dense model used 0.100 ms less')
 	})
 
 	it('reports the dense record by agreement, and says so when the models never disagreed', () => {
@@ -33,11 +71,11 @@ describe('browser evidence helpers', () => {
 		)
 	})
 
-	it('marks a choice as less certain only where the fitted models disagree', () => {
-		expect(formatCostAgreement('inline', 'inline')).toContain('agree on this route')
-		expect(formatCostAgreement('worker', 'worker')).toContain('agree on this route')
-		expect(formatCostAgreement('inline', 'worker')).toContain('less certain')
-		expect(formatCostAgreement('worker', 'inline')).toContain('less certain')
+	it('states whether the fitted models chose the same route, with no claim about which is right', () => {
+		expect(formatCostAgreement('inline', 'inline')).toContain('the same route')
+		expect(formatCostAgreement('worker', 'worker')).toContain('the same route')
+		expect(formatCostAgreement('inline', 'worker')).toContain('different routes')
+		expect(formatCostAgreement('worker', 'inline')).toContain('different routes')
 	})
 
 	it('keeps small measurements visible and names the duration unit', () => {

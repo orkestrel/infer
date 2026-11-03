@@ -294,8 +294,28 @@ it('refuses a dispute over different workloads, which would compare nothing', ()
 		buildCostSelection(first, 'inline', 0),
 		buildCostSelection(second, 'inline', 0),
 	])
+	const reversed = summarizeCostSelections('dense', [
+		buildCostSelection(second, 'inline', 0),
+		buildCostSelection(first, 'inline', 0),
+	])
 	expect(() => findCostDisputes(left, right)).toThrow(/same workloads/)
 	expect(() => findCostDisputes(left, both)).toThrow(/same workloads/)
+	expect(() => findCostDisputes(both, reversed)).toThrow(/same workloads/)
+})
+
+it('refuses a tally that a repeated workload or an unknown dispute would miscount', () => {
+	const [first, second] = DECISION_ROWS.filter((row) => row.split === 'test')
+	if (first === undefined || second === undefined) throw new Error('Expected two held-out rows.')
+	const repeated = summarizeCostSelections('dense', [
+		buildCostSelection(first, 'inline', 0),
+		buildCostSelection(first, 'worker', 0),
+	])
+	const metric = summarizeCostSelections('dense', [
+		buildCostSelection(first, 'inline', 0),
+		buildCostSelection(second, 'inline', 0),
+	])
+	expect(() => tallyCostAgreement(repeated, [first.id])).toThrow(/unique workloads/)
+	expect(() => tallyCostAgreement(metric, ['absent'])).toThrow(/unique workloads/)
 })
 
 it('counts a policy record separately where the models agreed and disagreed', () => {

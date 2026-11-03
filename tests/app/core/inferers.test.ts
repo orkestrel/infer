@@ -31,7 +31,7 @@ describe('cost inference', () => {
 		expect(prediction.choice).toBe('inline')
 	})
 
-	it('routes declared costs correctly on both sides of the crossover from a fit on its target', async () => {
+	it('routes a declared cost surface correctly on both sides of its crossover after the full fit', async () => {
 		const samples = COST_DECISION_CASES.flatMap(({ workload, pairs }) =>
 			workload.split === 'test'
 				? []

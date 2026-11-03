@@ -103,7 +103,7 @@ describe('browser execution study journey', () => {
 			expect(readPage()).toContain('Small dense')
 			expect(readPage()).toContain('Fitted threshold')
 			expect(readPage()).not.toContain('Cost formula')
-			expect(readPage()).toContain('than the fitted threshold')
+			expect(readPage()).toContain('fitted threshold')
 			expect(readPage()).toContain('fastest route')
 			expect(readPage()).toContain('route regret')
 			expect(readPage()).toContain('No confidence or calibrated acceptance rate is claimed.')

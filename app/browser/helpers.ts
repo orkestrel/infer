@@ -1,6 +1,6 @@
-import type { CostAgreement, CostVenue } from '@app/core'
+import type { CostAgreement, CostMetric, CostVenue } from '@app/core'
 import type { CostExtent, CostFrame, CostPoint, CostSeries } from './types.js'
-import { CostError } from '@app/core'
+import { CostError, findCostDisputes } from '@app/core'
 import { COST_PLOT } from './constants.js'
 
 /** Reads one required native element from the shipped document.
@@ -24,14 +24,18 @@ export function formatCostDuration(value: number): string {
 	})} ms`
 }
 
-/** States which of the small dense model and its control used less total replay time.
+/** States which of the small dense model and its control used less replay time, and whether routes or overhead decided it.
  * @example
- * formatCostVerdict(10, 12) // 'The small dense model selected 2.000 ms less ...'
+ * formatCostVerdict(dense, threshold) // 'The fitted threshold used 2.000 ms less total replay time ...'
  */
-export function formatCostVerdict(dense: number, threshold: number): string {
-	return dense < threshold
-		? `The small dense model selected ${formatCostDuration(threshold - dense)} less total replay time than the fitted threshold in this run. Confirm on independent sessions before deployment.`
-		: `The fitted threshold used ${formatCostDuration(dense - threshold)} less total replay time than the small dense model in this run. Keep the threshold.`
+export function formatCostVerdict(dense: CostMetric, threshold: CostMetric): string {
+	const won = dense.duration < threshold.duration
+	const winner = won ? 'small dense model' : 'fitted threshold'
+	const loser = won ? 'fitted threshold' : 'small dense model'
+	const gap = formatCostDuration(Math.abs(threshold.duration - dense.duration))
+	return findCostDisputes(dense, threshold).length === 0
+		? `The small dense model and the fitted threshold chose the same route on every held-out workload, so decision overhead alone separates them: the ${winner} used ${gap} less in this run.`
+		: `The ${winner} used ${gap} less total replay time than the ${loser} in this run. Confirm on independent sessions before deployment.`
 }
 
 /** States the small dense model's record where the linear model agreed and where it disagreed.
@@ -45,14 +49,14 @@ export function formatCostRecord(agreement: CostAgreement): string {
 		: `The small dense model chose the fastest route on ${agreed.correct} of ${agreed.count} workloads where the linear model agreed, and ${disputed.correct} of ${disputed.count} where it disagreed.`
 }
 
-/** States whether the fitted models chose the same route, because a dispute lowers trust in a choice.
+/** States whether the fitted models chose the same route, and claims nothing about which is right.
  * @example
- * formatCostAgreement('inline', 'inline') // 'The linear and small dense models agree on this route.'
+ * formatCostAgreement('inline', 'inline') // 'The linear and small dense models chose the same route.'
  */
 export function formatCostAgreement(linear: CostVenue, dense: CostVenue): string {
 	return linear === dense
-		? 'The linear and small dense models agree on this route.'
-		: 'The linear and small dense models disagree here, so treat this choice as less certain.'
+		? 'The linear and small dense models chose the same route.'
+		: 'The linear and small dense models chose different routes.'
 }
 
 /** Formats a chart tick while preserving small positive values.

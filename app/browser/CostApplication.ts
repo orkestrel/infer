@@ -470,7 +470,7 @@ export class CostApplication {
 			this.#text('comparison-agreement', '')
 			return
 		}
-		this.#text('comparison-verdict', formatCostVerdict(dense.duration, threshold.duration))
+		this.#text('comparison-verdict', formatCostVerdict(dense, threshold))
 		this.#text('comparison-agreement', formatCostRecord(tallyCostAgreement(dense, result.disputed)))
 	}
 

@@ -176,6 +176,23 @@ describe('CostStudy', () => {
 		)
 	}, 30000)
 
+	it('stops training at the next epoch when observation aborts, and releases its workers', async () => {
+		const executor = createCostTestExecutor()
+		const controller = new AbortController()
+		const study = new CostStudy({ executor, profile: 'Node training abort test' })
+		const epochs: number[] = []
+		const failure: unknown = await Array.fromAsync(study.execute(controller.signal), (event) => {
+			if (event.phase !== 'train') return
+			epochs.push(event.epoch)
+			controller.abort()
+		}).catch((error: unknown) => error)
+		expect(failure).toMatchObject({ name: 'AbortError' })
+		expect(epochs).toEqual([0])
+		await expect(
+			executor.execute(buildCostWork(2, 3), new AbortController().signal),
+		).rejects.toThrow('queue is destroyed')
+	}, 10000)
+
 	it('cleans real worker resources when observation is aborted between bounded measurements', async () => {
 		const executor = createCostTestExecutor()
 		const controller = new AbortController()
