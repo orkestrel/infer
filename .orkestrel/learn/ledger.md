@@ -16,3 +16,4 @@ One row per dispatched unit and per user ruling on routing or scope. The carrier
 | 2026-11-03 | one objective review on 11 claims, with Codex dark: 9 confirmed, claim 3 unresolved, claim 8 broken. Writer Claude Opus 5.5 and reviewer share a vendor, so agreement shows less. | `reviewer`, Claude Sonnet 5.5 | commit `8542fd4` message |
 | 2026-11-03 | scoped gates at `8542fd4`: green | `verifier`, Claude Haiku 5.5 | `plan.md` § State |
 | 2026-11-03 | fix-round re-audit of 5 claims: 4 confirmed, claim 4 found one vacuous assertion in the Chromium test. The depth search stops here: the repair adopts the prescribed form and closes with a mutation probe. | `reviewer`, Claude Sonnet 5.5 | the message of the commit after `8542fd4` |
+| 2026-11-03 | the user deferred the worker route: keep it understood, do not chase it | user | `plan.md` O9 |
