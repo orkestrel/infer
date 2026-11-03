@@ -18,3 +18,4 @@ One row per dispatched unit and per user ruling on routing or scope. The carrier
 | 2026-11-03 | fix-round re-audit of 5 claims: 4 confirmed, claim 4 found one vacuous assertion in the Chromium test. The depth search stops here: the repair adopts the prescribed form and closes with a mutation probe. | `reviewer`, Claude Sonnet 5.5 | the message of the commit after `8542fd4` |
 | 2026-11-03 | the user deferred the worker route: keep it understood, do not chase it | user | `plan.md` O9 |
 | 2026-11-03 | the user asked to push the five policies for decision quality and choose the best | user | `plan.md` O10; `designs/policies.md` |
+| 2026-11-03 | design and convention consultation with the `@orkestrel/agent` campaign's session, at the user's request | `planner`, Claude Opus 5.5 | `research/conventions.md`; `designs/policies.md` amendment |
