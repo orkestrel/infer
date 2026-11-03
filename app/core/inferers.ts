@@ -2,7 +2,7 @@ import type { Regression } from '@src/core'
 import type { CostPrediction } from './types.js'
 import { Regressor } from '@src/core'
 import { CostError } from './errors.js'
-import { computeCostFeatures } from './helpers.js'
+import { computeCostFeatures, selectCostVenue } from './helpers.js'
 
 /** Predicts elapsed milliseconds and selects the smaller fitted estimate. */
 export function predictCosts(artifact: Regression, count: number, factors: number): CostPrediction {
@@ -20,5 +20,5 @@ export function predictCosts(artifact: Regression, count: number, factors: numbe
 			'Predicted durations must remain finite after conversion from log milliseconds.',
 			'INPUT',
 		)
-	return { inline, worker, choice: inline <= worker ? 'inline' : 'worker' }
+	return { inline, worker, choice: selectCostVenue(inline, worker) }
 }

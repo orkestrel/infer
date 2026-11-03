@@ -63,7 +63,12 @@ describe('CostStudy', () => {
 		).toBe(true)
 		expect(isRegression(result.artifacts.linear)).toBe(true)
 		expect(result.metrics.map((metric) => metric.policy)).toEqual([
-			'inline', 'worker', 'threshold', 'formula', 'linear', 'dense',
+			'inline',
+			'worker',
+			'threshold',
+			'formula',
+			'linear',
+			'dense',
 		])
 		for (const metric of result.metrics) {
 			expect(metric.selections.map((selection) => selection.id)).toEqual(

@@ -48,6 +48,9 @@ export const COST_WORKERS = 2
 /** Bounds fitting epochs for each architecture. */
 export const COST_EPOCHS = 160
 
+/** Pins the fitting controls this protocol measures, independently of the learner's defaults. */
+export const COST_TRAINING = Object.freeze({ rate: 0.03, seed: 20261102, decay: 0.0001 })
+
 /** Names the shared feature layout carried by both model artifacts. */
 export const COST_FEATURES = Object.freeze([
 	'log1p(subjects)',

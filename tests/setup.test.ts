@@ -12,6 +12,7 @@ import {
 	createRegressionRevoked,
 	flattenRegressionParameters,
 	shiftRegressionParameter,
+	waitForTurn,
 } from './setup.js'
 
 describe('regression fixtures', () => {
@@ -25,6 +26,17 @@ describe('regression fixtures', () => {
 		const options = createRegressionOptions({ epochs: 2 })
 		expect(options.epochs).toBe(2)
 		await expect(options.yield()).resolves.toBeUndefined()
+	})
+
+	it('yields past every pending microtask, unlike a resolved promise', async () => {
+		const order: string[] = []
+		const microtasks = Array.from({ length: 64 })
+			.reduce<Promise<void>>((chain) => chain.then(() => undefined), Promise.resolve())
+			.then(() => order.push('microtasks'))
+		await waitForTurn()
+		order.push('turn')
+		await microtasks
+		expect(order).toEqual(['microtasks', 'turn'])
 	})
 
 	it('changes exactly the requested coefficient and refuses an absent one', () => {

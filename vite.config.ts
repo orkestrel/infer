@@ -21,13 +21,7 @@ const browserOptions = resolveBrowser(resolvePinnedBrowser(), process.platform, 
 const screenshots = resolveWorkspacePath('tmp/captures/screenshots')
 
 const optimizeDeps = {
-	include: [
-		'@orkestrel/test',
-		'@orkestrel/test/browser',
-		'@orkestrel/contract',
-		'@orkestrel/reason',
-		'@orkestrel/worker',
-	],
+	include: ['@orkestrel/test', '@orkestrel/test/browser', '@orkestrel/contract'],
 }
 
 const capture = process.env.CAPTURE === '1'

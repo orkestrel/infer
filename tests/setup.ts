@@ -1,6 +1,30 @@
+import type { CostCase, CostPair } from '@app/core'
 import type { Regression, RegressionGradient, RegressionOptions, RegressionSample } from '@src/core'
 import { RegressionError } from '@src/core'
-import { waitForDelay } from '@orkestrel/test'
+
+/** Carries a declared workload and its paired costs before they become a row. */
+export interface CostDecisionCase {
+	readonly workload: CostCase
+	readonly pairs: readonly CostPair[]
+}
+
+/** Supplies artificial paired costs for helper proofs, not hardware performance evidence. */
+export const COST_DECISION_CASES: readonly CostDecisionCase[] = Object.freeze(
+	[8, 32, 64, 128, 256].map((count): CostDecisionCase =>
+		Object.freeze({
+			workload: Object.freeze({
+				id: `case-${count}`,
+				family: `size-${count}`,
+				split: count === 64 || count === 256 ? 'test' : 'train',
+				count,
+				factors: 4,
+			}),
+			pairs: Object.freeze<CostPair[]>([
+				{ inline: count * 4, worker: 200 + count, order: ['inline', 'worker'] },
+			]),
+		}),
+	),
+)
 
 /** Supplies a line with an independently known output. */
 export const REGRESSION_LINEAR_ARTIFACT: Regression = Object.freeze({
@@ -52,11 +76,34 @@ export const REGRESSION_NONLINEAR_SAMPLES: readonly RegressionSample[] = Object.
 	),
 )
 
+/**
+ * Yields one real event-loop turn, without the minimum delay a host timer adds.
+ *
+ * @remarks
+ * A zero-delay `waitForDelay` call averaged 15.4 ms on a Windows host (2026-11-03), so a long fit
+ * measured the host clock instead of the learner, and overran its test and Study deadlines.
+ */
+export function waitForTurn(): Promise<void> {
+	return new Promise((resolve) => {
+		const { port1, port2 } = new MessageChannel()
+		port1.addEventListener(
+			'message',
+			() => {
+				port1.close()
+				resolve()
+			},
+			{ once: true },
+		)
+		port1.start()
+		port2.postMessage(undefined)
+	})
+}
+
 /** Creates fitting settings with a real event-loop yield. */
 export function createRegressionOptions(
 	overrides: Partial<RegressionOptions> = {},
 ): RegressionOptions {
-	return { hidden: 0, epochs: 1, rate: 1, decay: 0, yield: () => waitForDelay(0), ...overrides }
+	return { hidden: 0, epochs: 1, rate: 1, decay: 0, yield: waitForTurn, ...overrides }
 }
 
 /** Flattens every trainable coefficient for an independent derivative comparison. */

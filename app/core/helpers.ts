@@ -300,7 +300,7 @@ export function fitCostRule(rows: readonly CostRow[]): CostRule {
 /** Fits one ordinary least-squares line over operation count using training rows only. */
 export function fitCostLine(rows: readonly CostRow[], venue: CostVenue): CostLine {
 	const training = readCostTraining(rows)
-	const mean = training.reduce((sum, row) => sum + row.count * row.factors / training.length, 0)
+	const mean = training.reduce((sum, row) => sum + (row.count * row.factors) / training.length, 0)
 	const duration = training.reduce((sum, row) => sum + row[venue] / training.length, 0)
 	const variance = training.reduce(
 		(sum, row) => sum + (row.count * row.factors - mean) ** 2 / training.length,
@@ -316,6 +316,11 @@ export function fitCostLine(rows: readonly CostRow[], venue: CostVenue): CostLin
 	if (!Number.isFinite(rate) || !Number.isFinite(offset))
 		throw new CostError('Cost-line fitting exceeded the numerical range.', 'INPUT')
 	return Object.freeze({ offset, rate })
+}
+
+/** Selects the venue with the smaller estimate; an exact tie stays inline. */
+export function selectCostVenue(inline: number, worker: number): CostVenue {
+	return inline <= worker ? 'inline' : 'worker'
 }
 
 /** Predicts costs from the affine control; negative extrapolations are clipped to zero. */
@@ -337,7 +342,7 @@ export function predictCostFormula(
 	const worker = Math.max(0, formula.worker.offset + formula.worker.rate * count * factors)
 	if (!Number.isFinite(inline) || !Number.isFinite(worker))
 		throw new CostError('Cost-formula prediction exceeded the numerical range.', 'INPUT')
-	return Object.freeze({ inline, worker, choice: inline <= worker ? 'inline' : 'worker' })
+	return Object.freeze({ inline, worker, choice: selectCostVenue(inline, worker) })
 }
 
 /** Charges decision overhead once and records the oracle-relative route outcome. */
@@ -354,5 +359,12 @@ export function buildCostSelection(
 	const regret = observed - best + overhead
 	if (!Number.isFinite(duration) || !Number.isFinite(regret))
 		throw new CostError('Replay cost exceeded the numerical range.', 'INPUT')
-	return Object.freeze({ id: row.id, choice, duration, regret, overhead, correct: observed === best })
+	return Object.freeze({
+		id: row.id,
+		choice,
+		duration,
+		regret,
+		overhead,
+		correct: observed === best,
+	})
 }

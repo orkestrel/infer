@@ -1,0 +1,14 @@
+# Decision model campaign ledger
+
+One row per dispatched unit and per user ruling on routing or scope. The carrier names the tracked record that absorbed the result.
+
+| Date | Unit | Role | Carrier |
+| --- | --- | --- | --- |
+| 2026-11-03 | the user opened the work: clean up, align with the Orkestrel packages, hand off when ready | user | `plan.md` O1 |
+| 2026-11-03 | routing: Codex dark; absorb, distill, and map on Cursor Grok 4.7 | user | `plan.md` O4 |
+| 2026-11-03 | baseline gates without a build | `verifier`, Claude Haiku 5.5 | `plan.md` § State |
+| 2026-11-03 | baseline build and browser gates | `verifier`, Claude Haiku 5.5 | `plan.md` § State |
+| 2026-11-03 | absorbdocs: distill the delivered documents | `grok`, Cursor Grok 4.7 | `research/distillate.md` |
+| 2026-11-03 | absorbcode: map the source and its overlaps | `grok`, Cursor Grok 4.7 | `research/code.md` |
+| 2026-11-03 | ecosystem reconciliation | `orkestrel`, Claude Sonnet 5.5 | `research/reuse.md`; `gaps.md` |
+| 2026-11-03 | process consultation with the `@orkestrel/agent` campaign's session, at the user's request | `planner`, Claude Opus 5.5 | `plan.md` § Rulings |

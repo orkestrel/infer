@@ -1,6 +1,5 @@
 import type { CostCase, CostRow, CostSelection, CostVenue } from '@app/core'
 import { describe, expect, it } from 'vitest'
-import { buildDecisionRows } from '../../setupDecisions.js'
 import {
 	buildCostCases,
 	buildCostSelection,
@@ -9,6 +8,7 @@ import {
 	predictCostFormula,
 	readCostTraining,
 	selectCostRule,
+	selectCostVenue,
 	buildCostRow,
 	buildCostWork,
 	computeCostFeatures,
@@ -17,6 +17,11 @@ import {
 	partitionCostWork,
 	summarizeCostSelections,
 } from '@app/core'
+import { COST_DECISION_CASES } from '../../setup.js'
+
+const DECISION_ROWS: readonly CostRow[] = Object.freeze(
+	COST_DECISION_CASES.map(({ workload, pairs }) => buildCostRow(workload, pairs)),
+)
 
 describe('cost workload helpers', () => {
 	it('holds out complete size groups before measurements exist', () => {
@@ -133,14 +138,23 @@ describe('cost workload helpers', () => {
 	})
 })
 
+it('selects the smaller estimate and keeps an exact tie inline', () => {
+	expect(selectCostVenue(1, 2)).toBe('inline')
+	expect(selectCostVenue(2, 1)).toBe('worker')
+	expect(selectCostVenue(2, 2)).toBe('inline')
+})
+
 it('the declared paired fixture has untouched test size groups', () => {
-	const rows = buildDecisionRows()
+	const rows = DECISION_ROWS
 	expect(readCostTraining(rows).map((row) => row.count)).toEqual([8, 32, 128])
 	expect(rows.filter((row) => row.split === 'test').map((row) => row.count)).toEqual([64, 256])
+	expect(rows.map((row) => row.inline)).toEqual([32, 128, 256, 512, 1024])
+	expect(rows.map((row) => row.worker)).toEqual([208, 232, 264, 328, 456])
+	expect(rows.every(Object.isFrozen)).toBe(true)
 })
 
 it('the threshold fits cost and exposes an imperfect withheld boundary', () => {
-	const rows = buildDecisionRows()
+	const rows = DECISION_ROWS
 	const rule = fitCostRule(rows)
 	expect(rule).toEqual({ strategy: 'threshold', limit: 128, lower: 'inline', upper: 'worker' })
 	expect(selectCostRule(rule, 32, 4)).toBe('inline')
@@ -151,22 +165,27 @@ it('the threshold fits cost and exposes an imperfect withheld boundary', () => {
 })
 
 it('the threshold admits reverse orientations rather than assuming bigger means parallel', () => {
-	const rows = buildDecisionRows().map((row) => ({ ...row, inline: row.worker, worker: row.inline }))
-	expect(fitCostRule(rows)).toEqual({ strategy: 'threshold', limit: 128, lower: 'worker', upper: 'inline' })
+	const rows = DECISION_ROWS.map((row) => ({ ...row, inline: row.worker, worker: row.inline }))
+	expect(fitCostRule(rows)).toEqual({
+		strategy: 'threshold',
+		limit: 128,
+		lower: 'worker',
+		upper: 'inline',
+	})
 })
 
 it('exact training ties prefer the simpler fixed-inline policy', () => {
-	const rows = buildDecisionRows().map((row) => ({ ...row, worker: row.inline }))
+	const rows = DECISION_ROWS.map((row) => ({ ...row, worker: row.inline }))
 	expect(fitCostRule(rows)).toEqual({ strategy: 'fixed', choice: 'inline' })
 })
 
 it('a uniformly faster worker route can win without a numeric sentinel threshold', () => {
-	const rows = buildDecisionRows().map((row) => ({ ...row, worker: 0 }))
+	const rows = DECISION_ROWS.map((row) => ({ ...row, worker: 0 }))
 	expect(fitCostRule(rows)).toEqual({ strategy: 'fixed', choice: 'worker' })
 })
 
 it('fitted rules are independent of row ordering and caller mutation', () => {
-	const rows = buildDecisionRows()
+	const rows = DECISION_ROWS
 	const before = JSON.stringify(rows)
 	const rule = fitCostRule(rows)
 	expect(rule).toEqual(fitCostRule(rows.toReversed()))
@@ -175,14 +194,26 @@ it('fitted rules are independent of row ordering and caller mutation', () => {
 })
 
 it('test outcomes are never read by baseline fitting', () => {
-	const rows = buildDecisionRows()
-	const poisoned = rows.map((row) => row.split === 'train' ? row : Object.defineProperties(
-		{ ...row },
-		{
-			inline: { get() { throw new Error('Test outcome leakage') } },
-			worker: { get() { throw new Error('Test outcome leakage') } },
-		},
-	))
+	const rows = DECISION_ROWS
+	const poisoned = rows.map((row) =>
+		row.split === 'train'
+			? row
+			: Object.defineProperties(
+					{ ...row },
+					{
+						inline: {
+							get() {
+								throw new Error('Test outcome leakage')
+							},
+						},
+						worker: {
+							get() {
+								throw new Error('Test outcome leakage')
+							},
+						},
+					},
+				),
+	)
 	expect(fitCostRule(poisoned)).toEqual(fitCostRule(rows))
 	expect(fitCostLine(poisoned, 'inline')).toEqual(fitCostLine(rows, 'inline'))
 	expect(fitCostLine(poisoned, 'worker')).toEqual(fitCostLine(rows, 'worker'))
@@ -190,7 +221,12 @@ it('test outcomes are never read by baseline fitting', () => {
 
 it('missing training data is rejected rather than fitted from test rows', () => {
 	expect(() => fitCostRule([])).toThrow(/training workloads/)
-	expect(() => fitCostLine(buildDecisionRows().filter((row) => row.split === 'test'), 'inline')).toThrow(/training workloads/)
+	expect(() =>
+		fitCostLine(
+			DECISION_ROWS.filter((row) => row.split === 'test'),
+			'inline',
+		),
+	).toThrow(/training workloads/)
 })
 
 it('sparse observation collections cannot silently drop missing cases', () => {
@@ -199,18 +235,25 @@ it('sparse observation collections cannot silently drop missing cases', () => {
 
 it('nonfinite or negative training costs are refused', () => {
 	for (const value of [NaN, Infinity, -1]) {
-		expect(() => fitCostRule(buildDecisionRows().map((row) => ({ ...row, inline: value })))).toThrow(/finite nonnegative/)
+		expect(() => fitCostRule(DECISION_ROWS.map((row) => ({ ...row, inline: value })))).toThrow(
+			/finite nonnegative/,
+		)
 	}
 })
 
 it('bounded dimensions are enforced before a baseline is fitted', () => {
 	for (const count of [0, 513, 1.5, Infinity]) {
-		expect(() => fitCostLine(buildDecisionRows().map((row) => ({ ...row, count })), 'inline')).toThrow(/bounded training/)
+		expect(() =>
+			fitCostLine(
+				DECISION_ROWS.map((row) => ({ ...row, count })),
+				'inline',
+			),
+		).toThrow(/bounded training/)
 	}
 })
 
 it('the affine baseline recovers an independent linear cost surface', () => {
-	const rows = buildDecisionRows()
+	const rows = DECISION_ROWS
 	const formula = { inline: fitCostLine(rows, 'inline'), worker: fitCostLine(rows, 'worker') }
 	expect(Math.abs(formula.inline.offset) < 1e-10).toBeTruthy()
 	expect(Math.abs(formula.inline.rate - 1) < 1e-10).toBeTruthy()
@@ -222,36 +265,63 @@ it('the affine baseline recovers an independent linear cost surface', () => {
 })
 
 it('constant work counts produce a mean-cost intercept and zero slope', () => {
-	const rows = buildDecisionRows().map((row) => ({ ...row, count: 8, split: 'train' as const }))
+	const rows = DECISION_ROWS.map((row) => ({ ...row, count: 8, split: 'train' as const }))
 	const line = fitCostLine(rows, 'inline')
 	expect(line.rate).toBe(0)
 	expect(line.offset).toBe(rows.reduce((sum, row) => sum + row.inline / rows.length, 0))
 })
 
 it('the formula and rule survive JSON restoration', () => {
-	const rows = buildDecisionRows()
+	const rows = DECISION_ROWS
 	const formula = { inline: fitCostLine(rows, 'inline'), worker: fitCostLine(rows, 'worker') }
 	expect(JSON.parse(JSON.stringify(formula))).toEqual(formula)
 	expect(JSON.parse(JSON.stringify(fitCostRule(rows)))).toEqual(fitCostRule(rows))
 })
 
 it('formula predictions are nonnegative point estimates, never probability scores', () => {
-	const prediction = predictCostFormula({ inline: { offset: -10, rate: 0 }, worker: { offset: -1, rate: 0 } }, 8, 4)
+	const prediction = predictCostFormula(
+		{ inline: { offset: -10, rate: 0 }, worker: { offset: -1, rate: 0 } },
+		8,
+		4,
+	)
 	expect(prediction).toEqual({ inline: 0, worker: 0, choice: 'inline' })
 	expect('confidence' in prediction).toBe(false)
 })
 
 it('invalid dimensions and overflow fail before a route estimate is returned', () => {
-	const rule = fitCostRule(buildDecisionRows())
+	const rule = fitCostRule(DECISION_ROWS)
 	expect(() => selectCostRule(rule, 1.5, 4)).toThrow(/bounded integer/)
-	expect(() => predictCostFormula({ inline: { offset: 0, rate: 1 }, worker: { offset: 1, rate: 1 } }, 8, 49)).toThrow(/bounded integer/)
-	expect(() => predictCostFormula({ inline: { offset: Number.MAX_VALUE, rate: Number.MAX_VALUE }, worker: { offset: 1, rate: 0 } }, 8, 4)).toThrow(/numerical range/)
+	expect(() =>
+		predictCostFormula({ inline: { offset: 0, rate: 1 }, worker: { offset: 1, rate: 1 } }, 8, 49),
+	).toThrow(/bounded integer/)
+	expect(() =>
+		predictCostFormula(
+			{
+				inline: { offset: Number.MAX_VALUE, rate: Number.MAX_VALUE },
+				worker: { offset: 1, rate: 0 },
+			},
+			8,
+			4,
+		),
+	).toThrow(/numerical range/)
 })
 
 it('decision overhead is charged exactly once and route errors remain separate', () => {
-	const row = buildCostRow({ id: 'held', family: 'held', split: 'test', count: 64, factors: 4 }, [{ inline: 2, worker: 5, order: ['inline', 'worker'] }])
-	expect(buildCostSelection(row, 'worker', 0.25)).toEqual({ id: 'held', choice: 'worker', duration: 5.25, regret: 3.25, overhead: 0.25, correct: false })
-	const metric = summarizeCostSelections('formula', [buildCostSelection(row, 'worker', 0.25), buildCostSelection(row, 'inline', 0.25)])
+	const row = buildCostRow({ id: 'held', family: 'held', split: 'test', count: 64, factors: 4 }, [
+		{ inline: 2, worker: 5, order: ['inline', 'worker'] },
+	])
+	expect(buildCostSelection(row, 'worker', 0.25)).toEqual({
+		id: 'held',
+		choice: 'worker',
+		duration: 5.25,
+		regret: 3.25,
+		overhead: 0.25,
+		correct: false,
+	})
+	const metric = summarizeCostSelections('formula', [
+		buildCostSelection(row, 'worker', 0.25),
+		buildCostSelection(row, 'inline', 0.25),
+	])
 	expect(metric.route).toBe(3)
 	expect(metric.overhead).toBe(0.5)
 	expect(metric.regret).toBe(3.5)
@@ -266,7 +336,14 @@ it('decision overhead is charged exactly once and route errors remain separate',
 })
 
 it('nearest-rank p95 is descriptive and equals the maximum on a small evaluation', () => {
-	const selections = Array.from({ length: 6 }, (_, index): CostSelection => ({ id: String(index), choice: 'inline', duration: index + 1, regret: index, overhead: 0, correct: index === 0 }))
+	const selections = Array.from({ length: 6 }, (_, index): CostSelection => ({
+		id: String(index),
+		choice: 'inline',
+		duration: index + 1,
+		regret: index,
+		overhead: 0,
+		correct: index === 0,
+	}))
 	const metric = summarizeCostSelections('threshold', selections)
 	expect(metric.p95).toBe(5)
 	expect(metric.maximum).toBe(5)
@@ -274,7 +351,9 @@ it('nearest-rank p95 is descriptive and equals the maximum on a small evaluation
 })
 
 it('all-equal route costs count both routes as correct, without erasing overhead', () => {
-	const row = buildCostRow({ id: 'ties', family: 'ties', split: 'test', count: 8, factors: 4 }, [{ inline: 2, worker: 2, order: ['inline', 'worker'] }])
+	const row = buildCostRow({ id: 'ties', family: 'ties', split: 'test', count: 8, factors: 4 }, [
+		{ inline: 2, worker: 2, order: ['inline', 'worker'] },
+	])
 	expect(buildCostSelection(row, 'worker', 0.1).correct).toBe(true)
 	expect(buildCostSelection(row, 'worker', 0.1).regret).toBe(0.1)
 })
@@ -282,6 +361,22 @@ it('all-equal route costs count both routes as correct, without erasing overhead
 it('invalid replay entries and total overflow are refused', () => {
 	expect(() => summarizeCostSelections('inline', [])).toThrow(/nonempty/)
 	expect(() => summarizeCostSelections('inline', new Array<CostSelection>(1))).toThrow(/nonempty/)
-	expect(() => summarizeCostSelections('inline', [{ id: 'bad', choice: 'inline', duration: 1, regret: 0, overhead: 1, correct: true }])).toThrow(/consistent costs/)
-	expect(() => summarizeCostSelections('inline', Array.from({ length: 2 }, (_, index): CostSelection => ({ id: String(index), choice: 'inline', duration: Number.MAX_VALUE, regret: 0, overhead: 0, correct: true })))).toThrow(/totals exceeded/)
+	expect(() =>
+		summarizeCostSelections('inline', [
+			{ id: 'bad', choice: 'inline', duration: 1, regret: 0, overhead: 1, correct: true },
+		]),
+	).toThrow(/consistent costs/)
+	expect(() =>
+		summarizeCostSelections(
+			'inline',
+			Array.from({ length: 2 }, (_, index): CostSelection => ({
+				id: String(index),
+				choice: 'inline',
+				duration: Number.MAX_VALUE,
+				regret: 0,
+				overhead: 0,
+				correct: true,
+			})),
+		),
+	).toThrow(/totals exceeded/)
 })

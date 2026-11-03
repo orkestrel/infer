@@ -1,0 +1,46 @@
+# Decision model campaign
+
+The tracked record of the provisional package `@orkestrel/learn`: an environment-agnostic decision model, made and trained in TypeScript on the Orkestrel packages. `@orkestrel/scaffold` `.claude/rules/campaign.md` governs this folder.
+
+## Read order
+
+1. This file.
+2. `plan.md` § Goal, then § State; its last row is the next action.
+3. `research/distillate.md`: what the research recommends, what exists, and what was measured.
+4. `research/reuse.md`: which fleet package owns which job.
+5. `research/report.md` and the rest of the folder, as the next action needs them.
+
+## File map
+
+| File | Holds |
+| --- | --- |
+| `plan.md` | the goal and exit criterion, § State, rulings, open decisions, deferrals with their triggers, and the sequence |
+| `ledger.md` | one row per dispatched unit and per user ruling on routing or scope |
+| `gaps.md` | library gaps this package found in the fleet, each with its reopen trigger |
+| `research/distillate.md` | a cited reading of every delivered document: Jev, the idea, proposed seams, implemented versus proposed, measured results, stated constraints, and a staleness table |
+| `research/code.md` | a cited reading of the source at the baseline: module map, model mechanics, overlaps, wrappers, test coverage, unreachable branches |
+| `research/reuse.md` | the fleet package behind each job of the decision model, and the ruling on each overlap |
+| `research/report.md` | the supplied research report, byte for byte |
+| `research/sources.md` | the primary sources an earlier session checked, and the proposals it did not reproduce |
+| `research/applied.md` | the earlier session's interpretation of the report: intent, the Jev ruling, calibration limits |
+| `research/model.md` | the numerical mechanism: equations, parameter counts, regret accounting |
+| `research/roadmap.md` | the earlier session's experiment sequence and its acceptance stops |
+| `designs/application.md` | how the cost experiment runs, its recipe, its boundaries, and its extension rules |
+| `designs/study.md` | the numerical Study of the learner: settings, the loss table, how to retain a run |
+| `designs/interface.md` | the visual tokens and interface map of the study page |
+
+## Baseline
+
+Commit `87a6463` holds the delivered tree unchanged. Every file the cleanup removed stays readable through `git show 87a6463:<path>`: `reports/` holds the raw study measurements, the verification logs, and the sealed Study evidence, and `reference/` holds the feasibility archive.
+
+## Id law
+
+Every id is numbered for life and never reused.
+
+| Prefix | Names | Home |
+| --- | --- | --- |
+| `O` | a ruling, quoting the user where the user gave it | `plan.md` § Rulings |
+| `F` | a verified fact | `plan.md` § Rulings |
+| `Q` | a decision only the user can make | `plan.md` § Decisions |
+| `D` | a deferral with its reopen trigger | `plan.md` § Deferred |
+| `G` | a library gap | `gaps.md` |

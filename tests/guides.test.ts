@@ -6,15 +6,7 @@ const INTERNAL = Object.freeze(['class RegressionFit'])
 
 await new GuideCommand({
 	root: new URL('../', import.meta.url),
-	patterns: [
-		'src/**/*',
-		'app/**/*',
-		'tests/**/*.ts',
-		'configs/**/*.ts',
-		'guides/*.md',
-		'reference/*.md',
-		'*.md',
-	],
+	patterns: ['src/**/*', 'app/**/*', 'tests/**/*.ts', 'configs/**/*.ts', 'guides/*.md', '*.md'],
 	modules: { '@orkestrel/learn': 'src/core' },
 	languages: ['sh', 'text', 'ts'],
 	language: 'ts',

@@ -1,0 +1,75 @@
+# Decision model campaign plan
+
+## Goal and exit criterion
+
+Build a lightweight decision model similar to Jev: typed state and a closed candidate set in, a calibrated distribution or score out, with selection or abstention left to the application. It is environment-agnostic, made and trained in TypeScript, strictly typed, and built on the necessary `@orkestrel` packages.
+
+- **Preparation exit, met by this folder's first commit.** The tree holds the fleet shape, every gate passes, the research sits in this folder, and a session can start from § State without reading the delivered files.
+- **Campaign exit, proposed for the design round to fix.** One bounded decision task beats its simplest control on an independent held-out evaluation after its own overhead is counted, with a typed contract and a frozen artifact; or the plan records the loss and the next population, per `research/roadmap.md` § Handoff rule.
+
+## Repositories
+
+| Package | URL | Work |
+| --- | --- | --- |
+| `@orkestrel/learn` | none; a local repository with no remote, and name and folder provisional | every unit |
+
+## State
+
+| Item | Status | Evidence |
+| --- | --- | --- |
+| Baseline: the delivered tree imported unchanged | done 2026-11-03 | commit `87a6463` |
+| Baseline gates at `87a6463` | read 2026-11-03: lint, types, config, guides, `app:core`, build, `app:server`, `setup`, `app:browser`, `src:styles`, `setup:browser`, journey, and distribution pass. Format fails on 21 files, policy on 145 findings, `src:core` on one timeout, and the Study on one deadline. | this folder's first commit message |
+| Absorb: documents, source, ecosystem | done 2026-11-03 | `research/distillate.md`; `research/code.md`; `research/reuse.md` |
+| Cleanup: delivered files, gates, re-pins, law repairs | done 2026-11-03 | this folder's first commit |
+| Next action | the design round of § Sequence, opened by the user with the `@orkestrel/agent` campaign's session | § Sequence |
+
+## Rulings
+
+| Id | Ruling | Source |
+| --- | --- | --- |
+| O1 | "I want it aligned with orkestrel packages first and then we can rehash it with the other session and we can refine the idea, which is mainly to have an environment agnostic model, made and trained in typescript, fully using all necessary orkestrel packages, mainly a lightweight decision model similar to something like Jev, especially since we are heavy into type strictness." | user, 2026-11-03 |
+| O2 | "Nothing about this project is official yet not even the name nor the folder" | user, 2026-11-03 |
+| O3 | "All the research is in the learn folder, don't make the other session read any of this into it's context until you are done and it is ready" | user, 2026-11-03 |
+| O4 | "codex is out of usage right now but you can use cursor with Grok 4.7 for the absorb, distill, and map" | user, 2026-11-03 |
+| O5 | The preparation holds no design round. O1 places refinement of the idea with the other session, so this campaign's blind round is the first chunk of § Sequence. | Orchestrator |
+| O6 | Delivered records leave the tree and stay in commit `87a6463`: handbook, manifest, delivery audit, handoff, changelog, verification logs, raw reports, and the feasibility archive. `@orkestrel/scaffold` `.claude/rules/campaign.md` § Content makes a commit the home of a measurement. | Orchestrator |
+| O7 | `@orkestrel/reason` and `@orkestrel/worker` move to `devDependencies`, because only the private `app` imports them and published `src` imports `contract` alone. | Orchestrator |
+| O8 | `waitForTurn` replaces `waitForDelay(0)` in the fit tests and the Study. It keeps a real event-loop yield and drops the host timer's minimum delay, so neither the Study's bounds nor a test timeout changes. | Orchestrator |
+| F1 | Jev means TypeSafe's Jev: state in, structured decisions with calibrated probabilities out, with software keeping the action. The tree's regressor is not that yet: it estimates elapsed milliseconds and has no calibrated probabilities. | `research/distillate.md` § 1 |
+| F2 | On every archived holdout, the learned policies pick inline on all 6 workloads and lose to always-inline by their own overhead. The fitted threshold and formula also collapse to inline. No route crossover exists in the measured population. | `research/distillate.md` § 5 |
+| F3 | `src/core` carries one scalar output, one optional `tanh` layer, full-batch updates, and no optimizer state. A wider network, a minibatch, or a classification loss has no path in it. | `research/code.md` § 2 |
+
+## Decisions
+
+Each is the user's. The recommendation is the Orchestrator's.
+
+| Id | Decision | Recommendation |
+| --- | --- | --- |
+| Q1 | The package name and the folder. | Decide after the design round fixes the first task, and check the name with `scaffold surface`. `learn` stays until then. |
+| Q2 | The first decision task. The research names execution placement, and F2 shows that population has no decision to learn. | Take a task with a real decision population. `@orkestrel/agent`'s `JudgeInterface` is the published seam a local learned judge implements (`research/reuse.md`), and that campaign's session knows which of its decisions are bounded. |
+| Q3 | Whether the cost experiment and its visual study stay. They hold the private `app/` tree, the eight scaffold-planned development packages with no import, and `src/styles`, a study stylesheet the package publishes as `./styles`. | Keep the experiment until Q2 is ruled, as the only consumer of the learner. Then drop or shrink it, and stop publishing `./styles` whichever way it goes. |
+
+## Deferred
+
+| Id | Item | Reopen when |
+| --- | --- | --- |
+| D1 | A real route crossover across independent sessions, with no artificial delay | Q2 keeps execution placement as a task |
+| D2 | Compact tree ensembles | a decision population is informative; the research ranks trees first after the MLP |
+| D3 | Calibrated deferral: separate train, development, calibration, and test populations, plus refusal on an unsupported task, feature range, or host | the first task has probabilities to calibrate |
+| D4 | A generic candidate API in `types.ts` | one real second consumer has useful held-out outcomes |
+| D5 | A local judge adapter over `JudgeInterface` | a task is actually trained for it; a structural match is not semantic compatibility |
+| D6 | A semantic artifact identity binding task, features, labels, weights, calibration, and refusal | the first judge or task identity needs it |
+| D7 | Language models, a frozen encoder, or distillation | representative data addresses the historical classifier's vocabulary failures, and cheap features plateau |
+| D8 | GPU, WASM, ONNX, Transformers.js, or a native backend | a measured whole-batch advantage, including initialization and transfers |
+| D9 | Mirrored tests for `RegressionFit`, `CostStudy`, `CostSession`, `CostCommand`, and the browser executors, which integration suites cover today | the design round retains the module |
+| D10 | `@types/node` major 24 against the registry's major 26, which `scaffold audit` reports as a question | a change to `engines` or a scaffold floor |
+| D11 | Two moderate `npm audit` findings, read and left unrouted by the cleanup | the next dependency visit |
+
+## Sequence
+
+1. **Design round.** Open with the user's Q1 to Q3. Run one blind round on one brief, with this folder as the distillate. Rule on the first task, its typed contract, the artifact shape, the held-out gate written before any data, and package placement.
+2. **Types.** Write the contract in `src/core/types.ts` for the ruled task, reconciling it with `JudgeInterface` per `research/reuse.md`.
+3. **Implement and gate.** Build the smallest fitting and calibration path the task needs, on `contract`, and hold it to the gate written in chunk 1.
+4. **Evaluate.** Drive it through `@orkestrel/study` against the deterministic control.
+
+Constraints that bind every chunk are in `research/distillate.md` § 6: no claim of calibrated probabilities, language understanding, live scheduling gain, or cross-host transfer without its evidence, and no manufactured crossover.

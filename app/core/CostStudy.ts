@@ -18,7 +18,13 @@ import type {
 	CostWork,
 } from './types.js'
 import { RegressionTrainer, cloneRegression } from '@src/core'
-import { COST_EPOCHS, COST_FEATURES, COST_PROTOCOL, COST_REPETITIONS } from './constants.js'
+import {
+	COST_EPOCHS,
+	COST_FEATURES,
+	COST_PROTOCOL,
+	COST_REPETITIONS,
+	COST_TRAINING,
+} from './constants.js'
 import { CostEngine } from './CostEngine.js'
 import { CostError } from './errors.js'
 import {
@@ -158,11 +164,9 @@ export class CostStudy {
 		signal: AbortSignal,
 	): AsyncGenerator<CostEvent, CostTraining, void> {
 		const trainer = new RegressionTrainer({
+			...COST_TRAINING,
 			hidden,
 			epochs: COST_EPOCHS,
-			rate: 0.03,
-			seed: 20261102,
-			decay: 0.0001,
 			yield: () => this.#yield(signal),
 		})
 		const steps: RegressionStep[] = []
