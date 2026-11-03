@@ -23,7 +23,7 @@ Each row rules an overlap `research/code.md` § 3 reports.
 | --- | --- | --- | --- |
 | `isRegression*`, `cloneRegression` | `contract` | adopted | Uses its primitives; the version, width, and deviation invariants stay local. |
 | `RegressionError` | `contract` | adopted | `holds` and `INTRINSICS`. |
-| `CostError` | `contract` | adopted | Moved from `instanceof` to `holds` and `INTRINSICS` in this folder's first commit. |
+| `CostError` | `contract` | adopted | Moved from `instanceof` to `holds` and `INTRINSICS` in commit `45455f7`. |
 | `matchesCostResults` | `contract` | keep local | The installed declarations export no deep-equality walk (read 2026-11-03). |
 | `CostEngine`, `CostNodeExecutor`, `CostNodeWorker` | `reason`, `worker` | adopted | Direct use. |
 | `CostBrowserJob`, `CostBrowserExecutor` | `worker` | keep local | `Job` leases a `NodeThread`; see G1. |

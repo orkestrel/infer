@@ -1,7 +1,0 @@
-{
-	"sourceRoots": ["app/browser", "src/styles"],
-	"canonicalMap": "DESIGN.md",
-	"ownership": {
-		"Select/Listbox": "native"
-	}
-}

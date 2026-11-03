@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+	COST_ERROR_BRAND,
 	CostEngine,
 	CostError,
 	buildCostWork,
@@ -9,6 +10,7 @@ import {
 	isCostResults,
 	isCostWork,
 } from '@app/core'
+import { createRegressionRevoked } from '../../setup.js'
 
 describe('cost protocol guards', () => {
 	it('accepts actual work and complete results and refuses malformed envelopes', () => {
@@ -88,5 +90,38 @@ describe('cost protocol guards', () => {
 		expect(isCostError(Object.assign(new Error('Refused'), { code: 'INPUT' }))).toBe(false)
 		expect(isCostError(new Proxy(failure, {}))).toBe(false)
 		expect(isCostError({ code: 'INPUT' })).toBe(false)
+	})
+
+	it('recognizes a subclass and stays total over values that only resemble the brand', () => {
+		expect(isCostError(new (class extends CostError {})('Refused', 'INPUT'))).toBe(true)
+		const record = { code: 'INPUT', message: 'Refused' }
+		expect(isCostError(Object.defineProperty(record, COST_ERROR_BRAND, { value: record }))).toBe(
+			false,
+		)
+		const plain = Object.assign(new Error('Refused'), { code: 'INPUT' })
+		expect(isCostError(Object.defineProperty(plain, COST_ERROR_BRAND, { value: plain }))).toBe(
+			false,
+		)
+		const writable = Object.assign(new (class extends Error {})('Refused'), { code: 'INPUT' })
+		expect(
+			isCostError(
+				Object.defineProperty(writable, COST_ERROR_BRAND, { value: writable, writable: true }),
+			),
+		).toBe(false)
+		expect(
+			isCostError(
+				Object.defineProperty(new CostError('Refused', 'INPUT'), 'code', {
+					get: () => {
+						throw new Error('Refused')
+					},
+				}),
+			),
+		).toBe(false)
+		expect(
+			isCostError(
+				Object.defineProperty(new CostError('Refused', 'INPUT'), 'message', { value: 7 }),
+			),
+		).toBe(false)
+		expect(isCostError(createRegressionRevoked())).toBe(false)
 	})
 })

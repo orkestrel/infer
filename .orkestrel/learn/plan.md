@@ -4,7 +4,7 @@
 
 Build a lightweight decision model similar to Jev: typed state and a closed candidate set in, a calibrated distribution or score out, with selection or abstention left to the application. It is environment-agnostic, made and trained in TypeScript, strictly typed, and built on the necessary `@orkestrel` packages.
 
-- **Preparation exit, met by this folder's first commit.** The tree holds the fleet shape, every gate passes, the research sits in this folder, and a session can start from § State without reading the delivered files.
+- **Preparation exit, met on 2026-11-03.** The tree holds the fleet shape, every gate passes, the research sits in this folder, and a session can start from § State without reading the delivered files.
 - **Campaign exit, proposed for the design round to fix.** One bounded decision task beats its simplest control on an independent held-out evaluation after its own overhead is counted, with a typed contract and a frozen artifact; or the plan records the loss and the next population, per `research/roadmap.md` § Handoff rule.
 
 ## Repositories
@@ -18,10 +18,12 @@ Build a lightweight decision model similar to Jev: typed state and a closed cand
 | Item | Status | Evidence |
 | --- | --- | --- |
 | Baseline: the delivered tree imported unchanged | done 2026-11-03 | commit `87a6463` |
-| Baseline gates at `87a6463` | read 2026-11-03: lint, types, config, guides, `app:core`, build, `app:server`, `setup`, `app:browser`, `src:styles`, `setup:browser`, journey, and distribution pass. Format fails on 21 files, policy on 145 findings, `src:core` on one timeout, and the Study on one deadline. | this folder's first commit message |
+| Baseline gates at `87a6463` | read 2026-11-03: lint, types, config, guides, `app:core`, build, `app:server`, `setup`, `app:browser`, `src:styles`, `setup:browser`, journey, and distribution pass. Format fails on 21 files, policy on 145 findings, `src:core` on one timeout, and the Study on one deadline. | commit `45455f7` message |
 | Absorb: documents, source, ecosystem | done 2026-11-03 | `research/distillate.md`; `research/code.md`; `research/reuse.md` |
-| Cleanup: delivered files, gates, re-pins, law repairs | done 2026-11-03 | this folder's first commit |
-| Next action | the design round of § Sequence, opened by the user with the `@orkestrel/agent` campaign's session | § Sequence |
+| Cleanup: delivered files, gates, re-pins, law repairs | done 2026-11-03 | commit `45455f7` |
+| Tree-wide gates at `45455f7` | green 2026-11-03: format, lint, types, build, `npm test` with 819 passed and 2 skipped, Study, distribution | `ledger.md` |
+| One review on numbered claims | done 2026-11-03: claims 3 and 8 returned and repaired | `ledger.md`; the fix commit's message |
+| Next action | re-audit the repaired claims 3 and 8, then the design round of § Sequence | § Sequence |
 
 ## Rulings
 
@@ -64,6 +66,8 @@ Each is the user's. The recommendation is the Orchestrator's.
 | D9 | Mirrored tests for `RegressionFit`, `CostStudy`, `CostSession`, `CostCommand`, and the browser executors, which integration suites cover today | the design round retains the module |
 | D10 | `@types/node` major 24 against the registry's major 26, which `scaffold audit` reports as a question | a change to `engines` or a scaffold floor |
 | D11 | Two moderate `npm audit` findings, read and left unrouted by the cleanup | the next dependency visit |
+| D12 | `CostStudy.#yield` waits on `setTimeout(0)`, which cost about 15 ms per yield on a Windows host. Measured durations exclude it, so it lengthens a study's wall-clock time only. | the design round keeps the application |
+| D13 | `scaffold audit` reports `guides/probe.md`, `guides/scaffold.md`, and `guides/study.md` as different from scaffold 0.0.122's hosted copies, because `scaffold catalog` fetched them from upstream. `guides/study.md` can name surface the installed `@orkestrel/study` 0.0.9 lacks, so read installed declarations before relying on it. | the next scaffold release; rerun `scaffold catalog` then |
 
 ## Sequence
 

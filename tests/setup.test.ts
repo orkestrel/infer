@@ -1,4 +1,5 @@
 import { isRegression, isRegressionError } from '@src/core'
+import { waitForDelay } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 import {
 	REGRESSION_GRADIENT_ARTIFACT,
@@ -37,6 +38,18 @@ describe('regression fixtures', () => {
 		order.push('turn')
 		await microtasks
 		expect(order).toEqual(['microtasks', 'turn'])
+	})
+
+	it('lets a pending host timer fire between turns', async () => {
+		const order: string[] = []
+		const timer = waitForDelay(1).then(() => order.push('timer'))
+		await Array.from({ length: 5000 }).reduce<Promise<void>>(
+			(chain) => chain.then(waitForTurn),
+			Promise.resolve(),
+		)
+		order.push('turns')
+		await timer
+		expect(order).toEqual(['timer', 'turns'])
 	})
 
 	it('changes exactly the requested coefficient and refuses an absent one', () => {
