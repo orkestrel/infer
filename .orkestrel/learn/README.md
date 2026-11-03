@@ -25,11 +25,14 @@ The tracked record of the provisional package `@orkestrel/learn`: an environment
 | `research/battery/` | the battery's harness, its raw runs, and its one analysis output; copy the TypeScript into the runtime probe directory to rerun it |
 | `research/headtohead.md` | the head-to-head's ruling against `threshold`, the lead-arm reading, the post-hoc comparison of mixes, and what the refusal signals know |
 | `research/headtohead/` | the head-to-head's harness, sessions 4 to 6, its raw runs, and both analysis outputs; it reads `research/battery/lab.ts` and `real-1.json` to `real-3.json` when rerun |
+| `research/hosts.md` | whether a fit and its choices agree across Node and Chromium, and where a fit spends its time |
+| `research/hosts/` | that reading's harness and comparison output; copy the files into the runtime probe directory to rerun it |
 | `research/report.md` | the supplied research report, byte for byte |
 | `research/sources.md` | the primary sources an earlier session checked, and the proposals it did not reproduce |
 | `research/applied.md` | the earlier session's interpretation of the report: intent, the Jev ruling, calibration limits |
 | `research/model.md` | the numerical mechanism: equations, parameter counts, regret accounting |
 | `research/roadmap.md` | the earlier session's experiment sequence and its acceptance stops |
+| `designs/brief.md` | the design round's brief for the `@orkestrel/agent` campaign's session: the ask, the evidence and its limits, the gap to the Jev shape, and the decisions it owns |
 | `designs/application.md` | how the cost experiment runs, its recipe, its boundaries, and its extension rules |
 | `designs/study.md` | the numerical Study of the learner: settings, the loss table, how to retain a run |
 | `designs/interface.md` | the visual tokens and interface map of the study page |

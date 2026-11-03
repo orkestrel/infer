@@ -1,0 +1,15 @@
+node run 1 and run 2 bytes equal: true
+math tanh {"total":20000,"different":1000,"worstUlps":2,"worstAbsolute":2.220446049250313e-16}
+math exp {"total":20000,"different":1962,"worstUlps":1,"worstAbsolute":3.637978807091713e-12}
+math log {"total":20000,"different":1240,"worstUlps":1,"worstAbsolute":4.440892098500626e-16}
+math log1p {"total":20000,"different":1190,"worstUlps":1,"worstAbsolute":4.440892098500626e-16}
+math sqrt {"total":20000,"different":0,"worstUlps":0,"worstAbsolute":0}
+linear artifact bytes equal: true
+dense artifact bytes equal: false
+dense coefficients {"total":57,"different":55,"worstUlps":142,"worstAbsolute":1.2212453270876722e-15}
+frozen artifact, predictions {"total":49152,"different":8482,"worstUlps":512,"worstAbsolute":1.7763568394002505e-15}
+frozen artifact, choices {"workloads":24576,"flipped":0,"smallestMargin":0.00005950739841331654}
+own fit, predictions {"total":49152,"different":25372,"worstUlps":256,"worstAbsolute":2.6645352591003757e-15}
+own fit, choices {"workloads":24576,"flipped":0,"smallestMargin":0.00005950739841331654}
+linear own, predictions {"total":49152,"different":2401,"worstUlps":256,"worstAbsolute":2.220446049250313e-15}
+linear own, choices {"workloads":24576,"flipped":0,"smallestMargin":0.00007242959000208771}
