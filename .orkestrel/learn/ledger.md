@@ -17,3 +17,4 @@ One row per dispatched unit and per user ruling on routing or scope. The carrier
 | 2026-11-03 | scoped gates at `8542fd4`: green | `verifier`, Claude Haiku 5.5 | `plan.md` § State |
 | 2026-11-03 | fix-round re-audit of 5 claims: 4 confirmed, claim 4 found one vacuous assertion in the Chromium test. The depth search stops here: the repair adopts the prescribed form and closes with a mutation probe. | `reviewer`, Claude Sonnet 5.5 | the message of the commit after `8542fd4` |
 | 2026-11-03 | the user deferred the worker route: keep it understood, do not chase it | user | `plan.md` O9 |
+| 2026-11-03 | the user asked to push the five policies for decision quality and choose the best | user | `plan.md` O10; `designs/policies.md` |

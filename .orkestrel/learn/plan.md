@@ -24,7 +24,7 @@ Build a lightweight decision model similar to Jev: typed state and a closed cand
 | Tree-wide gates at `45455f7` | green 2026-11-03: format, lint, types, build, `npm test` with 819 passed and 2 skipped, Study, distribution | `ledger.md` |
 | One review on numbered claims, and its fix round | done 2026-11-03: claims 3 and 8 repaired in `8542fd4`; the re-audit returned one vacuous assertion, repaired in the commit after `8542fd4` under the fix it prescribed | `ledger.md`; the two commits' messages |
 | Shipped command tried | done 2026-11-03: the Node study runs and writes a version 2 report, and the readings agree with F2. The browser study runs under the journey suite and was not opened by hand. | the message of the commit after `8542fd4` |
-| Next action | the design round of § Sequence, opened by the user with the `@orkestrel/agent` campaign's session | § Sequence |
+| Next action | run the policy battery per `designs/policies.md` and report its ruling; the design round of § Sequence follows, opened by the user with the `@orkestrel/agent` campaign's session | `designs/policies.md` |
 
 ## Rulings
 
@@ -39,6 +39,7 @@ Build a lightweight decision model similar to Jev: typed state and a closed cand
 | O7 | `@orkestrel/reason` and `@orkestrel/worker` move to `devDependencies`, because only the private `app` imports them and published `src` imports `contract` alone. | Orchestrator |
 | O8 | `waitForTurn` replaces `waitForDelay(0)` in the fit tests and the Study. It keeps a real event-loop yield and drops the host timer's minimum delay, so neither the Study's bounds nor a test timeout changes. | Orchestrator |
 | O9 | "I think worker is something that should be deferred for generative models which most likely won't be one for our decision model but might be for our other session that works with that but not really something we want to chase yet but still understand" | user, 2026-11-03 |
+| O10 | "let's push in the 5 policies, I want them to be pushed for choices and decision quality. I want us to see where each might win over the others and if that matters, and especially hoping for one to consistently win over the others so we can choose the best policy." | user, 2026-11-03 |
 | F1 | Jev means TypeSafe's Jev: state in, structured decisions with calibrated probabilities out, with software keeping the action. The tree's regressor is not that yet: it estimates elapsed milliseconds and has no calibrated probabilities. | `research/distillate.md` § 1 |
 | F2 | On every archived holdout, the learned policies pick inline on all 6 workloads and lose to always-inline by their own overhead. The fitted threshold and formula also collapse to inline. No route crossover exists in the measured population. | `research/distillate.md` § 5 |
 | F3 | `src/core` carries one scalar output, one optional `tanh` layer, full-batch updates, and no optimizer state. A wider network, a minibatch, or a classification loss has no path in it. | `research/code.md` § 2 |

@@ -28,6 +28,7 @@ The tracked record of the provisional package `@orkestrel/learn`: an environment
 | `designs/application.md` | how the cost experiment runs, its recipe, its boundaries, and its extension rules |
 | `designs/study.md` | the numerical Study of the learner: settings, the loss table, how to retain a run |
 | `designs/interface.md` | the visual tokens and interface map of the study page |
+| `designs/policies.md` | the policy battery: populations, arms, controls, and the rulings fixed before its data |
 
 ## Baseline
 
