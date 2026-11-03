@@ -24,7 +24,8 @@ Build a lightweight decision model similar to Jev: typed state and a closed cand
 | Tree-wide gates at `45455f7` | green 2026-11-03: format, lint, types, build, `npm test` with 819 passed and 2 skipped, Study, distribution | `ledger.md` |
 | One review on numbered claims, and its fix round | done 2026-11-03: claims 3 and 8 repaired in `8542fd4`; the re-audit returned one vacuous assertion, repaired in the commit after `8542fd4` under the fix it prescribed | `ledger.md`; the two commits' messages |
 | Shipped command tried | done 2026-11-03: the Node study runs and writes a version 2 report, and the readings agree with F2. The browser study runs under the journey suite and was not opened by hand. | the message of the commit after `8542fd4` |
-| Next action | run the policy battery per `designs/policies.md` and report its ruling; the design round of § Sequence follows, opened by the user with the `@orkestrel/agent` campaign's session | `designs/policies.md` |
+| Policy battery | done 2026-11-03: no consistent winner; `dense+` leads three aggregates, and per-case choice does not matter beyond the best fixed option on the real populations | `research/battery.md` |
+| Next action | the user's ruling on Q4, then the design round of § Sequence, opened by the user with the `@orkestrel/agent` campaign's session | § Decisions |
 
 ## Rulings
 
@@ -46,6 +47,9 @@ Build a lightweight decision model similar to Jev: typed state and a closed cand
 | F4 | The worker route loses on this workload at every measured size, because each subject's result costs about as much to copy and check as to compute, so splitting the work saves less than moving it costs. The ratio to inline falls with size and flattens near 1.7 at the 512 by 48 bound, with no crossover inside the bound. A worker pays when compute is heavy against its message. | commit message after `7e8b400` |
 | F5 | A decision's cost in `predictCosts` is almost all rebuilding the predictor: 90 µs of 95 for linear and 207 µs of 219 for dense. A reused predictor predicts both routes in 6.2 and 7.8 µs. The study's timing region charges the rebuild on every decision. | commit message after `7e8b400` |
 | F6 | `subjects × factors` is a weak size measure for this workload, and small rows mostly measure the input guard. The guard scales with factors alone and took 1.99 ms of 2.17 ms inline at 8 subjects and 24 factors. The study's 192-unit row took longer than its 512-unit row. | commit message after `7e8b400` |
+| F7 | No policy wins consistently on the battery. `dense+` comes closest, outside the band on 3 of 18 real cells, all `membership` extrapolate, and within it on all nine real interpolate cells. | `research/battery.md` § Ruling |
+| F8 | Every arm fails hard outside its training range, and none can refuse. | `research/battery.md` § Findings for the design round |
+| F9 | The regressors' `log1p` target is not scale-free: `dense+` reads 16.8 on real cells in microseconds and 58.8 in milliseconds. | `research/battery.md` § Findings for the design round |
 
 ## Decisions
 
@@ -56,6 +60,7 @@ Each is the user's. The recommendation is the Orchestrator's.
 | Q1 | The package name and the folder. | Decide after the design round fixes the first task, and check the name with `scaffold surface`. `learn` stays until then. |
 | Q2 | The first decision task. The research names execution placement, and F2 shows that population has no decision to learn. | Take a task with a real decision population. `@orkestrel/agent`'s `JudgeInterface` is the published seam a local learned judge implements (`research/reuse.md`), and that campaign's session knows which of its decisions are bounded. |
 | Q3 | Whether the cost experiment and its visual study stay. They hold the private `app/` tree, the eight scaffold-planned development packages with no import, and `src/styles`, a study stylesheet the package publishes as `./styles`. | Keep the experiment until Q2 is ruled, as the only consumer of the learner. Then drop or shrink it, and stop publishing `./styles` whichever way it goes. |
+| Q4 | How to act on the battery, which names no consistent winner (F7). | Carry `dense+` as the lead learned candidate and `threshold` as its required control, without shipping either. Run one more pre-registered round on the same battery that adds what F8 and F9 show is missing: a scale-free target and a refusal outside the training range that falls back to the fitted `threshold`. Keep it only if it passes the committed consistent-winner rule. |
 
 ## Deferred
 

@@ -21,6 +21,8 @@ The tracked record of the provisional package `@orkestrel/learn`: an environment
 | `research/code.md` | a cited reading of the source at the baseline: module map, model mechanics, overlaps, wrappers, test coverage, unreachable branches |
 | `research/reuse.md` | the fleet package behind each job of the decision model, and the ruling on each overlap |
 | `research/conventions.md` | what worked and failed in the `@orkestrel/agent` campaign: what a decision model owes Agent, API shapes, experiment rules, and measurement rules |
+| `research/battery.md` | the policy battery's ruling, where each arm wins, whether the choice matters, and its limits and deviations |
+| `research/battery/` | the battery's harness, its raw runs, and its one analysis output; copy the TypeScript into the runtime probe directory to rerun it |
 | `research/report.md` | the supplied research report, byte for byte |
 | `research/sources.md` | the primary sources an earlier session checked, and the proposals it did not reproduce |
 | `research/applied.md` | the earlier session's interpretation of the report: intent, the Jev ruling, calibration limits |

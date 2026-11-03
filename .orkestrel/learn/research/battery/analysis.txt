@@ -1,0 +1,215 @@
+runs 468, cells 132
+control oracle: 0 runs off regret 0 and accuracy 100
+control worst: 0 cells with a decision where worst beats a real arm
+control shuffled synthetic|constant: -0.0 points over 18 runs ok
+control shuffled synthetic|reversed: -0.8 points over 18 runs ok
+control shuffled synthetic|affine: 0.1 points over 18 runs ok
+control shuffled synthetic|power: -51.5 points over 18 runs ok
+control shuffled synthetic|factors: -11.2 points over 18 runs ok
+control shuffled synthetic|band: -16.2 points over 18 runs ok
+control shuffled synthetic|xor: -20.6 points over 18 runs ok
+control shuffled synthetic|faint: -18.4 points over 18 runs ok
+control shuffled real|membership: -14.9 points over 30 runs ok
+control shuffled real|sorting: -42.0 points over 30 runs ok
+control shuffled real|cloning: -3.9 points over 30 runs ok
+control constant threshold: regret 0.000 ok
+control constant formula: regret 0.000 ok
+control constant linear+: regret 0.000 ok
+control constant dense+: regret 0.000 ok
+control affine formula: regret 0.000 ok
+control xor: linear+ 14.21 dense+ 0.00 ok
+
+=== real|microseconds: mean regret percent ===
+cell                                    inline threshold   formula    linear   linear+     dense    dense+  selected   value  baseA   band  winner
+membership n=12 interp                  1286.1      11.1      13.0       7.8       6.2       5.5       4.9      11.1     7.8     15    8.3  threshold
+membership n=12 extrap                  1520.6     301.2       0.0     112.3       4.5     213.0     228.9     227.4     0.0      0    4.0  formula
+membership n=24 interp                  1320.4      13.8      14.8       6.8       6.2       8.4       5.0      11.0     6.8     13   11.6  threshold
+membership n=24 extrap                  1520.6       0.0       0.0      13.9       3.1       6.5      31.3       3.1     0.0      0    4.0  threshold
+membership n=40 interp                  1240.9      13.6      18.6      11.0       8.4       9.7       7.3      12.7    11.0     15    7.8  threshold
+membership n=40 extrap                  1520.6       0.0       0.0       7.7       0.0       1.5      12.3       6.4     0.0      0    4.0  threshold
+sorting n=12 interp                      219.1       1.8       1.8     139.4       1.4      22.7       0.4      45.4     3.4     61    1.0  dense+
+sorting n=12 extrap                      243.2     194.6     194.9     243.2     243.2     100.5       2.9     243.2     0.3     12    1.0  dense+
+sorting n=24 interp                      227.2       2.0       1.2      97.3       1.4      31.5       1.4       2.1     3.1     63    1.0  threshold
+sorting n=24 extrap                      243.2     243.2     243.2     243.2     243.2     108.6       5.7     243.2     0.3     12    1.0  dense+
+sorting n=40 interp                      192.0       2.9       1.6     105.1       0.9      11.2       0.1       2.9     4.9     66    1.0  linear+
+sorting n=40 extrap                      243.2     243.2     243.2     243.2     243.2      98.4       2.0     147.1     0.3     12    1.0  dense+
+cloning n=12 interp                      574.0       0.0       0.0       0.0       0.0       0.0       0.0       0.0     0.0      0    1.0  threshold
+cloning n=12 extrap                      561.1       0.0       0.0       0.0       0.0       0.0       0.0       0.0     0.0      0    1.0  threshold
+cloning n=24 interp                      570.4       0.0       0.0       0.0       0.0       0.0       0.0       0.0     0.0      0    1.0  threshold
+cloning n=24 extrap                      561.1       0.0       0.0       0.0       0.0       0.0       0.0       0.0     0.0      0    1.0  threshold
+cloning n=40 interp                      579.2       0.0       0.0       0.0       0.0       0.0       0.0       0.0     0.0      0    1.0  threshold
+cloning n=40 extrap                      561.1       0.0       0.0       0.0       0.0       0.0       0.0       0.0     0.0      0    1.0  threshold
+
+=== real|milliseconds: mean regret percent ===
+cell                                    inline threshold   formula    linear   linear+     dense    dense+  selected   value  baseA   band  winner
+membership n=12 interp                  1320.9      14.4      17.9       7.7       9.1       7.4      13.9      14.4     7.2     14    8.4  threshold
+membership n=12 extrap                  1520.6     600.8       0.0     237.4      18.0      15.6     258.2     600.8     0.0      0    4.0  formula
+membership n=24 interp                  1216.6       9.8      13.2       7.8       8.0       8.7       7.5      11.2     7.7     15    7.4  threshold
+membership n=24 extrap                  1520.6       0.0       0.0       7.4       0.0       0.0     228.0       0.0     0.0      0    4.0  threshold
+membership n=40 interp                  1190.7      12.0      11.9       8.3       8.5       8.6       7.2       9.0     8.2     14    3.7  linear
+membership n=40 extrap                  1520.6       0.0       0.0       0.0       0.0       0.0     195.7     188.2     0.0      0    4.0  threshold
+sorting n=12 interp                      225.2       2.3       1.5       3.6       3.1       3.9       1.9       2.3     3.7     62    1.0  threshold
+sorting n=12 extrap                      243.2     146.0     194.6     243.2     203.3     102.8     112.3     243.2     0.3     12    1.0  dense
+sorting n=24 interp                      213.1       4.7       1.4       3.2       3.0       3.1       1.0       4.7     3.3     60    1.0  formula
+sorting n=24 extrap                      243.2     243.2     243.2     243.2     243.2      98.9     128.7     186.8     0.3     12    1.0  dense
+sorting n=40 interp                      164.7       4.3       1.4       4.1       3.7       4.1       1.6       1.4     4.3     64    1.0  formula
+sorting n=40 extrap                      243.2     243.2     243.2     243.2     243.2      99.5      42.4     243.2     0.3     12    1.0  dense+
+cloning n=12 interp                      577.3       0.0       0.0       0.4       1.6       1.1       1.3       0.0     0.0      0    1.0  threshold
+cloning n=12 extrap                      561.1       0.0       0.0       0.0       0.0      17.2      57.0       0.0     0.0      0    1.0  threshold
+cloning n=24 interp                      573.5       0.0       0.0       0.3       0.8       0.7       0.5       0.0     0.0      0    1.0  threshold
+cloning n=24 extrap                      561.1       0.0       0.0       0.0       0.0       0.0       0.0       0.0     0.0      0    1.0  threshold
+cloning n=40 interp                      568.1       0.0       0.0       0.3       0.6       0.6       0.4       0.0     0.0      0    1.0  threshold
+cloning n=40 extrap                      561.1       0.0       0.0       0.0       0.0       0.0       0.0       0.0     0.0      0    1.0  threshold
+
+=== synthetic|-: mean regret percent ===
+cell                                    inline threshold   formula    linear   linear+     dense    dense+  selected   value  baseA   band  winner
+constant s=0 n=18 interp                   0.0       0.0       0.0       0.0       0.0       0.9       0.0       0.0     0.0    100    1.0  inline
+constant s=0 n=18 extrap                   0.0       0.0       0.0       0.0       0.0       0.0       0.0       0.0     0.0    100    1.0  inline
+constant s=0 n=54 interp                   0.0       0.0       0.0       0.0       0.0       1.0       0.0       0.0     0.0    100    1.0  inline
+constant s=0 n=54 extrap                   0.0       0.0       0.0       0.0       0.0       0.0       0.0       0.0     0.0    100    1.0  inline
+constant s=0 n=108 interp                  0.0       0.0       0.0       0.0       0.0       1.4       0.0       0.0     0.0    100    1.0  inline
+constant s=0 n=108 extrap                  0.0       0.0       0.0       0.0       0.0       0.0       0.0       0.0     0.0    100    1.0  inline
+constant s=0.25 n=18 interp                0.0       0.0       0.0       0.0       0.0       1.3       0.0       0.0     0.0    100    1.0  inline
+constant s=0.25 n=18 extrap                0.0       0.0       0.0       0.0       0.0       0.0       0.0       0.0     0.0    100    1.0  inline
+constant s=0.25 n=54 interp                0.0       0.0       0.0       0.0       0.0       0.9       0.0       0.0     0.0    100    1.0  inline
+constant s=0.25 n=54 extrap                0.0       0.0       0.0       0.0       0.0       0.0       0.0       0.0     0.0    100    1.0  inline
+constant s=0.25 n=108 interp               0.0       0.0       0.0       0.0       0.0       1.2       0.0       0.0     0.0    100    1.0  inline
+constant s=0.25 n=108 extrap               0.0       0.0       0.0       0.0       0.0       0.0       0.0       0.0     0.0    100    1.0  inline
+reversed s=0 n=18 interp                 123.7       0.0       0.0       0.0       0.0       1.2       0.0       0.0     0.0      0    1.0  threshold
+reversed s=0 n=18 extrap                 111.5       0.0       0.0       0.0       0.0       0.0       0.0       0.0     0.0      0    1.0  threshold
+reversed s=0 n=54 interp                 125.2       0.0       0.0       0.0       0.0       0.0       0.0       0.0     0.0      0    1.0  threshold
+reversed s=0 n=54 extrap                 111.5       0.0       0.0       0.0       0.0       0.0       0.0       0.0     0.0      0    1.0  threshold
+reversed s=0 n=108 interp                124.2       0.0       0.0       0.0       0.0       0.0       0.0       0.0     0.0      0    1.0  threshold
+reversed s=0 n=108 extrap                111.5       0.0       0.0       0.0       0.0       0.0       0.0       0.0     0.0      0    1.0  threshold
+reversed s=0.25 n=18 interp              123.3       0.0       0.0       0.0       0.0       0.0       8.4       0.0     0.0      0    1.0  threshold
+reversed s=0.25 n=18 extrap              111.5       0.0      20.6       0.0       0.0       0.0       0.0       0.0     0.0      0    1.0  threshold
+reversed s=0.25 n=54 interp              123.3       0.0       0.0       0.0       0.0       0.0       0.0       0.0     0.0      0    1.0  threshold
+reversed s=0.25 n=54 extrap              111.5       0.0       0.0       0.0       0.0       0.0       0.0       0.0     0.0      0    1.0  threshold
+reversed s=0.25 n=108 interp             124.6       0.0       0.0       0.0       0.0       0.0       0.0       0.0     0.0      0    1.0  threshold
+reversed s=0.25 n=108 extrap             111.5       0.0       0.0       0.0       0.0       0.0       0.0       0.0     0.0      0    1.0  threshold
+affine s=0 n=18 interp                    71.3       0.7       0.0      71.3       6.2      35.6       0.0      24.1    71.3     84    1.0  threshold
+affine s=0 n=18 extrap                    80.4      80.4       0.0      80.4      80.4      80.4      63.1      80.4    26.4     60    1.0  formula
+affine s=0 n=54 interp                    68.6       0.3       0.0      68.6       2.0      29.8       0.1       0.3    68.6     84    1.0  threshold
+affine s=0 n=54 extrap                    80.4      80.4       0.0      80.4      80.4      80.4      77.3      80.4    26.4     60    1.0  formula
+affine s=0 n=108 interp                   65.5       0.0       0.0      65.5       3.2      36.9       0.1       0.0    65.5     82    1.0  threshold
+affine s=0 n=108 extrap                   80.4      80.4       0.0      80.4      80.4      80.4      77.3      80.4    26.4     60    1.0  formula
+affine s=0.25 n=18 interp                 72.1       6.0       0.8      72.1      10.2      37.4       1.7      51.1    72.1     84    1.0  formula
+affine s=0.25 n=18 extrap                 80.4      80.4      54.3      80.4      80.4      80.4      80.4      80.4    26.4     60    1.0  formula
+affine s=0.25 n=54 interp                 76.8       0.2       0.0      76.8       1.6      30.1       0.2       0.0    76.8     84    1.0  threshold
+affine s=0.25 n=54 extrap                 80.4      80.4       0.5      80.4      80.4      80.4      80.4      80.4    26.4     60    1.0  formula
+affine s=0.25 n=108 interp                67.0       0.5       0.2      67.0       2.2      28.8       0.0       0.5    67.0     83    1.0  threshold
+affine s=0.25 n=108 extrap                80.4      80.4       1.5      80.4      80.4      80.4      55.6      80.4    26.4     60    1.0  formula
+power s=0 n=18 interp                    457.9       0.5       0.5     183.7       0.5      14.2       0.1       0.5     8.1     59    1.0  threshold
+power s=0 n=18 extrap                    511.2     340.8     359.7     511.2      88.8     152.6       1.3     511.2     0.0      0    1.0  dense+
+power s=0 n=54 interp                    473.2       0.0       0.0      10.2       0.5      14.4       0.1       0.0     8.2     59    1.0  threshold
+power s=0 n=54 extrap                    511.2     170.4     511.2     511.2      18.1     158.7       0.3     511.2     0.0      0    1.0  dense+
+power s=0 n=108 interp                   520.7       0.0       0.1       8.0       0.2      10.6       0.0       0.0     8.0     61    1.0  threshold
+power s=0 n=108 extrap                   511.2       0.0     511.2     511.2      25.3     150.0       0.2     511.2     0.0      0    1.0  threshold
+power s=0.25 n=18 interp                 464.3       1.6       0.3      14.2       0.3       4.8       0.2       0.5     8.3     60    1.0  formula
+power s=0.25 n=18 extrap                 511.2     340.8     340.8     511.2      75.6     167.1       2.6     511.2     0.0      0    1.0  dense+
+power s=0.25 n=54 interp                 463.0       0.1       0.2     135.7       0.4      24.7       0.1       0.2     7.9     59    1.0  threshold
+power s=0.25 n=54 extrap                 511.2     340.8     511.2     511.2      36.1      60.6       1.1     511.2     0.0      0    1.0  dense+
+power s=0.25 n=108 interp                412.4       0.2       0.2      21.9       0.2       8.4       0.1       0.2     9.0     60    1.0  threshold
+power s=0.25 n=108 extrap                511.2     170.4     184.9     511.2      18.3     148.4       0.7     340.8     0.0      0    1.0  dense+
+factors s=0 n=18 interp                   50.7      24.1      36.3       9.4       0.0       0.8       0.0       0.0    36.3     59    1.0  linear+
+factors s=0 n=18 extrap                   64.1      31.9      31.9      63.4       0.3      22.7       0.6       0.3    15.8     39    1.0  linear+
+factors s=0 n=54 interp                   53.4      31.1      34.2       7.7       0.0       3.9       0.0       0.0    37.6     59    1.0  linear+
+factors s=0 n=54 extrap                   64.1      15.8      15.8      64.1       0.0      27.3       0.4       0.0    15.8     39    1.0  linear+
+factors s=0 n=108 interp                  51.2      23.2      28.7      14.2       0.0       1.0       0.0       0.0    35.3     59    1.0  linear+
+factors s=0 n=108 extrap                  64.1      15.8      15.8      64.1       0.0      25.9       0.9       0.0    15.8     39    1.0  linear+
+factors s=0.25 n=18 interp                52.6      27.5      35.5      34.3       0.3      20.7       5.0      23.3    35.2     58    1.0  linear+
+factors s=0.25 n=18 extrap                64.1      31.9      18.7      64.1       0.8      32.5      35.5      43.1    15.8     39    1.0  linear+
+factors s=0.25 n=54 interp                52.5      23.5      29.0      16.0       0.0      12.4       0.5       0.0    35.5     57    1.0  linear+
+factors s=0.25 n=54 extrap                64.1      15.8      15.8      64.1       1.4      28.4      21.1       1.4    15.8     39    1.0  linear+
+factors s=0.25 n=108 interp               50.9      26.6      36.4       2.5       0.1       2.1       0.5       0.1    40.0     61    1.0  linear+
+factors s=0.25 n=108 extrap               64.1      15.8      15.8      64.1       0.2      25.9       8.2       0.2    15.8     39    1.0  linear+
+band s=0 n=18 interp                      17.8      15.3      15.6      23.2      28.0      26.8       4.2      12.9    17.8     62    1.0  dense+
+band s=0 n=18 extrap                       5.4      36.5      36.5      36.5      36.5      36.5      36.5      36.5     5.4     75    1.0  inline
+band s=0 n=54 interp                      17.2       9.1      12.7      21.0      17.8      12.1       0.8       0.8    17.2     62    1.0  dense+
+band s=0 n=54 extrap                       5.4      36.5      36.5      36.5      36.5      36.5      36.5      36.5     5.4     75    1.0  inline
+band s=0 n=108 interp                     17.5       7.7      13.3      15.0      20.9      15.8       0.7       0.7    17.5     60    1.0  dense+
+band s=0 n=108 extrap                      5.4      36.5      36.5      36.5      36.5      36.5      36.5      36.5     5.4     75    1.0  inline
+band s=0.25 n=18 interp                   18.2      17.0      20.8      22.8      21.1      20.2      11.5      19.8    18.2     61    1.0  dense+
+band s=0.25 n=18 extrap                    5.4      36.5      36.5      36.5      36.5      36.5      32.0      36.5     5.4     75    1.0  inline
+band s=0.25 n=54 interp                   18.6       8.9      15.0      20.7      18.3      18.0       0.9      12.7    18.6     61    1.0  dense+
+band s=0.25 n=54 extrap                    5.4      36.5      36.5      36.5      36.5      36.5      36.5      36.5     5.4     75    1.0  inline
+band s=0.25 n=108 interp                  18.5       9.7      14.3      25.6      26.8      20.0       1.5       4.2    18.5     61    1.0  dense+
+band s=0.25 n=108 extrap                   5.4      36.5      36.5      36.5      36.5      36.5      36.5      36.5     5.4     75    1.0  inline
+xor s=0 n=18 interp                       23.5       7.3       6.6      15.8      15.1       5.0       0.2       5.0    18.0     51    1.0  dense+
+xor s=0 n=18 extrap                       47.6      47.6      47.6      50.5      50.1      36.6       1.0      16.4     8.3     26    1.0  dense+
+xor s=0 n=54 interp                       22.3       5.9       6.7      18.2      14.7       2.3       0.0       0.0    18.8     53    1.0  dense+
+xor s=0 n=54 extrap                       47.6      47.6      47.6      48.1      47.6      20.7       1.2      17.0     8.3     26    1.0  dense+
+xor s=0 n=108 interp                      23.1       7.3       7.0      16.4      14.2       1.1       0.0       3.0    18.2     51    1.0  dense+
+xor s=0 n=108 extrap                      47.6      47.6      47.6      47.6      47.6      24.8       1.3      17.1     8.3     26    1.0  dense+
+xor s=0.25 n=18 interp                    23.1      11.2      11.2      18.5      19.3       6.3       3.8       9.8    18.5     53    1.0  dense+
+xor s=0.25 n=18 extrap                    47.6      47.6      33.6      48.1      49.9      22.1       9.6      19.3     8.3     26    1.0  dense+
+xor s=0.25 n=54 interp                    21.1       8.3      10.0      21.7      17.1       3.6       0.6       0.6    19.2     55    1.0  dense+
+xor s=0.25 n=54 extrap                    47.6      47.6      47.6      49.9      48.1      30.5       1.9      17.8     8.3     26    1.0  dense+
+xor s=0.25 n=108 interp                   24.5       6.4       5.7      15.4      10.4       0.6       0.1       0.1    18.5     54    1.0  dense
+xor s=0.25 n=108 extrap                   47.6      47.6      47.6      47.6      47.6      32.2      15.2      47.6     8.3     26    1.0  dense+
+faint s=0 n=18 interp                      0.0       0.0       0.0       0.8       0.0       1.6       1.2       0.0     0.0    100    1.0  inline
+faint s=0 n=18 extrap                      0.0       0.0       0.0       0.0       0.0       1.8       0.3       0.0     0.0    100    1.0  inline
+faint s=0 n=54 interp                      0.0       0.0       0.0       0.5       0.0       1.4       1.0       0.0     0.0    100    1.0  inline
+faint s=0 n=54 extrap                      0.0       0.0       0.0       0.0       0.0       1.3       0.5       0.0     0.0    100    1.0  inline
+faint s=0 n=108 interp                     0.0       0.0       0.0       0.6       0.0       1.4       0.8       0.0     0.0    100    1.0  inline
+faint s=0 n=108 extrap                     0.0       0.0       0.0       0.0       0.0       1.3       0.5       0.0     0.0    100    1.0  inline
+faint s=0.25 n=18 interp                   0.0       1.3       1.0       0.9       1.1       1.3       1.3       0.0     0.0    100    1.0  inline
+faint s=0.25 n=18 extrap                   0.0       1.9       1.9       0.8       0.9       2.0       1.8       0.0     0.0    100    1.0  inline
+faint s=0.25 n=54 interp                   0.0       2.1       1.7       1.3       0.9       1.6       1.4       0.4     0.0    100    1.0  inline
+faint s=0.25 n=54 extrap                   0.0       0.9       1.8       0.0       0.6       0.8       0.8       0.3     0.0    100    1.0  inline
+faint s=0.25 n=108 interp                  0.0       0.4       1.3       0.8       0.6       1.3       1.0       0.6     0.0    100    1.0  inline
+faint s=0.25 n=108 extrap                  0.0       1.9       1.9       0.9       1.7       2.6       1.7       1.8     0.0    100    1.0  inline
+
+--- all ruling cells (114) ---
+cell wins: {"inline":30,"threshold":35,"formula":9,"linear":0,"linear+":13,"dense":1,"dense+":26}
+within the band of the best: {"inline":30,"threshold":55,"formula":59,"linear":44,"linear+":65,"dense":32,"dense+":89,"selected":71}
+largest gap to the best: {"inline":1520.6,"threshold":339.6,"formula":511.2,"linear":511.2,"linear+":241.2,"dense":213,"dense+":228.9,"selected":511.2}
+mean regret: {"inline":198.41,"threshold":33.27,"formula":36.69,"linear":59.6,"linear+":19.96,"dense":25.97,"dense+":9.71,"selected":43.04}
+mean accuracy: {"inline":50.5,"threshold":74.1,"formula":72.6,"linear":66.5,"linear+":77.3,"dense":75,"dense+":86.8,"selected":80.2}
+
+--- real cells (18) ---
+cell wins: {"inline":0,"threshold":12,"formula":1,"linear":0,"linear+":1,"dense":0,"dense+":4}
+within the band of the best: {"inline":0,"threshold":12,"formula":12,"linear":9,"linear+":13,"dense":10,"dense+":15,"selected":11}
+largest gap to the best: {"inline":1520.6,"threshold":301.2,"formula":241.2,"linear":241.2,"linear+":241.2,"dense":213,"dense+":228.9,"selected":240.3}
+mean regret: {"inline":732.44,"threshold":57.08,"formula":40.68,"linear":68.38,"linear+":42.31,"dense":34.31,"dense+":16.78,"selected":53.09}
+mean accuracy: {"inline":14.8,"threshold":78.9,"formula":77.9,"linear":71.4,"linear+":80.9,"dense":84.6,"dense+":93.7,"selected":80.4}
+
+--- synthetic cells (96) ---
+cell wins: {"inline":30,"threshold":23,"formula":8,"linear":0,"linear+":12,"dense":1,"dense+":22}
+within the band of the best: {"inline":30,"threshold":43,"formula":47,"linear":35,"linear+":52,"dense":22,"dense+":74,"selected":60}
+largest gap to the best: {"inline":520.7,"threshold":339.6,"formula":511.2,"linear":511.2,"linear+":87.5,"dense":164.4,"dense+":79.8,"selected":511.2}
+mean regret: {"inline":98.28,"threshold":28.81,"formula":35.95,"linear":57.96,"linear+":15.77,"dense":24.4,"dense+":8.38,"selected":41.16}
+mean accuracy: {"inline":57.2,"threshold":73.2,"formula":71.6,"linear":65.6,"linear+":76.6,"dense":73.2,"dense+":85.6,"selected":80.1}
+
+=== consistent-winner ruling: within the band on every real cell, and the most cell wins ===
+inline     real cells outside the band 18/18; largest gap 1520.6
+threshold  real cells outside the band 6/18; largest gap 301.2
+formula    real cells outside the band 6/18; largest gap 241.2
+linear     real cells outside the band 9/18; largest gap 241.2
+linear+    real cells outside the band 5/18; largest gap 241.2
+dense      real cells outside the band 8/18; largest gap 213.0
+dense+     real cells outside the band 3/18; largest gap 228.9
+selected   real cells outside the band 7/18; largest gap 240.3
+selected picks: {"inline":127,"threshold":138,"formula":14,"dense+":49,"linear+":50}
+
+warm overhead, microseconds: {"threshold":0.2,"formula":0.2,"linearReused":5.8,"denseReused":8.2,"linearRebuilt":89.5,"denseRebuilt":220.5}
+=== real cells: absolute regret per decision (microseconds), overhead charged, and the matters ruling ===
+cell                             meanJob   value    A/A  best charged     inlinethreshold  formula   linear  linear+    dense   dense+  matters
+membership n=12 interp              67.8     7.8    8.3  threshold 11.4      872.1      7.5      8.8      5.3      4.2      3.7      3.3  false
+membership n=12 extrap             134.5     0.0    4.0  formula 0.1      2045.8    405.2      0.0    151.1      6.1    286.6    308.0  false
+membership n=24 interp              68.2     6.8   11.6  threshold 14.1      900.7      9.4     10.1      4.6      4.3      5.8      3.4  false
+membership n=24 extrap             134.5     0.0    4.0  threshold 0.1     2045.8      0.0      0.0     18.7      4.2      8.8     42.1  false
+membership n=40 interp              61.9    11.0    7.8  threshold 14.0      767.9      8.4     11.5      6.8      5.2      6.0      4.5  false
+membership n=40 extrap             134.5     0.0    4.0  threshold 0.1     2045.8      0.0      0.0     10.3      0.0      2.0     16.5  false
+sorting n=12 interp                231.0     3.4    0.0  formula 1.9       506.1      4.3      4.2    321.9      3.3     52.4      0.9  false
+sorting n=12 extrap                513.3     0.3    0.0  dense+ 4.5       1248.0    998.9   1000.4   1248.0   1248.0    516.0     14.8  false
+sorting n=24 interp                219.6     3.1    0.0  formula 1.3       498.9      4.3      2.7    213.7      3.0     69.3      3.0  false
+sorting n=24 extrap                513.3     0.3    0.0  dense+ 7.3       1248.0   1248.0   1248.0   1248.0   1248.0    557.5     29.5  false
+sorting n=40 interp                193.1     4.9    0.0  formula 1.7       370.6      5.7      3.0    203.0      1.7     21.7      0.1  false
+sorting n=40 extrap                513.3     0.3    0.0  dense+ 3.6       1248.0   1248.0   1248.0   1248.0   1248.0    504.9     10.1  false
+cloning n=12 interp                475.7     0.0    0.0  threshold 0.0     2730.7      0.0      0.0      0.0      0.0      0.0      0.0  false
+cloning n=12 extrap                858.6     0.0    0.0  threshold 0.0     4817.8      0.0      0.0      0.0      0.0      0.0      0.0  false
+cloning n=24 interp                459.8     0.0    0.0  threshold 0.0     2622.9      0.0      0.0      0.0      0.0      0.0      0.0  false
+cloning n=24 extrap                858.6     0.0    0.0  threshold 0.0     4817.8      0.0      0.0      0.0      0.0      0.0      0.0  false
+cloning n=40 interp                392.2     0.0    0.0  threshold 0.1     2271.6      0.0      0.0      0.0      0.0      0.0      0.0  false
+cloning n=40 extrap                858.6     0.0    0.0  threshold 0.0     4817.8      0.0      0.0      0.0      0.0      0.0      0.0  false

@@ -19,3 +19,4 @@ One row per dispatched unit and per user ruling on routing or scope. The carrier
 | 2026-11-03 | the user deferred the worker route: keep it understood, do not chase it | user | `plan.md` O9 |
 | 2026-11-03 | the user asked to push the five policies for decision quality and choose the best | user | `plan.md` O10; `designs/policies.md` |
 | 2026-11-03 | design and convention consultation with the `@orkestrel/agent` campaign's session, at the user's request | `planner`, Claude Opus 5.5 | `research/conventions.md`; `designs/policies.md` amendment |
+| 2026-11-03 | battery review on 7 claims and 6 ruling statements, with Codex dark: 6 claims confirmed, claim 7 broke three statements on wording. Writer Claude Opus 5.5 and reviewer share a vendor, so agreement shows less. | `reviewer`, Claude Sonnet 5.5 | `research/battery.md` |

@@ -1,0 +1,15 @@
+epochs=160 rate=0.03 linearRegret=68.51 denseRegret=7.50 linearMs=203 denseMs=321
+epochs=160 rate=0.1 linearRegret=3.60 denseRegret=0.37 linearMs=175 denseMs=304
+epochs=160 rate=0.3 linearRegret=0.22 denseRegret=0.37 linearMs=170 denseMs=295
+epochs=500 rate=0.03 linearRegret=3.72 denseRegret=0.34 linearMs=487 denseMs=809
+epochs=500 rate=0.1 linearRegret=0.22 denseRegret=0.40 linearMs=484 denseMs=822
+epochs=500 rate=0.3 linearRegret=0.11 denseRegret=0.59 linearMs=482 denseMs=808
+epochs=1000 rate=0.03 linearRegret=0.66 denseRegret=0.43 linearMs=960 denseMs=1615
+epochs=1000 rate=0.1 linearRegret=0.11 denseRegret=0.35 linearMs=946 denseMs=1591
+epochs=1000 rate=0.3 linearRegret=0.11 denseRegret=0.20 linearMs=954 denseMs=1612
+epochs=2000 rate=0.03 linearRegret=0.17 denseRegret=0.39 linearMs=1869 denseMs=3128
+epochs=2000 rate=0.1 linearRegret=0.11 denseRegret=0.28 linearMs=1941 denseMs=3296
+epochs=2000 rate=0.3 linearRegret=0.11 denseRegret=0.70 linearMs=1907 denseMs=3224
+epochs=4000 rate=0.03 linearRegret=0.11 denseRegret=0.30 linearMs=3746 denseMs=6175
+epochs=4000 rate=0.1 linearRegret=0.11 denseRegret=0.20 linearMs=3773 denseMs=6215
+epochs=4000 rate=0.3 linearRegret=0.11 denseRegret=1.89 linearMs=4000 denseMs=6422
