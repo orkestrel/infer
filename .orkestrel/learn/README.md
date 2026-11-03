@@ -31,7 +31,7 @@ The tracked record of the provisional package `@orkestrel/learn`: an environment
 
 ## Baseline
 
-Commit `87a6463` holds the delivered tree unchanged. Every file the cleanup removed stays readable through `git show 87a6463:<path>`: `reports/` holds the raw study measurements, the verification logs, and the sealed Study evidence, and `reference/` holds the feasibility archive.
+Commit `87a6463` holds the delivered tree unchanged. Every file the cleanup removed stays readable through `git show 87a6463:<path>`: `reports/` holds the raw study measurements, the verification logs, and the sealed Study evidence, `reference/` holds the feasibility archive, and `configs/premium.json` holds a consumerless ruling that the study's select and listbox controls stay native.
 
 ## Id law
 

@@ -22,8 +22,9 @@ Build a lightweight decision model similar to Jev: typed state and a closed cand
 | Absorb: documents, source, ecosystem | done 2026-11-03 | `research/distillate.md`; `research/code.md`; `research/reuse.md` |
 | Cleanup: delivered files, gates, re-pins, law repairs | done 2026-11-03 | commit `45455f7` |
 | Tree-wide gates at `45455f7` | green 2026-11-03: format, lint, types, build, `npm test` with 819 passed and 2 skipped, Study, distribution | `ledger.md` |
-| One review on numbered claims | done 2026-11-03: claims 3 and 8 returned and repaired | `ledger.md`; the fix commit's message |
-| Next action | re-audit the repaired claims 3 and 8, then the design round of § Sequence | § Sequence |
+| One review on numbered claims, and its fix round | done 2026-11-03: claims 3 and 8 repaired in `8542fd4`; the re-audit returned one vacuous assertion, repaired in the commit after `8542fd4` under the fix it prescribed | `ledger.md`; the two commits' messages |
+| Shipped command tried | done 2026-11-03: the Node study runs and writes a version 2 report, and the readings agree with F2. The browser study runs under the journey suite and was not opened by hand. | the message of the commit after `8542fd4` |
+| Next action | the design round of § Sequence, opened by the user with the `@orkestrel/agent` campaign's session | § Sequence |
 
 ## Rulings
 

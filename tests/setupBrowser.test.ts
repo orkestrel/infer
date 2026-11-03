@@ -9,6 +9,8 @@ describe('event-loop turn in Chromium', () => {
 		const microtasks = Array.from({ length: 64 })
 			.reduce<Promise<void>>((chain) => chain.then(() => undefined), Promise.resolve())
 			.then(() => order.push('microtasks'))
+		await waitForTurn()
+		order.push('turn')
 		const timer = waitForDelay(1).then(() => order.push('timer'))
 		await Array.from({ length: 5000 }).reduce<Promise<void>>(
 			(chain) => chain.then(waitForTurn),
@@ -16,7 +18,7 @@ describe('event-loop turn in Chromium', () => {
 		)
 		order.push('turns')
 		await Promise.all([microtasks, timer])
-		expect(order).toEqual(['microtasks', 'timer', 'turns'])
+		expect(order).toEqual(['microtasks', 'turn', 'timer', 'turns'])
 	})
 })
 
