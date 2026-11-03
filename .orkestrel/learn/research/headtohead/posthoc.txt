@@ -1,0 +1,22 @@
+residual better than dense*, regret, interp: 0.06 [-0.41, 0.49]; without topk -0.10 [-0.71, 0.44]; sessions 0.46 0.23 -0.52; by population membership -0.7, sorting 0.1, topk 0.5, counting 0.2; worst for it membership
+residual better than dense*, accuracy, interp: 0.15 [-0.30, 0.61]; without counting -0.19 [-0.77, 0.39]; sessions 1.08 -0.15 -0.47; by population membership -0.8, sorting 0.5, topk -0.2, counting 1.2; worst for it membership
+residual better than dense*, regret, extrap: -4.67 [-13.78, 2.67]; without topk -13.70 [-25.23, -4.21]; sessions -4.18 1.32 -11.17; by population membership -12.7, sorting -28.4, topk 22.4, counting 0.0; worst for it sorting
+residual better than dense*, accuracy, extrap: 1.00 [-1.07, 3.01]; without topk -3.76 [-5.90, -1.82]; sessions -0.90 4.10 -0.19; by population membership -1.2, sorting -10.1, topk 15.3, counting 0.0; worst for it sorting
+blend better than dense*, regret, interp: -0.47 [-1.55, 0.35]; without membership -1.15 [-2.46, -0.27]; sessions 0.78 -0.14 -2.07; by population membership 1.6, sorting 0.2, topk -3.8, counting 0.1; worst for it topk
+blend better than dense*, accuracy, interp: -0.85 [-1.37, -0.34]; without membership -1.36 [-1.93, -0.83]; sessions 0.17 -1.19 -1.51; by population membership 0.7, sorting 0.1, topk -4.6, counting 0.4; worst for it topk
+blend better than dense*, regret, extrap: -8.09 [-14.71, 0.97]; without membership -17.72 [-22.45, -13.61]; sessions -10.98 -12.79 -0.50; by population membership 20.8, sorting -12.3, topk -40.9, counting 0.0; worst for it topk
+blend better than dense*, accuracy, extrap: -9.79 [-11.45, -8.12]; without membership -13.48 [-15.64, -11.28]; sessions -11.54 -7.24 -10.58; by population membership 1.3, sorting -10.2, topk -30.3, counting 0.0; worst for it topk
+dense*disagree better than dense*, regret, interp: -1.32 [-2.47, -0.31]; without membership -1.84 [-3.22, -0.90]; sessions 0.23 -1.33 -2.87; by population membership 0.2, sorting 0.2, topk -5.7, counting 0.0; worst for it topk
+dense*disagree better than dense*, accuracy, interp: -1.90 [-2.50, -1.32]; without counting -2.72 [-3.48, -1.98]; sessions -0.75 -2.28 -2.65; by population membership -0.4, sorting -1.1, topk -6.6, counting 0.6; worst for it topk
+dense*disagree better than dense*, regret, extrap: -42.95 [-52.17, -32.58]; without membership -64.50 [-73.79, -55.29]; sessions -51.47 -42.95 -34.42; by population membership 21.7, sorting -150.4, topk -43.1, counting 0.0; worst for it sorting
+dense*disagree better than dense*, accuracy, extrap: -21.69 [-23.97, -19.40]; without membership -29.54 [-32.62, -26.52]; sessions -22.56 -21.09 -21.41; by population membership 1.9, sorting -60.0, topk -28.6, counting 0.0; worst for it sorting
+dense* better than linear*, regret, interp: 3.84 [2.44, 5.39]; without topk -0.17 [-1.08, 0.57]; sessions 1.52 4.48 5.51; by population membership -0.3, sorting -0.1, topk 15.9, counting -0.1; worst for it membership
+dense* better than linear*, accuracy, interp: 4.09 [3.33, 4.84]; without topk 0.75 [0.03, 1.46]; sessions 2.28 4.87 5.11; by population membership 1.5, sorting 1.9, topk 14.1, counting -1.1; worst for it counting
+dense* better than linear*, regret, extrap: 48.50 [38.03, 57.61]; without sorting 8.90 [-2.40, 16.65]; sessions 59.02 46.70 39.77; by population membership -23.3, sorting 167.3, topk 50.0, counting 0.0; worst for it membership
+dense* better than linear*, accuracy, extrap: 24.34 [22.33, 26.26]; without sorting 10.34 [8.29, 12.31]; sessions 27.05 21.92 24.04; by population membership -2.1, sorting 66.3, topk 33.2, counting 0.0; worst for it membership
+threshold        mean regret within 14.69 beyond 91.62; mean accuracy within 82.4 beyond 64.0; median run regret 7.29; 95th percentile 247.4; worst 1557
+linear*          mean regret within 5.65 beyond 63.47; mean accuracy within 90.5 beyond 65.5; median run regret 1.02; 95th percentile 244.1; worst 247
+dense*           mean regret within 1.81 beyond 14.98; mean accuracy within 94.6 beyond 89.8; median run regret 0.21; 95th percentile 48.4; worst 674
+blend            mean regret within 2.29 beyond 23.07; mean accuracy within 93.7 beyond 80.0; median run regret 0.36; 95th percentile 81.0; worst 247
+residual         mean regret within 1.76 beyond 19.65; mean accuracy within 94.7 beyond 90.8; median run regret 0.21; 95th percentile 28.4; worst 1228
+dense*disagree   mean regret within 3.14 beyond 57.92; mean accuracy within 92.7 beyond 68.1; median run regret 0.72; 95th percentile 244.1; worst 247

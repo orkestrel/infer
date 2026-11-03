@@ -23,6 +23,8 @@ The tracked record of the provisional package `@orkestrel/learn`: an environment
 | `research/conventions.md` | what worked and failed in the `@orkestrel/agent` campaign: what a decision model owes Agent, API shapes, experiment rules, and measurement rules |
 | `research/battery.md` | the policy battery's ruling, where each arm wins, whether the choice matters, and its limits and deviations |
 | `research/battery/` | the battery's harness, its raw runs, and its one analysis output; copy the TypeScript into the runtime probe directory to rerun it |
+| `research/headtohead.md` | the head-to-head's ruling against `threshold`, the lead-arm reading, the post-hoc comparison of mixes, and what the refusal signals know |
+| `research/headtohead/` | the head-to-head's harness, sessions 4 to 6, its raw runs, and both analysis outputs; it reads `research/battery/lab.ts` and `real-1.json` to `real-3.json` when rerun |
 | `research/report.md` | the supplied research report, byte for byte |
 | `research/sources.md` | the primary sources an earlier session checked, and the proposals it did not reproduce |
 | `research/applied.md` | the earlier session's interpretation of the report: intent, the Jev ruling, calibration limits |

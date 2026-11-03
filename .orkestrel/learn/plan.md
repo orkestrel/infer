@@ -25,7 +25,8 @@ Build a lightweight decision model similar to Jev: typed state and a closed cand
 | One review on numbered claims, and its fix round | done 2026-11-03: claims 3 and 8 repaired in `8542fd4`; the re-audit returned one vacuous assertion, repaired in the commit after `8542fd4` under the fix it prescribed | `ledger.md`; the two commits' messages |
 | Shipped command tried | done 2026-11-03: the Node study runs and writes a version 2 report, and the readings agree with F2. The browser study runs under the journey suite and was not opened by hand. | the message of the commit after `8542fd4` |
 | Policy battery | done 2026-11-03: no consistent winner; `dense+` leads three aggregates, and per-case choice does not matter beyond the best fixed option on the real populations | `research/battery.md` |
-| Next action | run the head-to-head per `designs/headtohead.md` and report its ruling; the design round of § Sequence follows, opened by the user with the `@orkestrel/agent` campaign's session | `designs/headtohead.md` |
+| Head-to-head | done 2026-11-03: `dense*` is truly better than `threshold` on fresh data, and no mix improves on `dense*`; the committed lead-arm rule reads `blend`, which the user rules on as Q5 | `research/headtohead.md` |
+| Next action | the user's ruling on Q5, then the design round of § Sequence, opened by the user with the `@orkestrel/agent` campaign's session | § Decisions |
 
 ## Rulings
 
@@ -51,6 +52,9 @@ Build a lightweight decision model similar to Jev: typed state and a closed cand
 | F7 | No policy wins consistently on the battery. `dense+` comes closest, outside the band on 3 of 18 real cells, all `membership` extrapolate, and within it on all nine real interpolate cells. | `research/battery.md` § Ruling |
 | F8 | Every arm fails hard outside its training range, and none can refuse. | `research/battery.md` § Findings for the design round |
 | F9 | The regressors' `log1p` target is not scale-free: `dense+` reads 16.8 on real cells in microseconds and 58.8 in milliseconds. | `research/battery.md` § Findings for the design round |
+| F10 | `dense*`, with a natural-log target and 2000 epochs at rate 0.1, is truly better than `threshold` on fresh sessions and new populations, within and past the training range. A log target chooses identically in milliseconds and microseconds on 2910 real test cells. | `research/headtohead.md` § Ruling against `threshold` |
+| F11 | No mix improves on `dense*`. `residual` ties it by trading populations, and `blend` and the fallback to `threshold` are worse. This reading is post hoc. | `research/headtohead.md` § Post-hoc comparisons with `dense*` |
+| F12 | Disagreement between `linear*` and `dense*` flags less accurate decisions within range, 73.8 against 96.2, and carries no information past it, 89.4 against 90.0. | `research/headtohead.md` § Whether the model knows when it does not know |
 
 ## Decisions
 
@@ -60,6 +64,7 @@ Each is the user's. The recommendation is the Orchestrator's.
 | --- | --- | --- |
 | Q1 | The package name and the folder. | Decide after the design round fixes the first task, and check the name with `scaffold surface`. `learn` stays until then. |
 | Q2 | The first decision task. The research names execution placement, and F2 shows that population has no decision to learn. | Take a task with a real decision population. `@orkestrel/agent`'s `JudgeInterface` is the published seam a local learned judge implements (`research/reuse.md`), and that campaign's session knows which of its decisions are bounded. |
+| Q5 | Which arm carries into the design round. The committed lead-arm rule reads `blend`, better within range only, by a chain that never compares it with `dense*`. | Carry `dense*`, with `threshold` as its control, and record this as an override of the lead-arm rule. It is the simplest arm that clears past the training range, and the post-hoc reading finds `blend` no better and less accurate. `linear*` stays as a steadier reference and supplies the disagreement signal. |
 | Q3 | Whether the cost experiment and its visual study stay. They hold the private `app/` tree, the eight scaffold-planned development packages with no import, and `src/styles`, a study stylesheet the package publishes as `./styles`. | Keep the experiment until Q2 is ruled, as the only consumer of the learner. Then drop or shrink it, and stop publishing `./styles` whichever way it goes. |
 | Q4 | How to act on the battery, which names no consistent winner (F7). | Carry `dense+` as the lead learned candidate and `threshold` as its required control, without shipping either. Run one more pre-registered round on the same battery that adds what F8 and F9 show is missing: a scale-free target and a refusal outside the training range that falls back to the fitted `threshold`. Keep it only if it passes the committed consistent-winner rule. |
 

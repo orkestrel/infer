@@ -1,0 +1,5 @@
+[
+	{ "name": "load-6", "command": "powershell", "args": ["-NoProfile", "-Command", "(Get-CimInstance Win32_Processor).LoadPercentage"] },
+	{ "name": "session-6", "command": "node", "args": ["node_modules/vitest/vitest.mjs", "run", "--config", "vite.config.ts", "--no-cache", "--reporter=verbose", "--project", "probe", "tmp/probes/collect.test.ts"], "env": { "SESSION": "6", "REPEATS": "7" } },
+	{ "name": "part-b", "command": "node", "args": ["node_modules/vitest/vitest.mjs", "run", "--config", "vite.config.ts", "--no-cache", "--reporter=dot", "--project", "probe", "tmp/probes/round2.test.ts"], "env": { "PART": "b", "OUT": "tmp/studies/policies/round2b.ndjson", "SESSIONS": "4,5,6", "SEEDS": "15", "STAR_EPOCHS": "2000", "PLUS_EPOCHS": "1000" } }
+]

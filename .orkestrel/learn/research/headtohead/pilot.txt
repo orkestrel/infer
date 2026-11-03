@@ -1,0 +1,6 @@
+rows=18 epochs=1000 rate=0.1 regret=4.60 ms=2481
+rows=18 epochs=2000 rate=0.1 regret=3.53 ms=4803
+rows=18 epochs=4000 rate=0.1 regret=3.35 ms=9608
+rows=54 epochs=1000 rate=0.1 regret=0.25 ms=4544
+rows=54 epochs=2000 rate=0.1 regret=0.23 ms=9193
+rows=54 epochs=4000 rate=0.1 regret=0.21 ms=18340

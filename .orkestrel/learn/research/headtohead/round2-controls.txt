@@ -1,0 +1,2 @@
+{"part":"a-real","thresholdWorst":0,"plusWorst":0,"unitMismatches":0,"unitChecks":2910,"runs":90}
+{"part":"a-synthetic","thresholdWorst":0,"plusWorst":0,"unitMismatches":0,"unitChecks":0,"runs":288}

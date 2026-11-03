@@ -1,0 +1,145 @@
+part B runs 450
+part B shape: 450 unique runs on the committed settings
+controls: {"part":"a-real","thresholdWorst":0,"plusWorst":0,"unitMismatches":0,"unitChecks":2910,"runs":90}
+{"part":"a-synthetic","thresholdWorst":0,"plusWorst":0,"unitMismatches":0,"unitChecks":0,"runs":288}
+decision-bearing: ["membership","sorting","topk","counting"]; no decision: ["cloning"]
+
+=== fresh populations: mean regret percent ===
+population                      threshold        linear*         dense*          blend       residual dense*distance dense*disagree         dense+   value  baseA   band  meanJob
+membership interp                     7.9            4.7            5.1            3.5            5.7            5.2            4.8            5.4     5.9     13    2.8     66.6
+membership extrap                    69.2            2.3           25.6            4.8           38.3           59.9            3.9           15.4     0.0      0    1.0    132.5
+sorting interp                        2.8            0.3            0.4            0.2            0.3            0.4            0.2            0.4     3.7     61    1.0    229.1
+sorting extrap                      219.0          171.8            4.5           16.8           32.9          191.7          154.9           24.7     0.3     12    1.0    508.5
+cloning interp                        0.0            0.0            0.0            0.0            0.0            0.0            0.0            0.0     0.0      0    1.0    451.4
+cloning extrap                        0.0            0.0            0.0            0.0            0.0            0.0            0.0            0.0     0.0      0    1.0    824.3
+topk interp                          25.6           17.0            1.1            4.9            0.6            2.2            6.9            1.9    72.2     26    1.0    255.2
+topk extrap                          78.3           79.7           29.8           70.6            7.4           73.2           72.9           39.6    52.1     62    1.0    602.1
+counting interp                      22.4            0.6            0.7            0.5            0.4            3.0            0.6            0.5     6.2     15    1.0      7.7
+counting extrap                       0.0            0.0            0.0            0.0            0.0            0.0            0.0            0.0     0.0      0    1.0     13.8
+
+=== fresh populations: mean accuracy, then worst single run regret ===
+membership interp                   81/25          86/20          88/48          89/16          87/37          87/48          87/20          87/48
+membership extrap                 96/1557          99/37         97/674          98/37        96/1228        95/1500         99/106         97/268
+sorting interp                      85/15           96/1           97/9           98/4           98/4           97/9           96/1           95/4
+sorting extrap                     20/247         24/247         90/144         80/247         80/242         46/244         30/247         82/247
+cloning interp                      100/0          100/0          100/0          100/0          100/0          100/0          100/0          100/0
+cloning extrap                      100/0          100/0          100/0          100/0          100/0          100/0          100/0          100/0
+topk interp                        82/113          83/84           98/9          93/84           97/8          97/42          91/84          95/17
+topk extrap                         41/81          39/81          72/81          42/81          87/78          49/81          43/81          66/81
+counting interp                    82/155           96/9           95/9           96/9           97/9          94/18           96/9           96/9
+counting extrap                     100/0          100/0          100/0          100/0          100/0          100/0          100/0          100/0
+
+=== controls on the verdict logic ===
+threshold        NOT SHOWN
+  regret within: 0.00 [0.00, 0.00]; without membership 0.00 [0.00, 0.00]; sessions 0.00 0.00 0.00; fails
+  regret beyond: 0.00 [0.00, 0.00]; without membership 0.00 [0.00, 0.00]; sessions 0.00 0.00 0.00; fails
+  accuracy within: 0.00 [0.00, 0.00]; without membership 0.00 [0.00, 0.00]; sessions 0.00 0.00 0.00; fails
+  accuracy beyond: 0.00 [0.00, 0.00]; without membership 0.00 [0.00, 0.00]; sessions 0.00 0.00 0.00; fails
+  worse past the band: within [] beyond []; no-decision ok true
+threshold against itself must not qualify: not shown
+repeat           TRULY BETTER
+  regret within: 13.98 [11.27, 16.97]; without topk 10.11 [7.07, 13.63]; sessions 13.05 11.47 17.44; clears
+  regret beyond: 91.62 [72.39, 117.51]; without sorting 49.15 [25.83, 83.76]; sessions 124.33 78.00 72.52; clears
+  accuracy within: 15.83 [14.79, 16.92]; without counting 15.00 [13.69, 16.42]; sessions 15.22 15.02 17.25; clears
+  accuracy beyond: 35.96 [33.74, 38.23]; without sorting 21.31 [19.54, 23.53]; sessions 37.12 36.22 34.55; clears
+  worse past the band: within [] beyond []; no-decision ok true
+repeat reads each cell's measured cost, a reachable upper reference: truly better
+
+=== rulings against threshold ===
+linear*          BETTER WITHIN RANGE
+  regret within: 9.03 [6.04, 12.17]; without counting 4.76 [2.39, 7.17]; sessions 9.52 6.21 11.36; clears
+  regret beyond: 28.14 [7.76, 53.65]; without membership 15.23 [3.85, 26.48]; sessions 50.46 20.23 13.74; clears
+  accuracy within: 8.05 [6.90, 9.27]; without counting 5.79 [4.36, 7.30]; sessions 8.14 7.53 8.48; clears
+  accuracy beyond: 1.45 [-1.11, 4.04]; without sorting 0.68 [-1.03, 2.82]; sessions 0.45 2.50 1.41; fails
+  worse past the band: within [] beyond ["topk"]; no-decision ok true
+dense*           TRULY BETTER
+  regret within: 12.87 [10.11, 15.89]; without topk 9.00 [5.88, 12.62]; sessions 11.04 10.69 16.88; clears
+  regret beyond: 76.64 [55.68, 102.97]; without sorting 30.70 [3.13, 65.40]; sessions 109.49 66.93 53.50; clears
+  accuracy within: 12.14 [11.01, 13.30]; without topk 11.13 [9.73, 12.58]; sessions 10.42 12.40 13.59; clears
+  accuracy beyond: 25.79 [23.12, 28.44]; without sorting 11.03 [8.55, 13.62]; sessions 27.50 24.42 25.45; clears
+  worse past the band: within [] beyond []; no-decision ok true
+blend            BETTER WITHIN RANGE
+  regret within: 12.40 [9.71, 15.36]; without counting 9.23 [7.56, 11.16]; sessions 11.83 10.55 14.81; clears
+  regret beyond: 68.55 [48.99, 93.90]; without sorting 24.00 [0.57, 57.89]; sessions 98.50 54.15 53.00; clears
+  accuracy within: 11.29 [10.19, 12.46]; without counting 10.35 [8.97, 11.81]; sessions 10.59 11.21 12.08; clears
+  accuracy beyond: 16.00 [13.16, 18.74]; without sorting 1.37 [-0.37, 3.50]; sessions 15.96 17.18 14.87; fails
+  worse past the band: within [] beyond []; no-decision ok true
+residual         TRULY BETTER
+  regret within: 12.93 [10.14, 16.00]; without topk 8.90 [5.72, 12.48]; sessions 11.50 10.92 16.36; clears
+  regret beyond: 71.97 [46.65, 100.20]; without sorting 33.93 [2.14, 67.73]; sessions 105.31 68.26 42.34; clears
+  accuracy within: 12.29 [11.12, 13.54]; without topk 11.40 [9.95, 12.95]; sessions 11.50 12.25 13.12; clears
+  accuracy beyond: 26.79 [23.89, 29.62]; without sorting 15.73 [13.76, 17.83]; sessions 26.60 28.53 25.26; clears
+  worse past the band: within [] beyond []; no-decision ok true
+dense*distance   BETTER WITHIN RANGE
+  regret within: 11.99 [9.43, 14.81]; without topk 8.18 [5.15, 11.73]; sessions 10.09 10.33 15.57; clears
+  regret beyond: 10.41 [3.77, 19.62]; without sorting 4.79 [-2.29, 16.06]; sessions 17.88 10.30 3.05; fails
+  accuracy within: 11.48 [10.38, 12.60]; without topk 10.38 [8.99, 11.82]; sessions 9.63 12.09 12.72; clears
+  accuracy beyond: 8.61 [7.03, 10.32]; without sorting 2.74 [1.68, 3.99]; sessions 10.13 8.78 6.92; clears
+  worse past the band: within [] beyond []; no-decision ok true
+dense*disagree   TRULY BETTER
+  regret within: 11.55 [8.86, 14.47]; without counting 8.12 [6.49, 9.98]; sessions 11.28 9.36 14.00; clears
+  regret beyond: 33.70 [14.83, 58.02]; without membership 23.16 [15.22, 31.55]; sessions 58.02 23.99 19.08; clears
+  accuracy within: 10.24 [9.24, 11.29]; without counting 8.88 [7.66, 10.19]; sessions 9.67 10.12 10.94; clears
+  accuracy beyond: 4.10 [2.37, 6.03]; without sorting 2.11 [0.54, 4.07]; sessions 4.94 3.33 4.04; clears
+  worse past the band: within [] beyond []; no-decision ok true
+
+qualifying in simplicity order: ["linear*","dense*","blend","residual","dense*distance","dense*disagree"]
+leader before replacement: linear* (better within range)
+  dense* against linear* on interpolate: 3.84 [2.45, 5.36]; without topk -0.17 [-1.08, 0.61]; sessions 1.52 4.48 5.51; fails
+  dense* against linear* on extrapolate: 48.50 [38.08, 57.36]; without sorting 8.90 [-2.52, 16.68]; sessions 59.02 46.70 39.77; fails
+  blend against linear* on interpolate: 3.37 [2.37, 4.47]; without topk 0.46 [0.01, 0.92]; sessions 2.31 4.34 3.45; clears
+  residual against blend on interpolate: 0.53 [-0.33, 1.64]; without topk -0.73 [-1.37, -0.13]; sessions -0.33 0.37 1.55; fails
+  residual against blend on extrapolate: 3.42 [-12.44, 14.13]; without topk -16.54 [-37.30, -2.84]; sessions 6.80 14.11 -10.67; fails
+  dense*distance against blend on interpolate: -0.40 [-1.42, 0.78]; without topk -1.45 [-2.17, -0.81]; sessions -1.74 -0.22 0.75; fails
+  dense*disagree against blend on interpolate: -0.85 [-1.38, -0.33]; without sorting -1.13 [-1.83, -0.41]; sessions -0.55 -1.20 -0.81; fails
+  dense*disagree against blend on extrapolate: -34.85 [-42.07, -27.43]; without membership -46.78 [-56.40, -36.80]; sessions -40.49 -30.16 -33.92; fails
+LEAD ARM: blend (better within range)
+
+=== what the refusal signals know: dense* accuracy on kept against flagged cases ===
+distance       interp: flags 4.1%; dense* accuracy kept 94.6 flagged 87.6; threshold accuracy flagged 70.2
+distance       extrap: flags 61.6%; dense* accuracy kept 92.2 flagged 88.4; threshold accuracy flagged 60.5
+disagreement   interp: flags 8.5%; dense* accuracy kept 96.2 flagged 73.8; threshold accuracy flagged 50.8
+disagreement   extrap: flags 30.9%; dense* accuracy kept 90.0 flagged 89.4; threshold accuracy flagged 19.2
+
+=== absolute regret per decision, microseconds ===
+membership interp                     5.2            3.1            3.4            2.3            3.8            3.4            3.2  over 66.6
+membership extrap                    91.7            3.1           33.9            6.4           50.7           79.4            5.2  over 132.5
+sorting interp                        6.5            0.7            1.0            0.5            0.6            1.0            0.5  over 229.1
+sorting extrap                     1113.6          873.7           23.1           85.5          167.5          974.9          787.6  over 508.5
+cloning interp                        0.0            0.0            0.0            0.0            0.0            0.0            0.0  over 451.4
+cloning extrap                        0.0            0.0            0.0            0.0            0.0            0.0            0.0  over 824.3
+topk interp                          65.4           43.3            2.9           12.5            1.5            5.6           17.5  over 255.2
+topk extrap                         471.2          480.1          179.1          425.3           44.3          440.7          438.8  over 602.1
+counting interp                       1.7            0.0            0.1            0.0            0.0            0.2            0.0  over 7.7
+counting extrap                       0.0            0.0            0.0            0.0            0.0            0.0            0.0  over 13.8
+
+warm decision cost, microseconds: {"threshold":0.19999966025352478,"linear*":6.000000052154064,"dense*":8.200000040233135,"blend":14.299999922513962,"residual":13.999999966472387}
+
+=== fit time, milliseconds, by row count ===
+rows 12: dense* 1262; linear* 662; residual 1924
+rows 24: dense* 1729; linear* 999; residual 2733
+rows 40: dense* 2281; linear* 1400; residual 3701
+
+part A runs 378, merged 378
+committed rule over 114 cells (18 real):
+  inline           outside the band on 18/18 real cells; within on 30/114 overall; wins 30; mean regret 198.41
+  threshold        outside the band on 8/18 real cells; within on 53/114 overall; wins 33; mean regret 33.27
+  formula          outside the band on 8/18 real cells; within on 56/114 overall; wins 8; mean regret 36.69
+  linear           outside the band on 9/18 real cells; within on 44/114 overall; wins 1; mean regret 59.60
+  linear+          outside the band on 6/18 real cells; within on 64/114 overall; wins 13; mean regret 19.96
+  dense            outside the band on 8/18 real cells; within on 32/114 overall; wins 1; mean regret 25.97
+  dense+           outside the band on 6/18 real cells; within on 80/114 overall; wins 18; mean regret 9.71
+  linear*          outside the band on 4/18 real cells; within on 72/114 overall; wins 4; mean regret 16.34
+  dense*           outside the band on 4/18 real cells; within on 82/114 overall; wins 5; mean regret 9.89
+  blend            outside the band on 6/18 real cells; within on 73/114 overall; wins 0; mean regret 9.43
+  residual         outside the band on 6/18 real cells; within on 70/114 overall; wins 1; mean regret 7.25
+  dense*distance   outside the band on 6/18 real cells; within on 64/114 overall; wins 0; mean regret 30.23
+  dense*disagree   outside the band on 3/18 real cells; within on 72/114 overall; wins 0; mean regret 16.11
+  membership extrap      threshold 100.4; linear+ 2.6; dense+ 90.8; linear* 2.6; dense* 84.3; blend 8.9; residual 14.1; dense*distance 122.0; dense*disagree 2.1
+  sorting extrap         threshold 227.0; linear+ 243.2; dense+ 3.5; linear* 202.9; dense* 14.9; blend 19.7; residual 14.9; dense*distance 199.5; dense*disagree 189.6
+  xor extrap             threshold 47.6; linear+ 48.5; dense+ 5.0; linear* 48.4; dense* 4.9; blend 44.3; residual 28.3; dense*distance 46.2; dense*disagree 48.0
+  factors extrap         threshold 21.2; linear+ 0.4; dense+ 11.1; linear* 0.3; dense* 12.6; blend 4.5; residual 2.3; dense*distance 13.0; dense*disagree 3.7
+  band interp            threshold 11.3; linear+ 22.1; dense+ 3.3; linear* 23.1; dense* 3.0; blend 4.7; residual 2.4; dense*distance 3.1; dense*disagree 8.2
+  affine extrap          threshold 80.4; linear+ 80.4; dense+ 72.3; linear* 76.6; dense* 43.5; blend 64.9; residual 30.7; dense*distance 80.4; dense*disagree 76.6
+  power extrap           threshold 227.2; linear+ 43.7; dense+ 1.0; linear* 0.0; dense* 25.0; blend 0.1; residual 0.3; dense*distance 222.1; dense*disagree 24.5
+  band extrap            threshold 36.5; linear+ 36.5; dense+ 35.7; linear* 36.5; dense* 34.8; blend 36.5; residual 36.4; dense*distance 36.1; dense*disagree 36.5
