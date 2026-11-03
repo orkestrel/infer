@@ -46,17 +46,25 @@ Only this part rules. Three process sessions are measured after this protocol is
 | `topk` | sort everything, then slice | keep a bounded sorted window | fresh: a scout at `k` up to 192 read no crossover, so `k` widened to 64 per factor before this commit; only the scout's win counts were read |
 | `counting` | sort by comparison | count within the known range | fresh |
 
-A population is decision-bearing when its better fixed option falls below 100 accuracy on any run. A tie band is the larger of 1 and that cell's A/A regret, from the arm `repeat`.
+A population is decision-bearing when its better fixed option's mean accuracy across its runs falls below 99, so one noisy cell cannot reclassify it. A tie band is the larger of 1 and that cell's A/A regret, from the arm `repeat`. The `extrapolate` split offers 38 training cells, so its 40-row runs train on all 38.
+
+Each record carries its settings, and the analysis refuses anything but 450 unique runs on 2000 and 1000 epochs, sessions 4, 5, and 6, and 15 seeds.
 
 ## Rulings
 
 All are written before data, and all compare an arm against `threshold` on decision-bearing populations, as `threshold` minus the arm, paired by run. A confidence interval is a 95 percent stratified bootstrap with 10,000 resamples, across population, split, and row count.
 
+A difference **clears** only when all three of these hold, so no single population or session can carry a verdict:
+
+- Its lower bound is above 0.
+- Its lower bound stays above 0 with the population that contributes the largest mean difference left out.
+- Its mean difference is above 0 in each of the three fitting sessions.
+
 An arm is **truly better** only when all of these hold:
 
-1. Its mean regret difference has a lower bound above 0 within the training range.
-2. Its mean regret difference has a lower bound above 0 past the training range.
-3. Its mean accuracy difference has a lower bound above 0 on each split.
+1. Its regret difference clears within the training range.
+2. Its regret difference clears past the training range.
+3. Its accuracy difference clears on each split.
 4. On no population and split does its mean regret exceed `threshold`'s by more than the band.
 5. On populations with no decision, its mean regret stays within the band of `threshold`'s.
 
@@ -66,7 +74,9 @@ To keep the choice among arms from being a selection on one held-out set:
 
 - Only `truly better` or `better within range` arms qualify, read once.
 - The simplest qualifying arm leads, in the order `linear*`, `dense*`, `blend`, `residual`, `dense*distance`, `dense*disagree`.
-- A more complex arm replaces it only when its own paired regret difference against the leader has a lower bound above 0 on the same split the verdict claims, with the leader's verdict at least matched.
+- A more complex arm replaces it only when its own paired regret difference against the leader clears on each split its verdict claims, with the leader's verdict at least matched.
+
+Two controls test the verdict logic itself. `threshold` against itself must read not shown. `repeat`, which reads each test cell's measured cost in the fitting session, is a reachable upper reference: if it cannot pass, the bar is unreachable on this design, and the report says so.
 
 ## Reports
 
@@ -78,10 +88,16 @@ Each reported beside the verdicts:
 
 ## Limits
 
-- The bootstrap treats runs in a stratum as exchangeable, yet they share one grid and three sessions, so its interval is narrower than the truth. A verdict is a reading on this host, not a guarantee.
+- The bootstrap treats runs in a stratum as exchangeable, yet they share one grid and three sessions, and an `extrapolate` stratum shares one test set, so its interval is narrower than the truth. The session-sign and leave-one-out conditions guard against that in part. A verdict is a reading on this host, not a guarantee.
+- "Within the training range" names the `interpolate` split, which draws test cells at random from the grid, so some sit outside the training rows' hull.
+- `dense*distance` measures distance in the training rows' standardized `log1p` inputs.
 - The ruling covers these five populations. It claims no calibrated probability, language understanding, or production gain, and no arm emits a distribution.
 - Round 1's data informed the arms and the prediction. Only part B's sessions and the `topk` and `counting` populations are unread.
 
 ## Budget
 
 One process at a time, on this order: session 4; part A real, about 9 minutes; session 5; part A synthetic, about 44 minutes; session 6; part B, about 35 minutes. Time is not a constraint here, so any cut is recorded with its reason. Every result is read once, after all of these end.
+
+## Pre-launch review
+
+One independent review tested this protocol and its instrument before any fresh session was measured. It confirmed no test cost reaches a fit, that the arms and the log target are as stated, that the analysis applies the rulings, and that the new populations are fair. Its findings shaped the `clears` rule above, the settings check, and the decision-bearing wording. Reviewer and writer share a vendor, so that agreement shows less.
