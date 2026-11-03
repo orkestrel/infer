@@ -32,6 +32,7 @@ The tracked record of the provisional package `@orkestrel/learn`: an environment
 | `designs/study.md` | the numerical Study of the learner: settings, the loss table, how to retain a run |
 | `designs/interface.md` | the visual tokens and interface map of the study page |
 | `designs/policies.md` | the policy battery: populations, arms, controls, and the rulings fixed before its data |
+| `designs/headtohead.md` | the fresh head-to-head of the dense policy, the linear policy, and their mixes against `threshold`, with its rulings fixed before its data |
 
 ## Baseline
 
