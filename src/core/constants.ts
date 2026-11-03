@@ -5,8 +5,8 @@
  */
 export const REGRESSION_DEFAULTS = Object.freeze({
 	hidden: 8,
-	epochs: 160,
-	rate: 0.03,
+	epochs: 2000,
+	rate: 0.1,
 	seed: 20261102,
 	decay: 0.0001,
 })

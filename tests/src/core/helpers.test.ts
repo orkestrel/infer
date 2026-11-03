@@ -6,7 +6,9 @@ import {
 	fitRegressionScale,
 	RegressionError,
 	resolveRegressionOptions,
+	yieldRegressionTurn,
 } from '@src/core'
+import { waitForDelay } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 import {
 	REGRESSION_GRADIENT_ARTIFACT,
@@ -14,6 +16,7 @@ import {
 	createRegressionOptions,
 	flattenRegressionParameters,
 	shiftRegressionParameter,
+	yieldAtOnce,
 } from '../../setup.js'
 
 describe('regression arithmetic', () => {
@@ -95,5 +98,53 @@ describe('regression arithmetic', () => {
 		expect(() => resolveRegressionOptions(createRegressionOptions({ seed: 0.5 }))).toThrow(
 			RegressionError,
 		)
+	})
+
+	it('resolves every control with no options, and keeps a supplied yield', () => {
+		const settings = resolveRegressionOptions()
+		expect({ ...settings, yield: undefined }).toEqual({
+			hidden: 8,
+			epochs: 2000,
+			rate: 0.1,
+			seed: 20261102,
+			decay: 0.0001,
+			yield: undefined,
+		})
+		expect(settings.yield).toBe(yieldRegressionTurn)
+		expect(resolveRegressionOptions({ yield: yieldAtOnce }).yield).toBe(yieldAtOnce)
+	})
+
+	it('refuses a yield that is not a function', () => {
+		expect(() => Reflect.apply(resolveRegressionOptions, undefined, [{ yield: null }])).toThrow(
+			RegressionError,
+		)
+		expect(() => Reflect.apply(resolveRegressionOptions, undefined, [{ yield: 'later' }])).toThrow(
+			RegressionError,
+		)
+	})
+})
+
+describe('event-loop turn', () => {
+	it('yields past every pending microtask, unlike a resolved promise', async () => {
+		const order: string[] = []
+		const microtasks = Array.from({ length: 64 })
+			.reduce<Promise<void>>((chain) => chain.then(() => undefined), Promise.resolve())
+			.then(() => order.push('microtasks'))
+		await yieldRegressionTurn()
+		order.push('turn')
+		await microtasks
+		expect(order).toEqual(['microtasks', 'turn'])
+	})
+
+	it('lets a pending host timer fire between turns', async () => {
+		const order: string[] = []
+		const timer = waitForDelay(1).then(() => order.push('timer'))
+		await Array.from({ length: 5000 }).reduce<Promise<void>>(
+			(chain) => chain.then(yieldRegressionTurn),
+			Promise.resolve(),
+		)
+		order.push('turns')
+		await timer
+		expect(order).toEqual(['timer', 'turns'])
 	})
 })

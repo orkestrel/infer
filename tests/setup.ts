@@ -1,6 +1,7 @@
 import type { CostCase, CostPair } from '@app/core'
 import type { Regression, RegressionGradient, RegressionOptions, RegressionSample } from '@src/core'
-import { RegressionError } from '@src/core'
+import { collect } from '@orkestrel/test'
+import { RegressionError, RegressionTrainer, Regressor } from '@src/core'
 
 /** Carries a declared workload and its paired costs before they become a row. */
 export interface CostDecisionCase {
@@ -76,34 +77,26 @@ export const REGRESSION_NONLINEAR_SAMPLES: readonly RegressionSample[] = Object.
 	),
 )
 
-/**
- * Yields one real event-loop turn, without the minimum delay a host timer adds.
- *
- * @remarks
- * A zero-delay `waitForDelay` call averaged 15.4 ms on a Windows host (2026-11-03), so a long fit
- * measured the host clock instead of the learner, and overran its test and Study deadlines.
- */
-export function waitForTurn(): Promise<void> {
-	return new Promise((resolve) => {
-		const { port1, port2 } = new MessageChannel()
-		port1.addEventListener(
-			'message',
-			() => {
-				port1.close()
-				resolve()
-			},
-			{ once: true },
-		)
-		port1.start()
-		port2.postMessage(undefined)
-	})
-}
-
-/** Creates fitting settings with a real event-loop yield. */
+/** Creates a one-epoch linear fit whose first full-batch update is exact. */
 export function createRegressionOptions(
 	overrides: Partial<RegressionOptions> = {},
 ): RegressionOptions {
-	return { hidden: 0, epochs: 1, rate: 1, decay: 0, yield: waitForTurn, ...overrides }
+	return { hidden: 0, epochs: 1, rate: 1, decay: 0, ...overrides }
+}
+
+/** Resolves at once, as a supplied yield that a test can compare by identity. */
+export function yieldAtOnce(): Promise<void> {
+	return Promise.resolve()
+}
+
+/** Fits to completion and returns a predictor over the final artifact. */
+export async function fitRegressor(
+	samples: readonly RegressionSample[],
+	options?: RegressionOptions,
+): Promise<Regressor> {
+	const final = (await collect(new RegressionTrainer(options).fit(samples))).at(-1)
+	if (final === undefined) throw new Error('Expected fitting progress.')
+	return new Regressor(final.artifact)
 }
 
 /** Flattens every trainable coefficient for an independent derivative comparison. */

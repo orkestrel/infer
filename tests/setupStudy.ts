@@ -54,7 +54,7 @@ import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { REGRESSION_LINEAR_ARTIFACT, REGRESSION_NONLINEAR_SAMPLES, waitForTurn } from './setup.js'
+import { REGRESSION_LINEAR_ARTIFACT, REGRESSION_NONLINEAR_SAMPLES } from './setup.js'
 
 /** Declares the complete comparison before execution. */
 export const REGRESSION_STUDY_DEFINITION: StudyDefinition = Object.freeze({
@@ -184,7 +184,6 @@ export class RegressionStudySession implements StudySessionInterface {
 		const iterator = new RegressionTrainer({
 			...REGRESSION_STUDY_PROFILE.options,
 			epochs: Math.max(1, this.#epochs),
-			yield: waitForTurn,
 		}).fit(goal.input, context.signal)
 		try {
 			const first = await iterator.next()

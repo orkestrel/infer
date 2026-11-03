@@ -1,10 +1,11 @@
 import { RegressionError, RegressionTrainer, Regressor } from '@src/core'
-import { collect } from '@orkestrel/test'
+import { collect, createRecorder } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 import {
 	REGRESSION_IDENTITY_SAMPLES,
 	REGRESSION_NONLINEAR_SAMPLES,
 	createRegressionOptions,
+	fitRegressor,
 } from '../../setup.js'
 
 describe('RegressionTrainer', () => {
@@ -35,6 +36,68 @@ describe('RegressionTrainer', () => {
 		expect(second.at(-1)?.artifact).toEqual(final.artifact)
 		const prediction = new Regressor(final.artifact).predict([0.25])
 		expect(Math.abs(prediction - (2 * Math.tanh(1.4 * 0.25 - 0.3) + 0.5))).toBeLessThan(0.15)
+	})
+
+	it('fits a curve at withheld inputs with no options at all', async () => {
+		const steps = await collect(new RegressionTrainer().fit(REGRESSION_NONLINEAR_SAMPLES))
+		const final = steps.at(-1)
+		if (final === undefined) throw new Error('Expected fitting progress.')
+		expect(steps).toHaveLength(2001)
+		expect(final.loss).toBeLessThan(0.001)
+		const predictor = new Regressor(final.artifact)
+		for (const input of [-1.75, -1.25, -0.75, -0.25, 0.25, 0.75, 1.25, 1.75]) {
+			expect(
+				Math.abs(predictor.predict([input]) - (2 * Math.tanh(1.4 * input - 0.3) + 0.5)),
+			).toBeLessThan(0.15)
+		}
+	})
+
+	it('awaits a supplied yield once between each pair of epochs', async () => {
+		const recorder = createRecorder<readonly []>()
+		const steps = await collect(
+			new RegressionTrainer(
+				createRegressionOptions({
+					epochs: 3,
+					yield: () => {
+						recorder.handler()
+						return Promise.resolve()
+					},
+				}),
+			).fit(REGRESSION_IDENTITY_SAMPLES),
+		)
+		expect(steps.map((step) => step.epoch)).toEqual([0, 1, 2, 3])
+		expect(recorder.calls).toHaveLength(3)
+	})
+
+	it('moves predictions by a shift of the target and nothing else, unlike log1p', async () => {
+		const options = createRegressionOptions({ hidden: 4, epochs: 200, rate: 0.1, seed: 12 })
+		const costs = REGRESSION_NONLINEAR_SAMPLES.map((sample) => ({
+			input: sample.input,
+			cost: Math.exp(sample.output) / 1000,
+		}))
+		const inputs = [-1.5, -0.5, 0.5, 1.5]
+		const unit = Math.log(1000)
+		const logSmall = await fitRegressor(
+			costs.map(({ input, cost }) => ({ input, output: Math.log(cost) })),
+			options,
+		)
+		const logLarge = await fitRegressor(
+			costs.map(({ input, cost }) => ({ input, output: Math.log(cost * 1000) })),
+			options,
+		)
+		for (const input of inputs) {
+			expect(logLarge.predict([input]) - logSmall.predict([input])).toBeCloseTo(unit, 6)
+		}
+		const log1pSmall = await fitRegressor(
+			costs.map(({ input, cost }) => ({ input, output: Math.log1p(cost) })),
+			options,
+		)
+		const log1pLarge = await fitRegressor(
+			costs.map(({ input, cost }) => ({ input, output: Math.log1p(cost * 1000) })),
+			options,
+		)
+		const gaps = inputs.map((input) => log1pLarge.predict([input]) - log1pSmall.predict([input]))
+		expect(Math.max(...gaps) - Math.min(...gaps)).toBeGreaterThan(0.1)
 	})
 
 	it('isolates concurrent fits and their caller-owned inputs', async () => {

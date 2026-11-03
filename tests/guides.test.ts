@@ -61,13 +61,7 @@ await new GuideCommand({
 		})
 
 		it('executes the Fit a line example and restores its JSON artifact', async () => {
-			const trainer = new RegressionTrainer({
-				hidden: 0,
-				epochs: 1,
-				rate: 1,
-				decay: 0,
-				yield: () => new Promise<void>((resolve) => setTimeout(resolve, 0)),
-			})
+			const trainer = new RegressionTrainer({ hidden: 0, epochs: 1, rate: 1, decay: 0 })
 			const samples = [
 				{ input: [-1], output: -1 },
 				{ input: [1], output: 1 },

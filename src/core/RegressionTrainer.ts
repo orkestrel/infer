@@ -12,18 +12,12 @@ import { RegressionFit } from './RegressionFit.js'
 /**
  * Fits isolated deterministic predictors and streams immutable epoch snapshots.
  * @remarks
- * Each iterator owns its parameters. The caller supplies a real host yield and can abort.
+ * Each iterator owns its parameters. The defaults fit one 8-unit `tanh` layer, and a caller can abort.
  * @example Fit a line
  * ```ts
  * import { Regressor, RegressionTrainer } from '@orkestrel/learn'
  *
- * const trainer = new RegressionTrainer({
- * 	hidden: 0,
- * 	epochs: 1,
- * 	rate: 1,
- * 	decay: 0,
- * 	yield: () => new Promise<void>((resolve) => setTimeout(resolve, 0)),
- * })
+ * const trainer = new RegressionTrainer({ hidden: 0, epochs: 1, rate: 1, decay: 0 })
  * const steps = await Array.fromAsync(
  * 	trainer.fit([
  * 		{ input: [-1], output: -1 },
@@ -38,7 +32,7 @@ import { RegressionFit } from './RegressionFit.js'
 export class RegressionTrainer implements RegressionTrainerInterface {
 	readonly #settings: RegressionSettings
 
-	constructor(options: RegressionOptions) {
+	constructor(options?: RegressionOptions) {
 		this.#settings = resolveRegressionOptions(options)
 	}
 

@@ -1,5 +1,5 @@
 import { waitForDelay } from '@orkestrel/test'
-import { waitForTurn } from './setup.js'
+import { yieldRegressionTurn } from '@src/core'
 import { createCostFixture } from './setupBrowser.js'
 import { describe, expect, it } from 'vitest'
 
@@ -9,11 +9,11 @@ describe('event-loop turn in Chromium', () => {
 		const microtasks = Array.from({ length: 64 })
 			.reduce<Promise<void>>((chain) => chain.then(() => undefined), Promise.resolve())
 			.then(() => order.push('microtasks'))
-		await waitForTurn()
+		await yieldRegressionTurn()
 		order.push('turn')
 		const timer = waitForDelay(1).then(() => order.push('timer'))
 		await Array.from({ length: 5000 }).reduce<Promise<void>>(
-			(chain) => chain.then(waitForTurn),
+			(chain) => chain.then(yieldRegressionTurn),
 			Promise.resolve(),
 		)
 		order.push('turns')

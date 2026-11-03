@@ -65,7 +65,7 @@ export interface RegressionStep {
 }
 
 /**
- * Declares the host-owned yield between fitting epochs.
+ * Declares the yield awaited between fitting epochs.
  * @example
  * const yieldControl: RegressionYieldFunction = () => scheduler.yield()
  */
@@ -76,9 +76,9 @@ export type RegressionYieldFunction = () => Promise<void>
  * @remarks
  * Hidden is the hidden-unit count; zero fits a linear model. Epochs bounds updates.
  * Rate is the gradient step, seed fixes initialization, and decay penalizes weights.
- * Yield must return control to the host; a resolved promise alone does not paint.
+ * Yield defaults to `yieldRegressionTurn`; a replacement must return control to the host.
  * @example
- * const options: RegressionOptions = { hidden: 0, epochs: 80, yield: yieldControl }
+ * const options: RegressionOptions = { hidden: 0, epochs: 80 }
  */
 export interface RegressionOptions {
 	readonly hidden?: number
@@ -86,13 +86,13 @@ export interface RegressionOptions {
 	readonly rate?: number
 	readonly seed?: number
 	readonly decay?: number
-	readonly yield: RegressionYieldFunction
+	readonly yield?: RegressionYieldFunction
 }
 
 /**
  * Represents validated fitting settings with defaults resolved.
  * @example
- * const settings = resolveRegressionOptions({ yield: yieldControl })
+ * const settings = resolveRegressionOptions({ hidden: 0 })
  */
 export interface RegressionSettings {
 	readonly hidden: number

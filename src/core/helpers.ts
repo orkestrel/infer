@@ -13,12 +13,36 @@ import { REGRESSION_DEFAULTS, REGRESSION_LIMITS } from './constants.js'
 import { RegressionError, isRegressionError } from './errors.js'
 
 /**
+ * Yields one event-loop turn, without the minimum delay a host timer adds.
+ * @remarks
+ * A long fit awaits this between epochs, so a timer's minimum delay would measure the host's clock
+ * instead of the fit. Pending host timers and abort signals still run between turns.
+ * @example
+ * await yieldRegressionTurn()
+ */
+export function yieldRegressionTurn(): Promise<void> {
+	return new Promise((resolve) => {
+		const { port1, port2 } = new MessageChannel()
+		port1.addEventListener(
+			'message',
+			() => {
+				port1.close()
+				resolve()
+			},
+			{ once: true },
+		)
+		port1.start()
+		port2.postMessage(undefined)
+	})
+}
+
+/**
  * Resolves and validates fitting controls without retaining the options record.
  * @throws {RegressionError} Thrown when a setting exceeds its declared range.
  * @example
- * resolveRegressionOptions({ hidden: 0, yield: yieldControl }).hidden // 0
+ * resolveRegressionOptions({ hidden: 0 }).hidden // 0
  */
-export function resolveRegressionOptions(options: RegressionOptions): RegressionSettings {
+export function resolveRegressionOptions(options: RegressionOptions = {}): RegressionSettings {
 	try {
 		const {
 			hidden = REGRESSION_DEFAULTS.hidden,
@@ -26,7 +50,7 @@ export function resolveRegressionOptions(options: RegressionOptions): Regression
 			rate = REGRESSION_DEFAULTS.rate,
 			seed = REGRESSION_DEFAULTS.seed,
 			decay = REGRESSION_DEFAULTS.decay,
-			yield: yieldControl,
+			yield: yieldControl = yieldRegressionTurn,
 		} = options
 		const settings = {
 			hidden,
@@ -55,17 +79,14 @@ export function resolveRegressionOptions(options: RegressionOptions): Regression
 			typeof settings.yield !== 'function'
 		) {
 			throw new RegressionError(
-				'Use bounded integer dimensions, positive rate, and a host yield function.',
+				'Use bounded integer dimensions, a positive rate, and a yield function.',
 				'OPTIONS',
 			)
 		}
 		return Object.freeze(settings)
 	} catch (error) {
 		if (isRegressionError(error)) throw error
-		throw new RegressionError(
-			'Expected readable fitting options and a host yield function.',
-			'OPTIONS',
-		)
+		throw new RegressionError('Expected readable fitting options.', 'OPTIONS')
 	}
 }
 
@@ -113,7 +134,7 @@ export function computeRegressionWeight(
  * @remarks
  * Pass validated settings and observations captured by cloneRegressionSamples.
  * @example
- * const artifact = buildRegression(samples, resolveRegressionOptions({ yield: yieldControl }))
+ * const artifact = buildRegression(samples, resolveRegressionOptions())
  */
 export function buildRegression(
 	samples: readonly RegressionSample[],

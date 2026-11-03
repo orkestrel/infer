@@ -12,7 +12,7 @@ The following table is checked against the core declarations and their doc block
 
 | Name                         | Kind      | Signature                                                                            | Summary                                                                              |
 | ---------------------------- | --------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------ |
-| `REGRESSION_DEFAULTS`        | const     | `Readonly<{ hidden: 8; epochs: 160; rate: 0.03; seed: 20261102; decay: 0.0001; }>`   | Supplies fitting defaults used when an option is absent.                             |
+| `REGRESSION_DEFAULTS`        | const     | `Readonly<{ hidden: 8; epochs: 2000; rate: 0.1; seed: 20261102; decay: 0.0001; }>`   | Supplies fitting defaults used when an option is absent.                             |
 | `REGRESSION_ERROR_BRAND`     | const     | `unique symbol`                                                                      | Identifies errors across installed copies and module formats.                        |
 | `REGRESSION_ERROR_CODES`     | const     | `readonly ["INPUT", "ARTIFACT", "OPTIONS", "NUMERIC"]`                               | Lists the machine-readable reasons a numerical boundary can refuse work.             |
 | `REGRESSION_LIMITS`          | const     | `Readonly<{ features: 64; hidden: 64; epochs: 10000; samples: 10000; }>`             | Bounds the predictor shape and the work admitted by one fit.                         |
@@ -21,15 +21,15 @@ The following table is checked against the core declarations and their doc block
 | `RegressionErrorCode`        | type      | `(typeof REGRESSION_ERROR_CODES)[number]`                                            | Names a refused input, artifact, setting, or numerical result.                       |
 | `RegressionEvaluation`       | interface | `{ input, hidden, output }`                                                          | Represents normalized features, hidden activations, and a normalized output.         |
 | `RegressionGradient`         | interface | `{ hidden, output }`                                                                 | Represents derivatives for every fitted weight and intercept.                        |
-| `RegressionOptions`          | interface | `{ hidden?, epochs?, rate?, seed?, decay?, yield }`                                  | Configures deterministic batch fitting and its cooperative scheduling boundary.      |
+| `RegressionOptions`          | interface | `{ hidden?, epochs?, rate?, seed?, decay?, yield? }`                                 | Configures deterministic batch fitting and its cooperative scheduling boundary.      |
 | `RegressionSample`           | interface | `{ input, output }`                                                                  | Represents a finite feature vector and its scalar target.                            |
 | `RegressionScale`            | interface | `{ mean, deviation }`                                                                | Represents the location and positive scale fitted from training observations.        |
 | `RegressionSettings`         | interface | `{ hidden, epochs, rate, seed, decay, yield }`                                       | Represents validated fitting settings with defaults resolved.                        |
 | `RegressionStep`             | interface | `{ epoch, loss, artifact }`                                                          | Represents an epoch's normalized mean half-squared loss and owned artifact.          |
-| `RegressionTrainer`          | class     | `new (options: RegressionOptions) => RegressionTrainerInterface`                     | Fits isolated deterministic predictors and streams immutable epoch snapshots.        |
+| `RegressionTrainer`          | class     | `new (options?: RegressionOptions) => RegressionTrainerInterface`                    | Fits isolated deterministic predictors and streams immutable epoch snapshots.        |
 | `RegressionTrainerInterface` | interface | `{ fit() }`                                                                          | Declares a stream of completed fitting epochs with optional cancellation.            |
 | `RegressionUnit`             | interface | `{ weights, bias }`                                                                  | Represents an affine unit's ordered coefficients and intercept.                      |
-| `RegressionYieldFunction`    | type      | `() => Promise<void>`                                                                | Declares the host-owned yield between fitting epochs.                                |
+| `RegressionYieldFunction`    | type      | `() => Promise<void>`                                                                | Declares the yield awaited between fitting epochs.                                   |
 | `Regressor`                  | class     | `new (artifact: unknown) => RegressorInterface`                                      | Owns a frozen scalar predictor and restores its fitted target scale.                 |
 | `RegressorInterface`         | interface | `{ artifact, predict() }`                                                            | Declares immutable prediction and artifact access.                                   |
 | `buildRegression`            | function  | `(samples: readonly RegressionSample[], settings: RegressionSettings) => Regression` | Builds normalization and initial coefficients from owned compatible observations.    |
@@ -46,7 +46,8 @@ The following table is checked against the core declarations and their doc block
 | `isRegressionSample`         | function  | `(value: unknown) => value is RegressionSample`                                      | Checks whether a sample contains a bounded dense input and finite target.            |
 | `isRegressionScale`          | function  | `(value: unknown) => value is RegressionScale`                                       | Checks whether a scale contains a finite mean and a positive finite deviation.       |
 | `isRegressionUnit`           | function  | `(value: unknown) => value is RegressionUnit`                                        | Checks whether an affine unit contains dense finite coefficients.                    |
-| `resolveRegressionOptions`   | function  | `(options: RegressionOptions) => RegressionSettings`                                 | Resolves and validates fitting controls without retaining the options record.        |
+| `resolveRegressionOptions`   | function  | `(options?: RegressionOptions) => RegressionSettings`                                | Resolves and validates fitting controls without retaining the options record.        |
+| `yieldRegressionTurn`        | function  | `() => Promise<void>`                                                                | Yields one event-loop turn, without the minimum delay a host timer adds.             |
 
 ## Methods
 
@@ -70,11 +71,19 @@ Training standardizes each feature and the scalar target using the training rows
 
 The trainer yields epoch zero before updates and one snapshot after every completed epoch. Each fit owns its samples and parameters. Earlier artifacts remain unchanged when the fit advances. The same samples, seed, options, and arithmetic produce the same weights; real timing observations vary between runs.
 
-Supply a yield callback that returns control to the host. A resolved promise alone does not let a browser paint. Cancellation is checked before the fit and between epochs; a single synchronous epoch is not interrupted. Keep dataset size and width within the declared limits.
+With no options, the trainer fits one 8-unit `tanh` layer for 2000 epochs at rate 0.1. On a logarithmic cost target, these settings beat a fitted threshold on fresh real tasks, measured on one host over five tasks. Set `hidden` to 0 for a linear model when the decision boundary is a straight line.
+
+Between epochs the trainer awaits `yieldRegressionTurn`, which returns control to the host's event loop without a timer's minimum delay. A zero-delay timer measured 15.4 ms per call on a Windows host, which would add about 30 seconds of idle waiting to a default fit. Supply your own yield to pace a fit differently; a replacement must return control to the host, because a resolved promise alone does not let a browser paint or an abort arrive. Cancellation is checked before the fit and between epochs; a single synchronous epoch is not interrupted. Keep dataset size and width within the declared limits.
 
 Prediction validates feature length and finite values. Importing an artifact through the predictor validates its version and dimensions, copies the data, and freezes the owned model. JSON serialization preserves the artifact's parameters and normalization state. Numeric overflow is refused with a coded error; the core does not silently turn an invalid numerical result into a prediction.
 
 The core does not learn categorical semantics, tokenize language, discover features, or estimate uncertainty. The application owns feature meaning, target transforms, split policy, scheduling, and persistence.
+
+## Fit a cost
+
+Fit a positive cost on its natural logarithm with `Math.log`. A change of unit then only shifts the target, which training's normalization removes, so the fitted model's choices do not depend on whether you measure in milliseconds or microseconds. `Math.log1p` does not have this property: it flattens costs much smaller than 1, so the same data can fit differently in another unit. Convert a prediction back with `Math.exp`, or compare predicted logarithms directly when you only need the cheaper option.
+
+Build one `Regressor` and reuse it. Importing an artifact validates, copies, and freezes it, which takes far longer than a prediction: about 200 µs against about 4 µs per prediction for the default width, measured on one host.
 
 ## Examples
 
@@ -85,13 +94,7 @@ The following example fits a line in one full-batch step. Its exact inputs make 
 ```ts
 import { Regressor, RegressionTrainer } from '@orkestrel/learn'
 
-const trainer = new RegressionTrainer({
-	hidden: 0,
-	epochs: 1,
-	rate: 1,
-	decay: 0,
-	yield: () => new Promise<void>((resolve) => setTimeout(resolve, 0)),
-})
+const trainer = new RegressionTrainer({ hidden: 0, epochs: 1, rate: 1, decay: 0 })
 const steps = await Array.fromAsync(
 	trainer.fit([
 		{ input: [-1], output: -1 },
