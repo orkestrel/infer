@@ -98,3 +98,9 @@ Written before data.
 ## Budget
 
 One process at a time, with a 30-minute cap on the battery. When the pilot's measured fit time puts the battery past that cap, cut seeds first, and record the cut.
+
+## Settings fixed before battery data
+
+- **Longer fit.** 1000 epochs at rate 0.1, for `linear+` and `dense+`. The pilot ran on a development surface outside the battery, at 54 rows with noise sigma 0.25, over 3 seeds. Mean regret percent there, `linear` then `dense`: 68.51 and 7.50 at the shipped 160 epochs and rate 0.03; 0.11 and 0.35 at the chosen setting. Every setting at 1000 epochs or more reads 0.70 or below, except rate 0.3 at 4000 epochs, where `dense` reads 1.89. Rate 0.3 degrades `dense` with length, so the choice stays at rate 0.1, at the fewest epochs that reach the `linear` floor of 0.11.
+- **Seeds, recorded cut.** Measured fit cost puts 5 seeds on the synthetic populations at about 48 minutes, so they run 3 seeds, at about 29 minutes. The real populations decide the ruling, are cheaper, and keep 5 seeds, at about 10 minutes, as a separate run.
+- **Real cost unit.** Real costs enter the fits in microseconds. The regressors train on `log1p` of the cost, which flattens sub-millisecond values to near zero, so milliseconds would handicap them by unit alone. The other arms do not depend on scale. The real populations also run once in milliseconds, as a sensitivity reading that takes no part in the ruling.
