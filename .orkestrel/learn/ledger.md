@@ -62,3 +62,4 @@ One row per dispatched unit and per user ruling on routing or scope. The carrier
 | 2026-11-04 | independent read of `qualifier`, `rater`, and `interpret`: three High rows on `interpret`, run by the design session | `reviewer`, Codex GPT-6 Astra | `family-audit-verdict.md` |
 | 2026-11-04 | family-fix: rows 1, 2, 3, 5, and 6 of that read, on `interpret` | `astra`, Codex GPT-6 Astra | `family-audit-verdict.md` |
 | 2026-11-04 | one pass on `reason`'s one settle loop at `3b2366d` | `reviewer`, Codex GPT-6 Astra | the commit that closes it |
+| 2026-11-04 | contract-shape: how `contract` publishes what a nested `shape` is | `analyst`, Codex GPT-6 Astra | `plan.md` § Sequence, until its ruling lands |
