@@ -51,7 +51,32 @@ The rows cost 16 right cases for 24 fewer latent ones, each scored as its own co
 
 The broad gate removed 16 more latent cases, and it asked on 49 facts that were correct, six of them with no correction in the truth, so the ruling narrowed it. The adjacency preference scored worse than the article rule alone.
 
-**Latent is the number to watch without a reader.** A latent case holds a wrong field behind a question. Answering that question closes it, and the wrong field then reaches the decision, so 71 of 1,200, or 5.9 percent, is where the reader-free route starts against bar 2's 1 percent of wrong decisions accepted. A wrong field does not always change a decision, and these recipes only sum their fields, so this is no reading of bar 2. M3 reads that. What remains in it: "1,861,800 copies — wait, 1,451,900" holds the first number, because `wait` is not one of the gate's corrections, and row 9 exposed this one. "380 watts — wait, no, 540" holds 380 the same way. "116 panels, and each panel is 440 watts" still claims `panels: 440`, and "17 panels … though we first planned 31 panels" holds 31.
+## After rows 10, 11, and 12
+
+Read on `interpret` `f65b39e`, and read again by a session that did not write the rows, which matched on every row. These are the last reading changes on `interpret` before M3, each kept by a rule set before its run. Row 10, no carrying by default, moves no column, because the scorer builds a fresh instance per message.
+
+| Column | Right | Asked | Latent | Keep rule, and how it read |
+| --- | --- | --- | --- | --- |
+| Rows 7, 8, and 9, and row 10 | 34 | 1,166 | 71 | |
+| An alias of several words claims as an exact token sequence, kept | 35 | 1,165 | 71 | At most 1 latent value per 3 right gained. It gained one net and added none. |
+| `wait` counts as a correction, kept | 34 | 1,166 | 68 | At most 3 correct facts asked per latent value removed. It removed 3 and asked on none. |
+| Both | 35 | 1,165 | 68 | |
+
+| Corpus, writer | Right | Asked | Silent | Latent |
+| --- | --- | --- | --- | --- |
+| r1 grok | 10 | 230 | 0 | 32 |
+| r1 haiku | 6 | 234 | 0 | 4 |
+| c1 grok | 6 | 114 | 0 | 0 |
+| c1 haiku | 7 | 113 | 0 | 1 |
+| c2 grok | 4 | 116 | 0 | 1 |
+| c2 haiku | 2 | 118 | 0 | 14 |
+| c3 grok | 0 | 120 | 0 | 13 |
+| c3 haiku | 0 | 120 | 0 | 3 |
+| All 1,200 | 35 | 1,165 | 0 | 68 |
+
+**A count is no column.** 556 of the 1,200 messages contain a multi-word alias, and 46 of the 141 aliases are multi-word, which suggested that claiming them would move `right` a long way. It gained one net, three on r1 and two lost on c1 haiku, and it restores none of the individual cases row 9 cost. It stays, because an alias an author declares should claim, and it added no latent value. Do not quote the usage count as what the alias is worth.
+
+**Latent is the number to watch without a reader.** A latent case holds a wrong field behind a question. Answering that question closes it, and the wrong field then reaches the decision, so 68 of 1,200, or 5.7 percent, is where the reader-free route starts against bar 2's 1 percent of wrong decisions accepted. A wrong field does not always change a decision, and these recipes only sum their fields, so this is no reading of bar 2. M3 reads that. `plan.md` D22 holds what stays in it by the design session's stop: "116 panels, and each panel is 440 watts" still claims `panels: 440`, and "17 panels … though we first planned 31 panels" holds 31.
 
 ## The first readings
 
