@@ -13,3 +13,4 @@ A row leaves this list when a fix lands after M3 shows it costs decisions, or wh
 | `years 3 at most`, `years 3 to start`, `years 3 of them`, `years 3 is wrong` | claims 3 | `at`, `to`, `of`, and `is` are unconditional links | the same |
 | `years 3, months`, `years 3 (months)`, `years 3 - months`, `amount 3 (million)`, `amount 50000/month`, `years 3 / 12`, `years 3+` | claims the digit | punctuation breaks the following-word test, D25's cause | the same |
 | `amount 3%`, `amount 3 percent`, `amount 3 €`, `amount 3€` | claims 3, where `€3` refuses | a unit in or after the token, which the reader reads and the claim doesn't check | the same |
+| `amount 50000 income 120000` | asks for both, a right answer that asks | `income` sits equally close to each number, so the tie rule refuses both, and asking holds no wrong value | the design session, on the two laws |
