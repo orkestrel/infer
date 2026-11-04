@@ -13,6 +13,20 @@ Build the small composition: one shape, bundle validation, reader proposals, pro
 5. **Read fields.** Replace the static guard that requires every read field with the engine's reached-field faults. Required shape fields still block at the door, and missing information follows `incomplete` (`plan.md` O22).
 6. **Superseded values.** Ask when every occurrence supporting a proposed value is explicitly superseded: an earlier number before `sorry` or `hang on`, or right after `used to be` or `used to cost`. Ask, and never substitute the rival value.
 
+## The skeleton's rulings
+
+The design session ruled these on 2026-11-04, on what `research/skeleton.md` found.
+
+- **The call.** `decide` and `answer` return promises from the first build, so the reader arrives without a change to the call.
+- **Three forms.** A result is decided, asked, or undecided. `undecided` carries `reasons`, for an authority's limit, a run that fails on anything but an input, and a person choosing "none of these". `submitted` on a referral stays a decision.
+- **Selection.** `decide(message, { recipe })` is the explicit selection in § Build item 1. A one-recipe model selects nothing implicitly, so off-topic text still reaches "none of these", and a host that knows its decision passes `recipe`. The question names recipes, not domains.
+- **The recipe form derives only.** Anything it cannot derive without guessing stays declared. If that keeps a decision above bar 1's 40 lines, the count and the lines go to the design session, which rules on the bar. No guess is added to meet it.
+- **Read fields.** § Build item 5 builds no guard, because no family code holds one. Reached-field faults become questions.
+- **An asked result is input.** A host or browser may hold it between calls, so it is plain JSON that crosses a contract, and `answer` derives everything again from the message and the validated answers. An edited value in it cannot decide anything.
+- **An answer clears nothing it was not asked.** A latent wrong value stays visible in `basis` after answers close the question.
+- **`interpret` stops carrying by default.** `family-audit-verdict.md` row 10 holds this. The model passes `history: 0` until that build lands.
+- **The deletion.** Removing the regressor, `dense*`, and `app/` is the skeleton's last commit, on its own. The design session puts O21's condition to the user. If the user has not ruled by then, the other criteria still close.
+
 ## The reader's request
 
 The bundle takes an optional host function, shaped roughly `(request: { system, user, schema }) => Promise<string>`. This package takes no provider dependency. With no function supplied, `interpret` reads alone.
