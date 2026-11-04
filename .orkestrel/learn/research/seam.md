@@ -65,6 +65,43 @@ c2 and c3 are stress cells, not estimates of how often such text occurs: every m
 
 The form reader, `research/seam/forms.mjs`, changed after the writers ran, because it missed `half a dozen` and `a million and a half` and merged `per thousand` into the next number. It only names a cause, so it cannot move a case between right, asked, and silent, and R1's totals and form census did not change.
 
+## R2: one blind author's plain rule
+
+Read once on 2026-11-03, unchanged, by a rule the design session had a blind `opus` author write from `interpret` and R1's recipe file. The author disclosed reading that file's value ranges, writer wording, and task lines before a correction, so R1's rows flatter it, and c1 is the clean reading. Every writer is a language model. Silent rows in R1 and c1 were all read back, and every label held.
+
+| Corpus | Writer | Right | Asked | Silently wrong | `interpret` silent |
+| --- | --- | --- | --- | --- | --- |
+| R1, 240, recipes the author read | Grok | 149 | 83 | 8 (3.3%) | 129 (53.8%) |
+| R1, 240, recipes the author read | Haiku | 150 | 82 | 8 (3.3%) | 170 (70.8%) |
+| c1, 120, recipes it never saw | Grok | 21 | 80 | 19 (15.8%) | 93 (77.5%) |
+| c1, 120, recipes it never saw | Haiku | 27 | 72 | 21 (17.5%) | 85 (70.8%) |
+
+It misses both bars, at most 0.5 percent silent and at most 15 percent asked, and asked is 56 to 63 percent on c1 with nothing dropped. On c1 the rule's output is the same against 3 and 9 recipes, because its recipe choice is right on all 120, though the cell's task lines name their domains, which makes that choice easy.
+
+Across R1 and c1, 50 of 56 silent rows are one mechanism: an optional field keeps its default while the message states its value. The field differs by recipe. The rule almost never assigns a wrong number.
+
+These two cells are conditional, not rates, because every message in them is the hard kind.
+
+| c2 by written form, facts read alone | Right | Asked | Silent | Took a misread of its own form |
+| --- | --- | --- | --- | --- |
+| Rule, shorthand, Grok 30 | 12 | 18 | 0 | 0 |
+| Rule, shorthand, Haiku 136 | 39 | 97 | 0 | 0 |
+| Rule, word, Grok 437 | 259 | 150 | 28 | 0 |
+| Rule, word, Haiku 196 | 111 | 66 | 19 | 0 |
+| `interpret`, shorthand, Grok 30 | 0 | 15 | 15 | 4 |
+| `interpret`, shorthand, Haiku 136 | 0 | 69 | 67 | 13 |
+| `interpret`, word, Grok 437 | 0 | 340 | 97 | 0 |
+| `interpret`, word, Haiku 196 | 0 | 89 | 107 | 0 |
+
+| c3 by shape, the corrected field, 30 a shape | Rule, Grok: current, asked, previous, other | Rule, Haiku | `interpret`, Grok | `interpret`, Haiku |
+| --- | --- | --- | --- | --- |
+| `old-then-new` | 0, 30, 0, 0 | 1, 27, 1, 1 | 9, 2, 13, 6 | 11, 0, 3, 16 |
+| `new-then-old` | 0, 30, 0, 0 | 2, 27, 0, 1 | 21, 0, 5, 4 | 8, 0, 3, 19 |
+| `self-correction` | 0, 19, 11, 0 | 0, 25, 5, 0 | 6, 0, 18, 6 | 8, 0, 2, 20 |
+| `comparison` | 0, 25, 5, 0 | 2, 27, 1, 0 | 5, 0, 13, 12 | 4, 0, 4, 22 |
+
+The rule keeps no last number: it asks on corrections, and it leaks only where a correction carries no change word it knows. It reads no whole case right in c3, because another field also asks.
+
 ## Whether a head compiles to a `QuantitativeDefinition`
 
 Hand-set weights from exact integer arithmetic, not a fit. Same 4000 subjects on Node 26 and Chromium 156. Firefox and WebKit are unread.
