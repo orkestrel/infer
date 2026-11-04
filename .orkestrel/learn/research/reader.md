@@ -56,6 +56,15 @@ Listing each recipe's field names in the choice list, as `- solar: Solar install
 
 Right and silent both rise, because more messages reach the fill. This is development-set evidence, with the same limits as every reading here. The recipe rule's figures in § The recipe rule predate this prompt.
 
+Split on the saved rows, that silent column is two things: a wrong answer delivery accepts, and a latent error behind a question that blocks delivery. Each row sums to 1,200 messages.
+
+| Whole route, field names listed | Right | Asked | Accepted wrong | Latent |
+| --- | --- | --- | --- | --- |
+| Value checks | 631 | 477 | 61 | 31 |
+| The same plus `typed` | 530 | 638 | 11 | 21 |
+
+Quote the accepted count as the wrong answers delivered, 0.9 percent under `typed`, with the latent count beside it, because a latent error can survive a clarification turn. This scorer counts a wrong unasked field even when a question blocks delivery, so it hides nothing behind a question. The scorer in `research/refusal.md` returned `asked` before reading field values, which is why that file carries its own latent count.
+
 ## A third vendor, unseen
 
 A third vendor's writer wrote 240 messages across c1 and c3, and nothing was tuned on them. Through the same route, `typed` reads 47.9 right, 50.4 asked, and 1.7 silent, with 2 of 240 wrong answers accepted. The value checks read 55.4, 37.1, and 7.5, with 16 accepted. Recipe choice reads 220 right, 20 wrong, and 0 `none`. The checks held on writing nothing here was built on.

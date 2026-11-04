@@ -61,6 +61,7 @@ One row per dispatched unit and per user ruling on routing or scope. The carrier
 | 2026-11-04 | gates for `reason`, `qualifier`, `rater`, and `program`, 20 read bare, all exit 0 | `verifier`, Codex GPT-6 Luna | `reason` `64289bf`; `qualifier` `a2fc74e`; `rater` `ec9e642`; `program` `1c744e8` |
 | 2026-11-04 | `program`'s one review on numbered claims, and a re-audit of `reason`'s repaired settle-loop claims | `reviewer`, Codex GPT-6 Astra | the commits that close them |
 | 2026-11-04 | gates for `reason`, then `program` and `interpret`, read bare, all exit 0 | `verifier`, Codex GPT-6 Luna | `reason` `2e93149`; `program` `11033b8`; `interpret` `0e776fd` |
+| 2026-11-04 | brief-write: the settled ruling in `brief`; and rows 7, 8, and 9 on `interpret`, the last on its assignment | `astra`, Codex GPT-6 Astra | `family-audit-verdict.md`; the commits that close them |
 | 2026-11-04 | the user withdrew the deferral of `contract`'s nested `shape` gap: it lands in this wave, in parallel | user | `plan.md` O26 |
 | 2026-11-04 | independent read of `qualifier`, `rater`, and `interpret`: three High rows on `interpret`, run by the design session | `reviewer`, Codex GPT-6 Astra | `family-audit-verdict.md` |
 | 2026-11-04 | family-fix: rows 1, 2, 3, 5, and 6 of that read, on `interpret` | `astra`, Codex GPT-6 Astra | `family-audit-verdict.md` |

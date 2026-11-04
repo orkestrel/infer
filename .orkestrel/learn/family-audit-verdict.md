@@ -2,7 +2,7 @@
 
 The design session's independent read of `qualifier` `32da0ee`, `rater` `fb78d84`, and `interpret` `5104318`, on 2026-11-04. Delete this file when its last row closes.
 
-The design session ruled the remedies. Each row takes a failing test first and a mutation probe on its load-bearing line. Rows 1, 2, 3, 5, and 6 landed in `interpret` `0e776fd`, each with both, and the design session's `orkestrel-falsify` round re-audits them. Delivery still carries 95 latent errors behind a question, as `research/refusal.md` § After the family read holds, and the design session rules on those next.
+The design session ruled the remedies. Each row takes a failing test first and a mutation probe on its load-bearing line. Rows 1, 2, 3, 5, and 6 landed in `interpret` `0e776fd`, each with both, and the design session's `orkestrel-falsify` round re-audits them. Delivery still carries 95 latent errors behind a question, as `research/refusal.md` § After the family read holds, so the design session ruled rows 7, 8, and 9, the last on `interpret`'s assignment before its falsify round. Each takes its own failing test, mutation probe, and column with the latent count beside silent.
 
 | Row | Severity | Finding | Remedy | State |
 | --- | --- | --- | --- | --- |
@@ -12,5 +12,8 @@ The design session ruled the remedies. Each row takes a failing test first and a
 | 4 | Medium | Definition contracts do not imply their guards. `shape: 42`, `null`, `{}`, and `{type:'nonsense'}` pass `is` and fail the guard, in all three packages, through `jsonShape()` in each `shapers.ts`. | Validate nested shape structure at the contract boundary, through what `contract` publishes (`plan.md` O26, which withdrew the design session's deferral). Until then, each contract states the gap in TSDoc and the guide, and a test pins it, `program` included. | open. `designs/shapeshape.md` holds the ruling, and its writer is building in `contract`. The statement and pin are committed in `reason`, `qualifier`, `rater`, `interpret`, and `program` as a stopgap, until each takes it up. |
 | 5 | Medium | A sole array mapping fills with no anchor: `calculate arithmetic 42` gives `{value:[42]}`. | Require an anchor before collecting. | landed |
 | 6 | Low | `ReadNumber.phoneLike` is a compound public member. | Rename it by `.claude/rules/names.md`, with the other names in one commit. | landed, with the other names |
+| 7 | High | An article links a number before its anchor, so `$125,000 a year` claims `year` and `term` holds `125000`. 61 of the 91 latent wrong fields hold another field's value. | An article is a link only when the number follows the anchor. Score that alone. Then, as its own column, prefer a directly adjacent number with no link word between, and a tie asks. Leave the second out if it adds nothing. | open |
+| 8 | High | Assignment ignores the reader's `suspect` and `changed` marks, so `73 panels, sorry, 71` holds `73`. 25 of the 91 hold a superseded value. | Ask on a number the reader marks so, and never substitute the rival value. If the broad marks over-ask on c3, narrow to the explicit corrections (`sorry`, `hang on`, `used to be`). | open |
+| 9 | High | A fuzzy alias claims, so `at age 6` holds `pages: 6`. | A fuzzy alias never claims. It may raise a question, and a value needs an exact alias. | open |
 
 Held in that read: the unread-referral path in `qualifier`, refused lines and totals in `rater`, low-confidence and unclaimed asks, recipe ties, and foreign flags.

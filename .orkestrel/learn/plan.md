@@ -46,8 +46,9 @@ Build a lightweight decision model similar to Jev: typed state and a closed cand
 | `program` built to the ruling, with `reason`'s settle-loop repair, `qualifier`, `rater`, and `interpret`'s family-read rows | committed 2026-11-04, each on a `verifier`'s bare gates, all exit 0. `program`'s one review and `reason`'s two rounds are closed, each repair with a mutation probe, and the design session's falsify round carries `reason`'s claims 1, 2, 3, and 7. | `reason` `2e93149`; `qualifier` `a2fc74e`; `rater` `ec9e642`; `program` `11033b8`; `interpret` `0e776fd`; `research/refusal.md` |
 | Study visit, owed by O23 | done by the design session, packed, with its independent read closed | `study` `957b58d` |
 | `contract`'s nested `shape` gap | reopened by O26, ruled on 2026-11-04, and its writer is building, in parallel with the catch-up | `designs/shapeshape.md`; § Sequence |
-| `brief`, the skeleton, and the re-pin of this package | not started | § Sequence |
-| Next action | start `brief`, read the mutation unit's report on the earlier repairs, and take the design session's rulings on the 95 latent errors. Keep each dependent on local builds under O24, with no bump, push, or publish. | O24; O25; O26 |
+| `brief` | its writer is building, from `BriefCompiler.ts:161` | § Sequence chunk 3 |
+| The skeleton and the re-pin of this package | not started | § Sequence |
+| Next action | read what `brief`'s writer, `interpret`'s writer on rows 7, 8, and 9, `contract`'s writer, and the mutation unit return, in the order they return, and gate each before its commit. Keep each dependent on local builds under O24, with no bump, push, or publish. | O24; O25; O26 |
 
 ## Rulings
 
