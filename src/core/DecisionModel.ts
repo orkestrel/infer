@@ -7,7 +7,13 @@ import type {
 } from './types.js'
 import type { EmitterInterface } from '@orkestrel/emitter'
 import type { JSONRecord } from '@orkestrel/contract'
-import type { Ambiguity, Entity, ExtractorInterface, Recipe } from '@orkestrel/interpret'
+import type {
+	Ambiguity,
+	Entity,
+	ExtractorInterface,
+	NumberRefusals,
+	Recipe,
+} from '@orkestrel/interpret'
 import type { ProgramInterface } from '@orkestrel/program'
 import type { Subject } from '@orkestrel/reason'
 import {
@@ -20,7 +26,7 @@ import {
 } from '@orkestrel/contract'
 import { Emitter } from '@orkestrel/emitter'
 import {
-	assignEntities,
+	compileEntities,
 	createClarifier,
 	createExtractor,
 	createGenerator,
@@ -187,7 +193,12 @@ export class DecisionModel implements DecisionModelInterface {
 			)
 		const normalized = createNormalizer().normalize(message).text
 		const numbers = scanNumbers(normalized)
-		const assigned = assignEntities(numbers, recipe.mappings, normalized, recipe.shape)
+		const { entities: assigned, refusals } = compileEntities(
+			numbers,
+			recipe.mappings,
+			normalized,
+			recipe.shape,
+		)
 		const entities = [
 			...assigned.filter((entity) => !Object.hasOwn(answers, entity.name)),
 			...Object.entries(answers).map(([name, value]): Entity => ({
@@ -216,7 +227,15 @@ export class DecisionModel implements DecisionModelInterface {
 				open.length === 0
 					? createGenerator().generate(clarified.entities, recipe).subject
 					: undefined
-			return this.#complete(message, recipe.id, answers, clarified.entities, open, subject)
+			return this.#complete(
+				message,
+				recipe.id,
+				answers,
+				clarified.entities,
+				open,
+				subject,
+				refusals,
+			)
 		} finally {
 			context.destroy()
 		}
@@ -229,10 +248,12 @@ export class DecisionModel implements DecisionModelInterface {
 		basis: readonly Entity[],
 		questions: readonly Ambiguity[],
 		subject: Subject | undefined,
+		refusals: NumberRefusals | undefined,
 	): DecisionModelResult {
 		if (questions.length > 0)
 			return {
 				status: 'asked',
+				...(refusals === undefined ? {} : { refusals }),
 				message,
 				recipe,
 				answers,
@@ -242,12 +263,18 @@ export class DecisionModel implements DecisionModelInterface {
 			}
 		const program = this.#programs.get(recipe)
 		if (program === undefined || subject === undefined)
-			return this.#refuse(message, ['No subject was produced.'])
+			return {
+				...this.#refuse(message, ['No subject was produced.']),
+				...(refusals === undefined ? {} : { refusals }),
+			}
 		const result = program.execute(subject)
 		const projected = projectProgramResult(result)
 		const reasons = buildDecisionModelReasons(result)
 		if (projected === undefined)
-			return this.#refuse(message, ['The program result could not cross JSON.'])
+			return {
+				...this.#refuse(message, ['The program result could not cross JSON.']),
+				...(refusals === undefined ? {} : { refusals }),
+			}
 		const selected = this.#recipes.find((candidate) => candidate.id === recipe)
 		if (
 			selected !== undefined &&
@@ -266,6 +293,7 @@ export class DecisionModel implements DecisionModelInterface {
 				answers,
 				basis,
 				questions: buildDecisionModelQuestions(selected, result.faults),
+				...(refusals === undefined ? {} : { refusals }),
 				reasons: buildDecisionModelReasons(result, result.faults),
 				result: projected,
 			}
@@ -273,6 +301,7 @@ export class DecisionModel implements DecisionModelInterface {
 		if (!result.success || result.decision === undefined)
 			return {
 				...this.#refuse(message, reasons),
+				...(refusals === undefined ? {} : { refusals }),
 				recipe,
 				answers,
 				basis,

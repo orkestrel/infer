@@ -1,6 +1,6 @@
 import type { JSONRecord, JSONValue, ObjectShape } from '@orkestrel/contract'
 import type { EmitterErrorHandler, EmitterHooks, EmitterInterface } from '@orkestrel/emitter'
-import type { Ambiguity, Entity } from '@orkestrel/interpret'
+import type { Ambiguity, Entity, NumberRefusals } from '@orkestrel/interpret'
 import type { Decision } from '@orkestrel/program'
 import type { QualificationDefinition } from '@orkestrel/qualifier'
 import type { RatingDefinition } from '@orkestrel/rater'
@@ -222,6 +222,7 @@ export interface DecisionModelResult {
 	readonly recipe?: string
 	readonly answers: JSONRecord
 	readonly basis: readonly Entity[]
+	readonly refusals?: NumberRefusals
 	readonly questions: readonly Ambiguity[]
 	readonly reasons: readonly string[]
 	readonly decision?: Decision

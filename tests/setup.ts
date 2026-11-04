@@ -1,4 +1,5 @@
 import type { CostCase, CostPair } from '@app/core'
+import type { NumberRefusals } from '@orkestrel/interpret'
 import type {
 	DecisionModelRecipe,
 	DecisionModelResult,
@@ -21,6 +22,62 @@ import {
 } from '@orkestrel/reason'
 import { collect } from '@orkestrel/test'
 import { createDecisionModel, RegressionError, RegressionTrainer, Regressor } from '@src/core'
+
+/** Supplies exact refusal evidence for the model's unchanged numeric reads. */
+export const DECISION_MODEL_REFUSAL_CASES: ReadonlyArray<readonly [string, NumberRefusals]> = [
+	[
+		'years 3 months',
+		{
+			items: [
+				{
+					text: '"3"',
+					start: 6,
+					end: 7,
+					reason: 'following-word',
+					word: '"months"',
+					field: 'years',
+				},
+			],
+			omitted: 0,
+		},
+	],
+	[
+		'amount 3 000 000',
+		{
+			items: [
+				{
+					text: '"3 000 000"',
+					start: 7,
+					end: 16,
+					reason: 'unreadable',
+					unreadable: 'grouping',
+					field: 'amount',
+				},
+			],
+			omitted: 0,
+		},
+	],
+	[
+		'loan: amount 50000 income 120000 years',
+		{
+			items: [
+				{ text: '"50000"', start: 13, end: 18, reason: 'anchor-tie', field: 'income' },
+				{ text: '"120000"', start: 26, end: 32, reason: 'anchor-tie', field: 'income' },
+			],
+			omitted: 0,
+		},
+	],
+	[
+		'value 25, sorry, 30',
+		{
+			items: [
+				{ text: '"25"', start: 6, end: 8, reason: 'correction', field: 'amount' },
+				{ text: '"30"', start: 17, end: 19, reason: 'unanchored' },
+			],
+			omitted: 0,
+		},
+	],
+]
 
 /** Supplies the ambiguous messages whose requested answers must close. */
 export const DECISION_MODEL_AMBIGUOUS_MESSAGES: readonly string[] = Object.freeze([

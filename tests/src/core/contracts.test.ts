@@ -12,6 +12,15 @@ describe('model result contract', () => {
 			expect(decisionModelResultContract.audit(transported)).toEqual([])
 			expect(decisionModelResultContract.is({ ...asked, answers: [] })).toBe(false)
 			expect(
+				decisionModelResultContract.is({ ...asked, refusals: { items: [], omitted: -1 } }),
+			).toBe(false)
+			expect(
+				decisionModelResultContract.is({
+					...asked,
+					refusals: { items: [{ text: '"3"', start: 0, end: 1, reason: 'invented' }], omitted: 0 },
+				}),
+			).toBe(false)
+			expect(
 				decisionModelResultContract.is({
 					...asked,
 					basis: [

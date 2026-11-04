@@ -18,10 +18,108 @@ import {
 	createFailedLoanRecipe,
 	createLoanRecipe,
 	DECISION_MODEL_AMBIGUOUS_MESSAGES,
+	DECISION_MODEL_REFUSAL_CASES,
 } from '../../setup.js'
 import { describe, expect, it } from 'vitest'
 
 describe('decision model', () => {
+	it.each(DECISION_MODEL_REFUSAL_CASES)(
+		'carries the exact refused numbers for %s',
+		async (message, refusals) => {
+			const model = createDecisionModel({
+				recipes: [{ ...createLoanRecipe(), aliases: { amount: ['value'] } }],
+			})
+			try {
+				const result = await model.decide(message, { recipe: 'loan' })
+				expect(result.status).toBe('asked')
+				expect(result.refusals).toEqual(refusals)
+			} finally {
+				model.destroy()
+			}
+		},
+	)
+	it('recomputes JSON-held refusals and omits them when an answer decides', async () => {
+		const model = createDecisionModel({ recipes: [createLoanRecipe()] })
+		try {
+			const asked = await model.decide('loan: amount 50000, income 120000, years 3 months')
+			expect(asked.status).toBe('asked')
+			expect(asked.refusals).toBeDefined()
+			const restored: unknown = JSON.parse(JSON.stringify(asked))
+			expect(decisionModelResultContract.is(restored)).toBe(true)
+			const answers = { amount: 50000, income: 120000, years: 3, collateral: 0 }
+			const answered = await model.answer(restored, answers)
+			expect(answered.status).toBe('decided')
+			expect(answered.decision).toBe('approved')
+			expect(Object.hasOwn(answered, 'refusals')).toBe(false)
+			const { refusals: _refusals, ...without } = asked
+			const forged = {
+				...asked,
+				refusals: {
+					items: [{ text: '"999"', start: 0, end: 1, reason: 'unanchored' }],
+					omitted: 77,
+				},
+			}
+			expect(await model.answer(forged, answers)).toEqual(await model.answer(without, answers))
+			const incomplete = await model.decide('years 3 months', { recipe: 'loan' })
+			const next = await model.answer(incomplete, { years: 3 })
+			expect(next.status).toBe('asked')
+			expect(next.refusals).toEqual(incomplete.refusals)
+		} finally {
+			model.destroy()
+		}
+	})
+	it('retains a stray refusal when an answered doubt reaches an authority limit', async () => {
+		const model = createDecisionModel({ recipes: [createLoanRecipe()] })
+		try {
+			const first = await model.decide(
+				'loan: amount 5000000, income 120000, years 3 months, collateral 50000; 99',
+			)
+			expect(first.status).toBe('asked')
+			const next = await model.answer(first, {
+				amount: 5000000,
+				income: 120000,
+				years: 3,
+				collateral: 50000,
+			})
+			expect(next.status).toBe('undecided')
+			expect(next.refusals).toEqual({
+				items: [
+					{
+						text: '"3"',
+						start: 43,
+						end: 44,
+						reason: 'following-word',
+						word: '"months"',
+						field: 'years',
+					},
+					{ text: '"99"', start: 71, end: 73, reason: 'unanchored' },
+				],
+				omitted: 0,
+			})
+			expect(next.reasons).toEqual(['The authority limit "cap" applies.'])
+		} finally {
+			model.destroy()
+		}
+	})
+	it('caps refused numbers and omits records when no read refused a number', async () => {
+		const model = createDecisionModel({ recipes: [createLoanRecipe()] })
+		try {
+			const capped = await model.decide('7; '.repeat(40), { recipe: 'loan' })
+			expect(capped.status).toBe('asked')
+			expect(capped.refusals?.items).toHaveLength(32)
+			expect(capped.refusals?.omitted).toBe(8)
+			const plain = await model.decide('loan: amount 50000, income 120000, years 3')
+			expect(plain.decision).toBe('approved')
+			const question = await model.decide('another request')
+			expect(question.status).toBe('asked')
+			const oversized = await model.decide('x'.repeat(INTERPRET_TEXT_LIMIT + 1))
+			expect(oversized.status).toBe('undecided')
+			for (const result of [plain, question, oversized])
+				expect(Object.hasOwn(result, 'refusals')).toBe(false)
+		} finally {
+			model.destroy()
+		}
+	})
 	it.each(['automatic', 'selected', 'answer'])(
 		'accepts the text limit and refuses one more unit through %s',
 		async (door) => {

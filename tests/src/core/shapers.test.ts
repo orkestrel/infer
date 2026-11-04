@@ -19,6 +19,7 @@ describe('model result shape', () => {
 				status: { enum: ['decided', 'asked', 'undecided'] },
 				decision: { enum: ['approved', 'denied', 'submitted'] },
 				basis: { type: 'array' },
+				refusals: { type: 'object' },
 				questions: { type: 'array' },
 			},
 		})

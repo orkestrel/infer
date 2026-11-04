@@ -8,7 +8,7 @@ import {
 	recordShape,
 	stringShape,
 } from '@orkestrel/contract'
-import { ambiguityShape, entityShape } from '@orkestrel/interpret'
+import { ambiguityShape, entityShape, numberRefusalsShape } from '@orkestrel/interpret'
 import { DECISIONS, programResultShape } from '@orkestrel/program'
 import { DECISION_MODEL_STATUSES } from './constants.js'
 
@@ -24,6 +24,7 @@ export const decisionModelResultShape: ContractShape = objectShape(
 		recipe: optionalShape(stringShape()),
 		answers: recordShape(jsonShape()),
 		basis: arrayShape(entityShape),
+		refusals: optionalShape(numberRefusalsShape),
 		questions: arrayShape(ambiguityShape),
 		reasons: arrayShape(stringShape()),
 		decision: optionalShape(literalShape(DECISIONS)),
