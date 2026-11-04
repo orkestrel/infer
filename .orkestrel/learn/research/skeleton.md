@@ -25,3 +25,16 @@ The run took about 1.9 ms per message with no reader, on Node, over 200 repeats 
 - **The answer to "which request" is no field.** It re-enters with a selection rather than going through an answer of `{ field: value }`.
 - **A decision takes 61 formatted lines today.** Bar 1 says under 40. The family's builders need a shape, the rules, the rulings, a rating, a program, an authority of one rule at least, and an `interpret` recipe with a mapping per field, a `definition` the model never runs, and domain words that sit in the extractor and not in the recipe. Reaching the bar means this package's recipe form derives those, and M1 measures it.
 - **No browser run.** The sketch asked for Chromium, and `workspace.md` gives a browser test project only to a workspace with a browser environment. The user ruled it out (`plan.md` O29): the package is environment agnostic, so it lives in core, and a browser or server face appears only at a seam that truly needs one.
+
+## Comparing an import's cost on a loaded host
+
+A number from another moment can't say what a change cost. `reason` read 37.57 ms on the new `contract`, past a 35 ms line set earlier against a 33.5 ms baseline, and that looked like a regression from the change. Run side by side, 25 interleaved fresh processes per row in one lane ticket, with the same `reason` build, so host load falls on each row alike:
+
+| Target | Median | Min | Max |
+| --- | --- | --- | --- |
+| `reason`, old `contract` `4dff475` | 35.78 ms | 34.50 | 57.50 |
+| `reason`, new `contract` `32b987b` | 36.68 ms | 35.30 | 48.71 |
+| `contract` `4dff475` alone | 10.03 ms | 9.53 | 17.05 |
+| `contract` `32b987b` alone | 10.12 ms | 9.66 | 12.90 |
+
+The change adds about 0.9 ms, 2.5 percent. The old build reads 35.78 ms on this host today, so the line was calibrated on a quieter moment, and the first reading's rise was mostly host load. The method, for the debrief's record under `plan.md` O32: on a loaded host, compare builds interleaved in one ticket, and don't compare against a number from another moment.
