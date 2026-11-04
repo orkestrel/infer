@@ -47,6 +47,10 @@ The declaration compiles to the same full recipe the model accepts. It derives r
 
 The shorthand provides restriction and referral rules only. For a condition, multiple rating factors, several lines, or an authority limit on another field, construct a full `DecisionModelRecipe` with the family builders. No additional shorthand is implied. Generated conclusions and a disabled cap remain technical evidence in `result`; they do not supply reasons, basis values, or question text. Messages retain the family's `{{field}}` interpolation.
 
+`total` names the number the limit applies to, for one message, and past it the result is `undecided` with a sentence stating the limit. A restriction that is met denies, and a referral that is met returns the decision `submitted`. When no rule is met, the request is approved.
+
+All of a rule's premises must hold, and `above` and `below` are strict. A rule that reaches an optional field no one stated asks for it, rather than counting it as false or as zero, so the loan above asks for `collateral` on a large amount. A rule that never reaches it asks nothing, so a small loan decides without it.
+
 ## Decide an equipment loan
 
 Pass the preceding recipe to a model and answer the questions it returns.

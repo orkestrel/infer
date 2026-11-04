@@ -38,3 +38,11 @@ A number from another moment can't say what a change cost. `reason` read 37.57 m
 | `contract` `32b987b` alone | 10.12 ms | 9.66 | 12.90 |
 
 The change adds about 0.9 ms, 2.5 percent. The old build reads 35.78 ms on this host today, so the line was calibrated on a quieter moment, and the first reading's rise was mostly host load. The method, for the debrief's record under `plan.md` O32: on a loaded host, compare builds interleaved in one ticket, and don't compare against a number from another moment.
+
+## Reading the recipe with nothing else
+
+Bar 1's second half, read on `learn` `8d4ac62`. A fresh reader on another engine got the 30 lines of the loan's declaration and six messages, with no file and no guide, and said what each returns. It reached the right direction on all six: approved at 80 percent, denied at 85 percent twice, sent for review at 75 percent, asks for collateral at 65 percent, and, on an amount past the limit, "can't decide or declined" at 45 percent, where the model returned `undecided`. The design session read bar 1 as met.
+
+It named three things it had to guess, which the guide now states: what `total` and `limit` mean and what a breach returns, what a missing optional field does inside a rule, and the outcome vocabulary, including what happens when nothing is met.
+
+**A leak test must read what a person reads.** The sixth answer read `The authority limit "cap" applies.`, and the author never wrote `cap`. The form's brief forbade a generated key reaching a person, and its test checked for the key's prefix, so it passed. The reader found it in one run. `createRecipe` now gives its limit a sentence. For the debrief's record under `plan.md` O32: state such a test as what appears in the text a person reads, not as the absence of one known string.
