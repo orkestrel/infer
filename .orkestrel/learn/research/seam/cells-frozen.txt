@@ -10,3 +10,9 @@ c7988b8e85e3aff8 *tmp/cells/c2/truth.json
 73993b2b83b06ee1 *tmp/cells/c3/truth.json
 c8f4eabe1f7e8964 *tmp/cells/c3/cases.json
 1d132f45cea93cda *tmp/r1/forms.mjs
+
+The form reader was changed once, after the writers ran and before any decider. The digest above is the frozen
+version. It missed faithful text (half a dozen, a million and a half, a dollar a copy) and merged per thousand into
+the next number, which the census showed. It only names a cause, so it cannot move a case between right, asked, and
+silent, and R1's totals and form census did not change. Every other digest above held.
+61c8aeae565d9535 *tmp/r1/forms.mjs (version 2)

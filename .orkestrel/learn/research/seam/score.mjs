@@ -17,9 +17,18 @@ const flag = (name) => {
 }
 const cell = flag('--cell')
 const rulePath = flag('--rule')
+// --all gives a decider every recipe, R1's six first, as a host holding many would. Scoring stays on the corpus's own truth.
+const all = args.includes('--all')
+if (all) args.splice(args.indexOf('--all'), 1)
 const writers = args
 const folder = cell === undefined ? 'tmp/r1' : `tmp/cells/${cell}`
-const { ACTIONS, DOMAINS, RECIPES, SPECS } = await import(cell === undefined ? './recipes.mjs' : '../cells/recipes.mjs')
+const sets = all
+	? [await import('./recipes.mjs'), await import('../cells/recipes.mjs')]
+	: [await import(cell === undefined ? './recipes.mjs' : '../cells/recipes.mjs')]
+const ACTIONS = Object.assign({}, ...sets.map((set) => set.ACTIONS))
+const DOMAINS = Object.assign({}, ...sets.map((set) => set.DOMAINS))
+const RECIPES = sets.flatMap((set) => set.RECIPES)
+const SPECS = sets.flatMap((set) => set.SPECS)
 const truth = JSON.parse(readFileSync(`${folder}/truth.json`, 'utf8'))
 const specs = new Map(SPECS.map((spec) => [spec.id, spec]))
 
@@ -77,6 +86,26 @@ function normalizeRule(result) {
 	const recipe = typeof result?.recipe === 'string' ? result.recipe : result?.recipe?.id
 	const asks = (result?.asks ?? []).map((ask) => (typeof ask === 'string' ? ask : String(ask?.field ?? ask?.id ?? ask)))
 	return { recipe, subject: result?.subject ?? undefined, asks, failures: [], details: {}, intent: undefined }
+}
+
+// Reads each stated fact on its own, by the form it was written in. A miss that asks is the correct outcome for a form
+// a reader cannot parse; a value taken from a misread of its own form is the silent wrong the cell exists to find.
+function fieldOutcomes(entry, scored, text) {
+	const forms = readForms(text)
+	const spec = specs.get(entry.recipe)
+	return entry.facts.map((fact) => {
+		const form = scored.factForms.find((one) => one.field === fact.field)?.form ?? 'unfound'
+		const raws = forms.filter((one) => one.form === 'shorthand' && one.value === fact.value).map((one) => one.raw)
+		if (scored.outcome === 'threw') return { form, outcome: 'threw' }
+		if (scored.subject === undefined || scored.recipeId === undefined) return { form, outcome: 'asked', why: 'no-subject' }
+		if (scored.recipeId !== entry.recipe) return { form, outcome: scored.outcome === 'silent' ? 'silent' : 'asked', why: 'wrong-recipe' }
+		if ((scored.ambiguities ?? []).includes(fact.field)) return { form, outcome: 'asked', why: 'asked-this-field' }
+		const got = scored.subject[fact.field]
+		if (Object.is(got, fact.value)) return { form, outcome: 'right' }
+		const absent = spec.fields.find((field) => field.entity === fact.field)?.default
+		const why = raws.includes(got) ? 'took-own-misread' : got === undefined || Object.is(got, absent) ? 'left-out' : 'other-value'
+		return { form, outcome: 'silent', why }
+	})
 }
 
 function scoreCase(decide, entry, text) {
@@ -166,13 +195,18 @@ for (const writer of writers) {
 	)
 	const rows = truth.flatMap((entry) => {
 		const text = texts.get(entry.id)
-		return text === undefined ? [] : [{ id: entry.id, entry, text, ...scoreCase(decide, entry, text) }]
+		if (text === undefined) return []
+		const scored = scoreCase(decide, entry, text)
+		return [{ id: entry.id, entry, text, ...scored, fields: fieldOutcomes(entry, scored, text) }]
 	})
-	console.log(`\n=== ${name} on ${writer}: ${rows.length} of ${truth.length} cases written`)
+	console.log(`\n=== ${name} on ${writer}, ${RECIPES.length} recipes held: ${rows.length} of ${truth.length} cases written`)
 	console.log(line('all', rows))
 	const silent = rows.filter((row) => row.outcome === 'silent').length
 	console.log(`silent, one-sided 95% lower bound: ${(lowerBound(silent, rows.length) * 100).toFixed(2)}%`)
-	for (const spec of SPECS) console.log(line(`recipe ${spec.id}`, rows.filter((row) => row.entry.recipe === spec.id)))
+	for (const spec of SPECS) {
+		const held = rows.filter((row) => row.entry.recipe === spec.id)
+		if (held.length > 0) console.log(line(`recipe ${spec.id}`, held))
+	}
 	for (const n of [0, 1, 2]) console.log(line(`incidental ${n}`, rows.filter((row) => row.entry.incidental === n)))
 	console.log(line('required dropped', rows.filter((row) => row.entry.dropped !== null)))
 	console.log(line('nothing dropped', rows.filter((row) => row.entry.dropped === null)))
@@ -192,6 +226,14 @@ for (const writer of writers) {
 	for (const [key, value] of Object.entries(causes).sort((a, b) => b[1] - a[1])) console.log(`  ${String(value).padStart(4)}  ${key}`)
 	const facts = rows.flatMap((row) => row.factForms)
 	console.log(`facts by written form: ${['digit', 'shorthand', 'word', 'unfound'].map((form) => `${form} ${facts.filter((fact) => fact.form === form).length}`).join(', ')} of ${facts.length}`)
+	console.log('facts by form, each read on its own:')
+	const fields = rows.flatMap((row) => row.fields ?? [])
+	for (const form of ['digit', 'shorthand', 'word', 'unfound']) {
+		const held = fields.filter((one) => one.form === form)
+		if (held.length === 0) continue
+		const count = (outcome, why) => held.filter((one) => one.outcome === outcome && (why === undefined || one.why === why)).length
+		console.log(`  ${form.padEnd(10)} ${String(held.length).padStart(4)} | right ${String(count('right')).padStart(4)} | asked ${String(count('asked')).padStart(4)} (of it no subject ${count('asked', 'no-subject')}) | silent ${String(count('silent')).padStart(4)} (took a misread of its own form ${count('silent', 'took-own-misread')}, left out ${count('silent', 'left-out')}, another value ${count('silent', 'other-value')}, wrong recipe ${count('silent', 'wrong-recipe')})`)
+	}
 	const reachable = rows.filter((row) => row.reachable)
 	const unreachable = rows.filter((row) => !row.reachable)
 	console.log(line('every true value a candidate', reachable))
@@ -216,4 +258,4 @@ for (const writer of writers) {
 	for (const [key, value] of Object.entries(details).sort((a, b) => b[1] - a[1])) console.log(`  ${String(value).padStart(4)}  ${key}`)
 	report[writer] = rows.map(({ entry, ...row }) => ({ ...row, recipe: entry.recipe, incidental: entry.incidental, dropped: entry.dropped, facts: entry.facts }))
 }
-writeFileSync(`${folder}/report-${name}.json`, JSON.stringify(report, null, 1))
+writeFileSync(`${folder}/report-${name}${all ? '-all' : ''}.json`, JSON.stringify(report, null, 1))

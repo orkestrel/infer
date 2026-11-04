@@ -1,5 +1,5 @@
 
-=== interpret on grok: 240 of 240 cases written
+=== interpret on grok, 6 recipes held: 240 of 240 cases written
 all                             240 | right   39  16.3% | asked   72  30.0% | silent  129  53.8%
 silent, one-sided 95% lower bound: 48.24%
 recipe loan                      40 | right   11  27.5% | asked   14  35.0% | silent   15  37.5%
@@ -25,6 +25,8 @@ causes (a case can hold several):
      8  asked asked-dropped-required
      3  asked wrong-recipe
 facts by written form: digit 803, shorthand 0, word 0, unfound 0 of 803
+facts by form, each read on its own:
+  digit       803 | right  303 | asked  222 (of it no subject 215) | silent  278 (took a misread of its own form 0, left out 15, another value 97, wrong recipe 166)
 every true value a candidate    240 | right   39  16.3% | asked   72  30.0% | silent  129  53.8%
 a true value not a candidate      0 | right    0   0.0% | asked    0   0.0% | silent    0   0.0%
 holds a misread shorthand         0 | right    0   0.0% | asked    0   0.0% | silent    0   0.0%
@@ -33,7 +35,7 @@ funnel:
   action found 104, domain found 124, right domain 120
   a subject built 179, the right recipe 129
   number count as expected 240
-  mean words 20.5, mean decide 1.31 ms
+  mean words 20.5, mean decide 1.32 ms
 silent fields by provenance:
     61  filled-absent-optional via positional
     55  present-but-misassigned via positional
@@ -44,7 +46,7 @@ silent fields by provenance:
      2  filled-dropped-required via keyword
      1  filled-absent-optional via alias
 
-=== interpret on haiku: 240 of 240 cases written
+=== interpret on haiku, 6 recipes held: 240 of 240 cases written
 all                             240 | right   52  21.7% | asked   18   7.5% | silent  170  70.8%
 silent, one-sided 95% lower bound: 65.62%
 recipe loan                      40 | right    7  17.5% | asked    0   0.0% | silent   33  82.5%
@@ -70,6 +72,9 @@ causes (a case can hold several):
      5  asked asked-dropped-required
      5  asked no-subject
 facts by written form: digit 801, shorthand 0, word 2, unfound 0 of 803
+facts by form, each read on its own:
+  digit       801 | right  493 | asked   38 (of it no subject 20) | silent  270 (took a misread of its own form 0, left out 29, another value 79, wrong recipe 162)
+  word          2 | right    0 | asked    0 (of it no subject 0) | silent    2 (took a misread of its own form 0, left out 0, another value 0, wrong recipe 2)
 every true value a candidate    238 | right   52  21.8% | asked   18   7.6% | silent  168  70.6%
 a true value not a candidate      2 | right    0   0.0% | asked    0   0.0% | silent    2 100.0%
 holds a misread shorthand         0 | right    0   0.0% | asked    0   0.0% | silent    0   0.0%
@@ -78,7 +83,7 @@ funnel:
   action found 155, domain found 184, right domain 182
   a subject built 235, the right recipe 182
   number count as expected 237
-  mean words 23.5, mean decide 1.45 ms
+  mean words 23.5, mean decide 1.53 ms
 silent fields by provenance:
    101  filled-absent-optional via positional
     35  present-but-misassigned via positional
