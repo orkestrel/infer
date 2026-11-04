@@ -70,7 +70,9 @@ export function compileRecipeDefinition(input: DecisionModelRecipeInput): Decisi
 					...(input.limit === null ? [] : [createAtom(['outcome', 'total'], 'above', input.limit)]),
 				],
 				createAtom('capped', 'equals', true),
-				input.limit === null ? { enabled: false } : {},
+				input.limit === null
+					? { enabled: false }
+					: { description: `The ${input.total} is above the limit of ${input.limit}.` },
 			),
 		]),
 	}

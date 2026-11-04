@@ -101,7 +101,7 @@ describe.each([
 				],
 				omitted: 0,
 			})
-			expect(next.reasons).toEqual(['The authority limit "cap" applies.'])
+			expect(next.reasons).toEqual(['The amount is above the limit of 2000000.'])
 		} finally {
 			model.destroy()
 		}
@@ -638,7 +638,7 @@ describe.each([
 				'loan: amount 5000000, income 120000, years 5, collateral 50000',
 			)
 			expect(limit.status).toBe('undecided')
-			expect(limit.reasons).toEqual(['The authority limit "cap" applies.'])
+			expect(limit.reasons).toEqual(['The amount is above the limit of 2000000.'])
 			expect(limit.questions).toEqual([])
 			const result = await failed.decide('loan: amount 50000, income 120000, years 3')
 			expect(result.status).toBe('undecided')

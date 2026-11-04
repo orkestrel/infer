@@ -206,6 +206,7 @@ export function createLoanRecipe(): DecisionModelRecipe {
 				createAtom(['outcome', 'total'], 'above', 2000000),
 			],
 			createAtom('capped', 'equals', true),
+			{ description: 'The amount is above the limit of 2000000.' },
 		),
 	])
 	return {

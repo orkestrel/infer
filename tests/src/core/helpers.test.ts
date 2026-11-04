@@ -4,6 +4,7 @@ import {
 	compileDecisionModelRecipe,
 } from '@src/core'
 import { buildProgramDefinition, createProgram } from '@orkestrel/program'
+import { createRule } from '@orkestrel/reason'
 import { describe, expect, it } from 'vitest'
 import { createLoanRecipe } from '../../setup.js'
 
@@ -13,7 +14,12 @@ describe('model questions', () => {
 		const program = createProgram(
 			buildProgramDefinition(recipe.id, recipe.name, recipe.qualification, recipe.rating, {
 				shape: recipe.shape,
-				authority: recipe.authority,
+				authority: {
+					...recipe.authority,
+					rules: recipe.authority.rules.map(({ id, premises, conclusion }) =>
+						createRule(id, premises, conclusion),
+					),
+				},
 			}),
 		)
 		try {
