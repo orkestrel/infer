@@ -142,6 +142,47 @@ The committed bar was the off-diagonal worst voice at most 35 percent blocking o
 
 Post hoc and no claim: adding the unit words to those two fields alone reads 34.0 and 19.6 percent blocking, silent 5 and 0, because a field named for a concept is the one whose adjacent word is not a synonym of its name.
 
+## T1b: aliases and units written from public fields alone
+
+Read 2026-11-03. Directional, with no bar, and it claims nothing: c1 is development evidence, seen by this session and the design session though not by the lanes, and it can only choose an authoring brief. Two fresh lanes, Cursor Grok 4.7 and Claude Haiku 5.5, saw T1's input and wrote up to 8 aliases and up to 4 units a field, in separate lists. Input, brief, and scorer were frozen before either ran, and `research/seam/t1b-frozen.txt` holds the digests. The frozen rule has no member for a unit, so units reach it as aliases, at the design session's word. Language-model writers only, two vendors, real traffic unread by the user's choice.
+
+A copy of the scoring, written after these figures, reads T1's own lists at T1's exact figures and this round's lists at this round's, in `research/seam/t1b-sanity.txt`, so the scorer does not explain what follows.
+
+| Off the diagonal, nothing dropped, 9 recipes held | Grok lane, Haiku writer: blocking, silent | Haiku lane, Grok writer: blocking, silent |
+| --- | --- | --- |
+| c1, T1's aliases | 38.1%, 16 | 48.5%, 15 |
+| c1, T1b aliases and units | 63.9%, 4 | 58.8%, 19 |
+| c1, T1b keeping only units unique in a recipe | 53.6%, 4 | 58.8%, 19 |
+| R1, T1's aliases | 20.8%, 6 | 12.2%, 7 |
+| R1, T1b aliases and units | 33.0%, 21 | 36.0%, 33 |
+
+- **The procedure does not earn a place.** Blocking is worse than T1's lists on both corpora, and far from the post-hoc 34.0 and 19.6 percent.
+- **The gap it was meant to close stays open.** `campaign.impressions` still reads `missing` on 32 of 32 under both lanes. Both listed the field's own name and one synonym among their units, and neither wrote the writers' word. Four blind lists across two rounds have now missed it.
+- **One field gained, under one lane.** `solar.sun` goes from 15 silent rows to 0 under the Grok lane, which wrote the bare unit word, and stays at 15 under the Haiku lane, which wrote longer phrases the writers did not use.
+- **Shared words cost more than they gave.** Words naming a kind of value land on several fields of one recipe: 21 such words in the Grok lane's lists and 7 in the Haiku lane's. Under the Grok lane on c1, `printing.copies` and `printing.proofs` read `conflict` on 20 messages, and `printing` blocking goes from 18.8 to 90.6 percent. Keeping only units unique in a recipe takes `conflict` on `printing` to 0, and blocking there only to 59.4 percent.
+- **`type` doubts appear that T1 did not have.** `printing.rush` reads `type` on 16 and 13 messages, and on R1 so do `loan.income`, `loan.fee`, `catering.deposit`, and `rental.deposit`. The rule raises `type` when a number's own unit is not the field's, so some of this may come from feeding units through the alias channel. A real unit member needs a rule change, and this does not read one.
+- **Silent rises on R1,** from 6 and 7 to 21 and 33. `payroll.deductions` accounts for 14 and 17: an optional field takes a number meant for another.
+- **The first false fire.** 7 `loan` messages take `rental` under the Haiku lane with units, where T1 had no wrong recipe. Keeping only unique units removes them.
+- **The split shrank the lists.** The Haiku lane wrote 132 aliases against T1's 220, and both lanes moved plain unit words out of their aliases. So this round's aliases-only reading, 81.7 and 75.1 percent on R1, is no fair before, and T1's lists are.
+
+## What a missing field does at a gate
+
+Read 2026-11-03 through the source of `reason`, `qualifier`, and `program`, and not run. Take a restriction ruling on the rule `licensed equals false`, and a subject with no `licensed`.
+
+1. `Evaluator.evaluate` resolves `undefined`, compares with `===`, and returns `met: false` with no `error`.
+2. `LogicalReasoner` reads only `.met`, so the rule has `applied: false`. Its `errors` hold only malformed rules, so `success` is `true`.
+3. `rulingToFinding` copies `applied: false`. `deriveFindingEligibility` keeps only applied findings, and `combineEligibilities` returns `eligible` for an empty list.
+4. `Program` sees an eligible, successful qualification and goes on to rate, and with an authority it can reach a decision.
+
+| On a missing field | Operators | A restriction written with it |
+| --- | --- | --- |
+| Does not fire | `equals`, `above`, `below`, `from`, `to`, `any`, `between` | passes silently |
+| Fires | `not`, `none`, `outside` | refuses |
+
+So a missing field reads as whatever the rule's author happened to write, and every threshold on `above`, `below`, `from`, or `to` passes. A value of the wrong type takes the same path on the ordering operators, since they require a number. The only trace is `actual: undefined` on a premise, and nothing reads it: `checkToPremise` always sets `met` to a boolean, so the absent state `Premise` documents is not reached from a rule.
+
+`reason`'s tests pin this for `equals`, `not`, `any`, and `none`, so it is the published contract and not an accident. Factors differ: a `required` factor reports an error and the qualifier fails closed to `referral`, while a factor without `required` contributes 0 with `success: true`, as the compile reading below measured.
+
 ## Whether a head compiles to a `QuantitativeDefinition`
 
 Hand-set weights from exact integer arithmetic, not a fit. Same 4000 subjects on Node 26 and Chromium 156. Firefox and WebKit are unread.

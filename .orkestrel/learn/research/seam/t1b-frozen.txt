@@ -1,0 +1,8 @@
+b662e40df2d3f57f *tmp/t1b/lanes/input.json
+089f8e68ac538b30 *tmp/t1b/lanes/brief.md
+c7a6b323db8f681c *tmp/t1b/t1b.mjs
+8582c60f2632d7b7 *tmp/r1/recipes.mjs
+535fe466e9c80c2a *tmp/cells/recipes.mjs
+cf43bb07fd09d4d1 *../agent/tmp/learn/r2/rule.mjs
+fbeac8ce89730f7c *tmp/t1b/lanes/out-grok.json
+4a48c0a2498c57a8 *tmp/t1b/lanes/out-haiku.json

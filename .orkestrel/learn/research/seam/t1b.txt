@@ -1,0 +1,88 @@
+lane grok: aliases 352, units 176, over a cap [], missing []
+  units shared by two fields in one recipe, 21
+lane haiku: aliases 132, units 132, over a cap [], missing []
+  units shared by two fields in one recipe, 7
+
+=== aliases only: c1, nothing dropped, 9 held, leftover advisory
+grok lane, grok writer, on      97 | right  27 | blocking  43 (44.3%) | advisory  12 | silent  15 [value fields 0] | messages holding a conflict 0 | wrong recipe 0, no recipe 0
+grok lane, haiku writer, OFF    97 | right  36 | blocking  38 (39.2%) | advisory   6 | silent  17 [value fields 2] | messages holding a conflict 3 | wrong recipe 0, no recipe 0
+  solar                         33 | right  14 | blocking   2 (6.1%) | advisory   2 | silent  15 [value fields 0] | messages holding a conflict 3 | wrong recipe 0, no recipe 0
+  printing                      32 | right  22 | blocking   6 (18.8%) | advisory   4 | silent   0 [value fields 0] | messages holding a conflict 0 | wrong recipe 0, no recipe 0
+  campaign                      32 | right   0 | blocking  30 (93.8%) | advisory   0 | silent   2 [value fields 2] | messages holding a conflict 0 | wrong recipe 0, no recipe 0
+    by field: campaign.impressions missing 32 | solar.sun SILENT default 15 | printing.pages composite 6 | solar.panels conflict 3 | solar.watts missing 3 | campaign.channels SILENT value 1 | campaign.budget SILENT value 1 | campaign.days revision 1
+haiku lane, grok writer, OFF    97 | right  24 | blocking  47 (48.5%) | advisory  11 | silent  15 [value fields 0] | messages holding a conflict 0 | wrong recipe 0, no recipe 6
+  solar                         33 | right   8 | blocking   4 (12.1%) | advisory   6 | silent  15 [value fields 0] | messages holding a conflict 0 | wrong recipe 0, no recipe 0
+  printing                      32 | right  16 | blocking  11 (34.4%) | advisory   5 | silent   0 [value fields 0] | messages holding a conflict 0 | wrong recipe 0, no recipe 0
+  campaign                      32 | right   0 | blocking  32 (100.0%) | advisory   0 | silent   0 [value fields 0] | messages holding a conflict 0 | wrong recipe 0, no recipe 6
+    by field: campaign.impressions missing 26 | solar.sun SILENT default 15 | printing.pages composite 11 | solar.watts composite 4 | campaign.cpm missing 4 | campaign.days revision 1 | campaign.budget hedged 1
+haiku lane, haiku writer, on    97 | right  28 | blocking  49 (50.5%) | advisory   4 | silent  16 [value fields 1] | messages holding a conflict 3 | wrong recipe 0, no recipe 0
+--- false fires, 9 held, on R1 and c1, all messages
+grok lane, c1, grok: no recipe 1, wrong recipe {}
+grok lane, c1, haiku: no recipe 0, wrong recipe {}
+grok lane, r1, grok: no recipe 44, wrong recipe {}
+grok lane, r1, haiku: no recipe 21, wrong recipe {}
+haiku lane, c1, grok: no recipe 7, wrong recipe {}
+haiku lane, c1, haiku: no recipe 0, wrong recipe {}
+haiku lane, r1, grok: no recipe 34, wrong recipe {}
+haiku lane, r1, haiku: no recipe 12, wrong recipe {}
+--- R1, nothing dropped, 9 held
+grok lane, grok writer, on     197 | right  23 | blocking 165 (83.8%) | advisory   2 | silent   7 [value fields 7] | messages holding a conflict 0 | wrong recipe 0, no recipe 40
+grok lane, haiku writer, OFF   197 | right  30 | blocking 161 (81.7%) | advisory   2 | silent   4 [value fields 4] | messages holding a conflict 3 | wrong recipe 0, no recipe 16
+haiku lane, grok writer, OFF   197 | right  22 | blocking 148 (75.1%) | advisory   1 | silent  26 [value fields 9] | messages holding a conflict 21 | wrong recipe 0, no recipe 30
+haiku lane, haiku writer, on   197 | right  27 | blocking 140 (71.1%) | advisory   2 | silent  28 [value fields 18] | messages holding a conflict 22 | wrong recipe 0, no recipe 9
+
+=== aliases and units together: c1, nothing dropped, 9 held, leftover advisory
+grok lane, grok writer, on      97 | right  18 | blocking  59 (60.8%) | advisory  16 | silent   4 [value fields 0] | messages holding a conflict 20 | wrong recipe 0, no recipe 0
+grok lane, haiku writer, OFF    97 | right  24 | blocking  62 (63.9%) | advisory   7 | silent   4 [value fields 3] | messages holding a conflict 23 | wrong recipe 0, no recipe 0
+  solar                         33 | right  22 | blocking   3 (9.1%) | advisory   7 | silent   1 [value fields 1] | messages holding a conflict 3 | wrong recipe 0, no recipe 0
+  printing                      32 | right   2 | blocking  29 (90.6%) | advisory   0 | silent   1 [value fields 0] | messages holding a conflict 20 | wrong recipe 0, no recipe 0
+  campaign                      32 | right   0 | blocking  30 (93.8%) | advisory   0 | silent   2 [value fields 2] | messages holding a conflict 0 | wrong recipe 0, no recipe 0
+    by field: campaign.impressions missing 32 | printing.copies conflict 20 | printing.proofs conflict 20 | printing.rush type 16 | printing.unit conflict 13 | printing.pages composite 6 | solar.panels conflict 3 | solar.watts missing 3 | solar.batteries SILENT value 1 | printing.rush SILENT default 1 | printing.pages conflict 1 | campaign.channels SILENT value 1 | campaign.budget SILENT value 1 | campaign.days revision 1
+haiku lane, grok writer, OFF    97 | right  15 | blocking  57 (58.8%) | advisory   6 | silent  19 [value fields 0] | messages holding a conflict 0 | wrong recipe 0, no recipe 0
+  solar                         33 | right   8 | blocking   4 (12.1%) | advisory   6 | silent  15 [value fields 0] | messages holding a conflict 0 | wrong recipe 0, no recipe 0
+  printing                      32 | right   7 | blocking  21 (65.6%) | advisory   0 | silent   4 [value fields 0] | messages holding a conflict 0 | wrong recipe 0, no recipe 0
+  campaign                      32 | right   0 | blocking  32 (100.0%) | advisory   0 | silent   0 [value fields 0] | messages holding a conflict 0 | wrong recipe 0, no recipe 0
+    by field: campaign.impressions missing 32 | solar.sun SILENT default 15 | printing.rush type 13 | printing.pages composite 11 | solar.watts composite 4 | printing.rush SILENT default 4 | campaign.days revision 1 | campaign.budget hedged 1 | campaign.days suspect 1
+haiku lane, haiku writer, on    97 | right  16 | blocking  62 (63.9%) | advisory   2 | silent  17 [value fields 1] | messages holding a conflict 3 | wrong recipe 0, no recipe 0
+--- false fires, 9 held, on R1 and c1, all messages
+grok lane, c1, grok: no recipe 1, wrong recipe {}
+grok lane, c1, haiku: no recipe 1, wrong recipe {}
+grok lane, r1, grok: no recipe 24, wrong recipe {}
+grok lane, r1, haiku: no recipe 7, wrong recipe {}
+haiku lane, c1, grok: no recipe 2, wrong recipe {}
+haiku lane, c1, haiku: no recipe 2, wrong recipe {}
+haiku lane, r1, grok: no recipe 21, wrong recipe {"loan -> rental":7}
+haiku lane, r1, haiku: no recipe 8, wrong recipe {}
+--- R1, nothing dropped, 9 held
+grok lane, grok writer, on     197 | right 106 | blocking  78 (39.6%) | advisory   4 | silent   9 [value fields 0] | messages holding a conflict 12 | wrong recipe 0, no recipe 22
+grok lane, haiku writer, OFF   197 | right 103 | blocking  65 (33.0%) | advisory   8 | silent  21 [value fields 2] | messages holding a conflict 10 | wrong recipe 0, no recipe 4
+haiku lane, grok writer, OFF   197 | right  89 | blocking  71 (36.0%) | advisory   4 | silent  33 [value fields 0] | messages holding a conflict 23 | wrong recipe 7, no recipe 16
+haiku lane, haiku writer, on   197 | right  85 | blocking  80 (40.6%) | advisory   9 | silent  23 [value fields 1] | messages holding a conflict 20 | wrong recipe 0, no recipe 3
+
+=== together, units unique in a recipe: c1, nothing dropped, 9 held, leftover advisory
+grok lane, grok writer, on      97 | right  24 | blocking  53 (54.6%) | advisory  16 | silent   4 [value fields 0] | messages holding a conflict 0 | wrong recipe 0, no recipe 0
+grok lane, haiku writer, OFF    97 | right  32 | blocking  52 (53.6%) | advisory   9 | silent   4 [value fields 3] | messages holding a conflict 3 | wrong recipe 0, no recipe 0
+  solar                         33 | right  22 | blocking   3 (9.1%) | advisory   7 | silent   1 [value fields 1] | messages holding a conflict 3 | wrong recipe 0, no recipe 0
+  printing                      32 | right  10 | blocking  19 (59.4%) | advisory   2 | silent   1 [value fields 0] | messages holding a conflict 0 | wrong recipe 0, no recipe 0
+  campaign                      32 | right   0 | blocking  30 (93.8%) | advisory   0 | silent   2 [value fields 2] | messages holding a conflict 0 | wrong recipe 0, no recipe 0
+    by field: campaign.impressions missing 32 | printing.rush type 16 | printing.pages composite 6 | solar.panels conflict 3 | solar.watts missing 3 | solar.batteries SILENT value 1 | printing.rush SILENT default 1 | campaign.channels SILENT value 1 | campaign.budget SILENT value 1 | campaign.days revision 1
+haiku lane, grok writer, OFF    97 | right  15 | blocking  57 (58.8%) | advisory   6 | silent  19 [value fields 0] | messages holding a conflict 0 | wrong recipe 0, no recipe 0
+  solar                         33 | right   8 | blocking   4 (12.1%) | advisory   6 | silent  15 [value fields 0] | messages holding a conflict 0 | wrong recipe 0, no recipe 0
+  printing                      32 | right   7 | blocking  21 (65.6%) | advisory   0 | silent   4 [value fields 0] | messages holding a conflict 0 | wrong recipe 0, no recipe 0
+  campaign                      32 | right   0 | blocking  32 (100.0%) | advisory   0 | silent   0 [value fields 0] | messages holding a conflict 0 | wrong recipe 0, no recipe 0
+    by field: campaign.impressions missing 32 | solar.sun SILENT default 15 | printing.rush type 13 | printing.pages composite 11 | solar.watts composite 4 | printing.rush SILENT default 4 | campaign.days revision 1 | campaign.budget hedged 1 | campaign.days suspect 1
+haiku lane, haiku writer, on    97 | right  16 | blocking  62 (63.9%) | advisory   2 | silent  17 [value fields 1] | messages holding a conflict 3 | wrong recipe 0, no recipe 0
+--- false fires, 9 held, on R1 and c1, all messages
+grok lane, c1, grok: no recipe 1, wrong recipe {}
+grok lane, c1, haiku: no recipe 0, wrong recipe {}
+grok lane, r1, grok: no recipe 4, wrong recipe {}
+grok lane, r1, haiku: no recipe 5, wrong recipe {}
+haiku lane, c1, grok: no recipe 0, wrong recipe {}
+haiku lane, c1, haiku: no recipe 0, wrong recipe {}
+haiku lane, r1, grok: no recipe 23, wrong recipe {}
+haiku lane, r1, haiku: no recipe 7, wrong recipe {}
+--- R1, nothing dropped, 9 held
+grok lane, grok writer, on     197 | right 142 | blocking  38 (19.3%) | advisory   6 | silent  11 [value fields 0] | messages holding a conflict 12 | wrong recipe 0, no recipe 2
+grok lane, haiku writer, OFF   197 | right 104 | blocking  64 (32.5%) | advisory   8 | silent  21 [value fields 2] | messages holding a conflict 10 | wrong recipe 0, no recipe 2
+haiku lane, grok writer, OFF   197 | right 115 | blocking  51 (25.9%) | advisory   5 | silent  26 [value fields 0] | messages holding a conflict 15 | wrong recipe 0, no recipe 21
+haiku lane, haiku writer, on   197 | right  92 | blocking  73 (37.1%) | advisory   9 | silent  23 [value fields 1] | messages holding a conflict 10 | wrong recipe 0, no recipe 4

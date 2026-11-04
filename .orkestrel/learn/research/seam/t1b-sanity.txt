@@ -1,0 +1,21 @@
+
+=== grok lane, haiku writer
+T1 lists, R1 (T1 read 20.8 and 12.2)         n 197 right 130 blocking 41 (20.8%) advisory 20 silent 6
+    rental.rent missing 28 | shipping.parcels SILENT 6 | (no recipe) 6 | irrigation.minutes composite 5 | loan.term conflict 1 | catering.price missing 1
+T1 lists, c1 (T1 read 38.1 and 48.5)         n 97 right 37 blocking 37 (38.1%) advisory 7 silent 16
+    campaign.impressions missing 31 | solar.sun SILENT 15 | printing.copies conflict 4 | printing.pages missing 4 | solar.panels conflict 2 | solar.watts missing 2 | campaign.budget SILENT 1 | campaign.days revision 1
+T1b aliases only, R1                         n 197 right 30 blocking 161 (81.7%) advisory 2 silent 4
+    loan.amount missing 35 | loan.term missing 35 | irrigation.area missing 28 | rental.rent missing 27 | payroll.wage missing 25 | shipping.weight missing 23 | shipping.distance missing 23 | irrigation.flow type 21 | (no recipe) 16 | irrigation.flow missing 12 | irrigation.minutes composite 5 | shipping.weight SILENT 4
+T1b aliases and units, R1                    n 197 right 103 blocking 65 (33.0%) advisory 8 silent 21
+    loan.rate missing 36 | payroll.deductions SILENT 14 | loan.income type 13 | loan.fee type 12 | catering.deposit type 12 | shipping.parcels SILENT 6 | irrigation.minutes composite 5 | (no recipe) 4 | irrigation.area conflict 4 | irrigation.zones conflict 4 | payroll.deductions type 3 | loan.term conflict 2
+
+=== haiku lane, grok writer
+T1 lists, R1 (T1 read 20.8 and 12.2)         n 197 right 139 blocking 24 (12.2%) advisory 27 silent 7
+    (no recipe) 14 | shipping.parcels SILENT 7 | irrigation.flow conflict 5 | irrigation.days conflict 5 | loan.amount missing 3 | loan.fee revision 1 | loan.term revision 1 | shipping.weight revision 1 | shipping.distance revision 1
+T1 lists, c1 (T1 read 38.1 and 48.5)         n 97 right 24 blocking 47 (48.5%) advisory 11 silent 15
+    campaign.impressions missing 32 | solar.sun SILENT 15 | printing.pages composite 11 | solar.watts composite 4 | campaign.cpm conflict 2 | campaign.budget conflict 2 | campaign.days revision 1 | campaign.budget hedged 1 | campaign.days suspect 1
+T1b aliases only, R1                         n 197 right 22 blocking 148 (75.1%) advisory 1 silent 26
+    (no recipe) 30 | irrigation.area missing 30 | irrigation.flow missing 30 | rental.rent missing 29 | loan.term missing 27 | shipping.weight missing 20 | shipping.distance missing 18 | payroll.overtime SILENT 18 | payroll.wage missing 12 | shipping.weight SILENT 7 | shipping.parcels SILENT 7 | irrigation.days type 5
+T1b aliases and units, R1                    n 197 right 89 blocking 71 (36.0%) advisory 4 silent 33
+    payroll.deductions SILENT 17 | (no recipe) 16 | rental.deposit type 16 | loan.rate missing 12 | catering.deposit type 12 | (wrong rental) 7 | shipping.parcels SILENT 7 | payroll.hours conflict 7 | payroll.overtime conflict 7 | irrigation.flow conflict 5 | irrigation.days conflict 5 | loan.fee type 3
+
