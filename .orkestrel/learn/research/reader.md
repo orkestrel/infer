@@ -113,6 +113,32 @@ Recipe choice reads 600 of 600. This is the last reader experiment before M3, by
 
 `designs/route.md` § Build item 6 states the check. It moves 547 right, 621 questions, and 32 wrong to 547 right, 628 questions, and 25 wrong. It needs fresh validation before any quote as a result.
 
+## What the checks rest on
+
+Read on CPU on saved rows, with `interpret` `cb0bb5c`, answering `designs/route.md` § Open. The first column reproduced this file's figures exactly. Right, asked, silent, accepted wrong, and latent, on the unseen writer's 600 messages:
+
+| `typed` | `2b` | `4b` |
+| --- | --- | --- |
+| As earlier readings ran it: the rule's reader, `assign`, and bounds | 246 / 343 / 11 / 5 / 6 | 339 / 252 / 9 / 1 / 8 |
+| `scanNumbers` less what the proposal claimed, on shape bounds | 181 / 409 / 10 / 2 / 8 | 241 / 350 / 9 / 1 / 8 |
+| The same less what the reader's flags set aside, keeping the rule's field kinds | 198 / 392 / 10 / 3 / 7 | 275 / 310 / 15 / 1 / 14 |
+| The same with no field kinds, **which is what a shape can ship** | **190 / 400 / 10 / 3 / 7** | **258 / 327 / 15 / 1 / 14** |
+
+The flags set aside are `foreign`, `reference`, `unit`, `yearish`, `phone`, `weak`, and `loose`. An optional field left empty then asks if any number left is unreadable, has no exact value, or falls within the shape's `min` and `max`.
+
+**So the flags don't hold `typed`'s line without `assign`.** On `2b` the shipped form reads 31.7 percent right and 0.50 percent accepted wrong, which clears the error limit and misses bar 2's 40. It delivers fewer wrong answers than the earlier form, 3 against 5, for less coverage, and that's the side of the line the user chose. On `4b` it reads 43.0 percent and 0.17 percent, with latent up from 8 to 14. These measure extraction on sum recipes, and bar 2 is M3's to read on decisions.
+
+**A shape's own bounds hold, and they matter little.** The same numbers written as a shape's `min` and `max` give identical questions on all 5,040 saved proposals, and removing bounds altogether leaves the unseen totals unchanged. The corpus recipes declare none, and three recipes would have none at all.
+
+**What's missing, which is why it isn't lifted from `assign`:**
+
+1. A number's unit against the field's. `unit` says a number has one, so `running three days a week` loses its question when days was the field, which is the six asked-to-latent moves on `4b`.
+2. A number counting something else. `2 cats` and `2,710,000 showings` carry no flag and no neighbor refusal, so each raises a doubt on every empty optional. `assign`'s `head` and life-noun checks did this.
+3. A field's kind. Money and percent are not in a `numberShape`. Taking them away costs 8 right on `2b` and 17 on `4b`.
+4. The token law's cost on `appears`: `the 6-battery setup` and `$8-per-thousand-showings` refuse whole, so a proposal from them fails.
+
+Using a `following-word` record to remove a number from the free set was tried and dropped. It changed five proposals, gained no right case, and turned `My income is $172,000 a year` from asked into accepted wrong. `plan.md` D24 holds items 1 and 3 as a declaration for M3's number and the user's word.
+
 ## How to read silent
 
 The saved scorer counts a wrong unasked field as silent even when another question already blocks delivery. Under `typed`, its 32 residual cases on the true recipe split into 10 wrong accepted subjects and 22 latent errors that could survive a clarification turn.
@@ -128,4 +154,4 @@ Quote these with every figure here:
 - Language-model writers only, and real traffic is unread by the owner's choice.
 - Truth measures agreement with the program, and both corpus recipes only sum their fields, so these figures measure extraction, not decisions.
 - Each reader at one seed, and the larger one read once, on one vendor's 600 messages.
-- `typed` here uses the rule's `assign` for its leftovers, and the bounds came from the rule's authored bounds, which `designs/route.md` § Open carries as two checks owed.
+- `typed` in the readings above § What the checks rest on uses the rule's `assign` for its leftovers, and the rule's authored bounds. That section reads it without them.
