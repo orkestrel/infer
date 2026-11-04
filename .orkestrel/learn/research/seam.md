@@ -120,6 +120,28 @@ Read 2026-11-03 on c1 with the frozen rule, unedited: aliases reach it as data t
 - No false fire with all 9 recipes held: no c1 message takes a wrong recipe and no R1 message is taken by a c1 recipe, on any list.
 - Making `leftover` advisory moves little on c1, 62.9 to 54.6 and 55.7 to 51.5 percent, and much on R1, 20.8 to 6.6 and 21.3 to 2.0 percent, where aliases already fit. When a `leftover` doubt fires, the default it doubts is really wrong 46 of 66 times on R1 and 7 of 12 on c1.
 
+## T1: aliases written from public fields alone
+
+Read 2026-11-03 with the frozen rule, unedited. Two lanes, Cursor Grok 4.7 and Claude Haiku 5.5, each in a fresh thread, saw only each recipe's id, name, and domain, and each field's name and entity name, and wrote up to 8 aliases a field. Inputs, brief, and scorer were frozen before either ran. An upper bound by design: language-model writers only, two vendors, real traffic unread by the user's choice.
+
+The committed bar was the off-diagonal worst voice at most 35 percent blocking on c1, silent no higher than the authored list. **It is missed: 38.1 and 48.5 percent, with silent no higher.**
+
+| c1, nothing dropped, 97 per writer, 9 recipes held | Right | Blocking | Advisory, real | Silent | Wrong in `subject` | Asked if `leftover` blocks |
+| --- | --- | --- | --- | --- | --- | --- |
+| Grok lane, Grok writer, on the diagonal | 33 | 37 (38.1%) | 12, 8 | 15 | 41 | 49 (50.5%) |
+| Grok lane, Haiku writer, off | 37 | 37 (38.1%) | 7, 4 | 16 | 38 | 44 (45.4%) |
+| Haiku lane, Grok writer, off | 24 | 47 (48.5%) | 11, 8 | 15 | 39 | 58 (59.8%) |
+| Haiku lane, Haiku writer, on the diagonal | 28 | 48 (49.5%) | 4, 1 | 17 | 36 | 52 (53.6%) |
+| Authored aliases, Grok writer | 21 | 53 (54.6%) | 8, 6 | 15 | 40 | 61 (62.9%) |
+| Authored aliases, Haiku writer | 27 | 50 (51.5%) | 4, 1 | 16 | 37 | 54 (55.7%) |
+
+- The diagonal and off-diagonal agree within a point, so aliases written from field names carry no voice effect, and the lane carries about 10 points.
+- `campaign.impressions` reads `missing` on 32 of 32 under both lanes for both writers. Without that recipe, off-diagonal blocking is 9.2 and 23.1 percent. Neither lane wrote the writers' word, which came from this package's own writer brief.
+- Silent does not move: 15 rows on one field in every column. The lanes wrote synonyms of a field's name, and what sits next to the number on that field is a unit.
+- No false fire across recipes: 0 wrong recipes in any cell. Conflicts inside a recipe are few.
+
+Post hoc and no claim: adding the unit words to those two fields alone reads 34.0 and 19.6 percent blocking, silent 5 and 0, because a field named for a concept is the one whose adjacent word is not a synonym of its name.
+
 ## Whether a head compiles to a `QuantitativeDefinition`
 
 Hand-set weights from exact integer arithmetic, not a fit. Same 4000 subjects on Node 26 and Chromium 156. Firefox and WebKit are unread.
