@@ -1,0 +1,49 @@
+# A nested `shape` in `@orkestrel/contract`
+
+The ruling on the `analyst` pass of 2026-11-04, on `contract` `4dff475`, under `plan.md` O26. Five packages declare a definition's `shape` as `jsonShape()`, so a published contract and its guard disagree in both directions. This file holds the design that closes that gap.
+
+## The gap, measured
+
+- `is` admits `42`, `null`, `{}`, and `{type:'nonsense'}`, and `validateShape` refuses all four.
+- `is` refuses a legal shape holding a `RegExp` `pattern`, and `validateShape` accepts it.
+- `generate` produced a nested `shape` on 30 of 40 seeds, and `validateShape` accepted none of the 30.
+
+## Routes
+
+| Route | Ruling | Why |
+| --- | --- | --- |
+| A depth-bounded expansion of `ContractShape` | refused | Depth 3 emits 380,995 schema bytes, depth 4 passes `COMPILE_NODE_LIMIT`, and `contract` supports declaration depth 512, so it adds a second acceptance depth. |
+| A category of its own | taken | The compiler already separates its schema, guard, parser, auditor, reporter, and generator families. |
+| A refinement of `jsonShape` | refused | An intersection with JSON cannot accept a legal `RegExp` shape. |
+| A refinement of `rawShape` | refused | Specifying its guard, parser, diagnostics, generator, and schema together is a category by another name. |
+| Each package composing its guard over its contract | refused | It repairs one entry point and leaves the generator, parser, diagnostics, and schema disconnected. |
+| A general lazy or recursive DSL | refused | `validateShape` already owns cycle, depth, and expansion checks. |
+
+## Build
+
+Add `shapeShape(options?)`, `ShapeShape`, and `ShapeShapeOptions`, and put `ShapeShape` in `ContractShape`, inferring `ContractShape`. Widen `validateShape` and the `ShapeValidator` constructor to take `unknown`.
+
+| Stage | Behaviour |
+| --- | --- |
+| Declaration | A leaf with an optional `description` and no child edge. |
+| `is` | A fresh contained validator pass, expansion refusal included, with every refusal reading `false`. It never compiles the supplied shape and caches nothing by identity. |
+| `parse` | The same value by identity when `is` accepts, otherwise `undefined`. It does not coerce, fill defaults, strip members, or compile. |
+| `audit`, `explain` | Empty when `is` accepts, otherwise a `type` fault at the containing field. |
+| `generate` | A fresh valid declaration. An empty closed object shape is enough. |
+| `schema` | A `$ref` to one shared recursive declaration grammar, hoisted to the emitted document's root `$defs`. |
+
+Validation and compilation stay apart: `validateShape` accepts an optional whose default its inner shape refuses, compilation refuses it, and `is` follows `validateShape`. A legal `RegExp` shape passes `is`, and `scanShape` in `reason` still refuses it at authoring, because a pattern does not survive JSON.
+
+## The schema's limit
+
+The grammar over-approximates, and the guide states so. It describes category discriminants, required child slots, recursive children, primitive field domains, and nonempty literal and variant arrays. It does not enforce coherent sibling bounds, optional and default placement, the depth and expansion limits, the embedded raw vocabulary, or a `RegExp` brand. Exact equivalence with `validateShape` is not claimed.
+
+Emitting `$ref` carries three behaviours, each pinned by a test: `rawShape` refuses a schema holding `$ref` or `$defs`, the strict `schemaToShape` door refuses it, and the lenient door widens it. No tool or provider publishes a definition's `shape` schema on 2026-11-04, and provider acceptance of the recursive grammar is unread. The schema step is the writer's last on this row, so it stays separable.
+
+## Sizes
+
+Measured on a sketch, not on compiler output: the grammar is 2,651 bytes, and it takes a logical definition's schema from 11,887 to 14,536 bytes. A twelve-field `validateShape` read costs about 60 µs. A logical definition's `is` read about 340 µs, and about 420 µs with that validation beside it. The writer measures the built category on the same fixtures, because no ceiling stands until then.
+
+## Take-up
+
+Replace `jsonShape()` with `shapeShape()` on the `shape` key in `reason`, `qualifier`, `rater`, `interpret`, and `program`, keeping each key's optionality. Remove `shape` stripping from the lockstep proofs. Turn each test named "names the gap" into the refusal it pinned, and replace the sentences that say `is` reads a nested `shape` as any JSON value. `brief` takes the dependency chain and a proof that a recipe keeps its shape through interpretation and briefing.

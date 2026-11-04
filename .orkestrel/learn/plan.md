@@ -45,7 +45,7 @@ Build a lightweight decision model similar to Jev: typed state and a closed cand
 | `reason`, `qualifier`, `rater`, and `interpret` built to the ruling | committed 2026-11-04. Their gate figures are the writer's own and were read through filters, so they stand as self-reports until § Sequence chunk 2 closes (O25). An independent read found `interpret` silently wrong on inputs its corpus never exercised, so `research/refusal.md`'s silent 0 bounds the corpus and not the code, and `family-audit-verdict.md` holds the rows. | `reason` `3b2366d`; `qualifier` `32da0ee`; `rater` `fb78d84`; `interpret` `5104318`; `research/refusal.md` |
 | `program` built to the ruling | written, uncommitted, on `2a6f3f9`; the last complete test run read 325 total and 7 failed, all 7 patched after it and unread | § Sequence chunk 1 |
 | Study visit, owed by O23 | done by the design session, packed, with its independent read closed | `study` `957b58d` |
-| `contract`'s nested `shape` gap | reopened by O26; its `analyst` pass opens it, in parallel with the catch-up | § Sequence |
+| `contract`'s nested `shape` gap | reopened by O26, ruled on 2026-11-04, and its writer is building, in parallel with the catch-up | `designs/shapeshape.md`; § Sequence |
 | `brief`, the skeleton, and the re-pin of this package | not started | § Sequence |
 | Next action | read `program`'s gates bare through a `verifier`, commit it by explicit paths, then run its one `reviewer` round on numbered claims. Keep each dependent on local builds under O24, with no bump, push, or publish. | O24; O25 |
 
@@ -152,8 +152,8 @@ The design session set this order on 2026-11-04, and it can move a chunk (O16). 
 
 `@orkestrel/contract` runs in parallel with this order (O26), and lands before the wave's bump:
 
-1. **Design.** One `analyst` pass rules how `contract` publishes what a nested `shape` is, so that a definition contract's `is` refuses `shape: 42`. `reason`'s `isContractShape` and the other local guards `contract` can own come with it.
-2. **Build.** After the design session says its pack is done and the tree is free, one writer lands that ruling in `contract`, with a failing test first and a mutation probe, followed by one `reviewer` pass. The same writer then repairs the `rawShape` refusals that name only `["schema"]`, at about 15 sites and the walk's frames. The design session is told when that writer finishes, because `tool`, `workflow`, `ollama`, and `toolbox` move onto the final tarball then. Any move of the door and fault text into `contract` follows this writer, one at a time, on the design session's own `analyst` answer.
+1. **Design.** `designs/shapeshape.md` holds the ruling: a `shape` category whose acceptance is exactly a successful `validateShape`.
+2. **Build.** One writer lands that ruling in `contract`, with a failing test first and a mutation probe, followed by one `reviewer` pass on an engine that did not write it. The same writer then repairs the `rawShape` refusals that name only `["schema"]`, at about 15 sites and the walk's frames. The design session is told when that writer finishes, because `tool`, `workflow`, `ollama`, and `toolbox` move onto the final tarball then. Any move of the door and fault text into `contract` follows this writer, one at a time, on the design session's own `analyst` answer.
 3. **Take it up.** `reason`, `qualifier`, `rater`, `interpret`, `program`, and `brief` replace `jsonShape()` on `shape`, and each test named "names the gap" turns into the refusal it pinned.
 
 The design session runs the `orkestrel-falsify` round on the integrated stack after `program` and `brief` land, and this session runs no such round. It says when `contract`'s tarball is ready, and `SubjectDoor` in `reason` then moves to `matchesLosslessRepair` as a repair with its own mutation probe.
