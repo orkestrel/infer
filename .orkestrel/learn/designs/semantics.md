@@ -56,4 +56,9 @@ These stand beside the numbered rulings and win where they differ.
 
 **Added to ruling 8, closing a silent wrong:** `validate` errors on a cycle through negation among conclusion keys, naming the keys, for both strategies. Forward's runtime `unstratified` stays as the backstop for a definition run with `validate` off. Ruling 12 had deferred this.
 
-**Still with the user:** whether `passes: []` is a `program.validate` error when an authority exists, and whether unread gets its own `Status`. Neither reaches `reason`.
+**The two points left with the user, ruled 2026-11-03 ("Agreed on the recommendations", through the design session):**
+
+- **`passes: []` is a `program.validate` error whenever the program has an authority that can decide.** A rating-only program with no gates stays allowed.
+- **Missing information gets its own status, `incomplete`,** added to `program`'s `Status`. Eligibility stays `referral` and `decision` stays `undefined`, so nothing can approve it. `qualifier`'s synthetic referral does not change.
+
+Both land in `program`, and neither reaches `reason`.
