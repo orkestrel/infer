@@ -73,6 +73,23 @@ The general form missed the keep rule set before its run, at 8.33 against 5, and
 
 **The length.** `INTERPRET_TEXT_LIMIT`, 65,536 UTF-16 units, refuses at the first door, with no option to raise it. A counting probe found one loop behind the quadratic: an article check was handed nearly the whole preceding text for every number, 238 million characters at the limit, and now 1. A message at the limit reads in about 74 ms on this host, three reads under load.
 
+## A refusal says why
+
+Added in `interpret` `377f933`, under `plan.md` O33. Before it, `years 3 months` asked for `years`, and the number and the reason were gone by the question, because the compiler's output held only what it claimed. A question's fault said `missing` on all four traced messages.
+
+| Message | What the record now says |
+| --- | --- |
+| `years 3 months` | `3` at 6 to 7, following word `months`, field `years` |
+| `amount 3 000 000` | `3 000 000` at 7 to 16, unreadable as a digit grouping, field `amount` |
+| `amount 50000 income 120000 years` | `50000` and `120000`, each an anchor tie at field `income` |
+| `value 25, sorry, 30` | `25`, a correction, field `value`; `30`, no anchor claimed it, no field |
+
+The closed reasons are `following-word`, `unreadable`, `anchor-tie`, `correction`, `negation`, `unanchored`, and `collection`. Each is recorded where the decision is made, so `25` refused and `30` never anchored stay different facts. What it can't say, because nothing computes it, is the field an unanchored number was meant for and what the writer meant. No decision moved: every per-case outcome and traced digest matches the last column.
+
+The same commit makes the extraction stage's record hold the reader's numbers, so `3 000 000` stops showing as `[3,0,0]`, which was the opposite of letting someone see where the issue was.
+
+**What it cost, read interleaved in one ticket, each sample a fresh process.** On a message of 30,000 numbers at the text limit, the extraction stage goes from 9.46 ms to 138.19 ms, because it now runs a second reader pass, and assignment with the record goes from 15.25 ms to 22.88 ms. On a one-line message, extraction goes from 0.006 ms to 0.041 ms, and assignment is unchanged at 0.061 ms. So the worst case rises about 65 percent end to end, nearly all of it the stage record's reader pass, and the text limit is what bounds it.
+
 ## After rows 10, 11, and 12
 
 Read on `interpret` `f65b39e`, and read again by a session that did not write the rows, which matched on every row. These are the last reading changes on `interpret` before M3, each kept by a rule set before its run. Row 10, no carrying by default, moves no column, because the scorer builds a fresh instance per message.
