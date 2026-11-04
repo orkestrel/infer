@@ -153,7 +153,7 @@ Each is the user's. The recommendation is the Orchestrator's.
 | D17 | Withdrawn by O26: § Sequence carries the nested `shape` gap in this wave. | never |
 | D18 | Below § Hardening's bar. `interpret`'s question text reads "What is your years?", because it builds from the field name. | bar 1's example or M3 reads it badly enough to cost an answer |
 | D19 | Below § Hardening's bar. `interpret`'s `Recipe` requires a `definition` this package never runs, and its domain words sit in the extractor, so a recipe alone cannot be matched. This package's recipe form derives both. | a second consumer composes `interpret` without this package, or the design session rules on bar 1's line count |
-| D20 | Below § Hardening's bar, until a run shows otherwise. Two mutants in `reason`, `findFilledPaths`'s identity guard and the projection's node budget, hung at their probe's cap, so neither shows a test that fails fast and neither shows a gap. | the design session's census of what is unbounded at a door reaches them |
+| D20 | Not deferred, as the design session ruled. Two mutants in `reason`, `findFilledPaths`'s identity guard and the projection's node budget, hung at their probe's cap, because removing a guard that bounds the work works and no test names it. They go to the survivors' writer, with one test per guard and a short per-test timeout, so the mutant reads red instead of hanging. | when that test lands, this row closes |
 
 ## Sequence
 
