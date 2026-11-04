@@ -32,5 +32,7 @@ One row per dispatched unit and per user ruling on routing or scope. The carrier
 | 2026-11-03 | the user made this session the implementer and the `@orkestrel/agent` campaign's session the designer, to start when it says it is ready | user | `plan.md` O15 |
 | 2026-11-03 | the `@orkestrel/agent` campaign's session opened the design round and asked for one message on the goal, the surface, the results, the decisions, and the call site | user, through that session | `plan.md` O16 |
 | 2026-11-03 | release visit under `OLLAMA_HOST=http://127.0.0.1:1`, at the user's ask through that session: green at `7eae8eb`, with `compare` unanswered because the package is unpublished | Orchestrator | `plan.md` § State, D15 |
+| 2026-11-03 | R1 writer: 240 messages from a brief, blind | Cursor Grok 4.7 | `research/seam.md` |
+| 2026-11-03 | R1 writer: the same 240 cases, blind | Claude Haiku 5.5 | `research/seam.md` |
 | 2026-11-03 | tree-wide gates at `f1f5a14`: green, `npm test` passing every suite in its chain | `verifier`, Claude Haiku 5.5 | the message of the commit after `f1f5a14` |
 | 2026-11-03 | fix-round re-audit of 4 claims at `f1f5a14`: claims 1, 3, and 4 confirmed, claim 2 found an exact tie named a winner. The repair adopts the form it prescribed and closes with a mutation probe. | `reviewer`, Claude Sonnet 5.5 | the message of the commit after `f1f5a14` |

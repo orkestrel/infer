@@ -27,6 +27,8 @@ The tracked record of the provisional package `@orkestrel/learn`: an environment
 | `research/headtohead/` | the head-to-head's harness, sessions 4 to 6, its raw runs, and both analysis outputs; it reads `research/battery/lab.ts` and `real-1.json` to `real-3.json` when rerun |
 | `research/hosts.md` | whether a fit and its choices agree across Node and Chromium, and where a fit spends its time |
 | `research/hosts/` | that reading's harness and comparison output; copy the files into the runtime probe directory to rerun it |
+| `research/seam.md` | R1: how often `interpret` silently fills a wrong value, the plain defects behind it, and whether a head compiles to a `reason` definition |
+| `research/seam/` | that reading's recipes, generator, scorer, audit, brief, frozen digests, and outputs; its corpus waits on D16 |
 | `research/report.md` | the supplied research report, byte for byte |
 | `research/sources.md` | the primary sources an earlier session checked, and the proposals it did not reproduce |
 | `research/applied.md` | the earlier session's interpretation of the report: intent, the Jev ruling, calibration limits |

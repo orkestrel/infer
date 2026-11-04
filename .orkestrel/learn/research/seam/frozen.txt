@@ -1,0 +1,5 @@
+8582c60f2632d7b7 *tmp/r1/recipes.mjs
+8e7fd2573d990ab1 *tmp/r1/generate.mjs
+34c668f2bd0201ac *tmp/r1/brief.md
+c2b145ec8979839e *tmp/r1/truth.json
+65fbe3c64b363e0f *tmp/r1/cases.json
