@@ -73,6 +73,34 @@ The general form missed the keep rule set before its run, at 8.33 against 5, and
 
 **The length.** `INTERPRET_TEXT_LIMIT`, 65,536 UTF-16 units, refuses at the first door, with no option to raise it. A counting probe found one loop behind the quadratic: an article check was handed nearly the whole preceding text for every number, 238 million characters at the limit, and now 1. A message at the limit reads in about 74 ms on this host, three reads under load.
 
+## What isn't declared refuses
+
+Read on `interpret` `cb0bb5c`, and read again by a session that did not write it, which matched on every row.
+
+| Column | Right | Asked | Silent | Latent | Wrong fields held |
+| --- | --- | --- | --- | --- | --- |
+| `f5bf71e` | 35 | 1,165 | 0 | 68 | 63 |
+| The two laws | 33 | 1,167 | 0 | 24 | 19 |
+
+| Corpus, writer | Right | Asked | Silent | Latent | Wrong fields |
+| --- | --- | --- | --- | --- | --- |
+| r1 grok | 9 | 231 | 0 | 4 | 0 |
+| r1 haiku | 5 | 235 | 0 | 2 | 1 |
+| c1 grok | 6 | 114 | 0 | 0 | 0 |
+| c1 haiku | 7 | 113 | 0 | 1 | 1 |
+| c2 grok | 4 | 116 | 0 | 1 | 1 |
+| c2 haiku | 2 | 118 | 0 | 0 | 0 |
+| c3 grok | 0 | 120 | 0 | 13 | 13 |
+| c3 haiku | 0 | 120 | 0 | 3 | 3 |
+
+**The case for inverting.** M1's re-audit found `amount 3_000_000`, `3mn`, `30 00 000`, and `3 миллиона` each reading a part and approving past the authority's limit, and every review before it had found the next such form. The cause was one design error: the reader decided what was wrong by listing it, and kept the digit by default. So `plan.md` § Sequence holds two laws of what is admitted, and 20 groups of rules became 2.
+
+**The largest error was one no review named.** 30 of the 44 wrong fields removed are one form: `$38.50 an hour` held `hours=38.5`, because `an` was an unconditional link. 14 more are `350W` held as `panels=350`. Neither was on any list, because the lists only ever held what someone had noticed. For the debrief's record under `plan.md` O32: when each review finds the next entry of a refusal list, invert it to what's admitted, and the column shows what the reviews never reached.
+
+**What it cost.** Two right cases, both now on `known-limits.md`, and import and at-limit cost read flat, 48.32 ms to 47.14 ms and 335 ms to 325 ms. 19 wrong fields remain, 16 of them on c3's revised values, which `plan.md` D22 holds and M2's reader may catch. There was no keep rule, because this is the floor and not tuning.
+
+**The clause that admitted what the law refuses.** The law's first form let a link followed by a number hold, so `amount 5 of 3000000` kept 5, and `amount 50000 and 60000` decided on the first number when every field was filled. Taking that clause out asked on one more correct field and moved no case.
+
 ## A refusal says why
 
 Added in `interpret` `377f933`, under `plan.md` O33. Before it, `years 3 months` asked for `years`, and the number and the reason were gone by the question, because the compiler's output held only what it claimed. A question's fault said `missing` on all four traced messages.
