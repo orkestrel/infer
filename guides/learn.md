@@ -119,7 +119,7 @@ The model asks for an optional field when a reached program rule reports that it
 
 Reasons preserve the author's messages for met findings and authority limits. Conditional approvals state their condition, and an input question states the unread finding where available. An authority limit, an unrated outcome, or a non-input execution failure returns undecided with reasons. Detailed program evidence and execution traces remain in `result`.
 
-Both operations return promises. Unreadable message, selection, held-result, or answer data resolves to refusal reasons. Invalid recipes throw `DecisionModelError` at construction. Recipe words must be usable single tokens; aliases must name declared fields without assigning the same alias to different fields. A recipe requires qualification, a nonempty rating, and an authority. Observe completed operations through `emitter` or the `on` creation hooks; call `destroy` when finished.
+Both operations return promises. Unreadable message, selection, held-result, or answer data resolves to refusal reasons. Messages longer than interpret's `INTERPRET_TEXT_LIMIT`, measured in UTF-16 units, return `undecided` with an empty message and a sentence naming the limit. This applies to automatic selection, explicit selection, and held messages passed to `answer`; messages exactly at the limit read normally. Invalid recipes throw `DecisionModelError` at construction. Recipe words must be usable single tokens; aliases must name declared fields without assigning the same alias to different fields. A recipe requires qualification, a nonempty rating, and an authority. Observe completed operations through `emitter` or the `on` creation hooks; call `destroy` when finished.
 
 ## Surface
 

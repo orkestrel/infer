@@ -12,6 +12,7 @@ import {
 	optionalShape,
 } from '@orkestrel/contract'
 import { createQualificationDefinition, createRuling } from '@orkestrel/qualifier'
+import { INTERPRET_TEXT_LIMIT } from '@orkestrel/interpret'
 import { createAtom, createLogicalDefinition, createRule } from '@orkestrel/reason'
 import {
 	createFailedLoanRecipe,
@@ -21,6 +22,40 @@ import {
 import { describe, expect, it } from 'vitest'
 
 describe('decision model', () => {
+	it.each(['automatic', 'selected', 'answer'])(
+		'accepts the text limit and refuses one more unit through %s',
+		async (door) => {
+			const model = createDecisionModel({ recipes: [createLoanRecipe()] })
+			try {
+				const message = 'loan: amount 50000, income 120000, years 3'.padEnd(INTERPRET_TEXT_LIMIT)
+				const held = await model.decide('loan: amount 50000, income 120000')
+				expect(held.status).toBe('asked')
+				const accepted = await (door === 'answer'
+					? model.answer({ ...held, message }, { years: 3 })
+					: door === 'selected'
+						? model.decide(message, { recipe: 'loan' })
+						: model.decide(message))
+				expect(accepted.status).toBe('decided')
+				expect(accepted.decision).toBe('approved')
+				expect(accepted.message).toBe(message)
+				const refused = await (door === 'answer'
+					? model.answer({ ...held, message: message + ' ' }, { years: 3 })
+					: door === 'selected'
+						? model.decide(message + ' ', { recipe: 'loan' })
+						: model.decide(message + ' '))
+				expect(refused).toEqual({
+					status: 'undecided',
+					message: '',
+					answers: {},
+					basis: [],
+					questions: [],
+					reasons: [`A message must not exceed ${INTERPRET_TEXT_LIMIT} characters.`],
+				})
+			} finally {
+				model.destroy()
+			}
+		},
+	)
 	it('refuses a declared-looking held result whose question contract is invalid', async () => {
 		const model = createDecisionModel({ recipes: [createLoanRecipe()] })
 		try {

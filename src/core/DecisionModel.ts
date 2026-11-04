@@ -28,6 +28,7 @@ import {
 	createNormalizer,
 	DEFAULT_INTERPRET_FLOOR,
 	findUnclaimedNumbers,
+	INTERPRET_TEXT_LIMIT,
 	matchRecipe,
 	scanNumbers,
 } from '@orkestrel/interpret'
@@ -126,6 +127,8 @@ export class DecisionModel implements DecisionModelInterface {
 
 	#decide(message: unknown, selection?: DecisionModelSelection): DecisionModelResult {
 		if (typeof message !== 'string') return this.#refuse('', ['A message must be text.'])
+		if (message.length > INTERPRET_TEXT_LIMIT)
+			return this.#refuse('', [`A message must not exceed ${INTERPRET_TEXT_LIMIT} characters.`])
 		if (selection !== undefined) {
 			const chosen = cloneJSONRecord(selection)
 			if (chosen.recipe === 'none')
@@ -151,6 +154,8 @@ export class DecisionModel implements DecisionModelInterface {
 			typeof snapshot.message !== 'string'
 		)
 			return this.#refuse('', ['Expected an asked result with a selected recipe.'])
+		if (snapshot.message.length > INTERPRET_TEXT_LIMIT)
+			return this.#refuse('', [`A message must not exceed ${INTERPRET_TEXT_LIMIT} characters.`])
 		if (typeof snapshot.recipe !== 'string')
 			return this.#refuse(snapshot.message, [
 				'Choose a recipe by calling decide(message, { recipe: id }).',
