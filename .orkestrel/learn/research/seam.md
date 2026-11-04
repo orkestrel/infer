@@ -110,11 +110,13 @@ Read 2026-11-03 on c1 with the frozen rule, unedited: aliases reach it as data t
 | --- | --- | --- |
 | Floor, entity names only | 8, 64, 6, 19 | 5, 72, 1, 19 |
 | Authored aliases | 21, 53, 8, 15 | 27, 50, 4, 16 |
-| Oracle, the corpus's own words, top 8 a field | 85, 11, 1, 0 | 69, 22, 3, 3 |
-| Oracle, uncapped | 82, 14, 1, 0 | 65, 27, 2, 3 |
-| Oracle from the other writer only, top 8 | 84, 11, 1, 1 | 51, 39, 5, 2 |
+| Oracle, authored aliases plus the corpus's own words, top 8 a field | 85, 11, 1, 0 | 69, 22, 3, 3 |
+| Oracle, authored aliases plus those words, uncapped | 82, 14, 1, 0 | 65, 27, 2, 3 |
+| Oracle, authored aliases plus the other writer's words, top 8 | 84, 11, 1, 1 | 51, 39, 5, 2 |
 
-- The oracle clears a 35 percent bar on its own words, at 11.3 and 22.7 percent blocking, and with `leftover` still blocking at 12.4 and 25.8. From the other writer's words one voice reads 40.2 percent, so a good list from one engine can still miss another.
+Corrected 2026-11-03, at T1c: every oracle row holds the authored aliases as well as the corpus's words, which this section did not say. The other writer's words alone read 41.2 and 37.1 percent blocking, not the 40.2 and 11.3 percent below. `research/seam/t1c.txt` reads both.
+
+- The oracle clears a 35 percent bar with authored aliases and its own words, at 11.3 and 22.7 percent blocking, and with `leftover` still blocking at 12.4 and 25.8. With the other writer's words one voice reads 40.2 percent, so a good list from one engine can still miss another.
 - Silent falls with coverage: 37 silent rows on one field in c1 go to 0 with the oracle, because a number bound to an unaliased unit is not a candidate to fill anything. So on c1 the believed-default mechanism is mostly an alias gap. This is an upper bound and says nothing about aliases written without seeing the text.
 - Uncapped reads worse than a cap of 8, because more aliases add conflicts.
 - No false fire with all 9 recipes held: no c1 message takes a wrong recipe and no R1 message is taken by a c1 recipe, on any list.
@@ -165,23 +167,54 @@ A copy of the scoring, written after these figures, reads T1's own lists at T1's
 - **The first false fire.** 7 `loan` messages take `rental` under the Haiku lane with units, where T1 had no wrong recipe. Keeping only unique units removes them.
 - **The split shrank the lists.** The Haiku lane wrote 132 aliases against T1's 220, and both lanes moved plain unit words out of their aliases. So this round's aliases-only reading, 81.7 and 75.1 percent on R1, is no fair before, and T1's lists are.
 
+## T1c: words fitted from example messages
+
+Read 2026-11-03 with the frozen rule, unedited, at the design session's word, with no lanes. Development evidence on seen rows, so it claims nothing and can only choose a method. Method and scorer were committed before any fitted list was scored, at `7dbde07`, and `research/seam/t1c-frozen.txt` holds their digests. `research/seam/t1c-fit.mjs` is 89 lines of plain counting: a phrase within 3 words of a field's true number scores how often it sits there, minus how often it sits near other numbers in the same messages, and it survives only by beating 0 and its score on every other field. The top 8 are kept, trained on one writer's rows with nothing dropped, and read on the other's. Language-model writers only, two vendors, real traffic unread by the user's choice.
+
+The bar was the off-diagonal worst voice at most 35 percent blocking on c1, silent no higher than authored. **It is missed: 49.5 and 56.7 percent, with silent 3 and 1 against authored's 16 and 15.**
+
+| Nothing dropped, 9 recipes held: blocking, silent, wrong in `subject` | Read on the Haiku writer | Read on the Grok writer |
+| --- | --- | --- |
+| c1, floor | 74.2%, 19, 41 | 66.0%, 19, 38 |
+| c1, authored | 51.5%, 16, 37 | 54.6%, 15, 40 |
+| c1, T1's blind aliases, other lane | 38.1%, 16, 38 | 48.5%, 15, 39 |
+| c1, fitted on the other writer | 49.5%, 3, 7 | 56.7%, 1, 2 |
+| c1, fitted, no word of any description or the task | 74.2%, 19, 41 | 72.2%, 19, 38 |
+| R1, authored | 2.0%, 5, 31 | 6.6%, 7, 28 |
+| R1, T1's blind aliases, other lane | 20.8%, 6, 15 | 12.2%, 7, 28 |
+| R1, fitted on the other writer | 30.5%, 13, 15 | 29.4%, 0, 3 |
+
+- **The gain may all be the writers' brief.** Both writers saw the same field descriptions and task, and 76 of 92 and 76 of 96 words kept on c1 hold a word from them. Without those words the lists read no better than the floor. That removal overcorrects, since a person may use those words too, so the truth sits between the two fitted rows and this corpus cannot say where.
+- **Fitting does reach what blind lists missed.** Silent falls to 3 and 1, and wrong in `subject` to 7 and 2. Removing only the field's own description brings the 15 silent rows on one field back.
+- **Collisions are the largest blocker on c1.** 29 and 27 messages hold a `conflict`, against 7 and 2 for T1's lists. One word sits beside one field in one writer's text and beside another field in the other's, so the rule behaviour the design session named matters once a list holds that word.
+- **More examples do not help.** Read on cases not trained on, with six c1 cells per size: 5 messages a recipe read 42.7 to 64.6 percent, 10 read 47.8 to 62.7, and 20 read 45.9 to 62.2, against 49.5 and 56.7 for all. The ceiling is the method and the collisions, not the sample.
+- **Few examples carry a tail.** One of the six cells at 5 messages reads 19 silent, all wrong values: that collision gives one field another field's number with no question. At 10 and 20 silent reads 0 to 2.
+- **R1 is worse than both references,** and `loan` reads 100 percent blocking in every cell, even on the rows it trained on. Its `term` list is empty under one writer and misses under the other, and the rest of that is not traced.
+- **The window is not leaking.** A window of 5 reads as 3 does, at 49.5 and 57.7 percent. Touching the number only reads 57.7 and 27.8, so words farther off add noise in one direction.
+- **T0 was more generous than this method.** T0 added its words to the authored aliases. Its words alone read 41.2 and 37.1 percent, which still beats this method, and its authored aliases are worth about 26 points in one direction. This method with authored aliases kept reads 39.2 and 30.9.
+- **No false fire at full training:** 0 wrong recipes in every cell. One draw at 5 messages reads 2 on R1.
+
+Post hoc and no claim, chosen after seeing these rows, in `research/seam/t1c-why.txt`: touching the number only, with two words off the stop list, reads 38.1 and 20.6 percent on c1, silent 4 and 0, and 24.4 and 11.2 percent on R1. Keeping authored aliases as well reads 38.1 and 14.4 on c1. It still misses the bar, and it has not faced the brief's words being removed.
+
 ## What a missing field does at a gate
 
-Read 2026-11-03 through the source of `reason`, `qualifier`, and `program`, and not run. Take a restriction ruling on the rule `licensed equals false`, and a subject with no `licensed`.
+Read 2026-11-03 through the source of `reason`, `qualifier`, and `program`, then run end to end against the checkouts' builds, with two live controls per operator so that no pass is a dead rule: `research/seam/seam2.mjs` and `research/seam/seam2.txt`. Every operator read as the source predicted. Take a restriction ruling on the rule `licensed equals false`, and a subject with no `licensed`.
 
 1. `Evaluator.evaluate` resolves `undefined`, compares with `===`, and returns `met: false` with no `error`.
 2. `LogicalReasoner` reads only `.met`, so the rule has `applied: false`. Its `errors` hold only malformed rules, so `success` is `true`.
 3. `rulingToFinding` copies `applied: false`. `deriveFindingEligibility` keeps only applied findings, and `combineEligibilities` returns `eligible` for an empty list.
-4. `Program` sees an eligible, successful qualification and goes on to rate, and with an authority it can reach a decision.
+4. `Program` sees an eligible, successful qualification, goes on to rate, and with an authority returns `approved`, with `validate` reporting nothing.
 
 | On a missing field | Operators | A restriction written with it |
 | --- | --- | --- |
 | Does not fire | `equals`, `above`, `below`, `from`, `to`, `any`, `between` | passes silently |
 | Fires | `not`, `none`, `outside` | refuses |
 
-So a missing field reads as whatever the rule's author happened to write, and every threshold on `above`, `below`, `from`, or `to` passes. A value of the wrong type takes the same path on the ordering operators, since they require a number. The only trace is `actual: undefined` on a premise, and nothing reads it: `checkToPremise` always sets `met` to a boolean, so the absent state `Premise` documents is not reached from a rule.
+So a missing field reads as whatever the rule's author happened to write, and every threshold on `above`, `below`, `from`, or `to` passes: `credit below 600` with no `credit` returns `approved`. `null` takes the same path, and so does a number written as a string. The only trace is `actual: undefined` on a premise, and nothing reads it: `checkToPremise` always sets `met` to a boolean, so the absent state `Premise` documents is not reached from a rule.
 
-`reason`'s tests pin this for `equals`, `not`, `any`, and `none`, so it is the published contract and not an accident. Factors differ: a `required` factor reports an error and the qualifier fails closed to `referral`, while a factor without `required` contributes 0 with `success: true`, as the compile reading below measured.
+`reason`'s tests pin this for `equals`, `not`, `any`, and `none`, so it is the published contract and not an accident.
+
+Factors differ, and they fail both ways. A `required` factor reports an error: on a rated line the status is `unrated` with no decision, and in a derivation the qualifier fails closed to `referral`. A factor without `required` contributes 0 with `success: true`: a rated line returns `approved` with the amount short by that factor, and a derived score read by `below` returns `denied`.
 
 ## Whether a head compiles to a `QuantitativeDefinition`
 

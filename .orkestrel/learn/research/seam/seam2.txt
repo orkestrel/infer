@@ -1,0 +1,42 @@
+node v26.13.0; program checkout build; it resolves program 0.0.19, qualifier 0.0.20, rater 0.0.20, reason 0.0.16
+
+=== a restriction on `x`: fires control, quiet control, then x missing, null, and a string of the firing value
+equals   fires: ineligible quiet: eligible | missing passes  eligible/eligible/approved, success true, total 100, errors 0 | premise actual undefined, met false
+         null eligible/approved, string of the firing value eligible/approved
+above    fires: ineligible quiet: eligible | missing passes  eligible/eligible/approved, success true, total 100, errors 0 | premise actual undefined, met false
+         null eligible/approved, string of the firing value eligible/approved
+below    fires: ineligible quiet: eligible | missing passes  eligible/eligible/approved, success true, total 100, errors 0 | premise actual undefined, met false
+         null eligible/approved, string of the firing value eligible/approved
+from     fires: ineligible quiet: eligible | missing passes  eligible/eligible/approved, success true, total 100, errors 0 | premise actual undefined, met false
+         null eligible/approved, string of the firing value eligible/approved
+to       fires: ineligible quiet: eligible | missing passes  eligible/eligible/approved, success true, total 100, errors 0 | premise actual undefined, met false
+         null eligible/approved, string of the firing value eligible/approved
+any      fires: ineligible quiet: eligible | missing passes  eligible/eligible/approved, success true, total 100, errors 0 | premise actual undefined, met false
+         null eligible/approved, string of the firing value eligible/approved
+between  fires: ineligible quiet: eligible | missing passes  eligible/eligible/approved, success true, total 100, errors 0 | premise actual undefined, met false
+         null eligible/approved, string of the firing value eligible/approved
+not      fires: ineligible quiet: eligible | missing refuses ineligible/ineligible/denied, success true, total none, errors 0 | premise actual undefined, met true
+         null ineligible/denied, string of the firing value ineligible/denied
+none     fires: ineligible quiet: eligible | missing refuses ineligible/ineligible/denied, success true, total none, errors 0 | premise actual undefined, met true
+         null ineligible/denied, string of the firing value ineligible/denied
+outside  fires: ineligible quiet: eligible | missing refuses ineligible/ineligible/denied, success true, total none, errors 0 | premise actual undefined, met true
+         null ineligible/denied, string of the firing value ineligible/denied
+
+=== the examples, as an author would write them
+licensed equals false, licensed false:   ineligible/ineligible/denied, success true, total none, errors 0
+licensed equals false, licensed missing: eligible/eligible/approved, success true, total 100, errors 0
+validate says: {"valid":true,"errors":[],"warnings":[]}
+credit below 600, credit 550:            ineligible/ineligible/denied, success true, total none, errors 0
+credit below 600, credit missing:        eligible/eligible/approved, success true, total 100, errors 0
+not(licensed equals true), missing:      ineligible/ineligible/denied, success true, total none, errors 0
+income below and debt above, both bad:   ineligible/ineligible/denied, success true, total none, errors 0
+income below and debt above, debt gone:  eligible/eligible/approved, success true, total 100, errors 0
+
+=== factors, for contrast: a rated line reading `x`, and a derivation the gate reads
+line, factor not required, x 50:         eligible/eligible/approved, success true, total 150, errors 0
+line, factor not required, x missing:    eligible/eligible/approved, success true, total 100, errors 0
+line, factor required, x missing:        eligible/unrated/no decision, success false, total none, errors 1
+derived score below 10, not required, x missing: ineligible/ineligible/denied, success true, total none, errors 0
+derived score below 10, required, x missing:     referral/referral/no decision, success false, total none, errors 1
+
+every operator read as the source predicted, and every control behaved

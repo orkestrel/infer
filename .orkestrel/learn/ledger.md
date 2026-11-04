@@ -43,5 +43,7 @@ One row per dispatched unit and per user ruling on routing or scope. The carrier
 | 2026-11-03 | T1b word lane: up to 8 aliases and 4 units a field for 9 recipes, blind | Cursor Grok 4.7 | `research/seam.md`; `plan.md` F22 |
 | 2026-11-03 | T1b word lane: the same input, blind | Claude Haiku 5.5 | `research/seam.md`; `plan.md` F22 |
 | 2026-11-03 | the user said the model is the composed family, not a trained head, through the design session | user, through that session | `plan.md` O20 |
+| 2026-11-03 | T1c on the frozen rule at the design session's word, with no lanes: words fitted from one writer's messages, read on the other's | Orchestrator | `research/seam.md`; `plan.md` F24 |
+| 2026-11-03 | the missing field at a gate, run end to end against the checkouts' builds at the design session's word | Orchestrator | `research/seam.md`; `plan.md` F23 |
 | 2026-11-03 | tree-wide gates at `f1f5a14`: green, `npm test` passing every suite in its chain | `verifier`, Claude Haiku 5.5 | the message of the commit after `f1f5a14` |
 | 2026-11-03 | fix-round re-audit of 4 claims at `f1f5a14`: claims 1, 3, and 4 confirmed, claim 2 found an exact tie named a winner. The repair adopts the form it prescribed and closes with a mutation probe. | `reviewer`, Claude Sonnet 5.5 | the message of the commit after `f1f5a14` |
