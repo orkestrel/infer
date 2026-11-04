@@ -47,6 +47,7 @@ The tracked record of the provisional package `@orkestrel/learn`: an environment
 | `designs/semantics.md` | the semantic design `designs/settled.md` replaced, kept for its reasoning |
 | `designs/reasonrelease.md` | the `reason` release brief, with its version, migration table, and release commit replaced by `plan.md` O24 |
 | `designs/route.md` | the skeleton's route: what the composed model builds, cuts, and reports |
+| `family-audit-verdict.md` | the verdict of the independent read of `qualifier`, `rater`, and `interpret`, until its last row closes |
 | `codex.md` | the second readings owed by a different model, ordered by what a wrong answer would cost |
 
 ## Baseline

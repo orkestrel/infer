@@ -1,5 +1,7 @@
 # What refusing by default did to `interpret`
 
+**Correction, 2026-11-04.** These figures describe the corpus, and they do not bound the code at `interpret` `5104318`. An independent read found that one required mapping answers `value 50k` with `{value:50}` and `value is not 20` with `{value:20}`, with no question asked, so `family-audit-verdict.md` rows 1 and 2 stand against "silent 0" and "72 subjects, all right". Quote neither as a claim about `interpret` until those rows close and the columns are rerun.
+
 Readings taken 2026-11-04 against `interpret` `5104318` and its ancestors. One scorer reads every column, so each column scores the same way. The scorer and its saved rows stay out of this repository with the corpus, under `plan.md` D16.
 
 The corpora are R1 and the cells c1, c2, c3, 1,200 messages across two writers, Grok and Haiku. The recipes are the frozen ones, converted mechanically to a `shape` with plain `numberShape`, so no bounds and no descriptions. `today` is published 0.0.19 and reproduces the design session's 53.8, 70.8, 77.5, and 70.8.

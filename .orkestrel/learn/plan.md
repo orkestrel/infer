@@ -42,7 +42,7 @@ Build a lightweight decision model similar to Jev: typed state and a closed cand
 | Missing field at a gate, run end to end | done 2026-11-03: every operator reads as the source predicted, with live controls | `research/seam.md`; F23 |
 | Fail-open audit of the family | done 2026-11-03: read-only across six packages, each row marked and nothing ruled | `research/failopen.md`; F25 |
 | Semantic ruling and the skeleton's route | ruled by the design session, the ruling on 2026-11-03 and the route on 2026-11-04 | `designs/settled.md`; `designs/route.md` |
-| `reason`, `qualifier`, `rater`, and `interpret` built to the ruling | committed 2026-11-04. Across 1,200 messages, right 142 to 72, silent 836 to 0, and wrong recipes 231 to 5, as development evidence. Their gate figures are the writer's own and were read through filters, so they stand as self-reports until § Sequence chunk 2 closes (O25). | `reason` `3b2366d`; `qualifier` `32da0ee`; `rater` `fb78d84`; `interpret` `5104318`; `research/refusal.md` |
+| `reason`, `qualifier`, `rater`, and `interpret` built to the ruling | committed 2026-11-04. Their gate figures are the writer's own and were read through filters, so they stand as self-reports until § Sequence chunk 2 closes (O25). An independent read found `interpret` silently wrong on inputs its corpus never exercised, so `research/refusal.md`'s silent 0 bounds the corpus and not the code, and `family-audit-verdict.md` holds the rows. | `reason` `3b2366d`; `qualifier` `32da0ee`; `rater` `fb78d84`; `interpret` `5104318`; `research/refusal.md` |
 | `program` built to the ruling | written, uncommitted, on `2a6f3f9`; the last complete test run read 325 total and 7 failed, all 7 patched after it and unread | § Sequence chunk 1 |
 | Study visit, owed by O23 | done by the design session, packed, with its independent read closed | `study` `957b58d` |
 | `brief`, the skeleton, and the re-pin of this package | not started | § Sequence |
@@ -141,7 +141,7 @@ Each is the user's. The recommendation is the Orchestrator's.
 The design session set this order on 2026-11-04, and it can move a chunk (O16). Nothing unproved goes under the model.
 
 1. **`program`.** Read its gates bare through a `verifier`, commit, run one `reviewer` round on numbered claims, fix, close each repair with a mutation probe, and pack.
-2. **Catch-up on `reason`, `qualifier`, `rater`, and `interpret`.** Take bare `verifier` receipts in layer order, close each repair with a mutation probe, run one `reviewer` pass on `reason`'s one settle loop, correct `interpret`'s names against `.claude/rules/names.md`, and repack. Fix what the design session's review of `qualifier` `32da0ee`, `rater` `fb78d84`, and `interpret` `5104318` returns, and start no second review of those three.
+2. **Catch-up on `reason`, `qualifier`, `rater`, and `interpret`.** Take bare `verifier` receipts in layer order, close each repair with a mutation probe, run one `reviewer` pass on `reason`'s one settle loop, correct `interpret`'s names against `.claude/rules/names.md`, and repack. Close the rows of `family-audit-verdict.md`, and start no second review of `qualifier` `32da0ee`, `rater` `fb78d84`, or `interpret` `5104318`.
 3. **`brief`.** Build it to `designs/settled.md`, starting from `BriefCompiler.ts:161`, where `unmet` reads as a passing verdict.
 4. **Skeleton.** Build it to `designs/route.md`, and remove the regressor, `dense*`, and `app/` when it has a consumer (O21).
 5. **Re-pin this package.** Point it at the family's local builds under O24.
