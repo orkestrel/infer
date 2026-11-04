@@ -39,4 +39,24 @@ Mean microseconds on the dense artifact and these 18 rows. A fit runs each of th
 | One warm prediction | 5.0 | 3.7 |
 | Artifact JSON | 1725 B | 1728 B |
 
+The first memory reading any row here has had, on Node 26 at `7eae8eb`, from two runs of `research/hosts/memory.mjs` under `--expose-gc`. `research/hosts/memory.txt` holds the second. Chromium is unread.
+
+| Reading | Result |
+| --- | --- |
+| One retained `Regressor`, 57 parameters | 6260 B, about 110 B a parameter |
+| Heap peak over the settled start, during that fit | 41.6 and 47.0 MB, sampled every 50 epochs, which is per-epoch snapshots awaiting collection |
+| Process `maxRSS` after that fit | 144.9 and 144.7 MB |
+| Artifact, 57 parameters | 1725 B JSON, 801 B gzip, 740 B brotli |
+| Validate plus clone, per parameter | 7.10 µs at 57, 3.31 at 289, 2.30 at 1057, 1.56 at 4225, the largest shape the limits admit |
+
+The per-parameter cost falls with size, so scaling up from F15's small artifact overstates it. These size a hashed softmax's weights. The values are stand-ins of realistic spread, and pruning to 10 percent is an assumption about accuracy that nothing has tested.
+
+| Shape | Weights | `Float64Array` | JSON, full | JSON, 4 decimals | 10 percent kept |
+| --- | --- | --- | --- | --- | --- |
+| 2 by 1024 | 2048 | 16 KB | 39 KB | 15 KB | 2 KB |
+| 2 by 4096 | 8192 | 64 KB | 156 KB | 59 KB | 10 KB |
+| 4 by 4096 | 16384 | 128 KB | 312 KB | 118 KB | 20 KB |
+| 7 by 4096 | 28672 | 224 KB | 546 KB | 207 KB | 36 KB |
+| 4 by 65536 | 262144 | 2048 KB | 4995 KB | 1892 KB | 358 KB |
+
 The gradient is about 15 percent of a dense epoch on Node. The rest is the safety and snapshot work around it, which is why a 6-coefficient linear fit costs half as much as a 57-coefficient dense one. These are rough readings from one run, each mean taken after the fit warmed the code, so they rank costs and do not benchmark them.
