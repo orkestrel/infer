@@ -53,7 +53,7 @@ The broad gate removed 16 more latent cases, and it asked on 49 facts that were 
 
 ## After rows 13 to 17
 
-Read on `interpret` `6ce157a`. Every corpus row stands at the next section's table: 35 right, 1,165 asked, 0 silent, and 68 latent of 1,200, holding 63 wrong fields. `and` and `with` followed as links, in the commit after it, whose column this section records once it lands.
+Read on `interpret` `6ce157a`, and again on `196a8d9`, which took `and` and `with` as links where an anchor or a number follows. Every corpus row stands at the next section's table: 35 right, 1,165 asked, 0 silent, and 68 latent of 1,200, holding 63 wrong fields.
 
 **The corpora could not see these rows.** They close none of the 68 latent cases, because the corpora hold few of these forms. What proves them is the reviewer's own messages, each now asking with no partial value held, and the standing table of whole numeric forms. A clean column here says nothing about whether a row was needed.
 
@@ -65,8 +65,9 @@ Read on `interpret` `6ce157a`. Every corpus row stands at the next section's tab
 | The same in its narrow form, taken out | 277 | 8, of which 5 in the corpora | 3 lost |
 | A tied anchor contests both its numbers | 1 | the reviewer's one | 0 |
 | `and` and `with` taken as links whatever follows them, replaced by the narrower form below | 3 fewer | 0 | 0 |
+| The narrower form, which is what landed | those 3 return | 0 | 0 |
 
-The general form missed the keep rule set before its run, at 8.33 against 5, and the design session overrode the rule on the record. M3 reads it with everything else, under `plan.md` O33. The links' 3 fewer questions land in cases that keep asking on something else, so they gain no right case.
+The general form missed the keep rule set before its run, at 8.33 against 5, and the design session overrode the rule on the record. M3 reads it with everything else, under `plan.md` O33. All three questions the broad links removed came back under the narrow form, more than the one the design session expected, each in a message already asking: `income is $134,000 and the upfront fee`, `fee is $3,200 and I make $55,000`, and `income is $190,000 and there's a $5,900 upfront fee`. So the narrow form is the same on the corpora as having no such links, and what it gains is on messages the corpora don't hold, such as `amount 50000 and income 120000`.
 
 **What the links were allowed to let through.** Taken whatever followed them, `and` and `with` let `amount 50000 and up`, `and more`, `and change`, `amount 50000 with interest`, and `income 120000 and rising` claim the stated number with nothing left to ask about, and no corpus message has this form, so the column couldn't see it. The design session narrowed them: a link holds only when an anchor or a number follows, with one article allowed between. `and up` changes what the number means, so it gets one question, and a wrong amount never reaches the decision. `amount 50000 and 60000` and `years 3 and 6 months` still ask, on the number left unclaimed. This is the last change to this rule before M2's read. A known limit stays for M3: `amount 50000, and up` still claims 50000, because punctuation breaks the following-word test.
 
