@@ -4,7 +4,7 @@ import type { Ambiguity, Entity, NumberRefusals } from '@orkestrel/interpret'
 import type { Decision } from '@orkestrel/program'
 import type { QualificationDefinition } from '@orkestrel/qualifier'
 import type { RatingDefinition } from '@orkestrel/rater'
-import type { LogicalDefinition } from '@orkestrel/reason'
+import type { Expression, LogicalDefinition } from '@orkestrel/reason'
 import type { DECISION_MODEL_STATUSES } from './constants.js'
 
 /**
@@ -21,6 +21,34 @@ export interface DecisionModelRecipe {
 	readonly qualification: QualificationDefinition
 	readonly rating: RatingDefinition
 	readonly authority: LogicalDefinition
+}
+
+/**
+ * Declares a restriction or referral with its premises and authored message.
+ * @example
+ * const rule: DecisionModelRule = createRestriction('history', [createAtom('years', 'below', 2)], 'Two years are required.')
+ */
+export interface DecisionModelRule {
+	readonly id: string
+	readonly premises: readonly Expression[]
+	readonly effect: 'restriction' | 'referral'
+	readonly message: string
+}
+
+/**
+ * Declares a decision with one rated field and an explicit authority limit.
+ * @example
+ * const input: DecisionModelRecipeInput = { id: 'loan', name: 'Loan', words: ['loan'], shape, rules, total: 'amount', limit: null }
+ */
+export interface DecisionModelRecipeInput {
+	readonly id: string
+	readonly name: string
+	readonly words: readonly string[]
+	readonly aliases?: Readonly<Record<string, readonly string[]>>
+	readonly shape: ObjectShape
+	readonly rules: readonly DecisionModelRule[]
+	readonly total: string
+	readonly limit: number | null
 }
 
 /**

@@ -3,6 +3,7 @@ import {
 	isDecisionModelError,
 	DecisionModelError,
 	decisionModelResultContract,
+	createRecipe,
 } from '@src/core'
 import {
 	GUARD_DEPTH_LIMIT,
@@ -16,13 +17,17 @@ import { INTERPRET_TEXT_LIMIT } from '@orkestrel/interpret'
 import { createAtom, createLogicalDefinition, createRule } from '@orkestrel/reason'
 import {
 	createFailedLoanRecipe,
-	createLoanRecipe,
+	createLoanRecipe as createHandBuiltLoanRecipe,
 	DECISION_MODEL_AMBIGUOUS_MESSAGES,
 	DECISION_MODEL_REFUSAL_CASES,
+	createAuthoredLoanInput,
 } from '../../setup.js'
 import { describe, expect, it } from 'vitest'
 
-describe('decision model', () => {
+describe.each([
+	['family definitions', createHandBuiltLoanRecipe],
+	['authoring form', () => createRecipe(createAuthoredLoanInput())],
+] as const)('decision model with %s', (_form, createLoanRecipe) => {
 	it.each(DECISION_MODEL_REFUSAL_CASES)(
 		'carries the exact refused numbers for %s',
 		async (message, refusals) => {

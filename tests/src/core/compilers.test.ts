@@ -3,6 +3,8 @@ import {
 	createDecisionModel,
 	isDecisionModelError,
 	DecisionModelError,
+	compileRecipeDefinition,
+	DECISION_MODEL_CONCLUSION_PREFIX,
 } from '@src/core'
 import { createExtractor, isRecipe } from '@orkestrel/interpret'
 import {
@@ -14,7 +16,64 @@ import {
 	stringShape,
 } from '@orkestrel/contract'
 import { describe, expect, it } from 'vitest'
-import { createLoanRecipe, DECISION_MODEL_INVALID_RECIPES } from '../../setup.js'
+import {
+	createLoanRecipe,
+	createAuthoredLoanInput,
+	DECISION_MODEL_INVALID_RECIPES,
+} from '../../setup.js'
+import { createAtom } from '@orkestrel/reason'
+
+describe('authoring compiler', () => {
+	it('derives stable ids and labels and keeps each conclusion separate', () => {
+		const input = createAuthoredLoanInput()
+		const recipe = compileRecipeDefinition(input)
+		expect(recipe.qualification.id).toBe('eligibility')
+		expect(recipe.qualification.name).toBe(input.name)
+		expect(recipe.qualification.passes).toHaveLength(1)
+		expect(recipe.qualification.passes[0]).toMatchObject({ id: 'gates', name: input.name })
+		const pass = recipe.qualification.passes[0]
+		if (pass?.reasoning !== 'logical') throw new Error('Expected a logical pass.')
+		expect(pass.rules.map((rule) => [rule.id, rule.conclusion])).toEqual(
+			input.rules.map((rule) => [
+				rule.id,
+				createAtom(DECISION_MODEL_CONCLUSION_PREFIX + rule.id, 'equals', true),
+			]),
+		)
+		expect(
+			recipe.qualification.rulings?.map((ruling) => [
+				ruling.id,
+				ruling.pass,
+				ruling.rule,
+				ruling.effect,
+				ruling.message,
+			]),
+		).toEqual(input.rules.map((rule) => [rule.id, 'gates', rule.id, rule.effect, rule.message]))
+		expect(recipe.rating).toMatchObject({
+			id: 'rating',
+			name: input.name,
+			lines: [
+				{
+					id: 'amount',
+					name: 'amount',
+					rate: {
+						id: 'amount',
+						name: 'amount',
+						aggregation: 'sum',
+						groups: [
+							{
+								id: 'amount',
+								aggregation: 'sum',
+								factors: [{ id: 'amount', source: { origin: 'field', field: 'amount' } }],
+							},
+						],
+					},
+				},
+			],
+		})
+		expect(recipe.authority).toMatchObject({ id: 'authority', name: input.name })
+		expect(recipe.authority.rules).toEqual(createLoanRecipe().authority.rules)
+	})
+})
 
 describe('model recipe compiler', () => {
 	it.each(DECISION_MODEL_INVALID_RECIPES)(

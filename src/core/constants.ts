@@ -11,3 +11,10 @@ export const DECISION_MODEL_ERROR_BRAND = Symbol.for('@orkestrel/learn.DecisionM
  * DECISION_MODEL_STATUSES.includes('asked') // true
  */
 export const DECISION_MODEL_STATUSES = Object.freeze(['decided', 'asked', 'undecided'] as const)
+
+/**
+ * Names the reserved prefix for compiled rule conclusions.
+ * @example
+ * DECISION_MODEL_CONCLUSION_PREFIX + 'history' // '@learn:rule:history'
+ */
+export const DECISION_MODEL_CONCLUSION_PREFIX = '@learn:rule:'

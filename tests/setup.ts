@@ -1,5 +1,5 @@
 import type { NumberRefusals } from '@orkestrel/interpret'
-import type { DecisionModelRecipe, DecisionModelResult } from '@src/core'
+import type { DecisionModelRecipe, DecisionModelRecipeInput, DecisionModelResult } from '@src/core'
 import { numberShape, objectShape, optionalShape } from '@orkestrel/contract'
 import { createQualificationDefinition, createRuling } from '@orkestrel/qualifier'
 import { buildLineDefinition, buildRatingDefinition } from '@orkestrel/rater'
@@ -12,7 +12,59 @@ import {
 	createRule,
 	createStaticFactor,
 } from '@orkestrel/reason'
-import { createDecisionModel } from '@src/core'
+import { createDecisionModel, createRecipe, createRestriction, createReferral } from '@src/core'
+
+/** Supplies the authoring comparison's decisions, questions, reader refusals, and selection paths. */
+export const DECISION_MODEL_AUTHORING_MESSAGES: readonly string[] = Object.freeze([
+	'loan: amount 50000, income 120000, years 3',
+	'loan: amount 50000, income 120000, years 1',
+	'loan: amount 50000, income 5000, years 3',
+	'loan: amount 500000, income 120000, years 3, collateral 100',
+	'loan: amount 5000000, income 120000, years 3, collateral 50000',
+	'loan: amount 2000000, income 120000, years 3, collateral 50000',
+	'loan: amount 2000001, income 120000, years 3, collateral 50000',
+	'loan: amount 5000000, income 120000, years 1, collateral 50000',
+	'loan: amount 5000000, income 5000, years 3, collateral 50000',
+	'loan: amount 50000, income 120000',
+	'loan: amount 500000, income 120000, years 5',
+	'loan: amount 500000, income 120000, years 1',
+	'loan: amount 440, income 120000',
+	'loan: amount 50000',
+	'loan: amount 3,000,000, income 120000, years 3, collateral 50000',
+	'7; '.repeat(40),
+	'amount 50000, income 120000, years 3',
+	'another request',
+])
+
+/** Supplies the compact loan declaration beside its independent family-built comparison. */
+export function createAuthoredLoanInput(): DecisionModelRecipeInput {
+	return {
+		id: 'loan',
+		name: 'Equipment loan',
+		words: ['loan'],
+		shape: objectShape({
+			amount: numberShape({ min: 1 }),
+			income: numberShape({ min: 0 }),
+			years: numberShape({ min: 0, description: 'How many years has the business operated?' }),
+			collateral: optionalShape(numberShape({ min: 0 })),
+		}),
+		rules: [
+			createRestriction(
+				'history',
+				[createAtom('years', 'below', 2)],
+				'Two years in business are required.',
+			),
+			createReferral('review', [createAtom('income', 'below', 10000)], 'Low income needs review.'),
+			createRestriction(
+				'security',
+				[createAtom('amount', 'above', 100000), createAtom('collateral', 'below', 10000)],
+				'A large loan needs collateral.',
+			),
+		],
+		total: 'amount',
+		limit: 2000000,
+	}
+}
 
 /** Supplies exact refusal evidence for the model's unchanged numeric reads. */
 export const DECISION_MODEL_REFUSAL_CASES: ReadonlyArray<readonly [string, NumberRefusals]> = [
@@ -169,7 +221,7 @@ export function createLoanRecipe(): DecisionModelRecipe {
 
 /** Runs approval, a question, a validated answer, and a refusal without a reader. */
 export async function executeLoanExample(): Promise<readonly DecisionModelResult[]> {
-	const model = createDecisionModel({ recipes: [createLoanRecipe()] })
+	const model = createDecisionModel({ recipes: [createRecipe(createAuthoredLoanInput())] })
 	try {
 		const decided = await model.decide('loan: amount 50000, income 120000, years 3')
 		const asked = await model.decide('loan: amount 50000, income 120000')

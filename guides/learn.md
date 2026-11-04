@@ -6,89 +6,55 @@ A decision model reads a message against an explicitly authored recipe. It retur
 
 The recipe declares its vocabulary, input shape, eligibility rules, rulings, rating, and authority. The model derives field anchors and the family's execution definitions; it supplies no domain rules. It runs without a language-model reader and makes no claim of training or calibrated probabilities.
 
-## Decide an equipment loan
+## Declare an equipment loan
 
-This example requires two years in business, refers low income for review, and requires collateral when a large loan reaches the security rule. The rating records the requested amount. The authority may approve, deny, or submit it; an amount above its limit yields no decision.
+This recipe requires two years in business, refers low income for review, and requires collateral when a large loan reaches the security rule. Its total is the requested amount, with an explicit authority limit.
 
 ```ts
-import type { DecisionModelRecipe } from '@orkestrel/learn'
-import { createDecisionModel } from '@orkestrel/learn'
 import { numberShape, objectShape, optionalShape } from '@orkestrel/contract'
-import { createQualificationDefinition, createRuling } from '@orkestrel/qualifier'
-import { buildLineDefinition, buildRatingDefinition } from '@orkestrel/rater'
-import {
-	createAtom,
-	createFactorGroup,
-	createFieldFactor,
-	createLogicalDefinition,
-	createQuantitativeDefinition,
-	createRule,
-} from '@orkestrel/reason'
+import { createAtom } from '@orkestrel/reason'
+import { createRecipe, createReferral, createRestriction } from '@orkestrel/learn'
 
-export function createLoanRecipe(): DecisionModelRecipe {
-	const shape = objectShape({
+const recipe = createRecipe({
+	id: 'loan',
+	name: 'Equipment loan',
+	words: ['loan'],
+	shape: objectShape({
 		amount: numberShape({ min: 1 }),
 		income: numberShape({ min: 0 }),
 		years: numberShape({ min: 0, description: 'How many years has the business operated?' }),
 		collateral: optionalShape(numberShape({ min: 0 })),
-	})
-	const gates = createLogicalDefinition('gates', 'Eligibility', [
-		createRule('young', [createAtom('years', 'below', 2)], createAtom('blocked', 'equals', true)),
-		createRule(
-			'review',
-			[createAtom('income', 'below', 10000)],
-			createAtom('reviewed', 'equals', true),
+	}),
+	rules: [
+		createRestriction(
+			'history',
+			[createAtom('years', 'below', 2)],
+			'Two years in business are required.',
 		),
-		createRule(
-			'thin',
+		createReferral('review', [createAtom('income', 'below', 10000)], 'Low income needs review.'),
+		createRestriction(
+			'security',
 			[createAtom('amount', 'above', 100000), createAtom('collateral', 'below', 10000)],
-			createAtom('unsecured', 'equals', true),
+			'A large loan needs collateral.',
 		),
-	])
-	const qualification = createQualificationDefinition('eligibility', 'Loan eligibility', [gates], {
-		rulings: [
-			createRuling('history', 'gates', 'young', 'restriction', {
-				message: 'Two years in business are required.',
-			}),
-			createRuling('review', 'gates', 'review', 'referral', {
-				message: 'Low income needs review.',
-			}),
-			createRuling('security', 'gates', 'thin', 'restriction', {
-				message: 'A large loan needs collateral.',
-			}),
-		],
-	})
-	const rating = buildRatingDefinition('rating', 'Loan amount', [
-		buildLineDefinition(
-			'amount',
-			'Amount',
-			createQuantitativeDefinition('amount', 'Amount', [
-				createFactorGroup('amount', 'sum', [createFieldFactor('amount', 'amount')]),
-			]),
-		),
-	])
-	const authority = createLogicalDefinition('authority', 'Loan authority', [
-		createRule(
-			'cap',
-			[
-				createAtom(['outcome', 'rated'], 'equals', true),
-				createAtom(['outcome', 'total'], 'above', 2000000),
-			],
-			createAtom('capped', 'equals', true),
-		),
-	])
-	return {
-		id: 'loan',
-		name: 'Equipment loan',
-		words: ['loan'],
-		shape,
-		qualification,
-		rating,
-		authority,
-	}
-}
+	],
+	total: 'amount',
+	limit: 2000000,
+})
+```
 
-const model = createDecisionModel({ recipes: [createLoanRecipe()] })
+The declaration compiles to the same full recipe the model accepts. It derives rule references and machine conclusions; it does not infer business policy. Declare a finite numeric limit, or `null` for no limit. Omitting the limit refuses creation. A total must name a declared numeric field that cannot be null or absent; an optional numeric field needs a valid default. Duplicate rule ids and declared or read fields using the reserved conclusion prefix refuse creation. Shape, vocabulary, and family-definition validation remain in force.
+
+The shorthand provides restriction and referral rules only. For a condition, multiple rating factors, several lines, or an authority limit on another field, construct a full `DecisionModelRecipe` with the family builders. No additional shorthand is implied. Generated conclusions and a disabled cap remain technical evidence in `result`; they do not supply reasons, basis values, or question text. Messages retain the family's `{{field}}` interpolation.
+
+## Decide an equipment loan
+
+Pass the preceding recipe to a model and answer the questions it returns.
+
+```ts
+import { createDecisionModel } from '@orkestrel/learn'
+
+const model = createDecisionModel({ recipes: [recipe] })
 try {
 	const decided = await model.decide('loan: amount 50000, income 120000, years 3')
 	const asked = await model.decide('loan: amount 50000, income 120000')
@@ -127,26 +93,33 @@ Both operations return promises. Unreadable message, selection, held-result, or 
 
 The following table is checked against the core declarations and their doc blocks:
 
-| Name                          | Kind      | Signature                                                                                                               | Summary                                                                               |
-| ----------------------------- | --------- | ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `DECISION_MODEL_STATUSES`     | const     | `readonly ["decided", "asked", "undecided"]`                                                                            | Lists the outcomes a decision model can return.                                       |
-| `DecisionModelStatus`         | type      | `(typeof DECISION_MODEL_STATUSES)[number]`                                                                              | Names the decision, clarification, or refusal outcome.                                |
-| `buildDecisionModelReasons`   | function  | `(result: ProgramResult, faults?: readonly AuditFault[]) => readonly string[]`                                          | Describes the findings and authority limits that explain a program outcome.           |
-| `DecisionModel`               | class     | `new (options: DecisionModelOptions) => DecisionModelInterface`                                                         | Composes message interpretation and decision rules without a language model.          |
-| `DecisionModelEventMap`       | type      | `{ readonly decide: readonly [result: DecisionModelResult]; readonly answer: readonly [result: DecisionModelResult]; }` | Names the completed model operations observers can receive.                           |
-| `DecisionModelInterface`      | interface | `{ emitter, decide(), answer(), destroy() }`                                                                            | Defines message decisions and validated continuations without a reader.               |
-| `DECISION_MODEL_ERROR_BRAND`  | const     | `unique symbol`                                                                                                         | Identifies model errors across installed copies and module formats.                   |
-| `DecisionModelError`          | class     | `new (message: string) => DecisionModelError`                                                                           | Reports an invalid decision recipe before a model accepts messages.                   |
-| `DecisionModelOptions`        | interface | `{ recipes, on?, error? }`                                                                                              | Configures the decisions available to one model.                                      |
-| `DecisionModelRecipe`         | interface | `{ id, name, words, aliases?, shape, qualification, rating, authority }`                                                | Declares a decision's vocabulary, subject, rules, rating, and authority.              |
-| `DecisionModelResult`         | interface | `{ status, message, recipe?, answers, basis, refusals?, questions, reasons, decision?, result? }`                       | Carries a decision, questions, or reasons no decision could be made.                  |
-| `DecisionModelSelection`      | interface | `{ recipe }`                                                                                                            | Selects a recipe explicitly, with `none` declining every recipe.                      |
-| `buildDecisionModelQuestions` | function  | `(recipe: Recipe, faults: readonly AuditFault[]) => readonly Ambiguity[]`                                               | Converts reached subject faults into questions using the recipe's field descriptions. |
-| `compileDecisionModelRecipe`  | function  | `(recipe: DecisionModelRecipe) => Recipe`                                                                               | Derives interpretation fields from the decision's shape and explicit vocabulary.      |
-| `createDecisionModel`         | function  | `(options: DecisionModelOptions) => DecisionModelInterface`                                                             | Creates a model from explicitly authored decision recipes.                            |
-| `isDecisionModelError`        | function  | `(value: unknown) => value is DecisionModelError`                                                                       | Checks whether an error carries the model definition error contract across copies.    |
-| `decisionModelResultContract` | const     | `ContractInterface<unknown>`                                                                                            | Validates a model result after JSON transport without trusting its evidence as input. |
-| `decisionModelResultShape`    | const     | `ContractShape`                                                                                                         | Describes the JSON decision result, including its replay inputs and evidence.         |
+| Name                               | Kind      | Signature                                                                                                               | Summary                                                                                  |
+| ---------------------------------- | --------- | ----------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `DECISION_MODEL_STATUSES`          | const     | `readonly ["decided", "asked", "undecided"]`                                                                            | Lists the outcomes a decision model can return.                                          |
+| `DecisionModelStatus`              | type      | `(typeof DECISION_MODEL_STATUSES)[number]`                                                                              | Names the decision, clarification, or refusal outcome.                                   |
+| `buildDecisionModelReasons`        | function  | `(result: ProgramResult, faults?: readonly AuditFault[]) => readonly string[]`                                          | Describes the findings and authority limits that explain a program outcome.              |
+| `DecisionModel`                    | class     | `new (options: DecisionModelOptions) => DecisionModelInterface`                                                         | Composes message interpretation and decision rules without a language model.             |
+| `DecisionModelEventMap`            | type      | `{ readonly decide: readonly [result: DecisionModelResult]; readonly answer: readonly [result: DecisionModelResult]; }` | Names the completed model operations observers can receive.                              |
+| `DecisionModelInterface`           | interface | `{ emitter, decide(), answer(), destroy() }`                                                                            | Defines message decisions and validated continuations without a reader.                  |
+| `DECISION_MODEL_ERROR_BRAND`       | const     | `unique symbol`                                                                                                         | Identifies model errors across installed copies and module formats.                      |
+| `DecisionModelError`               | class     | `new (message: string) => DecisionModelError`                                                                           | Reports an invalid decision recipe before a model accepts messages.                      |
+| `DecisionModelOptions`             | interface | `{ recipes, on?, error? }`                                                                                              | Configures the decisions available to one model.                                         |
+| `DecisionModelRecipe`              | interface | `{ id, name, words, aliases?, shape, qualification, rating, authority }`                                                | Declares a decision's vocabulary, subject, rules, rating, and authority.                 |
+| `DecisionModelResult`              | interface | `{ status, message, recipe?, answers, basis, refusals?, questions, reasons, decision?, result? }`                       | Carries a decision, questions, or reasons no decision could be made.                     |
+| `DecisionModelSelection`           | interface | `{ recipe }`                                                                                                            | Selects a recipe explicitly, with `none` declining every recipe.                         |
+| `buildDecisionModelQuestions`      | function  | `(recipe: Recipe, faults: readonly AuditFault[]) => readonly Ambiguity[]`                                               | Converts reached subject faults into questions using the recipe's field descriptions.    |
+| `compileDecisionModelRecipe`       | function  | `(recipe: DecisionModelRecipe) => Recipe`                                                                               | Derives interpretation fields from the decision's shape and explicit vocabulary.         |
+| `createDecisionModel`              | function  | `(options: DecisionModelOptions) => DecisionModelInterface`                                                             | Creates a model from explicitly authored decision recipes.                               |
+| `isDecisionModelError`             | function  | `(value: unknown) => value is DecisionModelError`                                                                       | Checks whether an error carries the model definition error contract across copies.       |
+| `decisionModelResultContract`      | const     | `ContractInterface<unknown>`                                                                                            | Validates a model result after JSON transport without trusting its evidence as input.    |
+| `decisionModelResultShape`         | const     | `ContractShape`                                                                                                         | Describes the JSON decision result, including its replay inputs and evidence.            |
+| `DecisionModelRecipeInput`         | interface | `{ id, name, words, aliases?, shape, rules, total, limit }`                                                             | Declares a decision with one rated field and an explicit authority limit.                |
+| `DecisionModelRule`                | interface | `{ id, premises, effect, message }`                                                                                     | Declares a restriction or referral with its premises and authored message.               |
+| `DECISION_MODEL_CONCLUSION_PREFIX` | const     | `"@learn:rule:"`                                                                                                        | Names the reserved prefix for compiled rule conclusions.                                 |
+| `createRecipe`                     | function  | `(input: DecisionModelRecipeInput) => DecisionModelRecipe`                                                              | Creates a validated decision recipe from rules, one rated field, and an explicit limit.  |
+| `createRestriction`                | function  | `(id: string, premises: readonly Expression[], message: string) => DecisionModelRule`                                   | Creates a restriction from its premises and authored message.                            |
+| `createReferral`                   | function  | `(id: string, premises: readonly Expression[], message: string) => DecisionModelRule`                                   | Creates a referral from its premises and authored message.                               |
+| `compileRecipeDefinition`          | function  | `(input: DecisionModelRecipeInput) => DecisionModelRecipe`                                                              | Compiles an authoring declaration into qualification, rating, and authority definitions. |
 
 ## Methods
 

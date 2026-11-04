@@ -1,11 +1,80 @@
 import type { Recipe } from '@orkestrel/interpret'
-import type { DecisionModelRecipe } from './types.js'
+import type { DecisionModelRecipe, DecisionModelRecipeInput } from './types.js'
+import { createQualificationDefinition, createRuling } from '@orkestrel/qualifier'
+import { buildLineDefinition, buildRatingDefinition } from '@orkestrel/rater'
+import {
+	createAtom,
+	createFactorGroup,
+	createFieldFactor,
+	createLogicalDefinition,
+	createQuantitativeDefinition,
+	createRule,
+} from '@orkestrel/reason'
+import { DECISION_MODEL_CONCLUSION_PREFIX } from './constants.js'
 import { arrayOf, cloneJSONRecord, isError, isRecord, isString } from '@orkestrel/contract'
 import { isRecipe, tokenize } from '@orkestrel/interpret'
 import { isQualificationDefinition } from '@orkestrel/qualifier'
 import { isRatingDefinition } from '@orkestrel/rater'
 import { isContractShape, isLogicalDefinition, scanShape } from '@orkestrel/reason'
 import { DecisionModelError, isDecisionModelError } from './errors.js'
+
+/**
+ * Compiles an authoring declaration into qualification, rating, and authority definitions.
+ * @remarks Use createRecipe to validate the declaration at creation.
+ * @example
+ * compileRecipeDefinition(input).authority.id // 'authority'
+ */
+export function compileRecipeDefinition(input: DecisionModelRecipeInput): DecisionModelRecipe {
+	return {
+		id: input.id,
+		name: input.name,
+		words: input.words,
+		...(input.aliases === undefined ? {} : { aliases: input.aliases }),
+		shape: input.shape,
+		qualification: createQualificationDefinition(
+			'eligibility',
+			input.name,
+			[
+				createLogicalDefinition(
+					'gates',
+					input.name,
+					input.rules.map((rule) =>
+						createRule(
+							rule.id,
+							rule.premises,
+							createAtom(DECISION_MODEL_CONCLUSION_PREFIX + rule.id, 'equals', true),
+						),
+					),
+				),
+			],
+			{
+				rulings: input.rules.map((rule) =>
+					createRuling(rule.id, 'gates', rule.id, rule.effect, { message: rule.message }),
+				),
+			},
+		),
+		rating: buildRatingDefinition('rating', input.name, [
+			buildLineDefinition(
+				input.total,
+				input.total,
+				createQuantitativeDefinition(input.total, input.total, [
+					createFactorGroup(input.total, 'sum', [createFieldFactor(input.total, input.total)]),
+				]),
+			),
+		]),
+		authority: createLogicalDefinition('authority', input.name, [
+			createRule(
+				'cap',
+				[
+					createAtom(['outcome', 'rated'], 'equals', true),
+					...(input.limit === null ? [] : [createAtom(['outcome', 'total'], 'above', input.limit)]),
+				],
+				createAtom('capped', 'equals', true),
+				input.limit === null ? { enabled: false } : {},
+			),
+		]),
+	}
+}
 
 /**
  * Derives interpretation fields from the decision's shape and explicit vocabulary.

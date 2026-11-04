@@ -13,11 +13,34 @@ await new GuideCommand({
 }).execute(async ({ files, report, root, rows }) => {
 	const { createGuide } = await import('@orkestrel/guide')
 	const { requireValue } = await import('@orkestrel/test')
-	const { decisionModelResultContract } = await import('@src/core')
-	const { executeLoanExample } = await import('./setup.js')
+	const { decisionModelResultContract, createRecipe, createDecisionModel } =
+		await import('@src/core')
+	const { executeLoanExample, createAuthoredLoanInput } = await import('./setup.js')
 	const { describe, expect, it } = await import('vitest')
 
 	describe('guides', () => {
+		it('executes the Declare an equipment loan example', async () => {
+			const recipe = createRecipe(createAuthoredLoanInput())
+			const model = createDecisionModel({ recipes: [recipe] })
+			try {
+				expect((await model.decide('loan: amount 50000, income 120000, years 1')).reasons).toEqual([
+					'Two years in business are required.',
+				])
+				expect((await model.decide('loan: amount 50000, income 5000, years 3')).decision).toBe(
+					'submitted',
+				)
+				expect(
+					(await model.decide('loan: amount 500000, income 120000, years 3, collateral 100'))
+						.decision,
+				).toBe('denied')
+				expect(
+					(await model.decide('loan: amount 5000000, income 120000, years 3, collateral 50000'))
+						.status,
+				).toBe('undecided')
+			} finally {
+				model.destroy()
+			}
+		})
 		it('indexes the public module and its full documented contract', () => {
 			expect(root.length).toBeGreaterThan(0)
 			expect(rows).toHaveLength(1)
