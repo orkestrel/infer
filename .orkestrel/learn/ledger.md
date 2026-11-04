@@ -69,4 +69,4 @@ One row per dispatched unit and per user ruling on routing or scope. The carrier
 | 2026-11-04 | contract-shape: how `contract` publishes what a nested `shape` is | `analyst`, Codex GPT-6 Astra | `designs/shapeshape.md` |
 | 2026-11-04 | contract-write: that ruling in `contract`, then `rawShape`'s refusal paths | `astra`, Codex GPT-6 Astra | `contract` `c2ae2db` |
 | 2026-11-04 | gates for `contract`, read bare, all exit 0 | `verifier`, Codex GPT-6 Luna | `contract` `c2ae2db` |
-| 2026-11-04 | one review of `contract` `c2ae2db`, on an engine that did not write it, as the user's "when they are needed" | `reviewer`, Claude Opus 5.5 | the commit that closes it |
+| 2026-11-04 | one review of `contract` `c2ae2db`, on an engine that did not write it, as the user's "when they are needed": a parsed result its own guard refused, `is` exponential on cyclic data, one false schema sentence, `reason`'s stale `FAULT_KINDS`, and six mutations no test caught | `reviewer`, Claude Opus 5.5 | `designs/shapeshape.md`; the commit that closes it |
