@@ -13,7 +13,7 @@ Four bars make the exit, each written before any run against it:
 3. **Better than its controls.** It beats `interpret` alone and the plain rule on the same messages, after its own cost is counted. A loss gets written with its cause and the next step, with no manufactured crossover.
 4. **Published.** The family is on the registry in layer order, then this package, under a name the user picks.
 
-The design session sets the import and per-message bars without a reader from M1's first reading.
+Two cost bars come from M1's first reading of 71.13 ms and 1.53 ms, on Node. Cold import is at most 85 ms median over 20 fresh processes. It is read again on the build that ships after the delete commit, and a lower reading becomes the new number, with the same 20 percent margin. One `decide` with no reader is at most 5 ms median per message over 200 after warm-up. It guards against something going badly wrong, because a language model adds at least 1.3 s when one is present, and M3's reading with several recipes and varied messages replaces it. A miss that is still faster than today stays, by the user's word.
 
 ## Repositories
 
