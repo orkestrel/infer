@@ -1,6 +1,6 @@
 # Test learning with Study
 
-Moved unchanged from commit `87a6463`. Its status sentences and links describe that commit; `plan.md` § State holds the state.
+Moved unchanged from commit `87a6463`. Its status sentences and links describe that commit; `plan.md` § State holds the state. The study files left in `a6a25c4`, so its run instructions and implementation rows describe that commit's parent, `bcf4813`, and M3 restores them from there for the model (`plan.md` O31). It stays as M3's prior art.
 
 > Research revision: the Study harness and preserved evidence below are unchanged. Prior execution is historical, not a rerun. Added baseline proofs belong to the ordinary application helper suite. Current checks are in [reports/revision.md](reports/revision.md); future placement Study arms are in [PLAN.md](PLAN.md).
 

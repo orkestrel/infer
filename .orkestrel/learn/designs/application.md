@@ -1,6 +1,6 @@
 # Execution-cost study
 
-> The browser application this design describes was removed at the user's word (`plan.md` O23). This stays as the record of what was built.
+> The browser application this design describes was removed at the user's word (`plan.md` O23). This stays as the record of what was built. The server, worker, and commands it names left in `a6a25c4`, and that commit's parent, `bcf4813`, holds them, so its run sections and build claims describe that parent and not this tree.
 
 Moved unchanged from commit `87a6463`. Its status sentences and links describe that commit; `plan.md` § State holds the state.
 
