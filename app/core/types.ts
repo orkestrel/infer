@@ -179,13 +179,13 @@ export type CostEvent =
 	  }
 	| { readonly phase: 'complete'; readonly result: CostResult }
 
-/** Carries a correlated browser worker request. */
+/** Carries a correlated worker request. */
 export interface CostRequest {
 	readonly id: string
 	readonly work: CostWork
 }
 
-/** Carries a correlated browser worker outcome. */
+/** Carries a correlated worker outcome. */
 export type CostReply =
 	| { readonly id: string; readonly success: true; readonly results: readonly ReasonResult[] }
 	| { readonly id: string; readonly success: false; readonly message: string }

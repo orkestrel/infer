@@ -1,34 +1,10 @@
-import type { JourneyVariant } from '@orkestrel/test'
 import type { PluginOption, UserConfig } from 'vite'
 import { mergeConfig } from 'vite'
-import { existsSync } from 'node:fs'
-import { playwright } from '@vitest/browser-playwright'
 import { defineConfig } from 'vitest/config'
 import manifest from './package.json' with { type: 'json' }
 import tsconfig from './tsconfig.json' with { type: 'json' }
-import {
-	enforceBuildLog,
-	environmentBoundary,
-	outputBoundary,
-	resolveApplication,
-} from './configs/helpers.js'
-import { resolveBrowser, resolvePinnedBrowser } from './configs/browsers.js'
-import { commands } from './configs/commands.js'
+import { enforceBuildLog, environmentBoundary, outputBoundary } from './configs/helpers.js'
 import { fileURLToPath, URL } from 'node:url'
-
-const browserOptions = resolveBrowser(resolvePinnedBrowser(), process.platform, process.env)
-// Vitest writes a page.screenshot() capture beside its test file unless a directory is named.
-const screenshots = resolveWorkspacePath('tmp/captures/screenshots')
-
-const optimizeDeps = {
-	include: ['@orkestrel/test', '@orkestrel/test/browser', '@orkestrel/contract'],
-}
-
-const capture = process.env.CAPTURE === '1'
-
-const applications = {
-	browser: appBrowser,
-}
 
 export function resolveWorkspacePath(relativePath: string): string {
 	return fileURLToPath(new URL(relativePath, import.meta.url))
@@ -156,36 +132,6 @@ function isNamedPlugin(plugin: PluginOption): plugin is { name: string } {
 	)
 }
 
-export function sheetProject(name: string, override?: UserConfig): UserConfig {
-	const project: UserConfig = {
-		resolve,
-		optimizeDeps,
-		publicDir: false,
-		test: {
-			name: { label: name, color: 'magenta' },
-			root: resolveWorkspacePath('.'),
-			isolate: false,
-			setupFiles: [
-				'./tests/setup.ts',
-				'./tests/setupBrowser.ts',
-				...(existsSync(resolveWorkspacePath('tests/setupStyles.ts'))
-					? ['./tests/setupStyles.ts']
-					: []),
-			],
-			browser: {
-				enabled: true,
-				provider: playwright(browserOptions),
-				commands,
-				screenshotDirectory: screenshots,
-				instances: [{ browser: 'chromium', headless: true }],
-			},
-			fileParallelism: false,
-			sequence: { groupOrder: 1 },
-		},
-	}
-	return mergeOverride(project, override)
-}
-
 export function srcCore(override?: UserConfig): UserConfig {
 	const project: UserConfig = {
 		resolve,
@@ -218,77 +164,6 @@ export function appCore(override?: UserConfig): UserConfig {
 			setupFiles: ['./tests/setup.ts'],
 			environment: 'node',
 			browser: { enabled: false },
-		},
-	}
-	return mergeOverride(project, override)
-}
-
-export function appBrowser(override?: UserConfig): UserConfig {
-	const output = 'dist/app/browser'
-	const project: UserConfig = {
-		resolve,
-		optimizeDeps,
-		plugins: [outputBoundary(output), environmentBoundary('app/browser')],
-		root: resolveWorkspacePath('app/browser'),
-		publicDir: false,
-		build: {
-			assetsInlineLimit: 0,
-			emptyOutDir: true,
-			outDir: resolveWorkspacePath(output),
-			rolldownOptions: {
-				onLog: enforceBuildLog,
-				input: resolveWorkspacePath('app/browser/index.html'),
-			},
-		},
-		test: {
-			name: { label: 'app:browser', color: 'blue' },
-			root: resolveWorkspacePath('.'),
-			dir: resolveWorkspacePath('.'),
-			include: ['tests/app/browser/**/*.test.ts'],
-			exclude: ['tests/app/browser/integration.test.ts'],
-			setupFiles: ['./tests/setup.ts', './tests/setupBrowser.ts'],
-			browser: {
-				enabled: true,
-				provider: playwright(browserOptions),
-				commands,
-				screenshotDirectory: screenshots,
-				instances: [{ browser: 'chromium', headless: true }],
-			},
-			fileParallelism: false,
-			sequence: { groupOrder: 1 },
-		},
-	}
-	return mergeOverride(project, override)
-}
-
-// Replace the journey fields directly: merging would concatenate the ordinary include
-// and retain the exclusion of the journey suite.
-export function appJourney(
-	variant: JourneyVariant,
-	variants: readonly JourneyVariant[],
-	mode?: string,
-	override?: UserConfig,
-): UserConfig {
-	const application = resolveApplication(mode, applications)
-	const browser = applications[application]()
-	const project: UserConfig = {
-		...browser,
-		test: {
-			...browser.test,
-			name: { label: `journey:${variant.name}`, color: 'green' },
-			include: [`tests/app/${application}/integration.test.ts`],
-			exclude: [],
-			provide: { variant: variant.name, variants, capture },
-			browser: {
-				...browser.test?.browser,
-				enabled: true,
-				// The runner UI CSS-scales the tester iframe, which scales observer root bounds and margins.
-				ui: false,
-				viewport: { width: variant.width, height: variant.height },
-				instances: (browser.test?.browser?.instances ?? []).map(
-					({ name: _name, ...instance }) => instance,
-				),
-			},
 		},
 	}
 	return mergeOverride(project, override)
@@ -404,26 +279,6 @@ export function setup(override?: UserConfig): UserConfig {
 	return mergeOverride(project, override)
 }
 
-export function setupBrowser(override?: UserConfig): UserConfig {
-	const project: UserConfig = {
-		resolve,
-		optimizeDeps,
-		test: {
-			name: { label: 'setup:browser', color: 'blue' },
-			include: ['tests/setupBrowser.test.ts', 'tests/setupStyles.test.ts'],
-			setupFiles: ['./tests/setup.ts', './tests/setupBrowser.ts'],
-			browser: {
-				enabled: true,
-				provider: playwright(browserOptions),
-				commands,
-				screenshotDirectory: screenshots,
-				instances: [{ browser: 'chromium', headless: true }],
-			},
-		},
-	}
-	return mergeOverride(project, override)
-}
-
 export function guides(override?: UserConfig): UserConfig {
 	const project: UserConfig = {
 		resolve,
@@ -504,15 +359,12 @@ export default defineConfig({
 		// Vitest 5.0.5 hands cached code to the module runner as bytes, which breaks stack mapping.
 		fsModuleCache: false,
 		projects: [
-			'./configs/src/vite.styles.config.ts',
 			srcCore,
 			appCore,
-			appBrowser,
 			appServer,
 			policy,
 			config,
 			setup,
-			setupBrowser,
 			guides,
 			studies,
 			distribution,

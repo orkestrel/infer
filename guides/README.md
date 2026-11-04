@@ -10,7 +10,7 @@ The public surface has one owner:
 | ---------- | ------------------- | ----------------------- | ----------------------------------- |
 | Regression | [Learner](learn.md) | [src/core](../src/core) | [tests/src/core](../tests/src/core) |
 
-The application has no published browser or server import.
+The application has no published server import.
 
 ## By directory
 
@@ -20,9 +20,7 @@ Each directory has a distinct responsibility:
 | --------------------------------- | ------------------------------------------------------------ | ----------------------------------------------------------- | -------------------------------------------------- |
 | [src/core](../src/core)           | Portable fitting, prediction, validation, and serialization  | [Learner](learn.md)                                         | [Core tests](../tests/src/core)                    |
 | [app/core](../app/core)           | Reason workloads, measurement protocol, features, and replay | [Application](../.orkestrel/learn/designs/application.md)   | [Application tests](../tests/app/core)             |
-| [app/browser](../app/browser)     | Browser workers, controls, SVG charts, and JSON export       | [Application](../.orkestrel/learn/designs/application.md)   | [Browser tests](../tests/app/browser)              |
 | [app/server](../app/server)       | Node worker pool and command                                 | [Application](../.orkestrel/learn/designs/application.md)   | [Node tests](../tests/app/server)                  |
-| [src/styles](../src/styles)       | Sass tokens and study presentation                           | [Interface](../.orkestrel/learn/designs/interface.md)       | [Style tests](../tests/src/styles)                 |
 | [configs](../configs)             | Scaffold build and verification configuration                | [Scaffold](scaffold.md)                                     | [Configuration tests](../tests/config.test.ts)     |
 | [tests/studies](../tests/studies) | On-demand learner comparison through Study                   | [Learning comparison](../.orkestrel/learn/designs/study.md) | [Study proof](../tests/studies/regression.test.ts) |
 

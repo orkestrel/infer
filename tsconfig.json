@@ -21,10 +21,8 @@
 		"skipLibCheck": true,
 		"noEmit": true,
 		"paths": {
-			"@src/styles": ["./src/styles/index.ts"],
 			"@src/core": ["./src/core/index.ts"],
 			"@app/core": ["./app/core/index.ts"],
-			"@app/browser": ["./app/browser/index.ts"],
 			"@app/server": ["./app/server/index.ts"],
 			"@orkestrel/learn": ["./src/core/index.ts"]
 		}

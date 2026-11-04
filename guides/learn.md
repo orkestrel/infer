@@ -4,7 +4,7 @@
 
 The reusable core fits a scalar number from a fixed-length feature vector. Setting `RegressionOptions.hidden` to zero selects linear regression; a positive width selects one tanh hidden layer and a linear output. The core uses JavaScript arithmetic, with no Python, model download, tensor engine, or host import.
 
-The public import is `@orkestrel/learn`. This workspace is an unpublished working package; use the source alias inside the application or the built package in a local consumer. See the [guide index](README.md) for the browser and Node application.
+The public import is `@orkestrel/learn`. This workspace is an unpublished working package; use the source alias inside the application or the built package in a local consumer. See the [guide index](README.md) for the Node application.
 
 ## Surface
 
