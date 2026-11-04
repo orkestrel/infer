@@ -1,28 +1,23 @@
 # Guides
 
-The learner guide documents the package's public TypeScript surface. See the [campaign record](../.orkestrel/learn/README.md) for the private cost experiment, the on-demand Study proof, the research, and the next step.
+The learner guide documents the package's public TypeScript surface. See the [campaign record](../.orkestrel/learn/README.md) for historical cost research and future model study work.
 
 ## By concept
 
 The public surface has one owner:
 
-| Concept                  | Spec                | Source                  | Tests                           |
-| ------------------------ | ------------------- | ----------------------- | ------------------------------- |
-| Decisions and regression | [Learner](learn.md) | [src/core](../src/core) | [Core tests](../tests/src/core) |
-
-The application has no published server import.
+| Concept   | Spec                  | Source                  | Tests                           |
+| --------- | --------------------- | ----------------------- | ------------------------------- |
+| Decisions | [Decisions](learn.md) | [src/core](../src/core) | [Core tests](../tests/src/core) |
 
 ## By directory
 
 Each directory has a distinct responsibility:
 
-| Directory                         | Responsibility                                                  | Guide                                                       | Tests                                              |
-| --------------------------------- | --------------------------------------------------------------- | ----------------------------------------------------------- | -------------------------------------------------- |
-| [src/core](../src/core)           | Decisions, questions, regression, validation, and serialization | [Learner](learn.md)                                         | [Core tests](../tests/src/core)                    |
-| [app/core](../app/core)           | Reason workloads, measurement protocol, features, and replay    | [Application](../.orkestrel/learn/designs/application.md)   | [Application tests](../tests/app/core)             |
-| [app/server](../app/server)       | Node worker pool and command                                    | [Application](../.orkestrel/learn/designs/application.md)   | [Node tests](../tests/app/server)                  |
-| [configs](../configs)             | Scaffold build and verification configuration                   | [Scaffold](scaffold.md)                                     | [Configuration tests](../tests/config.test.ts)     |
-| [tests/studies](../tests/studies) | On-demand learner comparison through Study                      | [Learning comparison](../.orkestrel/learn/designs/study.md) | [Study proof](../tests/studies/regression.test.ts) |
+| Directory               | Responsibility                                | Guide                   | Tests                                          |
+| ----------------------- | --------------------------------------------- | ----------------------- | ---------------------------------------------- |
+| [src/core](../src/core) | Decisions, questions, and result contracts    | [Decisions](learn.md)   | [Core tests](../tests/src/core)                |
+| [configs](../configs)   | Scaffold build and verification configuration | [Scaffold](scaffold.md) | [Configuration tests](../tests/config.test.ts) |
 
 ## Convention authority
 

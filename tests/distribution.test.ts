@@ -5,7 +5,7 @@ import {
 	runDistributionNode,
 	writeDistributionFile,
 } from './setupDistribution.js'
-import { MODEL_CONSUMER_PROBE, REGRESSION_CONSUMER_PROBE } from './setupServer.js'
+import { MODEL_CONSUMER_PROBE } from './setupServer.js'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { join } from 'node:path'
 
@@ -45,22 +45,5 @@ describe('installed package consumer', () => {
 	it('publishes no browser face this proof cannot drive [requires the registry]', (context) => {
 		const faces = DISTRIBUTION_SUITE.read(context).entries.filter((entry) => entry.browsable)
 		expect(faces.map((entry) => entry.subpath)).toStrictEqual([])
-	})
-	it('recognizes branded errors across installed ESM, CommonJS, and a physical copy', (context) => {
-		const stage = DISTRIBUTION_SUITE.read(context)
-		const probe = join(stage.consumer, 'regression.mjs')
-		writeDistributionFile(probe, REGRESSION_CONSUMER_PROBE)
-		const result = runDistributionNode([probe], stage.consumer)
-		expect(result.status).toBe(0)
-		const observation: unknown = JSON.parse(result.stdout)
-		expect(observation).toEqual({
-			distinct: true,
-			imported: true,
-			required: true,
-			copied: true,
-			plain: false,
-			importPrediction: 7,
-			requirePrediction: 7,
-		})
 	})
 })

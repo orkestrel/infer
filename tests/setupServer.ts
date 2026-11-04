@@ -1,5 +1,3 @@
-import { CostNodeExecutor } from '@app/server'
-
 /** Exercises model error recognition across distinct installed package copies. */
 export const MODEL_CONSUMER_PROBE = `
 import { createRequire } from 'node:module'
@@ -30,38 +28,3 @@ process.stdout.write(JSON.stringify({
 	plain: copies.map((copy) => copy.isDecisionModelError(plain)),
 }))
 `
-
-/** Exercises distinct installed module formats through the package's public entry. */
-export const REGRESSION_CONSUMER_PROBE = `
-import { createRequire } from 'node:module'
-import { cpSync } from 'node:fs'
-import { RegressionError, Regressor, isRegressionError } from '@orkestrel/learn'
-
-const common = createRequire(import.meta.url)('@orkestrel/learn')
-cpSync(new URL('.', import.meta.resolve('@orkestrel/learn/package.json')), new URL('./regression-copy/', import.meta.url), { recursive: true })
-const copied = await import('./regression-copy/dist/src/core/index.js')
-const artifact = {
-	version: 1,
-	features: [{ mean: 0, deviation: 1 }],
-	target: { mean: 0, deviation: 1 },
-	hidden: [],
-	output: { weights: [2], bias: 1 },
-}
-const imported = new RegressionError('Imported copy', 'INPUT')
-const required = new common.RegressionError('Required copy', 'INPUT')
-const duplicate = new copied.RegressionError('Physical copy', 'INPUT')
-process.stdout.write(JSON.stringify({
-	distinct: RegressionError !== common.RegressionError && RegressionError !== copied.RegressionError && common.RegressionError !== copied.RegressionError,
-	imported: common.isRegressionError(imported),
-	required: isRegressionError(required),
-	copied: [isRegressionError, common.isRegressionError, copied.isRegressionError].every((guard) => [imported, required, duplicate].every((error) => guard(error))),
-	plain: isRegressionError(new Error('Unbranded')),
-	importPrediction: new Regressor(JSON.parse(JSON.stringify(artifact))).predict([3]),
-	requirePrediction: new common.Regressor(artifact).predict([3]),
-}))
-`
-
-/** Creates the real executor over the separately built Node worker entry. */
-export function createCostTestExecutor(): CostNodeExecutor {
-	return new CostNodeExecutor({ script: new URL('../dist/app/server/worker.cjs', import.meta.url) })
-}

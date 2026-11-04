@@ -3,7 +3,7 @@ import { mergeConfig } from 'vite'
 import { defineConfig } from 'vitest/config'
 import manifest from './package.json' with { type: 'json' }
 import tsconfig from './tsconfig.json' with { type: 'json' }
-import { enforceBuildLog, environmentBoundary, outputBoundary } from './configs/helpers.js'
+import { enforceBuildLog } from './configs/helpers.js'
 import { fileURLToPath, URL } from 'node:url'
 
 export function resolveWorkspacePath(relativePath: string): string {
@@ -153,83 +153,6 @@ export function srcCore(override?: UserConfig): UserConfig {
 	return mergeOverride(project, override)
 }
 
-export function appCore(override?: UserConfig): UserConfig {
-	const project: UserConfig = {
-		resolve,
-		publicDir: false,
-		plugins: [environmentBoundary('app/core')],
-		test: {
-			name: { label: 'app:core', color: 'cyan' },
-			include: ['tests/app/core/**/*.test.ts'],
-			setupFiles: ['./tests/setup.ts'],
-			environment: 'node',
-			browser: { enabled: false },
-		},
-	}
-	return mergeOverride(project, override)
-}
-
-function resolveAppFilename(): string {
-	return 'main.cjs'
-}
-
-function resolveAppExternal(id: string): boolean {
-	return id.startsWith('node:')
-}
-
-export function appServer(override?: UserConfig): UserConfig {
-	const project: UserConfig = {
-		resolve,
-		publicDir: false,
-		plugins: [outputBoundary('dist/app/server'), environmentBoundary('app/server')],
-		build: {
-			emptyOutDir: true,
-			lib: {
-				entry: resolveWorkspacePath('app/server/main.ts'),
-				formats: ['cjs'],
-				fileName: resolveAppFilename,
-			},
-			outDir: resolveWorkspacePath('dist/app/server'),
-			target: 'node22',
-			rolldownOptions: {
-				onLog: enforceBuildLog,
-				external: resolveAppExternal,
-			},
-		},
-		test: {
-			name: { label: 'app:server', color: 'green' },
-			include: ['tests/app/server/**/*.test.ts'],
-			setupFiles: ['./tests/setup.ts', './tests/setupServer.ts'],
-			environment: 'node',
-			browser: { enabled: false },
-		},
-	}
-	// Fills the missing codeSplitting of each merged output with false and adds no output,
-	// so an override's output list keeps its own members and their order. A member that
-	// already supplies a value is returned as written, found by property lookup, so a value
-	// an inherited getter supplies survives.
-	const merged = mergeOverride(project, override)
-	const rolldown = merged.build?.rolldownOptions
-	const output = rolldown?.output
-	const unsplit = { codeSplitting: false }
-	return {
-		...merged,
-		build: {
-			...merged.build,
-			rolldownOptions: {
-				...rolldown,
-				output: Array.isArray(output)
-					? output.map((member) =>
-							member.codeSplitting === undefined ? { ...member, ...unsplit } : member,
-						)
-					: output?.codeSplitting === undefined
-						? { ...output, ...unsplit }
-						: output,
-			},
-		},
-	}
-}
-
 export function policy(override?: UserConfig): UserConfig {
 	const project: UserConfig = {
 		resolve,
@@ -294,25 +217,6 @@ export function guides(override?: UserConfig): UserConfig {
 	return mergeOverride(project, override)
 }
 
-// Run these @orkestrel/study proofs on demand with npm run test:studies; no gate or chain runs them.
-export function studies(override?: UserConfig): UserConfig {
-	const project: UserConfig = {
-		resolve,
-		test: {
-			name: { label: 'studies', color: 'red' },
-			include: ['tests/studies/**/*.test.ts'],
-			setupFiles: ['./tests/setup.ts'],
-			environment: 'node',
-			browser: { enabled: false },
-			testTimeout: 120_000,
-			hookTimeout: 120_000,
-			fileParallelism: false,
-			sequence: { groupOrder: 1 },
-		},
-	}
-	return mergeOverride(project, override)
-}
-
 export function distribution(override?: UserConfig): UserConfig {
 	const project: UserConfig = {
 		resolve,
@@ -358,17 +262,6 @@ export default defineConfig({
 	test: {
 		// Vitest 5.0.5 hands cached code to the module runner as bytes, which breaks stack mapping.
 		fsModuleCache: false,
-		projects: [
-			srcCore,
-			appCore,
-			appServer,
-			policy,
-			config,
-			setup,
-			guides,
-			studies,
-			distribution,
-			probe,
-		],
+		projects: [srcCore, policy, config, setup, guides, distribution, probe],
 	},
 })
