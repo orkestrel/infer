@@ -1,6 +1,6 @@
 # The skeleton's route
 
-The design session's ruling of 2026-11-04 on the composed model's first route, under the delegation it carried from the user. The skeleton in this repository builds to this file, and `designs/settled.md` holds the semantics underneath it. The design session holds the receipts for every figure here.
+The design session's ruling of 2026-11-04 on the composed model's first route, under the delegation it carried from the user. The skeleton in this repository builds to this file, and `designs/settled.md` holds the semantics underneath it.
 
 ## Build
 
@@ -24,16 +24,7 @@ The bundle takes an optional host function, shaped roughly `(request: { system, 
 
 ## Measured
 
-Each figure is a reading on saved rows, across 1,200 messages unless it says otherwise, and each counts extraction, not decisions: the corpus recipes only sum their fields.
-
-| Reading | Right | Questions | Wrong |
-| --- | --- | --- | --- |
-| Recipe rule, choices | 792 | 408 | 0 |
-| Recipe rule joined with `typed` fills, subjects | 378 | 815 | 7 accepted |
-| Superseded-value check, before | 547 | 621 | 32 |
-| Superseded-value check, after | 547 | 628 | 25 |
-
-Validate the superseded-value check on fresh data before quoting it as a result. Refusing an unsupported request is unmeasured.
+`research/reader.md` holds every reading behind this route and the limits to quote with them. Validate the superseded-value check on fresh data before quoting it as a result.
 
 ## Cut
 
@@ -48,9 +39,7 @@ Leave each of these out of the skeleton:
 
 ## Report
 
-Count wrong accepted and latent errors separately. The saved scorer counts a wrong unasked field as silent even when another question blocks delivery, so carry latent errors through the answer path in tests.
-
-Quote these limits with every figure: language-model writers only, real traffic unread by the owner's choice, truth measured as agreement with the program, and one small reader at one seed.
+Count wrong accepted and latent errors separately, and carry latent errors through the answer path in tests.
 
 ## Open
 

@@ -31,6 +31,7 @@ The tracked record of the provisional package `@orkestrel/learn`: an environment
 | `research/seam/` | that reading's recipes, generator, scorer, audit, brief, frozen digests, and outputs; its corpus waits on D16 |
 | `research/failopen.md` | the read-only audit of the family's fail-open defaults, each row marked |
 | `research/refusal.md` | what refusing by default did to `interpret`, each behaviour scored as its own column |
+| `research/reader.md` | the language-model reader's readings: with the true recipe, the whole route, a third vendor, and the recipe rule |
 | `research/report.md` | the supplied research report, byte for byte |
 | `research/sources.md` | the primary sources an earlier session checked, and the proposals it did not reproduce |
 | `research/applied.md` | the earlier session's interpretation of the report: intent, the Jev ruling, calibration limits |
