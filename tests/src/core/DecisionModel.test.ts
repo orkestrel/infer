@@ -94,7 +94,7 @@ describe.each([
 						start: 43,
 						end: 44,
 						reason: 'following-word',
-						word: '"months"',
+						word: '"months,"',
 						field: 'years',
 					},
 					{ text: '"99"', start: 71, end: 73, reason: 'unanchored' },
