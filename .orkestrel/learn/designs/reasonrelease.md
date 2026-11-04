@@ -1,5 +1,7 @@
 # Unit brief: `@orkestrel/reason` 0.0.17, refuse by default
 
+> `plan.md` O24 replaces this brief's version bump, migration table, and release commit: corrections land as ordinary commits, and the design session bumps at publish time.
+
 **Goal.** Ship rulings 1 to 11 of `designs/semantics.md`, with its amendments, in the `reason` checkout alone, committed locally and held before any upload. The other five packages wait for this one to be proven and reviewed.
 
 **Size.** Medium for this package by `AGENTS.md`: a public contract change. One review pass on numbered claims by a reviewer who did not write it, and scoped gates, then the tree-wide gates once because a release follows.

@@ -1,5 +1,7 @@
 # Execution-cost study
 
+> The browser application this design describes was removed at the user's word (`plan.md` O23). This stays as the record of what was built.
+
 Moved unchanged from commit `87a6463`. Its status sentences and links describe that commit; `plan.md` § State holds the state.
 
 The application asks whether a small local predictor can choose the cheaper execution location for a known workload. It runs a quantitative `reason` evaluation over the same subjects inline and across two workers, then fits cost from the measured rows. The first result is evidence about this workload and this host.

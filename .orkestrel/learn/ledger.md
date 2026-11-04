@@ -45,6 +45,8 @@ One row per dispatched unit and per user ruling on routing or scope. The carrier
 | 2026-11-03 | the user said the model is the composed family, not a trained head, through the design session | user, through that session | `plan.md` O20 |
 | 2026-11-03 | the user ruled that the default must refuse, with the schema declaring required or optional, through the design session | user, through that session | `plan.md` O21 |
 | 2026-11-03 | the user ruled on the empty qualification and the `incomplete` status, through the design session | user, through that session | `plan.md` O22; `designs/semantics.md` |
+| 2026-11-03 | the user removed the viewer and the Codex gate, through the design session | user, through that session | `plan.md` O23; `codex.md` |
+| 2026-11-03 | the user removed version bumps from the stack: corrections commit, dependents pin local builds, through the design session | user, through that session | `plan.md` O24 |
 | 2026-11-03 | fail-open audit across six packages, read-only, at the design session's word | Orchestrator | `research/failopen.md`; `plan.md` F25 |
 | 2026-11-03 | T1c on the frozen rule at the design session's word, with no lanes: words fitted from one writer's messages, read on the other's | Orchestrator | `research/seam.md`; `plan.md` F24 |
 | 2026-11-03 | the missing field at a gate, run end to end against the checkouts' builds at the design session's word | Orchestrator | `research/seam.md`; `plan.md` F23 |

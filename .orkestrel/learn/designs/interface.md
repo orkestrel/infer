@@ -49,6 +49,8 @@ components:
     color: '{colors.ink}'
 ---
 
+> The browser application this design describes was removed at the user's word (`plan.md` O23). This stays as the record of what was built.
+
 ## Research revision
 
 The comparison now shows regret including decision overhead for fixed routes, threshold, formula, linear and dense models. Route regret and overhead remain separately readable. Existing timing and training charts remain. No risk/coverage or confidence chart is added before calibration exists. The model explanation describes its five features and eight-unit hidden layer. Full revised application rendering remains a pending gate in [reports/revision.md](reports/revision.md).
