@@ -50,6 +50,7 @@ The tracked record of the provisional package `@orkestrel/learn`: an environment
 | `designs/route.md` | the skeleton's route: what the composed model builds, cuts, and reports |
 | `designs/shapeshape.md` | how `@orkestrel/contract` publishes a nested `shape`: the routes ruled, the category built, the schema's limit, and the take-up |
 | `family-audit-verdict.md` | the verdict of the independent read of `qualifier`, `rater`, and `interpret`, until its last row closes |
+| `known-limits.md` | what `interpret` reads wrong and keeps under the freeze, each with its example message, for M3 to read |
 | `codex.md` | the second readings owed by a different model, ordered by what a wrong answer would cost |
 
 ## Baseline

@@ -66,7 +66,7 @@ Read on `interpret` `6ce157a`. Every corpus row stands at the next section's tab
 | A tied anchor contests both its numbers | 1 | the reviewer's one | 0 |
 | `and` and `with` taken as links whatever follows them, replaced by the narrower form below | 3 fewer | 0 | 0 |
 
-The general form missed the keep rule set before its run, at 8.33 against 5, and the design session overrode the rule on the record. M2 reads it again. The links' 3 fewer questions land in cases that keep asking on something else, so they gain no right case.
+The general form missed the keep rule set before its run, at 8.33 against 5, and the design session overrode the rule on the record. M3 reads it with everything else, under `plan.md` O33. The links' 3 fewer questions land in cases that keep asking on something else, so they gain no right case.
 
 **What the links were allowed to let through.** Taken whatever followed them, `and` and `with` let `amount 50000 and up`, `and more`, `and change`, `amount 50000 with interest`, and `income 120000 and rising` claim the stated number with nothing left to ask about, and no corpus message has this form, so the column couldn't see it. The design session narrowed them: a link holds only when an anchor or a number follows, with one article allowed between. `and up` changes what the number means, so it gets one question, and a wrong amount never reaches the decision. `amount 50000 and 60000` and `years 3 and 6 months` still ask, on the number left unclaimed. This is the last change to this rule before M2's read. A known limit stays for M3: `amount 50000, and up` still claims 50000, because punctuation breaks the following-word test.
 
