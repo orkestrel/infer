@@ -104,7 +104,7 @@ Each is the user's. The recommendation is the Orchestrator's.
 | D13 | `scaffold audit` reports `guides/probe.md`, `guides/scaffold.md`, and `guides/study.md` as different from scaffold 0.0.122's hosted copies, because `scaffold catalog` fetched them from upstream. `guides/study.md` can name surface the installed `@orkestrel/study` 0.0.9 lacks, so read installed declarations before relying on it. | the next scaffold release; rerun `scaffold catalog` then |
 | D14 | The study's decision overhead reads cold. `linear` is graded first and reads about 30 µs a decision against 17 for `dense`, the reverse of the head-to-head's warm 6.0 and 8.2. No warm-up decision runs before the timers, and no run has isolated this by swapping the order. | performance tuning, which follows the design round |
 | D15 | On this host `scaffold overwrite` exits 1 and `scaffold audit` cannot exit 0, because the `typescript` and `playwright` version reads time out; `curl` read their records at 15.9 MB in 11.6 s and 17.0 MB in 10.5 s. Versions then resolve from the distributed floors. Both pins equal the registry's release, the second overwrite wrote nothing, audit reads no drift, and the visit resumed with `--from verify`. Nothing here edits scaffold. | the next scaffold release, or a visit whose reads complete |
-| D16 | R1's corpus, the two writers' messages and the per-case report, stays out of this repository so the plain rule's author stays blind to it. | that author has finished; then retain it in `research/seam/` |
+| D16 | R1's corpus, and the extra cells' recipes, cases, and messages, stay out of this repository so the plain rule's author stays blind to them. | that author has finished and every cell has read; then retain them in `research/seam/` |
 
 ## Sequence
 

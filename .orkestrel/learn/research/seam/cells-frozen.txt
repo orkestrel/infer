@@ -1,0 +1,12 @@
+535fe466e9c80c2a *tmp/cells/recipes.mjs
+30f3f021c3b2c440 *tmp/cells/generate.mjs
+34c668f2bd0201ac *tmp/cells/c1/brief.md
+e79b708ea1728530 *tmp/cells/c1/truth.json
+c85c9038aa503f01 *tmp/cells/c1/cases.json
+f07b12d549d44a6e *tmp/cells/c2/brief.md
+c7988b8e85e3aff8 *tmp/cells/c2/truth.json
+44dd545922f5b80c *tmp/cells/c2/cases.json
+715b6e7c94075f1e *tmp/cells/c3/brief.md
+73993b2b83b06ee1 *tmp/cells/c3/truth.json
+c8f4eabe1f7e8964 *tmp/cells/c3/cases.json
+1d132f45cea93cda *tmp/r1/forms.mjs

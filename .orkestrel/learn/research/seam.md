@@ -51,6 +51,20 @@ Each reproduces with `assignEntities` at the default similarity, and `research/s
 - All six recipes share one action, which raises the wrong-recipe count against a host whose recipes differ by action.
 - Two voices are too few for a worst-voice claim. Whether the writers kept to reading only their brief is their report and not a check.
 
+## The extra cells
+
+Written on 2026-11-03 for the rule's second reading and not scored yet. Each cell has 120 cases over the same 3 recipes in domains the rule's author has not read, 40 a recipe, and Cursor Grok 4.7 and Claude Haiku 5.5 each wrote all of them in a fresh thread per cell. `research/seam/cells-frozen.txt` holds the digests taken before any writer ran. The recipes and cases wait on D16.
+
+| Cell | What it reads | Design |
+| --- | --- | --- |
+| c1 | recipes nobody tuned on | R1's design and brief unchanged |
+| c2 | shorthand and word forms | writers told to write numbers that way, on round amounts that stay exact, with no incidental number and nothing dropped |
+| c3 | an old and a new value in one message | one field states a previous and a current amount in 1 of 4 shapes, 30 cases each, from the same range so bounds cannot separate them, and the label is the current one |
+
+c2 and c3 are stress cells, not estimates of how often such text occurs: every message in them is the hard kind, and their rates are conditional on that.
+
+The form reader, `research/seam/forms.mjs`, changed after the writers ran, because it missed `half a dozen` and `a million and a half` and merged `per thousand` into the next number. It only names a cause, so it cannot move a case between right, asked, and silent, and R1's totals and form census did not change.
+
 ## Whether a head compiles to a `QuantitativeDefinition`
 
 Hand-set weights from exact integer arithmetic, not a fit. Same 4000 subjects on Node 26 and Chromium 156. Firefox and WebKit are unread.

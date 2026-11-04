@@ -1,62 +1,27 @@
 // Scores a decider on R1's corpus: right, asked, or silently wrong, per case and per cause.
-// Run: node tmp/r1/score.mjs [--rule <path to a module exporting decide(text, recipes)>] <writer> [<writer> ...]
+// Run: node tmp/r1/score.mjs [--cell c1|c2|c3] [--rule <path to a module exporting decide(text, recipes, vocabulary)>] <writer> [<writer> ...]
 // Today's interpret is the decider when no --rule is named. A rule is scored as it arrives, with no edits.
 import { readFileSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { resolve } from 'node:path'
 import { createExtractor, createInterpret, extractNumbers } from '@orkestrel/interpret'
-import { ACTIONS, DOMAINS, RECIPES, SPECS } from './recipes.mjs'
+import { readForms } from './forms.mjs'
 
-const truth = JSON.parse(readFileSync('tmp/r1/truth.json', 'utf8'))
-const specs = new Map(SPECS.map((spec) => [spec.id, spec]))
-
-const UNITS = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19 }
-const TENS = { twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90 }
-const SCALES = { hundred: 100, thousand: 1000, million: 1000000 }
-const COUNTS = { once: 1, twice: 2, thrice: 3, dozen: 12, couple: 2 }
-
-// The scorer's own reader of the forms a person writes, used only to name a cause, never to decide.
-// Returns each number the text states with the form it was written in.
-export function readForms(text) {
-	const forms = []
-	const lower = text.toLowerCase()
-	// A bare m or b needs a dollar sign, or apartment 6B and 10m of hose would read as money.
-	for (const match of lower.matchAll(/\$\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*(k|m|mm|bn|b)\b|(\d+(?:,\d{3})*(?:\.\d+)?)\s*-?\s*(k|grand|thousand|million|billion)\b/g)) {
-		const base = Number((match[1] ?? match[3]).replace(/,/g, ''))
-		const scale = { k: 1e3, grand: 1e3, thousand: 1e3, m: 1e6, mm: 1e6, million: 1e6, b: 1e9, bn: 1e9, billion: 1e9 }[match[2] ?? match[4]]
-		forms.push({ value: Math.round(base * scale * 1e6) / 1e6, form: 'shorthand', raw: base })
-	}
-	const words = lower.split(/[^a-z-]+/).flatMap((word) => word.split('-')).filter((word) => word !== '')
-	let current = 0
-	let total = 0
-	let live = false
-	const flush = () => {
-		if (live) forms.push({ value: total + current, form: 'word' })
-		current = 0
-		total = 0
-		live = false
-	}
-	for (const word of words) {
-		if (Object.hasOwn(COUNTS, word)) {
-			flush()
-			forms.push({ value: COUNTS[word], form: 'word' })
-		} else if (Object.hasOwn(UNITS, word)) {
-			current += UNITS[word]
-			live = true
-		} else if (Object.hasOwn(TENS, word)) {
-			current += TENS[word]
-			live = true
-		} else if (Object.hasOwn(SCALES, word) && live) {
-			if (SCALES[word] === 100) current *= 100
-			else {
-				total += current * SCALES[word]
-				current = 0
-			}
-		} else if (word !== 'and' && word !== 'a') flush()
-	}
-	flush()
-	return forms
+const args = process.argv.slice(2)
+const flag = (name) => {
+	const at = args.indexOf(name)
+	if (at < 0) return undefined
+	const value = args[at + 1]
+	args.splice(at, 2)
+	return value
 }
+const cell = flag('--cell')
+const rulePath = flag('--rule')
+const writers = args
+const folder = cell === undefined ? 'tmp/r1' : `tmp/cells/${cell}`
+const { ACTIONS, DOMAINS, RECIPES, SPECS } = await import(cell === undefined ? './recipes.mjs' : '../cells/recipes.mjs')
+const truth = JSON.parse(readFileSync(`${folder}/truth.json`, 'utf8'))
+const specs = new Map(SPECS.map((spec) => [spec.id, spec]))
 
 // Names how a fact's true value appears in a message.
 function formOf(value, digits, forms) {
@@ -150,8 +115,10 @@ function scoreCase(decide, entry, text) {
 		if (Object.is(got, expected)) continue
 		const detail = decided.details[field.entity]
 		const form = factForms.find((fact) => fact.field === field.entity)?.form
+		const previous = entry.facts.find((fact) => fact.field === field.entity)?.previous
 		let cause
-		if (!has) cause = field.required === true ? 'filled-dropped-required' : 'filled-absent-optional'
+		if (previous !== undefined && Object.is(got, previous)) cause = 'took-the-previous-value'
+		else if (!has) cause = field.required === true ? 'filled-dropped-required' : 'filled-absent-optional'
 		else if (form === 'shorthand') cause = 'number-shorthand'
 		else if (form === 'word') cause = 'number-word'
 		else if (form === 'unfound') cause = 'value-unfound-in-text'
@@ -180,20 +147,16 @@ function line(label, rows) {
 	return `${label.padEnd(30)} ${String(cases).padStart(4)} | right ${String(right).padStart(4)} ${percent(right)}% | asked ${String(asked).padStart(4)} ${percent(asked)}% | silent ${String(silent).padStart(4)} ${percent(silent)}%${threw > 0 ? ` | threw ${threw}` : ''}`
 }
 
-const args = process.argv.slice(2)
-const ruleAt = args.indexOf('--rule')
-const rulePath = ruleAt >= 0 ? args[ruleAt + 1] : undefined
-const writers = args.filter((_, index) => ruleAt < 0 || (index !== ruleAt && index !== ruleAt + 1))
 let decide = decideInterpret
 if (rulePath !== undefined) {
 	const module = await import(pathToFileURL(resolve(rulePath)).href)
-	decide = (text) => normalizeRule(module.decide(text, RECIPES))
+	decide = (text) => normalizeRule(module.decide(text, RECIPES, { actions: ACTIONS, domains: DOMAINS }))
 }
 const name = rulePath === undefined ? 'interpret' : 'rule'
 const report = {}
 for (const writer of writers) {
 	const texts = new Map(
-		readFileSync(`tmp/r1/out-${writer}.jsonl`, 'utf8')
+		readFileSync(`${folder}/out-${writer}.jsonl`, 'utf8')
 			.split(/\r?\n/)
 			.filter((row) => row.trim() !== '')
 			.map((row) => {
@@ -214,6 +177,10 @@ for (const writer of writers) {
 	console.log(line('required dropped', rows.filter((row) => row.entry.dropped !== null)))
 	console.log(line('nothing dropped', rows.filter((row) => row.entry.dropped === null)))
 	console.log(line('clean: no incidental, no drop', rows.filter((row) => row.entry.incidental === 0 && row.entry.dropped === null)))
+	for (const shape of ['old-then-new', 'new-then-old', 'self-correction', 'comparison']) {
+		const shaped = rows.filter((row) => row.entry.facts.some((fact) => fact.shape === shape))
+		if (shaped.length > 0) console.log(line(`shape ${shape}`, shaped))
+	}
 	const causes = {}
 	for (const row of rows) {
 		for (const cause of row.outcome === 'right' ? ['(right)'] : row.causes) {
@@ -249,4 +216,4 @@ for (const writer of writers) {
 	for (const [key, value] of Object.entries(details).sort((a, b) => b[1] - a[1])) console.log(`  ${String(value).padStart(4)}  ${key}`)
 	report[writer] = rows.map(({ entry, ...row }) => ({ ...row, recipe: entry.recipe, incidental: entry.incidental, dropped: entry.dropped, facts: entry.facts }))
 }
-writeFileSync(`tmp/r1/report-${name}.json`, JSON.stringify(report, null, 1))
+writeFileSync(`${folder}/report-${name}.json`, JSON.stringify(report, null, 1))

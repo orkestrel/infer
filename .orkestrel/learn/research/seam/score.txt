@@ -33,7 +33,7 @@ funnel:
   action found 104, domain found 124, right domain 120
   a subject built 179, the right recipe 129
   number count as expected 240
-  mean words 20.5, mean decide 1.28 ms
+  mean words 20.5, mean decide 1.31 ms
 silent fields by provenance:
     61  filled-absent-optional via positional
     55  present-but-misassigned via positional
@@ -78,7 +78,7 @@ funnel:
   action found 155, domain found 184, right domain 182
   a subject built 235, the right recipe 182
   number count as expected 237
-  mean words 23.5, mean decide 1.47 ms
+  mean words 23.5, mean decide 1.45 ms
 silent fields by provenance:
    101  filled-absent-optional via positional
     35  present-but-misassigned via positional
