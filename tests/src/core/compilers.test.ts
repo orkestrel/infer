@@ -5,7 +5,14 @@ import {
 	DecisionModelError,
 } from '@src/core'
 import { createExtractor, isRecipe } from '@orkestrel/interpret'
-import { attempt, isError, objectShape, stringShape } from '@orkestrel/contract'
+import {
+	attempt,
+	isError,
+	numberShape,
+	objectShape,
+	optionalShape,
+	stringShape,
+} from '@orkestrel/contract'
 import { describe, expect, it } from 'vitest'
 import { createLoanRecipe, DECISION_MODEL_INVALID_RECIPES } from '../../setup.js'
 
@@ -51,6 +58,18 @@ describe('model recipe compiler', () => {
 				.intent,
 		).toEqual({ domain: 'loan', confidence: 0.5 })
 	})
+	it.each(['toString', 'valueOf', 'hasOwnProperty', 'constructor'])(
+		'compiles a field named %s beside aliases, reading only the aliases own entries',
+		(field) => {
+			const loan = createLoanRecipe()
+			const compiled = compileDecisionModelRecipe({
+				...loan,
+				shape: objectShape({ ...loan.shape.properties, [field]: optionalShape(numberShape()) }),
+				aliases: { amount: ['budget'] },
+			})
+			expect(compiled.mappings.find((mapping) => mapping.field === field)?.aliases).toEqual([field])
+		},
+	)
 	it('derives anchors and the first pass without inventing domain vocabulary', () => {
 		const recipe = { ...createLoanRecipe(), aliases: { amount: ['budget'] } }
 		const compiled = compileDecisionModelRecipe(recipe)

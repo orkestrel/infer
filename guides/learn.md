@@ -211,7 +211,7 @@ The classes implement these interfaces. Readonly data properties, including the 
 | --------- | -------------------------------------------------------------------------- |
 | `decide`  | Resolves a message to a decision, questions, or refusal reasons.           |
 | `answer`  | Rebuilds an asked result using validated answers and the original message. |
-| `destroy` | Releases interpretation, program, and observer resources.                  |
+| `destroy` | Releases program and observer resources.                                   |
 
 ## Fitting and prediction
 

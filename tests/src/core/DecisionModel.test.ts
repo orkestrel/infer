@@ -643,7 +643,7 @@ describe('decision model', () => {
 			expect(result.result.faults).toEqual([])
 			expect(result.reasons).toEqual([
 				'The program could not decide: overflow: Definition "overflow" produced non-finite value: Infinity',
-				'The program could not decide: Field "outcome.total" is missing',
+				'The program could not decide: outcome.total: missing; expected number',
 			])
 			expect(result.questions).toEqual([])
 			expect(result.decision).toBeUndefined()
@@ -715,6 +715,7 @@ describe('decision model', () => {
 			const first = await model.decide('loan: amount 50000, income 120000')
 			expect(first.status).toBe('asked')
 			expect(first.questions).toEqual([expect.objectContaining({ field: 'years' })])
+			expect(first.reasons).toEqual(['How many years has the business operated?'])
 			expect(first.basis).toEqual([
 				expect.objectContaining({
 					name: 'amount',

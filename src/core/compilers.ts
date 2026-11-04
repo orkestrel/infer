@@ -57,7 +57,10 @@ export function compileDecisionModelRecipe(recipe: DecisionModelRecipe): Recipe 
 		const mappings = Object.keys(recipe.shape.properties).map((field) => ({
 			entity: field,
 			field,
-			aliases: [field, ...(aliases?.[field] ?? [])],
+			aliases: [
+				field,
+				...(aliases !== undefined && Object.hasOwn(aliases, field) ? (aliases[field] ?? []) : []),
+			],
 		}))
 		const anchors = mappings.flatMap((mapping) =>
 			mapping.aliases.map((alias) => ({

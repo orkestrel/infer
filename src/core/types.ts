@@ -242,7 +242,7 @@ export interface DecisionModelInterface {
 	decide(message: unknown, selection?: DecisionModelSelection): Promise<DecisionModelResult>
 	/** Rebuilds an asked result using validated answers and the original message. */
 	answer(held: unknown, answers: unknown): Promise<DecisionModelResult>
-	/** Releases interpretation, program, and observer resources. */
+	/** Releases program and observer resources. */
 	destroy(): void
 }
 

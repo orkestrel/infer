@@ -125,7 +125,7 @@ export class DecisionModel implements DecisionModelInterface {
 		return result
 	}
 
-	/** Releases interpretation, program, and observer resources. */
+	/** Releases program and observer resources. */
 	destroy(): void {
 		for (const program of this.#programs.values()) program.destroy()
 		this.#emitter.destroy()
