@@ -9,23 +9,24 @@ import {
 	stringShape,
 } from '@orkestrel/contract'
 import { ambiguityShape, entityShape } from '@orkestrel/interpret'
-import { programResultShape } from '@orkestrel/program'
+import { DECISIONS, programResultShape } from '@orkestrel/program'
+import { DECISION_MODEL_STATUSES } from './constants.js'
 
 /**
  * Describes the JSON decision result, including its replay inputs and evidence.
  * @example
- * createContract(modelResultShape).is(null) // false
+ * createContract(decisionModelResultShape).is(null) // false
  */
-export const modelResultShape: ContractShape = objectShape(
+export const decisionModelResultShape: ContractShape = objectShape(
 	{
-		status: literalShape(['decided', 'asked', 'undecided']),
+		status: literalShape(DECISION_MODEL_STATUSES),
 		message: stringShape(),
 		recipe: optionalShape(stringShape()),
 		answers: recordShape(jsonShape()),
 		basis: arrayShape(entityShape),
 		questions: arrayShape(ambiguityShape),
 		reasons: arrayShape(stringShape()),
-		decision: optionalShape(literalShape(['approved', 'denied', 'submitted'])),
+		decision: optionalShape(literalShape(DECISIONS)),
 		result: optionalShape(programResultShape),
 	},
 	{ additionalProperties: true },

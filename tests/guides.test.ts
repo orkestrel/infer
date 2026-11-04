@@ -15,7 +15,7 @@ await new GuideCommand({
 }).execute(async ({ files, report, root, rows }) => {
 	const { createGuide } = await import('@orkestrel/guide')
 	const { requireValue } = await import('@orkestrel/test')
-	const { Regressor, RegressionTrainer, modelResultContract } = await import('@src/core')
+	const { Regressor, RegressionTrainer, decisionModelResultContract } = await import('@src/core')
 	const { executeLoanExample } = await import('./setup.js')
 	const { describe, expect, it } = await import('vitest')
 
@@ -72,7 +72,7 @@ await new GuideCommand({
 			expect(results[0]?.decision).toBe('approved')
 			expect(results[1]?.questions[0]?.field).toBe('years')
 			expect(results[2]?.decision).toBe('approved')
-			expect(results.every((result) => modelResultContract.is(result))).toBe(true)
+			expect(results.every((result) => decisionModelResultContract.is(result))).toBe(true)
 		})
 
 		it('executes the Fit a line example and restores its JSON artifact', async () => {

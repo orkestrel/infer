@@ -1,6 +1,7 @@
 import {
-	buildModelQuestions,
-	compileModelRecipe,
+	buildDecisionModelQuestions,
+	buildDecisionModelReasons,
+	compileDecisionModelRecipe,
 	computeRegressionAffine,
 	computeRegressionGradient,
 	computeRegressionLoss,
@@ -11,6 +12,7 @@ import {
 	yieldRegressionTurn,
 } from '@src/core'
 import { waitForDelay } from '@orkestrel/test'
+import { buildProgramDefinition, createProgram } from '@orkestrel/program'
 import { describe, expect, it } from 'vitest'
 import {
 	REGRESSION_GRADIENT_ARTIFACT,
@@ -23,10 +25,34 @@ import {
 } from '../../setup.js'
 
 describe('model questions', () => {
+	it('describes a real program finding and an unnamed authority limit without its trace', () => {
+		const recipe = createLoanRecipe()
+		const program = createProgram(
+			buildProgramDefinition(recipe.id, recipe.name, recipe.qualification, recipe.rating, {
+				shape: recipe.shape,
+				authority: recipe.authority,
+			}),
+		)
+		try {
+			const denied = program.execute({ amount: 50000, income: 120000, years: 1 })
+			expect(buildDecisionModelReasons(denied)).toEqual(['Two years in business are required.'])
+			const limited = program.execute({
+				amount: 5000000,
+				income: 120000,
+				years: 3,
+				collateral: 50000,
+			})
+			expect(buildDecisionModelReasons(limited)).toEqual(['The authority limit "cap" applies.'])
+		} finally {
+			program.destroy()
+		}
+	})
 	it('uses a field description and retains the reached fault', () => {
-		const recipe = compileModelRecipe(createLoanRecipe())
+		const recipe = compileDecisionModelRecipe(createLoanRecipe())
 		expect(
-			buildModelQuestions(recipe, [{ reason: 'missing', path: ['years'], expected: 'number' }]),
+			buildDecisionModelQuestions(recipe, [
+				{ reason: 'missing', path: ['years'], expected: 'number' },
+			]),
 		).toEqual([
 			{
 				field: 'years',
@@ -39,13 +65,13 @@ describe('model questions', () => {
 	})
 
 	it('uses the narrator when no description exists and preserves an empty fault list', () => {
-		const recipe = compileModelRecipe(createLoanRecipe())
+		const recipe = compileDecisionModelRecipe(createLoanRecipe())
 		expect(
-			buildModelQuestions(recipe, [
+			buildDecisionModelQuestions(recipe, [
 				{ reason: 'missing', path: ['collateral'], expected: 'number' },
 			])[0]?.question,
 		).toBe('What is your collateral?')
-		expect(buildModelQuestions(recipe, [])).toEqual([])
+		expect(buildDecisionModelQuestions(recipe, [])).toEqual([])
 	})
 })
 

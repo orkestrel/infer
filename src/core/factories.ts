@@ -1,4 +1,4 @@
-import type { DecisionModelInterface, ModelOptions } from './types.js'
+import type { DecisionModelInterface, DecisionModelOptions } from './types.js'
 import { DecisionModel } from './DecisionModel.js'
 
 /**
@@ -6,8 +6,8 @@ import { DecisionModel } from './DecisionModel.js'
  * @throws Thrown when recipes cannot define a valid decision model.
  * @example Decide an equipment loan
  * ```ts
- * import type { ModelRecipe } from '@orkestrel/learn'
- * import { createModel } from '@orkestrel/learn'
+ * import type { DecisionModelRecipe } from '@orkestrel/learn'
+ * import { createDecisionModel } from '@orkestrel/learn'
  * import { numberShape, objectShape, optionalShape } from '@orkestrel/contract'
  * import { createQualificationDefinition, createRuling } from '@orkestrel/qualifier'
  * import { buildLineDefinition, buildRatingDefinition } from '@orkestrel/rater'
@@ -20,7 +20,7 @@ import { DecisionModel } from './DecisionModel.js'
  * 	createRule,
  * } from '@orkestrel/reason'
  *
- * export function createLoanRecipe(): ModelRecipe {
+ * export function createLoanRecipe(): DecisionModelRecipe {
  * 	const shape = objectShape({
  * 		amount: numberShape({ min: 1 }),
  * 		income: numberShape({ min: 0 }),
@@ -83,7 +83,7 @@ import { DecisionModel } from './DecisionModel.js'
  * 	}
  * }
  *
- * const model = createModel({ recipes: [createLoanRecipe()] })
+ * const model = createDecisionModel({ recipes: [createLoanRecipe()] })
  * try {
  * 	const decided = await model.decide('loan: amount 50000, income 120000, years 3')
  * 	const asked = await model.decide('loan: amount 50000, income 120000')
@@ -98,6 +98,6 @@ import { DecisionModel } from './DecisionModel.js'
  * }
  * ```
  */
-export function createModel(options: ModelOptions): DecisionModelInterface {
+export function createDecisionModel(options: DecisionModelOptions): DecisionModelInterface {
 	return new DecisionModel(options)
 }

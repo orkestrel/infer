@@ -1,6 +1,10 @@
 import type { RegressionErrorCode } from './types.js'
 import { INTRINSICS, holds, isError } from '@orkestrel/contract'
-import { MODEL_ERROR_BRAND, REGRESSION_ERROR_BRAND, REGRESSION_ERROR_CODES } from './constants.js'
+import {
+	DECISION_MODEL_ERROR_BRAND,
+	REGRESSION_ERROR_BRAND,
+	REGRESSION_ERROR_CODES,
+} from './constants.js'
 
 /**
  * Reports a refused numerical boundary with a stable code.
@@ -45,15 +49,15 @@ export function isRegressionError(value: unknown): value is RegressionError {
 /**
  * Reports an invalid decision recipe before a model accepts messages.
  * @example
- * new ModelError('Declare at least one recipe.').code // 'DEFINITION'
+ * new DecisionModelError('Declare at least one recipe.').code // 'DEFINITION'
  */
-export class ModelError extends Error {
+export class DecisionModelError extends Error {
 	readonly code = 'DEFINITION' as const
 
 	constructor(message: string) {
 		super(message)
-		this.name = 'ModelError'
-		INTRINSICS.define(this, MODEL_ERROR_BRAND, { value: this })
+		this.name = 'DecisionModelError'
+		INTRINSICS.define(this, DECISION_MODEL_ERROR_BRAND, { value: this })
 	}
 }
 
@@ -61,12 +65,12 @@ export class ModelError extends Error {
  * Checks whether an error carries the model definition error contract across copies.
  * @returns True if the own brand and declared members match; false otherwise.
  * @example
- * isModelError(new ModelError('Invalid recipe.')) // true
+ * isDecisionModelError(new DecisionModelError('Invalid recipe.')) // true
  */
-export function isModelError(value: unknown): value is ModelError {
+export function isDecisionModelError(value: unknown): value is DecisionModelError {
 	return holds(() => {
 		if (!isError(value) || INTRINSICS.prototype(value) === Error.prototype) return false
-		const brand = INTRINSICS.describe(value, MODEL_ERROR_BRAND)
+		const brand = INTRINSICS.describe(value, DECISION_MODEL_ERROR_BRAND)
 		const code: unknown = INTRINSICS.reflect.read(value, 'code')
 		const message: unknown = INTRINSICS.reflect.read(value, 'message')
 		const stack: unknown = INTRINSICS.reflect.read(value, 'stack')

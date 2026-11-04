@@ -13,8 +13,8 @@ The retained regression API and cost experiment are documented below. They do no
 This example requires two years in business, refers low income for review, and requires collateral when a large loan reaches the security rule. The rating records the requested amount. The authority may approve, deny, or submit it; an amount above its limit yields no decision.
 
 ```ts
-import type { ModelRecipe } from '@orkestrel/learn'
-import { createModel } from '@orkestrel/learn'
+import type { DecisionModelRecipe } from '@orkestrel/learn'
+import { createDecisionModel } from '@orkestrel/learn'
 import { numberShape, objectShape, optionalShape } from '@orkestrel/contract'
 import { createQualificationDefinition, createRuling } from '@orkestrel/qualifier'
 import { buildLineDefinition, buildRatingDefinition } from '@orkestrel/rater'
@@ -27,7 +27,7 @@ import {
 	createRule,
 } from '@orkestrel/reason'
 
-export function createLoanRecipe(): ModelRecipe {
+export function createLoanRecipe(): DecisionModelRecipe {
 	const shape = objectShape({
 		amount: numberShape({ min: 1 }),
 		income: numberShape({ min: 0 }),
@@ -90,7 +90,7 @@ export function createLoanRecipe(): ModelRecipe {
 	}
 }
 
-const model = createModel({ recipes: [createLoanRecipe()] })
+const model = createDecisionModel({ recipes: [createLoanRecipe()] })
 try {
 	const decided = await model.decide('loan: amount 50000, income 120000, years 3')
 	const asked = await model.decide('loan: amount 50000, income 120000')
@@ -109,13 +109,17 @@ try {
 
 `status` is `decided`, `asked`, or `undecided`. A decided result carries `decision`, `reasons`, and `basis`; the decision is approved, denied, or submitted. An asked result also carries the values and provenance read so far in `basis`, so a host can show them beside its questions. An undecided result supplies reasons instead of a decision. These states are outcomes, not confidence scores.
 
-An asked result survives JSON transport through `modelResultContract`. Pass it to `answer` with a record of field values. Earlier answers persist; an answer to any declared field also acts as a correction. Values that fail the shape produce another question. An undeclared field produces an explicit refusal. Editing the held result's basis or adding a subject does not change the next read: the model rebuilds from the message, recipe, and answers.
+An asked result survives JSON transport through `decisionModelResultContract`. Pass it to `answer` with a record of field values. Earlier answers persist; an answer to any declared field also acts as a correction. A validated answer closes doubts about that field. Values that fail the shape keep their fault questions. An undeclared field produces an explicit refusal. Answers deeper than the contract's JSON depth limit are refused. Editing the held result's basis or adding a subject does not change the next read: the model rebuilds from the message, recipe, and answers.
 
-When no recipe matches, the model asks which recipe applies, including each id and name plus `none`. Call `decide(message, { recipe: id })` to select one, or select `none` to decline. Unknown ids ask again; `none` is reserved and cannot name a recipe. Separate messages do not carry values into each other.
+When no recipe matches, the model asks which recipe applies. Its `candidates` are recipe ids plus `none`; the question text includes their names. Call `decide(message, { recipe: id })` with a candidate verbatim to select it, or select `none` to decline. An unknown id is refused. Calling `answer` on a recipe question returns undecided with directions to call `decide` instead. The id `none` is reserved.
 
-The model asks for an optional field only when a reached program rule reports that it needs it. A field description supplies the question text where declared. The family narrator supplies the fallback. An authority limit or a non-input execution failure returns undecided with reasons.
+Automatic selection uses the extractor and recipe matcher, then follows the same field-reading stages as explicit selection and answers. Each read has a fresh context, so separate messages do not carry values into each other. No interpretation history or formatted prompt is retained.
 
-Both operations return promises, including without a reader. Unreadable message, selection, held-result, or answer data resolves to refusal reasons. Invalid recipes throw `ModelError` at construction. Observe completed operations through `emitter` or the `on` creation hooks; call `destroy` when finished.
+The model asks for an optional field when a reached program rule reports that it needs it, including beside an ineligible outcome. A fault rooted outside the recipe's declared inputs yields undecided. A field description supplies the question text where declared; the family narrator supplies the fallback.
+
+Reasons preserve the author's messages for met findings and authority limits. Conditional approvals state their condition, and an input question states the unread finding where available. An authority limit, an unrated outcome, or a non-input execution failure returns undecided with reasons. Detailed program evidence and execution traces remain in `result`.
+
+Both operations return promises. Unreadable message, selection, held-result, or answer data resolves to refusal reasons. Invalid recipes throw `DecisionModelError` at construction. Recipe words must be usable single tokens; aliases must name declared fields without assigning the same alias to different fields. A recipe requires qualification, a nonempty rating, and an authority. Observe completed operations through `emitter` or the `on` creation hooks; call `destroy` when finished.
 
 ## Surface
 
@@ -160,23 +164,26 @@ The following table is checked against the core declarations and their doc block
 | `resolveRegressionOptions`   | function  | `(options?: RegressionOptions) => RegressionSettings`                                | Resolves and validates fitting controls without retaining the options record.        |
 | `yieldRegressionTurn`        | function  | `() => Promise<void>`                                                                | Yields one event-loop turn, without the minimum delay a host timer adds.             |
 
-| Name                     | Kind      | Signature                                                                                               | Summary                                                                               |
-| ------------------------ | --------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `DecisionModel`          | class     | `new (options: ModelOptions) => DecisionModelInterface`                                                 | Composes message interpretation and decision rules without a language model.          |
-| `DecisionModelEventMap`  | type      | `{ readonly decide: readonly [result: ModelResult]; readonly answer: readonly [result: ModelResult]; }` | Names the completed model operations observers can receive.                           |
-| `DecisionModelInterface` | interface | `{ emitter, decide(), answer(), destroy() }`                                                            | Defines message decisions and validated continuations without a reader.               |
-| `MODEL_ERROR_BRAND`      | const     | `unique symbol`                                                                                         | Identifies model errors across installed copies and module formats.                   |
-| `ModelError`             | class     | `new (message: string) => ModelError`                                                                   | Reports an invalid decision recipe before a model accepts messages.                   |
-| `ModelOptions`           | interface | `{ recipes, on?, error? }`                                                                              | Configures the decisions available to one model.                                      |
-| `ModelRecipe`            | interface | `{ id, name, words, aliases?, shape, qualification, rating, authority }`                                | Declares a decision's vocabulary, subject, rules, rating, and authority.              |
-| `ModelResult`            | interface | `{ status, message, recipe?, answers, basis, questions, reasons, decision?, result? }`                  | Carries a decision, questions, or reasons no decision could be made.                  |
-| `ModelSelection`         | interface | `{ recipe }`                                                                                            | Selects a recipe explicitly, with `none` declining every recipe.                      |
-| `buildModelQuestions`    | function  | `(recipe: Recipe, faults: readonly AuditFault[]) => readonly Ambiguity[]`                               | Converts reached subject faults into questions using the recipe's field descriptions. |
-| `compileModelRecipe`     | function  | `(recipe: ModelRecipe) => Recipe`                                                                       | Derives interpretation fields from the decision's shape and explicit vocabulary.      |
-| `createModel`            | function  | `(options: ModelOptions) => DecisionModelInterface`                                                     | Creates a model from explicitly authored decision recipes.                            |
-| `isModelError`           | function  | `(value: unknown) => value is ModelError`                                                               | Checks whether an error carries the model definition error contract across copies.    |
-| `modelResultContract`    | const     | `ContractInterface<unknown>`                                                                            | Validates a model result after JSON transport without trusting its evidence as input. |
-| `modelResultShape`       | const     | `ContractShape`                                                                                         | Describes the JSON decision result, including its replay inputs and evidence.         |
+| Name                          | Kind      | Signature                                                                                                               | Summary                                                                               |
+| ----------------------------- | --------- | ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `DECISION_MODEL_STATUSES`     | const     | `readonly ["decided", "asked", "undecided"]`                                                                            | Lists the outcomes a decision model can return.                                       |
+| `DecisionModelStatus`         | type      | `(typeof DECISION_MODEL_STATUSES)[number]`                                                                              | Names the decision, clarification, or refusal outcome.                                |
+| `buildDecisionModelReasons`   | function  | `(result: ProgramResult, faults?: readonly AuditFault[]) => readonly string[]`                                          | Describes the findings and authority limits that explain a program outcome.           |
+| `DecisionModel`               | class     | `new (options: DecisionModelOptions) => DecisionModelInterface`                                                         | Composes message interpretation and decision rules without a language model.          |
+| `DecisionModelEventMap`       | type      | `{ readonly decide: readonly [result: DecisionModelResult]; readonly answer: readonly [result: DecisionModelResult]; }` | Names the completed model operations observers can receive.                           |
+| `DecisionModelInterface`      | interface | `{ emitter, decide(), answer(), destroy() }`                                                                            | Defines message decisions and validated continuations without a reader.               |
+| `DECISION_MODEL_ERROR_BRAND`  | const     | `unique symbol`                                                                                                         | Identifies model errors across installed copies and module formats.                   |
+| `DecisionModelError`          | class     | `new (message: string) => DecisionModelError`                                                                           | Reports an invalid decision recipe before a model accepts messages.                   |
+| `DecisionModelOptions`        | interface | `{ recipes, on?, error? }`                                                                                              | Configures the decisions available to one model.                                      |
+| `DecisionModelRecipe`         | interface | `{ id, name, words, aliases?, shape, qualification, rating, authority }`                                                | Declares a decision's vocabulary, subject, rules, rating, and authority.              |
+| `DecisionModelResult`         | interface | `{ status, message, recipe?, answers, basis, questions, reasons, decision?, result? }`                                  | Carries a decision, questions, or reasons no decision could be made.                  |
+| `DecisionModelSelection`      | interface | `{ recipe }`                                                                                                            | Selects a recipe explicitly, with `none` declining every recipe.                      |
+| `buildDecisionModelQuestions` | function  | `(recipe: Recipe, faults: readonly AuditFault[]) => readonly Ambiguity[]`                                               | Converts reached subject faults into questions using the recipe's field descriptions. |
+| `compileDecisionModelRecipe`  | function  | `(recipe: DecisionModelRecipe) => Recipe`                                                                               | Derives interpretation fields from the decision's shape and explicit vocabulary.      |
+| `createDecisionModel`         | function  | `(options: DecisionModelOptions) => DecisionModelInterface`                                                             | Creates a model from explicitly authored decision recipes.                            |
+| `isDecisionModelError`        | function  | `(value: unknown) => value is DecisionModelError`                                                                       | Checks whether an error carries the model definition error contract across copies.    |
+| `decisionModelResultContract` | const     | `ContractInterface<unknown>`                                                                                            | Validates a model result after JSON transport without trusting its evidence as input. |
+| `decisionModelResultShape`    | const     | `ContractShape`                                                                                                         | Describes the JSON decision result, including its replay inputs and evidence.         |
 
 ## Methods
 

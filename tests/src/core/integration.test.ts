@@ -1,4 +1,4 @@
-import { modelResultContract } from '@src/core'
+import { decisionModelResultContract } from '@src/core'
 import { executeLoanExample } from '../../setup.js'
 import { describe, expect, it } from 'vitest'
 
@@ -11,7 +11,7 @@ describe('reader-free guide example on Node', () => {
 			'decided',
 			'undecided',
 		])
-		expect(results.map((result) => modelResultContract.is(result))).toEqual([
+		expect(results.map((result) => decisionModelResultContract.is(result))).toEqual([
 			true,
 			true,
 			true,

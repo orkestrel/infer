@@ -2,7 +2,7 @@
 
 > Environment-agnostic TypeScript decisions from declared shapes and rules.
 
-Define a decision with vocabulary, an input shape, eligibility rules, a rating, and an authority. Call `createModel`, then `decide` with a message. The result contains a decision and its basis, a question, or reasons no decision could be made. Pass answers or corrections to `answer` to continue.
+Define a decision with vocabulary, an input shape, eligibility rules, a rating, and an authority. Call `createDecisionModel`, then `decide` with a message. The result contains a decision and its basis, a question, or reasons no decision could be made. Pass answers or corrections to `answer` to continue.
 
 The model composes the Orkestrel interpretation and decision packages without a language-model reader. It makes no claim of training or calibrated probabilities. The package is unpublished. See the [learner guide](guides/learn.md) for the complete equipment-loan example and result contract.
 

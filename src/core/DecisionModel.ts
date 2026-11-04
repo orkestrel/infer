@@ -1,39 +1,41 @@
 import type {
 	DecisionModelEventMap,
 	DecisionModelInterface,
-	ModelOptions,
-	ModelResult,
-	ModelSelection,
+	DecisionModelOptions,
+	DecisionModelResult,
+	DecisionModelSelection,
 } from './types.js'
 import type { EmitterInterface } from '@orkestrel/emitter'
 import type { JSONRecord } from '@orkestrel/contract'
-import type { Ambiguity, Entity, InterpretInterface, Recipe } from '@orkestrel/interpret'
+import type { Ambiguity, Entity, ExtractorInterface, Recipe } from '@orkestrel/interpret'
 import type { ProgramInterface } from '@orkestrel/program'
 import type { Subject } from '@orkestrel/reason'
-import { attempt, cloneJSONRecord, isError } from '@orkestrel/contract'
+import {
+	attempt,
+	cloneJSONRecord,
+	GUARD_DEPTH_LIMIT,
+	isArray,
+	isError,
+	matchesJSONDepth,
+} from '@orkestrel/contract'
 import { Emitter } from '@orkestrel/emitter'
 import {
 	assignEntities,
 	createClarifier,
 	createExtractor,
 	createGenerator,
-	createInterpret,
 	createInterpretContext,
 	createNormalizer,
+	DEFAULT_INTERPRET_FLOOR,
 	findUnclaimedNumbers,
+	matchRecipe,
 	scanNumbers,
 } from '@orkestrel/interpret'
-import {
-	buildProgramDefinition,
-	createProgram,
-	isInputFault,
-	projectProgramResult,
-} from '@orkestrel/program'
-import { describeFault } from '@orkestrel/reason'
-import { compileModelRecipe } from './compilers.js'
-import { buildModelQuestions } from './helpers.js'
-import { modelResultContract } from './contracts.js'
-import { ModelError } from './errors.js'
+import { buildProgramDefinition, createProgram, projectProgramResult } from '@orkestrel/program'
+import { compileDecisionModelRecipe } from './compilers.js'
+import { buildDecisionModelQuestions, buildDecisionModelReasons } from './helpers.js'
+import { decisionModelResultContract } from './contracts.js'
+import { DecisionModelError } from './errors.js'
 
 /**
  * Composes message interpretation and decision rules without a language model.
@@ -44,22 +46,29 @@ import { ModelError } from './errors.js'
  * model.destroy()
  */
 export class DecisionModel implements DecisionModelInterface {
-	readonly #interpret: InterpretInterface
+	readonly #extractor: ExtractorInterface
 	readonly #programs = new Map<string, ProgramInterface>()
 	readonly #recipes: readonly Recipe[]
 	readonly #emitter: Emitter<DecisionModelEventMap>
 
-	constructor(options: ModelOptions) {
-		const emitter = attempt(() => new Emitter<DecisionModelEventMap>(options))
-		if (!emitter.success) throw new ModelError('The model options could not be read.')
+	constructor(options: DecisionModelOptions) {
+		const emitter = attempt(() => {
+			const { on, error } = options
+			return new Emitter<DecisionModelEventMap>({
+				...(on === undefined ? {} : { on }),
+				...(error === undefined ? {} : { error }),
+			})
+		})
+		if (!emitter.success) throw new DecisionModelError('The model options could not be read.')
 		this.#emitter = emitter.value
 		try {
-			if (options.recipes.length === 0) throw new ModelError('Declare at least one recipe.')
-			if (options.recipes.some((recipe) => recipe.id === 'none'))
-				throw new ModelError('The recipe id "none" is reserved.')
-			if (new Set(options.recipes.map((recipe) => recipe.id)).size !== options.recipes.length)
-				throw new ModelError('Recipe ids must be unique.')
-			const recipes = options.recipes.map(compileModelRecipe)
+			if (!isArray(options?.recipes) || options.recipes.length === 0)
+				throw new DecisionModelError('Declare at least one recipe in a recipes array.')
+			const recipes = options.recipes.map(compileDecisionModelRecipe)
+			if (recipes.some((recipe) => recipe.id === 'none'))
+				throw new DecisionModelError('The recipe id "none" is reserved.')
+			if (new Set(recipes.map((recipe) => recipe.id)).size !== recipes.length)
+				throw new DecisionModelError('Recipe ids must be unique.')
 			this.#recipes = recipes
 			for (const recipe of options.recipes) {
 				this.#programs.set(
@@ -72,17 +81,14 @@ export class DecisionModel implements DecisionModelInterface {
 					),
 				)
 			}
-			this.#interpret = createInterpret({
-				recipes,
-				extractor: createExtractor({
-					actions: {},
-					domains: Object.fromEntries(options.recipes.map((recipe) => [recipe.id, recipe.words])),
-				}),
+			this.#extractor = createExtractor({
+				actions: {},
+				domains: Object.fromEntries(options.recipes.map((recipe) => [recipe.id, recipe.words])),
 			})
 		} catch (error) {
 			for (const program of this.#programs.values()) program.destroy()
 			this.#emitter.destroy()
-			throw new ModelError(isError(error) ? error.message : 'Invalid model recipes.')
+			throw new DecisionModelError(isError(error) ? error.message : 'Invalid model recipes.')
 		}
 	}
 
@@ -91,7 +97,7 @@ export class DecisionModel implements DecisionModelInterface {
 	}
 
 	/** Resolves a message to a decision, questions, or refusal reasons. */
-	async decide(message: unknown, selection?: ModelSelection): Promise<ModelResult> {
+	async decide(message: unknown, selection?: DecisionModelSelection): Promise<DecisionModelResult> {
 		if (this.#emitter.destroyed) return this.#refuse('', ['The model has been destroyed.'])
 		const outcome = attempt(() => this.#decide(message, selection))
 		const result = outcome.success
@@ -102,7 +108,7 @@ export class DecisionModel implements DecisionModelInterface {
 	}
 
 	/** Rebuilds an asked result using validated answers and the original message. */
-	async answer(held: unknown, answers: unknown): Promise<ModelResult> {
+	async answer(held: unknown, answers: unknown): Promise<DecisionModelResult> {
 		if (this.#emitter.destroyed) return this.#refuse('', ['The model has been destroyed.'])
 		const outcome = attempt(() => this.#answer(held, answers))
 		const result = outcome.success
@@ -114,57 +120,56 @@ export class DecisionModel implements DecisionModelInterface {
 
 	/** Releases interpretation, program, and observer resources. */
 	destroy(): void {
-		this.#interpret.destroy()
 		for (const program of this.#programs.values()) program.destroy()
 		this.#emitter.destroy()
 	}
 
-	#decide(message: unknown, selection?: ModelSelection): ModelResult {
+	#decide(message: unknown, selection?: DecisionModelSelection): DecisionModelResult {
 		if (typeof message !== 'string') return this.#refuse('', ['A message must be text.'])
 		if (selection !== undefined) {
 			const chosen = cloneJSONRecord(selection)
 			if (chosen.recipe === 'none')
 				return this.#refuse(message, ['None of the available recipes applies.'])
 			const recipe = this.#recipes.find((candidate) => candidate.id === chosen.recipe)
-			return recipe === undefined ? this.#choose(message) : this.#read(message, recipe, {})
+			return recipe === undefined
+				? this.#refuse(message, [
+						'The selected recipe does not exist. Choose a declared recipe id or none.',
+					])
+				: this.#read(message, recipe, {})
 		}
-		const interpreted = this.#interpret.interpret(message)
-		if (interpreted.failures.some((failure) => failure.code === 'NO_RECIPE'))
-			return this.#choose(message)
-		if (interpreted.recipe === undefined || interpreted.failures.length > 0)
-			return this.#refuse(
-				message,
-				interpreted.failures.map((failure) => failure.code),
-			)
-		return this.#complete(
-			message,
-			interpreted.recipe,
-			{},
-			interpreted.entities,
-			interpreted.ambiguities,
-			interpreted.subject,
-		)
+		const normalized = createNormalizer().normalize(message).text
+		const { intent } = this.#extractor.extract(normalized)
+		const recipe = matchRecipe(intent, this.#recipes, DEFAULT_INTERPRET_FLOOR)
+		return recipe === undefined ? this.#choose(message) : this.#read(message, recipe, {})
 	}
 
-	#answer(held: unknown, answers: unknown): ModelResult {
+	#answer(held: unknown, answers: unknown): DecisionModelResult {
 		const snapshot = cloneJSONRecord(held)
 		if (
-			!modelResultContract.is(snapshot) ||
+			!decisionModelResultContract.is(snapshot) ||
 			snapshot.status !== 'asked' ||
-			typeof snapshot.message !== 'string' ||
-			typeof snapshot.recipe !== 'string'
+			typeof snapshot.message !== 'string'
 		)
 			return this.#refuse('', ['Expected an asked result with a selected recipe.'])
+		if (typeof snapshot.recipe !== 'string')
+			return this.#refuse(snapshot.message, [
+				'Choose a recipe by calling decide(message, { recipe: id }).',
+			])
 		const recipe = this.#recipes.find((candidate) => candidate.id === snapshot.recipe)
 		if (recipe === undefined)
 			return this.#refuse(snapshot.message, ['The selected recipe does not exist.'])
-		return this.#read(snapshot.message, recipe, {
+		const merged = {
 			...cloneJSONRecord(snapshot.answers),
 			...cloneJSONRecord(answers),
-		})
+		}
+		if (!matchesJSONDepth(merged))
+			return this.#refuse(snapshot.message, [
+				`Answers must not exceed the JSON depth limit of ${GUARD_DEPTH_LIMIT}.`,
+			])
+		return this.#read(snapshot.message, recipe, merged)
 	}
 
-	#read(message: string, recipe: Recipe, answers: JSONRecord): ModelResult {
+	#read(message: string, recipe: Recipe, answers: JSONRecord): DecisionModelResult {
 		const unknown = Object.keys(answers).filter(
 			(name) => !recipe.mappings.some((mapping) => mapping.entity === name),
 		)
@@ -196,18 +201,17 @@ export class DecisionModel implements DecisionModelInterface {
 				{ domain: recipe.domain, confidence: 1 },
 				findUnclaimedNumbers(numbers, assigned),
 			)
+			const open = clarified.ambiguities.filter(
+				(question) =>
+					question.fault !== undefined ||
+					typeof question.field !== 'string' ||
+					!Object.hasOwn(answers, question.field),
+			)
 			const subject =
-				clarified.ambiguities.length === 0
+				open.length === 0
 					? createGenerator().generate(clarified.entities, recipe).subject
 					: undefined
-			return this.#complete(
-				message,
-				recipe.id,
-				answers,
-				clarified.entities,
-				clarified.ambiguities,
-				subject,
-			)
+			return this.#complete(message, recipe.id, answers, clarified.entities, open, subject)
 		} finally {
 			context.destroy()
 		}
@@ -220,24 +224,34 @@ export class DecisionModel implements DecisionModelInterface {
 		basis: readonly Entity[],
 		questions: readonly Ambiguity[],
 		subject: Subject | undefined,
-	): ModelResult {
+	): DecisionModelResult {
 		if (questions.length > 0)
-			return { status: 'asked', message, recipe, answers, basis, questions, reasons: [] }
+			return {
+				status: 'asked',
+				message,
+				recipe,
+				answers,
+				basis,
+				questions,
+				reasons: questions.map((question) => question.question),
+			}
 		const program = this.#programs.get(recipe)
 		if (program === undefined || subject === undefined)
 			return this.#refuse(message, ['No subject was produced.'])
 		const result = program.execute(subject)
 		const projected = projectProgramResult(result)
+		const reasons = buildDecisionModelReasons(result)
 		if (projected === undefined)
 			return this.#refuse(message, ['The program result could not cross JSON.'])
 		const selected = this.#recipes.find((candidate) => candidate.id === recipe)
 		if (
 			selected !== undefined &&
-			result.status === 'incomplete' &&
 			result.faults.length > 0 &&
-			result.faults.every(isInputFault) &&
-			result.errors.every((error) =>
-				result.faults.some((fault) => error.endsWith(describeFault(fault))),
+			result.faults.every((fault) =>
+				selected.mappings.some(
+					(mapping) =>
+						mapping.field === (typeof fault.path === 'string' ? fault.path : fault.path[0]),
+				),
 			)
 		) {
 			return {
@@ -246,17 +260,14 @@ export class DecisionModel implements DecisionModelInterface {
 				recipe,
 				answers,
 				basis,
-				questions: buildModelQuestions(selected, result.faults),
-				reasons: result.errors,
+				questions: buildDecisionModelQuestions(selected, result.faults),
+				reasons: buildDecisionModelReasons(result, result.faults),
 				result: projected,
 			}
 		}
 		if (!result.success || result.decision === undefined)
 			return {
-				...this.#refuse(
-					message,
-					result.errors.length > 0 ? result.errors : ['The authority produced no decision.'],
-				),
+				...this.#refuse(message, reasons),
 				recipe,
 				answers,
 				basis,
@@ -269,17 +280,17 @@ export class DecisionModel implements DecisionModelInterface {
 			answers,
 			basis,
 			questions: [],
-			reasons: [`Decision: ${result.decision}.`, ...result.trace],
+			reasons,
 			decision: result.decision,
 			result: projected,
 		}
 	}
 
-	#refuse(message: string, reasons: readonly string[]): ModelResult {
+	#refuse(message: string, reasons: readonly string[]): DecisionModelResult {
 		return { status: 'undecided', message, answers: {}, basis: [], questions: [], reasons }
 	}
 
-	#choose(message: string): ModelResult {
+	#choose(message: string): DecisionModelResult {
 		const candidates = [
 			...this.#recipes.map((recipe) => `${recipe.id}: ${recipe.name}`),
 			'none: None of these',
@@ -289,12 +300,12 @@ export class DecisionModel implements DecisionModelInterface {
 			message,
 			answers: {},
 			basis: [],
-			reasons: [],
+			reasons: ['Choose a declared recipe, or none.'],
 			questions: [
 				{
 					field: 'recipe',
 					question: `Which request applies? ${candidates.join('; ')}`,
-					candidates,
+					candidates: [...this.#recipes.map((recipe) => recipe.id), 'none'],
 					required: true,
 				},
 			],

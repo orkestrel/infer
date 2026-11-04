@@ -1,18 +1,295 @@
 import {
-	compileModelRecipe,
-	createModel,
-	isModelError,
-	ModelError,
-	modelResultContract,
+	createDecisionModel,
+	isDecisionModelError,
+	DecisionModelError,
+	decisionModelResultContract,
 } from '@src/core'
-import { createExtractor, createGenerator, createInterpret } from '@orkestrel/interpret'
-import { createFailedLoanRecipe, createLoanRecipe } from '../../setup.js'
+import {
+	GUARD_DEPTH_LIMIT,
+	isRecord,
+	numberShape,
+	objectShape,
+	optionalShape,
+} from '@orkestrel/contract'
+import { createQualificationDefinition, createRuling } from '@orkestrel/qualifier'
+import { createAtom, createLogicalDefinition, createRule } from '@orkestrel/reason'
+import {
+	createFailedLoanRecipe,
+	createLoanRecipe,
+	DECISION_MODEL_AMBIGUOUS_MESSAGES,
+} from '../../setup.js'
 import { describe, expect, it } from 'vitest'
 
 describe('decision model', () => {
+	it('refuses a declared-looking held result whose question contract is invalid', async () => {
+		const model = createDecisionModel({ recipes: [createLoanRecipe()] })
+		try {
+			const asked = await model.decide('loan: amount 50000, income 120000')
+			const invalid = { ...asked, questions: [{ field: 'years', question: 7, required: true }] }
+			expect(await model.answer(invalid, { years: 3 })).toEqual({
+				status: 'undecided',
+				message: '',
+				answers: {},
+				basis: [],
+				questions: [],
+				reasons: ['Expected an asked result with a selected recipe.'],
+			})
+		} finally {
+			model.destroy()
+		}
+	})
+	it('refuses an unknown selected recipe instead of presenting another question', async () => {
+		const model = createDecisionModel({ recipes: [createLoanRecipe()] })
+		try {
+			const message = 'loan: amount 50000, income 120000, years 3'
+			expect(await model.decide(message, { recipe: 'typo' })).toEqual({
+				status: 'undecided',
+				message,
+				answers: {},
+				basis: [],
+				questions: [],
+				reasons: ['The selected recipe does not exist. Choose a declared recipe id or none.'],
+			})
+		} finally {
+			model.destroy()
+		}
+	})
+	it('reports authored reasons for rulings, unread findings, conditions, limits, and an unrated outcome', async () => {
+		const recipe = createLoanRecipe()
+		const model = createDecisionModel({ recipes: [recipe] })
+		try {
+			expect((await model.decide('loan: amount 50000, income 120000, years 1')).reasons).toEqual([
+				'Two years in business are required.',
+			])
+			expect((await model.decide('loan: amount 50000, income 5000, years 3')).reasons).toEqual([
+				'Low income needs review.',
+			])
+			expect((await model.decide('loan: amount 500000, income 120000, years 3')).reasons).toEqual([
+				'A large loan needs collateral.',
+			])
+		} finally {
+			model.destroy()
+		}
+		const conditional = createDecisionModel({
+			recipes: [
+				{
+					...recipe,
+					qualification: {
+						...recipe.qualification,
+						rulings: [
+							createRuling('review', 'gates', 'review', 'condition', {
+								message: 'Low income carries a condition.',
+							}),
+						],
+					},
+				},
+			],
+		})
+		try {
+			const result = await conditional.decide('loan: amount 50000, income 5000, years 3')
+			expect(result.status).toBe('decided')
+			expect(result.decision).toBe('approved')
+			expect(result.reasons).toEqual(['Low income carries a condition.'])
+		} finally {
+			conditional.destroy()
+		}
+		const unrated = createDecisionModel({
+			recipes: [
+				{
+					...recipe,
+					qualification: {
+						...recipe.qualification,
+						rulings: [
+							createRuling('review', 'gates', 'review', 'restriction', {
+								scope: 'amount',
+								message: 'Low income removes the line.',
+							}),
+						],
+					},
+				},
+			],
+		})
+		try {
+			const result = await unrated.decide('loan: amount 50000, income 5000, years 3')
+			expect(result.status).toBe('undecided')
+			expect(result.decision).toBeUndefined()
+			expect(result.reasons).toEqual(['Low income removes the line.'])
+		} finally {
+			unrated.destroy()
+		}
+		const limited = createDecisionModel({
+			recipes: [
+				{
+					...recipe,
+					authority: {
+						...recipe.authority,
+						rules: recipe.authority.rules.map((rule) => ({
+							...rule,
+							description: 'The amount is above the desk limit.',
+						})),
+					},
+				},
+			],
+		})
+		try {
+			const result = await limited.decide(
+				'loan: amount 5000000, income 120000, years 3, collateral 50000',
+			)
+			expect(result.status).toBe('undecided')
+			expect(result.decision).toBeUndefined()
+			expect(result.reasons).toEqual(['The amount is above the desk limit.'])
+		} finally {
+			limited.destroy()
+		}
+	})
+	it('refuses answers beyond the JSON depth limit before returning a transportable result', async () => {
+		const model = createDecisionModel({ recipes: [createLoanRecipe()] })
+		try {
+			const asked = await model.decide('loan: amount 50000, income 120000')
+			const answers: unknown = JSON.parse(`{"years":${'['.repeat(8000)}3${']'.repeat(8000)}}`)
+			const result = await model.answer(asked, answers)
+			expect(() => JSON.stringify(result)).not.toThrow()
+			expect(result.status).toBe('undecided')
+			expect(result).toEqual({
+				status: 'undecided',
+				message: asked.message,
+				answers: {},
+				basis: [],
+				questions: [],
+				reasons: [`Answers must not exceed the JSON depth limit of ${GUARD_DEPTH_LIMIT}.`],
+			})
+			expect(decisionModelResultContract.is(result)).toBe(true)
+			expect(JSON.parse(JSON.stringify(result))).toEqual(result)
+			expect((await model.answer(asked, { years: 3 })).decision).toBe('approved')
+		} finally {
+			model.destroy()
+		}
+	})
+	it('asks for a reached input beside a restriction and denies after the answer', async () => {
+		const model = createDecisionModel({ recipes: [createLoanRecipe()] })
+		try {
+			const asked = await model.decide('loan: amount 500000, income 120000, years 1')
+			expect(asked.status).toBe('asked')
+			expect(asked.questions.map((question) => question.field)).toEqual(['collateral'])
+			const answered = await model.answer(asked, { collateral: 50000 })
+			expect(answered.status).toBe('decided')
+			expect(answered.decision).toBe('denied')
+			expect(answered.questions).toEqual([])
+		} finally {
+			model.destroy()
+		}
+	})
+	it('refuses a qualification-scope fault that no declared answer can resolve', async () => {
+		const recipe = createLoanRecipe()
+		const first = createLogicalDefinition('a', 'First', [
+			createRule(
+				'flagged',
+				[createAtom('collateral', 'below', 5)],
+				createAtom('flag', 'equals', true),
+			),
+		])
+		const second = createLogicalDefinition('b', 'Second', [
+			createRule(
+				'reads',
+				[createAtom(['qualification', 'a', 'ghost'], 'equals', true)],
+				createAtom('stop', 'equals', true),
+			),
+		])
+		const model = createDecisionModel({
+			recipes: [
+				{
+					...recipe,
+					qualification: createQualificationDefinition('eligibility', 'E', [first, second], {
+						rulings: [createRuling('r', 'b', 'reads', 'restriction', { message: 'Flagged.' })],
+					}),
+				},
+			],
+		})
+		try {
+			const result = await model.decide(
+				'loan: amount 50000, income 120000, years 3, collateral 50000',
+			)
+			expect(result.status).toBe('undecided')
+			expect(result.questions).toEqual([])
+			expect(result.decision).toBeUndefined()
+		} finally {
+			model.destroy()
+		}
+	})
+	it('closes answered doubts while retaining unanswered doubts and invalid answers', async () => {
+		const recipe = createLoanRecipe()
+		const model = createDecisionModel({ recipes: [recipe] })
+		try {
+			const first = await model.decide('loan: amount 50000, income 120000, years 3; 99')
+			expect(first.status).toBe('asked')
+			const corrected = await model.answer(first, { amount: 60000 })
+			expect(corrected.questions.map((question) => question.field)).toEqual(['collateral'])
+			const closed = await model.answer(first, { collateral: 99 })
+			expect(closed.status).toBe('decided')
+			expect(closed.decision).toBe('approved')
+			expect(closed.questions).toEqual([])
+			const refused = await model.answer(first, { collateral: -1 })
+			expect(refused.status).toBe('asked')
+			expect(refused.questions.map((question) => [question.field, question.fault?.reason])).toEqual(
+				[['collateral', 'constraint']],
+			)
+			const values: Readonly<Record<string, number>> = {
+				amount: 50000,
+				income: 120000,
+				years: 3,
+				collateral: 99,
+			}
+			for (const message of DECISION_MODEL_AMBIGUOUS_MESSAGES) {
+				const forms = [await model.decide(message)]
+				expect(forms[0]?.status).toBe('asked')
+				for (const _ of Object.keys(recipe.shape.properties)) {
+					const held = forms.at(-1)
+					if (held?.status !== 'asked') break
+					const answers = Object.fromEntries(
+						held.questions.flatMap((question) =>
+							typeof question.field === 'string' ? [[question.field, values[question.field]]] : [],
+						),
+					)
+					forms.push(await model.answer(held, answers))
+				}
+				expect(forms.map((form) => form.status)).toEqual(['asked', 'decided'])
+			}
+		} finally {
+			model.destroy()
+		}
+	})
+	it('reads an object default through the same path with or without explicit selection', async () => {
+		const recipe = createLoanRecipe()
+		const model = createDecisionModel({
+			recipes: [
+				{
+					...recipe,
+					shape: objectShape({
+						...recipe.shape.properties,
+						details: optionalShape(objectShape({ a: numberShape() }), { default: { a: 1 } }),
+					}),
+				},
+			],
+		})
+		try {
+			const message = 'loan: amount 50000, income 120000, years 3'
+			const selected = await model.decide(message, { recipe: 'loan' })
+			expect(selected.status).toBe('decided')
+			expect(selected.decision).toBe('approved')
+			expect(selected.basis.find((entity) => entity.name === 'details')).toEqual({
+				name: 'details',
+				value: { a: 1 },
+				provenance: { category: 'default' },
+				confidence: 1,
+			})
+			expect(await model.decide(message)).toEqual(selected)
+		} finally {
+			model.destroy()
+		}
+	})
 	it('emits completed results and resolves calls after destruction', async () => {
 		const observed: string[] = []
-		const model = createModel({
+		const model = createDecisionModel({
 			recipes: [createLoanRecipe()],
 			on: {
 				decide: (result) => {
@@ -25,11 +302,25 @@ describe('decision model', () => {
 		model.destroy()
 		model.destroy()
 		expect(model.emitter.destroyed).toBe(true)
-		await expect(model.decide('loan')).resolves.toMatchObject({ status: 'undecided' })
-		await expect(model.answer(first, { years: 3 })).resolves.toMatchObject({ status: 'undecided' })
+		await expect(model.decide('loan')).resolves.toEqual({
+			status: 'undecided',
+			message: '',
+			answers: {},
+			basis: [],
+			questions: [],
+			reasons: ['The model has been destroyed.'],
+		})
+		await expect(model.answer(first, { years: 3 })).resolves.toEqual({
+			status: 'undecided',
+			message: '',
+			answers: {},
+			basis: [],
+			questions: [],
+			reasons: ['The model has been destroyed.'],
+		})
 	})
 	it('returns promises and resolves unreadable data rather than rejecting', async () => {
-		const model = createModel({ recipes: [createLoanRecipe()] })
+		const model = createDecisionModel({ recipes: [createLoanRecipe()] })
 		try {
 			const decision = model.decide(42)
 			expect(decision).toBeInstanceOf(Promise)
@@ -43,7 +334,14 @@ describe('decision model', () => {
 						throw new Error('Unreadable selection')
 					},
 				}),
-			).resolves.toMatchObject({ status: 'undecided' })
+			).resolves.toEqual({
+				status: 'undecided',
+				message: '',
+				answers: {},
+				basis: [],
+				questions: [],
+				reasons: ['The message or selection could not be read.'],
+			})
 			await expect(
 				model.answer(
 					{
@@ -53,7 +351,14 @@ describe('decision model', () => {
 					},
 					{},
 				),
-			).resolves.toMatchObject({ status: 'undecided' })
+			).resolves.toEqual({
+				status: 'undecided',
+				message: '',
+				answers: {},
+				basis: [],
+				questions: [],
+				reasons: ['The held result or answers could not be read.'],
+			})
 		} finally {
 			model.destroy()
 		}
@@ -62,45 +367,20 @@ describe('decision model', () => {
 	it('wraps invalid recipe definitions in the package error', () => {
 		const recipe = createLoanRecipe()
 		expect(() =>
-			createModel({
+			createDecisionModel({
 				recipes: [{ ...recipe, qualification: { ...recipe.qualification, passes: [] } }],
 			}),
-		).toThrow(ModelError)
-		const error = new ModelError('A recipe needs a pass.')
+		).toThrow(DecisionModelError)
+		const error = new DecisionModelError('A recipe needs a pass.')
 		expect(error.code).toBe('DEFINITION')
-		expect(isModelError(error)).toBe(true)
-		expect(isModelError(new Proxy(error, {}))).toBe(false)
-		expect(isModelError(Object.assign(new Error('Lookalike'), { code: 'DEFINITION' }))).toBe(false)
-	})
-	it.each([
-		'loan: amount 50000, income 120000, years 3',
-		'loan: amount 50000, income 120000',
-		'loan: amount 50000, income 120000, years 3; 99',
-	])('matches the public interpretation stages for %s', async (message) => {
-		const recipe = compileModelRecipe(createLoanRecipe())
-		const interpret = createInterpret({
-			recipes: [recipe],
-			history: 0,
-			extractor: createExtractor({ actions: {}, domains: { loan: ['loan'] } }),
-		})
-		const model = createModel({ recipes: [createLoanRecipe()] })
-		try {
-			const original = interpret.interpret(message)
-			const selected = await model.decide(message, { recipe: 'loan' })
-			expect(selected.basis).toEqual(original.entities)
-			expect(selected.questions).toEqual(original.ambiguities)
-			expect(
-				selected.questions.length === 0
-					? createGenerator().generate(selected.basis, recipe).subject
-					: undefined,
-			).toEqual(original.subject)
-		} finally {
-			model.destroy()
-			interpret.destroy()
-		}
+		expect(isDecisionModelError(error)).toBe(true)
+		expect(isDecisionModelError(new Proxy(error, {}))).toBe(false)
+		expect(
+			isDecisionModelError(Object.assign(new Error('Lookalike'), { code: 'DEFINITION' })),
+		).toBe(false)
 	})
 	it('preserves every unasked basis value and accepts a correction to a declared field', async () => {
-		const model = createModel({ recipes: [createLoanRecipe()] })
+		const model = createDecisionModel({ recipes: [createLoanRecipe()] })
 		try {
 			const first = await model.decide('loan: amount 440, income 120000')
 			const next = await model.answer(first, { years: 3 })
@@ -115,13 +395,14 @@ describe('decision model', () => {
 			)
 			const corrected = await model.answer(first, { years: 3, amount: 450 })
 			expect(corrected.decision).toBe('approved')
-			expect(corrected.basis).toContainEqual(
-				expect.objectContaining({
+			expect(corrected.basis.filter((entity) => entity.name === 'amount')).toEqual([
+				{
 					name: 'amount',
 					value: 450,
 					provenance: { category: 'subject' },
-				}),
-			)
+					confidence: 1,
+				},
+			])
 			expect(corrected.basis.find((entity) => entity.name === 'income')).toEqual(
 				first.basis.find((entity) => entity.name === 'income'),
 			)
@@ -130,11 +411,11 @@ describe('decision model', () => {
 		}
 	})
 	it('rebuilds JSON-held questions without trusting an edited subject or basis', async () => {
-		const model = createModel({ recipes: [createLoanRecipe()] })
+		const model = createDecisionModel({ recipes: [createLoanRecipe()] })
 		try {
 			const first = await model.decide('loan: amount 50000, income 120000')
 			const restored: unknown = JSON.parse(JSON.stringify(first))
-			expect(modelResultContract.is(restored)).toBe(true)
+			expect(decisionModelResultContract.is(restored)).toBe(true)
 			expect((await model.answer(restored, { years: 3 })).decision).toBe('approved')
 			const changed = {
 				...first,
@@ -154,7 +435,7 @@ describe('decision model', () => {
 		}
 	})
 	it('never carries years from an earlier message on the same model', async () => {
-		const model = createModel({ recipes: [createLoanRecipe()] })
+		const model = createDecisionModel({ recipes: [createLoanRecipe()] })
 		try {
 			expect((await model.decide('loan: amount 50000, income 120000, years 5')).decision).toBe(
 				'approved',
@@ -168,43 +449,69 @@ describe('decision model', () => {
 		}
 	})
 	it('asks which recipe applies, honors explicit selection, and reserves none', async () => {
-		const model = createModel({ recipes: [createLoanRecipe()] })
+		const model = createDecisionModel({ recipes: [createLoanRecipe()] })
 		try {
 			const message = 'amount 50000, income 120000, years 3'
 			const first = await model.decide(message)
-			expect(first.status).toBe('asked')
-			expect(first.questions).toEqual([
-				expect.objectContaining({
-					field: 'recipe',
-					candidates: ['loan: Equipment loan', 'none: None of these'],
-				}),
-			])
-			expect((await model.decide(message, { recipe: 'loan' })).decision).toBe('approved')
+			expect(first).toEqual({
+				status: 'asked',
+				message,
+				answers: {},
+				basis: [],
+				reasons: ['Choose a declared recipe, or none.'],
+				questions: [
+					{
+						field: 'recipe',
+						question: 'Which request applies? loan: Equipment loan; none: None of these',
+						candidates: ['loan', 'none'],
+						required: true,
+					},
+				],
+			})
+			for (const candidate of first.questions.flatMap((question) => question.candidates ?? [])) {
+				const selected = await model.decide(message, { recipe: candidate })
+				expect(selected.status).toBe(candidate === 'none' ? 'undecided' : 'decided')
+				expect(selected.decision).toBe(candidate === 'none' ? undefined : 'approved')
+			}
+			expect(await model.answer(first, { recipe: 'loan' })).toEqual({
+				status: 'undecided',
+				message,
+				answers: {},
+				basis: [],
+				questions: [],
+				reasons: ['Choose a recipe by calling decide(message, { recipe: id }).'],
+			})
 			const none = await model.decide(message, { recipe: 'none' })
 			expect(none.status).toBe('undecided')
-			expect(none.reasons.length).toBeGreaterThan(0)
-			expect((await model.decide('loan: ' + message, { recipe: 'typo' })).status).toBe('asked')
-			expect(() => createModel({ recipes: [{ ...createLoanRecipe(), id: 'none' }] })).toThrow(
-				'reserved',
-			)
+			expect(none.reasons).toEqual(['None of the available recipes applies.'])
+			expect((await model.decide('loan: ' + message, { recipe: 'typo' })).status).toBe('undecided')
+			expect(() =>
+				createDecisionModel({ recipes: [{ ...createLoanRecipe(), id: 'none' }] }),
+			).toThrow('reserved')
 		} finally {
 			model.destroy()
 		}
 	})
 	it('reports a limit and a non-input execution failure as undecided with reasons', async () => {
-		const model = createModel({ recipes: [createLoanRecipe()] })
-		const failed = createModel({ recipes: [createFailedLoanRecipe()] })
+		const model = createDecisionModel({ recipes: [createLoanRecipe()] })
+		const failed = createDecisionModel({ recipes: [createFailedLoanRecipe()] })
 		try {
 			const limit = await model.decide(
 				'loan: amount 5000000, income 120000, years 5, collateral 50000',
 			)
 			expect(limit.status).toBe('undecided')
-			expect(limit.reasons.length).toBeGreaterThan(0)
+			expect(limit.reasons).toEqual(['The authority limit "cap" applies.'])
 			expect(limit.questions).toEqual([])
 			const result = await failed.decide('loan: amount 50000, income 120000, years 3')
 			expect(result.status).toBe('undecided')
-			expect(result.result).toMatchObject({ success: false, faults: [] })
-			expect(result.reasons.length).toBeGreaterThan(0)
+			expect(isRecord(result.result)).toBe(true)
+			if (!isRecord(result.result)) throw new Error('Missing program evidence.')
+			expect(result.result.success).toBe(false)
+			expect(result.result.faults).toEqual([])
+			expect(result.reasons).toEqual([
+				'The program could not decide: overflow: Definition "overflow" produced non-finite value: Infinity',
+				'The program could not decide: Field "outcome.total" is missing',
+			])
 			expect(result.questions).toEqual([])
 			expect(result.decision).toBeUndefined()
 		} finally {
@@ -213,7 +520,7 @@ describe('decision model', () => {
 		}
 	})
 	it('asks again on a refused answer, keeps earlier answers, and names unknown fields', async () => {
-		const model = createModel({ recipes: [createLoanRecipe()] })
+		const model = createDecisionModel({ recipes: [createLoanRecipe()] })
 		try {
 			const first = await model.decide('loan: amount 50000')
 			const invalid = await model.answer(first, { income: 120000, years: -3 })
@@ -229,13 +536,13 @@ describe('decision model', () => {
 			expect(valid.answers).toEqual({ income: 120000, years: 3 })
 			const unknown = await model.answer(first, { yeers: 3 })
 			expect(unknown.status).toBe('undecided')
-			expect(unknown.reasons.join(' ')).toContain('yeers')
+			expect(unknown.reasons).toEqual(['Answer field "yeers" is not declared.'])
 		} finally {
 			model.destroy()
 		}
 	})
 	it('asks for an optional field a reached rule reads and retains its basis', async () => {
-		const model = createModel({ recipes: [createLoanRecipe()] })
+		const model = createDecisionModel({ recipes: [createLoanRecipe()] })
 		try {
 			const first = await model.decide('loan: amount 500000, income 120000, years 5')
 			expect(first.status).toBe('asked')
@@ -270,7 +577,7 @@ describe('decision model', () => {
 		}
 	})
 	it('asks for a required field with its existing basis and decides its answer', async () => {
-		const model = createModel({ recipes: [createLoanRecipe()] })
+		const model = createDecisionModel({ recipes: [createLoanRecipe()] })
 		try {
 			const first = await model.decide('loan: amount 50000, income 120000')
 			expect(first.status).toBe('asked')
@@ -301,24 +608,31 @@ describe('decision model', () => {
 		['loan: amount 50000, income 120000, years 1', 'denied'],
 		['loan: amount 50000, income 5000, years 3', 'submitted'],
 	])('preserves the ruling for %s as %s', async (message, decision) => {
-		const model = createModel({ recipes: [createLoanRecipe()] })
+		const model = createDecisionModel({ recipes: [createLoanRecipe()] })
 		try {
 			const result = await model.decide(message)
 			expect(result.status).toBe('decided')
 			expect(result.decision).toBe(decision)
-			expect(result.result).toMatchObject({ success: true })
+			expect(isRecord(result.result)).toBe(true)
+			if (!isRecord(result.result)) throw new Error('Missing program evidence.')
+			expect(result.result.success).toBe(true)
+			expect(result.result.faults).toEqual([])
+			expect(result.result.decision).toBe(decision)
 		} finally {
 			model.destroy()
 		}
 	})
 	it('decides a complete loan with its approval, reasons, and basis', async () => {
-		const model = createModel({ recipes: [createLoanRecipe()] })
+		const model = createDecisionModel({ recipes: [createLoanRecipe()] })
 		try {
 			const result = await model.decide('loan: amount 50000, income 120000, years 3')
 			expect(result.questions).toEqual([])
-			expect(result).toMatchObject({ status: 'decided' })
+			expect(result.status).toBe('decided')
+			expect(result.recipe).toBe('loan')
+			expect(result.answers).toEqual({})
+			expect(result.message).toBe('loan: amount 50000, income 120000, years 3')
 			expect(result.decision).toBe('approved')
-			expect(result.reasons.length).toBeGreaterThan(0)
+			expect(result.reasons).toEqual(['The declared rules and authority approve this request.'])
 			expect(result.basis).toEqual(
 				expect.arrayContaining([expect.objectContaining({ name: 'years', value: 3 })]),
 			)

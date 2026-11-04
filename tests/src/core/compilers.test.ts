@@ -1,12 +1,59 @@
-import { compileModelRecipe, ModelError } from '@src/core'
-import { isRecipe } from '@orkestrel/interpret'
+import {
+	compileDecisionModelRecipe,
+	createDecisionModel,
+	isDecisionModelError,
+	DecisionModelError,
+} from '@src/core'
+import { createExtractor, isRecipe } from '@orkestrel/interpret'
+import { attempt, isError, objectShape, stringShape } from '@orkestrel/contract'
 import { describe, expect, it } from 'vitest'
-import { createLoanRecipe } from '../../setup.js'
+import { createLoanRecipe, DECISION_MODEL_INVALID_RECIPES } from '../../setup.js'
 
 describe('model recipe compiler', () => {
+	it.each(DECISION_MODEL_INVALID_RECIPES)(
+		'refuses %s at construction with the model error',
+		(_name, patch) => {
+			const recipe = { ...createLoanRecipe(), ...patch }
+			const outcome = attempt(() => createDecisionModel({ recipes: [recipe] }))
+			if (outcome.success) outcome.value.destroy()
+			expect(outcome.success).toBe(false)
+			if (outcome.success) throw new Error('The malformed recipe was accepted.')
+			expect(isDecisionModelError(outcome.error)).toBe(true)
+			expect(isError(outcome.error) && outcome.error.message).not.toMatch(
+				/Cannot read|is not a function|is not iterable/,
+			)
+		},
+	)
+	it('retains the program shape diagnostic for a RegExp pattern', () => {
+		const recipe = createLoanRecipe()
+		expect(() =>
+			createDecisionModel({
+				recipes: [
+					{
+						...recipe,
+						shape: objectShape({
+							...recipe.shape.properties,
+							code: stringShape({ pattern: /^[A-Z]+$/ }),
+						}),
+					},
+				],
+			}),
+		).toThrow('Field "code" carries a pattern, which does not survive JSON')
+	})
+	it('confirms recipe words match individual tokens', () => {
+		expect(
+			createExtractor({ actions: {}, domains: { loan: ['equipment loan'] } }).extract(
+				'equipment loan',
+			).intent,
+		).toEqual({ confidence: 0 })
+		expect(
+			createExtractor({ actions: {}, domains: { loan: ['loan'] } }).extract('equipment loan')
+				.intent,
+		).toEqual({ domain: 'loan', confidence: 0.5 })
+	})
 	it('derives anchors and the first pass without inventing domain vocabulary', () => {
 		const recipe = { ...createLoanRecipe(), aliases: { amount: ['budget'] } }
-		const compiled = compileModelRecipe(recipe)
+		const compiled = compileDecisionModelRecipe(recipe)
 		expect(isRecipe(compiled)).toBe(true)
 		expect(compiled.domain).toBe('loan')
 		expect(compiled.intents).toEqual([])
@@ -26,7 +73,10 @@ describe('model recipe compiler', () => {
 	it('refuses a recipe without a qualification pass with the package error', () => {
 		const recipe = createLoanRecipe()
 		expect(() =>
-			compileModelRecipe({ ...recipe, qualification: { ...recipe.qualification, passes: [] } }),
-		).toThrow(ModelError)
+			compileDecisionModelRecipe({
+				...recipe,
+				qualification: { ...recipe.qualification, passes: [] },
+			}),
+		).toThrow(DecisionModelError)
 	})
 })

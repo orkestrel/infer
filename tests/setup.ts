@@ -1,7 +1,7 @@
 import type { CostCase, CostPair } from '@app/core'
 import type {
-	ModelRecipe,
-	ModelResult,
+	DecisionModelRecipe,
+	DecisionModelResult,
 	Regression,
 	RegressionGradient,
 	RegressionOptions,
@@ -20,10 +20,43 @@ import {
 	createStaticFactor,
 } from '@orkestrel/reason'
 import { collect } from '@orkestrel/test'
-import { createModel, RegressionError, RegressionTrainer, Regressor } from '@src/core'
+import { createDecisionModel, RegressionError, RegressionTrainer, Regressor } from '@src/core'
+
+/** Supplies the ambiguous messages whose requested answers must close. */
+export const DECISION_MODEL_AMBIGUOUS_MESSAGES: readonly string[] = Object.freeze([
+	'loan: amount 50000, income 120000, years 3; 99',
+	'loan: amount 50000, income 120000, years 3, sorry, 4',
+	'loan: amount 50000, income 120000, years 3 or 4',
+	'loan: amount 50000, income 120000, years 3, years 1',
+	'loan: amount 50000, income 120000, years 3; 7',
+])
+
+/** Supplies malformed vocabulary and missing decision components for constructor proofs. */
+export const DECISION_MODEL_INVALID_RECIPES: ReadonlyArray<
+	readonly [string, Readonly<Record<string, unknown>>]
+> = Object.freeze([
+	['undeclared alias field', { aliases: { yeers: ['term'] } }],
+	['empty alias', { aliases: { years: [''] } }],
+	['blank alias', { aliases: { years: ['   '] } }],
+	['punctuation alias', { aliases: { years: ['--'] } }],
+	['shared alias', { aliases: { amount: ['value'], income: ['value'] } }],
+	['implicit field alias collision', { aliases: { amount: ['income'] } }],
+	['string alias list', { aliases: { years: 'term' } }],
+	['multi-word recipe word', { words: ['equipment loan'] }],
+	['empty recipe word', { words: [''] }],
+	['blank recipe word', { words: ['  '] }],
+	['punctuation recipe word', { words: ['!!!'] }],
+	['empty recipe words', { words: [] }],
+	['string recipe words', { words: 'loan' }],
+	['absent recipe words', { words: undefined }],
+	['numeric recipe word', { words: [5] }],
+	['absent rating', { rating: undefined }],
+	['empty rating', { rating: { id: 'rating', name: 'Rating', lines: [] } }],
+	['absent authority', { authority: undefined }],
+])
 
 /** Creates an equipment loan with declared eligibility rules and an authority limit. */
-export function createLoanRecipe(): ModelRecipe {
+export function createLoanRecipe(): DecisionModelRecipe {
 	const shape = objectShape({
 		amount: numberShape({ min: 1 }),
 		income: numberShape({ min: 0 }),
@@ -87,8 +120,8 @@ export function createLoanRecipe(): ModelRecipe {
 }
 
 /** Runs approval, a question, a validated answer, and a refusal without a reader. */
-export async function executeLoanExample(): Promise<readonly ModelResult[]> {
-	const model = createModel({ recipes: [createLoanRecipe()] })
+export async function executeLoanExample(): Promise<readonly DecisionModelResult[]> {
+	const model = createDecisionModel({ recipes: [createLoanRecipe()] })
 	try {
 		const decided = await model.decide('loan: amount 50000, income 120000, years 3')
 		const asked = await model.decide('loan: amount 50000, income 120000')
@@ -101,7 +134,7 @@ export async function executeLoanExample(): Promise<readonly ModelResult[]> {
 }
 
 /** Creates a valid recipe whose rated arithmetic overflows at execution. */
-export function createFailedLoanRecipe(): ModelRecipe {
+export function createFailedLoanRecipe(): DecisionModelRecipe {
 	return {
 		...createLoanRecipe(),
 		rating: buildRatingDefinition('overflow', 'Overflow', [

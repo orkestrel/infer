@@ -10,8 +10,8 @@ const required = createRequire(import.meta.url)('@orkestrel/learn')
 cpSync(new URL('.', import.meta.resolve('@orkestrel/learn/package.json')), new URL('./model-copy/', import.meta.url), { recursive: true })
 const copied = await import('./model-copy/dist/src/core/index.js')
 const copies = [imported, required, copied]
-const errors = copies.map((copy) => new copy.ModelError('Invalid recipe.'))
-class DerivedError extends imported.ModelError {
+const errors = copies.map((copy) => new copy.DecisionModelError('Invalid recipe.'))
+class DerivedError extends imported.DecisionModelError {
 	constructor() {
 		super('Subclass recipe.')
 		this.name = 'DerivedError'
@@ -20,14 +20,14 @@ class DerivedError extends imported.ModelError {
 const derived = new DerivedError()
 const lookalike = Object.assign(new Error('Lookalike'), { code: 'DEFINITION' })
 const plain = { code: 'DEFINITION', message: 'Branded object' }
-Object.defineProperty(plain, imported.MODEL_ERROR_BRAND, { value: plain })
+Object.defineProperty(plain, imported.DECISION_MODEL_ERROR_BRAND, { value: plain })
 process.stdout.write(JSON.stringify({
-	distinct: copies.every((left, index) => copies.every((right, other) => index === other || left.ModelError !== right.ModelError)),
-	cross: copies.map((copy) => errors.map((error) => copy.isModelError(error))),
-	subclass: copies.map((copy) => copy.isModelError(derived)),
-	lookalike: copies.map((copy) => copy.isModelError(lookalike)),
-	proxy: copies.map((copy) => copy.isModelError(new Proxy(errors[0], {}))),
-	plain: copies.map((copy) => copy.isModelError(plain)),
+	distinct: copies.every((left, index) => copies.every((right, other) => index === other || left.DecisionModelError !== right.DecisionModelError)),
+	cross: copies.map((copy) => errors.map((error) => copy.isDecisionModelError(error))),
+	subclass: copies.map((copy) => copy.isDecisionModelError(derived)),
+	lookalike: copies.map((copy) => copy.isDecisionModelError(lookalike)),
+	proxy: copies.map((copy) => copy.isDecisionModelError(new Proxy(errors[0], {}))),
+	plain: copies.map((copy) => copy.isDecisionModelError(plain)),
 }))
 `
 
