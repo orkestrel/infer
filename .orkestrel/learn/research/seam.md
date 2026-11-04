@@ -102,6 +102,24 @@ These two cells are conditional, not rates, because every message in them is the
 
 The rule keeps no last number: it asks on corrections, and it leaks only where a correction carries no change word it knows. It reads no whole case right in c3, because another field also asks.
 
+## T0: what the asks are, and how far aliases reach
+
+Read 2026-11-03 on c1 with the frozen rule, unedited: aliases reach it as data through its recipes argument, and the rest is post-processing of its output. `research/seam/t0.mjs` holds it, and with `leftover` blocking it reproduces R2's c1 table exactly. Language-model writers only, two vendors, real traffic unread by the user's choice. A case with nothing dropped is one where asking is never the right answer.
+
+| c1, nothing dropped, 97 per writer, `leftover` advisory | Grok: right, blocking, advisory, silent | Haiku |
+| --- | --- | --- |
+| Floor, entity names only | 8, 64, 6, 19 | 5, 72, 1, 19 |
+| Authored aliases | 21, 53, 8, 15 | 27, 50, 4, 16 |
+| Oracle, the corpus's own words, top 8 a field | 85, 11, 1, 0 | 69, 22, 3, 3 |
+| Oracle, uncapped | 82, 14, 1, 0 | 65, 27, 2, 3 |
+| Oracle from the other writer only, top 8 | 84, 11, 1, 1 | 51, 39, 5, 2 |
+
+- The oracle clears a 35 percent bar on its own words, at 11.3 and 22.7 percent blocking, and with `leftover` still blocking at 12.4 and 25.8. From the other writer's words one voice reads 40.2 percent, so a good list from one engine can still miss another.
+- Silent falls with coverage: 37 silent rows on one field in c1 go to 0 with the oracle, because a number bound to an unaliased unit is not a candidate to fill anything. So on c1 the believed-default mechanism is mostly an alias gap. This is an upper bound and says nothing about aliases written without seeing the text.
+- Uncapped reads worse than a cap of 8, because more aliases add conflicts.
+- No false fire with all 9 recipes held: no c1 message takes a wrong recipe and no R1 message is taken by a c1 recipe, on any list.
+- Making `leftover` advisory moves little on c1, 62.9 to 54.6 and 55.7 to 51.5 percent, and much on R1, 20.8 to 6.6 and 21.3 to 2.0 percent, where aliases already fit. When a `leftover` doubt fires, the default it doubts is really wrong 46 of 66 times on R1 and 7 of 12 on c1.
+
 ## Whether a head compiles to a `QuantitativeDefinition`
 
 Hand-set weights from exact integer arithmetic, not a fit. Same 4000 subjects on Node 26 and Chromium 156. Firefox and WebKit are unread.
