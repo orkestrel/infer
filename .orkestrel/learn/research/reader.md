@@ -1,6 +1,6 @@
 # A language-model reader beside `interpret`
 
-The design session's readings of 2026-11-04, the evidence under `designs/route.md`. Each ran on `qwen3.5:2b`, the one reader model tag read, at temperature 0 and seed 0. The population is the 1,200 messages of r1, c1, c2, and c3 across two writers, unless a section says otherwise. Right, asked, and silent are percent per message. The design session holds the raw rows, and the corpus stays out of this repository under `plan.md` D16.
+The design session's readings of 2026-11-04, the evidence under `designs/route.md`. Each ran on `qwen3.5:2b` at temperature 0 and seed 0, unless a section says otherwise. The population is the 1,200 messages of r1, c1, c2, and c3 across two writers, unless a section says otherwise. Right, asked, and silent are percent per message. The design session holds the raw rows, and the corpus stays out of this repository under `plan.md` D16.
 
 ## With the true recipe given
 
@@ -86,6 +86,25 @@ The accepted-wrong rate held, at 0.8 percent against 0.9 on the tuned corpora. R
 
 An earlier read of 240 of its messages, c1 and c3, had `typed` at 47.9, 50.4, and 1.7 with 2 accepted, the value checks at 55.4, 37.1, and 7.5 with 16 accepted, and recipe choice at 220 right, 20 wrong, and 0 `none`.
 
+## The larger reader
+
+`qwen3.5:4b` read the same 600 messages with the same prompts, at one seed, once. The reader is the host's choice, so this is what a host buys with the larger model at 2.6 times the wait. Bar 2 stays judged on `qwen3.5:2b`, and M3 reads both, because it is the same reader function.
+
+| Whole route, unseen writer | Right | Asked | Silent | Accepted wrong | Latent | Median |
+| --- | --- | --- | --- | --- | --- | --- |
+| `2b`, plus `typed` | 41.0 | 57.2 | 1.8 | 5 | 6 | about 1.3 s |
+| `4b`, plus `typed` | 56.5 | 42.0 | 1.5 | 1 | 8 | 3,368 ms, with p95 at 3,621 ms |
+| `4b`, value checks | 67.3 | 27.0 | 5.7 | 4 | not read | the same |
+
+| Corpus, `4b` with `typed` | Right | Asked | Silent |
+| --- | --- | --- | --- |
+| c1 | 68.3 | 31.7 | 0.0 |
+| c2 | 55.8 | 37.5 | 6.7, all latent |
+| c3 | 80.8 | 19.2 | 0.0 |
+| r1 | 38.8 | 60.8 | 0.4 |
+
+Recipe choice reads 600 of 600. This is the last reader experiment before M3, by the design session's stop on tuning the reader.
+
 ## The recipe rule
 
 `designs/route.md` § Build item 1 states the rule. Scored on the same saved rows, it makes 792 right choices, 408 questions, and 0 wrong, against 178 wrong when the reader fills `interpret`'s no-matches. Joined with `typed` fills, it reads 378 right subjects, 815 questions, and 7 wrong accepted. Refusing an unsupported request is unmeasured.
@@ -108,5 +127,5 @@ Quote these with every figure here:
 
 - Language-model writers only, and real traffic is unread by the owner's choice.
 - Truth measures agreement with the program, and both corpus recipes only sum their fields, so these figures measure extraction, not decisions.
-- One small reader at one seed. The larger reader tag is unread, because GPU work was held for the writers.
+- Each reader at one seed, and the larger one read once, on one vendor's 600 messages.
 - `typed` here uses the rule's `assign` for its leftovers, and the bounds came from the rule's authored bounds, which `designs/route.md` § Open carries as two checks owed.
