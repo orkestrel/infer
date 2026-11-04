@@ -43,11 +43,11 @@ Build a lightweight decision model similar to Jev: typed state and a closed cand
 | Fail-open audit of the family | done 2026-11-03: read-only across six packages, each row marked and nothing ruled | `research/failopen.md`; F25 |
 | Semantic ruling and the skeleton's route | ruled by the design session, the ruling on 2026-11-03 and the route on 2026-11-04 | `designs/settled.md`; `designs/route.md` |
 | `reason`, `qualifier`, `rater`, and `interpret` built to the ruling | committed 2026-11-04. Their gate figures are the writer's own and were read through filters, so they stand as self-reports until § Sequence chunk 2 closes (O25). An independent read found `interpret` silently wrong on inputs its corpus never exercised, so `research/refusal.md`'s silent 0 bounds the corpus and not the code, and `family-audit-verdict.md` holds the rows. | `reason` `3b2366d`; `qualifier` `32da0ee`; `rater` `fb78d84`; `interpret` `5104318`; `research/refusal.md` |
-| `program` built to the ruling | written, uncommitted, on `2a6f3f9`; the last complete test run read 325 total and 7 failed, all 7 patched after it and unread | § Sequence chunk 1 |
+| `program` built to the ruling, with `reason`'s settle-loop repair, `qualifier`, and `rater` | committed 2026-11-04 after 20 gates read bare by a `verifier`, all exit 0. `program`'s review and `reason`'s re-audit are running. | `reason` `64289bf`; `qualifier` `a2fc74e`; `rater` `ec9e642`; `program` `1c744e8` |
 | Study visit, owed by O23 | done by the design session, packed, with its independent read closed | `study` `957b58d` |
 | `contract`'s nested `shape` gap | reopened by O26, ruled on 2026-11-04, and its writer is building, in parallel with the catch-up | `designs/shapeshape.md`; § Sequence |
 | `brief`, the skeleton, and the re-pin of this package | not started | § Sequence |
-| Next action | read `program`'s gates bare through a `verifier`, commit it by explicit paths, then run its one `reviewer` round on numbered claims. Keep each dependent on local builds under O24, with no bump, push, or publish. | O24; O25 |
+| Next action | read `program`'s `reviewer` verdict and `reason`'s re-audit, and fix what they return. Start the mutation unit on the earlier repairs when a lane frees. Keep each dependent on local builds under O24, with no bump, push, or publish. | O24; O25; O26 |
 
 ## Rulings
 

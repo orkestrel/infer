@@ -58,6 +58,8 @@ One row per dispatched unit and per user ruling on routing or scope. The carrier
 | 2026-11-04 | a cold read of `reason`: an unread rule could return success, parity had two counterexamples, padded membership was wider than ruled, the door parsed before refusing. Fixed | Orchestrator; `reviewer`, Codex GPT-6 Astra, through the design session | `reason` `ec5add2`, `3b2366d` |
 | 2026-11-04 | the skeleton's route, at the design session's word | Orchestrator | `designs/route.md` |
 | 2026-11-04 | the user made Codex the default engine, kept Claude for where it is needed, and ordered a strict realignment with the plan and the rules | user | `plan.md` O25 |
+| 2026-11-04 | gates for `reason`, `qualifier`, `rater`, and `program`, 20 read bare, all exit 0 | `verifier`, Codex GPT-6 Luna | `reason` `64289bf`; `qualifier` `a2fc74e`; `rater` `ec9e642`; `program` `1c744e8` |
+| 2026-11-04 | `program`'s one review on numbered claims, and a re-audit of `reason`'s repaired settle-loop claims | `reviewer`, Codex GPT-6 Astra | the commits that close them |
 | 2026-11-04 | the user withdrew the deferral of `contract`'s nested `shape` gap: it lands in this wave, in parallel | user | `plan.md` O26 |
 | 2026-11-04 | independent read of `qualifier`, `rater`, and `interpret`: three High rows on `interpret`, run by the design session | `reviewer`, Codex GPT-6 Astra | `family-audit-verdict.md` |
 | 2026-11-04 | family-fix: rows 1, 2, 3, 5, and 6 of that read, on `interpret` | `astra`, Codex GPT-6 Astra | `family-audit-verdict.md` |
