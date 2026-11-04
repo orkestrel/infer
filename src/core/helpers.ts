@@ -1,3 +1,8 @@
+import type { AuditFault } from '@orkestrel/contract'
+import type { Ambiguity, Recipe } from '@orkestrel/interpret'
+import { createNarrator, findFieldDescription } from '@orkestrel/interpret'
+import { formatField } from '@orkestrel/reason'
+
 import type {
 	Regression,
 	RegressionEvaluation,
@@ -323,4 +328,27 @@ export function computeRegressionGradient(
 			bias: evaluations.reduce((sum, result) => sum + result.error / samples.length, 0),
 		},
 	}
+}
+
+/**
+ * Converts reached subject faults into questions using the recipe's field descriptions.
+ * @example
+ * buildModelQuestions(recipe, []).length // 0
+ */
+export function buildModelQuestions(
+	recipe: Recipe,
+	faults: readonly AuditFault[],
+): readonly Ambiguity[] {
+	const narrator = createNarrator()
+	return faults.map((fault) => ({
+		field:
+			recipe.mappings.find((mapping) => formatField(mapping.field) === formatField(fault.path))
+				?.field ?? fault.path,
+		question:
+			findFieldDescription(recipe.shape, fault.path) ??
+			narrator.line('ambiguity.entity', { entity: formatField(fault.path) }),
+		candidates: [],
+		required: true,
+		fault,
+	}))
 }

@@ -1,3 +1,11 @@
+import type { JSONRecord, JSONValue, ObjectShape } from '@orkestrel/contract'
+import type { EmitterErrorHandler, EmitterHooks, EmitterInterface } from '@orkestrel/emitter'
+import type { Ambiguity, Entity } from '@orkestrel/interpret'
+import type { Decision } from '@orkestrel/program'
+import type { QualificationDefinition } from '@orkestrel/qualifier'
+import type { RatingDefinition } from '@orkestrel/rater'
+import type { LogicalDefinition } from '@orkestrel/reason'
+
 import type { REGRESSION_ERROR_CODES } from './constants.js'
 
 /**
@@ -156,3 +164,84 @@ export interface RegressionGradient {
  * const code: RegressionErrorCode = 'INPUT'
  */
 export type RegressionErrorCode = (typeof REGRESSION_ERROR_CODES)[number]
+
+/**
+ * Declares a decision's vocabulary, subject, rules, rating, and authority.
+ * @example
+ * const recipe: ModelRecipe = { id: 'loan', name: 'Equipment loan', words: ['loan'], shape, qualification, rating, authority }
+ */
+export interface ModelRecipe {
+	readonly id: string
+	readonly name: string
+	readonly words: readonly string[]
+	readonly aliases?: Readonly<Record<string, readonly string[]>>
+	readonly shape: ObjectShape
+	readonly qualification: QualificationDefinition
+	readonly rating: RatingDefinition
+	readonly authority: LogicalDefinition
+}
+
+/**
+ * Configures the decisions available to one model.
+ * @example
+ * const options: ModelOptions = { recipes: [recipe] }
+ */
+export interface ModelOptions {
+	readonly recipes: readonly ModelRecipe[]
+	readonly on?: EmitterHooks<DecisionModelEventMap>
+	readonly error?: EmitterErrorHandler
+}
+
+/**
+ * Names the completed model operations observers can receive.
+ * @example
+ * const event: keyof DecisionModelEventMap = 'decide'
+ */
+export type DecisionModelEventMap = {
+	readonly decide: readonly [result: ModelResult]
+	readonly answer: readonly [result: ModelResult]
+}
+
+/**
+ * Selects a recipe explicitly, with `none` declining every recipe.
+ * @example
+ * const selection: ModelSelection = { recipe: 'none' }
+ */
+export interface ModelSelection {
+	readonly recipe: string
+}
+
+/**
+ * Carries a decision, questions, or reasons no decision could be made.
+ * @example
+ * const result: ModelResult = await model.decide('loan: amount 50000, income 120000')
+ * result.status // 'asked'
+ */
+export interface ModelResult {
+	readonly status: 'decided' | 'asked' | 'undecided'
+	readonly message: string
+	readonly recipe?: string
+	readonly answers: JSONRecord
+	readonly basis: readonly Entity[]
+	readonly questions: readonly Ambiguity[]
+	readonly reasons: readonly string[]
+	readonly decision?: Decision
+	readonly result?: JSONValue
+}
+
+/**
+ * Defines message decisions and validated continuations without a reader.
+ * @example
+ * const model: DecisionModelInterface = createModel({ recipes: [recipe] })
+ * await model.decide('loan: amount 50000, income 120000, years 3')
+ * model.destroy()
+ */
+export interface DecisionModelInterface {
+	readonly emitter: EmitterInterface<DecisionModelEventMap>
+	/** Resolves a message to a decision, questions, or refusal reasons. */
+	decide(message: unknown, selection?: ModelSelection): Promise<ModelResult>
+	/** Rebuilds an asked result using validated answers and the original message. */
+	answer(held: unknown, answers: unknown): Promise<ModelResult>
+	/** Releases interpretation, program, and observer resources. */
+	destroy(): void
+}

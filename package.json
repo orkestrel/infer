@@ -1,7 +1,7 @@
 {
 	"name": "@orkestrel/learn",
 	"version": "0.0.1",
-	"description": "Portable TypeScript regression with a measured execution-cost study.",
+	"description": "Environment-agnostic TypeScript decisions from declared shapes and rules.",
 	"keywords": [],
 	"license": "MIT",
 	"files": [
@@ -65,16 +65,19 @@
 		"prepublishOnly": "npm run format:check && npm run lint:check && npm run check && npm run build && npm test && npm run test:distribution -- --mode release"
 	},
 	"dependencies": {
-		"@orkestrel/contract": "^0.0.21"
+		"@orkestrel/contract": "^0.0.21",
+		"@orkestrel/emitter": "^0.0.14",
+		"@orkestrel/interpret": "^0.0.19",
+		"@orkestrel/program": "^0.0.19",
+		"@orkestrel/qualifier": "^0.0.20",
+		"@orkestrel/rater": "^0.0.20",
+		"@orkestrel/reason": "^0.0.16"
 	},
 	"devDependencies": {
 		"@microsoft/api-extractor": "^7.60.1",
-		"@orkestrel/emitter": "^0.0.14",
 		"@orkestrel/guide": "^0.0.29",
-		"@orkestrel/interpret": "^0.0.19",
 		"@orkestrel/middleware": "^0.0.27",
 		"@orkestrel/probe": "^0.0.28",
-		"@orkestrel/reason": "^0.0.16",
 		"@orkestrel/router": "^0.0.19",
 		"@orkestrel/scaffold": "^0.0.122",
 		"@orkestrel/server": "^0.0.25",

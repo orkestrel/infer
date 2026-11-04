@@ -1,4 +1,6 @@
 import {
+	buildModelQuestions,
+	compileModelRecipe,
 	computeRegressionAffine,
 	computeRegressionGradient,
 	computeRegressionLoss,
@@ -14,10 +16,38 @@ import {
 	REGRESSION_GRADIENT_ARTIFACT,
 	REGRESSION_GRADIENT_SAMPLES,
 	createRegressionOptions,
+	createLoanRecipe,
 	flattenRegressionParameters,
 	shiftRegressionParameter,
 	yieldAtOnce,
 } from '../../setup.js'
+
+describe('model questions', () => {
+	it('uses a field description and retains the reached fault', () => {
+		const recipe = compileModelRecipe(createLoanRecipe())
+		expect(
+			buildModelQuestions(recipe, [{ reason: 'missing', path: ['years'], expected: 'number' }]),
+		).toEqual([
+			{
+				field: 'years',
+				question: 'How many years has the business operated?',
+				candidates: [],
+				required: true,
+				fault: { reason: 'missing', path: ['years'], expected: 'number' },
+			},
+		])
+	})
+
+	it('uses the narrator when no description exists and preserves an empty fault list', () => {
+		const recipe = compileModelRecipe(createLoanRecipe())
+		expect(
+			buildModelQuestions(recipe, [
+				{ reason: 'missing', path: ['collateral'], expected: 'number' },
+			])[0]?.question,
+		).toBe('What is your collateral?')
+		expect(buildModelQuestions(recipe, [])).toEqual([])
+	})
+})
 
 describe('regression arithmetic', () => {
 	it('computes an independently specified affine result', () => {

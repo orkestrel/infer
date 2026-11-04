@@ -1,7 +1,123 @@
 import type { CostCase, CostPair } from '@app/core'
-import type { Regression, RegressionGradient, RegressionOptions, RegressionSample } from '@src/core'
+import type {
+	ModelRecipe,
+	ModelResult,
+	Regression,
+	RegressionGradient,
+	RegressionOptions,
+	RegressionSample,
+} from '@src/core'
+import { numberShape, objectShape, optionalShape } from '@orkestrel/contract'
+import { createQualificationDefinition, createRuling } from '@orkestrel/qualifier'
+import { buildLineDefinition, buildRatingDefinition } from '@orkestrel/rater'
+import {
+	createAtom,
+	createFactorGroup,
+	createFieldFactor,
+	createLogicalDefinition,
+	createQuantitativeDefinition,
+	createRule,
+	createStaticFactor,
+} from '@orkestrel/reason'
 import { collect } from '@orkestrel/test'
-import { RegressionError, RegressionTrainer, Regressor } from '@src/core'
+import { createModel, RegressionError, RegressionTrainer, Regressor } from '@src/core'
+
+/** Creates an equipment loan with declared eligibility rules and an authority limit. */
+export function createLoanRecipe(): ModelRecipe {
+	const shape = objectShape({
+		amount: numberShape({ min: 1 }),
+		income: numberShape({ min: 0 }),
+		years: numberShape({ min: 0, description: 'How many years has the business operated?' }),
+		collateral: optionalShape(numberShape({ min: 0 })),
+	})
+	const gates = createLogicalDefinition('gates', 'Eligibility', [
+		createRule('young', [createAtom('years', 'below', 2)], createAtom('blocked', 'equals', true)),
+		createRule(
+			'review',
+			[createAtom('income', 'below', 10000)],
+			createAtom('reviewed', 'equals', true),
+		),
+		createRule(
+			'thin',
+			[createAtom('amount', 'above', 100000), createAtom('collateral', 'below', 10000)],
+			createAtom('unsecured', 'equals', true),
+		),
+	])
+	const qualification = createQualificationDefinition('eligibility', 'Loan eligibility', [gates], {
+		rulings: [
+			createRuling('history', 'gates', 'young', 'restriction', {
+				message: 'Two years in business are required.',
+			}),
+			createRuling('review', 'gates', 'review', 'referral', {
+				message: 'Low income needs review.',
+			}),
+			createRuling('security', 'gates', 'thin', 'restriction', {
+				message: 'A large loan needs collateral.',
+			}),
+		],
+	})
+	const rating = buildRatingDefinition('rating', 'Loan amount', [
+		buildLineDefinition(
+			'amount',
+			'Amount',
+			createQuantitativeDefinition('amount', 'Amount', [
+				createFactorGroup('amount', 'sum', [createFieldFactor('amount', 'amount')]),
+			]),
+		),
+	])
+	const authority = createLogicalDefinition('authority', 'Loan authority', [
+		createRule(
+			'cap',
+			[
+				createAtom(['outcome', 'rated'], 'equals', true),
+				createAtom(['outcome', 'total'], 'above', 2000000),
+			],
+			createAtom('capped', 'equals', true),
+		),
+	])
+	return {
+		id: 'loan',
+		name: 'Equipment loan',
+		words: ['loan'],
+		shape,
+		qualification,
+		rating,
+		authority,
+	}
+}
+
+/** Runs approval, a question, a validated answer, and a refusal without a reader. */
+export async function executeLoanExample(): Promise<readonly ModelResult[]> {
+	const model = createModel({ recipes: [createLoanRecipe()] })
+	try {
+		const decided = await model.decide('loan: amount 50000, income 120000, years 3')
+		const asked = await model.decide('loan: amount 50000, income 120000')
+		const answered = await model.answer(asked, { years: 3 })
+		const undecided = await model.decide('a different request', { recipe: 'none' })
+		return [decided, asked, answered, undecided]
+	} finally {
+		model.destroy()
+	}
+}
+
+/** Creates a valid recipe whose rated arithmetic overflows at execution. */
+export function createFailedLoanRecipe(): ModelRecipe {
+	return {
+		...createLoanRecipe(),
+		rating: buildRatingDefinition('overflow', 'Overflow', [
+			buildLineDefinition(
+				'overflow',
+				'Overflow',
+				createQuantitativeDefinition('overflow', 'Overflow', [
+					createFactorGroup('product', 'product', [
+						createFieldFactor('amount', 'amount'),
+						createStaticFactor('scale', 1e308),
+					]),
+				]),
+			),
+		]),
+	}
+}
 
 /** Carries a declared workload and its paired costs before they become a row. */
 export interface CostDecisionCase {

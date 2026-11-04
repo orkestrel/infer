@@ -1,10 +1,121 @@
 # Learner
 
-> Portable TypeScript regression with a measured execution-cost study.
+> Environment-agnostic TypeScript decisions from declared shapes and rules.
 
-The reusable core fits a scalar number from a fixed-length feature vector. Setting `RegressionOptions.hidden` to zero selects linear regression; a positive width selects one tanh hidden layer and a linear output. The core uses JavaScript arithmetic, with no Python, model download, tensor engine, or host import.
+A decision model reads a message against an explicitly authored recipe. It returns a decision and its basis, questions about missing or invalid inputs, or reasons it could not decide. The public import is `@orkestrel/learn`. The package remains unpublished.
 
-The public import is `@orkestrel/learn`. This workspace is an unpublished working package; use the source alias inside the application or the built package in a local consumer. See the [guide index](README.md) for the Node application.
+The recipe declares its vocabulary, input shape, eligibility rules, rulings, rating, and authority. The model derives field anchors and the family's execution definitions; it supplies no domain rules. It runs without a language-model reader and makes no claim of training or calibrated probabilities.
+
+The retained regression API and cost experiment are documented below. They do not train the decision model.
+
+## Decide an equipment loan
+
+This example requires two years in business, refers low income for review, and requires collateral when a large loan reaches the security rule. The rating records the requested amount. The authority may approve, deny, or submit it; an amount above its limit yields no decision.
+
+```ts
+import type { ModelRecipe } from '@orkestrel/learn'
+import { createModel } from '@orkestrel/learn'
+import { numberShape, objectShape, optionalShape } from '@orkestrel/contract'
+import { createQualificationDefinition, createRuling } from '@orkestrel/qualifier'
+import { buildLineDefinition, buildRatingDefinition } from '@orkestrel/rater'
+import {
+	createAtom,
+	createFactorGroup,
+	createFieldFactor,
+	createLogicalDefinition,
+	createQuantitativeDefinition,
+	createRule,
+} from '@orkestrel/reason'
+
+export function createLoanRecipe(): ModelRecipe {
+	const shape = objectShape({
+		amount: numberShape({ min: 1 }),
+		income: numberShape({ min: 0 }),
+		years: numberShape({ min: 0, description: 'How many years has the business operated?' }),
+		collateral: optionalShape(numberShape({ min: 0 })),
+	})
+	const gates = createLogicalDefinition('gates', 'Eligibility', [
+		createRule('young', [createAtom('years', 'below', 2)], createAtom('blocked', 'equals', true)),
+		createRule(
+			'review',
+			[createAtom('income', 'below', 10000)],
+			createAtom('reviewed', 'equals', true),
+		),
+		createRule(
+			'thin',
+			[createAtom('amount', 'above', 100000), createAtom('collateral', 'below', 10000)],
+			createAtom('unsecured', 'equals', true),
+		),
+	])
+	const qualification = createQualificationDefinition('eligibility', 'Loan eligibility', [gates], {
+		rulings: [
+			createRuling('history', 'gates', 'young', 'restriction', {
+				message: 'Two years in business are required.',
+			}),
+			createRuling('review', 'gates', 'review', 'referral', {
+				message: 'Low income needs review.',
+			}),
+			createRuling('security', 'gates', 'thin', 'restriction', {
+				message: 'A large loan needs collateral.',
+			}),
+		],
+	})
+	const rating = buildRatingDefinition('rating', 'Loan amount', [
+		buildLineDefinition(
+			'amount',
+			'Amount',
+			createQuantitativeDefinition('amount', 'Amount', [
+				createFactorGroup('amount', 'sum', [createFieldFactor('amount', 'amount')]),
+			]),
+		),
+	])
+	const authority = createLogicalDefinition('authority', 'Loan authority', [
+		createRule(
+			'cap',
+			[
+				createAtom(['outcome', 'rated'], 'equals', true),
+				createAtom(['outcome', 'total'], 'above', 2000000),
+			],
+			createAtom('capped', 'equals', true),
+		),
+	])
+	return {
+		id: 'loan',
+		name: 'Equipment loan',
+		words: ['loan'],
+		shape,
+		qualification,
+		rating,
+		authority,
+	}
+}
+
+const model = createModel({ recipes: [createLoanRecipe()] })
+try {
+	const decided = await model.decide('loan: amount 50000, income 120000, years 3')
+	const asked = await model.decide('loan: amount 50000, income 120000')
+	const answered = await model.answer(asked, { years: 3 })
+	const undecided = await model.decide('a different request', { recipe: 'none' })
+	console.log(decided.status, decided.decision) // decided approved
+	console.log(asked.status, asked.questions[0]?.field) // asked years
+	console.log(answered.status, answered.decision) // decided approved
+	console.log(undecided.status) // undecided
+} finally {
+	model.destroy()
+}
+```
+
+## Results and answers
+
+`status` is `decided`, `asked`, or `undecided`. A decided result carries `decision`, `reasons`, and `basis`; the decision is approved, denied, or submitted. An asked result also carries the values and provenance read so far in `basis`, so a host can show them beside its questions. An undecided result supplies reasons instead of a decision. These states are outcomes, not confidence scores.
+
+An asked result survives JSON transport through `modelResultContract`. Pass it to `answer` with a record of field values. Earlier answers persist; an answer to any declared field also acts as a correction. Values that fail the shape produce another question. An undeclared field produces an explicit refusal. Editing the held result's basis or adding a subject does not change the next read: the model rebuilds from the message, recipe, and answers.
+
+When no recipe matches, the model asks which recipe applies, including each id and name plus `none`. Call `decide(message, { recipe: id })` to select one, or select `none` to decline. Unknown ids ask again; `none` is reserved and cannot name a recipe. Separate messages do not carry values into each other.
+
+The model asks for an optional field only when a reached program rule reports that it needs it. A field description supplies the question text where declared. The family narrator supplies the fallback. An authority limit or a non-input execution failure returns undecided with reasons.
+
+Both operations return promises, including without a reader. Unreadable message, selection, held-result, or answer data resolves to refusal reasons. Invalid recipes throw `ModelError` at construction. Observe completed operations through `emitter` or the `on` creation hooks; call `destroy` when finished.
 
 ## Surface
 
@@ -49,6 +160,24 @@ The following table is checked against the core declarations and their doc block
 | `resolveRegressionOptions`   | function  | `(options?: RegressionOptions) => RegressionSettings`                                | Resolves and validates fitting controls without retaining the options record.        |
 | `yieldRegressionTurn`        | function  | `() => Promise<void>`                                                                | Yields one event-loop turn, without the minimum delay a host timer adds.             |
 
+| Name                     | Kind      | Signature                                                                                               | Summary                                                                               |
+| ------------------------ | --------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `DecisionModel`          | class     | `new (options: ModelOptions) => DecisionModelInterface`                                                 | Composes message interpretation and decision rules without a language model.          |
+| `DecisionModelEventMap`  | type      | `{ readonly decide: readonly [result: ModelResult]; readonly answer: readonly [result: ModelResult]; }` | Names the completed model operations observers can receive.                           |
+| `DecisionModelInterface` | interface | `{ emitter, decide(), answer(), destroy() }`                                                            | Defines message decisions and validated continuations without a reader.               |
+| `MODEL_ERROR_BRAND`      | const     | `unique symbol`                                                                                         | Identifies model errors across installed copies and module formats.                   |
+| `ModelError`             | class     | `new (message: string) => ModelError`                                                                   | Reports an invalid decision recipe before a model accepts messages.                   |
+| `ModelOptions`           | interface | `{ recipes, on?, error? }`                                                                              | Configures the decisions available to one model.                                      |
+| `ModelRecipe`            | interface | `{ id, name, words, aliases?, shape, qualification, rating, authority }`                                | Declares a decision's vocabulary, subject, rules, rating, and authority.              |
+| `ModelResult`            | interface | `{ status, message, recipe?, answers, basis, questions, reasons, decision?, result? }`                  | Carries a decision, questions, or reasons no decision could be made.                  |
+| `ModelSelection`         | interface | `{ recipe }`                                                                                            | Selects a recipe explicitly, with `none` declining every recipe.                      |
+| `buildModelQuestions`    | function  | `(recipe: Recipe, faults: readonly AuditFault[]) => readonly Ambiguity[]`                               | Converts reached subject faults into questions using the recipe's field descriptions. |
+| `compileModelRecipe`     | function  | `(recipe: ModelRecipe) => Recipe`                                                                       | Derives interpretation fields from the decision's shape and explicit vocabulary.      |
+| `createModel`            | function  | `(options: ModelOptions) => DecisionModelInterface`                                                     | Creates a model from explicitly authored decision recipes.                            |
+| `isModelError`           | function  | `(value: unknown) => value is ModelError`                                                               | Checks whether an error carries the model definition error contract across copies.    |
+| `modelResultContract`    | const     | `ContractInterface<unknown>`                                                                            | Validates a model result after JSON transport without trusting its evidence as input. |
+| `modelResultShape`       | const     | `ContractShape`                                                                                         | Describes the JSON decision result, including its replay inputs and evidence.         |
+
 ## Methods
 
 The classes implement these interfaces. Readonly data properties, including the predictor's owned artifact, appear in the surface table.
@@ -65,6 +194,14 @@ The classes implement these interfaces. Readonly data properties, including the 
 | ----- | -------------------------------------------------------------------------------- |
 | `fit` | Fits isolated parameters and yields initialization followed by completed epochs. |
 
+#### `DecisionModelInterface`
+
+| Name      | Summary                                                                    |
+| --------- | -------------------------------------------------------------------------- |
+| `decide`  | Resolves a message to a decision, questions, or refusal reasons.           |
+| `answer`  | Rebuilds an asked result using validated answers and the original message. |
+| `destroy` | Releases interpretation, program, and observer resources.                  |
+
 ## Fitting and prediction
 
 Training standardizes each feature and the scalar target using the training rows. A constant column uses deviation one. Each epoch applies a full-batch gradient step; the reported loss is the mean half-squared error in standardized target units. The decay option adds weight decay to the update. It does not change the displayed data loss.
@@ -79,7 +216,7 @@ Prediction validates feature length and finite values. Importing an artifact thr
 
 Build one `Regressor` and reuse it. Importing an artifact takes far longer than a prediction: about 200 µs against about 4 µs per prediction for the default width, measured on one host.
 
-The core does not learn categorical semantics, tokenize language, discover features, or estimate uncertainty. The application owns feature meaning, target transforms, split policy, scheduling, and persistence.
+The regression API does not learn categorical semantics, tokenize language, discover features, or estimate uncertainty. The cost experiment owns feature meaning, target transforms, split policy, scheduling, and persistence.
 
 ## Fit a cost
 

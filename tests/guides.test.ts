@@ -15,7 +15,8 @@ await new GuideCommand({
 }).execute(async ({ files, report, root, rows }) => {
 	const { createGuide } = await import('@orkestrel/guide')
 	const { requireValue } = await import('@orkestrel/test')
-	const { Regressor, RegressionTrainer } = await import('@src/core')
+	const { Regressor, RegressionTrainer, modelResultContract } = await import('@src/core')
+	const { executeLoanExample } = await import('./setup.js')
 	const { describe, expect, it } = await import('vitest')
 
 	describe('guides', () => {
@@ -58,6 +59,20 @@ await new GuideCommand({
 		it('matches the README pitch to the learner tagline', () => {
 			const readme = createGuide(requireValue(files['README.md']))
 			expect(readme.tagline()).toBe(requireValue(rows[0]).guide.tagline())
+		})
+
+		it('executes the Decide an equipment loan example', async () => {
+			const results = await executeLoanExample()
+			expect(results.map((result) => result.status)).toEqual([
+				'decided',
+				'asked',
+				'decided',
+				'undecided',
+			])
+			expect(results[0]?.decision).toBe('approved')
+			expect(results[1]?.questions[0]?.field).toBe('years')
+			expect(results[2]?.decision).toBe('approved')
+			expect(results.every((result) => modelResultContract.is(result))).toBe(true)
 		})
 
 		it('executes the Fit a line example and restores its JSON artifact', async () => {

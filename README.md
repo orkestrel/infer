@@ -1,12 +1,12 @@
 # @orkestrel/learn
 
-> Portable TypeScript regression with a measured execution-cost study.
+> Environment-agnostic TypeScript decisions from declared shapes and rules.
 
-This package is a working experiment toward an environment-agnostic decision model, made and trained in TypeScript on the Orkestrel packages. The package name and the folder are provisional, and the package is unpublished.
+Define a decision with vocabulary, an input shape, eligibility rules, a rating, and an authority. Call `createModel`, then `decide` with a message. The result contains a decision and its basis, a question, or reasons no decision could be made. Pass answers or corrections to `answer` to continue.
 
-`src/core` fits a small scalar predictor with no host dependency: linear when the hidden width is zero, otherwise one `tanh` hidden layer, frozen into a versioned JSON artifact. `app/` is its first experiment: it measures the same `@orkestrel/reason` workload inline and across two Node workers, fits the predictor to those timings, and compares its route choices with fixed and fitted controls on held-out workloads.
+The model composes the Orkestrel interpretation and decision packages without a language-model reader. It makes no claim of training or calibrated probabilities. The package is unpublished. See the [learner guide](guides/learn.md) for the complete equipment-loan example and result contract.
 
-The recorded result favors always running inline: a learned policy picks the same routes and adds its own overhead. The estimates are elapsed milliseconds, not probabilities, so nothing here is a calibrated decision yet. See the [campaign record](.orkestrel/learn/README.md) for the research, the measurements, and the next step.
+The regression API and execution-cost experiment remain in this working tree. They are separate from the decision model. The [campaign record](.orkestrel/learn/README.md) holds the experiment and its measurements.
 
 ## Run the study
 

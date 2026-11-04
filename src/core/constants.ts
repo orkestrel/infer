@@ -41,3 +41,10 @@ export const REGRESSION_ERROR_CODES = Object.freeze([
 	'OPTIONS',
 	'NUMERIC',
 ] as const)
+
+/**
+ * Identifies model errors across installed copies and module formats.
+ * @example
+ * Symbol.keyFor(MODEL_ERROR_BRAND) // '@orkestrel/learn.ModelError'
+ */
+export const MODEL_ERROR_BRAND = Symbol.for('@orkestrel/learn.ModelError')
