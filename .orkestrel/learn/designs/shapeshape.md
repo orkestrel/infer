@@ -30,7 +30,7 @@ Add `shapeShape(options?)`, `ShapeShape`, and `ShapeShapeOptions`, and put `Shap
 | `parse` | The same value by identity when `is` accepts, otherwise `undefined`. It does not coerce, fill defaults, strip members, or compile. |
 | `audit`, `explain` | Empty when `is` accepts, otherwise a `type` fault at the containing field. |
 | `generate` | A fresh valid declaration. An empty closed object shape is enough. |
-| `schema` | The shallow inline form: `{ type: 'object', description, properties: { category: { enum: [...] } }, required: ['category'] }`, with the object open. |
+| `schema` | The shallow inline form: `{ type: 'object', description, properties: { category: { enum: [...] } }, required: ['category'], additionalProperties: true }`. It states `additionalProperties`, because the strict `schemaToShape` door closes an object that does not state it, and would then refuse a legal shape. |
 
 Validation and compilation stay apart: `validateShape` accepts an optional whose default its inner shape refuses, compilation refuses it, and `is` follows `validateShape`. A legal `RegExp` shape passes `is`, and `scanShape` in `reason` still refuses it at authoring, because a pattern does not survive JSON.
 
