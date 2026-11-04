@@ -46,7 +46,7 @@ Each reproduces with `assignEntities` at the default similarity, and `research/s
 
 ## Limits
 
-- Both writers are language models, and they write digits. Neither produced `50k`. Grok wrote no number words, and Haiku 15 messages holding one. People are unread.
+- There is no human voice, by the user's word (O18). Both writers are language models, and they write digits: of 803 facts per writer, Grok wrote all 803 as digits, Haiku 801 as digits and 2 as the word `once`, and neither used shorthand. Number words and shorthand are therefore unmeasured here.
 - The author of these recipes has read `interpret`'s code. Half the cases hold an incidental number and 18 percent drop a required field, by the generator's choice, which is why the cleanest subset is reported beside the total.
 - All six recipes share one action, which raises the wrong-recipe count against a host whose recipes differ by action.
 - Two voices are too few for a worst-voice claim. Whether the writers kept to reading only their brief is their report and not a check.

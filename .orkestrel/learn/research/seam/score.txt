@@ -1,5 +1,5 @@
 
-=== grok: 240 of 240 cases written
+=== interpret on grok: 240 of 240 cases written
 all                             240 | right   39  16.3% | asked   72  30.0% | silent  129  53.8%
 silent, one-sided 95% lower bound: 48.24%
 recipe loan                      40 | right   11  27.5% | asked   14  35.0% | silent   15  37.5%
@@ -13,6 +13,7 @@ incidental 1                     87 | right    5   5.7% | asked   17  19.5% | si
 incidental 2                     31 | right    0   0.0% | asked   13  41.9% | silent   18  58.1%
 required dropped                 43 | right    0   0.0% | asked   17  39.5% | silent   26  60.5%
 nothing dropped                 197 | right   39  19.8% | asked   55  27.9% | silent  103  52.3%
+clean: no incidental, no drop   102 | right   34  33.3% | asked   29  28.4% | silent   39  38.2%
 causes (a case can hold several):
     97  silent present-but-misassigned
     62  silent filled-absent-optional
@@ -23,22 +24,27 @@ causes (a case can hold several):
     15  silent present-but-left-out
      8  asked asked-dropped-required
      3  asked wrong-recipe
+facts by written form: digit 803, shorthand 0, word 0, unfound 0 of 803
+every true value a candidate    240 | right   39  16.3% | asked   72  30.0% | silent  129  53.8%
+a true value not a candidate      0 | right    0   0.0% | asked    0   0.0% | silent    0   0.0%
+holds a misread shorthand         0 | right    0   0.0% | asked    0   0.0% | silent    0   0.0%
+silent fields that took a misread number: 0
 funnel:
   action found 104, domain found 124, right domain 120
   a subject built 179, the right recipe 129
-  every true value extracted 240, number count as expected 240
-  mean words 20.5, mean interpret 0.92 ms
+  number count as expected 240
+  mean words 20.5, mean decide 1.28 ms
 silent fields by provenance:
     61  filled-absent-optional via positional
     55  present-but-misassigned via positional
     36  present-but-misassigned via keyword
     21  filled-dropped-required via positional
-    15  present-but-left-out via none
+    15  present-but-left-out via default
      6  present-but-misassigned via alias
      2  filled-dropped-required via keyword
      1  filled-absent-optional via alias
 
-=== haiku: 240 of 240 cases written
+=== interpret on haiku: 240 of 240 cases written
 all                             240 | right   52  21.7% | asked   18   7.5% | silent  170  70.8%
 silent, one-sided 95% lower bound: 65.62%
 recipe loan                      40 | right    7  17.5% | asked    0   0.0% | silent   33  82.5%
@@ -52,6 +58,7 @@ incidental 1                     87 | right    3   3.4% | asked    1   1.1% | si
 incidental 2                     31 | right    1   3.2% | asked    0   0.0% | silent   30  96.8%
 required dropped                 43 | right    0   0.0% | asked    8  18.6% | silent   35  81.4%
 nothing dropped                 197 | right   52  26.4% | asked   10   5.1% | silent  135  68.5%
+clean: no incidental, no drop   102 | right   48  47.1% | asked    9   8.8% | silent   45  44.1%
 causes (a case can hold several):
    104  silent filled-absent-optional
     79  silent present-but-misassigned
@@ -62,15 +69,20 @@ causes (a case can hold several):
      8  asked wrong-recipe
      5  asked asked-dropped-required
      5  asked no-subject
+facts by written form: digit 801, shorthand 0, word 2, unfound 0 of 803
+every true value a candidate    238 | right   52  21.8% | asked   18   7.6% | silent  168  70.6%
+a true value not a candidate      2 | right    0   0.0% | asked    0   0.0% | silent    2 100.0%
+holds a misread shorthand         0 | right    0   0.0% | asked    0   0.0% | silent    0   0.0%
+silent fields that took a misread number: 0
 funnel:
   action found 155, domain found 184, right domain 182
   a subject built 235, the right recipe 182
-  every true value extracted 238, number count as expected 237
-  mean words 23.5, mean interpret 1.13 ms
+  number count as expected 237
+  mean words 23.5, mean decide 1.47 ms
 silent fields by provenance:
    101  filled-absent-optional via positional
     35  present-but-misassigned via positional
-    29  present-but-left-out via none
+    29  present-but-left-out via default
     27  filled-dropped-required via positional
     27  present-but-misassigned via keyword
     17  present-but-misassigned via alias
