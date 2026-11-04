@@ -25,7 +25,7 @@ The design session ruled these on 2026-11-04, on what `research/skeleton.md` fou
 - **An asked result is input.** A host or browser may hold it between calls, so it is plain JSON that crosses a contract, and `answer` derives everything again from the message and the validated answers. An edited value in it cannot decide anything.
 - **An answer clears nothing it was not asked.** A latent wrong value stays visible in `basis` after answers close the question.
 - **`interpret` stops carrying by default.** `family-audit-verdict.md` row 10 holds this. The model passes `history: 0` until that build lands.
-- **The deletion.** Removing the regressor, `dense*`, and `app/` is the skeleton's last commit, on its own. The design session puts O21's condition to the user. If the user has not ruled by then, the other criteria still close.
+- **The deletion.** Removing the regressor, `dense*`, and `app/` is the skeleton's last commit, on its own, as the user approved on 2026-11-04 (`plan.md` O28).
 
 ## The reader's request
 
