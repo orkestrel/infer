@@ -74,7 +74,7 @@ The saved scorer counts a wrong unasked field as silent even when another questi
 
 ## What `interpret` owes the checks
 
-The checks need an exact number reader. On c2, shorthand and word forms, `appears` and `unshared` over the digit-only `extractNumbers` read 0.0, 93.3, and 6.7. Over the rule's reader they read 55.4, 36.7, and 7.9. On the other corpora the two read nearly equal. `readNumbers` in `interpret` `5104318` is that reader, and `research/refusal.md` § The reader records its match.
+The checks need an exact number reader. On c2, shorthand and word forms, `appears` and `unshared` over the digit-only `extractNumbers` read 0.0, 93.3, and 6.7. Over the rule's reader they read 55.4, 36.7, and 7.9. On the other corpora the two read nearly equal. `scanNumbers` in `interpret`, named `readNumbers` at `5104318`, is that reader, and `research/refusal.md` § The reader records its match.
 
 ## Limits
 

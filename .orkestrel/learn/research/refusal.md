@@ -1,6 +1,28 @@
 # What refusing by default did to `interpret`
 
-**Correction, 2026-11-04.** These figures describe the corpus, and they do not bound the code at `interpret` `5104318`. An independent read found that one required mapping answers `value 50k` with `{value:50}` and `value is not 20` with `{value:20}`, with no question asked, so `family-audit-verdict.md` rows 1 and 2 stand against "silent 0" and "72 subjects, all right". Quote neither as a claim about `interpret` until those rows close and the columns are rerun.
+**Correction, 2026-11-04.** The first readings in this file describe the corpus, and they do not bound the code. An independent read found that at `interpret` `5104318` one required mapping answered `value 50k` with `{value:50}` and `value is not 20` with `{value:20}`, with no question asked. The scorer could not see this: a case that builds no subject scores `asked` before any field is read, so a wrong value behind a question counts as asked. Silent 0 therefore never meant no wrong values. Quote silent only beside the latent count in § After the family read.
+
+## After the family read
+
+`family-audit-verdict.md` rows 1, 2, 3, 5, and 6 are in this column. Right / asked / silent are cases. Latent counts the asked cases that hold a wrong field beyond the question, which delivery would carry after the question is answered.
+
+| Corpus, writer | Right | Asked | Silent | Latent | Wrong value | Wrong recipe |
+| --- | --- | --- | --- | --- | --- | --- |
+| r1 grok | 14 | 226 | 0 | 34 | 30 | 4 |
+| r1 haiku | 14 | 226 | 0 | 17 | 16 | 1 |
+| c1 grok | 6 | 114 | 0 | 0 | 0 | 0 |
+| c1 haiku | 10 | 110 | 0 | 2 | 2 | 0 |
+| c2 grok | 4 | 116 | 0 | 1 | 1 | 0 |
+| c2 haiku | 2 | 118 | 0 | 14 | 14 | 0 |
+| c3 grok | 0 | 120 | 0 | 22 | 22 | 0 |
+| c3 haiku | 0 | 120 | 0 | 5 | 5 | 0 |
+| All 1,200 | 50 | 1,150 | 0 | 95 | 90 | 5 |
+
+Those 90 cases hold 91 wrong fields: 61 hold another field's value, 25 a superseded value, all on c3, 3 a value for a field the message did not state, and 2 a number no field holds. Three rows show the shape. "$225,000 over 25 years at 4.5% if I earn $125,000 a year" holds `term: 125000`, because `year` is an anchor and `a` is a link. "at age 6" holds `pages: 6`, through a fuzzy alias. "73 panels, sorry, 71" holds `73`. No case left a stated field out, because any unclaimed stated number already asks, so that count has not been exercised.
+
+Row 1 alone moved the total from 72 right to 80, earning 8 on c2. Row 2 moved it to 50, the trade the design session ruled, because a silent wrong answer costs more than right lost. These are development-set figures, read after rows 3, 5, and 6, on the corpora the rules were built while reading.
+
+## The first readings
 
 Readings taken 2026-11-04 against `interpret` `5104318` and its ancestors. One scorer reads every column, so each column scores the same way. The scorer and its saved rows stay out of this repository with the corpus, under `plan.md` D16.
 
@@ -23,7 +45,7 @@ Right / asked / silent, percent, and the subjects built:
 
 Across all 1,200: right 142 to 72, silent 836 to 0, wrong recipes 231 to 5.
 
-**Do not quote silent 0.0 alone.** A reader that always asks scores the same. What it means here is 72 subjects built across 1,200 messages, all 72 right, and none on c2 or c3. `interpret` alone is safe and close to useless, and the composed model has to earn right back.
+**Do not quote silent 0.0 alone.** A reader that always asks scores the same. What it means here is 72 subjects built across 1,200 messages, all 72 right, and none on c2 or c3. `interpret` alone is close to useless, and the composed model has to earn right back. It was not safe: § After the family read holds what this column could not see.
 
 ## Each step on its own
 
@@ -55,7 +77,7 @@ The ask on an unclaimed number, on the cases it alone blocked, stopped 75 that w
 
 ## The reader
 
-`readNumbers` was taken from the `read` section of the design session's plain rule, R2 in `research/seam.md`. Over the 1,200 messages, its 5,014 numbers match the original on value, every flag, and span. It adds `unreadable: 'overflow'`, and it walks a malformed text one time where the original walked it again per number word and per counted period.
+`scanNumbers`, named `readNumbers` at the time, was taken from the `read` section of the design session's plain rule, R2 in `research/seam.md`. Over the 1,200 messages, its 5,014 numbers match the original on value, every flag, and span. It adds `unreadable: 'overflow'`, and it walks a malformed text one time where the original walked it again per number word and per counted period.
 
 ## Limits
 
