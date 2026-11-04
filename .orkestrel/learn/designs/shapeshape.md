@@ -30,20 +30,20 @@ Add `shapeShape(options?)`, `ShapeShape`, and `ShapeShapeOptions`, and put `Shap
 | `parse` | The same value by identity when `is` accepts, otherwise `undefined`. It does not coerce, fill defaults, strip members, or compile. |
 | `audit`, `explain` | Empty when `is` accepts, otherwise a `type` fault at the containing field. |
 | `generate` | A fresh valid declaration. An empty closed object shape is enough. |
-| `schema` | A `$ref` to one shared recursive declaration grammar, hoisted to the emitted document's root `$defs`. |
+| `schema` | The shallow inline form: `{ type: 'object', description, properties: { category: { enum: [...] } }, required: ['category'] }`, with the object open. |
 
 Validation and compilation stay apart: `validateShape` accepts an optional whose default its inner shape refuses, compilation refuses it, and `is` follows `validateShape`. A legal `RegExp` shape passes `is`, and `scanShape` in `reason` still refuses it at authoring, because a pattern does not survive JSON.
 
 ## The schema's limit
 
-The grammar over-approximates, and the guide states so. It describes category discriminants, required child slots, recursive children, primitive field domains, and nonempty literal and variant arrays. It does not enforce coherent sibling bounds, optional and default placement, the depth and expansion limits, the embedded raw vocabulary, or a `RegExp` brand. Exact equivalence with `validateShape` is not claimed.
+The design session ruled the schema shallow on 2026-11-04. It names the discriminant and no more, its `description` says it over-approximates, and `is` decides. No tool or provider publishes a definition's `shape` schema on that date. `is` refuses `shape: 42` through `validateShape`, which closes the gap whatever the schema says. Exact equivalence with `validateShape` is not claimed, and a language model cannot author a whole nested `shape` from this schema, so no TSDoc or guide may imply it can.
 
-Emitting `$ref` carries three behaviours, each pinned by a test: `rawShape` refuses a schema holding `$ref` or `$defs`, the strict `schemaToShape` door refuses it, and the lenient door widens it. No tool or provider publishes a definition's `shape` schema on 2026-11-04, and provider acceptance of the recursive grammar is unread. The schema step is the writer's last on this row, so it stays separable.
+If a consumer needs a language model to author a nested `shape`, the path is a `$ref` to one shared recursive declaration grammar, hoisted to the emitted document's root `$defs`. A sketch of it measured 2,651 bytes, taking a logical definition's schema from 11,887 to 14,536 bytes. It would add `$ref` and `$defs` to `JSONSchema`, `rawShape` and the strict `schemaToShape` door would refuse what `contract` itself emits, and provider acceptance of recursion is unread.
 
 ## Sizes
 
-Measured on a sketch, not on compiler output: the grammar is 2,651 bytes, and it takes a logical definition's schema from 11,887 to 14,536 bytes. A twelve-field `validateShape` read costs about 60 µs. A logical definition's `is` read about 340 µs, and about 420 µs with that validation beside it. The writer measures the built category on the same fixtures, because no ceiling stands until then.
+A twelve-field `validateShape` read costs about 60 µs. A logical definition's `is` read about 340 µs, and about 420 µs with that validation beside it. The writer measures the built category on the same fixtures, because no ceiling stands until then.
 
 ## Take-up
 
-Replace `jsonShape()` with `shapeShape()` on the `shape` key in `reason`, `qualifier`, `rater`, `interpret`, and `program`, keeping each key's optionality. Remove `shape` stripping from the lockstep proofs. Turn each test named "names the gap" into the refusal it pinned, and replace the sentences that say `is` reads a nested `shape` as any JSON value. `brief` takes the dependency chain and a proof that a recipe keeps its shape through interpretation and briefing.
+Replace `jsonShape()` with `shapeShape()` on the `shape` key in `reason`, `qualifier`, `rater`, `interpret`, and `program`, keeping each key's optionality. Remove `shape` stripping from the lockstep proofs. Turn each test named "names the gap" into the refusal it pinned, and replace the sentences that say `is` reads a nested `shape` as any JSON value. Correct `createQualificationDefinitionContract`'s TSDoc and its guide row, so its `schema` reads as guidance for a language model, a tool, or MCP and never as enough to author a whole nested `shape`. `brief` takes the dependency chain and a proof that a recipe keeps its shape through interpretation and briefing.

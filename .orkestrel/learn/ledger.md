@@ -61,6 +61,6 @@ One row per dispatched unit and per user ruling on routing or scope. The carrier
 | 2026-11-04 | the user withdrew the deferral of `contract`'s nested `shape` gap: it lands in this wave, in parallel | user | `plan.md` O26 |
 | 2026-11-04 | independent read of `qualifier`, `rater`, and `interpret`: three High rows on `interpret`, run by the design session | `reviewer`, Codex GPT-6 Astra | `family-audit-verdict.md` |
 | 2026-11-04 | family-fix: rows 1, 2, 3, 5, and 6 of that read, on `interpret` | `astra`, Codex GPT-6 Astra | `family-audit-verdict.md` |
-| 2026-11-04 | one pass on `reason`'s one settle loop at `3b2366d` | `reviewer`, Codex GPT-6 Astra | the commit that closes it |
+| 2026-11-04 | one pass on `reason`'s one settle loop at `3b2366d`: a failed proof refused the run, a proof line read as a rule's final state, and the generated row skipped 116 of 400 sets. No reader takes the trace as the answer, depth counts alike, and no run succeeds beside an unread rule | `reviewer`, Codex GPT-6 Astra | the commit that closes it |
 | 2026-11-04 | contract-shape: how `contract` publishes what a nested `shape` is | `analyst`, Codex GPT-6 Astra | `designs/shapeshape.md` |
 | 2026-11-04 | contract-write: that ruling in `contract`, then `rawShape`'s refusal paths | `astra`, Codex GPT-6 Astra | `designs/shapeshape.md`, until its commit |
