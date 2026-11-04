@@ -29,6 +29,8 @@ The tracked record of the provisional package `@orkestrel/learn`: an environment
 | `research/hosts/` | that reading's harness and comparison output; copy the files into the runtime probe directory to rerun it |
 | `research/seam.md` | R1: how often `interpret` silently fills a wrong value, the plain defects behind it, and whether a head compiles to a `reason` definition |
 | `research/seam/` | that reading's recipes, generator, scorer, audit, brief, frozen digests, and outputs; its corpus waits on D16 |
+| `research/failopen.md` | the read-only audit of the family's fail-open defaults, each row marked |
+| `research/refusal.md` | what refusing by default did to `interpret`, each behaviour scored as its own column |
 | `research/report.md` | the supplied research report, byte for byte |
 | `research/sources.md` | the primary sources an earlier session checked, and the proposals it did not reproduce |
 | `research/applied.md` | the earlier session's interpretation of the report: intent, the Jev ruling, calibration limits |
@@ -40,6 +42,11 @@ The tracked record of the provisional package `@orkestrel/learn`: an environment
 | `designs/interface.md` | the visual tokens and interface map of the study page |
 | `designs/policies.md` | the policy battery: populations, arms, controls, and the rulings fixed before its data |
 | `designs/headtohead.md` | the fresh head-to-head of the dense policy, the linear policy, and their mixes against `threshold`, with its rulings fixed before its data |
+| `designs/settled.md` | the settled ruling the family builds to: refuse by default on `@orkestrel/contract` |
+| `designs/semantics.md` | the semantic design `designs/settled.md` replaced, kept for its reasoning |
+| `designs/reasonrelease.md` | the `reason` release brief, with its version, migration table, and release commit replaced by `plan.md` O24 |
+| `designs/route.md` | the skeleton's route: what the composed model builds, cuts, and reports |
+| `codex.md` | the second readings owed by a different model, ordered by what a wrong answer would cost |
 
 ## Baseline
 
