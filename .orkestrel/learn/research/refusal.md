@@ -51,6 +51,27 @@ The rows cost 16 right cases for 24 fewer latent ones, each scored as its own co
 
 The broad gate removed 16 more latent cases, and it asked on 49 facts that were correct, six of them with no correction in the truth, so the ruling narrowed it. The adjacency preference scored worse than the article rule alone.
 
+## After rows 13 to 17
+
+Read on `interpret` `6ce157a`. Every corpus row stands at the next section's table: 35 right, 1,165 asked, 0 silent, and 68 latent of 1,200, holding 63 wrong fields. `and` and `with` followed as links, in the commit after it, whose column this section records once it lands.
+
+**The corpora could not see these rows.** They close none of the 68 latent cases, because the corpora hold few of these forms. What proves them is the reviewer's own messages, each now asking with no partial value held, and the standing table of whole numeric forms. A clean column here says nothing about whether a row was needed.
+
+**What each cost, in correct facts newly asked.**
+
+| Row | Asked on correct facts | Wrong fields removed | Right cases moved |
+| --- | --- | --- | --- |
+| A number followed by a word neither anchor nor link, in its general form | 25 | 3, all in the reviewer's messages | 0 |
+| The same in its narrow form, taken out | 277 | 8, of which 5 in the corpora | 3 lost |
+| A tied anchor contests both its numbers | 1 | the reviewer's one | 0 |
+| `and` and `with` taken as links whatever follows them, replaced by the narrower form below | 3 fewer | 0 | 0 |
+
+The general form missed the keep rule set before its run, at 8.33 against 5, and the design session overrode the rule on the record. M2 reads it again. The links' 3 fewer questions land in cases that keep asking on something else, so they gain no right case.
+
+**What the links were allowed to let through.** Taken whatever followed them, `and` and `with` let `amount 50000 and up`, `and more`, `and change`, `amount 50000 with interest`, and `income 120000 and rising` claim the stated number with nothing left to ask about, and no corpus message has this form, so the column couldn't see it. The design session narrowed them: a link holds only when an anchor or a number follows, with one article allowed between. `and up` changes what the number means, so it gets one question, and a wrong amount never reaches the decision. `amount 50000 and 60000` and `years 3 and 6 months` still ask, on the number left unclaimed. This is the last change to this rule before M2's read. A known limit stays for M3: `amount 50000, and up` still claims 50000, because punctuation breaks the following-word test.
+
+**The length.** `INTERPRET_TEXT_LIMIT`, 65,536 UTF-16 units, refuses at the first door, with no option to raise it. A counting probe found one loop behind the quadratic: an article check was handed nearly the whole preceding text for every number, 238 million characters at the limit, and now 1. A message at the limit reads in about 74 ms on this host, three reads under load.
+
 ## After rows 10, 11, and 12
 
 Read on `interpret` `f65b39e`, and read again by a session that did not write the rows, which matched on every row. These are the last reading changes on `interpret` before M3, each kept by a rule set before its run. Row 10, no carrying by default, moves no column, because the scorer builds a fresh instance per message.

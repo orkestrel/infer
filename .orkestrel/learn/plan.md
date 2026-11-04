@@ -165,6 +165,7 @@ Each is the user's. The recommendation is the Orchestrator's.
 | D22 | Known, and stopped by the design session under § Size gate. `116 panels, and each panel is 440 watts` claims `panels: 440`, and `17 panels … though we first planned 31 panels` holds 31. Rows 11 and 12 of `family-audit-verdict.md` were the last reading rules tuned against sum recipes before M3, because that is the depth the hardening stopped, and M3 says which errors cost decisions. Rows 13 to 15 are outside this stop, as the design session ruled, because they are wrong decisions at any recipe. | M3 shows these cost decisions |
 | D23 | Below § Hardening's bar, from M1's review. A listener editing a result changes what the caller receives, `words` stays caller-owned after creation, a shape field named `recipe` shares the recipe question's field name, and two recipes sharing their only word ask on every message without a selection. | a consumer meets one, or the authoring form's review reaches it |
 | D24 | A field declaring its unit in the shape, so a following word could be told from a mismatch. It is a mechanism with no evidence yet. | M3 shows the general unit form costs decisions it should not |
+| D25 | Known, and left by the design session. `amount 50000, and up` claims 50000, because punctuation breaks the following-word test, so the narrowed `and` and `with` links catch `amount 50000 and up` only without the comma. It is pinned by one named test. | M3 reads whether it costs decisions |
 
 ## Sequence
 
