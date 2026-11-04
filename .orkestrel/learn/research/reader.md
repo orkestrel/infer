@@ -45,6 +45,17 @@ Choosing alone reads 1,017 right, 183 wrong, and 0 `none` of 1,200. It never say
 
 By corpus under `typed`, right ranges from 18.3 to 59.2 and silent from 0.0 to 5.8, with the worst on c3, the revised values. The plain rule given the true recipe reads 30.7, 58.0, and 11.3 on these messages. `interpret` alone read 4.1, 95.9, and 0.0, 49 subjects and all right, at the step of `research/refusal.md` where it built 49.
 
+## Field names in the choice list
+
+Listing each recipe's field names in the choice list, as `- solar: Solar installation (panels, watts, budget, batteries, sun)`, moves choosing alone from 1,017 right and 183 wrong to 1,155 right and 45 wrong of 1,200, at about 665 ms against 510 ms. It still never says `none`. Of the 45 wrong choices, 1 built a subject.
+
+| Whole route | Right | Asked | Silent | Right, before | Asked, before | Silent, before |
+| --- | --- | --- | --- | --- | --- | --- |
+| Model chooses, model fills, value checks | 52.6 | 39.8 | 7.7 | 46.3 | 47.5 | 6.2 |
+| The same plus `typed` | 44.2 | 53.2 | 2.7 | 38.9 | 59.5 | 1.6 |
+
+Right and silent both rise, because more messages reach the fill. This is development-set evidence, with the same limits as every reading here. The recipe rule's figures in § The recipe rule predate this prompt.
+
 ## A third vendor, unseen
 
 A third vendor's writer wrote 240 messages across c1 and c3, and nothing was tuned on them. Through the same route, `typed` reads 47.9 right, 50.4 asked, and 1.7 silent, with 2 of 240 wrong answers accepted. The value checks read 55.4, 37.1, and 7.5, with 16 accepted. Recipe choice reads 220 right, 20 wrong, and 0 `none`. The checks held on writing nothing here was built on.

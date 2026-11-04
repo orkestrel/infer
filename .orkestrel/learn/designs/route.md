@@ -17,6 +17,7 @@ Build the small composition: one shape, bundle validation, reader proposals, pro
 
 The bundle takes an optional host function, shaped roughly `(request: { system, user, schema }) => Promise<string>`. This package takes no provider dependency. With no function supplied, `interpret` reads alone.
 
+- List each recipe's field names in the recipe choice list, as `- solar: Solar installation (panels, watts, budget, batteries, sun)`. The recipe rule in § Build item 1 still decides: the reader's choice counts only where it agrees with `interpret`.
 - Compile the proposal schema from the shape, with every field nullable so the reader has to address it. `null` means not stated: on a required field that asks, and on an optional field it takes the default, with the `typed` check guarding that.
 - Build the prompt from the shape: `Request: <name>`, then `Fields:` with `- key: description` per field, then `Message: <text>`.
 - Put no examples in the system prompt. The prompt that ran reads: "You fill a JSON object from one message. For each field, copy the number the message states for that field, or give null when the message does not state one. If the message changes a value, give the current value. Do not scale, convert, calculate, or estimate a number, and do not use one number for two fields."
