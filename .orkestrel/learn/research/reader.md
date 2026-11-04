@@ -31,6 +31,7 @@ What stays silent is mostly a revised value: c3 reads 5.8 on both writers under 
 - **Prompt examples.** "50k is 50000" in the system prompt made the model multiply plain numbers by 1000 on 6 of 6 smoke rows. Say "copy", and give no example.
 - **Schema `description`.** The structured-output `format` constrains the output and never shows the schema to the model, so a description must sit in the prompt to do anything.
 - **Agreeing with the rule's ties.** Right 26.1, asked 72.6, silent 1.3 on the blind run, which costs too much for what it adds over `typed`.
+- **Quoting evidence.** Dropped in both forms. Flat `<field>_quote` keys on c3's 360 messages across three writers, with `typed`, read 45 right, 297 asked, 2 accepted wrong, and 16 latent, against the plain prompt's 144, 198, 8, and 10. It removes 6 accepted wrong answers, costs 99 right ones, and latent errors rise.
 
 ## The whole route, with no recipe handed over
 
@@ -67,7 +68,23 @@ Quote the accepted count as the wrong answers delivered, 0.9 percent under `type
 
 ## A third vendor, unseen
 
-A third vendor's writer wrote 240 messages across c1 and c3, and nothing was tuned on them. Through the same route, `typed` reads 47.9 right, 50.4 asked, and 1.7 silent, with 2 of 240 wrong answers accepted. The value checks read 55.4, 37.1, and 7.5, with 16 accepted. Recipe choice reads 220 right, 20 wrong, and 0 `none`. The checks held on writing nothing here was built on.
+A third vendor's writer wrote 600 messages across r1, c1, c2, and c3, and nothing was tuned on them. This is the whole route with field names listed, in percent per message beside the counts.
+
+| Whole route, unseen writer | Right | Asked | Silent | Accepted wrong | Latent |
+| --- | --- | --- | --- | --- | --- |
+| Value checks | 48.7 | 45.2 | 6.2 | 23 | 14 |
+| The same plus `typed` | 41.0 | 57.2 | 1.8 | 5 | 6 |
+
+| Corpus, with `typed` | Right | Asked | Silent |
+| --- | --- | --- | --- |
+| c1 | 50.8 | 49.2 | 0.0 |
+| c2 | 38.3 | 59.2 | 2.5 |
+| c3 | 48.3 | 48.3 | 3.3 |
+| r1 | 33.8 | 64.6 | 1.7 |
+
+The accepted-wrong rate held, at 0.8 percent against 0.9 on the tuned corpora. Recipe choice reads 600 right, 0 wrong, and 0 `none`. Read that as this writer stating requests plainly, not as choice being solved.
+
+An earlier read of 240 of its messages, c1 and c3, had `typed` at 47.9, 50.4, and 1.7 with 2 accepted, the value checks at 55.4, 37.1, and 7.5 with 16 accepted, and recipe choice at 220 right, 20 wrong, and 0 `none`.
 
 ## The recipe rule
 
