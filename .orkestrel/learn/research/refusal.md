@@ -22,6 +22,37 @@ Those 90 cases hold 91 wrong fields: 61 hold another field's value, 25 a superse
 
 Row 1 alone moved the total from 72 right to 80, earning 8 on c2. Row 2 moved it to 50, the trade the design session ruled, because a silent wrong answer costs more than right lost. These are development-set figures, read after rows 3, 5, and 6, on the corpora the rules were built while reading.
 
+## After rows 7, 8, and 9
+
+Read on `interpret` `f999cbb`, by the same scorer, and read again by a session that did not write the rows, which matched on every row. Development-set figures again, because the rows were built while reading these corpora.
+
+| Corpus, writer | Right | Asked | Silent | Latent |
+| --- | --- | --- | --- | --- |
+| r1 grok | 9 | 231 | 0 | 32 |
+| r1 haiku | 4 | 236 | 0 | 4 |
+| c1 grok | 6 | 114 | 0 | 0 |
+| c1 haiku | 9 | 111 | 0 | 1 |
+| c2 grok | 4 | 116 | 0 | 1 |
+| c2 haiku | 2 | 118 | 0 | 14 |
+| c3 grok | 0 | 120 | 0 | 16 |
+| c3 haiku | 0 | 120 | 0 | 3 |
+| All 1,200 | 34 | 1,166 | 0 | 71 |
+
+The rows cost 16 right cases for 24 fewer latent ones, each scored as its own column:
+
+| Column | Right | Asked | Latent |
+| --- | --- | --- | --- |
+| Before the rows | 50 | 1,150 | 95 |
+| An article links only a number after the anchor | 40 | 1,160 | 81 |
+| Adding a preference for an adjacent number, dropped | 37 | 1,163 | 84 |
+| A broad gate on the reader's suspect and changed marks, dropped | 31 | 1,169 | 56 |
+| A gate needing an explicit correction in the text, kept | 40 | 1,160 | 72 |
+| A fuzzy alias claims nothing, kept | 34 | 1,166 | 71 |
+
+The broad gate removed 16 more latent cases, and it asked on 49 facts that were correct, six of them with no correction in the truth, so the ruling narrowed it. The adjacency preference scored worse than the article rule alone.
+
+**Latent is the number to watch without a reader.** A latent case holds a wrong field behind a question. Answering that question closes it, and the wrong field then reaches the decision, so 71 of 1,200, or 5.9 percent, is where the reader-free route starts against bar 2's 1 percent of wrong decisions accepted. A wrong field does not always change a decision, and these recipes only sum their fields, so this is no reading of bar 2. M3 reads that. What remains in it: "1,861,800 copies — wait, 1,451,900" holds the first number, because `wait` is not one of the gate's corrections, and row 9 exposed this one. "380 watts — wait, no, 540" holds 380 the same way. "116 panels, and each panel is 440 watts" still claims `panels: 440`, and "17 panels … though we first planned 31 panels" holds 31.
+
 ## The first readings
 
 Readings taken 2026-11-04 against `interpret` `5104318` and its ancestors. One scorer reads every column, so each column scores the same way. The scorer and its saved rows stay out of this repository with the corpus, under `plan.md` D16.
