@@ -42,7 +42,7 @@ If a consumer needs a language model to author a nested `shape`, the path is a `
 
 ## Cycle before depth
 
-A guard must answer in bounded time, and `is` was exponential on plain cyclic data, because depth outranked cycle in the reported code, so a cyclic capture took an unmemoized ordered walk. The design session ruled on 2026-11-04 to reverse the precedence and add no budget. One linear walk with a visited set and an on-stack set decides whether a graph is cyclic, and a cyclic graph reports `cycle`. Only an acyclic graph has its depth measured, memoized. A cyclic graph that is also too deep says `cycle`, not `depth`, as a deliberate change.
+A guard must answer in bounded time, and `is` was exponential on plain cyclic data, because depth outranked cycle in the reported code, so a cyclic capture took an unmemoized ordered walk. The design session ruled on 2026-11-04 to reverse the precedence and add no budget. One linear walk with a visited set and an on-stack set decides whether a graph is cyclic. `cycle` outranks `depth`, and `structure` is checked in the same walk, so a graph holding structure damage and a cycle reports the structure. Both refuse, so the label on a doubly damaged graph does not matter. What matters is the bound: each node is visited once, with no second pass that can go super-linear. Only an acyclic graph has its depth measured, memoized. A cyclic graph that is also too deep says `cycle`, not `depth`, as a deliberate change.
 
 ## Sizes
 
