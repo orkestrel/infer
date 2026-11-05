@@ -38,7 +38,8 @@ The bundle takes an optional host function, shaped roughly `(request: { system, 
 - Compile the proposal schema from the shape, with every field nullable so the reader has to address it. `null` means not stated: on a required field that asks, and on an optional field it takes the default, with the `typed` check guarding that.
 - Build the prompt from the shape: `Request: <name>`, then `Fields:` with `- key: description` per field, then `Message: <text>`.
 - Put no examples in the system prompt. The prompt that ran reads: "You fill a JSON object from one message. For each field, copy the number the message states for that field, or give null when the message does not state one. If the message changes a value, give the current value. Do not scale, convert, calculate, or estimate a number, and do not use one number for two fields."
-- Pass the output through the bundle's contract, then the exact checks `appears`, `unshared`, and `typed`, then the same bind check. A field that fails any check becomes a question. A proposed value carries provenance `proposed`, and `basis` records which reader filled what.
+- Pass the output through the bundle's contract, then the exact checks `appears`, `unshared`, and `typed`. A proposed value then goes through the same door as any other value before a decision, so nothing about being proposed skips validation. A field that fails any check becomes a question.
+- A reader may name a field for a number nothing anchored, and it may not overrule a doubt the law named. So a proposal whose only support carries a `following-word` or `preceding-word` refusal stays a proposal and asks, which is what § Build item 4 says of an uncorroborated value. `amount 3 миллиона` with a reply of 3 reached `decided approved` without this. A proposed value carries provenance `proposed`, and `basis` records which reader filled what.
 
 ## Measured
 
