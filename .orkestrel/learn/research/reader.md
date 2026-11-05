@@ -141,16 +141,19 @@ Using a `following-word` record to remove a number from the free set was tried a
 
 ## What the model reads
 
-Read on `learn` `ce8dca2`, replaying saved replies through the public calls, with no model. The published checks reproduce the shipped column above exactly, case by case. Right, asked, accepted wrong, and latent, on the unseen writer's 600 messages:
+Read on `learn` `ce8dca2`, then again after its review's fix round, replaying saved replies through the public calls, with no model. The published checks reproduce the shipped column above exactly, case by case. Right, asked, accepted wrong, and latent, on the unseen writer's 600 messages:
 
 | | `2b` | `4b` |
 | --- | --- | --- |
 | Published checks | 190 / 400 / 3 / 7 | 258 / 327 / 1 / 14 |
-| Whole model | **176 / 420 / 3 / 1** | **213 / 378 / 1 / 8** |
+| Whole model, after the review's fix round | **164 / 432 / 3 / 1** | **201 / 391 / 1 / 7** |
+| Whole model before it, without the support check | 176 / 420 / 3 / 1 | 213 / 378 / 1 / 8 |
 | Whole model without the superseded check | 191 / 403 / 3 / 3 | 238 / 353 / 1 / 8 |
 | Whole model without disagreement | 179 / 416 / 3 / 2 | 216 / 375 / 1 / 8 |
 
-**Carrying latent through `answer`,** a person who answers only what's asked ends with wrong accepted at 4 of 600, 0.67 percent, on `2b`, and 9 of 600, 1.5 percent, on `4b`. This is the first time latent has reached a number, and it's how bar 2's error limit is judged at M3. It shows the larger reader isn't a free option: it reads more right, and past the error limit. For the debrief's record under `plan.md` O32: a figure that leaves latent out overstates a route, so carry it through the path a person takes.
+**Carrying latent through `answer`,** a person who answers only what's asked ends with wrong accepted at 4 of 600, 0.67 percent, on `2b`, and 8 of 600, 1.33 percent, on `4b`. This is the first time latent has reached a number, and it's how bar 2's error limit is judged at M3. It shows the larger reader isn't a free option: it reads more right, and past the error limit. For the debrief's record under `plan.md` O32: a figure that leaves latent out overstates a route, so carry it through the path a person takes.
+
+**The support check.** A reader may name a field for a number nothing anchored, and it may not overrule a doubt the law named. Without this, `amount 3 миллиона` with a reply of 3 read `decided approved` at 3 past the authority, because 3 appears in the message, and `3 mln`, `3 crore`, and `50000 a month` read the same. It moves 12 right to asked on each reader, and 1 latent on `4b`, and these corpora hold too few such forms to show what it prevents, so its proof is a named test per form. M3's marked set is where a column can see it. For the debrief's record under `plan.md` O32: a new path to a decision needs the old path's refusals read against it, because the same hole came back through a new door.
 
 **The superseded check.** It moves 15 right and 2 latent to asked on `2b`, and 25 right and no wrong value on `4b`, because `suspect` and `changed` are broad: `sorry` and `hang on` mark both numbers in a sentence. It stays as ruled, since it asks on doubt, and it's the first row M3 reads if coverage comes in short.
 
