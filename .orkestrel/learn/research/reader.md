@@ -139,6 +139,23 @@ The flags set aside are `foreign`, `reference`, `unit`, `yearish`, `phone`, `wea
 
 Using a `following-word` record to remove a number from the free set was tried and dropped. It changed five proposals, gained no right case, and turned `My income is $172,000 a year` from asked into accepted wrong. `plan.md` D24 holds items 1 and 3 as a declaration for M3's number and the user's word.
 
+## What the model reads
+
+Read on `learn` `ce8dca2`, replaying saved replies through the public calls, with no model. The published checks reproduce the shipped column above exactly, case by case. Right, asked, accepted wrong, and latent, on the unseen writer's 600 messages:
+
+| | `2b` | `4b` |
+| --- | --- | --- |
+| Published checks | 190 / 400 / 3 / 7 | 258 / 327 / 1 / 14 |
+| Whole model | **176 / 420 / 3 / 1** | **213 / 378 / 1 / 8** |
+| Whole model without the superseded check | 191 / 403 / 3 / 3 | 238 / 353 / 1 / 8 |
+| Whole model without disagreement | 179 / 416 / 3 / 2 | 216 / 375 / 1 / 8 |
+
+**Carrying latent through `answer`,** a person who answers only what's asked ends with wrong accepted at 4 of 600, 0.67 percent, on `2b`, and 9 of 600, 1.5 percent, on `4b`. This is the first time latent has reached a number, and it's how bar 2's error limit is judged at M3. It shows the larger reader isn't a free option: it reads more right, and past the error limit. For the debrief's record under `plan.md` O32: a figure that leaves latent out overstates a route, so carry it through the path a person takes.
+
+**The superseded check.** It moves 15 right and 2 latent to asked on `2b`, and 25 right and no wrong value on `4b`, because `suspect` and `changed` are broad: `sorry` and `hang on` mark both numbers in a sentence. It stays as ruled, since it asks on doubt, and it's the first row M3 reads if coverage comes in short.
+
+These figures measure extraction on sum recipes, and each reader ran at one seed.
+
 ## How to read silent
 
 The saved scorer counts a wrong unasked field as silent even when another question already blocks delivery. Under `typed`, its 32 residual cases on the true recipe split into 10 wrong accepted subjects and 22 latent errors that could survive a clarification turn.
