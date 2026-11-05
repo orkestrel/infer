@@ -1,5 +1,7 @@
 import type { JSONRecord, JSONValue } from '@orkestrel/contract'
-import type { Scorer } from '../tmp/m3-integrate/types.ts'
+import type { RunInput } from '../tmp/m3-integrate/Runner.ts'
+import { PREP_RECIPES } from '../tmp/m3-prep/recipes.ts'
+import type { Scorer, ProgressCase, ProgressTrial } from '../tmp/m3-integrate/types.ts'
 import type {
 	DecisionModelInterface,
 	DecisionModelRecipe,
@@ -18,6 +20,9 @@ import type {
 	StudyRubric,
 	StudySessionInterface,
 	StudyTrial,
+	StudyScenario,
+	StudyEvidence,
+	StudyUsage,
 } from '@orkestrel/study'
 import type {
 	StudyOllamaTransportOptions,
@@ -50,15 +55,16 @@ import {
 	gradeStudyEvidence,
 	hashStudyBytes,
 	readStudyResult,
+	readStudyProgress,
 	valueToWire,
 	writeStudyBytes,
 } from '@orkestrel/study/server'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync } from 'node:fs'
-import { appendFile, mkdir, open, readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { appendFile, mkdir, open, readFile, stat, writeFile, rename, rm } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 /** Holds the simulator truth without exposing it to a reader. */
@@ -82,9 +88,35 @@ export interface DecisionStudyTrace {
 	readonly timing: Readonly<Record<string, number>>
 }
 
-/** Selects the person and explicit no-recipe truth for a continuation. */
-export interface DecisionStudyPerson {
-	readonly person: 'A' | 'B'
+/** Selects fixed quarter boundaries; a 64-trial arm yields 16, 32, 48, and 64. */
+export function buildDecisionStudyQuarters(count: number): readonly number[] {
+	return [1, 2, 3, 4].map((quarter) => Math.ceil((count * quarter) / 4))
+}
+
+/** Counts the existing category vocabulary and preserves noncategory scorer returns verbatim. */
+export function buildDecisionStudyProgressTables(
+	rows: readonly ProgressCase[],
+): readonly JSONRecord[] {
+	return ['main', 'outside', 'challenge'].map((population) => {
+		const selected = rows.filter((row) => row.population === population)
+		return {
+			population,
+			count: selected.length,
+			operational: selected.filter((row) => row.operational).length,
+			failedReplies: selected.filter((row) => row.failed).length,
+			categories: Object.fromEntries(
+				['direct', 'round', 'wrong', 'unresolved', 'limit'].map((category) => [
+					category,
+					selected.filter((row) => row.category === category).length,
+				]),
+			),
+			opaque: selected.flatMap((row) => (row.opaque === undefined ? [] : [row.opaque])),
+		}
+	})
+}
+
+/** Selects explicit no-recipe truth for the A continuation. */
+export interface DecisionStudyContinuation {
 	readonly outside?: boolean
 }
 
@@ -107,7 +139,7 @@ export interface DecisionStudyReaderInterface {
 export interface DecisionStudyDriverOptions {
 	readonly recipes: readonly DecisionModelRecipe[]
 	readonly messages: readonly DecisionStudyMessage[]
-	readonly initial: ReadonlyMap<string, DecisionModelResult>
+	readonly warmup?: { readonly previous: string | null; readonly model: string }
 	readonly plain?: { readonly rule: DecisionStudyRule; readonly vocabulary: JSONValue }
 	readonly recorded?: {
 		readonly destination: StudyExchangeDestination
@@ -121,7 +153,7 @@ export interface DecisionStudyDriverOptions {
 	) => DecisionStudyReaderInterface
 }
 
-/** Pins the preflight daemon version and both served reader model identities. */
+/** Pins the preflight daemon version and the served 2b model identity. */
 export interface DecisionStudyProvider {
 	readonly url: string
 	readonly version: string
@@ -237,18 +269,22 @@ export function scoreDecisionStudyTrace(scorer: Scorer, value: unknown): JSONVal
 		),
 	)
 	if (!isDecisionStudyTrace(initialTrace)) throw new StudyError('CUSTODY', 'Invalid initial trace.')
-	return value.population === 'main'
+	return value.population === 'main' ||
+		(value.population === 'challenge' && value.subject !== undefined)
 		? valueToWire({
 				score: scorer.scoreTrace(value),
 				initialScore: scorer.scoreTrace(initialTrace),
 				truth: scorer.computeTruth(value.truth),
 			})
 		: valueToWire(
-				scorer.scoreOutside([
-					value.initial,
-					...(value.final === undefined ? [] : [value.final]),
-					...(value.extra === undefined ? [] : [value.extra]),
-				]),
+				scorer.scoreOutside(
+					[
+						value.initial,
+						...(value.final === undefined ? [] : [value.final]),
+						...(value.extra === undefined ? [] : [value.extra]),
+					],
+					value.field,
+				),
 			)
 }
 
@@ -258,10 +294,37 @@ export async function reportDecisionStudy(
 	plan: DecisionStudyPlan,
 	path: string,
 ): Promise<JSONValue> {
+	await run.validate(plan)
 	const assessments = await assessDecisionStudy(run, path)
 	const results = await run.results()
-	const receipts = await run.receipts()
-	const rows = plan.messages.flatMap((entry) =>
+	const receipts = await run.measure()
+	const completeHorizon = await run.complete()
+	const swaps = await run.swaps()
+	const failures: Array<{
+		readonly trial: string
+		readonly goal: string
+		readonly reason: string
+	}> = []
+	for (const result of results) {
+		const evidence = await collectStudyEvidence(result)
+		for (const [trial, entries] of Object.entries(evidence))
+			failures.push(
+				...entries.flatMap((row) =>
+					row.event === 'initial' &&
+					isDecisionStudyResult(row.value) &&
+					row.value.reader?.status === 'failed'
+						? [
+								{
+									trial,
+									goal: row.goal,
+									reason: row.value.reader.reason ?? 'Unspecified reader failure.',
+								},
+							]
+						: [],
+				),
+			)
+	}
+	const rows: readonly DecisionStudyReportRow[] = plan.messages.flatMap((entry) =>
 		DECISION_STUDY_ARMS.map((label) => {
 			const arm = label.replace('/', '-').toLowerCase()
 			const receipt = receipts.find(
@@ -274,123 +337,97 @@ export async function reportDecisionStudy(
 			)
 			const parsed = judgment === undefined ? undefined : parseJSON(judgment.reason)
 			const output = isRecord(parsed) ? parsed : undefined
+			const readerFailure =
+				failures.find(
+					(failure) => failure.trial === receipt?.trial && failure.goal === entry.truth.id,
+				)?.reason ?? null
 			return {
 				id: entry.truth.id,
 				recipe: entry.truth.recipe.id,
 				population: entry.population,
 				metadata: entry.metadata,
 				arm,
+				readerFailure,
 				operational:
 					judgment === undefined ||
 					parsed === undefined ||
-					(entry.population === 'main' && (output === undefined || !isRecord(output.score))),
-				output: parsed ?? null,
+					(entry.population === 'outside' && readerFailure !== null) ||
+					((entry.population === 'main' ||
+						(entry.population === 'challenge' && isBoundedJSONRecord(entry.metadata.subject))) &&
+						(output === undefined || !isRecord(output.score))),
+				output: parsed === undefined ? null : valueToWire(parsed),
 			}
 		}),
 	)
-	const main = rows.filter((row) => row.population === 'main')
-	const tables = DECISION_STUDY_ARMS.flatMap((label) => {
-		const arm = label.replace('/', '-').toLowerCase()
-		return ['all', 'decision'].map((denominator) => {
-			const members = main.filter(
-				(row) => row.arm === arm && (denominator === 'all' || row.metadata.outcome !== 'limited'),
-			)
-			const scores = members.flatMap((row) =>
-				isRecord(row.output) && isRecord(row.output.score) ? [row.output.score] : [],
-			)
-			return {
-				arm,
-				denominator,
-				count: members.length,
-				operational: members.filter((row) => row.operational).length,
-				categories: Object.fromEntries(
-					['direct', 'round', 'wrong', 'unresolved', 'limit'].map((category) => [
-						category,
-						scores.filter((score) => score.category === category).length,
-					]),
-				),
-				withinOneRound: scores.filter(
-					(score) => score.category === 'direct' || score.category === 'round',
-				).length,
-				directWrong: members.filter(
-					(row) =>
-						isRecord(row.output) &&
-						isRecord(row.output.initialScore) &&
-						row.output.initialScore.category === 'wrong',
-				).length,
-				introducedWrong: members.filter(
-					(row) =>
-						isRecord(row.output) &&
-						isRecord(row.output.score) &&
-						row.output.score.category === 'wrong' &&
-						isRecord(row.output.initialScore) &&
-						row.output.initialScore.category !== 'wrong',
-				).length,
-				diagnostics: Object.fromEntries(
-					['latent', 'survived', 'errors', 'invented', 'unsupported'].map((name) => [
-						name,
-						scores.reduce(
-							(sum, score) => sum + (Array.isArray(score[name]) ? new Set(score[name]).size : 0),
-							0,
-						),
-					]),
-				),
-				consequential: scores.filter((score) => score.consequential === true).length,
-				extra: {
-					right: scores.filter((score) => isRecord(score.extra) && score.extra.right === true)
-						.length,
-					wrong: scores.filter((score) => isRecord(score.extra) && score.extra.wrong === true)
-						.length,
-				},
-			}
-		})
+
+	const primary = aggregateDecisionStudyPopulation(plan, rows, receipts, false, completeHorizon)
+	const allRows = aggregateDecisionStudyPopulation(plan, rows, receipts, true, completeHorizon)
+	const bars = primary.bars.map((bar) => {
+		const companion = allRows.bars.find(
+			(row) => row.arm === bar.arm && row.name === bar.name && row.denominator === bar.denominator,
+		)
+		const differs = companion?.verdict !== bar.verdict
+		return {
+			...bar,
+			...(bar.name === 'automatic median' ? { swaps } : {}),
+			allRows: companion ?? null,
+			allRowsVerdict: companion?.verdict ?? 'No reading',
+			differs,
+			line:
+				String(bar.arm) +
+				' ' +
+				String(bar.name) +
+				' (' +
+				String(bar.denominator) +
+				'): ' +
+				String(bar.verdict) +
+				'; all rows: ' +
+				String(companion?.verdict) +
+				(differs ? '; the verdicts differ.' : '.'),
+			limits: DECISION_STUDY_LIMITS,
+		}
 	})
-	const comparisons = ['2b-a', '4b-a'].flatMap((arm) =>
-		['interpret-a', 'plain-a'].map((control) => {
-			const pairs = plan.messages
-				.filter((entry) => entry.population === 'main' && entry.metadata.outcome !== 'limited')
-				.map((entry) => ({
-					id: entry.truth.id,
-					recipe: entry.truth.recipe.id,
-					model: readDecisionStudyOutcome(
-						main.find((row) => row.arm === arm && row.id === entry.truth.id)?.output,
-					),
-					control: readDecisionStudyOutcome(
-						main.find((row) => row.arm === control && row.id === entry.truth.id)?.output,
-					),
-				}))
-			const timings = receipts
-				.filter((receipt) => receipt.arm === arm && receipt.scenario.startsWith('main-'))
-				.flatMap((receipt) =>
-					isRecord(receipt.operational) && Array.isArray(receipt.operational.timings)
-						? receipt.operational.timings.filter(
-								(value: unknown): value is number => typeof value === 'number',
-							)
-						: [],
-				)
-			const timing = timings.length > 0 ? summarizeDecisionStudyTiming(timings) : null
-			const intervals = pairs.length > 0 ? computeDecisionStudyIntervals(pairs) : null
-			const complete = main
-				.filter((row) => row.arm === arm || row.arm === control)
-				.every((row) => !row.operational)
-			return {
-				arm,
-				control,
-				count: pairs.length,
-				intervals,
-				timing,
-				complete,
-				beats:
-					complete &&
-					intervals !== null &&
-					isRecord(timing) &&
-					typeof timing.median === 'number' &&
-					meetsDecisionStudyBar(intervals, timing.median),
-			}
-		}),
+	const comparisons = primary.comparisons.map((row) => {
+		const companion = allRows.comparisons.find(
+			(entry) => entry.arm === row.arm && entry.control === row.control,
+		)
+		return {
+			...row,
+			allRows: companion ?? null,
+			differs: companion?.beats !== row.beats,
+			line:
+				row.arm +
+				' versus ' +
+				row.control +
+				': ' +
+				(row.complete ? (row.beats ? 'win' : 'no win') : 'No reading') +
+				'; all rows: ' +
+				(companion?.complete ? (companion.beats ? 'win' : 'no win') : 'No reading') +
+				(companion?.beats !== row.beats ? '; the verdicts differ.' : '.'),
+			limits: DECISION_STUDY_LIMITS,
+		}
+	})
+	const writerQuality = plan.recipes.flatMap((recipe) =>
+		[
+			...new Set(
+				plan.messages
+					.filter((entry) => entry.population === 'main' && entry.truth.recipe.id === recipe.id)
+					.map((entry) => String(entry.metadata.style)),
+			),
+		].map((style) => ({
+			recipe: recipe.id,
+			style,
+			confirmed: plan.messages.filter(
+				(entry) =>
+					entry.population === 'main' &&
+					entry.truth.recipe.id === recipe.id &&
+					String(entry.metadata.style) === style &&
+					entry.metadata.confirmed === true,
+			).length,
+		})),
 	)
 	const costs = ['main', 'outside', 'challenge'].flatMap((population) =>
-		['2b', '4b', 'interpret', 'plain'].map((route) => {
+		['interpret', 'plain', '2b'].map((route) => {
 			const selected = receipts.filter(
 				(receipt) =>
 					receipt.arm.startsWith(`${route}-`) && receipt.scenario.startsWith(`${population}-`),
@@ -414,17 +451,6 @@ export async function reportDecisionStudy(
 							: 0),
 					0,
 				)
-			const b = selected
-				.filter((receipt) => receipt.arm.endsWith('-b'))
-				.reduce(
-					(sum, receipt) =>
-						sum +
-						(isRecord(receipt.operational) &&
-						typeof receipt.operational.continuationCalls === 'number'
-							? receipt.operational.continuationCalls
-							: 0),
-					0,
-				)
 			return {
 				population,
 				route,
@@ -432,13 +458,9 @@ export async function reportDecisionStudy(
 					(receipt) => receipt.status === 'sealed' && receipt.failures === 0,
 				),
 				recordedInitial: initial,
-				recordedContinuationsA: a,
-				recordedContinuationsB: b,
-				actualRecorded: initial + a + b,
+				recordedContinuations: a,
+				actualRecorded: initial + a,
 				missingInterruptedUsage: selected.some((receipt) => receipt.status === 'interrupted'),
-				standaloneA: initial + a,
-				standaloneB: initial + b,
-				savedBySharing: initial,
 			}
 		}),
 	)
@@ -451,27 +473,48 @@ export async function reportDecisionStudy(
 			return {
 				population,
 				arm,
-				sharedAutomaticFrom: arm.endsWith('-b') ? `${arm.slice(0, -1)}a` : null,
+				scheduled: plan.messages.filter((entry) => entry.population === population).length,
 				...Object.fromEntries(
-					['timings', 'roundTimings', 'extraTimings'].map((field) => {
-						const values = selected.flatMap((receipt) =>
-							isRecord(receipt.operational) && Array.isArray(receipt.operational[field])
-								? receipt.operational[field].filter(
-										(value: unknown): value is number => typeof value === 'number',
-									)
-								: [],
-						)
-						return [field, values.length === 0 ? null : summarizeDecisionStudyTiming(values)]
-					}),
+					['timings', 'roundTimings', 'extraTimings', 'choice', 'fill', 'remainder'].map(
+						(field) => {
+							const values = selected.flatMap((receipt) =>
+								isRecord(receipt.operational) && Array.isArray(receipt.operational[field])
+									? receipt.operational[field].filter(
+											(value: unknown): value is number => typeof value === 'number',
+										)
+									: [],
+							)
+							return [field, values.length === 0 ? null : summarizeDecisionStudyTiming(values)]
+						},
+					),
 				),
 			}
 		}),
 	)
 	return valueToWire({
+		opening: DECISION_STUDY_OPENING,
 		bar: DECISION_STUDY_BAR,
 		resampling: DECISION_STUDY_RESAMPLING,
+		absolute: DECISION_STUDY_ABSOLUTE,
 		rows,
-		tables,
+		tables: primary.tables,
+		bars,
+		bar2: summarizeDecisionStudyBars(bars),
+		allRows,
+		writerQuality,
+		readers: await run.readers(),
+		readerLimits: { warning: DECISION_STUDY_READER_WARNING, stop: DECISION_STUDY_READER_STOP },
+		readerKinds:
+			'Reasons are grouped verbatim. Invalid JSON and schema violations may share a contract-failure reason and cannot be separated from this record.',
+		swaps,
+		limits: DECISION_STUDY_LIMITS,
+		plain: {
+			vocabulary: {
+				actions: {},
+				domains: Object.fromEntries(plan.recipes.map((recipe) => [recipe.id, recipe.words])),
+			},
+			note: 'The plain control uses empty actions and the same recipe-word domains as the model extractor. In particular, price never selects an action or inflates beats plain.',
+		},
 		comparisons,
 		costs,
 		timing,
@@ -495,12 +538,16 @@ export function readDecisionStudyOutcome(output: unknown): {
 }
 
 /** Checks only the trace fields execution owns and leaves scorer metadata untouched. */
-export function isDecisionStudyTrace(
-	value: unknown,
-): value is DecisionStudyTrace & { readonly population: string } {
+export function isDecisionStudyTrace(value: unknown): value is DecisionStudyTrace & {
+	readonly population: string
+	readonly subject?: JSONRecord
+	readonly field?: string
+} {
 	return (
 		isRecord(value) &&
 		isString(value.population) &&
+		(value.subject === undefined || isBoundedJSONRecord(value.subject)) &&
+		(value.field === undefined || isString(value.field)) &&
 		isRecord(value.truth) &&
 		isString(value.truth.id) &&
 		isBoundedJSONRecord(value.truth.subject) &&
@@ -522,17 +569,31 @@ export interface DecisionStudyReceipt {
 	readonly cases: readonly string[]
 	readonly status: 'sealed' | 'interrupted' | 'unexecuted'
 	readonly seal?: string
-	readonly duration: number
 	readonly failures: number
 	readonly operational?: JSONValue
 }
 
 /** Owns immutable bounded trial results and records killed work without retrying it. */
 export class DecisionStudyRun {
+	readonly #tallies = new Map<string, ProgressTrial>()
+	readonly #armResults: JSONRecord[] = []
+	readonly #quarterResults: JSONRecord[] = []
+	#tallyScorer: Scorer | undefined
+	#tallyDuration = 0
+	readonly #cache = new Map<string, StudySealedResult>()
+	readonly #evidences = new Map<
+		StudySealedResult,
+		Awaited<ReturnType<typeof collectStudyEvidence>>
+	>()
+	readonly #reads = new Map<string, number>()
+	#custody = 0
 	readonly #directory: string
+	#loaded: string | undefined
 	readonly #plan: DecisionStudyPlan
 	readonly #ports: Pick<DecisionStudyDriverOptions, 'reader' | 'plain'> & {
 		readonly provider?: DecisionStudyProvider
+		readonly tally?: string
+		readonly progress?: (value: JSONRecord) => void | Promise<void>
 	}
 
 	constructor(
@@ -540,6 +601,8 @@ export class DecisionStudyRun {
 		plan: DecisionStudyPlan,
 		ports: Pick<DecisionStudyDriverOptions, 'reader' | 'plain'> & {
 			readonly provider?: DecisionStudyProvider
+			readonly tally?: string
+			readonly progress?: (value: JSONRecord) => void | Promise<void>
 		} = {},
 	) {
 		if (
@@ -556,6 +619,7 @@ export class DecisionStudyRun {
 		await mkdir(this.#directory, { recursive: true })
 		if (existsSync(join(this.#directory, 'terminal.json'))) {
 			await this.results()
+			await this.#tally()
 			return
 		}
 		if (existsSync(join(this.#directory, 'stop.json')))
@@ -567,6 +631,7 @@ export class DecisionStudyRun {
 			valueToWire({
 				...this.#plan,
 				resampling: DECISION_STUDY_RESAMPLING,
+				absolute: DECISION_STUDY_ABSOLUTE,
 				bar: DECISION_STUDY_BAR,
 			}),
 		)
@@ -577,10 +642,12 @@ export class DecisionStudyRun {
 		} else await writeStudyBytes(declarationPath, declaration)
 		const scenarios = buildDecisionStudyScenarios(this.#plan.messages)
 		const definition = buildDecisionStudyDefinition(scenarios.map((scenario) => scenario.id))
-		const schedule = buildStudySchedule(definition, scenarios)
+		const schedule = buildDecisionStudySchedule(scenarios)
 		for (const trial of schedule) {
 			signal.throwIfAborted()
-			await this.#checkpoint()
+			await this.#checkpoint(trial.arm)
+			await this.#tally()
+			signal.throwIfAborted()
 			const receipt = join(this.#directory, `${trial.id}.json`)
 			if (existsSync(receipt)) {
 				await this.#verify(trial.id)
@@ -592,10 +659,12 @@ export class DecisionStudyRun {
 			const directory = join(this.#directory, trial.id)
 			if (existsSync(directory) || existsSync(join(this.#directory, `${trial.id}.started.json`))) {
 				if (existsSync(join(directory, 'seal.json'))) {
-					const result = await readStudyResult(directory)
+					const result = await this.#read(directory)
 					if (result.status !== 'sealed')
 						throw new StudyError('CUSTODY', 'A sealed trial lost its custody.')
 					await this.#retain(trial, cases, result)
+					await this.#checkpoint()
+					await this.#tally()
 					continue
 				}
 				await this.#write({
@@ -604,20 +673,6 @@ export class DecisionStudyRun {
 					scenario: trial.scenario,
 					cases,
 					status: 'interrupted',
-					duration: 0,
-					failures: 1,
-				})
-				continue
-			}
-			const initial = await this.#initial(trial, schedule)
-			if (initial === undefined) {
-				await this.#write({
-					trial: trial.id,
-					arm: trial.arm,
-					scenario: trial.scenario,
-					cases,
-					status: 'unexecuted',
-					duration: 0,
 					failures: 1,
 				})
 				continue
@@ -705,6 +760,8 @@ export class DecisionStudyRun {
 				`${JSON.stringify({ event: 'start', trial: trial.id, pid: process.pid })}\n`,
 			)
 			try {
+				if (provider !== undefined && model !== undefined)
+					await this.#warmup(manifest, provider, trial.arm.slice(0, -2), signal)
 				await new StudySeries({
 					manifest,
 					store,
@@ -714,7 +771,6 @@ export class DecisionStudyRun {
 						...(recorded === undefined ? {} : { recorded }),
 						recipes: this.#plan.recipes,
 						messages: this.#plan.messages.filter((entry) => cases.includes(entry.truth.id)),
-						initial,
 					}),
 				}).execute()
 				await store.seal()
@@ -726,17 +782,20 @@ export class DecisionStudyRun {
 					scenario: trial.scenario,
 					cases,
 					status: 'interrupted',
-					duration: 0,
 					failures: 1,
 					operational: { failure: error instanceof Error ? error.message : String(error) },
 				})
+				if (existsSync(join(this.#directory, 'stop.json'))) throw error
 				continue
 			}
-			const result = await readStudyResult(directory)
+			const result = await this.#read(directory)
 			if (result.status !== 'sealed') throw new StudyError('CUSTODY', 'The trial did not seal.')
 			await this.#retain(trial, cases, result)
+			await this.#checkpoint()
+			await this.#tally()
 		}
 		await this.#checkpoint()
+		await this.#tally()
 		if (!existsSync(join(this.#directory, 'terminal.json')))
 			await writeStudyBytes(
 				join(this.#directory, 'terminal.json'),
@@ -747,9 +806,230 @@ export class DecisionStudyRun {
 			)
 	}
 
-	async #checkpoint(): Promise<void> {
-		const main = this.#plan.messages.filter((entry) => entry.population === 'main').length
+	/** Returns operational tally work, without opening any quality result. */
+	progressCost(): JSONRecord {
+		return {
+			duration: this.#tallyDuration,
+			perTrial: this.#tallies.size === 0 ? 0 : this.#tallyDuration / this.#tallies.size,
+			trials: [...this.#tallies].map(([trial, value]) => ({
+				trial,
+				reads: 1,
+				milliseconds: value.milliseconds,
+			})),
+			arms: this.#armResults.length,
+			quarters: this.#quarterResults.length,
+		}
+	}
+
+	async #tally(): Promise<void> {
+		const path = this.#ports.tally
+		if (path === undefined) return
+		const started = performance.now()
+		try {
+			const receipts = await this.receipts()
+			const pending = receipts.filter(
+				(receipt) => receipt.status === 'sealed' && !this.#tallies.has(receipt.trial),
+			)
+			if (pending.length === 0) return
+			if (this.#plan.identity.tally !== path)
+				throw new StudyError('CUSTODY', 'Progress must use the first frozen scorer.')
+			if (this.#tallyScorer === undefined) {
+				await this.validate(this.#plan)
+				this.scorer(path, hashStudyBytes(await readFile(path)))
+				this.#tallyScorer = await loadDecisionStudyScorer(path)
+			}
+			const scorer = this.#tallyScorer
+			for (const receipt of pending) {
+				const began = performance.now()
+				const result = await this.#read(join(this.#directory, receipt.trial))
+				if (result.status !== 'sealed' || result.seal.id !== receipt.seal)
+					throw new StudyError('CUSTODY', 'Progress lost trial custody.')
+				const evidence = Object.values(await this.#evidence(result)).flat()
+				const cases: ProgressCase[] = receipt.cases.map((id) => {
+					const entry = this.#plan.messages.find((message) => message.truth.id === id)
+					const value = evidence.find((row) => row.event === 'trace' && row.goal === id)?.value
+					const initial = evidence.find((row) => row.event === 'initial' && row.goal === id)?.value
+					const failed = isDecisionStudyResult(initial) && initial.reader?.status === 'failed'
+					const base = {
+						population: entry?.population ?? 'unknown',
+						confirmed: entry?.metadata.confirmed === true,
+						failed,
+					}
+					if (!isDecisionStudyTrace(value)) return { ...base, operational: true }
+					if (
+						value.population === 'main' ||
+						(value.population === 'challenge' && value.subject !== undefined)
+					) {
+						const score = scorer.scoreTrace(value)
+						const category =
+							isRecord(score) &&
+							typeof score.category === 'string' &&
+							['direct', 'round', 'wrong', 'unresolved', 'limit'].includes(score.category)
+								? score.category
+								: undefined
+						return {
+							...base,
+							operational: category === undefined,
+							...(category === undefined ? {} : { category }),
+						}
+					}
+					return {
+						...base,
+						operational: failed,
+						opaque: valueToWire(
+							scorer.scoreOutside(
+								[
+									value.initial,
+									...(value.final === undefined ? [] : [value.final]),
+									...(value.extra === undefined ? [] : [value.extra]),
+								],
+								value.field,
+							),
+						),
+					}
+				})
+				this.#tallies.set(receipt.trial, {
+					arm: receipt.arm,
+					cases,
+					milliseconds: performance.now() - began,
+				})
+			}
+			const schedule = buildDecisionStudySchedule(buildDecisionStudyScenarios(this.#plan.messages))
+			for (const arm of ['interpret-a', 'plain-a']) {
+				const trials = schedule.filter((trial) => trial.arm === arm)
+				if (
+					trials.length === 0 ||
+					!trials.every((trial) => this.#tallies.has(trial.id)) ||
+					this.#armResults.some((result) => result.arm === arm)
+				)
+					continue
+				const rows = trials.flatMap((trial) => this.#tallies.get(trial.id)?.cases ?? [])
+				this.#armResults.push({
+					arm,
+					label: 'arm results, no verdict',
+					populations: buildDecisionStudyProgressTables(rows.filter((row) => !row.confirmed)),
+					allRows: buildDecisionStudyProgressTables(rows),
+				})
+				await this.#publish({ event: 'tally', arm, path: join(this.#directory, 'progress.json') })
+			}
+			const trials = schedule.filter((trial) => trial.arm === '2b-a')
+			for (const [index, count] of buildDecisionStudyQuarters(trials.length).entries()) {
+				const quarter = index + 1
+				const prefix = trials.slice(0, count)
+				if (
+					prefix.length === 0 ||
+					!prefix.every((trial) => this.#tallies.has(trial.id)) ||
+					this.#quarterResults.some((result) => result.quarter === quarter)
+				)
+					continue
+				const rows = prefix.flatMap((trial) => this.#tallies.get(trial.id)?.cases ?? [])
+				const main = rows.filter((row) => row.population === 'main' && !row.confirmed)
+				this.#quarterResults.push({
+					arm: '2b-a',
+					quarter,
+					trials: count,
+					label: 'partial, no verdict',
+					population: 'main',
+					tally: {
+						'decided right': main.filter((row) => !row.failed && row.category === 'direct').length,
+						'decided wrong': main.filter((row) => !row.failed && row.category === 'wrong').length,
+						'asked and resolved': main.filter((row) => !row.failed && row.category === 'round')
+							.length,
+						unresolved: main.filter(
+							(row) => !row.failed && (row.operational || row.category === 'unresolved'),
+						).length,
+						'failed replies': main.filter((row) => row.failed).length,
+						limit: main.filter((row) => !row.failed && row.category === 'limit').length,
+					},
+					populations: buildDecisionStudyProgressTables(rows.filter((row) => !row.confirmed)),
+					allRows: buildDecisionStudyProgressTables(rows),
+					operational: await this.#operational(),
+				})
+				await this.#publish({
+					event: 'tally',
+					arm: '2b-a',
+					quarter,
+					path: join(this.#directory, 'progress.json'),
+				})
+			}
+			await this.#publish()
+		} finally {
+			this.#tallyDuration += performance.now() - started
+		}
+	}
+
+	async #operational(): Promise<JSONRecord> {
+		const value = await this.checkpoint()
+		if (!isRecord(value)) throw new StudyError('CUSTODY', 'Missing operational progress.')
+		const output = valueToWire({
+			budget: value.budget,
+			progress: value.progress,
+			failures: value.failures,
+			readers: value.readers,
+		})
+		if (!isBoundedJSONRecord(output))
+			throw new StudyError('CUSTODY', 'Invalid operational progress.')
+		return output
+	}
+
+	async #publish(notice?: JSONRecord): Promise<void> {
+		const path = join(this.#directory, 'progress.json')
+		const part = join(this.#directory, 'progress-' + randomUUID() + '.part')
+		const bytes = encodeStudyJSON(
+			valueToWire({
+				label: 'progress, no verdict',
+				arms: this.#armResults,
+				quarters: this.#quarterResults,
+				operational: await this.#operational(),
+				cost: this.progressCost(),
+			}),
+		)
+		try {
+			await writeStudyBytes(part, bytes)
+			await rename(part, path)
+		} finally {
+			await rm(part, { force: true })
+		}
+		if (notice !== undefined) await this.#ports.progress?.(notice)
+	}
+
+	async #checkpoint(stage?: string): Promise<void> {
+		const readers = await this.readers()
 		const receipts = await this.receipts()
+		this.#ports.progress?.({
+			event: 'progress',
+			stage: stage ?? receipts.at(-1)?.arm ?? 'starting',
+			completedTrials: receipts.filter((receipt) => receipt.status === 'sealed').length,
+			failedTrials: receipts.filter(
+				(receipt) => receipt.status !== 'sealed' || receipt.failures > 0,
+			).length,
+			readerFailures: readers.reduce((sum, reader) => sum + reader.failed, 0),
+			scheduledTrials:
+				buildDecisionStudyScenarios(this.#plan.messages).length * DECISION_STUDY_ARMS.length,
+		})
+		const stopped = readers.filter((reader) => reader.stopped)
+		if (stopped.length > 0) {
+			if (!existsSync(join(this.#directory, 'checkpoint.json')))
+				await writeStudyBytes(
+					join(this.#directory, 'checkpoint.json'),
+					encodeStudyJSON(await this.checkpoint()),
+				)
+			if (!existsSync(join(this.#directory, 'stop.json')))
+				await writeStudyBytes(
+					join(this.#directory, 'stop.json'),
+					encodeStudyJSON(
+						valueToWire({
+							reason: 'Initial reader failure rate exceeded the declared stop threshold.',
+							readers: stopped,
+						}),
+					),
+				)
+			throw new StudyError(
+				'FAULT',
+				'Initial reader failure rate exceeded the declared stop threshold.',
+			)
+		}
+		const main = this.#plan.messages.filter((entry) => entry.population === 'main').length
 		if (
 			main === 0 ||
 			!DECISION_STUDY_ARMS.every(
@@ -784,10 +1064,7 @@ export class DecisionStudyRun {
 
 	async receipts(): Promise<readonly DecisionStudyReceipt[]> {
 		const scenarios = buildDecisionStudyScenarios(this.#plan.messages)
-		const schedule = buildStudySchedule(
-			buildDecisionStudyDefinition(scenarios.map((entry) => entry.id)),
-			scenarios,
-		)
+		const schedule = buildDecisionStudySchedule(scenarios)
 		const receipts: DecisionStudyReceipt[] = []
 		for (const trial of schedule) {
 			const path = join(this.#directory, `${trial.id}.json`)
@@ -811,14 +1088,70 @@ export class DecisionStudyRun {
 
 	async checkpoint(): Promise<JSONValue> {
 		const receipts = await this.receipts()
+		const sealed: StudySealedResult[] = []
+		for (const receipt of receipts) {
+			if (receipt.status !== 'sealed') continue
+			const result = await this.#read(join(this.#directory, receipt.trial))
+			if (result.status !== 'sealed' || result.seal.id !== receipt.seal)
+				throw new StudyError('CUSTODY', 'Checkpoint custody failed.')
+			sealed.push(result)
+		}
+		const budget = Object.fromEntries(
+			['calls', 'bytes', 'tokens'].map((dimension) => {
+				const ceiling =
+					dimension === 'calls'
+						? DECISION_STUDY_BOUNDS.trial.calls
+						: dimension === 'bytes'
+							? DECISION_STUDY_BOUNDS.trial.bytes
+							: DECISION_STUDY_BOUNDS.trial.tokens
+				return [
+					dimension,
+					receipts.every((receipt) => receipt.status !== 'interrupted') &&
+						sealed.every((result) =>
+							result.attempts.every((attempt) => {
+								const usage = attempt.observations.flatMap((observation) => observation.usage)
+								return (
+									usage.reduce(
+										(sum, item) =>
+											sum +
+											(dimension === 'calls'
+												? item.calls
+												: dimension === 'bytes'
+													? (item.bytes ?? DECISION_STUDY_BOUNDS.request.bytes)
+													: (item.tokens ?? DECISION_STUDY_BOUNDS.request.tokens)),
+										0,
+									) <= ceiling
+								)
+							}),
+						),
+				]
+			}),
+		)
+		const started = (await stat(join(this.#directory, 'plan.json'))).birthtimeMs
+		const elapsed = Math.max(0, Date.now() - started)
+		const executedTrials = receipts.filter((receipt) => receipt.status !== 'unexecuted').length
+		const scheduledTrials =
+			buildDecisionStudyScenarios(this.#plan.messages).length * DECISION_STUDY_ARMS.length
 		return valueToWire({
 			identity: this.#plan.identity,
 			node: process.version,
 			receipts,
 			failures: receipts.reduce((sum, receipt) => sum + receipt.failures, 0),
-			scheduled: this.#plan.messages.length * 8,
+			scheduled: this.#plan.messages.length * DECISION_STUDY_ARMS.length,
 			terminated: receipts.reduce((sum, receipt) => sum + receipt.cases.length, 0),
 			bounds: DECISION_STUDY_BOUNDS,
+			budget,
+			readers: await this.readers(),
+			progress: {
+				executedTrials,
+				scheduledTrials,
+				elapsed,
+				trialsPerSecond: elapsed > 0 ? (executedTrials * 1000) / elapsed : null,
+				projectedFinish:
+					executedTrials > 0
+						? new Date(started + (elapsed * scheduledTrials) / executedTrials).toISOString()
+						: null,
+			},
 		})
 	}
 
@@ -830,10 +1163,7 @@ export class DecisionStudyRun {
 			)
 		const receipts = await this.receipts()
 		const scenarios = buildDecisionStudyScenarios(this.#plan.messages)
-		const schedule = buildStudySchedule(
-			buildDecisionStudyDefinition(scenarios.map((scenario) => scenario.id)),
-			scenarios,
-		)
+		const schedule = buildDecisionStudySchedule(scenarios)
 		const terminal = parseJSON(await readFile(join(this.#directory, 'terminal.json'), 'utf8'))
 		const digest = hashStudyBytes(await readFile(join(this.#directory, 'plan.json')))
 		const expected = hashStudyBytes(
@@ -841,6 +1171,7 @@ export class DecisionStudyRun {
 				valueToWire({
 					...this.#plan,
 					resampling: DECISION_STUDY_RESAMPLING,
+					absolute: DECISION_STUDY_ABSOLUTE,
 					bar: DECISION_STUDY_BAR,
 				}),
 			),
@@ -860,7 +1191,7 @@ export class DecisionStudyRun {
 		for (const receipt of receipts) {
 			await this.#verify(receipt.trial)
 			if (receipt.status !== 'sealed') continue
-			const result = await readStudyResult(join(this.#directory, receipt.trial))
+			const result = await this.#read(join(this.#directory, receipt.trial))
 			if (result.status !== 'sealed') throw new StudyError('CUSTODY', 'The trial lost its seal.')
 			results.push(result)
 		}
@@ -871,10 +1202,7 @@ export class DecisionStudyRun {
 		if (reason.length === 0)
 			throw new StudyError('CONFIG', 'Name why the remaining horizon is unexecuted.')
 		const scenarios = buildDecisionStudyScenarios(this.#plan.messages)
-		const schedule = buildStudySchedule(
-			buildDecisionStudyDefinition(scenarios.map((scenario) => scenario.id)),
-			scenarios,
-		)
+		const schedule = buildDecisionStudySchedule(scenarios)
 		for (const trial of schedule) {
 			if (existsSync(join(this.#directory, `${trial.id}.json`))) continue
 			const directory = join(this.#directory, trial.id)
@@ -883,7 +1211,7 @@ export class DecisionStudyRun {
 					.find((scenario) => scenario.id === trial.scenario)
 					?.goals.map((goal) => goal.id) ?? []
 			if (existsSync(join(directory, 'seal.json'))) {
-				const result = await readStudyResult(directory)
+				const result = await this.#read(directory)
 				if (result.status === 'sealed') {
 					await this.#retain(trial, cases, result)
 					continue
@@ -898,7 +1226,6 @@ export class DecisionStudyRun {
 					existsSync(directory) || existsSync(join(this.#directory, `${trial.id}.started.json`))
 						? 'interrupted'
 						: 'unexecuted',
-				duration: 0,
 				failures: 1,
 			})
 		}
@@ -912,33 +1239,248 @@ export class DecisionStudyRun {
 		)
 	}
 
+	/** Verifies the caller's report population against the immutable plan receipt. */
+	async validate(plan: DecisionStudyPlan): Promise<void> {
+		const expected = encodeStudyJSON(
+			valueToWire({
+				...plan,
+				resampling: DECISION_STUDY_RESAMPLING,
+				absolute: DECISION_STUDY_ABSOLUTE,
+				bar: DECISION_STUDY_BAR,
+			}),
+		)
+		if (
+			hashStudyBytes(expected) !==
+			hashStudyBytes(await readFile(join(this.#directory, 'plan.json')))
+		)
+			throw new StudyError('CUSTODY', 'The report plan differs from the frozen plan.')
+	}
+
+	/** Opens measurements only after the complete horizon passes the results guard. */
+	async measure(): Promise<
+		ReadonlyArray<DecisionStudyReceipt & { readonly operational: JSONRecord }>
+	> {
+		const results = await this.results()
+		const measured: Array<DecisionStudyReceipt & { readonly operational: JSONRecord }> = []
+		for (const receipt of await this.receipts()) {
+			const result = results.find((entry) => entry.manifest.schedule[0]?.id === receipt.trial)
+			const directory = join(this.#directory, receipt.trial)
+			if (result !== undefined) {
+				const evidence = await this.#evidence(result)
+				measured.push({
+					...receipt,
+					operational: measureDecisionStudyEvidence(
+						Object.values(evidence).flat(),
+						result.attempts.flatMap((attempt) =>
+							attempt.observations.flatMap((observation) => observation.usage),
+						),
+					),
+				})
+			} else if (
+				receipt.status === 'interrupted' &&
+				existsSync(join(directory, 'execution', 'manifest.json'))
+			) {
+				const progress = await readStudyProgress(directory, receipt.cases[0], async (targets) =>
+					targets.map((target) => measureDecisionStudyEvidence(target.evidence, [])),
+				)
+				const values = progress.trials.flatMap((trial) =>
+					trial.goals.flatMap((goal) => (isRecord(goal.projection) ? [goal.projection] : [])),
+				)
+				measured.push({
+					...receipt,
+					operational: {
+						...Object.fromEntries(
+							[
+								'measurements',
+								'timings',
+								'choice',
+								'fill',
+								'remainder',
+								'roundTimings',
+								'extraTimings',
+							].map((name) => [
+								name,
+								values.flatMap((value) => (Array.isArray(value[name]) ? value[name] : [])),
+							]),
+						),
+						initialCalls: values.reduce(
+							(sum, value) =>
+								sum + (typeof value.initialCalls === 'number' ? value.initialCalls : 0),
+							0,
+						),
+						continuationCalls: values.reduce(
+							(sum, value) =>
+								sum + (typeof value.continuationCalls === 'number' ? value.continuationCalls : 0),
+							0,
+						),
+						usage: [],
+						calls: null,
+						bytes: null,
+						tokens: null,
+					},
+				})
+			} else measured.push({ ...receipt, operational: {} })
+		}
+		return measured
+	}
+
+	/** Reads initial failure status without opening score or timing products. */
+	async readers() {
+		const rows: Array<{ readonly arm: string; readonly result: DecisionModelResult }> = []
+		for (const receipt of await this.receipts()) {
+			if (receipt.status !== 'sealed') continue
+			const result = await this.#read(join(this.#directory, receipt.trial))
+			if (result.status !== 'sealed') throw new StudyError('CUSTODY', 'The trial lost its seal.')
+			const evidence = await this.#evidence(result)
+			for (const row of Object.values(evidence).flat())
+				if (row.event === 'initial' && isDecisionStudyResult(row.value))
+					rows.push({ arm: receipt.arm, result: row.value })
+		}
+		return summarizeDecisionStudyReaders(rows)
+	}
+
+	/** Warms a changed model in its own sealed, separately budgeted trial. */
+	async #warmup(
+		manifest: StudyManifest,
+		provider: DecisionStudyProvider,
+		route: string,
+		signal: AbortSignal,
+	): Promise<void> {
+		const model = provider.models[route]
+		const selected = manifest.schedule[0]
+		const recipe = this.#plan.recipes[0]
+		if (model === undefined || selected === undefined || recipe === undefined)
+			throw new StudyError('CONFIG', 'Missing warm-up identity.')
+		if (this.#loaded === model.name) return
+		const directory = join(this.#directory, 'warmups', selected.id)
+		const goal = { id: 'warmup', input: 'M3 fixed warm-up.' }
+		const definition = {
+			...manifest.definition,
+			scenarios: ['warmup'],
+			arms: [selected.arm],
+			order: [[selected.arm]],
+		}
+		const scenarios = [{ id: 'warmup', goals: [goal] }]
+		const trial = buildStudySchedule(definition, scenarios)[0]
+		if (trial === undefined) throw new StudyError('CONFIG', 'Missing warm-up schedule.')
+		const record = { bytes: 2097152, calls: 1, duration: 180000 }
+		const warm: StudyManifest = {
+			...manifest,
+			id: manifest.id + '-warmup',
+			definition,
+			scenarios,
+			selection: { trial: trial.id, goals: undefined, seed: undefined },
+			schedule: [trial],
+			bounds: {
+				request: DECISION_STUDY_BOUNDS.request,
+				goal: { ...DECISION_STUDY_BOUNDS.request, bytes: 2097152 },
+				trial: { ...DECISION_STUDY_BOUNDS.request, bytes: 4194304, duration: 240000 },
+				series: { ...DECISION_STUDY_BOUNDS.request, bytes: 8388608, duration: 240000 },
+			},
+			record,
+		}
+		const store = new StudyResultStore({ directory, manifest: warm })
+		await mkdir(join(this.#directory, 'warmups'), { recursive: true })
+		await store.create()
+		const destination = await store.exchanges(trial, {
+			phase: 'declaration',
+			trial: trial.id,
+			version: provider.version,
+			models: { reader: model },
+			metadata: { calls: 8, bytes: 1048576, duration: 30000 },
+			record,
+			goals: [goal.id],
+			configuration: manifest.identity.profile,
+			maintenance: [],
+		})
+		try {
+			await new StudySeries({
+				manifest: warm,
+				store,
+				signal,
+				driver: new DecisionStudyDriver({
+					recipes: [recipe],
+					messages: [
+						{
+							truth: { id: goal.id, recipe, subject: {} },
+							message: goal.input,
+							population: 'outside',
+							metadata: {},
+						},
+					],
+					warmup: { previous: this.#loaded ?? null, model: model.name },
+					recorded: {
+						destination,
+						transport: buildDecisionStudyTransport(provider, route, signal),
+						model: model.name,
+					},
+				}),
+			}).execute()
+			await store.seal()
+			const result = await this.#read(directory)
+			if (
+				result.status !== 'sealed' ||
+				result.attempts.some(
+					(attempt) =>
+						attempt.failure !== undefined ||
+						attempt.observations.some((observation) => observation.failure !== undefined),
+				)
+			)
+				throw new StudyError('FAULT', 'Model warm-up failed operationally.')
+			this.#loaded = model.name
+		} catch (error) {
+			if (!existsSync(join(this.#directory, 'stop.json')))
+				await writeStudyBytes(
+					join(this.#directory, 'stop.json'),
+					encodeStudyJSON({ reason: 'Model warm-up failed operationally.' }),
+				)
+			throw error
+		}
+	}
+
+	/** Opens separately sealed load observations after the population horizon. */
+	async swaps(): Promise<JSONValue> {
+		await this.results()
+		const loads: JSONRecord[] = []
+		for (const receipt of await this.receipts()) {
+			const directory = join(this.#directory, 'warmups', receipt.trial)
+			if (!existsSync(join(directory, 'seal.json'))) continue
+			const result = await this.#read(directory)
+			if (result.status !== 'sealed') throw new StudyError('CUSTODY', 'Warm-up lost its seal.')
+			const evidence = await this.#evidence(result)
+			for (const row of Object.values(evidence).flat())
+				if (row.event === 'warmup' && isBoundedJSONRecord(row.value)) loads.push(row.value)
+		}
+		const swaps = loads.filter((load) => load.previous !== null)
+		return {
+			count: swaps.length,
+			duration: swaps.reduce(
+				(sum, load) => sum + (typeof load.duration === 'number' ? load.duration : 0),
+				0,
+			),
+			loads,
+			startup: loads.filter((load) => load.previous === null),
+		}
+	}
+
+	/** Distinguishes a fully completed run from an explicitly terminated remainder. */
+	async complete(): Promise<boolean> {
+		await this.results()
+		const terminal = parseJSON(await readFile(join(this.#directory, 'terminal.json'), 'utf8'))
+		return (
+			isRecord(terminal) &&
+			terminal.reason === undefined &&
+			!existsSync(join(this.#directory, 'stop.json')) &&
+			(await this.receipts()).every(
+				(receipt) => receipt.status === 'sealed' && receipt.failures === 0,
+			)
+		)
+	}
+
 	scorer(path: string, digest: string): void {
 		const scorers = this.#plan.identity.scorers
 		if (!isRecord(scorers) || scorers[path] !== digest)
 			throw new StudyError('CUSTODY', `Scorer ${path} differs from the pre-run freeze.`)
-	}
-
-	async #initial(
-		trial: StudyTrial,
-		schedule: readonly StudyTrial[],
-	): Promise<ReadonlyMap<string, DecisionModelResult> | undefined> {
-		if (trial.arm.endsWith('-a')) return new Map()
-		const source = schedule.find(
-			(entry) => entry.scenario === trial.scenario && entry.arm === `${trial.arm.slice(0, -1)}a`,
-		)
-		if (source === undefined) throw new StudyError('CONFIG', 'Person B has no paired person A.')
-		const receipt = (await this.receipts()).find((entry) => entry.trial === source.id)
-		if (receipt?.status !== 'sealed') return undefined
-		await this.#verify(source.id)
-		const result = await readStudyResult(join(this.#directory, source.id))
-		if (result.status !== 'sealed') return undefined
-		const evidence = await collectStudyEvidence(result)
-		const rows = evidence[source.id] ?? []
-		return new Map(
-			rows.flatMap((row) =>
-				row.event === 'initial' && isDecisionStudyResult(row.value) ? [[row.goal, row.value]] : [],
-			),
-		)
 	}
 
 	async #retain(
@@ -946,24 +1488,7 @@ export class DecisionStudyRun {
 		cases: readonly string[],
 		result: StudySealedResult,
 	): Promise<void> {
-		const evidence = await collectStudyEvidence(result)
-		const timings = Object.values(evidence)
-			.flat()
-			.flatMap((row) =>
-				row.event === 'timing' && isRecord(row.value) && typeof row.value.automatic === 'number'
-					? [row.value.automatic]
-					: [],
-			)
 		const observations = result.attempts.flatMap((attempt) => attempt.observations)
-		const usage = observations.flatMap((observation) => observation.usage)
-		const rows = Object.values(evidence).flat()
-		const requestRows = rows.filter((row) => row.event === 'request')
-		const initialCalls = requestRows.filter((row) => {
-			const initial = rows.findIndex(
-				(entry) => entry.goal === row.goal && entry.event === 'initial',
-			)
-			return initial >= 0 && rows.indexOf(row) < initial
-		}).length
 		await this.#write({
 			trial: trial.id,
 			arm: trial.arm,
@@ -971,44 +1496,11 @@ export class DecisionStudyRun {
 			cases,
 			status: 'sealed',
 			seal: result.seal.id,
-			duration: result.attempts.reduce((sum, attempt) => sum + attempt.duration, 0),
 			failures:
 				result.attempts.filter((attempt) => attempt.failure !== undefined).length +
 				observations.filter((observation) => observation.failure !== undefined).length,
-			operational: valueToWire({
-				automatic: timings.length === 0 ? null : summarizeDecisionStudyTiming(timings),
-				timings,
-				usage,
-				initialCalls,
-				continuationCalls: requestRows.length - initialCalls,
-				roundTimings: rows.flatMap((row) =>
-					row.event === 'trace' &&
-					isRecord(row.value) &&
-					isRecord(row.value.timing) &&
-					typeof row.value.timing.round === 'number'
-						? [row.value.timing.round]
-						: [],
-				),
-				extraTimings: rows.flatMap((row) =>
-					row.event === 'trace' &&
-					isRecord(row.value) &&
-					isRecord(row.value.timing) &&
-					typeof row.value.timing.extra === 'number'
-						? [row.value.timing.extra]
-						: [],
-				),
-				calls: usage.reduce((sum, item) => sum + item.calls, 0),
-				bytes: usage.every((item) => item.bytes !== undefined)
-					? usage.reduce((sum, item) => sum + (item.bytes ?? 0), 0)
-					: null,
-				tokens: usage.every((item) => item.tokens !== undefined)
-					? usage.reduce((sum, item) => sum + (item.tokens ?? 0), 0)
-					: null,
-				custodyBytes: result.seal.files.reduce((sum, file) => sum + file.bytes, 0),
-			}),
 		})
 	}
-
 	async #write(receipt: DecisionStudyReceipt): Promise<void> {
 		await writeStudyBytes(
 			join(this.#directory, `${receipt.trial}.json`),
@@ -1020,10 +1512,40 @@ export class DecisionStudyRun {
 		)
 	}
 
+	async #read(directory: string): Promise<Awaited<ReturnType<typeof readStudyResult>>> {
+		const cached = this.#cache.get(directory)
+		if (cached !== undefined) return cached
+		const started = performance.now()
+		const result = await readStudyResult(directory)
+		this.#custody += performance.now() - started
+		this.#reads.set(directory, (this.#reads.get(directory) ?? 0) + 1)
+		if (result.status === 'sealed') this.#cache.set(directory, result)
+		return result
+	}
+
+	async #evidence(result: StudySealedResult) {
+		const cached = this.#evidences.get(result)
+		if (cached !== undefined) return cached
+		const started = performance.now()
+		const evidence = await collectStudyEvidence(result)
+		this.#custody += performance.now() - started
+		this.#evidences.set(result, evidence)
+		return evidence
+	}
+
+	/** Opens custody measurements only after the complete horizon. */
+	async custody(): Promise<{
+		readonly reads: Readonly<Record<string, number>>
+		readonly duration: number
+	}> {
+		await this.results()
+		return { reads: Object.fromEntries(this.#reads), duration: this.#custody }
+	}
+
 	async #verify(id: string): Promise<void> {
 		const receipt = (await this.receipts()).find((entry) => entry.trial === id)
 		if (receipt?.status !== 'sealed') return
-		const result = await readStudyResult(join(this.#directory, id))
+		const result = await this.#read(join(this.#directory, id))
 		if (result.status !== 'sealed' || receipt.seal !== result.seal.id)
 			throw new StudyError('CUSTODY', 'The completed trial differs from its immutable receipt.')
 	}
@@ -1038,7 +1560,6 @@ export function isDecisionStudyReceipt(value: unknown): value is DecisionStudyRe
 		isString(value.scenario) &&
 		arrayOf(isString)(value.cases) &&
 		['sealed', 'interrupted', 'unexecuted'].includes(String(value.status)) &&
-		typeof value.duration === 'number' &&
 		typeof value.failures === 'number' &&
 		(value.seal === undefined || isString(value.seal))
 	)
@@ -1244,7 +1765,10 @@ export function createDecisionStudyFixtureReader(
 			const reply =
 				isRecord(request.schema.properties) && Object.hasOwn(request.schema.properties, 'recipe')
 					? '{"recipe":"loan"}'
-					: '{"amount":50000,"income":120000,"years":null,"collateral":null}'
+					: isRecord(request.schema.properties) &&
+						  Object.hasOwn(request.schema.properties, 'collateral')
+						? '{"amount":50000,"income":120000,"years":null,"collateral":null}'
+						: '{"amount":50000,"income":120000,"years":null}'
 			await context.evidence.append({ event: 'hand-response', goal, value: reply })
 			return reply
 		},
@@ -1621,7 +2145,10 @@ export class DecisionStudyPlain {
 		if (!isBoundedJSONRecord(subject))
 			throw new StudyError('CONFIG', 'The control basis is not JSON.')
 		const asks = held.questions.flatMap((question: unknown) =>
-			isRecord(question) && isString(question.field) && !Object.hasOwn(answers, question.field)
+			isRecord(question) &&
+			question.fault === undefined &&
+			isString(question.field) &&
+			!Object.hasOwn(answers, question.field)
 				? [question.field]
 				: [],
 		)
@@ -1711,7 +2238,7 @@ export class DecisionStudyRecordedSession implements StudySessionInterface {
 	}
 }
 
-/** Executes hand or frozen messages through the real model and person continuations. */
+/** Executes hand or frozen messages through the real model and A continuations. */
 export class DecisionStudySession implements StudySessionInterface {
 	readonly #options: DecisionStudyDriverOptions
 	readonly #arm: string
@@ -1726,7 +2253,6 @@ export class DecisionStudySession implements StudySessionInterface {
 		if (entry === undefined || goal.input !== entry.message)
 			throw new StudyError('CONFIG', 'The goal differs from its frozen message.')
 		const route = this.#arm.slice(0, -2)
-		const person = this.#arm.endsWith('-a') ? 'A' : 'B'
 		const reader =
 			route === 'interpret' || route === 'plain'
 				? undefined
@@ -1735,6 +2261,30 @@ export class DecisionStudySession implements StudySessionInterface {
 			throw new StudyError('CONFIG', 'Supply the declared reader.')
 		if (route === 'plain' && this.#options.plain === undefined)
 			throw new StudyError('CONFIG', 'Supply the frozen plain-rule adapter.')
+
+		if (this.#options.warmup !== undefined) {
+			if (reader === undefined)
+				throw new StudyError('CONFIG', 'Warm-up requires its declared reader.')
+			const started = performance.now()
+			try {
+				await reader.read({
+					system: 'Return a JSON object.',
+					user: 'M3 fixed warm-up.',
+					schema: {
+						type: 'object',
+						properties: { recipe: { type: 'string' } },
+						required: ['recipe'],
+						additionalProperties: false,
+					},
+				})
+				reader.check()
+				const value = { ...this.#options.warmup, duration: performance.now() - started }
+				await context.evidence.append({ event: 'warmup', goal: goal.id, value })
+				return { value, partial: false }
+			} finally {
+				await reader.close()
+			}
+		}
 		const model =
 			route === 'plain' && this.#options.plain !== undefined
 				? new DecisionStudyPlain(
@@ -1748,24 +2298,20 @@ export class DecisionStudySession implements StudySessionInterface {
 					})
 		try {
 			const started = performance.now()
-			const shared = this.#options.initial.get(entry.truth.id)
-			if (person === 'B' && shared === undefined)
-				throw new StudyError('CONFIG', 'Person B requires the sealed initial exchange.')
-			const initial = shared ?? (await model.decide(entry.message))
+			const initial = await model.decide(entry.message)
 			const automatic = performance.now() - started
-			reader?.check()
 			await context.evidence.append({
 				event: 'timing',
 				goal: goal.id,
-				value: shared === undefined ? { automatic } : { shared: true },
+				value: { automatic },
 			})
+			reader?.check()
 			await context.evidence.append({
 				event: 'initial',
 				goal: goal.id,
 				value: valueToWire(initial),
 			})
 			const trace = await continueDecisionStudy(model, initial, entry.truth, {
-				person,
 				outside: entry.population === 'outside',
 			})
 			reader?.check()
@@ -1780,8 +2326,9 @@ export class DecisionStudySession implements StudySessionInterface {
 				})),
 				timing: {
 					...trace.timing,
-					...(shared === undefined ? { automatic } : {}),
-					shared: shared !== undefined,
+					automatic,
+					// Retained trace field for frozen scorer compatibility; no sharing occurs.
+					shared: false,
 				},
 			})
 			await context.evidence.append({ event: 'trace', goal: goal.id, value })
@@ -1795,6 +2342,15 @@ export class DecisionStudySession implements StudySessionInterface {
 	close(): Promise<void> {
 		return Promise.resolve()
 	}
+}
+
+/** Builds the complete declared arm order for independently sealed trial selections. */
+export function buildDecisionStudySchedule(scenarios: readonly StudyScenario[]) {
+	const order = DECISION_STUDY_ARMS.map((arm) => arm.replace('/', '-').toLowerCase())
+	return buildStudySchedule(
+		buildDecisionStudyDefinition(scenarios.map((scenario) => scenario.id)),
+		scenarios,
+	).toSorted((left, right) => order.indexOf(left.arm) - order.indexOf(right.arm))
 }
 
 /** Builds the complete declared arm order for independently sealed trial selections. */
@@ -1842,6 +2398,7 @@ export class DecisionStudyReader {
 	}
 
 	async read(request: DecisionModelReaderRequest): Promise<string> {
+		const started = performance.now()
 		const body = JSON.stringify({
 			model: this.#model,
 			messages: [
@@ -1855,20 +2412,35 @@ export class DecisionStudyReader {
 			options: { temperature: 0, seed: 0, num_predict: 256, num_ctx: 4096 },
 			format: request.schema,
 		})
-		await this.#context.evidence.append({ event: 'request', goal: this.#goal, value: body })
-		const response = await this.#transport.fetch('agent', `${this.#url}/api/chat`, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body,
-			...(request.signal === undefined ? {} : { signal: request.signal }),
-		})
-		const raw = await response.text()
-		await this.#context.evidence.append({
-			event: 'response',
-			goal: this.#goal,
-			value: { status: response.status, raw },
-		})
-		return readDecisionStudyReply(raw)
+		try {
+			await this.#context.evidence.append({ event: 'request', goal: this.#goal, value: body })
+			const response = await this.#transport.fetch('agent', `${this.#url}/api/chat`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body,
+				...(request.signal === undefined ? {} : { signal: request.signal }),
+			})
+			const raw = await response.text()
+			await this.#context.evidence.append({
+				event: 'response',
+				goal: this.#goal,
+				value: { status: response.status, raw },
+			})
+			return readDecisionStudyReply(raw)
+		} finally {
+			await this.#context.evidence.append({
+				event: 'call',
+				goal: this.#goal,
+				value: {
+					role:
+						isRecord(request.schema.properties) &&
+						Object.hasOwn(request.schema.properties, 'recipe')
+							? 'choice'
+							: 'fill',
+					duration: performance.now() - started,
+				},
+			})
+		}
 	}
 
 	check(): void {
@@ -1918,17 +2490,13 @@ export function createDecisionStudyProtocolProvider(): DecisionStudyProvider {
 		version: '0.40.14',
 		models: {
 			'2b': { name: 'hand-2b', digest: 'a'.repeat(64) },
-			'4b': { name: 'hand-4b', digest: 'b'.repeat(64) },
 		},
 		fetch: async (_role, input, init) => {
 			const url = String(input)
 			if (url.endsWith('/api/version')) return Response.json({ version: '0.40.14' })
 			if (url.endsWith('/api/tags'))
 				return Response.json({
-					models: [
-						{ name: 'hand-2b', digest: 'a'.repeat(64) },
-						{ name: 'hand-4b', digest: 'b'.repeat(64) },
-					],
+					models: [{ name: 'hand-2b', digest: 'a'.repeat(64) }],
 				})
 			if (url.endsWith('/api/show'))
 				return Response.json({
@@ -1992,30 +2560,18 @@ export function assertDecisionStudyEndpoint(endpoint: string): void {
 		throw new Error('Use the dedicated daemon at http://127.0.0.1:11435.')
 }
 
-/** Collects only asked fields and, for person B, displayed incorrect fields. */
+/** Collects only asked fields from truth, never correcting an unasked displayed value. */
 export function buildDecisionStudyAnswers(
 	held: DecisionModelResult,
 	truth: DecisionStudyCase,
-	person: 'A' | 'B',
 ): JSONRecord {
 	const asked = held.questions.flatMap((question) =>
 		typeof question.field === 'string' && Object.hasOwn(truth.subject, question.field)
 			? [question.field]
 			: [],
 	)
-	const corrections =
-		person === 'B'
-			? held.basis
-					.filter(
-						(entry) =>
-							Object.hasOwn(truth.recipe.shape.properties, entry.name) &&
-							Object.hasOwn(truth.subject, entry.name) &&
-							JSON.stringify(entry.value) !== JSON.stringify(truth.subject[entry.name]),
-					)
-					.map((entry) => entry.name)
-			: []
 	return Object.fromEntries(
-		[...new Set([...asked, ...corrections])].flatMap((field) => {
+		[...new Set(asked)].flatMap((field) => {
 			const value = truth.subject[field]
 			return value === undefined ? [] : [[field, value]]
 		}),
@@ -2027,7 +2583,7 @@ export async function continueDecisionStudy(
 	model: Pick<DecisionModelInterface, 'decide' | 'answer'>,
 	initial: DecisionModelResult,
 	truth: DecisionStudyCase,
-	options: DecisionStudyPerson,
+	options: DecisionStudyContinuation = {},
 ): Promise<DecisionStudyTrace> {
 	const base = {
 		truth,
@@ -2049,7 +2605,7 @@ export async function continueDecisionStudy(
 		const round = performance.now() - started
 		if (final.status !== 'asked' || options.outside)
 			return { ...base, selection, final, timing: { round } }
-		const extraAnswers = buildDecisionStudyAnswers(final, truth, options.person)
+		const extraAnswers = buildDecisionStudyAnswers(final, truth)
 		if (Object.keys(extraAnswers).length === 0)
 			return { ...base, selection, final, timing: { round } }
 		const extraStarted = performance.now()
@@ -2063,7 +2619,7 @@ export async function continueDecisionStudy(
 			timing: { round, extra: performance.now() - extraStarted },
 		}
 	}
-	const supplied = buildDecisionStudyAnswers(initial, truth, options.person)
+	const supplied = buildDecisionStudyAnswers(initial, truth)
 	if (Object.keys(supplied).length === 0) return base
 	const final = await model.answer(initial, supplied)
 	return { ...base, final, supplied, timing: { round: performance.now() - started } }
@@ -2071,12 +2627,758 @@ export async function continueDecisionStudy(
 
 /** Declares paired reader and control arms before execution. */
 export const DECISION_STUDY_ARMS: readonly string[] = Object.freeze([
-	'2b/A',
-	'2b/B',
-	'4b/A',
-	'4b/B',
 	'interpret/A',
-	'interpret/B',
 	'plain/A',
-	'plain/B',
+	'2b/A',
 ])
+
+/** Opens every report with the declared scope and the older unmeasured-reader warning. */
+export const DECISION_STUDY_OPENING = Object.freeze([
+	'M3 covers 2b and the reader-free route only; plain is the control.',
+	'4b is unmeasured here. A host supplying 4b has only the older reading: 1.33 percent wrong, over the bar.',
+])
+
+/** Freezes exact one-sided readings independently of paired control resampling. */
+export const DECISION_STUDY_ABSOLUTE = Object.freeze({
+	confidence: 0.95,
+	wrongMaximum: 0.01,
+	roundMinimum: 0.95,
+	directMinimum: 0.4,
+	medianMaximum: 2000,
+	directions:
+		'Upper for wrong accepted and median; lower for within-one-round and direct correctness.',
+	rate: 'Exact one-sided binomial inversion (Clopper-Pearson).',
+	median: 'One-sided binomial order-statistic upper bound for the population median.',
+	limit:
+		'Bounds treat rows as independent; one writer, synthetic grids, and repeated styles limit that assumption.',
+})
+
+/** Sums binomial terms in log space, retaining tails beyond floating-point underflow. */
+export function computeDecisionStudyBinomial(k: number, n: number, p: number): number {
+	if (k < 0) return 0
+	if (k >= n || p === 0) return 1
+	if (p === 1) return 0
+	const base = n * Math.log1p(-p)
+	const result = Array.from({ length: k }, (_, index) => index + 1).reduce(
+		(state, index) => {
+			const logarithm =
+				state.logarithm + Math.log(n - index + 1) - Math.log(index) + Math.log(p) - Math.log1p(-p)
+			return { logarithm, sum: state.sum + Math.exp(logarithm) }
+		},
+		{ logarithm: base, sum: Math.exp(base) },
+	)
+	return Math.min(1, result.sum)
+}
+
+/** Inverts the exact binomial lower tail for a one-sided upper rate bound. */
+export function computeDecisionStudyUpper(successes: number, count: number): number {
+	if (count === 0 || successes === count) return 1
+	const interval = Array.from({ length: 64 }).reduce<{ low: number; high: number }>(
+		(range) => {
+			const middle = (range.low + range.high) / 2
+			return computeDecisionStudyBinomial(successes, count, middle) >
+				1 - DECISION_STUDY_ABSOLUTE.confidence
+				? { low: middle, high: range.high }
+				: { low: range.low, high: middle }
+		},
+		{ low: successes / count, high: 1 },
+	)
+	return interval.high
+}
+
+/** Reports exact one-sided rate bounds, including boundary counts. */
+export function computeDecisionStudyBounds(successes: number, count: number) {
+	if (
+		!Number.isSafeInteger(count) ||
+		!Number.isSafeInteger(successes) ||
+		count < 0 ||
+		successes < 0 ||
+		successes > count
+	)
+		throw new StudyError('CONFIG', 'Invalid binomial count.')
+	return {
+		count,
+		successes,
+		point: count === 0 ? null : successes / count,
+		lower: count === 0 ? 0 : 1 - computeDecisionStudyUpper(count - successes, count),
+		upper: computeDecisionStudyUpper(successes, count),
+	}
+}
+
+/** Reports the sample median and the smallest order statistic supporting its upper bound. */
+export function computeDecisionStudyMedian(values: readonly number[]) {
+	const sorted = [...values].sort((left, right) => left - right)
+	const count = sorted.length
+	const rank = Array.from({ length: count }, (_, index) => index + 1).find(
+		(index) =>
+			computeDecisionStudyBinomial(index - 1, count, 0.5) >= DECISION_STUDY_ABSOLUTE.confidence,
+	)
+	const middle = sorted[Math.floor(count / 2)]
+	const previous = sorted[Math.floor(count / 2) - 1]
+	return {
+		count,
+		median:
+			middle === undefined
+				? null
+				: count % 2 === 0 && previous !== undefined
+					? (previous + middle) / 2
+					: middle,
+		rank: rank ?? null,
+		upper: rank === undefined ? null : (sorted[rank - 1] ?? null),
+	}
+}
+
+/** Derives post-horizon costs and timings from complete evidence rows. */
+export function measureDecisionStudyEvidence(
+	rows: readonly StudyEvidence[],
+	usage: readonly StudyUsage[],
+): JSONRecord {
+	const timingRows = rows.filter(
+		(row) =>
+			row.event === 'timing' && isRecord(row.value) && typeof row.value.automatic === 'number',
+	)
+	const measurements = timingRows.flatMap((row) => {
+		if (!isRecord(row.value) || typeof row.value.automatic !== 'number') return []
+		const calls = rows
+			.slice(0, rows.indexOf(row))
+			.filter((entry) => entry.goal === row.goal && entry.event === 'call')
+		const choice = calls.flatMap((entry) =>
+			isRecord(entry.value) &&
+			entry.value.role === 'choice' &&
+			typeof entry.value.duration === 'number'
+				? [entry.value.duration]
+				: [],
+		)
+		const fill = calls.flatMap((entry) =>
+			isRecord(entry.value) &&
+			entry.value.role === 'fill' &&
+			typeof entry.value.duration === 'number'
+				? [entry.value.duration]
+				: [],
+		)
+		return [
+			{
+				id: row.goal,
+				automatic: row.value.automatic,
+				choice,
+				fill,
+				remainder: Math.max(
+					0,
+					row.value.automatic - [...choice, ...fill].reduce((sum, value) => sum + value, 0),
+				),
+			},
+		]
+	})
+	const requestRows = rows.filter((row) => row.event === 'request')
+	const initialCalls = requestRows.filter((row) => {
+		const initial = rows.findIndex(
+			(entry) => entry.goal === row.goal && (entry.event === 'initial' || entry.event === 'timing'),
+		)
+		return initial >= 0 && rows.indexOf(row) < initial
+	}).length
+	return {
+		measurements,
+		timings: measurements.map((entry) => entry.automatic),
+		choice: measurements.flatMap((entry) => entry.choice),
+		fill: measurements.flatMap((entry) => entry.fill),
+		remainder: measurements.map((entry) => entry.remainder),
+		usage: valueToWire(usage),
+		initialCalls,
+		continuationCalls: requestRows.length - initialCalls,
+		...Object.fromEntries(
+			['round', 'extra'].map((stage) => [
+				stage + 'Timings',
+				rows.flatMap((row) =>
+					row.event === 'trace' &&
+					isRecord(row.value) &&
+					isRecord(row.value.timing) &&
+					typeof row.value.timing[stage] === 'number'
+						? [row.value.timing[stage]]
+						: [],
+				),
+			]),
+		),
+		calls: usage.reduce((sum, item) => sum + item.calls, 0),
+		bytes: usage.every((item) => item.bytes !== undefined)
+			? usage.reduce((sum, item) => sum + (item.bytes ?? 0), 0)
+			: null,
+		tokens: usage.every((item) => item.tokens !== undefined)
+			? usage.reduce((sum, item) => sum + (item.tokens ?? 0), 0)
+			: null,
+	}
+}
+
+/** Holds the design session's two reader-failure thresholds. */
+export const DECISION_STUDY_READER_WARNING = 0.05
+export const DECISION_STUDY_READER_STOP = 0.25
+
+/** Counts only initial reader status, grouping the reasons the contract actually distinguishes. */
+export function summarizeDecisionStudyReaders(
+	rows: ReadonlyArray<{ readonly arm: string; readonly result: DecisionModelResult }>,
+) {
+	return ['2b-a'].map((arm) => {
+		const selected = rows.filter((row) => row.arm === arm)
+		const failed = selected.flatMap((row) =>
+			row.result.reader?.status === 'failed' ? [row.result.reader.reason] : [],
+		)
+		const kinds = Object.fromEntries(
+			[...new Set(failed)].map((reason) => [
+				reason,
+				failed.filter((value) => value === reason).length,
+			]),
+		)
+		const rate = selected.length === 0 ? 0 : failed.length / selected.length
+		return {
+			arm,
+			count: selected.length,
+			failed: failed.length,
+			rate,
+			kinds,
+			warning: rate > DECISION_STUDY_READER_WARNING,
+			stopped: rate > DECISION_STUDY_READER_STOP,
+		}
+	})
+}
+
+/** Holds one scored row without interpreting an outside scorer's opaque return. */
+export interface DecisionStudyReportRow {
+	readonly id: string
+	readonly recipe: string
+	readonly population: string
+	readonly metadata: JSONRecord
+	readonly arm: string
+	readonly operational: boolean
+	readonly readerFailure: string | null
+	readonly output: JSONValue
+}
+
+/** Selects automatic measurements by case identity, preserving confirmed rows only in the companion reading. */
+export function selectDecisionStudyTiming(
+	receipts: readonly DecisionStudyReceipt[],
+	arm: string,
+	ids: ReadonlySet<string>,
+): readonly number[] {
+	return receipts
+		.filter((receipt) => receipt.arm === arm)
+		.flatMap((receipt) =>
+			isRecord(receipt.operational) && Array.isArray(receipt.operational.measurements)
+				? receipt.operational.measurements.flatMap((entry: unknown) =>
+						isRecord(entry) &&
+						typeof entry.id === 'string' &&
+						ids.has(entry.id) &&
+						typeof entry.automatic === 'number'
+							? [entry.automatic]
+							: [],
+					)
+				: [],
+		)
+}
+
+/** Uses the design session's verdict vocabulary without hiding an unsupported bound. */
+export function readDecisionStudyVerdict(
+	complete: boolean,
+	point: number | null,
+	bound: number | null,
+	threshold: number,
+	upper: boolean,
+): string {
+	if (!complete || point === null) return 'No reading'
+	if (upper ? point > threshold : point < threshold) return 'Missed'
+	if (bound !== null && (upper ? bound <= threshold : bound >= threshold)) return 'Met'
+	return 'Met on the point only'
+}
+
+/** Reports every absolute person-A bar separately on its declared denominator. */
+export function buildDecisionStudyBars(
+	rows: readonly DecisionStudyReportRow[],
+	receipts: readonly DecisionStudyReceipt[],
+	complete: boolean,
+): JSONRecord[] {
+	return ['2b-a', 'interpret-a'].flatMap((arm) => {
+		const main = rows.filter((row) => row.arm === arm && row.population === 'main')
+		const wrong = ['all', 'decision'].map((denominator) => {
+			const members = main.filter(
+				(row) => denominator === 'all' || row.metadata.outcome !== 'limit',
+			)
+			const bounds = computeDecisionStudyBounds(
+				members.filter((row) => readDecisionStudyOutcome(row.output).wrong === 1).length,
+				members.length,
+			)
+			return {
+				arm,
+				name: 'wrong accepted',
+				denominator,
+				...bounds,
+				threshold: DECISION_STUDY_ABSOLUTE.wrongMaximum,
+				verdict: readDecisionStudyVerdict(
+					complete && members.every((row) => !row.operational),
+					bounds.point,
+					bounds.upper,
+					DECISION_STUDY_ABSOLUTE.wrongMaximum,
+					true,
+				),
+			}
+		})
+		const decision = main.filter((row) => row.metadata.outcome !== 'limit')
+		const round = computeDecisionStudyBounds(
+			decision.filter((row) => readDecisionStudyOutcome(row.output).round === 1).length,
+			decision.length,
+		)
+		const within = {
+			arm,
+			name: 'within one round',
+			denominator: 'decision',
+			...round,
+			threshold: DECISION_STUDY_ABSOLUTE.roundMinimum,
+			verdict: readDecisionStudyVerdict(
+				complete && decision.every((row) => !row.operational),
+				round.point,
+				round.lower,
+				DECISION_STUDY_ABSOLUTE.roundMinimum,
+				false,
+			),
+		}
+		if (arm !== '2b-a') return [...wrong, within]
+		const direct = computeDecisionStudyBounds(
+			decision.filter((row) => readDecisionStudyOutcome(row.output).direct === 1).length,
+			decision.length,
+		)
+		const timing = computeDecisionStudyMedian(
+			selectDecisionStudyTiming(receipts, arm, new Set(main.map((row) => row.id))),
+		)
+		return [
+			...wrong,
+			within,
+			{
+				arm,
+				name: 'direct',
+				denominator: 'decision',
+				...direct,
+				threshold: DECISION_STUDY_ABSOLUTE.directMinimum,
+				verdict: readDecisionStudyVerdict(
+					complete && decision.every((row) => !row.operational),
+					direct.point,
+					direct.lower,
+					DECISION_STUDY_ABSOLUTE.directMinimum,
+					false,
+				),
+			},
+			{
+				arm,
+				name: 'automatic median',
+				denominator: 'all',
+				...timing,
+				scheduled: main.length,
+				...summarizeDecisionStudyComponents(receipts, arm, new Set(main.map((row) => row.id))),
+				threshold: DECISION_STUDY_ABSOLUTE.medianMaximum,
+				verdict: readDecisionStudyVerdict(
+					complete && main.every((row) => !row.operational) && timing.count === main.length,
+					timing.median,
+					timing.upper,
+					DECISION_STUDY_ABSOLUTE.medianMaximum,
+					true,
+				),
+			},
+		]
+	})
+}
+
+/** Aggregates a declared reading with paired case identities and recipe strata intact. */
+export function aggregateDecisionStudyPopulation(
+	plan: DecisionStudyPlan,
+	rows: readonly DecisionStudyReportRow[],
+	receipts: readonly DecisionStudyReceipt[],
+	includeConfirmed: boolean,
+	completeHorizon: boolean,
+) {
+	const main = rows.filter(
+		(row) => row.population === 'main' && (includeConfirmed || row.metadata.confirmed !== true),
+	)
+	const tables = DECISION_STUDY_ARMS.flatMap((label) => {
+		const arm = label.replace('/', '-').toLowerCase()
+		return ['all', 'decision'].map((denominator) => {
+			const members = main.filter(
+				(row) => row.arm === arm && (denominator === 'all' || row.metadata.outcome !== 'limit'),
+			)
+			const scores = members.flatMap((row) =>
+				isRecord(row.output) && isRecord(row.output.score) ? [row.output.score] : [],
+			)
+			return {
+				arm,
+				denominator,
+				count: members.length,
+				operational: members.filter((row) => row.operational).length,
+				readerFailures: members.filter((row) => row.readerFailure !== null).length,
+				categories: Object.fromEntries(
+					['direct', 'round', 'wrong', 'unresolved', 'limit'].map((category) => [
+						category,
+						scores.filter((score) => score.category === category).length,
+					]),
+				),
+				withinOneRound: scores.filter(
+					(score) => score.category === 'direct' || score.category === 'round',
+				).length,
+				directWrong: members.filter(
+					(row) =>
+						isRecord(row.output) &&
+						isRecord(row.output.initialScore) &&
+						row.output.initialScore.category === 'wrong',
+				).length,
+				introducedWrong: members.filter(
+					(row) =>
+						isRecord(row.output) &&
+						isRecord(row.output.score) &&
+						row.output.score.category === 'wrong' &&
+						isRecord(row.output.initialScore) &&
+						row.output.initialScore.category !== 'wrong',
+				).length,
+				diagnostics: Object.fromEntries(
+					['latent', 'survived', 'errors', 'invented', 'unsupported'].map((name) => [
+						name,
+						scores.reduce(
+							(sum, score) => sum + (Array.isArray(score[name]) ? new Set(score[name]).size : 0),
+							0,
+						),
+					]),
+				),
+				consequential: scores.filter((score) => score.consequential === true).length,
+				extra: {
+					right: scores.filter((score) => isRecord(score.extra) && score.extra.right === true)
+						.length,
+					wrong: scores.filter((score) => isRecord(score.extra) && score.extra.wrong === true)
+						.length,
+				},
+			}
+		})
+	})
+	const comparisons = ['2b-a'].flatMap((arm) =>
+		['interpret-a', 'plain-a'].map((control) => {
+			const pairs = plan.messages
+				.filter(
+					(entry) =>
+						entry.population === 'main' &&
+						entry.metadata.outcome !== 'limit' &&
+						(includeConfirmed || entry.metadata.confirmed !== true),
+				)
+				.map((entry) => ({
+					id: entry.truth.id,
+					recipe: entry.truth.recipe.id,
+					model: readDecisionStudyOutcome(
+						main.find((row) => row.arm === arm && row.id === entry.truth.id)?.output,
+					),
+					control: readDecisionStudyOutcome(
+						main.find((row) => row.arm === control && row.id === entry.truth.id)?.output,
+					),
+				}))
+			const timings = selectDecisionStudyTiming(
+				receipts,
+				arm,
+				new Set(main.filter((row) => row.arm === arm).map((row) => row.id)),
+			)
+			const timing = timings.length > 0 ? summarizeDecisionStudyTiming(timings) : null
+			const intervals = pairs.length > 0 ? computeDecisionStudyIntervals(pairs) : null
+			const complete =
+				completeHorizon &&
+				pairs.length > 0 &&
+				timings.length === main.filter((row) => row.arm === arm).length &&
+				main
+					.filter((row) => row.arm === arm || row.arm === control)
+					.every((row) => !row.operational)
+			return {
+				arm,
+				control,
+				count: pairs.length,
+				intervals,
+				scheduled: main.filter((row) => row.arm === arm).length,
+				timing,
+				complete,
+				beats:
+					complete &&
+					intervals !== null &&
+					isRecord(timing) &&
+					typeof timing.median === 'number' &&
+					meetsDecisionStudyBar(intervals, timing.median),
+			}
+		}),
+	)
+
+	return { tables, comparisons, bars: buildDecisionStudyBars(main, receipts, completeHorizon) }
+}
+
+/** States the limits required beside every bar reading. */
+export const DECISION_STUDY_LIMITS =
+	'The writer is not new; the grids are synthetic; announced distractors flatter a reader; flags were kept to a minority; recipes are far apart. Bounds treat rows as independent, which is a limit.'
+
+/** Requires every declared part before naming bar 2 met as a whole. */
+export function summarizeDecisionStudyBars(bars: readonly JSONRecord[]): JSONValue {
+	const verdict = bars.some((bar) => bar.verdict === 'No reading')
+		? 'No reading'
+		: bars.some((bar) => bar.verdict === 'Missed')
+			? 'Missed'
+			: bars.every((bar) => bar.verdict === 'Met')
+				? 'Met'
+				: 'Met on the point only'
+	const allRowsVerdict = bars.some((bar) => bar.allRowsVerdict === 'No reading')
+		? 'No reading'
+		: bars.some((bar) => bar.allRowsVerdict === 'Missed')
+			? 'Missed'
+			: bars.every((bar) => bar.allRowsVerdict === 'Met')
+				? 'Met'
+				: 'Met on the point only'
+	return {
+		verdict,
+		allRowsVerdict,
+		differs: verdict !== allRowsVerdict,
+		missed: bars
+			.filter((bar) => bar.verdict === 'Missed')
+			.map((bar) => ({
+				arm: bar.arm ?? null,
+				name: bar.name ?? null,
+				denominator: bar.denominator ?? null,
+			})),
+		line:
+			'Bar 2: ' +
+			verdict +
+			'; all rows: ' +
+			allRowsVerdict +
+			(verdict !== allRowsVerdict ? '; the verdicts differ.' : '.'),
+		limits: DECISION_STUDY_LIMITS,
+	}
+}
+
+/** Summarizes component wall clocks over the same case denominator as the median bar. */
+export function summarizeDecisionStudyComponents(
+	receipts: readonly DecisionStudyReceipt[],
+	arm: string,
+	ids: ReadonlySet<string>,
+): JSONRecord {
+	const measurements = receipts
+		.filter((receipt) => receipt.arm === arm)
+		.flatMap((receipt) =>
+			isRecord(receipt.operational) && Array.isArray(receipt.operational.measurements)
+				? receipt.operational.measurements.filter(
+						(entry: unknown) =>
+							isRecord(entry) && typeof entry.id === 'string' && ids.has(entry.id),
+					)
+				: [],
+		)
+	return {
+		...Object.fromEntries(
+			['choice', 'fill', 'remainder'].map((name) => {
+				const values = measurements.flatMap((entry: unknown) => {
+					if (!isRecord(entry)) return []
+					const value = entry[name]
+					return typeof value === 'number'
+						? [value]
+						: Array.isArray(value)
+							? value.filter((item: unknown): item is number => typeof item === 'number')
+							: []
+				})
+				return [name, values.length === 0 ? null : summarizeDecisionStudyTiming(values)]
+			}),
+		),
+		componentMethod:
+			'Components describe settled automatic decisions. Their medians need not sum to the whole-decide median. Loads are measured separately and never subtracted.',
+	}
+}
+
+/** Writes literal authorities for freeze tests without using population messages. */
+export async function createDecisionStudyInputFixture(directory: string): Promise<RunInput> {
+	await mkdir(directory, { recursive: true })
+	const truths = PREP_RECIPES.flatMap((recipe) =>
+		Array.from({ length: 600 }, (_, index) => ({
+			id: `${recipe.id}-${index}`,
+			recipe: recipe.id,
+			subject:
+				recipe.id === 'museum'
+					? { amount: 50000, records: 3, damage: 5 }
+					: recipe.id === 'laboratory'
+						? { hours: 10, training: 10, hazard: 0 }
+						: { pages: 100, price: 20, years: 100, fragility: 2 },
+			omitted: [],
+			outcome: 'approved',
+			style: 'ordinary',
+		})),
+	)
+	const packet = truths.map((truth) => ({ id: `packet-${truth.id}`, origin: truth.id }))
+	const outside = Array.from({ length: 60 }, (_, index) => {
+		const recipe = PREP_RECIPES[Math.floor(index / 20)]
+		if (recipe === undefined) throw new Error('Missing near fixture recipe.')
+		return {
+			id: `near-${index}`,
+			beside: recipe.id,
+			recipe: 'none',
+			expected: 'never decided',
+			denominator: 'apart',
+		}
+	})
+	const corpus: ReadonlyArray<{
+		readonly id: string
+		readonly message: string
+		readonly stratum: string
+		readonly reason?: string
+	}> = [
+		...packet.map((entry, index) => ({
+			id: entry.id,
+			message: 'A fixture request with no population wording.',
+			stratum: index === 1 ? 'contradicts' : 'settled',
+			...(index === 1 ? { reason: 'Mechanical fixture flag.' } : {}),
+		})),
+		...outside.map((entry) => ({
+			id: entry.id,
+			message: 'A fixture adjacent request.',
+			stratum: 'settled',
+		})),
+	]
+	const first = packet[0]
+	if (first === undefined) throw new Error('Missing fixture packet.')
+	const census = [{ id: first.id, reason: 'Confirmed fixture contradiction.' }]
+	const challenge = parseJSON(await readFile('tmp/m3-prep/challenge.json', 'utf8'))
+	if (!Array.isArray(challenge)) throw new Error('Missing challenge labels.')
+	const artifacts = {
+		truth: join(directory, 'truth.json'),
+		packet: join(directory, 'packet-map.json'),
+		outside: join(directory, 'near-domain-labels.json'),
+		challenge: join(directory, 'challenge.json'),
+		corpus: join(directory, 'corpus.jsonl'),
+		census: join(directory, 'ruled.jsonl'),
+		recipes: resolve('tmp/m3-prep/recipes.ts'),
+		readings: 'C:/Users/mikes/WebstormProjects/agent/tmp/learn/m3-readings.md',
+	}
+	await writeFile(artifacts.truth, JSON.stringify(truths))
+	await writeFile(artifacts.packet, JSON.stringify(packet))
+	await writeFile(artifacts.outside, JSON.stringify(outside))
+	await writeFile(artifacts.challenge, JSON.stringify(challenge))
+	await writeFile(artifacts.corpus, corpus.map((entry) => JSON.stringify(entry)).join('\n') + '\n')
+	await writeFile(artifacts.census, census.map((entry) => JSON.stringify(entry)).join('\n') + '\n')
+	const main: readonly DecisionStudyMessage[] = truths.map((truth, index) => {
+		const recipe = PREP_RECIPES.find((entry) => entry.id === truth.recipe)
+		const row = corpus[index]
+		if (recipe === undefined || row === undefined || !isBoundedJSONRecord(truth.subject))
+			throw new Error('Invalid fixture truth.')
+		const confirmed = census.find((entry) => entry.id === row.id)
+		return {
+			truth: { id: row.id, recipe, subject: truth.subject, omitted: truth.omitted },
+			message: row.message,
+			population: 'main',
+			metadata: {
+				outcome: truth.outcome,
+				style: truth.style,
+				stratum: confirmed === undefined ? row.stratum : 'contradicts',
+				confirmed: confirmed !== undefined,
+				...(confirmed === undefined
+					? typeof row.reason === 'string'
+						? { reason: row.reason }
+						: {}
+					: { reason: confirmed.reason }),
+				writer: {
+					stratum: row.stratum,
+					...(typeof row.reason === 'string' ? { reason: row.reason } : {}),
+				},
+			},
+		}
+	})
+	const near: readonly DecisionStudyMessage[] = outside.map((label) => {
+		const recipe = PREP_RECIPES.find((entry) => entry.id === label.beside)
+		const row = corpus.find((entry) => entry.id === label.id)
+		if (recipe === undefined || row === undefined) throw new Error('Invalid near fixture.')
+		return {
+			truth: { id: row.id, recipe, subject: {} },
+			message: row.message,
+			population: 'outside',
+			metadata: { ...label, stratum: row.stratum },
+		}
+	})
+	const challenges: readonly DecisionStudyMessage[] = challenge.map((label: unknown) => {
+		if (
+			!isBoundedJSONRecord(label) ||
+			typeof label.id !== 'string' ||
+			typeof label.message !== 'string'
+		)
+			throw new Error('Invalid challenge fixture.')
+		const recipe = PREP_RECIPES.find((entry) => entry.id === label.recipe)
+		if (recipe === undefined) throw new Error('Invalid challenge recipe.')
+		return {
+			truth: {
+				id: label.id,
+				recipe,
+				subject: isBoundedJSONRecord(label.subject) ? label.subject : {},
+			},
+			message: label.message,
+			population: 'challenge',
+			metadata: label,
+		}
+	})
+	const provider = createDecisionStudyProtocolProvider()
+	return {
+		plan: {
+			id: 'authority-fixture',
+			recipes: PREP_RECIPES,
+			identity: {},
+			messages: [...main, ...near, ...challenges],
+		},
+		provider: { url: provider.url, version: provider.version, models: provider.models },
+		vocabulary: {
+			actions: {},
+			domains: Object.fromEntries(PREP_RECIPES.map((recipe) => [recipe.id, recipe.words])),
+		},
+		artifacts,
+		scorers: [resolve('tmp/m3-prep/scorer.ts'), resolve('tmp/m3-scorer/scorer.ts')],
+		daemon: process.execPath,
+		rule: 'C:/Users/mikes/WebstormProjects/agent/tmp/learn/r2/rule.mjs',
+		capSeconds: 60,
+	}
+}
+
+/** Creates isolated all-wrong scorers and mixed-population hand trials for progress proofs. */
+export async function createDecisionStudyProgressFixture(directory: string, large: boolean) {
+	const first = join(directory, 'first.ts')
+	const second = join(directory, 'second.ts')
+	const calls = join(directory, 'scores.jsonl')
+	const code = `import { appendFileSync } from 'node:fs';\nexport function scoreTrace(t) { appendFileSync(${JSON.stringify(calls)}, JSON.stringify({id:t.truth.id})+'\\n'); return {category:'wrong',latent:[],survived:[],errors:[],invented:[],unsupported:[],consequential:false} }\nexport function computeTruth() {return null}\nexport function scoreOutside() {return {opaque:'outside'}}\n`
+	await writeFile(first, code)
+	await writeFile(second, "throw new Error('Second scorer must never load for progress')")
+	const hand = createDecisionStudyHandPlan()
+	const entry = hand.messages[0]
+	if (entry === undefined) throw new Error('Missing hand case.')
+	const messages = Array.from({ length: large ? 31 : 1 }, (_, index) => ({
+		...entry,
+		truth: { ...entry.truth, id: 'hand-' + index },
+		population: 'main' as const,
+		metadata: { outcome: 'approved' },
+	}))
+	const plan = {
+		...hand,
+		identity: {
+			tally: first,
+			scorers: {
+				[first]: createHash('sha256').update(code).digest('hex'),
+				[second]: createHash('sha256')
+					.update(await readFile(second))
+					.digest('hex'),
+			},
+		},
+		messages: large
+			? [
+					...messages,
+					{ ...entry, truth: { ...entry.truth, id: 'outside' }, population: 'outside' as const },
+					{
+						...entry,
+						truth: { ...entry.truth, id: 'challenge' },
+						population: 'challenge' as const,
+						metadata: { subject: entry.truth.subject },
+					},
+				]
+			: messages,
+	}
+	const ports = {
+		provider: createDecisionStudyProtocolProvider(),
+		plain: {
+			rule: await loadDecisionStudyRule(
+				'C:/Users/mikes/WebstormProjects/agent/tmp/learn/r2/rule.mjs',
+			),
+			vocabulary: { actions: {}, domains: { loan: ['loan'] } },
+		},
+	}
+	return { first, second, calls, plan, ports, directory: join(directory, 'run') }
+}
