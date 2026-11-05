@@ -25,6 +25,7 @@ A row leaves this list when a fix lands after M3 shows it costs decisions, or wh
 
 | Example message | What it does | Why it stays | Source |
 | --- | --- | --- | --- |
+| `We have export clearance`, `We have no export clearance` | asks, on both routes, with a boolean field or a 0/1 number | a yes/no fact in words has no number for the exact checks to find, and a yes/no reader isn't in M3. If this row is what costs bar 2, it goes to the user as an option with the numbers | the design session, on M3's grid |
 | `amount 50000 income 120000` | asks for both | `income` sits equally close to each number, so the tie rule refuses both | the design session, on the two laws |
 | `The rent is $3,875 a month for 6 months` | asks for the rent | `a` is a link only before an anchor, and `month` is not this recipe's `months` | the two laws, a right case lost |
 | `Pickup is on the 8th.` | asks an optional field | `8th` is undeclared where it was a foreign ordinal, so it raises a doubt | the two laws, a right case lost |
