@@ -1,11 +1,11 @@
-import type { JSONRecord, JSONValue, ObjectShape } from '@orkestrel/contract'
+import type { JSONRecord, JSONSchema, JSONValue, ObjectShape } from '@orkestrel/contract'
 import type { EmitterErrorHandler, EmitterHooks, EmitterInterface } from '@orkestrel/emitter'
-import type { Ambiguity, Entity, NumberRefusals } from '@orkestrel/interpret'
+import type { Ambiguity, Entity, InterpretErrorCode, NumberRefusals } from '@orkestrel/interpret'
 import type { Decision } from '@orkestrel/program'
 import type { QualificationDefinition } from '@orkestrel/qualifier'
 import type { RatingDefinition } from '@orkestrel/rater'
 import type { Expression, LogicalDefinition } from '@orkestrel/reason'
-import type { DECISION_MODEL_STATUSES } from './constants.js'
+import type { DECISION_MODEL_READER_CHECKS, DECISION_MODEL_STATUSES } from './constants.js'
 
 /**
  * Declares a decision's vocabulary, subject, rules, rating, and authority.
@@ -58,6 +58,7 @@ export interface DecisionModelRecipeInput {
  */
 export interface DecisionModelOptions {
 	readonly recipes: readonly DecisionModelRecipe[]
+	readonly reader?: DecisionModelReaderFunction
 	readonly on?: EmitterHooks<DecisionModelEventMap>
 	readonly error?: EmitterErrorHandler
 }
@@ -94,6 +95,9 @@ export interface DecisionModelResult {
 	readonly answers: JSONRecord
 	readonly basis: readonly Entity[]
 	readonly refusals?: NumberRefusals
+	readonly normalized?: string
+	readonly fault?: DecisionModelFault
+	readonly reader?: DecisionModelReaderResult
 	readonly questions: readonly Ambiguity[]
 	readonly reasons: readonly string[]
 	readonly decision?: Decision
@@ -101,7 +105,7 @@ export interface DecisionModelResult {
 }
 
 /**
- * Defines message decisions and validated continuations without a reader.
+ * Defines message decisions and validated continuations with optional host proposals.
  * @example
  * const model: DecisionModelInterface = createDecisionModel({ recipes: [recipe] })
  * await model.decide('loan: amount 50000, income 120000, years 3')
@@ -110,9 +114,17 @@ export interface DecisionModelResult {
 export interface DecisionModelInterface {
 	readonly emitter: EmitterInterface<DecisionModelEventMap>
 	/** Resolves a message to a decision, questions, or refusal reasons. */
-	decide(message: unknown, selection?: DecisionModelSelection): Promise<DecisionModelResult>
+	decide(
+		message: unknown,
+		selection?: DecisionModelSelection,
+		options?: DecisionModelCallOptions,
+	): Promise<DecisionModelResult>
 	/** Rebuilds an asked result using validated answers and the original message. */
-	answer(held: unknown, answers: unknown): Promise<DecisionModelResult>
+	answer(
+		held: unknown,
+		answers: unknown,
+		options?: DecisionModelCallOptions,
+	): Promise<DecisionModelResult>
 	/** Releases program and observer resources. */
 	destroy(): void
 }
@@ -123,3 +135,116 @@ export interface DecisionModelInterface {
  * const status: DecisionModelStatus = 'asked'
  */
 export type DecisionModelStatus = (typeof DECISION_MODEL_STATUSES)[number]
+
+/**
+ * Supplies a shape-derived request to a host's proposal reader.
+ * @example Reader request
+ * ```ts
+ * import type { DecisionModelReaderRequest } from '@orkestrel/learn'
+ *
+ * const request: DecisionModelReaderRequest = {
+ * 	system: 'Copy stated values.',
+ * 	user: 'amount 50',
+ * 	schema: {},
+ * }
+ * ```
+ */
+export interface DecisionModelReaderRequest {
+	readonly system: string
+	readonly user: string
+	readonly schema: JSONSchema
+	readonly signal?: AbortSignal
+}
+
+/**
+ * Lets a host propose JSON text without deciding the request.
+ * @example Host reader
+ * ```ts
+ * import type { DecisionModelReaderFunction } from '@orkestrel/learn'
+ *
+ * const reader: DecisionModelReaderFunction = async () => '{"amount":25}'
+ * ```
+ */
+export type DecisionModelReaderFunction = (request: DecisionModelReaderRequest) => Promise<string>
+
+/**
+ * Supplies caller-owned cancellation for one model operation.
+ * @example Cancel a call
+ * ```ts
+ * import type { DecisionModelCallOptions } from '@orkestrel/learn'
+ *
+ * const controller = new AbortController()
+ * const options: DecisionModelCallOptions = { signal: controller.signal }
+ * ```
+ */
+export interface DecisionModelCallOptions {
+	readonly signal?: AbortSignal
+}
+
+/**
+ * Carries the interpreter's coded refusal beside the model's reasons.
+ * @example Read a text refusal
+ * ```ts
+ * import type { DecisionModelFault } from '@orkestrel/learn'
+ *
+ * const fault: DecisionModelFault = { code: 'TEXT_LIMIT' }
+ * ```
+ */
+export interface DecisionModelFault {
+	readonly code: Extract<InterpretErrorCode, 'TEXT_LIMIT'>
+}
+
+/**
+ * Names the exact checks that can refuse a reader's field proposal.
+ * @example Name a failed check
+ * ```ts
+ * import type { DecisionModelReaderCheck } from '@orkestrel/learn'
+ *
+ * const check: DecisionModelReaderCheck = 'appears'
+ * ```
+ */
+export type DecisionModelReaderCheck = (typeof DECISION_MODEL_READER_CHECKS)[number]
+
+/**
+ * Records a declared field's failed checks, with an empty list when none failed.
+ * @example Read field evidence
+ * ```ts
+ * import type { DecisionModelReaderField } from '@orkestrel/learn'
+ *
+ * const field: DecisionModelReaderField = { field: 'amount', failures: ['appears'] }
+ * ```
+ */
+export interface DecisionModelReaderField {
+	readonly field: string
+	readonly failures: readonly DecisionModelReaderCheck[]
+}
+
+/**
+ * Records a reader's checked fields or a preview of its failure on every outcome.
+ * @example Read a failure
+ * ```ts
+ * import type { DecisionModelReaderResult } from '@orkestrel/learn'
+ *
+ * const reader: DecisionModelReaderResult = { status: 'failed', reason: 'Unavailable', fields: [] }
+ * ```
+ */
+export type DecisionModelReaderResult =
+	| { readonly status: 'read'; readonly fields: readonly DecisionModelReaderField[] }
+	| {
+			readonly status: 'failed'
+			readonly reason: string
+			readonly fields: readonly DecisionModelReaderField[]
+	  }
+
+/**
+ * Holds an owned proposal after the host reply crosses its contract.
+ * @example Read an admitted proposal
+ * ```ts
+ * import type { DecisionModelProposalResult } from '@orkestrel/learn'
+ *
+ * const proposal: DecisionModelProposalResult = { status: 'read', value: { amount: 25 } }
+ * ```
+ */
+export type DecisionModelProposalResult =
+	| { readonly status: 'read'; readonly value: JSONRecord }
+	| { readonly status: 'failed'; readonly reason: string }

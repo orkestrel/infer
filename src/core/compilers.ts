@@ -1,5 +1,6 @@
 import type { Recipe } from '@orkestrel/interpret'
 import type { DecisionModelRecipe, DecisionModelRecipeInput } from './types.js'
+import type { ObjectShape } from '@orkestrel/contract'
 import { createQualificationDefinition, createRuling } from '@orkestrel/qualifier'
 import { buildLineDefinition, buildRatingDefinition } from '@orkestrel/rater'
 import {
@@ -11,12 +12,42 @@ import {
 	createRule,
 } from '@orkestrel/reason'
 import { DECISION_MODEL_CONCLUSION_PREFIX } from './constants.js'
-import { arrayOf, cloneJSONRecord, isError, isRecord, isString } from '@orkestrel/contract'
+import {
+	arrayOf,
+	cloneJSONRecord,
+	isError,
+	isRecord,
+	isString,
+	nullableShape,
+	objectShape,
+} from '@orkestrel/contract'
 import { isRecipe, tokenize } from '@orkestrel/interpret'
 import { isQualificationDefinition } from '@orkestrel/qualifier'
 import { isRatingDefinition } from '@orkestrel/rater'
 import { isContractShape, isLogicalDefinition, scanShape } from '@orkestrel/reason'
 import { DecisionModelError, isDecisionModelError } from './errors.js'
+
+/**
+ * Makes every recipe field required and nullable in the reader's proposal.
+ * @example Compile a proposal shape
+ * ```ts
+ * import { createContract, numberShape, objectShape } from '@orkestrel/contract'
+ * import { compileDecisionModelProposal } from '@orkestrel/learn'
+ *
+ * const shape = objectShape({ amount: numberShape() })
+ * createContract(compileDecisionModelProposal(shape)).is({ amount: null }) // true
+ * ```
+ */
+export function compileDecisionModelProposal(shape: ObjectShape): ObjectShape {
+	return objectShape(
+		Object.fromEntries(
+			Object.entries(shape.properties).map(([key, field]) => [
+				key,
+				nullableShape(field.category === 'optional' ? field.inner : field),
+			]),
+		),
+	)
+}
 
 /**
  * Compiles an authoring declaration into qualification, rating, and authority definitions.

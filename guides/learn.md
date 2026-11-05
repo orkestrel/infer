@@ -4,7 +4,7 @@
 
 A decision model reads a message against an explicitly authored recipe. It returns a decision and its basis, questions about missing or invalid inputs, or reasons it could not decide. The public import is `@orkestrel/learn`. The package remains unpublished.
 
-The recipe declares its vocabulary, input shape, eligibility rules, rulings, rating, and authority. The model derives field anchors and the family's execution definitions; it supplies no domain rules. It runs without a language-model reader and makes no claim of training or calibrated probabilities.
+The recipe declares its vocabulary, input shape, eligibility rules, rulings, rating, and authority. The model derives field anchors and the family's execution definitions; it supplies no domain rules. With no reader supplied, interpretation reads alone. An optional asynchronous host function proposes values through the same calls. The package takes no provider dependency and makes no claim of training or calibrated probabilities.
 
 ## Declare an equipment loan
 
@@ -89,41 +89,266 @@ Reasons preserve the author's messages for met findings and authority limits. Co
 
 When a read refuses numbers, an asked or undecided result carries interpret's optional `refusals` record with the numeric occurrences and their reasons. Its `items` are bounded, and `omitted` counts the remaining occurrences. A decided result, or a result produced before reading, carries no record. Answers read the original message again, so an answered field can remain in a later asked result's record; a held record is never used as input. The record adds no questions, reasons, or basis values and changes no decision.
 
-The record's `start` and `end` address normalized text, obtained with `createNormalizer().normalize(message).text`, rather than the original message. A logged JSON result and the person's answer form a labelled example; the package stores and sends nothing.
+The record's `start` and `end` address the accompanying `normalized` text. Slice that string to locate an occurrence. Both `normalized` and `refusals` are absent when there is no refusal record. A logged JSON result and the person's answer form a labelled example; the package stores and sends nothing.
 
-Both operations return promises. Unreadable message, selection, held-result, or answer data resolves to refusal reasons. Messages longer than interpret's `INTERPRET_TEXT_LIMIT`, measured in UTF-16 units, return `undecided` with an empty message and a sentence naming the limit. This applies to automatic selection, explicit selection, and held messages passed to `answer`; messages exactly at the limit read normally. Invalid recipes throw `DecisionModelError` at construction. Recipe words must be usable single tokens; aliases must name declared fields without assigning the same alias to different fields. A recipe requires qualification, a nonempty rating, and an authority. Observe completed operations through `emitter` or the `on` creation hooks; call `destroy` when finished.
+Both operations return promises. Unreadable message, selection, held-result, or answer data resolves to refusal reasons. Caller cancellation is the exception: `decide(message, selection, { signal })` and `answer(held, answers, { signal })` reject with the signal's reason, including before the host starts or while it never settles. An aborted call emits no completed operation. Aborting after completion does not change its result. There is no package timeout.
+
+Messages longer than interpret's `INTERPRET_TEXT_LIMIT`, measured in UTF-16 units, return `undecided` with an empty message, a sentence naming the limit, and `fault: { code: 'TEXT_LIMIT' }`. The coded record is absent on other results. This applies to automatic selection, explicit selection, and held messages passed to `answer`; messages exactly at the limit read normally. Invalid recipes throw `DecisionModelError` at construction. Recipe words must be usable single tokens; aliases must name declared fields without assigning the same alias to different fields. A recipe requires qualification, a nonempty rating, and an authority. Observe completed operations through `emitter` or the `on` creation hooks; call `destroy` when finished.
+
+## Supply a reader
+
+The host function receives `system`, `user`, `schema`, and the caller's optional `signal`, and returns JSON text. Its provider and any cache belong to the host. This deterministic function illustrates the boundary without calling a provider; use the equipment-loan recipe above.
+
+```ts
+import { createDecisionModel } from '@orkestrel/learn'
+
+const model = createDecisionModel({
+	recipes: [recipe],
+	reader: async () => '{"amount":50000,"income":120000,"years":3,"collateral":null}',
+})
+try {
+	const result = await model.decide('loan: amount 50000, income 120000, years 3', {
+		recipe: 'loan',
+	})
+	console.log(result.decision, result.reader?.status) // approved read
+	console.log(result.basis.find((entity) => entity.name === 'amount')?.provenance.category) // proposed
+} finally {
+	model.destroy()
+}
+```
+
+Explicit selection skips the choice call. Otherwise the reader sees each recipe's id, name, and field list; its choice must agree with the interpreter's recipe. Disagreement or no interpreted recipe asks which request applies, including none. A failed choice falls back to interpretation without making a fill call.
+
+A fill lists the recipe name, each field and its description, and the message. The schema requires every field and makes each nullable, including optional fields. Replies must be JSON text within the interpretation limit and satisfy the strict contract and depth limit. A failed function or unreadable reply falls back to interpretation. Every result with a supplied reader carries `reader`: `read` with a field's `failures`, or `failed` with a bounded failure preview and no field findings. An early refusal that prevented a call records that the reader was not invoked. No reader means no record.
+
+A numeric proposal must appear exactly in the number read; two fields sharing a value need two occurrences. If every supporting occurrence is flagged suspect or changed, the field asks. Different numeric values from the two readers also ask. A reader's null preserves an interpreted value; otherwise a required null asks, while an optional null takes its declared default only when the typed check permits it. That check removes proposal-claimed values and the reader's foreign, reference, unit, yearish, phone, weak, and loose occurrences, then asks about an unreadable number, a number without a value, or a value within the shape's inclusive bounds. It uses no word rule or inferred field kind. Nonnumeric proposals have no exact check and ask.
+
+Accepted proposals carry `{ category: 'proposed', detail: 'reader' }` in `basis`. Exact occurrence checks do not prove that a number describes the proposed field. Show the values beside questions so a person can correct them. A validated answer resolves its field. Answering reads the original message through the host reader again and ignores held reader evidence and proposed values. The reply can differ and introduce new questions; a host wanting one reply per message can cache in its own reader function.
+
+## Reader request
+
+```ts
+import type { DecisionModelReaderRequest } from '@orkestrel/learn'
+
+const request: DecisionModelReaderRequest = {
+	system: 'Copy stated values.',
+	user: 'amount 50',
+	schema: {},
+}
+```
+
+## Host reader
+
+```ts
+import type { DecisionModelReaderFunction } from '@orkestrel/learn'
+
+const reader: DecisionModelReaderFunction = async () => '{"amount":25}'
+```
+
+## Cancel a call
+
+```ts
+import type { DecisionModelCallOptions } from '@orkestrel/learn'
+
+const controller = new AbortController()
+const options: DecisionModelCallOptions = { signal: controller.signal }
+```
+
+## Read a text refusal
+
+```ts
+import type { DecisionModelFault } from '@orkestrel/learn'
+
+const fault: DecisionModelFault = { code: 'TEXT_LIMIT' }
+```
+
+## Name a failed check
+
+```ts
+import type { DecisionModelReaderCheck } from '@orkestrel/learn'
+
+const check: DecisionModelReaderCheck = 'appears'
+```
+
+## Read field evidence
+
+```ts
+import type { DecisionModelReaderField } from '@orkestrel/learn'
+
+const field: DecisionModelReaderField = { field: 'amount', failures: ['appears'] }
+```
+
+## Read a failure
+
+```ts
+import type { DecisionModelReaderResult } from '@orkestrel/learn'
+
+const reader: DecisionModelReaderResult = { status: 'failed', reason: 'Unavailable', fields: [] }
+```
+
+## Read an admitted proposal
+
+```ts
+import type { DecisionModelProposalResult } from '@orkestrel/learn'
+
+const proposal: DecisionModelProposalResult = { status: 'read', value: { amount: 25 } }
+```
+
+## Read the fill instruction
+
+```ts
+import { DECISION_MODEL_READER_PROMPT } from '@orkestrel/learn'
+
+DECISION_MODEL_READER_PROMPT.startsWith('You fill') // true
+```
+
+## Read the choice instruction
+
+```ts
+import { DECISION_MODEL_CHOICE_PROMPT } from '@orkestrel/learn'
+
+DECISION_MODEL_CHOICE_PROMPT.startsWith('You choose') // true
+```
+
+## Name an exact check
+
+```ts
+import { DECISION_MODEL_READER_CHECKS } from '@orkestrel/learn'
+
+DECISION_MODEL_READER_CHECKS.includes('appears') // true
+```
+
+## Check a proposal
+
+```ts
+import { numberShape, objectShape } from '@orkestrel/contract'
+import { scanNumbers } from '@orkestrel/interpret'
+import { scanDecisionModelProposal } from '@orkestrel/learn'
+
+const shape = objectShape({ amount: numberShape() })
+const fields = scanDecisionModelProposal(shape, { amount: 25 }, scanNumbers('amount 25'), [], {})
+fields[0]?.failures // []
+```
+
+## Preserve an interpreted value
+
+```ts
+import { matchesDecisionModelAgreement } from '@orkestrel/learn'
+
+matchesDecisionModelAgreement(null, {
+	name: 'amount',
+	value: 25,
+	confidence: 1,
+	provenance: { category: 'extracted' },
+}) // true
+```
+
+## Check a stated value
+
+```ts
+import { scanNumbers } from '@orkestrel/interpret'
+import { matchesDecisionModelNumber } from '@orkestrel/learn'
+
+matchesDecisionModelNumber(25, scanNumbers('amount 25')) // true
+```
+
+## Check shared values
+
+```ts
+import { scanNumbers } from '@orkestrel/interpret'
+import { matchesDecisionModelMultiplicity } from '@orkestrel/learn'
+
+matchesDecisionModelMultiplicity(25, { amount: 25, income: 25 }, scanNumbers('amount 25')) // false
+```
+
+## Check an empty optional
+
+```ts
+import { numberShape } from '@orkestrel/contract'
+import { scanNumbers } from '@orkestrel/interpret'
+import { hasDecisionModelRemainder } from '@orkestrel/learn'
+
+hasDecisionModelRemainder(numberShape({ min: 10 }), {}, scanNumbers('amount 25')) // true
+```
+
+## Check a current value
+
+```ts
+import { scanNumbers } from '@orkestrel/interpret'
+import { matchesDecisionModelRevision } from '@orkestrel/learn'
+
+matchesDecisionModelRevision(25, scanNumbers('amount 25')) // true
+```
+
+## Compile a proposal shape
+
+```ts
+import { createContract, numberShape, objectShape } from '@orkestrel/contract'
+import { compileDecisionModelProposal } from '@orkestrel/learn'
+
+const shape = objectShape({ amount: numberShape() })
+createContract(compileDecisionModelProposal(shape)).is({ amount: null }) // true
+```
+
+## Validate reader evidence
+
+```ts
+import { createContract } from '@orkestrel/contract'
+import { decisionModelReaderShape } from '@orkestrel/learn'
+
+createContract(decisionModelReaderShape).is({ status: 'read', fields: [] }) // true
+```
 
 ## Surface
 
 The following table is checked against the core declarations and their doc blocks:
 
-| Name                               | Kind      | Signature                                                                                                               | Summary                                                                                  |
-| ---------------------------------- | --------- | ----------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `DECISION_MODEL_STATUSES`          | const     | `readonly ["decided", "asked", "undecided"]`                                                                            | Lists the outcomes a decision model can return.                                          |
-| `DecisionModelStatus`              | type      | `(typeof DECISION_MODEL_STATUSES)[number]`                                                                              | Names the decision, clarification, or refusal outcome.                                   |
-| `buildDecisionModelReasons`        | function  | `(result: ProgramResult, faults?: readonly AuditFault[]) => readonly string[]`                                          | Describes the findings and authority limits that explain a program outcome.              |
-| `DecisionModel`                    | class     | `new (options: DecisionModelOptions) => DecisionModelInterface`                                                         | Composes message interpretation and decision rules without a language model.             |
-| `DecisionModelEventMap`            | type      | `{ readonly decide: readonly [result: DecisionModelResult]; readonly answer: readonly [result: DecisionModelResult]; }` | Names the completed model operations observers can receive.                              |
-| `DecisionModelInterface`           | interface | `{ emitter, decide(), answer(), destroy() }`                                                                            | Defines message decisions and validated continuations without a reader.                  |
-| `DECISION_MODEL_ERROR_BRAND`       | const     | `unique symbol`                                                                                                         | Identifies model errors across installed copies and module formats.                      |
-| `DecisionModelError`               | class     | `new (message: string) => DecisionModelError`                                                                           | Reports an invalid decision recipe before a model accepts messages.                      |
-| `DecisionModelOptions`             | interface | `{ recipes, on?, error? }`                                                                                              | Configures the decisions available to one model.                                         |
-| `DecisionModelRecipe`              | interface | `{ id, name, words, aliases?, shape, qualification, rating, authority }`                                                | Declares a decision's vocabulary, subject, rules, rating, and authority.                 |
-| `DecisionModelResult`              | interface | `{ status, message, recipe?, answers, basis, refusals?, questions, reasons, decision?, result? }`                       | Carries a decision, questions, or reasons no decision could be made.                     |
-| `DecisionModelSelection`           | interface | `{ recipe }`                                                                                                            | Selects a recipe explicitly, with `none` declining every recipe.                         |
-| `buildDecisionModelQuestions`      | function  | `(recipe: Recipe, faults: readonly AuditFault[]) => readonly Ambiguity[]`                                               | Converts reached subject faults into questions using the recipe's field descriptions.    |
-| `compileDecisionModelRecipe`       | function  | `(recipe: DecisionModelRecipe) => Recipe`                                                                               | Derives interpretation fields from the decision's shape and explicit vocabulary.         |
-| `createDecisionModel`              | function  | `(options: DecisionModelOptions) => DecisionModelInterface`                                                             | Creates a model from explicitly authored decision recipes.                               |
-| `isDecisionModelError`             | function  | `(value: unknown) => value is DecisionModelError`                                                                       | Checks whether an error carries the model definition error contract across copies.       |
-| `decisionModelResultContract`      | const     | `ContractInterface<unknown>`                                                                                            | Validates a model result after JSON transport without trusting its evidence as input.    |
-| `decisionModelResultShape`         | const     | `ContractShape`                                                                                                         | Describes the JSON decision result, including its replay inputs and evidence.            |
-| `DecisionModelRecipeInput`         | interface | `{ id, name, words, aliases?, shape, rules, total, limit }`                                                             | Declares a decision with one rated field and an explicit authority limit.                |
-| `DecisionModelRule`                | interface | `{ id, premises, effect, message }`                                                                                     | Declares a restriction or referral with its premises and authored message.               |
-| `DECISION_MODEL_CONCLUSION_PREFIX` | const     | `"@learn:rule:"`                                                                                                        | Names the reserved prefix for compiled rule conclusions.                                 |
-| `createRecipe`                     | function  | `(input: DecisionModelRecipeInput) => DecisionModelRecipe`                                                              | Creates a validated decision recipe from rules, one rated field, and an explicit limit.  |
-| `createRestriction`                | function  | `(id: string, premises: readonly Expression[], message: string) => DecisionModelRule`                                   | Creates a restriction from its premises and authored message.                            |
-| `createReferral`                   | function  | `(id: string, premises: readonly Expression[], message: string) => DecisionModelRule`                                   | Creates a referral from its premises and authored message.                               |
-| `compileRecipeDefinition`          | function  | `(input: DecisionModelRecipeInput) => DecisionModelRecipe`                                                              | Compiles an authoring declaration into qualification, rating, and authority definitions. |
+| Name                               | Kind      | Signature                                                                                                                                                                                                                                                                                                                   | Summary                                                                                  |
+| ---------------------------------- | --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `DECISION_MODEL_STATUSES`          | const     | `readonly ["decided", "asked", "undecided"]`                                                                                                                                                                                                                                                                                | Lists the outcomes a decision model can return.                                          |
+| `DecisionModelStatus`              | type      | `(typeof DECISION_MODEL_STATUSES)[number]`                                                                                                                                                                                                                                                                                  | Names the decision, clarification, or refusal outcome.                                   |
+| `buildDecisionModelReasons`        | function  | `(result: ProgramResult, faults?: readonly AuditFault[]) => readonly string[]`                                                                                                                                                                                                                                              | Describes the findings and authority limits that explain a program outcome.              |
+| `DecisionModel`                    | class     | `new (options: DecisionModelOptions) => DecisionModelInterface`                                                                                                                                                                                                                                                             | Composes interpretation, optional host proposals, and declared decision rules.           |
+| `DecisionModelEventMap`            | type      | `{ readonly decide: readonly [result: DecisionModelResult]; readonly answer: readonly [result: DecisionModelResult]; }`                                                                                                                                                                                                     | Names the completed model operations observers can receive.                              |
+| `DecisionModelInterface`           | interface | `{ emitter, decide(), answer(), destroy() }`                                                                                                                                                                                                                                                                                | Defines message decisions and validated continuations with optional host proposals.      |
+| `DECISION_MODEL_ERROR_BRAND`       | const     | `unique symbol`                                                                                                                                                                                                                                                                                                             | Identifies model errors across installed copies and module formats.                      |
+| `DecisionModelError`               | class     | `new (message: string) => DecisionModelError`                                                                                                                                                                                                                                                                               | Reports an invalid decision recipe before a model accepts messages.                      |
+| `DecisionModelOptions`             | interface | `{ recipes, reader?, on?, error? }`                                                                                                                                                                                                                                                                                         | Configures the decisions available to one model.                                         |
+| `DecisionModelRecipe`              | interface | `{ id, name, words, aliases?, shape, qualification, rating, authority }`                                                                                                                                                                                                                                                    | Declares a decision's vocabulary, subject, rules, rating, and authority.                 |
+| `DecisionModelResult`              | interface | `{ status, message, recipe?, answers, basis, refusals?, normalized?, fault?, reader?, questions, reasons, decision?, result? }`                                                                                                                                                                                             | Carries a decision, questions, or reasons no decision could be made.                     |
+| `DecisionModelSelection`           | interface | `{ recipe }`                                                                                                                                                                                                                                                                                                                | Selects a recipe explicitly, with `none` declining every recipe.                         |
+| `buildDecisionModelQuestions`      | function  | `(recipe: Recipe, faults: readonly AuditFault[]) => readonly Ambiguity[]`                                                                                                                                                                                                                                                   | Converts reached subject faults into questions using the recipe's field descriptions.    |
+| `compileDecisionModelRecipe`       | function  | `(recipe: DecisionModelRecipe) => Recipe`                                                                                                                                                                                                                                                                                   | Derives interpretation fields from the decision's shape and explicit vocabulary.         |
+| `createDecisionModel`              | function  | `(options: DecisionModelOptions) => DecisionModelInterface`                                                                                                                                                                                                                                                                 | Creates a model from explicitly authored decision recipes.                               |
+| `isDecisionModelError`             | function  | `(value: unknown) => value is DecisionModelError`                                                                                                                                                                                                                                                                           | Checks whether an error carries the model definition error contract across copies.       |
+| `decisionModelResultContract`      | const     | `ContractInterface<unknown>`                                                                                                                                                                                                                                                                                                | Validates a model result after JSON transport without trusting its evidence as input.    |
+| `decisionModelResultShape`         | const     | `ContractShape`                                                                                                                                                                                                                                                                                                             | Describes the JSON decision result, including its replay inputs and evidence.            |
+| `DecisionModelRecipeInput`         | interface | `{ id, name, words, aliases?, shape, rules, total, limit }`                                                                                                                                                                                                                                                                 | Declares a decision with one rated field and an explicit authority limit.                |
+| `DecisionModelRule`                | interface | `{ id, premises, effect, message }`                                                                                                                                                                                                                                                                                         | Declares a restriction or referral with its premises and authored message.               |
+| `DECISION_MODEL_CONCLUSION_PREFIX` | const     | `"@learn:rule:"`                                                                                                                                                                                                                                                                                                            | Names the reserved prefix for compiled rule conclusions.                                 |
+| `createRecipe`                     | function  | `(input: DecisionModelRecipeInput) => DecisionModelRecipe`                                                                                                                                                                                                                                                                  | Creates a validated decision recipe from rules, one rated field, and an explicit limit.  |
+| `createRestriction`                | function  | `(id: string, premises: readonly Expression[], message: string) => DecisionModelRule`                                                                                                                                                                                                                                       | Creates a restriction from its premises and authored message.                            |
+| `createReferral`                   | function  | `(id: string, premises: readonly Expression[], message: string) => DecisionModelRule`                                                                                                                                                                                                                                       | Creates a referral from its premises and authored message.                               |
+| `compileRecipeDefinition`          | function  | `(input: DecisionModelRecipeInput) => DecisionModelRecipe`                                                                                                                                                                                                                                                                  | Compiles an authoring declaration into qualification, rating, and authority definitions. |
+| `DecisionModelReaderRequest`       | interface | `{ system, user, schema, signal? }`                                                                                                                                                                                                                                                                                         | Supplies a shape-derived request to a host's proposal reader.                            |
+| `DecisionModelReaderFunction`      | type      | `(request: DecisionModelReaderRequest) => Promise<string>`                                                                                                                                                                                                                                                                  | Lets a host propose JSON text without deciding the request.                              |
+| `DecisionModelCallOptions`         | interface | `{ signal? }`                                                                                                                                                                                                                                                                                                               | Supplies caller-owned cancellation for one model operation.                              |
+| `DecisionModelFault`               | interface | `{ code }`                                                                                                                                                                                                                                                                                                                  | Carries the interpreter's coded refusal beside the model's reasons.                      |
+| `DecisionModelReaderCheck`         | type      | `(typeof DECISION_MODEL_READER_CHECKS)[number]`                                                                                                                                                                                                                                                                             | Names the exact checks that can refuse a reader's field proposal.                        |
+| `DecisionModelReaderField`         | interface | `{ field, failures }`                                                                                                                                                                                                                                                                                                       | Records a declared field's failed checks, with an empty list when none failed.           |
+| `DecisionModelReaderResult`        | type      | `{ readonly status: 'read'; readonly fields: readonly DecisionModelReaderField[]; } \| { readonly status: 'failed'; readonly reason: string; readonly fields: readonly DecisionModelReaderField[]; }`                                                                                                                       | Records a reader's checked fields or a preview of its failure on every outcome.          |
+| `DecisionModelProposalResult`      | type      | `{ readonly status: 'read'; readonly value: JSONRecord; } \| { readonly status: 'failed'; readonly reason: string; }`                                                                                                                                                                                                       | Holds an owned proposal after the host reply crosses its contract.                       |
+| `DECISION_MODEL_READER_PROMPT`     | const     | `"You fill a JSON object from one message. For each field, copy the number the message states for that field, or give null when the message does not state one. If the message changes a value, give the current value. Do not scale, convert, calculate, or estimate a number, and do not use one number for two fields."` | Copies the design's example-free field proposal instruction.                             |
+| `DECISION_MODEL_CHOICE_PROMPT`     | const     | `"You choose which request a message is about, from a closed list. Give the id of the one request the message asks for. Give none when the message asks for none of them, or when you cannot tell."`                                                                                                                        | Selects only a named request, as a proposal requiring recipe agreement.                  |
+| `DECISION_MODEL_READER_CHECKS`     | const     | `readonly ["appears", "unshared", "typed", "superseded", "disagreement", "nonnumeric", "missing"]`                                                                                                                                                                                                                          | Lists the exact checks that can refuse a proposed field.                                 |
+| `scanDecisionModelProposal`        | function  | `(shape: ObjectShape, proposal: JSONRecord, numbers: readonly ReadNumber[], assigned: readonly Entity[], answers: JSONRecord) => readonly DecisionModelReaderField[]`                                                                                                                                                       | Checks each proposed field against exact occurrences and the independent interpretation. |
+| `matchesDecisionModelAgreement`    | function  | `(value: JSONValue, entity: Entity \| undefined) => boolean`                                                                                                                                                                                                                                                                | Requires both readers to agree when both supply a value.                                 |
+| `matchesDecisionModelNumber`       | function  | `(value: number, numbers: readonly ReadNumber[]) => boolean`                                                                                                                                                                                                                                                                | Requires a proposal to equal an exact number read from the message.                      |
+| `matchesDecisionModelMultiplicity` | function  | `(value: number, proposal: JSONRecord, numbers: readonly ReadNumber[]) => boolean`                                                                                                                                                                                                                                          | Requires a distinct stated occurrence for each field sharing a proposed value.           |
+| `hasDecisionModelRemainder`        | function  | `(shape: NumberShape, proposal: JSONRecord, numbers: readonly ReadNumber[]) => boolean`                                                                                                                                                                                                                                     | Finds an unclaimed numeric occurrence that keeps an optional field uncertain.            |
+| `matchesDecisionModelRevision`     | function  | `(value: number, numbers: readonly ReadNumber[]) => boolean`                                                                                                                                                                                                                                                                | Requires at least one exact supporting occurrence without a superseded flag.             |
+| `compileDecisionModelProposal`     | function  | `(shape: ObjectShape) => ObjectShape`                                                                                                                                                                                                                                                                                       | Makes every recipe field required and nullable in the reader's proposal.                 |
+| `decisionModelReaderShape`         | const     | `ContractShape`                                                                                                                                                                                                                                                                                                             | Describes the reader's bounded per-field findings or failure preview.                    |
 
 ## Methods
 

@@ -1,8 +1,178 @@
-import type { AuditFault } from '@orkestrel/contract'
+import type {
+	AuditFault,
+	JSONRecord,
+	JSONValue,
+	NumberShape,
+	ObjectShape,
+} from '@orkestrel/contract'
+import type { DecisionModelReaderCheck, DecisionModelReaderField } from './types.js'
 import type { ProgramResult } from '@orkestrel/program'
-import type { Ambiguity, Recipe } from '@orkestrel/interpret'
+import type { Ambiguity, Entity, ReadNumber, Recipe } from '@orkestrel/interpret'
 import { createNarrator, findFieldDescription } from '@orkestrel/interpret'
 import { formatField } from '@orkestrel/reason'
+
+/**
+ * Checks each proposed field against exact occurrences and the independent interpretation.
+ * @example Check a proposal
+ * ```ts
+ * import { numberShape, objectShape } from '@orkestrel/contract'
+ * import { scanNumbers } from '@orkestrel/interpret'
+ * import { scanDecisionModelProposal } from '@orkestrel/learn'
+ *
+ * const shape = objectShape({ amount: numberShape() })
+ * const fields = scanDecisionModelProposal(shape, { amount: 25 }, scanNumbers('amount 25'), [], {})
+ * fields[0]?.failures // []
+ * ```
+ */
+export function scanDecisionModelProposal(
+	shape: ObjectShape,
+	proposal: JSONRecord,
+	numbers: readonly ReadNumber[],
+	assigned: readonly Entity[],
+	answers: JSONRecord,
+): readonly DecisionModelReaderField[] {
+	const claims = Object.fromEntries(
+		Object.entries(proposal).map(([field, value]) => {
+			const interpreted = assigned.find((entity) => entity.name === field)?.value
+			return [field, value ?? (typeof interpreted === 'number' ? interpreted : null)]
+		}),
+	)
+	return Object.entries(shape.properties).map(([field, declaration]) => {
+		const value = proposal[field]
+		const interpreted = assigned.find((entity) => entity.name === field)
+		const inner = declaration.category === 'optional' ? declaration.inner : declaration
+		const failures: DecisionModelReaderCheck[] = []
+		if (Object.hasOwn(answers, field)) return { field, failures }
+		if (value === null || value === undefined) {
+			if (interpreted !== undefined) return { field, failures }
+			if (declaration.category !== 'optional') failures.push('missing')
+			else if (inner.category === 'number' && hasDecisionModelRemainder(inner, proposal, numbers))
+				failures.push('typed')
+			return { field, failures }
+		}
+		if (typeof value !== 'number') failures.push('nonnumeric')
+		else {
+			if (!matchesDecisionModelNumber(value, numbers)) failures.push('appears')
+			if (!matchesDecisionModelMultiplicity(value, claims, numbers)) failures.push('unshared')
+			if (!matchesDecisionModelRevision(value, numbers)) failures.push('superseded')
+			if (!matchesDecisionModelAgreement(value, interpreted)) failures.push('disagreement')
+		}
+		return { field, failures }
+	})
+}
+
+/**
+ * Requires both readers to agree when both supply a value.
+ * @example Preserve an interpreted value
+ * ```ts
+ * import { matchesDecisionModelAgreement } from '@orkestrel/learn'
+ *
+ * matchesDecisionModelAgreement(null, {
+ * 	name: 'amount',
+ * 	value: 25,
+ * 	confidence: 1,
+ * 	provenance: { category: 'extracted' },
+ * }) // true
+ * ```
+ */
+export function matchesDecisionModelAgreement(
+	value: JSONValue,
+	entity: Entity | undefined,
+): boolean {
+	return value === null || entity === undefined || Object.is(value, entity.value)
+}
+
+/**
+ * Requires a proposal to equal an exact number read from the message.
+ * @example Check a stated value
+ * ```ts
+ * import { scanNumbers } from '@orkestrel/interpret'
+ * import { matchesDecisionModelNumber } from '@orkestrel/learn'
+ *
+ * matchesDecisionModelNumber(25, scanNumbers('amount 25')) // true
+ * ```
+ */
+export function matchesDecisionModelNumber(value: number, numbers: readonly ReadNumber[]): boolean {
+	return numbers.some((number) => number.value === value && number.unreadable === undefined)
+}
+
+/**
+ * Requires a distinct stated occurrence for each field sharing a proposed value.
+ * @example Check shared values
+ * ```ts
+ * import { scanNumbers } from '@orkestrel/interpret'
+ * import { matchesDecisionModelMultiplicity } from '@orkestrel/learn'
+ *
+ * matchesDecisionModelMultiplicity(25, { amount: 25, income: 25 }, scanNumbers('amount 25')) // false
+ * ```
+ */
+export function matchesDecisionModelMultiplicity(
+	value: number,
+	proposal: JSONRecord,
+	numbers: readonly ReadNumber[],
+): boolean {
+	return (
+		numbers.filter((number) => number.value === value && number.unreadable === undefined).length >=
+		Object.values(proposal).filter((candidate) => candidate === value).length
+	)
+}
+
+/**
+ * Finds an unclaimed numeric occurrence that keeps an optional field uncertain.
+ * @example Check an empty optional
+ * ```ts
+ * import { numberShape } from '@orkestrel/contract'
+ * import { scanNumbers } from '@orkestrel/interpret'
+ * import { hasDecisionModelRemainder } from '@orkestrel/learn'
+ *
+ * hasDecisionModelRemainder(numberShape({ min: 10 }), {}, scanNumbers('amount 25')) // true
+ * ```
+ */
+export function hasDecisionModelRemainder(
+	shape: NumberShape,
+	proposal: JSONRecord,
+	numbers: readonly ReadNumber[],
+): boolean {
+	const claimed = Object.values(proposal)
+	return numbers.some(
+		(number) =>
+			(number.value === undefined || !claimed.includes(number.value)) &&
+			number.foreign === undefined &&
+			number.reference === undefined &&
+			number.unit === undefined &&
+			number.yearish !== true &&
+			number.phone !== true &&
+			number.weak !== true &&
+			number.loose !== true &&
+			(number.unreadable !== undefined ||
+				number.value === undefined ||
+				((shape.min === undefined || number.value >= shape.min) &&
+					(shape.max === undefined || number.value <= shape.max))),
+	)
+}
+
+/**
+ * Requires at least one exact supporting occurrence without a superseded flag.
+ * @example Check a current value
+ * ```ts
+ * import { scanNumbers } from '@orkestrel/interpret'
+ * import { matchesDecisionModelRevision } from '@orkestrel/learn'
+ *
+ * matchesDecisionModelRevision(25, scanNumbers('amount 25')) // true
+ * ```
+ */
+export function matchesDecisionModelRevision(
+	value: number,
+	numbers: readonly ReadNumber[],
+): boolean {
+	return numbers.some(
+		(number) =>
+			number.value === value &&
+			number.unreadable === undefined &&
+			number.suspect !== true &&
+			number.changed !== true,
+	)
+}
 
 /**
  * Converts reached subject faults into questions using the recipe's field descriptions.

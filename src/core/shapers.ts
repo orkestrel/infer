@@ -7,10 +7,49 @@ import {
 	optionalShape,
 	recordShape,
 	stringShape,
+	unionShape,
 } from '@orkestrel/contract'
-import { ambiguityShape, entityShape, numberRefusalsShape } from '@orkestrel/interpret'
+import {
+	ambiguityShape,
+	entityShape,
+	INTERPRET_ERROR_CODES,
+	INTERPRET_TEXT_LIMIT,
+	numberRefusalsShape,
+} from '@orkestrel/interpret'
 import { DECISIONS, programResultShape } from '@orkestrel/program'
-import { DECISION_MODEL_STATUSES } from './constants.js'
+import { DECISION_MODEL_READER_CHECKS, DECISION_MODEL_STATUSES } from './constants.js'
+
+/**
+ * Describes the reader's bounded per-field findings or failure preview.
+ * @example Validate reader evidence
+ * ```ts
+ * import { createContract } from '@orkestrel/contract'
+ * import { decisionModelReaderShape } from '@orkestrel/learn'
+ *
+ * createContract(decisionModelReaderShape).is({ status: 'read', fields: [] }) // true
+ * ```
+ */
+export const decisionModelReaderShape: ContractShape = unionShape(
+	objectShape({
+		status: literalShape(['read']),
+		fields: arrayShape(
+			objectShape({
+				field: stringShape(),
+				failures: arrayShape(literalShape(DECISION_MODEL_READER_CHECKS)),
+			}),
+		),
+	}),
+	objectShape({
+		status: literalShape(['failed']),
+		reason: stringShape(),
+		fields: arrayShape(
+			objectShape({
+				field: stringShape(),
+				failures: arrayShape(literalShape(DECISION_MODEL_READER_CHECKS)),
+			}),
+		),
+	}),
+)
 
 /**
  * Describes the JSON decision result, including its replay inputs and evidence.
@@ -25,6 +64,13 @@ export const decisionModelResultShape: ContractShape = objectShape(
 		answers: recordShape(jsonShape()),
 		basis: arrayShape(entityShape),
 		refusals: optionalShape(numberRefusalsShape),
+		normalized: optionalShape(stringShape({ max: INTERPRET_TEXT_LIMIT })),
+		fault: optionalShape(
+			objectShape({
+				code: literalShape(INTERPRET_ERROR_CODES.filter((code) => code === 'TEXT_LIMIT')),
+			}),
+		),
+		reader: optionalShape(decisionModelReaderShape),
 		questions: arrayShape(ambiguityShape),
 		reasons: arrayShape(stringShape()),
 		decision: optionalShape(literalShape(DECISIONS)),

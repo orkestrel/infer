@@ -29,6 +29,17 @@ describe('model result contract', () => {
 				}),
 			).toBe(false)
 			expect(decisionModelResultContract.is({ ...asked, status: 'approved' })).toBe(false)
+			expect(
+				decisionModelResultContract.is({
+					...asked,
+					reader: { status: 'read', fields: [{ field: 'amount', failures: ['invented'] }] },
+				}),
+			).toBe(false)
+			expect(
+				decisionModelResultContract.is({ ...asked, reader: { status: 'failed', fields: [] } }),
+			).toBe(false)
+			expect(decisionModelResultContract.is({ ...asked, fault: { code: 'invented' } })).toBe(false)
+			expect(decisionModelResultContract.is({ ...asked, normalized: 3 })).toBe(false)
 			expect(decisionModelResultContract.is(null)).toBe(false)
 		} finally {
 			model.destroy()

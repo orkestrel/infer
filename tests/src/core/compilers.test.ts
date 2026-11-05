@@ -22,6 +22,27 @@ import {
 	DECISION_MODEL_INVALID_RECIPES,
 } from '../../setup.js'
 import { createAtom } from '@orkestrel/reason'
+import * as entry from '@src/core'
+import { createContract, compileSchema } from '@orkestrel/contract'
+
+describe('reader proposal compiler', () => {
+	it('requires every nullable field and preserves declared constraints', () => {
+		const compile = entry.compileDecisionModelProposal
+		const shape = compile(
+			objectShape({
+				amount: numberShape({ min: 1 }),
+				extra: optionalShape(numberShape(), { default: 0 }),
+			}),
+		)
+		const contract = createContract(shape)
+		expect(contract.is({ amount: 2, extra: null })).toBe(true)
+		expect(contract.is({ amount: null, extra: null })).toBe(true)
+		expect(contract.is({ amount: 2 })).toBe(false)
+		expect(contract.is({ amount: 0, extra: null })).toBe(false)
+		expect(contract.is({ amount: 2, extra: null, other: 5 })).toBe(false)
+		expect(compileSchema(shape)).toMatchObject({ required: ['amount', 'extra'] })
+	})
+})
 
 describe('authoring compiler', () => {
 	it('derives stable ids and labels and keeps each conclusion separate', () => {

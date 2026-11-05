@@ -19,6 +19,25 @@ await new GuideCommand({
 	const { describe, expect, it } = await import('vitest')
 
 	describe('guides', () => {
+		it('executes the Supply a reader example', async () => {
+			const recipe = createRecipe(createAuthoredLoanInput())
+			const model = createDecisionModel({
+				recipes: [recipe],
+				reader: async () => '{"amount":50000,"income":120000,"years":3,"collateral":null}',
+			})
+			try {
+				const result = await model.decide('loan: amount 50000, income 120000, years 3', {
+					recipe: 'loan',
+				})
+				expect(result.decision).toBe('approved')
+				expect(result.reader?.status).toBe('read')
+				expect(result.basis.find((entity) => entity.name === 'amount')?.provenance.category).toBe(
+					'proposed',
+				)
+			} finally {
+				model.destroy()
+			}
+		})
 		it('executes the Declare an equipment loan example', async () => {
 			const recipe = createRecipe(createAuthoredLoanInput())
 			const model = createDecisionModel({ recipes: [recipe] })

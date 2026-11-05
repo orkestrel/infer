@@ -1,4 +1,8 @@
 import type {
+	DecisionModelCallOptions,
+	DecisionModelProposalResult,
+	DecisionModelReaderFunction,
+	DecisionModelReaderResult,
 	DecisionModelEventMap,
 	DecisionModelInterface,
 	DecisionModelOptions,
@@ -6,7 +10,7 @@ import type {
 	DecisionModelSelection,
 } from './types.js'
 import type { EmitterInterface } from '@orkestrel/emitter'
-import type { JSONRecord } from '@orkestrel/contract'
+import type { JSONRecord, ObjectShape } from '@orkestrel/contract'
 import type {
 	Ambiguity,
 	Entity,
@@ -19,10 +23,16 @@ import type { Subject } from '@orkestrel/reason'
 import {
 	attempt,
 	cloneJSONRecord,
+	compileSchema,
+	createContract,
 	GUARD_DEPTH_LIMIT,
 	isArray,
 	isError,
 	matchesJSONDepth,
+	literalShape,
+	objectShape,
+	parseJSON,
+	preview,
 } from '@orkestrel/contract'
 import { Emitter } from '@orkestrel/emitter'
 import {
@@ -32,20 +42,27 @@ import {
 	createGenerator,
 	createInterpretContext,
 	createNormalizer,
+	createNarrator,
 	DEFAULT_INTERPRET_FLOOR,
 	findUnclaimedNumbers,
+	findFieldDescription,
 	INTERPRET_TEXT_LIMIT,
 	matchRecipe,
 	scanNumbers,
 } from '@orkestrel/interpret'
 import { buildProgramDefinition, createProgram, projectProgramResult } from '@orkestrel/program'
-import { compileDecisionModelRecipe } from './compilers.js'
-import { buildDecisionModelQuestions, buildDecisionModelReasons } from './helpers.js'
+import { compileDecisionModelProposal, compileDecisionModelRecipe } from './compilers.js'
+import {
+	buildDecisionModelQuestions,
+	buildDecisionModelReasons,
+	scanDecisionModelProposal,
+} from './helpers.js'
+import { DECISION_MODEL_CHOICE_PROMPT, DECISION_MODEL_READER_PROMPT } from './constants.js'
 import { decisionModelResultContract } from './contracts.js'
 import { DecisionModelError } from './errors.js'
 
 /**
- * Composes message interpretation and decision rules without a language model.
+ * Composes interpretation, optional host proposals, and declared decision rules.
  * @throws Thrown when recipes cannot define a valid decision model.
  * @example
  * const model = new DecisionModel({ recipes: [recipe] })
@@ -57,6 +74,7 @@ export class DecisionModel implements DecisionModelInterface {
 	readonly #programs = new Map<string, ProgramInterface>()
 	readonly #recipes: readonly Recipe[]
 	readonly #emitter: Emitter<DecisionModelEventMap>
+	readonly #reader: DecisionModelReaderFunction | undefined
 
 	constructor(options: DecisionModelOptions) {
 		const emitter = attempt(() => {
@@ -69,6 +87,7 @@ export class DecisionModel implements DecisionModelInterface {
 		if (!emitter.success) throw new DecisionModelError('The model options could not be read.')
 		this.#emitter = emitter.value
 		try {
+			this.#reader = options.reader
 			if (!isArray(options?.recipes) || options.recipes.length === 0)
 				throw new DecisionModelError('Declare at least one recipe in a recipes array.')
 			const recipes = options.recipes.map(compileDecisionModelRecipe)
@@ -104,25 +123,51 @@ export class DecisionModel implements DecisionModelInterface {
 	}
 
 	/** Resolves a message to a decision, questions, or refusal reasons. */
-	async decide(message: unknown, selection?: DecisionModelSelection): Promise<DecisionModelResult> {
-		if (this.#emitter.destroyed) return this.#refuse('', ['The model has been destroyed.'])
-		const outcome = attempt(() => this.#decide(message, selection))
-		const result = outcome.success
-			? outcome.value
-			: this.#refuse('', ['The message or selection could not be read.'])
-		this.#emitter.emit('decide', result)
-		return result
+	async decide(
+		message: unknown,
+		selection?: DecisionModelSelection,
+		options?: DecisionModelCallOptions,
+	): Promise<DecisionModelResult> {
+		const signal = options?.signal
+		signal?.throwIfAborted()
+		if (this.#emitter.destroyed)
+			return this.#record(this.#refuse('', ['The model has been destroyed.']))
+		try {
+			const result = this.#record(await this.#decide(message, selection, signal))
+			signal?.throwIfAborted()
+			this.#emitter.emit('decide', result)
+			return result
+		} catch {
+			signal?.throwIfAborted()
+			const result = this.#record(this.#refuse('', ['The message or selection could not be read.']))
+			this.#emitter.emit('decide', result)
+			return result
+		}
 	}
 
 	/** Rebuilds an asked result using validated answers and the original message. */
-	async answer(held: unknown, answers: unknown): Promise<DecisionModelResult> {
-		if (this.#emitter.destroyed) return this.#refuse('', ['The model has been destroyed.'])
-		const outcome = attempt(() => this.#answer(held, answers))
-		const result = outcome.success
-			? outcome.value
-			: this.#refuse('', ['The held result or answers could not be read.'])
-		this.#emitter.emit('answer', result)
-		return result
+	async answer(
+		held: unknown,
+		answers: unknown,
+		options?: DecisionModelCallOptions,
+	): Promise<DecisionModelResult> {
+		const signal = options?.signal
+		signal?.throwIfAborted()
+		if (this.#emitter.destroyed)
+			return this.#record(this.#refuse('', ['The model has been destroyed.']))
+		try {
+			const result = this.#record(await this.#answer(held, answers, signal))
+			signal?.throwIfAborted()
+			this.#emitter.emit('answer', result)
+			return result
+		} catch {
+			signal?.throwIfAborted()
+			const result = this.#record(
+				this.#refuse('', ['The held result or answers could not be read.']),
+			)
+			this.#emitter.emit('answer', result)
+			return result
+		}
 	}
 
 	/** Releases program and observer resources. */
@@ -131,10 +176,17 @@ export class DecisionModel implements DecisionModelInterface {
 		this.#emitter.destroy()
 	}
 
-	#decide(message: unknown, selection?: DecisionModelSelection): DecisionModelResult {
+	async #decide(
+		message: unknown,
+		selection?: DecisionModelSelection,
+		signal?: AbortSignal,
+	): Promise<DecisionModelResult> {
 		if (typeof message !== 'string') return this.#refuse('', ['A message must be text.'])
 		if (message.length > INTERPRET_TEXT_LIMIT)
-			return this.#refuse('', [`A message must not exceed ${INTERPRET_TEXT_LIMIT} characters.`])
+			return {
+				...this.#refuse('', [`A message must not exceed ${INTERPRET_TEXT_LIMIT} characters.`]),
+				fault: { code: 'TEXT_LIMIT' },
+			}
 		if (selection !== undefined) {
 			const chosen = cloneJSONRecord(selection)
 			if (chosen.recipe === 'none')
@@ -144,15 +196,35 @@ export class DecisionModel implements DecisionModelInterface {
 				? this.#refuse(message, [
 						'The selected recipe does not exist. Choose a declared recipe id or none.',
 					])
-				: this.#read(message, recipe, {})
+				: this.#read(message, recipe, {}, signal)
 		}
 		const normalized = createNormalizer().normalize(message).text
 		const { intent } = this.#extractor.extract(normalized)
 		const recipe = matchRecipe(intent, this.#recipes, DEFAULT_INTERPRET_FLOOR)
-		return recipe === undefined ? this.#choose(message) : this.#read(message, recipe, {})
+		if (this.#reader === undefined)
+			return recipe === undefined ? this.#choose(message) : this.#read(message, recipe, {}, signal)
+		const choice = await this.#propose(
+			DECISION_MODEL_CHOICE_PROMPT,
+			`Requests:\n${this.#recipes.map((candidate) => `- ${candidate.id}: ${candidate.name} (${candidate.mappings.map((mapping) => mapping.entity).join(', ')})`).join('\n')}\n\nMessage: ${message}`,
+			objectShape({
+				recipe: literalShape([...this.#recipes.map((candidate) => candidate.id), 'none']),
+			}),
+			signal,
+		)
+		if (choice.status === 'failed')
+			return recipe === undefined
+				? { ...this.#choose(message), reader: { ...choice, fields: [] } }
+				: this.#read(message, recipe, {}, signal, choice)
+		if (recipe === undefined || choice.value.recipe !== recipe.id)
+			return { ...this.#choose(message), reader: { status: 'read', fields: [] } }
+		return this.#read(message, recipe, {}, signal)
 	}
 
-	#answer(held: unknown, answers: unknown): DecisionModelResult {
+	async #answer(
+		held: unknown,
+		answers: unknown,
+		signal?: AbortSignal,
+	): Promise<DecisionModelResult> {
 		const snapshot = cloneJSONRecord(held)
 		if (
 			!decisionModelResultContract.is(snapshot) ||
@@ -161,7 +233,10 @@ export class DecisionModel implements DecisionModelInterface {
 		)
 			return this.#refuse('', ['Expected an asked result with a selected recipe.'])
 		if (snapshot.message.length > INTERPRET_TEXT_LIMIT)
-			return this.#refuse('', [`A message must not exceed ${INTERPRET_TEXT_LIMIT} characters.`])
+			return {
+				...this.#refuse('', [`A message must not exceed ${INTERPRET_TEXT_LIMIT} characters.`]),
+				fault: { code: 'TEXT_LIMIT' },
+			}
 		if (typeof snapshot.recipe !== 'string')
 			return this.#refuse(snapshot.message, [
 				'Choose a recipe by calling decide(message, { recipe: id }).',
@@ -177,10 +252,19 @@ export class DecisionModel implements DecisionModelInterface {
 			return this.#refuse(snapshot.message, [
 				`Answers must not exceed the JSON depth limit of ${GUARD_DEPTH_LIMIT}.`,
 			])
-		return this.#read(snapshot.message, recipe, merged)
+		return this.#read(snapshot.message, recipe, merged, signal)
 	}
 
-	#read(message: string, recipe: Recipe, answers: JSONRecord): DecisionModelResult {
+	async #read(
+		message: string,
+		recipe: Recipe,
+		answers: JSONRecord,
+		signal?: AbortSignal,
+		prior?: DecisionModelProposalResult,
+	): Promise<DecisionModelResult> {
+		const shape = recipe.shape
+		if (shape.category !== 'object')
+			return this.#refuse(message, ['The recipe needs an object shape.'])
 		const unknown = Object.keys(answers).filter(
 			(name) => !recipe.mappings.some((mapping) => mapping.entity === name),
 		)
@@ -199,8 +283,56 @@ export class DecisionModel implements DecisionModelInterface {
 			normalized,
 			recipe.shape,
 		)
+		const proposal =
+			prior ??
+			(this.#reader === undefined
+				? undefined
+				: await this.#propose(
+						DECISION_MODEL_READER_PROMPT,
+						`Request: ${recipe.name}\n\nFields:\n${Object.keys(shape.properties)
+							.map((key) => {
+								const description = findFieldDescription(recipe.shape, key)
+								return description === undefined ? `- ${key}` : `- ${key}: ${description}`
+							})
+							.join('\n')}\n\nMessage: ${message}`,
+						compileDecisionModelProposal(shape),
+						signal,
+					))
+		const fields =
+			proposal?.status === 'read'
+				? scanDecisionModelProposal(shape, proposal.value, numbers, assigned, answers)
+				: []
+		const proposed: readonly Entity[] =
+			proposal?.status === 'read'
+				? fields.flatMap((field): Entity[] => {
+						const value = proposal.value[field.field]
+						return field.failures.length > 0 ||
+							Object.hasOwn(answers, field.field) ||
+							typeof value !== 'number'
+							? []
+							: [
+									{
+										name: field.field,
+										value,
+										provenance: { category: 'proposed', detail: 'reader' },
+										confidence: 1,
+									},
+								]
+					})
+				: []
+		const reader: DecisionModelReaderResult | undefined =
+			proposal === undefined
+				? undefined
+				: proposal.status === 'failed'
+					? { ...proposal, fields: [] }
+					: { status: 'read', fields }
 		const entities = [
-			...assigned.filter((entity) => !Object.hasOwn(answers, entity.name)),
+			...assigned.filter(
+				(entity) =>
+					!Object.hasOwn(answers, entity.name) &&
+					!proposed.some((candidate) => candidate.name === entity.name),
+			),
+			...proposed,
 			...Object.entries(answers).map(([name, value]): Entity => ({
 				name,
 				value,
@@ -215,19 +347,33 @@ export class DecisionModel implements DecisionModelInterface {
 				recipe,
 				context,
 				{ domain: recipe.domain, confidence: 1 },
-				findUnclaimedNumbers(numbers, assigned),
+				proposal?.status === 'read' ? [] : findUnclaimedNumbers(numbers, assigned),
 			)
-			const open = clarified.ambiguities.filter(
+			const questions = clarified.ambiguities.filter(
 				(question) =>
 					question.fault !== undefined ||
 					typeof question.field !== 'string' ||
 					!Object.hasOwn(answers, question.field),
 			)
+			const failures = fields.filter((field) => field.failures.length > 0)
+			const open: readonly Ambiguity[] = [
+				...questions.filter(
+					(question) => !failures.some((field) => field.field === question.field),
+				),
+				...failures.map((field) => ({
+					field: field.field,
+					question:
+						findFieldDescription(recipe.shape, field.field) ??
+						createNarrator().line('ambiguity.entity', { entity: field.field }),
+					candidates: [],
+					required: true,
+				})),
+			]
 			const subject =
 				open.length === 0
 					? createGenerator().generate(clarified.entities, recipe).subject
 					: undefined
-			return this.#complete(
+			const result = this.#complete(
 				message,
 				recipe.id,
 				answers,
@@ -235,7 +381,9 @@ export class DecisionModel implements DecisionModelInterface {
 				open,
 				subject,
 				refusals,
+				normalized,
 			)
+			return reader === undefined ? result : { ...result, reader }
 		} finally {
 			context.destroy()
 		}
@@ -249,11 +397,12 @@ export class DecisionModel implements DecisionModelInterface {
 		questions: readonly Ambiguity[],
 		subject: Subject | undefined,
 		refusals: NumberRefusals | undefined,
+		normalized: string,
 	): DecisionModelResult {
 		if (questions.length > 0)
 			return {
 				status: 'asked',
-				...(refusals === undefined ? {} : { refusals }),
+				...(refusals === undefined ? {} : { refusals, normalized }),
 				message,
 				recipe,
 				answers,
@@ -265,7 +414,7 @@ export class DecisionModel implements DecisionModelInterface {
 		if (program === undefined || subject === undefined)
 			return {
 				...this.#refuse(message, ['No subject was produced.']),
-				...(refusals === undefined ? {} : { refusals }),
+				...(refusals === undefined ? {} : { refusals, normalized }),
 			}
 		const result = program.execute(subject)
 		const projected = projectProgramResult(result)
@@ -273,7 +422,7 @@ export class DecisionModel implements DecisionModelInterface {
 		if (projected === undefined)
 			return {
 				...this.#refuse(message, ['The program result could not cross JSON.']),
-				...(refusals === undefined ? {} : { refusals }),
+				...(refusals === undefined ? {} : { refusals, normalized }),
 			}
 		const selected = this.#recipes.find((candidate) => candidate.id === recipe)
 		if (
@@ -293,7 +442,7 @@ export class DecisionModel implements DecisionModelInterface {
 				answers,
 				basis,
 				questions: buildDecisionModelQuestions(selected, result.faults),
-				...(refusals === undefined ? {} : { refusals }),
+				...(refusals === undefined ? {} : { refusals, normalized }),
 				reasons: buildDecisionModelReasons(result, result.faults),
 				result: projected,
 			}
@@ -301,7 +450,7 @@ export class DecisionModel implements DecisionModelInterface {
 		if (!result.success || result.decision === undefined)
 			return {
 				...this.#refuse(message, reasons),
-				...(refusals === undefined ? {} : { refusals }),
+				...(refusals === undefined ? {} : { refusals, normalized }),
 				recipe,
 				answers,
 				basis,
@@ -318,6 +467,70 @@ export class DecisionModel implements DecisionModelInterface {
 			decision: result.decision,
 			result: projected,
 		}
+	}
+
+	// Owns one asynchronous host boundary, including listener cleanup and strict reply admission.
+	async #propose(
+		system: string,
+		user: string,
+		shape: ObjectShape,
+		signal?: AbortSignal,
+	): Promise<DecisionModelProposalResult> {
+		const cleanup = new AbortController()
+		try {
+			signal?.throwIfAborted()
+			const contract = createContract(shape)
+			const schema = compileSchema(shape)
+			const reply = await new Promise<unknown>((resolve, reject) => {
+				signal?.addEventListener('abort', () => reject(signal.reason), {
+					once: true,
+					signal: cleanup.signal,
+				})
+				Promise.resolve()
+					.then(() => {
+						signal?.throwIfAborted()
+						return this.#reader?.({
+							system,
+							user,
+							schema,
+							...(signal === undefined ? {} : { signal }),
+						})
+					})
+					.then(resolve, reject)
+			})
+			signal?.throwIfAborted()
+			if (typeof reply !== 'string' || reply.length > INTERPRET_TEXT_LIMIT)
+				return {
+					status: 'failed',
+					reason: preview('The reader reply must be text within the interpretation limit.'),
+				}
+			const value = parseJSON(reply)
+			if (!matchesJSONDepth(value) || !contract.is(value))
+				return {
+					status: 'failed',
+					reason: preview('The reader reply does not satisfy the proposal contract.'),
+				}
+			return { status: 'read', value: cloneJSONRecord(value) }
+		} catch (error) {
+			signal?.throwIfAborted()
+			return { status: 'failed', reason: preview(error) }
+		} finally {
+			cleanup.abort()
+		}
+	}
+
+	// Accounts for early exits where a supplied reader had no valid request to read.
+	#record(result: DecisionModelResult): DecisionModelResult {
+		return this.#reader === undefined || result.reader !== undefined
+			? result
+			: {
+					...result,
+					reader: {
+						status: 'failed',
+						reason: preview('The reader was not invoked for this result.'),
+						fields: [],
+					},
+				}
 	}
 
 	#refuse(message: string, reasons: readonly string[]): DecisionModelResult {
