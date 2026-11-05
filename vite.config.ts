@@ -217,6 +217,25 @@ export function guides(override?: UserConfig): UserConfig {
 	return mergeOverride(project, override)
 }
 
+// Run these @orkestrel/study proofs on demand with npm run test:studies; no gate or chain runs them.
+export function studies(override?: UserConfig): UserConfig {
+	const project: UserConfig = {
+		resolve,
+		test: {
+			name: { label: 'studies', color: 'red' },
+			include: ['tests/studies/**/*.test.ts'],
+			setupFiles: ['./tests/setup.ts'],
+			environment: 'node',
+			browser: { enabled: false },
+			testTimeout: 120_000,
+			hookTimeout: 120_000,
+			fileParallelism: false,
+			sequence: { groupOrder: 1 },
+		},
+	}
+	return mergeOverride(project, override)
+}
+
 export function distribution(override?: UserConfig): UserConfig {
 	const project: UserConfig = {
 		resolve,
@@ -262,6 +281,6 @@ export default defineConfig({
 	test: {
 		// Vitest 5.0.5 hands cached code to the module runner as bytes, which breaks stack mapping.
 		fsModuleCache: false,
-		projects: [srcCore, policy, config, setup, guides, distribution, probe],
+		projects: [srcCore, policy, config, setup, guides, studies, distribution, probe],
 	},
 })

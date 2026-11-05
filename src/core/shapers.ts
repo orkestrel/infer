@@ -68,7 +68,7 @@ export const decisionModelResultShape: ContractShape = objectShape(
 		fault: optionalShape(
 			objectShape({
 				code: literalShape([
-					...INTERPRET_ERROR_CODES.filter((code) => code === 'TEXT_LIMIT'),
+					...INTERPRET_ERROR_CODES.filter((code) => code === 'TEXT_LIMIT' || code === 'NO_RECIPE'),
 					'SIGNAL',
 				]),
 			}),

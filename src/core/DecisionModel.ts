@@ -228,7 +228,10 @@ export class DecisionModel implements DecisionModelInterface {
 		if (selection !== undefined) {
 			const chosen = cloneJSONRecord(selection)
 			if (chosen.recipe === 'none')
-				return this.#refuse(message, ['None of the available recipes applies.'])
+				return {
+					...this.#refuse(message, ['None of the available recipes applies.']),
+					fault: { code: 'NO_RECIPE' },
+				}
 			const recipe = this.#recipes.find((candidate) => candidate.id === chosen.recipe)
 			return recipe === undefined
 				? this.#refuse(message, [

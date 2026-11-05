@@ -182,7 +182,7 @@ export interface DecisionModelCallOptions {
 }
 
 /**
- * Carries a coded input refusal beside the model's reasons.
+ * Carries a coded refusal beside the model's reasons.
  * @example Read a text refusal
  * ```ts
  * import type { DecisionModelFault } from '@orkestrel/learn'
@@ -191,7 +191,7 @@ export interface DecisionModelCallOptions {
  * ```
  */
 export interface DecisionModelFault {
-	readonly code: Extract<InterpretErrorCode, 'TEXT_LIMIT'> | 'SIGNAL'
+	readonly code: Extract<InterpretErrorCode, 'TEXT_LIMIT' | 'NO_RECIPE'> | 'SIGNAL'
 }
 
 /**

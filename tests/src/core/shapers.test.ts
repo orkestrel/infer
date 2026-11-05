@@ -4,6 +4,20 @@ import { describe, expect, it } from 'vitest'
 import { INTERPRET_TEXT_LIMIT } from '@orkestrel/interpret'
 
 describe('model result shape', () => {
+	it('admits the declared refusal codes and rejects other interpret failures', () => {
+		const contract = createContract(decisionModelResultShape)
+		const base = {
+			status: 'undecided',
+			message: 'another request',
+			answers: {},
+			basis: [],
+			questions: [],
+			reasons: ['None of the available recipes applies.'],
+		}
+		for (const code of ['NO_RECIPE', 'TEXT_LIMIT', 'SIGNAL'])
+			expect(contract.is({ ...base, fault: { code } })).toBe(true)
+		expect(contract.is({ ...base, fault: { code: 'DESTROYED' } })).toBe(false)
+	})
 	it('bounds normalized evidence independently of the original message', () => {
 		const contract = createContract(decisionModelResultShape)
 		const base = {

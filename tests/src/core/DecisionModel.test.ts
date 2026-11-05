@@ -31,6 +31,36 @@ import { DECISION_MODEL_READER_PROMPT } from '@src/core'
 import { stringShape } from '@orkestrel/contract'
 
 describe('host reader', () => {
+	it.each([undefined, async () => '{"recipe":"none"}'])(
+		'codes only an explicit none selection as NO_RECIPE (%s)',
+		async (reader) => {
+			const model = createDecisionModel({
+				recipes: [createHandBuiltLoanRecipe()],
+				...(reader === undefined ? {} : { reader }),
+			})
+			try {
+				const automatic = await model.decide('another request')
+				expect(automatic.status).toBe('asked')
+				expect(automatic.fault).toBeUndefined()
+				const none = await model.decide('another request', { recipe: 'none' })
+				expect(none).toMatchObject({
+					status: 'undecided',
+					message: 'another request',
+					answers: {},
+					basis: [],
+					questions: [],
+					reasons: ['None of the available recipes applies.'],
+					fault: { code: 'NO_RECIPE' },
+				})
+				expect(decisionModelResultContract.is(none)).toBe(true)
+				const invalid = await model.decide('another request', { recipe: 'unknown' })
+				expect(invalid.status).toBe('undecided')
+				expect(invalid.fault).toBeUndefined()
+			} finally {
+				model.destroy()
+			}
+		},
+	)
 	it('runs with a dependent signal and cancels with a native timeout signal', async () => {
 		const model = createDecisionModel({ recipes: [createHandBuiltLoanRecipe()] })
 		const pending = createDecisionModel({
