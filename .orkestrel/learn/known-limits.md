@@ -11,7 +11,14 @@ A row leaves this list when a fix lands after M3 shows it costs decisions, or wh
 | `17 panels … though we first planned 31 panels` | holds 31 | a later anchor, stopped by the design session as depth tuned against sum recipes | `plan.md` D22 |
 | `amount 50000, and up` | claims 50000 | the comma stays admitted unless a number follows it, and this is pinned by one named test | `plan.md` D25 |
 | `years 3, months` | claims 3 | the same comma | M1's re-audit |
-| `amount 3%`, `amount 3 percent` | claims 3 | percent is a declared form, and a claim doesn't check its unit | M1's re-audit |
+| `amount 3%`, `amount 3 percent`, `amount $5%` | claims 3 or 5 | percent is a declared form, and a claim doesn't check its unit | M1's re-audit; the reader's falsify round |
+| `years 3. months` | claims 3 | a sentence end is a boundary, the sibling of `years 3, months` | the reader's falsify round |
+| `3 years ago`, `3 years old` | claims 3 | a word after the anchor is outside what the law reads | the reader's falsify round |
+| `amount 50000ish` | claims 50000 | the hedge mark is read only for a number before its anchor | the reader's falsify round |
+| `amount 007` | claims 7 | the digits are a declared form | the reader's falsify round |
+| `EUR 50000 amount`, `GBP 90000 amount` | claims the digits | a word before a number passes, so `for 3 years` still reads, and `amount EUR 50000` asks | the reader's falsify round |
+| `two thousand three thousand`, `five hundred hundred` | reads 5000 and 50000 | the word-number grammar, and it's uncommon | the reader's falsify round |
+| `amount 50000 a year` where `years` has the alias `year` | claims 50000 | `a` followed by an anchor is admitted, as the law is written | the reader's falsify round |
 | `my 401k`, `403k` with no anchor declaring them | reads 401,000 and 403,000, where they read foreign before | `k` is a declared suffix and the plan shape went with the lists, because no list-free rule tells them apart. A declared anchor keeps its own digits | the two laws |
 
 ## A right answer that asks
@@ -21,6 +28,21 @@ A row leaves this list when a fix lands after M3 shows it costs decisions, or wh
 | `amount 50000 income 120000` | asks for both | `income` sits equally close to each number, so the tie rule refuses both | the design session, on the two laws |
 | `The rent is $3,875 a month for 6 months` | asks for the rent | `a` is a link only before an anchor, and `month` is not this recipe's `months` | the two laws, a right case lost |
 | `Pickup is on the 8th.` | asks an optional field | `8th` is undeclared where it was a foreign ordinal, so it raises a doubt | the two laws, a right case lost |
+| `31 parcels that add up to 1,902 kilograms` | asks for the weight | the reader marks `up to` hedged, and a hedged number before its anchor asks, in a case already asking | the seam's last turn |
+| `amount 50000, income 120000, 3 years in business.` | asks for the income | a comma followed by a number asks, which is very common in a list | the reader's falsify round |
+| `amount 50000 and income 120000 and 3 years` | asks for the income | a link followed by a number asks | the reader's falsify round |
+| `amount:50000, income:120000, years:3`, and with `=` | asks for all three | a glued anchor is an undeclared token | the reader's falsify round |
+| `years 3 thanks`, `3 please`, `3 :)` | asks for years | the neighbor law | the reader's falsify round |
+| `loan (amount 50000, income 120000, years 3)` | asks for years | `3)` is undeclared | the reader's falsify round |
+| `amount 50000 - income 120000 - years 3`, also with `—`, `/`, `|`, `&`, `+` | asks for amount and income | lone punctuation asks | the reader's falsify round |
+| `amount **50000**`, `` amount `50000` `` | asks | markup attached to digits is undeclared | the reader's falsify round |
+| `amount $50,000 (USD)` | asks | the neighbor law | the reader's falsify round |
+| `years 3, Q3 start` | asks for years | `Q3` holds a digit, so a number follows the comma | the reader's falsify round |
+| `$2.05 million` | asks, where `$2.06 million` reads | binary rounding in the exact-precision check, for about 34 in 990 such forms | the reader's falsify round |
 | `borrow $590,000 at 3.25%` | asks for the amount | `at` is a link only before an anchor | the two laws, in a case already asking |
 | `income is $134,000 and the upfront fee` | asks for the income | `upfront` starts no anchor | the narrowed links, in a case already asking |
 | `the 6-battery setup over the 1-battery option`, `$8-per-thousand-showings`, `73 solar panels—wait, 71—rated 300 watts` | refuses the whole token, so a reader's proposal from it fails `appears` and asks | the token law working, since nothing declares these forms | M2's checks |
+
+## Crafted cost, not a limit on a reading
+
+A message at the text limit built as `loan: amount ====… 1 1 1…` reads in about 2 s, against about 74 ms for a message of ordinary shape. It is quadratic in one gap test, and bounded by the limit. The design session ruled it advisory, because it isn't a realistic load.

@@ -99,6 +99,8 @@ Read on `interpret` `cb0bb5c`, and read again by a session that did not write it
 
 **What it cost.** Two right cases, both now on `known-limits.md`, and import and at-limit cost read flat, 48.32 ms to 47.14 ms and 335 ms to 325 ms. 19 wrong fields remain, 16 of them on c3's revised values, which `plan.md` D22 holds and M2's reader may catch. There was no keep rule, because this is the floor and not tuning.
 
+**The seam's stop.** An independent read found Law 2 reading one side of a number, so `1 – 3 years` read 3 and approved. `interpret` `74afa82` reads both sides, moving no case: 33, 1,167, 0, and 24, confirmed by a second session on every row. Its six added checks are the one place net rules rose, against the two laws' 18 fewer, and every law now has a table on both sides. There is no further review on this reader. What it would find is on `known-limits.md` until M3 says it costs a decision.
+
 **The clause that admitted what the law refuses.** The law's first form let a link followed by a number hold, so `amount 5 of 3000000` kept 5, and `amount 50000 and 60000` decided on the first number when every field was filled. Taking that clause out asked on one more correct field and moved no case.
 
 ## A refusal says why
