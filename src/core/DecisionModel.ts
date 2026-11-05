@@ -47,6 +47,7 @@ import {
 	findUnclaimedNumbers,
 	findFieldDescription,
 	INTERPRET_TEXT_LIMIT,
+	isInterpretError,
 	matchRecipe,
 	scanNumbers,
 } from '@orkestrel/interpret'
@@ -60,6 +61,7 @@ import {
 import { DECISION_MODEL_CHOICE_PROMPT, DECISION_MODEL_READER_PROMPT } from './constants.js'
 import { decisionModelResultContract } from './contracts.js'
 import { DecisionModelError } from './errors.js'
+import { isDecisionModelSignal } from './validators.js'
 
 /**
  * Composes interpretation, optional host proposals, and declared decision rules.
@@ -128,7 +130,17 @@ export class DecisionModel implements DecisionModelInterface {
 		selection?: DecisionModelSelection,
 		options?: DecisionModelCallOptions,
 	): Promise<DecisionModelResult> {
-		const signal = options?.signal
+		const read = attempt(() => {
+			const signal = options?.signal
+			if (signal !== undefined && !isDecisionModelSignal(signal)) throw new Error('Invalid signal')
+			return signal
+		})
+		if (!read.success)
+			return this.#record({
+				...this.#refuse('', ['options.signal must be an AbortSignal.']),
+				fault: { code: 'SIGNAL' },
+			})
+		const signal = read.value
 		signal?.throwIfAborted()
 		if (this.#emitter.destroyed)
 			return this.#record(this.#refuse('', ['The model has been destroyed.']))
@@ -137,9 +149,18 @@ export class DecisionModel implements DecisionModelInterface {
 			signal?.throwIfAborted()
 			this.#emitter.emit('decide', result)
 			return result
-		} catch {
+		} catch (error) {
 			signal?.throwIfAborted()
-			const result = this.#record(this.#refuse('', ['The message or selection could not be read.']))
+			const result = this.#record(
+				isInterpretError(error) && error.code === 'TEXT_LIMIT'
+					? {
+							...this.#refuse('', [
+								`A message must not exceed ${INTERPRET_TEXT_LIMIT} characters.`,
+							]),
+							fault: { code: 'TEXT_LIMIT' },
+						}
+					: this.#refuse('', ['The message or selection could not be read.']),
+			)
 			this.#emitter.emit('decide', result)
 			return result
 		}
@@ -151,7 +172,17 @@ export class DecisionModel implements DecisionModelInterface {
 		answers: unknown,
 		options?: DecisionModelCallOptions,
 	): Promise<DecisionModelResult> {
-		const signal = options?.signal
+		const read = attempt(() => {
+			const signal = options?.signal
+			if (signal !== undefined && !isDecisionModelSignal(signal)) throw new Error('Invalid signal')
+			return signal
+		})
+		if (!read.success)
+			return this.#record({
+				...this.#refuse('', ['options.signal must be an AbortSignal.']),
+				fault: { code: 'SIGNAL' },
+			})
+		const signal = read.value
 		signal?.throwIfAborted()
 		if (this.#emitter.destroyed)
 			return this.#record(this.#refuse('', ['The model has been destroyed.']))
@@ -160,10 +191,17 @@ export class DecisionModel implements DecisionModelInterface {
 			signal?.throwIfAborted()
 			this.#emitter.emit('answer', result)
 			return result
-		} catch {
+		} catch (error) {
 			signal?.throwIfAborted()
 			const result = this.#record(
-				this.#refuse('', ['The held result or answers could not be read.']),
+				isInterpretError(error) && error.code === 'TEXT_LIMIT'
+					? {
+							...this.#refuse('', [
+								`A message must not exceed ${INTERPRET_TEXT_LIMIT} characters.`,
+							]),
+							fault: { code: 'TEXT_LIMIT' },
+						}
+					: this.#refuse('', ['The held result or answers could not be read.']),
 			)
 			this.#emitter.emit('answer', result)
 			return result
@@ -300,7 +338,7 @@ export class DecisionModel implements DecisionModelInterface {
 					))
 		const fields =
 			proposal?.status === 'read'
-				? scanDecisionModelProposal(shape, proposal.value, numbers, assigned, answers)
+				? scanDecisionModelProposal(shape, proposal.value, numbers, assigned, answers, refusals)
 				: []
 		const proposed: readonly Entity[] =
 			proposal?.status === 'read'
@@ -458,6 +496,7 @@ export class DecisionModel implements DecisionModelInterface {
 			}
 		return {
 			status: 'decided',
+			...(this.#reader === undefined || refusals === undefined ? {} : { refusals, normalized }),
 			message,
 			recipe,
 			answers,
@@ -513,7 +552,8 @@ export class DecisionModel implements DecisionModelInterface {
 			return { status: 'read', value: cloneJSONRecord(value) }
 		} catch (error) {
 			signal?.throwIfAborted()
-			return { status: 'failed', reason: preview(error) }
+			const message = attempt(() => (isError(error) ? error.message : error))
+			return { status: 'failed', reason: preview(message.success ? message.value : error) }
 		} finally {
 			cleanup.abort()
 		}

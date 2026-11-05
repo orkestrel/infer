@@ -2,12 +2,12 @@ import type {
 	AuditFault,
 	JSONRecord,
 	JSONValue,
-	NumberShape,
+	ContractShape,
 	ObjectShape,
 } from '@orkestrel/contract'
 import type { DecisionModelReaderCheck, DecisionModelReaderField } from './types.js'
 import type { ProgramResult } from '@orkestrel/program'
-import type { Ambiguity, Entity, ReadNumber, Recipe } from '@orkestrel/interpret'
+import type { Ambiguity, Entity, NumberRefusals, ReadNumber, Recipe } from '@orkestrel/interpret'
 import { createNarrator, findFieldDescription } from '@orkestrel/interpret'
 import { formatField } from '@orkestrel/reason'
 
@@ -30,6 +30,7 @@ export function scanDecisionModelProposal(
 	numbers: readonly ReadNumber[],
 	assigned: readonly Entity[],
 	answers: JSONRecord,
+	refusals?: NumberRefusals,
 ): readonly DecisionModelReaderField[] {
 	const claims = Object.fromEntries(
 		Object.entries(proposal).map(([field, value]) => {
@@ -46,19 +47,55 @@ export function scanDecisionModelProposal(
 		if (value === null || value === undefined) {
 			if (interpreted !== undefined) return { field, failures }
 			if (declaration.category !== 'optional') failures.push('missing')
-			else if (inner.category === 'number' && hasDecisionModelRemainder(inner, proposal, numbers))
-				failures.push('typed')
+			else if (hasDecisionModelRemainder(inner, proposal, numbers)) failures.push('typed')
 			return { field, failures }
 		}
 		if (typeof value !== 'number') failures.push('nonnumeric')
 		else {
 			if (!matchesDecisionModelNumber(value, numbers)) failures.push('appears')
-			if (!matchesDecisionModelMultiplicity(value, claims, numbers)) failures.push('unshared')
-			if (!matchesDecisionModelRevision(value, numbers)) failures.push('superseded')
+			else {
+				if (!matchesDecisionModelSupport(value, claims, numbers, refusals)) failures.push('support')
+				if (!matchesDecisionModelMultiplicity(value, claims, numbers)) failures.push('unshared')
+				if (!matchesDecisionModelRevision(value, numbers)) failures.push('superseded')
+			}
 			if (!matchesDecisionModelAgreement(value, interpreted)) failures.push('disagreement')
 		}
 		return { field, failures }
 	})
+}
+
+/**
+ * Requires enough exact occurrences without a named neighboring-word doubt for all claims.
+ * @example Check occurrence support
+ * ```ts
+ * import { scanNumbers } from '@orkestrel/interpret'
+ * import { matchesDecisionModelSupport } from '@orkestrel/learn'
+ *
+ * matchesDecisionModelSupport(25, { amount: 25 }, scanNumbers('amount 25')) // true
+ * ```
+ */
+export function matchesDecisionModelSupport(
+	value: number,
+	proposal: JSONRecord,
+	numbers: readonly ReadNumber[],
+	refusals?: NumberRefusals,
+): boolean {
+	const supported = numbers.filter((number) => {
+		if (number.value !== value || number.unreadable !== undefined) return false
+		const refusal = refusals?.items.find(
+			(entry) => entry.start === number.start && entry.end === number.end,
+		)
+		return refusal === undefined
+			? (refusals?.omitted ?? 0) === 0
+			: refusal.reason !== 'following-word' && refusal.reason !== 'preceding-word'
+	})
+	const occurrences = numbers.filter(
+		(number) => number.value === value && number.unreadable === undefined,
+	)
+	return (
+		supported.length === occurrences.length ||
+		supported.length >= Object.values(proposal).filter((entry) => entry === value).length
+	)
 }
 
 /**
@@ -129,11 +166,16 @@ export function matchesDecisionModelMultiplicity(
  * ```
  */
 export function hasDecisionModelRemainder(
-	shape: NumberShape,
+	shape: ContractShape,
 	proposal: JSONRecord,
 	numbers: readonly ReadNumber[],
 ): boolean {
 	const claimed = Object.values(proposal)
+	if (shape.category === 'nullable' || shape.category === 'optional')
+		return hasDecisionModelRemainder(shape.inner, proposal, numbers)
+	if (shape.category === 'union')
+		return shape.variants.some((variant) => hasDecisionModelRemainder(variant, proposal, numbers))
+	if (shape.category !== 'number') return false
 	return numbers.some(
 		(number) =>
 			(number.value === undefined || !claimed.includes(number.value)) &&

@@ -67,7 +67,10 @@ export const decisionModelResultShape: ContractShape = objectShape(
 		normalized: optionalShape(stringShape({ max: INTERPRET_TEXT_LIMIT })),
 		fault: optionalShape(
 			objectShape({
-				code: literalShape(INTERPRET_ERROR_CODES.filter((code) => code === 'TEXT_LIMIT')),
+				code: literalShape([
+					...INTERPRET_ERROR_CODES.filter((code) => code === 'TEXT_LIMIT'),
+					'SIGNAL',
+				]),
 			}),
 		),
 		reader: optionalShape(decisionModelReaderShape),

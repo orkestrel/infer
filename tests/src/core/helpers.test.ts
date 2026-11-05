@@ -10,9 +10,68 @@ import { describe, expect, it } from 'vitest'
 import { createLoanRecipe } from '../../setup.js'
 import * as entry from '@src/core'
 import { scanNumbers } from '@orkestrel/interpret'
-import { numberShape, objectShape, optionalShape, stringShape } from '@orkestrel/contract'
+import {
+	numberShape,
+	objectShape,
+	optionalShape,
+	stringShape,
+	nullableShape,
+	unionShape,
+} from '@orkestrel/contract'
 
 describe('reader exact checks', () => {
+	it('keeps recorded unanchored support and refuses missing evidence past the cap', () => {
+		const numbers = scanNumbers('amount 25')
+		const claims = { amount: 25 }
+		expect(entry.matchesDecisionModelSupport(25, claims, numbers)).toBe(true)
+		expect(entry.matchesDecisionModelSupport(25, claims, numbers, { items: [], omitted: 1 })).toBe(
+			false,
+		)
+		expect(
+			entry.matchesDecisionModelSupport(25, claims, numbers, {
+				items: [{ start: 7, end: 9, text: '25', reason: 'unanchored' }],
+				omitted: 1,
+			}),
+		).toBe(true)
+		expect(
+			entry.matchesDecisionModelSupport(25, claims, numbers, {
+				items: [{ start: 7, end: 9, text: '25', reason: 'following-word' }],
+				omitted: 0,
+			}),
+		).toBe(false)
+		expect(
+			entry.matchesDecisionModelSupport(25, claims, scanNumbers('amount 25, amount 25'), {
+				items: [{ start: 7, end: 9, text: '25', reason: 'following-word' }],
+				omitted: 0,
+			}),
+		).toBe(true)
+	})
+
+	it.each([
+		nullableShape(numberShape()),
+		unionShape(
+			numberShape({ min: 100, max: 200 }),
+			nullableShape(numberShape({ min: 400, max: 600 })),
+		),
+	])('guards an empty wrapped numeric field %#', (inner) => {
+		const shape = objectShape({ spare: optionalShape(inner, { default: 0 }) })
+		expect(
+			entry.scanDecisionModelProposal(shape, { spare: null }, scanNumbers('plus 500 more'), [], {}),
+		).toEqual([{ field: 'spare', failures: ['typed'] }])
+	})
+	it('keeps each union numeric arm bounds', () => {
+		const shape = objectShape({
+			spare: optionalShape(
+				unionShape(
+					numberShape({ min: 100, max: 200 }),
+					nullableShape(numberShape({ min: 400, max: 600 })),
+				),
+			),
+		})
+		expect(
+			entry.scanDecisionModelProposal(shape, { spare: null }, scanNumbers('plus 300 more'), [], {}),
+		).toEqual([{ field: 'spare', failures: [] }])
+	})
 	it('counts an interpreted value when a proposal leaves that field null', () => {
 		const scan = entry.scanDecisionModelProposal
 		const shape = objectShape({ amount: numberShape(), income: numberShape() })

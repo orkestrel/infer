@@ -53,6 +53,7 @@ export const DECISION_MODEL_CHOICE_PROMPT =
  */
 export const DECISION_MODEL_READER_CHECKS = Object.freeze([
 	'appears',
+	'support',
 	'unshared',
 	'typed',
 	'superseded',

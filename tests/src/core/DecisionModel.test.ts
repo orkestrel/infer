@@ -1,3 +1,4 @@
+import type { DecisionModelInterface, DecisionModelReaderRequest } from '@src/core'
 import {
 	createDecisionModel,
 	isDecisionModelError,
@@ -25,11 +26,331 @@ import {
 	DECISION_MODEL_BASELINE_CASES,
 } from '../../setup.js'
 import { describe, expect, it } from 'vitest'
-import type { DecisionModelInterface, DecisionModelReaderRequest } from '@src/core'
+import { getEventListeners } from 'node:events'
 import { DECISION_MODEL_READER_PROMPT } from '@src/core'
 import { stringShape } from '@orkestrel/contract'
 
 describe('host reader', () => {
+	it('runs with a dependent signal and cancels with a native timeout signal', async () => {
+		const model = createDecisionModel({ recipes: [createHandBuiltLoanRecipe()] })
+		const pending = createDecisionModel({
+			recipes: [createHandBuiltLoanRecipe()],
+			reader: async () => new Promise<string>(() => {}),
+		})
+		try {
+			expect(
+				(
+					await model.decide('loan: amount 50000, income 120000, years 3', undefined, {
+						signal: AbortSignal.any([]),
+					})
+				).decision,
+			).toBe('approved')
+			const signal = AbortSignal.timeout(0)
+			const failure = await pending
+				.decide('loan', { recipe: 'loan' }, { signal })
+				.catch((error: unknown) => error)
+			expect(signal.aborted).toBe(true)
+			expect(failure).toBe(signal.reason)
+		} finally {
+			model.destroy()
+			pending.destroy()
+		}
+	})
+	it('releases the caller signal listener after a settled read', async () => {
+		const controller = new AbortController()
+		const model = createDecisionModel({
+			recipes: [createHandBuiltLoanRecipe()],
+			reader: async () => '{"amount":50000,"income":120000,"years":3,"collateral":null}',
+		})
+		try {
+			await model.decide(
+				'loan: amount 50000, income 120000, years 3',
+				{ recipe: 'loan' },
+				{ signal: controller.signal },
+			)
+			expect(getEventListeners(controller.signal, 'abort')).toEqual([])
+		} finally {
+			model.destroy()
+		}
+	})
+	it('rejects post-read aborts on both calls before emitting', async () => {
+		const events: string[] = []
+		const model = createDecisionModel({
+			recipes: [createHandBuiltLoanRecipe()],
+			on: {
+				decide: (result) => {
+					events.push(result.status)
+				},
+				answer: (result) => {
+					events.push(result.status)
+				},
+			},
+		})
+		try {
+			const held = await model.decide('loan: amount 50000, income 120000')
+			const first = new AbortController()
+			const pending = model.decide(
+				'loan: amount 50000, income 120000, years 3',
+				{ recipe: 'loan' },
+				{ signal: first.signal },
+			)
+			first.abort('gap')
+			await expect(pending).rejects.toBe('gap')
+			const second = new AbortController()
+			const answered = model.answer(held, { years: 3 }, { signal: second.signal })
+			second.abort('answer gap')
+			await expect(answered).rejects.toBe('answer gap')
+			expect(events).toEqual(['asked'])
+		} finally {
+			model.destroy()
+		}
+	})
+	it('keeps answers as the only basis entry beside an equal reader proposal', async () => {
+		const model = createDecisionModel({
+			recipes: [createHandBuiltLoanRecipe()],
+			reader: async () => '{"amount":50000,"income":120000,"years":3,"collateral":null}',
+		})
+		try {
+			const held = await model.decide('loan: amount 50000, income 120000')
+			const answered = await model.answer(held, { amount: 50000, years: 3 })
+			expect(answered.basis.filter((field) => field.name === 'amount')).toEqual([
+				{ name: 'amount', value: 50000, confidence: 1, provenance: { category: 'subject' } },
+			])
+		} finally {
+			model.destroy()
+		}
+	})
+	it('previews a thrown nonstring without coercing it', async () => {
+		const error = Object.assign(
+			{},
+			{
+				toString() {
+					throw new Error('coercion')
+				},
+			},
+		)
+		const model = createDecisionModel({
+			recipes: [createHandBuiltLoanRecipe()],
+			reader: async () => {
+				throw error
+			},
+		})
+		try {
+			const result = await model.decide('loan: amount 50000, income 120000, years 3')
+			expect(result.decision).toBe('approved')
+			expect(result.reader).toEqual({ status: 'failed', fields: [], reason: 'object' })
+		} finally {
+			model.destroy()
+		}
+	})
+	it('uses a failed field description as the question', async () => {
+		const model = createDecisionModel({
+			recipes: [createHandBuiltLoanRecipe()],
+			reader: async () => '{"amount":50000,"income":120000,"years":99,"collateral":null}',
+		})
+		try {
+			const result = await model.decide('loan: amount 50000, income 120000, years 3', {
+				recipe: 'loan',
+			})
+			expect(result.questions.find((field) => field.field === 'years')).toEqual({
+				field: 'years',
+				question: 'How many years has the business operated?',
+				candidates: [],
+				required: true,
+			})
+		} finally {
+			model.destroy()
+		}
+	})
+	it('uses the typed remainder with a read reader and the clarifier remainder on failure', async () => {
+		const recipe = createHandBuiltLoanRecipe()
+		const model = createDecisionModel({
+			recipes: [recipe],
+			reader: async () => '{"amount":50000,"income":120000,"years":3,"collateral":null}',
+		})
+		const failed = createDecisionModel({
+			recipes: [recipe],
+			reader: async () => {
+				throw 'offline'
+			},
+		})
+		try {
+			const message = 'extra 40 hours. loan: amount 50000, income 120000, years 3'
+			expect(await model.decide(message, { recipe: 'loan' })).toMatchObject({
+				decision: 'approved',
+			})
+			expect(
+				(await failed.decide(message, { recipe: 'loan' })).questions.map((field) => field.field),
+			).toEqual(['collateral'])
+		} finally {
+			model.destroy()
+			failed.destroy()
+		}
+	})
+	it('carries refused occurrences on reader decisions only', async () => {
+		const recipe = createHandBuiltLoanRecipe()
+		const model = createDecisionModel({
+			recipes: [recipe],
+			reader: async () => '{"amount":50000,"income":120000,"years":3,"collateral":0}',
+		})
+		const plain = createDecisionModel({ recipes: [recipe] })
+		try {
+			const message = 'loan: 7th. amount 50000, income 120000, years 3, collateral 0'
+			const result = await model.decide(message, { recipe: 'loan' })
+			expect(result).toMatchObject({ decision: 'approved' })
+			expect(result.refusals?.items).toHaveLength(1)
+			expect(result.normalized).toBe(message)
+			expect(decisionModelResultContract.is(JSON.parse(JSON.stringify(result)))).toBe(true)
+			const noReader = await plain.decide(message)
+			expect(noReader.decision).toBe('approved')
+			expect(noReader).not.toHaveProperty('refusals')
+			expect(noReader).not.toHaveProperty('normalized')
+		} finally {
+			model.destroy()
+			plain.destroy()
+		}
+	})
+
+	it.each([
+		{ signal: {} },
+		{ signal: 5 },
+		{
+			get signal() {
+				throw new Error('getter')
+			},
+		},
+		new Proxy(
+			{},
+			{
+				get() {
+					throw new Error('proxy')
+				},
+			},
+		),
+		{ signal: Object.create(AbortSignal.prototype) },
+	])('refuses an invalid signal without rejection %#', async (options) => {
+		for (const withReader of [false, true]) {
+			const model = withReader
+				? createDecisionModel({
+						recipes: [createHandBuiltLoanRecipe()],
+						reader: async () => '{"amount":50000,"income":120000,"years":3,"collateral":null}',
+					})
+				: createDecisionModel({ recipes: [createHandBuiltLoanRecipe()] })
+			try {
+				const held = await model.decide('loan: amount 50000')
+				const result = await Reflect.apply(model.decide, model, ['loan', undefined, options])
+				expect(result.status).toBe('undecided')
+				expect(result.fault).toEqual({ code: 'SIGNAL' })
+				expect(decisionModelResultContract.is(result)).toBe(true)
+				const answer = await Reflect.apply(model.answer, model, [held, { years: 3 }, options])
+				expect(answer.status).toBe('undecided')
+				expect(answer.fault).toEqual({ code: 'SIGNAL' })
+			} finally {
+				model.destroy()
+			}
+		}
+	})
+
+	it('reports only applicable checks for an absent proposal', async () => {
+		const model = createDecisionModel({
+			recipes: [createHandBuiltLoanRecipe()],
+			reader: async () => '{"amount":60000,"income":120000,"years":3,"collateral":null}',
+		})
+		try {
+			const result = await model.decide('loan: amount 50000, income 120000, years 3', {
+				recipe: 'loan',
+			})
+			expect(result.reader?.fields.find((field) => field.field === 'amount')?.failures).toEqual([
+				'appears',
+				'disagreement',
+			])
+		} finally {
+			model.destroy()
+		}
+	})
+
+	it('codes text that expands beyond the interpretation limit on every door', async () => {
+		const model = createDecisionModel({ recipes: [createHandBuiltLoanRecipe()] })
+		try {
+			const message = "don't ".repeat(10922)
+			const held = { ...(await model.decide('loan')), message }
+			for (const result of [
+				await model.decide(message),
+				await model.decide(message, { recipe: 'loan' }),
+				await model.answer(held, {}),
+			]) {
+				expect(result.status).toBe('undecided')
+				expect(result.fault).toEqual({ code: 'TEXT_LIMIT' })
+				expect(result.reasons).toEqual([
+					`A message must not exceed ${INTERPRET_TEXT_LIMIT} characters.`,
+				])
+			}
+		} finally {
+			model.destroy()
+		}
+	})
+	it('previews a reader error message without invoking hostile error getters outside containment', async () => {
+		for (const [error, reason] of [
+			[new Error('offline'), '"offline"'],
+			[
+				Object.defineProperty(new Error(), 'message', {
+					get() {
+						throw new Error('hostile')
+					},
+				}),
+				'object',
+			],
+		]) {
+			const model = createDecisionModel({
+				recipes: [createHandBuiltLoanRecipe()],
+				reader: async () => {
+					throw error
+				},
+			})
+			try {
+				const result = await model.decide('loan: amount 50000, income 120000, years 3', {
+					recipe: 'loan',
+				})
+				expect(result.decision).toBe('approved')
+				expect(result.reader).toEqual({ status: 'failed', reason, fields: [] })
+			} finally {
+				model.destroy()
+			}
+		}
+	})
+	it.each([
+		['3 миллиона', 'amount', 3],
+		['3 mln', 'amount', 3],
+		['3 crore', 'amount', 3],
+		['50000 a month', 'amount', 50000],
+		['1 – 3 years', 'years', 3],
+	])('keeps the law doubt on %s', async (form, field, value) => {
+		const message =
+			field === 'years'
+				? `loan: ${form}, amount 50000, income 120000`
+				: `loan: amount ${form}, income 120000, years 3`
+		const model = createDecisionModel({
+			recipes: [createHandBuiltLoanRecipe()],
+			reader: async () =>
+				JSON.stringify({
+					amount: 50000,
+					income: 120000,
+					years: 3,
+					collateral: null,
+					[field]: value,
+				}),
+		})
+		try {
+			const result = await model.decide(message, { recipe: 'loan' })
+			expect(result.status).toBe('asked')
+			expect(result.decision).toBeUndefined()
+			expect(result.reader?.fields.find((entry) => entry.field === field)?.failures).toContain(
+				'support',
+			)
+		} finally {
+			model.destroy()
+		}
+	})
 	it('keeps an aborted reader call independent of another call on the same model', async () => {
 		const controller = new AbortController()
 		const events: string[] = []
@@ -280,8 +601,9 @@ describe('host reader', () => {
 			expect(result.decision).toBe('approved')
 			expect(requests).toHaveLength(1)
 			expect(requests[0]?.system).toBe(DECISION_MODEL_READER_PROMPT)
-			expect(requests[0]?.user).toContain('Fields:\n- amount')
-			expect(requests[0]?.user).toContain('Message: loan: amount 50000, income 120000, years 3')
+			expect(requests[0]?.user).toBe(
+				'Request: Equipment loan\n\nFields:\n- amount\n- income\n- years: How many years has the business operated?\n- collateral\n\nMessage: loan: amount 50000, income 120000, years 3',
+			)
 			expect(requests[0]?.schema).toMatchObject({
 				required: ['amount', 'income', 'years', 'collateral'],
 			})
@@ -346,7 +668,7 @@ describe('host reader', () => {
 		],
 	])(
 		'asks when the %s field check fails and an answer resolves it',
-		async (_case, message, reply, field, failure) => {
+		async (scenario, message, reply, field, failure) => {
 			const model = createDecisionModel({
 				recipes: [createHandBuiltLoanRecipe()],
 				reader: async () => reply,
@@ -355,8 +677,8 @@ describe('host reader', () => {
 				const result = await model.decide(message, { recipe: 'loan' })
 				expect(result.status).toBe('asked')
 				expect(result.questions.map((question) => question.field)).toContain(field)
-				expect(result.reader?.fields.find((entry) => entry.field === field)?.failures).toContain(
-					failure,
+				expect(result.reader?.fields.find((entry) => entry.field === field)?.failures).toEqual(
+					scenario === 'absent' ? ['appears', 'disagreement'] : [failure],
 				)
 				const answered = await model.answer(result, {
 					amount: 50000,
@@ -440,7 +762,9 @@ describe('host reader', () => {
 			const result = await model.decide(message)
 			expect(result.status).toBe(status)
 			expect(requests).toHaveLength(count)
-			expect(requests[0]?.user).toContain('(amount, income, years, collateral)')
+			expect(requests[0]?.user).toBe(
+				`Requests:\n- loan: Equipment loan (amount, income, years, collateral)\n\nMessage: ${message}`,
+			)
 			expect(result.reader?.status).toBe('read')
 			expect(result.questions[0]?.candidates).toEqual(
 				status === 'asked' ? ['loan', 'none'] : undefined,
