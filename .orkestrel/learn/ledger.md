@@ -147,5 +147,9 @@ One row per dispatched unit and per user ruling on routing or scope. The carrier
 | 2026-11-06 | One review of D27, the guide note, and D30, on numbered claims: 2 of 11 failed, each repaired, with a mutation probe on the limit check. It stalled for an hour at 00:03 on tool calls nobody answered, and it resumed from its transcript with its commands simplified. | `reviewer`, Claude Opus 5.5 | `2e206d4` |
 | 2026-11-06 | Tree-wide gates on the merged tree, four digest controls, and the gates again after the repairs, the second run through the shared lane. The first run's 11 commands and the review's early probes ran outside the lane, before the lane's second tenant was known. | `verifier`, Claude Haiku 5.5 | `2e206d4` |
 | 2026-11-06 | The one held-out read recomputed: 540 figures, 0 differ, and 139 of 144 sealed figures inside their ranges. The hand reading of its 27 records was the Orchestrator's, which chose none of the words. | `checker`, Claude Haiku 5.5 | `plan.md` § State |
-| 2026-11-06 | The proposal function in core, from a clean context. | `opus`, Claude Opus 5.5 | running |
+| 2026-11-06 | The proposal function in core, from a clean context. | `opus`, Claude Opus 5.5 | `1b361a8` |
+| 2026-11-06 | One review of the proposal function on numbered claims, in a clean context: claims 5, 8, 10, and 11 failed. | `reviewer`, GPT-6 Astra | `1b361a8` |
+| 2026-11-06 | The re-audit of those repaired claims: 5 and 10 confirmed, 8 and 11 failed on one list-length gap, repaired as prescribed. | `reviewer`, GPT-6 Astra | `1b361a8` |
+| 2026-11-06 | Tree-wide gates on the function, and the affected gates again after the list-length repair, through the shared lane. | `verifier`, Claude Haiku 5.5 | `1b361a8` |
+| 2026-11-06 | Taskmaster-1 and ABCD's development tables recomputed. 60 Taskmaster-1 figures differ, all one column its brief worded loosely, and every other figure compared agrees. | `checker`, Claude Haiku 5.5 | `plan.md` § State |
 | 2026-11-06 | The design session's rulings on the held-out read and on S3. | design session | `plan.md` O53 |

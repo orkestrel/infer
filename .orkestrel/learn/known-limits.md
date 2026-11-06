@@ -16,6 +16,7 @@ A row leaves this list when a fix lands after M3 shows it costs decisions, or wh
 | `3 years ago`, `3 years old` | claims 3 | a word after the anchor is outside what the law reads | the reader's falsify round |
 | `amount 50000ish` | claims 50000 | the hedge mark is read only for a number before its anchor; M3 reads this form on 0 of 1,800 main rows and 2 of 46 marked rows written to test it, wrong on both routes (`plan.md` O39) | the reader's falsify round |
 | `can I book a table for 2ish` | with `table for` declared, holds 2 and decides | the same hedge limit, reached through an alias. It's 1 row of a held-out read | H2's held-out hand reading |
+| `perfect! book one table for monday at noon please`, `Book 1 table for me` | with `table for` declared, holds 1 | a number before the phrase: the alias reads a number on either side, and the one before it counts the tables. The first is the 1 real wrong binding `table for` added on Taskmaster-1's development rows | Taskmaster-1's development hand reading |
 | `amount 007` | claims 7 | the digits are a declared form | the reader's falsify round |
 | `EUR 50000 amount`, `GBP 90000 amount` | claims the digits | a word before a number passes, so `for 3 years` still reads, and `amount EUR 50000` asks | the reader's falsify round |
 | `two thousand three thousand`, `five hundred hundred` | reads 5000 and 50000 | the word-number grammar, and it's uncommon | the reader's falsify round |
