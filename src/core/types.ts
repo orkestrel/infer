@@ -38,7 +38,7 @@ export interface DecisionModelRule {
 /**
  * Declares a decision with one rated field and an explicit authority limit.
  * @example
- * const input: DecisionModelRecipeInput = { id: 'loan', name: 'Loan', words: ['loan'], shape, rules, total: 'amount', limit: null }
+ * const input: DecisionModelRecipeInput = { id: 'loan', name: 'Loan', words: ['loan'], shape, rules, total: 'amount', limit: 'none' }
  */
 export interface DecisionModelRecipeInput {
 	readonly id: string
@@ -48,7 +48,7 @@ export interface DecisionModelRecipeInput {
 	readonly shape: ObjectShape
 	readonly rules: readonly DecisionModelRule[]
 	readonly total: string
-	readonly limit: number | null
+	readonly limit: number | 'none'
 }
 
 /**

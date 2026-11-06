@@ -47,7 +47,7 @@ describe('host reader', () => {
 						),
 					],
 					total: 'records',
-					limit: null,
+					limit: 'none',
 				}),
 			],
 			reader: async () => '{"records":3}',
@@ -89,7 +89,7 @@ describe('host reader', () => {
 						),
 					],
 					total: 'amount',
-					limit: null,
+					limit: 'none',
 				}),
 			],
 			reader: async () => '{"records":3,"amount":50000,"damage":10}',
@@ -1651,6 +1651,57 @@ describe.each([
 			expect(() =>
 				createDecisionModel({ recipes: [{ ...createLoanRecipe(), id: 'none' }] }),
 			).toThrow('reserved')
+		} finally {
+			model.destroy()
+		}
+	})
+	it('asks which recipe applies when a message about another request names a recipe word', async () => {
+		const model = createDecisionModel({
+			recipes: [
+				createRecipe({
+					id: 'booking',
+					name: 'Table booking',
+					words: ['table'],
+					shape: objectShape({ party: numberShape({ min: 1 }) }),
+					rules: [
+						createRestriction(
+							'size',
+							[createAtom('party', 'above', 12)],
+							'A party above 12 needs a private room.',
+						),
+					],
+					total: 'party',
+					limit: 'none',
+				}),
+				createRecipe({
+					id: 'cancellation',
+					name: 'Booking cancellation',
+					words: ['cancel'],
+					shape: objectShape({ party: numberShape({ min: 1 }) }),
+					rules: [
+						createRestriction(
+							'size',
+							[createAtom('party', 'above', 12)],
+							'A party above 12 needs a staff member.',
+						),
+					],
+					total: 'party',
+					limit: 'none',
+				}),
+			],
+		})
+		try {
+			const crossed = await model.decide('I need to cancel my table for 5')
+			expect(crossed.status).toBe('asked')
+			expect(crossed.questions).toEqual([
+				expect.objectContaining({
+					field: 'recipe',
+					candidates: ['booking', 'cancellation', 'none'],
+				}),
+			])
+			const cancelled = await model.decide('cancel: party 5')
+			expect(cancelled.recipe).toBe('cancellation')
+			expect(cancelled.status).toBe('decided')
 		} finally {
 			model.destroy()
 		}

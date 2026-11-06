@@ -43,7 +43,7 @@ const recipe = createRecipe({
 })
 ```
 
-The declaration compiles to the same full recipe the model accepts. It derives rule references and machine conclusions; it does not infer business policy. Declare a finite numeric limit, or `null` for no limit. Omitting the limit refuses creation. A total must name a declared numeric field that cannot be null or absent; an optional numeric field needs a valid default. Duplicate rule ids and declared or read fields using the reserved conclusion prefix refuse creation. Shape, vocabulary, and family-definition validation remain in force.
+The declaration compiles to the same full recipe the model accepts. It derives rule references and machine conclusions; it does not infer business policy. Declare a finite numeric limit, or `'none'` for no limit. A `null` limit refuses creation. Omitting the limit refuses creation. A total must name a declared numeric field that cannot be null or absent; an optional numeric field needs a valid default. Duplicate rule ids and declared or read fields using the reserved conclusion prefix refuse creation. Shape, vocabulary, and family-definition validation remain in force.
 
 The shorthand provides restriction and referral rules only. For a condition, multiple rating factors, several lines, or an authority limit on another field, construct a full `DecisionModelRecipe` with the family builders. No additional shorthand is implied. Generated conclusions and a disabled cap remain technical evidence in `result`; they do not supply reasons, basis values, or question text. Messages retain the family's `{{field}}` interpolation.
 
@@ -80,6 +80,53 @@ try {
 An asked result survives JSON transport through `decisionModelResultContract`. Pass it to `answer` with a record of field values. Earlier answers persist; an answer to any declared field also acts as a correction. A validated answer closes doubts about that field. Values that fail the shape keep their fault questions. An undeclared field produces an explicit refusal. Answers deeper than the contract's JSON depth limit are refused. Editing the held result's basis or adding a subject does not change the next read: the model rebuilds from the message, recipe, and answers.
 
 When no recipe matches, the model asks which recipe applies. Its `candidates` are recipe ids plus `none`; the question text includes their names. Call `decide(message, { recipe: id })` with a candidate verbatim to select it, or select `none` to decline. An unknown id is refused. Calling `answer` on a recipe question returns undecided with directions to call `decide` instead. The id `none` is reserved.
+
+A message about a different request can name a recipe's words: "I need to cancel my table for 5" names `table`, the word of a `booking` recipe. Declare the other request as its own recipe with its own words, such as `cancel`. The model then sees two recipes named and asks which applies instead of deciding. No other declaration is needed. A message naming only `cancel` goes to the cancellation recipe.
+
+```ts
+import { createDecisionModel, createRecipe, createRestriction } from '@orkestrel/learn'
+import { numberShape, objectShape } from '@orkestrel/contract'
+import { createAtom } from '@orkestrel/reason'
+
+const model = createDecisionModel({
+	recipes: [
+		createRecipe({
+			id: 'booking',
+			name: 'Table booking',
+			words: ['table'],
+			shape: objectShape({ party: numberShape({ min: 1 }) }),
+			rules: [
+				createRestriction(
+					'size',
+					[createAtom('party', 'above', 12)],
+					'A party above 12 needs a private room.',
+				),
+			],
+			total: 'party',
+			limit: 'none',
+		}),
+		createRecipe({
+			id: 'cancellation',
+			name: 'Booking cancellation',
+			words: ['cancel'],
+			shape: objectShape({ party: numberShape({ min: 1 }) }),
+			rules: [
+				createRestriction(
+					'size',
+					[createAtom('party', 'above', 12)],
+					'A party above 12 needs a staff member.',
+				),
+			],
+			total: 'party',
+			limit: 'none',
+		}),
+	],
+})
+const crossed = await model.decide('I need to cancel my table for 5')
+crossed.status // 'asked', with a recipe question whose candidates are booking, cancellation, and none
+const cancelled = await model.decide('cancel: party 5')
+cancelled.recipe // 'cancellation'
+```
 
 Automatic selection uses the extractor and recipe matcher, then follows the same field-reading stages as explicit selection and answers. Each read has a fresh context, so separate messages do not carry values into each other. No interpretation history or formatted prompt is retained.
 

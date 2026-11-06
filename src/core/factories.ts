@@ -133,8 +133,8 @@ export function createRecipe(input: DecisionModelRecipeInput): DecisionModelReci
 		if (!isContractShape(shape) || shape.category !== 'object')
 			throw new DecisionModelError('Declare a valid object shape.')
 		createContract(shape)
-		if (limit !== null && !isFiniteNumber(limit))
-			throw new DecisionModelError('Declare a finite limit or null for no limit.')
+		if (limit !== 'none' && !isFiniteNumber(limit))
+			throw new DecisionModelError("Declare a finite limit or 'none' for no limit.")
 		if (
 			!isString(total) ||
 			total.length === 0 ||

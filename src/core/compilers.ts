@@ -98,10 +98,12 @@ export function compileRecipeDefinition(input: DecisionModelRecipeInput): Decisi
 				'cap',
 				[
 					createAtom(['outcome', 'rated'], 'equals', true),
-					...(input.limit === null ? [] : [createAtom(['outcome', 'total'], 'above', input.limit)]),
+					...(input.limit === 'none'
+						? []
+						: [createAtom(['outcome', 'total'], 'above', input.limit)]),
 				],
 				createAtom('capped', 'equals', true),
-				input.limit === null
+				input.limit === 'none'
 					? { enabled: false }
 					: { description: `The ${input.total} is above the limit of ${input.limit}.` },
 			),

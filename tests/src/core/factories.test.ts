@@ -70,7 +70,7 @@ describe('recipe authoring', () => {
 	})
 	it('keeps the disabled cap and generated keys out of every person-facing field', async () => {
 		const model = createDecisionModel({
-			recipes: [createRecipe({ ...createAuthoredLoanInput(), limit: null })],
+			recipes: [createRecipe({ ...createAuthoredLoanInput(), limit: 'none' })],
 		})
 		try {
 			for (const [message, decision] of [
@@ -104,17 +104,23 @@ describe('recipe authoring', () => {
 			effect: 'referral',
 		})
 	})
-	it('requires a finite limit or explicit null', () => {
+	it("requires a finite limit or 'none' and refuses null", () => {
 		const { limit: _limit, ...input } = createAuthoredLoanInput()
 		for (const invalid of [
 			input,
 			{ ...input, limit: undefined },
+			{ ...input, limit: null },
+			{ ...input, limit: 'unlimited' },
 			{ ...input, limit: Infinity },
 			{ ...input, limit: NaN },
 		])
 			expect(() => Reflect.apply(createRecipe, undefined, [invalid])).toThrow(DecisionModelError)
+		for (const invalid of [input, { ...input, limit: null }, { ...input, limit: 'unlimited' }])
+			expect(() => Reflect.apply(createRecipe, undefined, [invalid])).toThrow(
+				"Declare a finite limit or 'none' for no limit.",
+			)
 		expect(createRecipe({ ...input, limit: 0 }).authority.rules[0]?.enabled).not.toBe(false)
-		expect(createRecipe({ ...input, limit: null }).authority.rules[0]?.enabled).toBe(false)
+		expect(createRecipe({ ...input, limit: 'none' }).authority.rules[0]?.enabled).toBe(false)
 	})
 	it('requires a declared numeric total that cannot be absent or null', () => {
 		const input = createAuthoredLoanInput()
