@@ -21,6 +21,7 @@ A row leaves this list when a fix lands after M3 shows it costs decisions, or wh
 | `Reserve the lab microscope for 97 total hours. A supervisor will be present for 16 hours` | holds `hours` 16 | the modifier breaks the link to 97, so the word binds one number, which is the single-number gap in `plan.md` D24 | the review of `interpret`'s repair |
 | `hours 30. hours 50. days 2` | computes `hours`, with 30 and 50 unclaimed and no question | a field both mapped and computed is computed | the review of `interpret`'s repair |
 | turn 1 `hours 40`, turn 2 a conflict that asks, turn 3 no answer | carries 40 at 0.7 with no question | a carried value outlives the conflict that followed it | the review of `interpret`'s repair |
+| `pre-lab hours 97. hours 16` | holds `hours` 16 | a phrase that fails the token gate still owns the word, so `hours` binds one number | the review of `interpret`'s repair |
 | `amount 50000 a year` where `years` has the alias `year` | claims 50000 | `a` followed by an anchor is admitted, as the law is written | the reader's falsify round |
 | `my 401k`, `403k` with no anchor declaring them | reads 401,000 and 403,000, where they read foreign before | `k` is a declared suffix and the plan shape went with the lists, because no list-free rule tells them apart. A declared anchor keeps its own digits | the two laws |
 
@@ -28,6 +29,8 @@ A row leaves this list when a fix lands after M3 shows it costs decisions, or wh
 
 | Example message | What it does | Why it stays | Source |
 | --- | --- | --- | --- |
+| `profit and loss 5. loss 6`, with mappings `profit and loss` and `loss` | asks | `and` is a clause break, so a phrase holding one owns nothing | the review of `interpret`'s repair |
+| `term 30 interest rate, rate 6`, with `term`, and `rate` with alias `interest rate` | asks | the displaced span links term's 30, the same family as `age 25 hours 40. hours 40` | the review of `interpret`'s repair |
 | `man-hours 97. 38 hours` | asks | the anchor pattern admits a hyphen, so `hours` occurs with two numbers. It is safe, and it is listed so nobody reads it as a bug | the review of `interpret`'s repair |
 | `We have export clearance`, `We have no export clearance` | asks, on both routes, with a boolean field or a 0/1 number | a yes/no fact in words has no number for the exact checks to find, and a yes/no reader isn't in M3. If this row is what costs bar 2, it goes to the user as an option with the numbers | the design session, on M3's grid |
 | `amount 50000 income 120000` | asks for both | `income` sits equally close to each number, so the tie rule refuses both | the design session, on the two laws |
@@ -60,5 +63,7 @@ Each holds for no class on M3's reading, under the ruling in `plan.md` O38.
 | `museum: records amount not 1. 3. 4.` with a reply of `amount` 4 | the reader holds `amount` 4 past a doubt that also covers it | a number's refusal records one field, so the law in `plan.md` O39 can't read a doubt two field words share. A crafted form, which M3's main rows don't show causing harm | the law's re-audit |
 
 ## Crafted cost, not a limit on a reading
+
+A recipe declaring a link word such as `to` as an anchor reads quadratic at 65 KB, which is the developer's own choice.
 
 A message at the text limit built as `loan: amount ====… 1 1 1…` reads in about 2 s, against about 74 ms for a message of ordinary shape. It is quadratic in one gap test, and bounded by the limit. The design session ruled it advisory, because it isn't a realistic load.
