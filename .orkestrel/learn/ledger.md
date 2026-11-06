@@ -117,3 +117,6 @@ One row per dispatched unit and per user ruling on routing or scope. The carrier
 | 2026-11-05 | Correction: a field with no floor value fails `support` when refusals were omitted. | `astra`, GPT-6 Astra | the commit that adds this row |
 | 2026-11-05 | Re-audit of the repaired claim: held, and one finding beyond it, a doubt two field words share, kept as a known limit. | `reviewer`, GPT-6 Astra | `known-limits.md` |
 | 2026-11-05 | Tree-wide gates on the reader law and D32's lockfile: format, lint, types, build, `npm test`, and guides, all exit 0. | `verifier`, GPT-6 Luna | the commit that adds this row |
+| 2026-11-05 | Fresh batch's grid, packets, and a sized copy of the writer's scripts on a new seed, with the driver's M3 sizes read from the prep directory. No writer started. | `astra`, GPT-6 Astra | `plan.md` § State |
+| 2026-11-05 | Fresh batch's grid checked from its definitions: rows, outcomes, omissions, no overlap, audit and negative control, packets enumerated with no withheld fact leaking, and the writer's diff holding sizes and paths only. | `checker`, GPT-6 Luna | `plan.md` § State |
+| 2026-11-05 | Design session's rulings: `omitted` above 0 fails `support` under O39's law, and a doubt two field words share stays a known limit. | design session, under the user's delegation | `known-limits.md` |
