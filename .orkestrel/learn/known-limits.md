@@ -14,7 +14,7 @@ A row leaves this list when a fix lands after M3 shows it costs decisions, or wh
 | `amount 3%`, `amount 3 percent`, `amount $5%` | claims 3 or 5 | percent is a declared form, and a claim doesn't check its unit | M1's re-audit; the reader's falsify round |
 | `years 3. months` | claims 3 | a sentence end is a boundary, the sibling of `years 3, months` | the reader's falsify round |
 | `3 years ago`, `3 years old` | claims 3 | a word after the anchor is outside what the law reads | the reader's falsify round |
-| `amount 50000ish` | claims 50000 | the hedge mark is read only for a number before its anchor | the reader's falsify round |
+| `amount 50000ish` | claims 50000 | the hedge mark is read only for a number before its anchor; M3 reads this form on 0 of 1,800 main rows and 2 of 46 marked rows written to test it, wrong on both routes (`plan.md` O39) | the reader's falsify round |
 | `amount 007` | claims 7 | the digits are a declared form | the reader's falsify round |
 | `EUR 50000 amount`, `GBP 90000 amount` | claims the digits | a word before a number passes, so `for 3 years` still reads, and `amount EUR 50000` asks | the reader's falsify round |
 | `two thousand three thousand`, `five hundred hundred` | reads 5000 and 50000 | the word-number grammar, and it's uncommon | the reader's falsify round |
