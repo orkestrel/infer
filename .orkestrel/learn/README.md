@@ -50,6 +50,7 @@ The tracked record of the provisional package `@orkestrel/learn`: an environment
 | `designs/route.md` | the skeleton's route: what the composed model builds, cuts, and reports |
 | `designs/askonce.md` | M5's written contract, on paper: candidate state apart from confirmed state, the exchange, and its invariants |
 | `designs/partofgroup.md` | a number that's only part of a group, on paper: its rate per corpus, the candidate laws replayed, and what stays a known limit |
+| `designs/salvage.md` | what to keep from this package, where it belongs, and what to leave behind, after E1 failed |
 | `designs/shapeshape.md` | how `@orkestrel/contract` publishes a nested `shape`: the routes ruled, the category built, the schema's limit, and the take-up |
 | `family-audit-verdict.md` | the verdict of the independent read of `qualifier`, `rater`, and `interpret`, until its last row closes |
 | `known-limits.md` | what `interpret` reads wrong and keeps under the freeze, each with its example message, for M3 to read |
