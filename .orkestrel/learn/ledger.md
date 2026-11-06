@@ -156,5 +156,11 @@ One row per dispatched unit and per user ruling on routing or scope. The carrier
 | 2026-11-06 | All 690 rows Taskmaster-1 binds on `people`, marked with no arm in view. The Orchestrator read the same list, with sight of S3's earlier lists. | `scout`, Claude Haiku 5.5 | `plan.md` § State |
 | 2026-11-06 | The alias rows on Taskmaster-1's held-out and every row the floor binds on RESTAURANTS-8K and MultiWOZ booking, marked by three clean readers with no arm in view. | `scout`, Claude Haiku 5.5 | `designs/partofgroup.md` |
 | 2026-11-06 | The readers' 15 differences, among 114 agreed rows as controls. | `reviewer`, GPT-6 Astra | `designs/partofgroup.md` |
+| 2026-11-06 | The user's ruling: land S1 and S3, and run one bounded read on the records category question. | user | `plan.md` O55 |
+| 2026-11-06 | Gates on S1 and S3 in `interpret`, and on `learn` with them taken in. | `verifier`, Claude Haiku 5.5 | `interpret` `834ec18` |
+| 2026-11-06 | A seeded differential and a review of S1 and S3, from a clean context. | `reviewer`, GPT-6 Astra | running |
+| 2026-11-06 | E1's training labels, 2,800 rows in seven lists. | `distiller`, Claude Sonnet 5.5 | `plan.md` § Sequence |
+| 2026-11-06 | E1's held-out labels, 1,000 rows, blind to each other. | `distiller`, Claude Opus 5.5; `distiller`, GPT-6 Astra | running |
+| 2026-11-06 | E1's classifier, from a clean context, on training and calibration rows only. | `astra`, GPT-6 Astra | running |
 | 2026-11-06 | The design session's rulings on the held-out read and on S3. | design session | `plan.md` O53 |
 | 2026-11-06 | The design session's framing of S3: a failed bar with a recommended exception. | design session | `plan.md` O54 |
