@@ -31,6 +31,94 @@ import { DECISION_MODEL_READER_PROMPT } from '@src/core'
 import { stringShape } from '@orkestrel/contract'
 
 describe('host reader', () => {
+	it('asks about records when the field doubt is omitted past the refusal cap', async () => {
+		const model = createDecisionModel({
+			recipes: [
+				createRecipe({
+					id: 'museum',
+					name: 'Museum',
+					words: ['museum'],
+					shape: objectShape({ records: numberShape() }),
+					rules: [
+						createRestriction(
+							'history',
+							[createAtom('records', 'below', 2)],
+							'Two records required.',
+						),
+					],
+					total: 'records',
+					limit: null,
+				}),
+			],
+			reader: async () => '{"records":3}',
+		})
+		try {
+			const result = await model.decide('museum: 3. ' + '99. '.repeat(31) + 'records 1 – 2.', {
+				recipe: 'museum',
+			})
+			expect(result.refusals?.omitted).toBe(2)
+			expect(result.refusals?.items.every((refusal) => refusal.reason === 'unanchored')).toBe(true)
+			expect(result.status).toBe('asked')
+			expect(result.decision).toBeUndefined()
+			expect(result.questions.map((question) => question.field)).toEqual(['records'])
+			expect(result.reader?.fields).toEqual([{ field: 'records', failures: ['support'] }])
+			const answered = await model.answer(result, { records: 3 })
+			expect(answered.decision).toBe('approved')
+			expect(answered.reader?.fields).toEqual([{ field: 'records', failures: [] }])
+		} finally {
+			model.destroy()
+		}
+	})
+	it('asks about records when a reader fills a field the floor doubted', async () => {
+		const model = createDecisionModel({
+			recipes: [
+				createRecipe({
+					id: 'museum',
+					name: 'Museum',
+					words: ['museum'],
+					shape: objectShape({
+						records: numberShape(),
+						amount: numberShape(),
+						damage: numberShape(),
+					}),
+					rules: [
+						createRestriction(
+							'history',
+							[createAtom('records', 'below', 2)],
+							'Two records are required.',
+						),
+					],
+					total: 'amount',
+					limit: null,
+				}),
+			],
+			reader: async () => '{"records":3,"amount":50000,"damage":10}',
+		})
+		try {
+			const result = await model.decide('museum: records 1 – 3. amount 50000. damage 10.', {
+				recipe: 'museum',
+			})
+			expect(result.refusals?.items).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({
+						start: 16,
+						end: 17,
+						field: 'records',
+						reason: 'following-word',
+					}),
+					expect.objectContaining({ start: 20, end: 21, reason: 'unanchored' }),
+				]),
+			)
+			expect(result.status).toBe('asked')
+			expect(result.decision).toBeUndefined()
+			expect(result.questions.map((question) => question.field)).toEqual(['records'])
+			expect(result.reader?.fields.find((field) => field.field === 'records')?.failures).toEqual([
+				'support',
+			])
+		} finally {
+			model.destroy()
+		}
+	})
 	it.each([undefined, async () => '{"recipe":"none"}'])(
 		'codes only an explicit none selection as NO_RECIPE (%s)',
 		async (reader) => {
@@ -708,7 +796,9 @@ describe('host reader', () => {
 				expect(result.status).toBe('asked')
 				expect(result.questions.map((question) => question.field)).toContain(field)
 				expect(result.reader?.fields.find((entry) => entry.field === field)?.failures).toEqual(
-					scenario === 'absent' ? ['appears', 'disagreement'] : [failure],
+					scenario === 'absent'
+						? ['appears', 'disagreement']
+						: [...(scenario === 'superseded' ? ['support'] : []), failure],
 				)
 				const answered = await model.answer(result, {
 					amount: 50000,

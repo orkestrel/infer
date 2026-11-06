@@ -20,6 +20,128 @@ import {
 } from '@orkestrel/contract'
 
 describe('reader exact checks', () => {
+	it('refuses an unassigned field past the refusal cap but preserves interpreted and answered fields', () => {
+		const shape = objectShape({ records: numberShape() })
+		const numbers = scanNumbers('records 3')
+		const refusals = {
+			items: [{ start: 8, end: 9, text: '3', reason: 'unanchored' }],
+			omitted: 1,
+		} as const
+		expect(
+			entry.scanDecisionModelProposal(shape, { records: 3 }, numbers, [], {}, refusals),
+		).toEqual([{ field: 'records', failures: ['support'] }])
+		expect(
+			entry.scanDecisionModelProposal(
+				shape,
+				{ records: 3 },
+				numbers,
+				[{ name: 'records', value: 3, confidence: 1, provenance: { category: 'extracted' } }],
+				{},
+				refusals,
+			),
+		).toEqual([{ field: 'records', failures: [] }])
+		expect(
+			entry.scanDecisionModelProposal(shape, { records: 3 }, numbers, [], { records: 3 }, refusals),
+		).toEqual([{ field: 'records', failures: [] }])
+	})
+	it.each([
+		'preceding-word',
+		'following-word',
+		'unreadable',
+		'negation',
+		'correction',
+		'collection',
+	] as const)('keeps a field doubt from %s on a different proposed number', (reason) => {
+		const shape = objectShape({ records: numberShape() })
+		const numbers = scanNumbers('records 1. 3.')
+		for (const field of ['records', ['records']]) {
+			const refusals = { items: [{ start: 8, end: 9, text: '1', field, reason }], omitted: 0 }
+			expect(
+				entry.scanDecisionModelProposal(shape, { records: 3 }, numbers, [], {}, refusals),
+			).toEqual([{ field: 'records', failures: ['support'] }])
+			expect(
+				entry.scanDecisionModelProposal(
+					shape,
+					{ records: 3 },
+					numbers,
+					[{ name: 'records', value: 3, confidence: 1, provenance: { category: 'extracted' } }],
+					{},
+					refusals,
+				),
+			).toEqual([{ field: 'records', failures: [] }])
+			expect(
+				entry.scanDecisionModelProposal(
+					shape,
+					{ records: 3 },
+					numbers,
+					[],
+					{ records: 3 },
+					refusals,
+				),
+			).toEqual([{ field: 'records', failures: [] }])
+		}
+	})
+	it.each(['anchor-tie', 'unanchored'] as const)('permits a field refusal for %s', (reason) => {
+		expect(
+			entry.scanDecisionModelProposal(
+				objectShape({ records: numberShape() }),
+				{ records: 3 },
+				scanNumbers('records 1. 3.'),
+				[],
+				{},
+				{ items: [{ start: 8, end: 9, text: '1', field: 'records', reason }], omitted: 0 },
+			),
+		).toEqual([{ field: 'records', failures: [] }])
+	})
+	it('limits field doubts to the named field and supplied refusals', () => {
+		const shape = objectShape({ records: numberShape() })
+		const numbers = scanNumbers('records 1. 3.')
+		expect(entry.scanDecisionModelProposal(shape, { records: 3 }, numbers, [], {})).toEqual([
+			{ field: 'records', failures: [] },
+		])
+		for (const field of [undefined, 'amount', ['amount'], ['records', 'count']]) {
+			expect(
+				entry.scanDecisionModelProposal(
+					shape,
+					{ records: 3 },
+					numbers,
+					[],
+					{},
+					{
+						items: [
+							{
+								start: 8,
+								end: 9,
+								text: '1',
+								...(field === undefined ? {} : { field }),
+								reason: 'following-word',
+							},
+						],
+						omitted: 0,
+					},
+				),
+			).toEqual([{ field: 'records', failures: [] }])
+		}
+	})
+	it.each([
+		{ value: null, failure: 'missing' },
+		{ value: '3', failure: 'nonnumeric' },
+		{ value: 4, failure: 'appears' },
+	])('preserves $failure ahead of field support', ({ value, failure }) => {
+		expect(
+			entry.scanDecisionModelProposal(
+				objectShape({ records: numberShape() }),
+				{ records: value },
+				scanNumbers('records 1. 3.'),
+				[],
+				{},
+				{
+					items: [{ start: 8, end: 9, text: '1', field: 'records', reason: 'following-word' }],
+					omitted: 0,
+				},
+			),
+		).toEqual([{ field: 'records', failures: [failure] }])
+	})
 	it('keeps recorded unanchored support and refuses missing evidence past the cap', () => {
 		const numbers = scanNumbers('amount 25')
 		const claims = { amount: 25 }

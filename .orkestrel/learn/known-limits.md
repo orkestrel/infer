@@ -53,6 +53,7 @@ Each holds for no class on M3's reading, under the ruling in `plan.md` O38.
 | `A single paper traces its origin … I saved the draft 3 times` | the reader holds `records` 3, and it decides with no question | one row, and the number is stated | `plan.md` O38 |
 | `The specimen is a 1 for danger out of 4` | the reader holds `hazard` 4, the scale's top | one row, and the number is stated | `plan.md` O38 |
 | `Training finished on this laboratory microscope is 6 hours, and I want 69 hours` | the reader holds `training` 69, the booking's number | one row, beside the `hours` class `plan.md` O38 reopens | `plan.md` O38 |
+| `museum: records amount not 1. 3. 4.` with a reply of `amount` 4 | the reader holds `amount` 4 past a doubt that also covers it | a number's refusal records one field, so the law in `plan.md` O39 can't read a doubt two field words share. A crafted form, which M3's main rows don't show causing harm | the law's re-audit |
 
 ## Crafted cost, not a limit on a reading
 

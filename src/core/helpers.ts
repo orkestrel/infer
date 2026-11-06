@@ -54,7 +54,23 @@ export function scanDecisionModelProposal(
 		else {
 			if (!matchesDecisionModelNumber(value, numbers)) failures.push('appears')
 			else {
-				if (!matchesDecisionModelSupport(value, claims, numbers, refusals)) failures.push('support')
+				if (
+					(interpreted === undefined && (refusals?.omitted ?? 0) > 0) ||
+					(interpreted === undefined &&
+						refusals?.items.some(
+							(entry) =>
+								entry.field !== undefined &&
+								formatField(entry.field) === field &&
+								(entry.reason === 'preceding-word' ||
+									entry.reason === 'following-word' ||
+									entry.reason === 'unreadable' ||
+									entry.reason === 'negation' ||
+									entry.reason === 'correction' ||
+									entry.reason === 'collection'),
+						)) ||
+					!matchesDecisionModelSupport(value, claims, numbers, refusals)
+				)
+					failures.push('support')
 				if (!matchesDecisionModelMultiplicity(value, claims, numbers)) failures.push('unshared')
 				if (!matchesDecisionModelRevision(value, numbers)) failures.push('superseded')
 			}
