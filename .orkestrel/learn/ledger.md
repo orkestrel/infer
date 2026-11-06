@@ -141,6 +141,8 @@ One row per dispatched unit and per user ruling on routing or scope. The carrier
 | 2026-11-05 | `nights` on Taskmaster-2, with predictions sealed first: 89 figures, 0 differ. | `checker`, Claude Haiku 5.5 | `plan.md` § State |
 | 2026-11-05 | H4's model, written and read on development, in a clean context. Both arms fail the screen. | `astra`, GPT-6 Astra | `plan.md` § State |
 | 2026-11-05 | H4's table recomputed: 14,832 figures, 0 differ. The hand reading of its 59 records and 160 shifted proposals was the Orchestrator's, a lane that didn't write the model. | `checker`, Claude Haiku 5.5 | `plan.md` § State |
-| 2026-11-05 | D27 and the guide note. | `builder`, Claude Sonnet 5.5 | running |
-| 2026-11-05 | D30, in its own checkout, which also serves as the fresh-clone proof. | `astra`, GPT-6 Astra | running |
+| 2026-11-05 | D27 and the guide note. | `builder`, Claude Sonnet 5.5 | `080676d` |
+| 2026-11-05 | D30, in its own checkout, which also served as the clean-clone proof, folded back and removed. | `astra`, GPT-6 Astra | `2e206d4` |
 | 2026-11-05 | The user's word on the reins, and the design session's rulings overnight. | user, through the design session; design session | `plan.md` O47 to O52 |
+| 2026-11-06 | One review of D27, the guide note, and D30, on numbered claims: 2 of 11 failed, each repaired, with a mutation probe on the limit check. It stalled for an hour at 00:03 on tool calls nobody answered, and it resumed from its transcript with its commands simplified. | `reviewer`, Claude Opus 5.5 | `2e206d4` |
+| 2026-11-06 | Tree-wide gates on the merged tree, four digest controls, and the gates again after the repairs, the second run through the shared lane. The first run's 11 commands and the review's early probes ran outside the lane, before the lane's second tenant was known. | `verifier`, Claude Haiku 5.5 | `2e206d4` |
