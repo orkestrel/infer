@@ -167,5 +167,6 @@ One row per dispatched unit and per user ruling on routing or scope. The carrier
 | 2026-11-06 | E1's read recomputed: 1 of 510 figures differs, a median by rounding, and both verdicts agree. | `checker`, Claude Haiku 5.5 | `plan.md` § State |
 | 2026-11-06 | E1's answers on the agent study's labeled rows, scored by the session holding those labels. | design session | `plan.md` § State |
 | 2026-11-06 | `learn`'s gates on the published builds, after the release. | `verifier`, Claude Haiku 5.5 | `plan.md` § State |
+| 2026-11-06 | E2's routing arms scored on the agent study's labeled rows, by the session holding those labels. | design session | `plan.md` § State |
 | 2026-11-06 | The design session's rulings on the held-out read and on S3. | design session | `plan.md` O53 |
 | 2026-11-06 | The design session's framing of S3: a failed bar with a recommended exception. | design session | `plan.md` O54 |

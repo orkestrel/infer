@@ -26,7 +26,7 @@ The campaign's largest value has left the package already: `reason`, `qualifier`
 | --- | --- |
 | **`DecisionModel` as a package** | Its rules half is `program`: it calls `createProgram(buildProgramDefinition(...))`, and the rest is `interpret`'s extractor and the fill checks, wired together. It's a good demo of the composition, and the composition has no consumer. On reader-free human text it doesn't beat a plain rule (`plain/A` leads every held-out cell), and there's no evidence it's safer than one |
 | `createRecipe`, `createRestriction`, `createReferral` | A shorthand over `program`. A reader got six of six from it, and it could become a guide example in `program` if anyone asks |
-| The E1 classifier and the `dense*` extension | It failed its seal, and it's left under `tmp/`. `dense*` stays in history at the parent of `a6a25c4` |
+| The E1 classifier and the `dense*` extension | E1 failed its seal, and E2 found no job for it either: `dense*` routing between the judges beat neither a per-label rule by its sealed condition nor a single cutoff on the agent study's rows. Both are left under `tmp/`. `dense*` stays in history at the parent of `a6a25c4` |
 | Ask once, the tied rule, and H3 as planned | Each answers a problem only `DecisionModel` has |
 | The keyword floor | It reads 76 of 102 against Mica's 79 on one family, and 25.86 against 67.24 on another set. It's a control, and nothing shows it's a judge |
 | `tests/setupStudy.ts` and the corpus scripts | They serve this package's reads, and the method above is what's portable |
