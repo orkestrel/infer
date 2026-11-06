@@ -18,6 +18,9 @@ A row leaves this list when a fix lands after M3 shows it costs decisions, or wh
 | `amount 007` | claims 7 | the digits are a declared form | the reader's falsify round |
 | `EUR 50000 amount`, `GBP 90000 amount` | claims the digits | a word before a number passes, so `for 3 years` still reads, and `amount EUR 50000` asks | the reader's falsify round |
 | `two thousand three thousand`, `five hundred hundred` | reads 5000 and 50000 | the word-number grammar, and it's uncommon | the reader's falsify round |
+| `Reserve the lab microscope for 97 total hours. A supervisor will be present for 16 hours` | holds `hours` 16 | the modifier breaks the link to 97, so the word binds one number, which is the single-number gap in `plan.md` D24 | the review of `interpret`'s repair |
+| `hours 30. hours 50. days 2` | computes `hours`, with 30 and 50 unclaimed and no question | a field both mapped and computed is computed | the review of `interpret`'s repair |
+| turn 1 `hours 40`, turn 2 a conflict that asks, turn 3 no answer | carries 40 at 0.7 with no question | a carried value outlives the conflict that followed it | the review of `interpret`'s repair |
 | `amount 50000 a year` where `years` has the alias `year` | claims 50000 | `a` followed by an anchor is admitted, as the law is written | the reader's falsify round |
 | `my 401k`, `403k` with no anchor declaring them | reads 401,000 and 403,000, where they read foreign before | `k` is a declared suffix and the plan shape went with the lists, because no list-free rule tells them apart. A declared anchor keeps its own digits | the two laws |
 
@@ -25,6 +28,7 @@ A row leaves this list when a fix lands after M3 shows it costs decisions, or wh
 
 | Example message | What it does | Why it stays | Source |
 | --- | --- | --- | --- |
+| `man-hours 97. 38 hours` | asks | the anchor pattern admits a hyphen, so `hours` occurs with two numbers. It is safe, and it is listed so nobody reads it as a bug | the review of `interpret`'s repair |
 | `We have export clearance`, `We have no export clearance` | asks, on both routes, with a boolean field or a 0/1 number | a yes/no fact in words has no number for the exact checks to find, and a yes/no reader isn't in M3. If this row is what costs bar 2, it goes to the user as an option with the numbers | the design session, on M3's grid |
 | `amount 50000 income 120000` | asks for both | `income` sits equally close to each number, so the tie rule refuses both | the design session, on the two laws |
 | `The rent is $3,875 a month for 6 months` | asks for the rent | `a` is a link only before an anchor, and `month` is not this recipe's `months` | the two laws, a right case lost |
