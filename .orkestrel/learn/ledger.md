@@ -139,7 +139,8 @@ One row per dispatched unit and per user ruling on routing or scope. The carrier
 | 2026-11-05 | H2's first table recomputed: 382 figures, 0 differ. One check read as failed because the brief let aliases count as recipe words. | `checker`, Claude Haiku 5.5 | `plan.md` § State |
 | 2026-11-05 | H2 within a corpus, recomputed: 340 figures, 0 differ, and scope passes on all rows. | `checker`, Claude Haiku 5.5 | `plan.md` § State |
 | 2026-11-05 | `nights` on Taskmaster-2, with predictions sealed first: 89 figures, 0 differ. | `checker`, Claude Haiku 5.5 | `plan.md` § State |
-| 2026-11-05 | H4's model, written and read on development, in a clean context. | `astra`, GPT-6 Astra | running |
+| 2026-11-05 | H4's model, written and read on development, in a clean context. Both arms fail the screen. | `astra`, GPT-6 Astra | `plan.md` § State |
+| 2026-11-05 | H4's table recomputed: 14,832 figures, 0 differ. The hand reading of its 59 records and 160 shifted proposals was the Orchestrator's, a lane that didn't write the model. | `checker`, Claude Haiku 5.5 | `plan.md` § State |
 | 2026-11-05 | D27 and the guide note. | `builder`, Claude Sonnet 5.5 | running |
 | 2026-11-05 | D30, in its own checkout, which also serves as the fresh-clone proof. | `astra`, GPT-6 Astra | running |
-| 2026-11-05 | The user's word on the reins, and the design session's rulings overnight. | user, through the design session; design session | `plan.md` O47 to O50 |
+| 2026-11-05 | The user's word on the reins, and the design session's rulings overnight. | user, through the design session; design session | `plan.md` O47 to O52 |
