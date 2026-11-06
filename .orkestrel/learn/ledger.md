@@ -152,4 +152,7 @@ One row per dispatched unit and per user ruling on routing or scope. The carrier
 | 2026-11-06 | The re-audit of those repaired claims: 5 and 10 confirmed, 8 and 11 failed on one list-length gap, repaired as prescribed. | `reviewer`, GPT-6 Astra | `1b361a8` |
 | 2026-11-06 | Tree-wide gates on the function, and the affected gates again after the list-length repair, through the shared lane. | `verifier`, Claude Haiku 5.5 | `1b361a8` |
 | 2026-11-06 | Taskmaster-1 and ABCD's development tables recomputed. 60 Taskmaster-1 figures differ, all one column its brief worded loosely, and every other figure compared agrees. | `checker`, Claude Haiku 5.5 | `plan.md` § State |
+| 2026-11-06 | Taskmaster-1 and ABCD's held-out tables recomputed: 1,005 figures, 0 differ, and 66 sealed cells, 0 outside. Its recount of the adopted words differs on 14 of 24 figures, by how a word before a period is read. | `checker`, Claude Haiku 5.5 | `plan.md` § State |
+| 2026-11-06 | All 690 rows Taskmaster-1 binds on `people`, marked with no arm in view. The Orchestrator read the same list, with sight of S3's earlier lists. | `scout`, Claude Haiku 5.5 | `plan.md` § State |
 | 2026-11-06 | The design session's rulings on the held-out read and on S3. | design session | `plan.md` O53 |
+| 2026-11-06 | The design session's framing of S3: a failed bar with a recommended exception. | design session | `plan.md` O54 |

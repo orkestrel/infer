@@ -208,6 +208,8 @@ booking?.aliases.party?.[1] // { text: 'table for', support: 3, contradiction: 0
 
 A word that must refuse a recipe looks exactly like a word that names it: `cancel` on a booking recipe has high support and almost no contradiction. Automatic adoption took it. On one held-out read across two corpora, automatically adopted words gained a recipe on 66 and 21 off-topic turns, where adopted aliases and a person-chosen word gained none. A person reads what the decided rows say. Declare a request a recipe mustn't decide as its own recipe; see [Results and answers](#results-and-answers) for the cancellation recipe.
 
+Real labels show the same thing, and a word can't fix it. On a corpus with a true intent on each dialog, about a quarter of first messages naming `refund` asked for one, 48 of 189 on one split and 43 of 187 on the other, and most of the rest asked about an existing refund. Contradiction refuses `refund`, so a threshold has nothing better to adopt: it took `mind`, then `changed` and `mind`, on two parts of one split, and nothing on two parts of the other. Those two words named a true request on 50 percent of the turns naming them on rows they didn't come from, and reached 27 percent of requests. So a rule's adoption isn't stable, and this request belongs to the recipe question or its own recipe. Declaring status as its own recipe moved 41 and 54 of those messages to the recipe question, and lost no request.
+
 ### Read the alias counts
 
 A candidate is the plain word, or the plain two words, directly before or directly after a stated number. The following counts describe one candidate on one field:
