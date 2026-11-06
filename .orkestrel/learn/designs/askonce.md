@@ -123,19 +123,30 @@ Each is a test, and a review's numbered claim.
 
 ## How it's measured, once built
 
-A people rule, written before the read and holding no language model, stands in for the person: it confirms a candidate that's the row's true recipe and answers what it knows, says `none` on a near-domain row, and switches on a wrong candidate. Saved traces can't measure this, because they hold no such exchange.
+A people rule, written before the read and holding no language model, stands in for the person. Saved traces can't measure this, because they hold no such exchange. It reads three people, because a rule that always notices a wrong candidate assumes the answer:
 
-Report, beside each other, on human rows, on the same split discipline as H1:
+| Person | On a right candidate | On a wrong candidate, or a near-domain row |
+| --- | --- | --- |
+| **Careful** | confirms and answers | says `none`, or switches to the true recipe |
+| **Answers what's asked** | confirms and answers | **answers the field questions and doesn't change the recipe** |
+| **Careless host** | confirms for the person | confirms for the person |
+
+**The middle person is the number that matters.** It's what most people are expected to do when a candidate reads close to right, so a wrong recipe surviving there shows whether confirmation protects anyone. A low count for the careful person alone proves nothing, because that rule was written to notice.
+
+Report, beside each other, on human rows, on the same split discipline as H1, for each person:
 
 - Exchanges to a result, per row, against today's route.
-- Wrong decisions and wrong bindings, on both denominators.
-- Near-domain and off-topic rows deciding, which must read 0 when the rule says `none`.
-- What changes if the rule confirms every candidate, which is the careless host. That's the cost of a person not reading, and it's reported as such.
+- Wrong decisions and wrong bindings, on both denominators, with **wrong recipes surviving the exchange** as their own line.
+- Near-domain and off-topic rows deciding, which must read 0 for the careful person.
+
+If wrong recipes survive under the middle person at the rate they'd decide with no confirmation, this contract's safety claim fails, and that goes to the design session and the user before anything lands on it.
 
 A fix read here is read on a corpus that didn't prompt it. The 95 percent bar's redefinition as one exchange waits for this, and it's the user's.
 
-## Decisions for the design session
+## Rulings and what's open
 
-1. **`confirm` as its own method, against extending `answer`.** Recommendation: its own method. `answer` means "for the recipe already held", and overloading it would make a recipe a kind of answer, with a field name that can collide. It also keeps the existing refusal as the safety.
-2. **A word-chosen asked row becomes a candidate, against only `fields` rows.** Recommendation: both. The exposure above is on word-chosen rows, and closing it is half this contract's value. It's a visible change for a host, and it adds no exchange.
-3. **`fields` candidates need the rule on the route only as a candidate.** The user's call on the tied rule is about deciding. This contract uses it only to propose, so it reads as no decision on that question, and it's still the user's to overrule.
+The design session ruled these on 2026-11-05 (`plan.md` O51). It isn't built, and it's ready when the user answers.
+
+1. **`confirm` is its own method.** `answer` means "for the recipe already held", and overloading it would make a recipe a kind of answer, with a field name that can collide. It also keeps the existing refusal as the safety.
+2. **A word-chosen asked row becomes a candidate, as the recommendation, and it goes to the user.** The exposure above is on word-chosen rows. It's visible to every host, and it asks a person to confirm a request their message already named, such as "this is a store refund?". It adds no exchange, and it does add reading.
+3. **`fields` candidates are in,** carried with item 2 as one question to the user: "ask once, as written". Whether the tied rule may decide on its own stays a separate question, with the design session's recommendation of no.
