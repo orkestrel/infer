@@ -2,7 +2,7 @@
 
 > Environment-agnostic TypeScript decisions from declared shapes and rules.
 
-**Retired on 2026-11-06, and never published.** `.orkestrel/learn/designs/salvage.md` says what was kept and why.
+**Retired on 2026-11-06, and never published.** The commit `Prune the learn campaign folder` says what was kept and where it went, and `git log --all -- .orkestrel/learn/plan.md` holds the campaign's record.
 
 Define a decision with vocabulary, an input shape, eligibility rules, a rating, and an authority. Call `createDecisionModel`, then `decide` with a message. The result contains a decision and its basis, a question, or reasons no decision could be made. Pass answers or corrections to `answer` to continue.
 

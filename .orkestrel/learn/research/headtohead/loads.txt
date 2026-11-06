@@ -1,3 +1,0 @@
-session 4: 9
-session 5: 2
-session 6: 4

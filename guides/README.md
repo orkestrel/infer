@@ -1,6 +1,6 @@
 # Guides
 
-The learner guide documents the package's public TypeScript surface. See the [campaign record](../.orkestrel/learn/README.md) for historical cost research and future model study work.
+The learner guide documents the package's public TypeScript surface.
 
 ## By concept
 

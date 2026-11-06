@@ -1,8 +1,0 @@
-[
-	{ "name": "load-4", "command": "powershell", "args": ["-NoProfile", "-Command", "(Get-CimInstance Win32_Processor).LoadPercentage"] },
-	{ "name": "session-4", "command": "node", "args": ["node_modules/vitest/vitest.mjs", "run", "--config", "vite.config.ts", "--no-cache", "--reporter=verbose", "--project", "probe", "tmp/probes/collect.test.ts"], "env": { "SESSION": "4", "REPEATS": "7" } },
-	{ "name": "part-a-real", "command": "node", "args": ["node_modules/vitest/vitest.mjs", "run", "--config", "vite.config.ts", "--no-cache", "--reporter=dot", "--project", "probe", "tmp/probes/round2.test.ts"], "env": { "PART": "a-real", "OUT": "tmp/studies/policies/round2a.ndjson" } },
-	{ "name": "load-5", "command": "powershell", "args": ["-NoProfile", "-Command", "(Get-CimInstance Win32_Processor).LoadPercentage"] },
-	{ "name": "session-5", "command": "node", "args": ["node_modules/vitest/vitest.mjs", "run", "--config", "vite.config.ts", "--no-cache", "--reporter=verbose", "--project", "probe", "tmp/probes/collect.test.ts"], "env": { "SESSION": "5", "REPEATS": "7" } },
-	{ "name": "part-a-synthetic", "command": "node", "args": ["node_modules/vitest/vitest.mjs", "run", "--config", "vite.config.ts", "--no-cache", "--reporter=dot", "--project", "probe", "tmp/probes/round2.test.ts"], "env": { "PART": "a-synthetic", "OUT": "tmp/studies/policies/round2a.ndjson" } }
-]
