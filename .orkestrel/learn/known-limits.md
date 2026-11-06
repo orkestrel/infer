@@ -44,6 +44,16 @@ A row leaves this list when a fix lands after M3 shows it costs decisions, or wh
 | `income is $134,000 and the upfront fee` | asks for the income | `upfront` starts no anchor | the narrowed links, in a case already asking |
 | `the 6-battery setup over the 1-battery option`, `$8-per-thousand-showings`, `73 solar panels—wait, 71—rated 300 watts` | refuses the whole token, so a reader's proposal from it fails `appears` and asks | the token law working, since nothing declares these forms | M2's checks |
 
+## A reader's value M3 read wrong
+
+Each holds for no class on M3's reading, under the ruling in `plan.md` O38.
+
+| Example message | What it does | Why it stays | Source |
+| --- | --- | --- | --- |
+| `A single paper traces its origin … I saved the draft 3 times` | the reader holds `records` 3, and it decides with no question | one row, and the number is stated | `plan.md` O38 |
+| `The specimen is a 1 for danger out of 4` | the reader holds `hazard` 4, the scale's top | one row, and the number is stated | `plan.md` O38 |
+| `Training finished on this laboratory microscope is 6 hours, and I want 69 hours` | the reader holds `training` 69, the booking's number | one row, beside the `hours` class `plan.md` O38 reopens | `plan.md` O38 |
+
 ## Crafted cost, not a limit on a reading
 
 A message at the text limit built as `loan: amount ====… 1 1 1…` reads in about 2 s, against about 74 ms for a message of ordinary shape. It is quadratic in one gap test, and bounded by the limit. The design session ruled it advisory, because it isn't a realistic load.
