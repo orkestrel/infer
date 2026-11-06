@@ -19,6 +19,90 @@ import {
 	unionShape,
 } from '@orkestrel/contract'
 
+describe('vocabulary neighbors', () => {
+	it.each<readonly [string, ReadonlyArray<readonly [string, number]>]>([
+		[
+			'a table for 5 people tonight',
+			[
+				['for', 5],
+				['table for', 5],
+				['people', 5],
+				['people tonight', 5],
+			],
+		],
+		[
+			'table for two',
+			[
+				['for', 2],
+				['table for', 2],
+			],
+		],
+		['$75k deposit', [['deposit', 75000]]],
+		[
+			'2 nights 5',
+			[
+				['nights', 2],
+				['nights', 5],
+			],
+		],
+		[
+			'table, for, 5',
+			[
+				['for', 5],
+				['table for', 5],
+			],
+		],
+		['stay 3 nights.', [['stay', 3]]],
+		[
+			'a table for 5.',
+			[
+				['for', 5],
+				['table for', 5],
+			],
+		],
+		['two-night stay', []],
+		['5 6', []],
+		['stay. 5', []],
+		['5pm dinner', []],
+		['3 or 4 nights', []],
+		['twelve fifty people', []],
+		['no numbers here', []],
+		['', []],
+	])('reads the plain words beside each readable number in %j', (text, expected) => {
+		expect(entry.scanDecisionModelNeighbors(text)).toEqual(
+			expected.map(([word, value]) => ({ text: word, value })),
+		)
+	})
+
+	it('does not pair a word across a number or a token that is not plain', () => {
+		expect(entry.scanDecisionModelNeighbors('table 5 for 6')).toEqual([
+			{ text: 'table', value: 5 },
+			{ text: 'for', value: 5 },
+			{ text: 'for', value: 6 },
+		])
+		expect(entry.scanDecisionModelNeighbors('table 4th for 6')).toEqual([{ text: 'for', value: 6 }])
+	})
+})
+
+describe('vocabulary order', () => {
+	it('orders by support descending, then by text in code units', () => {
+		const entries = [
+			{ text: 'table', support: 1, contradiction: 0 },
+			{ text: 'Zed', support: 1, contradiction: 9 },
+			{ text: 'zed', support: 3, contradiction: 0 },
+			{ text: 'alpha', support: 1, contradiction: 0 },
+		]
+		expect(entries.toSorted(entry.compareDecisionModelSupport).map(({ text }) => text)).toEqual([
+			'zed',
+			'Zed',
+			'alpha',
+			'table',
+		])
+		const tied = { text: 'table', support: 1, contradiction: 0 }
+		expect(entry.compareDecisionModelSupport(tied, { ...tied, contradiction: 5 })).toBe(0)
+	})
+})
+
 describe('reader exact checks', () => {
 	it('refuses an unassigned field past the refusal cap but preserves interpreted and answered fields', () => {
 		const shape = objectShape({ records: numberShape() })

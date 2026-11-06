@@ -5,11 +5,17 @@ import type {
 	ContractShape,
 	ObjectShape,
 } from '@orkestrel/contract'
-import type { DecisionModelReaderCheck, DecisionModelReaderField } from './types.js'
+import type {
+	DecisionModelNeighbor,
+	DecisionModelReaderCheck,
+	DecisionModelReaderField,
+	DecisionModelVocabularyWord,
+} from './types.js'
 import type { ProgramResult } from '@orkestrel/program'
 import type { Ambiguity, Entity, NumberRefusals, ReadNumber, Recipe } from '@orkestrel/interpret'
-import { createNarrator, findFieldDescription } from '@orkestrel/interpret'
+import { createNarrator, findFieldDescription, scanNumbers, tokenize } from '@orkestrel/interpret'
 import { formatField } from '@orkestrel/reason'
+import { DECISION_MODEL_WORD_PATTERN } from './constants.js'
 
 /**
  * Checks each proposed field against exact occurrences and the independent interpretation.
@@ -230,6 +236,48 @@ export function matchesDecisionModelRevision(
 			number.suspect !== true &&
 			number.changed !== true,
 	)
+}
+
+/**
+ * Reads the plain word and the plain two words directly on each side of every readable number.
+ * @example
+ * scanDecisionModelNeighbors('table for 5.') // [{ text: 'for', value: 5 }, { text: 'table for', value: 5 }]
+ */
+export function scanDecisionModelNeighbors(text: string): readonly DecisionModelNeighbor[] {
+	const numbers = scanNumbers(text)
+	const gaps = [...numbers, undefined].map((number, index) =>
+		tokenize(text.slice(numbers[index - 1]?.end ?? 0, number?.start ?? text.length)),
+	)
+	return numbers.flatMap((number, index) => {
+		const value = number.unreadable === undefined ? number.value : undefined
+		if (value === undefined) return []
+		const before = gaps[index] ?? []
+		const after = gaps[index + 1] ?? []
+		return [
+			[before.at(-1)],
+			[before.at(-2), before.at(-1)],
+			[after[0]],
+			[after[0], after[1]],
+		].flatMap((words) =>
+			words.every((word) => word !== undefined && DECISION_MODEL_WORD_PATTERN.test(word))
+				? [{ text: words.join(' '), value }]
+				: [],
+		)
+	})
+}
+
+/**
+ * Orders candidates by support descending, then by text in code units.
+ * @example
+ * compareDecisionModelSupport({ text: 'table', support: 1, contradiction: 0 }, { text: 'for', support: 2, contradiction: 0 }) // 1
+ */
+export function compareDecisionModelSupport(
+	left: DecisionModelVocabularyWord,
+	right: DecisionModelVocabularyWord,
+): number {
+	if (left.support !== right.support) return right.support - left.support
+	if (left.text === right.text) return 0
+	return left.text < right.text ? -1 : 1
 }
 
 /**

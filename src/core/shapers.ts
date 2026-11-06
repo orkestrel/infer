@@ -20,6 +20,17 @@ import { DECISIONS, programResultShape } from '@orkestrel/program'
 import { DECISION_MODEL_READER_CHECKS, DECISION_MODEL_STATUSES } from './constants.js'
 
 /**
+ * Describes a kept message bounded at the interpretation limit, with its confirmed recipe and known values.
+ * @example
+ * createContract(decisionModelRecordShape).is({ message: 'a table for 5' }) // true
+ */
+export const decisionModelRecordShape = objectShape({
+	message: stringShape({ max: INTERPRET_TEXT_LIMIT }),
+	recipe: optionalShape(stringShape({ min: 1 })),
+	fields: optionalShape(recordShape(jsonShape())),
+})
+
+/**
  * Describes the reader's bounded per-field findings or failure preview.
  * @example Validate reader evidence
  * ```ts

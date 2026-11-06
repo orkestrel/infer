@@ -61,3 +61,10 @@ export const DECISION_MODEL_READER_CHECKS = Object.freeze([
 	'nonnumeric',
 	'missing',
 ] as const)
+
+/**
+ * Matches a token that is a plain word: letters, with an apostrophe or hyphen only inside it.
+ * @example
+ * DECISION_MODEL_WORD_PATTERN.test('nights.') // false
+ */
+export const DECISION_MODEL_WORD_PATTERN = /^[a-z]+(?:['-][a-z]+)*$/

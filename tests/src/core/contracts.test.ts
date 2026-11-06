@@ -1,6 +1,37 @@
-import { createDecisionModel, decisionModelResultContract } from '@src/core'
+import { INTERPRET_TEXT_LIMIT } from '@orkestrel/interpret'
+import {
+	createDecisionModel,
+	decisionModelRecordContract,
+	decisionModelResultContract,
+} from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { createLoanRecipe } from '../../setup.js'
+
+describe('record contract', () => {
+	it('admits a message with an optional recipe and JSON fields, and refuses other members', () => {
+		expect(decisionModelRecordContract.is({ message: 'a table for 5' })).toBe(true)
+		expect(
+			decisionModelRecordContract.is({
+				message: 'a table for 5',
+				recipe: 'booking',
+				fields: { party: 5, note: null, tags: ['a'] },
+			}),
+		).toBe(true)
+		expect(decisionModelRecordContract.is({ message: 5 })).toBe(false)
+		expect(decisionModelRecordContract.is({ recipe: 'booking' })).toBe(false)
+		expect(decisionModelRecordContract.is({ message: 'a', recipe: '' })).toBe(false)
+		expect(decisionModelRecordContract.is({ message: 'a', fields: [] })).toBe(false)
+		expect(decisionModelRecordContract.is({ message: 'a', extra: 1 })).toBe(false)
+		expect(decisionModelRecordContract.is(null)).toBe(false)
+	})
+
+	it('bounds a message at the interpretation limit', () => {
+		expect(decisionModelRecordContract.is({ message: 'x'.repeat(INTERPRET_TEXT_LIMIT) })).toBe(true)
+		expect(decisionModelRecordContract.is({ message: 'x'.repeat(INTERPRET_TEXT_LIMIT + 1) })).toBe(
+			false,
+		)
+	})
+})
 
 describe('model result contract', () => {
 	it('accepts transported questions and rejects malformed replay and provenance', async () => {

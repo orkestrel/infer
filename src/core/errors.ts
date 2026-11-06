@@ -2,7 +2,7 @@ import { INTRINSICS, holds, isError } from '@orkestrel/contract'
 import { DECISION_MODEL_ERROR_BRAND } from './constants.js'
 
 /**
- * Reports an invalid decision recipe before a model accepts messages.
+ * Reports an invalid decision recipe before a model accepts messages, or invalid records before they're counted.
  * @example
  * new DecisionModelError('Declare at least one recipe.').code // 'DEFINITION'
  */

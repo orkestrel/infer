@@ -248,3 +248,57 @@ export type DecisionModelReaderResult =
 export type DecisionModelProposalResult =
 	| { readonly status: 'read'; readonly value: JSONRecord }
 	| { readonly status: 'failed'; readonly reason: string }
+
+/**
+ * Carries a message a host keeps, with the recipe a person confirmed and the field values known for it.
+ * @example
+ * const record: DecisionModelRecord = { message: 'a table for 5', recipe: 'booking', fields: { party: 5 } }
+ */
+export interface DecisionModelRecord {
+	readonly message: string
+	readonly recipe?: string
+	readonly fields?: JSONRecord
+}
+
+/**
+ * Counts the records naming a word for a recipe and the records naming it that aren't the recipe's.
+ * @example
+ * const word: DecisionModelVocabularyWord = { text: 'table', support: 2, contradiction: 0 }
+ */
+export interface DecisionModelVocabularyWord {
+	readonly text: string
+	readonly support: number
+	readonly contradiction: number
+}
+
+/**
+ * Counts a candidate's occurrences beside a number, apart from the same occurrences on other recipes' records.
+ * @example
+ * const alias: DecisionModelVocabularyAlias = { text: 'table for', support: 2, contradiction: 0, elsewhere: 1 }
+ */
+export interface DecisionModelVocabularyAlias extends DecisionModelVocabularyWord {
+	readonly elsewhere: number
+}
+
+/**
+ * Lists one recipe's candidate words and field aliases with the counts of evidence for and against each.
+ * @example
+ * const vocabulary: DecisionModelVocabulary = { recipe: 'booking', own: 2, others: 1, words: [], aliases: {} }
+ */
+export interface DecisionModelVocabulary {
+	readonly recipe: string
+	readonly own: number
+	readonly others: number
+	readonly words: readonly DecisionModelVocabularyWord[]
+	readonly aliases: Readonly<Record<string, readonly DecisionModelVocabularyAlias[]>>
+}
+
+/**
+ * Pairs a plain word or two beside a stated number with the value the number reads as.
+ * @example
+ * const neighbor: DecisionModelNeighbor = { text: 'table for', value: 5 }
+ */
+export interface DecisionModelNeighbor {
+	readonly text: string
+	readonly value: number
+}

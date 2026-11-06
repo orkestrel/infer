@@ -1,7 +1,18 @@
 import { createContract } from '@orkestrel/contract'
-import { decisionModelResultShape, decisionModelReaderShape } from '@src/core'
+import {
+	decisionModelRecordShape,
+	decisionModelResultShape,
+	decisionModelReaderShape,
+} from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { INTERPRET_TEXT_LIMIT } from '@orkestrel/interpret'
+
+describe('record shape', () => {
+	it('declares a required bounded message beside an optional recipe and fields', () => {
+		expect(decisionModelRecordShape.category).toBe('object')
+		expect(createContract(decisionModelRecordShape).schema.required).toEqual(['message'])
+	})
+})
 
 describe('model result shape', () => {
 	it('admits the declared refusal codes and rejects other interpret failures', () => {
