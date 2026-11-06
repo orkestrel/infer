@@ -36,6 +36,22 @@ The campaign's largest value has left the package already: `reason`, `qualifier`
 - The fill checks' 21.3 to 2.7 comes from one 2B model on language-model-written messages, and no consumer has used them. A plain JSON schema catches none of what they catch, but nobody has measured them inside a real tool call.
 - Nothing here says a parser couldn't be useful on some host's real traffic, since no such host exists to read.
 
-## If the user agrees
+## Carry check
 
-Retire the package under `orkestrel-debrief`'s retention rules, move what the debrief needs, and keep this repository's history. Don't publish `learn`.
+The user retired the package on 2026-11-06 (`plan.md` O57). Each item this folder leaves open ends with a carrier, under `orkestrel-debrief`'s retention rules, and nothing here is pruned until each carrier has it.
+
+| Item | Carrier |
+| --- | --- |
+| Law G, and "for 5 years and 3 months" holding 5 | the design session, for `interpret` on the user's word |
+| `interpret`'s known misreadings: `known-limits.md`, `designs/partofgroup.md`, D18, D19, D22, and D25 | the design session, for `interpret`'s guide or the scaffold roadmap |
+| The shared-unit problem of H3, and D24: 3 `hours` rows on M3 | the same, since it's `interpret`'s reading and no longer this package's step |
+| G1, G2, and G3, the library gaps | the design session, for the scaffold roadmap, or dropped if no consumer remains |
+| E1's 1,000 labeled turns, E1 and E2's saved judge answers, and the 0.65 lead | the Study visit's threshold fit. They live under `tmp/`, so `tmp/` waits for it |
+| The fill checks and the proposal function | git history, on a consumer's arrival |
+| The method, and this campaign's process findings, stale stack tarballs included | the debrief |
+| M5, M7, and M10; O21's `dense*` question; D1 to D9, D14, D16, D23, D26, D28, D29, D31, and D33 | dropped with the package: each is a step of, or a defect in, code that's retiring |
+| D10, D11, D13, and D15, dependency and host readings | dropped: live state of this checkout |
+
+## The prune, when it comes
+
+Present it to the user first. It removes `.orkestrel/learn/` and `tmp/`, about 4.5 GB, with git history as the archive. The source, tests, and guide stay in the tree, unpublished.
