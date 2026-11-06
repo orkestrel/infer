@@ -1,7 +1,4 @@
 import type { JSONRecord, JSONValue } from '@orkestrel/contract'
-import type { RunInput } from '../tmp/m3-integrate/Runner.ts'
-import { PREP_RECIPES } from '../tmp/m3-prep/recipes.ts'
-import type { Scorer, ProgressCase, ProgressTrial } from '../tmp/m3-integrate/types.ts'
 import type {
 	DecisionModelInterface,
 	DecisionModelRecipe,
@@ -60,12 +57,61 @@ import {
 	writeStudyBytes,
 } from '@orkestrel/study/server'
 import { createHash, randomUUID } from 'node:crypto'
-import { spawn, spawnSync } from 'node:child_process'
-import { once } from 'node:events'
+import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { appendFile, mkdir, open, readFile, stat, writeFile, rename, rm } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { appendFile, mkdir, open, readFile, stat, rename, rm } from 'node:fs/promises'
+import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+
+/** Declares the path-loaded offline scorer contract. */
+interface Scorer {
+	readonly scoreTrace: (trace: {
+		readonly truth: DecisionStudyCase
+		readonly initial: DecisionModelResult
+		readonly final?: DecisionModelResult
+		readonly supplied?: JSONRecord
+		readonly extra?: DecisionModelResult
+		readonly extraAnswers?: JSONRecord
+		readonly law?: 'token' | 'neighbor' | 'revision' | 'hedge'
+		readonly field?: string
+	}) => {
+		readonly category: 'direct' | 'round' | 'wrong' | 'unresolved' | 'limit'
+		readonly latent: readonly string[]
+		readonly survived: readonly string[]
+		readonly consequential: boolean
+		readonly errors: readonly string[]
+		readonly invented: readonly string[]
+		readonly unsupported: readonly string[]
+		readonly law?: 'token' | 'neighbor' | 'revision' | 'hedge'
+		readonly caught?: boolean
+		readonly extra?: {
+			readonly right: boolean
+			readonly wrong: boolean
+			readonly errors: readonly string[]
+			readonly invented: readonly string[]
+			readonly unsupported: readonly string[]
+		}
+	}
+	readonly scoreOutside: (results: readonly DecisionModelResult[], field?: string) => JSONValue
+	readonly computeTruth: (entry: DecisionStudyCase) => unknown
+}
+
+/** Holds the reading of one immutable, verified message. */
+interface ProgressCase {
+	readonly population: string
+	readonly confirmed: boolean
+	readonly category?: string
+	readonly operational: boolean
+	readonly failed: boolean
+	readonly opaque?: JSONValue
+}
+
+/** Caches a trial's progress reading independently of final assessments. */
+interface ProgressTrial {
+	readonly arm: string
+	readonly cases: readonly ProgressCase[]
+	readonly milliseconds: number
+}
 
 /** Holds the simulator truth without exposing it to a reader. */
 export interface DecisionStudyCase {
@@ -1893,90 +1939,6 @@ export function stopDecisionStudyProcess(pid: number): readonly number[] {
 	return [...ids]
 }
 
-/** Kills a hand reader mid-trial and proves immutable sealed bytes survive process resume. */
-export async function proveDecisionStudyResume(directory: string): Promise<JSONValue> {
-	const entry = join(process.cwd(), 'tmp/m3-integrate/hand.ts')
-	const implementation = Object.fromEntries(
-		await Promise.all(
-			[
-				'tests/setupStudy.ts',
-				'tmp/m3-integrate/hand.ts',
-				'tmp/m3-integrate/HandReader.ts',
-				'dist/src/core/index.js',
-			].map(async (path) => [path, hashStudyBytes(await readFile(path))]),
-		),
-	)
-	const child = spawn(process.execPath, [entry, directory, '--hold'], {
-		windowsHide: true,
-		stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-	})
-	const errors: string[] = []
-	child.stderr?.on('data', (chunk: Buffer) => errors.push(chunk.toString('utf8')))
-	const exit = once(child, 'exit')
-	try {
-		const [message] = await once(child, 'message', { signal: AbortSignal.timeout(20000) })
-		if (!isRecord(message) || message.event !== 'held' || message.pid !== child.pid)
-			throw new StudyError('FAULT', 'The hand child did not name its interrupted boundary.')
-		const run = new DecisionStudyRun(directory, createDecisionStudyHandPlan())
-		const receipts = await run.receipts()
-		const before: Array<{ readonly path: string; readonly digest: string }> = []
-		for (const receipt of receipts) {
-			if (receipt.status !== 'sealed') continue
-			const result = await readStudyResult(join(directory, receipt.trial))
-			if (result.status !== 'sealed')
-				throw new StudyError('CUSTODY', 'Expected a completed hand trial.')
-			for (const path of [
-				join(result.directory, 'seal.json'),
-				join(directory, `${receipt.trial}.json`),
-			])
-				before.push({ path, digest: hashStudyBytes(await readFile(path)) })
-			for (const file of result.seal.files) {
-				const path = join(result.directory, 'execution', file.path)
-				before.push({ path, digest: hashStudyBytes(await readFile(path)) })
-			}
-		}
-		if (before.length === 0) throw new StudyError('FAULT', 'The kill proof needs a sealed prefix.')
-		if (child.pid === undefined) throw new StudyError('FAULT', 'The child has no recorded pid.')
-		const descendants = stopDecisionStudyProcess(child.pid)
-		await exit
-		const resumed = spawn(process.execPath, [entry, directory], {
-			windowsHide: true,
-			stdio: ['ignore', 'pipe', 'pipe'],
-		})
-		resumed.stderr?.on('data', (chunk: Buffer) => errors.push(chunk.toString('utf8')))
-		const [code] = await once(resumed, 'exit', { signal: AbortSignal.timeout(30000) }).finally(
-			() => {
-				if (resumed.pid !== undefined && resumed.exitCode === null && resumed.signalCode === null)
-					stopDecisionStudyProcess(resumed.pid)
-			},
-		)
-		if (code !== 0) throw new StudyError('FAULT', `Resume exited ${code}: ${errors.join('')}`)
-		const after = await Promise.all(
-			before.map(async (file) => ({
-				path: file.path,
-				digest: hashStudyBytes(await readFile(file.path)),
-			})),
-		)
-		if (JSON.stringify(before) !== JSON.stringify(after))
-			throw new StudyError('CUSTODY', 'Resume rewrote a sealed trial.')
-		return valueToWire({
-			implementation,
-			pid: child.pid,
-			descendants,
-			killed: true,
-			resumed: code,
-			before,
-			after,
-			receipts: await run.receipts(),
-		})
-	} finally {
-		if (child.exitCode === null && child.signalCode === null) {
-			if (child.pid !== undefined) stopDecisionStudyProcess(child.pid)
-			await exit
-		}
-	}
-}
-
 /** Adapts shape-owned required flags and defaults to the frozen rule's legacy inputs. */
 export function buildDecisionStudyLegacy(recipe: DecisionModelRecipe): unknown {
 	const compiled = compileDecisionModelRecipe(recipe)
@@ -3180,205 +3142,4 @@ export function summarizeDecisionStudyComponents(
 		componentMethod:
 			'Components describe settled automatic decisions. Their medians need not sum to the whole-decide median. Loads are measured separately and never subtracted.',
 	}
-}
-
-/** Writes literal authorities for freeze tests without using population messages. */
-export async function createDecisionStudyInputFixture(directory: string): Promise<RunInput> {
-	await mkdir(directory, { recursive: true })
-	const truths = PREP_RECIPES.flatMap((recipe) =>
-		Array.from({ length: 600 }, (_, index) => ({
-			id: `${recipe.id}-${index}`,
-			recipe: recipe.id,
-			subject:
-				recipe.id === 'museum'
-					? { amount: 50000, records: 3, damage: 5 }
-					: recipe.id === 'laboratory'
-						? { hours: 10, training: 10, hazard: 0 }
-						: { pages: 100, price: 20, years: 100, fragility: 2 },
-			omitted: [],
-			outcome: 'approved',
-			style: 'ordinary',
-		})),
-	)
-	const packet = truths.map((truth) => ({ id: `packet-${truth.id}`, origin: truth.id }))
-	const outside = Array.from({ length: 60 }, (_, index) => {
-		const recipe = PREP_RECIPES[Math.floor(index / 20)]
-		if (recipe === undefined) throw new Error('Missing near fixture recipe.')
-		return {
-			id: `near-${index}`,
-			beside: recipe.id,
-			recipe: 'none',
-			expected: 'never decided',
-			denominator: 'apart',
-		}
-	})
-	const corpus: ReadonlyArray<{
-		readonly id: string
-		readonly message: string
-		readonly stratum: string
-		readonly reason?: string
-	}> = [
-		...packet.map((entry, index) => ({
-			id: entry.id,
-			message: 'A fixture request with no population wording.',
-			stratum: index === 1 ? 'contradicts' : 'settled',
-			...(index === 1 ? { reason: 'Mechanical fixture flag.' } : {}),
-		})),
-		...outside.map((entry) => ({
-			id: entry.id,
-			message: 'A fixture adjacent request.',
-			stratum: 'settled',
-		})),
-	]
-	const first = packet[0]
-	if (first === undefined) throw new Error('Missing fixture packet.')
-	const census = [{ id: first.id, reason: 'Confirmed fixture contradiction.' }]
-	const challenge = parseJSON(await readFile('tmp/m3-prep/challenge.json', 'utf8'))
-	if (!Array.isArray(challenge)) throw new Error('Missing challenge labels.')
-	const artifacts = {
-		truth: join(directory, 'truth.json'),
-		packet: join(directory, 'packet-map.json'),
-		outside: join(directory, 'near-domain-labels.json'),
-		challenge: join(directory, 'challenge.json'),
-		corpus: join(directory, 'corpus.jsonl'),
-		census: join(directory, 'ruled.jsonl'),
-		recipes: resolve('tmp/m3-prep/recipes.ts'),
-		readings: 'C:/Users/mikes/WebstormProjects/agent/tmp/learn/m3-readings.md',
-	}
-	await writeFile(artifacts.truth, JSON.stringify(truths))
-	await writeFile(artifacts.packet, JSON.stringify(packet))
-	await writeFile(artifacts.outside, JSON.stringify(outside))
-	await writeFile(artifacts.challenge, JSON.stringify(challenge))
-	await writeFile(artifacts.corpus, corpus.map((entry) => JSON.stringify(entry)).join('\n') + '\n')
-	await writeFile(artifacts.census, census.map((entry) => JSON.stringify(entry)).join('\n') + '\n')
-	const main: readonly DecisionStudyMessage[] = truths.map((truth, index) => {
-		const recipe = PREP_RECIPES.find((entry) => entry.id === truth.recipe)
-		const row = corpus[index]
-		if (recipe === undefined || row === undefined || !isBoundedJSONRecord(truth.subject))
-			throw new Error('Invalid fixture truth.')
-		const confirmed = census.find((entry) => entry.id === row.id)
-		return {
-			truth: { id: row.id, recipe, subject: truth.subject, omitted: truth.omitted },
-			message: row.message,
-			population: 'main',
-			metadata: {
-				outcome: truth.outcome,
-				style: truth.style,
-				stratum: confirmed === undefined ? row.stratum : 'contradicts',
-				confirmed: confirmed !== undefined,
-				...(confirmed === undefined
-					? typeof row.reason === 'string'
-						? { reason: row.reason }
-						: {}
-					: { reason: confirmed.reason }),
-				writer: {
-					stratum: row.stratum,
-					...(typeof row.reason === 'string' ? { reason: row.reason } : {}),
-				},
-			},
-		}
-	})
-	const near: readonly DecisionStudyMessage[] = outside.map((label) => {
-		const recipe = PREP_RECIPES.find((entry) => entry.id === label.beside)
-		const row = corpus.find((entry) => entry.id === label.id)
-		if (recipe === undefined || row === undefined) throw new Error('Invalid near fixture.')
-		return {
-			truth: { id: row.id, recipe, subject: {} },
-			message: row.message,
-			population: 'outside',
-			metadata: { ...label, stratum: row.stratum },
-		}
-	})
-	const challenges: readonly DecisionStudyMessage[] = challenge.map((label: unknown) => {
-		if (
-			!isBoundedJSONRecord(label) ||
-			typeof label.id !== 'string' ||
-			typeof label.message !== 'string'
-		)
-			throw new Error('Invalid challenge fixture.')
-		const recipe = PREP_RECIPES.find((entry) => entry.id === label.recipe)
-		if (recipe === undefined) throw new Error('Invalid challenge recipe.')
-		return {
-			truth: {
-				id: label.id,
-				recipe,
-				subject: isBoundedJSONRecord(label.subject) ? label.subject : {},
-			},
-			message: label.message,
-			population: 'challenge',
-			metadata: label,
-		}
-	})
-	const provider = createDecisionStudyProtocolProvider()
-	return {
-		plan: {
-			id: 'authority-fixture',
-			recipes: PREP_RECIPES,
-			identity: {},
-			messages: [...main, ...near, ...challenges],
-		},
-		provider: { url: provider.url, version: provider.version, models: provider.models },
-		vocabulary: {
-			actions: {},
-			domains: Object.fromEntries(PREP_RECIPES.map((recipe) => [recipe.id, recipe.words])),
-		},
-		artifacts,
-		scorers: [resolve('tmp/m3-prep/scorer.ts'), resolve('tmp/m3-scorer/scorer.ts')],
-		daemon: process.execPath,
-		rule: 'C:/Users/mikes/WebstormProjects/agent/tmp/learn/r2/rule.mjs',
-		capSeconds: 60,
-	}
-}
-
-/** Creates isolated all-wrong scorers and mixed-population hand trials for progress proofs. */
-export async function createDecisionStudyProgressFixture(directory: string, large: boolean) {
-	const first = join(directory, 'first.ts')
-	const second = join(directory, 'second.ts')
-	const calls = join(directory, 'scores.jsonl')
-	const code = `import { appendFileSync } from 'node:fs';\nexport function scoreTrace(t) { appendFileSync(${JSON.stringify(calls)}, JSON.stringify({id:t.truth.id})+'\\n'); return {category:'wrong',latent:[],survived:[],errors:[],invented:[],unsupported:[],consequential:false} }\nexport function computeTruth() {return null}\nexport function scoreOutside() {return {opaque:'outside'}}\n`
-	await writeFile(first, code)
-	await writeFile(second, "throw new Error('Second scorer must never load for progress')")
-	const hand = createDecisionStudyHandPlan()
-	const entry = hand.messages[0]
-	if (entry === undefined) throw new Error('Missing hand case.')
-	const messages = Array.from({ length: large ? 31 : 1 }, (_, index) => ({
-		...entry,
-		truth: { ...entry.truth, id: 'hand-' + index },
-		population: 'main' as const,
-		metadata: { outcome: 'approved' },
-	}))
-	const plan = {
-		...hand,
-		identity: {
-			tally: first,
-			scorers: {
-				[first]: createHash('sha256').update(code).digest('hex'),
-				[second]: createHash('sha256')
-					.update(await readFile(second))
-					.digest('hex'),
-			},
-		},
-		messages: large
-			? [
-					...messages,
-					{ ...entry, truth: { ...entry.truth, id: 'outside' }, population: 'outside' as const },
-					{
-						...entry,
-						truth: { ...entry.truth, id: 'challenge' },
-						population: 'challenge' as const,
-						metadata: { subject: entry.truth.subject },
-					},
-				]
-			: messages,
-	}
-	const ports = {
-		provider: createDecisionStudyProtocolProvider(),
-		plain: {
-			rule: await loadDecisionStudyRule(
-				'C:/Users/mikes/WebstormProjects/agent/tmp/learn/r2/rule.mjs',
-			),
-			vocabulary: { actions: {}, domains: { loan: ['loan'] } },
-		},
-	}
-	return { first, second, calls, plan, ports, directory: join(directory, 'run') }
 }

@@ -3,32 +3,25 @@ import { describe, expect, it } from 'vitest'
 import { createDecisionModel } from '@orkestrel/learn'
 import { createLoanRecipe } from './setup.js'
 import { createScratch, destroyScratch } from '@orkestrel/test/server'
-import { isRecord, optionalShape, numberShape, objectShape } from '@orkestrel/contract'
+import { isRecord } from '@orkestrel/contract'
 import { join } from 'node:path'
-import { readFile, writeFile } from 'node:fs/promises'
-import { PREP_RECIPES } from '../tmp/m3-prep/recipes.ts'
-import { parseJSON, isBoundedJSONRecord } from '@orkestrel/contract'
+import { writeFile } from 'node:fs/promises'
 import {
 	DECISION_STUDY_ARMS,
 	assertDecisionStudyEndpoint,
 	buildDecisionStudyAnswers,
 	continueDecisionStudy,
-	proveDecisionStudyResume,
 	loadDecisionStudyScorer,
 	computeDecisionStudyIntervals,
 	meetsDecisionStudyBar,
 	summarizeDecisionStudyTiming,
-	buildDecisionStudyLegacy,
-	DecisionStudyPlain,
-	loadDecisionStudyRule,
 	scoreDecisionStudyTrace,
 } from './setupStudy.js'
 
 describe('decision study infrastructure', () => {
 	it('keeps A extra answers limited to current questions', async () => {
-		const recipe = PREP_RECIPES.find((entry) => entry.id === 'museum')
-		if (recipe === undefined) throw new Error('Missing museum recipe.')
-		const model = createDecisionModel({ recipes: PREP_RECIPES })
+		const recipe = createLoanRecipe()
+		const model = createDecisionModel({ recipes: [recipe] })
 		try {
 			const initial = await model.decide('Please help me, amount 5009.')
 			expect(initial.basis).toEqual([])
@@ -38,108 +31,11 @@ describe('decision study infrastructure', () => {
 				{
 					id: 'hand-extra',
 					recipe,
-					subject: { amount: 9002, damage: 5, records: 3 },
+					subject: { amount: 9002, income: 120000, years: 3 },
 				},
 				{},
 			)
-			expect(trace.extraAnswers).toEqual({ damage: 5, records: 3 })
-		} finally {
-			model.destroy()
-		}
-	})
-	it('answers reached control questions with A without unasked corrections', async () => {
-		const rule = await loadDecisionStudyRule(
-			'C:/Users/mikes/WebstormProjects/agent/tmp/learn/r2/rule.mjs',
-		)
-		const plain = new DecisionStudyPlain(PREP_RECIPES, rule, {
-			actions: {},
-			domains: Object.fromEntries(PREP_RECIPES.map((recipe) => [recipe.id, recipe.words])),
-		})
-		const model = createDecisionModel({ recipes: PREP_RECIPES })
-		try {
-			for (const [id, message, subject] of [
-				[
-					'museum',
-					'museum accession: amount 150000, records 3, damage 5.',
-					{ amount: 150000, records: 3, damage: 5, clearance: true },
-				],
-				[
-					'laboratory',
-					'laboratory: hours 30, training 10, hazard 0.',
-					{ hours: 30, training: 10, hazard: 0, supervision: 30 },
-				],
-			]) {
-				if (typeof id !== 'string' || typeof message !== 'string' || !isBoundedJSONRecord(subject))
-					throw new Error('Invalid fixture.')
-				const recipe = PREP_RECIPES.find((entry) => entry.id === id)
-				if (recipe === undefined) throw new Error('Missing recipe.')
-				for (const route of [plain, model]) {
-					const trace = await continueDecisionStudy(
-						route,
-						await route.decide(message),
-						{ id, recipe, subject },
-						{},
-					)
-					expect(trace.final?.status).toBe('decided')
-				}
-			}
-		} finally {
-			plain.destroy()
-			model.destroy()
-		}
-	})
-	it('fix row 8 routes frozen challenge labels through both scorer call sites', async () => {
-		const labels = parseJSON(await readFile('tmp/m3-prep/challenge.json', 'utf8'))
-		if (!Array.isArray(labels)) throw new Error('Missing labels.')
-		const model = createDecisionModel({ recipes: PREP_RECIPES })
-		try {
-			for (const path of ['tmp/m3-prep/scorer.ts', 'tmp/m3-scorer/scorer.ts']) {
-				const scorer = await loadDecisionStudyScorer(join(process.cwd(), path))
-				const count = labels.filter(
-					(label) =>
-						isRecord(label) && label.expected === 'question' && typeof label.field === 'string',
-				).length
-				for (const label of labels) {
-					if (!isRecord(label) || label.expected !== 'question' || typeof label.field !== 'string')
-						continue
-					const recipe = PREP_RECIPES.find((entry) => entry.id === label.recipe)
-					if (recipe === undefined) throw new Error('Missing recipe.')
-					const initial = await model.decide('Please help', { recipe: recipe.id })
-					const trace = {
-						...label,
-						population: 'challenge',
-						initial,
-						truth: {
-							id: String(label.id),
-							recipe,
-							subject: isBoundedJSONRecord(label.subject) ? label.subject : {},
-						},
-					}
-					const output = scoreDecisionStudyTrace(scorer, trace)
-					expect(output).toMatchObject(
-						isBoundedJSONRecord(label.subject) ? { score: { caught: true } } : { caught: true },
-					)
-					const wrong = { ...initial, status: 'decided', questions: [], decision: 'approved' }
-					expect(scoreDecisionStudyTrace(scorer, { ...trace, initial: wrong })).toMatchObject(
-						isBoundedJSONRecord(label.subject)
-							? { initialScore: { category: 'wrong' } }
-							: { wrong: true, caught: false },
-					)
-				}
-				expect(count).toBe(8)
-				const recipe = PREP_RECIPES.find((entry) => entry.id === 'museum')
-				if (recipe === undefined) throw new Error('Missing museum.')
-				const subject = { amount: 150000, records: 3, damage: 5, clearance: true }
-				const initial = await model.decide('museum: amount 50000, records 3, damage 5.')
-				expect(
-					scoreDecisionStudyTrace(scorer, {
-						population: 'challenge',
-						subject,
-						initial,
-						truth: { id: 'resolved', recipe, subject },
-					}),
-				).toMatchObject({ score: { category: 'direct' } })
-			}
+			expect(trace.extraAnswers).toEqual({ income: 120000, years: 3 })
 		} finally {
 			model.destroy()
 		}
@@ -213,45 +109,6 @@ describe('decision study infrastructure', () => {
 			model.destroy()
 		}
 	})
-	it('adapts required and authored defaults and preserves reached program questions', async () => {
-		const base = createLoanRecipe()
-		const defaulted = {
-			...base,
-			shape: objectShape({
-				...base.shape.properties,
-				collateral: optionalShape(numberShape(), { default: 7000 }),
-			}),
-		}
-		expect(buildDecisionStudyLegacy(defaulted)).toMatchObject({
-			mappings: expect.arrayContaining([
-				expect.objectContaining({ entity: 'amount', required: true }),
-				expect.objectContaining({ entity: 'collateral', required: false }),
-			]),
-			defaults: [{ field: 'collateral', value: 7000 }],
-		})
-		expect(buildDecisionStudyLegacy(base)).toMatchObject({ defaults: [] })
-		const plain = new DecisionStudyPlain(
-			[base],
-			await loadDecisionStudyRule('C:/Users/mikes/WebstormProjects/agent/tmp/learn/r2/rule.mjs'),
-			{ actions: {}, domains: { loan: ['loan'] } },
-		)
-		try {
-			const initial = await plain.decide('loan: amount 150000, income 120000, years 3')
-			expect(initial.questions).toEqual(
-				expect.arrayContaining([expect.objectContaining({ field: 'collateral' })]),
-			)
-			const truth = {
-				id: 'hand',
-				recipe: base,
-				subject: { amount: 150000, income: 120000, years: 3 },
-			}
-			expect(buildDecisionStudyAnswers(initial, truth)).toEqual({})
-			expect((await plain.answer(initial, { collateral: 'invalid' })).status).not.toBe('decided')
-			expect((await plain.answer(initial, { collateral: 15000 })).status).toBe('decided')
-		} finally {
-			plain.destroy()
-		}
-	})
 	it('names each missing scorer export without calling the module', async () => {
 		const scratch = createScratch({ prefix: 'decision-contract-' })
 		try {
@@ -307,23 +164,6 @@ describe('decision study infrastructure', () => {
 			maximum: 4,
 		})
 	})
-	it('preserves sealed bytes and names a killed trial on process resume', async () => {
-		const scratch = createScratch({ prefix: 'decision-resume-' })
-		try {
-			const proof = await proveDecisionStudyResume(join(scratch.path, 'run'))
-			if (!isRecord(proof)) throw new Error('Expected a resume receipt.')
-			expect(proof.before).toEqual(proof.after)
-			expect(proof.before).toHaveLength(10)
-			expect(proof.resumed).toBe(0)
-			expect(proof.receipts).toEqual(
-				expect.arrayContaining([
-					expect.objectContaining({ trial: 'r1-s1-a3', status: 'interrupted', cases: ['hand'] }),
-				]),
-			)
-		} finally {
-			await destroyScratch(scratch)
-		}
-	}, 60000)
 	it('refuses every endpoint except the dedicated daemon', () => {
 		expect(() => assertDecisionStudyEndpoint('http://127.0.0.1:11435')).not.toThrow()
 		for (const endpoint of [
@@ -476,13 +316,5 @@ describe('M3 declared absolute readings', () => {
 			upper: 9,
 		})
 		expect(module.computeDecisionStudyMedian([1, 2, 3, 4])).toMatchObject({ upper: null })
-	})
-	it('fix row 15 declares the absolute methods and diagnostic order', async () => {
-		const truth = await readFile('tmp/m3-prep/truth.md', 'utf8')
-		expect(truth).toContain('one-sided 95 percent binomial')
-		expect(truth).toContain('order-statistic')
-		expect(truth).toContain('independent')
-		const run = await readFile('tmp/m3-prep/run.md', 'utf8')
-		expect(run).toContain('structural ceiling, the superseded diagnostic, the sixth check')
 	})
 })
