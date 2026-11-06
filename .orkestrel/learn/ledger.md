@@ -132,3 +132,14 @@ One row per dispatched unit and per user ruling on routing or scope. The carrier
 | 2026-11-05 | `plan.md` read against the settled strategy: goal, bars, order, what stays open, the user's words verbatim, and every earlier row kept. A Claude child, for the same console reason, and it wrote two temp files outside its brief, which were removed. | `checker`, Claude Haiku 5.5 | the commit that adds this row |
 | 2026-11-05 | H1's first read on development, with predictions sealed first. The Orchestrator wrote the harness and scorer under the design's shape. The first scorer counted read-apart spans and annotation silence as wrong, was corrected, and both tables are kept. | Orchestrator | the commit that adds this row |
 | 2026-11-05 | H1's table recomputed from rows by an independent script: 3 differences of 423 numbers, one exploratory denominator, corrected. A Claude child, for the console reason. | `checker`, Claude Haiku 5.5 | the commit that adds this row |
+| 2026-11-05 | The fresh batch's writer stopped at the ruled cut: 36 of 36 slices accepted, 351 rows. | `grok`, Cursor Grok 4.7 | `plan.md` § State |
+| 2026-11-05 | The batch's read run under both frozen scorers, twice, with controls on M3's own reports. | `verifier`, Claude Haiku 5.5, kept on Claude after the writer's console limit lapsed | `plan.md` § State |
+| 2026-11-05 | The batch's table and row-level figures recomputed independently: 166 figures, 0 differ. | `checker`, Claude Haiku 5.5 | `plan.md` § State |
+| 2026-11-05 | S1's sealed reading recomputed: 92 figures, 0 differ, and the trade interval's endpoints unverified, because they come from the frozen aggregator and no method was given. | `checker`, Claude Haiku 5.5 | `plan.md` § State |
+| 2026-11-05 | H2's first table recomputed: 382 figures, 0 differ. One check read as failed because the brief let aliases count as recipe words. | `checker`, Claude Haiku 5.5 | `plan.md` § State |
+| 2026-11-05 | H2 within a corpus, recomputed: 340 figures, 0 differ, and scope passes on all rows. | `checker`, Claude Haiku 5.5 | `plan.md` § State |
+| 2026-11-05 | `nights` on Taskmaster-2, with predictions sealed first: 89 figures, 0 differ. | `checker`, Claude Haiku 5.5 | `plan.md` § State |
+| 2026-11-05 | H4's model, written and read on development, in a clean context. | `astra`, GPT-6 Astra | running |
+| 2026-11-05 | D27 and the guide note. | `builder`, Claude Sonnet 5.5 | running |
+| 2026-11-05 | D30, in its own checkout, which also serves as the fresh-clone proof. | `astra`, GPT-6 Astra | running |
+| 2026-11-05 | The user's word on the reins, and the design session's rulings overnight. | user, through the design session; design session | `plan.md` O47 to O50 |

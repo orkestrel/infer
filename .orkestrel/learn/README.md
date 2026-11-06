@@ -48,6 +48,7 @@ The tracked record of the provisional package `@orkestrel/learn`: an environment
 | `designs/semantics.md` | the semantic design `designs/settled.md` replaced, kept for its reasoning |
 | `designs/reasonrelease.md` | the `reason` release brief, with its version, migration table, and release commit replaced by `plan.md` O24 |
 | `designs/route.md` | the skeleton's route: what the composed model builds, cuts, and reports |
+| `designs/askonce.md` | M5's written contract, on paper: candidate state apart from confirmed state, the exchange, and its invariants |
 | `designs/shapeshape.md` | how `@orkestrel/contract` publishes a nested `shape`: the routes ruled, the category built, the schema's limit, and the take-up |
 | `family-audit-verdict.md` | the verdict of the independent read of `qualifier`, `rater`, and `interpret`, until its last row closes |
 | `known-limits.md` | what `interpret` reads wrong and keeps under the freeze, each with its example message, for M3 to read |
