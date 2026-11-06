@@ -162,7 +162,9 @@ One row per dispatched unit and per user ruling on routing or scope. The carrier
 | 2026-11-06 | The re-audit of those repaired claims, with its own differential: all passed. | `reviewer`, GPT-6 Astra | `interpret` `7260db9` |
 | 2026-11-06 | Gates on `interpret` at `7260db9`, and on `learn` after the stack's twelve packages were re-packed to their current checkouts. | `verifier`, Claude Haiku 5.5 | `plan.md` § State |
 | 2026-11-06 | E1's training labels, 2,800 rows in seven lists. | `distiller`, Claude Sonnet 5.5 | `plan.md` § Sequence |
-| 2026-11-06 | E1's held-out labels, 1,000 rows, blind to each other. | `distiller`, Claude Opus 5.5; `distiller`, GPT-6 Astra | running |
-| 2026-11-06 | E1's classifier, from a clean context, on training and calibration rows only. | `astra`, GPT-6 Astra | running |
+| 2026-11-06 | E1's held-out labels, 1,000 rows, blind to each other. | `distiller`, Claude Opus 5.5; `distiller`, GPT-6 Astra | `plan.md` § State |
+| 2026-11-06 | E1's classifier, from a clean context, on training and calibration rows only. | `astra`, GPT-6 Astra | `plan.md` § State |
+| 2026-11-06 | E1's read recomputed: 1 of 510 figures differs, a median by rounding, and both verdicts agree. | `checker`, Claude Haiku 5.5 | `plan.md` § State |
+| 2026-11-06 | E1's answers on the agent study's labeled rows, scored by the session holding those labels. | design session | `plan.md` § State |
 | 2026-11-06 | The design session's rulings on the held-out read and on S3. | design session | `plan.md` O53 |
 | 2026-11-06 | The design session's framing of S3: a failed bar with a recommended exception. | design session | `plan.md` O54 |
