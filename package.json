@@ -56,7 +56,7 @@
 	"dependencies": {
 		"@orkestrel/contract": "^0.0.22",
 		"@orkestrel/emitter": "^0.0.15",
-		"@orkestrel/interpret": "^0.0.20",
+		"@orkestrel/interpret": "^0.0.21",
 		"@orkestrel/program": "^0.0.20",
 		"@orkestrel/qualifier": "^0.0.21",
 		"@orkestrel/rater": "^0.0.21",
