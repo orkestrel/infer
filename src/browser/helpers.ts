@@ -73,10 +73,10 @@ export async function requestRange(
  *
  * @example
  * ```ts
- * const bytes = await readBody(response)
+ * const bytes = await readResponseBytes(response)
  * ```
  */
-export async function readBody(
+export async function readResponseBytes(
 	response: Response,
 	signal?: AbortSignal,
 ): Promise<Uint8Array<ArrayBuffer>> {

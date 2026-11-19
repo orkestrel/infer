@@ -1,7 +1,22 @@
-import type { ByteSourceInterface, GGUFValue, HeadRecord } from '@src/core'
+import type {
+	ByteSourceInterface,
+	GGUFValue,
+	HeadRecord,
+	Architecture,
+	ExecutorContext,
+	ExecutorInterface,
+	ThreadContext,
+	ThreadHostInterface,
+} from '@src/core'
 import type { RecorderInterface } from '@orkestrel/test'
-import { buildByteTable, MemorySource } from '@src/core'
-import { createRecorder, waitForAbort } from '@orkestrel/test'
+import {
+	buildByteTable,
+	MemorySource,
+	compileKernel,
+	computeActivationOffset,
+	computeProjection,
+} from '@src/core'
+import { createRecorder, waitForAbort, requireValue } from '@orkestrel/test'
 
 /** Describes one metadata entry of a hand-written GGUF file: its key, its encoding, its payload. */
 export interface HandEntry {
@@ -219,23 +234,23 @@ export const HAND_METADATA: ReadonlyMap<string, GGUFValue> = new Map<string, GGU
 export const HAND_FILE: HandFile = Object.freeze({
 	entries: Object.freeze([
 		{ key: 'general.architecture', code: 8, payload: encodeHandString('llama') },
-		{ key: 'general.alignment', code: 4, payload: encodeUnsigned(32, 4) },
+		{ key: 'general.alignment', code: 4, payload: encodeHandUnsigned(32, 4) },
 		{ key: 'a.u8', code: 0, payload: [200] },
-		{ key: 'a.i8', code: 1, payload: encodeSigned(-5, 1) },
-		{ key: 'a.u16', code: 2, payload: encodeUnsigned(65_535, 2) },
-		{ key: 'a.i16', code: 3, payload: encodeSigned(-300, 2) },
-		{ key: 'a.i32', code: 5, payload: encodeSigned(-70_000, 4) },
-		{ key: 'a.f32', code: 6, payload: encodeFloat32(1.5) },
+		{ key: 'a.i8', code: 1, payload: encodeHandSigned(-5, 1) },
+		{ key: 'a.u16', code: 2, payload: encodeHandUnsigned(65_535, 2) },
+		{ key: 'a.i16', code: 3, payload: encodeHandSigned(-300, 2) },
+		{ key: 'a.i32', code: 5, payload: encodeHandSigned(-70_000, 4) },
+		{ key: 'a.f32', code: 6, payload: encodeHandFloat32(1.5) },
 		{ key: 'a.bool', code: 7, payload: [1] },
-		{ key: 'a.u64', code: 10, payload: encodeUnsigned(2n ** 40n, 8) },
-		{ key: 'a.i64', code: 11, payload: encodeSigned(-3n, 8) },
-		{ key: 'a.f64', code: 12, payload: encodeFloat64(0.1) },
+		{ key: 'a.u64', code: 10, payload: encodeHandUnsigned(2n ** 40n, 8) },
+		{ key: 'a.i64', code: 11, payload: encodeHandSigned(-3n, 8) },
+		{ key: 'a.f64', code: 12, payload: encodeHandFloat64(0.1) },
 		{
 			key: 'a.strings',
 			code: 9,
 			payload: [
-				...encodeUnsigned(8, 4),
-				...encodeUnsigned(2, 8),
+				...encodeHandUnsigned(8, 4),
+				...encodeHandUnsigned(2, 8),
 				...encodeHandString('x'),
 				...encodeHandString('yz'),
 			],
@@ -244,17 +259,25 @@ export const HAND_FILE: HandFile = Object.freeze({
 			key: 'a.floats',
 			code: 9,
 			payload: [
-				...encodeUnsigned(6, 4),
-				...encodeUnsigned(2, 8),
-				...encodeFloat32(0.5),
-				...encodeFloat32(-2),
+				...encodeHandUnsigned(6, 4),
+				...encodeHandUnsigned(2, 8),
+				...encodeHandFloat32(0.5),
+				...encodeHandFloat32(-2),
 			],
 		},
-		{ key: 'a.bools', code: 9, payload: [...encodeUnsigned(7, 4), ...encodeUnsigned(2, 8), 0, 1] },
+		{
+			key: 'a.bools',
+			code: 9,
+			payload: [...encodeHandUnsigned(7, 4), ...encodeHandUnsigned(2, 8), 0, 1],
+		},
 		{
 			key: 'a.u64s',
 			code: 9,
-			payload: [...encodeUnsigned(10, 4), ...encodeUnsigned(1, 8), ...encodeUnsigned(5, 8)],
+			payload: [
+				...encodeHandUnsigned(10, 4),
+				...encodeHandUnsigned(1, 8),
+				...encodeHandUnsigned(5, 8),
+			],
 		},
 	]),
 	tensors: Object.freeze([
@@ -291,14 +314,16 @@ export const GGUF_REFUSALS: ReadonlyArray<readonly [defect: string, bytes: Uint8
 					{
 						key: 'k',
 						code: 9,
-						payload: [...encodeUnsigned(4, 4), ...encodeUnsigned(2n ** 40n, 8)],
+						payload: [...encodeHandUnsigned(4, 4), ...encodeHandUnsigned(2n ** 40n, 8)],
 					},
 				],
 			}),
 		],
 		[
 			'an oversized string length',
-			buildHandGGUF({ entries: [{ key: 'k', code: 8, payload: encodeUnsigned(2n ** 40n, 8) }] }),
+			buildHandGGUF({
+				entries: [{ key: 'k', code: 8, payload: encodeHandUnsigned(2n ** 40n, 8) }],
+			}),
 		],
 		[
 			'a tensor out of bounds',
@@ -318,14 +343,20 @@ export const GGUF_REFUSALS: ReadonlyArray<readonly [defect: string, bytes: Uint8
 			'an array of arrays',
 			buildHandGGUF({
 				entries: [
-					{ key: 'k', code: 9, payload: [...encodeUnsigned(9, 4), ...encodeUnsigned(0, 8)] },
+					{
+						key: 'k',
+						code: 9,
+						payload: [...encodeHandUnsigned(9, 4), ...encodeHandUnsigned(0, 8)],
+					},
 				],
 			}),
 		],
 		['a boolean byte of 2', buildHandGGUF({ entries: [{ key: 'k', code: 7, payload: [2] }] })],
 		[
 			'malformed UTF-8',
-			buildHandGGUF({ entries: [{ key: 'k', code: 8, payload: [...encodeUnsigned(1, 8), 0xff] }] }),
+			buildHandGGUF({
+				entries: [{ key: 'k', code: 8, payload: [...encodeHandUnsigned(1, 8), 0xff] }],
+			}),
 		],
 		[
 			'a repeated key',
@@ -377,13 +408,13 @@ export const GGUF_REFUSALS: ReadonlyArray<readonly [defect: string, bytes: Uint8
 		[
 			'a zero alignment',
 			buildHandGGUF({
-				entries: [{ key: 'general.alignment', code: 4, payload: encodeUnsigned(0, 4) }],
+				entries: [{ key: 'general.alignment', code: 4, payload: encodeHandUnsigned(0, 4) }],
 			}),
 		],
 		[
 			'an alignment of another encoding',
 			buildHandGGUF({
-				entries: [{ key: 'general.alignment', code: 10, payload: encodeUnsigned(32, 8) }],
+				entries: [{ key: 'general.alignment', code: 10, payload: encodeHandUnsigned(32, 8) }],
 			}),
 		],
 	])
@@ -427,7 +458,7 @@ export function buildLlamaSources(layers: number): ReadonlyMap<string, string> {
  * @param width - The number of bytes
  * @returns The bytes, least significant first
  */
-export function encodeUnsigned(value: number | bigint, width: number): readonly number[] {
+export function encodeHandUnsigned(value: number | bigint, width: number): readonly number[] {
 	const integer = BigInt(value)
 	return Array.from({ length: width }, (_, index) => Number((integer >> BigInt(8 * index)) & 0xffn))
 }
@@ -439,9 +470,9 @@ export function encodeUnsigned(value: number | bigint, width: number): readonly 
  * @param width - The number of bytes
  * @returns The bytes, least significant first
  */
-export function encodeSigned(value: number | bigint, width: number): readonly number[] {
+export function encodeHandSigned(value: number | bigint, width: number): readonly number[] {
 	const span = 1n << BigInt(8 * width)
-	return encodeUnsigned(((BigInt(value) % span) + span) % span, width)
+	return encodeHandUnsigned(((BigInt(value) % span) + span) % span, width)
 }
 
 /**
@@ -450,7 +481,7 @@ export function encodeSigned(value: number | bigint, width: number): readonly nu
  * @param value - The number
  * @returns The four bytes of the float, little-endian
  */
-export function encodeFloat32(value: number): readonly number[] {
+export function encodeHandFloat32(value: number): readonly number[] {
 	return Array.from(new Uint8Array(Float32Array.of(value).buffer))
 }
 
@@ -460,7 +491,7 @@ export function encodeFloat32(value: number): readonly number[] {
  * @param value - The number
  * @returns The eight bytes of the float, little-endian
  */
-export function encodeFloat64(value: number): readonly number[] {
+export function encodeHandFloat64(value: number): readonly number[] {
 	return Array.from(new Uint8Array(Float64Array.of(value).buffer))
 }
 
@@ -472,7 +503,7 @@ export function encodeFloat64(value: number): readonly number[] {
  */
 export function encodeHandString(text: string): readonly number[] {
 	const body = Array.from(new TextEncoder().encode(text))
-	return [...encodeUnsigned(body.length, 8), ...body]
+	return [...encodeHandUnsigned(body.length, 8), ...body]
 }
 
 /**
@@ -487,20 +518,20 @@ export function buildHandGGUF(file: HandFile): Uint8Array<ArrayBuffer> {
 	const [tensorCount, entryCount] = file.counts ?? [tensors.length, entries.length]
 	const header = [
 		...(file.magic ?? GGUF_MAGIC_BYTES),
-		...encodeUnsigned(file.version ?? 3, 4),
-		...encodeUnsigned(tensorCount, 8),
-		...encodeUnsigned(entryCount, 8),
+		...encodeHandUnsigned(file.version ?? 3, 4),
+		...encodeHandUnsigned(tensorCount, 8),
+		...encodeHandUnsigned(entryCount, 8),
 		...entries.flatMap((entry) => [
 			...encodeHandString(entry.key),
-			...encodeUnsigned(entry.code, 4),
+			...encodeHandUnsigned(entry.code, 4),
 			...entry.payload,
 		]),
 		...tensors.flatMap((tensor) => [
 			...encodeHandString(tensor.name),
-			...encodeUnsigned(tensor.dimensions.length, 4),
-			...tensor.dimensions.flatMap((extent) => encodeUnsigned(extent, 8)),
-			...encodeUnsigned(tensor.code, 4),
-			...encodeUnsigned(tensor.offset, 8),
+			...encodeHandUnsigned(tensor.dimensions.length, 4),
+			...tensor.dimensions.flatMap((extent) => encodeHandUnsigned(extent, 8)),
+			...encodeHandUnsigned(tensor.code, 4),
+			...encodeHandUnsigned(tensor.offset, 8),
 		]),
 	]
 	const alignment = file.alignment ?? 32
@@ -697,7 +728,7 @@ export function buildFixtureModel(
  */
 export function buildSafetensorsHeader(text: string): Uint8Array<ArrayBuffer> {
 	const header = new TextEncoder().encode(text)
-	return Uint8Array.from([...encodeUnsigned(header.length, 8), ...header])
+	return Uint8Array.from([...encodeHandUnsigned(header.length, 8), ...header])
 }
 
 /**
@@ -787,7 +818,7 @@ export function buildSafetensors(entries: readonly SafetensorsEntry[]): Uint8Arr
 		}),
 	)
 	return Uint8Array.from([
-		...encodeUnsigned(header.length, 8),
+		...encodeHandUnsigned(header.length, 8),
 		...header,
 		...entries.flatMap((entry) => Array.from(entry.bytes)),
 	])
@@ -818,4 +849,236 @@ export function buildFixtureCheckpoint(tied: boolean): Uint8Array<ArrayBuffer> {
 			}))
 			.toReversed(),
 	)
+}
+
+/**
+ * Describes the executor context a kernel test runs over.
+ *
+ * @remarks
+ * `architecture` defaults to `TEST_ARCHITECTURE`, `limit` to 48, `strict` to `true`, `shared` to
+ * `false`, and `compiled` to `true`. `seed` fills the memory with the same values for the same seed.
+ */
+export interface ContextFixture {
+	readonly architecture?: Architecture
+	readonly limit?: number
+	readonly strict?: boolean
+	readonly shared?: boolean
+	readonly compiled?: boolean
+	readonly seed?: number
+}
+
+/** Describes one multiply shape: its weight rows, its weight columns, and its activation rows. */
+export interface MultiplyShape {
+	readonly rows: number
+	readonly columns: number
+	readonly count: number
+}
+
+/** Pairs an inert thread host with the recorders of its `start` and `destroy` calls. */
+export interface HostFixture {
+	readonly host: ThreadHostInterface
+	readonly starts: RecorderInterface<readonly [ThreadContext]>
+	readonly destroys: RecorderInterface<readonly []>
+}
+
+/**
+ * Holds a small decoder shape whose head width, 16, the SIMD kernel steps and whose weights fit a
+ * multiply of 160 rows by 64 columns.
+ */
+export const TEST_ARCHITECTURE: Architecture = Object.freeze({
+	dimension: 64,
+	layers: 2,
+	queries: 4,
+	groups: 2,
+	width: 160,
+	vocabulary: 4,
+	theta: 10000,
+	epsilon: 1e-5,
+})
+
+/**
+ * Lists the multiply shapes the exactness proofs run on `TEST_ARCHITECTURE`: an odd row count and a
+ * token count past one tile that is not a multiple of 4, a matrix-vector product, a wide reduction,
+ * a smallest shape, and a token count of a tile and a half.
+ */
+export const MULTIPLY_SHAPES: readonly MultiplyShape[] = Object.freeze([
+	{ rows: 37, columns: 64, count: 37 },
+	{ rows: 160, columns: 64, count: 1 },
+	{ rows: 64, columns: 160, count: 5 },
+	{ rows: 3, columns: 4, count: 2 },
+	{ rows: 160, columns: 64, count: 48 },
+])
+
+/** Holds SmolLM2-135M's decoder shape, as its GGUF metadata records it. */
+export const SMOLLM_ARCHITECTURE: Architecture = Object.freeze({
+	dimension: 576,
+	layers: 30,
+	queries: 9,
+	groups: 3,
+	width: 1536,
+	vocabulary: 49152,
+	theta: 100000,
+	epsilon: 1e-5,
+})
+
+/**
+ * Creates a fixed-size WebAssembly memory that holds a shape's weights, cache, and every activation
+ * row a Llama-style forward writes, for `limit` tokens.
+ */
+export function createMemory(
+	architecture: Architecture,
+	limit: number,
+	shared: boolean,
+): WebAssembly.Memory {
+	const { dimension, width } = architecture
+	const rows = computeProjection(architecture) + 3 * dimension + 3 * width
+	const bytes = (computeActivationOffset(architecture, limit) + limit * rows) * 4
+	const pages = Math.ceil(bytes / 65536)
+	return new WebAssembly.Memory({ initial: pages, maximum: pages, shared })
+}
+
+/** Fills every element of a memory with values in [-0.5, 0.5) from a linear congruential sequence. */
+export function fillMemory(memory: WebAssembly.Memory, seed: number): void {
+	const view = new Float32Array(memory.buffer)
+	let state = seed >>> 0
+	for (let index = 0; index < view.length; index += 1) {
+		state = (Math.imul(state, 1664525) + 1013904223) >>> 0
+		view[index] = state / 4294967296 - 0.5
+	}
+}
+
+/** Creates an executor context over a filled memory, compiling the kernel unless told not to. */
+export function createContext(fixture: ContextFixture = {}): ExecutorContext {
+	const architecture = fixture.architecture ?? TEST_ARCHITECTURE
+	const limit = fixture.limit ?? 48
+	const strict = fixture.strict ?? true
+	const shared = fixture.shared ?? false
+	const memory = createMemory(architecture, limit, shared)
+	fillMemory(memory, fixture.seed ?? 7)
+	if (fixture.compiled === false) return { memory, strict, architecture, limit }
+	const module = requireValue(
+		compileKernel(strict, shared),
+		'WebAssembly.validate refuses the kernel on this host',
+	)
+	return { memory, module, strict, architecture, limit }
+}
+
+/** Copies `length` elements of a memory from an element offset. */
+export function readRegion(
+	memory: WebAssembly.Memory,
+	offset: number,
+	length: number,
+): Float32Array<ArrayBuffer> {
+	return new Float32Array(memory.buffer, offset * 4, length).slice()
+}
+
+/** Computes the relative L2 distance of an actual vector from an expected one. */
+export function computeRelativeError(expected: Float32Array, actual: Float32Array): number {
+	let difference = 0
+	let norm = 0
+	for (let index = 0; index < expected.length; index += 1) {
+		const reference = expected[index] ?? 0
+		const gap = (actual[index] ?? Number.NaN) - reference
+		difference += gap * gap
+		norm += reference * reference
+	}
+	return Math.sqrt(difference) / Math.sqrt(norm)
+}
+
+/** Checks whether two vectors hold the same bits at every element. */
+export function matchesBits(left: Float32Array, right: Float32Array): boolean {
+	const first = new Uint32Array(left.slice().buffer)
+	const second = new Uint32Array(right.slice().buffer)
+	return first.length === second.length && first.every((bits, index) => bits === second[index])
+}
+
+/**
+ * Executes the kernel calls of one forward through every layer of a shape: per layer, the fused
+ * projection, the attention pass, the output projection, the gate and up projection, and the down
+ * projection, over `count` tokens after `past` cached ones.
+ *
+ * @remarks
+ * The weights sit at their canonical offsets: the embedding, then each block's norm gain, fused
+ * projection, output projection, norm gain, gate and up matrices, and down matrix. The activations
+ * hold the projection rows, the attention rows, the residual rows, the normed rows, the gate and up
+ * rows, and the product rows, `limit` rows each. Norms, rotation, and SiLU, which run on the calling
+ * thread in a forward, are left out.
+ */
+export function executeForward(
+	executor: ExecutorInterface,
+	architecture: Architecture,
+	limit: number,
+	count: number,
+	past: number,
+): void {
+	const { dimension, width, layers, vocabulary } = architecture
+	const projection = computeProjection(architecture)
+	const block =
+		2 * dimension + projection * dimension + dimension * dimension + 3 * width * dimension
+	const attention = limit * projection
+	const normed = attention + 2 * limit * dimension
+	const gate = normed + limit * dimension
+	const product = gate + 2 * limit * width
+	for (const layer of Array.from({ length: layers }, (_, index) => index)) {
+		const qkv = vocabulary * dimension + layer * block + dimension
+		const output = qkv + projection * dimension
+		const up = output + dimension * dimension + dimension
+		const down = up + 2 * width * dimension
+		executor.multiply({
+			weight: qkv,
+			rows: projection,
+			columns: dimension,
+			input: normed,
+			output: 0,
+			count,
+		})
+		executor.attend({ layer, count, past })
+		executor.multiply({
+			weight: output,
+			rows: dimension,
+			columns: dimension,
+			input: attention,
+			output: normed,
+			count,
+		})
+		executor.multiply({
+			weight: up,
+			rows: 2 * width,
+			columns: dimension,
+			input: normed,
+			output: gate,
+			count,
+		})
+		executor.multiply({
+			weight: down,
+			rows: dimension,
+			columns: width,
+			input: product,
+			output: normed,
+			count,
+		})
+	}
+}
+
+/**
+ * Creates a thread host that starts no worker, recording its `start` and `destroy` calls.
+ *
+ * @remarks
+ * It implements `ThreadHostInterface` minimally: `start` and `destroy` resolve, and `wait` returns at
+ * once. It drives a thread executor's paths that never dispatch to a worker, and the refusal of a
+ * dispatch while no worker runs.
+ */
+export function createInertHost(size: number): HostFixture {
+	const starts = createRecorder<readonly [ThreadContext]>()
+	const destroys = createRecorder<readonly []>()
+	return {
+		host: {
+			size,
+			start: async (context: ThreadContext) => starts.handler(context),
+			wait: () => undefined,
+			destroy: async () => destroys.handler(),
+		},
+		starts,
+		destroys,
+	}
 }

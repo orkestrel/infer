@@ -1,7 +1,7 @@
 import type { ByteSourceInterface } from '@src/core'
 import type { HTTPSourceOptions } from '../types.js'
-import { checkAborted, checkRange, LearnError, renderQuoted } from '@src/core'
-import { buildRangeHeaders, readBody, requestRange } from '../helpers.js'
+import { checkRead, checkSignal, LearnError, renderQuoted } from '@src/core'
+import { buildRangeHeaders, readResponseBytes, requestRange } from '../helpers.js'
 import { parseContentRange } from '../parsers.js'
 
 /**
@@ -57,8 +57,8 @@ export class HTTPSource implements ByteSourceInterface {
 		length: number,
 		signal?: AbortSignal,
 	): Promise<Uint8Array<ArrayBuffer>> {
-		checkRange(offset, length, this.#size)
-		checkAborted(signal)
+		checkRead(offset, length, this.#size)
+		checkSignal(signal, 'The read')
 		if (length === 0) return new Uint8Array(0)
 		const last = offset + length - 1
 		const response = await requestRange(
@@ -81,7 +81,7 @@ export class HTTPSource implements ByteSourceInterface {
 				{ code: 'SOURCE', context: { offset, length, status: response.status } },
 			)
 		}
-		const bytes = await readBody(response, signal)
+		const bytes = await readResponseBytes(response, signal)
 		if (bytes.length !== length) {
 			throw new LearnError(
 				`The server sent ${bytes.length} bytes for the ${length}-byte range at ${offset} of ${renderQuoted(this.#url)}.`,

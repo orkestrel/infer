@@ -1,7 +1,4 @@
-import { createScratch } from '@orkestrel/test/server'
-import { writeFileSync } from 'node:fs'
-import { join } from 'node:path'
-import { afterAll, describe, expect, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import {
 	buildConfigJSON,
 	buildFixtureCheckpoint,
@@ -16,36 +13,41 @@ import {
 	createRangeFetch,
 	createRecordingSource,
 	encodeBF16,
-	encodeFloat32,
-	encodeFloat64,
+	encodeHandFloat32,
+	encodeHandFloat64,
 	encodeHandString,
-	encodeSigned,
-	encodeUnsigned,
+	encodeHandSigned,
+	encodeHandUnsigned,
 	FIXTURE_MERGED,
 	GGUF_REFUSALS,
 	HAND_FILE,
+	computeRelativeError,
+	createContext,
+	createInertHost,
+	createMemory,
+	executeForward,
+	fillMemory,
+	matchesBits,
+	MULTIPLY_SHAPES,
+	readRegion,
+	SMOLLM_ARCHITECTURE,
+	TEST_ARCHITECTURE,
 } from './setup.js'
-import {
-	digestFile,
-	findMissingModelFiles,
-	MODEL_DIGEST,
-	MODEL_FILES,
-	MODEL_ROOT,
-	requireModel,
-	WORKSPACE_ROOT,
-} from './setupServer.js'
+import type { AttendCommand, MultiplyCommand } from '@src/core'
+import { createRecorder } from '@orkestrel/test'
+import { computeActivationOffset, computeProjection, SerialExecutor } from '@src/core'
 
 describe('setup byte encoders', () => {
 	it('encodes integers little-endian by arithmetic', () => {
-		expect(encodeUnsigned(0x0102, 4)).toStrictEqual([2, 1, 0, 0])
-		expect(encodeUnsigned(2n ** 40n, 8)).toStrictEqual([0, 0, 0, 0, 0, 1, 0, 0])
-		expect(encodeSigned(-1, 2)).toStrictEqual([0xff, 0xff])
-		expect(encodeSigned(-300, 2)).toStrictEqual([0xd4, 0xfe])
+		expect(encodeHandUnsigned(0x0102, 4)).toStrictEqual([2, 1, 0, 0])
+		expect(encodeHandUnsigned(2n ** 40n, 8)).toStrictEqual([0, 0, 0, 0, 0, 1, 0, 0])
+		expect(encodeHandSigned(-1, 2)).toStrictEqual([0xff, 0xff])
+		expect(encodeHandSigned(-300, 2)).toStrictEqual([0xd4, 0xfe])
 	})
 
 	it('encodes floats and BF16 as their IEEE bits', () => {
-		expect(encodeFloat32(1)).toStrictEqual([0, 0, 0x80, 0x3f])
-		expect(encodeFloat64(1)).toStrictEqual([0, 0, 0, 0, 0, 0, 0xf0, 0x3f])
+		expect(encodeHandFloat32(1)).toStrictEqual([0, 0, 0x80, 0x3f])
+		expect(encodeHandFloat64(1)).toStrictEqual([0, 0, 0, 0, 0, 0, 0xf0, 0x3f])
 		expect(Array.from(encodeBF16([1, -2]))).toStrictEqual([0x80, 0x3f, 0x00, 0xc0])
 	})
 
@@ -59,8 +61,8 @@ describe('setup GGUF fixtures', () => {
 		const bytes = buildHandGGUF(HAND_FILE)
 		expect(Array.from(bytes.subarray(0, 8))).toStrictEqual([0x47, 0x47, 0x55, 0x46, 3, 0, 0, 0])
 		expect(Array.from(bytes.subarray(8, 24))).toStrictEqual([
-			...encodeUnsigned(2, 8),
-			...encodeUnsigned(16, 8),
+			...encodeHandUnsigned(2, 8),
+			...encodeHandUnsigned(16, 8),
 		])
 		expect(buildHandGGUF({}).length).toBe(32)
 	})
@@ -167,34 +169,102 @@ describe('setup model fixtures', () => {
 	})
 })
 
-describe('setup server helpers', () => {
-	const scratch = createScratch()
-
-	afterAll(() => {
-		scratch.destroy()
+describe('kernel fixtures', () => {
+	it('sizes a memory for the weights, the cache, and every activation row', () => {
+		const memory = createMemory(TEST_ARCHITECTURE, 8, false)
+		const rows = computeProjection(TEST_ARCHITECTURE) + 3 * 64 + 3 * 160
+		const needed = (computeActivationOffset(TEST_ARCHITECTURE, 8) + 8 * rows) * 4
+		expect(memory.buffer.byteLength).toBeGreaterThanOrEqual(needed)
+		expect(memory.buffer.byteLength - needed).toBeLessThan(65536)
+		expect(createMemory(TEST_ARCHITECTURE, 8, true).buffer).toBeInstanceOf(SharedArrayBuffer)
 	})
 
-	it('digests a file as lowercase SHA-256 hexadecimal', async () => {
-		const path = join(scratch.path, 'abc.txt')
-		writeFileSync(path, 'abc')
-		expect(await digestFile(path)).toBe(
-			'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+	it('fills the same values for the same seed and other values for another', () => {
+		const first = createMemory(TEST_ARCHITECTURE, 8, false)
+		const second = createMemory(TEST_ARCHITECTURE, 8, false)
+		const third = createMemory(TEST_ARCHITECTURE, 8, false)
+		fillMemory(first, 3)
+		fillMemory(second, 3)
+		fillMemory(third, 4)
+		const length = first.buffer.byteLength / 4
+		expect(matchesBits(readRegion(first, 0, length), readRegion(second, 0, length))).toBe(true)
+		expect(matchesBits(readRegion(first, 0, length), readRegion(third, 0, length))).toBe(false)
+		const values = readRegion(first, 0, length)
+		expect(values.every((value) => value >= -0.5 && value < 0.5)).toBe(true)
+	})
+
+	it('creates a context with a module unless told not to', () => {
+		expect(createContext().module).toBeInstanceOf(WebAssembly.Module)
+		expect(createContext({ compiled: false }).module).toBeUndefined()
+		expect(createContext({ limit: 4, strict: false })).toMatchObject({ limit: 4, strict: false })
+	})
+
+	it('copies a region rather than viewing it', () => {
+		const memory = createMemory(TEST_ARCHITECTURE, 8, false)
+		const copy = readRegion(memory, 2, 3)
+		new Float32Array(memory.buffer).set([1, 2, 3], 2)
+		expect(copy).toStrictEqual(new Float32Array([0, 0, 0]))
+		expect(readRegion(memory, 2, 3)).toStrictEqual(new Float32Array([1, 2, 3]))
+	})
+
+	it('measures relative L2 distance', () => {
+		const expected = new Float32Array([3, 4])
+		expect(computeRelativeError(expected, new Float32Array([3, 4]))).toBe(0)
+		expect(computeRelativeError(expected, new Float32Array([0, 0]))).toBe(1)
+		expect(computeRelativeError(expected, new Float32Array([3, 4.5]))).toBeCloseTo(0.1, 10)
+		expect(computeRelativeError(expected, new Float32Array([3]))).toBeNaN()
+	})
+
+	it('compares bits, telling apart the zeros and matching a NaN', () => {
+		expect(matchesBits(new Float32Array([1, 2]), new Float32Array([1, 2]))).toBe(true)
+		expect(matchesBits(new Float32Array([0]), new Float32Array([-0]))).toBe(false)
+		expect(matchesBits(new Float32Array([Number.NaN]), new Float32Array([Number.NaN]))).toBe(true)
+		expect(matchesBits(new Float32Array([1]), new Float32Array([1, 2]))).toBe(false)
+	})
+
+	it('records the calls of an inert host', async () => {
+		const fixture = createInertHost(2)
+		const context = { ...createContext({ shared: true }), control: new SharedArrayBuffer(8) }
+		await fixture.host.start(context)
+		fixture.host.wait(new Int32Array(2), 0, 0, 10)
+		await fixture.host.destroy()
+		expect(fixture.host.size).toBe(2)
+		expect(fixture.starts.calls).toStrictEqual([[context]])
+		expect(fixture.destroys.count).toBe(1)
+	})
+
+	it('executes four multiplies and one attention pass per layer, all within the memory', async () => {
+		const multiplies = createRecorder<readonly [MultiplyCommand]>()
+		const passes = createRecorder<readonly [AttendCommand]>()
+		executeForward(
+			{
+				shared: false,
+				start: async () => undefined,
+				multiply: multiplies.handler,
+				attend: passes.handler,
+				destroy: async () => undefined,
+			},
+			TEST_ARCHITECTURE,
+			48,
+			3,
+			5,
 		)
+		expect(multiplies.count).toBe(8)
+		expect(passes.calls).toStrictEqual([
+			[{ layer: 0, count: 3, past: 5 }],
+			[{ layer: 1, count: 3, past: 5 }],
+		])
+		const executor = new SerialExecutor()
+		await executor.start(createContext())
+		expect(() => executeForward(executor, TEST_ARCHITECTURE, 48, 48, 0)).not.toThrow()
+		await executor.destroy()
 	})
 
-	it('names the missing model files and refuses a directory that lacks them', async () => {
-		expect(findMissingModelFiles(scratch.path)).toStrictEqual(MODEL_FILES)
-		await expect(requireModel(scratch.path)).rejects.toThrow('93efa2f')
-	})
-
-	it('refuses model files whose weights digest differs', async () => {
-		for (const name of MODEL_FILES) writeFileSync(join(scratch.path, name), 'x')
-		expect(findMissingModelFiles(scratch.path)).toStrictEqual([])
-		await expect(requireModel(scratch.path)).rejects.toThrow(MODEL_DIGEST)
-	})
-
-	it('anchors the model directory under the workspace', () => {
-		expect(MODEL_ROOT.startsWith(WORKSPACE_ROOT)).toBe(true)
-		expect(MODEL_ROOT.endsWith(join('tmp', 'ref', 'smollm2-135m'))).toBe(true)
+	it('holds shapes the layout admits', () => {
+		expect(SMOLLM_ARCHITECTURE.dimension / SMOLLM_ARCHITECTURE.queries).toBe(64)
+		for (const shape of MULTIPLY_SHAPES) {
+			expect(shape.columns % 4).toBe(0)
+			expect(shape.count).toBeLessThanOrEqual(48)
+		}
 	})
 })

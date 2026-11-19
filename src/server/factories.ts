@@ -1,5 +1,7 @@
-import { buildSourceError, checkAborted, LearnError, renderQuoted } from '@src/core'
+import type { ThreadHostInterface, ThreadHostOptions } from '@src/core'
+import { buildSourceError, checkSignal, LearnError, renderQuoted } from '@src/core'
 import { stat } from 'node:fs/promises'
+import { NodeThreadHost } from './hosts/NodeThreadHost.js'
 import { FileSource } from './sources/FileSource.js'
 
 /**
@@ -23,11 +25,11 @@ export async function createFileSource(
 	path: string | URL,
 	signal?: AbortSignal,
 ): Promise<FileSource> {
-	checkAborted(signal)
+	checkSignal(signal, 'The read')
 	const stats = await stat(path).catch((error: unknown) => {
 		throw buildSourceError(error, `The file ${renderQuoted(String(path))} cannot be read.`)
 	})
-	checkAborted(signal)
+	checkSignal(signal, 'The read')
 	if (!stats.isFile()) {
 		throw new LearnError(`The path ${renderQuoted(String(path))} names no regular file.`, {
 			code: 'SOURCE',
@@ -35,4 +37,18 @@ export async function createFileSource(
 		})
 	}
 	return new FileSource(path, stats.size)
+}
+
+/**
+ * Creates a thread host over `node:worker_threads`.
+ *
+ * @param options - The host's size; default: one fewer than `availableParallelism()`, and at least 1
+ *
+ * @example
+ * ```ts
+ * const executor = createThreadExecutor(createNodeThreadHost({ size: 15 }))
+ * ```
+ */
+export function createNodeThreadHost(options?: ThreadHostOptions): ThreadHostInterface {
+	return new NodeThreadHost(options)
 }

@@ -4,9 +4,10 @@ import { LearnError } from '../errors.js'
 import {
 	buildByteTable,
 	checkVocabulary,
-	concatBytes,
+	joinBytes,
 	escapePattern,
 	mergeSymbols,
+	renderQuoted,
 	splitPieces,
 } from '../helpers.js'
 
@@ -20,7 +21,9 @@ import {
  * to GPT-2's byte-level alphabet, merges each piece by the merge ranks, and emits each symbol's id.
  * It prepends `begin` when given. Decoding writes each `control` and `defined` token as its text and
  * every other token through the byte-level alphabet, then decodes the bytes as UTF-8, replacing a
- * malformed sequence. Thrown with the `FORMAT` code at construction as `checkVocabulary` states.
+ * malformed sequence. Thrown with the `FORMAT` code at construction as `checkVocabulary` states. A
+ * vocabulary may lack the character of some byte values; `encode` then throws with the `ARGUMENT`
+ * code, naming the byte, for text that holds one, and encodes every other text.
  *
  * @example
  * ```ts
@@ -86,7 +89,7 @@ export class Tokenizer implements TokenizerInterface {
 	}
 
 	decode(tokens: readonly number[]): string {
-		return new TextDecoder().decode(concatBytes(tokens.map((id) => this.#readBytes(id))))
+		return new TextDecoder().decode(joinBytes(tokens.map((id) => this.#readBytes(id))))
 	}
 
 	// Splits text by each pattern in turn, then encodes each piece.
@@ -103,13 +106,18 @@ export class Tokenizer implements TokenizerInterface {
 		)
 	}
 
+	// A merge only joins two tokens into a token, so a symbol without an id is one byte's character
+	// that the vocabulary lacks.
 	#readId(token: string): number {
 		const id = this.#ids.get(token)
 		if (id !== undefined) return id
-		throw new LearnError(`The vocabulary holds no token ${JSON.stringify(token)}.`, {
-			code: 'FORMAT',
-			context: { token },
-		})
+		const byte = this.#values.get(token)
+		const named =
+			byte === undefined ? renderQuoted(token) : `0x${byte.toString(16).padStart(2, '0')}`
+		throw new LearnError(
+			`The text holds the byte ${named}, which the vocabulary has no token for; remove that byte from the text to encode it.`,
+			{ code: 'ARGUMENT', context: { byte, token } },
+		)
 	}
 
 	#readBytes(id: number): Uint8Array {
@@ -121,7 +129,7 @@ export class Tokenizer implements TokenizerInterface {
 			)
 		}
 		if (this.#specials.has(id)) return UTF8_ENCODER.encode(token)
-		return concatBytes(
+		return joinBytes(
 			Array.from(token, (character) => {
 				const byte = this.#values.get(character)
 				return byte === undefined ? UTF8_ENCODER.encode(character) : Uint8Array.of(byte)

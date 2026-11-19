@@ -1,5 +1,5 @@
 import type { ByteSourceInterface } from '@src/core'
-import { buildSourceError, checkAborted, checkRange, LearnError, renderQuoted } from '@src/core'
+import { buildSourceError, checkRead, checkSignal, LearnError, renderQuoted } from '@src/core'
 import { open } from 'node:fs/promises'
 
 /**
@@ -49,8 +49,8 @@ export class FileSource implements ByteSourceInterface {
 		length: number,
 		signal?: AbortSignal,
 	): Promise<Uint8Array<ArrayBuffer>> {
-		checkRange(offset, length, this.#size)
-		checkAborted(signal)
+		checkRead(offset, length, this.#size)
+		checkSignal(signal, 'The read')
 		const bytes = new Uint8Array(length)
 		if (length === 0) return bytes
 		const handle = await open(this.#path, 'r').catch((error: unknown) => {
@@ -72,7 +72,7 @@ export class FileSource implements ByteSourceInterface {
 		} finally {
 			await handle.close()
 		}
-		checkAborted(signal)
+		checkSignal(signal, 'The read')
 		return bytes
 	}
 }

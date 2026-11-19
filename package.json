@@ -62,7 +62,7 @@
 		"check:src:core": "tsc --noEmit -p configs/src/tsconfig.core.json",
 		"check:src:browser": "tsc --noEmit -p configs/src/tsconfig.browser.json",
 		"check:src:server": "tsc --noEmit -p configs/src/tsconfig.server.json",
-		"test": "npm run test:src && npm run test:policy && npm run test:config",
+		"test": "npm run test:src && npm run test:policy && npm run test:config && npm run test:setup",
 		"test:src": "vitest run --config vite.config.ts --no-cache --reporter=dot --project src:core --project src:browser --project src:server",
 		"test:src:core": "vitest run --config vite.config.ts --no-cache --reporter=dot --project src:core",
 		"test:src:browser": "vitest run --config vite.config.ts --no-cache --reporter=dot --project src:browser",
@@ -78,11 +78,14 @@
 		"build:src:browser": "vite build --config configs/src/vite.browser.config.ts",
 		"build:src:server": "vite build --config configs/src/vite.server.config.ts && npm run copy dist/src/server/index.d.ts dist/src/server/index.d.cts",
 		"prepack": "npm run build",
-		"prepublishOnly": "npm run format:check && npm run lint:check && npm run check && npm run build && npm test && npm run test:distribution -- --mode release"
+		"prepublishOnly": "npm run format:check && npm run lint:check && npm run check && npm run build && npm test && npm run test:distribution -- --mode release && npm run test:service",
+		"test:setup": "vitest run --config vite.config.ts --no-cache --reporter=dot --project setup",
+		"test:service": "vitest run --config vite.config.ts --no-cache --reporter=dot --project service"
 	},
 	"dependencies": {
 		"@orkestrel/abort": "^0.0.19",
 		"@orkestrel/agent": "^0.0.47",
+		"@orkestrel/codec": "^0.0.12",
 		"@orkestrel/contract": "^0.0.26"
 	},
 	"devDependencies": {
@@ -93,13 +96,13 @@
 		"@orkestrel/scaffold": "^0.0.141",
 		"@orkestrel/test": "^0.0.44",
 		"@types/node": "^24.19.2",
-		"@vitest/browser-playwright": "^5.1.0",
+		"@vitest/browser-playwright": "^5.1.1",
 		"oxfmt": "^0.79.0",
 		"oxlint": "^1.94.0",
-		"playwright": "^1.64.1",
+		"playwright": "^1.65.1",
 		"typescript": "^7.0.2",
 		"vite": "^8.3.8",
-		"vitest": "^5.1.0"
+		"vitest": "^5.1.1"
 	},
 	"devEngines": {
 		"packageManager": {

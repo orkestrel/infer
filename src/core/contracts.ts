@@ -8,7 +8,7 @@ import {
 	recordShape,
 	stringShape,
 } from '@orkestrel/contract'
-import { DIGEST_PATTERN } from './constants.js'
+import { SHA256_PATTERN } from './constants.js'
 
 /**
  * Admits a head file's owned `orkestrel.*` record whole: every member `HeadRecord` declares, and
@@ -27,16 +27,16 @@ import { DIGEST_PATTERN } from './constants.js'
  */
 export const headRecordContract = createContract(
 	objectShape({
-		base: stringShape({ pattern: DIGEST_PATTERN }),
+		base: stringShape({ pattern: SHA256_PATTERN }),
 		depth: integerShape({ min: 1 }),
 		pooling: literalShape(['mean']),
-		signature: stringShape({ pattern: DIGEST_PATTERN }),
+		signature: stringShape({ pattern: SHA256_PATTERN }),
 		labels: arrayShape(stringShape({ min: 1 }), { min: 2 }),
 		calibration: objectShape({
 			temperature: numberShape({ over: 0 }),
 			bias: arrayShape(numberShape()),
 		}),
-		dataset: stringShape({ pattern: DIGEST_PATTERN }),
+		dataset: stringShape({ pattern: SHA256_PATTERN }),
 		seed: integerShape(),
 		metrics: recordShape(numberShape()),
 	}),

@@ -1,4 +1,12 @@
-import { isArray, isNonNegativeInteger, isNull, isNumber, isUndefined } from '@orkestrel/contract'
+import {
+	andOf,
+	arrayOf,
+	isNonNegativeInteger,
+	isNull,
+	isNumber,
+	isSafeInteger,
+	isUndefined,
+} from '@orkestrel/contract'
 
 /**
  * Checks whether a value is absent from a JSON document: `undefined` or `null`.
@@ -62,8 +70,5 @@ export function isPositiveNumber(value: unknown): value is number {
  * ```
  */
 export function isIntegerList(value: unknown): value is readonly number[] {
-	return (
-		isArray(value) &&
-		value.every((element) => isNonNegativeInteger(element) && Number.isSafeInteger(element))
-	)
+	return arrayOf(andOf(isNonNegativeInteger, isSafeInteger))(value)
 }

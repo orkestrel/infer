@@ -115,6 +115,8 @@ describe('importBase on SmolLM2-135M', async () => {
 				),
 			),
 		)
+		const reading = `read and widen of the whole base through MemorySource: fastest ${Math.min(...elapsed).toFixed(1)} ms of [${elapsed.map((value) => value.toFixed(1)).join(', ')}] ms; bar ${2 * 437} ms`
+		console.info(reading)
 		expect(Math.min(...elapsed)).toBeLessThan(2 * 437)
 	})
 })

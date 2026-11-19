@@ -1,5 +1,7 @@
+import type { ThreadHostInterface, ThreadHostOptions } from '@src/core'
 import type { HTTPSourceOptions } from './types.js'
-import { checkAborted, LearnError, renderQuoted } from '@src/core'
+import { checkSignal, LearnError, renderQuoted } from '@src/core'
+import { WebThreadHost } from './hosts/WebThreadHost.js'
 import { buildRangeHeaders, requestRange } from './helpers.js'
 import { parseContentRange } from './parsers.js'
 import { HTTPSource } from './sources/HTTPSource.js'
@@ -30,7 +32,7 @@ export async function createHTTPSource(
 	options?: HTTPSourceOptions,
 ): Promise<HTTPSource> {
 	const signal = options?.signal
-	checkAborted(signal)
+	checkSignal(signal, 'The read')
 	const address = String(url)
 	const response = await requestRange(
 		options?.fetch ?? globalThis.fetch,
@@ -49,4 +51,19 @@ export async function createHTTPSource(
 		)
 	}
 	return new HTTPSource(url, range[2], options)
+}
+
+/**
+ * Creates a thread host over Web Workers, which starts only on a cross-origin isolated page.
+ *
+ * @param options - The host's size; default: one fewer than `navigator.hardwareConcurrency`, and at
+ * least 1
+ *
+ * @example
+ * ```ts
+ * const executor = createThreadExecutor(createWebThreadHost({ size: 7 }))
+ * ```
+ */
+export function createWebThreadHost(options?: ThreadHostOptions): ThreadHostInterface {
+	return new WebThreadHost(options)
 }

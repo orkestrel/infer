@@ -1,4 +1,4 @@
-import type { GGUFValue } from './types.js'
+import type { ExecutorInterface, GGUFValue, ThreadHostInterface } from './types.js'
 import { keyOf } from '@orkestrel/contract'
 import { GGUF_KEYS, TOKEN_TYPES, TOKENIZER_PATTERNS } from './constants.js'
 import { LearnError } from './errors.js'
@@ -11,6 +11,8 @@ import {
 	renderQuoted,
 	requireMetadata,
 } from './helpers.js'
+import { SerialExecutor } from './executors/SerialExecutor.js'
+import { ThreadExecutor } from './executors/ThreadExecutor.js'
 import { Tokenizer } from './tokenizers/Tokenizer.js'
 
 /**
@@ -62,4 +64,34 @@ export function createTokenizer(metadata: ReadonlyMap<string, GGUFValue>): Token
 			? requireMetadata(readMetadataInteger(metadata, GGUF_KEYS.begin), GGUF_KEYS.begin)
 			: undefined
 	return new Tokenizer(tokens, types, merges, TOKENIZER_PATTERNS[pre], begin)
+}
+
+/**
+ * Creates an executor that runs the forward's kernels on the calling thread alone.
+ *
+ * @example
+ * ```ts
+ * const executor = createSerialExecutor()
+ * executor.shared // false
+ * ```
+ */
+export function createSerialExecutor(): ExecutorInterface {
+	return new SerialExecutor()
+}
+
+/**
+ * Creates an executor that runs the forward's kernels across a thread host's workers, and owns that
+ * host.
+ *
+ * @remarks
+ * Throws with the `HOST` code where the host withholds `SharedArrayBuffer`.
+ *
+ * @example
+ * ```ts
+ * const executor = createThreadExecutor(createNodeThreadHost({ size: 15 }))
+ * executor.shared // true
+ * ```
+ */
+export function createThreadExecutor(host: ThreadHostInterface): ExecutorInterface {
+	return new ThreadExecutor(host)
 }

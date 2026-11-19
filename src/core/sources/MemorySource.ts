@@ -1,5 +1,5 @@
 import type { ByteSourceInterface } from '../types.js'
-import { checkAborted, checkRange } from '../helpers.js'
+import { checkRead, checkSignal } from '../helpers.js'
 
 /**
  * Reads a model file held in memory, on any host.
@@ -37,8 +37,8 @@ export class MemorySource implements ByteSourceInterface {
 		length: number,
 		signal?: AbortSignal,
 	): Promise<Uint8Array<ArrayBuffer>> {
-		checkRange(offset, length, this.#bytes.length)
-		checkAborted(signal)
+		checkRead(offset, length, this.#bytes.length)
+		checkSignal(signal, 'The read')
 		return new Uint8Array(this.#bytes.subarray(offset, offset + length))
 	}
 }

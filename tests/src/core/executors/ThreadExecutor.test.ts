@@ -1,0 +1,128 @@
+import { captureError } from '@orkestrel/test'
+import {
+	computeActivationOffset,
+	computeProjection,
+	CONTROL_SLOTS,
+	SerialExecutor,
+	ThreadExecutor,
+} from '@src/core'
+import { describe, expect, it } from 'vitest'
+import {
+	createContext,
+	createInertHost,
+	matchesBits,
+	readRegion,
+	TEST_ARCHITECTURE,
+} from '../../../setup.js'
+
+const ACTIVATIONS = computeActivationOffset(TEST_ARCHITECTURE, 48)
+const ATTENTION = ACTIVATIONS + 48 * computeProjection(TEST_ARCHITECTURE)
+const MULTIPLY = { weight: 0, rows: 37, columns: 64, input: 0, output: 4096, count: 37 }
+const ATTEND = { layer: 1, count: 5, past: 7 }
+
+// The proofs that run real workers live beside each host face: tests/src/server/hosts and
+// tests/src/browser/hosts. Here, an inert host drives the paths that never dispatch to a worker.
+describe('ThreadExecutor', () => {
+	it('needs a shared memory', () => {
+		expect(new ThreadExecutor(createInertHost(2).host).shared).toBe(true)
+	})
+
+	it('refuses a host whose size is not a positive integer', () => {
+		expect(captureError(() => new ThreadExecutor(createInertHost(0).host))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+	})
+
+	it('starts the host with the context and a control buffer sized for its workers', async () => {
+		const fixture = createInertHost(3)
+		const executor = new ThreadExecutor(fixture.host)
+		const context = createContext({ shared: true })
+		await executor.start(context)
+		const calls = fixture.starts.calls
+		expect(calls.map(([started]) => started.memory === context.memory)).toStrictEqual([true])
+		expect(calls.map(([started]) => started.module === context.module)).toStrictEqual([true])
+		expect(calls.map(([started]) => started.control.byteLength)).toStrictEqual([
+			(CONTROL_SLOTS.bounds + 3 + 1) * 4,
+		])
+		await executor.destroy()
+		expect(fixture.destroys.count).toBe(1)
+	})
+
+	it('refuses a dispatch while not every worker is running', async () => {
+		const executor = new ThreadExecutor(createInertHost(2).host)
+		await executor.start(createContext({ shared: true }))
+		expect(captureError(() => executor.multiply(MULTIPLY))).toMatchObject({
+			code: 'THREAD',
+			context: { ready: 0, size: 2 },
+		})
+		expect(captureError(() => executor.attend(ATTEND))).toMatchObject({ code: 'THREAD' })
+		await executor.destroy()
+	})
+
+	it('refuses a compiled module over an unshared memory before starting the host', async () => {
+		const fixture = createInertHost(2)
+		const executor = new ThreadExecutor(fixture.host)
+		await expect(executor.start(createContext({ shared: false }))).rejects.toMatchObject({
+			code: 'ARGUMENT',
+		})
+		expect(fixture.starts.count).toBe(0)
+	})
+
+	it('runs the TypeScript reference on the calling thread when the context carries no module', async () => {
+		const fixture = createInertHost(2)
+		const executor = new ThreadExecutor(fixture.host)
+		const context = createContext({ compiled: false })
+		const twin = createContext({ compiled: false })
+		await executor.start(context)
+		executor.multiply(MULTIPLY)
+		executor.attend(ATTEND)
+		const serial = new SerialExecutor()
+		await serial.start(twin)
+		serial.multiply(MULTIPLY)
+		serial.attend(ATTEND)
+		expect(fixture.starts.count).toBe(0)
+		const length = 5 * TEST_ARCHITECTURE.dimension
+		expect(
+			matchesBits(
+				readRegion(context.memory, ATTENTION, length),
+				readRegion(twin.memory, ATTENTION, length),
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				readRegion(context.memory, ACTIVATIONS + 4096, 37 * 37),
+				readRegion(twin.memory, ACTIVATIONS + 4096, 37 * 37),
+			),
+		).toBe(true)
+		await executor.destroy()
+		await serial.destroy()
+	})
+
+	it('refuses a call before start, a second start, and an aborted start', async () => {
+		const executor = new ThreadExecutor(createInertHost(2).host)
+		expect(captureError(() => executor.multiply(MULTIPLY))).toMatchObject({ code: 'ARGUMENT' })
+		const reason = new Error('stop')
+		await expect(
+			executor.start(createContext({ shared: true }), AbortSignal.abort(reason)),
+		).rejects.toMatchObject({ code: 'ABORT', cause: reason })
+		await executor.start(createContext({ shared: true }))
+		await expect(executor.start(createContext({ shared: true }))).rejects.toMatchObject({
+			code: 'ARGUMENT',
+		})
+		await executor.destroy()
+	})
+
+	it('refuses every call after destroy, and destroys the host once', async () => {
+		const fixture = createInertHost(2)
+		const executor = new ThreadExecutor(fixture.host)
+		await executor.start(createContext({ shared: true }))
+		await executor.destroy()
+		await executor.destroy()
+		expect(fixture.destroys.count).toBe(1)
+		expect(captureError(() => executor.multiply(MULTIPLY))).toMatchObject({ code: 'DESTROYED' })
+		expect(captureError(() => executor.attend(ATTEND))).toMatchObject({ code: 'DESTROYED' })
+		await expect(executor.start(createContext({ shared: true }))).rejects.toMatchObject({
+			code: 'DESTROYED',
+		})
+	})
+})

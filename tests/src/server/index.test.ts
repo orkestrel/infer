@@ -2,9 +2,15 @@ import * as entry from '@src/server'
 import { describe, expect, it } from 'vitest'
 
 describe('src server entry', () => {
-	it('exports the file source and its factory', () => {
+	it('exports the file source, the worker_threads host, their factories, and the worker source', () => {
 		expect(Object.keys(entry).toSorted()).toStrictEqual(
-			['FileSource', 'createFileSource'].toSorted(),
+			[
+				'FileSource',
+				'NODE_THREAD_SOURCE',
+				'NodeThreadHost',
+				'createFileSource',
+				'createNodeThreadHost',
+			].toSorted(),
 		)
 	})
 })

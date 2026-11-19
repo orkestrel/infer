@@ -1,4 +1,4 @@
-import { createHTTPSource } from '@src/browser'
+import { createHTTPSource, createWebThreadHost, WebThreadHost } from '@src/browser'
 import { describe, expect, it } from 'vitest'
 import { createRangeFetch } from '../../setup.js'
 
@@ -42,5 +42,13 @@ describe('createHTTPSource', () => {
 		const pending = createHTTPSource(url, { fetch: fixture.fetch, signal: controller.signal })
 		controller.abort()
 		await expect(pending).rejects.toMatchObject({ code: 'ABORT' })
+	})
+})
+
+describe('browser factories', () => {
+	it('creates a Web Worker host of the size asked for', () => {
+		const host = createWebThreadHost({ size: 3 })
+		expect(host).toBeInstanceOf(WebThreadHost)
+		expect(host.size).toBe(3)
 	})
 })

@@ -1,4 +1,4 @@
-import { createFileSource } from '@src/server'
+import { createFileSource, createNodeThreadHost, NodeThreadHost } from '@src/server'
 import { createScratch } from '@orkestrel/test/server'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -32,5 +32,13 @@ describe('createFileSource', () => {
 		await expect(createFileSource(scratch.path, AbortSignal.abort())).rejects.toMatchObject({
 			code: 'ABORT',
 		})
+	})
+})
+
+describe('server factories', () => {
+	it('creates a worker_threads host of the size asked for', () => {
+		const host = createNodeThreadHost({ size: 3 })
+		expect(host).toBeInstanceOf(NodeThreadHost)
+		expect(host.size).toBe(3)
 	})
 })

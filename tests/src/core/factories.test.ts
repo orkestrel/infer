@@ -1,6 +1,12 @@
-import { createTokenizer } from '@src/core'
+import {
+	createTokenizer,
+	createSerialExecutor,
+	createThreadExecutor,
+	SerialExecutor,
+	ThreadExecutor,
+} from '@src/core'
 import { describe, expect, it } from 'vitest'
-import { buildTokenizerMetadata, FIXTURE_SPECIAL } from '../../setup.js'
+import { buildTokenizerMetadata, FIXTURE_SPECIAL, createInertHost } from '../../setup.js'
 
 describe('createTokenizer', () => {
 	it('creates the tokenizer the tokenizer keys define', () => {
@@ -56,5 +62,19 @@ describe('createTokenizer', () => {
 				expect.objectContaining({ code: 'FORMAT' }),
 			)
 		}
+	})
+})
+
+describe('executor factories', () => {
+	it('creates a one-thread executor', () => {
+		const executor = createSerialExecutor()
+		expect(executor).toBeInstanceOf(SerialExecutor)
+		expect(executor.shared).toBe(false)
+	})
+
+	it('creates a threaded executor over a host', () => {
+		const executor = createThreadExecutor(createInertHost(2).host)
+		expect(executor).toBeInstanceOf(ThreadExecutor)
+		expect(executor.shared).toBe(true)
 	})
 })

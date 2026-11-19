@@ -1,4 +1,4 @@
-import { buildRangeHeaders, readBody, requestRange } from '@src/browser'
+import { buildRangeHeaders, readResponseBytes, requestRange } from '@src/browser'
 import { describe, expect, it } from 'vitest'
 import { createRangeFetch } from '../../setup.js'
 
@@ -19,7 +19,7 @@ describe('browser range helpers', () => {
 			range: 'bytes=1-2',
 		})
 		expect(response.status).toBe(206)
-		expect(Array.from(await readBody(response))).toStrictEqual([2, 3])
+		expect(Array.from(await readResponseBytes(response))).toStrictEqual([2, 3])
 		const global = await requestRange(
 			globalThis.fetch,
 			'data:application/octet-stream;base64,AQID',
@@ -27,7 +27,7 @@ describe('browser range helpers', () => {
 				range: 'bytes=0-0',
 			},
 		)
-		expect(Array.from(await readBody(global))).toStrictEqual([1, 2, 3])
+		expect(Array.from(await readResponseBytes(global))).toStrictEqual([1, 2, 3])
 	})
 
 	it('maps a failed request to SOURCE and an aborted one to ABORT', async () => {
@@ -52,6 +52,6 @@ describe('browser range helpers', () => {
 	it('maps an unreadable body to SOURCE', async () => {
 		const response = new Response('body')
 		await response.text()
-		await expect(readBody(response)).rejects.toMatchObject({ code: 'SOURCE' })
+		await expect(readResponseBytes(response)).rejects.toMatchObject({ code: 'SOURCE' })
 	})
 })
