@@ -210,7 +210,6 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
    - Keep a worker-error listener after a successful start in `NodeThreadHost`, and check `WebThreadHost` for the same gap. Record a late fault and surface it as `THREAD` at the next wait. Today a worker that throws after start raises an unhandled `error` in the parent.
    - Bound host starts and waits with `@orkestrel/timeout` in place of the hand-built `AbortSignal.timeout` and `linkSignal` combination.
 9. **U15, train: agent's judgments as rows.** Done (train `3da2c28`); `timeout` had no deadline to replace in train.
-   - Bound `ThreadFitter`'s waits with `@orkestrel/timeout`.
    - Add a core helper that turns agent `Judgment` records for one question, from a conversation's `judgments` store or a `ConversationStoreInterface` snapshot, into `TrainerRow`s. That puts the training law in code: corrections recorded as judgments, trained offline as a batch.
 10. **The consumer arm.** A memory-study arm in Agent, a planned unit in that repository (D4).
 11. **The fresh read.** The exit criterion's read, with the head's depth fixed before the run, on new ABCD and Taskmaster turns that the training rows never held, labelled through a Study bundle (D4).
