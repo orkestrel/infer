@@ -152,11 +152,17 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
   - SmolLM2-135M split into two shards imports to the same 270,814,720 bytes as the single file.
   - `createBackbone` now refuses a memory past 4 GiB before allocating it, instead of throwing the engine's `RangeError`.
   - Every gate is green: service 22 passed, and the judge reads 121.7 ms.
-- **Next action:** U6 writes in train. Meanwhile run U8, the guide. Re-pin train to learn after U6 commits.
+- **2026-11-19.**
+  - U6 built `@orkestrel/train`'s first capability (train `0546179`): `Trainer.execute(rows, signal)` fits a weighted multinomial or a binary head over frozen features, chooses L2 by inner cross-validation, calibrates on a held fold the fit never saw, and returns the head file through learn's `buildHeadGGUF`. Its faces read NDJSON rows from files, Blobs, and streams.
+  - Train's gates are green against a tarball pin of learn `a991463`.
+  - Claim 5 holds: the on-demand `tmp/probes/claim5` probe reproduces P1's depth-18 correction AUC exactly, 0.9302 binary and 0.9203 7-way, a difference of 0. A shuffled-label control reads 0.574.
+  - The fit of 25 binary folds takes 32.9 s on one thread, after 86.4 s of forwards for 2,770 rows on 15 workers.
+  - A consumer of a never-published package can run `scaffold repair` only with `--offline`: online repair fails to fetch learn, and every verb refuses the `file:` pin.
+- **Next action:** U8, the guide, writes in learn. Then train's guide, and the consumer arm (D4).
 
 ## Sequence
 
-1. **U6, `@orkestrel/train`,** in its own repository (D2). In flight.
+1. **U6, `@orkestrel/train`,** in its own repository (D2). Done (train `0546179`); claim 5 holds.
 2. **U9, interop with other trainers** (claim 6). Done (`cc8a5f1`).
 3. **U8, the guide,** under `documentation.md`, including the head file's format field by field.
 4. **The consumer arm.** A memory-study arm in Agent, a planned unit in that repository (D4).

@@ -44,3 +44,5 @@
 | 2026-11-19 | User: Llama baseline first; generation and Qwen3.5 deferred | `user` | `9d51641` |
 | 2026-11-19 | U9: importing other trainers' Llama checkpoints | `opus`, Claude Opus 5.5 (Astra dark) | `cc8a5f1` |
 | 2026-11-19 | The backbone's memory-ceiling refusal, U9's open deviation | Orchestrator | `cc8a5f1` |
+| 2026-11-19 | U6: `@orkestrel/train`, heads and calibration | `opus`, Claude Opus 5.5 (Astra dark) | train `0546179` |
+| 2026-11-19 | Train's offline repair, re-pin, two test fixes, gates, and the claim 5 probe | Orchestrator, through the host lane | train `0546179` |
