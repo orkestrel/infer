@@ -397,11 +397,11 @@ In the strict mode, the rows a threaded call writes hold the same bits a serial 
 
 Every figure here is a reading from a recorded run on SmolLM2-135M, whose imported base is
 270,814,720 bytes. The P1 and P2 probes are recorded in the campaign's research notes,
-`.orkestrel/learn/research/probes.md`, and the service gates in the run behind `cc8a5f1`:
+`.orkestrel/learn/research/probes.md`, and the service gates in the run behind `c6ed6f2`:
 
-- **One judge call** at a 75-token state, depth 18, on 15 Node workers: a median of 121.7 ms over
-  21 calls, fastest 117.3 ms and slowest 130.6 ms, in the `cc8a5f1` service gates.
-- **Loading the base** onto 15 Node workers: 1,274.5 ms, about 1.3 s, in the same run.
+- **One judge call** at a 75-token state, depth 18, on 15 Node workers: a median of 97.7 ms over
+  21 calls, fastest 93.5 ms and slowest 116.2 ms, in the `c6ed6f2` service gates.
+- **Loading the base** onto 15 Node workers: 1,245.3 ms, about 1.2 s, in the same run.
 - **`src/core` alone** on one Node thread with the WebAssembly kernel: 130 ms at 16 tokens and
   727 ms at 75 tokens, in the P1 probe. On 15 Node workers P1 read 210 ms at 75 tokens and 388 ms
   at 128 tokens.
