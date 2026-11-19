@@ -5,8 +5,10 @@ import type { InlineConfig, UserConfig } from 'vite'
 import type { PolicyComment, PolicyDiagnostic, PolicyExpression } from '../configs/policy.js'
 import type { PolicyProject } from './setupPolicy.js'
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
 	closeSync,
+	cpSync,
 	existsSync,
 	globSync,
 	mkdirSync,
@@ -123,6 +125,7 @@ import {
 	POLICY_VUE_DOMAIN_CASES,
 } from './setupPolicy.js'
 import { describe, expect, it } from 'vitest'
+import { defaultExclude } from 'vitest/config'
 
 describe('selected faces', () => {
 	it('collects each selected sheet proof from the effective project root and rejects a wrong root', async () => {
@@ -379,12 +382,16 @@ describe('selected faces', () => {
 	})
 
 	it('resolves showcase and journey modes for every occupied application', async () => {
-		const applications = [
-			'browser',
-			...collectFrameworks(POLICY_ROOT)
-				.filter((face) => face.startsWith('app/'))
-				.map((face) => face.slice(4)),
-		]
+		const faces = collectFrameworks(POLICY_ROOT)
+			.filter((face) => face.startsWith('app/'))
+			.map((face) => face.slice(4))
+		// The base application is declared by its exact-case entry alone.
+		const candidates = ['browser', ...faces]
+		const applications = candidates.filter(
+			(application) =>
+				existsSync(resolve(POLICY_ROOT, 'app', application)) &&
+				readdirSync(resolve(POLICY_ROOT, 'app', application)).includes('main.ts'),
+		)
 		const manifest = readConfigRecord(
 			JSON.parse(readFileSync(resolve(POLICY_ROOT, 'package.json'), 'utf8')),
 		)
@@ -444,12 +451,14 @@ describe('selected faces', () => {
 				loaded.config.test.projects.length === 0
 			)
 				throw new Error('Missing journey projects')
-			// Each awaited factory appends the variant it provides and the variants it declares.
+			// Each project appends the variant it provides and the variants it declares. The capture
+			// wrapper factory returns each project as configuration; a project factory is awaited.
 			const provided: Array<{ readonly variant: string; readonly names: readonly string[] }> = []
-			for (const factory of loaded.config.test.projects) {
-				if (typeof factory !== 'function') throw new Error('Missing journey factory')
+			for (const entry of loaded.config.test.projects) {
 				const project = readConfigRecord(
-					await Reflect.apply(factory, undefined, [{ command: 'serve', mode: application }]),
+					typeof entry === 'function'
+						? await Reflect.apply(entry, undefined, [{ command: 'serve', mode: application }])
+						: entry,
 				)
 				const test = readConfigRecord(project.test)
 				expect(test.include).toEqual([`tests/app/${application}/integration.test.ts`])
@@ -518,17 +527,12 @@ describe('selected faces', () => {
 				if (!Array.isArray(projects) || projects.length === 0)
 					throw new Error('Missing journey projects')
 				for (const project of projects) {
-					if (typeof project !== 'function') throw new Error('Missing journey factory')
+					const resolved: unknown =
+						typeof project === 'function'
+							? await Reflect.apply(project, undefined, [{ command: 'serve', mode: application }])
+							: project
 					const held = readConfigRecord(
-						readConfigRecord(
-							readConfigRecord(
-								readConfigRecord(
-									await Reflect.apply(project, undefined, [
-										{ command: 'serve', mode: application },
-									]),
-								).test,
-							).browser,
-						).commands,
+						readConfigRecord(readConfigRecord(readConfigRecord(resolved).test).browser).commands,
 					)
 					for (const commands of registered) {
 						for (const [key, command] of Object.entries(commands)) expect(held[key]).toBe(command)
@@ -539,12 +543,22 @@ describe('selected faces', () => {
 		const factory = factories.appJourney
 		if (typeof factory !== 'function') throw new Error('Missing application journey')
 		expect(() =>
-			Reflect.apply(factory, undefined, [
-				{ name: 'desktop', width: 1280, height: 800 },
-				[],
-				'absent',
-			]),
+			Reflect.apply(factory, undefined, [{ name: 'desktop', width: 1280, height: 800 }, 'absent']),
 		).toThrow('not declared')
+		// The record names an application exactly when its exact-case entry exists.
+		const variant = { name: 'desktop', width: 1280, height: 800 }
+		for (const application of applications) {
+			expect(
+				readConfigRecord(
+					readConfigRecord(Reflect.apply(factory, undefined, [variant, application])).test,
+				).include,
+			).toStrictEqual([`tests/app/${application}/integration.test.ts`])
+		}
+		for (const application of candidates.filter((name) => !applications.includes(name))) {
+			expect(() => Reflect.apply(factory, undefined, [variant, application])).toThrow(
+				'not declared',
+			)
+		}
 	})
 
 	it('collects both browser setup proofs and optimizes every selected browser factory', async () => {
@@ -603,6 +617,7 @@ describe('selected faces', () => {
 			'srcVue',
 			'appVue',
 			'setupBrowser',
+			'benchBrowser',
 			'sheetProject',
 			'integration',
 		]) {
@@ -702,6 +717,69 @@ describe('root configuration', () => {
 			expect(target).toBe(resolve(POLICY_ROOT, expected))
 			expect(Object.getOwnPropertyDescriptor(aliases, key)?.value).toBe(target)
 		}
+	})
+
+	it('runs the browser benches in a Chromium bench project and keeps them out of the Node workbench', () => {
+		const factories = readConfigRecord(rootConfiguration)
+		const manifest = readConfigRecord(
+			JSON.parse(readFileSync(resolve(POLICY_ROOT, 'package.json'), 'utf8')),
+		)
+		// Every face that runs in Chromium: each sheet, the themes target without a base sheet, each
+		// browser environment, and each framework face.
+		const sheets = collectSheets(POLICY_ROOT)
+		const browserBenches = [
+			...sheets.map((face) => `src/${face}`),
+			...(!sheets.includes('styles') &&
+			existsSync(resolve(POLICY_ROOT, 'src/styles/themes/index.scss'))
+				? ['src/styles/themes']
+				: []),
+			...['src/browser', 'app/browser'].filter((path) => existsSync(resolve(POLICY_ROOT, path))),
+			...collectFrameworks(POLICY_ROOT),
+		]
+			.map((path) => `tests/${path}/**/*.bench.ts`)
+			.sort()
+		const browser = browserBenches.length > 0
+		const projects = configuration.test?.projects
+		if (!Array.isArray(projects)) throw new Error('The root configuration carries no projects')
+		expect(
+			projects.some((entry) => typeof entry === 'function' && entry.name === 'benchBrowser'),
+		).toBe(browser)
+		expect(typeof factories.benchBrowser === 'function').toBe(browser)
+
+		const probe = factories.probe
+		if (typeof probe !== 'function') throw new Error('The root configuration exports no probe')
+		const workbench = readConfigRecord(
+			readConfigRecord(readConfigRecord(Reflect.apply(probe, undefined, [])).test).benchmark,
+		)
+		expect(workbench.include).toStrictEqual(['tmp/probes/**/*.bench.ts', 'tests/**/*.bench.ts'])
+		// The exclusion keeps Vitest's default exclude, which a set `exclude` otherwise replaces, and
+		// a workspace with no browser-hosted face sets none.
+		expect(
+			Array.isArray(workbench.exclude) ? [...workbench.exclude].sort() : workbench.exclude,
+		).toStrictEqual(browser ? [...defaultExclude, ...browserBenches].sort() : undefined)
+
+		// The script names each bench project it runs; a reporter flag beside them stays the package's.
+		const script = readConfigScript(readConfigRecord(manifest.scripts), 'test:bench')
+		expect(script.startsWith('vitest bench ')).toBe(true)
+		expect(
+			[...script.matchAll(/--project(?:=|\s+)("[^"]*"|\S+)/gu)].map(([, name]) =>
+				(name ?? '').replace(/^"(.*)"$/u, '$1'),
+			),
+		).toStrictEqual(['probe (bench)', ...(browser ? ['bench:browser'] : [])])
+
+		const factory = factories.benchBrowser
+		if (typeof factory !== 'function') return
+		const test = readConfigRecord(readConfigRecord(Reflect.apply(factory, undefined, [])).test)
+		expect(test.name).toStrictEqual({ label: 'bench:browser', color: 'black' })
+		expect(test.include).toStrictEqual([])
+		expect(test.setupFiles).toStrictEqual(['./tests/setup.ts', './tests/setupBrowser.ts'])
+		expect(test.globalSetup).toBeUndefined()
+		const included = readConfigRecord(test.benchmark).include
+		expect(Array.isArray(included) ? [...included].sort() : included).toStrictEqual(browserBenches)
+		expect(readConfigRecord(test.browser).enabled).toBe(true)
+		expect(readConfigRecord(test.browser).instances).toStrictEqual([
+			{ browser: 'chromium', headless: true, name: 'bench:browser (chromium)' },
+		])
 	})
 
 	it('registers every workspace project with its fixed include and setup files', () => {
@@ -1153,7 +1231,19 @@ describe('root configuration', () => {
 	})] },
 }\n`,
 		)
-		const journeys: object[][] = []
+		const journeys: Array<{ readonly application: string; readonly tests: readonly object[] }> = []
+		// A face-only workspace declares no base application, so each declared application loads the
+		// journey wrapper under its own Vite mode, and the default mode stands for the base entry.
+		const occupied = [
+			'browser',
+			...collectFrameworks(POLICY_ROOT)
+				.filter((face) => face.startsWith('app/'))
+				.map((face) => face.slice(4)),
+		].filter(
+			(application) =>
+				existsSync(resolve(POLICY_ROOT, 'app', application)) &&
+				readdirSync(resolve(POLICY_ROOT, 'app', application)).includes('main.ts'),
+		)
 		const targets = [
 			...required.map((wrapper) => ({ wrapper, directory: POLICY_ROOT })),
 			{ wrapper: journey, directory: planted.path },
@@ -1176,45 +1266,65 @@ describe('root configuration', () => {
 					if (axis === undefined || environment === undefined) {
 						throw new Error(`${wrapper} carries no target`)
 					}
-					const loaded = await loadConfigFromFile(
-						{ command: 'build', mode: 'test', isSsrBuild: false, isPreview: false },
-						resolve(directory, wrapper),
-						directory,
-						'silent',
-					)
-					if (loaded === null) throw new Error(`${wrapper} did not load`)
 					if (environment === 'journey') {
-						const projects = loaded.config.test?.projects
-						if (!Array.isArray(projects) || projects.length === 0) {
-							throw new Error(`${wrapper} carries no journey projects`)
+						const applications = directory === planted.path ? ['browser'] : occupied
+						if (applications.length === 0)
+							throw new Error(`${wrapper} has no declared application to load`)
+						for (const application of applications) {
+							const mode = application === 'browser' ? 'test' : application
+							const loaded = await loadConfigFromFile(
+								{ command: 'build', mode, isSsrBuild: false, isPreview: false },
+								resolve(directory, wrapper),
+								directory,
+								'silent',
+							)
+							if (loaded === null) throw new Error(`${wrapper} did not load`)
+							const projects = loaded.config.test?.projects
+							if (!Array.isArray(projects) || projects.length === 0) {
+								throw new Error(`${wrapper} carries no journey projects`)
+							}
+							const tests: object[] = []
+							for (const entry of projects) {
+								const project: unknown =
+									typeof entry === 'function'
+										? await Reflect.apply(entry, undefined, [{ command: 'serve', mode }])
+										: entry
+								if (typeof project !== 'object' || project === null)
+									throw new Error('A journey project is not a configuration')
+								const test: unknown = Object.getOwnPropertyDescriptor(project, 'test')?.value
+								if (typeof test !== 'object' || test === null)
+									throw new Error('A journey project carries no test block')
+								tests.push(test)
+							}
+							journeys.push({ application, tests })
 						}
-						const tests: object[] = []
-						for (const factory of projects) {
-							if (typeof factory !== 'function')
-								throw new Error(`${wrapper} carries no project factory`)
-							const project: unknown = await Reflect.apply(factory, undefined, [
-								{ command: 'serve', mode: 'test' },
-							])
-							if (typeof project !== 'object' || project === null)
-								throw new Error('A journey project is not a configuration')
-							const test: unknown = Object.getOwnPropertyDescriptor(project, 'test')?.value
-							if (typeof test !== 'object' || test === null)
-								throw new Error('A journey project carries no test block')
-							tests.push(test)
-						}
-						journeys.push(tests)
 						continue
 					}
-					const output = loaded.config.build?.outDir
-					if (output === undefined) throw new Error(`${wrapper} carries no output`)
-					const expected =
-						environment === 'bin'
-							? 'dist/bin'
-							: environment === 'showcase'
-								? 'showcase'
-								: `dist/${axis}/${environment}`
-					if (resolve(POLICY_ROOT, output) !== resolve(POLICY_ROOT, expected)) {
-						throw new Error(`${wrapper} resolves to the wrong output`)
+					// The showcase selects its application by Vite mode as the journey does.
+					const modes =
+						environment === 'showcase'
+							? occupied.map((application) => (application === 'browser' ? 'test' : application))
+							: ['test']
+					if (modes.length === 0) throw new Error(`${wrapper} has no declared application to load`)
+					for (const mode of modes) {
+						const loaded = await loadConfigFromFile(
+							{ command: 'build', mode, isSsrBuild: false, isPreview: false },
+							resolve(directory, wrapper),
+							directory,
+							'silent',
+						)
+						if (loaded === null) throw new Error(`${wrapper} did not load`)
+						const output = loaded.config.build?.outDir
+						if (output === undefined) throw new Error(`${wrapper} carries no output`)
+						const expected =
+							environment === 'bin'
+								? `dist/${environment}`
+								: environment === 'showcase'
+									? 'showcase'
+									: `dist/${axis}/${environment}`
+						if (resolve(POLICY_ROOT, output) !== resolve(POLICY_ROOT, expected)) {
+							throw new Error(`${wrapper} resolves to the wrong output`)
+						}
 					}
 					continue
 				}
@@ -1261,10 +1371,10 @@ describe('root configuration', () => {
 					expect(() => expect(control).toStrictEqual(expectedTypes)).toThrow('expected')
 				}
 			}
-			for (const tests of journeys) {
+			for (const { application, tests } of journeys) {
 				const names = tests.map((test) => {
 					expect(Object.getOwnPropertyDescriptor(test, 'include')?.value).toStrictEqual([
-						'tests/app/browser/integration.test.ts',
+						`tests/app/${application}/integration.test.ts`,
 					])
 					expect(Object.getOwnPropertyDescriptor(test, 'exclude')?.value).toStrictEqual([])
 					expect(Object.getOwnPropertyDescriptor(test, 'setupFiles')?.value).toStrictEqual([
@@ -1399,6 +1509,225 @@ describe('root configuration', () => {
 			scratch.destroy()
 		}
 	})
+
+	// A workspace with studies and an `app/server` also builds the server's barrel to the
+	// single ES file `index.js` beside `main.cjs`, which a study loads as ESM. The real
+	// wrapper's configuration builds a scratch entry into a scratch output directory that
+	// already holds a `main.cjs`, four times: as declared twice, with an `external` that
+	// inlines bare packages, and with `emptyOutDir` on. The first build keeps `main.cjs` and
+	// leaves the bare import in place, the second repeats its digest, and the two controls
+	// show the declared options carry the result: the inlined build drops the bare import
+	// and the emptying build deletes `main.cjs`. A workspace without the conditions has no
+	// wrapper, and the assertion classifies the absence.
+	it('builds the application server barrel to bare externals beside main.cjs', async () => {
+		const wrapper = resolve(POLICY_ROOT, 'configs/app/vite.barrel.config.ts')
+		const planned =
+			collectStudies(POLICY_ROOT).length > 0 && existsSync(resolve(POLICY_ROOT, 'app/server'))
+		expect(existsSync(wrapper)).toBe(planned)
+		if (!planned) return
+		const scratch = createPolicyScratch({
+			parent: resolve(POLICY_ROOT, 'app/server'),
+			prefix: 'config-barrel-entry-',
+		})
+		const out = createPolicyScratch({ prefix: 'config-barrel-out-' })
+		try {
+			scratch.write(
+				'index.ts',
+				"import { join } from 'node:path'\nimport { peer } from 'barrel-peer'\nexport const served: string = join(peer, 'x')\n",
+			)
+			scratch.write(
+				'node_modules/barrel-peer/package.json',
+				'{ "name": "barrel-peer", "version": "1.0.0", "type": "module", "main": "index.js" }\n',
+			)
+			scratch.write('node_modules/barrel-peer/index.js', "export const peer = 'peer'\n")
+			const readings: Array<{
+				readonly variant: string
+				readonly kept: boolean
+				readonly bare: boolean
+				readonly digest: string
+			}> = []
+			for (const variant of ['declared', 'repeated', 'inlined', 'emptying']) {
+				out.write('main.cjs', 'main\n')
+				const loaded = await loadConfigFromFile(
+					{ command: 'build', mode: 'production', isSsrBuild: false, isPreview: false },
+					wrapper,
+					POLICY_ROOT,
+					'silent',
+				)
+				if (loaded === null) throw new Error('The barrel wrapper did not load')
+				const rolldown = loaded.config.build?.rolldownOptions
+				expect(loaded.config.build?.emptyOutDir).toBe(false)
+				await build({
+					...loaded.config,
+					root: POLICY_ROOT,
+					configFile: false,
+					logLevel: 'silent',
+					// The output boundary pins the real output directory, which the scratch directory replaces.
+					plugins: (loaded.config.plugins ?? []).filter(
+						(plugin) =>
+							typeof plugin !== 'object' ||
+							plugin === null ||
+							Object.getOwnPropertyDescriptor(plugin, 'name')?.value !==
+								'orkestrel-output-boundary',
+					),
+					build: {
+						...loaded.config.build,
+						outDir: out.path,
+						...(variant === 'emptying' ? { emptyOutDir: true } : {}),
+						lib: {
+							entry: resolve(scratch.path, 'index.ts'),
+							formats: ['es'],
+							fileName: () => 'index.js',
+						},
+						rolldownOptions: {
+							...rolldown,
+							...(variant === 'inlined' ? { external: /^node:/u } : {}),
+						},
+					},
+				})
+				const text = readFileSync(resolve(out.path, 'index.js'), 'utf8')
+				readings.push({
+					variant,
+					kept: existsSync(resolve(out.path, 'main.cjs')),
+					bare: /from ["']barrel-peer["']/u.test(text),
+					digest: createHash('sha256').update(text).digest('hex'),
+				})
+			}
+			const [declared, repeated, inlined, emptying] = readings
+			expect(declared).toMatchObject({ kept: true, bare: true })
+			expect(repeated?.digest).toBe(declared?.digest)
+			expect(inlined).toMatchObject({ kept: true, bare: false })
+			expect(inlined?.digest).not.toBe(declared?.digest)
+			expect(emptying).toMatchObject({ kept: false, bare: true })
+		} finally {
+			out.destroy()
+			scratch.destroy()
+		}
+	})
+
+	// A workspace publishes each `src/bin` module other than `main`: a direct lowercase `.ts` child
+	// that no centralized file names. The case copies the workspace's build inputs into a scratch
+	// directory under `tmp/`, so the real `dist/` stays as the last build left it, builds the
+	// library environments and the bin there through the workspace's own wrappers, and reads what
+	// each module ships. A child Node process loads each built module, as a host tool does, and
+	// its default must be a value an environment it imports exports. A workspace with no such
+	// module builds nothing here.
+	it('builds each src/bin module to one ES module whose default an environment exports', async () => {
+		const wrapper = 'configs/src/vite.bin.config.ts'
+		const directory = resolve(POLICY_ROOT, 'src/bin')
+		const modules = existsSync(directory)
+			? readdirSync(directory)
+					.filter(
+						(file) => /^[a-z][a-z0-9]*\.ts$/u.test(file) && !CENTRAL_SOURCE_FILES.includes(file),
+					)
+					.map((file) => file.slice(0, -'.ts'.length))
+			: []
+		expect(existsSync(resolve(POLICY_ROOT, wrapper))).toBe(modules.length > 0)
+		const published = modules.filter((name) => name !== 'main')
+		if (published.length === 0) return
+		mkdirSync(resolve(POLICY_ROOT, 'tmp'), { recursive: true })
+		const scratch = createPolicyScratch({
+			parent: resolve(POLICY_ROOT, 'tmp'),
+			prefix: 'config-bin-',
+		})
+		try {
+			for (const path of ['package.json', 'tsconfig.json', 'vite.config.ts', 'configs', 'src']) {
+				cpSync(resolve(POLICY_ROOT, path), join(scratch.path, path), { recursive: true })
+			}
+			const environments = ['core', 'server'].filter((environment) =>
+				existsSync(resolve(POLICY_ROOT, 'src', environment)),
+			)
+			for (const config of [
+				...environments.map((environment) => `configs/src/vite.${environment}.config.ts`),
+				wrapper,
+			]) {
+				await build({
+					configFile: join(scratch.path, config),
+					root: scratch.path,
+					mode: 'production',
+					logLevel: 'silent',
+				})
+			}
+			const output = join(scratch.path, 'dist/bin')
+			// Rolldown strips a source shebang, so the executable carries the banner and no module does.
+			const executable = join(output, 'main.js')
+			expect({
+				file: 'main.js',
+				shebang: existsSync(executable)
+					? readFileSync(executable, 'utf8').startsWith('#!/usr/bin/env node\n')
+					: undefined,
+			}).toStrictEqual({ file: 'main.js', shebang: modules.includes('main') ? true : undefined })
+			for (const name of published) {
+				const source = readFileSync(join(directory, `${name}.ts`), 'utf8')
+				const imported = [...source.matchAll(/from ["']@src\/([a-z][a-z0-9-]*)["']/gu)].flatMap(
+					(match) => (match[1] === undefined ? [] : [match[1]]),
+				)
+				const code = readFileSync(join(output, `${name}.js`), 'utf8')
+				// Each reading names its file, so a failure's diff states which output kept the alias. The
+				// bundler and the extractor each choose their own quote, so a specifier is read without one.
+				expect({
+					file: `${name}.js`,
+					alias: code.includes('@src/'),
+					built: imported.every((environment) => code.includes(`../src/${environment}/index.js`)),
+					shebang: code.startsWith('#!'),
+				}).toStrictEqual({ file: `${name}.js`, alias: false, built: true, shebang: false })
+				const typed = join(output, `${name}.d.ts`)
+				const declaration = existsSync(typed) ? readFileSync(typed, 'utf8') : ''
+				expect({
+					file: `${name}.d.ts`,
+					present: existsSync(typed),
+					alias: declaration.includes('@src/'),
+					built: imported.every((environment) =>
+						declaration.includes(`../src/${environment}/index.js`),
+					),
+					exported: declaration.includes('export default'),
+				}).toStrictEqual({
+					file: `${name}.d.ts`,
+					present: true,
+					alias: false,
+					built: true,
+					exported: true,
+				})
+				// The distribution scan refuses a module map that names no `src/bin/` source.
+				const map = join(output, `${name}.js.map`)
+				const parsed: unknown = existsSync(map) ? JSON.parse(readFileSync(map, 'utf8')) : undefined
+				const sources: unknown =
+					typeof parsed === 'object' && parsed !== null
+						? Object.getOwnPropertyDescriptor(parsed, 'sources')?.value
+						: undefined
+				const listed = Array.isArray(sources)
+					? sources.flatMap((entry: unknown) =>
+							typeof entry === 'string'
+								? [relative(scratch.path, resolve(output, entry)).replaceAll('\\', '/')]
+								: [],
+						)
+					: []
+				expect({
+					file: `${name}.js.map`,
+					entry: listed.includes(`src/bin/${name}.ts`),
+				}).toStrictEqual({ file: `${name}.js.map`, entry: true })
+				const loaded = spawnSync(
+					process.execPath,
+					[
+						'--input-type=module',
+						'--eval',
+						`const module = await import(${JSON.stringify(pathToFileURL(join(output, `${name}.js`)).href)})\nconst values = []\nfor (const href of ${JSON.stringify(imported.map((environment) => pathToFileURL(join(scratch.path, `dist/src/${environment}/index.js`)).href))}) values.push(...Object.values(await import(href)))\nprocess.stdout.write(JSON.stringify({ defined: module.default !== undefined, owned: values.includes(module.default) }))`,
+					],
+					{ encoding: 'utf8' },
+				)
+				expect({ file: `${name}.js`, status: loaded.status, stderr: loaded.stderr }).toStrictEqual({
+					file: `${name}.js`,
+					status: 0,
+					stderr: '',
+				})
+				expect(JSON.parse(loaded.stdout)).toStrictEqual({ defined: true, owned: true })
+			}
+		} finally {
+			scratch.destroy()
+		}
+		// Three real builds, two of them with a declaration roll-up that runs the compiler and the
+		// extractor. The budget carries slack over that because the cost is contention, not work.
+	}, 120_000)
 
 	it('registers proof scripts in the correct gate', () => {
 		const manifest: unknown = JSON.parse(readFileSync(resolve(POLICY_ROOT, 'package.json'), 'utf8'))
@@ -1848,6 +2177,68 @@ describe('policy plugin', () => {
 				name: 'accepts a let in a namespace nested in a declared module',
 				code: "declare module 'm' { namespace Inner { let value: number } }",
 			},
+			...[
+				{
+					form: 'a counter loop',
+					code: 'for (let index = 0; index < 3; index++) read(index)',
+				},
+				{
+					form: 'two indices written in one update',
+					code: 'for (let low = 0, high = 9; low < high; low++, high--) read(low, high)',
+				},
+				{
+					form: 'an index that a closure in the body reads',
+					code: 'for (let index = 0; index < 3; index++) { listen(() => read(index)) }',
+				},
+				{
+					form: 'an index loop at the top level',
+					code: 'for (let row = 0; row < 3; row += 2) read(row)',
+				},
+				{
+					form: 'a bound beside the index that nothing writes',
+					code: 'for (let index = 0, size = values.length; index < size; index++) read(values[index])',
+				},
+			].map(({ form, code }) => ({
+				name: `accepts ${form} [membership: counted index written only in its update]`,
+				code,
+			})),
+			...[
+				{
+					form: 'an accumulator summed in a function',
+					code: 'function total(values) {\n let sum = 0\n for (let index = 0; index < values.length; index++) { sum += values[index] }\n return sum\n}',
+				},
+				{
+					form: 'an accumulator with a const between it and the loop',
+					code: 'function total(values) {\n let sum = 0\n const size = values.length\n for (let index = 0; index < size; index++) { sum += values[index] }\n return sum\n}',
+				},
+				{
+					form: 'two accumulators written under an if',
+					code: 'function bounds(values) {\n let min = Infinity, max = -Infinity\n for (let index = 0; index < values.length; index++) {\n if (values[index] < min) { min = values[index] }\n if (values[index] > max) { max = values[index] }\n }\n return [min, max]\n}',
+				},
+				{
+					form: 'an accumulator read in the loop test for an early exit',
+					code: 'function find(values) {\n let found = false\n for (let index = 0; index < values.length && !found; index++) { found = values[index] === 0 }\n return found\n}',
+				},
+				{
+					form: 'a nested kernel that writes its own output after the inner loop',
+					code: 'function rows(grid) {\n const out = new Float64Array(grid.length)\n for (let row = 0; row < grid.length; row++) {\n let sum = 0\n for (let column = 0; column < grid[row].length; column++) { sum += grid[row][column] }\n out[row] = sum\n }\n return out\n}',
+				},
+				{
+					form: 'an accumulator written inside a nested counted loop',
+					code: 'function total(grid) {\n let sum = 0\n for (let row = 0; row < grid.length; row++) {\n for (let column = 0; column < grid[row].length; column++) { sum += grid[row][column] }\n }\n return sum\n}',
+				},
+				{
+					form: 'an accumulator in a try block that also holds the loop',
+					code: 'function total(values) {\n try {\n let sum = 0\n for (let index = 0; index < values.length; index++) { sum += values[index] }\n return sum\n } catch {\n return 0\n }\n}',
+				},
+				{
+					form: 'an accumulator in a while body before a counted loop',
+					code: 'function drain(queues) {\n while (queues.length > 0) {\n let sum = 0\n for (let index = 0; index < 3; index++) { sum += index }\n read(sum)\n }\n}',
+				},
+			].map(({ form, code }) => ({
+				name: `accepts ${form} [membership: block-local accumulator written only in the counted loop body]`,
+				code,
+			})),
 		],
 		invalid: [
 			...[
@@ -1855,7 +2246,6 @@ describe('policy plugin', () => {
 				{ form: 'compound assignment', code: 'let count = 0\ncount += 1' },
 				{ form: 'logical assignment', code: 'let count: number | undefined = 0\ncount ??= 1' },
 				{ form: 'update', code: 'let count = 0\ncount++' },
-				{ form: 'counter loop', code: 'for (let index = 0; index < 3; index++) read(index)' },
 				{ form: 'array destructuring target', code: 'let [first] = [1]\n;[first] = [2]' },
 				{ form: 'object destructuring target', code: 'let { a } = record\n;({ a } = other)' },
 				{
@@ -1868,6 +2258,116 @@ describe('policy plugin', () => {
 				{ form: 'value assigned later', code: 'let value: number\nvalue = 1\nread(value)' },
 			].map(({ form, code }) => ({
 				name: `rejects a let by ${form} [membership: let that prefer-const leaves]`,
+				code,
+				errors: [{ messageId: 'let' }],
+			})),
+			...[
+				{
+					form: 'an index written in the body',
+					code: 'for (let index = 0; index < 3; index++) { index += 1 }',
+				},
+				{
+					form: 'an index written in the test',
+					code: 'for (let index = 0; index++ < 3;) read(index)',
+				},
+				{
+					form: 'an index written in the test beside an update',
+					code: 'for (let index = 0; index++ < 3; index++) read(index)',
+				},
+				{
+					form: 'an index written by a closure in the update clause',
+					code: 'for (let index = 0; index < 3; defer(() => index++)) read(index)',
+				},
+				{
+					form: 'an accumulator at module scope before a counted loop',
+					code: 'let sum = 0\nfor (let index = 0; index < 3; index++) { sum += index }',
+				},
+				{
+					form: 'an accumulator in a class static block',
+					code: 'class Holder { static { let sum = 0\n for (let index = 0; index < 3; index++) { sum += index } } }',
+				},
+				{
+					form: 'an accumulator in a top-level block before a counted loop',
+					code: '{\n let sum = 0\n for (let index = 0; index < 3; index++) { sum += index }\n}',
+				},
+				{
+					form: 'an accumulator in a block inside a class static block',
+					code: 'class Holder { static { {\n let sum = 0\n for (let index = 0; index < 3; index++) { sum += index }\n } } }',
+				},
+				{
+					form: 'an accumulator before a while loop',
+					code: 'function drain() {\n let sum = 0\n while (more()) { sum += 1 }\n return sum\n}',
+				},
+				{
+					form: 'a let written in a try and its catch',
+					code: 'function load() {\n let result = 0\n try { result = fetch() } catch { result = 1 }\n return result\n}',
+				},
+				{
+					form: 'an accumulator written inside a try in the loop body',
+					code: 'function total() {\n let sum = 0\n for (let index = 0; index < 3; index++) { try { sum += index } catch { read(index) } }\n return sum\n}',
+				},
+				{
+					form: 'an accumulator written inside a while in the loop body',
+					code: 'function total() {\n let sum = 0\n for (let index = 0; index < 3; index++) { while (more()) { sum += index } }\n return sum\n}',
+				},
+				{
+					form: 'an accumulator written inside a do-while in the loop body',
+					code: 'function total() {\n let sum = 0\n for (let index = 0; index < 3; index++) { do { sum += index } while (more()) }\n return sum\n}',
+				},
+				{
+					form: 'an accumulator read before the loop in a sibling declaration',
+					code: 'function total() {\n let sum = 0\n const start = sum\n for (let index = 0; index < 3; index++) { sum += index }\n return start\n}',
+				},
+				{
+					form: 'an accumulator written after the loop',
+					code: 'function total() {\n let sum = 0\n for (let index = 0; index < 3; index++) { sum += index }\n sum = 0\n return sum\n}',
+				},
+				{
+					form: 'an accumulator written by a closure in the loop body',
+					code: 'function total() {\n let sum = 0\n for (let index = 0; index < 3; index++) { listen(() => { sum += index }) }\n return sum\n}',
+				},
+				{
+					form: 'an accumulator read by a closure after the loop',
+					code: 'function total() {\n let sum = 0\n for (let index = 0; index < 3; index++) { sum += index }\n return () => sum\n}',
+				},
+				{
+					form: 'an accumulator written by a class field in the loop body',
+					code: 'function total(list) {\n let sum = 0\n for (let index = 0; index < 3; index++) { list.push(class { value = sum++ }) }\n return sum\n}',
+				},
+				{
+					form: 'an accumulator read by a class field after the loop',
+					code: 'function total() {\n let sum = 0\n for (let index = 0; index < 3; index++) { sum += index }\n return class { value = sum }\n}',
+				},
+				{
+					form: 'a statement other than a declaration between the accumulator and the loop',
+					code: 'function total() {\n let sum = 0\n log()\n for (let index = 0; index < 3; index++) { sum += index }\n return sum\n}',
+				},
+				{
+					form: 'a function declaration between the accumulator and the loop',
+					code: 'function total() {\n let sum = 0\n function step() { return 1 }\n for (let index = 0; index < 3; index++) { sum += step() }\n return sum\n}',
+				},
+				{
+					form: 'an accumulator before a labeled counted loop',
+					code: 'function total() {\n let sum = 0\n outer: for (let index = 0; index < 3; index++) { sum += index\n if (sum > 2) break outer }\n return sum\n}',
+				},
+				{
+					form: 'an accumulator before a for-of loop',
+					code: 'function total(values) {\n let sum = 0\n for (const value of values) { sum += value }\n return sum\n}',
+				},
+				{
+					form: 'an accumulator before a for loop with no let index',
+					code: 'function total() {\n let sum = 0\n for (const bound = 3; sum < bound;) { sum += 1 }\n return sum\n}',
+				},
+				{
+					form: 'an accumulator written in the loop update clause',
+					code: 'function total() {\n let sum = 0\n for (let index = 0; index < 3; index++, sum++) { read(index) }\n return sum\n}',
+				},
+				{
+					form: 'a bare accumulator',
+					code: 'function total() {\n let sum\n for (let index = 0; index < 3; index++) { sum = index }\n return sum\n}',
+				},
+			].map(({ form, code }) => ({
+				name: `rejects ${form} [membership: let that no contained shape admits]`,
 				code,
 				errors: [{ messageId: 'let' }],
 			})),
@@ -4296,6 +4796,21 @@ createSomething({
 						}),
 					)
 				}),
+				// A bin module in the form a relative server import would take: only the
+				// `@src/server` alias reaches `output.paths`, so this import would bundle a server copy.
+				...(
+					[
+						[
+							'src/bin/reporter.ts',
+							"import { ProgressReporter } from '../server/index.js'\n\nexport default ProgressReporter\ndebugger\n",
+							true,
+						],
+					] as const
+				).map(([file, content, refusal]): [string, boolean] => {
+					mkdirSync(dirname(resolve(scratch, file)), { recursive: true })
+					writeFileSync(resolve(scratch, file), content)
+					return [file, refusal]
+				}),
 				...(
 					[
 						['probe.config.ts', 'typescript', true],
@@ -4327,12 +4842,15 @@ createSomething({
 						if (
 							!Array.isArray(files) ||
 							!files.some(
-								(file: unknown) => typeof file === 'string' && file.startsWith('src/vue/'),
+								(file: unknown) =>
+									typeof file === 'string' &&
+									(file.startsWith('src/vue/') || file.startsWith('src/bin/')),
 							)
 						)
 							continue
 						const rules: unknown = Object.getOwnPropertyDescriptor(block, 'rules')?.value
-						if (typeof rules !== 'object' || rules === null) throw new Error('Missing Vue rules')
+						if (typeof rules !== 'object' || rules === null)
+							throw new Error('Missing boundary rules')
 						Reflect.set(rules, 'no-restricted-imports', 'off')
 					}
 					writeFileSync(resolve(scratch, '.oxlintrc.json'), JSON.stringify(parsed))
@@ -4362,6 +4880,11 @@ createSomething({
 			).toThrow('deeply equal')
 			expect(control).toContainEqual({ path: 'src/vue/refused3.ts', expected: true, actual: false })
 			expect(control).toContainEqual({ path: 'src/vue/refused8.ts', expected: true, actual: false })
+			expect(control).toContainEqual({
+				path: 'src/bin/reporter.ts',
+				expected: true,
+				actual: false,
+			})
 		} finally {
 			fixture.destroy()
 		}
@@ -4681,6 +5204,36 @@ createSomething({
 					'}',
 				].join('\n'),
 			)
+			// The default-export exemption names the direct `src/bin` modules alone. The module's `debugger`
+			// statement is its arrival control, and a server module and a `main.ts` in another
+			// folder carry the same default export and must each still draw the rule.
+			for (const path of [
+				'src/bin/reporter.ts',
+				'src/server/reporter.ts',
+				'src/violations/main.ts',
+			]) {
+				scratch.write(
+					path,
+					[
+						"import { SampleReporter } from '@src/server'",
+						'debugger',
+						'export default SampleReporter',
+					].join('\n'),
+				)
+			}
+			scratch.write(
+				'src/clean/helpers.ts',
+				[
+					'/** Sums the numbers of a list. */',
+					'export function sumNumbers(values: readonly number[]): number {',
+					'\tlet total = 0',
+					'\tfor (let index = 0; index < values.length; index++) {',
+					'\t\ttotal += values[index] ?? 0',
+					'\t}',
+					'\treturn total',
+					'}',
+				].join('\n'),
+			)
 			scratch.write(
 				'src/clean/CleanMember.ts',
 				[
@@ -4727,6 +5280,8 @@ createSomething({
 					'--format',
 					'json',
 					'src/violations',
+					'src/bin',
+					'src/server',
 					'app',
 					'scripts',
 					'tests',
@@ -4839,6 +5394,29 @@ createSomething({
 			expect(violationCodes).toContain(
 				`eslint(no-debugger) ${normalizePolicyFilename(comparisonRoot, 'scripts/read.ts')}`,
 			)
+			expect(violationCodes).toContain(
+				`eslint(no-debugger) ${normalizePolicyFilename(comparisonRoot, 'src/bin/reporter.ts')}`,
+			)
+			expect(violationCodes).not.toContain(
+				`import(no-default-export) ${normalizePolicyFilename(comparisonRoot, 'src/bin/reporter.ts')}`,
+			)
+			// The module's `@src/server` import is the form the `src/bin` boundary admits, and the
+			// placement rules read a lowercase module beside `main.ts` as no misplaced file.
+			expect(violationCodes).not.toContain(
+				`eslint(no-restricted-imports) ${normalizePolicyFilename(comparisonRoot, 'src/bin/reporter.ts')}`,
+			)
+			expect(
+				violationCodes.filter(
+					(code) =>
+						code.startsWith('policy(') &&
+						code.endsWith(` ${normalizePolicyFilename(comparisonRoot, 'src/bin/reporter.ts')}`),
+				),
+			).toStrictEqual([])
+			for (const path of ['src/server/reporter.ts', 'src/violations/main.ts']) {
+				expect(violationCodes).toContain(
+					`import(no-default-export) ${normalizePolicyFilename(comparisonRoot, path)}`,
+				)
+			}
 			expect(violationCodes).not.toContain(
 				`policy(no-host-line-endings) ${normalizePolicyFilename(comparisonRoot, 'scripts/read.ts')}`,
 			)
@@ -5027,7 +5605,7 @@ describe('configuration helpers', () => {
 			'environmentSourceError',
 			'fileSystemPath',
 			'findPackageDirectory',
-			'hasAsciiUrlControl',
+			'hasASCIIURLControl',
 			'isBoundaryExemptModule',
 			'isExtractorModule',
 			'isOutsideWorkspacePath',
@@ -5047,6 +5625,7 @@ describe('configuration helpers', () => {
 			'readCompilerOutput',
 			'resolveCompiler',
 			'rewriteCoreSpecifier',
+			'rewriteSourceSpecifier',
 			'sourceFallback',
 			'workspacePath',
 		]
@@ -5142,6 +5721,30 @@ describe('configuration helpers', () => {
 		}
 	})
 
+	it('resolves a package root from a path the host reports as absent or beneath a file', () => {
+		const scratch = createPolicyScratch({ prefix: 'orkestrel-config-lstat-' })
+		try {
+			const packageRoot = resolve(scratch.path, 'node_modules/@sample/package')
+			const source = resolve(packageRoot, 'src/index.ts')
+			mkdirSync(dirname(source), { recursive: true })
+			writeFileSync(resolve(packageRoot, 'package.json'), '{"name":"@sample/package"}', 'utf8')
+			writeFileSync(source, 'export {}\n', 'utf8')
+			const expected = realpathSync.native(packageRoot)
+			const absent = resolve(packageRoot, 'src/absent.ts')
+			const beneathFile = resolve(source, 'child')
+			expect(existsSync(absent)).toBe(false)
+			expect(existsSync(beneathFile)).toBe(false)
+			expect(configHelpers.isDirectoryPath(packageRoot)).toBe(true)
+			expect(configHelpers.isDirectoryPath(source)).toBe(false)
+			expect(configHelpers.isDirectoryPath(absent)).toBe(false)
+			expect(configHelpers.isDirectoryPath(beneathFile)).toBe(false)
+			expect(configHelpers.packageRootOf('@sample/package', absent)).toBe(expected)
+			expect(configHelpers.packageRootForResolved(beneathFile)).toBe(expected)
+		} finally {
+			scratch.destroy()
+		}
+	})
+
 	it('returns a producer value, or undefined when the producer throws', () => {
 		expect(configHelpers.attemptValue(() => decodeURI('%20'))).toBe(' ')
 		expect(configHelpers.attemptValue(() => decodeURI('%E0%A4%A'))).toBeUndefined()
@@ -5217,7 +5820,7 @@ describe('configuration helpers', () => {
 			expect(fresh.building).toBe(false)
 			expect(fresh.output).toBe(configHelpers.WORKSPACE_ROOT)
 			expect(fresh.root).toBe(configHelpers.WORKSPACE_ROOT)
-			expect(fresh.source).toBe('')
+			expect(fresh.entries).toStrictEqual({})
 			expect(new configHelpers.BuildState('C:/output').output).toBe('C:/output')
 
 			const entry = resolve(scratch.path, 'index.ts')
@@ -5232,13 +5835,34 @@ describe('configuration helpers', () => {
 			expect(buildState.building).toBe(true)
 			expect(buildState.output).toBe(resolve(scratch.path, 'out'))
 			expect(buildState.root).toBe(realpathSync.native(scratch.path))
-			expect(buildState.source).toBe(entry)
+			expect(buildState.entries).toStrictEqual({ index: entry })
+			// A named entry map keeps its names; a list names each member by its file's stem.
+			const tool = resolve(scratch.path, 'reporter.ts')
+			const named = new configHelpers.BuildState()
+			named.resolve(
+				await resolveConfig(
+					{
+						...inline,
+						build: { outDir: 'out', lib: { entry: { main: entry, tool }, formats: ['es'] } },
+					},
+					'build',
+				),
+			)
+			expect(named.entries).toStrictEqual({ main: entry, tool })
+			const listed = new configHelpers.BuildState()
+			listed.resolve(
+				await resolveConfig(
+					{ ...inline, build: { outDir: 'out', lib: { entry: [entry, tool], formats: ['es'] } } },
+					'build',
+				),
+			)
+			expect(listed.entries).toStrictEqual({ index: entry, reporter: tool })
 
 			// The control: a serve command is not a build, and a config with no library entry has no source.
 			const serveState = new configHelpers.BuildState()
 			serveState.resolve(await resolveConfig({ ...inline, build: { outDir: 'out' } }, 'serve'))
 			expect(serveState.building).toBe(false)
-			expect(serveState.source).toBe('')
+			expect(serveState.entries).toStrictEqual({})
 		} finally {
 			scratch.destroy()
 		}
@@ -5272,11 +5896,11 @@ describe('configuration helpers', () => {
 			expect(Object.getOwnPropertyNames(configHelpers.BuildState.prototype).sort()).toEqual([
 				'building',
 				'constructor',
+				'entries',
 				'locate',
 				'output',
 				'resolve',
 				'root',
-				'source',
 				'trust',
 			])
 		} finally {
@@ -5315,8 +5939,8 @@ describe('configuration helpers', () => {
 				"const module = import('./module.js')\nconst asset = new URL('./asset%20name.png', import.meta.url)\nvoid module\nvoid asset\n"
 			writeFileSync(source, code, 'utf8')
 
-			expect(configHelpers.hasAsciiUrlControl('clean')).toBe(false)
-			expect(configHelpers.hasAsciiUrlControl('line\u0000break')).toBe(true)
+			expect(configHelpers.hasASCIIURLControl('clean')).toBe(false)
+			expect(configHelpers.hasASCIIURLControl('line\u0000break')).toBe(true)
 			expect(configHelpers.isBoundaryExemptModule('virtual:control')).toBe(true)
 			expect(configHelpers.isBoundaryExemptModule(resolve(POLICY_ROOT, 'src/core/index.ts'))).toBe(
 				false,
@@ -5620,6 +6244,17 @@ describe('configuration helpers', () => {
 			`from '${name}/browser'`,
 		)
 		expect(configHelpers.rewriteBrowserSpecifier("from './sibling.js'")).toBe("from './sibling.js'")
+		expect(
+			configHelpers.rewriteSourceSpecifier(
+				'import { Reporter } from \'@src/server\'\nimport type { Shape } from "@src/core"',
+			),
+		).toBe(
+			'import { Reporter } from \'../src/server/index.js\'\nimport type { Shape } from "../src/core/index.js"',
+		)
+		// A specifier past the environment, and a mention outside quotes, are no environment alias.
+		expect(configHelpers.rewriteSourceSpecifier("from '@src/core/types.js' // @src/server")).toBe(
+			"from '@src/core/types.js' // @src/server",
+		)
 
 		// The mechanism the roll-up proof's skip reads: an absent package rejects resolution.
 		expect(() => createRequire(import.meta.url).resolve('@absent/declaration-extractor')).toThrow(

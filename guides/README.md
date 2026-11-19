@@ -1,36 +1,30 @@
 # Guides
 
-The learner guide documents the package's public TypeScript surface.
-
 ## By concept
 
-The public surface has one owner:
-
-| Concept   | Spec                  | Source                  | Tests                           |
-| --------- | --------------------- | ----------------------- | ------------------------------- |
-| Decisions | [Decisions](learn.md) | [src/core](../src/core) | [Core tests](../tests/src/core) |
+- Package
+  - Spec: Not created. Create this file when the workspace has a public surface:
+    `guides/learn.md`
+  - Source:
+    - [`src/core`](../src/core)
+    - [`src/browser`](../src/browser)
+    - [`src/server`](../src/server)
+  - Tests:
+    - [`tests/src/core`](../tests/src/core)
+    - [`tests/src/browser`](../tests/src/browser)
+    - [`tests/src/server`](../tests/src/server)
 
 ## By directory
 
-Each directory has a distinct responsibility:
-
-| Directory               | Responsibility                                | Guide                   | Tests                                          |
-| ----------------------- | --------------------------------------------- | ----------------------- | ---------------------------------------------- |
-| [src/core](../src/core) | Decisions, questions, and result contracts    | [Decisions](learn.md)   | [Core tests](../tests/src/core)                |
-| [configs](../configs)   | Scaffold build and verification configuration | [Scaffold](scaffold.md) | [Configuration tests](../tests/config.test.ts) |
-
-## Convention authority
-
-See [AGENTS.md](../AGENTS.md) for the Scaffold authority pointer. The installed `@orkestrel/scaffold` package also carries the ecosystem guides under its `dist/host/guides` directory. Dependency guides describe the owning package; this project does not redefine their APIs.
-
-## Dependency reference
-
-The family guides are byte-identical mirrors of their owning packages:
-
-- [Interpretation](interpret.md): message reading, entities, provenance, and questions.
-- [Programs](program.md): qualification, rating, and authority execution.
-- [Qualification](qualifier.md): eligibility rules and rulings.
-- [Rating](rater.md): quantitative lines and amounts.
-- [Reasoning](reason.md): logical and quantitative definitions.
-- [Contracts](contract.md): shapes, guards, faults, and JSON boundaries.
-- [Emitters](emitter.md): operation observers and lifecycle.
+- [`src/core`](../src/core)
+  - Guide: Not created. Create this file when the workspace has a public surface:
+    `guides/learn.md`
+  - Tests: [`tests/src/core`](../tests/src/core)
+- [`src/browser`](../src/browser)
+  - Guide: Not created. Create this file when the workspace has a public surface:
+    `guides/learn.md`
+  - Tests: [`tests/src/browser`](../tests/src/browser)
+- [`src/server`](../src/server)
+  - Guide: Not created. Create this file when the workspace has a public surface:
+    `guides/learn.md`
+  - Tests: [`tests/src/server`](../tests/src/server)

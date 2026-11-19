@@ -1,6 +1,10 @@
+import type { PlaywrightProviderOptions } from '@vitest/browser-playwright'
+import type { Browser } from 'playwright'
 import type { SpawnSyncReturns } from 'node:child_process'
 import type { TestContext } from 'vitest'
+import { arrayOf, isArray, isRecord, isString } from '@orkestrel/contract'
 import { spawnSync } from 'node:child_process'
+import { once } from 'node:events'
 import {
 	existsSync,
 	mkdirSync,
@@ -11,12 +15,16 @@ import {
 	statSync,
 	writeFileSync,
 } from 'node:fs'
+import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative as relativePath, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { parseSync } from 'vite'
+import { chromium } from 'playwright'
+import { build } from 'vite'
+import { resolveBrowser, resolvePinnedBrowser } from '../configs/browsers.js'
 
 /** Defines the lifecycle and installed consumer read by a distribution proof. */
 export interface DistributionSuiteInterface {
@@ -49,10 +57,15 @@ export interface DistributionClassification {
 	readonly targets: readonly string[]
 }
 
+/** Holds the file, leading arguments, and shell route an npm run spawns with. */
+export interface DistributionNpmCommand {
+	readonly file: string
+	readonly prefix: readonly string[]
+	readonly shell: boolean
+}
+
 /** Names the workspace whose packed artifact the proof consumes. */
 export const DISTRIBUTION_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-/** Names the npm executable on the running host. */
-export const DISTRIBUTION_NPM = process.platform === 'win32' ? 'npm.cmd' : 'npm'
 // The compiler this workspace installs, run as a command rather than called in
 // process: the command and its plain-text diagnostics are the same across the
 // compiler majors this toolchain supports, and its in-process API is not. It is
@@ -65,12 +78,6 @@ export const DISTRIBUTION_TYPESCRIPT = createRequire(
 ).resolve('typescript/package.json')
 /** Names the compiler installed by the workspace under proof. */
 export const DISTRIBUTION_COMPILER = join(dirname(DISTRIBUTION_TYPESCRIPT), 'bin', 'tsc')
-// Windows needs a shell to launch a `.cmd`: Node refuses one directly since the
-// batch-argument hardening, and `spawnSync` returns `EINVAL` with a null status
-// rather than an exit code a caller can read. Every following argument is a literal or
-// a path this file built, so the shell has nothing to escape.
-/** Selects the Windows command-shell route required by the npm shim. */
-export const DISTRIBUTION_SHELL = process.platform === 'win32'
 // `prepublishOnly` runs this proof as `npm run test:distribution -- --mode release`,
 // and the root configuration's project factories carry that mode into this project.
 // Release is the publish gate, so evidence it cannot obtain fails there and skips
@@ -249,39 +256,6 @@ export interface DistributionStage {
 	readonly targets: readonly string[]
 }
 
-/**
- * Checks whether a value is a non-null object other than an array.
- *
- * @param value - The value to inspect.
- * @returns True if the value is a record; false otherwise.
- */
-export function isDistributionRecord(value: unknown): value is Readonly<Record<string, unknown>> {
-	return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-/**
- * Checks whether a value is an array of strings.
- *
- * @param value - The value to inspect.
- * @returns True if every array member is a string; false otherwise.
- */
-export function isDistributionNames(value: unknown): value is readonly string[] {
-	return Array.isArray(value) && value.every((name) => typeof name === 'string')
-}
-
-// A fallback list, which is what Node reads an array in an exports entry as. The
-// narrowing is what the following walkers need: `Array.isArray` widens an `unknown`
-// member to `any`, and an entry read that way is not read at all.
-/**
- * Checks whether a value is a fallback array.
- *
- * @param value - The value to inspect.
- * @returns True if the value is an array; false otherwise.
- */
-export function isDistributionList(value: unknown): value is readonly unknown[] {
-	return Array.isArray(value)
-}
-
 // Whether a string is a valid package target. Node rejects a target outside the
 // package and a target containing a dot, parent, or node_modules segment during
 // package-target resolution. A later module-resolution failure is not the same
@@ -326,7 +300,7 @@ export function readDistributionJSON(path: string): unknown {
  */
 export function readDistributionManifestName(path: string): string {
 	const manifest = readDistributionJSON(path)
-	if (!isDistributionRecord(manifest) || typeof manifest.name !== 'string') {
+	if (!isRecord(manifest) || typeof manifest.name !== 'string') {
 		throw new Error(`The manifest at ${path} declares no package name`)
 	}
 	return manifest.name
@@ -343,19 +317,17 @@ export function readDistributionManifestName(path: string): string {
  */
 export function readDistributionPeers(path: string): Readonly<Record<string, string>> {
 	const manifest = readDistributionJSON(path)
-	if (!isDistributionRecord(manifest) || !isDistributionRecord(manifest.peerDependencies)) {
+	if (!isRecord(manifest) || !isRecord(manifest.peerDependencies)) {
 		return {}
 	}
-	const meta = isDistributionRecord(manifest.peerDependenciesMeta)
-		? manifest.peerDependenciesMeta
-		: undefined
+	const meta = isRecord(manifest.peerDependenciesMeta) ? manifest.peerDependenciesMeta : undefined
 	const peers = Object.entries(manifest.peerDependencies).filter(
 		(entry): entry is [string, string] => typeof entry[1] === 'string',
 	)
 	return Object.fromEntries(
 		peers.filter(([name]) => {
 			const entry = meta?.[name]
-			return !isDistributionRecord(entry) || entry.optional !== true
+			return !isRecord(entry) || entry.optional !== true
 		}),
 	)
 }
@@ -370,7 +342,7 @@ export function createDistributionConsumerManifest(
 	peers: Readonly<Record<string, string>>,
 ): string {
 	const manifest: unknown = JSON.parse(DISTRIBUTION_CONSUMER_MANIFEST)
-	if (Object.keys(peers).length === 0 || !isDistributionRecord(manifest)) {
+	if (Object.keys(peers).length === 0 || !isRecord(manifest)) {
 		return DISTRIBUTION_CONSUMER_MANIFEST
 	}
 	return `${JSON.stringify({ ...manifest, dependencies: peers })}\n`
@@ -398,6 +370,50 @@ export function readDistributionOutput(result: SpawnSyncReturns<string>): string
 }
 
 /**
+ * Resolves the npm command for the running host.
+ *
+ * @remarks
+ * npm's JavaScript entry beside the running Node binary spawns without a shell on every host. The
+ * shim is the fallback where none sits there, and Windows needs a shell to launch its `.cmd`: Node
+ * refuses one directly since the batch-argument hardening, and `spawnSync` returns `EINVAL` with a
+ * null status rather than an exit code a caller can read. Every argument this file passes is a
+ * literal or a path it built, so the shell has nothing to escape.
+ *
+ * @returns The file to spawn, the arguments that precede npm's own, and whether it needs a shell.
+ */
+export function resolveDistributionNpm(): DistributionNpmCommand {
+	const cli = join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js')
+	if (existsSync(cli)) return { file: process.execPath, prefix: [cli], shell: false }
+	const windows = process.platform === 'win32'
+	return { file: windows ? 'npm.cmd' : 'npm', prefix: [], shell: windows }
+}
+
+/**
+ * Merges added variables over an inherited environment by case-folded name.
+ *
+ * @remarks
+ * A Windows environment block folds names by case, and npm reads its `npm_config_` variables
+ * case-insensitively on every host, so every inherited name an added name claims is dropped first:
+ * an inherited `NPM_CONFIG_CACHE` would otherwise outrank an added `npm_config_cache`.
+ *
+ * @param inherited - The environment the child would inherit.
+ * @param added - The variables the call sets.
+ * @returns The merged environment.
+ */
+export function mergeDistributionEnvironment(
+	inherited: Readonly<Record<string, string | undefined>>,
+	added: Readonly<Record<string, string>>,
+): Readonly<Record<string, string | undefined>> {
+	const claimed = new Set(Object.keys(added).map((name) => name.toLowerCase()))
+	return {
+		...Object.fromEntries(
+			Object.entries(inherited).filter(([name]) => !claimed.has(name.toLowerCase())),
+		),
+		...added,
+	}
+}
+
+/**
  * Runs npm with a cache inside the owned scratch directory.
  *
  * @param args - The npm arguments.
@@ -410,11 +426,12 @@ export function runDistributionNpm(
 	cwd: string,
 	scratch: string,
 ): SpawnSyncReturns<string> {
-	return spawnSync(DISTRIBUTION_NPM, [...args], {
+	const npm = resolveDistributionNpm()
+	return spawnSync(npm.file, [...npm.prefix, ...args], {
 		cwd,
 		encoding: 'utf8',
-		env: { ...process.env, npm_config_cache: join(scratch, 'cache') },
-		shell: DISTRIBUTION_SHELL,
+		env: mergeDistributionEnvironment(process.env, { npm_config_cache: join(scratch, 'cache') }),
+		shell: npm.shell,
 		windowsHide: true,
 	})
 }
@@ -446,7 +463,7 @@ export function resolveDistributionPackageTarget(
 	conditions: readonly string[],
 ): DistributionTargetResult | undefined {
 	if (typeof entry === 'string') return { target: entry }
-	if (isDistributionList(entry)) {
+	if (isArray(entry)) {
 		for (const member of entry) {
 			const resolved = resolveDistributionPackageTarget(member, conditions)
 			if (resolved !== undefined && matchesDistributionPackageTarget(resolved.target))
@@ -454,7 +471,7 @@ export function resolveDistributionPackageTarget(
 		}
 		return undefined
 	}
-	if (!isDistributionRecord(entry)) return undefined
+	if (!isRecord(entry)) return undefined
 	for (const [condition, nested] of Object.entries(entry)) {
 		if (condition !== 'default' && !conditions.includes(condition)) continue
 		const resolved = resolveDistributionPackageTarget(nested, conditions)
@@ -539,14 +556,14 @@ export function resolveDistributionDeclaration(
 	installed: string,
 ): string | undefined {
 	if (typeof entry === 'string') return targetToDistributionDeclaration(entry, installed)
-	if (isDistributionList(entry)) {
+	if (isArray(entry)) {
 		for (const member of entry) {
 			const resolved = resolveDistributionDeclaration(member, conditions, installed)
 			if (resolved !== undefined) return resolved
 		}
 		return undefined
 	}
-	if (!isDistributionRecord(entry)) return undefined
+	if (!isRecord(entry)) return undefined
 	for (const [condition, nested] of Object.entries(entry)) {
 		if (condition !== 'default' && !conditions.includes(condition)) continue
 		const resolved = resolveDistributionDeclaration(nested, conditions, installed)
@@ -579,7 +596,7 @@ export function readDistributionPackageType(installed: string, target: string): 
 	if (scope === undefined) return undefined
 	try {
 		const manifest = readDistributionJSON(join(scope, 'package.json'))
-		return isDistributionRecord(manifest) ? manifest.type : undefined
+		return isRecord(manifest) ? manifest.type : undefined
 	} catch {
 		return undefined
 	}
@@ -656,9 +673,9 @@ export function declaresDistributionCommonJS(entry: unknown, installed: string):
  */
 export function collectDistributionTargets(entry: unknown): readonly string[] {
 	if (typeof entry === 'string') return [entry]
-	if (isDistributionList(entry))
+	if (isArray(entry))
 		return entry.flatMap(collectDistributionTargets).filter(matchesDistributionPackageTarget)
-	if (!isDistributionRecord(entry)) return []
+	if (!isRecord(entry)) return []
 	return Object.values(entry).flatMap((nested) => collectDistributionTargets(nested))
 }
 
@@ -789,7 +806,7 @@ export function filterDistributionUntypable(
 	return entries.filter(
 		(entry) =>
 			entry.requirable &&
-			isDistributionRecord(entry.mapping) &&
+			isRecord(entry.mapping) &&
 			Object.hasOwn(entry.mapping, 'require') &&
 			!declaresDistributionCommonJS(entry.mapping, installed),
 	)
@@ -979,9 +996,187 @@ export function driveDistributionRuntime(
 		)
 	}
 	const published: unknown = JSON.parse(result.stdout)
-	if (!isDistributionNames(published))
+	if (!arrayOf(isString)(published))
 		throw new Error(`The driver printed no name list for ${specifier}`)
 	return published
+}
+/** Defines the page that loads a bundled browser consumer. */
+export const DISTRIBUTION_BROWSER_PAGE = `<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="UTF-8" />
+		<title>Distribution</title>
+	</head>
+	<body>
+		<script type="module" src="./main.js"></script>
+	</body>
+</html>
+`
+
+/**
+ * Infers the response media type from a bundle filename.
+ *
+ * @param path - The requested bundle path.
+ * @returns The media type, defaulting to application/octet-stream.
+ */
+export function inferDistributionContentType(path: string): string {
+	if (path.endsWith('.html')) return 'text/html'
+	if (path.endsWith('.js')) return 'text/javascript'
+	if (path.endsWith('.css')) return 'text/css'
+	if (path.endsWith('.json') || path.endsWith('.map')) return 'application/json'
+	return 'application/octet-stream'
+}
+
+// `resolveBrowser` answers with provider options and never reports absence: its
+// last resort is a channel nothing verified. So the launch is attempted and its
+// rejection classified, rather than probed for and ruled on.
+/**
+ * Renders the browser endpoint selected by provider options.
+ *
+ * @param options - The browser provider options.
+ * @returns The endpoint, executable, channel, or bundled-browser description.
+ */
+export function renderDistributionBrowser(options: PlaywrightProviderOptions): string {
+	const endpoint = options.connectOptions?.wsEndpoint
+	if (endpoint !== undefined) return `the browser server at ${endpoint}`
+	const executable = options.launchOptions?.executablePath
+	if (executable !== undefined) return `the executable at ${executable}`
+	const channel = options.launchOptions?.channel
+	if (channel !== undefined) return `the ${channel} channel`
+	return 'the Chromium Playwright installed for itself'
+}
+
+/**
+ * Launches or connects to the selected Chromium browser.
+ *
+ * @param options - The browser provider options.
+ * @returns The real browser. Rejects when the selected browser is unavailable.
+ */
+export async function launchDistributionBrowser(
+	options: PlaywrightProviderOptions,
+): Promise<Browser> {
+	const endpoint = options.connectOptions?.wsEndpoint
+	if (endpoint !== undefined) return chromium.connect(endpoint)
+	return chromium.launch({ ...options.launchOptions, headless: true })
+}
+
+// A consumer of one installed browser entry, bundled by the Vite toolchain this
+// workspace already declares. Nothing is stubbed: the bundle resolves the installed
+// package and its whole transitive graph as an application consuming it would.
+/**
+ * Bundles a browser consumer against an installed public entry.
+ *
+ * @param stage - The installed consumer.
+ * @param entry - The browser publication.
+ * @returns The bundle directory. Rejects when Vite cannot build the consumer.
+ */
+export async function bundleDistributionEntry(
+	stage: DistributionStage,
+	entry: DistributionEntry,
+): Promise<string> {
+	const page = join(stage.consumer, 'pages', entry.subpath.replaceAll(/[^\w]+/gu, '-'))
+	const specifier = JSON.stringify(entry.specifier)
+	writeDistributionFile(join(page, 'index.html'), DISTRIBUTION_BROWSER_PAGE)
+	writeDistributionFile(
+		join(page, 'main.js'),
+		`import * as entry from ${specifier}\nglobalThis.subject = Object.keys(entry).sort()\n`,
+	)
+	await build({
+		base: './',
+		build: { emptyOutDir: true, outDir: 'bundle' },
+		configFile: false,
+		logLevel: 'error',
+		root: page,
+	})
+	return join(page, 'bundle')
+}
+
+// The key set the bundled module publishes in a real browser, read off the page
+// after it has loaded over a loopback server. A module that never evaluated
+// publishes nothing, and a page error is raised rather than compared away.
+/**
+ * Reads the names a real browser publishes from a served bundle.
+ *
+ * @param browser - The browser to drive.
+ * @param bundle - The built consumer directory.
+ * @returns The exported names. Rejects on a page error or an invalid name list.
+ */
+export async function readDistributionBrowserExports(
+	browser: Browser,
+	bundle: string,
+): Promise<readonly string[]> {
+	const server = createServer((request, response) => {
+		const asked = request.url === undefined || request.url === '/' ? '/index.html' : request.url
+		const path = join(bundle, decodeURIComponent(asked))
+		if (!path.startsWith(bundle) || !existsSync(path)) {
+			response.writeHead(404)
+			response.end()
+			return
+		}
+		response.writeHead(200, { 'content-type': inferDistributionContentType(path) })
+		response.end(readFileSync(path))
+	})
+	try {
+		server.listen(0, '127.0.0.1')
+		await once(server, 'listening')
+		const address = server.address()
+		if (address === null || typeof address === 'string') {
+			throw new Error('The bundle server bound no port')
+		}
+		const page = await browser.newPage()
+		const failures: string[] = []
+		page.on('pageerror', (error) => failures.push(String(error)))
+		await page.goto(`http://127.0.0.1:${String(address.port)}/`, { waitUntil: 'load' })
+		const published: unknown = await page.evaluate('globalThis.subject')
+		if (failures.length > 0) throw new Error(`The bundle raised ${failures.join(' | ')}`)
+		if (!arrayOf(isString)(published)) throw new Error('The bundled module published no name list')
+		return published
+	} finally {
+		server.close()
+	}
+}
+/**
+ * Checks each browser publication against its installed declarations in a real browser.
+ * @param stage - The installed consumer to drive.
+ * @param context - The proof context that reports unavailable browser prerequisites.
+ * @returns The compiler diagnostics each browser publication reports.
+ */
+export async function checkDistributionBrowser(
+	stage: DistributionStage,
+	context: TestContext,
+): Promise<readonly string[]> {
+	const driver = DISTRIBUTION_BROWSER_RESOLUTION
+	if (driver === undefined) throw new Error("DISTRIBUTION_RESOLUTIONS carries no 'bundler' row")
+	const entries = stage.entries.filter((entry) => entry.browsable)
+	if (entries.length === 0) return context.skip('No installed entry supports a browser')
+	const readings: Array<readonly string[]> = []
+	for (const entry of entries) {
+		if (!entry.declaration.browsable) {
+			throw new Error(`${entry.subpath} publishes no browser declaration`)
+		}
+		const options = resolveBrowser(resolvePinnedBrowser(), process.platform, process.env)
+		const browser = await launchDistributionBrowser(options).catch((error: unknown) => {
+			const cause = `${renderDistributionBrowser(options)} was rejected: ${String(error)}`
+			if (DISTRIBUTION_RELEASE) throw new Error(`The release gate requires a browser, and ${cause}`)
+			return context.skip(`No browser launched. ${cause}`)
+		})
+		try {
+			const bundle = await bundleDistributionEntry(stage, entry)
+			const published = await readDistributionBrowserExports(browser, bundle)
+			// A browser consumer reads the installed declarations through a bundler, so
+			// that is the one driver this face answers under.
+			const reported = checkDistributionSurface(stage, {
+				entry,
+				extension: 'ts',
+				published,
+				driver,
+			})
+			readings.push(reported)
+		} finally {
+			await browser.close()
+		}
+	}
+	return readings.flat()
 }
 
 // Pack this workspace, install the archive into an isolated consumer, and read the
@@ -1025,7 +1220,7 @@ export function buildDistributionStage(scratch: string): DistributionStage {
 	const name = readDistributionManifestName(join(DISTRIBUTION_ROOT, 'package.json'))
 	const installed = join(consumer, 'node_modules', ...name.split('/'))
 	const manifest = readDistributionJSON(join(installed, 'package.json'))
-	if (!isDistributionRecord(manifest) || !isDistributionRecord(manifest.exports)) {
+	if (!isRecord(manifest) || !isRecord(manifest.exports)) {
 		throw new Error('The installed manifest publishes no exports map')
 	}
 	return { consumer, installed, archives, ...classifyDistributionStage(manifest, installed, name) }
@@ -1120,7 +1315,7 @@ export function classifyDistributionStage(
 	installed: string,
 	name: string,
 ): DistributionClassification {
-	if (!isDistributionRecord(manifest.exports))
+	if (!isRecord(manifest.exports))
 		throw new Error('The installed manifest publishes no exports map')
 	const readings = Object.entries(manifest.exports).map(([subpath, mapping]) => {
 		const files = collectDistributionTargets(mapping)
@@ -1207,13 +1402,7 @@ export function collectDistributionFiles(directory: string): readonly string[] {
  */
 export function readDistributionFace(installed: string, path: string): string | undefined {
 	const [output, axis, face] = relativePath(installed, path).split(sep)
-	return output === 'dist'
-		? axis === 'src'
-			? face
-			: axis === 'bin'
-				? 'bin'
-				: undefined
-		: undefined
+	return output === 'dist' ? (axis === 'src' ? face : axis === 'bin' ? axis : undefined) : undefined
 }
 
 /**
@@ -1299,8 +1488,8 @@ export function scanDistributionSourceMaps(installed: string): readonly string[]
 									: Buffer.from(payload[2], 'base64').toString('utf8'),
 							)
 			if (
-				!isDistributionRecord(map) ||
-				!isDistributionNames(map.sources) ||
+				!isRecord(map) ||
+				!arrayOf(isString)(map.sources) ||
 				(map.sourceRoot !== undefined && typeof map.sourceRoot !== 'string')
 			) {
 				throw new Error('Unreadable source map')
@@ -1466,8 +1655,7 @@ export function checkDistributionManifest(installed: string, scratch: string): r
 		if (result.status !== 0)
 			throw new Error(`npm pkg fix failed: ${readDistributionOutput(result)}`)
 		const after = readDistributionJSON(path)
-		if (!isDistributionRecord(before) || !isDistributionRecord(after))
-			throw new Error('Unreadable manifest')
+		if (!isRecord(before) || !isRecord(after)) throw new Error('Unreadable manifest')
 		return [...new Set([...Object.keys(before), ...Object.keys(after)])]
 			.filter((key) => !isDeepStrictEqual(before[key], after[key]))
 			.sort()
@@ -1519,7 +1707,7 @@ export function buildDistributionCases(
 				writeDistributionFile(join(root, 'module/package.json'), '{ "type": "module" }\n')
 				writeDistributionFile(join(root, 'commonjs/package.json'), '{ "type": "commonjs" }\n')
 				const manifest = readDistributionJSON(join(root, 'package.json'))
-				if (!isDistributionRecord(manifest) || !isDistributionRecord(manifest.exports)) {
+				if (!isRecord(manifest) || !isRecord(manifest.exports)) {
 					throw new Error('The classifier fixture declares no exports map')
 				}
 				const mappings = manifest.exports
@@ -1644,7 +1832,7 @@ export function buildDistributionCases(
 					},
 					expected: {
 						undeclared: [],
-						partitioned: [...stage.subpaths].sort(),
+						partitioned: stage.subpaths.toSorted(),
 						unreachable: [],
 						untypable: [],
 					},
