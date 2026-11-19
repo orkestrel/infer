@@ -79,7 +79,8 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
 
 ## Open decisions
 
-- **D1.** The § Bindings amendment: a contained `let` in a counted `for` head, a block-local accumulator, and a numeric kernel's output parameter. It went to the scaffold session on 2026-11-19. Until a release carries it, units write the forms today's rule admits.
+- **D1.** The § Bindings amendment landed in scaffold `55d6dd069` on 2026-11-19, unreleased. It admits a counted `for` index, block-local accumulators before such a loop, and a counted loop's result written into a typed array its own function creates. Until a scaffold release carries it and this repository adopts that release, units write the forms the installed rule admits. The release is the user's.
+- **D7.** The output-parameter exemption, which lets a kernel write a typed array its caller passes in. The scaffold session held it because it changes § Immutability. P1 measured it as free (0.971 to 0.997). Kernels need it only if an owning entity can't hold its own buffers, so the user rules on it when a unit shows that need.
 - **D2.** The home of `@orkestrel/train`.
 - **D3.** Entity names under `@orkestrel/learn`, settled at U1 with `scaffold surface`. Avoid `Inference*`, `Transformer`, `Model`, `tokenize`, `Decision`, `Artifact`, and `WorkflowCheckpoint`, which other packages own.
 - **D4.** P3 needs the agent session's chat study, and P4 needs its labeler. Coordinate with that session at each step.
@@ -110,6 +111,7 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
   - The user ruled the names, `tenets.md`, and D1's dispatch.
   - P1 closed: the admitted state limit is 128 tokens within 450 ms on workers, and `src/core` alone on one thread answers a 16-token state in 130 ms. Layer 18 carries the correction signal better than layer 30. A kernel writing a caller's output array costs no speed.
   - No package code exists yet.
+- **2026-11-19.** D1 landed in scaffold `55d6dd069`, unreleased.
 - **Next action:** P2, once the user rules D5.
 
 ## Sequence

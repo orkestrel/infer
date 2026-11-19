@@ -21,3 +21,4 @@
 | 2026-11-19 | User: hold both packages host-agnostic up to the seams | `user` | `tenets.md` |
 | 2026-11-19 | User: rewrite this repository freely | `user` | `tenets.md` |
 | 2026-11-19 | P1: limit, layers, and the output-parameter kernel | `opus`, Claude Opus 5.5 (Astra dark) | `research/probes.md` § P1 |
+| 2026-11-19 | The § Bindings amendment, written and reviewed in the scaffold session | Orchestrator of `@orkestrel/scaffold` | scaffold `55d6dd069` |
