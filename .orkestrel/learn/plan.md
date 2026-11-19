@@ -99,7 +99,9 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
 | `Q8_0` storage | Browser transfer over budget |
 | WebGPU kernels | CPU workers miss the browser bar |
 | TypeGPU and the `webgpu` package | The user's word |
-| Generation and chat templates | Taverna's capability choice |
+| Text generation and chat templates: on Llama first, then on Qwen3.5 | The Llama baseline complete, after § Sequence step 6 |
+| Qwen3.5 support, starting at Qwen3.5-0.8B's text model; its vision tower and MTP head after | Text generation working on Llama |
+| Ollama as the reference implementation, on a dedicated CPU daemon on its own port (never 11434); llama.cpp's command line is optional | The first Qwen3.5 unit |
 | OPFS cache and a browser worker pool in `@orkestrel/worker` | A browser consumer |
 | A trainer progress generator | A consumer that watches progress |
 | A byte-join primitive in `@orkestrel/codec`, which this package's `joinBytes` and browser's `concatBytes` would reuse | A codec pass, after U5 |
