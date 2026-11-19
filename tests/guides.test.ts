@@ -1,0 +1,563 @@
+// The consumer-side guides-parity entry runs `@orkestrel/guide` against this repository's own
+// `guides/README.md` manifest. The constants that follow are this package's own, as is the
+// executed section that closes the file.
+
+import type { JudgeQuestion } from '@orkestrel/agent'
+import type { GGUFTensor, GGUFValue, HeadRecord } from '@src/core'
+import { writeFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { GuideCommand } from '@orkestrel/guide/server'
+import { readInventory } from '@orkestrel/test/server'
+import { createVitest } from 'vitest/node'
+
+/** Every fence language this package's guides are allowed to use. */
+const FENCE_LANGUAGES = Object.freeze(['ts'])
+/** The fence language whose blocks count as worked examples. */
+const EXAMPLE_LANGUAGE = 'ts'
+/** The one guide this package sources, whose tagline the README pitch equals. */
+const GUIDE_SPEC = 'guides/learn.md'
+/** The package identity that binds its manifest, module map, and README pitch. */
+const PACKAGE_NAME = '@orkestrel/learn'
+/** Each import specifier this package's own guides may resolve against, per published face. */
+const MODULES = Object.freeze({
+	[PACKAGE_NAME]: 'src/core',
+	'@src/core': 'src/core',
+	[`${PACKAGE_NAME}/server`]: 'src/server',
+	'@src/server': 'src/server',
+	[`${PACKAGE_NAME}/browser`]: 'src/browser',
+	'@src/browser': 'src/browser',
+})
+/**
+ * Declarations deliberately kept out of the barrel, as `computeSymbolKey` strings.
+ *
+ * `Backbone` is the class `createBackbone` constructs over a started executor, so a consumer reaches
+ * it through that factory and `BackboneInterface`. Naming it here makes the omission intentional,
+ * and the assertion that follows fails when a name here stops being stranded.
+ */
+const INTERNAL: readonly string[] = Object.freeze(['class Backbone'])
+/** Holds the state the flagship fences ask about. */
+const STATE = 'I want my money back for this order.'
+/** Holds a state that encodes to more tokens than the default limit of 128. */
+const LONG_STATE = 'a'.repeat(129)
+/** Lists the fence lines whose claims the executed cases assert, so a fence that drops one fails. */
+const FENCE_LINES: readonly string[] = Object.freeze([
+	'new DataView(magic.buffer).getUint32(0, true) === GGUF_MAGIC // true',
+	"result.answers.refund?.form // 'noul'",
+	'result.model === `learn:',
+	"mixed.refusals // { mood: { missing: ['true', 'false'] } }",
+	"isJudgeError(long) && long.code // 'QUESTION'",
+	'isJudgeAbortError(cancelled) && cancelled.partial.answers // {}',
+	'backbone.tokenizer.decode(tokens) === state // true',
+	'feature.length === backbone.architecture.dimension // true',
+	'probabilities.length === head.record.labels.length // true',
+	'readArchitecture(readGGUFHeader(base).metadata).layers // the num_hidden_layers of config.json',
+	'const file = buildGGUF(metadata, tensors, data)',
+	'first === second // false: the option order is the label order',
+	'executor.attend({ layer: 0, count: 4, past: 0 })',
+])
+
+await new GuideCommand({
+	root: new URL('../', import.meta.url),
+	patterns: ['src/**/*.ts', 'tests/**/*.ts', 'guides/*.md', '*.md', 'package.json'],
+	modules: MODULES,
+	languages: FENCE_LANGUAGES,
+	language: EXAMPLE_LANGUAGE,
+	reader: readInventory,
+	runner: createVitest,
+}).execute(async ({ files, report, rows }) => {
+	const { isRecord, parseJSON } = await import('@orkestrel/contract')
+	const { computeSymbolKey, findMissingSymbols } = await import('@orkestrel/guide')
+	const { isJudgeAbortError, isJudgeError } = await import('@orkestrel/agent')
+	const { captureError, requireValue } = await import('@orkestrel/test')
+	const { createScratch } = await import('@orkestrel/test/server')
+	const {
+		alignOffset,
+		buildGGUF,
+		buildHeadGGUF,
+		computeActivationOffset,
+		computeProjection,
+		computeSignature,
+		createBackbone,
+		createHead,
+		createLearnJudge,
+		createSerialExecutor,
+		createThreadExecutor,
+		digestBytes,
+		GGUF_ALIGNMENT,
+		GGUF_MAGIC,
+		importBase,
+		importShards,
+		isLearnError,
+		MemorySource,
+		readArchitecture,
+		readGGUFHeader,
+		renderQuestion,
+	} = await import('@src/core')
+	const { createFileSource, createNodeThreadHost } = await import('@src/server')
+	const { createHTTPSource, createWebThreadHost } = await import('@src/browser')
+	const {
+		buildConfigJSON,
+		buildHandGGUF,
+		buildHeadFixture,
+		buildSafetensors,
+		buildShardNames,
+		buildShards,
+		buildTinyBase,
+		buildTinyWeights,
+		buildTokenizerJSON,
+		createContext,
+		createRangeFetch,
+		encodeHandFloat64,
+		encodeHandSigned,
+		encodeHandString,
+		encodeHandUnsigned,
+		FIXTURE_INV_FREQ,
+		JUDGE_QUESTIONS,
+		readRegion,
+		readTinyTensor,
+		TEST_ARCHITECTURE,
+		TINY_CONFIG,
+		TINY_TENSORS,
+	} = await import('./setup.js')
+	const { describe, expect, it } = await import('vitest')
+	const manifest = parseJSON(requireValue(files['package.json'], 'Missing inventory: package.json'))
+	if (!isRecord(manifest)) throw new Error('Invalid package manifest: package.json')
+	const guideText = requireValue(files[GUIDE_SPEC], `Missing file: ${GUIDE_SPEC}`)
+	const BASE = buildTinyBase()
+	const BASE_DIGEST = await digestBytes(BASE)
+	const fixture = await buildHeadFixture(JUDGE_QUESTIONS.noul, BASE_DIGEST, 3, 31)
+	const HEAD = buildHeadGGUF(fixture.record, fixture.weights)
+
+	it('manifest lists at least one guide', () => {
+		expect(report.input).toEqual([])
+		expect(rows.length).toBeGreaterThan(0)
+		expect(rows.map((row) => row.entry.spec)).toContain(GUIDE_SPEC)
+	})
+
+	it('opens the README with the guide tagline', () => {
+		expect(manifest.name).toBe(PACKAGE_NAME)
+		expect(report.pitch).toEqual([])
+	})
+
+	for (const { entry, guide, source } of rows) {
+		describe(`${entry.concept}`, () => {
+			it('uses only listed fence languages', () => {
+				expect(report.fences.filter((finding) => finding.spec === entry.spec)).toEqual([])
+			})
+
+			it('extracts a non-empty documented surface', () => {
+				expect(guide.surface().length).toBeGreaterThan(0)
+			})
+
+			it('carries a summary for every documented and declared symbol', () => {
+				expect(guide.surface().filter((symbol) => symbol.summary === undefined)).toEqual([])
+				expect(source.surface().filter((symbol) => symbol.summary === undefined)).toEqual([])
+			})
+
+			it('re-exports every direct declaration that is not named internal', () => {
+				const stranded = findMissingSymbols(source.exports(), source.surface())
+				expect(stranded.filter((key) => !INTERNAL.includes(key))).toEqual([])
+			})
+
+			it('names no symbol internal that the barrel already exports', () => {
+				const stranded = findMissingSymbols(source.exports(), source.surface())
+				expect(INTERNAL.filter((key) => !stranded.includes(key))).toEqual([])
+			})
+
+			it('re-exports only direct declarations', () => {
+				expect(findMissingSymbols(source.surface(), source.exports())).toEqual([])
+			})
+
+			it('documents every barrel export', () => {
+				expect(findMissingSymbols(source.surface(), guide.surface())).toEqual([])
+			})
+
+			it('documents only barrel exports', () => {
+				expect(findMissingSymbols(guide.surface(), source.surface())).toEqual([])
+			})
+
+			it('exposes no hidden module-scope declarations', () => {
+				expect(source.hidden().map(computeSymbolKey)).toEqual([])
+			})
+
+			it('documents a populated method group', () => {
+				expect(report.sections.filter((finding) => finding.spec === entry.spec)).toEqual([])
+			})
+
+			it('keeps behavioral interfaces and implementing classes in parity', () => {
+				expect(report.methods.filter((finding) => finding.spec === entry.spec)).toEqual([])
+				expect(report.declarations.filter((finding) => finding.spec === entry.spec)).toEqual([])
+			})
+
+			it('keeps every compared summary and signature equal to its source', () => {
+				expect(report.drift.filter((finding) => finding.spec === entry.spec)).toEqual([])
+			})
+
+			it('documents an example for every Surface function', () => {
+				expect(report.examples.fences.filter((finding) => finding.spec === entry.spec)).toEqual([])
+				expect(report.examples.functions.filter((finding) => finding.spec === entry.spec)).toEqual(
+					[],
+				)
+			})
+
+			it('documents an example for every method', () => {
+				expect(report.examples.methods.filter((finding) => finding.spec === entry.spec)).toEqual([])
+			})
+
+			it('imports only real exports in every ```ts fence', () => {
+				expect(report.imports.filter((finding) => finding.spec === entry.spec)).toEqual([])
+			})
+
+			it('resolves every relative link', () => {
+				expect(report.links.filter((finding) => finding.spec === entry.spec)).toEqual([])
+			})
+
+			it('links only to test files that exist', () => {
+				expect(report.tests.filter((finding) => finding.spec === entry.spec)).toEqual([])
+			})
+		})
+	}
+
+	// The executed half. Every preceding check reads a name from guide or source text; these cases
+	// run the guide's fences over the tiny base the source proofs load and assert what each fence's
+	// comments claim. A path, a URL, or a digest placeholder the guide names takes a fixture value.
+	describe('flagship fences', () => {
+		it('carries the fence lines the transcriptions copy', () => {
+			for (const line of FENCE_LINES) expect(guideText).toContain(line)
+		})
+
+		it('reads the GGUF magic through a memory source', async () => {
+			const source = new MemorySource(BASE)
+			const magic = await source.read(0, 4)
+			expect(new DataView(magic.buffer).getUint32(0, true)).toBe(GGUF_MAGIC)
+		})
+
+		it('asks a question over files and Node worker threads', async () => {
+			const scratch = createScratch()
+			try {
+				const basePath = join(scratch.path, 'base.gguf')
+				const headPath = join(scratch.path, 'refund.gguf')
+				writeFileSync(basePath, BASE)
+				writeFileSync(headPath, HEAD)
+				const refund: JudgeQuestion = {
+					form: 'noul',
+					instructions: 'Does the customer ask for money back?',
+					criteria: { true: 'A refund is asked for.', false: 'No refund is asked for.' },
+				}
+				const state = STATE
+				expect(refund).toStrictEqual(JUDGE_QUESTIONS.noul)
+				const backbone = await createBackbone(
+					await createFileSource(basePath),
+					createThreadExecutor(createNodeThreadHost()),
+					{ strict: true },
+				)
+				try {
+					const head = await createHead(await createFileSource(headPath), backbone)
+					const judge = createLearnJudge({ backbone, heads: [head] })
+					const result = await judge.ask(
+						{ state, questions: { refund } },
+						AbortSignal.timeout(10_000),
+					)
+					const answer = requireValue(result.answers['refund'], 'an answer to refund')
+					expect(answer.form).toBe('noul')
+					expect(result.model).toBe(`learn:${backbone.digest}+${head.digest}`)
+					if (answer.form !== 'noul') throw new Error('Expected a noul answer')
+					expect(answer.noul).toBeGreaterThan(0)
+					expect(answer.noul).toBeLessThan(1)
+				} finally {
+					await backbone.destroy()
+				}
+			} finally {
+				scratch.destroy()
+			}
+		})
+
+		it('refuses by key, refuses a long state, carries a cancel, and embeds without the judge', async () => {
+			const backbone = await createBackbone(new MemorySource(BASE), createSerialExecutor(), {
+				strict: true,
+			})
+			try {
+				const head = await createHead(new MemorySource(HEAD), backbone)
+				const judge = createLearnJudge({ backbone, heads: [head] })
+				const refund = JUDGE_QUESTIONS.noul
+				const state = STATE
+				const mood: JudgeQuestion = { form: 'noul', instructions: 'Is the customer angry?' }
+				const mixed = await judge.ask(
+					{ state, questions: { refund, mood } },
+					AbortSignal.timeout(10_000),
+				)
+				expect(mixed.answers['refund']?.form).toBe('noul')
+				expect(mixed.refusals).toStrictEqual({ mood: { missing: ['true', 'false'] } })
+				const renamed = await judge.ask(
+					{ state, questions: { ticket: refund } },
+					AbortSignal.timeout(10_000),
+				)
+				expect(renamed.answers['ticket']).toStrictEqual(mixed.answers['refund'])
+
+				expect(backbone.tokenizer.encode(LONG_STATE).length).toBeGreaterThan(backbone.limit)
+				const long = await judge
+					.ask({ state: LONG_STATE, questions: { refund } }, AbortSignal.timeout(10_000))
+					.catch((error: unknown) => error)
+				expect(isJudgeError(long) && long.code).toBe('QUESTION')
+
+				const cancelled = await judge
+					.ask({ state, questions: { refund } }, AbortSignal.abort())
+					.catch((error: unknown) => error)
+				expect(isJudgeAbortError(cancelled) && cancelled.partial.answers).toStrictEqual({})
+
+				const tokens = backbone.tokenizer.encode(state)
+				expect(backbone.tokenizer.decode(tokens)).toBe(state)
+				const feature = await backbone.embed(tokens, head.record.depth)
+				expect(feature.length).toBe(backbone.architecture.dimension)
+				const probabilities = head.predict(feature)
+				expect(probabilities).toHaveLength(head.record.labels.length)
+			} finally {
+				await backbone.destroy()
+			}
+		})
+
+		it('picks one thread where the host is not cross-origin isolated', async () => {
+			const executor =
+				globalThis.crossOriginIsolated === true
+					? createThreadExecutor(createWebThreadHost())
+					: createSerialExecutor()
+			expect(executor.shared).toBe(false)
+			const BASE_URL = 'https://models.example.com/smollm2-135m.gguf'
+			const source = await createHTTPSource(BASE_URL, { fetch: createRangeFetch(BASE).fetch })
+			const backbone = await createBackbone(source, executor, { strict: true })
+			try {
+				expect(backbone.digest).toBe(BASE_DIGEST)
+			} finally {
+				await backbone.destroy()
+			}
+			const host = createWebThreadHost({ size: 1 })
+			const context = { ...createContext({ shared: true }), control: new SharedArrayBuffer(64) }
+			const refusal = await host.start(context).catch((error: unknown) => error)
+			expect(isLearnError(refusal) && refusal.code).toBe('HOST')
+			await host.destroy()
+		})
+
+		it('imports a base from a checkpoint directory, from its shards, and past bookkeeping', async () => {
+			const scratch = createScratch()
+			try {
+				const CHECKPOINT = scratch.path
+				const weights = buildTinyWeights()
+				const entries = TINY_TENSORS.map(([name, shape]) => ({
+					name,
+					dtype: 'F32',
+					shape,
+					bytes: new Uint8Array(readTinyTensor(weights, name).buffer),
+				}))
+				const single = buildSafetensors(entries)
+				const tokenizer = buildTokenizerJSON()
+				const config = buildConfigJSON(TINY_CONFIG)
+				writeFileSync(join(CHECKPOINT, 'model.safetensors'), single)
+				writeFileSync(join(CHECKPOINT, 'tokenizer.json'), tokenizer)
+				writeFileSync(join(CHECKPOINT, 'config.json'), config)
+				const base = importBase(
+					await readFile(join(CHECKPOINT, 'model.safetensors')),
+					await readFile(join(CHECKPOINT, 'tokenizer.json'), 'utf8'),
+					await readFile(join(CHECKPOINT, 'config.json'), 'utf8'),
+				)
+				const layers = readArchitecture(readGGUFHeader(base).metadata).layers
+				expect(layers).toBe(TINY_CONFIG['num_hidden_layers'])
+				expect(base).toStrictEqual(BASE)
+
+				const sharded = buildShards(single, buildShardNames(2))
+				expect(importShards(sharded.index, sharded.shards, tokenizer, config)).toStrictEqual(base)
+				const kept = importBase(buildSafetensors([...entries, FIXTURE_INV_FREQ]), tokenizer, config)
+				expect(kept).toStrictEqual(base)
+				const extra = { ...FIXTURE_INV_FREQ, name: 'model.layers.0.self_attn.extra.weight' }
+				const unmapped = buildSafetensors([...entries, extra])
+				const refusal = captureError(() => importBase(unmapped, tokenizer, config))
+				expect(isLearnError(refusal) && refusal.code).toBe('FORMAT')
+				expect(String(refusal)).toContain('model.layers.0.self_attn.extra.weight')
+			} finally {
+				scratch.destroy()
+			}
+		})
+
+		it('writes a head file field by field that buildHeadGGUF and createHead agree on', async () => {
+			const refund = JUDGE_QUESTIONS.noul
+			const DATASET_DIGEST = 'd'.repeat(64)
+			const WIDTH = fixture.weights.mean.length
+			const { matrix: MATRIX, bias: BIAS, mean: MEAN, scale: SCALE } = fixture.weights
+
+			const labels = ['true', 'false']
+			const metadata = new Map<string, GGUFValue>([
+				['orkestrel.base', { encoding: 'string', value: BASE_DIGEST }],
+				['orkestrel.depth', { encoding: 'uint32', value: 18 }],
+				['orkestrel.pooling', { encoding: 'string', value: 'mean' }],
+				['orkestrel.signature', { encoding: 'string', value: await computeSignature(refund) }],
+				['orkestrel.labels', { encoding: 'array', element: 'string', value: labels }],
+				['orkestrel.calibration.temperature', { encoding: 'float64', value: 1.25 }],
+				['orkestrel.calibration.bias', { encoding: 'array', element: 'float64', value: [0, 0] }],
+				['orkestrel.dataset', { encoding: 'string', value: DATASET_DIGEST }],
+				['orkestrel.seed', { encoding: 'float64', value: 7 }],
+				['orkestrel.metrics.auc', { encoding: 'float64', value: 0.93 }],
+			])
+			const values = [MATRIX, BIAS, MEAN, SCALE]
+			const sizes = values.map((part) => alignOffset(4 * part.length, GGUF_ALIGNMENT))
+			const offsets = sizes.map((_, index) =>
+				sizes.slice(0, index).reduce((sum, size) => sum + size, 0),
+			)
+			const names = ['head.weight', 'head.bias', 'head.mean', 'head.scale']
+			const extents = [[WIDTH, labels.length], [labels.length], [WIDTH], [WIDTH]]
+			const tensors = names.map((name, index): GGUFTensor => ({
+				name,
+				dimensions: extents[index] ?? [],
+				format: 'F32',
+				offset: offsets[index] ?? 0,
+			}))
+			const data = new Uint8Array(sizes.reduce((sum, size) => sum + size, 0))
+			for (const [index, part] of values.entries())
+				data.set(new Uint8Array(part.buffer), offsets[index])
+			const file = buildGGUF(metadata, tensors, data)
+
+			const record: HeadRecord = {
+				base: BASE_DIGEST,
+				depth: 18,
+				pooling: 'mean',
+				signature: await computeSignature(refund),
+				labels,
+				calibration: { temperature: 1.25, bias: [0, 0] },
+				dataset: DATASET_DIGEST,
+				seed: 7,
+				metrics: { auc: 0.93 },
+			}
+			expect(file).toStrictEqual(buildHeadGGUF(record, fixture.weights))
+
+			// The same file written byte by byte from the guide's lists, independent of the builder.
+			const entries = [
+				{ key: 'orkestrel.base', code: 8, payload: encodeHandString(BASE_DIGEST) },
+				{ key: 'orkestrel.depth', code: 4, payload: encodeHandUnsigned(3, 4) },
+				{ key: 'orkestrel.pooling', code: 8, payload: encodeHandString('mean') },
+				{ key: 'orkestrel.signature', code: 8, payload: encodeHandString(record.signature) },
+				{
+					key: 'orkestrel.labels',
+					code: 9,
+					payload: [
+						...encodeHandUnsigned(8, 4),
+						...encodeHandUnsigned(2, 8),
+						...labels.flatMap((label) => encodeHandString(label)),
+					],
+				},
+				{ key: 'orkestrel.calibration.temperature', code: 12, payload: encodeHandFloat64(1.25) },
+				{
+					key: 'orkestrel.calibration.bias',
+					code: 9,
+					payload: [
+						...encodeHandUnsigned(12, 4),
+						...encodeHandUnsigned(2, 8),
+						...encodeHandFloat64(0),
+						...encodeHandFloat64(0),
+					],
+				},
+				{ key: 'orkestrel.dataset', code: 8, payload: encodeHandString(DATASET_DIGEST) },
+				{ key: 'orkestrel.seed', code: 12, payload: encodeHandFloat64(7) },
+				{ key: 'orkestrel.metrics.auc', code: 12, payload: encodeHandFloat64(0.93) },
+			]
+			const records = [
+				{ name: 'head.weight', dimensions: [WIDTH, 2], code: 0, offset: 0 },
+				{ name: 'head.bias', dimensions: [2], code: 0, offset: 4 * WIDTH * 2 },
+				{ name: 'head.mean', dimensions: [WIDTH], code: 0, offset: 4 * WIDTH * 2 + 32 },
+				{ name: 'head.scale', dimensions: [WIDTH], code: 0, offset: 4 * WIDTH * 3 + 32 },
+			]
+			const bytes = values.flatMap((part) => [
+				...new Uint8Array(part.buffer),
+				...Array.from({ length: (32 - ((4 * part.length) % 32)) % 32 }, () => 0),
+			])
+			const hand = buildHandGGUF({ entries, tensors: records, data: bytes })
+			expect(hand).toStrictEqual(buildHeadGGUF({ ...record, depth: 3 }, fixture.weights))
+
+			const backbone = await createBackbone(new MemorySource(BASE), createSerialExecutor(), {
+				strict: true,
+			})
+			try {
+				const head = await createHead(new MemorySource(hand), backbone)
+				expect(head.record).toEqual({ ...record, depth: 3 })
+
+				const signed = entries.map((entry) =>
+					entry.key === 'orkestrel.depth'
+						? { key: entry.key, code: 5, payload: encodeHandSigned(3, 4) }
+						: entry,
+				)
+				const signedFile = buildHandGGUF({ entries: signed, tensors: records, data: bytes })
+				expect((await createHead(new MemorySource(signedFile), backbone)).record.depth).toBe(3)
+
+				const named = [
+					...entries,
+					{ key: 'general.name', code: 8, payload: encodeHandString('refund') },
+				]
+				const namedFile = buildHandGGUF({ entries: named, tensors: records, data: bytes })
+				expect((await createHead(new MemorySource(namedFile), backbone)).record.depth).toBe(3)
+
+				const wide = entries.map((entry) =>
+					entry.key === 'orkestrel.depth'
+						? { key: entry.key, code: 10, payload: encodeHandUnsigned(3, 8) }
+						: entry,
+				)
+				const wideFile = buildHandGGUF({ entries: wide, tensors: records, data: bytes })
+				const widePending = createHead(new MemorySource(wideFile), backbone)
+				const wideRefusal = await widePending.catch((error: unknown) => error)
+				expect(isLearnError(wideRefusal) && wideRefusal.code).toBe('RECORD')
+
+				const colored = [
+					...entries,
+					{ key: 'orkestrel.color', code: 8, payload: encodeHandString('red') },
+				]
+				const coloredFile = buildHandGGUF({ entries: colored, tensors: records, data: bytes })
+				const coloredPending = createHead(new MemorySource(coloredFile), backbone)
+				const coloredRefusal = await coloredPending.catch((error: unknown) => error)
+				expect(isLearnError(coloredRefusal) && coloredRefusal.code).toBe('RECORD')
+			} finally {
+				await backbone.destroy()
+			}
+		})
+
+		it('renders the canonical content and signs the option order', async () => {
+			const refund = JUDGE_QUESTIONS.noul
+			expect(renderQuestion(refund)).toBe(
+				'{"criteria":{"false":"No refund is asked for.","true":"A refund is asked for."},"form":"noul","instructions":"Does the customer ask for money back?"}',
+			)
+			const label: JudgeQuestion = { form: 'choice', criteria: { billing: null, bug: null } }
+			const reordered: JudgeQuestion = { form: 'choice', criteria: { bug: null, billing: null } }
+			const [first, second] = await Promise.all([
+				computeSignature(label),
+				computeSignature(reordered),
+			])
+			expect(first).toMatch(/^[0-9a-f]{64}$/)
+			expect(first === second).toBe(false)
+		})
+
+		it('runs a multiply and an attention pass across Node workers to the serial bits', async () => {
+			const CONTEXT = createContext({ shared: true })
+			const reference = createContext({ shared: false })
+			const executor = createThreadExecutor(createNodeThreadHost({ size: 2 }))
+			const serial = createSerialExecutor()
+			const multiply = { weight: 0, rows: 64, columns: 64, input: 0, output: 256, count: 4 }
+			const attend = { layer: 0, count: 4, past: 0 }
+			const activations = computeActivationOffset(TEST_ARCHITECTURE, 48)
+			const attended = activations + 48 * computeProjection(TEST_ARCHITECTURE)
+			const before = readRegion(CONTEXT.memory, activations + 256, 4 * 64)
+			try {
+				await executor.start(CONTEXT)
+				executor.multiply({ weight: 0, rows: 64, columns: 64, input: 0, output: 256, count: 4 })
+				executor.attend({ layer: 0, count: 4, past: 0 })
+				await serial.start(reference)
+				serial.multiply(multiply)
+				serial.attend(attend)
+				const product = readRegion(CONTEXT.memory, activations + 256, 4 * 64)
+				expect(product).not.toStrictEqual(before)
+				expect(product).toStrictEqual(readRegion(reference.memory, activations + 256, 4 * 64))
+				expect(readRegion(CONTEXT.memory, attended, 4 * 64)).toStrictEqual(
+					readRegion(reference.memory, attended, 4 * 64),
+				)
+			} finally {
+				await executor.destroy()
+				await serial.destroy()
+			}
+		})
+	})
+})

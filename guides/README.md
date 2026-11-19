@@ -1,30 +1,40 @@
 # Guides
 
+A dual-axis index into this repository's guides, by concept and by directory.
+
 ## By concept
 
-- Package
-  - Spec: Not created. Create this file when the workspace has a public surface:
-    `guides/learn.md`
-  - Source:
-    - [`src/core`](../src/core)
-    - [`src/browser`](../src/browser)
-    - [`src/server`](../src/server)
-  - Tests:
-    - [`tests/src/core`](../tests/src/core)
-    - [`tests/src/browser`](../tests/src/browser)
-    - [`tests/src/server`](../tests/src/server)
+| Concept | Spec                   | Source                                                                                        | Tests                                                              |
+| ------- | ---------------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| Learn   | [`learn.md`](learn.md) | [`src/core`](../src/core)<br>[`src/server`](../src/server)<br>[`src/browser`](../src/browser) | [`tests/src`](../tests/src)<br>[`tests/service`](../tests/service) |
 
 ## By directory
 
-- [`src/core`](../src/core)
-  - Guide: Not created. Create this file when the workspace has a public surface:
-    `guides/learn.md`
-  - Tests: [`tests/src/core`](../tests/src/core)
-- [`src/browser`](../src/browser)
-  - Guide: Not created. Create this file when the workspace has a public surface:
-    `guides/learn.md`
-  - Tests: [`tests/src/browser`](../tests/src/browser)
-- [`src/server`](../src/server)
-  - Guide: Not created. Create this file when the workspace has a public surface:
-    `guides/learn.md`
-  - Tests: [`tests/src/server`](../tests/src/server)
+| Directory     | Guide                  |
+| ------------- | ---------------------- |
+| `src/core`    | [`learn.md`](learn.md) |
+| `src/server`  | [`learn.md`](learn.md) |
+| `src/browser` | [`learn.md`](learn.md) |
+
+## Mirrored dependency guides
+
+[`learn.md`](learn.md) is the only guide sourced here. Every other file in this directory is a
+byte-identical mirror of a dependency's own guide, documenting that package's surface rather than
+anything sourced in this repository, and kept here so a reader can follow a boundary this package
+crosses without leaving the guide set.
+
+The runtime dependencies are `@orkestrel/agent` ([`agent.md`](agent.md)), whose `JudgeInterface`
+the learn judge implements; `@orkestrel/contract` ([`contract.md`](contract.md)), whose contracts
+admit the head record and whose guards narrow every foreign value; `@orkestrel/codec`
+([`codec.md`](codec.md)), whose codings decode GGUF strings and encode digests; and
+`@orkestrel/abort` ([`abort.md`](abort.md)), whose helpers link the signals the thread hosts wait
+on.
+
+The development dependencies carry mirrors for the same reason: [`guide.md`](guide.md) for
+`@orkestrel/guide`, which powers this repository's guides-parity suite (`tests/guides.test.ts`);
+[`scaffold.md`](scaffold.md) for `@orkestrel/scaffold`, which supplies the shared file set,
+configuration, and audit verbs; and [`browser.md`](browser.md), [`probe.md`](probe.md), and
+[`test.md`](test.md) for the packages this repository's test infrastructure drives.
+
+Refresh a mirror from its own repository rather than editing it here: a rewritten copy is a
+translation, and no comparison against the fetched bytes can check it.

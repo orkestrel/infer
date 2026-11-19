@@ -1,0 +1,1077 @@
+# Learn
+
+> A host-agnostic TypeScript runtime that reads a small decoder model from GGUF files and answers
+> typed decisions behind `JudgeInterface`: on one thread from `src/core` on any host, or across
+> worker threads from its Node and browser faces.
+
+`@orkestrel/learn` runs a frozen Llama-style decoder and linear heads in TypeScript to answer the
+typed questions `JudgeInterface` from `@orkestrel/agent` asks: a choice, a score, or a noul. A base
+file holds the decoder and its tokenizer. A head file holds one question's readout, bound to its
+base by digest. The forward runs in WebAssembly SIMD kernels whose bytes TypeScript writes at run
+time, beside TypeScript reference kernels that serve as the exactness oracle and as the fallback
+where a host refuses SIMD. The package publishes `src/core` through `@orkestrel/learn`, the Node
+face `src/server` through `@orkestrel/learn/server`, and the browser face `src/browser` through
+`@orkestrel/learn/browser`. Its runtime dependencies are `@orkestrel/agent`, `@orkestrel/contract`,
+`@orkestrel/codec`, and `@orkestrel/abort`. Source: [`src/core`](../src/core),
+[`src/server`](../src/server), and [`src/browser`](../src/browser).
+
+## The environments
+
+Each face adds only the host adapters a seam needs. `src/core` imports no host module, so a consumer
+runs the whole package from `src/core` alone, on any host, from bytes in memory, on one thread. A
+face adds host speed or host input and output, never behavior.
+
+The seams and their adapters, by face:
+
+- **Bytes**, behind `ByteSourceInterface`: `MemorySource` in `src/core` reads an array in memory,
+  `FileSource` in `src/server` reads a local file through `node:fs`, and `HTTPSource` in
+  `src/browser` reads a URL with one byte-range request per read.
+- **Threads**, behind `ExecutorInterface`: `SerialExecutor` in `src/core` runs every kernel on the
+  calling thread. `ThreadExecutor` in `src/core` runs the shared-memory protocol over a
+  `ThreadHostInterface`, which `NodeThreadHost` implements over `node:worker_threads` in
+  `src/server` and `WebThreadHost` implements over Web Workers in `src/browser`.
+- **Digests**: every SHA-256 runs through `crypto.subtle`, which Node and every secure-context page
+  expose, so no face adds one.
+
+A byte source answers each read with a fresh array the caller owns. The following fence reads the
+GGUF magic of a base file held in memory, where `BASE_BYTES` stands for the file's bytes:
+
+```ts
+import { GGUF_MAGIC, MemorySource } from '@orkestrel/learn'
+
+const source = new MemorySource(BASE_BYTES)
+const magic = await source.read(0, 4)
+new DataView(magic.buffer).getUint32(0, true) === GGUF_MAGIC // true
+```
+
+A browser page shares one `WebAssembly.Memory` with Web Workers only when it is cross-origin
+isolated. Serve its document with the `Cross-Origin-Opener-Policy: same-origin` and
+`Cross-Origin-Embedder-Policy: require-corp` headers, and `crossOriginIsolated` reads `true`.
+Without them the page has no `SharedArrayBuffer`, `WebThreadHost` refuses to start with the `HOST`
+code, and the page runs one thread. A server that sends the model to another origin must also list
+`Content-Range` in `Access-Control-Expose-Headers`, because `HTTPSource` checks that header on
+every read. The following fence picks the executor a page can run, where `BASE_URL` stands for the
+base file's URL:
+
+```ts
+import { createBackbone, createSerialExecutor, createThreadExecutor } from '@orkestrel/learn'
+import { createHTTPSource, createWebThreadHost } from '@orkestrel/learn/browser'
+
+const executor =
+	globalThis.crossOriginIsolated === true
+		? createThreadExecutor(createWebThreadHost())
+		: createSerialExecutor()
+const backbone = await createBackbone(await createHTTPSource(BASE_URL), executor, { strict: true })
+```
+
+## Ask a question
+
+Load a base, load a head fitted on it, and ask. The following fence runs on Node across worker
+threads, where `BASE_PATH` names a base file and `HEAD_PATH` a head file fitted on it. It loads the
+strict kernel mode, whose bits agree across hosts:
+
+```ts
+import type { JudgeQuestion } from '@orkestrel/agent'
+import {
+	createBackbone,
+	createHead,
+	createLearnJudge,
+	createThreadExecutor,
+} from '@orkestrel/learn'
+import { createFileSource, createNodeThreadHost } from '@orkestrel/learn/server'
+
+const refund: JudgeQuestion = {
+	form: 'noul',
+	instructions: 'Does the customer ask for money back?',
+	criteria: { true: 'A refund is asked for.', false: 'No refund is asked for.' },
+}
+const state = 'I want my money back for this order.'
+
+const backbone = await createBackbone(
+	await createFileSource(BASE_PATH),
+	createThreadExecutor(createNodeThreadHost()),
+	{ strict: true },
+)
+try {
+	const head = await createHead(await createFileSource(HEAD_PATH), backbone)
+	const judge = createLearnJudge({ backbone, heads: [head] })
+	const result = await judge.ask({ state, questions: { refund } }, AbortSignal.timeout(10_000))
+	result.answers.refund?.form // 'noul'
+	result.model === `learn:${backbone.digest}+${head.digest}` // true
+} finally {
+	await backbone.destroy()
+}
+```
+
+The answer carries the head's calibrated probability of `true`. The backbone owns the executor it
+loaded onto, so `backbone.destroy()` stops the workers.
+
+### Read refusals, the state limit, and cancels
+
+A question no head binds is refused under its own id, with every candidate key missing, and the
+other questions still answer. A state past the backbone's `limit` throws before any inference, and a
+cancel throws a `JudgeAbortError` that carries what finished. The following fence continues the
+preceding one inside its `try` block, where `LONG_STATE` stands for text that encodes to more tokens
+than `backbone.limit`:
+
+```ts
+import { isJudgeAbortError, isJudgeError } from '@orkestrel/agent'
+
+const mood: JudgeQuestion = { form: 'noul', instructions: 'Is the customer angry?' }
+const mixed = await judge.ask({ state, questions: { refund, mood } }, AbortSignal.timeout(10_000))
+mixed.answers.refund?.form // 'noul'
+mixed.refusals // { mood: { missing: ['true', 'false'] } }
+
+const long = await judge
+	.ask({ state: LONG_STATE, questions: { refund } }, AbortSignal.timeout(10_000))
+	.catch((error: unknown) => error)
+isJudgeError(long) && long.code // 'QUESTION'
+
+const cancelled = await judge
+	.ask({ state, questions: { refund } }, AbortSignal.abort())
+	.catch((error: unknown) => error)
+isJudgeAbortError(cancelled) && cancelled.partial.answers // {}
+```
+
+### Embed and predict without the judge
+
+The judge composes two steps you can run yourself: the backbone embeds a state at a head's depth,
+and the head reads that feature. The following fence continues inside the same `try` block:
+
+```ts
+const tokens = backbone.tokenizer.encode(state)
+backbone.tokenizer.decode(tokens) === state // true
+const feature = await backbone.embed(tokens, head.record.depth)
+feature.length === backbone.architecture.dimension // true
+const probabilities = head.predict(feature)
+probabilities.length === head.record.labels.length // true
+```
+
+## The judge
+
+`LearnJudge` implements `JudgeInterface` in-process, and `createLearnJudge` returns one. Its
+behavior, by concern:
+
+- **Binding.** The judge binds each question to the head whose record carries the question's
+  signature, the digest `computeSignature` reads from what the question asks. The id a request keys
+  the question by plays no part, so one head answers its question under any id.
+- **Refusal by key.** A question no head binds, or whose bound head's labels are not its candidate
+  keys, enters `refusals` under its id, with `missing` listing every candidate key. The judge never
+  invents a probability.
+- **The state limit.** The judge encodes the state once: a string is the text itself, and a JSON
+  record or array is its `JSON.stringify` text. A state that encodes to no token, or to more than
+  `backbone.limit` tokens, throws a `JudgeError` coded `QUESTION` before any inference, as does a
+  request `admitJudgeRequest` refuses.
+- **Depths.** The backbone embeds the state once per depth the bound heads read, shallowest first.
+- **Abort with partial answers.** A cancel through the call's signal throws a `JudgeAbortError`
+  whose `partial` holds the refusals and the answers of every depth that finished.
+- **Identity.** `model` is `learn:` followed by the base digest and the head digests in ascending
+  order, joined by `+`, so it changes whenever a file that can change an answer changes.
+- **Construction.** `createLearnJudge` refuses with the `BINDING` code a head fitted on another
+  base, a head that reads a depth past the backbone's layers, and two heads that answer one
+  signature.
+
+## The model files
+
+Both kinds of model file are GGUF files, each identified by the SHA-256 digest of its bytes. They
+are data, not code: weights adopted from any trainer load the same way.
+
+### Base files
+
+A base file is a GGUF file in llama.cpp's conventions. `general.architecture` reads `llama`, the
+`llama.*` keys give the decoder's shape, and the `tokenizer.ggml.*` keys give a byte-level BPE
+tokenizer whose `tokenizer.ggml.pre` is `smollm` or `gpt-2`. Its tensors are F32, F16, or BF16, and
+`createBackbone` widens each to F32 as it loads. The reader validates only the keys and tensors it
+reads, so a file another GGUF writer produced loads when it meets those reads. `backbone.digest` is
+the digest of the whole file, and every head names its base by that digest.
+
+`importBase` and `importShards` write a base file in TypeScript from a Hugging Face Llama
+checkpoint: its weights, its `tokenizer.json`, and its `config.json`. They read these layouts:
+
+- **One file:** `model.safetensors`, through `importBase`.
+- **Shards:** a `model.safetensors.index.json` and the shards its `weight_map` names, through
+  `importShards`. The result equals `importBase` over the same tensors saved as one file, byte for
+  byte.
+- **Formats:** F32, F16, and BF16 tensors, each kept in its stored format.
+- **Output projection:** tied when `tie_word_embeddings` is `true`, and untied when it is `false` or
+  absent, which needs `lm_head.weight`. A tied checkpoint that also stores `lm_head.weight` imports
+  when that tensor equals `model.embed_tokens.weight`, and the copy is dropped.
+- **Bookkeeping:** a stored `rotary_emb.inv_freq` tensor, which `transformers` releases before 4.31
+  saved, is dropped, because the forward recomputes it.
+
+They refuse with the `FORMAT` code, naming the tensor or the member, each of these inputs:
+
+- a tensor in any other format, and a tensor no GGUF tensor maps;
+- a tied checkpoint whose `lm_head.weight` differs from its embedding;
+- a tensor stored in two shards, or in a shard the index does not map it to;
+- a `config.json` whose `model_type` is not `llama` or whose `hidden_act` is not `silu`, or that
+  sets `rope_scaling`, `attention_bias`, or `mlp_bias`;
+- a `tokenizer.json` that is not a byte-level BPE with a `smollm` or `gpt-2` pre-tokenizer;
+- a model whose weights at a one-token limit pass one 4 GiB WebAssembly memory, about 1.07 billion
+  loaded weights.
+
+A shard the index names and the caller did not supply, or a supplied shard the index names for no
+tensor, refuses with the `ARGUMENT` code. The following fence imports a checkpoint saved as one file
+on Node, where `CHECKPOINT` names its directory:
+
+```ts
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { importBase, readArchitecture, readGGUFHeader } from '@orkestrel/learn'
+
+const base = importBase(
+	await readFile(join(CHECKPOINT, 'model.safetensors')),
+	await readFile(join(CHECKPOINT, 'tokenizer.json'), 'utf8'),
+	await readFile(join(CHECKPOINT, 'config.json'), 'utf8'),
+)
+readArchitecture(readGGUFHeader(base).metadata).layers // the num_hidden_layers of config.json
+```
+
+### Head files
+
+A head file is a GGUF file of version 2 or 3 whose metadata carries an owned record under the
+`orkestrel.` prefix and whose tensors carry a linear readout. Another trainer, in any language,
+writes one from this section alone. `buildHeadGGUF` writes the same bytes from a `HeadRecord` and
+`HeadWeights`.
+
+**The container.** Every number is little-endian. The file opens with the bytes `GGUF`, a `uint32`
+version, a `uint64` tensor count, and a `uint64` metadata count. Each metadata entry is a key, a
+`uint32` encoding identifier from `GGUF_ENCODINGS`, and the value. A string is a `uint64` byte length
+and that many UTF-8 bytes. An array is a `uint32` element encoding, a `uint64` count, and the
+elements. Each tensor record is its name as a string, a `uint32` dimension count, each extent as a
+`uint64` innermost first, a `uint32` format identifier from `GGUF_FORMATS`, and a `uint64` offset
+into the tensor data. Zero bytes pad the header to the alignment, 32 unless a `general.alignment`
+key sets another `uint32`, and the tensor data follows. Each tensor's offset is a multiple of the
+alignment. `buildHeadGGUF` writes version 3, no `general.alignment` key, and no metadata outside the
+record.
+
+**The record.** Every key under `orkestrel.` belongs to the record, and the reader ignores every key
+outside it. `buildHeadGGUF` writes these keys, in this order, each with its GGUF encoding and its
+identifier:
+
+- `orkestrel.base`, a `string` (8): the SHA-256 digest of the whole base file the head was fitted
+  on, as 64 lowercase hexadecimal characters. It must equal the base's `backbone.digest`.
+- `orkestrel.depth`, a `uint32` (4): the number of decoder blocks the feature runs through, from 1
+  to the base's `llama.block_count`.
+- `orkestrel.pooling`, a `string`: `mean`, the mean of the final-normalized hidden state over the
+  state's tokens.
+- `orkestrel.signature`, a `string`: the question's signature, as the section on signatures computes
+  it.
+- `orkestrel.labels`, an `array` (9) of `string`: at least two distinct non-empty labels, in output
+  order. They must be the question's candidate keys, in any order: a choice's option names, a
+  score's level indexes written as decimal text from `0`, or `true` and `false` for a noul.
+- `orkestrel.calibration.temperature`, a `float64` (12): the positive temperature each logit is
+  divided by.
+- `orkestrel.calibration.bias`, an `array` of `float64`: one bias per label, in label order, added
+  after the division.
+- `orkestrel.dataset`, a `string`: the SHA-256 digest of the rows the head was fitted on, as 64
+  lowercase hexadecimal characters.
+- `orkestrel.seed`, a `float64`: the integer seed of the fit.
+- `orkestrel.metrics.<name>`, a `float64` each: zero or more named readings of the fit, such as
+  `orkestrel.metrics.auc`. A name is non-empty and holds no dot.
+
+The reader takes each value as JavaScript reads its encoding, so a number in any 8-, 16-, or 32-bit
+integer encoding or in `float32` passes where the list names a number. A `uint64` or `int64` value
+reads as a `bigint` and refuses. A key the list does not name, a missing key, a value of the wrong
+shape, a bias count other than the label count, and a repeated label each refuse with the `RECORD`
+code.
+
+**The tensors.** `buildHeadGGUF` writes four tensors in F32, in this order, where `width` is the
+base's `llama.embedding_length` and `labels` is the label count:
+
+- `head.weight`, extents `[width, labels]` innermost first: one row of `width` weights per label, in
+  label order.
+- `head.bias`, extents `[labels]`: one bias per label.
+- `head.mean`, extents `[width]`: the mean subtracted from each feature element.
+- `head.scale`, extents `[width]`: the positive scale each centered element is divided by.
+
+A missing tensor, or one of other extents, refuses with the `FORMAT` code. A value that is not
+finite, or a scale that is not positive, refuses with the `ARGUMENT` code. A `width` other than the
+base's refuses with the `BINDING` code, as do a base digest other than the backbone's and a depth
+past its layers.
+
+**The readout.** For a pooled feature `f`, the head computes in double precision
+`z[c] = (f[c] - mean[c]) / scale[c]`, then each label's logit `bias[l] + sum(weight[l][c] * z[c])`,
+then `logit[l] / temperature + calibration.bias[l]`, then the softmax over the labels.
+
+The following fence writes a head file through the package's GGUF builder, field by field. It
+continues the first fence, so `refund` is the question. `BASE_DIGEST` and `DATASET_DIGEST` stand for
+the two digests, `WIDTH` for the base's embedding length, and `MATRIX`, `BIAS`, `MEAN`, and `SCALE`
+for the head's `Float32Array` parameters, each owning its buffer:
+
+```ts
+import type { GGUFTensor, GGUFValue } from '@orkestrel/learn'
+import { alignOffset, buildGGUF, computeSignature, GGUF_ALIGNMENT } from '@orkestrel/learn'
+
+const labels = ['true', 'false']
+const metadata = new Map<string, GGUFValue>([
+	['orkestrel.base', { encoding: 'string', value: BASE_DIGEST }],
+	['orkestrel.depth', { encoding: 'uint32', value: 18 }],
+	['orkestrel.pooling', { encoding: 'string', value: 'mean' }],
+	['orkestrel.signature', { encoding: 'string', value: await computeSignature(refund) }],
+	['orkestrel.labels', { encoding: 'array', element: 'string', value: labels }],
+	['orkestrel.calibration.temperature', { encoding: 'float64', value: 1.25 }],
+	['orkestrel.calibration.bias', { encoding: 'array', element: 'float64', value: [0, 0] }],
+	['orkestrel.dataset', { encoding: 'string', value: DATASET_DIGEST }],
+	['orkestrel.seed', { encoding: 'float64', value: 7 }],
+	['orkestrel.metrics.auc', { encoding: 'float64', value: 0.93 }],
+])
+const values = [MATRIX, BIAS, MEAN, SCALE]
+const sizes = values.map((part) => alignOffset(4 * part.length, GGUF_ALIGNMENT))
+const offsets = sizes.map((_, index) => sizes.slice(0, index).reduce((sum, size) => sum + size, 0))
+const names = ['head.weight', 'head.bias', 'head.mean', 'head.scale']
+const extents = [[WIDTH, labels.length], [labels.length], [WIDTH], [WIDTH]]
+const tensors = names.map((name, index): GGUFTensor => ({
+	name,
+	dimensions: extents[index] ?? [],
+	format: 'F32',
+	offset: offsets[index] ?? 0,
+}))
+const data = new Uint8Array(sizes.reduce((sum, size) => sum + size, 0))
+for (const [index, part] of values.entries()) data.set(new Uint8Array(part.buffer), offsets[index])
+const file = buildGGUF(metadata, tensors, data)
+```
+
+The fence writes the bytes `buildHeadGGUF` writes for the same record and weights on a little-endian
+host, which every supported host is.
+
+### Question signatures
+
+A signature binds a head to what a question asks. It is the SHA-256 digest, as lowercase
+hexadecimal, of the UTF-8 bytes of the question's canonical content: a JSON object with the members
+`criteria`, `form`, and `instructions`, in that order, with no whitespace and every string escaped
+as ECMAScript `JSON.stringify` escapes it. An absent instruction or description is `null`. A
+choice's `criteria` is an array of `[name, description]` pairs in option order, so the option order
+is part of the content. A score's is the array of its level descriptions in level order. A noul's is
+an object with the members `false` and `true`, in that order. The id a request keys the question by
+is not part of it. The following fence shows the content and the option-order rule:
+
+```ts
+import type { JudgeQuestion } from '@orkestrel/agent'
+import { computeSignature, renderQuestion } from '@orkestrel/learn'
+
+renderQuestion(refund)
+// '{"criteria":{"false":"No refund is asked for.","true":"A refund is asked for."},"form":"noul","instructions":"Does the customer ask for money back?"}'
+
+const label: JudgeQuestion = { form: 'choice', criteria: { billing: null, bug: null } }
+const reordered: JudgeQuestion = { form: 'choice', criteria: { bug: null, billing: null } }
+const [first, second] = await Promise.all([computeSignature(label), computeSignature(reordered)])
+first === second // false: the option order is the label order
+```
+
+### No Python anywhere
+
+The package holds no Python and needs none at any step. Its kernels are WebAssembly bytes that
+`buildKernel` writes in TypeScript at run time, with no toolchain, and its importer reads
+safetensors and `tokenizer.json` in TypeScript. Weights are data, so a base trained anywhere
+imports, and a head that any trainer writes from the head-file section loads. The model files move
+between trainers through safetensors in Hugging Face's layout and through GGUF.
+
+## The thread seam
+
+`ThreadExecutor` splits each multiply across its host's workers by whole two-row bands of weight
+rows, and each attention pass by items, over one shared memory. Each call writes its command into
+a control buffer, wakes the workers, and blocks the calling thread through the host's `wait` until
+every share is done, so the forward runs its steps in order. `Kernel` runs one share on the calling
+thread, and `SerialExecutor` runs every share there. The following fence drives the seam directly,
+where `CONTEXT` stands for an `ExecutorContext` over a shared memory and a module `compileKernel`
+built for it:
+
+```ts
+import { createThreadExecutor } from '@orkestrel/learn'
+import { createNodeThreadHost } from '@orkestrel/learn/server'
+
+const executor = createThreadExecutor(createNodeThreadHost({ size: 2 }))
+await executor.start(CONTEXT)
+// Each call blocks the calling thread in the host's wait until every worker finishes its share.
+executor.multiply({ weight: 0, rows: 64, columns: 64, input: 0, output: 256, count: 4 })
+executor.attend({ layer: 0, count: 4, past: 0 })
+await executor.destroy()
+```
+
+In the strict mode, the rows a threaded call writes hold the same bits a serial call writes.
+
+## Costs and limits
+
+Every figure here is a reading from a recorded run on SmolLM2-135M, whose imported base is
+270,814,720 bytes. The P1 and P2 probes are recorded in the campaign's research notes,
+`.orkestrel/learn/research/probes.md`, and the service gates in the run behind `cc8a5f1`:
+
+- **One judge call** at a 75-token state, depth 18, on 15 Node workers: a median of 121.7 ms over
+  21 calls, fastest 117.3 ms and slowest 130.6 ms, in the `cc8a5f1` service gates.
+- **Loading the base** onto 15 Node workers: 1,274.5 ms, about 1.3 s, in the same run.
+- **`src/core` alone** on one Node thread with the WebAssembly kernel: 130 ms at 16 tokens and
+  727 ms at 75 tokens, in the P1 probe. On 15 Node workers P1 read 210 ms at 75 tokens and 388 ms
+  at 128 tokens.
+- **An isolated Chromium page** with 15 Web Workers in the fast mode: 148.9 ms at 75 tokens and
+  30.6 ms at 16 tokens, in the P2 probe.
+- **The strict mode** costs 1.23 to 1.35 times the fast mode's time, in the P2 probe.
+- **The state limit** is 128 tokens by default, `BACKBONE_LIMIT`, which P1 admitted for reading
+  within 450 ms on workers. A `limit` option sets another.
+- **The memory ceiling** is one 32-bit WebAssembly memory, `KERNEL_PAGES` pages of `MEMORY_PAGE`
+  bytes, 4 GiB. The weights load widened to F32, so a model of more than about 1.07 billion loaded
+  weights refuses.
+
+Node and Chromium agree bit for bit in the strict mode, which uses no relaxed SIMD operation and
+no host exponential. The P2 probe read 500 of 500 rows bit-identical with zero flipped decisions in
+both modes, and the package proves the strict mode in Node and in Chromium against one committed
+digest. What stays unproved: another engine than V8, such as SpiderMonkey or JavaScriptCore, and the
+fast mode across CPUs, where a relaxed multiply-add can fuse differently. The isolated Web Worker
+path rests on the P2 probe, because the browser test configuration serves no isolation headers.
+
+The package answers decisions only. It generates no text: generation and chat templates, first on
+Llama and then on Qwen3.5, are deferred.
+
+## Surface
+
+Every table uses `Name | Kind | Signature | Summary`, and each `Signature` cell is the compiler's
+projection of the declaration. The `Backbone` class `createBackbone` constructs stays out of the
+barrel: a consumer reaches it through that factory and `BackboneInterface`.
+
+### Errors
+
+The coded error, its guard, and its codes, from [`errors.ts`](../src/core/errors.ts),
+[`types.ts`](../src/core/types.ts), and [`constants.ts`](../src/core/constants.ts):
+
+| Name                | Kind      | Signature                                                                                                | Summary                                                                               |
+| ------------------- | --------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `LearnError`        | class     | `new (message: string, options: LearnErrorOptions) => LearnError`                                        | Reports one learn failure under a stable condition code.                              |
+| `isLearnError`      | function  | `(value: unknown) => value is LearnError`                                                                | Checks whether an unknown value is a learn error.                                     |
+| `LearnErrorCode`    | type      | `(typeof LEARN_ERROR_CODES)[number]`                                                                     | Names the condition a learn failure carries, one of the `LEARN_ERROR_CODES` members.  |
+| `LearnErrorContext` | type      | `Readonly<Record<string, unknown>>`                                                                      | Carries structured facts about a learn failure beside its message.                    |
+| `LearnErrorOptions` | interface | `{ code, context?, cause? }`                                                                             | Configures one learn failure's condition, optional context, and optional cause.       |
+| `LEARN_ERROR_CODES` | const     | `readonly ["ARGUMENT", "FORMAT", "RECORD", "BINDING", "SOURCE", "HOST", "THREAD", "ABORT", "DESTROYED"]` | Lists the conditions a learn failure carries.                                         |
+| `LEARN_ERROR_BRAND` | const     | `unique symbol`                                                                                          | Keys the global brand a learn error carries, so another installed copy recognizes it. |
+
+### Model-file types
+
+The shapes of GGUF files and Hugging Face checkpoints, from [`types.ts`](../src/core/types.ts):
+
+| Name                 | Kind      | Signature                                                                     | Summary                                                                                                           |
+| -------------------- | --------- | ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `Digest`             | type      | `string`                                                                      | Names a lowercase hexadecimal SHA-256 digest: of a model file, of a training dataset, or of a question's content. |
+| `GGUFEncoding`       | type      | `keyof typeof GGUF_ENCODINGS`                                                 | Names a GGUF metadata value encoding, one of the `GGUF_ENCODINGS` keys.                                           |
+| `GGUFNumberEncoding` | type      | `Exclude<GGUFEncoding, 'bool' \| 'string' \| 'array' \| 'uint64' \| 'int64'>` | Names the GGUF encodings a JavaScript number holds exactly.                                                       |
+| `GGUFBigIntEncoding` | type      | `Extract<GGUFEncoding, 'uint64' \| 'int64'>`                                  | Names the GGUF 64-bit integer encodings, which a value holds as a `bigint`.                                       |
+| `GGUFFormat`         | type      | `keyof typeof GGUF_FORMATS`                                                   | Names a tensor format the runtime reads, one of the `GGUF_FORMATS` keys.                                          |
+| `GGUFTensor`         | interface | `{ name, dimensions, format, offset }`                                        | Describes one tensor a GGUF file holds.                                                                           |
+| `GGUFHeader`         | interface | `{ version, metadata, tensors, offset }`                                      | Describes the header of a GGUF file: its version, its metadata, and its tensor records.                           |
+| `CheckpointTensor`   | interface | `{ name, dimensions, format, bytes }`                                         | Describes one tensor a Hugging Face checkpoint stores, under its checkpoint name, with its data.                  |
+| `Architecture`       | interface | `{ dimension, layers, queries, groups, width, vocabulary, theta, epsilon }`   | Describes a Llama-style decoder, as the `llama.*` metadata keys record it.                                        |
+
+### Tokenizer, backbone, head, and judge types
+
+The contracts of the byte seam, the tokenizer, the backbone, the heads, and the judge's options,
+from [`types.ts`](../src/core/types.ts):
+
+| Name                  | Kind      | Signature                                                                          | Summary                                                                                                              |
+| --------------------- | --------- | ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `ByteSourceInterface` | interface | `{ size, read() }`                                                                 | Reads bytes of one model file by offset and length.                                                                  |
+| `TokenizerInterface`  | interface | `{ encode(), decode() }`                                                           | Encodes text into token ids and decodes token ids into text, as the base file's tokenizer metadata defines.          |
+| `BackboneOptions`     | interface | `{ strict?, limit?, signal? }`                                                     | Configures a backbone.                                                                                               |
+| `BackboneInterface`   | interface | `{ architecture, digest, tokenizer, strict, limit, embed(), destroy() }`           | Embeds token states with a loaded base file, frozen.                                                                 |
+| `HeadPooling`         | type      | `'mean'`                                                                           | Names how a head pools the per-token features into one feature.                                                      |
+| `Calibration`         | interface | `{ temperature, bias }`                                                            | Carries the calibration a head applies to its logits before the softmax.                                             |
+| `HeadRecord`          | interface | `{ base, depth, pooling, signature, labels, calibration, dataset, seed, metrics }` | Describes a head file's owned `orkestrel.*` record, which a reader admits whole.                                     |
+| `HeadWeights`         | interface | `{ matrix, bias, mean, scale }`                                                    | Carries the parameters of a linear head over standardized features.                                                  |
+| `HeadInterface`       | interface | `{ digest, record, predict() }`                                                    | Turns a backbone feature into a calibrated distribution over its labels.                                             |
+| `LearnJudgeOptions`   | interface | `{ id?, name?, backbone, heads }`                                                  | Configures a learn judge: its identity, the backbone it embeds states with, and the heads that answer its questions. |
+
+### Executor and thread types
+
+The contracts of the thread seam and the kernel memory, from [`types.ts`](../src/core/types.ts):
+
+| Name                  | Kind      | Signature                                                                                             | Summary                                                                                                                                                  |
+| --------------------- | --------- | ----------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ExecutorContext`     | interface | `{ memory, module?, strict, architecture, limit }`                                                    | Carries what an executor needs to run the forward's kernels: the memory, the compiled kernel, the kernel mode, and the shape the memory is laid out for. |
+| `ExecutorInterface`   | interface | `{ shared, start(), multiply(), attend(), destroy() }`                                                | Runs the forward's kernels over one WebAssembly memory, on one thread or across several.                                                                 |
+| `MultiplyCommand`     | interface | `{ weight, rows, columns, input, output, count }`                                                     | Describes one matrix multiply the executor splits across its threads by weight rows.                                                                     |
+| `AttendCommand`       | interface | `{ layer, count, past }`                                                                              | Describes one causal attention pass the executor splits across its threads by query head and token.                                                      |
+| `BlockLayout`         | interface | `{ attention, projection, output, feedforward, gate, down, keys, values }`                            | Locates one decoder block's weights and cache rows in the kernel memory, each as an element offset from element 0.                                       |
+| `MemoryLayout`        | interface | `{ blocks, norm, cache, activations, projected, attended, residual, normed, gated, product, length }` | Locates every region of the kernel memory a forward reads and writes, for one shape and limit.                                                           |
+| `ThreadContext`       | interface | `{ control }`                                                                                         | Carries what a thread host sends each worker: the executor's context and the control buffer of the shared-memory protocol.                               |
+| `ThreadHostInterface` | interface | `{ size, start(), wait(), destroy() }`                                                                | Starts, waits on, and destroys the worker threads of one host.                                                                                           |
+| `ThreadHostOptions`   | interface | `{ size? }`                                                                                           | Configures a thread host.                                                                                                                                |
+
+### Classes and factories
+
+The implementing classes and the factories that create them, from
+[`MemorySource.ts`](../src/core/sources/MemorySource.ts),
+[`Tokenizer.ts`](../src/core/tokenizers/Tokenizer.ts), [`Kernel.ts`](../src/core/kernels/Kernel.ts),
+[`SerialExecutor.ts`](../src/core/executors/SerialExecutor.ts),
+[`ThreadExecutor.ts`](../src/core/executors/ThreadExecutor.ts),
+[`Head.ts`](../src/core/heads/Head.ts), [`LearnJudge.ts`](../src/core/judges/LearnJudge.ts),
+[`factories.ts`](../src/core/factories.ts), and [`compilers.ts`](../src/core/compilers.ts):
+
+| Name                   | Kind     | Signature                                                                                                                                                 | Summary                                                                                                                                                     |
+| ---------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MemorySource`         | class    | `new (bytes: Uint8Array) => ByteSourceInterface`                                                                                                          | Reads a model file held in memory, on any host.                                                                                                             |
+| `Tokenizer`            | class    | `new (tokens: readonly string[], types: readonly number[], merges: readonly string[], patterns: readonly RegExp[], begin?: number) => TokenizerInterface` | Encodes text into token ids and decodes token ids into text with a byte-level BPE vocabulary, as a GGUF base file's `tokenizer.ggml.*` metadata defines it. |
+| `Kernel`               | class    | `new (context: ExecutorContext) => Kernel`                                                                                                                | Runs the forward's kernels over one context's memory on the calling thread, one share at a time.                                                            |
+| `SerialExecutor`       | class    | `new () => ExecutorInterface`                                                                                                                             | Runs the forward's kernels on the calling thread alone, over a shared or an unshared memory.                                                                |
+| `ThreadExecutor`       | class    | `new (host: ThreadHostInterface) => ExecutorInterface`                                                                                                    | Runs the forward's kernels across the worker threads of a host, over one shared memory.                                                                     |
+| `Head`                 | class    | `new (digest: Digest, record: HeadRecord, weights: HeadWeights, strict: boolean) => HeadInterface`                                                        | Turns a backbone feature into a calibrated distribution over a head's labels.                                                                               |
+| `LearnJudge`           | class    | `new (options: LearnJudgeOptions) => JudgeInterface`                                                                                                      | Answers typed questions about a state with a frozen backbone and the heads fitted on its features.                                                          |
+| `createTokenizer`      | function | `(metadata: ReadonlyMap<string, GGUFValue>) => Tokenizer`                                                                                                 | Creates the tokenizer a GGUF base file's `tokenizer.ggml.*` metadata defines.                                                                               |
+| `createSerialExecutor` | function | `() => ExecutorInterface`                                                                                                                                 | Creates an executor that runs the forward's kernels on the calling thread alone.                                                                            |
+| `createThreadExecutor` | function | `(host: ThreadHostInterface) => ExecutorInterface`                                                                                                        | Creates an executor that runs the forward's kernels across a thread host's workers, and owns that host.                                                     |
+| `createBackbone`       | function | `(source: ByteSourceInterface, executor: ExecutorInterface, options?: BackboneOptions) => Promise<BackboneInterface>`                                     | Creates a backbone by loading a Llama base file onto an executor, which the backbone then owns.                                                             |
+| `createHead`           | function | `(source: ByteSourceInterface, backbone: BackboneInterface, signal?: AbortSignal) => Promise<HeadInterface>`                                              | Creates a head by reading a head file and binding it to the backbone it was fitted on.                                                                      |
+| `createLearnJudge`     | function | `(options: LearnJudgeOptions) => JudgeInterface`                                                                                                          | Creates a learn judge over a backbone and its heads, behind `JudgeInterface`.                                                                               |
+| `compileKernel`        | function | `(strict: boolean, shared: boolean) => WebAssembly.Module \| undefined`                                                                                   | Compiles the kernel module for one mode and one memory sharing, or returns undefined where the host refuses its bytes.                                      |
+
+### GGUF constants
+
+The GGUF format's magic, versions, alignment, formats, and bounds, from
+[`constants.ts`](../src/core/constants.ts):
+
+| Name                   | Kind  | Signature                                                            | Summary                                                                                                           |
+| ---------------------- | ----- | -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `GGUF_MAGIC`           | const | `1179993927`                                                         | Holds the four bytes that open every GGUF file, `GGUF` in ASCII, read as a little-endian unsigned 32-bit integer. |
+| `GGUF_VERSIONS`        | const | `readonly [2, 3]`                                                    | Lists the GGUF format versions the reader reads.                                                                  |
+| `GGUF_VERSION`         | const | `3`                                                                  | Holds the GGUF format version the builder writes.                                                                 |
+| `GGUF_ALIGNMENT`       | const | `32`                                                                 | Holds the tensor-data alignment a GGUF file uses when its `general.alignment` key is absent.                      |
+| `GGUF_FORMATS`         | const | `Readonly<{ readonly F32: 0; readonly F16: 1; readonly BF16: 30; }>` | Maps each tensor format the runtime reads to the identifier a GGUF file stores.                                   |
+| `GGUF_ELEMENT_BYTES`   | const | `Readonly<{ readonly F32: 4; readonly F16: 2; readonly BF16: 2; }>`  | Maps each tensor format the runtime reads to the bytes one element occupies.                                      |
+| `GGUF_DIMENSION_LIMIT` | const | `4`                                                                  | Caps the dimensions one GGUF tensor record declares, as the `GGML_MAX_DIMS` constant of ggml does.                |
+| `GGUF_CHUNK`           | const | `1048576`                                                            | Holds the number of bytes the reader requests first when it reads a GGUF header through a byte source.            |
+| `GGUF_HEADER_LIMIT`    | const | `268435456`                                                          | Caps the bytes a GGUF header may span before its tensor data, at 256 MiB.                                         |
+| `UTF8_ENCODER`         | const | `TextEncoder`                                                        | Holds the UTF-8 encoder the builder and the tokenizer encode text with.                                           |
+
+The encoding maps and their bounds, from the same file:
+
+| Name                  | Kind  | Signature                                                                                                                                                                                                                                                                       | Summary                                                                                              |
+| --------------------- | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `GGUF_ENCODINGS`      | const | `Readonly<{ readonly uint8: 0; readonly int8: 1; readonly uint16: 2; readonly int16: 3; readonly uint32: 4; readonly int32: 5; readonly float32: 6; readonly bool: 7; readonly string: 8; readonly array: 9; readonly uint64: 10; readonly int64: 11; readonly float64: 12; }>` | Maps each GGUF metadata value encoding to the identifier the file stores.                            |
+| `GGUF_ENCODING_BYTES` | const | `Readonly<{ readonly uint8: 1; readonly int8: 1; readonly uint16: 2; readonly int16: 2; readonly uint32: 4; readonly int32: 4; readonly float32: 4; readonly bool: 1; readonly uint64: 8; readonly int64: 8; readonly float64: 8; }>`                                           | Maps each fixed-width GGUF metadata encoding to the bytes one value occupies.                        |
+| `GGUF_INTEGER_BOUNDS` | const | `Readonly<{ readonly uint8: readonly [0, 255]; readonly int8: readonly [-128, 127]; readonly uint16: readonly [0, 65535]; readonly int16: readonly [-32768, 32767]; readonly uint32: readonly [0, 4294967295]; readonly int32: readonly [-2147483648, 2147483647]; }>`          | Maps each GGUF integer encoding a JavaScript number holds to its inclusive lowest and highest value. |
+| `GGUF_BIGINT_BOUNDS`  | const | `Readonly<{ readonly uint64: readonly [0n, 18446744073709551615n]; readonly int64: readonly [-9223372036854775808n, 9223372036854775807n]; }>`                                                                                                                                  | Maps each GGUF 64-bit integer encoding to its inclusive lowest and highest value.                    |
+
+### Import and tokenizer constants
+
+The importer's defaults and limits and the tokenizer's patterns, from
+[`constants.ts`](../src/core/constants.ts):
+
+| Name                       | Kind  | Signature                        | Summary                                                                                                                                                         |
+| -------------------------- | ----- | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `LLAMA_THETA`              | const | `10000`                          | Holds the rotary frequency base a Llama-style file implies when its `llama.rope.freq_base` key is absent, as llama.cpp reads it.                                |
+| `LLAMA_CONTEXT`            | const | `2048`                           | Holds the context length the importer records when a Hugging Face configuration declares no `max_position_embeddings`, which is the Hugging Face Llama default. |
+| `LLAMA_BOOKKEEPING`        | const | `readonly RegExp[]`              | Lists the patterns of the bookkeeping tensors a Hugging Face Llama checkpoint can store and the forward recomputes, which the importer drops.                   |
+| `SAFETENSORS_HEADER_LIMIT` | const | `100000000`                      | Caps the bytes a safetensors header may span, at 100 MB, as the safetensors format does.                                                                        |
+| `SAFETENSORS_INDEX`        | const | `"model.safetensors.index.json"` | Holds the file name a Hugging Face saver gives the index of a sharded safetensors checkpoint.                                                                   |
+| `BYTE_LEVEL_PATTERN`       | const | `RegExp`                         | Holds the GPT-2 pre-tokenization pattern a byte-level BPE tokenizer splits words with.                                                                          |
+| `DIGIT_PATTERN`            | const | `RegExp`                         | Holds the pattern that splits every numeric character into a piece of its own.                                                                                  |
+
+The tensor-name and tokenizer maps, from the same file:
+
+| Name                 | Kind  | Signature                                                                                                                                                                  | Summary                                                                                                 |
+| -------------------- | ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `LLAMA_TENSORS`      | const | `Readonly<{ readonly 'model.embed_tokens.weight': 'token_embd.weight'; readonly 'model.norm.weight': 'output_norm.weight'; readonly 'lm_head.weight': 'output.weight'; }>` | Maps each Hugging Face Llama tensor outside the decoder blocks to its GGUF name.                        |
+| `TOKEN_TYPES`        | const | `Readonly<{ readonly normal: 1; readonly unknown: 2; readonly control: 3; readonly defined: 4; readonly unused: 5; readonly byte: 6; }>`                                   | Maps each token type a GGUF tokenizer records to the identifier `tokenizer.ggml.token_type` stores.     |
+| `TOKENIZER_PATTERNS` | const | `Readonly<{ readonly smollm: readonly RegExp[]; readonly 'gpt-2': readonly RegExp[]; }>`                                                                                   | Maps each `tokenizer.ggml.pre` value the tokenizer reads to the patterns it splits text with, in order. |
+| `HEAD_TENSORS`       | const | `Readonly<{ readonly matrix: 'head.weight'; readonly bias: 'head.bias'; readonly mean: 'head.mean'; readonly scale: 'head.scale'; }>`                                      | Maps each parameter of a head to the name of the GGUF tensor a head file stores it under.               |
+
+### Head, judge, and digest constants
+
+The head record's prefix, the digest pattern, and the judge's defaults, from
+[`constants.ts`](../src/core/constants.ts):
+
+| Name                 | Kind  | Signature      | Summary                                                                                             |
+| -------------------- | ----- | -------------- | --------------------------------------------------------------------------------------------------- |
+| `HEAD_RECORD_PREFIX` | const | `"orkestrel."` | Holds the prefix every key of a head file's owned record carries.                                   |
+| `SHA256_PATTERN`     | const | `RegExp`       | Holds the pattern a digest matches: 64 lowercase hexadecimal characters.                            |
+| `BACKBONE_LIMIT`     | const | `128`          | Holds the most state tokens one backbone `embed` admits when its options name no `limit`.           |
+| `LEARN_JUDGE_NAME`   | const | `"learn"`      | Holds the display name a learn judge takes when its options name none.                              |
+| `LEARN_MODEL_PREFIX` | const | `"learn:"`     | Holds the text that opens every learn judge's `model`, before the base digest and the head digests. |
+
+### Kernel and thread constants
+
+The kernel's tiling, the memory's units, and the thread protocol's deadline and program, from
+[`constants.ts`](../src/core/constants.ts):
+
+| Name               | Kind  | Signature | Summary                                                                                            |
+| ------------------ | ----- | --------- | -------------------------------------------------------------------------------------------------- |
+| `KERNEL_TILE`      | const | `32`      | Holds the number of activation rows the WebAssembly multiply walks per token tile.                 |
+| `KERNEL_BAND`      | const | `2`       | Holds the number of weight rows one WebAssembly register tile reads at a time.                     |
+| `KERNEL_GROUP`     | const | `4`       | Holds the number of activation rows one WebAssembly register tile reads at a time.                 |
+| `KERNEL_PAGES`     | const | `65536`   | Holds the maximum, in 64 KiB pages, of the memory the kernel module imports.                       |
+| `MEMORY_ALIGNMENT` | const | `16`      | Holds the alignment, in 32-bit elements, of each region of the kernel memory.                      |
+| `MEMORY_PAGE`      | const | `65536`   | Holds the bytes in one WebAssembly memory page.                                                    |
+| `THREAD_TIMEOUT`   | const | `60000`   | Holds the longest time, in milliseconds, a thread may take to report ready or to finish its share. |
+| `THREAD_PROGRAM`   | const | `string`  | Holds the JavaScript source of the command loop every worker thread runs.                          |
+
+The WebAssembly type and SIMD codes, the exponential's locals, and the thread protocol's slots and
+opcodes, from the same file:
+
+| Name                 | Kind  | Signature                                                                                                                                                                                        | Summary                                                                                          |
+| -------------------- | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------ |
+| `WASM_TYPES`         | const | `Readonly<{ readonly i32: 127; readonly i64: 126; readonly f32: 125; readonly f64: 124; readonly v128: 123; readonly empty: 64; readonly function: 96; }>`                                       | Maps each WebAssembly value and form type the kernel module declares to its binary code.         |
+| `WASM_SIMD`          | const | `Readonly<{ readonly load: 0; readonly store: 11; readonly const: 12; readonly splat: 19; readonly extract: 31; readonly add: 228; readonly mul: 230; readonly div: 231; readonly madd: 261; }>` | Maps each SIMD instruction the kernel module emits to the opcode that follows the `simd` prefix. |
+| `EXPONENTIAL_LOCALS` | const | `Readonly<{ readonly value: 0; readonly whole: 1; readonly rest: 2; readonly polynomial: 3; readonly exponent: 4; }>`                                                                            | Maps the parameter and each local of the kernel's `exponentiate` function to its local index.    |
+| `CONTROL_SLOTS`      | const | `Readonly<{ readonly generation: 0; readonly done: 1; readonly opcode: 2; readonly arity: 3; readonly fault: 4; readonly ready: 5; readonly arguments: 6; readonly bounds: 18; }>`               | Maps each slot of the thread protocol's control buffer to its 32-bit index.                      |
+| `THREAD_OPCODES`     | const | `Readonly<{ readonly multiply: 1; readonly attend: 2; readonly stop: 3; }>`                                                                                                                      | Maps each command of the thread protocol to the opcode the calling thread writes.                |
+
+### Exponential constants
+
+The constants of the arithmetic exponential the strict mode computes, from
+[`constants.ts`](../src/core/constants.ts):
+
+| Name                    | Kind  | Signature                | Summary                                                                                                                  |
+| ----------------------- | ----- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
+| `EXPONENTIAL_LN2_HIGH`  | const | `0.6931471803691238`     | Holds the high part of fdlibm's two-part split of the natural logarithm of 2.                                            |
+| `EXPONENTIAL_LN2_LOW`   | const | `1.9082149292705877e-10` | Holds the low part of fdlibm's two-part split of the natural logarithm of 2.                                             |
+| `EXPONENTIAL_LOG2E`     | const | `1.4426950408889634`     | Holds the binary logarithm of e, the factor that turns a natural exponent into a binary one.                             |
+| `EXPONENTIAL_OVERFLOW`  | const | `709.782712893384`       | Holds the largest argument whose exponential is finite in double precision.                                              |
+| `EXPONENTIAL_UNDERFLOW` | const | `-745.1332191019411`     | Holds the smallest argument whose exponential is above zero in double precision.                                         |
+| `EXPONENTIAL_TAYLOR`    | const | `readonly number[]`      | Lists the Taylor coefficients 1/n! of the exponential, for n from 0 to 13.                                               |
+| `EXPONENTIAL_SUBNORMAL` | const | `1074`                   | Holds the magnitude of the smallest subnormal power of two's exponent, which offsets each index of `EXPONENTIAL_POWERS`. |
+| `EXPONENTIAL_LARGEST`   | const | `1023`                   | Holds the largest exponent of a finite power of two in double precision.                                                 |
+| `EXPONENTIAL_SMALLEST`  | const | `-1022`                  | Holds the smallest exponent of a normal power of two in double precision.                                                |
+| `EXPONENTIAL_RESCUE`    | const | `60`                     | Holds the extra binary exponent that carries a subnormal result through the normal range in two exact steps.             |
+| `EXPONENTIAL_POWERS`    | const | `readonly number[]`      | Lists every power of two from 2^-1074 to 2^1023, each exact, indexed by its exponent plus `EXPONENTIAL_SUBNORMAL`.       |
+
+### Validators
+
+The value guards, from [`validators.ts`](../src/core/validators.ts):
+
+| Name                | Kind     | Signature                                        | Summary                                                                       |
+| ------------------- | -------- | ------------------------------------------------ | ----------------------------------------------------------------------------- |
+| `isAbsent`          | function | `(value: unknown) => value is null \| undefined` | Checks whether a value is absent from a JSON document: `undefined` or `null`. |
+| `isPositiveInteger` | function | `(value: unknown) => value is number`            | Checks whether a value is a safe integer above zero.                          |
+| `isPositiveNumber`  | function | `(value: unknown) => value is number`            | Checks whether a value is a finite number above zero.                         |
+| `isIntegerList`     | function | `(value: unknown) => value is readonly number[]` | Checks whether a value is a list of non-negative safe integers.               |
+
+### Wide declarations
+
+Seven declarations print a type wider than the tables that hold their neighbors, so they sit
+together here: the metadata value union from [`types.ts`](../src/core/types.ts), the head record
+contract from [`contracts.ts`](../src/core/contracts.ts), and the key, block-tensor, opcode, and
+local maps from [`constants.ts`](../src/core/constants.ts):
+
+| Name                  | Kind  | Signature                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | Summary                                                                                                                  |
+| --------------------- | ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `GGUFValue`           | type  | `{ readonly encoding: GGUFNumberEncoding; readonly value: number; } \| { readonly encoding: GGUFBigIntEncoding; readonly value: bigint; } \| { readonly encoding: 'bool'; readonly value: boolean; } \| { readonly encoding: 'string'; readonly value: string; } \| { readonly encoding: 'array'; readonly element: GGUFNumberEncoding; readonly value: readonly number[]; } \| { readonly encoding: 'array'; readonly element: GGUFBigIntEncoding; readonly value: readonly bigint[]; } \| { readonly encoding: 'array'; readonly element: 'bool'; readonly value: readonly boolean[]; } \| { readonly encoding: 'array'; readonly element: 'string'; readonly value: readonly string[]; }`                                                                                                                                                                                                                                                                                                                                            | Carries one GGUF metadata value with the encoding the file stores it in.                                                 |
+| `GGUF_KEYS`           | const | `Readonly<{ readonly architecture: 'general.architecture'; readonly alignment: 'general.alignment'; readonly context: 'llama.context_length'; readonly dimension: 'llama.embedding_length'; readonly layers: 'llama.block_count'; readonly width: 'llama.feed_forward_length'; readonly queries: 'llama.attention.head_count'; readonly groups: 'llama.attention.head_count_kv'; readonly epsilon: 'llama.attention.layer_norm_rms_epsilon'; readonly theta: 'llama.rope.freq_base'; readonly rotary: 'llama.rope.dimension_count'; readonly vocabulary: 'llama.vocab_size'; readonly model: 'tokenizer.ggml.model'; readonly pre: 'tokenizer.ggml.pre'; readonly tokens: 'tokenizer.ggml.tokens'; readonly types: 'tokenizer.ggml.token_type'; readonly merges: 'tokenizer.ggml.merges'; readonly begin: 'tokenizer.ggml.bos_token_id'; readonly end: 'tokenizer.ggml.eos_token_id'; readonly prepend: 'tokenizer.ggml.add_bos_token'; }>`                                                                                             | Maps each GGUF metadata key the reader, the builder, and the importer use to its key text.                               |
+| `LLAMA_BLOCK_TENSORS` | const | `Readonly<{ readonly 'input_layernorm.weight': 'attn_norm.weight'; readonly 'self_attn.q_proj.weight': 'attn_q.weight'; readonly 'self_attn.k_proj.weight': 'attn_k.weight'; readonly 'self_attn.v_proj.weight': 'attn_v.weight'; readonly 'self_attn.o_proj.weight': 'attn_output.weight'; readonly 'post_attention_layernorm.weight': 'ffn_norm.weight'; readonly 'mlp.gate_proj.weight': 'ffn_gate.weight'; readonly 'mlp.up_proj.weight': 'ffn_up.weight'; readonly 'mlp.down_proj.weight': 'ffn_down.weight'; }>`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Maps each Hugging Face Llama decoder-block tensor suffix to its GGUF suffix, in the order the importer lays a block out. |
+| `WASM_OPCODES`        | const | `Readonly<{ readonly block: 2; readonly loop: 3; readonly if: 4; readonly end: 11; readonly br: 12; readonly brIf: 13; readonly return: 15; readonly call: 16; readonly select: 27; readonly localGet: 32; readonly localSet: 33; readonly f32Store: 56; readonly i32Const: 65; readonly i64Const: 66; readonly f32Const: 67; readonly f64Const: 68; readonly i32LtS: 72; readonly i32GtS: 74; readonly i32GeS: 78; readonly f64Ne: 98; readonly f64Lt: 99; readonly f64Gt: 100; readonly i32Add: 106; readonly i32Sub: 107; readonly i32Mul: 108; readonly i32DivU: 110; readonly i32Shl: 116; readonly i64Shl: 134; readonly f32Add: 146; readonly f32Mul: 148; readonly f32Max: 151; readonly f64Floor: 156; readonly f64Sqrt: 159; readonly f64Add: 160; readonly f64Sub: 161; readonly f64Mul: 162; readonly f64Div: 163; readonly i32TruncF64S: 170; readonly i64ExtendI32S: 172; readonly f32DemoteF64: 182; readonly f64ConvertI32U: 184; readonly f64PromoteF32: 187; readonly f64ReinterpretI64: 191; readonly simd: 253; }>` | Maps each WebAssembly instruction the kernel module emits to its one-byte opcode.                                        |
+| `MULTIPLY_LOCALS`     | const | `Readonly<{ readonly weights: 0; readonly input: 1; readonly output: 2; readonly rows: 3; readonly columns: 4; readonly count: 5; readonly reach: 6; readonly start: 7; readonly end: 8; readonly row: 9; readonly token: 10; readonly column: 11; readonly stride: 12; readonly span: 13; readonly limit: 14; readonly tile: 15; readonly stop: 16; readonly band: 17; readonly group: 19; readonly sum: 23; readonly lane: 31; readonly value: 33; }>`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | Maps each parameter and local of the kernel's `multiply` function to its local index.                                    |
+| `ATTEND_LOCALS`       | const | `Readonly<{ readonly queries: 0; readonly keys: 1; readonly values: 2; readonly output: 3; readonly past: 4; readonly heads: 5; readonly ratio: 6; readonly head: 7; readonly projection: 8; readonly span: 9; readonly dimension: 10; readonly start: 11; readonly end: 12; readonly item: 13; readonly token: 14; readonly index: 15; readonly group: 16; readonly query: 17; readonly last: 18; readonly position: 19; readonly lane: 20; readonly width: 21; readonly key: 22; readonly value: 23; readonly target: 24; readonly stride: 25; readonly address: 26; readonly score: 27; readonly peak: 28; readonly scale: 29; readonly mass: 30; readonly weight: 31; readonly sum: 32; readonly splat: 33; }>`                                                                                                                                                                                                                                                                                                                     | Maps each parameter and local of the kernel's `attend` function to its local index.                                      |
+| `headRecordContract`  | const | `import("@orkestrel/contract").ContractInterface<Readonly<{ base: string; depth: number; pooling: "mean"; signature: string; labels: readonly string[]; calibration: Readonly<{ temperature: number; bias: readonly number[]; } & {}>; dataset: string; seed: number; metrics: { readonly [k: string]: number; }; } & {}>>`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Admits a head file's owned `orkestrel.*` record whole: every member `HeadRecord` declares, and no other.                 |
+
+### GGUF reading
+
+The GGUF reader, from the header down to one value, from [`helpers.ts`](../src/core/helpers.ts):
+
+| Name                   | Kind     | Signature                                                                                                                           | Summary                                                                                                                         |
+| ---------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `readGGUF`             | function | `(source: ByteSourceInterface, signal?: AbortSignal) => Promise<GGUFHeader>`                                                        | Reads a GGUF header through a byte source, reading only the prefix the header spans.                                            |
+| `readGGUFPrefix`       | function | `(source: ByteSourceInterface, length: number, signal?: AbortSignal) => Promise<GGUFHeader>`                                        | Reads a GGUF header through a byte source, starting from a given prefix length.                                                 |
+| `readGGUFHeader`       | function | `(bytes: Uint8Array, size?: number) => GGUFHeader`                                                                                  | Reads a GGUF header from bytes that start at the file's first byte.                                                             |
+| `readGGUFTensor`       | function | `(source: ByteSourceInterface, header: GGUFHeader, tensor: GGUFTensor, signal?: AbortSignal) => Promise<Float32Array<ArrayBuffer>>` | Reads one tensor of a GGUF file through a byte source and widens it to 32-bit floats.                                           |
+| `readNamedTensor`      | function | `(bytes: Uint8Array, header: GGUFHeader, name: string, dimensions: readonly number[]) => Float32Array<ArrayBuffer>`                 | Reads one named tensor of a GGUF file held in memory, refusing a missing tensor or one of other extents with the `FORMAT` code. |
+| `readGGUFMetadata`     | function | `(view: DataView, offset: number, count: number, size: number) => readonly [metadata: ReadonlyMap<string, GGUFValue>, end: number]` | Reads a GGUF header's metadata entries: each a key string, an encoding identifier, and a value.                                 |
+| `readGGUFValue`        | function | `(view: DataView, offset: number, code: number, size: number) => readonly [value: GGUFValue, end: number]`                          | Reads one GGUF metadata value of a stored encoding identifier.                                                                  |
+| `readGGUFArray`        | function | `(view: DataView, offset: number, size: number) => readonly [value: GGUFValue, end: number]`                                        | Reads one GGUF array value: its element encoding, its 64-bit count, then its elements.                                          |
+| `readGGUFString`       | function | `(view: DataView, offset: number, size: number) => readonly [text: string, end: number]`                                            | Reads one GGUF string: a 64-bit byte length, then that many bytes of UTF-8.                                                     |
+| `readGGUFStrings`      | function | `(view: DataView, offset: number, count: number, size: number) => readonly [texts: readonly string[], end: number]`                 | Reads a run of GGUF strings laid end to end.                                                                                    |
+| `readGGUFNumber`       | function | `(view: DataView, offset: number, encoding: GGUFNumberEncoding) => number`                                                          | Reads one GGUF number of a fixed-width encoding a JavaScript number holds exactly.                                              |
+| `readGGUFBoolean`      | function | `(view: DataView, offset: number) => boolean`                                                                                       | Reads one GGUF boolean byte, refusing every byte but 0 and 1.                                                                   |
+| `readGGUFCount`        | function | `(view: DataView, offset: number, limit: number) => number`                                                                         | Reads a GGUF 64-bit count or length and refuses one larger than the bytes left could hold.                                      |
+| `readGGUFTensorRecord` | function | `(view: DataView, offset: number, size: number) => readonly [tensor: GGUFTensor, end: number]`                                      | Reads one GGUF tensor record: its name, its dimension count and extents, its format identifier, and its data offset.            |
+| `readGGUFTensors`      | function | `(view: DataView, offset: number, count: number, size: number) => readonly [tensors: readonly GGUFTensor[], end: number]`           | Reads a GGUF header's run of tensor records.                                                                                    |
+| `checkBytes`           | function | `(view: DataView, offset: number, length: number) => void`                                                                          | Checks that a header buffer holds a span of bytes.                                                                              |
+| `extractTruncation`    | function | `(error: unknown) => number \| undefined`                                                                                           | Extracts the byte a truncated-header refusal needs the header to reach.                                                         |
+| `findGGUFEncoding`     | function | `(code: number) => GGUFEncoding \| undefined`                                                                                       | Finds the GGUF metadata encoding a file stores under a numeric identifier.                                                      |
+| `findGGUFFormat`       | function | `(code: number) => GGUFFormat \| undefined`                                                                                         | Finds the tensor format a file stores under a numeric `ggml_type` identifier.                                                   |
+| `resolveAlignment`     | function | `(value: GGUFValue \| undefined) => number \| undefined`                                                                            | Resolves the tensor-data alignment a `general.alignment` value sets.                                                            |
+| `alignOffset`          | function | `(offset: number, alignment: number) => number`                                                                                     | Returns the smallest multiple of an alignment at or above an offset.                                                            |
+| `computeElements`      | function | `(dimensions: readonly number[]) => number`                                                                                         | Computes the number of elements a tensor of the given extents holds.                                                            |
+| `computeTensorBytes`   | function | `(tensor: GGUFTensor) => number`                                                                                                    | Computes the number of bytes a tensor's data occupies.                                                                          |
+| `widenHalf`            | function | `(bits: number) => number`                                                                                                          | Widens one IEEE 754 half-precision value to a JavaScript number.                                                                |
+| `widenTensor`          | function | `(bytes: Uint8Array, format: GGUFFormat) => Float32Array<ArrayBuffer>`                                                              | Widens a tensor's little-endian data of a stored format into 32-bit floats.                                                     |
+
+### GGUF writing
+
+The GGUF builder and its encoders, from [`helpers.ts`](../src/core/helpers.ts):
+
+| Name                | Kind     | Signature                                                                                                                 | Summary                                                                                                                |
+| ------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `buildGGUF`         | function | `(metadata: ReadonlyMap<string, GGUFValue>, tensors: readonly GGUFTensor[], data: Uint8Array) => Uint8Array<ArrayBuffer>` | Builds the bytes of a GGUF file from its metadata, its tensor records, and its tensor data.                            |
+| `checkGGUFTensors`  | function | `(tensors: readonly GGUFTensor[], size: number, alignment: number) => void`                                               | Checks the tensor records a GGUF file will carry against the data they index.                                          |
+| `encodeGGUFValue`   | function | `(value: GGUFValue) => Uint8Array<ArrayBuffer>`                                                                           | Encodes one GGUF metadata value: its encoding identifier, then its payload.                                            |
+| `encodeGGUFArray`   | function | `(value: Extract<GGUFValue, { readonly encoding: 'array'; }>) => Uint8Array<ArrayBuffer>`                                 | Encodes a GGUF array value's payload: its element encoding identifier, its 64-bit count, and its elements.             |
+| `encodeGGUFString`  | function | `(text: string) => Uint8Array<ArrayBuffer>`                                                                               | Encodes one GGUF string: its 64-bit UTF-8 byte length, then its UTF-8 bytes.                                           |
+| `encodeGGUFNumbers` | function | `(encoding: GGUFNumberEncoding, values: readonly number[]) => Uint8Array<ArrayBuffer>`                                    | Encodes numbers in one GGUF number encoding, little-endian, end to end.                                                |
+| `encodeGGUFBigInts` | function | `(encoding: GGUFBigIntEncoding, values: readonly bigint[]) => Uint8Array<ArrayBuffer>`                                    | Encodes 64-bit integers in one GGUF 64-bit encoding, little-endian, end to end.                                        |
+| `encodeGGUFTensor`  | function | `(tensor: GGUFTensor) => Uint8Array<ArrayBuffer>`                                                                         | Encodes one GGUF tensor record: its name, its dimension count and extents, its format identifier, and its data offset. |
+| `checkGGUFNumber`   | function | `(encoding: GGUFNumberEncoding, value: number) => void`                                                                   | Checks that a number fits a GGUF number encoding.                                                                      |
+| `joinBytes`         | function | `(parts: readonly Uint8Array[]) => Uint8Array<ArrayBuffer>`                                                               | Joins byte arrays end to end into one fresh array.                                                                     |
+
+### Metadata readers
+
+The typed readers of foreign base metadata, from [`helpers.ts`](../src/core/helpers.ts):
+
+| Name                   | Kind     | Signature                                                                                   | Summary                                                                                  |
+| ---------------------- | -------- | ------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `readArchitecture`     | function | `(metadata: ReadonlyMap<string, GGUFValue>) => Architecture`                                | Reads a Llama-style decoder's shape from a base file's `llama.*` metadata.               |
+| `requireMetadata`      | function | `<T>(value: T \| undefined, key: string) => T`                                              | Throws a learn error with the `FORMAT` code naming a required metadata key a file lacks. |
+| `readMetadataInteger`  | function | `(metadata: ReadonlyMap<string, GGUFValue>, key: string) => number \| undefined`            | Reads a metadata value stored in an integer encoding.                                    |
+| `readMetadataNumber`   | function | `(metadata: ReadonlyMap<string, GGUFValue>, key: string) => number \| undefined`            | Reads a metadata value stored in a number encoding, integer or float.                    |
+| `readMetadataString`   | function | `(metadata: ReadonlyMap<string, GGUFValue>, key: string) => string \| undefined`            | Reads a metadata value stored as a string.                                               |
+| `readMetadataBoolean`  | function | `(metadata: ReadonlyMap<string, GGUFValue>, key: string) => boolean \| undefined`           | Reads a metadata value stored as a boolean.                                              |
+| `readMetadataStrings`  | function | `(metadata: ReadonlyMap<string, GGUFValue>, key: string) => readonly string[] \| undefined` | Reads a metadata value stored as an array of strings.                                    |
+| `readMetadataIntegers` | function | `(metadata: ReadonlyMap<string, GGUFValue>, key: string) => readonly number[] \| undefined` | Reads a metadata value stored as an array of integers.                                   |
+
+### Head records and head files
+
+The head record's reader, writer, and contract checks, and the head file's weights, from
+[`helpers.ts`](../src/core/helpers.ts):
+
+| Name                   | Kind     | Signature                                                                                                           | Summary                                                                                                                                 |
+| ---------------------- | -------- | ------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `buildHeadGGUF`        | function | `(record: HeadRecord, weights: HeadWeights) => Uint8Array<ArrayBuffer>`                                             | Builds the bytes of a head file: its owned `orkestrel.*` record and its weights.                                                        |
+| `headRecordToMetadata` | function | `(record: HeadRecord) => ReadonlyMap<string, GGUFValue>`                                                            | Projects an owned head record into the `orkestrel.*` metadata a head file carries.                                                      |
+| `readHeadRecord`       | function | `(metadata: ReadonlyMap<string, GGUFValue>) => HeadRecord`                                                          | Reads and admits a head file's owned `orkestrel.*` record from its metadata.                                                            |
+| `admitHeadRecord`      | function | `(value: unknown) => HeadRecord`                                                                                    | Admits an owned head record whole against its contract and its cross-member invariants.                                                 |
+| `nestEntries`          | function | `(entries: ReadonlyArray<readonly [path: readonly string[], value: unknown]>) => Readonly<Record<string, unknown>>` | Nests dotted-path entries into a record tree: each path's first segment keys a member, and the remaining segments key members below it. |
+| `readHeadWeights`      | function | `(bytes: Uint8Array, header: GGUFHeader, labels: number) => HeadWeights`                                            | Reads a head file's weights, held in memory, for a label count.                                                                         |
+| `checkHeadWeights`     | function | `(weights: HeadWeights, labels: number) => void`                                                                    | Refuses head weights that do not fit a label count, with the `ARGUMENT` code.                                                           |
+
+### Base import
+
+The importer of Hugging Face checkpoints and its readers, from [`helpers.ts`](../src/core/helpers.ts):
+
+| Name                     | Kind     | Signature                                                                                                                                | Summary                                                                                                                                   |
+| ------------------------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `importBase`             | function | `(weights: Uint8Array, tokenizer: string, config: string) => Uint8Array<ArrayBuffer>`                                                    | Imports a Hugging Face Llama base model saved as one safetensors file into the bytes of a GGUF base file.                                 |
+| `importShards`           | function | `(index: string, shards: ReadonlyMap<string, Uint8Array>, tokenizer: string, config: string) => Uint8Array<ArrayBuffer>`                 | Imports a Hugging Face Llama base model saved as shards beside a `model.safetensors.index.json` into the bytes of a GGUF base file.       |
+| `importTensors`          | function | `(tensors: readonly CheckpointTensor[], tokenizer: string, config: string) => Uint8Array<ArrayBuffer>`                                   | Imports the tensors of a Hugging Face Llama checkpoint into the bytes of a GGUF base file.                                                |
+| `readCheckpoint`         | function | `(weights: Uint8Array) => readonly CheckpointTensor[]`                                                                                   | Reads every tensor of one safetensors checkpoint file, with a view of its data.                                                           |
+| `readShards`             | function | `(index: string, shards: ReadonlyMap<string, Uint8Array>) => readonly CheckpointTensor[]`                                                | Reads every tensor of a sharded safetensors checkpoint through its `model.safetensors.index.json`.                                        |
+| `readSafetensors`        | function | `(bytes: Uint8Array) => readonly [tensors: readonly GGUFTensor[], offset: number]`                                                       | Reads a safetensors file's header into tensor records of the formats the runtime reads.                                                   |
+| `readSafetensorsEntry`   | function | `(name: string, entry: unknown, available: number) => GGUFTensor`                                                                        | Reads one safetensors header entry into a tensor record.                                                                                  |
+| `dropTensors`            | function | `(tensors: readonly CheckpointTensor[], patterns: readonly RegExp[]) => readonly CheckpointTensor[]`                                     | Drops the checkpoint tensors whose name matches any of the patterns, keeping the rest in order.                                           |
+| `matchesTensor`          | function | `(one: CheckpointTensor, two: CheckpointTensor) => boolean`                                                                              | Checks whether two checkpoint tensors hold the same values at the same extents.                                                           |
+| `listLlamaTensors`       | function | `(architecture: Architecture, tied: boolean) => ReadonlyArray<readonly [source: string, target: string, dimensions: readonly number[]]>` | Lists the tensors of a Hugging Face Llama checkpoint in GGUF order, each with its Hugging Face name, its GGUF name, and its GGUF extents. |
+| `computeLlamaDimensions` | function | `(suffix: string, architecture: Architecture) => readonly number[]`                                                                      | Computes the GGUF extents, innermost first, of one Llama tensor from its GGUF name suffix.                                                |
+| `interleaveRotary`       | function | `(bytes: Uint8Array, heads: number, row: number) => Uint8Array<ArrayBuffer>`                                                             | Reorders a rotary projection's rows from the Hugging Face half-split layout to the interleaved layout llama.cpp's GGUF files hold.        |
+| `configToMetadata`       | function | `(config: string) => ReadonlyMap<string, GGUFValue>`                                                                                     | Projects a Hugging Face Llama `config.json` into the `general.*`, `llama.*`, and special-token metadata of a GGUF base file.              |
+| `tokenizerToMetadata`    | function | `(tokenizer: string) => ReadonlyMap<string, GGUFValue>`                                                                                  | Projects a byte-level BPE `tokenizer.json` into the `tokenizer.ggml.*` metadata of a GGUF base file.                                      |
+| `readTokenizerPre`       | function | `(json: Readonly<Record<string, unknown>>) => string`                                                                                    | Reads the pre-tokenizer a `tokenizer.json` declares and names the `tokenizer.ggml.pre` value llama.cpp gives it.                          |
+| `readMerges`             | function | `(value: unknown) => readonly string[]`                                                                                                  | Reads a BPE merge list in either the `"a b"` string form or the `["a", "b"]` pair form.                                                   |
+| `readJSONRecord`         | function | `(text: string, subject: string) => Readonly<Record<string, unknown>>`                                                                   | Reads JSON text whose root is an object.                                                                                                  |
+| `readJSONMember`         | function | `<T>(record: Readonly<Record<string, unknown>>, key: string, guard: (value: unknown) => value is T, subject: string) => T`               | Reads one member of a JSON object and checks it against a guard.                                                                          |
+| `checkJSONMember`        | function | `(record: Readonly<Record<string, unknown>>, key: string, predicate: (value: unknown) => boolean, subject: string) => void`              | Checks one member of a JSON object against a predicate the importer requires it to meet.                                                  |
+
+### Tokenizer helpers
+
+The byte-level BPE steps the tokenizer composes, from [`helpers.ts`](../src/core/helpers.ts):
+
+| Name               | Kind     | Signature                                                                                                              | Summary                                                                                      |
+| ------------------ | -------- | ---------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `buildByteTable`   | function | `() => readonly string[]`                                                                                              | Builds GPT-2's byte-level alphabet: the character that stands for each byte value.           |
+| `matchesPrintable` | function | `(byte: number) => boolean`                                                                                            | Checks whether a byte value stands for itself in GPT-2's byte-level alphabet.                |
+| `splitPieces`      | function | `(text: string, pattern: RegExp) => readonly string[]`                                                                 | Splits text into the pieces a pattern matches and the non-empty gaps between them, in order. |
+| `findMergePair`    | function | `(symbols: readonly string[], ranks: ReadonlyMap<string, number>) => number \| undefined`                              | Finds the adjacent pair of symbols a BPE merge list ranks first, leftmost on a tie.          |
+| `mergeSymbols`     | function | `(symbols: readonly string[], ranks: ReadonlyMap<string, number>) => readonly string[]`                                | Merges a word's symbols by a BPE merge list until no adjacent pair has a rank.               |
+| `escapePattern`    | function | `(text: string) => string`                                                                                             | Escapes text so a regular expression matches it literally.                                   |
+| `checkVocabulary`  | function | `(tokens: readonly string[], types: readonly number[], merges: readonly string[], begin: number \| undefined) => void` | Checks a byte-level BPE vocabulary for what encoding and decoding rely on.                   |
+
+### WebAssembly assembler
+
+The module writer and the binary encoders and instruction emitters it builds on, from
+[`helpers.ts`](../src/core/helpers.ts):
+
+| Name             | Kind     | Signature                                                          | Summary                                                                                                                                       |
+| ---------------- | -------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `buildKernel`    | function | `(strict: boolean, shared: boolean) => Uint8Array<ArrayBuffer>`    | Builds the bytes of the kernel module, whose `multiply`, `attend`, and `exponentiate` exports run over the memory it imports as `env.memory`. |
+| `encodeUnsigned` | function | `(value: number) => readonly number[]`                             | Encodes a non-negative integer as unsigned LEB128 bytes, the WebAssembly binary format's form of an unsigned integer.                         |
+| `encodeSigned`   | function | `(value: number) => readonly number[]`                             | Encodes a 32-bit integer as signed LEB128 bytes, the WebAssembly binary format's form of a signed integer.                                    |
+| `encodeName`     | function | `(name: string) => readonly number[]`                              | Encodes a name as the WebAssembly binary format's length-prefixed UTF-8 vector.                                                               |
+| `encodeVector`   | function | `(entries: ReadonlyArray<readonly number[]>) => readonly number[]` | Encodes a vector of already encoded entries: their count, then each entry's bytes in order.                                                   |
+| `encodeSection`  | function | `(id: number, content: readonly number[]) => readonly number[]`    | Encodes a module section: its id, its byte length, then its content.                                                                          |
+| `encodeFloat32`  | function | `(value: number) => readonly number[]`                             | Encodes a number as the four little-endian bytes of its nearest single-precision value.                                                       |
+| `encodeFloat64`  | function | `(value: number) => readonly number[]`                             | Encodes a number as the eight little-endian bytes of its double-precision value.                                                              |
+| `emitSimd`       | function | `(opcode: number) => readonly number[]`                            | Emits one SIMD instruction: the prefix byte, then the opcode as an unsigned LEB128 integer.                                                   |
+| `emitGet`        | function | `(index: number) => readonly number[]`                             | Emits `local.get` of one local.                                                                                                               |
+| `emitSet`        | function | `(index: number) => readonly number[]`                             | Emits `local.set` of one local.                                                                                                               |
+| `emitConstant`   | function | `(value: number) => readonly number[]`                             | Emits `i32.const` of one integer.                                                                                                             |
+| `emitFloat64`    | function | `(value: number) => readonly number[]`                             | Emits `f64.const` of one number.                                                                                                              |
+| `emitOffset`     | function | `(index: number, value: number) => readonly number[]`              | Emits a local plus a constant onto the stack, leaving out the add when the constant is zero.                                                  |
+| `emitIncrement`  | function | `(index: number, value: number) => readonly number[]`              | Emits a local increased in place by a constant.                                                                                               |
+| `emitAddress`    | function | `(base: number, offset: number) => readonly number[]`              | Emits the sum of two locals onto the stack.                                                                                                   |
+| `emitZero`       | function | `() => readonly number[]`                                          | Emits a `v128` constant of sixteen zero bytes.                                                                                                |
+| `emitLoad`       | function | `() => readonly number[]`                                          | Emits `v128.load` with a 4-byte alignment hint and no offset.                                                                                 |
+| `emitStore`      | function | `() => readonly number[]`                                          | Emits `v128.store` with a 4-byte alignment hint and no offset.                                                                                |
+| `emitLane`       | function | `(sum: number, lane: number) => readonly number[]`                 | Emits one lane of an `f32x4` local as an `f32` on the stack.                                                                                  |
+| `emitReduce`     | function | `(sum: number) => readonly number[]`                               | Emits the horizontal sum of an `f32x4` local as one `f32`: (lane 0 + lane 1) + (lane 2 + lane 3).                                             |
+
+The emitters of the kernel's function bodies, from the same file:
+
+| Name               | Kind     | Signature                                                                                                           | Summary                                                                                                                                                                           |
+| ------------------ | -------- | ------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `emitLoop`         | function | `(exit: readonly number[], body: readonly number[]) => readonly number[]`                                           | Emits a loop that ends once its exit condition holds: a block around a loop whose head branches out when the condition's `i32` is not zero, then runs the body and branches back. |
+| `emitMultiplyAdd`  | function | `(strict: boolean, left: readonly number[], right: readonly number[], sum: readonly number[]) => readonly number[]` | Emits one multiply-add of three `f32x4` operand sequences, `left * right + sum`, left on the stack.                                                                               |
+| `emitWeight`       | function | `(band: number) => readonly number[]`                                                                               | Emits the load of four weight columns of one band row into that row's lane local.                                                                                                 |
+| `emitInput`        | function | `(group: number) => readonly number[]`                                                                              | Emits the load of four input columns of one group token into the value local.                                                                                                     |
+| `emitAccumulate`   | function | `(strict: boolean, band: number, group: number) => readonly number[]`                                               | Emits `sum += lane * value` for the accumulator of one band row and one group token.                                                                                              |
+| `emitResult`       | function | `(band: number, group: number) => readonly number[]`                                                                | Emits the store of one accumulator to `output[(token + group) * rows + row + band]`.                                                                                              |
+| `emitReduction`    | function | `(strict: boolean, height: number, width: number) => readonly number[]`                                             | Emits the reduction loop of one register tile, which walks the input bytes from 0 to `limit` in steps of four columns.                                                            |
+| `emitGroups`       | function | `(strict: boolean, height: number, width: number) => readonly number[]`                                             | Emits the loop over the current tile's groups of `width` tokens for a band of `height` rows.                                                                                      |
+| `emitBands`        | function | `(strict: boolean, height: number) => readonly number[]`                                                            | Emits the loop over the share's bands of `height` rows for the current tile.                                                                                                      |
+| `emitMultiply`     | function | `(strict: boolean) => readonly number[]`                                                                            | Emits the whole body of the kernel's `multiply` function, length-prefixed.                                                                                                        |
+| `emitDot`          | function | `(strict: boolean) => readonly number[]`                                                                            | Emits one query-key dot product of the current item and position into the `score` local, scaled.                                                                                  |
+| `emitItem`         | function | `(strict: boolean) => readonly number[]`                                                                            | Emits the body of one attention item: its pointers, the peak score, the weighted sum of values written to the output row, and the division by the softmax mass.                   |
+| `emitPointer`      | function | `(base: number, width: number) => readonly number[]`                                                                | Emits the byte address of the current item's head in a row-major activation: `base + ((token * width + index * head) << 2)`.                                                      |
+| `emitGroupRow`     | function | `(base: number) => readonly number[]`                                                                               | Emits the byte address of the current item's key-value group within the first cache row: `base + ((group * head) << 2)`.                                                          |
+| `emitSweep`        | function | `(body: readonly number[]) => readonly number[]`                                                                    | Emits a loop that runs a body once per four lanes of the current head, with the `lane` local holding the byte offset from 0 up to the head's width.                               |
+| `emitPosition`     | function | `(strict: boolean) => readonly number[]`                                                                            | Emits one position's step of the attention sum: its score, its softmax weight, the weight added to the mass, and the weighted value row added to the output row.                  |
+| `emitAttend`       | function | `(strict: boolean) => readonly number[]`                                                                            | Emits the whole body of the kernel's `attend` function, length-prefixed.                                                                                                          |
+| `emitPower`        | function | `(exponent: readonly number[]) => readonly number[]`                                                                | Emits the exact power of two whose `i32` exponent the given instructions leave on the stack, as an `f64`.                                                                         |
+| `emitExponentiate` | function | `() => readonly number[]`                                                                                           | Emits the whole body of the kernel's `exponentiate` function, length-prefixed: the arithmetic exponential `exponentiate` computes, operation for operation.                       |
+
+### Kernels and memory layout
+
+The arithmetic exponential, the kernel arguments and checks, and the memory layout, from
+[`helpers.ts`](../src/core/helpers.ts):
+
+| Name                      | Kind     | Signature                                                                                                                                                   | Summary                                                                                                                                                            |
+| ------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `exponentiate`            | function | `(value: number) => number`                                                                                                                                 | Computes e raised to a number from arithmetic alone, with the same bits on every host.                                                                             |
+| `computePower`            | function | `(exponent: number) => number`                                                                                                                              | Returns the exact power of two of an integer exponent from -1074 to 1023.                                                                                          |
+| `buildMultiplyArguments`  | function | `(context: ExecutorContext, command: MultiplyCommand) => readonly [number, number, number, number, number, number, number]`                                 | Builds the `multiply` export's arguments for a command, every one but the share, refusing a command the memory cannot hold with the `ARGUMENT` code.               |
+| `buildAttendArguments`    | function | `(context: ExecutorContext, command: AttendCommand) => readonly [ number, number, number, number, number, number, number, number, number, number, number ]` | Builds the `attend` export's arguments for a command, every one but the share, refusing a command outside the context's layers and limit with the `ARGUMENT` code. |
+| `readExport`              | function | `(instance: WebAssembly.Instance, name: string) => AnyFunction`                                                                                             | Reads one function export of a kernel instance, refusing a missing one with the `ARGUMENT` code.                                                                   |
+| `checkContext`            | function | `(context: ExecutorContext) => void`                                                                                                                        | Refuses an executor context the kernels cannot run, with the `ARGUMENT` code.                                                                                      |
+| `checkForward`            | function | `(tokens: readonly number[], depth: number, architecture: Architecture, limit: number) => void`                                                             | Refuses a forward the backbone cannot run, with the `ARGUMENT` code.                                                                                               |
+| `computeHead`             | function | `(architecture: Architecture) => number`                                                                                                                    | Computes the width of one attention head: the residual width over the query heads.                                                                                 |
+| `computeProjection`       | function | `(architecture: Architecture) => number`                                                                                                                    | Computes the width of one row of the fused query, key, and value projection.                                                                                       |
+| `computeWeightLength`     | function | `(architecture: Architecture) => number`                                                                                                                    | Computes the number of weight elements a Llama-style decoder holds, however a forward arranges them.                                                               |
+| `computeCacheOffset`      | function | `(architecture: Architecture) => number`                                                                                                                    | Computes the element offset of the key-value cache in the kernel memory.                                                                                           |
+| `computeActivationOffset` | function | `(architecture: Architecture, limit: number) => number`                                                                                                     | Computes the element offset of the activations in the kernel memory.                                                                                               |
+| `computeMemoryLayout`     | function | `(architecture: Architecture, limit: number) => MemoryLayout`                                                                                               | Computes where every region of the kernel memory sits for a decoder shape and a state limit.                                                                       |
+| `computeRotaryTable`      | function | `(architecture: Architecture, limit: number) => Float64Array<ArrayBuffer>`                                                                                  | Computes the rotary position table: the cosine and the sine of each position's angle for each pair of a head.                                                      |
+| `writeWeights`            | function | `(memory: WebAssembly.Memory, bytes: Uint8Array, header: GGUFHeader, architecture: Architecture, layout: MemoryLayout) => void`                             | Writes a Llama base file's weights into the kernel memory at the offsets a layout names, widened to 32-bit floats.                                                 |
+
+The TypeScript reference kernels, from the same file:
+
+| Name           | Kind     | Signature                                                                                                                                                                                                                                                         | Summary                                                                                                                     |
+| -------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `multiplyRows` | function | `(memory: WebAssembly.Memory, weights: number, input: number, output: number, rows: number, columns: number, count: number, reach: number, start: number, end: number) => void`                                                                                   | Runs the TypeScript reference matrix multiply over a share of weight rows, writing each result into the WebAssembly memory. |
+| `attendRows`   | function | `(memory: WebAssembly.Memory, strict: boolean, queries: number, keys: number, values: number, output: number, past: number, heads: number, ratio: number, head: number, projection: number, span: number, dimension: number, start: number, end: number) => void` | Runs the TypeScript reference causal attention over a share of items, writing each output row into the WebAssembly memory.  |
+
+### Threads
+
+The share arithmetic, the thread checks, and the cooperative yield, from
+[`helpers.ts`](../src/core/helpers.ts):
+
+| Name                | Kind     | Signature                                                              | Summary                                                                                                                                                   |
+| ------------------- | -------- | ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `computeShare`      | function | `(total: number, index: number, size: number, band: number) => number` | Computes where one thread's share of a range starts, in whole bands, so that each thread holds an equal number of bands give or take one.                 |
+| `checkShare`        | function | `(start: number, end: number, total: number) => void`                  | Refuses a share that is not a range of whole units within `[0, total]`, with the `ARGUMENT` code.                                                         |
+| `matchesCount`      | function | `(value: number, floor: number) => boolean`                            | Checks whether a value is a safe integer at least as large as a floor.                                                                                    |
+| `checkSignal`       | function | `(signal: AbortSignal \| undefined, subject: string) => void`          | Refuses work whose signal has already aborted, with the `ABORT` code and the signal's reason as its cause.                                                |
+| `resolveThreadSize` | function | `(size: number \| undefined, processors: number) => number`            | Resolves a thread host's size from its option and the host's logical processors, refusing a size that is not a positive integer with the `ARGUMENT` code. |
+| `matchesReady`      | function | `(reply: unknown) => boolean`                                          | Checks whether a worker's reply reports it ready.                                                                                                         |
+| `renderThreadFault` | function | `(reply: unknown) => string`                                           | Renders the reason a worker's reply gives for failing to start, capped at 500 characters.                                                                 |
+| `wrapThreadError`   | function | `(error: unknown, signal: AbortSignal \| undefined) => LearnError`     | Wraps a failure of a thread host's start in a learn error: an `ABORT` when the caller's signal aborted, and a `THREAD` otherwise.                         |
+| `yieldTurn`         | function | `() => Promise<void>`                                                  | Resolves in a later task of the host's event loop, after every queued microtask has run, so long work lets messages, aborts, and other tasks through.     |
+
+### Judge helpers and digests
+
+The request admission, the question signature, and the answer projection, from
+[`helpers.ts`](../src/core/helpers.ts):
+
+| Name                | Kind     | Signature                                                                                                                         | Summary                                                                                                                           |
+| ------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `computeSignature`  | function | `(question: JudgeQuestion) => Promise<Digest>`                                                                                    | Computes a judge question's signature: the SHA-256 digest of its canonical content's UTF-8 bytes.                                 |
+| `renderQuestion`    | function | `(question: JudgeQuestion) => string`                                                                                             | Renders a judge question's canonical content: the text whose digest is its signature.                                             |
+| `digestBytes`       | function | `(bytes: Uint8Array<ArrayBuffer>) => Promise<Digest>`                                                                             | Computes the SHA-256 digest of bytes through `crypto.subtle`, as lowercase hexadecimal.                                           |
+| `admitJudgeRequest` | function | `(request: JudgeRequest) => readonly [ state: string, questions: ReadonlyArray<readonly [id: string, question: JudgeQuestion]> ]` | Admits a judge request before inference: its state as the text a tokenizer reads, and owned copies of its questions in key order. |
+| `matchesHeadLabels` | function | `(question: JudgeQuestion, labels: readonly string[]) => boolean`                                                                 | Checks whether a head's labels are exactly a judge question's candidate keys, in any order.                                       |
+| `buildHeadAnswer`   | function | `(question: JudgeQuestion, labels: readonly string[], probabilities: readonly number[]) => JudgeAnswer`                           | Builds a judge answer from a head's distribution over its labels.                                                                 |
+
+### Byte-source helpers
+
+The range check, the source error, and the diagnostic quoting the byte sources share, from
+[`helpers.ts`](../src/core/helpers.ts):
+
+| Name               | Kind     | Signature                                                               | Summary                                                                                                                                          |
+| ------------------ | -------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `checkRead`        | function | `(offset: number, length: number, size: number) => void`                | Checks a byte range against the size of the file it reads.                                                                                       |
+| `buildSourceError` | function | `(cause: unknown, message: string, signal?: AbortSignal) => LearnError` | Builds the learn error a byte source raises for a host failure.                                                                                  |
+| `renderQuoted`     | function | `(text: string) => string`                                              | Renders untrusted text for a diagnostic: JSON-encoded and capped at 64 UTF-16 code units, so malformed input cannot fake or balloon the message. |
+
+### Node face
+
+The Node adapters, published through `@orkestrel/learn/server`, from
+[`factories.ts`](../src/server/factories.ts), [`FileSource.ts`](../src/server/sources/FileSource.ts),
+[`NodeThreadHost.ts`](../src/server/hosts/NodeThreadHost.ts), and
+[`constants.ts`](../src/server/constants.ts):
+
+| Name                   | Kind     | Signature                                                            | Summary                                                                                         |
+| ---------------------- | -------- | -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `createFileSource`     | function | `(path: string \| URL, signal?: AbortSignal) => Promise<FileSource>` | Creates a byte source over a local file, reading its size first.                                |
+| `createNodeThreadHost` | function | `(options?: ThreadHostOptions) => ThreadHostInterface`               | Creates a thread host over `node:worker_threads`.                                               |
+| `FileSource`           | class    | `new (path: string \| URL, size: number) => ByteSourceInterface`     | Reads a model file from the local file system through `node:fs`.                                |
+| `NodeThreadHost`       | class    | `new (options?: ThreadHostOptions) => ThreadHostInterface`           | Starts, waits on, and destroys `node:worker_threads` workers for a thread executor.             |
+| `NODE_THREAD_SOURCE`   | const    | `string`                                                             | Holds the JavaScript source every `node:worker_threads` worker of a `NodeThreadHost` evaluates. |
+
+### Browser face
+
+The browser adapters, published through `@orkestrel/learn/browser`, from
+[`factories.ts`](../src/browser/factories.ts), [`HTTPSource.ts`](../src/browser/sources/HTTPSource.ts),
+[`WebThreadHost.ts`](../src/browser/hosts/WebThreadHost.ts), [`types.ts`](../src/browser/types.ts),
+[`constants.ts`](../src/browser/constants.ts), [`parsers.ts`](../src/browser/parsers.ts), and
+[`helpers.ts`](../src/browser/helpers.ts):
+
+| Name                    | Kind      | Signature                                                                                                                    | Summary                                                                                                                                      |
+| ----------------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `createHTTPSource`      | function  | `(url: string \| URL, options?: HTTPSourceOptions) => Promise<HTTPSource>`                                                   | Creates a byte source over a file at a URL, reading its size from a one-byte range request.                                                  |
+| `createWebThreadHost`   | function  | `(options?: ThreadHostOptions) => ThreadHostInterface`                                                                       | Creates a thread host over Web Workers, which starts only on a cross-origin isolated page.                                                   |
+| `HTTPSource`            | class     | `new (url: string \| URL, size: number, options?: HTTPSourceOptions) => ByteSourceInterface`                                 | Reads a model file over HTTP, one byte-range request per read.                                                                               |
+| `WebThreadHost`         | class     | `new (options?: ThreadHostOptions) => ThreadHostInterface`                                                                   | Starts, waits on, and destroys Web Workers for a thread executor on a cross-origin isolated page.                                            |
+| `HTTPSourceOptions`     | interface | `{ headers?, fetch?, signal? }`                                                                                              | Configures a byte source that reads a model file through HTTP range requests.                                                                |
+| `WEB_THREAD_SOURCE`     | const     | `string`                                                                                                                     | Holds the JavaScript source every Web Worker of a `WebThreadHost` runs.                                                                      |
+| `CONTENT_RANGE_PATTERN` | const     | `RegExp`                                                                                                                     | Holds the pattern a satisfied byte-range response's `Content-Range` header matches: the first and last byte sent and the file's full length. |
+| `parseContentRange`     | function  | `(value: string \| null) => readonly [first: number, last: number, size: number] \| undefined`                               | Parses a `Content-Range` header of a satisfied byte-range response.                                                                          |
+| `buildRangeHeaders`     | function  | `(headers: Readonly<Record<string, string>> \| undefined, first: number, last: number) => Readonly<Record<string, string>>`  | Builds the headers of one byte-range request: the caller's headers, without any `range` header of theirs, plus the range.                    |
+| `requestRange`          | function  | `(fetcher: typeof fetch, url: string, headers: Readonly<Record<string, string>>, signal?: AbortSignal) => Promise<Response>` | Sends one byte-range request and returns the response, mapping a failure to a learn error.                                                   |
+| `readResponseBytes`     | function  | `(response: Response, signal?: AbortSignal) => Promise<Uint8Array<ArrayBuffer>>`                                             | Reads a response's whole body, mapping a failure to a learn error.                                                                           |
+
+## Methods
+
+The public methods of each behavioral interface, and of each public class that implements an interface of another name or of no local declaration, one table per type.
+
+#### `ByteSourceInterface`
+
+| Method | Returns                            | Summary                                    |
+| ------ | ---------------------------------- | ------------------------------------------ |
+| `read` | `Promise<Uint8Array<ArrayBuffer>>` | Reads `length` bytes starting at `offset`. |
+
+#### `TokenizerInterface`
+
+| Method   | Returns             | Summary                      |
+| -------- | ------------------- | ---------------------------- |
+| `encode` | `readonly number[]` | Encodes text into token ids. |
+| `decode` | `string`            | Decodes token ids into text. |
+
+#### `ExecutorInterface`
+
+| Method     | Returns         | Summary                                                                                                             |
+| ---------- | --------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `start`    | `Promise<void>` | Starts the executor's threads over a context's memory and kernel.                                                   |
+| `multiply` | `void`          | Runs a matrix multiply, one share of weight rows per thread, and returns when every share is done.                  |
+| `attend`   | `void`          | Runs a causal attention pass, one share of query heads and tokens per thread, and returns when every share is done. |
+| `destroy`  | `Promise<void>` | Stops every thread and releases it.                                                                                 |
+
+#### `ThreadHostInterface`
+
+| Method    | Returns         | Summary                                                                                             |
+| --------- | --------------- | --------------------------------------------------------------------------------------------------- |
+| `start`   | `Promise<void>` | Starts every worker on a context and resolves once each reports ready.                              |
+| `wait`    | `void`          | Blocks the calling thread while `control[index]` holds `value`, for at most `timeout` milliseconds. |
+| `destroy` | `Promise<void>` | Terminates every worker.                                                                            |
+
+#### `BackboneInterface`
+
+| Method    | Returns                 | Summary                                         |
+| --------- | ----------------------- | ----------------------------------------------- |
+| `embed`   | `Promise<Float32Array>` | Embeds one state at a feature depth.            |
+| `destroy` | `Promise<void>`         | Releases the executor's threads and the memory. |
+
+#### `HeadInterface`
+
+| Method    | Returns             | Summary                                                      |
+| --------- | ------------------- | ------------------------------------------------------------ |
+| `predict` | `readonly number[]` | Predicts the calibrated distribution over the head's labels. |
+
+#### `MemorySource`
+
+| Method | Returns                            | Summary                                    |
+| ------ | ---------------------------------- | ------------------------------------------ |
+| `read` | `Promise<Uint8Array<ArrayBuffer>>` | Reads `length` bytes starting at `offset`. |
+
+#### `FileSource`
+
+| Method | Returns                            | Summary                                    |
+| ------ | ---------------------------------- | ------------------------------------------ |
+| `read` | `Promise<Uint8Array<ArrayBuffer>>` | Reads `length` bytes starting at `offset`. |
+
+#### `HTTPSource`
+
+| Method | Returns                            | Summary                                    |
+| ------ | ---------------------------------- | ------------------------------------------ |
+| `read` | `Promise<Uint8Array<ArrayBuffer>>` | Reads `length` bytes starting at `offset`. |
+
+#### `SerialExecutor`
+
+| Method     | Returns         | Summary                                                                             |
+| ---------- | --------------- | ----------------------------------------------------------------------------------- |
+| `start`    | `Promise<void>` | Binds the executor to a context's memory and kernel.                                |
+| `multiply` | `void`          | Runs a matrix multiply over every weight row on the calling thread.                 |
+| `attend`   | `void`          | Runs a causal attention pass over every query head and token on the calling thread. |
+| `destroy`  | `Promise<void>` | Releases the kernel; a second call does nothing.                                    |
+
+#### `ThreadExecutor`
+
+| Method     | Returns         | Summary                                                                                                             |
+| ---------- | --------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `start`    | `Promise<void>` | Starts the host's workers over a context's memory and kernel.                                                       |
+| `multiply` | `void`          | Runs a matrix multiply, one share of weight rows per worker, and returns when every share is done.                  |
+| `attend`   | `void`          | Runs a causal attention pass, one share of query heads and tokens per worker, and returns when every share is done. |
+| `destroy`  | `Promise<void>` | Stops every worker and destroys the host; a second call does nothing.                                               |
+
+#### `NodeThreadHost`
+
+| Method    | Returns         | Summary                                                                                                               |
+| --------- | --------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `start`   | `Promise<void>` | Starts every worker on a context and resolves once each reports ready.                                                |
+| `wait`    | `void`          | Blocks the calling thread in `Atomics.wait` while `control[index]` holds `value`, for at most `timeout` milliseconds. |
+| `destroy` | `Promise<void>` | Terminates every worker; a second call does nothing.                                                                  |
+
+#### `WebThreadHost`
+
+| Method    | Returns         | Summary                                                                                           |
+| --------- | --------------- | ------------------------------------------------------------------------------------------------- |
+| `start`   | `Promise<void>` | Starts every worker on a context and resolves once each reports ready.                            |
+| `wait`    | `void`          | Spins on `Atomics.load` while `control[index]` holds `value`, for at most `timeout` milliseconds. |
+| `destroy` | `Promise<void>` | Terminates every worker; a second call does nothing.                                              |
+
+#### `Kernel`
+
+| Method     | Returns | Summary                                                                                                                   |
+| ---------- | ------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `multiply` | `void`  | Runs a matrix multiply over weight rows `[start, end)`.                                                                   |
+| `attend`   | `void`  | Runs a causal attention pass over items `[start, end)`, where an item is a token times the query heads plus a query head. |
+
+#### `LearnJudge`
+
+| Method | Returns                | Summary                                                                            |
+| ------ | ---------------------- | ---------------------------------------------------------------------------------- |
+| `ask`  | `Promise<JudgeResult>` | Asks every question of the request about its state and returns the merged answers. |
+
+## Tests
+
+The proofs behind this guide, by subject:
+
+- [`tests/guides.test.ts`](../tests/guides.test.ts): the parity of this guide with the source, and
+  the executed flagship fences.
+- [`tests/src/core/integration.test.ts`](../tests/src/core/integration.test.ts) and
+  [`tests/src/browser/integration.test.ts`](../tests/src/browser/integration.test.ts): the strict
+  mode's committed parity digest in Node and in Chromium.
+- [`tests/src/server/integration.test.ts`](../tests/src/server/integration.test.ts): the threaded
+  backbone and judge against the serial executor, bit for bit.
+- [`tests/src/core/judges/LearnJudge.test.ts`](../tests/src/core/judges/LearnJudge.test.ts): binding,
+  refusal by key, the state limit, and abort with partial answers.
+- [`tests/src/core/heads/Head.test.ts`](../tests/src/core/heads/Head.test.ts): the head readout
+  against an independent reference.
+- [`tests/src/core/helpers.test.ts`](../tests/src/core/helpers.test.ts): the GGUF reader and builder,
+  the importer, the head records, and the assembler.
+- [`tests/service`](../tests/service): the live readings on SmolLM2-135M.
+
+## See also
+
+The guides of the packages this one builds on: [`agent.md`](agent.md) for `JudgeInterface` and its
+errors, [`contract.md`](contract.md) for the head record contract, [`codec.md`](codec.md) for the
+byte codings, and [`abort.md`](abort.md) for the signal helpers.

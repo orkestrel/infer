@@ -32,6 +32,14 @@ export class MemorySource implements ByteSourceInterface {
 		return this.#bytes.length
 	}
 
+	/**
+	 * Reads `length` bytes starting at `offset`.
+	 *
+	 * @param offset - The first byte to read
+	 * @param length - The number of bytes to read
+	 * @param signal - Cancels the read; it then rejects with the `ABORT` code
+	 * @returns A fresh array of exactly `length` bytes
+	 */
 	async read(
 		offset: number,
 		length: number,
