@@ -83,6 +83,9 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
 ## Open decisions
 
 - **D7.** The output-parameter exemption, which lets a kernel write a typed array its caller passes in. The scaffold session held it because it changes § Immutability. P1 measured it as free (0.971 to 0.997). Kernels need it only if an owning entity can't hold its own buffers, so the user rules on it when a unit shows that need.
+  - **U10 showed one need on 2026-11-19.** Widening the base straight into the weight memory would drop a temporary copy, which costs up to 110 ms of a roughly 1.3 s load, once per load. Without D7, that needs either a duplicated widener or a destination argument.
+  - **The recommendation was to keep D7 held,** with the temporary copy kept.
+  - **Scaffold 0.0.143,** drafted in another session, adds bindings exemptions only for records a function creates and fills itself. It keeps "a record a caller passed is never written", so D7 stays held.
 - **D4.** The consumer arm and the fresh read need the agent session's resources.
   - Its chat study asks no judge.
   - A memory-study arm is a planned unit in Agent after Study 0.0.28 is pinned and its version cleanup lands.
