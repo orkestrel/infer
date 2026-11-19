@@ -5,6 +5,7 @@ import {
 	computeActivationOffset,
 	computeProjection,
 	CONTROL_SLOTS,
+	KERNEL_PROGRAM,
 	SerialExecutor,
 	THREAD_OPCODES,
 	ThreadExecutor,
@@ -12,10 +13,15 @@ import {
 import { NodeThreadHost } from '@src/server'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
+	BROKEN_PROGRAM,
 	computeRelativeError,
 	createContext,
+	MALFORMED_PROGRAMS,
 	matchesBits,
 	readRegion,
+	REFUSING_PROGRAM,
+	SILENT_PROGRAM,
+	SLOT_PROGRAM,
 	TEST_ARCHITECTURE,
 } from '../../../setup.js'
 
@@ -113,7 +119,10 @@ describe('NodeThreadHost', () => {
 		const host = new NodeThreadHost({ size: 2 })
 		const control = new Int32Array(new SharedArrayBuffer((CONTROL_SLOTS.bounds + 3) * 4))
 		onTestFinished(() => host.destroy())
-		await host.start({ ...createContext({ shared: true }), control: control.buffer })
+		await host.start(KERNEL_PROGRAM, {
+			...createContext({ shared: true }),
+			control: control.buffer,
+		})
 		expect(Atomics.load(control, CONTROL_SLOTS.ready)).toBe(2)
 		Atomics.store(control, CONTROL_SLOTS.opcode, THREAD_OPCODES.stop)
 		Atomics.add(control, CONTROL_SLOTS.generation, 1)
@@ -129,7 +138,10 @@ describe('NodeThreadHost', () => {
 		const host = new NodeThreadHost({ size: 1 })
 		const control = new Int32Array(new SharedArrayBuffer((CONTROL_SLOTS.bounds + 2) * 4))
 		onTestFinished(() => host.destroy())
-		await host.start({ ...createContext({ shared: true }), control: control.buffer })
+		await host.start(KERNEL_PROGRAM, {
+			...createContext({ shared: true }),
+			control: control.buffer,
+		})
 		const values = [0, 2 ** 31 - 64, 0, 1, 4, 1, 4]
 		for (const [index, value] of values.entries()) {
 			Atomics.store(control, CONTROL_SLOTS.arguments + index, value)
@@ -164,7 +176,7 @@ describe('NodeThreadHost', () => {
 			module: requireValue(compileKernel(true, false)),
 			control: new SharedArrayBuffer((CONTROL_SLOTS.bounds + 3) * 4),
 		}
-		await expect(host.start(context)).rejects.toMatchObject({
+		await expect(host.start(KERNEL_PROGRAM, context)).rejects.toMatchObject({
 			code: 'THREAD',
 			message: expect.stringContaining('failed to start'),
 		})
@@ -178,12 +190,14 @@ describe('NodeThreadHost', () => {
 			control: new SharedArrayBuffer((CONTROL_SLOTS.bounds + 3) * 4),
 		}
 		const reason = new Error('stop')
-		await expect(host.start(context, AbortSignal.abort(reason))).rejects.toMatchObject({
+		await expect(
+			host.start(KERNEL_PROGRAM, context, AbortSignal.abort(reason)),
+		).rejects.toMatchObject({
 			code: 'ABORT',
 			cause: reason,
 		})
 		const controller = new AbortController()
-		const pending = host.start(context, controller.signal)
+		const pending = host.start(KERNEL_PROGRAM, context, controller.signal)
 		controller.abort(reason)
 		await expect(pending).rejects.toMatchObject({ code: 'ABORT', cause: reason })
 	})
@@ -194,11 +208,103 @@ describe('NodeThreadHost', () => {
 			...createContext({ shared: true }),
 			control: new SharedArrayBuffer((CONTROL_SLOTS.bounds + 2) * 4),
 		}
-		await host.start(context)
-		await expect(host.start(context)).rejects.toMatchObject({ code: 'ARGUMENT' })
+		await host.start(KERNEL_PROGRAM, context)
+		await expect(host.start(KERNEL_PROGRAM, context)).rejects.toMatchObject({ code: 'ARGUMENT' })
 		await host.destroy()
 		await host.destroy()
-		await expect(host.start(context)).rejects.toMatchObject({ code: 'DESTROYED' })
+		await expect(host.start(KERNEL_PROGRAM, context)).rejects.toMatchObject({
+			code: 'DESTROYED',
+		})
+	})
+
+	it('sizes its start bound from THREAD_TIMEOUT, or as told', () => {
+		expect(captureError(() => new NodeThreadHost({ timeout: 0 }))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { timeout: 0 },
+		})
+		expect(captureError(() => new NodeThreadHost({ timeout: 1.5 }))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		expect(new NodeThreadHost({ size: 1, timeout: 250 }).size).toBe(1)
+	})
+
+	it('runs a caller program on every worker, which writes index * size + 1 into its slot', async () => {
+		const host = new NodeThreadHost({ size: 3, timeout: 10_000 })
+		onTestFinished(() => host.destroy())
+		const control = new Int32Array(new SharedArrayBuffer(3 * 4))
+		expect(Array.from(control)).toStrictEqual([0, 0, 0])
+		await host.start(SLOT_PROGRAM, { control: control.buffer })
+		expect(Array.from(control)).toStrictEqual([1, 4, 7])
+		await expect(host.start(SLOT_PROGRAM, { control: control.buffer })).rejects.toMatchObject({
+			code: 'ARGUMENT',
+			message: expect.stringContaining('already started'),
+		})
+	})
+
+	it('refuses a malformed program before it starts a worker, naming the fault', async () => {
+		const host = new NodeThreadHost({ size: 2 })
+		onTestFinished(() => host.destroy())
+		const control = new Int32Array(new SharedArrayBuffer(2 * 4))
+		// A malformed program cannot be typed as a ThreadProgram, so each call goes through
+		// Reflect.apply, as a JavaScript caller's would.
+		for (const [value, fault] of MALFORMED_PROGRAMS) {
+			await expect(
+				Reflect.apply(host.start, host, [value, { control: control.buffer }]),
+			).rejects.toMatchObject({ code: 'ARGUMENT', message: expect.stringContaining(fault) })
+		}
+		// No refusal created a worker: the host still starts, and no slot was written before it.
+		expect(Array.from(control)).toStrictEqual([0, 0])
+		await host.start(SLOT_PROGRAM, { control: control.buffer })
+		expect(Array.from(control)).toStrictEqual([1, 3])
+	})
+
+	it('rejects with the THREAD code when a program never reports ready within the start bound', async () => {
+		const host = new NodeThreadHost({ size: 2, timeout: 200 })
+		onTestFinished(() => host.destroy())
+		const started = performance.now()
+		await expect(
+			host.start(SILENT_PROGRAM, { control: new SharedArrayBuffer(4) }),
+		).rejects.toMatchObject({
+			code: 'THREAD',
+			context: { timeout: 200 },
+			message: expect.stringContaining('within the start bound of 200 ms'),
+		})
+		expect(performance.now() - started).toBeGreaterThanOrEqual(150)
+	})
+
+	it('rejects with the ABORT code when the caller aborts a caller program mid-start', async () => {
+		const host = new NodeThreadHost({ size: 2, timeout: 10_000 })
+		onTestFinished(() => host.destroy())
+		const reason = new Error('stop')
+		const controller = new AbortController()
+		const pending = host.start(
+			SILENT_PROGRAM,
+			{ control: new SharedArrayBuffer(4) },
+			controller.signal,
+		)
+		controller.abort(reason)
+		await expect(pending).rejects.toMatchObject({ code: 'ABORT', cause: reason })
+		const fresh = new NodeThreadHost({ size: 1 })
+		await expect(
+			fresh.start(SLOT_PROGRAM, { control: new SharedArrayBuffer(4) }, AbortSignal.abort(reason)),
+		).rejects.toMatchObject({ code: 'ABORT', cause: reason })
+		await fresh.destroy()
+	})
+
+	it('rejects with the THREAD code when a caller program refuses or fails to load', async () => {
+		const refusing = new NodeThreadHost({ size: 2, timeout: 10_000 })
+		const broken = new NodeThreadHost({ size: 2, timeout: 10_000 })
+		onTestFinished(() => refusing.destroy())
+		onTestFinished(() => broken.destroy())
+		await expect(
+			refusing.start(REFUSING_PROGRAM, { control: new SharedArrayBuffer(4) }),
+		).rejects.toMatchObject({
+			code: 'THREAD',
+			message: expect.stringContaining('no features in worker'),
+		})
+		await expect(
+			broken.start(BROKEN_PROGRAM, { control: new SharedArrayBuffer(4) }),
+		).rejects.toMatchObject({ code: 'THREAD' })
 	})
 
 	it('stops its workers when the thread executor is destroyed', async () => {

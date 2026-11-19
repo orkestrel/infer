@@ -56,6 +56,8 @@ const FENCE_LINES: readonly string[] = Object.freeze([
 	'first === second // false: the option order is the label order',
 	'executor.attend({ layer: 0, count: 4, past: 0 })',
 	'executor.gate({ input: 256, output: 1024, width: 32, count: 4 })',
+	'Atomics.store(control, setup.index, setup.index * setup.size + 1)',
+	'Array.from(control) // [1, 4, 7]',
 ])
 
 await new GuideCommand({
@@ -90,6 +92,7 @@ await new GuideCommand({
 		importBase,
 		importShards,
 		isLearnError,
+		KERNEL_PROGRAM,
 		MemorySource,
 		readArchitecture,
 		readGGUFHeader,
@@ -334,7 +337,7 @@ await new GuideCommand({
 			}
 			const host = createWebThreadHost({ size: 1 })
 			const context = { ...createContext({ shared: true }), control: new SharedArrayBuffer(64) }
-			const refusal = await host.start(context).catch((error: unknown) => error)
+			const refusal = await host.start(KERNEL_PROGRAM, context).catch((error: unknown) => error)
 			expect(isLearnError(refusal) && refusal.code).toBe('HOST')
 			await host.destroy()
 		})
@@ -565,6 +568,24 @@ await new GuideCommand({
 			} finally {
 				await executor.destroy()
 				await serial.destroy()
+			}
+		})
+
+		it('runs a caller program on three Node workers, each writing its own slot', async () => {
+			const program = {
+				source: `function serveThread(setup, post) {
+	const control = new Int32Array(setup.control)
+	Atomics.store(control, setup.index, setup.index * setup.size + 1)
+	post({ ready: true })
+}`,
+			}
+			const host = createNodeThreadHost({ size: 3 })
+			const control = new Int32Array(new SharedArrayBuffer(3 * 4))
+			try {
+				await host.start(program, { control: control.buffer })
+				expect(Array.from(control)).toStrictEqual([1, 4, 7])
+			} finally {
+				await host.destroy()
 			}
 		})
 	})

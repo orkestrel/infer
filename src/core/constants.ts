@@ -1,3 +1,5 @@
+import type { ThreadProgram } from './types.js'
+
 /**
  * Lists the conditions a learn failure carries.
  *
@@ -1014,6 +1016,10 @@ export const THREAD_OPCODES = Object.freeze({
 /**
  * Holds the longest time, in milliseconds, a thread may take to report ready or to finish its share.
  *
+ * @remarks
+ * A thread host's `timeout` option sets another bound for its start; a thread executor bounds every
+ * share by this one.
+ *
  * @example
  * ```ts
  * THREAD_TIMEOUT // 60000
@@ -1022,23 +1028,25 @@ export const THREAD_OPCODES = Object.freeze({
 export const THREAD_TIMEOUT = 60_000
 
 /**
- * Holds the JavaScript source of the command loop every worker thread runs.
+ * Holds the program of the kernel's command loop, which a thread executor runs on every worker.
  *
  * @remarks
  * A worker starts from text, because the package ships one bundle per face, and a worker file beside
  * the bundle would differ between the `.ts` source tree and the built `.js` output. Each host face
- * appends one bootstrap line that hands the first message to `serveThread`. The program imports
- * nothing: it instantiates the kernel module over the shared memory, counts itself into the
- * control's `ready` slot, reports ready, and serves commands until `stop`, calling the `multiply`,
- * `attend`, or `gate` export over the share bounds its slots name. It reads the generation before it reports
- * ready, so a command sent the moment every worker is ready is never missed.
+ * appends one bootstrap line that hands the first message, a `ThreadContext`, to `serveThread`. The
+ * program imports nothing: it instantiates the kernel module over the shared memory, counts itself
+ * into the control's `ready` slot, reports ready, and serves commands until `stop`, calling the
+ * `multiply`, `attend`, or `gate` export over the share bounds its slots name. It reads the
+ * generation before it reports ready, so a command sent the moment every worker is ready is never
+ * missed.
  *
  * @example
  * ```ts
- * THREAD_PROGRAM.startsWith('function serveThread(setup, post) {') // true
+ * KERNEL_PROGRAM.source.startsWith('function serveThread(setup, post) {') // true
  * ```
  */
-export const THREAD_PROGRAM = `function serveThread(setup, post) {
+export const KERNEL_PROGRAM: ThreadProgram = Object.freeze({
+	source: `function serveThread(setup, post) {
 	const control = new Int32Array(setup.control)
 	let kernel
 	try {
@@ -1072,7 +1080,8 @@ export const THREAD_PROGRAM = `function serveThread(setup, post) {
 	Atomics.sub(control, ${CONTROL_SLOTS.ready}, 1)
 	post({ stopped: true })
 }
-`
+`,
+})
 
 /**
  * Holds the most state tokens one backbone `embed` admits when its options name no `limit`.

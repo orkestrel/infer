@@ -6,7 +6,7 @@ describe('src server entry', () => {
 		expect(Object.keys(entry).toSorted()).toStrictEqual(
 			[
 				'FileSource',
-				'NODE_THREAD_SOURCE',
+				'NODE_THREAD_BOOTSTRAP',
 				'NodeThreadHost',
 				'createFileSource',
 				'createNodeThreadHost',

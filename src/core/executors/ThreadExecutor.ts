@@ -4,11 +4,13 @@ import type {
 	ExecutorInterface,
 	GateCommand,
 	MultiplyCommand,
+	ThreadContext,
 	ThreadHostInterface,
 } from '../types.js'
 import {
 	CONTROL_SLOTS,
 	KERNEL_BAND,
+	KERNEL_PROGRAM,
 	MEMORY_ALIGNMENT,
 	THREAD_OPCODES,
 	THREAD_TIMEOUT,
@@ -28,8 +30,8 @@ import { Kernel } from '../kernels/Kernel.js'
  * Runs the forward's kernels across the worker threads of a host, over one shared memory.
  *
  * @remarks
- * The executor owns its host: `start` starts the host's workers on the context and a control buffer
- * the executor holds, and `destroy` stops them and destroys the host. Each `multiply` hands every
+ * The executor owns its host: `start` starts the host's workers on `KERNEL_PROGRAM` with the context
+ * and a control buffer the executor holds, and `destroy` stops them and destroys the host. Each `multiply` hands every
  * worker a share of whole two-row bands of weight rows, each `attend` a share of the items, and each
  * `gate` a share of whole runs of `MEMORY_ALIGNMENT` elements, then blocks the calling thread
  * through the host's `wait` until every share is done. A share that throws
@@ -108,7 +110,8 @@ export class ThreadExecutor implements ExecutorInterface {
 		}
 		this.#kernel = new Kernel(context)
 		if (context.module !== undefined) {
-			await this.#host.start({ ...context, control: this.#control.buffer }, signal)
+			const setup: ThreadContext = { ...context, control: this.#control.buffer }
+			await this.#host.start(KERNEL_PROGRAM, setup, signal)
 		}
 	}
 

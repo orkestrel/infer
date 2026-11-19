@@ -1,31 +1,35 @@
-import type { ThreadContext, ThreadHostInterface, ThreadHostOptions } from '@src/core'
+import type { ThreadHostInterface, ThreadHostOptions, ThreadProgram, ThreadSetup } from '@src/core'
 import { once } from 'node:events'
 import { availableParallelism } from 'node:os'
 import { Worker } from 'node:worker_threads'
 import { linkSignal } from '@orkestrel/abort'
 import {
 	checkSignal,
+	checkThreadProgram,
 	LearnError,
 	matchesReady,
 	renderThreadFault,
 	resolveThreadSize,
-	THREAD_TIMEOUT,
+	resolveThreadTimeout,
 	wrapThreadError,
 } from '@src/core'
-import { NODE_THREAD_SOURCE } from '../constants.js'
+import { NODE_THREAD_BOOTSTRAP } from '../constants.js'
 
 /**
- * Starts, waits on, and destroys `node:worker_threads` workers for a thread executor.
+ * Starts, waits on, and destroys `node:worker_threads` workers for a thread program.
  *
  * @remarks
- * The server face of the thread seam. Each worker evaluates `NODE_THREAD_SOURCE`, receives the
- * context with its index and the host's size, instantiates the kernel module over the shared
- * memory, and reports ready. `start` resolves once every worker reports ready, and rejects with the
- * `THREAD` code when a worker reports a failure, raises, exits, or misses `THREAD_TIMEOUT`, and with
- * the `ABORT` code when the caller's signal aborts; it terminates every worker it started before it
- * rejects. A second `start` throws with the `ARGUMENT` code, so destroy a host whose start failed.
- * `wait` blocks the calling thread in `Atomics.wait`, which Node allows on its main thread. After
- * `destroy`, `start` rejects with the `DESTROYED` code.
+ * The server face of the thread seam. Each worker evaluates the program's source followed by
+ * `NODE_THREAD_BOOTSTRAP`, receives the setup with its index and the host's size, and reports ready.
+ * A thread executor runs `KERNEL_PROGRAM` here; another package runs its own program the same way.
+ * The program is the caller's own code and runs with the caller's authority, so never pass it
+ * untrusted text. `start` refuses a malformed program record with the `ARGUMENT` code before it
+ * creates a worker. It resolves once every worker reports ready, and rejects with the `THREAD` code
+ * when a worker reports a failure, raises, exits, or misses the start bound, which the `timeout`
+ * option sets, and with the `ABORT` code when the caller's signal aborts; it terminates every worker
+ * it started before it rejects. A second `start` throws with the `ARGUMENT` code, so destroy a host
+ * whose start failed. `wait` blocks the calling thread in `Atomics.wait`, which Node allows on its
+ * main thread. After `destroy`, `start` rejects with the `DESTROYED` code.
  *
  * @example
  * ```ts
@@ -35,17 +39,19 @@ import { NODE_THREAD_SOURCE } from '../constants.js'
  */
 export class NodeThreadHost implements ThreadHostInterface {
 	readonly #size: number
+	readonly #timeout: number
 	#workers: readonly Worker[] | undefined
 	#destroyed = false
 
 	/**
 	 * Creates a host of `size` workers.
 	 *
-	 * @param options - The host's size; default: one fewer than `availableParallelism()`, and at
-	 * least 1
+	 * @param options - The host's size, default one fewer than `availableParallelism()` and at least
+	 * 1, and its start bound, default `THREAD_TIMEOUT`
 	 */
 	constructor(options?: ThreadHostOptions) {
 		this.#size = resolveThreadSize(options?.size, availableParallelism())
+		this.#timeout = resolveThreadTimeout(options?.timeout)
 	}
 
 	/** Holds the number of worker threads the host starts. */
@@ -54,12 +60,13 @@ export class NodeThreadHost implements ThreadHostInterface {
 	}
 
 	/**
-	 * Starts every worker on a context and resolves once each reports ready.
+	 * Starts every worker on a program and its setup, and resolves once each reports ready.
 	 *
-	 * @param context - The executor context and the control buffer to send each worker
+	 * @param program - The program each worker runs
+	 * @param setup - The record each worker receives, with its index and the host's size added
 	 * @param signal - Cancels the start; it then rejects with the `ABORT` code
 	 */
-	async start(context: ThreadContext, signal?: AbortSignal): Promise<void> {
+	async start(program: ThreadProgram, setup: ThreadSetup, signal?: AbortSignal): Promise<void> {
 		if (this.#destroyed) {
 			throw new LearnError('The thread host has been destroyed.', { code: 'DESTROYED' })
 		}
@@ -68,24 +75,19 @@ export class NodeThreadHost implements ThreadHostInterface {
 				code: 'ARGUMENT',
 			})
 		}
+		checkThreadProgram(program)
 		checkSignal(signal, 'The thread start')
-		const workers = Array.from(
-			{ length: this.#size },
-			() => new Worker(NODE_THREAD_SOURCE, { eval: true }),
-		)
+		const source = `${program.source}\n${NODE_THREAD_BOOTSTRAP}\n`
+		const workers = Array.from({ length: this.#size }, () => new Worker(source, { eval: true }))
 		this.#workers = workers
 		const scope = new AbortController()
-		const bounded = linkSignal(
-			AbortSignal.any([scope.signal, AbortSignal.timeout(THREAD_TIMEOUT)]),
-			signal,
-		)
+		const timer = AbortSignal.timeout(this.#timeout)
+		const bounded = linkSignal(AbortSignal.any([scope.signal, timer]), signal)
 		try {
-			await Promise.all(
-				workers.map((worker, index) => this.#ready(worker, context, index, bounded)),
-			)
+			await Promise.all(workers.map((worker, index) => this.#ready(worker, setup, index, bounded)))
 		} catch (error) {
 			await Promise.allSettled(workers.map((worker) => worker.terminate()))
-			throw wrapThreadError(error, signal)
+			throw wrapThreadError(error, signal, timer.aborted ? this.#timeout : undefined)
 		} finally {
 			scope.abort()
 		}
@@ -116,11 +118,11 @@ export class NodeThreadHost implements ThreadHostInterface {
 	// error, an exit, or the bounded signal.
 	async #ready(
 		worker: Worker,
-		context: ThreadContext,
+		setup: ThreadSetup,
 		index: number,
 		signal: AbortSignal,
 	): Promise<void> {
-		worker.postMessage({ ...context, index, size: this.#size })
+		worker.postMessage({ ...setup, index, size: this.#size })
 		const [reply]: readonly unknown[] = await Promise.race([
 			once(worker, 'message', { signal }),
 			once(worker, 'exit', { signal }).then((codes: readonly unknown[]) => {

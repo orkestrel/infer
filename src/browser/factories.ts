@@ -56,8 +56,8 @@ export async function createHTTPSource(
 /**
  * Creates a thread host over Web Workers, which starts only on a cross-origin isolated page.
  *
- * @param options - The host's size; default: one fewer than `navigator.hardwareConcurrency`, and at
- * least 1
+ * @param options - The host's size, default one fewer than `navigator.hardwareConcurrency` and at
+ * least 1, and its start bound, default `THREAD_TIMEOUT`
  *
  * @example
  * ```ts

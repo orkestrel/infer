@@ -7,7 +7,7 @@ describe('src browser entry', () => {
 			[
 				'CONTENT_RANGE_PATTERN',
 				'HTTPSource',
-				'WEB_THREAD_SOURCE',
+				'WEB_THREAD_BOOTSTRAP',
 				'WebThreadHost',
 				'buildRangeHeaders',
 				'createHTTPSource',

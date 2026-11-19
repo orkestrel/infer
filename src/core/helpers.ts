@@ -97,13 +97,20 @@ import {
 	LITTLE_ENDIAN,
 	MEMORY_ALIGNMENT,
 	MULTIPLY_LOCALS,
+	THREAD_TIMEOUT,
 	WASM_OPCODES,
 	WASM_SIMD,
 	WASM_TYPES,
 } from './constants.js'
 import { headRecordContract } from './contracts.js'
 import { isLearnError, LearnError } from './errors.js'
-import { isAbsent, isIntegerList, isPositiveInteger, isPositiveNumber } from './validators.js'
+import {
+	isAbsent,
+	isIntegerList,
+	isPositiveInteger,
+	isPositiveNumber,
+	isThreadProgram,
+} from './validators.js'
 
 /**
  * Renders untrusted text for a diagnostic: JSON-encoded and capped at 64 UTF-16 code units, so
@@ -4789,24 +4796,137 @@ export function renderThreadFault(reply: unknown): string {
 }
 
 /**
- * Wraps a failure of a thread host's start in a learn error: an `ABORT` when the caller's signal
- * aborted, and a `THREAD` otherwise.
+ * Resolves a thread host's start bound from its option, refusing a bound that is not a positive
+ * integer with the `ARGUMENT` code.
+ *
+ * @param timeout - The `ThreadHostOptions.timeout` option, or undefined for the default
+ * @returns The option when given; otherwise `THREAD_TIMEOUT`
+ *
+ * @example
+ * ```ts
+ * resolveThreadTimeout(undefined) // 60000
+ * resolveThreadTimeout(250) // 250
+ * ```
+ */
+export function resolveThreadTimeout(timeout: number | undefined): number {
+	if (timeout === undefined) return THREAD_TIMEOUT
+	if (!matchesCount(timeout, 1)) {
+		throw new LearnError(
+			`A thread host needs a positive integer timeout in milliseconds; ${timeout} is not one.`,
+			{ code: 'ARGUMENT', context: { timeout } },
+		)
+	}
+	return timeout
+}
+
+/**
+ * Describes why a value is not a thread program record, naming each fault it finds.
  *
  * @remarks
- * A learn error passes through unchanged. Any other failure becomes the error's cause.
+ * It reads `source` through its own property descriptor, so no accessor runs and an accessor
+ * `source` is named as one, and quotes each
+ * unexpected member name with `renderQuoted`, naming at most eight. A value it cannot inspect, such
+ * as a revoked `Proxy` object, is described as unreadable.
+ *
+ * @param program - The refused value
+ * @returns The faults, joined by semicolons
+ *
+ * @example
+ * ```ts
+ * describeThreadProgram({ source: '', name: 'fit' }) // 'its source is empty; it carries "name", which a program does not declare'
+ * ```
+ */
+export function describeThreadProgram(program: unknown): string {
+	const outcome = attempt(() => {
+		if (!isRecord(program)) {
+			const kind = isArray(program)
+				? 'an array'
+				: program === null || program === undefined
+					? String(program)
+					: typeof program === 'object'
+						? 'an object'
+						: `a ${typeof program}`
+			return [`it is ${kind}, not a plain record`]
+		}
+		const descriptor = Object.getOwnPropertyDescriptor(program, 'source')
+		const source: unknown = descriptor?.value
+		const unexpected = Object.keys(program).filter((key) => key !== 'source')
+		const named = unexpected.slice(0, 8).map((key) => renderQuoted(key))
+		const fault =
+			descriptor === undefined
+				? 'missing'
+				: !('value' in descriptor)
+					? 'an accessor, not a string'
+					: isString(source)
+						? 'empty'
+						: `a ${source === null ? 'null' : typeof source}, not a string`
+		return [
+			...(isString(source) && source.length > 0 ? [] : [`its source is ${fault}`]),
+			...(unexpected.length === 0
+				? []
+				: [
+						`it carries ${named.join(', ')}${unexpected.length > named.length ? ` and ${unexpected.length - named.length} more` : ''}, which a program does not declare`,
+					]),
+		]
+	})
+	return outcome.success ? outcome.value.join('; ') : 'it cannot be read as a record'
+}
+
+/**
+ * Refuses a value that is not a thread program record, with the `ARGUMENT` code.
+ *
+ * @remarks
+ * A thread program is the caller's own code, and a host runs its text with the caller's authority,
+ * so a host checks only the record's shape here and never reads untrusted text as a program. The
+ * message names each fault `describeThreadProgram` finds.
+ *
+ * @param program - The value a host's `start` received as its program
+ *
+ * @example
+ * ```ts
+ * checkThreadProgram({ source: 7 }) // throws a LearnError with the ARGUMENT code
+ * ```
+ */
+export function checkThreadProgram(program: unknown): void {
+	if (isThreadProgram(program)) return
+	throw new LearnError(
+		`A thread program is a plain record with one member, source: the non-empty text of a script that declares serveThread(setup, post). This one fails: ${describeThreadProgram(program)}.`,
+		{ code: 'ARGUMENT' },
+	)
+}
+
+/**
+ * Wraps a failure of a thread host's start in a learn error: `ABORT` when the caller aborted, and
+ * `THREAD` otherwise, naming the start bound when it passed.
+ *
+ * @remarks
+ * A learn error passes through unchanged. Any other failure becomes the error's cause. The caller's
+ * abort outranks the start bound.
  *
  * @param error - The failure the start caught
  * @param signal - The caller's signal, or undefined when the start could not be cancelled
+ * @param timeout - The start bound in milliseconds when it passed; undefined otherwise
  *
  * @example
  * ```ts
  * wrapThreadError(new Error('exit 1'), undefined).code // 'THREAD'
+ * wrapThreadError(new Error('timed out'), undefined, 250).context // { timeout: 250 }
  * ```
  */
-export function wrapThreadError(error: unknown, signal: AbortSignal | undefined): LearnError {
+export function wrapThreadError(
+	error: unknown,
+	signal: AbortSignal | undefined,
+	timeout?: number,
+): LearnError {
 	if (isLearnError(error)) return error
 	if (signal?.aborted === true) {
 		return new LearnError('The thread start was aborted.', { code: 'ABORT', cause: signal.reason })
+	}
+	if (timeout !== undefined) {
+		return new LearnError(
+			`Not every worker thread reported ready within the start bound of ${timeout} ms.`,
+			{ code: 'THREAD', context: { timeout }, cause: error },
+		)
 	}
 	return new LearnError('A worker thread failed to start.', { code: 'THREAD', cause: error })
 }

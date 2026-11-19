@@ -14,10 +14,12 @@ import {
 	buildHeadFixture,
 	buildTinyBase,
 	buildTinyWeights,
+	computeParity,
 	computeReferenceFeature,
 	computeRelativeError,
 	JUDGE_QUESTIONS,
 	matchesBits,
+	PARITY_DIGEST,
 	TINY_ARCHITECTURE,
 } from '../../setup.js'
 
@@ -94,5 +96,13 @@ describe('a backbone and a judge over Node worker threads', async () => {
 		expect(answered).toStrictEqual(
 			await requireValue(single, 'a serial judge').ask(request, signal),
 		)
+	})
+
+	it('reads the committed parity digest with KERNEL_PROGRAM on Node workers', async () => {
+		const parity = await computeParity(
+			BASE,
+			createThreadExecutor(createNodeThreadHost({ size: 3 })),
+		)
+		expect(parity.digest).toBe(PARITY_DIGEST)
 	})
 })

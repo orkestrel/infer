@@ -116,6 +116,10 @@ import {
 	readExport,
 	renderThreadFault,
 	resolveThreadSize,
+	resolveThreadTimeout,
+	describeThreadProgram,
+	checkThreadProgram,
+	THREAD_TIMEOUT,
 	wrapThreadError,
 	admitJudgeRequest,
 	buildHeadAnswer,
@@ -179,9 +183,17 @@ import {
 	buildTinyBase,
 	countYieldsBeforeTimer,
 	JUDGE_QUESTIONS,
+	MALFORMED_PROGRAMS,
+	SLOT_PROGRAM,
 	TINY_ARCHITECTURE,
 } from '../../setup.js'
-import { captureError, requireValue, waitForDelay } from '@orkestrel/test'
+import {
+	captureError,
+	createHostileValues,
+	createRecorder,
+	requireValue,
+	waitForDelay,
+} from '@orkestrel/test'
 
 describe('byte and range helpers', () => {
 	it('aligns an offset up to the next multiple', () => {
@@ -1992,6 +2004,68 @@ describe('thread helpers', () => {
 			cause: reason,
 		})
 		expect(wrapThreadError(cause, new AbortController().signal)).toMatchObject({ code: 'THREAD' })
+	})
+
+	it('names the start bound when it passed, under the caller abort and a learn error', () => {
+		const cause = new Error('timed out')
+		const bounded = wrapThreadError(cause, undefined, 250)
+		expect(bounded).toMatchObject({ code: 'THREAD', context: { timeout: 250 }, cause })
+		expect(bounded.message).toContain('within the start bound of 250 ms')
+		expect(wrapThreadError(cause, undefined).message).not.toContain('start bound')
+		const reason = new Error('stop')
+		expect(wrapThreadError(cause, AbortSignal.abort(reason), 250)).toMatchObject({
+			code: 'ABORT',
+			cause: reason,
+		})
+		const known = new LearnError('Worker failed.', { code: 'THREAD' })
+		expect(wrapThreadError(known, undefined, 250)).toBe(known)
+	})
+
+	it('resolves the start bound to THREAD_TIMEOUT, keeps an explicit one, and refuses the rest', () => {
+		expect(resolveThreadTimeout(undefined)).toBe(THREAD_TIMEOUT)
+		expect(resolveThreadTimeout(1)).toBe(1)
+		expect(resolveThreadTimeout(250)).toBe(250)
+		for (const timeout of [0, -0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53]) {
+			expect(captureError(() => resolveThreadTimeout(timeout))).toMatchObject({
+				code: 'ARGUMENT',
+				context: { timeout },
+			})
+		}
+	})
+
+	it('passes a program record and refuses every malformed one with its faults named', () => {
+		expect(() => checkThreadProgram(SLOT_PROGRAM)).not.toThrow()
+		for (const [value, fault] of MALFORMED_PROGRAMS) {
+			expect(describeThreadProgram(value)).toBe(fault)
+			const refusal = captureError(() => checkThreadProgram(value))
+			expect(refusal).toMatchObject({ code: 'ARGUMENT' })
+			expect(String(refusal)).toContain(`This one fails: ${fault}.`)
+		}
+		expect(describeThreadProgram({ source: 7, name: 'fit' })).toBe(
+			'its source is a number, not a string; it carries "name", which a program does not declare',
+		)
+		const crowded = Object.fromEntries(
+			Array.from({ length: 10 }, (_, index) => [`member${index}`, index]),
+		)
+		expect(describeThreadProgram({ source: 'x', ...crowded })).toContain('"member7" and 2 more')
+		expect(describeThreadProgram({ source: 'x', ['k'.repeat(1000)]: 1 }).length).toBeLessThan(200)
+	})
+
+	it('refuses every hostile value as a program with a learn error, reading no accessor', () => {
+		const reads = createRecorder<readonly []>()
+		const accessor = Object.defineProperty({}, 'source', {
+			enumerable: true,
+			get: () => {
+				reads.handler()
+				return 7
+			},
+		})
+		expect(describeThreadProgram(accessor)).toBe('its source is an accessor, not a string')
+		expect(reads.count).toBe(0)
+		for (const value of createHostileValues()) {
+			const refusal = captureError(() => checkThreadProgram(value))
+			expect(refusal === undefined || isLearnError(refusal)).toBe(true)
+		}
 	})
 })
 

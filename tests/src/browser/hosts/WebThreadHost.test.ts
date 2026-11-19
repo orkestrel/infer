@@ -2,12 +2,20 @@ import { captureError } from '@orkestrel/test'
 import {
 	computeActivationOffset,
 	computeProjection,
+	KERNEL_PROGRAM,
 	SerialExecutor,
 	ThreadExecutor,
 } from '@src/core'
 import { WebThreadHost } from '@src/browser'
 import { describe, expect, it, onTestFinished } from 'vitest'
-import { createContext, matchesBits, readRegion, TEST_ARCHITECTURE } from '../../../setup.js'
+import {
+	createContext,
+	MALFORMED_PROGRAMS,
+	matchesBits,
+	readRegion,
+	SLOT_PROGRAM,
+	TEST_ARCHITECTURE,
+} from '../../../setup.js'
 
 const ACTIVATIONS = computeActivationOffset(TEST_ARCHITECTURE, 48)
 const ATTENTION = ACTIVATIONS + 48 * computeProjection(TEST_ARCHITECTURE)
@@ -18,8 +26,10 @@ const GATE = { input: 18_000, output: 30_000, width: 160, count: 37 }
 // A page shares memory with workers only when its document arrives with the
 // Cross-Origin-Opener-Policy and Cross-Origin-Embedder-Policy headers that make it
 // crossOriginIsolated; without them Chromium withholds SharedArrayBuffer. The tester page's
-// headers come from the vendored Vitest browser configuration, so the probe below reads which case
-// this page is, and each case runs its own proof.
+// headers come from the vendored Vitest browser configuration, which serves neither, so this page
+// proves the refusals. The isolated path, a caller program writing every slot and KERNEL_PROGRAM
+// through ThreadExecutor matching PARITY_DIGEST, is proved by the on-demand probe
+// `node tmp/probes/thread-program/run.ts`, which serves an isolated page.
 const ISOLATED = globalThis.crossOriginIsolated === true
 
 describe('WebThreadHost', () => {
@@ -47,8 +57,43 @@ describe('WebThreadHost', () => {
 		expect(typeof SharedArrayBuffer).toBe('undefined')
 		// A page that is not isolated cannot build the SharedArrayBuffer a ThreadContext holds, so
 		// the call goes through Reflect.apply; the host refuses before it reads the context.
-		await expect(Reflect.apply(host.start, host, [{}])).rejects.toMatchObject({ code: 'HOST' })
+		await expect(Reflect.apply(host.start, host, [KERNEL_PROGRAM, {}])).rejects.toMatchObject({
+			code: 'HOST',
+		})
 		expect(captureError(() => new ThreadExecutor(host))).toMatchObject({ code: 'HOST' })
+	})
+
+	it.runIf(!ISOLATED)(
+		'refuses a caller program with the HOST code before it creates a worker',
+		async () => {
+			const host = new WebThreadHost({ size: 2, timeout: 200 })
+			// The setup carries no SharedArrayBuffer, which this page withholds, so the call goes
+			// through Reflect.apply. A second start refuses with HOST again rather than reporting the
+			// host already started, so the first refusal registered no worker.
+			for (const attempt of [1, 2]) {
+				await expect(
+					Reflect.apply(host.start, host, [SLOT_PROGRAM, { attempt }]),
+				).rejects.toMatchObject({ code: 'HOST', context: { isolated: false } })
+			}
+			await host.destroy()
+			await expect(Reflect.apply(host.start, host, [SLOT_PROGRAM, {}])).rejects.toMatchObject({
+				code: 'DESTROYED',
+			})
+		},
+	)
+
+	it('refuses a malformed program with the ARGUMENT code, on any page', async () => {
+		const host = new WebThreadHost({ size: 2 })
+		for (const [value, fault] of MALFORMED_PROGRAMS) {
+			await expect(Reflect.apply(host.start, host, [value, {}])).rejects.toMatchObject({
+				code: 'ARGUMENT',
+				message: expect.stringContaining(fault),
+			})
+		}
+		expect(captureError(() => new WebThreadHost({ timeout: -1 }))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		await host.destroy()
 	})
 
 	it.runIf(ISOLATED)(

@@ -3,6 +3,7 @@ import {
 	computeActivationOffset,
 	computeProjection,
 	CONTROL_SLOTS,
+	KERNEL_PROGRAM,
 	SerialExecutor,
 	ThreadExecutor,
 } from '@src/core'
@@ -40,9 +41,14 @@ describe('ThreadExecutor', () => {
 		const context = createContext({ shared: true })
 		await executor.start(context)
 		const calls = fixture.starts.calls
-		expect(calls.map(([started]) => started.memory === context.memory)).toStrictEqual([true])
-		expect(calls.map(([started]) => started.module === context.module)).toStrictEqual([true])
-		expect(calls.map(([started]) => started.control.byteLength)).toStrictEqual([
+		expect(calls.map(([program]) => program)).toStrictEqual([KERNEL_PROGRAM])
+		expect(
+			calls.map(([, started]) => Reflect.get(started, 'memory') === context.memory),
+		).toStrictEqual([true])
+		expect(
+			calls.map(([, started]) => Reflect.get(started, 'module') === context.module),
+		).toStrictEqual([true])
+		expect(calls.map(([, started]) => started.control.byteLength)).toStrictEqual([
 			(CONTROL_SLOTS.bounds + 3 + 1) * 4,
 		])
 		await executor.destroy()

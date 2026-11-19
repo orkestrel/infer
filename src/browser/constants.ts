@@ -1,5 +1,3 @@
-import { THREAD_PROGRAM } from '@src/core'
-
 /**
  * Holds the pattern a satisfied byte-range response's `Content-Range` header matches: the first and
  * last byte sent and the file's full length.
@@ -16,20 +14,20 @@ import { THREAD_PROGRAM } from '@src/core'
 export const CONTENT_RANGE_PATTERN = /^bytes (\d+)-(\d+)\/(\d+)$/i
 
 /**
- * Holds the JavaScript source every Web Worker of a `WebThreadHost` runs.
+ * Holds the bootstrap line a `WebThreadHost` appends to a program's source before a Web Worker runs
+ * it.
  *
  * @remarks
- * The host starts each classic worker from a `Blob` of this text, because a consumer's bundler
- * places a worker file beside its bundle under a name the package cannot know, and a `Blob` needs
- * no route. The text is `THREAD_PROGRAM` followed by one line that hands the worker's first message,
- * the setup, to `serveThread`. A page whose content security policy refuses `blob:` workers cannot
- * start them; the host's `start` then rejects with the `THREAD` code.
+ * The host starts each classic worker from a `Blob` of `program.source`, a line break, and this
+ * line, because a consumer's bundler places a worker file beside its bundle under a name the package
+ * cannot know, and a `Blob` needs no route. The line hands the worker's first message, the setup, to
+ * the program's `serveThread`, and declares no binding. A page whose content security policy refuses
+ * `blob:` workers cannot start them; the host's `start` then rejects with the `THREAD` code.
  *
  * @example
  * ```ts
- * new Worker(URL.createObjectURL(new Blob([WEB_THREAD_SOURCE], { type: 'text/javascript' })))
+ * new Blob([program.source, '\n', WEB_THREAD_BOOTSTRAP, '\n'], { type: 'text/javascript' })
  * ```
  */
-export const WEB_THREAD_SOURCE = `${THREAD_PROGRAM}
-self.addEventListener('message', (event) => serveThread(event.data, (message) => self.postMessage(message)), { once: true })
-`
+export const WEB_THREAD_BOOTSTRAP: string =
+	"self.addEventListener('message', (event) => serveThread(event.data, (message) => self.postMessage(message)), { once: true })"

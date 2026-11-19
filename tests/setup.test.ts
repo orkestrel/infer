@@ -73,8 +73,10 @@ import {
 	scaleReference,
 	TINY_ARCHITECTURE,
 	TINY_TENSORS,
+	SLOT_PROGRAM,
 } from './setup.js'
 import type { AttendCommand, GateCommand, MultiplyCommand } from '@src/core'
+import { createSerialExecutor } from '@src/core'
 import { createRecorder, requireValue, waitForDelay } from '@orkestrel/test'
 import { parseJSON } from '@orkestrel/contract'
 import {
@@ -360,11 +362,11 @@ describe('kernel fixtures', () => {
 	it('records the calls of an inert host', async () => {
 		const fixture = createInertHost(2)
 		const context = { ...createContext({ shared: true }), control: new SharedArrayBuffer(8) }
-		await fixture.host.start(context)
+		await fixture.host.start(SLOT_PROGRAM, context)
 		fixture.host.wait(new Int32Array(2), 0, 0, 10)
 		await fixture.host.destroy()
 		expect(fixture.host.size).toBe(2)
-		expect(fixture.starts.calls).toStrictEqual([[context]])
+		expect(fixture.starts.calls).toStrictEqual([[SLOT_PROGRAM, context]])
 		expect(fixture.destroys.count).toBe(1)
 	})
 
@@ -634,5 +636,13 @@ describe('setup parity and yield fixtures', () => {
 		expect(parity.decisions).toHaveLength(PARITY_STATES.length)
 		const labels = ['billing', 'bug', 'other']
 		expect(parity.decisions.every((decision) => labels.includes(decision))).toBe(true)
+	})
+
+	it('reads the parity on the executor it is given, and destroys that executor', async () => {
+		const base = buildTinyBase()
+		const executor = createSerialExecutor()
+		const parity = await computeParity(base, executor)
+		expect(parity).toStrictEqual(await computeParity(base))
+		await expect(executor.start(createContext())).rejects.toMatchObject({ code: 'DESTROYED' })
 	})
 })

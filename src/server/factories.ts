@@ -42,7 +42,8 @@ export async function createFileSource(
 /**
  * Creates a thread host over `node:worker_threads`.
  *
- * @param options - The host's size; default: one fewer than `availableParallelism()`, and at least 1
+ * @param options - The host's size, default one fewer than `availableParallelism()` and at least 1,
+ * and its start bound, default `THREAD_TIMEOUT`
  *
  * @example
  * ```ts

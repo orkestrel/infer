@@ -17,9 +17,10 @@ const BASE = buildTinyBase()
 //
 // What this does not prove: another engine than V8 (Firefox's SpiderMonkey, Safari's
 // JavaScriptCore), and the fast mode across CPUs, where relaxed multiply-add may fuse differently.
-// The isolated browser thread path, Web Workers sharing one memory, stays proved by the P2 probe
-// (`.orkestrel/learn/research/probes.md` § P2), because the vendored browser test configuration
-// cannot serve the COOP and COEP headers that make a page cross-origin isolated.
+// The isolated browser thread path, Web Workers sharing one memory, is proved by the on-demand
+// probe `node tmp/probes/thread-program/run.ts`, which runs this digest through `ThreadExecutor` on
+// `WebThreadHost` in an isolated page, because the vendored browser test configuration cannot
+// serve the COOP and COEP headers that make a page cross-origin isolated.
 describe('the strict forward and a head on the serial executor, in Node', () => {
 	it('reads the feature bytes and decisions the committed parity digest names', async () => {
 		const parity = await computeParity(BASE)

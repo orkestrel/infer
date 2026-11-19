@@ -1,6 +1,14 @@
-import { isAbsent, isIntegerList, isPositiveInteger, isPositiveNumber } from '@src/core'
+import {
+	isAbsent,
+	isIntegerList,
+	isPositiveInteger,
+	isPositiveNumber,
+	isThreadProgram,
+	KERNEL_PROGRAM,
+} from '@src/core'
 import { createHostileValues } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
+import { MALFORMED_PROGRAMS, SLOT_PROGRAM } from '../../setup.js'
 
 describe('validators', () => {
 	it('recognizes absence as undefined or null only', () => {
@@ -34,11 +42,19 @@ describe('validators', () => {
 		).toBe(false)
 	})
 
+	it('recognizes a thread program record whose only member is a non-empty source', () => {
+		expect(
+			[KERNEL_PROGRAM, SLOT_PROGRAM, { source: ' ' }].every((value) => isThreadProgram(value)),
+		).toBe(true)
+		expect(MALFORMED_PROGRAMS.map(([value]) => isThreadProgram(value))).toStrictEqual(
+			MALFORMED_PROGRAMS.map(() => false),
+		)
+	})
+
 	it('stays total over hostile values', () => {
+		const guards = [isAbsent, isPositiveInteger, isPositiveNumber, isIntegerList, isThreadProgram]
 		for (const value of createHostileValues()) {
-			expect(() =>
-				[isAbsent, isPositiveInteger, isPositiveNumber, isIntegerList].map((guard) => guard(value)),
-			).not.toThrow()
+			expect(() => guards.map((guard) => guard(value))).not.toThrow()
 		}
 	})
 })

@@ -29,7 +29,8 @@ The seams and their adapters, by face:
 - **Threads**, behind `ExecutorInterface`: `SerialExecutor` in `src/core` runs every kernel on the
   calling thread. `ThreadExecutor` in `src/core` runs the shared-memory protocol over a
   `ThreadHostInterface`, which `NodeThreadHost` implements over `node:worker_threads` in
-  `src/server` and `WebThreadHost` implements over Web Workers in `src/browser`.
+  `src/server` and `WebThreadHost` implements over Web Workers in `src/browser`. A host runs the
+  `ThreadProgram` its caller names, so another package runs its own work on the same workers.
 - **Digests**: every SHA-256 runs through `crypto.subtle`, which Node and every secure-context page
   expose, so no face adds one.
 
@@ -393,6 +394,35 @@ await executor.destroy()
 
 In the strict mode, the rows a threaded call writes hold the same bits a serial call writes.
 
+A thread host runs whatever `ThreadProgram` its caller names: `ThreadExecutor` passes
+`KERNEL_PROGRAM`, and another package passes its own. A program is the text of a classic script
+that imports nothing and declares `serveThread(setup, post)`. Each worker receives the
+`ThreadSetup` record with its `index` and the host's `size` added, and reports ready by posting
+`{ ready: true }`. The host runs the text with the caller's own authority, so never build a program
+from untrusted text. `start` refuses a malformed program record with the `ARGUMENT` code before it
+creates a worker, `WebThreadHost` refuses a page that is not cross-origin isolated with the
+`HOST` code, and `start` rejects with the `THREAD`
+code when a worker fails, raises, or misses the start bound that the host's `timeout` option sets.
+The following fence runs a caller program on three Node workers, each writing `index * size + 1`
+into its own slot:
+
+```ts
+import { createNodeThreadHost } from '@orkestrel/learn/server'
+
+const program = {
+	source: `function serveThread(setup, post) {
+	const control = new Int32Array(setup.control)
+	Atomics.store(control, setup.index, setup.index * setup.size + 1)
+	post({ ready: true })
+}`,
+}
+const host = createNodeThreadHost({ size: 3 })
+const control = new Int32Array(new SharedArrayBuffer(3 * 4))
+await host.start(program, { control: control.buffer })
+Array.from(control) // [1, 4, 7]
+await host.destroy()
+```
+
 ## Costs and limits
 
 Every figure here is a reading from a recorded run on SmolLM2-135M, whose imported base is
@@ -418,8 +448,10 @@ Node and Chromium agree bit for bit in the strict mode, which uses no relaxed SI
 no host exponential. The P2 probe read 500 of 500 rows bit-identical with zero flipped decisions in
 both modes, and the package proves the strict mode in Node and in Chromium against one committed
 digest. What stays unproved: another engine than V8, such as SpiderMonkey or JavaScriptCore, and the
-fast mode across CPUs, where a relaxed multiply-add can fuse differently. The isolated Web Worker
-path rests on the P2 probe, because the browser test configuration serves no isolation headers.
+fast mode across CPUs, where a relaxed multiply-add can fuse differently. The browser test
+configuration serves no isolation headers, so the isolated Web Worker path rests on the on-demand
+probe `tmp/probes/thread-program/run.ts`, which serves an isolated page and runs a caller program
+and the parity digest through `WebThreadHost`.
 
 The package answers decisions only. It generates no text: generation and chat templates, first on
 Llama and then on Qwen3.5, are deferred.
@@ -492,9 +524,26 @@ The contracts of the thread seam and the kernel memory, from [`types.ts`](../src
 | `GateCommand`         | interface | `{ input, output, width, count }`                                                                     | Describes one SwiGLU gate the executor splits across its threads by element.                                                                             |
 | `BlockLayout`         | interface | `{ attention, projection, output, feedforward, gate, down, keys, values }`                            | Locates one decoder block's weights and cache rows in the kernel memory, each as an element offset from element 0.                                       |
 | `MemoryLayout`        | interface | `{ blocks, norm, cache, activations, projected, attended, residual, normed, gated, product, length }` | Locates every region of the kernel memory a forward reads and writes, for one shape and limit.                                                           |
-| `ThreadContext`       | interface | `{ control }`                                                                                         | Carries what a thread host sends each worker: the executor's context and the control buffer of the shared-memory protocol.                               |
 | `ThreadHostInterface` | interface | `{ size, start(), wait(), destroy() }`                                                                | Starts, waits on, and destroys the worker threads of one host.                                                                                           |
-| `ThreadHostOptions`   | interface | `{ size? }`                                                                                           | Configures a thread host.                                                                                                                                |
+| `ThreadHostOptions`   | interface | `{ size?, timeout? }`                                                                                 | Configures a thread host.                                                                                                                                |
+
+### Thread programs
+
+The program a thread host runs, its check, and its start bound, from
+[`types.ts`](../src/core/types.ts), [`constants.ts`](../src/core/constants.ts),
+[`validators.ts`](../src/core/validators.ts), and [`helpers.ts`](../src/core/helpers.ts):
+
+| Name                    | Kind      | Signature                                                                            | Summary                                                                                                                                                    |
+| ----------------------- | --------- | ------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ThreadProgram`         | interface | `{ source }`                                                                         | Carries the JavaScript a thread host runs on each of its workers.                                                                                          |
+| `ThreadSetup`           | interface | `{ control }`                                                                        | Carries the structured-cloneable record a thread host sends each worker of a program, whose `control` buffer the threads synchronize through.              |
+| `ThreadContext`         | type      | `ExecutorContext & ThreadSetup`                                                      | Carries what a thread executor sends each worker of `KERNEL_PROGRAM`: the executor's context and the control buffer of the shared-memory protocol.         |
+| `KERNEL_PROGRAM`        | const     | `ThreadProgram`                                                                      | Holds the program of the kernel's command loop, which a thread executor runs on every worker.                                                              |
+| `isThreadProgram`       | function  | `(value: unknown) => value is ThreadProgram`                                         | Checks whether a value is a thread program record: exactly one own member, `source`, holding a non-empty string.                                           |
+| `checkThreadProgram`    | function  | `(program: unknown) => void`                                                         | Refuses a value that is not a thread program record, with the `ARGUMENT` code.                                                                             |
+| `describeThreadProgram` | function  | `(program: unknown) => string`                                                       | Describes why a value is not a thread program record, naming each fault it finds.                                                                          |
+| `resolveThreadTimeout`  | function  | `(timeout: number \| undefined) => number`                                           | Resolves a thread host's start bound from its option, refusing a bound that is not a positive integer with the `ARGUMENT` code.                            |
+| `wrapThreadError`       | function  | `(error: unknown, signal: AbortSignal \| undefined, timeout?: number) => LearnError` | Wraps a failure of a thread host's start in a learn error: `ABORT` when the caller aborted, and `THREAD` otherwise, naming the start bound when it passed. |
 
 ### Classes and factories
 
@@ -590,7 +639,7 @@ The head record's prefix, the digest pattern, and the judge's defaults, from
 
 ### Kernel and thread constants
 
-The kernel's tiling, the memory's units, and the thread protocol's deadline and program, from
+The kernel's tiling, the memory's units, and the thread protocol's deadline, from
 [`constants.ts`](../src/core/constants.ts):
 
 | Name               | Kind  | Signature | Summary                                                                                            |
@@ -602,7 +651,6 @@ The kernel's tiling, the memory's units, and the thread protocol's deadline and 
 | `MEMORY_ALIGNMENT` | const | `16`      | Holds the alignment, in 32-bit elements, of each region of the kernel memory.                      |
 | `MEMORY_PAGE`      | const | `65536`   | Holds the bytes in one WebAssembly memory page.                                                    |
 | `THREAD_TIMEOUT`   | const | `60000`   | Holds the longest time, in milliseconds, a thread may take to report ready or to finish its share. |
-| `THREAD_PROGRAM`   | const | `string`  | Holds the JavaScript source of the command loop every worker thread runs.                          |
 
 The WebAssembly type and SIMD codes, the exponential's locals, and the thread protocol's slots and
 opcodes, from the same file:
@@ -882,7 +930,6 @@ The share arithmetic, the thread checks, and the cooperative yield, from
 | `resolveThreadSize` | function | `(size: number \| undefined, processors: number) => number`            | Resolves a thread host's size from its option and the host's logical processors, refusing a size that is not a positive integer with the `ARGUMENT` code. |
 | `matchesReady`      | function | `(reply: unknown) => boolean`                                          | Checks whether a worker's reply reports it ready.                                                                                                         |
 | `renderThreadFault` | function | `(reply: unknown) => string`                                           | Renders the reason a worker's reply gives for failing to start, capped at 500 characters.                                                                 |
-| `wrapThreadError`   | function | `(error: unknown, signal: AbortSignal \| undefined) => LearnError`     | Wraps a failure of a thread host's start in a learn error: an `ABORT` when the caller's signal aborted, and a `THREAD` otherwise.                         |
 | `yieldTurn`         | function | `() => Promise<void>`                                                  | Resolves in a later task of the host's event loop, after every queued microtask has run, so long work lets messages, aborts, and other tasks through.     |
 
 ### Judge helpers and digests
@@ -917,13 +964,13 @@ The Node adapters, published through `@orkestrel/learn/server`, from
 [`NodeThreadHost.ts`](../src/server/hosts/NodeThreadHost.ts), and
 [`constants.ts`](../src/server/constants.ts):
 
-| Name                   | Kind     | Signature                                                            | Summary                                                                                         |
-| ---------------------- | -------- | -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| `createFileSource`     | function | `(path: string \| URL, signal?: AbortSignal) => Promise<FileSource>` | Creates a byte source over a local file, reading its size first.                                |
-| `createNodeThreadHost` | function | `(options?: ThreadHostOptions) => ThreadHostInterface`               | Creates a thread host over `node:worker_threads`.                                               |
-| `FileSource`           | class    | `new (path: string \| URL, size: number) => ByteSourceInterface`     | Reads a model file from the local file system through `node:fs`.                                |
-| `NodeThreadHost`       | class    | `new (options?: ThreadHostOptions) => ThreadHostInterface`           | Starts, waits on, and destroys `node:worker_threads` workers for a thread executor.             |
-| `NODE_THREAD_SOURCE`   | const    | `string`                                                             | Holds the JavaScript source every `node:worker_threads` worker of a `NodeThreadHost` evaluates. |
+| Name                    | Kind     | Signature                                                            | Summary                                                                                                 |
+| ----------------------- | -------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `createFileSource`      | function | `(path: string \| URL, signal?: AbortSignal) => Promise<FileSource>` | Creates a byte source over a local file, reading its size first.                                        |
+| `createNodeThreadHost`  | function | `(options?: ThreadHostOptions) => ThreadHostInterface`               | Creates a thread host over `node:worker_threads`.                                                       |
+| `FileSource`            | class    | `new (path: string \| URL, size: number) => ByteSourceInterface`     | Reads a model file from the local file system through `node:fs`.                                        |
+| `NodeThreadHost`        | class    | `new (options?: ThreadHostOptions) => ThreadHostInterface`           | Starts, waits on, and destroys `node:worker_threads` workers for a thread program.                      |
+| `NODE_THREAD_BOOTSTRAP` | const    | `string`                                                             | Holds the bootstrap line a `NodeThreadHost` appends to a program's source before a worker evaluates it. |
 
 ### Browser face
 
@@ -938,9 +985,9 @@ The browser adapters, published through `@orkestrel/learn/browser`, from
 | `createHTTPSource`      | function  | `(url: string \| URL, options?: HTTPSourceOptions) => Promise<HTTPSource>`                                                   | Creates a byte source over a file at a URL, reading its size from a one-byte range request.                                                  |
 | `createWebThreadHost`   | function  | `(options?: ThreadHostOptions) => ThreadHostInterface`                                                                       | Creates a thread host over Web Workers, which starts only on a cross-origin isolated page.                                                   |
 | `HTTPSource`            | class     | `new (url: string \| URL, size: number, options?: HTTPSourceOptions) => ByteSourceInterface`                                 | Reads a model file over HTTP, one byte-range request per read.                                                                               |
-| `WebThreadHost`         | class     | `new (options?: ThreadHostOptions) => ThreadHostInterface`                                                                   | Starts, waits on, and destroys Web Workers for a thread executor on a cross-origin isolated page.                                            |
+| `WebThreadHost`         | class     | `new (options?: ThreadHostOptions) => ThreadHostInterface`                                                                   | Starts, waits on, and destroys Web Workers for a thread program on a cross-origin isolated page.                                             |
 | `HTTPSourceOptions`     | interface | `{ headers?, fetch?, signal? }`                                                                                              | Configures a byte source that reads a model file through HTTP range requests.                                                                |
-| `WEB_THREAD_SOURCE`     | const     | `string`                                                                                                                     | Holds the JavaScript source every Web Worker of a `WebThreadHost` runs.                                                                      |
+| `WEB_THREAD_BOOTSTRAP`  | const     | `string`                                                                                                                     | Holds the bootstrap line a `WebThreadHost` appends to a program's source before a Web Worker runs it.                                        |
 | `CONTENT_RANGE_PATTERN` | const     | `RegExp`                                                                                                                     | Holds the pattern a satisfied byte-range response's `Content-Range` header matches: the first and last byte sent and the file's full length. |
 | `parseContentRange`     | function  | `(value: string \| null) => readonly [first: number, last: number, size: number] \| undefined`                               | Parses a `Content-Range` header of a satisfied byte-range response.                                                                          |
 | `buildRangeHeaders`     | function  | `(headers: Readonly<Record<string, string>> \| undefined, first: number, last: number) => Readonly<Record<string, string>>`  | Builds the headers of one byte-range request: the caller's headers, without any `range` header of theirs, plus the range.                    |
@@ -978,7 +1025,7 @@ The public methods of each behavioral interface, and of each public class that i
 
 | Method    | Returns         | Summary                                                                                             |
 | --------- | --------------- | --------------------------------------------------------------------------------------------------- |
-| `start`   | `Promise<void>` | Starts every worker on a context and resolves once each reports ready.                              |
+| `start`   | `Promise<void>` | Starts every worker on a program and its setup, and resolves once each reports ready.               |
 | `wait`    | `void`          | Blocks the calling thread while `control[index]` holds `value`, for at most `timeout` milliseconds. |
 | `destroy` | `Promise<void>` | Terminates every worker.                                                                            |
 
@@ -1037,7 +1084,7 @@ The public methods of each behavioral interface, and of each public class that i
 
 | Method    | Returns         | Summary                                                                                                               |
 | --------- | --------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `start`   | `Promise<void>` | Starts every worker on a context and resolves once each reports ready.                                                |
+| `start`   | `Promise<void>` | Starts every worker on a program and its setup, and resolves once each reports ready.                                 |
 | `wait`    | `void`          | Blocks the calling thread in `Atomics.wait` while `control[index]` holds `value`, for at most `timeout` milliseconds. |
 | `destroy` | `Promise<void>` | Terminates every worker; a second call does nothing.                                                                  |
 
@@ -1045,7 +1092,7 @@ The public methods of each behavioral interface, and of each public class that i
 
 | Method    | Returns         | Summary                                                                                           |
 | --------- | --------------- | ------------------------------------------------------------------------------------------------- |
-| `start`   | `Promise<void>` | Starts every worker on a context and resolves once each reports ready.                            |
+| `start`   | `Promise<void>` | Starts every worker on a program and its setup, and resolves once each reports ready.             |
 | `wait`    | `void`          | Spins on `Atomics.load` while `control[index]` holds `value`, for at most `timeout` milliseconds. |
 | `destroy` | `Promise<void>` | Terminates every worker; a second call does nothing.                                              |
 

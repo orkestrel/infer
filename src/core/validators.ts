@@ -1,11 +1,14 @@
+import type { ThreadProgram } from './types.js'
 import {
 	andOf,
 	arrayOf,
+	isNonEmptyString,
 	isNonNegativeInteger,
 	isNull,
 	isNumber,
 	isSafeInteger,
 	isUndefined,
+	recordOf,
 } from '@orkestrel/contract'
 
 /**
@@ -71,4 +74,22 @@ export function isPositiveNumber(value: unknown): value is number {
  */
 export function isIntegerList(value: unknown): value is readonly number[] {
 	return arrayOf(andOf(isNonNegativeInteger, isSafeInteger))(value)
+}
+
+/**
+ * Checks whether a value is a thread program record: exactly one own member, `source`, holding a
+ * non-empty string.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a record whose only member is a non-empty `source` string; false
+ * otherwise
+ *
+ * @example
+ * ```ts
+ * isThreadProgram({ source: 'function serveThread(setup, post) {}' }) // true
+ * isThreadProgram({ source: '', name: 'fit' }) // false
+ * ```
+ */
+export function isThreadProgram(value: unknown): value is ThreadProgram {
+	return recordOf({ source: isNonEmptyString })(value)
 }

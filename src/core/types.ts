@@ -616,22 +616,58 @@ export interface ExecutorInterface {
 }
 
 /**
- * Carries what a thread host sends each worker: the executor's context and the control buffer of the
- * shared-memory protocol.
+ * Carries the JavaScript a thread host runs on each of its workers.
  *
  * @remarks
- * The host adds each worker's index and its own `size` to the message it posts, so every worker
- * computes its share.
+ * `source` is the text of a classic script that imports nothing and declares a top-level
+ * `serveThread(setup, post)` function. Each host appends one bootstrap line that calls
+ * `serveThread` with the worker's first message, the setup with the worker's `index` and the host's
+ * `size` added, and a `post` function that sends a message to the calling thread. The program
+ * reports ready by posting `{ ready: true }` and refuses to start by posting
+ * `{ error: 'reason' }`; the host reads only that first message. The host runs the text with the
+ * caller's own authority: never build a program from untrusted text.
  *
  * @example
  * ```ts
- * await host.start({ ...context, control: new SharedArrayBuffer(64) })
+ * const program: ThreadProgram = {
+ * 	source: 'function serveThread(setup, post) { post({ ready: true }) }',
+ * }
  * ```
  */
-export interface ThreadContext extends ExecutorContext {
+export interface ThreadProgram {
+	/** Holds the script that declares `serveThread(setup, post)`. */
+	readonly source: string
+}
+
+/**
+ * Carries the structured-cloneable record a thread host sends each worker of a program, whose
+ * `control` buffer the threads synchronize through.
+ *
+ * @remarks
+ * The host posts each worker its own copy of the record's own enumerable members with the worker's
+ * `index` and the host's `size` added, so every worker can compute its share. A program declares
+ * any other member it reads, such as a shared memory or a module, beside `control`.
+ *
+ * @example
+ * ```ts
+ * await host.start(program, { control: new SharedArrayBuffer(64) })
+ * ```
+ */
+export interface ThreadSetup {
 	/** Holds the control slots the calling thread and the workers synchronize through. */
 	readonly control: SharedArrayBuffer
 }
+
+/**
+ * Carries what a thread executor sends each worker of `KERNEL_PROGRAM`: the executor's context and
+ * the control buffer of the shared-memory protocol.
+ *
+ * @example
+ * ```ts
+ * await host.start(KERNEL_PROGRAM, { ...context, control: new SharedArrayBuffer(64) })
+ * ```
+ */
+export type ThreadContext = ExecutorContext & ThreadSetup
 
 /**
  * Starts, waits on, and destroys the worker threads of one host.
@@ -639,12 +675,14 @@ export interface ThreadContext extends ExecutorContext {
  * @remarks
  * The host adapter of the thread seam: `src/server` implements it over `node:worker_threads`, and
  * `src/browser` over Web Workers, refusing with the `HOST` code unless `crossOriginIsolated` holds.
- * `wait` mirrors `Atomics.wait`, and belongs to the host because a page's main thread may not call
- * `Atomics.wait`: the browser host spins on `Atomics.load` instead.
+ * `start` runs the program its caller names, learn's `KERNEL_PROGRAM` or another package's own, and
+ * refuses a malformed program record with the `ARGUMENT` code. `wait` mirrors `Atomics.wait`, and
+ * belongs to the host because a page's main thread may not call `Atomics.wait`: the browser host
+ * spins on `Atomics.load` instead.
  *
  * @example
  * ```ts
- * await host.start(context, signal)
+ * await host.start(program, setup, signal)
  * host.wait(control, 1, 0, 60_000)
  * await host.destroy()
  * ```
@@ -653,12 +691,13 @@ export interface ThreadHostInterface {
 	/** Holds the number of worker threads the host starts. */
 	readonly size: number
 	/**
-	 * Starts every worker on a context and resolves once each reports ready.
+	 * Starts every worker on a program and its setup, and resolves once each reports ready.
 	 *
-	 * @param context - The executor context and the control buffer to send each worker
+	 * @param program - The program each worker runs
+	 * @param setup - The record each worker receives, with its index and the host's size added
 	 * @param signal - Cancels the start; it then rejects with the `ABORT` code
 	 */
-	start(context: ThreadContext, signal?: AbortSignal): Promise<void>
+	start(program: ThreadProgram, setup: ThreadSetup, signal?: AbortSignal): Promise<void>
 	/**
 	 * Blocks the calling thread while `control[index]` holds `value`, for at most `timeout`
 	 * milliseconds.
@@ -678,16 +717,19 @@ export interface ThreadHostInterface {
  *
  * @remarks
  * `size` is the number of worker threads. Default: one fewer than the host's logical processors,
- * and at least 1.
+ * and at least 1. `timeout` is the longest time, in milliseconds, a start waits for every worker to
+ * report ready, a positive integer. Default: `THREAD_TIMEOUT`.
  *
  * @example
  * ```ts
- * const options: ThreadHostOptions = { size: 15 }
+ * const options: ThreadHostOptions = { size: 15, timeout: 10_000 }
  * ```
  */
 export interface ThreadHostOptions {
 	/** Holds the number of worker threads. */
 	readonly size?: number
+	/** Holds the longest time, in milliseconds, a start waits for every worker to report ready. */
+	readonly timeout?: number
 }
 
 /**

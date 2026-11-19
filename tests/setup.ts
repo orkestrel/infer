@@ -12,8 +12,9 @@ import type {
 	GateCommand,
 	GGUFFormat,
 	MultiplyCommand,
-	ThreadContext,
 	ThreadHostInterface,
+	ThreadProgram,
+	ThreadSetup,
 	TokenizerInterface,
 } from '@src/core'
 import type { JudgeQuestion } from '@orkestrel/agent'
@@ -1109,9 +1110,63 @@ export interface MultiplyShape {
 /** Pairs an inert thread host with the recorders of its `start` and `destroy` calls. */
 export interface HostFixture {
 	readonly host: ThreadHostInterface
-	readonly starts: RecorderInterface<readonly [ThreadContext]>
+	readonly starts: RecorderInterface<readonly [ThreadProgram, ThreadSetup]>
 	readonly destroys: RecorderInterface<readonly []>
 }
+
+/**
+ * Holds a caller program: each worker writes `index * size + 1` into control slot `index`, then
+ * reports ready. Three workers leave the slots `[1, 4, 7]`.
+ */
+export const SLOT_PROGRAM: ThreadProgram = Object.freeze({
+	source: `function serveThread(setup, post) {
+	const control = new Int32Array(setup.control)
+	Atomics.store(control, setup.index, setup.index * setup.size + 1)
+	post({ ready: true })
+}`,
+})
+
+/**
+ * Holds a caller program that never reports ready: each worker blocks in `Atomics.wait` on control
+ * slot 0 while it holds 0, so only the start bound, an abort, or a terminate ends its start.
+ */
+export const SILENT_PROGRAM: ThreadProgram = Object.freeze({
+	source: `function serveThread(setup) {
+	Atomics.wait(new Int32Array(setup.control), 0, 0)
+}`,
+})
+
+/** Holds a caller program that refuses to start: each worker posts an error reply. */
+export const REFUSING_PROGRAM: ThreadProgram = Object.freeze({
+	source: `function serveThread(setup, post) {
+	post({ error: 'no features in worker ' + setup.index })
+}`,
+})
+
+/** Holds a caller program whose source does not parse, so each worker raises as it loads. */
+export const BROKEN_PROGRAM: ThreadProgram = Object.freeze({
+	source: 'function serveThread(setup, post) {',
+})
+
+/**
+ * Lists values a host's `start` must refuse as its program, each with the fault the refusal names:
+ * absent, a primitive, an array, a record missing `source`, an empty or non-string `source`, and a
+ * record carrying an undeclared member.
+ */
+export const MALFORMED_PROGRAMS: ReadonlyArray<readonly [value: unknown, fault: string]> =
+	Object.freeze([
+		[undefined, 'it is undefined, not a plain record'],
+		[null, 'it is null, not a plain record'],
+		['function serveThread() {}', 'it is a string, not a plain record'],
+		[['function serveThread() {}'], 'it is an array, not a plain record'],
+		[{}, 'its source is missing'],
+		[{ source: '' }, 'its source is empty'],
+		[{ source: 7 }, 'its source is a number, not a string'],
+		[
+			{ source: 'function serveThread() {}', name: 'fit' },
+			'it carries "name", which a program does not declare',
+		],
+	])
 
 /**
  * Holds a small decoder shape whose head width, 16, the SIMD kernel steps and whose weights fit a
@@ -1337,12 +1392,12 @@ export function executeForward(
  * dispatch while no worker runs.
  */
 export function createInertHost(size: number): HostFixture {
-	const starts = createRecorder<readonly [ThreadContext]>()
+	const starts = createRecorder<readonly [ThreadProgram, ThreadSetup]>()
 	const destroys = createRecorder<readonly []>()
 	return {
 		host: {
 			size,
-			start: async (context: ThreadContext) => starts.handler(context),
+			start: async (program: ThreadProgram, setup: ThreadSetup) => starts.handler(program, setup),
 			wait: () => undefined,
 			destroy: async () => destroys.handler(),
 		},
@@ -2102,15 +2157,19 @@ export const PARITY_DIGEST: Digest =
 
 /**
  * Runs the parity proof over a base in the host it runs in: loads the base in the strict mode on
- * the serial executor, binds a seeded `JUDGE_QUESTIONS.choice` head at the base's last block,
- * embeds every `PARITY_STATES` entry at that depth, and decides each state by its largest
- * probability.
+ * an executor, the serial one by default, binds a seeded `JUDGE_QUESTIONS.choice` head at the
+ * base's last block, embeds every `PARITY_STATES` entry at that depth, and decides each state by its
+ * largest probability.
  *
  * @param base - The base file, which the tiny decoder's shape and the fixture tokenizer describe
+ * @param executor - The executor the backbone then owns and destroys; default: a serial executor
  * @returns The digest of the feature bytes and the decisions, and the decisions
  */
-export async function computeParity(base: Uint8Array<ArrayBuffer>): Promise<ParityReading> {
-	const backbone = await createBackbone(new MemorySource(base), createSerialExecutor(), {
+export async function computeParity(
+	base: Uint8Array<ArrayBuffer>,
+	executor: ExecutorInterface = createSerialExecutor(),
+): Promise<ParityReading> {
+	const backbone = await createBackbone(new MemorySource(base), executor, {
 		strict: true,
 		limit: PARITY_LIMIT,
 	})
