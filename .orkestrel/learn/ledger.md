@@ -62,3 +62,4 @@
 | 2026-11-19 | The fleet survey: timeout and agent's judgments now; emitter, indexeddb, csv, pool, and study deferred | Orchestrator | `plan.md` U14, U15 |
 | 2026-11-19 | Train U13: the threaded fit | `opus`, Claude Opus 5.5 (Astra dark) | train `5a1b5a0` |
 | 2026-11-19 | Train's export-list fix, gates, the threads probe, and the claim-5 sweep | Orchestrator, through the host lane | train `16d471c` |
+| 2026-11-19 | Train U15: agent's judgments as training rows | `opus`, Claude Opus 5.5 (Astra dark) | train `3da2c28` |
