@@ -41,3 +41,6 @@
 | 2026-11-19 | User: no Python anywhere, weights as data, interop with other trainers | `user` | `tenets.md` |
 | 2026-11-19 | U7: the publish chain, claim 3 in both hosts, and the yield proof | `opus`, Claude Opus 5.5 (Astra dark) | `fafeaa6` |
 | 2026-11-19 | Gates, test runs, and the parity expectation | Orchestrator, through the host lane | `fafeaa6` |
+| 2026-11-19 | User: Llama baseline first; generation and Qwen3.5 deferred | `user` | `9d51641` |
+| 2026-11-19 | U9: importing other trainers' Llama checkpoints | `opus`, Claude Opus 5.5 (Astra dark) | `cc8a5f1` |
+| 2026-11-19 | The backbone's memory-ceiling refusal, U9's open deviation | Orchestrator | `cc8a5f1` |

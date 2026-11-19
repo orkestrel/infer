@@ -142,15 +142,22 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
     - proved claim 3 in the package, with Node and Chromium both asserting one committed parity digest;
     - made the yield proof an ordering.
   - Every gate is green: service 21 passed, and the judge reads 129.1 ms.
-- **Next action:** U6 writes in train. Meanwhile run U9, the import's interop with other trainers.
+- **2026-11-19.**
+  - The user ruled the Llama family first, to completion, as the baseline. Generation and Qwen3.5 join § Deferred with their triggers (`9d51641`).
+  - U9 (`cc8a5f1`) made claim 6's import half true:
+    - `importShards` reads an index and its shards, refusing each shard mismatch by name;
+    - a stored `rotary_emb.inv_freq` is dropped, and every other unmapped tensor refuses;
+    - tied output is read from `tie_word_embeddings`;
+    - the architecture-neutral readers carry no Llama names.
+  - SmolLM2-135M split into two shards imports to the same 270,814,720 bytes as the single file.
+  - `createBackbone` now refuses a memory past 4 GiB before allocating it, instead of throwing the engine's `RangeError`.
+  - Every gate is green: service 22 passed, and the judge reads 121.7 ms.
+- **Next action:** U6 writes in train. Meanwhile run U8, the guide. Re-pin train to learn after U6 commits.
 
 ## Sequence
 
 1. **U6, `@orkestrel/train`,** in its own repository (D2). In flight.
-2. **U9, interop with other trainers** (claim 6).
-   - `importBase` reads a sharded checkpoint through `model.safetensors.index.json`.
-   - It drops known bookkeeping tensors, such as a stored rotary frequency, and still refuses any other unmapped tensor by name.
-   - Its tests run on checkpoints written in TypeScript in the shapes Hugging Face trainers save.
+2. **U9, interop with other trainers** (claim 6). Done (`cc8a5f1`).
 3. **U8, the guide,** under `documentation.md`, including the head file's format field by field.
 4. **The consumer arm.** A memory-study arm in Agent, a planned unit in that repository (D4).
 5. **The fresh read.** The exit criterion's read, with the head's depth fixed before the run, on new ABCD and Taskmaster turns that the training rows never held, labelled through a Study bundle (D4).
