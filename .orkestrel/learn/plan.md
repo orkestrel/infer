@@ -167,22 +167,27 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
   - ndjson runs at 1.23× a bare split-and-parse; abort doesn't appear.
   - Claude Fable 5.2 reviewed the evidence pack (`tmp/units/perf-consult-pack.md`). The remote session got `tmp/units/remote-perf-handoff.md`: change codec `decodeUTF8`; leave contract, ndjson, and abort, with optional small guards.
   - The in-house hotspots are learn's TypeScript gate loop on the calling thread (`Backbone#feed`, about 55 ms of a 129 ms judge call) and train's scalar-accumulator fit arithmetic.
-- **Next action:** U8, the guide, writes in learn. Then train's guide, the two performance units, and the consumer arm (D4).
+- **2026-11-19.**
+  - U8 wrote learn's guide (`0b0533f`): 281 exports documented, with parity proved by `tests/guides.test.ts`. Train's guide followed (train `c49ff16`): 72 exports.
+  - U10 moved the SwiGLU gate into the kernel across the executor's threads (`c6ed6f2`), bit-identical in both modes, with `PARITY_DIGEST` unchanged and P2's 500 fast-arm decisions still matching.
+    - In the service gates, the judge reads 97.7 ms, against 122.6 ms; the standalone profile reads 84.6 ms, against 128.8 ms.
+    - A no-op dispatch costs 53.8 µs.
+    - The calling thread still spends about 18 ms per call on normalize, attention prep, and add. Moving that work is worth at most about 15 ms, so it's optional.
+    - Widening straight into the weight memory needs D7, which stays held.
+  - Scaffold 0.0.143, drafted elsewhere, adds bindings exemptions for records. The scaffold session holds the campaign's six other gaps for 0.0.144.
+- **Next action:** U11, train performance, writes in train. Then the consumer arm (D4).
 
 ## Sequence
 
 1. **U6, `@orkestrel/train`,** in its own repository (D2). Done (train `0546179`); claim 5 holds.
 2. **U9, interop with other trainers** (claim 6). Done (`cc8a5f1`).
-3. **U8, the guide,** under `documentation.md`, including the head file's format field by field. Train's guide follows it.
-4. **U10, learn performance,** each change bit-equal under `strict`. In order:
-   - the gate loop without division;
-   - the gate as a worker kernel after the gate multiply (judge 128.8 ms to about 75 to 80 ms, estimated);
-   - a no-op dispatch timing before any fusion of normalize, rotate, and add;
-   - BF16 widening through a `Uint16Array` view, straight into the weight memory if the law admits it (D7 is adjacent).
-5. **U11, train performance,** each change byte-equal on E1's head weights:
+3. **U8, the guide,** under `documentation.md`, including the head file's format field by field. Done (`0b0533f`); train's guide is done too (train `c49ff16`).
+4. **U10, learn performance,** each change bit-equal under `strict`. Done (`c6ed6f2`): the gate runs in the kernel, the dispatch is measured, and the BF16 view is in place.
+   - Optional follow-up: normalize, rotation, and add in the kernel, worth up to about 15 ms per call.
+5. **U11, train performance,** each change byte-equal on E1's head weights. In flight:
    - four independent accumulators in `computeProbabilities` and `computeGradient`;
    - counted loops in `stepAdam` and the binary sigmoid;
-   - fits across folds and penalties on learn's thread host (7-way 234.7 s to roughly 10 to 20 s, estimated).
+   - a design note for fits across threads. Learn's thread hosts run only learn's kernel program, so train needs a host seam first.
 6. **The consumer arm.** A memory-study arm in Agent, a planned unit in that repository (D4).
 7. **The fresh read.** The exit criterion's read, with the head's depth fixed before the run, on new ABCD and Taskmaster turns that the training rows never held, labelled through a Study bundle (D4).
 8. **Audit and verify.** One falsify round on the integrated result, then the tree-wide gates.

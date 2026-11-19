@@ -49,3 +49,8 @@
 | 2026-11-19 | User: what contract and the other dependencies need for learn and train's performance | `user` | `plan.md` § State |
 | 2026-11-19 | CPU profiles and primitive timings for the performance question | Orchestrator, through the host lane | `tmp/units/perf-consult-pack.md` |
 | 2026-11-19 | Performance consultation: the remote handoff and the in-house list | `planner`, Claude Fable 5.2 (read-only) | `tmp/units/remote-perf-handoff.md` |
+| 2026-11-19 | U8: the learn guide | `opus`, Claude Opus 5.5 (Astra dark) | `0b0533f` |
+| 2026-11-19 | Train U8: the train guide | `opus`, Claude Opus 5.5 (Astra dark) | train `c49ff16` |
+| 2026-11-19 | U10: the gate in the kernel | `opus`, Claude Opus 5.5 (Astra dark) | `c6ed6f2` |
+| 2026-11-19 | Guide parity fixes, repairs, re-pins, gates, probes, and re-profile | Orchestrator, through the host lane | `0b0533f`, `6f1016a`, train `c49ff16` |
+| 2026-11-19 | User: relay scaffold's separate work and the campaign's gaps to the scaffold session | `user` | `tmp/units/roster.md` |
