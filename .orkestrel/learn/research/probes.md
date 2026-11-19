@@ -106,3 +106,48 @@ Mean-pooled features after each depth, read by 5 repeats of stratified 5-fold cr
 ### Output-parameter kernel: free
 
 A kernel writing into an output array its caller passes in reads 0.971 to 0.997 times the kernel that creates its own output, on the matrix-vector and matrix-multiply shapes. An identical copy reads 1.000 to 1.002.
+
+## P2: portability between Node and Chromium
+
+### PASS, and strict is BIT-EQUAL
+
+One set of SmolLM2-135M bytes and one head file were read by Node and by a headless Chromium page. The page received its modules and bytes through network routes, with COOP and COEP headers on its document. Each judge call ran the forward stopped after layer 18, then a 7-way head and a binary correction head fitted on Node.
+
+- **The reference set:** 500 rows (8 corrections, 492 others), whose rows the heads never fit on.
+
+| Arm | Rows bit-identical across hosts | Flipped decisions (7-way / binary) |
+| --- | --- | --- |
+| `fast`: relaxed SIMD, host `Math.exp` | 500 of 500 | 0 / 0 |
+| `strict`: non-relaxed SIMD, an arithmetic exponential | 500 of 500 | 0 / 0 |
+
+- **The hosts agree bit for bit in both arms** on this machine.
+  - `strict` uses no relaxed operation and no host exponential, so it is the mode that can promise bit equality across machines.
+  - Relaxed multiply-add may fuse differently on another CPU.
+- **The page runs as fast as Node.** Medians in ms per judge call, forward stopped after layer 18:
+
+| Host and arm | 16 tokens | 75 tokens |
+| --- | --- | --- |
+| Node, one thread, `fast` | 82.6 | 466.7 |
+| Node, one thread, `strict` | 111.9 | 610.2 |
+| Chromium, one thread, `fast` | 75.3 | 419.7 |
+| Chromium, one thread, `strict` | 96.3 | 517.9 |
+| Chromium, isolated, 15 Web Workers, `fast` | 30.6 | 148.9 |
+
+- **Isolation.** The isolated page reports `crossOriginIsolated` and shares one `WebAssembly.Memory` with 15 Web Workers. The page's main thread may not call `Atomics.wait`, so it spins on `Atomics.load`. A page served without the headers is not isolated and has no `SharedArrayBuffer`.
+- **What `strict` costs:** 1.23 to 1.35 times `fast`.
+- **The byte transfer:** 269 MB in 31 s, through 33 base64 route chunks over the browser protocol. That is an artifact of the harness, not a page fetch. Hashing took 579 ms and widening BF16 to f32 took 320 ms.
+- **Controls:**
+  - **Sensitivity:** one flipped exponent bit in layer 0's query projection moves all 500 page features above 1e-3.
+  - **Identical sides:** two Node passes are bit-identical on all 500 rows.
+- **The pre-run amendment.** It moved 9 of the 17 corrections out of the reference set, after the first run voided in setup with no correction left for the binary head to fit on.
+
+### The seams
+
+These are the places where probe code reached a host API. Each is a seam with a host adapter on both faces:
+- reading bytes: a file on Node, a fetch in a page;
+- running threads: `node:worker_threads` on Node, Web Workers in an isolated page;
+- waiting: `Atomics.wait` on Node and on workers, a spin or an async wait on a page's main thread;
+- shared memory: a shared `WebAssembly.Memory` when isolated, a private one otherwise;
+- hashing: `node:crypto` against `crypto.subtle`, where `crypto.subtle` serves both hosts.
+
+Errors, guards, the tokenizer, the forward, the heads, and the WebAssembly assembler ran in the page unchanged once they imported no Node module.

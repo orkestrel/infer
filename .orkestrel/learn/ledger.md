@@ -26,3 +26,4 @@
 | 2026-11-19 | User: run the fresh read on new ABCD and Taskmaster turns | `user` | `plan.md` § Sequence |
 | 2026-11-19 | U0: rebuild the workspace from `scaffold new` | Orchestrator | `983016e` |
 | 2026-11-19 | U0 gates | `verifier`, Claude Haiku 5.5 | `983016e` |
+| 2026-11-19 | P2: portability between Node and Chromium | `opus`, Claude Opus 5.5 (Astra dark) | `research/probes.md` § P2 |

@@ -117,15 +117,17 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
   - The user ruled that any `@orkestrel` package may be added, which closes D5 and D6.
   - The user ruled that the fresh read uses new ABCD and Taskmaster turns, labelled through a Study bundle, which closes D8.
   - U0 rebuilt this repository as a fresh scaffold 0.0.140 workspace with `src` core, browser, and server (`983016e`). Its gates are green.
-- **Next action:** P2.
+- **2026-11-19.**
+  - P2 closed with PASS: Node and Chromium agree bit for bit on 500 rows in both arms, and `strict` is BIT-EQUAL at 1.23 to 1.35 times `fast`.
+  - The page runs as fast as Node, and an isolated page runs 15 Web Workers at 149 ms for 75 tokens.
+  - Scaffold 0.0.141 is published with the contained-`let` rule.
+- **Next action:** adopt scaffold 0.0.141, then U1.
 
 ## Sequence
 
-1. **P2, portability.**
-   - Write the base and head files on Node, then read their decisions in Chromium.
-   - Arms: strict against relaxed SIMD, an arithmetic exp against the host exp, and isolated against not isolated.
+1. **Adopt scaffold 0.0.141**, which carries the contained-`let` rule.
 2. **U1, learn types and errors.**
-3. **U2, U3, and U4.** U4 waits on P2.
+3. **U2, U3, and U4.**
    - U2: GGUF and the header contracts.
    - U3: the tokenizer.
    - U4: the kernels and the thread seam with both host faces.
