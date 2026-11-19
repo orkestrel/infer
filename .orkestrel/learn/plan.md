@@ -52,6 +52,7 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
   - `@orkestrel/learn` depends on `contract`, `abort`, and `agent`.
   - `@orkestrel/train` depends on `learn`, `contract`, and `ndjson`.
 - **The first model** is SmolLM2-135M, frozen, with fitted heads.
+- **Feature depth.** A head file records the depth its feature reads. The forward stops at the deepest depth any loaded head needs. P1 read layer 18 as the strongest correction depth.
 - **The first training capability** is frozen-feature heads: multinomial, plus a binary head for a rare class.
   - It refuses a label with fewer rows than folds.
   - It reports an operating table of caught against false.
@@ -82,6 +83,10 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
 - **D2.** The home of `@orkestrel/train`.
 - **D3.** Entity names under `@orkestrel/learn`, settled at U1 with `scaffold surface`. Avoid `Inference*`, `Transformer`, `Model`, `tokenize`, `Decision`, `Artifact`, and `WorkflowCheckpoint`, which other packages own.
 - **D4.** P3 needs the agent session's chat study, and P4 needs its labeler. Coordinate with that session at each step.
+- **D5.** P2 drives Chromium. It needs `@orkestrel/browser` as a development dependency of this repository, on the user's word.
+- **D6.** The packages' dependencies, on the user's word:
+  - `@orkestrel/learn` on `contract`, `abort`, and `agent`;
+  - `@orkestrel/train` on `learn`, `contract`, and `ndjson`.
 
 ## Deferred
 
@@ -103,26 +108,22 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
 - **2026-11-19.**
   - Two probe rounds and one blind design round are done (`eb9eb20`).
   - The user ruled the names, `tenets.md`, and D1's dispatch.
+  - P1 closed: the admitted state limit is 128 tokens within 450 ms on workers, and `src/core` alone on one thread answers a 16-token state in 130 ms. Layer 18 carries the correction signal better than layer 30. A kernel writing a caller's output array costs no speed.
   - No package code exists yet.
-- **Next action:** P1.
+- **Next action:** P2, once the user rules D5.
 
 ## Sequence
 
-1. **P1, limit and layers.**
-   - A cold forward at several state lengths on WebAssembly workers, and on one core thread.
-   - Correction AUC by layer depth.
-   - `createNodeWorker` dispatch against a direct barrier.
-   - The output-parameter kernel form.
-2. **P2, portability.**
+1. **P2, portability.**
    - Write the base and head files on Node, then read their decisions in Chromium.
    - Arms: strict against relaxed SIMD, an arithmetic exp against the host exp, and isolated against not isolated.
-3. **P3, seam.** An in-process judge in Agent's chat study, graded by Study, with a head arm and a constrained-readout arm (D4).
-4. **P4, fresh read.** The head against `tev1` and the single cutoff on a fresh, sealed, labelled corpus (D4).
-5. **U1, learn types and errors.**
-6. **U2, U3, and U4.**
+2. **P3, seam.** An in-process judge in Agent's chat study, graded by Study, with a head arm and a constrained-readout arm (D4).
+3. **P4, fresh read.** The head, at a depth fixed before the run, against `tev1` and the single cutoff on a fresh, sealed, labelled corpus (D4).
+4. **U1, learn types and errors.**
+5. **U2, U3, and U4.**
    - U2: GGUF and the header contracts.
    - U3: the tokenizer.
    - U4: the kernels and the thread seam with both host faces.
-7. **U5, the forward, the head readout, and the judge.**
-8. **U6, `@orkestrel/train`** (D2).
-9. **Audit and verify.** One falsify round on the integrated result, then the tree-wide gates.
+6. **U5, the forward, the head readout, and the judge.**
+7. **U6, `@orkestrel/train`** (D2).
+8. **Audit and verify.** One falsify round on the integrated result, then the tree-wide gates.

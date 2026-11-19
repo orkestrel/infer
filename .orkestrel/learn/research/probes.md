@@ -70,3 +70,39 @@ The candidate rewrote the bench-hot walks in the contained form. `test:src` pass
 | compiled array guard | +15.67% | 1.42% |
 
 The array rewrite also turned a one-pass `Array.from(indices, mapper)` copy into preallocate-then-write, so its loop form is confounded. The control repeated a quarter of the clone's record walk. It read +14.60% against a 0.70% bar.
+
+## P1: limit, layers, and the output-parameter kernel
+
+### Limit: PASS
+
+One judge call on the real SmolLM2-135M weights: a cold forward over the state tokens alone, the mean-pooled feature, then a 7-way head. Medians in ms. Every arm sits within 7.5e-7 relative L2 of the TypeScript oracle.
+
+| Tokens | WebAssembly, 15 workers | WebAssembly, 1 thread (`src/core` alone) | TypeScript, 1 thread |
+| --- | --- | --- | --- |
+| 16 | 42 | 130 | 1,663 |
+| 75 | 210 | 727 | 8,173 |
+| 128 | 388 | 1,406 | 13,801 |
+| 256 | 994 | 3,888 | 28,657 |
+
+- **Admitted limit:** 128 tokens within 450 ms on workers. E1's states average 16 tokens, with a maximum of 75.
+- **Construction:** 437 ms for reading and widening the weights, 7 ms for compiling the module, and 212 ms for spawning 15 workers.
+
+### Layers: TRUNCATE
+
+Mean-pooled features after each depth, read by 5 repeats of stratified 5-fold cross-validation over the same 2,770 rows:
+
+| Depth | Binary correction AUC (95%) | Against layer 30, paired (95%) | 7-way accuracy |
+| --- | --- | --- | --- |
+| 6 | 0.828 (0.747 to 0.897) | −0.093 to +0.060 | 0.830 |
+| 12 | 0.896 (0.826 to 0.952) | −0.022 to +0.129 | 0.842 |
+| 18 | 0.930 (0.886 to 0.965) | +0.038 to +0.156 | 0.848 |
+| 24 | 0.852 (0.739 to 0.940) | −0.049 to +0.064 | 0.844 |
+| 30 | 0.840 (0.753 to 0.909) | 0 | 0.832 |
+
+- **Layer 18 beats the full 30 layers.** It ranks corrections better, scores the best accuracy, and costs about 60 percent of the forward.
+- **Selection bias.** The depth was chosen on rows earlier rounds read, so a fresh read must fix the depth before it runs.
+- **The pre-run amendment.** The verdict compares each depth with layer 30 on the same bootstrap resamples. It was amended before any P1 result, because the first sealed form could not pass at any depth.
+
+### Output-parameter kernel: free
+
+A kernel writing into an output array its caller passes in reads 0.971 to 0.997 times the kernel that creates its own output, on the matrix-vector and matrix-multiply shapes. An identical copy reads 1.000 to 1.002.
