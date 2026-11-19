@@ -83,8 +83,17 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
 - **D7.** The output-parameter exemption, which lets a kernel write a typed array its caller passes in. The scaffold session held it because it changes § Immutability. P1 measured it as free (0.971 to 0.997). Kernels need it only if an owning entity can't hold its own buffers, so the user rules on it when a unit shows that need.
 - **D2.** The home of `@orkestrel/train`.
 - **D3.** Entity names under `@orkestrel/learn`, settled at U1 with `scaffold surface`. Avoid `Inference*`, `Transformer`, `Model`, `tokenize`, `Decision`, `Artifact`, and `WorkflowCheckpoint`, which other packages own.
-- **D4.** P3 needs the agent session's chat study, and P4 needs its labeler. Coordinate with that session at each step.
+- **D4.** The consumer arm and the fresh read need the agent session's resources.
+  - Its chat study asks no judge.
+  - A memory-study arm is a planned unit in Agent after Study 0.0.28 is pinned and its version cleanup lands.
+  - Its labeler takes a sealed Study packet, not raw turns, at about 17 s per four-row request.
+  - Coordinate with that session at each step.
 - **D5.** P2 drives Chromium. It needs `@orkestrel/browser` as a development dependency of this repository, on the user's word.
+- **D8.** The fresh read's corpus, by the user's choice:
+  - new turns from a public dialogue corpus, fetched into this repository's ignored scratch;
+  - excerpts Agent already holds.
+
+  Either one is labelled through a Study bundle.
 - **D6.** The packages' dependencies, on the user's word:
   - `@orkestrel/learn` on `contract`, `abort`, and `agent`;
   - `@orkestrel/train` on `learn`, `contract`, and `ndjson`.
@@ -93,7 +102,7 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
 
 | Item | Trigger |
 | --- | --- |
-| Constrained option readout | P3 reads it above chance |
+| Constrained option readout | U5's arm reads it above chance |
 | GGUF LoRA adapters | A fresh read misses while its AUC shows signal |
 | Initialization and pretraining | A consumer that no adoptable base serves |
 | Training checkpoints | A run long enough that resuming beats rerunning |
@@ -112,20 +121,21 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
   - P1 closed: the admitted state limit is 128 tokens within 450 ms on workers, and `src/core` alone on one thread answers a 16-token state in 130 ms. Layer 18 carries the correction signal better than layer 30. A kernel writing a caller's output array costs no speed.
   - No package code exists yet.
 - **2026-11-19.** D1 landed in scaffold `55d6dd069`, unreleased.
-- **Next action:** P2, once the user rules D5.
+- **2026-11-19.** The agent session answered D4: its chat study asks no judge, its memory study can take an arm only as a planned unit, and its labeler needs a Study bundle. The seam check moves into U5, and the fresh read moves to the exit criterion's read.
+- **Next action:** P2 once the user rules D5, and U1 once the user rules D6.
 
 ## Sequence
 
 1. **P2, portability.**
    - Write the base and head files on Node, then read their decisions in Chromium.
    - Arms: strict against relaxed SIMD, an arithmetic exp against the host exp, and isolated against not isolated.
-2. **P3, seam.** An in-process judge in Agent's chat study, graded by Study, with a head arm and a constrained-readout arm (D4).
-3. **P4, fresh read.** The head, at a depth fixed before the run, against `tev1` and the single cutoff on a fresh, sealed, labelled corpus (D4).
-4. **U1, learn types and errors.**
-5. **U2, U3, and U4.**
+2. **U1, learn types and errors** (D6).
+3. **U2, U3, and U4.** U4 waits on P2.
    - U2: GGUF and the header contracts.
    - U3: the tokenizer.
    - U4: the kernels and the thread seam with both host faces.
-6. **U5, the forward, the head readout, and the judge.**
-7. **U6, `@orkestrel/train`** (D2).
+4. **U5, the forward, the head readout, and the judge.** Its tests prove the seam against `JudgeInterface` with real implementations, with a head arm and a constrained-readout arm.
+5. **U6, `@orkestrel/train`** (D2).
+6. **The consumer arm.** A memory-study arm in Agent, a planned unit in that repository (D4).
+7. **The fresh read.** The exit criterion's read, with the head's depth fixed before the run, on D8's corpus (D4).
 8. **Audit and verify.** One falsify round on the integrated result, then the tree-wide gates.
