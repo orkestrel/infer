@@ -206,7 +206,7 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
 7. **U13, train's fold scheduler,** in train's `src/core` over learn's hosts. Done (train `5a1b5a0`): identical heads at every worker count; on 15 workers, the binary fit takes 6.1 s against 19.0 s serial, and the 7-way 24.9 s against 108.9 s.
    - Folds and penalties fit one job per worker, assembled by job index, byte-identical.
    - Claim 5 is read at 1, 4, 8, and 15 workers.
-8. **U14, learn's hosts: robustness and fleet alignment.**
+8. **U14, learn's hosts: robustness and fleet alignment.** Done (`3987228`): a late worker fault surfaces as `THREAD` without crashing the process, host starts use `@orkestrel/timeout`, and `@orkestrel/abort` is dropped.
    - Keep a worker-error listener after a successful start in `NodeThreadHost`, and check `WebThreadHost` for the same gap. Record a late fault and surface it as `THREAD` at the next wait. Today a worker that throws after start raises an unhandled `error` in the parent.
    - Bound host starts and waits with `@orkestrel/timeout` in place of the hand-built `AbortSignal.timeout` and `linkSignal` combination.
 9. **U15, train: agent's judgments as rows.** Done (train `3da2c28`); `timeout` had no deadline to replace in train.
