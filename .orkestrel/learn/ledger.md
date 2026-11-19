@@ -1,0 +1,22 @@
+# Ledger
+
+| Date | Unit | Role | Carrier |
+| --- | --- | --- | --- |
+| 2026-11-19 | User: open a TypeScript decision-model discovery, read lightly | `user` | `plan.md` § Goal |
+| 2026-11-19 | Inference runtime distillation | `distiller`, Claude Haiku 5.5 | `research/probes.md` |
+| 2026-11-19 | TypeScript and WebGPU landscape | `researcher`, Claude Haiku 5.5 | `research/probes.md` |
+| 2026-11-19 | Read-only design consultation | `planner`, Claude Fable 5.2 | `research/probes.md` |
+| 2026-11-19 | User: run the probes | `user` | `eb9eb20` |
+| 2026-11-19 | Round-one probes: gradient, throughput, signal | `opus`, Claude Opus 5.5 (Astra dark) | `eb9eb20` |
+| 2026-11-19 | User: one design round and a second probe round, with the binding rule tested against contract's benches | `user` | `eb9eb20` |
+| 2026-11-19 | Round-two speed probe | `opus`, Claude Opus 5.5 (Astra dark) | `eb9eb20` |
+| 2026-11-19 | Round-two rare-class probe | `opus`, Claude Opus 5.5 (Astra dark) | `eb9eb20` |
+| 2026-11-19 | Round-two numeric binding-forms probe | `builder`, Claude Sonnet 5.5 | `eb9eb20` |
+| 2026-11-19 | Round-two contract binding-forms probe | `opus`, Claude Opus 5.5 (Astra dark) | `eb9eb20` |
+| 2026-11-19 | Fleet primitives distillation | `distiller`, Claude Haiku 5.5 (Grok dark) | `plan.md` § Design |
+| 2026-11-19 | Design round, subjective lane | `planner`, Claude Opus 5.5 | `plan.md` § Design |
+| 2026-11-19 | Design round, objective lane | `planner`, Claude Opus 5.5 (Astra dark) | `plan.md` § Design |
+| 2026-11-19 | User: name the packages `@orkestrel/learn` and `@orkestrel/train` | `user` | `tenets.md` |
+| 2026-11-19 | User: send the contained-`let` amendment to the scaffold session | `user` | `plan.md` D1 |
+| 2026-11-19 | User: hold both packages host-agnostic up to the seams | `user` | `tenets.md` |
+| 2026-11-19 | User: rewrite this repository freely | `user` | `tenets.md` |

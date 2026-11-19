@@ -1,0 +1,15 @@
+# Tenets
+
+The user's standing directives for this campaign, ruled on 2026-11-19.
+
+- **Environment law.** Put everything that can run without a host API in `src/core`, up to the seams. `src/server` and `src/browser` hold only the host adapters a seam needs: reading bytes, running threads, and storing files.
+  - A consumer runs either package from `src/core` alone, on any host.
+  - A consumer adds a face only for host speed or host I/O.
+  - Ship both faces wherever a seam has a host adapter, so the consumer picks the host and is never locked to one.
+- **TypeScript end to end.** Write no Python, and no build step outside Node and the browser. Build WebAssembly bytes in TypeScript at run time, with no toolchain and no package.
+- **Small and fine-tunable.** Build for small decoder models that a consumer fine-tunes and carries between hosts, never for a frontier model.
+- **The repository is open.** Rewrite or replace anything in this repository. Read its history for information only, and never let it bind a design.
+- **Names.**
+  - The runtime is `@orkestrel/learn`, and the training package is `@orkestrel/train`.
+  - Entity names follow `.claude/rules/names.md`, settled at the types unit.
+- **The side packages stay light.** `reason`, `interpret`, `qualifier`, and `rater` stay consumer-side, never central.

@@ -1,0 +1,128 @@
+# learn: a host-agnostic TypeScript decision model
+
+## Goal
+
+Ship two packages:
+- `@orkestrel/learn`: loads a small decoder model file and answers typed decisions, from `src/core` on any host;
+- `@orkestrel/train`: fits and calibrates those decisions and writes the model files.
+
+## Exit criterion
+
+- Agent's triage study answers through the learn judge in-process, with `JudgeInterface` unchanged.
+- One judge call reads a p50 of 450 ms or less at the admitted state limit on Node, with the p99 reported.
+- On a fresh, sealed, labelled corpus, the judge:
+  - matches or beats the single cutoff on agreement;
+  - matches or beats `tev1` on corrections kept;
+  - is read beside a plain-rule control.
+- The same model files give zero flipped decisions in Chromium.
+
+## Repositories
+
+- **`@orkestrel/learn`:** this repository. It has no remote, and it is rewritten under `tenets.md`.
+- **`@orkestrel/train`:** its home is open (D2).
+- **`@orkestrel/scaffold`** (`https://github.com/orkestrel/scaffold`): the § Bindings amendment (D1).
+- **`@orkestrel/agent`** (`https://github.com/orkestrel/agent`): the first consumer, through its triage study.
+
+## Governing skills
+
+- `orkestrel-harden` governs each package unit.
+- `orkestrel-scout` governs each unit before its brief.
+- `orkestrel-dispatch` and `orkestrel-parallel` govern lanes.
+- `orkestrel-falsify` governs the audit.
+- `orkestrel-journey` governs the Chromium proof.
+
+## Design
+
+The packages, model files, and the readings behind them are recorded in `eb9eb20` and `research/probes.md`.
+
+| Package | `src/core` | `src/server` | `src/browser` |
+| --- | --- | --- | --- |
+| `@orkestrel/learn` | types and errors; a byte-source seam with an in-memory source; GGUF read and build; header contracts; tokenizer; TypeScript reference kernels; the WebAssembly SIMD assembler; a thread seam (a shared-memory protocol with an `Atomics` barrier) with a one-thread implementation; the forward; the head readout; calibration; the judge | a byte source over `node:fs`; a thread host over `node:worker_threads` | a byte source over HTTP ranges; a thread host over Web Workers when `crossOriginIsolated` |
+| `@orkestrel/train` | a row contract; folds; class weights; head fitting; calibration; the operating table; safetensors and `tokenizer.json` import from bytes; feature extraction over learn's thread seam | rows from NDJSON files; file writes | rows from a `Blob` or a stream; a head file handed to the page |
+
+- **Model files.** GGUF files, each identified by SHA-256:
+  - one base, in BF16, with its tokenizer in its metadata;
+  - one or more head files, each carrying an owned `orkestrel.*` record: the base digest, the question signature, the labels, the calibration, the data digest, the seed, and the metrics.
+
+  They are never published to npm.
+- **Reading headers.** Base metadata is foreign, so validate only what is read. The `orkestrel.*` record is owned, so admit it whole.
+- **Kernels.** The WebAssembly SIMD kernel on workers is the fast path. The TypeScript kernel is the exactness oracle, and the fallback where `WebAssembly.validate` refuses SIMD.
+- **The judge** implements `JudgeInterface` directly. It binds a head to a question by its content signature, refuses a question no head answers, and throws `'QUESTION'` before inference for an over-limit state.
+- **Dependencies.**
+  - `@orkestrel/learn` depends on `contract`, `abort`, and `agent`.
+  - `@orkestrel/train` depends on `learn`, `contract`, and `ndjson`.
+- **The first model** is SmolLM2-135M, frozen, with fitted heads.
+- **The first training capability** is frozen-feature heads: multinomial, plus a binary head for a rare class.
+  - It refuses a label with fewer rows than folds.
+  - It reports an operating table of caught against false.
+  - The caller picks the cutoff.
+  - Calibration fits temperature and bias on rows the fit never saw.
+
+## Claims
+
+1. The WebAssembly kernel sits within 1e-4 relative L2 of the TypeScript oracle on every shape.
+2. `src/core` imports no host module, and runs each package's judge or fit on one thread with an in-memory source.
+3. One base file and one head file give zero flipped decisions between Node and Chromium on a pinned reference set.
+4. The judge answers every `choice`, `score`, and `noul` question a head binds. It refuses the rest by key, and on abort carries the questions already answered.
+5. The trainer reproduces the cross-validated correction AUC of `research/probes.md` within 0.01 on the same rows.
+
+**Release bar.** A finding blocks a release when it flips a decision, breaks a face on its host, or breaks `JudgeInterface` conformance.
+
+## Stops
+
+| Seam | Stop | What reopens it |
+| --- | --- | --- |
+| Speed | The admitted limit's p50 clears 450 ms on Node | A consumer with a tighter bar, or a browser bar that CPU workers miss |
+| Rare class | The caller picks the cutoff from the operating table | A fresh read that misses while its AUC shows signal: open adapters |
+| Portability | Zero flips on the reference set | Any flip |
+
+## Open decisions
+
+- **D1.** The § Bindings amendment: a contained `let` in a counted `for` head, a block-local accumulator, and a numeric kernel's output parameter. It went to the scaffold session on 2026-11-19. Until a release carries it, units write the forms today's rule admits.
+- **D2.** The home of `@orkestrel/train`.
+- **D3.** Entity names under `@orkestrel/learn`, settled at U1 with `scaffold surface`. Avoid `Inference*`, `Transformer`, `Model`, `tokenize`, `Decision`, `Artifact`, and `WorkflowCheckpoint`, which other packages own.
+- **D4.** P3 needs the agent session's chat study, and P4 needs its labeler. Coordinate with that session at each step.
+
+## Deferred
+
+| Item | Trigger |
+| --- | --- |
+| Constrained option readout | P3 reads it above chance |
+| GGUF LoRA adapters | A fresh read misses while its AUC shows signal |
+| Initialization and pretraining | A consumer that no adoptable base serves |
+| Training checkpoints | A run long enough that resuming beats rerunning |
+| `Q8_0` storage | Browser transfer over budget |
+| WebGPU kernels | CPU workers miss the browser bar |
+| TypeGPU and the `webgpu` package | The user's word |
+| Generation and chat templates | Taverna's capability choice |
+| OPFS cache and a browser worker pool in `@orkestrel/worker` | A browser consumer |
+| A trainer progress generator | A consumer that watches progress |
+
+## State
+
+- **2026-11-19.**
+  - Two probe rounds and one blind design round are done (`eb9eb20`).
+  - The user ruled the names, `tenets.md`, and D1's dispatch.
+  - No package code exists yet.
+- **Next action:** P1.
+
+## Sequence
+
+1. **P1, limit and layers.**
+   - A cold forward at several state lengths on WebAssembly workers, and on one core thread.
+   - Correction AUC by layer depth.
+   - `createNodeWorker` dispatch against a direct barrier.
+   - The output-parameter kernel form.
+2. **P2, portability.**
+   - Write the base and head files on Node, then read their decisions in Chromium.
+   - Arms: strict against relaxed SIMD, an arithmetic exp against the host exp, and isolated against not isolated.
+3. **P3, seam.** An in-process judge in Agent's chat study, graded by Study, with a head arm and a constrained-readout arm (D4).
+4. **P4, fresh read.** The head against `tev1` and the single cutoff on a fresh, sealed, labelled corpus (D4).
+5. **U1, learn types and errors.**
+6. **U2, U3, and U4.**
+   - U2: GGUF and the header contracts.
+   - U3: the tokenizer.
+   - U4: the kernels and the thread seam with both host faces.
+7. **U5, the forward, the head readout, and the judge.**
+8. **U6, `@orkestrel/train`** (D2).
+9. **Audit and verify.** One falsify round on the integrated result, then the tree-wide gates.
