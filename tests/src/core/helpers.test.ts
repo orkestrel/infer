@@ -28,12 +28,19 @@ import {
 	GGUF_CHUNK,
 	GGUF_ENCODINGS,
 	GGUF_FORMATS,
+	dropTensors,
 	headRecordToMetadata,
 	importBase,
+	importShards,
+	importTensors,
 	interleaveRotary,
+	isLearnError,
+	KERNEL_PAGES,
 	LearnError,
 	listLlamaTensors,
+	LLAMA_BOOKKEEPING,
 	matchesPrintable,
+	matchesTensor,
 	MemorySource,
 	mergeSymbols,
 	nestEntries,
@@ -50,7 +57,9 @@ import {
 	readMetadataNumber,
 	readMetadataString,
 	readMetadataStrings,
+	readCheckpoint,
 	readSafetensors,
+	readShards,
 	readTokenizerPre,
 	renderQuoted,
 	requireMetadata,
@@ -130,16 +139,24 @@ import {
 	buildConfigJSON,
 	buildFixtureAdded,
 	buildFixtureCheckpoint,
+	buildFixtureEntries,
 	buildFixtureModel,
+	buildFixtureOutput,
+	buildFixtureTensor,
 	buildFixtureTokens,
 	buildFixtureTypes,
 	buildFixtureValues,
 	buildHandGGUF,
 	buildSafetensors,
 	buildSafetensorsHeader,
+	buildShardIndex,
+	buildShardNames,
+	buildShards,
 	buildTokenizerJSON,
 	createRecordingSource,
 	encodeBF16,
+	encodeFixtureValues,
+	FIXTURE_INV_FREQ,
 	encodeHandString,
 	encodeHandUnsigned,
 	FIXTURE_MERGES,
@@ -950,14 +967,20 @@ describe('importBase', () => {
 		}
 	})
 
-	it('imports an untied checkpoint with its output projection last', () => {
-		const header = readGGUFHeader(
-			importBase(buildFixtureCheckpoint(false), buildTokenizerJSON(), buildConfigJSON()),
-		)
-		expect(header.tensors.at(-1)).toMatchObject({ name: 'output.weight', dimensions: [8, 264] })
+	it('imports an untied checkpoint with its output projection last, whether config.json says false or omits the key', () => {
+		for (const tie of [false, undefined]) {
+			const header = readGGUFHeader(
+				importBase(
+					buildFixtureCheckpoint(false),
+					buildTokenizerJSON(),
+					buildConfigJSON({ tie_word_embeddings: tie }),
+				),
+			)
+			expect(header.tensors.at(-1)).toMatchObject({ name: 'output.weight', dimensions: [8, 264] })
+		}
 	})
 
-	it('refuses a checkpoint that lacks a tensor, holds an unmapped one, or disagrees with the configuration', () => {
+	it('refuses a checkpoint that lacks a tensor, holds an unmapped one, or disagrees with the configuration, naming the tensor', () => {
 		const tokenizer = buildTokenizerJSON()
 		const config = buildConfigJSON()
 		const extra = buildSafetensors([
@@ -977,16 +1000,25 @@ describe('importBase', () => {
 				bytes: new Uint8Array(computeElements(shape) * 2),
 			})),
 		)
-		for (const [weights, text, settings] of [
-			[extra, tokenizer, config],
-			[missing, tokenizer, config],
-			[buildFixtureCheckpoint(true), tokenizer, buildConfigJSON({ intermediate_size: 16 })],
-			[buildFixtureCheckpoint(true), tokenizer, buildConfigJSON({ vocab_size: 265 })],
+		for (const [weights, text, settings, name] of [
+			[extra, tokenizer, config, 'model.rotary.inv_freq'],
+			[missing, tokenizer, config, 'model.embed_tokens.weight'],
+			[
+				buildFixtureCheckpoint(true),
+				tokenizer,
+				buildConfigJSON({ intermediate_size: 16 }),
+				'model.layers.0.mlp.gate_proj.weight',
+			],
 		] as const) {
-			expect(() => importBase(weights, text, settings)).toThrow(
-				expect.objectContaining({ code: 'FORMAT' }),
-			)
+			expect(captureError(() => importBase(weights, text, settings))).toMatchObject({
+				code: 'FORMAT',
+				context: { name },
+				message: expect.stringContaining(name),
+			})
 		}
+		expect(() =>
+			importBase(buildFixtureCheckpoint(true), tokenizer, buildConfigJSON({ vocab_size: 265 })),
+		).toThrow(expect.objectContaining({ code: 'FORMAT' }))
 	})
 
 	it('reorders rotary rows into interleaved pairs within each head', () => {
@@ -1025,6 +1057,369 @@ describe('importBase', () => {
 		expect(computeLlamaDimensions('attn_output.weight', architecture)).toStrictEqual([8, 8])
 		expect(() => computeLlamaDimensions('rope_freqs.weight', architecture)).toThrow(
 			expect.objectContaining({ code: 'ARGUMENT' }),
+		)
+	})
+
+	it('refuses a model whose F32 weights overflow the 4 GiB WebAssembly memory, before reading a tensor', () => {
+		const error = captureError(() =>
+			importBase(
+				buildFixtureCheckpoint(true),
+				buildTokenizerJSON(),
+				buildConfigJSON({ intermediate_size: 45_000_000 }),
+			),
+		)
+		expect(error).toBeInstanceOf(LearnError)
+		expect(error).toMatchObject({
+			code: 'FORMAT',
+			context: { subject: 'config.json' },
+			message: expect.stringContaining(String(KERNEL_PAGES * MEMORY_PAGE)),
+		})
+	})
+})
+
+describe('checkpoint readers', () => {
+	it('reads one file into tensors that view its data', () => {
+		const entries = buildFixtureEntries('F16')
+		const weights = buildSafetensors(entries)
+		const tensors = readCheckpoint(weights)
+		expect(tensors.map((tensor) => [tensor.name, tensor.format, tensor.dimensions])).toStrictEqual(
+			entries.map((entry) => [entry.name, 'F16', entry.shape.toReversed()]),
+		)
+		expect(tensors.map((tensor) => Array.from(tensor.bytes))).toStrictEqual(
+			entries.map((entry) => Array.from(entry.bytes)),
+		)
+		expect(tensors[0]?.bytes.buffer).toBe(weights.buffer)
+	})
+
+	it('reads every shard an index names, a single shard included, to the tensors of the one file', () => {
+		const weights = buildSafetensors(buildFixtureEntries('BF16'))
+		const whole = readCheckpoint(weights)
+		for (const names of [
+			buildShardNames(2),
+			buildShardNames(3),
+			['model.safetensors-00001-of-00001.safetensors'],
+		]) {
+			const { index, shards } = buildShards(weights, names)
+			const read = readShards(index, shards)
+			expect(read.map((tensor) => tensor.name).toSorted()).toStrictEqual(
+				whole.map((tensor) => tensor.name).toSorted(),
+			)
+			for (const tensor of read) {
+				const original = whole.find((entry) => entry.name === tensor.name)
+				expect(original).toBeDefined()
+				expect(tensor.dimensions).toStrictEqual(original?.dimensions)
+				expect(Array.from(tensor.bytes)).toStrictEqual(Array.from(original?.bytes ?? []))
+			}
+		}
+	})
+
+	it('refuses each shard inconsistency with its code, naming the shard and the tensor', () => {
+		const entries = buildFixtureEntries('BF16')
+		const first = entries.slice(0, 6)
+		const second = entries.slice(6)
+		const shards = new Map([
+			['a.safetensors', buildSafetensors(first)],
+			['b.safetensors', buildSafetensors(second)],
+		])
+		const mapping = [
+			...first.map((entry) => [entry.name, 'a.safetensors'] as const),
+			...second.map((entry) => [entry.name, 'b.safetensors'] as const),
+		]
+		const embedding = 'model.embed_tokens.weight'
+		const norm = 'model.norm.weight'
+		expect(readShards(buildShardIndex(mapping), shards)).toHaveLength(entries.length)
+		const cases = [
+			[
+				'an index naming a shard the call lacks',
+				buildShardIndex(mapping),
+				new Map([['a.safetensors', buildSafetensors(first)]]),
+				'ARGUMENT',
+				{ shard: 'b.safetensors' },
+			],
+			[
+				'a supplied shard the index names for no tensor',
+				buildShardIndex(mapping),
+				new Map([...shards, ['c.safetensors', buildSafetensors([])]]),
+				'ARGUMENT',
+				{ shard: 'c.safetensors' },
+			],
+			[
+				'a tensor stored in two shards',
+				buildShardIndex(mapping),
+				new Map([
+					['a.safetensors', buildSafetensors(first)],
+					['b.safetensors', buildSafetensors([...second, ...entries.slice(0, 1)])],
+				]),
+				'FORMAT',
+				{ name: embedding, shards: ['a.safetensors', 'b.safetensors'] },
+			],
+			[
+				'a shard holding a tensor the index does not list',
+				buildShardIndex(mapping.filter(([name]) => name !== norm)),
+				shards,
+				'FORMAT',
+				{ name: norm, shard: 'b.safetensors' },
+			],
+			[
+				'a shard holding a tensor the index maps to another shard',
+				buildShardIndex(
+					mapping.map(([name, shard]) => [name, name === norm ? 'a.safetensors' : shard] as const),
+				),
+				shards,
+				'FORMAT',
+				{ name: norm, shard: 'b.safetensors' },
+			],
+			[
+				'an index mapping a tensor to a shard that does not hold it',
+				buildShardIndex([...mapping, ['model.extra.weight', 'a.safetensors']]),
+				shards,
+				'FORMAT',
+				{ name: 'model.extra.weight', shard: 'a.safetensors' },
+			],
+			[
+				'an unreadable shard',
+				buildShardIndex(mapping),
+				new Map([...shards, ['b.safetensors', buildSafetensorsHeader('[1]')]]),
+				'FORMAT',
+				{ shard: 'b.safetensors' },
+			],
+			[
+				'a weight_map entry that is no file name',
+				JSON.stringify({ weight_map: { [embedding]: 1 } }),
+				shards,
+				'FORMAT',
+				{ name: embedding },
+			],
+		] as const
+		for (const [label, index, supplied, code, context] of cases) {
+			const error = captureError(() => readShards(index, supplied))
+			expect([label, isLearnError(error)]).toStrictEqual([label, true])
+			expect([label, error]).toMatchObject([label, { code, context }])
+			for (const value of Object.values(context).flat()) {
+				expect([label, error]).toMatchObject([
+					label,
+					{ message: expect.stringContaining(String(value)) },
+				])
+			}
+		}
+		for (const index of ['[]', '{}', '{"weight_map":[]}']) {
+			expect(() => readShards(index, shards)).toThrow(expect.objectContaining({ code: 'FORMAT' }))
+		}
+	})
+
+	it('drops only the names a pattern matches, whatever the pattern flags', () => {
+		const tensors = readCheckpoint(
+			buildSafetensors([
+				...buildFixtureEntries('F32'),
+				FIXTURE_INV_FREQ,
+				{ ...FIXTURE_INV_FREQ, name: 'model.rotary_emb.inv_freq' },
+				{ ...FIXTURE_INV_FREQ, name: 'rotary_emb.inv_freq' },
+			]),
+		)
+		expect(dropTensors(tensors, LLAMA_BOOKKEEPING).map((tensor) => tensor.name)).toStrictEqual([
+			...FIXTURE_TENSORS.map(([name]) => name),
+			'rotary_emb.inv_freq',
+		])
+		const global = /inv_freq$/g
+		for (const _ of [0, 1]) {
+			expect(dropTensors(tensors, [global]).map((tensor) => tensor.name)).toStrictEqual(
+				FIXTURE_TENSORS.map(([name]) => name),
+			)
+		}
+		expect(dropTensors(tensors, [])).toHaveLength(tensors.length)
+	})
+
+	it('matches two tensors by extents and value bits, across formats', () => {
+		expect(
+			matchesTensor(buildFixtureTensor([1, -2], 'BF16'), buildFixtureTensor([1, -2], 'BF16')),
+		).toBe(true)
+		expect(
+			matchesTensor(buildFixtureTensor([1, -2], 'BF16'), buildFixtureTensor([1, -2], 'F32')),
+		).toBe(true)
+		expect(
+			matchesTensor(buildFixtureTensor([1, -2], 'F16'), buildFixtureTensor([1, -2], 'BF16')),
+		).toBe(true)
+		expect(
+			matchesTensor(buildFixtureTensor([1, -2], 'BF16'), buildFixtureTensor([1, 2], 'BF16')),
+		).toBe(false)
+		expect(matchesTensor(buildFixtureTensor([0], 'F32'), buildFixtureTensor([-0], 'F16'))).toBe(
+			false,
+		)
+		expect(
+			matchesTensor(buildFixtureTensor([1, 2], 'F32'), {
+				...buildFixtureTensor([1, 2], 'F32'),
+				dimensions: [1, 2],
+			}),
+		).toBe(false)
+		expect(matchesTensor(buildFixtureTensor([1], 'F32'), buildFixtureTensor([1, 1], 'F32'))).toBe(
+			false,
+		)
+	})
+})
+
+describe('checkpoint interop', () => {
+	const tokenizer = buildTokenizerJSON()
+	const formats = ['F32', 'F16', 'BF16'] as const
+
+	it('imports one file and its 2-shard, 3-shard, and single-shard forms to the same bytes, in each format, tied and untied', () => {
+		for (const format of formats) {
+			for (const tied of [true, false]) {
+				const config = buildConfigJSON({ tie_word_embeddings: tied })
+				const weights = buildSafetensors([
+					...buildFixtureEntries(format),
+					...(tied ? [] : [buildFixtureOutput(format)]),
+				])
+				const base = importBase(weights, tokenizer, config)
+				expect(readGGUFHeader(base).tensors.at(-1)?.name).toBe(
+					tied ? 'output_norm.weight' : 'output.weight',
+				)
+				for (const names of [
+					buildShardNames(2),
+					buildShardNames(3),
+					['model.safetensors-00001-of-00001.safetensors'],
+				]) {
+					const { index, shards } = buildShards(weights, names)
+					expect(importShards(index, shards, tokenizer, config)).toStrictEqual(base)
+				}
+			}
+		}
+	})
+
+	it('keeps each format, with the values of its single-file F32 twin', async () => {
+		const config = buildConfigJSON({ tie_word_embeddings: false })
+		const twin = new MemorySource(
+			importBase(
+				buildSafetensors([...buildFixtureEntries('F32'), buildFixtureOutput('F32')]),
+				tokenizer,
+				config,
+			),
+		)
+		const reference = await readGGUF(twin)
+		for (const format of formats) {
+			const { index, shards } = buildShards(
+				buildSafetensors([...buildFixtureEntries(format), buildFixtureOutput(format)]),
+				buildShardNames(3),
+			)
+			const source = new MemorySource(importShards(index, shards, tokenizer, config))
+			const header = await readGGUF(source)
+			expect(header.metadata).toStrictEqual(reference.metadata)
+			expect(header.tensors.map((tensor) => [tensor.name, tensor.dimensions])).toStrictEqual(
+				reference.tensors.map((tensor) => [tensor.name, tensor.dimensions]),
+			)
+			expect(header.tensors.every((tensor) => tensor.format === format)).toBe(true)
+			for (const [position, tensor] of header.tensors.entries()) {
+				const expected = requireValue(reference.tensors[position], 'the twin holds the tensor')
+				expect(Array.from(await readGGUFTensor(source, header, tensor))).toStrictEqual(
+					Array.from(await readGGUFTensor(twin, reference, expected)),
+				)
+			}
+		}
+	})
+
+	it('drops a stored rotary frequency, per block or model-wide, in one file or a shard, to the same bytes', () => {
+		const config = buildConfigJSON()
+		for (const format of formats) {
+			const entries = buildFixtureEntries(format)
+			const base = importBase(buildSafetensors(entries), tokenizer, config)
+			const stored = buildSafetensors([
+				FIXTURE_INV_FREQ,
+				...entries,
+				{ ...FIXTURE_INV_FREQ, name: 'model.rotary_emb.inv_freq' },
+			])
+			expect(importBase(stored, tokenizer, config)).toStrictEqual(base)
+			const { index, shards } = buildShards(stored, buildShardNames(2))
+			expect(importShards(index, shards, tokenizer, config)).toStrictEqual(base)
+		}
+	})
+
+	it('still refuses, by name, an unmapped tensor that is not bookkeeping', () => {
+		const entries = buildFixtureEntries('BF16')
+		for (const name of [
+			'model.layers.0.self_attn.q_proj.bias',
+			'model.layers.0.attention.bias',
+			'model.layers.0.attention.masked_bias',
+			'model.layers.0.self_attn.rotary_emb.inv_freq.scale',
+			'rotary_emb.inv_freq',
+			'model.rotary.inv_freq',
+		]) {
+			const weights = buildSafetensors([...entries, { ...FIXTURE_INV_FREQ, name }])
+			const { index, shards } = buildShards(weights, buildShardNames(2))
+			const refusal = {
+				code: 'FORMAT',
+				context: { name },
+				message: expect.stringContaining(name),
+			}
+			expect(captureError(() => importBase(weights, tokenizer, buildConfigJSON()))).toMatchObject(
+				refusal,
+			)
+			expect(
+				captureError(() => importShards(index, shards, tokenizer, buildConfigJSON())),
+			).toMatchObject(refusal)
+		}
+	})
+
+	it('drops a tied output a saver wrote out in full when it equals the embedding, and refuses one that differs', () => {
+		const config = buildConfigJSON({ tie_word_embeddings: true })
+		const entries = buildFixtureEntries('BF16')
+		const embedding = requireValue(entries[0], 'the fixture holds the embedding')
+		const base = importBase(buildSafetensors(entries), tokenizer, config)
+		for (const copy of [
+			{ ...embedding, name: 'lm_head.weight' },
+			{
+				...embedding,
+				name: 'lm_head.weight',
+				dtype: 'F32',
+				bytes: encodeFixtureValues(buildFixtureValues(0, 264 * 8), 'F32'),
+			},
+		]) {
+			const weights = buildSafetensors([...entries, copy])
+			expect(importBase(weights, tokenizer, config)).toStrictEqual(base)
+			const { index, shards } = buildShards(weights, buildShardNames(2))
+			expect(importShards(index, shards, tokenizer, config)).toStrictEqual(base)
+		}
+		const differing = buildSafetensors([...entries, buildFixtureOutput('BF16')])
+		expect(captureError(() => importBase(differing, tokenizer, config))).toMatchObject({
+			code: 'FORMAT',
+			context: { name: 'lm_head.weight' },
+			message: expect.stringContaining('lm_head.weight'),
+		})
+	})
+
+	it('refuses an untied configuration without lm_head.weight, and a tie_word_embeddings that is no boolean', () => {
+		const weights = buildSafetensors(buildFixtureEntries('BF16'))
+		expect(
+			captureError(() =>
+				importBase(weights, tokenizer, buildConfigJSON({ tie_word_embeddings: false })),
+			),
+		).toMatchObject({
+			code: 'FORMAT',
+			context: { name: 'lm_head.weight' },
+			message: expect.stringContaining('tie_word_embeddings'),
+		})
+		expect(
+			captureError(() =>
+				importBase(weights, tokenizer, buildConfigJSON({ tie_word_embeddings: 'yes' })),
+			),
+		).toMatchObject({ code: 'FORMAT', context: { key: 'tie_word_embeddings' } })
+	})
+
+	it('refuses tensors that share a name or whose bytes disagree with their extents', () => {
+		const tensors = readCheckpoint(buildSafetensors(buildFixtureEntries('F32')))
+		const config = buildConfigJSON()
+		const first = requireValue(tensors[0], 'the fixture holds the embedding')
+		const duplicated = captureError(() => importTensors([...tensors, first], tokenizer, config))
+		expect(duplicated).toMatchObject({ code: 'FORMAT', context: { name: first.name } })
+		expect(
+			captureError(() =>
+				importTensors(
+					[{ ...first, bytes: first.bytes.subarray(4) }, ...tensors.slice(1)],
+					tokenizer,
+					config,
+				),
+			),
+		).toMatchObject({ code: 'FORMAT', context: { name: first.name } })
+		expect(importTensors(tensors, tokenizer, config)).toStrictEqual(
+			importBase(buildSafetensors(buildFixtureEntries('F32')), tokenizer, config),
 		)
 	})
 })

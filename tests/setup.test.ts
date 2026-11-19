@@ -2,13 +2,24 @@ import { describe, expect, it } from 'vitest'
 import {
 	buildConfigJSON,
 	buildFixtureCheckpoint,
+	buildFixtureEntries,
+	buildFixtureOutput,
+	buildFixtureTensor,
 	buildFixtureTokens,
 	buildFixtureTypes,
+	buildFixtureValues,
 	buildHandGGUF,
 	buildLlamaSources,
 	buildSafetensors,
 	buildSafetensorsHeader,
+	buildShardIndex,
+	buildShardNames,
+	buildShards,
 	buildTokenizerJSON,
+	encodeF16,
+	encodeFixtureValues,
+	FIXTURE_INV_FREQ,
+	FIXTURE_TENSORS,
 	buildTokenizerMetadata,
 	createRangeFetch,
 	createRecordingSource,
@@ -61,14 +72,18 @@ import {
 	TINY_TENSORS,
 } from './setup.js'
 import type { AttendCommand, MultiplyCommand } from '@src/core'
-import { createRecorder, waitForDelay } from '@orkestrel/test'
+import { createRecorder, requireValue, waitForDelay } from '@orkestrel/test'
+import { parseJSON } from '@orkestrel/contract'
 import {
 	computeActivationOffset,
 	computeProjection,
 	createTokenizer,
 	readArchitecture,
+	readCheckpoint,
 	readGGUFHeader,
 	SerialExecutor,
+	widenHalf,
+	widenTensor,
 } from '@src/core'
 
 describe('setup byte encoders', () => {
@@ -194,6 +209,89 @@ describe('setup model fixtures', () => {
 		expect(buildFixtureCheckpoint(false).length).toBeGreaterThan(
 			buildFixtureCheckpoint(true).length,
 		)
+	})
+
+	it('encodes exact half-precision values by their IEEE bits and refuses a value it would round', () => {
+		expect(Array.from(encodeF16([1, -2, -0, 2 ** -24, 65504]))).toStrictEqual([
+			0x00, 0x3c, 0x00, 0xc0, 0x00, 0x80, 0x01, 0x00, 0xff, 0x7b,
+		])
+		const values = [-30, -1.5, 0, 0.25, 7, 30]
+		const bytes = encodeF16(values)
+		expect(
+			Array.from({ length: values.length }, (_, index) =>
+				widenHalf((bytes[2 * index] ?? 0) | ((bytes[2 * index + 1] ?? 0) << 8)),
+			),
+		).toStrictEqual(values)
+		expect(() => encodeF16([0.1])).toThrow('0.1')
+		expect(() => encodeF16([65536])).toThrow('65536')
+	})
+
+	it('encodes fixture values in each checkpoint format and builds the checkpoint tensors from them', () => {
+		const values = [-30, -1, 0, 5, 30]
+		for (const format of ['F32', 'F16', 'BF16'] as const) {
+			expect(Array.from(widenTensor(encodeFixtureValues(values, format), format))).toStrictEqual(
+				values,
+			)
+			const entries = buildFixtureEntries(format)
+			expect(entries.map((entry) => [entry.name, entry.shape, entry.dtype])).toStrictEqual(
+				FIXTURE_TENSORS.map(([name, shape]) => [name, shape, format]),
+			)
+			const norm = requireValue(entries[1], 'the fixture holds the first block norm')
+			expect(Array.from(widenTensor(norm.bytes, format))).toStrictEqual(buildFixtureValues(1, 8))
+			expect(buildFixtureOutput(format)).toMatchObject({
+				name: 'lm_head.weight',
+				shape: [264, 8],
+				dtype: format,
+			})
+			expect(buildFixtureTensor(values, format)).toMatchObject({
+				name: 'w',
+				dimensions: [5],
+				format,
+			})
+		}
+		expect(Array.from(new Float32Array(FIXTURE_INV_FREQ.bytes.slice().buffer))).toStrictEqual([
+			1,
+			Math.fround(0.01),
+		])
+	})
+
+	it('names shards and writes an index as transformers saves them', () => {
+		expect(buildShardNames(2)).toStrictEqual([
+			'model-00001-of-00002.safetensors',
+			'model-00002-of-00002.safetensors',
+		])
+		const index = buildShardIndex([['a', 'model-00001-of-00001.safetensors']], 12)
+		expect(parseJSON(index)).toStrictEqual({
+			metadata: { total_size: 12 },
+			weight_map: { a: 'model-00001-of-00001.safetensors' },
+		})
+	})
+
+	it('splits a file into shards at tensor boundaries, each padded to 8 bytes, with an index of every tensor', () => {
+		const entries = buildFixtureEntries('BF16')
+		const weights = buildSafetensors(entries)
+		for (const count of [1, 2, 3]) {
+			const { index, shards } = buildShards(weights, buildShardNames(count))
+			expect([...shards.keys()]).toStrictEqual(buildShardNames(count))
+			const lengths = [...shards.values()].map((bytes) =>
+				Number(new DataView(bytes.buffer, bytes.byteOffset).getBigUint64(0, true)),
+			)
+			expect(lengths.every((length) => length % 8 === 0)).toBe(true)
+			const read = [...shards].flatMap(([name, bytes]) =>
+				readCheckpoint(bytes).map(
+					(tensor) => [tensor.name, name, Array.from(tensor.bytes)] as const,
+				),
+			)
+			expect(read.map(([name]) => name)).toStrictEqual(entries.map((entry) => entry.name))
+			expect(read.map(([, , bytes]) => bytes)).toStrictEqual(
+				entries.map((entry) => Array.from(entry.bytes)),
+			)
+			expect(parseJSON(index)).toStrictEqual({
+				metadata: { total_size: entries.reduce((total, entry) => total + entry.bytes.length, 0) },
+				weight_map: Object.fromEntries(read.map(([name, shard]) => [name, shard])),
+			})
+			expect(new Set(read.map(([, shard]) => shard)).size).toBe(count)
+		}
 	})
 
 	it('maps every GGUF Llama tensor name to its Hugging Face name', () => {

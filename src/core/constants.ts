@@ -455,6 +455,40 @@ export const LLAMA_BLOCK_TENSORS = Object.freeze({
 } as const)
 
 /**
+ * Holds the file name a Hugging Face saver gives the index of a sharded safetensors checkpoint.
+ *
+ * @remarks
+ * Mirrors the `SAFE_WEIGHTS_INDEX_NAME` constant of `transformers`. The index is a JSON object whose
+ * `weight_map` member maps each tensor name to the shard file that stores it.
+ *
+ * @example
+ * ```ts
+ * SAFETENSORS_INDEX // 'model.safetensors.index.json'
+ * ```
+ */
+export const SAFETENSORS_INDEX = 'model.safetensors.index.json'
+
+/**
+ * Lists the patterns of the bookkeeping tensors a Hugging Face Llama checkpoint can store and the
+ * forward recomputes, which the importer drops.
+ *
+ * @remarks
+ * One pattern: a name that ends in `.rotary_emb.inv_freq`. `transformers` releases before 4.31
+ * registered `LlamaRotaryEmbedding.inv_freq` as a persistent buffer, so their checkpoints store
+ * `model.layers.<n>.self_attn.rotary_emb.inv_freq`. `transformers` itself ignores the stored value
+ * on load and recomputes it from `rope_theta`, as the forward does, and the llama.cpp converter's
+ * `prepare_tensors` skips every name with this ending. That converter also skips
+ * `.attention.masked_bias` and `.attention.bias`, which are GPT-2 and GPT-J causal-mask buffers no
+ * Llama checkpoint holds, so the importer refuses them as unmapped.
+ *
+ * @example
+ * ```ts
+ * LLAMA_BOOKKEEPING.some((pattern) => pattern.test('model.layers.0.self_attn.rotary_emb.inv_freq')) // true
+ * ```
+ */
+export const LLAMA_BOOKKEEPING: readonly RegExp[] = Object.freeze([/\.rotary_emb\.inv_freq$/])
+
+/**
  * Holds the number of activation rows the WebAssembly multiply walks per token tile.
  *
  * @remarks

@@ -3,16 +3,18 @@ import {
 	computeTensorBytes,
 	configToMetadata,
 	importBase,
+	importShards,
 	MemorySource,
 	readArchitecture,
 	readGGUF,
 	readGGUFTensor,
 	readSafetensors,
+	readShards,
 	tokenizerToMetadata,
 	widenTensor,
 } from '@src/core'
 import { describe, expect, it } from 'vitest'
-import { buildLlamaSources } from '../setup.js'
+import { buildLlamaSources, buildShardNames, buildShards } from '../setup.js'
 import { readModelFiles } from '../setupServer.js'
 
 describe('importBase on SmolLM2-135M', async () => {
@@ -118,5 +120,24 @@ describe('importBase on SmolLM2-135M', async () => {
 		const reading = `read and widen of the whole base through MemorySource: fastest ${Math.min(...elapsed).toFixed(1)} ms of [${elapsed.map((value) => value.toFixed(1)).join(', ')}] ms; bar ${2 * 437} ms`
 		console.info(reading)
 		expect(Math.min(...elapsed)).toBeLessThan(2 * 437)
+	})
+
+	it('imports the checkpoint split into two shards at a tensor boundary, with an index, to the same bytes as the one file', () => {
+		const begun = performance.now()
+		const { index, shards } = buildShards(files.weights, buildShardNames(2))
+		const split = performance.now()
+		const sharded = importShards(index, shards, files.tokenizer, files.config)
+		const imported = performance.now()
+		const single = importBase(files.weights, files.tokenizer, files.config)
+		const ended = performance.now()
+		const sizes = [...shards.values()].map((bytes) => bytes.length)
+		expect(sizes).toHaveLength(2)
+		expect(sizes.every((size) => size > 0)).toBe(true)
+		const names = readShards(index, shards).map((tensor) => tensor.name)
+		expect(names.toSorted()).toStrictEqual(checkpoint.map((tensor) => tensor.name).toSorted())
+		expect(Buffer.compare(sharded, base)).toBe(0)
+		expect(Buffer.compare(single, base)).toBe(0)
+		const reading = `sharded import of SmolLM2-135M: split into shards of [${sizes.join(', ')}] bytes in ${(split - begun).toFixed(1)} ms; importShards ${(imported - split).toFixed(1)} ms against importBase ${(ended - imported).toFixed(1)} ms; ${sharded.length} GGUF bytes, equal`
+		console.info(reading)
 	})
 })

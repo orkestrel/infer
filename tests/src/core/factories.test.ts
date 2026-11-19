@@ -146,6 +146,27 @@ describe('createBackbone', () => {
 		expect(await backbone.embed([1, 2], 1)).toHaveLength(16)
 	})
 
+	it('refuses memory past one WebAssembly memory before allocating it: ARGUMENT for a limit, FORMAT for a base', async () => {
+		const executor = new SerialExecutor()
+		await expect(
+			createBackbone(new MemorySource(BASE), executor, { limit: 2 ** 28 }),
+		).rejects.toMatchObject({ code: 'ARGUMENT', context: { limit: 2 ** 28 } })
+		const widened = new Map<string, GGUFValue>([
+			...BASE_HEADER.metadata,
+			['llama.embedding_length', { encoding: 'uint32', value: 2 ** 16 }],
+		])
+		await expect(
+			createBackbone(
+				new MemorySource(buildGGUF(widened, BASE_HEADER.tensors, BASE_DATA)),
+				executor,
+				{ limit: 1 },
+			),
+		).rejects.toMatchObject({ code: 'FORMAT', context: { limit: 1 } })
+		const backbone = await createBackbone(new MemorySource(BASE), executor, { limit: 2 ** 10 })
+		onTestFinished(() => backbone.destroy())
+		expect(backbone.limit).toBe(2 ** 10)
+	})
+
 	it('destroys an executor whose start fails and rejects with its failure', async () => {
 		const executor = new SerialExecutor()
 		await executor.destroy()

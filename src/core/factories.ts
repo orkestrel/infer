@@ -15,6 +15,7 @@ import { compileKernel } from './compilers.js'
 import {
 	BACKBONE_LIMIT,
 	GGUF_KEYS,
+	KERNEL_PAGES,
 	MEMORY_PAGE,
 	TOKEN_TYPES,
 	TOKENIZER_PATTERNS,
@@ -134,8 +135,10 @@ export function createThreadExecutor(host: ThreadHostInterface): ExecutorInterfa
  * every block's weights into a memory sized by `computeMemoryLayout` and shared when the executor's
  * `shared` is `true`, compiles the kernel for the mode, and starts the executor. The memory holds
  * every block, so one backbone embeds at every depth from 1 to `architecture.layers`. Rejects with
- * the `ARGUMENT` code for a `limit` that is not a positive integer, the `ABORT` code when the signal
- * aborts, the `FORMAT` code for a file that is not a Llama base the forward reads, the `SOURCE` code
+ * the `ARGUMENT` code for a `limit` that is not a positive integer or whose memory exceeds one
+ * WebAssembly memory of `KERNEL_PAGES` pages, the `ABORT` code when the signal aborts, the `FORMAT`
+ * code for a file that is not a Llama base the forward reads or that exceeds that memory at a limit
+ * of 1, the `SOURCE` code
  * for a read the source refuses, and the `HOST` code where the host withholds `crypto.subtle`; each
  * of those leaves the executor unstarted. When the executor's start fails, it destroys the executor
  * and rejects with the start's failure.
@@ -174,6 +177,13 @@ export async function createBackbone(
 	const tokenizer = createTokenizer(header.metadata)
 	const layout = computeMemoryLayout(architecture, limit)
 	const pages = Math.ceil((4 * layout.length) / MEMORY_PAGE)
+	if (pages > KERNEL_PAGES) {
+		const least = Math.ceil((4 * computeMemoryLayout(architecture, 1).length) / MEMORY_PAGE)
+		throw new LearnError(
+			`The base at a limit of ${limit} needs ${pages} memory pages; one WebAssembly memory holds ${KERNEL_PAGES}.`,
+			{ code: least > KERNEL_PAGES ? 'FORMAT' : 'ARGUMENT', context: { limit, pages } },
+		)
+	}
 	const memory = new WebAssembly.Memory({
 		initial: pages,
 		maximum: pages,

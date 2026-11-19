@@ -204,6 +204,34 @@ export interface GGUFHeader {
 }
 
 /**
+ * Describes one tensor a Hugging Face checkpoint stores, under its checkpoint name, with its data.
+ *
+ * @remarks
+ * A checkpoint reader returns these for one safetensors file or for every shard an index names,
+ * whatever architecture the checkpoint holds. `bytes` views the caller's file without a copy.
+ *
+ * @example
+ * ```ts
+ * const tensor: CheckpointTensor = {
+ * 	name: 'model.norm.weight',
+ * 	dimensions: [576],
+ * 	format: 'BF16',
+ * 	bytes: new Uint8Array(1152),
+ * }
+ * ```
+ */
+export interface CheckpointTensor {
+	/** Holds the tensor's checkpoint name, such as `model.layers.0.self_attn.q_proj.weight`. */
+	readonly name: string
+	/** Holds the extent of each dimension, innermost first, as GGUF orders them. */
+	readonly dimensions: readonly number[]
+	/** Holds the tensor's element format; mirrors the safetensors `dtype` field. */
+	readonly format: GGUFFormat
+	/** Holds the tensor's little-endian data. */
+	readonly bytes: Uint8Array
+}
+
+/**
  * Describes a Llama-style decoder, as the `llama.*` metadata keys record it.
  *
  * @remarks

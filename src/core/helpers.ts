@@ -14,6 +14,7 @@ import type {
 	Architecture,
 	AttendCommand,
 	BlockLayout,
+	CheckpointTensor,
 	Digest,
 	ExecutorContext,
 	ByteSourceInterface,
@@ -65,10 +66,13 @@ import {
 	HEAD_RECORD_PREFIX,
 	HEAD_TENSORS,
 	LLAMA_BLOCK_TENSORS,
+	LLAMA_BOOKKEEPING,
 	LLAMA_CONTEXT,
 	LLAMA_TENSORS,
 	LLAMA_THETA,
+	MEMORY_PAGE,
 	SAFETENSORS_HEADER_LIMIT,
+	SAFETENSORS_INDEX,
 	TOKEN_TYPES,
 	UTF8_ENCODER,
 	ATTEND_LOCALS,
@@ -2255,6 +2259,201 @@ export function readSafetensorsEntry(name: string, entry: unknown, available: nu
 }
 
 /**
+ * Reads every tensor of one safetensors checkpoint file, with a view of its data.
+ *
+ * @remarks
+ * Reads any architecture's tensors under their checkpoint names, in header order. Each tensor's
+ * `bytes` views `weights` without a copy. Thrown with the `FORMAT` code as `readSafetensors` states.
+ *
+ * @param weights - The safetensors file, such as `model.safetensors`
+ * @returns The tensors, in header order
+ *
+ * @example
+ * ```ts
+ * readCheckpoint(weights).find((tensor) => tensor.name === 'model.norm.weight')?.bytes.length // 1152
+ * ```
+ */
+export function readCheckpoint(weights: Uint8Array): readonly CheckpointTensor[] {
+	const [tensors, start] = readSafetensors(weights)
+	return tensors.map((tensor) => ({
+		name: tensor.name,
+		dimensions: tensor.dimensions,
+		format: tensor.format,
+		bytes: weights.subarray(
+			start + tensor.offset,
+			start + tensor.offset + computeTensorBytes(tensor),
+		),
+	}))
+}
+
+/**
+ * Reads every tensor of a sharded safetensors checkpoint through its `model.safetensors.index.json`.
+ *
+ * @remarks
+ * Reads any architecture's tensors under their checkpoint names: the shards in the order the index
+ * first names them, and each shard's tensors in header order. The index is foreign, so only its
+ * `weight_map` member is read, an object that maps each tensor name to its shard's file name; an
+ * index naming one shard is read like any other. Thrown with the `ARGUMENT` code when the index names
+ * a shard `shards` lacks, or `shards` holds a file the index names for no tensor. Thrown with the
+ * `FORMAT` code, naming the shard and the tensor, when the index is not a JSON object with a
+ * `weight_map` of file names, a shard is not a safetensors file `readSafetensors` reads, a tensor is
+ * stored in two shards, a shard holds a tensor the index does not list or maps to another shard, or
+ * the index maps a tensor to a shard that does not hold it.
+ *
+ * @param index - The `model.safetensors.index.json` text
+ * @param shards - Each shard's bytes, by the file name the index gives it
+ * @returns The tensors, each viewing its shard's bytes
+ *
+ * @example
+ * ```ts
+ * const tensors = readShards(indexText, new Map([
+ * 	['model-00001-of-00002.safetensors', first],
+ * 	['model-00002-of-00002.safetensors', second],
+ * ]))
+ * ```
+ */
+export function readShards(
+	index: string,
+	shards: ReadonlyMap<string, Uint8Array>,
+): readonly CheckpointTensor[] {
+	const json = readJSONRecord(index, SAFETENSORS_INDEX)
+	const map = readJSONMember(json, 'weight_map', isRecord, SAFETENSORS_INDEX)
+	const mapped = new Map(
+		Object.entries(map).map(([name, shard]): readonly [string, string] => {
+			if (isString(shard)) return [name, shard]
+			throw new LearnError(
+				`The ${SAFETENSORS_INDEX} weight_map maps the tensor ${renderQuoted(name)} to ${renderQuoted(String(JSON.stringify(shard)))}, which is not a shard file name.`,
+				{ code: 'FORMAT', context: { subject: SAFETENSORS_INDEX, name } },
+			)
+		}),
+	)
+	const named = [...new Set(mapped.values())]
+	const absent = named.find((shard) => !shards.has(shard))
+	if (absent !== undefined) {
+		throw new LearnError(
+			`The ${SAFETENSORS_INDEX} names the shard ${renderQuoted(absent)}, which the call does not supply; it supplies ${[...shards.keys()].map((shard) => renderQuoted(shard)).join(', ') || 'none'}.`,
+			{ code: 'ARGUMENT', context: { shard: absent } },
+		)
+	}
+	const unnamed = [...shards.keys()].find((shard) => !named.includes(shard))
+	if (unnamed !== undefined) {
+		throw new LearnError(
+			`The call supplies the shard ${renderQuoted(unnamed)}, which the ${SAFETENSORS_INDEX} names for no tensor.`,
+			{ code: 'ARGUMENT', context: { shard: unnamed } },
+		)
+	}
+	const stored = named.flatMap((shard) => {
+		try {
+			return readCheckpoint(shards.get(shard) ?? new Uint8Array(0)).map(
+				(tensor) => [shard, tensor] as const,
+			)
+		} catch (error) {
+			if (!isLearnError(error)) throw error
+			throw new LearnError(`The shard ${renderQuoted(shard)} is unreadable: ${error.message}`, {
+				code: error.code,
+				context: { ...error.context, shard },
+				cause: error,
+			})
+		}
+	})
+	const holders = new Map(stored.map(([shard, tensor]) => [tensor.name, shard]))
+	const twice = stored.find(([shard, tensor]) => holders.get(tensor.name) !== shard)
+	if (twice !== undefined) {
+		const [shard, { name }] = twice
+		const other = holders.get(name) ?? ''
+		throw new LearnError(
+			`The tensor ${renderQuoted(name)} is stored in both the shard ${renderQuoted(shard)} and the shard ${renderQuoted(other)}.`,
+			{ code: 'FORMAT', context: { name, shards: [shard, other] } },
+		)
+	}
+	const unlisted = stored.find(([, tensor]) => !mapped.has(tensor.name))
+	if (unlisted !== undefined) {
+		const [shard, { name }] = unlisted
+		throw new LearnError(
+			`The shard ${renderQuoted(shard)} holds the tensor ${renderQuoted(name)}, which the ${SAFETENSORS_INDEX} does not list.`,
+			{ code: 'FORMAT', context: { name, shard } },
+		)
+	}
+	const misplaced = stored.find(([shard, tensor]) => mapped.get(tensor.name) !== shard)
+	if (misplaced !== undefined) {
+		const [shard, { name }] = misplaced
+		throw new LearnError(
+			`The shard ${renderQuoted(shard)} holds the tensor ${renderQuoted(name)}, which the ${SAFETENSORS_INDEX} maps to the shard ${renderQuoted(mapped.get(name) ?? '')}.`,
+			{ code: 'FORMAT', context: { name, shard } },
+		)
+	}
+	const missing = [...mapped].find(([name]) => !holders.has(name))
+	if (missing !== undefined) {
+		const [name, shard] = missing
+		throw new LearnError(
+			`The ${SAFETENSORS_INDEX} maps the tensor ${renderQuoted(name)} to the shard ${renderQuoted(shard)}, which does not hold it.`,
+			{ code: 'FORMAT', context: { name, shard } },
+		)
+	}
+	return stored.map(([, tensor]) => tensor)
+}
+
+/**
+ * Drops the checkpoint tensors whose name matches any of the patterns, keeping the rest in order.
+ *
+ * @remarks
+ * Reads any architecture's names: an importer passes the patterns of the tensors its architecture
+ * stores and its forward does not read, such as `LLAMA_BOOKKEEPING`. Each pattern is matched with
+ * `String.prototype.search`, so a `g` or `y` flag carries no state between names.
+ *
+ * @param tensors - The checkpoint's tensors
+ * @param patterns - The patterns of the names to drop
+ * @returns The tensors no pattern matches
+ *
+ * @example
+ * ```ts
+ * dropTensors(tensors, LLAMA_BOOKKEEPING).some((tensor) => tensor.name.endsWith('inv_freq')) // false
+ * ```
+ */
+export function dropTensors(
+	tensors: readonly CheckpointTensor[],
+	patterns: readonly RegExp[],
+): readonly CheckpointTensor[] {
+	return tensors.filter((tensor) => !patterns.some((pattern) => tensor.name.search(pattern) !== -1))
+}
+
+/**
+ * Checks whether two checkpoint tensors hold the same values at the same extents.
+ *
+ * @remarks
+ * Compares the stored bytes when the formats agree, and otherwise each value's 32-bit pattern after
+ * `widenTensor`, so `-0` differs from `0` and a NaN matches only the same NaN. Thrown with the
+ * `ARGUMENT` code, as `widenTensor` states, when the formats differ and a tensor's bytes are not a
+ * whole number of elements.
+ *
+ * @param one - A tensor
+ * @param two - Another tensor
+ * @returns True if the extents and every value agree; false otherwise
+ *
+ * @example
+ * ```ts
+ * matchesTensor(output, embedding) // true when a saver wrote a tied output out in full
+ * ```
+ */
+export function matchesTensor(one: CheckpointTensor, two: CheckpointTensor): boolean {
+	if (
+		one.dimensions.length !== two.dimensions.length ||
+		one.dimensions.some((extent, index) => extent !== two.dimensions[index])
+	) {
+		return false
+	}
+	if (one.format === two.format) {
+		return (
+			one.bytes.length === two.bytes.length &&
+			one.bytes.every((byte, index) => byte === two.bytes[index])
+		)
+	}
+	const left = new Uint32Array(widenTensor(one.bytes, one.format).buffer)
+	const right = new Uint32Array(widenTensor(two.bytes, two.format).buffer)
+	return left.length === right.length && left.every((bits, index) => bits === right[index])
+}
+
+/**
  * Computes the GGUF extents, innermost first, of one Llama tensor from its GGUF name suffix.
  *
  * @remarks
@@ -2391,17 +2590,158 @@ export function interleaveRotary(
 }
 
 /**
- * Imports a Hugging Face Llama base model into the bytes of a GGUF base file.
+ * Imports the tensors of a Hugging Face Llama checkpoint into the bytes of a GGUF base file.
  *
  * @remarks
- * Reads the weights from safetensors bytes, the tokenizer from `tokenizer.json` text, and the shape
- * from `config.json` text, and writes one GGUF file with the llama.cpp conventions: the metadata
- * `configToMetadata` and `tokenizerToMetadata` project, the tensors renamed as `LLAMA_TENSORS` and
- * `LLAMA_BLOCK_TENSORS` map them and kept in their stored format, the query and key projections
- * reordered by `interleaveRotary`, and the output projection omitted when the checkpoint ties it to
- * the embedding. Thrown with the `FORMAT` code when an input cannot be read, the token count differs
- * from `vocab_size`, the checkpoint lacks a tensor or holds one the importer does not map, or a
- * tensor's shape differs from the one the configuration implies.
+ * Takes the tensors `readCheckpoint` or `readShards` read, the tokenizer from `tokenizer.json` text,
+ * and the shape from `config.json` text, and writes one GGUF file with the llama.cpp conventions: the
+ * metadata `configToMetadata` and `tokenizerToMetadata` project, the tensors renamed as
+ * `LLAMA_TENSORS` and `LLAMA_BLOCK_TENSORS` map them and kept in their stored format, the query and
+ * key projections reordered by `interleaveRotary`, and no output projection when `config.json` ties
+ * it to the embedding. It drops the tensors `LLAMA_BOOKKEEPING` matches.
+ *
+ * `tie_word_embeddings` absent reads `false`, the `LlamaConfig` default. A tied configuration whose
+ * checkpoint also holds `lm_head.weight`, as some savers write it out in full, imports when that
+ * tensor matches `model.embed_tokens.weight` by `matchesTensor` and drops it; one that differs
+ * refuses. An untied configuration needs `lm_head.weight`.
+ *
+ * The runtime widens every weight it loads to F32 in one 32-bit WebAssembly memory of at most
+ * `KERNEL_PAGES` pages of `MEMORY_PAGE` bytes, 4 GiB, so the import refuses a model whose
+ * `computeMemoryLayout` at a 1-token limit needs more: about 1.07 billion loaded weights, the untied
+ * output excluded.
+ *
+ * Thrown with the `FORMAT` code when an input cannot be read, the model exceeds that memory, the
+ * token count differs from `vocab_size`, two tensors share a name, a tied output differs from the
+ * embedding, the checkpoint lacks a tensor or holds one the importer does not map, or a tensor's
+ * shape differs from the one the configuration implies; each refusal names the tensor.
+ *
+ * @param tensors - The checkpoint's tensors
+ * @param tokenizer - The `tokenizer.json` text
+ * @param config - The `config.json` text
+ * @returns The GGUF file's bytes
+ *
+ * @example
+ * ```ts
+ * const base = importTensors(readCheckpoint(weights), tokenizerText, configText)
+ * readArchitecture(readGGUFHeader(base).metadata).layers // 30
+ * ```
+ */
+export function importTensors(
+	tensors: readonly CheckpointTensor[],
+	tokenizer: string,
+	config: string,
+): Uint8Array<ArrayBuffer> {
+	const metadata = new Map([...configToMetadata(config), ...tokenizerToMetadata(tokenizer)])
+	const architecture = readArchitecture(metadata)
+	const needed = 4 * computeMemoryLayout(architecture, 1).length
+	if (needed > KERNEL_PAGES * MEMORY_PAGE) {
+		throw new LearnError(
+			`The config.json model needs ${needed} bytes of WebAssembly memory for a 1-token state; the runtime's 32-bit memory holds ${KERNEL_PAGES * MEMORY_PAGE}.`,
+			{ code: 'FORMAT', context: { subject: 'config.json', bytes: needed } },
+		)
+	}
+	const tokens = readMetadataStrings(metadata, GGUF_KEYS.tokens)?.length ?? 0
+	if (tokens !== architecture.vocabulary) {
+		throw new LearnError(
+			`The tokenizer holds ${tokens} tokens and config.json declares a vocab_size of ${architecture.vocabulary}; the importer reads them equal.`,
+			{ code: 'FORMAT', context: { tokens, vocabulary: architecture.vocabulary } },
+		)
+	}
+	const tie = readJSONMember(
+		readJSONRecord(config, 'config.json'),
+		'tie_word_embeddings',
+		(value): value is boolean | undefined => isUndefined(value) || isBoolean(value),
+		'config.json',
+	)
+	const tied = tie === true
+	const kept = dropTensors(tensors, LLAMA_BOOKKEEPING)
+	const named = new Map(kept.map((tensor) => [tensor.name, tensor]))
+	const twice = kept.find(
+		(tensor, index) => kept.findIndex((other) => other.name === tensor.name) !== index,
+	)
+	if (twice !== undefined) {
+		throw new LearnError(`The checkpoint holds two tensors named ${renderQuoted(twice.name)}.`, {
+			code: 'FORMAT',
+			context: { name: twice.name },
+		})
+	}
+	const output = named.get('lm_head.weight')
+	const embedding = named.get('model.embed_tokens.weight')
+	if (
+		tied &&
+		output !== undefined &&
+		embedding !== undefined &&
+		!matchesTensor(output, embedding)
+	) {
+		throw new LearnError(
+			'The config.json ties the output to the embedding, and the checkpoint\'s "lm_head.weight" holds other values than its "model.embed_tokens.weight".',
+			{ code: 'FORMAT', context: { name: 'lm_head.weight' } },
+		)
+	}
+	const plan = listLlamaTensors(architecture, tied)
+	const planned = new Set(plan.map(([source]) => source))
+	const unmapped = kept.find(
+		(tensor) => !planned.has(tensor.name) && !(tied && tensor.name === 'lm_head.weight'),
+	)
+	if (unmapped !== undefined) {
+		throw new LearnError(
+			`The checkpoint holds the tensor ${renderQuoted(unmapped.name)}, which no Llama GGUF tensor maps.`,
+			{ code: 'FORMAT', context: { name: unmapped.name } },
+		)
+	}
+	const pairs = plan.map(([source, target, dimensions]) => {
+		const tensor = named.get(source)
+		if (tensor === undefined) {
+			throw new LearnError(
+				source === 'lm_head.weight'
+					? 'The checkpoint lacks the tensor "lm_head.weight", which config.json needs, since its tie_word_embeddings is false or absent.'
+					: `The checkpoint lacks the tensor ${renderQuoted(source)}.`,
+				{ code: 'FORMAT', context: { name: source } },
+			)
+		}
+		if (
+			tensor.dimensions.length !== dimensions.length ||
+			tensor.dimensions.some((extent, index) => extent !== dimensions[index]) ||
+			tensor.bytes.length !== computeElements(dimensions) * GGUF_ELEMENT_BYTES[tensor.format]
+		) {
+			throw new LearnError(
+				`The tensor ${renderQuoted(source)} has extents [${tensor.dimensions.join(', ')}] in ${tensor.bytes.length} ${tensor.format} bytes; config.json implies [${dimensions.join(', ')}].`,
+				{ code: 'FORMAT', context: { name: source } },
+			)
+		}
+		return [tensor, target] as const
+	})
+	const offsets: number[] = []
+	let position = 0
+	for (let index = 0; index < pairs.length; index += 1) {
+		offsets.push(position)
+		position = alignOffset(position + (pairs[index]?.[0].bytes.length ?? 0), GGUF_ALIGNMENT)
+	}
+	const data = new Uint8Array(position)
+	const records = pairs.map(([tensor, target], index): GGUFTensor => {
+		const offset = offsets[index] ?? 0
+		const row = (tensor.dimensions[0] ?? 0) * GGUF_ELEMENT_BYTES[tensor.format]
+		const heads = target.endsWith('.attn_q.weight')
+			? architecture.queries
+			: target.endsWith('.attn_k.weight')
+				? architecture.groups
+				: undefined
+		data.set(
+			heads === undefined ? tensor.bytes : interleaveRotary(tensor.bytes, heads, row),
+			offset,
+		)
+		return { name: target, dimensions: tensor.dimensions, format: tensor.format, offset }
+	})
+	return buildGGUF(metadata, records, data)
+}
+
+/**
+ * Imports a Hugging Face Llama base model saved as one safetensors file into the bytes of a GGUF
+ * base file.
+ *
+ * @remarks
+ * Reads the tensors with `readCheckpoint` and imports them as `importTensors` states, which owns
+ * every refusal.
  *
  * @param weights - The `model.safetensors` bytes
  * @param tokenizer - The `tokenizer.json` text
@@ -2419,69 +2759,36 @@ export function importBase(
 	tokenizer: string,
 	config: string,
 ): Uint8Array<ArrayBuffer> {
-	const metadata = new Map([...configToMetadata(config), ...tokenizerToMetadata(tokenizer)])
-	const architecture = readArchitecture(metadata)
-	const tokens = readMetadataStrings(metadata, GGUF_KEYS.tokens)?.length ?? 0
-	if (tokens !== architecture.vocabulary) {
-		throw new LearnError(
-			`The tokenizer holds ${tokens} tokens and config.json declares a vocab_size of ${architecture.vocabulary}; the importer reads them equal.`,
-			{ code: 'FORMAT', context: { tokens, vocabulary: architecture.vocabulary } },
-		)
-	}
-	const [sources, start] = readSafetensors(weights)
-	const named = new Map(sources.map((tensor) => [tensor.name, tensor]))
-	const plan = listLlamaTensors(architecture, !named.has('lm_head.weight'))
-	const planned = new Set(plan.map(([source]) => source))
-	const unmapped = sources.find((tensor) => !planned.has(tensor.name))
-	if (unmapped !== undefined) {
-		throw new LearnError(
-			`The checkpoint holds the tensor ${renderQuoted(unmapped.name)}, which no Llama GGUF tensor maps.`,
-			{ code: 'FORMAT', context: { name: unmapped.name } },
-		)
-	}
-	const pairs = plan.map(([source, target, dimensions]) => {
-		const tensor = named.get(source)
-		if (tensor === undefined) {
-			throw new LearnError(`The checkpoint lacks the tensor ${renderQuoted(source)}.`, {
-				code: 'FORMAT',
-				context: { name: source },
-			})
-		}
-		if (
-			tensor.dimensions.length !== dimensions.length ||
-			tensor.dimensions.some((extent, index) => extent !== dimensions[index])
-		) {
-			throw new LearnError(
-				`The tensor ${renderQuoted(source)} has extents [${tensor.dimensions.join(', ')}]; config.json implies [${dimensions.join(', ')}].`,
-				{ code: 'FORMAT', context: { name: source } },
-			)
-		}
-		return [tensor, target] as const
-	})
-	const sizes = pairs.map(([tensor]) => computeTensorBytes(tensor))
-	const offsets: number[] = []
-	let position = 0
-	for (let index = 0; index < sizes.length; index += 1) {
-		offsets.push(position)
-		position = alignOffset(position + (sizes[index] ?? 0), GGUF_ALIGNMENT)
-	}
-	const data = new Uint8Array(position)
-	const tensors = pairs.map(([tensor, target], index): GGUFTensor => {
-		const offset = offsets[index] ?? 0
-		const stored = weights.subarray(
-			start + tensor.offset,
-			start + tensor.offset + (sizes[index] ?? 0),
-		)
-		const row = (tensor.dimensions[0] ?? 0) * GGUF_ELEMENT_BYTES[tensor.format]
-		const heads = target.endsWith('.attn_q.weight')
-			? architecture.queries
-			: target.endsWith('.attn_k.weight')
-				? architecture.groups
-				: undefined
-		data.set(heads === undefined ? stored : interleaveRotary(stored, heads, row), offset)
-		return { name: target, dimensions: tensor.dimensions, format: tensor.format, offset }
-	})
-	return buildGGUF(metadata, tensors, data)
+	return importTensors(readCheckpoint(weights), tokenizer, config)
+}
+
+/**
+ * Imports a Hugging Face Llama base model saved as shards beside a `model.safetensors.index.json`
+ * into the bytes of a GGUF base file.
+ *
+ * @remarks
+ * Reads the tensors with `readShards` and imports them as `importTensors` states. The result equals
+ * `importBase` over the same tensors saved as one file, byte for byte. Thrown as `readShards` and
+ * `importTensors` state.
+ *
+ * @param index - The `model.safetensors.index.json` text
+ * @param shards - Each shard's bytes, by the file name the index gives it
+ * @param tokenizer - The `tokenizer.json` text
+ * @param config - The `config.json` text
+ * @returns The GGUF file's bytes
+ *
+ * @example
+ * ```ts
+ * const base = importShards(indexText, new Map([['model-00001-of-00002.safetensors', first], ['model-00002-of-00002.safetensors', second]]), tokenizerText, configText)
+ * ```
+ */
+export function importShards(
+	index: string,
+	shards: ReadonlyMap<string, Uint8Array>,
+	tokenizer: string,
+	config: string,
+): Uint8Array<ArrayBuffer> {
+	return importTensors(readShards(index, shards), tokenizer, config)
 }
 
 /**

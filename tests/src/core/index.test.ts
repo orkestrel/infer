@@ -230,6 +230,14 @@ describe('src core entry', () => {
 				'renderQuestion',
 				'writeWeights',
 				'yieldTurn',
+				'LLAMA_BOOKKEEPING',
+				'SAFETENSORS_INDEX',
+				'dropTensors',
+				'importShards',
+				'importTensors',
+				'matchesTensor',
+				'readCheckpoint',
+				'readShards',
 			].toSorted(),
 		)
 	})

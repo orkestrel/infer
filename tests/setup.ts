@@ -1,6 +1,7 @@
 import type {
 	ByteSourceInterface,
 	Calibration,
+	CheckpointTensor,
 	Digest,
 	GGUFValue,
 	HeadRecord,
@@ -8,6 +9,7 @@ import type {
 	Architecture,
 	ExecutorContext,
 	ExecutorInterface,
+	GGUFFormat,
 	MultiplyCommand,
 	ThreadContext,
 	ThreadHostInterface,
@@ -22,7 +24,9 @@ import {
 	compileKernel,
 	computeActivationOffset,
 	computeProjection,
+	computeElements,
 	computeSignature,
+	computeTensorBytes,
 	createBackbone,
 	createHead,
 	createSerialExecutor,
@@ -30,6 +34,7 @@ import {
 	importBase,
 	joinBytes,
 	readGGUFHeader,
+	readSafetensors,
 } from '@src/core'
 import { collectQuestionKeys } from '@orkestrel/agent'
 import { createRecorder, waitForAbort, waitForDelay, requireValue } from '@orkestrel/test'
@@ -865,6 +870,216 @@ export function buildFixtureCheckpoint(tied: boolean): Uint8Array<ArrayBuffer> {
 			}))
 			.toReversed(),
 	)
+}
+
+/** Holds a sharded checkpoint: its `model.safetensors.index.json` text and each shard by file name. */
+export interface ShardFixture {
+	readonly index: string
+	readonly shards: ReadonlyMap<string, Uint8Array>
+}
+
+/**
+ * Holds the rotary frequencies a `transformers` release before 4.31 saved for the tiny checkpoint's
+ * first block: `1 / 10000 ** (2j / 4)` for its two pairs.
+ */
+export const FIXTURE_INV_FREQ: SafetensorsEntry = Object.freeze({
+	name: 'model.layers.0.self_attn.rotary_emb.inv_freq',
+	dtype: 'F32',
+	shape: Object.freeze([2]),
+	bytes: new Uint8Array(Float32Array.of(1, 0.01).buffer),
+})
+
+/**
+ * Encodes numbers as little-endian IEEE half-precision values by arithmetic.
+ *
+ * @remarks
+ * Throws for a number half precision does not hold exactly, so a fixture never rounds.
+ *
+ * @param values - The numbers
+ * @returns The F16 bytes
+ */
+export function encodeF16(values: readonly number[]): Uint8Array<ArrayBuffer> {
+	return Uint8Array.from(
+		values.flatMap((value) => {
+			const sign = value < 0 || Object.is(value, -0) ? 0x8000 : 0
+			const magnitude = Math.abs(value)
+			const normal = magnitude >= 2 ** -14
+			const exponent = normal ? Math.floor(Math.log2(magnitude)) : -14
+			const fraction = normal ? (magnitude / 2 ** exponent - 1) * 1024 : magnitude * 2 ** 24
+			if (!Number.isInteger(fraction) || fraction >= 1024 || exponent > 15) {
+				throw new Error(`Half precision holds no exact value for ${value}.`)
+			}
+			const bits = sign | ((normal ? exponent + 15 : 0) << 10) | fraction
+			return [bits & 0xff, bits >>> 8]
+		}),
+	)
+}
+
+/**
+ * Encodes numbers in one of the tensor formats a checkpoint stores, little-endian.
+ *
+ * @param values - The numbers; each one the format holds exactly keeps its value
+ * @param format - The format
+ * @returns The bytes
+ */
+export function encodeFixtureValues(
+	values: readonly number[],
+	format: GGUFFormat,
+): Uint8Array<ArrayBuffer> {
+	if (format === 'F16') return encodeF16(values)
+	if (format === 'BF16') return encodeBF16(values)
+	return new Uint8Array(Float32Array.from(values).buffer)
+}
+
+/**
+ * Builds the tiny checkpoint's tensors in one format, in GGUF order, each holding the
+ * `buildFixtureValues` of its position, which F32, F16, and BF16 all hold exactly.
+ *
+ * @param format - The format every tensor is stored in
+ * @returns The entries
+ */
+export function buildFixtureEntries(format: GGUFFormat): readonly SafetensorsEntry[] {
+	return FIXTURE_TENSORS.map(([name, shape], index) => ({
+		name,
+		dtype: format,
+		shape,
+		bytes: encodeFixtureValues(buildFixtureValues(index, computeElements(shape)), format),
+	}))
+}
+
+/**
+ * Builds the tiny checkpoint's untied output projection, `lm_head.weight`, in one format, holding
+ * values that differ from the embedding's.
+ *
+ * @param format - The format the tensor is stored in
+ * @returns The entry
+ */
+export function buildFixtureOutput(format: GGUFFormat): SafetensorsEntry {
+	return {
+		name: 'lm_head.weight',
+		dtype: format,
+		shape: [264, 8],
+		bytes: encodeFixtureValues(buildFixtureValues(11, 264 * 8), format),
+	}
+}
+
+/**
+ * Builds a one-dimensional checkpoint tensor named `w` holding the values in one format.
+ *
+ * @param values - The values
+ * @param format - The format
+ * @returns The tensor
+ */
+export function buildFixtureTensor(
+	values: readonly number[],
+	format: GGUFFormat,
+): CheckpointTensor {
+	return {
+		name: 'w',
+		dimensions: [values.length],
+		format,
+		bytes: encodeFixtureValues(values, format),
+	}
+}
+
+/**
+ * Builds the file names `transformers` gives a checkpoint's shards: `model-00001-of-00003.safetensors`
+ * and on.
+ *
+ * @param count - The number of shards
+ * @returns The names, in order
+ */
+export function buildShardNames(count: number): readonly string[] {
+	const total = String(count).padStart(5, '0')
+	return Array.from(
+		{ length: count },
+		(_, shard) => `model-${String(shard + 1).padStart(5, '0')}-of-${total}.safetensors`,
+	)
+}
+
+/**
+ * Builds the text of a `model.safetensors.index.json`, as `transformers` writes it: a `metadata`
+ * member with the total tensor bytes and a `weight_map` from each tensor to its shard.
+ *
+ * @param entries - Each tensor name and the shard file the index maps it to
+ * @param size - The `metadata.total_size` value. Default: 0
+ * @returns The JSON text
+ */
+export function buildShardIndex(
+	entries: ReadonlyArray<readonly [tensor: string, shard: string]>,
+	size = 0,
+): string {
+	return JSON.stringify(
+		{ metadata: { total_size: size }, weight_map: Object.fromEntries(entries) },
+		null,
+		2,
+	)
+}
+
+/**
+ * Splits a safetensors file into shards at tensor boundaries, with its index, as `transformers`
+ * saves a sharded checkpoint.
+ *
+ * @remarks
+ * Takes the tensors in data order and gives each shard a run of nearly equal tensor count. Each
+ * shard keeps its tensors' bytes and relative positions, under a header of `__metadata__` and those
+ * tensors, padded with spaces to a multiple of 8 bytes as the safetensors writer pads it. The index
+ * maps the tensor names, sorted, to their shards.
+ *
+ * @param weights - The single safetensors file
+ * @param names - The shard file names, one per shard
+ * @returns The index text and the shards
+ */
+export function buildShards(weights: Uint8Array, names: readonly string[]): ShardFixture {
+	const [tensors, start] = readSafetensors(weights)
+	const ordered = tensors.toSorted((one, two) => one.offset - two.offset)
+	const runs = names.map(
+		(name, shard) =>
+			[
+				name,
+				ordered.slice(
+					Math.floor((shard * ordered.length) / names.length),
+					Math.floor(((shard + 1) * ordered.length) / names.length),
+				),
+			] as const,
+	)
+	const shards = new Map(
+		runs.map(([name, run]) => {
+			const first = run[0]?.offset ?? 0
+			const last = run.at(-1)
+			const end = last === undefined ? first : last.offset + computeTensorBytes(last)
+			const text = JSON.stringify({
+				__metadata__: { format: 'pt' },
+				...Object.fromEntries(
+					run.map((tensor) => [
+						tensor.name,
+						{
+							dtype: tensor.format,
+							shape: tensor.dimensions.toReversed(),
+							data_offsets: [
+								tensor.offset - first,
+								tensor.offset - first + computeTensorBytes(tensor),
+							],
+						},
+					]),
+				),
+			})
+			const length = new TextEncoder().encode(text).length
+			const header = new TextEncoder().encode(text + ' '.repeat((8 - (length % 8)) % 8))
+			return [
+				name,
+				joinBytes([
+					Uint8Array.from(encodeHandUnsigned(header.length, 8)),
+					header,
+					weights.subarray(start + first, start + end),
+				]),
+			] as const
+		}),
+	)
+	const mapping = runs.flatMap(([name, run]) => run.map((tensor) => [tensor.name, name] as const))
+	const sorted = mapping.toSorted(([one], [two]) => (one < two ? -1 : one > two ? 1 : 0))
+	const size = tensors.reduce((total, tensor) => total + computeTensorBytes(tensor), 0)
+	return { index: buildShardIndex(sorted, size), shards }
 }
 
 /**
