@@ -46,3 +46,6 @@
 | 2026-11-19 | The backbone's memory-ceiling refusal, U9's open deviation | Orchestrator | `cc8a5f1` |
 | 2026-11-19 | U6: `@orkestrel/train`, heads and calibration | `opus`, Claude Opus 5.5 (Astra dark) | train `0546179` |
 | 2026-11-19 | Train's offline repair, re-pin, two test fixes, gates, and the claim 5 probe | Orchestrator, through the host lane | train `0546179` |
+| 2026-11-19 | User: what contract and the other dependencies need for learn and train's performance | `user` | `plan.md` § State |
+| 2026-11-19 | CPU profiles and primitive timings for the performance question | Orchestrator, through the host lane | `tmp/units/perf-consult-pack.md` |
+| 2026-11-19 | Performance consultation: the remote handoff and the in-house list | `planner`, Claude Fable 5.2 (read-only) | `tmp/units/remote-perf-handoff.md` |

@@ -158,13 +158,28 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
   - Claim 5 holds: the on-demand `tmp/probes/claim5` probe reproduces P1's depth-18 correction AUC exactly, 0.9302 binary and 0.9203 7-way, a difference of 0. A shuffled-label control reads 0.574.
   - The fit of 25 binary folds takes 32.9 s on one thread, after 86.4 s of forwards for 2,770 rows on 15 workers.
   - A consumer of a never-published package can run `scaffold repair` only with `--offline`: online repair fails to fetch learn, and every verb refuses the `file:` pin.
-- **Next action:** U8, the guide, writes in learn. Then train's guide, and the consumer arm (D4).
+- **2026-11-19.** The user asked what contract and the other Orkestrel dependencies need for learn and train's performance.
+  - CPU profiles of a base load, a 600-row training run, and 21 judge calls put contract under 0.5% of main-thread time in every phase. `parseJSON` runs at 1.00× `JSON.parse`. Contract needs nothing.
+  - codec's `decodeUTF8` is 62.6× slower than a strict `TextDecoder`. It costs 148.7 ms of the 1,380 ms load.
+  - ndjson runs at 1.23× a bare split-and-parse; abort doesn't appear.
+  - Claude Fable 5.2 reviewed the evidence pack (`tmp/units/perf-consult-pack.md`). The remote session got `tmp/units/remote-perf-handoff.md`: change codec `decodeUTF8`; leave contract, ndjson, and abort, with optional small guards.
+  - The in-house hotspots are learn's TypeScript gate loop on the calling thread (`Backbone#feed`, about 55 ms of a 129 ms judge call) and train's scalar-accumulator fit arithmetic.
+- **Next action:** U8, the guide, writes in learn. Then train's guide, the two performance units, and the consumer arm (D4).
 
 ## Sequence
 
 1. **U6, `@orkestrel/train`,** in its own repository (D2). Done (train `0546179`); claim 5 holds.
 2. **U9, interop with other trainers** (claim 6). Done (`cc8a5f1`).
-3. **U8, the guide,** under `documentation.md`, including the head file's format field by field.
-4. **The consumer arm.** A memory-study arm in Agent, a planned unit in that repository (D4).
-5. **The fresh read.** The exit criterion's read, with the head's depth fixed before the run, on new ABCD and Taskmaster turns that the training rows never held, labelled through a Study bundle (D4).
-6. **Audit and verify.** One falsify round on the integrated result, then the tree-wide gates.
+3. **U8, the guide,** under `documentation.md`, including the head file's format field by field. Train's guide follows it.
+4. **U10, learn performance,** each change bit-equal under `strict`. In order:
+   - the gate loop without division;
+   - the gate as a worker kernel after the gate multiply (judge 128.8 ms to about 75 to 80 ms, estimated);
+   - a no-op dispatch timing before any fusion of normalize, rotate, and add;
+   - BF16 widening through a `Uint16Array` view, straight into the weight memory if the law admits it (D7 is adjacent).
+5. **U11, train performance,** each change byte-equal on E1's head weights:
+   - four independent accumulators in `computeProbabilities` and `computeGradient`;
+   - counted loops in `stepAdam` and the binary sigmoid;
+   - fits across folds and penalties on learn's thread host (7-way 234.7 s to roughly 10 to 20 s, estimated).
+6. **The consumer arm.** A memory-study arm in Agent, a planned unit in that repository (D4).
+7. **The fresh read.** The exit criterion's read, with the head's depth fixed before the run, on new ABCD and Taskmaster turns that the training rows never held, labelled through a Study bundle (D4).
+8. **Audit and verify.** One falsify round on the integrated result, then the tree-wide gates.
