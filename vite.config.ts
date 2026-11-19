@@ -22,10 +22,10 @@ const optimizeDeps = {
 	include: [
 		'@orkestrel/test',
 		'@orkestrel/test/browser',
-		'@orkestrel/abort',
 		'@orkestrel/agent',
 		'@orkestrel/codec',
 		'@orkestrel/contract',
+		'@orkestrel/timeout',
 	],
 }
 

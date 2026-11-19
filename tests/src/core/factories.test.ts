@@ -8,13 +8,18 @@ import {
 	createLearnJudge,
 	createTokenizer,
 	createSerialExecutor,
+	createThreadDeadline,
 	createThreadExecutor,
+	createThreadStatus,
 	LearnJudge,
 	MemorySource,
 	readGGUFHeader,
 	SerialExecutor,
+	THREAD_STATUS_SLOTS,
 	ThreadExecutor,
 } from '@src/core'
+import { captureError, waitForAbort, waitForDelay } from '@orkestrel/test'
+import { MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildHeadFixture,
@@ -97,6 +102,59 @@ describe('executor factories', () => {
 		const executor = createThreadExecutor(createInertHost(2).host)
 		expect(executor).toBeInstanceOf(ThreadExecutor)
 		expect(executor.shared).toBe(true)
+	})
+})
+
+describe('thread host factories', () => {
+	it('creates a zeroed shared status buffer of one slot per status entry', () => {
+		const status = createThreadStatus()
+		expect(status.buffer).toBeInstanceOf(SharedArrayBuffer)
+		expect(status).toHaveLength(Object.keys(THREAD_STATUS_SLOTS).length)
+		expect(Array.from(status)).toStrictEqual([0, 0, 0])
+		expect(createThreadStatus().buffer).not.toBe(status.buffer)
+	})
+
+	it('creates an unarmed deadline that expires after start and its bound', async () => {
+		const deadline = createThreadDeadline(20, undefined)
+		expect(deadline.ms).toBe(20)
+		await waitForDelay(40)
+		expect(deadline.expired).toBe(false)
+		const started = performance.now()
+		deadline.start()
+		await waitForAbort(deadline.signal)
+		expect(deadline.expired).toBe(true)
+		expect(performance.now() - started).toBeGreaterThanOrEqual(15)
+	})
+
+	it('creates a deadline that the caller abort clears rather than expires', async () => {
+		const controller = new AbortController()
+		const deadline = createThreadDeadline(20, controller.signal)
+		deadline.start()
+		controller.abort(new Error('stop'))
+		await waitForDelay(40)
+		expect(deadline.expired).toBe(false)
+		expect(deadline.signal.aborted).toBe(false)
+	})
+
+	it('refuses a bad bound and a look-alike signal with ARGUMENT, and an aborted signal with ABORT', () => {
+		for (const ms of [0, 1.5, MAX_TIMEOUT_MS + 1]) {
+			expect(captureError(() => createThreadDeadline(ms, undefined))).toMatchObject({
+				code: 'ARGUMENT',
+				context: { timeout: ms },
+			})
+		}
+		// A look-alike cannot be typed as an AbortSignal, so the call goes through Reflect.apply, as a
+		// JavaScript caller's would.
+		expect(
+			captureError(() =>
+				Reflect.apply(createThreadDeadline, undefined, [20, { aborted: true, reason: 'stop' }]),
+			),
+		).toMatchObject({ code: 'ARGUMENT', message: expect.stringContaining('AbortSignal') })
+		const reason = new Error('stop')
+		expect(captureError(() => createThreadDeadline(20, AbortSignal.abort(reason)))).toMatchObject({
+			code: 'ABORT',
+			cause: reason,
+		})
 	})
 })
 

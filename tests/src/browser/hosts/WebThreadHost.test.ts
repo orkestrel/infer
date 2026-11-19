@@ -1,4 +1,5 @@
 import { captureError } from '@orkestrel/test'
+import { MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import {
 	computeActivationOffset,
 	computeProjection,
@@ -27,9 +28,11 @@ const GATE = { input: 18_000, output: 30_000, width: 160, count: 37 }
 // Cross-Origin-Opener-Policy and Cross-Origin-Embedder-Policy headers that make it
 // crossOriginIsolated; without them Chromium withholds SharedArrayBuffer. The tester page's
 // headers come from the vendored Vitest browser configuration, which serves neither, so this page
-// proves the refusals. The isolated path, a caller program writing every slot and KERNEL_PROGRAM
-// through ThreadExecutor matching PARITY_DIGEST, is proved by the on-demand probe
-// `node tmp/probes/thread-program/run.ts`, which serves an isolated page.
+// proves the refusals, and `tests/src/browser/helpers.test.ts` proves the failure listeners every
+// worker gets. The isolated path, a caller program writing every slot, KERNEL_PROGRAM through
+// ThreadExecutor matching PARITY_DIGEST, and a worker that fails after the start waking a spinning
+// wait with THREAD, is proved by the on-demand probe `node tmp/probes/thread-program/run.ts`, which
+// serves an isolated page.
 const ISOLATED = globalThis.crossOriginIsolated === true
 
 describe('WebThreadHost', () => {
@@ -93,6 +96,24 @@ describe('WebThreadHost', () => {
 		expect(captureError(() => new WebThreadHost({ timeout: -1 }))).toMatchObject({
 			code: 'ARGUMENT',
 		})
+		expect(captureError(() => new WebThreadHost({ timeout: MAX_TIMEOUT_MS + 1 }))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { timeout: MAX_TIMEOUT_MS + 1 },
+		})
+		await host.destroy()
+	})
+
+	it('refuses a look-alike signal with ARGUMENT and an aborted one with ABORT before the page check', async () => {
+		const host = new WebThreadHost({ size: 2 })
+		// A look-alike signal cannot be typed as an AbortSignal, so the call goes through
+		// Reflect.apply, as a JavaScript caller's would.
+		await expect(
+			Reflect.apply(host.start, host, [SLOT_PROGRAM, {}, { aborted: true, reason: 'stop' }]),
+		).rejects.toMatchObject({ code: 'ARGUMENT', message: expect.stringContaining('AbortSignal') })
+		const reason = new Error('stop')
+		await expect(
+			Reflect.apply(host.start, host, [SLOT_PROGRAM, {}, AbortSignal.abort(reason)]),
+		).rejects.toMatchObject({ code: 'ABORT', cause: reason })
 		await host.destroy()
 	})
 

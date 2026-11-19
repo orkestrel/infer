@@ -1,5 +1,6 @@
 import { availableParallelism } from 'node:os'
 import { captureError, requireValue, waitForCondition } from '@orkestrel/test'
+import { MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import {
 	compileKernel,
 	computeActivationOffset,
@@ -8,6 +9,7 @@ import {
 	KERNEL_PROGRAM,
 	SerialExecutor,
 	THREAD_OPCODES,
+	THREAD_TIMEOUT,
 	ThreadExecutor,
 } from '@src/core'
 import { NodeThreadHost } from '@src/server'
@@ -16,13 +18,19 @@ import {
 	BROKEN_PROGRAM,
 	computeRelativeError,
 	createContext,
+	createProgramHost,
+	EXITING_PROGRAM,
+	FAULTING_PROGRAMS,
 	MALFORMED_PROGRAMS,
 	matchesBits,
 	readRegion,
 	REFUSING_PROGRAM,
+	sendThreadCommand,
+	SERVING_PROGRAM,
 	SILENT_PROGRAM,
 	SLOT_PROGRAM,
 	TEST_ARCHITECTURE,
+	THROWING_PROGRAM,
 } from '../../../setup.js'
 
 const ACTIVATIONS = computeActivationOffset(TEST_ARCHITECTURE, 48)
@@ -35,6 +43,9 @@ const OUTPUTS = 5 * TEST_ARCHITECTURE.dimension
 // fast run's gate reads the same inputs as the reference's.
 const GATE = { input: 18_000, output: 30_000, width: 160, count: 37 }
 const GATED = GATE.count * GATE.width
+// The bound a wait blocked on a failed worker would otherwise sit out, in milliseconds: short
+// enough that a wait the failure does not wake still ends inside the test's own timeout.
+const FAULT_WAIT = 3_000
 
 describe('NodeThreadHost', () => {
 	it('sizes itself one below the processors, or as told', () => {
@@ -305,6 +316,140 @@ describe('NodeThreadHost', () => {
 		await expect(
 			broken.start(BROKEN_PROGRAM, { control: new SharedArrayBuffer(4) }),
 		).rejects.toMatchObject({ code: 'THREAD' })
+	})
+
+	for (const [fault, program] of FAULTING_PROGRAMS) {
+		it(`wakes a blocked wait with THREAD, naming a worker that ${fault} on its first command`, async () => {
+			const host = new NodeThreadHost({ size: 2, timeout: 10_000 })
+			onTestFinished(() => host.destroy())
+			const control = new Int32Array(new SharedArrayBuffer((CONTROL_SLOTS.bounds + 3) * 4))
+			await host.start(program, { control: control.buffer })
+			sendThreadCommand(control, THREAD_OPCODES.multiply)
+			// Only the failing worker can end this wait early: the other worker counts nothing done.
+			const blocked = performance.now()
+			const refusal = captureError(() => host.wait(control, CONTROL_SLOTS.done, 0, FAULT_WAIT))
+			expect(performance.now() - blocked).toBeLessThan(FAULT_WAIT / 2)
+			expect(refusal).toMatchObject({ code: 'THREAD', context: { worker: 1 } })
+			expect(String(refusal)).toContain('Worker thread 1 failed after it started')
+			const next = performance.now()
+			const value = Atomics.load(control, CONTROL_SLOTS.done)
+			expect(
+				captureError(() => host.wait(control, CONTROL_SLOTS.done, value, FAULT_WAIT)),
+			).toMatchObject({ code: 'THREAD', context: { worker: 1 } })
+			expect(performance.now() - next).toBeLessThan(FAULT_WAIT / 2)
+			// Every worker's exit settles destroy, and Node emits a dead worker's error event before its
+			// exit, so the host's listener took that event; an unhandled one fails the run instead.
+			await expect(host.destroy()).resolves.toBeUndefined()
+			const after = performance.now()
+			expect(() => host.wait(control, CONTROL_SLOTS.done, value, 30)).not.toThrow()
+			expect(performance.now() - after).toBeGreaterThanOrEqual(25)
+		})
+	}
+
+	it('throws THREAD at the next wait for a worker that failed between waits', async () => {
+		const host = new NodeThreadHost({ size: 2, timeout: 10_000 })
+		onTestFinished(() => host.destroy())
+		const control = new Int32Array(new SharedArrayBuffer((CONTROL_SLOTS.bounds + 3) * 4))
+		await host.start(EXITING_PROGRAM, { control: control.buffer })
+		expect(() => host.wait(control, CONTROL_SLOTS.done, 1, 0)).not.toThrow()
+		sendThreadCommand(control, THREAD_OPCODES.gate)
+		await waitForCondition(
+			'the host records the worker that exited',
+			() => captureError(() => host.wait(control, CONTROL_SLOTS.ready, -1, 0)) !== undefined,
+			{ budget: 10_000 },
+		)
+		expect(captureError(() => host.wait(control, CONTROL_SLOTS.ready, -1, 0))).toMatchObject({
+			code: 'THREAD',
+			context: { worker: 1 },
+		})
+	})
+
+	it('runs every command of a program that never fails, and records nothing when it stops', async () => {
+		const host = new NodeThreadHost({ size: 2, timeout: 10_000 })
+		onTestFinished(() => host.destroy())
+		const control = new Int32Array(new SharedArrayBuffer((CONTROL_SLOTS.bounds + 3) * 4))
+		await host.start(SERVING_PROGRAM, { control: control.buffer })
+		for (const opcode of [THREAD_OPCODES.multiply, THREAD_OPCODES.attend, THREAD_OPCODES.gate]) {
+			Atomics.store(control, CONTROL_SLOTS.done, 0)
+			sendThreadCommand(control, opcode)
+			await waitForCondition(
+				'both workers count the command done',
+				() => Atomics.load(control, CONTROL_SLOTS.done) === 2,
+				{ budget: 10_000 },
+			)
+			expect(() => host.wait(control, CONTROL_SLOTS.done, 2, 0)).not.toThrow()
+		}
+		sendThreadCommand(control, THREAD_OPCODES.stop)
+		await waitForCondition(
+			'both workers leave their command loop',
+			() => Atomics.load(control, CONTROL_SLOTS.ready) === 0,
+			{ budget: 10_000 },
+		)
+		// Each worker then returns and exits with code 0, a normal end that neither wakes nor fails a
+		// wait on a slot it never changes.
+		const started = performance.now()
+		expect(() => host.wait(control, CONTROL_SLOTS.ready, 0, 200)).not.toThrow()
+		expect(performance.now() - started).toBeGreaterThanOrEqual(150)
+	})
+
+	it('fails a thread executor multiply, attend, and gate with THREAD after a worker throws', async () => {
+		const host = createProgramHost(
+			new NodeThreadHost({ size: 2, timeout: 10_000 }),
+			THROWING_PROGRAM,
+		)
+		const executor = new ThreadExecutor(host)
+		onTestFinished(() => executor.destroy())
+		await executor.start(createContext({ shared: true }))
+		const started = performance.now()
+		expect(captureError(() => executor.multiply(MULTIPLY))).toMatchObject({
+			code: 'THREAD',
+			context: { worker: 1 },
+		})
+		expect(performance.now() - started).toBeLessThan(THREAD_TIMEOUT / 10)
+		expect(captureError(() => executor.attend(ATTEND))).toMatchObject({
+			code: 'THREAD',
+			context: { worker: 1 },
+		})
+		expect(captureError(() => executor.gate(GATE))).toMatchObject({
+			code: 'THREAD',
+			context: { worker: 1 },
+		})
+	})
+
+	it('runs a thread executor multiply, attend, and gate to completion over a program that never fails', async () => {
+		const host = createProgramHost(
+			new NodeThreadHost({ size: 2, timeout: 10_000 }),
+			SERVING_PROGRAM,
+		)
+		const executor = new ThreadExecutor(host)
+		onTestFinished(() => executor.destroy())
+		await executor.start(createContext({ shared: true }))
+		expect(() => executor.multiply(MULTIPLY)).not.toThrow()
+		expect(() => executor.attend(ATTEND)).not.toThrow()
+		expect(() => executor.gate(GATE)).not.toThrow()
+	})
+
+	it('refuses a look-alike signal and a start bound past MAX_TIMEOUT_MS with ARGUMENT', async () => {
+		expect(captureError(() => new NodeThreadHost({ timeout: MAX_TIMEOUT_MS + 1 }))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { timeout: MAX_TIMEOUT_MS + 1 },
+		})
+		expect(new NodeThreadHost({ size: 1, timeout: MAX_TIMEOUT_MS }).size).toBe(1)
+		const host = new NodeThreadHost({ size: 2 })
+		onTestFinished(() => host.destroy())
+		const control = new Int32Array(new SharedArrayBuffer(2 * 4))
+		// A look-alike signal cannot be typed as an AbortSignal, so the call goes through
+		// Reflect.apply, as a JavaScript caller's would.
+		await expect(
+			Reflect.apply(host.start, host, [
+				SLOT_PROGRAM,
+				{ control: control.buffer },
+				{ aborted: true, reason: 'stop' },
+			]),
+		).rejects.toMatchObject({ code: 'ARGUMENT', message: expect.stringContaining('AbortSignal') })
+		expect(Array.from(control)).toStrictEqual([0, 0])
+		await host.start(SLOT_PROGRAM, { control: control.buffer })
+		expect(Array.from(control)).toStrictEqual([1, 3])
 	})
 
 	it('stops its workers when the thread executor is destroyed', async () => {

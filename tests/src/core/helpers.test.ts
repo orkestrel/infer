@@ -118,7 +118,11 @@ import {
 	resolveThreadSize,
 	resolveThreadTimeout,
 	describeThreadProgram,
+	checkThreadFault,
 	checkThreadProgram,
+	recordThreadFault,
+	rejectOnAbort,
+	THREAD_STATUS_SLOTS,
 	THREAD_TIMEOUT,
 	wrapThreadError,
 	admitJudgeRequest,
@@ -141,6 +145,7 @@ import {
 } from '@src/core'
 import type { JudgeRequest } from '@orkestrel/agent'
 import { isJudgeError } from '@orkestrel/agent'
+import { MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import { describe, expect, it } from 'vitest'
 import {
 	buildConfigJSON,
@@ -2025,12 +2030,67 @@ describe('thread helpers', () => {
 		expect(resolveThreadTimeout(undefined)).toBe(THREAD_TIMEOUT)
 		expect(resolveThreadTimeout(1)).toBe(1)
 		expect(resolveThreadTimeout(250)).toBe(250)
-		for (const timeout of [0, -0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53]) {
+		expect(resolveThreadTimeout(MAX_TIMEOUT_MS)).toBe(MAX_TIMEOUT_MS)
+		for (const timeout of [
+			0,
+			-0,
+			-1,
+			1.5,
+			Number.NaN,
+			Number.POSITIVE_INFINITY,
+			MAX_TIMEOUT_MS + 1,
+			2 ** 53,
+		]) {
 			expect(captureError(() => resolveThreadTimeout(timeout))).toMatchObject({
 				code: 'ARGUMENT',
 				context: { timeout },
 			})
 		}
+		expect(String(captureError(() => resolveThreadTimeout(MAX_TIMEOUT_MS + 1)))).toContain(
+			`at most ${MAX_TIMEOUT_MS}`,
+		)
+	})
+
+	it('records the first failed worker in a status buffer and refuses with THREAD after it', () => {
+		const status = new Int32Array(3)
+		expect(() => checkThreadFault(status)).not.toThrow()
+		recordThreadFault(status, 0)
+		expect(Atomics.load(status, THREAD_STATUS_SLOTS.fault)).toBe(1)
+		recordThreadFault(status, 4)
+		expect(Atomics.load(status, THREAD_STATUS_SLOTS.fault)).toBe(1)
+		expect(Atomics.load(status, THREAD_STATUS_SLOTS.watch)).toBe(0)
+		expect(Atomics.load(status, THREAD_STATUS_SLOTS.value)).toBe(0)
+		const refusal = captureError(() => checkThreadFault(status))
+		expect(refusal).toMatchObject({ code: 'THREAD', context: { worker: 0 } })
+		expect(String(refusal)).toContain('Worker thread 0 failed after it started')
+		const later = new Int32Array(new SharedArrayBuffer(12))
+		recordThreadFault(later, 6)
+		expect(captureError(() => checkThreadFault(later))).toMatchObject({
+			code: 'THREAD',
+			context: { worker: 6 },
+		})
+	})
+
+	it('rejects with the reason when the signal aborts, and never after its scope ends', async () => {
+		const reason = new Error('expired')
+		const signal = new AbortController()
+		const scope = new AbortController()
+		const pending = rejectOnAbort(signal.signal, scope.signal)
+		signal.abort(reason)
+		await expect(pending).rejects.toBe(reason)
+		const quiet = new AbortController()
+		const ended = new AbortController()
+		const silent = rejectOnAbort(quiet.signal, ended.signal)
+		ended.abort()
+		quiet.abort(reason)
+		const settled = await Promise.race([
+			silent.then(
+				() => 'resolved',
+				() => 'rejected',
+			),
+			waitForDelay(20).then(() => 'pending'),
+		])
+		expect(settled).toBe('pending')
 	})
 
 	it('passes a program record and refuses every malformed one with its faults named', () => {

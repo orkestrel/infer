@@ -678,7 +678,10 @@ export type ThreadContext = ExecutorContext & ThreadSetup
  * `start` runs the program its caller names, learn's `KERNEL_PROGRAM` or another package's own, and
  * refuses a malformed program record with the `ARGUMENT` code. `wait` mirrors `Atomics.wait`, and
  * belongs to the host because a page's main thread may not call `Atomics.wait`: the browser host
- * spins on `Atomics.load` instead.
+ * spins on `Atomics.load` instead. A worker that fails after a successful start never crashes the
+ * calling thread's process: the host records the first such failure, a wait it interrupts returns
+ * early, and that wait and every later one throw with the `THREAD` code, naming the worker in
+ * `context.worker`. Destroy the host then.
  *
  * @example
  * ```ts
@@ -702,6 +705,10 @@ export interface ThreadHostInterface {
 	 * Blocks the calling thread while `control[index]` holds `value`, for at most `timeout`
 	 * milliseconds.
 	 *
+	 * @remarks
+	 * Thrown with the `THREAD` code, naming the worker in `context.worker`, when a worker has failed
+	 * after the host started.
+	 *
 	 * @param control - The control slots
 	 * @param index - The slot to watch
 	 * @param value - The value the slot holds while the wait continues
@@ -718,7 +725,8 @@ export interface ThreadHostInterface {
  * @remarks
  * `size` is the number of worker threads. Default: one fewer than the host's logical processors,
  * and at least 1. `timeout` is the longest time, in milliseconds, a start waits for every worker to
- * report ready, a positive integer. Default: `THREAD_TIMEOUT`.
+ * report ready, a positive integer no larger than `MAX_TIMEOUT_MS` of `@orkestrel/timeout`.
+ * Default: `THREAD_TIMEOUT`.
  *
  * @example
  * ```ts

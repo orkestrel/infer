@@ -74,6 +74,12 @@ import {
 	TINY_ARCHITECTURE,
 	TINY_TENSORS,
 	SLOT_PROGRAM,
+	createProgramHost,
+	EXITING_PROGRAM,
+	renderCommandProgram,
+	sendThreadCommand,
+	SERVING_PROGRAM,
+	THROWING_PROGRAM,
 } from './setup.js'
 import type { AttendCommand, GateCommand, MultiplyCommand } from '@src/core'
 import { createSerialExecutor } from '@src/core'
@@ -82,11 +88,14 @@ import { parseJSON } from '@orkestrel/contract'
 import {
 	computeActivationOffset,
 	computeProjection,
+	CONTROL_SLOTS,
 	createTokenizer,
+	KERNEL_PROGRAM,
 	readArchitecture,
 	readCheckpoint,
 	readGGUFHeader,
 	SerialExecutor,
+	THREAD_OPCODES,
 	widenHalf,
 	widenTensor,
 } from '@src/core'
@@ -368,6 +377,50 @@ describe('kernel fixtures', () => {
 		expect(fixture.host.size).toBe(2)
 		expect(fixture.starts.calls).toStrictEqual([[SLOT_PROGRAM, context]])
 		expect(fixture.destroys.count).toBe(1)
+	})
+
+	it('renders a protocol program around its command, and the serving, throwing, and exiting ones', () => {
+		const source = renderCommandProgram('globalThis.counted = true')
+		expect(source.startsWith('function serveThread(setup, post) {')).toBe(true)
+		const positions = [
+			`Atomics.add(control, ${CONTROL_SLOTS.ready}, 1)`,
+			`=== ${THREAD_OPCODES.stop}) break`,
+			'globalThis.counted = true',
+			`Atomics.sub(control, ${CONTROL_SLOTS.ready}, 1)`,
+		].map((fragment) => source.indexOf(fragment))
+		expect(positions.every((position) => position >= 0)).toBe(true)
+		expect(positions).toStrictEqual(positions.toSorted((one, two) => one - two))
+		expect(SERVING_PROGRAM.source).toContain(`Atomics.add(control, ${CONTROL_SLOTS.done}, 1)`)
+		expect(THROWING_PROGRAM.source).toContain('throw new Error(')
+		expect(EXITING_PROGRAM.source).toContain('process.exit(7)')
+		const sources = new Set([
+			SERVING_PROGRAM.source,
+			THROWING_PROGRAM.source,
+			EXITING_PROGRAM.source,
+		])
+		expect(sources.size).toBe(3)
+	})
+
+	it('sends a command by its opcode and a raised generation', () => {
+		const control = new Int32Array(new SharedArrayBuffer((CONTROL_SLOTS.bounds + 2) * 4))
+		sendThreadCommand(control, THREAD_OPCODES.gate)
+		expect(Atomics.load(control, CONTROL_SLOTS.opcode)).toBe(THREAD_OPCODES.gate)
+		expect(Atomics.load(control, CONTROL_SLOTS.generation)).toBe(1)
+		sendThreadCommand(control, THREAD_OPCODES.stop)
+		expect(Atomics.load(control, CONTROL_SLOTS.opcode)).toBe(THREAD_OPCODES.stop)
+		expect(Atomics.load(control, CONTROL_SLOTS.generation)).toBe(2)
+	})
+
+	it('starts its own program on the host it wraps, whatever program the caller names', async () => {
+		const inner = createInertHost(3)
+		const host = createProgramHost(inner.host, SERVING_PROGRAM)
+		const setup = { control: new SharedArrayBuffer(8) }
+		await host.start(KERNEL_PROGRAM, setup)
+		host.wait(new Int32Array(2), 0, 0, 10)
+		await host.destroy()
+		expect(host.size).toBe(3)
+		expect(inner.starts.calls).toStrictEqual([[SERVING_PROGRAM, setup]])
+		expect(inner.destroys.count).toBe(1)
 	})
 
 	it('executes four multiplies, one attention pass, and one gate per layer, all within the memory', async () => {

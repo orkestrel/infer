@@ -27,8 +27,7 @@ The runtime dependencies are `@orkestrel/agent` ([`agent.md`](agent.md)), whose 
 the learn judge implements; `@orkestrel/contract` ([`contract.md`](contract.md)), whose contracts
 admit the head record and whose guards narrow every foreign value; `@orkestrel/codec`
 ([`codec.md`](codec.md)), whose codings decode GGUF strings and encode digests; and
-`@orkestrel/abort` ([`abort.md`](abort.md)), whose helpers link the signals the thread hosts wait
-on.
+`@orkestrel/timeout` ([`timeout.md`](timeout.md)), whose deadline bounds each thread host's start.
 
 The development dependencies carry mirrors for the same reason: [`guide.md`](guide.md) for
 `@orkestrel/guide`, which powers this repository's guides-parity suite (`tests/guides.test.ts`);

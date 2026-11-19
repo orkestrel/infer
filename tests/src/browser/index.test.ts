@@ -15,6 +15,7 @@ describe('src browser entry', () => {
 				'parseContentRange',
 				'readResponseBytes',
 				'requestRange',
+				'watchThreadWorker',
 			].toSorted(),
 		)
 	})

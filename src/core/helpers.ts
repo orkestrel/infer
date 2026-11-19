@@ -49,6 +49,7 @@ import {
 	parseJSON,
 	truncateFaultText,
 } from '@orkestrel/contract'
+import { isTimeoutDuration, MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import {
 	GGUF_ALIGNMENT,
 	GGUF_BIGINT_BOUNDS,
@@ -97,6 +98,7 @@ import {
 	LITTLE_ENDIAN,
 	MEMORY_ALIGNMENT,
 	MULTIPLY_LOCALS,
+	THREAD_STATUS_SLOTS,
 	THREAD_TIMEOUT,
 	WASM_OPCODES,
 	WASM_SIMD,
@@ -4797,7 +4799,11 @@ export function renderThreadFault(reply: unknown): string {
 
 /**
  * Resolves a thread host's start bound from its option, refusing a bound that is not a positive
- * integer with the `ARGUMENT` code.
+ * integer up to `MAX_TIMEOUT_MS` with the `ARGUMENT` code.
+ *
+ * @remarks
+ * `MAX_TIMEOUT_MS` of `@orkestrel/timeout` is the longest deadline a timer holds, so a host refuses
+ * a longer bound here rather than letting the deadline refuse it later with another error class.
  *
  * @param timeout - The `ThreadHostOptions.timeout` option, or undefined for the default
  * @returns The option when given; otherwise `THREAD_TIMEOUT`
@@ -4810,13 +4816,79 @@ export function renderThreadFault(reply: unknown): string {
  */
 export function resolveThreadTimeout(timeout: number | undefined): number {
 	if (timeout === undefined) return THREAD_TIMEOUT
-	if (!matchesCount(timeout, 1)) {
+	if (!matchesCount(timeout, 1) || !isTimeoutDuration(timeout)) {
 		throw new LearnError(
-			`A thread host needs a positive integer timeout in milliseconds; ${timeout} is not one.`,
+			`A thread host needs a positive integer timeout in milliseconds, at most ${MAX_TIMEOUT_MS}; ${timeout} is not one.`,
 			{ code: 'ARGUMENT', context: { timeout } },
 		)
 	}
 	return timeout
+}
+
+/**
+ * Records that a worker failed after its host started, in the host's status buffer, unless an
+ * earlier failure is recorded there.
+ *
+ * @remarks
+ * Writes the worker's index plus one into the `fault` slot of `THREAD_STATUS_SLOTS`, so the first
+ * failure wins and a later one changes nothing. The host's listeners call it for a failure only the
+ * calling thread observes; a worker's own bootstrap writes the same slot from the worker.
+ *
+ * @param status - The host's status buffer
+ * @param worker - The index of the worker that failed
+ *
+ * @example
+ * ```ts
+ * recordThreadFault(status, 2)
+ * Atomics.load(status, THREAD_STATUS_SLOTS.fault) // 3
+ * ```
+ */
+export function recordThreadFault(status: Int32Array, worker: number): void {
+	Atomics.compareExchange(status, THREAD_STATUS_SLOTS.fault, 0, worker + 1)
+}
+
+/**
+ * Refuses to go on when a host's status buffer records a failed worker, with the `THREAD` code and
+ * the worker's index in `context.worker`.
+ *
+ * @param status - The host's status buffer
+ *
+ * @example
+ * ```ts
+ * checkThreadFault(status) // throws a LearnError with the THREAD code after a worker failed
+ * ```
+ */
+export function checkThreadFault(status: Int32Array): void {
+	const fault = Atomics.load(status, THREAD_STATUS_SLOTS.fault)
+	if (fault === 0) return
+	throw new LearnError(
+		`Worker thread ${fault - 1} failed after it started; destroy the host and start another.`,
+		{ code: 'THREAD', context: { worker: fault - 1 } },
+	)
+}
+
+/**
+ * Returns a promise that rejects with a signal's reason when the signal aborts, and that never
+ * settles when its scope aborts first.
+ *
+ * @remarks
+ * The scope removes the signal's listener, so a caller races this promise against its work and
+ * aborts the scope when the race ends. A signal that has already aborted when it is called never
+ * rejects the promise, so check the signal first.
+ *
+ * @param signal - The signal whose abort rejects the promise
+ * @param scope - The signal whose abort removes the listener
+ * @returns A promise that only rejects
+ *
+ * @example
+ * ```ts
+ * await Promise.race([work, rejectOnAbort(deadline.signal, scope.signal)])
+ * ```
+ */
+export function rejectOnAbort(signal: AbortSignal, scope: AbortSignal): Promise<never> {
+	return new Promise((_, reject) => {
+		signal.addEventListener('abort', () => reject(signal.reason), { once: true, signal: scope })
+	})
 }
 
 /**

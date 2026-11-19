@@ -84,10 +84,10 @@
 		"test:guides": "node --experimental-strip-types tests/guides.test.ts"
 	},
 	"dependencies": {
-		"@orkestrel/abort": "^0.0.19",
 		"@orkestrel/agent": "^0.0.47",
 		"@orkestrel/codec": "^0.0.12",
-		"@orkestrel/contract": "^0.0.26"
+		"@orkestrel/contract": "^0.0.26",
+		"@orkestrel/timeout": "^0.0.19"
 	},
 	"devDependencies": {
 		"@microsoft/api-extractor": "^7.60.1",

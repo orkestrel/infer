@@ -12,7 +12,7 @@ time, beside TypeScript reference kernels that serve as the exactness oracle and
 where a host refuses SIMD. The package publishes `src/core` through `@orkestrel/learn`, the Node
 face `src/server` through `@orkestrel/learn/server`, and the browser face `src/browser` through
 `@orkestrel/learn/browser`. Its runtime dependencies are `@orkestrel/agent`, `@orkestrel/contract`,
-`@orkestrel/codec`, and `@orkestrel/abort`. Source: [`src/core`](../src/core),
+`@orkestrel/codec`, and `@orkestrel/timeout`. Source: [`src/core`](../src/core),
 [`src/server`](../src/server), and [`src/browser`](../src/browser).
 
 ## The environments
@@ -423,6 +423,20 @@ Array.from(control) // [1, 4, 7]
 await host.destroy()
 ```
 
+A worker that fails after a successful start never crashes the calling thread's process. When a
+worker's program throws, or the worker exits with a nonzero code, the host records the first such
+worker in a status buffer it shares with every worker, laid out by `THREAD_STATUS_SLOTS`. A wait
+blocked on a slot of the setup's control buffer returns without sitting out its timeout: on
+`NodeThreadHost` the failing worker changes the watched slot and wakes it, and on `WebThreadHost`
+the spinning wait reads the status. That wait and every later one throw with the `THREAD` code,
+naming the worker in `context.worker`, so a thread executor's `multiply`, `attend`, or `gate`
+throws the same refusal; destroy the executor or the host then. A failure only the calling thread
+observes, such as a Web Worker's `messageerror` event, is recorded too and surfaces at the next
+wait. An exit with code 0 is a normal end and records nothing. The start bound is a deadline from
+`@orkestrel/timeout`: `createThreadDeadline` creates it from the host's `timeout` option, a bound
+past `MAX_TIMEOUT_MS` refuses with the `ARGUMENT` code, and the caller's abort clears the deadline
+rather than expiring it.
+
 ## Costs and limits
 
 Every figure here is a reading from a recorded run on SmolLM2-135M, whose imported base is
@@ -450,8 +464,8 @@ both modes, and the package proves the strict mode in Node and in Chromium again
 digest. What stays unproved: another engine than V8, such as SpiderMonkey or JavaScriptCore, and the
 fast mode across CPUs, where a relaxed multiply-add can fuse differently. The browser test
 configuration serves no isolation headers, so the isolated Web Worker path rests on the on-demand
-probe `tmp/probes/thread-program/run.ts`, which serves an isolated page and runs a caller program
-and the parity digest through `WebThreadHost`.
+probe `tmp/probes/thread-program/run.ts`, which serves an isolated page and runs a caller program,
+the parity digest, and a worker that fails after the start through `WebThreadHost`.
 
 The package answers decisions only. It generates no text: generation and chat templates, first on
 Llama and then on Qwen3.5, are deferred.
@@ -542,8 +556,23 @@ The program a thread host runs, its check, and its start bound, from
 | `isThreadProgram`       | function  | `(value: unknown) => value is ThreadProgram`                                         | Checks whether a value is a thread program record: exactly one own member, `source`, holding a non-empty string.                                           |
 | `checkThreadProgram`    | function  | `(program: unknown) => void`                                                         | Refuses a value that is not a thread program record, with the `ARGUMENT` code.                                                                             |
 | `describeThreadProgram` | function  | `(program: unknown) => string`                                                       | Describes why a value is not a thread program record, naming each fault it finds.                                                                          |
-| `resolveThreadTimeout`  | function  | `(timeout: number \| undefined) => number`                                           | Resolves a thread host's start bound from its option, refusing a bound that is not a positive integer with the `ARGUMENT` code.                            |
+| `resolveThreadTimeout`  | function  | `(timeout: number \| undefined) => number`                                           | Resolves a thread host's start bound from its option, refusing a bound that is not a positive integer up to `MAX_TIMEOUT_MS` with the `ARGUMENT` code.     |
 | `wrapThreadError`       | function  | `(error: unknown, signal: AbortSignal \| undefined, timeout?: number) => LearnError` | Wraps a failure of a thread host's start in a learn error: `ABORT` when the caller aborted, and `THREAD` otherwise, naming the start bound when it passed. |
+
+### Thread faults and deadlines
+
+The status buffer a thread host shares with its workers, the late-failure record, and the start
+deadline, from [`constants.ts`](../src/core/constants.ts), [`factories.ts`](../src/core/factories.ts),
+and [`helpers.ts`](../src/core/helpers.ts):
+
+| Name                   | Kind     | Signature                                                                | Summary                                                                                                                                  |
+| ---------------------- | -------- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `THREAD_STATUS_SLOTS`  | const    | `Readonly<{ readonly fault: 0; readonly watch: 1; readonly value: 2; }>` | Maps each slot of a thread host's status buffer to its 32-bit index.                                                                     |
+| `createThreadStatus`   | function | `() => Int32Array<SharedArrayBuffer>`                                    | Creates the status buffer a thread host shares with its workers, one zeroed slot per entry of `THREAD_STATUS_SLOTS`.                     |
+| `createThreadDeadline` | function | `(ms: number, signal: AbortSignal \| undefined) => TimeoutInterface`     | Creates the deadline that bounds a thread host's start, unarmed, linked to the caller's signal.                                          |
+| `recordThreadFault`    | function | `(status: Int32Array, worker: number) => void`                           | Records that a worker failed after its host started, in the host's status buffer, unless an earlier failure is recorded there.           |
+| `checkThreadFault`     | function | `(status: Int32Array) => void`                                           | Refuses to go on when a host's status buffer records a failed worker, with the `THREAD` code and the worker's index in `context.worker`. |
+| `rejectOnAbort`        | function | `(signal: AbortSignal, scope: AbortSignal) => Promise<never>`            | Returns a promise that rejects with a signal's reason when the signal aborts, and that never settles when its scope aborts first.        |
 
 ### Classes and factories
 
@@ -993,6 +1022,7 @@ The browser adapters, published through `@orkestrel/learn/browser`, from
 | `buildRangeHeaders`     | function  | `(headers: Readonly<Record<string, string>> \| undefined, first: number, last: number) => Readonly<Record<string, string>>`  | Builds the headers of one byte-range request: the caller's headers, without any `range` header of theirs, plus the range.                    |
 | `requestRange`          | function  | `(fetcher: typeof fetch, url: string, headers: Readonly<Record<string, string>>, signal?: AbortSignal) => Promise<Response>` | Sends one byte-range request and returns the response, mapping a failure to a learn error.                                                   |
 | `readResponseBytes`     | function  | `(response: Response, signal?: AbortSignal) => Promise<Uint8Array<ArrayBuffer>>`                                             | Reads a response's whole body, mapping a failure to a learn error.                                                                           |
+| `watchThreadWorker`     | function  | `(worker: Worker, status: Int32Array, index: number) => void`                                                                | Records the first failure among a host's Web Workers in the host's status buffer, listening to one worker for its life.                      |
 
 ## Methods
 
@@ -1121,6 +1151,9 @@ The proofs behind this guide, by subject:
   mode's committed parity digest in Node and in Chromium.
 - [`tests/src/server/integration.test.ts`](../tests/src/server/integration.test.ts): the threaded
   backbone and judge against the serial executor, bit for bit.
+- [`tests/src/server/hosts/NodeThreadHost.test.ts`](../tests/src/server/hosts/NodeThreadHost.test.ts):
+  a worker that throws or exits after the start, through the host and through a thread executor,
+  beside a program that never fails.
 - [`tests/src/core/judges/LearnJudge.test.ts`](../tests/src/core/judges/LearnJudge.test.ts): binding,
   refusal by key, the state limit, and abort with partial answers.
 - [`tests/src/core/heads/Head.test.ts`](../tests/src/core/heads/Head.test.ts): the head readout
@@ -1133,4 +1166,4 @@ The proofs behind this guide, by subject:
 
 The guides of the packages this one builds on: [`agent.md`](agent.md) for `JudgeInterface` and its
 errors, [`contract.md`](contract.md) for the head record contract, [`codec.md`](codec.md) for the
-byte codings, and [`abort.md`](abort.md) for the signal helpers.
+byte codings, and [`timeout.md`](timeout.md) for the deadline the thread hosts bound their start with.

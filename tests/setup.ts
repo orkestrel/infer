@@ -22,6 +22,7 @@ import type { RecorderInterface } from '@orkestrel/test'
 import {
 	buildByteTable,
 	buildHeadGGUF,
+	CONTROL_SLOTS,
 	MemorySource,
 	compileKernel,
 	computeActivationOffset,
@@ -37,6 +38,7 @@ import {
 	joinBytes,
 	readGGUFHeader,
 	readSafetensors,
+	THREAD_OPCODES,
 } from '@src/core'
 import { collectQuestionKeys } from '@orkestrel/agent'
 import { createRecorder, waitForAbort, waitForDelay, requireValue } from '@orkestrel/test'
@@ -1149,6 +1151,42 @@ export const BROKEN_PROGRAM: ThreadProgram = Object.freeze({
 })
 
 /**
+ * Holds a caller program that never fails: each worker serves the thread protocol's commands until
+ * `stop`, counting itself into `done` for each one.
+ */
+export const SERVING_PROGRAM: ThreadProgram = Object.freeze({
+	source: renderCommandProgram(
+		`if (Atomics.add(control, ${CONTROL_SLOTS.done}, 1) + 1 === setup.size) Atomics.notify(control, ${CONTROL_SLOTS.done})`,
+	),
+})
+
+/**
+ * Holds a caller program whose last worker throws on its first command, after every worker reported
+ * ready; the other workers take each command and count nothing, so only the failure ends a wait on
+ * `done`.
+ */
+export const THROWING_PROGRAM: ThreadProgram = Object.freeze({
+	source: renderCommandProgram(
+		"if (setup.index === setup.size - 1) throw new Error('worker ' + setup.index + ' fails on its first command')",
+	),
+})
+
+/**
+ * Holds a caller program whose last worker exits with code 7 on its first command, after every
+ * worker reported ready; the other workers take each command and count nothing.
+ */
+export const EXITING_PROGRAM: ThreadProgram = Object.freeze({
+	source: renderCommandProgram('if (setup.index === setup.size - 1) process.exit(7)'),
+})
+
+/** Lists the caller programs whose last worker fails on its first command, each with its failure. */
+export const FAULTING_PROGRAMS: ReadonlyArray<readonly [fault: string, program: ThreadProgram]> =
+	Object.freeze([
+		['throws', THROWING_PROGRAM],
+		['exits with code 7', EXITING_PROGRAM],
+	])
+
+/**
  * Lists values a host's `start` must refuse as its program, each with the fault the refusal names:
  * absent, a primitive, an array, a record missing `source`, an empty or non-string `source`, and a
  * record carrying an undeclared member.
@@ -1403,6 +1441,64 @@ export function createInertHost(size: number): HostFixture {
 		},
 		starts,
 		destroys,
+	}
+}
+
+/**
+ * Renders a caller program that speaks the thread protocol of `CONTROL_SLOTS` and
+ * `THREAD_OPCODES`: each worker counts itself into `ready`, reports ready, and runs `command` for
+ * every command until `stop`, then counts itself out of `ready`.
+ *
+ * @remarks
+ * `command` is a statement that reads `control`, the worker's view of the control buffer, and
+ * `setup`.
+ */
+export function renderCommandProgram(command: string): string {
+	return `function serveThread(setup, post) {
+	const control = new Int32Array(setup.control)
+	let seen = Atomics.load(control, ${CONTROL_SLOTS.generation})
+	Atomics.add(control, ${CONTROL_SLOTS.ready}, 1)
+	post({ ready: true })
+	for (;;) {
+		Atomics.wait(control, ${CONTROL_SLOTS.generation}, seen)
+		seen = Atomics.load(control, ${CONTROL_SLOTS.generation})
+		if (Atomics.load(control, ${CONTROL_SLOTS.opcode}) === ${THREAD_OPCODES.stop}) break
+		${command}
+	}
+	Atomics.sub(control, ${CONTROL_SLOTS.ready}, 1)
+}`
+}
+
+/**
+ * Sends one command of the thread protocol: writes its opcode, raises the generation, and wakes the
+ * workers, as a thread executor does.
+ */
+export function sendThreadCommand(control: Int32Array, opcode: number): void {
+	Atomics.store(control, CONTROL_SLOTS.opcode, opcode)
+	Atomics.add(control, CONTROL_SLOTS.generation, 1)
+	Atomics.notify(control, CONTROL_SLOTS.generation)
+}
+
+/**
+ * Creates a thread host that starts `program` on a real host whatever program its caller names, and
+ * passes every other call through.
+ *
+ * @remarks
+ * It implements `ThreadHostInterface` minimally, so a thread executor, which always names
+ * `KERNEL_PROGRAM`, runs a caller program's workers on a real host: the workers, their failures,
+ * and the host's waits stay real.
+ */
+export function createProgramHost(
+	host: ThreadHostInterface,
+	program: ThreadProgram,
+): ThreadHostInterface {
+	return {
+		size: host.size,
+		start: async (_named: ThreadProgram, setup: ThreadSetup, signal?: AbortSignal) =>
+			host.start(program, setup, signal),
+		wait: (control: Int32Array, index: number, value: number, timeout: number) =>
+			host.wait(control, index, value, timeout),
+		destroy: async () => host.destroy(),
 	}
 }
 

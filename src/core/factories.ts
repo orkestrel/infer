@@ -1,4 +1,5 @@
 import type { JudgeInterface } from '@orkestrel/agent'
+import type { TimeoutInterface } from '@orkestrel/timeout'
 import type {
 	BackboneInterface,
 	BackboneOptions,
@@ -11,12 +12,14 @@ import type {
 	ThreadHostInterface,
 } from './types.js'
 import { keyOf } from '@orkestrel/contract'
+import { createTimeout, isTimeoutSignal } from '@orkestrel/timeout'
 import { compileKernel } from './compilers.js'
 import {
 	BACKBONE_LIMIT,
 	GGUF_KEYS,
 	KERNEL_PAGES,
 	MEMORY_PAGE,
+	THREAD_STATUS_SLOTS,
 	TOKEN_TYPES,
 	TOKENIZER_PATTERNS,
 } from './constants.js'
@@ -37,6 +40,7 @@ import {
 	readMetadataStrings,
 	renderQuoted,
 	requireMetadata,
+	resolveThreadTimeout,
 	writeWeights,
 } from './helpers.js'
 import { Backbone } from './backbones/Backbone.js'
@@ -125,6 +129,62 @@ export function createSerialExecutor(): ExecutorInterface {
  */
 export function createThreadExecutor(host: ThreadHostInterface): ExecutorInterface {
 	return new ThreadExecutor(host)
+}
+
+/**
+ * Creates the status buffer a thread host shares with its workers, one zeroed slot per entry of
+ * `THREAD_STATUS_SLOTS`.
+ *
+ * @remarks
+ * Needs `SharedArrayBuffer`, so a browser host calls it only after it confirms the page is
+ * `crossOriginIsolated`.
+ *
+ * @example
+ * ```ts
+ * const status = createThreadStatus()
+ * Atomics.load(status, THREAD_STATUS_SLOTS.fault) // 0
+ * ```
+ */
+export function createThreadStatus(): Int32Array<SharedArrayBuffer> {
+	return new Int32Array(
+		new SharedArrayBuffer(Object.keys(THREAD_STATUS_SLOTS).length * Int32Array.BYTES_PER_ELEMENT),
+	)
+}
+
+/**
+ * Creates the deadline that bounds a thread host's start, unarmed, linked to the caller's signal.
+ *
+ * @remarks
+ * The deadline is a `TimeoutInterface` of `@orkestrel/timeout`: its signal aborts when `ms`
+ * milliseconds pass after `start`, and the caller's abort clears it instead, so the host reads the
+ * caller's abort from the caller's own signal. Thrown with the `ARGUMENT` code when `ms` is not a
+ * positive integer no larger than `MAX_TIMEOUT_MS` or the signal is not a native `AbortSignal`, and
+ * with the `ABORT` code, carrying the signal's reason, when the signal has already aborted. Every
+ * refusal comes before the deadline exists.
+ *
+ * @param ms - The start bound, in milliseconds
+ * @param signal - The caller's signal, or undefined when the start cannot be cancelled
+ * @returns The unarmed deadline
+ *
+ * @example
+ * ```ts
+ * const deadline = createThreadDeadline(250, undefined)
+ * deadline.start()
+ * deadline.expired // false until 250 ms pass
+ * ```
+ */
+export function createThreadDeadline(
+	ms: number,
+	signal: AbortSignal | undefined,
+): TimeoutInterface {
+	const bound = resolveThreadTimeout(ms)
+	if (signal !== undefined && !isTimeoutSignal(signal)) {
+		throw new LearnError('The thread start needs a native AbortSignal as its signal.', {
+			code: 'ARGUMENT',
+		})
+	}
+	checkSignal(signal, 'The thread start')
+	return createTimeout(signal === undefined ? { ms: bound } : { ms: bound, signal })
 }
 
 /**

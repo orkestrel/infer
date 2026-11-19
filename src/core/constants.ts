@@ -12,7 +12,7 @@ import type { ThreadProgram } from './types.js'
  * the last layer, or another feature width. `SOURCE` names a byte source that cannot answer a read.
  * `HOST` names a host capability the operation needs and the host lacks, such as
  * `crossOriginIsolated`, `SharedArrayBuffer`, or `crypto.subtle`. `THREAD` names a worker that
- * failed to start, raised, or missed its deadline. `ABORT` names work the caller's signal
+ * failed to start, raised, exited, or missed its deadline. `ABORT` names work the caller's signal
  * cancelled. `DESTROYED` names a call on a destroyed entity.
  *
  * @example
@@ -1026,6 +1026,29 @@ export const THREAD_OPCODES = Object.freeze({
  * ```
  */
 export const THREAD_TIMEOUT = 60_000
+
+/**
+ * Maps each slot of a thread host's status buffer to its 32-bit index.
+ *
+ * @remarks
+ * A host creates the buffer when it starts and sends it to every worker beside the setup. A worker
+ * that raises or exits with a nonzero code after it starts records its index plus one in `fault`,
+ * and so do the host's own listeners for a failure only the calling thread observes; the first
+ * failure wins, and the slot never resets. While a server host's `wait` blocks on a slot of the
+ * setup's control buffer, it records that slot's index plus one in `watch` and the value it waits
+ * on in `value`, so a failing worker can change that slot and wake it. A zero `fault` or `watch`
+ * records nothing.
+ *
+ * @example
+ * ```ts
+ * Atomics.load(status, THREAD_STATUS_SLOTS.fault) // 0 while every worker runs
+ * ```
+ */
+export const THREAD_STATUS_SLOTS = Object.freeze({
+	fault: 0,
+	watch: 1,
+	value: 2,
+} as const)
 
 /**
  * Holds the program of the kernel's command loop, which a thread executor runs on every worker.

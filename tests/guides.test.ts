@@ -72,8 +72,9 @@ await new GuideCommand({
 	const { isRecord, parseJSON } = await import('@orkestrel/contract')
 	const { computeSymbolKey, findMissingSymbols } = await import('@orkestrel/guide')
 	const { isJudgeAbortError, isJudgeError } = await import('@orkestrel/agent')
-	const { captureError, requireValue } = await import('@orkestrel/test')
+	const { captureError, requireValue, waitForDelay } = await import('@orkestrel/test')
 	const { createScratch } = await import('@orkestrel/test/server')
+	const { MAX_TIMEOUT_MS } = await import('@orkestrel/timeout')
 	const {
 		alignOffset,
 		buildGGUF,
@@ -81,10 +82,12 @@ await new GuideCommand({
 		computeActivationOffset,
 		computeProjection,
 		computeSignature,
+		CONTROL_SLOTS,
 		createBackbone,
 		createHead,
 		createLearnJudge,
 		createSerialExecutor,
+		createThreadDeadline,
 		createThreadExecutor,
 		digestBytes,
 		GGUF_ALIGNMENT,
@@ -97,6 +100,7 @@ await new GuideCommand({
 		readArchitecture,
 		readGGUFHeader,
 		renderQuestion,
+		THREAD_OPCODES,
 	} = await import('@src/core')
 	const { createFileSource, createNodeThreadHost } = await import('@src/server')
 	const { createHTTPSource, createWebThreadHost } = await import('@src/browser')
@@ -120,7 +124,9 @@ await new GuideCommand({
 		JUDGE_QUESTIONS,
 		readRegion,
 		readTinyTensor,
+		sendThreadCommand,
 		TEST_ARCHITECTURE,
+		THROWING_PROGRAM,
 		TINY_CONFIG,
 		TINY_TENSORS,
 	} = await import('./setup.js')
@@ -569,6 +575,32 @@ await new GuideCommand({
 				await executor.destroy()
 				await serial.destroy()
 			}
+		})
+
+		it('wakes a blocked wait with THREAD for a worker that fails after the start, and bounds the start by a deadline', async () => {
+			const host = createNodeThreadHost({ size: 2, timeout: 10_000 })
+			const control = new Int32Array(new SharedArrayBuffer((CONTROL_SLOTS.bounds + 3) * 4))
+			try {
+				await host.start(THROWING_PROGRAM, { control: control.buffer })
+				sendThreadCommand(control, THREAD_OPCODES.multiply)
+				const started = performance.now()
+				const refusal = captureError(() => host.wait(control, CONTROL_SLOTS.done, 0, 3_000))
+				expect(performance.now() - started).toBeLessThan(1_500)
+				expect(isLearnError(refusal) && refusal.code).toBe('THREAD')
+				expect(isLearnError(refusal) && refusal.context).toStrictEqual({ worker: 1 })
+				const next = captureError(() => host.wait(control, CONTROL_SLOTS.done, 0, 3_000))
+				expect(isLearnError(next) && next.code).toBe('THREAD')
+			} finally {
+				await host.destroy()
+			}
+			const bound = captureError(() => createThreadDeadline(MAX_TIMEOUT_MS + 1, undefined))
+			expect(isLearnError(bound) && bound.code).toBe('ARGUMENT')
+			const controller = new AbortController()
+			const deadline = createThreadDeadline(20, controller.signal)
+			deadline.start()
+			controller.abort()
+			await waitForDelay(40)
+			expect(deadline.expired).toBe(false)
 		})
 
 		it('runs a caller program on three Node workers, each writing its own slot', async () => {

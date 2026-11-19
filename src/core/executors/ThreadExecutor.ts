@@ -36,7 +36,9 @@ import { Kernel } from '../kernels/Kernel.js'
  * `gate` a share of whole runs of `MEMORY_ALIGNMENT` elements, then blocks the calling thread
  * through the host's `wait` until every share is done. A share that throws
  * on its worker fails the call with the `THREAD` code, as does a call made while not every worker is
- * running, and a call whose shares miss `THREAD_TIMEOUT`. A context with no compiled module runs the
+ * running, a call whose shares miss `THREAD_TIMEOUT`, and a call that a worker's failure after the
+ * start interrupts or precedes, which the host's `wait` reports with the worker in
+ * `context.worker`; then destroy the executor. A context with no compiled module runs the
  * TypeScript reference kernels on the calling thread and starts no worker. Construction refuses a
  * host without `SharedArrayBuffer` with the `HOST` code, and `start` refuses a compiled module over
  * an unshared memory with the `ARGUMENT` code. A second `start` throws with the `ARGUMENT` code;
@@ -229,6 +231,7 @@ export class ThreadExecutor implements ExecutorInterface {
 	// Blocks through the host's wait until every worker has counted itself done, then reports a fault.
 	#settle(size: number): void {
 		const control = this.#control
+		// No timer fires while this thread blocks, so the bound reads the clock between waits.
 		const deadline = performance.now() + THREAD_TIMEOUT
 		for (;;) {
 			const done = Atomics.load(control, CONTROL_SLOTS.done)
