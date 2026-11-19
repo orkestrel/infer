@@ -157,10 +157,11 @@ import {
 	TEST_ARCHITECTURE,
 	buildHeadFixture,
 	buildTinyBase,
+	countYieldsBeforeTimer,
 	JUDGE_QUESTIONS,
 	TINY_ARCHITECTURE,
 } from '../../setup.js'
-import { captureError, requireValue } from '@orkestrel/test'
+import { captureError, requireValue, waitForDelay } from '@orkestrel/test'
 
 describe('byte and range helpers', () => {
 	it('aligns an offset up to the next multiple', () => {
@@ -1684,19 +1685,21 @@ describe('forward helpers', () => {
 		expect(await task).toBe(1000)
 	})
 
-	it('yields without a timer: 17 yields within 50 ms and a fifth of 17 setTimeout(0) yields', async () => {
-		const begun = performance.now()
-		for (const _ of Array.from({ length: 17 })) await yieldTurn()
-		const yielded = performance.now() - begun
-		const started = performance.now()
-		for (const _ of Array.from({ length: 17 })) {
-			await new Promise<void>((resolve) => {
-				setTimeout(resolve, 0)
-			})
+	// The proof is an ordering, not a duration, so suite load cannot flip it. A host runs timers of
+	// equal delay in the order they were armed, so a setTimeout(0) yield never resolves before a
+	// setTimeout(0) armed ahead of it: that control reads 0 in every window. A message is delivered in
+	// the poll phase, which runs before the loop's next timer phase, so yieldTurn resolves first in
+	// any window armed from a timer callback, which every window after the first is.
+	it('yields without a timer: yields resolve before a setTimeout(0) armed ahead of them, and setTimeout(0) yields never do', async () => {
+		const windows = Array.from({ length: 17 })
+		const yielded: number[] = []
+		const timed: number[] = []
+		for (const _ of windows) {
+			yielded.push(await countYieldsBeforeTimer(yieldTurn, 1000))
+			timed.push(await countYieldsBeforeTimer(() => waitForDelay(0), 1000))
 		}
-		const timed = performance.now() - started
-		expect(yielded).toBeLessThan(50)
-		expect(5 * yielded).toBeLessThan(timed)
+		expect(yielded.some((count) => count > 0)).toBe(true)
+		expect(timed).toStrictEqual(windows.map(() => 0))
 	})
 })
 

@@ -56,7 +56,7 @@ export const MODEL_FILES: readonly string[] = Object.freeze([
 	'README.md',
 ])
 
-/** Holds the git-ignored probe directory whose outputs the service proofs compare against. */
+/** Holds the git-ignored probe directory whose outputs the learn-parity probe compares against. */
 export const PROBE_ROOT = join(WORKSPACE_ROOT, 'tmp', 'probes')
 
 /** Holds the P2 probe's head file. */
@@ -228,9 +228,9 @@ export async function readProbeReference(): Promise<ProbeReference> {
 }
 
 /**
- * Throws a loud error unless the probe outputs and the E1 rows the service proofs compare against
- * are present: the P2 head file with its pinned digest, the P2 result, round one's features, and
- * all 2,770 labelled rows.
+ * Throws a loud error unless the probe outputs and the E1 rows the `tmp/probes/learn-parity/` probe
+ * compares against are present: the P2 head file with its pinned digest, the P2 result, round one's
+ * features, and all 2,770 labelled rows.
  */
 export async function requireProbes(): Promise<void> {
 	const missing = [
@@ -242,13 +242,13 @@ export async function requireProbes(): Promise<void> {
 	].filter((path) => !existsSync(path))
 	if (missing.length > 0) {
 		throw new Error(
-			`The service project needs the P2 and rare-class probe outputs under ${PROBE_ROOT} and the E1 labelled rows under ${E1_ROOT}; it lacks ${missing.join(', ')}.`,
+			`The learn-parity probe needs the P2 and rare-class probe outputs under ${PROBE_ROOT} and the E1 labelled rows under ${E1_ROOT}; it lacks ${missing.join(', ')}.`,
 		)
 	}
 	const digest = await digestFile(PROBE_HEADS_PATH)
 	if (digest !== PROBE_HEADS_DIGEST) {
 		throw new Error(
-			`${PROBE_HEADS_PATH} has SHA-256 ${digest}; the service project pins ${PROBE_HEADS_DIGEST}.`,
+			`${PROBE_HEADS_PATH} has SHA-256 ${digest}; the learn-parity probe pins ${PROBE_HEADS_DIGEST}.`,
 		)
 	}
 	const rows = await readLabelledRows()

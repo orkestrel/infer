@@ -39,8 +39,14 @@ import {
 	buildTinyWeights,
 	computeLogits,
 	computeReferenceDistribution,
+	computeParity,
 	computeReferenceFeature,
+	countYields,
+	countYieldsBeforeTimer,
 	createRecordingExecutor,
+	buildSeededProbeHeads,
+	flipTensorBit,
+	PARITY_STATES,
 	cutState,
 	decodeProbeHeads,
 	JUDGE_QUESTIONS,
@@ -55,7 +61,7 @@ import {
 	TINY_TENSORS,
 } from './setup.js'
 import type { AttendCommand, MultiplyCommand } from '@src/core'
-import { createRecorder } from '@orkestrel/test'
+import { createRecorder, waitForDelay } from '@orkestrel/test'
 import {
 	computeActivationOffset,
 	computeProjection,
@@ -438,5 +444,48 @@ describe('setup judge fixtures', () => {
 		expect(Array.from(correction.weights.matrix)).toStrictEqual([0.25, -0.75, 0, 0])
 		expect(Array.from(correction.weights.bias)).toStrictEqual([1.5, 0])
 		expect(() => decodeProbeHeads(bytes.subarray(0, 24))).toThrow('do not decode')
+	})
+})
+
+describe('setup parity and yield fixtures', () => {
+	it('flips exactly one bit of a named tensor, counted from its first byte', () => {
+		const base = buildTinyBase()
+		const header = readGGUFHeader(base)
+		const tensor = header.tensors.find((entry) => entry.name === 'blk.0.attn_q.weight')
+		const flipped = flipTensorBit(base, 'blk.0.attn_q.weight', 22)
+		const changed = Array.from(flipped.keys()).filter((index) => flipped[index] !== base[index])
+		expect(changed).toStrictEqual([header.offset + (tensor?.offset ?? Number.NaN) + 2])
+		expect((flipped[changed[0] ?? 0] ?? 0) ^ (base[changed[0] ?? 0] ?? 0)).toBe(0x40)
+		expect(() => flipTensorBit(base, 'blk.9.attn_q.weight', 0)).toThrow('blk.9.attn_q.weight')
+	})
+
+	it('builds seeded heads of the P2 extents with a positive scale', () => {
+		const heads = buildSeededProbeHeads(4, 7)
+		expect([heads.columns, heads.classes]).toStrictEqual([4, 7])
+		const runs = [heads.mean, heads.scale, heads.multinomial, heads.binary]
+		expect(runs.map((run) => run.length)).toStrictEqual([4, 4, 35, 5])
+		expect(Array.from(heads.scale).every((value) => value >= 0.5)).toBe(true)
+		expect(Array.from(buildSeededProbeHeads(4, 7).multinomial)).toStrictEqual(
+			Array.from(heads.multinomial),
+		)
+	})
+
+	it('counts yields up to the limit, and none once the signal has aborted', async () => {
+		const open = new AbortController()
+		expect(await countYields(async () => undefined, open.signal, 5)).toBe(5)
+		open.abort()
+		expect(await countYields(async () => undefined, open.signal, 5)).toBe(0)
+	})
+
+	it('counts no setTimeout(0) yield before a setTimeout(0) armed ahead of it', async () => {
+		expect(await countYieldsBeforeTimer(() => waitForDelay(0), 100)).toBe(0)
+	})
+
+	it('reads a parity digest and one label of the choice head per state', async () => {
+		const parity = await computeParity(buildTinyBase())
+		expect(parity.digest).toMatch(/^[0-9a-f]{64}$/)
+		expect(parity.decisions).toHaveLength(PARITY_STATES.length)
+		const labels = ['billing', 'bug', 'other']
+		expect(parity.decisions.every((decision) => labels.includes(decision))).toBe(true)
 	})
 })

@@ -17,15 +17,22 @@ import type { JudgeQuestion } from '@orkestrel/agent'
 import type { RecorderInterface } from '@orkestrel/test'
 import {
 	buildByteTable,
+	buildHeadGGUF,
 	MemorySource,
 	compileKernel,
 	computeActivationOffset,
 	computeProjection,
 	computeSignature,
+	createBackbone,
+	createHead,
+	createSerialExecutor,
+	digestBytes,
 	importBase,
+	joinBytes,
+	readGGUFHeader,
 } from '@src/core'
 import { collectQuestionKeys } from '@orkestrel/agent'
-import { createRecorder, waitForAbort, requireValue } from '@orkestrel/test'
+import { createRecorder, waitForAbort, waitForDelay, requireValue } from '@orkestrel/test'
 
 /** Describes one metadata entry of a hand-written GGUF file: its key, its encoding, its payload. */
 export interface HandEntry {
@@ -1777,4 +1784,178 @@ export async function buildProbeHeadFixtures(
 			},
 		},
 	]
+}
+
+/** Holds one host's parity reading: the digest of its features and decisions, and the decisions. */
+export interface ParityReading {
+	/** Holds the SHA-256 of every state's feature bytes, in state order, then a byte per decision. */
+	readonly digest: Digest
+	/** Holds each state's decision: the label whose calibrated probability is largest. */
+	readonly decisions: readonly string[]
+}
+
+/** Lists the states the parity proof embeds through the tiny base's tokenizer, within its limit. */
+export const PARITY_STATES: readonly string[] = Object.freeze([
+	'hello world',
+	'Refund my order, please.',
+	'The capital of France is',
+	'ok',
+	'Is this a bug?',
+	'Dónde está mi pedido',
+	'42 + 17 = 59',
+	'user: Hi there',
+])
+
+/** Holds the state limit the parity proof loads the tiny base with. */
+export const PARITY_LIMIT = 32
+
+/** Holds the seed of the head the parity proof reads, as `buildHeadFixture` takes it. */
+export const PARITY_SEED = 5
+
+/**
+ * Holds the digest `computeParity` reads from `buildTinyBase` in every host: one committed
+ * expectation, so a Node run and a Chromium run that both match it read equal bits.
+ *
+ * @remarks
+ * Generated once from the Node run with
+ * `npm run test:probe -- tmp/probes/learn-parity/expectation.test.ts`, which prints the digest and
+ * the decisions. When the forward, the head readout, the tokenizer, or the tiny fixtures change
+ * deliberately, the parity tests in `tests/src/core/integration.test.ts` and
+ * `tests/src/browser/integration.test.ts` fail together and print the digest each host read.
+ * Confirm that both hosts read the same new digest, then replace this value with it. A change that
+ * moves one host and not the other is a flipped decision, never a refresh.
+ */
+export const PARITY_DIGEST: Digest =
+	'af7ce3ca612fe23617875445483167ba977704c254f9893dfff243bc4f77191c'
+
+/**
+ * Runs the parity proof over a base in the host it runs in: loads the base in the strict mode on
+ * the serial executor, binds a seeded `JUDGE_QUESTIONS.choice` head at the base's last block,
+ * embeds every `PARITY_STATES` entry at that depth, and decides each state by its largest
+ * probability.
+ *
+ * @param base - The base file, which the tiny decoder's shape and the fixture tokenizer describe
+ * @returns The digest of the feature bytes and the decisions, and the decisions
+ */
+export async function computeParity(base: Uint8Array<ArrayBuffer>): Promise<ParityReading> {
+	const backbone = await createBackbone(new MemorySource(base), createSerialExecutor(), {
+		strict: true,
+		limit: PARITY_LIMIT,
+	})
+	try {
+		const depth = backbone.architecture.layers
+		const fixture = await buildHeadFixture(
+			JUDGE_QUESTIONS.choice,
+			backbone.digest,
+			depth,
+			PARITY_SEED,
+		)
+		const head = await createHead(
+			new MemorySource(buildHeadGGUF(fixture.record, fixture.weights)),
+			backbone,
+		)
+		const features: Float32Array[] = []
+		for (const state of PARITY_STATES) {
+			features.push(await backbone.embed(backbone.tokenizer.encode(state), depth))
+		}
+		const choices = features.map((feature) => {
+			const distribution = head.predict(feature)
+			return distribution.indexOf(Math.max(...distribution))
+		})
+		const views = features.map((feature) => new Uint8Array(Float32Array.from(feature).buffer))
+		return {
+			digest: await digestBytes(joinBytes([...views, Uint8Array.from(choices)])),
+			decisions: choices.map((choice) =>
+				requireValue(head.record.labels[choice], `the parity head holds a label ${choice}`),
+			),
+		}
+	} finally {
+		await backbone.destroy()
+	}
+}
+
+/**
+ * Copies a GGUF file with one bit of a named tensor's data flipped.
+ *
+ * @param bytes - The file
+ * @param name - The GGUF tensor name
+ * @param bit - The bit's index counted from the tensor's first byte, least significant bit first
+ * @returns The changed copy
+ */
+export function flipTensorBit(
+	bytes: Uint8Array<ArrayBuffer>,
+	name: string,
+	bit: number,
+): Uint8Array<ArrayBuffer> {
+	const header = readGGUFHeader(bytes)
+	const tensor = requireValue(
+		header.tensors.find((entry) => entry.name === name),
+		`the file holds the tensor ${name}`,
+	)
+	const target = header.offset + tensor.offset + Math.floor(bit / 8)
+	const mask = 1 << (bit % 8)
+	return Uint8Array.from(bytes, (byte, index) => (index === target ? byte ^ mask : byte))
+}
+
+/**
+ * Builds heads of the P2 probe's shape over seeded synthetic weights from `buildFixtureValues`:
+ * the same standardization, 7-way head, and binary head extents, so a judge over them does the
+ * work the P2 heads do without the probe's file.
+ *
+ * @param columns - The feature width
+ * @param classes - The 7-way head's class count
+ * @returns The heads
+ */
+export function buildSeededProbeHeads(columns: number, classes: number): ProbeHeads {
+	return {
+		columns,
+		classes,
+		mean: Float64Array.from(buildFixtureValues(1, columns), (value) => value / 300),
+		scale: Float64Array.from(buildFixtureValues(2, columns), (value) => 0.5 + Math.abs(value) / 60),
+		multinomial: Float64Array.from(
+			buildFixtureValues(3, classes * (columns + 1)),
+			(value) => value / 300,
+		),
+		binary: Float64Array.from(buildFixtureValues(4, columns + 1), (value) => value / 300),
+	}
+}
+
+/**
+ * Counts the yields that resolve, one after another, before a signal aborts: each awaits one call
+ * of `yieldOnce` and counts when the signal is still unaborted after it.
+ *
+ * @param yieldOnce - Resolves after one yield
+ * @param signal - Stops the count when it aborts
+ * @param limit - The most yields to await
+ * @returns The yields that resolved before the abort, at most `limit`
+ */
+export async function countYields(
+	yieldOnce: () => Promise<void>,
+	signal: AbortSignal,
+	limit: number,
+): Promise<number> {
+	if (signal.aborted || limit <= 0) return 0
+	await yieldOnce()
+	return signal.aborted ? 0 : 1 + (await countYields(yieldOnce, signal, limit - 1))
+}
+
+/**
+ * Counts the yields that resolve before a `setTimeout(0)` timer armed ahead of the first of them
+ * fires, and waits for that timer before it returns, so no timer outlives the call. A host runs
+ * timers of equal delay in the order they were armed, so a yield that is itself such a timer never
+ * resolves first.
+ *
+ * @param yieldOnce - Resolves after one yield
+ * @param limit - The most yields to await
+ * @returns The yields that resolved before the timer fired, at most `limit`
+ */
+export async function countYieldsBeforeTimer(
+	yieldOnce: () => Promise<void>,
+	limit: number,
+): Promise<number> {
+	const timer = new AbortController()
+	void waitForDelay(0).then(() => timer.abort())
+	const count = await countYields(yieldOnce, timer.signal, limit)
+	await waitForAbort(timer.signal)
+	return count
 }
