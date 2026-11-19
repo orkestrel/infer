@@ -105,8 +105,11 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
 | Text generation and chat templates: on Llama first, then on Qwen3.5 | The Llama baseline complete, after § Sequence step 6 |
 | Qwen3.5 support, starting at Qwen3.5-0.8B's text model; its vision tower and MTP head after | Text generation working on Llama |
 | Ollama as the reference implementation, on a dedicated CPU daemon on its own port (never 11434); llama.cpp's command line is optional | The first Qwen3.5 unit |
-| OPFS cache and a browser worker pool in `@orkestrel/worker` | A browser consumer |
-| A trainer progress generator | A consumer that watches progress |
+| A browser cache for the base file through `@orkestrel/indexeddb`, the fleet's browser store | A browser consumer |
+| Progress events through `@orkestrel/emitter`: the trainer's fit, and a base load in a browser | A consumer that watches progress |
+| Training rows from CSV files through `@orkestrel/csv`, in train's faces | A dataset that arrives as CSV |
+| A pool of backbones through `@orkestrel/pool`, for concurrent judge calls on a server | A server consumer, on its side |
+| The fresh read as a Study through `@orkestrel/study`: sealed evidence and separate grading | § Sequence's fresh read (D4, D8) |
 | A byte-join primitive in `@orkestrel/codec`, which this package's `joinBytes` and browser's `concatBytes` would reuse | A codec pass, after U5 |
 | A SHA-256 pattern in a shared package, which this package's `SHA256_PATTERN` and scaffold's `DIGEST_PATTERN` would reuse | A runtime package that owns digests |
 
@@ -203,6 +206,12 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
 7. **U13, train's fold scheduler,** in train's `src/core` over learn's hosts.
    - Folds and penalties fit one job per worker, assembled by job index, byte-identical.
    - Claim 5 is read at 1, 4, 8, and 15 workers.
-8. **The consumer arm.** A memory-study arm in Agent, a planned unit in that repository (D4).
-9. **The fresh read.** The exit criterion's read, with the head's depth fixed before the run, on new ABCD and Taskmaster turns that the training rows never held, labelled through a Study bundle (D4).
-10. **Audit and verify.** One falsify round on the integrated result, then the tree-wide gates.
+8. **U14, learn's hosts: robustness and fleet alignment.**
+   - Keep a worker-error listener after a successful start in `NodeThreadHost`, and check `WebThreadHost` for the same gap. Record a late fault and surface it as `THREAD` at the next wait. Today a worker that throws after start raises an unhandled `error` in the parent.
+   - Bound host starts and waits with `@orkestrel/timeout` in place of the hand-built `AbortSignal.timeout` and `linkSignal` combination.
+9. **U15, train: fleet alignment and agent's judgments.**
+   - Bound `ThreadFitter`'s waits with `@orkestrel/timeout`.
+   - Add a core helper that turns agent `Judgment` records for one question, from a conversation's `judgments` store or a `ConversationStoreInterface` snapshot, into `TrainerRow`s. That puts the training law in code: corrections recorded as judgments, trained offline as a batch.
+10. **The consumer arm.** A memory-study arm in Agent, a planned unit in that repository (D4).
+11. **The fresh read.** The exit criterion's read, with the head's depth fixed before the run, on new ABCD and Taskmaster turns that the training rows never held, labelled through a Study bundle (D4).
+12. **Audit and verify.** One falsify round on the integrated result, then the tree-wide gates.

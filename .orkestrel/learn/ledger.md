@@ -58,3 +58,5 @@
 | 2026-11-19 | Train's gates, the fit probe, and claim 5 on Node 22 | Orchestrator, through the host lane | train `c5a574b` |
 | 2026-11-19 | U12: a caller-named thread program | `opus`, Claude Opus 5.5 (Astra dark) | `4d2d4c0` |
 | 2026-11-19 | U12's browser ruling, gates, the thread-program probe, and train's re-pin | Orchestrator, through the host lane | `4d2d4c0` |
+| 2026-11-19 | User: survey the fleet guides for packages that help learn and train | `user` | `plan.md` § Deferred and § Sequence |
+| 2026-11-19 | The fleet survey: timeout and agent's judgments now; emitter, indexeddb, csv, pool, and study deferred | Orchestrator | `plan.md` U14, U15 |
