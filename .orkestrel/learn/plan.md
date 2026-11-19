@@ -82,7 +82,7 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
 ## Open decisions
 
 - **D7.** The output-parameter exemption, which lets a kernel write a typed array its caller passes in. The scaffold session held it because it changes § Immutability. P1 measured it as free (0.971 to 0.997). Kernels need it only if an owning entity can't hold its own buffers, so the user rules on it when a unit shows that need.
-- **D2.** The home of `@orkestrel/train`.
+- **D2.** The home of `@orkestrel/train`. Its own repository depends on `@orkestrel/learn`, which the registry doesn't serve yet. So either it develops against a tarball pin of learn (`orkestrel-publish` § Fix a dependency before it publishes) until learn publishes, or it starts after learn's first release.
 - **D4.** The consumer arm and the fresh read need the agent session's resources.
   - Its chat study asks no judge.
   - A memory-study arm is a planned unit in Agent after Study 0.0.28 is pinned and its version cleanup lands.
@@ -129,12 +129,20 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
   - U2 (model files, byte sources, the tokenizer, and the base import) and U4 (kernels, executors, and thread hosts) were integrated in `b2712c0`.
   - Every test suite passes, and the service project reads the 269 MB base in 316 ms against an 874 ms bar.
   - `check:src:server` fails on `WebAssembly`, because the vendored server scope's lib omits it. Scaffold's next release carries the fix, by the user's ruling.
-- **Next action:** U5, then adopt the scaffold release that fixes the server scope.
+- **2026-11-19.**
+  - U5 added the forward, the head, and the judge (`5a59c57`). On SmolLM2-135M, ` Paris` ranks first, layer-30 features sit within 1.677e-6 of round one, and the judge matches P2's decisions on 500 rows. One judge call at 75 tokens, depth 18, on 15 Node workers reads 129.4 ms against the 450 ms bar.
+  - A `setTimeout(0)` yield between blocks cost 266.6 ms over 17 yields on Windows. A `MessageChannel` yield replaced it.
+  - This repository adopted scaffold 0.0.142 (`aeb28ed`), whose server scope compiles under core's library. Every gate is green.
+- **Next action:** U6 waits on D2. Meanwhile run U7, the hardening before release.
 
 ## Sequence
 
-1. **U5, the forward, the head readout, and the judge.** Its tests prove the seam against `JudgeInterface` with real implementations, with a head arm and a constrained-readout arm.
-2. **U6, `@orkestrel/train`** (D2).
-3. **The consumer arm.** A memory-study arm in Agent, a planned unit in that repository (D4).
-4. **The fresh read.** The exit criterion's read, with the head's depth fixed before the run, on new ABCD and Taskmaster turns that the training rows never held, labelled through a Study bundle (D4).
-5. **Audit and verify.** One falsify round on the integrated result, then the tree-wide gates.
+1. **U7, hardening before release.**
+   - Move the service proofs that read machine-local probe outputs and E1 rows out of the publish chain.
+   - Add an in-package Chromium proof of claim 3.
+   - Place the yield timing test where a loaded host can't flake it.
+2. **U8, the guide,** under `documentation.md`.
+3. **U6, `@orkestrel/train`** (D2).
+4. **The consumer arm.** A memory-study arm in Agent, a planned unit in that repository (D4).
+5. **The fresh read.** The exit criterion's read, with the head's depth fixed before the run, on new ABCD and Taskmaster turns that the training rows never held, labelled through a Study bundle (D4).
+6. **Audit and verify.** One falsify round on the integrated result, then the tree-wide gates.

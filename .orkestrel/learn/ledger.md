@@ -34,3 +34,5 @@
 | 2026-11-19 | Merging U4 into U2 | `builder`, Claude Sonnet 5.5 | `b2712c0` |
 | 2026-11-19 | User: use and improve `@orkestrel/codec`, with repin waves later | `user` | `plan.md` § Deferred |
 | 2026-11-19 | Gates and test runs | `verifier`, Claude Haiku 5.5 | `b2712c0` |
+| 2026-11-19 | U5: the forward, the head, and the judge | `opus`, Claude Opus 5.5 (Astra dark) | `5a59c57` |
+| 2026-11-19 | Adopting scaffold 0.0.142 | Orchestrator | `aeb28ed` |
