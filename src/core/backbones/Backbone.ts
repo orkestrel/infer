@@ -16,7 +16,6 @@ import {
 	computeMemoryLayout,
 	computeProjection,
 	computeRotaryTable,
-	exponentiate,
 	yieldTurn,
 } from '../helpers.js'
 
@@ -31,10 +30,10 @@ import {
  * and values, the attention pass, the output projection, the residual sum, the feed-forward
  * normalization, the fused gate and up projection, the SiLU gate, the down projection, and the
  * residual sum. It stops after `depth` blocks, applies the final normalization to each token, and
- * averages the tokens. The executor runs the projections and the attention pass; the calling thread
- * runs the rest in double precision, storing each element in single precision. The strict mode
- * computes the SiLU gate through `exponentiate`, and the fast mode through `Math.exp`; both read the
- * rotary table `computeRotaryTable` builds with the host's `Math.cos` and `Math.sin`.
+ * averages the tokens. The executor runs the projections, the attention pass, and the SiLU gate,
+ * whose exponential is `exponentiate` in the strict mode and `Math.exp` in the fast mode; the
+ * calling thread runs the rest in double precision, storing each element in single precision. Both
+ * modes read the rotary table `computeRotaryTable` builds with the host's `Math.cos` and `Math.sin`.
  *
  * Calls run one at a time, in the order they arrive, because they share the memory's activation
  * rows. Each forward checks its signal and `destroy` when its turn comes, and yields to the host
@@ -215,9 +214,7 @@ export class Backbone implements BackboneInterface {
 	// Runs one block's feed-forward half: normalize, project to gate and up, gate, project down, add.
 	#feed(block: BlockLayout, count: number): void {
 		const { dimension, width } = this.#context.architecture
-		const { activations, normed, gated, product } = this.#layout
-		const view = this.#view
-		const strict = this.#context.strict
+		const { normed, gated, product } = this.#layout
 		this.#normalize(block.feedforward, count)
 		this.#executor.multiply({
 			weight: block.gate,
@@ -227,13 +224,7 @@ export class Backbone implements BackboneInterface {
 			output: gated,
 			count,
 		})
-		for (let index = 0; index < count * width; index += 1) {
-			const token = Math.floor(index / width)
-			const row = activations + gated + token * 2 * width + index - token * width
-			const gate = view[row] ?? 0
-			const exponential = strict ? exponentiate(-gate) : Math.exp(-gate)
-			view[activations + product + index] = (gate / (1 + exponential)) * (view[row + width] ?? 0)
-		}
+		this.#executor.gate({ input: gated, output: product, width, count })
 		this.#executor.multiply({
 			weight: block.down,
 			rows: dimension,

@@ -18,6 +18,7 @@ import type {
 	Digest,
 	ExecutorContext,
 	ByteSourceInterface,
+	GateCommand,
 	GGUFBigIntEncoding,
 	GGUFEncoding,
 	GGUFFormat,
@@ -88,10 +89,12 @@ import {
 	EXPONENTIAL_SUBNORMAL,
 	EXPONENTIAL_TAYLOR,
 	EXPONENTIAL_UNDERFLOW,
+	GATE_LOCALS,
 	KERNEL_BAND,
 	KERNEL_GROUP,
 	KERNEL_PAGES,
 	KERNEL_TILE,
+	LITTLE_ENDIAN,
 	MEMORY_ALIGNMENT,
 	MULTIPLY_LOCALS,
 	WASM_OPCODES,
@@ -903,8 +906,10 @@ export function widenHalf(bits: number): number {
  * Widens a tensor's little-endian data of a stored format into 32-bit floats.
  *
  * @remarks
- * A BF16 value is the high half of an f32, so it widens exactly. Thrown with the `ARGUMENT` code
- * when the byte count is not a whole number of elements.
+ * A BF16 value is the high half of an f32, so it widens exactly. A BF16 or F16 tensor is read
+ * through a `Uint16Array` view of its bytes when they start at an even offset and `LITTLE_ENDIAN`
+ * holds, and byte by byte otherwise; both reads give the same values. Thrown with the `ARGUMENT`
+ * code when the byte count is not a whole number of elements.
  *
  * @param bytes - The tensor's data
  * @param format - The format the data is stored in
@@ -925,22 +930,29 @@ export function widenTensor(bytes: Uint8Array, format: GGUFFormat): Float32Array
 	}
 	const count = bytes.length / width
 	const values = new Float32Array(count)
-	if (format === 'BF16') {
-		const bits = new Uint32Array(values.buffer)
+	if (format === 'F32') {
+		const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
 		for (let index = 0; index < count; index += 1) {
-			bits[index] = ((bytes[2 * index] ?? 0) | ((bytes[2 * index + 1] ?? 0) << 8)) << 16
+			values[index] = view.getFloat32(4 * index, true)
 		}
 		return values
 	}
-	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-	if (format === 'F16') {
+	const halves: Uint16Array =
+		LITTLE_ENDIAN && bytes.byteOffset % 2 === 0
+			? new Uint16Array(bytes.buffer, bytes.byteOffset, count)
+			: Uint16Array.from(
+					{ length: count },
+					(_, index) => (bytes[2 * index] ?? 0) | ((bytes[2 * index + 1] ?? 0) << 8),
+				)
+	if (format === 'BF16') {
+		const bits = new Uint32Array(values.buffer)
 		for (let index = 0; index < count; index += 1) {
-			values[index] = widenHalf(view.getUint16(2 * index, true))
+			bits[index] = (halves[index] ?? 0) << 16
 		}
 		return values
 	}
 	for (let index = 0; index < count; index += 1) {
-		values[index] = view.getFloat32(4 * index, true)
+		values[index] = widenHalf(halves[index] ?? 0)
 	}
 	return values
 }
@@ -3975,16 +3987,101 @@ export function emitFloat64(value: number): readonly number[] {
 }
 
 /**
- * Builds the bytes of the kernel module, whose `multiply`, `attend`, and `exponentiate` exports run
- * over the memory it imports as `env.memory`.
+ * Emits the whole body of the kernel's `gate` function, length-prefixed.
  *
  * @remarks
- * `multiply(weights, input, output, rows, columns, count, reach, start, end)` and
- * `attend(queries, keys, values, output, past, heads, ratio, head, projection, span, dimension,
- * start, end)` take byte addresses into the memory and run one share; `buildMultiplyArguments` and
- * `buildAttendArguments` resolve every argument but the share. The strict build uses no relaxed
- * operation and exports its own arithmetic `exponentiate`, which matches `exponentiate` bit for bit.
- * The fast build uses `f32x4.relaxed_madd`, imports `env.exp`, which every caller supplies as
+ * The function computes the SwiGLU gate for items `[start, end)`, where an item is `token * width +
+ * lane`. It reads the gate value at element `item + token * width` of the input rows and the up
+ * value `width` elements after it, and stores `gate / (1 + exp(-gate)) * up` at element `item` of
+ * the output rows. It promotes both values to `f64`, negates the gate, calls the exponential, adds
+ * 1, divides, multiplies by the up value, and demotes the product to `f32`: the operations
+ * `gateRows` performs, in the same order, so both write the same bits.
+ *
+ * @param strict - If `true`, calls the arithmetic exponential; if `false`, the imported `Math.exp`
+ *
+ * @example
+ * ```ts
+ * emitGate(true).length > 0 // true
+ * ```
+ */
+export function emitGate(strict: boolean): readonly number[] {
+	const locals = GATE_LOCALS
+	const opcodes = WASM_OPCODES
+	const declarations = encodeVector([
+		[4, WASM_TYPES.i32],
+		[1, WASM_TYPES.f64],
+	])
+	const prologue = [
+		...emitGet(locals.width),
+		...emitConstant(2),
+		opcodes.i32Shl,
+		...emitSet(locals.stride),
+		...emitGet(locals.start),
+		...emitSet(locals.item),
+	]
+	const body = [
+		...emitGet(locals.item),
+		...emitGet(locals.width),
+		opcodes.i32DivU,
+		...emitSet(locals.token),
+		...emitGet(locals.input),
+		...emitGet(locals.item),
+		...emitGet(locals.token),
+		...emitGet(locals.width),
+		opcodes.i32Mul,
+		opcodes.i32Add,
+		...emitConstant(2),
+		opcodes.i32Shl,
+		opcodes.i32Add,
+		...emitSet(locals.address),
+		...emitGet(locals.address),
+		opcodes.f32Load,
+		2,
+		0,
+		opcodes.f64PromoteF32,
+		...emitSet(locals.value),
+		...emitGet(locals.output),
+		...emitGet(locals.item),
+		...emitConstant(2),
+		opcodes.i32Shl,
+		opcodes.i32Add,
+		...emitGet(locals.value),
+		...emitFloat64(1),
+		...emitGet(locals.value),
+		opcodes.f64Neg,
+		opcodes.call,
+		strict ? 2 : 0,
+		opcodes.f64Add,
+		opcodes.f64Div,
+		...emitAddress(locals.address, locals.stride),
+		opcodes.f32Load,
+		2,
+		0,
+		opcodes.f64PromoteF32,
+		opcodes.f64Mul,
+		opcodes.f32DemoteF64,
+		opcodes.f32Store,
+		2,
+		0,
+		...emitIncrement(locals.item, 1),
+	]
+	const items = emitLoop([...emitGet(locals.item), ...emitGet(locals.end), opcodes.i32GeS], body)
+	const code = [...declarations, ...prologue, ...items, opcodes.end]
+	return [...encodeUnsigned(code.length), ...code]
+}
+
+/**
+ * Builds the bytes of the kernel module, whose `multiply`, `attend`, `gate`, and `exponentiate`
+ * exports run over the memory the module imports.
+ *
+ * @remarks
+ * The module imports the memory as `env.memory`. `multiply(weights, input, output, rows, columns,
+ * count, reach, start, end)`, `attend(queries, keys, values, output, past, heads, ratio, head,
+ * projection, span, dimension, start, end)`, and `gate(input, output, width, start, end)` take byte
+ * addresses into the memory and run one share; `buildMultiplyArguments`, `buildAttendArguments`, and
+ * `buildGateArguments` resolve every argument but the share. The strict build uses no relaxed
+ * operation and exports its own arithmetic `exponentiate`, which matches `exponentiate` bit for bit,
+ * and its `gate` calls it. The fast build uses `f32x4.relaxed_madd`, imports `env.exp`, which every caller supplies as
  * `Math.exp`, and exports that import as `exponentiate`. A shared build imports a shared memory with
  * a maximum of `KERNEL_PAGES`; a private build imports an unshared memory of any size. No toolchain
  * runs: TypeScript writes every byte.
@@ -4005,6 +4102,7 @@ export function buildKernel(strict: boolean, shared: boolean): Uint8Array<ArrayB
 		[form, ...encodeVector(Array.from({ length: 9 }, () => [i32])), ...encodeVector([])],
 		[form, ...encodeVector(Array.from({ length: 13 }, () => [i32])), ...encodeVector([])],
 		[form, ...encodeVector([[f64]]), ...encodeVector([[f64]])],
+		[form, ...encodeVector(Array.from({ length: 5 }, () => [i32])), ...encodeVector([])],
 	])
 	const limits = shared
 		? [0x03, ...encodeUnsigned(0), ...encodeUnsigned(KERNEL_PAGES)]
@@ -4016,10 +4114,11 @@ export function buildKernel(strict: boolean, shared: boolean): Uint8Array<ArrayB
 		[...encodeName('multiply'), 0x00, ...encodeUnsigned(first)],
 		[...encodeName('attend'), 0x00, ...encodeUnsigned(first + 1)],
 		[...encodeName('exponentiate'), 0x00, ...encodeUnsigned(strict ? 2 : 0)],
+		[...encodeName('gate'), 0x00, ...encodeUnsigned(3)],
 	])
 	const bodies = strict
-		? [emitMultiply(true), emitAttend(true), emitExponentiate()]
-		: [emitMultiply(false), emitAttend(false)]
+		? [emitMultiply(true), emitAttend(true), emitExponentiate(), emitGate(true)]
+		: [emitMultiply(false), emitAttend(false), emitGate(false)]
 	return new Uint8Array([
 		0x00,
 		0x61,
@@ -4031,7 +4130,7 @@ export function buildKernel(strict: boolean, shared: boolean): Uint8Array<ArrayB
 		0x00,
 		...encodeSection(1, types),
 		...encodeSection(2, encodeVector(strict ? [memory] : [memory, exponential])),
-		...encodeSection(3, encodeVector(strict ? [[0], [1], [2]] : [[0], [1]])),
+		...encodeSection(3, encodeVector(strict ? [[0], [1], [2], [3]] : [[0], [1], [3]])),
 		...encodeSection(7, exports),
 		...encodeSection(10, encodeVector(bodies)),
 	])
@@ -4198,6 +4297,45 @@ export function attendRows(
 			}
 			view[target + lane] = sum / mass
 		}
+	}
+}
+
+/**
+ * Runs the TypeScript reference SwiGLU gate over a share of items, writing each product into the
+ * WebAssembly memory.
+ *
+ * @remarks
+ * The exactness oracle of the WebAssembly `gate` export, and the kernel where the host refuses
+ * SIMD. It takes the export's arguments: the byte addresses of the gate and up rows and of the
+ * product rows, then `width` and the share's `[start, end)` items, where an item is `token * width
+ * + lane`. Each item reads its gate value and its up value, `width` elements apart, in double
+ * precision, and stores `gate / (1 + exp(-gate)) * up` in single precision. The strict mode
+ * exponentiates through `exponentiate`, and the fast mode through `Math.exp`.
+ *
+ * @param strict - If `true`, uses the arithmetic exponential; if `false`, `Math.exp`
+ *
+ * @example
+ * ```ts
+ * gateRows(memory, true, ...buildGateArguments(context, command), 0, command.count * command.width)
+ * ```
+ */
+export function gateRows(
+	memory: WebAssembly.Memory,
+	strict: boolean,
+	input: number,
+	output: number,
+	width: number,
+	start: number,
+	end: number,
+): void {
+	const view = new Float32Array(memory.buffer)
+	const source = input / 4
+	const target = output / 4
+	for (let item = start; item < end; item += 1) {
+		const row = source + item + Math.floor(item / width) * width
+		const gate = view[row] ?? 0
+		const exponential = strict ? exponentiate(-gate) : Math.exp(-gate)
+		view[target + item] = (gate / (1 + exponential)) * (view[row + width] ?? 0)
 	}
 }
 
@@ -4532,6 +4670,48 @@ export function buildAttendArguments(
 		span,
 		architecture.dimension,
 	]
+}
+
+/**
+ * Builds the `gate` export's arguments for a command, every one but the share, refusing a command
+ * the memory cannot hold with the `ARGUMENT` code.
+ *
+ * @remarks
+ * It returns the byte addresses of the gate and up rows and of the product rows, both counted from
+ * the activations, then `width`. The gate covers `count * width` items.
+ *
+ * @example
+ * ```ts
+ * buildGateArguments(context, { input: 0, output: 64, width: 8, count: 2 })[2] // 8, the width
+ * ```
+ */
+export function buildGateArguments(
+	context: ExecutorContext,
+	command: GateCommand,
+): readonly [number, number, number] {
+	const { input, output, width, count } = command
+	const { architecture, limit, memory } = context
+	if (
+		![width, count].every((size) => matchesCount(size, 1)) ||
+		![input, output].every((offset) => matchesCount(offset, 0))
+	) {
+		throw new LearnError(
+			'A gate needs a positive integer width and count, and non-negative integer offsets.',
+			{ code: 'ARGUMENT', context: { input, output, width, count } },
+		)
+	}
+	const activations = computeActivationOffset(architecture, limit)
+	const length = memory.buffer.byteLength / 4
+	if (
+		activations + input + 2 * count * width > length ||
+		activations + output + count * width > length
+	) {
+		throw new LearnError(
+			'A gate reaches past the memory: its gate and up rows and its product rows must end within it.',
+			{ code: 'ARGUMENT', context: { input, output, width, count, length } },
+		)
+	}
+	return [(activations + input) * 4, (activations + output) * 4, width]
 }
 
 /**

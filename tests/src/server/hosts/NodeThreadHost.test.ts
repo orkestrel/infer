@@ -25,6 +25,10 @@ const MULTIPLY = { weight: 0, rows: 37, columns: 64, input: 0, output: 4096, cou
 const ATTEND = { layer: 1, count: 5, past: 7 }
 const PRODUCTS = 37 * 37
 const OUTPUTS = 5 * TEST_ARCHITECTURE.dimension
+// The gate reads and writes rows past every row the multiply and the attention pass write, so a
+// fast run's gate reads the same inputs as the reference's.
+const GATE = { input: 18_000, output: 30_000, width: 160, count: 37 }
+const GATED = GATE.count * GATE.width
 
 describe('NodeThreadHost', () => {
 	it('sizes itself one below the processors, or as told', () => {
@@ -45,13 +49,36 @@ describe('NodeThreadHost', () => {
 			executed.multiply(MULTIPLY)
 			executed.attend(ATTEND)
 			executed.multiply({ ...MULTIPLY, rows: 3, count: 2 })
+			executed.gate(GATE)
+			executed.gate({ ...GATE, width: 37, count: 3 })
 		}
 		const products = readRegion(threaded.memory, ACTIVATIONS + 4096, PRODUCTS)
 		const outputs = readRegion(threaded.memory, ATTENTION, OUTPUTS)
+		const gated = readRegion(threaded.memory, ACTIVATIONS + GATE.output, GATED)
 		expect(matchesBits(products, readRegion(single.memory, ACTIVATIONS + 4096, PRODUCTS))).toBe(
 			true,
 		)
 		expect(matchesBits(outputs, readRegion(single.memory, ATTENTION, OUTPUTS))).toBe(true)
+		expect(matchesBits(gated, readRegion(single.memory, ACTIVATIONS + GATE.output, GATED))).toBe(
+			true,
+		)
+		await serial.destroy()
+	})
+
+	it('runs fast gate shares on three workers to the bits of the TypeScript reference', async () => {
+		const threaded = createContext({ strict: false, shared: true })
+		const reference = createContext({ strict: false, compiled: false })
+		const executor = new ThreadExecutor(new NodeThreadHost({ size: 3 }))
+		const serial = new SerialExecutor()
+		onTestFinished(() => executor.destroy())
+		await executor.start(threaded)
+		await serial.start(reference)
+		executor.gate(GATE)
+		serial.gate(GATE)
+		const gated = readRegion(threaded.memory, ACTIVATIONS + GATE.output, GATED)
+		expect(matchesBits(gated, readRegion(reference.memory, ACTIVATIONS + GATE.output, GATED))).toBe(
+			true,
+		)
 		await serial.destroy()
 	})
 
@@ -178,7 +205,9 @@ describe('NodeThreadHost', () => {
 		const executor = new ThreadExecutor(new NodeThreadHost({ size: 2 }))
 		await executor.start(createContext({ shared: true }))
 		executor.multiply(MULTIPLY)
+		executor.gate(GATE)
 		await executor.destroy()
 		expect(captureError(() => executor.multiply(MULTIPLY))).toMatchObject({ code: 'DESTROYED' })
+		expect(captureError(() => executor.gate(GATE))).toMatchObject({ code: 'DESTROYED' })
 	})
 })

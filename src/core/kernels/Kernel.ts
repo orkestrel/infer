@@ -1,11 +1,13 @@
-import type { AttendCommand, ExecutorContext, MultiplyCommand } from '../types.js'
+import type { AttendCommand, ExecutorContext, GateCommand, MultiplyCommand } from '../types.js'
 import { LearnError } from '../errors.js'
 import {
 	attendRows,
 	buildAttendArguments,
+	buildGateArguments,
 	buildMultiplyArguments,
 	checkContext,
 	checkShare,
+	gateRows,
 	multiplyRows,
 	readExport,
 } from '../helpers.js'
@@ -15,9 +17,9 @@ import {
  *
  * @remarks
  * The kernel instantiates the context's module over its memory when the context carries one, and
- * otherwise runs the TypeScript reference kernels, `multiplyRows` and `attendRows`. Construction
- * refuses a context the kernels cannot run with the `ARGUMENT` code, as `checkContext` states, and a
- * module that does not link to the memory with the same code. Each call refuses a command the
+ * otherwise runs the TypeScript reference kernels, `multiplyRows`, `attendRows`, and `gateRows`.
+ * Construction refuses a context the kernels cannot run with the `ARGUMENT` code, as `checkContext`
+ * states, and a module that does not link to the memory with the same code. Each call refuses a command the
  * memory cannot hold, and a share outside the command's range, with the `ARGUMENT` code. Both
  * executors bind one kernel per start.
  *
@@ -75,6 +77,22 @@ export class Kernel {
 		if (this.#instance === undefined) {
 			attendRows(this.#context.memory, this.#context.strict, ...values, start, end)
 		} else readExport(this.#instance, 'attend')(...values, start, end)
+	}
+
+	/**
+	 * Runs a SwiGLU gate over items `[start, end)`, where an item is a row times the gate's width
+	 * plus a lane.
+	 *
+	 * @param command - The gate to run
+	 * @param start - The share's first item
+	 * @param end - The item after the share's last
+	 */
+	gate(command: GateCommand, start: number, end: number): void {
+		const values = buildGateArguments(this.#context, command)
+		checkShare(start, end, command.count * command.width)
+		if (this.#instance === undefined) {
+			gateRows(this.#context.memory, this.#context.strict, ...values, start, end)
+		} else readExport(this.#instance, 'gate')(...values, start, end)
 	}
 
 	#instantiate(module: WebAssembly.Module): WebAssembly.Instance {

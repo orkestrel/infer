@@ -36,8 +36,10 @@ import {
 	createContext,
 	createInertHost,
 	createMemory,
+	computeGateReference,
 	executeForward,
 	fillMemory,
+	GATE_COMMANDS,
 	matchesBits,
 	MULTIPLY_SHAPES,
 	readRegion,
@@ -57,6 +59,7 @@ import {
 	createRecordingExecutor,
 	buildSeededProbeHeads,
 	flipTensorBit,
+	gateReference,
 	PARITY_STATES,
 	cutState,
 	decodeProbeHeads,
@@ -71,7 +74,7 @@ import {
 	TINY_ARCHITECTURE,
 	TINY_TENSORS,
 } from './setup.js'
-import type { AttendCommand, MultiplyCommand } from '@src/core'
+import type { AttendCommand, GateCommand, MultiplyCommand } from '@src/core'
 import { createRecorder, requireValue, waitForDelay } from '@orkestrel/test'
 import { parseJSON } from '@orkestrel/contract'
 import {
@@ -365,15 +368,17 @@ describe('kernel fixtures', () => {
 		expect(fixture.destroys.count).toBe(1)
 	})
 
-	it('executes four multiplies and one attention pass per layer, all within the memory', async () => {
+	it('executes four multiplies, one attention pass, and one gate per layer, all within the memory', async () => {
 		const multiplies = createRecorder<readonly [MultiplyCommand]>()
 		const passes = createRecorder<readonly [AttendCommand]>()
+		const gates = createRecorder<readonly [GateCommand]>()
 		executeForward(
 			{
 				shared: false,
 				start: async () => undefined,
 				multiply: multiplies.handler,
 				attend: passes.handler,
+				gate: gates.handler,
 				destroy: async () => undefined,
 			},
 			TEST_ARCHITECTURE,
@@ -385,6 +390,10 @@ describe('kernel fixtures', () => {
 		expect(passes.calls).toStrictEqual([
 			[{ layer: 0, count: 3, past: 5 }],
 			[{ layer: 1, count: 3, past: 5 }],
+		])
+		expect(gates.calls.map(([command]) => [command.width, command.count])).toStrictEqual([
+			[160, 3],
+			[160, 3],
 		])
 		const executor = new SerialExecutor()
 		await executor.start(createContext())
@@ -398,6 +407,30 @@ describe('kernel fixtures', () => {
 			expect(shape.columns % 4).toBe(0)
 			expect(shape.count).toBeLessThanOrEqual(48)
 		}
+		const context = createContext()
+		const length = context.memory.buffer.byteLength / 4
+		const activations = computeActivationOffset(TEST_ARCHITECTURE, 48)
+		for (const gate of GATE_COMMANDS) {
+			expect(gate.input + 2 * gate.count * gate.width).toBeLessThanOrEqual(gate.output)
+			expect(activations + gate.output + gate.count * gate.width).toBeLessThanOrEqual(length)
+			expect(gate.count).toBeLessThanOrEqual(48)
+		}
+	})
+
+	it('computes a gate command products from the rows a memory holds', () => {
+		const memory = createMemory(TEST_ARCHITECTURE, 8, false)
+		new Float32Array(memory.buffer).set([1, -2, 3, 0.5, 0, 4, 2, 2], 110)
+		const products = computeGateReference(memory, 100, {
+			input: 10,
+			output: 0,
+			width: 2,
+			count: 2,
+		})
+		expect(products).toHaveLength(4)
+		expect(products[0]).toBeCloseTo((3 * Math.E) / (1 + Math.E), 6)
+		expect(products[1]).toBeCloseTo((-1 * Math.exp(-2)) / (1 + Math.exp(-2)), 6)
+		expect(products[2]).toBe(0)
+		expect(products[3]).toBeCloseTo((8 * Math.exp(4)) / (1 + Math.exp(4)), 5)
 	})
 })
 
@@ -411,6 +444,15 @@ describe('setup forward references', () => {
 		const weights = buildTinyWeights()
 		expect(Array.from(weights.keys())).toStrictEqual(TINY_TENSORS.map(([name]) => name))
 		expect(weights.get('model.layers.2.mlp.down_proj.weight')).toHaveLength(16 * 24)
+	})
+
+	it('gates each value by its sigmoid times the up value beside it', () => {
+		const products = gateReference([0, 1, -2], [5, 3, 0.5])
+		expect(products).toHaveLength(3)
+		expect(products[0]).toBe(0)
+		expect(products[1]).toBeCloseTo((3 * Math.E) / (1 + Math.E), 12)
+		expect(products[2]).toBeCloseTo(-Math.exp(-2) / (1 + Math.exp(-2)), 12)
+		expect(gateReference([1], [])).toStrictEqual([Number.NaN])
 	})
 
 	it('multiplies, normalizes, and rotates by the Llama equations', () => {
@@ -487,15 +529,22 @@ describe('setup judge fixtures', () => {
 		expect(Math.abs(distribution.reduce((sum, value) => sum + value, 0) - 1)).toBeLessThan(1e-12)
 	})
 
-	it('records each multiply and delegates it to the real executor', async () => {
+	it('records each multiply and each gate and delegates them to the real executor', async () => {
 		const counts: number[] = []
 		const recording = createRecordingExecutor(new SerialExecutor(), (count) => counts.push(count))
-		await recording.executor.start(createContext())
+		const context = createContext()
+		await recording.executor.start(context)
 		const command = { weight: 0, rows: 3, columns: 4, input: 0, output: 4096, count: 2 }
 		recording.executor.multiply(command)
 		recording.executor.multiply(command)
 		expect(counts).toStrictEqual([1, 2])
 		expect(recording.multiplies.count).toBe(2)
+		const activations = computeActivationOffset(TEST_ARCHITECTURE, 48)
+		const before = readRegion(context.memory, activations + 4096, 8)
+		const gate = { input: 0, output: 4096, width: 4, count: 2 }
+		recording.executor.gate(gate)
+		expect(recording.gates.calls).toStrictEqual([[gate]])
+		expect(readRegion(context.memory, activations + 4096, 8)).not.toStrictEqual(before)
 		expect(recording.executor.shared).toBe(false)
 		await recording.executor.destroy()
 		expect(() => recording.executor.attend({ layer: 0, count: 1, past: 0 })).toThrow(

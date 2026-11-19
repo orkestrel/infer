@@ -1,6 +1,7 @@
 import { requireValue } from '@orkestrel/test'
 import {
 	buildAttendArguments,
+	buildGateArguments,
 	buildKernel,
 	buildMultiplyArguments,
 	compileKernel,
@@ -14,8 +15,10 @@ import {
 } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
+	computeGateReference,
 	computeRelativeError,
 	createContext,
+	GATE_COMMANDS,
 	matchesBits,
 	MULTIPLY_SHAPES,
 	readRegion,
@@ -27,7 +30,7 @@ const ATTENTION = ACTIVATIONS + 48 * computeProjection(TEST_ARCHITECTURE)
 const OUTPUT = 4096
 
 describe('compileKernel', () => {
-	it('compiles each mode and sharing with its imports and three exports', () => {
+	it('compiles each mode and sharing with its imports and four exports', () => {
 		for (const strict of [true, false]) {
 			for (const shared of [true, false]) {
 				const module = requireValue(compileKernel(strict, shared))
@@ -35,7 +38,7 @@ describe('compileKernel', () => {
 				const imports = WebAssembly.Module.imports(module).map(
 					(entry) => `${entry.module}.${entry.name}:${entry.kind}`,
 				)
-				expect(exports.toSorted()).toStrictEqual(['attend', 'exponentiate', 'multiply'])
+				expect(exports.toSorted()).toStrictEqual(['attend', 'exponentiate', 'gate', 'multiply'])
 				expect(imports).toStrictEqual(
 					strict ? ['env.memory:memory'] : ['env.memory:memory', 'env.exp:function'],
 				)
@@ -227,5 +230,72 @@ describe('the WebAssembly attention against the TypeScript reference', () => {
 				readRegion(split.memory, ATTENTION, length),
 			),
 		).toBe(true)
+	})
+})
+
+describe('the WebAssembly gate against the TypeScript reference', () => {
+	for (const strict of [true, false]) {
+		for (const gate of GATE_COMMANDS) {
+			it(`writes the reference bits, within 1e-4 of the oracle, on ${gate.count} rows of ${gate.width}, strict ${strict}`, () => {
+				const reference = createContext({ strict, compiled: false })
+				const compiled = createContext({ strict })
+				const total = gate.count * gate.width
+				new Kernel(reference).gate(gate, 0, total)
+				new Kernel(compiled).gate(gate, 0, total)
+				const expected = readRegion(reference.memory, ACTIVATIONS + gate.output, total)
+				const actual = readRegion(compiled.memory, ACTIVATIONS + gate.output, total)
+				expect(matchesBits(expected, actual)).toBe(true)
+				const oracle = computeGateReference(compiled.memory, ACTIVATIONS, gate)
+				expect(computeRelativeError(oracle, actual)).toBeLessThan(1e-4)
+			})
+		}
+	}
+
+	it('fails the bound and the bits when the gate reads its rows one element late', () => {
+		const gate = requireValue(GATE_COMMANDS[0])
+		const total = gate.count * gate.width
+		const reference = createContext({ compiled: false })
+		const compiled = createContext()
+		new Kernel(reference).gate(gate, 0, total)
+		const instance = new WebAssembly.Instance(requireValue(compiled.module), {
+			env: { memory: compiled.memory, exp: Math.exp },
+		})
+		const values = buildGateArguments(compiled, gate)
+		readExport(instance, 'gate')(...values.with(0, (values[0] ?? 0) + 4), 0, total)
+		const expected = readRegion(reference.memory, ACTIVATIONS + gate.output, total)
+		const actual = readRegion(compiled.memory, ACTIVATIONS + gate.output, total)
+		expect(matchesBits(expected, actual)).toBe(false)
+		const oracle = computeGateReference(compiled.memory, ACTIVATIONS, gate)
+		expect(computeRelativeError(oracle, actual)).toBeGreaterThan(1e-4)
+	})
+
+	it('writes the same bits whether one call or two shares run the items', () => {
+		for (const strict of [true, false]) {
+			const gate = requireValue(GATE_COMMANDS[0])
+			const total = gate.count * gate.width
+			const whole = createContext({ strict })
+			const split = createContext({ strict })
+			new Kernel(whole).gate(gate, 0, total)
+			const kernel = new Kernel(split)
+			kernel.gate(gate, 0, 2_501)
+			kernel.gate(gate, 2_501, total)
+			expect(
+				matchesBits(
+					readRegion(whole.memory, ACTIVATIONS + gate.output, total),
+					readRegion(split.memory, ACTIVATIONS + gate.output, total),
+				),
+			).toBe(true)
+		}
+	})
+
+	it('leaves every product outside its share as it was', () => {
+		const gate = requireValue(GATE_COMMANDS[0])
+		const context = createContext()
+		const before = readRegion(context.memory, ACTIVATIONS + gate.output, 400)
+		new Kernel(context).gate(gate, 100, 300)
+		const after = readRegion(context.memory, ACTIVATIONS + gate.output, 400)
+		expect(matchesBits(after.subarray(0, 100), before.subarray(0, 100))).toBe(true)
+		expect(matchesBits(after.subarray(300), before.subarray(300))).toBe(true)
+		expect(matchesBits(after.subarray(100, 300), before.subarray(100, 300))).toBe(false)
 	})
 })

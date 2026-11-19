@@ -13,6 +13,7 @@ const ACTIVATIONS = computeActivationOffset(TEST_ARCHITECTURE, 48)
 const ATTENTION = ACTIVATIONS + 48 * computeProjection(TEST_ARCHITECTURE)
 const MULTIPLY = { weight: 0, rows: 37, columns: 64, input: 0, output: 4096, count: 37 }
 const ATTEND = { layer: 1, count: 5, past: 7 }
+const GATE = { input: 18_000, output: 30_000, width: 160, count: 37 }
 
 // A page shares memory with workers only when its document arrives with the
 // Cross-Origin-Opener-Policy and Cross-Origin-Embedder-Policy headers that make it
@@ -63,9 +64,17 @@ describe('WebThreadHost', () => {
 			for (const executed of [executor, serial]) {
 				executed.multiply(MULTIPLY)
 				executed.attend(ATTEND)
+				executed.gate(GATE)
 			}
 			const products = 37 * 37
 			const outputs = 5 * TEST_ARCHITECTURE.dimension
+			const gated = GATE.count * GATE.width
+			expect(
+				matchesBits(
+					readRegion(threaded.memory, ACTIVATIONS + GATE.output, gated),
+					readRegion(single.memory, ACTIVATIONS + GATE.output, gated),
+				),
+			).toBe(true)
 			expect(
 				matchesBits(
 					readRegion(threaded.memory, ACTIVATIONS + 4096, products),

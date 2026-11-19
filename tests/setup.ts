@@ -9,6 +9,7 @@ import type {
 	Architecture,
 	ExecutorContext,
 	ExecutorInterface,
+	GateCommand,
 	GGUFFormat,
 	MultiplyCommand,
 	ThreadContext,
@@ -1140,6 +1141,41 @@ export const MULTIPLY_SHAPES: readonly MultiplyShape[] = Object.freeze([
 	{ rows: 160, columns: 64, count: 48 },
 ])
 
+/**
+ * Lists the gate commands the exactness proofs run on `TEST_ARCHITECTURE` at a limit of 48: the
+ * block's width over a token count past one tile, an odd width whose items are no multiple of 16, a
+ * single item, and a full limit of rows. Each product region sits past its gate and up rows.
+ */
+export const GATE_COMMANDS: readonly GateCommand[] = Object.freeze([
+	{ input: 0, output: 12_000, width: 160, count: 37 },
+	{ input: 64, output: 4096, width: 37, count: 5 },
+	{ input: 0, output: 16, width: 1, count: 1 },
+	{ input: 0, output: 16_000, width: 160, count: 48 },
+])
+
+/**
+ * Computes the products a gate command writes, from the gate and up rows a memory holds, through
+ * `gateReference` in double precision, then rounded to single precision.
+ *
+ * @param memory - The memory the gate reads
+ * @param activations - The element offset of the memory's activations
+ * @param command - The gate command
+ * @returns The products, `command.count` rows of `command.width` values
+ */
+export function computeGateReference(
+	memory: WebAssembly.Memory,
+	activations: number,
+	command: GateCommand,
+): Float32Array<ArrayBuffer> {
+	const { input, width, count } = command
+	return Float32Array.from(
+		Array.from({ length: count }, (_, token) => {
+			const row = readRegion(memory, activations + input + 2 * token * width, 2 * width)
+			return gateReference(Array.from(row.subarray(0, width)), Array.from(row.subarray(width)))
+		}).flat(),
+	)
+}
+
 /** Holds SmolLM2-135M's decoder shape, as its GGUF metadata records it. */
 export const SMOLLM_ARCHITECTURE: Architecture = Object.freeze({
 	dimension: 576,
@@ -1225,15 +1261,15 @@ export function matchesBits(left: Float32Array, right: Float32Array): boolean {
 
 /**
  * Executes the kernel calls of one forward through every layer of a shape: per layer, the fused
- * projection, the attention pass, the output projection, the gate and up projection, and the down
- * projection, over `count` tokens after `past` cached ones.
+ * projection, the attention pass, the output projection, the gate and up projection, the SwiGLU
+ * gate, and the down projection, over `count` tokens after `past` cached ones.
  *
  * @remarks
  * The weights sit at their canonical offsets: the embedding, then each block's norm gain, fused
  * projection, output projection, norm gain, gate and up matrices, and down matrix. The activations
  * hold the projection rows, the attention rows, the residual rows, the normed rows, the gate and up
- * rows, and the product rows, `limit` rows each. Norms, rotation, and SiLU, which run on the calling
- * thread in a forward, are left out.
+ * rows, and the product rows, `limit` rows each. Norms, rotation, and the residual sums, which run
+ * on the calling thread in a forward, are left out.
  */
 export function executeForward(
 	executor: ExecutorInterface,
@@ -1280,6 +1316,7 @@ export function executeForward(
 			output: gate,
 			count,
 		})
+		executor.gate({ input: gate, output: product, width, count })
 		executor.multiply({
 			weight: down,
 			rows: dimension,
@@ -1320,10 +1357,11 @@ export interface HeadFixture {
 	readonly weights: HeadWeights
 }
 
-/** Pairs an executor that delegates to a real one with the recorder of its multiplies. */
+/** Pairs an executor that delegates to a real one with the recorders of its multiplies and gates. */
 export interface RecordingExecutor {
 	readonly executor: ExecutorInterface
 	readonly multiplies: RecorderInterface<readonly [MultiplyCommand]>
+	readonly gates: RecorderInterface<readonly [GateCommand]>
 }
 
 /** Holds the parameters of the P2 probe's two heads, as its `heads.bin` stores them. */
@@ -1556,6 +1594,20 @@ export function rotateReference(
 }
 
 /**
+ * Applies the SwiGLU gate of a Llama feed-forward block: each gate value times its sigmoid, times
+ * the up value beside it, `gate / (1 + e^-gate) * up`, in double precision.
+ *
+ * @param gates - The gate projection's values
+ * @param ups - The up projection's values, one per gate value
+ * @returns The gated products
+ */
+export function gateReference(gates: readonly number[], ups: readonly number[]): readonly number[] {
+	return gates.map(
+		(element, index) => (element / (1 + Math.exp(-element))) * (ups[index] ?? Number.NaN),
+	)
+}
+
+/**
  * Computes causal grouped-query attention for every token: each query head attends its key-value
  * group at positions 0 to its own, with a softmax over scaled dot products.
  *
@@ -1646,10 +1698,9 @@ export function computeReferenceLayer(
 	const down = readTinyTensor(weights, `${prefix}mlp.down_proj.weight`)
 	return mixed.map((state) => {
 		const input = scaleReference(state, feedforward, epsilon)
-		const gates = multiplyReference(gate, width, input)
-		const ups = multiplyReference(up, width, input)
-		const product = gates.map(
-			(element, index) => (element / (1 + Math.exp(-element))) * (ups[index] ?? Number.NaN),
+		const product = gateReference(
+			multiplyReference(gate, width, input),
+			multiplyReference(up, width, input),
 		)
 		const projected = multiplyReference(down, dimension, product)
 		return state.map((element, index) => element + (projected[index] ?? Number.NaN))
@@ -1743,18 +1794,19 @@ export function computeReferenceDistribution(
 }
 
 /**
- * Creates an executor that records each multiply, calls a hook with the count so far, and delegates
- * every call to a real executor.
+ * Creates an executor that records each multiply and each gate, calls a hook with the multiplies so
+ * far, and delegates every call to a real executor.
  *
  * @param inner - The real executor
  * @param hook - Called after each multiply is recorded, before it runs
- * @returns The recording executor and its recorder
+ * @returns The recording executor and its recorders
  */
 export function createRecordingExecutor(
 	inner: ExecutorInterface,
 	hook?: (count: number) => void,
 ): RecordingExecutor {
 	const multiplies = createRecorder<readonly [MultiplyCommand]>()
+	const gates = createRecorder<readonly [GateCommand]>()
 	return {
 		executor: {
 			get shared() {
@@ -1767,9 +1819,14 @@ export function createRecordingExecutor(
 				inner.multiply(command)
 			},
 			attend: (command) => inner.attend(command),
+			gate: (command: GateCommand) => {
+				gates.handler(command)
+				inner.gate(command)
+			},
 			destroy: async () => inner.destroy(),
 		},
 		multiplies,
+		gates,
 	}
 }
 

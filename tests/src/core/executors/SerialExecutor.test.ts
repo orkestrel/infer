@@ -13,6 +13,8 @@ const ACTIVATIONS = computeActivationOffset(TEST_ARCHITECTURE, 48)
 const ATTENTION = ACTIVATIONS + 48 * computeProjection(TEST_ARCHITECTURE)
 const MULTIPLY = { weight: 0, rows: 37, columns: 64, input: 0, output: 4096, count: 37 }
 const ATTEND = { layer: 1, count: 5, past: 7 }
+const GATE = { input: 0, output: 12_000, width: 160, count: 37 }
+const PRODUCTS = GATE.count * GATE.width
 
 describe('SerialExecutor', () => {
 	it('needs no shared memory', () => {
@@ -26,9 +28,17 @@ describe('SerialExecutor', () => {
 		await executor.start(context)
 		executor.multiply(MULTIPLY)
 		executor.attend(ATTEND)
+		executor.gate(GATE)
 		const kernel = new Kernel(twin)
 		kernel.multiply(MULTIPLY, 0, MULTIPLY.rows)
 		kernel.attend(ATTEND, 0, ATTEND.count * TEST_ARCHITECTURE.queries)
+		kernel.gate(GATE, 0, PRODUCTS)
+		expect(
+			matchesBits(
+				readRegion(context.memory, ACTIVATIONS + GATE.output, PRODUCTS),
+				readRegion(twin.memory, ACTIVATIONS + GATE.output, PRODUCTS),
+			),
+		).toBe(true)
 		const products = 37 * 37
 		const outputs = 5 * TEST_ARCHITECTURE.dimension
 		expect(
@@ -69,6 +79,7 @@ describe('SerialExecutor', () => {
 		const executor = new SerialExecutor()
 		expect(captureError(() => executor.multiply(MULTIPLY))).toMatchObject({ code: 'ARGUMENT' })
 		expect(captureError(() => executor.attend(ATTEND))).toMatchObject({ code: 'ARGUMENT' })
+		expect(captureError(() => executor.gate(GATE))).toMatchObject({ code: 'ARGUMENT' })
 		await executor.start(createContext())
 		await expect(executor.start(createContext())).rejects.toMatchObject({ code: 'ARGUMENT' })
 		await executor.destroy()
@@ -93,6 +104,7 @@ describe('SerialExecutor', () => {
 		await executor.destroy()
 		expect(captureError(() => executor.multiply(MULTIPLY))).toMatchObject({ code: 'DESTROYED' })
 		expect(captureError(() => executor.attend(ATTEND))).toMatchObject({ code: 'DESTROYED' })
+		expect(captureError(() => executor.gate(GATE))).toMatchObject({ code: 'DESTROYED' })
 		await expect(executor.start(createContext())).rejects.toMatchObject({ code: 'DESTROYED' })
 	})
 })

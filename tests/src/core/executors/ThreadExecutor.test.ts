@@ -19,6 +19,7 @@ const ACTIVATIONS = computeActivationOffset(TEST_ARCHITECTURE, 48)
 const ATTENTION = ACTIVATIONS + 48 * computeProjection(TEST_ARCHITECTURE)
 const MULTIPLY = { weight: 0, rows: 37, columns: 64, input: 0, output: 4096, count: 37 }
 const ATTEND = { layer: 1, count: 5, past: 7 }
+const GATE = { input: 0, output: 12_000, width: 160, count: 37 }
 
 // The proofs that run real workers live beside each host face: tests/src/server/hosts and
 // tests/src/browser/hosts. Here, an inert host drives the paths that never dispatch to a worker.
@@ -56,6 +57,7 @@ describe('ThreadExecutor', () => {
 			context: { ready: 0, size: 2 },
 		})
 		expect(captureError(() => executor.attend(ATTEND))).toMatchObject({ code: 'THREAD' })
+		expect(captureError(() => executor.gate(GATE))).toMatchObject({ code: 'THREAD' })
 		await executor.destroy()
 	})
 
@@ -76,11 +78,20 @@ describe('ThreadExecutor', () => {
 		await executor.start(context)
 		executor.multiply(MULTIPLY)
 		executor.attend(ATTEND)
+		executor.gate(GATE)
 		const serial = new SerialExecutor()
 		await serial.start(twin)
 		serial.multiply(MULTIPLY)
 		serial.attend(ATTEND)
+		serial.gate(GATE)
 		expect(fixture.starts.count).toBe(0)
+		const products = GATE.count * GATE.width
+		expect(
+			matchesBits(
+				readRegion(context.memory, ACTIVATIONS + GATE.output, products),
+				readRegion(twin.memory, ACTIVATIONS + GATE.output, products),
+			),
+		).toBe(true)
 		const length = 5 * TEST_ARCHITECTURE.dimension
 		expect(
 			matchesBits(
@@ -121,6 +132,7 @@ describe('ThreadExecutor', () => {
 		expect(fixture.destroys.count).toBe(1)
 		expect(captureError(() => executor.multiply(MULTIPLY))).toMatchObject({ code: 'DESTROYED' })
 		expect(captureError(() => executor.attend(ATTEND))).toMatchObject({ code: 'DESTROYED' })
+		expect(captureError(() => executor.gate(GATE))).toMatchObject({ code: 'DESTROYED' })
 		await expect(executor.start(createContext({ shared: true }))).rejects.toMatchObject({
 			code: 'DESTROYED',
 		})

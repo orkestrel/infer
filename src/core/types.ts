@@ -542,12 +542,37 @@ export interface AttendCommand {
 }
 
 /**
+ * Describes one SwiGLU gate the executor splits across its threads by element.
+ *
+ * @remarks
+ * `input` and `output` are element offsets into the memory's activations. The gate reads `count`
+ * rows of `2 * width` elements, each row's gate values and then its up values, and writes `count`
+ * rows of `width` elements: `gate / (1 + exp(-gate)) * up`, in double precision, stored in single
+ * precision.
+ *
+ * @example
+ * ```ts
+ * executor.gate({ input: 3072, output: 9216, width: 1536, count: 16 })
+ * ```
+ */
+export interface GateCommand {
+	/** Holds the element offset of the gate and up activation rows. */
+	readonly input: number
+	/** Holds the element offset of the gated product rows. */
+	readonly output: number
+	/** Holds the number of gate values in one row, which is the output width. */
+	readonly width: number
+	/** Holds the number of activation rows. */
+	readonly count: number
+}
+
+/**
  * Runs the forward's kernels over one WebAssembly memory, on one thread or across several.
  *
  * @remarks
  * The thread seam. `src/core` ships a one-thread executor and an executor that runs the shared-memory
- * protocol over a `ThreadHostInterface`, which each host face implements. `multiply` and `attend`
- * return once every share has finished, so the forward runs its steps in order. `destroy` releases
+ * protocol over a `ThreadHostInterface`, which each host face implements. `multiply`, `attend`, and
+ * `gate` return once every share has finished, so the forward runs its steps in order. `destroy` releases
  * every thread; a later call rejects or throws with the `DESTROYED` code.
  *
  * @example
@@ -580,6 +605,12 @@ export interface ExecutorInterface {
 	 * @param command - The attention pass to run
 	 */
 	attend(command: AttendCommand): void
+	/**
+	 * Runs a SwiGLU gate, one share of elements per thread, and returns when every share is done.
+	 *
+	 * @param command - The gate to run
+	 */
+	gate(command: GateCommand): void
 	/** Stops every thread and releases it. */
 	destroy(): Promise<void>
 }

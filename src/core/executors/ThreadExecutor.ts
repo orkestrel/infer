@@ -2,13 +2,21 @@ import type {
 	AttendCommand,
 	ExecutorContext,
 	ExecutorInterface,
+	GateCommand,
 	MultiplyCommand,
 	ThreadHostInterface,
 } from '../types.js'
-import { CONTROL_SLOTS, KERNEL_BAND, THREAD_OPCODES, THREAD_TIMEOUT } from '../constants.js'
+import {
+	CONTROL_SLOTS,
+	KERNEL_BAND,
+	MEMORY_ALIGNMENT,
+	THREAD_OPCODES,
+	THREAD_TIMEOUT,
+} from '../constants.js'
 import { LearnError } from '../errors.js'
 import {
 	buildAttendArguments,
+	buildGateArguments,
 	buildMultiplyArguments,
 	checkSignal,
 	computeShare,
@@ -22,8 +30,9 @@ import { Kernel } from '../kernels/Kernel.js'
  * @remarks
  * The executor owns its host: `start` starts the host's workers on the context and a control buffer
  * the executor holds, and `destroy` stops them and destroys the host. Each `multiply` hands every
- * worker a share of whole two-row bands of weight rows, and each `attend` a share of the items, then
- * blocks the calling thread through the host's `wait` until every share is done. A share that throws
+ * worker a share of whole two-row bands of weight rows, each `attend` a share of the items, and each
+ * `gate` a share of whole runs of `MEMORY_ALIGNMENT` elements, then blocks the calling thread
+ * through the host's `wait` until every share is done. A share that throws
  * on its worker fails the call with the `THREAD` code, as does a call made while not every worker is
  * running, and a call whose shares miss `THREAD_TIMEOUT`. A context with no compiled module runs the
  * TypeScript reference kernels on the calling thread and starts no worker. Construction refuses a
@@ -134,6 +143,25 @@ export class ThreadExecutor implements ExecutorInterface {
 		if (kernel.context.module === undefined) kernel.attend(command, 0, total)
 		else {
 			this.#dispatch(THREAD_OPCODES.attend, buildAttendArguments(kernel.context, command), total, 1)
+		}
+	}
+
+	/**
+	 * Runs a SwiGLU gate, one share of elements per worker, and returns when every share is done.
+	 *
+	 * @param command - The gate to run
+	 */
+	gate(command: GateCommand): void {
+		const kernel = this.#require()
+		const total = command.count * command.width
+		if (kernel.context.module === undefined) kernel.gate(command, 0, total)
+		else {
+			this.#dispatch(
+				THREAD_OPCODES.gate,
+				buildGateArguments(kernel.context, command),
+				total,
+				MEMORY_ALIGNMENT,
+			)
 		}
 	}
 

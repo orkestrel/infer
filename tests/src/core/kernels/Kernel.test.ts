@@ -1,5 +1,5 @@
 import { captureError, requireValue } from '@orkestrel/test'
-import { compileKernel, computeActivationOffset, Kernel, multiplyRows } from '@src/core'
+import { compileKernel, computeActivationOffset, gateRows, Kernel, multiplyRows } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { createContext, matchesBits, readRegion, TEST_ARCHITECTURE } from '../../../setup.js'
 
@@ -33,6 +33,16 @@ describe('Kernel', () => {
 		const pass = { layer: 0, count: 2, past: 0 }
 		expect(captureError(() => kernel.attend(pass, 0, 9))).toMatchObject({ code: 'ARGUMENT' })
 		expect(() => kernel.attend(pass, 0, 8)).not.toThrow()
+		const gate = { input: 0, output: 64, width: 4, count: 3 }
+		expect(captureError(() => kernel.gate(gate, 0, 13))).toMatchObject({ code: 'ARGUMENT' })
+		expect(captureError(() => kernel.gate(gate, 5, 4))).toMatchObject({ code: 'ARGUMENT' })
+		expect(() => kernel.gate(gate, 0, 12)).not.toThrow()
+	})
+
+	it('refuses a gate the memory cannot hold before it runs', () => {
+		const kernel = new Kernel(createContext())
+		const gate = { input: 2 ** 30, output: 0, width: 4, count: 1 }
+		expect(captureError(() => kernel.gate(gate, 0, 4))).toMatchObject({ code: 'ARGUMENT' })
 	})
 
 	it('runs the TypeScript reference when the context carries no module', () => {
@@ -46,6 +56,15 @@ describe('Kernel', () => {
 			matchesBits(
 				readRegion(context.memory, activations + 64, 15),
 				readRegion(twin.memory, activations + 64, 15),
+			),
+		).toBe(true)
+		const gate = { input: 128, output: 512, width: 6, count: 3 }
+		new Kernel(context).gate(gate, 0, 18)
+		gateRows(twin.memory, true, (activations + 128) * 4, (activations + 512) * 4, 6, 0, 18)
+		expect(
+			matchesBits(
+				readRegion(context.memory, activations + 512, 18),
+				readRegion(twin.memory, activations + 512, 18),
 			),
 		).toBe(true)
 	})

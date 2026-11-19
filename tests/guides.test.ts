@@ -55,6 +55,7 @@ const FENCE_LINES: readonly string[] = Object.freeze([
 	'const file = buildGGUF(metadata, tensors, data)',
 	'first === second // false: the option order is the label order',
 	'executor.attend({ layer: 0, count: 4, past: 0 })',
+	'executor.gate({ input: 256, output: 1024, width: 32, count: 4 })',
 ])
 
 await new GuideCommand({
@@ -531,29 +532,36 @@ await new GuideCommand({
 			expect(first === second).toBe(false)
 		})
 
-		it('runs a multiply and an attention pass across Node workers to the serial bits', async () => {
+		it('runs a multiply, an attention pass, and a gate across Node workers to the serial bits', async () => {
 			const CONTEXT = createContext({ shared: true })
 			const reference = createContext({ shared: false })
 			const executor = createThreadExecutor(createNodeThreadHost({ size: 2 }))
 			const serial = createSerialExecutor()
 			const multiply = { weight: 0, rows: 64, columns: 64, input: 0, output: 256, count: 4 }
 			const attend = { layer: 0, count: 4, past: 0 }
+			const gate = { input: 256, output: 1024, width: 32, count: 4 }
 			const activations = computeActivationOffset(TEST_ARCHITECTURE, 48)
 			const attended = activations + 48 * computeProjection(TEST_ARCHITECTURE)
 			const before = readRegion(CONTEXT.memory, activations + 256, 4 * 64)
+			const ungated = readRegion(CONTEXT.memory, activations + 1024, 4 * 32)
 			try {
 				await executor.start(CONTEXT)
 				executor.multiply({ weight: 0, rows: 64, columns: 64, input: 0, output: 256, count: 4 })
 				executor.attend({ layer: 0, count: 4, past: 0 })
+				executor.gate({ input: 256, output: 1024, width: 32, count: 4 })
 				await serial.start(reference)
 				serial.multiply(multiply)
 				serial.attend(attend)
+				serial.gate(gate)
 				const product = readRegion(CONTEXT.memory, activations + 256, 4 * 64)
 				expect(product).not.toStrictEqual(before)
 				expect(product).toStrictEqual(readRegion(reference.memory, activations + 256, 4 * 64))
 				expect(readRegion(CONTEXT.memory, attended, 4 * 64)).toStrictEqual(
 					readRegion(reference.memory, attended, 4 * 64),
 				)
+				const gated = readRegion(CONTEXT.memory, activations + 1024, 4 * 32)
+				expect(gated).not.toStrictEqual(ungated)
+				expect(gated).toStrictEqual(readRegion(reference.memory, activations + 1024, 4 * 32))
 			} finally {
 				await executor.destroy()
 				await serial.destroy()

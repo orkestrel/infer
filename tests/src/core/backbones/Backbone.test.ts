@@ -72,15 +72,22 @@ describe('Backbone', () => {
 		}
 	})
 
-	it('runs one forward per block it reads: four projections per block', async () => {
+	it('runs one forward per block it reads: four projections and one gate per block', async () => {
 		const recording = createRecordingExecutor(new SerialExecutor())
 		const backbone = await createBackbone(new MemorySource(BASE), recording.executor, { limit: 16 })
 		onTestFinished(() => backbone.destroy())
 		await backbone.embed(STATES[1] ?? [], 2)
 		expect(recording.multiplies.count).toBe(8)
+		expect(recording.gates.count).toBe(2)
 		await backbone.embed(STATES[1] ?? [], 3)
 		expect(recording.multiplies.count).toBe(20)
+		expect(recording.gates.count).toBe(5)
 		expect(recording.multiplies.calls.every(([command]) => command.count === 5)).toBe(true)
+		expect(
+			recording.gates.calls.every(
+				([command]) => command.count === 5 && command.width === TINY_ARCHITECTURE.width,
+			),
+		).toBe(true)
 	})
 
 	it('pools by the mean of every token, not the last token alone', async () => {

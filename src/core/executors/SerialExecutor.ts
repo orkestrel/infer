@@ -2,6 +2,7 @@ import type {
 	AttendCommand,
 	ExecutorContext,
 	ExecutorInterface,
+	GateCommand,
 	MultiplyCommand,
 } from '../types.js'
 import { LearnError } from '../errors.js'
@@ -15,8 +16,8 @@ import { Kernel } from '../kernels/Kernel.js'
  * The one-thread executor `src/core` ships, so a forward runs on any host with no host face. It runs
  * the context's compiled SIMD module when the context carries one, and the TypeScript reference
  * kernels otherwise. `start` binds one context; a second `start` throws with the `ARGUMENT` code.
- * `multiply` and `attend` before `start` throw with the `ARGUMENT` code, and every call after
- * `destroy` with the `DESTROYED` code.
+ * `multiply`, `attend`, and `gate` before `start` throw with the `ARGUMENT` code, and every call
+ * after `destroy` with the `DESTROYED` code.
  *
  * @example
  * ```ts
@@ -69,6 +70,15 @@ export class SerialExecutor implements ExecutorInterface {
 	attend(command: AttendCommand): void {
 		const kernel = this.#require()
 		kernel.attend(command, 0, command.count * kernel.context.architecture.queries)
+	}
+
+	/**
+	 * Runs a SwiGLU gate over every element on the calling thread.
+	 *
+	 * @param command - The gate to run
+	 */
+	gate(command: GateCommand): void {
+		this.#require().gate(command, 0, command.count * command.width)
 	}
 
 	/** Releases the kernel; a second call does nothing. */

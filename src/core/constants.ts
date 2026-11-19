@@ -150,6 +150,21 @@ export const GGUF_ELEMENT_BYTES = Object.freeze({
 } as const)
 
 /**
+ * Holds whether the host stores typed array elements little-endian.
+ *
+ * @remarks
+ * The module reads it from the bytes of one `Uint16Array` element when it loads. `widenTensor`
+ * reads 16-bit values through a `Uint16Array` view only when it is `true`, because a GGUF file
+ * stores them little-endian and a typed array reads in the host's order.
+ *
+ * @example
+ * ```ts
+ * LITTLE_ENDIAN // true on x86-64 and on ARM64
+ * ```
+ */
+export const LITTLE_ENDIAN = new Uint8Array(Uint16Array.of(1).buffer)[0] === 1
+
+/**
  * Maps each fixed-width GGUF metadata encoding to the bytes one value occupies.
  *
  * @remarks
@@ -600,6 +615,7 @@ export const WASM_OPCODES = Object.freeze({
 	select: 0x1b,
 	localGet: 0x20,
 	localSet: 0x21,
+	f32Load: 0x2a,
 	f32Store: 0x38,
 	i32Const: 0x41,
 	i64Const: 0x42,
@@ -620,6 +636,7 @@ export const WASM_OPCODES = Object.freeze({
 	f32Add: 0x92,
 	f32Mul: 0x94,
 	f32Max: 0x97,
+	f64Neg: 0x9a,
 	f64Floor: 0x9c,
 	f64Sqrt: 0x9f,
 	f64Add: 0xa0,
@@ -751,6 +768,33 @@ export const ATTEND_LOCALS = Object.freeze({
 	weight: 31,
 	sum: 32,
 	splat: 33,
+} as const)
+
+/**
+ * Maps each parameter and local of the kernel's `gate` function to its local index.
+ *
+ * @remarks
+ * The parameters come first, in the export's order: the input and output byte addresses, then
+ * `width` and the share's `start` and `end` items, where an item is a row times `width` plus a
+ * lane. Four `i32` locals follow: the item, its row, the byte address of its gate value, and the
+ * byte width of one half row. One `f64` local holds the gate value.
+ *
+ * @example
+ * ```ts
+ * GATE_LOCALS.value // 9
+ * ```
+ */
+export const GATE_LOCALS = Object.freeze({
+	input: 0,
+	output: 1,
+	width: 2,
+	start: 3,
+	end: 4,
+	item: 5,
+	token: 6,
+	address: 7,
+	stride: 8,
+	value: 9,
 } as const)
 
 /**
@@ -953,7 +997,7 @@ export const CONTROL_SLOTS = Object.freeze({
  *
  * @remarks
  * `multiply` runs the kernel's `multiply` export over the worker's share, `attend` runs its `attend`
- * export, and `stop` ends the worker's command loop.
+ * export, `gate` runs its `gate` export, and `stop` ends the worker's command loop.
  *
  * @example
  * ```ts
@@ -964,6 +1008,7 @@ export const THREAD_OPCODES = Object.freeze({
 	multiply: 1,
 	attend: 2,
 	stop: 3,
+	gate: 4,
 } as const)
 
 /**
@@ -984,8 +1029,8 @@ export const THREAD_TIMEOUT = 60_000
  * the bundle would differ between the `.ts` source tree and the built `.js` output. Each host face
  * appends one bootstrap line that hands the first message to `serveThread`. The program imports
  * nothing: it instantiates the kernel module over the shared memory, counts itself into the
- * control's `ready` slot, reports ready, and serves commands until `stop`, calling the `multiply` or
- * `attend` export over the share bounds its slots name. It reads the generation before it reports
+ * control's `ready` slot, reports ready, and serves commands until `stop`, calling the `multiply`,
+ * `attend`, or `gate` export over the share bounds its slots name. It reads the generation before it reports
  * ready, so a command sent the moment every worker is ready is never missed.
  *
  * @example
@@ -1017,7 +1062,7 @@ export const THREAD_PROGRAM = `function serveThread(setup, post) {
 				const values = []
 				const arity = Atomics.load(control, ${CONTROL_SLOTS.arity})
 				for (let slot = 0; slot < arity; slot += 1) values.push(Atomics.load(control, ${CONTROL_SLOTS.arguments} + slot))
-				kernel[opcode === ${THREAD_OPCODES.multiply} ? 'multiply' : 'attend'](...values, start, end)
+				kernel[opcode === ${THREAD_OPCODES.multiply} ? 'multiply' : opcode === ${THREAD_OPCODES.attend} ? 'attend' : 'gate'](...values, start, end)
 			} catch {
 				Atomics.compareExchange(control, ${CONTROL_SLOTS.fault}, 0, setup.index + 1)
 			}

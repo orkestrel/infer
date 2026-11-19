@@ -69,6 +69,7 @@ import {
 	widenTensor,
 	attendRows,
 	buildAttendArguments,
+	buildGateArguments,
 	buildKernel,
 	buildMultiplyArguments,
 	checkContext,
@@ -106,6 +107,8 @@ import {
 	EXPONENTIAL_OVERFLOW,
 	EXPONENTIAL_UNDERFLOW,
 	exponentiate,
+	gateRows,
+	LITTLE_ENDIAN,
 	MEMORY_ALIGNMENT,
 	matchesCount,
 	matchesReady,
@@ -408,6 +411,22 @@ describe('widenTensor', () => {
 		expect(Array.from(widenTensor(Uint8Array.of(0x00, 0x3c, 0x00, 0x38), 'F16'))).toStrictEqual([
 			1, 0.5,
 		])
+	})
+
+	it('widens BF16 and F16 to the same values from an even and an odd byte offset', () => {
+		expect(LITTLE_ENDIAN).toBe(new DataView(Uint16Array.of(1).buffer).getUint16(0, true) === 1)
+		const values = buildFixtureValues(4, 33)
+		for (const format of ['BF16', 'F16'] as const) {
+			const encoded = encodeFixtureValues(values, format)
+			const even = new Uint8Array(encoded.length + 2)
+			even.set(encoded, 2)
+			const odd = new Uint8Array(encoded.length + 1)
+			odd.set(encoded, 1)
+			const expected = widenTensor(Uint8Array.from(encoded), format)
+			expect(Array.from(expected)).toStrictEqual(values)
+			expect(widenTensor(even.subarray(2), format)).toStrictEqual(expected)
+			expect(widenTensor(odd.subarray(1), format)).toStrictEqual(expected)
+		}
 	})
 
 	it('reads F32 little-endian from an unaligned view', () => {
@@ -1702,6 +1721,41 @@ describe('attendRows', () => {
 	})
 })
 
+describe('gateRows', () => {
+	it('gates each row of a share by its own gate and up values, and leaves the rest', () => {
+		const memory = createMemory(TEST_ARCHITECTURE, 8, false)
+		const view = new Float32Array(memory.buffer)
+		view.set([0, 1, 4, 3, -2, 0.5, 2, -1], 100)
+		view.set([99, 99, 99, 99], 200)
+		gateRows(memory, true, 400, 800, 2, 1, 3)
+		const share = readRegion(memory, 200, 4)
+		expect(share[0]).toBe(99)
+		expect(share[1]).toBeCloseTo((3 * Math.E) / (1 + Math.E), 6)
+		expect(share[2]).toBeCloseTo((-4 * Math.exp(-2)) / (1 + Math.exp(-2)), 6)
+		expect(share[3]).toBe(99)
+		gateRows(memory, false, 400, 800, 2, 0, 1)
+		expect(readRegion(memory, 200, 1)).toStrictEqual(new Float32Array([0]))
+	})
+
+	it('writes the bits of the inline loop it replaced in the backbone, in both modes', () => {
+		for (const strict of [true, false]) {
+			const memory = createMemory(TEST_ARCHITECTURE, 8, false)
+			const view = new Float32Array(memory.buffer)
+			const rows = Float32Array.from({ length: 60 }, (_, index) => Math.sin(index * 0.7) * 6)
+			view.set(rows, 100)
+			gateRows(memory, strict, 400, 1600, 10, 0, 30)
+			const products = Float32Array.from({ length: 30 }, (_, index) => {
+				const token = Math.floor(index / 10)
+				const row = 100 + token * 2 * 10 + index - token * 10
+				const gate = view[row] ?? 0
+				const exponential = strict ? exponentiate(-gate) : Math.exp(-gate)
+				return (gate / (1 + exponential)) * (view[row + 10] ?? 0)
+			})
+			expect(readRegion(memory, 400, 30)).toStrictEqual(products)
+		}
+	})
+})
+
 describe('checkContext', () => {
 	const context: ExecutorContext = createContext({ compiled: false, limit: 8 })
 
@@ -1848,6 +1902,47 @@ describe('buildAttendArguments', () => {
 			})
 		}
 		expect(() => buildAttendArguments(context, { layer: 0, count: 4, past: 4 })).not.toThrow()
+	})
+})
+
+describe('buildGateArguments', () => {
+	const context = createContext({ limit: 8 })
+	const activations = computeActivationOffset(TEST_ARCHITECTURE, 8)
+	const length = context.memory.buffer.byteLength / 4 - activations
+
+	it('resolves byte addresses from the activations and keeps the width', () => {
+		const command = { input: 8, output: 40, width: 4, count: 3 }
+		expect(buildGateArguments(context, command)).toStrictEqual([
+			(activations + 8) * 4,
+			(activations + 40) * 4,
+			4,
+		])
+	})
+
+	it('refuses sizes and offsets that are not integers', () => {
+		for (const command of [
+			{ input: 0, output: 0, width: 0, count: 1 },
+			{ input: 0, output: 0, width: 4, count: 0 },
+			{ input: -1, output: 0, width: 4, count: 1 },
+			{ input: 0, output: 0.5, width: 4, count: 1 },
+		]) {
+			expect(captureError(() => buildGateArguments(context, command))).toMatchObject({
+				code: 'ARGUMENT',
+			})
+		}
+	})
+
+	it('admits rows that end at the memory and refuses rows past it', () => {
+		const fits = { input: length - 8, output: length - 4, width: 4, count: 1 }
+		expect(() => buildGateArguments(context, fits)).not.toThrow()
+		for (const command of [
+			{ ...fits, input: length - 7 },
+			{ ...fits, output: length - 3 },
+		]) {
+			expect(captureError(() => buildGateArguments(context, command))).toMatchObject({
+				code: 'ARGUMENT',
+			})
+		}
 	})
 })
 
