@@ -22,3 +22,7 @@
 | 2026-11-19 | User: rewrite this repository freely | `user` | `tenets.md` |
 | 2026-11-19 | P1: limit, layers, and the output-parameter kernel | `opus`, Claude Opus 5.5 (Astra dark) | `research/probes.md` § P1 |
 | 2026-11-19 | The § Bindings amendment, written and reviewed in the scaffold session | Orchestrator of `@orkestrel/scaffold` | scaffold `55d6dd069` |
+| 2026-11-19 | User: add any `@orkestrel` package needed | `user` | `tenets.md` |
+| 2026-11-19 | User: run the fresh read on new ABCD and Taskmaster turns | `user` | `plan.md` § Sequence |
+| 2026-11-19 | U0: rebuild the workspace from `scaffold new` | Orchestrator | `983016e` |
+| 2026-11-19 | U0 gates | `verifier`, Claude Haiku 5.5 | `983016e` |

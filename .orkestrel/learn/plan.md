@@ -88,15 +88,6 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
   - A memory-study arm is a planned unit in Agent after Study 0.0.28 is pinned and its version cleanup lands.
   - Its labeler takes a sealed Study packet, not raw turns, at about 17 s per four-row request.
   - Coordinate with that session at each step.
-- **D5.** P2 drives Chromium. It needs `@orkestrel/browser` as a development dependency of this repository, on the user's word.
-- **D8.** The fresh read's corpus, by the user's choice:
-  - new turns from a public dialogue corpus, fetched into this repository's ignored scratch;
-  - excerpts Agent already holds.
-
-  Either one is labelled through a Study bundle.
-- **D6.** The packages' dependencies, on the user's word:
-  - `@orkestrel/learn` on `contract`, `abort`, and `agent`;
-  - `@orkestrel/train` on `learn`, `contract`, and `ndjson`.
 
 ## Deferred
 
@@ -122,14 +113,18 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
   - No package code exists yet.
 - **2026-11-19.** D1 landed in scaffold `55d6dd069`, unreleased.
 - **2026-11-19.** The agent session answered D4: its chat study asks no judge, its memory study can take an arm only as a planned unit, and its labeler needs a Study bundle. The seam check moves into U5, and the fresh read moves to the exit criterion's read.
-- **Next action:** P2 once the user rules D5, and U1 once the user rules D6.
+- **2026-11-19.**
+  - The user ruled that any `@orkestrel` package may be added, which closes D5 and D6.
+  - The user ruled that the fresh read uses new ABCD and Taskmaster turns, labelled through a Study bundle, which closes D8.
+  - U0 rebuilt this repository as a fresh scaffold 0.0.140 workspace with `src` core, browser, and server (`983016e`). Its gates are green.
+- **Next action:** P2.
 
 ## Sequence
 
 1. **P2, portability.**
    - Write the base and head files on Node, then read their decisions in Chromium.
    - Arms: strict against relaxed SIMD, an arithmetic exp against the host exp, and isolated against not isolated.
-2. **U1, learn types and errors** (D6).
+2. **U1, learn types and errors.**
 3. **U2, U3, and U4.** U4 waits on P2.
    - U2: GGUF and the header contracts.
    - U3: the tokenizer.
@@ -137,5 +132,5 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
 4. **U5, the forward, the head readout, and the judge.** Its tests prove the seam against `JudgeInterface` with real implementations, with a head arm and a constrained-readout arm.
 5. **U6, `@orkestrel/train`** (D2).
 6. **The consumer arm.** A memory-study arm in Agent, a planned unit in that repository (D4).
-7. **The fresh read.** The exit criterion's read, with the head's depth fixed before the run, on D8's corpus (D4).
+7. **The fresh read.** The exit criterion's read, with the head's depth fixed before the run, on new ABCD and Taskmaster turns that the training rows never held, labelled through a Study bundle (D4).
 8. **Audit and verify.** One falsify round on the integrated result, then the tree-wide gates.

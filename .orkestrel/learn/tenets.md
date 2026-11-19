@@ -12,4 +12,5 @@ The user's standing directives for this campaign, ruled on 2026-11-19.
 - **Names.**
   - The runtime is `@orkestrel/learn`, and the training package is `@orkestrel/train`.
   - Entity names follow `.claude/rules/names.md`, settled at the types unit.
+- **Dependencies.** Add any `@orkestrel` package a unit needs. Any other npm package still needs the user's word.
 - **The side packages stay light.** `reason`, `interpret`, `qualifier`, and `rater` stay consumer-side, never central.
