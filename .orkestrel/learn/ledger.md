@@ -36,3 +36,8 @@
 | 2026-11-19 | Gates and test runs | `verifier`, Claude Haiku 5.5 | `b2712c0` |
 | 2026-11-19 | U5: the forward, the head, and the judge | `opus`, Claude Opus 5.5 (Astra dark) | `5a59c57` |
 | 2026-11-19 | Adopting scaffold 0.0.142 | Orchestrator | `aeb28ed` |
+| 2026-11-19 | User: train in its own repository against a tarball pin of learn (D2) | `user` | `plan.md` § Repositories |
+| 2026-11-19 | Scaffolding the train repository and pinning learn | Orchestrator | train `2145a7e`, `bdc733e` |
+| 2026-11-19 | User: no Python anywhere, weights as data, interop with other trainers | `user` | `tenets.md` |
+| 2026-11-19 | U7: the publish chain, claim 3 in both hosts, and the yield proof | `opus`, Claude Opus 5.5 (Astra dark) | `fafeaa6` |
+| 2026-11-19 | Gates, test runs, and the parity expectation | Orchestrator, through the host lane | `fafeaa6` |

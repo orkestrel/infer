@@ -19,7 +19,7 @@ Ship two packages:
 ## Repositories
 
 - **`@orkestrel/learn`:** this repository. It has no remote, and it is rewritten under `tenets.md`.
-- **`@orkestrel/train`:** its home is open (D2).
+- **`@orkestrel/train`:** its own repository at `C:/Users/mikes/WebstormProjects/train`, with no remote, scaffolded on 0.0.142 (`2145a7e`). It develops against an uncommitted tarball pin of learn until learn publishes (D2).
 - **`@orkestrel/scaffold`** (`https://github.com/orkestrel/scaffold`): the § Bindings amendment (D1).
 - **`@orkestrel/agent`** (`https://github.com/orkestrel/agent`): the first consumer, through its triage study.
 
@@ -68,6 +68,7 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
 3. One base file and one head file give zero flipped decisions between Node and Chromium on a pinned reference set.
 4. The judge answers every `choice`, `score`, and `noul` question a head binds. It refuses the rest by key, and on abort carries the questions already answered.
 5. The trainer reproduces the cross-validated correction AUC of `research/probes.md` within 0.01 on the same rows.
+6. `importBase` reads every Llama checkpoint layout another trainer saves in Hugging Face's format: one file or an index of shards; F32, F16, or BF16; and a tied or untied output. It refuses any tensor no GGUF tensor maps, by name. The head file's format is documented field by field, so another trainer can write one.
 
 **Release bar.** A finding blocks a release when it flips a decision, breaks a face on its host, or breaks `JudgeInterface` conformance.
 
@@ -82,7 +83,6 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
 ## Open decisions
 
 - **D7.** The output-parameter exemption, which lets a kernel write a typed array its caller passes in. The scaffold session held it because it changes § Immutability. P1 measured it as free (0.971 to 0.997). Kernels need it only if an owning entity can't hold its own buffers, so the user rules on it when a unit shows that need.
-- **D2.** The home of `@orkestrel/train`. Its own repository depends on `@orkestrel/learn`, which the registry doesn't serve yet. So either it develops against a tarball pin of learn (`orkestrel-publish` § Fix a dependency before it publishes) until learn publishes, or it starts after learn's first release.
 - **D4.** The consumer arm and the fresh read need the agent session's resources.
   - Its chat study asks no judge.
   - A memory-study arm is a planned unit in Agent after Study 0.0.28 is pinned and its version cleanup lands.
@@ -95,7 +95,6 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
 | --- | --- |
 | Constrained option readout | U5's arm reads it above chance |
 | GGUF LoRA adapters | A fresh read misses while its AUC shows signal |
-| Initialization and pretraining | A consumer that no adoptable base serves |
 | Training checkpoints | A run long enough that resuming beats rerunning |
 | `Q8_0` storage | Browser transfer over budget |
 | WebGPU kernels | CPU workers miss the browser bar |
@@ -133,16 +132,24 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
   - U5 added the forward, the head, and the judge (`5a59c57`). On SmolLM2-135M, ` Paris` ranks first, layer-30 features sit within 1.677e-6 of round one, and the judge matches P2's decisions on 500 rows. One judge call at 75 tokens, depth 18, on 15 Node workers reads 129.4 ms against the 450 ms bar.
   - A `setTimeout(0)` yield between blocks cost 266.6 ms over 17 yields on Windows. A `MessageChannel` yield replaced it.
   - This repository adopted scaffold 0.0.142 (`aeb28ed`), whose server scope compiles under core's library. Every gate is green.
-- **Next action:** U6 waits on D2. Meanwhile run U7, the hardening before release.
+- **2026-11-19.**
+  - The user ruled D2 as option 1: train is its own repository, developed against a tarball pin of learn.
+  - The user ruled no Python anywhere, with weights as data that move between trainers through standard formats (`tenets.md`). That drops initialization and pretraining from § Deferred, and adds claim 6.
+  - U7 (`fafeaa6`):
+    - moved the service proofs that read machine-local probe outputs and E1 rows into the on-demand `tmp/probes/learn-parity` probe, which passes;
+    - proved claim 3 in the package, with Node and Chromium both asserting one committed parity digest;
+    - made the yield proof an ordering.
+  - Every gate is green: service 21 passed, and the judge reads 129.1 ms.
+- **Next action:** U6 writes in train. Meanwhile run U9, the import's interop with other trainers.
 
 ## Sequence
 
-1. **U7, hardening before release.**
-   - Move the service proofs that read machine-local probe outputs and E1 rows out of the publish chain.
-   - Add an in-package Chromium proof of claim 3.
-   - Place the yield timing test where a loaded host can't flake it.
-2. **U8, the guide,** under `documentation.md`.
-3. **U6, `@orkestrel/train`** (D2).
+1. **U6, `@orkestrel/train`,** in its own repository (D2). In flight.
+2. **U9, interop with other trainers** (claim 6).
+   - `importBase` reads a sharded checkpoint through `model.safetensors.index.json`.
+   - It drops known bookkeeping tensors, such as a stored rotary frequency, and still refuses any other unmapped tensor by name.
+   - Its tests run on checkpoints written in TypeScript in the shapes Hugging Face trainers save.
+3. **U8, the guide,** under `documentation.md`, including the head file's format field by field.
 4. **The consumer arm.** A memory-study arm in Agent, a planned unit in that repository (D4).
 5. **The fresh read.** The exit criterion's read, with the head's depth fixed before the run, on new ABCD and Taskmaster turns that the training rows never held, labelled through a Study bundle (D4).
 6. **Audit and verify.** One falsify round on the integrated result, then the tree-wide gates.
