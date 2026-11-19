@@ -175,7 +175,11 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
     - The calling thread still spends about 18 ms per call on normalize, attention prep, and add. Moving that work is worth at most about 15 ms, so it's optional.
     - Widening straight into the weight memory needs D7, which stays held.
   - Scaffold 0.0.143, drafted elsewhere, adds bindings exemptions for records. The scaffold session holds the campaign's six other gaps for 0.0.144.
-- **Next action:** U11, train performance, writes in train. Then the consumer arm (D4).
+- **2026-11-19.** U11 blocked the fit's sums and looped Adam by index (train `cb96126`), byte-identical.
+  - One fold fit runs 1.84× faster binary and 1.75× faster 7-way.
+  - Claim 5 holds on Node 22 with identical AUCs: the binary fit takes 18.4 s and the 7-way 108.7 s, against 32.9 s and 234.7 s, and the forwards 71.7 s, against 86.4 s.
+  - U11's threads note (train `tmp/units/u11-threads-note.md`) recommends giving learn's thread host a caller-named program, and building train's fold scheduler in train's core over it. That's an estimated 12.5× on 15 workers, with binary bounded near 4 s by memory bandwidth.
+- **Next action:** U12 gives learn's thread host a caller-named program; U13 builds train's fold scheduler over it. Then the audit, with the consumer arm and the fresh read when the agent session's lane frees (D4).
 
 ## Sequence
 
@@ -184,10 +188,16 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
 3. **U8, the guide,** under `documentation.md`, including the head file's format field by field. Done (`0b0533f`); train's guide is done too (train `c49ff16`).
 4. **U10, learn performance,** each change bit-equal under `strict`. Done (`c6ed6f2`): the gate runs in the kernel, the dispatch is measured, and the BF16 view is in place.
    - Optional follow-up: normalize, rotation, and add in the kernel, worth up to about 15 ms per call.
-5. **U11, train performance,** each change byte-equal on E1's head weights. In flight:
-   - four independent accumulators in `computeProbabilities` and `computeGradient`;
-   - counted loops in `stepAdam` and the binary sigmoid;
-   - a design note for fits across threads. Learn's thread hosts run only learn's kernel program, so train needs a host seam first.
-6. **The consumer arm.** A memory-study arm in Agent, a planned unit in that repository (D4).
-7. **The fresh read.** The exit criterion's read, with the head's depth fixed before the run, on new ABCD and Taskmaster turns that the training rows never held, labelled through a Study bundle (D4).
-8. **Audit and verify.** One falsify round on the integrated result, then the tree-wide gates.
+5. **U11, train performance,** each change byte-equal on E1's head weights. Done (train `cb96126`): blocked sums, counted Adam loops, and the threads note.
+   - Optional follow-up: interchange `computeGradient`'s loops so each step reads the column-major matrix once, byte-equal.
+6. **U12, a caller-named thread program in learn.**
+   - `ThreadHostInterface.start` takes the program to run.
+   - `ThreadExecutor` passes learn's kernel program.
+   - Both hosts wrap the program in their bootstrap.
+   - Learn bumps its version, and its guide rows change.
+7. **U13, train's fold scheduler,** in train's `src/core` over learn's hosts.
+   - Folds and penalties fit one job per worker, assembled by job index, byte-identical.
+   - Claim 5 is read at 1, 4, 8, and 15 workers.
+8. **The consumer arm.** A memory-study arm in Agent, a planned unit in that repository (D4).
+9. **The fresh read.** The exit criterion's read, with the head's depth fixed before the run, on new ABCD and Taskmaster turns that the training rows never held, labelled through a Study bundle (D4).
+10. **Audit and verify.** One falsify round on the integrated result, then the tree-wide gates.

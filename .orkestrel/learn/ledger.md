@@ -54,3 +54,5 @@
 | 2026-11-19 | U10: the gate in the kernel | `opus`, Claude Opus 5.5 (Astra dark) | `c6ed6f2` |
 | 2026-11-19 | Guide parity fixes, repairs, re-pins, gates, probes, and re-profile | Orchestrator, through the host lane | `0b0533f`, `6f1016a`, train `c49ff16` |
 | 2026-11-19 | User: relay scaffold's separate work and the campaign's gaps to the scaffold session | `user` | `tmp/units/roster.md` |
+| 2026-11-19 | Train U11: the fit arithmetic, byte-identical | `opus`, Claude Opus 5.5 (Astra dark) | train `cb96126` |
+| 2026-11-19 | Train's gates, the fit probe, and claim 5 on Node 22 | Orchestrator, through the host lane | train `c5a574b` |
