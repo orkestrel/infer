@@ -1,0 +1,78 @@
+import type { ByteSourceInterface } from '@src/core'
+import { buildSourceError, checkAborted, checkRange, LearnError, renderQuoted } from '@src/core'
+import { open } from 'node:fs/promises'
+
+/**
+ * Reads a model file from the local file system through `node:fs`.
+ *
+ * @remarks
+ * Each read opens the file, reads its range, and closes it, so the source holds no handle and needs
+ * no teardown. `size` is the length the file had when the source was created; a read the file no
+ * longer holds rejects with the `SOURCE` code, as does a host failure, which the error carries as its
+ * cause. A read past `size` rejects with the `SOURCE` code, a negative or fractional range with the
+ * `ARGUMENT` code, and an aborted signal with the `ABORT` code. Create one through
+ * `createFileSource`, which reads the size.
+ *
+ * @example
+ * ```ts
+ * const source = new FileSource('model.gguf', 269_060_552)
+ * const magic = await source.read(0, 4)
+ * ```
+ */
+export class FileSource implements ByteSourceInterface {
+	readonly #path: string | URL
+	readonly #size: number
+
+	/**
+	 * Creates a source over a file of a known length.
+	 *
+	 * @param path - The file's path or `file:` URL
+	 * @param size - The file's length in bytes
+	 */
+	constructor(path: string | URL, size: number) {
+		if (!Number.isSafeInteger(size) || size < 0) {
+			throw new LearnError(
+				`A file source takes a non-negative integer size; it received ${String(size)}.`,
+				{ code: 'ARGUMENT', context: { size } },
+			)
+		}
+		this.#path = path
+		this.#size = size
+	}
+
+	get size(): number {
+		return this.#size
+	}
+
+	async read(
+		offset: number,
+		length: number,
+		signal?: AbortSignal,
+	): Promise<Uint8Array<ArrayBuffer>> {
+		checkRange(offset, length, this.#size)
+		checkAborted(signal)
+		const bytes = new Uint8Array(length)
+		if (length === 0) return bytes
+		const handle = await open(this.#path, 'r').catch((error: unknown) => {
+			throw buildSourceError(
+				error,
+				`The file ${renderQuoted(String(this.#path))} cannot be opened.`,
+			)
+		})
+		try {
+			const { bytesRead } = await handle.read(bytes, 0, length, offset)
+			if (bytesRead !== length) {
+				throw new LearnError(
+					`The file ${renderQuoted(String(this.#path))} returned ${bytesRead} of the ${length} bytes at ${offset}; it is shorter than its ${this.#size}-byte size.`,
+					{ code: 'SOURCE', context: { offset, length, read: bytesRead } },
+				)
+			}
+		} catch (error) {
+			throw buildSourceError(error, `The file ${renderQuoted(String(this.#path))} cannot be read.`)
+		} finally {
+			await handle.close()
+		}
+		checkAborted(signal)
+		return bytes
+	}
+}

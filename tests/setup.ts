@@ -1,0 +1,821 @@
+import type { ByteSourceInterface, GGUFValue, HeadRecord } from '@src/core'
+import type { RecorderInterface } from '@orkestrel/test'
+import { buildByteTable, MemorySource } from '@src/core'
+import { createRecorder, waitForAbort } from '@orkestrel/test'
+
+/** Describes one metadata entry of a hand-written GGUF file: its key, its encoding, its payload. */
+export interface HandEntry {
+	readonly key: string
+	readonly code: number
+	readonly payload: readonly number[]
+}
+
+/** Describes one tensor record of a hand-written GGUF file. */
+export interface HandTensor {
+	readonly name: string
+	readonly dimensions: ReadonlyArray<number | bigint>
+	readonly code: number
+	readonly offset: number | bigint
+}
+
+/** Describes a hand-written GGUF file; every field defaults to a well-formed version 3 file. */
+export interface HandFile {
+	readonly magic?: readonly number[]
+	readonly version?: number
+	readonly counts?: readonly [tensors: number | bigint, entries: number | bigint]
+	readonly entries?: readonly HandEntry[]
+	readonly tensors?: readonly HandTensor[]
+	readonly alignment?: number
+	readonly data?: readonly number[]
+}
+
+/** Configures the protocol-faithful HTTP range fixture. */
+export interface RangeFixtureOptions {
+	/** If `false`, the fixture ignores `Range` and answers `200` with the whole file. */
+	readonly ranges?: boolean
+	/** If `false`, the fixture omits `Content-Range`, as a cross-origin server that exposes none. */
+	readonly expose?: boolean
+	/** Drops this many bytes from the end of each `206` body. */
+	readonly truncate?: number
+	/** Shifts the range `Content-Range` reports by this many bytes. */
+	readonly skew?: number
+	/** Answers every request with this status and no body. */
+	readonly status?: number
+	/** If `true`, the fixture answers only when the request's signal aborts, then rejects. */
+	readonly hold?: boolean
+}
+
+/** Holds a range fixture's `fetch` function and the recorder of each request's range and headers. */
+export interface RangeFixture {
+	readonly fetch: typeof fetch
+	readonly recorder: RecorderInterface<[range: string | null, headers: Headers]>
+}
+
+/** Holds a byte source that records every read's offset and length. */
+export interface RecordingSource {
+	readonly source: ByteSourceInterface
+	readonly recorder: RecorderInterface<[offset: number, length: number]>
+}
+
+/** Describes one tensor of a hand-built safetensors file. */
+export interface SafetensorsEntry {
+	readonly name: string
+	readonly dtype: string
+	readonly shape: readonly number[]
+	readonly bytes: Uint8Array
+}
+
+/** Lists the GGUF magic bytes, `GGUF` in ASCII. */
+export const GGUF_MAGIC_BYTES: readonly number[] = Object.freeze([0x47, 0x47, 0x55, 0x46])
+
+/** Lists the synthetic vocabulary's merges, in rank order. */
+export const FIXTURE_MERGES: readonly string[] = Object.freeze([
+	'h e',
+	'l l',
+	'he ll',
+	'Ġ w',
+	'o r',
+	'Ġw or',
+	'1 2',
+])
+
+/** Lists the synthetic vocabulary's merged tokens, which follow the 256 byte characters. */
+export const FIXTURE_MERGED: readonly string[] = Object.freeze([
+	'he',
+	'll',
+	'hell',
+	'Ġw',
+	'or',
+	'Ġwor',
+	'12',
+])
+
+/** Holds the synthetic vocabulary's one control token, at id 0. */
+export const FIXTURE_SPECIAL = '<|end|>'
+
+/** Holds the tiny Llama configuration the importer fixtures use: 1 layer, 8 wide, 2 heads, 1 group. */
+export const FIXTURE_CONFIG: Readonly<Record<string, unknown>> = Object.freeze({
+	architectures: Object.freeze(['LlamaForCausalLM']),
+	model_type: 'llama',
+	hidden_act: 'silu',
+	hidden_size: 8,
+	intermediate_size: 12,
+	num_attention_heads: 2,
+	num_key_value_heads: 1,
+	num_hidden_layers: 1,
+	vocab_size: 264,
+	rope_theta: 10_000,
+	rms_norm_eps: 1e-5,
+	max_position_embeddings: 64,
+	bos_token_id: 0,
+	eos_token_id: 0,
+	rope_scaling: null,
+	attention_bias: false,
+	tie_word_embeddings: true,
+})
+
+/** Lists the tiny checkpoint's Hugging Face tensors and shapes, in GGUF order. */
+export const FIXTURE_TENSORS: ReadonlyArray<readonly [name: string, shape: readonly number[]]> =
+	Object.freeze([
+		['model.embed_tokens.weight', [264, 8]],
+		['model.layers.0.input_layernorm.weight', [8]],
+		['model.layers.0.self_attn.q_proj.weight', [8, 8]],
+		['model.layers.0.self_attn.k_proj.weight', [4, 8]],
+		['model.layers.0.self_attn.v_proj.weight', [4, 8]],
+		['model.layers.0.self_attn.o_proj.weight', [8, 8]],
+		['model.layers.0.post_attention_layernorm.weight', [8]],
+		['model.layers.0.mlp.gate_proj.weight', [12, 8]],
+		['model.layers.0.mlp.up_proj.weight', [12, 8]],
+		['model.layers.0.mlp.down_proj.weight', [8, 12]],
+		['model.norm.weight', [8]],
+	])
+
+/** Lists the GGUF name the importer gives each of `FIXTURE_TENSORS`, in the same order. */
+export const FIXTURE_TARGETS: readonly string[] = Object.freeze([
+	'token_embd.weight',
+	'blk.0.attn_norm.weight',
+	'blk.0.attn_q.weight',
+	'blk.0.attn_k.weight',
+	'blk.0.attn_v.weight',
+	'blk.0.attn_output.weight',
+	'blk.0.ffn_norm.weight',
+	'blk.0.ffn_gate.weight',
+	'blk.0.ffn_up.weight',
+	'blk.0.ffn_down.weight',
+	'output_norm.weight',
+])
+
+/** Holds a whole head record. */
+export const HEAD_RECORD_FIXTURE: HeadRecord = Object.freeze({
+	base: 'a'.repeat(64),
+	depth: 18,
+	pooling: 'mean',
+	signature: 'b'.repeat(64),
+	labels: Object.freeze(['billing', 'bug', 'other']),
+	calibration: Object.freeze({ temperature: 1.4, bias: Object.freeze([0, -0.2, 0.1]) }),
+	dataset: 'c'.repeat(64),
+	seed: 7,
+	metrics: Object.freeze({ auc: 0.93, accuracy: 0.848 }),
+})
+
+/** Lists text a byte-level tokenizer must round-trip exactly: digits, punctuation, code, and more. */
+export const TOKENIZER_SAMPLE: readonly string[] = Object.freeze([
+	'Refund my order',
+	'The invoice #4471 was charged twice on 2026-11-19 at 09:55 UTC.',
+	'  leading spaces, trailing spaces   ',
+	'tabs\tand\nnew lines\r\nmixed',
+	"It's we've they'll I'm you'd",
+	'naïve café façade — “quoted” ‘text’ … ellipsis',
+	'日本語のテキストと한국어 텍스트',
+	'emoji 😀👍🏽 and flags 🇫🇷',
+	'const x = arr.map((a) => a * 2) // 3.14159',
+	'<|im_start|>user\nHello<|im_end|>',
+	'',
+	'1234567890 0.5 -17 1e-5',
+])
+
+/** Holds the tensor data of the hand-written GGUF file: an F32 [2, 3], padding, then a BF16 [4]. */
+export const HAND_DATA: readonly number[] = Object.freeze([
+	...Array.from(new Uint8Array(Float32Array.of(1, 2, 3, 4, 5, 6).buffer)),
+	0,
+	0,
+	0,
+	0,
+	0,
+	0,
+	0,
+	0,
+	0x80,
+	0x3f,
+	0x00,
+	0xc0,
+	0x00,
+	0x3f,
+	0x40,
+	0x40,
+])
+
+/** Holds the metadata the hand-written GGUF file carries, one value of every encoding. */
+export const HAND_METADATA: ReadonlyMap<string, GGUFValue> = new Map<string, GGUFValue>([
+	['general.architecture', { encoding: 'string', value: 'llama' }],
+	['general.alignment', { encoding: 'uint32', value: 32 }],
+	['a.u8', { encoding: 'uint8', value: 200 }],
+	['a.i8', { encoding: 'int8', value: -5 }],
+	['a.u16', { encoding: 'uint16', value: 65_535 }],
+	['a.i16', { encoding: 'int16', value: -300 }],
+	['a.i32', { encoding: 'int32', value: -70_000 }],
+	['a.f32', { encoding: 'float32', value: 1.5 }],
+	['a.bool', { encoding: 'bool', value: true }],
+	['a.u64', { encoding: 'uint64', value: 2n ** 40n }],
+	['a.i64', { encoding: 'int64', value: -3n }],
+	['a.f64', { encoding: 'float64', value: 0.1 }],
+	['a.strings', { encoding: 'array', element: 'string', value: ['x', 'yz'] }],
+	['a.floats', { encoding: 'array', element: 'float32', value: [0.5, -2] }],
+	['a.bools', { encoding: 'array', element: 'bool', value: [false, true] }],
+	['a.u64s', { encoding: 'array', element: 'uint64', value: [5n] }],
+])
+
+/** Holds the hand-written GGUF file: every encoding once, an F32 tensor, and a BF16 tensor. */
+export const HAND_FILE: HandFile = Object.freeze({
+	entries: Object.freeze([
+		{ key: 'general.architecture', code: 8, payload: encodeHandString('llama') },
+		{ key: 'general.alignment', code: 4, payload: encodeUnsigned(32, 4) },
+		{ key: 'a.u8', code: 0, payload: [200] },
+		{ key: 'a.i8', code: 1, payload: encodeSigned(-5, 1) },
+		{ key: 'a.u16', code: 2, payload: encodeUnsigned(65_535, 2) },
+		{ key: 'a.i16', code: 3, payload: encodeSigned(-300, 2) },
+		{ key: 'a.i32', code: 5, payload: encodeSigned(-70_000, 4) },
+		{ key: 'a.f32', code: 6, payload: encodeFloat32(1.5) },
+		{ key: 'a.bool', code: 7, payload: [1] },
+		{ key: 'a.u64', code: 10, payload: encodeUnsigned(2n ** 40n, 8) },
+		{ key: 'a.i64', code: 11, payload: encodeSigned(-3n, 8) },
+		{ key: 'a.f64', code: 12, payload: encodeFloat64(0.1) },
+		{
+			key: 'a.strings',
+			code: 9,
+			payload: [
+				...encodeUnsigned(8, 4),
+				...encodeUnsigned(2, 8),
+				...encodeHandString('x'),
+				...encodeHandString('yz'),
+			],
+		},
+		{
+			key: 'a.floats',
+			code: 9,
+			payload: [
+				...encodeUnsigned(6, 4),
+				...encodeUnsigned(2, 8),
+				...encodeFloat32(0.5),
+				...encodeFloat32(-2),
+			],
+		},
+		{ key: 'a.bools', code: 9, payload: [...encodeUnsigned(7, 4), ...encodeUnsigned(2, 8), 0, 1] },
+		{
+			key: 'a.u64s',
+			code: 9,
+			payload: [...encodeUnsigned(10, 4), ...encodeUnsigned(1, 8), ...encodeUnsigned(5, 8)],
+		},
+	]),
+	tensors: Object.freeze([
+		{ name: 'w', dimensions: [2, 3], code: 0, offset: 0 },
+		{ name: 'b', dimensions: [4], code: 30, offset: 32 },
+	]),
+	data: HAND_DATA,
+})
+
+/** Lists defective GGUF files, each of which the reader refuses with the `FORMAT` code. */
+export const GGUF_REFUSALS: ReadonlyArray<readonly [defect: string, bytes: Uint8Array]> =
+	Object.freeze([
+		['a truncated header', buildHandGGUF(HAND_FILE).slice(0, 60)],
+		['a bad magic', buildHandGGUF({ magic: [0x47, 0x47, 0x55, 0x47] })],
+		['version 1', buildHandGGUF({ version: 1 })],
+		['version 4', buildHandGGUF({ version: 4 })],
+		[
+			'an unknown encoding',
+			buildHandGGUF({ entries: [{ key: 'k', code: 13, payload: [0, 0, 0, 0] }] }),
+		],
+		[
+			'an unknown tensor format',
+			buildHandGGUF({
+				tensors: [{ name: 't', dimensions: [1], code: 8, offset: 0 }],
+				data: new Array<number>(32).fill(0),
+			}),
+		],
+		['an oversized tensor count', buildHandGGUF({ counts: [2n ** 40n, 0] })],
+		['an oversized entry count', buildHandGGUF({ counts: [0, 2n ** 40n] })],
+		[
+			'an oversized array count',
+			buildHandGGUF({
+				entries: [
+					{
+						key: 'k',
+						code: 9,
+						payload: [...encodeUnsigned(4, 4), ...encodeUnsigned(2n ** 40n, 8)],
+					},
+				],
+			}),
+		],
+		[
+			'an oversized string length',
+			buildHandGGUF({ entries: [{ key: 'k', code: 8, payload: encodeUnsigned(2n ** 40n, 8) }] }),
+		],
+		[
+			'a tensor out of bounds',
+			buildHandGGUF({
+				tensors: [{ name: 't', dimensions: [16], code: 0, offset: 0 }],
+				data: new Array<number>(32).fill(0),
+			}),
+		],
+		[
+			'a misaligned tensor',
+			buildHandGGUF({
+				tensors: [{ name: 't', dimensions: [1], code: 0, offset: 4 }],
+				data: new Array<number>(32).fill(0),
+			}),
+		],
+		[
+			'an array of arrays',
+			buildHandGGUF({
+				entries: [
+					{ key: 'k', code: 9, payload: [...encodeUnsigned(9, 4), ...encodeUnsigned(0, 8)] },
+				],
+			}),
+		],
+		['a boolean byte of 2', buildHandGGUF({ entries: [{ key: 'k', code: 7, payload: [2] }] })],
+		[
+			'malformed UTF-8',
+			buildHandGGUF({ entries: [{ key: 'k', code: 8, payload: [...encodeUnsigned(1, 8), 0xff] }] }),
+		],
+		[
+			'a repeated key',
+			buildHandGGUF({
+				entries: [
+					{ key: 'k', code: 0, payload: [1] },
+					{ key: 'k', code: 0, payload: [2] },
+				],
+			}),
+		],
+		[
+			'a repeated tensor name',
+			buildHandGGUF({
+				tensors: [
+					{ name: 't', dimensions: [1], code: 0, offset: 0 },
+					{ name: 't', dimensions: [1], code: 0, offset: 32 },
+				],
+				data: new Array<number>(64).fill(0),
+			}),
+		],
+		[
+			'no dimensions',
+			buildHandGGUF({
+				tensors: [{ name: 't', dimensions: [], code: 0, offset: 0 }],
+				data: new Array<number>(32).fill(0),
+			}),
+		],
+		[
+			'five dimensions',
+			buildHandGGUF({
+				tensors: [{ name: 't', dimensions: [1, 1, 1, 1, 1], code: 0, offset: 0 }],
+				data: new Array<number>(32).fill(0),
+			}),
+		],
+		[
+			'a zero extent',
+			buildHandGGUF({
+				tensors: [{ name: 't', dimensions: [0], code: 0, offset: 0 }],
+				data: new Array<number>(32).fill(0),
+			}),
+		],
+		[
+			'an extent past the file',
+			buildHandGGUF({
+				tensors: [{ name: 't', dimensions: [2n ** 40n], code: 0, offset: 0 }],
+				data: new Array<number>(32).fill(0),
+			}),
+		],
+		[
+			'a zero alignment',
+			buildHandGGUF({
+				entries: [{ key: 'general.alignment', code: 4, payload: encodeUnsigned(0, 4) }],
+			}),
+		],
+		[
+			'an alignment of another encoding',
+			buildHandGGUF({
+				entries: [{ key: 'general.alignment', code: 10, payload: encodeUnsigned(32, 8) }],
+			}),
+		],
+	])
+
+/**
+ * Builds the map from each GGUF tensor name of a Llama base to its Hugging Face name, written out
+ * from the llama.cpp tensor table, independent of the importer's own map.
+ *
+ * @param layers - The number of decoder blocks
+ * @returns The Hugging Face name of each GGUF tensor name
+ */
+export function buildLlamaSources(layers: number): ReadonlyMap<string, string> {
+	const suffixes: ReadonlyArray<readonly [target: string, source: string]> = [
+		['attn_norm', 'input_layernorm'],
+		['attn_q', 'self_attn.q_proj'],
+		['attn_k', 'self_attn.k_proj'],
+		['attn_v', 'self_attn.v_proj'],
+		['attn_output', 'self_attn.o_proj'],
+		['ffn_norm', 'post_attention_layernorm'],
+		['ffn_gate', 'mlp.gate_proj'],
+		['ffn_up', 'mlp.up_proj'],
+		['ffn_down', 'mlp.down_proj'],
+	]
+	return new Map([
+		['token_embd.weight', 'model.embed_tokens.weight'],
+		['output_norm.weight', 'model.norm.weight'],
+		['output.weight', 'lm_head.weight'],
+		...Array.from({ length: layers }, (_, layer) =>
+			suffixes.map(
+				([target, source]) =>
+					[`blk.${layer}.${target}.weight`, `model.layers.${layer}.${source}.weight`] as const,
+			),
+		).flat(),
+	])
+}
+
+/**
+ * Encodes an unsigned integer as little-endian bytes by arithmetic.
+ *
+ * @param value - The integer
+ * @param width - The number of bytes
+ * @returns The bytes, least significant first
+ */
+export function encodeUnsigned(value: number | bigint, width: number): readonly number[] {
+	const integer = BigInt(value)
+	return Array.from({ length: width }, (_, index) => Number((integer >> BigInt(8 * index)) & 0xffn))
+}
+
+/**
+ * Encodes a signed integer as two's-complement little-endian bytes by arithmetic.
+ *
+ * @param value - The integer
+ * @param width - The number of bytes
+ * @returns The bytes, least significant first
+ */
+export function encodeSigned(value: number | bigint, width: number): readonly number[] {
+	const span = 1n << BigInt(8 * width)
+	return encodeUnsigned(((BigInt(value) % span) + span) % span, width)
+}
+
+/**
+ * Encodes a number as the bytes of a 32-bit float.
+ *
+ * @param value - The number
+ * @returns The four bytes of the float, little-endian
+ */
+export function encodeFloat32(value: number): readonly number[] {
+	return Array.from(new Uint8Array(Float32Array.of(value).buffer))
+}
+
+/**
+ * Encodes a number as the bytes of a 64-bit float.
+ *
+ * @param value - The number
+ * @returns The eight bytes of the float, little-endian
+ */
+export function encodeFloat64(value: number): readonly number[] {
+	return Array.from(new Uint8Array(Float64Array.of(value).buffer))
+}
+
+/**
+ * Encodes text as a GGUF string by hand: a 64-bit length, then the UTF-8 bytes.
+ *
+ * @param text - The text
+ * @returns The bytes
+ */
+export function encodeHandString(text: string): readonly number[] {
+	const body = Array.from(new TextEncoder().encode(text))
+	return [...encodeUnsigned(body.length, 8), ...body]
+}
+
+/**
+ * Builds a GGUF file byte by byte from a description, independent of the package's builder.
+ *
+ * @param file - The file's parts; each absent part takes a well-formed default
+ * @returns The file's bytes
+ */
+export function buildHandGGUF(file: HandFile): Uint8Array<ArrayBuffer> {
+	const entries = file.entries ?? []
+	const tensors = file.tensors ?? []
+	const [tensorCount, entryCount] = file.counts ?? [tensors.length, entries.length]
+	const header = [
+		...(file.magic ?? GGUF_MAGIC_BYTES),
+		...encodeUnsigned(file.version ?? 3, 4),
+		...encodeUnsigned(tensorCount, 8),
+		...encodeUnsigned(entryCount, 8),
+		...entries.flatMap((entry) => [
+			...encodeHandString(entry.key),
+			...encodeUnsigned(entry.code, 4),
+			...entry.payload,
+		]),
+		...tensors.flatMap((tensor) => [
+			...encodeHandString(tensor.name),
+			...encodeUnsigned(tensor.dimensions.length, 4),
+			...tensor.dimensions.flatMap((extent) => encodeUnsigned(extent, 8)),
+			...encodeUnsigned(tensor.code, 4),
+			...encodeUnsigned(tensor.offset, 8),
+		]),
+	]
+	const alignment = file.alignment ?? 32
+	const padding = Math.ceil(header.length / alignment) * alignment - header.length
+	return Uint8Array.from([
+		...header,
+		...Array.from({ length: padding }, () => 0),
+		...(file.data ?? []),
+	])
+}
+
+/**
+ * Answers one request as a static file server that honours single byte ranges.
+ *
+ * @param bytes - The served file
+ * @param options - The fixture's behavior
+ * @param recorder - The recorder each request's range and headers go to
+ * @param init - The request's options
+ * @returns The response
+ */
+export async function answerRange(
+	bytes: Uint8Array,
+	options: RangeFixtureOptions,
+	recorder: RecorderInterface<[range: string | null, headers: Headers]>,
+	init: RequestInit | undefined,
+): Promise<Response> {
+	const headers = new Headers(init?.headers)
+	recorder.handler(headers.get('range'), headers)
+	const signal = init?.signal ?? undefined
+	if (options.hold === true && signal !== undefined) await waitForAbort(signal)
+	signal?.throwIfAborted()
+	if (options.status !== undefined) return new Response(null, { status: options.status })
+	const match = /^bytes=(\d+)-(\d+)$/.exec(headers.get('range') ?? '')
+	if (options.ranges === false || match === null) {
+		return new Response(bytes.slice(), { status: 200 })
+	}
+	const first = Number(match[1])
+	const last = Math.min(Number(match[2]), bytes.length - 1)
+	if (first >= bytes.length || last < first) {
+		return new Response(null, {
+			status: 416,
+			headers: { 'content-range': `bytes */${bytes.length}` },
+		})
+	}
+	const skew = options.skew ?? 0
+	return new Response(bytes.slice(first, last + 1 - (options.truncate ?? 0)), {
+		status: 206,
+		headers:
+			options.expose === false
+				? {}
+				: { 'content-range': `bytes ${first + skew}-${last + skew}/${bytes.length}` },
+	})
+}
+
+/**
+ * Creates a protocol-faithful HTTP range fixture over a file's bytes, with a recorder of each request.
+ *
+ * @param bytes - The served file
+ * @param options - The fixture's behavior
+ * @returns The fixture's `fetch` and recorder
+ */
+export function createRangeFetch(bytes: Uint8Array, options?: RangeFixtureOptions): RangeFixture {
+	const recorder = createRecorder<[range: string | null, headers: Headers]>()
+	return {
+		recorder,
+		fetch: async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> =>
+			answerRange(bytes, options ?? {}, recorder, init),
+	}
+}
+
+/**
+ * Creates a byte source over bytes in memory that records each read's offset and length.
+ *
+ * @param bytes - The file's bytes
+ * @returns The source and its recorder
+ */
+export function createRecordingSource(bytes: Uint8Array): RecordingSource {
+	const memory = new MemorySource(bytes)
+	const recorder = createRecorder<[offset: number, length: number]>()
+	return {
+		recorder,
+		source: {
+			size: memory.size,
+			read(offset: number, length: number, signal?: AbortSignal) {
+				recorder.handler(offset, length)
+				return memory.read(offset, length, signal)
+			},
+		},
+	}
+}
+
+/**
+ * Builds the synthetic byte-level vocabulary: the control token, the 256 byte characters, then the
+ * merged tokens.
+ *
+ * @returns The tokens, by id
+ */
+export function buildFixtureTokens(): readonly string[] {
+	return [FIXTURE_SPECIAL, ...buildByteTable(), ...FIXTURE_MERGED]
+}
+
+/**
+ * Builds the synthetic vocabulary's token types: control for id 0, normal for the rest.
+ *
+ * @returns The types, by id
+ */
+export function buildFixtureTypes(): readonly number[] {
+	return buildFixtureTokens().map((_, id) => (id === 0 ? 3 : 1))
+}
+
+/**
+ * Builds the `tokenizer.ggml.*` metadata of the synthetic vocabulary, with entries changed or removed.
+ *
+ * @param changes - Each key to set, or to remove when its value is undefined
+ * @returns The metadata
+ */
+export function buildTokenizerMetadata(
+	changes: ReadonlyArray<readonly [string, GGUFValue | undefined]> = [],
+): ReadonlyMap<string, GGUFValue> {
+	const base: ReadonlyArray<readonly [string, GGUFValue | undefined]> = [
+		['tokenizer.ggml.model', { encoding: 'string', value: 'gpt2' }],
+		['tokenizer.ggml.pre', { encoding: 'string', value: 'smollm' }],
+		[
+			'tokenizer.ggml.tokens',
+			{ encoding: 'array', element: 'string', value: buildFixtureTokens() },
+		],
+		[
+			'tokenizer.ggml.token_type',
+			{ encoding: 'array', element: 'int32', value: buildFixtureTypes() },
+		],
+		['tokenizer.ggml.merges', { encoding: 'array', element: 'string', value: FIXTURE_MERGES }],
+	]
+	const merged = new Map([...base, ...changes])
+	return new Map(
+		Array.from(merged).filter((entry): entry is [string, GGUFValue] => entry[1] !== undefined),
+	)
+}
+
+/**
+ * Builds the synthetic vocabulary's one added-token entry of a `tokenizer.json`, with members replaced.
+ *
+ * @param changes - The members to replace
+ * @returns The entry
+ */
+export function buildFixtureAdded(
+	changes: Readonly<Record<string, unknown>> = {},
+): Readonly<Record<string, unknown>> {
+	return {
+		id: 0,
+		content: FIXTURE_SPECIAL,
+		single_word: false,
+		lstrip: false,
+		rstrip: false,
+		normalized: false,
+		special: true,
+		...changes,
+	}
+}
+
+/**
+ * Builds the synthetic vocabulary's BPE `model` member of a `tokenizer.json`, with members replaced.
+ *
+ * @param changes - The members to replace
+ * @param vocab - The vocabulary entries to add or replace
+ * @returns The model
+ */
+export function buildFixtureModel(
+	changes: Readonly<Record<string, unknown>> = {},
+	vocab: Readonly<Record<string, unknown>> = {},
+): Readonly<Record<string, unknown>> {
+	return {
+		type: 'BPE',
+		dropout: null,
+		unk_token: null,
+		continuing_subword_prefix: null,
+		end_of_word_suffix: null,
+		fuse_unk: false,
+		byte_fallback: false,
+		ignore_merges: false,
+		vocab: {
+			...Object.fromEntries(buildFixtureTokens().map((token, id) => [token, id])),
+			...vocab,
+		},
+		merges: FIXTURE_MERGES.map((merge) => merge.split(' ')),
+		...changes,
+	}
+}
+
+/**
+ * Builds a safetensors file holding only a header of the given text.
+ *
+ * @param text - The header text
+ * @returns The file's bytes
+ */
+export function buildSafetensorsHeader(text: string): Uint8Array<ArrayBuffer> {
+	const header = new TextEncoder().encode(text)
+	return Uint8Array.from([...encodeUnsigned(header.length, 8), ...header])
+}
+
+/**
+ * Builds the `tokenizer.json` text of the synthetic vocabulary, with top-level members replaced.
+ *
+ * @param changes - The top-level members to replace
+ * @returns The JSON text
+ */
+export function buildTokenizerJSON(changes: Readonly<Record<string, unknown>> = {}): string {
+	return JSON.stringify({
+		version: '1.0',
+		truncation: null,
+		padding: null,
+		added_tokens: [buildFixtureAdded()],
+		normalizer: null,
+		pre_tokenizer: {
+			type: 'Sequence',
+			pretokenizers: [
+				{ type: 'Digits', individual_digits: true },
+				{ type: 'ByteLevel', add_prefix_space: false, trim_offsets: true, use_regex: true },
+			],
+		},
+		post_processor: null,
+		decoder: { type: 'ByteLevel', add_prefix_space: true, trim_offsets: true, use_regex: true },
+		model: buildFixtureModel(),
+		...changes,
+	})
+}
+
+/**
+ * Builds the `config.json` text of the tiny Llama configuration, with members replaced.
+ *
+ * @param changes - The members to replace
+ * @returns The JSON text
+ */
+export function buildConfigJSON(changes: Readonly<Record<string, unknown>> = {}): string {
+	return JSON.stringify({ ...FIXTURE_CONFIG, ...changes })
+}
+
+/**
+ * Encodes numbers as BF16 by truncating each one's f32 bits to their high half.
+ *
+ * @param values - The numbers; each one BF16 holds exactly keeps its value
+ * @returns The little-endian BF16 bytes
+ */
+export function encodeBF16(values: readonly number[]): Uint8Array<ArrayBuffer> {
+	const bits = new Uint32Array(Float32Array.from(values).buffer)
+	return Uint8Array.from(
+		Array.from(bits).flatMap((word) => [(word >>> 16) & 0xff, (word >>> 24) & 0xff]),
+	)
+}
+
+/**
+ * Builds the values of one fixture tensor: small integers in -30 to 30, which BF16 holds exactly.
+ *
+ * @param index - The tensor's position, which shifts its values
+ * @param count - The number of elements
+ * @returns The values
+ */
+export function buildFixtureValues(index: number, count: number): readonly number[] {
+	return Array.from({ length: count }, (_, element) => ((element * 7 + index * 3) % 61) - 30)
+}
+
+/**
+ * Builds a safetensors file by hand: its header length, its JSON header, then each tensor's bytes.
+ *
+ * @param entries - The tensors, in data order
+ * @returns The file's bytes
+ */
+export function buildSafetensors(entries: readonly SafetensorsEntry[]): Uint8Array<ArrayBuffer> {
+	const starts = entries.map((_, index) =>
+		entries.slice(0, index).reduce((total, entry) => total + entry.bytes.length, 0),
+	)
+	const header = new TextEncoder().encode(
+		JSON.stringify({
+			__metadata__: { format: 'pt' },
+			...Object.fromEntries(
+				entries.map((entry, index) => [
+					entry.name,
+					{
+						dtype: entry.dtype,
+						shape: entry.shape,
+						data_offsets: [starts[index] ?? 0, (starts[index] ?? 0) + entry.bytes.length],
+					},
+				]),
+			),
+		}),
+	)
+	return Uint8Array.from([
+		...encodeUnsigned(header.length, 8),
+		...header,
+		...entries.flatMap((entry) => Array.from(entry.bytes)),
+	])
+}
+
+/**
+ * Builds the tiny Llama checkpoint in BF16, with its tensors stored in reverse GGUF order.
+ *
+ * @param tied - If `true`, the checkpoint has no `lm_head.weight`; if `false`, it has one
+ * @returns The safetensors bytes
+ */
+export function buildFixtureCheckpoint(tied: boolean): Uint8Array<ArrayBuffer> {
+	const tensors = tied
+		? FIXTURE_TENSORS
+		: [...FIXTURE_TENSORS, ['lm_head.weight', [264, 8]] as const]
+	return buildSafetensors(
+		tensors
+			.map(([name, shape], index) => ({
+				name,
+				dtype: 'BF16',
+				shape,
+				bytes: encodeBF16(
+					buildFixtureValues(
+						index,
+						shape.reduce((product, extent) => product * extent, 1),
+					),
+				),
+			}))
+			.toReversed(),
+	)
+}
