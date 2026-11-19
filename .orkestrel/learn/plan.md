@@ -203,7 +203,7 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
    - `ThreadExecutor` passes learn's kernel program.
    - Both hosts wrap the program in their bootstrap.
    - Learn bumps its version, and its guide rows change.
-7. **U13, train's fold scheduler,** in train's `src/core` over learn's hosts.
+7. **U13, train's fold scheduler,** in train's `src/core` over learn's hosts. Done (train `5a1b5a0`): identical heads at every worker count; on 15 workers, the binary fit takes 6.1 s against 19.0 s serial, and the 7-way 24.9 s against 108.9 s.
    - Folds and penalties fit one job per worker, assembled by job index, byte-identical.
    - Claim 5 is read at 1, 4, 8, and 15 workers.
 8. **U14, learn's hosts: robustness and fleet alignment.**

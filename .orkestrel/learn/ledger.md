@@ -60,3 +60,5 @@
 | 2026-11-19 | U12's browser ruling, gates, the thread-program probe, and train's re-pin | Orchestrator, through the host lane | `4d2d4c0` |
 | 2026-11-19 | User: survey the fleet guides for packages that help learn and train | `user` | `plan.md` § Deferred and § Sequence |
 | 2026-11-19 | The fleet survey: timeout and agent's judgments now; emitter, indexeddb, csv, pool, and study deferred | Orchestrator | `plan.md` U14, U15 |
+| 2026-11-19 | Train U13: the threaded fit | `opus`, Claude Opus 5.5 (Astra dark) | train `5a1b5a0` |
+| 2026-11-19 | Train's export-list fix, gates, the threads probe, and the claim-5 sweep | Orchestrator, through the host lane | train `16d471c` |
