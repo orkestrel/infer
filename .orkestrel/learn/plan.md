@@ -79,7 +79,6 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
 
 ## Open decisions
 
-- **D1.** The § Bindings amendment landed in scaffold `55d6dd069` on 2026-11-19, unreleased. It admits a counted `for` index, block-local accumulators before such a loop, and a counted loop's result written into a typed array its own function creates. Until a scaffold release carries it and this repository adopts that release, units write the forms the installed rule admits. The release is the user's.
 - **D7.** The output-parameter exemption, which lets a kernel write a typed array its caller passes in. The scaffold session held it because it changes § Immutability. P1 measured it as free (0.971 to 0.997). Kernels need it only if an owning entity can't hold its own buffers, so the user rules on it when a unit shows that need.
 - **D2.** The home of `@orkestrel/train`.
 - **D3.** Entity names under `@orkestrel/learn`, settled at U1 with `scaffold surface`. Avoid `Inference*`, `Transformer`, `Model`, `tokenize`, `Decision`, `Artifact`, and `WorkflowCheckpoint`, which other packages own.
@@ -121,11 +120,11 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
   - P2 closed with PASS: Node and Chromium agree bit for bit on 500 rows in both arms, and `strict` is BIT-EQUAL at 1.23 to 1.35 times `fast`.
   - The page runs as fast as Node, and an isolated page runs 15 Web Workers at 149 ms for 75 tokens.
   - Scaffold 0.0.141 is published with the contained-`let` rule.
-- **Next action:** adopt scaffold 0.0.141, then U1.
+- **2026-11-19.** This repository adopted scaffold 0.0.141, with its gates green. It carries the contained-`let` rule, D1: a counted `for` index, and block-local accumulators before such a loop.
+- **Next action:** U1.
 
 ## Sequence
 
-1. **Adopt scaffold 0.0.141**, which carries the contained-`let` rule.
 2. **U1, learn types and errors.**
 3. **U2, U3, and U4.**
    - U2: GGUF and the header contracts.
