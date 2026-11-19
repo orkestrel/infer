@@ -179,7 +179,12 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
   - One fold fit runs 1.84× faster binary and 1.75× faster 7-way.
   - Claim 5 holds on Node 22 with identical AUCs: the binary fit takes 18.4 s and the 7-way 108.7 s, against 32.9 s and 234.7 s, and the forwards 71.7 s, against 86.4 s.
   - U11's threads note (train `tmp/units/u11-threads-note.md`) recommends giving learn's thread host a caller-named program, and building train's fold scheduler in train's core over it. That's an estimated 12.5× on 15 workers, with binary bounded near 4 s by memory bandwidth.
-- **Next action:** U12 gives learn's thread host a caller-named program; U13 builds train's fold scheduler over it. Then the audit, with the consumer arm and the fresh read when the agent session's lane frees (D4).
+- **2026-11-19.** U12 let learn's thread hosts run a program the caller names (`4d2d4c0`): `start(program, setup, signal?)`, `KERNEL_PROGRAM`, and per-host bootstraps.
+  - The forward is unchanged, with `PARITY_DIGEST` intact and the judge at 89.2 ms.
+  - The vendored browser test page isn't cross-origin isolated, so Chromium proves only the `HOST` refusal in the gates.
+  - The on-demand `tmp/probes/thread-program` probe serves an isolated page and proves a caller program and the kernel's strict parity on Web Workers. It replaces P2 as that path's proof.
+  - The scaffold session holds an opt-in for an isolated browser test project as gap 7.
+- **Next action:** U13 builds train's fold scheduler over learn's hosts. Then the audit, with the consumer arm and the fresh read when the agent session's lane frees (D4).
 
 ## Sequence
 
@@ -190,7 +195,7 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
    - Optional follow-up: normalize, rotation, and add in the kernel, worth up to about 15 ms per call.
 5. **U11, train performance,** each change byte-equal on E1's head weights. Done (train `cb96126`): blocked sums, counted Adam loops, and the threads note.
    - Optional follow-up: interchange `computeGradient`'s loops so each step reads the column-major matrix once, byte-equal.
-6. **U12, a caller-named thread program in learn.**
+6. **U12, a caller-named thread program in learn.** Done (`4d2d4c0`); the isolated browser path is proved by `tmp/probes/thread-program`.
    - `ThreadHostInterface.start` takes the program to run.
    - `ThreadExecutor` passes learn's kernel program.
    - Both hosts wrap the program in their bootstrap.

@@ -56,3 +56,5 @@
 | 2026-11-19 | User: relay scaffold's separate work and the campaign's gaps to the scaffold session | `user` | `tmp/units/roster.md` |
 | 2026-11-19 | Train U11: the fit arithmetic, byte-identical | `opus`, Claude Opus 5.5 (Astra dark) | train `cb96126` |
 | 2026-11-19 | Train's gates, the fit probe, and claim 5 on Node 22 | Orchestrator, through the host lane | train `c5a574b` |
+| 2026-11-19 | U12: a caller-named thread program | `opus`, Claude Opus 5.5 (Astra dark) | `4d2d4c0` |
+| 2026-11-19 | U12's browser ruling, gates, the thread-program probe, and train's re-pin | Orchestrator, through the host lane | `4d2d4c0` |
