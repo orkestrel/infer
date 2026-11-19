@@ -37,8 +37,10 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
 
 | Package | `src/core` | `src/server` | `src/browser` |
 | --- | --- | --- | --- |
-| `@orkestrel/learn` | types and errors; a byte-source seam with an in-memory source; GGUF read and build; header contracts; tokenizer; TypeScript reference kernels; the WebAssembly SIMD assembler; a thread seam (a shared-memory protocol with an `Atomics` barrier) with a one-thread implementation; the forward; the head readout; calibration; the judge | a byte source over `node:fs`; a thread host over `node:worker_threads` | a byte source over HTTP ranges; a thread host over Web Workers when `crossOriginIsolated` |
-| `@orkestrel/train` | a row contract; folds; class weights; head fitting; calibration; the operating table; safetensors and `tokenizer.json` import from bytes; feature extraction over learn's thread seam | rows from NDJSON files; file writes | rows from a `Blob` or a stream; a head file handed to the page |
+| `@orkestrel/learn` | types and errors; a byte-source seam with an in-memory source; GGUF read and build; header contracts; tokenizer; importing a base from safetensors and `tokenizer.json` into GGUF; TypeScript reference kernels; the WebAssembly SIMD assembler; a thread seam (a shared-memory protocol with an `Atomics` barrier) with a one-thread implementation; the forward; the head readout; calibration; the judge | a byte source over `node:fs`; a thread host over `node:worker_threads` | a byte source over HTTP ranges; a thread host over Web Workers when `crossOriginIsolated` |
+| `@orkestrel/train` | a row contract; folds; class weights; head fitting; calibration; the operating table; feature extraction over learn's thread seam | rows from NDJSON files; file writes | rows from a `Blob` or a stream; a head file handed to the page |
+
+- **Base import lives in `@orkestrel/learn`'s core.** The runtime's own proofs and its consumers convert a model on any host, and GGUF stays the one format the runtime loads.
 
 - **Model files.** GGUF files, each identified by SHA-256:
   - one base, in BF16, with its tokenizer in its metadata;
@@ -49,7 +51,7 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
 - **Kernels.** The WebAssembly SIMD kernel on workers is the fast path. The TypeScript kernel is the exactness oracle, and the fallback where `WebAssembly.validate` refuses SIMD.
 - **The judge** implements `JudgeInterface` directly. It binds a head to a question by its content signature, refuses a question no head answers, and throws `'QUESTION'` before inference for an over-limit state.
 - **Dependencies.**
-  - `@orkestrel/learn` depends on `contract`, `abort`, and `agent`.
+  - `@orkestrel/learn` depends on `contract`, `abort`, `agent`, and `codec`.
   - `@orkestrel/train` depends on `learn`, `contract`, and `ndjson`.
 - **The first model** is SmolLM2-135M, frozen, with fitted heads.
 - **Feature depth.** A head file records the depth its feature reads. The forward stops at the deepest depth any loaded head needs. P1 read layer 18 as the strongest correction depth.
@@ -81,7 +83,6 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
 
 - **D7.** The output-parameter exemption, which lets a kernel write a typed array its caller passes in. The scaffold session held it because it changes § Immutability. P1 measured it as free (0.971 to 0.997). Kernels need it only if an owning entity can't hold its own buffers, so the user rules on it when a unit shows that need.
 - **D2.** The home of `@orkestrel/train`.
-- **D3.** Entity names under `@orkestrel/learn`, settled at U1 with `scaffold surface`. Avoid `Inference*`, `Transformer`, `Model`, `tokenize`, `Decision`, `Artifact`, and `WorkflowCheckpoint`, which other packages own.
 - **D4.** The consumer arm and the fresh read need the agent session's resources.
   - Its chat study asks no judge.
   - A memory-study arm is a planned unit in Agent after Study 0.0.28 is pinned and its version cleanup lands.
@@ -102,6 +103,8 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
 | Generation and chat templates | Taverna's capability choice |
 | OPFS cache and a browser worker pool in `@orkestrel/worker` | A browser consumer |
 | A trainer progress generator | A consumer that watches progress |
+| A byte-join primitive in `@orkestrel/codec`, which this package's `joinBytes` and browser's `concatBytes` would reuse | A codec pass, after U5 |
+| A SHA-256 pattern in a shared package, which this package's `SHA256_PATTERN` and scaffold's `DIGEST_PATTERN` would reuse | A runtime package that owns digests |
 
 ## State
 
@@ -121,17 +124,17 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
   - The page runs as fast as Node, and an isolated page runs 15 Web Workers at 149 ms for 75 tokens.
   - Scaffold 0.0.141 is published with the contained-`let` rule.
 - **2026-11-19.** This repository adopted scaffold 0.0.141, with its gates green. It carries the contained-`let` rule, D1: a counted `for` index, and block-local accumulators before such a loop.
-- **Next action:** U1.
+- **2026-11-19.**
+  - U1 typed the public contracts and the error (`5272e88`), and its names close D3.
+  - U2 (model files, byte sources, the tokenizer, and the base import) and U4 (kernels, executors, and thread hosts) were integrated in `b2712c0`.
+  - Every test suite passes, and the service project reads the 269 MB base in 316 ms against an 874 ms bar.
+  - `check:src:server` fails on `WebAssembly`, because the vendored server scope's lib omits it. Scaffold's next release carries the fix, by the user's ruling.
+- **Next action:** U5, then adopt the scaffold release that fixes the server scope.
 
 ## Sequence
 
-2. **U1, learn types and errors.**
-3. **U2, U3, and U4.**
-   - U2: GGUF and the header contracts.
-   - U3: the tokenizer.
-   - U4: the kernels and the thread seam with both host faces.
-4. **U5, the forward, the head readout, and the judge.** Its tests prove the seam against `JudgeInterface` with real implementations, with a head arm and a constrained-readout arm.
-5. **U6, `@orkestrel/train`** (D2).
-6. **The consumer arm.** A memory-study arm in Agent, a planned unit in that repository (D4).
-7. **The fresh read.** The exit criterion's read, with the head's depth fixed before the run, on new ABCD and Taskmaster turns that the training rows never held, labelled through a Study bundle (D4).
-8. **Audit and verify.** One falsify round on the integrated result, then the tree-wide gates.
+1. **U5, the forward, the head readout, and the judge.** Its tests prove the seam against `JudgeInterface` with real implementations, with a head arm and a constrained-readout arm.
+2. **U6, `@orkestrel/train`** (D2).
+3. **The consumer arm.** A memory-study arm in Agent, a planned unit in that repository (D4).
+4. **The fresh read.** The exit criterion's read, with the head's depth fixed before the run, on new ABCD and Taskmaster turns that the training rows never held, labelled through a Study bundle (D4).
+5. **Audit and verify.** One falsify round on the integrated result, then the tree-wide gates.

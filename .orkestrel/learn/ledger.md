@@ -27,3 +27,10 @@
 | 2026-11-19 | U0: rebuild the workspace from `scaffold new` | Orchestrator | `983016e` |
 | 2026-11-19 | U0 gates | `verifier`, Claude Haiku 5.5 | `983016e` |
 | 2026-11-19 | P2: portability between Node and Chromium | `opus`, Claude Opus 5.5 (Astra dark) | `research/probes.md` § P2 |
+| 2026-11-19 | User: have scaffold fix and release the server scope's WebAssembly gap | `user` | `plan.md` § State |
+| 2026-11-19 | U1: public types and the error | `opus`, Claude Opus 5.5 | `5272e88` |
+| 2026-11-19 | U2: model files, byte sources, the tokenizer, and the base import | `opus`, Claude Opus 5.5 (Astra dark) | `b2712c0` |
+| 2026-11-19 | U4: kernels, executors, and thread hosts | `opus`, Claude Opus 5.5 (Astra dark) | `b2712c0` |
+| 2026-11-19 | Merging U4 into U2 | `builder`, Claude Sonnet 5.5 | `b2712c0` |
+| 2026-11-19 | User: use and improve `@orkestrel/codec`, with repin waves later | `user` | `plan.md` § Deferred |
+| 2026-11-19 | Gates and test runs | `verifier`, Claude Haiku 5.5 | `b2712c0` |
