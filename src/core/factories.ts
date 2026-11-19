@@ -1,8 +1,34 @@
-import type { ExecutorInterface, GGUFValue, ThreadHostInterface } from './types.js'
+import type { JudgeInterface } from '@orkestrel/agent'
+import type {
+	BackboneInterface,
+	BackboneOptions,
+	ByteSourceInterface,
+	ExecutorContext,
+	ExecutorInterface,
+	GGUFValue,
+	HeadInterface,
+	LearnJudgeOptions,
+	ThreadHostInterface,
+} from './types.js'
 import { keyOf } from '@orkestrel/contract'
-import { GGUF_KEYS, TOKEN_TYPES, TOKENIZER_PATTERNS } from './constants.js'
+import { compileKernel } from './compilers.js'
+import {
+	BACKBONE_LIMIT,
+	GGUF_KEYS,
+	MEMORY_PAGE,
+	TOKEN_TYPES,
+	TOKENIZER_PATTERNS,
+} from './constants.js'
 import { LearnError } from './errors.js'
 import {
+	checkSignal,
+	digestBytes,
+	computeMemoryLayout,
+	matchesCount,
+	readArchitecture,
+	readGGUFHeader,
+	readHeadRecord,
+	readHeadWeights,
 	readMetadataBoolean,
 	readMetadataInteger,
 	readMetadataIntegers,
@@ -10,9 +36,13 @@ import {
 	readMetadataStrings,
 	renderQuoted,
 	requireMetadata,
+	writeWeights,
 } from './helpers.js'
+import { Backbone } from './backbones/Backbone.js'
 import { SerialExecutor } from './executors/SerialExecutor.js'
 import { ThreadExecutor } from './executors/ThreadExecutor.js'
+import { Head } from './heads/Head.js'
+import { LearnJudge } from './judges/LearnJudge.js'
 import { Tokenizer } from './tokenizers/Tokenizer.js'
 
 /**
@@ -94,4 +124,143 @@ export function createSerialExecutor(): ExecutorInterface {
  */
 export function createThreadExecutor(host: ThreadHostInterface): ExecutorInterface {
 	return new ThreadExecutor(host)
+}
+
+/**
+ * Creates a backbone by loading a Llama base file onto an executor, which the backbone then owns.
+ *
+ * @remarks
+ * Reads the whole file through the source, digests it, reads its architecture and tokenizer, lays
+ * every block's weights into a memory sized by `computeMemoryLayout` and shared when the executor's
+ * `shared` is `true`, compiles the kernel for the mode, and starts the executor. The memory holds
+ * every block, so one backbone embeds at every depth from 1 to `architecture.layers`. Rejects with
+ * the `ARGUMENT` code for a `limit` that is not a positive integer, the `ABORT` code when the signal
+ * aborts, the `FORMAT` code for a file that is not a Llama base the forward reads, the `SOURCE` code
+ * for a read the source refuses, and the `HOST` code where the host withholds `crypto.subtle`; each
+ * of those leaves the executor unstarted. When the executor's start fails, it destroys the executor
+ * and rejects with the start's failure.
+ *
+ * @param source - The base file's bytes
+ * @param executor - An executor that has not started, which runs the forward's kernels
+ * @param options - The kernel mode, the state limit, and the load's signal
+ * @returns The loaded backbone
+ *
+ * @example
+ * ```ts
+ * const backbone = await createBackbone(new MemorySource(bytes), createSerialExecutor(), { strict: true })
+ * backbone.architecture.layers // 30, for SmolLM2-135M
+ * ```
+ */
+export async function createBackbone(
+	source: ByteSourceInterface,
+	executor: ExecutorInterface,
+	options: BackboneOptions = {},
+): Promise<BackboneInterface> {
+	const { signal } = options
+	const strict = options.strict ?? false
+	const limit = options.limit ?? BACKBONE_LIMIT
+	if (!matchesCount(limit, 1)) {
+		throw new LearnError(`A backbone needs a positive integer limit; ${limit} is not one.`, {
+			code: 'ARGUMENT',
+			context: { limit },
+		})
+	}
+	checkSignal(signal, 'The backbone load')
+	const bytes = await source.read(0, source.size, signal)
+	const digest = await digestBytes(bytes)
+	checkSignal(signal, 'The backbone load')
+	const header = readGGUFHeader(bytes)
+	const architecture = readArchitecture(header.metadata)
+	const tokenizer = createTokenizer(header.metadata)
+	const layout = computeMemoryLayout(architecture, limit)
+	const pages = Math.ceil((4 * layout.length) / MEMORY_PAGE)
+	const memory = new WebAssembly.Memory({
+		initial: pages,
+		maximum: pages,
+		shared: executor.shared,
+	})
+	writeWeights(memory, bytes, header, architecture, layout)
+	const module = compileKernel(strict, executor.shared)
+	const context: ExecutorContext = {
+		memory,
+		strict,
+		architecture,
+		limit,
+		...(module === undefined ? {} : { module }),
+	}
+	try {
+		await executor.start(context, signal)
+	} catch (error) {
+		await executor.destroy()
+		throw error
+	}
+	return new Backbone(context, executor, digest, tokenizer)
+}
+
+/**
+ * Creates a head by reading a head file and binding it to the backbone it was fitted on.
+ *
+ * @remarks
+ * Reads the whole file through the source, digests it, admits its `orkestrel.*` record, and reads
+ * its `HEAD_TENSORS` weights. The head takes the backbone's `strict` mode for its softmax. Rejects
+ * with the `RECORD` code for a record that fails its contract, the `FORMAT` code for a file that is
+ * not GGUF or lacks a head tensor, the `ARGUMENT` code for weights `checkHeadWeights` refuses, and
+ * the `BINDING` code for a head fitted on another base digest, reading a depth past the backbone's
+ * layers, or over another feature width than the backbone's dimension.
+ *
+ * @param source - The head file's bytes
+ * @param backbone - The backbone the head reads features from
+ * @param signal - Cancels the read; it then rejects with the `ABORT` code
+ * @returns The head
+ *
+ * @example
+ * ```ts
+ * const head = await createHead(await createFileSource('heads/category.gguf'), backbone)
+ * head.predict(await backbone.embed(tokens, head.record.depth))
+ * ```
+ */
+export async function createHead(
+	source: ByteSourceInterface,
+	backbone: BackboneInterface,
+	signal?: AbortSignal,
+): Promise<HeadInterface> {
+	const bytes = await source.read(0, source.size, signal)
+	const digest = await digestBytes(bytes)
+	checkSignal(signal, 'The head load')
+	const header = readGGUFHeader(bytes)
+	const record = readHeadRecord(header.metadata)
+	const { dimension, layers } = backbone.architecture
+	if (record.base !== backbone.digest || record.depth > layers) {
+		throw new LearnError(
+			`The head was fitted on the base ${renderQuoted(record.base)} at depth ${record.depth}; the backbone is the base ${renderQuoted(backbone.digest)} with ${layers} layers.`,
+			{ code: 'BINDING', context: { base: record.base, depth: record.depth } },
+		)
+	}
+	const weights = readHeadWeights(bytes, header, record.labels.length)
+	if (weights.mean.length !== dimension) {
+		throw new LearnError(
+			`The head reads features of ${weights.mean.length} values; the backbone's are ${dimension}.`,
+			{ code: 'BINDING', context: { width: weights.mean.length, dimension } },
+		)
+	}
+	return new Head(digest, record, weights, backbone.strict)
+}
+
+/**
+ * Creates a learn judge over a backbone and its heads, behind `JudgeInterface`.
+ *
+ * @remarks
+ * Throws with the `BINDING` code as the `LearnJudge` constructor states.
+ *
+ * @param options - The judge's id, name, backbone, and heads
+ * @returns The judge
+ *
+ * @example
+ * ```ts
+ * const judge = createLearnJudge({ backbone, heads: [category, correction] })
+ * const result = await judge.ask({ state: 'user: Refund my order', questions }, signal)
+ * ```
+ */
+export function createLearnJudge(options: LearnJudgeOptions): JudgeInterface {
+	return new LearnJudge(options)
 }

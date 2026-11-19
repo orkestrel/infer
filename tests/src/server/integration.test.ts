@@ -1,0 +1,98 @@
+import {
+	buildHeadGGUF,
+	createBackbone,
+	createHead,
+	createLearnJudge,
+	createSerialExecutor,
+	createThreadExecutor,
+	MemorySource,
+} from '@src/core'
+import { requireValue } from '@orkestrel/test'
+import { createNodeThreadHost } from '@src/server'
+import { afterAll, describe, expect, it } from 'vitest'
+import {
+	buildHeadFixture,
+	buildTinyBase,
+	buildTinyWeights,
+	computeReferenceFeature,
+	computeRelativeError,
+	JUDGE_QUESTIONS,
+	matchesBits,
+	TINY_ARCHITECTURE,
+} from '../../setup.js'
+
+const BASE = buildTinyBase()
+const STATES: ReadonlyArray<readonly number[]> = [
+	[72],
+	[263, 0, 5, 200, 33, 17, 90],
+	[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+]
+
+describe('a backbone and a judge over Node worker threads', async () => {
+	const threaded = await createBackbone(
+		new MemorySource(BASE),
+		createThreadExecutor(createNodeThreadHost({ size: 3 })),
+		{ strict: true, limit: 12 },
+	)
+	const serial = await createBackbone(new MemorySource(BASE), createSerialExecutor(), {
+		strict: true,
+		limit: 12,
+	})
+	const fast = await createBackbone(
+		new MemorySource(BASE),
+		createThreadExecutor(createNodeThreadHost({ size: 3 })),
+		{ limit: 12 },
+	)
+
+	afterAll(async () => {
+		await Promise.all([threaded.destroy(), serial.destroy(), fast.destroy()])
+	})
+
+	it('embeds every state at every depth to the bits of the serial executor in the strict mode', async () => {
+		for (const tokens of STATES) {
+			for (const depth of [1, 2, 3]) {
+				expect(
+					matchesBits(await threaded.embed(tokens, depth), await serial.embed(tokens, depth)),
+				).toBe(true)
+			}
+		}
+	})
+
+	it('embeds within 1e-5 of the independent forward in the fast mode', async () => {
+		const weights = buildTinyWeights()
+		for (const tokens of STATES) {
+			expect(
+				computeRelativeError(
+					computeReferenceFeature(weights, TINY_ARCHITECTURE, tokens, 3),
+					await fast.embed(tokens, 3),
+				),
+			).toBeLessThan(1e-5)
+		}
+	})
+
+	it('answers a request through threads exactly as through one thread', async () => {
+		const fixtures = await Promise.all([
+			buildHeadFixture(JUDGE_QUESTIONS.choice, threaded.digest, 2, 11),
+			buildHeadFixture(JUDGE_QUESTIONS.score, threaded.digest, 3, 21),
+			buildHeadFixture(JUDGE_QUESTIONS.noul, threaded.digest, 1, 31),
+		])
+		const files = fixtures.map((fixture) => buildHeadGGUF(fixture.record, fixture.weights))
+		const [threads, single] = await Promise.all(
+			[threaded, serial].map(async (backbone) =>
+				createLearnJudge({
+					backbone,
+					heads: await Promise.all(
+						files.map(async (bytes) => createHead(new MemorySource(bytes), backbone)),
+					),
+				}),
+			),
+		)
+		const request = { state: 'hello world', questions: JUDGE_QUESTIONS }
+		const signal = new AbortController().signal
+		const answered = await requireValue(threads, 'a threaded judge').ask(request, signal)
+		expect(answered.refusals).toBeUndefined()
+		expect(answered).toStrictEqual(
+			await requireValue(single, 'a serial judge').ask(request, signal),
+		)
+	})
+})

@@ -1,0 +1,272 @@
+import type { JudgeQuestion, JudgeRequest } from '@orkestrel/agent'
+import {
+	collectQuestionKeys,
+	isJudgeAbortError,
+	isJudgeError,
+	measureAnswer,
+	requireJudgeResult,
+	scanJudgmentTies,
+} from '@orkestrel/agent'
+import { captureError, requireValue } from '@orkestrel/test'
+import {
+	buildHeadGGUF,
+	digestBytes,
+	createBackbone,
+	createHead,
+	Head,
+	LEARN_MODEL_PREFIX,
+	LearnJudge,
+	MemorySource,
+	SerialExecutor,
+} from '@src/core'
+import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
+import {
+	buildHeadFixture,
+	buildTinyBase,
+	buildTinyWeights,
+	computeReferenceDistribution,
+	computeReferenceFeature,
+	createRecordingExecutor,
+	JUDGE_QUESTIONS,
+	TINY_ARCHITECTURE,
+} from '../../../setup.js'
+
+const BASE = buildTinyBase()
+const WEIGHTS = buildTinyWeights()
+const STATE = 'hello world'
+const SIGNAL = new AbortController().signal
+
+describe('LearnJudge', async () => {
+	const recording = createRecordingExecutor(new SerialExecutor())
+	const backbone = await createBackbone(new MemorySource(BASE), recording.executor, {
+		strict: true,
+		limit: 12,
+	})
+	const fixtures = await Promise.all([
+		buildHeadFixture(JUDGE_QUESTIONS.choice, backbone.digest, 1, 11),
+		buildHeadFixture(JUDGE_QUESTIONS.score, backbone.digest, 3, 21),
+		buildHeadFixture(JUDGE_QUESTIONS.noul, backbone.digest, 1, 31),
+	])
+	const files = fixtures.map((fixture) => buildHeadGGUF(fixture.record, fixture.weights))
+	const heads = await Promise.all(
+		files.map(async (bytes) => createHead(new MemorySource(bytes), backbone)),
+	)
+	const judge = new LearnJudge({ backbone, heads })
+	const request: JudgeRequest = { state: STATE, questions: JUDGE_QUESTIONS }
+
+	afterAll(() => backbone.destroy())
+
+	it('answers a choice, a score, and a noul with the distributions of an independent forward and head', async () => {
+		const result = await judge.ask(request, SIGNAL)
+		const tokens = backbone.tokenizer.encode(STATE)
+		expect(() => requireJudgeResult(request, result)).not.toThrow()
+		expect(result.refusals).toBeUndefined()
+		for (const [index, [id, question]] of Object.entries(JUDGE_QUESTIONS).entries()) {
+			const fixture = requireValue(fixtures[index], `a head fixture for ${id}`)
+			const answer = requireValue(result.answers[id], `an answer to ${id}`)
+			expect(scanJudgmentTies(question, answer)).toStrictEqual([])
+			const reference = computeReferenceDistribution(
+				fixture.weights,
+				fixture.record.calibration,
+				computeReferenceFeature(WEIGHTS, TINY_ARCHITECTURE, tokens, fixture.record.depth),
+			)
+			const expected = collectQuestionKeys(question).map(
+				(key) => reference[fixture.record.labels.indexOf(key)] ?? Number.NaN,
+			)
+			const actual =
+				answer.form === 'noul'
+					? [answer.noul, 1 - answer.noul]
+					: answer.form === 'score'
+						? answer.probabilities
+						: Object.values(answer.probabilities)
+			expect(actual).toHaveLength(expected.length)
+			expect(actual.every((value, lane) => Math.abs(value - (expected[lane] ?? 0)) < 1e-4)).toBe(
+				true,
+			)
+			expect(measureAnswer(answer).probability).toBeGreaterThan(0)
+		}
+	})
+
+	it('embeds the state once per depth its bound heads read', async () => {
+		const before = recording.multiplies.count
+		await judge.ask(request, SIGNAL)
+		expect(recording.multiplies.count - before).toBe(4 * 1 + 4 * 3)
+		const shallow = recording.multiplies.count
+		await judge.ask({ state: STATE, questions: { noul: JUDGE_QUESTIONS.noul } }, SIGNAL)
+		expect(recording.multiplies.count - shallow).toBe(4)
+	})
+
+	it('names the base digest and the head digests in its model, and defaults its id and name', async () => {
+		const digests = await Promise.all(files.map(async (bytes) => digestBytes(bytes)))
+		expect(judge.model).toBe(
+			`${LEARN_MODEL_PREFIX}${[backbone.digest, ...digests.toSorted()].join('+')}`,
+		)
+		expect((await judge.ask(request, SIGNAL)).model).toBe(judge.model)
+		expect(judge.name).toBe('learn')
+		expect(judge.id).toMatch(
+			/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+		)
+		expect(new LearnJudge({ backbone, heads }).id).not.toBe(judge.id)
+		const named = new LearnJudge({
+			id: 'triage-1',
+			name: 'triage',
+			backbone,
+			heads: heads.slice(1),
+		})
+		expect([named.id, named.name]).toStrictEqual(['triage-1', 'triage'])
+		expect(named.model).not.toBe(judge.model)
+	})
+
+	it('binds a question by its content: another id binds, and a change to what it asks is refused by its key', async () => {
+		const renamed = await judge.ask(
+			{ state: STATE, questions: { ticket: JUDGE_QUESTIONS.choice } },
+			SIGNAL,
+		)
+		const original = await judge.ask(
+			{ state: STATE, questions: { choice: JUDGE_QUESTIONS.choice } },
+			SIGNAL,
+		)
+		expect(renamed.answers['ticket']).toStrictEqual(original.answers['choice'])
+		const changed: Readonly<Record<string, JudgeQuestion>> = {
+			worded: { ...JUDGE_QUESTIONS.choice, instructions: 'Which queue fits this ticket?' },
+			reordered: {
+				form: 'choice',
+				instructions: 'Which label fits this ticket?',
+				criteria: { bug: null, billing: 'Payments and refunds', other: 'Anything else' },
+			},
+			described: {
+				form: 'score',
+				instructions: 'How severe is the reported issue?',
+				criteria: ['Cosmetic', 'Degraded', 'Blocking'],
+			},
+			bare: { form: 'noul' },
+		}
+		const result = await judge.ask({ state: STATE, questions: changed }, SIGNAL)
+		expect(result.answers).toStrictEqual({})
+		expect(result.refusals).toStrictEqual(
+			Object.fromEntries(
+				Object.entries(changed).map(([id, question]) => [
+					id,
+					{ missing: collectQuestionKeys(question) },
+				]),
+			),
+		)
+		expect(() => requireJudgeResult({ state: STATE, questions: changed }, result)).not.toThrow()
+	})
+
+	it('refuses a question whose bound head carries other labels than its candidate keys', async () => {
+		const fixture = requireValue(fixtures[1], 'the score head fixture')
+		const mislabelled = new Head(
+			'f'.repeat(64),
+			{ ...fixture.record, labels: ['low', 'middle', 'high'] },
+			fixture.weights,
+			true,
+		)
+		const result = await new LearnJudge({ backbone, heads: [mislabelled] }).ask(
+			{ state: STATE, questions: { severity: JUDGE_QUESTIONS.score } },
+			SIGNAL,
+		)
+		expect(result.refusals).toStrictEqual({ severity: { missing: ['0', '1', '2'] } })
+	})
+
+	it('answers a JSON state as its JSON text', async () => {
+		const state = { a: 7 }
+		expect(backbone.tokenizer.encode(JSON.stringify(state)).length).toBeLessThanOrEqual(12)
+		const asRecord = await judge.ask({ state, questions: JUDGE_QUESTIONS }, SIGNAL)
+		const asText = await judge.ask(
+			{ state: JSON.stringify(state), questions: JUDGE_QUESTIONS },
+			SIGNAL,
+		)
+		expect(asRecord.answers).toStrictEqual(asText.answers)
+		expect(asRecord.answers).not.toStrictEqual((await judge.ask(request, SIGNAL)).answers)
+	})
+
+	it('admits a state at the limit and refuses one past it with QUESTION before any inference', async () => {
+		const at = await judge.ask({ state: 'abcdefghijkl', questions: JUDGE_QUESTIONS }, SIGNAL)
+		expect(Object.keys(at.answers)).toStrictEqual(['choice', 'noul', 'score'])
+		const before = recording.multiplies.count
+		const error = await judge
+			.ask({ state: 'abcdefghijklm', questions: JUDGE_QUESTIONS }, SIGNAL)
+			.catch((caught: unknown) => caught)
+		expect(isJudgeError(error)).toBe(true)
+		expect(error).toMatchObject({ code: 'QUESTION', context: { tokens: 13, limit: 12 } })
+		expect(recording.multiplies.count).toBe(before)
+	})
+
+	it('refuses a malformed request with QUESTION, naming a malformed question by its id', async () => {
+		for (const [malformed, text] of [
+			[{ state: STATE, questions: {} }, 'judge error: no questions'],
+			[{ state: '', questions: JUDGE_QUESTIONS }, 'judge error: state is not a judge entry'],
+			[
+				{ state: STATE, questions: { lonely: { form: 'choice', criteria: { only: null } } } },
+				'lonely',
+			],
+		] as const) {
+			const error = await judge.ask(malformed, SIGNAL).catch((caught: unknown) => caught)
+			expect(isJudgeError(error)).toBe(true)
+			expect(error).toMatchObject({ code: 'QUESTION' })
+			expect(String(error)).toContain(text)
+		}
+	})
+
+	it('throws a JudgeAbortError with an empty partial for a signal aborted before the call', async () => {
+		const error = await judge.ask(request, AbortSignal.abort()).catch((caught: unknown) => caught)
+		expect(isJudgeAbortError(error)).toBe(true)
+		expect(error).toMatchObject({ code: 'ABORT', partial: { model: judge.model, answers: {} } })
+	})
+
+	it('throws a JudgeAbortError carrying the refusals and the answers of the depths that finished', async () => {
+		const controller = new AbortController()
+		const stopping = createRecordingExecutor(new SerialExecutor(), (count) => {
+			if (count === 5) controller.abort()
+		})
+		const aborting = await createBackbone(new MemorySource(BASE), stopping.executor, {
+			strict: true,
+			limit: 12,
+		})
+		onTestFinished(() => aborting.destroy())
+		const bound = await Promise.all(
+			files.map(async (bytes) => createHead(new MemorySource(bytes), aborting)),
+		)
+		const cancelled = new LearnJudge({ backbone: aborting, heads: bound })
+		const error = await cancelled
+			.ask(
+				{ state: STATE, questions: { ...JUDGE_QUESTIONS, bare: { form: 'noul' } } },
+				controller.signal,
+			)
+			.catch((caught: unknown) => caught)
+		expect(isJudgeAbortError(error)).toBe(true)
+		expect(error).toMatchObject({
+			partial: { model: cancelled.model, refusals: { bare: { missing: ['true', 'false'] } } },
+		})
+		expect(error).not.toHaveProperty('cause')
+		expect(error).toHaveProperty(['partial', 'answers', 'choice', 'form'], 'choice')
+		expect(error).toHaveProperty(['partial', 'answers', 'noul', 'form'], 'noul')
+		expect(error).not.toHaveProperty(['partial', 'answers', 'score'])
+		expect(stopping.multiplies.count).toBe(8)
+	})
+
+	it('refuses heads that do not fit its backbone, and two heads of one signature, with BINDING', async () => {
+		const { record, weights } = requireValue(fixtures[0], 'the choice head fixture')
+		for (const changed of [
+			{ ...record, base: 'f'.repeat(64) },
+			{ ...record, depth: TINY_ARCHITECTURE.layers + 1 },
+		]) {
+			expect(
+				captureError(
+					() =>
+						new LearnJudge({
+							backbone,
+							heads: [new Head('f'.repeat(64), changed, weights, true)],
+						}),
+				),
+			).toMatchObject({ code: 'BINDING' })
+		}
+		const twin = new Head('f'.repeat(64), { ...record, seed: 99 }, weights, true)
+		expect(
+			captureError(() => new LearnJudge({ backbone, heads: [heads[0] ?? twin, twin] })),
+		).toMatchObject({
+			code: 'BINDING',
+		})
+	})
+})

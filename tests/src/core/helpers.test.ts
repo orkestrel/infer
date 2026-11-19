@@ -105,7 +105,26 @@ import {
 	renderThreadFault,
 	resolveThreadSize,
 	wrapThreadError,
+	admitJudgeRequest,
+	buildHeadAnswer,
+	buildHeadGGUF,
+	checkForward,
+	checkHeadWeights,
+	digestBytes,
+	computeMemoryLayout,
+	computeRotaryTable,
+	computeSignature,
+	HEAD_TENSORS,
+	matchesHeadLabels,
+	MEMORY_PAGE,
+	readHeadWeights,
+	readNamedTensor,
+	renderQuestion,
+	writeWeights,
+	yieldTurn,
 } from '@src/core'
+import type { JudgeRequest } from '@orkestrel/agent'
+import { isJudgeError } from '@orkestrel/agent'
 import { describe, expect, it } from 'vitest'
 import {
 	buildConfigJSON,
@@ -136,6 +155,10 @@ import {
 	readRegion,
 	SMOLLM_ARCHITECTURE,
 	TEST_ARCHITECTURE,
+	buildHeadFixture,
+	buildTinyBase,
+	JUDGE_QUESTIONS,
+	TINY_ARCHITECTURE,
 } from '../../setup.js'
 import { captureError, requireValue } from '@orkestrel/test'
 
@@ -1478,5 +1501,333 @@ describe('thread helpers', () => {
 			cause: reason,
 		})
 		expect(wrapThreadError(cause, new AbortController().signal)).toMatchObject({ code: 'THREAD' })
+	})
+})
+
+describe('forward helpers', () => {
+	const fixture = {
+		...TINY_ARCHITECTURE,
+		dimension: 8,
+		layers: 1,
+		queries: 2,
+		groups: 1,
+		width: 12,
+	}
+
+	it('lays out the weights, the cache, and the activation rows of a shape and a limit', () => {
+		expect(computeMemoryLayout(fixture, 128)).toStrictEqual({
+			blocks: [
+				{
+					attention: 2112,
+					projection: 2120,
+					output: 2248,
+					feedforward: 2312,
+					gate: 2320,
+					down: 2512,
+					keys: 2624,
+					values: 3136,
+				},
+			],
+			norm: 2608,
+			cache: 2624,
+			activations: 3648,
+			projected: 0,
+			attended: 2048,
+			residual: 3072,
+			normed: 4096,
+			gated: 5120,
+			product: 8192,
+			length: 13376,
+		})
+	})
+
+	it('ends the weights where the weight count ends, and sizes a memory the executor context admits', () => {
+		for (const architecture of [TINY_ARCHITECTURE, SMOLLM_ARCHITECTURE]) {
+			const layout = computeMemoryLayout(architecture, 128)
+			const last = requireValue(layout.blocks.at(-1), 'a last block')
+			expect(last.down + architecture.dimension * architecture.width).toBe(layout.norm)
+			expect(layout.norm + architecture.dimension).toBe(computeWeightLength(architecture))
+			expect(layout.blocks[1]?.keys).toBe(
+				computeCacheOffset(architecture) +
+					2 * 128 * architecture.groups * computeHead(architecture),
+			)
+		}
+		const layout = computeMemoryLayout(TINY_ARCHITECTURE, 16)
+		const pages = Math.ceil((4 * layout.length) / MEMORY_PAGE)
+		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		expect(() =>
+			checkContext({ memory, strict: true, architecture: TINY_ARCHITECTURE, limit: 16 }),
+		).not.toThrow()
+	})
+
+	it('tabulates the cosine and the sine of each position and pair', () => {
+		const table = computeRotaryTable(TINY_ARCHITECTURE, 16)
+		expect(table).toHaveLength(16 * 4)
+		expect(Array.from(table.subarray(0, 4))).toStrictEqual([1, 0, 1, 0])
+		expect(Math.abs((table[2 * (3 * 2 + 1)] ?? 0) - Math.cos(3 * 10_000 ** -0.5))).toBeLessThan(
+			1e-15,
+		)
+		expect(Math.abs((table[2 * (3 * 2 + 1) + 1] ?? 0) - Math.sin(3 * 10_000 ** -0.5))).toBeLessThan(
+			1e-15,
+		)
+		expect(Math.abs((table[2 * (5 * 2)] ?? 0) - Math.cos(5))).toBeLessThan(1e-15)
+	})
+
+	it('reads a named tensor of the expected extents, and refuses a missing one or other extents with FORMAT', () => {
+		const base = buildTinyBase()
+		const header = readGGUFHeader(base)
+		const norm = readNamedTensor(base, header, 'output_norm.weight', [16])
+		expect(norm).toHaveLength(16)
+		expect(norm.every((value) => value >= 0.75 && value <= 1.25)).toBe(true)
+		expect(
+			captureError(() => readNamedTensor(base, header, 'output.weight', [16, 264])),
+		).toMatchObject({
+			code: 'FORMAT',
+			context: { name: 'output.weight' },
+		})
+		expect(
+			captureError(() => readNamedTensor(base, header, 'output_norm.weight', [8])),
+		).toMatchObject({
+			code: 'FORMAT',
+		})
+	})
+
+	it('writes the embedding, the value rows, the up rows, and the final gain where the layout places them', () => {
+		const base = buildTinyBase()
+		const header = readGGUFHeader(base)
+		const layout = computeMemoryLayout(TINY_ARCHITECTURE, 16)
+		const pages = Math.ceil((4 * layout.length) / MEMORY_PAGE)
+		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		writeWeights(memory, base, header, TINY_ARCHITECTURE, layout)
+		const block = requireValue(layout.blocks[1], 'block 1')
+		for (const [name, offset, length] of [
+			['token_embd.weight', 0, 264 * 16],
+			['blk.1.attn_v.weight', block.projection + (16 + 8) * 16, 8 * 16],
+			['blk.1.ffn_up.weight', block.gate + 24 * 16, 24 * 16],
+			['blk.1.ffn_down.weight', block.down, 16 * 24],
+			['output_norm.weight', layout.norm, 16],
+		] as const) {
+			const tensor = requireValue(
+				header.tensors.find((entry) => entry.name === name),
+				name,
+			)
+			expect(Array.from(readRegion(memory, offset, length))).toStrictEqual(
+				Array.from(
+					widenTensor(
+						base.subarray(
+							header.offset + tensor.offset,
+							header.offset + tensor.offset + 4 * length,
+						),
+						tensor.format,
+					),
+				),
+			)
+		}
+		expect(
+			captureError(() =>
+				writeWeights(
+					memory,
+					base,
+					{
+						...header,
+						tensors: header.tensors.filter((tensor) => tensor.name !== 'blk.2.ffn_gate.weight'),
+					},
+					TINY_ARCHITECTURE,
+					layout,
+				),
+			),
+		).toMatchObject({ code: 'FORMAT', context: { name: 'blk.2.ffn_gate.weight' } })
+	})
+
+	it('refuses a forward outside the limit, the vocabulary, or the blocks with ARGUMENT', () => {
+		expect(() => checkForward([0, 263], 3, TINY_ARCHITECTURE, 2)).not.toThrow()
+		for (const [tokens, depth, limit] of [
+			[[], 1, 2],
+			[[1, 2, 3], 1, 2],
+			[[264], 1, 2],
+			[[-1], 1, 2],
+			[[0.5], 1, 2],
+			[[Number.NaN], 1, 2],
+			[[1], 0, 2],
+			[[1], 4, 2],
+			[[1], 2.5, 2],
+		] as const) {
+			expect(
+				captureError(() => checkForward(tokens, depth, TINY_ARCHITECTURE, limit)),
+			).toMatchObject({
+				code: 'ARGUMENT',
+			})
+		}
+	})
+
+	it('digests bytes as lowercase SHA-256 hexadecimal', async () => {
+		expect(await digestBytes(new TextEncoder().encode('abc'))).toBe(
+			'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+		)
+		expect(await digestBytes(new Uint8Array(0))).toBe(
+			'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+		)
+	})
+
+	it('yields a task: a chain of 1000 microtasks queued before it drains before it resolves', async () => {
+		const steps: number[] = []
+		void Array.from({ length: 1000 }, (_, index) => index).reduce<Promise<void>>(
+			(chain, index) =>
+				chain.then(() => {
+					steps.push(index)
+				}),
+			Promise.resolve(),
+		)
+		const microtask = Promise.resolve().then(() => steps.length)
+		const task = yieldTurn().then(() => steps.length)
+		expect(await microtask).toBeLessThan(1000)
+		expect(await task).toBe(1000)
+	})
+
+	it('yields without a timer: 17 yields within 50 ms and a fifth of 17 setTimeout(0) yields', async () => {
+		const begun = performance.now()
+		for (const _ of Array.from({ length: 17 })) await yieldTurn()
+		const yielded = performance.now() - begun
+		const started = performance.now()
+		for (const _ of Array.from({ length: 17 })) {
+			await new Promise<void>((resolve) => {
+				setTimeout(resolve, 0)
+			})
+		}
+		const timed = performance.now() - started
+		expect(yielded).toBeLessThan(50)
+		expect(5 * yielded).toBeLessThan(timed)
+	})
+})
+
+describe('judge helpers', () => {
+	it('renders a question as its canonical content', () => {
+		expect(renderQuestion({ form: 'noul', instructions: 'Is a refund owed?' })).toBe(
+			'{"criteria":{"false":null,"true":null},"form":"noul","instructions":"Is a refund owed?"}',
+		)
+		expect(renderQuestion({ form: 'choice', criteria: { b: null, a: 'x' } })).toBe(
+			'{"criteria":[["b",null],["a","x"]],"form":"choice","instructions":null}',
+		)
+		expect(renderQuestion(JUDGE_QUESTIONS.score)).toBe(
+			'{"criteria":["Cosmetic",null,"Blocking"],"form":"score","instructions":"How severe is the reported issue?"}',
+		)
+	})
+
+	it('keeps the option order but not the member order of a JSON entry', () => {
+		expect(renderQuestion({ form: 'noul', instructions: { b: 1, a: [2, 3] } })).toBe(
+			renderQuestion({ form: 'noul', instructions: { a: [2, 3], b: 1 } }),
+		)
+		expect(renderQuestion({ form: 'choice', criteria: { a: null, b: null } })).not.toBe(
+			renderQuestion({ form: 'choice', criteria: { b: null, a: null } }),
+		)
+		expect(renderQuestion({ form: 'noul' })).not.toBe(
+			renderQuestion({ form: 'noul', criteria: { true: 'yes' } }),
+		)
+	})
+
+	it('signs a question by the digest of its canonical content', async () => {
+		const signature = await computeSignature(JUDGE_QUESTIONS.choice)
+		expect(signature).toMatch(/^[0-9a-f]{64}$/)
+		expect(signature).toBe(
+			await digestBytes(new TextEncoder().encode(renderQuestion(JUDGE_QUESTIONS.choice))),
+		)
+		expect(await computeSignature({ ...JUDGE_QUESTIONS.choice })).toBe(signature)
+		expect(
+			await computeSignature({ ...JUDGE_QUESTIONS.choice, instructions: 'Which queue?' }),
+		).not.toBe(signature)
+	})
+
+	it('admits a request as its state text and owned copies of its questions', () => {
+		const question = { form: 'noul', instructions: 'Is a refund owed?' } as const
+		const [state, questions] = admitJudgeRequest({
+			state: 'Refund me',
+			questions: { refund: question },
+		})
+		expect([state, questions]).toStrictEqual(['Refund me', [['refund', question]]])
+		expect(questions[0]?.[1]).not.toBe(question)
+		expect(admitJudgeRequest({ state: { ticket: 7 }, questions: JUDGE_QUESTIONS })[0]).toBe(
+			'{"ticket":7}',
+		)
+	})
+
+	it('refuses a request with no question, a state that is no entry, or a malformed question with QUESTION', () => {
+		const requests: readonly JudgeRequest[] = [
+			{ state: 'Refund me', questions: {} },
+			{ state: '', questions: JUDGE_QUESTIONS },
+			{ state: 'Refund me', questions: { lonely: { form: 'choice', criteria: { only: null } } } },
+		]
+		for (const request of requests) {
+			const error = captureError(() => admitJudgeRequest(request))
+			expect(isJudgeError(error)).toBe(true)
+			expect(error).toMatchObject({ code: 'QUESTION' })
+		}
+	})
+
+	it('matches a head whose labels are the question candidate keys in any order', () => {
+		expect(matchesHeadLabels({ form: 'noul' }, ['false', 'true'])).toBe(true)
+		expect(matchesHeadLabels(JUDGE_QUESTIONS.score, ['2', '0', '1'])).toBe(true)
+		expect(matchesHeadLabels(JUDGE_QUESTIONS.score, ['low', 'middle', 'high'])).toBe(false)
+		expect(matchesHeadLabels(JUDGE_QUESTIONS.choice, ['billing', 'bug'])).toBe(false)
+		expect(matchesHeadLabels(JUDGE_QUESTIONS.choice, ['billing', 'bug', 'other', 'spam'])).toBe(
+			false,
+		)
+	})
+
+	it('builds each form of answer from a distribution in label order', () => {
+		const choice = buildHeadAnswer(
+			JUDGE_QUESTIONS.choice,
+			['other', 'billing', 'bug'],
+			[0.2, 0.5, 0.3],
+		)
+		expect(choice).toStrictEqual({
+			form: 'choice',
+			probabilities: { billing: 0.5, bug: 0.3, other: 0.2 },
+		})
+		expect(Object.keys(choice.form === 'choice' ? choice.probabilities : {})).toStrictEqual([
+			'billing',
+			'bug',
+			'other',
+		])
+		expect(buildHeadAnswer(JUDGE_QUESTIONS.score, ['2', '0', '1'], [0.6, 0.1, 0.3])).toStrictEqual({
+			form: 'score',
+			probabilities: [0.1, 0.3, 0.6],
+		})
+		expect(buildHeadAnswer({ form: 'noul' }, ['false', 'true'], [0.2, 0.8])).toStrictEqual({
+			form: 'noul',
+			noul: 0.8,
+		})
+	})
+})
+
+describe('head file helpers', () => {
+	it('builds a head file whose record and weights read back exactly, in aligned F32 tensors', async () => {
+		const fixture = await buildHeadFixture(JUDGE_QUESTIONS.choice, 'a'.repeat(64), 2, 7)
+		const bytes = buildHeadGGUF(fixture.record, fixture.weights)
+		const header = readGGUFHeader(bytes)
+		expect(readHeadRecord(header.metadata)).toEqual(fixture.record)
+		expect(
+			header.tensors.map((tensor) => [tensor.name, tensor.format, tensor.offset % 32]),
+		).toStrictEqual(Object.values(HEAD_TENSORS).map((name) => [name, 'F32', 0]))
+		const weights = readHeadWeights(bytes, header, 3)
+		expect(weights).toStrictEqual(fixture.weights)
+		expect(captureError(() => readHeadWeights(bytes, header, 4))).toMatchObject({ code: 'FORMAT' })
+	})
+
+	it('refuses a record that fails its contract with RECORD, and weights that do not fit with ARGUMENT', async () => {
+		const fixture = await buildHeadFixture(JUDGE_QUESTIONS.noul, 'a'.repeat(64), 1, 3)
+		expect(() => checkHeadWeights(fixture.weights, 2)).not.toThrow()
+		expect(
+			captureError(() => buildHeadGGUF({ ...fixture.record, labels: ['true'] }, fixture.weights)),
+		).toMatchObject({ code: 'RECORD' })
+		for (const weights of [
+			{ ...fixture.weights, mean: new Float32Array(0), scale: new Float32Array(0) },
+			{ ...fixture.weights, bias: Float32Array.of(0, 0, 0) },
+			{ ...fixture.weights, scale: Float32Array.from(fixture.weights.scale, () => -1) },
+			{ ...fixture.weights, matrix: Float32Array.from(fixture.weights.matrix, () => Infinity) },
+		]) {
+			expect(captureError(() => buildHeadGGUF(fixture.record, weights))).toMatchObject({
+				code: 'ARGUMENT',
+			})
+		}
 	})
 })

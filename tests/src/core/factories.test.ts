@@ -1,12 +1,33 @@
+import type { GGUFHeader, GGUFValue } from '@src/core'
 import {
+	buildGGUF,
+	buildHeadGGUF,
+	digestBytes,
+	createBackbone,
+	createHead,
+	createLearnJudge,
 	createTokenizer,
 	createSerialExecutor,
 	createThreadExecutor,
+	LearnJudge,
+	MemorySource,
+	readGGUFHeader,
 	SerialExecutor,
 	ThreadExecutor,
 } from '@src/core'
-import { describe, expect, it } from 'vitest'
-import { buildTokenizerMetadata, FIXTURE_SPECIAL, createInertHost } from '../../setup.js'
+import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
+import {
+	buildHeadFixture,
+	buildTinyBase,
+	buildTokenizerMetadata,
+	FIXTURE_SPECIAL,
+	createInertHost,
+	JUDGE_QUESTIONS,
+} from '../../setup.js'
+
+const BASE = buildTinyBase()
+const BASE_HEADER: GGUFHeader = readGGUFHeader(BASE)
+const BASE_DATA = BASE.subarray(BASE_HEADER.offset)
 
 describe('createTokenizer', () => {
 	it('creates the tokenizer the tokenizer keys define', () => {
@@ -76,5 +97,127 @@ describe('executor factories', () => {
 		const executor = createThreadExecutor(createInertHost(2).host)
 		expect(executor).toBeInstanceOf(ThreadExecutor)
 		expect(executor.shared).toBe(true)
+	})
+})
+
+describe('createBackbone', () => {
+	it('defaults to the fast mode and the admitted limit of 128 tokens', async () => {
+		const backbone = await createBackbone(new MemorySource(BASE), new SerialExecutor())
+		onTestFinished(() => backbone.destroy())
+		expect([backbone.strict, backbone.limit]).toStrictEqual([false, 128])
+	})
+
+	it('refuses a limit that is not a positive integer with ARGUMENT, and an aborted load with ABORT', async () => {
+		for (const limit of [0, -1, 1.5, Number.NaN]) {
+			await expect(
+				createBackbone(new MemorySource(BASE), new SerialExecutor(), { limit }),
+			).rejects.toMatchObject({ code: 'ARGUMENT' })
+		}
+		const reason = new Error('stop')
+		await expect(
+			createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+				signal: AbortSignal.abort(reason),
+			}),
+		).rejects.toMatchObject({ code: 'ABORT', cause: reason })
+	})
+
+	it('refuses a file that is no Llama base the forward reads with FORMAT, leaving the executor unstarted', async () => {
+		const executor = new SerialExecutor()
+		const ffn = BASE_HEADER.tensors.filter((tensor) => tensor.name !== 'blk.1.ffn_up.weight')
+		const narrowed = BASE_HEADER.tensors.map((tensor) =>
+			tensor.name === 'blk.0.attn_norm.weight' ? { ...tensor, dimensions: [8] } : tensor,
+		)
+		const renamed = new Map<string, GGUFValue>([
+			...BASE_HEADER.metadata,
+			['general.architecture', { encoding: 'string', value: 'qwen2' }],
+		])
+		for (const bytes of [
+			Uint8Array.of(1, 2, 3, 4),
+			buildGGUF(BASE_HEADER.metadata, ffn, BASE_DATA),
+			buildGGUF(BASE_HEADER.metadata, narrowed, BASE_DATA),
+			buildGGUF(renamed, BASE_HEADER.tensors, BASE_DATA),
+		]) {
+			await expect(createBackbone(new MemorySource(bytes), executor)).rejects.toMatchObject({
+				code: 'FORMAT',
+			})
+		}
+		const backbone = await createBackbone(new MemorySource(BASE), executor)
+		onTestFinished(() => backbone.destroy())
+		expect(await backbone.embed([1, 2], 1)).toHaveLength(16)
+	})
+
+	it('destroys an executor whose start fails and rejects with its failure', async () => {
+		const executor = new SerialExecutor()
+		await executor.destroy()
+		await expect(createBackbone(new MemorySource(BASE), executor)).rejects.toMatchObject({
+			code: 'DESTROYED',
+		})
+	})
+})
+
+describe('createHead', async () => {
+	const backbone = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+		strict: true,
+	})
+	const fixture = await buildHeadFixture(JUDGE_QUESTIONS.choice, backbone.digest, 2, 7)
+	const bytes = buildHeadGGUF(fixture.record, fixture.weights)
+	const header = readGGUFHeader(bytes)
+	const data = bytes.subarray(header.offset)
+
+	afterAll(() => backbone.destroy())
+
+	it('reads a head file bound to its backbone, named by the digest of its bytes', async () => {
+		const head = await createHead(new MemorySource(bytes), backbone)
+		expect(head.record).toEqual(fixture.record)
+		expect(head.digest).toBe(await digestBytes(bytes))
+		expect(head.predict(await backbone.embed([1, 2, 3], 2))).toHaveLength(3)
+	})
+
+	it('refuses a head fitted on another base, at a depth past the layers, or over another width with BINDING', async () => {
+		const narrow = await buildHeadFixture(JUDGE_QUESTIONS.choice, backbone.digest, 2, 7)
+		for (const file of [
+			buildHeadGGUF({ ...fixture.record, base: 'f'.repeat(64) }, fixture.weights),
+			buildHeadGGUF({ ...fixture.record, depth: 4 }, fixture.weights),
+			buildHeadGGUF(narrow.record, {
+				matrix: narrow.weights.matrix.subarray(0, 24),
+				bias: narrow.weights.bias,
+				mean: narrow.weights.mean.subarray(0, 8),
+				scale: narrow.weights.scale.subarray(0, 8),
+			}),
+		]) {
+			await expect(createHead(new MemorySource(file), backbone)).rejects.toMatchObject({
+				code: 'BINDING',
+			})
+		}
+	})
+
+	it('refuses a file without a record with RECORD, without a head tensor with FORMAT, and an aborted read with ABORT', async () => {
+		await expect(
+			createHead(new MemorySource(buildGGUF(new Map(), header.tensors, data)), backbone),
+		).rejects.toMatchObject({ code: 'RECORD' })
+		await expect(
+			createHead(
+				new MemorySource(
+					buildGGUF(
+						header.metadata,
+						header.tensors.filter((tensor) => tensor.name !== 'head.scale'),
+						data,
+					),
+				),
+				backbone,
+			),
+		).rejects.toMatchObject({ code: 'FORMAT' })
+		await expect(
+			createHead(new MemorySource(bytes), backbone, AbortSignal.abort()),
+		).rejects.toMatchObject({ code: 'ABORT' })
+	})
+
+	it('creates a learn judge over the backbone and its heads', async () => {
+		const judge = createLearnJudge({
+			backbone,
+			heads: [await createHead(new MemorySource(bytes), backbone)],
+		})
+		expect(judge).toBeInstanceOf(LearnJudge)
+		expect(judge.name).toBe('learn')
 	})
 })

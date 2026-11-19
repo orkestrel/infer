@@ -3,6 +3,28 @@ import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { isArray, isNumber, isRecord, isString, parseJSON } from '@orkestrel/contract'
+
+/** Holds one E1 labelled row: its id, the state text the probes embedded, and its label. */
+export interface LabelledRow {
+	readonly id: string
+	readonly state: string
+	readonly label: string
+}
+
+/** Holds the P2 probe's reference set and the decisions its fast arm scored on it. */
+export interface ProbeReference {
+	/** Holds the reference rows' ids, in file order. */
+	readonly ids: readonly string[]
+	/** Holds the rows whose 7-way argmax is their label. */
+	readonly multinomial: number
+	/** Holds the rows whose binary decision is whether their label is `correction`. */
+	readonly binary: number
+	/** Holds the correction rows the binary head raised. */
+	readonly caught: number
+	/** Holds the rows the binary head raised. */
+	readonly raised: number
+}
 
 /** Holds the pinned SmolLM2-135M files the service project reads, as text or bytes. */
 export interface ModelFiles {
@@ -33,6 +55,36 @@ export const MODEL_FILES: readonly string[] = Object.freeze([
 	'config.json',
 	'README.md',
 ])
+
+/** Holds the git-ignored probe directory whose outputs the service proofs compare against. */
+export const PROBE_ROOT = join(WORKSPACE_ROOT, 'tmp', 'probes')
+
+/** Holds the P2 probe's head file. */
+export const PROBE_HEADS_PATH = join(PROBE_ROOT, 'p2', 'out', 'heads.bin')
+
+/** Holds the P2 probe's result, whose `fit` and `reference` members describe the head file. */
+export const PROBE_RESULT_PATH = join(PROBE_ROOT, 'p2', 'out', 'portability.json')
+
+/** Holds round one's layer-30 features of the 2,770 E1 rows, f32 little-endian, 576 per row. */
+export const PROBE_FEATURES_PATH = join(PROBE_ROOT, 'rare', 'out', 'features.bin')
+
+/** Holds the row ids of `PROBE_FEATURES_PATH`, in its row order. */
+export const PROBE_INDEX_PATH = join(PROBE_ROOT, 'rare', 'out', 'features.json')
+
+/** Holds the SHA-256 of the P2 head file, as its result's `fit.sha256` records it. */
+export const PROBE_HEADS_DIGEST = 'adb7518251310a8aeea6891fb714ef9770f9f298c29845091d808b00ded0d81f'
+
+/** Holds the agent checkout's E1 folder beside this workspace, whose labelled rows the probes read. */
+export const E1_ROOT = join(WORKSPACE_ROOT, '..', 'agent', 'tmp', 'thresholds', 'e1')
+
+/** Lists the E1 labelled files, in the order the probes read their rows. */
+export const E1_FILES: readonly string[] = Object.freeze([
+	'train-labeled.jsonl',
+	'calibration-labeled.jsonl',
+])
+
+/** Holds the number of E1 labelled rows the probes sealed: 2,375 train and 395 calibration rows. */
+export const E1_ROWS = 2770
 
 /**
  * Computes a file's SHA-256 as lowercase hexadecimal.
@@ -89,5 +141,118 @@ export async function readModelFiles(root: string = MODEL_ROOT): Promise<ModelFi
 		tokenizer: await readFile(join(root, 'tokenizer.json'), 'utf8'),
 		config: await readFile(join(root, 'config.json'), 'utf8'),
 		readme: await readFile(join(root, 'README.md'), 'utf8'),
+	}
+}
+
+/**
+ * Decodes one line of an E1 labelled file, building its state as the probes built it:
+ * `assistant: <message>` for the `agent` speaker and `user: <message>` for every other.
+ *
+ * @param line - The JSON line
+ * @returns The row
+ */
+export function decodeLabelledRow(line: string): LabelledRow {
+	const row = parseJSON(line)
+	if (!isRecord(row)) throw new Error(`An E1 line is not a JSON record: ${line.slice(0, 80)}`)
+	const { id, speaker, message, label } = row
+	if (!isString(id) || !isString(speaker) || !isString(message) || !isString(label)) {
+		throw new Error(
+			`An E1 line lacks a string id, speaker, message, or label: ${line.slice(0, 80)}`,
+		)
+	}
+	return { id, state: `${speaker === 'agent' ? 'assistant' : 'user'}: ${message}`, label }
+}
+
+/**
+ * Reads every E1 labelled row, the train rows then the calibration rows, in file order.
+ *
+ * @param root - The E1 folder. Default: `E1_ROOT`
+ * @returns The rows
+ */
+export async function readLabelledRows(root: string = E1_ROOT): Promise<readonly LabelledRow[]> {
+	const texts = await Promise.all(E1_FILES.map(async (name) => readFile(join(root, name), 'utf8')))
+	return texts.flatMap((text) =>
+		text
+			.split(/\r\n|\n/)
+			.filter((line) => line.trim().length > 0)
+			.map((line) => decodeLabelledRow(line)),
+	)
+}
+
+/**
+ * Reads round one's layer-30 features of the E1 rows, by row id.
+ *
+ * @returns Each row's 576-value feature
+ */
+export async function readProbeFeatures(): Promise<ReadonlyMap<string, Float32Array<ArrayBuffer>>> {
+	const index = parseJSON(await readFile(PROBE_INDEX_PATH, 'utf8'))
+	const ids: unknown = isRecord(index) ? index['ids'] : undefined
+	const dimension: unknown = isRecord(index) ? index['dimension'] : undefined
+	if (!isArray(ids) || !ids.every(isString) || !isNumber(dimension)) {
+		throw new Error(`${PROBE_INDEX_PATH} holds no ids and dimension.`)
+	}
+	const bytes = await readFile(PROBE_FEATURES_PATH)
+	if (bytes.length !== ids.length * dimension * 4) {
+		throw new Error(`${PROBE_FEATURES_PATH} holds ${bytes.length} bytes, not ${ids.length} rows.`)
+	}
+	return new Map(
+		ids.map((id, row) => [
+			id,
+			Float32Array.from({ length: dimension }, (_, lane) =>
+				bytes.readFloatLE(4 * (row * dimension + lane)),
+			),
+		]),
+	)
+}
+
+/**
+ * Reads the P2 probe's reference set and the fast arm's decision counts on it.
+ *
+ * @returns The reference
+ */
+export async function readProbeReference(): Promise<ProbeReference> {
+	const result = parseJSON(await readFile(PROBE_RESULT_PATH, 'utf8'))
+	const reference: unknown = isRecord(result) ? result['reference'] : undefined
+	const fit: unknown = isRecord(result) ? result['fit'] : undefined
+	const scored: unknown = isRecord(fit) ? fit['reference'] : undefined
+	const fast: unknown = isRecord(scored) ? scored['fast'] : undefined
+	const ids: unknown = isRecord(reference) ? reference['ids'] : undefined
+	if (!isArray(ids) || !ids.every(isString) || !isRecord(fast)) {
+		throw new Error(`${PROBE_RESULT_PATH} holds no reference ids and fast scores.`)
+	}
+	const { multinomial, binary, caught, raised } = fast
+	if (!isNumber(multinomial) || !isNumber(binary) || !isNumber(caught) || !isNumber(raised)) {
+		throw new Error(`${PROBE_RESULT_PATH} holds no fast decision counts.`)
+	}
+	return { ids, multinomial, binary, caught, raised }
+}
+
+/**
+ * Throws a loud error unless the probe outputs and the E1 rows the service proofs compare against
+ * are present: the P2 head file with its pinned digest, the P2 result, round one's features, and
+ * all 2,770 labelled rows.
+ */
+export async function requireProbes(): Promise<void> {
+	const missing = [
+		PROBE_HEADS_PATH,
+		PROBE_RESULT_PATH,
+		PROBE_FEATURES_PATH,
+		PROBE_INDEX_PATH,
+		...E1_FILES.map((name) => join(E1_ROOT, name)),
+	].filter((path) => !existsSync(path))
+	if (missing.length > 0) {
+		throw new Error(
+			`The service project needs the P2 and rare-class probe outputs under ${PROBE_ROOT} and the E1 labelled rows under ${E1_ROOT}; it lacks ${missing.join(', ')}.`,
+		)
+	}
+	const digest = await digestFile(PROBE_HEADS_PATH)
+	if (digest !== PROBE_HEADS_DIGEST) {
+		throw new Error(
+			`${PROBE_HEADS_PATH} has SHA-256 ${digest}; the service project pins ${PROBE_HEADS_DIGEST}.`,
+		)
+	}
+	const rows = await readLabelledRows()
+	if (rows.length !== E1_ROWS) {
+		throw new Error(`${E1_ROOT} holds ${rows.length} labelled rows; the probes sealed ${E1_ROWS}.`)
 	}
 }

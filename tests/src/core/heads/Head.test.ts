@@ -1,0 +1,116 @@
+import { captureError } from '@orkestrel/test'
+import { Head, LearnError } from '@src/core'
+import { describe, expect, it } from 'vitest'
+import {
+	buildHeadFixture,
+	computeReferenceDistribution,
+	JUDGE_QUESTIONS,
+	TINY_ARCHITECTURE,
+} from '../../../setup.js'
+
+const DIGEST = 'e'.repeat(64)
+const FEATURE = Float32Array.from({ length: TINY_ARCHITECTURE.dimension }, (_, lane) =>
+	Math.sin(lane + 1),
+)
+
+describe('Head', () => {
+	it('predicts the calibrated softmax of an independent formulation within 1e-12, in both modes', async () => {
+		for (const question of Object.values(JUDGE_QUESTIONS)) {
+			const fixture = await buildHeadFixture(question, 'a'.repeat(64), 2, 5)
+			const reference = computeReferenceDistribution(
+				fixture.weights,
+				fixture.record.calibration,
+				FEATURE,
+			)
+			for (const strict of [true, false]) {
+				const probabilities = new Head(DIGEST, fixture.record, fixture.weights, strict).predict(
+					FEATURE,
+				)
+				expect(probabilities).toHaveLength(fixture.record.labels.length)
+				expect(
+					probabilities.every((value, index) => Math.abs(value - (reference[index] ?? 0)) < 1e-12),
+				).toBe(true)
+				expect(Math.abs(probabilities.reduce((sum, value) => sum + value, 0) - 1)).toBeLessThan(
+					1e-12,
+				)
+			}
+		}
+	})
+
+	it('divides by the temperature and adds the calibration bias, and an identity calibration differs', async () => {
+		const fixture = await buildHeadFixture(JUDGE_QUESTIONS.choice, 'a'.repeat(64), 2, 5)
+		const calibrated = new Head(DIGEST, fixture.record, fixture.weights, false).predict(FEATURE)
+		const identity = { temperature: 1, bias: [0, 0, 0] }
+		const plain = new Head(
+			DIGEST,
+			{ ...fixture.record, calibration: identity },
+			fixture.weights,
+			false,
+		).predict(FEATURE)
+		const hot = new Head(
+			DIGEST,
+			{ ...fixture.record, calibration: { temperature: 1e9, bias: [0, Math.log(2), Math.log(3)] } },
+			fixture.weights,
+			false,
+		).predict(FEATURE)
+		const expected = computeReferenceDistribution(fixture.weights, identity, FEATURE)
+		expect(plain.every((value, index) => Math.abs(value - (expected[index] ?? 0)) < 1e-12)).toBe(
+			true,
+		)
+		expect(calibrated.some((value, index) => Math.abs(value - (plain[index] ?? 0)) > 1e-3)).toBe(
+			true,
+		)
+		expect(hot.every((value, index) => Math.abs(value - (index + 1) / 6) < 1e-6)).toBe(true)
+	})
+
+	it('owns copies of its weights, so a later change to the caller arrays changes nothing', async () => {
+		const fixture = await buildHeadFixture(JUDGE_QUESTIONS.noul, 'a'.repeat(64), 1, 9)
+		const matrix = fixture.weights.matrix.slice()
+		const head = new Head(DIGEST, fixture.record, { ...fixture.weights, matrix }, true)
+		const before = head.predict(FEATURE)
+		matrix.fill(0)
+		expect(head.predict(FEATURE)).toStrictEqual(before)
+		expect(head.digest).toBe(DIGEST)
+		expect(head.record).toEqual(fixture.record)
+	})
+
+	it('refuses a feature of another width or with a value that is not finite with ARGUMENT', async () => {
+		const fixture = await buildHeadFixture(JUDGE_QUESTIONS.score, 'a'.repeat(64), 1, 3)
+		const head = new Head(DIGEST, fixture.record, fixture.weights, false)
+		for (const feature of [
+			new Float32Array(15),
+			new Float32Array(17),
+			Float32Array.from(FEATURE, (value, lane) => (lane === 3 ? Number.NaN : value)),
+			Float32Array.from(FEATURE, (value, lane) => (lane === 0 ? Infinity : value)),
+		]) {
+			expect(captureError(() => head.predict(feature))).toMatchObject({ code: 'ARGUMENT' })
+		}
+	})
+
+	it('refuses a malformed digest, a record that fails its contract, and weights that do not fit', async () => {
+		const fixture = await buildHeadFixture(JUDGE_QUESTIONS.choice, 'a'.repeat(64), 1, 3)
+		const { record, weights } = fixture
+		expect(captureError(() => new Head('E'.repeat(64), record, weights, false))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		expect(
+			captureError(() => new Head(DIGEST, { ...record, depth: 0 }, weights, false)),
+		).toMatchObject({ code: 'RECORD' })
+		for (const changed of [
+			{ ...weights, bias: weights.bias.subarray(1) },
+			{ ...weights, matrix: weights.matrix.subarray(1) },
+			{
+				...weights,
+				scale: Float32Array.from(weights.scale, (value, lane) => (lane === 2 ? 0 : value)),
+			},
+			{
+				...weights,
+				mean: Float32Array.from(weights.mean, (value, lane) => (lane === 2 ? Number.NaN : value)),
+			},
+		]) {
+			const error = captureError(() => new Head(DIGEST, record, changed, false))
+			expect(error).toBeInstanceOf(LearnError)
+			expect(error).toMatchObject({ code: 'ARGUMENT' })
+		}
+	})
+})

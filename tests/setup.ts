@@ -1,13 +1,19 @@
 import type {
 	ByteSourceInterface,
+	Calibration,
+	Digest,
 	GGUFValue,
 	HeadRecord,
+	HeadWeights,
 	Architecture,
 	ExecutorContext,
 	ExecutorInterface,
+	MultiplyCommand,
 	ThreadContext,
 	ThreadHostInterface,
+	TokenizerInterface,
 } from '@src/core'
+import type { JudgeQuestion } from '@orkestrel/agent'
 import type { RecorderInterface } from '@orkestrel/test'
 import {
 	buildByteTable,
@@ -15,7 +21,10 @@ import {
 	compileKernel,
 	computeActivationOffset,
 	computeProjection,
+	computeSignature,
+	importBase,
 } from '@src/core'
+import { collectQuestionKeys } from '@orkestrel/agent'
 import { createRecorder, waitForAbort, requireValue } from '@orkestrel/test'
 
 /** Describes one metadata entry of a hand-written GGUF file: its key, its encoding, its payload. */
@@ -1081,4 +1090,691 @@ export function createInertHost(size: number): HostFixture {
 		starts,
 		destroys,
 	}
+}
+
+/** Pairs a head file's record with its weights. */
+export interface HeadFixture {
+	readonly record: HeadRecord
+	readonly weights: HeadWeights
+}
+
+/** Pairs an executor that delegates to a real one with the recorder of its multiplies. */
+export interface RecordingExecutor {
+	readonly executor: ExecutorInterface
+	readonly multiplies: RecorderInterface<readonly [MultiplyCommand]>
+}
+
+/** Holds the parameters of the P2 probe's two heads, as its `heads.bin` stores them. */
+export interface ProbeHeads {
+	readonly columns: number
+	readonly classes: number
+	readonly mean: Float64Array
+	readonly scale: Float64Array
+	readonly multinomial: Float64Array
+	readonly binary: Float64Array
+}
+
+/**
+ * Holds the tiny decoder the forward proofs load: 16 wide, 3 blocks, 4 query heads of 4 lanes over 2
+ * key-value heads, a width of 24, and the 264-token fixture vocabulary. Its epsilon is the single
+ * precision value the importer stores.
+ */
+export const TINY_ARCHITECTURE: Architecture = Object.freeze({
+	dimension: 16,
+	layers: 3,
+	queries: 4,
+	groups: 2,
+	width: 24,
+	vocabulary: 264,
+	theta: 10_000,
+	epsilon: Math.fround(1e-5),
+})
+
+/** Holds the `config.json` members that turn the importer fixture's configuration into the tiny decoder's. */
+export const TINY_CONFIG: Readonly<Record<string, unknown>> = Object.freeze({
+	hidden_size: 16,
+	intermediate_size: 24,
+	num_attention_heads: 4,
+	num_key_value_heads: 2,
+	num_hidden_layers: 3,
+})
+
+/** Lists the tiny checkpoint's Hugging Face tensors and their `[rows, columns]` shapes, in GGUF order. */
+export const TINY_TENSORS: ReadonlyArray<readonly [name: string, shape: readonly number[]]> =
+	Object.freeze([
+		['model.embed_tokens.weight', [264, 16]],
+		...Array.from(
+			{ length: 3 },
+			(_, layer): ReadonlyArray<readonly [string, readonly number[]]> => [
+				[`model.layers.${layer}.input_layernorm.weight`, [16]],
+				[`model.layers.${layer}.self_attn.q_proj.weight`, [16, 16]],
+				[`model.layers.${layer}.self_attn.k_proj.weight`, [8, 16]],
+				[`model.layers.${layer}.self_attn.v_proj.weight`, [8, 16]],
+				[`model.layers.${layer}.self_attn.o_proj.weight`, [16, 16]],
+				[`model.layers.${layer}.post_attention_layernorm.weight`, [16]],
+				[`model.layers.${layer}.mlp.gate_proj.weight`, [24, 16]],
+				[`model.layers.${layer}.mlp.up_proj.weight`, [24, 16]],
+				[`model.layers.${layer}.mlp.down_proj.weight`, [16, 24]],
+			],
+		).flat(),
+		['model.norm.weight', [16]],
+	])
+
+/** Holds one question of each form, worded for the judge proofs. */
+export const JUDGE_QUESTIONS: Readonly<Record<'choice' | 'score' | 'noul', JudgeQuestion>> =
+	Object.freeze({
+		choice: {
+			form: 'choice',
+			instructions: 'Which label fits this ticket?',
+			criteria: { billing: 'Payments and refunds', bug: null, other: 'Anything else' },
+		},
+		score: {
+			form: 'score',
+			instructions: 'How severe is the reported issue?',
+			criteria: ['Cosmetic', null, 'Blocking'],
+		},
+		noul: {
+			form: 'noul',
+			instructions: 'Does the customer ask for money back?',
+			criteria: { true: 'A refund is asked for.', false: 'No refund is asked for.' },
+		},
+	})
+
+/** Lists the seven E1 categories, in the order the P2 probe's 7-way head emits them. */
+export const PROBE_CATEGORIES: readonly string[] = Object.freeze([
+	'fact',
+	'rule',
+	'correction',
+	'request',
+	'opinion',
+	'chatter',
+	'distractor',
+])
+
+/** Holds the questions the P2 probe's heads answer: the 7-way category and the binary correction. */
+export const PROBE_QUESTIONS: Readonly<Record<'category' | 'correction', JudgeQuestion>> =
+	Object.freeze({
+		category: {
+			form: 'choice',
+			instructions: 'Which category does this message belong to?',
+			criteria: Object.fromEntries(PROBE_CATEGORIES.map((category) => [category, null])),
+		},
+		correction: {
+			form: 'noul',
+			instructions: 'Does this message correct something said earlier?',
+		},
+	})
+
+/** Holds the magic of the P2 probe's head file, `P2HD` read as a little-endian u32. */
+export const PROBE_HEADS_MAGIC = 0x44483250
+
+/**
+ * Builds the tiny checkpoint's weights in single precision: each norm gain in [0.75, 1.25] and every
+ * other value in [-0.47, 0.47], from `buildFixtureValues`.
+ *
+ * @returns Each Hugging Face tensor's values, row-major, by name
+ */
+export function buildTinyWeights(): ReadonlyMap<string, Float32Array<ArrayBuffer>> {
+	return new Map(
+		TINY_TENSORS.map(([name, shape], index) => [
+			name,
+			Float32Array.from(
+				buildFixtureValues(
+					index,
+					shape.reduce((product, extent) => product * extent, 1),
+				),
+				(value) => (name.endsWith('norm.weight') ? 1 + value / 120 : value / 64),
+			),
+		]),
+	)
+}
+
+/**
+ * Builds the tiny decoder's GGUF base through the importer: an F32 safetensors checkpoint of
+ * `buildTinyWeights`, the fixture tokenizer, and the tiny configuration.
+ *
+ * @returns The base file's bytes
+ */
+export function buildTinyBase(): Uint8Array<ArrayBuffer> {
+	const weights = buildTinyWeights()
+	return importBase(
+		buildSafetensors(
+			TINY_TENSORS.map(([name, shape]) => ({
+				name,
+				dtype: 'F32',
+				shape,
+				bytes: new Uint8Array(readTinyTensor(weights, name).buffer),
+			})),
+		),
+		buildTokenizerJSON(),
+		buildConfigJSON(TINY_CONFIG),
+	)
+}
+
+/**
+ * Reads one tensor of the tiny checkpoint's weights, failing loudly when it is absent.
+ *
+ * @param weights - The weights `buildTinyWeights` built
+ * @param name - The Hugging Face tensor name
+ * @returns The tensor's values
+ */
+export function readTinyTensor(
+	weights: ReadonlyMap<string, Float32Array<ArrayBuffer>>,
+	name: string,
+): Float32Array<ArrayBuffer> {
+	return requireValue(weights.get(name), `the tiny checkpoint holds ${name}`)
+}
+
+/**
+ * Multiplies a row-major matrix of `rows` rows by a vector in double precision.
+ *
+ * @param matrix - The matrix, `vector.length` columns wide
+ * @param rows - The number of rows
+ * @param vector - The vector
+ * @returns The product
+ */
+export function multiplyReference(
+	matrix: Float32Array,
+	rows: number,
+	vector: readonly number[],
+): readonly number[] {
+	const columns = vector.length
+	return Array.from({ length: rows }, (_, row) =>
+		vector.reduce(
+			(sum, value, column) => sum + (matrix[row * columns + column] ?? Number.NaN) * value,
+			0,
+		),
+	)
+}
+
+/**
+ * Applies a Llama RMS normalization to a vector: each element times its gain over the root of the
+ * mean square plus epsilon.
+ *
+ * @param vector - The vector
+ * @param gain - The gain of each element
+ * @param epsilon - The normalization's epsilon
+ * @returns The normalized vector
+ */
+export function scaleReference(
+	vector: readonly number[],
+	gain: Float32Array,
+	epsilon: number,
+): readonly number[] {
+	const root = Math.sqrt(
+		vector.reduce((sum, value) => sum + value * value, 0) / vector.length + epsilon,
+	)
+	return vector.map((value, index) => ((gain[index] ?? Number.NaN) * value) / root)
+}
+
+/**
+ * Rotates each head of a vector by a position, in the Hugging Face half-split layout: lane `j` of a
+ * head pairs with lane `j + head / 2` and turns by `position * theta ** (-2j / head)` radians.
+ *
+ * @param vector - The heads, end to end
+ * @param head - The width of one head
+ * @param position - The token's position
+ * @param theta - The rotary frequency base
+ * @returns The rotated vector
+ */
+export function rotateReference(
+	vector: readonly number[],
+	head: number,
+	position: number,
+	theta: number,
+): readonly number[] {
+	const half = head / 2
+	return vector.map((value, index) => {
+		const lane = index % head
+		const angle = position * theta ** (-(2 * (lane % half)) / head)
+		return lane < half
+			? value * Math.cos(angle) - (vector[index + half] ?? Number.NaN) * Math.sin(angle)
+			: value * Math.cos(angle) + (vector[index - half] ?? Number.NaN) * Math.sin(angle)
+	})
+}
+
+/**
+ * Computes causal grouped-query attention for every token: each query head attends its key-value
+ * group at positions 0 to its own, with a softmax over scaled dot products.
+ *
+ * @param queries - Each token's query heads, end to end
+ * @param keys - Each token's key heads, end to end
+ * @param values - Each token's value heads, end to end
+ * @param architecture - The decoder's shape
+ * @returns Each token's attention output, its heads end to end
+ */
+export function attendReference(
+	queries: ReadonlyArray<readonly number[]>,
+	keys: ReadonlyArray<readonly number[]>,
+	values: ReadonlyArray<readonly number[]>,
+	architecture: Architecture,
+): ReadonlyArray<readonly number[]> {
+	const head = architecture.dimension / architecture.queries
+	const ratio = architecture.queries / architecture.groups
+	return queries.map((query, token) =>
+		Array.from({ length: architecture.queries }, (_, index) => {
+			const group = Math.floor(index / ratio)
+			const scores = keys
+				.slice(0, token + 1)
+				.map(
+					(key) =>
+						Array.from(
+							{ length: head },
+							(_lane, lane) =>
+								(query[index * head + lane] ?? Number.NaN) *
+								(key[group * head + lane] ?? Number.NaN),
+						).reduce((sum, product) => sum + product, 0) / Math.sqrt(head),
+				)
+			const peak = Math.max(...scores)
+			const weights = scores.map((score) => Math.exp(score - peak))
+			const mass = weights.reduce((sum, weight) => sum + weight, 0)
+			return Array.from(
+				{ length: head },
+				(_lane, lane) =>
+					weights.reduce(
+						(sum, weight, position) =>
+							sum + weight * (values[position]?.[group * head + lane] ?? Number.NaN),
+						0,
+					) / mass,
+			)
+		}).flat(),
+	)
+}
+
+/**
+ * Runs one Llama decoder block over every token's residual vector, from the Hugging Face weights, in
+ * double precision.
+ *
+ * @param weights - The weights `buildTinyWeights` built
+ * @param architecture - The decoder's shape
+ * @param layer - The block
+ * @param states - Each token's residual vector
+ * @returns Each token's residual vector after the block
+ */
+export function computeReferenceLayer(
+	weights: ReadonlyMap<string, Float32Array<ArrayBuffer>>,
+	architecture: Architecture,
+	layer: number,
+	states: ReadonlyArray<readonly number[]>,
+): ReadonlyArray<readonly number[]> {
+	const { dimension, groups, width, theta, epsilon } = architecture
+	const head = dimension / architecture.queries
+	const prefix = `model.layers.${layer}.`
+	const attention = readTinyTensor(weights, `${prefix}input_layernorm.weight`)
+	const normed = states.map((state) => scaleReference(state, attention, epsilon))
+	const query = readTinyTensor(weights, `${prefix}self_attn.q_proj.weight`)
+	const key = readTinyTensor(weights, `${prefix}self_attn.k_proj.weight`)
+	const value = readTinyTensor(weights, `${prefix}self_attn.v_proj.weight`)
+	const queries = normed.map((state, position) =>
+		rotateReference(multiplyReference(query, dimension, state), head, position, theta),
+	)
+	const keys = normed.map((state, position) =>
+		rotateReference(multiplyReference(key, groups * head, state), head, position, theta),
+	)
+	const values = normed.map((state) => multiplyReference(value, groups * head, state))
+	const attended = attendReference(queries, keys, values, architecture)
+	const output = readTinyTensor(weights, `${prefix}self_attn.o_proj.weight`)
+	const mixed = states.map((state, token) => {
+		const projected = multiplyReference(output, dimension, attended[token] ?? [])
+		return state.map((element, index) => element + (projected[index] ?? Number.NaN))
+	})
+	const feedforward = readTinyTensor(weights, `${prefix}post_attention_layernorm.weight`)
+	const gate = readTinyTensor(weights, `${prefix}mlp.gate_proj.weight`)
+	const up = readTinyTensor(weights, `${prefix}mlp.up_proj.weight`)
+	const down = readTinyTensor(weights, `${prefix}mlp.down_proj.weight`)
+	return mixed.map((state) => {
+		const input = scaleReference(state, feedforward, epsilon)
+		const gates = multiplyReference(gate, width, input)
+		const ups = multiplyReference(up, width, input)
+		const product = gates.map(
+			(element, index) => (element / (1 + Math.exp(-element))) * (ups[index] ?? Number.NaN),
+		)
+		const projected = multiplyReference(down, dimension, product)
+		return state.map((element, index) => element + (projected[index] ?? Number.NaN))
+	})
+}
+
+/**
+ * Computes each token's final-normalized state after `depth` decoder blocks, from the Hugging Face
+ * weights, in double precision: an independent forward written from the Llama equations.
+ *
+ * @param weights - The weights `buildTinyWeights` built
+ * @param architecture - The decoder's shape
+ * @param tokens - The state's token ids
+ * @param depth - The number of blocks to run
+ * @returns Each token's state
+ */
+export function computeReferenceStates(
+	weights: ReadonlyMap<string, Float32Array<ArrayBuffer>>,
+	architecture: Architecture,
+	tokens: readonly number[],
+	depth: number,
+): ReadonlyArray<readonly number[]> {
+	const { dimension, epsilon } = architecture
+	const embedding = readTinyTensor(weights, 'model.embed_tokens.weight')
+	const initial = tokens.map((token) =>
+		Array.from(embedding.subarray(token * dimension, (token + 1) * dimension)),
+	)
+	const final = Array.from({ length: depth }, (_, layer) => layer).reduce<
+		ReadonlyArray<readonly number[]>
+	>((states, layer) => computeReferenceLayer(weights, architecture, layer, states), initial)
+	const gain = readTinyTensor(weights, 'model.norm.weight')
+	return final.map((state) => scaleReference(state, gain, epsilon))
+}
+
+/**
+ * Computes the mean of the final-normalized states of `computeReferenceStates`, rounded to single
+ * precision.
+ *
+ * @param weights - The weights `buildTinyWeights` built
+ * @param architecture - The decoder's shape
+ * @param tokens - The state's token ids
+ * @param depth - The number of blocks to run
+ * @returns The pooled feature
+ */
+export function computeReferenceFeature(
+	weights: ReadonlyMap<string, Float32Array<ArrayBuffer>>,
+	architecture: Architecture,
+	tokens: readonly number[],
+	depth: number,
+): Float32Array<ArrayBuffer> {
+	const states = computeReferenceStates(weights, architecture, tokens, depth)
+	return Float32Array.from(
+		{ length: architecture.dimension },
+		(_, lane) =>
+			states.reduce((sum, state) => sum + (state[lane] ?? Number.NaN), 0) / states.length,
+	)
+}
+
+/**
+ * Computes a linear head's calibrated distribution as `1 / sum_k exp(z_k - z_l)`, a softmax written
+ * apart from the head's own.
+ *
+ * @param weights - The head's weights
+ * @param calibration - The head's calibration
+ * @param feature - The feature
+ * @returns Each label's probability
+ */
+export function computeReferenceDistribution(
+	weights: HeadWeights,
+	calibration: Calibration,
+	feature: Float32Array,
+): readonly number[] {
+	const width = weights.mean.length
+	const standard = Array.from(
+		feature,
+		(value, column) =>
+			(value - (weights.mean[column] ?? Number.NaN)) / (weights.scale[column] ?? Number.NaN),
+	)
+	const logits = Array.from(
+		weights.bias,
+		(bias, label) =>
+			standard.reduce(
+				(sum, value, column) =>
+					sum + value * (weights.matrix[label * width + column] ?? Number.NaN),
+				bias,
+			) /
+				calibration.temperature +
+			(calibration.bias[label] ?? Number.NaN),
+	)
+	return logits.map((logit) => 1 / logits.reduce((sum, other) => sum + Math.exp(other - logit), 0))
+}
+
+/**
+ * Creates an executor that records each multiply, calls a hook with the count so far, and delegates
+ * every call to a real executor.
+ *
+ * @param inner - The real executor
+ * @param hook - Called after each multiply is recorded, before it runs
+ * @returns The recording executor and its recorder
+ */
+export function createRecordingExecutor(
+	inner: ExecutorInterface,
+	hook?: (count: number) => void,
+): RecordingExecutor {
+	const multiplies = createRecorder<readonly [MultiplyCommand]>()
+	return {
+		executor: {
+			get shared() {
+				return inner.shared
+			},
+			start: async (context: ExecutorContext, signal?: AbortSignal) => inner.start(context, signal),
+			multiply: (command: MultiplyCommand) => {
+				multiplies.handler(command)
+				hook?.(multiplies.count)
+				inner.multiply(command)
+			},
+			attend: (command) => inner.attend(command),
+			destroy: async () => inner.destroy(),
+		},
+		multiplies,
+	}
+}
+
+/**
+ * Builds a head over the tiny decoder's features that answers a question: its labels are the
+ * question's candidate keys, its weights come from `buildFixtureValues`, and its calibration is
+ * a temperature of 1.25 and a bias that rises with the label.
+ *
+ * @param question - The question the head answers
+ * @param base - The digest of the base the head binds to
+ * @param depth - The depth the head reads
+ * @param seed - Shifts the weights' values
+ * @returns The head's record and weights
+ */
+export async function buildHeadFixture(
+	question: JudgeQuestion,
+	base: Digest,
+	depth: number,
+	seed: number,
+): Promise<HeadFixture> {
+	const labels = collectQuestionKeys(question)
+	const width = TINY_ARCHITECTURE.dimension
+	return {
+		record: {
+			base,
+			depth,
+			pooling: 'mean',
+			signature: await computeSignature(question),
+			labels,
+			calibration: { temperature: 1.25, bias: labels.map((_, index) => index / 10 - 0.1) },
+			dataset: 'd'.repeat(64),
+			seed,
+			metrics: { accuracy: 0.9 },
+		},
+		weights: {
+			matrix: Float32Array.from(
+				buildFixtureValues(seed, labels.length * width),
+				(value) => value / 16,
+			),
+			bias: Float32Array.from(buildFixtureValues(seed + 1, labels.length), (value) => value / 30),
+			mean: Float32Array.from(buildFixtureValues(seed + 2, width), (value) => value / 300),
+			scale: Float32Array.from(
+				buildFixtureValues(seed + 3, width),
+				(value) => 0.5 + Math.abs(value) / 60,
+			),
+		},
+	}
+}
+
+/**
+ * Recovers the last token's final-normalized state from two pooled features: the state's mean times
+ * its token count, less the mean of the state without its last token times one fewer. A causal
+ * forward gives every earlier token the same state in both forwards.
+ *
+ * @param feature - The pooled feature of the whole state
+ * @param prefix - The pooled feature of the state without its last token
+ * @param count - The state's token count
+ * @returns The last token's state
+ */
+export function recoverLastState(
+	feature: Float32Array,
+	prefix: Float32Array,
+	count: number,
+): readonly number[] {
+	return Array.from(
+		feature,
+		(value, lane) => count * value - (count - 1) * (prefix[lane] ?? Number.NaN),
+	)
+}
+
+/**
+ * Computes the logit of every token through a tied output embedding: each embedding row's dot product
+ * with a final-normalized state, in double precision.
+ *
+ * @param embedding - The `[vocabulary, dimension]` embedding, row-major
+ * @param state - The final-normalized state
+ * @returns Each token's logit, by id
+ */
+export function computeLogits(embedding: Float32Array, state: readonly number[]): Float64Array {
+	const dimension = state.length
+	return Float64Array.from({ length: embedding.length / dimension }, (_, token) =>
+		state.reduce(
+			(sum, value, lane) => sum + value * (embedding[token * dimension + lane] ?? Number.NaN),
+			0,
+		),
+	)
+}
+
+/**
+ * Counts the tokens whose logit is greater than one token's, which is that token's rank from 0.
+ *
+ * @param logits - Each token's logit
+ * @param token - The token
+ * @returns The token's rank
+ */
+export function rankToken(logits: Float64Array, token: number): number {
+	const own = logits[token] ?? Number.NaN
+	return logits.filter((value) => value > own).length
+}
+
+/**
+ * Cuts text to a prefix that encodes to exactly `length` tokens, by decoding nearby token prefixes
+ * and keeping the first that encodes back to that length.
+ *
+ * @param tokenizer - The tokenizer
+ * @param text - The text, which encodes to more than `length` tokens
+ * @param length - The token count to reach
+ * @returns The prefix, or undefined when no nearby cut encodes to `length` tokens
+ */
+export function cutState(
+	tokenizer: TokenizerInterface,
+	text: string,
+	length: number,
+): string | undefined {
+	const tokens = tokenizer.encode(text)
+	return Array.from({ length: 17 }, (_, offset) =>
+		tokenizer.decode(tokens.slice(0, length - 8 + offset)),
+	).find((prefix) => tokenizer.encode(prefix).length === length)
+}
+
+/**
+ * Decodes the P2 probe's head file: a 16-byte header (the magic, the columns, and the classes as
+ * little-endian u32, then a zero u32), then little-endian f64 runs of the mean, the scale, the 7-way
+ * head's rows (each its weights then its bias), and the binary head (its weights then its bias).
+ *
+ * @param bytes - The file's bytes
+ * @returns The heads
+ */
+export function decodeProbeHeads(bytes: Uint8Array): ProbeHeads {
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+	const columns = view.getUint32(4, true)
+	const classes = view.getUint32(8, true)
+	const counts = [columns, columns, classes * (columns + 1), columns + 1]
+	if (
+		view.getUint32(0, true) !== PROBE_HEADS_MAGIC ||
+		bytes.length !== 16 + 8 * counts.reduce((total, count) => total + count, 0)
+	) {
+		throw new Error(`The P2 head file holds ${bytes.length} bytes that do not decode as P2 heads.`)
+	}
+	const [mean, scale, multinomial, binary] = counts.map((count, index) => {
+		const start = 16 + 8 * counts.slice(0, index).reduce((total, prior) => total + prior, 0)
+		return Float64Array.from({ length: count }, (_, element) =>
+			view.getFloat64(start + 8 * element, true),
+		)
+	})
+	return {
+		columns,
+		classes,
+		mean: requireValue(mean, 'the P2 heads hold a mean'),
+		scale: requireValue(scale, 'the P2 heads hold a scale'),
+		multinomial: requireValue(multinomial, 'the P2 heads hold a 7-way head'),
+		binary: requireValue(binary, 'the P2 heads hold a binary head'),
+	}
+}
+
+/**
+ * Builds the learn heads equal to the P2 probe's: the 7-way head answers `PROBE_QUESTIONS.category`,
+ * and the binary head answers `PROBE_QUESTIONS.correction` as a two-label softmax whose `true` logit
+ * is the binary head's and whose `false` logit is 0, which is the binary head's sigmoid. Both read
+ * the P2 standardization and keep an identity calibration.
+ *
+ * @param heads - The P2 heads
+ * @param base - The digest of the base both heads bind to
+ * @param depth - The depth both heads read
+ * @param dataset - The digest recorded as each head's dataset
+ * @returns The category head and the correction head
+ */
+export async function buildProbeHeadFixtures(
+	heads: ProbeHeads,
+	base: Digest,
+	depth: number,
+	dataset: Digest,
+): Promise<readonly [category: HeadFixture, correction: HeadFixture]> {
+	const { columns, classes, multinomial, binary } = heads
+	const mean = Float32Array.from(heads.mean)
+	const scale = Float32Array.from(heads.scale)
+	const record: Pick<HeadRecord, 'base' | 'depth' | 'pooling' | 'dataset' | 'seed' | 'metrics'> = {
+		base,
+		depth,
+		pooling: 'mean',
+		dataset,
+		seed: 0,
+		metrics: {},
+	}
+	const correction = collectQuestionKeys(PROBE_QUESTIONS.correction)
+	return [
+		{
+			record: {
+				...record,
+				signature: await computeSignature(PROBE_QUESTIONS.category),
+				labels: PROBE_CATEGORIES,
+				calibration: { temperature: 1, bias: PROBE_CATEGORIES.map(() => 0) },
+			},
+			weights: {
+				matrix: Float32Array.from(
+					{ length: classes * columns },
+					(_, index) =>
+						multinomial[Math.floor(index / columns) * (columns + 1) + (index % columns)] ??
+						Number.NaN,
+				),
+				bias: Float32Array.from(
+					{ length: classes },
+					(_, label) => multinomial[label * (columns + 1) + columns] ?? Number.NaN,
+				),
+				mean,
+				scale,
+			},
+		},
+		{
+			record: {
+				...record,
+				signature: await computeSignature(PROBE_QUESTIONS.correction),
+				labels: correction,
+				calibration: { temperature: 1, bias: correction.map(() => 0) },
+			},
+			weights: {
+				matrix: Float32Array.from({ length: correction.length * columns }, (_, index) =>
+					correction[Math.floor(index / columns)] === 'true'
+						? (binary[index % columns] ?? Number.NaN)
+						: 0,
+				),
+				bias: Float32Array.from(correction, (label) =>
+					label === 'true' ? (binary[columns] ?? Number.NaN) : 0,
+				),
+				mean,
+				scale,
+			},
+		},
+	]
 }

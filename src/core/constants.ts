@@ -994,3 +994,70 @@ export const THREAD_PROGRAM = `function serveThread(setup, post) {
 	post({ stopped: true })
 }
 `
+
+/**
+ * Holds the most state tokens one backbone `embed` admits when its options name no `limit`.
+ *
+ * @remarks
+ * The P1 probe read a 128-token state on SmolLM2-135M within 450 ms on 15 Node workers, so this is
+ * the admitted state limit.
+ *
+ * @example
+ * ```ts
+ * BACKBONE_LIMIT // 128
+ * ```
+ */
+export const BACKBONE_LIMIT = 128
+
+/**
+ * Holds the bytes in one WebAssembly memory page.
+ *
+ * @remarks
+ * Mirrors the page size the WebAssembly specification fixes for a 32-bit memory.
+ *
+ * @example
+ * ```ts
+ * Math.ceil(bytes / MEMORY_PAGE) // the pages a memory of `bytes` bytes needs
+ * ```
+ */
+export const MEMORY_PAGE = 65_536
+
+/**
+ * Maps each parameter of a head to the name of the GGUF tensor a head file stores it under.
+ *
+ * @remarks
+ * `matrix` holds the `[labels, width]` weight matrix, which GGUF records innermost first as
+ * `[width, labels]`; `bias` holds `[labels]`; `mean` and `scale` hold `[width]`.
+ *
+ * @example
+ * ```ts
+ * HEAD_TENSORS.matrix // 'head.weight'
+ * ```
+ */
+export const HEAD_TENSORS = Object.freeze({
+	matrix: 'head.weight',
+	bias: 'head.bias',
+	mean: 'head.mean',
+	scale: 'head.scale',
+} as const)
+
+/**
+ * Holds the display name a learn judge takes when its options name none.
+ *
+ * @example
+ * ```ts
+ * LEARN_JUDGE_NAME // 'learn'
+ * ```
+ */
+export const LEARN_JUDGE_NAME = 'learn'
+
+/**
+ * Holds the text that opens every learn judge's `model`, before the base digest and the head
+ * digests.
+ *
+ * @example
+ * ```ts
+ * judge.model.startsWith(LEARN_MODEL_PREFIX) // true
+ * ```
+ */
+export const LEARN_MODEL_PREFIX = 'learn:'

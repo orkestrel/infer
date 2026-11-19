@@ -1,8 +1,20 @@
 import type { AnyFunction } from '@orkestrel/contract'
-import { decodeUTF8 } from '@orkestrel/codec'
+import type { JudgeAnswer, JudgeQuestion, JudgeRequest } from '@orkestrel/agent'
+import {
+	collectQuestionKeys,
+	copyJSON,
+	describeQuestionRefusal,
+	isJudgeEntry,
+	isJudgeQuestion,
+	JudgeError,
+	judgeQuestionContract,
+} from '@orkestrel/agent'
+import { decodeUTF8, encodeHex } from '@orkestrel/codec'
 import type {
 	Architecture,
 	AttendCommand,
+	BlockLayout,
+	Digest,
 	ExecutorContext,
 	ByteSourceInterface,
 	GGUFBigIntEncoding,
@@ -13,11 +25,14 @@ import type {
 	GGUFTensor,
 	GGUFValue,
 	HeadRecord,
+	HeadWeights,
+	MemoryLayout,
 	MultiplyCommand,
 } from './types.js'
 import {
 	admitValue,
 	attempt,
+	canonicalStringify,
 	describeFaults,
 	isArray,
 	isBoolean,
@@ -48,6 +63,7 @@ import {
 	GGUF_VERSION,
 	GGUF_VERSIONS,
 	HEAD_RECORD_PREFIX,
+	HEAD_TENSORS,
 	LLAMA_BLOCK_TENSORS,
 	LLAMA_CONTEXT,
 	LLAMA_TENSORS,
@@ -4306,4 +4322,601 @@ export function wrapThreadError(error: unknown, signal: AbortSignal | undefined)
 		return new LearnError('The thread start was aborted.', { code: 'ABORT', cause: signal.reason })
 	}
 	return new LearnError('A worker thread failed to start.', { code: 'THREAD', cause: error })
+}
+
+/**
+ * Computes where every region of the kernel memory sits for a decoder shape and a state limit.
+ *
+ * @remarks
+ * The weights follow the order `computeWeightLength` counts: the embedding from element 0, then
+ * each block's attention gain, fused projection, output matrix, feed-forward gain, fused gate and
+ * up matrix, and down matrix, then the final gain. The cache and the activations sit where
+ * `computeCacheOffset` and `computeActivationOffset` place them, and the activation rows follow
+ * the order `MemoryLayout` names, `limit` rows each.
+ *
+ * @param architecture - The decoder's shape
+ * @param limit - The most state tokens one forward admits
+ * @returns The layout
+ *
+ * @example
+ * ```ts
+ * computeMemoryLayout(architecture, 128).blocks[0]?.attention // architecture.vocabulary * architecture.dimension
+ * ```
+ */
+export function computeMemoryLayout(architecture: Architecture, limit: number): MemoryLayout {
+	const { dimension, layers, width, vocabulary } = architecture
+	const projection = computeProjection(architecture)
+	const span = architecture.groups * computeHead(architecture)
+	const embedding = vocabulary * dimension
+	const block = (computeWeightLength(architecture) - embedding - dimension) / layers
+	const cache = computeCacheOffset(architecture)
+	const blocks = Array.from({ length: layers }, (_, layer): BlockLayout => {
+		const attention = embedding + layer * block
+		const output = attention + dimension + projection * dimension
+		const feedforward = output + dimension * dimension
+		const gate = feedforward + dimension
+		const keys = cache + 2 * layer * limit * span
+		return {
+			attention,
+			projection: attention + dimension,
+			output,
+			feedforward,
+			gate,
+			down: gate + 2 * width * dimension,
+			keys,
+			values: keys + limit * span,
+		}
+	})
+	const attended = limit * projection
+	const residual = attended + limit * dimension
+	const normed = residual + limit * dimension
+	const gated = normed + limit * dimension
+	const product = gated + 2 * limit * width
+	const activations = computeActivationOffset(architecture, limit)
+	return {
+		blocks,
+		norm: embedding + layers * block,
+		cache,
+		activations,
+		projected: 0,
+		attended,
+		residual,
+		normed,
+		gated,
+		product,
+		length: activations + product + limit * width,
+	}
+}
+
+/**
+ * Computes the rotary position table: the cosine and the sine of each position's angle for each
+ * pair of a head.
+ *
+ * @remarks
+ * Pair `j` of a head of width `head` turns by `position / theta ** (2j / head)` radians, in double
+ * precision. Element `2 * (position * head / 2 + j)` holds the cosine and the next element the sine.
+ * A GGUF base holds its query and key rows in llama.cpp's interleaved layout, so the pair `j` is
+ * elements `2j` and `2j + 1` of each head.
+ *
+ * @param architecture - The decoder's shape
+ * @param limit - The number of positions
+ * @returns A fresh table of `limit * head` values
+ *
+ * @example
+ * ```ts
+ * computeRotaryTable(architecture, 128)[0] // 1, the cosine at position 0
+ * ```
+ */
+export function computeRotaryTable(
+	architecture: Architecture,
+	limit: number,
+): Float64Array<ArrayBuffer> {
+	const head = computeHead(architecture)
+	const half = head / 2
+	return Float64Array.from({ length: limit * head }, (_, slot) => {
+		const index = Math.floor(slot / 2)
+		const position = Math.floor(index / half)
+		const angle = position / Math.pow(architecture.theta, (2 * (index - position * half)) / head)
+		return slot % 2 === 0 ? Math.cos(angle) : Math.sin(angle)
+	})
+}
+
+/**
+ * Reads one named tensor of a GGUF file held in memory, refusing a missing tensor or one of other
+ * extents with the `FORMAT` code.
+ *
+ * @param bytes - The whole file
+ * @param header - The file's header
+ * @param name - The tensor's name
+ * @param dimensions - The extents the reader expects, innermost first
+ * @returns A fresh array of the tensor's values, widened to 32-bit floats
+ *
+ * @example
+ * ```ts
+ * readNamedTensor(bytes, header, 'output_norm.weight', [576]).length // 576
+ * ```
+ */
+export function readNamedTensor(
+	bytes: Uint8Array,
+	header: GGUFHeader,
+	name: string,
+	dimensions: readonly number[],
+): Float32Array<ArrayBuffer> {
+	const tensor = header.tensors.find((entry) => entry.name === name)
+	if (tensor === undefined) {
+		throw new LearnError(`The file lacks the tensor ${renderQuoted(name)}.`, {
+			code: 'FORMAT',
+			context: { name },
+		})
+	}
+	if (
+		tensor.dimensions.length !== dimensions.length ||
+		tensor.dimensions.some((extent, index) => extent !== dimensions[index])
+	) {
+		throw new LearnError(
+			`The tensor ${renderQuoted(name)} has extents [${tensor.dimensions.join(', ')}]; the runtime reads [${dimensions.join(', ')}].`,
+			{ code: 'FORMAT', context: { name, dimensions: tensor.dimensions, expected: dimensions } },
+		)
+	}
+	const start = header.offset + tensor.offset
+	return widenTensor(bytes.subarray(start, start + computeTensorBytes(tensor)), tensor.format)
+}
+
+/**
+ * Writes a Llama base file's weights into the kernel memory at the offsets a layout names, widened
+ * to 32-bit floats.
+ *
+ * @remarks
+ * Each block's query, key, and value rows go into its fused projection in that order, and its gate
+ * and up rows into its fused gate matrix in that order. An untied output projection is not read.
+ * Thrown with the `FORMAT` code, as `readNamedTensor` states, when the file lacks a tensor the
+ * forward reads or holds one of other extents than `computeLlamaDimensions` gives.
+ *
+ * @param memory - The kernel memory, at least `layout.length` elements long
+ * @param bytes - The whole base file
+ * @param header - The file's header
+ * @param architecture - The decoder's shape
+ * @param layout - Where the weights go
+ *
+ * @example
+ * ```ts
+ * writeWeights(memory, bytes, header, architecture, computeMemoryLayout(architecture, 128))
+ * ```
+ */
+export function writeWeights(
+	memory: WebAssembly.Memory,
+	bytes: Uint8Array,
+	header: GGUFHeader,
+	architecture: Architecture,
+	layout: MemoryLayout,
+): void {
+	const { dimension, width } = architecture
+	const span = architecture.groups * computeHead(architecture)
+	const placements: ReadonlyArray<readonly [name: string, suffix: string, offset: number]> = [
+		['token_embd.weight', 'token_embd.weight', 0],
+		...layout.blocks.flatMap((block, layer): ReadonlyArray<readonly [string, string, number]> => [
+			[`blk.${layer}.attn_norm.weight`, 'attn_norm.weight', block.attention],
+			[`blk.${layer}.attn_q.weight`, 'attn_q.weight', block.projection],
+			[`blk.${layer}.attn_k.weight`, 'attn_k.weight', block.projection + dimension * dimension],
+			[
+				`blk.${layer}.attn_v.weight`,
+				'attn_v.weight',
+				block.projection + (dimension + span) * dimension,
+			],
+			[`blk.${layer}.attn_output.weight`, 'attn_output.weight', block.output],
+			[`blk.${layer}.ffn_norm.weight`, 'ffn_norm.weight', block.feedforward],
+			[`blk.${layer}.ffn_gate.weight`, 'ffn_gate.weight', block.gate],
+			[`blk.${layer}.ffn_up.weight`, 'ffn_up.weight', block.gate + width * dimension],
+			[`blk.${layer}.ffn_down.weight`, 'ffn_down.weight', block.down],
+		]),
+		['output_norm.weight', 'output_norm.weight', layout.norm],
+	]
+	const view = new Float32Array(memory.buffer)
+	for (const [name, suffix, offset] of placements) {
+		view.set(
+			readNamedTensor(bytes, header, name, computeLlamaDimensions(suffix, architecture)),
+			offset,
+		)
+	}
+}
+
+/**
+ * Refuses a forward the backbone cannot run, with the `ARGUMENT` code.
+ *
+ * @remarks
+ * A state holds 1 to `limit` tokens, each a safe integer from 0 to below `architecture.vocabulary`,
+ * and the depth is an integer from 1 to `architecture.layers`.
+ *
+ * @param tokens - The state's token ids
+ * @param depth - The number of decoder blocks to run
+ * @param architecture - The decoder's shape
+ * @param limit - The most state tokens one forward admits
+ *
+ * @example
+ * ```ts
+ * checkForward([1, 2], 31, smollm, 128) // throws a LearnError with the ARGUMENT code
+ * ```
+ */
+export function checkForward(
+	tokens: readonly number[],
+	depth: number,
+	architecture: Architecture,
+	limit: number,
+): void {
+	if (tokens.length === 0 || tokens.length > limit) {
+		throw new LearnError(`A state holds 1 to ${limit} tokens; this one holds ${tokens.length}.`, {
+			code: 'ARGUMENT',
+			context: { tokens: tokens.length, limit },
+		})
+	}
+	const outside = tokens.findIndex(
+		(token) => !Number.isSafeInteger(token) || token < 0 || token >= architecture.vocabulary,
+	)
+	if (outside >= 0) {
+		throw new LearnError(
+			`Token ${outside} of the state is no id of the ${architecture.vocabulary}-token vocabulary.`,
+			{ code: 'ARGUMENT', context: { index: outside } },
+		)
+	}
+	if (!matchesCount(depth, 1) || depth > architecture.layers) {
+		throw new LearnError(
+			`A depth runs 1 to ${architecture.layers} decoder blocks; ${depth} is not one of them.`,
+			{ code: 'ARGUMENT', context: { depth, layers: architecture.layers } },
+		)
+	}
+}
+
+/**
+ * Computes the SHA-256 digest of bytes through `crypto.subtle`, as lowercase hexadecimal.
+ *
+ * @remarks
+ * Rejects with the `HOST` code where the host exposes no `crypto.subtle`, such as a page served
+ * outside a secure context.
+ *
+ * @param bytes - The bytes to digest
+ * @returns The digest
+ *
+ * @example
+ * ```ts
+ * await digestBytes(new TextEncoder().encode('abc'))
+ * // 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
+ * ```
+ */
+export async function digestBytes(bytes: Uint8Array<ArrayBuffer>): Promise<Digest> {
+	if (typeof crypto !== 'object' || typeof crypto.subtle !== 'object') {
+		throw new LearnError(
+			'Digests need crypto.subtle, which this host withholds; a page must be a secure context.',
+			{ code: 'HOST' },
+		)
+	}
+	return encodeHex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)))
+}
+
+/**
+ * Resolves in a later task of the host's event loop, after every queued microtask has run, so long
+ * work lets messages, aborts, and other tasks through.
+ *
+ * @remarks
+ * Posts one message through a fresh `MessageChannel`, which Node and every page and worker expose
+ * as a global, and resolves when it arrives, then closes the channel so no port keeps the host
+ * alive. A message is a task with no timer behind it: a `setTimeout(0)` yield waits for the host's
+ * timer resolution, about 15.6 ms on Windows, where 17 of them read 266.6 ms and 17 message round
+ * trips read 0.70 ms on one host on 2026-11-19.
+ *
+ * @example
+ * ```ts
+ * await yieldTurn()
+ * ```
+ */
+export async function yieldTurn(): Promise<void> {
+	const channel = new MessageChannel()
+	return new Promise<void>((resolve) => {
+		channel.port1.addEventListener(
+			'message',
+			() => {
+				channel.port1.close()
+				resolve()
+			},
+			{ once: true },
+		)
+		channel.port1.start()
+		channel.port2.postMessage(undefined)
+	})
+}
+
+/**
+ * Renders a judge question's canonical content: the text whose digest is its signature.
+ *
+ * @remarks
+ * The content is the question's form, its instructions, and its criteria, which together fix what
+ * the question asks. A choice's criteria render as `[name, description]` pairs in criteria order, so
+ * the option order, which is the label order, is part of the content; a score's render as its level
+ * descriptions in level order; a noul's as its `true` and `false` descriptions. An absent
+ * instruction or description renders as `null`. The text is `canonicalStringify` of that value, so
+ * the member order of a JSON record inside an entry does not change it. The id a request keys the
+ * question by is not part of it. Thrown with the `ARGUMENT` code when the question holds a value JSON
+ * cannot carry.
+ *
+ * @param question - The question
+ * @returns The canonical text
+ *
+ * @example
+ * ```ts
+ * renderQuestion({ form: 'noul', instructions: 'Is a refund owed?' })
+ * // '{"criteria":{"false":null,"true":null},"form":"noul","instructions":"Is a refund owed?"}'
+ * ```
+ */
+export function renderQuestion(question: JudgeQuestion): string {
+	const criteria =
+		question.form === 'choice'
+			? Object.entries(question.criteria).map(([name, description]) => [name, description ?? null])
+			: question.form === 'score'
+				? question.criteria.map((description) => description ?? null)
+				: { true: question.criteria?.true ?? null, false: question.criteria?.false ?? null }
+	const text = canonicalStringify({
+		form: question.form,
+		instructions: question.instructions ?? null,
+		criteria,
+	})
+	if (text === undefined) {
+		throw new LearnError('The question holds a value JSON cannot carry.', { code: 'ARGUMENT' })
+	}
+	return text
+}
+
+/**
+ * Computes a judge question's signature: the SHA-256 digest of its canonical content's UTF-8 bytes.
+ *
+ * @remarks
+ * A head file's record carries the signature of the question it answers, and a learn judge binds a
+ * question to the head whose record carries the question's signature. `renderQuestion` states the
+ * content. Rejects as `renderQuestion` and `digestBytes` state.
+ *
+ * @param question - The question
+ * @returns The signature
+ *
+ * @example
+ * ```ts
+ * const record = { ...fitted, signature: await computeSignature(question) }
+ * ```
+ */
+export async function computeSignature(question: JudgeQuestion): Promise<Digest> {
+	return digestBytes(UTF8_ENCODER.encode(renderQuestion(question)))
+}
+
+/**
+ * Admits a judge request before inference: its state as the text a tokenizer reads, and owned copies
+ * of its questions in key order.
+ *
+ * @remarks
+ * Mirrors the checks `AgentJudge` runs before a call. A string state is the text itself; a JSON
+ * record or array state is its `JSON.stringify` text. Thrown with a `JudgeError` coded `QUESTION`
+ * when the state is not a judge entry, the request holds no question, or a question fails
+ * `isJudgeQuestion`, whose message names the question's id and whose context carries its faults.
+ *
+ * @param request - The request
+ * @returns The state's text and each question with its id
+ *
+ * @example
+ * ```ts
+ * admitJudgeRequest({ state: 'Refund me', questions: { refund: { form: 'noul' } } })
+ * // ['Refund me', [['refund', { form: 'noul' }]]]
+ * ```
+ */
+export function admitJudgeRequest(
+	request: JudgeRequest,
+): readonly [
+	state: string,
+	questions: ReadonlyArray<readonly [id: string, question: JudgeQuestion]>,
+] {
+	const state = copyJSON(request.state)
+	if (!isJudgeEntry(state)) {
+		throw new JudgeError('QUESTION', 'judge error: state is not a judge entry')
+	}
+	const questions: unknown = request.questions
+	const entries = isRecord(questions) ? Object.entries(questions) : []
+	if (entries.length === 0) throw new JudgeError('QUESTION', 'judge error: no questions')
+	const admitted = entries.map(([id, question]): readonly [string, JudgeQuestion] => {
+		const copy = copyJSON(question)
+		if (!isJudgeQuestion(copy)) {
+			const faults = judgeQuestionContract.audit(copy)
+			throw new JudgeError(
+				'QUESTION',
+				`judge error: ${describeQuestionRefusal(id, faults, judgeQuestionContract.schema)}`,
+				{ context: { question: id, faults } },
+			)
+		}
+		return [id, copy]
+	})
+	return [typeof state === 'string' ? state : JSON.stringify(state), admitted]
+}
+
+/**
+ * Checks whether a head's labels are exactly a judge question's candidate keys, in any order.
+ *
+ * @remarks
+ * The candidate keys are those `collectQuestionKeys` lists: a choice's option names, a score's level
+ * indexes as text, and `true` and `false` for a noul.
+ *
+ * @param question - The question
+ * @param labels - The head's labels
+ * @returns True if the labels and the candidate keys hold the same strings; false otherwise
+ *
+ * @example
+ * ```ts
+ * matchesHeadLabels({ form: 'noul' }, ['false', 'true']) // true
+ * matchesHeadLabels({ form: 'score', criteria: [null, null] }, ['low', 'high']) // false
+ * ```
+ */
+export function matchesHeadLabels(question: JudgeQuestion, labels: readonly string[]): boolean {
+	const keys = collectQuestionKeys(question)
+	return keys.length === labels.length && keys.every((key) => labels.includes(key))
+}
+
+/**
+ * Builds a judge answer from a head's distribution over its labels.
+ *
+ * @remarks
+ * A choice answer names each option in criteria order, a score answer lists each level in level
+ * order, and a noul answer carries the probability of the `true` label. The labels must be the
+ * question's candidate keys, as `matchesHeadLabels` checks; a key the labels lack reads `NaN`.
+ *
+ * @param question - The question the head answers
+ * @param labels - The head's labels, in output order
+ * @param probabilities - The head's probability of each label, in label order
+ * @returns The answer
+ *
+ * @example
+ * ```ts
+ * buildHeadAnswer({ form: 'noul' }, ['false', 'true'], [0.2, 0.8]) // { form: 'noul', noul: 0.8 }
+ * ```
+ */
+export function buildHeadAnswer(
+	question: JudgeQuestion,
+	labels: readonly string[],
+	probabilities: readonly number[],
+): JudgeAnswer {
+	const keys = collectQuestionKeys(question)
+	const values = keys.map((key) => probabilities[labels.indexOf(key)] ?? Number.NaN)
+	if (question.form === 'noul') {
+		return { form: 'noul', noul: probabilities[labels.indexOf('true')] ?? Number.NaN }
+	}
+	if (question.form === 'score') return { form: 'score', probabilities: values }
+	return {
+		form: 'choice',
+		probabilities: Object.fromEntries(keys.map((key, index) => [key, values[index] ?? Number.NaN])),
+	}
+}
+
+/**
+ * Refuses head weights that do not fit a label count, with the `ARGUMENT` code.
+ *
+ * @remarks
+ * The width is `mean.length`, at least 1. The matrix holds `labels * width` values, the bias
+ * `labels`, and the scale `width`. Every value is finite, and every scale is positive.
+ *
+ * @param weights - The head's weights
+ * @param labels - The number of labels
+ *
+ * @example
+ * ```ts
+ * checkHeadWeights({ ...weights, scale: Float32Array.of(0, 1) }, 2) // throws a LearnError with the ARGUMENT code
+ * ```
+ */
+export function checkHeadWeights(weights: HeadWeights, labels: number): void {
+	const { matrix, bias, mean, scale } = weights
+	const width = mean.length
+	if (
+		width === 0 ||
+		matrix.length !== labels * width ||
+		bias.length !== labels ||
+		scale.length !== width
+	) {
+		throw new LearnError(
+			`A head over ${labels} labels and ${width} features holds ${labels * width} weights, ${labels} biases, and ${width} means and scales.`,
+			{
+				code: 'ARGUMENT',
+				context: { labels, width, matrix: matrix.length, bias: bias.length, scale: scale.length },
+			},
+		)
+	}
+	if (
+		![matrix, bias, mean].every((values) => values.every(Number.isFinite)) ||
+		!scale.every((value) => Number.isFinite(value) && value > 0)
+	) {
+		throw new LearnError(
+			'A head holds finite weights, biases, and means, and positive finite scales.',
+			{ code: 'ARGUMENT' },
+		)
+	}
+}
+
+/**
+ * Reads a head file's weights, held in memory, for a label count.
+ *
+ * @remarks
+ * Reads the `HEAD_TENSORS` tensors: the width is the matrix's inner extent, and the extents are
+ * `[width, labels]` for the matrix, `[labels]` for the bias, and `[width]` for the mean and the
+ * scale, innermost first. Thrown with the `FORMAT` code, as `readNamedTensor` states, when a tensor
+ * is missing or has other extents.
+ *
+ * @param bytes - The whole head file
+ * @param header - The file's header
+ * @param labels - The number of labels the record names
+ * @returns The weights
+ *
+ * @example
+ * ```ts
+ * readHeadWeights(bytes, header, record.labels.length).mean.length // 576
+ * ```
+ */
+export function readHeadWeights(
+	bytes: Uint8Array,
+	header: GGUFHeader,
+	labels: number,
+): HeadWeights {
+	const width =
+		header.tensors.find((tensor) => tensor.name === HEAD_TENSORS.matrix)?.dimensions[0] ?? 0
+	return {
+		matrix: readNamedTensor(bytes, header, HEAD_TENSORS.matrix, [width, labels]),
+		bias: readNamedTensor(bytes, header, HEAD_TENSORS.bias, [labels]),
+		mean: readNamedTensor(bytes, header, HEAD_TENSORS.mean, [width]),
+		scale: readNamedTensor(bytes, header, HEAD_TENSORS.scale, [width]),
+	}
+}
+
+/**
+ * Builds the bytes of a head file: its owned `orkestrel.*` record and its weights.
+ *
+ * @remarks
+ * The metadata is `headRecordToMetadata` of the record, and the tensors are the `HEAD_TENSORS`
+ * tensors in F32, little-endian, each aligned to `GGUF_ALIGNMENT`. Thrown with the `RECORD` code
+ * when the record fails `admitHeadRecord`, and with the `ARGUMENT` code when the weights fail
+ * `checkHeadWeights` for the record's label count.
+ *
+ * @param record - The head's record
+ * @param weights - The head's weights
+ * @returns The file's bytes
+ *
+ * @example
+ * ```ts
+ * const head = await createHead(new MemorySource(buildHeadGGUF(record, weights)), backbone)
+ * ```
+ */
+export function buildHeadGGUF(record: HeadRecord, weights: HeadWeights): Uint8Array<ArrayBuffer> {
+	const metadata = headRecordToMetadata(record)
+	const labels = record.labels.length
+	checkHeadWeights(weights, labels)
+	const width = weights.mean.length
+	const parts: ReadonlyArray<
+		readonly [name: string, dimensions: readonly number[], values: Float32Array]
+	> = [
+		[HEAD_TENSORS.matrix, [width, labels], weights.matrix],
+		[HEAD_TENSORS.bias, [labels], weights.bias],
+		[HEAD_TENSORS.mean, [width], weights.mean],
+		[HEAD_TENSORS.scale, [width], weights.scale],
+	]
+	const ends = parts.map((_, index) =>
+		parts
+			.slice(0, index + 1)
+			.reduce((total, [, , values]) => alignOffset(total + 4 * values.length, GGUF_ALIGNMENT), 0),
+	)
+	const data = new Uint8Array(ends.at(-1) ?? 0)
+	const view = new DataView(data.buffer)
+	for (const [index, [, , values]] of parts.entries()) {
+		const offset = ends[index - 1] ?? 0
+		for (let element = 0; element < values.length; element += 1) {
+			view.setFloat32(offset + 4 * element, values[element] ?? Number.NaN, true)
+		}
+	}
+	return buildGGUF(
+		metadata,
+		parts.map(([name, dimensions], index) => ({
+			name,
+			dimensions,
+			format: 'F32',
+			offset: ends[index - 1] ?? 0,
+		})),
+		data,
+	)
 }

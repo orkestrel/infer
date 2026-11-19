@@ -377,6 +377,97 @@ export interface ExecutorContext {
 }
 
 /**
+ * Locates one decoder block's weights and cache rows in the kernel memory, each as an element offset
+ * from element 0.
+ *
+ * @remarks
+ * `attention` and `feedforward` hold the gains of the block's two RMS normalizations, `dimension`
+ * elements each. `projection` holds the fused `[projection, dimension]` matrix whose rows are the
+ * query rows, then the key rows, then the value rows. `output` holds the `[dimension, dimension]`
+ * attention output matrix. `gate` holds the fused `[2 * width, dimension]` matrix whose rows are the
+ * gate rows, then the up rows. `down` holds the `[dimension, width]` matrix. `keys` and `values` hold
+ * the block's cached key rows and value rows, `limit` rows of `groups * head` elements each, where
+ * the executor's `attend` reads them.
+ *
+ * @example
+ * ```ts
+ * // The first block of an 8-wide decoder with 264 tokens, 2 query heads, 1 key-value head, and a
+ * // width of 12, laid out for a limit of 128
+ * const block: BlockLayout = {
+ * 	attention: 2112,
+ * 	projection: 2120,
+ * 	output: 2248,
+ * 	feedforward: 2312,
+ * 	gate: 2320,
+ * 	down: 2512,
+ * 	keys: 2624,
+ * 	values: 3136,
+ * }
+ * ```
+ */
+export interface BlockLayout {
+	/** Holds the offset of the attention normalization's gain. */
+	readonly attention: number
+	/** Holds the offset of the fused query, key, and value matrix. */
+	readonly projection: number
+	/** Holds the offset of the attention output matrix. */
+	readonly output: number
+	/** Holds the offset of the feed-forward normalization's gain. */
+	readonly feedforward: number
+	/** Holds the offset of the fused gate and up matrix. */
+	readonly gate: number
+	/** Holds the offset of the down matrix. */
+	readonly down: number
+	/** Holds the offset of the cached key rows. */
+	readonly keys: number
+	/** Holds the offset of the cached value rows. */
+	readonly values: number
+}
+
+/**
+ * Locates every region of the kernel memory a forward reads and writes, for one shape and limit.
+ *
+ * @remarks
+ * The weights sit from element 0: the `[vocabulary, dimension]` embedding, each block as `blocks`
+ * locates it, then the final normalization's gain at `norm`. The key-value cache sits at `cache`, and
+ * the activations at `activations`. The activation members count from `activations`, `limit` rows
+ * each: `projected` holds the fused projection rows the executor's `attend` reads, `attended` the
+ * rows it writes, `residual` the residual stream, `normed` the normalized rows and each projection's
+ * output, `gated` the gate and up rows, and `product` the gated product rows. `length` is the number
+ * of 32-bit elements the memory holds.
+ *
+ * @example
+ * ```ts
+ * const layout = computeMemoryLayout(architecture, 128)
+ * layout.blocks.length === architecture.layers // true
+ * ```
+ */
+export interface MemoryLayout {
+	/** Holds the weights of each decoder block, in layer order. */
+	readonly blocks: readonly BlockLayout[]
+	/** Holds the element offset of the final normalization's gain. */
+	readonly norm: number
+	/** Holds the element offset of the key-value cache. */
+	readonly cache: number
+	/** Holds the element offset of the activations. */
+	readonly activations: number
+	/** Holds the offset, from the activations, of the fused projection rows. */
+	readonly projected: number
+	/** Holds the offset, from the activations, of the attention output rows. */
+	readonly attended: number
+	/** Holds the offset, from the activations, of the residual rows. */
+	readonly residual: number
+	/** Holds the offset, from the activations, of the normalized rows. */
+	readonly normed: number
+	/** Holds the offset, from the activations, of the gate and up rows. */
+	readonly gated: number
+	/** Holds the offset, from the activations, of the gated product rows. */
+	readonly product: number
+	/** Holds the number of 32-bit elements the memory holds. */
+	readonly length: number
+}
+
+/**
  * Describes one matrix multiply the executor splits across its threads by weight rows.
  *
  * @remarks
@@ -605,6 +696,36 @@ export interface BackboneInterface {
 	embed(tokens: readonly number[], depth: number, signal?: AbortSignal): Promise<Float32Array>
 	/** Releases the executor's threads and the memory. */
 	destroy(): Promise<void>
+}
+
+/**
+ * Carries the parameters of a linear head over standardized features.
+ *
+ * @remarks
+ * `matrix` holds one row of `width` weights per label, in label order, and `bias` one value per
+ * label. `mean` and `scale` hold one value per feature element: the head reads element `c` of a
+ * feature as `(feature[c] - mean[c]) / scale[c]`. A head file stores them as the `HEAD_TENSORS`
+ * tensors, in F32.
+ *
+ * @example
+ * ```ts
+ * const weights: HeadWeights = {
+ * 	matrix: Float32Array.of(1, 0, 0, 1),
+ * 	bias: Float32Array.of(0, 0),
+ * 	mean: Float32Array.of(0, 0),
+ * 	scale: Float32Array.of(1, 1),
+ * }
+ * ```
+ */
+export interface HeadWeights {
+	/** Holds the `[labels, width]` weight matrix, row-major. */
+	readonly matrix: Float32Array
+	/** Holds the bias of each label. */
+	readonly bias: Float32Array
+	/** Holds the mean subtracted from each feature element. */
+	readonly mean: Float32Array
+	/** Holds the positive scale each centered feature element is divided by. */
+	readonly scale: Float32Array
 }
 
 /**

@@ -32,10 +32,38 @@ import {
 	readRegion,
 	SMOLLM_ARCHITECTURE,
 	TEST_ARCHITECTURE,
+	attendReference,
+	buildHeadFixture,
+	buildProbeHeadFixtures,
+	buildTinyBase,
+	buildTinyWeights,
+	computeLogits,
+	computeReferenceDistribution,
+	computeReferenceFeature,
+	createRecordingExecutor,
+	cutState,
+	decodeProbeHeads,
+	JUDGE_QUESTIONS,
+	multiplyReference,
+	PROBE_CATEGORIES,
+	PROBE_HEADS_MAGIC,
+	rankToken,
+	recoverLastState,
+	rotateReference,
+	scaleReference,
+	TINY_ARCHITECTURE,
+	TINY_TENSORS,
 } from './setup.js'
 import type { AttendCommand, MultiplyCommand } from '@src/core'
 import { createRecorder } from '@orkestrel/test'
-import { computeActivationOffset, computeProjection, SerialExecutor } from '@src/core'
+import {
+	computeActivationOffset,
+	computeProjection,
+	createTokenizer,
+	readArchitecture,
+	readGGUFHeader,
+	SerialExecutor,
+} from '@src/core'
 
 describe('setup byte encoders', () => {
 	it('encodes integers little-endian by arithmetic', () => {
@@ -266,5 +294,149 @@ describe('kernel fixtures', () => {
 			expect(shape.columns % 4).toBe(0)
 			expect(shape.count).toBeLessThanOrEqual(48)
 		}
+	})
+})
+
+describe('setup forward references', () => {
+	it('imports the tiny checkpoint into a base of the tiny shape and the fixture vocabulary', () => {
+		const header = readGGUFHeader(buildTinyBase())
+		expect(readArchitecture(header.metadata)).toStrictEqual(TINY_ARCHITECTURE)
+		expect(createTokenizer(header.metadata).encode('hello world')).toStrictEqual([
+			259, 112, 262, 109, 101,
+		])
+		const weights = buildTinyWeights()
+		expect(Array.from(weights.keys())).toStrictEqual(TINY_TENSORS.map(([name]) => name))
+		expect(weights.get('model.layers.2.mlp.down_proj.weight')).toHaveLength(16 * 24)
+	})
+
+	it('multiplies, normalizes, and rotates by the Llama equations', () => {
+		expect(multiplyReference(Float32Array.of(1, 2, 3, 4, 5, 6), 2, [1, 0, -1])).toStrictEqual([
+			-2, -2,
+		])
+		const scaled = scaleReference([3, 4], Float32Array.of(1, 2), 0)
+		expect(scaled.map((value) => Math.round(value * 1e12) / 1e12)).toStrictEqual(
+			[3 / Math.sqrt(12.5), 8 / Math.sqrt(12.5)].map((value) => Math.round(value * 1e12) / 1e12),
+		)
+		expect(rotateReference([1, 2, 3, 4], 4, 0, 10_000)).toStrictEqual([1, 2, 3, 4])
+		const turned = rotateReference([1, 0, 0, 0], 4, 1, 10_000)
+		expect(turned.map((value) => Math.round(value * 1e12) / 1e12)).toStrictEqual(
+			[Math.cos(1), 0, Math.sin(1), 0].map((value) => Math.round(value * 1e12) / 1e12),
+		)
+	})
+
+	it('lets the first token attend only itself, and a later token average its causal window', () => {
+		const architecture = { ...TINY_ARCHITECTURE, dimension: 2, queries: 1, groups: 1 }
+		const outputs = attendReference(
+			[
+				[0, 0],
+				[0, 0],
+			],
+			[
+				[1, 1],
+				[1, 1],
+			],
+			[
+				[2, 4],
+				[6, 8],
+			],
+			architecture,
+		)
+		expect(outputs).toStrictEqual([
+			[2, 4],
+			[4, 6],
+		])
+	})
+
+	it('pools a finite feature that moves with the depth', () => {
+		const weights = buildTinyWeights()
+		const shallow = computeReferenceFeature(weights, TINY_ARCHITECTURE, [1, 2, 3], 1)
+		const deep = computeReferenceFeature(weights, TINY_ARCHITECTURE, [1, 2, 3], 3)
+		expect(shallow).toHaveLength(16)
+		expect(shallow.every(Number.isFinite)).toBe(true)
+		expect(computeRelativeError(deep, shallow)).toBeGreaterThan(1e-3)
+	})
+
+	it('recovers the last state from two means, and ranks a token among its logits', () => {
+		expect(recoverLastState(Float32Array.of(2, 3), Float32Array.of(1, 2), 2)).toStrictEqual([3, 4])
+		const logits = computeLogits(Float32Array.of(1, 0, 0, 1, 1, 1), [2, 1])
+		expect(Array.from(logits)).toStrictEqual([2, 1, 3])
+		expect([0, 1, 2].map((token) => rankToken(logits, token))).toStrictEqual([1, 2, 0])
+	})
+
+	it('cuts text to a prefix of an exact token count', () => {
+		const tokenizer = createTokenizer(readGGUFHeader(buildTinyBase()).metadata)
+		const state = cutState(tokenizer, 'abcdefghijklmnop', 12)
+		expect(state).toBe('abcdefghijkl')
+		expect(cutState(tokenizer, 'abc', 12)).toBeUndefined()
+	})
+})
+
+describe('setup judge fixtures', () => {
+	it('builds a head whose labels are the question candidate keys and whose distribution sums to 1', async () => {
+		const fixture = await buildHeadFixture(JUDGE_QUESTIONS.score, 'a'.repeat(64), 2, 5)
+		expect(fixture.record.labels).toStrictEqual(['0', '1', '2'])
+		const distribution = computeReferenceDistribution(
+			fixture.weights,
+			fixture.record.calibration,
+			new Float32Array(16).fill(0.5),
+		)
+		expect(Math.abs(distribution.reduce((sum, value) => sum + value, 0) - 1)).toBeLessThan(1e-12)
+	})
+
+	it('records each multiply and delegates it to the real executor', async () => {
+		const counts: number[] = []
+		const recording = createRecordingExecutor(new SerialExecutor(), (count) => counts.push(count))
+		await recording.executor.start(createContext())
+		const command = { weight: 0, rows: 3, columns: 4, input: 0, output: 4096, count: 2 }
+		recording.executor.multiply(command)
+		recording.executor.multiply(command)
+		expect(counts).toStrictEqual([1, 2])
+		expect(recording.multiplies.count).toBe(2)
+		expect(recording.executor.shared).toBe(false)
+		await recording.executor.destroy()
+		expect(() => recording.executor.attend({ layer: 0, count: 1, past: 0 })).toThrow(
+			expect.objectContaining({ code: 'DESTROYED' }),
+		)
+	})
+
+	it('decodes P2 heads and rebuilds them as a 7-way head and a two-label correction head', async () => {
+		const values = [
+			0.5,
+			-0.5,
+			2,
+			4,
+			...Array.from({ length: 21 }, (_, index) => index / 10),
+			0.25,
+			-0.75,
+			1.5,
+		]
+		const bytes = new Uint8Array(16 + 8 * values.length)
+		const view = new DataView(bytes.buffer)
+		view.setUint32(0, PROBE_HEADS_MAGIC, true)
+		view.setUint32(4, 2, true)
+		view.setUint32(8, 7, true)
+		for (const [index, value] of values.entries()) view.setFloat64(16 + 8 * index, value, true)
+		const heads = decodeProbeHeads(bytes)
+		expect([heads.columns, heads.classes]).toStrictEqual([2, 7])
+		expect(Array.from(heads.scale)).toStrictEqual([2, 4])
+		expect(Array.from(heads.binary)).toStrictEqual([0.25, -0.75, 1.5])
+		const [category, correction] = await buildProbeHeadFixtures(
+			heads,
+			'a'.repeat(64),
+			18,
+			'b'.repeat(64),
+		)
+		expect(category.record.labels).toStrictEqual(PROBE_CATEGORIES)
+		expect(Array.from(category.weights.matrix.subarray(0, 2))).toStrictEqual([
+			0, 0.10000000149011612,
+		])
+		expect(Array.from(category.weights.bias.subarray(0, 2))).toStrictEqual([
+			Math.fround(0.2),
+			Math.fround(0.5),
+		])
+		expect(correction.record.labels).toStrictEqual(['true', 'false'])
+		expect(Array.from(correction.weights.matrix)).toStrictEqual([0.25, -0.75, 0, 0])
+		expect(Array.from(correction.weights.bias)).toStrictEqual([1.5, 0])
+		expect(() => decodeProbeHeads(bytes.subarray(0, 24))).toThrow('do not decode')
 	})
 })
