@@ -233,3 +233,16 @@ The exit criterion's fourth part (`tmp/probes/chromium-flip`, solo through the h
   - no row is refused, and the page logs no error.
 - **Latency on these rows:** p50 23.4 ms and p99 58.8 ms in the page, against 22.7 ms and 57.1 ms on Node.
 - **Load time:** reading the base takes 35.3 s, all of it the probe's CDP transport of the ranges; building the backbone from memory takes 1.3 s.
+
+### `tev1` and Mica on the fresh rows
+
+The agent session ran E1's `judges.ts` on the 800 fresh rows (daemon 11435). `tev1` reproduced E1's saved answers on 50 of 50 held rows. Mica reproduced 47 of 50; it samples at temperature 1, so it isn't bit-stable. Scored by `train/tmp/probes/fresh/score.ts`.
+
+| Under E1's rule (684 rows) | learn | `tev1` | Mica | E1 classifier (top choice) |
+| --- | --- | --- | --- | --- |
+| Agreement on every row | 88.89% | 55.70% | 70.32% | 81.43% |
+| Corrections kept at 0.5 (4 rows) | 0 of 4, 0 false | 3 of 4, 19 false | | 0 of 4, 0 false |
+
+- **On the settled rows (sensitivity, 11 corrections):** learn kept 0 with 0 false; `tev1` kept 4 with 20 false; the keyword floor kept 5 with 19 false.
+- **The corrections condition fails:** `tev1` keeps 3 of 4 and learn 0. `tev1` flags 22 rows as corrections to find those 3, so its precision is 14%. The condition reads recall, which is the right priority under the arm's policy: a false correction costs one referral, and a missed one costs a memory error.
+- **What settles it:** test 2, with dozens of corrections, after retraining on the correction-rich set. This set is spent for any correction fix.
