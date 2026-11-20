@@ -344,3 +344,12 @@ Written before any study-register row is drafted or a fourth head is trained. Th
 - **Third head:** it keeps 24 of 128 arrivals and refers 81.3%. No kept arrival was filed non-fact.
 - **Test-2 head and E1 head:** each keeps 26 of 128 and refers 79.7%. Each keeps one arrival Run 4 filed as `request`.
 - **The reading:** the router is safe, keeping nothing Run 4 filed otherwise, but it refers most arrivals, against `tev1`'s 46 of 128 referrals in Run 4. Most briefings hold at least one rule or request sentence, so a per-sentence router refers them. The arm's cost depends on how the study files a multi-statement arrival, which is a seam for the arm's own design, not for learn's head.
+
+**The register answers, fixed before unsealing (2026-11-20).** The fourth head is `7b73947f1f4f34416e6285a84f69e828d0d44ed747eb9e0441916a686d6ba107.gguf`, trained on 7,778 rows (the third head's rows plus 1,133 drafted register sentences, `unclear` skipped) in 263.0 s. Its cross-validated AUC is 0.969 for correction and 0.983 for rule. Both heads answered the register test's 295 states (`agent/tmp/thresholds/register-test/test-states.jsonl`, `7371ad43980136bee8fa37936b45cee3e989bac3b9ad25c81cc2a872e21b4536`):
+
+| Head | Answers in `train/tmp/probes/register/out/` | Digest |
+| --- | --- | --- |
+| Fourth (the verdict) | `register-learn.jsonl` | `601d39c5728a371b23128123da550c2d392a20d9f42df771ac5cfe6f32664990` |
+| Third (reference) | `register-thirdhead.jsonl` | `f97e33f65b68dfb9aae1584a10703b499e1aab12acbe20a3e015a8ff69114466` |
+
+No register-test label, row, or authored kind has been read.
