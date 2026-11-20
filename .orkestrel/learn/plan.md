@@ -94,21 +94,13 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
 
 ## Deferred
 
+The sequenced work beyond this campaign lives in `ROADMAP.md` and in `@orkestrel/train`'s `ROADMAP.md`, ruled by the user on 2026-11-20.
+
 | Item | Trigger |
 | --- | --- |
 | Constrained option readout | U5's arm reads it above chance |
-| GGUF LoRA adapters | A fresh read misses while its AUC shows signal |
-| Training checkpoints | A run long enough that resuming beats rerunning |
-| `Q8_0` storage | Browser transfer over budget |
-| WebGPU kernels | CPU workers miss the browser bar |
 | TypeGPU and the `webgpu` package | The user's word |
-| Text generation and chat templates: on Llama first, then on Qwen3.5 | The Llama baseline complete, after § Sequence step 6 |
-| Qwen3.5 support, starting at Qwen3.5-0.8B's text model; its vision tower and MTP head after | Text generation working on Llama |
-| Ollama as the reference implementation, on a dedicated CPU daemon on its own port (never 11434); llama.cpp's command line is optional | The first Qwen3.5 unit |
-| A browser cache for the base file through `@orkestrel/indexeddb`, the fleet's browser store | A browser consumer |
-| Progress events through `@orkestrel/emitter`: the trainer's fit, and a base load in a browser | A consumer that watches progress |
 | Training rows from CSV files through `@orkestrel/csv`, in train's faces | A dataset that arrives as CSV |
-| A pool of backbones through `@orkestrel/pool`, for concurrent judge calls on a server | A server consumer, on its side |
 | The fresh read as a Study through `@orkestrel/study`: sealed evidence and separate grading | § Sequence's fresh read (D4, D8) |
 | A byte-join primitive in `@orkestrel/codec`, which this package's `joinBytes` and browser's `concatBytes` would reuse | A codec pass, after U5 |
 | A SHA-256 pattern in a shared package, which this package's `SHA256_PATTERN` and scaffold's `DIGEST_PATTERN` would reuse | A runtime package that owns digests |
@@ -229,7 +221,8 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
   3. **Met on test 2** (`research/probes.md` § Test 2: the read): learn keeps 141 of 219 agreed corrections against `tev1`'s 82 (7 false against 53), and reads 87.01% on every row weighted to the natural mix, against the classifier's 80.64%. The first fresh read's miss, 0 of 4, prompted the correction-rich retraining.
   4. Chromium, met, and met again with the test-2 head: 0 of 1,176 flips on test 2.
 - **2026-11-20: the user ruled no publishing of learn or train yet:** "they're looking good but not fully ready yet."
-- **Next action:** part 1's study quality. The agent session reruns the no-model sentence rehearsal with the test-2 head, and labels the development projection; learn trains in-domain if the rehearsal still collapses, and reads endurance once. Then the adoption wave (agent at `^0.0.48`). Publishing waits for the user's word.
+- **2026-11-20: the user approved the definition of finished and its order**, recorded as `ROADMAP.md` here and in `@orkestrel/train`, with the standing rules in `tenets.md`. This campaign is `ROADMAP.md` item 1.
+- **Next action:** score the study read (`train/tmp/probes/study/score.ts`, on the unsealed endurance labels) and record it. Then the adoption wave (agent at `^0.0.48`), which closes `ROADMAP.md` item 1; then item 2 opens with its absorb and design rounds. Publishing waits for the user's word.
 
 ## Sequence
 

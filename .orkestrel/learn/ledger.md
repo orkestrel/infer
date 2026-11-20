@@ -80,3 +80,4 @@
 | 2026-11-20 | User: learn's decisions stay in learn, and the agent session supplies what learn needs from Agent | `user` | `plan.md` § State |
 | 2026-11-20 | The arm's domain shift: in-domain sentence rows, read through sentence rendering; no live run on the E1 head | Orchestrator | `plan.md` § State |
 | 2026-11-20 | User: don't publish learn or train yet; they're not fully ready | `user` | `plan.md` § State |
+| 2026-11-20 | User: the definition of a finished learn and train, and its order (decisions, Llama generation, compressed files, Qwen3.5 text, hosts, fine-tuning, the rest of Qwen3.5) | `user` | `ROADMAP.md`, `tenets.md` |

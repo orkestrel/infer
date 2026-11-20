@@ -17,3 +17,9 @@ The user's standing directives for this campaign, ruled on 2026-11-19.
   - Entity names follow `.claude/rules/names.md`, settled at the types unit.
 - **Dependencies.** Add any `@orkestrel` package a unit needs. Any other npm package still needs the user's word.
 - **The side packages stay light.** `reason`, `interpret`, `qualifier`, and `rater` stay consumer-side, never central.
+- **The finished pair, ruled on 2026-11-20.** `ROADMAP.md` in `@orkestrel/learn` and in `@orkestrel/train` is the sequenced definition of finished: decisions, then text generation on Llama, compressed files, Qwen3.5's text model, each host at full strength on its own and together, fine-tuning with adapters, and then the rest of Qwen3.5. Every item holds these standing rules:
+  - Both hosts work in every item, not only in the hosts item.
+  - Check correctness against Ollama (a dedicated CPU daemon, never port 11434), or llama.cpp's command line, on the same files.
+  - Score every quality claim on a test set sealed before learn answers it.
+  - Close each item with an independent audit.
+- **Publishing waits for the user's word.** On 2026-11-20 the user ruled learn and train not ready to publish.
