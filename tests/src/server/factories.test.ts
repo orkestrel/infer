@@ -1,3 +1,4 @@
+import { LearnError } from '@src/core'
 import { createFileSource, createNodeThreadHost, NodeThreadHost } from '@src/server'
 import { createScratch } from '@orkestrel/test/server'
 import { mkdirSync, writeFileSync } from 'node:fs'
@@ -32,6 +33,17 @@ describe('createFileSource', () => {
 		await expect(createFileSource(scratch.path, AbortSignal.abort())).rejects.toMatchObject({
 			code: 'ABORT',
 		})
+	})
+
+	it('rejects a failed stat with ABORT and the caller reason when the signal aborts in flight, and SOURCE under a live one', async () => {
+		const reason = new LearnError('The caller stopped.', { code: 'FORMAT' })
+		const controller = new AbortController()
+		const created = createFileSource(join(scratch.path, 'absent.bin'), controller.signal)
+		controller.abort(reason)
+		await expect(created).rejects.toMatchObject({ code: 'ABORT', cause: reason })
+		await expect(
+			createFileSource(join(scratch.path, 'absent.bin'), new AbortController().signal),
+		).rejects.toMatchObject({ code: 'SOURCE' })
 	})
 })
 

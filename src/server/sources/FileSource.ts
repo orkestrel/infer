@@ -65,6 +65,7 @@ export class FileSource implements ByteSourceInterface {
 			throw buildSourceError(
 				error,
 				`The file ${renderQuoted(String(this.#path))} cannot be opened.`,
+				signal,
 			)
 		})
 		try {
@@ -76,7 +77,11 @@ export class FileSource implements ByteSourceInterface {
 				)
 			}
 		} catch (error) {
-			throw buildSourceError(error, `The file ${renderQuoted(String(this.#path))} cannot be read.`)
+			throw buildSourceError(
+				error,
+				`The file ${renderQuoted(String(this.#path))} cannot be read.`,
+				signal,
+			)
 		} finally {
 			await handle.close()
 		}

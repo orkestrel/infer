@@ -27,7 +27,7 @@ export async function createFileSource(
 ): Promise<FileSource> {
 	checkSignal(signal, 'The read')
 	const stats = await stat(path).catch((error: unknown) => {
-		throw buildSourceError(error, `The file ${renderQuoted(String(path))} cannot be read.`)
+		throw buildSourceError(error, `The file ${renderQuoted(String(path))} cannot be read.`, signal)
 	})
 	checkSignal(signal, 'The read')
 	if (!stats.isFile()) {

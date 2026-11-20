@@ -92,6 +92,23 @@ Each remedy is a correction: a refusal or an equivalent algorithm, adding no mec
 
 The repaired claims alone (L7, L9, O1, and X1) get one fresh lane, then a closure check.
 
+**The repairs:** learn U16 (`1191865`: L7, L9, O1), train `7127f21` (X1) and `01fdc3b` (train's O1 bound).
+
+**The lane:** `reviewer`, on Claude Sonnet 5.5 at high effort, in a fresh context, run as a T3 child task (`tmp/units/reaudit-brief.md`). Its verdict: `FAIL R2 R5; outside the claims: none`.
+
+| Claim | Ruling | Evidence |
+| --- | --- | --- |
+| R1, L7: a hostile layer count refuses before allocation | CONFIRMED | Counts from 4 to 2^32 − 1 in the GGUF header refuse `FORMAT` in 1.5 to 5.1 ms, with 1.6 MB or less of heap. A uint64 count up to 2^64 − 1 refuses too, and so does a checkpoint count from 4 to 1e300. Real bases of 3 to 4,096 layers load. |
+| R2, L9: every wrap under an aborted signal rejects `ABORT` | BROKEN, then repaired | `FileSource`'s three `buildSourceError` calls (`createFileSource`'s stat, `read`'s open, and `read`'s read) passed no signal. A short read, a failed open, or a failed stat with the signal aborted in flight rejected `SOURCE`. The thread hosts, `MemorySource`, and `HTTPSource` held. |
+| R3, O1: identical encoding, sound bounds, fast long inputs | CONFIRMED | 42,000 differential words and 616 real texts (42,308 tokens) against the pre-repair tokenizer are identical, and three mutants of the merge disagree on thousands of words. The judge's and train's bounds are byte-exact at, one under, and one over. One run of `a` at 32,000 characters encodes in 36.5 ms, 1.2 to 2.5 times per doubling. |
+| R4, X1: train declares exactly what it imports | CONFIRMED | Train declares `agent`, `contract`, `learn`, and `ndjson`, and `src` and both `dist` builds import exactly those four. |
+| R5: no repair dropped a requirement or added a defect | BROKEN, then repaired | Its finding is R2's dropped requirement, together with the test gap that hid it: no test reached the source sites. Nothing else held: `mergeSymbols` had no consumer, `span`'s one other implementer carries it, no refusal widened, and the guide claims are true. |
+
+**The Orchestrator's reproduction** (`tmp/probes/reaudit-repro`): with a `LearnError` reason aborting in flight, the short read, the failed open, and the failed stat each rejected `SOURCE`, and so did the live-signal controls. R2 is upheld.
+
+**The repair:** pass `signal` at the three calls. It adds no mechanism. Two tests reach the sites: a failed open and a short read in `FileSource`, and a failed stat in `createFileSource`. Each is aborted in flight with a `LearnError` reason and expects `ABORT` with that reason as the cause. A live-signal control keeps `SOURCE`.
+- **Mutation probe** (`tmp/units/r2-mutate-filesource.md`): dropping the three arguments turns both abort cases red while the control stays green. Restored, 15 of 15 pass.
+
 ## Status
 
-The fix units wait for the user's go. The audit isn't closed until the re-audit passes.
+Learn's gates are green with the R2 repair, through the host lane on Node 22.23.5: `test:src` 436 passed, policy 178, config 586, setup 56, guides 30, and service 23, with the judge at a 94.2 ms median. Train's re-pin and gates are the closure check.

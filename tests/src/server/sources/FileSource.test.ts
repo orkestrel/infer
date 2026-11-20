@@ -1,4 +1,4 @@
-import { readGGUF, readGGUFHeader } from '@src/core'
+import { LearnError, readGGUF, readGGUFHeader } from '@src/core'
 import { FileSource } from '@src/server'
 import { createScratch } from '@orkestrel/test/server'
 import { truncateSync, writeFileSync } from 'node:fs'
@@ -67,6 +67,31 @@ describe('FileSource', () => {
 		await expect(new FileSource(path, 8).read(0, 1, AbortSignal.abort())).rejects.toMatchObject({
 			code: 'ABORT',
 		})
+	})
+
+	it('rejects a failed open or a short read with ABORT and the caller reason when the signal aborts in flight', async () => {
+		const reason = new LearnError('The caller stopped.', { code: 'FORMAT' })
+		const source = new FileSource(path, bytes.length)
+		truncateSync(path, 4)
+		const short = new AbortController()
+		const shortRead = source.read(2, 4, short.signal)
+		short.abort(reason)
+		await expect(shortRead).rejects.toMatchObject({ code: 'ABORT', cause: reason })
+		const absent = new AbortController()
+		const openRead = new FileSource(join(scratch.path, 'absent.bin'), 8).read(0, 1, absent.signal)
+		absent.abort(reason)
+		await expect(openRead).rejects.toMatchObject({ code: 'ABORT', cause: reason })
+	})
+
+	it('keeps SOURCE for a failed open or a short read under a signal that never aborts', async () => {
+		const live = new AbortController().signal
+		truncateSync(path, 4)
+		await expect(new FileSource(path, bytes.length).read(2, 4, live)).rejects.toMatchObject({
+			code: 'SOURCE',
+		})
+		await expect(
+			new FileSource(join(scratch.path, 'absent.bin'), 8).read(0, 1, live),
+		).rejects.toMatchObject({ code: 'SOURCE' })
 	})
 
 	it('refuses a size that is not a non-negative integer with ARGUMENT', () => {
