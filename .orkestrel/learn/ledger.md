@@ -9,3 +9,4 @@
 | 2026-11-20 | Absorb: the generation prior art | `researcher`, Claude Haiku 5.5 (the fallback from `grok`; Cursor dark) | `plan.md` § Design |
 | 2026-11-20 | Design: the subjective lane | `planner`, Claude Opus 5.5 | `plan.md` § Design |
 | 2026-11-20 | Design: the objective lane, taking `analyst`'s arguments | `planner`, Claude Opus 5.5 (Astra dark) | `plan.md` § Design |
+| 2026-11-20 | User: the exit criterion reads the SmolLM2-135M and 360M Instruct checkpoints | `user` | `plan.md` § State |

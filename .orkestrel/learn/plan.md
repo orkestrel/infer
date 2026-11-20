@@ -132,11 +132,8 @@ Each item is owned by learn unless named.
   - The user approved this sequence as the definition of a finished pair, ruled no publishing until the user's word, and ruled that learn's decisions stay in learn. `tenets.md` holds the standing directives.
   - Item 2 opens here.
 - **2026-11-20, the absorb and design rounds.** Absorb: the scout map, and a `researcher` lane, the recorded fallback from `grok`. Design: two blind `planner` lanes, the objective lane taking `analyst`'s arguments while Astra is dark. Their plans are reconciled into § Design above.
-- **Next action:** the user's word on the exit criterion's files (the Instruct checkpoints; see § Open decisions), then U0, the viability probes.
-
-## Open decisions
-
-- **The files the exit criterion reads.** The pinned SmolLM2-135M base carries no chat template. Both lanes recommend reading SmolLM2-135M-Instruct, with SmolLM2-360M-Instruct as the larger base. These are the same models, chat-tuned, and the base stays the decisions file. Owner: the user.
+- **2026-11-20, the user ruled:** the exit criterion reads SmolLM2-135M-Instruct, and SmolLM2-360M-Instruct as the larger base. These are the same models, chat-tuned, carrying the chat template. The SmolLM2-135M base stays the decisions file.
+- **Next action:** U0, the viability probes.
 
 ## Sequence
 
