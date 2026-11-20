@@ -246,3 +246,15 @@ The agent session ran E1's `judges.ts` on the 800 fresh rows (daemon 11435). `te
 - **On the settled rows (sensitivity, 11 corrections):** learn kept 0 with 0 false; `tev1` kept 4 with 20 false; the keyword floor kept 5 with 19 false.
 - **The corrections condition fails:** `tev1` keeps 3 of 4 and learn 0. `tev1` flags 22 rows as corrections to find those 3, so its precision is 14%. The condition reads recall, which is the right priority under the arm's policy: a false correction costs one referral, and a missed one costs a memory error.
 - **What settles it:** test 2, with dozens of corrections, after retraining on the correction-rich set. This set is spent for any correction fix.
+
+### Test 2: fixed before training
+
+Written before the second head is trained or test 2 is answered.
+- **The head:** the same settings as the fresh read's head: the weighted 7-way category head at depth 18, `LEDGER_QUESTIONS.category`, L2 by the trainer's inner cross-validation, on 15 Node workers.
+  - **Its rows:** E1's labelled training rows plus the agent session's correction-rich training set (`fresh2/training.jsonl`: 3,600 rows, 394 final corrections, 163 `unclear` skipped).
+  - **Checked:** the training set shares no id or rendered state with test 2, and no id with the first fresh read.
+- **The read:** test 2's 1,176 rows are answered and their digest posted before any label, stratum, or inclusion reason unseals.
+  - **The corrections condition:** recall on labeler-agreed corrections at 0.5, learn against `tev1`, with false corrections reported. Recall is read within the class, so it needs no weighting.
+  - **The agreement half:** learn against the E1 classifier at matched coverage and on every row, each weighted back to the natural mix by the sealed per-stratum rates.
+  - **The cue limit:** the keyword floor's correction recall is read beside learn's, and so is recall on agreed corrections with no cue word.
+- **No change after unsealing:** no setting or cutoff changes once a label is read. If the condition fails, it fails.
