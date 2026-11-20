@@ -75,4 +75,4 @@ Items 8 onward open on their trigger, not in sequence.
   `@orkestrel/html` and `@orkestrel/markdown`: one parse into a typed tree, then renders as projections
   of that tree, with nodes that interoperate with theirs, so a section of a chat response can be placed
   into a tree and rendered later. Keep today's `{{name}}` fill working for `@orkestrel/interpret` and
-  `@orkestrel/scaffold`. The fleet survey the user asked for decides the detail.
+  `@orkestrel/scaffold`. Start from `.orkestrel/learn/research/template.md`, the fleet survey the user asked for.

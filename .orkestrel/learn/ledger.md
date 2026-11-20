@@ -11,3 +11,4 @@
 | 2026-11-20 | Design: the objective lane, taking `analyst`'s arguments | `planner`, Claude Opus 5.5 (Astra dark) | `plan.md` § Design |
 | 2026-11-20 | User: the exit criterion reads the SmolLM2-135M and 360M Instruct checkpoints | `user` | `plan.md` § State |
 | 2026-11-20 | User: the Jinja engine's home is an enriched `@orkestrel/template`, in the shape of `@orkestrel/html` and `@orkestrel/markdown`; survey the related packages for more ideas | `user` | `ROADMAP.md` item 16 |
+| 2026-11-20 | Fleet survey for an enriched `@orkestrel/template` | `orkestrel`, Claude Sonnet 5.5 (read-only) | `research/template.md` |
