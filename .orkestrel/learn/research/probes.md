@@ -329,3 +329,13 @@ The agent session unsealed the endurance labels after checking learn's three ans
 - **What the development sentences fixed:** the collapse to `fact`. Rule recall goes from 19 (the E1 head) to 155.
 - **Why corrections miss:** the study writes corrections as formal records ("Finance correction FC-7301: the line discount on the original invoice was 12%, not 10%"; "the older pump-room instruction is withdrawn"; "the production mailbox is retired"). The training rows hold 394 conversational corrections and only 12 in this register. On the agreed sentences, learn's correction AUC is 0.823 against `tev1`'s 0.905: the ranking carries signal, but the probability rarely reaches 0.5.
 - **This set is now spent for corrections.** It prompted the miss, so no correction fix is read on it.
+
+### The study register: fixed before drafting (2026-11-20)
+
+Written before any study-register row is drafted or a fourth head is trained. The memory study has no world generator, and endurance is spent for corrections, so this round uses authored text.
+- **Training rows:** a drafting lane writes about 300 formal-record corrections, about 600 ordinary sentences, and at least as many formal-record hard negatives (confirmations, new instructions, receipts, first-time authorizations). It draws on the development world's public facts only. The same two Haiku passes plus Sonnet label them, unsealed.
+- **The test world:** a separate authoring lane writes a new held-out world in the development world's shape and register, with names and ids disjoint from the training rows, hard negatives included. It's enriched as test 2 was: every labeler-agreed correction, plus a recorded random share of the rest, with per-row reasons and rates sealed until learn's answers are fixed. `tev1` and Mica answer it.
+- **The fourth head:** the third head's rows plus the drafted rows, with the same settings and no row weighting.
+- **The read** uses the endurance read's rules: agreement on every sentence and correction recall at 0.5 against `tev1`, above both floors, weighted back by the sealed rates.
+  - It's reported as a register check on authored text, beside endurance's real-text read, which stays the only reading on the study's own text.
+- **The stop:** if the fourth head misses corrections against `tev1` while its AUC shows signal, the rare-class stop opens adapters (`ROADMAP.md` item 6). Item 1 then closes on `plan.md` § Exit criterion as written, with the register carried into items 4 and 6.
