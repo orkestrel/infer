@@ -69,3 +69,10 @@ Items 8 onward open on their trigger, not in sequence.
 - **15.** At the next sealed read, run it as a Study through `@orkestrel/study`, sealing the evidence and
   grading it separately, in place of the hand-built seal and digest steps the decision model's reads
   used.
+- **16.** When a second package renders chat templates (likely item 4's Qwen3.5 templates, or
+  `@orkestrel/train`'s fine-tuning item), move learn's Jinja subset into `@orkestrel/template`, by the
+  user's direction of 2026-11-20. Template becomes a template language in the shape of
+  `@orkestrel/html` and `@orkestrel/markdown`: one parse into a typed tree, then renders as projections
+  of that tree, with nodes that interoperate with theirs, so a section of a chat response can be placed
+  into a tree and rendered later. Keep today's `{{name}}` fill working for `@orkestrel/interpret` and
+  `@orkestrel/scaffold`. The fleet survey the user asked for decides the detail.

@@ -120,7 +120,7 @@ Each item is owned by learn unless named.
 | An untied output projection | An adopted base stores `output.weight` |
 | Context shift, chunked prefill, and several cache slots per backbone | Memory at the needed context passes 4 GiB, or item 5's pool |
 | Llama 3.2 template features (owner: the user) | Access to the gated original, or a copy from the user |
-| The Jinja subset in its own `@orkestrel` package | A second package renders chat templates |
+| Promote the Jinja subset into `@orkestrel/template`, by the user's direction of 2026-11-20 (`ROADMAP.md` item 16) | A second package renders chat templates, likely Qwen3.5 (item 4) or train's fine-tuning (train item 2) |
 | A browser gate on a real model | A browser project reads model files (item 5) |
 | Fast-mode identity across CPUs | A consumer claims it |
 | `ignore_eos`, and keeping control-token text in content from encoding as control tokens | A consumer asks, or feeds untrusted content |
