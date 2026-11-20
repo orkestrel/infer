@@ -277,8 +277,10 @@ export const GGUF_HEADER_LIMIT = 268_435_456
  * @remarks
  * The keys mirror the GGUF specification and the llama.cpp converter: `general.*` names the file,
  * `llama.*` the decoder's shape, and `tokenizer.ggml.*` a byte-level BPE tokenizer. `types` mirrors
- * `tokenizer.ggml.token_type`, `begin` and `end` mirror the `bos_token_id` and `eos_token_id` keys,
- * and `prepend` mirrors `tokenizer.ggml.add_bos_token`.
+ * `tokenizer.ggml.token_type`; `begin`, `end`, `turn`, and `message` mirror the `bos_token_id`,
+ * `eos_token_id`, `eot_token_id`, and `eom_token_id` keys, the beginning-of-sequence,
+ * end-of-sequence, end-of-turn, and end-of-message ids; `prepend` mirrors
+ * `tokenizer.ggml.add_bos_token`; and `template` mirrors `tokenizer.chat_template`.
  *
  * @example
  * ```ts
@@ -305,7 +307,10 @@ export const GGUF_KEYS = Object.freeze({
 	merges: 'tokenizer.ggml.merges',
 	begin: 'tokenizer.ggml.bos_token_id',
 	end: 'tokenizer.ggml.eos_token_id',
+	turn: 'tokenizer.ggml.eot_token_id',
+	message: 'tokenizer.ggml.eom_token_id',
 	prepend: 'tokenizer.ggml.add_bos_token',
+	template: 'tokenizer.chat_template',
 } as const)
 
 /**
@@ -397,6 +402,48 @@ export const TOKENIZER_PATTERNS = Object.freeze({
 	smollm: Object.freeze([DIGIT_PATTERN, BYTE_LEVEL_PATTERN]),
 	'gpt-2': Object.freeze([BYTE_LEVEL_PATTERN]),
 } as const)
+
+/**
+ * Lists the token texts that end a generation wherever a vocabulary holds them, as llama.cpp's
+ * vocabulary loader reads them.
+ *
+ * @remarks
+ * Mirrors the names `llama_vocab::impl::load` matches when it builds `special_eog_ids` in
+ * `src/llama-vocab.cpp` of llama.cpp at commit `919794500475862f6768c353255469dc661cb734`. It leaves
+ * out `<|user|>` and `<|observation|>`, which that loader matches only under the `flint`
+ * pre-tokenizer, which the tokenizer refuses.
+ *
+ * @example
+ * ```ts
+ * END_TOKEN_NAMES.includes('<|im_end|>') // true
+ * ```
+ */
+export const END_TOKEN_NAMES: readonly string[] = Object.freeze([
+	'<|eot_id|>',
+	'<|eot|>',
+	'<|im_end|>',
+	'<|end|>',
+	'<|return|>',
+	'<|call|>',
+	'<|flush|>',
+	'<|calls|>',
+	'<end_of_turn>',
+	'<|endoftext|>',
+	'</s>',
+	'<|eom_id|>',
+	'<EOT>',
+	'_<EOT>',
+	'[EOT]',
+	'[EOS]',
+	'<|end_of_text|>',
+	'<end_of_utterance>',
+	'<eos>',
+	'<turn|>',
+	'<|tool_response>',
+	'<｜end▁of▁sentence｜>',
+	'[e~[',
+	'<|ifm|im_end|>',
+])
 
 /**
  * Holds the prefix every key of a head file's owned record carries.

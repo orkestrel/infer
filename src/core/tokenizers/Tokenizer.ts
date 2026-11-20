@@ -4,6 +4,7 @@ import { LearnError } from '../errors.js'
 import {
 	buildByteTable,
 	checkVocabulary,
+	collectEndTokens,
 	joinBytes,
 	escapePattern,
 	renderQuoted,
@@ -19,10 +20,11 @@ import { WordMerge } from './WordMerge.js'
  * Encoding splits every `control` and `defined` token out of the text first, longest first at each
  * position, and emits its id. It splits the rest by `patterns` in order, maps each piece's UTF-8 bytes
  * to GPT-2's byte-level alphabet, merges each piece by the merge ranks through a `WordMerge`, and
- * emits each symbol's id. It prepends `begin` when given. Decoding writes each `control` and
- * `defined` token as its text and every other token through the byte-level alphabet, then decodes
- * the bytes as UTF-8, replacing a malformed sequence. `span` is the longest of those decodings in
- * bytes, the most of a text one token stands for. Thrown with the `FORMAT` code at construction as
+ * emits each symbol's id. It prepends `begin` when `prepend` is `true`. Decoding writes each
+ * `control` and `defined` token as its text and every other token through the byte-level alphabet,
+ * then decodes the bytes as UTF-8, replacing a malformed sequence. `span` is the longest of those
+ * decodings in bytes, the most of a text one token stands for. `ends` holds `end`, the declared
+ * `ends`, and each token `collectEndTokens` names. Thrown with the `FORMAT` code at construction as
  * `checkVocabulary` states. A vocabulary may lack the character of some byte values; `encode` then
  * throws with the `ARGUMENT` code, naming the byte, for text that holds one, and encodes every other
  * text.
@@ -40,9 +42,13 @@ export class Tokenizer implements TokenizerInterface {
 	readonly #patterns: readonly RegExp[]
 	readonly #specials: ReadonlySet<number>
 	readonly #split: RegExp | undefined
-	readonly #bytes: readonly string[]
+	readonly #alphabet: readonly string[]
 	readonly #values: ReadonlyMap<string, number>
 	readonly #begin: number | undefined
+	readonly #prepend: boolean
+	readonly #end: number | undefined
+	readonly #ends: readonly number[]
+	readonly #template: string | undefined
 	readonly #span: number
 
 	/**
@@ -52,7 +58,12 @@ export class Tokenizer implements TokenizerInterface {
 	 * @param types - Each token's `TOKEN_TYPES` value, by id
 	 * @param merges - The merges, each as `"a b"`, in rank order
 	 * @param patterns - The global patterns that split text into pieces, in order
-	 * @param begin - The id to prepend to every encoding, if any
+	 * @param begin - The beginning-of-sequence id, if any
+	 * @param prepend - If `true`, every encoding opens with `begin`; if `false`, none does. Default:
+	 * `false`
+	 * @param end - The end-of-sequence id, if any
+	 * @param ends - The end-of-turn and end-of-message ids, if any
+	 * @param template - The chat template source, if any
 	 */
 	constructor(
 		tokens: readonly string[],
@@ -60,8 +71,13 @@ export class Tokenizer implements TokenizerInterface {
 		merges: readonly string[],
 		patterns: readonly RegExp[],
 		begin?: number,
+		prepend = false,
+		end?: number,
+		ends: readonly number[] = [],
+		template?: string,
 	) {
-		checkVocabulary(tokens, types, merges, begin)
+		const declared = end === undefined ? ends : [end, ...ends]
+		checkVocabulary(tokens, types, merges, begin, prepend, declared)
 		const specials = types.flatMap((type, id) =>
 			type === TOKEN_TYPES.control || type === TOKEN_TYPES.defined ? [id] : [],
 		)
@@ -78,10 +94,14 @@ export class Tokenizer implements TokenizerInterface {
 			texts.length === 0
 				? undefined
 				: new RegExp(`(${texts.map((token) => escapePattern(token)).join('|')})`, 'u')
-		this.#bytes = buildByteTable()
-		this.#values = new Map(this.#bytes.map((character, byte) => [character, byte]))
+		this.#alphabet = buildByteTable()
+		this.#values = new Map(this.#alphabet.map((character, byte) => [character, byte]))
 		this.#begin = begin
-		this.#span = tokens.reduce((longest, _, id) => Math.max(longest, this.#readBytes(id).length), 0)
+		this.#prepend = prepend
+		this.#end = end
+		this.#ends = Object.freeze(collectEndTokens(tokens, declared))
+		this.#template = template
+		this.#span = tokens.reduce((longest, _, id) => Math.max(longest, this.bytes(id).length), 0)
 	}
 
 	/** Holds the most UTF-8 bytes of text one token stands for. */
@@ -89,16 +109,53 @@ export class Tokenizer implements TokenizerInterface {
 		return this.#span
 	}
 
+	/** Holds the chat template source, or undefined when the vocabulary carries none. */
+	get template(): string | undefined {
+		return this.#template
+	}
+
+	/** Holds the beginning-of-sequence id, or undefined when the vocabulary names none. */
+	get begin(): number | undefined {
+		return this.#begin
+	}
+
+	/** Holds the end-of-sequence id, or undefined when the vocabulary names none. */
+	get end(): number | undefined {
+		return this.#end
+	}
+
+	/** Holds every token id that ends a generation, ascending. */
+	get ends(): readonly number[] {
+		return this.#ends
+	}
+
 	encode(text: string): readonly number[] {
 		const parts = this.#split === undefined ? [text] : text.split(this.#split)
 		const ids = parts.flatMap((part, index) =>
 			index % 2 === 1 ? [this.#readId(part)] : this.#encodeText(part),
 		)
-		return this.#begin === undefined ? ids : [this.#begin, ...ids]
+		return this.#begin === undefined || !this.#prepend ? ids : [this.#begin, ...ids]
 	}
 
 	decode(tokens: readonly number[]): string {
-		return new TextDecoder().decode(joinBytes(tokens.map((id) => this.#readBytes(id))))
+		return new TextDecoder().decode(joinBytes(tokens.map((id) => this.bytes(id))))
+	}
+
+	bytes(token: number): Uint8Array<ArrayBuffer> {
+		const text = Number.isInteger(token) ? this.#tokens[token] : undefined
+		if (text === undefined) {
+			throw new LearnError(
+				`Token id ${String(token)} is outside the vocabulary of ${this.#tokens.length} tokens.`,
+				{ code: 'ARGUMENT', context: { id: token, size: this.#tokens.length } },
+			)
+		}
+		if (this.#specials.has(token)) return UTF8_ENCODER.encode(text)
+		return joinBytes(
+			Array.from(text, (character) => {
+				const byte = this.#values.get(character)
+				return byte === undefined ? UTF8_ENCODER.encode(character) : Uint8Array.of(byte)
+			}),
+		)
 	}
 
 	// Splits text by each pattern in turn, then encodes each piece.
@@ -109,7 +166,7 @@ export class Tokenizer implements TokenizerInterface {
 		)
 		return pieces.flatMap((piece) =>
 			new WordMerge(
-				Array.from(UTF8_ENCODER.encode(piece), (byte) => this.#bytes[byte] ?? ''),
+				Array.from(UTF8_ENCODER.encode(piece), (byte) => this.#alphabet[byte] ?? ''),
 				this.#ranks,
 			)
 				.execute()
@@ -128,23 +185,6 @@ export class Tokenizer implements TokenizerInterface {
 		throw new LearnError(
 			`The text holds the byte ${named}, which the vocabulary has no token for; remove that byte from the text to encode it.`,
 			{ code: 'ARGUMENT', context: { byte, token } },
-		)
-	}
-
-	#readBytes(id: number): Uint8Array {
-		const token = Number.isInteger(id) ? this.#tokens[id] : undefined
-		if (token === undefined) {
-			throw new LearnError(
-				`Token id ${String(id)} is outside the vocabulary of ${this.#tokens.length} tokens.`,
-				{ code: 'ARGUMENT', context: { id, size: this.#tokens.length } },
-			)
-		}
-		if (this.#specials.has(id)) return UTF8_ENCODER.encode(token)
-		return joinBytes(
-			Array.from(token, (character) => {
-				const byte = this.#values.get(character)
-				return byte === undefined ? UTF8_ENCODER.encode(character) : Uint8Array.of(byte)
-			}),
 		)
 	}
 }

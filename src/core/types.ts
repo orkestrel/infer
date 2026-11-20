@@ -366,6 +366,27 @@ export interface TokenizerInterface {
 	 */
 	readonly span: number
 	/**
+	 * Holds the chat template source the base file carries, or undefined when it carries none; mirrors
+	 * `tokenizer.chat_template`.
+	 */
+	readonly template?: string | undefined
+	/**
+	 * Holds the beginning-of-sequence token id, or undefined when the base file names none; mirrors
+	 * `tokenizer.ggml.bos_token_id`.
+	 */
+	readonly begin?: number | undefined
+	/**
+	 * Holds the end-of-sequence token id, or undefined when the base file names none; mirrors
+	 * `tokenizer.ggml.eos_token_id`.
+	 */
+	readonly end?: number | undefined
+	/**
+	 * Holds every token id that ends a generation, ascending: the end-of-sequence, end-of-turn, and
+	 * end-of-message ids, and each token whose text `END_TOKEN_NAMES` lists. It holds `end` whenever
+	 * `end` is defined.
+	 */
+	readonly ends: readonly number[]
+	/**
 	 * Encodes text into token ids.
 	 *
 	 * @param text - The text to encode
@@ -379,6 +400,19 @@ export interface TokenizerInterface {
 	 * @returns The decoded text
 	 */
 	decode(tokens: readonly number[]): string
+	/**
+	 * Returns the UTF-8 bytes one token id stands for.
+	 *
+	 * @param token - The token id
+	 * @returns A fresh array of the token's bytes
+	 *
+	 * @example
+	 * ```ts
+	 * const parts = tokenizer.encode('café').map((token) => tokenizer.bytes(token))
+	 * new TextDecoder().decode(joinBytes(parts)) // 'café'
+	 * ```
+	 */
+	bytes(token: number): Uint8Array
 }
 
 /**

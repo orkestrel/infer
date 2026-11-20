@@ -64,9 +64,11 @@ import { Tokenizer } from './tokenizers/Tokenizer.js'
  * `tokenizer.ggml.pre` names an entry of `TOKENIZER_PATTERNS`, `tokenizer.ggml.tokens` and
  * `tokenizer.ggml.merges` are string arrays, and `tokenizer.ggml.token_type`, when present, is an
  * integer array; absent, every token is `normal`. When `tokenizer.ggml.add_bos_token` is `true`, the
- * `tokenizer.ggml.bos_token_id` is prepended to every encoding. Thrown with the `FORMAT` code when a
- * key is missing, holds another encoding or an unread value, or the vocabulary fails
- * `checkVocabulary`.
+ * `tokenizer.ggml.bos_token_id` is prepended to every encoding. The `begin`, `end`, `turn`,
+ * `message`, and `template` keys of `GGUF_KEYS`, each when present, give the tokenizer's `begin`,
+ * its `end`, the end-of-turn and end-of-message ids its `ends` holds, and its `template`. Thrown with
+ * the `FORMAT` code when a key is missing, holds another encoding or an unread value, or the
+ * vocabulary fails `checkVocabulary`.
  *
  * @param metadata - The base file's metadata
  * @returns The tokenizer
@@ -100,11 +102,24 @@ export function createTokenizer(metadata: ReadonlyMap<string, GGUFValue>): Token
 	const types =
 		readMetadataIntegers(metadata, GGUF_KEYS.types) ?? tokens.map(() => TOKEN_TYPES.normal)
 	const merges = requireMetadata(readMetadataStrings(metadata, GGUF_KEYS.merges), GGUF_KEYS.merges)
-	const begin =
-		readMetadataBoolean(metadata, GGUF_KEYS.prepend) === true
-			? requireMetadata(readMetadataInteger(metadata, GGUF_KEYS.begin), GGUF_KEYS.begin)
-			: undefined
-	return new Tokenizer(tokens, types, merges, TOKENIZER_PATTERNS[pre], begin)
+	const prepend = readMetadataBoolean(metadata, GGUF_KEYS.prepend) === true
+	const begin = prepend
+		? requireMetadata(readMetadataInteger(metadata, GGUF_KEYS.begin), GGUF_KEYS.begin)
+		: readMetadataInteger(metadata, GGUF_KEYS.begin)
+	const ends = [GGUF_KEYS.turn, GGUF_KEYS.message].flatMap(
+		(key) => readMetadataInteger(metadata, key) ?? [],
+	)
+	return new Tokenizer(
+		tokens,
+		types,
+		merges,
+		TOKENIZER_PATTERNS[pre],
+		begin,
+		prepend,
+		readMetadataInteger(metadata, GGUF_KEYS.end),
+		ends,
+		readMetadataString(metadata, GGUF_KEYS.template),
+	)
 }
 
 /**

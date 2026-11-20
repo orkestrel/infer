@@ -78,6 +78,7 @@ import {
 	SAFETENSORS_HEADER_LIMIT,
 	SAFETENSORS_INDEX,
 	TOKEN_TYPES,
+	END_TOKEN_NAMES,
 	UTF8_ENCODER,
 	ATTEND_LOCALS,
 	EXPONENTIAL_LARGEST,
@@ -2070,8 +2071,8 @@ export function readMerges(value: unknown): readonly string[] {
 }
 
 /**
- * Projects a byte-level BPE `tokenizer.json` into the `tokenizer.ggml.*` metadata of a GGUF base
- * file.
+ * Projects a byte-level BPE `tokenizer.json`, and the `tokenizer_config.json` beside it when given,
+ * into the `tokenizer.*` metadata of a GGUF base file.
  *
  * @remarks
  * The definition is foreign, so only what the projection reads is checked: no normalizer; a
@@ -2079,10 +2080,19 @@ export function readMerges(value: unknown): readonly string[] {
  * decoder; and a `BPE` model with no dropout, unknown token, affixes, or byte fallback. Every token
  * id from 0 up is present once across the vocabulary and the added tokens, and an added token neither
  * strips nor matches single words. A special added token stores as `control` and any other added
- * token as `defined`. `tokenizer.ggml.add_bos_token` stores `false`, since nothing is prepended.
- * Thrown with the `FORMAT` code on the first member it cannot read.
+ * token as `defined`.
+ *
+ * The configuration is read as llama.cpp's converter reads it. Each of `bos_token`, `eos_token`,
+ * `eot_token`, and `eom_token`, a string or an object whose `content` is a string, names the first
+ * added token with that text, and its id stores under `begin`, `end`, `turn`, or `message` of
+ * `GGUF_KEYS`; a text no added token carries stores nothing. `chat_template`, a string, stores under
+ * `tokenizer.chat_template`. `tokenizer.ggml.add_bos_token` stores the `add_bos_token` member when
+ * the post-processor is null, and `false` when that member is absent, when no configuration is
+ * given, or when a `ByteLevel` post-processor adds no token. Each of those members may be absent or
+ * null. Thrown with the `FORMAT` code on the first member it cannot read.
  *
  * @param tokenizer - The `tokenizer.json` text
+ * @param settings - The `tokenizer_config.json` text, when the checkpoint holds one
  * @returns The metadata, in GGUF order
  *
  * @example
@@ -2090,7 +2100,10 @@ export function readMerges(value: unknown): readonly string[] {
  * tokenizerToMetadata(text).get('tokenizer.ggml.model') // { encoding: 'string', value: 'gpt2' }
  * ```
  */
-export function tokenizerToMetadata(tokenizer: string): ReadonlyMap<string, GGUFValue> {
+export function tokenizerToMetadata(
+	tokenizer: string,
+	settings?: string,
+): ReadonlyMap<string, GGUFValue> {
 	const json = readJSONRecord(tokenizer, 'tokenizer.json')
 	checkJSONMember(json, 'normalizer', isNull, 'tokenizer.json')
 	checkJSONMember(
@@ -2171,16 +2184,53 @@ export function tokenizerToMetadata(tokenizer: string): ReadonlyMap<string, GGUF
 	if (new Set(tokens).size !== tokens.length) {
 		throw new LearnError('The tokenizer.json gives one token two ids.', { code: 'FORMAT' })
 	}
+	const merges = readMerges(model['merges'])
+	const config = settings === undefined ? {} : readJSONRecord(settings, 'tokenizer_config.json')
+	const specials = (
+		[
+			['bos_token', GGUF_KEYS.begin],
+			['eos_token', GGUF_KEYS.end],
+			['eot_token', GGUF_KEYS.turn],
+			['eom_token', GGUF_KEYS.message],
+		] as const
+	).flatMap(([key, target]): ReadonlyArray<readonly [string, GGUFValue]> => {
+		const entry = readJSONMember(
+			config,
+			key,
+			(value): value is string | Readonly<Record<string, unknown>> | null | undefined =>
+				isAbsent(value) || isString(value) || (isRecord(value) && isString(value['content'])),
+			'tokenizer_config.json',
+		)
+		const content = isRecord(entry) ? entry['content'] : entry
+		const id = extra.find(([, text]) => text === content)?.[0]
+		return id === undefined ? [] : [[target, { encoding: 'uint32', value: id }]]
+	})
+	const template = readJSONMember(
+		config,
+		'chat_template',
+		(value): value is string | null | undefined => isAbsent(value) || isString(value),
+		'tokenizer_config.json',
+	)
+	const prepend = readJSONMember(
+		config,
+		'add_bos_token',
+		(value): value is boolean | null | undefined => isAbsent(value) || isBoolean(value),
+		'tokenizer_config.json',
+	)
 	return new Map<string, GGUFValue>([
 		[GGUF_KEYS.model, { encoding: 'string', value: 'gpt2' }],
 		[GGUF_KEYS.pre, { encoding: 'string', value: pre }],
 		[GGUF_KEYS.tokens, { encoding: 'array', element: 'string', value: tokens }],
 		[GGUF_KEYS.types, { encoding: 'array', element: 'int32', value: types }],
+		[GGUF_KEYS.merges, { encoding: 'array', element: 'string', value: merges }],
+		...specials,
 		[
-			GGUF_KEYS.merges,
-			{ encoding: 'array', element: 'string', value: readMerges(model['merges']) },
+			GGUF_KEYS.prepend,
+			{ encoding: 'bool', value: prepend === true && isNull(json['post_processor']) },
 		],
-		[GGUF_KEYS.prepend, { encoding: 'bool', value: false }],
+		...(isString(template)
+			? [[GGUF_KEYS.template, { encoding: 'string', value: template }] as const]
+			: []),
 	])
 }
 
@@ -2649,12 +2699,15 @@ export function interleaveRotary(
  * Imports the tensors of a Hugging Face Llama checkpoint into the bytes of a GGUF base file.
  *
  * @remarks
- * Takes the tensors `readCheckpoint` or `readShards` read, the tokenizer from `tokenizer.json` text,
- * and the shape from `config.json` text, and writes one GGUF file with the llama.cpp conventions: the
- * metadata `configToMetadata` and `tokenizerToMetadata` project, the tensors renamed as
- * `LLAMA_TENSORS` and `LLAMA_BLOCK_TENSORS` map them and kept in their stored format, the query and
- * key projections reordered by `interleaveRotary`, and no output projection when `config.json` ties
- * it to the embedding. It drops the tensors `LLAMA_BOOKKEEPING` matches.
+ * Takes the tensors `readCheckpoint` or `readShards` read, the tokenizer from `tokenizer.json` text
+ * and, when given, `tokenizer_config.json` text, and the shape from `config.json` text, and writes
+ * one GGUF file with the llama.cpp conventions: the metadata `configToMetadata` and
+ * `tokenizerToMetadata` project, a special token id from `tokenizer_config.json` taking the place of
+ * the one `config.json` gives; the tensors renamed as `LLAMA_TENSORS` and `LLAMA_BLOCK_TENSORS` map
+ * them, each one-dimensional tensor widened to F32, as llama.cpp's converter writes the norm gains,
+ * and every other tensor kept in its stored format; the query and key projections reordered by
+ * `interleaveRotary`; and no output projection when `config.json` ties it to the embedding. Widening
+ * F16 or BF16 to F32 keeps every value. It drops the tensors `LLAMA_BOOKKEEPING` matches.
  *
  * `tie_word_embeddings` absent reads `false`, the `LlamaConfig` default. A tied configuration whose
  * checkpoint also holds `lm_head.weight`, as some savers write it out in full, imports when that
@@ -2673,18 +2726,20 @@ export function interleaveRotary(
  *
  * Thrown with the `FORMAT` code when an input cannot be read, the checkpoint holds too few tensors
  * for the declared layers, the model exceeds that memory, the token count differs from
- * `vocab_size`, two tensors share a name, a tied output differs from the embedding, the checkpoint
- * lacks a tensor or holds one the importer does not map, or a tensor's shape differs from the one the
- * configuration implies; each refusal names the tensor.
+ * `vocab_size`, a special token id names no token, `add_bos_token` holds with no beginning-of-sequence
+ * id, two tensors share a name, a tied output differs from the embedding, the checkpoint lacks a
+ * tensor or holds one the importer does not map, or a tensor's shape differs from the one the
+ * configuration implies; each refusal names the tensor or the key.
  *
  * @param tensors - The checkpoint's tensors
  * @param tokenizer - The `tokenizer.json` text
  * @param config - The `config.json` text
+ * @param settings - The `tokenizer_config.json` text, when the checkpoint holds one
  * @returns The GGUF file's bytes
  *
  * @example
  * ```ts
- * const base = importTensors(readCheckpoint(weights), tokenizerText, configText)
+ * const base = importTensors(readCheckpoint(weights), tokenizerText, configText, settingsText)
  * readArchitecture(readGGUFHeader(base).metadata).layers // 30
  * ```
  */
@@ -2692,8 +2747,12 @@ export function importTensors(
 	tensors: readonly CheckpointTensor[],
 	tokenizer: string,
 	config: string,
+	settings?: string,
 ): Uint8Array<ArrayBuffer> {
-	const metadata = new Map([...configToMetadata(config), ...tokenizerToMetadata(tokenizer)])
+	const metadata = new Map([
+		...configToMetadata(config),
+		...tokenizerToMetadata(tokenizer, settings),
+	])
 	const architecture = readArchitecture(metadata)
 	const kept = dropTensors(tensors, LLAMA_BOOKKEEPING)
 	const count = computeLlamaTensorCount(architecture.layers, true)
@@ -2726,6 +2785,21 @@ export function importTensors(
 		throw new LearnError(
 			`The tokenizer holds ${tokens} tokens and config.json declares a vocab_size of ${architecture.vocabulary}; the importer reads them equal.`,
 			{ code: 'FORMAT', context: { tokens, vocabulary: architecture.vocabulary } },
+		)
+	}
+	const stray = [GGUF_KEYS.begin, GGUF_KEYS.end, GGUF_KEYS.turn, GGUF_KEYS.message].find(
+		(key) => (readMetadataInteger(metadata, key) ?? 0) >= tokens,
+	)
+	if (stray !== undefined) {
+		throw new LearnError(
+			`The special token id ${String(readMetadataInteger(metadata, stray))} for ${renderQuoted(stray)} names no token of the ${tokens}-token vocabulary.`,
+			{ code: 'FORMAT', context: { key: stray, tokens } },
+		)
+	}
+	if (readMetadataBoolean(metadata, GGUF_KEYS.prepend) === true && !metadata.has(GGUF_KEYS.begin)) {
+		throw new LearnError(
+			'The tokenizer_config.json sets add_bos_token, and neither it nor config.json names a beginning-of-sequence token to prepend.',
+			{ code: 'FORMAT', context: { key: GGUF_KEYS.prepend } },
 		)
 	}
 	const tie = readJSONMember(
@@ -2789,7 +2863,18 @@ export function importTensors(
 				{ code: 'FORMAT', context: { name: source } },
 			)
 		}
-		return [tensor, target] as const
+		const widened: CheckpointTensor =
+			dimensions.length === 1 && tensor.format !== 'F32'
+				? {
+						...tensor,
+						format: 'F32',
+						bytes: encodeGGUFNumbers(
+							'float32',
+							Array.from(widenTensor(tensor.bytes, tensor.format)),
+						),
+					}
+				: tensor
+		return [widened, target] as const
 	})
 	const offsets: number[] = []
 	let position = 0
@@ -2826,6 +2911,7 @@ export function importTensors(
  * @param weights - The `model.safetensors` bytes
  * @param tokenizer - The `tokenizer.json` text
  * @param config - The `config.json` text
+ * @param settings - The `tokenizer_config.json` text, when the checkpoint holds one
  * @returns The GGUF file's bytes
  *
  * @example
@@ -2838,8 +2924,9 @@ export function importBase(
 	weights: Uint8Array,
 	tokenizer: string,
 	config: string,
+	settings?: string,
 ): Uint8Array<ArrayBuffer> {
-	return importTensors(readCheckpoint(weights), tokenizer, config)
+	return importTensors(readCheckpoint(weights), tokenizer, config, settings)
 }
 
 /**
@@ -2855,6 +2942,7 @@ export function importBase(
  * @param shards - Each shard's bytes, by the file name the index gives it
  * @param tokenizer - The `tokenizer.json` text
  * @param config - The `config.json` text
+ * @param settings - The `tokenizer_config.json` text, when the checkpoint holds one
  * @returns The GGUF file's bytes
  *
  * @example
@@ -2867,8 +2955,9 @@ export function importShards(
 	shards: ReadonlyMap<string, Uint8Array>,
 	tokenizer: string,
 	config: string,
+	settings?: string,
 ): Uint8Array<ArrayBuffer> {
-	return importTensors(readShards(index, shards), tokenizer, config)
+	return importTensors(readShards(index, shards), tokenizer, config, settings)
 }
 
 /**
@@ -2999,18 +3088,21 @@ export function escapePattern(text: string): string {
  *
  * @remarks
  * Thrown with the `FORMAT` code when the token types do not pair one to one with the tokens, a token
- * repeats, a merge is not two tokens whose join is a token, or `begin` is not a token id. A
- * vocabulary may lack the character of some byte values, as SmolLM2's lacks those of control bytes
- * such as `0x04`; the tokenizer then refuses only text that holds such a byte.
+ * repeats, a merge is not two tokens whose join is a token, `begin` or a member of `ends` is not a
+ * token id, or `prepend` holds with no `begin`. A vocabulary may lack the character of some byte
+ * values, as SmolLM2's lacks those of control bytes such as `0x04`; the tokenizer then refuses only
+ * text that holds such a byte.
  *
  * @param tokens - The tokens, by id
  * @param types - Each token's type, by id
  * @param merges - The merges, each as `"a b"`, in rank order
- * @param begin - The id to prepend to every encoding, if any
+ * @param begin - The beginning-of-sequence id, if any
+ * @param prepend - If `true`, every encoding opens with `begin`; if `false`, none does
+ * @param ends - The end-of-generation ids the vocabulary declares
  *
  * @example
  * ```ts
- * checkVocabulary(['a', 'a'], [1, 1], [], undefined) // throws: a token repeats
+ * checkVocabulary(['a', 'a'], [1, 1], [], undefined, false, []) // throws: a token repeats
  * ```
  */
 export function checkVocabulary(
@@ -3018,6 +3110,8 @@ export function checkVocabulary(
 	types: readonly number[],
 	merges: readonly string[],
 	begin: number | undefined,
+	prepend: boolean,
+	ends: readonly number[],
 ): void {
 	const known = new Set(tokens)
 	const broken = merges.find((merge) => {
@@ -3042,7 +3136,13 @@ export function checkVocabulary(
 			: `the merge ${renderQuoted(broken)}, which is not two tokens joining into a token`,
 		begin === undefined || (Number.isInteger(begin) && begin >= 0 && begin < tokens.length)
 			? undefined
-			: `the prepended id ${String(begin)}, which is not a token id`,
+			: `the beginning-of-sequence id ${String(begin)}, which is not a token id`,
+		prepend && begin === undefined
+			? 'a prepended beginning-of-sequence token with no id'
+			: undefined,
+		...ends
+			.filter((id) => !(Number.isInteger(id) && id >= 0 && id < tokens.length))
+			.map((id) => `the end-of-generation id ${String(id)}, which is not a token id`),
 	].filter((fault) => fault !== undefined)
 	if (faults.length > 0) {
 		throw new LearnError(`The tokenizer vocabulary holds ${faults.join('; ')}.`, {
@@ -3050,6 +3150,32 @@ export function checkVocabulary(
 			context: { faults },
 		})
 	}
+}
+
+/**
+ * Collects every token id that ends a generation: the declared ids, and each token whose text
+ * `END_TOKEN_NAMES` lists, as llama.cpp's vocabulary loader builds its end-of-generation set.
+ *
+ * @remarks
+ * A token's text matches whatever its type, as llama.cpp matches it. The ids are not checked against
+ * the vocabulary; `checkVocabulary` checks them.
+ *
+ * @param tokens - The tokens, by id
+ * @param ids - The end-of-sequence, end-of-turn, and end-of-message ids the vocabulary declares
+ * @returns The ids, ascending, each once
+ *
+ * @example
+ * ```ts
+ * collectEndTokens(['<|endoftext|>', 'a', '<|im_end|>'], [1]) // [0, 1, 2]
+ * ```
+ */
+export function collectEndTokens(
+	tokens: readonly string[],
+	ids: readonly number[],
+): readonly number[] {
+	const names = new Set(END_TOKEN_NAMES)
+	const named = tokens.flatMap((token, id) => (names.has(token) ? [id] : []))
+	return [...new Set([...ids, ...named])].toSorted((one, two) => one - two)
 }
 
 /**

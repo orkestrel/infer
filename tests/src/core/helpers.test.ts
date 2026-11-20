@@ -10,13 +10,17 @@ import {
 	checkGGUFTensors,
 	checkRead,
 	checkVocabulary,
+	collectEndTokens,
 	computeElements,
 	computeLlamaDimensions,
 	computeLlamaTensorCount,
 	computeTensorBytes,
 	joinBytes,
 	configToMetadata,
+	createBackbone,
+	createSerialExecutor,
 	createTokenizer,
+	END_TOKEN_NAMES,
 	encodeGGUFBigInts,
 	encodeGGUFNumbers,
 	encodeGGUFString,
@@ -159,6 +163,8 @@ import { isJudgeError } from '@orkestrel/agent'
 import { MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import { describe, expect, it } from 'vitest'
 import {
+	buildChatBaseCheckpoint,
+	buildChatBaseTokenizerJSON,
 	buildConfigJSON,
 	buildFixtureAdded,
 	buildFixtureCheckpoint,
@@ -175,10 +181,20 @@ import {
 	buildShardIndex,
 	buildShardNames,
 	buildShards,
+	buildTinyChatBase,
+	buildTinyWeights,
+	buildTokenizerConfigJSON,
 	buildTokenizerJSON,
 	buildTokenizerMetadata,
+	CHAT_BASE_TEMPLATE,
 	createRecordingSource,
 	encodeBF16,
+	flipTensorBit,
+	matchesBits,
+	PARITY_STATES,
+	readTinyTensor,
+	TINY_CONFIG,
+	TINY_TENSORS,
 	encodeFixtureValues,
 	FIXTURE_INV_FREQ,
 	encodeHandString,
@@ -964,6 +980,125 @@ describe('tokenizerToMetadata', () => {
 		expect(readMetadataIntegers(metadata, 'tokenizer.ggml.token_type')?.[0]).toBe(4)
 	})
 
+	it('writes no special id and no template, and add_bos_token false, without a tokenizer_config.json', () => {
+		const metadata = tokenizerToMetadata(buildChatBaseTokenizerJSON())
+		expect([...metadata.keys()]).toStrictEqual([
+			'tokenizer.ggml.model',
+			'tokenizer.ggml.pre',
+			'tokenizer.ggml.tokens',
+			'tokenizer.ggml.token_type',
+			'tokenizer.ggml.merges',
+			'tokenizer.ggml.add_bos_token',
+		])
+		expect(metadata.get('tokenizer.ggml.add_bos_token')).toStrictEqual({
+			encoding: 'bool',
+			value: false,
+		})
+		expect(tokenizerToMetadata(buildChatBaseTokenizerJSON(), undefined)).toStrictEqual(metadata)
+	})
+
+	it('writes the template and the four special ids a tokenizer_config.json names, in GGUF order', () => {
+		const metadata = tokenizerToMetadata(
+			buildChatBaseTokenizerJSON(),
+			buildTokenizerConfigJSON({
+				bos_token: '<|im_start|>',
+				eos_token: { content: '<|im_end|>', lstrip: false, normalized: false, special: true },
+				eot_token: FIXTURE_SPECIAL,
+				eom_token: '<|im_end|>',
+				chat_template: CHAT_BASE_TEMPLATE,
+			}),
+		)
+		expect([...metadata.keys()].slice(5)).toStrictEqual([
+			'tokenizer.ggml.bos_token_id',
+			'tokenizer.ggml.eos_token_id',
+			'tokenizer.ggml.eot_token_id',
+			'tokenizer.ggml.eom_token_id',
+			'tokenizer.ggml.add_bos_token',
+			'tokenizer.chat_template',
+		])
+		expect(
+			[
+				'tokenizer.ggml.bos_token_id',
+				'tokenizer.ggml.eos_token_id',
+				'tokenizer.ggml.eot_token_id',
+				'tokenizer.ggml.eom_token_id',
+			].map((key) => metadata.get(key)),
+		).toStrictEqual([264, 265, 0, 265].map((value) => ({ encoding: 'uint32', value })))
+		expect(metadata.get('tokenizer.chat_template')).toStrictEqual({
+			encoding: 'string',
+			value: CHAT_BASE_TEMPLATE,
+		})
+	})
+
+	it('reads add_bos_token where no post-processor overrides it, as llama.cpp does', () => {
+		for (const [processor, asked, written] of [
+			[null, true, true],
+			[null, false, false],
+			[null, null, false],
+			[null, undefined, false],
+			[{ type: 'ByteLevel', add_prefix_space: false, trim_offsets: true }, true, false],
+		] as const) {
+			const metadata = tokenizerToMetadata(
+				buildTokenizerJSON({ post_processor: processor }),
+				buildTokenizerConfigJSON({ add_bos_token: asked }),
+			)
+			expect([processor, asked, metadata.get('tokenizer.ggml.add_bos_token')]).toStrictEqual([
+				processor,
+				asked,
+				{ encoding: 'bool', value: written },
+			])
+		}
+	})
+
+	it('writes nothing for a special token no added token carries, or one set to null', () => {
+		const metadata = tokenizerToMetadata(
+			buildChatBaseTokenizerJSON(),
+			buildTokenizerConfigJSON({
+				bos_token: 'hell',
+				eos_token: { content: '<|im_stop|>' },
+				eot_token: null,
+				chat_template: null,
+			}),
+		)
+		expect(readMetadataStrings(metadata, 'tokenizer.ggml.tokens')).toContain('hell')
+		for (const key of [
+			'tokenizer.ggml.bos_token_id',
+			'tokenizer.ggml.eos_token_id',
+			'tokenizer.ggml.eot_token_id',
+			'tokenizer.ggml.eom_token_id',
+			'tokenizer.chat_template',
+		]) {
+			expect([key, metadata.has(key)]).toStrictEqual([key, false])
+		}
+	})
+
+	it('refuses a tokenizer_config.json member it cannot read with FORMAT, naming the member', () => {
+		for (const [changes, key] of [
+			[{ bos_token: 1 }, 'bos_token'],
+			[{ eos_token: { content: 2 } }, 'eos_token'],
+			[{ eot_token: ['<|im_end|>'] }, 'eot_token'],
+			[{ eom_token: true }, 'eom_token'],
+			[{ chat_template: [{ name: 'default', template: CHAT_BASE_TEMPLATE }] }, 'chat_template'],
+			[{ add_bos_token: 'yes' }, 'add_bos_token'],
+		] as const) {
+			expect(
+				captureError(() =>
+					tokenizerToMetadata(buildChatBaseTokenizerJSON(), buildTokenizerConfigJSON(changes)),
+				),
+			).toMatchObject({
+				code: 'FORMAT',
+				context: { subject: 'tokenizer_config.json', key },
+				message: expect.stringContaining(key),
+			})
+		}
+		for (const text of ['[]', 'not json']) {
+			expect(captureError(() => tokenizerToMetadata(buildTokenizerJSON(), text))).toMatchObject({
+				code: 'FORMAT',
+				context: { subject: 'tokenizer_config.json' },
+			})
+		}
+	})
+
 	it('refuses a definition the projection cannot read with FORMAT', () => {
 		const cases: ReadonlyArray<Readonly<Record<string, unknown>>> = [
 			{ normalizer: { type: 'NFC' } },
@@ -999,12 +1134,187 @@ describe('importBase', () => {
 			]),
 		)
 		expect(header.tensors.map((tensor) => tensor.name)).toStrictEqual(FIXTURE_TARGETS)
-		expect(
-			header.tensors.every((tensor) => tensor.format === 'BF16' && tensor.offset % 32 === 0),
-		).toBe(true)
+		expect(header.tensors.every((tensor) => tensor.offset % 32 === 0)).toBe(true)
+		expect(header.tensors.map((tensor) => tensor.format)).toStrictEqual(
+			FIXTURE_TENSORS.map(([, shape]) => (shape.length === 1 ? 'F32' : 'BF16')),
+		)
 		expect(header.tensors.map((tensor) => tensor.dimensions)).toStrictEqual(
 			FIXTURE_TENSORS.map(([, shape]) => shape.toReversed()),
 		)
+	})
+
+	it('writes every one-dimensional tensor as F32 and every other tensor as stored, from each format', async () => {
+		for (const format of ['F32', 'F16', 'BF16'] as const) {
+			const entries = buildFixtureEntries(format)
+			const source = new MemorySource(
+				importBase(buildSafetensors(entries), buildTokenizerJSON(), buildConfigJSON()),
+			)
+			const header = await readGGUF(source)
+			const gains = header.tensors.filter((tensor) => tensor.dimensions.length === 1)
+			expect(gains.map((tensor) => tensor.name)).toStrictEqual([
+				'blk.0.attn_norm.weight',
+				'blk.0.ffn_norm.weight',
+				'output_norm.weight',
+			])
+			expect(header.tensors.map((tensor) => [tensor.name, tensor.format])).toStrictEqual(
+				header.tensors.map((tensor) => [
+					tensor.name,
+					tensor.dimensions.length === 1 ? 'F32' : format,
+				]),
+			)
+			for (const tensor of gains) {
+				const index = FIXTURE_TARGETS.indexOf(tensor.name)
+				const [, shape] = FIXTURE_TENSORS[index] ?? ['', [0]]
+				expect(computeTensorBytes(tensor)).toBe(4 * computeElements(shape))
+				expect(Array.from(await readGGUFTensor(source, header, tensor))).toStrictEqual(
+					buildFixtureValues(index, computeElements(shape)),
+				)
+			}
+		}
+	})
+
+	it('runs a forward over its F32 gains bit for bit as over the same checkpoint with BF16 gains', async () => {
+		const weights = buildTinyWeights()
+		const checkpoint = buildSafetensors(
+			TINY_TENSORS.map(([name, shape]) => ({
+				name,
+				dtype: 'BF16',
+				shape,
+				bytes: encodeBF16(Array.from(readTinyTensor(weights, name))),
+			})),
+		)
+		const base = importBase(checkpoint, buildTokenizerJSON(), buildConfigJSON(TINY_CONFIG))
+		const header = readGGUFHeader(base)
+		const gains = header.tensors.filter((tensor) => tensor.dimensions.length === 1)
+		expect(gains).toHaveLength(2 * TINY_ARCHITECTURE.layers + 1)
+		expect(gains.every((tensor) => tensor.format === 'F32')).toBe(true)
+		// The same tensors with each gain narrowed back into the first half of its slot as BF16, the
+		// format the checkpoint stores it in: an F32 widened from BF16 keeps its high half exactly.
+		const data = base.slice(header.offset)
+		for (const tensor of gains) {
+			const values = Array.from(
+				widenTensor(
+					data.subarray(tensor.offset, tensor.offset + computeTensorBytes(tensor)),
+					'F32',
+				),
+			)
+			data.set(encodeBF16(values), tensor.offset)
+		}
+		const narrowed = buildGGUF(
+			header.metadata,
+			header.tensors.map((tensor): GGUFTensor =>
+				tensor.dimensions.length === 1 ? { ...tensor, format: 'BF16' } : tensor,
+			),
+			data,
+		)
+		const control = flipTensorBit(base, 'blk.1.ffn_norm.weight', 20)
+		const states = PARITY_STATES.map((state) => createTokenizer(header.metadata).encode(state))
+		const features = await Promise.all(
+			[base, narrowed, control].map(async (bytes) => {
+				const backbone = await createBackbone(new MemorySource(bytes), createSerialExecutor(), {
+					strict: true,
+				})
+				try {
+					const read: Float32Array[] = []
+					for (const tokens of states)
+						read.push(await backbone.embed(tokens, TINY_ARCHITECTURE.layers))
+					return read
+				} finally {
+					await backbone.destroy()
+				}
+			}),
+		)
+		const [wide, narrow, flipped] = features
+		expect(
+			readGGUFHeader(narrowed).tensors.filter((tensor) => tensor.format === 'BF16'),
+		).toHaveLength(header.tensors.length)
+		expect(
+			wide?.every((feature, index) => matchesBits(feature, narrow?.[index] ?? new Float32Array(0))),
+		).toBe(true)
+		expect(
+			wide?.some(
+				(feature, index) => !matchesBits(feature, flipped?.[index] ?? new Float32Array(0)),
+			),
+		).toBe(true)
+	})
+
+	it("writes the template, the special ids, and add_bos_token from tokenizer_config.json, its ids taking config.json's place", () => {
+		const header = readGGUFHeader(buildTinyChatBase())
+		expect(readMetadataString(header.metadata, 'tokenizer.chat_template')).toBe(CHAT_BASE_TEMPLATE)
+		expect(readMetadataInteger(header.metadata, 'tokenizer.ggml.bos_token_id')).toBe(264)
+		expect(readMetadataInteger(header.metadata, 'tokenizer.ggml.eos_token_id')).toBe(265)
+		expect(readMetadataBoolean(header.metadata, 'tokenizer.ggml.add_bos_token')).toBe(false)
+		const tokenizer = buildChatBaseTokenizerJSON()
+		const config = buildConfigJSON({
+			...TINY_CONFIG,
+			vocab_size: 266,
+			bos_token_id: 0,
+			eos_token_id: 0,
+		})
+		const settings = buildTokenizerConfigJSON({
+			bos_token: '<|im_start|>',
+			eos_token: '<|im_end|>',
+		})
+		const replaced = readGGUFHeader(
+			importBase(buildChatBaseCheckpoint(), tokenizer, config, settings),
+		)
+		expect(readMetadataInteger(replaced.metadata, 'tokenizer.ggml.bos_token_id')).toBe(264)
+		expect(readMetadataInteger(replaced.metadata, 'tokenizer.ggml.eos_token_id')).toBe(265)
+		expect(replaced.metadata).toStrictEqual(
+			new Map([...configToMetadata(config), ...tokenizerToMetadata(tokenizer, settings)]),
+		)
+		const kept = readGGUFHeader(importBase(buildChatBaseCheckpoint(), tokenizer, config))
+		expect(readMetadataInteger(kept.metadata, 'tokenizer.ggml.bos_token_id')).toBe(0)
+		expect(readMetadataInteger(kept.metadata, 'tokenizer.ggml.eos_token_id')).toBe(0)
+	})
+
+	it("imports a checkpoint without a tokenizer_config.json as before: config.json's ids, no template, nothing prepended", () => {
+		const weights = buildFixtureCheckpoint(true)
+		const base = importBase(weights, buildTokenizerJSON(), buildConfigJSON())
+		expect(importBase(weights, buildTokenizerJSON(), buildConfigJSON(), undefined)).toStrictEqual(
+			base,
+		)
+		const { metadata } = readGGUFHeader(base)
+		expect(readMetadataInteger(metadata, 'tokenizer.ggml.bos_token_id')).toBe(0)
+		expect(readMetadataInteger(metadata, 'tokenizer.ggml.eos_token_id')).toBe(0)
+		expect(readMetadataBoolean(metadata, 'tokenizer.ggml.add_bos_token')).toBe(false)
+		for (const key of [
+			'tokenizer.chat_template',
+			'tokenizer.ggml.eot_token_id',
+			'tokenizer.ggml.eom_token_id',
+		]) {
+			expect([key, metadata.has(key)]).toStrictEqual([key, false])
+		}
+		const settings = buildTokenizerConfigJSON()
+		expect(importBase(weights, buildTokenizerJSON(), buildConfigJSON(), settings)).toStrictEqual(
+			base,
+		)
+	})
+
+	it('refuses a special id past the vocabulary, and add_bos_token with no beginning-of-sequence id, with FORMAT', () => {
+		const weights = buildFixtureCheckpoint(true)
+		for (const [config, settings, key, named] of [
+			[buildConfigJSON({ eos_token_id: 264 }), undefined, 'tokenizer.ggml.eos_token_id', '264'],
+			[buildConfigJSON({ bos_token_id: 300 }), undefined, 'tokenizer.ggml.bos_token_id', '300'],
+			[
+				buildConfigJSON({ bos_token_id: undefined }),
+				buildTokenizerConfigJSON({ bos_token: undefined, add_bos_token: true }),
+				'tokenizer.ggml.add_bos_token',
+				'add_bos_token',
+			],
+		] as const) {
+			expect(
+				captureError(() => importBase(weights, buildTokenizerJSON(), config, settings)),
+			).toMatchObject({ code: 'FORMAT', context: { key }, message: expect.stringContaining(named) })
+		}
+		expect(() =>
+			importBase(
+				weights,
+				buildTokenizerJSON(),
+				buildConfigJSON({ bos_token_id: undefined }),
+				buildTokenizerConfigJSON({ add_bos_token: true }),
+			),
+		).not.toThrow()
 	})
 
 	it('keeps every value, reordering only the query and key rows into interleaved heads', async () => {
@@ -1407,7 +1717,11 @@ describe('checkpoint interop', () => {
 			expect(header.tensors.map((tensor) => [tensor.name, tensor.dimensions])).toStrictEqual(
 				reference.tensors.map((tensor) => [tensor.name, tensor.dimensions]),
 			)
-			expect(header.tensors.every((tensor) => tensor.format === format)).toBe(true)
+			expect(
+				header.tensors.every(
+					(tensor) => tensor.format === (tensor.dimensions.length === 1 ? 'F32' : format),
+				),
+			).toBe(true)
 			for (const [position, tensor] of header.tensors.entries()) {
 				const expected = requireValue(reference.tensors[position], 'the twin holds the tensor')
 				expect(Array.from(await readGGUFTensor(source, header, tensor))).toStrictEqual(
@@ -1583,22 +1897,56 @@ describe('byte-level BPE helpers', () => {
 	it('refuses a vocabulary encoding and decoding cannot rely on with FORMAT', () => {
 		const tokens = buildFixtureTokens()
 		const types = buildFixtureTypes()
-		expect(() => checkVocabulary(tokens, types, FIXTURE_MERGES, 0)).not.toThrow()
+		expect(() => checkVocabulary(tokens, types, FIXTURE_MERGES, 0, true, [263])).not.toThrow()
+		expect(() => checkVocabulary(tokens, types, FIXTURE_MERGES, 0, false, [])).not.toThrow()
 		expect(() =>
-			checkVocabulary(tokens.slice(0, 100), types.slice(0, 100), [], undefined),
+			checkVocabulary(tokens.slice(0, 100), types.slice(0, 100), [], undefined, false, []),
 		).not.toThrow()
-		for (const [list, kinds, merges, begin] of [
-			[tokens, types.slice(1), FIXTURE_MERGES, undefined],
-			[[...tokens, 'he'], [...types, 1], FIXTURE_MERGES, undefined],
-			[tokens.filter((token) => token !== 'h'), types.slice(1), FIXTURE_MERGES, undefined],
-			[tokens, types, ['x y'], undefined],
-			[tokens, types, ['h e l'], undefined],
-			[tokens, types, FIXTURE_MERGES, tokens.length],
+		for (const [list, kinds, merges, begin, prepend, ends, fault] of [
+			[tokens, types.slice(1), FIXTURE_MERGES, undefined, false, [], '263 token types'],
+			[[...tokens, 'he'], [...types, 1], FIXTURE_MERGES, undefined, false, [], 'repeats'],
+			[
+				tokens.filter((token) => token !== 'h'),
+				types.slice(1),
+				FIXTURE_MERGES,
+				undefined,
+				false,
+				[],
+				'the merge "h e"',
+			],
+			[tokens, types, ['x y'], undefined, false, [], 'the merge "x y"'],
+			[tokens, types, ['h e l'], undefined, false, [], 'the merge "h e l"'],
+			[tokens, types, FIXTURE_MERGES, 264, false, [], 'beginning-of-sequence id 264'],
+			[tokens, types, FIXTURE_MERGES, 0.5, true, [], 'beginning-of-sequence id 0.5'],
+			[tokens, types, FIXTURE_MERGES, undefined, true, [], 'with no id'],
+			[tokens, types, FIXTURE_MERGES, undefined, false, [0, 264], 'end-of-generation id 264'],
+			[tokens, types, FIXTURE_MERGES, undefined, false, [-1], 'end-of-generation id -1'],
 		] as const) {
-			expect(() => checkVocabulary(list, kinds, merges, begin)).toThrow(
-				expect.objectContaining({ code: 'FORMAT' }),
-			)
+			expect(
+				captureError(() => checkVocabulary(list, kinds, merges, begin, prepend, ends)),
+			).toMatchObject({ code: 'FORMAT', message: expect.stringContaining(fault) })
 		}
+	})
+})
+
+describe('collectEndTokens', () => {
+	it('collects the declared ids and every token whose text llama.cpp names, ascending, each once', () => {
+		expect(collectEndTokens(['<|endoftext|>', 'a', '<|im_end|>'], [1])).toStrictEqual([0, 1, 2])
+		expect(collectEndTokens(['a', 'b'], [1, 0, 1])).toStrictEqual([0, 1])
+		expect(collectEndTokens(['a', '<|eom_id|>'], [1])).toStrictEqual([1])
+		expect(collectEndTokens([], [])).toStrictEqual([])
+	})
+
+	it('matches each name it lists, and no near miss', () => {
+		expect(collectEndTokens(END_TOKEN_NAMES, [])).toStrictEqual(END_TOKEN_NAMES.map((_, id) => id))
+		expect(END_TOKEN_NAMES).toContain('<｜end▁of▁sentence｜>')
+		expect(END_TOKEN_NAMES).not.toContain('<|user|>')
+		expect(
+			collectEndTokens(
+				['<|IM_END|>', ' <|im_end|>', '<|im_end|> ', 'im_end', '<|end_of_turn|>', '<|user|>', 's'],
+				[],
+			),
+		).toStrictEqual([])
 	})
 })
 

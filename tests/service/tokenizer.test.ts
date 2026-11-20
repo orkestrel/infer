@@ -1,7 +1,11 @@
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import {
 	buildGGUF,
 	createTokenizer,
+	joinBytes,
 	readGGUFHeader,
+	readJSONRecord,
 	readMetadataStrings,
 	tokenizerToMetadata,
 } from '@src/core'
@@ -16,7 +20,7 @@ import {
 	mergeByRescan,
 	TOKENIZER_SAMPLE,
 } from '../setup.js'
-import { readModelFiles } from '../setupServer.js'
+import { digestFile, MODEL_ROOT, readModelFiles } from '../setupServer.js'
 
 describe('the SmolLM2-135M tokenizer through a GGUF file', async () => {
 	const files = await readModelFiles()
@@ -66,5 +70,56 @@ describe('the SmolLM2-135M tokenizer through a GGUF file', async () => {
 		const ids = tokenizer.encode(files.readme)
 		expect(ids.every((id) => Number.isInteger(id) && id >= 0 && id < 49_152)).toBe(true)
 		expect(ids.length).toBeLessThan(new TextEncoder().encode(files.readme).length / 2)
+	})
+
+	it('returns bytes that join, token by token, to the UTF-8 of every model-card line', () => {
+		const encoder = new TextEncoder()
+		const differences = lines.filter((line) => {
+			const parts = tokenizer.encode(line).map((token) => tokenizer.bytes(token))
+			return Buffer.compare(joinBytes(parts), encoder.encode(line)) !== 0
+		})
+		expect(differences).toStrictEqual([])
+	})
+})
+
+// SmolLM2-135M-Instruct shares the base's tokenizer.json; its tokenizer_config.json carries the chat
+// template and names <|im_start|> and <|im_end|> as its beginning and end of sequence.
+describe('the SmolLM2-135M-Instruct tokenizer through a GGUF file', async () => {
+	const root = join(MODEL_ROOT, '..', 'smollm2-135m-instruct')
+	const definition = await readFile(join(root, 'tokenizer.json'), 'utf8')
+	const settings = await readFile(join(root, 'tokenizer_config.json'), 'utf8')
+	const tokenizer = createTokenizer(
+		readGGUFHeader(buildGGUF(tokenizerToMetadata(definition, settings), [], new Uint8Array(0)))
+			.metadata,
+	)
+	const template = readJSONRecord(settings, 'tokenizer_config.json')['chat_template']
+
+	it('reads the tokenizer.json the base holds, and the pinned tokenizer_config.json', async () => {
+		expect(definition).toBe((await readModelFiles()).tokenizer)
+		expect(await digestFile(join(root, 'tokenizer_config.json'))).toBe(
+			'4ec77d44f62efeb38d7e044a1db318f6a939438425312dfa333b8382dbad98df',
+		)
+	})
+
+	it('holds the chat template, <|im_start|> as begin, and <|im_end|> as end', () => {
+		expect(typeof template).toBe('string')
+		expect(tokenizer.template).toBe(template)
+		expect([tokenizer.begin, tokenizer.end]).toStrictEqual([1, 2])
+		expect(tokenizer.decode([1])).toBe('<|im_start|>')
+		expect(tokenizer.decode([2])).toBe('<|im_end|>')
+	})
+
+	it('ends a generation on <|im_end|> and <|endoftext|>, and on no other token', () => {
+		expect(tokenizer.ends).toStrictEqual([0, 2])
+		expect(tokenizer.ends).toContain(tokenizer.encode('<|im_end|>')[0])
+	})
+
+	it('prepends nothing, as add_bos_token is absent', () => {
+		expect(tokenizer.encode('<|im_start|>user\nHi<|im_end|>')).toStrictEqual([
+			1,
+			...tokenizer.encode('user\nHi'),
+			2,
+		])
+		expect(tokenizer.encode('')).toStrictEqual([])
 	})
 })

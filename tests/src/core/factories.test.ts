@@ -30,7 +30,9 @@ import {
 	buildHeadFixture,
 	buildLayeredBase,
 	buildTinyBase,
+	buildTinyChatBase,
 	buildTokenizerMetadata,
+	CHAT_BASE_TEMPLATE,
 	FIXTURE_SPECIAL,
 	createInertHost,
 	HOSTILE_LAYERS,
@@ -79,6 +81,49 @@ describe('createTokenizer', () => {
 		expect(plain.encode('hi')).toStrictEqual([105, 106])
 	})
 
+	it('reads the begin id without prepending it, the end id, and the chat template', () => {
+		const tokenizer = createTokenizer(
+			buildTokenizerMetadata([
+				['tokenizer.ggml.bos_token_id', { encoding: 'uint32', value: 105 }],
+				['tokenizer.ggml.eos_token_id', { encoding: 'int32', value: 106 }],
+				['tokenizer.chat_template', { encoding: 'string', value: CHAT_BASE_TEMPLATE }],
+			]),
+		)
+		expect(tokenizer.encode('hi')).toStrictEqual([105, 106])
+		expect([tokenizer.begin, tokenizer.end, tokenizer.template]).toStrictEqual([
+			105,
+			106,
+			CHAT_BASE_TEMPLATE,
+		])
+		const bare = createTokenizer(buildTokenizerMetadata())
+		expect([bare.begin, bare.end, bare.template]).toStrictEqual([undefined, undefined, undefined])
+	})
+
+	it('builds the end-of-generation set from the EOS, EOT, and EOM keys and the named tokens', () => {
+		const metadata = buildTokenizerMetadata()
+		expect(createTokenizer(metadata).ends).toStrictEqual([0])
+		for (const [key, id] of [
+			['tokenizer.ggml.eos_token_id', 105],
+			['tokenizer.ggml.eot_token_id', 106],
+			['tokenizer.ggml.eom_token_id', 107],
+		] as const) {
+			const tokenizer = createTokenizer(
+				buildTokenizerMetadata([[key, { encoding: 'uint32', value: id }]]),
+			)
+			expect([key, tokenizer.ends]).toStrictEqual([key, [0, id]])
+		}
+	})
+
+	it('reads the tiny chat base: its template, its ids, and its end-of-generation set', () => {
+		const tokenizer = createTokenizer(readGGUFHeader(buildTinyChatBase()).metadata)
+		expect(tokenizer.template).toBe(CHAT_BASE_TEMPLATE)
+		expect([tokenizer.begin, tokenizer.end, tokenizer.ends]).toStrictEqual([264, 265, [0, 265]])
+		expect(tokenizer.encode('<|im_start|>user\nhi<|im_end|>')).toStrictEqual([
+			264, 118, 116, 102, 115, 11, 105, 106, 265,
+		])
+		expect(tokenizer.decode([264, 265])).toBe('<|im_start|><|im_end|>')
+	})
+
 	it('refuses tokenizer keys it cannot read with FORMAT', () => {
 		for (const changes of [
 			[['tokenizer.ggml.model', { encoding: 'string', value: 'llama' }]],
@@ -91,6 +136,11 @@ describe('createTokenizer', () => {
 			[['tokenizer.ggml.token_type', { encoding: 'array', element: 'float32', value: [1] }]],
 			[['tokenizer.ggml.add_bos_token', { encoding: 'bool', value: true }]],
 			[['tokenizer.ggml.merges', { encoding: 'array', element: 'string', value: ['x y'] }]],
+			[['tokenizer.ggml.bos_token_id', { encoding: 'uint32', value: 264 }]],
+			[['tokenizer.ggml.eos_token_id', { encoding: 'uint32', value: 264 }]],
+			[['tokenizer.ggml.eot_token_id', { encoding: 'int32', value: -1 }]],
+			[['tokenizer.ggml.eom_token_id', { encoding: 'string', value: '<|eom_id|>' }]],
+			[['tokenizer.chat_template', { encoding: 'array', element: 'string', value: ['x'] }]],
 		] as const) {
 			expect(() => createTokenizer(buildTokenizerMetadata(changes))).toThrow(
 				expect.objectContaining({ code: 'FORMAT' }),

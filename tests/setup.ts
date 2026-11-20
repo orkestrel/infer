@@ -1091,6 +1091,43 @@ export function buildShards(weights: Uint8Array, names: readonly string[]): Shar
 }
 
 /**
+ * Builds the `tokenizer_config.json` text of the synthetic vocabulary, as `transformers` writes one
+ * for a base with no chat template, with members replaced.
+ *
+ * @param changes - The members to replace; a member set to undefined is left out
+ * @returns The JSON text
+ */
+export function buildTokenizerConfigJSON(changes: Readonly<Record<string, unknown>> = {}): string {
+	return JSON.stringify({
+		add_prefix_space: false,
+		bos_token: FIXTURE_SPECIAL,
+		clean_up_tokenization_spaces: false,
+		eos_token: FIXTURE_SPECIAL,
+		model_max_length: 64,
+		tokenizer_class: 'GPT2Tokenizer',
+		unk_token: FIXTURE_SPECIAL,
+		...changes,
+	})
+}
+
+/**
+ * Builds the `tokenizer.json` text of the chat vocabulary: the synthetic vocabulary with
+ * `<|im_start|>` at id 264 and `<|im_end|>` at id 265 added as special tokens.
+ *
+ * @returns The JSON text
+ */
+export function buildChatBaseTokenizerJSON(): string {
+	return buildTokenizerJSON({
+		added_tokens: [
+			buildFixtureAdded(),
+			buildFixtureAdded({ id: 264, content: '<|im_start|>' }),
+			buildFixtureAdded({ id: 265, content: '<|im_end|>' }),
+		],
+		model: buildFixtureModel({}, { '<|im_start|>': 264, '<|im_end|>': 265 }),
+	})
+}
+
+/**
  * Describes the executor context a kernel test runs over.
  *
  * @remarks
@@ -1689,6 +1726,61 @@ export function readTinyTensor(
 	name: string,
 ): Float32Array<ArrayBuffer> {
 	return requireValue(weights.get(name), `the tiny checkpoint holds ${name}`)
+}
+
+/**
+ * Holds the chat template of the tiny chat base, which opens each message with `bos_token` and its
+ * role and closes it with `eos_token`.
+ */
+export const CHAT_BASE_TEMPLATE =
+	"{% for message in messages %}{{ bos_token + message['role'] + '\n' + message['content'] + eos_token + '\n' }}{% endfor %}{% if add_generation_prompt %}{{ bos_token + 'assistant\n' }}{% endif %}"
+
+/**
+ * Builds the tiny decoder's checkpoint over the chat vocabulary of `buildChatBaseTokenizerJSON`, in
+ * F32: the tiny weights, with an embedding of 266 rows whose first 264 equal the tiny embedding's.
+ *
+ * @returns The safetensors bytes
+ */
+export function buildChatBaseCheckpoint(): Uint8Array<ArrayBuffer> {
+	const weights = buildTinyWeights()
+	const shape = [266, TINY_ARCHITECTURE.dimension]
+	const embedding = Float32Array.from(
+		buildFixtureValues(0, computeElements(shape)),
+		(value) => value / 64,
+	)
+	return buildSafetensors(
+		TINY_TENSORS.map(([name, extents]) => ({
+			name,
+			dtype: 'F32',
+			shape: name === 'model.embed_tokens.weight' ? shape : extents,
+			bytes: new Uint8Array(
+				name === 'model.embed_tokens.weight'
+					? embedding.buffer
+					: readTinyTensor(weights, name).buffer,
+			),
+		})),
+	)
+}
+
+/**
+ * Builds the tiny decoder's chat base through the importer: `buildChatBaseCheckpoint`, the chat
+ * vocabulary, and a `tokenizer_config.json` that carries `CHAT_BASE_TEMPLATE`, `<|im_start|>` (264)
+ * as its beginning of sequence, and `<|im_end|>` (265) as its end of sequence. Its tokenizer prepends
+ * nothing, and its end-of-generation set holds 265 and the control token `<|end|>` (0).
+ *
+ * @returns The base file's bytes
+ */
+export function buildTinyChatBase(): Uint8Array<ArrayBuffer> {
+	return importBase(
+		buildChatBaseCheckpoint(),
+		buildChatBaseTokenizerJSON(),
+		buildConfigJSON({ ...TINY_CONFIG, vocab_size: 266, bos_token_id: 264, eos_token_id: 265 }),
+		buildTokenizerConfigJSON({
+			bos_token: '<|im_start|>',
+			eos_token: '<|im_end|>',
+			chat_template: CHAT_BASE_TEMPLATE,
+		}),
+	)
 }
 
 /**
