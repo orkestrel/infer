@@ -31,9 +31,99 @@ It runs at full speed on Node workers and on Web Workers in an isolated page.
 - `orkestrel-dispatch` and `orkestrel-parallel` govern the lanes.
 - `orkestrel-falsify` governs the audit.
 
-## Claims, release bar, stops, and deferrals
+## Design
 
-The design round sets these, per `.agents/orchestration.md` § Campaign phase 2. They're not set yet.
+Reconciled from the design round's two blind lanes, which both returned `DONE`: the subjective lane's 11-unit plan and the objective lane's 13-unit plan. Where the lanes agree, the plan adopts the shared choice. Each divergence is ruled with its reason.
+
+**Shared, adopted:**
+- A Jinja subset in `src/core`, with no npm package. It moves into an `@orkestrel` package when a second package renders chat templates.
+- The key-value cache in the existing cache region.
+- The sampler follows llama.cpp's chain cut to top-k, top-p (its softmax over unscaled logits), temperature, and the draw, with ties broken by logit descending and then token id ascending. Seeded parity with Ollama isn't a goal; agreement reads the greedy path.
+- `LearnProvider` implements Agent's `ProviderInterface` in `src/core/providers/`.
+- Learn renders prompts and sends them to Ollama raw.
+- The agreement reading forces Ollama's greedy continuation through learn's `predict`, and runs as an `@orkestrel/study` Study (`ROADMAP.md` item 15's trigger).
+- A committed generation digest proves Node and Chromium identity on a tiny base, serial and threaded.
+- The base stays the decisions file.
+
+**Rulings on divergences:**
+- **Shape.** `BackboneInterface` gains `predict(tokens, signal)`, which returns the next-token logits, and `generate(tokens, options, signal)`, which streams token ids. Ruled for the subjective lane: `Generator` is owned by `interpret` and shadows TypeScript's global `Generator` type, so a separate generator entity has no honest name. The text assembly both lanes specify (the split-UTF-8 holdback and stop strings excluded from the text) lives in core helpers that `LearnProvider` uses, so any consumer can reuse it.
+- **Reasons.** `generate` ends with `end`, `limit`, or `context`, and the provider adds `stop`. Ruled for the objective lane: these are four real states, and Agent's `truncated` reads `limit` and `context`.
+- **Defaults.** `generate` is greedy by default, with no hidden randomness. `LearnProvider` defaults to Ollama's 0.8, 40, and 0.9, so swapping providers keeps behaviour. This satisfies both lanes' concerns.
+- **The random source.** `@orkestrel/contract`'s `seededRandom`. Ruled for the objective lane: it's an existing `@orkestrel` dependency and host-identical. A seed outside 0 to 2³² − 1 refuses with `ARGUMENT`.
+- **Types.** U1 is the only writer of `types.ts`. Ruled for the objective lane: it avoids the parallel-writer collision the 2026-11-20 debrief recorded (D9).
+- **The output projection.** Tied output only; an untied base refuses with `FORMAT` under `predict` and is deferred. Ruled for the objective lane: both target files are tied.
+- **The agreement bar.** At least 99.5% of decisive positions agree, in every stratum, on each model, with planted controls the instrument must fail. A decisive position is one where Ollama's top-1 log-probability beats its top-2 by at least 1.0 nat.
+  - **The set:** seven strata (prose, code, digits, non-ASCII, rendered chat, whitespace, and long prompts of 1,024 to 1,980 tokens), each of 16 prompts × 32 forced positions, plus a sealed reserve of 8 prompts. A stratum short of 384 decisive positions draws from its reserve before unsealing.
+  - **Ruled for the objective lane:** the subjective lane's 100% at decisive positions fails on one rounding flip (risk R5), and the planted controls prove the instrument can fail. Agreement over all positions is reported without a bar until a spread is read.
+- **The consumer read.** 24 sealed conversations of 3 turns, in five strata. The bar: zero first divergences at decisive positions against Ollama's raw greedy turn on the same rendered text, and the provider's invariants (deltas join to `content`, `truncated` matches the reason, usage equals the counts). Ruled for the objective lane: learn's claim is fidelity to the file. Usefulness is reported.
+- **Speed.** Strict and fast modes on 15 workers: a 64-token prompt, 256 new greedy tokens, 5 runs, the median, plus prefill at 1,024 tokens and the time to the first token. These readings become the item's bar, and a later run below 0.8× of them on the same host fails. This takes both lanes' shapes and the subjective lane's regression rule.
+- **Stops.** One repair round per seam, then a design question. Ruled for the objective lane, per the debrief's lesson to reach a design question sooner.
+
+**Risks, first measured in U0:**
+- R1: byte addresses at or above 2³¹ pass through `Int32Array` control slots (`constants.ts:1095`). Only the objective lane raised it.
+- Chromium's shared memory at 1.2 to 1.7 GB.
+- Cold against cache-extended bits.
+- The decode step time.
+- Ollama's log-probability fields, its raw tokenization, and custody of learn's GGUF.
+- Hugging Face's `trim_blocks`, `lstrip_blocks`, and loop controls.
+
+**Spend:** about 50 lane hours, an estimate, with a ceiling of 65.
+
+## Claims
+
+- **C1:** `predict` over a sequence equals, bit for bit in strict mode, `predict` on a fresh backbone, whatever the cache held.
+- **C2:** an aborted `predict` leaves the next one correct.
+- **C3:** `embed` between `predict` calls changes no `predict` result.
+- **C4:** `predict` refuses an untied base with `FORMAT`, and an over-limit sequence or an out-of-vocabulary id with `ARGUMENT`.
+- **C5:** threaded `predict` equals serial bit for bit.
+- **C6:** `PARITY_DIGEST` is unedited and green, and the judge's p50 at the 128-token limit stays within 450 ms.
+- **C7–C10 (the sampler):** the greedy lowest-id tie rule; the § Design order and tie rule against declared fixtures; out-of-range seeds refuse; one seed, one sequence.
+- **C11–C13 (the template):** each admitted feature renders equal to its reference; each refused feature refuses by name; the SmolLM2 template renders its fixtures byte for byte.
+- **C14–C15 (import):** the importer writes the template, the BOS and EOS ids, and `add_bos_token` from `tokenizer_config.json`; the end-of-generation set is the union of the EOS, EOT, and EOM ids, llama.cpp's control-token names, and EOS always.
+- **C16–C20 (generation):** the deltas join to the text; no held-back stop prefix is ever emitted and taken back; each reason fires at its boundary; an abort rejects with `ABORT` and leaves the backbone usable; two interleaved generations on one backbone each write what they would alone.
+- **C21–C23 (the provider):** it streams through a real `createAgent`, its refusals hold (`tools`, `schema`, `images`, `calls`, `think: true`), and its usage, `truncated`, and partial-on-abort are right.
+- **C24:** the generation digest is equal in Node, Node threads, and Chromium serial and threaded, on the isolated page.
+- **C25:** speed is read at § Design's shape and becomes the bar.
+- **C26:** the consumer read meets its bar.
+- **C27:** agreement meets its bar, and the planted controls fail it.
+
+**Release bar.** A finding outside the claims blocks only if it shows one of these:
+- a wrong token or text in strict mode;
+- a bit difference across hosts in strict mode;
+- any change to the judge or to `PARITY_DIGEST`;
+- a hang, a crash, a leaked worker, or unbounded memory;
+- a refused input silently accepted;
+- a red gate.
+
+## Stops
+
+| Seam | Stop | What reopens it |
+| --- | --- | --- |
+| Agreement | One repair round, then a design question on the numeric path, with an attribution probe on an F32 copy of the file | A planted control passes, or a stratum falls short of its decisive floor |
+| Cache identity (C1) | One repair round, then a design question | A strict mismatch between cold and cached |
+| Hosts (C24) | One repair round, then a design question | A new strict mismatch |
+| Template | The admitted list | A file the campaign adopts uses a refused feature |
+| Speed | Measure only | A consumer's bar falls under the reading, or item 5 |
+| Memory above 2 GiB | U0's probe rules | A model and limit whose memory crosses 2³¹ bytes |
+| Provider refusals | As listed | A consumer needs tools or schema (item 7) |
+
+## Deferred
+
+Each item is owned by learn unless named.
+
+| Item | Trigger |
+| --- | --- |
+| Penalties, min-p, typical-p, DRY, XTC, mirostat, top-n-sigma, logit bias | A consumer sets one, or a consumer read shows repetition loops |
+| Ollama seeded-draw parity (owner: the user) | The user asks |
+| Schema-constrained decoding | A consumer sends `schema` |
+| Tool, thinking, and image formats | `ROADMAP.md` item 7 |
+| An untied output projection | An adopted base stores `output.weight` |
+| Context shift, chunked prefill, and several cache slots per backbone | Memory at the needed context passes 4 GiB, or item 5's pool |
+| Llama 3.2 template features (owner: the user) | Access to the gated original, or a copy from the user |
+| The Jinja subset in its own `@orkestrel` package | A second package renders chat templates |
+| A browser gate on a real model | A browser project reads model files (item 5) |
+| Fast-mode identity across CPUs | A consumer claims it |
+| `ignore_eos`, and keeping control-token text in content from encoding as control tokens | A consumer asks, or feeds untrusted content |
 
 ## State
 
@@ -41,12 +131,28 @@ The design round sets these, per `.agents/orchestration.md` § Campaign phase 2.
   - `ROADMAP.md` item 1 closed (`391f7b3`), and its folder retired (`7aa20b0`).
   - The user approved this sequence as the definition of a finished pair, ruled no publishing until the user's word, and ruled that learn's decisions stay in learn. `tenets.md` holds the standing directives.
   - Item 2 opens here.
-- **Next action:** the absorb round:
-  - map learn's forward, cache, tokenizer, and GGUF seams with `orkestrel-scout`'s `map.ts`;
-  - distill the prior art: llama.cpp and Ollama sampling and chat-template semantics, the GGUF keys generation reads, Ollama's interface for a prompt-forced reading, and Agent's provider seam for an in-process consumer.
+- **2026-11-20, the absorb and design rounds.** Absorb: the scout map, and a `researcher` lane, the recorded fallback from `grok`. Design: two blind `planner` lanes, the objective lane taking `analyst`'s arguments while Astra is dark. Their plans are reconciled into § Design above.
+- **Next action:** the user's word on the exit criterion's files (the Instruct checkpoints; see § Open decisions), then U0, the viability probes.
+
+## Open decisions
+
+- **The files the exit criterion reads.** The pinned SmolLM2-135M base carries no chat template. Both lanes recommend reading SmolLM2-135M-Instruct, with SmolLM2-360M-Instruct as the larger base. These are the same models, chat-tuned, and the base stays the decisions file. Owner: the user.
 
 ## Sequence
 
-1. **Absorb:** the map and the distillation above.
-2. **Design:** one blind round, `planner` (subjective) and `analyst` (objective), on one brief. It reconciles the units, claims, release bar, stops, deferral list, and the agreement bar. A quality read on the consumer's own use is set here, per the 2026-11-20 debrief's lesson.
-3. **Implement, integrate, audit, and verify,** per `.agents/orchestration.md` § Campaign.
+1. **U0, viability probes** (`opus` taking the `astra` unit, `tmp/probes/gen-*`): the risks above, each with its negative control.
+2. **U1, types** (`opus`, the only writer of `types.ts`).
+3. **In parallel, disjoint regions:**
+   - **U2:** `predict` and the cache (`Backbone.ts`, the layout helpers, `createBackbone`);
+   - **U3:** the sampler (helpers after `exponentiate`);
+   - **U4:** the Jinja subset (a new domain folder that isn't `templates/`, plus `compilers.ts`);
+   - **U5:** generation metadata (the importer, the tokenizer facts, `buildTinyChatBase`).
+4. **U6:** `generate` and the text-assembly helpers.
+5. **In parallel:** U7, `LearnProvider`; U8, the generation digest on Node and Chromium.
+6. **U9:** service readings, speed, and the real consumer run.
+7. **U10:** the agreement and consumer Study (`@orkestrel/study` and `@orkestrel/ollama` as development dependencies).
+8. **U11:** SmolLM2-360M-Instruct.
+9. **U12:** the guide.
+10. **Audit and verify:** one falsify round (`reviewer` with `model: sonnet` for work written on Opus), then `verifier` tree-wide.
+
+Shared files (`src/core/index.ts`, `tests/src/core/index.test.ts`, `tests/guides.test.ts`, and `guides/learn.md` outside named regions) are report-only. The Orchestrator applies their patches serially with `patch.ts`.

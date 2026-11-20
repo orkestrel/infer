@@ -6,3 +6,6 @@
 | 2026-11-20 | User: no publishing of learn or train until the user's word | `user` | `tenets.md` |
 | 2026-11-20 | User: retire item 1's campaign folder after its records move | `user` | `7aa20b0` |
 | 2026-11-20 | Open `ROADMAP.md` item 2, Llama text generation | Orchestrator | `plan.md` |
+| 2026-11-20 | Absorb: the generation prior art | `researcher`, Claude Haiku 5.5 (the fallback from `grok`; Cursor dark) | `plan.md` § Design |
+| 2026-11-20 | Design: the subjective lane | `planner`, Claude Opus 5.5 | `plan.md` § Design |
+| 2026-11-20 | Design: the objective lane, taking `analyst`'s arguments | `planner`, Claude Opus 5.5 (Astra dark) | `plan.md` § Design |
