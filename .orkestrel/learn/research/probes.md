@@ -339,3 +339,8 @@ Written before any study-register row is drafted or a fourth head is trained. Th
 - **The read** uses the endurance read's rules: agreement on every sentence and correction recall at 0.5 against `tev1`, above both floors, weighted back by the sealed rates.
   - It's reported as a register check on authored text, beside endurance's real-text read, which stays the only reading on the study's own text.
 - **The stop:** if the fourth head misses corrections against `tev1` while its AUC shows signal, the rare-class stop opens adapters (`ROADMAP.md` item 6). Item 1 then closes on `plan.md` § Exit criterion as written, with the register carried into items 4 and 6.
+
+**The secondary arrival line** (`train/tmp/probes/study/arrivals.ts`). The router keeps an arrival only when every sentence's winner is `fact` at 0.65 or more, and checks the kept arrivals against Run 4's category as filed at the study's 0.7 cutoff (23 of 128 arrivals filed non-fact):
+- **Third head:** it keeps 24 of 128 arrivals and refers 81.3%. No kept arrival was filed non-fact.
+- **Test-2 head and E1 head:** each keeps 26 of 128 and refers 79.7%. Each keeps one arrival Run 4 filed as `request`.
+- **The reading:** the router is safe, keeping nothing Run 4 filed otherwise, but it refers most arrivals, against `tev1`'s 46 of 128 referrals in Run 4. Most briefings hold at least one rule or request sentence, so a per-sentence router refers them. The arm's cost depends on how the study files a multi-statement arrival, which is a seam for the arm's own design, not for learn's head.
