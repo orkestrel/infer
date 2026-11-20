@@ -283,3 +283,24 @@ The agent session unsealed test 2 after checking learn's answer digest and the s
 Both re-read solo through the host lane on Node 22.23.5, with the deployment base and the test-2 head `28335696…`:
 - **Latency** (`train/tmp/probes/test2/latency.ts`): one `LEDGER_QUESTIONS.category` call at 128 of 128 tokens on 15 Node workers reads p50 120.6 ms, p90 159.0 ms, and p99 189.5 ms over 101 calls, against the 450 ms bar.
 - **Chromium** (`tmp/probes/chromium-flip`, with the head, its Node answers, and test 2's states): 0 of 1,176 decisions flip. 671 rows are bit-identical, and the largest probability difference is 2.2e-16.
+
+### The study: fixed before training (2026-11-20)
+
+Written before the third head is trained or any endurance sentence is labelled. Part 1's quality half, decided by learn under the user's ruling.
+
+**Why:** the test-2 head, on the arm's 684 study sentences, still reads `fact` 501, request 124, rule 56, and correction 3. Retraining on chat turns alone doesn't move the study's sentences.
+
+**The third head:**
+- **Settings:** those of the test-2 head (depth 18, the weighted 7-way category head, `LEDGER_QUESTIONS.category`, L2 by inner cross-validation, 15 Node workers).
+- **Rows:** E1's rows, the correction-rich training set, and the development world's sentence rows (`agent/tmp/thresholds/dev`: 478 rows, final labels, `unclear` skipped). The 32 day markers are left out of training, because they're near-identical rows that would weigh on cross-validation. The development rows carry no extra weight: the trainer has no row weights, and duplicating rows would leak across folds.
+- **Development counts:** rule 181, fact 222 (plus 32 markers), request 22, correction 12, opinion 1, unclear 8.
+
+**The read: endurance's sentences, the evaluation world, read once.**
+- The agent session labels them with the same two Haiku passes and Sonnet rule, sealed until learn's answers are fixed and posted. `tev1` and Mica answer the same sentences.
+- **The bar,** under E1's rule:
+  - learn's agreement on every sentence must meet or beat `tev1`'s;
+  - learn's correction recall at 0.5 must meet or beat `tev1`'s, with false corrections reported;
+  - learn must read above the keyword and majority floors.
+- The E1 head's and the test-2 head's answers on the same sentences are reported beside it.
+- **Secondary, after learn's answers are fixed:** each endurance arrival under the arm's router rule (refer when any sentence isn't confident `fact`), against Run 4's recorded categories, with the share of arrivals kept.
+- **No change after unsealing.**
