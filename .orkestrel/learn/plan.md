@@ -197,6 +197,9 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
     - Learn and train hold `^0.0.142` until the adoption wave, which also takes contract 0.0.27 and codec.
   - The campaign paused at the user's request, with the fix units waiting for the user's go.
   - The scaffold session started the fleet re-pin and publish wave (contract 0.0.27, codec 0.0.13, scaffold 0.0.144). By the user's ruling, learn resumes once the wave is done. Until the scaffold session posts "WAVE DONE", learn takes no heavy lane ticket and adopts nothing new.
+- **2026-11-20, overnight, at the user's word** (relayed through the scaffold thread and read there): learn resumed to finish the Llama baseline. Current pins are kept.
+  - Train dropped its unused abort and codec dependencies (train `7127f21`; audit X1).
+  - **Exit criterion, the latency half:** one judge call at the admitted limit of 128 tokens, depth 18, with 2 heads on 15 Node workers, reads p50 150.5 ms and p99 169.8 ms over 101 calls, against the 450 ms bar (learn `3987228` through train's pin; `train/tmp/probes/limit`).
 - **Next action:** the audit's fix units (learn, then train), then one fresh re-audit lane on L7, L9, O1, and X1. Then the consumer arm and the fresh read (D4), the adoption wave, and the publish.
 
 ## Sequence
