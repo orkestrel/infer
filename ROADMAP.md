@@ -7,10 +7,6 @@ decisions and text generation for the Llama family and for Qwen3.5, from compres
 GGUF files, at full strength on a server and in a browser, each on its own and the two together.
 `@orkestrel/train`'s `ROADMAP.md` carries the training half. Every item holds `.orkestrel/learn/tenets.md`.
 
-- **1.** Close the decision model: read the memory study's endurance sentences under the rules in
-  `.orkestrel/learn/research/probes.md` § The study: fixed before training. After the fleet wave closes,
-  adopt scaffold 0.0.144, contract 0.0.27, codec 0.0.13, and agent `^0.0.48`. Close when every part of
-  `.orkestrel/learn/plan.md` § Exit criterion holds and every gate is green.
 - **2.** Generate text on the Llama family: streaming, one token at a time, over a key-value cache.
   Include sampling (greedy, temperature, top-k, and top-p) that repeats exactly under a seed, the chat
   template the GGUF file carries, and stop rules. Start on SmolLM2-135M, then prove one larger
