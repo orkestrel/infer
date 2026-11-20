@@ -228,7 +228,7 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
   2. Latency, met.
   3. Agreement, met at matched coverage and on every row. Corrections, open.
   4. Chromium, met.
-- **Next action:** the in-domain sentence unit with the agent session (projection, labels, training, the read). Score `tev1` and Mica when their files land. Then the adoption wave, with agent at `^0.0.48`, and the publish, which needs the user's codes.
+- **Next action, to close the exit criterion:** score `tev1` and Mica on the current fresh rows (their correction count sets the bar). Then a correction-rich training set and a second fresh, sealed test set with dozens of corrections, from the agent session; retrain, with the correction cutoff picked on training data only; read the new set once, and re-run the latency and Chromium checks on the new head. Then the in-domain sentence unit for the arm, the adoption wave (agent at `^0.0.48`), and the publish, which needs the user's codes.
 
 ## Sequence
 
