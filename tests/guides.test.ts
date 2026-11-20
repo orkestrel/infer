@@ -3,7 +3,7 @@
 // executed section that closes the file.
 
 import type { JudgeQuestion } from '@orkestrel/agent'
-import type { GGUFTensor, GGUFValue, HeadRecord } from '@src/core'
+import type { CompletionResult, GGUFTensor, GGUFValue, HeadRecord } from '@src/core'
 import { writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -59,6 +59,8 @@ const FENCE_LINES: readonly string[] = Object.freeze([
 	'executor.gate({ input: 256, output: 1024, width: 32, count: 4 })',
 	'Atomics.store(control, setup.index, setup.index * setup.size + 1)',
 	'Array.from(control) // [1, 4, 7]',
+	"deltas.join('') === results.at(-1)?.text // true",
+	'parts.length <= 8 // true',
 ])
 
 await new GuideCommand({
@@ -78,6 +80,7 @@ await new GuideCommand({
 	const { MAX_TIMEOUT_MS } = await import('@orkestrel/timeout')
 	const {
 		alignOffset,
+		buildCompletion,
 		buildGGUF,
 		buildHeadGGUF,
 		computeActivationOffset,
@@ -96,6 +99,7 @@ await new GuideCommand({
 		importBase,
 		importShards,
 		isLearnError,
+		joinBytes,
 		KERNEL_PROGRAM,
 		MemorySource,
 		readArchitecture,
@@ -323,6 +327,40 @@ await new GuideCommand({
 				expect(feature.length).toBe(backbone.architecture.dimension)
 				const probabilities = head.predict(feature)
 				expect(probabilities).toHaveLength(head.record.labels.length)
+			} finally {
+				await backbone.destroy()
+			}
+		})
+
+		it('streams a greedy generation and joins its deltas into the completion text', async () => {
+			const backbone = await createBackbone(new MemorySource(BASE), createSerialExecutor(), {
+				strict: true,
+			})
+			try {
+				const generation = backbone.generate(backbone.tokenizer.encode('Refund my order'), {
+					limit: 8,
+				})
+				const parts: Uint8Array[] = []
+				const results: CompletionResult[] = []
+				const deltas: string[] = []
+				for (;;) {
+					const step = await generation.next()
+					if (!step.done) parts.push(backbone.tokenizer.bytes(step.value))
+					const result = buildCompletion(
+						joinBytes(parts),
+						['\n\n'],
+						step.done ? step.value.reason : undefined,
+					)
+					results.push(result)
+					deltas.push(result.text.slice(deltas.join('').length))
+					if (result.reason !== undefined) break
+				}
+				expect(deltas.join('')).toBe(results.at(-1)?.text)
+				expect(parts.length).toBeLessThanOrEqual(8)
+				expect([parts.length, results.at(-1)?.reason]).toStrictEqual([8, 'limit'])
+				expect(
+					results.every((result, index) => result.text.startsWith(results[index - 1]?.text ?? '')),
+				).toBe(true)
 			} finally {
 				await backbone.destroy()
 			}

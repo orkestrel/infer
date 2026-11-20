@@ -3,6 +3,8 @@ import type {
 	Calibration,
 	ChatTemplateOptions,
 	CheckpointTensor,
+	CompletionReason,
+	CompletionResult,
 	Digest,
 	GGUFValue,
 	HeadRecord,
@@ -11,6 +13,9 @@ import type {
 	ExecutorContext,
 	ExecutorInterface,
 	GateCommand,
+	GenerationOptions,
+	GenerationReason,
+	GenerationResult,
 	GGUFFormat,
 	MultiplyCommand,
 	SamplerOptions,
@@ -23,6 +28,7 @@ import type { JudgeQuestion, Message } from '@orkestrel/agent'
 import type { RecorderInterface } from '@orkestrel/test'
 import {
 	buildByteTable,
+	buildCompletion,
 	buildGGUF,
 	buildHeadGGUF,
 	CONTROL_SLOTS,
@@ -36,6 +42,7 @@ import {
 	computeTensorBytes,
 	createBackbone,
 	createHead,
+	createSampler,
 	createSerialExecutor,
 	digestBytes,
 	importBase,
@@ -43,6 +50,7 @@ import {
 	readGGUFHeader,
 	readSafetensors,
 	THREAD_OPCODES,
+	UTF8_ENCODER,
 } from '@src/core'
 import { collectQuestionKeys } from '@orkestrel/agent'
 import { seededRandom } from '@orkestrel/contract'
@@ -2226,6 +2234,290 @@ export function computeReferenceLogits(
 			requireValue(states.at(-1), 'a last state'),
 		),
 	)
+}
+
+/**
+ * Describes one completion proof: the bytes a generation's tokens join to, the stop strings, and the
+ * text and reason the completion settles on when the generation ends with `end`.
+ */
+export interface CompletionCase {
+	readonly name: string
+	readonly bytes: Uint8Array
+	readonly stops: readonly string[]
+	readonly text: string
+	readonly reason: CompletionReason
+}
+
+/**
+ * Lists the completion proofs, each of at most 12 bytes so every split of them can run: characters
+ * of two and four bytes, stop strings split across chunks, a held prefix that is no stop, stops that
+ * overlap or complete together, an unfinished and a malformed sequence, and a stop of a character
+ * whose bytes split.
+ */
+export const COMPLETION_CASES: readonly CompletionCase[] = Object.freeze([
+	{
+		name: 'plain text',
+		bytes: UTF8_ENCODER.encode('Done.'),
+		stops: [],
+		text: 'Done.',
+		reason: 'end',
+	},
+	{
+		name: 'a two-byte character',
+		bytes: UTF8_ENCODER.encode('café'),
+		stops: ['\nUser:'],
+		text: 'café',
+		reason: 'end',
+	},
+	{
+		name: 'a four-byte character',
+		bytes: UTF8_ENCODER.encode('ok 🎉'),
+		stops: [],
+		text: 'ok 🎉',
+		reason: 'end',
+	},
+	{
+		name: 'a stop string the chunks split',
+		bytes: UTF8_ENCODER.encode('Hi.\nUser: x'),
+		stops: ['\nUser:'],
+		text: 'Hi.',
+		reason: 'stop',
+	},
+	{
+		name: 'a held prefix that is no stop',
+		bytes: UTF8_ENCODER.encode('Hi\nUsage'),
+		stops: ['\nUser:'],
+		text: 'Hi\nUsage',
+		reason: 'end',
+	},
+	{
+		name: 'a prefix held to the end',
+		bytes: UTF8_ENCODER.encode('Hi\nUse'),
+		stops: ['\nUser:'],
+		text: 'Hi\nUse',
+		reason: 'end',
+	},
+	{
+		name: 'the earlier of two stops',
+		bytes: UTF8_ENCODER.encode('ab END cd'),
+		stops: ['cd', 'END'],
+		text: 'ab ',
+		reason: 'stop',
+	},
+	{
+		name: 'the stop that completes first, inside a longer one',
+		bytes: UTF8_ENCODER.encode('xabc'),
+		stops: ['abc', 'b'],
+		text: 'xa',
+		reason: 'stop',
+	},
+	{
+		name: 'the longer of two stops that complete together',
+		bytes: UTF8_ENCODER.encode('xabc'),
+		stops: ['bc', 'abc'],
+		text: 'x',
+		reason: 'stop',
+	},
+	{
+		name: 'a stop at the start',
+		bytes: UTF8_ENCODER.encode('User: x'),
+		stops: ['User:'],
+		text: '',
+		reason: 'stop',
+	},
+	{
+		name: 'a stop of a two-byte character',
+		bytes: UTF8_ENCODER.encode('café ok'),
+		stops: ['é'],
+		text: 'caf',
+		reason: 'stop',
+	},
+	{
+		name: 'an unfinished sequence at the end',
+		bytes: Uint8Array.of(0x6f, 0x6b, 0xe2, 0x82),
+		stops: [],
+		text: `ok${String.fromCodePoint(0xfffd)}`,
+		reason: 'end',
+	},
+	{
+		name: 'a malformed byte between characters',
+		bytes: Uint8Array.of(0x61, 0xff, 0x62, 0xc3, 0xa9),
+		stops: [`${String.fromCodePoint(0xfffd)}z`],
+		text: `a${String.fromCodePoint(0xfffd)}bé`,
+		reason: 'end',
+	},
+])
+
+/**
+ * Lists every way to cut bytes into consecutive chunks of at least one byte, the whole run first:
+ * `2 ** (length - 1)` splits, each joining back to the bytes.
+ *
+ * @param bytes - The bytes, at least one
+ * @returns Each split's chunks, in order
+ */
+export function splitCompletionBytes(bytes: Uint8Array): ReadonlyArray<readonly Uint8Array[]> {
+	const gaps = Array.from({ length: bytes.length - 1 }, (_, gap) => gap + 1)
+	return Array.from({ length: 2 ** gaps.length }, (_, mask) => {
+		const cuts = [
+			0,
+			...gaps.filter((position) => ((mask >> (position - 1)) & 1) === 1),
+			bytes.length,
+		]
+		return cuts.slice(1).map((end, index) => bytes.subarray(cuts[index] ?? 0, end))
+	})
+}
+
+/**
+ * Streams a completion over chunks of bytes as a consumer does: builds the completion after each
+ * chunk until one carries a reason, and builds it once more with `reason` when none does.
+ *
+ * @param chunks - The bytes each step adds
+ * @param stops - The stop strings
+ * @param reason - The reason the generation ends with
+ * @returns Each step's completion, in order, the last one carrying a reason
+ */
+export function streamCompletion(
+	chunks: readonly Uint8Array[],
+	stops: readonly string[],
+	reason: GenerationReason,
+): readonly CompletionResult[] {
+	const results = chunks.map((_, index) =>
+		buildCompletion(joinBytes(chunks.slice(0, index + 1)), stops),
+	)
+	const stopped = results.findIndex((result) => result.reason !== undefined)
+	return stopped >= 0
+		? results.slice(0, stopped + 1)
+		: [...results, buildCompletion(joinBytes(chunks), stops, reason)]
+}
+
+/**
+ * Holds the prompt `CHAT_BASE_TEMPLATE` renders for one user turn of `hi` and the assistant's
+ * opening.
+ */
+export const GENERATION_CHAT_PROMPT = '<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n'
+
+/**
+ * Describes one generation proof on the tiny chat base in the strict mode: the prompt's text, the
+ * backbone's limit, the cap and the sampler's options when set, and the tokens and reason the
+ * generation reads, as a loop of `predict` and the same draw read them on 2026-11-20.
+ */
+export interface GenerationCase {
+	readonly name: string
+	readonly prompt: string
+	readonly context: number
+	readonly limit?: number
+	readonly sampler?: SamplerOptions
+	readonly tokens: readonly number[]
+	readonly reason: GenerationReason
+}
+
+/**
+ * Lists the generation proofs: an end on the end-of-sequence token `<|im_end|>` (265) under a seed
+ * and on the control token `<|end|>` (0) greedily, an end at the first draw, a cap met exactly and
+ * one past the step whose draw ends, the backbone's limit filled, met together with the cap, and
+ * reached one token short of the cap, and a prompt one token short of the limit.
+ */
+export const GENERATION_CASES: readonly GenerationCase[] = Object.freeze([
+	{
+		name: 'an end on the end-of-sequence token under a seed',
+		prompt: GENERATION_CHAT_PROMPT,
+		context: 32,
+		sampler: { temperature: 2, seed: 14 },
+		tokens: [61, 40, 243],
+		reason: 'end',
+	},
+	{
+		name: 'an end at the first draw, which yields nothing',
+		prompt: GENERATION_CHAT_PROMPT,
+		context: 32,
+		sampler: { temperature: 1, seed: 20 },
+		tokens: [],
+		reason: 'end',
+	},
+	{
+		name: 'an end on the control token, greedily',
+		prompt: 'Refund my order',
+		context: 32,
+		tokens: [30, 30, 45, 55, 34, 49, 45, 55],
+		reason: 'end',
+	},
+	{
+		name: 'a cap met before the draw that would end',
+		prompt: 'Refund my order',
+		context: 32,
+		limit: 8,
+		tokens: [30, 30, 45, 55, 34, 49, 45, 55],
+		reason: 'limit',
+	},
+	{
+		name: 'a cap one past the draw that ends',
+		prompt: 'Refund my order',
+		context: 32,
+		limit: 9,
+		tokens: [30, 30, 45, 55, 34, 49, 45, 55],
+		reason: 'end',
+	},
+	{
+		name: "the backbone's limit filled",
+		prompt: 'hello world',
+		context: 12,
+		tokens: [49, 3, 49, 3, 43, 3, 19],
+		reason: 'context',
+	},
+	{
+		name: "the backbone's limit filled by the cap's last token",
+		prompt: 'hello world',
+		context: 12,
+		limit: 7,
+		tokens: [49, 3, 49, 3, 43, 3, 19],
+		reason: 'context',
+	},
+	{
+		name: "a cap met one token short of the backbone's limit",
+		prompt: 'hello world',
+		context: 12,
+		limit: 6,
+		tokens: [49, 3, 49, 3, 43, 3],
+		reason: 'limit',
+	},
+	{
+		name: 'a prompt one token short of the limit',
+		prompt: 'hello world',
+		context: 6,
+		tokens: [49],
+		reason: 'context',
+	},
+])
+
+/**
+ * Builds a generation case's options: its cap, and a fresh sampler of its sampler options.
+ *
+ * @param entry - The generation case
+ * @returns The options `generate` reads
+ */
+export function buildGenerationOptions(entry: GenerationCase): GenerationOptions {
+	return {
+		...(entry.limit === undefined ? {} : { limit: entry.limit }),
+		...(entry.sampler === undefined ? {} : { sampler: createSampler(entry.sampler) }),
+	}
+}
+
+/**
+ * Collects every token a generation yields and the reason it returns, calling `next` until it is
+ * done.
+ *
+ * @param generation - The generation
+ * @returns The yielded tokens, in order, and the reason
+ */
+export async function collectGeneration(
+	generation: AsyncGenerator<number, GenerationResult>,
+): Promise<readonly [tokens: readonly number[], reason: GenerationReason]> {
+	const tokens: number[] = []
+	for (;;) {
+		const step = await generation.next()
+		if (step.done) return [tokens, step.value.reason]
+		tokens.push(step.value)
+	}
 }
 
 /**

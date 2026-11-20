@@ -19,10 +19,13 @@ import type {
 	ChatTemplateToken,
 	ChatTemplateValue,
 	CheckpointTensor,
+	CompletionResult,
 	Digest,
 	ExecutorContext,
 	ByteSourceInterface,
 	GateCommand,
+	GenerationOptions,
+	GenerationReason,
 	GGUFBigIntEncoding,
 	GGUFEncoding,
 	GGUFFormat,
@@ -5713,6 +5716,149 @@ export function checkForward(
 export function computeSharedPrefix(one: readonly number[], two: readonly number[]): number {
 	const index = one.findIndex((token, position) => token !== two[position])
 	return index < 0 ? Math.min(one.length, two.length) : index
+}
+
+/**
+ * Refuses a generation the backbone cannot run, with the `ARGUMENT` code, naming every fault in one
+ * refusal.
+ *
+ * @remarks
+ * A generation reads a prompt of 1 to `limit` − 1 tokens, so one drawn token fits within `limit`,
+ * each a safe integer from 0 to below `architecture.vocabulary`, and an `options.limit` that is
+ * absent or a positive integer. The error's `context` holds `tokens`, the prompt's length, when that
+ * length is out of range; `index`, the first position that holds no id; and `limit`, the option's
+ * value, when it is faulty.
+ *
+ * @param tokens - The prompt's token ids
+ * @param options - The generation's options
+ * @param architecture - The decoder's shape
+ * @param limit - The backbone's limit, the most tokens one sequence holds
+ *
+ * @example
+ * ```ts
+ * checkGeneration([], { limit: 0 }, smollm, 128) // throws a LearnError with the ARGUMENT code
+ * ```
+ */
+export function checkGeneration(
+	tokens: readonly number[],
+	options: GenerationOptions,
+	architecture: Architecture,
+	limit: number,
+): void {
+	const index = tokens.findIndex(
+		(token) => !Number.isSafeInteger(token) || token < 0 || token >= architecture.vocabulary,
+	)
+	const faults = (
+		[
+			[
+				'tokens',
+				tokens.length,
+				tokens.length > 0 && tokens.length < limit,
+				`its prompt holds ${tokens.length} tokens, not 1 to ${limit - 1}`,
+			],
+			[
+				'index',
+				index,
+				index < 0,
+				`token ${index} of its prompt is no id of the ${architecture.vocabulary}-token vocabulary`,
+			],
+			[
+				'limit',
+				options.limit,
+				options.limit === undefined || isPositiveInteger(options.limit),
+				`its limit is ${isNumber(options.limit) ? String(options.limit) : `of type ${typeof options.limit}`}, not a positive integer`,
+			],
+		] as const
+	).filter(([, , valid]) => !valid)
+	if (faults.length === 0) return
+	throw new LearnError(
+		`A generation refuses its input: ${faults.map(([, , , fault]) => fault).join('; ')}.`,
+		{ code: 'ARGUMENT', context: Object.fromEntries(faults.map(([key, value]) => [key, value])) },
+	)
+}
+
+/**
+ * Computes how many characters at the end of a text could still begin a stop string: the length of
+ * the longest tail that is a proper prefix of one of the stop strings.
+ *
+ * @remarks
+ * It counts UTF-16 code units, as a string's `length` does. A tail that equals a whole stop string is
+ * a match rather than a prefix, which `buildCompletion` finds first. It returns 0 when no tail
+ * begins a stop string.
+ *
+ * @param text - The text so far
+ * @param stops - The stop strings
+ * @returns The length of the tail to hold back
+ *
+ * @example
+ * ```ts
+ * computeStopHoldback('Your refund is on its way.\nUs', ['\nUser:']) // 3
+ * ```
+ */
+export function computeStopHoldback(text: string, stops: readonly string[]): number {
+	return Math.max(
+		0,
+		...stops.map(
+			(stop) =>
+				Array.from(
+					{ length: Math.min(stop.length - 1, text.length) },
+					(_, index) => index + 1,
+				).findLast((length) => text.endsWith(stop.slice(0, length))) ?? 0,
+		),
+	)
+}
+
+/**
+ * Builds the completion text a generation's bytes settle into: their UTF-8 text up to the first stop
+ * string, short of what a later token could still change.
+ *
+ * @remarks
+ * Without `reason` the generation continues, so the text leaves out a trailing UTF-8 sequence the
+ * bytes do not finish, as a streaming `TextDecoder` holds it back, and the tail `computeStopHoldback`
+ * counts. Each result's text then begins with every earlier result's text over the same growing
+ * bytes, so a consumer emits `result.text.slice(previous.text.length)` as the next delta and never
+ * takes text back. With `reason` the generation has ended: the bytes decode whole, an unfinished
+ * sequence as U+FFFD, and nothing is held back. The stop string that completes first, reading the
+ * text in order, ends the text before its first character, the longest one when several complete at
+ * one character, so the result does not depend on how the bytes arrived; the reason is then `stop`,
+ * whether or not `reason` is given, and otherwise the result carries `reason`. The bytes decode as
+ * `tokenizer.decode` decodes, so with no stop the final text equals the tokens' decoding; they hold
+ * no end-of-generation token, whose bytes are its own text. Thrown with the `ARGUMENT` code when a
+ * stop string is empty or not well-formed UTF-16.
+ *
+ * @param bytes - Every generated token's bytes, joined in order
+ * @param stops - The stop strings, each left out of the text with what follows it
+ * @param reason - Why the generation ended, or undefined while it continues
+ * @returns The settled text, and its reason once the completion has ended
+ *
+ * @example
+ * ```ts
+ * const bytes = new TextEncoder().encode('Your refund is on its way.\nUs')
+ * buildCompletion(bytes, ['\nUser:']) // { text: 'Your refund is on its way.' }
+ * buildCompletion(bytes, ['\nUser:'], 'end') // { text: 'Your refund is on its way.\nUs', reason: 'end' }
+ * ```
+ */
+export function buildCompletion(
+	bytes: Uint8Array,
+	stops: readonly string[],
+	reason?: GenerationReason,
+): CompletionResult {
+	const fault = stops.findIndex((stop) => stop.length === 0 || !stop.isWellFormed())
+	if (fault >= 0) {
+		throw new LearnError(
+			`A stop string holds at least one character and is well-formed UTF-16; stop ${fault}, ${renderQuoted(stops[fault] ?? '')}, is not.`,
+			{ code: 'ARGUMENT', context: { index: fault } },
+		)
+	}
+	const text = new TextDecoder().decode(bytes, { stream: reason === undefined })
+	const match = stops
+		.map((stop) => [text.indexOf(stop), stop.length] as const)
+		.filter(([start]) => start >= 0)
+		.toSorted(([one, size], [two, length]) => one + size - (two + length) || one - two)
+		.at(0)
+	if (match !== undefined) return { text: text.slice(0, match[0]), reason: 'stop' }
+	if (reason !== undefined) return { text, reason }
+	return { text: text.slice(0, text.length - computeStopHoldback(text, stops)) }
 }
 
 /**

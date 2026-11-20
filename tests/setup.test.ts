@@ -1,5 +1,19 @@
 import { describe, expect, it } from 'vitest'
 import {
+	buildChatBaseCheckpoint,
+	buildChatBaseTokenizerJSON,
+	buildGenerationOptions,
+	buildTinyChatBase,
+	buildTokenizerConfigJSON,
+	CHAT_BASE_TEMPLATE,
+	collectGeneration,
+	COMPLETION_CASES,
+	computeReferenceLogits,
+	GENERATION_CASES,
+	GENERATION_CHAT_PROMPT,
+	PREDICT_STEPS,
+	splitCompletionBytes,
+	streamCompletion,
 	buildConfigJSON,
 	buildFixtureCheckpoint,
 	buildFixtureEntries,
@@ -92,18 +106,22 @@ import {
 import type { AttendCommand, GateCommand, MultiplyCommand } from '@src/core'
 import { createSerialExecutor } from '@src/core'
 import { createRecorder, requireValue, waitForDelay } from '@orkestrel/test'
-import { parseJSON } from '@orkestrel/contract'
+import { isRecord, parseJSON } from '@orkestrel/contract'
 import {
 	computeActivationOffset,
 	computeProjection,
+	computeSharedPrefix,
 	CONTROL_SLOTS,
+	createBackbone,
 	createTokenizer,
 	KERNEL_PROGRAM,
+	MemorySource,
 	readArchitecture,
 	readCheckpoint,
 	readGGUFHeader,
 	SerialExecutor,
 	THREAD_OPCODES,
+	UTF8_ENCODER,
 	widenHalf,
 	widenTensor,
 } from '@src/core'
@@ -766,5 +784,189 @@ describe('setup parity and yield fixtures', () => {
 		const parity = await computeParity(base, executor)
 		expect(parity).toStrictEqual(await computeParity(base))
 		await expect(executor.start(createContext())).rejects.toMatchObject({ code: 'DESTROYED' })
+	})
+})
+
+describe('setup prediction and chat-base fixtures', () => {
+	it('lists predict steps whose forward counts follow from the prefix each shares with the step before it', () => {
+		const counts = PREDICT_STEPS.map(([tokens], index) => {
+			const previous = PREDICT_STEPS[index - 1]?.[0] ?? []
+			return tokens.length - Math.min(computeSharedPrefix(previous, tokens), tokens.length - 1)
+		})
+		expect(counts).toStrictEqual(PREDICT_STEPS.map(([, forwarded]) => forwarded))
+		expect(PREDICT_STEPS.every(([tokens]) => tokens.length >= 1 && tokens.length <= 12)).toBe(true)
+		expect(
+			PREDICT_STEPS.every(([tokens]) =>
+				tokens.every((token) => token >= 0 && token < TINY_ARCHITECTURE.vocabulary),
+			),
+		).toBe(true)
+	})
+
+	it('computes single-precision logits over the vocabulary that move with the last token and the order', () => {
+		const weights = buildTinyWeights()
+		const logits = computeReferenceLogits(weights, TINY_ARCHITECTURE, [72, 101, 108])
+		expect(logits).toHaveLength(TINY_ARCHITECTURE.vocabulary)
+		expect(Array.from(logits).every((value) => Number.isFinite(value))).toBe(true)
+		for (const other of [
+			[72, 101, 109],
+			[101, 72, 108],
+		]) {
+			expect(
+				computeRelativeError(logits, computeReferenceLogits(weights, TINY_ARCHITECTURE, other)),
+			).toBeGreaterThan(1e-3)
+		}
+	})
+
+	it('builds a tokenizer configuration whose changes replace members and whose undefined members drop', () => {
+		expect(parseJSON(buildTokenizerConfigJSON())).toMatchObject({
+			bos_token: '<|end|>',
+			eos_token: '<|end|>',
+			model_max_length: 64,
+		})
+		const changed = parseJSON(
+			buildTokenizerConfigJSON({ chat_template: 'TEMPLATE', bos_token: undefined }),
+		)
+		expect(changed).toMatchObject({ chat_template: 'TEMPLATE', eos_token: '<|end|>' })
+		expect(isRecord(changed) && Object.hasOwn(changed, 'bos_token')).toBe(false)
+	})
+
+	it('builds the chat vocabulary with <|im_start|> at 264 and <|im_end|> at 265 as special tokens', () => {
+		const json = parseJSON(buildChatBaseTokenizerJSON())
+		expect(json).toMatchObject({
+			added_tokens: [
+				{ id: 0, content: '<|end|>' },
+				{ id: 264, content: '<|im_start|>', special: true },
+				{ id: 265, content: '<|im_end|>', special: true },
+			],
+			model: { vocab: { '<|im_start|>': 264, '<|im_end|>': 265 } },
+		})
+	})
+
+	it('names the messages, the start and end tokens, and the generation prompt in the chat template', () => {
+		for (const name of ['messages', 'bos_token', 'eos_token', 'add_generation_prompt']) {
+			expect(CHAT_BASE_TEMPLATE).toContain(name)
+		}
+	})
+
+	it('builds the chat checkpoint with a 266-row embedding whose first 264 rows are the tiny one', () => {
+		const tensors = readCheckpoint(buildChatBaseCheckpoint())
+		expect(tensors.map((tensor) => tensor.name)).toStrictEqual(TINY_TENSORS.map(([name]) => name))
+		const embedding = requireValue(tensors[0], 'the embedding')
+		const tiny = new Uint8Array(
+			buildTinyWeights().get('model.embed_tokens.weight')?.buffer ?? new ArrayBuffer(0),
+		)
+		expect(embedding.bytes).toHaveLength(266 * TINY_ARCHITECTURE.dimension * 4)
+		expect(Array.from(embedding.bytes.subarray(0, tiny.length))).toStrictEqual(Array.from(tiny))
+	})
+
+	it('imports the chat base with its template, its start and end ids, and its end-of-generation set', () => {
+		const header = readGGUFHeader(buildTinyChatBase())
+		expect(readArchitecture(header.metadata)).toStrictEqual({
+			...TINY_ARCHITECTURE,
+			vocabulary: 266,
+		})
+		const tokenizer = createTokenizer(header.metadata)
+		expect([tokenizer.begin, tokenizer.end, tokenizer.ends, tokenizer.template]).toStrictEqual([
+			264,
+			265,
+			[0, 265],
+			CHAT_BASE_TEMPLATE,
+		])
+		expect(tokenizer.encode('<|im_start|>user\nhi<|im_end|>')).toStrictEqual([
+			264, 118, 116, 102, 115, 11, 105, 106, 265,
+		])
+	})
+})
+
+describe('setup completion and generation fixtures', () => {
+	it('lists completion cases of 1 to 12 bytes under distinct names, with non-empty stop strings', () => {
+		expect(new Set(COMPLETION_CASES.map((entry) => entry.name)).size).toBe(COMPLETION_CASES.length)
+		expect(
+			COMPLETION_CASES.every((entry) => entry.bytes.length >= 1 && entry.bytes.length <= 12),
+		).toBe(true)
+		expect(COMPLETION_CASES.every((entry) => entry.stops.every((stop) => stop.length > 0))).toBe(
+			true,
+		)
+		expect(new Set(COMPLETION_CASES.map((entry) => entry.reason))).toStrictEqual(
+			new Set(['end', 'stop']),
+		)
+	})
+
+	it('splits bytes every way into consecutive chunks, the whole run first', () => {
+		expect(
+			splitCompletionBytes(Uint8Array.of(1, 2, 3)).map((chunks) =>
+				chunks.map((chunk) => [...chunk]),
+			),
+		).toStrictEqual([[[1, 2, 3]], [[1], [2, 3]], [[1, 2], [3]], [[1], [2], [3]]])
+		expect(splitCompletionBytes(Uint8Array.of(7)).map((chunks) => chunks.length)).toStrictEqual([1])
+	})
+
+	it('streams a completion chunk by chunk, stopping at the first result that carries a reason', () => {
+		const chunks = ['Hi', '\nUs', 'er:', ' x'].map((text) => UTF8_ENCODER.encode(text))
+		expect(streamCompletion(chunks, ['\nUser:'], 'end')).toStrictEqual([
+			{ text: 'Hi' },
+			{ text: 'Hi' },
+			{ text: 'Hi', reason: 'stop' },
+		])
+		expect(streamCompletion(chunks, [], 'limit')).toStrictEqual([
+			{ text: 'Hi' },
+			{ text: 'Hi\nUs' },
+			{ text: 'Hi\nUser:' },
+			{ text: 'Hi\nUser: x' },
+			{ text: 'Hi\nUser: x', reason: 'limit' },
+		])
+	})
+
+	it('lists generation cases that fit the chat base: distinct names, prompts and tokens within the limit, and no end token among the tokens', () => {
+		const tokenizer = createTokenizer(readGGUFHeader(buildTinyChatBase()).metadata)
+		expect(new Set(GENERATION_CASES.map((entry) => entry.name)).size).toBe(GENERATION_CASES.length)
+		expect(
+			GENERATION_CASES.every(
+				(entry) => tokenizer.encode(entry.prompt).length + entry.tokens.length <= entry.context,
+			),
+		).toBe(true)
+		expect(
+			GENERATION_CASES.every((entry) =>
+				entry.tokens.every((token) => !tokenizer.ends.includes(token)),
+			),
+		).toBe(true)
+		expect(new Set(GENERATION_CASES.map((entry) => entry.reason))).toStrictEqual(
+			new Set(['end', 'limit', 'context']),
+		)
+		const prompt = tokenizer.encode(GENERATION_CHAT_PROMPT)
+		expect([prompt.length, prompt[0], prompt.at(-1)]).toStrictEqual([21, 264, 11])
+	})
+
+	it('builds generation options from a case: its cap, and a fresh sampler of its seed', () => {
+		const [seeded, greedy, capped] = [0, 2, 3].map((index) =>
+			requireValue(GENERATION_CASES[index], `generation case ${index}`),
+		)
+		expect(buildGenerationOptions(requireValue(greedy, 'a greedy case'))).toStrictEqual({})
+		expect(buildGenerationOptions(requireValue(capped, 'a capped case'))).toStrictEqual({
+			limit: 8,
+		})
+		const options = buildGenerationOptions(requireValue(seeded, 'a seeded case'))
+		expect([options.limit, options.sampler?.seed]).toStrictEqual([undefined, 14])
+		expect(buildGenerationOptions(requireValue(seeded, 'a seeded case')).sampler).not.toBe(
+			options.sampler,
+		)
+	})
+
+	it('collects every token a generation yields and the reason it returns', async () => {
+		const backbone = await createBackbone(
+			new MemorySource(buildTinyChatBase()),
+			createSerialExecutor(),
+			{
+				strict: true,
+				limit: 12,
+			},
+		)
+		try {
+			const generation = backbone.generate(backbone.tokenizer.encode('hello world'), { limit: 3 })
+			expect(await collectGeneration(generation)).toStrictEqual([[49, 3, 49], 'limit'])
+			expect(await generation.next()).toStrictEqual({ done: true, value: undefined })
+		} finally {
+			await backbone.destroy()
+		}
 	})
 })

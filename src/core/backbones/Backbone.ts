@@ -5,6 +5,8 @@ import type {
 	Digest,
 	ExecutorContext,
 	ExecutorInterface,
+	GenerationOptions,
+	GenerationResult,
 	MemoryLayout,
 	TokenizerInterface,
 } from '../types.js'
@@ -12,19 +14,21 @@ import { LLAMA_TENSORS } from '../constants.js'
 import { LearnError } from '../errors.js'
 import {
 	checkForward,
+	checkGeneration,
 	checkSignal,
 	computeHead,
 	computeMemoryLayout,
 	computeProjection,
 	computeRotaryTable,
 	computeSharedPrefix,
+	computeTopK,
 	renderQuoted,
 	yieldTurn,
 } from '../helpers.js'
 
 /**
- * Embeds token states and predicts next-token logits with a Llama base whose weights an executor's
- * memory holds, frozen.
+ * Embeds token states, predicts next-token logits, and generates token ids with a Llama base whose
+ * weights an executor's memory holds, frozen.
  *
  * @remarks
  * `createBackbone` loads the base and starts the executor, then constructs this class over the
@@ -46,12 +50,14 @@ import {
  * embedding into the logits row. The backbone keeps the token list its cache rows hold and shortens
  * it before a forward writes rows it claims, so an abort, a thread fault, or an `embed` leaves it
  * claiming only rows that hold its tokens; a `predict` sets it to its sequence after its last block.
+ * Each `generate` step is one `predict` over the prompt and the tokens drawn so far, so the cache
+ * forwards the drawn token alone, and a generation holds no forward between its steps.
  *
  * Calls run one at a time, in the order they arrive, because they share the memory's activation and
  * cache rows. Each forward checks its signal and `destroy` when its turn comes, and yields to the host
  * between blocks and checks them again, so an abort rejects with the `ABORT` code and a `destroy`
- * with the `DESTROYED` code at the next block. `destroy` waits for the forwards in flight, then
- * destroys the executor.
+ * with the `DESTROYED` code at the next block. A generation checks them again each time it resumes
+ * after a token. `destroy` waits for the forwards in flight, then destroys the executor.
  *
  * @example
  * ```ts
@@ -166,6 +172,44 @@ export class Backbone implements BackboneInterface {
 		return this.#track(this.#predict(Array.from(this.#forwards), sequence, signal))
 	}
 
+	/**
+	 * Generates token ids after a prompt, one at a time, over the key-value cache.
+	 *
+	 * @param tokens - The prompt's token ids, from 1 to `limit` − 1 of them
+	 * @param options - The sampler and the cap on new tokens
+	 * @param signal - Cancels the generation; the pending `next()` then rejects with the `ABORT` code
+	 * @returns A generator of each drawn token id, returning why the generation ended
+	 */
+	async *generate(
+		tokens: readonly number[],
+		options: GenerationOptions = {},
+		signal?: AbortSignal,
+	): AsyncGenerator<number, GenerationResult> {
+		this.#check(signal, 'The generation')
+		const { architecture, limit } = this.#context
+		const sequence = Array.from(tokens)
+		checkGeneration(sequence, options, architecture, limit)
+		const end = Math.min(limit, sequence.length + (options.limit ?? limit))
+		while (sequence.length < end) {
+			const logits = await this.predict(sequence, signal)
+			const token =
+				options.sampler === undefined
+					? (computeTopK(logits, 1)[0] ?? 0)
+					: options.sampler.sample(logits)
+			if (!Number.isSafeInteger(token) || token < 0 || token >= architecture.vocabulary) {
+				throw new LearnError(
+					`The sampler drew ${token}, which is no id of the ${architecture.vocabulary}-token vocabulary.`,
+					{ code: 'ARGUMENT', context: { token } },
+				)
+			}
+			if (this.#tokenizer.ends.includes(token)) return { reason: 'end' }
+			sequence.push(token)
+			yield token
+			this.#check(signal, 'The generation')
+		}
+		return { reason: end === limit ? 'context' : 'limit' }
+	}
+
 	/** Waits for the forwards in flight, then destroys the executor; a second call does nothing. */
 	async destroy(): Promise<void> {
 		if (this.#destroyed) return
@@ -174,11 +218,11 @@ export class Backbone implements BackboneInterface {
 		await this.#executor.destroy()
 	}
 
-	#check(signal: AbortSignal | undefined): void {
+	#check(signal: AbortSignal | undefined, subject = 'The forward'): void {
 		if (this.#destroyed) {
 			throw new LearnError('The backbone has been destroyed.', { code: 'DESTROYED' })
 		}
-		checkSignal(signal, 'The forward')
+		checkSignal(signal, subject)
 	}
 
 	// Holds a forward among those in flight until it settles, so later forwards and `destroy` wait.

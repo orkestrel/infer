@@ -183,6 +183,10 @@ import {
 	scanJinjaTag,
 	scanJinjaTokens,
 	trimJinjaText,
+	buildCompletion,
+	checkGeneration,
+	computeStopHoldback,
+	UTF8_ENCODER,
 	HEAD_TENSORS,
 	matchesHeadLabels,
 	MEMORY_PAGE,
@@ -221,6 +225,9 @@ import {
 	buildTokenizerJSON,
 	buildTokenizerMetadata,
 	CHAT_BASE_TEMPLATE,
+	COMPLETION_CASES,
+	splitCompletionBytes,
+	streamCompletion,
 	createRecordingSource,
 	encodeBF16,
 	flipTensorBit,
@@ -3027,6 +3034,156 @@ describe('computeSharedPrefix', () => {
 		}
 		expect(computeSharedPrefix([], [])).toBe(0)
 		expect(cached).toStrictEqual([1, 4093, 198, 504])
+	})
+})
+
+describe('checkGeneration', () => {
+	it('admits a prompt of 1 to limit - 1 vocabulary ids with or without a positive integer cap', () => {
+		for (const [tokens, options] of [
+			[[0], {}],
+			[[1, 2, 263], { limit: 1 }],
+			[Array.from({ length: 11 }, () => 263), { limit: Number.MAX_SAFE_INTEGER }],
+		] as const) {
+			expect(checkGeneration(tokens, options, TINY_ARCHITECTURE, 12)).toBeUndefined()
+		}
+	})
+
+	it('refuses with ARGUMENT, naming every fault of the prompt and the cap in one refusal', () => {
+		for (const [tokens, options, context] of [
+			[[], {}, { tokens: 0 }],
+			[Array.from({ length: 12 }, () => 1), {}, { tokens: 12 }],
+			[[1, 264], {}, { index: 1 }],
+			[[Number.NaN], {}, { index: 0 }],
+			[[1], { limit: 0 }, { limit: 0 }],
+			[[1], { limit: 2.5 }, { limit: 2.5 }],
+		] as const) {
+			expect(
+				captureError(() => checkGeneration(tokens, options, TINY_ARCHITECTURE, 12)),
+			).toMatchObject({ code: 'ARGUMENT', context })
+		}
+		const error = captureError(() =>
+			checkGeneration([-1], { limit: Number.NaN }, TINY_ARCHITECTURE, 1),
+		)
+		expect(error).toMatchObject({
+			code: 'ARGUMENT',
+			context: { tokens: 1, index: 0, limit: Number.NaN },
+			message:
+				'A generation refuses its input: its prompt holds 1 tokens, not 1 to 0; token 0 of its prompt is no id of the 264-token vocabulary; its limit is NaN, not a positive integer.',
+		})
+		expect(
+			captureError(() =>
+				invokeUnchecked(undefined, checkGeneration, [[1], { limit: '8' }, TINY_ARCHITECTURE, 12]),
+			),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { limit: '8' },
+			message:
+				'A generation refuses its input: its limit is of type string, not a positive integer.',
+		})
+	})
+})
+
+describe('computeStopHoldback', () => {
+	it('counts the longest tail that is a proper prefix of a stop string, and 0 for none', () => {
+		for (const [text, stops, held] of [
+			['Your refund is on its way.\nUs', ['\nUser:'], 3],
+			['Your refund is on its way.\n', ['\nUser:', '\n\n'], 1],
+			['Done.', ['\nUser:'], 0],
+			['Done.\nUser:', ['\nUser:'], 0],
+			['ab', ['b', 'abc'], 2],
+			['xa', ['ab', 'aab'], 1],
+			['café é', ['été'], 1],
+			['', ['\nUser:'], 0],
+			['abc', [], 0],
+		] as const) {
+			expect(computeStopHoldback(text, stops)).toBe(held)
+		}
+	})
+})
+
+describe('buildCompletion', () => {
+	it.each(COMPLETION_CASES)(
+		'emits deltas that join to the final text and never take text back, over every split of the bytes: $name',
+		(entry) => {
+			expect(buildCompletion(entry.bytes, entry.stops, 'end')).toStrictEqual(
+				entry.reason === 'stop'
+					? { text: entry.text, reason: 'stop' }
+					: { text: entry.text, reason: 'end' },
+			)
+			const splits = splitCompletionBytes(entry.bytes)
+			expect(splits).toHaveLength(2 ** (entry.bytes.length - 1))
+			for (const chunks of splits) {
+				const results = streamCompletion(chunks, entry.stops, 'end')
+				const texts = results.map((result) => result.text)
+				const deltas = texts.map((text, index) => text.slice((texts[index - 1] ?? '').length))
+				expect(texts.every((text, index) => text.startsWith(texts[index - 1] ?? ''))).toBe(true)
+				expect(deltas.join('')).toBe(entry.text)
+				expect(results.at(-1)?.reason).toBe(entry.reason)
+				expect(results.slice(0, -1).every((result) => result.reason === undefined)).toBe(true)
+			}
+		},
+	)
+
+	it('holds back a stop prefix until a later byte rules it out, and releases it when the generation ends', () => {
+		const bytes = UTF8_ENCODER.encode('Hi\nUsage')
+		const stops = ['\nUser:']
+		expect(
+			[3, 4, 5, 6, 7, 8].map((length) => buildCompletion(bytes.subarray(0, length), stops).text),
+		).toStrictEqual(['Hi', 'Hi', 'Hi', 'Hi\nUsa', 'Hi\nUsag', 'Hi\nUsage'])
+		expect(buildCompletion(bytes.subarray(0, 5), stops, 'limit')).toStrictEqual({
+			text: 'Hi\nUs',
+			reason: 'limit',
+		})
+	})
+
+	it('holds back an unfinished character until its last byte arrives, and releases it as U+FFFD when the generation ends', () => {
+		const bytes = UTF8_ENCODER.encode('café \u{1F389}')
+		expect(
+			[4, 5, 6, 7, 8, 9, 10].map((length) => buildCompletion(bytes.subarray(0, length), []).text),
+		).toStrictEqual(['caf', 'café', 'café ', 'café ', 'café ', 'café ', 'café \u{1F389}'])
+		expect(buildCompletion(bytes.subarray(0, 8), [], 'context')).toStrictEqual({
+			text: `café ${String.fromCodePoint(0xfffd)}`,
+			reason: 'context',
+		})
+	})
+
+	it('ends at a stop with the reason stop whatever reason it is given, and passes the reason through otherwise', () => {
+		const bytes = UTF8_ENCODER.encode('Done.\nUser: next')
+		for (const reason of [undefined, 'end', 'limit', 'context'] as const) {
+			expect(buildCompletion(bytes, ['\nUser:'], reason)).toStrictEqual({
+				text: 'Done.',
+				reason: 'stop',
+			})
+		}
+		expect(buildCompletion(bytes, [], 'limit')).toStrictEqual({
+			text: 'Done.\nUser: next',
+			reason: 'limit',
+		})
+		expect(buildCompletion(bytes, [])).toStrictEqual({ text: 'Done.\nUser: next' })
+	})
+
+	it('settles on the text the tokenizer decodes from the tokens a generation drew', () => {
+		const tokenizer = createTokenizer(readGGUFHeader(buildTinyChatBase()).metadata)
+		const tokens = [30, 30, 45, 55, 34, 49, 45, 55, 3, 196]
+		const bytes = joinBytes(tokens.map((token) => tokenizer.bytes(token)))
+		for (const reason of ['end', 'limit', 'context'] as const) {
+			expect(buildCompletion(bytes, [], reason)).toStrictEqual({
+				text: tokenizer.decode(tokens),
+				reason,
+			})
+		}
+		expect(buildCompletion(bytes, []).text).toBe(tokenizer.decode(tokens.slice(0, -1)))
+	})
+
+	it('refuses an empty stop string and one that is not well-formed with ARGUMENT', () => {
+		for (const [stops, index] of [
+			[[''], 0],
+			[['\nUser:', '\uD800'], 1],
+		] as const) {
+			expect(
+				captureError(() => buildCompletion(UTF8_ENCODER.encode('Done.'), stops)),
+			).toMatchObject({ code: 'ARGUMENT', context: { index } })
+		}
 	})
 })
 

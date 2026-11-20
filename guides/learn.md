@@ -494,8 +494,9 @@ a cross-origin isolated page, where `WebThreadHost` runs a caller program on Web
 the parity digest through `ThreadExecutor`, and wakes a spinning wait with the `THREAD` code for a
 worker that fails after the start.
 
-The package answers decisions only. It generates no text: generation and chat templates, first on
-Llama and then on Qwen3.5, are deferred.
+The package answers decisions and generates text on a Llama base: it renders the chat template the
+base file carries, generates token ids, and assembles their text with `buildCompletion`. Generation
+on Qwen3.5 is deferred.
 
 ## Surface
 
@@ -540,20 +541,20 @@ The shapes of GGUF files and Hugging Face checkpoints, from [`types.ts`](../src/
 The contracts of the byte seam, the tokenizer, the backbone, the heads, and the judge's options,
 from [`types.ts`](../src/core/types.ts):
 
-| Name                  | Kind      | Signature                                                                           | Summary                                                                                                                                 |
-| --------------------- | --------- | ----------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `ByteSourceInterface` | interface | `{ size, read() }`                                                                  | Reads bytes of one model file by offset and length.                                                                                     |
-| `TokenizerInterface`  | interface | `{ span, template?, begin?, end?, ends, encode(), decode(), bytes() }`              | Encodes text into token ids and decodes token ids into text, as the base file's tokenizer metadata defines.                             |
-| `TokenizerOptions`    | interface | `{ tokens, types, merges, patterns, begin?, prepend?, end?, ends?, template? }`     | Configures a tokenizer: its byte-level BPE vocabulary, the patterns that split text, and the ids and chat template the base file names. |
-| `BackboneOptions`     | interface | `{ strict?, limit?, signal? }`                                                      | Configures a backbone.                                                                                                                  |
-| `BackboneInterface`   | interface | `{ architecture, digest, tokenizer, strict, limit, embed(), predict(), destroy() }` | Embeds token states and predicts next-token logits with a loaded base file, frozen.                                                     |
-| `HeadPooling`         | type      | `'mean'`                                                                            | Names how a head pools the per-token features into one feature.                                                                         |
-| `Calibration`         | interface | `{ temperature, bias }`                                                             | Carries the calibration a head applies to its logits before the softmax.                                                                |
-| `HeadRecord`          | interface | `{ base, depth, pooling, signature, labels, calibration, dataset, seed, metrics }`  | Describes a head file's owned `orkestrel.*` record, which a reader admits whole.                                                        |
-| `HeadWeights`         | interface | `{ matrix, bias, mean, scale }`                                                     | Carries the parameters of a linear head over standardized features.                                                                     |
-| `HeadInterface`       | interface | `{ digest, record, predict() }`                                                     | Turns a backbone feature into a calibrated distribution over its labels.                                                                |
-| `HeadOptions`         | interface | `{ digest, record, weights, strict }`                                               | Configures a head: its file's digest, its record, its weights, and its softmax mode.                                                    |
-| `LearnJudgeOptions`   | interface | `{ id?, name?, backbone, heads }`                                                   | Configures a learn judge: its identity, the backbone it embeds states with, and the heads that answer its questions.                    |
+| Name                  | Kind      | Signature                                                                                       | Summary                                                                                                                                 |
+| --------------------- | --------- | ----------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `ByteSourceInterface` | interface | `{ size, read() }`                                                                              | Reads bytes of one model file by offset and length.                                                                                     |
+| `TokenizerInterface`  | interface | `{ span, template?, begin?, end?, ends, encode(), decode(), bytes() }`                          | Encodes text into token ids and decodes token ids into text, as the base file's tokenizer metadata defines.                             |
+| `TokenizerOptions`    | interface | `{ tokens, types, merges, patterns, begin?, prepend?, end?, ends?, template? }`                 | Configures a tokenizer: its byte-level BPE vocabulary, the patterns that split text, and the ids and chat template the base file names. |
+| `BackboneOptions`     | interface | `{ strict?, limit?, signal? }`                                                                  | Configures a backbone.                                                                                                                  |
+| `BackboneInterface`   | interface | `{ architecture, digest, tokenizer, strict, limit, embed(), predict(), generate(), destroy() }` | Embeds token states, predicts next-token logits, and generates token ids with a loaded base file, frozen.                               |
+| `HeadPooling`         | type      | `'mean'`                                                                                        | Names how a head pools the per-token features into one feature.                                                                         |
+| `Calibration`         | interface | `{ temperature, bias }`                                                                         | Carries the calibration a head applies to its logits before the softmax.                                                                |
+| `HeadRecord`          | interface | `{ base, depth, pooling, signature, labels, calibration, dataset, seed, metrics }`              | Describes a head file's owned `orkestrel.*` record, which a reader admits whole.                                                        |
+| `HeadWeights`         | interface | `{ matrix, bias, mean, scale }`                                                                 | Carries the parameters of a linear head over standardized features.                                                                     |
+| `HeadInterface`       | interface | `{ digest, record, predict() }`                                                                 | Turns a backbone feature into a calibrated distribution over its labels.                                                                |
+| `HeadOptions`         | interface | `{ digest, record, weights, strict }`                                                           | Configures a head: its file's digest, its record, its weights, and its softmax mode.                                                    |
+| `LearnJudgeOptions`   | interface | `{ id?, name?, backbone, heads }`                                                               | Configures a learn judge: its identity, the backbone it embeds states with, and the heads that answer its questions.                    |
 
 ### Generation, chat-template, and provider types
 
@@ -1046,6 +1047,17 @@ The request admission, the question signature, and the answer projection, from
 | `matchesHeadLabels` | function | `(question: JudgeQuestion, labels: readonly string[]) => boolean`                                                                 | Checks whether a head's labels are exactly a judge question's candidate keys, in any order.                                       |
 | `buildHeadAnswer`   | function | `(question: JudgeQuestion, labels: readonly string[], probabilities: readonly number[]) => JudgeAnswer`                           | Builds a judge answer from a head's distribution over its labels.                                                                 |
 
+### Generation helpers
+
+The generation's refusal and the text assembly a consumer runs over the generated bytes, from
+[`helpers.ts`](../src/core/helpers.ts):
+
+| Name                  | Kind     | Signature                                                                                                    | Summary                                                                                                                                                               |
+| --------------------- | -------- | ------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `checkGeneration`     | function | `(tokens: readonly number[], options: GenerationOptions, architecture: Architecture, limit: number) => void` | Refuses a generation the backbone cannot run, with the `ARGUMENT` code, naming every fault in one refusal.                                                            |
+| `computeStopHoldback` | function | `(text: string, stops: readonly string[]) => number`                                                         | Computes how many characters at the end of a text could still begin a stop string: the length of the longest tail that is a proper prefix of one of the stop strings. |
+| `buildCompletion`     | function | `(bytes: Uint8Array, stops: readonly string[], reason?: GenerationReason) => CompletionResult`               | Builds the completion text a generation's bytes settle into: their UTF-8 text up to the first stop string, short of what a later token could still change.            |
+
 ### Sampling
 
 The sampler's steps, its option check and guards, and its limits, from
@@ -1274,11 +1286,42 @@ The public methods of each behavioral interface, and of each public class that i
 
 #### `BackboneInterface`
 
-| Method    | Returns                 | Summary                                                                                    |
-| --------- | ----------------------- | ------------------------------------------------------------------------------------------ |
-| `embed`   | `Promise<Float32Array>` | Embeds one state at a feature depth.                                                       |
-| `predict` | `Promise<Float32Array>` | Predicts the next-token logits for a sequence, reusing the longest prefix the cache holds. |
-| `destroy` | `Promise<void>`         | Releases the executor's threads and the memory.                                            |
+| Method     | Returns                                    | Summary                                                                                    |
+| ---------- | ------------------------------------------ | ------------------------------------------------------------------------------------------ |
+| `embed`    | `Promise<Float32Array>`                    | Embeds one state at a feature depth.                                                       |
+| `predict`  | `Promise<Float32Array>`                    | Predicts the next-token logits for a sequence, reusing the longest prefix the cache holds. |
+| `generate` | `AsyncGenerator<number, GenerationResult>` | Generates token ids after a prompt, one at a time, over the key-value cache.               |
+| `destroy`  | `Promise<void>`                            | Releases the executor's threads and the memory.                                            |
+
+A generation yields each drawn token id and returns its reason: `end` on a token of
+`tokenizer.ends`, which it never yields; `limit` after the cap's last token; and `context` after the
+token that fills the backbone's `limit`. The following fence streams a greedy generation and
+assembles its text through `buildCompletion`, which holds back an unfinished character and any tail
+that could still begin a stop string, so each delta is final:
+
+```ts
+import type { CompletionResult } from '@orkestrel/learn'
+import { buildCompletion, joinBytes } from '@orkestrel/learn'
+
+const generation = backbone.generate(backbone.tokenizer.encode('Refund my order'), { limit: 8 })
+const parts: Uint8Array[] = []
+const results: CompletionResult[] = []
+const deltas: string[] = []
+for (;;) {
+	const step = await generation.next()
+	if (!step.done) parts.push(backbone.tokenizer.bytes(step.value))
+	const result = buildCompletion(
+		joinBytes(parts),
+		['\n\n'],
+		step.done ? step.value.reason : undefined,
+	)
+	results.push(result)
+	deltas.push(result.text.slice(deltas.join('').length))
+	if (result.reason !== undefined) break
+}
+deltas.join('') === results.at(-1)?.text // true
+parts.length <= 8 // true
+```
 
 #### `HeadInterface`
 

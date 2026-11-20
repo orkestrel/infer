@@ -830,7 +830,8 @@ export interface ThreadHostOptions {
  * exponential, whose bits agree across hosts; if `false`, it runs relaxed SIMD with the host's
  * `Math.exp`. The P2 probe read the strict mode at 1.23 to 1.35 times the fast mode's time on Node
  * 22 and Chromium. Default: `false`. `limit` is
- * the most state tokens one `embed` admits, and it sizes the memory. Default: 128. `signal` cancels
+ * the most tokens one forward reads: one `embed`'s state, one `predict`'s sequence, and one
+ * generation's prompt and drawn tokens together. It sizes the memory. Default: 128. `signal` cancels
  * the load.
  *
  * @example
@@ -841,14 +842,15 @@ export interface ThreadHostOptions {
 export interface BackboneOptions {
 	/** If `true`, the kernel runs the strict mode; if `false`, the fast mode. */
 	readonly strict?: boolean
-	/** Holds the most state tokens one `embed` admits. */
+	/** Holds the most tokens one `embed`, one `predict`, or one generation reads. */
 	readonly limit?: number
 	/** Cancels the load. */
 	readonly signal?: AbortSignal
 }
 
 /**
- * Embeds token states and predicts next-token logits with a loaded base file, frozen.
+ * Embeds token states, predicts next-token logits, and generates token ids with a loaded base file,
+ * frozen.
  *
  * @remarks
  * A backbone is created loaded: its creation reads the base through a byte source, digests it, lays
@@ -857,13 +859,15 @@ export interface BackboneOptions {
  * decoder blocks, applies the final normalization, and mean-pools the tokens into one feature of
  * `architecture.dimension` elements. It refuses a state above `limit` or a depth past
  * `architecture.layers` with the `ARGUMENT` code. `predict` runs every block and projects the last
- * token through the tied output embedding into `architecture.vocabulary` logits.
+ * token through the tied output embedding into `architecture.vocabulary` logits. `generate` predicts
+ * and draws one token at a time after a prompt.
  *
  * The backbone keeps the token list its key-value cache holds. A `predict` reuses the longest prefix
  * its sequence shares with that list, short of the last token, and runs the forward over the rest
  * alone; an `embed` keeps the prefix its state shares with the list and drops the rest. In the strict
- * mode the cache never changes a `predict` result's bits. Calls run one at a time, in the order they
- * arrive. `destroy` releases the executor's threads.
+ * mode the cache never changes a `predict` result's bits, so generations and other calls can
+ * interleave on one backbone. Calls run one at a time, in the order they arrive. `destroy` releases
+ * the executor's threads.
  *
  * @example
  * ```ts
@@ -881,7 +885,7 @@ export interface BackboneInterface {
 	readonly tokenizer: TokenizerInterface
 	/** True if the kernel runs the strict mode; false otherwise. */
 	readonly strict: boolean
-	/** Holds the most tokens one `embed` or `predict` reads. */
+	/** Holds the most tokens one `embed`, one `predict`, or one generation reads. */
 	readonly limit: number
 	/**
 	 * Embeds one state at a feature depth.
@@ -911,6 +915,48 @@ export interface BackboneInterface {
 	 * ```
 	 */
 	predict(tokens: readonly number[], signal?: AbortSignal): Promise<Float32Array>
+	/**
+	 * Generates token ids after a prompt, one at a time, over the key-value cache.
+	 *
+	 * @remarks
+	 * Each step predicts over the prompt and every token drawn so far, so the cache forwards the prompt
+	 * once and one token per later step, then draws with `options.sampler`, or takes the highest
+	 * logit, the lowest id among equal logits, when no sampler is given. The generation ends as
+	 * llama.cpp's server ends a completion with its context shift off, its default
+	 * (`tools/server/server-context.cpp`, `process_token`), whose stop types Ollama 0.40.16 relays:
+	 * `end` when a draw is a token of `tokenizer.ends`, which is not yielded, as llama.cpp leaves an
+	 * end-of-generation token's text out; `limit` once `options.limit` tokens are yielded, before a
+	 * further draw; and `context` once the prompt and the yielded tokens fill `limit`, after the token
+	 * that fills it, which is never forwarded. An end token wins at any step, and `context` wins when
+	 * the token that fills `limit` is also the last the cap admits, as llama.cpp checks the context
+	 * first.
+	 *
+	 * A prompt holds 1 to `limit` − 1 tokens, as llama.cpp refuses a prompt that fills its context.
+	 * The first `next()` rejects with the `ARGUMENT` code for a prompt or an `options.limit`
+	 * `checkGeneration` refuses, with the `FORMAT` code for a base that stores its own output
+	 * projection, and with the `DESTROYED` code after `destroy`. A draw outside the vocabulary rejects
+	 * with the `ARGUMENT` code. An abort rejects the pending `next()` with the `ABORT` code, at the
+	 * forward's next block or when the generation resumes, and ends the generation; a `return()` ends
+	 * it too. Neither leaves a forward running, so the backbone's next call gives what a fresh
+	 * backbone gives.
+	 *
+	 * @param tokens - The prompt's token ids, at least 1 and fewer than `limit`
+	 * @param options - The sampler and the cap on new tokens
+	 * @param signal - Cancels the generation; the pending `next()` then rejects with the `ABORT` code
+	 * @returns A generator of each drawn token id, returning why the generation ended
+	 *
+	 * @example
+	 * ```ts
+	 * const prompt = backbone.tokenizer.encode('Refund my order')
+	 * const tokens = await Array.fromAsync(backbone.generate(prompt, { limit: 8 }))
+	 * tokens.length <= 8 // true
+	 * ```
+	 */
+	generate(
+		tokens: readonly number[],
+		options?: GenerationOptions,
+		signal?: AbortSignal,
+	): AsyncGenerator<number, GenerationResult>
 	/** Releases the executor's threads and the memory. */
 	destroy(): Promise<void>
 }

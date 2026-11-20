@@ -14,6 +14,7 @@ import {
 	buildHeadFixture,
 	buildTinyBase,
 	buildTinyWeights,
+	collectGeneration,
 	computeParity,
 	computeReferenceFeature,
 	computeReferenceLogits,
@@ -85,6 +86,13 @@ describe('a backbone and a judge over Node worker threads', async () => {
 				),
 			).toBeLessThan(1e-5)
 		}
+	})
+
+	it('generates greedily through threads token for token as through one thread, to the end of the limit', async () => {
+		const prompt = serial.tokenizer.encode('hello world')
+		const alone = await collectGeneration(serial.generate(prompt))
+		expect(await collectGeneration(threaded.generate(prompt))).toStrictEqual(alone)
+		expect([prompt.length + alone[0].length, alone[1]]).toStrictEqual([threaded.limit, 'context'])
 	})
 
 	it('answers a request through threads exactly as through one thread', async () => {

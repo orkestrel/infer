@@ -1,8 +1,9 @@
-import type { BackboneInterface } from '@src/core'
+import type { BackboneInterface, GenerationResult } from '@src/core'
 import { captureError, requireValue } from '@orkestrel/test'
 import {
 	digestBytes,
 	createBackbone,
+	createSampler,
 	importBase,
 	MemorySource,
 	SerialExecutor,
@@ -13,21 +14,27 @@ import {
 	buildConfigJSON,
 	buildFixtureEntries,
 	buildFixtureOutput,
+	buildGenerationOptions,
 	buildSafetensors,
 	buildTinyBase,
+	buildTinyChatBase,
 	buildTinyWeights,
 	buildTokenizerJSON,
+	collectGeneration,
 	computeReferenceFeature,
 	computeReferenceLogits,
 	computeReferenceStates,
 	computeRelativeError,
 	createRecordingExecutor,
+	GENERATION_CASES,
+	GENERATION_CHAT_PROMPT,
 	matchesBits,
 	PREDICT_STEPS,
 	TINY_ARCHITECTURE,
 } from '../../../setup.js'
 
 const BASE = buildTinyBase()
+const CHAT = buildTinyChatBase()
 const WEIGHTS = buildTinyWeights()
 const STATES: ReadonlyArray<readonly number[]> = [
 	[72],
@@ -474,5 +481,211 @@ describe('Backbone', () => {
 		}
 		expect(recording.multiplies.count).toBe(4)
 		await expect(backbone.predict([1])).rejects.toMatchObject({ code: 'DESTROYED' })
+	})
+
+	it.each(GENERATION_CASES)(
+		'generates the tokens a predict loop reads and ends with their reason: $name',
+		async (entry) => {
+			const backbone = await createBackbone(new MemorySource(CHAT), new SerialExecutor(), {
+				strict: true,
+				limit: entry.context,
+			})
+			onTestFinished(() => backbone.destroy())
+			const prompt = backbone.tokenizer.encode(entry.prompt)
+			const [tokens, reason] = await collectGeneration(
+				backbone.generate(prompt, buildGenerationOptions(entry)),
+			)
+			expect([tokens, reason]).toStrictEqual([entry.tokens, entry.reason])
+			expect(tokens.some((token) => backbone.tokenizer.ends.includes(token))).toBe(false)
+			expect(prompt.length + tokens.length).toBeLessThanOrEqual(entry.context)
+		},
+	)
+
+	it('forwards the prompt once and each drawn token alone, and never the token that fills the limit', async () => {
+		const recording = createRecordingExecutor(new SerialExecutor())
+		const backbone = await createBackbone(new MemorySource(CHAT), recording.executor, {
+			strict: true,
+			limit: 12,
+		})
+		onTestFinished(() => backbone.destroy())
+		const prompt = backbone.tokenizer.encode('hello world')
+		const [tokens, reason] = await collectGeneration(backbone.generate(prompt))
+		expect([tokens.length, reason]).toStrictEqual([7, 'context'])
+		const blocks = 4 * TINY_ARCHITECTURE.layers
+		expect(recording.multiplies.calls.map(([command]) => command.count)).toStrictEqual([
+			...Array.from({ length: blocks }, () => prompt.length),
+			1,
+			...Array.from({ length: 6 * (blocks + 1) }, () => 1),
+		])
+	})
+
+	it('refuses an empty prompt, one that fills the limit, an id outside the vocabulary, and a cap that is no positive integer with ARGUMENT on its first next()', async () => {
+		const backbone = await createBackbone(new MemorySource(CHAT), new SerialExecutor(), {
+			limit: 6,
+		})
+		onTestFinished(() => backbone.destroy())
+		const [admitted, reason] = await collectGeneration(backbone.generate([1, 2, 3, 4, 5]))
+		expect([admitted.length, reason]).toStrictEqual([1, 'context'])
+		for (const [tokens, limit, context] of [
+			[[], undefined, { tokens: 0 }],
+			[[1, 2, 3, 4, 5, 6], undefined, { tokens: 6 }],
+			[[1, 266], undefined, { index: 1 }],
+			[[-1], undefined, { index: 0 }],
+			[[1.5], undefined, { index: 0 }],
+			[[Number.NaN], undefined, { index: 0 }],
+			[[1], 0, { limit: 0 }],
+			[[1], -1, { limit: -1 }],
+			[[1], 1.5, { limit: 1.5 }],
+			[[1], Number.POSITIVE_INFINITY, { limit: Number.POSITIVE_INFINITY }],
+			[[], 0, { tokens: 0, limit: 0 }],
+		] as const) {
+			const generation = backbone.generate(tokens, limit === undefined ? {} : { limit })
+			await expect(generation.next()).rejects.toMatchObject({ code: 'ARGUMENT', context })
+			expect(await generation.next()).toStrictEqual({ done: true, value: undefined })
+		}
+	})
+
+	it('refuses a draw outside the vocabulary with ARGUMENT, and a base that stores its own output projection with FORMAT', async () => {
+		const backbone = await createBackbone(new MemorySource(CHAT), new SerialExecutor(), {
+			limit: 6,
+		})
+		onTestFinished(() => backbone.destroy())
+		const outside = backbone.generate([1], { sampler: { seed: 0, sample: () => 266 } })
+		await expect(outside.next()).rejects.toMatchObject({
+			code: 'ARGUMENT',
+			context: { token: 266 },
+		})
+		const untied = await createBackbone(new MemorySource(UNTIED), new SerialExecutor(), {
+			limit: 4,
+		})
+		onTestFinished(() => untied.destroy())
+		await expect(untied.generate([1, 2]).next()).rejects.toMatchObject({
+			code: 'FORMAT',
+			context: { name: 'output.weight' },
+		})
+	})
+
+	it('rejects the pending next() with ABORT, mid-forward and between tokens, and leaves the backbone generating what a fresh one does', async () => {
+		const reason = new Error('stop')
+		const entry = requireValue(
+			GENERATION_CASES.find((candidate) => candidate.reason === 'context'),
+			'a case that fills the limit',
+		)
+		const fresh = await createBackbone(new MemorySource(CHAT), new SerialExecutor(), {
+			strict: true,
+			limit: entry.context,
+		})
+		onTestFinished(() => fresh.destroy())
+		const prompt = fresh.tokenizer.encode(entry.prompt)
+		const alone = await collectGeneration(fresh.generate(prompt))
+		const blocks = 4 * TINY_ARCHITECTURE.layers
+		const controller = new AbortController()
+		const recording = createRecordingExecutor(new SerialExecutor(), (count) => {
+			if (count === blocks + 2) controller.abort(reason)
+		})
+		const backbone = await createBackbone(new MemorySource(CHAT), recording.executor, {
+			strict: true,
+			limit: entry.context,
+		})
+		onTestFinished(() => backbone.destroy())
+		const forward = backbone.generate(prompt, {}, controller.signal)
+		expect(await forward.next()).toStrictEqual({ done: false, value: entry.tokens[0] })
+		await expect(forward.next()).rejects.toMatchObject({ code: 'ABORT', cause: reason })
+		expect(recording.multiplies.count).toBe(blocks + 1 + 4)
+		expect(await forward.next()).toStrictEqual({ done: true, value: undefined })
+		expect(await collectGeneration(backbone.generate(prompt))).toStrictEqual(alone)
+		const between = new AbortController()
+		const paused = backbone.generate(prompt, {}, between.signal)
+		expect(await paused.next()).toStrictEqual({ done: false, value: entry.tokens[0] })
+		between.abort(reason)
+		await expect(paused.next()).rejects.toMatchObject({
+			code: 'ABORT',
+			cause: reason,
+			message: 'The generation was aborted.',
+		})
+		expect(await collectGeneration(backbone.generate(prompt))).toStrictEqual(alone)
+		await expect(
+			backbone.generate(prompt, {}, AbortSignal.abort(reason)).next(),
+		).rejects.toMatchObject({ code: 'ABORT', cause: reason })
+		expect(alone).toStrictEqual([entry.tokens, entry.reason])
+	})
+
+	it('ends at an early return() with no further forward, and leaves the backbone generating what a fresh one does', async () => {
+		const recording = createRecordingExecutor(new SerialExecutor())
+		const backbone = await createBackbone(new MemorySource(CHAT), recording.executor, {
+			strict: true,
+			limit: 12,
+		})
+		onTestFinished(() => backbone.destroy())
+		const prompt = backbone.tokenizer.encode('hello world')
+		const generation = backbone.generate(prompt)
+		expect(await generation.next()).toStrictEqual({ done: false, value: 49 })
+		expect(await generation.next()).toStrictEqual({ done: false, value: 3 })
+		const forwarded = recording.multiplies.count
+		expect(await generation.return({ reason: 'limit' })).toStrictEqual({
+			done: true,
+			value: { reason: 'limit' },
+		})
+		expect(await generation.next()).toStrictEqual({ done: true, value: undefined })
+		expect(recording.multiplies.count).toBe(forwarded)
+		expect(await collectGeneration(backbone.generate(prompt))).toStrictEqual([
+			[49, 3, 49, 3, 43, 3, 19],
+			'context',
+		])
+	})
+
+	it('writes, for each of two generations interleaved on one backbone, what it writes alone, greedily and under a seed', async () => {
+		const fresh = await createBackbone(new MemorySource(CHAT), new SerialExecutor(), {
+			strict: true,
+			limit: 32,
+		})
+		onTestFinished(() => fresh.destroy())
+		const greedy = fresh.tokenizer.encode('hello world')
+		const chat = fresh.tokenizer.encode(GENERATION_CHAT_PROMPT)
+		const seeded = { temperature: 1.5, seed: 7 }
+		const other = { temperature: 1, seed: 8 }
+		const alone = [
+			await collectGeneration(fresh.generate(greedy)),
+			await collectGeneration(fresh.generate(chat, { sampler: createSampler(seeded) })),
+			await collectGeneration(fresh.generate(chat, { sampler: createSampler(other) })),
+		]
+		const backbone = await createBackbone(new MemorySource(CHAT), new SerialExecutor(), {
+			strict: true,
+			limit: 32,
+		})
+		onTestFinished(() => backbone.destroy())
+		const generations = [
+			backbone.generate(greedy),
+			backbone.generate(chat, { sampler: createSampler(seeded) }),
+			backbone.generate(chat, { sampler: createSampler(other) }),
+		]
+		const steps: Array<ReadonlyArray<IteratorResult<number, GenerationResult>>> = []
+		for (;;) {
+			const round = await Promise.all(generations.map(async (generation) => generation.next()))
+			steps.push(round)
+			if (round.every((step) => step.done === true)) break
+		}
+		const together = generations.map((_, index) => {
+			const column = steps.map((round) => requireValue(round[index], 'a step'))
+			const last = column.find((step) => step.done === true)
+			return [
+				column.flatMap((step) => (step.done === true ? [] : [step.value])),
+				last?.done === true ? last.value.reason : undefined,
+			]
+		})
+		expect(together).toStrictEqual(alone)
+		expect(alone.map(([tokens]) => tokens.length > 1)).toStrictEqual([true, true, true])
+		expect(alone[1]).not.toStrictEqual(alone[2])
+	})
+
+	it('refuses the next step of a generation the backbone was destroyed under, and a later generation, with DESTROYED', async () => {
+		const backbone = await createBackbone(new MemorySource(CHAT), new SerialExecutor(), {
+			limit: 12,
+		})
+		const generation = backbone.generate(backbone.tokenizer.encode('hello world'))
+		expect(await generation.next()).toMatchObject({ done: false })
+		await backbone.destroy()
+		await expect(generation.next()).rejects.toMatchObject({ code: 'DESTROYED' })
+		await expect(backbone.generate([1]).next()).rejects.toMatchObject({ code: 'DESTROYED' })
 	})
 })
