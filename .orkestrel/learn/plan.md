@@ -205,7 +205,7 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
   - **The consumer arm** (the agent session's rehearsal, a no-model run): agent's memory triage answered through `LearnJudge` in-process, with `JudgeInterface` unchanged, 0 faults, and `first` p50 160 ms. But the E1-trained head collapses to `fact` on the study's long synthetic desk briefings (134 of 134), so the quality doesn't transfer. No live 4B run was spent.
   - **For the user's morning decision:**
     - the correction miss: the rare-class stop's trigger, adapters;
-    - the arm's domain shift: length-bounded triage at 128, sentence-level reading, or in-domain training data;
+    - the arm's domain shift: length-bounded triage at 128, sentence-level reading, or in-domain training data. The agent's check against Run 4's categories found sentence-level reading a router, not a classifier: "refer if any sentence is non-fact at 0.5" flags 36 of 39 non-fact arrivals but refers 66% of arrivals, against `tev1`'s 36%, and finds no correction. So corrections need in-domain data;
     - the morning's `tev1` and Mica columns.
 - **Next action:** the audit's fix units (learn, then train), then one fresh re-audit lane on L7, L9, O1, and X1. Then the consumer arm and the fresh read (D4), the adoption wave, and the publish.
 
