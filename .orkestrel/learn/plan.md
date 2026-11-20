@@ -133,7 +133,21 @@ Each item is owned by learn unless named.
   - Item 2 opens here.
 - **2026-11-20, the absorb and design rounds.** Absorb: the scout map, and a `researcher` lane, the recorded fallback from `grok`. Design: two blind `planner` lanes, the objective lane taking `analyst`'s arguments while Astra is dark. Their plans are reconciled into § Design above.
 - **2026-11-20, the user ruled:** the exit criterion reads SmolLM2-135M-Instruct, and SmolLM2-360M-Instruct as the larger base. These are the same models, chat-tuned, carrying the chat template. The SmolLM2-135M base stays the decisions file.
-- **Next action:** U0, the viability probes.
+- **2026-11-20, U0 read the risks** (`tmp/units/gen-u0-report.md`; probes `tmp/probes/gen-*`). Three are refuted:
+  - **Addresses at or above 2³¹:** the compiled kernels give identical bits wherever their rows sit, up to byte 4,294,966,527 of one 4 GiB shared memory, serially and on 15 threads, in Node and in an isolated page (headless Edge 157). A planted address fault disagrees.
+  - **Chromium's shared memory:** 1.2 GB, 1.75 GB, and 4 GiB are all granted on both hosts.
+  - **Cold against cache-extended bits:** a probe-local forward with `past` reads 0 differing logits in every strict arm, on the tiny base and on SmolLM2-135M-Instruct, serial and threaded. A skipped cache row disagrees.
+- **What U0 confirmed, with learn's rulings:**
+  - **Ollama 0.40.16 accepts learn's GGUF, then crashes loading it:** the CPU path refuses BF16 normalization gains (`binary_op: unsupported types … src1: bf16`).
+    - **Ruling:** U5's importer writes one-dimensional tensors as F32, as llama.cpp's converter does. That keeps one same file on both sides, and it meets `tenets.md`'s interop directive. Widening BF16 to F32 is exact, so no weight changes.
+    - **Its cost:** bases imported from now on get new bytes and digests. The decisions base file (`390af0d5…`) is kept, so the heads bound to it stay bound.
+    - With only the gains widened (`443e9ca6…`), the file loads and runs.
+  - **Ollama's `logprobs` entries carry text and bytes, no token ids, and a stop string trims and cuts them.** Ruling: the agreement reading maps entries to learn's ids by their bytes and requests without stop strings. Prompt token counts agree on 13 of 13 prompts; ids stay unproven until a `llama-server /tokenize` reading.
+  - **`CUDA_VISIBLE_DEVICES=-1` alone left Ollama on the GPU through Vulkan.** Ruling: the dedicated CPU daemon also sets `GGML_VK_VISIBLE_DEVICES=-1`, checked by `/api/ps` reading `size_vram` 0.
+  - **Hugging Face renders templates with `trim_blocks`, `lstrip_blocks`, and `loopcontrols`.** Ruling: the subset applies both trims and supports `break` and `continue`. It refuses by name `generation`, `tojson` (Python's separators differ from JavaScript's), `strftime_now`, `namespace`, and `dict`.
+  - **The compiled multiply and attend aren't bit-equal to the TypeScript reference,** at a relative error up to 9.029e-8 at every address. Ruling: a reference check reads relative error; bit identity is read across placements, executors, and hosts.
+- **Decode timing** (`gen-u0-c-timing`, solo; SmolLM2-135M-Instruct on 15 Node workers, a 64-token prompt, 64 greedy steps, 3 runs, on an i7-10700): strict, prefill median 126.3 ms and a step median 27.0 ms (p90 30.6 ms), about 37 tokens per second; fast, prefill 88.1 ms and a step median 24.6 ms. The runs' tokens agree. The speed stop's floor, 10 tokens per second, is far below. This is a probe reading: C25's bar comes from U9 at the plan's shape.
+- **Next action:** U1, types.
 
 ## Sequence
 
