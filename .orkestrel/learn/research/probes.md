@@ -304,3 +304,13 @@ Written before the third head is trained or any endurance sentence is labelled. 
 - The E1 head's and the test-2 head's answers on the same sentences are reported beside it.
 - **Secondary, after learn's answers are fixed:** each endurance arrival under the arm's router rule (refer when any sentence isn't confident `fact`), against Run 4's recorded categories, with the share of arrivals kept.
 - **No change after unsealing.**
+
+**The study's answers, fixed before unsealing (2026-11-20).** The third head is `baa8eec8076c13b44daa85458fdf4d1126e2a258df17a984f5b878003f9f929b.gguf`, trained on 6,645 rows (2,770 E1, 3,437 from the correction-rich set, 438 development sentences) in 224.2 s. Its cross-validated AUC is 0.990 for rule and 0.966 for correction. All three heads answered endurance's 664 sentences (`agent/tmp/thresholds/endurance/rows.jsonl`, digest `e9842d18e940b6682124d69f7c16c4baaa6b40d4178fb38370c74c9500b208ae`):
+
+| Head | Answers in `train/tmp/probes/study/out/` | Digest |
+| --- | --- | --- |
+| Third (the verdict) | `endurance-learn.jsonl` | `4724c59283133b74a7b7a92ed53b23b1cf069ea146d29ddf77126fd4ee2d1492` |
+| Test-2 (reference) | `endurance-test2head.jsonl` | `d63ba372ded894b4937da2f6dbd3942e656636ccd632bbdae0c53b61d3a05b2c` |
+| E1 (reference) | `endurance-e1head.jsonl` | `cc450c3c138e780cbb845fa89b66aee7e7c64921ee7f89892f537b29194118a2` |
+
+No endurance label has been read.
