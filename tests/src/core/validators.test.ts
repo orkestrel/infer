@@ -3,8 +3,12 @@ import {
 	isIntegerList,
 	isPositiveInteger,
 	isPositiveNumber,
+	isSeed,
+	isTemperature,
 	isThreadProgram,
+	isTopP,
 	KERNEL_PROGRAM,
+	SEED_LIMIT,
 } from '@src/core'
 import { createHostileValues } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
@@ -55,6 +59,41 @@ describe('validators', () => {
 		const guards = [isAbsent, isPositiveInteger, isPositiveNumber, isIntegerList, isThreadProgram]
 		for (const value of createHostileValues()) {
 			expect(() => guards.map((guard) => guard(value))).not.toThrow()
+		}
+	})
+})
+
+describe('sampler guards', () => {
+	it('recognizes seeds from 0 to 2³² − 1', () => {
+		expect([0, -0, 7, SEED_LIMIT].every((value) => isSeed(value))).toBe(true)
+		expect(
+			[-1, 0.5, 2 ** 32, Number.NaN, Number.POSITIVE_INFINITY, '7', 7n].some((value) =>
+				isSeed(value),
+			),
+		).toBe(false)
+	})
+
+	it('recognizes temperatures as finite numbers of at least 0', () => {
+		expect([0, -0, 0.8, 100, Number.MAX_VALUE].every((value) => isTemperature(value))).toBe(true)
+		expect(
+			[-1e-9, Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY, Number.NaN, '1'].some((value) =>
+				isTemperature(value),
+			),
+		).toBe(false)
+	})
+
+	it('recognizes top-p thresholds above 0 and at most 1', () => {
+		expect([1, 0.9, Number.MIN_VALUE].every((value) => isTopP(value))).toBe(true)
+		expect(
+			[0, -0, 1.0000001, -0.5, Number.NaN, Number.POSITIVE_INFINITY, '0.9'].some((value) =>
+				isTopP(value),
+			),
+		).toBe(false)
+	})
+
+	it('stays total over hostile values', () => {
+		for (const value of createHostileValues()) {
+			expect(() => [isSeed, isTemperature, isTopP].map((guard) => guard(value))).not.toThrow()
 		}
 	})
 })

@@ -9,6 +9,8 @@ import type {
 	GGUFValue,
 	HeadInterface,
 	LearnJudgeOptions,
+	SamplerInterface,
+	SamplerOptions,
 	ThreadHostInterface,
 } from './types.js'
 import { keyOf } from '@orkestrel/contract'
@@ -51,6 +53,7 @@ import { SerialExecutor } from './executors/SerialExecutor.js'
 import { ThreadExecutor } from './executors/ThreadExecutor.js'
 import { Head } from './heads/Head.js'
 import { LearnJudge } from './judges/LearnJudge.js'
+import { Sampler } from './samplers/Sampler.js'
 import { Tokenizer } from './tokenizers/Tokenizer.js'
 
 /**
@@ -335,6 +338,27 @@ export async function createHead(
 		)
 	}
 	return new Head(digest, record, weights, backbone.strict)
+}
+
+/**
+ * Creates a sampler that draws token ids from next-token logits under its options.
+ *
+ * @remarks
+ * Throws with the `ARGUMENT` code for options `checkSamplerOptions` refuses. Without options, the
+ * sampler is greedy, keeps every token, and takes a seed from `crypto.getRandomValues`, which it
+ * reports as its `seed`.
+ *
+ * @param options - The temperature, the top-k and top-p cuts, and the seed
+ * @returns The sampler
+ *
+ * @example
+ * ```ts
+ * const sampler = createSampler({ temperature: 0.8, topK: 40, topP: 0.9, seed: 7 })
+ * sampler.seed // 7
+ * ```
+ */
+export function createSampler(options?: SamplerOptions): SamplerInterface {
+	return new Sampler(options)
 }
 
 /**

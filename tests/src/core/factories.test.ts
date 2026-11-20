@@ -7,15 +7,18 @@ import {
 	createBackbone,
 	createHead,
 	createLearnJudge,
+	createSampler,
 	createTokenizer,
 	createSerialExecutor,
 	createThreadDeadline,
 	createThreadExecutor,
 	createThreadStatus,
 	isLearnError,
+	isSeed,
 	LearnJudge,
 	MemorySource,
 	readGGUFHeader,
+	Sampler,
 	SerialExecutor,
 	THREAD_STATUS_SLOTS,
 	ThreadExecutor,
@@ -331,5 +334,27 @@ describe('createHead', async () => {
 		})
 		expect(judge).toBeInstanceOf(LearnJudge)
 		expect(judge.name).toBe('learn')
+	})
+})
+
+describe('createSampler', () => {
+	it('creates a sampler under its options, reporting its seed', () => {
+		const sampler = createSampler({ temperature: 0.8, topK: 40, topP: 0.9, seed: 7 })
+		expect(sampler).toBeInstanceOf(Sampler)
+		expect(sampler.seed).toBe(7)
+	})
+
+	it('creates a greedy sampler with a drawn seed when given no options', () => {
+		const sampler = createSampler()
+		expect(sampler.sample(Float32Array.from([1, 3, 3, 2]))).toBe(1)
+		expect(isSeed(sampler.seed)).toBe(true)
+	})
+
+	it('refuses options out of range with ARGUMENT', () => {
+		const refusal = captureError(() => createSampler({ topP: 0 }))
+		expect(isLearnError(refusal) && [refusal.code, refusal.context]).toStrictEqual([
+			'ARGUMENT',
+			{ topP: 0 },
+		])
 	})
 })

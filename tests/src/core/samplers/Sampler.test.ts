@@ -1,0 +1,131 @@
+import { createSampler, isLearnError, isSeed, Sampler } from '@src/core'
+import { seededRandom } from '@orkestrel/contract'
+import { captureError, invokeUnchecked } from '@orkestrel/test'
+import { describe, expect, it } from 'vitest'
+import {
+	SAMPLE_DISTRIBUTION,
+	SAMPLER_CHAIN_CASES,
+	SAMPLER_GREEDY_CASES,
+	SAMPLER_REFUSALS,
+	SAMPLER_SEEDS,
+} from '../../../setup.js'
+
+/**
+ * Holds the 0.999 quantile of the chi-square distribution with 3 degrees of freedom, one fewer than
+ * the 4 ids of `SAMPLE_DISTRIBUTION`. A correct sampler exceeds it on about 1 seed in 1,000; the
+ * seed is fixed, so the case reads the same on every run, and the seed is the types' example seed,
+ * not one chosen to pass.
+ */
+const CHI_SQUARE_BOUND = 16.266
+/**
+ * Holds the draws of the chi-square case. At this count the control, a sampler at temperature 2
+ * whose probabilities are about 0.16, 0.23, 0.28, and 0.33, expects a statistic near 590, far past
+ * the bound, so the instrument can fail.
+ */
+const CHI_SQUARE_DRAWS = 10_000
+
+describe('Sampler', () => {
+	it('reads the first draw each fixture seed names', () => {
+		for (const [seed, draw] of SAMPLER_SEEDS) expect(seededRandom(seed)()).toBe(draw)
+	})
+
+	it.each(SAMPLER_GREEDY_CASES)(
+		'returns $name at temperature 0',
+		({ logits, options, expected }) => {
+			expect(new Sampler(options).sample(Float32Array.from(logits))).toBe(expected)
+		},
+	)
+
+	it.each(SAMPLER_CHAIN_CASES)('draws by the chain: $name', ({ logits, options, expected }) => {
+		expect(new Sampler(options).sample(Float32Array.from(logits))).toBe(expected)
+	})
+
+	it.each(SAMPLER_REFUSALS)('refuses %s with ARGUMENT', (_name, options, keys) => {
+		const refusal = captureError(() => invokeUnchecked(undefined, createSampler, [options]))
+		expect(isLearnError(refusal) && refusal.code).toBe('ARGUMENT')
+		expect(isLearnError(refusal) && Object.keys(refusal.context ?? {})).toStrictEqual(keys)
+		for (const key of keys) expect(isLearnError(refusal) && refusal.message).toContain(`${key} is`)
+	})
+
+	it('refuses empty logits and a NaN logit with ARGUMENT, greedy or not', () => {
+		for (const sampler of [new Sampler(), new Sampler({ temperature: 1, seed: 7 })]) {
+			const empty = captureError(() => sampler.sample(new Float32Array(0)))
+			const nan = captureError(() => sampler.sample(Float32Array.from([0, Number.NaN, 1])))
+			expect(isLearnError(empty) && [empty.code, empty.context]).toStrictEqual([
+				'ARGUMENT',
+				{ length: 0 },
+			])
+			expect(isLearnError(nan) && [nan.code, nan.context]).toStrictEqual(['ARGUMENT', { id: 1 }])
+		}
+	})
+
+	it('gives one sequence per seed, draw for draw across two samplers, and another for another seed', () => {
+		const logits = Float32Array.from([0.5, 2, 1, -1, 2, 0])
+		const options = { temperature: 0.8, topK: 4, topP: 0.95, seed: 7 }
+		const first = new Sampler(options)
+		const second = new Sampler(options)
+		const other = new Sampler({ ...options, seed: 8 })
+		const pairs = Array.from({ length: 64 }, () => [first.sample(logits), second.sample(logits)])
+		const run = Array.from({ length: 64 }, () => other.sample(logits))
+		expect(pairs.map(([left]) => left)).toStrictEqual(pairs.map(([, right]) => right))
+		expect(run).not.toStrictEqual(pairs.map(([left]) => left))
+		expect(new Set(run).size).toBeGreaterThan(1)
+	})
+
+	it('draws the position floor(4 × draw) of seededRandom for 4 equal logits', () => {
+		const sampler = new Sampler({ temperature: 1, seed: 7 })
+		const random = seededRandom(7)
+		const logits = new Float32Array(4)
+		const drawn = Array.from({ length: 256 }, () => sampler.sample(logits))
+		expect(drawn).toStrictEqual(Array.from({ length: 256 }, () => Math.floor(random() * 4)))
+	})
+
+	it('passes the chi-square bound over a fixed distribution, which a flatter control fails', () => {
+		const logits = Float32Array.from(SAMPLE_DISTRIBUTION, (probability) => Math.log(probability))
+		const [statistic, control] = [1, 2].map((temperature) => {
+			const sampler = new Sampler({ temperature, seed: 7 })
+			const draws = Array.from({ length: CHI_SQUARE_DRAWS }, () => sampler.sample(logits))
+			return SAMPLE_DISTRIBUTION.reduce((sum, probability, id) => {
+				const expected = CHI_SQUARE_DRAWS * probability
+				return sum + (draws.filter((draw) => draw === id).length - expected) ** 2 / expected
+			}, 0)
+		})
+		expect(statistic).toBeLessThan(CHI_SQUARE_BOUND)
+		expect(control).toBeGreaterThan(CHI_SQUARE_BOUND)
+	})
+
+	it('reports a seed from crypto.getRandomValues when none is given, and that seed repeats its draws', () => {
+		const logits = Float32Array.from([0.5, 2, 1, -1])
+		const drawn = new Sampler({ temperature: 1 })
+		const again = new Sampler({ temperature: 1, seed: drawn.seed })
+		const pairs = Array.from({ length: 64 }, () => [drawn.sample(logits), again.sample(logits)])
+		expect(isSeed(drawn.seed)).toBe(true)
+		expect(pairs.map(([left]) => left)).toStrictEqual(pairs.map(([, right]) => right))
+	})
+
+	it('never changes the logits it reads', () => {
+		const logits = Float32Array.from([
+			1,
+			-0,
+			Number.POSITIVE_INFINITY,
+			3,
+			Number.NEGATIVE_INFINITY,
+			2,
+		])
+		const copy = logits.slice()
+		new Sampler({ temperature: 0.7, topK: 3, topP: 0.9, seed: 7 }).sample(logits)
+		new Sampler({ temperature: 0.7, seed: 7 }).sample(logits)
+		new Sampler().sample(logits)
+		expect(Array.from(logits, (value, index) => Object.is(value, copy[index]))).not.toContain(false)
+	})
+
+	it('draws one of the top-k ids over a vocabulary of 49,152 logits', () => {
+		const random = seededRandom(11)
+		const logits = Float32Array.from({ length: 49_152 }, () => random() * 30 - 15)
+		const floor = Float32Array.from(logits).sort()[49_152 - 40] ?? Number.NaN
+		const sampler = new Sampler({ temperature: 0.8, topK: 40, topP: 0.9, seed: 7 })
+		const drawn = Array.from({ length: 32 }, () => sampler.sample(logits))
+		expect(drawn.every((id) => (logits[id] ?? Number.NaN) >= floor)).toBe(true)
+		expect(new Sampler().sample(logits)).toBe(logits.indexOf(Math.max(...logits)))
+	})
+})

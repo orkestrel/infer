@@ -1121,6 +1121,37 @@ export const KERNEL_PROGRAM: ThreadProgram = Object.freeze({
 export const BACKBONE_LIMIT = 128
 
 /**
+ * Holds the largest seed a sampler takes, 2³² − 1.
+ *
+ * @remarks
+ * `seededRandom` of `@orkestrel/contract` reads its seed as an unsigned 32-bit integer, so a larger
+ * seed would wrap onto a smaller one.
+ *
+ * @example
+ * ```ts
+ * SEED_LIMIT // 4294967295
+ * ```
+ */
+export const SEED_LIMIT = 4_294_967_295
+
+/**
+ * Holds the largest top-k count `computeTopK` selects in one pass over the logits; a larger count
+ * sorts every token.
+ *
+ * @remarks
+ * On 49,152 logits, SmolLM2's vocabulary, one solo Node run on 2026-11-20 read the selection at
+ * 0.38 ms for this count on seeded logits, and at 12.9 ms when the logits ascend by id, its worst
+ * case, against 11.6 ms for the full sort of the seeded logits. The worst case grows with the count:
+ * an earlier probe of the same selection read 21.5 ms at 128 and 216 ms at 1,024.
+ *
+ * @example
+ * ```ts
+ * SAMPLER_SELECTION_LIMIT // 64
+ * ```
+ */
+export const SAMPLER_SELECTION_LIMIT = 64
+
+/**
  * Holds the bytes in one WebAssembly memory page.
  *
  * @remarks

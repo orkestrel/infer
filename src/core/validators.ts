@@ -2,6 +2,8 @@ import type { ThreadProgram } from './types.js'
 import {
 	andOf,
 	arrayOf,
+	isFiniteNumber,
+	isInteger,
 	isNonEmptyString,
 	isNonNegativeInteger,
 	isNull,
@@ -10,6 +12,7 @@ import {
 	isUndefined,
 	recordOf,
 } from '@orkestrel/contract'
+import { SEED_LIMIT } from './constants.js'
 
 /**
  * Checks whether a value is absent from a JSON document: `undefined` or `null`.
@@ -57,6 +60,54 @@ export function isPositiveInteger(value: unknown): value is number {
  */
 export function isPositiveNumber(value: unknown): value is number {
 	return isNumber(value) && Number.isFinite(value) && value > 0
+}
+
+/**
+ * Checks whether a value is a sampler seed: an integer from 0 to `SEED_LIMIT`.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is an integer from 0 to 2³² − 1; false otherwise
+ *
+ * @example
+ * ```ts
+ * isSeed(7) // true
+ * isSeed(2 ** 32) // false
+ * ```
+ */
+export function isSeed(value: unknown): value is number {
+	return isInteger(value) && value >= 0 && value <= SEED_LIMIT
+}
+
+/**
+ * Checks whether a value is a sampler temperature: a finite number of at least 0.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is finite and at least 0; false otherwise
+ *
+ * @example
+ * ```ts
+ * isTemperature(0.8) // true
+ * isTemperature(-0.5) // false
+ * ```
+ */
+export function isTemperature(value: unknown): value is number {
+	return isFiniteNumber(value) && value >= 0
+}
+
+/**
+ * Checks whether a value is a top-p threshold: a number above 0 and at most 1.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is above 0 and at most 1; false otherwise
+ *
+ * @example
+ * ```ts
+ * isTopP(0.9) // true
+ * isTopP(0) // false
+ * ```
+ */
+export function isTopP(value: unknown): value is number {
+	return isPositiveNumber(value) && value <= 1
 }
 
 /**

@@ -636,6 +636,8 @@ The implementing classes and the factories that create them, from
 | `createHead`           | function | `(source: ByteSourceInterface, backbone: BackboneInterface, signal?: AbortSignal) => Promise<HeadInterface>`                                              | Creates a head by reading a head file and binding it to the backbone it was fitted on.                                                                      |
 | `createLearnJudge`     | function | `(options: LearnJudgeOptions) => JudgeInterface`                                                                                                          | Creates a learn judge over a backbone and its heads, behind `JudgeInterface`.                                                                               |
 | `compileKernel`        | function | `(strict: boolean, shared: boolean) => WebAssembly.Module \| undefined`                                                                                   | Compiles the kernel module for one mode and one memory sharing, or returns undefined where the host refuses its bytes.                                      |
+| `Sampler`              | class    | `new (options?: SamplerOptions) => SamplerInterface`                                                                                                      | Draws the next token id from next-token logits through llama.cpp's chain of top-k, top-p, temperature, and draw, repeatably under its seed.                 |
+| `createSampler`        | function | `(options?: SamplerOptions) => SamplerInterface`                                                                                                          | Creates a sampler that draws token ids from next-token logits under its options.                                                                            |
 
 ### GGUF constants
 
@@ -1017,6 +1019,25 @@ The request admission, the question signature, and the answer projection, from
 | `admitJudgeRequest` | function | `(request: JudgeRequest) => readonly [ state: string, questions: ReadonlyArray<readonly [id: string, question: JudgeQuestion]> ]` | Admits a judge request before inference: its state as the text a tokenizer reads, and owned copies of its questions in key order. |
 | `matchesHeadLabels` | function | `(question: JudgeQuestion, labels: readonly string[]) => boolean`                                                                 | Checks whether a head's labels are exactly a judge question's candidate keys, in any order.                                       |
 | `buildHeadAnswer`   | function | `(question: JudgeQuestion, labels: readonly string[], probabilities: readonly number[]) => JudgeAnswer`                           | Builds a judge answer from a head's distribution over its labels.                                                                 |
+
+### Sampling
+
+The sampler's steps, its option check and guards, and its limits, from
+[`helpers.ts`](../src/core/helpers.ts), [`validators.ts`](../src/core/validators.ts), and
+[`constants.ts`](../src/core/constants.ts):
+
+| Name                      | Kind     | Signature                                                                         | Summary                                                                                                                                                   |
+| ------------------------- | -------- | --------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `computeTopK`             | function | `(logits: Float32Array, count: number) => Uint32Array`                            | Computes the ids of the `count` highest logits, highest logit first, and lowest id first among equal logits.                                              |
+| `computeTopP`             | function | `(logits: Float32Array, order: Uint32Array, threshold: number) => number`         | Computes how many of the ordered tokens a top-p cut keeps: the shortest run from the first whose probability reaches the threshold, never fewer than one. |
+| `computeSoftmax`          | function | `(logits: Float32Array, order: Uint32Array, temperature: number) => Float64Array` | Computes the softmax of some tokens' logits divided by a temperature, in the order the ids are listed.                                                    |
+| `computeDraw`             | function | `(probabilities: Float64Array, value: number) => number`                          | Computes which position a draw lands on: the first whose running sum of probabilities passes the value times the probabilities' whole sum.                |
+| `checkSamplerOptions`     | function | `(options: SamplerOptions) => void`                                               | Refuses sampler options outside their ranges with the `ARGUMENT` code, naming every faulty option in one refusal.                                         |
+| `isSeed`                  | function | `(value: unknown) => value is number`                                             | Checks whether a value is a sampler seed: an integer from 0 to `SEED_LIMIT`.                                                                              |
+| `isTemperature`           | function | `(value: unknown) => value is number`                                             | Checks whether a value is a sampler temperature: a finite number of at least 0.                                                                           |
+| `isTopP`                  | function | `(value: unknown) => value is number`                                             | Checks whether a value is a top-p threshold: a number above 0 and at most 1.                                                                              |
+| `SEED_LIMIT`              | const    | `4294967295`                                                                      | Holds the largest seed a sampler takes, 2³² − 1.                                                                                                          |
+| `SAMPLER_SELECTION_LIMIT` | const    | `64`                                                                              | Holds the largest top-k count `computeTopK` selects in one pass over the logits; a larger count sorts every token.                                        |
 
 ### Byte-source helpers
 

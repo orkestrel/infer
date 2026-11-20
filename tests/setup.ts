@@ -12,6 +12,7 @@ import type {
 	GateCommand,
 	GGUFFormat,
 	MultiplyCommand,
+	SamplerOptions,
 	ThreadHostInterface,
 	ThreadProgram,
 	ThreadSetup,
@@ -2442,6 +2443,212 @@ export async function countYieldsBeforeTimer(
 	await waitForAbort(timer.signal)
 	return count
 }
+
+/** Describes one sampler fixture: the logits, the options, and the id the sampler must return. */
+export interface SamplerCase {
+	/** Holds what the case proves, which names the wrong rule that returns another id. */
+	readonly name: string
+	/** Holds the score of each token, by id. */
+	readonly logits: readonly number[]
+	/** Holds the sampler's options. */
+	readonly options: SamplerOptions
+	/** Holds the id the sampler returns. */
+	readonly expected: number
+}
+
+/**
+ * Lists the seeds the sampler fixtures draw with, each with the first value `seededRandom` returns
+ * for it, read on 2026-11-20, so a fixture can name where its one draw lands.
+ */
+export const SAMPLER_SEEDS: ReadonlyArray<readonly [seed: number, draw: number]> = Object.freeze([
+	[7, 0.011704753153026104],
+	[0, 0.26642920868471265],
+	[15, 0.2378400256857276],
+	[30, 0.8614467836450785],
+	[36, 0.9561584684997797],
+])
+
+/**
+ * Lists greedy fixtures: at a temperature of 0, the sampler returns the highest logit, and the lowest
+ * id among equal logits.
+ */
+export const SAMPLER_GREEDY_CASES: readonly SamplerCase[] = Object.freeze([
+	{ name: 'the highest logit', logits: [0.5, -1, 2.5, 1], options: {}, expected: 2 },
+	{
+		name: 'the lowest id of a tie, not the highest',
+		logits: [1, 3, 3, 2],
+		options: { temperature: 0 },
+		expected: 1,
+	},
+	{ name: 'the only logit', logits: [-7], options: {}, expected: 0 },
+	{ name: 'the first of equal logits', logits: [4, 4, 4], options: {}, expected: 0 },
+	{
+		name: 'the first of 0 and -0, which tie rather than order 0 above -0',
+		logits: [-0, 0],
+		options: {},
+		expected: 0,
+	},
+	{
+		name: 'the lowest id at Infinity',
+		logits: [1, Number.POSITIVE_INFINITY, 0, Number.POSITIVE_INFINITY],
+		options: {},
+		expected: 1,
+	},
+	{
+		name: 'the first id when every logit is -Infinity',
+		logits: [Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY],
+		options: {},
+		expected: 0,
+	},
+	{
+		name: 'a finite logit above -Infinity',
+		logits: [Number.NEGATIVE_INFINITY, -3],
+		options: {},
+		expected: 1,
+	},
+	{
+		name: 'the lowest id of a tie whatever the cuts and the seed',
+		logits: [1, 3, 3, 2],
+		options: { temperature: 0, topK: 2, topP: 0.1, seed: 36 },
+		expected: 1,
+	},
+])
+
+/**
+ * Lists the chain's fixtures: each draws once with a seed of `SAMPLER_SEEDS`, and each name states
+ * what a wrong order of steps or a wrong tie rule returns instead.
+ */
+export const SAMPLER_CHAIN_CASES: readonly SamplerCase[] = Object.freeze([
+	{
+		name: 'the draw walks the highest logit first; walking by id returns 0',
+		logits: [1, 3, 2],
+		options: { temperature: 1, seed: 7 },
+		expected: 1,
+	},
+	{
+		name: 'the draw orders a tie by the lowest id; the highest id first returns 2',
+		logits: [2, 5, 5, 0],
+		options: { temperature: 1, seed: 0 },
+		expected: 1,
+	},
+	{
+		name: 'top-k keeps the lowest ids of a tie at its cut; the highest ids return 3',
+		logits: [2, 1, 2, 2],
+		options: { temperature: 1, topK: 2, seed: 7 },
+		expected: 0,
+	},
+	{
+		name: 'top-k keeps exactly its count; one more token returns 3',
+		logits: [2, 1, 2, 2],
+		options: { temperature: 1, topK: 2, seed: 30 },
+		expected: 2,
+	},
+	{
+		name: 'top-p weighs the top-k run alone; top-p over every token returns 1',
+		logits: [3, 2, 1, 1],
+		options: { temperature: 1, topK: 2, topP: 0.7, seed: 30 },
+		expected: 0,
+	},
+	{
+		name: 'top-p reads the unscaled logits before the temperature; the temperature first returns 2',
+		logits: [3, 2, 1, 1],
+		options: { temperature: 4, topP: 0.7, seed: 30 },
+		expected: 1,
+	},
+	{
+		name: 'the temperature divides the logits; no temperature, or a product, returns 0',
+		logits: [2.2, 0],
+		options: { temperature: 2, seed: 30 },
+		expected: 1,
+	},
+	{
+		name: 'top-p keeps the token that reaches it; stopping only past it returns 2',
+		logits: [0, 0, 0, 0],
+		options: { temperature: 1, topP: 0.5, seed: 30 },
+		expected: 1,
+	},
+	{
+		name: 'top-p keeps at least one token; keeping every token returns 2',
+		logits: [0, 3, 0],
+		options: { temperature: 1, topP: 1e-9, seed: 36 },
+		expected: 1,
+	},
+	{
+		name: 'a -Infinity logit is never drawn; weighing it as an equal returns 2',
+		logits: [Number.NEGATIVE_INFINITY, 0, Number.NEGATIVE_INFINITY],
+		options: { temperature: 1, seed: 36 },
+		expected: 1,
+	},
+	{
+		name: 'Infinity logits share the draws evenly, the lower draw on the lower id',
+		logits: [Number.POSITIVE_INFINITY, 0, Number.POSITIVE_INFINITY],
+		options: { temperature: 1, seed: 15 },
+		expected: 0,
+	},
+	{
+		name: 'Infinity logits share the draws evenly, the higher draw on the higher id',
+		logits: [Number.POSITIVE_INFINITY, 0, Number.POSITIVE_INFINITY],
+		options: { temperature: 1, seed: 30 },
+		expected: 2,
+	},
+	{
+		name: 'logits that are all -Infinity share the draws evenly',
+		logits: [Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY],
+		options: { temperature: 1, seed: 30 },
+		expected: 1,
+	},
+])
+
+/**
+ * Lists sampler options out of range, each named, with the keys the refusal's context must hold.
+ * A value of another type than number stands for a caller outside TypeScript.
+ */
+export const SAMPLER_REFUSALS: ReadonlyArray<
+	readonly [name: string, options: Readonly<Record<string, unknown>>, keys: readonly string[]]
+> = Object.freeze([
+	['a negative temperature', { temperature: -1 }, ['temperature']],
+	['a temperature of -Infinity', { temperature: Number.NEGATIVE_INFINITY }, ['temperature']],
+	['a temperature of Infinity', { temperature: Number.POSITIVE_INFINITY }, ['temperature']],
+	['a temperature of NaN', { temperature: Number.NaN }, ['temperature']],
+	['a temperature written as text', { temperature: '0.8' }, ['temperature']],
+	['a top-k of 0', { topK: 0 }, ['topK']],
+	['a negative top-k', { topK: -40 }, ['topK']],
+	['a fractional top-k', { topK: 1.5 }, ['topK']],
+	['a top-k past the safe integers', { topK: 2 ** 53 }, ['topK']],
+	['a top-k of Infinity', { topK: Number.POSITIVE_INFINITY }, ['topK']],
+	['a top-p of 0', { topP: 0 }, ['topP']],
+	['a negative top-p', { topP: -0.1 }, ['topP']],
+	['a top-p above 1', { topP: 1.5 }, ['topP']],
+	['a top-p of NaN', { topP: Number.NaN }, ['topP']],
+	['a negative seed', { seed: -1 }, ['seed']],
+	['a fractional seed', { seed: 7.5 }, ['seed']],
+	['a seed of 2³²', { seed: 2 ** 32 }, ['seed']],
+	['a seed of Infinity', { seed: Number.POSITIVE_INFINITY }, ['seed']],
+	['a seed written as a bigint', { seed: 7n }, ['seed']],
+	[
+		'every option at once',
+		{ temperature: -1, topK: 0, topP: 2, seed: -1 },
+		['temperature', 'topK', 'topP', 'seed'],
+	],
+])
+
+/** Lists sampler options at the edges of their ranges, each of which a sampler admits. */
+export const SAMPLER_BOUNDARIES: readonly SamplerOptions[] = Object.freeze([
+	{},
+	{ temperature: 0 },
+	{ temperature: -0 },
+	{ temperature: Number.MAX_VALUE },
+	{ topK: 1 },
+	{ topK: Number.MAX_SAFE_INTEGER },
+	{ topP: 1 },
+	{ topP: Number.MIN_VALUE },
+	{ seed: 0 },
+	{ seed: -0 },
+	{ seed: 4_294_967_295 },
+])
+
+/** Holds the distribution the chi-square case draws from, by id. */
+export const SAMPLE_DISTRIBUTION: readonly number[] = Object.freeze([0.1, 0.2, 0.3, 0.4])
 
 /**
  * Builds the tiny base with its `llama.block_count` set to another layer count and nothing else

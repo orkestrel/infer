@@ -1,0 +1,89 @@
+import type { RandomFunction } from '@orkestrel/contract'
+import type { SamplerInterface, SamplerOptions } from '../types.js'
+import { seededRandom } from '@orkestrel/contract'
+import { LearnError } from '../errors.js'
+import {
+	checkSamplerOptions,
+	computeDraw,
+	computeSoftmax,
+	computeTopK,
+	computeTopP,
+} from '../helpers.js'
+
+/**
+ * Draws the next token id from next-token logits through llama.cpp's chain of top-k, top-p,
+ * temperature, and draw, repeatably under its seed.
+ *
+ * @remarks
+ * At a temperature of 0 the sampler returns the id `computeTopK` puts first, the highest logit and
+ * the lowest id among equal logits, and takes no draw. Above 0, it orders the tokens with
+ * `computeTopK`, keeps `topK` of them, cuts that run with `computeTopP` over the unscaled logits,
+ * weighs the rest with `computeSoftmax` at its temperature, and takes one draw of `seededRandom` of
+ * `@orkestrel/contract` for `computeDraw`. Every step uses the arithmetic `exponentiate` and sums in
+ * the tokens' order, so one seed gives one sequence on every host. A logit of `Infinity` takes every
+ * draw, shared evenly with the other kept `Infinity` logits, and a logit of `-Infinity` is never drawn
+ * while a kept logit is higher. Construction refuses options `checkSamplerOptions` refuses, with the
+ * `ARGUMENT` code. Without a seed, it draws one from `crypto.getRandomValues`.
+ *
+ * @example
+ * ```ts
+ * const sampler = new Sampler({ temperature: 0.8, topK: 40, topP: 0.9, seed: 7 })
+ * sampler.sample(new Float32Array([0.5, 2, 1])) // one id below 3
+ * ```
+ */
+export class Sampler implements SamplerInterface {
+	readonly #temperature: number
+	readonly #topK: number | undefined
+	readonly #topP: number
+	readonly #seed: number
+	readonly #random: RandomFunction
+
+	/**
+	 * Creates a sampler from its options.
+	 *
+	 * @param options - The temperature, the top-k and top-p cuts, and the seed
+	 */
+	constructor(options: SamplerOptions = {}) {
+		checkSamplerOptions(options)
+		this.#temperature = options.temperature ?? 0
+		this.#topK = options.topK
+		this.#topP = options.topP ?? 1
+		this.#seed =
+			options.seed ?? new DataView(crypto.getRandomValues(new Uint8Array(4)).buffer).getUint32(0)
+		this.#random = seededRandom(this.#seed)
+	}
+
+	get seed(): number {
+		return this.#seed
+	}
+
+	/**
+	 * Draws one token id from next-token logits.
+	 *
+	 * @remarks
+	 * Thrown with the `ARGUMENT` code when the logits are empty or hold a NaN. The logits are read and
+	 * never changed.
+	 *
+	 * @param logits - The score of each token in the vocabulary, by id
+	 * @returns The drawn token id
+	 */
+	sample(logits: Float32Array): number {
+		if (logits.length === 0) {
+			throw new LearnError('A sampler draws from at least one logit; it received none.', {
+				code: 'ARGUMENT',
+				context: { length: 0 },
+			})
+		}
+		const fault = logits.findIndex(Number.isNaN)
+		if (fault !== -1) {
+			throw new LearnError(`A sampler reads logits without NaN; the logit of id ${fault} is NaN.`, {
+				code: 'ARGUMENT',
+				context: { id: fault },
+			})
+		}
+		if (this.#temperature === 0) return computeTopK(logits, 1)[0] ?? 0
+		const order = computeTopK(logits, this.#topK ?? logits.length)
+		const kept = order.subarray(0, computeTopP(logits, order, this.#topP))
+		return kept[computeDraw(computeSoftmax(logits, kept, this.#temperature), this.#random())] ?? 0
+	}
+}

@@ -30,6 +30,7 @@ import type {
 	HeadWeights,
 	MemoryLayout,
 	MultiplyCommand,
+	SamplerOptions,
 	TokenizerInterface,
 } from './types.js'
 import {
@@ -99,6 +100,8 @@ import {
 	LITTLE_ENDIAN,
 	MEMORY_ALIGNMENT,
 	MULTIPLY_LOCALS,
+	SAMPLER_SELECTION_LIMIT,
+	SEED_LIMIT,
 	THREAD_STATUS_SLOTS,
 	THREAD_TIMEOUT,
 	WASM_OPCODES,
@@ -112,7 +115,10 @@ import {
 	isIntegerList,
 	isPositiveInteger,
 	isPositiveNumber,
+	isSeed,
+	isTemperature,
 	isThreadProgram,
+	isTopP,
 } from './validators.js'
 
 /**
@@ -4240,6 +4246,197 @@ export function exponentiate(value: number): number {
 		return polynomial * computePower(whole + EXPONENTIAL_RESCUE) * computePower(-EXPONENTIAL_RESCUE)
 	}
 	return polynomial * computePower(whole)
+}
+
+/**
+ * Computes the ids of the `count` highest logits, highest logit first, and lowest id first among
+ * equal logits.
+ *
+ * @remarks
+ * Every comparison is numeric, so `-0` equals `0`, `Infinity` sorts above every finite logit, and
+ * `-Infinity` below. A count up to `SAMPLER_SELECTION_LIMIT` and below the logits' length selects in
+ * one pass over the logits; a larger count sorts every id. A count above the length returns every
+ * id. Thrown with the `ARGUMENT` code when `count` is not a positive integer. The logits hold no NaN;
+ * the sampler refuses one before the call.
+ *
+ * @param logits - The score of each token, by id
+ * @param count - The most ids to return
+ * @returns The ids, in order
+ *
+ * @example
+ * ```ts
+ * computeTopK(new Float32Array([2, 1, 2, 3]), 3) // Uint32Array [3, 0, 2]
+ * ```
+ */
+export function computeTopK(logits: Float32Array, count: number): Uint32Array {
+	if (!isPositiveInteger(count)) {
+		throw new LearnError(
+			`A top-k cut keeps a positive integer count of tokens; ${count} is not one.`,
+			{
+				code: 'ARGUMENT',
+				context: { count },
+			},
+		)
+	}
+	if (count >= logits.length || count > SAMPLER_SELECTION_LIMIT) {
+		return Uint32Array.from({ length: logits.length }, (_, index) => index)
+			.sort((left, right) => {
+				const first = logits[left] ?? Number.NaN
+				const second = logits[right] ?? Number.NaN
+				return first > second ? -1 : first < second ? 1 : left - right
+			})
+			.subarray(0, count)
+	}
+	let kept: readonly number[] = []
+	for (let index = 0; index < logits.length; index += 1) {
+		const value = logits[index] ?? Number.NaN
+		const last = kept[count - 1]
+		if (last === undefined || value > (logits[last] ?? Number.NaN)) {
+			const found = kept.findIndex((id) => value > (logits[id] ?? Number.NaN))
+			const place = found === -1 ? kept.length : found
+			kept = [...kept.slice(0, place), index, ...kept.slice(place, count - 1)]
+		}
+	}
+	return Uint32Array.from(kept)
+}
+
+/**
+ * Computes the softmax of some tokens' logits divided by a temperature, in the order the ids are
+ * listed.
+ *
+ * @remarks
+ * Each mass is `exponentiate((logit - peak) / temperature)`, where `peak` is the highest listed
+ * logit, and a logit equal to the peak takes a mass of exactly 1. The masses are summed in the
+ * listed order and each is divided by that sum, so one input gives the same bits on every host. An
+ * infinite logit reads as its limit: when the peak is `Infinity`, the tokens at `Infinity` share the
+ * probability evenly and every other token takes 0; when every listed logit is `-Infinity`, they
+ * share it evenly. No ids return an empty list.
+ *
+ * @param logits - The score of each token, by id
+ * @param order - The ids of the tokens to weigh
+ * @param temperature - The number each logit difference is divided by, above 0
+ * @returns The probability of each listed token, in the listed order
+ *
+ * @example
+ * ```ts
+ * computeSoftmax(new Float32Array([0, 0, 5]), new Uint32Array([0, 1]), 1) // Float64Array [0.5, 0.5]
+ * ```
+ */
+export function computeSoftmax(
+	logits: Float32Array,
+	order: Uint32Array,
+	temperature: number,
+): Float64Array {
+	const peak = order.reduce(
+		(highest, id) => Math.max(highest, logits[id] ?? Number.NaN),
+		Number.NEGATIVE_INFINITY,
+	)
+	const masses = Float64Array.from(order, (id) => {
+		const logit = logits[id] ?? Number.NaN
+		return logit === peak ? 1 : exponentiate((logit - peak) / temperature)
+	})
+	const total = masses.reduce((sum, mass) => sum + mass, 0)
+	return masses.map((mass) => mass / total)
+}
+
+/**
+ * Computes how many of the ordered tokens a top-p cut keeps: the shortest run from the first whose
+ * probability reaches the threshold, never fewer than one.
+ *
+ * @remarks
+ * The probabilities are `computeSoftmax` over the listed tokens' unscaled logits, accumulated in the
+ * listed order, and the token whose probability reaches the threshold is kept, as llama.cpp's
+ * `top_p` sampler keeps it. A threshold of 1 or more keeps every token and computes no softmax. A
+ * run whose sum falls short of the threshold by rounding keeps every token.
+ *
+ * @param logits - The score of each token, by id
+ * @param order - The ids of the candidate tokens, highest logit first
+ * @param threshold - The probability the kept tokens reach, above 0 and at most 1
+ * @returns The count of leading ids kept
+ *
+ * @example
+ * ```ts
+ * computeTopP(new Float32Array([0, 0, 0, 0]), new Uint32Array([0, 1, 2, 3]), 0.5) // 2
+ * ```
+ */
+export function computeTopP(logits: Float32Array, order: Uint32Array, threshold: number): number {
+	if (threshold >= 1) return order.length
+	const probabilities = computeSoftmax(logits, order, 1)
+	let total = 0
+	for (let index = 0; index < probabilities.length; index += 1) {
+		total += probabilities[index] ?? 0
+		if (total >= threshold) return index + 1
+	}
+	return probabilities.length
+}
+
+/**
+ * Computes which position a draw lands on: the first whose running sum of probabilities passes the
+ * value times the probabilities' whole sum.
+ *
+ * @remarks
+ * The running sum and the whole sum add the same probabilities in the same order, so a value from 0
+ * up to but not including 1 always lands, and never on a probability of 0. Returns -1 when no
+ * position is reached: the list is empty, every probability is 0, or the value is not below 1.
+ *
+ * @param probabilities - The probability of each position, in draw order
+ * @param value - A draw from 0 up to but not including 1
+ * @returns The drawn position, or -1
+ *
+ * @example
+ * ```ts
+ * computeDraw(new Float64Array([0.5, 0.25, 0.25]), 0.6) // 1
+ * ```
+ */
+export function computeDraw(probabilities: Float64Array, value: number): number {
+	const target = value * probabilities.reduce((sum, probability) => sum + probability, 0)
+	let total = 0
+	for (let index = 0; index < probabilities.length; index += 1) {
+		total += probabilities[index] ?? 0
+		if (total > target) return index
+	}
+	return -1
+}
+
+/**
+ * Refuses sampler options outside their ranges with the `ARGUMENT` code, naming every faulty option
+ * in one refusal.
+ *
+ * @remarks
+ * An absent option passes. `temperature` passes `isTemperature`, `topK` passes `isPositiveInteger`,
+ * `topP` passes `isTopP`, and `seed` passes `isSeed`. The error's `context` holds each faulty option
+ * under its key, and the message names each one's value, or its type when it is not a number.
+ *
+ * @param options - The sampler's options
+ *
+ * @example
+ * ```ts
+ * checkSamplerOptions({ temperature: -1, seed: 7 }) // throws a LearnError with the ARGUMENT code
+ * ```
+ */
+export function checkSamplerOptions(options: SamplerOptions): void {
+	const faults = (
+		[
+			[
+				'temperature',
+				options.temperature,
+				isTemperature(options.temperature),
+				'a finite number of at least 0',
+			],
+			['topK', options.topK, isPositiveInteger(options.topK), 'a positive integer'],
+			['topP', options.topP, isTopP(options.topP), 'a number above 0 and at most 1'],
+			['seed', options.seed, isSeed(options.seed), `an integer from 0 to ${SEED_LIMIT}`],
+		] as const
+	).filter(([, value, valid]) => value !== undefined && !valid)
+	if (faults.length === 0) return
+	const named = faults.map(
+		([key, value, , expected]) =>
+			`${key} is ${isNumber(value) ? String(value) : `of type ${typeof value}`}, not ${expected}`,
+	)
+	throw new LearnError(`A sampler refuses its options: ${named.join('; ')}.`, {
+		code: 'ARGUMENT',
+		context: Object.fromEntries(faults.map(([key, value]) => [key, value])),
+	})
 }
 
 /**

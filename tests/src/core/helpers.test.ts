@@ -109,6 +109,12 @@ import {
 	EXPONENTIAL_OVERFLOW,
 	EXPONENTIAL_UNDERFLOW,
 	exponentiate,
+	checkSamplerOptions,
+	computeDraw,
+	computeSoftmax,
+	computeTopK,
+	computeTopP,
+	SAMPLER_SELECTION_LIMIT,
 	gateRows,
 	LITTLE_ENDIAN,
 	MEMORY_ALIGNMENT,
@@ -199,11 +205,15 @@ import {
 	MALFORMED_PROGRAMS,
 	SLOT_PROGRAM,
 	TINY_ARCHITECTURE,
+	SAMPLER_BOUNDARIES,
+	SAMPLER_REFUSALS,
 } from '../../setup.js'
+import { seededRandom } from '@orkestrel/contract'
 import {
 	captureError,
 	createHostileValues,
 	createRecorder,
+	invokeUnchecked,
 	requireValue,
 	waitForDelay,
 } from '@orkestrel/test'
@@ -1710,6 +1720,181 @@ describe('exponentiate', () => {
 		expect(computePower(1023)).toBe(Number.MAX_VALUE / (2 - 2 ** -52))
 		expect(computePower(-1074)).toBe(Number.MIN_VALUE)
 		expect(computePower(1024)).toBeNaN()
+	})
+})
+
+describe('computeTopK', () => {
+	it('orders by logit, highest first, and by id, lowest first, among equal logits', () => {
+		const logits = Float32Array.from([2, 1, 2, 3])
+		expect(Array.from(computeTopK(logits, 3))).toStrictEqual([3, 0, 2])
+		expect(Array.from(computeTopK(logits, 4))).toStrictEqual([3, 0, 2, 1])
+		expect(Array.from(computeTopK(logits, 9))).toStrictEqual([3, 0, 2, 1])
+		expect(Array.from(computeTopK(logits, 1))).toStrictEqual([3])
+	})
+
+	it('reads -0 as 0 and puts Infinity first and -Infinity last', () => {
+		const logits = Float32Array.from([0, Number.NEGATIVE_INFINITY, -0, Number.POSITIVE_INFINITY, 1])
+		expect(Array.from(computeTopK(logits, 5))).toStrictEqual([3, 4, 0, 2, 1])
+		expect(Array.from(computeTopK(logits, 4))).toStrictEqual([3, 4, 0, 2])
+		expect(Array.from(computeTopK(Float32Array.from([-0, 0, -0]), 2))).toStrictEqual([0, 1])
+	})
+
+	it('selects in one pass the ids the full sort orders, at every count to the limit and past it', () => {
+		const random = seededRandom(5)
+		const tied = Float32Array.from({ length: 300 }, () => Math.floor(random() * 6) - 3)
+		const ascending = Float32Array.from({ length: 300 }, (_, index) => index / 8)
+		for (const logits of [tied, ascending]) {
+			const full = Array.from(computeTopK(logits, logits.length))
+			const reference = Array.from(logits.keys()).toSorted(
+				(left, right) => (logits[right] ?? 0) - (logits[left] ?? 0) || left - right,
+			)
+			expect(full).toStrictEqual(reference)
+			for (const count of [1, 2, 7, SAMPLER_SELECTION_LIMIT, SAMPLER_SELECTION_LIMIT + 1, 299]) {
+				expect(Array.from(computeTopK(logits, count))).toStrictEqual(full.slice(0, count))
+			}
+		}
+	})
+
+	it('refuses a count that is not a positive integer with ARGUMENT', () => {
+		for (const count of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+			const refusal = captureError(() => computeTopK(Float32Array.from([1, 2]), count))
+			expect(isLearnError(refusal) && refusal.code).toBe('ARGUMENT')
+		}
+	})
+})
+
+describe('computeSoftmax', () => {
+	it('weighs equal logits equally, and only the listed ids', () => {
+		const logits = Float32Array.from([0, 0, 5])
+		expect(Array.from(computeSoftmax(logits, Uint32Array.from([0, 1]), 1))).toStrictEqual([
+			0.5, 0.5,
+		])
+		expect(Array.from(computeSoftmax(logits, new Uint32Array(0), 1))).toStrictEqual([])
+	})
+
+	it('agrees with a Math.exp softmax within 1e-15 relative error, in the listed order', () => {
+		const random = seededRandom(3)
+		const logits = Float32Array.from({ length: 64 }, () => random() * 40 - 20)
+		const order = Uint32Array.from({ length: 64 }, (_, index) => 63 - index)
+		for (const temperature of [0.3, 1, 2.5]) {
+			const peak = Math.max(...logits)
+			const masses = Array.from(order, (id) => Math.exp(((logits[id] ?? 0) - peak) / temperature))
+			const total = masses.reduce((sum, mass) => sum + mass, 0)
+			const probabilities = computeSoftmax(logits, order, temperature)
+			const worst = masses.reduce(
+				(most, mass, place) =>
+					Math.max(most, Math.abs((probabilities[place] ?? 0) - mass / total) / (mass / total)),
+				0,
+			)
+			expect(worst).toBeLessThan(1e-15)
+		}
+	})
+
+	it('reads an infinite logit as its limit', () => {
+		const order = Uint32Array.from([0, 2, 1])
+		expect(
+			Array.from(
+				computeSoftmax(
+					Float32Array.from([Number.POSITIVE_INFINITY, 0, Number.POSITIVE_INFINITY]),
+					order,
+					1,
+				),
+			),
+		).toStrictEqual([0.5, 0.5, 0])
+		expect(
+			Array.from(
+				computeSoftmax(
+					Float32Array.from([Number.NEGATIVE_INFINITY, 4, Number.NEGATIVE_INFINITY]),
+					Uint32Array.from([1, 0, 2]),
+					1,
+				),
+			),
+		).toStrictEqual([1, 0, 0])
+		expect(
+			Array.from(
+				computeSoftmax(
+					Float32Array.from([Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY]),
+					Uint32Array.from([0, 1]),
+					1,
+				),
+			),
+		).toStrictEqual([0.5, 0.5])
+	})
+})
+
+describe('computeTopP', () => {
+	it('keeps the token whose probability reaches the threshold, and never fewer than one', () => {
+		const logits = new Float32Array(4)
+		const order = Uint32Array.from([0, 1, 2, 3])
+		expect(
+			[0.25, 0.5, 0.75, 0.7500001, 1e-9].map((threshold) => computeTopP(logits, order, threshold)),
+		).toStrictEqual([1, 2, 3, 4, 1])
+	})
+
+	it('keeps every token at a threshold of 1, and when rounding leaves the sum short', () => {
+		const order = Uint32Array.from({ length: 7 }, (_, index) => index)
+		expect(computeTopP(Float32Array.from([1, 0, 0, 0]), Uint32Array.from([0, 1, 2, 3]), 1)).toBe(4)
+		expect(computeTopP(new Float32Array(7), order, 1 - 2 ** -53)).toBe(7)
+	})
+
+	it('weighs only the listed run', () => {
+		const logits = Float32Array.from([3, 2, 1, 1])
+		expect(computeTopP(logits, Uint32Array.from([0, 1]), 0.7)).toBe(1)
+		expect(computeTopP(logits, Uint32Array.from([0, 1, 2, 3]), 0.7)).toBe(2)
+	})
+})
+
+describe('computeDraw', () => {
+	it('lands on the first position whose running sum passes the value', () => {
+		const probabilities = Float64Array.from([0.5, 0.25, 0.25])
+		expect(
+			[0, 0.25, 0.5, 0.6, 0.75, 0.9999].map((value) => computeDraw(probabilities, value)),
+		).toStrictEqual([0, 0, 1, 1, 2, 2])
+		expect(computeDraw(Float64Array.from([2, 1, 1]), 0.6)).toBe(1)
+	})
+
+	it('never lands on a probability of 0, even at the largest draw seededRandom returns', () => {
+		const largest = 1 - 2 ** -32
+		expect(computeDraw(Float64Array.from([0.5, 0, 0.5]), 0.5)).toBe(2)
+		expect(computeDraw(Float64Array.from([1, 0]), largest)).toBe(0)
+		expect(computeDraw(new Float64Array(10).fill(0.1), largest)).toBe(9)
+		expect(computeDraw(Float64Array.from([0.3, 0.7, 0, 0]), largest)).toBe(1)
+	})
+
+	it('returns -1 when no position is reached', () => {
+		expect(computeDraw(new Float64Array(0), 0.5)).toBe(-1)
+		expect(computeDraw(new Float64Array(2), 0.5)).toBe(-1)
+		expect(computeDraw(Float64Array.from([1]), 1)).toBe(-1)
+		expect(computeDraw(Float64Array.from([1]), Number.NaN)).toBe(-1)
+	})
+})
+
+describe('checkSamplerOptions', () => {
+	it('admits options at the edges of their ranges, and absent options', () => {
+		for (const options of SAMPLER_BOUNDARIES)
+			expect(() => checkSamplerOptions(options)).not.toThrow()
+	})
+
+	it.each(SAMPLER_REFUSALS)(
+		'refuses %s with ARGUMENT, holding every faulty option in its context',
+		(_name, options, keys) => {
+			const refusal = captureError(() => invokeUnchecked(undefined, checkSamplerOptions, [options]))
+			expect(isLearnError(refusal) && refusal.code).toBe('ARGUMENT')
+			expect(isLearnError(refusal) && refusal.context).toStrictEqual(
+				Object.fromEntries(keys.map((key) => [key, options[key]])),
+			)
+		},
+	)
+
+	it('names each value, or its type when it is not a number', () => {
+		const refusal = captureError(() =>
+			invokeUnchecked(undefined, checkSamplerOptions, [
+				{ temperature: '0.8', topK: 0, seed: 2 ** 32 },
+			]),
+		)
+		expect(isLearnError(refusal) && refusal.message).toBe(
+			'A sampler refuses its options: temperature is of type string, not a finite number of at least 0; topK is 0, not a positive integer; seed is 4294967296, not an integer from 0 to 4294967295.',
+		)
 	})
 })
 
