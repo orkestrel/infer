@@ -83,3 +83,6 @@
 | 2026-11-20 | User: the definition of a finished learn and train, and its order (decisions, Llama generation, compressed files, Qwen3.5 text, hosts, fine-tuning, the rest of Qwen3.5) | `user` | `ROADMAP.md`, `tenets.md` |
 | 2026-11-20 | The study read, the register round, and the rare-class stop | Orchestrator, through the host lane; sets by the agent session's lanes | `888ee8e`, `713e0af` |
 | 2026-11-20 | Adopting scaffold 0.0.145 and the wave in learn and train | Orchestrator, through the host lane | `9e2522d`, train `dd301bd` |
+| 2026-11-20 | Debrief: the instruction-set audit, subjective lane | `reviewer`, Claude Fable 5.2 (read-only consultation; Astra dark) | `.orkestrel/debrief.md` |
+| 2026-11-20 | Debrief: the instruction-set audit, objective lane | `reviewer` assigned the objective lane, Claude Sonnet 5.5 (Astra dark) | `.orkestrel/debrief.md` |
+| 2026-11-20 | U17: promoting the settling probes into gated tests | `opus`, Claude Opus 5.5 (Astra dark) | pending |
