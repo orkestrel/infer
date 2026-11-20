@@ -16,7 +16,7 @@ The user's standing directives for this campaign, ruled on 2026-11-19.
   - The runtime is `@orkestrel/learn`, and the training package is `@orkestrel/train`.
   - Entity names follow `.claude/rules/names.md`, settled at the types unit.
 - **The fleet's conventions bind where no rule is written,** by the user's direction of 2026-11-20 ("look at how we do in other packages, make sure you are following our conventions"). Read the installed `@orkestrel` packages before ruling on a shape.
-  - **Constructors take an options object.** An entity class takes one `{Entity}Options` object, after at most one primary input or dependency, and its factory takes the same options: `new Template(options)` and `createTemplate(options)`, `new Agent(provider, options?)`. A value class over one input takes that input alone, as `new MemorySource(bytes)` does.
+  - **Constructors take an options object.** Scaffold made this a rule at the user's direction: `.claude/rules/patterns.md` § Options (scaffold `394aa6956`, in the next release).
 - **Dependencies.** Add any `@orkestrel` package a unit needs. Any other npm package still needs the user's word.
 - **The side packages stay light.** `reason`, `interpret`, `qualifier`, and `rater` stay consumer-side, never central.
 - **The finished pair, ruled on 2026-11-20.** `ROADMAP.md` in `@orkestrel/learn` and in `@orkestrel/train` is the sequenced definition of finished: decisions, then text generation on Llama, compressed files, Qwen3.5's text model, each host at full strength on its own and together, fine-tuning with adapters, and then the rest of Qwen3.5. Every item holds these standing rules:
