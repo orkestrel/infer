@@ -179,3 +179,33 @@ Read on 2026-11-19 from Hugging Face's `config.json`, the file tree, and `model.
 - **This host:**
   - Ollama 0.32.15 is installed, and its store holds no `0.8b` tag;
   - scoop offers `llama.cpp-cpu` b12445.
+
+## The fresh read (2026-11-20)
+
+This is the exit criterion's read on a fresh, sealed, labelled corpus. The agent session drew it and labelled it.
+- **Rows:** 500 ABCD (425 customer and 75 agent turns) from E1's held-out dialogs, by E1's split hash, and 300 Taskmaster-1 user turns. Every E1 text is excluded.
+- **Labels:** two Haiku passes in shuffled orders, with a third on disagreement. 16 rows stay `unclear`. On 100 blind E1 controls, Haiku matched E1's truth on 84 of 93 (0.903).
+- **Sealed:** with a SHA-256 manifest (`agent/tmp/thresholds/fresh/SHA256SUMS`).
+
+**The deployment head was trained before the labels were read.** It's the weighted 7-way category head at depth 18, bound to agent's verbatim `LEDGER_QUESTIONS.category`, on all 2,770 E1 train and calibration rows, with the trainer's defaults (L2 0.1 by inner cross-validation).
+- **File:** `af523aa9…f43c8a.gguf`.
+- **Cross-validated correction AUC:** 0.936.
+
+Learn's answers on all 800 rows were fixed (`fresh-learn.jsonl`, digest `e7426cca…`) before "HEADS TRAINED" unsealed the labels. The single cutoff is E1's classifier, run unchanged on the fresh rows; it reproduced its saved E1 answers 1,000 of 1,000.
+
+**Readings on 775 scored rows,** with `unclear` excluded (25, counting both labelers' unclear rows):
+
+| Measure | learn | E1 classifier | keyword floor | majority (fact) |
+| --- | --- | --- | --- | --- |
+| Agreement at the classifier's coverage, 379 rows | 97.63% | 93.40% | 68.07% | 37.20% |
+| Agreement on every row | 83.61% | 77.55% (top choice) | 61.03% | 38.71% |
+| Macro recall, every row | 0.476 | 0.414 | 0.310 | |
+
+- **By family, on every row:** ABCD 86.89% against 80.53%; Taskmaster 78.05% against 72.47%. Both conditions pass in each family.
+- **The arm's policy v1** (keep at 0.65 or more, refer correction): learn keeps 80.9% at 90.75% right.
+
+**Corrections, the exit criterion's second condition:**
+- 11 fresh corrections. At the study's 0.5, learn kept 0, the classifier 0, and the keyword floor 5 (19 false).
+- `tev1` at 0.5 waits for the user's daemon in the morning. The condition fails if `tev1` keeps any.
+- **Post hoc** (no cutoff chosen from fresh labels): learn's fresh correction AUC is 0.824. The corrections rank 4, 8, 15, 23, 37, 69, 99, 109, 193, 352, and 635 of 775. At the training operating table's cutoffs, learn catches 4 of 11 at 0.0525 (19 false) and 5 at 0.0336 (33 false). That's no better than the keyword floor.
+- The ranking carries signal, but the calibrated probability never reaches 0.5. This is the rare-class stop's trigger: "a fresh read that misses while its AUC shows signal: open adapters".
