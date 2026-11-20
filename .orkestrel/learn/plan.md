@@ -200,6 +200,13 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
 - **2026-11-20, overnight, at the user's word** (relayed through the scaffold thread and read there): learn resumed to finish the Llama baseline. Current pins are kept.
   - Train dropped its unused abort and codec dependencies (train `7127f21`; audit X1).
   - **Exit criterion, the latency half:** one judge call at the admitted limit of 128 tokens, depth 18, with 2 heads on 15 Node workers, reads p50 150.5 ms and p99 169.8 ms over 101 calls, against the 450 ms bar (learn `3987228` through train's pin; `train/tmp/probes/limit`).
+- **2026-11-20, the fresh read and the arm.**
+  - **The fresh read** (`research/probes.md` § The fresh read): on 775 sealed rows, learn reads 97.63% at the single-cutoff classifier's coverage against its 93.40%, and 83.61% on every row against 77.55%, above the keyword and majority floors in both families. Corrections: 0 of 11 at 0.5, with `tev1` open until the user's daemon is up; post hoc AUC 0.824.
+  - **The consumer arm** (the agent session's rehearsal, a no-model run): agent's memory triage answered through `LearnJudge` in-process, with `JudgeInterface` unchanged, 0 faults, and `first` p50 160 ms. But the E1-trained head collapses to `fact` on the study's long synthetic desk briefings (134 of 134), so the quality doesn't transfer. No live 4B run was spent.
+  - **For the user's morning decision:**
+    - the correction miss: the rare-class stop's trigger, adapters;
+    - the arm's domain shift: length-bounded triage at 128, sentence-level reading, or in-domain training data;
+    - the morning's `tev1` and Mica columns.
 - **Next action:** the audit's fix units (learn, then train), then one fresh re-audit lane on L7, L9, O1, and X1. Then the consumer arm and the fresh read (D4), the adoption wave, and the publish.
 
 ## Sequence
