@@ -137,6 +137,7 @@ import {
 	computeMemoryLayout,
 	computeMemoryLength,
 	computeRotaryTable,
+	computeSharedPrefix,
 	computeSignature,
 	HEAD_TENSORS,
 	matchesHeadLabels,
@@ -2259,7 +2260,8 @@ describe('forward helpers', () => {
 			normed: 4096,
 			gated: 5120,
 			product: 8192,
-			length: 13376,
+			logits: 9728,
+			length: 13640,
 		})
 	})
 
@@ -2282,12 +2284,13 @@ describe('forward helpers', () => {
 		).not.toThrow()
 	})
 
-	it('sizes the memory without laying out a block: the activation rows end where the layout ends', () => {
+	it('sizes the memory without laying out a block: the logits row follows the activation rows and ends where the layout ends', () => {
 		for (const architecture of [TINY_ARCHITECTURE, SMOLLM_ARCHITECTURE, TEST_ARCHITECTURE]) {
 			for (const limit of [1, 16, 128]) {
 				const layout = computeMemoryLayout(architecture, limit)
+				expect(layout.logits).toBe(layout.product + limit * architecture.width)
 				expect(computeMemoryLength(architecture, limit)).toBe(
-					layout.activations + layout.product + limit * architecture.width,
+					layout.activations + layout.logits + architecture.vocabulary,
 				)
 				expect(layout.length).toBe(computeMemoryLength(architecture, limit))
 			}
@@ -2436,6 +2439,25 @@ describe('forward helpers', () => {
 		}
 		expect(yielded.some((count) => count > 0)).toBe(true)
 		expect(timed).toStrictEqual(windows.map(() => 0))
+	})
+})
+
+describe('computeSharedPrefix', () => {
+	it('counts the leading tokens two sequences share, in either order, without changing them', () => {
+		const cached = Object.freeze([1, 4093, 198, 504])
+		for (const [other, shared] of [
+			[[1, 4093, 198, 504], 4],
+			[[1, 4093, 198, 504, 77], 4],
+			[[1, 4093], 2],
+			[[1, 4093, 32], 2],
+			[[2, 4093, 198, 504], 0],
+			[[], 0],
+		] as const) {
+			expect(computeSharedPrefix(cached, other)).toBe(shared)
+			expect(computeSharedPrefix(other, cached)).toBe(shared)
+		}
+		expect(computeSharedPrefix([], [])).toBe(0)
+		expect(cached).toStrictEqual([1, 4093, 198, 504])
 	})
 })
 

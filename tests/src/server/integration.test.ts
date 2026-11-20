@@ -16,10 +16,12 @@ import {
 	buildTinyWeights,
 	computeParity,
 	computeReferenceFeature,
+	computeReferenceLogits,
 	computeRelativeError,
 	JUDGE_QUESTIONS,
 	matchesBits,
 	PARITY_DIGEST,
+	PREDICT_STEPS,
 	TINY_ARCHITECTURE,
 } from '../../setup.js'
 
@@ -67,6 +69,19 @@ describe('a backbone and a judge over Node worker threads', async () => {
 				computeRelativeError(
 					computeReferenceFeature(weights, TINY_ARCHITECTURE, tokens, 3),
 					await fast.embed(tokens, 3),
+				),
+			).toBeLessThan(1e-5)
+		}
+	})
+
+	it('predicts every step over the cache to the bits of the serial executor in the strict mode, and within 1e-5 of the independent forward in the fast mode', async () => {
+		const weights = buildTinyWeights()
+		for (const [tokens] of PREDICT_STEPS) {
+			expect(matchesBits(await threaded.predict(tokens), await serial.predict(tokens))).toBe(true)
+			expect(
+				computeRelativeError(
+					computeReferenceLogits(weights, TINY_ARCHITECTURE, tokens),
+					await fast.predict(tokens),
 				),
 			).toBeLessThan(1e-5)
 		}

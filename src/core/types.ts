@@ -467,8 +467,9 @@ export interface BlockLayout {
  * the activations at `activations`. The activation members count from `activations`, `limit` rows
  * each: `projected` holds the fused projection rows the executor's `attend` reads, `attended` the
  * rows it writes, `residual` the residual stream, `normed` the normalized rows and each projection's
- * output, `gated` the gate and up rows, and `product` the gated product rows. `length` is the number
- * of 32-bit elements the memory holds.
+ * output, `gated` the gate and up rows, and `product` the gated product rows. `logits` follows them,
+ * one row of `vocabulary` elements holding the next-token logits. `length` is the number of 32-bit
+ * elements the memory holds.
  *
  * @example
  * ```ts
@@ -497,6 +498,8 @@ export interface MemoryLayout {
 	readonly gated: number
 	/** Holds the offset, from the activations, of the gated product rows. */
 	readonly product: number
+	/** Holds the offset, from the activations, of the next-token logits row. */
+	readonly logits: number
 	/** Holds the number of 32-bit elements the memory holds. */
 	readonly length: number
 }
@@ -772,7 +775,7 @@ export interface BackboneOptions {
 }
 
 /**
- * Embeds token states with a loaded base file, frozen.
+ * Embeds token states and predicts next-token logits with a loaded base file, frozen.
  *
  * @remarks
  * A backbone is created loaded: its creation reads the base through a byte source, digests it, lays
@@ -780,7 +783,14 @@ export interface BackboneOptions {
  * unloaded one. `embed` runs a cold forward over the state's tokens alone, stops after `depth`
  * decoder blocks, applies the final normalization, and mean-pools the tokens into one feature of
  * `architecture.dimension` elements. It refuses a state above `limit` or a depth past
- * `architecture.layers` with the `ARGUMENT` code. `destroy` releases the executor's threads.
+ * `architecture.layers` with the `ARGUMENT` code. `predict` runs every block and projects the last
+ * token through the tied output embedding into `architecture.vocabulary` logits.
+ *
+ * The backbone keeps the token list its key-value cache holds. A `predict` reuses the longest prefix
+ * its sequence shares with that list, short of the last token, and runs the forward over the rest
+ * alone; an `embed` keeps the prefix its state shares with the list and drops the rest. In the strict
+ * mode the cache never changes a `predict` result's bits. Calls run one at a time, in the order they
+ * arrive. `destroy` releases the executor's threads.
  *
  * @example
  * ```ts
@@ -798,7 +808,7 @@ export interface BackboneInterface {
 	readonly tokenizer: TokenizerInterface
 	/** True if the kernel runs the strict mode; false otherwise. */
 	readonly strict: boolean
-	/** Holds the most state tokens one `embed` admits. */
+	/** Holds the most tokens one `embed` or `predict` reads. */
 	readonly limit: number
 	/**
 	 * Embeds one state at a feature depth.
@@ -809,6 +819,25 @@ export interface BackboneInterface {
 	 * @returns A fresh feature of `architecture.dimension` elements
 	 */
 	embed(tokens: readonly number[], depth: number, signal?: AbortSignal): Promise<Float32Array>
+	/**
+	 * Predicts the next-token logits for a sequence, reusing the longest prefix the cache holds.
+	 *
+	 * @remarks
+	 * Rejects with the `FORMAT` code for a base that stores its own output projection,
+	 * `output.weight`, and with the `ARGUMENT` code for an empty sequence, one above `limit`, or an id
+	 * outside the vocabulary.
+	 *
+	 * @param tokens - The sequence's token ids, at least 1 and at most `limit`
+	 * @param signal - Cancels the forward; it then rejects with the `ABORT` code
+	 * @returns A fresh array of `architecture.vocabulary` logits, the score of each token after `tokens`
+	 *
+	 * @example
+	 * ```ts
+	 * const logits = await backbone.predict(backbone.tokenizer.encode('The capital of France is'))
+	 * logits.length === backbone.architecture.vocabulary // true
+	 * ```
+	 */
+	predict(tokens: readonly number[], signal?: AbortSignal): Promise<Float32Array>
 	/** Releases the executor's threads and the memory. */
 	destroy(): Promise<void>
 }

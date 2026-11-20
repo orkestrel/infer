@@ -2093,6 +2093,48 @@ export function rankToken(logits: Float64Array, token: number): number {
 }
 
 /**
+ * Lists the sequences one backbone predicts in turn to meet each state its cache can hold, each with
+ * the number of tokens its forward runs after the steps before it: an empty cache, an extension, a
+ * shorter prefix, a sequence that diverges inside the cached one, the same sequence, one that
+ * diverges at the first token and fills a 12-token limit, and a shorter prefix of that. A sequence
+ * the cache holds whole runs its last token again.
+ */
+export const PREDICT_STEPS: ReadonlyArray<readonly [tokens: readonly number[], forwarded: number]> =
+	Object.freeze([
+		[[72, 101, 108, 108, 111], 5],
+		[[72, 101, 108, 108, 111, 32, 119], 2],
+		[[72, 101, 108], 1],
+		[[72, 101, 200, 33, 17], 3],
+		[[72, 101, 200, 33, 17], 1],
+		[[263, 0, 5, 200, 33, 17, 90, 1, 2, 3, 4, 5], 12],
+		[[263, 0, 5], 1],
+	])
+
+/**
+ * Computes the next-token logits of a sequence from the independent double-precision forward: the
+ * last token's final-normalized state after every block, through the tied embedding, rounded to
+ * single precision.
+ *
+ * @param weights - The weights `buildTinyWeights` built
+ * @param architecture - The decoder's shape
+ * @param tokens - The sequence's token ids
+ * @returns Each token's logit, by id
+ */
+export function computeReferenceLogits(
+	weights: ReadonlyMap<string, Float32Array<ArrayBuffer>>,
+	architecture: Architecture,
+	tokens: readonly number[],
+): Float32Array<ArrayBuffer> {
+	const states = computeReferenceStates(weights, architecture, tokens, architecture.layers)
+	return Float32Array.from(
+		computeLogits(
+			readTinyTensor(weights, 'model.embed_tokens.weight'),
+			requireValue(states.at(-1), 'a last state'),
+		),
+	)
+}
+
+/**
  * Cuts text to a prefix that encodes to exactly `length` tokens, by decoding nearby token prefixes
  * and keeping the first that encodes back to that length.
  *

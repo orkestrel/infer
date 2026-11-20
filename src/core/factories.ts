@@ -18,6 +18,7 @@ import {
 	BACKBONE_LIMIT,
 	GGUF_KEYS,
 	KERNEL_PAGES,
+	LLAMA_TENSORS,
 	MEMORY_PAGE,
 	THREAD_STATUS_SLOTS,
 	TOKEN_TYPES,
@@ -210,6 +211,9 @@ export function createThreadDeadline(
  * the declared count, and `computeMemoryLength` sizes the memory before `computeMemoryLayout` lays it
  * out, so a hostile layer count costs no more than the file's own header.
  *
+ * A base that stores its own output projection, `output.weight`, loads and embeds; its backbone's
+ * `predict` refuses with the `FORMAT` code, because the forward projects through the embedding.
+ *
  * @param source - The base file's bytes
  * @param executor - An executor that has not started, which runs the forward's kernels
  * @param options - The kernel mode, the state limit, and the load's signal
@@ -279,7 +283,9 @@ export async function createBackbone(
 		await executor.destroy()
 		throw error
 	}
-	return new Backbone(context, executor, digest, tokenizer)
+	const output = LLAMA_TENSORS['lm_head.weight']
+	const tied = !header.tensors.some((tensor) => tensor.name === output)
+	return new Backbone(context, executor, digest, tokenizer, tied)
 }
 
 /**

@@ -5088,7 +5088,8 @@ export function wrapThreadError(
  * each block's attention gain, fused projection, output matrix, feed-forward gain, fused gate and
  * up matrix, and down matrix, then the final gain. The cache and the activations sit where
  * `computeCacheOffset` and `computeActivationOffset` place them, and the activation rows follow
- * the order `MemoryLayout` names, `limit` rows each.
+ * the order `MemoryLayout` names, `limit` rows each, then the one logits row of `vocabulary`
+ * elements.
  *
  * @param architecture - The decoder's shape
  * @param limit - The most state tokens one forward admits
@@ -5139,6 +5140,7 @@ export function computeMemoryLayout(architecture: Architecture, limit: number): 
 		normed,
 		gated,
 		product,
+		logits: product + limit * width,
 		length: computeMemoryLength(architecture, limit),
 	}
 }
@@ -5150,8 +5152,9 @@ export function computeMemoryLayout(architecture: Architecture, limit: number): 
  * @remarks
  * Equals the `length` of `computeMemoryLayout` for the same arguments: the activation offset, then
  * `limit` rows each of the fused projection, the attention output, the residual, the normalized
- * input, the fused gate and up product, and the gated product. A caller reads it to refuse a shape
- * that passes one WebAssembly memory before it builds anything per layer.
+ * input, the fused gate and up product, and the gated product, then one logits row of `vocabulary`
+ * elements. A caller reads it to refuse a shape that passes one WebAssembly memory before it builds
+ * anything per layer.
  *
  * @param architecture - The decoder's shape
  * @param limit - The most state tokens one forward admits
@@ -5163,12 +5166,13 @@ export function computeMemoryLayout(architecture: Architecture, limit: number): 
  * ```
  */
 export function computeMemoryLength(architecture: Architecture, limit: number): number {
-	const { dimension, width } = architecture
+	const { dimension, width, vocabulary } = architecture
 	return (
 		computeActivationOffset(architecture, limit) +
 		limit * computeProjection(architecture) +
 		3 * limit * dimension +
-		3 * limit * width
+		3 * limit * width +
+		vocabulary
 	)
 }
 
@@ -5308,13 +5312,14 @@ export function writeWeights(
  * Refuses a forward the backbone cannot run, with the `ARGUMENT` code.
  *
  * @remarks
- * A state holds 1 to `limit` tokens, each a safe integer from 0 to below `architecture.vocabulary`,
- * and the depth is an integer from 1 to `architecture.layers`.
+ * A forward reads 1 to `limit` tokens, each a safe integer from 0 to below
+ * `architecture.vocabulary`, and the depth is an integer from 1 to `architecture.layers`. A
+ * `predict` checks its sequence at the depth `architecture.layers`, because it runs every block.
  *
- * @param tokens - The state's token ids
+ * @param tokens - The forward's token ids
  * @param depth - The number of decoder blocks to run
  * @param architecture - The decoder's shape
- * @param limit - The most state tokens one forward admits
+ * @param limit - The most tokens one forward admits
  *
  * @example
  * ```ts
@@ -5328,7 +5333,7 @@ export function checkForward(
 	limit: number,
 ): void {
 	if (tokens.length === 0 || tokens.length > limit) {
-		throw new LearnError(`A state holds 1 to ${limit} tokens; this one holds ${tokens.length}.`, {
+		throw new LearnError(`A forward reads 1 to ${limit} tokens; this one holds ${tokens.length}.`, {
 			code: 'ARGUMENT',
 			context: { tokens: tokens.length, limit },
 		})
@@ -5338,7 +5343,7 @@ export function checkForward(
 	)
 	if (outside >= 0) {
 		throw new LearnError(
-			`Token ${outside} of the state is no id of the ${architecture.vocabulary}-token vocabulary.`,
+			`Token ${outside} of the forward is no id of the ${architecture.vocabulary}-token vocabulary.`,
 			{ code: 'ARGUMENT', context: { index: outside } },
 		)
 	}
@@ -5348,6 +5353,27 @@ export function checkForward(
 			{ code: 'ARGUMENT', context: { depth, layers: architecture.layers } },
 		)
 	}
+}
+
+/**
+ * Computes the number of leading tokens two token sequences share.
+ *
+ * @remarks
+ * The backbone reads it against the token list its key-value cache holds: a `predict` reuses that
+ * many cached positions, short of its last token, and an `embed` keeps that many.
+ *
+ * @param one - One sequence
+ * @param two - The other sequence
+ * @returns The length of their longest common prefix, from 0 to the shorter sequence's length
+ *
+ * @example
+ * ```ts
+ * computeSharedPrefix([1, 4093, 198, 504], [1, 4093, 32]) // 2
+ * ```
+ */
+export function computeSharedPrefix(one: readonly number[], two: readonly number[]): number {
+	const index = one.findIndex((token, position) => token !== two[position])
+	return index < 0 ? Math.min(one.length, two.length) : index
 }
 
 /**

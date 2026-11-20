@@ -1,15 +1,29 @@
 import type { BackboneInterface } from '@src/core'
-import { captureError } from '@orkestrel/test'
-import { digestBytes, createBackbone, MemorySource, SerialExecutor, yieldTurn } from '@src/core'
+import { captureError, requireValue } from '@orkestrel/test'
+import {
+	digestBytes,
+	createBackbone,
+	importBase,
+	MemorySource,
+	SerialExecutor,
+	yieldTurn,
+} from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
+	buildConfigJSON,
+	buildFixtureEntries,
+	buildFixtureOutput,
+	buildSafetensors,
 	buildTinyBase,
 	buildTinyWeights,
+	buildTokenizerJSON,
 	computeReferenceFeature,
+	computeReferenceLogits,
 	computeReferenceStates,
 	computeRelativeError,
 	createRecordingExecutor,
 	matchesBits,
+	PREDICT_STEPS,
 	TINY_ARCHITECTURE,
 } from '../../../setup.js'
 
@@ -20,6 +34,17 @@ const STATES: ReadonlyArray<readonly number[]> = [
 	[72, 101, 108, 108, 111],
 	[263, 0, 5, 200, 33, 17, 90],
 ]
+// The importer fixture's 8-wide, 1-block decoder, with its output projection tied and untied.
+const TIED = importBase(
+	buildSafetensors(buildFixtureEntries('F32')),
+	buildTokenizerJSON(),
+	buildConfigJSON({ tie_word_embeddings: true }),
+)
+const UNTIED = importBase(
+	buildSafetensors([...buildFixtureEntries('F32'), buildFixtureOutput('F32')]),
+	buildTokenizerJSON(),
+	buildConfigJSON({ tie_word_embeddings: false }),
+)
 
 describe('Backbone', () => {
 	it('loads the base it was given: its digest, its shape, its tokenizer, and its mode', async () => {
@@ -234,5 +259,220 @@ describe('Backbone', () => {
 				executor.multiply({ weight: 0, rows: 1, columns: 4, input: 0, output: 0, count: 1 }),
 			),
 		).toMatchObject({ code: 'DESTROYED' })
+	})
+
+	it('predicts the logits of the independent forward within 1e-5 in both modes, and not those of the sequence without its last token', async () => {
+		for (const strict of [true, false]) {
+			const backbone = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+				strict,
+				limit: 16,
+			})
+			onTestFinished(() => backbone.destroy())
+			for (const tokens of STATES) {
+				const logits = await backbone.predict(tokens)
+				expect(logits).toHaveLength(TINY_ARCHITECTURE.vocabulary)
+				expect(
+					computeRelativeError(computeReferenceLogits(WEIGHTS, TINY_ARCHITECTURE, tokens), logits),
+				).toBeLessThan(1e-5)
+			}
+			const tokens = STATES[2] ?? []
+			expect(
+				computeRelativeError(
+					computeReferenceLogits(WEIGHTS, TINY_ARCHITECTURE, tokens.slice(0, -1)),
+					await backbone.predict(tokens),
+				),
+			).toBeGreaterThan(1e-3)
+		}
+	})
+
+	it('predicts the bits of a fresh backbone whatever the cache holds: nothing, a prefix, a longer sequence, a divergent one, or the same one', async () => {
+		const cold = await Promise.all(
+			PREDICT_STEPS.map(async ([tokens]) => {
+				const fresh = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+					strict: true,
+					limit: 12,
+				})
+				onTestFinished(() => fresh.destroy())
+				return fresh.predict(tokens)
+			}),
+		)
+		const backbone = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+			strict: true,
+			limit: 12,
+		})
+		onTestFinished(() => backbone.destroy())
+		for (const [index, [tokens]] of PREDICT_STEPS.entries()) {
+			const logits = await backbone.predict(tokens)
+			expect(matchesBits(logits, requireValue(cold[index], `cold step ${index}`))).toBe(true)
+		}
+		expect(matchesBits(cold[0] ?? new Float32Array(), cold[1] ?? new Float32Array())).toBe(false)
+	})
+
+	it('runs every block over the tokens after the cached prefix alone, then projects the last one through the embedding', async () => {
+		const recording = createRecordingExecutor(new SerialExecutor())
+		const backbone = await createBackbone(new MemorySource(BASE), recording.executor, {
+			strict: true,
+			limit: 12,
+		})
+		onTestFinished(() => backbone.destroy())
+		for (const [tokens, forwarded] of PREDICT_STEPS) {
+			const before = recording.multiplies.count
+			await backbone.predict(tokens)
+			const commands = recording.multiplies.calls.slice(before).map(([command]) => command)
+			expect(commands).toHaveLength(4 * TINY_ARCHITECTURE.layers + 1)
+			expect(commands.slice(0, -1).every((command) => command.count === forwarded)).toBe(true)
+			expect(commands.at(-1)).toMatchObject({
+				weight: 0,
+				rows: TINY_ARCHITECTURE.vocabulary,
+				columns: TINY_ARCHITECTURE.dimension,
+				count: 1,
+			})
+		}
+	})
+
+	it('rejects an aborted predict with ABORT and its reason, and claims no cache row the aborted forward left unfinished', async () => {
+		const reason = new Error('stop')
+		const head = [72, 101, 108, 108, 111]
+		// Each pair is a sequence whose predict aborts after its first block and the one predicted next:
+		// one that diverges inside the cached sequence, then the cached one; and an extension, then itself.
+		for (const [aborted, next] of [
+			[[72, 101, 200, 33], head],
+			[
+				[...head, 32, 119, 104],
+				[...head, 32, 119, 104],
+			],
+		] as const) {
+			const controller = new AbortController()
+			const recording = createRecordingExecutor(new SerialExecutor(), (count) => {
+				if (count === 4 * TINY_ARCHITECTURE.layers + 2) controller.abort(reason)
+			})
+			const backbone = await createBackbone(new MemorySource(BASE), recording.executor, {
+				strict: true,
+				limit: 12,
+			})
+			onTestFinished(() => backbone.destroy())
+			const fresh = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+				strict: true,
+				limit: 12,
+			})
+			onTestFinished(() => fresh.destroy())
+			await backbone.predict(head)
+			await expect(backbone.predict(aborted, controller.signal)).rejects.toMatchObject({
+				code: 'ABORT',
+				cause: reason,
+			})
+			expect(recording.multiplies.count).toBe(4 * TINY_ARCHITECTURE.layers + 5)
+			expect(matchesBits(await backbone.predict(next), await fresh.predict(next))).toBe(true)
+		}
+		const backbone = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+			limit: 12,
+		})
+		onTestFinished(() => backbone.destroy())
+		await expect(backbone.predict([1, 2], AbortSignal.abort(reason))).rejects.toMatchObject({
+			code: 'ABORT',
+			cause: reason,
+		})
+	})
+
+	it('keeps every predict and every embed at the bits of a fresh backbone when the two interleave', async () => {
+		const head = [72, 101, 108, 108, 111]
+		const fresh = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+			strict: true,
+			limit: 12,
+		})
+		onTestFinished(() => fresh.destroy())
+		const backbone = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+			strict: true,
+			limit: 12,
+		})
+		onTestFinished(() => backbone.destroy())
+		await backbone.predict(head)
+		// Each step embeds a state, then predicts a sequence that reuses the cached prefix: a state that
+		// diverges inside the cached sequence at depth 1, one that extends it, and one that shares nothing.
+		for (const [state, depth, sequence] of [
+			[[72, 101, 200, 33, 17, 90], 1, [...head, 32]],
+			[[...head, 32, 119], 3, [...head, 32, 119]],
+			[[263], 2, head],
+		] as const) {
+			const feature = await backbone.embed(state, depth)
+			expect(matchesBits(feature, await fresh.embed(state, depth))).toBe(true)
+			expect(matchesBits(await backbone.predict(sequence), await fresh.predict(sequence))).toBe(
+				true,
+			)
+		}
+	})
+
+	it('runs concurrent predict and embed calls one at a time, each to its own result in a fresh array', async () => {
+		const fresh = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+			strict: true,
+			limit: 16,
+		})
+		onTestFinished(() => fresh.destroy())
+		const alone = [
+			await fresh.predict(STATES[1] ?? []),
+			await fresh.embed(STATES[2] ?? [], 3),
+			await fresh.predict(STATES[2] ?? []),
+			await fresh.embed(STATES[1] ?? [], 2),
+			await fresh.predict(STATES[0] ?? []),
+		]
+		const backbone = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+			strict: true,
+			limit: 16,
+		})
+		onTestFinished(() => backbone.destroy())
+		const together = await Promise.all([
+			backbone.predict(STATES[1] ?? []),
+			backbone.embed(STATES[2] ?? [], 3),
+			backbone.predict(STATES[2] ?? []),
+			backbone.embed(STATES[1] ?? [], 2),
+			backbone.predict(STATES[0] ?? []),
+		])
+		expect(
+			together.map((result, index) => matchesBits(result, alone[index] ?? new Float32Array())),
+		).toStrictEqual([true, true, true, true, true])
+		expect(matchesBits(alone[0] ?? new Float32Array(), alone[4] ?? new Float32Array())).toBe(false)
+	})
+
+	it('admits a sequence at the limit and refuses one past it, an empty one, and an id outside the vocabulary with ARGUMENT', async () => {
+		const backbone = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+			limit: 4,
+		})
+		onTestFinished(() => backbone.destroy())
+		expect(await backbone.predict([1, 2, 3, 263])).toHaveLength(TINY_ARCHITECTURE.vocabulary)
+		for (const tokens of [[1, 2, 3, 4, 5], [], [264], [-1], [1.5], [Number.NaN]]) {
+			await expect(backbone.predict(tokens)).rejects.toMatchObject({ code: 'ARGUMENT' })
+		}
+	})
+
+	it('refuses predict on a base that stores its own output projection with FORMAT, and embeds with it', async () => {
+		const untied = await createBackbone(new MemorySource(UNTIED), new SerialExecutor(), {
+			limit: 4,
+		})
+		onTestFinished(() => untied.destroy())
+		await expect(untied.predict([1, 2])).rejects.toMatchObject({
+			code: 'FORMAT',
+			context: { name: 'output.weight' },
+		})
+		expect(await untied.embed([1, 2], 1)).toHaveLength(8)
+		const tied = await createBackbone(new MemorySource(TIED), new SerialExecutor(), { limit: 4 })
+		onTestFinished(() => tied.destroy())
+		expect(await tied.predict([1, 2])).toHaveLength(264)
+	})
+
+	it('stops a predict in flight at its next block, then refuses the queued one and every later call with DESTROYED', async () => {
+		const recording = createRecordingExecutor(new SerialExecutor())
+		const backbone = await createBackbone(new MemorySource(BASE), recording.executor, {
+			limit: 16,
+		})
+		const stopped = backbone.predict(STATES[2] ?? []).catch((error: unknown) => error)
+		const queued = backbone.predict(STATES[1] ?? []).catch((error: unknown) => error)
+		await yieldTurn()
+		expect(recording.multiplies.count).toBe(4)
+		await backbone.destroy()
+		for (const error of [await stopped, await queued]) {
+			expect(error).toMatchObject({ code: 'DESTROYED' })
+		}
+		expect(recording.multiplies.count).toBe(4)
+		await expect(backbone.predict([1])).rejects.toMatchObject({ code: 'DESTROYED' })
 	})
 })

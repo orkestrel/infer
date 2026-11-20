@@ -8,6 +8,7 @@ import type {
 	MemoryLayout,
 	TokenizerInterface,
 } from '../types.js'
+import { LLAMA_TENSORS } from '../constants.js'
 import { LearnError } from '../errors.js'
 import {
 	checkForward,
@@ -16,27 +17,38 @@ import {
 	computeMemoryLayout,
 	computeProjection,
 	computeRotaryTable,
+	computeSharedPrefix,
+	renderQuoted,
 	yieldTurn,
 } from '../helpers.js'
 
 /**
- * Embeds token states with a Llama base whose weights an executor's memory holds, frozen.
+ * Embeds token states and predicts next-token logits with a Llama base whose weights an executor's
+ * memory holds, frozen.
  *
  * @remarks
  * `createBackbone` loads the base and starts the executor, then constructs this class over the
- * executor's context, so the class is reached through that factory. Each `embed` runs a cold
- * forward over the state's tokens at positions 0 onward: per block, the attention normalization,
- * the fused projection, the rotation of each query and key head's adjacent pairs, the cached keys
- * and values, the attention pass, the output projection, the residual sum, the feed-forward
- * normalization, the fused gate and up projection, the SiLU gate, the down projection, and the
- * residual sum. It stops after `depth` blocks, applies the final normalization to each token, and
- * averages the tokens. The executor runs the projections, the attention pass, and the SiLU gate,
- * whose exponential is `exponentiate` in the strict mode and `Math.exp` in the fast mode; the
- * calling thread runs the rest in double precision, storing each element in single precision. Both
- * modes read the rotary table `computeRotaryTable` builds with the host's `Math.cos` and `Math.sin`.
+ * executor's context, so the class is reached through that factory. A forward runs tokens at
+ * positions `past` onward: per block, the attention normalization, the fused projection, the rotation
+ * of each query and key head's adjacent pairs at its position, the key and value rows cached at that
+ * position, the attention pass over every cached position up to its own, the output projection, the
+ * residual sum, the feed-forward normalization, the fused gate and up projection, the SiLU gate, the
+ * down projection, and the residual sum. The executor runs the projections, the attention pass, and
+ * the SiLU gate, whose exponential is `exponentiate` in the strict mode and `Math.exp` in the fast
+ * mode; the calling thread runs the rest in double precision, storing each element in single
+ * precision. Both modes read the rotary table `computeRotaryTable` builds with the host's `Math.cos`
+ * and `Math.sin`.
  *
- * Calls run one at a time, in the order they arrive, because they share the memory's activation
- * rows. Each forward checks its signal and `destroy` when its turn comes, and yields to the host
+ * Each `embed` runs a cold forward over the state's tokens from position 0, stops after `depth`
+ * blocks, applies the final normalization to each token, and averages the tokens. Each `predict` runs
+ * every block over the tokens after the prefix its sequence shares with the cached list, and over the
+ * last token at least, applies the final normalization to the last token, and multiplies it by the
+ * embedding into the logits row. The backbone keeps the token list its cache rows hold and shortens
+ * it before a forward writes rows it claims, so an abort, a thread fault, or an `embed` leaves it
+ * claiming only rows that hold its tokens; a `predict` sets it to its sequence after its last block.
+ *
+ * Calls run one at a time, in the order they arrive, because they share the memory's activation and
+ * cache rows. Each forward checks its signal and `destroy` when its turn comes, and yields to the host
  * between blocks and checks them again, so an abort rejects with the `ABORT` code and a `destroy`
  * with the `DESTROYED` code at the next block. `destroy` waits for the forwards in flight, then
  * destroys the executor.
@@ -45,6 +57,7 @@ import {
  * ```ts
  * const backbone = await createBackbone(source, createSerialExecutor())
  * const feature = await backbone.embed(backbone.tokenizer.encode('Refund my order'), 18)
+ * const logits = await backbone.predict(backbone.tokenizer.encode('The capital of France is'))
  * await backbone.destroy()
  * ```
  */
@@ -53,10 +66,12 @@ export class Backbone implements BackboneInterface {
 	readonly #executor: ExecutorInterface
 	readonly #digest: Digest
 	readonly #tokenizer: TokenizerInterface
+	readonly #tied: boolean
 	readonly #layout: MemoryLayout
 	readonly #rotary: Float64Array
 	readonly #view: Float32Array
 	readonly #forwards = new Set<Promise<Float32Array<ArrayBuffer>>>()
+	#cached: readonly number[] = []
 	#destroyed = false
 
 	/**
@@ -67,17 +82,21 @@ export class Backbone implements BackboneInterface {
 	 * @param executor - The started executor, which the backbone then owns
 	 * @param digest - The digest of the base file
 	 * @param tokenizer - The base file's tokenizer
+	 * @param tied - If `true`, the base's output projection is its embedding; if `false`, the base
+	 * stores its own, which `predict` refuses
 	 */
 	constructor(
 		context: ExecutorContext,
 		executor: ExecutorInterface,
 		digest: Digest,
 		tokenizer: TokenizerInterface,
+		tied: boolean,
 	) {
 		this.#context = context
 		this.#executor = executor
 		this.#digest = digest
 		this.#tokenizer = tokenizer
+		this.#tied = tied
 		this.#layout = computeMemoryLayout(context.architecture, context.limit)
 		this.#rotary = computeRotaryTable(context.architecture, context.limit)
 		this.#view = new Float32Array(context.memory.buffer)
@@ -119,13 +138,32 @@ export class Backbone implements BackboneInterface {
 		this.#check(signal)
 		const state = Array.from(tokens)
 		checkForward(state, depth, this.#context.architecture, this.#context.limit)
-		const forward = this.#forward(Array.from(this.#forwards), state, depth, signal)
-		this.#forwards.add(forward)
-		try {
-			return await forward
-		} finally {
-			this.#forwards.delete(forward)
+		return this.#track(this.#embed(Array.from(this.#forwards), state, depth, signal))
+	}
+
+	/**
+	 * Predicts the next-token logits for a sequence, reusing the longest prefix the cache holds.
+	 *
+	 * @param tokens - The sequence's token ids, from 1 to `limit` of them
+	 * @param signal - Cancels the forward; it then rejects with the `ABORT` code
+	 * @returns A fresh array of `architecture.vocabulary` logits, the score of each token after `tokens`
+	 */
+	async predict(
+		tokens: readonly number[],
+		signal?: AbortSignal,
+	): Promise<Float32Array<ArrayBuffer>> {
+		this.#check(signal)
+		if (!this.#tied) {
+			const name = LLAMA_TENSORS['lm_head.weight']
+			throw new LearnError(
+				`The base stores its own output projection in ${renderQuoted(name)}; predict reads only a base whose output projection is its embedding.`,
+				{ code: 'FORMAT', context: { name } },
+			)
 		}
+		const { architecture, limit } = this.#context
+		const sequence = Array.from(tokens)
+		checkForward(sequence, architecture.layers, architecture, limit)
+		return this.#track(this.#predict(Array.from(this.#forwards), sequence, signal))
 	}
 
 	/** Waits for the forwards in flight, then destroys the executor; a second call does nothing. */
@@ -143,15 +181,60 @@ export class Backbone implements BackboneInterface {
 		checkSignal(signal, 'The forward')
 	}
 
-	// Waits for every forward that arrived earlier, then runs this one block by block.
-	async #forward(
+	// Holds a forward among those in flight until it settles, so later forwards and `destroy` wait.
+	async #track(forward: Promise<Float32Array<ArrayBuffer>>): Promise<Float32Array<ArrayBuffer>> {
+		this.#forwards.add(forward)
+		try {
+			return await forward
+		} finally {
+			this.#forwards.delete(forward)
+		}
+	}
+
+	// Waits for every forward that arrived earlier, then checks the signal and `destroy`.
+	async #follow(
+		prior: ReadonlyArray<Promise<unknown>>,
+		signal: AbortSignal | undefined,
+	): Promise<void> {
+		await Promise.allSettled(prior)
+		this.#check(signal)
+	}
+
+	// Runs a state cold from position 0, keeping the cached prefix its rows rewrite with equal bits.
+	async #embed(
 		prior: ReadonlyArray<Promise<unknown>>,
 		tokens: readonly number[],
 		depth: number,
 		signal: AbortSignal | undefined,
 	): Promise<Float32Array<ArrayBuffer>> {
-		await Promise.allSettled(prior)
-		this.#check(signal)
+		await this.#follow(prior, signal)
+		this.#cached = this.#cached.slice(0, computeSharedPrefix(this.#cached, tokens))
+		await this.#forward(tokens, 0, depth, signal)
+		return this.#pool(tokens.length)
+	}
+
+	// Runs every block over the tokens after the cached prefix, short of the last token, then
+	// projects the last token into the logits.
+	async #predict(
+		prior: ReadonlyArray<Promise<unknown>>,
+		tokens: readonly number[],
+		signal: AbortSignal | undefined,
+	): Promise<Float32Array<ArrayBuffer>> {
+		await this.#follow(prior, signal)
+		const past = Math.min(computeSharedPrefix(this.#cached, tokens), tokens.length - 1)
+		this.#cached = tokens.slice(0, past)
+		await this.#forward(tokens.slice(past), past, this.#context.architecture.layers, signal)
+		this.#cached = tokens
+		return this.#project(tokens.length - past)
+	}
+
+	// Runs tokens at positions `past` onward through `depth` blocks, yielding between blocks.
+	async #forward(
+		tokens: readonly number[],
+		past: number,
+		depth: number,
+		signal: AbortSignal | undefined,
+	): Promise<void> {
 		const { dimension } = this.#context.architecture
 		const residual = this.#layout.activations + this.#layout.residual
 		for (const [index, token] of tokens.entries()) {
@@ -166,20 +249,19 @@ export class Backbone implements BackboneInterface {
 				await yieldTurn()
 				this.#check(signal)
 			}
-			this.#attend(layer, block, tokens.length)
+			this.#attend(layer, block, tokens.length, past)
 			this.#feed(block, tokens.length)
 		}
-		return this.#pool(tokens.length)
 	}
 
 	// Runs one block's attention half: normalize, project, rotate and cache, attend, project, add.
-	#attend(layer: number, block: BlockLayout, count: number): void {
+	#attend(layer: number, block: BlockLayout, count: number, past: number): void {
 		const { architecture } = this.#context
 		const { dimension, queries, groups } = architecture
 		const projection = computeProjection(architecture)
 		const span = groups * computeHead(architecture)
 		const { activations, projected, attended, normed } = this.#layout
-		this.#normalize(block.attention, count)
+		this.#normalize(block.attention, 0, count)
 		this.#executor.multiply({
 			weight: block.projection,
 			rows: projection,
@@ -189,17 +271,18 @@ export class Backbone implements BackboneInterface {
 			count,
 		})
 		for (let token = 0; token < count; token += 1) {
+			const position = past + token
 			const row = activations + projected + token * projection
-			this.#rotate(row, queries, token)
-			this.#rotate(row + dimension, groups, token)
-			this.#view.copyWithin(block.keys + token * span, row + dimension, row + dimension + span)
+			this.#rotate(row, queries, position)
+			this.#rotate(row + dimension, groups, position)
+			this.#view.copyWithin(block.keys + position * span, row + dimension, row + dimension + span)
 			this.#view.copyWithin(
-				block.values + token * span,
+				block.values + position * span,
 				row + dimension + span,
 				row + dimension + 2 * span,
 			)
 		}
-		this.#executor.attend({ layer, count, past: 0 })
+		this.#executor.attend({ layer, count, past })
 		this.#executor.multiply({
 			weight: block.output,
 			rows: dimension,
@@ -215,7 +298,7 @@ export class Backbone implements BackboneInterface {
 	#feed(block: BlockLayout, count: number): void {
 		const { dimension, width } = this.#context.architecture
 		const { normed, gated, product } = this.#layout
-		this.#normalize(block.feedforward, count)
+		this.#normalize(block.feedforward, 0, count)
 		this.#executor.multiply({
 			weight: block.gate,
 			rows: 2 * width,
@@ -236,11 +319,12 @@ export class Backbone implements BackboneInterface {
 		this.#add(count)
 	}
 
-	// Writes each token's residual row, RMS-normalized and scaled by a gain, into its normed row.
-	#normalize(gain: number, count: number): void {
+	// Writes `count` residual rows from row `first`, RMS-normalized and scaled by a gain, into the
+	// normed rows from row 0.
+	#normalize(gain: number, first: number, count: number): void {
 		const { dimension } = this.#context.architecture
 		const view = this.#view
-		const source = this.#layout.activations + this.#layout.residual
+		const source = this.#layout.activations + this.#layout.residual + first * dimension
 		const target = this.#layout.activations + this.#layout.normed
 		for (let token = 0; token < count; token += 1) {
 			const row = token * dimension
@@ -311,5 +395,22 @@ export class Backbone implements BackboneInterface {
 			}
 			return sum / count
 		})
+	}
+
+	// Final-normalizes the last of `count` residual rows into the first normed row, multiplies it by
+	// the tied embedding into the logits row, and returns a copy of that row.
+	#project(count: number): Float32Array<ArrayBuffer> {
+		const { dimension, vocabulary } = this.#context.architecture
+		const { activations, normed, logits, norm } = this.#layout
+		this.#normalize(norm, count - 1, 1)
+		this.#executor.multiply({
+			weight: 0,
+			rows: vocabulary,
+			columns: dimension,
+			input: normed,
+			output: logits,
+			count: 1,
+		})
+		return this.#view.slice(activations + logits, activations + logits + vocabulary)
 	}
 }

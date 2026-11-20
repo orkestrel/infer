@@ -232,6 +232,7 @@ describe('src core entry', () => {
 				'computeMemoryLayout',
 				'computeMemoryLength',
 				'computeRotaryTable',
+				'computeSharedPrefix',
 				'computeSignature',
 				'createBackbone',
 				'createHead',
