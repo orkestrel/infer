@@ -5,6 +5,7 @@ import {
 	buildByteTable,
 	buildGGUF,
 	buildSourceError,
+	checkBackboneOptions,
 	checkBytes,
 	checkGGUFNumber,
 	checkGGUFTensors,
@@ -19,6 +20,7 @@ import {
 	configToMetadata,
 	createBackbone,
 	createSerialExecutor,
+	createThreadExecutor,
 	createTokenizer,
 	END_TOKEN_NAMES,
 	encodeGGUFBigInts,
@@ -265,6 +267,8 @@ import {
 	SAMPLER_BOUNDARIES,
 	SAMPLER_REFUSALS,
 	CHAT_TEMPLATE_MESSAGES,
+	createBackboneOptions,
+	createInertHost,
 	JINJA_TRIMS,
 } from '../../setup.js'
 import { seededRandom } from '@orkestrel/contract'
@@ -2461,6 +2465,100 @@ describe('checkContext', () => {
 		const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
 		expect(captureError(() => checkContext({ ...context, memory }))).toMatchObject({
 			code: 'ARGUMENT',
+		})
+	})
+})
+
+describe('checkBackboneOptions', async () => {
+	const options = await createBackboneOptions(buildTinyBase(), 12)
+	const pages = options.context.memory.buffer.byteLength / MEMORY_PAGE
+	const shared = new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true })
+	const threaded = createThreadExecutor(createInertHost(2).host)
+	// One page holds what the kernels read at a limit of 48 and not the backbone's whole layout.
+	const short = { ...options.context, memory: new WebAssembly.Memory({ initial: 1 }), limit: 48 }
+	const needed = 4 * computeMemoryLength(TINY_ARCHITECTURE, 48)
+
+	it('admits the options a started executor holds, and a serial executor over a shared memory', () => {
+		expect(() => checkBackboneOptions(options)).not.toThrow()
+		const context = { ...options.context, memory: shared }
+		expect(() => checkBackboneOptions({ ...options, context })).not.toThrow()
+		expect(() => checkBackboneOptions({ ...options, context, executor: threaded })).not.toThrow()
+	})
+
+	it('refuses a digest that is no SHA-256, naming it', () => {
+		for (const digest of ['abc', options.digest.toUpperCase(), `${options.digest}0`]) {
+			expect(captureError(() => checkBackboneOptions({ ...options, digest }))).toMatchObject({
+				code: 'ARGUMENT',
+				context: { digest },
+				message: `A backbone refuses its options: digest is ${renderQuoted(digest)}, not 64 lowercase hexadecimal characters.`,
+			})
+		}
+		expect(
+			captureError(() =>
+				invokeUnchecked(undefined, checkBackboneOptions, [{ ...options, digest: 7 }]),
+			),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { digest: 7 },
+			message:
+				'A backbone refuses its options: digest is of type number, not 64 lowercase hexadecimal characters.',
+		})
+	})
+
+	it('refuses a tied that is no boolean', () => {
+		expect(
+			captureError(() =>
+				invokeUnchecked(undefined, checkBackboneOptions, [{ ...options, tied: 'yes' }]),
+			),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { tied: 'yes' },
+			message: 'A backbone refuses its options: tied is of type string, not a boolean.',
+		})
+	})
+
+	it('refuses a memory the kernels can run over but the backbone layout passes', () => {
+		expect(() => checkContext(short)).not.toThrow()
+		expect(needed).toBeGreaterThan(MEMORY_PAGE)
+		expect(captureError(() => checkBackboneOptions({ ...options, context: short }))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { bytes: MEMORY_PAGE, needed },
+			message: `A backbone refuses its options: the memory holds ${MEMORY_PAGE} bytes, fewer than the ${needed} its architecture lays out at a limit of 48.`,
+		})
+		const exact = new WebAssembly.Memory({ initial: Math.ceil(needed / MEMORY_PAGE) })
+		const fits = { ...short, memory: exact }
+		expect(() => checkBackboneOptions({ ...options, context: fits })).not.toThrow()
+	})
+
+	it('refuses an executor that needs a shared memory over one that is not shared', () => {
+		expect(
+			captureError(() => checkBackboneOptions({ ...options, executor: threaded })),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { shared: true },
+			message:
+				'A backbone refuses its options: the executor needs a shared memory, and the memory is not shared.',
+		})
+	})
+
+	it('names every fault in one refusal, and refuses a context no executor starts on first', () => {
+		const error = captureError(() =>
+			invokeUnchecked(undefined, checkBackboneOptions, [
+				{ ...options, context: short, executor: threaded, digest: 'abc', tied: 1 },
+			]),
+		)
+		expect(error).toMatchObject({
+			code: 'ARGUMENT',
+			context: { digest: 'abc', tied: 1, bytes: MEMORY_PAGE, needed, shared: true },
+		})
+		expect(isLearnError(error) && error.message.split('; ')).toHaveLength(4)
+		expect(
+			captureError(() =>
+				checkBackboneOptions({ ...options, context: { ...short, limit: 0 }, digest: 'abc' }),
+			),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			message: 'The executor context needs positive integers; limit is not one.',
 		})
 	})
 })

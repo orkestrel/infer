@@ -77,6 +77,7 @@ describe('src core entry', () => {
 				'buildMultiplyArguments',
 				'buildSourceError',
 				'checkBytes',
+				'checkBackboneOptions',
 				'checkContext',
 				'checkGGUFNumber',
 				'checkGGUFTensors',

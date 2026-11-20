@@ -70,7 +70,9 @@ import {
 	computeReferenceFeature,
 	countYields,
 	countYieldsBeforeTimer,
+	createBackboneOptions,
 	createRecordingExecutor,
+	readTinyTensor,
 	buildSeededProbeHeads,
 	flipTensorBit,
 	gateReference,
@@ -105,15 +107,18 @@ import {
 } from './setup.js'
 import type { AttendCommand, GateCommand, MultiplyCommand } from '@src/core'
 import { createSerialExecutor } from '@src/core'
-import { createRecorder, requireValue, waitForDelay } from '@orkestrel/test'
+import { captureError, createRecorder, requireValue, waitForDelay } from '@orkestrel/test'
 import { isRecord, parseJSON } from '@orkestrel/contract'
 import {
 	computeActivationOffset,
+	computeMemoryLayout,
+	computeMemoryLength,
 	computeProjection,
 	computeSharedPrefix,
 	CONTROL_SLOTS,
 	createBackbone,
 	createTokenizer,
+	digestBytes,
 	KERNEL_PROGRAM,
 	MemorySource,
 	readArchitecture,
@@ -788,6 +793,43 @@ describe('setup parity and yield fixtures', () => {
 })
 
 describe('setup prediction and chat-base fixtures', () => {
+	it('creates backbone options over a base: its weights in a memory of the layout, a started serial executor, and its digest and tokenizer', async () => {
+		const base = buildTinyBase()
+		const options = await createBackboneOptions(base, 12)
+		try {
+			const { context, executor } = options
+			expect(options.digest).toBe(await digestBytes(base))
+			expect(options.tied).toBe(true)
+			expect(options.tokenizer.decode(options.tokenizer.encode('hello world'))).toBe('hello world')
+			expect(context.architecture).toStrictEqual(TINY_ARCHITECTURE)
+			expect([context.strict, context.limit, context.module, executor.shared]).toStrictEqual([
+				true,
+				12,
+				undefined,
+				false,
+			])
+			expect(context.memory.buffer.byteLength).toBeGreaterThanOrEqual(
+				4 * computeMemoryLength(TINY_ARCHITECTURE, 12),
+			)
+			const embedding = readTinyTensor(buildTinyWeights(), 'model.embed_tokens.weight')
+			expect(readRegion(context.memory, 0, embedding.length)).toStrictEqual(embedding)
+			const layout = computeMemoryLayout(TINY_ARCHITECTURE, 12)
+			const gate = {
+				input: layout.gated,
+				output: layout.product,
+				width: TINY_ARCHITECTURE.width,
+				count: 1,
+			}
+			expect(() => executor.gate(gate)).not.toThrow()
+			expect(captureError(() => createSerialExecutor().gate(gate))).toMatchObject({
+				code: 'ARGUMENT',
+				message: 'The executor has not started; call start with a context first.',
+			})
+		} finally {
+			await options.executor.destroy()
+		}
+	})
+
 	it('lists predict steps whose forward counts follow from the prefix each shares with the step before it', () => {
 		const counts = PREDICT_STEPS.map(([tokens], index) => {
 			const previous = PREDICT_STEPS[index - 1]?.[0] ?? []

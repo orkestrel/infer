@@ -1,4 +1,5 @@
 import type {
+	BackboneOptions,
 	ByteSourceInterface,
 	Calibration,
 	ChatTemplateOptions,
@@ -38,19 +39,26 @@ import {
 	computeActivationOffset,
 	computeProjection,
 	computeElements,
+	computeMemoryLayout,
+	computeMemoryLength,
 	computeSignature,
 	computeTensorBytes,
 	createBackbone,
 	createHead,
 	createSampler,
 	createSerialExecutor,
+	createTokenizer,
 	digestBytes,
 	importBase,
 	joinBytes,
+	LLAMA_TENSORS,
+	MEMORY_PAGE,
+	readArchitecture,
 	readGGUFHeader,
 	readSafetensors,
 	THREAD_OPCODES,
 	UTF8_ENCODER,
+	writeWeights,
 } from '@src/core'
 import { collectQuestionKeys } from '@orkestrel/agent'
 import { seededRandom } from '@orkestrel/contract'
@@ -2094,6 +2102,37 @@ export function createRecordingExecutor(
 		},
 		multiplies,
 		gates,
+	}
+}
+
+/**
+ * Creates the options a backbone constructs over, from a base file's bytes, as a consumer that skips
+ * `createBackbone` derives them: the base's weights written into an unshared memory sized for the
+ * limit, a serial executor started on that context in the strict mode, the digest and the tokenizer
+ * of the base, and whether it lacks its own output projection.
+ *
+ * @param base - The base file's bytes
+ * @param limit - The most tokens one forward reads
+ * @returns The options, whose executor has started
+ */
+export async function createBackboneOptions(
+	base: Uint8Array<ArrayBuffer>,
+	limit: number,
+): Promise<BackboneOptions> {
+	const header = readGGUFHeader(base)
+	const architecture = readArchitecture(header.metadata)
+	const pages = Math.ceil((4 * computeMemoryLength(architecture, limit)) / MEMORY_PAGE)
+	const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+	writeWeights(memory, base, header, architecture, computeMemoryLayout(architecture, limit))
+	const context: ExecutorContext = { memory, strict: true, architecture, limit }
+	const executor = createSerialExecutor()
+	await executor.start(context)
+	return {
+		context,
+		executor,
+		digest: await digestBytes(base),
+		tokenizer: createTokenizer(header.metadata),
+		tied: !header.tensors.some((tensor) => tensor.name === LLAMA_TENSORS['lm_head.weight']),
 	}
 }
 

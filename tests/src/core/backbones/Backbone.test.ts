@@ -1,20 +1,18 @@
-import type { BackboneInterface, ExecutorContext, GenerationResult } from '@src/core'
+import type { BackboneInterface, GenerationResult } from '@src/core'
 import { captureError, requireValue } from '@orkestrel/test'
 import {
 	Backbone,
-	computeMemoryLayout,
+	checkContext,
 	computeMemoryLength,
 	digestBytes,
 	createBackbone,
 	createSampler,
-	createTokenizer,
+	createThreadExecutor,
 	importBase,
+	isLearnError,
 	MEMORY_PAGE,
 	MemorySource,
-	readArchitecture,
-	readGGUFHeader,
 	SerialExecutor,
-	writeWeights,
 	yieldTurn,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
@@ -33,6 +31,8 @@ import {
 	computeReferenceLogits,
 	computeReferenceStates,
 	computeRelativeError,
+	createBackboneOptions,
+	createInertHost,
 	createRecordingExecutor,
 	GENERATION_CASES,
 	GENERATION_CHAT_PROMPT,
@@ -77,23 +77,13 @@ describe('Backbone', () => {
 	})
 
 	it('constructs over the context its started executor holds, reading its options, and refuses predict when they name the base untied', async () => {
-		const header = readGGUFHeader(BASE)
-		const architecture = readArchitecture(header.metadata)
-		const limit = 12
-		const pages = Math.ceil((4 * computeMemoryLength(architecture, limit)) / MEMORY_PAGE)
-		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
-		writeWeights(memory, BASE, header, architecture, computeMemoryLayout(architecture, limit))
-		const context: ExecutorContext = { memory, strict: true, architecture, limit }
-		const executor = new SerialExecutor()
-		await executor.start(context)
-		const digest = await digestBytes(BASE)
-		const tokenizer = createTokenizer(header.metadata)
-		const backbone = new Backbone({ context, executor, digest, tokenizer, tied: true })
+		const options = await createBackboneOptions(BASE, 12)
+		const backbone = new Backbone(options)
 		onTestFinished(() => backbone.destroy())
-		expect(backbone.digest).toBe(digest)
-		expect(backbone.tokenizer).toBe(tokenizer)
-		expect(backbone.architecture).toBe(architecture)
-		expect([backbone.strict, backbone.limit]).toStrictEqual([true, limit])
+		expect(backbone.digest).toBe(options.digest)
+		expect(backbone.tokenizer).toBe(options.tokenizer)
+		expect(backbone.architecture).toBe(options.context.architecture)
+		expect([backbone.strict, backbone.limit]).toStrictEqual([true, 12])
 		for (const tokens of STATES) {
 			expect(
 				computeRelativeError(
@@ -102,8 +92,42 @@ describe('Backbone', () => {
 				),
 			).toBeLessThan(1e-5)
 		}
-		const untied = new Backbone({ context, executor, digest, tokenizer, tied: false })
+		const untied = new Backbone({ ...options, tied: false })
 		await expect(untied.predict(STATES[1] ?? [])).rejects.toMatchObject({ code: 'FORMAT' })
+	})
+
+	it('refuses options it cannot run over with ARGUMENT, naming every fault in one refusal', async () => {
+		const options = await createBackboneOptions(BASE, 12)
+		onTestFinished(() => options.executor.destroy())
+		// One page holds what the kernels read at a limit of 48 and not the backbone's whole layout.
+		const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
+		const context = { ...options.context, memory, limit: 48 }
+		const needed = 4 * computeMemoryLength(context.architecture, 48)
+		expect(() => checkContext(context)).not.toThrow()
+		expect(needed).toBeGreaterThan(MEMORY_PAGE)
+		const error = captureError(() =>
+			Reflect.construct(Backbone, [
+				{
+					...options,
+					context,
+					executor: createThreadExecutor(createInertHost(2).host),
+					digest: 'abc',
+					tied: 'yes',
+				},
+			]),
+		)
+		expect(isLearnError(error)).toBe(true)
+		expect(error).toMatchObject({
+			code: 'ARGUMENT',
+			context: { digest: 'abc', tied: 'yes', bytes: MEMORY_PAGE, needed, shared: true },
+			message: `A backbone refuses its options: digest is "abc", not 64 lowercase hexadecimal characters; tied is of type string, not a boolean; the memory holds ${MEMORY_PAGE} bytes, fewer than the ${needed} its architecture lays out at a limit of 48; the executor needs a shared memory, and the memory is not shared.`,
+		})
+		expect(
+			captureError(() => new Backbone({ ...options, context: { ...context, limit: 0 } })),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			message: 'The executor context needs positive integers; limit is not one.',
+		})
 	})
 
 	it('pools the final-normalized tokens of an independent half-split forward within 1e-5, at every depth and in both modes', async () => {

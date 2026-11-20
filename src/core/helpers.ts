@@ -13,6 +13,7 @@ import { decodeUTF8, encodeHex } from '@orkestrel/codec'
 import type {
 	Architecture,
 	AttendCommand,
+	BackboneOptions,
 	BlockLayout,
 	ChatTemplateExpression,
 	ChatTemplateScope,
@@ -55,6 +56,7 @@ import {
 	isNumber,
 	isObject,
 	isRecord,
+	isSharedArrayBuffer,
 	isString,
 	isUndefined,
 	keyOf,
@@ -122,6 +124,7 @@ import {
 	MULTIPLY_LOCALS,
 	SAMPLER_SELECTION_LIMIT,
 	SEED_LIMIT,
+	SHA256_PATTERN,
 	THREAD_STATUS_SLOTS,
 	THREAD_TIMEOUT,
 	WASM_OPCODES,
@@ -4912,6 +4915,63 @@ export function checkContext(context: ExecutorContext): void {
 			{ code: 'ARGUMENT', context: { bytes: memory.buffer.byteLength, needed } },
 		)
 	}
+}
+
+/**
+ * Refuses backbone options that a backbone cannot run over, with the `ARGUMENT` code, naming every
+ * fault in one refusal.
+ *
+ * @remarks
+ * It refuses first as `checkContext` states, for a context no executor starts on. Then it reads
+ * four faults from the options alone: a `digest` that is not 64 lowercase hexadecimal characters, a
+ * `tied` that is not a boolean, a memory that holds fewer than the 4 bytes per element
+ * `computeMemoryLength` gives for the context's `architecture` and `limit`, and an executor whose
+ * `shared` is `true` over a memory that is not shared. The error's `context` holds `digest` and
+ * `tied`, each the faulty value; `bytes` and `needed`, the memory's length and the layout's, when the
+ * memory is short; and `shared`, the executor's, when it needs a shared memory. It reads no fact the
+ * options do not carry, such as which context the executor started on.
+ *
+ * @param options - The backbone's options
+ *
+ * @example
+ * ```ts
+ * checkBackboneOptions({ ...options, digest: 'abc' }) // throws a LearnError with the ARGUMENT code
+ * ```
+ */
+export function checkBackboneOptions(options: BackboneOptions): void {
+	const { context, executor, digest, tied } = options
+	checkContext(context)
+	const { architecture, limit, memory } = context
+	const bytes = memory.buffer.byteLength
+	const needed = 4 * computeMemoryLength(architecture, limit)
+	const faults: ReadonlyArray<readonly [detail: LearnErrorContext, valid: boolean, fault: string]> =
+		[
+			[
+				{ digest },
+				isString(digest) && SHA256_PATTERN.test(digest),
+				`digest is ${isString(digest) ? renderQuoted(digest) : `of type ${typeof digest}`}, not 64 lowercase hexadecimal characters`,
+			],
+			[{ tied }, isBoolean(tied), `tied is of type ${typeof tied}, not a boolean`],
+			[
+				{ bytes, needed },
+				bytes >= needed,
+				`the memory holds ${bytes} bytes, fewer than the ${needed} its architecture lays out at a limit of ${limit}`,
+			],
+			[
+				{ shared: executor.shared },
+				!executor.shared || isSharedArrayBuffer(memory.buffer),
+				'the executor needs a shared memory, and the memory is not shared',
+			],
+		]
+	const found = faults.filter(([, valid]) => !valid)
+	if (found.length === 0) return
+	throw new LearnError(
+		`A backbone refuses its options: ${found.map(([, , fault]) => fault).join('; ')}.`,
+		{
+			code: 'ARGUMENT',
+			context: Object.fromEntries(found.flatMap(([detail]) => Object.entries(detail))),
+		},
+	)
 }
 
 /**

@@ -14,6 +14,7 @@ import type {
 import { LLAMA_TENSORS } from '../constants.js'
 import { LearnError } from '../errors.js'
 import {
+	checkBackboneOptions,
 	checkForward,
 	checkGeneration,
 	checkSignal,
@@ -34,9 +35,12 @@ import {
  * @remarks
  * A backbone runs over an executor already started on a context whose memory holds the base's
  * weights; `createBackbone` loads a base file, starts the executor, and constructs one. The
- * constructor checks none of its options: it trusts `context` to be the context `executor` started
- * on, its memory laid out by `computeMemoryLayout` for its `architecture` and `limit` and written by
- * `writeWeights`, and `digest`, `tokenizer`, and `tied` to describe the same base.
+ * constructor refuses with the `ARGUMENT` code what `checkBackboneOptions` reads from the options
+ * alone: a context no executor starts on, a digest that is no SHA-256, a `tied` that is no boolean, a
+ * memory shorter than the layout its context needs, and an executor that needs a shared memory over
+ * one that is not. It trusts the rest: that `executor` started on `context`, that `writeWeights`
+ * wrote the base's weights into the memory, and that `digest`, `tokenizer`, and `tied` describe that
+ * base.
  *
  * A forward runs tokens at positions `past` onward: per block, the attention normalization, the
  * fused projection, the rotation of each query and key head's adjacent pairs at its position, the key
@@ -88,11 +92,15 @@ export class Backbone implements BackboneInterface {
 	/**
 	 * Creates a backbone over an executor started on a context whose memory holds a base's weights.
 	 *
+	 * @remarks
+	 * Thrown with the `ARGUMENT` code as `checkBackboneOptions` states.
+	 *
 	 * @param options - The context the executor started on, the started executor, which the backbone
 	 * then owns, the digest and the tokenizer of the base file, and whether the base ties its output
 	 * projection to its embedding
 	 */
 	constructor(options: BackboneOptions) {
+		checkBackboneOptions(options)
 		const { context, executor, digest, tokenizer, tied } = options
 		this.#context = context
 		this.#executor = executor

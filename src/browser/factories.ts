@@ -1,5 +1,5 @@
 import type { ThreadHostInterface, ThreadHostOptions } from '@src/core'
-import type { HTTPSourceOptions } from './types.js'
+import type { HTTPSourceInput } from './types.js'
 import { checkSignal, LearnError, renderQuoted } from '@src/core'
 import { WebThreadHost } from './hosts/WebThreadHost.js'
 import { buildRangeHeaders, requestRange } from './helpers.js'
@@ -15,10 +15,11 @@ import { HTTPSource } from './sources/HTTPSource.js'
  * the `SOURCE` code when the server answers `200`, which means it ignores ranges and would send the
  * whole file to every read; when it answers any other status; or when the `Content-Range` is absent,
  * unreadable, or hidden from a cross-origin page by a missing `Access-Control-Expose-Headers`. It
- * rejects with the `ABORT` code when `options.signal` aborts.
+ * rejects with the `ABORT` code when `input.signal` aborts. The source keeps `input.headers` and
+ * `input.fetch` for every later read.
  *
  * @param url - The file's URL
- * @param options - The request headers, the `fetch` function, and the signal for this request
+ * @param input - The request headers, the `fetch` function, and the signal for this request
  * @returns The source
  *
  * @example
@@ -29,15 +30,15 @@ import { HTTPSource } from './sources/HTTPSource.js'
  */
 export async function createHTTPSource(
 	url: string | URL,
-	options?: Omit<HTTPSourceOptions, 'size'>,
+	input?: HTTPSourceInput,
 ): Promise<HTTPSource> {
-	const signal = options?.signal
+	const { signal, ...request } = input ?? {}
 	checkSignal(signal, 'The read')
 	const address = String(url)
 	const response = await requestRange(
-		options?.fetch ?? globalThis.fetch,
+		request.fetch ?? globalThis.fetch,
 		address,
-		buildRangeHeaders(options?.headers, 0, 0),
+		buildRangeHeaders(request.headers, 0, 0),
 		signal,
 	)
 	await response.body?.cancel()
@@ -50,7 +51,7 @@ export async function createHTTPSource(
 			{ code: 'SOURCE', context: { url: address, status: response.status } },
 		)
 	}
-	return new HTTPSource(url, { ...options, size: range[2] })
+	return new HTTPSource(url, { ...request, size: range[2] })
 }
 
 /**
