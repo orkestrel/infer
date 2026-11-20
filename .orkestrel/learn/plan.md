@@ -214,12 +214,21 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
   - U16 (`1191865`) repaired L7, L9, and O1 in learn. Train bounds `encodeStates` with learn's `matchesTokenBound` (train `01fdc3b`), re-pinned to `1191865`. Every gate is green, and each repair's mutation probe turns red with its load-bearing line disabled. One run of `a` at 32,000 characters encodes in 38.8 ms, against 57.2 s.
   - **The re-audit** (one fresh Sonnet 5.5 lane, `audit-verdict.md` § The re-audit) confirmed R1, R3, and R4. It found that L9's repair missed `FileSource`'s three source-error wraps, which kept `SOURCE` under an aborted signal. The Orchestrator reproduced it and repaired it (`d625452`), proved by a mutation probe. Learn's gates are green, and train is re-pinned to `d625452` and green. **The audit is closed.**
   - **Exit criterion part 4 holds** (`tmp/probes/chromium-flip`): an isolated headless Chromium page (Edge 157) reads the base over `HTTPSource` ranges, binds the deployment head `af523aa9`, and answers the 800 fresh rows on 15 Web Workers. 0 of 800 decisions flip against Node's fixed answers; 454 rows are bit-identical, and the largest probability difference is 2.2e-16. The page's judge reads p50 23.4 ms and p99 58.8 ms on these rows, against Node's 22.7 ms and 57.1 ms.
+- **2026-11-20, morning: the user's ruling** (in the agent thread, read there): "anything learn related should stay in learn as far as decisions to be made about it but make sure it has everything it needs in terms of the agent package." Learn decides the arm's domain shift. Ollama is back, and the agent session queued `tev1` and Mica on the fresh rows (ticket `agent-fresh-judges`, daemon 11435). Agent 0.0.48 publishes in the wave, so learn re-pins `@orkestrel/agent` to `^0.0.48` at adoption.
+- **Learn's decision on the arm: in-domain sentence rows (option 3), read through option 2's sentence rendering. No live 4B run on the E1 head.**
+  - **Option 1 is rejected.** The rehearsal's 36 arrivals of 128 tokens or fewer collapse to `fact` too, so a length bound only moves work to the 4B.
+  - **Option 2 alone is a router, not a classifier.** It refers 66% of arrivals, and its 36 of 39 recall was read on endurance, the study's evaluation world. A live run on it would be redone once the in-domain head exists.
+  - **Option 3 is the fix, at sentence level.** A briefing holds several statements, and the ledger records statements, so the head trains and reads on sentences.
+    - Rows come from the development world only, projected by the agent session from public text. Never the evaluation world, Run 4, or any oracle.
+    - Labels come from two labeler passes, under E1's agreement rule.
+    - The arrival rule is fixed on development rows before endurance is read once against Run 4's categories, with answers fixed first.
+  - **Corrections:** the rare-class stop's first remedy, a caller cutoff from the operating table, is read on the in-domain head. Adapters open only if it still misses with its AUC showing signal.
 - **The exit criterion:**
   1. The arm answers in-process with `JudgeInterface` unchanged, met mechanically; the head's quality doesn't transfer to the study's long briefings.
   2. Latency, met.
   3. Agreement, met at matched coverage and on every row. Corrections, open.
   4. Chromium, met.
-- **Next action:** the user's morning decisions: the corrections condition (`tev1` and adapters), the arm's domain shift, the adoption wave, and the publish.
+- **Next action:** the in-domain sentence unit with the agent session (projection, labels, training, the read). Score `tev1` and Mica when their files land. Then the adoption wave, with agent at `^0.0.48`, and the publish, which needs the user's codes.
 
 ## Sequence
 
