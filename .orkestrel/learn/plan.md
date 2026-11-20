@@ -157,7 +157,11 @@ Each item is owned by learn unless named.
   - **U6's text assembly:** one pure `buildCompletion(bytes, stops, reason?)` returning `CompletionResult`, which U6 may split into leaves.
   - **The syntax tree leaves out** unary minus, list literals, filter and test arguments, tuple loop targets, and `for … else`; U4 refuses each by name, and needing one is a design question.
 - **The guide's parity check fails on any export without a row**, and on a method with no example. So each unit returns its guide rows and method tables as a report-only patch, and the Orchestrator applies it with the unit. For U1, the Orchestrator added one-line `@example` blocks to `sample` and `render`, because no factory exists yet for a guide fence to call. Guides 30 of 30; policy and config 764 passed, 2 skipped; the type check, lint, and format are clean.
-- **Next action:** U2, U3, U4, and U5, in parallel.
+- **2026-11-20, round 1 dispatched:** U2, U3, U4, and U5 in parallel, each an `opus` writer in its own T3 worktree from `f130b84`, because all four must write the same kind files, shared tests, and the guide at once (`.agents/orchestration.md` § Parallelism). Each runs its own ladder through the host lane and commits in its branch. The Orchestrator folds the four branches into main and runs the integrated gates.
+- **Round 1 folds:** U2 (`a4091f9`), U3 (`5692844`), and U5 (`391f09c`), each green on the integrated tree; the last read 1,304 passed and 2 skipped, the service import and tokenizer files 30 of 30, and the guide check 30 of 30. Reports and journals are under `tmp/units/`.
+- **2026-11-20, the user ruled on constructors:** they take an options object, following the fleet's conventions (`tenets.md`). This reverses the Orchestrator's ruling at U5's fold, which kept `Tokenizer`'s nine positional parameters. Scope changes went to the running units (`gen-u4-brief-2.md` for `ChatTemplate`, `gen-u6-brief-2.md` for the internal `Backbone`), and a new unit, `ctor` (`gen-ctor-brief.md`), converts `Tokenizer`, `Head`, `WordMerge`, `FileSource`, and `HTTPSource` in its own worktree.
+- **U6 dispatched** from `391f09c` while U4 still writes.
+- **Next action:** fold U4, U6, and `ctor` as each returns, then U7 and U8.
 
 ## Sequence
 

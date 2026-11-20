@@ -14,3 +14,7 @@
 | 2026-11-20 | Fleet survey for an enriched `@orkestrel/template` | `orkestrel`, Claude Sonnet 5.5 (read-only) | `research/template.md` |
 | 2026-11-20 | U0: the viability probes and the decode timing | `opus`, Claude Opus 5.5 (taking the `astra` unit) | `plan.md` § State |
 | 2026-11-20 | U1: the generation types | `opus`, Claude Opus 5.5 | `src/core/types.ts`, `guides/learn.md` |
+| 2026-11-20 | U2: `predict` and the key-value cache | `opus`, Claude Opus 5.5 (worktree) | `a4091f9` |
+| 2026-11-20 | U3: the sampler | `opus`, Claude Opus 5.5 (worktree) | `5692844` |
+| 2026-11-20 | U5: generation metadata in the importer and the tokenizer | `opus`, Claude Opus 5.5 (worktree) | `391f09c` |
+| 2026-11-20 | User: constructors take an options object, following the fleet's conventions | `user` | `tenets.md` |
