@@ -187,7 +187,16 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
   - The vendored browser test page isn't cross-origin isolated, so Chromium proves only the `HOST` refusal in the gates.
   - The on-demand `tmp/probes/thread-program` probe serves an isolated page and proves a caller program and the kernel's strict parity on Web Workers. It replaces P2 as that path's proof.
   - The scaffold session holds an opt-in for an isolated browser test project as gap 7.
-- **Next action:** U13 builds train's fold scheduler over learn's hosts. Then the audit, with the consumer arm and the fresh read when the agent session's lane frees (D4).
+- **2026-11-19 and 2026-11-20.**
+  - U13 (train `5a1b5a0`), U14 (`3987228`), and U15 (train `3da2c28`) landed with every gate green.
+  - The falsify audit ran: two Sonnet 5.5 lanes, ruled in `audit-verdict.md` (`3247300`).
+    - L7, L9, X1, and the tokenizer's quadratic merge (O1) are BROKEN and go to fix units.
+    - Every other claim is CONFIRMED.
+  - Scaffold 0.0.143 and 0.0.144 are published.
+    - 0.0.144 closes the campaign's scaffold gaps 1 to 7: never-published dependencies, the parity rules, the brief's surface check, the Windows PATH split, profiling, `TrainerInterface`, and opt-in isolation.
+    - Learn and train hold `^0.0.142` until the adoption wave, which also takes contract 0.0.27 and codec.
+  - The campaign paused at the user's request, with the fix units waiting for the user's go.
+- **Next action:** the audit's fix units (learn, then train), then one fresh re-audit lane on L7, L9, O1, and X1. Then the consumer arm and the fresh read (D4), the adoption wave, and the publish.
 
 ## Sequence
 
