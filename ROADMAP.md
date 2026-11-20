@@ -27,7 +27,9 @@ GGUF files, at full strength on a server and in a browser, each on its own and t
   (`.orkestrel/learn/research/probes.md` § Qwen3.5-0.8B, read for the next phase). It covers decisions
   and generation, and imports skip the vision tower and the multi-token-prediction head. Close when
   learn agrees with Ollama on the same files, a Qwen3.5 decision head is read against SmolLM2's on a
-  sealed set, and a judge call at the admitted limit meets its latency bar.
+  sealed set, and a judge call at the admitted limit meets its latency bar. Read the memory study's
+  formal-record corrections on a fresh sealed study-register set against `tev1`: SmolLM2's heads
+  missed them (`.orkestrel/learn/research/probes.md` § The study register: the read).
 - **5.** Bring each host to full strength, on its own and together:
   - **Browser:** WebGPU kernels in WGSL (TypeGPU waits for the user's word), the base file cached
     through `@orkestrel/indexeddb`, and load and generation progress through `@orkestrel/emitter`.
@@ -42,7 +44,8 @@ GGUF files, at full strength on a server and in a browser, each on its own and t
 
 - **6.** Load the adapters `@orkestrel/train` writes: GGUF LoRA adapters that llama.cpp also reads, over
   both families, in decisions and generation. It opens with `@orkestrel/train`'s fine-tuning item and
-  closes with it.
+  closes with it, and it closes only when an adapter meets `tev1` on the memory study's formal-record
+  corrections on a fresh sealed study-register set, the condition the rare-class stop carried here.
 - **7.** Complete Qwen3.5: image input through the vision tower, the multi-token-prediction head for
   faster generation, and the thinking and tool-call chat formats. Close when learn agrees with Ollama
   on images and on generation.

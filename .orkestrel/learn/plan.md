@@ -227,7 +227,8 @@ The sequenced work beyond this campaign lives in `ROADMAP.md` and in `@orkestrel
   - **Training:** study-register correction rows drawn from the development world's public text, labelled by the same passes.
   - **Reading:** a fresh, sealed study-register set that endurance and the development world never held.
   - **Its stop:** if that read still misses while its AUC shows signal, the rare-class stop opens adapters (`ROADMAP.md` item 6). Item 1 then closes on § Exit criterion as written, and study-register corrections are carried as a named condition into items 4 and 6.
-- **Next action:** agree the study-register sets with the agent session, then train, answer, and read under rules committed first. Then the adoption wave (agent at `^0.0.48`), which closes `ROADMAP.md` item 1. Publishing waits for the user's word.
+- **2026-11-20, the register read** (`research/probes.md` § The study register: the read): the fourth head keeps 25 of 68 study-register corrections against `tev1`'s 59, with a correction AUC of 0.903. **The rare-class stop triggers:** study-register corrections go to `ROADMAP.md` items 4 and 6 as a named condition, and item 1 closes on § Exit criterion as written. The test-2 head stays the deployment head.
+- **Next action:** commit learn's 0.0.145 adoption on green gates; adopt in train (swap restore, the verb, re-pin to the adopted learn) and run its gates; then post "LEARN CLEAR", close `ROADMAP.md` item 1, and open item 2 with its absorb and design rounds. Publishing waits for the user's word.
 
 ## Sequence
 

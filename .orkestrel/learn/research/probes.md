@@ -353,3 +353,19 @@ Written before any study-register row is drafted or a fourth head is trained. Th
 | Third (reference) | `register-thirdhead.jsonl` | `f97e33f65b68dfb9aae1584a10703b499e1aab12acbe20a3e015a8ff69114466` |
 
 No register-test label, row, or authored kind has been read.
+
+### The study register: the read (2026-11-20)
+
+The agent session unsealed the register test after checking learn's two digests and the seal. Scored by `train/tmp/probes/register/score.ts`: 295 sentences, 1 `unclear`, 270 under E1's rule. Agreement is weighted back to the 535-sentence pool (a correction counts 1, any other kept sentence 2).
+
+| Under E1's rule (270 sentences) | Fourth head | Third head | `tev1` | Mica | keyword floor |
+| --- | --- | --- | --- | --- | --- |
+| Agreement, weighted to the pool | 74.36% | 66.95% | **79.66%** | 78.81% | 65.89% |
+| Corrections kept at 0.5 (68) | 25 (1 false) | 0 | **59** (8 false) | 32 (0 false) | 23 (0 false) |
+| Correction AUC | 0.903 | 0.657 | 0.978 | 0.960 | |
+
+- **Conditions:** both floors hold. **Agreement and corrections against `tev1` fail.** Every final label reads the same.
+- **What the drafted rows moved:** correction recall from 0 (third head) to 25 of 68, with one false correction against `tev1`'s 8, and the correction AUC from 0.657 to 0.903. Learn raised no false correction on any authored hard negative: confirmations, receipts, authorizations, or instructions.
+- **The stop triggers.** Learn misses against `tev1` while its AUC shows signal, so the rare-class stop opens adapters (`ROADMAP.md` item 6). Item 1 closes on `plan.md` § Exit criterion as written, which the test-2 head meets. Study-register corrections are carried into `ROADMAP.md` items 4 and 6 as a named condition.
+- **The deployment head stays the test-2 head** (`28335696…`). Its latency and Chromium readings stand, and the third and fourth heads stay as records for items 4 and 6.
+- The register test is authored text and stays a register check. Endurance's read is the only reading on the study's own text.
