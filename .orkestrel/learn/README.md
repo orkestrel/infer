@@ -1,10 +1,12 @@
 # learn campaign folder
 
-The decision model's campaign (`ROADMAP.md` item 1) closed and retired on 2026-11-20. This folder carries what the next item's campaign starts from.
+The live campaign is `ROADMAP.md` item 2, text generation on the Llama family. The decision model's campaign, item 1, closed and retired on 2026-11-20 (`7aa20b0`).
 
 | File | Holds |
 | --- | --- |
+| `plan.md` | the goal, exit criterion, repositories, governing skills, § State, and § Sequence |
+| `ledger.md` | one row per dispatched unit and per user ruling |
 | `tenets.md` | the user's standing directives, which every `ROADMAP.md` item holds |
 | `research/qwen.md` | Qwen3.5-0.8B's architecture and files, read for `ROADMAP.md` item 4 |
 
-Read `tenets.md`, then `ROADMAP.md`. The next campaign adds its own `plan.md` and `ledger.md` here when it opens.
+Read `tenets.md`, then `plan.md` § State, then the first chunk of `plan.md` § Sequence.
