@@ -953,14 +953,11 @@ describe('setup completion and generation fixtures', () => {
 	})
 
 	it('collects every token a generation yields and the reason it returns', async () => {
-		const backbone = await createBackbone(
-			new MemorySource(buildTinyChatBase()),
-			createSerialExecutor(),
-			{
-				strict: true,
-				limit: 12,
-			},
-		)
+		const backbone = await createBackbone(new MemorySource(buildTinyChatBase()), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 12,
+		})
 		try {
 			const generation = backbone.generate(backbone.tokenizer.encode('hello world'), { limit: 3 })
 			expect(await collectGeneration(generation)).toStrictEqual([[49, 3, 49], 'limit'])

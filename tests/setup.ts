@@ -2707,7 +2707,8 @@ export async function computeParity(
 	base: Uint8Array<ArrayBuffer>,
 	executor: ExecutorInterface = createSerialExecutor(),
 ): Promise<ParityReading> {
-	const backbone = await createBackbone(new MemorySource(base), executor, {
+	const backbone = await createBackbone(new MemorySource(base), {
+		executor,
 		strict: true,
 		limit: PARITY_LIMIT,
 	})
@@ -2721,7 +2722,9 @@ export async function computeParity(
 		)
 		const head = await createHead(
 			new MemorySource(buildHeadGGUF(fixture.record, fixture.weights)),
-			backbone,
+			{
+				backbone,
+			},
 		)
 		const features: Float32Array[] = []
 		for (const state of PARITY_STATES) {

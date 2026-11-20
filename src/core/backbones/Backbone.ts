@@ -1,6 +1,7 @@
 import type {
 	Architecture,
 	BackboneInterface,
+	BackboneOptions,
 	BlockLayout,
 	Digest,
 	ExecutorContext,
@@ -31,17 +32,21 @@ import {
  * weights an executor's memory holds, frozen.
  *
  * @remarks
- * `createBackbone` loads the base and starts the executor, then constructs this class over the
- * executor's context, so the class is reached through that factory. A forward runs tokens at
- * positions `past` onward: per block, the attention normalization, the fused projection, the rotation
- * of each query and key head's adjacent pairs at its position, the key and value rows cached at that
- * position, the attention pass over every cached position up to its own, the output projection, the
- * residual sum, the feed-forward normalization, the fused gate and up projection, the SiLU gate, the
- * down projection, and the residual sum. The executor runs the projections, the attention pass, and
- * the SiLU gate, whose exponential is `exponentiate` in the strict mode and `Math.exp` in the fast
- * mode; the calling thread runs the rest in double precision, storing each element in single
- * precision. Both modes read the rotary table `computeRotaryTable` builds with the host's `Math.cos`
- * and `Math.sin`.
+ * A backbone runs over an executor already started on a context whose memory holds the base's
+ * weights; `createBackbone` loads a base file, starts the executor, and constructs one. The
+ * constructor checks none of its options: it trusts `context` to be the context `executor` started
+ * on, its memory laid out by `computeMemoryLayout` for its `architecture` and `limit` and written by
+ * `writeWeights`, and `digest`, `tokenizer`, and `tied` to describe the same base.
+ *
+ * A forward runs tokens at positions `past` onward: per block, the attention normalization, the
+ * fused projection, the rotation of each query and key head's adjacent pairs at its position, the key
+ * and value rows cached at that position, the attention pass over every cached position up to its
+ * own, the output projection, the residual sum, the feed-forward normalization, the fused gate and up
+ * projection, the SiLU gate, the down projection, and the residual sum. The executor runs the
+ * projections, the attention pass, and the SiLU gate, whose exponential is `exponentiate` in the
+ * strict mode and `Math.exp` in the fast mode; the calling thread runs the rest in double precision,
+ * storing each element in single precision. Both modes read the rotary table `computeRotaryTable`
+ * builds with the host's `Math.cos` and `Math.sin`.
  *
  * Each `embed` runs a cold forward over the state's tokens from position 0, stops after `depth`
  * blocks, applies the final normalization to each token, and averages the tokens. Each `predict` runs
@@ -61,9 +66,9 @@ import {
  *
  * @example
  * ```ts
- * const backbone = await createBackbone(source, createSerialExecutor())
- * const feature = await backbone.embed(backbone.tokenizer.encode('Refund my order'), 18)
- * const logits = await backbone.predict(backbone.tokenizer.encode('The capital of France is'))
+ * const backbone = new Backbone({ context, executor, digest, tokenizer, tied: true })
+ * const logits = await backbone.predict(tokenizer.encode('The capital of France is'))
+ * logits.length === context.architecture.vocabulary // true
  * await backbone.destroy()
  * ```
  */
@@ -83,21 +88,12 @@ export class Backbone implements BackboneInterface {
 	/**
 	 * Creates a backbone over an executor started on a context whose memory holds a base's weights.
 	 *
-	 * @param context - The context the executor started on, its weights laid out as
-	 * `computeMemoryLayout` places them
-	 * @param executor - The started executor, which the backbone then owns
-	 * @param digest - The digest of the base file
-	 * @param tokenizer - The base file's tokenizer
-	 * @param tied - If `true`, the base's output projection is its embedding; if `false`, the base
-	 * stores its own, which `predict` refuses
+	 * @param options - The context the executor started on, the started executor, which the backbone
+	 * then owns, the digest and the tokenizer of the base file, and whether the base ties its output
+	 * projection to its embedding
 	 */
-	constructor(
-		context: ExecutorContext,
-		executor: ExecutorInterface,
-		digest: Digest,
-		tokenizer: TokenizerInterface,
-		tied: boolean,
-	) {
+	constructor(options: BackboneOptions) {
+		const { context, executor, digest, tokenizer, tied } = options
 		this.#context = context
 		this.#executor = executor
 		this.#digest = digest

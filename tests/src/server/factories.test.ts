@@ -30,7 +30,9 @@ describe('createFileSource', () => {
 	})
 
 	it('rejects with ABORT for an aborted signal', async () => {
-		await expect(createFileSource(scratch.path, AbortSignal.abort())).rejects.toMatchObject({
+		await expect(
+			createFileSource(scratch.path, { signal: AbortSignal.abort() }),
+		).rejects.toMatchObject({
 			code: 'ABORT',
 		})
 	})
@@ -38,11 +40,13 @@ describe('createFileSource', () => {
 	it('rejects a failed stat with ABORT and the caller reason when the signal aborts in flight, and SOURCE under a live one', async () => {
 		const reason = new LearnError('The caller stopped.', { code: 'FORMAT' })
 		const controller = new AbortController()
-		const created = createFileSource(join(scratch.path, 'absent.bin'), controller.signal)
+		const created = createFileSource(join(scratch.path, 'absent.bin'), {
+			signal: controller.signal,
+		})
 		controller.abort(reason)
 		await expect(created).rejects.toMatchObject({ code: 'ABORT', cause: reason })
 		await expect(
-			createFileSource(join(scratch.path, 'absent.bin'), new AbortController().signal),
+			createFileSource(join(scratch.path, 'absent.bin'), { signal: new AbortController().signal }),
 		).rejects.toMatchObject({ code: 'SOURCE' })
 	})
 })

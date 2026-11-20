@@ -62,7 +62,7 @@ const executor =
 	globalThis.crossOriginIsolated === true
 		? createThreadExecutor(createWebThreadHost())
 		: createSerialExecutor()
-const backbone = await createBackbone(await createHTTPSource(BASE_URL), executor, { strict: true })
+const backbone = await createBackbone(await createHTTPSource(BASE_URL), { executor, strict: true })
 ```
 
 ## Ask a question
@@ -88,13 +88,12 @@ const refund: JudgeQuestion = {
 }
 const state = 'I want my money back for this order.'
 
-const backbone = await createBackbone(
-	await createFileSource(BASE_PATH),
-	createThreadExecutor(createNodeThreadHost()),
-	{ strict: true },
-)
+const backbone = await createBackbone(await createFileSource(BASE_PATH), {
+	executor: createThreadExecutor(createNodeThreadHost()),
+	strict: true,
+})
 try {
-	const head = await createHead(await createFileSource(HEAD_PATH), backbone)
+	const head = await createHead(await createFileSource(HEAD_PATH), { backbone })
 	const judge = createLearnJudge({ backbone, heads: [head] })
 	const result = await judge.ask({ state, questions: { refund } }, AbortSignal.timeout(10_000))
 	result.answers.refund?.form // 'noul'
@@ -501,9 +500,7 @@ on Qwen3.5 is deferred.
 ## Surface
 
 Every table uses `Name | Kind | Signature | Summary`, and each `Signature` cell is the compiler's
-projection of the declaration. The `Backbone` class `createBackbone` constructs stays out of the
-barrel: a consumer reaches it through that factory and `BackboneInterface`. So does the
-`WordMerge` class the tokenizer runs once per piece: a consumer reaches it through `encode`.
+projection of the declaration.
 
 ### Errors
 
@@ -541,20 +538,23 @@ The shapes of GGUF files and Hugging Face checkpoints, from [`types.ts`](../src/
 The contracts of the byte seam, the tokenizer, the backbone, the heads, and the judge's options,
 from [`types.ts`](../src/core/types.ts):
 
-| Name                  | Kind      | Signature                                                                                       | Summary                                                                                                                                 |
-| --------------------- | --------- | ----------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `ByteSourceInterface` | interface | `{ size, read() }`                                                                              | Reads bytes of one model file by offset and length.                                                                                     |
-| `TokenizerInterface`  | interface | `{ span, template?, begin?, end?, ends, encode(), decode(), bytes() }`                          | Encodes text into token ids and decodes token ids into text, as the base file's tokenizer metadata defines.                             |
-| `TokenizerOptions`    | interface | `{ tokens, types, merges, patterns, begin?, prepend?, end?, ends?, template? }`                 | Configures a tokenizer: its byte-level BPE vocabulary, the patterns that split text, and the ids and chat template the base file names. |
-| `BackboneOptions`     | interface | `{ strict?, limit?, signal? }`                                                                  | Configures a backbone.                                                                                                                  |
-| `BackboneInterface`   | interface | `{ architecture, digest, tokenizer, strict, limit, embed(), predict(), generate(), destroy() }` | Embeds token states, predicts next-token logits, and generates token ids with a loaded base file, frozen.                               |
-| `HeadPooling`         | type      | `'mean'`                                                                                        | Names how a head pools the per-token features into one feature.                                                                         |
-| `Calibration`         | interface | `{ temperature, bias }`                                                                         | Carries the calibration a head applies to its logits before the softmax.                                                                |
-| `HeadRecord`          | interface | `{ base, depth, pooling, signature, labels, calibration, dataset, seed, metrics }`              | Describes a head file's owned `orkestrel.*` record, which a reader admits whole.                                                        |
-| `HeadWeights`         | interface | `{ matrix, bias, mean, scale }`                                                                 | Carries the parameters of a linear head over standardized features.                                                                     |
-| `HeadInterface`       | interface | `{ digest, record, predict() }`                                                                 | Turns a backbone feature into a calibrated distribution over its labels.                                                                |
-| `HeadOptions`         | interface | `{ digest, record, weights, strict }`                                                           | Configures a head: its file's digest, its record, its weights, and its softmax mode.                                                    |
-| `LearnJudgeOptions`   | interface | `{ id?, name?, backbone, heads }`                                                               | Configures a learn judge: its identity, the backbone it embeds states with, and the heads that answer its questions.                    |
+| Name                  | Kind      | Signature                                                                                       | Summary                                                                                                                                                                          |
+| --------------------- | --------- | ----------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ByteSourceInterface` | interface | `{ size, read() }`                                                                              | Reads bytes of one model file by offset and length.                                                                                                                              |
+| `TokenizerInterface`  | interface | `{ span, template?, begin?, end?, ends, encode(), decode(), bytes() }`                          | Encodes text into token ids and decodes token ids into text, as the base file's tokenizer metadata defines.                                                                      |
+| `TokenizerOptions`    | interface | `{ tokens, types, merges, patterns, begin?, prepend?, end?, ends?, template? }`                 | Configures a tokenizer: its byte-level BPE vocabulary, the patterns that split text, and the ids and chat template the base file names.                                          |
+| `WordMergeOptions`    | interface | `{ ranks }`                                                                                     | Configures the merge of one word: the ranks of a BPE merge list.                                                                                                                 |
+| `BackboneOptions`     | interface | `{ context, executor, digest, tokenizer, tied }`                                                | Configures a backbone: its started executor and that executor's context, the base file's digest and tokenizer, and whether the base ties its output projection to its embedding. |
+| `BackboneInput`       | interface | `{ executor, strict?, limit?, signal? }`                                                        | Carries what `createBackbone` loads a base file with: the executor, the kernel mode, the state limit, and the load's signal.                                                     |
+| `BackboneInterface`   | interface | `{ architecture, digest, tokenizer, strict, limit, embed(), predict(), generate(), destroy() }` | Embeds token states, predicts next-token logits, and generates token ids with a loaded base file, frozen.                                                                        |
+| `HeadPooling`         | type      | `'mean'`                                                                                        | Names how a head pools the per-token features into one feature.                                                                                                                  |
+| `Calibration`         | interface | `{ temperature, bias }`                                                                         | Carries the calibration a head applies to its logits before the softmax.                                                                                                         |
+| `HeadRecord`          | interface | `{ base, depth, pooling, signature, labels, calibration, dataset, seed, metrics }`              | Describes a head file's owned `orkestrel.*` record, which a reader admits whole.                                                                                                 |
+| `HeadWeights`         | interface | `{ matrix, bias, mean, scale }`                                                                 | Carries the parameters of a linear head over standardized features.                                                                                                              |
+| `HeadInterface`       | interface | `{ digest, record, predict() }`                                                                 | Turns a backbone feature into a calibrated distribution over its labels.                                                                                                         |
+| `HeadOptions`         | interface | `{ digest, record, weights, strict }`                                                           | Configures a head: its file's digest, its record, its weights, and its softmax mode.                                                                                             |
+| `HeadInput`           | interface | `{ backbone, signal? }`                                                                         | Carries what `createHead` binds a head file with: the backbone it was fitted on, and the read's signal.                                                                          |
+| `LearnJudgeOptions`   | interface | `{ id?, name?, backbone, heads }`                                                               | Configures a learn judge: its identity, the backbone it embeds states with, and the heads that answer its questions.                                                             |
 
 ### Generation, chat-template, and provider types
 
@@ -633,33 +633,37 @@ and [`helpers.ts`](../src/core/helpers.ts):
 
 The implementing classes and the factories that create them, from
 [`MemorySource.ts`](../src/core/sources/MemorySource.ts),
-[`Tokenizer.ts`](../src/core/tokenizers/Tokenizer.ts), [`Kernel.ts`](../src/core/kernels/Kernel.ts),
+[`Tokenizer.ts`](../src/core/tokenizers/Tokenizer.ts),
+[`WordMerge.ts`](../src/core/tokenizers/WordMerge.ts), [`Kernel.ts`](../src/core/kernels/Kernel.ts),
 [`SerialExecutor.ts`](../src/core/executors/SerialExecutor.ts),
 [`ThreadExecutor.ts`](../src/core/executors/ThreadExecutor.ts),
+[`Backbone.ts`](../src/core/backbones/Backbone.ts),
 [`Head.ts`](../src/core/heads/Head.ts), [`LearnJudge.ts`](../src/core/judges/LearnJudge.ts),
 [`factories.ts`](../src/core/factories.ts), and [`compilers.ts`](../src/core/compilers.ts):
 
-| Name                   | Kind     | Signature                                                                                                             | Summary                                                                                                                                                     |
-| ---------------------- | -------- | --------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `MemorySource`         | class    | `new (bytes: Uint8Array) => ByteSourceInterface`                                                                      | Reads a model file held in memory, on any host.                                                                                                             |
-| `Tokenizer`            | class    | `new (options: TokenizerOptions) => TokenizerInterface`                                                               | Encodes text into token ids and decodes token ids into text with a byte-level BPE vocabulary, as a GGUF base file's `tokenizer.ggml.*` metadata defines it. |
-| `Kernel`               | class    | `new (context: ExecutorContext) => Kernel`                                                                            | Runs the forward's kernels over one context's memory on the calling thread, one share at a time.                                                            |
-| `SerialExecutor`       | class    | `new () => ExecutorInterface`                                                                                         | Runs the forward's kernels on the calling thread alone, over a shared or an unshared memory.                                                                |
-| `ThreadExecutor`       | class    | `new (host: ThreadHostInterface) => ExecutorInterface`                                                                | Runs the forward's kernels across the worker threads of a host, over one shared memory.                                                                     |
-| `Head`                 | class    | `new (options: HeadOptions) => HeadInterface`                                                                         | Turns a backbone feature into a calibrated distribution over a head's labels.                                                                               |
-| `LearnJudge`           | class    | `new (options: LearnJudgeOptions) => JudgeInterface`                                                                  | Answers typed questions about a state with a frozen backbone and the heads fitted on its features.                                                          |
-| `createTokenizer`      | function | `(metadata: ReadonlyMap<string, GGUFValue>) => Tokenizer`                                                             | Creates the tokenizer a GGUF base file's `tokenizer.ggml.*` metadata defines.                                                                               |
-| `createSerialExecutor` | function | `() => ExecutorInterface`                                                                                             | Creates an executor that runs the forward's kernels on the calling thread alone.                                                                            |
-| `createThreadExecutor` | function | `(host: ThreadHostInterface) => ExecutorInterface`                                                                    | Creates an executor that runs the forward's kernels across a thread host's workers, and owns that host.                                                     |
-| `createBackbone`       | function | `(source: ByteSourceInterface, executor: ExecutorInterface, options?: BackboneOptions) => Promise<BackboneInterface>` | Creates a backbone by loading a Llama base file onto an executor, which the backbone then owns.                                                             |
-| `createHead`           | function | `(source: ByteSourceInterface, backbone: BackboneInterface, signal?: AbortSignal) => Promise<HeadInterface>`          | Creates a head by reading a head file and binding it to the backbone it was fitted on.                                                                      |
-| `createLearnJudge`     | function | `(options: LearnJudgeOptions) => JudgeInterface`                                                                      | Creates a learn judge over a backbone and its heads, behind `JudgeInterface`.                                                                               |
-| `compileKernel`        | function | `(strict: boolean, shared: boolean) => WebAssembly.Module \| undefined`                                               | Compiles the kernel module for one mode and one memory sharing, or returns undefined where the host refuses its bytes.                                      |
-| `Sampler`              | class    | `new (options?: SamplerOptions) => SamplerInterface`                                                                  | Draws the next token id from next-token logits through llama.cpp's chain of top-k, top-p, temperature, and draw, repeatably under its seed.                 |
-| `createSampler`        | function | `(options?: SamplerOptions) => SamplerInterface`                                                                      | Creates a sampler that draws token ids from next-token logits under its options.                                                                            |
-| `ChatTemplate`         | class    | `new (options: ChatTemplateOptions) => ChatTemplateInterface`                                                         | Renders a conversation into prompt text with the chat template a base file carries, through learn's Jinja subset.                                           |
-| `createChatTemplate`   | function | `(options: ChatTemplateOptions) => ChatTemplateInterface`                                                             | Creates a chat template from the Jinja source a base file carries, behind `ChatTemplateInterface`.                                                          |
-| `compileChatTemplate`  | function | `(source: string) => readonly ChatTemplateStatement[]`                                                                | Compiles a chat template's Jinja source into its statements, as learn's Jinja subset admits it.                                                             |
+| Name                   | Kind     | Signature                                                                           | Summary                                                                                                                                                     |
+| ---------------------- | -------- | ----------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MemorySource`         | class    | `new (bytes: Uint8Array) => ByteSourceInterface`                                    | Reads a model file held in memory, on any host.                                                                                                             |
+| `Tokenizer`            | class    | `new (options: TokenizerOptions) => TokenizerInterface`                             | Encodes text into token ids and decodes token ids into text with a byte-level BPE vocabulary, as a GGUF base file's `tokenizer.ggml.*` metadata defines it. |
+| `WordMerge`            | class    | `new (symbols: readonly string[], options: WordMergeOptions) => WordMerge`          | Merges one word's symbols by a BPE merge list's ranks: the adjacent pair ranked first, the leftmost among equal ranks, until no adjacent pair has a rank.   |
+| `Kernel`               | class    | `new (context: ExecutorContext) => Kernel`                                          | Runs the forward's kernels over one context's memory on the calling thread, one share at a time.                                                            |
+| `SerialExecutor`       | class    | `new () => ExecutorInterface`                                                       | Runs the forward's kernels on the calling thread alone, over a shared or an unshared memory.                                                                |
+| `ThreadExecutor`       | class    | `new (host: ThreadHostInterface) => ExecutorInterface`                              | Runs the forward's kernels across the worker threads of a host, over one shared memory.                                                                     |
+| `Backbone`             | class    | `new (options: BackboneOptions) => BackboneInterface`                               | Embeds token states, predicts next-token logits, and generates token ids with a Llama base whose weights an executor's memory holds, frozen.                |
+| `Head`                 | class    | `new (options: HeadOptions) => HeadInterface`                                       | Turns a backbone feature into a calibrated distribution over a head's labels.                                                                               |
+| `LearnJudge`           | class    | `new (options: LearnJudgeOptions) => JudgeInterface`                                | Answers typed questions about a state with a frozen backbone and the heads fitted on its features.                                                          |
+| `createTokenizer`      | function | `(metadata: ReadonlyMap<string, GGUFValue>) => Tokenizer`                           | Creates the tokenizer a GGUF base file's `tokenizer.ggml.*` metadata defines.                                                                               |
+| `createSerialExecutor` | function | `() => ExecutorInterface`                                                           | Creates an executor that runs the forward's kernels on the calling thread alone.                                                                            |
+| `createThreadExecutor` | function | `(host: ThreadHostInterface) => ExecutorInterface`                                  | Creates an executor that runs the forward's kernels across a thread host's workers, and owns that host.                                                     |
+| `createBackbone`       | function | `(source: ByteSourceInterface, input: BackboneInput) => Promise<BackboneInterface>` | Creates a backbone by loading a Llama base file onto an executor, which the backbone then owns.                                                             |
+| `createHead`           | function | `(source: ByteSourceInterface, input: HeadInput) => Promise<HeadInterface>`         | Creates a head by reading a head file and binding it to the backbone it was fitted on.                                                                      |
+| `createLearnJudge`     | function | `(options: LearnJudgeOptions) => JudgeInterface`                                    | Creates a learn judge over a backbone and its heads, behind `JudgeInterface`.                                                                               |
+| `compileKernel`        | function | `(strict: boolean, shared: boolean) => WebAssembly.Module \| undefined`             | Compiles the kernel module for one mode and one memory sharing, or returns undefined where the host refuses its bytes.                                      |
+| `Sampler`              | class    | `new (options?: SamplerOptions) => SamplerInterface`                                | Draws the next token id from next-token logits through llama.cpp's chain of top-k, top-p, temperature, and draw, repeatably under its seed.                 |
+| `createSampler`        | function | `(options?: SamplerOptions) => SamplerInterface`                                    | Creates a sampler that draws token ids from next-token logits under its options.                                                                            |
+| `ChatTemplate`         | class    | `new (options: ChatTemplateOptions) => ChatTemplateInterface`                       | Renders a conversation into prompt text with the chat template a base file carries, through learn's Jinja subset.                                           |
+| `createChatTemplate`   | function | `(options: ChatTemplateOptions) => ChatTemplateInterface`                           | Creates a chat template from the Jinja source a base file carries, behind `ChatTemplateInterface`.                                                          |
+| `compileChatTemplate`  | function | `(source: string) => readonly ChatTemplateStatement[]`                              | Compiles a chat template's Jinja source into its statements, as learn's Jinja subset admits it.                                                             |
 
 ### GGUF constants
 
@@ -1218,10 +1222,11 @@ and [`constants.ts`](../src/server/constants.ts):
 
 | Name                    | Kind      | Signature                                                                      | Summary                                                                                                 |
 | ----------------------- | --------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------- |
-| `createFileSource`      | function  | `(path: string \| URL, signal?: AbortSignal) => Promise<FileSource>`           | Creates a byte source over a local file, reading its size first.                                        |
+| `createFileSource`      | function  | `(path: string \| URL, input?: FileSourceInput) => Promise<FileSource>`        | Creates a byte source over a local file, reading its size first.                                        |
 | `createNodeThreadHost`  | function  | `(options?: ThreadHostOptions) => ThreadHostInterface`                         | Creates a thread host over `node:worker_threads`.                                                       |
 | `FileSource`            | class     | `new (path: string \| URL, options: FileSourceOptions) => ByteSourceInterface` | Reads a model file from the local file system through `node:fs`.                                        |
 | `FileSourceOptions`     | interface | `{ size }`                                                                     | Configures a byte source over a local file: the file's length.                                          |
+| `FileSourceInput`       | interface | `{ signal? }`                                                                  | Carries what `createFileSource` reads a local file's size with: the read's signal.                      |
 | `NodeThreadHost`        | class     | `new (options?: ThreadHostOptions) => ThreadHostInterface`                     | Starts, waits on, and destroys `node:worker_threads` workers for a thread program.                      |
 | `NODE_THREAD_BOOTSTRAP` | const     | `string`                                                                       | Holds the bootstrap line a `NodeThreadHost` appends to a program's source before a worker evaluates it. |
 
@@ -1394,6 +1399,12 @@ parts.length <= 8 // true
 | `start`   | `Promise<void>` | Starts every worker on a program and its setup, and resolves once each reports ready.             |
 | `wait`    | `void`          | Spins on `Atomics.load` while `control[index]` holds `value`, for at most `timeout` milliseconds. |
 | `destroy` | `Promise<void>` | Terminates every worker; a second call does nothing.                                              |
+
+#### `WordMerge`
+
+| Method    | Returns             | Summary                                            |
+| --------- | ------------------- | -------------------------------------------------- |
+| `execute` | `readonly string[]` | Merges the word until no adjacent pair has a rank. |
 
 #### `Kernel`
 

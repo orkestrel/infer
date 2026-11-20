@@ -455,6 +455,23 @@ export interface TokenizerOptions {
 }
 
 /**
+ * Configures the merge of one word: the ranks of a BPE merge list.
+ *
+ * @remarks
+ * `ranks` maps each merge, written as `"a b"`, to its position in the merge list, so the lower rank
+ * merges first.
+ *
+ * @example
+ * ```ts
+ * const options: WordMergeOptions = { ranks: new Map([['a b', 0], ['ab c', 1]]) }
+ * ```
+ */
+export interface WordMergeOptions {
+	/** Holds each merge, as `"a b"`, by rank. */
+	readonly ranks: ReadonlyMap<string, number>
+}
+
+/**
  * Carries what an executor needs to run the forward's kernels: the memory, the compiled kernel, the
  * kernel mode, and the shape the memory is laid out for.
  *
@@ -823,23 +840,57 @@ export interface ThreadHostOptions {
 }
 
 /**
- * Configures a backbone.
+ * Configures a backbone: its started executor and that executor's context, the base file's digest
+ * and tokenizer, and whether the base ties its output projection to its embedding.
  *
  * @remarks
- * `strict` selects the kernel mode. If `true`, the kernel runs non-relaxed SIMD with an arithmetic
- * exponential, whose bits agree across hosts; if `false`, it runs relaxed SIMD with the host's
- * `Math.exp`. The P2 probe read the strict mode at 1.23 to 1.35 times the fast mode's time on Node
- * 22 and Chromium. Default: `false`. `limit` is
- * the most tokens one forward reads: one `embed`'s state, one `predict`'s sequence, and one
- * generation's prompt and drawn tokens together. It sizes the memory. Default: 128. `signal` cancels
- * the load.
+ * `context` is the context `executor` started on, whose memory holds the base's weights where
+ * `computeMemoryLayout` places them for its `architecture` and `limit`, as `writeWeights` writes
+ * them; the backbone reads its `strict` mode, its `architecture`, and its `limit` from it.
+ * `executor` is the started executor, which the backbone then owns and destroys. `digest` is the
+ * digest of the base file, and `tokenizer` the tokenizer its metadata defines. If `tied` is `true`,
+ * the base's output projection is its embedding; if `false`, the base stores its own, which
+ * `predict` refuses. `createBackbone` derives each of them from the base file.
  *
  * @example
  * ```ts
- * const options: BackboneOptions = { strict: true, limit: 128 }
+ * const options: BackboneOptions = { context, executor, digest, tokenizer, tied: true }
  * ```
  */
 export interface BackboneOptions {
+	/** Holds the context the executor started on. */
+	readonly context: ExecutorContext
+	/** Holds the started executor, which the backbone owns. */
+	readonly executor: ExecutorInterface
+	/** Holds the digest of the base file. */
+	readonly digest: Digest
+	/** Holds the tokenizer the base file defines. */
+	readonly tokenizer: TokenizerInterface
+	/** If `true`, the base's output projection is its embedding; if `false`, the base stores its own. */
+	readonly tied: boolean
+}
+
+/**
+ * Carries what `createBackbone` loads a base file with: the executor, the kernel mode, the state
+ * limit, and the load's signal.
+ *
+ * @remarks
+ * `executor` is an executor that has not started; it runs the forward's kernels, and the backbone
+ * owns it once the load starts it. `strict` selects the kernel mode. If `true`, the kernel runs
+ * non-relaxed SIMD with an arithmetic exponential, whose bits agree across hosts; if `false`, it
+ * runs relaxed SIMD with the host's `Math.exp`. The P2 probe read the strict mode at 1.23 to 1.35
+ * times the fast mode's time on Node 22 and Chromium. Default: `false`. `limit` is the most tokens
+ * one forward reads: one `embed`'s state, one `predict`'s sequence, and one generation's prompt and
+ * drawn tokens together. It sizes the memory. Default: 128. `signal` cancels the load.
+ *
+ * @example
+ * ```ts
+ * const input: BackboneInput = { executor: createSerialExecutor(), strict: true, limit: 128 }
+ * ```
+ */
+export interface BackboneInput {
+	/** Holds the executor that runs the forward's kernels, not yet started. */
+	readonly executor: ExecutorInterface
 	/** If `true`, the kernel runs the strict mode; if `false`, the fast mode. */
 	readonly strict?: boolean
 	/** Holds the most tokens one `embed`, one `predict`, or one generation reads. */
@@ -1041,6 +1092,27 @@ export interface HeadOptions {
 	readonly weights: HeadWeights
 	/** If `true`, the softmax exponentiates through `exponentiate`; if `false`, through `Math.exp`. */
 	readonly strict: boolean
+}
+
+/**
+ * Carries what `createHead` binds a head file with: the backbone it was fitted on, and the read's
+ * signal.
+ *
+ * @remarks
+ * `backbone` is the backbone the head reads features from: the head file must name its digest, read
+ * a depth within its layers, and read features of its dimension, and the head takes its `strict`
+ * mode. `signal` cancels the read.
+ *
+ * @example
+ * ```ts
+ * const input: HeadInput = { backbone, signal: AbortSignal.timeout(10_000) }
+ * ```
+ */
+export interface HeadInput {
+	/** Holds the backbone the head reads features from. */
+	readonly backbone: BackboneInterface
+	/** Cancels the read. */
+	readonly signal?: AbortSignal
 }
 
 /**

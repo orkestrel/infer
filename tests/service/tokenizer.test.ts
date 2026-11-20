@@ -8,10 +8,10 @@ import {
 	readJSONRecord,
 	readMetadataStrings,
 	tokenizerToMetadata,
+	WordMerge,
 } from '@src/core'
 import { requireValue } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
-import { WordMerge } from '../../src/core/tokenizers/WordMerge.js'
 import {
 	buildMergeRanks,
 	buildSeededWords,
@@ -60,7 +60,7 @@ describe('the SmolLM2-135M tokenizer through a GGUF file', async () => {
 			encodeByteLevel('ab'.repeat(500)),
 		]
 		const differences = words.filter((word) => {
-			const fast = new WordMerge(word, ranks).execute()
+			const fast = new WordMerge(word, { ranks }).execute()
 			return JSON.stringify(fast) !== JSON.stringify(mergeByRescan(word, ranks))
 		})
 		expect(differences).toStrictEqual([])

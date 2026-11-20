@@ -1,14 +1,15 @@
 import type { JudgeInterface } from '@orkestrel/agent'
 import type { TimeoutInterface } from '@orkestrel/timeout'
 import type {
+	BackboneInput,
 	BackboneInterface,
-	BackboneOptions,
 	ByteSourceInterface,
 	ChatTemplateInterface,
 	ChatTemplateOptions,
 	ExecutorContext,
 	ExecutorInterface,
 	GGUFValue,
+	HeadInput,
 	HeadInterface,
 	LearnJudgeOptions,
 	SamplerInterface,
@@ -236,24 +237,26 @@ export function createThreadDeadline(
  * `predict` refuses with the `FORMAT` code, because the forward projects through the embedding.
  *
  * @param source - The base file's bytes
- * @param executor - An executor that has not started, which runs the forward's kernels
- * @param options - The kernel mode, the state limit, and the load's signal
+ * @param input - The executor, which has not started, the kernel mode, the state limit, and the
+ * load's signal
  * @returns The loaded backbone
  *
  * @example
  * ```ts
- * const backbone = await createBackbone(new MemorySource(bytes), createSerialExecutor(), { strict: true })
+ * const backbone = await createBackbone(new MemorySource(bytes), {
+ * 	executor: createSerialExecutor(),
+ * 	strict: true,
+ * })
  * backbone.architecture.layers // 30, for SmolLM2-135M
  * ```
  */
 export async function createBackbone(
 	source: ByteSourceInterface,
-	executor: ExecutorInterface,
-	options: BackboneOptions = {},
+	input: BackboneInput,
 ): Promise<BackboneInterface> {
-	const { signal } = options
-	const strict = options.strict ?? false
-	const limit = options.limit ?? BACKBONE_LIMIT
+	const { executor, signal } = input
+	const strict = input.strict ?? false
+	const limit = input.limit ?? BACKBONE_LIMIT
 	if (!matchesCount(limit, 1)) {
 		throw new LearnError(`A backbone needs a positive integer limit; ${limit} is not one.`, {
 			code: 'ARGUMENT',
@@ -306,7 +309,7 @@ export async function createBackbone(
 	}
 	const output = LLAMA_TENSORS['lm_head.weight']
 	const tied = !header.tensors.some((tensor) => tensor.name === output)
-	return new Backbone(context, executor, digest, tokenizer, tied)
+	return new Backbone({ context, executor, digest, tokenizer, tied })
 }
 
 /**
@@ -321,21 +324,21 @@ export async function createBackbone(
  * layers, or over another feature width than the backbone's dimension.
  *
  * @param source - The head file's bytes
- * @param backbone - The backbone the head reads features from
- * @param signal - Cancels the read; it then rejects with the `ABORT` code
+ * @param input - The backbone the head reads features from, and the signal that cancels the read;
+ * it then rejects with the `ABORT` code
  * @returns The head
  *
  * @example
  * ```ts
- * const head = await createHead(await createFileSource('heads/category.gguf'), backbone)
+ * const head = await createHead(await createFileSource('heads/category.gguf'), { backbone })
  * head.predict(await backbone.embed(tokens, head.record.depth))
  * ```
  */
 export async function createHead(
 	source: ByteSourceInterface,
-	backbone: BackboneInterface,
-	signal?: AbortSignal,
+	input: HeadInput,
 ): Promise<HeadInterface> {
+	const { backbone, signal } = input
 	const bytes = await source.read(0, source.size, signal)
 	const digest = await digestBytes(bytes)
 	checkSignal(signal, 'The head load')

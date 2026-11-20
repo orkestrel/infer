@@ -1,12 +1,20 @@
-import type { BackboneInterface, GenerationResult } from '@src/core'
+import type { BackboneInterface, ExecutorContext, GenerationResult } from '@src/core'
 import { captureError, requireValue } from '@orkestrel/test'
 import {
+	Backbone,
+	computeMemoryLayout,
+	computeMemoryLength,
 	digestBytes,
 	createBackbone,
 	createSampler,
+	createTokenizer,
 	importBase,
+	MEMORY_PAGE,
 	MemorySource,
+	readArchitecture,
+	readGGUFHeader,
 	SerialExecutor,
+	writeWeights,
 	yieldTurn,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
@@ -55,7 +63,8 @@ const UNTIED = importBase(
 
 describe('Backbone', () => {
 	it('loads the base it was given: its digest, its shape, its tokenizer, and its mode', async () => {
-		const backbone = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: new SerialExecutor(),
 			strict: true,
 			limit: 16,
 		})
@@ -67,9 +76,40 @@ describe('Backbone', () => {
 		expect(backbone.limit).toBe(16)
 	})
 
+	it('constructs over the context its started executor holds, reading its options, and refuses predict when they name the base untied', async () => {
+		const header = readGGUFHeader(BASE)
+		const architecture = readArchitecture(header.metadata)
+		const limit = 12
+		const pages = Math.ceil((4 * computeMemoryLength(architecture, limit)) / MEMORY_PAGE)
+		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		writeWeights(memory, BASE, header, architecture, computeMemoryLayout(architecture, limit))
+		const context: ExecutorContext = { memory, strict: true, architecture, limit }
+		const executor = new SerialExecutor()
+		await executor.start(context)
+		const digest = await digestBytes(BASE)
+		const tokenizer = createTokenizer(header.metadata)
+		const backbone = new Backbone({ context, executor, digest, tokenizer, tied: true })
+		onTestFinished(() => backbone.destroy())
+		expect(backbone.digest).toBe(digest)
+		expect(backbone.tokenizer).toBe(tokenizer)
+		expect(backbone.architecture).toBe(architecture)
+		expect([backbone.strict, backbone.limit]).toStrictEqual([true, limit])
+		for (const tokens of STATES) {
+			expect(
+				computeRelativeError(
+					computeReferenceLogits(WEIGHTS, TINY_ARCHITECTURE, tokens),
+					await backbone.predict(tokens),
+				),
+			).toBeLessThan(1e-5)
+		}
+		const untied = new Backbone({ context, executor, digest, tokenizer, tied: false })
+		await expect(untied.predict(STATES[1] ?? [])).rejects.toMatchObject({ code: 'FORMAT' })
+	})
+
 	it('pools the final-normalized tokens of an independent half-split forward within 1e-5, at every depth and in both modes', async () => {
 		for (const strict of [true, false]) {
-			const backbone = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+			const backbone = await createBackbone(new MemorySource(BASE), {
+				executor: new SerialExecutor(),
 				strict,
 				limit: 16,
 			})
@@ -86,7 +126,8 @@ describe('Backbone', () => {
 	})
 
 	it('stops after the depth it is asked for: each depth matches its own reference and not the next', async () => {
-		const backbone = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: new SerialExecutor(),
 			limit: 16,
 		})
 		onTestFinished(() => backbone.destroy())
@@ -106,7 +147,10 @@ describe('Backbone', () => {
 
 	it('runs one forward per block it reads: four projections and one gate per block', async () => {
 		const recording = createRecordingExecutor(new SerialExecutor())
-		const backbone = await createBackbone(new MemorySource(BASE), recording.executor, { limit: 16 })
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: recording.executor,
+			limit: 16,
+		})
 		onTestFinished(() => backbone.destroy())
 		await backbone.embed(STATES[1] ?? [], 2)
 		expect(recording.multiplies.count).toBe(8)
@@ -123,7 +167,8 @@ describe('Backbone', () => {
 	})
 
 	it('pools by the mean of every token, not the last token alone', async () => {
-		const backbone = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: new SerialExecutor(),
 			limit: 16,
 		})
 		onTestFinished(() => backbone.destroy())
@@ -141,7 +186,8 @@ describe('Backbone', () => {
 	})
 
 	it('gives a state the same feature alone and after other states', async () => {
-		const backbone = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: new SerialExecutor(),
 			strict: true,
 			limit: 16,
 		})
@@ -152,7 +198,8 @@ describe('Backbone', () => {
 	})
 
 	it('runs concurrent calls one at a time, each to its own feature', async () => {
-		const backbone = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: new SerialExecutor(),
 			strict: true,
 			limit: 16,
 		})
@@ -181,7 +228,8 @@ describe('Backbone', () => {
 	})
 
 	it('admits a state at the limit and refuses one past it, an empty one, an unknown token, and a depth outside the blocks with ARGUMENT', async () => {
-		const backbone = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: new SerialExecutor(),
 			limit: 4,
 		})
 		onTestFinished(() => backbone.destroy())
@@ -201,7 +249,8 @@ describe('Backbone', () => {
 	})
 
 	it('rejects an aborted call with ABORT and its reason, and keeps serving after a cancel', async () => {
-		const backbone = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: new SerialExecutor(),
 			strict: true,
 			limit: 16,
 		})
@@ -231,7 +280,10 @@ describe('Backbone', () => {
 		const recording = createRecordingExecutor(new SerialExecutor(), (count) => {
 			if (count === 1) controller.abort()
 		})
-		const backbone = await createBackbone(new MemorySource(BASE), recording.executor, { limit: 16 })
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: recording.executor,
+			limit: 16,
+		})
 		onTestFinished(() => backbone.destroy())
 		await expect(backbone.embed(STATES[1] ?? [], 3, controller.signal)).rejects.toMatchObject({
 			code: 'ABORT',
@@ -242,11 +294,10 @@ describe('Backbone', () => {
 	it('stops a forward in flight at its next block, then destroys its executor and refuses every later call with DESTROYED', async () => {
 		const executor = new SerialExecutor()
 		const recording = createRecordingExecutor(executor)
-		const backbone: BackboneInterface = await createBackbone(
-			new MemorySource(BASE),
-			recording.executor,
-			{ limit: 16 },
-		)
+		const backbone: BackboneInterface = await createBackbone(new MemorySource(BASE), {
+			executor: recording.executor,
+			limit: 16,
+		})
 		const stopped = backbone.embed(STATES[2] ?? [], 3).catch((error: unknown) => error)
 		const queued = backbone.embed(STATES[1] ?? [], 3).catch((error: unknown) => error)
 		await yieldTurn()
@@ -270,7 +321,8 @@ describe('Backbone', () => {
 
 	it('predicts the logits of the independent forward within 1e-5 in both modes, and not those of the sequence without its last token', async () => {
 		for (const strict of [true, false]) {
-			const backbone = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+			const backbone = await createBackbone(new MemorySource(BASE), {
+				executor: new SerialExecutor(),
 				strict,
 				limit: 16,
 			})
@@ -295,7 +347,8 @@ describe('Backbone', () => {
 	it('predicts the bits of a fresh backbone whatever the cache holds: nothing, a prefix, a longer sequence, a divergent one, or the same one', async () => {
 		const cold = await Promise.all(
 			PREDICT_STEPS.map(async ([tokens]) => {
-				const fresh = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+				const fresh = await createBackbone(new MemorySource(BASE), {
+					executor: new SerialExecutor(),
 					strict: true,
 					limit: 12,
 				})
@@ -303,7 +356,8 @@ describe('Backbone', () => {
 				return fresh.predict(tokens)
 			}),
 		)
-		const backbone = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: new SerialExecutor(),
 			strict: true,
 			limit: 12,
 		})
@@ -317,7 +371,8 @@ describe('Backbone', () => {
 
 	it('runs every block over the tokens after the cached prefix alone, then projects the last one through the embedding', async () => {
 		const recording = createRecordingExecutor(new SerialExecutor())
-		const backbone = await createBackbone(new MemorySource(BASE), recording.executor, {
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: recording.executor,
 			strict: true,
 			limit: 12,
 		})
@@ -353,12 +408,14 @@ describe('Backbone', () => {
 			const recording = createRecordingExecutor(new SerialExecutor(), (count) => {
 				if (count === 4 * TINY_ARCHITECTURE.layers + 2) controller.abort(reason)
 			})
-			const backbone = await createBackbone(new MemorySource(BASE), recording.executor, {
+			const backbone = await createBackbone(new MemorySource(BASE), {
+				executor: recording.executor,
 				strict: true,
 				limit: 12,
 			})
 			onTestFinished(() => backbone.destroy())
-			const fresh = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+			const fresh = await createBackbone(new MemorySource(BASE), {
+				executor: new SerialExecutor(),
 				strict: true,
 				limit: 12,
 			})
@@ -371,7 +428,8 @@ describe('Backbone', () => {
 			expect(recording.multiplies.count).toBe(4 * TINY_ARCHITECTURE.layers + 5)
 			expect(matchesBits(await backbone.predict(next), await fresh.predict(next))).toBe(true)
 		}
-		const backbone = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: new SerialExecutor(),
 			limit: 12,
 		})
 		onTestFinished(() => backbone.destroy())
@@ -383,12 +441,14 @@ describe('Backbone', () => {
 
 	it('keeps every predict and every embed at the bits of a fresh backbone when the two interleave', async () => {
 		const head = [72, 101, 108, 108, 111]
-		const fresh = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+		const fresh = await createBackbone(new MemorySource(BASE), {
+			executor: new SerialExecutor(),
 			strict: true,
 			limit: 12,
 		})
 		onTestFinished(() => fresh.destroy())
-		const backbone = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: new SerialExecutor(),
 			strict: true,
 			limit: 12,
 		})
@@ -410,7 +470,8 @@ describe('Backbone', () => {
 	})
 
 	it('runs concurrent predict and embed calls one at a time, each to its own result in a fresh array', async () => {
-		const fresh = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+		const fresh = await createBackbone(new MemorySource(BASE), {
+			executor: new SerialExecutor(),
 			strict: true,
 			limit: 16,
 		})
@@ -422,7 +483,8 @@ describe('Backbone', () => {
 			await fresh.embed(STATES[1] ?? [], 2),
 			await fresh.predict(STATES[0] ?? []),
 		]
-		const backbone = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: new SerialExecutor(),
 			strict: true,
 			limit: 16,
 		})
@@ -441,7 +503,8 @@ describe('Backbone', () => {
 	})
 
 	it('admits a sequence at the limit and refuses one past it, an empty one, and an id outside the vocabulary with ARGUMENT', async () => {
-		const backbone = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: new SerialExecutor(),
 			limit: 4,
 		})
 		onTestFinished(() => backbone.destroy())
@@ -452,7 +515,8 @@ describe('Backbone', () => {
 	})
 
 	it('refuses predict on a base that stores its own output projection with FORMAT, and embeds with it', async () => {
-		const untied = await createBackbone(new MemorySource(UNTIED), new SerialExecutor(), {
+		const untied = await createBackbone(new MemorySource(UNTIED), {
+			executor: new SerialExecutor(),
 			limit: 4,
 		})
 		onTestFinished(() => untied.destroy())
@@ -461,14 +525,18 @@ describe('Backbone', () => {
 			context: { name: 'output.weight' },
 		})
 		expect(await untied.embed([1, 2], 1)).toHaveLength(8)
-		const tied = await createBackbone(new MemorySource(TIED), new SerialExecutor(), { limit: 4 })
+		const tied = await createBackbone(new MemorySource(TIED), {
+			executor: new SerialExecutor(),
+			limit: 4,
+		})
 		onTestFinished(() => tied.destroy())
 		expect(await tied.predict([1, 2])).toHaveLength(264)
 	})
 
 	it('stops a predict in flight at its next block, then refuses the queued one and every later call with DESTROYED', async () => {
 		const recording = createRecordingExecutor(new SerialExecutor())
-		const backbone = await createBackbone(new MemorySource(BASE), recording.executor, {
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: recording.executor,
 			limit: 16,
 		})
 		const stopped = backbone.predict(STATES[2] ?? []).catch((error: unknown) => error)
@@ -486,7 +554,8 @@ describe('Backbone', () => {
 	it.each(GENERATION_CASES)(
 		'generates the tokens a predict loop reads and ends with their reason: $name',
 		async (entry) => {
-			const backbone = await createBackbone(new MemorySource(CHAT), new SerialExecutor(), {
+			const backbone = await createBackbone(new MemorySource(CHAT), {
+				executor: new SerialExecutor(),
 				strict: true,
 				limit: entry.context,
 			})
@@ -503,7 +572,8 @@ describe('Backbone', () => {
 
 	it('forwards the prompt once and each drawn token alone, and never the token that fills the limit', async () => {
 		const recording = createRecordingExecutor(new SerialExecutor())
-		const backbone = await createBackbone(new MemorySource(CHAT), recording.executor, {
+		const backbone = await createBackbone(new MemorySource(CHAT), {
+			executor: recording.executor,
 			strict: true,
 			limit: 12,
 		})
@@ -520,7 +590,8 @@ describe('Backbone', () => {
 	})
 
 	it('refuses an empty prompt, one that fills the limit, an id outside the vocabulary, and a cap that is no positive integer with ARGUMENT on its first next()', async () => {
-		const backbone = await createBackbone(new MemorySource(CHAT), new SerialExecutor(), {
+		const backbone = await createBackbone(new MemorySource(CHAT), {
+			executor: new SerialExecutor(),
 			limit: 6,
 		})
 		onTestFinished(() => backbone.destroy())
@@ -546,7 +617,8 @@ describe('Backbone', () => {
 	})
 
 	it('refuses a draw outside the vocabulary with ARGUMENT, and a base that stores its own output projection with FORMAT', async () => {
-		const backbone = await createBackbone(new MemorySource(CHAT), new SerialExecutor(), {
+		const backbone = await createBackbone(new MemorySource(CHAT), {
+			executor: new SerialExecutor(),
 			limit: 6,
 		})
 		onTestFinished(() => backbone.destroy())
@@ -555,7 +627,8 @@ describe('Backbone', () => {
 			code: 'ARGUMENT',
 			context: { token: 266 },
 		})
-		const untied = await createBackbone(new MemorySource(UNTIED), new SerialExecutor(), {
+		const untied = await createBackbone(new MemorySource(UNTIED), {
+			executor: new SerialExecutor(),
 			limit: 4,
 		})
 		onTestFinished(() => untied.destroy())
@@ -571,7 +644,8 @@ describe('Backbone', () => {
 			GENERATION_CASES.find((candidate) => candidate.reason === 'context'),
 			'a case that fills the limit',
 		)
-		const fresh = await createBackbone(new MemorySource(CHAT), new SerialExecutor(), {
+		const fresh = await createBackbone(new MemorySource(CHAT), {
+			executor: new SerialExecutor(),
 			strict: true,
 			limit: entry.context,
 		})
@@ -583,7 +657,8 @@ describe('Backbone', () => {
 		const recording = createRecordingExecutor(new SerialExecutor(), (count) => {
 			if (count === blocks + 2) controller.abort(reason)
 		})
-		const backbone = await createBackbone(new MemorySource(CHAT), recording.executor, {
+		const backbone = await createBackbone(new MemorySource(CHAT), {
+			executor: recording.executor,
 			strict: true,
 			limit: entry.context,
 		})
@@ -612,7 +687,8 @@ describe('Backbone', () => {
 
 	it('ends at an early return() with no further forward, and leaves the backbone generating what a fresh one does', async () => {
 		const recording = createRecordingExecutor(new SerialExecutor())
-		const backbone = await createBackbone(new MemorySource(CHAT), recording.executor, {
+		const backbone = await createBackbone(new MemorySource(CHAT), {
+			executor: recording.executor,
 			strict: true,
 			limit: 12,
 		})
@@ -635,7 +711,8 @@ describe('Backbone', () => {
 	})
 
 	it('writes, for each of two generations interleaved on one backbone, what it writes alone, greedily and under a seed', async () => {
-		const fresh = await createBackbone(new MemorySource(CHAT), new SerialExecutor(), {
+		const fresh = await createBackbone(new MemorySource(CHAT), {
+			executor: new SerialExecutor(),
 			strict: true,
 			limit: 32,
 		})
@@ -649,7 +726,8 @@ describe('Backbone', () => {
 			await collectGeneration(fresh.generate(chat, { sampler: createSampler(seeded) })),
 			await collectGeneration(fresh.generate(chat, { sampler: createSampler(other) })),
 		]
-		const backbone = await createBackbone(new MemorySource(CHAT), new SerialExecutor(), {
+		const backbone = await createBackbone(new MemorySource(CHAT), {
+			executor: new SerialExecutor(),
 			strict: true,
 			limit: 32,
 		})
@@ -679,7 +757,8 @@ describe('Backbone', () => {
 	})
 
 	it('refuses the next step of a generation the backbone was destroyed under, and a later generation, with DESTROYED', async () => {
-		const backbone = await createBackbone(new MemorySource(CHAT), new SerialExecutor(), {
+		const backbone = await createBackbone(new MemorySource(CHAT), {
+			executor: new SerialExecutor(),
 			limit: 12,
 		})
 		const generation = backbone.generate(backbone.tokenizer.encode('hello world'))

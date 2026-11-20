@@ -6175,7 +6175,7 @@ export function readHeadWeights(
  *
  * @example
  * ```ts
- * const head = await createHead(new MemorySource(buildHeadGGUF(record, weights)), backbone)
+ * const head = await createHead(new MemorySource(buildHeadGGUF(record, weights)), { backbone })
  * ```
  */
 export function buildHeadGGUF(record: HeadRecord, weights: HeadWeights): Uint8Array<ArrayBuffer> {

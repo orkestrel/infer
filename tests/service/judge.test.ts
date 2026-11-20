@@ -29,7 +29,7 @@ describe('the learn judge on SmolLM2-135M with seeded P2-shaped heads over 15 No
 	const files = await readModelFiles()
 	const backbone = await createBackbone(
 		new MemorySource(importBase(files.weights, files.tokenizer, files.config)),
-		createThreadExecutor(createNodeThreadHost({ size: 15 })),
+		{ executor: createThreadExecutor(createNodeThreadHost({ size: 15 })) },
 	)
 	const fixtures = await buildProbeHeadFixtures(
 		buildSeededProbeHeads(backbone.architecture.dimension, PROBE_CATEGORIES.length),
@@ -41,7 +41,7 @@ describe('the learn judge on SmolLM2-135M with seeded P2-shaped heads over 15 No
 		backbone,
 		heads: await Promise.all(
 			fixtures.map(async (fixture) =>
-				createHead(new MemorySource(buildHeadGGUF(fixture.record, fixture.weights)), backbone),
+				createHead(new MemorySource(buildHeadGGUF(fixture.record, fixture.weights)), { backbone }),
 			),
 		),
 	})

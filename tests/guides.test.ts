@@ -28,15 +28,6 @@ const MODULES = Object.freeze({
 	[`${PACKAGE_NAME}/browser`]: 'src/browser',
 	'@src/browser': 'src/browser',
 })
-/**
- * Declarations deliberately kept out of the barrel, as `computeSymbolKey` strings.
- *
- * `Backbone` is the class `createBackbone` constructs over a started executor, so a consumer reaches
- * it through that factory and `BackboneInterface`. `WordMerge` is the merge the tokenizer runs per
- * piece, so a consumer reaches it through `Tokenizer.encode`. Naming each here makes the omission
- * intentional, and the assertion that follows fails when a name here stops being stranded.
- */
-const INTERNAL: readonly string[] = Object.freeze(['class Backbone', 'class WordMerge'])
 /** Holds the state the flagship fences ask about. */
 const STATE = 'I want my money back for this order.'
 /** Holds a state that encodes to more tokens than the default limit of 128. */
@@ -170,14 +161,8 @@ await new GuideCommand({
 				expect(source.surface().filter((symbol) => symbol.summary === undefined)).toEqual([])
 			})
 
-			it('re-exports every direct declaration that is not named internal', () => {
-				const stranded = findMissingSymbols(source.exports(), source.surface())
-				expect(stranded.filter((key) => !INTERNAL.includes(key))).toEqual([])
-			})
-
-			it('names no symbol internal that the barrel already exports', () => {
-				const stranded = findMissingSymbols(source.exports(), source.surface())
-				expect(INTERNAL.filter((key) => !stranded.includes(key))).toEqual([])
+			it('re-exports every direct declaration', () => {
+				expect(findMissingSymbols(source.exports(), source.surface())).toEqual([])
 			})
 
 			it('re-exports only direct declarations', () => {
@@ -262,13 +247,12 @@ await new GuideCommand({
 				}
 				const state = STATE
 				expect(refund).toStrictEqual(JUDGE_QUESTIONS.noul)
-				const backbone = await createBackbone(
-					await createFileSource(basePath),
-					createThreadExecutor(createNodeThreadHost()),
-					{ strict: true },
-				)
+				const backbone = await createBackbone(await createFileSource(basePath), {
+					executor: createThreadExecutor(createNodeThreadHost()),
+					strict: true,
+				})
 				try {
-					const head = await createHead(await createFileSource(headPath), backbone)
+					const head = await createHead(await createFileSource(headPath), { backbone })
 					const judge = createLearnJudge({ backbone, heads: [head] })
 					const result = await judge.ask(
 						{ state, questions: { refund } },
@@ -289,11 +273,12 @@ await new GuideCommand({
 		})
 
 		it('refuses by key, refuses a long state, carries a cancel, and embeds without the judge', async () => {
-			const backbone = await createBackbone(new MemorySource(BASE), createSerialExecutor(), {
+			const backbone = await createBackbone(new MemorySource(BASE), {
+				executor: createSerialExecutor(),
 				strict: true,
 			})
 			try {
-				const head = await createHead(new MemorySource(HEAD), backbone)
+				const head = await createHead(new MemorySource(HEAD), { backbone })
 				const judge = createLearnJudge({ backbone, heads: [head] })
 				const refund = JUDGE_QUESTIONS.noul
 				const state = STATE
@@ -333,7 +318,8 @@ await new GuideCommand({
 		})
 
 		it('streams a greedy generation and joins its deltas into the completion text', async () => {
-			const backbone = await createBackbone(new MemorySource(BASE), createSerialExecutor(), {
+			const backbone = await createBackbone(new MemorySource(BASE), {
+				executor: createSerialExecutor(),
 				strict: true,
 			})
 			try {
@@ -374,7 +360,7 @@ await new GuideCommand({
 			expect(executor.shared).toBe(false)
 			const BASE_URL = 'https://models.example.com/smollm2-135m.gguf'
 			const source = await createHTTPSource(BASE_URL, { fetch: createRangeFetch(BASE).fetch })
-			const backbone = await createBackbone(source, executor, { strict: true })
+			const backbone = await createBackbone(source, { executor, strict: true })
 			try {
 				expect(backbone.digest).toBe(BASE_DIGEST)
 			} finally {
@@ -520,11 +506,12 @@ await new GuideCommand({
 			const hand = buildHandGGUF({ entries, tensors: records, data: bytes })
 			expect(hand).toStrictEqual(buildHeadGGUF({ ...record, depth: 3 }, fixture.weights))
 
-			const backbone = await createBackbone(new MemorySource(BASE), createSerialExecutor(), {
+			const backbone = await createBackbone(new MemorySource(BASE), {
+				executor: createSerialExecutor(),
 				strict: true,
 			})
 			try {
-				const head = await createHead(new MemorySource(hand), backbone)
+				const head = await createHead(new MemorySource(hand), { backbone })
 				expect(head.record).toEqual({ ...record, depth: 3 })
 
 				const signed = entries.map((entry) =>
@@ -533,14 +520,14 @@ await new GuideCommand({
 						: entry,
 				)
 				const signedFile = buildHandGGUF({ entries: signed, tensors: records, data: bytes })
-				expect((await createHead(new MemorySource(signedFile), backbone)).record.depth).toBe(3)
+				expect((await createHead(new MemorySource(signedFile), { backbone })).record.depth).toBe(3)
 
 				const named = [
 					...entries,
 					{ key: 'general.name', code: 8, payload: encodeHandString('refund') },
 				]
 				const namedFile = buildHandGGUF({ entries: named, tensors: records, data: bytes })
-				expect((await createHead(new MemorySource(namedFile), backbone)).record.depth).toBe(3)
+				expect((await createHead(new MemorySource(namedFile), { backbone })).record.depth).toBe(3)
 
 				const wide = entries.map((entry) =>
 					entry.key === 'orkestrel.depth'
@@ -548,7 +535,7 @@ await new GuideCommand({
 						: entry,
 				)
 				const wideFile = buildHandGGUF({ entries: wide, tensors: records, data: bytes })
-				const widePending = createHead(new MemorySource(wideFile), backbone)
+				const widePending = createHead(new MemorySource(wideFile), { backbone })
 				const wideRefusal = await widePending.catch((error: unknown) => error)
 				expect(isLearnError(wideRefusal) && wideRefusal.code).toBe('RECORD')
 
@@ -557,7 +544,7 @@ await new GuideCommand({
 					{ key: 'orkestrel.color', code: 8, payload: encodeHandString('red') },
 				]
 				const coloredFile = buildHandGGUF({ entries: colored, tensors: records, data: bytes })
-				const coloredPending = createHead(new MemorySource(coloredFile), backbone)
+				const coloredPending = createHead(new MemorySource(coloredFile), { backbone })
 				const coloredRefusal = await coloredPending.catch((error: unknown) => error)
 				expect(isLearnError(coloredRefusal) && coloredRefusal.code).toBe('RECORD')
 			} finally {

@@ -34,20 +34,20 @@ const STATES: ReadonlyArray<readonly number[]> = [
 ]
 
 describe('a backbone and a judge over Node worker threads', async () => {
-	const threaded = await createBackbone(
-		new MemorySource(BASE),
-		createThreadExecutor(createNodeThreadHost({ size: 3 })),
-		{ strict: true, limit: 12 },
-	)
-	const serial = await createBackbone(new MemorySource(BASE), createSerialExecutor(), {
+	const threaded = await createBackbone(new MemorySource(BASE), {
+		executor: createThreadExecutor(createNodeThreadHost({ size: 3 })),
 		strict: true,
 		limit: 12,
 	})
-	const fast = await createBackbone(
-		new MemorySource(BASE),
-		createThreadExecutor(createNodeThreadHost({ size: 3 })),
-		{ limit: 12 },
-	)
+	const serial = await createBackbone(new MemorySource(BASE), {
+		executor: createSerialExecutor(),
+		strict: true,
+		limit: 12,
+	})
+	const fast = await createBackbone(new MemorySource(BASE), {
+		executor: createThreadExecutor(createNodeThreadHost({ size: 3 })),
+		limit: 12,
+	})
 
 	afterAll(async () => {
 		await Promise.all([threaded.destroy(), serial.destroy(), fast.destroy()])
@@ -107,7 +107,7 @@ describe('a backbone and a judge over Node worker threads', async () => {
 				createLearnJudge({
 					backbone,
 					heads: await Promise.all(
-						files.map(async (bytes) => createHead(new MemorySource(bytes), backbone)),
+						files.map(async (bytes) => createHead(new MemorySource(bytes), { backbone })),
 					),
 				}),
 			),

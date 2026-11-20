@@ -16,10 +16,9 @@ describe('the forward on SmolLM2-135M over 15 Node workers', async () => {
 	const files = await readModelFiles()
 	const base = importBase(files.weights, files.tokenizer, files.config)
 	const begun = performance.now()
-	const backbone = await createBackbone(
-		new MemorySource(base),
-		createThreadExecutor(createNodeThreadHost({ size: 15 })),
-	)
+	const backbone = await createBackbone(new MemorySource(base), {
+		executor: createThreadExecutor(createNodeThreadHost({ size: 15 })),
+	})
 	console.info(
 		`backbone load of the ${base.length}-byte base onto 15 Node workers: ${(performance.now() - begun).toFixed(1)} ms`,
 	)

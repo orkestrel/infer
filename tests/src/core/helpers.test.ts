@@ -1254,7 +1254,8 @@ describe('importBase', () => {
 		const states = PARITY_STATES.map((state) => createTokenizer(header.metadata).encode(state))
 		const features = await Promise.all(
 			[base, narrowed, control].map(async (bytes) => {
-				const backbone = await createBackbone(new MemorySource(bytes), createSerialExecutor(), {
+				const backbone = await createBackbone(new MemorySource(bytes), {
+					executor: createSerialExecutor(),
 					strict: true,
 				})
 				try {

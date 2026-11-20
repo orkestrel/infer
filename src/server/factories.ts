@@ -1,4 +1,5 @@
 import type { ThreadHostInterface, ThreadHostOptions } from '@src/core'
+import type { FileSourceInput } from './types.js'
 import { buildSourceError, checkSignal, LearnError, renderQuoted } from '@src/core'
 import { stat } from 'node:fs/promises'
 import { NodeThreadHost } from './hosts/NodeThreadHost.js'
@@ -9,10 +10,10 @@ import { FileSource } from './sources/FileSource.js'
  *
  * @remarks
  * Rejects with the `SOURCE` code when the path names no readable regular file, carrying the host's
- * failure as the cause, and with the `ABORT` code when the signal aborts.
+ * failure as the cause, and with the `ABORT` code when `input.signal` aborts.
  *
  * @param path - The file's path or `file:` URL
- * @param signal - Cancels the creation; it then rejects with the `ABORT` code
+ * @param input - The signal that cancels the creation; it then rejects with the `ABORT` code
  * @returns The source
  *
  * @example
@@ -23,8 +24,9 @@ import { FileSource } from './sources/FileSource.js'
  */
 export async function createFileSource(
 	path: string | URL,
-	signal?: AbortSignal,
+	input?: FileSourceInput,
 ): Promise<FileSource> {
+	const signal = input?.signal
 	checkSignal(signal, 'The read')
 	const stats = await stat(path).catch((error: unknown) => {
 		throw buildSourceError(error, `The file ${renderQuoted(String(path))} cannot be read.`, signal)

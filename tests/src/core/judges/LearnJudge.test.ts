@@ -38,7 +38,8 @@ const SIGNAL = new AbortController().signal
 
 describe('LearnJudge', async () => {
 	const recording = createRecordingExecutor(new SerialExecutor())
-	const backbone = await createBackbone(new MemorySource(BASE), recording.executor, {
+	const backbone = await createBackbone(new MemorySource(BASE), {
+		executor: recording.executor,
 		strict: true,
 		limit: 12,
 	})
@@ -49,7 +50,7 @@ describe('LearnJudge', async () => {
 	])
 	const files = fixtures.map((fixture) => buildHeadGGUF(fixture.record, fixture.weights))
 	const heads = await Promise.all(
-		files.map(async (bytes) => createHead(new MemorySource(bytes), backbone)),
+		files.map(async (bytes) => createHead(new MemorySource(bytes), { backbone })),
 	)
 	const judge = new LearnJudge({ backbone, heads })
 	const request: JudgeRequest = { state: STATE, questions: JUDGE_QUESTIONS }
@@ -237,13 +238,14 @@ describe('LearnJudge', async () => {
 		const stopping = createRecordingExecutor(new SerialExecutor(), (count) => {
 			if (count === 5) controller.abort()
 		})
-		const aborting = await createBackbone(new MemorySource(BASE), stopping.executor, {
+		const aborting = await createBackbone(new MemorySource(BASE), {
+			executor: stopping.executor,
 			strict: true,
 			limit: 12,
 		})
 		onTestFinished(() => aborting.destroy())
 		const bound = await Promise.all(
-			files.map(async (bytes) => createHead(new MemorySource(bytes), aborting)),
+			files.map(async (bytes) => createHead(new MemorySource(bytes), { backbone: aborting })),
 		)
 		const cancelled = new LearnJudge({ backbone: aborting, heads: bound })
 		const error = await cancelled

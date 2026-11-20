@@ -220,7 +220,9 @@ describe('thread host factories', () => {
 
 describe('createBackbone', () => {
 	it('defaults to the fast mode and the admitted limit of 128 tokens', async () => {
-		const backbone = await createBackbone(new MemorySource(BASE), new SerialExecutor())
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: new SerialExecutor(),
+		})
 		onTestFinished(() => backbone.destroy())
 		expect([backbone.strict, backbone.limit]).toStrictEqual([false, 128])
 	})
@@ -228,12 +230,13 @@ describe('createBackbone', () => {
 	it('refuses a limit that is not a positive integer with ARGUMENT, and an aborted load with ABORT', async () => {
 		for (const limit of [0, -1, 1.5, Number.NaN]) {
 			await expect(
-				createBackbone(new MemorySource(BASE), new SerialExecutor(), { limit }),
+				createBackbone(new MemorySource(BASE), { executor: new SerialExecutor(), limit }),
 			).rejects.toMatchObject({ code: 'ARGUMENT' })
 		}
 		const reason = new Error('stop')
 		await expect(
-			createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+			createBackbone(new MemorySource(BASE), {
+				executor: new SerialExecutor(),
 				signal: AbortSignal.abort(reason),
 			}),
 		).rejects.toMatchObject({ code: 'ABORT', cause: reason })
@@ -255,11 +258,11 @@ describe('createBackbone', () => {
 			buildGGUF(BASE_HEADER.metadata, narrowed, BASE_DATA),
 			buildGGUF(renamed, BASE_HEADER.tensors, BASE_DATA),
 		]) {
-			await expect(createBackbone(new MemorySource(bytes), executor)).rejects.toMatchObject({
+			await expect(createBackbone(new MemorySource(bytes), { executor })).rejects.toMatchObject({
 				code: 'FORMAT',
 			})
 		}
-		const backbone = await createBackbone(new MemorySource(BASE), executor)
+		const backbone = await createBackbone(new MemorySource(BASE), { executor })
 		onTestFinished(() => backbone.destroy())
 		expect(await backbone.embed([1, 2], 1)).toHaveLength(16)
 	})
@@ -267,20 +270,19 @@ describe('createBackbone', () => {
 	it('refuses memory past one WebAssembly memory before allocating it: ARGUMENT for a limit, FORMAT for a base', async () => {
 		const executor = new SerialExecutor()
 		await expect(
-			createBackbone(new MemorySource(BASE), executor, { limit: 2 ** 28 }),
+			createBackbone(new MemorySource(BASE), { executor, limit: 2 ** 28 }),
 		).rejects.toMatchObject({ code: 'ARGUMENT', context: { limit: 2 ** 28 } })
 		const widened = new Map<string, GGUFValue>([
 			...BASE_HEADER.metadata,
 			['llama.embedding_length', { encoding: 'uint32', value: 2 ** 16 }],
 		])
 		await expect(
-			createBackbone(
-				new MemorySource(buildGGUF(widened, BASE_HEADER.tensors, BASE_DATA)),
+			createBackbone(new MemorySource(buildGGUF(widened, BASE_HEADER.tensors, BASE_DATA)), {
 				executor,
-				{ limit: 1 },
-			),
+				limit: 1,
+			}),
 		).rejects.toMatchObject({ code: 'FORMAT', context: { limit: 1 } })
-		const backbone = await createBackbone(new MemorySource(BASE), executor, { limit: 2 ** 10 })
+		const backbone = await createBackbone(new MemorySource(BASE), { executor, limit: 2 ** 10 })
 		onTestFinished(() => backbone.destroy())
 		expect(backbone.limit).toBe(2 ** 10)
 	})
@@ -289,7 +291,7 @@ describe('createBackbone', () => {
 		const executor = new SerialExecutor()
 		for (const layers of HOSTILE_LAYERS) {
 			const source = new MemorySource(buildLayeredBase(layers))
-			const error = await createBackbone(source, executor).catch((caught: unknown) => caught)
+			const error = await createBackbone(source, { executor }).catch((caught: unknown) => caught)
 			expect(isLearnError(error)).toBe(true)
 			expect(error).toMatchObject({
 				code: 'FORMAT',
@@ -306,7 +308,7 @@ describe('createBackbone', () => {
 		)
 		const backbone = await createBackbone(
 			new MemorySource(buildLayeredBase(TINY_ARCHITECTURE.layers)),
-			executor,
+			{ executor },
 		)
 		onTestFinished(() => backbone.destroy())
 		expect(backbone.architecture.layers).toBe(TINY_ARCHITECTURE.layers)
@@ -316,14 +318,15 @@ describe('createBackbone', () => {
 	it('destroys an executor whose start fails and rejects with its failure', async () => {
 		const executor = new SerialExecutor()
 		await executor.destroy()
-		await expect(createBackbone(new MemorySource(BASE), executor)).rejects.toMatchObject({
+		await expect(createBackbone(new MemorySource(BASE), { executor })).rejects.toMatchObject({
 			code: 'DESTROYED',
 		})
 	})
 })
 
 describe('createHead', async () => {
-	const backbone = await createBackbone(new MemorySource(BASE), new SerialExecutor(), {
+	const backbone = await createBackbone(new MemorySource(BASE), {
+		executor: new SerialExecutor(),
 		strict: true,
 	})
 	const fixture = await buildHeadFixture(JUDGE_QUESTIONS.choice, backbone.digest, 2, 7)
@@ -334,7 +337,7 @@ describe('createHead', async () => {
 	afterAll(() => backbone.destroy())
 
 	it('reads a head file bound to its backbone, named by the digest of its bytes', async () => {
-		const head = await createHead(new MemorySource(bytes), backbone)
+		const head = await createHead(new MemorySource(bytes), { backbone })
 		expect(head.record).toEqual(fixture.record)
 		expect(head.digest).toBe(await digestBytes(bytes))
 		expect(head.predict(await backbone.embed([1, 2, 3], 2))).toHaveLength(3)
@@ -352,7 +355,7 @@ describe('createHead', async () => {
 				scale: narrow.weights.scale.subarray(0, 8),
 			}),
 		]) {
-			await expect(createHead(new MemorySource(file), backbone)).rejects.toMatchObject({
+			await expect(createHead(new MemorySource(file), { backbone })).rejects.toMatchObject({
 				code: 'BINDING',
 			})
 		}
@@ -360,7 +363,7 @@ describe('createHead', async () => {
 
 	it('refuses a file without a record with RECORD, without a head tensor with FORMAT, and an aborted read with ABORT', async () => {
 		await expect(
-			createHead(new MemorySource(buildGGUF(new Map(), header.tensors, data)), backbone),
+			createHead(new MemorySource(buildGGUF(new Map(), header.tensors, data)), { backbone }),
 		).rejects.toMatchObject({ code: 'RECORD' })
 		await expect(
 			createHead(
@@ -371,18 +374,18 @@ describe('createHead', async () => {
 						data,
 					),
 				),
-				backbone,
+				{ backbone },
 			),
 		).rejects.toMatchObject({ code: 'FORMAT' })
 		await expect(
-			createHead(new MemorySource(bytes), backbone, AbortSignal.abort()),
+			createHead(new MemorySource(bytes), { backbone, signal: AbortSignal.abort() }),
 		).rejects.toMatchObject({ code: 'ABORT' })
 	})
 
 	it('creates a learn judge over the backbone and its heads', async () => {
 		const judge = createLearnJudge({
 			backbone,
-			heads: [await createHead(new MemorySource(bytes), backbone)],
+			heads: [await createHead(new MemorySource(bytes), { backbone })],
 		})
 		expect(judge).toBeInstanceOf(LearnJudge)
 		expect(judge.name).toBe('learn')

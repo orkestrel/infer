@@ -160,7 +160,7 @@ export class Tokenizer implements TokenizerInterface {
 		return pieces.flatMap((piece) =>
 			new WordMerge(
 				Array.from(UTF8_ENCODER.encode(piece), (byte) => this.#alphabet[byte] ?? ''),
-				this.#ranks,
+				{ ranks: this.#ranks },
 			)
 				.execute()
 				.map((symbol) => this.#readId(symbol)),

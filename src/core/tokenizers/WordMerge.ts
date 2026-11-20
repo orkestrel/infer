@@ -1,3 +1,5 @@
+import type { WordMergeOptions } from '../types.js'
+
 /**
  * Merges one word's symbols by a BPE merge list's ranks: the adjacent pair ranked first, the leftmost
  * among equal ranks, until no adjacent pair has a rank.
@@ -7,12 +9,13 @@
  * Each symbol is keyed by the position of its first character, so a merge keeps the left symbol's
  * key, drops the right symbol's, and leaves every other pair as it stood. A queue ordered by rank,
  * then by position, holds each ranked pair as it forms, and an entry whose symbols have since merged
- * into others is skipped when it reaches the front. The tokenizer runs one per piece over its merge
- * list's indices, so it stays out of the barrel: `Tokenizer.encode` is its caller.
+ * into others is skipped when it reaches the front. `Tokenizer.encode` runs one per piece over its
+ * merge list's ranks.
  *
  * @example
  * ```ts
- * new WordMerge(['a', 'b', 'c'], new Map([['a b', 0], ['ab c', 1]])).execute() // ['abc']
+ * const merge = new WordMerge(['a', 'b', 'c'], { ranks: new Map([['a b', 0], ['ab c', 1]]) })
+ * merge.execute() // ['abc']
  * ```
  */
 export class WordMerge {
@@ -24,9 +27,10 @@ export class WordMerge {
 	 * Creates the merge of one word and queues every ranked pair of its symbols.
 	 *
 	 * @param symbols - The word's symbols, in order
-	 * @param ranks - Each merge, as `"a b"`, by rank
+	 * @param options - The ranks of the merge list, each merge as `"a b"`
 	 */
-	constructor(symbols: readonly string[], ranks: ReadonlyMap<string, number>) {
+	constructor(symbols: readonly string[], options: WordMergeOptions) {
+		const { ranks } = options
 		this.#ranks = ranks
 		this.#symbols = new Map(
 			symbols.map(
@@ -44,6 +48,11 @@ export class WordMerge {
 	 * Merges the word until no adjacent pair has a rank.
 	 *
 	 * @returns The merged symbols, in order
+	 *
+	 * @example
+	 * ```ts
+	 * new WordMerge(['h', 'e', 'y'], { ranks: new Map([['e y', 0]]) }).execute() // ['h', 'ey']
+	 * ```
 	 */
 	execute(): readonly string[] {
 		while (this.#queue.length > 0) this.#merge()

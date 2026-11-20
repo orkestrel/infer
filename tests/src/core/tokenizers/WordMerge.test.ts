@@ -1,5 +1,5 @@
+import { WordMerge } from '@src/core'
 import { describe, expect, it } from 'vitest'
-import { WordMerge } from '../../../../src/core/tokenizers/WordMerge.js'
 import {
 	buildMergeRanks,
 	buildSeededMerges,
@@ -27,14 +27,17 @@ describe('WordMerge', () => {
 			['b c', 0],
 			['c a', 0],
 		])
-		expect(new WordMerge(['a', 'b', 'c'], chain).execute()).toStrictEqual(['abc'])
-		expect(new WordMerge(['h', 'e', 'l', 'l', 'o'], ranks).execute()).toStrictEqual(['hell', 'o'])
-		expect(new WordMerge(['l', 'l', 'l', 'l'], ranks).execute()).toStrictEqual(['ll', 'll'])
-		expect(new WordMerge(['l', 'l', 'l'], ranks).execute()).toStrictEqual(['ll', 'l'])
-		expect(new WordMerge(['b', 'c', 'a'], tied).execute()).toStrictEqual(['bc', 'a'])
-		expect(new WordMerge(['x', 'y'], ranks).execute()).toStrictEqual(['x', 'y'])
-		expect(new WordMerge([], ranks).execute()).toStrictEqual([])
-		expect(new WordMerge(['a'], new Map([['a a', 0]])).execute()).toStrictEqual(['a'])
+		expect(new WordMerge(['a', 'b', 'c'], { ranks: chain }).execute()).toStrictEqual(['abc'])
+		expect(new WordMerge(['h', 'e', 'l', 'l', 'o'], { ranks }).execute()).toStrictEqual([
+			'hell',
+			'o',
+		])
+		expect(new WordMerge(['l', 'l', 'l', 'l'], { ranks }).execute()).toStrictEqual(['ll', 'll'])
+		expect(new WordMerge(['l', 'l', 'l'], { ranks }).execute()).toStrictEqual(['ll', 'l'])
+		expect(new WordMerge(['b', 'c', 'a'], { ranks: tied }).execute()).toStrictEqual(['bc', 'a'])
+		expect(new WordMerge(['x', 'y'], { ranks }).execute()).toStrictEqual(['x', 'y'])
+		expect(new WordMerge([], { ranks }).execute()).toStrictEqual([])
+		expect(new WordMerge(['a'], { ranks: new Map([['a a', 0]]) }).execute()).toStrictEqual(['a'])
 	})
 
 	it('merges a pair the merge before it formed, on either side', () => {
@@ -45,13 +48,16 @@ describe('WordMerge', () => {
 			['baa aa', 3],
 		])
 		const word = ['b', 'a', 'a', 'c', 'a', 'a']
-		expect(new WordMerge(['a', 'a', 'a', 'a'], ranks).execute()).toStrictEqual(['aaaa'])
-		expect(new WordMerge(['b', 'a', 'a', 'a', 'a'], ranks).execute()).toStrictEqual(['b', 'aaaa'])
-		expect(new WordMerge(word, ranks).execute()).toStrictEqual(['baa', 'c', 'aa'])
+		expect(new WordMerge(['a', 'a', 'a', 'a'], { ranks }).execute()).toStrictEqual(['aaaa'])
+		expect(new WordMerge(['b', 'a', 'a', 'a', 'a'], { ranks }).execute()).toStrictEqual([
+			'b',
+			'aaaa',
+		])
+		expect(new WordMerge(word, { ranks }).execute()).toStrictEqual(['baa', 'c', 'aa'])
 	})
 
 	it('returns the same symbols when executed again', () => {
-		const merge = new WordMerge(['a', 'b', 'a', 'b'], new Map([['a b', 0]]))
+		const merge = new WordMerge(['a', 'b', 'a', 'b'], { ranks: new Map([['a b', 0]]) })
 		expect(merge.execute()).toStrictEqual(['ab', 'ab'])
 		expect(merge.execute()).toStrictEqual(['ab', 'ab'])
 	})
@@ -69,7 +75,7 @@ describe('WordMerge', () => {
 		)
 		expect(cases).toHaveLength(MERGE_ALPHABETS.length * MERGE_SEEDS.length * 2 * 25)
 		const differences = cases.filter(([word, ranks]) => {
-			const fast = new WordMerge(word, ranks).execute()
+			const fast = new WordMerge(word, { ranks }).execute()
 			return JSON.stringify(fast) !== JSON.stringify(mergeByRescan(word, ranks))
 		})
 		expect(differences).toStrictEqual([])
@@ -100,7 +106,7 @@ describe('WordMerge', () => {
 			...MERGE_SEEDS.flatMap((seed) => buildSeededWords(seed, alphabet, 25, 64)),
 		]
 		const differences = words.filter((word) => {
-			const fast = new WordMerge(word, ranks).execute()
+			const fast = new WordMerge(word, { ranks }).execute()
 			return JSON.stringify(fast) !== JSON.stringify(mergeByRescan(word, ranks))
 		})
 		expect(differences).toStrictEqual([])
