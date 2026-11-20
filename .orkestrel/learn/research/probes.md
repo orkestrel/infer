@@ -258,3 +258,5 @@ Written before the second head is trained or test 2 is answered.
   - **The agreement half:** learn against the E1 classifier at matched coverage and on every row, each weighted back to the natural mix by the sealed per-stratum rates.
   - **The cue limit:** the keyword floor's correction recall is read beside learn's, and so is recall on agreed corrections with no cue word.
 - **No change after unsealing:** no setting or cutoff changes once a label is read. If the condition fails, it fails.
+
+**Fixed before unsealing (2026-11-20):** the second head is `2833569610a36025c6a2ff681a8031996df01a4357a215bf50e5354727beab10.gguf`, trained on 6,207 rows (2,770 E1, 3,437 added) in 201.3 s, with a cross-validated correction AUC of 0.970. Its answers on test 2's 1,176 rows are `train/tmp/probes/test2/out/test2-learn.jsonl`, with digest `0e8142f9a543556d23ac563f8bc9c83f58eea6621cb7f649d29b95ce42e98b1e`. No label, stratum, or inclusion reason has been read.
