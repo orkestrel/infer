@@ -201,13 +201,25 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
   - Train dropped its unused abort and codec dependencies (train `7127f21`; audit X1).
   - **Exit criterion, the latency half:** one judge call at the admitted limit of 128 tokens, depth 18, with 2 heads on 15 Node workers, reads p50 150.5 ms and p99 169.8 ms over 101 calls, against the 450 ms bar (learn `3987228` through train's pin; `train/tmp/probes/limit`).
 - **2026-11-20, the fresh read and the arm.**
-  - **The fresh read** (`research/probes.md` § The fresh read): on 775 sealed rows, learn reads 97.63% at the single-cutoff classifier's coverage against its 93.40%, and 83.61% on every row against 77.55%, above the keyword and majority floors in both families. Corrections: 0 of 11 at 0.5, with `tev1` open until the user's daemon is up; post hoc AUC 0.824.
+  - **The fresh read** (`research/probes.md` § The fresh read), under E1's truth rule (684 rows where both labelers agreed):
+    - at matched coverage, learn reads 98.36% against the single-cutoff classifier's 94.79%; on every row, 88.89% against 81.43%. The keyword floor reads 62.28% and the majority floor 35.96% on every row;
+    - on exactly the classifier's own answered rows, learn reads 93.97% against its 94.79%;
+    - corrections: n = 4, and learn keeps 0 at 0.5. On the 775 settled rows (the sensitivity line), 0 of 11. `tev1` stays open until the user's daemon is up; post hoc AUC 0.824.
   - **The consumer arm** (the agent session's rehearsal, a no-model run): agent's memory triage answered through `LearnJudge` in-process, with `JudgeInterface` unchanged, 0 faults, and `first` p50 160 ms. But the E1-trained head collapses to `fact` on the study's long synthetic desk briefings (134 of 134), so the quality doesn't transfer. No live 4B run was spent.
   - **For the user's morning decision:**
     - the correction miss: the rare-class stop's trigger, adapters;
     - the arm's domain shift: length-bounded triage at 128, sentence-level reading, or in-domain training data. The agent's check against Run 4's categories found sentence-level reading a router, not a classifier: "refer if any sentence is non-fact at 0.5" flags 36 of 39 non-fact arrivals but refers 66% of arrivals, against `tev1`'s 36%, and finds no correction. So corrections need in-domain data;
     - the morning's `tev1` and Mica columns.
-- **Next action:** the audit's fix units (learn, then train), then one fresh re-audit lane on L7, L9, O1, and X1. Then the consumer arm and the fresh read (D4), the adoption wave, and the publish.
+- **2026-11-20, the fix units and part 4.**
+  - U16 (`1191865`) repaired L7, L9, and O1 in learn. Train bounds `encodeStates` with learn's `matchesTokenBound` (train `01fdc3b`), re-pinned to `1191865`. Every gate is green, and each repair's mutation probe turns red with its load-bearing line disabled. One run of `a` at 32,000 characters encodes in 38.8 ms, against 57.2 s.
+  - One fresh Sonnet 5.5 re-audit lane holds R1 to R5 (`tmp/units/reaudit-brief.md`).
+  - **Exit criterion part 4 holds** (`tmp/probes/chromium-flip`): an isolated headless Chromium page (Edge 157) reads the base over `HTTPSource` ranges, binds the deployment head `af523aa9`, and answers the 800 fresh rows on 15 Web Workers. 0 of 800 decisions flip against Node's fixed answers; 454 rows are bit-identical, and the largest probability difference is 2.2e-16. The page's judge reads p50 23.4 ms and p99 58.8 ms on these rows, against Node's 22.7 ms and 57.1 ms.
+- **The exit criterion:**
+  1. The arm answers in-process with `JudgeInterface` unchanged, met mechanically; the head's quality doesn't transfer to the study's long briefings.
+  2. Latency, met.
+  3. Agreement, met at matched coverage and on every row. Corrections, open.
+  4. Chromium, met.
+- **Next action:** the re-audit's ruling and the closure check. Then the user's morning decisions: the corrections condition (`tev1` and adapters), the arm's domain shift, the adoption wave, and the publish.
 
 ## Sequence
 
@@ -231,6 +243,6 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
    - Bound host starts and waits with `@orkestrel/timeout` in place of the hand-built `AbortSignal.timeout` and `linkSignal` combination.
 9. **U15, train: agent's judgments as rows.** Done (train `3da2c28`); `timeout` had no deadline to replace in train.
    - Add a core helper that turns agent `Judgment` records for one question, from a conversation's `judgments` store or a `ConversationStoreInterface` snapshot, into `TrainerRow`s. That puts the training law in code: corrections recorded as judgments, trained offline as a batch.
-10. **The consumer arm.** A memory-study arm in Agent, a planned unit in that repository (D4).
-11. **The fresh read.** The exit criterion's read, with the head's depth fixed before the run, on new ABCD and Taskmaster turns that the training rows never held, labelled through a Study bundle (D4).
-12. **Audit and verify.** One falsify round on the integrated result, then the tree-wide gates.
+10. **The consumer arm.** A memory-study arm in Agent, a planned unit in that repository (D4). Rehearsed (`ce7f40c`): it answers in-process with 0 faults, but the head collapses to `fact` on long briefings; the live run waits on the user's ruling on the domain shift.
+11. **The fresh read.** The exit criterion's read, with the head's depth fixed before the run, on new ABCD and Taskmaster turns that the training rows never held, labelled through a Study bundle (D4). Done (`db68cad`, `2d429ad`), with the Chromium no-flip read beside it.
+12. **Audit and verify.** One falsify round on the integrated result, then the tree-wide gates. The round ran (`3247300`), U16 and train's two fixes landed, and the re-audit is open.

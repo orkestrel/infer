@@ -65,3 +65,12 @@
 | 2026-11-19 | Train U15: agent's judgments as training rows | `opus`, Claude Opus 5.5 (Astra dark) | train `3da2c28` |
 | 2026-11-19 | U14: late worker faults and the fleet's timeout | `opus`, Claude Opus 5.5 (Astra dark) | `3987228` |
 | 2026-11-19 | Dropping abort, scaffold repair and catalog, gates, probes, and train's re-pin | Orchestrator, through the host lane | `3987228`, train re-pinned |
+| 2026-11-19 | The falsify audit of the integrated result: two lanes | `reviewer`, Claude Sonnet 5.5, twice (Astra dark) | `3247300` |
+| 2026-11-19 | User: pause at a good place; the fix units wait for the go; adopt nothing until the fleet wave | `user` | `735d760` |
+| 2026-11-20 | User: resume overnight to finish the Llama baseline, with the agent session, on current pins (relayed through the scaffold thread and read there) | `user` | `plan.md` § State |
+| 2026-11-20 | Train X1: dropping abort and codec | Orchestrator | train `7127f21` |
+| 2026-11-20 | The latency half at the admitted limit | Orchestrator, through the host lane | `plan.md` § State |
+| 2026-11-20 | The fresh read: base, deployment head, fixed answers, scoring under E1's rule | Orchestrator, through the host lane; labels by the agent session | `db68cad`, `2d429ad` |
+| 2026-11-20 | The consumer arm's rehearsal and the sentence-level check | The agent session, in its checkout | `ce7f40c`, `e240005` |
+| 2026-11-20 | U16: hostile layer counts, abort precedence, bounded encoding | `opus`, Claude Opus 5.5 (Astra dark) | `1191865` |
+| 2026-11-20 | U16's gates, mutation probes, and timing; train's O1 bound and re-pin | Orchestrator, through the host lane | `1191865`, train `01fdc3b` |

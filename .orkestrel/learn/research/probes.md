@@ -222,3 +222,14 @@ The settled-label figures below are the sensitivity line. A third pass settled 9
 - `tev1` at 0.5 waits for the user's daemon in the morning. The condition fails if `tev1` keeps any.
 - **Post hoc** (no cutoff chosen from fresh labels): learn's fresh correction AUC is 0.824. The corrections rank 4, 8, 15, 23, 37, 69, 99, 109, 193, 352, and 635 of 775. At the training operating table's cutoffs, learn catches 4 of 11 at 0.0525 (19 false) and 5 at 0.0336 (33 false). That's no better than the keyword floor.
 - The ranking carries signal, but the calibrated probability never reaches 0.5. This is the rare-class stop's trigger: "a fresh read that misses while its AUC shows signal: open adapters".
+
+### The same files in Chromium: zero flips
+
+The exit criterion's fourth part (`tmp/probes/chromium-flip`, solo through the host lane on Node 22.23.5).
+- **The setup:** an isolated headless Chromium page (Edge 157) reads the base (`390af0d5…`, 270,814,720 bytes) over 16 MiB `HTTPSource` ranges and binds the deployment head `af523aa9…`. It answers the 800 fresh rows, rendered as E1 renders them, with `LEDGER_QUESTIONS.category` on 15 Web Workers. No label is read.
+- **Against Node's fixed answers (`fresh-learn.jsonl`):**
+  - 0 of 800 decisions flip;
+  - 454 rows match in every probability bit for bit, and the largest probability difference on any row is 2.2e-16;
+  - no row is refused, and the page logs no error.
+- **Latency on these rows:** p50 23.4 ms and p99 58.8 ms in the page, against 22.7 ms and 57.1 ms on Node.
+- **Load time:** reading the base takes 35.3 s, all of it the probe's CDP transport of the ranges; building the backbone from memory takes 1.3 s.
