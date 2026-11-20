@@ -277,3 +277,9 @@ The agent session unsealed test 2 after checking learn's answer digest and the s
 - **The cue limit, read:** learn doesn't just match cue words. On cue rows, the keyword floor finds more corrections but raises 202 false ones against learn's 5, and on corrections with no cue word, learn keeps 5 of 16 while the floor keeps 0.
 - **What stays weak:** corrections with no cue word (5 of 16), and opinion (3 of 17). Mica keeps more uncued corrections (9 of 16) and leads learn on the natural-mix correction line, but Mica isn't the condition's comparator.
 - **Exit criterion part 3 is met on test 2,** the set that settles it. The fresh read stays on record as the miss that prompted the fix.
+
+### The test-2 head: latency and Chromium
+
+Both re-read solo through the host lane on Node 22.23.5, with the deployment base and the test-2 head `28335696…`:
+- **Latency** (`train/tmp/probes/test2/latency.ts`): one `LEDGER_QUESTIONS.category` call at 128 of 128 tokens on 15 Node workers reads p50 120.6 ms, p90 159.0 ms, and p99 189.5 ms over 101 calls, against the 450 ms bar.
+- **Chromium** (`tmp/probes/chromium-flip`, with the head, its Node answers, and test 2's states): 0 of 1,176 decisions flip. 671 rows are bit-identical, and the largest probability difference is 2.2e-16.
