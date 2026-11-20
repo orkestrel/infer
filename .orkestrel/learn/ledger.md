@@ -18,3 +18,7 @@
 | 2026-11-20 | U3: the sampler | `opus`, Claude Opus 5.5 (worktree) | `5692844` |
 | 2026-11-20 | U5: generation metadata in the importer and the tokenizer | `opus`, Claude Opus 5.5 (worktree) | `391f09c` |
 | 2026-11-20 | User: constructors take an options object, following the fleet's conventions | `user` | `tenets.md` |
+| 2026-11-20 | U4: the Jinja subset for chat templates | `opus`, Claude Opus 5.5 (worktree) | `d8cbd04` |
+| 2026-11-20 | `ctor`: constructors take an options object | `opus`, Claude Opus 5.5 (worktree) | `1234740` |
+| 2026-11-20 | Scaffold: the constructor rule and its factory clause (`patterns.md` § Options) | the scaffold session | `394aa6956` |
+| 2026-11-20 | User: every implementation class is exported and public, fleet-wide | `user` | `tenets.md` |
