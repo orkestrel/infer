@@ -5,7 +5,7 @@ import { expect, it, onTestFinished } from 'vitest'
 import { createMemory, executeForward, fillMemory, SMOLLM_ARCHITECTURE } from '../../../setup.js'
 
 // SmolLM2-135M's shape with a one-token embedding: the embedding is never multiplied, so it adds
-// memory and no cost. The cost bar is the speed probe's reading in research/probes.md § Round two:
+// memory and no cost. The cost bar is the round-two speed probe's reading, recorded in `eb9eb20`:
 // a 30-layer forward of 32 tokens after a 352-token cached prefix read 207 ms on 15 Node workers.
 // The sequence below runs that forward's kernel calls alone, so it reads at or below that bar when
 // the kernels match the probe's.

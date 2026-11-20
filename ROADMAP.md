@@ -20,12 +20,12 @@ GGUF files, at full strength on a server and in a browser, each on its own and t
   item 2 reads agreement.
 - **4.** Run Qwen3.5's text model, 0.8B first, then 2B and 4B: Gated DeltaNet layers, gated full
   attention with partial rotary, and the `Split` pre-tokenizer
-  (`.orkestrel/learn/research/probes.md` § Qwen3.5-0.8B, read for the next phase). It covers decisions
+  (`.orkestrel/learn/research/qwen.md`). It covers decisions
   and generation, and imports skip the vision tower and the multi-token-prediction head. Close when
   learn agrees with Ollama on the same files, a Qwen3.5 decision head is read against SmolLM2's on a
   sealed set, and a judge call at the admitted limit meets its latency bar. Read the memory study's
   formal-record corrections on a fresh sealed study-register set against `tev1`: SmolLM2's heads
-  missed them (`.orkestrel/learn/research/probes.md` § The study register: the read).
+  missed them (`713e0af`).
 - **5.** Bring each host to full strength, on its own and together:
   - **Browser:** WebGPU kernels in WGSL (TypeGPU waits for the user's word), the base file cached
     through `@orkestrel/indexeddb`, and load and generation progress through `@orkestrel/emitter`.
@@ -45,3 +45,27 @@ GGUF files, at full strength on a server and in a browser, each on its own and t
 - **7.** Complete Qwen3.5: image input through the vision tower, the multi-token-prediction head for
   faster generation, and the thinking and tool-call chat formats. Close when learn agrees with Ollama
   on images and on generation.
+
+Items 8 onward open on their trigger, not in sequence.
+
+- **8.** When a host reports a close failure, or at the next unit that edits `FileSource.read` in
+  `src/server/sources/FileSource.ts`, make a failing `handle.close()` in its `finally` keep the read's
+  own outcome. Today it surfaces a raw host error. The R2 closure check raised it as an advisory on
+  2026-11-20.
+- **9.** When a consumer's bar falls under the judge's p50 at the admitted limit (120.6 ms on 15 Node
+  workers, 2026-11-20), move normalize, rotation, and the residual add into the kernel. U10 measured
+  that work at about 15 ms per call on the calling thread. Keep `PARITY_DIGEST` bit-equal under `strict`.
+- **10.** When a unit shows a kernel needs to write a typed array its caller passed in, put the
+  output-parameter exemption to the user. U10 showed one need: widening the base straight into the
+  weight memory, worth up to 110 ms per load. Hold the temporary copy until then. Owner: the user.
+- **11.** When an arm reads it above chance, add a constrained option readout to the judge beside the
+  fitted heads.
+- **12.** On the user's word, adopt TypeGPU and the `webgpu` package for item 5's kernels in place of
+  WGSL written directly. Owner: the user.
+- **13.** At the next `@orkestrel/codec` pass, move a byte-join primitive into codec, then replace
+  learn's `joinBytes` and `@orkestrel/browser`'s `concatBytes` with it.
+- **14.** When a runtime package owns digests, share one SHA-256 pattern with scaffold's
+  `DIGEST_PATTERN`, and replace learn's `SHA256_PATTERN` with it.
+- **15.** At the next sealed read, run it as a Study through `@orkestrel/study`, sealing the evidence and
+  grading it separately, in place of the hand-built seal and digest steps the decision model's reads
+  used.
