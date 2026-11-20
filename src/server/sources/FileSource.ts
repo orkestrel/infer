@@ -1,4 +1,5 @@
 import type { ByteSourceInterface } from '@src/core'
+import type { FileSourceOptions } from '../types.js'
 import { buildSourceError, checkRead, checkSignal, LearnError, renderQuoted } from '@src/core'
 import { open } from 'node:fs/promises'
 
@@ -15,7 +16,7 @@ import { open } from 'node:fs/promises'
  *
  * @example
  * ```ts
- * const source = new FileSource('model.gguf', 269_060_552)
+ * const source = new FileSource('model.gguf', { size: 269_060_552 })
  * const magic = await source.read(0, 4)
  * ```
  */
@@ -27,9 +28,10 @@ export class FileSource implements ByteSourceInterface {
 	 * Creates a source over a file of a known length.
 	 *
 	 * @param path - The file's path or `file:` URL
-	 * @param size - The file's length in bytes
+	 * @param options - The file's length in bytes
 	 */
-	constructor(path: string | URL, size: number) {
+	constructor(path: string | URL, options: FileSourceOptions) {
+		const { size } = options
 		if (!Number.isSafeInteger(size) || size < 0) {
 			throw new LearnError(
 				`A file source takes a non-negative integer size; it received ${String(size)}.`,

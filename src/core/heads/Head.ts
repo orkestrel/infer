@@ -1,4 +1,4 @@
-import type { Digest, HeadInterface, HeadRecord, HeadWeights } from '../types.js'
+import type { Digest, HeadInterface, HeadOptions, HeadRecord, HeadWeights } from '../types.js'
 import { SHA256_PATTERN } from '../constants.js'
 import { LearnError } from '../errors.js'
 import { admitHeadRecord, checkHeadWeights, exponentiate } from '../helpers.js'
@@ -19,7 +19,7 @@ import { admitHeadRecord, checkHeadWeights, exponentiate } from '../helpers.js'
  *
  * @example
  * ```ts
- * const head = new Head(digest, record, weights, false)
+ * const head = new Head({ digest, record, weights, strict: false })
  * head.predict(feature) // one probability per label, summing to 1
  * ```
  */
@@ -30,15 +30,12 @@ export class Head implements HeadInterface {
 	readonly #strict: boolean
 
 	/**
-	 * Creates a head from its file's digest, its record, and its weights.
+	 * Creates a head from its file's digest, its record, its weights, and its softmax mode.
 	 *
-	 * @param digest - The digest of the head file
-	 * @param record - The head's `orkestrel.*` record
-	 * @param weights - The head's weights, one row per label
-	 * @param strict - If `true`, the softmax exponentiates through `exponentiate`; if `false`, through
-	 * `Math.exp`
+	 * @param options - The digest of the head file, its record, its weights, and its softmax mode
 	 */
-	constructor(digest: Digest, record: HeadRecord, weights: HeadWeights, strict: boolean) {
+	constructor(options: HeadOptions) {
+		const { digest, record, weights, strict } = options
 		if (!SHA256_PATTERN.test(digest)) {
 			throw new LearnError('A head digest is 64 lowercase hexadecimal characters.', {
 				code: 'ARGUMENT',

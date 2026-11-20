@@ -9,7 +9,7 @@ describe('HTTPSource', () => {
 
 	it('reads each range with one range request', async () => {
 		const fixture = createRangeFetch(bytes)
-		const source = new HTTPSource(url, bytes.length, { fetch: fixture.fetch })
+		const source = new HTTPSource(url, { size: bytes.length, fetch: fixture.fetch })
 		expect(source.size).toBe(64)
 		expect(Array.from(await source.read(10, 4))).toStrictEqual([10, 11, 12, 13])
 		expect(Array.from(await source.read(63, 1))).toStrictEqual([63])
@@ -21,7 +21,7 @@ describe('HTTPSource', () => {
 
 	it('reads a GGUF header and a tensor over ranges', async () => {
 		const file = buildHandGGUF(HAND_FILE)
-		const source = new HTTPSource(url, file.length, { fetch: createRangeFetch(file).fetch })
+		const source = new HTTPSource(url, { size: file.length, fetch: createRangeFetch(file).fetch })
 		const header = await readGGUF(source)
 		expect(header).toStrictEqual(readGGUFHeader(file))
 		const [weights] = header.tensors
@@ -33,7 +33,8 @@ describe('HTTPSource', () => {
 
 	it('sends the configured headers and replaces any range of theirs', async () => {
 		const fixture = createRangeFetch(bytes)
-		const source = new HTTPSource(url, bytes.length, {
+		const source = new HTTPSource(url, {
+			size: bytes.length,
 			fetch: fixture.fetch,
 			headers: { authorization: 'Bearer token', Range: 'bytes=0-63' },
 		})
@@ -45,13 +46,14 @@ describe('HTTPSource', () => {
 
 	it('reads an empty range without a request', async () => {
 		const fixture = createRangeFetch(bytes)
-		expect((await new HTTPSource(url, 64, { fetch: fixture.fetch }).read(64, 0)).length).toBe(0)
+		const source = new HTTPSource(url, { size: 64, fetch: fixture.fetch })
+		expect((await source.read(64, 0)).length).toBe(0)
 		expect(fixture.recorder.count).toBe(0)
 	})
 
 	it('refuses a range past its size with SOURCE and a malformed range with ARGUMENT, before any request', async () => {
 		const fixture = createRangeFetch(bytes)
-		const source = new HTTPSource(url, 64, { fetch: fixture.fetch })
+		const source = new HTTPSource(url, { size: 64, fetch: fixture.fetch })
 		await expect(source.read(60, 8)).rejects.toMatchObject({ code: 'SOURCE' })
 		await expect(source.read(-1, 1)).rejects.toMatchObject({ code: 'ARGUMENT' })
 		expect(fixture.recorder.count).toBe(0)
@@ -66,16 +68,20 @@ describe('HTTPSource', () => {
 			{ status: 404 },
 			{ status: 500 },
 		]) {
-			const source = new HTTPSource(url, 64, { fetch: createRangeFetch(bytes, options).fetch })
+			const source = new HTTPSource(url, {
+				size: 64,
+				fetch: createRangeFetch(bytes, options).fetch,
+			})
 			await expect(source.read(4, 8)).rejects.toMatchObject({ code: 'SOURCE' })
 		}
-		const resized = new HTTPSource(url, 60, { fetch: createRangeFetch(bytes).fetch })
+		const resized = new HTTPSource(url, { size: 60, fetch: createRangeFetch(bytes).fetch })
 		await expect(resized.read(0, 4)).rejects.toMatchObject({ code: 'SOURCE' })
 	})
 
 	it('refuses a request the host cannot send with SOURCE carrying the failure', async () => {
 		const failure = new TypeError('Failed to fetch')
-		const source = new HTTPSource(url, 64, {
+		const source = new HTTPSource(url, {
+			size: 64,
 			fetch: async () => {
 				throw failure
 			},
@@ -84,7 +90,10 @@ describe('HTTPSource', () => {
 	})
 
 	it('rejects with ABORT for a signal aborted before or during the request', async () => {
-		const source = new HTTPSource(url, 64, { fetch: createRangeFetch(bytes, { hold: true }).fetch })
+		const source = new HTTPSource(url, {
+			size: 64,
+			fetch: createRangeFetch(bytes, { hold: true }).fetch,
+		})
 		await expect(source.read(0, 1, AbortSignal.abort())).rejects.toMatchObject({ code: 'ABORT' })
 		const controller = new AbortController()
 		const pending = source.read(0, 1, controller.signal)
@@ -94,6 +103,14 @@ describe('HTTPSource', () => {
 	})
 
 	it('refuses a size that is not a non-negative integer with ARGUMENT', () => {
-		expect(() => new HTTPSource(url, -1)).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+		for (const size of [-1, 1.5, Number.NaN]) {
+			expect(() => new HTTPSource(url, { size })).toThrow(
+				expect.objectContaining({
+					code: 'ARGUMENT',
+					context: { size },
+					message: `An HTTP source takes a non-negative integer size; it received ${String(size)}.`,
+				}),
+			)
+		}
 	})
 })

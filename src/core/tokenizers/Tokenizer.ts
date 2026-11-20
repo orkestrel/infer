@@ -1,4 +1,4 @@
-import type { TokenizerInterface } from '../types.js'
+import type { TokenizerInterface, TokenizerOptions } from '../types.js'
 import { TOKEN_TYPES, UTF8_ENCODER } from '../constants.js'
 import { LearnError } from '../errors.js'
 import {
@@ -54,28 +54,21 @@ export class Tokenizer implements TokenizerInterface {
 	/**
 	 * Creates a tokenizer over a byte-level BPE vocabulary.
 	 *
-	 * @param tokens - The tokens, by id
-	 * @param types - Each token's `TOKEN_TYPES` value, by id
-	 * @param merges - The merges, each as `"a b"`, in rank order
-	 * @param patterns - The global patterns that split text into pieces, in order
-	 * @param begin - The beginning-of-sequence id, if any
-	 * @param prepend - If `true`, every encoding opens with `begin`; if `false`, none does. Default:
-	 * `false`
-	 * @param end - The end-of-sequence id, if any
-	 * @param ends - The end-of-turn and end-of-message ids, if any
-	 * @param template - The chat template source, if any
+	 * @param options - The vocabulary, the split patterns, and the ids and chat template the base file
+	 * names
 	 */
-	constructor(
-		tokens: readonly string[],
-		types: readonly number[],
-		merges: readonly string[],
-		patterns: readonly RegExp[],
-		begin?: number,
-		prepend = false,
-		end?: number,
-		ends: readonly number[] = [],
-		template?: string,
-	) {
+	constructor(options: TokenizerOptions) {
+		const {
+			tokens,
+			types,
+			merges,
+			patterns,
+			begin,
+			prepend = false,
+			end,
+			ends = [],
+			template,
+		} = options
 		const declared = end === undefined ? ends : [end, ...ends]
 		checkVocabulary(tokens, types, merges, begin, prepend, declared)
 		const specials = types.flatMap((type, id) =>

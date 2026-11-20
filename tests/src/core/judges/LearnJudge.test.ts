@@ -156,12 +156,12 @@ describe('LearnJudge', async () => {
 
 	it('refuses a question whose bound head carries other labels than its candidate keys', async () => {
 		const fixture = requireValue(fixtures[1], 'the score head fixture')
-		const mislabelled = new Head(
-			'f'.repeat(64),
-			{ ...fixture.record, labels: ['low', 'middle', 'high'] },
-			fixture.weights,
-			true,
-		)
+		const mislabelled = new Head({
+			digest: 'f'.repeat(64),
+			record: { ...fixture.record, labels: ['low', 'middle', 'high'] },
+			weights: fixture.weights,
+			strict: true,
+		})
 		const result = await new LearnJudge({ backbone, heads: [mislabelled] }).ask(
 			{ state: STATE, questions: { severity: JUDGE_QUESTIONS.score } },
 			SIGNAL,
@@ -274,12 +274,17 @@ describe('LearnJudge', async () => {
 					() =>
 						new LearnJudge({
 							backbone,
-							heads: [new Head('f'.repeat(64), changed, weights, true)],
+							heads: [new Head({ digest: 'f'.repeat(64), record: changed, weights, strict: true })],
 						}),
 				),
 			).toMatchObject({ code: 'BINDING' })
 		}
-		const twin = new Head('f'.repeat(64), { ...record, seed: 99 }, weights, true)
+		const twin = new Head({
+			digest: 'f'.repeat(64),
+			record: { ...record, seed: 99 },
+			weights,
+			strict: true,
+		})
 		expect(
 			captureError(() => new LearnJudge({ backbone, heads: [heads[0] ?? twin, twin] })),
 		).toMatchObject({

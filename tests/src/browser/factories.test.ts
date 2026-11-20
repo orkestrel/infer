@@ -16,6 +16,8 @@ describe('createHTTPSource', () => {
 		expect(fixture.recorder.calls[0]?.[0]).toBe('bytes=0-0')
 		expect(fixture.recorder.calls[0]?.[1].get('authorization')).toBe('Bearer t')
 		expect(Array.from(await source.read(5, 2))).toStrictEqual([5, 6])
+		expect(fixture.recorder.calls[1]?.[0]).toBe('bytes=5-6')
+		expect(fixture.recorder.calls[1]?.[1].get('authorization')).toBe('Bearer t')
 	})
 
 	it('refuses a server that ignores ranges, hides Content-Range, or answers an error, with SOURCE', async () => {

@@ -416,6 +416,45 @@ export interface TokenizerInterface {
 }
 
 /**
+ * Configures a tokenizer: its byte-level BPE vocabulary, the patterns that split text, and the ids
+ * and chat template the base file names.
+ *
+ * @remarks
+ * `tokens`, `types`, and `merges` mirror `tokenizer.ggml.tokens`, `tokenizer.ggml.token_type`, and
+ * `tokenizer.ggml.merges`: the tokens and each token's `TOKEN_TYPES` value by id, and the merges, each
+ * as `"a b"`, in rank order. `patterns` are the global patterns that split text into pieces, in
+ * order, such as an entry of `TOKENIZER_PATTERNS`. `begin` is the beginning-of-sequence id; if
+ * `prepend` is `true`, every encoding opens with it, and if `false`, none does. Default: `false`.
+ * `end` is the end-of-sequence id, `ends` the end-of-turn and end-of-message ids, and `template` the
+ * chat template source. Default: none of them.
+ *
+ * @example
+ * ```ts
+ * const options: TokenizerOptions = { tokens, types, merges, patterns: TOKENIZER_PATTERNS.smollm }
+ * ```
+ */
+export interface TokenizerOptions {
+	/** Holds the tokens, by id. */
+	readonly tokens: readonly string[]
+	/** Holds each token's `TOKEN_TYPES` value, by id. */
+	readonly types: readonly number[]
+	/** Holds the merges, each as `"a b"`, in rank order. */
+	readonly merges: readonly string[]
+	/** Holds the global patterns that split text into pieces, in order. */
+	readonly patterns: readonly RegExp[]
+	/** Holds the beginning-of-sequence id. */
+	readonly begin?: number | undefined
+	/** If `true`, every encoding opens with `begin`; if `false`, none does. */
+	readonly prepend?: boolean
+	/** Holds the end-of-sequence id. */
+	readonly end?: number | undefined
+	/** Holds the end-of-turn and end-of-message ids. */
+	readonly ends?: readonly number[]
+	/** Holds the chat template source. */
+	readonly template?: string | undefined
+}
+
+/**
  * Carries what an executor needs to run the forward's kernels: the memory, the compiled kernel, the
  * kernel mode, and the shape the memory is laid out for.
  *
@@ -931,6 +970,31 @@ export interface HeadInterface {
 	 * @returns The probability of each label, in label order, summing to 1
 	 */
 	predict(feature: Float32Array): readonly number[]
+}
+
+/**
+ * Configures a head: its file's digest, its record, its weights, and its softmax mode.
+ *
+ * @remarks
+ * `digest` is the digest of the head file, a 64-character lowercase hexadecimal SHA-256, and `record`
+ * its `orkestrel.*` record. `weights` holds one row per label. If `strict` is `true`, the softmax
+ * exponentiates through `exponentiate`; if `false`, through `Math.exp`. `createHead` passes its
+ * backbone's `strict`, so a head and the backbone it reads run one mode.
+ *
+ * @example
+ * ```ts
+ * const options: HeadOptions = { digest, record, weights, strict: true }
+ * ```
+ */
+export interface HeadOptions {
+	/** Holds the digest of the head file. */
+	readonly digest: Digest
+	/** Holds the head's `orkestrel.*` record. */
+	readonly record: HeadRecord
+	/** Holds the head's weights, one row per label. */
+	readonly weights: HeadWeights
+	/** If `true`, the softmax exponentiates through `exponentiate`; if `false`, through `Math.exp`. */
+	readonly strict: boolean
 }
 
 /**

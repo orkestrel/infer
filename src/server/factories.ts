@@ -36,7 +36,7 @@ export async function createFileSource(
 			context: { path: String(path) },
 		})
 	}
-	return new FileSource(path, stats.size)
+	return new FileSource(path, { size: stats.size })
 }
 
 /**

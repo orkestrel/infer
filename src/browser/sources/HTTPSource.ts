@@ -18,7 +18,7 @@ import { parseContentRange } from '../parsers.js'
  *
  * @example
  * ```ts
- * const source = new HTTPSource('/models/smollm2.gguf', 269_060_552)
+ * const source = new HTTPSource('/models/smollm2.gguf', { size: 269_060_552 })
  * const magic = await source.read(0, 4)
  * ```
  */
@@ -32,10 +32,10 @@ export class HTTPSource implements ByteSourceInterface {
 	 * Creates a source over a file of a known length at a URL.
 	 *
 	 * @param url - The file's URL
-	 * @param size - The file's length in bytes
-	 * @param options - The request headers and the `fetch` function
+	 * @param options - The file's length in bytes, the request headers, and the `fetch` function
 	 */
-	constructor(url: string | URL, size: number, options?: HTTPSourceOptions) {
+	constructor(url: string | URL, options: HTTPSourceOptions) {
+		const { size } = options
 		if (!Number.isSafeInteger(size) || size < 0) {
 			throw new LearnError(
 				`An HTTP source takes a non-negative integer size; it received ${String(size)}.`,
@@ -44,8 +44,8 @@ export class HTTPSource implements ByteSourceInterface {
 		}
 		this.#url = String(url)
 		this.#size = size
-		this.#headers = options?.headers
-		this.#fetch = options?.fetch ?? globalThis.fetch
+		this.#headers = options.headers
+		this.#fetch = options.fetch ?? globalThis.fetch
 	}
 
 	get size(): number {

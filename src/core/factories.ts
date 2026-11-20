@@ -112,17 +112,17 @@ export function createTokenizer(metadata: ReadonlyMap<string, GGUFValue>): Token
 	const ends = [GGUF_KEYS.turn, GGUF_KEYS.message].flatMap(
 		(key) => readMetadataInteger(metadata, key) ?? [],
 	)
-	return new Tokenizer(
+	return new Tokenizer({
 		tokens,
 		types,
 		merges,
-		TOKENIZER_PATTERNS[pre],
+		patterns: TOKENIZER_PATTERNS[pre],
 		begin,
 		prepend,
-		readMetadataInteger(metadata, GGUF_KEYS.end),
+		end: readMetadataInteger(metadata, GGUF_KEYS.end),
 		ends,
-		readMetadataString(metadata, GGUF_KEYS.template),
-	)
+		template: readMetadataString(metadata, GGUF_KEYS.template),
+	})
 }
 
 /**
@@ -355,7 +355,7 @@ export async function createHead(
 			{ code: 'BINDING', context: { width: weights.mean.length, dimension } },
 		)
 	}
-	return new Head(digest, record, weights, backbone.strict)
+	return new Head({ digest, record, weights, strict: backbone.strict })
 }
 
 /**

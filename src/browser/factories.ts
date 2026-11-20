@@ -29,7 +29,7 @@ import { HTTPSource } from './sources/HTTPSource.js'
  */
 export async function createHTTPSource(
 	url: string | URL,
-	options?: HTTPSourceOptions,
+	options?: Omit<HTTPSourceOptions, 'size'>,
 ): Promise<HTTPSource> {
 	const signal = options?.signal
 	checkSignal(signal, 'The read')
@@ -50,7 +50,7 @@ export async function createHTTPSource(
 			{ code: 'SOURCE', context: { url: address, status: response.status } },
 		)
 	}
-	return new HTTPSource(url, range[2], options)
+	return new HTTPSource(url, { ...options, size: range[2] })
 }
 
 /**

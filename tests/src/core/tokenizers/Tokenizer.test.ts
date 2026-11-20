@@ -1,3 +1,4 @@
+import type { TokenizerOptions } from '@src/core'
 import { joinBytes, Tokenizer, TOKENIZER_PATTERNS } from '@src/core'
 import { captureError } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
@@ -11,12 +12,13 @@ import {
 } from '../../../setup.js'
 
 describe('Tokenizer', () => {
-	const tokenizer = new Tokenizer(
-		buildFixtureTokens(),
-		buildFixtureTypes(),
-		FIXTURE_MERGES,
-		TOKENIZER_PATTERNS.smollm,
-	)
+	const options: TokenizerOptions = {
+		tokens: buildFixtureTokens(),
+		types: buildFixtureTypes(),
+		merges: FIXTURE_MERGES,
+		patterns: TOKENIZER_PATTERNS.smollm,
+	}
+	const tokenizer = new Tokenizer(options)
 
 	it('encodes words by merge rank into the ids a hand derivation gives', () => {
 		expect(tokenizer.encode('hello world')).toStrictEqual([259, 112, 262, 109, 101])
@@ -32,12 +34,7 @@ describe('Tokenizer', () => {
 
 	it('splits each digit alone under the SmolLM pre-tokenizer, and runs of digits under GPT-2', () => {
 		expect(tokenizer.encode('a12')).toStrictEqual([98, 50, 51])
-		const gpt2 = new Tokenizer(
-			buildFixtureTokens(),
-			buildFixtureTypes(),
-			FIXTURE_MERGES,
-			TOKENIZER_PATTERNS['gpt-2'],
-		)
+		const gpt2 = new Tokenizer({ ...options, patterns: TOKENIZER_PATTERNS['gpt-2'] })
 		expect(gpt2.encode('a12')).toStrictEqual([98, 263])
 	})
 
@@ -48,12 +45,7 @@ describe('Tokenizer', () => {
 	})
 
 	it('encodes a control token as bytes when its type is normal', () => {
-		const plain = new Tokenizer(
-			buildFixtureTokens(),
-			buildFixtureTokens().map(() => 1),
-			FIXTURE_MERGES,
-			TOKENIZER_PATTERNS.smollm,
-		)
+		const plain = new Tokenizer({ ...options, types: buildFixtureTokens().map(() => 1) })
 		expect(plain.encode(FIXTURE_SPECIAL)).not.toContain(0)
 		expect(plain.decode(plain.encode(FIXTURE_SPECIAL))).toBe(FIXTURE_SPECIAL)
 	})
@@ -68,28 +60,15 @@ describe('Tokenizer', () => {
 	})
 
 	it('prepends the begin id when prepend is true, and holds it either way', () => {
-		const prefixed = new Tokenizer(
-			buildFixtureTokens(),
-			buildFixtureTypes(),
-			FIXTURE_MERGES,
-			TOKENIZER_PATTERNS.smollm,
-			0,
-			true,
-		)
+		const prefixed = new Tokenizer({ ...options, begin: 0, prepend: true })
 		expect(prefixed.encode('hi')).toStrictEqual([0, 105, 106])
 		expect(prefixed.encode('')).toStrictEqual([0])
 		expect(prefixed.begin).toBe(0)
-		const held = new Tokenizer(
-			buildFixtureTokens(),
-			buildFixtureTypes(),
-			FIXTURE_MERGES,
-			TOKENIZER_PATTERNS.smollm,
-			0,
-			false,
-		)
+		const held = new Tokenizer({ ...options, begin: 0, prepend: false })
 		expect(held.encode('hi')).toStrictEqual([105, 106])
 		expect(held.encode('')).toStrictEqual([])
 		expect(held.begin).toBe(0)
+		expect(new Tokenizer({ ...options, begin: 0 }).encode('hi')).toStrictEqual([105, 106])
 		expect([tokenizer.begin, tokenizer.end, tokenizer.template]).toStrictEqual([
 			undefined,
 			undefined,
@@ -98,17 +77,7 @@ describe('Tokenizer', () => {
 	})
 
 	it('holds the end id and the chat template it is given', () => {
-		const chat = new Tokenizer(
-			buildFixtureTokens(),
-			buildFixtureTypes(),
-			FIXTURE_MERGES,
-			TOKENIZER_PATTERNS.smollm,
-			undefined,
-			false,
-			105,
-			[],
-			CHAT_BASE_TEMPLATE,
-		)
+		const chat = new Tokenizer({ ...options, end: 105, ends: [], template: CHAT_BASE_TEMPLATE })
 		expect([chat.begin, chat.end, chat.template]).toStrictEqual([
 			undefined,
 			105,
@@ -123,55 +92,44 @@ describe('Tokenizer', () => {
 			token === FIXTURE_SPECIAL ? '<|tool|>' : token,
 		)
 		const types = buildFixtureTypes()
-		const patterns = TOKENIZER_PATTERNS.smollm
+		const renamed: TokenizerOptions = { ...options, tokens: plain }
 
 		it('is empty when the vocabulary declares no end id and holds no named token', () => {
-			expect(new Tokenizer(plain, types, FIXTURE_MERGES, patterns).ends).toStrictEqual([])
+			expect(new Tokenizer(renamed).ends).toStrictEqual([])
 		})
 
 		it('holds the end-of-sequence id, always, whatever its text and type', () => {
 			for (const end of [105, 0]) {
-				const ending = new Tokenizer(plain, types, FIXTURE_MERGES, patterns, undefined, false, end)
+				const ending = new Tokenizer({ ...renamed, end })
 				expect(ending.ends).toStrictEqual([end])
 			}
 		})
 
 		it('holds a declared end-of-turn id', () => {
-			expect(
-				new Tokenizer(plain, types, FIXTURE_MERGES, patterns, undefined, false, undefined, [260])
-					.ends,
-			).toStrictEqual([260])
+			expect(new Tokenizer({ ...renamed, ends: [260] }).ends).toStrictEqual([260])
 		})
 
 		it('holds a declared end-of-message id beside the end-of-turn and end-of-sequence ids', () => {
-			expect(
-				new Tokenizer(plain, types, FIXTURE_MERGES, patterns, undefined, false, 105, [260, 33])
-					.ends,
-			).toStrictEqual([33, 105, 260])
+			expect(new Tokenizer({ ...renamed, end: 105, ends: [260, 33] }).ends).toStrictEqual([
+				33, 105, 260,
+			])
 		})
 
 		it('holds each token whose text llama.cpp names, whatever its type', () => {
-			expect(
-				new Tokenizer(buildFixtureTokens(), types, FIXTURE_MERGES, patterns).ends,
-			).toStrictEqual([0])
+			expect(new Tokenizer(options).ends).toStrictEqual([0])
 			// Id 66 is the byte-level token of `A`, which no fixture merge uses.
 			const named = plain.map((token, id) => (id === 66 ? '<|im_end|>' : token))
 			expect([plain[66], types[66]]).toStrictEqual(['A', 1])
-			expect(new Tokenizer(named, types, FIXTURE_MERGES, patterns).ends).toStrictEqual([66])
+			expect(new Tokenizer({ ...renamed, tokens: named }).ends).toStrictEqual([66])
 		})
 
 		it('holds each id once, ascending, when the sources overlap', () => {
-			const tokens = buildFixtureTokens()
-			expect(
-				new Tokenizer(tokens, types, FIXTURE_MERGES, patterns, undefined, false, 0, [0, 0]).ends,
-			).toStrictEqual([0])
-			expect(
-				new Tokenizer(tokens, types, FIXTURE_MERGES, patterns, undefined, false, 105, [260]).ends,
-			).toStrictEqual([0, 105, 260])
+			expect(new Tokenizer({ ...options, end: 0, ends: [0, 0] }).ends).toStrictEqual([0])
+			expect(new Tokenizer({ ...options, end: 105, ends: [260] }).ends).toStrictEqual([0, 105, 260])
 		})
 
 		it('holds no beginning-of-sequence id that no source names', () => {
-			const prefixed = new Tokenizer(plain, types, FIXTURE_MERGES, patterns, 260, true, 105)
+			const prefixed = new Tokenizer({ ...renamed, begin: 260, prepend: true, end: 105 })
 			expect(prefixed.ends).toStrictEqual([105])
 			expect(Object.isFrozen(prefixed.ends)).toBe(true)
 		})
@@ -219,12 +177,11 @@ describe('Tokenizer', () => {
 
 	describe('over a vocabulary that lacks the character of byte 0x04', () => {
 		const absent = String.fromCodePoint(0x104)
-		const partial = new Tokenizer(
-			buildFixtureTokens().filter((token) => token !== absent),
-			buildFixtureTypes().slice(1),
-			FIXTURE_MERGES,
-			TOKENIZER_PATTERNS.smollm,
-		)
+		const partial = new Tokenizer({
+			...options,
+			tokens: buildFixtureTokens().filter((token) => token !== absent),
+			types: buildFixtureTypes().slice(1),
+		})
 
 		it('loads, and encodes text without that byte with every later id one lower', () => {
 			expect(buildFixtureTokens()).toContain(absent)
@@ -256,15 +213,12 @@ describe('Tokenizer', () => {
 	})
 
 	it('refuses an inconsistent vocabulary with FORMAT', () => {
-		expect(
-			() => new Tokenizer(buildFixtureTokens(), [1], FIXTURE_MERGES, TOKENIZER_PATTERNS.smollm),
-		).toThrow(expect.objectContaining({ code: 'FORMAT' }))
+		expect(() => new Tokenizer({ ...options, types: [1] })).toThrow(
+			expect.objectContaining({ code: 'FORMAT' }),
+		)
 	})
 
 	it('refuses a special id outside the vocabulary, and a prepend with no begin id, with FORMAT', () => {
-		const tokens = buildFixtureTokens()
-		const types = buildFixtureTypes()
-		const patterns = TOKENIZER_PATTERNS.smollm
 		for (const [fault, begin, prepend, end, ends] of [
 			['beginning-of-sequence id 264', 264, false, undefined, []],
 			['beginning-of-sequence id -1', -1, false, undefined, []],
@@ -272,9 +226,7 @@ describe('Tokenizer', () => {
 			['end-of-generation id 264', undefined, false, 264, []],
 			['end-of-generation id 1.5', undefined, false, 0, [1.5]],
 		] as const) {
-			const error = captureError(
-				() => new Tokenizer(tokens, types, FIXTURE_MERGES, patterns, begin, prepend, end, ends),
-			)
+			const error = captureError(() => new Tokenizer({ ...options, begin, prepend, end, ends }))
 			expect([fault, error]).toMatchObject([
 				fault,
 				{ code: 'FORMAT', message: expect.stringContaining(fault) },
