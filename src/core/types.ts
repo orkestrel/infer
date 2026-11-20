@@ -1,3 +1,4 @@
+import type { Message } from '@orkestrel/agent'
 import type { GGUF_ENCODINGS, GGUF_FORMATS, LEARN_ERROR_CODES } from './constants.js'
 
 /**
@@ -892,4 +893,345 @@ export interface LearnJudgeOptions {
 	readonly backbone: BackboneInterface
 	/** Holds the heads that answer the judge's questions. */
 	readonly heads: readonly HeadInterface[]
+}
+
+/**
+ * Configures a sampler: its temperature, its top-k and top-p cuts, and its seed.
+ *
+ * @remarks
+ * `temperature` is a finite number of at least 0, and 0 picks the token with the highest logit, the
+ * lowest id among equal logits. Default: 0. `topK` keeps the given positive integer count of tokens
+ * with the highest logits; it mirrors Ollama's and llama.cpp's `top_k` option. Default: every token.
+ * `topP` keeps the shortest run of the highest-logit tokens whose probability reaches it, never fewer
+ * than one, from a number above 0 and at most 1; it mirrors their `top_p` option. Default: 1, every
+ * token. `seed` is an integer from 0 to 2³² − 1. Default: one drawn from `crypto.getRandomValues`,
+ * which the sampler reports as its `seed`. A value outside these ranges refuses with the `ARGUMENT`
+ * code.
+ *
+ * @example
+ * ```ts
+ * const options: SamplerOptions = { temperature: 0.8, topK: 40, topP: 0.9, seed: 7 }
+ * ```
+ */
+export interface SamplerOptions {
+	/** Holds the temperature each logit is divided by before the draw, or 0 for the highest logit. */
+	readonly temperature?: number
+	/** Holds the count of highest-logit tokens kept; mirrors the `top_k` option. */
+	readonly topK?: number
+	/** Holds the probability the kept highest-logit tokens reach; mirrors the `top_p` option. */
+	readonly topP?: number
+	/** Holds the seed of the draws, an integer from 0 to 2³² − 1. */
+	readonly seed?: number
+}
+
+/**
+ * Draws the next token id from a backbone's next-token logits, repeatably under its seed.
+ *
+ * @remarks
+ * The sampler cuts to the top-k tokens, then to the top-p tokens by a softmax over the unscaled
+ * logits, then divides by the temperature and draws, as llama.cpp's chain orders those steps. Every
+ * step orders tokens by logit, highest first, then by id, lowest first. One seed gives one sequence
+ * of draws on every host. `sample` never changes the logits it reads.
+ *
+ * @example
+ * ```ts
+ * const sampler = createSampler({ temperature: 0.8, seed: 7 })
+ * const token = sampler.sample(await backbone.predict(tokens))
+ * ```
+ */
+export interface SamplerInterface {
+	/** Holds the seed of the draws. */
+	readonly seed: number
+	/**
+	 * Draws one token id from next-token logits.
+	 *
+	 * @param logits - The score of each token in the vocabulary, by id
+	 * @returns The drawn token id
+	 *
+	 * @example
+	 * ```ts
+	 * const token = sampler.sample(logits) // one id below logits.length
+	 * ```
+	 */
+	sample(logits: Float32Array): number
+}
+
+/**
+ * Names why a backbone's generation ended.
+ *
+ * @remarks
+ * `end` reports that the backbone drew a token of the tokenizer's end-of-generation set. `limit`
+ * reports that the generation reached its caller's token cap. `context` reports that the sequence
+ * reached the backbone's `limit`.
+ *
+ * @example
+ * ```ts
+ * const reason: GenerationReason = 'end'
+ * ```
+ */
+export type GenerationReason = 'end' | 'limit' | 'context'
+
+/**
+ * Configures one generation: the sampler that draws each token and the cap on new tokens.
+ *
+ * @remarks
+ * `sampler` draws each token. Default: the token with the highest logit, the lowest id among equal
+ * logits, with no randomness. `limit` is the most tokens the generation draws, a positive integer.
+ * Default: no cap, so the generation runs until an end-of-generation token or the backbone's `limit`.
+ *
+ * @example
+ * ```ts
+ * const options: GenerationOptions = { sampler: createSampler({ seed: 7 }), limit: 256 }
+ * ```
+ */
+export interface GenerationOptions {
+	/** Holds the sampler that draws each token. */
+	readonly sampler?: SamplerInterface
+	/** Holds the most tokens the generation draws. */
+	readonly limit?: number
+}
+
+/**
+ * Carries how a backbone's generation ended.
+ *
+ * @example
+ * ```ts
+ * const result: GenerationResult = { reason: 'limit' }
+ * ```
+ */
+export interface GenerationResult {
+	/** Holds why the generation ended. */
+	readonly reason: GenerationReason
+}
+
+/**
+ * Names why a completion's text ended: a generation reason, or a stop string.
+ *
+ * @remarks
+ * A completion is the text a generation's tokens decode to, cut at the first stop string. `stop`
+ * reports that the text reached a stop string, which the text then excludes. Every other member
+ * passes the generation's own reason through.
+ *
+ * @example
+ * ```ts
+ * const reason: CompletionReason = 'stop'
+ * ```
+ */
+export type CompletionReason = GenerationReason | 'stop'
+
+/**
+ * Carries the text a completion has settled so far, and why it ended once it has.
+ *
+ * @remarks
+ * `text` holds the decoded tokens up to the first byte of an unfinished UTF-8 sequence and up to the
+ * first character of a tail that begins a stop string, so no later token takes back text it holds.
+ * Once a stop string matches, `text` ends before it. Each later result's `text` begins with each
+ * earlier one's, so the difference is the next delta. `reason` is absent while the completion
+ * continues.
+ *
+ * @example
+ * ```ts
+ * const result: CompletionResult = { text: 'The refund is on its way.', reason: 'stop' }
+ * ```
+ */
+export interface CompletionResult {
+	/** Holds the text no later token can take back. */
+	readonly text: string
+	/** Holds why the completion ended, or undefined while it continues. */
+	readonly reason?: CompletionReason
+}
+
+/**
+ * Configures one render of a chat template.
+ *
+ * @remarks
+ * `addGenerationPrompt` mirrors Hugging Face's `add_generation_prompt` argument and the template
+ * variable of that name. If `true`, the render ends with the text that opens an assistant turn; if
+ * `false`, it ends after the last message. Default: `false`, as Hugging Face's.
+ *
+ * @example
+ * ```ts
+ * const options: ChatTemplateRenderOptions = { addGenerationPrompt: true }
+ * ```
+ */
+export interface ChatTemplateRenderOptions {
+	/** If `true`, the render ends by opening an assistant turn; if `false`, after the last message. */
+	readonly addGenerationPrompt?: boolean
+}
+
+/**
+ * Renders a conversation into prompt text with the chat template a base file carries.
+ *
+ * @remarks
+ * The template is a Jinja source, compiled once, that learn's Jinja subset admits. It renders with
+ * Hugging Face's `trim_blocks` and `lstrip_blocks` settings and its loop controls. Its variables are
+ * `messages`, `add_generation_prompt`, `bos_token`, and `eos_token`. A render the template refuses,
+ * through `raise_exception` or a call outside the subset, throws with the `ARGUMENT` code.
+ *
+ * @example
+ * ```ts
+ * const prompt = template.render(messages, { addGenerationPrompt: true })
+ * const tokens = backbone.tokenizer.encode(prompt)
+ * ```
+ */
+export interface ChatTemplateInterface {
+	/** Holds the Jinja source the template compiled from. */
+	readonly source: string
+	/**
+	 * Renders a conversation into prompt text.
+	 *
+	 * @param messages - The conversation, in order
+	 * @param options - Whether the text opens an assistant turn
+	 * @returns The prompt text
+	 *
+	 * @example
+	 * ```ts
+	 * template.render([{ id: 'm1', role: 'user', content: 'Hi' }], { addGenerationPrompt: true })
+	 * ```
+	 */
+	render(messages: readonly Message[], options?: ChatTemplateRenderOptions): string
+}
+
+/**
+ * Describes one expression of a compiled chat template, as plain data.
+ *
+ * @remarks
+ * The `expression` member names the node's form. `literal` holds a string, an integer, a boolean, or
+ * `null`, which stands for Jinja's `none`; Jinja tells `none` apart from an undefined variable, so
+ * the tree keeps `null` for it. `name` reads a variable. `member` reads `object.key` or
+ * `object[key]`. `call` calls `callee` with `arguments`, in order. `filter` applies the filter `name`
+ * to `value`, as `value | name` writes it. `test` applies the test `name` to `value`, as
+ * `value is name` writes it. `not` negates `value`, and `value is not name` compiles to a `not` over
+ * a `test`. `binary` applies `operator` to `left` and `right`; `and` and `or` read `right` only when
+ * `left` does not settle the result. `conditional` reads `consequent` when `condition` holds and
+ * `alternate` otherwise, as `consequent if condition else alternate` writes it.
+ *
+ * @example
+ * ```ts
+ * // message['role'] == 'user'
+ * const expression: ChatTemplateExpression = {
+ * 	expression: 'binary',
+ * 	operator: '==',
+ * 	left: {
+ * 		expression: 'member',
+ * 		object: { expression: 'name', name: 'message' },
+ * 		key: { expression: 'literal', value: 'role' },
+ * 	},
+ * 	right: { expression: 'literal', value: 'user' },
+ * }
+ * ```
+ */
+export type ChatTemplateExpression =
+	| { readonly expression: 'literal'; readonly value: string | number | boolean | null }
+	| { readonly expression: 'name'; readonly name: string }
+	| {
+			readonly expression: 'member'
+			readonly object: ChatTemplateExpression
+			readonly key: ChatTemplateExpression
+	  }
+	| {
+			readonly expression: 'call'
+			readonly callee: ChatTemplateExpression
+			readonly arguments: readonly ChatTemplateExpression[]
+	  }
+	| { readonly expression: 'filter'; readonly name: string; readonly value: ChatTemplateExpression }
+	| { readonly expression: 'test'; readonly name: string; readonly value: ChatTemplateExpression }
+	| { readonly expression: 'not'; readonly value: ChatTemplateExpression }
+	| {
+			readonly expression: 'binary'
+			readonly operator:
+				| '+'
+				| '~'
+				| '=='
+				| '!='
+				| '<'
+				| '>'
+				| '<='
+				| '>='
+				| 'and'
+				| 'or'
+				| 'in'
+				| 'not in'
+			readonly left: ChatTemplateExpression
+			readonly right: ChatTemplateExpression
+	  }
+	| {
+			readonly expression: 'conditional'
+			readonly condition: ChatTemplateExpression
+			readonly consequent: ChatTemplateExpression
+			readonly alternate: ChatTemplateExpression
+	  }
+
+/**
+ * Describes one statement of a compiled chat template, as plain data.
+ *
+ * @remarks
+ * The `statement` member names the node's form. `text` writes its text as it stands, after the
+ * whitespace settings have trimmed it. `output` writes the value of `{{ value }}`. `if` runs `body`
+ * when `condition` holds and `alternate` otherwise; an `elif` compiles to an `alternate` that holds
+ * one `if`. `for` runs `body` once for each member of `sequence`, bound to `target`, with Jinja's
+ * `loop` variable. `set` binds `target` to `value` in the current scope. `break` and `continue` are
+ * Jinja's loop controls. Comments and whitespace markers leave no node.
+ *
+ * @example
+ * ```ts
+ * // {% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}
+ * const statement: ChatTemplateStatement = {
+ * 	statement: 'if',
+ * 	condition: { expression: 'name', name: 'add_generation_prompt' },
+ * 	body: [
+ * 		{ statement: 'output', value: { expression: 'literal', value: '<|im_start|>assistant\n' } },
+ * 	],
+ * }
+ * ```
+ */
+export type ChatTemplateStatement =
+	| { readonly statement: 'text'; readonly text: string }
+	| { readonly statement: 'output'; readonly value: ChatTemplateExpression }
+	| {
+			readonly statement: 'if'
+			readonly condition: ChatTemplateExpression
+			readonly body: readonly ChatTemplateStatement[]
+			readonly alternate?: readonly ChatTemplateStatement[]
+	  }
+	| {
+			readonly statement: 'for'
+			readonly target: string
+			readonly sequence: ChatTemplateExpression
+			readonly body: readonly ChatTemplateStatement[]
+	  }
+	| { readonly statement: 'set'; readonly target: string; readonly value: ChatTemplateExpression }
+	| { readonly statement: 'break' }
+	| { readonly statement: 'continue' }
+
+/**
+ * Configures a learn provider: its identity, the backbone it generates with, its sampling, its token
+ * cap, and its stop strings.
+ *
+ * @remarks
+ * `id` defaults to a random UUID, and `name` defaults to `'learn'`. `sampler` configures the sampler
+ * the provider builds for each call, so a set `seed` repeats the same text on every call. Each of its
+ * keys defaults alone to Ollama's default: `temperature` 0.8, `topK` 40, and `topP` 0.9. `limit` is
+ * the most tokens one call generates, a positive integer. Default: no cap, so a call runs until an
+ * end-of-generation token or the backbone's `limit`. `stop` mirrors Ollama's `stop` option: the
+ * non-empty strings that end a call's text, which the text then excludes. Default: none.
+ *
+ * @example
+ * ```ts
+ * const options: LearnProviderOptions = { backbone, sampler: { seed: 7 }, limit: 256 }
+ * ```
+ */
+export interface LearnProviderOptions {
+	/** Holds the provider's trace id. */
+	readonly id?: string
+	/** Holds the provider's display name. */
+	readonly name?: string
+	/** Holds the backbone that generates each turn. */
+	readonly backbone: BackboneInterface
+	/** Holds the options of the sampler each call builds. */
+	readonly sampler?: SamplerOptions
+	/** Holds the most tokens one call generates. */
+	readonly limit?: number
+	/** Holds the strings that end a call's text; mirrors Ollama's `stop` option. */
+	readonly stop?: readonly string[]
 }

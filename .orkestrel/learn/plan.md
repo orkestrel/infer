@@ -147,7 +147,17 @@ Each item is owned by learn unless named.
   - **Hugging Face renders templates with `trim_blocks`, `lstrip_blocks`, and `loopcontrols`.** Ruling: the subset applies both trims and supports `break` and `continue`. It refuses by name `generation`, `tojson` (Python's separators differ from JavaScript's), `strftime_now`, `namespace`, and `dict`.
   - **The compiled multiply and attend aren't bit-equal to the TypeScript reference,** at a relative error up to 9.029e-8 at every address. Ruling: a reference check reads relative error; bit identity is read across placements, executors, and hosts.
 - **Decode timing** (`gen-u0-c-timing`, solo; SmolLM2-135M-Instruct on 15 Node workers, a 64-token prompt, 64 greedy steps, 3 runs, on an i7-10700): strict, prefill median 126.3 ms and a step median 27.0 ms (p90 30.6 ms), about 37 tokens per second; fast, prefill 88.1 ms and a step median 24.6 ms. The runs' tokens agree. The speed stop's floor, 10 tokens per second, is far below. This is a probe reading: C25's bar comes from U9 at the plan's shape.
-- **Next action:** U1, types.
+- **U1, the generation types, integrated** (report `tmp/units/gen-u1-report.md`). Twelve standalone types in `types.ts`, each with a guide row; the existing interfaces are unchanged. Its rulings, accepted:
+  - **`predict` stays on the backbone** beside `HeadInterface.predict`: one concept, and the two signatures can't be confused (token ids to logits, against a feature to probabilities).
+  - **Two reason types:** `GenerationReason` holds `generate`'s three states, and `CompletionReason` adds `stop` on the text layer, where stop strings are matched. Agent's `truncated` is `limit` or `context`.
+  - **U4's folder is `chats/`**, holding `ChatTemplate.ts`, after learn's plural-family folders.
+  - **`addGenerationPrompt` defaults to `false`**, as Hugging Face's `add_generation_prompt` does; the provider passes `true`.
+  - **`MemoryLayout` gains `logits` alone in U2.** An `output` member would always hold 0 for a tied base, so it waits for the deferred untied projection.
+  - **U5's tokenizer facts:** `template?`, `begin?`, `end?`, `ends`, and `bytes(token)`, with no `prepend` member; the constructor takes the BOS id plus the `add_bos_token` value.
+  - **U6's text assembly:** one pure `buildCompletion(bytes, stops, reason?)` returning `CompletionResult`, which U6 may split into leaves.
+  - **The syntax tree leaves out** unary minus, list literals, filter and test arguments, tuple loop targets, and `for … else`; U4 refuses each by name, and needing one is a design question.
+- **The guide's parity check fails on any export without a row**, and on a method with no example. So each unit returns its guide rows and method tables as a report-only patch, and the Orchestrator applies it with the unit. For U1, the Orchestrator added one-line `@example` blocks to `sample` and `render`, because no factory exists yet for a guide fence to call. Guides 30 of 30; policy and config 764 passed, 2 skipped; the type check, lint, and format are clean.
+- **Next action:** U2, U3, U4, and U5, in parallel.
 
 ## Sequence
 
@@ -156,7 +166,7 @@ Each item is owned by learn unless named.
 3. **In parallel, disjoint regions:**
    - **U2:** `predict` and the cache (`Backbone.ts`, the layout helpers, `createBackbone`);
    - **U3:** the sampler (helpers after `exponentiate`);
-   - **U4:** the Jinja subset (a new domain folder that isn't `templates/`, plus `compilers.ts`);
+   - **U4:** the Jinja subset (the new domain folder `chats/`, plus `compilers.ts`);
    - **U5:** generation metadata (the importer, the tokenizer facts, `buildTinyChatBase`).
 4. **U6:** `generate` and the text-assembly helpers.
 5. **In parallel:** U7, `LearnProvider`; U8, the generation digest on Node and Chromium.
