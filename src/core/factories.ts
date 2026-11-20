@@ -27,7 +27,9 @@ import { LearnError } from './errors.js'
 import {
 	checkSignal,
 	digestBytes,
+	computeLlamaTensorCount,
 	computeMemoryLayout,
+	computeMemoryLength,
 	matchesCount,
 	readArchitecture,
 	readGGUFHeader,
@@ -203,6 +205,11 @@ export function createThreadDeadline(
  * of those leaves the executor unstarted. When the executor's start fails, it destroys the executor
  * and rejects with the start's failure.
  *
+ * Nothing is built per layer before two checks pass. A header holding fewer tensors than
+ * `computeLlamaTensorCount` gives for its `llama.block_count` refuses with the `FORMAT` code, naming
+ * the declared count, and `computeMemoryLength` sizes the memory before `computeMemoryLayout` lays it
+ * out, so a hostile layer count costs no more than the file's own header.
+ *
  * @param source - The base file's bytes
  * @param executor - An executor that has not started, which runs the forward's kernels
  * @param options - The kernel mode, the state limit, and the load's signal
@@ -235,15 +242,23 @@ export async function createBackbone(
 	const header = readGGUFHeader(bytes)
 	const architecture = readArchitecture(header.metadata)
 	const tokenizer = createTokenizer(header.metadata)
-	const layout = computeMemoryLayout(architecture, limit)
-	const pages = Math.ceil((4 * layout.length) / MEMORY_PAGE)
+	const { layers } = architecture
+	const count = computeLlamaTensorCount(layers, true)
+	if (header.tensors.length < count) {
+		throw new LearnError(
+			`The base declares ${layers} layers in ${GGUF_KEYS.layers}, which need at least ${count} tensors; its header holds ${header.tensors.length}.`,
+			{ code: 'FORMAT', context: { layers, needed: count, tensors: header.tensors.length } },
+		)
+	}
+	const pages = Math.ceil((4 * computeMemoryLength(architecture, limit)) / MEMORY_PAGE)
 	if (pages > KERNEL_PAGES) {
-		const least = Math.ceil((4 * computeMemoryLayout(architecture, 1).length) / MEMORY_PAGE)
+		const least = Math.ceil((4 * computeMemoryLength(architecture, 1)) / MEMORY_PAGE)
 		throw new LearnError(
 			`The base at a limit of ${limit} needs ${pages} memory pages; one WebAssembly memory holds ${KERNEL_PAGES}.`,
 			{ code: least > KERNEL_PAGES ? 'FORMAT' : 'ARGUMENT', context: { limit, pages } },
 		)
 	}
+	const layout = computeMemoryLayout(architecture, limit)
 	const memory = new WebAssembly.Memory({
 		initial: pages,
 		maximum: pages,

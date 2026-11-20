@@ -80,6 +80,14 @@ import {
 	sendThreadCommand,
 	SERVING_PROGRAM,
 	THROWING_PROGRAM,
+	buildLayeredBase,
+	buildMergeRanks,
+	buildSeededMerges,
+	buildSeededWords,
+	encodeByteLevel,
+	HOSTILE_LAYERS,
+	MERGE_ALPHABETS,
+	mergeByRescan,
 } from './setup.js'
 import type { AttendCommand, GateCommand, MultiplyCommand } from '@src/core'
 import { createSerialExecutor } from '@src/core'
@@ -99,6 +107,67 @@ import {
 	widenHalf,
 	widenTensor,
 } from '@src/core'
+
+describe('setup layer-count and merge fixtures', () => {
+	it('builds the tiny base with only its declared layer count changed', () => {
+		const base = readGGUFHeader(buildTinyBase())
+		for (const layers of HOSTILE_LAYERS) {
+			const header = readGGUFHeader(buildLayeredBase(layers))
+			expect(readArchitecture(header.metadata).layers).toBe(layers)
+			expect(header.tensors).toStrictEqual(base.tensors)
+			expect(header.metadata.size).toBe(base.metadata.size)
+		}
+		expect(HOSTILE_LAYERS[0]).toBe(TINY_ARCHITECTURE.layers + 1)
+	})
+
+	it('merges by rescanning every pair after each merge, the leftmost occurrence first', () => {
+		const ranks = new Map([
+			['a a', 0],
+			['aa a', 1],
+		])
+		expect(mergeByRescan(['a', 'a', 'a'], ranks)).toStrictEqual(['aaa'])
+		expect(mergeByRescan(['a', 'a', 'a', 'a'], ranks)).toStrictEqual(['aa', 'aa'])
+		expect(mergeByRescan(['b', 'a'], ranks)).toStrictEqual(['b', 'a'])
+		expect(mergeByRescan([], ranks)).toStrictEqual([])
+	})
+
+	it('draws the same merges and words for a seed, each merge joining symbols already known', () => {
+		for (const alphabet of MERGE_ALPHABETS) {
+			const merges = buildSeededMerges(7, alphabet, 24)
+			expect(merges).toHaveLength(24)
+			expect(buildSeededMerges(7, alphabet, 24)).toStrictEqual(merges)
+			for (const [index, merge] of merges.entries()) {
+				const known = new Set([
+					...alphabet,
+					...merges.slice(0, index).map((earlier) => earlier.replace(' ', '')),
+				])
+				const [left, right] = merge.split(' ')
+				const joined = known.has(left ?? '') && known.has(right ?? '')
+				expect([merge, joined]).toStrictEqual([merge, true])
+			}
+			const words = buildSeededWords(7, alphabet, 25, 48)
+			expect(words).toHaveLength(25)
+			expect(buildSeededWords(7, alphabet, 25, 48)).toStrictEqual(words)
+			expect(words.every((word) => word.length <= 48)).toBe(true)
+			expect(words.flat().every((symbol) => alphabet.includes(symbol))).toBe(true)
+		}
+		const other = buildSeededMerges(8, ['a', 'b'], 24)
+		expect(other).not.toStrictEqual(buildSeededMerges(7, ['a', 'b'], 24))
+	})
+
+	it('ranks merges by index, or in runs that share one rank, and maps text to byte-level symbols', () => {
+		expect(Array.from(buildMergeRanks(['a b', 'b c', 'c d'], 1))).toStrictEqual([
+			['a b', 0],
+			['b c', 1],
+			['c d', 2],
+		])
+		const shared = buildMergeRanks(['a b', 'b c', 'c d', 'd e'], 3)
+		expect(Array.from(shared.values())).toStrictEqual([0, 0, 0, 1])
+		expect(buildMergeRanks(['a b', 'a b'], 1).get('a b')).toBe(1)
+		expect(encodeByteLevel('a é')).toStrictEqual(['a', 'Ġ', 'Ã', '©'])
+		expect(encodeByteLevel('')).toStrictEqual([])
+	})
+})
 
 describe('setup byte encoders', () => {
 	it('encodes integers little-endian by arithmetic', () => {

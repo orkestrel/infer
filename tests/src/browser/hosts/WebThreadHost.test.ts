@@ -4,6 +4,7 @@ import {
 	computeActivationOffset,
 	computeProjection,
 	KERNEL_PROGRAM,
+	LearnError,
 	SerialExecutor,
 	ThreadExecutor,
 } from '@src/core'
@@ -14,6 +15,7 @@ import {
 	MALFORMED_PROGRAMS,
 	matchesBits,
 	readRegion,
+	SILENT_PROGRAM,
 	SLOT_PROGRAM,
 	TEST_ARCHITECTURE,
 } from '../../../setup.js'
@@ -114,8 +116,31 @@ describe('WebThreadHost', () => {
 		await expect(
 			Reflect.apply(host.start, host, [SLOT_PROGRAM, {}, AbortSignal.abort(reason)]),
 		).rejects.toMatchObject({ code: 'ABORT', cause: reason })
+		const owned = new LearnError('caller reason', { code: 'FORMAT' })
+		await expect(
+			Reflect.apply(host.start, host, [SLOT_PROGRAM, {}, AbortSignal.abort(owned)]),
+		).rejects.toMatchObject({ code: 'ABORT', cause: owned })
 		await host.destroy()
 	})
+
+	it.runIf(ISOLATED)(
+		'rejects with ABORT and the reason as its cause when the caller aborts mid-start with a learn error',
+		async () => {
+			const host = new WebThreadHost({ size: 2, timeout: 10_000 })
+			onTestFinished(() => host.destroy())
+			const reason = new LearnError('caller reason', { code: 'FORMAT' })
+			const controller = new AbortController()
+			const pending = host.start(
+				SILENT_PROGRAM,
+				{ control: new SharedArrayBuffer(4) },
+				controller.signal,
+			)
+			controller.abort(reason)
+			const error = await pending.catch((caught: unknown) => caught)
+			expect(error).not.toBe(reason)
+			expect(error).toMatchObject({ code: 'ABORT', cause: reason })
+		},
+	)
 
 	it.runIf(ISOLATED)(
 		'runs strict shares on two workers to the bits of the serial executor',

@@ -193,6 +193,23 @@ describe('LearnJudge', async () => {
 		expect(recording.multiplies.count).toBe(before)
 	})
 
+	it('refuses a state past limit times span UTF-8 bytes with QUESTION before encoding, and encodes one at the bound', async () => {
+		const { span } = backbone.tokenizer
+		const bound = backbone.limit * span
+		const before = recording.multiplies.count
+		const over = await judge
+			.ask({ state: 'a'.repeat(bound + 1), questions: JUDGE_QUESTIONS }, SIGNAL)
+			.catch((caught: unknown) => caught)
+		expect(isJudgeError(over)).toBe(true)
+		expect(over).toMatchObject({ code: 'QUESTION', context: { limit: 12, span } })
+		expect(String(over)).toContain(String(bound))
+		const at = await judge
+			.ask({ state: 'a'.repeat(bound), questions: JUDGE_QUESTIONS }, SIGNAL)
+			.catch((caught: unknown) => caught)
+		expect(at).toMatchObject({ code: 'QUESTION', context: { tokens: bound, limit: 12 } })
+		expect(recording.multiplies.count).toBe(before)
+	})
+
 	it('refuses a malformed request with QUESTION, naming a malformed question by its id', async () => {
 		for (const [malformed, text] of [
 			[{ state: STATE, questions: {} }, 'judge error: no questions'],

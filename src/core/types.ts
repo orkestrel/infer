@@ -360,6 +360,11 @@ export interface HeadRecord {
  */
 export interface TokenizerInterface {
 	/**
+	 * Holds the most UTF-8 bytes of text one token stands for, so a text of more than `limit * span`
+	 * bytes encodes to more than `limit` tokens.
+	 */
+	readonly span: number
+	/**
 	 * Encodes text into token ids.
 	 *
 	 * @param text - The text to encode

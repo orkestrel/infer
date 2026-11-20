@@ -2,6 +2,7 @@ import type { GGUFHeader, GGUFValue } from '@src/core'
 import {
 	buildGGUF,
 	buildHeadGGUF,
+	computeLlamaTensorCount,
 	digestBytes,
 	createBackbone,
 	createHead,
@@ -11,6 +12,7 @@ import {
 	createThreadDeadline,
 	createThreadExecutor,
 	createThreadStatus,
+	isLearnError,
 	LearnJudge,
 	MemorySource,
 	readGGUFHeader,
@@ -23,11 +25,14 @@ import { MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildHeadFixture,
+	buildLayeredBase,
 	buildTinyBase,
 	buildTokenizerMetadata,
 	FIXTURE_SPECIAL,
 	createInertHost,
+	HOSTILE_LAYERS,
 	JUDGE_QUESTIONS,
+	TINY_ARCHITECTURE,
 } from '../../setup.js'
 
 const BASE = buildTinyBase()
@@ -223,6 +228,34 @@ describe('createBackbone', () => {
 		const backbone = await createBackbone(new MemorySource(BASE), executor, { limit: 2 ** 10 })
 		onTestFinished(() => backbone.destroy())
 		expect(backbone.limit).toBe(2 ** 10)
+	})
+
+	it('refuses a declared layer count its header cannot hold with FORMAT, naming the count, before laying anything out per layer', async () => {
+		const executor = new SerialExecutor()
+		for (const layers of HOSTILE_LAYERS) {
+			const source = new MemorySource(buildLayeredBase(layers))
+			const error = await createBackbone(source, executor).catch((caught: unknown) => caught)
+			expect(isLearnError(error)).toBe(true)
+			expect(error).toMatchObject({
+				code: 'FORMAT',
+				context: {
+					layers,
+					needed: computeLlamaTensorCount(layers, true),
+					tensors: BASE_HEADER.tensors.length,
+				},
+				message: expect.stringContaining(String(layers)),
+			})
+		}
+		expect(BASE_HEADER.tensors).toHaveLength(
+			computeLlamaTensorCount(TINY_ARCHITECTURE.layers, true),
+		)
+		const backbone = await createBackbone(
+			new MemorySource(buildLayeredBase(TINY_ARCHITECTURE.layers)),
+			executor,
+		)
+		onTestFinished(() => backbone.destroy())
+		expect(backbone.architecture.layers).toBe(TINY_ARCHITECTURE.layers)
+		expect(await backbone.embed([1, 2], TINY_ARCHITECTURE.layers)).toHaveLength(16)
 	})
 
 	it('destroys an executor whose start fails and rejects with its failure', async () => {

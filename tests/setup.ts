@@ -21,8 +21,10 @@ import type { JudgeQuestion } from '@orkestrel/agent'
 import type { RecorderInterface } from '@orkestrel/test'
 import {
 	buildByteTable,
+	buildGGUF,
 	buildHeadGGUF,
 	CONTROL_SLOTS,
+	findMergePair,
 	MemorySource,
 	compileKernel,
 	computeActivationOffset,
@@ -41,6 +43,7 @@ import {
 	THREAD_OPCODES,
 } from '@src/core'
 import { collectQuestionKeys } from '@orkestrel/agent'
+import { seededRandom } from '@orkestrel/contract'
 import { createRecorder, waitForAbort, waitForDelay, requireValue } from '@orkestrel/test'
 
 /** Describes one metadata entry of a hand-written GGUF file: its key, its encoding, its payload. */
@@ -2385,4 +2388,149 @@ export async function countYieldsBeforeTimer(
 	const count = await countYields(yieldOnce, timer.signal, limit)
 	await waitForAbort(timer.signal)
 	return count
+}
+
+/**
+ * Builds the tiny base with its `llama.block_count` set to another layer count and nothing else
+ * changed, so its header still holds the tensors of `TINY_ARCHITECTURE.layers` layers.
+ *
+ * @param layers - The layer count the metadata declares, at most the largest `uint32`
+ * @returns The base file's bytes
+ */
+export function buildLayeredBase(layers: number): Uint8Array<ArrayBuffer> {
+	const base = buildTinyBase()
+	const header = readGGUFHeader(base)
+	return buildGGUF(
+		new Map<string, GGUFValue>([
+			...header.metadata,
+			['llama.block_count', { encoding: 'uint32', value: layers }],
+		]),
+		header.tensors,
+		base.subarray(header.offset),
+	)
+}
+
+/**
+ * Lists the layer counts a hostile base or configuration declares in the layer-count proofs: one
+ * past the tiny decoder's, which fits one memory, then counts that allocate gigabytes or exhaust the
+ * heap when anything is built per layer before the refusal.
+ */
+export const HOSTILE_LAYERS: readonly number[] = Object.freeze([4, 3_000_000, 4_000_000_000])
+
+/**
+ * Merges a word's symbols as the tokenizer did before `WordMerge`: each step rescans every adjacent
+ * pair with `findMergePair` and merges the leftmost occurrence of the pair ranked first. The merge
+ * differential reads it as the oracle `WordMerge` must equal.
+ *
+ * @param symbols - The word's symbols, one byte-level character each
+ * @param ranks - Each merge, as `"a b"`, by rank
+ * @returns The merged symbols
+ */
+export function mergeByRescan(
+	symbols: readonly string[],
+	ranks: ReadonlyMap<string, number>,
+): readonly string[] {
+	let merged = symbols
+	for (let step = 1; step < symbols.length; step += 1) {
+		const index = findMergePair(merged, ranks)
+		if (index === undefined) break
+		merged = [
+			...merged.slice(0, index),
+			`${merged[index] ?? ''}${merged[index + 1] ?? ''}`,
+			...merged.slice(index + 2),
+		]
+	}
+	return merged
+}
+
+/**
+ * Maps a text's UTF-8 bytes to GPT-2's byte-level characters, the symbols the tokenizer merges.
+ *
+ * @param text - The text
+ * @returns One byte-level character per byte, in order
+ */
+export function encodeByteLevel(text: string): readonly string[] {
+	const table = buildByteTable()
+	return Array.from(new TextEncoder().encode(text), (byte) => table[byte] ?? '')
+}
+
+/**
+ * Lists the alphabets the merge differential draws its words from: one symbol, so every pair
+ * repeats; two, so merges overlap; a skew toward one symbol; whole multibyte characters as symbols;
+ * and the byte-level characters of multibyte text, as the tokenizer feeds a merge.
+ */
+export const MERGE_ALPHABETS: ReadonlyArray<readonly string[]> = Object.freeze([
+	Object.freeze(['a']),
+	Object.freeze(['a', 'b']),
+	Object.freeze(['a', 'a', 'a', 'b', 'c']),
+	Object.freeze(['é', '日', '😀', 'a']),
+	Object.freeze(encodeByteLevel('é日😀ñ a')),
+])
+
+/** Lists the seeds of the merge differential: one draw of merges and words per seed and alphabet. */
+export const MERGE_SEEDS: readonly number[] = Object.freeze(
+	Array.from({ length: 40 }, (_, index) => index + 1),
+)
+
+/**
+ * Builds a seeded BPE merge list over an alphabet the way training grows one: each merge joins two
+ * symbols already known, an alphabet symbol or an earlier merge's join, so merges overlap, repeat,
+ * and build on each other.
+ *
+ * @param seed - The seed of the draw
+ * @param alphabet - The symbols the first merges join; none holds a space
+ * @param count - The number of merges
+ * @returns The merges, each as `"a b"`, in rank order
+ */
+export function buildSeededMerges(
+	seed: number,
+	alphabet: readonly string[],
+	count: number,
+): readonly string[] {
+	const random = seededRandom(seed)
+	return Array.from({ length: count }).reduce<readonly string[]>((merges) => {
+		const known = [...alphabet, ...merges.map((merge) => merge.replace(' ', ''))]
+		const left = known[Math.floor(random() * known.length)] ?? ''
+		const right = known[Math.floor(random() * known.length)] ?? ''
+		return [...merges, `${left} ${right}`]
+	}, [])
+}
+
+/**
+ * Builds seeded words over an alphabet, each a list of 0 to `longest` symbols.
+ *
+ * @param seed - The seed of the draw
+ * @param alphabet - The symbols a word draws from
+ * @param count - The number of words
+ * @param longest - The most symbols one word holds
+ * @returns The words
+ */
+export function buildSeededWords(
+	seed: number,
+	alphabet: readonly string[],
+	count: number,
+	longest: number,
+): ReadonlyArray<readonly string[]> {
+	const random = seededRandom(seed)
+	return Array.from({ length: count }, () =>
+		Array.from(
+			{ length: Math.floor(random() * (longest + 1)) },
+			() => alphabet[Math.floor(random() * alphabet.length)] ?? '',
+		),
+	)
+}
+
+/**
+ * Builds the ranks of a merge list, giving each run of `share` consecutive merges one rank, so a
+ * share above 1 puts distinct pairs at equal ranks.
+ *
+ * @param merges - The merges, in rank order
+ * @param share - The merges that share one rank; 1 gives each merge its index, as the tokenizer does
+ * @returns Each merge's rank; a merge listed twice keeps its later rank
+ */
+export function buildMergeRanks(
+	merges: readonly string[],
+	share: number,
+): ReadonlyMap<string, number> {
+	return new Map(merges.map((merge, index) => [merge, Math.floor(index / share)]))
 }

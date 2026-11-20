@@ -7,6 +7,7 @@ import {
 	computeProjection,
 	CONTROL_SLOTS,
 	KERNEL_PROGRAM,
+	LearnError,
 	SerialExecutor,
 	THREAD_OPCODES,
 	THREAD_TIMEOUT,
@@ -300,6 +301,42 @@ describe('NodeThreadHost', () => {
 			fresh.start(SLOT_PROGRAM, { control: new SharedArrayBuffer(4) }, AbortSignal.abort(reason)),
 		).rejects.toMatchObject({ code: 'ABORT', cause: reason })
 		await fresh.destroy()
+	})
+
+	it('rejects with the ABORT code and the reason as its cause when the caller aborts mid-start with a learn error', async () => {
+		const host = new NodeThreadHost({ size: 2, timeout: 10_000 })
+		onTestFinished(() => host.destroy())
+		const reason = new LearnError('caller reason', { code: 'FORMAT' })
+		const controller = new AbortController()
+		const pending = host.start(
+			SILENT_PROGRAM,
+			{ control: new SharedArrayBuffer(4) },
+			controller.signal,
+		)
+		controller.abort(reason)
+		const error = await pending.catch((caught: unknown) => caught)
+		expect(error).not.toBe(reason)
+		expect(error).toMatchObject({ code: 'ABORT', cause: reason })
+		const fresh = new NodeThreadHost({ size: 1 })
+		onTestFinished(() => fresh.destroy())
+		await expect(
+			fresh.start(SLOT_PROGRAM, { control: new SharedArrayBuffer(4) }, AbortSignal.abort(reason)),
+		).rejects.toMatchObject({ code: 'ABORT', cause: reason })
+	})
+
+	it('rejects with the THREAD code for a worker failure under a signal that never aborts', async () => {
+		const host = new NodeThreadHost({ size: 2, timeout: 10_000 })
+		onTestFinished(() => host.destroy())
+		await expect(
+			host.start(
+				REFUSING_PROGRAM,
+				{ control: new SharedArrayBuffer(4) },
+				new AbortController().signal,
+			),
+		).rejects.toMatchObject({
+			code: 'THREAD',
+			message: expect.stringContaining('no features in worker'),
+		})
 	})
 
 	it('rejects with the THREAD code when a caller program refuses or fails to load', async () => {

@@ -12,9 +12,11 @@ import {
 	checkVocabulary,
 	computeElements,
 	computeLlamaDimensions,
+	computeLlamaTensorCount,
 	computeTensorBytes,
 	joinBytes,
 	configToMetadata,
+	createTokenizer,
 	encodeGGUFBigInts,
 	encodeGGUFNumbers,
 	encodeGGUFString,
@@ -41,8 +43,8 @@ import {
 	LLAMA_BOOKKEEPING,
 	matchesPrintable,
 	matchesTensor,
+	matchesTokenBound,
 	MemorySource,
-	mergeSymbols,
 	nestEntries,
 	readArchitecture,
 	readGGUF,
@@ -132,6 +134,7 @@ import {
 	checkHeadWeights,
 	digestBytes,
 	computeMemoryLayout,
+	computeMemoryLength,
 	computeRotaryTable,
 	computeSignature,
 	HEAD_TENSORS,
@@ -165,6 +168,7 @@ import {
 	buildShardNames,
 	buildShards,
 	buildTokenizerJSON,
+	buildTokenizerMetadata,
 	createRecordingSource,
 	encodeBF16,
 	encodeFixtureValues,
@@ -172,9 +176,11 @@ import {
 	encodeHandString,
 	encodeHandUnsigned,
 	FIXTURE_MERGES,
+	FIXTURE_SPECIAL,
 	FIXTURE_TARGETS,
 	FIXTURE_TENSORS,
 	GGUF_REFUSALS,
+	HOSTILE_LAYERS,
 	HAND_DATA,
 	HAND_FILE,
 	HAND_METADATA,
@@ -264,6 +270,15 @@ describe('byte and range helpers', () => {
 			code: 'ABORT',
 			cause: reason,
 		})
+	})
+
+	it('reports an aborted read as ABORT even when the host rejects with a learn error reason', () => {
+		const reason = new LearnError('caller reason', { code: 'FORMAT' })
+		const aborted = buildSourceError(reason, 'x', AbortSignal.abort(reason))
+		expect(aborted).not.toBe(reason)
+		expect(aborted).toMatchObject({ code: 'ABORT', cause: reason })
+		const owned = new LearnError('Short read.', { code: 'SOURCE' })
+		expect(buildSourceError(owned, 'x', new AbortController().signal)).toBe(owned)
 	})
 
 	it('joins byte arrays in order', () => {
@@ -1096,6 +1111,44 @@ describe('importBase', () => {
 		)
 	})
 
+	it('counts the tensors listLlamaTensors lists, from the layer count alone', () => {
+		for (const layers of [1, 2, 3, 30]) {
+			const architecture = { ...readArchitecture(configToMetadata(buildConfigJSON())), layers }
+			for (const tied of [true, false]) {
+				expect(computeLlamaTensorCount(layers, tied)).toBe(
+					listLlamaTensors(architecture, tied).length,
+				)
+			}
+		}
+		expect(computeLlamaTensorCount(1, true)).toBe(FIXTURE_TENSORS.length)
+		expect(computeLlamaTensorCount(4_000_000_000, true)).toBe(36_000_000_002)
+	})
+
+	it('refuses a declared layer count the checkpoint cannot hold with FORMAT, naming the count and the first missing tensor', () => {
+		for (const layers of HOSTILE_LAYERS) {
+			const error = captureError(() =>
+				importBase(
+					buildFixtureCheckpoint(true),
+					buildTokenizerJSON(),
+					buildConfigJSON({ num_hidden_layers: layers }),
+				),
+			)
+			expect(error).toBeInstanceOf(LearnError)
+			expect(error).toMatchObject({
+				code: 'FORMAT',
+				context: {
+					name: 'model.layers.1.input_layernorm.weight',
+					layers,
+					needed: computeLlamaTensorCount(layers, true),
+					tensors: FIXTURE_TENSORS.length,
+				},
+				message: expect.stringContaining(String(layers)),
+			})
+		}
+		const base = importBase(buildFixtureCheckpoint(true), buildTokenizerJSON(), buildConfigJSON())
+		expect(readArchitecture(readGGUFHeader(base).metadata).layers).toBe(1)
+	})
+
 	it('refuses a model whose F32 weights overflow the 4 GiB WebAssembly memory, before reading a tensor', () => {
 		const error = captureError(() =>
 			importBase(
@@ -1480,13 +1533,33 @@ describe('byte-level BPE helpers', () => {
 		expect(splitPieces('abc', /\p{N}/gu)).toStrictEqual(['abc'])
 	})
 
-	it('merges by rank, leftmost first, until no pair has a rank', () => {
+	it('finds the pair ranked first, leftmost on a tie', () => {
 		const ranks = new Map(FIXTURE_MERGES.map((merge, rank) => [merge, rank]))
 		expect(findMergePair(['h', 'e', 'l', 'l'], ranks)).toBe(0)
+		expect(findMergePair(['l', 'l', 'l', 'l'], ranks)).toBe(0)
+		expect(findMergePair(['x', 'h', 'e'], ranks)).toBe(1)
 		expect(findMergePair(['x', 'y'], ranks)).toBeUndefined()
-		expect(mergeSymbols(['h', 'e', 'l', 'l', 'o'], ranks)).toStrictEqual(['hell', 'o'])
-		expect(mergeSymbols(['l', 'l', 'l', 'l'], ranks)).toStrictEqual(['ll', 'll'])
-		expect(mergeSymbols([], ranks)).toStrictEqual([])
+		expect(findMergePair([], ranks)).toBeUndefined()
+	})
+
+	it('bounds a text by the bytes a token limit can cover, before encoding it', () => {
+		const tokenizer = createTokenizer(buildTokenizerMetadata())
+		expect(tokenizer.span).toBe(new TextEncoder().encode(FIXTURE_SPECIAL).length)
+		const bound = 12 * tokenizer.span
+		expect(matchesTokenBound(tokenizer, 'a'.repeat(bound), 12)).toBe(true)
+		expect(matchesTokenBound(tokenizer, 'a'.repeat(bound + 1), 12)).toBe(false)
+		expect(matchesTokenBound(tokenizer, '', 12)).toBe(true)
+		const wide = 'é'.repeat(bound / 2)
+		expect(new TextEncoder().encode(wide).length).toBe(bound)
+		expect(matchesTokenBound(tokenizer, wide, 12)).toBe(true)
+		expect(matchesTokenBound(tokenizer, `${wide}a`, 12)).toBe(false)
+		expect(matchesTokenBound(tokenizer, '\ud800'.repeat(bound / 3 + 1), 12)).toBe(false)
+		// The bound holds whatever the text: no text past it encodes within the limit.
+		for (const text of ['a'.repeat(bound + 1), `${wide}a`, FIXTURE_SPECIAL.repeat(13)]) {
+			expect(tokenizer.encode(text).length).toBeGreaterThan(12)
+		}
+		expect(tokenizer.encode(FIXTURE_SPECIAL.repeat(12))).toHaveLength(12)
+		expect(matchesTokenBound(tokenizer, FIXTURE_SPECIAL.repeat(12), 12)).toBe(true)
 	})
 
 	it('escapes text for a literal pattern', () => {
@@ -2026,6 +2099,19 @@ describe('thread helpers', () => {
 		expect(wrapThreadError(known, undefined, 250)).toBe(known)
 	})
 
+	it('reports an aborted start as ABORT with the reason as its cause, even when that reason is a learn error', () => {
+		const reason = new LearnError('caller reason', { code: 'FORMAT' })
+		const aborted = wrapThreadError(reason, AbortSignal.abort(reason))
+		expect(aborted).not.toBe(reason)
+		expect(aborted).toMatchObject({ code: 'ABORT', cause: reason })
+		const failed = new LearnError('Worker failed.', { code: 'THREAD' })
+		expect(wrapThreadError(failed, AbortSignal.abort(reason), 250)).toMatchObject({
+			code: 'ABORT',
+			cause: reason,
+		})
+		expect(wrapThreadError(failed, new AbortController().signal)).toBe(failed)
+	})
+
 	it('resolves the start bound to THREAD_TIMEOUT, keeps an explicit one, and refuses the rest', () => {
 		expect(resolveThreadTimeout(undefined)).toBe(THREAD_TIMEOUT)
 		expect(resolveThreadTimeout(1)).toBe(1)
@@ -2183,6 +2269,21 @@ describe('forward helpers', () => {
 		expect(() =>
 			checkContext({ memory, strict: true, architecture: TINY_ARCHITECTURE, limit: 16 }),
 		).not.toThrow()
+	})
+
+	it('sizes the memory without laying out a block: the activation rows end where the layout ends', () => {
+		for (const architecture of [TINY_ARCHITECTURE, SMOLLM_ARCHITECTURE, TEST_ARCHITECTURE]) {
+			for (const limit of [1, 16, 128]) {
+				const layout = computeMemoryLayout(architecture, limit)
+				expect(computeMemoryLength(architecture, limit)).toBe(
+					layout.activations + layout.product + limit * architecture.width,
+				)
+				expect(layout.length).toBe(computeMemoryLength(architecture, limit))
+			}
+		}
+		const hostile = { ...TINY_ARCHITECTURE, layers: 4_000_000_000 }
+		expect(4 * computeMemoryLength(hostile, 1)).toBeGreaterThan(KERNEL_PAGES * MEMORY_PAGE)
+		expect(Number.isSafeInteger(computeMemoryLength(hostile, 1))).toBe(true)
 	})
 
 	it('tabulates the cosine and the sine of each position and pair', () => {

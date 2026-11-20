@@ -25,6 +25,7 @@ import {
 	buildHeadAnswer,
 	computeSignature,
 	matchesHeadLabels,
+	matchesTokenBound,
 	renderQuoted,
 } from '../helpers.js'
 
@@ -43,7 +44,8 @@ import {
  *
  * `ask` throws a `JudgeError` coded `QUESTION` before inference for a request `admitJudgeRequest`
  * refuses, a state the tokenizer cannot encode, and a state that encodes to more tokens than the
- * backbone's `limit`. On a cancel through its signal it throws a `JudgeAbortError` whose `partial`
+ * backbone's `limit`. A state of more than `limit` times the tokenizer's `span` UTF-8 bytes refuses
+ * before it is encoded, as `matchesTokenBound` reads it, since no encoding of it fits. On a cancel through its signal it throws a `JudgeAbortError` whose `partial`
  * holds the refusals and the answers of every depth that finished. A backbone or head failure
  * rejects with its `LearnError`. Construction refuses a head fitted on another base or reading a
  * depth past the backbone's layers, and two heads that answer one signature, with the `BINDING`
@@ -173,9 +175,17 @@ export class LearnJudge implements JudgeInterface {
 		return buildJudgeResult(model, [refused, ...log])
 	}
 
-	// Encodes the state's text, refusing text the tokenizer cannot encode or a state past the limit.
+	// Encodes the state's text, refusing a state past the limit, by its bytes before encoding and by
+	// its tokens after, and text the tokenizer cannot encode.
 	#encode(state: string): readonly number[] {
-		const limit = this.#backbone.limit
+		const { limit, tokenizer } = this.#backbone
+		if (!matchesTokenBound(tokenizer, state, limit)) {
+			throw new JudgeError(
+				'QUESTION',
+				`judge error: the state holds more than ${limit * tokenizer.span} UTF-8 bytes, so it encodes to more than ${limit} tokens of at most ${tokenizer.span} bytes each; the judge reads 1 to ${limit}`,
+				{ context: { limit, span: tokenizer.span } },
+			)
+		}
 		const tokens = this.#tokenize(state)
 		if (tokens.length === 0 || tokens.length > limit) {
 			throw new JudgeError(

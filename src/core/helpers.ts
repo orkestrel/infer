@@ -30,6 +30,7 @@ import type {
 	HeadWeights,
 	MemoryLayout,
 	MultiplyCommand,
+	TokenizerInterface,
 } from './types.js'
 import {
 	admitValue,
@@ -134,9 +135,10 @@ export function renderQuoted(text: string): string {
  * Builds the learn error a byte source raises for a host failure.
  *
  * @remarks
- * Returns a learn error unchanged. When the signal has aborted, it builds an `ABORT` error carrying
- * the signal's reason, because a host rejects an aborted request with its own error. Every other
- * failure becomes a `SOURCE` error carrying it as the cause.
+ * When the signal has aborted by the time the failure is wrapped, it builds an `ABORT` error carrying
+ * the signal's reason, whatever the failure, because a host rejects an aborted request with its own
+ * error or with the reason itself, which may be a learn error. Otherwise it returns a learn error
+ * unchanged, and every other failure becomes a `SOURCE` error carrying it as the cause.
  *
  * @param cause - The caught failure
  * @param message - The refusal to report for a `SOURCE` error
@@ -153,13 +155,13 @@ export function buildSourceError(
 	message: string,
 	signal?: AbortSignal,
 ): LearnError {
-	if (isLearnError(cause)) return cause
 	if (signal?.aborted === true) {
 		return new LearnError('The read was aborted by its signal.', {
 			code: 'ABORT',
 			cause: signal.reason,
 		})
 	}
+	if (isLearnError(cause)) return cause
 	return new LearnError(message, { code: 'SOURCE', cause })
 }
 
@@ -2568,6 +2570,33 @@ export function listLlamaTensors(
 }
 
 /**
+ * Computes the number of tensors `listLlamaTensors` lists for a layer count, without listing them.
+ *
+ * @remarks
+ * The count is the embedding, `LLAMA_BLOCK_TENSORS` per layer, the final norm, and, when the output
+ * projection is not tied to the embedding, the output projection. A file holding fewer distinct
+ * tensors than the count for its declared layers cannot hold those layers, so a reader can refuse it
+ * before it builds anything per layer.
+ *
+ * @param layers - The declared number of decoder blocks
+ * @param tied - If `true`, the output projection reuses the embedding and is not counted; if
+ * `false`, it is counted
+ * @returns The tensor count
+ *
+ * @example
+ * ```ts
+ * computeLlamaTensorCount(30, true) // 272, the tensors of SmolLM2-135M's base
+ * ```
+ */
+export function computeLlamaTensorCount(layers: number, tied: boolean): number {
+	return (
+		Object.keys(LLAMA_TENSORS).length -
+		(tied ? 1 : 0) +
+		layers * Object.keys(LLAMA_BLOCK_TENSORS).length
+	)
+}
+
+/**
  * Reorders a rotary projection's rows from the Hugging Face half-split layout to the interleaved
  * layout llama.cpp's GGUF files hold.
  *
@@ -2628,13 +2657,19 @@ export function interleaveRotary(
  *
  * The runtime widens every weight it loads to F32 in one 32-bit WebAssembly memory of at most
  * `KERNEL_PAGES` pages of `MEMORY_PAGE` bytes, 4 GiB, so the import refuses a model whose
- * `computeMemoryLayout` at a 1-token limit needs more: about 1.07 billion loaded weights, the untied
+ * `computeMemoryLength` at a 1-token limit needs more: about 1.07 billion loaded weights, the untied
  * output excluded.
  *
- * Thrown with the `FORMAT` code when an input cannot be read, the model exceeds that memory, the
- * token count differs from `vocab_size`, two tensors share a name, a tied output differs from the
- * embedding, the checkpoint lacks a tensor or holds one the importer does not map, or a tensor's
- * shape differs from the one the configuration implies; each refusal names the tensor.
+ * The first two checks read the configuration's `num_hidden_layers` without building anything per
+ * layer. A checkpoint holding fewer tensors than `computeLlamaTensorCount` gives for that count
+ * refuses first, naming the first tensor it lacks and the declared count, so a hostile layer count
+ * costs no more than the checkpoint's own size. The memory check follows.
+ *
+ * Thrown with the `FORMAT` code when an input cannot be read, the checkpoint holds too few tensors
+ * for the declared layers, the model exceeds that memory, the token count differs from
+ * `vocab_size`, two tensors share a name, a tied output differs from the embedding, the checkpoint
+ * lacks a tensor or holds one the importer does not map, or a tensor's shape differs from the one the
+ * configuration implies; each refusal names the tensor.
  *
  * @param tensors - The checkpoint's tensors
  * @param tokenizer - The `tokenizer.json` text
@@ -2654,7 +2689,26 @@ export function importTensors(
 ): Uint8Array<ArrayBuffer> {
 	const metadata = new Map([...configToMetadata(config), ...tokenizerToMetadata(tokenizer)])
 	const architecture = readArchitecture(metadata)
-	const needed = 4 * computeMemoryLayout(architecture, 1).length
+	const kept = dropTensors(tensors, LLAMA_BOOKKEEPING)
+	const count = computeLlamaTensorCount(architecture.layers, true)
+	if (kept.length < count) {
+		// A tensor of the first `kept.length` layers is missing, so the list that finds it stops there
+		// and grows with the checkpoint, never with the declared count.
+		const held = new Set(kept.map((tensor) => tensor.name))
+		const reach = listLlamaTensors(
+			{ ...architecture, layers: Math.min(architecture.layers, kept.length) },
+			true,
+		)
+		const name = reach.find(([source]) => !held.has(source))?.[0] ?? ''
+		throw new LearnError(
+			`The checkpoint lacks the tensor ${renderQuoted(name)}: the num_hidden_layers of ${architecture.layers} in config.json needs at least ${count} tensors, and the checkpoint holds ${kept.length}.`,
+			{
+				code: 'FORMAT',
+				context: { name, layers: architecture.layers, needed: count, tensors: kept.length },
+			},
+		)
+	}
+	const needed = 4 * computeMemoryLength(architecture, 1)
 	if (needed > KERNEL_PAGES * MEMORY_PAGE) {
 		throw new LearnError(
 			`The config.json model needs ${needed} bytes of WebAssembly memory for a 1-token state; the runtime's 32-bit memory holds ${KERNEL_PAGES * MEMORY_PAGE}.`,
@@ -2675,7 +2729,6 @@ export function importTensors(
 		'config.json',
 	)
 	const tied = tie === true
-	const kept = dropTensors(tensors, LLAMA_BOOKKEEPING)
 	const named = new Map(kept.map((tensor) => [tensor.name, tensor]))
 	const twice = kept.find(
 		(tensor, index) => kept.findIndex((other) => other.name === tensor.name) !== index,
@@ -2888,36 +2941,33 @@ export function findMergePair(
 }
 
 /**
- * Merges a word's symbols by a BPE merge list until no adjacent pair has a rank.
+ * Checks whether a text's UTF-8 length lets its encoding hold at most a token limit.
  *
  * @remarks
- * Each step merges the leftmost occurrence of the pair ranked first, which yields what merging every
- * occurrence of that pair at once yields.
+ * Each token stands for at most the tokenizer's `span` bytes of the text, so a text of more than
+ * `limit * span` UTF-8 bytes encodes to more than `limit` tokens. Call this before `encode` to refuse
+ * such a text without encoding it; a `true` does not promise the encoding fits, which only its
+ * length decides. No text holds fewer UTF-8 bytes than UTF-16 code units, so a text whose `length`
+ * passes the bound is refused before its bytes are counted.
  *
- * @param symbols - The word's symbols, one byte-level character each
- * @param ranks - Each merge, as `"a b"`, by rank
- * @returns The merged symbols
+ * @param tokenizer - The tokenizer that would encode the text
+ * @param text - The text
+ * @param limit - The most tokens the encoding may hold
+ * @returns True if the text holds at most `limit * tokenizer.span` UTF-8 bytes; false otherwise,
+ * when its encoding holds more than `limit` tokens
  *
  * @example
  * ```ts
- * mergeSymbols(['a', 'b', 'c'], new Map([['a b', 0], ['ab c', 1]])) // ['abc']
+ * matchesTokenBound(backbone.tokenizer, 'a'.repeat(10_000_000), backbone.limit) // false
  * ```
  */
-export function mergeSymbols(
-	symbols: readonly string[],
-	ranks: ReadonlyMap<string, number>,
-): readonly string[] {
-	let merged = symbols
-	for (let step = 1; step < symbols.length; step += 1) {
-		const index = findMergePair(merged, ranks)
-		if (index === undefined) break
-		merged = [
-			...merged.slice(0, index),
-			`${merged[index] ?? ''}${merged[index + 1] ?? ''}`,
-			...merged.slice(index + 2),
-		]
-	}
-	return merged
+export function matchesTokenBound(
+	tokenizer: TokenizerInterface,
+	text: string,
+	limit: number,
+): boolean {
+	const bound = limit * tokenizer.span
+	return text.length <= bound && UTF8_ENCODER.encode(text).length <= bound
 }
 
 /**
@@ -4972,8 +5022,11 @@ export function checkThreadProgram(program: unknown): void {
  * `THREAD` otherwise, naming the start bound when it passed.
  *
  * @remarks
- * A learn error passes through unchanged. Any other failure becomes the error's cause. The caller's
- * abort outranks the start bound.
+ * A signal that has aborted by the time the failure is wrapped outranks every failure, a learn error
+ * included, so an aborted start rejects with `ABORT` and the caller's reason as its cause, even when
+ * that reason is itself a learn error the start's race rejected with. Otherwise a learn error passes
+ * through unchanged, and any other failure becomes the error's cause. The caller's abort outranks the
+ * start bound.
  *
  * @param error - The failure the start caught
  * @param signal - The caller's signal, or undefined when the start could not be cancelled
@@ -4990,10 +5043,10 @@ export function wrapThreadError(
 	signal: AbortSignal | undefined,
 	timeout?: number,
 ): LearnError {
-	if (isLearnError(error)) return error
 	if (signal?.aborted === true) {
 		return new LearnError('The thread start was aborted.', { code: 'ABORT', cause: signal.reason })
 	}
+	if (isLearnError(error)) return error
 	if (timeout !== undefined) {
 		return new LearnError(
 			`Not every worker thread reported ready within the start bound of ${timeout} ms.`,
@@ -5051,20 +5104,48 @@ export function computeMemoryLayout(architecture: Architecture, limit: number): 
 	const normed = residual + limit * dimension
 	const gated = normed + limit * dimension
 	const product = gated + 2 * limit * width
-	const activations = computeActivationOffset(architecture, limit)
 	return {
 		blocks,
 		norm: embedding + layers * block,
 		cache,
-		activations,
+		activations: computeActivationOffset(architecture, limit),
 		projected: 0,
 		attended,
 		residual,
 		normed,
 		gated,
 		product,
-		length: activations + product + limit * width,
+		length: computeMemoryLength(architecture, limit),
 	}
+}
+
+/**
+ * Computes the number of 32-bit elements the kernel memory holds for a decoder shape and a state
+ * limit, without laying out any block.
+ *
+ * @remarks
+ * Equals the `length` of `computeMemoryLayout` for the same arguments: the activation offset, then
+ * `limit` rows each of the fused projection, the attention output, the residual, the normalized
+ * input, the fused gate and up product, and the gated product. A caller reads it to refuse a shape
+ * that passes one WebAssembly memory before it builds anything per layer.
+ *
+ * @param architecture - The decoder's shape
+ * @param limit - The most state tokens one forward admits
+ * @returns The element count
+ *
+ * @example
+ * ```ts
+ * computeMemoryLength(architecture, 128) === computeMemoryLayout(architecture, 128).length // true
+ * ```
+ */
+export function computeMemoryLength(architecture: Architecture, limit: number): number {
+	const { dimension, width } = architecture
+	return (
+		computeActivationOffset(architecture, limit) +
+		limit * computeProjection(architecture) +
+		3 * limit * dimension +
+		3 * limit * width
+	)
 }
 
 /**

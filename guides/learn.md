@@ -162,7 +162,10 @@ behavior, by concern:
 - **The state limit.** The judge encodes the state once: a string is the text itself, and a JSON
   record or array is its `JSON.stringify` text. A state that encodes to no token, or to more than
   `backbone.limit` tokens, throws a `JudgeError` coded `QUESTION` before any inference, as does a
-  request `admitJudgeRequest` refuses.
+  request `admitJudgeRequest` refuses. One token stands for at most the tokenizer's `span` bytes, so
+  a state of more than `backbone.limit` times `span` UTF-8 bytes throws that refusal before it is
+  encoded, as `matchesTokenBound` reads it; a caller that encodes states for a backbone applies the
+  same check.
 - **Depths.** The backbone embeds the state once per depth the bound heads read, shallowest first.
 - **Abort with partial answers.** A cancel through the call's signal throws a `JudgeAbortError`
   whose `partial` holds the refusals and the answers of every depth that finished.
@@ -184,7 +187,10 @@ A base file is a GGUF file in llama.cpp's conventions. `general.architecture` re
 tokenizer whose `tokenizer.ggml.pre` is `smollm` or `gpt-2`. Its tensors are F32, F16, or BF16, and
 `createBackbone` widens each to F32 as it loads. The reader validates only the keys and tensors it
 reads, so a file another GGUF writer produced loads when it meets those reads. `backbone.digest` is
-the digest of the whole file, and every head names its base by that digest.
+the digest of the whole file, and every head names its base by that digest. A header holding fewer
+tensors than `computeLlamaTensorCount` gives for its `llama.block_count` refuses with the `FORMAT`
+code, naming the declared count, and `computeMemoryLength` sizes the memory, both before
+`createBackbone` builds anything per layer.
 
 `importBase` and `importShards` write a base file in TypeScript from a Hugging Face Llama
 checkpoint: its weights, its `tokenizer.json`, and its `config.json`. They read these layouts:
@@ -208,6 +214,8 @@ They refuse with the `FORMAT` code, naming the tensor or the member, each of the
 - a `config.json` whose `model_type` is not `llama` or whose `hidden_act` is not `silu`, or that
   sets `rope_scaling`, `attention_bias`, or `mlp_bias`;
 - a `tokenizer.json` that is not a byte-level BPE with a `smollm` or `gpt-2` pre-tokenizer;
+- a `num_hidden_layers` that needs more tensors than the checkpoint holds, refused before anything
+  is built per layer, naming the declared count and the first tensor the checkpoint lacks;
 - a model whose weights at a one-token limit pass one 4 GiB WebAssembly memory, about 1.07 billion
   loaded weights.
 
@@ -403,7 +411,9 @@ from untrusted text. `start` refuses a malformed program record with the `ARGUME
 creates a worker, `WebThreadHost` refuses a page that is not cross-origin isolated with the
 `HOST` code, and `start` rejects with the `THREAD`
 code when a worker fails, raises, or misses the start bound that the host's `timeout` option sets.
-The following fence runs a caller program on three Node workers, each writing `index * size + 1`
+A start whose signal has aborted by the time it rejects rejects with the `ABORT` code and the
+signal's reason as its cause, whatever that reason is, a learn error included; a worker's failure
+under a signal that has not aborted stays `THREAD`. The following fence runs a caller program on three Node workers, each writing `index * size + 1`
 into its own slot:
 
 ```ts
@@ -474,7 +484,8 @@ Llama and then on Qwen3.5, are deferred.
 
 Every table uses `Name | Kind | Signature | Summary`, and each `Signature` cell is the compiler's
 projection of the declaration. The `Backbone` class `createBackbone` constructs stays out of the
-barrel: a consumer reaches it through that factory and `BackboneInterface`.
+barrel: a consumer reaches it through that factory and `BackboneInterface`. So does the
+`WordMerge` class the tokenizer runs once per piece: a consumer reaches it through `encode`.
 
 ### Errors
 
@@ -515,7 +526,7 @@ from [`types.ts`](../src/core/types.ts):
 | Name                  | Kind      | Signature                                                                          | Summary                                                                                                              |
 | --------------------- | --------- | ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
 | `ByteSourceInterface` | interface | `{ size, read() }`                                                                 | Reads bytes of one model file by offset and length.                                                                  |
-| `TokenizerInterface`  | interface | `{ encode(), decode() }`                                                           | Encodes text into token ids and decodes token ids into text, as the base file's tokenizer metadata defines.          |
+| `TokenizerInterface`  | interface | `{ span, encode(), decode() }`                                                     | Encodes text into token ids and decodes token ids into text, as the base file's tokenizer metadata defines.          |
 | `BackboneOptions`     | interface | `{ strict?, limit?, signal? }`                                                     | Configures a backbone.                                                                                               |
 | `BackboneInterface`   | interface | `{ architecture, digest, tokenizer, strict, limit, embed(), destroy() }`           | Embeds token states with a loaded base file, frozen.                                                                 |
 | `HeadPooling`         | type      | `'mean'`                                                                           | Names how a head pools the per-token features into one feature.                                                      |
@@ -823,41 +834,43 @@ The head record's reader, writer, and contract checks, and the head file's weigh
 
 The importer of Hugging Face checkpoints and its readers, from [`helpers.ts`](../src/core/helpers.ts):
 
-| Name                     | Kind     | Signature                                                                                                                                | Summary                                                                                                                                   |
-| ------------------------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `importBase`             | function | `(weights: Uint8Array, tokenizer: string, config: string) => Uint8Array<ArrayBuffer>`                                                    | Imports a Hugging Face Llama base model saved as one safetensors file into the bytes of a GGUF base file.                                 |
-| `importShards`           | function | `(index: string, shards: ReadonlyMap<string, Uint8Array>, tokenizer: string, config: string) => Uint8Array<ArrayBuffer>`                 | Imports a Hugging Face Llama base model saved as shards beside a `model.safetensors.index.json` into the bytes of a GGUF base file.       |
-| `importTensors`          | function | `(tensors: readonly CheckpointTensor[], tokenizer: string, config: string) => Uint8Array<ArrayBuffer>`                                   | Imports the tensors of a Hugging Face Llama checkpoint into the bytes of a GGUF base file.                                                |
-| `readCheckpoint`         | function | `(weights: Uint8Array) => readonly CheckpointTensor[]`                                                                                   | Reads every tensor of one safetensors checkpoint file, with a view of its data.                                                           |
-| `readShards`             | function | `(index: string, shards: ReadonlyMap<string, Uint8Array>) => readonly CheckpointTensor[]`                                                | Reads every tensor of a sharded safetensors checkpoint through its `model.safetensors.index.json`.                                        |
-| `readSafetensors`        | function | `(bytes: Uint8Array) => readonly [tensors: readonly GGUFTensor[], offset: number]`                                                       | Reads a safetensors file's header into tensor records of the formats the runtime reads.                                                   |
-| `readSafetensorsEntry`   | function | `(name: string, entry: unknown, available: number) => GGUFTensor`                                                                        | Reads one safetensors header entry into a tensor record.                                                                                  |
-| `dropTensors`            | function | `(tensors: readonly CheckpointTensor[], patterns: readonly RegExp[]) => readonly CheckpointTensor[]`                                     | Drops the checkpoint tensors whose name matches any of the patterns, keeping the rest in order.                                           |
-| `matchesTensor`          | function | `(one: CheckpointTensor, two: CheckpointTensor) => boolean`                                                                              | Checks whether two checkpoint tensors hold the same values at the same extents.                                                           |
-| `listLlamaTensors`       | function | `(architecture: Architecture, tied: boolean) => ReadonlyArray<readonly [source: string, target: string, dimensions: readonly number[]]>` | Lists the tensors of a Hugging Face Llama checkpoint in GGUF order, each with its Hugging Face name, its GGUF name, and its GGUF extents. |
-| `computeLlamaDimensions` | function | `(suffix: string, architecture: Architecture) => readonly number[]`                                                                      | Computes the GGUF extents, innermost first, of one Llama tensor from its GGUF name suffix.                                                |
-| `interleaveRotary`       | function | `(bytes: Uint8Array, heads: number, row: number) => Uint8Array<ArrayBuffer>`                                                             | Reorders a rotary projection's rows from the Hugging Face half-split layout to the interleaved layout llama.cpp's GGUF files hold.        |
-| `configToMetadata`       | function | `(config: string) => ReadonlyMap<string, GGUFValue>`                                                                                     | Projects a Hugging Face Llama `config.json` into the `general.*`, `llama.*`, and special-token metadata of a GGUF base file.              |
-| `tokenizerToMetadata`    | function | `(tokenizer: string) => ReadonlyMap<string, GGUFValue>`                                                                                  | Projects a byte-level BPE `tokenizer.json` into the `tokenizer.ggml.*` metadata of a GGUF base file.                                      |
-| `readTokenizerPre`       | function | `(json: Readonly<Record<string, unknown>>) => string`                                                                                    | Reads the pre-tokenizer a `tokenizer.json` declares and names the `tokenizer.ggml.pre` value llama.cpp gives it.                          |
-| `readMerges`             | function | `(value: unknown) => readonly string[]`                                                                                                  | Reads a BPE merge list in either the `"a b"` string form or the `["a", "b"]` pair form.                                                   |
-| `readJSONRecord`         | function | `(text: string, subject: string) => Readonly<Record<string, unknown>>`                                                                   | Reads JSON text whose root is an object.                                                                                                  |
-| `readJSONMember`         | function | `<T>(record: Readonly<Record<string, unknown>>, key: string, guard: (value: unknown) => value is T, subject: string) => T`               | Reads one member of a JSON object and checks it against a guard.                                                                          |
-| `checkJSONMember`        | function | `(record: Readonly<Record<string, unknown>>, key: string, predicate: (value: unknown) => boolean, subject: string) => void`              | Checks one member of a JSON object against a predicate the importer requires it to meet.                                                  |
+| Name                      | Kind     | Signature                                                                                                                                | Summary                                                                                                                                   |
+| ------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `importBase`              | function | `(weights: Uint8Array, tokenizer: string, config: string) => Uint8Array<ArrayBuffer>`                                                    | Imports a Hugging Face Llama base model saved as one safetensors file into the bytes of a GGUF base file.                                 |
+| `importShards`            | function | `(index: string, shards: ReadonlyMap<string, Uint8Array>, tokenizer: string, config: string) => Uint8Array<ArrayBuffer>`                 | Imports a Hugging Face Llama base model saved as shards beside a `model.safetensors.index.json` into the bytes of a GGUF base file.       |
+| `importTensors`           | function | `(tensors: readonly CheckpointTensor[], tokenizer: string, config: string) => Uint8Array<ArrayBuffer>`                                   | Imports the tensors of a Hugging Face Llama checkpoint into the bytes of a GGUF base file.                                                |
+| `readCheckpoint`          | function | `(weights: Uint8Array) => readonly CheckpointTensor[]`                                                                                   | Reads every tensor of one safetensors checkpoint file, with a view of its data.                                                           |
+| `readShards`              | function | `(index: string, shards: ReadonlyMap<string, Uint8Array>) => readonly CheckpointTensor[]`                                                | Reads every tensor of a sharded safetensors checkpoint through its `model.safetensors.index.json`.                                        |
+| `readSafetensors`         | function | `(bytes: Uint8Array) => readonly [tensors: readonly GGUFTensor[], offset: number]`                                                       | Reads a safetensors file's header into tensor records of the formats the runtime reads.                                                   |
+| `readSafetensorsEntry`    | function | `(name: string, entry: unknown, available: number) => GGUFTensor`                                                                        | Reads one safetensors header entry into a tensor record.                                                                                  |
+| `dropTensors`             | function | `(tensors: readonly CheckpointTensor[], patterns: readonly RegExp[]) => readonly CheckpointTensor[]`                                     | Drops the checkpoint tensors whose name matches any of the patterns, keeping the rest in order.                                           |
+| `matchesTensor`           | function | `(one: CheckpointTensor, two: CheckpointTensor) => boolean`                                                                              | Checks whether two checkpoint tensors hold the same values at the same extents.                                                           |
+| `listLlamaTensors`        | function | `(architecture: Architecture, tied: boolean) => ReadonlyArray<readonly [source: string, target: string, dimensions: readonly number[]]>` | Lists the tensors of a Hugging Face Llama checkpoint in GGUF order, each with its Hugging Face name, its GGUF name, and its GGUF extents. |
+| `computeLlamaTensorCount` | function | `(layers: number, tied: boolean) => number`                                                                                              | Computes the number of tensors `listLlamaTensors` lists for a layer count, without listing them.                                          |
+| `computeLlamaDimensions`  | function | `(suffix: string, architecture: Architecture) => readonly number[]`                                                                      | Computes the GGUF extents, innermost first, of one Llama tensor from its GGUF name suffix.                                                |
+| `interleaveRotary`        | function | `(bytes: Uint8Array, heads: number, row: number) => Uint8Array<ArrayBuffer>`                                                             | Reorders a rotary projection's rows from the Hugging Face half-split layout to the interleaved layout llama.cpp's GGUF files hold.        |
+| `configToMetadata`        | function | `(config: string) => ReadonlyMap<string, GGUFValue>`                                                                                     | Projects a Hugging Face Llama `config.json` into the `general.*`, `llama.*`, and special-token metadata of a GGUF base file.              |
+| `tokenizerToMetadata`     | function | `(tokenizer: string) => ReadonlyMap<string, GGUFValue>`                                                                                  | Projects a byte-level BPE `tokenizer.json` into the `tokenizer.ggml.*` metadata of a GGUF base file.                                      |
+| `readTokenizerPre`        | function | `(json: Readonly<Record<string, unknown>>) => string`                                                                                    | Reads the pre-tokenizer a `tokenizer.json` declares and names the `tokenizer.ggml.pre` value llama.cpp gives it.                          |
+| `readMerges`              | function | `(value: unknown) => readonly string[]`                                                                                                  | Reads a BPE merge list in either the `"a b"` string form or the `["a", "b"]` pair form.                                                   |
+| `readJSONRecord`          | function | `(text: string, subject: string) => Readonly<Record<string, unknown>>`                                                                   | Reads JSON text whose root is an object.                                                                                                  |
+| `readJSONMember`          | function | `<T>(record: Readonly<Record<string, unknown>>, key: string, guard: (value: unknown) => value is T, subject: string) => T`               | Reads one member of a JSON object and checks it against a guard.                                                                          |
+| `checkJSONMember`         | function | `(record: Readonly<Record<string, unknown>>, key: string, predicate: (value: unknown) => boolean, subject: string) => void`              | Checks one member of a JSON object against a predicate the importer requires it to meet.                                                  |
 
 ### Tokenizer helpers
 
-The byte-level BPE steps the tokenizer composes, from [`helpers.ts`](../src/core/helpers.ts):
+The byte-level BPE steps the tokenizer composes, and the bound a caller checks before encoding,
+from [`helpers.ts`](../src/core/helpers.ts):
 
-| Name               | Kind     | Signature                                                                                                              | Summary                                                                                      |
-| ------------------ | -------- | ---------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `buildByteTable`   | function | `() => readonly string[]`                                                                                              | Builds GPT-2's byte-level alphabet: the character that stands for each byte value.           |
-| `matchesPrintable` | function | `(byte: number) => boolean`                                                                                            | Checks whether a byte value stands for itself in GPT-2's byte-level alphabet.                |
-| `splitPieces`      | function | `(text: string, pattern: RegExp) => readonly string[]`                                                                 | Splits text into the pieces a pattern matches and the non-empty gaps between them, in order. |
-| `findMergePair`    | function | `(symbols: readonly string[], ranks: ReadonlyMap<string, number>) => number \| undefined`                              | Finds the adjacent pair of symbols a BPE merge list ranks first, leftmost on a tie.          |
-| `mergeSymbols`     | function | `(symbols: readonly string[], ranks: ReadonlyMap<string, number>) => readonly string[]`                                | Merges a word's symbols by a BPE merge list until no adjacent pair has a rank.               |
-| `escapePattern`    | function | `(text: string) => string`                                                                                             | Escapes text so a regular expression matches it literally.                                   |
-| `checkVocabulary`  | function | `(tokens: readonly string[], types: readonly number[], merges: readonly string[], begin: number \| undefined) => void` | Checks a byte-level BPE vocabulary for what encoding and decoding rely on.                   |
+| Name                | Kind     | Signature                                                                                                              | Summary                                                                                      |
+| ------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `buildByteTable`    | function | `() => readonly string[]`                                                                                              | Builds GPT-2's byte-level alphabet: the character that stands for each byte value.           |
+| `matchesPrintable`  | function | `(byte: number) => boolean`                                                                                            | Checks whether a byte value stands for itself in GPT-2's byte-level alphabet.                |
+| `splitPieces`       | function | `(text: string, pattern: RegExp) => readonly string[]`                                                                 | Splits text into the pieces a pattern matches and the non-empty gaps between them, in order. |
+| `findMergePair`     | function | `(symbols: readonly string[], ranks: ReadonlyMap<string, number>) => number \| undefined`                              | Finds the adjacent pair of symbols a BPE merge list ranks first, leftmost on a tie.          |
+| `matchesTokenBound` | function | `(tokenizer: TokenizerInterface, text: string, limit: number) => boolean`                                              | Checks whether a text's UTF-8 length lets its encoding hold at most a token limit.           |
+| `escapePattern`     | function | `(text: string) => string`                                                                                             | Escapes text so a regular expression matches it literally.                                   |
+| `checkVocabulary`   | function | `(tokens: readonly string[], types: readonly number[], merges: readonly string[], begin: number \| undefined) => void` | Checks a byte-level BPE vocabulary for what encoding and decoding rely on.                   |
 
 ### WebAssembly assembler
 
@@ -934,6 +947,7 @@ The arithmetic exponential, the kernel arguments and checks, and the memory layo
 | `computeCacheOffset`      | function | `(architecture: Architecture) => number`                                                                                                                    | Computes the element offset of the key-value cache in the kernel memory.                                                                                           |
 | `computeActivationOffset` | function | `(architecture: Architecture, limit: number) => number`                                                                                                     | Computes the element offset of the activations in the kernel memory.                                                                                               |
 | `computeMemoryLayout`     | function | `(architecture: Architecture, limit: number) => MemoryLayout`                                                                                               | Computes where every region of the kernel memory sits for a decoder shape and a state limit.                                                                       |
+| `computeMemoryLength`     | function | `(architecture: Architecture, limit: number) => number`                                                                                                     | Computes the number of 32-bit elements the kernel memory holds for a decoder shape and a state limit, without laying out any block.                                |
 | `computeRotaryTable`      | function | `(architecture: Architecture, limit: number) => Float64Array<ArrayBuffer>`                                                                                  | Computes the rotary position table: the cosine and the sine of each position's angle for each pair of a head.                                                      |
 | `writeWeights`            | function | `(memory: WebAssembly.Memory, bytes: Uint8Array, header: GGUFHeader, architecture: Architecture, layout: MemoryLayout) => void`                             | Writes a Llama base file's weights into the kernel memory at the offsets a layout names, widened to 32-bit floats.                                                 |
 
@@ -1160,6 +1174,8 @@ The proofs behind this guide, by subject:
   against an independent reference.
 - [`tests/src/core/helpers.test.ts`](../tests/src/core/helpers.test.ts): the GGUF reader and builder,
   the importer, the head records, and the assembler.
+- [`tests/src/core/tokenizers/WordMerge.test.ts`](../tests/src/core/tokenizers/WordMerge.test.ts):
+  the merge against the rescanning merge it replaced, over seeded words and merge lists.
 - [`tests/service`](../tests/service): the live readings on SmolLM2-135M.
 
 ## See also

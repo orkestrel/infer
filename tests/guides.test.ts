@@ -32,10 +32,11 @@ const MODULES = Object.freeze({
  * Declarations deliberately kept out of the barrel, as `computeSymbolKey` strings.
  *
  * `Backbone` is the class `createBackbone` constructs over a started executor, so a consumer reaches
- * it through that factory and `BackboneInterface`. Naming it here makes the omission intentional,
- * and the assertion that follows fails when a name here stops being stranded.
+ * it through that factory and `BackboneInterface`. `WordMerge` is the merge the tokenizer runs per
+ * piece, so a consumer reaches it through `Tokenizer.encode`. Naming each here makes the omission
+ * intentional, and the assertion that follows fails when a name here stops being stranded.
  */
-const INTERNAL: readonly string[] = Object.freeze(['class Backbone'])
+const INTERNAL: readonly string[] = Object.freeze(['class Backbone', 'class WordMerge'])
 /** Holds the state the flagship fences ask about. */
 const STATE = 'I want my money back for this order.'
 /** Holds a state that encodes to more tokens than the default limit of 128. */

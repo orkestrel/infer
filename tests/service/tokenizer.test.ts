@@ -1,6 +1,21 @@
-import { buildGGUF, createTokenizer, readGGUFHeader, tokenizerToMetadata } from '@src/core'
+import {
+	buildGGUF,
+	createTokenizer,
+	readGGUFHeader,
+	readMetadataStrings,
+	tokenizerToMetadata,
+} from '@src/core'
+import { requireValue } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
-import { TOKENIZER_SAMPLE } from '../setup.js'
+import { WordMerge } from '../../src/core/tokenizers/WordMerge.js'
+import {
+	buildMergeRanks,
+	buildSeededWords,
+	encodeByteLevel,
+	MERGE_SEEDS,
+	mergeByRescan,
+	TOKENIZER_SAMPLE,
+} from '../setup.js'
 import { readModelFiles } from '../setupServer.js'
 
 describe('the SmolLM2-135M tokenizer through a GGUF file', async () => {
@@ -25,6 +40,26 @@ describe('the SmolLM2-135M tokenizer through a GGUF file', async () => {
 		expect(tokenizer.encode('<|endoftext|>')).toStrictEqual([0])
 		expect(tokenizer.encode('<|im_start|>user\nHi<|im_end|>').slice(0, 1)).toStrictEqual([1])
 		expect(tokenizer.encode('<|im_start|>user\nHi<|im_end|>').at(-1)).toBe(2)
+	})
+
+	it('merges every model-card line, seeded text, and long runs exactly as the rescanning merge does', () => {
+		const merges = requireValue(
+			readMetadataStrings(header.metadata, 'tokenizer.ggml.merges'),
+			'the SmolLM2 tokenizer holds merges',
+		)
+		const ranks = buildMergeRanks(merges, 1)
+		const alphabet = encodeByteLevel(files.readme.slice(0, 2_000))
+		const words = [
+			...lines.map((line) => encodeByteLevel(line)),
+			...MERGE_SEEDS.flatMap((seed) => buildSeededWords(seed, alphabet, 10, 64)),
+			encodeByteLevel('a'.repeat(1_000)),
+			encodeByteLevel('ab'.repeat(500)),
+		]
+		const differences = words.filter((word) => {
+			const fast = new WordMerge(word, ranks).execute()
+			return JSON.stringify(fast) !== JSON.stringify(mergeByRescan(word, ranks))
+		})
+		expect(differences).toStrictEqual([])
 	})
 
 	it('emits ids inside the vocabulary and merges English into fewer tokens than bytes', () => {

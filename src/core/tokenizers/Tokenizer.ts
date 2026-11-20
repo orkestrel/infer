@@ -6,10 +6,10 @@ import {
 	checkVocabulary,
 	joinBytes,
 	escapePattern,
-	mergeSymbols,
 	renderQuoted,
 	splitPieces,
 } from '../helpers.js'
+import { WordMerge } from './WordMerge.js'
 
 /**
  * Encodes text into token ids and decodes token ids into text with a byte-level BPE vocabulary, as a
@@ -18,12 +18,14 @@ import {
  * @remarks
  * Encoding splits every `control` and `defined` token out of the text first, longest first at each
  * position, and emits its id. It splits the rest by `patterns` in order, maps each piece's UTF-8 bytes
- * to GPT-2's byte-level alphabet, merges each piece by the merge ranks, and emits each symbol's id.
- * It prepends `begin` when given. Decoding writes each `control` and `defined` token as its text and
- * every other token through the byte-level alphabet, then decodes the bytes as UTF-8, replacing a
- * malformed sequence. Thrown with the `FORMAT` code at construction as `checkVocabulary` states. A
- * vocabulary may lack the character of some byte values; `encode` then throws with the `ARGUMENT`
- * code, naming the byte, for text that holds one, and encodes every other text.
+ * to GPT-2's byte-level alphabet, merges each piece by the merge ranks through a `WordMerge`, and
+ * emits each symbol's id. It prepends `begin` when given. Decoding writes each `control` and
+ * `defined` token as its text and every other token through the byte-level alphabet, then decodes
+ * the bytes as UTF-8, replacing a malformed sequence. `span` is the longest of those decodings in
+ * bytes, the most of a text one token stands for. Thrown with the `FORMAT` code at construction as
+ * `checkVocabulary` states. A vocabulary may lack the character of some byte values; `encode` then
+ * throws with the `ARGUMENT` code, naming the byte, for text that holds one, and encodes every other
+ * text.
  *
  * @example
  * ```ts
@@ -41,6 +43,7 @@ export class Tokenizer implements TokenizerInterface {
 	readonly #bytes: readonly string[]
 	readonly #values: ReadonlyMap<string, number>
 	readonly #begin: number | undefined
+	readonly #span: number
 
 	/**
 	 * Creates a tokenizer over a byte-level BPE vocabulary.
@@ -78,6 +81,12 @@ export class Tokenizer implements TokenizerInterface {
 		this.#bytes = buildByteTable()
 		this.#values = new Map(this.#bytes.map((character, byte) => [character, byte]))
 		this.#begin = begin
+		this.#span = tokens.reduce((longest, _, id) => Math.max(longest, this.#readBytes(id).length), 0)
+	}
+
+	/** Holds the most UTF-8 bytes of text one token stands for. */
+	get span(): number {
+		return this.#span
 	}
 
 	encode(text: string): readonly number[] {
@@ -99,10 +108,12 @@ export class Tokenizer implements TokenizerInterface {
 			text.length === 0 ? [] : [text],
 		)
 		return pieces.flatMap((piece) =>
-			mergeSymbols(
+			new WordMerge(
 				Array.from(UTF8_ENCODER.encode(piece), (byte) => this.#bytes[byte] ?? ''),
 				this.#ranks,
-			).map((symbol) => this.#readId(symbol)),
+			)
+				.execute()
+				.map((symbol) => this.#readId(symbol)),
 		)
 	}
 
