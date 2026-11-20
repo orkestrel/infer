@@ -463,7 +463,9 @@ Every figure here is a reading from a recorded run on SmolLM2-135M, whose import
   30.6 ms at 16 tokens, in the P2 probe.
 - **The strict mode** costs 1.23 to 1.35 times the fast mode's time, in the P2 probe.
 - **The state limit** is 128 tokens by default, `BACKBONE_LIMIT`, which P1 admitted for reading
-  within 450 ms on workers. A `limit` option sets another.
+  within 450 ms on workers. The service gates hold one judge call at that limit, at depth 18 on 15
+  Node workers, to a p50 within 450 ms over 101 calls, and report its p90 and p99. A `limit` option
+  sets another.
 - **The memory ceiling** is one 32-bit WebAssembly memory, `KERNEL_PAGES` pages of `MEMORY_PAGE`
   bytes, 4 GiB. The weights load widened to F32, so a model of more than about 1.07 billion loaded
   weights refuses.
@@ -472,10 +474,10 @@ Node and Chromium agree bit for bit in the strict mode, which uses no relaxed SI
 no host exponential. The P2 probe read 500 of 500 rows bit-identical with zero flipped decisions in
 both modes, and the package proves the strict mode in Node and in Chromium against one committed
 digest. What stays unproved: another engine than V8, such as SpiderMonkey or JavaScriptCore, and the
-fast mode across CPUs, where a relaxed multiply-add can fuse differently. The browser test
-configuration serves no isolation headers, so the isolated Web Worker path rests on the on-demand
-probe `tmp/probes/thread-program/run.ts`, which serves an isolated page and runs a caller program,
-the parity digest, and a worker that fails after the start through `WebThreadHost`.
+fast mode across CPUs, where a relaxed multiply-add can fuse differently. The browser tests run on
+a cross-origin isolated page, where `WebThreadHost` runs a caller program on Web Workers, carries
+the parity digest through `ThreadExecutor`, and wakes a spinning wait with the `THREAD` code for a
+worker that fails after the start.
 
 The package answers decisions only. It generates no text: generation and chat templates, first on
 Llama and then on Qwen3.5, are deferred.
@@ -572,8 +574,8 @@ The program a thread host runs, its check, and its start bound, from
 
 ### Thread faults and deadlines
 
-The status buffer a thread host shares with its workers, the late-failure record, and the start
-deadline, from [`constants.ts`](../src/core/constants.ts), [`factories.ts`](../src/core/factories.ts),
+The status buffer a thread host shares with its workers, the late-failure record, the start
+deadline, and the browser page's isolation check, from [`constants.ts`](../src/core/constants.ts), [`factories.ts`](../src/core/factories.ts),
 and [`helpers.ts`](../src/core/helpers.ts):
 
 | Name                   | Kind     | Signature                                                                | Summary                                                                                                                                  |
@@ -583,6 +585,7 @@ and [`helpers.ts`](../src/core/helpers.ts):
 | `createThreadDeadline` | function | `(ms: number, signal: AbortSignal \| undefined) => TimeoutInterface`     | Creates the deadline that bounds a thread host's start, unarmed, linked to the caller's signal.                                          |
 | `recordThreadFault`    | function | `(status: Int32Array, worker: number) => void`                           | Records that a worker failed after its host started, in the host's status buffer, unless an earlier failure is recorded there.           |
 | `checkThreadFault`     | function | `(status: Int32Array) => void`                                           | Refuses to go on when a host's status buffer records a failed worker, with the `THREAD` code and the worker's index in `context.worker`. |
+| `checkIsolation`       | function | `(isolated: boolean) => void`                                            | Refuses a page that cannot share a memory with Web Workers, with the `HOST` code and the reading in `context.isolated`.                  |
 | `rejectOnAbort`        | function | `(signal: AbortSignal, scope: AbortSignal) => Promise<never>`            | Returns a promise that rejects with a signal's reason when the signal aborts, and that never settles when its scope aborts first.        |
 
 ### Classes and factories
@@ -1162,7 +1165,11 @@ The proofs behind this guide, by subject:
   the executed flagship fences.
 - [`tests/src/core/integration.test.ts`](../tests/src/core/integration.test.ts) and
   [`tests/src/browser/integration.test.ts`](../tests/src/browser/integration.test.ts): the strict
-  mode's committed parity digest in Node and in Chromium.
+  mode's committed parity digest in Node, and in Chromium on the serial executor and through
+  `ThreadExecutor` on Web Workers.
+- [`tests/src/browser/hosts/WebThreadHost.test.ts`](../tests/src/browser/hosts/WebThreadHost.test.ts):
+  a caller program on Web Workers writing every slot, a worker that throws after the start, and a
+  program that never fails, on a cross-origin isolated page.
 - [`tests/src/server/integration.test.ts`](../tests/src/server/integration.test.ts): the threaded
   backbone and judge against the serial executor, bit for bit.
 - [`tests/src/server/hosts/NodeThreadHost.test.ts`](../tests/src/server/hosts/NodeThreadHost.test.ts):
@@ -1176,7 +1183,8 @@ The proofs behind this guide, by subject:
   the importer, the head records, and the assembler.
 - [`tests/src/core/tokenizers/WordMerge.test.ts`](../tests/src/core/tokenizers/WordMerge.test.ts):
   the merge against the rescanning merge it replaced, over seeded words and merge lists.
-- [`tests/service`](../tests/service): the live readings on SmolLM2-135M.
+- [`tests/service`](../tests/service): the live readings on SmolLM2-135M, the judge call's latency
+  at 75 tokens and at the admitted state limit included.
 
 ## See also
 

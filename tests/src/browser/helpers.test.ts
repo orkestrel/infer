@@ -4,9 +4,8 @@ import { buildRangeHeaders, readResponseBytes, requestRange, watchThreadWorker }
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { createRangeFetch } from '../../setup.js'
 
-// A page that is not cross-origin isolated still runs Web Workers; it withholds only
-// SharedArrayBuffer, so these cases hand the listeners a status buffer over an ordinary ArrayBuffer,
-// which Atomics also writes on the calling thread.
+// These cases hand the listeners a status buffer over an ordinary ArrayBuffer, which Atomics also
+// writes on the calling thread, so they hold whether or not a page is cross-origin isolated.
 describe('watchThreadWorker', () => {
 	it('records a worker that raises and cancels its error event, keeping the first failure', async () => {
 		const url = URL.createObjectURL(

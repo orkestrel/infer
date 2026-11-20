@@ -29,6 +29,13 @@ const optimizeDeps = {
 	],
 }
 
+// A cross-origin isolated page reads SharedArrayBuffer.
+// srcBrowser and appBrowser, and the projects and servers that spread them, serve these headers.
+export const isolation = {
+	'Cross-Origin-Opener-Policy': 'same-origin',
+	'Cross-Origin-Embedder-Policy': 'require-corp',
+}
+
 export function resolveWorkspacePath(relativePath: string): string {
 	return fileURLToPath(new URL(relativePath, import.meta.url))
 }
@@ -196,6 +203,7 @@ export function srcBrowser(override?: UserConfig): UserConfig {
 		resolve,
 		optimizeDeps,
 		publicDir: false,
+		server: { headers: isolation },
 		plugins: [outputBoundary('dist/src/browser'), environmentBoundary('src/browser')],
 		build: {
 			emptyOutDir: true,
@@ -217,7 +225,7 @@ export function srcBrowser(override?: UserConfig): UserConfig {
 			name: { label: 'src:browser', color: 'yellow' },
 			include: ['tests/src/browser/**/*.test.ts'],
 			exclude: ['tests/src/core/**/*.test.ts'],
-			setupFiles: ['./tests/setup.ts', './tests/setupBrowser.ts'],
+			setupFiles: ['./tests/setup.ts', './tests/setupBrowser.ts', './tests/setupIsolation.ts'],
 
 			browser: {
 				enabled: true,

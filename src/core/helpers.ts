@@ -5018,6 +5018,30 @@ export function checkThreadProgram(program: unknown): void {
 }
 
 /**
+ * Refuses a page that cannot share a memory with Web Workers, with the `HOST` code and the reading
+ * in `context.isolated`.
+ *
+ * @remarks
+ * A browser host passes whether the page is `crossOriginIsolated` and holds `SharedArrayBuffer`; the
+ * helper reads no host object itself.
+ *
+ * @param isolated - If `true`, the page can share a memory and the call returns; if `false`, it throws
+ *
+ * @example
+ * ```ts
+ * checkIsolation(true) // returns
+ * checkIsolation(false) // throws a LearnError with the HOST code
+ * ```
+ */
+export function checkIsolation(isolated: boolean): void {
+	if (isolated) return
+	throw new LearnError(
+		'Web Workers can share a memory only on a crossOriginIsolated page: serve the document with Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp.',
+		{ code: 'HOST', context: { isolated } },
+	)
+}
+
+/**
  * Wraps a failure of a thread host's start in a learn error: `ABORT` when the caller aborted, and
  * `THREAD` otherwise, naming the start bound when it passed.
  *

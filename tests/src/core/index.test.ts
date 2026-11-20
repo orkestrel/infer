@@ -212,6 +212,7 @@ describe('src core entry', () => {
 				'wrapThreadError',
 				'THREAD_STATUS_SLOTS',
 				'checkThreadFault',
+				'checkIsolation',
 				'recordThreadFault',
 				'rejectOnAbort',
 				'createThreadStatus',

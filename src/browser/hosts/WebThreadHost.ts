@@ -1,5 +1,6 @@
 import type { ThreadHostInterface, ThreadHostOptions, ThreadProgram, ThreadSetup } from '@src/core'
 import {
+	checkIsolation,
 	checkThreadFault,
 	checkThreadProgram,
 	createThreadDeadline,
@@ -88,12 +89,9 @@ export class WebThreadHost implements ThreadHostInterface {
 		}
 		checkThreadProgram(program)
 		const deadline = createThreadDeadline(this.#timeout, signal)
-		if (globalThis.crossOriginIsolated !== true || typeof SharedArrayBuffer !== 'function') {
-			throw new LearnError(
-				'Web Workers can share a memory only on a crossOriginIsolated page: serve the document with Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp.',
-				{ code: 'HOST', context: { isolated: globalThis.crossOriginIsolated === true } },
-			)
-		}
+		checkIsolation(
+			globalThis.crossOriginIsolated === true && typeof SharedArrayBuffer === 'function',
+		)
 		const status = createThreadStatus()
 		const url = URL.createObjectURL(
 			new Blob([program.source, '\n', WEB_THREAD_BOOTSTRAP, '\n'], { type: 'text/javascript' }),

@@ -1132,6 +1132,17 @@ export const SLOT_PROGRAM: ThreadProgram = Object.freeze({
 })
 
 /**
+ * Lists the worker counts a host runs `SLOT_PROGRAM` on, each with the slots the program leaves: a
+ * single worker and two larger counts, so every slot after the first depends on the host's size.
+ */
+export const SLOT_CASES: ReadonlyArray<readonly [size: number, slots: readonly number[]]> =
+	Object.freeze([
+		[1, [1]],
+		[3, [1, 4, 7]],
+		[7, [1, 8, 15, 22, 29, 36, 43]],
+	])
+
+/**
  * Holds a caller program that never reports ready: each worker blocks in `Atomics.wait` on control
  * slot 0 while it holds 0, so only the start bound, an abort, or a terminate ends its start.
  */

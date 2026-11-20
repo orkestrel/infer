@@ -20,6 +20,7 @@ import {
 	buildAttendArguments,
 	buildGateArguments,
 	buildMultiplyArguments,
+	checkIsolation,
 	checkSignal,
 	computeShare,
 	matchesCount,
@@ -64,12 +65,7 @@ export class ThreadExecutor implements ExecutorInterface {
 	 * @param host - The host whose workers run the shares
 	 */
 	constructor(host: ThreadHostInterface) {
-		if (typeof SharedArrayBuffer !== 'function') {
-			throw new LearnError(
-				'The thread executor needs SharedArrayBuffer, which this host withholds; a page must be crossOriginIsolated.',
-				{ code: 'HOST' },
-			)
-		}
+		checkIsolation(typeof SharedArrayBuffer === 'function')
 		if (!matchesCount(host.size, 1)) {
 			throw new LearnError(
 				`A thread host needs a positive integer size; ${host.size} is not one.`,

@@ -120,6 +120,7 @@ import {
 	resolveThreadSize,
 	resolveThreadTimeout,
 	describeThreadProgram,
+	checkIsolation,
 	checkThreadFault,
 	checkThreadProgram,
 	recordThreadFault,
@@ -2155,6 +2156,16 @@ describe('thread helpers', () => {
 			code: 'THREAD',
 			context: { worker: 6 },
 		})
+	})
+
+	it('passes an isolated page and refuses one that is not with HOST and the reading', () => {
+		expect(() => checkIsolation(true)).not.toThrow()
+		const refusal = captureError(() => checkIsolation(false))
+		expect(isLearnError(refusal)).toBe(true)
+		expect(refusal).toMatchObject({ code: 'HOST', context: { isolated: false } })
+		expect(String(refusal)).toContain(
+			'serve the document with Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp',
+		)
 	})
 
 	it('rejects with the reason when the signal aborts, and never after its scope ends', async () => {

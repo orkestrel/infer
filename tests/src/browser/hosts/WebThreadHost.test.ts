@@ -1,11 +1,12 @@
-import { captureError } from '@orkestrel/test'
+import { captureError, waitForCondition } from '@orkestrel/test'
 import { MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import {
 	computeActivationOffset,
 	computeProjection,
-	KERNEL_PROGRAM,
+	CONTROL_SLOTS,
 	LearnError,
 	SerialExecutor,
+	THREAD_OPCODES,
 	ThreadExecutor,
 } from '@src/core'
 import { WebThreadHost } from '@src/browser'
@@ -15,9 +16,13 @@ import {
 	MALFORMED_PROGRAMS,
 	matchesBits,
 	readRegion,
+	sendThreadCommand,
+	SERVING_PROGRAM,
 	SILENT_PROGRAM,
+	SLOT_CASES,
 	SLOT_PROGRAM,
 	TEST_ARCHITECTURE,
+	THROWING_PROGRAM,
 } from '../../../setup.js'
 
 const ACTIVATIONS = computeActivationOffset(TEST_ARCHITECTURE, 48)
@@ -25,18 +30,16 @@ const ATTENTION = ACTIVATIONS + 48 * computeProjection(TEST_ARCHITECTURE)
 const MULTIPLY = { weight: 0, rows: 37, columns: 64, input: 0, output: 4096, count: 37 }
 const ATTEND = { layer: 1, count: 5, past: 7 }
 const GATE = { input: 18_000, output: 30_000, width: 160, count: 37 }
+// The bound a wait spinning on a failed worker would otherwise sit out, in milliseconds: short
+// enough that two waits the failure does not wake still end inside the test's own timeout.
+const FAULT_WAIT = 2_000
+// The bound each wait for the workers' own progress takes, in milliseconds.
+const PROGRESS_WAIT = 2_000
 
-// A page shares memory with workers only when its document arrives with the
-// Cross-Origin-Opener-Policy and Cross-Origin-Embedder-Policy headers that make it
-// crossOriginIsolated; without them Chromium withholds SharedArrayBuffer. The tester page's
-// headers come from the vendored Vitest browser configuration, which serves neither, so this page
-// proves the refusals, and `tests/src/browser/helpers.test.ts` proves the failure listeners every
-// worker gets. The isolated path, a caller program writing every slot, KERNEL_PROGRAM through
-// ThreadExecutor matching PARITY_DIGEST, and a worker that fails after the start waking a spinning
-// wait with THREAD, is proved by the on-demand probe `node tmp/probes/thread-program/run.ts`, which
-// serves an isolated page.
-const ISOLATED = globalThis.crossOriginIsolated === true
-
+// `tests/setupIsolation.ts` refuses a tester page that is not cross-origin isolated, so this page
+// holds SharedArrayBuffer and every case that starts a host passes the isolation check and runs Web
+// Workers sharing its memory. `tests/src/core/helpers.test.ts` proves the HOST refusal through
+// `checkIsolation`.
 describe('WebThreadHost', () => {
 	it('sizes itself one below the hardware concurrency, or as told', () => {
 		expect(new WebThreadHost().size).toBe(Math.max(1, navigator.hardwareConcurrency - 1))
@@ -56,36 +59,6 @@ describe('WebThreadHost', () => {
 		host.wait(control, 0, 1, 5_000)
 		expect(performance.now() - changed).toBeLessThan(1_000)
 	})
-
-	it.runIf(!ISOLATED)('refuses to start on a page that is not cross-origin isolated', async () => {
-		const host = new WebThreadHost({ size: 2 })
-		expect(typeof SharedArrayBuffer).toBe('undefined')
-		// A page that is not isolated cannot build the SharedArrayBuffer a ThreadContext holds, so
-		// the call goes through Reflect.apply; the host refuses before it reads the context.
-		await expect(Reflect.apply(host.start, host, [KERNEL_PROGRAM, {}])).rejects.toMatchObject({
-			code: 'HOST',
-		})
-		expect(captureError(() => new ThreadExecutor(host))).toMatchObject({ code: 'HOST' })
-	})
-
-	it.runIf(!ISOLATED)(
-		'refuses a caller program with the HOST code before it creates a worker',
-		async () => {
-			const host = new WebThreadHost({ size: 2, timeout: 200 })
-			// The setup carries no SharedArrayBuffer, which this page withholds, so the call goes
-			// through Reflect.apply. A second start refuses with HOST again rather than reporting the
-			// host already started, so the first refusal registered no worker.
-			for (const attempt of [1, 2]) {
-				await expect(
-					Reflect.apply(host.start, host, [SLOT_PROGRAM, { attempt }]),
-				).rejects.toMatchObject({ code: 'HOST', context: { isolated: false } })
-			}
-			await host.destroy()
-			await expect(Reflect.apply(host.start, host, [SLOT_PROGRAM, {}])).rejects.toMatchObject({
-				code: 'DESTROYED',
-			})
-		},
-	)
 
 	it('refuses a malformed program with the ARGUMENT code, on any page', async () => {
 		const host = new WebThreadHost({ size: 2 })
@@ -123,64 +96,128 @@ describe('WebThreadHost', () => {
 		await host.destroy()
 	})
 
-	it.runIf(ISOLATED)(
-		'rejects with ABORT and the reason as its cause when the caller aborts mid-start with a learn error',
-		async () => {
-			const host = new WebThreadHost({ size: 2, timeout: 10_000 })
-			onTestFinished(() => host.destroy())
-			const reason = new LearnError('caller reason', { code: 'FORMAT' })
-			const controller = new AbortController()
-			const pending = host.start(
-				SILENT_PROGRAM,
-				{ control: new SharedArrayBuffer(4) },
-				controller.signal,
-			)
-			controller.abort(reason)
-			const error = await pending.catch((caught: unknown) => caught)
-			expect(error).not.toBe(reason)
-			expect(error).toMatchObject({ code: 'ABORT', cause: reason })
-		},
-	)
+	it('rejects with ABORT and the reason as its cause when the caller aborts mid-start with a learn error', async () => {
+		const host = new WebThreadHost({ size: 2, timeout: 10_000 })
+		onTestFinished(() => host.destroy())
+		const reason = new LearnError('caller reason', { code: 'FORMAT' })
+		const controller = new AbortController()
+		const pending = host.start(
+			SILENT_PROGRAM,
+			{ control: new SharedArrayBuffer(4) },
+			controller.signal,
+		)
+		controller.abort(reason)
+		const error = await pending.catch((caught: unknown) => caught)
+		expect(error).not.toBe(reason)
+		expect(error).toMatchObject({ code: 'ABORT', cause: reason })
+	})
 
-	it.runIf(ISOLATED)(
-		'runs strict shares on two workers to the bits of the serial executor',
-		async () => {
-			const threaded = createContext({ shared: true })
-			const single = createContext({ shared: true })
-			const executor = new ThreadExecutor(new WebThreadHost({ size: 2 }))
-			const serial = new SerialExecutor()
-			onTestFinished(() => executor.destroy())
-			await executor.start(threaded)
-			await serial.start(single)
-			for (const executed of [executor, serial]) {
-				executed.multiply(MULTIPLY)
-				executed.attend(ATTEND)
-				executed.gate(GATE)
-			}
-			const products = 37 * 37
-			const outputs = 5 * TEST_ARCHITECTURE.dimension
-			const gated = GATE.count * GATE.width
-			expect(
-				matchesBits(
-					readRegion(threaded.memory, ACTIVATIONS + GATE.output, gated),
-					readRegion(single.memory, ACTIVATIONS + GATE.output, gated),
-				),
-			).toBe(true)
-			expect(
-				matchesBits(
-					readRegion(threaded.memory, ACTIVATIONS + 4096, products),
-					readRegion(single.memory, ACTIVATIONS + 4096, products),
-				),
-			).toBe(true)
-			expect(
-				matchesBits(
-					readRegion(threaded.memory, ATTENTION, outputs),
-					readRegion(single.memory, ATTENTION, outputs),
-				),
-			).toBe(true)
-			await serial.destroy()
-			await executor.destroy()
-			expect(captureError(() => executor.multiply(MULTIPLY))).toMatchObject({ code: 'DESTROYED' })
-		},
-	)
+	for (const [size, slots] of SLOT_CASES) {
+		it(`runs a caller program on ${size} Web Workers, each writing its own slot`, async () => {
+			const host = new WebThreadHost({ size })
+			onTestFinished(() => host.destroy())
+			const control = new Int32Array(new SharedArrayBuffer(size * Int32Array.BYTES_PER_ELEMENT))
+			expect(control.every((slot) => slot === 0)).toBe(true)
+			await host.start(SLOT_PROGRAM, { control: control.buffer })
+			expect(Array.from(control)).toStrictEqual(slots)
+		})
+	}
+
+	it('wakes a spinning wait with THREAD, naming a worker that throws on its first command', async () => {
+		const host = new WebThreadHost({ size: 3 })
+		onTestFinished(() => host.destroy())
+		const control = new Int32Array(new SharedArrayBuffer((CONTROL_SLOTS.bounds + 4) * 4))
+		await host.start(THROWING_PROGRAM, { control: control.buffer })
+		sendThreadCommand(control, THREAD_OPCODES.multiply)
+		// Only the failing worker can end this wait early: the other workers count nothing done.
+		const spun = performance.now()
+		const refusal = captureError(() => host.wait(control, CONTROL_SLOTS.done, 0, FAULT_WAIT))
+		expect(performance.now() - spun).toBeLessThan(FAULT_WAIT / 2)
+		expect(refusal).toMatchObject({ code: 'THREAD', context: { worker: 2 } })
+		expect(String(refusal)).toContain('Worker thread 2 failed after it started')
+		const resumed = performance.now()
+		const next = captureError(() => host.wait(control, CONTROL_SLOTS.done, 0, FAULT_WAIT))
+		expect(performance.now() - resumed).toBeLessThan(FAULT_WAIT / 2)
+		expect(next).toMatchObject({ code: 'THREAD', context: { worker: 2 } })
+		await host.destroy()
+		const after = performance.now()
+		expect(() => host.wait(control, CONTROL_SLOTS.done, 0, 30)).not.toThrow()
+		expect(performance.now() - after).toBeGreaterThanOrEqual(29)
+		await expect(host.start(SLOT_PROGRAM, { control: control.buffer })).rejects.toMatchObject({
+			code: 'DESTROYED',
+		})
+	})
+
+	it('runs every command of a program that never fails, and records nothing when it stops', async () => {
+		const host = new WebThreadHost({ size: 3 })
+		onTestFinished(() => host.destroy())
+		const control = new Int32Array(new SharedArrayBuffer((CONTROL_SLOTS.bounds + 4) * 4))
+		await host.start(SERVING_PROGRAM, { control: control.buffer })
+		expect(Atomics.load(control, CONTROL_SLOTS.ready)).toBe(3)
+		await expect(host.start(SERVING_PROGRAM, { control: control.buffer })).rejects.toMatchObject({
+			code: 'ARGUMENT',
+			message: expect.stringContaining('already started'),
+		})
+		expect(Atomics.load(control, CONTROL_SLOTS.ready)).toBe(3)
+		for (const opcode of [THREAD_OPCODES.multiply, THREAD_OPCODES.attend, THREAD_OPCODES.gate]) {
+			Atomics.store(control, CONTROL_SLOTS.done, 0)
+			sendThreadCommand(control, opcode)
+			await waitForCondition(
+				'every worker counts the command done',
+				() => Atomics.load(control, CONTROL_SLOTS.done) === 3,
+				{ budget: PROGRESS_WAIT },
+			)
+			expect(() => host.wait(control, CONTROL_SLOTS.done, 3, 0)).not.toThrow()
+		}
+		sendThreadCommand(control, THREAD_OPCODES.stop)
+		await waitForCondition(
+			'every worker leaves its command loop',
+			() => Atomics.load(control, CONTROL_SLOTS.ready) === 0,
+			{ budget: PROGRESS_WAIT },
+		)
+		// A Web Worker whose program returned stays alive and silent, so a wait on a slot no worker
+		// changes neither wakes nor fails.
+		const started = performance.now()
+		expect(() => host.wait(control, CONTROL_SLOTS.ready, 0, 30)).not.toThrow()
+		expect(performance.now() - started).toBeGreaterThanOrEqual(29)
+	})
+
+	it('runs strict shares on two workers to the bits of the serial executor', async () => {
+		const threaded = createContext({ shared: true })
+		const single = createContext({ shared: true })
+		const executor = new ThreadExecutor(new WebThreadHost({ size: 2 }))
+		const serial = new SerialExecutor()
+		onTestFinished(() => executor.destroy())
+		await executor.start(threaded)
+		await serial.start(single)
+		for (const executed of [executor, serial]) {
+			executed.multiply(MULTIPLY)
+			executed.attend(ATTEND)
+			executed.gate(GATE)
+		}
+		const products = 37 * 37
+		const outputs = 5 * TEST_ARCHITECTURE.dimension
+		const gated = GATE.count * GATE.width
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, ACTIVATIONS + GATE.output, gated),
+				readRegion(single.memory, ACTIVATIONS + GATE.output, gated),
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, ACTIVATIONS + 4096, products),
+				readRegion(single.memory, ACTIVATIONS + 4096, products),
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, ATTENTION, outputs),
+				readRegion(single.memory, ATTENTION, outputs),
+			),
+		).toBe(true)
+		await serial.destroy()
+		await executor.destroy()
+		expect(captureError(() => executor.multiply(MULTIPLY))).toMatchObject({ code: 'DESTROYED' })
+	})
 })
