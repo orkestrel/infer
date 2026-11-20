@@ -193,6 +193,19 @@ This is the exit criterion's read on a fresh, sealed, labelled corpus. The agent
 
 Learn's answers on all 800 rows were fixed (`fresh-learn.jsonl`, digest `e7426cca…`) before "HEADS TRAINED" unsealed the labels. The single cutoff is E1's classifier, run unchanged on the fresh rows; it reproduced its saved E1 answers 1,000 of 1,000.
 
+**The verdict uses E1's truth rule:** a row counts only when Haiku's two passes agree (`labels-agreement.jsonl`, `agreedAB`), as E1 kept only rows where Opus and Astra agreed. That leaves 684 rows (693 agreed, less 9 `unclear`).
+
+| Measure, E1 rule | learn | E1 classifier | keyword floor | majority (fact) |
+| --- | --- | --- | --- | --- |
+| At matched coverage, each by its own confidence (365 rows) | 98.36% | 94.79% on its answered rows | 68.49% | 36.16% |
+| On exactly the classifier's answered rows | 93.97% | 94.79% | | |
+| Agreement on every row | 88.89% | 81.43% (top choice) | 62.28% | 35.96% |
+| Macro on the classifier's answered rows | 0.560 | 0.482 | 0.301 | |
+
+- **By family:** ABCD (442 rows) 98.13% at matched coverage and 90.27% on every row; Taskmaster (242 rows) 100.00% (98 of 98) and 86.36%.
+- **Corrections under E1's rule:** n = 4. Learn kept 0 at 0.5, and the keyword floor 1 (15 false).
+
+The settled-label figures below are the sensitivity line. A third pass settled 91 disagreements, and `unclear` is excluded.
 **Readings on 775 scored rows,** with `unclear` excluded (25, counting both labelers' unclear rows):
 
 | Measure | learn | E1 classifier | keyword floor | majority (fact) |
