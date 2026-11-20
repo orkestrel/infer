@@ -260,3 +260,20 @@ Written before the second head is trained or test 2 is answered.
 - **No change after unsealing:** no setting or cutoff changes once a label is read. If the condition fails, it fails.
 
 **Fixed before unsealing (2026-11-20):** the second head is `2833569610a36025c6a2ff681a8031996df01a4357a215bf50e5354727beab10.gguf`, trained on 6,207 rows (2,770 E1, 3,437 added) in 201.3 s, with a cross-validated correction AUC of 0.970. Its answers on test 2's 1,176 rows are `train/tmp/probes/test2/out/test2-learn.jsonl`, with digest `0e8142f9a543556d23ac563f8bc9c83f58eea6621cb7f649d29b95ce42e98b1e`. No label, stratum, or inclusion reason has been read.
+
+### Test 2: the read (2026-11-20)
+
+The agent session unsealed test 2 after checking learn's answer digest and the seal. Scored by `train/tmp/probes/test2/score.ts` under the committed rules. Of 1,076 labelled rows, 43 are `unclear` and 811 meet E1's rule (both Haiku passes agreed, with Sonnet confirming every correction). The 100 blind controls are scored by the agent session: labeler accuracy 0.870, 80 of 92.
+
+| Under E1's rule (811 rows) | learn | `tev1` | Mica | E1 classifier | keyword floor |
+| --- | --- | --- | --- | --- | --- |
+| Corrections kept at 0.5 (219) | **141, 64.38%** (7 false) | 82, 37.44% (53 false) | 130, 59.36% (8 false) | 1 (0 false) | 193 (202 false) |
+| The same, weighted to the natural mix | 41.85% | 16.23% | 57.24% | 0.15% | 28.18% |
+| Corrections with no cue word (plain stratum, 16) | 5 | 1 | 9 | 0 | 0 |
+| Agreement on every row, weighted to the natural mix | **87.01%** | 52.78% | 71.07% | 80.64% (top choice) | 64.38% |
+| At matched weighted coverage | **99.37%** | | | 95.76% on its answered rows | |
+
+- **Every condition holds:** under E1's rule and under every final label, in both strata and in total. Learn keeps more corrections than `tev1`, with fewer false ones, and beats the classifier at matched coverage and on every row, above both floors.
+- **The cue limit, read:** learn doesn't just match cue words. On cue rows, the keyword floor finds more corrections but raises 202 false ones against learn's 5, and on corrections with no cue word, learn keeps 5 of 16 while the floor keeps 0.
+- **What stays weak:** corrections with no cue word (5 of 16), and opinion (3 of 17). Mica keeps more uncued corrections (9 of 16) and leads learn on the natural-mix correction line, but Mica isn't the condition's comparator.
+- **Exit criterion part 3 is met on test 2,** the set that settles it. The fresh read stays on record as the miss that prompted the fix.

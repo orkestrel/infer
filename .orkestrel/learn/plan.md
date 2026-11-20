@@ -226,7 +226,7 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
 - **The exit criterion:**
   1. The arm answers in-process with `JudgeInterface` unchanged, met mechanically; the head's quality doesn't transfer to the study's long briefings.
   2. Latency, met.
-  3. Agreement, met at matched coverage and on every row (`tev1` 55.70% and Mica 70.32% on every row, against learn's 88.89%). Corrections, not met: `tev1` keeps 3 of 4 at 0.5 (with 19 false), learn 0 of 4. Test 2 settles it after retraining.
+  3. **Met on test 2** (`research/probes.md` § Test 2: the read): learn keeps 141 of 219 agreed corrections against `tev1`'s 82 (7 false against 53), and reads 87.01% on every row weighted to the natural mix, against the classifier's 80.64%. The first fresh read's miss, 0 of 4, prompted the correction-rich retraining.
   4. Chromium, met.
 - **Next action, to close the exit criterion:** score `tev1` and Mica on the current fresh rows (their correction count sets the bar). Then a correction-rich training set and a second fresh, sealed test set with dozens of corrections, from the agent session; retrain, with the correction cutoff picked on training data only; read the new set once, and re-run the latency and Chromium checks on the new head. Then the in-domain sentence unit for the arm, the adoption wave (agent at `^0.0.48`), and the publish, which needs the user's codes.
 
