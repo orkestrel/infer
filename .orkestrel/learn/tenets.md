@@ -21,6 +21,7 @@ The user's standing directives for this campaign, ruled on 2026-11-19.
     - **Why:** "I just want everything to be available to the consumer and user, it avoids duplicates and it helps consumers build on implementations that are already available, no reason for them to be hidden."
     - **Exceptions:** only a demonstrated technical reason, such as a circular dependency; name none unless one exists.
     - **No republish wave:** learn and train change now; every other package changes when the user next visits it.
+- **No Ledger logic from `@orkestrel/agent`** while the agent session overhauls it, by the user's direction of 2026-11-20 ("make sure we are not using the Ledger logic … the best idea is to use the simplest harness with agent"). Learn's provider is proved through `createAgent(provider)` with default options.
 - **Dependencies.** Add any `@orkestrel` package a unit needs. Any other npm package still needs the user's word.
 - **The side packages stay light.** `reason`, `interpret`, `qualifier`, and `rater` stay consumer-side, never central.
 - **The finished pair, ruled on 2026-11-20.** `ROADMAP.md` in `@orkestrel/learn` and in `@orkestrel/train` is the sequenced definition of finished: decisions, then text generation on Llama, compressed files, Qwen3.5's text model, each host at full strength on its own and together, fine-tuning with adapters, and then the rest of Qwen3.5. Every item holds these standing rules:
