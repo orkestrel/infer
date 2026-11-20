@@ -79,3 +79,4 @@
 | 2026-11-20 | R2's reproduction and repair, the mutation probe, gates, and train's re-pin: the audit closed | Orchestrator, through the host lane | `d625452` |
 | 2026-11-20 | User: learn's decisions stay in learn, and the agent session supplies what learn needs from Agent | `user` | `plan.md` § State |
 | 2026-11-20 | The arm's domain shift: in-domain sentence rows, read through sentence rendering; no live run on the E1 head | Orchestrator | `plan.md` § State |
+| 2026-11-20 | User: don't publish learn or train yet; they're not fully ready | `user` | `plan.md` § State |

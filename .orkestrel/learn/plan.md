@@ -228,7 +228,8 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
   2. Latency, met, and met again with the test-2 head: p50 120.6 ms and p99 189.5 ms at 128 tokens.
   3. **Met on test 2** (`research/probes.md` § Test 2: the read): learn keeps 141 of 219 agreed corrections against `tev1`'s 82 (7 false against 53), and reads 87.01% on every row weighted to the natural mix, against the classifier's 80.64%. The first fresh read's miss, 0 of 4, prompted the correction-rich retraining.
   4. Chromium, met, and met again with the test-2 head: 0 of 1,176 flips on test 2.
-- **Next action, to close the exit criterion:** score `tev1` and Mica on the current fresh rows (their correction count sets the bar). Then a correction-rich training set and a second fresh, sealed test set with dozens of corrections, from the agent session; retrain, with the correction cutoff picked on training data only; read the new set once, and re-run the latency and Chromium checks on the new head. Then the in-domain sentence unit for the arm, the adoption wave (agent at `^0.0.48`), and the publish, which needs the user's codes.
+- **2026-11-20: the user ruled no publishing of learn or train yet:** "they're looking good but not fully ready yet."
+- **Next action:** part 1's study quality. The agent session reruns the no-model sentence rehearsal with the test-2 head, and labels the development projection; learn trains in-domain if the rehearsal still collapses, and reads endurance once. Then the adoption wave (agent at `^0.0.48`). Publishing waits for the user's word.
 
 ## Sequence
 
