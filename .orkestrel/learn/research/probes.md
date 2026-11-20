@@ -314,3 +314,18 @@ Written before the third head is trained or any endurance sentence is labelled. 
 | E1 (reference) | `endurance-e1head.jsonl` | `cc450c3c138e780cbb845fa89b66aee7e7c64921ee7f89892f537b29194118a2` |
 
 No endurance label has been read.
+
+### The study: the read (2026-11-20)
+
+The agent session unsealed the endurance labels after checking learn's three answer digests and the seal. Scored by `train/tmp/probes/study/score.ts` under the committed rules: 664 sentences, 6 `unclear`, and 579 meeting E1's rule.
+
+| Under E1's rule (579 sentences) | Third head | Test-2 head | E1 head | `tev1` | Mica | keyword floor |
+| --- | --- | --- | --- | --- | --- | --- |
+| Agreement on every sentence | **83.59%** | 71.33% | 65.98% | 78.24% | 80.66% | 68.57% |
+| Rule recall (181) | **155** | 44 | 19 | 99 | 112 | 23 |
+| Corrections kept at 0.5 (12) | 2 (1 false) | 0 | 0 | **9** (20 false) | 7 (7 false) | 5 (9 false) |
+
+- **Conditions:** agreement against `tev1` holds, and so do both floors. **The corrections condition fails:** 2 of 12 against `tev1`'s 9. Every final label reads the same: 2 of 24 against 18.
+- **What the development sentences fixed:** the collapse to `fact`. Rule recall goes from 19 (the E1 head) to 155.
+- **Why corrections miss:** the study writes corrections as formal records ("Finance correction FC-7301: the line discount on the original invoice was 12%, not 10%"; "the older pump-room instruction is withdrawn"; "the production mailbox is retired"). The training rows hold 394 conversational corrections and only 12 in this register. On the agreed sentences, learn's correction AUC is 0.823 against `tev1`'s 0.905: the ranking carries signal, but the probability rarely reaches 0.5.
+- **This set is now spent for corrections.** It prompted the miss, so no correction fix is read on it.
