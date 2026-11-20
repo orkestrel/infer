@@ -85,5 +85,30 @@ From `tmp/units/roster.md`, verbatim, per `.agents/orchestration.md` § Cleanup:
 - "**Recorded deviation (Orchestrator):** a stray `python -` typed into a Bash command hung on stdin. It was stopped with TaskStop, and it ran and wrote nothing; the roster append before it landed."
 - "**learn-u12 stopped before writing** (deviation contract): the vendored `src:browser` page isn't cross-origin isolated, so `WebThreadHost` can only refuse with `HOST` there." Recovery: the browser ruling, the `tmp/probes/thread-program` probe, and scaffold gap 7, which closed in 0.0.144 and is promoted by U17.
 - "**Deviation:** U13 used read-only `cat`, `grep`, `sed`, and `ls`, one heredoc append to `types.ts`, and **one `python3 --version`** early on. Recorded; no Python ran any project work."
-- **Re-audit R2:** `FileSource`'s three `buildSourceError` calls passed no signal. Recovery: `d625452`, closed by a mutation probe and by the independent closure check D4 calls for.
+- **Re-audit R2:** `FileSource`'s three `buildSourceError` calls passed no signal. Recovery: `d625452` and its mutation probe. The independent closure check (2026-11-20, `reviewer` assigned the objective lane) returned `CLOSURE R2: CLOSED`. It noted the shared probe left the open site's kill unrecorded, so `tmp/units/r2-mutate-open.md` ran that site alone (2026-11-20): it exited 1 with the open-site case red, and exited 0 restored. Its advisory: a failing `handle.close()` in `FileSource.read`'s `finally` would surface a raw host error. Carried to `ROADMAP.md`.
 - **Train adoption, 2026-11-20:** the first `swap --pin` after the repair exited 1, with every `@orkestrel` package "changed by the install". Recovery: a second `--pin --no-build`, exit 0, 0 drift (`dd301bd`).
+
+## Verdict
+
+**The carriers, landed:**
+- **Scaffold-side rows** (D1, D3, D5–D8, D10, D12, D13, D16, D17, P1–P4, P6, and the withheld-defect control) are committed in `@orkestrel/scaffold` `ecd6412a8`, pushed and unreleased, to ship with the next wave.
+- **Root-contract rows** (D2, D4, D5, D9, D11, D15, D18, D19, D20) were worded by a read-only consultation the user directed, then approved by the user and committed in the same change.
+- **Scaffold's departures:**
+  - P6 lives on the platform pages (`.agents/platforms/posix.md` § Shell) and the Claude Code page.
+  - D1's campaign law keeps a probe re-run command in the roster until promotion.
+  - D14 (`lane.ts --detach`) waits until the fleet's close round stops using `lane.ts`.
+- **Scaffold's review:** an independent review and two closure checks closed every scaffold-side finding.
+
+**Resident fixes, re-proven by the evidence class that found them:**
+- **D1:** U17 promoted the settling probes into gated tests (`5814a8b`). The isolation opt-in tripped the vendored `tests/config.test.ts`, which scaffold fixed in `f7dfe17d4`. Learn's gates on that fix: test:src 443, policy 178, config 586, setup 56, guides 30, and service 24, with the admitted-limit case at p50 122.7 ms.
+- **D4:** the independent closure check of R2 returned `CLOSURE R2: CLOSED`, and the one-site mutation probe recorded the open site's kill.
+- **D20:** the deviations and recoveries are quoted above.
+
+**Canon delta:** in `@orkestrel/scaffold`, `quality.md`, `campaign.md`, `tests.md`, `workspace.md`, `writing.md`, the `orkestrel-parallel`, `orkestrel-falsify`, `orkestrel-harden`, and `orkestrel-debrief` skills, the `verifier`, `opus`, `planner`, `reviewer`, and `builder` charters, the brief template and `brief.ts`, and `AGENTS.md` with `.agents/orchestration.md`. In learn: `ROADMAP.md` items 8–15 and the guide's dated costs. In train: `ROADMAP.md` items 4–5.
+
+**Remains open, carried:**
+- D14, in scaffold's plan;
+- the first `swap --pin` after a repair exits 1, and `lane.ts` can't start `npm`, both in scaffold's `.orkestrel/plan.md` for the wave debrief;
+- study-register corrections, in learn's `ROADMAP.md` items 4 and 6.
+
+DEBRIEF: FOLDED
