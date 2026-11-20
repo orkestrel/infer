@@ -85,4 +85,5 @@
 | 2026-11-20 | Adopting scaffold 0.0.145 and the wave in learn and train | Orchestrator, through the host lane | `9e2522d`, train `dd301bd` |
 | 2026-11-20 | Debrief: the instruction-set audit, subjective lane | `reviewer`, Claude Fable 5.2 (read-only consultation; Astra dark) | `.orkestrel/debrief.md` |
 | 2026-11-20 | Debrief: the instruction-set audit, objective lane | `reviewer` assigned the objective lane, Claude Sonnet 5.5 (Astra dark) | `.orkestrel/debrief.md` |
-| 2026-11-20 | U17: promoting the settling probes into gated tests | `opus`, Claude Opus 5.5 (Astra dark) | pending |
+| 2026-11-20 | U17: promoting the settling probes into gated tests | `opus`, Claude Opus 5.5 (Astra dark) | `5814a8b` |
+| 2026-11-20 | Closure check of the re-audit's R2 repair, by a reader that didn't write it | `reviewer` assigned the objective lane, Claude Sonnet 5.5 (Astra dark) | `.orkestrel/debrief.md` |
