@@ -212,14 +212,14 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
     - the morning's `tev1` and Mica columns.
 - **2026-11-20, the fix units and part 4.**
   - U16 (`1191865`) repaired L7, L9, and O1 in learn. Train bounds `encodeStates` with learn's `matchesTokenBound` (train `01fdc3b`), re-pinned to `1191865`. Every gate is green, and each repair's mutation probe turns red with its load-bearing line disabled. One run of `a` at 32,000 characters encodes in 38.8 ms, against 57.2 s.
-  - One fresh Sonnet 5.5 re-audit lane holds R1 to R5 (`tmp/units/reaudit-brief.md`).
+  - **The re-audit** (one fresh Sonnet 5.5 lane, `audit-verdict.md` § The re-audit) confirmed R1, R3, and R4. It found that L9's repair missed `FileSource`'s three source-error wraps, which kept `SOURCE` under an aborted signal. The Orchestrator reproduced it and repaired it (`d625452`), proved by a mutation probe. Learn's gates are green, and train is re-pinned to `d625452` and green. **The audit is closed.**
   - **Exit criterion part 4 holds** (`tmp/probes/chromium-flip`): an isolated headless Chromium page (Edge 157) reads the base over `HTTPSource` ranges, binds the deployment head `af523aa9`, and answers the 800 fresh rows on 15 Web Workers. 0 of 800 decisions flip against Node's fixed answers; 454 rows are bit-identical, and the largest probability difference is 2.2e-16. The page's judge reads p50 23.4 ms and p99 58.8 ms on these rows, against Node's 22.7 ms and 57.1 ms.
 - **The exit criterion:**
   1. The arm answers in-process with `JudgeInterface` unchanged, met mechanically; the head's quality doesn't transfer to the study's long briefings.
   2. Latency, met.
   3. Agreement, met at matched coverage and on every row. Corrections, open.
   4. Chromium, met.
-- **Next action:** the re-audit's ruling and the closure check. Then the user's morning decisions: the corrections condition (`tev1` and adapters), the arm's domain shift, the adoption wave, and the publish.
+- **Next action:** the user's morning decisions: the corrections condition (`tev1` and adapters), the arm's domain shift, the adoption wave, and the publish.
 
 ## Sequence
 
@@ -245,4 +245,4 @@ The packages, model files, and the readings behind them are recorded in `eb9eb20
    - Add a core helper that turns agent `Judgment` records for one question, from a conversation's `judgments` store or a `ConversationStoreInterface` snapshot, into `TrainerRow`s. That puts the training law in code: corrections recorded as judgments, trained offline as a batch.
 10. **The consumer arm.** A memory-study arm in Agent, a planned unit in that repository (D4). Rehearsed (`ce7f40c`): it answers in-process with 0 faults, but the head collapses to `fact` on long briefings; the live run waits on the user's ruling on the domain shift.
 11. **The fresh read.** The exit criterion's read, with the head's depth fixed before the run, on new ABCD and Taskmaster turns that the training rows never held, labelled through a Study bundle (D4). Done (`db68cad`, `2d429ad`), with the Chromium no-flip read beside it.
-12. **Audit and verify.** One falsify round on the integrated result, then the tree-wide gates. The round ran (`3247300`), U16 and train's two fixes landed, and the re-audit is open.
+12. **Audit and verify.** One falsify round on the integrated result, then the tree-wide gates. The round ran (`3247300`), U16 and train's two fixes landed, and the re-audit closed it after one more repair (`d625452`).

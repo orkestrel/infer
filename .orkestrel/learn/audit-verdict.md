@@ -111,4 +111,6 @@ The repaired claims alone (L7, L9, O1, and X1) get one fresh lane, then a closur
 
 ## Status
 
-Learn's gates are green with the R2 repair, through the host lane on Node 22.23.5: `test:src` 436 passed, policy 178, config 586, setup 56, guides 30, and service 23, with the judge at a 94.2 ms median. Train's re-pin and gates are the closure check.
+Learn's gates are green with the R2 repair, through the host lane on Node 22.23.5: `test:src` 436 passed, policy 178, config 586, setup 56, guides 30, and service 23, with the judge at a 94.2 ms median. Train, re-pinned to learn `d625452` with 0 drift, is green: `test:src` 197, policy 178, config 586, setup 33, and guides 26.
+
+**The audit is closed.** Every claim is CONFIRMED or repaired, and each repair is proved by a mutation probe. The re-audit found nothing outside the claims.

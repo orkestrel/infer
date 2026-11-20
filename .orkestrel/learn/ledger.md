@@ -74,3 +74,6 @@
 | 2026-11-20 | The consumer arm's rehearsal and the sentence-level check | The agent session, in its checkout | `ce7f40c`, `e240005` |
 | 2026-11-20 | U16: hostile layer counts, abort precedence, bounded encoding | `opus`, Claude Opus 5.5 (Astra dark) | `1191865` |
 | 2026-11-20 | U16's gates, mutation probes, and timing; train's O1 bound and re-pin | Orchestrator, through the host lane | `1191865`, train `01fdc3b` |
+| 2026-11-20 | The Chromium no-flip read, exit criterion part 4 | Orchestrator, through the host lane | `980d040` |
+| 2026-11-20 | The re-audit of the repaired claims | `reviewer`, Claude Sonnet 5.5 (Astra dark) | `audit-verdict.md` § The re-audit |
+| 2026-11-20 | R2's reproduction and repair, the mutation probe, gates, and train's re-pin: the audit closed | Orchestrator, through the host lane | `d625452` |
