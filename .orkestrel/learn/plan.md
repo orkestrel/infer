@@ -222,7 +222,12 @@ The sequenced work beyond this campaign lives in `ROADMAP.md` and in `@orkestrel
   4. Chromium, met, and met again with the test-2 head: 0 of 1,176 flips on test 2.
 - **2026-11-20: the user ruled no publishing of learn or train yet:** "they're looking good but not fully ready yet."
 - **2026-11-20: the user approved the definition of finished and its order**, recorded as `ROADMAP.md` here and in `@orkestrel/train`, with the standing rules in `tenets.md`. This campaign is `ROADMAP.md` item 1.
-- **Next action:** score the study read (`train/tmp/probes/study/score.ts`, on the unsealed endurance labels) and record it. Then the adoption wave (agent at `^0.0.48`), which closes `ROADMAP.md` item 1; then item 2 opens with its absorb and design rounds. Publishing waits for the user's word.
+- **2026-11-20, the study read** (`research/probes.md` § The study: the read): agreement beats `tev1`, 83.59% against 78.24%, but corrections in the study's formal-record register miss, 2 of 12 against 9.
+- **Learn's decision: one more bounded round for that register,** as test 2 fixed conversational corrections.
+  - **Training:** study-register correction rows drawn from the development world's public text, labelled by the same passes.
+  - **Reading:** a fresh, sealed study-register set that endurance and the development world never held.
+  - **Its stop:** if that read still misses while its AUC shows signal, the rare-class stop opens adapters (`ROADMAP.md` item 6). Item 1 then closes on § Exit criterion as written, and study-register corrections are carried as a named condition into items 4 and 6.
+- **Next action:** agree the study-register sets with the agent session, then train, answer, and read under rules committed first. Then the adoption wave (agent at `^0.0.48`), which closes `ROADMAP.md` item 1. Publishing waits for the user's word.
 
 ## Sequence
 
