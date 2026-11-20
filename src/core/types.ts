@@ -1128,8 +1128,9 @@ export interface ChatTemplateRenderOptions {
  * @remarks
  * The template is a Jinja source, compiled once, that learn's Jinja subset admits. It renders with
  * Hugging Face's `trim_blocks` and `lstrip_blocks` settings and its loop controls. Its variables are
- * `messages`, `add_generation_prompt`, `bos_token`, and `eos_token`. A render the template refuses,
- * through `raise_exception` or a call outside the subset, throws with the `ARGUMENT` code.
+ * `messages`, `add_generation_prompt`, `bos_token`, and `eos_token`, plus `tools` and `documents`
+ * as `none`, as Hugging Face passes them on every render. A render the template refuses, through
+ * `raise_exception` or a call outside the subset, throws with the `ARGUMENT` code.
  *
  * @example
  * ```ts
@@ -1266,6 +1267,141 @@ export type ChatTemplateStatement =
 	| { readonly statement: 'set'; readonly target: string; readonly value: ChatTemplateExpression }
 	| { readonly statement: 'break' }
 	| { readonly statement: 'continue' }
+
+/**
+ * Names the operator of a compiled chat template's binary expression.
+ *
+ * @example
+ * ```ts
+ * const operator: ChatTemplateOperator = 'not in'
+ * ```
+ */
+export type ChatTemplateOperator = Extract<
+	ChatTemplateExpression,
+	{ readonly expression: 'binary' }
+>['operator']
+
+/**
+ * Configures a chat template: its Jinja source and the texts its `bos_token` and `eos_token`
+ * variables hold.
+ *
+ * @remarks
+ * `source` is the Jinja source the template compiles once, the `chat_template` a base file carries.
+ * `bosToken` and `eosToken` mirror the `bos_token` and `eos_token` entries of Hugging Face's
+ * `special_tokens_map`, which `apply_chat_template` passes to every render: the text of the base
+ * file's beginning-of-sequence and end-of-sequence tokens. Default: undefined, so the template reads
+ * either variable as Jinja's undefined value, which prints as empty and is false.
+ *
+ * @example
+ * ```ts
+ * const options: ChatTemplateOptions = { source, bosToken: '<|im_start|>', eosToken: '<|im_end|>' }
+ * ```
+ */
+export interface ChatTemplateOptions {
+	/** Holds the Jinja source the template compiles. */
+	readonly source: string
+	/** Holds the text of the beginning-of-sequence token; mirrors Hugging Face's `bos_token`. */
+	readonly bosToken?: string
+	/** Holds the text of the end-of-sequence token; mirrors Hugging Face's `eos_token`. */
+	readonly eosToken?: string
+}
+
+/**
+ * Carries the position of one `for` loop's iteration, the value a template reads as `loop`.
+ *
+ * @remarks
+ * `index0` counts iterations from 0, and `length` is the number of items the loop iterates. The
+ * template reads `loop.index`, `loop.first`, and `loop.last` as values derived from these two.
+ *
+ * @example
+ * ```ts
+ * const loop: ChatTemplateLoop = { index0: 0, length: 3 }
+ * ```
+ */
+export interface ChatTemplateLoop {
+	/** Holds the iteration's position, counted from 0. */
+	readonly index0: number
+	/** Holds the number of items the loop iterates. */
+	readonly length: number
+}
+
+/**
+ * Describes one value a chat template computes with, as Jinja's Python objects map onto JavaScript.
+ *
+ * @remarks
+ * `undefined` is Jinja's undefined value, and `null` is `none`. A number is a Python `int` when it
+ * is a whole number and a `float` otherwise; the subset refuses a float with a whole value, which
+ * Python prints as `1.0`. A readonly array is a list, a `ReadonlyMap` with string keys is a mapping,
+ * such as one message, and a `ChatTemplateLoop` is a `for` loop's `loop` value.
+ *
+ * @example
+ * ```ts
+ * const message: ChatTemplateValue = new Map([['role', 'user'], ['content', 'Hi']])
+ * ```
+ */
+export type ChatTemplateValue =
+	| string
+	| number
+	| boolean
+	| null
+	| undefined
+	| readonly ChatTemplateValue[]
+	| ReadonlyMap<string, ChatTemplateValue>
+	| ChatTemplateLoop
+
+/**
+ * Carries the names a chat template's render binds, as frames, the outermost first.
+ *
+ * @remarks
+ * The outermost frame holds the render's variables and every top-level `set`. Each `for` loop's
+ * turn adds a frame holding its target, `loop`, and every `set` inside the loop, so a binding made
+ * in the loop ends with the turn, as Jinja scopes it.
+ *
+ * @example
+ * ```ts
+ * const scope: ChatTemplateScope = [new Map([['add_generation_prompt', true]])]
+ * ```
+ */
+export type ChatTemplateScope = ReadonlyArray<ReadonlyMap<string, ChatTemplateValue>>
+
+/**
+ * Describes one token of a chat template's source, as the scanner reads it.
+ *
+ * @remarks
+ * The `token` member names the token's form. `text` holds a run of template text after the
+ * whitespace settings have trimmed it. `block` and `variable` open a `{% %}` or `{{ }}` tag, and
+ * `close` ends one; their `text` is the delimiter with its whitespace marker. `name`, `string`,
+ * `integer`, `float`, and `operator` hold a tag's tokens as the source spells them, a string with
+ * its quotes. `fault` holds the description of source the scanner cannot read, which the compiler
+ * reports when it reaches the token. `end` closes the token list. `line` and `column` locate the
+ * token's first character, both counted from 1; a column counts UTF-16 code units.
+ *
+ * @example
+ * ```ts
+ * const token: ChatTemplateToken = { token: 'name', text: 'messages', line: 1, column: 19 }
+ * ```
+ */
+export interface ChatTemplateToken {
+	/** Names the token's form. */
+	readonly token:
+		| 'text'
+		| 'block'
+		| 'variable'
+		| 'close'
+		| 'name'
+		| 'string'
+		| 'integer'
+		| 'float'
+		| 'operator'
+		| 'fault'
+		| 'end'
+	/** Holds the token's text. */
+	readonly text: string
+	/** Holds the line of the token's first character, counted from 1. */
+	readonly line: number
+	/** Holds the column of the token's first character, counted from 1 in UTF-16 code units. */
+	readonly column: number
+}
 
 /**
  * Configures a learn provider: its identity, the backbone it generates with, its sampling, its token

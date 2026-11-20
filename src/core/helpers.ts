@@ -1,5 +1,5 @@
 import type { AnyFunction } from '@orkestrel/contract'
-import type { JudgeAnswer, JudgeQuestion, JudgeRequest } from '@orkestrel/agent'
+import type { JudgeAnswer, JudgeQuestion, JudgeRequest, Message } from '@orkestrel/agent'
 import {
 	collectQuestionKeys,
 	copyJSON,
@@ -14,6 +14,10 @@ import type {
 	Architecture,
 	AttendCommand,
 	BlockLayout,
+	ChatTemplateExpression,
+	ChatTemplateScope,
+	ChatTemplateToken,
+	ChatTemplateValue,
 	CheckpointTensor,
 	Digest,
 	ExecutorContext,
@@ -28,6 +32,7 @@ import type {
 	GGUFValue,
 	HeadRecord,
 	HeadWeights,
+	LearnErrorContext,
 	MemoryLayout,
 	MultiplyCommand,
 	SamplerOptions,
@@ -41,9 +46,11 @@ import {
 	isArray,
 	isBoolean,
 	isFunction,
+	isMap,
 	isNonNegativeInteger,
 	isNull,
 	isNumber,
+	isObject,
 	isRecord,
 	isString,
 	isUndefined,
@@ -69,6 +76,15 @@ import {
 	GGUF_VERSIONS,
 	HEAD_RECORD_PREFIX,
 	HEAD_TENSORS,
+	JINJA_DEPTH_LIMIT,
+	JINJA_ESCAPES,
+	JINJA_FUNCTIONS,
+	JINJA_LITERALS,
+	JINJA_LOOP_REFUSALS,
+	JINJA_METHODS,
+	JINJA_SEGMENT_PATTERN,
+	JINJA_SPACE,
+	JINJA_TOKEN_PATTERN,
 	LLAMA_BLOCK_TENSORS,
 	LLAMA_BOOKKEEPING,
 	LLAMA_CONTEXT,
@@ -6052,4 +6068,1095 @@ export function buildHeadGGUF(record: HeadRecord, weights: HeadWeights): Uint8Ar
 		})),
 		data,
 	)
+}
+
+/**
+ * Normalizes a chat template's source as Jinja's lexer does before it reads a token: each line
+ * break becomes `\n`, and one line break that ends the source is dropped.
+ *
+ * @remarks
+ * `\r\n`, `\r`, and `\n` each count as one line break. Hugging Face's environment leaves Jinja's
+ * `keep_trailing_newline` setting off, so one final line break is dropped.
+ *
+ * @param source - The template's Jinja source
+ * @returns The source the scanner reads
+ *
+ * @example
+ * ```ts
+ * normalizeJinjaSource('Hi\r\n\r\n') // 'Hi\n'
+ * ```
+ */
+export function normalizeJinjaSource(source: string): string {
+	const lines = source.split(/\r\n|\r|\n/)
+	return (lines.at(-1) === '' ? lines.slice(0, -1) : lines).join('\n')
+}
+
+/**
+ * Trims a run of template text by the tags on either side of it, as Hugging Face's Jinja
+ * environment does with `trim_blocks` and `lstrip_blocks` on.
+ *
+ * @remarks
+ * `closer` is the delimiter that ends the tag before the text, with its marker, or `''` at the start
+ * of the source; `opener` is the delimiter that opens the tag after it, with its marker, or `''` at
+ * the end. A `-` marker on either side strips every whitespace character on that side, as Python's
+ * `str.isspace` reads whitespace. A `%}` or `#}` without a marker drops one line break that follows
+ * it (`trim_blocks`). A `{%` or `{#` without a marker drops the spaces and tabs that open its line,
+ * when only whitespace stands between the line's start and the tag (`lstrip_blocks`). A `+` marker
+ * turns either setting off for its tag, and a `{{ }}` tag takes neither.
+ *
+ * @param text - The text between the two tags
+ * @param closer - The closing delimiter of the tag before the text
+ * @param opener - The opening delimiter of the tag after the text
+ * @returns The text the template writes
+ *
+ * @example
+ * ```ts
+ * trimJinjaText('\n  ', '%}', '{%') // ''
+ * trimJinjaText('Hi \n', '}}', '{{-') // 'Hi'
+ * ```
+ */
+export function trimJinjaText(text: string, closer: string, opener: string): string {
+	const kept = closer.startsWith('-')
+		? text.replace(new RegExp(`^${JINJA_SPACE}+`, 'u'), '')
+		: (closer === '%}' || closer === '#}') && text.startsWith('\n')
+			? text.slice(1)
+			: text
+	if (opener.endsWith('-')) return kept.replace(new RegExp(`${JINJA_SPACE}+$`, 'u'), '')
+	if (opener !== '{%' && opener !== '{#') return kept
+	const start = kept.lastIndexOf('\n') + 1
+	const starting = closer === '' || text.slice(0, text.length - kept.length).endsWith('\n')
+	return (start > 0 || starting) && new RegExp(`^${JINJA_SPACE}+$`, 'u').test(kept.slice(start))
+		? kept.slice(0, start)
+		: kept
+}
+
+/**
+ * Locates an offset of a chat template's source by its line and column, each counted from 1.
+ *
+ * @param starts - The offset each line starts at, in order, the first being 0
+ * @param offset - The offset to locate
+ * @returns The line and the column, in UTF-16 code units
+ *
+ * @example
+ * ```ts
+ * locateJinjaOffset([0, 4], 5) // [2, 2]
+ * ```
+ */
+export function locateJinjaOffset(
+	starts: readonly number[],
+	offset: number,
+): readonly [line: number, column: number] {
+	const line = Math.max(
+		0,
+		starts.findLastIndex((start) => start <= offset),
+	)
+	return [line + 1, offset - (starts[line] ?? 0) + 1]
+}
+
+/**
+ * Scans the inside of one chat-template tag into its tokens, as Jinja's lexer reads a tag.
+ *
+ * @remarks
+ * Whitespace separates tokens and leaves none. A character no Jinja rule reads becomes a `fault`
+ * token, which the compiler reports when it reaches it.
+ *
+ * @param text - The tag's inside, between its delimiters
+ * @param offset - The offset of the inside's first character in the source
+ * @param starts - The offset each line of the source starts at, in order
+ * @returns The tag's tokens, in order
+ *
+ * @example
+ * ```ts
+ * scanJinjaTag(' loop.first ', 2, [0]).map((token) => token.text) // ['loop', '.', 'first']
+ * ```
+ */
+export function scanJinjaTag(
+	text: string,
+	offset: number,
+	starts: readonly number[],
+): readonly ChatTemplateToken[] {
+	return Array.from(text.matchAll(JINJA_TOKEN_PATTERN)).flatMap(
+		(match): readonly ChatTemplateToken[] => {
+			const [line, column] = locateJinjaOffset(starts, offset + match.index)
+			if (match[1] !== undefined) return []
+			if (match[7] !== undefined) {
+				return [
+					{
+						token: 'fault',
+						text: `holds the character ${renderQuoted(match[0])}, which starts no token`,
+						line,
+						column,
+					},
+				]
+			}
+			const token =
+				match[2] !== undefined
+					? 'float'
+					: match[3] !== undefined
+						? 'integer'
+						: match[4] !== undefined
+							? 'name'
+							: match[5] !== undefined
+								? 'string'
+								: 'operator'
+			return [{ token, text: match[0], line, column }]
+		},
+	)
+}
+
+/**
+ * Scans a chat template's normalized source into the tokens the compiler reads: trimmed text, each
+ * tag's delimiters and tokens, and a closing `end` token.
+ *
+ * @remarks
+ * Read the source through `normalizeJinjaSource` first. Each run of text is trimmed by
+ * `trimJinjaText`, and a run the trims empty leaves no token. A comment leaves no token beyond the
+ * trims it applies. A tag that never closes becomes a `fault` token, and nothing after it is read.
+ *
+ * @param source - The normalized source
+ * @returns The tokens, in order, the last one `end`
+ *
+ * @example
+ * ```ts
+ * scanJinjaTokens('Hi {{ name }}').map((token) => token.token)
+ * // ['text', 'variable', 'name', 'close', 'end']
+ * ```
+ */
+export function scanJinjaTokens(source: string): readonly ChatTemplateToken[] {
+	const starts = [0, ...Array.from(source.matchAll(/\n/g), (match) => match.index + 1)]
+	const segments = Array.from(source.matchAll(JINJA_SEGMENT_PATTERN))
+	const tokens = segments.flatMap((segment, index): readonly ChatTemplateToken[] => {
+		const previous = segments[index - 1]
+		const text = segment[1] ?? ''
+		const opener = segment[2] ?? segment[5] ?? segment[8] ?? segment[11] ?? ''
+		const kept = trimJinjaText(text, previous?.[4] ?? previous?.[7] ?? previous?.[10] ?? '', opener)
+		const [line, column] = locateJinjaOffset(starts, segment.index)
+		const leading: readonly ChatTemplateToken[] =
+			kept === '' ? [] : [{ token: 'text', text: kept, line, column }]
+		const tag = segment.index + text.length
+		const [tagLine, tagColumn] = locateJinjaOffset(starts, tag)
+		if (segment[11] !== undefined) {
+			const subject = segment[11] === '{#' ? 'comment' : 'tag'
+			return [
+				...leading,
+				{
+					token: 'fault',
+					text: `opens a ${subject} that never closes`,
+					line: tagLine,
+					column: tagColumn,
+				},
+			]
+		}
+		const inside = segment[3] ?? segment[6]
+		const closer = segment[4] ?? segment[7]
+		if (inside === undefined || closer === undefined) return leading
+		const [closeLine, closeColumn] = locateJinjaOffset(starts, tag + opener.length + inside.length)
+		return [
+			...leading,
+			{
+				token: segment[2] === undefined ? 'variable' : 'block',
+				text: opener,
+				line: tagLine,
+				column: tagColumn,
+			},
+			...scanJinjaTag(inside, tag + opener.length, starts),
+			{ token: 'close', text: closer, line: closeLine, column: closeColumn },
+		]
+	})
+	const [line, column] = locateJinjaOffset(starts, source.length)
+	return [...tokens, { token: 'end', text: '', line, column }]
+}
+
+/**
+ * Builds the learn error a chat template's compile raises, located at a token.
+ *
+ * @remarks
+ * The error carries the `FORMAT` code, and its context holds the given members beside the token's
+ * `line` and `column`. A refusal of a feature outside the subset names the feature in
+ * `context.feature`.
+ *
+ * @param token - The token the refusal locates
+ * @param message - The clause that states what the template does, after "the chat template"
+ * @param context - The members the error's context holds beside the position
+ * @returns The error to throw
+ *
+ * @example
+ * ```ts
+ * buildJinjaError(token, 'uses the filter "tojson"', { feature: 'tojson' }).context?.feature // 'tojson'
+ * ```
+ */
+export function buildJinjaError(
+	token: ChatTemplateToken,
+	message: string,
+	context?: LearnErrorContext,
+): LearnError {
+	return new LearnError(
+		`At line ${token.line}, column ${token.column}, the chat template ${message}.`,
+		{ code: 'FORMAT', context: { ...context, line: token.line, column: token.column } },
+	)
+}
+
+/**
+ * Builds the learn error a chat template's render raises when the template refuses a conversation
+ * or computes what the subset does not admit.
+ *
+ * @param message - The clause that states what the template does, after "the chat template"
+ * @param context - The members the error's context holds
+ * @returns The error to throw, with the `ARGUMENT` code
+ *
+ * @example
+ * ```ts
+ * buildJinjaRefusal('adds a string to an integer').code // 'ARGUMENT'
+ * ```
+ */
+export function buildJinjaRefusal(message: string, context?: LearnErrorContext): LearnError {
+	return new LearnError(
+		`The chat template ${message}.`,
+		context === undefined ? { code: 'ARGUMENT' } : { code: 'ARGUMENT', context },
+	)
+}
+
+/**
+ * Renders a chat-template token for a diagnostic: the end of the template, template text, or the
+ * token's own text, quoted.
+ *
+ * @param token - The token to name
+ * @returns The token's description
+ *
+ * @example
+ * ```ts
+ * renderJinjaToken({ token: 'operator', text: ')', line: 1, column: 9 }) // '")"'
+ * ```
+ */
+export function renderJinjaToken(token: ChatTemplateToken): string {
+	if (token.token === 'end') return 'the end of the template'
+	if (token.token === 'text') return 'template text'
+	return renderQuoted(token.text)
+}
+
+/**
+ * Checks whether a chat-template token has a form, and a text when one is given.
+ *
+ * @param token - The token to inspect
+ * @param form - The form the token must have
+ * @param text - The text the token must hold, if any
+ * @returns True if the token has the form and, when given, the text; false otherwise
+ *
+ * @example
+ * ```ts
+ * matchesJinjaToken({ token: 'name', text: 'in', line: 1, column: 8 }, 'name', 'in') // true
+ * ```
+ */
+export function matchesJinjaToken(
+	token: ChatTemplateToken,
+	form: ChatTemplateToken['token'],
+	text?: string,
+): boolean {
+	return token.token === form && (text === undefined || token.text === text)
+}
+
+/**
+ * Reads the token at a position of a chat template's tokens.
+ *
+ * @remarks
+ * A position past the end reads the last token, which `scanJinjaTokens` makes the `end` token.
+ * Thrown with the `FORMAT` code, as `buildJinjaError` states, when the token is a `fault`, and with
+ * the `ARGUMENT` code when the list holds no token.
+ *
+ * @param tokens - The template's tokens
+ * @param index - The position to read
+ * @returns The token
+ *
+ * @example
+ * ```ts
+ * readJinjaToken(scanJinjaTokens('{{ x }}'), 1).text // 'x'
+ * ```
+ */
+export function readJinjaToken(
+	tokens: readonly ChatTemplateToken[],
+	index: number,
+): ChatTemplateToken {
+	const token = tokens[index] ?? tokens.at(-1)
+	if (token === undefined) {
+		throw new LearnError('A chat template compiles from at least its end token.', {
+			code: 'ARGUMENT',
+		})
+	}
+	if (token.token === 'fault') throw buildJinjaError(token, token.text)
+	return token
+}
+
+/**
+ * Refuses a chat-template token that lacks a form, or a text when one is given, with the `FORMAT`
+ * code.
+ *
+ * @param tokens - The template's tokens
+ * @param index - The position of the token to check
+ * @param form - The form the token must have
+ * @param text - The text the token must hold, if any
+ *
+ * @example
+ * ```ts
+ * checkJinjaToken(scanJinjaTokens('{{ x ] }}'), 2, 'close') // throws LearnError { code: 'FORMAT' }
+ * ```
+ */
+export function checkJinjaToken(
+	tokens: readonly ChatTemplateToken[],
+	index: number,
+	form: ChatTemplateToken['token'],
+	text?: string,
+): void {
+	const token = readJinjaToken(tokens, index)
+	if (matchesJinjaToken(token, form, text)) return
+	const expected =
+		form === 'close' ? 'the tag to close' : text === undefined ? `a ${form}` : renderQuoted(text)
+	throw buildJinjaError(token, `expects ${expected} and finds ${renderJinjaToken(token)}`)
+}
+
+/**
+ * Reads the end of a chat-template tag after its expression: an optional colon where Jinja admits
+ * one, then the closing delimiter.
+ *
+ * @remarks
+ * Thrown with the `FORMAT` code, naming the `tuple` feature in `context.feature`, when a comma
+ * follows the expression, and as `checkJinjaToken` states when the tag does not close.
+ *
+ * @param tokens - The template's tokens
+ * @param index - The position after the tag's expression
+ * @param colon - If `true`, admits one colon before the delimiter, as Jinja does after a block's
+ * header; if `false`, the delimiter must follow
+ * @returns The position after the closing delimiter
+ *
+ * @example
+ * ```ts
+ * checkJinjaClose(scanJinjaTokens('{% else: %}'), 2, true) // 4
+ * ```
+ */
+export function checkJinjaClose(
+	tokens: readonly ChatTemplateToken[],
+	index: number,
+	colon: boolean,
+): number {
+	const token = readJinjaToken(tokens, index)
+	if (matchesJinjaToken(token, 'operator', ',')) {
+		throw buildJinjaError(token, 'writes a tuple, which the subset does not admit', {
+			feature: 'tuple',
+		})
+	}
+	const start = colon && matchesJinjaToken(token, 'operator', ':') ? index + 1 : index
+	checkJinjaToken(tokens, start, 'close')
+	return start + 1
+}
+
+/**
+ * Refuses a chat-template nesting deeper than `JINJA_DEPTH_LIMIT`, with the `FORMAT` code and the
+ * limit in `context.limit`.
+ *
+ * @param depth - The nesting depth or tree height reached
+ * @param token - The token the refusal locates
+ *
+ * @example
+ * ```ts
+ * checkJinjaDepth(65, token) // throws LearnError { code: 'FORMAT' }
+ * ```
+ */
+export function checkJinjaDepth(depth: number, token: ChatTemplateToken): void {
+	if (depth <= JINJA_DEPTH_LIMIT) return
+	throw buildJinjaError(token, `nests deeper than ${JINJA_DEPTH_LIMIT} levels`, {
+		limit: JINJA_DEPTH_LIMIT,
+	})
+}
+
+/**
+ * Refuses a chat-template token that cannot take a value as a `set` or `for` target.
+ *
+ * @remarks
+ * Thrown with the `FORMAT` code when the token is not a name or is one of the `JINJA_LITERALS`, which
+ * Jinja refuses too, and naming the feature in `context.feature` when it is one of the
+ * `JINJA_FUNCTIONS`.
+ *
+ * @param token - The target's token
+ *
+ * @example
+ * ```ts
+ * checkJinjaTarget({ token: 'name', text: 'none', line: 1, column: 8 }) // throws LearnError { code: 'FORMAT' }
+ * ```
+ */
+export function checkJinjaTarget(token: ChatTemplateToken): void {
+	if (token.token !== 'name' || keyOf(JINJA_LITERALS)(token.text)) {
+		throw buildJinjaError(token, `assigns to ${renderJinjaToken(token)}, which is not a name`)
+	}
+	if (JINJA_FUNCTIONS.some((name) => name === token.text)) {
+		throw buildJinjaError(
+			token,
+			`assigns to the function ${renderQuoted(token.text)}, which the subset does not admit`,
+			{ feature: token.text },
+		)
+	}
+}
+
+/**
+ * Refuses a member read of Jinja's `loop` value that the subset leaves out, with the `FORMAT` code
+ * and `loop.` and the member's name in `context.feature`.
+ *
+ * @param object - The expression the member is read from
+ * @param key - The expression of the member's key
+ * @param token - The token the refusal locates
+ *
+ * @example
+ * ```ts
+ * checkJinjaLoopMember({ expression: 'name', name: 'loop' }, { expression: 'literal', value: 'revindex' }, token)
+ * // throws LearnError { code: 'FORMAT' }
+ * ```
+ */
+export function checkJinjaLoopMember(
+	object: ChatTemplateExpression,
+	key: ChatTemplateExpression,
+	token: ChatTemplateToken,
+): void {
+	if (object.expression !== 'name' || object.name !== 'loop' || key.expression !== 'literal') return
+	const name = key.value
+	if (!JINJA_LOOP_REFUSALS.some((member) => member === name)) return
+	throw buildJinjaError(
+		token,
+		`reads ${renderQuoted(`loop.${String(name)}`)}, which the subset does not admit`,
+		{ feature: `loop.${String(name)}` },
+	)
+}
+
+/**
+ * Decodes a chat template's string literal as Jinja does: through Python's `unicode-escape` codec.
+ *
+ * @remarks
+ * It reads the escapes `\\`, `\'`, `\"`, `\a`, `\b`, `\f`, `\n`, `\r`, `\t`, `\v`, one to three
+ * octal digits, `\x` with 2 hexadecimal digits, `\u` with 4, and `\U` with 8, and drops a backslash
+ * that ends a line. It keeps any other escape as written. A backslash before a character outside
+ * ASCII yields that character's Python `backslashreplace` form, as Jinja's encoding round trip does.
+ * Thrown with the `FORMAT` code for a truncated escape or a code point past U+10FFFF, and naming the
+ * `named escape` feature in `context.feature` for a `\N{…}` escape.
+ *
+ * @param token - The `string` token, with its quotes
+ * @returns The string's value
+ *
+ * @example
+ * ```ts
+ * decodeJinjaString({ token: 'string', text: "'a\\tb'", line: 1, column: 4 }) // 'a\tb'
+ * ```
+ */
+export function decodeJinjaString(token: ChatTemplateToken): string {
+	return token.text
+		.slice(1, -1)
+		.replace(
+			/\\(x[\da-fA-F]{2}|u[\da-fA-F]{4}|U[\da-fA-F]{8}|[0-7]{1,3}|N\{[^}]*\}|[^])/gu,
+			(escape: string, body: string) => {
+				const lead = body[0] ?? ''
+				if (body.length > 1 && lead === 'N') {
+					throw buildJinjaError(
+						token,
+						`writes the named escape ${renderQuoted(escape)}, which the subset does not admit`,
+						{ feature: 'named escape' },
+					)
+				}
+				if (body.length > 1 && (lead === 'x' || lead === 'u' || lead === 'U')) {
+					const point = Number.parseInt(body.slice(1), 16)
+					if (point > 0x10ffff) {
+						throw buildJinjaError(token, `writes the escape ${renderQuoted(escape)}, past U+10FFFF`)
+					}
+					return String.fromCodePoint(point)
+				}
+				if (/^[0-7]/u.test(body)) return String.fromCodePoint(Number.parseInt(body, 8))
+				if (body === 'x' || body === 'u' || body === 'U' || body === 'N') {
+					throw buildJinjaError(token, `writes the truncated escape ${renderQuoted(escape)}`)
+				}
+				if (body === '\n') return ''
+				if (keyOf(JINJA_ESCAPES)(body)) return JINJA_ESCAPES[body]
+				const point = body.codePointAt(0) ?? 0
+				if (point < 0x80) return escape
+				const hex = point.toString(16)
+				return point < 0x100
+					? `\\x${hex.padStart(2, '0')}`
+					: point < 0x10000
+						? `\\u${hex.padStart(4, '0')}`
+						: `\\U${hex.padStart(8, '0')}`
+			},
+		)
+}
+
+/**
+ * Decodes a chat template's `integer` or `float` token as Jinja does, with its underscores dropped
+ * and an integer read in base 2, 8, 10, or 16 by its prefix.
+ *
+ * @remarks
+ * Thrown with the `FORMAT` code, naming the feature in `context.feature`: `big integer` for an
+ * integer past `Number.MAX_SAFE_INTEGER`, which JavaScript cannot hold exactly, and `whole float` for
+ * a float with a whole value, such as `1.0`, which the compiled tree cannot tell from an integer
+ * while Python prints it as `1.0`.
+ *
+ * @param token - The `integer` or `float` token
+ * @returns The number's value
+ *
+ * @example
+ * ```ts
+ * decodeJinjaNumber({ token: 'integer', text: '0x1F', line: 1, column: 4 }) // 31
+ * ```
+ */
+export function decodeJinjaNumber(token: ChatTemplateToken): number {
+	const value = Number(token.text.replaceAll('_', ''))
+	if (token.token === 'integer' && !Number.isSafeInteger(value)) {
+		throw buildJinjaError(
+			token,
+			`writes the integer ${renderQuoted(token.text)}, past the integers JavaScript holds exactly`,
+			{ feature: 'big integer' },
+		)
+	}
+	if (token.token === 'float' && Number.isInteger(value)) {
+		throw buildJinjaError(
+			token,
+			`writes the float ${renderQuoted(token.text)}, whose whole value the subset holds as an integer`,
+			{ feature: 'whole float' },
+		)
+	}
+	if (Number.isNaN(value)) {
+		throw buildJinjaError(token, `expects a number and finds ${renderJinjaToken(token)}`)
+	}
+	return value
+}
+
+/**
+ * Renders the Python type a chat-template value stands for, for a diagnostic.
+ *
+ * @param value - The value to name
+ * @returns The type's description
+ *
+ * @example
+ * ```ts
+ * renderJinjaType(new Map()) // 'a mapping'
+ * ```
+ */
+export function renderJinjaType(value: ChatTemplateValue): string {
+	if (value === undefined) return 'an undefined value'
+	if (value === null) return 'none'
+	if (typeof value === 'boolean') return 'a boolean'
+	if (typeof value === 'number') return Number.isInteger(value) ? 'an integer' : 'a float'
+	if (typeof value === 'string') return 'a string'
+	if (isArray(value)) return 'a list'
+	if (isMap(value)) return 'a mapping'
+	return 'a loop'
+}
+
+/**
+ * Renders a number as Python's `str` does: a whole number as an `int`, and any other as a `float`
+ * in its shortest form.
+ *
+ * @remarks
+ * A float takes scientific notation when its decimal exponent is below -4 or at least 16, with a
+ * sign and at least two exponent digits, and prints infinity as `inf`.
+ *
+ * @param value - The number
+ * @returns The number's text
+ *
+ * @example
+ * ```ts
+ * renderJinjaNumber(0.00001) // '1e-05'
+ * ```
+ */
+export function renderJinjaNumber(value: number): string {
+	if (Number.isNaN(value)) return 'nan'
+	if (value === Infinity) return 'inf'
+	if (value === -Infinity) return '-inf'
+	if (Number.isInteger(value)) return String(value)
+	const [digits = '', power = '0'] = value.toExponential().split('e')
+	const exponent = Number(power)
+	if (exponent >= -4 && exponent < 16) return String(value)
+	return `${digits}e${exponent < 0 ? '-' : '+'}${String(Math.abs(exponent)).padStart(2, '0')}`
+}
+
+/**
+ * Renders a chat-template value as Jinja prints it: Python's `str` of the value, with an undefined
+ * value as empty text.
+ *
+ * @remarks
+ * Thrown with the `ARGUMENT` code, naming the `repr` feature in `context.feature`, for a list, a
+ * mapping, or a loop, which Python prints as its `repr`.
+ *
+ * @param value - The value to print
+ * @returns The value's text
+ *
+ * @example
+ * ```ts
+ * renderJinjaValue(null) // 'None'
+ * renderJinjaValue(true) // 'True'
+ * ```
+ */
+export function renderJinjaValue(value: ChatTemplateValue): string {
+	if (typeof value === 'string') return value
+	if (value === undefined) return ''
+	if (value === null) return 'None'
+	if (typeof value === 'boolean') return value ? 'True' : 'False'
+	if (typeof value === 'number') return renderJinjaNumber(value)
+	throw buildJinjaRefusal(
+		`prints ${renderJinjaType(value)}, which Python prints as its repr and the subset does not`,
+		{ feature: 'repr' },
+	)
+}
+
+/**
+ * Checks whether a chat-template value is true, as Python's `bool` reads it.
+ *
+ * @param value - The value to test
+ * @returns True if the value is true; false if it is undefined, none, false, zero, or empty
+ *
+ * @example
+ * ```ts
+ * matchesJinjaTruth('') // false
+ * matchesJinjaTruth([0]) // true
+ * ```
+ */
+export function matchesJinjaTruth(value: ChatTemplateValue): boolean {
+	if (value === undefined || value === null) return false
+	if (typeof value === 'boolean') return value
+	if (typeof value === 'number') return value !== 0
+	if (typeof value === 'string') return value.length > 0
+	if (isArray(value)) return value.length > 0
+	if (isMap(value)) return value.size > 0
+	return value.length > 0
+}
+
+/**
+ * Checks whether two chat-template values are equal, as Python's `==` reads them.
+ *
+ * @remarks
+ * Numbers and booleans compare by their numeric values, so `true` equals 1. Strings compare by their
+ * text, lists item by item, and mappings key by key. An undefined value equals only another, none
+ * equals only none, and a loop value equals only itself.
+ *
+ * @param left - The first value
+ * @param right - The second value
+ * @returns True if the values are equal; false otherwise
+ *
+ * @example
+ * ```ts
+ * matchesJinjaEqual(true, 1) // true
+ * matchesJinjaEqual('1', 1) // false
+ * ```
+ */
+export function matchesJinjaEqual(left: ChatTemplateValue, right: ChatTemplateValue): boolean {
+	if (
+		(typeof left === 'number' || typeof left === 'boolean') &&
+		(typeof right === 'number' || typeof right === 'boolean')
+	) {
+		return Number(left) === Number(right)
+	}
+	if (isArray(left)) {
+		return (
+			isArray(right) &&
+			left.length === right.length &&
+			left.every((item, index) => matchesJinjaEqual(item, right[index]))
+		)
+	}
+	if (isMap(left)) {
+		return (
+			isMap(right) &&
+			left.size === right.size &&
+			Array.from(left).every(
+				([key, item]) => right.has(key) && matchesJinjaEqual(item, right.get(key)),
+			)
+		)
+	}
+	return left === right
+}
+
+/**
+ * Compares two chat-template values for order, as Python's `<` reads them.
+ *
+ * @remarks
+ * Numbers and booleans compare by their numeric values, and strings by their code points, as Python
+ * compares text. Thrown with the `ARGUMENT` code, naming the `ordering` feature in
+ * `context.feature`, for any other pair, which Python refuses or the subset leaves out.
+ *
+ * @param left - The first value
+ * @param right - The second value
+ * @returns A negative number when `left` sorts first, a positive one when `right` does, and 0 when
+ * neither does
+ *
+ * @example
+ * ```ts
+ * compareJinjaValues('\u{ffff}', '\u{10000}') < 0 // true: U+FFFF precedes U+10000
+ * ```
+ */
+export function compareJinjaValues(left: ChatTemplateValue, right: ChatTemplateValue): number {
+	if (
+		(typeof left === 'number' || typeof left === 'boolean') &&
+		(typeof right === 'number' || typeof right === 'boolean')
+	) {
+		return Number(left) < Number(right) ? -1 : Number(left) > Number(right) ? 1 : 0
+	}
+	if (typeof left === 'string' && typeof right === 'string') {
+		const one = Array.from(left, (character) => character.codePointAt(0) ?? 0)
+		const two = Array.from(right, (character) => character.codePointAt(0) ?? 0)
+		const index = one.findIndex((point, position) => point !== two[position])
+		if (index === -1) return one.length - two.length
+		return (one[index] ?? 0) - (two[index] ?? -1)
+	}
+	throw buildJinjaRefusal(
+		`orders ${renderJinjaType(left)} against ${renderJinjaType(right)}, which the subset does not admit`,
+		{ feature: 'ordering' },
+	)
+}
+
+/**
+ * Checks whether a chat-template value holds another, as Python's `in` reads them.
+ *
+ * @remarks
+ * A string holds a string it contains, by code points. A list holds an item `matchesJinjaEqual`
+ * equates with the value. A mapping holds a string key. An undefined value holds nothing, as Jinja
+ * iterates it as empty. Thrown with the `ARGUMENT` code, naming the `membership` feature in
+ * `context.feature`, for a non-string inside a string, a list or a mapping as a mapping's key, and a
+ * container of any other type, which Python refuses or the subset leaves out.
+ *
+ * @param value - The value to look for
+ * @param container - The value to look in
+ * @returns True if the container holds the value; false otherwise
+ *
+ * @example
+ * ```ts
+ * matchesJinjaMember('tool', 'tool_calls') // true
+ * ```
+ */
+export function matchesJinjaMember(
+	value: ChatTemplateValue,
+	container: ChatTemplateValue,
+): boolean {
+	if (container === undefined) return false
+	if (typeof container === 'string' && typeof value === 'string') {
+		if (value.isWellFormed()) return container.includes(value)
+		return `,${Array.from(container, (character) => character.codePointAt(0)).join(',')},`.includes(
+			`,${Array.from(value, (character) => character.codePointAt(0)).join(',')},`,
+		)
+	}
+	if (isArray(container)) return container.some((item) => matchesJinjaEqual(value, item))
+	if (isMap(container) && !isArray(value) && !isMap(value)) {
+		return typeof value === 'string' && container.has(value)
+	}
+	throw buildJinjaRefusal(
+		`looks for ${renderJinjaType(value)} in ${renderJinjaType(container)}, which the subset does not admit`,
+		{ feature: 'membership' },
+	)
+}
+
+/**
+ * Adds two chat-template values, as Python's `+` does for the types the subset admits.
+ *
+ * @remarks
+ * Two strings join. Two integers sum to an integer, and a sum with a float is a float. Thrown with the
+ * `ARGUMENT` code, naming the feature in `context.feature`: `big integer` for an integer sum past
+ * `Number.MAX_SAFE_INTEGER`, `whole float` for a float sum with a whole value, which Python prints
+ * as `2.0`, and `addition` for any other pair, which Python refuses or the subset leaves out.
+ *
+ * @param left - The first value
+ * @param right - The second value
+ * @returns The sum
+ *
+ * @example
+ * ```ts
+ * addJinjaValues('<|im_start|>', 'user') // '<|im_start|>user'
+ * ```
+ */
+export function addJinjaValues(
+	left: ChatTemplateValue,
+	right: ChatTemplateValue,
+): ChatTemplateValue {
+	if (typeof left === 'string' && typeof right === 'string') return left + right
+	if (typeof left === 'number' && typeof right === 'number') {
+		const sum = left + right
+		if (Number.isInteger(left) && Number.isInteger(right)) {
+			if (Number.isSafeInteger(sum)) return sum
+			throw buildJinjaRefusal(`adds integers past the integers JavaScript holds exactly`, {
+				feature: 'big integer',
+			})
+		}
+		if (!Number.isInteger(sum)) return sum
+		throw buildJinjaRefusal(
+			`adds floats to the whole value ${String(sum)}, which Python prints as a float`,
+			{
+				feature: 'whole float',
+			},
+		)
+	}
+	throw buildJinjaRefusal(
+		`adds ${renderJinjaType(right)} to ${renderJinjaType(left)}, which the subset does not admit`,
+		{ feature: 'addition' },
+	)
+}
+
+/**
+ * Reads a member of a chat-template value, as Hugging Face's sandboxed Jinja reads `object.key` and
+ * `object[key]`.
+ *
+ * @remarks
+ * A mapping yields the value under a string key. A list yields the item at an integer key, and a
+ * string the code point there, counted from the end when the key is negative; a boolean key reads as
+ * 0 or 1. A loop value yields `index`, `index0`, `first`, `last`, and `length`. Every other read
+ * yields undefined, as Jinja does for a missing member. Thrown with the `ARGUMENT` code, naming the
+ * feature in `context.feature`, for a read the subset refuses: any member of an undefined value
+ * (`undefined`), a key that opens with `__` (`private`), a key naming one of the `JINJA_METHODS` of
+ * a string, a list, or a mapping (`method`), a string key of a number or a boolean (`attribute`),
+ * and a member of a loop in `JINJA_LOOP_REFUSALS` (`loop.` and its name).
+ *
+ * @param object - The value to read from
+ * @param key - The member's key
+ * @returns The member's value
+ *
+ * @example
+ * ```ts
+ * readJinjaMember(new Map([['role', 'user']]), 'role') // 'user'
+ * readJinjaMember([1, 2], 5) // undefined
+ * ```
+ */
+export function readJinjaMember(
+	object: ChatTemplateValue,
+	key: ChatTemplateValue,
+): ChatTemplateValue {
+	if (object === undefined) {
+		throw buildJinjaRefusal(
+			`reads the member ${typeof key === 'string' ? renderQuoted(key) : renderJinjaType(key)} of an undefined value, which Jinja refuses`,
+			{ feature: 'undefined' },
+		)
+	}
+	if (typeof key === 'string' && key.startsWith('__')) {
+		throw buildJinjaRefusal(`reads the private member ${renderQuoted(key)}`, { feature: 'private' })
+	}
+	if (object === null) return undefined
+	if (typeof object === 'number' || typeof object === 'boolean') {
+		if (typeof key !== 'string') return undefined
+		throw buildJinjaRefusal(
+			`reads the attribute ${renderQuoted(key)} of ${renderJinjaType(object)}`,
+			{
+				feature: 'attribute',
+			},
+		)
+	}
+	const methods =
+		typeof object === 'string'
+			? JINJA_METHODS.string
+			: isArray(object)
+				? JINJA_METHODS.list
+				: isMap(object)
+					? JINJA_METHODS.mapping
+					: []
+	if (typeof key === 'string' && methods.includes(key)) {
+		throw buildJinjaRefusal(
+			`reads the method ${renderQuoted(key)} of ${renderJinjaType(object)}, which the subset does not admit`,
+			{ feature: 'method' },
+		)
+	}
+	if (isMap(object)) return typeof key === 'string' ? object.get(key) : undefined
+	if (typeof object === 'string' || isArray(object)) {
+		const index = typeof key === 'boolean' ? Number(key) : key
+		if (typeof index !== 'number' || !Number.isInteger(index)) return undefined
+		const items = typeof object === 'string' ? Array.from(object) : object
+		return items[index < 0 ? items.length + index : index]
+	}
+	if (typeof key !== 'string') return undefined
+	if (JINJA_LOOP_REFUSALS.some((member) => member === key)) {
+		throw buildJinjaRefusal(
+			`reads ${renderQuoted(`loop.${key}`)}, which the subset does not admit`,
+			{
+				feature: `loop.${key}`,
+			},
+		)
+	}
+	switch (key) {
+		case 'index':
+			return object.index0 + 1
+		case 'index0':
+			return object.index0
+		case 'first':
+			return object.index0 === 0
+		case 'last':
+			return object.index0 === object.length - 1
+		case 'length':
+			return object.length
+		default:
+			return undefined
+	}
+}
+
+/**
+ * Collects the items a chat template's `for` loop iterates over a value, as Python iterates it.
+ *
+ * @remarks
+ * A list yields its items, a string its code points, a mapping its keys in order, and an undefined
+ * value nothing. Thrown with the `ARGUMENT` code, naming the `iteration` feature in
+ * `context.feature`, for any other value, which Python refuses or the subset leaves out.
+ *
+ * @param value - The value the loop iterates
+ * @returns The items, in order
+ *
+ * @example
+ * ```ts
+ * collectJinjaItems(new Map([['role', 'user'], ['content', 'Hi']])) // ['role', 'content']
+ * ```
+ */
+export function collectJinjaItems(value: ChatTemplateValue): readonly ChatTemplateValue[] {
+	if (value === undefined) return []
+	if (typeof value === 'string') return Array.from(value)
+	if (isArray(value)) return value
+	if (isMap(value)) return Array.from(value.keys())
+	throw buildJinjaRefusal(`iterates ${renderJinjaType(value)}, which the subset does not admit`, {
+		feature: 'iteration',
+	})
+}
+
+/**
+ * Applies one of the filters the subset admits to a chat-template value: `trim` or `length`.
+ *
+ * @remarks
+ * `trim` prints the value as `renderJinjaValue` does, then strips the whitespace Python's
+ * `str.strip` strips. `length` counts a string's code points, a list's items, or a mapping's keys,
+ * and an undefined value's 0. Thrown with the `ARGUMENT` code, naming the feature in
+ * `context.feature`, for another filter (its name) and for the `length` of a value Python refuses or
+ * the subset leaves out (`length`).
+ *
+ * @param name - The filter's name
+ * @param value - The value it filters
+ * @returns The filtered value
+ *
+ * @example
+ * ```ts
+ * applyJinjaFilter('trim', '  Hi\n') // 'Hi'
+ * applyJinjaFilter('length', 'héllo') // 5
+ * ```
+ */
+export function applyJinjaFilter(name: string, value: ChatTemplateValue): ChatTemplateValue {
+	if (name === 'trim') {
+		return renderJinjaValue(value).replace(
+			new RegExp(`^${JINJA_SPACE}+|${JINJA_SPACE}+$`, 'gu'),
+			'',
+		)
+	}
+	if (name !== 'length') {
+		throw buildJinjaRefusal(
+			`applies the filter ${renderQuoted(name)}, which the subset does not admit`,
+			{
+				feature: name,
+			},
+		)
+	}
+	if (value === undefined) return 0
+	if (typeof value === 'string') return Array.from(value).length
+	if (isArray(value)) return value.length
+	if (isMap(value)) return value.size
+	throw buildJinjaRefusal(
+		`measures the length of ${renderJinjaType(value)}, which the subset does not admit`,
+		{
+			feature: 'length',
+		},
+	)
+}
+
+/**
+ * Applies one of the tests the subset admits to a chat-template value: `defined`, `none`, or
+ * `string`.
+ *
+ * @remarks
+ * Thrown with the `ARGUMENT` code, naming the test in `context.feature`, for another test.
+ *
+ * @param name - The test's name
+ * @param value - The value it tests
+ * @returns True if the value passes the test; false otherwise
+ *
+ * @example
+ * ```ts
+ * applyJinjaTest('defined', undefined) // false
+ * applyJinjaTest('none', null) // true
+ * ```
+ */
+export function applyJinjaTest(name: string, value: ChatTemplateValue): boolean {
+	if (name === 'defined') return value !== undefined
+	if (name === 'none') return value === null
+	if (name === 'string') return typeof value === 'string'
+	throw buildJinjaRefusal(
+		`applies the test ${renderQuoted(name)}, which the subset does not admit`,
+		{
+			feature: name,
+		},
+	)
+}
+
+/**
+ * Builds the `messages` value a chat template reads from a conversation: one mapping of `role` and
+ * `content` per message, in order.
+ *
+ * @remarks
+ * Each message's `role` and `content` are read once. Thrown with the `ARGUMENT` code when the
+ * conversation is not an array, and with the message's position in `context.index` when a message
+ * is not an object holding a string `role` and a string `content`.
+ *
+ * @param messages - The conversation
+ * @returns The template's `messages` value
+ *
+ * @example
+ * ```ts
+ * buildJinjaMessages([{ id: 'm1', role: 'user', content: 'Hi' }])[0] // Map { 'role' => 'user', 'content' => 'Hi' }
+ * ```
+ */
+export function buildJinjaMessages(messages: readonly Message[]): readonly ChatTemplateValue[] {
+	const conversation: unknown = messages
+	if (!isArray(conversation)) {
+		throw new LearnError('A chat template renders an array of messages.', { code: 'ARGUMENT' })
+	}
+	return conversation.map((message: unknown, index): ChatTemplateValue => {
+		const role: unknown = isObject(message) ? Reflect.get(message, 'role') : undefined
+		const content: unknown = isObject(message) ? Reflect.get(message, 'content') : undefined
+		if (!isString(role) || !isString(content)) {
+			throw new LearnError(
+				`The message at index ${index} holds no string role and string content for the chat template.`,
+				{ code: 'ARGUMENT', context: { index } },
+			)
+		}
+		return new Map<string, ChatTemplateValue>([
+			['role', role],
+			['content', content],
+		])
+	})
+}
+
+/**
+ * Finds the value a chat template's scope binds to a name, searching from the innermost frame out.
+ *
+ * @param frames - The scope's frames, outermost first
+ * @param name - The name to read
+ * @returns The bound value, or undefined when no frame binds the name
+ *
+ * @example
+ * ```ts
+ * findJinjaName([new Map([['bos_token', '<s>']])], 'bos_token') // '<s>'
+ * ```
+ */
+export function findJinjaName(frames: ChatTemplateScope, name: string): ChatTemplateValue {
+	return frames.findLast((frame) => frame.has(name))?.get(name)
+}
+
+/**
+ * Binds a name in the innermost frame of a chat template's scope, as Jinja's `set` does, and leaves
+ * the given frames unchanged.
+ *
+ * @param frames - The scope's frames, outermost first
+ * @param name - The name to bind
+ * @param value - The value to bind it to
+ * @returns The frames with the innermost one copied and the name bound in it
+ *
+ * @example
+ * ```ts
+ * findJinjaName(bindJinjaName([new Map()], 'turn', 2), 'turn') // 2
+ * ```
+ */
+export function bindJinjaName(
+	frames: ChatTemplateScope,
+	name: string,
+	value: ChatTemplateValue,
+): ChatTemplateScope {
+	const inner = frames.at(-1) ?? new Map<string, ChatTemplateValue>()
+	return [...frames.slice(0, -1), new Map([...inner, [name, value]])]
 }

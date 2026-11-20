@@ -1,6 +1,7 @@
 import {
 	isAbsent,
 	isIntegerList,
+	isJinjaComparison,
 	isPositiveInteger,
 	isPositiveNumber,
 	isSeed,
@@ -94,6 +95,26 @@ describe('sampler guards', () => {
 	it('stays total over hostile values', () => {
 		for (const value of createHostileValues()) {
 			expect(() => [isSeed, isTemperature, isTopP].map((guard) => guard(value))).not.toThrow()
+		}
+	})
+})
+
+describe('isJinjaComparison', () => {
+	it('recognizes the comparison operators Jinja writes as one token', () => {
+		expect(['==', '!=', '<', '>', '<=', '>='].every((value) => isJinjaComparison(value))).toBe(true)
+	})
+
+	it('refuses the named comparisons, the other operators, and non-strings', () => {
+		expect(
+			['in', 'not in', '=', '+', '~', '=>', '', 1, null, undefined, ['==']].some((value) =>
+				isJinjaComparison(value),
+			),
+		).toBe(false)
+	})
+
+	it('stays total over hostile values', () => {
+		for (const value of createHostileValues()) {
+			expect(() => isJinjaComparison(value)).not.toThrow()
 		}
 	})
 })

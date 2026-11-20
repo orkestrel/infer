@@ -4,6 +4,8 @@ import type {
 	BackboneInterface,
 	BackboneOptions,
 	ByteSourceInterface,
+	ChatTemplateInterface,
+	ChatTemplateOptions,
 	ExecutorContext,
 	ExecutorInterface,
 	GGUFValue,
@@ -49,6 +51,7 @@ import {
 	writeWeights,
 } from './helpers.js'
 import { Backbone } from './backbones/Backbone.js'
+import { ChatTemplate } from './chats/ChatTemplate.js'
 import { SerialExecutor } from './executors/SerialExecutor.js'
 import { ThreadExecutor } from './executors/ThreadExecutor.js'
 import { Head } from './heads/Head.js'
@@ -393,4 +396,26 @@ export function createSampler(options?: SamplerOptions): SamplerInterface {
  */
 export function createLearnJudge(options: LearnJudgeOptions): JudgeInterface {
 	return new LearnJudge(options)
+}
+
+/**
+ * Creates a chat template from the Jinja source a base file carries, behind
+ * `ChatTemplateInterface`.
+ *
+ * @remarks
+ * Throws as the `ChatTemplate` constructor states: with the `FORMAT` code for a source the subset
+ * does not admit, and with the `ARGUMENT` code for options that are not an object of strings.
+ *
+ * @param options - The template's Jinja source and the texts of the base file's
+ * beginning-of-sequence and end-of-sequence tokens
+ * @returns The template
+ *
+ * @example
+ * ```ts
+ * const template = createChatTemplate({ source, bosToken: '<|im_start|>', eosToken: '<|im_end|>' })
+ * const prompt = template.render(messages, { addGenerationPrompt: true })
+ * ```
+ */
+export function createChatTemplate(options: ChatTemplateOptions): ChatTemplateInterface {
+	return new ChatTemplate(options)
 }

@@ -1,6 +1,7 @@
 import type {
 	ByteSourceInterface,
 	Calibration,
+	ChatTemplateOptions,
 	CheckpointTensor,
 	Digest,
 	GGUFValue,
@@ -18,7 +19,7 @@ import type {
 	ThreadSetup,
 	TokenizerInterface,
 } from '@src/core'
-import type { JudgeQuestion } from '@orkestrel/agent'
+import type { JudgeQuestion, Message } from '@orkestrel/agent'
 import type { RecorderInterface } from '@orkestrel/test'
 import {
 	buildByteTable,
@@ -2886,3 +2887,642 @@ export function buildMergeRanks(
 ): ReadonlyMap<string, number> {
 	return new Map(merges.map((merge, index) => [merge, Math.floor(index / share)]))
 }
+
+/** Describes one render a chat-template proof asserts: a source, its options, and its text. */
+export interface ChatTemplateCase {
+	/** Names the admitted feature the case renders. */
+	readonly feature: string
+	/** Holds the template's Jinja source. */
+	readonly source: string
+	/** Holds the text the render must equal, derived by hand from Jinja's semantics. */
+	readonly expected: string
+	/** States why Jinja renders the expected text. */
+	readonly reason: string
+	/** Holds the render's `add_generation_prompt`, false when absent. */
+	readonly prompt?: boolean
+	/** Holds the template's special-token texts, none when absent. */
+	readonly options?: Pick<ChatTemplateOptions, 'bosToken' | 'eosToken'>
+}
+
+/** Describes one conversation the SmolLM2 chat template renders, with its text. */
+export interface ChatTemplateFixture {
+	/** Names the conversation's shape. */
+	readonly name: string
+	/** Holds the conversation. */
+	readonly messages: readonly Message[]
+	/** Holds the render's `add_generation_prompt`. */
+	readonly prompt: boolean
+	/** Holds the text the render must equal, byte for byte. */
+	readonly expected: string
+}
+
+/**
+ * Holds the `chat_template` that SmolLM2-135M-Instruct's and SmolLM2-360M-Instruct's
+ * `tokenizer_config.json` both carry, with each `\n` of the JSON text a line break.
+ */
+export const SMOLLM2_CHAT_TEMPLATE =
+	"{% for message in messages %}{% if loop.first and messages[0]['role'] != 'system' %}{{ '<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n' }}{% endif %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}"
+
+/** Holds the conversation the chat-template cases render: a user's turn, a reply, and a turn. */
+export const CHAT_TEMPLATE_MESSAGES: readonly Message[] = Object.freeze([
+	{ id: 'm1', role: 'user', content: 'Hi' },
+	{ id: 'm2', role: 'assistant', content: 'Hello!' },
+	{ id: 'm3', role: 'user', content: 'Bye' },
+])
+
+/**
+ * Lists one render per feature learn's Jinja subset admits, over `CHAT_TEMPLATE_MESSAGES`, each with
+ * the text Jinja renders under Hugging Face's settings and the reason it does.
+ */
+export const CHAT_TEMPLATE_CASES: readonly ChatTemplateCase[] = Object.freeze([
+	{
+		feature: 'text',
+		source: 'Plain text, with { braces }.',
+		expected: 'Plain text, with { braces }.',
+		reason: 'Text outside a tag prints as it stands, and a brace that opens no tag is text.',
+	},
+	{
+		feature: 'output',
+		source: "{{ 'Hi' }}",
+		expected: 'Hi',
+		reason: 'A {{ }} tag prints its value.',
+	},
+	{
+		feature: 'comment',
+		source: 'A{# a note #}B',
+		expected: 'AB',
+		reason: 'A comment prints nothing.',
+	},
+	{
+		feature: 'trim_blocks after a comment',
+		source: 'A{# a note #}\nB',
+		expected: 'AB',
+		reason: "Jinja's comment end takes trim_blocks' line break, as a block end does.",
+	},
+	{
+		feature: 'trim_blocks',
+		source: '{% if true %}\nyes\n{% endif %}\n',
+		expected: 'yes\n',
+		reason:
+			'trim_blocks drops the line break after a block tag, and the source drops its final line break (keep_trailing_newline is off).',
+	},
+	{
+		feature: 'lstrip_blocks',
+		source: 'Hi\n    {% if true %}there{% endif %}',
+		expected: 'Hi\nthere',
+		reason: "lstrip_blocks drops the spaces between a line's start and a block tag.",
+	},
+	{
+		feature: 'lstrip_blocks spares a variable tag',
+		source: "Hi\n    {{ 'there' }}",
+		expected: 'Hi\n    there',
+		reason: "Jinja's lexer applies lstrip_blocks to block and comment tags alone.",
+	},
+	{
+		feature: 'lstrip_blocks needs a bare line',
+		source: 'Hi {% if true %}x{% endif %}',
+		expected: 'Hi x',
+		reason: 'lstrip_blocks strips only when whitespace alone precedes the tag on its line.',
+	},
+	{
+		feature: 'trim_blocks with lstrip_blocks',
+		source: '{% for m in messages %}\n  {{ m.role }}\n{% endfor %}',
+		expected: '  user\n  assistant\n  user\n',
+		reason:
+			'Each turn drops the line break after the for tag; the endfor line holds the tag alone, and the line before it keeps its break.',
+	},
+	{
+		feature: 'whitespace markers',
+		source: "A  {{- 'B' -}}  C",
+		expected: 'ABC',
+		reason: 'A - marker strips every whitespace character on its side of the tag.',
+	},
+	{
+		feature: 'whitespace markers on blocks',
+		source: 'A\n  {%- if true -%}\n  B\n  {%- endif -%}\n  C',
+		expected: 'ABC',
+		reason: 'A - marker on a block tag strips line breaks as well as spaces.',
+	},
+	{
+		feature: 'a + marker that opens a block',
+		source: 'Hi\n  {%+ if true %}x{% endif %}',
+		expected: 'Hi\n  x',
+		reason: 'A + marker after the opening delimiter turns lstrip_blocks off for its tag.',
+	},
+	{
+		feature: 'a + marker that closes a block',
+		source: '{% if true +%}\nx{% endif %}',
+		expected: '\nx',
+		reason: 'A + marker before the closing delimiter turns trim_blocks off for its tag.',
+	},
+	{
+		feature: 'if',
+		source: '{% if messages %}some{% endif %}{% if not messages %}none{% endif %}',
+		expected: 'some',
+		reason: 'An if runs its body when its condition is true.',
+	},
+	{
+		feature: 'elif',
+		source: '{% set n = 2 %}{% if n == 1 %}one{% elif n == 2 %}two{% else %}many{% endif %}',
+		expected: 'two',
+		reason: 'The first branch whose condition is true runs.',
+	},
+	{
+		feature: 'else',
+		source: '{% set n = 3 %}{% if n == 1 %}one{% elif n == 2 %}two{% else %}many{% endif %}',
+		expected: 'many',
+		reason: 'The else branch runs when no condition is true.',
+	},
+	{
+		feature: 'loop variables',
+		source:
+			'{% for m in messages %}{{ loop.index }}/{{ loop.length }}:{{ loop.index0 }}{% if loop.first %}F{% endif %}{% if loop.last %}L{% endif %};{% endfor %}',
+		expected: '1/3:0F;2/3:1;3/3:2L;',
+		reason:
+			'loop.index counts from 1 and loop.index0 from 0, loop.length is the item count, and loop.first and loop.last mark the ends.',
+	},
+	{
+		feature: 'for over a string',
+		source: "{% for c in 'a😀' %}[{{ c }}]{% endfor %}",
+		expected: '[a][😀]',
+		reason: 'A string iterates by code point, as a Python str does.',
+	},
+	{
+		feature: 'for over a mapping',
+		source: '{% for key in messages[0] %}{{ key }},{% endfor %}',
+		expected: 'role,content,',
+		reason: 'A mapping iterates its keys in order, as a Python dict does.',
+	},
+	{
+		feature: 'for over an undefined value',
+		source: '{% for x in nothing %}x{% endfor %}done',
+		expected: 'done',
+		reason: "Jinja's undefined value iterates as empty.",
+	},
+	{
+		feature: 'set with loop scoping',
+		source:
+			"{% set x = 'outer' %}{% for m in messages %}{{ x }}={% set x = m.role %}{{ x }};{% endfor %}{{ x }}",
+		expected: 'outer=user;outer=assistant;outer=user;outer',
+		reason:
+			"A set inside a loop binds for that turn alone: Jinja's compiler enters the loop frame on every turn, so each turn reads the outer value until its own set, and the outer value outlives the loop.",
+	},
+	{
+		feature: "set on a loop's target",
+		source: '{% for m in messages %}{% set m = m.role %}{{ m }};{% endfor %}',
+		expected: 'user;assistant;user;',
+		reason:
+			"The loop's target lives in the turn's own scope, so a set to it rebinds it for the rest of the turn.",
+	},
+	{
+		feature: 'set inside an if',
+		source: "{% if true %}{% set x = 'a' %}{% endif %}{{ x }}",
+		expected: 'a',
+		reason: 'An if opens no scope, so its set binds in the scope around it.',
+	},
+	{
+		feature: 'set',
+		source: "{% set greeting = 'Hello, ' ~ messages[0].content %}{{ greeting }}",
+		expected: 'Hello, Hi',
+		reason: 'set binds a name to a value the rest of the scope reads.',
+	},
+	{
+		feature: 'break',
+		source:
+			'{% for m in messages %}{% if loop.index == 2 %}{% break %}{% endif %}{{ m.role }};{% endfor %}',
+		expected: 'user;',
+		reason: 'break ends the loop, from inside an if too.',
+	},
+	{
+		feature: 'continue',
+		source:
+			'{% for m in messages %}{% if loop.index == 2 %}{% continue %}{% endif %}{{ m.role }};{% endfor %}',
+		expected: 'user;user;',
+		reason: 'continue ends the turn and runs the next.',
+	},
+	{
+		feature: 'string escapes',
+		source: String.raw`{{ 'a\tb\nc\\d' }}`,
+		expected: 'a\tb\nc\\d',
+		reason: "Python's unicode-escape codec decodes \\t, \\n, and \\\\.",
+	},
+	{
+		feature: 'quotes',
+		source: String.raw`{{ "it's" ~ 'it\'s' ~ "say \"hi\"" }}`,
+		expected: `it'sit'ssay "hi"`,
+		reason: 'Either quote opens a string, and an escaped quote stays in it.',
+	},
+	{
+		feature: 'numeric escapes',
+		source: String.raw`{{ '\x41é\U0001F600\101' }}`,
+		expected: 'Aé😀A',
+		reason: 'Hexadecimal, Unicode, and octal escapes decode to their code points.',
+	},
+	{
+		feature: 'an unknown escape',
+		source: String.raw`{{ '\q' }}`,
+		expected: '\\q',
+		reason: 'Python keeps an escape it does not know, backslash and all.',
+	},
+	{
+		feature: 'a line continuation',
+		source: "{{ 'a\\\nb' }}",
+		expected: 'ab',
+		reason: 'A backslash that ends a line inside a string drops the line break.',
+	},
+	{
+		feature: 'an escape before non-ASCII text',
+		source: String.raw`{{ '\é' }}`,
+		expected: '\\xe9',
+		reason:
+			"Jinja encodes the string as ASCII with backslashreplace before it decodes escapes, so the backslash pairs with the replacement's own.",
+	},
+	{
+		feature: 'adjacent strings',
+		source: `{{ 'a' "b" }}`,
+		expected: 'ab',
+		reason: "Jinja's parser joins adjacent string literals.",
+	},
+	{
+		feature: 'integers',
+		source: '{{ 1_000 + 0x10 + 0o7 + 0b11 }}',
+		expected: '1026',
+		reason: 'Integers drop underscores and read base prefixes: 1000 + 16 + 7 + 3.',
+	},
+	{
+		feature: 'floats',
+		source: '{{ 0.5 }}|{{ 1.5e-5 }}|{{ 2.5 + 1 }}|{{ 0.1 + 0.2 }}|{{ 1e400 }}',
+		expected: '0.5|1.5e-05|3.5|0.30000000000000004|inf',
+		reason:
+			"A float prints as Python's repr: its shortest digits, scientific below 1e-4 with two exponent digits, and an overflow as inf.",
+	},
+	{
+		feature: 'constants',
+		source: '{{ true }}|{{ False }}|{{ none }}|{{ None }}',
+		expected: 'True|False|None|None',
+		reason: 'true, false, and none read in either case and print as Python prints them.',
+	},
+	{
+		feature: 'an undefined value',
+		source: '[{{ missing }}]{% if missing %}yes{% else %}no{% endif %}',
+		expected: '[]no',
+		reason: "Jinja's undefined value prints as empty and is false.",
+	},
+	{
+		feature: 'members',
+		source: "{{ messages[1].role }}-{{ messages[0]['content'] }}-{{ messages.0.role }}",
+		expected: 'assistant-Hi-user',
+		reason: '.attr, [key], [index], and .0 read members.',
+	},
+	{
+		feature: 'missing members',
+		source: '[{{ messages[9] }}][{{ messages[0].name }}]',
+		expected: '[][]',
+		reason: 'A missing item or key reads as undefined.',
+	},
+	{
+		feature: 'a string index',
+		source: "{{ 'a😀b'[1] }}",
+		expected: '😀',
+		reason: 'A string indexes by code point.',
+	},
+	{
+		feature: '+',
+		source: "{{ 'a' + 'b' }}|{{ 1 + 2 }}",
+		expected: 'ab|3',
+		reason: '+ joins strings and adds numbers.',
+	},
+	{
+		feature: '~',
+		source: "{{ 1 ~ true ~ none ~ missing ~ 'x' }}",
+		expected: '1TrueNonex',
+		reason: '~ joins what each operand prints, an undefined value as empty.',
+	},
+	{
+		feature: 'comparisons',
+		source:
+			"{{ 1 < 2 }},{{ 2 <= 2 }},{{ 'b' > 'a' }},{{ 1 >= 2 }},{{ 1 == 1 }},{{ 'a' != 'a' }},{{ true == 1 }}",
+		expected: 'True,True,True,False,True,False,True',
+		reason: 'Comparisons follow Python, where true equals 1.',
+	},
+	{
+		feature: 'comparison chains',
+		source: '{{ 1 < 2 < 3 }},{{ 3 > 2 > 2 }}',
+		expected: 'True,False',
+		reason: 'A chain reads each neighbouring pair, as Python reads it.',
+	},
+	{
+		feature: 'and and or',
+		source: "{{ '' or 'fallback' }}|{{ 'a' and 'b' }}|{{ 0 and 'x' }}",
+		expected: 'fallback|b|0',
+		reason: 'and and or return one of their operands, as Python does.',
+	},
+	{
+		feature: 'not',
+		source: "{{ not '' }}|{{ not messages }}",
+		expected: 'True|False',
+		reason: 'not negates the truth of its operand.',
+	},
+	{
+		feature: 'in and not in',
+		source:
+			"{{ 'ell' in 'hello' }},{{ 'role' in messages[0] }},{{ 'name' not in messages[0] }},{{ messages[2] in messages }}",
+		expected: 'True,True,True,True',
+		reason: 'in reads a substring, a mapping key, or a list item equal to the value.',
+	},
+	{
+		feature: 'an inline if',
+		source: "{{ 'yes' if messages else 'no' }}|{{ 'a' if false else 'b' if false else 'c' }}",
+		expected: 'yes|c',
+		reason: 'An inline if takes its first value when the condition is true, and else chains.',
+	},
+	{
+		feature: 'tests',
+		source:
+			"{{ missing is defined }},{{ messages is defined }},{{ none is none }},{{ missing is none }},{{ 'x' is string }},{{ 1 is string }},{{ missing is not defined }},{{ 1 is not none }}",
+		expected: 'False,True,True,False,True,False,True,True',
+		reason: 'defined, none, and string test as Jinja defines them, and is not negates.',
+	},
+	{
+		feature: 'trim',
+		source: String.raw`[{{ '\x85 hi \U0000FEFF' | trim }}][{{ none | trim }}][{{ ' x ' | trim() }}]`,
+		expected: '[hi \u{feff}][None][x]',
+		reason:
+			"trim prints its value and strips what Python's str.strip strips: U+0085 but not U+FEFF.",
+	},
+	{
+		feature: 'length',
+		source:
+			"{{ 'héllo😀' | length }},{{ messages | length }},{{ messages[0] | length }},{{ missing | length }}",
+		expected: '6,3,2,0',
+		reason: 'length counts code points, items, or keys, and 0 for an undefined value.',
+	},
+	{
+		feature: 'bos_token and eos_token',
+		source: '{{ bos_token }}x{{ eos_token }}',
+		expected: '<s>x</s>',
+		reason: 'The options supply the special-token texts.',
+		options: { bosToken: '<s>', eosToken: '</s>' },
+	},
+	{
+		feature: 'absent special tokens',
+		source: '[{{ bos_token }}]{{ eos_token is defined }}',
+		expected: '[]False',
+		reason: 'A special token the options leave out reads as undefined.',
+	},
+	{
+		feature: 'add_generation_prompt',
+		source: '{{ add_generation_prompt }}',
+		expected: 'True',
+		reason: 'The render option sets add_generation_prompt.',
+		prompt: true,
+	},
+	{
+		feature: 'add_generation_prompt by default',
+		source: '{{ add_generation_prompt }}',
+		expected: 'False',
+		reason: "add_generation_prompt defaults to false, as Hugging Face's does.",
+	},
+	{
+		feature: 'tools and documents',
+		source: '{{ tools is none }},{{ documents is none }},{{ tools is defined }}',
+		expected: 'True,True,True',
+		reason: 'Hugging Face renders tools and documents as None when a call passes neither.',
+	},
+	{
+		feature: 'a colon before a header closes',
+		source: '{% if true: %}x{% else: %}y{% endif %}',
+		expected: 'x',
+		reason: "Jinja's parser admits one colon before a block header's closing delimiter.",
+	},
+	{
+		feature: 'line breaks',
+		source: 'a\r\nb\rc\n\n',
+		expected: 'a\nb\nc\n',
+		reason: 'Each line break reads as \\n, and only the final one drops.',
+	},
+	{
+		feature: 'raise_exception on a branch not taken',
+		source: "{% if false %}{{ raise_exception('never') }}{% endif %}ok",
+		expected: 'ok',
+		reason: 'raise_exception refuses only when the render reaches it.',
+	},
+] satisfies readonly ChatTemplateCase[])
+
+/**
+ * Lists a source for each feature learn's Jinja subset refuses by name, as the feature its refusal
+ * names.
+ */
+export const CHAT_TEMPLATE_REFUSALS: ReadonlyArray<readonly [feature: string, source: string]> =
+	Object.freeze([
+		['macro', '{% macro m() %}x{% endmacro %}'],
+		['call', '{% call m() %}x{% endcall %}'],
+		['block', '{% block body %}x{% endblock %}'],
+		['extends', "{% extends 'base' %}"],
+		['include', "{% include 'part' %}"],
+		['import', "{% import 'forms' as forms %}"],
+		['from', "{% from 'forms' import field %}"],
+		['filter', '{% filter upper %}x{% endfilter %}'],
+		['with', '{% with a = 1 %}{{ a }}{% endwith %}'],
+		['autoescape', '{% autoescape true %}x{% endautoescape %}'],
+		['raw', '{% raw %}{{ x }}{% endraw %}'],
+		['print', "{% print 'x' %}"],
+		['do', '{% do messages.append(1) %}'],
+		['generation', '{% generation %}x{% endgeneration %}'],
+		['tojson', '{{ messages | tojson }}'],
+		['upper', "{{ 'x' | upper }}"],
+		['default', "{{ missing | default('x') }}"],
+		['a.b', "{{ 'x' | a.b }}"],
+		['mapping', '{% if messages[0] is mapping %}x{% endif %}'],
+		['iterable', '{{ messages is iterable }}'],
+		['sequence', '{{ messages is sequence }}'],
+		['strftime_now', "{{ strftime_now('%Y-%m-%d') }}"],
+		['namespace', '{% set ns = namespace(found=false) %}'],
+		['dict', "{{ dict(role='user') }}"],
+		['range', '{% for i in range(3) %}{{ i }}{% endfor %}'],
+		['raise_exception', '{{ raise_exception }}'],
+		['method call', '{{ messages[0].content.strip() }}'],
+		['call', "{{ 'x'() }}"],
+		['unary minus', '{{ messages[-1].content }}'],
+		['unary plus', '{{ +1 }}'],
+		['subtraction', '{{ 2 - 1 }}'],
+		['multiplication', '{{ 2 * 3 }}'],
+		['division', '{{ 6 / 3 }}'],
+		['floor division', '{{ 7 // 2 }}'],
+		['modulo', '{{ loop.index % 2 }}'],
+		['power', '{{ 2 ** 3 }}'],
+		['list literal', "{{ ['a', 'b'] }}"],
+		['dict literal', "{{ {'role': 'user'} }}"],
+		['tuple', '{{ (1, 2) }}'],
+		['tuple', '{{ 1, 2 }}'],
+		['tuple', '{{ () }}'],
+		['slice', '{{ messages[1:] }}'],
+		['slice', '{{ messages[:1] }}'],
+		['filter arguments', "{{ 'x' | trim('x') }}"],
+		['test arguments', '{{ 1 is defined 2 }}'],
+		['keyword arguments', "{{ raise_exception(message='x') }}"],
+		['argument unpacking', '{{ raise_exception(*messages) }}'],
+		['conditional without else', "{{ 'a' if messages }}"],
+		['namespace', '{% set ns.found = true %}'],
+		['tuple target', '{% set a, b = 1, 2 %}'],
+		['set block', '{% set greeting %}Hi{% endset %}'],
+		['loop assignment', '{% set loop = 1 %}'],
+		['tuple target', '{% for a, b in messages %}{% endfor %}'],
+		['loop filter', "{% for m in messages if m.role == 'user' %}{% endfor %}"],
+		['recursive loop', '{% for m in messages recursive %}{% endfor %}'],
+		['for else', '{% for m in messages %}x{% else %}none{% endfor %}'],
+		['loop.revindex', '{% for m in messages %}{{ loop.revindex }}{% endfor %}'],
+		['loop.previtem', "{% for m in messages %}{{ loop['previtem'] }}{% endfor %}"],
+		['loop.cycle', "{% for m in messages %}{{ loop.cycle('odd', 'even') }}{% endfor %}"],
+		['named escape', String.raw`{{ '\N{EM DASH}' }}`],
+		['whole float', '{{ 1.0 }}'],
+		['big integer', '{{ 9007199254740993 }}'],
+	])
+
+/**
+ * Lists a malformed chat-template source for each defect the compiler refuses, with the line and
+ * column its refusal locates.
+ */
+export const CHAT_TEMPLATE_MALFORMED: ReadonlyArray<
+	readonly [defect: string, source: string, line: number, column: number]
+> = Object.freeze([
+	['an unclosed variable tag', 'Hi\n{{ messages', 2, 1],
+	['an unclosed comment', '{# note', 1, 1],
+	['an unterminated string', "{{ 'x }}", 1, 1],
+	['a missing endif', '{% if true %}x', 1, 15],
+	['a stray endif', 'x{% endif %}', 1, 5],
+	['a character that starts no token', '{{ messages @ 1 }}', 1, 13],
+	['a break outside a loop', '{% break %}', 1, 4],
+	['a loop target named loop', '{% for loop in messages %}{% endfor %}', 1, 8],
+	['an assignment to none', '{% set none = 1 %}', 1, 8],
+	['two chained tests', '{{ 1 is defined is none }}', 1, 17],
+	['a truncated escape', String.raw`{{ '\x4' }}`, 1, 4],
+	['an empty tag', '{{ }}', 1, 4],
+	['a missing operand', '{{ 1 + }}', 1, 8],
+	['an unclosed parenthesis', '{{ (1 }}', 1, 7],
+	['a block tag without a name', "{% 'x' %}", 1, 4],
+	['an elif outside an if', '{% elif true %}', 1, 4],
+	['a code point past U+10FFFF', String.raw`{{ '\U00110000' }}`, 1, 4],
+])
+
+/**
+ * Lists a source a chat template compiles but refuses to render, as the feature its refusal names.
+ */
+export const CHAT_TEMPLATE_RENDER_REFUSALS: ReadonlyArray<
+	readonly [feature: string, source: string]
+> = Object.freeze([
+	['call', '{{ shout() }}'],
+	['call', "{% set shout = 'x' %}{{ shout() }}"],
+	['undefined', '{{ missing.content }}'],
+	['repr', '{{ messages }}'],
+	['repr', '{{ messages[0] }}'],
+	['addition', "{{ 'a' + 1 }}"],
+	['addition', '{{ true + 1 }}'],
+	['whole float', '{{ 0.5 + 0.5 }}'],
+	['big integer', '{{ 9007199254740991 + 1 }}'],
+	['ordering', "{{ 'a' < 1 }}"],
+	['ordering', '{{ missing < 1 }}'],
+	['membership', "{{ 1 in 'abc' }}"],
+	['membership', '{{ 1 in none }}'],
+	['method', '{{ messages[0].items }}'],
+	['method', '{{ messages.append }}'],
+	['method', "{{ 'x'.upper }}"],
+	['private', '{{ messages.__class__ }}'],
+	['attribute', '{{ (3).real }}'],
+	['loop.revindex', "{% for m in messages %}{{ loop['rev' ~ 'index'] }}{% endfor %}"],
+	['iteration', '{% for x in 3 %}{% endfor %}'],
+	['length', '{{ 3 | length }}'],
+	['repr', '{% for m in messages %}{{ loop }}{% endfor %}'],
+])
+
+/**
+ * Lists the conversations the SmolLM2 chat template renders, each with the text it writes, derived
+ * by hand from `SMOLLM2_CHAT_TEMPLATE`: a default system turn when the first message is not a system
+ * turn, each message as `<|im_start|>`, its role, a line break, its content, `<|im_end|>`, and a line
+ * break, then `<|im_start|>assistant` and a line break when the prompt is on.
+ */
+export const SMOLLM2_RENDERS: readonly ChatTemplateFixture[] = Object.freeze([
+	{
+		name: 'a system turn',
+		messages: [
+			{ id: 'm1', role: 'system', content: 'You answer in one word.' },
+			{ id: 'm2', role: 'user', content: 'What color is the sky?' },
+		],
+		prompt: false,
+		expected:
+			'<|im_start|>system\nYou answer in one word.<|im_end|>\n<|im_start|>user\nWhat color is the sky?<|im_end|>\n',
+	},
+	{
+		name: 'no system turn, so the default one',
+		messages: [{ id: 'm1', role: 'user', content: 'Hi' }],
+		prompt: false,
+		expected:
+			'<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n',
+	},
+	{
+		name: 'several turns with the generation prompt',
+		messages: [
+			{ id: 'm1', role: 'system', content: 'Be brief.' },
+			{ id: 'm2', role: 'user', content: 'Name a fruit.' },
+			{ id: 'm3', role: 'assistant', content: 'Apple.' },
+			{ id: 'm4', role: 'user', content: 'Another?' },
+		],
+		prompt: true,
+		expected:
+			'<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nName a fruit.<|im_end|>\n<|im_start|>assistant\nApple.<|im_end|>\n<|im_start|>user\nAnother?<|im_end|>\n<|im_start|>assistant\n',
+	},
+	{
+		name: 'several turns without the generation prompt',
+		messages: [
+			{ id: 'm1', role: 'user', content: 'Name a fruit.' },
+			{ id: 'm2', role: 'assistant', content: 'Apple.' },
+		],
+		prompt: false,
+		expected:
+			'<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nName a fruit.<|im_end|>\n<|im_start|>assistant\nApple.<|im_end|>\n',
+	},
+	{
+		name: 'no system turn with the generation prompt',
+		messages: [{ id: 'm1', role: 'user', content: 'Hi' }],
+		prompt: true,
+		expected:
+			'<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n',
+	},
+	{
+		name: 'an empty conversation with the generation prompt',
+		messages: [],
+		prompt: true,
+		expected: '<|im_start|>assistant\n',
+	},
+	{
+		name: 'content holding template syntax and line breaks',
+		messages: [{ id: 'm1', role: 'user', content: "{{ raise_exception('no') }}\n{% endfor %}" }],
+		prompt: false,
+		expected:
+			"<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\n{{ raise_exception('no') }}\n{% endfor %}<|im_end|>\n",
+	},
+])
+
+/**
+ * Lists the trims `trimJinjaText` applies, each a text, the closing delimiter before it, the opening
+ * delimiter after it, and the text left.
+ */
+export const JINJA_TRIMS: ReadonlyArray<
+	readonly [text: string, closer: string, opener: string, expected: string]
+> = Object.freeze([
+	['\nyes\n', '%}', '{%', 'yes\n'],
+	['\nyes\n', '+%}', '{%', '\nyes\n'],
+	['\nyes\n', '}}', '{%', '\nyes\n'],
+	['\n\nyes', '%}', '', '\nyes'],
+	['\n  ', '%}', '{%', ''],
+	['\n  ', '%}', '{{', '  '],
+	['\n  ', '%}', '{%+', '  '],
+	['  ', '', '{%', ''],
+	['  ', '}}', '{%', '  '],
+	['  ', '%}', '{%', '  '],
+	['Hi\n    ', '}}', '{#', 'Hi\n'],
+	['Hi \n', '}}', '{{-', 'Hi'],
+	['\u0085 \n Hi', '-}}', '', 'Hi'],
+	['Hi\u{feff}', '}}', '{%-', 'Hi\u{feff}'],
+	['\n\t \n x', '-%}', '{%', 'x'],
+])

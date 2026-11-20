@@ -2,7 +2,9 @@ import type { GGUFHeader, GGUFValue } from '@src/core'
 import {
 	buildGGUF,
 	buildHeadGGUF,
+	ChatTemplate,
 	computeLlamaTensorCount,
+	createChatTemplate,
 	digestBytes,
 	createBackbone,
 	createHead,
@@ -406,5 +408,27 @@ describe('createSampler', () => {
 			'ARGUMENT',
 			{ topP: 0 },
 		])
+	})
+})
+
+describe('createChatTemplate', () => {
+	it('creates a chat template that renders with its special-token texts', () => {
+		const template = createChatTemplate({
+			source: '{{ bos_token }}{% for m in messages %}{{ m.content }}{{ eos_token }}{% endfor %}',
+			bosToken: '<s>',
+			eosToken: '</s>',
+		})
+		expect(template).toBeInstanceOf(ChatTemplate)
+		expect(template.render([{ id: 'm1', role: 'user', content: 'Hi' }])).toBe('<s>Hi</s>')
+	})
+
+	it('refuses as the constructor does', () => {
+		const format = captureError(() => createChatTemplate({ source: '{{ x | tojson }}' }))
+		expect(isLearnError(format) && [format.code, format.context?.feature]).toStrictEqual([
+			'FORMAT',
+			'tojson',
+		])
+		const argument = captureError(() => Reflect.apply(createChatTemplate, undefined, ['{{ x }}']))
+		expect(isLearnError(argument) && argument.code).toBe('ARGUMENT')
 	})
 })
