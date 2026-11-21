@@ -2640,9 +2640,10 @@ export function streamCompletion(
 export const GENERATION_CHAT_PROMPT = '<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n'
 
 /**
- * Describes one generation proof on the tiny chat base in the strict mode: the prompt's text, the
- * backbone's limit, the cap and the sampler's options when set, and the tokens and reason the
- * generation reads, as a loop of `predict` and the same draw read them on 2026-11-20.
+ * Describes one generation proof in the strict mode: the prompt's text, the backbone's limit, the
+ * cap and the sampler's options when set, and the tokens and reason the generation reads, as a loop
+ * of `predict` and the same draw read them: on the tiny chat base on 2026-11-20, and on
+ * SmolLM2-360M-Instruct on 2026-11-21.
  */
 export interface GenerationCase {
 	readonly name: string
@@ -2769,6 +2770,42 @@ export const SERVICE_QUESTION = 'What is the capital of France?'
 /** Holds the conversation the service readings render: `SERVICE_QUESTION` as one user message. */
 export const SERVICE_MESSAGES: readonly Message[] = Object.freeze([
 	{ id: 'm1', role: 'user', content: SERVICE_QUESTION },
+])
+
+/**
+ * Holds the text `SMOLLM2_CHAT_TEMPLATE` renders for `SERVICE_MESSAGES` with the generation prompt,
+ * derived by hand: the default system turn, the user's turn, and the assistant's opening.
+ */
+export const SERVICE_PROMPT = `<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\n${SERVICE_QUESTION}<|im_end|>\n<|im_start|>assistant\n`
+
+/**
+ * Lists the host-identity generations on SmolLM2-360M-Instruct from `SERVICE_PROMPT`, its 37
+ * tokens: a greedy reply, "The capital of France is Paris.", ending on `<|im_end|>`, and a reply
+ * under a seed at temperature 1.2, top-k 40, and top-p 0.95 that reaches its cap, whose tokens seed
+ * 1122 changes. A Node run and a Chromium run that both write these tokens and reasons write equal
+ * ones.
+ */
+export const INSTRUCT_360M_GENERATION_CASES: readonly GenerationCase[] = Object.freeze([
+	{
+		name: 'a greedy reply to the rendered chat prompt',
+		prompt: SERVICE_PROMPT,
+		context: 256,
+		limit: 64,
+		tokens: [504, 3575, 282, 4649, 314, 7042, 30],
+		reason: 'end',
+	},
+	{
+		name: 'a reply to the rendered chat prompt under a seed',
+		prompt: SERVICE_PROMPT,
+		context: 256,
+		limit: 32,
+		sampler: { temperature: 1.2, topK: 40, topP: 0.95, seed: 1121 },
+		tokens: [
+			57, 5248, 22657, 28, 564, 347, 354, 5646, 2312, 411, 407, 19712, 8182, 284, 7018, 335, 253,
+			3175, 282, 4575, 28, 339, 1326, 982, 457, 1594, 288, 3695, 940, 355, 1096, 563,
+		],
+		reason: 'limit',
+	},
 ])
 
 /**

@@ -127,8 +127,12 @@ import {
 	buildSpeedShape,
 	computeMedian,
 	createRecordingBackbone,
+	INSTRUCT_360M_GENERATION_CASES,
 	readGenerationSpeed,
 	readSpeedRun,
+	SERVICE_MESSAGES,
+	SERVICE_PROMPT,
+	SMOLLM2_CHAT_TEMPLATE,
 	SPEED_PREFILL,
 	SPEED_PROMPT,
 	SPEED_RUNS,
@@ -1180,6 +1184,48 @@ describe('setup completion and generation fixtures', () => {
 				UNCLEAN_TEXT.test(text),
 			),
 		).toBe(false)
+	})
+
+	it('holds the text the SmolLM2 chat template renders for the service conversation with the generation prompt', () => {
+		expect(
+			createChatTemplate({ source: SMOLLM2_CHAT_TEMPLATE }).render(SERVICE_MESSAGES, {
+				addGenerationPrompt: true,
+			}),
+		).toBe(SERVICE_PROMPT)
+		expect(
+			createChatTemplate({ source: SMOLLM2_CHAT_TEMPLATE }).render(SERVICE_MESSAGES, {
+				addGenerationPrompt: false,
+			}),
+		).toBe(SERVICE_PROMPT.slice(0, -'<|im_start|>assistant\n'.length))
+	})
+
+	it('lists the SmolLM2-360M-Instruct generation cases: a greedy reply then a seeded one from the service prompt, each within its cap and context, with no control token among their tokens', () => {
+		expect(new Set(INSTRUCT_360M_GENERATION_CASES.map((entry) => entry.name)).size).toBe(2)
+		expect(
+			INSTRUCT_360M_GENERATION_CASES.map((entry) => [entry.prompt, entry.sampler === undefined]),
+		).toStrictEqual([
+			[SERVICE_PROMPT, true],
+			[SERVICE_PROMPT, false],
+		])
+		expect(
+			INSTRUCT_360M_GENERATION_CASES.every(
+				(entry) =>
+					entry.limit !== undefined &&
+					entry.tokens.length <= entry.limit &&
+					(entry.reason === 'limit') === (entry.tokens.length === entry.limit) &&
+					entry.reason !== 'context' &&
+					entry.limit < entry.context,
+			),
+		).toBe(true)
+		expect(
+			INSTRUCT_360M_GENERATION_CASES.every((entry) =>
+				entry.tokens.every((token) => Number.isSafeInteger(token) && token > 2 && token < 49_152),
+			),
+		).toBe(true)
+		const seed = INSTRUCT_360M_GENERATION_CASES[1]?.sampler?.seed
+		expect(Number.isSafeInteger(seed) && (seed ?? -1) >= 0 && (seed ?? 2 ** 32) < 2 ** 32).toBe(
+			true,
+		)
 	})
 
 	it('reads the nearest-rank median of finite readings, and refuses an empty or non-finite list', () => {

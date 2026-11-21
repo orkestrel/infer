@@ -536,7 +536,8 @@ rather than expiring it.
 ## Costs and limits
 
 Every figure here is a reading from a recorded run on SmolLM2-135M, whose imported base is
-270,814,720 bytes, except the generation readings, which name SmolLM2-135M-Instruct. The P1 and P2 probes are recorded in `eb9eb20`, and the service gates in the run
+270,814,720 bytes, except the generation readings, which name SmolLM2-135M-Instruct and
+SmolLM2-360M-Instruct. The P1 and P2 probes are recorded in `eb9eb20`, and the service gates in the run
 behind `5814a8b` (2026-11-20):
 
 - **One judge call** at a 75-token state, depth 18, on 15 Node workers: a median of 73.0 ms over
@@ -582,10 +583,29 @@ service gates bar each Node measure at the slowest median of the three Node runs
 median below 0.8 of those tokens per second, or a prefill or a first token above that time divided
 by 0.8, fails.
 
+SmolLM2-360M-Instruct, imported with its `tokenizer_config.json` to a 725,553,216-byte base, reads
+at the same shape on the same host. The following table holds the first of three solo Node runs, on
+Node 22.23.5, and the one solo Chromium run, in Playwright's Chromium 159 on an isolated page, both
+on 2026-11-21:
+
+| Host     | Mode   | Tokens per second | Prefill at 1,024 tokens | First token |
+| -------- | ------ | ----------------- | ----------------------- | ----------- |
+| Node     | strict | 17.8              | 7,675.1 ms              | 305.0 ms    |
+| Node     | fast   | 17.9              | 6,547.2 ms              | 249.3 ms    |
+| Chromium | strict | 17.3              | 8,097.4 ms              | 332.9 ms    |
+| Chromium | fast   | 17.8              | 6,284.2 ms              | 298.8 ms    |
+
+The two more Node runs read strict medians of 17.3 and 17.7 tokens per second with prefills of
+8,465.2 ms and 8,099.3 ms, and fast medians of 17.3 and 18.0. The larger base decodes at about half
+the speed of SmolLM2-135M-Instruct, and its prefill takes about twice as long. The service gates bar
+each of its Node measures the same way, at the slowest median of its three Node runs.
+
 Node and Chromium agree bit for bit in the strict mode, which uses no relaxed SIMD operation and
 no host exponential. The P2 probe read 500 of 500 rows bit-identical with zero flipped decisions in
 both modes, and the package proves the strict mode in Node and in Chromium against one committed
-digest. What stays unproved: another engine than V8, such as SpiderMonkey or JavaScriptCore, and the
+digest. On SmolLM2-360M-Instruct, a greedy and a seeded generation from the rendered chat prompt
+write the committed tokens and reasons on the serial executor and on 15 workers, in Node in the
+service gates and in Chromium on the isolated page in a probe run on 2026-11-21. What stays unproved: another engine than V8, such as SpiderMonkey or JavaScriptCore, and the
 fast mode across CPUs, where a relaxed multiply-add can fuse differently. The browser tests run on
 a cross-origin isolated page, where `WebThreadHost` runs a caller program on Web Workers, carries
 the parity digest through `ThreadExecutor`, and wakes a spinning wait with the `THREAD` code for a
@@ -1607,14 +1627,17 @@ The proofs behind this guide, by subject:
 - [`tests/src/core/tokenizers/WordMerge.test.ts`](../tests/src/core/tokenizers/WordMerge.test.ts):
   the merge against the rescanning merge it replaced, over seeded words and merge lists.
 - [`tests/service`](../tests/service): the live readings on SmolLM2-135M, the judge call's latency
-  at 75 tokens and at the admitted state limit included, and on SmolLM2-135M-Instruct imported with
-  its `tokenizer_config.json`:
-  - [`tests/service/backbone.test.ts`](../tests/service/backbone.test.ts): `predict` after an
-    extension and after a divergence of the cached sequence, against a fresh backbone, bit for bit
-    in the strict mode, on 15 Node workers and on the serial executor;
-  - [`tests/service/generation.test.ts`](../tests/service/generation.test.ts): a greedy reply to a
-    rendered chat prompt that ends on `<|im_end|>` and decodes cleanly, and the generation speed
-    bar in each mode, which fails below 0.8 of the speed recorded on the reference host;
+  at 75 tokens and at the admitted state limit included, and on SmolLM2-135M-Instruct and
+  SmolLM2-360M-Instruct, each imported with its `tokenizer_config.json`:
+  - [`tests/service/backbone.test.ts`](../tests/service/backbone.test.ts): on each Instruct file,
+    `predict` after an extension and after a divergence of the cached sequence, against a fresh
+    backbone, bit for bit in the strict mode, on 15 Node workers and on the serial executor;
+  - [`tests/service/generation.test.ts`](../tests/service/generation.test.ts): on each Instruct
+    file, a greedy reply to a rendered chat prompt that ends on `<|im_end|>` and decodes cleanly,
+    and the generation speed bar in each mode, which fails below 0.8 of the speed recorded on the
+    reference host; on SmolLM2-360M-Instruct, a greedy and a seeded generation from the rendered
+    chat prompt that write the committed tokens and reasons on the serial executor and on 15 Node
+    workers, where a moved seed writes others;
   - [`tests/service/provider.test.ts`](../tests/service/provider.test.ts): a reply streamed through
     `createAgent` with its default options from a provider with its default sampler, its deltas,
     usage, and model stop checked against the prompt and draws the backbone recorded, and

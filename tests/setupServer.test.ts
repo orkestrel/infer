@@ -8,9 +8,15 @@ import {
 	digestFile,
 	E1_ROOT,
 	findMissingModelFiles,
+	INSTRUCT_360M_BASE_DIGEST,
+	INSTRUCT_360M_DIGEST,
+	INSTRUCT_360M_PIN,
+	INSTRUCT_360M_ROOT,
+	INSTRUCT_360M_SPEED_READINGS,
 	INSTRUCT_BASE_DIGEST,
 	INSTRUCT_DIGEST,
 	INSTRUCT_FILES,
+	INSTRUCT_MODELS,
 	INSTRUCT_PIN,
 	INSTRUCT_ROOT,
 	INSTRUCT_SETTINGS_DIGEST,
@@ -82,6 +88,22 @@ describe('setup server helpers', () => {
 		await expect(refusal).rejects.toThrow(`pins ${INSTRUCT_SETTINGS_DIGEST}`)
 	})
 
+	it('names the 360M Instruct checkpoint, refusing a directory that lacks its files and then each pinned digest that differs', async () => {
+		const pin = { ...INSTRUCT_360M_PIN, root: join(scratch.path, 'instruct-360m') }
+		mkdirSync(pin.root)
+		expect(pin.files).toStrictEqual(INSTRUCT_FILES)
+		expect(findMissingModelFiles(pin)).toStrictEqual(INSTRUCT_FILES)
+		await expect(requireModel(pin)).rejects.toThrow(
+			'HuggingFaceTB/SmolLM2-360M-Instruct at Hugging Face commit a10cc15',
+		)
+		for (const name of INSTRUCT_FILES) writeFileSync(join(pin.root, name), 'x')
+		expect(findMissingModelFiles(pin)).toStrictEqual([])
+		const refusal = requireModel(pin)
+		await expect(refusal).rejects.toThrow(`pins ${INSTRUCT_360M_DIGEST}`)
+		await expect(refusal).rejects.toThrow(`pins ${INSTRUCT_SETTINGS_DIGEST}`)
+		expect(INSTRUCT_360M_DIGEST).not.toBe(INSTRUCT_DIGEST)
+	})
+
 	it('admits a directory whose pinned files carry their pinned digests, and refuses one changed file', async () => {
 		const root = join(scratch.path, 'pinned')
 		mkdirSync(root)
@@ -125,7 +147,42 @@ describe('setup server helpers', () => {
 		expect(MODEL_ROOT.endsWith(join('tmp', 'ref', 'smollm2-135m'))).toBe(true)
 		expect(INSTRUCT_ROOT.startsWith(WORKSPACE_ROOT)).toBe(true)
 		expect(INSTRUCT_ROOT.endsWith(join('tmp', 'ref', 'smollm2-135m-instruct'))).toBe(true)
-		expect([MODEL_PIN.root, INSTRUCT_PIN.root]).toStrictEqual([MODEL_ROOT, INSTRUCT_ROOT])
+		expect(INSTRUCT_360M_ROOT.startsWith(WORKSPACE_ROOT)).toBe(true)
+		expect(INSTRUCT_360M_ROOT.endsWith(join('tmp', 'ref', 'smollm2-360m-instruct'))).toBe(true)
+		expect([MODEL_PIN.root, INSTRUCT_PIN.root, INSTRUCT_360M_PIN.root]).toStrictEqual([
+			MODEL_ROOT,
+			INSTRUCT_ROOT,
+			INSTRUCT_360M_ROOT,
+		])
+	})
+
+	it('lists the Instruct models, 135M then 360M, each with its directory, its base digest, and one speed per kernel mode, each finite and positive', () => {
+		expect(
+			INSTRUCT_MODELS.map((model) => [model.name, model.root, model.digest, model.speeds]),
+		).toStrictEqual([
+			['SmolLM2-135M-Instruct', INSTRUCT_ROOT, INSTRUCT_BASE_DIGEST, SPEED_READINGS],
+			[
+				'SmolLM2-360M-Instruct',
+				INSTRUCT_360M_ROOT,
+				INSTRUCT_360M_BASE_DIGEST,
+				INSTRUCT_360M_SPEED_READINGS,
+			],
+		])
+		expect(INSTRUCT_360M_BASE_DIGEST).toMatch(/^[0-9a-f]{64}$/u)
+		expect(INSTRUCT_360M_BASE_DIGEST).not.toBe(INSTRUCT_BASE_DIGEST)
+		expect(
+			INSTRUCT_MODELS.map((model) => model.speeds.map((reading) => reading.strict)),
+		).toStrictEqual([
+			[true, false],
+			[true, false],
+		])
+		expect(
+			INSTRUCT_360M_SPEED_READINGS.every((reading) =>
+				[reading.rate, reading.prefill, reading.first].every(
+					(value) => Number.isFinite(value) && value > 0,
+				),
+			),
+		).toBe(true)
 	})
 
 	it('lists the service executors, 15 Node workers then the serial executor, each factory making a fresh one', async () => {

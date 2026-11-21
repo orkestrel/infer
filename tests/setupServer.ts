@@ -59,6 +59,18 @@ export interface RecordedSpeed {
 	readonly first: number
 }
 
+/** Describes one Instruct checkpoint the service readings run, imported with its `tokenizer_config.json`. */
+export interface InstructModel {
+	/** Holds the checkpoint's name, as the readings' titles print it. */
+	readonly name: string
+	/** Holds the directory the checkpoint's files sit in. */
+	readonly root: string
+	/** Holds the SHA-256 of the base `importBase` writes from the checkpoint. */
+	readonly digest: string
+	/** Holds the speeds the speed shape read on this host, in the strict and the fast mode. */
+	readonly speeds: readonly RecordedSpeed[]
+}
+
 /** Pins a checkpoint directory the service project reads: its name, revision, files, and digests. */
 export interface ModelPin {
 	/** Holds the checkpoint's Hugging Face repository. */
@@ -106,11 +118,15 @@ export const INSTRUCT_ROOT = join(WORKSPACE_ROOT, 'tmp', 'ref', 'smollm2-135m-in
 /** Holds the SHA-256 of SmolLM2-135M-Instruct's `model.safetensors` at commit `12fd25f`. */
 export const INSTRUCT_DIGEST = '5af571cbf074e6d21a03528d2330792e532ca608f24ac70a143f6b369968ab8c'
 
-/** Holds the SHA-256 of SmolLM2-135M-Instruct's `tokenizer_config.json`, which holds its chat template. */
+/**
+ * Holds the SHA-256 of the `tokenizer_config.json`, which holds the chat template, that
+ * SmolLM2-135M-Instruct at commit `12fd25f` and SmolLM2-360M-Instruct at commit `a10cc15` both
+ * carry, byte for byte.
+ */
 export const INSTRUCT_SETTINGS_DIGEST =
 	'4ec77d44f62efeb38d7e044a1db318f6a939438425312dfa333b8382dbad98df'
 
-/** Lists the SmolLM2-135M-Instruct files the service project needs; the directory holds no model card. */
+/** Lists the files of an Instruct checkpoint the service project needs; its directory holds no model card. */
 export const INSTRUCT_FILES: readonly string[] = Object.freeze([
 	'model.safetensors',
 	'tokenizer.json',
@@ -137,6 +153,33 @@ export const INSTRUCT_PIN: ModelPin = Object.freeze({
 export const INSTRUCT_BASE_DIGEST =
 	'6cc428ebedb46e0074d0f25e888e20c54a6791fd47b64f7e0f00722ed2c22b96'
 
+/** Holds the git-ignored directory of SmolLM2-360M-Instruct at Hugging Face commit `a10cc15`. */
+export const INSTRUCT_360M_ROOT = join(WORKSPACE_ROOT, 'tmp', 'ref', 'smollm2-360m-instruct')
+
+/** Holds the SHA-256 of SmolLM2-360M-Instruct's `model.safetensors` at commit `a10cc15`. */
+export const INSTRUCT_360M_DIGEST =
+	'e6bffe7435d7ddc10fd3b9a9efd429dafbacb1cb17015fb5562664e7532bf86e'
+
+/** Pins SmolLM2-360M-Instruct at commit `a10cc15`, the larger base the exit criterion reads. */
+export const INSTRUCT_360M_PIN: ModelPin = Object.freeze({
+	name: 'HuggingFaceTB/SmolLM2-360M-Instruct',
+	revision: 'a10cc15',
+	root: INSTRUCT_360M_ROOT,
+	files: INSTRUCT_FILES,
+	digests: new Map([
+		['model.safetensors', INSTRUCT_360M_DIGEST],
+		['tokenizer_config.json', INSTRUCT_SETTINGS_DIGEST],
+	]),
+})
+
+/**
+ * Holds the SHA-256 of the 725,553,216-byte base `importBase` writes from the pinned
+ * SmolLM2-360M-Instruct checkpoint with its `tokenizer_config.json`: the file every 360M reading
+ * loads, on Node and in Chromium.
+ */
+export const INSTRUCT_360M_BASE_DIGEST =
+	'79023712387a8f94ac3ab35d8cb7c2d5c651a542e42db6937499957549eceb8d'
+
 /** Holds the share of a recorded speed below which a service reading fails, per the plan's § Design. */
 export const SPEED_FLOOR = 0.8
 
@@ -149,6 +192,35 @@ export const SPEED_FLOOR = 0.8
 export const SPEED_READINGS: readonly RecordedSpeed[] = Object.freeze([
 	{ strict: true, rate: 35.7, prefill: 3826.0, first: 133.1 },
 	{ strict: false, rate: 32.6, prefill: 3794.2, first: 145.2 },
+])
+
+/**
+ * Holds the speeds the speed shape read on SmolLM2-360M-Instruct over 15 Node workers on the host
+ * `SPEED_READINGS` names, in the strict and the fast mode: for each measure, the slowest median of
+ * three solo runs on Node 22.23.5 on 2026-11-21, rounded to one decimal.
+ */
+export const INSTRUCT_360M_SPEED_READINGS: readonly RecordedSpeed[] = Object.freeze([
+	{ strict: true, rate: 17.3, prefill: 8465.2, first: 359.9 },
+	{ strict: false, rate: 17.3, prefill: 6804.9, first: 280.3 },
+])
+
+/**
+ * Lists the Instruct checkpoints the service readings run, SmolLM2-135M-Instruct then the larger
+ * SmolLM2-360M-Instruct, each with its directory, its base digest, and its recorded speeds.
+ */
+export const INSTRUCT_MODELS: readonly InstructModel[] = Object.freeze([
+	{
+		name: 'SmolLM2-135M-Instruct',
+		root: INSTRUCT_ROOT,
+		digest: INSTRUCT_BASE_DIGEST,
+		speeds: SPEED_READINGS,
+	},
+	{
+		name: 'SmolLM2-360M-Instruct',
+		root: INSTRUCT_360M_ROOT,
+		digest: INSTRUCT_360M_BASE_DIGEST,
+		speeds: INSTRUCT_360M_SPEED_READINGS,
+	},
 ])
 
 /**

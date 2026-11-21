@@ -18,8 +18,7 @@ import {
 	SPEED_TEXT,
 } from '../setup.js'
 import {
-	INSTRUCT_BASE_DIGEST,
-	INSTRUCT_ROOT,
+	INSTRUCT_MODELS,
 	readCheckpointFiles,
 	readModelFiles,
 	SERVICE_EXECUTORS,
@@ -82,13 +81,12 @@ describe('the forward on SmolLM2-135M over 15 Node workers', async () => {
 	})
 })
 
-// C1 on the checkpoint the exit criterion reads: a predict that reuses the cached prefix, after an
+// C1 on each checkpoint the exit criterion reads: a predict that reuses the cached prefix, after an
 // extension or a divergence of the cached sequence, gives the logits a predict on a fresh backbone
 // gives, bit for bit in the strict mode.
-describe.each(SERVICE_EXECUTORS)(
-	'predict on SmolLM2-135M-Instruct in the strict mode, %s',
-	async (_label, create) => {
-		const files = await readCheckpointFiles(INSTRUCT_ROOT)
+describe.each(INSTRUCT_MODELS)('predict on $name in the strict mode', (model) => {
+	describe.each(SERVICE_EXECUTORS)('%s', async (_label, create) => {
+		const files = await readCheckpointFiles(model.root)
 		const base = importBase(files.weights, files.tokenizer, files.config, files.settings)
 		const backbone = await createBackbone(new MemorySource(base), {
 			executor: create(),
@@ -99,7 +97,7 @@ describe.each(SERVICE_EXECUTORS)(
 		afterAll(() => backbone.destroy())
 
 		it('loads the pinned Instruct file in the strict mode', () => {
-			expect([backbone.digest, backbone.strict]).toStrictEqual([INSTRUCT_BASE_DIGEST, true])
+			expect([backbone.digest, backbone.strict]).toStrictEqual([model.digest, true])
 			expect(tokens.length).toBeGreaterThan(41)
 		})
 
@@ -134,5 +132,5 @@ describe.each(SERVICE_EXECUTORS)(
 			expect(matchesBits(logits, await fresh.predict(divergence))).toBe(true)
 			expect(matchesBits(logits, cached)).toBe(false)
 		})
-	},
-)
+	})
+})
