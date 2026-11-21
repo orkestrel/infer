@@ -7,17 +7,9 @@ decisions and text generation for the Llama family and for Qwen3.5, from compres
 GGUF files, at full strength on a server and in a browser, each on its own and the two together.
 `@orkestrel/train`'s `ROADMAP.md` carries the training half. Every item holds `.orkestrel/learn/tenets.md`.
 
-- **2.** Generate text on the Llama family: streaming, one token at a time, over a key-value cache.
-  Include sampling (greedy, temperature, top-k, and top-p) that repeats exactly under a seed, the chat
-  template the GGUF file carries, and stop rules. Start on SmolLM2-135M, then prove one larger
-  Llama-family base. Close when:
-  - on the same GGUF file, learn's next token agrees with Ollama's (a dedicated CPU daemon, never port 11434) on a sealed prompt set, read with the prompt forced;
-  - Node and Chromium write identical tokens under one seed;
-  - tokens per second on Node and in Chromium are measured, and that reading becomes the item's bar;
-  - a real consumer streams generated text in-process.
 - **3.** Read compressed GGUF files: `Q8_0`, and the 4-bit formats Ollama ships for the fleet's
   `qwen3.5:*-q4` tags. Close when learn loads Ollama's own files and agrees with Ollama on them, as
-  item 2 reads agreement.
+  `guides/learn.md` § Agreement with Ollama reads agreement.
 - **4.** Run Qwen3.5's text model, 0.8B first, then 2B and 4B: Gated DeltaNet layers, gated full
   attention with partial rotary, and the `Split` pre-tokenizer
   (`.orkestrel/learn/research/qwen.md`). It covers decisions
@@ -25,7 +17,10 @@ GGUF files, at full strength on a server and in a browser, each on its own and t
   learn agrees with Ollama on the same files, a Qwen3.5 decision head is read against SmolLM2's on a
   sealed set, and a judge call at the admitted limit meets its latency bar. Read the memory study's
   formal-record corrections on a fresh sealed study-register set against `tev1`: SmolLM2's heads
-  missed them (`713e0af`).
+  missed them (`713e0af`). Qwen3.5-0.8B's weights, widened to F32, pass 2³¹ bytes. A probe read on
+  2026-11-20 that the compiled kernels give identical bits up to byte 4,294,966,527 of one 4 GiB
+  shared memory, serially and on 15 threads, in Node and in an isolated page, and that a planted
+  address fault disagrees; make it a test before the first model past 2³¹ bytes runs.
 - **5.** Bring each host to full strength, on its own and together:
   - **Browser:** WebGPU kernels in WGSL (TypeGPU waits for the user's word), the base file cached
     through `@orkestrel/indexeddb`, and load and generation progress through `@orkestrel/emitter`.
@@ -66,9 +61,12 @@ Items 8 onward open on their trigger, not in sequence.
   learn's `joinBytes` and `@orkestrel/browser`'s `concatBytes` with it.
 - **14.** When a runtime package owns digests, share one SHA-256 pattern with scaffold's
   `DIGEST_PATTERN`, and replace learn's `SHA256_PATTERN` with it.
-- **15.** At the next sealed read, run it as a Study through `@orkestrel/study`, sealing the evidence and
-  grading it separately, in place of the hand-built seal and digest steps the decision model's reads
-  used.
+- **15.** Item 2's agreement read ran as a Study through `@orkestrel/study` (2026-11-21), but kept a
+  hand-built set digest. At the next sealed read, take the set's digest from `@orkestrel/study` in
+  place of the hand-built one, after a probe proves the two equal on item 2's sealed set. At the next
+  `@orkestrel/study` pass, fix the three defects item 2 met: its keyed replay re-verifies the whole
+  sealed result for each trial, which is too slow at 336 trials; its loader refuses `worker_threads`;
+  and `@orkestrel/study/server` imports `@orkestrel/agent` statically.
 - **16.** When a second package renders chat templates (likely item 4's Qwen3.5 templates, or
   `@orkestrel/train`'s fine-tuning item), move learn's Jinja subset into `@orkestrel/template`, by the
   user's direction of 2026-11-20. Template becomes a template language in the shape of
@@ -76,3 +74,13 @@ Items 8 onward open on their trigger, not in sequence.
   of that tree, with nodes that interoperate with theirs, so a section of a chat response can be placed
   into a tree and rendered later. Keep today's `{{name}}` fill working for `@orkestrel/interpret` and
   `@orkestrel/scaffold`. Start from `.orkestrel/learn/research/template.md`, the fleet survey the user asked for.
+  Read the moved engine against a second Jinja engine that runs without Python, such as llama.cpp's:
+  item 2's audit (2026-11-21) could check the subset only against references derived by hand from
+  Jinja's documented semantics.
+- **17.** At the next `@orkestrel/test` pass, add a host-load reader to its server face, reading the
+  CPU busy share and free memory over a measurement, so every speed reading reports the host's other
+  load from one shared reader, as `.claude/rules/quality.md` § Performance asks. Item 2's speed
+  probes built five copies of one.
+- **18.** When a second package streams text from token bytes, or draws from logits, move learn's
+  text assembly (`buildCompletion`, `computeStopHoldback`, and `isStop`) or its sampler out of learn,
+  after `@orkestrel/codec`. A new package for them is the user's call.
