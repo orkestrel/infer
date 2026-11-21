@@ -1,18 +1,18 @@
 import type { ThreadHostInterface, ThreadHostOptions, ThreadProgram, ThreadSetup } from '@src/core'
 import {
+	buildThreadMessage,
 	checkIsolation,
+	checkStart,
 	checkThreadFault,
 	checkThreadProgram,
+	checkThreadReply,
 	createThreadDeadline,
 	createThreadStatus,
 	LearnError,
-	matchesReady,
-	rejectOnAbort,
-	renderThreadFault,
+	raceThreadStart,
 	resolveThreadSize,
 	resolveThreadTimeout,
 	THREAD_STATUS_SLOTS,
-	wrapThreadError,
 } from '@src/core'
 import { WEB_THREAD_BOOTSTRAP } from '../constants.js'
 import { watchThreadWorker } from '../helpers.js'
@@ -80,14 +80,7 @@ export class WebThreadHost implements ThreadHostInterface {
 	 * @param signal - Cancels the start; it then rejects with the `ABORT` code
 	 */
 	async start(program: ThreadProgram, setup: ThreadSetup, signal?: AbortSignal): Promise<void> {
-		if (this.#destroyed) {
-			throw new LearnError('The thread host has been destroyed.', { code: 'DESTROYED' })
-		}
-		if (this.#started !== undefined) {
-			throw new LearnError('The thread host has already started; destroy it and create another.', {
-				code: 'ARGUMENT',
-			})
-		}
+		checkStart(this.#destroyed, this.#started !== undefined, 'The thread host')
 		checkThreadProgram(program)
 		const deadline = createThreadDeadline(this.#timeout, signal)
 		checkIsolation(
@@ -100,23 +93,19 @@ export class WebThreadHost implements ThreadHostInterface {
 		const workers = Array.from({ length: this.#size }, () => new Worker(url))
 		this.#started = { workers, status }
 		for (const [index, worker] of workers.entries()) watchThreadWorker(worker, status, index)
-		const scope = new AbortController()
-		deadline.start()
 		try {
-			await Promise.race([
-				Promise.all(
-					workers.map((worker, index) => this.#ready(worker, setup, status, index, scope.signal)),
-				),
-				rejectOnAbort(deadline.signal, scope.signal),
-				...(signal === undefined ? [] : [rejectOnAbort(signal, scope.signal)]),
-			])
-		} catch (error) {
-			const failure = wrapThreadError(error, signal, deadline.expired ? this.#timeout : undefined)
-			for (const worker of workers) worker.terminate()
-			throw failure
+			await raceThreadStart(
+				(scope) =>
+					Promise.all(
+						workers.map((worker, index) => this.#ready(worker, setup, status, index, scope)),
+					),
+				() => {
+					for (const worker of workers) worker.terminate()
+				},
+				deadline,
+				signal,
+			)
 		} finally {
-			deadline.clear()
-			scope.abort()
 			URL.revokeObjectURL(url)
 		}
 	}
@@ -158,30 +147,20 @@ export class WebThreadHost implements ThreadHostInterface {
 	}
 
 	// Posts one worker its setup and the host's status buffer, and resolves on its ready reply,
-	// rejecting on a failure reply, an error event, an unreadable reply, or the scope's end.
-	#ready(
+	// rejecting on a failure reply, an error event, or an unreadable reply; it never settles after
+	// the scope ends.
+	async #ready(
 		worker: Worker,
 		setup: ThreadSetup,
 		status: Int32Array<SharedArrayBuffer>,
 		index: number,
 		signal: AbortSignal,
 	): Promise<void> {
-		return new Promise((resolve, reject) => {
-			worker.addEventListener(
-				'message',
-				(event: MessageEvent<unknown>) => {
-					if (matchesReady(event.data)) resolve()
-					else {
-						reject(
-							new LearnError(
-								`Worker thread ${index} failed to start: ${renderThreadFault(event.data)}`,
-								{ code: 'THREAD', context: { worker: index } },
-							),
-						)
-					}
-				},
-				{ once: true, signal },
-			)
+		const reply = await new Promise<unknown>((resolve, reject) => {
+			worker.addEventListener('message', (event: MessageEvent<unknown>) => resolve(event.data), {
+				once: true,
+				signal,
+			})
 			worker.addEventListener(
 				'error',
 				(event: ErrorEvent) => {
@@ -206,7 +185,8 @@ export class WebThreadHost implements ThreadHostInterface {
 				},
 				{ once: true, signal },
 			)
-			worker.postMessage({ setup: { ...setup, index, size: this.#size }, status: status.buffer })
+			worker.postMessage(buildThreadMessage(setup, index, this.#size, status))
 		})
+		checkThreadReply(reply, index)
 	}
 }

@@ -15,6 +15,7 @@ import { LLAMA_TENSORS } from '../constants.js'
 import { LearnError } from '../errors.js'
 import {
 	checkBackboneOptions,
+	checkDestroyed,
 	checkForward,
 	checkGeneration,
 	checkSignal,
@@ -223,9 +224,7 @@ export class Backbone implements BackboneInterface {
 	}
 
 	#check(signal: AbortSignal | undefined, subject = 'The forward'): void {
-		if (this.#destroyed) {
-			throw new LearnError('The backbone has been destroyed.', { code: 'DESTROYED' })
-		}
+		checkDestroyed(this.#destroyed, 'The backbone')
 		checkSignal(signal, subject)
 	}
 

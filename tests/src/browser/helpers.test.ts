@@ -1,6 +1,14 @@
 import { createRecorder, waitForCondition } from '@orkestrel/test'
 import { THREAD_STATUS_SLOTS } from '@src/core'
-import { buildRangeHeaders, readResponseBytes, requestRange, watchThreadWorker } from '@src/browser'
+import {
+	buildRangeHeaders,
+	createHTTPSource,
+	HTTPSource,
+	readResponseBytes,
+	renderRangeResponse,
+	requestRange,
+	watchThreadWorker,
+} from '@src/browser'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { createRangeFetch } from '../../setup.js'
 
@@ -93,5 +101,43 @@ describe('browser range helpers', () => {
 		const response = new Response('body')
 		await response.text()
 		await expect(readResponseBytes(response)).rejects.toMatchObject({ code: 'SOURCE' })
+	})
+})
+
+describe('renderRangeResponse', () => {
+	it('renders the status and the quoted Content-Range, null when the response carries none', () => {
+		expect(renderRangeResponse(new Response(null, { status: 200 }))).toBe(
+			'status 200 and Content-Range "null"',
+		)
+		expect(
+			renderRangeResponse(
+				new Response(null, { status: 206, headers: { 'content-range': 'bytes 0-0/100' } }),
+			),
+		).toBe('status 206 and Content-Range "bytes 0-0/100"')
+		expect(
+			renderRangeResponse(
+				new Response(null, {
+					status: 206,
+					headers: { 'content-range': `bytes ${'9'.repeat(80)}` },
+				}),
+			),
+		).toBe(`status 206 and Content-Range "bytes ${'9'.repeat(57)}…"`)
+	})
+
+	it('words the refusals of the source factory and of a read alike', async () => {
+		const bytes = Uint8Array.from({ length: 100 }, (_, index) => index)
+		const { fetch } = createRangeFetch(bytes, { skew: 1 })
+		await expect(createHTTPSource('https://models.test/a', { fetch })).rejects.toMatchObject({
+			code: 'SOURCE',
+			message:
+				'The server at "https://models.test/a" answered a one-byte range request with status 206 and Content-Range "bytes 1-1/100"; a byte source needs 206 with a readable Content-Range, exposed to a cross-origin page.',
+		})
+		await expect(
+			new HTTPSource('https://models.test/a', { size: 100, fetch }).read(10, 5),
+		).rejects.toMatchObject({
+			code: 'SOURCE',
+			message:
+				'The server answered the range 10-14 of "https://models.test/a" with status 206 and Content-Range "bytes 11-15/100"; a read admits 206 with exactly bytes 10-14/100.',
+		})
 	})
 })

@@ -2,8 +2,8 @@ import type { ThreadHostInterface, ThreadHostOptions } from '@src/core'
 import type { HTTPSourceInput } from './types.js'
 import { checkSignal, LearnError, renderQuoted } from '@src/core'
 import { WebThreadHost } from './hosts/WebThreadHost.js'
-import { buildRangeHeaders, requestRange } from './helpers.js'
-import { parseContentRange } from './parsers.js'
+import { buildRangeHeaders, renderRangeResponse, requestRange } from './helpers.js'
+import { parseRangeResponse } from './parsers.js'
 import { HTTPSource } from './sources/HTTPSource.js'
 
 /**
@@ -42,12 +42,12 @@ export async function createHTTPSource(
 		signal,
 	)
 	await response.body?.cancel()
-	const range = parseContentRange(response.headers.get('content-range'))
-	if (response.status !== 206 || range === undefined || range[0] !== 0) {
+	const range = parseRangeResponse(response)
+	if (range === undefined || range[0] !== 0) {
 		throw new LearnError(
 			response.status === 200
 				? `The server at ${renderQuoted(address)} ignores range requests; a byte source reads ranges.`
-				: `The server at ${renderQuoted(address)} answered a one-byte range request with status ${response.status} and Content-Range ${renderQuoted(String(response.headers.get('content-range')))}; a byte source needs 206 with a readable Content-Range, exposed to a cross-origin page.`,
+				: `The server at ${renderQuoted(address)} answered a one-byte range request with ${renderRangeResponse(response)}; a byte source needs 206 with a readable Content-Range, exposed to a cross-origin page.`,
 			{ code: 'SOURCE', context: { url: address, status: response.status } },
 		)
 	}

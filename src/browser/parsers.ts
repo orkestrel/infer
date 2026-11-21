@@ -23,3 +23,24 @@ export function parseContentRange(
 	if (![first, last, size].every((number) => Number.isSafeInteger(number))) return undefined
 	return first <= last && last < size ? [first, last, size] : undefined
 }
+
+/**
+ * Parses the satisfied range a byte-range response answers with: its `Content-Range`, read as
+ * `parseContentRange` reads it, when its status is `206`.
+ *
+ * @param response - The response
+ * @returns The first byte, the last byte, and the file's length, or undefined when the status is not
+ * `206` or the header is absent, malformed, or names a range outside the length
+ *
+ * @example
+ * ```ts
+ * parseRangeResponse(new Response(null, { status: 206, headers: { 'content-range': 'bytes 0-0/100' } })) // [0, 0, 100]
+ * ```
+ */
+export function parseRangeResponse(
+	response: Response,
+): readonly [first: number, last: number, size: number] | undefined {
+	return response.status === 206
+		? parseContentRange(response.headers.get('content-range'))
+		: undefined
+}

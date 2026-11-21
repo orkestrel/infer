@@ -1,8 +1,13 @@
 import type { ByteSourceInterface } from '@src/core'
 import type { HTTPSourceOptions } from '../types.js'
 import { checkRead, checkSignal, LearnError, renderQuoted } from '@src/core'
-import { buildRangeHeaders, readResponseBytes, requestRange } from '../helpers.js'
-import { parseContentRange } from '../parsers.js'
+import {
+	buildRangeHeaders,
+	readResponseBytes,
+	renderRangeResponse,
+	requestRange,
+} from '../helpers.js'
+import { parseRangeResponse } from '../parsers.js'
 
 /**
  * Reads a model file over HTTP, one byte-range request per read.
@@ -75,9 +80,8 @@ export class HTTPSource implements ByteSourceInterface {
 			buildRangeHeaders(this.#headers, offset, last),
 			signal,
 		)
-		const range = parseContentRange(response.headers.get('content-range'))
+		const range = parseRangeResponse(response)
 		if (
-			response.status !== 206 ||
 			range === undefined ||
 			range[0] !== offset ||
 			range[1] !== last ||
@@ -85,7 +89,7 @@ export class HTTPSource implements ByteSourceInterface {
 		) {
 			await response.body?.cancel()
 			throw new LearnError(
-				`The server answered the range ${offset}-${last} of ${renderQuoted(this.#url)} with status ${response.status} and Content-Range ${renderQuoted(String(response.headers.get('content-range')))}; a read admits 206 with exactly bytes ${offset}-${last}/${this.#size}.`,
+				`The server answered the range ${offset}-${last} of ${renderQuoted(this.#url)} with ${renderRangeResponse(response)}; a read admits 206 with exactly bytes ${offset}-${last}/${this.#size}.`,
 				{ code: 'SOURCE', context: { offset, length, status: response.status } },
 			)
 		}

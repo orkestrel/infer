@@ -27,6 +27,7 @@ import type {
 	ChatTemplateScope,
 	ChatTemplateToken,
 	ChatTemplateValue,
+	CheckFault,
 	CheckpointTensor,
 	CompletionResult,
 	Digest,
@@ -49,6 +50,8 @@ import type {
 	MemoryLayout,
 	MultiplyCommand,
 	SamplerOptions,
+	ThreadMessage,
+	ThreadSetup,
 	TokenizerInterface,
 } from './types.js'
 import {
@@ -72,6 +75,7 @@ import {
 	parseJSON,
 	truncateFaultText,
 } from '@orkestrel/contract'
+import type { TimeoutInterface } from '@orkestrel/timeout'
 import { isTimeoutDuration, MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import {
 	GGUF_ALIGNMENT,
@@ -170,6 +174,71 @@ import {
  */
 export function renderQuoted(text: string): string {
 	return JSON.stringify(truncateFaultText(text, 64))
+}
+
+/**
+ * Renders a value a refusal expects to be a number: a number as `String` writes it, and any other
+ * value as `of type` followed by its `typeof` name.
+ *
+ * @param value - The refused value
+ * @returns The rendered value
+ *
+ * @example
+ * ```ts
+ * renderNumber(0) // '0'
+ * renderNumber('7') // 'of type string'
+ * ```
+ */
+export function renderNumber(value: unknown): string {
+	return isNumber(value) ? String(value) : `of type ${typeof value}`
+}
+
+/**
+ * Refuses with the `ARGUMENT` code when a row of a fault table fails, naming every failing row in
+ * one refusal.
+ *
+ * @remarks
+ * It joins the `fault` texts of the failing rows, in table order, with `; `, and passes them to
+ * `render`, which returns the whole message. The error's `context` holds every member of each
+ * failing row's `detail`, in table order. A table whose rows all pass returns.
+ *
+ * @param faults - The fault table
+ * @param render - Builds the refusal's message from the joined fault texts
+ *
+ * @example
+ * ```ts
+ * checkFaults([[{ limit: 0 }, false, 'its limit is 0']], (named) => `A run refuses: ${named}.`) // throws a LearnError with the ARGUMENT code
+ * ```
+ */
+export function checkFaults(
+	faults: readonly CheckFault[],
+	render: (named: string) => string,
+): void {
+	const found = faults.filter(([, valid]) => !valid)
+	if (found.length === 0) return
+	throw new LearnError(render(found.map(([, , fault]) => fault).join('; ')), {
+		code: 'ARGUMENT',
+		context: Object.fromEntries(found.flatMap(([detail]) => Object.entries(detail))),
+	})
+}
+
+/**
+ * Builds the fault-table row of a token cap, which passes when it is absent or a positive integer.
+ *
+ * @param limit - The cap's value, or undefined when absent
+ * @returns The row, whose `detail` holds `limit`
+ *
+ * @example
+ * ```ts
+ * buildLimitFault(0) // [{ limit: 0 }, false, 'its limit is 0, not a positive integer']
+ * ```
+ */
+export function buildLimitFault(limit: unknown): CheckFault {
+	return [
+		{ limit },
+		limit === undefined || isPositiveInteger(limit),
+		`its limit is ${renderNumber(limit)}, not a positive integer`,
+	]
 }
 
 /**
@@ -935,6 +1004,35 @@ export async function readGGUF(
 }
 
 /**
+ * Reads a whole GGUF file through a byte source, digests it, and reads its header.
+ *
+ * @remarks
+ * It reads every byte, computes the digest through `digestBytes`, refuses with the `ABORT` code,
+ * naming `subject`, when the signal aborted during the read or the digest, and then reads the header
+ * through `readGGUFHeader`. It rejects as the source, `digestBytes`, and `readGGUFHeader` refuse.
+ *
+ * @param source - The file's bytes
+ * @param subject - What the read serves, named in an abort's message
+ * @param signal - Cancels the read; it then rejects with the `ABORT` code
+ * @returns The file's bytes, its digest, and its header
+ *
+ * @example
+ * ```ts
+ * const [bytes, digest, header] = await readGGUFFile(new MemorySource(base), 'The base load')
+ * ```
+ */
+export async function readGGUFFile(
+	source: ByteSourceInterface,
+	subject: string,
+	signal?: AbortSignal,
+): Promise<readonly [bytes: Uint8Array<ArrayBuffer>, digest: Digest, header: GGUFHeader]> {
+	const bytes = await source.read(0, source.size, signal)
+	const digest = await digestBytes(bytes)
+	checkSignal(signal, subject)
+	return [bytes, digest, readGGUFHeader(bytes)]
+}
+
+/**
  * Widens one IEEE 754 half-precision value to a JavaScript number.
  *
  * @param bits - The value's 16 bits
@@ -1275,6 +1373,33 @@ export function encodeGGUFTensor(tensor: GGUFTensor): Uint8Array<ArrayBuffer> {
 }
 
 /**
+ * Finds the first tensor, in data order, whose data begins before the data of the tensor before it
+ * ends.
+ *
+ * @remarks
+ * It orders the tensors by `offset` with a stable sort, so tensors at one offset keep their order,
+ * and reads each tensor's data length through `computeTensorBytes`.
+ *
+ * @param tensors - The tensor records
+ * @returns The overlapping tensor, or undefined when no two tensors' data overlap
+ *
+ * @example
+ * ```ts
+ * findTensorOverlap([
+ * 	{ name: 'a', dimensions: [4], format: 'F32', offset: 0 },
+ * 	{ name: 'b', dimensions: [4], format: 'F32', offset: 8 },
+ * ])?.name // 'b'
+ * ```
+ */
+export function findTensorOverlap(tensors: readonly GGUFTensor[]): GGUFTensor | undefined {
+	const ordered = tensors.toSorted((one, two) => one.offset - two.offset)
+	return ordered.find((tensor, index) => {
+		const prior = ordered[index - 1]
+		return prior !== undefined && prior.offset + computeTensorBytes(prior) > tensor.offset
+	})
+}
+
+/**
  * Checks the tensor records a GGUF file will carry against the data they index.
  *
  * @remarks
@@ -1321,11 +1446,7 @@ export function checkGGUFTensors(
 			},
 		)
 	}
-	const ordered = tensors.toSorted((one, two) => one.offset - two.offset)
-	const overlap = ordered.find((tensor, index) => {
-		const prior = ordered[index - 1]
-		return prior !== undefined && prior.offset + computeTensorBytes(prior) > tensor.offset
-	})
+	const overlap = findTensorOverlap(tensors)
 	if (overlap !== undefined) {
 		throw new LearnError(
 			`The tensor ${renderQuoted(overlap.name)} overlaps the tensor before it.`,
@@ -2316,11 +2437,7 @@ export function readSafetensors(
 	const tensors = Object.entries(json)
 		.filter(([name]) => name !== '__metadata__')
 		.map(([name, entry]) => readSafetensorsEntry(name, entry, available))
-	const ordered = tensors.toSorted((one, two) => one.offset - two.offset)
-	const overlap = ordered.find((tensor, index) => {
-		const prior = ordered[index - 1]
-		return prior !== undefined && prior.offset + computeTensorBytes(prior) > tensor.offset
-	})
+	const overlap = findTensorOverlap(tensors)
 	if (overlap !== undefined) {
 		throw new LearnError(
 			`The safetensors entry ${renderQuoted(overlap.name)} overlaps the entry before it.`,
@@ -2531,6 +2648,23 @@ export function dropTensors(
 }
 
 /**
+ * Checks whether two extent lists hold the same extents in the same order.
+ *
+ * @param one - One extent list, innermost first
+ * @param two - The other extent list, innermost first
+ * @returns True if both lists have one length and equal extents at every index; false otherwise
+ *
+ * @example
+ * ```ts
+ * matchesExtents([576, 49152], [576, 49152]) // true
+ * matchesExtents([576], [576, 1]) // false
+ * ```
+ */
+export function matchesExtents(one: readonly number[], two: readonly number[]): boolean {
+	return one.length === two.length && one.every((extent, index) => extent === two[index])
+}
+
+/**
  * Checks whether two checkpoint tensors hold the same values at the same extents.
  *
  * @remarks
@@ -2549,12 +2683,7 @@ export function dropTensors(
  * ```
  */
 export function matchesTensor(one: CheckpointTensor, two: CheckpointTensor): boolean {
-	if (
-		one.dimensions.length !== two.dimensions.length ||
-		one.dimensions.some((extent, index) => extent !== two.dimensions[index])
-	) {
-		return false
-	}
+	if (!matchesExtents(one.dimensions, two.dimensions)) return false
 	if (one.format === two.format) {
 		return (
 			one.bytes.length === two.bytes.length &&
@@ -2888,8 +3017,7 @@ export function importTensors(
 			)
 		}
 		if (
-			tensor.dimensions.length !== dimensions.length ||
-			tensor.dimensions.some((extent, index) => extent !== dimensions[index]) ||
+			!matchesExtents(tensor.dimensions, dimensions) ||
 			tensor.bytes.length !== computeElements(dimensions) * GGUF_ELEMENT_BYTES[tensor.format]
 		) {
 			throw new LearnError(
@@ -4600,28 +4728,65 @@ export function computeDraw(probabilities: Float64Array, value: number): number 
  * ```
  */
 export function checkSamplerOptions(options: SamplerOptions): void {
-	const faults = (
+	const { temperature, topK, topP, seed } = options
+	checkFaults(
 		[
 			[
-				'temperature',
-				options.temperature,
-				isTemperature(options.temperature),
-				'a finite number of at least 0',
+				{ temperature },
+				temperature === undefined || isTemperature(temperature),
+				`temperature is ${renderNumber(temperature)}, not a finite number of at least 0`,
 			],
-			['topK', options.topK, isPositiveInteger(options.topK), 'a positive integer'],
-			['topP', options.topP, isTopP(options.topP), 'a number above 0 and at most 1'],
-			['seed', options.seed, isSeed(options.seed), `an integer from 0 to ${SEED_LIMIT}`],
-		] as const
-	).filter(([, value, valid]) => value !== undefined && !valid)
-	if (faults.length === 0) return
-	const named = faults.map(
-		([key, value, , expected]) =>
-			`${key} is ${isNumber(value) ? String(value) : `of type ${typeof value}`}, not ${expected}`,
+			[
+				{ topK },
+				topK === undefined || isPositiveInteger(topK),
+				`topK is ${renderNumber(topK)}, not a positive integer`,
+			],
+			[
+				{ topP },
+				topP === undefined || isTopP(topP),
+				`topP is ${renderNumber(topP)}, not a number above 0 and at most 1`,
+			],
+			[
+				{ seed },
+				seed === undefined || isSeed(seed),
+				`seed is ${renderNumber(seed)}, not an integer from 0 to ${SEED_LIMIT}`,
+			],
+		],
+		(named) => `A sampler refuses its options: ${named}.`,
 	)
-	throw new LearnError(`A sampler refuses its options: ${named.join('; ')}.`, {
-		code: 'ARGUMENT',
-		context: Object.fromEntries(faults.map(([key, value]) => [key, value])),
-	})
+}
+
+/**
+ * Computes the dot product of two runs of a 32-bit float view, summed in double precision from 0 in
+ * index order.
+ *
+ * @remarks
+ * Each product multiplies the element of the `left` run by the element of the `right` run, in that
+ * order, and an index past the view reads as 0. The reference kernels `multiplyRows` and
+ * `attendRows` read every row product through it, so their sums keep one order.
+ *
+ * @param view - The elements
+ * @param left - The first element of one run
+ * @param right - The first element of the other run
+ * @param length - The number of elements in each run
+ * @returns The sum, in double precision
+ *
+ * @example
+ * ```ts
+ * computeDot(Float32Array.of(1, 2, 3, 4), 0, 2, 2) // 11
+ * ```
+ */
+export function computeDot(
+	view: Float32Array,
+	left: number,
+	right: number,
+	length: number,
+): number {
+	let sum = 0
+	for (let index = 0; index < length; index += 1) {
+		sum += (view[left + index] ?? 0) * (view[right + index] ?? 0)
+	}
+	return sum
 }
 
 /**
@@ -4659,12 +4824,7 @@ export function multiplyRows(
 	for (let token = 0; token < count; token += 1) {
 		const vector = source + token * columns
 		for (let row = start; row < end; row += 1) {
-			const offset = matrix + row * columns
-			let sum = 0
-			for (let column = 0; column < reach; column += 1) {
-				sum += (view[offset + column] ?? 0) * (view[vector + column] ?? 0)
-			}
-			view[target + token * rows + row] = sum
+			view[target + token * rows + row] = computeDot(view, matrix + row * columns, vector, reach)
 		}
 	}
 }
@@ -4718,12 +4878,7 @@ export function attendRows(
 		const target = output / 4 + token * dimension + index * head
 		const scores = new Float64Array(past + token + 1)
 		for (let position = 0; position < scores.length; position += 1) {
-			const row = key + position * span
-			let dot = 0
-			for (let lane = 0; lane < head; lane += 1) {
-				dot += (view[query + lane] ?? 0) * (view[row + lane] ?? 0)
-			}
-			scores[position] = dot * scale
+			scores[position] = computeDot(view, query, key + position * span, head) * scale
 		}
 		const weights = computeMasses(scores, strict)
 		const mass = weights.reduce((total, weight) => total + weight, 0)
@@ -4978,7 +5133,7 @@ export function checkBackboneOptions(options: BackboneOptions): void {
 	const { architecture, limit, memory } = context
 	const bytes = memory.buffer.byteLength
 	const needed = 4 * computeMemoryLength(architecture, limit)
-	const faults: ReadonlyArray<readonly [detail: LearnErrorContext, valid: boolean, fault: string]> =
+	checkFaults(
 		[
 			[
 				{ digest },
@@ -4996,15 +5151,8 @@ export function checkBackboneOptions(options: BackboneOptions): void {
 				!executor.shared || isSharedArrayBuffer(memory.buffer),
 				'the executor needs a shared memory, and the memory is not shared',
 			],
-		]
-	const found = faults.filter(([, valid]) => !valid)
-	if (found.length === 0) return
-	throw new LearnError(
-		`A backbone refuses its options: ${found.map(([, , fault]) => fault).join('; ')}.`,
-		{
-			code: 'ARGUMENT',
-			context: Object.fromEntries(found.flatMap(([detail]) => Object.entries(detail))),
-		},
+		],
+		(named) => `A backbone refuses its options: ${named}.`,
 	)
 }
 
@@ -5041,6 +5189,69 @@ export function checkSignal(signal: AbortSignal | undefined, subject: string): v
 	if (signal?.aborted === true) {
 		throw new LearnError(`${subject} was aborted.`, { code: 'ABORT', cause: signal.reason })
 	}
+}
+
+/**
+ * Refuses a call on an entity that has been destroyed, with the `DESTROYED` code.
+ *
+ * @param destroyed - If `true`, the entity has been destroyed and the call throws; if `false`, it
+ * returns
+ * @param subject - The entity, named in the message
+ *
+ * @example
+ * ```ts
+ * checkDestroyed(true, 'The executor') // throws a LearnError with the DESTROYED code
+ * ```
+ */
+export function checkDestroyed(destroyed: boolean, subject: string): void {
+	if (destroyed) throw new LearnError(`${subject} has been destroyed.`, { code: 'DESTROYED' })
+}
+
+/**
+ * Refuses to start an entity that has been destroyed, with the `DESTROYED` code, or that has already
+ * started, with the `ARGUMENT` code.
+ *
+ * @param destroyed - If `true`, the entity has been destroyed and the call throws as
+ * `checkDestroyed` states; if `false`, the started check follows
+ * @param started - If `true`, the entity has started and the call throws; if `false`, it returns
+ * @param subject - The entity, named in the message
+ *
+ * @example
+ * ```ts
+ * checkStart(false, true, 'The thread host') // throws a LearnError with the ARGUMENT code
+ * ```
+ */
+export function checkStart(destroyed: boolean, started: boolean, subject: string): void {
+	checkDestroyed(destroyed, subject)
+	if (started) {
+		throw new LearnError(`${subject} has already started; destroy it and create another.`, {
+			code: 'ARGUMENT',
+		})
+	}
+}
+
+/**
+ * Returns an executor's bound kernel, refusing an executor that has been destroyed with the
+ * `DESTROYED` code and one that has not started with the `ARGUMENT` code.
+ *
+ * @param kernel - The kernel the executor's start bound, or undefined before its start
+ * @param destroyed - If `true`, the executor has been destroyed and the call throws; if `false`, the
+ * started check follows
+ * @returns The kernel
+ *
+ * @example
+ * ```ts
+ * requireKernel(undefined, false) // throws a LearnError with the ARGUMENT code
+ * ```
+ */
+export function requireKernel<T>(kernel: T | undefined, destroyed: boolean): T {
+	checkDestroyed(destroyed, 'The executor')
+	if (kernel === undefined) {
+		throw new LearnError('The executor has not started; call start with a context first.', {
+			code: 'ARGUMENT',
+		})
+	}
+	return kernel
 }
 
 /**
@@ -5557,6 +5768,103 @@ export function wrapThreadError(
 }
 
 /**
+ * Builds the first message a thread host posts one worker: the setup with the worker's index and the
+ * host's size added, and the host's status buffer.
+ *
+ * @param setup - The setup the host's start received
+ * @param worker - The worker's index
+ * @param size - The host's size
+ * @param status - The host's status buffer, as `createThreadStatus` creates it
+ * @returns The message
+ *
+ * @example
+ * ```ts
+ * buildThreadMessage({ control }, 1, 2, status).setup // { control, index: 1, size: 2 }
+ * ```
+ */
+export function buildThreadMessage(
+	setup: ThreadSetup,
+	worker: number,
+	size: number,
+	status: Int32Array<SharedArrayBuffer>,
+): ThreadMessage {
+	return { setup: { ...setup, index: worker, size }, status: status.buffer }
+}
+
+/**
+ * Refuses a worker's first reply when it does not report the worker ready, with the `THREAD` code,
+ * the worker's index in `context.worker`, and the reason the reply gives.
+ *
+ * @remarks
+ * A reply passes as `matchesReady` reads it, and the message renders its reason through
+ * `renderThreadFault`.
+ *
+ * @param reply - The worker's first reply
+ * @param worker - The worker's index
+ *
+ * @example
+ * ```ts
+ * checkThreadReply({ error: 'LinkError: memory import' }, 2) // throws a LearnError with the THREAD code
+ * ```
+ */
+export function checkThreadReply(reply: unknown, worker: number): void {
+	if (matchesReady(reply)) return
+	throw new LearnError(`Worker thread ${worker} failed to start: ${renderThreadFault(reply)}`, {
+		code: 'THREAD',
+		context: { worker },
+	})
+}
+
+/**
+ * Races a thread host's start against its deadline and the caller's signal, and on a failure stops
+ * the workers and rejects with the failure `wrapThreadError` makes.
+ *
+ * @remarks
+ * It arms the deadline, then races `ready` against the deadline's signal and the caller's. On a
+ * failure it wraps the failure first, naming the deadline's `ms` when the deadline expired, then runs
+ * and awaits `stop`, then rejects. Either way it clears the deadline and aborts the scope it passed
+ * to `ready`, which removes every listener the race added.
+ *
+ * @param ready - Waits on every worker's ready reply, listening until the scope aborts
+ * @param stop - Terminates every worker the start created
+ * @param deadline - The start's unarmed deadline, as `createThreadDeadline` creates it
+ * @param signal - The caller's signal, or undefined when the start cannot be cancelled
+ *
+ * @example
+ * ```ts
+ * await raceThreadStart(
+ * 	(scope) => Promise.all(workers.map((worker) => once(worker, 'message', { signal: scope }))),
+ * 	() => Promise.allSettled(workers.map((worker) => worker.terminate())),
+ * 	createThreadDeadline(60_000, signal),
+ * 	signal,
+ * )
+ * ```
+ */
+export async function raceThreadStart(
+	ready: (scope: AbortSignal) => Promise<unknown>,
+	stop: () => unknown,
+	deadline: TimeoutInterface,
+	signal: AbortSignal | undefined,
+): Promise<void> {
+	const scope = new AbortController()
+	deadline.start()
+	try {
+		await Promise.race([
+			ready(scope.signal),
+			rejectOnAbort(deadline.signal, scope.signal),
+			...(signal === undefined ? [] : [rejectOnAbort(signal, scope.signal)]),
+		])
+	} catch (error) {
+		const failure = wrapThreadError(error, signal, deadline.expired ? deadline.ms : undefined)
+		await stop()
+		throw failure
+	} finally {
+		deadline.clear()
+		scope.abort()
+	}
+}
+
+/**
  * Computes where every region of the kernel memory sits for a decoder shape and a state limit.
  *
  * @remarks
@@ -5713,10 +6021,7 @@ export function readNamedTensor(
 			context: { name },
 		})
 	}
-	if (
-		tensor.dimensions.length !== dimensions.length ||
-		tensor.dimensions.some((extent, index) => extent !== dimensions[index])
-	) {
+	if (!matchesExtents(tensor.dimensions, dimensions)) {
 		throw new LearnError(
 			`The tensor ${renderQuoted(name)} has extents [${tensor.dimensions.join(', ')}]; the runtime reads [${dimensions.join(', ')}].`,
 			{ code: 'FORMAT', context: { name, dimensions: tensor.dimensions, expected: dimensions } },
@@ -5882,32 +6187,21 @@ export function checkGeneration(
 	const index = tokens.findIndex(
 		(token) => !Number.isSafeInteger(token) || token < 0 || token >= architecture.vocabulary,
 	)
-	const faults = (
+	checkFaults(
 		[
 			[
-				'tokens',
-				tokens.length,
+				{ tokens: tokens.length },
 				tokens.length > 0 && tokens.length < limit,
 				`its prompt holds ${tokens.length} tokens, not 1 to ${limit - 1}`,
 			],
 			[
-				'index',
-				index,
+				{ index },
 				index < 0,
 				`token ${index} of its prompt is no id of the ${architecture.vocabulary}-token vocabulary`,
 			],
-			[
-				'limit',
-				options.limit,
-				options.limit === undefined || isPositiveInteger(options.limit),
-				`its limit is ${isNumber(options.limit) ? String(options.limit) : `of type ${typeof options.limit}`}, not a positive integer`,
-			],
-		] as const
-	).filter(([, , valid]) => !valid)
-	if (faults.length === 0) return
-	throw new LearnError(
-		`A generation refuses its input: ${faults.map(([, , , fault]) => fault).join('; ')}.`,
-		{ code: 'ARGUMENT', context: Object.fromEntries(faults.map(([key, value]) => [key, value])) },
+			buildLimitFault(options.limit),
+		],
+		(named) => `A generation refuses its input: ${named}.`,
 	)
 }
 
@@ -7486,26 +7780,16 @@ export function resolveProviderSampler(options: SamplerOptions = {}): SamplerOpt
 export function checkProviderOptions(options: Pick<LearnProviderOptions, 'limit' | 'stop'>): void {
 	const stops = options.stop ?? []
 	const indices = stops.flatMap((stop, index) => (isStop(stop) ? [] : [index]))
-	const faults = (
+	checkFaults(
 		[
+			buildLimitFault(options.limit),
 			[
-				'limit',
-				options.limit,
-				options.limit === undefined || isPositiveInteger(options.limit),
-				`its limit is ${isNumber(options.limit) ? String(options.limit) : `of type ${typeof options.limit}`}, not a positive integer`,
-			],
-			[
-				'stop',
-				indices,
+				{ stop: indices },
 				indices.length === 0,
 				`its stop strings ${indices.map((index) => `${index}, ${renderQuoted(stops[index] ?? '')},`).join(' and ')} are not strings of at least one character in well-formed UTF-16`,
 			],
-		] as const
-	).filter(([, , valid]) => !valid)
-	if (faults.length === 0) return
-	throw new LearnError(
-		`A learn provider refuses its options: ${faults.map(([, , , fault]) => fault).join('; ')}.`,
-		{ code: 'ARGUMENT', context: Object.fromEntries(faults.map(([key, value]) => [key, value])) },
+		],
+		(named) => `A learn provider refuses its options: ${named}.`,
 	)
 }
 
@@ -7573,44 +7857,36 @@ export function checkProviderRequest(
 	const calls = messages.flatMap((message) =>
 		(message.calls?.length ?? 0) > 0 ? [message.id] : [],
 	)
-	const faults = (
+	checkFaults(
 		[
 			[
-				'tools',
-				names,
+				{ tools: names },
 				names.length === 0,
 				`tools advertises ${names.map((name) => renderQuoted(name)).join(', ')}, and learn calls no tool`,
 			],
 			[
-				'schema',
-				true,
+				{ schema: true },
 				options?.schema === undefined,
 				'options.schema asks for constrained decoding, which learn does not run',
 			],
 			[
-				'think',
-				true,
+				{ think: true },
 				options?.think !== true,
 				'options.think is true, and learn separates no reasoning',
 			],
 			[
-				'images',
-				images,
+				{ images },
 				images.length === 0,
 				`the messages ${images.map((id) => renderQuoted(id)).join(', ')} carry images, which learn does not read`,
 			],
 			[
-				'calls',
-				calls,
+				{ calls },
 				calls.length === 0,
 				`the messages ${calls.map((id) => renderQuoted(id)).join(', ')} carry tool calls, which learn does not replay`,
 			],
-		] as const
-	).filter(([, , valid]) => !valid)
-	if (faults.length === 0) return
-	throw new LearnError(
-		`A learn provider generates plain text and refuses its request: ${faults.map(([, , , fault]) => fault).join('; ')}. Send it without them.`,
-		{ code: 'ARGUMENT', context: Object.fromEntries(faults.map(([key, value]) => [key, value])) },
+		],
+		(named) =>
+			`A learn provider generates plain text and refuses its request: ${named}. Send it without them.`,
 	)
 }
 

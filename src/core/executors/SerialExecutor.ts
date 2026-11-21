@@ -5,8 +5,7 @@ import type {
 	GateCommand,
 	MultiplyCommand,
 } from '../types.js'
-import { LearnError } from '../errors.js'
-import { checkSignal } from '../helpers.js'
+import { checkSignal, checkStart, requireKernel } from '../helpers.js'
 import { Kernel } from '../kernels/Kernel.js'
 
 /**
@@ -43,12 +42,7 @@ export class SerialExecutor implements ExecutorInterface {
 	 * @param signal - Cancels the start; it then rejects with the `ABORT` code
 	 */
 	async start(context: ExecutorContext, signal?: AbortSignal): Promise<void> {
-		this.#check()
-		if (this.#kernel !== undefined) {
-			throw new LearnError('The executor has already started; destroy it and create another.', {
-				code: 'ARGUMENT',
-			})
-		}
+		checkStart(this.#destroyed, this.#kernel !== undefined, 'The executor')
 		checkSignal(signal, 'The executor start')
 		this.#kernel = new Kernel(context)
 	}
@@ -59,7 +53,7 @@ export class SerialExecutor implements ExecutorInterface {
 	 * @param command - The multiply to run
 	 */
 	multiply(command: MultiplyCommand): void {
-		this.#require().multiply(command, 0, command.rows)
+		requireKernel(this.#kernel, this.#destroyed).multiply(command, 0, command.rows)
 	}
 
 	/**
@@ -68,7 +62,7 @@ export class SerialExecutor implements ExecutorInterface {
 	 * @param command - The attention pass to run
 	 */
 	attend(command: AttendCommand): void {
-		const kernel = this.#require()
+		const kernel = requireKernel(this.#kernel, this.#destroyed)
 		kernel.attend(command, 0, command.count * kernel.context.architecture.queries)
 	}
 
@@ -78,29 +72,12 @@ export class SerialExecutor implements ExecutorInterface {
 	 * @param command - The gate to run
 	 */
 	gate(command: GateCommand): void {
-		this.#require().gate(command, 0, command.count * command.width)
+		requireKernel(this.#kernel, this.#destroyed).gate(command, 0, command.count * command.width)
 	}
 
 	/** Releases the kernel; a second call does nothing. */
 	async destroy(): Promise<void> {
 		this.#destroyed = true
 		this.#kernel = undefined
-	}
-
-	#check(): void {
-		if (this.#destroyed) {
-			throw new LearnError('The executor has been destroyed.', { code: 'DESTROYED' })
-		}
-	}
-
-	#require(): Kernel {
-		this.#check()
-		const kernel = this.#kernel
-		if (kernel === undefined) {
-			throw new LearnError('The executor has not started; call start with a context first.', {
-				code: 'ARGUMENT',
-			})
-		}
-		return kernel
 	}
 }

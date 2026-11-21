@@ -3,19 +3,19 @@ import { once } from 'node:events'
 import { availableParallelism } from 'node:os'
 import { Worker } from 'node:worker_threads'
 import {
+	buildThreadMessage,
+	checkStart,
 	checkThreadFault,
 	checkThreadProgram,
+	checkThreadReply,
 	createThreadDeadline,
 	createThreadStatus,
 	LearnError,
-	matchesReady,
+	raceThreadStart,
 	recordThreadFault,
-	rejectOnAbort,
-	renderThreadFault,
 	resolveThreadSize,
 	resolveThreadTimeout,
 	THREAD_STATUS_SLOTS,
-	wrapThreadError,
 } from '@src/core'
 import { NODE_THREAD_BOOTSTRAP } from '../constants.js'
 
@@ -83,14 +83,7 @@ export class NodeThreadHost implements ThreadHostInterface {
 	 * @param signal - Cancels the start; it then rejects with the `ABORT` code
 	 */
 	async start(program: ThreadProgram, setup: ThreadSetup, signal?: AbortSignal): Promise<void> {
-		if (this.#destroyed) {
-			throw new LearnError('The thread host has been destroyed.', { code: 'DESTROYED' })
-		}
-		if (this.#started !== undefined) {
-			throw new LearnError('The thread host has already started; destroy it and create another.', {
-				code: 'ARGUMENT',
-			})
-		}
+		checkStart(this.#destroyed, this.#started !== undefined, 'The thread host')
 		checkThreadProgram(program)
 		const deadline = createThreadDeadline(this.#timeout, signal)
 		const source = `${program.source}\n${NODE_THREAD_BOOTSTRAP}\n`
@@ -103,24 +96,15 @@ export class NodeThreadHost implements ThreadHostInterface {
 				if (code !== 0) recordThreadFault(status, index)
 			})
 		}
-		const scope = new AbortController()
-		deadline.start()
-		try {
-			await Promise.race([
+		await raceThreadStart(
+			(scope) =>
 				Promise.all(
-					workers.map((worker, index) => this.#ready(worker, setup, status, index, scope.signal)),
+					workers.map((worker, index) => this.#ready(worker, setup, status, index, scope)),
 				),
-				rejectOnAbort(deadline.signal, scope.signal),
-				...(signal === undefined ? [] : [rejectOnAbort(signal, scope.signal)]),
-			])
-		} catch (error) {
-			const failure = wrapThreadError(error, signal, deadline.expired ? this.#timeout : undefined)
-			await Promise.allSettled(workers.map((worker) => worker.terminate()))
-			throw failure
-		} finally {
-			deadline.clear()
-			scope.abort()
-		}
+			() => Promise.allSettled(workers.map((worker) => worker.terminate())),
+			deadline,
+			signal,
+		)
 	}
 
 	/**
@@ -177,7 +161,7 @@ export class NodeThreadHost implements ThreadHostInterface {
 		index: number,
 		signal: AbortSignal,
 	): Promise<void> {
-		worker.postMessage({ setup: { ...setup, index, size: this.#size }, status: status.buffer })
+		worker.postMessage(buildThreadMessage(setup, index, this.#size, status))
 		const [reply]: readonly unknown[] = await Promise.race([
 			once(worker, 'message', { signal }),
 			once(worker, 'exit', { signal }).then((codes: readonly unknown[]) => {
@@ -187,11 +171,6 @@ export class NodeThreadHost implements ThreadHostInterface {
 				)
 			}),
 		])
-		if (!matchesReady(reply)) {
-			throw new LearnError(`Worker thread ${index} failed to start: ${renderThreadFault(reply)}`, {
-				code: 'THREAD',
-				context: { worker: index },
-			})
-		}
+		checkThreadReply(reply, index)
 	}
 }

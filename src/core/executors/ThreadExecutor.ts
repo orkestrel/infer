@@ -22,8 +22,10 @@ import {
 	buildMultiplyArguments,
 	checkIsolation,
 	checkSignal,
+	checkStart,
 	computeShare,
 	matchesCount,
+	requireKernel,
 } from '../helpers.js'
 import { Kernel } from '../kernels/Kernel.js'
 
@@ -93,12 +95,7 @@ export class ThreadExecutor implements ExecutorInterface {
 	 * @param signal - Cancels the start; it then rejects with the `ABORT` code
 	 */
 	async start(context: ExecutorContext, signal?: AbortSignal): Promise<void> {
-		this.#check()
-		if (this.#kernel !== undefined) {
-			throw new LearnError('The executor has already started; destroy it and create another.', {
-				code: 'ARGUMENT',
-			})
-		}
+		checkStart(this.#destroyed, this.#kernel !== undefined, 'The executor')
 		checkSignal(signal, 'The executor start')
 		if (context.module !== undefined && !(context.memory.buffer instanceof SharedArrayBuffer)) {
 			throw new LearnError(
@@ -120,7 +117,7 @@ export class ThreadExecutor implements ExecutorInterface {
 	 * @param command - The multiply to run
 	 */
 	multiply(command: MultiplyCommand): void {
-		const kernel = this.#require()
+		const kernel = requireKernel(this.#kernel, this.#destroyed)
 		if (kernel.context.module === undefined) kernel.multiply(command, 0, command.rows)
 		else {
 			this.#dispatch(
@@ -139,7 +136,7 @@ export class ThreadExecutor implements ExecutorInterface {
 	 * @param command - The attention pass to run
 	 */
 	attend(command: AttendCommand): void {
-		const kernel = this.#require()
+		const kernel = requireKernel(this.#kernel, this.#destroyed)
 		const total = command.count * kernel.context.architecture.queries
 		if (kernel.context.module === undefined) kernel.attend(command, 0, total)
 		else {
@@ -153,7 +150,7 @@ export class ThreadExecutor implements ExecutorInterface {
 	 * @param command - The gate to run
 	 */
 	gate(command: GateCommand): void {
-		const kernel = this.#require()
+		const kernel = requireKernel(this.#kernel, this.#destroyed)
 		const total = command.count * command.width
 		if (kernel.context.module === undefined) kernel.gate(command, 0, total)
 		else {
@@ -173,23 +170,6 @@ export class ThreadExecutor implements ExecutorInterface {
 		this.#kernel = undefined
 		this.#send(THREAD_OPCODES.stop)
 		await this.#host.destroy()
-	}
-
-	#check(): void {
-		if (this.#destroyed) {
-			throw new LearnError('The executor has been destroyed.', { code: 'DESTROYED' })
-		}
-	}
-
-	#require(): Kernel {
-		this.#check()
-		const kernel = this.#kernel
-		if (kernel === undefined) {
-			throw new LearnError('The executor has not started; call start with a context first.', {
-				code: 'ARGUMENT',
-			})
-		}
-		return kernel
 	}
 
 	// Writes a command's arguments and every worker's share bounds, wakes the workers, and blocks

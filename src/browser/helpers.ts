@@ -56,6 +56,23 @@ export function buildRangeHeaders(
 }
 
 /**
+ * Renders the status and the `Content-Range` header a byte-range response answered with, for a
+ * refusal.
+ *
+ * @param response - The response
+ * @returns The status and the header quoted through `renderQuoted`, as `"null"` when the response
+ * carries none
+ *
+ * @example
+ * ```ts
+ * renderRangeResponse(new Response(null, { status: 200 })) // 'status 200 and Content-Range "null"'
+ * ```
+ */
+export function renderRangeResponse(response: Response): string {
+	return `status ${response.status} and Content-Range ${renderQuoted(String(response.headers.get('content-range')))}`
+}
+
+/**
  * Sends one byte-range request and returns the response, mapping a failure to a learn error.
  *
  * @remarks

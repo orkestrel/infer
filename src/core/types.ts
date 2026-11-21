@@ -22,6 +22,20 @@ export type LearnErrorCode = (typeof LEARN_ERROR_CODES)[number]
 export type LearnErrorContext = Readonly<Record<string, unknown>>
 
 /**
+ * Carries one row of a check's fault table: the facts the row adds to the refusal's context, whether
+ * the checked value passes, and the text that names the fault.
+ *
+ * @remarks
+ * `checkFaults` refuses with every row whose `valid` is `false`, in table order.
+ *
+ * @example
+ * ```ts
+ * const fault: CheckFault = [{ limit: 0 }, false, 'its limit is 0, not a positive integer']
+ * ```
+ */
+export type CheckFault = readonly [detail: LearnErrorContext, valid: boolean, fault: string]
+
+/**
  * Configures one learn failure's condition, optional context, and optional cause.
  *
  * @example
@@ -755,6 +769,26 @@ export interface ThreadProgram {
 export interface ThreadSetup {
 	/** Holds the control slots the calling thread and the workers synchronize through. */
 	readonly control: SharedArrayBuffer
+}
+
+/**
+ * Carries the first message a thread host posts each worker: the setup with the worker's `index`
+ * and the host's `size` added, and the host's status buffer.
+ *
+ * @remarks
+ * Each host's bootstrap line hands `setup` to the program's `serveThread`, and records a failure of
+ * the worker in `status`, as `THREAD_STATUS_SLOTS` lays it out.
+ *
+ * @example
+ * ```ts
+ * const message: ThreadMessage = { setup: { control, index: 0, size: 2 }, status: status.buffer }
+ * ```
+ */
+export interface ThreadMessage {
+	/** Holds the setup, with the worker's index and the host's size added. */
+	readonly setup: ThreadSetup & { readonly index: number; readonly size: number }
+	/** Holds the host's status buffer. */
+	readonly status: SharedArrayBuffer
 }
 
 /**

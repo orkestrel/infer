@@ -34,13 +34,12 @@ import {
 import { LearnError } from './errors.js'
 import {
 	checkSignal,
-	digestBytes,
 	computeLlamaTensorCount,
 	computeMemoryLayout,
 	computeMemoryLength,
 	matchesCount,
 	readArchitecture,
-	readGGUFHeader,
+	readGGUFFile,
 	readHeadRecord,
 	readHeadWeights,
 	readMetadataBoolean,
@@ -270,10 +269,7 @@ export async function createBackbone(
 		})
 	}
 	checkSignal(signal, 'The backbone load')
-	const bytes = await source.read(0, source.size, signal)
-	const digest = await digestBytes(bytes)
-	checkSignal(signal, 'The backbone load')
-	const header = readGGUFHeader(bytes)
+	const [bytes, digest, header] = await readGGUFFile(source, 'The backbone load', signal)
 	const architecture = readArchitecture(header.metadata)
 	const tokenizer = createTokenizer(header.metadata)
 	const { layers } = architecture
@@ -345,10 +341,7 @@ export async function createHead(
 	input: HeadInput,
 ): Promise<HeadInterface> {
 	const { backbone, signal } = input
-	const bytes = await source.read(0, source.size, signal)
-	const digest = await digestBytes(bytes)
-	checkSignal(signal, 'The head load')
-	const header = readGGUFHeader(bytes)
+	const [bytes, digest, header] = await readGGUFFile(source, 'The head load', signal)
 	const record = readHeadRecord(header.metadata)
 	const { dimension, layers } = backbone.architecture
 	if (record.base !== backbone.digest || record.depth > layers) {

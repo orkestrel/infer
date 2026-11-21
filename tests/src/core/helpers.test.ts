@@ -1,7 +1,27 @@
-import type { GGUFTensor, GGUFValue, ExecutorContext } from '@src/core'
+import type {
+	CheckpointTensor,
+	GGUFTensor,
+	GGUFValue,
+	ExecutorContext,
+	ThreadSetup,
+} from '@src/core'
 import {
 	admitHeadRecord,
 	alignOffset,
+	buildLimitFault,
+	buildThreadMessage,
+	checkDestroyed,
+	checkFaults,
+	checkStart,
+	checkThreadReply,
+	computeDot,
+	createThreadDeadline,
+	findTensorOverlap,
+	matchesExtents,
+	raceThreadStart,
+	readGGUFFile,
+	renderNumber,
+	requireKernel,
 	buildByteTable,
 	buildGGUF,
 	buildSourceError,
@@ -512,6 +532,50 @@ describe('readGGUF', () => {
 	})
 })
 
+describe('readGGUFFile', () => {
+	it('reads every byte in one read, digests them, and reads the header', async () => {
+		const bytes = buildHandGGUF(HAND_FILE)
+		const { source, recorder } = createRecordingSource(bytes)
+		const [read, digest, header] = await readGGUFFile(source, 'The test load')
+		expect(read).toStrictEqual(bytes)
+		expect(recorder.calls).toStrictEqual([[0, bytes.length]])
+		expect(digest).toBe(await digestBytes(bytes))
+		expect(header).toStrictEqual(readGGUFHeader(bytes))
+	})
+
+	it('names its subject when the signal aborts during the read, before it reads the header', async () => {
+		const controller = new AbortController()
+		const reason = new Error('stopped during the read')
+		const memory = new MemorySource(UTF8_ENCODER.encode('not a GGUF file'))
+		await expect(
+			readGGUFFile(
+				{
+					size: memory.size,
+					read: async (offset: number, length: number) => {
+						controller.abort(reason)
+						return memory.read(offset, length)
+					},
+				},
+				'The head load',
+				controller.signal,
+			),
+		).rejects.toMatchObject({ code: 'ABORT', message: 'The head load was aborted.', cause: reason })
+	})
+
+	it('refuses bytes that are not GGUF with FORMAT, and a signal aborted before the read with ABORT', async () => {
+		await expect(
+			readGGUFFile(new MemorySource(UTF8_ENCODER.encode('abc')), 'The test load'),
+		).rejects.toMatchObject({ code: 'FORMAT' })
+		await expect(
+			readGGUFFile(
+				new MemorySource(buildHandGGUF(HAND_FILE)),
+				'The test load',
+				AbortSignal.abort(),
+			),
+		).rejects.toMatchObject({ code: 'ABORT' })
+	})
+})
+
 describe('widenTensor', () => {
 	it('widens BF16 as the high half of an f32', () => {
 		expect(
@@ -675,6 +739,56 @@ describe('buildGGUF', () => {
 				new Uint8Array(0),
 			),
 		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+	})
+})
+
+describe('findTensorOverlap', () => {
+	it('finds the first tensor, in data order, whose data starts inside the data before it', () => {
+		const wide: GGUFTensor = { name: 'wide', dimensions: [8], format: 'F32', offset: 0 }
+		const middle: GGUFTensor = { name: 'middle', dimensions: [4], format: 'F32', offset: 16 }
+		const last: GGUFTensor = { name: 'last', dimensions: [2, 2], format: 'BF16', offset: 48 }
+		expect(findTensorOverlap([wide, middle, last])).toBe(middle)
+		expect(findTensorOverlap([last, middle, wide])).toBe(middle)
+		const narrow: GGUFTensor = { ...wide, dimensions: [4] }
+		expect(findTensorOverlap([narrow, middle, last])).toBeUndefined()
+		expect(findTensorOverlap([narrow, middle, { ...last, offset: 30 }])?.name).toBe('last')
+	})
+
+	it('keeps the listed order of tensors at one offset, and finds nothing in fewer than two', () => {
+		const first: GGUFTensor = { name: 'first', dimensions: [4], format: 'F32', offset: 0 }
+		const second: GGUFTensor = { name: 'second', dimensions: [4], format: 'F32', offset: 0 }
+		expect(findTensorOverlap([first, second])).toBe(second)
+		expect(findTensorOverlap([second, first])).toBe(first)
+		expect(findTensorOverlap([first])).toBeUndefined()
+		expect(findTensorOverlap([])).toBeUndefined()
+		const listed = [second, first]
+		findTensorOverlap(listed)
+		expect(listed).toStrictEqual([second, first])
+	})
+
+	it('decides the overlap refusals of the GGUF writer and the safetensors reader, each with its own code', () => {
+		const tensors: readonly GGUFTensor[] = [
+			{ name: 'a', dimensions: [8], format: 'F32', offset: 0 },
+			{ name: 'b', dimensions: [4], format: 'F32', offset: 16 },
+		]
+		expect(captureError(() => checkGGUFTensors(tensors, 64, 16))).toMatchObject({
+			code: 'ARGUMENT',
+			message: 'The tensor "b" overlaps the tensor before it.',
+			context: { name: 'b', offset: 16 },
+		})
+		const header = buildSafetensorsHeader(
+			JSON.stringify({
+				a: { dtype: 'F32', shape: [8], data_offsets: [0, 32] },
+				b: { dtype: 'F32', shape: [4], data_offsets: [16, 32] },
+			}),
+		)
+		expect(
+			captureError(() => readSafetensors(joinBytes([header, new Uint8Array(32)]))),
+		).toMatchObject({
+			code: 'FORMAT',
+			message: 'The safetensors entry "b" overlaps the entry before it.',
+			context: { name: 'b' },
+		})
 	})
 })
 
@@ -1733,6 +1847,39 @@ describe('checkpoint readers', () => {
 	})
 })
 
+describe('matchesExtents', () => {
+	it('matches extent lists of one length with equal extents at every index', () => {
+		expect(matchesExtents([576, 49152], [576, 49152])).toBe(true)
+		expect(matchesExtents([], [])).toBe(true)
+		expect(matchesExtents([-0], [0])).toBe(true)
+		expect(matchesExtents([576], [576, 1])).toBe(false)
+		expect(matchesExtents([576, 1], [576])).toBe(false)
+		expect(matchesExtents([576, 49152], [49152, 576])).toBe(false)
+		expect(matchesExtents([Number.NaN], [Number.NaN])).toBe(false)
+	})
+
+	it('decides the extent checks of matchesTensor and readNamedTensor', () => {
+		const base = buildTinyBase()
+		const header = readGGUFHeader(base)
+		const width = TINY_ARCHITECTURE.dimension
+		expect(readNamedTensor(base, header, 'output_norm.weight', [width])).toHaveLength(width)
+		expect(
+			captureError(() => readNamedTensor(base, header, 'output_norm.weight', [width, 1])),
+		).toMatchObject({
+			code: 'FORMAT',
+			context: { name: 'output_norm.weight', dimensions: [width], expected: [width, 1] },
+		})
+		const tensor: CheckpointTensor = {
+			name: 'grid',
+			dimensions: [2, 3],
+			format: 'F32',
+			bytes: new Uint8Array(24),
+		}
+		expect(matchesTensor(tensor, { ...tensor })).toBe(true)
+		expect(matchesTensor(tensor, { ...tensor, dimensions: [3, 2] })).toBe(false)
+	})
+})
+
 describe('checkpoint interop', () => {
 	const tokenizer = buildTokenizerJSON()
 	const formats = ['F32', 'F16', 'BF16'] as const
@@ -2355,6 +2502,115 @@ describe('computeDraw', () => {
 	})
 })
 
+describe('renderNumber', () => {
+	it('writes a number as String writes it and names the type of any other value', () => {
+		expect(
+			[0, -0, 1.5, Number.NaN, Number.NEGATIVE_INFINITY, 2 ** 53].map((value) =>
+				renderNumber(value),
+			),
+		).toStrictEqual(['0', '0', '1.5', 'NaN', '-Infinity', '9007199254740992'])
+		expect(
+			['7', undefined, null, 7n, true, {}, [], Symbol('seed')].map((value) => renderNumber(value)),
+		).toStrictEqual([
+			'of type string',
+			'of type undefined',
+			'of type object',
+			'of type bigint',
+			'of type boolean',
+			'of type object',
+			'of type object',
+			'of type symbol',
+		])
+	})
+})
+
+describe('checkFaults', () => {
+	it('returns for a table whose rows all pass, building no message', () => {
+		const renders = createRecorder<readonly [named: string]>()
+		expect(
+			checkFaults([[{ limit: 8 }, true, 'its limit is 8']], (named) => {
+				renders.handler(named)
+				return named
+			}),
+		).toBeUndefined()
+		expect(
+			checkFaults([], (named) => {
+				renders.handler(named)
+				return named
+			}),
+		).toBeUndefined()
+		expect(renders.count).toBe(0)
+	})
+
+	it('names every failing row in table order, joined by semicolons, with each detail in the context', () => {
+		const renders = createRecorder<readonly [named: string]>()
+		const refusal = captureError(() =>
+			checkFaults(
+				[
+					[{ tokens: 0 }, false, 'its prompt holds 0 tokens'],
+					[{ index: -1 }, true, 'every token is an id'],
+					[{ bytes: 4, needed: 8 }, false, 'the memory is short'],
+				],
+				(named) => {
+					renders.handler(named)
+					return `A run refuses its input: ${named}.`
+				},
+			),
+		)
+		expect(renders.calls).toStrictEqual([['its prompt holds 0 tokens; the memory is short']])
+		expect(isLearnError(refusal)).toBe(true)
+		expect(refusal).toMatchObject({
+			code: 'ARGUMENT',
+			message: 'A run refuses its input: its prompt holds 0 tokens; the memory is short.',
+		})
+		const context = isLearnError(refusal) ? refusal.context : undefined
+		expect(context).toStrictEqual({ tokens: 0, bytes: 4, needed: 8 })
+		expect(Object.keys(context ?? {})).toStrictEqual(['tokens', 'bytes', 'needed'])
+	})
+})
+
+describe('buildLimitFault', () => {
+	it('passes an absent or positive integer cap and names any other', () => {
+		expect(buildLimitFault(undefined)).toStrictEqual([
+			{ limit: undefined },
+			true,
+			'its limit is of type undefined, not a positive integer',
+		])
+		expect(buildLimitFault(64)).toStrictEqual([
+			{ limit: 64 },
+			true,
+			'its limit is 64, not a positive integer',
+		])
+		expect(buildLimitFault(0)).toStrictEqual([
+			{ limit: 0 },
+			false,
+			'its limit is 0, not a positive integer',
+		])
+		expect(buildLimitFault('8')).toStrictEqual([
+			{ limit: '8' },
+			false,
+			'its limit is of type string, not a positive integer',
+		])
+		expect(buildLimitFault(1.5)[1]).toBe(false)
+		expect(buildLimitFault(Number.NaN)[2]).toBe('its limit is NaN, not a positive integer')
+	})
+
+	it('words the limit refusal of a generation and of a learn provider alike', () => {
+		expect(
+			captureError(() => checkGeneration([1], { limit: 0 }, TINY_ARCHITECTURE, 128)),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			message: 'A generation refuses its input: its limit is 0, not a positive integer.',
+			context: { limit: 0 },
+		})
+		expect(captureError(() => checkProviderOptions({ limit: 0 }))).toMatchObject({
+			code: 'ARGUMENT',
+			message: 'A learn provider refuses its options: its limit is 0, not a positive integer.',
+			context: { limit: 0 },
+		})
+	})
+})
+
 describe('checkSamplerOptions', () => {
 	it('admits options at the edges of their ranges, and absent options', () => {
 		for (const options of SAMPLER_BOUNDARIES)
@@ -2438,6 +2694,34 @@ describe('matchesCount', () => {
 		expect(matchesCount(1.5, 1)).toBe(false)
 		expect(matchesCount(Number.NaN, 0)).toBe(false)
 		expect(matchesCount(2 ** 53, 0)).toBe(false)
+	})
+})
+
+describe('computeDot', () => {
+	it('sums the products of two runs from 0 in index order, in double precision', () => {
+		expect(computeDot(Float32Array.of(1, 2, 3, 4), 0, 2, 2)).toBe(11)
+		expect(computeDot(Float32Array.of(2 ** 53, 1, -(2 ** 53), 1, 1, 1), 0, 3, 3)).toBe(0)
+		expect(computeDot(Float32Array.of(-(2 ** 53), 1, 2 ** 53, 1, 1, 1), 0, 3, 3)).toBe(1)
+		expect(computeDot(Float32Array.of(1, 2 ** -30, 1, 1), 0, 2, 2)).toBe(1 + 2 ** -30)
+	})
+
+	it('reads an index past the view as 0, starts from positive 0, and sums no elements to 0', () => {
+		expect(computeDot(Float32Array.of(1, 2), 0, 1, 3)).toBe(2)
+		expect(Object.is(computeDot(Float32Array.of(-0, 1), 0, 1, 1), 0)).toBe(true)
+		expect(computeDot(Float32Array.of(1, 2), 0, 1, 0)).toBe(0)
+		expect(computeDot(Float32Array.of(Number.NaN, 1), 0, 1, 1)).toBeNaN()
+	})
+
+	it('orders the row sums multiplyRows writes', () => {
+		const memory = createMemory(TEST_ARCHITECTURE, 8, false)
+		const view = new Float32Array(memory.buffer)
+		view.set([1, 1, 1], 100)
+		view.set([2 ** 53, 1, -(2 ** 53)], 0)
+		multiplyRows(memory, 0, 400, 800, 1, 3, 1, 3, 0, 1)
+		expect(readRegion(memory, 200, 1)).toStrictEqual(Float32Array.of(0))
+		view.set([-(2 ** 53), 1, 2 ** 53], 0)
+		multiplyRows(memory, 0, 400, 800, 1, 3, 1, 3, 0, 1)
+		expect(readRegion(memory, 200, 1)).toStrictEqual(Float32Array.of(1))
 	})
 })
 
@@ -2672,6 +2956,102 @@ describe('checkShare and checkSignal', () => {
 			cause: reason,
 			message: 'The work was aborted.',
 		})
+	})
+})
+
+describe('checkDestroyed', () => {
+	it('refuses a destroyed entity with DESTROYED, naming it, and passes a live one', () => {
+		expect(checkDestroyed(false, 'The executor')).toBeUndefined()
+		const refusal = captureError(() => checkDestroyed(true, 'The thread host'))
+		expect(isLearnError(refusal)).toBe(true)
+		expect(refusal).toMatchObject({
+			code: 'DESTROYED',
+			message: 'The thread host has been destroyed.',
+			context: undefined,
+		})
+	})
+
+	it('words the destroyed refusal of both executors', async () => {
+		const command = { weight: 0, rows: 1, columns: 4, input: 0, output: 64, count: 1 }
+		for (const executor of [
+			createSerialExecutor(),
+			createThreadExecutor(createInertHost(1).host),
+		]) {
+			await executor.destroy()
+			await expect(executor.start(createContext({ compiled: false }))).rejects.toMatchObject({
+				code: 'DESTROYED',
+				message: 'The executor has been destroyed.',
+			})
+			expect(captureError(() => executor.multiply(command))).toMatchObject({
+				code: 'DESTROYED',
+				message: 'The executor has been destroyed.',
+			})
+		}
+	})
+})
+
+describe('checkStart', () => {
+	it('refuses a destroyed entity before a started one, and passes a fresh one', () => {
+		expect(checkStart(false, false, 'The executor')).toBeUndefined()
+		expect(captureError(() => checkStart(true, true, 'The executor'))).toMatchObject({
+			code: 'DESTROYED',
+			message: 'The executor has been destroyed.',
+		})
+		expect(captureError(() => checkStart(false, true, 'The thread host'))).toMatchObject({
+			code: 'ARGUMENT',
+			message: 'The thread host has already started; destroy it and create another.',
+			context: undefined,
+		})
+	})
+
+	it('refuses a second start of either executor before it reads the signal', async () => {
+		const context = createContext({ compiled: false })
+		for (const executor of [
+			createSerialExecutor(),
+			createThreadExecutor(createInertHost(2).host),
+		]) {
+			await executor.start(context)
+			await expect(executor.start(context, AbortSignal.abort())).rejects.toMatchObject({
+				code: 'ARGUMENT',
+				message: 'The executor has already started; destroy it and create another.',
+			})
+			await executor.destroy()
+		}
+	})
+})
+
+describe('requireKernel', () => {
+	it('returns the bound kernel, and refuses before a start with ARGUMENT and after destroy with DESTROYED', () => {
+		const kernel = { label: 'bound kernel' }
+		expect(requireKernel(kernel, false)).toBe(kernel)
+		expect(captureError(() => requireKernel(undefined, false))).toMatchObject({
+			code: 'ARGUMENT',
+			message: 'The executor has not started; call start with a context first.',
+		})
+		expect(captureError(() => requireKernel(kernel, true))).toMatchObject({
+			code: 'DESTROYED',
+			message: 'The executor has been destroyed.',
+		})
+		expect(captureError(() => requireKernel(undefined, true))).toMatchObject({ code: 'DESTROYED' })
+	})
+
+	it('guards every kernel call of both executors before a start', () => {
+		const command = { weight: 0, rows: 1, columns: 4, input: 0, output: 64, count: 1 }
+		for (const executor of [
+			createSerialExecutor(),
+			createThreadExecutor(createInertHost(1).host),
+		]) {
+			expect(captureError(() => executor.multiply(command))).toMatchObject({
+				code: 'ARGUMENT',
+				message: 'The executor has not started; call start with a context first.',
+			})
+			expect(captureError(() => executor.attend({ layer: 0, count: 1, past: 0 }))).toMatchObject({
+				code: 'ARGUMENT',
+			})
+			expect(
+				captureError(() => executor.gate({ input: 0, output: 64, width: 4, count: 1 })),
+			).toMatchObject({ code: 'ARGUMENT' })
+		}
 	})
 })
 
@@ -3049,6 +3429,153 @@ describe('thread helpers', () => {
 			const refusal = captureError(() => checkThreadProgram(value))
 			expect(refusal === undefined || isLearnError(refusal)).toBe(true)
 		}
+	})
+})
+
+describe('buildThreadMessage', () => {
+	it('adds the worker index and the host size to a copy of the setup, beside the status buffer', () => {
+		const control = new SharedArrayBuffer(64)
+		const status = createThreadStatus()
+		const setup = { control, label: 'kernel' }
+		const message = buildThreadMessage(setup, 1, 2, status)
+		expect(message).toStrictEqual({
+			setup: { control, label: 'kernel', index: 1, size: 2 },
+			status: status.buffer,
+		})
+		expect(message.status).toBe(status.buffer)
+		expect(message.setup.control).toBe(control)
+		expect(Object.keys(message.setup)).toStrictEqual(['control', 'label', 'index', 'size'])
+		expect(setup).toStrictEqual({ control, label: 'kernel' })
+	})
+
+	it('replaces an index or a size the setup carries', () => {
+		const control = new SharedArrayBuffer(64)
+		const crowded: ThreadSetup = Object.assign({ control }, { index: 9, size: 9 })
+		expect(buildThreadMessage(crowded, 0, 3, createThreadStatus()).setup).toStrictEqual({
+			control,
+			index: 0,
+			size: 3,
+		})
+	})
+})
+
+describe('checkThreadReply', () => {
+	it('passes a ready reply and refuses any other with THREAD, naming the worker and the reason', () => {
+		expect(checkThreadReply({ ready: true }, 0)).toBeUndefined()
+		expect(
+			captureError(() => checkThreadReply({ error: 'LinkError: memory import' }, 2)),
+		).toMatchObject({
+			code: 'THREAD',
+			message: 'Worker thread 2 failed to start: LinkError: memory import',
+			context: { worker: 2 },
+		})
+		expect(captureError(() => checkThreadReply(7, 0))).toMatchObject({
+			code: 'THREAD',
+			message: 'Worker thread 0 failed to start: an unreadable reply',
+			context: { worker: 0 },
+		})
+		expect(captureError(() => checkThreadReply({ ready: 'true' }, 1))).toMatchObject({
+			code: 'THREAD',
+			context: { worker: 1 },
+		})
+		expect(captureError(() => checkThreadReply({ error: 'x'.repeat(600) }, 0))).toMatchObject({
+			message: `Worker thread 0 failed to start: ${'x'.repeat(500)}`,
+		})
+	})
+})
+
+describe('raceThreadStart', () => {
+	it('resolves when every worker is ready, clears the deadline, and ends the scope', async () => {
+		const deadline = createThreadDeadline(40, undefined)
+		const scopes = createRecorder<readonly [scope: AbortSignal]>()
+		const stops = createRecorder<readonly []>()
+		await raceThreadStart(
+			async (scope) => scopes.handler(scope),
+			() => stops.handler(),
+			deadline,
+			undefined,
+		)
+		expect(scopes.calls.map(([scope]) => scope.aborted)).toStrictEqual([true])
+		expect(stops.count).toBe(0)
+		await waitForDelay(80)
+		expect(deadline.expired).toBe(false)
+	})
+
+	it('stops the workers before it ends the scope, and rejects with the wrapped failure', async () => {
+		const cause = new Error('worker exited')
+		const scopes = createRecorder<readonly [scope: AbortSignal]>()
+		const stops = createRecorder<readonly [ended: boolean]>()
+		await expect(
+			raceThreadStart(
+				(scope) => {
+					scopes.handler(scope)
+					return Promise.reject(cause)
+				},
+				() => stops.handler(scopes.calls.some(([scope]) => scope.aborted)),
+				createThreadDeadline(60_000, undefined),
+				undefined,
+			),
+		).rejects.toMatchObject({ code: 'THREAD', message: 'A worker thread failed to start.', cause })
+		expect(stops.calls).toStrictEqual([[false]])
+		expect(scopes.calls.map(([scope]) => scope.aborted)).toStrictEqual([true])
+	})
+
+	it('passes a learn error through, and awaits an asynchronous stop before it rejects', async () => {
+		const failure = new LearnError('Worker thread 0 failed to start: LinkError', {
+			code: 'THREAD',
+			context: { worker: 0 },
+		})
+		const steps = createRecorder<readonly [step: string]>()
+		const settled = raceThreadStart(
+			() => Promise.reject(failure),
+			async () => {
+				await waitForDelay(20)
+				steps.handler('stopped')
+			},
+			createThreadDeadline(60_000, undefined),
+			undefined,
+		).catch((error: unknown) => {
+			steps.handler('rejected')
+			return error
+		})
+		expect(await settled).toBe(failure)
+		expect(steps.calls).toStrictEqual([['stopped'], ['rejected']])
+	})
+
+	it('rejects with THREAD naming the bound when no worker answers in time', async () => {
+		const stops = createRecorder<readonly []>()
+		await expect(
+			raceThreadStart(
+				() => new Promise(() => undefined),
+				() => stops.handler(),
+				createThreadDeadline(30, undefined),
+				undefined,
+			),
+		).rejects.toMatchObject({
+			code: 'THREAD',
+			message: 'Not every worker thread reported ready within the start bound of 30 ms.',
+			context: { timeout: 30 },
+		})
+		expect(stops.count).toBe(1)
+	})
+
+	it('rejects with ABORT carrying the reason when the caller aborts', async () => {
+		const controller = new AbortController()
+		const reason = new Error('caller stopped')
+		const stops = createRecorder<readonly []>()
+		const started = raceThreadStart(
+			() => new Promise(() => undefined),
+			() => stops.handler(),
+			createThreadDeadline(60_000, controller.signal),
+			controller.signal,
+		)
+		controller.abort(reason)
+		await expect(started).rejects.toMatchObject({
+			code: 'ABORT',
+			message: 'The thread start was aborted.',
+			cause: reason,
+		})
+		expect(stops.count).toBe(1)
 	})
 })
 
