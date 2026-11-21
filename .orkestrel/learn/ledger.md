@@ -33,3 +33,13 @@
 | 2026-11-20 | `dedupe`: `isStop` and `computeMasses` | `opus`, Claude Opus 5.5 (worktree) | `535a077` |
 | 2026-11-20 | U10: the agreement and consumer Study against Ollama | `opus`, Claude Opus 5.5 (worktree) | branch `t3/item2-u10-ollama-agreement-study` |
 | 2026-11-20 | User: close non-ASCII with a second sealed supplement | `user` | `plan.md` § State |
+| 2026-11-21 | User: solo lane notices go to the agent session alone | `user` | `tenets.md` |
+| 2026-11-21 | User: learn pauses its lane use overnight for the agent session's runs | `user` | `plan.md` § State |
+| 2026-11-21 | `dedupe-2`: the remaining duplicate implementations | `opus`, Claude Opus 5.5 | `0f18269` |
+| 2026-11-21 | U11a: agreement and the consumer read on SmolLM2-360M-Instruct | `opus`, Claude Opus 5.5 (worktree) | `5ae7fe4` |
+| 2026-11-21 | U11b: speed and host identity on SmolLM2-360M-Instruct | `opus`, Claude Opus 5.5 | `066c417` |
+| 2026-11-21 | Audit: subjective and objective lanes | `reviewer`, Claude Sonnet 5.5 ×2 (Astra dark) | `fe12125` |
+| 2026-11-21 | U12: the guide, the audit's corrections, and the census leftovers | `opus`, Claude Opus 5.5 | `02a6fd9`, `ef0d1fc` |
+| 2026-11-21 | Closure check | `reviewer`, Claude Sonnet 5.5 | `tmp/units/gen-closure-verdict.md` |
+| 2026-11-21 | Closing gate: GREEN | `verifier`, Claude Haiku 5.5 | `tmp/units/gen-verify-report.md` |
+| 2026-11-21 | User: debrief item 2, then pause | `user` | `plan.md` § State |

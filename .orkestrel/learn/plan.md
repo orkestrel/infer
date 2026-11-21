@@ -192,7 +192,36 @@ Each item is owned by learn unless named.
   - **Why non-ASCII is short:** Ollama merges a token that ends inside a UTF-8 character into the next `logprobs` entry, so the instrument compares only before the first merge.
 - **2026-11-20, the user ruled:** close non-ASCII with a second sealed supplement, recorded before learn reads it. If it still falls short, it's reported as is.
 - **For `@orkestrel/study`'s next visit:** keyed replay re-verifies the whole seal per trial; its loader refuses `worker_threads`; and `@orkestrel/study/server` imports `@orkestrel/agent` statically.
-- **Next action:** fold U10 after its supplement; then U11 (SmolLM2-360M-Instruct, by a profile), U12 (the guide), the audit, and train's re-pin.
+- **The second supplement** (`43fd2a8`) brought 135M non-ASCII to 365 of 365 decisive positions, still 19 short of the floor, so it is reported as is by the user's ruling. The user directed solo notices to the agent session alone (`tenets.md`).
+- **2026-11-21, the lane went to the agent session** overnight at the user's direction, from about 01:35 to 07:08. Learn paused its lane use and kept working lane-free.
+- **U11a** (folded in `5ae7fe4`), on SmolLM2-360M-Instruct (`79023712…`):
+  - **Agreement:** 2,823 of 2,823 decisive positions. The bar is met in six strata, prose with a sealed supplement (`9c5dc0b3…`). Non-ASCII reads 383 of 383, one short of the floor, reported as is.
+  - **The consumer read:** 144 of 144.
+  - **Exit criterion:** the scale part is met for agreement.
+- **`dedupe-2`** (`0f18269`): the remaining duplicate implementations, each folded into one helper.
+- **U11b** (`066c417`), on 360M:
+  - **Host identity:** equal on Node serially, on Node threads, in Chromium serially, and in Chromium threaded (`7c9ff6ad…`).
+  - **Cache identity and the greedy reply:** confirmed.
+  - **The speed bar:** 17.3 tokens per second, strict and fast.
+- **The audit** (`.orkestrel/learn/gen-audit-verdict.md`, `fe12125`):
+  - **Lanes:** two, both `reviewer` on Claude Sonnet 5.5, because Astra is dark.
+  - **Rulings:** every claim confirmed or ruled, and no finding reached the release bar.
+  - **Custody:** the seal commits are tagged `learn-item2-seal-*`.
+- **U12** (`02a6fd9`):
+  - **The audit's corrections:** the Jinja nesting limit admits 64 and refuses 65, and the abort shapes and the last-block abort are documented.
+  - **The census leftovers:** folded.
+  - **The guide:** one generation document, with the agreement readings and § Deferred and limits.
+  - **One correction after the closure check:** `ef0d1fc`.
+- **The closure check:** `CLOSURE: CLOSED`, all six items (`tmp/units/gen-closure-verdict.md`).
+- **The closing `verifier` gate on `02a6fd9`: GREEN** (`tmp/units/gen-verify-report.md`).
+  - tsc, lint, and format clean;
+  - the ladder 1,754 passed and 2 skipped;
+  - studies 51 of 51;
+  - guides 32 of 32;
+  - service 58 of 58.
+- **Item 2's exit criterion is met on both models.** U0's 1.1 GB probe store is swept.
+- **2026-11-21, the user ruled:** debrief item 2, then pause learn while the agent session's runs take priority. The user approved removing the nine merged worktrees, but the session's permission rules refused the removal, so the commands were handed to the user.
+- **Next action:** train's re-pin to the final learn; then item 2's debrief (`orkestrel-debrief`), which retires this folder and removes item 2 from `ROADMAP.md`; then pause.
 
 ## Sequence
 
