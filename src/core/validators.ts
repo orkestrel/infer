@@ -111,6 +111,26 @@ export function isTopP(value: unknown): value is number {
 }
 
 /**
+ * Checks whether a value is a stop string: a string of at least one character in well-formed
+ * UTF-16.
+ *
+ * @remarks
+ * `buildCompletion` and `checkProviderOptions` refuse each stop string this returns false for.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a non-empty string that holds no lone surrogate; false otherwise
+ *
+ * @example
+ * ```ts
+ * isStop('\nUser:') // true
+ * isStop('\uD800') // false
+ * ```
+ */
+export function isStop(value: unknown): value is string {
+	return isNonEmptyString(value) && value.isWellFormed()
+}
+
+/**
  * Checks whether a value is a list of non-negative safe integers.
  *
  * @param value - The value to inspect

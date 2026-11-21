@@ -1,17 +1,21 @@
 import {
+	buildCompletion,
+	checkProviderOptions,
 	isAbsent,
 	isIntegerList,
 	isJinjaComparison,
 	isPositiveInteger,
 	isPositiveNumber,
 	isSeed,
+	isStop,
 	isTemperature,
 	isThreadProgram,
 	isTopP,
 	KERNEL_PROGRAM,
 	SEED_LIMIT,
+	UTF8_ENCODER,
 } from '@src/core'
-import { createHostileValues } from '@orkestrel/test'
+import { captureError, createHostileValues } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 import { MALFORMED_PROGRAMS, SLOT_PROGRAM } from '../../setup.js'
 
@@ -95,6 +99,59 @@ describe('sampler guards', () => {
 	it('stays total over hostile values', () => {
 		for (const value of createHostileValues()) {
 			expect(() => [isSeed, isTemperature, isTopP].map((guard) => guard(value))).not.toThrow()
+		}
+	})
+})
+
+describe('isStop', () => {
+	it('recognizes strings of at least one character in well-formed UTF-16', () => {
+		expect(['\nUser:', 'a', ' ', '\n\n', '😀', 'Done 😀'].every((value) => isStop(value))).toBe(
+			true,
+		)
+	})
+
+	it('refuses the empty string, a lone or reversed surrogate, and non-strings', () => {
+		expect(
+			[
+				'',
+				'\uD800',
+				'\uDC00x',
+				'User:\uD83D',
+				'\uDE00\uD83D',
+				5,
+				null,
+				undefined,
+				['a'],
+				{ length: 1 },
+				new String('a'),
+			].some((value) => isStop(value)),
+		).toBe(false)
+	})
+
+	it('refuses exactly the stop strings buildCompletion and checkProviderOptions refuse', () => {
+		const stops = ['\nUser:', '', '\uD800', ' ', '\uDE00\uD83D', '😀']
+		expect(stops.map((stop) => isStop(stop))).toStrictEqual([true, false, false, true, false, true])
+		expect(captureError(() => checkProviderOptions({ stop: stops }))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { stop: [1, 2, 4] },
+		})
+		expect(
+			stops.map((stop) =>
+				captureError(() => buildCompletion(UTF8_ENCODER.encode('Done.'), [stop])),
+			),
+		).toMatchObject([
+			undefined,
+			{ code: 'ARGUMENT', context: { index: 0 } },
+			{ code: 'ARGUMENT', context: { index: 0 } },
+			undefined,
+			{ code: 'ARGUMENT', context: { index: 0 } },
+			undefined,
+		])
+	})
+
+	it('stays total over hostile values', () => {
+		for (const value of createHostileValues()) {
+			expect(() => isStop(value)).not.toThrow()
 		}
 	})
 })

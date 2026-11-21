@@ -882,12 +882,13 @@ The constants of the arithmetic exponential the strict mode computes, from
 
 The value guards, from [`validators.ts`](../src/core/validators.ts):
 
-| Name                | Kind     | Signature                                        | Summary                                                                       |
-| ------------------- | -------- | ------------------------------------------------ | ----------------------------------------------------------------------------- |
-| `isAbsent`          | function | `(value: unknown) => value is null \| undefined` | Checks whether a value is absent from a JSON document: `undefined` or `null`. |
-| `isPositiveInteger` | function | `(value: unknown) => value is number`            | Checks whether a value is a safe integer above zero.                          |
-| `isPositiveNumber`  | function | `(value: unknown) => value is number`            | Checks whether a value is a finite number above zero.                         |
-| `isIntegerList`     | function | `(value: unknown) => value is readonly number[]` | Checks whether a value is a list of non-negative safe integers.               |
+| Name                | Kind     | Signature                                        | Summary                                                                                            |
+| ------------------- | -------- | ------------------------------------------------ | -------------------------------------------------------------------------------------------------- |
+| `isAbsent`          | function | `(value: unknown) => value is null \| undefined` | Checks whether a value is absent from a JSON document: `undefined` or `null`.                      |
+| `isPositiveInteger` | function | `(value: unknown) => value is number`            | Checks whether a value is a safe integer above zero.                                               |
+| `isPositiveNumber`  | function | `(value: unknown) => value is number`            | Checks whether a value is a finite number above zero.                                              |
+| `isIntegerList`     | function | `(value: unknown) => value is readonly number[]` | Checks whether a value is a list of non-negative safe integers.                                    |
+| `isStop`            | function | `(value: unknown) => value is string`            | Checks whether a value is a stop string: a string of at least one character in well-formed UTF-16. |
 
 ### Wide declarations
 
@@ -1098,6 +1099,7 @@ The arithmetic exponential, the kernel arguments and checks, and the memory layo
 | ------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `exponentiate`            | function | `(value: number) => number`                                                                                                                                 | Computes e raised to a number from arithmetic alone, with the same bits on every host.                                                                             |
 | `computePower`            | function | `(exponent: number) => number`                                                                                                                              | Returns the exact power of two of an integer exponent from -1074 to 1023.                                                                                          |
+| `computeMasses`           | function | `(scores: Float64Array, strict: boolean) => Float64Array`                                                                                                   | Computes the softmax mass of each score: e raised to the score less the highest score.                                                                             |
 | `buildMultiplyArguments`  | function | `(context: ExecutorContext, command: MultiplyCommand) => readonly [number, number, number, number, number, number, number]`                                 | Builds the `multiply` export's arguments for a command, every one but the share, refusing a command the memory cannot hold with the `ARGUMENT` code.               |
 | `buildAttendArguments`    | function | `(context: ExecutorContext, command: AttendCommand) => readonly [ number, number, number, number, number, number, number, number, number, number, number ]` | Builds the `attend` export's arguments for a command, every one but the share, refusing a command outside the context's layers and limit with the `ARGUMENT` code. |
 | `buildGateArguments`      | function | `(context: ExecutorContext, command: GateCommand) => readonly [number, number, number]`                                                                     | Builds the `gate` export's arguments for a command, every one but the share, refusing a command the memory cannot hold with the `ARGUMENT` code.                   |

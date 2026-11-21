@@ -117,6 +117,7 @@ import {
 	exponentiate,
 	checkSamplerOptions,
 	computeDraw,
+	computeMasses,
 	computeSoftmax,
 	computeTopK,
 	computeTopP,
@@ -2231,6 +2232,79 @@ describe('computeSoftmax', () => {
 				),
 			),
 		).toStrictEqual([0.5, 0.5])
+	})
+})
+
+describe('computeMasses', () => {
+	it('weighs the highest score by exactly 1, wherever it sits, and each other by e to its distance below it', () => {
+		for (const strict of [true, false]) {
+			const masses = computeMasses(Float64Array.of(-1, 3, 3, 0.5), strict)
+			expect([masses[1], masses[2]]).toStrictEqual([1, 1])
+			for (const [index, distance] of [
+				[0, 4],
+				[3, 2.5],
+			] as const) {
+				const expected = Math.E ** -distance
+				expect(Math.abs((masses[index] ?? 0) - expected) / expected).toBeLessThan(1e-14)
+			}
+			expect(computeMasses(Float64Array.of(-0, 0), strict)).toStrictEqual(Float64Array.of(1, 1))
+		}
+	})
+
+	it('writes the bits of the spread-peak arithmetic it replaced in Head and attendRows, in both modes', () => {
+		const random = seededRandom(11)
+		for (const length of [1, 2, 7, 64, 513]) {
+			const scores = Float64Array.from({ length }, () => random() * 60 - 30)
+			for (const strict of [true, false]) {
+				const peak = Math.max(...scores)
+				const reference = Array.from(scores, (score) =>
+					strict ? exponentiate(score - peak) : Math.exp(score - peak),
+				)
+				expect(Array.from(computeMasses(scores, strict))).toStrictEqual(reference)
+			}
+		}
+	})
+
+	it('agrees with Math.exp within 1e-15 relative error in the strict mode', () => {
+		const random = seededRandom(12)
+		const scores = Float64Array.from({ length: 256 }, () => random() * 80 - 40)
+		const strict = computeMasses(scores, true)
+		const fast = computeMasses(scores, false)
+		const worst = Array.from(fast).reduce(
+			(most, mass, index) =>
+				mass === 0 ? most : Math.max(most, Math.abs((strict[index] ?? 0) - mass) / mass),
+			0,
+		)
+		expect(worst).toBeLessThan(1e-15)
+	})
+
+	it('reads no infinite score as its limit, returns nothing for no scores, and leaves its input', () => {
+		for (const strict of [true, false]) {
+			expect(
+				Array.from(computeMasses(Float64Array.of(Number.POSITIVE_INFINITY, 0, -4), strict)),
+			).toStrictEqual([Number.NaN, 0, 0])
+			expect(
+				Array.from(computeMasses(Float64Array.of(Number.NEGATIVE_INFINITY, 1), strict)),
+			).toStrictEqual([0, 1])
+			expect(
+				Array.from(
+					computeMasses(
+						Float64Array.of(Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY),
+						strict,
+					),
+				),
+			).toStrictEqual([Number.NaN, Number.NaN])
+			expect(computeMasses(new Float64Array(0), strict)).toStrictEqual(new Float64Array(0))
+		}
+		const scores = Float64Array.of(3, 1, 2)
+		computeMasses(scores, true)
+		expect(scores).toStrictEqual(Float64Array.of(3, 1, 2))
+	})
+
+	it('weighs more scores than one spread call takes as arguments', () => {
+		const masses = computeMasses(new Float64Array(600_000), false)
+		expect(masses).toHaveLength(600_000)
+		expect(masses.every((mass) => mass === 1)).toBe(true)
 	})
 })
 

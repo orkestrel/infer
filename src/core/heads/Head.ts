@@ -1,7 +1,7 @@
 import type { Digest, HeadInterface, HeadOptions, HeadRecord, HeadWeights } from '../types.js'
 import { SHA256_PATTERN } from '../constants.js'
 import { LearnError } from '../errors.js'
-import { admitHeadRecord, checkHeadWeights, exponentiate } from '../helpers.js'
+import { admitHeadRecord, checkHeadWeights, computeMasses } from '../helpers.js'
 
 /**
  * Turns a backbone feature into a calibrated distribution over a head's labels.
@@ -86,18 +86,15 @@ export class Head implements HeadInterface {
 			feature,
 			(value, column) => (value - (mean[column] ?? 0)) / (scale[column] ?? 1),
 		)
-		const logits = Array.from(bias, (offset, label) => {
+		const logits = Float64Array.from(bias, (offset, label) => {
 			let sum = offset
 			for (let column = 0; column < width; column += 1) {
 				sum += (matrix[label * width + column] ?? 0) * (standard[column] ?? 0)
 			}
 			return sum / temperature + (shift[label] ?? 0)
 		})
-		const peak = Math.max(...logits)
-		const masses = logits.map((logit) =>
-			this.#strict ? exponentiate(logit - peak) : Math.exp(logit - peak),
-		)
+		const masses = computeMasses(logits, this.#strict)
 		const total = masses.reduce((sum, mass) => sum + mass, 0)
-		return masses.map((mass) => mass / total)
+		return Array.from(masses, (mass) => mass / total)
 	}
 }

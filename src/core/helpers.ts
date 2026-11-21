@@ -150,6 +150,7 @@ import {
 	isPositiveInteger,
 	isPositiveNumber,
 	isSeed,
+	isStop,
 	isTemperature,
 	isThreadProgram,
 	isTopP,
@@ -4499,6 +4500,31 @@ export function computeSoftmax(
 }
 
 /**
+ * Computes the softmax mass of each score: e raised to the score less the highest score.
+ *
+ * @remarks
+ * The peak is the highest score, and each mass is `exponentiate(score - peak)` if `strict` is
+ * `true` and `Math.exp(score - peak)` if `false`, in double precision, so a strict call gives the
+ * same bits on every host. A softmax divides each mass by the masses' sum: `Head` divides each
+ * mass, and `attendRows` divides each weighted sum of values. Unlike `computeSoftmax`, it reads no
+ * infinite score as its limit: a score of `Infinity` takes a NaN mass and every finite score a mass
+ * of 0, and scores that are all `-Infinity` take NaN masses. No scores return an empty array.
+ *
+ * @param scores - The scores to weigh
+ * @param strict - If `true`, exponentiates through `exponentiate`; if `false`, through `Math.exp`
+ * @returns The mass of each score, in order
+ *
+ * @example
+ * ```ts
+ * computeMasses(Float64Array.of(2, 2, 0), true) // Float64Array [1, 1, 0.1353352832366127]
+ * ```
+ */
+export function computeMasses(scores: Float64Array, strict: boolean): Float64Array {
+	const peak = scores.reduce((most, score) => Math.max(most, score), Number.NEGATIVE_INFINITY)
+	return scores.map((score) => (strict ? exponentiate(score - peak) : Math.exp(score - peak)))
+}
+
+/**
  * Computes how many of the ordered tokens a top-p cut keeps: the shortest run from the first whose
  * probability reaches the threshold, never fewer than one.
  *
@@ -4699,10 +4725,7 @@ export function attendRows(
 			}
 			scores[position] = dot * scale
 		}
-		const peak = scores.reduce((most, score) => Math.max(most, score), Number.NEGATIVE_INFINITY)
-		const weights = scores.map((score) =>
-			strict ? exponentiate(score - peak) : Math.exp(score - peak),
-		)
+		const weights = computeMasses(scores, strict)
 		const mass = weights.reduce((total, weight) => total + weight, 0)
 		for (let lane = 0; lane < head; lane += 1) {
 			const column = value + lane
@@ -5954,7 +5977,7 @@ export function buildCompletion(
 	stops: readonly string[],
 	reason?: GenerationReason,
 ): CompletionResult {
-	const fault = stops.findIndex((stop) => stop.length === 0 || !stop.isWellFormed())
+	const fault = stops.findIndex((stop) => !isStop(stop))
 	if (fault >= 0) {
 		throw new LearnError(
 			`A stop string holds at least one character and is well-formed UTF-16; stop ${fault}, ${renderQuoted(stops[fault] ?? '')}, is not.`,
@@ -7462,9 +7485,7 @@ export function resolveProviderSampler(options: SamplerOptions = {}): SamplerOpt
  */
 export function checkProviderOptions(options: Pick<LearnProviderOptions, 'limit' | 'stop'>): void {
 	const stops = options.stop ?? []
-	const indices = stops.flatMap((stop, index) =>
-		stop.length === 0 || !stop.isWellFormed() ? [index] : [],
-	)
+	const indices = stops.flatMap((stop, index) => (isStop(stop) ? [] : [index]))
 	const faults = (
 		[
 			[
