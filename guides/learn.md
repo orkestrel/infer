@@ -1432,6 +1432,12 @@ The proofs behind this guide, by subject:
   [`tests/src/browser/integration.test.ts`](../tests/src/browser/integration.test.ts): the strict
   mode's committed parity digest in Node, and in Chromium on the serial executor and through
   `ThreadExecutor` on Web Workers.
+- [`tests/src/core/integration.test.ts`](../tests/src/core/integration.test.ts),
+  [`tests/src/server/integration.test.ts`](../tests/src/server/integration.test.ts), and
+  [`tests/src/browser/integration.test.ts`](../tests/src/browser/integration.test.ts): the strict
+  mode's committed generation digest over the tokens and reasons of greedy and seeded generations
+  on a tiny chat base, in Node and in Chromium, each on the serial executor and through threads. A
+  flipped weight bit and a moved seed each change the digest.
 - [`tests/src/browser/hosts/WebThreadHost.test.ts`](../tests/src/browser/hosts/WebThreadHost.test.ts):
   a caller program on Web Workers writing every slot, a worker that throws after the start, and a
   program that never fails, on a cross-origin isolated page.

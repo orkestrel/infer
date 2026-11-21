@@ -2786,6 +2786,126 @@ export async function computeParity(
 }
 
 /**
+ * Lists the generations the generation digest covers on the tiny chat base: every
+ * `GENERATION_CASES` entry, then longer runs that fill the limit of 32 over the cache, greedily,
+ * under a seed at temperature 1.5, under Ollama's default sampler (temperature 0.8, top-k 40,
+ * top-p 0.9), and under tight top-k and top-p cuts.
+ */
+export const GENERATION_DIGEST_CASES: readonly GenerationCase[] = Object.freeze([
+	...GENERATION_CASES,
+	{
+		name: 'a greedy run that fills the limit over the cache',
+		prompt: 'hello world',
+		context: 32,
+		tokens: [
+			49, 3, 49, 3, 43, 3, 19, 3, 43, 3, 43, 45, 43, 3, 43, 3, 43, 45, 43, 3, 43, 3, 43, 45, 43, 3,
+			43,
+		],
+		reason: 'context',
+	},
+	{
+		name: 'a run under a seed at temperature 1.5 that fills the limit',
+		prompt: 'Refund my order',
+		context: 32,
+		sampler: { temperature: 1.5, seed: 7 },
+		tokens: [91, 194, 124, 196, 32, 94, 245, 245, 105, 213, 186, 40, 39, 1, 31, 183, 241, 76],
+		reason: 'context',
+	},
+	{
+		name: "Ollama's default sampler on the chat prompt",
+		prompt: GENERATION_CHAT_PROMPT,
+		context: 32,
+		sampler: { temperature: 0.8, topK: 40, topP: 0.9, seed: 8 },
+		tokens: [255, 35, 151, 226, 104, 147, 13, 196, 202, 80, 220],
+		reason: 'context',
+	},
+	{
+		name: 'tight top-k and top-p cuts under a seed',
+		prompt: 'hello world',
+		context: 32,
+		sampler: { temperature: 1, topK: 5, topP: 0.5, seed: 7 },
+		tokens: [
+			49, 3, 171, 125, 104, 64, 80, 3, 104, 125, 43, 45, 165, 64, 43, 64, 43, 106, 43, 125, 43, 125,
+			43, 45, 43, 3, 104,
+		],
+		reason: 'context',
+	},
+])
+
+/** Holds one host's generation reading: the digest of every generation, and the generations. */
+export interface GenerationParityReading {
+	/** Holds the SHA-256 of the UTF-8 JSON text of `generations`. */
+	readonly digest: Digest
+	/** Holds each case's tokens and reason, in case order. */
+	readonly generations: ReadonlyArray<
+		readonly [tokens: readonly number[], reason: GenerationReason]
+	>
+}
+
+/**
+ * Holds the tokens and reason each `GENERATION_DIGEST_CASES` entry declares, in case order: the
+ * generations a reading of `GENERATION_DIGEST` holds.
+ */
+export const GENERATION_DIGEST_OUTPUTS: GenerationParityReading['generations'] = Object.freeze(
+	GENERATION_DIGEST_CASES.map((entry) => Object.freeze([entry.tokens, entry.reason] as const)),
+)
+
+/**
+ * Holds the digest `computeGenerationParity` reads from `buildTinyChatBase` over
+ * `GENERATION_DIGEST_CASES` in every host: one committed expectation, so a Node run and a Chromium
+ * run that both match it write equal tokens and reasons.
+ *
+ * @remarks
+ * Read from the Node run on the serial executor on 2026-11-20. When the forward, the sampler, the
+ * tokenizer, `generate`, or the chat base change deliberately, the generation digest tests in
+ * `tests/src/core/integration.test.ts`, `tests/src/server/integration.test.ts`, and
+ * `tests/src/browser/integration.test.ts` fail together and print the generations each host wrote.
+ * Confirm that every host writes the same changed generations, then replace this value with their
+ * digest. A change that moves one host and not the other is a host mismatch, never a refresh.
+ */
+export const GENERATION_DIGEST: Digest =
+	'8c25e144059d161f6a592f3f8ed0d315d34dd44539160b02861d5059d1f07747'
+
+/**
+ * Runs the generation digest over a base in the host it runs in: loads the base in the strict mode
+ * once per case, at the case's limit, on an executor `createExecutor` returns, generates the case,
+ * and digests every case's tokens and reason.
+ *
+ * @param base - The base file, which the tiny chat base's shape and vocabulary describe
+ * @param cases - The generations; default: `GENERATION_DIGEST_CASES`
+ * @param createExecutor - Returns each case's executor, which its backbone then owns and destroys;
+ * default: `createSerialExecutor`
+ * @returns The digest of the generations, and the generations
+ */
+export async function computeGenerationParity(
+	base: Uint8Array<ArrayBuffer>,
+	cases: readonly GenerationCase[] = GENERATION_DIGEST_CASES,
+	createExecutor: () => ExecutorInterface = createSerialExecutor,
+): Promise<GenerationParityReading> {
+	const generations: Array<readonly [tokens: readonly number[], reason: GenerationReason]> = []
+	for (const entry of cases) {
+		const backbone = await createBackbone(new MemorySource(base), {
+			executor: createExecutor(),
+			strict: true,
+			limit: entry.context,
+		})
+		try {
+			generations.push(
+				await collectGeneration(
+					backbone.generate(backbone.tokenizer.encode(entry.prompt), buildGenerationOptions(entry)),
+				),
+			)
+		} finally {
+			await backbone.destroy()
+		}
+	}
+	return {
+		digest: await digestBytes(UTF8_ENCODER.encode(JSON.stringify(generations))),
+		generations,
+	}
+}
+
+/**
  * Copies a GGUF file with one bit of a named tensor's data flipped.
  *
  * @param bytes - The file

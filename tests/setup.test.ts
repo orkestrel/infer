@@ -8,9 +8,12 @@ import {
 	CHAT_BASE_TEMPLATE,
 	collectGeneration,
 	COMPLETION_CASES,
+	computeGenerationParity,
 	computeReferenceLogits,
 	GENERATION_CASES,
 	GENERATION_CHAT_PROMPT,
+	GENERATION_DIGEST_CASES,
+	GENERATION_DIGEST_OUTPUTS,
 	PREDICT_STEPS,
 	splitCompletionBytes,
 	streamCompletion,
@@ -789,6 +792,60 @@ describe('setup parity and yield fixtures', () => {
 		const parity = await computeParity(base, executor)
 		expect(parity).toStrictEqual(await computeParity(base))
 		await expect(executor.start(createContext())).rejects.toMatchObject({ code: 'DESTROYED' })
+	})
+
+	it('lists the generation digest cases: every generation case, then longer seeded and greedy runs that fit the chat base', () => {
+		const tokenizer = createTokenizer(readGGUFHeader(buildTinyChatBase()).metadata)
+		expect(GENERATION_DIGEST_CASES.slice(0, GENERATION_CASES.length)).toStrictEqual(
+			GENERATION_CASES,
+		)
+		expect(new Set(GENERATION_DIGEST_CASES.map((entry) => entry.name)).size).toBe(
+			GENERATION_DIGEST_CASES.length,
+		)
+		expect(
+			GENERATION_DIGEST_CASES.every(
+				(entry) => tokenizer.encode(entry.prompt).length + entry.tokens.length <= entry.context,
+			),
+		).toBe(true)
+		expect(
+			GENERATION_DIGEST_CASES.every((entry) =>
+				entry.tokens.every((token) => !tokenizer.ends.includes(token)),
+			),
+		).toBe(true)
+		const longer = GENERATION_DIGEST_CASES.slice(GENERATION_CASES.length)
+		expect(longer.every((entry) => entry.tokens.length > 10)).toBe(true)
+		expect(longer.some((entry) => entry.sampler === undefined)).toBe(true)
+		expect(
+			longer.some((entry) => entry.sampler?.topK !== undefined && entry.sampler.topP !== undefined),
+		).toBe(true)
+	})
+
+	it('reads each case to the tokens and reason it declares, and digests their JSON text', async () => {
+		const chat = buildTinyChatBase()
+		const reading = await computeGenerationParity(chat)
+		expect(reading.generations).toStrictEqual(GENERATION_DIGEST_OUTPUTS)
+		expect(GENERATION_DIGEST_OUTPUTS).toHaveLength(GENERATION_DIGEST_CASES.length)
+		expect(reading.digest).toMatch(/^[0-9a-f]{64}$/)
+		const last = requireValue(GENERATION_CASES.at(-1), 'the last generation case')
+		expect(await computeGenerationParity(chat, [last])).toStrictEqual({
+			digest: await digestBytes(UTF8_ENCODER.encode('[[[49],"context"]]')),
+			generations: [[[49], 'context']],
+		})
+	})
+
+	it('reads each case on an executor it creates, which the case destroys', async () => {
+		const chat = buildTinyChatBase()
+		const cases = GENERATION_CASES.slice(0, 2)
+		const executors = cases.map(() => createSerialExecutor())
+		const supply = executors.values()
+		const reading = await computeGenerationParity(chat, cases, () =>
+			requireValue(supply.next().value, 'an executor for each case'),
+		)
+		expect(reading).toStrictEqual(await computeGenerationParity(chat, cases))
+		expect(supply.next().done).toBe(true)
+		for (const executor of executors) {
+			await expect(executor.start(createContext())).rejects.toMatchObject({ code: 'DESTROYED' })
+		}
 	})
 })
 

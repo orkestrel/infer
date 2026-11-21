@@ -1,5 +1,6 @@
 import {
 	buildHeadGGUF,
+	compileKernel,
 	createBackbone,
 	createHead,
 	createLearnJudge,
@@ -13,12 +14,17 @@ import { afterAll, describe, expect, it } from 'vitest'
 import {
 	buildHeadFixture,
 	buildTinyBase,
+	buildTinyChatBase,
 	buildTinyWeights,
 	collectGeneration,
+	computeGenerationParity,
 	computeParity,
 	computeReferenceFeature,
 	computeReferenceLogits,
 	computeRelativeError,
+	GENERATION_DIGEST,
+	GENERATION_DIGEST_CASES,
+	GENERATION_DIGEST_OUTPUTS,
 	JUDGE_QUESTIONS,
 	matchesBits,
 	PARITY_DIGEST,
@@ -27,6 +33,7 @@ import {
 } from '../../setup.js'
 
 const BASE = buildTinyBase()
+const CHAT = buildTinyChatBase()
 const STATES: ReadonlyArray<readonly number[]> = [
 	[72],
 	[263, 0, 5, 200, 33, 17, 90],
@@ -127,5 +134,18 @@ describe('a backbone and a judge over Node worker threads', async () => {
 			createThreadExecutor(createNodeThreadHost({ size: 3 })),
 		)
 		expect(parity.digest).toBe(PARITY_DIGEST)
+	})
+
+	// C24, the Node threads reading, which `tests/src/core/integration.test.ts` states beside its
+	// controls. The host must compile the strict kernel for `ThreadExecutor` to run it on workers.
+	it('writes the committed generation digest with KERNEL_PROGRAM on Node workers', async () => {
+		expect(compileKernel(true, true)).toBeInstanceOf(WebAssembly.Module)
+		const reading = await computeGenerationParity(CHAT, GENERATION_DIGEST_CASES, () =>
+			createThreadExecutor(createNodeThreadHost({ size: 3 })),
+		)
+		expect(reading).toStrictEqual({
+			digest: GENERATION_DIGEST,
+			generations: GENERATION_DIGEST_OUTPUTS,
+		})
 	})
 })
