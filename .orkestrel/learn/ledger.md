@@ -28,3 +28,8 @@
 | 2026-11-20 | User: no Agent Ledger logic; the simplest Agent harness | `user` | `tenets.md` |
 | 2026-11-20 | U8: the generation digest on Node and Chromium | `opus`, Claude Opus 5.5 | `ee19a23` |
 | 2026-11-20 | U7: `LearnProvider` | `opus`, Claude Opus 5.5 (worktree) | `b38b0ab` |
+| 2026-11-20 | U9: real-model readings, the speed bar, and the consumer | `opus`, Claude Opus 5.5 | `7e0a9df` |
+| 2026-11-20 | `fault`: the thread protocol's double count, and the error channel | `opus`, Claude Opus 5.5 | `568fd4e` |
+| 2026-11-20 | `dedupe`: `isStop` and `computeMasses` | `opus`, Claude Opus 5.5 (worktree) | `535a077` |
+| 2026-11-20 | U10: the agreement and consumer Study against Ollama | `opus`, Claude Opus 5.5 (worktree) | branch `t3/item2-u10-ollama-agreement-study` |
+| 2026-11-20 | User: close non-ASCII with a second sealed supplement | `user` | `plan.md` § State |

@@ -171,7 +171,26 @@ Each item is owned by learn unless named.
 - **U8** (`ee19a23`): `GENERATION_DIGEST` `8c25e144…` over 13 strict generations is equal on Node serial, Node threads, Chromium serial, and Chromium threaded in the isolated page. C24 met, and the exit criterion's host-identity part with it.
 - **U7** (`b38b0ab`): `LearnProvider` and `createLearnProvider`; C21–C23 met. The last integrated run read 35 files, 1,666 passed and 2 skipped, and the guide check 31 of 31.
 - **Carried to cleanup:** the stop-string predicate appears twice (`checkProviderOptions`, `buildCompletion`), and softmax three times (`Head.predict`, `attendRows`, `computeSoftmax`); fold each into one, per the user's no-duplicates principle.
-- **Next action:** U9 (service readings, speed, and the real consumer run on SmolLM2-135M-Instruct); then U10 (the agreement and consumer Study), U11 (360M), U12 (the guide), and the audit.
+- **U9** (`7e0a9df`), on SmolLM2-135M-Instruct (`6cc428eb…`):
+  - **C1 on the real model:** cache identity, serial and on 15 workers.
+  - **A greedy chat reply ending on `<|im_end|>`.**
+  - **The real consumer:** it streams in-process through `createAgent(createLearnProvider({ backbone }))`, which meets the exit criterion's consumer part.
+  - **C25's bar:** the slowest of three solo Node medians, strict 35.7 tokens per second and fast 32.6, with prefill (3,826 and 3,794 ms at 1,024 tokens) and first token (133 and 145 ms) as ceilings, failing below 0.8 of them.
+  - **Chromium** read 34–38 strict and 33–36 fast. This meets the exit criterion's speed part.
+- **The `fault` unit** (`568fd4e`) found the Chromium worker fault in learn's own thread protocol. A late notify woke a worker with the generation unchanged; it re-served its share and counted itself done twice, releasing the calling thread early.
+  - **Repair:** `KERNEL_PROGRAM` waits until the generation moves.
+  - **Error channel:** a failing share's error name and message now reach the `THREAD` refusal through `THREAD_FAULT_RECORDER`.
+  - **Release:** `destroy` is proven to stop every worker on both hosts.
+  - **Readings:** before, 5 of 22 Chromium backbones faulted; after, none of 16 Chromium and 4 Node backbones did.
+- **`dedupe`** (`535a077`): `isStop` and `computeMasses` replace duplicated code; the sampler's softmax stays its own. **`dedupe-2`** runs now on the remaining duplicates the first census named.
+- **U10** (branch `t3/item2-u10-ollama-agreement-study`, unfolded) ran on the dedicated CPU daemon at 11436, Ollama 0.40.16, learn's own file `6cc428eb…`.
+  - **Agreement (C27):** 100% of decisive positions in all seven strata. The bar is met in six (prose 392, code 401, digits 414, rendered chat 396, whitespace 406, long 403). Non-ASCII reads 275 of 275, short of the 384 floor.
+  - **Controls:** both fail everywhere.
+  - **The consumer read (C26):** 144 of 144 criteria; every first divergence falls at a non-decisive position.
+  - **Why non-ASCII is short:** Ollama merges a token that ends inside a UTF-8 character into the next `logprobs` entry, so the instrument compares only before the first merge.
+- **2026-11-20, the user ruled:** close non-ASCII with a second sealed supplement, recorded before learn reads it. If it still falls short, it's reported as is.
+- **For `@orkestrel/study`'s next visit:** keyed replay re-verifies the whole seal per trial; its loader refuses `worker_threads`; and `@orkestrel/study/server` imports `@orkestrel/agent` statically.
+- **Next action:** fold U10 after its supplement; then U11 (SmolLM2-360M-Instruct, by a profile), U12 (the guide), the audit, and train's re-pin.
 
 ## Sequence
 
