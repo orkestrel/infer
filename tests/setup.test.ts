@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildChatBaseCheckpoint,
 	buildChatBaseTokenizerJSON,
@@ -114,6 +114,17 @@ import {
 	PROVIDER_MESSAGES,
 	PROVIDER_REFUSALS,
 	PROVIDER_STREAMS,
+	buildSpeedShape,
+	computeMedian,
+	createRecordingBackbone,
+	readGenerationSpeed,
+	readSpeedRun,
+	SPEED_PREFILL,
+	SPEED_PROMPT,
+	SPEED_RUNS,
+	SPEED_TEXT,
+	SPEED_TOKENS,
+	UNCLEAN_TEXT,
 } from './setup.js'
 import type { AttendCommand, GateCommand, MultiplyCommand } from '@src/core'
 import { createSerialExecutor } from '@src/core'
@@ -1074,6 +1085,149 @@ describe('setup completion and generation fixtures', () => {
 		} finally {
 			await backbone.destroy()
 		}
+	})
+
+	it('matches the replacement character and each chat control-token text, and no clean reply', () => {
+		const unclean = [
+			`Paris${String.fromCodePoint(0xfffd)}`,
+			'Paris.<|im_end|>',
+			'<|im_start|>assistant',
+			'end<|endoftext|>',
+		]
+		expect(unclean.filter((text) => UNCLEAN_TEXT.test(text))).toStrictEqual(unclean)
+		expect(
+			['The capital of France is Paris.', 'naïve café 😀', '<|im_end|', 'im_start'].some((text) =>
+				UNCLEAN_TEXT.test(text),
+			),
+		).toBe(false)
+	})
+
+	it('reads the nearest-rank median of finite readings, and refuses an empty or non-finite list', () => {
+		expect(computeMedian([3, 1, 2])).toBe(2)
+		expect(computeMedian([4, 1, 3, 2])).toBe(2)
+		expect(computeMedian([7.5])).toBe(7.5)
+		expect(computeMedian([30.1, 29.8, 31.4, 12.2, 30.0])).toBe(30.0)
+		expect(() => computeMedian([])).toThrow('at least one finite value')
+		expect(() => computeMedian([1, Number.NaN, 2])).toThrow('[1, NaN, 2]')
+		expect(() => computeMedian([1, Number.POSITIVE_INFINITY])).toThrow('finite')
+	})
+
+	it("builds the speed shape: the speed text's first 64 tokens, a text's first 1,024, 256 tokens, and 5 runs", () => {
+		const tokenizer = createTokenizer(readGGUFHeader(buildTinyChatBase()).metadata)
+		const text = SPEED_TEXT.repeat(8)
+		const shape = buildSpeedShape(tokenizer, text)
+		expect([SPEED_PROMPT, SPEED_PREFILL, SPEED_TOKENS, SPEED_RUNS]).toStrictEqual([
+			64, 1024, 256, 5,
+		])
+		expect(shape).toStrictEqual({
+			prompt: tokenizer.encode(SPEED_TEXT).slice(0, 64),
+			sequence: tokenizer.encode(text).slice(0, 1024),
+			tokens: 256,
+			runs: 5,
+		})
+		expect([shape.prompt.length, shape.sequence.length]).toStrictEqual([64, 1024])
+		expect(() => buildSpeedShape(tokenizer, SPEED_TEXT)).toThrow(
+			`the texts encode to 64 and ${tokenizer.encode(SPEED_TEXT).length} tokens`,
+		)
+	})
+
+	it('reads each timed run of a speed reading after a warm-up, each run generating what a fresh backbone generates, with the median of each measure', async () => {
+		const backbone = await createBackbone(new MemorySource(buildTinyChatBase()), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 16,
+		})
+		onTestFinished(() => backbone.destroy())
+		const fresh = await createBackbone(new MemorySource(buildTinyChatBase()), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 16,
+		})
+		onTestFinished(() => fresh.destroy())
+		const shape = {
+			prompt: backbone.tokenizer.encode('hello world'),
+			sequence: backbone.tokenizer.encode('Refund my order'),
+			tokens: 3,
+			runs: 3,
+		}
+		const reading = await readGenerationSpeed(backbone, shape)
+		const alone = await collectGeneration(fresh.generate(shape.prompt, { limit: 3 }))
+		expect(alone).toStrictEqual([[49, 3, 49], 'limit'])
+		expect(reading.runs.map((run) => [run.tokens, run.reason])).toStrictEqual([alone, alone, alone])
+		expect(
+			reading.runs.every(
+				(run) =>
+					[run.prefill, run.first, run.rate].every(Number.isFinite) &&
+					run.prefill > 0 &&
+					run.first > 0 &&
+					run.rate > 0,
+			),
+		).toBe(true)
+		expect([reading.prefill, reading.first, reading.rate]).toStrictEqual([
+			computeMedian(reading.runs.map((run) => run.prefill)),
+			computeMedian(reading.runs.map((run) => run.first)),
+			computeMedian(reading.runs.map((run) => run.rate)),
+		])
+		await expect(
+			readGenerationSpeed(backbone, { ...shape, sequence: [...shape.prompt, ...shape.sequence] }),
+		).rejects.toThrow('both open with')
+	})
+
+	it('refuses a speed run whose generation ends before its first token', async () => {
+		const ending = await createBackbone(
+			new MemorySource(
+				buildProviderChatBase(new Map([[GGUF_KEYS.turn, { encoding: 'uint32', value: 49 }]])),
+			),
+			{ executor: createSerialExecutor(), strict: true, limit: 16 },
+		)
+		onTestFinished(() => ending.destroy())
+		const shape = {
+			prompt: ending.tokenizer.encode('hello world'),
+			sequence: ending.tokenizer.encode('Refund my order'),
+			tokens: 3,
+			runs: 1,
+		}
+		expect(ending.tokenizer.ends).toContain(49)
+		await expect(readSpeedRun(ending, shape)).rejects.toThrow(
+			'The generation ended with end before its first token',
+		)
+	})
+
+	it('records each generation a recording backbone runs to its end, passing every call to the backbone it records', async () => {
+		const inner = await createBackbone(new MemorySource(buildTinyChatBase()), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 12,
+		})
+		onTestFinished(() => inner.destroy())
+		const { backbone, generations } = createRecordingBackbone(inner)
+		expect([backbone.architecture, backbone.digest, backbone.tokenizer]).toStrictEqual([
+			inner.architecture,
+			inner.digest,
+			inner.tokenizer,
+		])
+		expect([backbone.strict, backbone.limit]).toStrictEqual([true, 12])
+		const prompt = backbone.tokenizer.encode('hello world')
+		expect(await collectGeneration(backbone.generate(prompt, { limit: 3 }))).toStrictEqual([
+			[49, 3, 49],
+			'limit',
+		])
+		expect(await collectGeneration(backbone.generate(prompt))).toStrictEqual([
+			[49, 3, 49, 3, 43, 3, 19],
+			'context',
+		])
+		expect(generations.calls).toStrictEqual([
+			[prompt, [49, 3, 49], 'limit'],
+			[prompt, [49, 3, 49, 3, 43, 3, 19], 'context'],
+		])
+		const unfinished = backbone.generate(prompt)
+		await unfinished.next()
+		await unfinished.return({ reason: 'limit' })
+		expect(generations.count).toBe(2)
+		expect(matchesBits(await backbone.predict(prompt), await inner.predict(prompt))).toBe(true)
+		expect(await backbone.embed(prompt, 1)).toStrictEqual(await inner.embed(prompt, 1))
+		await backbone.destroy()
+		await expect(inner.predict(prompt)).rejects.toMatchObject({ code: 'DESTROYED' })
 	})
 })
 

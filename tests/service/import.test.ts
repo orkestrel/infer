@@ -1,4 +1,3 @@
-import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
 	computeElements,
@@ -23,7 +22,14 @@ import {
 } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { buildLlamaSources, buildShardNames, buildShards } from '../setup.js'
-import { digestFile, MODEL_ROOT, readModelFiles } from '../setupServer.js'
+import {
+	digestFile,
+	INSTRUCT_BASE_DIGEST,
+	INSTRUCT_DIGEST,
+	INSTRUCT_ROOT,
+	readCheckpointFiles,
+	readModelFiles,
+} from '../setupServer.js'
 
 describe('importBase on SmolLM2-135M', async () => {
 	const files = await readModelFiles()
@@ -170,46 +176,31 @@ describe('importBase on SmolLM2-135M', async () => {
 	})
 
 	it('reads its own tokenizer_config.json to the same ids config.json gives, and no template', async () => {
-		const settings = await readFile(join(MODEL_ROOT, 'tokenizer_config.json'), 'utf8')
 		const read = await readGGUF(
-			new MemorySource(importBase(files.weights, files.tokenizer, files.config, settings)),
+			new MemorySource(importBase(files.weights, files.tokenizer, files.config, files.settings)),
 		)
 		expect(read.metadata).toStrictEqual(header.metadata)
 		expect(readMetadataInteger(read.metadata, 'tokenizer.ggml.eos_token_id')).toBe(0)
 	})
 })
 
-// SmolLM2-135M-Instruct at Hugging Face revision `12fd25f7`, the checkpoint the exit criterion reads,
-// sits beside the pinned base; its directory holds no model card, so its files are read here.
+// SmolLM2-135M-Instruct at Hugging Face commit `12fd25f`, the checkpoint the exit criterion reads,
+// sits beside the pinned base; `tests/setupService.ts` checks its pinned digests before this runs.
 describe('importBase on SmolLM2-135M-Instruct, with its tokenizer_config.json', async () => {
-	const root = join(MODEL_ROOT, '..', 'smollm2-135m-instruct')
-	const weights = await readFile(join(root, 'model.safetensors'))
-	const tokenizer = await readFile(join(root, 'tokenizer.json'), 'utf8')
-	const config = await readFile(join(root, 'config.json'), 'utf8')
-	const settings = await readFile(join(root, 'tokenizer_config.json'), 'utf8')
-	const base = importBase(
-		new Uint8Array(weights.buffer, weights.byteOffset, weights.byteLength),
-		tokenizer,
-		config,
-		settings,
-	)
+	const { weights, tokenizer, config, settings } = await readCheckpointFiles(INSTRUCT_ROOT)
+	const base = importBase(weights, tokenizer, config, settings)
 	const header = await readGGUF(new MemorySource(base))
 	const template = readJSONRecord(settings, 'tokenizer_config.json')['chat_template']
 
-	it('reads the pinned checkpoint', async () => {
-		expect(await digestFile(join(root, 'model.safetensors'))).toBe(
-			'5af571cbf074e6d21a03528d2330792e532ca608f24ac70a143f6b369968ab8c',
-		)
+	it('reads the pinned checkpoint, to the pinned file the service readings load', async () => {
+		expect(await digestFile(join(INSTRUCT_ROOT, 'model.safetensors'))).toBe(INSTRUCT_DIGEST)
+		expect(await digestBytes(base)).toBe(INSTRUCT_BASE_DIGEST)
 	})
 
 	it('writes, without the tokenizer_config.json, the bytes of the F32-gain file Ollama 0.40.16 loads', async () => {
 		// U0 widened the gains of the BF16-gain import by hand to this file, which loaded and ran on
 		// Ollama's CPU path where the BF16-gain file crashed it.
-		const plain = importBase(
-			new Uint8Array(weights.buffer, weights.byteOffset, weights.byteLength),
-			tokenizer,
-			config,
-		)
+		const plain = importBase(weights, tokenizer, config)
 		expect(await digestBytes(plain)).toBe(
 			'443e9ca6a0fb4abe06669865bd5e3c6429c45cd60b2b8b196c457cfafc620089',
 		)

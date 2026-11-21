@@ -1,4 +1,3 @@
-import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
 	buildGGUF,
@@ -20,7 +19,13 @@ import {
 	mergeByRescan,
 	TOKENIZER_SAMPLE,
 } from '../setup.js'
-import { digestFile, MODEL_ROOT, readModelFiles } from '../setupServer.js'
+import {
+	digestFile,
+	INSTRUCT_ROOT,
+	INSTRUCT_SETTINGS_DIGEST,
+	readCheckpointFiles,
+	readModelFiles,
+} from '../setupServer.js'
 
 describe('the SmolLM2-135M tokenizer through a GGUF file', async () => {
 	const files = await readModelFiles()
@@ -85,9 +90,7 @@ describe('the SmolLM2-135M tokenizer through a GGUF file', async () => {
 // SmolLM2-135M-Instruct shares the base's tokenizer.json; its tokenizer_config.json carries the chat
 // template and names <|im_start|> and <|im_end|> as its beginning and end of sequence.
 describe('the SmolLM2-135M-Instruct tokenizer through a GGUF file', async () => {
-	const root = join(MODEL_ROOT, '..', 'smollm2-135m-instruct')
-	const definition = await readFile(join(root, 'tokenizer.json'), 'utf8')
-	const settings = await readFile(join(root, 'tokenizer_config.json'), 'utf8')
+	const { tokenizer: definition, settings } = await readCheckpointFiles(INSTRUCT_ROOT)
 	const tokenizer = createTokenizer(
 		readGGUFHeader(buildGGUF(tokenizerToMetadata(definition, settings), [], new Uint8Array(0)))
 			.metadata,
@@ -96,8 +99,8 @@ describe('the SmolLM2-135M-Instruct tokenizer through a GGUF file', async () => 
 
 	it('reads the tokenizer.json the base holds, and the pinned tokenizer_config.json', async () => {
 		expect(definition).toBe((await readModelFiles()).tokenizer)
-		expect(await digestFile(join(root, 'tokenizer_config.json'))).toBe(
-			'4ec77d44f62efeb38d7e044a1db318f6a939438425312dfa333b8382dbad98df',
+		expect(await digestFile(join(INSTRUCT_ROOT, 'tokenizer_config.json'))).toBe(
+			INSTRUCT_SETTINGS_DIGEST,
 		)
 	})
 

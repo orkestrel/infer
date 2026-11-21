@@ -1,9 +1,12 @@
+import type { ExecutorInterface } from '@src/core'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isArray, isNumber, isRecord, isString, parseJSON } from '@orkestrel/contract'
+import { createSerialExecutor, createThreadExecutor } from '@src/core'
+import { createNodeThreadHost } from '@src/server'
 
 /** Holds one E1 labelled row: its id, the state text the probes embedded, and its label. */
 export interface LabelledRow {
@@ -26,16 +29,48 @@ export interface ProbeReference {
 	readonly raised: number
 }
 
-/** Holds the pinned SmolLM2-135M files the service project reads, as text or bytes. */
-export interface ModelFiles {
+/** Holds the files of a checkpoint the service project imports, as text or bytes. */
+export interface CheckpointFiles {
 	/** Holds `model.safetensors`. */
 	readonly weights: Uint8Array
 	/** Holds `tokenizer.json`. */
 	readonly tokenizer: string
 	/** Holds `config.json`. */
 	readonly config: string
+	/** Holds `tokenizer_config.json`, which `importBase` reads the chat template and special ids from. */
+	readonly settings: string
+}
+
+/** Holds the pinned SmolLM2-135M files the service project reads, as text or bytes. */
+export interface ModelFiles extends CheckpointFiles {
 	/** Holds `README.md`, the real text the tokenizer proof round-trips. */
 	readonly readme: string
+}
+
+/** Holds one generation speed recorded on this host at the speed shape, in one kernel mode. */
+export interface RecordedSpeed {
+	/** If `true`, the reading ran the strict mode; if `false`, the fast mode. */
+	readonly strict: boolean
+	/** Holds the median tokens per second after the first token. */
+	readonly rate: number
+	/** Holds the median prefill over the shape's sequence, in milliseconds. */
+	readonly prefill: number
+	/** Holds the median time to the first token after the shape's prompt, in milliseconds. */
+	readonly first: number
+}
+
+/** Pins a checkpoint directory the service project reads: its name, revision, files, and digests. */
+export interface ModelPin {
+	/** Holds the checkpoint's Hugging Face repository. */
+	readonly name: string
+	/** Holds the checkpoint's Hugging Face revision. */
+	readonly revision: string
+	/** Holds the directory the files sit in. */
+	readonly root: string
+	/** Lists the file names the directory must hold. */
+	readonly files: readonly string[]
+	/** Holds the SHA-256 each pinned file must have, by file name. */
+	readonly digests: ReadonlyMap<string, string>
 }
 
 /** Holds the workspace root, which this module sits one directory below. */
@@ -54,6 +89,77 @@ export const MODEL_FILES: readonly string[] = Object.freeze([
 	'tokenizer_config.json',
 	'config.json',
 	'README.md',
+])
+
+/** Pins SmolLM2-135M at commit `93efa2f`, the base the judge and the tokenizer proofs read. */
+export const MODEL_PIN: ModelPin = Object.freeze({
+	name: 'HuggingFaceTB/SmolLM2-135M',
+	revision: '93efa2f',
+	root: MODEL_ROOT,
+	files: MODEL_FILES,
+	digests: new Map([['model.safetensors', MODEL_DIGEST]]),
+})
+
+/** Holds the git-ignored directory of SmolLM2-135M-Instruct at Hugging Face commit `12fd25f`. */
+export const INSTRUCT_ROOT = join(WORKSPACE_ROOT, 'tmp', 'ref', 'smollm2-135m-instruct')
+
+/** Holds the SHA-256 of SmolLM2-135M-Instruct's `model.safetensors` at commit `12fd25f`. */
+export const INSTRUCT_DIGEST = '5af571cbf074e6d21a03528d2330792e532ca608f24ac70a143f6b369968ab8c'
+
+/** Holds the SHA-256 of SmolLM2-135M-Instruct's `tokenizer_config.json`, which holds its chat template. */
+export const INSTRUCT_SETTINGS_DIGEST =
+	'4ec77d44f62efeb38d7e044a1db318f6a939438425312dfa333b8382dbad98df'
+
+/** Lists the SmolLM2-135M-Instruct files the service project needs; the directory holds no model card. */
+export const INSTRUCT_FILES: readonly string[] = Object.freeze([
+	'model.safetensors',
+	'tokenizer.json',
+	'tokenizer_config.json',
+	'config.json',
+])
+
+/** Pins SmolLM2-135M-Instruct at commit `12fd25f`, the checkpoint the exit criterion reads. */
+export const INSTRUCT_PIN: ModelPin = Object.freeze({
+	name: 'HuggingFaceTB/SmolLM2-135M-Instruct',
+	revision: '12fd25f',
+	root: INSTRUCT_ROOT,
+	files: INSTRUCT_FILES,
+	digests: new Map([
+		['model.safetensors', INSTRUCT_DIGEST],
+		['tokenizer_config.json', INSTRUCT_SETTINGS_DIGEST],
+	]),
+})
+
+/**
+ * Holds the SHA-256 of the base `importBase` writes from the pinned Instruct checkpoint with its
+ * `tokenizer_config.json`: the file every Instruct reading loads, on Node and in Chromium.
+ */
+export const INSTRUCT_BASE_DIGEST =
+	'6cc428ebedb46e0074d0f25e888e20c54a6791fd47b64f7e0f00722ed2c22b96'
+
+/** Holds the share of a recorded speed below which a service reading fails, per the plan's § Design. */
+export const SPEED_FLOOR = 0.8
+
+/**
+ * Holds the speeds the speed shape read on SmolLM2-135M-Instruct over 15 Node workers on this host,
+ * an Intel Core i7-10700 with 16 logical processors, in the strict and the fast mode: for each
+ * measure, the slowest median of three solo runs on Node 22.23.5 on 2026-11-20, rounded to one
+ * decimal, so the floor sits outside the spread those runs read.
+ */
+export const SPEED_READINGS: readonly RecordedSpeed[] = Object.freeze([
+	{ strict: true, rate: 35.7, prefill: 3826.0, first: 133.1 },
+	{ strict: false, rate: 32.6, prefill: 3794.2, first: 145.2 },
+])
+
+/**
+ * Lists the executors the service readings run a real model on, each with the factory of one not yet
+ * started: 15 Node workers, then the serial executor.
+ */
+export const SERVICE_EXECUTORS: ReadonlyArray<
+	readonly [label: string, create: () => ExecutorInterface]
+> = Object.freeze([
+	['on 15 Node workers', () => createThreadExecutor(createNodeThreadHost({ size: 15 }))],
+	['serially', () => createSerialExecutor()],
 ])
 
 /** Holds the git-ignored probe directory whose outputs the learn-parity probe compares against. */
@@ -99,47 +205,72 @@ export async function digestFile(path: string): Promise<string> {
 }
 
 /**
- * Lists the model files missing from a model directory.
+ * Lists the files a pinned checkpoint directory lacks.
  *
- * @param root - The model directory
- * @returns The missing file names, in `MODEL_FILES` order
+ * @param pin - The pinned checkpoint. Default: `MODEL_PIN`
+ * @returns The missing file names, in the pin's file order
  */
-export function findMissingModelFiles(root: string): readonly string[] {
-	return MODEL_FILES.filter((name) => !existsSync(join(root, name)))
+export function findMissingModelFiles(pin: ModelPin = MODEL_PIN): readonly string[] {
+	return pin.files.filter((name) => !existsSync(join(pin.root, name)))
 }
 
 /**
- * Throws a loud error unless the pinned model sits in a directory with the pinned weights digest.
+ * Throws a loud error unless a pinned checkpoint's directory holds every file, each pinned file with
+ * its pinned digest.
  *
- * @param root - The model directory. Default: `MODEL_ROOT`
+ * @param pin - The pinned checkpoint. Default: `MODEL_PIN`
  */
-export async function requireModel(root: string = MODEL_ROOT): Promise<void> {
-	const missing = findMissingModelFiles(root)
+export async function requireModel(pin: ModelPin = MODEL_PIN): Promise<void> {
+	const missing = findMissingModelFiles(pin)
 	if (missing.length > 0) {
 		throw new Error(
-			`The service project needs SmolLM2-135M at Hugging Face commit 93efa2f in ${root}; it lacks ${missing.join(', ')}. Download HuggingFaceTB/SmolLM2-135M at that commit into that directory.`,
+			`The service project needs ${pin.name} at Hugging Face commit ${pin.revision} in ${pin.root}; it lacks ${missing.join(', ')}. Download ${pin.name} at that commit into that directory.`,
 		)
 	}
-	const digest = await digestFile(join(root, 'model.safetensors'))
-	if (digest !== MODEL_DIGEST) {
+	const readings = await Promise.all(
+		[...pin.digests].map(
+			async ([name, pinned]) => [name, pinned, await digestFile(join(pin.root, name))] as const,
+		),
+	)
+	const changed = readings.filter(([, pinned, digest]) => digest !== pinned)
+	if (changed.length > 0) {
 		throw new Error(
-			`The model.safetensors in ${root} has SHA-256 ${digest}; the service project pins ${MODEL_DIGEST}, commit 93efa2f.`,
+			changed
+				.map(
+					([name, pinned, digest]) =>
+						`The ${name} in ${pin.root} has SHA-256 ${digest}; the service project pins ${pinned}, commit ${pin.revision}.`,
+				)
+				.join(' '),
 		)
 	}
 }
 
 /**
- * Reads the pinned model's files, the weights as a plain byte array.
+ * Reads a checkpoint's weights, tokenizer, configuration, and tokenizer settings, the weights as a
+ * plain byte array; it reads no model card.
  *
- * @param root - The model directory. Default: `MODEL_ROOT`
+ * @param root - The checkpoint directory
  * @returns The files
  */
-export async function readModelFiles(root: string = MODEL_ROOT): Promise<ModelFiles> {
+export async function readCheckpointFiles(root: string): Promise<CheckpointFiles> {
 	const weights = await readFile(join(root, 'model.safetensors'))
 	return {
 		weights: new Uint8Array(weights.buffer, weights.byteOffset, weights.byteLength),
 		tokenizer: await readFile(join(root, 'tokenizer.json'), 'utf8'),
 		config: await readFile(join(root, 'config.json'), 'utf8'),
+		settings: await readFile(join(root, 'tokenizer_config.json'), 'utf8'),
+	}
+}
+
+/**
+ * Reads the pinned model's files and its model card, the weights as a plain byte array.
+ *
+ * @param root - The model directory. Default: `MODEL_ROOT`
+ * @returns The files
+ */
+export async function readModelFiles(root: string = MODEL_ROOT): Promise<ModelFiles> {
+	return {
+		...(await readCheckpointFiles(root)),
 		readme: await readFile(join(root, 'README.md'), 'utf8'),
 	}
 }

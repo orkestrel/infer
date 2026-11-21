@@ -1,4 +1,5 @@
 import type {
+	BackboneInterface,
 	BackboneOptions,
 	ByteSourceInterface,
 	Calibration,
@@ -2563,6 +2564,261 @@ export async function collectGeneration(
 		const step = await generation.next()
 		if (step.done) return [tokens, step.value.reason]
 		tokens.push(step.value)
+	}
+}
+
+/** Holds the question the service readings ask SmolLM2-135M-Instruct, rendered with its chat template. */
+export const SERVICE_QUESTION = 'What is the capital of France?'
+
+/** Holds the conversation the service readings render: `SERVICE_QUESTION` as one user message. */
+export const SERVICE_MESSAGES: readonly Message[] = Object.freeze([
+	{ id: 'm1', role: 'user', content: SERVICE_QUESTION },
+])
+
+/**
+ * Matches what cleanly decoded generated text never holds: the replacement character, which a
+ * malformed or unfinished UTF-8 sequence decodes to, and SmolLM2's chat control-token texts.
+ */
+export const UNCLEAN_TEXT = new RegExp(
+	`${String.fromCodePoint(0xfffd)}|<\\|im_start\\|>|<\\|im_end\\|>|<\\|endoftext\\|>`,
+	'u',
+)
+
+/** Holds the prompt length, in tokens, of each speed run's generation, per the plan's § Design. */
+export const SPEED_PROMPT = 64
+
+/** Holds the greedy tokens each speed run generates. */
+export const SPEED_TOKENS = 256
+
+/** Holds the timed runs of one speed reading, which follow one untimed warm-up run. */
+export const SPEED_RUNS = 5
+
+/** Holds the length, in tokens, of the sequence each speed run's prefill reads. */
+export const SPEED_PREFILL = 1024
+
+/** Holds the prose whose first `SPEED_PROMPT` tokens are each speed run's prompt. */
+export const SPEED_TEXT =
+	'The history of the printing press begins in the fifteenth century, when Johannes Gutenberg combined movable metal type, oil-based ink, and a wooden screw press into a system that could produce books at a scale no scribe could match. Within fifty years, presses operated in more than two hundred European cities, and the price of a book fell sharply.'
+
+/** Describes one speed reading: the prompt, the prefill's sequence, the tokens each run generates, and the timed runs. */
+export interface SpeedShape {
+	/** Holds the prompt's token ids, which each run generates greedily after. */
+	readonly prompt: readonly number[]
+	/** Holds the token ids each run's prefill predicts over, on a cache that shares none of them. */
+	readonly sequence: readonly number[]
+	/** Holds the greedy tokens each run generates. */
+	readonly tokens: number
+	/** Holds the timed runs, after one untimed warm-up run. */
+	readonly runs: number
+}
+
+/** Holds one timed speed run. */
+export interface SpeedRun {
+	/** Holds the milliseconds one `predict` over the shape's sequence took on a cache sharing none of it. */
+	readonly prefill: number
+	/** Holds the milliseconds from the generation's start, on a cache sharing none of the prompt, to its first token. */
+	readonly first: number
+	/** Holds the tokens per second after the first: the later tokens over the time from the first token to the last. */
+	readonly rate: number
+	/** Holds the generated token ids. */
+	readonly tokens: readonly number[]
+	/** Holds why the generation ended. */
+	readonly reason: GenerationReason
+}
+
+/** Holds one speed reading: each timed run, and the median of each of the runs' measures. */
+export interface SpeedReading {
+	/** Holds the timed runs, in order. */
+	readonly runs: readonly SpeedRun[]
+	/** Holds the median prefill, in milliseconds. */
+	readonly prefill: number
+	/** Holds the median time to the first token, in milliseconds. */
+	readonly first: number
+	/** Holds the median tokens per second after the first token. */
+	readonly rate: number
+}
+
+/**
+ * Returns the median of a list of readings: the nearest-rank 50th percentile, which is the middle
+ * value of an odd count and the lower middle value of an even one.
+ *
+ * @param values - The readings, in any order
+ * @returns The median
+ */
+export function computeMedian(values: readonly number[]): number {
+	if (values.length === 0 || !values.every(Number.isFinite)) {
+		throw new Error(
+			`A median reads at least one finite value; it was given [${values.join(', ')}].`,
+		)
+	}
+	return values.toSorted((one, two) => one - two)[Math.ceil(values.length / 2) - 1] ?? Number.NaN
+}
+
+/**
+ * Builds the speed reading's shape over a tokenizer: the first `SPEED_PROMPT` tokens of
+ * `SPEED_TEXT` as the prompt, and the first `SPEED_PREFILL` tokens of a text as the prefill's
+ * sequence.
+ *
+ * @param tokenizer - The base's tokenizer
+ * @param text - The prefill's text, which encodes to at least `SPEED_PREFILL` tokens
+ * @returns The shape, with `SPEED_TOKENS` tokens per run and `SPEED_RUNS` timed runs
+ */
+export function buildSpeedShape(tokenizer: TokenizerInterface, text: string): SpeedShape {
+	const prompt = tokenizer.encode(SPEED_TEXT).slice(0, SPEED_PROMPT)
+	const sequence = tokenizer.encode(text).slice(0, SPEED_PREFILL)
+	if (prompt.length < SPEED_PROMPT || sequence.length < SPEED_PREFILL) {
+		throw new Error(
+			`A speed shape reads a ${SPEED_PROMPT}-token prompt and a ${SPEED_PREFILL}-token prefill; the texts encode to ${prompt.length} and ${sequence.length} tokens.`,
+		)
+	}
+	return { prompt, sequence, tokens: SPEED_TOKENS, runs: SPEED_RUNS }
+}
+
+/**
+ * Reads one speed run on a backbone: one `predict` over the shape's sequence, then one greedy
+ * generation of the shape's tokens after its prompt, timing the prefill, the first token, and the
+ * tokens after it.
+ *
+ * @remarks
+ * The prefill and the generation each start on a cache that shares none of their tokens only when
+ * the prompt's and the sequence's first tokens differ, which `readGenerationSpeed` checks.
+ *
+ * @param backbone - The backbone, whose `limit` admits the sequence and the prompt with its tokens
+ * @param shape - The reading's shape
+ * @returns The run
+ */
+export async function readSpeedRun(
+	backbone: BackboneInterface,
+	shape: SpeedShape,
+): Promise<SpeedRun> {
+	const begun = performance.now()
+	await backbone.predict(shape.sequence)
+	const started = performance.now()
+	const generation = backbone.generate(shape.prompt, { limit: shape.tokens })
+	const head = await generation.next()
+	const first = performance.now()
+	if (head.done === true) {
+		throw new Error(
+			`The generation ended with ${head.value.reason} before its first token; a speed run reads at least one.`,
+		)
+	}
+	const [rest, reason] = await collectGeneration(generation)
+	const ended = performance.now()
+	return {
+		prefill: started - begun,
+		first: first - started,
+		rate: rest.length === 0 ? 0 : (rest.length * 1000) / (ended - first),
+		tokens: [head.value, ...rest],
+		reason,
+	}
+}
+
+/**
+ * Reads a backbone's generation speed at a shape: one untimed warm-up run, then the shape's timed
+ * runs one after another, and the median of each measure.
+ *
+ * @remarks
+ * Throws when the prompt and the sequence share their first token, because each run's prefill and
+ * generation would then reuse the cache the run before left.
+ *
+ * @param backbone - The backbone, whose `limit` admits the sequence and the prompt with its tokens
+ * @param shape - The reading's shape
+ * @returns The reading
+ */
+export async function readGenerationSpeed(
+	backbone: BackboneInterface,
+	shape: SpeedShape,
+): Promise<SpeedReading> {
+	if (shape.prompt[0] === shape.sequence[0]) {
+		throw new Error(
+			`A speed shape's prompt and sequence must open with different tokens, so neither reuses the cache the other left; both open with ${shape.prompt[0]}.`,
+		)
+	}
+	await readSpeedRun(backbone, shape)
+	const runs: SpeedRun[] = []
+	for (const _ of Array.from({ length: shape.runs })) runs.push(await readSpeedRun(backbone, shape))
+	return {
+		runs,
+		prefill: computeMedian(runs.map((run) => run.prefill)),
+		first: computeMedian(runs.map((run) => run.first)),
+		rate: computeMedian(runs.map((run) => run.rate)),
+	}
+}
+
+/** Records one generation that ran to its end: its prompt, the tokens it yielded, and its reason. */
+export type GenerationRecord = [
+	prompt: readonly number[],
+	tokens: readonly number[],
+	reason: GenerationReason,
+]
+
+/** Holds a backbone that records each generation it runs, and the recorder of those generations. */
+export interface RecordingBackbone {
+	/** Holds the backbone, which runs every call on the backbone it records. */
+	readonly backbone: BackboneInterface
+	/** Records each generation that ran to its end. */
+	readonly generations: RecorderInterface<GenerationRecord>
+}
+
+/**
+ * Yields a generation's tokens unchanged and, when it ends, records its prompt, its tokens, and its
+ * reason. A generation that throws or that its consumer returns early is not recorded.
+ *
+ * @param prompt - The prompt the generation runs after
+ * @param generation - The generation
+ * @param recorder - The recorder the ended generation goes to
+ * @returns A generator of the same tokens, returning the same result
+ */
+export async function* recordGeneration(
+	prompt: readonly number[],
+	generation: AsyncGenerator<number, GenerationResult>,
+	recorder: RecorderInterface<GenerationRecord>,
+): AsyncGenerator<number, GenerationResult> {
+	const tokens: number[] = []
+	for (;;) {
+		const step = await generation.next()
+		if (step.done === true) {
+			recorder.handler([...prompt], [...tokens], step.value.reason)
+			return step.value
+		}
+		tokens.push(step.value)
+		yield step.value
+	}
+}
+
+/**
+ * Creates a backbone that runs every call on another backbone and records each generation that runs
+ * to its end, so a proof reads a consumer's prompt and draws beside what the consumer reports.
+ *
+ * @param inner - The backbone each call runs on
+ * @returns The recording backbone and its recorder
+ */
+export function createRecordingBackbone(inner: BackboneInterface): RecordingBackbone {
+	const generations = createRecorder<GenerationRecord>()
+	return {
+		generations,
+		backbone: {
+			get architecture() {
+				return inner.architecture
+			},
+			get digest() {
+				return inner.digest
+			},
+			get tokenizer() {
+				return inner.tokenizer
+			},
+			get strict() {
+				return inner.strict
+			},
+			get limit() {
+				return inner.limit
+			},
+			embed: async (tokens, depth, signal) => inner.embed(tokens, depth, signal),
+			predict: async (tokens, signal) => inner.predict(tokens, signal),
+			generate: (tokens, options, signal) =>
+				recordGeneration(tokens, inner.generate(tokens, options, signal), generations),
+			destroy: async () => inner.destroy(),
+		},
 	}
 }
 

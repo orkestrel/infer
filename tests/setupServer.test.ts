@@ -1,21 +1,34 @@
 import { createScratch } from '@orkestrel/test/server'
-import { writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { SerialExecutor, ThreadExecutor } from '@src/core'
 import { afterAll, describe, expect, it } from 'vitest'
 import {
 	decodeLabelledRow,
 	digestFile,
 	E1_ROOT,
 	findMissingModelFiles,
+	INSTRUCT_BASE_DIGEST,
+	INSTRUCT_DIGEST,
+	INSTRUCT_FILES,
+	INSTRUCT_PIN,
+	INSTRUCT_ROOT,
+	INSTRUCT_SETTINGS_DIGEST,
 	MODEL_DIGEST,
 	MODEL_FILES,
+	MODEL_PIN,
 	MODEL_ROOT,
 	PROBE_FEATURES_PATH,
 	PROBE_HEADS_PATH,
 	PROBE_INDEX_PATH,
 	PROBE_RESULT_PATH,
+	readCheckpointFiles,
 	readLabelledRows,
+	readModelFiles,
 	requireModel,
+	SERVICE_EXECUTORS,
+	SPEED_FLOOR,
+	SPEED_READINGS,
 	WORKSPACE_ROOT,
 } from './setupServer.js'
 
@@ -35,19 +48,109 @@ describe('setup server helpers', () => {
 	})
 
 	it('names the missing model files and refuses a directory that lacks them', async () => {
-		expect(findMissingModelFiles(scratch.path)).toStrictEqual(MODEL_FILES)
-		await expect(requireModel(scratch.path)).rejects.toThrow('93efa2f')
+		const pin = { ...MODEL_PIN, root: join(scratch.path, 'base') }
+		mkdirSync(pin.root)
+		expect(findMissingModelFiles(pin)).toStrictEqual(MODEL_FILES)
+		await expect(requireModel(pin)).rejects.toThrow('93efa2f')
 	})
 
 	it('refuses model files whose weights digest differs', async () => {
-		for (const name of MODEL_FILES) writeFileSync(join(scratch.path, name), 'x')
-		expect(findMissingModelFiles(scratch.path)).toStrictEqual([])
-		await expect(requireModel(scratch.path)).rejects.toThrow(MODEL_DIGEST)
+		const pin = { ...MODEL_PIN, root: join(scratch.path, 'changed') }
+		mkdirSync(pin.root)
+		for (const name of MODEL_FILES) writeFileSync(join(pin.root, name), 'x')
+		expect(findMissingModelFiles(pin)).toStrictEqual([])
+		await expect(requireModel(pin)).rejects.toThrow(MODEL_DIGEST)
 	})
 
-	it('anchors the model directory under the workspace', () => {
+	it('names the Instruct checkpoint, which holds no model card, and refuses a directory that lacks its files', async () => {
+		const pin = { ...INSTRUCT_PIN, root: join(scratch.path, 'instruct') }
+		mkdirSync(pin.root)
+		expect(INSTRUCT_FILES).not.toContain('README.md')
+		expect(findMissingModelFiles(pin)).toStrictEqual(INSTRUCT_FILES)
+		await expect(requireModel(pin)).rejects.toThrow(
+			'HuggingFaceTB/SmolLM2-135M-Instruct at Hugging Face commit 12fd25f',
+		)
+	})
+
+	it('refuses the Instruct files naming each pinned digest that differs, the weights and the tokenizer settings', async () => {
+		const pin = { ...INSTRUCT_PIN, root: join(scratch.path, 'instruct-changed') }
+		mkdirSync(pin.root)
+		for (const name of INSTRUCT_FILES) writeFileSync(join(pin.root, name), 'x')
+		expect(findMissingModelFiles(pin)).toStrictEqual([])
+		const refusal = requireModel(pin)
+		await expect(refusal).rejects.toThrow(`pins ${INSTRUCT_DIGEST}`)
+		await expect(refusal).rejects.toThrow(`pins ${INSTRUCT_SETTINGS_DIGEST}`)
+	})
+
+	it('admits a directory whose pinned files carry their pinned digests, and refuses one changed file', async () => {
+		const root = join(scratch.path, 'pinned')
+		mkdirSync(root)
+		for (const name of INSTRUCT_FILES) writeFileSync(join(root, name), name)
+		const digests = new Map(
+			await Promise.all(
+				['model.safetensors', 'tokenizer_config.json'].map(
+					async (name) => [name, await digestFile(join(root, name))] as const,
+				),
+			),
+		)
+		const pin = { ...INSTRUCT_PIN, root, digests }
+		await expect(requireModel(pin)).resolves.toBeUndefined()
+		writeFileSync(join(root, 'tokenizer_config.json'), '{}')
+		await expect(requireModel(pin)).rejects.toThrow('The tokenizer_config.json in')
+	})
+
+	it('reads a checkpoint without a model card, and the base with its model card', async () => {
+		const root = join(scratch.path, 'read')
+		mkdirSync(root)
+		writeFileSync(join(root, 'model.safetensors'), Uint8Array.of(1, 2, 3))
+		writeFileSync(join(root, 'tokenizer.json'), 'tokens')
+		writeFileSync(join(root, 'config.json'), 'settings of the model')
+		writeFileSync(join(root, 'tokenizer_config.json'), 'settings of the tokenizer')
+		expect(await readCheckpointFiles(root)).toStrictEqual({
+			weights: Uint8Array.of(1, 2, 3),
+			tokenizer: 'tokens',
+			config: 'settings of the model',
+			settings: 'settings of the tokenizer',
+		})
+		await expect(readModelFiles(root)).rejects.toThrow('README.md')
+		writeFileSync(join(root, 'README.md'), 'card')
+		expect(await readModelFiles(root)).toMatchObject({
+			settings: 'settings of the tokenizer',
+			readme: 'card',
+		})
+	})
+
+	it('anchors the model directories under the workspace', () => {
 		expect(MODEL_ROOT.startsWith(WORKSPACE_ROOT)).toBe(true)
 		expect(MODEL_ROOT.endsWith(join('tmp', 'ref', 'smollm2-135m'))).toBe(true)
+		expect(INSTRUCT_ROOT.startsWith(WORKSPACE_ROOT)).toBe(true)
+		expect(INSTRUCT_ROOT.endsWith(join('tmp', 'ref', 'smollm2-135m-instruct'))).toBe(true)
+		expect([MODEL_PIN.root, INSTRUCT_PIN.root]).toStrictEqual([MODEL_ROOT, INSTRUCT_ROOT])
+	})
+
+	it('lists the service executors, 15 Node workers then the serial executor, each factory making a fresh one', async () => {
+		expect(SERVICE_EXECUTORS.map(([label]) => label)).toStrictEqual([
+			'on 15 Node workers',
+			'serially',
+		])
+		const executors = SERVICE_EXECUTORS.map(([, create]) => create())
+		expect(executors[0]).toBeInstanceOf(ThreadExecutor)
+		expect(executors[1]).toBeInstanceOf(SerialExecutor)
+		expect(SERVICE_EXECUTORS.map(([, create]) => create())).not.toContain(executors[0])
+		await Promise.all(executors.map(async (executor) => executor.destroy()))
+	})
+
+	it('records one speed for each kernel mode, each finite and positive, under a floor of 0.8', () => {
+		expect(SPEED_READINGS.map((reading) => reading.strict)).toStrictEqual([true, false])
+		expect(
+			SPEED_READINGS.every((reading) =>
+				[reading.rate, reading.prefill, reading.first].every(
+					(value) => Number.isFinite(value) && value > 0,
+				),
+			),
+		).toBe(true)
+		expect(SPEED_FLOOR).toBe(0.8)
+		expect(INSTRUCT_BASE_DIGEST).toMatch(/^[0-9a-f]{64}$/u)
 	})
 
 	it('decodes an E1 row into the state the probes embedded', () => {

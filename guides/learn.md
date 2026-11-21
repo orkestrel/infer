@@ -529,7 +529,7 @@ rather than expiring it.
 ## Costs and limits
 
 Every figure here is a reading from a recorded run on SmolLM2-135M, whose imported base is
-270,814,720 bytes. The P1 and P2 probes are recorded in `eb9eb20`, and the service gates in the run
+270,814,720 bytes, except the generation readings, which name SmolLM2-135M-Instruct. The P1 and P2 probes are recorded in `eb9eb20`, and the service gates in the run
 behind `5814a8b` (2026-11-20):
 
 - **One judge call** at a 75-token state, depth 18, on 15 Node workers: a median of 73.0 ms over
@@ -550,6 +550,30 @@ behind `5814a8b` (2026-11-20):
 - **The memory ceiling** is one 32-bit WebAssembly memory, `KERNEL_PAGES` pages of `MEMORY_PAGE`
   bytes, 4 GiB. The weights load widened to F32, so a model of more than about 1.07 billion loaded
   weights refuses.
+
+Generation reads at one shape on SmolLM2-135M-Instruct, imported with its `tokenizer_config.json`
+to a 270,885,408-byte base: 15 workers, a 64-token prompt, 256 greedy tokens, and the median of 5
+runs after one warm-up run. Tokens per second count the tokens after the first over the time from
+the first token to the last. The prefill is one `predict` over 1,024 tokens, and the first token is
+timed from the start of `generate` after the 64-token prompt, each on a cache that shares none of
+its tokens. The following table holds one solo run per host on an Intel Core i7-10700 with 16
+logical processors, on 2026-11-20: Node 22.23.5 on Node workers, and Playwright's Chromium 159 on
+Web Workers in a cross-origin isolated page that reads the same base through `createHTTPSource`:
+
+| Host     | Mode   | Tokens per second | Prefill at 1,024 tokens | First token |
+| -------- | ------ | ----------------- | ----------------------- | ----------- |
+| Node     | strict | 36.5              | 3,668.5 ms              | 128.1 ms    |
+| Node     | fast   | 37.2              | 2,985.5 ms              | 106.8 ms    |
+| Chromium | strict | 37.8              | 3,646.1 ms              | 128.6 ms    |
+| Chromium | fast   | 35.8              | 3,321.2 ms              | 136.5 ms    |
+
+Two more solo runs on Node read strict medians of 35.7 and 36.4 tokens per second and fast medians
+of 32.6 and 36.8, with fast prefills of 3,794.2 ms and 3,096.0 ms. Two more Chromium runs read
+strict medians of 34.0 and 36.4 tokens per second and a fast median of 33.2. At this shape the fast
+mode decodes no faster than the strict mode, and on Node it saves up to a fifth of the prefill. The
+service gates bar each Node measure at the slowest median of the three Node runs on that host: a
+median below 0.8 of those tokens per second, or a prefill or a first token above that time divided
+by 0.8, fails.
 
 Node and Chromium agree bit for bit in the strict mode, which uses no relaxed SIMD operation and
 no host exponential. The P2 probe read 500 of 500 rows bit-identical with zero flipped decisions in
@@ -1549,7 +1573,18 @@ The proofs behind this guide, by subject:
 - [`tests/src/core/tokenizers/WordMerge.test.ts`](../tests/src/core/tokenizers/WordMerge.test.ts):
   the merge against the rescanning merge it replaced, over seeded words and merge lists.
 - [`tests/service`](../tests/service): the live readings on SmolLM2-135M, the judge call's latency
-  at 75 tokens and at the admitted state limit included.
+  at 75 tokens and at the admitted state limit included, and on SmolLM2-135M-Instruct imported with
+  its `tokenizer_config.json`:
+  - [`tests/service/backbone.test.ts`](../tests/service/backbone.test.ts): `predict` after an
+    extension and after a divergence of the cached sequence, against a fresh backbone, bit for bit
+    in the strict mode, on 15 Node workers and on the serial executor;
+  - [`tests/service/generation.test.ts`](../tests/service/generation.test.ts): a greedy reply to a
+    rendered chat prompt that ends on `<|im_end|>` and decodes cleanly, and the generation speed
+    bar in each mode, which fails below 0.8 of the speed recorded on the reference host;
+  - [`tests/service/provider.test.ts`](../tests/service/provider.test.ts): a reply streamed through
+    `createAgent` with its default options from a provider with its default sampler, its deltas,
+    usage, and model stop checked against the prompt and draws the backbone recorded, and
+    `truncated` at a token cap.
 
 ## See also
 
