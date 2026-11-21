@@ -59,8 +59,10 @@ export function compileKernel(strict: boolean, shared: boolean): WebAssembly.Mod
  * `trim_blocks` and `lstrip_blocks` on, and the whitespace markers applied. Thrown with the
  * `ARGUMENT` code when the source is not a string. Thrown with the `FORMAT` code, the position in
  * `context.line` and `context.column`, for a malformed source; for a feature the subset leaves out,
- * also naming it in `context.feature`; and for a tree nested deeper than `JINJA_DEPTH_LIMIT`, also
- * holding the limit in `context.limit`.
+ * also naming it in `context.feature`; and for a template that nests more than `JINJA_DEPTH_LIMIT`
+ * levels below its top, also holding the limit in `context.limit`. A top-level statement sits at
+ * level 0, and each statement, operand, and parenthesized expression one level below what holds
+ * it, so 64 nested `if` blocks and a chain of 64 operands compile, and one more of either refuses.
  *
  * @param source - The template's Jinja source
  * @returns The compiled statements, in order
@@ -79,7 +81,7 @@ export function compileChatTemplate(source: string): readonly ChatTemplateStatem
 	const [statements] = compileJinjaStatements(
 		scanJinjaTokens(normalizeJinjaSource(source)),
 		0,
-		1,
+		0,
 		[],
 		false,
 	)
@@ -96,16 +98,16 @@ export function compileChatTemplate(source: string): readonly ChatTemplateStatem
  *
  * @param tokens - The template's tokens
  * @param start - The position of the run's first token
- * @param depth - The nesting depth of the run's statements, counted from 1
+ * @param depth - The level of the run's statements, 0 at the top of the template
  * @param ends - The names of the block tags that end the run; none, at the top of the template
  * @param loop - If `true`, the run sits inside a `for` loop and admits `break` and `continue`; if
  * `false`, it refuses both
  * @returns The statements, the position of the block tag that ends the run or of the `end` token,
- * and the tallest statement's height
+ * and the tallest statement's height: the levels below it, 0 for text
  *
  * @example
  * ```ts
- * compileJinjaStatements(scanJinjaTokens('Hi{% endif %}'), 0, 1, ['endif'], false)[1] // 1
+ * compileJinjaStatements(scanJinjaTokens('Hi{% endif %}'), 0, 0, ['endif'], false)[1] // 1
  * ```
  */
 export function compileJinjaStatements(
@@ -130,7 +132,7 @@ export function compileJinjaStatements(
 		}
 		if (token.token === 'text') {
 			statements.push({ statement: 'text', text: token.text })
-			heights.push(1)
+			heights.push(0)
 			index += 1
 			continue
 		}
@@ -165,14 +167,14 @@ export function compileJinjaStatements(
  *
  * @param tokens - The template's tokens
  * @param index - The position of the tag's name
- * @param depth - The nesting depth of the statement, counted from 1
+ * @param depth - The level of the statement, 0 at the top of the template
  * @param loop - If `true`, the tag sits inside a `for` loop and admits `break` and `continue`; if
  * `false`, it refuses both
- * @returns The statement, the position after its closing tag, and its height
+ * @returns The statement, the position after its closing tag, and its height: the levels below it
  *
  * @example
  * ```ts
- * compileJinjaBlock(scanJinjaTokens('{% set turn = 1 %}'), 1, 1, false)[0] // { statement: 'set', target: 'turn', value: { expression: 'literal', value: 1 } }
+ * compileJinjaBlock(scanJinjaTokens('{% set turn = 1 %}'), 1, 0, false)[0] // { statement: 'set', target: 'turn', value: { expression: 'literal', value: 1 } }
  * ```
  */
 export function compileJinjaBlock(
@@ -222,7 +224,7 @@ export function compileJinjaBlock(
 		case 'break':
 		case 'continue': {
 			if (!loop) throw buildJinjaError(name, `writes {% ${name.text} %} outside a for loop`)
-			return [{ statement: name.text }, checkJinjaClose(tokens, index + 1, false), 1]
+			return [{ statement: name.text }, checkJinjaClose(tokens, index + 1, false), 0]
 		}
 		case 'elif':
 		case 'else':
@@ -248,13 +250,13 @@ export function compileJinjaBlock(
  *
  * @param tokens - The template's tokens
  * @param index - The position after the `if` or `elif` name
- * @param depth - The nesting depth of the statement, counted from 1
+ * @param depth - The level of the statement, 0 at the top of the template
  * @param loop - If `true`, the tag sits inside a `for` loop; if `false`, it does not
- * @returns The statement, the position after its `{% endif %}`, and its height
+ * @returns The statement, the position after its `{% endif %}`, and its height: the levels below it
  *
  * @example
  * ```ts
- * compileJinjaIf(scanJinjaTokens('{% if x %}A{% endif %}'), 2, 1, false)[1] // 8
+ * compileJinjaIf(scanJinjaTokens('{% if x %}A{% endif %}'), 2, 0, false)[1] // 8
  * ```
  */
 export function compileJinjaIf(
@@ -312,12 +314,12 @@ export function compileJinjaIf(
  *
  * @param tokens - The template's tokens
  * @param index - The position after the `for` name
- * @param depth - The nesting depth of the statement, counted from 1
- * @returns The statement, the position after its `{% endfor %}`, and its height
+ * @param depth - The level of the statement, 0 at the top of the template
+ * @returns The statement, the position after its `{% endfor %}`, and its height: the levels below it
  *
  * @example
  * ```ts
- * compileJinjaFor(scanJinjaTokens('{% for m in messages %}{% endfor %}'), 2, 1)[0] // { statement: 'for', target: 'm', sequence: { expression: 'name', name: 'messages' }, body: [] }
+ * compileJinjaFor(scanJinjaTokens('{% for m in messages %}{% endfor %}'), 2, 0)[0] // { statement: 'for', target: 'm', sequence: { expression: 'name', name: 'messages' }, body: [] }
  * ```
  */
 export function compileJinjaFor(
@@ -391,7 +393,7 @@ export function compileJinjaFor(
  *
  * @param tokens - The template's tokens
  * @param index - The position of the expression's first token
- * @param depth - The nesting depth of the expression, counted from 1
+ * @param depth - The level of the expression, one below the tag or operand that holds it
  * @param conditional - If `true`, admits `x if c else y`; if `false`, stops before an `if`, as
  * Jinja does in an `if` or `for` tag's header
  * @returns The expression, the position after it, and its height
@@ -452,7 +454,7 @@ export function compileJinjaExpression(
  *
  * @param tokens - The template's tokens
  * @param index - The position of the first operand
- * @param depth - The nesting depth of the chain, counted from 1
+ * @param depth - The level of the chain, one below the tag or operand that holds it
  * @param operators - The operators of the level, written as a name or an operator token
  * @param operand - Compiles one operand at a position and depth
  * @returns The expression, the position after it, and its height
@@ -503,7 +505,7 @@ export function compileJinjaChain(
  *
  * @param tokens - The template's tokens
  * @param index - The position of the operand's first token
- * @param depth - The nesting depth of the operand, counted from 1
+ * @param depth - The level of the operand, one below the tag or operand that holds it
  * @returns The expression, the position after it, and its height
  *
  * @example
@@ -534,7 +536,7 @@ export function compileJinjaNegation(
  *
  * @param tokens - The template's tokens
  * @param index - The position of the comparison's first token
- * @param depth - The nesting depth of the comparison, counted from 1
+ * @param depth - The level of the comparison, one below the tag or operand that holds it
  * @returns The expression, the position after it, and its height
  *
  * @example
@@ -604,7 +606,7 @@ export function compileJinjaComparison(
  *
  * @param tokens - The template's tokens
  * @param index - The position of the sum's first token
- * @param depth - The nesting depth of the sum, counted from 1
+ * @param depth - The level of the sum, one below the tag or operand that holds it
  * @returns The expression, the position after it, and its height
  *
  * @example
@@ -644,7 +646,7 @@ export function compileJinjaSum(
  *
  * @param tokens - The template's tokens
  * @param index - The position of the operand's first token
- * @param depth - The nesting depth of the operand, counted from 1
+ * @param depth - The level of the operand, one below the tag or operand that holds it
  * @returns The expression, the position after it, and its height
  *
  * @example
@@ -685,7 +687,7 @@ export function compileJinjaUnary(
 			}
 			checkJinjaLoopMember(expression, key, name)
 			expression = { expression: 'member', object: expression, key }
-			height = 1 + Math.max(height, 1)
+			height = 1 + Math.max(height, 0)
 			position += 2
 		} else if (matchesJinjaToken(token, 'operator', '[')) {
 			const first = readJinjaToken(tokens, position + 1)
@@ -822,8 +824,8 @@ export function compileJinjaUnary(
  *
  * @param tokens - The template's tokens
  * @param index - The position of the primary's token
- * @param depth - The nesting depth of the primary, counted from 1
- * @returns The expression, the position after it, and its height
+ * @param depth - The level of the primary, one below the tag or operand that holds it
+ * @returns The expression, the position after it, and its height, 0 for a name or a literal
  *
  * @example
  * ```ts
@@ -840,7 +842,7 @@ export function compileJinjaPrimary(
 	switch (token.token) {
 		case 'name': {
 			if (keyOf(JINJA_LITERALS)(token.text)) {
-				return [{ expression: 'literal', value: JINJA_LITERALS[token.text] }, index + 1, 1]
+				return [{ expression: 'literal', value: JINJA_LITERALS[token.text] }, index + 1, 0]
 			}
 			const called =
 				token.text === 'raise_exception' &&
@@ -852,7 +854,7 @@ export function compileJinjaPrimary(
 					{ feature: token.text },
 				)
 			}
-			return [{ expression: 'name', name: token.text }, index + 1, 1]
+			return [{ expression: 'name', name: token.text }, index + 1, 0]
 		}
 		case 'string': {
 			const parts: string[] = []
@@ -863,11 +865,11 @@ export function compileJinjaPrimary(
 				parts.push(decodeJinjaString(part))
 				position += 1
 			}
-			return [{ expression: 'literal', value: parts.join('') }, position, 1]
+			return [{ expression: 'literal', value: parts.join('') }, position, 0]
 		}
 		case 'integer':
 		case 'float':
-			return [{ expression: 'literal', value: decodeJinjaNumber(token) }, index + 1, 1]
+			return [{ expression: 'literal', value: decodeJinjaNumber(token) }, index + 1, 0]
 		case 'operator': {
 			if (token.text === '(') {
 				if (matchesJinjaToken(readJinjaToken(tokens, index + 1), 'operator', ')')) {
@@ -907,7 +909,7 @@ export function compileJinjaPrimary(
  *
  * @param tokens - The template's tokens
  * @param index - The position of the `(`
- * @param depth - The nesting depth of the arguments, counted from 1
+ * @param depth - The level of the arguments, one below the call that holds them
  * @returns The arguments, the position after the `)`, and the tallest argument's height
  *
  * @example

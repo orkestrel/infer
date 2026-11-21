@@ -44,13 +44,16 @@ import { Sampler } from '../samplers/Sampler.js'
  * `computeCompletionUsage` counts them, and `truncated` is `true` when the text ended at the
  * provider's `limit` or at the backbone's `limit`, and absent otherwise.
  *
- * A cancel through the call's signal throws a `ProviderAbortError` whose `partial` holds the text
- * the deltas carried and the usage so far, and leaves the backbone ready for its next call. A
- * refusal, a template's refusal of the conversation, and a backbone failure reject with their
- * `LearnError`. `model` is `LEARN_MODEL_PREFIX` followed by the base digest. Construction refuses
- * options `checkSamplerOptions` and `checkProviderOptions` refuse with the `ARGUMENT` code, a base
- * that carries no chat template with the `FORMAT` code, and a template the subset does not admit as
- * the `ChatTemplate` constructor states.
+ * A cancel through the call's signal throws a `ProviderAbortError` in one of two shapes, and leaves
+ * the backbone ready for its next call. A signal that has aborted before the call starts gives a
+ * `partial` of `{ content: '' }`, with no usage, and runs no forward. A signal that aborts during the
+ * call gives a `partial` whose `content` holds the text the deltas carried and whose `usage` counts
+ * the prompt and the tokens the generation yielded so far. A refusal, a template's refusal of the
+ * conversation, and a backbone failure reject with their `LearnError`. `model` is
+ * `LEARN_MODEL_PREFIX` followed by the base digest. Construction refuses options
+ * `checkSamplerOptions` and `checkProviderOptions` refuse with the `ARGUMENT` code, a base that
+ * carries no chat template with the `FORMAT` code, and a template the subset does not admit as the
+ * `ChatTemplate` constructor states.
  *
  * @example
  * ```ts
@@ -114,7 +117,9 @@ export class LearnProvider implements ProviderInterface {
 	 * Generates one assistant turn and resolves the assembled result.
 	 *
 	 * @param messages - The conversation so far
-	 * @param signal - Cancels the call; it then rejects with a `ProviderAbortError` carrying the text so far
+	 * @param signal - Cancels the call; it then rejects with a `ProviderAbortError` whose `partial` is
+	 * `{ content: '' }` when the signal aborted before the call, and otherwise the text so far with its
+	 * usage
 	 * @param tools - Refused when it advertises a tool
 	 * @param options - Refused when it sets `schema` or a `think` of `true`
 	 * @returns The turn's content, its usage, and whether it was truncated
@@ -142,7 +147,9 @@ export class LearnProvider implements ProviderInterface {
 	 * Streams one assistant turn as `content` deltas and returns the assembled result.
 	 *
 	 * @param messages - The conversation so far
-	 * @param signal - Cancels the call; it then throws a `ProviderAbortError` carrying the text so far
+	 * @param signal - Cancels the call; it then throws a `ProviderAbortError` whose `partial` is
+	 * `{ content: '' }` when the signal aborted before the call, and otherwise the text so far with its
+	 * usage
 	 * @param tools - Refused when it advertises a tool
 	 * @param options - Refused when it sets `schema` or a `think` of `true`
 	 * @returns A generator of each settled piece of text, returning the turn's content, its usage, and

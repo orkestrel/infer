@@ -33,11 +33,11 @@ import {
 } from './constants.js'
 import { LearnError } from './errors.js'
 import {
+	checkCount,
 	checkSignal,
 	computeLlamaTensorCount,
 	computeMemoryLayout,
 	computeMemoryLength,
-	matchesCount,
 	readArchitecture,
 	readGGUFFile,
 	readHeadRecord,
@@ -262,12 +262,7 @@ export async function createBackbone(
 	const { executor, signal } = input
 	const strict = input.strict ?? false
 	const limit = input.limit ?? BACKBONE_LIMIT
-	if (!matchesCount(limit, 1)) {
-		throw new LearnError(`A backbone needs a positive integer limit; ${limit} is not one.`, {
-			code: 'ARGUMENT',
-			context: { limit },
-		})
-	}
+	checkCount(limit, 'A backbone', 'limit')
 	checkSignal(signal, 'The backbone load')
 	const [bytes, digest, header] = await readGGUFFile(source, 'The backbone load', signal)
 	const architecture = readArchitecture(header.metadata)

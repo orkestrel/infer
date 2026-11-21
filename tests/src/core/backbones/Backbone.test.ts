@@ -709,6 +709,55 @@ describe('Backbone', () => {
 		expect(alone).toStrictEqual([entry.tokens, entry.reason])
 	})
 
+	it('lets a forward whose abort lands after its last block check complete: predict resolves, and a generation step yields', async () => {
+		const reason = new Error('late')
+		const blocks = 4 * TINY_ARCHITECTURE.layers
+		const fresh = await createBackbone(new MemorySource(CHAT), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: 12,
+		})
+		onTestFinished(() => fresh.destroy())
+		const prompt = fresh.tokenizer.encode('hello world')
+		const late = new AbortController()
+		const predicting = createRecordingExecutor(new SerialExecutor(), (count) => {
+			if (count === blocks) late.abort(reason)
+		})
+		const backbone = await createBackbone(new MemorySource(CHAT), {
+			executor: predicting.executor,
+			strict: true,
+			limit: 12,
+		})
+		onTestFinished(() => backbone.destroy())
+		const logits = await backbone.predict(prompt, late.signal)
+		expect([late.signal.aborted, predicting.multiplies.count]).toStrictEqual([true, blocks + 1])
+		expect(matchesBits(logits, await fresh.predict(prompt))).toBe(true)
+		await expect(backbone.predict(prompt, late.signal)).rejects.toMatchObject({
+			code: 'ABORT',
+			cause: reason,
+		})
+
+		const stepping = new AbortController()
+		const generating = createRecordingExecutor(new SerialExecutor(), (count) => {
+			if (count === 2 * blocks + 1) stepping.abort(reason)
+		})
+		const generator = await createBackbone(new MemorySource(CHAT), {
+			executor: generating.executor,
+			strict: true,
+			limit: 12,
+		})
+		onTestFinished(() => generator.destroy())
+		const generation = generator.generate(prompt, {}, stepping.signal)
+		expect(await generation.next()).toStrictEqual({ done: false, value: 49 })
+		expect(await generation.next()).toStrictEqual({ done: false, value: 3 })
+		expect([stepping.signal.aborted, generating.multiplies.count]).toStrictEqual([
+			true,
+			2 * (blocks + 1),
+		])
+		await expect(generation.next()).rejects.toMatchObject({ code: 'ABORT', cause: reason })
+		expect(generating.multiplies.count).toBe(2 * (blocks + 1))
+	})
+
 	it('ends at an early return() with no further forward, and leaves the backbone generating what a fresh one does', async () => {
 		const recording = createRecordingExecutor(new SerialExecutor())
 		const backbone = await createBackbone(new MemorySource(CHAT), {

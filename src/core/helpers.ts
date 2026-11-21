@@ -307,6 +307,28 @@ export function checkRead(offset: number, length: number, size: number): void {
 }
 
 /**
+ * Refuses a byte source's size that is not a non-negative integer, with the `ARGUMENT` code.
+ *
+ * @remarks
+ * The message names the source that takes the size, and the error's `context` holds `size`.
+ *
+ * @param size - The file's length in bytes
+ * @param subject - The source that takes the size, such as `A file source`
+ *
+ * @example
+ * ```ts
+ * checkSourceSize(-1, 'A file source') // throws LearnError { code: 'ARGUMENT', context: { size: -1 } }
+ * ```
+ */
+export function checkSourceSize(size: number, subject: string): void {
+	if (matchesCount(size, 0)) return
+	throw new LearnError(
+		`${subject} takes a non-negative integer size; it received ${String(size)}.`,
+		{ code: 'ARGUMENT', context: { size } },
+	)
+}
+
+/**
  * Returns the smallest multiple of an alignment at or above an offset.
  *
  * @param offset - The offset to align
@@ -2648,20 +2670,29 @@ export function dropTensors(
 }
 
 /**
- * Checks whether two extent lists hold the same extents in the same order.
+ * Checks whether two lists of numbers hold the same numbers in the same order: a tensor's extents,
+ * its stored bytes, or its widened bit patterns.
  *
- * @param one - One extent list, innermost first
- * @param two - The other extent list, innermost first
- * @returns True if both lists have one length and equal extents at every index; false otherwise
+ * @remarks
+ * It compares the lengths, then calls `one.every` and compares each element `one` visits with the
+ * element of `two` at its index by `===`, so `-0` equals `0`, NaN equals nothing, and a hole in `one`
+ * is skipped as `every` skips it.
+ *
+ * @param one - One list
+ * @param two - The other list
+ * @returns True if both lists have one length and equal numbers at every index; false otherwise
  *
  * @example
  * ```ts
- * matchesExtents([576, 49152], [576, 49152]) // true
- * matchesExtents([576], [576, 1]) // false
+ * matchesElements([576, 49152], [576, 49152]) // true
+ * matchesElements(Uint8Array.of(1, 2), Uint8Array.of(1)) // false
  * ```
  */
-export function matchesExtents(one: readonly number[], two: readonly number[]): boolean {
-	return one.length === two.length && one.every((extent, index) => extent === two[index])
+export function matchesElements(
+	one: readonly number[] | Uint8Array | Uint32Array,
+	two: readonly number[] | Uint8Array | Uint32Array,
+): boolean {
+	return one.length === two.length && one.every((value, index) => value === two[index])
 }
 
 /**
@@ -2683,16 +2714,12 @@ export function matchesExtents(one: readonly number[], two: readonly number[]): 
  * ```
  */
 export function matchesTensor(one: CheckpointTensor, two: CheckpointTensor): boolean {
-	if (!matchesExtents(one.dimensions, two.dimensions)) return false
-	if (one.format === two.format) {
-		return (
-			one.bytes.length === two.bytes.length &&
-			one.bytes.every((byte, index) => byte === two.bytes[index])
-		)
-	}
-	const left = new Uint32Array(widenTensor(one.bytes, one.format).buffer)
-	const right = new Uint32Array(widenTensor(two.bytes, two.format).buffer)
-	return left.length === right.length && left.every((bits, index) => bits === right[index])
+	if (!matchesElements(one.dimensions, two.dimensions)) return false
+	if (one.format === two.format) return matchesElements(one.bytes, two.bytes)
+	return matchesElements(
+		new Uint32Array(widenTensor(one.bytes, one.format).buffer),
+		new Uint32Array(widenTensor(two.bytes, two.format).buffer),
+	)
 }
 
 /**
@@ -3017,7 +3044,7 @@ export function importTensors(
 			)
 		}
 		if (
-			!matchesExtents(tensor.dimensions, dimensions) ||
+			!matchesElements(tensor.dimensions, dimensions) ||
 			tensor.bytes.length !== computeElements(dimensions) * GGUF_ELEMENT_BYTES[tensor.format]
 		) {
 			throw new LearnError(
@@ -5057,6 +5084,30 @@ export function matchesCount(value: number, floor: number): boolean {
 }
 
 /**
+ * Refuses a count that is not a positive integer, with the `ARGUMENT` code.
+ *
+ * @remarks
+ * The message names the entity that needs the count and the count's name, and the error's `context`
+ * holds the value under that name.
+ *
+ * @param value - The count
+ * @param subject - The entity that needs the count, such as `A backbone`
+ * @param name - The count's name, such as `limit`
+ *
+ * @example
+ * ```ts
+ * checkCount(0, 'A backbone', 'limit') // throws LearnError { code: 'ARGUMENT', context: { limit: 0 } }
+ * ```
+ */
+export function checkCount(value: number, subject: string, name: string): void {
+	if (matchesCount(value, 1)) return
+	throw new LearnError(`${subject} needs a positive integer ${name}; ${value} is not one.`, {
+		code: 'ARGUMENT',
+		context: { [name]: value },
+	})
+}
+
+/**
  * Refuses an executor context the kernels cannot run, with the `ARGUMENT` code.
  *
  * @remarks
@@ -5455,12 +5506,7 @@ export function readExport(instance: WebAssembly.Instance, name: string): AnyFun
  */
 export function resolveThreadSize(size: number | undefined, processors: number): number {
 	if (size === undefined) return matchesCount(processors, 2) ? processors - 1 : 1
-	if (!matchesCount(size, 1)) {
-		throw new LearnError(`A thread host needs a positive integer size; ${size} is not one.`, {
-			code: 'ARGUMENT',
-			context: { size },
-		})
-	}
+	checkCount(size, 'A thread host', 'size')
 	return size
 }
 
@@ -6021,7 +6067,7 @@ export function readNamedTensor(
 			context: { name },
 		})
 	}
-	if (!matchesExtents(tensor.dimensions, dimensions)) {
+	if (!matchesElements(tensor.dimensions, dimensions)) {
 		throw new LearnError(
 			`The tensor ${renderQuoted(name)} has extents [${tensor.dimensions.join(', ')}]; the runtime reads [${dimensions.join(', ')}].`,
 			{ code: 'FORMAT', context: { name, dimensions: tensor.dimensions, expected: dimensions } },
@@ -6090,6 +6136,24 @@ export function writeWeights(
 }
 
 /**
+ * Checks whether a value falls outside a vocabulary: no safe integer, below 0, or at least the
+ * vocabulary's size.
+ *
+ * @param token - The value a forward or a sampler reads as a token id
+ * @param vocabulary - The vocabulary's size, in tokens
+ * @returns True if the value is no id of the vocabulary; false otherwise
+ *
+ * @example
+ * ```ts
+ * matchesOutOfVocabulary(49151, 49152) // false
+ * matchesOutOfVocabulary(49152, 49152) // true
+ * ```
+ */
+export function matchesOutOfVocabulary(token: number, vocabulary: number): boolean {
+	return !Number.isSafeInteger(token) || token < 0 || token >= vocabulary
+}
+
+/**
  * Refuses a forward the backbone cannot run, with the `ARGUMENT` code.
  *
  * @remarks
@@ -6119,8 +6183,8 @@ export function checkForward(
 			context: { tokens: tokens.length, limit },
 		})
 	}
-	const outside = tokens.findIndex(
-		(token) => !Number.isSafeInteger(token) || token < 0 || token >= architecture.vocabulary,
+	const outside = tokens.findIndex((token) =>
+		matchesOutOfVocabulary(token, architecture.vocabulary),
 	)
 	if (outside >= 0) {
 		throw new LearnError(
@@ -6184,9 +6248,7 @@ export function checkGeneration(
 	architecture: Architecture,
 	limit: number,
 ): void {
-	const index = tokens.findIndex(
-		(token) => !Number.isSafeInteger(token) || token < 0 || token >= architecture.vocabulary,
-	)
+	const index = tokens.findIndex((token) => matchesOutOfVocabulary(token, architecture.vocabulary))
 	checkFaults(
 		[
 			[
@@ -7026,7 +7088,7 @@ export function checkJinjaClose(
  * Refuses a chat-template nesting deeper than `JINJA_DEPTH_LIMIT`, with the `FORMAT` code and the
  * limit in `context.limit`.
  *
- * @param depth - The nesting depth or tree height reached
+ * @param depth - The level reached below the template's top, or a tree height in levels
  * @param token - The token the refusal locates
  *
  * @example

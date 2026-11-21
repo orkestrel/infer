@@ -1319,11 +1319,12 @@ export const LEARN_PROVIDER_NAME = 'learn'
 export const LEARN_PROVIDER_SAMPLER = Object.freeze({ temperature: 0.8, topK: 40, topP: 0.9 })
 
 /**
- * Holds the deepest a compiled chat template's tree nests: blocks, expressions, and parentheses.
+ * Holds the most levels a chat template nests below its top: blocks, expressions, and parentheses.
  *
  * @remarks
- * `compileChatTemplate` refuses a deeper source with the `FORMAT` code, so a malformed template
- * cannot exhaust the stack of the compiler or of a render.
+ * A top-level statement sits at level 0, so 64 nested `if` blocks or a chain of 64 operands reach
+ * the limit. `compileChatTemplate` refuses a deeper source with the `FORMAT` code, so a malformed
+ * template cannot exhaust the stack of the compiler or of a render.
  *
  * @example
  * ```ts

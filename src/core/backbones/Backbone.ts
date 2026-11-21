@@ -25,6 +25,7 @@ import {
 	computeRotaryTable,
 	computeSharedPrefix,
 	computeTopK,
+	matchesOutOfVocabulary,
 	renderQuoted,
 	yieldTurn,
 } from '../helpers.js'
@@ -66,8 +67,10 @@ import {
  * Calls run one at a time, in the order they arrive, because they share the memory's activation and
  * cache rows. Each forward checks its signal and `destroy` when its turn comes, and yields to the host
  * between blocks and checks them again, so an abort rejects with the `ABORT` code and a `destroy`
- * with the `DESTROYED` code at the next block. A generation checks them again each time it resumes
- * after a token. `destroy` waits for the forwards in flight, then destroys the executor.
+ * with the `DESTROYED` code at the next block. No check follows the last block's, so an abort that
+ * lands after it lets the forward complete, and `predict` resolves with its logits. A generation
+ * checks them again each time it resumes after a token. `destroy` waits for the forwards in flight,
+ * then destroys the executor.
  *
  * @example
  * ```ts
@@ -156,7 +159,8 @@ export class Backbone implements BackboneInterface {
 	 * Predicts the next-token logits for a sequence, reusing the longest prefix the cache holds.
 	 *
 	 * @param tokens - The sequence's token ids, from 1 to `limit` of them
-	 * @param signal - Cancels the forward; it then rejects with the `ABORT` code
+	 * @param signal - Cancels the forward at its next check; it then rejects with the `ABORT` code. An
+	 * abort after the last block's check lets the forward complete and resolve with the logits.
 	 * @returns A fresh array of `architecture.vocabulary` logits, the score of each token after `tokens`
 	 */
 	async predict(
@@ -182,7 +186,9 @@ export class Backbone implements BackboneInterface {
 	 *
 	 * @param tokens - The prompt's token ids, from 1 to `limit` − 1 of them
 	 * @param options - The sampler and the cap on new tokens
-	 * @param signal - Cancels the generation; the pending `next()` then rejects with the `ABORT` code
+	 * @param signal - Cancels the generation; the pending `next()` then rejects with the `ABORT` code.
+	 * An abort after a step's last block check lets that step yield its token, after which the next
+	 * `next()` rejects, or return `end` for an end token.
 	 * @returns A generator of each drawn token id, returning why the generation ended
 	 */
 	async *generate(
@@ -201,7 +207,7 @@ export class Backbone implements BackboneInterface {
 				options.sampler === undefined
 					? (computeTopK(logits, 1)[0] ?? 0)
 					: options.sampler.sample(logits)
-			if (!Number.isSafeInteger(token) || token < 0 || token >= architecture.vocabulary) {
+			if (matchesOutOfVocabulary(token, architecture.vocabulary)) {
 				throw new LearnError(
 					`The sampler drew ${token}, which is no id of the ${architecture.vocabulary}-token vocabulary.`,
 					{ code: 'ARGUMENT', context: { token } },

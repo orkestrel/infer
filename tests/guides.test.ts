@@ -52,6 +52,12 @@ const FENCE_LINES: readonly string[] = Object.freeze([
 	'Array.from(control) // [1, 4, 7]',
 	"deltas.join('') === results.at(-1)?.text // true",
 	'parts.length <= 8 // true',
+	"if (tokenizer.template === undefined) throw new Error('The base file carries no chat template.')",
+	'const sampler = createSampler({ temperature: 0.8, topK: 40, topP: 0.9, seed: 7 })',
+	'const generation = backbone.generate(encodeProviderPrompt(tokenizer, text), {',
+	"results.every((result, index) => result.text.startsWith(results[index - 1]?.text ?? '')) // true",
+	'parts.length <= 32 // true',
+	'sampler.seed // 7',
 	"const run = createAgent(provider).stream({ prompt: { content: 'Where is my refund?' } })",
 	"deltas.join('') === result.content // true",
 	"result.usage?.completion // 16, the cap the provider's limit sets",
@@ -83,13 +89,16 @@ await new GuideCommand({
 		computeSignature,
 		CONTROL_SLOTS,
 		createBackbone,
+		createChatTemplate,
 		createHead,
 		createLearnJudge,
 		createLearnProvider,
+		createSampler,
 		createSerialExecutor,
 		createThreadDeadline,
 		createThreadExecutor,
 		digestBytes,
+		encodeProviderPrompt,
 		GGUF_ALIGNMENT,
 		GGUF_MAGIC,
 		importBase,
@@ -355,6 +364,68 @@ await new GuideCommand({
 				).toBe(true)
 			} finally {
 				await backbone.destroy()
+			}
+		})
+
+		it('renders, generates, and settles a reply from a chat base file on Node worker threads', async () => {
+			const scratch = createScratch()
+			try {
+				const CHAT_PATH = join(scratch.path, 'chat.gguf')
+				writeFileSync(CHAT_PATH, buildTinyChatBase())
+				const backbone = await createBackbone(await createFileSource(CHAT_PATH), {
+					executor: createThreadExecutor(createNodeThreadHost()),
+					strict: true,
+				})
+				try {
+					const { tokenizer } = backbone
+					if (tokenizer.template === undefined) {
+						throw new Error('The base file carries no chat template.')
+					}
+					const template = createChatTemplate({
+						source: tokenizer.template,
+						...(tokenizer.begin === undefined
+							? {}
+							: { bosToken: tokenizer.decode([tokenizer.begin]) }),
+						...(tokenizer.end === undefined ? {} : { eosToken: tokenizer.decode([tokenizer.end]) }),
+					})
+					const text = template.render(
+						[{ id: 'm1', role: 'user', content: 'Where is my refund?' }],
+						{ addGenerationPrompt: true },
+					)
+					expect(text).toBe(
+						'<|im_start|>user\nWhere is my refund?<|im_end|>\n<|im_start|>assistant\n',
+					)
+					const sampler = createSampler({ temperature: 0.8, topK: 40, topP: 0.9, seed: 7 })
+					const generation = backbone.generate(encodeProviderPrompt(tokenizer, text), {
+						sampler,
+						limit: 32,
+					})
+					const parts: Uint8Array[] = []
+					const results: CompletionResult[] = []
+					for (;;) {
+						const step = await generation.next()
+						if (!step.done) parts.push(tokenizer.bytes(step.value))
+						const result = buildCompletion(
+							joinBytes(parts),
+							['\n\n'],
+							step.done ? step.value.reason : undefined,
+						)
+						results.push(result)
+						if (result.reason !== undefined) break
+					}
+					expect(
+						results.every((result, index) =>
+							result.text.startsWith(results[index - 1]?.text ?? ''),
+						),
+					).toBe(true)
+					expect(parts.length).toBeLessThanOrEqual(32)
+					expect(sampler.seed).toBe(7)
+					expect(results.at(-1)?.reason).toMatch(/^(end|limit|context|stop)$/)
+				} finally {
+					await backbone.destroy()
+				}
+			} finally {
+				scratch.destroy()
 			}
 		})
 

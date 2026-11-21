@@ -4,9 +4,9 @@ A dual-axis index into this repository's guides, by concept and by directory.
 
 ## By concept
 
-| Concept | Spec                   | Source                                                                                        | Tests                                                              |
-| ------- | ---------------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| Learn   | [`learn.md`](learn.md) | [`src/core`](../src/core)<br>[`src/server`](../src/server)<br>[`src/browser`](../src/browser) | [`tests/src`](../tests/src)<br>[`tests/service`](../tests/service) |
+| Concept | Spec                   | Source                                                                                        | Tests                                                                                                     |
+| ------- | ---------------------- | --------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| Learn   | [`learn.md`](learn.md) | [`src/core`](../src/core)<br>[`src/server`](../src/server)<br>[`src/browser`](../src/browser) | [`tests/src`](../tests/src)<br>[`tests/service`](../tests/service)<br>[`tests/studies`](../tests/studies) |
 
 ## By directory
 
@@ -24,7 +24,8 @@ anything sourced in this repository, and kept here so a reader can follow a boun
 crosses without leaving the guide set.
 
 The runtime dependencies are `@orkestrel/agent` ([`agent.md`](agent.md)), whose `JudgeInterface`
-the learn judge implements; `@orkestrel/contract` ([`contract.md`](contract.md)), whose contracts
+the learn judge implements and whose `ProviderInterface` the learn provider implements;
+`@orkestrel/contract` ([`contract.md`](contract.md)), whose contracts
 admit the head record and whose guards narrow every foreign value; `@orkestrel/codec`
 ([`codec.md`](codec.md)), whose codings decode GGUF strings and encode digests; and
 `@orkestrel/timeout` ([`timeout.md`](timeout.md)), whose deadline bounds each thread host's start.

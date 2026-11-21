@@ -20,11 +20,11 @@ import {
 	buildAttendArguments,
 	buildGateArguments,
 	buildMultiplyArguments,
+	checkCount,
 	checkIsolation,
 	checkSignal,
 	checkStart,
 	computeShare,
-	matchesCount,
 	requireKernel,
 } from '../helpers.js'
 import { Kernel } from '../kernels/Kernel.js'
@@ -68,15 +68,7 @@ export class ThreadExecutor implements ExecutorInterface {
 	 */
 	constructor(host: ThreadHostInterface) {
 		checkIsolation(typeof SharedArrayBuffer === 'function')
-		if (!matchesCount(host.size, 1)) {
-			throw new LearnError(
-				`A thread host needs a positive integer size; ${host.size} is not one.`,
-				{
-					code: 'ARGUMENT',
-					context: { size: host.size },
-				},
-			)
-		}
+		checkCount(host.size, 'A thread host', 'size')
 		this.#host = host
 		this.#control = new Int32Array(
 			new SharedArrayBuffer((CONTROL_SLOTS.bounds + host.size + 1) * 4),

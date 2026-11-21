@@ -1,6 +1,13 @@
 import type { ByteSourceInterface } from '@src/core'
 import type { FileSourceOptions } from '../types.js'
-import { buildSourceError, checkRead, checkSignal, LearnError, renderQuoted } from '@src/core'
+import {
+	buildSourceError,
+	checkRead,
+	checkSignal,
+	checkSourceSize,
+	LearnError,
+	renderQuoted,
+} from '@src/core'
 import { open } from 'node:fs/promises'
 
 /**
@@ -32,12 +39,7 @@ export class FileSource implements ByteSourceInterface {
 	 */
 	constructor(path: string | URL, options: FileSourceOptions) {
 		const { size } = options
-		if (!Number.isSafeInteger(size) || size < 0) {
-			throw new LearnError(
-				`A file source takes a non-negative integer size; it received ${String(size)}.`,
-				{ code: 'ARGUMENT', context: { size } },
-			)
-		}
+		checkSourceSize(size, 'A file source')
 		this.#path = path
 		this.#size = size
 	}

@@ -989,8 +989,12 @@ export interface BackboneInterface {
 	 * `output.weight`, and with the `ARGUMENT` code for an empty sequence, one above `limit`, or an id
 	 * outside the vocabulary.
 	 *
+	 * The forward checks the signal when its turn comes and before each block after the first, and
+	 * nowhere after the last block's check. An abort that lands after that check rejects nothing: the
+	 * forward completes, and `predict` resolves with the logits.
+	 *
 	 * @param tokens - The sequence's token ids, at least 1 and at most `limit`
-	 * @param signal - Cancels the forward; it then rejects with the `ABORT` code
+	 * @param signal - Cancels the forward at its next check; it then rejects with the `ABORT` code
 	 * @returns A fresh array of `architecture.vocabulary` logits, the score of each token after `tokens`
 	 *
 	 * @example
@@ -1023,7 +1027,9 @@ export interface BackboneInterface {
 	 * with the `ARGUMENT` code. An abort rejects the pending `next()` with the `ABORT` code, at the
 	 * forward's next block or when the generation resumes, and ends the generation; a `return()` ends
 	 * it too. Neither leaves a forward running, so the backbone's next call gives what a fresh
-	 * backbone gives.
+	 * backbone gives. An abort that lands after a step's last block check, as `predict` states, lets
+	 * that step finish: it yields its token, and the next `next()` rejects with the `ABORT` code, or,
+	 * when the draw is an end token, it returns `end`.
 	 *
 	 * @param tokens - The prompt's token ids, at least 1 and fewer than `limit`
 	 * @param options - The sampler and the cap on new tokens

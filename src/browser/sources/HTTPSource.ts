@@ -1,6 +1,6 @@
 import type { ByteSourceInterface } from '@src/core'
 import type { HTTPSourceOptions } from '../types.js'
-import { checkRead, checkSignal, LearnError, renderQuoted } from '@src/core'
+import { checkRead, checkSignal, checkSourceSize, LearnError, renderQuoted } from '@src/core'
 import {
 	buildRangeHeaders,
 	readResponseBytes,
@@ -41,12 +41,7 @@ export class HTTPSource implements ByteSourceInterface {
 	 */
 	constructor(url: string | URL, options: HTTPSourceOptions) {
 		const { size } = options
-		if (!Number.isSafeInteger(size) || size < 0) {
-			throw new LearnError(
-				`An HTTP source takes a non-negative integer size; it received ${String(size)}.`,
-				{ code: 'ARGUMENT', context: { size } },
-			)
-		}
+		checkSourceSize(size, 'An HTTP source')
 		this.#url = String(url)
 		this.#size = size
 		this.#headers = options.headers

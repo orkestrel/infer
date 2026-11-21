@@ -357,11 +357,14 @@ describe('src core entry', () => {
 				'checkThreadReply',
 				'computeDot',
 				'findTensorOverlap',
-				'matchesExtents',
+				'matchesElements',
 				'raceThreadStart',
 				'readGGUFFile',
 				'renderNumber',
 				'requireKernel',
+				'matchesOutOfVocabulary',
+				'checkSourceSize',
+				'checkCount',
 			].toSorted(),
 		)
 	})

@@ -372,26 +372,34 @@ describe('compileChatTemplate', () => {
 	it('compiles a tree JINJA_DEPTH_LIMIT high and refuses one level more', () => {
 		const open = '{% if true %}'
 		const close = '{% endif %}'
+		expect(JINJA_DEPTH_LIMIT).toBe(64)
 		expect(
-			compileChatTemplate(
-				`${open.repeat(JINJA_DEPTH_LIMIT - 1)}x${close.repeat(JINJA_DEPTH_LIMIT - 1)}`,
-			),
+			compileChatTemplate(`${open.repeat(JINJA_DEPTH_LIMIT)}x${close.repeat(JINJA_DEPTH_LIMIT)}`),
 		).toHaveLength(1)
 		const error = captureError(() =>
-			compileChatTemplate(`${open.repeat(JINJA_DEPTH_LIMIT)}x${close.repeat(JINJA_DEPTH_LIMIT)}`),
+			compileChatTemplate(
+				`${open.repeat(JINJA_DEPTH_LIMIT + 1)}x${close.repeat(JINJA_DEPTH_LIMIT + 1)}`,
+			),
 		)
-		expect(isLearnError(error) && [error.code, error.context?.limit]).toStrictEqual([
+		expect(isLearnError(error) && [error.code, error.message, error.context]).toStrictEqual([
 			'FORMAT',
-			JINJA_DEPTH_LIMIT,
+			`At line 1, column ${13 * JINJA_DEPTH_LIMIT + 7}, the chat template nests deeper than 64 levels.`,
+			{ limit: 64, line: 1, column: 13 * JINJA_DEPTH_LIMIT + 7 },
 		])
 	})
 
 	it('counts a left-to-right chain toward the height', () => {
-		expect(compileChatTemplate(`{{ 1${' + 1'.repeat(JINJA_DEPTH_LIMIT - 2)} }}`)).toHaveLength(1)
-		const error = captureError(() =>
-			compileChatTemplate(`{{ 1${' + 1'.repeat(JINJA_DEPTH_LIMIT - 1)} }}`),
-		)
-		expect(isLearnError(error) && error.context?.limit).toBe(JINJA_DEPTH_LIMIT)
+		for (const operator of ['+', '~']) {
+			const admitted = `{{ 1${` ${operator} 1`.repeat(JINJA_DEPTH_LIMIT - 1)} }}`
+			const refused = `{{ 1${` ${operator} 1`.repeat(JINJA_DEPTH_LIMIT)} }}`
+			expect(compileChatTemplate(admitted)).toHaveLength(1)
+			const error = captureError(() => compileChatTemplate(refused))
+			expect(isLearnError(error) && [error.code, error.message, error.context]).toStrictEqual([
+				'FORMAT',
+				'At line 1, column 1, the chat template nests deeper than 64 levels.',
+				{ limit: 64, line: 1, column: 1 },
+			])
+		}
 	})
 
 	it('refuses deep nesting before the stack runs out', () => {
@@ -409,43 +417,47 @@ describe('compileChatTemplate', () => {
 
 	it('compiles a run of statements up to the tag that ends it', () => {
 		const tokens = scanJinjaTokens('Hi {{ name }}{% endif %}')
-		const [statements, end, height] = compileJinjaStatements(tokens, 0, 1, ['endif'], false)
+		const [statements, end, height] = compileJinjaStatements(tokens, 0, 0, ['endif'], false)
 		expect(statements).toStrictEqual([
 			{ statement: 'text', text: 'Hi ' },
 			{ statement: 'output', value: { expression: 'name', name: 'name' } },
 		])
-		expect([tokens[end]?.token, tokens[end + 1]?.text, height]).toStrictEqual(['block', 'endif', 2])
+		expect([tokens[end]?.token, tokens[end + 1]?.text, height]).toStrictEqual(['block', 'endif', 1])
+		expect(compileJinjaStatements(scanJinjaTokens('Hi'), 0, 0, [], false)[2]).toBe(0)
 		const missing = captureError(() =>
-			compileJinjaStatements(scanJinjaTokens('Hi'), 0, 1, ['endif'], false),
+			compileJinjaStatements(scanJinjaTokens('Hi'), 0, 0, ['endif'], false),
 		)
 		expect(isLearnError(missing) && missing.code).toBe('FORMAT')
 	})
 
 	it('compiles a set, a break, and a continue block', () => {
-		expect(compileJinjaBlock(scanJinjaTokens('{% set turn = 1 %}x'), 1, 1, false)).toStrictEqual([
+		expect(compileJinjaBlock(scanJinjaTokens('{% set turn = 1 %}x'), 1, 0, false)).toStrictEqual([
 			{ statement: 'set', target: 'turn', value: { expression: 'literal', value: 1 } },
 			6,
-			2,
+			1,
 		])
-		expect(compileJinjaBlock(scanJinjaTokens('{% break %}'), 1, 1, true)[0]).toStrictEqual({
-			statement: 'break',
-		})
-		expect(compileJinjaBlock(scanJinjaTokens('{% continue %}'), 1, 1, true)[0]).toStrictEqual({
+		expect(compileJinjaBlock(scanJinjaTokens('{% break %}'), 1, 0, true)).toStrictEqual([
+			{ statement: 'break' },
+			3,
+			0,
+		])
+		expect(compileJinjaBlock(scanJinjaTokens('{% continue %}'), 1, 0, true)[0]).toStrictEqual({
 			statement: 'continue',
 		})
 		const outside = captureError(() =>
-			compileJinjaBlock(scanJinjaTokens('{% continue %}'), 1, 1, false),
+			compileJinjaBlock(scanJinjaTokens('{% continue %}'), 1, 0, false),
 		)
 		expect(isLearnError(outside) && outside.code).toBe('FORMAT')
 	})
 
 	it('compiles an elif as an alternate holding one if', () => {
-		const [statement] = compileJinjaIf(
+		const [statement, , height] = compileJinjaIf(
 			scanJinjaTokens('{% if a %}A{% elif b %}B{% else %}C{% endif %}'),
 			2,
-			1,
+			0,
 			false,
 		)
+		expect(height).toBe(2)
 		expect(statement).toStrictEqual({
 			statement: 'if',
 			condition: { expression: 'name', name: 'a' },
@@ -463,7 +475,7 @@ describe('compileChatTemplate', () => {
 
 	it('compiles a for loop with its body', () => {
 		expect(
-			compileJinjaFor(scanJinjaTokens('{% for m in messages %}x{% endfor %}'), 2, 1)[0],
+			compileJinjaFor(scanJinjaTokens('{% for m in messages %}x{% endfor %}'), 2, 0)[0],
 		).toStrictEqual({
 			statement: 'for',
 			target: 'm',
@@ -502,7 +514,7 @@ describe('compileChatTemplate', () => {
 				right: { expression: 'literal', value: 'c' },
 			},
 			6,
-			3,
+			2,
 		])
 	})
 
@@ -576,7 +588,7 @@ describe('compileChatTemplate', () => {
 		expect(compileJinjaPrimary(scanJinjaTokens(`{{ 'a' "b" }}`), 1, 1)).toStrictEqual([
 			{ expression: 'literal', value: 'ab' },
 			3,
-			1,
+			0,
 		])
 		expect(compileJinjaPrimary(scanJinjaTokens('{{ None }}'), 1, 1)[0]).toStrictEqual({
 			expression: 'literal',
@@ -591,7 +603,7 @@ describe('compileChatTemplate', () => {
 	it('compiles call arguments, a trailing comma included', () => {
 		expect(
 			compileJinjaArguments(scanJinjaTokens("{{ raise_exception('No', ) }}"), 2, 1),
-		).toStrictEqual([[{ expression: 'literal', value: 'No' }], 6, 1])
+		).toStrictEqual([[{ expression: 'literal', value: 'No' }], 6, 0])
 		expect(compileJinjaArguments(scanJinjaTokens('{{ f() }}'), 2, 1)).toStrictEqual([[], 4, 0])
 	})
 })

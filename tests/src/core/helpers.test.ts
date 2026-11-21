@@ -17,11 +17,14 @@ import {
 	computeDot,
 	createThreadDeadline,
 	findTensorOverlap,
-	matchesExtents,
+	matchesElements,
 	raceThreadStart,
 	readGGUFFile,
 	renderNumber,
 	requireKernel,
+	matchesOutOfVocabulary,
+	checkSourceSize,
+	checkCount,
 	buildByteTable,
 	buildGGUF,
 	buildSourceError,
@@ -366,6 +369,25 @@ describe('byte and range helpers', () => {
 			)
 		}
 		expect(() => checkRead(1, 4, 4)).toThrow(expect.objectContaining({ code: 'SOURCE' }))
+	})
+
+	it('refuses a source size that is not a non-negative integer with ARGUMENT, naming the source', () => {
+		expect(checkSourceSize(0, 'A file source')).toBeUndefined()
+		expect(checkSourceSize(Number.MAX_SAFE_INTEGER, 'A file source')).toBeUndefined()
+		for (const size of [-1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53]) {
+			expect(captureError(() => checkSourceSize(size, 'An HTTP source'))).toMatchObject({
+				code: 'ARGUMENT',
+				context: { size },
+				message: `An HTTP source takes a non-negative integer size; it received ${String(size)}.`,
+			})
+		}
+		expect(
+			captureError(() => invokeUnchecked(undefined, checkSourceSize, ['7', 'A file source'])),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { size: '7' },
+			message: 'A file source takes a non-negative integer size; it received 7.',
+		})
 	})
 
 	it('keeps a learn error, maps an aborted signal to ABORT, and wraps the rest as SOURCE', () => {
@@ -1847,15 +1869,25 @@ describe('checkpoint readers', () => {
 	})
 })
 
-describe('matchesExtents', () => {
+describe('matchesElements', () => {
 	it('matches extent lists of one length with equal extents at every index', () => {
-		expect(matchesExtents([576, 49152], [576, 49152])).toBe(true)
-		expect(matchesExtents([], [])).toBe(true)
-		expect(matchesExtents([-0], [0])).toBe(true)
-		expect(matchesExtents([576], [576, 1])).toBe(false)
-		expect(matchesExtents([576, 1], [576])).toBe(false)
-		expect(matchesExtents([576, 49152], [49152, 576])).toBe(false)
-		expect(matchesExtents([Number.NaN], [Number.NaN])).toBe(false)
+		expect(matchesElements([576, 49152], [576, 49152])).toBe(true)
+		expect(matchesElements([], [])).toBe(true)
+		expect(matchesElements([-0], [0])).toBe(true)
+		expect(matchesElements([576], [576, 1])).toBe(false)
+		expect(matchesElements([576, 1], [576])).toBe(false)
+		expect(matchesElements([576, 49152], [49152, 576])).toBe(false)
+		expect(matchesElements([Number.NaN], [Number.NaN])).toBe(false)
+	})
+
+	it('matches typed arrays element for element, and skips a hole in the first list as every does', () => {
+		expect(matchesElements(Uint8Array.of(1, 255), Uint8Array.of(1, 255))).toBe(true)
+		expect(matchesElements(Uint8Array.of(1, 255), Uint8Array.of(1, 254))).toBe(false)
+		expect(matchesElements(Uint8Array.of(1, 2), Uint8Array.of(1))).toBe(false)
+		expect(matchesElements(Uint32Array.of(0x80000000), Uint32Array.of(0))).toBe(false)
+		expect(matchesElements(Uint32Array.of(7, 8), [7, 8])).toBe(true)
+		expect(matchesElements(new Array<number>(2), [7, 8])).toBe(true)
+		expect(matchesElements([7, 8], new Array<number>(2))).toBe(false)
 	})
 
 	it('decides the extent checks of matchesTensor and readNamedTensor', () => {
@@ -2694,6 +2726,25 @@ describe('matchesCount', () => {
 		expect(matchesCount(1.5, 1)).toBe(false)
 		expect(matchesCount(Number.NaN, 0)).toBe(false)
 		expect(matchesCount(2 ** 53, 0)).toBe(false)
+	})
+})
+
+describe('checkCount', () => {
+	it('passes a positive integer and refuses any other count with ARGUMENT, naming its entity and name', () => {
+		expect(checkCount(1, 'A backbone', 'limit')).toBeUndefined()
+		expect(checkCount(Number.MAX_SAFE_INTEGER, 'A thread host', 'size')).toBeUndefined()
+		for (const value of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53]) {
+			expect(captureError(() => checkCount(value, 'A backbone', 'limit'))).toMatchObject({
+				code: 'ARGUMENT',
+				context: { limit: value },
+				message: `A backbone needs a positive integer limit; ${value} is not one.`,
+			})
+		}
+		const refusal = captureError(() => checkCount(0, 'A thread host', 'size'))
+		expect(isLearnError(refusal) && [refusal.message, refusal.context]).toStrictEqual([
+			'A thread host needs a positive integer size; 0 is not one.',
+			{ size: 0 },
+		])
 	})
 })
 
@@ -3810,6 +3861,18 @@ describe('computeSharedPrefix', () => {
 		}
 		expect(computeSharedPrefix([], [])).toBe(0)
 		expect(cached).toStrictEqual([1, 4093, 198, 504])
+	})
+})
+
+describe('matchesOutOfVocabulary', () => {
+	it('matches a value that is no safe integer from 0 to below the vocabulary size', () => {
+		for (const token of [0, 1, 263]) expect(matchesOutOfVocabulary(token, 264)).toBe(false)
+		for (const token of [264, -1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53]) {
+			expect(matchesOutOfVocabulary(token, 264)).toBe(true)
+		}
+		expect(matchesOutOfVocabulary(-0, 264)).toBe(false)
+		expect(matchesOutOfVocabulary(0, 0)).toBe(true)
+		expect(matchesOutOfVocabulary(7, Number.NaN)).toBe(false)
 	})
 })
 
