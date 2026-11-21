@@ -21,6 +21,7 @@ The user's standing directives for this campaign, ruled on 2026-11-19.
     - **Why:** "I just want everything to be available to the consumer and user, it avoids duplicates and it helps consumers build on implementations that are already available, no reason for them to be hidden."
     - **Exceptions:** only a demonstrated technical reason, such as a circular dependency; name none unless one exists.
     - **No republish wave:** learn and train change now; every other package changes when the user next visits it.
+- **Solo lane notices go to the agent session alone,** by the user's direction of 2026-11-21: "no need to keep sending stuff to the scaffold session since it's not doing anything right now nor is it doing anything with what you are sending it."
 - **No Ledger logic from `@orkestrel/agent`** while the agent session overhauls it, by the user's direction of 2026-11-20 ("make sure we are not using the Ledger logic … the best idea is to use the simplest harness with agent"). Learn's provider is proved through `createAgent(provider)` with default options.
 - **Dependencies.** Add any `@orkestrel` package a unit needs. Any other npm package still needs the user's word.
 - **The side packages stay light.** `reason`, `interpret`, `qualifier`, and `rater` stay consumer-side, never central.
