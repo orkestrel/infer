@@ -1,0 +1,15 @@
+{
+	"id": "agreement-049",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "A workspace pinned to a committed tarball therefore has no drift detection until it re-pins to a registry range. Read that audit as unavailable, not as clean."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "agreement-207",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "A computation may read a default, and a computed value stands over one. A computed field is trusted no more than the least of what it read."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

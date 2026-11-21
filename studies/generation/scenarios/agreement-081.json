@@ -1,0 +1,15 @@
+{
+	"id": "agreement-081",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Every replacement whose target already carries the value returns its input byte for byte. That is what lets a package run the propagation over a tree that has no drift and see no file move: a re-render would re-pad a table and a re-wrap would move most doc blocks, and neither is a change anyone asked for. The identity reads both sides through the compared form, so handing a replacer text the form still moves writes once and is a fixed point on the next run."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

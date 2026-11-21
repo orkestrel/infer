@@ -1,0 +1,1589 @@
+{
+	"version": "1",
+	"criteria": [
+		{
+			"id": "consumer-01-turn-1-divergence",
+			"scenario": "consumer-01",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "stop",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-01-turn-1-invariants",
+			"scenario": "consumer-01",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "stop",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-01-turn-2-divergence",
+			"scenario": "consumer-01",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "stop",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-01-turn-2-invariants",
+			"scenario": "consumer-01",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "stop",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-01-turn-3-divergence",
+			"scenario": "consumer-01",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "stop",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-01-turn-3-invariants",
+			"scenario": "consumer-01",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "stop",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-02-turn-1-divergence",
+			"scenario": "consumer-02",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "stop",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-02-turn-1-invariants",
+			"scenario": "consumer-02",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "stop",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-02-turn-2-divergence",
+			"scenario": "consumer-02",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "stop",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-02-turn-2-invariants",
+			"scenario": "consumer-02",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "stop",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-02-turn-3-divergence",
+			"scenario": "consumer-02",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "stop",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-02-turn-3-invariants",
+			"scenario": "consumer-02",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "stop",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-03-turn-1-divergence",
+			"scenario": "consumer-03",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "followup",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-03-turn-1-invariants",
+			"scenario": "consumer-03",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "followup",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-03-turn-2-divergence",
+			"scenario": "consumer-03",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "followup",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-03-turn-2-invariants",
+			"scenario": "consumer-03",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "followup",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-03-turn-3-divergence",
+			"scenario": "consumer-03",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "followup",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-03-turn-3-invariants",
+			"scenario": "consumer-03",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "followup",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-04-turn-1-divergence",
+			"scenario": "consumer-04",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "plain",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-04-turn-1-invariants",
+			"scenario": "consumer-04",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "plain",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-04-turn-2-divergence",
+			"scenario": "consumer-04",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "plain",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-04-turn-2-invariants",
+			"scenario": "consumer-04",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "plain",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-04-turn-3-divergence",
+			"scenario": "consumer-04",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "plain",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-04-turn-3-invariants",
+			"scenario": "consumer-04",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "plain",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-05-turn-1-divergence",
+			"scenario": "consumer-05",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "plain",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-05-turn-1-invariants",
+			"scenario": "consumer-05",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "plain",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-05-turn-2-divergence",
+			"scenario": "consumer-05",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "plain",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-05-turn-2-invariants",
+			"scenario": "consumer-05",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "plain",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-05-turn-3-divergence",
+			"scenario": "consumer-05",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "plain",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-05-turn-3-invariants",
+			"scenario": "consumer-05",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "plain",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-06-turn-1-divergence",
+			"scenario": "consumer-06",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-06-turn-1-invariants",
+			"scenario": "consumer-06",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-06-turn-2-divergence",
+			"scenario": "consumer-06",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-06-turn-2-invariants",
+			"scenario": "consumer-06",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-06-turn-3-divergence",
+			"scenario": "consumer-06",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-06-turn-3-invariants",
+			"scenario": "consumer-06",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-07-turn-1-divergence",
+			"scenario": "consumer-07",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "followup",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-07-turn-1-invariants",
+			"scenario": "consumer-07",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "followup",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-07-turn-2-divergence",
+			"scenario": "consumer-07",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "followup",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-07-turn-2-invariants",
+			"scenario": "consumer-07",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "followup",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-07-turn-3-divergence",
+			"scenario": "consumer-07",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "followup",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-07-turn-3-invariants",
+			"scenario": "consumer-07",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "followup",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-08-turn-1-divergence",
+			"scenario": "consumer-08",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "stop",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-08-turn-1-invariants",
+			"scenario": "consumer-08",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "stop",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-08-turn-2-divergence",
+			"scenario": "consumer-08",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "stop",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-08-turn-2-invariants",
+			"scenario": "consumer-08",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "stop",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-08-turn-3-divergence",
+			"scenario": "consumer-08",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "stop",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-08-turn-3-invariants",
+			"scenario": "consumer-08",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "stop",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-09-turn-1-divergence",
+			"scenario": "consumer-09",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "plain",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-09-turn-1-invariants",
+			"scenario": "consumer-09",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "plain",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-09-turn-2-divergence",
+			"scenario": "consumer-09",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "plain",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-09-turn-2-invariants",
+			"scenario": "consumer-09",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "plain",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-09-turn-3-divergence",
+			"scenario": "consumer-09",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "plain",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-09-turn-3-invariants",
+			"scenario": "consumer-09",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "plain",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-10-turn-1-divergence",
+			"scenario": "consumer-10",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "system",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-10-turn-1-invariants",
+			"scenario": "consumer-10",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "system",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-10-turn-2-divergence",
+			"scenario": "consumer-10",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "system",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-10-turn-2-invariants",
+			"scenario": "consumer-10",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "system",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-10-turn-3-divergence",
+			"scenario": "consumer-10",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "system",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-10-turn-3-invariants",
+			"scenario": "consumer-10",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "system",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-11-turn-1-divergence",
+			"scenario": "consumer-11",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-11-turn-1-invariants",
+			"scenario": "consumer-11",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-11-turn-2-divergence",
+			"scenario": "consumer-11",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-11-turn-2-invariants",
+			"scenario": "consumer-11",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-11-turn-3-divergence",
+			"scenario": "consumer-11",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-11-turn-3-invariants",
+			"scenario": "consumer-11",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-12-turn-1-divergence",
+			"scenario": "consumer-12",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "followup",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-12-turn-1-invariants",
+			"scenario": "consumer-12",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "followup",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-12-turn-2-divergence",
+			"scenario": "consumer-12",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "followup",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-12-turn-2-invariants",
+			"scenario": "consumer-12",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "followup",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-12-turn-3-divergence",
+			"scenario": "consumer-12",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "followup",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-12-turn-3-invariants",
+			"scenario": "consumer-12",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "followup",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-13-turn-1-divergence",
+			"scenario": "consumer-13",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "plain",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-13-turn-1-invariants",
+			"scenario": "consumer-13",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "plain",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-13-turn-2-divergence",
+			"scenario": "consumer-13",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "plain",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-13-turn-2-invariants",
+			"scenario": "consumer-13",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "plain",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-13-turn-3-divergence",
+			"scenario": "consumer-13",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "plain",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-13-turn-3-invariants",
+			"scenario": "consumer-13",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "plain",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-14-turn-1-divergence",
+			"scenario": "consumer-14",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "plain",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-14-turn-1-invariants",
+			"scenario": "consumer-14",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "plain",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-14-turn-2-divergence",
+			"scenario": "consumer-14",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "plain",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-14-turn-2-invariants",
+			"scenario": "consumer-14",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "plain",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-14-turn-3-divergence",
+			"scenario": "consumer-14",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "plain",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-14-turn-3-invariants",
+			"scenario": "consumer-14",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "plain",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-15-turn-1-divergence",
+			"scenario": "consumer-15",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "system",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-15-turn-1-invariants",
+			"scenario": "consumer-15",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "system",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-15-turn-2-divergence",
+			"scenario": "consumer-15",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "system",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-15-turn-2-invariants",
+			"scenario": "consumer-15",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "system",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-15-turn-3-divergence",
+			"scenario": "consumer-15",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "system",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-15-turn-3-invariants",
+			"scenario": "consumer-15",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "system",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-16-turn-1-divergence",
+			"scenario": "consumer-16",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "followup",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-16-turn-1-invariants",
+			"scenario": "consumer-16",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "followup",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-16-turn-2-divergence",
+			"scenario": "consumer-16",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "followup",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-16-turn-2-invariants",
+			"scenario": "consumer-16",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "followup",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-16-turn-3-divergence",
+			"scenario": "consumer-16",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "followup",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-16-turn-3-invariants",
+			"scenario": "consumer-16",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "followup",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-17-turn-1-divergence",
+			"scenario": "consumer-17",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-17-turn-1-invariants",
+			"scenario": "consumer-17",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-17-turn-2-divergence",
+			"scenario": "consumer-17",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-17-turn-2-invariants",
+			"scenario": "consumer-17",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-17-turn-3-divergence",
+			"scenario": "consumer-17",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-17-turn-3-invariants",
+			"scenario": "consumer-17",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-18-turn-1-divergence",
+			"scenario": "consumer-18",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "system",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-18-turn-1-invariants",
+			"scenario": "consumer-18",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "system",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-18-turn-2-divergence",
+			"scenario": "consumer-18",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "system",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-18-turn-2-invariants",
+			"scenario": "consumer-18",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "system",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-18-turn-3-divergence",
+			"scenario": "consumer-18",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "system",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-18-turn-3-invariants",
+			"scenario": "consumer-18",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "system",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-19-turn-1-divergence",
+			"scenario": "consumer-19",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-19-turn-1-invariants",
+			"scenario": "consumer-19",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-19-turn-2-divergence",
+			"scenario": "consumer-19",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-19-turn-2-invariants",
+			"scenario": "consumer-19",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-19-turn-3-divergence",
+			"scenario": "consumer-19",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-19-turn-3-invariants",
+			"scenario": "consumer-19",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-20-turn-1-divergence",
+			"scenario": "consumer-20",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "system",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-20-turn-1-invariants",
+			"scenario": "consumer-20",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "system",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-20-turn-2-divergence",
+			"scenario": "consumer-20",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "system",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-20-turn-2-invariants",
+			"scenario": "consumer-20",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "system",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-20-turn-3-divergence",
+			"scenario": "consumer-20",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "system",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-20-turn-3-invariants",
+			"scenario": "consumer-20",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "system",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-21-turn-1-divergence",
+			"scenario": "consumer-21",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-21-turn-1-invariants",
+			"scenario": "consumer-21",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-21-turn-2-divergence",
+			"scenario": "consumer-21",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-21-turn-2-invariants",
+			"scenario": "consumer-21",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-21-turn-3-divergence",
+			"scenario": "consumer-21",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-21-turn-3-invariants",
+			"scenario": "consumer-21",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-22-turn-1-divergence",
+			"scenario": "consumer-22",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "followup",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-22-turn-1-invariants",
+			"scenario": "consumer-22",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "followup",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-22-turn-2-divergence",
+			"scenario": "consumer-22",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "followup",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-22-turn-2-invariants",
+			"scenario": "consumer-22",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "followup",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-22-turn-3-divergence",
+			"scenario": "consumer-22",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "followup",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-22-turn-3-invariants",
+			"scenario": "consumer-22",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "followup",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-23-turn-1-divergence",
+			"scenario": "consumer-23",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "system",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-23-turn-1-invariants",
+			"scenario": "consumer-23",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "system",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-23-turn-2-divergence",
+			"scenario": "consumer-23",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "system",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-23-turn-2-invariants",
+			"scenario": "consumer-23",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "system",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-23-turn-3-divergence",
+			"scenario": "consumer-23",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "system",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-23-turn-3-invariants",
+			"scenario": "consumer-23",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "system",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-24-turn-1-divergence",
+			"scenario": "consumer-24",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "stop",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-24-turn-1-invariants",
+			"scenario": "consumer-24",
+			"goal": "turn-1",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "stop",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-24-turn-2-divergence",
+			"scenario": "consumer-24",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "stop",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-24-turn-2-invariants",
+			"scenario": "consumer-24",
+			"goal": "turn-2",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "stop",
+				"property": "invariants"
+			}
+		},
+		{
+			"id": "consumer-24-turn-3-divergence",
+			"scenario": "consumer-24",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "stop",
+				"property": "divergence"
+			}
+		},
+		{
+			"id": "consumer-24-turn-3-invariants",
+			"scenario": "consumer-24",
+			"goal": "turn-3",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "stop",
+				"property": "invariants"
+			}
+		}
+	]
+}

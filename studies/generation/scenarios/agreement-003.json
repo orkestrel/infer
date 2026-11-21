@@ -1,0 +1,15 @@
+{
+	"id": "agreement-003",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "An instrument is not evidence until its control has failed. Each builder returns detached nodes for you to append where you are reading and remove afterwards, so nothing is mounted for you."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

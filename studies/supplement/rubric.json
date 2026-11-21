@@ -1,0 +1,245 @@
+{
+	"version": "1",
+	"criteria": [
+		{
+			"id": "agreement-169-continuation",
+			"scenario": "agreement-169",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "agreement-169-read",
+			"scenario": "agreement-169",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "agreement-170-continuation",
+			"scenario": "agreement-170",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "agreement-170-read",
+			"scenario": "agreement-170",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "agreement-171-continuation",
+			"scenario": "agreement-171",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "agreement-171-read",
+			"scenario": "agreement-171",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "agreement-172-continuation",
+			"scenario": "agreement-172",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "agreement-172-read",
+			"scenario": "agreement-172",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "agreement-173-continuation",
+			"scenario": "agreement-173",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "agreement-173-read",
+			"scenario": "agreement-173",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "agreement-174-continuation",
+			"scenario": "agreement-174",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "agreement-174-read",
+			"scenario": "agreement-174",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "agreement-175-continuation",
+			"scenario": "agreement-175",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "agreement-175-read",
+			"scenario": "agreement-175",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "agreement-176-continuation",
+			"scenario": "agreement-176",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "agreement-176-read",
+			"scenario": "agreement-176",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "agreement-177-continuation",
+			"scenario": "agreement-177",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "agreement-177-read",
+			"scenario": "agreement-177",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "agreement-178-continuation",
+			"scenario": "agreement-178",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "agreement-178-read",
+			"scenario": "agreement-178",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "agreement-179-continuation",
+			"scenario": "agreement-179",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "agreement-179-read",
+			"scenario": "agreement-179",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "agreement-180-continuation",
+			"scenario": "agreement-180",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "agreement-180-read",
+			"scenario": "agreement-180",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		}
+	]
+}

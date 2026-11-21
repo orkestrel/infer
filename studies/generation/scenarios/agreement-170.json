@@ -1,0 +1,15 @@
+{
+	"id": "agreement-170",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Im Herbst färben sich die Blätter im Schwarzwald gelb und rot, und viele Wanderer genießen die kühle Luft auf den"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

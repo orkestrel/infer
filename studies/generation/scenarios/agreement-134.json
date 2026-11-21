@@ -1,0 +1,15 @@
+{
+	"id": "agreement-134",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "4 x 3 = 12\n4 x 4 = 16\n4 x 5 = 20\n4 x 6 = 24\n4 x 7 ="
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

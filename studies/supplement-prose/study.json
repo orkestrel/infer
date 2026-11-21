@@ -1,0 +1,21 @@
+{
+	"name": "supplement-prose",
+	"version": "1",
+	"question": "What does Ollama emit, with what margins, for the sealed prose supplement that extends the prose stratum toward its decisive floor on 360M?",
+	"purpose": "mechanism",
+	"driver": "generation",
+	"arms": ["learn"],
+	"order": [["learn"]],
+	"scenarios": [
+		"agreement-201",
+		"agreement-202",
+		"agreement-203",
+		"agreement-204",
+		"agreement-205",
+		"agreement-206",
+		"agreement-207",
+		"agreement-208"
+	],
+	"retries": 0,
+	"rubric": "rubric.json"
+}

@@ -1,0 +1,15 @@
+{
+	"id": "agreement-143",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { waitForText } from '@orkestrel/test'\n\nlet painted = 'Signed out'\nsetTimeout(() => {\n\tpainted = 'Signed out Signed in'\n}, 10)\nsetTimeout(() => {\n\tpainted = 'Signed in'\n}, 30)\n\nawait waitForText('the session line replaces the prompt', () => painted, 'Signed in', {\n\tabsent: 'Signed out',\n\tbudget: 2000,\n}) // 'Signed in' — the reading that satisfied the poll\n\n// Throws Error: Text expectation must not be empty\nawait waitForText('anything', () => painted, '')"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "agreement-062",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createScratch, destroyScratch } from '@orkestrel/test/server'\n\nconst workspace = createScratch({ prefix: 'build-' })\n\n// The child that had `workspace.path` as its working directory is still shutting down.\nawait destroyScratch(workspace) // resolves as soon as the host lets the directory go"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

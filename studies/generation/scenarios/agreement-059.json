@@ -1,0 +1,15 @@
+{
+	"id": "agreement-059",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Register the cleanup where you take the resource, then let one hook run all of it. The list reverses registration order, so each handler runs while what it depends on is still standing."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "agreement-180",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Ελληνικά, русский, 日本語, 한국어, العربية, עברית, हिन्दी — a single page can mix many scripts, and each one"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

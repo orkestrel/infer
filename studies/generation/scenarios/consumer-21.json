@@ -1,0 +1,23 @@
+{
+	"id": "consumer-21",
+	"goals": [
+		{
+			"id": "turn-1",
+			"input": {
+				"content": "What does “Fußgängerzone” mean in German?"
+			}
+		},
+		{
+			"id": "turn-2",
+			"input": {
+				"content": "And “Straße”?"
+			}
+		},
+		{
+			"id": "turn-3",
+			"input": {
+				"content": "How do I pronounce “ü”?"
+			}
+		}
+	]
+}

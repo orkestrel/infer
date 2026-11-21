@@ -1,0 +1,15 @@
+{
+	"id": "agreement-063",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import type { IndexedDBError } from '@orkestrel/indexeddb'\nimport { mapIndexedDBError, mapMigrationError } from '@orkestrel/database/browser'\n\ndeclare const fault: IndexedDBError // a caught backend fault\n\nmapIndexedDBError(fault) // → DatabaseError('CONFLICT' | 'CLOSED' | 'DRIVER', ...)\nmapMigrationError(fault) // → the same, but an UPGRADE or a RECORD fault becomes 'MIGRATION'"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

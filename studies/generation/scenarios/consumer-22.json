@@ -1,0 +1,23 @@
+{
+	"id": "consumer-22",
+	"goals": [
+		{
+			"id": "turn-1",
+			"input": {
+				"content": "Write a haiku about rain."
+			}
+		},
+		{
+			"id": "turn-2",
+			"input": {
+				"content": "Now make it about snow."
+			}
+		},
+		{
+			"id": "turn-3",
+			"input": {
+				"content": "Which of the two do you prefer?"
+			}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "agreement-139",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "await page.clock.start(Date.parse('2026-01-01T00:00:00Z'))\nawait page.clock.pause()\nawait page.clock.advance(5_000)\nawait page.clock.resume()\nawait page.clock.stop()"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

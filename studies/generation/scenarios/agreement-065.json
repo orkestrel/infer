@@ -1,0 +1,15 @@
+{
+	"id": "agreement-065",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { buildRefusal } from '@orkestrel/test'\n\nbuildRefusal('the summary leaves it closed', new Error('no fixture')).message\n// 'the summary leaves it closed: build refused'"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

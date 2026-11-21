@@ -1,0 +1,15 @@
+{
+	"id": "agreement-115",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Lisboa é a capital de Portugal; as ruas íngremes de Alfama descem até ao rio Tejo, onde os"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

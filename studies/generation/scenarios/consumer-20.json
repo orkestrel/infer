@@ -1,0 +1,26 @@
+{
+	"id": "consumer-20",
+	"goals": [
+		{
+			"id": "turn-1",
+			"input": {
+				"content": "My basil is wilting. What should I do?",
+				"system": "You are a friendly gardening helper."
+			}
+		},
+		{
+			"id": "turn-2",
+			"input": {
+				"content": "How often should I water it?",
+				"system": "You are a friendly gardening helper."
+			}
+		},
+		{
+			"id": "turn-3",
+			"input": {
+				"content": "Does it need full sun?",
+				"system": "You are a friendly gardening helper."
+			}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "agreement-083",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name                    | Kind     | Signature                                                                                                                       | Summary                                                                                                                                                    |\n| ----------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |\n| `inferValueStorage`     | function | `(value: unknown) => ColumnStorage`                                                                                             | Reads the storage type a nested (`json_extract`) operand encodes as from its runtime value, never as `json`.                                               |\n| `inferSentinelType`     | function | `(storage: ColumnStorage \\| undefined) => 'blob' \\| 'text'`                                                                     | Reads the SQLite storage class of the sentinel a column that is both optional and nullable stores for explicit `null`.                                     |\n| `compileJSONTypeSQL`    | function | `(path: readonly string[]) => string`                                                                                           | Compiles a nested `FieldPath` to the SQL expression that reads the JSON type at the path, through `compileJSONAccessSQL`.                                  |\n| `compileConditionSQL`   | function | `(condition: Condition, schema: TableSchema, pinned?: boolean) => CompiledSQL`                                                  | Compiles one condition to its SQL fragment and the parameters it binds, with the core engine's meaning under SQL's three-valued `NULL` logic.              |\n| `compileNestedSQL`      | function | `(condition: Condition) => CompiledSQL`                                                                                         | Compiles an `equals`, `not`, `any`, or `none` condition on a nested path to a form that tests the JSON type the path holds beside its value.               |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

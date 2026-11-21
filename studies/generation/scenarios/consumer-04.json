@@ -1,0 +1,23 @@
+{
+	"id": "consumer-04",
+	"goals": [
+		{
+			"id": "turn-1",
+			"input": {
+				"content": "How do I tie a square knot?"
+			}
+		},
+		{
+			"id": "turn-2",
+			"input": {
+				"content": "What is it used for?"
+			}
+		},
+		{
+			"id": "turn-3",
+			"input": {
+				"content": "Is it safe for climbing?"
+			}
+		}
+	]
+}

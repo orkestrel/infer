@@ -1,0 +1,23 @@
+{
+	"id": "consumer-17",
+	"goals": [
+		{
+			"id": "turn-1",
+			"input": {
+				"content": "Convert 25 °C to °F, please."
+			}
+		},
+		{
+			"id": "turn-2",
+			"input": {
+				"content": "And −10 °C?"
+			}
+		},
+		{
+			"id": "turn-3",
+			"input": {
+				"content": "Is 0 °C the freezing point of water?"
+			}
+		}
+	]
+}

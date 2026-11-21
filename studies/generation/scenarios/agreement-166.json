@@ -1,0 +1,15 @@
+{
+	"id": "agreement-166",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Invoice 4456: 3 items at $62.50 each, subtotal $"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

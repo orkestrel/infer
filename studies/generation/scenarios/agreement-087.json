@@ -1,0 +1,15 @@
+{
+	"id": "agreement-087",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Declare one body, a table identity-column name, explicit header column keys and cell kinds, and a stable key on every data row. Direct cells declare their columns; omitted cells stay absent. Text is preserved verbatim. Numbers and flags use the core parser. A native data element's value or a time element's datetime takes precedence over cell text. Choice headers carry their explicit choice array as JSON in data-table-choices. Nested tables supply no headers or controls to their parent."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

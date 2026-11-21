@@ -1,0 +1,15 @@
+{
+	"id": "agreement-196",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Í Reykjavík er hægt að synda í heitum laugum allt árið, jafnvel þegar snjórinn fellur og"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

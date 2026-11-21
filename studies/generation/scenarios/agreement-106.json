@@ -1,0 +1,15 @@
+{
+	"id": "agreement-106",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The whole-schema ceilings are what make the arithmetic safe. Whatever the per-item limits admit, one audited schema retains at most 1048576 string code units and at most 16384 nodes, so the worst case is those ceilings rather than the product of the others."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

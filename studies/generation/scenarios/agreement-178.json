@@ -1,0 +1,15 @@
+{
+	"id": "agreement-178",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Kilka razy w roku rodzina spotyka się w starym domu na Mazurach, gdzie babcia piecze szarlotkę i opowiada"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

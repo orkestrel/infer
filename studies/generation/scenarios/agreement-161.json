@@ -1,0 +1,15 @@
+{
+	"id": "agreement-161",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name                    | Kind      | Signature                                               | Summary                                                                                      |\n| ----------------------- | --------- | ------------------------------------------------------- | -------------------------------------------------------------------------------------------- |\n| `ProcessChildInterface` | interface | `{ pid?, exitCode, signalCode, kill(), once(), off() }` | Represents the child boundary the termination helpers drive.                                 |\n| `SupervisorFace`        | interface | `{ chunk, fault, relieve?, close, terminal, teardown }` | Represents the composing face's callbacks for each lifecycle moment of one supervised child. |\n| `ProcessStat`           | interface | `{ state, group, start }`                               | Represents the fields of one process-table `stat` entry a liveness reading needs.            |\n| `ProcessMember`         | interface | `{ pid, start }`                                        | Represents one process-group member as a group snapshot names it: its id and its start time. |\n| `ProcessTask`           | interface | `{ id, state }`                                         | Represents one thread a process-table reading found: its `<pid>/<tid>` key and its state.    |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,26 @@
+{
+	"id": "consumer-24",
+	"goals": [
+		{
+			"id": "turn-1",
+			"input": {
+				"content": "Name some vegetables.",
+				"stop": [","]
+			}
+		},
+		{
+			"id": "turn-2",
+			"input": {
+				"content": "Name some musical instruments.",
+				"stop": [","]
+			}
+		},
+		{
+			"id": "turn-3",
+			"input": {
+				"content": "Name some sports.",
+				"stop": [","]
+			}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "agreement-158",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Việt Nam có nhiều món ăn nổi tiếng như phở, bánh mì và gỏi cuốn, được du khách"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

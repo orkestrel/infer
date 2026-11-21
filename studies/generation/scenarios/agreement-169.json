@@ -1,0 +1,15 @@
+{
+	"id": "agreement-169",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Le petit café près de la gare propose des crêpes, des galettes complètes et un chocolat chaud épais que les voyageurs"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

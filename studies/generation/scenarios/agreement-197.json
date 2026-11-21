@@ -1,0 +1,15 @@
+{
+	"id": "agreement-197",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Unit conversions: 1 mi ≈ 1.609 km, 1 lb ≈ 0.4536 kg, 100 °F ≈ 37.8 °C, and 1 µm = 10⁻⁶ m, so a"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

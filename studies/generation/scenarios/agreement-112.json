@@ -1,0 +1,15 @@
+{
+	"id": "agreement-112",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name                    | Kind     | Signature                                         | Summary                                                                             |\n| ----------------------- | -------- | ------------------------------------------------- | ----------------------------------------------------------------------------------- |\n| `isBranch`              | const    | `Guard<string>`                                   | Narrows a value to a Git branch the repository endpoint accepts.                    |\n| `isCatalogEntries`      | const    | `Guard<readonly CatalogEntry[]>`                  | Narrows a value to a bounded list of fleet catalog rows.                            |\n| `isDependencies`        | const    | `Guard<readonly Dependency[]>`                    | Narrows a value to a bounded list of declared runtime dependencies.                 |\n| `isDependencyNames`     | const    | `Guard<readonly string[]>`                        | Narrows a value to a bounded list of `@orkestrel` package names.                    |\n| `isDigest`              | const    | `Guard<string>`                                   | Narrows a value to one exact SHA-256 digest.                                        |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

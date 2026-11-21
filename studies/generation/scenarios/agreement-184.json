@@ -1,0 +1,15 @@
+{
+	"id": "agreement-184",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "På midsommarafton dansar svenskarna runt majstången, äter sill och färskpotatis och sjunger visor tills"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "agreement-048",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "if (!globalThis.crossOriginIsolated) {\n\tthrow new Error(\n\t\t'The tester page is not cross-origin isolated: src:browser and app:browser must serve Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp.',\n\t)\n}"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

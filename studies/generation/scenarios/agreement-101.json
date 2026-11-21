@@ -1,0 +1,15 @@
+{
+	"id": "agreement-101",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The batch suite proves overall sums, first-seen group order, per-subject group projections, complete zero tallies, aggregate gates running once, and an empty batch. The manager suite proves ordered seeding, duplicate-id rejection, defensive program arrays, removal of one / listed / all programs, and that one shared qualifier, rater, and engine back every program."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

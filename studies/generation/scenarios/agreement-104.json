@@ -1,0 +1,15 @@
+{
+	"id": "agreement-104",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createDatabase, createMemoryDriver } from '@orkestrel/database'\nimport { integerShape, optionalShape, stringShape } from '@orkestrel/contract'\n\nconst db = createDatabase({\n\tdriver: createMemoryDriver(),\n\ttables: { posts: { id: optionalShape(stringShape()), title: stringShape() } },\n})\nawait db.table('posts').set({ title: 'Hello' }) // a fresh UUID\n\nconst numbered = createDatabase({\n\tdriver: createMemoryDriver(),\n\ttables: { events: { id: optionalShape(integerShape()), name: stringShape() } },\n\tgenerator: () => 42,\n})\nawait numbered.table('events').set({ name: 'opened' }) // 42"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

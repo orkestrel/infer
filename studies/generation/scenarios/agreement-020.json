@@ -1,0 +1,15 @@
+{
+	"id": "agreement-020",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "En la plaza mayor, los niños juegan al fútbol mientras sus abuelos conversan a la sombra del árbol más"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

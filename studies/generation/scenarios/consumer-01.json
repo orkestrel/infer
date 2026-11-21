@@ -1,0 +1,26 @@
+{
+	"id": "consumer-01",
+	"goals": [
+		{
+			"id": "turn-1",
+			"input": {
+				"content": "List three colors, one per line.",
+				"stop": ["\n"]
+			}
+		},
+		{
+			"id": "turn-2",
+			"input": {
+				"content": "List three animals, one per line.",
+				"stop": ["\n"]
+			}
+		},
+		{
+			"id": "turn-3",
+			"input": {
+				"content": "List three cities, one per line.",
+				"stop": ["\n"]
+			}
+		}
+	]
+}

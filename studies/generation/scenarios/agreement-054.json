@@ -1,0 +1,15 @@
+{
+	"id": "agreement-054",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Method    | Summary                                                                                           |\n| --------- | ------------------------------------------------------------------------------------------------- |\n| `destroy` | Stops an active trace, discarding any failure, and does nothing when no trace is running.         |\n| `start`   | Begins tracing with the given categories. Throws a `BrowserError` when a trace is already active. |\n| `stop`    | Ends tracing, drains the IO stream, and writes it through the page writer when a path was set.    |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

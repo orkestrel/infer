@@ -1,0 +1,15 @@
+{
+	"id": "agreement-145",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name                       | Kind  | Signature                    | Summary                                                                                         |\n| -------------------------- | ----- | ---------------------------- | ----------------------------------------------------------------------------------------------- |\n| `ratingResultContract`     | const | `ContractInterface<unknown>` | Publishes a `RatingResult`'s JSON projection as a contract, read through `projectRatingResult`. |\n| `ratingDefinitionContract` | const | `ContractInterface<unknown>` | Publishes a `RatingDefinition` as a contract. Cross it on `is`, never `parse`.                  |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

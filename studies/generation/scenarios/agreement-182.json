@@ -1,0 +1,15 @@
+{
+	"id": "agreement-182",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "No Rio de Janeiro, o calçadão de Copacabana fica cheio de ciclistas e corredores logo cedo, e as barracas de água de coco"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

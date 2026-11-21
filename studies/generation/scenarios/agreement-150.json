@@ -1,0 +1,15 @@
+{
+	"id": "agreement-150",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The recipe calls for 250 g of crème fraîche, 3 œufs, a pinch of piment d’Espelette, and a jalapeño"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

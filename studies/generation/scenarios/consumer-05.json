@@ -1,0 +1,23 @@
+{
+	"id": "consumer-05",
+	"goals": [
+		{
+			"id": "turn-1",
+			"input": {
+				"content": "What time zone is London in?"
+			}
+		},
+		{
+			"id": "turn-2",
+			"input": {
+				"content": "Does it change in summer?"
+			}
+		},
+		{
+			"id": "turn-3",
+			"input": {
+				"content": "What about Tokyo?"
+			}
+		}
+	]
+}

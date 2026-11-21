@@ -1,0 +1,15 @@
+{
+	"id": "agreement-152",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Census years: 1869, 1877, 1885, 1893, 1901,"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

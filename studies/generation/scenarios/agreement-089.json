@@ -1,0 +1,15 @@
+{
+	"id": "agreement-089",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "const aggregate = buildAggregateDefinition(['total'], { partition: 'location' })\n\nconst qualification = createQualificationDefinition(\n\t'portfolio-qualification',\n\t'Portfolio qualification',\n\t[\n\t\tcreateLogicalDefinition('aggregate-gates', 'Aggregate gates', [\n\t\t\tcreateRule(\n\t\t\t\t'location-cap',\n\t\t\t\t[createAtom(['aggregate', 'group', 'sums', 'total'], 'above', 5_000_000)],\n\t\t\t\tcreateAtom('blocked', 'equals', true),\n\t\t\t),\n\t\t]),\n\t],\n\t{\n\t\trulings: [\n\t\t\tcreateRuling('location-cap', 'aggregate-gates', 'location-cap', 'restriction', {\n\t\t\t\tmessage: 'Location total exceeds the program maximum',\n\t\t\t}),\n\t\t],\n\t},\n)"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

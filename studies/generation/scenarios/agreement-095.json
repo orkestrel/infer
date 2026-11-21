@@ -1,0 +1,15 @@
+{
+	"id": "agreement-095",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Method    | Returns            | Summary                                                                                                                |\n| --------- | ------------------ | ---------------------------------------------------------------------------------------------------------------------- |\n| `write`   | `Promise<boolean>` | Writes raw bytes to the open standard-input channel.                                                                   |\n| `end`     | `Promise<void>`    | Closes the standard-input channel and leaves the child running.                                                        |\n| `stop`    | `Promise<boolean>` | Terminates the child process tree, awaits its observed exit, and reaches the terminal moment.                          |\n| `destroy` | `Promise<void>`    | Stops the child, closes its standard-input channel, reaches the terminal moment, and destroys the observation emitter. |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "agreement-123",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { WriteTransaction } from '@orkestrel/scaffold/server'\n\nconst transaction = new WriteTransaction('./packages/router', ['AGENTS.md'])\ntry {\n\ttransaction.write('AGENTS.md', '# Agents\\n')\n\ttransaction.commit() // ['AGENTS.md']\n} finally {\n\ttransaction.discard()\n}"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

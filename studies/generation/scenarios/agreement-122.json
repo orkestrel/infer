@@ -1,0 +1,15 @@
+{
+	"id": "agreement-122",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { clickAccessible, waitForState } from '@orkestrel/test/browser'\n\nawait clickAccessible('Pin note')\nawait waitForState('Pin note', 'pressed=true') // ['pressed=true']\n\n// The other direction, for a state that has to go away.\nawait clickAccessible('Filters')\nawait waitForState('button', 'Filters', 'expanded', { absent: true }) // ['collapsed']"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

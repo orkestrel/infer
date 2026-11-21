@@ -1,0 +1,25 @@
+{
+	"name": "supplement",
+	"version": "1",
+	"question": "What does Ollama emit, with what margins, for the sealed supplement that extends the non-ASCII stratum toward its decisive floor?",
+	"purpose": "mechanism",
+	"driver": "generation",
+	"arms": ["learn"],
+	"order": [["learn"]],
+	"scenarios": [
+		"agreement-169",
+		"agreement-170",
+		"agreement-171",
+		"agreement-172",
+		"agreement-173",
+		"agreement-174",
+		"agreement-175",
+		"agreement-176",
+		"agreement-177",
+		"agreement-178",
+		"agreement-179",
+		"agreement-180"
+	],
+	"retries": 0,
+	"rubric": "rubric.json"
+}

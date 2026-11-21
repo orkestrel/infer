@@ -1,0 +1,15 @@
+{
+	"id": "agreement-160",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createAbort } from '@orkestrel/abort'\n\nconst parent = createAbort({ id: 'request' })\nconst child = createAbort({ id: 'sub-task', signal: parent.signal })\n\nparent.abort() // child.aborted is now true; child.signal has fired\n// the child can still be aborted on its own without touching the parent"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,23 @@
+{
+	"id": "consumer-11",
+	"goals": [
+		{
+			"id": "turn-1",
+			"input": {
+				"content": "Bonjour ! Comment ça va aujourd’hui ?"
+			}
+		},
+		{
+			"id": "turn-2",
+			"input": {
+				"content": "Peux-tu me recommander un café à Paris ?"
+			}
+		},
+		{
+			"id": "turn-3",
+			"input": {
+				"content": "Merci beaucoup !"
+			}
+		}
+	]
+}

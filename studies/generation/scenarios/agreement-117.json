@@ -1,0 +1,15 @@
+{
+	"id": "agreement-117",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Reactions so far: 😀 12, 🎉 7, 👍🏽 31, ❤️ 5, and the thread is still growing with"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

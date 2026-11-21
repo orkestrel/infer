@@ -1,0 +1,15 @@
+{
+	"id": "agreement-137",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Method        | Returns                         | Summary                                                                                                                   |\n| ------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |\n| `has`         | `boolean`                       | Reports whether a definition with the given id has been added.                                                            |\n| `definition`  | `DefinitionRecord \\| undefined` | Looks up one added definition record by id — the singular accessor.                                                       |\n| `definitions` | `readonly DefinitionRecord[]`   | Lists every added definition record — the plural accessor.                                                                |\n| `add`         | `DefinitionRecord`              | Adds, or re-adds, one definition, and emits `add`.                                                                        |\n| `remove`      | `boolean` (or `void`)           | Removes the listed definitions by id, one definition by id, or every definition, and emits `remove` per removed id.       |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

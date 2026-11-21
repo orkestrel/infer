@@ -1,0 +1,23 @@
+{
+	"id": "consumer-09",
+	"goals": [
+		{
+			"id": "turn-1",
+			"input": {
+				"content": "What is a good name for a goldfish?"
+			}
+		},
+		{
+			"id": "turn-2",
+			"input": {
+				"content": "Give me another one."
+			}
+		},
+		{
+			"id": "turn-3",
+			"input": {
+				"content": "Which of the two do you like more?"
+			}
+		}
+	]
+}

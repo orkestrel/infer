@@ -1,0 +1,26 @@
+{
+	"id": "consumer-10",
+	"goals": [
+		{
+			"id": "turn-1",
+			"input": {
+				"content": "How do I make pancakes?",
+				"system": "You are a cheerful kitchen assistant."
+			}
+		},
+		{
+			"id": "turn-2",
+			"input": {
+				"content": "Can I use oat milk instead?",
+				"system": "You are a cheerful kitchen assistant."
+			}
+		},
+		{
+			"id": "turn-3",
+			"input": {
+				"content": "How do I keep them warm?",
+				"system": "You are a cheerful kitchen assistant."
+			}
+		}
+	]
+}

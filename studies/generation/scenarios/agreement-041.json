@@ -1,0 +1,15 @@
+{
+	"id": "agreement-041",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createSourceManager } from '@orkestrel/guide'\n\nconst sources = createSourceManager({\n\tfiles: {\n\t\t'src/core/index.ts': \"export * from './Guide.js'\\n\",\n\t\t'src/core/Guide.ts': 'export class Guide {}\\n',\n\t},\n\tmodules: { '@scope/package': 'src/core', '@scope/package/core': 'src/core' },\n})\n\nsources.source('@scope/package')?.surface() // [{ name: 'Guide', keyword: 'class' }]\nsources.source('node:fs') // undefined — a foreign import, which a fence check skips\nsources.source('@scope/package') === sources.source('@scope/package/core') // true\nsources.sources() // [the one shared view both specifiers name]"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

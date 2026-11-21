@@ -1,0 +1,15 @@
+{
+	"id": "agreement-008",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createTeardown } from '@orkestrel/test'\nimport { build, mount, render } from '@orkestrel/test/browser'\nimport { afterEach } from 'vitest'\n\nconst teardown = createTeardown()\nafterEach(() => teardown.destroy())\n\nconst panel = mount(\n\tbuild('section', { classes: 'surface', attributes: { 'aria-label': 'Ledger' } }),\n)\nteardown.add(() => panel.remove())\n\n// Built and appended inside the mounted panel, so it resolves against the shipped cascade.\npanel.append(build('button', { classes: 'primary', text: 'Save', attributes: { type: 'button' } }))\n\nconst markup = render('<button type=\"button\">Save</button>') // the attached container\nconst heading = render('h2', 'title') // the attached element itself, typed as HTMLHeadingElement\nteardown.add(() => markup.remove())\nteardown.add(() => heading.remove())"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

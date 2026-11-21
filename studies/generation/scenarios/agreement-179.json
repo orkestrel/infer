@@ -1,0 +1,15 @@
+{
+	"id": "agreement-179",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Café menu: crème brûlée 6,50 €, tarte Tatin 5,80 €, chocolat chaud à l’ancienne 4,20 €, et un verre de cidre"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

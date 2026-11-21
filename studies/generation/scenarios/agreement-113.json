@@ -1,0 +1,15 @@
+{
+	"id": "agreement-113",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Vitest 4 installs its termination handlers synchronously; Vitest 5 installs them after resolving configuration. Probe removes handlers registered within the factory's async context before signal delivery and preserves handlers the host registers outside that context, including during warming."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

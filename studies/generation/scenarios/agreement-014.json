@@ -1,0 +1,15 @@
+{
+	"id": "agreement-014",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nWhat should I pack for a weekend hiking trip?<|im_end|>\n<|im_start|>assistant\n"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

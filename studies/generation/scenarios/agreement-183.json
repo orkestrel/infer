@@ -1,0 +1,15 @@
+{
+	"id": "agreement-183",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Praha je hlavní město České republiky; Karlův most přes Vltavu je plný malířů a hudebníků, kteří"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "agreement-075",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Workspace | Run 1   | Run 2   | Run 3   | CPU snapshots, runs 1/2/3 |\n| --------- | ------- | ------- | ------- | ------------------------- |\n| Veneer    | 7.439 s | 7.107 s | 7.939 s | 11% / 6% / 8%             |\n| Scaffold  | 3.171 s | 4.051 s | 3.172 s | 23% / 9% / 28%            |\n| Probe     | 1.495 s | 1.744 s | 1.489 s | 7% / 4% / 3%              |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

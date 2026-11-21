@@ -1,0 +1,26 @@
+{
+	"id": "consumer-18",
+	"goals": [
+		{
+			"id": "turn-1",
+			"input": {
+				"content": "Where would I find books about birds?",
+				"system": "You answer like a careful librarian."
+			}
+		},
+		{
+			"id": "turn-2",
+			"input": {
+				"content": "What is a call number?",
+				"system": "You answer like a careful librarian."
+			}
+		},
+		{
+			"id": "turn-3",
+			"input": {
+				"content": "Can I borrow more than one book?",
+				"system": "You answer like a careful librarian."
+			}
+		}
+	]
+}

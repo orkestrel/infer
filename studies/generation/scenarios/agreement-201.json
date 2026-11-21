@@ -1,0 +1,15 @@
+{
+	"id": "agreement-201",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Native file inputs carry no ARIA role. Their journey uses the label resolver and the same visibility, enabled-state, focus-order, uniqueness, and active-modal checks as the other controls."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

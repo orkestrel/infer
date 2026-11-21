@@ -1,0 +1,15 @@
+{
+	"id": "agreement-073",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Gate a proof on the mechanism it needs rather than on the platform name. Each probe allocates its own directory, attempts the operation, reads the result back, and removes what it made."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

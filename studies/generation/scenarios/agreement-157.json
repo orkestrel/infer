@@ -1,0 +1,15 @@
+{
+	"id": "agreement-157",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Surface   | Extension    | Face                                                         |\n| --------- | ------------ | ------------------------------------------------------------ |\n| `browser` | `vue`        | `src/vue` on the `src` axis, and `app/vue` on the `app` axis |\n| `styles`  | a sheet name | `src/<name>`, a named sheet face beside `src/styles`         |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

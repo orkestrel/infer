@@ -1,0 +1,15 @@
+{
+	"id": "agreement-032",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { InterpretError, isInterpretError } from '@orkestrel/interpret'\n\ntry {\n\tthrow new InterpretError('DESTROYED', 'Interpret has been destroyed')\n} catch (error) {\n\tif (isInterpretError(error)) error.code // 'DESTROYED'\n}"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

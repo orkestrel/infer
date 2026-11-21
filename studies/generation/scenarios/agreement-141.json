@@ -1,0 +1,15 @@
+{
+	"id": "agreement-141",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Status board: ✅ build passed, ⚠️ two warnings, ❌ one flaky test, 🚀 deploy queued for"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

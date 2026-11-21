@@ -1,0 +1,15 @@
+{
+	"id": "agreement-116",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import type { ToolContext } from '@orkestrel/tool'\nimport { createTool, createToolManager } from '@orkestrel/tool'\n\nconst controller = new AbortController()\nconst context: ToolContext = { signal: controller.signal, caller: { subject: 'reader' } }\nconst tools = createToolManager()\ntools.add(createTool({ name: 'signal', execute: (_args, execution) => execution.signal.aborted }))\nconst call = { id: 'signal-1', name: 'signal', arguments: {} }\nconst result = await tools.execute(call, context)\nresult // { id: 'signal-1', name: 'signal', success: true, value: false }\ncontroller.abort('request ended')\nconst aborted = await tools.execute(call, context)\naborted // { id: 'signal-1', name: 'signal', success: false, error: 'request ended' }"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

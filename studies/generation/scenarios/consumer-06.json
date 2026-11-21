@@ -1,0 +1,23 @@
+{
+	"id": "consumer-06",
+	"goals": [
+		{
+			"id": "turn-1",
+			"input": {
+				"content": "¿Cuál es la capital de España?"
+			}
+		},
+		{
+			"id": "turn-2",
+			"input": {
+				"content": "¿Qué puedo visitar allí?"
+			}
+		},
+		{
+			"id": "turn-3",
+			"input": {
+				"content": "¿Hace calor en agosto?"
+			}
+		}
+	]
+}

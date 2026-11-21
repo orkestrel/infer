@@ -1,0 +1,15 @@
+{
+	"id": "agreement-136",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The capture sends no pointer input. The staging lifts the tester to the window's origin, a scroll brings an element outside the pane into it, and an offset brings an element past the window inside; each moves content under a pointer resting on the page. A pointer the case placed on the element, with the pane already staged at the frame's size, keeps its hover in the frame where the element lies inside both the pane and the runner window, because the capture then moves nothing. No hover is promised after the pane is released."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

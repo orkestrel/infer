@@ -1,0 +1,15 @@
+{
+	"id": "agreement-045",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "<|im_start|>system\nYou are a concise assistant. Answer in one or two sentences.<|im_end|>\n<|im_start|>user\nHow many minutes are there in a day?<|im_end|>\n<|im_start|>assistant\n"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

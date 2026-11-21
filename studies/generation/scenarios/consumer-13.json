@@ -1,0 +1,23 @@
+{
+	"id": "consumer-13",
+	"goals": [
+		{
+			"id": "turn-1",
+			"input": {
+				"content": "Recommend a board game for four people."
+			}
+		},
+		{
+			"id": "turn-2",
+			"input": {
+				"content": "How long does a game take?"
+			}
+		},
+		{
+			"id": "turn-3",
+			"input": {
+				"content": "Is it good for children?"
+			}
+		}
+	]
+}

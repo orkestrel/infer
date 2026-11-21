@@ -1,0 +1,15 @@
+{
+	"id": "agreement-033",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createScratch, supportsFileLinks } from '@orkestrel/test/server'\nimport { expect, it } from 'vitest'\n\nit.skipIf(!supportsFileLinks())('reads a file through a link', () => {\n\tconst scratch = createScratch({ files: { 'source.txt': 'linked' } })\n\ttry {\n\t\tscratch.link('gate.txt', 'source.txt')\n\t\texpect(scratch.read('gate.txt')).toBe('linked')\n\t} finally {\n\t\tscratch.destroy()\n\t}\n})"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

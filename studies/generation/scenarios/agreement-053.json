@@ -1,0 +1,15 @@
+{
+	"id": "agreement-053",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Kraków leży nad Wisłą; na Rynku Głównym stoją Sukiennice, a hejnał gra się co godzinę z"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "agreement-198",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Set theory recap: A ∪ B ⊇ A ∩ B, ∅ ⊂ ℕ ⊂ ℤ ⊂ ℚ ⊂ ℝ, and ¬(p ∧ q) ⇔ (¬p ∨ ¬q) holds for"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

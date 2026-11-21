@@ -1,0 +1,15 @@
+{
+	"id": "agreement-047",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { afterEach, it } from 'vitest'\nimport { createTeardown } from '@orkestrel/test'\n\nconst teardown = createTeardown()\n\n// This package registers no hook of its own, so the consumer writes this line once.\nafterEach(() => teardown.destroy())\n\nit('runs its cleanup newest-first', async () => {\n\tconst order: string[] = []\n\tteardown.add(() => {\n\t\torder.push('opened first')\n\t})\n\tteardown.add(async () => {\n\t\tawait Promise.resolve()\n\t\torder.push('opened second')\n\t})\n\tteardown.count // 2\n\n\tawait teardown.destroy()\n\torder // ['opened second', 'opened first'] — reversed, and each awaited before the next\n\tteardown.count // 0 — the list is empty, so the hook shown earlier then runs nothing\n})"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

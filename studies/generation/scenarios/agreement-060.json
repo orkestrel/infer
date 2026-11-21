@@ -1,0 +1,15 @@
+{
+	"id": "agreement-060",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name                       | Kind  | Signature                                                                                 | Summary                                                                                                  |\n| -------------------------- | ----- | ----------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |\n| `PROGRAM_EFFECTS`          | const | `readonly ProgramEffect[]`                                                                | Lists every `ProgramEffect` literal, the source the determination shape reads.                           |\n| `DECISIONS`                | const | `readonly Decision[]`                                                                     | Lists every `Decision` literal, the source the decision shape reads.                                     |\n| `DEFAULT_PROGRAM_VALIDATE` | const | `true`                                                                                    | Names the default definition validation policy, `true`, for `createProgram` / `ProgramManager.add`.      |\n| `STATUSES`                 | const | `readonly [\"ineligible\", \"referral\", \"incomplete\", \"conditional\", \"unrated\", \"eligible\"]` | Lists every `Status` literal in tally order — the source the union and its guard derive from.            |\n| `ELIGIBILITY_DECISIONS`    | const | `Readonly<Record<Eligibility, Decision>>`                                                 | Maps each global eligibility to its deterministic authority decision.                                    |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

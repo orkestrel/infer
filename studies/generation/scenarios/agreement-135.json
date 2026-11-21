@@ -1,0 +1,15 @@
+{
+	"id": "agreement-135",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The phases are module functions the whole table shares, which is the shape a table of any size wants: each phase reads its subject from its own parameters rather than from the row it belongs to, so one set of three serves every row."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

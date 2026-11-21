@@ -1,0 +1,15 @@
+{
+	"id": "agreement-200",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Exchange board: 1 $ = 0,92 €, 1 £ = 1,17 €, 100 ¥ = 0,61 €, 1 ₹ = 0,011 €, and the ₿ price changed"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

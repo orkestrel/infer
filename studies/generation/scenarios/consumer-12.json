@@ -1,0 +1,23 @@
+{
+	"id": "consumer-12",
+	"goals": [
+		{
+			"id": "turn-1",
+			"input": {
+				"content": "Remember the number 42."
+			}
+		},
+		{
+			"id": "turn-2",
+			"input": {
+				"content": "What number did I ask you to remember?"
+			}
+		},
+		{
+			"id": "turn-3",
+			"input": {
+				"content": "Add eight to it."
+			}
+		}
+	]
+}

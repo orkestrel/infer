@@ -1,0 +1,15 @@
+{
+	"id": "agreement-092",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import type { LSPDecodeState } from '@orkestrel/lsp'\nimport { LSPChain, scanLSPBoundary } from '@orkestrel/lsp'\n\ndeclare const state: LSPDecodeState\n\nconst bytes = new LSPChain(state).join()\nconst boundary = scanLSPBoundary(bytes)\nconst overlap = new LSPChain(state).tail(3)"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

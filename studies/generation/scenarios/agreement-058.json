@@ -1,0 +1,15 @@
+{
+	"id": "agreement-058",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createTool, createToolManager } from '@orkestrel/tool'\n\nconst events: string[] = []\nconst tools = createToolManager({\n\ton: {\n\t\tadd: () => events.push('add'),\n\t\tremove: () => events.push('remove'),\n\t\tclear: () => events.push('clear'),\n\t},\n})\ntools.add(createTool({ name: 'echo', execute: () => 'original' }))\ntools.add(createTool({ name: 'echo', execute: () => 'replacement' }))\ntools.remove('echo')\ntools.clear()\nevents // ['add', 'remove', 'add', 'remove', 'clear']\ntools.destroy()\ntools.emitter.destroyed // true"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

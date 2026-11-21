@@ -1,0 +1,15 @@
+{
+	"id": "agreement-126",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Method      | Returns                                | Summary                                                                                                                                           |\n| ----------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |\n| `read`      | `Promise<Row \\| undefined>` (or array) | Reads one row by key, or one row per key for a list — `undefined` for each miss.                                                                  |\n| `write`     | `Promise<void>`                        | Writes one row at a key, or each listed row at the key of the same position, applying every row or none.                                          |\n| `insert`    | `Promise<void>`                        | Inserts one row at a key, or each listed row at the key of the same position, rejecting `CONFLICT` with no row applied when a key already exists. |\n| `delete`    | `Promise<boolean>` (or array)          | Deletes one row by key, or each listed row, reporting whether each row existed.                                                                   |\n| `keys`      | `Promise<readonly Key[]>`              | Lists a table's keys.                                                                                                                             |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

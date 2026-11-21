@@ -1,0 +1,15 @@
+{
+	"id": "agreement-002",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name               | Kind      | Signature                                                                                                         | Summary                                                                              |\n| ------------------ | --------- | ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |\n| `WorksheetStage`   | type      | `'factor' \\| 'group' \\| 'total'`                                                                                  | Names a worksheet derivation step stage.                                             |\n| `RaterErrorCode`   | type      | `'DEFINITION' \\| 'MISMATCH' \\| 'DESTROYED'`                                                                       | Names a coded `RaterError` programmer-error code.                                    |\n| `TotalHandler`     | type      | `(lines: readonly LineResult[]) => number \\| undefined`                                                           | Represents a pure total port over resolved lines.                                    |\n| `LineDefinition`   | interface | `{ id, name, description?, rate, metadata? }`                                                                     | Represents one rateable line — a quantitative definition joined to display metadata. |\n| `RatingDefinition` | interface | `{ id, name, description?, lines, metadata?, shape? }`                                                            | Represents a pure authored rating — a named, ordered set of lines.                   |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "agreement-163",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Declaration           | Summary                                                                                            |\n| --------------------- | -------------------------------------------------------------------------------------------------- |\n| `ScriptInvocations`   | Lists the literal Vitest projects, configuration paths, and npm run scripts a shell command names. |\n| `scriptToInvocations` | Reads the literal Vitest projects, configuration paths, and npm run scripts a shell command names. |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,23 @@
+{
+	"id": "consumer-14",
+	"goals": [
+		{
+			"id": "turn-1",
+			"input": {
+				"content": "Tell me a fun fact about octopuses."
+			}
+		},
+		{
+			"id": "turn-2",
+			"input": {
+				"content": "Why do they have three hearts?"
+			}
+		},
+		{
+			"id": "turn-3",
+			"input": {
+				"content": "What do they eat?"
+			}
+		}
+	]
+}

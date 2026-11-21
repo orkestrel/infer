@@ -1,0 +1,23 @@
+{
+	"id": "consumer-16",
+	"goals": [
+		{
+			"id": "turn-1",
+			"input": {
+				"content": "Summarize the water cycle in one sentence."
+			}
+		},
+		{
+			"id": "turn-2",
+			"input": {
+				"content": "Make that shorter."
+			}
+		},
+		{
+			"id": "turn-3",
+			"input": {
+				"content": "Now explain it to a child."
+			}
+		}
+	]
+}

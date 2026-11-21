@@ -1,0 +1,15 @@
+{
+	"id": "agreement-202",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "A journal records what a scenario did and everything the page said while it did it. It is the evidence a failing journey hands back: the steps in order, beside the console lines and uncaught failures the surface produced under them."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

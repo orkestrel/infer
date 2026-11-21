@@ -1,0 +1,15 @@
+{
+	"id": "agreement-131",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { isScaffoldError, ScaffoldError } from '@orkestrel/scaffold'\n\ntry {\n\tthrow new ScaffoldError('TARGET', 'The target carries no readable manifest.')\n} catch (error) {\n\tif (isScaffoldError(error)) error.code // 'TARGET'\n}"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

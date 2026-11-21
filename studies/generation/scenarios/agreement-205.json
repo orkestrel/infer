@@ -1,0 +1,15 @@
+{
+	"id": "agreement-205",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The cloners are how a value stops being the caller's. The grid clones the schema at construction and every row at admission, and it clones every row it hands back. They are exported because a consumer building its own row store needs the same guarantee."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

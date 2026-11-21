@@ -1,0 +1,15 @@
+{
+	"id": "agreement-004",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name               | Kind     | Signature                                                                                                        | Summary                                                                                                                |\n| ------------------ | -------- | ---------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |\n| `InterpretError`   | class    | `new (code: InterpretErrorCode, message: string, context?: Readonly<Record<string, unknown>>) => InterpretError` | Represents an error thrown by the interprets layer, carrying an `InterpretErrorCode` and an optional `context` record. |\n| `isInterpretError` | function | `(value: unknown) => value is InterpretError`                                                                    | Narrows an unknown caught value to an `InterpretError`.                                                                |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,26 @@
+{
+	"id": "consumer-15",
+	"goals": [
+		{
+			"id": "turn-1",
+			"input": {
+				"content": "What is two plus three?",
+				"system": "You are a patient teacher for young students."
+			}
+		},
+		{
+			"id": "turn-2",
+			"input": {
+				"content": "And what is that number times four?",
+				"system": "You are a patient teacher for young students."
+			}
+		},
+		{
+			"id": "turn-3",
+			"input": {
+				"content": "Is the answer even or odd?",
+				"system": "You are a patient teacher for young students."
+			}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "agreement-012",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createBrowser } from '@orkestrel/browser/server'\n\nconst browser = createBrowser({ cdp: { port: 9222 } })\nconst discovery = await browser.discover()\nconst endpoint = discovery.endpoint\nawait browser.connect()\nawait browser.ping() // resolves when the connection responds\nawait browser.destroy()"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "agreement-037",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "These patterns follow the arc — author and run a workflow through the tool; persist its snapshot; drive a workspace through the tool; delegate to a sub-agent; compose the adapters into a workflow's own registry."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

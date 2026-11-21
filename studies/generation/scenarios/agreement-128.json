@@ -1,0 +1,15 @@
+{
+	"id": "agreement-128",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name              | Kind  | Signature              | Summary                                                      |\n| ----------------- | ----- | ---------------------- | ------------------------------------------------------------ |\n| `isProgressError` | const | `Guard<ProgressError>` | Checks whether a value is one error a progress line carries. |\n| `isProgressEvent` | const | `Guard<ProgressEvent>` | Checks whether a value is one line of a progress file.       |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "agreement-086",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name                    | Kind     | Signature                                                                                                                                                  | Summary                                                                                                                                                     |\n| ----------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |\n| `projectRatingResult`   | function | `(result: RatingResult) => JSONValue \\| undefined`                                                                                                         | Projects a result to the JSON its contract reads.                                                                                                           |\n| `buildLineDefinition`   | function | `(id: string, name: string, rate: QuantitativeDefinition, overrides?: Partial<Omit<LineDefinition, 'id' \\| 'name' \\| 'rate'>>) => LineDefinition`          | Builds a fresh `LineDefinition` from a line id, a display name, and the line's quantitative rating definition, with `overrides` merged over those defaults. |\n| `buildRatingDefinition` | function | `(id: string, name: string, lines: readonly LineDefinition[], overrides?: Partial<Omit<RatingDefinition, 'id' \\| 'name' \\| 'lines'>>) => RatingDefinition` | Builds a fresh `RatingDefinition` from a rating id, a display name, and the rating's ordered lines, with `overrides` merged over those defaults.            |\n| `buildEvidence`         | function | `(check: Check, actual: unknown, state: CheckState \\| undefined, labels?: Readonly<Record<string, string>>) => Evidence`                                   | Builds an `Evidence` row from an evaluated `Check`.                                                                                                         |\n| `buildEvidenceRows`     | function | `(checks: readonly Check[] \\| undefined, results: readonly CheckResult[] \\| undefined, labels?: Readonly<Record<string, string>>) => readonly Evidence[]`  | Builds one evidence row per authored check of a quantitative factor, joined to that check's evaluated result.                                               |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

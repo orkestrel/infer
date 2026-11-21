@@ -1,0 +1,15 @@
+{
+	"id": "agreement-044",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The call's identity is deliberately absent from the token. It carries no integrity, and it is the only value that would stop two honest runs of one claim from producing one comparable string."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

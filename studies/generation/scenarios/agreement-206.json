@@ -1,0 +1,15 @@
+{
+	"id": "agreement-206",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Read this as the reason the front of this guide gives a probe a workspace and a caller you already trust with a shell, rather than as a hole to work around. A caller that can supply a claim can already supply test code the runtime stage runs."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

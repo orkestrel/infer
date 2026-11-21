@@ -1,0 +1,15 @@
+{
+	"id": "agreement-096",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Math notes: ∀x ∈ ℝ, x² ≥ 0; ∑ᵢ aᵢ converges when ∫₀^∞ f(t) dt < ∞, and √2 ≈ 1.41421 while π"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

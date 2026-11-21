@@ -1,0 +1,15 @@
+{
+	"id": "agreement-082",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "A journey keeps a sequence of intents that a recorder captures, a store persists, and a replay executes or a compiler turns into a module."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

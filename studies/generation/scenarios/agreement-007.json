@@ -1,0 +1,15 @@
+{
+	"id": "agreement-007",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Drive a field by name wherever the keystrokes are part of what the journey claims. Reach for these where the test already holds the element and the subject is what the component does with the value."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

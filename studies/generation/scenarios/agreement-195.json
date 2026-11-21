@@ -1,0 +1,15 @@
+{
+	"id": "agreement-195",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "În Brașov, piața centrală este înconjurată de case colorate, iar Biserica Neagră se vede de pe dealul"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "agreement-077",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Quotation styles differ: “double”, ‘single’, «guillemets», „German“, and 「Japanese」 brackets all mark"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

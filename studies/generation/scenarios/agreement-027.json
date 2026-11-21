@@ -1,0 +1,15 @@
+{
+	"id": "agreement-027",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "A registry is a working set, not a global. Build one per caller, fill it with the tools that caller is allowed to reach, and hand out its definitions:"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

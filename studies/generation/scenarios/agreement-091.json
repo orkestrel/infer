@@ -1,0 +1,15 @@
+{
+	"id": "agreement-091",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The installed release fixes which paths a target owns. A live inventory can update bytes only for those paths; it can neither introduce a path nor delete one. A path added upstream is invisible until a release adds it to the installed manifest. Remove a vendored path in the same change that ships the release which removes it from that manifest."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

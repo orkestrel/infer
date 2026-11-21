@@ -1,0 +1,15 @@
+{
+	"id": "agreement-155",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The floors ship inside the package, so a release carrying stale ones propagates them to every workspace generated from it until the next release. Raise them as the opening step of a release, while the registry is reachable:"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "agreement-001",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Census years: 1954, 1961, 1968, 1975, 1982,"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

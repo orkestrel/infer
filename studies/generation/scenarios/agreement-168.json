@@ -1,0 +1,15 @@
+{
+	"id": "agreement-168",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "A capture stages the pane at the height the document needs, and the body's box cannot answer for that height after the pane grows taller than the document. In the following fence the document holds 1600 rows of fixed content and nothing is bound to the viewport."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "agreement-050",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "0x8D, 0x8E, 0x8F, 0x90, 0x91,"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,165 @@
+{
+	"version": "1",
+	"criteria": [
+		{
+			"id": "agreement-201-continuation",
+			"scenario": "agreement-201",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "agreement-201-read",
+			"scenario": "agreement-201",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "agreement-202-continuation",
+			"scenario": "agreement-202",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "agreement-202-read",
+			"scenario": "agreement-202",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "agreement-203-continuation",
+			"scenario": "agreement-203",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "agreement-203-read",
+			"scenario": "agreement-203",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "agreement-204-continuation",
+			"scenario": "agreement-204",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "agreement-204-read",
+			"scenario": "agreement-204",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "agreement-205-continuation",
+			"scenario": "agreement-205",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "agreement-205-read",
+			"scenario": "agreement-205",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "agreement-206-continuation",
+			"scenario": "agreement-206",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "agreement-206-read",
+			"scenario": "agreement-206",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "agreement-207-continuation",
+			"scenario": "agreement-207",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "agreement-207-read",
+			"scenario": "agreement-207",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "agreement-208-continuation",
+			"scenario": "agreement-208",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "agreement-208-read",
+			"scenario": "agreement-208",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "agreement-036",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "11 x 5 = 55\n11 x 6 = 66\n11 x 7 = 77\n11 x 8 = 88\n11 x 9 ="
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "agreement-097",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Straße, Größe, Übung, Ärger, Öffnung, Fußgänger — German nouns keep their umlauts and the eszett when"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

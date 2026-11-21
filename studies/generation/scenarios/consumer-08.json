@@ -1,0 +1,26 @@
+{
+	"id": "consumer-08",
+	"goals": [
+		{
+			"id": "turn-1",
+			"input": {
+				"content": "Describe the moon.",
+				"stop": ["."]
+			}
+		},
+		{
+			"id": "turn-2",
+			"input": {
+				"content": "Describe the sun.",
+				"stop": ["."]
+			}
+		},
+		{
+			"id": "turn-3",
+			"input": {
+				"content": "Describe the stars.",
+				"stop": ["."]
+			}
+		}
+	]
+}

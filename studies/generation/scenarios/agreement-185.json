@@ -1,0 +1,15 @@
+{
+	"id": "agreement-185",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Budapesten a Duna két partját a Lánchíd köti össze, és a fürdőkben egész évben meleg víz várja a"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

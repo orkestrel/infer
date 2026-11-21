@@ -1,0 +1,23 @@
+{
+	"id": "consumer-19",
+	"goals": [
+		{
+			"id": "turn-1",
+			"input": {
+				"content": "I love 🍕 and 🍦. Which is healthier?"
+			}
+		},
+		{
+			"id": "turn-2",
+			"input": {
+				"content": "What about 🥗?"
+			}
+		},
+		{
+			"id": "turn-3",
+			"input": {
+				"content": "Give me a fun emoji for dessert."
+			}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "agreement-107",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name             | Kind     | Signature                                               | Summary                                                                                                                                        |\n| ---------------- | -------- | ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |\n| `isBudget`       | function | `(value: unknown) => value is BudgetInterface<unknown>` | Determines whether a value implements `BudgetInterface`, returning `false` rather than throwing on hostile input.                              |\n| `isBudgetError`  | function | `(value: unknown) => value is BudgetError`              | Checks whether an unknown value is a `BudgetError` built by any copy of this package, so an abort reason can be read as a budget's exhaustion. |\n| `isBudgetAmount` | function | `(value: unknown) => value is number`                   | Determines whether a value is a finite nonnegative budget amount.                                                                              |\n| `isBudgetSignal` | function | `(value: unknown) => value is AbortSignal`              | Determines whether a value is a genuine native `AbortSignal`, returning `false` rather than throwing on hostile input.                         |\n| `isTokenScope`   | function | `(value: unknown) => value is TokenScope`               | Determines whether a value is a supported `TokenScope` field selector.                                                                         |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

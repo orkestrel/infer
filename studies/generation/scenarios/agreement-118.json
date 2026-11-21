@@ -1,0 +1,15 @@
+{
+	"id": "agreement-118",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Each event carries the fact that moved. No listener sees a state the grid has not finished writing. An event fires only when something actually moved: a write that changes nothing announces nothing."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

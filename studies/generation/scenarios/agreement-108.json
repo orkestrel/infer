@@ -1,0 +1,15 @@
+{
+	"id": "agreement-108",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Owned frozen snapshots. The grid takes one of the schema at construction and one of every row at admission, so a later edit to the object a caller passed changes nothing inside the grid, and no row the grid hands back is a live internal reference."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

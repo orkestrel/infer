@@ -1,0 +1,23 @@
+{
+	"id": "consumer-07",
+	"goals": [
+		{
+			"id": "turn-1",
+			"input": {
+				"content": "I have a red bicycle and a blue scooter."
+			}
+		},
+		{
+			"id": "turn-2",
+			"input": {
+				"content": "What color is my bicycle?"
+			}
+		},
+		{
+			"id": "turn-3",
+			"input": {
+				"content": "Which one is blue?"
+			}
+		}
+	]
+}

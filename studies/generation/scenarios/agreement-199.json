@@ -1,0 +1,15 @@
+{
+	"id": "agreement-199",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Weather icons for the week: ☀️ Monday, ⛅ Tuesday, 🌧️ Wednesday, ⛈️ Thursday, ❄️ Friday, and the weekend"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

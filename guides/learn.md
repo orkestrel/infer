@@ -1642,6 +1642,11 @@ The proofs behind this guide, by subject:
     `createAgent` with its default options from a provider with its default sampler, its deltas,
     usage, and model stop checked against the prompt and draws the backbone recorded, and
     `truncated` at a token cap.
+- [`tests/studies`](../tests/studies): the `@orkestrel/study` Study of agreement with Ollama, whose
+  declarations and sealed sets live under the `studies` directory, driven over an Ollama protocol
+  fixture and the tiny chat base: the reserve rule, the bar and its planted controls, the forced
+  read, the consumer turn's first divergence and its provider invariants, and the sealed
+  declarations' strata. Run it with `npm run test:studies`.
 
 ## See also
 

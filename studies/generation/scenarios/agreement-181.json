@@ -1,0 +1,15 @@
+{
+	"id": "agreement-181",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "A Firenze il Ponte Vecchio è pieno di botteghe orafe, e ogni sera i turisti si fermano a guardare il tramonto sull’Arno mentre"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

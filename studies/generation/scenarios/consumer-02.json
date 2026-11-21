@@ -1,0 +1,26 @@
+{
+	"id": "consumer-02",
+	"goals": [
+		{
+			"id": "turn-1",
+			"input": {
+				"content": "Cheer me on for my exam!",
+				"stop": ["!"]
+			}
+		},
+		{
+			"id": "turn-2",
+			"input": {
+				"content": "Now cheer for my friend!",
+				"stop": ["!"]
+			}
+		},
+		{
+			"id": "turn-3",
+			"input": {
+				"content": "One more cheer, please!",
+				"stop": ["!"]
+			}
+		}
+	]
+}

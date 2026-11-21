@@ -1,0 +1,15 @@
+{
+	"id": "agreement-177",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Bộ sưu tập tem của ông nội gồm hàng trăm con tem từ khắp nơi trên thế giới, được xếp gọn gàng trong"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

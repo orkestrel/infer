@@ -1,0 +1,15 @@
+{
+	"id": "agreement-138",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "1.000, 2.000, 3.000, 4.000, 5.000,"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

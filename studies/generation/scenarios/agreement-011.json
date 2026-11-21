@@ -1,0 +1,15 @@
+{
+	"id": "agreement-011",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "İstanbul, Boğaziçi’nin iki yakasında kurulmuş, Avrupa ile Asya’yı birleştiren tarihî bir şehirdir ve"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

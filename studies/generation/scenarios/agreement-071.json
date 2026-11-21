@@ -1,0 +1,15 @@
+{
+	"id": "agreement-071",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name                       | Kind  | Signature                       | Summary                                                                                                                                                                                                                                        |\n| -------------------------- | ----- | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |\n| `DEFAULT_PRIMARY`          | const | `\"id\"`                          | Supplies the primary-key column, `'id'`, assumed when `PrimaryMap` does not name one.                                                                                                                                                          |\n| `NULLISH_OPERATORS`        | const | `readonly ConditionOperator[]`  | Lists the operators whose operand can be `null` on a nullable column and `undefined` on an optional one: `equals`, `not`, `any`, and `none`.                                                                                                   |\n| `AGGREGATE_OPERATIONS`     | const | `readonly AggregateOperation[]` | Lists the aggregates a read can compute: `count`, `sum`, `average`, `minimum`, and `maximum`.                                                                                                                                                  |\n| `PATTERN_OPERATORS`        | const | `readonly ConditionOperator[]`  | Lists the operators that match a string pattern, which read a `text` or `json` column: `like`, `glob`, `starts`, and `ends`.                                                                                                                   |\n| `MAX_PATTERN_LENGTH`       | const | `1024`                          | Sets the longest `LIKE` / `GLOB` pattern the wildcard matcher accepts, 1024 characters, before rejecting it.                                                                                                                                   |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

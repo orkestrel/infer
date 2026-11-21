@@ -1,0 +1,23 @@
+{
+	"id": "consumer-03",
+	"goals": [
+		{
+			"id": "turn-1",
+			"input": {
+				"content": "My name is Priya and I like hiking."
+			}
+		},
+		{
+			"id": "turn-2",
+			"input": {
+				"content": "What is my name?"
+			}
+		},
+		{
+			"id": "turn-3",
+			"input": {
+				"content": "What do I like to do?"
+			}
+		}
+	]
+}

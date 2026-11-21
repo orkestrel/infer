@@ -1,0 +1,337 @@
+import type {
+	BackboneInterface,
+	computeTopK,
+	createBackbone,
+	createChatTemplate,
+	createLearnProvider,
+	createSerialExecutor,
+	GenerationReason,
+	MemorySource,
+	readGGUFHeader,
+} from '@orkestrel/learn'
+import type { extractTiming } from '@orkestrel/ollama'
+import type { StudyProfile } from '@orkestrel/study'
+import type {
+	StudyDriverOptions,
+	StudyExchangeSinkInterface,
+	StudyOllamaMetadata,
+	StudyOllamaReplayInterface,
+} from '@orkestrel/study/server'
+
+/** Holds an agreement goal's public input: the raw text Ollama continues and learn then reads.
+ * @example const input: StudyAgreementInput = { prompt: 'The capital of France is' }
+ */
+export interface StudyAgreementInput {
+	readonly prompt: string
+}
+
+/** Holds one token Ollama reports at a generated position: its UTF-8 bytes and log-probability.
+ * @example const choice: StudyAgreementChoice = { bytes: [32, 80, 97, 114, 105, 115], logprob: -0.758 }
+ */
+export interface StudyAgreementChoice {
+	readonly bytes: readonly number[]
+	readonly logprob: number
+}
+
+/** Holds one position Ollama generated: the chosen token and its top alternatives, best first.
+ * @example const entry: StudyAgreementEntry = { bytes: [33], logprob: -0.1, top: [{ bytes: [33], logprob: -0.1 }] }
+ */
+export interface StudyAgreementEntry extends StudyAgreementChoice {
+	readonly top: readonly StudyAgreementChoice[]
+}
+
+/**
+ * Holds Ollama's raw greedy continuation of one prompt.
+ * @remarks
+ * `prompt` mirrors `prompt_eval_count`, `completion` mirrors `eval_count`, and `reason` mirrors
+ * `done_reason`, and an unreported `completion` is absent. `entries` holds the `logprobs` list, one
+ * entry per emitted token; an end token Ollama counts in `completion` has no entry.
+ * @example const continuation: StudyAgreementContinuation = { prompt: 5, completion: 1, reason: 'length', entries: [] }
+ */
+export interface StudyAgreementContinuation {
+	readonly prompt: number
+	readonly completion?: number
+	readonly reason: string
+	readonly entries: readonly StudyAgreementEntry[]
+}
+
+/**
+ * Holds learn's forced read of one Ollama continuation.
+ * @remarks
+ * `prompt` counts learn's tokens of the prompt. `tokens` holds Ollama's emitted tokens before its
+ * first merged entry as learn's ids, mapped by their bytes. `picks` holds learn's greedy pick at each position from the prompt
+ * alone through the prompt and every emitted token, one more than `tokens`.
+ * @example const reading: StudyAgreementReading = { prompt: 5, tokens: [7], picks: [7, 9] }
+ */
+export interface StudyAgreementReading {
+	readonly prompt: number
+	readonly tokens: readonly number[]
+	readonly picks: readonly number[]
+}
+
+/**
+ * Holds the planted weight fault the `flipped` arm loads: one bit of one element of one tensor.
+ * @remarks
+ * `tensor` names an F32 tensor of the base file, `element` indexes its values, and `bit` counts from
+ * the least significant bit of that value's IEEE 754 word.
+ * @example const flip: StudyAgreementFlip = { tensor: 'output_norm.weight', element: 0, bit: 26 }
+ */
+export interface StudyAgreementFlip {
+	readonly tensor: string
+	readonly element: number
+	readonly bit: number
+}
+
+/** Holds a flipped element's value before and after the planted fault.
+ * @example const fault: StudyAgreementFault = { tensor: 'output_norm.weight', element: 0, bit: 26, before: 2.5, after: 640 }
+ */
+export interface StudyAgreementFault extends StudyAgreementFlip {
+	readonly before: number
+	readonly after: number
+}
+
+/**
+ * Holds one stratum's grader-owned membership and the position shift a criterion reads at.
+ * @remarks
+ * `main` lists the stratum's scenarios and `reserve` its sealed reserve, each in draw order. The
+ * reserve joins the reading in order only while the main scenarios hold fewer decisive positions
+ * than `STUDY_AGREEMENT_FLOOR`. `shift` compares learn's pick that many positions later with each
+ * Ollama token: 0 reads the agreement, and 1 is the planted shifted-position control.
+ * @example const assertion: StudyAgreementAssertion = { stratum: 'prose', main: ['agreement-001'], reserve: [], shift: 0 }
+ */
+export interface StudyAgreementAssertion {
+	readonly stratum: string
+	readonly main: readonly string[]
+	readonly reserve: readonly string[]
+	readonly shift: number
+}
+
+/**
+ * Holds one prompt's grader-owned stratum, for the criteria that judge that prompt alone.
+ * @remarks
+ * On the `ollama` goal the criterion reads whether Ollama's continuation was retained; on the
+ * `learn` goal, whether every decisive position of that prompt agrees.
+ * @example const assertion: StudyAgreementPromptAssertion = { stratum: 'prose' }
+ */
+export interface StudyAgreementPromptAssertion {
+	readonly stratum: string
+}
+
+/**
+ * Holds one stratum's agreement reading over the scenarios it reads.
+ * @remarks
+ * `positions` counts every compared position and `agreed` those where learn's pick equals Ollama's
+ * token. `decisive` counts the positions whose Ollama margin reaches `STUDY_AGREEMENT_MARGIN`, and
+ * `settled` those of them that agree. `scenarios` lists the scenarios the reserve rule selects,
+ * `missing` those the result holds no rows for, and `harness` those whose read retained a harness
+ * fault, which stay apart from every count.
+ * @example const reading: StudyAgreementStratum = { stratum: 'prose', scenarios: [], missing: [], harness: [], positions: 0, agreed: 0, decisive: 0, settled: 0 }
+ */
+export interface StudyAgreementStratum {
+	readonly stratum: string
+	readonly scenarios: readonly string[]
+	readonly missing: readonly string[]
+	readonly harness: readonly string[]
+	readonly positions: number
+	readonly agreed: number
+	readonly decisive: number
+	readonly settled: number
+}
+
+/** Holds one consumer turn's public input: the user's message and the conversation's configuration.
+ * @example const input: StudyConsumerInput = { content: 'Hello', system: 'Be brief.', stop: ['.'] }
+ */
+export interface StudyConsumerInput {
+	readonly content: string
+	readonly system?: string
+	readonly stop?: readonly string[]
+}
+
+/**
+ * Holds learn's reply to one consumer turn, as the agent streamed it and the backbone generated it.
+ * @remarks
+ * `prompt` holds the tokens the provider generated from, `tokens` the ids the backbone yielded, and
+ * `reason` the generation's own reason, undefined when the provider ended it at a stop string.
+ * `deltas` holds the agent's token chunks, `content` the result's text, and `truncated` and `usage`
+ * mirror the provider result's members.
+ * @example const reply: StudyConsumerReply = { prompt: [1], tokens: [], reason: 'end', deltas: [], content: '', truncated: false, usage: { prompt: 1, completion: 1, total: 2 } }
+ */
+export interface StudyConsumerReply {
+	readonly prompt: readonly number[]
+	readonly tokens: readonly number[]
+	readonly reason: GenerationReason | undefined
+	readonly deltas: readonly string[]
+	readonly content: string
+	readonly truncated: boolean
+	readonly usage: StudyConsumerUsage
+}
+
+/**
+ * Holds one consumer turn's retained evidence: Ollama's raw greedy turn, the tokens of its entries
+ * before the first merged one as learn's ids, and learn's reply.
+ * @remarks
+ * `harness` names the fault that keeps the turn apart from the comparison: a prompt count that
+ * differs from Ollama's, a token that maps to no single id, or a provider prompt that differs from
+ * the rendered one; `tokens` is then empty.
+ * @example const turn: StudyConsumerTurn = { ollama: continuation, tokens: [], reply }
+ */
+export interface StudyConsumerTurn {
+	readonly ollama: StudyAgreementContinuation
+	readonly tokens: readonly number[]
+	readonly reply: StudyConsumerReply
+	readonly harness?: string
+}
+
+/**
+ * Holds one generation a recording backbone ran: its prompt, the ids it yielded, and its reason.
+ * @remarks `reason` is undefined when the consumer ended the generation before it returned.
+ * @example const generation: StudyConsumerGeneration = { prompt: [1, 2], tokens: [3], reason: 'end' }
+ */
+export interface StudyConsumerGeneration {
+	readonly prompt: readonly number[]
+	readonly tokens: readonly number[]
+	readonly reason: GenerationReason | undefined
+}
+
+/** Configures an agreement reader: the loaded backbone and learn's greedy pick.
+ * @example const options: StudyAgreementReaderOptions = { backbone, computeTopK }
+ */
+export interface StudyAgreementReaderOptions {
+	readonly backbone: BackboneInterface
+	readonly computeTopK: typeof computeTopK
+}
+
+/** Configures one generation's record: the prompt it generates from.
+ * @example const options: StudyConsumerRecordOptions = { prompt: [1, 2] }
+ */
+export interface StudyConsumerRecordOptions {
+	readonly prompt: readonly number[]
+}
+
+/** Configures a recording backbone: the backbone it delegates to.
+ * @example const options: StudyConsumerBackboneOptions = { backbone }
+ */
+export interface StudyConsumerBackboneOptions {
+	readonly backbone: BackboneInterface
+}
+
+/** Holds a base file's bytes with one planted fault and the fault's reading.
+ * @example const base: StudyAgreementBase = flipStudyAgreementBit(bytes, header, flip)
+ */
+export interface StudyAgreementBase {
+	readonly bytes: Uint8Array<ArrayBuffer>
+	readonly fault: StudyAgreementFault
+}
+
+/** Holds a provider result's token usage.
+ * @example const usage: StudyConsumerUsage = { prompt: 21, completion: 4, total: 25 }
+ */
+export interface StudyConsumerUsage {
+	readonly prompt: number
+	readonly completion: number
+	readonly total: number
+}
+
+/**
+ * Holds where learn's reply first leaves Ollama's raw greedy turn.
+ * @remarks
+ * `index` is the first position whose tokens differ, undefined when every compared position agrees.
+ * `margin` is Ollama's top-1 log-probability minus its top-2 there, undefined when Ollama reports no
+ * entry at that position.
+ * @example const divergence: StudyConsumerDivergence = { compared: 12, index: undefined, margin: undefined }
+ */
+export interface StudyConsumerDivergence {
+	readonly compared: number
+	readonly index: number | undefined
+	readonly margin: number | undefined
+}
+
+/** Holds a consumer criterion's grader-owned stratum and the property it judges.
+ * @example const assertion: StudyConsumerAssertion = { stratum: 'plain', property: 'divergence' }
+ */
+export interface StudyConsumerAssertion {
+	readonly stratum: string
+	readonly property: StudyConsumerProperty
+}
+
+/** Names the property a consumer criterion judges: the first divergence, or the provider's invariants. */
+export type StudyConsumerProperty = 'divergence' | 'invariants'
+
+/**
+ * Holds the driver's settings a profile carries.
+ * @remarks
+ * `store` is the Ollama model directory, relative to the consumer root; learn reads its blob named
+ * by `digest`, the base file's SHA-256, which is the file Ollama loads. `limit` is the backbone's
+ * state limit. `predict` is the agreement's `num_predict`, and `reply` the consumer turn's cap, sent
+ * as `num_predict` and as the provider's `limit`. `flip` is the `flipped` arm's planted fault, and
+ * `metadata` bounds the transport's verification passes.
+ * @example const settings: StudyGenerationSettings = { store: 'store', digest: 'a'.repeat(64), limit: 2048, predict: 32, reply: 64, flip, metadata }
+ */
+export interface StudyGenerationSettings {
+	readonly store: string
+	readonly digest: string
+	readonly limit: number
+	readonly predict: number
+	readonly reply: number
+	readonly flip: StudyAgreementFlip
+	readonly metadata: StudyOllamaMetadata
+}
+
+/** Requires the admitted learn entry to expose what the sessions load and drive.
+ * @example const runtime: StudyGenerationRuntime = admittedLearn
+ */
+export interface StudyGenerationRuntime {
+	readonly computeTopK: typeof computeTopK
+	readonly createBackbone: typeof createBackbone
+	readonly createSerialExecutor: typeof createSerialExecutor
+	readonly createChatTemplate: typeof createChatTemplate
+	readonly createLearnProvider: typeof createLearnProvider
+	readonly readGGUFHeader: typeof readGGUFHeader
+	readonly MemorySource: typeof MemorySource
+}
+
+/** Requires the admitted Ollama entry to expose its timing reader.
+ * @example const provider: StudyGenerationProvider = admittedOllama
+ */
+export interface StudyGenerationProvider {
+	readonly extractTiming: typeof extractTiming
+}
+
+/**
+ * Configures a generation transport: the profile and settings it runs under, the cap its requests send, and what the trial supplies.
+ * @remarks
+ * `predict` is the `num_predict` every request sends. `exchanges` and `replay` are the trial's
+ * recording sink and replay, when the execution declares them.
+ * @example const options: StudyGenerationTransportOptions = { profile, settings, provider, predict: 32, signal }
+ */
+export interface StudyGenerationTransportOptions {
+	readonly profile: StudyProfile
+	readonly settings: StudyGenerationSettings
+	readonly provider: StudyGenerationProvider
+	readonly predict: number
+	readonly signal: AbortSignal
+	readonly exchanges?: StudyExchangeSinkInterface | undefined
+	readonly replay?: StudyOllamaReplayInterface | undefined
+}
+
+/** Adds the narrowed learn and Ollama entries, the settings, and cancellation to the driver options.
+ * @example const options: StudyAgreementSessionOptions = { ...driverOptions, subject, provider, settings, flipped: false, signal }
+ */
+export interface StudyAgreementSessionOptions extends StudyDriverOptions {
+	readonly subject: StudyGenerationRuntime
+	readonly provider: StudyGenerationProvider
+	readonly settings: StudyGenerationSettings
+	/** If `true`, loads the base with `settings.flip` planted; if `false`, loads it unchanged. */
+	readonly flipped: boolean
+	readonly signal: AbortSignal
+}
+
+/** Adds the narrowed learn and Ollama entries, the settings, and cancellation to the driver options.
+ * @example const options: StudyConsumerSessionOptions = { ...driverOptions, subject, provider, settings, signal }
+ */
+export interface StudyConsumerSessionOptions extends StudyDriverOptions {
+	readonly subject: StudyGenerationRuntime
+	readonly provider: StudyGenerationProvider
+	readonly settings: StudyGenerationSettings
+	readonly signal: AbortSignal
+}

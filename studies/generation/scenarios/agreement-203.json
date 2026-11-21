@@ -1,0 +1,15 @@
+{
+	"id": "agreement-203",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "This demonstration builds a scratch directory seeded with a file, writes and reads inside it, refuses a write outside its directory, and nests one allocation inside another."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "agreement-193",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "제주도는 한라산과 푸른 바다로 유명하며, 봄이 되면 유채꽃이 섬 곳곳을"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

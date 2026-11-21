@@ -1,0 +1,15 @@
+{
+	"id": "agreement-154",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The core and browser error guards recognize self-branded errors across package copies and subclasses. They validate declared members and refuse transparent proxies and unbranded look-alikes."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "agreement-018",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Temperature log: −4 °C at dawn, 12 °C by noon, ±0.5 °C sensor drift, ≈ 7 °C average over the"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "agreement-149",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Path                                                                                | Ownership  |\n| ----------------------------------------------------------------------------------- | ---------- |\n| `src/<face>/index.scss`, `_tokens.scss`, `_mixins.scss`, `sheet.ts`, and `index.ts` | `birth`    |\n| `_index.scss` in each of `src/<face>/elements`, `components`, and `utilities`       | `birth`    |\n| `src/styles/themes/index.scss`, `_default.scss`, and `sheet.ts`                     | `birth`    |\n| `tests/src/<face>/index.test.ts` and `tests/src/styles/themes/index.test.ts`        | `birth`    |\n| `configs/src/vite.<face>.config.ts` and `configs/src/tsconfig.<face>.json`          | `content`  |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

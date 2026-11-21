@@ -1,0 +1,15 @@
+{
+	"id": "agreement-005",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Le marché de la place Saint-Michel ouvre à sept heures ; les étals de fromages et de pâtisseries"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

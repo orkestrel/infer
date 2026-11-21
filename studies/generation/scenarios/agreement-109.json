@@ -1,0 +1,15 @@
+{
+	"id": "agreement-109",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createDispatcher } from '@orkestrel/router'\n\nconst dispatcher = createDispatcher({\n\ton: {\n\t\tmatch: (method, pattern) => console.log('matched', method, pattern),\n\t\tmiss: (method, pathname, status) => console.log('missed', method, pathname, status),\n\t},\n})\ndispatcher.add({ method: 'GET', path: '/health', handler: () => new Response('ok') })\nawait dispatcher.handle(new Request('http://x/missing'), undefined) // logs a 'miss'"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

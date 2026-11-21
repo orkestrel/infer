@@ -1,0 +1,15 @@
+{
+	"id": "agreement-030",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createAbort } from '@orkestrel/abort'\n\nconst abort = createAbort()\nconst stream = openStream({ signal: abort.signal })\n// later, to cancel:\nabort.abort('user navigated away') // signal.reason carries the value"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

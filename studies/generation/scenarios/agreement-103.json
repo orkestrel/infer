@@ -1,0 +1,15 @@
+{
+	"id": "agreement-103",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The provider command consumes the browser journey's resolved selector inside Vitest's tester frame. The progress reporter is a Vitest reporter a run lists beside its others, and the progress plugin adds it to a run whose command line names the reporters."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

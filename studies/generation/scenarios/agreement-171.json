@@ -1,0 +1,15 @@
+{
+	"id": "agreement-171",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "La biblioteca municipal abrió una sala nueva con libros en catalán, gallego y euskera para que los vecinos"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

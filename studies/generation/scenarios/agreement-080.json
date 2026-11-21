@@ -1,0 +1,15 @@
+{
+	"id": "agreement-080",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Prices this week: café 2,50 €, croissant 1,20 €, thé vert 3,10 €, and the naïve façade sale ends"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

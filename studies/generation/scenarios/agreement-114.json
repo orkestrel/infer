@@ -1,0 +1,15 @@
+{
+	"id": "agreement-114",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { numberShape, objectShape } from '@orkestrel/contract'\nimport { assignEntities, classifyIntent, extractNumbers, scanNumbers } from '@orkestrel/interpret'\n\nextractNumbers('income was $50,000, age 25') // [50000, 25]\nconst mappings = [\n\t{ entity: 'age', aliases: ['years old'], field: 'age' },\n\t{ entity: 'score', aliases: ['credit score'], field: 'score' },\n]\nconst shape = objectShape({ age: numberShape(), score: numberShape() })\nassignEntities(scanNumbers('age 25 with score 720'), mappings, 'age 25 with score 720', shape)\n// Both values are assigned; `with` keeps age because the declared score anchor follows it.\nclassifyIntent('calculate my rate', { calculate: 'compute' }, { rating: ['rate'] })"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

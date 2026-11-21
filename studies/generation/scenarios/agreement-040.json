@@ -1,0 +1,15 @@
+{
+	"id": "agreement-040",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Field       | True when                                                                  |\n| ----------- | -------------------------------------------------------------------------- |\n| `failed`    | The run did not complete successfully, whatever ended it.                  |\n| `expired`   | The run's own `timeout` elapsed before completion.                         |\n| `aborted`   | The caller's `signal` aborted the run before completion.                   |\n| `truncated` | Either stream exceeded `limit`, so the captured text is the retained head. |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

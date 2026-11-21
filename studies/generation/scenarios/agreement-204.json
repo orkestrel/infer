@@ -1,0 +1,15 @@
+{
+	"id": "agreement-204",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "One transform reads both sides, so its clauses are stated once and each fires wherever its input occurs rather than on a side reserved for it:"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

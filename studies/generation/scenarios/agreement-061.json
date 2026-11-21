@@ -1,0 +1,15 @@
+{
+	"id": "agreement-061",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Die Bäckerei an der Ecke verkauft frische Brötchen, Brezeln und süße Teilchen, bevor die Straßenbahn"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

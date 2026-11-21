@@ -1,0 +1,15 @@
+{
+	"id": "agreement-039",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Compute: 768 + 207 = 975\nCompute: 361 + 874 ="
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}
