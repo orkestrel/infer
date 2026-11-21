@@ -79,6 +79,6 @@ Learn's practices from item 2's debrief, under the user's ranking of the agent s
 
 - **2026-11-21.**
   - `ROADMAP.md` item 2 closed (`02a6fd9`, `ef0d1fc`, and `e670dcd`); train followed with no source change.
-  - Item 2's debrief is `.orkestrel/debrief.md`. It stays open until the user's next scaffold visit lands its scaffold rows.
+  - Item 2's debrief is `.orkestrel/debrief.md`. It stays open until the scaffold session lands its scaffold rows, on the user's word; the scaffold session was told on 2026-11-21 and holds until then.
   - Learn paused so that the agent session's lane runs come first. Item 3 isn't open.
-- **Next action:** at the user's word, land item 2's scaffold rows at the user's scaffold visit, then run the carried units, then open item 3.
+- **Next action:** at the user's word, the scaffold session lands item 2's scaffold rows; then learn runs the carried units and opens item 3.

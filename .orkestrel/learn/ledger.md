@@ -14,3 +14,4 @@
 | 2026-11-21 | User: record the standing read-the-rules direction with its bound | `user` | `tenets.md` |
 | 2026-11-21 | User: the campaign folder's cleanup, in one commit | `user` | this ledger's commit |
 | 2026-11-21 | User: keeping the campaign folder between items stays learn's practice | `user` | `tenets.md` |
+| 2026-11-21 | User: the scaffold session lands item 2's scaffold rows, on the user's word; tell it now, and let it start nothing | `user` | `.orkestrel/debrief.md` § Verdict |

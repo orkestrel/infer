@@ -140,7 +140,7 @@ From the roster, verbatim, per `.agents/orchestration.md` § Cleanup:
 ## Verdict
 
 **The user's rulings, 2026-11-21:**
-- **The scaffold rows wait** for the user's next scaffold visit, before item 3's first dispatch; this file carries them until then, and the user reviews the root-contract wording at that visit.
+- **The scaffold session lands the scaffold rows,** on the user's word and not before, ahead of item 3's first dispatch. It was told on 2026-11-21 and holds until then. This file carries them, and the user reviews the root-contract wording before they land.
 - **The standing sentence** is recorded in `tenets.md` with its bound (D18).
 - **The cleanup** of the campaign folder goes ahead in one commit.
 - **Keeping the campaign folder between `ROADMAP.md` items** stays learn's practice, recorded in `tenets.md`, and doesn't become a fleet rule.
@@ -154,6 +154,6 @@ From the roster, verbatim, per `.agents/orchestration.md` § Cleanup:
 - **D33:** the estimate table above.
 - **Carried forward:** D23, D29, and D39 to `plan.md`; D37 to `ROADMAP.md` item 15; D27's host-load reader to item 17; D38 to item 18.
 
-**Remains open:** every row whose carrier names scaffold, until the user's scaffold visit lands it.
+**Remains open:** every row whose carrier names scaffold, until the scaffold session lands it.
 
-DEBRIEF: OPEN (the scaffold rows wait for the user's next scaffold visit)
+DEBRIEF: OPEN (the scaffold rows wait for the scaffold session, on the user's word)
