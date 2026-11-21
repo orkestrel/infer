@@ -1,9 +1,11 @@
-import { captureError, waitForCondition } from '@orkestrel/test'
+import { captureError, waitForCondition, waitForDelay } from '@orkestrel/test'
 import { MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import {
 	computeActivationOffset,
 	computeProjection,
 	CONTROL_SLOTS,
+	isLearnError,
+	KERNEL_PROGRAM,
 	LearnError,
 	SerialExecutor,
 	THREAD_OPCODES,
@@ -15,14 +17,18 @@ import {
 	createContext,
 	MALFORMED_PROGRAMS,
 	matchesBits,
+	RAISING_PROGRAMS,
 	readRegion,
+	readTrap,
 	sendThreadCommand,
+	sendTrapCommand,
 	SERVING_PROGRAM,
 	SILENT_PROGRAM,
 	SLOT_CASES,
 	SLOT_PROGRAM,
 	TEST_ARCHITECTURE,
-	THROWING_PROGRAM,
+	TICK_WAIT,
+	TICKING_PROGRAM,
 } from '../../../setup.js'
 
 const ACTIVATIONS = computeActivationOffset(TEST_ARCHITECTURE, 48)
@@ -123,29 +129,100 @@ describe('WebThreadHost', () => {
 		})
 	}
 
-	it('wakes a spinning wait with THREAD, naming a worker that throws on its first command', async () => {
-		const host = new WebThreadHost({ size: 3 })
-		onTestFinished(() => host.destroy())
-		const control = new Int32Array(new SharedArrayBuffer((CONTROL_SLOTS.bounds + 4) * 4))
-		await host.start(THROWING_PROGRAM, { control: control.buffer })
-		sendThreadCommand(control, THREAD_OPCODES.multiply)
-		// Only the failing worker can end this wait early: the other workers count nothing done.
-		const spun = performance.now()
-		const refusal = captureError(() => host.wait(control, CONTROL_SLOTS.done, 0, FAULT_WAIT))
-		expect(performance.now() - spun).toBeLessThan(FAULT_WAIT / 2)
-		expect(refusal).toMatchObject({ code: 'THREAD', context: { worker: 2 } })
-		expect(String(refusal)).toContain('Worker thread 2 failed after it started')
-		const resumed = performance.now()
-		const next = captureError(() => host.wait(control, CONTROL_SLOTS.done, 0, FAULT_WAIT))
-		expect(performance.now() - resumed).toBeLessThan(FAULT_WAIT / 2)
-		expect(next).toMatchObject({ code: 'THREAD', context: { worker: 2 } })
-		await host.destroy()
-		const after = performance.now()
-		expect(() => host.wait(control, CONTROL_SLOTS.done, 0, 30)).not.toThrow()
-		expect(performance.now() - after).toBeGreaterThanOrEqual(29)
-		await expect(host.start(SLOT_PROGRAM, { control: control.buffer })).rejects.toMatchObject({
-			code: 'DESTROYED',
+	for (const [fault, program, context] of RAISING_PROGRAMS) {
+		it(`wakes a spinning wait with THREAD, naming a worker that ${fault} on its first command`, async () => {
+			const host = new WebThreadHost({ size: 3 })
+			onTestFinished(() => host.destroy())
+			const control = new Int32Array(new SharedArrayBuffer((CONTROL_SLOTS.bounds + 4) * 4))
+			await host.start(program, { control: control.buffer })
+			sendThreadCommand(control, THREAD_OPCODES.multiply)
+			// Only the failing worker can end this wait early: the other workers count nothing done.
+			const spun = performance.now()
+			const refusal = captureError(() => host.wait(control, CONTROL_SLOTS.done, 0, FAULT_WAIT))
+			expect(performance.now() - spun).toBeLessThan(FAULT_WAIT / 2)
+			expect(refusal).toMatchObject({ code: 'THREAD' })
+			expect(isLearnError(refusal) && refusal.context).toStrictEqual(context(2))
+			expect(String(refusal)).toContain('Worker thread 2 failed after it started')
+			const resumed = performance.now()
+			const next = captureError(() => host.wait(control, CONTROL_SLOTS.done, 0, FAULT_WAIT))
+			expect(performance.now() - resumed).toBeLessThan(FAULT_WAIT / 2)
+			expect(isLearnError(next) && next.context).toStrictEqual(context(2))
+			await host.destroy()
+			const after = performance.now()
+			expect(() => host.wait(control, CONTROL_SLOTS.done, 0, 30)).not.toThrow()
+			expect(performance.now() - after).toBeGreaterThanOrEqual(29)
+			await expect(host.start(SLOT_PROGRAM, { control: control.buffer })).rejects.toMatchObject({
+				code: 'DESTROYED',
+			})
 		})
+	}
+
+	it('runs no share when a wake leaves the generation unchanged, and runs the next command', async () => {
+		const host = new WebThreadHost({ size: 3 })
+		const control = new Int32Array(new SharedArrayBuffer((CONTROL_SLOTS.bounds + 4) * 4))
+		onTestFinished(() => host.destroy())
+		await host.start(KERNEL_PROGRAM, {
+			...createContext({ shared: true }),
+			control: control.buffer,
+		})
+		// Each notify that wakes every blocked worker leaves the generation as it was, as a call's notify
+		// does when it arrives after a worker already served that call's command.
+		await waitForCondition(
+			'a notify wakes every worker blocked on the generation',
+			() => Atomics.notify(control, CONTROL_SLOTS.generation) === 3,
+			{ budget: PROGRESS_WAIT },
+		)
+		await waitForDelay(TICK_WAIT)
+		expect(Atomics.load(control, CONTROL_SLOTS.done)).toBe(0)
+		// A raised generation is a command, which each worker counts done though its share is empty.
+		sendThreadCommand(control, THREAD_OPCODES.multiply)
+		await waitForCondition(
+			'every worker counts the raised generation done',
+			() => Atomics.load(control, CONTROL_SLOTS.done) === 3,
+			{ budget: PROGRESS_WAIT },
+		)
+	})
+
+	it('wakes a spinning wait with THREAD, carrying the trap of a worker whose share traps', async () => {
+		const host = new WebThreadHost({ size: 3 })
+		const control = new Int32Array(new SharedArrayBuffer((CONTROL_SLOTS.bounds + 4) * 4))
+		const context = createContext({ shared: true })
+		onTestFinished(() => host.destroy())
+		await host.start(KERNEL_PROGRAM, { ...context, control: control.buffer })
+		sendTrapCommand(control, 3)
+		await waitForCondition(
+			'the workers with empty shares count themselves done',
+			() => Atomics.load(control, CONTROL_SLOTS.done) === 2,
+			{ budget: PROGRESS_WAIT },
+		)
+		// The trapping worker never counts itself done, so only its failure can end this spin early.
+		const spun = performance.now()
+		const refusal = captureError(() => host.wait(control, CONTROL_SLOTS.done, 2, FAULT_WAIT))
+		expect(performance.now() - spun).toBeLessThan(FAULT_WAIT / 2)
+		const trap = readTrap(context)
+		expect(trap.name).toBe('RuntimeError')
+		expect(refusal).toMatchObject({ code: 'THREAD' })
+		expect(isLearnError(refusal) && refusal.context).toStrictEqual({ worker: 2, ...trap })
+		expect(String(refusal)).toContain(`raising "RuntimeError: ${trap.message}"`)
+	})
+
+	it('terminates every worker on destroy, so no slot a live worker raises moves after it', async () => {
+		const host = new WebThreadHost({ size: 3 })
+		const control = new Int32Array(new SharedArrayBuffer(3 * 4))
+		onTestFinished(() => host.destroy())
+		await host.start(TICKING_PROGRAM, { control: control.buffer })
+		const started = Array.from(control)
+		await waitForCondition(
+			'every live worker raises its slot',
+			() => started.every((slot, index) => Atomics.load(control, index) > slot),
+			{ budget: TICK_WAIT },
+		)
+		await host.destroy()
+		await waitForDelay(TICK_WAIT)
+		const ended = Array.from(control)
+		await waitForDelay(TICK_WAIT)
+		expect(Array.from(control)).toStrictEqual(ended)
+		expect(ended.every((slot) => slot > 0)).toBe(true)
 	})
 
 	it('runs every command of a program that never fails, and records nothing when it stops', async () => {

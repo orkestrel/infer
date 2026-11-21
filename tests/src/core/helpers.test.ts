@@ -137,6 +137,8 @@ import {
 	checkThreadProgram,
 	recordThreadFault,
 	rejectOnAbort,
+	createThreadStatus,
+	THREAD_FAULT_LIMIT,
 	THREAD_STATUS_SLOTS,
 	THREAD_TIMEOUT,
 	wrapThreadError,
@@ -279,9 +281,11 @@ import {
 	JINJA_TRIMS,
 	buildProviderChatBase,
 	GENERATION_CHAT_PROMPT,
+	loadThreadRecorder,
 	PROVIDER_ADMISSIONS,
 	PROVIDER_MESSAGES,
 	PROVIDER_REFUSALS,
+	RECORDED_FAILURES,
 } from '../../setup.js'
 import { seededRandom } from '@orkestrel/contract'
 import {
@@ -2827,23 +2831,83 @@ describe('thread helpers', () => {
 	})
 
 	it('records the first failed worker in a status buffer and refuses with THREAD after it', () => {
-		const status = new Int32Array(3)
+		const status = createThreadStatus()
 		expect(() => checkThreadFault(status)).not.toThrow()
 		recordThreadFault(status, 0)
+		expect(Atomics.load(status, THREAD_STATUS_SLOTS.claim)).toBe(1)
 		expect(Atomics.load(status, THREAD_STATUS_SLOTS.fault)).toBe(1)
 		recordThreadFault(status, 4)
+		expect(Atomics.load(status, THREAD_STATUS_SLOTS.claim)).toBe(1)
 		expect(Atomics.load(status, THREAD_STATUS_SLOTS.fault)).toBe(1)
-		expect(Atomics.load(status, THREAD_STATUS_SLOTS.watch)).toBe(0)
-		expect(Atomics.load(status, THREAD_STATUS_SLOTS.value)).toBe(0)
+		for (const slot of ['watch', 'value', 'name', 'message'] as const) {
+			expect(Atomics.load(status, THREAD_STATUS_SLOTS[slot])).toBe(0)
+		}
 		const refusal = captureError(() => checkThreadFault(status))
-		expect(refusal).toMatchObject({ code: 'THREAD', context: { worker: 0 } })
-		expect(String(refusal)).toContain('Worker thread 0 failed after it started')
-		const later = new Int32Array(new SharedArrayBuffer(12))
-		recordThreadFault(later, 6)
-		expect(captureError(() => checkThreadFault(later))).toMatchObject({
-			code: 'THREAD',
-			context: { worker: 6 },
+		expect(refusal).toMatchObject({ code: 'THREAD' })
+		expect(isLearnError(refusal) && refusal.context).toStrictEqual({ worker: 0 })
+		expect(String(refusal)).toContain(
+			'Worker thread 0 failed after it started; destroy the host and start another.',
+		)
+		// A claimed record that has not yet published its worker refuses nothing, and keeps a later
+		// failure out.
+		const pending = createThreadStatus()
+		Atomics.store(pending, THREAD_STATUS_SLOTS.claim, 3)
+		recordThreadFault(pending, 6)
+		expect(() => checkThreadFault(pending)).not.toThrow()
+		expect(Atomics.load(pending, THREAD_STATUS_SLOTS.fault)).toBe(0)
+	})
+
+	for (const [failure, thrown, context] of RECORDED_FAILURES) {
+		it(`refuses with the record the shipped recorder writes for ${failure}`, () => {
+			const status = createThreadStatus()
+			const control = new Int32Array(new SharedArrayBuffer(8))
+			const record = loadThreadRecorder()
+			record(status.buffer, control.buffer, 2, thrown)
+			record(status.buffer, control.buffer, 5, { error: new Error('a later failure') })
+			const refusal = captureError(() => checkThreadFault(status))
+			expect(refusal).toMatchObject({ code: 'THREAD' })
+			expect(isLearnError(refusal) && refusal.context).toStrictEqual(context)
+			expect(Array.from(control)).toStrictEqual([0, 0])
 		})
+	}
+
+	it('cuts a recorded text at THREAD_FAULT_LIMIT code units, and quotes at most 64 in the message', () => {
+		const record = loadThreadRecorder()
+		const control = new SharedArrayBuffer(4)
+		const exact = createThreadStatus()
+		record(exact.buffer, control, 0, { error: 'x'.repeat(THREAD_FAULT_LIMIT) })
+		const kept = captureError(() => checkThreadFault(exact))
+		expect(isLearnError(kept) && kept.context).toStrictEqual({
+			worker: 0,
+			message: 'x'.repeat(THREAD_FAULT_LIMIT),
+		})
+		const long = createThreadStatus()
+		record(long.buffer, control, 0, { error: new RangeError('y'.repeat(THREAD_FAULT_LIMIT * 3)) })
+		const cut = captureError(() => checkThreadFault(long))
+		const message = isLearnError(cut) ? cut.context?.['message'] : undefined
+		expect(typeof message === 'string' && message.length).toBe(THREAD_FAULT_LIMIT)
+		expect(typeof message === 'string' && message.endsWith('y…')).toBe(true)
+		expect(String(cut)).toContain('raising "RangeError: yyy')
+		expect(String(cut).length).toBeLessThan(200)
+	})
+
+	it('wakes the control slot a blocked wait watches when the recorder publishes a failure', () => {
+		const record = loadThreadRecorder()
+		const status = createThreadStatus()
+		const control = new Int32Array(new SharedArrayBuffer(16))
+		Atomics.store(control, 2, 9)
+		Atomics.store(status, THREAD_STATUS_SLOTS.value, 9)
+		Atomics.store(status, THREAD_STATUS_SLOTS.watch, 3)
+		record(status.buffer, control.buffer, 1)
+		expect(Atomics.load(control, 2)).toBe(~9)
+		expect(isLearnError(captureError(() => checkThreadFault(status)))).toBe(true)
+		// A slot that has moved off the watched value is left as it is.
+		const moved = createThreadStatus()
+		Atomics.store(control, 2, 4)
+		Atomics.store(moved, THREAD_STATUS_SLOTS.value, 9)
+		Atomics.store(moved, THREAD_STATUS_SLOTS.watch, 3)
+		record(moved.buffer, control.buffer, 1)
+		expect(Atomics.load(control, 2)).toBe(4)
 	})
 
 	it('passes an isolated page and refuses one that is not with HOST and the reading', () => {

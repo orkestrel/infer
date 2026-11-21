@@ -1,11 +1,12 @@
 import { availableParallelism } from 'node:os'
-import { captureError, requireValue, waitForCondition } from '@orkestrel/test'
+import { captureError, requireValue, waitForCondition, waitForDelay } from '@orkestrel/test'
 import { MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import {
 	compileKernel,
 	computeActivationOffset,
 	computeProjection,
 	CONTROL_SLOTS,
+	isLearnError,
 	KERNEL_PROGRAM,
 	LearnError,
 	SerialExecutor,
@@ -25,13 +26,17 @@ import {
 	MALFORMED_PROGRAMS,
 	matchesBits,
 	readRegion,
+	readTrap,
 	REFUSING_PROGRAM,
 	sendThreadCommand,
+	sendTrapCommand,
 	SERVING_PROGRAM,
 	SILENT_PROGRAM,
 	SLOT_PROGRAM,
 	TEST_ARCHITECTURE,
 	THROWING_PROGRAM,
+	TICK_WAIT,
+	TICKING_PROGRAM,
 } from '../../../setup.js'
 
 const ACTIVATIONS = computeActivationOffset(TEST_ARCHITECTURE, 48)
@@ -146,27 +151,72 @@ describe('NodeThreadHost', () => {
 		)
 	})
 
-	it('records a worker whose share traps in the fault slot, and still counts it done', async () => {
-		const host = new NodeThreadHost({ size: 1 })
-		const control = new Int32Array(new SharedArrayBuffer((CONTROL_SLOTS.bounds + 2) * 4))
+	it('runs no share when a wake leaves the generation unchanged, and runs the next command', async () => {
+		const host = new NodeThreadHost({ size: 2, timeout: 10_000 })
+		const control = new Int32Array(new SharedArrayBuffer((CONTROL_SLOTS.bounds + 3) * 4))
 		onTestFinished(() => host.destroy())
 		await host.start(KERNEL_PROGRAM, {
 			...createContext({ shared: true }),
 			control: control.buffer,
 		})
-		const values = [0, 2 ** 31 - 64, 0, 1, 4, 1, 4]
-		for (const [index, value] of values.entries()) {
-			Atomics.store(control, CONTROL_SLOTS.arguments + index, value)
-		}
-		Atomics.store(control, CONTROL_SLOTS.arity, values.length)
-		Atomics.store(control, CONTROL_SLOTS.bounds, 0)
-		Atomics.store(control, CONTROL_SLOTS.bounds + 1, 1)
-		Atomics.store(control, CONTROL_SLOTS.opcode, THREAD_OPCODES.multiply)
-		Atomics.add(control, CONTROL_SLOTS.generation, 1)
-		Atomics.notify(control, CONTROL_SLOTS.generation)
-		host.wait(control, CONTROL_SLOTS.done, 0, 10_000)
-		expect(Atomics.load(control, CONTROL_SLOTS.done)).toBe(1)
-		expect(Atomics.load(control, CONTROL_SLOTS.fault)).toBe(1)
+		// Each notify that wakes both blocked workers leaves the generation as it was, as a call's notify
+		// does when it arrives after a worker already served that call's command.
+		await waitForCondition(
+			'a notify wakes both workers blocked on the generation',
+			() => Atomics.notify(control, CONTROL_SLOTS.generation) === 2,
+			{ budget: FAULT_WAIT },
+		)
+		await waitForDelay(TICK_WAIT)
+		expect(Atomics.load(control, CONTROL_SLOTS.done)).toBe(0)
+		// A raised generation is a command, which each worker counts done though its share is empty.
+		sendThreadCommand(control, THREAD_OPCODES.multiply)
+		await waitForCondition(
+			'both workers count the raised generation done',
+			() => Atomics.load(control, CONTROL_SLOTS.done) === 2,
+			{ budget: FAULT_WAIT },
+		)
+	})
+
+	it('wakes a blocked wait with THREAD, carrying the trap of a worker whose share traps', async () => {
+		const host = new NodeThreadHost({ size: 2, timeout: 10_000 })
+		const control = new Int32Array(new SharedArrayBuffer((CONTROL_SLOTS.bounds + 3) * 4))
+		const context = createContext({ shared: true })
+		onTestFinished(() => host.destroy())
+		await host.start(KERNEL_PROGRAM, { ...context, control: control.buffer })
+		sendTrapCommand(control, 2)
+		await waitForCondition(
+			'the worker with the empty share counts itself done',
+			() => Atomics.load(control, CONTROL_SLOTS.done) === 1,
+			{ budget: FAULT_WAIT },
+		)
+		// The trapping worker never counts itself done, so only its failure can end this wait early.
+		const blocked = performance.now()
+		const refusal = captureError(() => host.wait(control, CONTROL_SLOTS.done, 1, FAULT_WAIT))
+		expect(performance.now() - blocked).toBeLessThan(FAULT_WAIT / 2)
+		const trap = readTrap(context)
+		expect(trap.name).toBe('RuntimeError')
+		expect(refusal).toMatchObject({ code: 'THREAD' })
+		expect(isLearnError(refusal) && refusal.context).toStrictEqual({ worker: 1, ...trap })
+		expect(String(refusal)).toContain(`raising "RuntimeError: ${trap.message}"`)
+	})
+
+	it('terminates every worker on destroy, so no slot a live worker raises moves after it', async () => {
+		const host = new NodeThreadHost({ size: 3, timeout: 10_000 })
+		const control = new Int32Array(new SharedArrayBuffer(3 * 4))
+		onTestFinished(() => host.destroy())
+		await host.start(TICKING_PROGRAM, { control: control.buffer })
+		const started = Array.from(control)
+		await waitForCondition(
+			'every live worker raises its slot',
+			() => started.every((slot, index) => Atomics.load(control, index) > slot),
+			{ budget: TICK_WAIT },
+		)
+		await host.destroy()
+		await waitForDelay(TICK_WAIT)
+		const ended = Array.from(control)
+		await waitForDelay(TICK_WAIT)
+		expect(Array.from(control)).toStrictEqual(ended)
+		expect(ended.every((slot) => slot > 0)).toBe(true)
 	})
 
 	it('blocks in wait until the slot changes or the timeout passes', () => {
@@ -355,7 +405,7 @@ describe('NodeThreadHost', () => {
 		).rejects.toMatchObject({ code: 'THREAD' })
 	})
 
-	for (const [fault, program] of FAULTING_PROGRAMS) {
+	for (const [fault, program, context] of FAULTING_PROGRAMS) {
 		it(`wakes a blocked wait with THREAD, naming a worker that ${fault} on its first command`, async () => {
 			const host = new NodeThreadHost({ size: 2, timeout: 10_000 })
 			onTestFinished(() => host.destroy())
@@ -366,13 +416,13 @@ describe('NodeThreadHost', () => {
 			const blocked = performance.now()
 			const refusal = captureError(() => host.wait(control, CONTROL_SLOTS.done, 0, FAULT_WAIT))
 			expect(performance.now() - blocked).toBeLessThan(FAULT_WAIT / 2)
-			expect(refusal).toMatchObject({ code: 'THREAD', context: { worker: 1 } })
+			expect(refusal).toMatchObject({ code: 'THREAD' })
+			expect(isLearnError(refusal) && refusal.context).toStrictEqual(context(1))
 			expect(String(refusal)).toContain('Worker thread 1 failed after it started')
 			const next = performance.now()
 			const value = Atomics.load(control, CONTROL_SLOTS.done)
-			expect(
-				captureError(() => host.wait(control, CONTROL_SLOTS.done, value, FAULT_WAIT)),
-			).toMatchObject({ code: 'THREAD', context: { worker: 1 } })
+			const later = captureError(() => host.wait(control, CONTROL_SLOTS.done, value, FAULT_WAIT))
+			expect(isLearnError(later) && later.context).toStrictEqual(context(1))
 			expect(performance.now() - next).toBeLessThan(FAULT_WAIT / 2)
 			// Every worker's exit settles destroy, and Node emits a dead worker's error event before its
 			// exit, so the host's listener took that event; an unhandled one fails the run instead.
@@ -440,7 +490,7 @@ describe('NodeThreadHost', () => {
 		const started = performance.now()
 		expect(captureError(() => executor.multiply(MULTIPLY))).toMatchObject({
 			code: 'THREAD',
-			context: { worker: 1 },
+			context: { worker: 1, name: 'Error', message: 'worker 1 fails on its first command' },
 		})
 		expect(performance.now() - started).toBeLessThan(THREAD_TIMEOUT / 10)
 		expect(captureError(() => executor.attend(ATTEND))).toMatchObject({

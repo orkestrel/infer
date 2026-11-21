@@ -38,8 +38,9 @@ import { watchThreadWorker } from '../helpers.js'
  * so `wait` spins on `Atomics.load` until the slot changes or the timeout passes. A worker that
  * raises, or sends a message the page cannot read, after the start reports no uncaught error to the
  * page: the host records the first such worker, a spinning wait returns immediately, and that wait
- * and every later one throw with the `THREAD` code until `destroy`. After `destroy`, `start` rejects
- * with the `DESTROYED` code.
+ * and every later one throw with the `THREAD` code until `destroy`, naming the worker in
+ * `context.worker` and, when it raised, the error's name and message in `context.name` and
+ * `context.message`. After `destroy`, `start` rejects with the `DESTROYED` code.
  *
  * @example
  * ```ts

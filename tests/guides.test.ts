@@ -642,7 +642,11 @@ await new GuideCommand({
 				const refusal = captureError(() => host.wait(control, CONTROL_SLOTS.done, 0, 3_000))
 				expect(performance.now() - started).toBeLessThan(1_500)
 				expect(isLearnError(refusal) && refusal.code).toBe('THREAD')
-				expect(isLearnError(refusal) && refusal.context).toStrictEqual({ worker: 1 })
+				expect(isLearnError(refusal) && refusal.context).toStrictEqual({
+					worker: 1,
+					name: 'Error',
+					message: 'worker 1 fails on its first command',
+				})
 				const next = captureError(() => host.wait(control, CONTROL_SLOTS.done, 0, 3_000))
 				expect(isLearnError(next) && next.code).toBe('THREAD')
 			} finally {

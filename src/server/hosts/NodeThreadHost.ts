@@ -36,8 +36,9 @@ import { NODE_THREAD_BOOTSTRAP } from '../constants.js'
  * whose start failed. `wait` blocks the calling thread in `Atomics.wait`, which Node allows on its
  * main thread. A worker that raises or exits with a nonzero code after the start crashes nothing:
  * the host records the first such worker, a wait on a slot of the setup's control buffer wakes
- * immediately, and that wait and every later one throw with the `THREAD` code until `destroy`. An
- * exit with code 0 is a normal end and records nothing. After `destroy`, `start` rejects with the
+ * immediately, and that wait and every later one throw with the `THREAD` code until `destroy`,
+ * naming the worker in `context.worker` and, when it raised, the error's name and message in
+ * `context.name` and `context.message`. An exit with code 0 is a normal end and records nothing. After `destroy`, `start` rejects with the
  * `DESTROYED` code.
  *
  * @example

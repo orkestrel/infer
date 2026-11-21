@@ -35,11 +35,11 @@ import { Kernel } from '../kernels/Kernel.js'
  * and a control buffer the executor holds, and `destroy` stops them and destroys the host. Each `multiply` hands every
  * worker a share of whole two-row bands of weight rows, each `attend` a share of the items, and each
  * `gate` a share of whole runs of `MEMORY_ALIGNMENT` elements, then blocks the calling thread
- * through the host's `wait` until every share is done. A share that throws
- * on its worker fails the call with the `THREAD` code, as does a call made while not every worker is
- * running, a call whose shares miss `THREAD_TIMEOUT`, and a call that a worker's failure after the
- * start interrupts or precedes, which the host's `wait` reports with the worker in
- * `context.worker`; then destroy the executor. A context with no compiled module runs the
+ * through the host's `wait` until every share is done. A call fails with the `THREAD` code when not
+ * every worker is running, when its shares miss `THREAD_TIMEOUT`, and when a worker fails after the
+ * start, before or during the call, a share that throws on its worker included: the host's `wait`
+ * reports that failure with the worker in `context.worker` and, when the worker raised, the error's
+ * name and message in `context.name` and `context.message`. Then destroy the executor. A context with no compiled module runs the
  * TypeScript reference kernels on the calling thread and starts no worker. Construction refuses a
  * host without `SharedArrayBuffer` with the `HOST` code, and `start` refuses a compiled module over
  * an unshared memory with the `ARGUMENT` code. A second `start` throws with the `ARGUMENT` code;
@@ -212,7 +212,6 @@ export class ThreadExecutor implements ExecutorInterface {
 			Atomics.store(control, CONTROL_SLOTS.bounds + index, computeShare(total, index, size, band))
 		}
 		Atomics.store(control, CONTROL_SLOTS.done, 0)
-		Atomics.store(control, CONTROL_SLOTS.fault, 0)
 		this.#send(opcode)
 		this.#settle(size)
 	}
@@ -224,7 +223,8 @@ export class ThreadExecutor implements ExecutorInterface {
 		Atomics.notify(this.#control, CONTROL_SLOTS.generation)
 	}
 
-	// Blocks through the host's wait until every worker has counted itself done, then reports a fault.
+	// Blocks through the host's wait until every worker has counted itself done. A worker whose share
+	// throws never counts itself, so the host's wait refuses the call instead.
 	#settle(size: number): void {
 		const control = this.#control
 		// No timer fires while this thread blocks, so the bound reads the clock between waits.
@@ -240,13 +240,6 @@ export class ThreadExecutor implements ExecutorInterface {
 				)
 			}
 			this.#host.wait(control, CONTROL_SLOTS.done, done, remaining)
-		}
-		const fault = Atomics.load(control, CONTROL_SLOTS.fault)
-		if (fault !== 0) {
-			throw new LearnError(`Worker thread ${fault - 1} raised while running its share.`, {
-				code: 'THREAD',
-				context: { worker: fault - 1 },
-			})
 		}
 	}
 }

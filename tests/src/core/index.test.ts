@@ -275,6 +275,8 @@ describe('src core entry', () => {
 				'widenTensor',
 				'wrapThreadError',
 				'THREAD_STATUS_SLOTS',
+				'THREAD_FAULT_LIMIT',
+				'THREAD_FAULT_RECORDER',
 				'checkThreadFault',
 				'checkIsolation',
 				'recordThreadFault',

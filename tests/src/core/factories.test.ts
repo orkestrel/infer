@@ -24,6 +24,7 @@ import {
 	readGGUFHeader,
 	Sampler,
 	SerialExecutor,
+	THREAD_FAULT_LIMIT,
 	THREAD_STATUS_SLOTS,
 	ThreadExecutor,
 } from '@src/core'
@@ -168,11 +169,17 @@ describe('executor factories', () => {
 })
 
 describe('thread host factories', () => {
-	it('creates a zeroed shared status buffer of one slot per status entry', () => {
+	it('creates a zeroed shared status buffer of every status slot and the text region after text', () => {
 		const status = createThreadStatus()
 		expect(status.buffer).toBeInstanceOf(SharedArrayBuffer)
-		expect(status).toHaveLength(Object.keys(THREAD_STATUS_SLOTS).length)
-		expect(Array.from(status)).toStrictEqual([0, 0, 0])
+		const { text, ...slots } = THREAD_STATUS_SLOTS
+		expect(Object.values(slots).every((slot) => slot < text)).toBe(true)
+		// The text region holds THREAD_FAULT_LIMIT + 1 code units of the name, then as many of the message.
+		expect(status.byteLength).toBe(
+			text * Int32Array.BYTES_PER_ELEMENT +
+				2 * (THREAD_FAULT_LIMIT + 1) * Uint16Array.BYTES_PER_ELEMENT,
+		)
+		expect(status.every((slot) => slot === 0)).toBe(true)
 		expect(createThreadStatus().buffer).not.toBe(status.buffer)
 	})
 

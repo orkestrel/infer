@@ -135,6 +135,7 @@ import {
 	SAMPLER_SELECTION_LIMIT,
 	SEED_LIMIT,
 	SHA256_PATTERN,
+	THREAD_FAULT_LIMIT,
 	THREAD_STATUS_SLOTS,
 	THREAD_TIMEOUT,
 	WASM_OPCODES,
@@ -5255,7 +5256,7 @@ export function matchesReady(reply: unknown): boolean {
  */
 export function renderThreadFault(reply: unknown): string {
 	return isRecord(reply) && typeof reply['error'] === 'string'
-		? reply['error'].slice(0, 500)
+		? reply['error'].slice(0, THREAD_FAULT_LIMIT)
 		: 'an unreadable reply'
 }
 
@@ -5292,11 +5293,13 @@ export function resolveThreadTimeout(timeout: number | undefined): number {
  * earlier failure is recorded there.
  *
  * @remarks
- * Writes the worker's index plus one into the `fault` slot of `THREAD_STATUS_SLOTS`, so the first
- * failure wins and a later one changes nothing. The host's listeners call it for a failure only the
- * calling thread observes; a worker's own bootstrap writes the same slot from the worker.
+ * Claims the record in the `claim` slot of `THREAD_STATUS_SLOTS` and publishes the worker's index
+ * plus one in `fault`, so the first failure wins and a later one changes nothing; it records no
+ * text. The host's listeners call it for a failure only the calling thread observes; a worker's own
+ * bootstrap records through `THREAD_FAULT_RECORDER`, which also writes the raised error's name and
+ * message.
  *
- * @param status - The host's status buffer
+ * @param status - The host's status buffer, as `createThreadStatus` creates it
  * @param worker - The index of the worker that failed
  *
  * @example
@@ -5306,14 +5309,23 @@ export function resolveThreadTimeout(timeout: number | undefined): number {
  * ```
  */
 export function recordThreadFault(status: Int32Array, worker: number): void {
-	Atomics.compareExchange(status, THREAD_STATUS_SLOTS.fault, 0, worker + 1)
+	if (Atomics.compareExchange(status, THREAD_STATUS_SLOTS.claim, 0, worker + 1) === 0) {
+		Atomics.store(status, THREAD_STATUS_SLOTS.fault, worker + 1)
+	}
 }
 
 /**
- * Refuses to go on when a host's status buffer records a failed worker, with the `THREAD` code and
- * the worker's index in `context.worker`.
+ * Refuses to go on when a host's status buffer records a failed worker, with the `THREAD` code, the
+ * worker's index in `context.worker`, and the name and message of the error it raised in
+ * `context.name` and `context.message` when the record holds them.
  *
- * @param status - The host's status buffer
+ * @remarks
+ * A record that `THREAD_FAULT_RECORDER` wrote for a thrown `Error` holds both texts, one for another
+ * thrown value holds the message alone, and one for an exit holds neither. Each text longer than
+ * `THREAD_FAULT_LIMIT` code units is cut to that length, ending in `…`, and the refusal's message
+ * quotes the error through `renderQuoted`.
+ *
+ * @param status - The host's status buffer, as `createThreadStatus` creates it
  *
  * @example
  * ```ts
@@ -5323,9 +5335,38 @@ export function recordThreadFault(status: Int32Array, worker: number): void {
 export function checkThreadFault(status: Int32Array): void {
 	const fault = Atomics.load(status, THREAD_STATUS_SLOTS.fault)
 	if (fault === 0) return
+	const span = THREAD_FAULT_LIMIT + 1
+	const units = new Uint16Array(
+		status.buffer,
+		status.byteOffset + THREAD_STATUS_SLOTS.text * Int32Array.BYTES_PER_ELEMENT,
+		2 * span,
+	)
+	const [name, message] = [THREAD_STATUS_SLOTS.name, THREAD_STATUS_SLOTS.message].map(
+		(slot, half) => {
+			const length = Atomics.load(status, slot)
+			return length === 0
+				? undefined
+				: truncateFaultText(
+						String.fromCharCode(...units.subarray(half * span, half * span + length - 1)),
+						THREAD_FAULT_LIMIT,
+					)
+		},
+	)
+	const worker = fault - 1
+	const raised =
+		message === undefined
+			? ''
+			: `, raising ${renderQuoted(name === undefined ? message : `${name}: ${message}`)}`
 	throw new LearnError(
-		`Worker thread ${fault - 1} failed after it started; destroy the host and start another.`,
-		{ code: 'THREAD', context: { worker: fault - 1 } },
+		`Worker thread ${worker} failed after it started${raised}; destroy the host and start another.`,
+		{
+			code: 'THREAD',
+			context: {
+				worker,
+				...(name === undefined ? {} : { name }),
+				...(message === undefined ? {} : { message }),
+			},
+		},
 	)
 }
 

@@ -99,6 +99,16 @@ import {
 	sendThreadCommand,
 	SERVING_PROGRAM,
 	THROWING_PROGRAM,
+	FAULTING_PROGRAMS,
+	loadThreadRecorder,
+	RAISING_PROGRAMS,
+	readTrap,
+	RECORDED_FAILURES,
+	sendTrapCommand,
+	STRING_THROWING_PROGRAM,
+	TICK_WAIT,
+	TICKING_PROGRAM,
+	TRAP_ARGUMENTS,
 	buildLayeredBase,
 	buildMergeRanks,
 	buildSeededMerges,
@@ -508,13 +518,83 @@ describe('kernel fixtures', () => {
 		expect(positions).toStrictEqual(positions.toSorted((one, two) => one - two))
 		expect(SERVING_PROGRAM.source).toContain(`Atomics.add(control, ${CONTROL_SLOTS.done}, 1)`)
 		expect(THROWING_PROGRAM.source).toContain('throw new Error(')
+		expect(STRING_THROWING_PROGRAM.source).toContain("throw 'worker '")
 		expect(EXITING_PROGRAM.source).toContain('process.exit(7)')
+		expect(TICKING_PROGRAM.source).toContain('setInterval(')
 		const sources = new Set([
 			SERVING_PROGRAM.source,
 			THROWING_PROGRAM.source,
+			STRING_THROWING_PROGRAM.source,
 			EXITING_PROGRAM.source,
+			TICKING_PROGRAM.source,
 		])
-		expect(sources.size).toBe(3)
+		expect(sources.size).toBe(5)
+		expect(TICK_WAIT).toBeGreaterThan(1)
+	})
+
+	it('lists the raising programs and the faulting ones, each with the context its refusal carries', () => {
+		expect(
+			RAISING_PROGRAMS.map(([fault, program, context]) => [fault, program, context(3)]),
+		).toStrictEqual([
+			[
+				'throws an Error',
+				THROWING_PROGRAM,
+				{ worker: 3, name: 'Error', message: 'worker 3 fails on its first command' },
+			],
+			[
+				'throws a string',
+				STRING_THROWING_PROGRAM,
+				{ worker: 3, message: 'worker 3 throws a string' },
+			],
+		])
+		expect(FAULTING_PROGRAMS.slice(0, RAISING_PROGRAMS.length)).toStrictEqual(RAISING_PROGRAMS)
+		expect(
+			FAULTING_PROGRAMS.slice(RAISING_PROGRAMS.length).map(([fault, program, context]) => [
+				fault,
+				program,
+				context(3),
+			]),
+		).toStrictEqual([['exits with code 7', EXITING_PROGRAM, { worker: 3 }]])
+	})
+
+	it('evaluates the shipped status recorder, and lists each failure it takes with its context', () => {
+		const record = loadThreadRecorder()
+		const status = new Int32Array(new SharedArrayBuffer(4096))
+		record(status.buffer, new SharedArrayBuffer(4), 0)
+		expect(status.some((slot) => slot !== 0)).toBe(true)
+		expect(RECORDED_FAILURES.map(([failure]) => failure)).toStrictEqual([
+			'an Error',
+			'a TypeError with no message',
+			'an Error whose name cannot be read',
+			'a thrown string',
+			'a thrown number',
+			'a thrown undefined',
+			'a value whose text cannot be read',
+			'an exit, which throws nothing',
+		])
+		expect(RECORDED_FAILURES.every(([, , context]) => context['worker'] === 2)).toBe(true)
+		expect(RECORDED_FAILURES.at(-1)?.[1]).toBeUndefined()
+	})
+
+	it('sends a trapping multiply whose one row falls to the last worker, and reads its trap here', () => {
+		const control = new Int32Array(new SharedArrayBuffer((CONTROL_SLOTS.bounds + 4) * 4))
+		sendTrapCommand(control, 3)
+		expect(
+			Array.from(
+				control.subarray(CONTROL_SLOTS.arguments, CONTROL_SLOTS.arguments + TRAP_ARGUMENTS.length),
+			),
+		).toStrictEqual(TRAP_ARGUMENTS)
+		expect(Atomics.load(control, CONTROL_SLOTS.arity)).toBe(TRAP_ARGUMENTS.length)
+		expect(
+			Array.from(control.subarray(CONTROL_SLOTS.bounds, CONTROL_SLOTS.bounds + 4)),
+		).toStrictEqual([0, 0, 0, 1])
+		expect(Atomics.load(control, CONTROL_SLOTS.done)).toBe(0)
+		expect(Atomics.load(control, CONTROL_SLOTS.opcode)).toBe(THREAD_OPCODES.multiply)
+		expect(Atomics.load(control, CONTROL_SLOTS.generation)).toBe(1)
+		const trap = readTrap(createContext({ shared: true }))
+		expect(trap.name).toBe('RuntimeError')
+		expect(trap.message.length).toBeGreaterThan(0)
+		expect(captureError(() => readTrap(createContext({ compiled: false })))).toBeInstanceOf(Error)
 	})
 
 	it('sends a command by its opcode and a raised generation', () => {

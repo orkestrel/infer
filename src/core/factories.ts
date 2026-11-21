@@ -26,6 +26,7 @@ import {
 	KERNEL_PAGES,
 	LLAMA_TENSORS,
 	MEMORY_PAGE,
+	THREAD_FAULT_LIMIT,
 	THREAD_STATUS_SLOTS,
 	TOKEN_TYPES,
 	TOKENIZER_PATTERNS,
@@ -159,12 +160,13 @@ export function createThreadExecutor(host: ThreadHostInterface): ExecutorInterfa
 }
 
 /**
- * Creates the status buffer a thread host shares with its workers, one zeroed slot per entry of
- * `THREAD_STATUS_SLOTS`.
+ * Creates the status buffer a thread host shares with its workers, zeroed, holding every slot of
+ * `THREAD_STATUS_SLOTS` and the text region that follows `text`.
  *
  * @remarks
  * Needs `SharedArrayBuffer`, so a browser host calls it only after it confirms the page is
- * `crossOriginIsolated`.
+ * `crossOriginIsolated`. The text region holds `THREAD_FAULT_LIMIT + 1` UTF-16 code units of a
+ * failed worker's error name, then as many of its message, in `THREAD_FAULT_LIMIT + 1` slots.
  *
  * @example
  * ```ts
@@ -174,7 +176,9 @@ export function createThreadExecutor(host: ThreadHostInterface): ExecutorInterfa
  */
 export function createThreadStatus(): Int32Array<SharedArrayBuffer> {
 	return new Int32Array(
-		new SharedArrayBuffer(Object.keys(THREAD_STATUS_SLOTS).length * Int32Array.BYTES_PER_ELEMENT),
+		new SharedArrayBuffer(
+			(THREAD_STATUS_SLOTS.text + THREAD_FAULT_LIMIT + 1) * Int32Array.BYTES_PER_ELEMENT,
+		),
 	)
 }
 

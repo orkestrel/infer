@@ -20,6 +20,7 @@ import type {
 	GenerationReason,
 	GenerationResult,
 	GGUFFormat,
+	LearnErrorContext,
 	MultiplyCommand,
 	SamplerOptions,
 	ThreadHostInterface,
@@ -64,13 +65,20 @@ import {
 	readArchitecture,
 	readGGUFHeader,
 	readSafetensors,
+	THREAD_FAULT_RECORDER,
 	THREAD_OPCODES,
 	UTF8_ENCODER,
 	writeWeights,
 } from '@src/core'
 import { collectQuestionKeys } from '@orkestrel/agent'
 import { seededRandom } from '@orkestrel/contract'
-import { createRecorder, waitForAbort, waitForDelay, requireValue } from '@orkestrel/test'
+import {
+	captureError,
+	createRecorder,
+	waitForAbort,
+	waitForDelay,
+	requireValue,
+} from '@orkestrel/test'
 
 /** Describes one metadata entry of a hand-written GGUF file: its key, its encoding, its payload. */
 export interface HandEntry {
@@ -1256,12 +1264,199 @@ export const EXITING_PROGRAM: ThreadProgram = Object.freeze({
 	source: renderCommandProgram('if (setup.index === setup.size - 1) process.exit(7)'),
 })
 
-/** Lists the caller programs whose last worker fails on its first command, each with its failure. */
-export const FAULTING_PROGRAMS: ReadonlyArray<readonly [fault: string, program: ThreadProgram]> =
-	Object.freeze([
-		['throws', THROWING_PROGRAM],
-		['exits with code 7', EXITING_PROGRAM],
-	])
+/**
+ * Holds a caller program whose last worker throws a string, not an `Error`, on its first command,
+ * after every worker reported ready; the other workers take each command and count nothing.
+ */
+export const STRING_THROWING_PROGRAM: ThreadProgram = Object.freeze({
+	source: renderCommandProgram(
+		"if (setup.index === setup.size - 1) throw 'worker ' + setup.index + ' throws a string'",
+	),
+})
+
+/** Pairs a caller program whose last worker fails on its first command with that failure and the context a host's refusal carries for the worker. */
+export type FaultingProgram = readonly [
+	fault: string,
+	program: ThreadProgram,
+	context: (worker: number) => LearnErrorContext,
+]
+
+/**
+ * Lists the caller programs whose last worker raises on its first command: one throws an `Error`,
+ * whose name and message the refusal carries, and one throws a string, which the refusal carries as
+ * the message alone.
+ */
+export const RAISING_PROGRAMS: readonly FaultingProgram[] = Object.freeze([
+	[
+		'throws an Error',
+		THROWING_PROGRAM,
+		(worker: number) => ({
+			worker,
+			name: 'Error',
+			message: `worker ${worker} fails on its first command`,
+		}),
+	],
+	[
+		'throws a string',
+		STRING_THROWING_PROGRAM,
+		(worker: number) => ({ worker, message: `worker ${worker} throws a string` }),
+	],
+])
+
+/**
+ * Lists the caller programs whose last worker fails on its first command: the raising programs, and
+ * one that exits with code 7, whose refusal names the worker alone.
+ */
+export const FAULTING_PROGRAMS: readonly FaultingProgram[] = Object.freeze([
+	...RAISING_PROGRAMS,
+	['exits with code 7', EXITING_PROGRAM, (worker: number) => ({ worker })],
+])
+
+/**
+ * Holds a caller program whose workers each add 1 to their own control slot every millisecond after
+ * reporting ready, so a slot rises while its worker lives and stops when the worker ends.
+ */
+export const TICKING_PROGRAM: ThreadProgram = Object.freeze({
+	source: `function serveThread(setup, post) {
+	const control = new Int32Array(setup.control)
+	setInterval(() => Atomics.add(control, setup.index, 1), 1)
+	post({ ready: true })
+}`,
+})
+
+/**
+ * Holds the interval, in milliseconds, over which every slot of a live `TICKING_PROGRAM` rises and
+ * no slot of an ended one moves: long enough that a loaded host still runs a 1 ms timer inside it.
+ */
+export const TICK_WAIT = 200
+
+/**
+ * Holds the `multiply` export's arguments for a share whose input address, 64 bytes below 2³¹, lies
+ * past every test memory, so the share traps: the weight, input, and output addresses, then the
+ * rows, columns, count, and reach.
+ */
+export const TRAP_ARGUMENTS: readonly number[] = Object.freeze([0, 2 ** 31 - 64, 0, 1, 4, 1, 4])
+
+/**
+ * Sends the workers of `KERNEL_PROGRAM` a multiply of `TRAP_ARGUMENTS` whose one row falls to the
+ * last of `size` workers; every other worker's share is empty, so it counts itself done.
+ */
+export function sendTrapCommand(control: Int32Array, size: number): void {
+	for (const [index, value] of TRAP_ARGUMENTS.entries()) {
+		Atomics.store(control, CONTROL_SLOTS.arguments + index, value)
+	}
+	Atomics.store(control, CONTROL_SLOTS.arity, TRAP_ARGUMENTS.length)
+	for (let index = 0; index <= size; index += 1) {
+		Atomics.store(control, CONTROL_SLOTS.bounds + index, index === size ? 1 : 0)
+	}
+	Atomics.store(control, CONTROL_SLOTS.done, 0)
+	sendThreadCommand(control, THREAD_OPCODES.multiply)
+}
+
+/** Holds an error's name and message as an engine words them. */
+export interface TrapText {
+	readonly name: string
+	readonly message: string
+}
+
+/**
+ * Runs a multiply of `TRAP_ARGUMENTS` on the calling thread over a context's compiled kernel and
+ * memory, and returns the trap's name and message as this host's engine words them.
+ */
+export function readTrap(context: ExecutorContext): TrapText {
+	const module = requireValue(context.module, 'the context holds a compiled kernel')
+	const { exports } = new WebAssembly.Instance(module, {
+		env: { memory: context.memory, exp: Math.exp },
+	})
+	const multiply = exports['multiply']
+	if (typeof multiply !== 'function') throw new Error('The kernel exports no multiply function.')
+	const error = captureError(() => Reflect.apply(multiply, undefined, [...TRAP_ARGUMENTS, 0, 1]))
+	if (!(error instanceof Error)) {
+		throw new Error(`The trapping multiply threw ${String(error)} rather than an error.`)
+	}
+	return { name: error.name, message: error.message }
+}
+
+/** Holds the function `THREAD_FAULT_RECORDER` evaluates to, as a worker's bootstrap calls it. */
+export type ThreadRecorder = (
+	status: ArrayBufferLike,
+	control: ArrayBufferLike,
+	index: number,
+	failure?: { readonly error: unknown },
+) => void
+
+/**
+ * Evaluates `THREAD_FAULT_RECORDER`, the source each thread host's bootstrap embeds, into the
+ * function a worker calls, so a test drives the shipped recorder on the calling thread.
+ */
+export function loadThreadRecorder(): ThreadRecorder {
+	const recorder: unknown = Reflect.apply(
+		new Function(`return ${THREAD_FAULT_RECORDER}`),
+		undefined,
+		[],
+	)
+	if (typeof recorder !== 'function') {
+		throw new Error('THREAD_FAULT_RECORDER evaluates to no function.')
+	}
+	return (status, control, index, failure) => {
+		Reflect.apply(
+			recorder,
+			undefined,
+			failure === undefined ? [status, control, index] : [status, control, index, failure],
+		)
+	}
+}
+
+/**
+ * Lists the failures the status recorder takes, each with the context a host's refusal then carries
+ * for worker 2: an `Error`'s name and message, a value whose name or text cannot be read as the
+ * message `an unreadable value`, a thrown string, number, and `undefined` as the message alone, and
+ * an exit, which throws nothing, as the worker alone.
+ */
+export const RECORDED_FAILURES: ReadonlyArray<
+	readonly [
+		failure: string,
+		thrown: { readonly error: unknown } | undefined,
+		context: LearnErrorContext,
+	]
+> = Object.freeze([
+	[
+		'an Error',
+		{ error: new Error('the share failed') },
+		{ worker: 2, name: 'Error', message: 'the share failed' },
+	],
+	[
+		'a TypeError with no message',
+		{ error: new TypeError() },
+		{ worker: 2, name: 'TypeError', message: '' },
+	],
+	[
+		'an Error whose name cannot be read',
+		{
+			error: Object.defineProperty(new Error('hidden'), 'name', {
+				get(): never {
+					throw new Error('no name')
+				},
+			}),
+		},
+		{ worker: 2, message: 'an unreadable value' },
+	],
+	['a thrown string', { error: 'plain text' }, { worker: 2, message: 'plain text' }],
+	['a thrown number', { error: 7 }, { worker: 2, message: '7' }],
+	['a thrown undefined', { error: undefined }, { worker: 2, message: 'undefined' }],
+	[
+		'a value whose text cannot be read',
+		{
+			error: {
+				toString(): never {
+					throw new Error('no text')
+				},
+			},
+		},
+		{ worker: 2, message: 'an unreadable value' },
+	],
+	['an exit, which throws nothing', undefined, { worker: 2 }],
+])
 
 /**
  * Lists values a host's `start` must refuse as its program, each with the fault the refusal names:
@@ -1524,7 +1719,8 @@ export function createInertHost(size: number): HostFixture {
 /**
  * Renders a caller program that speaks the thread protocol of `CONTROL_SLOTS` and
  * `THREAD_OPCODES`: each worker counts itself into `ready`, reports ready, and runs `command` for
- * every command until `stop`, then counts itself out of `ready`.
+ * every raised generation until `stop`, waiting again on a wake that leaves the generation
+ * unchanged, then counts itself out of `ready`.
  *
  * @remarks
  * `command` is a statement that reads `control`, the worker's view of the control buffer, and
@@ -1537,7 +1733,7 @@ export function renderCommandProgram(command: string): string {
 	Atomics.add(control, ${CONTROL_SLOTS.ready}, 1)
 	post({ ready: true })
 	for (;;) {
-		Atomics.wait(control, ${CONTROL_SLOTS.generation}, seen)
+		while (Atomics.load(control, ${CONTROL_SLOTS.generation}) === seen) Atomics.wait(control, ${CONTROL_SLOTS.generation}, seen)
 		seen = Atomics.load(control, ${CONTROL_SLOTS.generation})
 		if (Atomics.load(control, ${CONTROL_SLOTS.opcode}) === ${THREAD_OPCODES.stop}) break
 		${command}

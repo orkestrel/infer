@@ -459,9 +459,12 @@ between trainers through safetensors in Hugging Face's layout and through GGUF.
 
 `ThreadExecutor` splits each multiply across its host's workers by whole two-row bands of weight
 rows, each attention pass by items, and each SwiGLU gate by runs of elements, over one shared
-memory. Each call writes its command into a control buffer, wakes the workers, and blocks the
-calling thread through the host's `wait` until every share is done, so the forward runs its steps
-in order. `Kernel` runs one share on the calling thread, and `SerialExecutor` runs every share
+memory. Each call writes its command into a control buffer, raises the buffer's generation, wakes
+the workers, and blocks the calling thread through the host's `wait` until every share is done, so
+the forward runs its steps in order. A worker can see a raised generation, serve that command, and
+block again before the call's notify arrives, so it waits again while the generation still holds
+the command it last served: a wake that leaves the generation unchanged runs no share twice and
+never ends a call early. `Kernel` runs one share on the calling thread, and `SerialExecutor` runs every share
 there. The following fence drives the seam directly, where `CONTEXT` stands for an
 `ExecutorContext` over a shared memory and a module `compileKernel` built for it:
 
@@ -514,12 +517,16 @@ await host.destroy()
 
 A worker that fails after a successful start never crashes the calling thread's process. When a
 worker's program throws, or the worker exits with a nonzero code, the host records the first such
-worker in a status buffer it shares with every worker, laid out by `THREAD_STATUS_SLOTS`. A wait
-blocked on a slot of the setup's control buffer returns without sitting out its timeout: on
-`NodeThreadHost` the failing worker changes the watched slot and wakes it, and on `WebThreadHost`
-the spinning wait reads the status. That wait and every later one throw with the `THREAD` code,
-naming the worker in `context.worker`, so a thread executor's `multiply`, `attend`, or `gate`
-throws the same refusal; destroy the executor or the host then. A failure only the calling thread
+worker in a status buffer it shares with every worker, laid out by `THREAD_STATUS_SLOTS`. A throw
+also records the thrown value's name and message, each cut at `THREAD_FAULT_LIMIT` code units, which
+both host faces write through `THREAD_FAULT_RECORDER`. A wait blocked on a slot of the setup's
+control buffer returns without sitting out its timeout: on `NodeThreadHost` the failing worker
+changes the watched slot and wakes it, and on `WebThreadHost` the spinning wait reads the status.
+That wait and every later one throw with the `THREAD` code, naming the worker in `context.worker`
+and the error in `context.name` and `context.message`; a thrown value that is not an `Error` gives
+the message alone, and an exit gives neither. A share of `KERNEL_PROGRAM` that throws, such as a
+WebAssembly trap, ends its worker's program the same way, so a thread executor's `multiply`,
+`attend`, or `gate` throws the same refusal; destroy the executor or the host then. A failure only the calling thread
 observes, such as a Web Worker's `messageerror` event, is recorded too and surfaces at the next
 wait. An exit with code 0 is a normal end and records nothing. The start bound is a deadline from
 `@orkestrel/timeout`: `createThreadDeadline` creates it from the host's `timeout` option, a bound
@@ -710,15 +717,17 @@ The status buffer a thread host shares with its workers, the late-failure record
 deadline, and the browser page's isolation check, from [`constants.ts`](../src/core/constants.ts), [`factories.ts`](../src/core/factories.ts),
 and [`helpers.ts`](../src/core/helpers.ts):
 
-| Name                   | Kind     | Signature                                                                | Summary                                                                                                                                  |
-| ---------------------- | -------- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `THREAD_STATUS_SLOTS`  | const    | `Readonly<{ readonly fault: 0; readonly watch: 1; readonly value: 2; }>` | Maps each slot of a thread host's status buffer to its 32-bit index.                                                                     |
-| `createThreadStatus`   | function | `() => Int32Array<SharedArrayBuffer>`                                    | Creates the status buffer a thread host shares with its workers, one zeroed slot per entry of `THREAD_STATUS_SLOTS`.                     |
-| `createThreadDeadline` | function | `(ms: number, signal: AbortSignal \| undefined) => TimeoutInterface`     | Creates the deadline that bounds a thread host's start, unarmed, linked to the caller's signal.                                          |
-| `recordThreadFault`    | function | `(status: Int32Array, worker: number) => void`                           | Records that a worker failed after its host started, in the host's status buffer, unless an earlier failure is recorded there.           |
-| `checkThreadFault`     | function | `(status: Int32Array) => void`                                           | Refuses to go on when a host's status buffer records a failed worker, with the `THREAD` code and the worker's index in `context.worker`. |
-| `checkIsolation`       | function | `(isolated: boolean) => void`                                            | Refuses a page that cannot share a memory with Web Workers, with the `HOST` code and the reading in `context.isolated`.                  |
-| `rejectOnAbort`        | function | `(signal: AbortSignal, scope: AbortSignal) => Promise<never>`            | Returns a promise that rejects with a signal's reason when the signal aborts, and that never settles when its scope aborts first.        |
+| Name                    | Kind     | Signature                                                                                                                                            | Summary                                                                                                                                                                                                                                                   |
+| ----------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `THREAD_STATUS_SLOTS`   | const    | `Readonly<{ readonly fault: 0; readonly watch: 1; readonly value: 2; readonly claim: 3; readonly name: 4; readonly message: 5; readonly text: 6; }>` | Maps each slot of a thread host's status buffer to its 32-bit index.                                                                                                                                                                                      |
+| `THREAD_FAULT_LIMIT`    | const    | `500`                                                                                                                                                | Holds the most UTF-16 code units a thread fault keeps of each text: the reason a worker gives for failing to start, and the name and the message of the error a worker raises after it started.                                                           |
+| `THREAD_FAULT_RECORDER` | const    | `string`                                                                                                                                             | Holds the source of the function expression each thread host's bootstrap calls to record its worker's failure in the host's status buffer.                                                                                                                |
+| `createThreadStatus`    | function | `() => Int32Array<SharedArrayBuffer>`                                                                                                                | Creates the status buffer a thread host shares with its workers, zeroed, holding every slot of `THREAD_STATUS_SLOTS` and the text region that follows `text`.                                                                                             |
+| `createThreadDeadline`  | function | `(ms: number, signal: AbortSignal \| undefined) => TimeoutInterface`                                                                                 | Creates the deadline that bounds a thread host's start, unarmed, linked to the caller's signal.                                                                                                                                                           |
+| `recordThreadFault`     | function | `(status: Int32Array, worker: number) => void`                                                                                                       | Records that a worker failed after its host started, in the host's status buffer, unless an earlier failure is recorded there.                                                                                                                            |
+| `checkThreadFault`      | function | `(status: Int32Array) => void`                                                                                                                       | Refuses to go on when a host's status buffer records a failed worker, with the `THREAD` code, the worker's index in `context.worker`, and the name and message of the error it raised in `context.name` and `context.message` when the record holds them. |
+| `checkIsolation`        | function | `(isolated: boolean) => void`                                                                                                                        | Refuses a page that cannot share a memory with Web Workers, with the `HOST` code and the reading in `context.isolated`.                                                                                                                                   |
+| `rejectOnAbort`         | function | `(signal: AbortSignal, scope: AbortSignal) => Promise<never>`                                                                                        | Returns a promise that rejects with a signal's reason when the signal aborts, and that never settles when its scope aborts first.                                                                                                                         |
 
 ### Classes and factories
 
@@ -847,7 +856,7 @@ opcodes, from the same file:
 | `WASM_TYPES`         | const | `Readonly<{ readonly i32: 127; readonly i64: 126; readonly f32: 125; readonly f64: 124; readonly v128: 123; readonly empty: 64; readonly function: 96; }>`                                       | Maps each WebAssembly value and form type the kernel module declares to its binary code.         |
 | `WASM_SIMD`          | const | `Readonly<{ readonly load: 0; readonly store: 11; readonly const: 12; readonly splat: 19; readonly extract: 31; readonly add: 228; readonly mul: 230; readonly div: 231; readonly madd: 261; }>` | Maps each SIMD instruction the kernel module emits to the opcode that follows the `simd` prefix. |
 | `EXPONENTIAL_LOCALS` | const | `Readonly<{ readonly value: 0; readonly whole: 1; readonly rest: 2; readonly polynomial: 3; readonly exponent: 4; }>`                                                                            | Maps the parameter and each local of the kernel's `exponentiate` function to its local index.    |
-| `CONTROL_SLOTS`      | const | `Readonly<{ readonly generation: 0; readonly done: 1; readonly opcode: 2; readonly arity: 3; readonly fault: 4; readonly ready: 5; readonly arguments: 6; readonly bounds: 18; }>`               | Maps each slot of the thread protocol's control buffer to its 32-bit index.                      |
+| `CONTROL_SLOTS`      | const | `Readonly<{ readonly generation: 0; readonly done: 1; readonly opcode: 2; readonly arity: 3; readonly ready: 4; readonly arguments: 5; readonly bounds: 17; }>`                                  | Maps each slot of the thread protocol's control buffer to its 32-bit index.                      |
 | `THREAD_OPCODES`     | const | `Readonly<{ readonly multiply: 1; readonly attend: 2; readonly stop: 3; readonly gate: 4; }>`                                                                                                    | Maps each command of the thread protocol to the opcode the calling thread writes.                |
 
 ### Exponential constants
@@ -1554,13 +1563,16 @@ The proofs behind this guide, by subject:
   on a tiny chat base, in Node and in Chromium, each on the serial executor and through threads. A
   flipped weight bit and a moved seed each change the digest.
 - [`tests/src/browser/hosts/WebThreadHost.test.ts`](../tests/src/browser/hosts/WebThreadHost.test.ts):
-  a caller program on Web Workers writing every slot, a worker that throws after the start, and a
-  program that never fails, on a cross-origin isolated page.
+  a caller program on Web Workers writing every slot, a worker that throws an `Error` or a string
+  after the start, a kernel share that traps, each refusal's context, a wake that leaves the
+  generation unchanged, a program that never fails, and a `destroy` after which no worker runs, on a
+  cross-origin isolated page.
 - [`tests/src/server/integration.test.ts`](../tests/src/server/integration.test.ts): the threaded
   backbone and judge against the serial executor, bit for bit.
 - [`tests/src/server/hosts/NodeThreadHost.test.ts`](../tests/src/server/hosts/NodeThreadHost.test.ts):
-  a worker that throws or exits after the start, through the host and through a thread executor,
-  beside a program that never fails.
+  a worker that throws an `Error` or a string, or exits, after the start, through the host and
+  through a thread executor, a kernel share that traps, each refusal's context, a wake that leaves
+  the generation unchanged, a program that never fails, and a `destroy` after which no worker runs.
 - [`tests/src/core/judges/LearnJudge.test.ts`](../tests/src/core/judges/LearnJudge.test.ts): binding,
   refusal by key, the state limit, and abort with partial answers.
 - [`tests/src/core/providers/LearnProvider.test.ts`](../tests/src/core/providers/LearnProvider.test.ts):
@@ -1569,7 +1581,8 @@ The proofs behind this guide, by subject:
 - [`tests/src/core/heads/Head.test.ts`](../tests/src/core/heads/Head.test.ts): the head readout
   against an independent reference.
 - [`tests/src/core/helpers.test.ts`](../tests/src/core/helpers.test.ts): the GGUF reader and builder,
-  the importer, the head records, and the assembler.
+  the importer, the head records, the assembler, and the thread fault record that the shipped
+  `THREAD_FAULT_RECORDER` writes and `checkThreadFault` reads.
 - [`tests/src/core/tokenizers/WordMerge.test.ts`](../tests/src/core/tokenizers/WordMerge.test.ts):
   the merge against the rescanning merge it replaced, over seeded words and merge lists.
 - [`tests/service`](../tests/service): the live readings on SmolLM2-135M, the judge call's latency

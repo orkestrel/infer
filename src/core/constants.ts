@@ -1020,10 +1020,10 @@ export const EXPONENTIAL_POWERS: readonly number[] = Object.freeze(
  * @remarks
  * The calling thread writes a command's `arity` argument slots from `arguments`, each worker's share
  * bound from `bounds` (worker `i` reads slots `bounds + i` and `bounds + i + 1`), and the `opcode`,
- * then resets `done` and `fault`, raises `generation`, and notifies it. Each worker counts itself
- * into `ready` before it reports ready and out after it stops, adds itself to `done` when its share
- * ends, and records its index plus one in `fault` when its share throws. `arguments` holds 12
- * slots, and a control buffer holds `bounds + size + 1` slots in all.
+ * then resets `done`, raises `generation`, and notifies it. Each worker counts itself into `ready`
+ * before it reports ready and out after it stops, and adds itself to `done` when its share ends. A
+ * share that throws ends its worker's program instead, which the thread host records as a failure.
+ * `arguments` holds 12 slots, and a control buffer holds `bounds + size + 1` slots in all.
  *
  * @example
  * ```ts
@@ -1035,10 +1035,9 @@ export const CONTROL_SLOTS = Object.freeze({
 	done: 1,
 	opcode: 2,
 	arity: 3,
-	fault: 4,
-	ready: 5,
-	arguments: 6,
-	bounds: 18,
+	ready: 4,
+	arguments: 5,
+	bounds: 17,
 } as const)
 
 /**
@@ -1075,16 +1074,33 @@ export const THREAD_OPCODES = Object.freeze({
 export const THREAD_TIMEOUT = 60_000
 
 /**
+ * Holds the most UTF-16 code units a thread fault keeps of each text: the reason a worker gives for
+ * failing to start, and the name and the message of the error a worker raises after it started.
+ *
+ * @example
+ * ```ts
+ * THREAD_FAULT_LIMIT // 500
+ * ```
+ */
+export const THREAD_FAULT_LIMIT = 500
+
+/**
  * Maps each slot of a thread host's status buffer to its 32-bit index.
  *
  * @remarks
  * A host creates the buffer when it starts and sends it to every worker beside the setup. A worker
- * that raises or exits with a nonzero code after it starts records its index plus one in `fault`,
- * and so do the host's own listeners for a failure only the calling thread observes; the first
- * failure wins, and the slot never resets. While a server host's `wait` blocks on a slot of the
- * setup's control buffer, it records that slot's index plus one in `watch` and the value it waits
- * on in `value`, so a failing worker can change that slot and wake it. A zero `fault` or `watch`
- * records nothing.
+ * that raises or exits with a nonzero code after it starts records its failure, and so do the host's
+ * own listeners for a failure only the calling thread observes; the first failure wins, and the
+ * record never resets. A failure claims the record by writing its worker's index plus one in
+ * `claim`, writes the raised error's name and message, and only then publishes the index plus one in
+ * `fault`, so a thread that reads a nonzero `fault` reads the whole record. `name` and `message` hold
+ * each text's length in UTF-16 code units plus one, and 0 when the failure carries no such text: an
+ * exit carries neither, and a thrown value that is not an `Error` carries a message alone. The code
+ * units follow from `text`: `THREAD_FAULT_LIMIT + 1` of the name, then as many of the message, each
+ * text cut at that length. While a server host's `wait` blocks on a slot of the setup's control
+ * buffer, it records that slot's index plus one in `watch` and the value it waits on in `value`, so
+ * a failing worker can change that slot and wake it. A zero `fault`, `claim`, or `watch` records
+ * nothing.
  *
  * @example
  * ```ts
@@ -1095,7 +1111,33 @@ export const THREAD_STATUS_SLOTS = Object.freeze({
 	fault: 0,
 	watch: 1,
 	value: 2,
+	claim: 3,
+	name: 4,
+	message: 5,
+	text: 6,
 } as const)
+
+/**
+ * Holds the source of the function expression each thread host's bootstrap calls to record its
+ * worker's failure in the host's status buffer.
+ *
+ * @remarks
+ * A bootstrap runs in a worker, which imports nothing, so each host face interpolates this one-line
+ * source into its bootstrap line. The function takes the status buffer, the setup's control buffer,
+ * the worker's index, and `{ error }` holding the thrown value, or no fourth argument for a failure
+ * that threw nothing, such as an exit. Unless an earlier failure holds the record, it claims the
+ * record, writes an `Error`'s name and message, or another value's `String` form as the message
+ * alone, each cut at `THREAD_FAULT_LIMIT + 1` code units, and publishes the worker in `fault`; a
+ * value whose name or text cannot be read writes the message `an unreadable value`. It then changes
+ * the control slot a server host's `wait` records in `watch` away from the value it waits on, and
+ * notifies that slot, so the wait wakes.
+ *
+ * @example
+ * ```ts
+ * `const report = ${THREAD_FAULT_RECORDER}; report(status, setup.control, setup.index, { error })`
+ * ```
+ */
+export const THREAD_FAULT_RECORDER: string = `(status, control, index, failure) => { const cells = new Int32Array(status); if (Atomics.compareExchange(cells, ${THREAD_STATUS_SLOTS.claim}, 0, index + 1) !== 0) return; if (failure !== undefined) { const texts = ((error) => { try { return error instanceof Error ? [String(error.name), String(error.message)] : [undefined, String(error)] } catch { return [undefined, 'an unreadable value'] } })(failure.error); const units = new Uint16Array(status, ${THREAD_STATUS_SLOTS.text * Int32Array.BYTES_PER_ELEMENT}, ${2 * (THREAD_FAULT_LIMIT + 1)}); for (const [half, text] of texts.entries()) { if (text === undefined) continue; const length = Math.min(text.length, ${THREAD_FAULT_LIMIT + 1}); for (let unit = 0; unit < length; unit += 1) units[half * ${THREAD_FAULT_LIMIT + 1} + unit] = text.charCodeAt(unit); Atomics.store(cells, half === 0 ? ${THREAD_STATUS_SLOTS.name} : ${THREAD_STATUS_SLOTS.message}, length + 1) } } Atomics.store(cells, ${THREAD_STATUS_SLOTS.fault}, index + 1); const watch = Atomics.load(cells, ${THREAD_STATUS_SLOTS.watch}); if (watch === 0) return; const slots = new Int32Array(control); const value = Atomics.load(cells, ${THREAD_STATUS_SLOTS.value}); Atomics.compareExchange(slots, watch - 1, value, ~value); Atomics.notify(slots, watch - 1) }`
 
 /**
  * Holds the program of the kernel's command loop, which a thread executor runs on every worker.
@@ -1108,7 +1150,12 @@ export const THREAD_STATUS_SLOTS = Object.freeze({
  * into the control's `ready` slot, reports ready, and serves commands until `stop`, calling the
  * `multiply`, `attend`, or `gate` export over the share bounds its slots name. It reads the
  * generation before it reports ready, so a command sent the moment every worker is ready is never
- * missed.
+ * missed. It waits again while the generation still holds the one it last served, so a wake that
+ * leaves the generation unchanged runs no share and counts nothing done: the calling thread raises
+ * the generation before it notifies, so a worker that sees the raise serves the command and can
+ * block again before that notify arrives and wakes it. A share that throws, such as a WebAssembly trap, ends the program with that error: the
+ * worker counts itself neither done nor out of `ready`, and its host records the failure with the
+ * error's name and message and refuses the waiting thread.
  *
  * @example
  * ```ts
@@ -1129,21 +1176,17 @@ export const KERNEL_PROGRAM: ThreadProgram = Object.freeze({
 	Atomics.add(control, ${CONTROL_SLOTS.ready}, 1)
 	post({ ready: true })
 	for (;;) {
-		Atomics.wait(control, ${CONTROL_SLOTS.generation}, seen)
+		while (Atomics.load(control, ${CONTROL_SLOTS.generation}) === seen) Atomics.wait(control, ${CONTROL_SLOTS.generation}, seen)
 		seen = Atomics.load(control, ${CONTROL_SLOTS.generation})
 		const opcode = Atomics.load(control, ${CONTROL_SLOTS.opcode})
 		if (opcode === ${THREAD_OPCODES.stop}) break
 		const start = Atomics.load(control, ${CONTROL_SLOTS.bounds} + setup.index)
 		const end = Atomics.load(control, ${CONTROL_SLOTS.bounds} + setup.index + 1)
 		if (end > start) {
-			try {
-				const values = []
-				const arity = Atomics.load(control, ${CONTROL_SLOTS.arity})
-				for (let slot = 0; slot < arity; slot += 1) values.push(Atomics.load(control, ${CONTROL_SLOTS.arguments} + slot))
-				kernel[opcode === ${THREAD_OPCODES.multiply} ? 'multiply' : opcode === ${THREAD_OPCODES.attend} ? 'attend' : 'gate'](...values, start, end)
-			} catch {
-				Atomics.compareExchange(control, ${CONTROL_SLOTS.fault}, 0, setup.index + 1)
-			}
+			const values = []
+			const arity = Atomics.load(control, ${CONTROL_SLOTS.arity})
+			for (let slot = 0; slot < arity; slot += 1) values.push(Atomics.load(control, ${CONTROL_SLOTS.arguments} + slot))
+			kernel[opcode === ${THREAD_OPCODES.multiply} ? 'multiply' : opcode === ${THREAD_OPCODES.attend} ? 'attend' : 'gate'](...values, start, end)
 		}
 		if (Atomics.add(control, ${CONTROL_SLOTS.done}, 1) + 1 === setup.size) Atomics.notify(control, ${CONTROL_SLOTS.done})
 	}
