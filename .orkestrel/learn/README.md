@@ -1,6 +1,6 @@
 # learn campaign folder
 
-No `ROADMAP.md` item is live. Item 2, text generation on the Llama family, closed on 2026-11-21, and item 3, compressed GGUF files, is next. The folder persists across items (`tenets.md`).
+No `ROADMAP.md` item is live. Item 2, text generation on the Llama family, closed on 2026-11-21, and item 3, compressed GGUF files, is next. The folder stays until learn and train are finished and published (`tenets.md`).
 
 | File | Holds |
 | --- | --- |
