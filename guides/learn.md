@@ -773,7 +773,8 @@ its piece in, and where a `ROADMAP.md` item plans it, the item; see [the roadmap
 - **Speed against Ollama and llama.cpp.** No benchmark compares learn with either on the same file.
   The agreement recording on SmolLM2-135M-Instruct, on 2026-11-20 on the host of the agreement
   readings, read Ollama decoding about 100 tokens per second against learn's 36 on Node workers, and prefilling
-  about 1,400 to 1,900 tokens per second against learn's 280. Item 5 sets the CPU bar within about
+  about 1,400 to 1,900 tokens per second against learn's 268 (the recorded strict prefill, 1,024
+  tokens in 3,826.0 ms). Item 5 sets the CPU bar within about
   3 times Ollama's speed on the same file.
 - **Sampling.** The sampler holds temperature, top-k, top-p, and a seed. It has no repetition,
   frequency, or presence penalty, no min-p, typical-p, DRY (don't repeat yourself), XTC (exclude
