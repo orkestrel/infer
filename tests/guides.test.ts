@@ -52,6 +52,10 @@ const FENCE_LINES: readonly string[] = Object.freeze([
 	'Array.from(control) // [1, 4, 7]',
 	"deltas.join('') === results.at(-1)?.text // true",
 	'parts.length <= 8 // true',
+	"const run = createAgent(provider).stream({ prompt: { content: 'Where is my refund?' } })",
+	"deltas.join('') === result.content // true",
+	"result.usage?.completion // 16, the cap the provider's limit sets",
+	'provider.model === `learn:${backbone.digest}` // true',
 ])
 
 await new GuideCommand({
@@ -65,7 +69,7 @@ await new GuideCommand({
 }).execute(async ({ files, report, rows }) => {
 	const { isRecord, parseJSON } = await import('@orkestrel/contract')
 	const { computeSymbolKey, findMissingSymbols } = await import('@orkestrel/guide')
-	const { isJudgeAbortError, isJudgeError } = await import('@orkestrel/agent')
+	const { createAgent, isJudgeAbortError, isJudgeError } = await import('@orkestrel/agent')
 	const { captureError, requireValue, waitForDelay } = await import('@orkestrel/test')
 	const { createScratch } = await import('@orkestrel/test/server')
 	const { MAX_TIMEOUT_MS } = await import('@orkestrel/timeout')
@@ -81,6 +85,7 @@ await new GuideCommand({
 		createBackbone,
 		createHead,
 		createLearnJudge,
+		createLearnProvider,
 		createSerialExecutor,
 		createThreadDeadline,
 		createThreadExecutor,
@@ -108,6 +113,7 @@ await new GuideCommand({
 		buildShardNames,
 		buildShards,
 		buildTinyBase,
+		buildTinyChatBase,
 		buildTinyWeights,
 		buildTokenizerJSON,
 		createContext,
@@ -347,6 +353,29 @@ await new GuideCommand({
 				expect(
 					results.every((result, index) => result.text.startsWith(results[index - 1]?.text ?? '')),
 				).toBe(true)
+			} finally {
+				await backbone.destroy()
+			}
+		})
+
+		it('streams a reply through createAgent with a learn provider on the tiny chat base', async () => {
+			const backbone = await createBackbone(new MemorySource(buildTinyChatBase()), {
+				executor: createSerialExecutor(),
+				strict: true,
+			})
+			try {
+				const provider = createLearnProvider({ backbone, sampler: { temperature: 0 }, limit: 16 })
+				const run = createAgent(provider).stream({ prompt: { content: 'Where is my refund?' } })
+				const deltas: string[] = []
+				for await (const chunk of run.events) {
+					if (chunk.category === 'token') deltas.push(chunk.content)
+				}
+				const result = await run.result
+				expect(deltas.join('')).toBe(result.content)
+				expect(result.usage?.completion).toBe(16)
+				expect(provider.model).toBe(`learn:${backbone.digest}`)
+				expect(deltas.length).toBeGreaterThan(1)
+				expect(result.partial).toBe(false)
 			} finally {
 				await backbone.destroy()
 			}

@@ -197,6 +197,13 @@ import {
 	renderQuestion,
 	writeWeights,
 	yieldTurn,
+	resolveProviderSampler,
+	checkProviderOptions,
+	encodeProviderPrompt,
+	checkProviderRequest,
+	computeCompletionUsage,
+	GGUF_KEYS,
+	LEARN_PROVIDER_SAMPLER,
 } from '@src/core'
 import type { JudgeRequest } from '@orkestrel/agent'
 import { isJudgeError } from '@orkestrel/agent'
@@ -270,6 +277,11 @@ import {
 	createBackboneOptions,
 	createInertHost,
 	JINJA_TRIMS,
+	buildProviderChatBase,
+	GENERATION_CHAT_PROMPT,
+	PROVIDER_ADMISSIONS,
+	PROVIDER_MESSAGES,
+	PROVIDER_REFUSALS,
 } from '../../setup.js'
 import { seededRandom } from '@orkestrel/contract'
 import {
@@ -3981,5 +3993,156 @@ describe('Jinja values', () => {
 		expect(findJinjaName(frames, 'missing')).toBeUndefined()
 		expect(findJinjaName(bindJinjaName([], 'turn', 2), 'turn')).toBe(2)
 		expect(outer.get('x')).toBe('outer')
+	})
+})
+
+describe('resolveProviderSampler', () => {
+	it("defaults each key to Ollama's temperature 0.8, top-k 40, and top-p 0.9 on its own, and leaves an absent seed absent", () => {
+		expect(LEARN_PROVIDER_SAMPLER).toStrictEqual({ temperature: 0.8, topK: 40, topP: 0.9 })
+		expect(resolveProviderSampler()).toStrictEqual({ temperature: 0.8, topK: 40, topP: 0.9 })
+		expect(resolveProviderSampler({})).toStrictEqual({ temperature: 0.8, topK: 40, topP: 0.9 })
+		expect(resolveProviderSampler({ seed: 7 })).toStrictEqual({
+			temperature: 0.8,
+			topK: 40,
+			topP: 0.9,
+			seed: 7,
+		})
+		expect(resolveProviderSampler({ temperature: 0, seed: 0 })).toStrictEqual({
+			temperature: 0,
+			topK: 40,
+			topP: 0.9,
+			seed: 0,
+		})
+		const given = Object.freeze({ temperature: 1.2, topK: 5, topP: 0.5, seed: 3 })
+		expect(resolveProviderSampler(given)).toStrictEqual(given)
+		expect('seed' in resolveProviderSampler({ topK: 1 })).toBe(false)
+	})
+})
+
+describe('checkProviderOptions', () => {
+	it('passes an absent or positive integer limit and stop strings of at least one well-formed character', () => {
+		for (const options of [
+			{},
+			{ limit: 1 },
+			{ stop: [] },
+			{ limit: 256, stop: ['\n\n', 'User:'] },
+		]) {
+			expect(() => checkProviderOptions(options)).not.toThrow()
+		}
+	})
+
+	it('refuses a limit that is no positive integer and each empty or ill-formed stop string with ARGUMENT, naming every fault in one refusal', () => {
+		for (const limit of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+			const error = captureError(() => checkProviderOptions({ limit }))
+			expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
+				'ARGUMENT',
+				{ limit },
+			])
+		}
+		const stops = captureError(() =>
+			checkProviderOptions({ stop: ['', 'User:', String.fromCodePoint(0xd800)] }),
+		)
+		expect(isLearnError(stops) && [stops.code, stops.context]).toStrictEqual([
+			'ARGUMENT',
+			{ stop: [0, 2] },
+		])
+		const both = captureError(() => checkProviderOptions({ limit: 0, stop: [''] }))
+		expect(isLearnError(both) && [both.code, both.context, both.message]).toStrictEqual([
+			'ARGUMENT',
+			{ limit: 0, stop: [0] },
+			'A learn provider refuses its options: its limit is 0, not a positive integer; its stop strings 0, "", are not strings of at least one character in well-formed UTF-16.',
+		])
+	})
+})
+
+describe('encodeProviderPrompt', () => {
+	const plain = createTokenizer(readGGUFHeader(buildTinyChatBase()).metadata)
+	const prepending = createTokenizer(
+		readGGUFHeader(
+			buildProviderChatBase(new Map([[GGUF_KEYS.prepend, { encoding: 'bool', value: true }]])),
+		).metadata,
+	)
+
+	it('keeps one leading beginning-of-sequence id where the tokenizer prepends one and the text opens with its text', () => {
+		const encoded = plain.encode(GENERATION_CHAT_PROMPT)
+		expect(prepending.encode(GENERATION_CHAT_PROMPT)).toStrictEqual([264, ...encoded])
+		expect(encodeProviderPrompt(prepending, GENERATION_CHAT_PROMPT)).toStrictEqual(encoded)
+		expect(encodeProviderPrompt(prepending, '<|im_start|><|im_start|>hi')).toStrictEqual([
+			264,
+			264,
+			...plain.encode('hi'),
+		])
+	})
+
+	it('keeps the prepended id before text that does not open with it, and adds none where the tokenizer prepends none', () => {
+		expect(encodeProviderPrompt(prepending, 'hi')).toStrictEqual([264, ...plain.encode('hi')])
+		expect(encodeProviderPrompt(prepending, '')).toStrictEqual([264])
+		expect(encodeProviderPrompt(plain, GENERATION_CHAT_PROMPT)).toStrictEqual(
+			plain.encode(GENERATION_CHAT_PROMPT),
+		)
+		expect(encodeProviderPrompt(plain, '<|im_start|><|im_start|>hi')).toStrictEqual([
+			264,
+			264,
+			...plain.encode('hi'),
+		])
+		expect(encodeProviderPrompt(plain, '')).toStrictEqual([])
+	})
+})
+
+describe('checkProviderRequest', () => {
+	it.each(PROVIDER_REFUSALS)(
+		'refuses %s with ARGUMENT, named in its context',
+		(_name, request, context) => {
+			const error = captureError(() =>
+				checkProviderRequest(request.messages, request.tools, request.options),
+			)
+			expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
+				'ARGUMENT',
+				context,
+			])
+		},
+	)
+
+	it.each(PROVIDER_ADMISSIONS)('admits %s', (_name, request) => {
+		expect(() =>
+			checkProviderRequest(request.messages, request.tools, request.options),
+		).not.toThrow()
+	})
+
+	it('names every refused field in one message, quoting each name and id', () => {
+		const error = captureError(() =>
+			checkProviderRequest(
+				[{ id: 'm"1', role: 'user', content: 'hi', images: ['aGk='] }],
+				[{ name: 'lookup_order' }],
+				{ schema: { type: 'object' }, think: true },
+			),
+		)
+		expect(isLearnError(error) && error.message).toBe(
+			'A learn provider generates plain text and refuses its request: tools advertises "lookup_order", and learn calls no tool; options.schema asks for constrained decoding, which learn does not run; options.think is true, and learn separates no reasoning; the messages "m\\"1" carry images, which learn does not read. Send it without them.',
+		)
+		expect(() => checkProviderRequest(PROVIDER_MESSAGES)).not.toThrow()
+	})
+})
+
+describe('computeCompletionUsage', () => {
+	it('counts the prompt, every yielded token, and an end draw, and sums them', () => {
+		expect(computeCompletionUsage(21, 3, 'end')).toStrictEqual({
+			prompt: 21,
+			completion: 4,
+			total: 25,
+		})
+		expect(computeCompletionUsage(21, 0, 'end')).toStrictEqual({
+			prompt: 21,
+			completion: 1,
+			total: 22,
+		})
+		for (const reason of ['limit', 'context', undefined] as const) {
+			expect(computeCompletionUsage(21, 3, reason)).toStrictEqual({
+				prompt: 21,
+				completion: 3,
+				total: 24,
+			})
+		}
+		expect(computeCompletionUsage(0, 0)).toStrictEqual({ prompt: 0, completion: 0, total: 0 })
 	})
 })

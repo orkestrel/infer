@@ -107,6 +107,13 @@ import {
 	HOSTILE_LAYERS,
 	MERGE_ALPHABETS,
 	mergeByRescan,
+	buildProviderChatBase,
+	collectProviderStream,
+	PROVIDER_ADMISSIONS,
+	PROVIDER_CASES,
+	PROVIDER_MESSAGES,
+	PROVIDER_REFUSALS,
+	PROVIDER_STREAMS,
 } from './setup.js'
 import type { AttendCommand, GateCommand, MultiplyCommand } from '@src/core'
 import { createSerialExecutor } from '@src/core'
@@ -120,7 +127,10 @@ import {
 	computeSharedPrefix,
 	CONTROL_SLOTS,
 	createBackbone,
+	createChatTemplate,
+	createLearnProvider,
 	createTokenizer,
+	GGUF_KEYS,
 	digestBytes,
 	KERNEL_PROGRAM,
 	MemorySource,
@@ -1061,6 +1071,92 @@ describe('setup completion and generation fixtures', () => {
 			const generation = backbone.generate(backbone.tokenizer.encode('hello world'), { limit: 3 })
 			expect(await collectGeneration(generation)).toStrictEqual([[49, 3, 49], 'limit'])
 			expect(await generation.next()).toStrictEqual({ done: true, value: undefined })
+		} finally {
+			await backbone.destroy()
+		}
+	})
+})
+
+describe('setup provider fixtures', () => {
+	it('builds the tiny chat base with metadata entries replaced and nothing else changed', () => {
+		const chat = buildTinyChatBase()
+		expect(buildProviderChatBase(new Map())).toStrictEqual(chat)
+		const prepend = buildProviderChatBase(
+			new Map([[GGUF_KEYS.prepend, { encoding: 'bool', value: true }]]),
+		)
+		const [before, after] = [chat, prepend].map((bytes) => readGGUFHeader(bytes))
+		expect(after?.metadata.get(GGUF_KEYS.prepend)).toStrictEqual({ encoding: 'bool', value: true })
+		expect(before?.metadata.get(GGUF_KEYS.prepend)).toStrictEqual({
+			encoding: 'bool',
+			value: false,
+		})
+		expect([...(after?.metadata.keys() ?? [])]).toStrictEqual([...(before?.metadata.keys() ?? [])])
+		expect(after?.tensors).toStrictEqual(before?.tensors)
+		expect(prepend.subarray(after?.offset)).toStrictEqual(chat.subarray(before?.offset))
+	})
+
+	it('renders its messages through the chat base template as the generation chat prompt, and lists one case per reason', () => {
+		expect(
+			createChatTemplate({
+				source: CHAT_BASE_TEMPLATE,
+				bosToken: '<|im_start|>',
+				eosToken: '<|im_end|>',
+			}).render(PROVIDER_MESSAGES, { addGenerationPrompt: true }),
+		).toBe(GENERATION_CHAT_PROMPT)
+		expect(PROVIDER_CASES.map((entry) => entry.reason)).toStrictEqual([
+			'end',
+			'limit',
+			'context',
+			'stop',
+		])
+		expect(
+			PROVIDER_CASES.every(
+				(entry) =>
+					entry.deltas.join('') === entry.result.content && entry.result.usage?.prompt === 21,
+			),
+		).toBe(true)
+		expect(PROVIDER_STREAMS.map(([name]) => name)).toStrictEqual(['greedily', 'under a seed'])
+	})
+
+	it('lists refusals that each name their fields, one for every field together, and admissions that ask for nothing', () => {
+		expect(new Set(PROVIDER_REFUSALS.map(([name]) => name)).size).toBe(PROVIDER_REFUSALS.length)
+		expect(
+			PROVIDER_REFUSALS.slice(0, -1).flatMap(([, , context]) => Object.keys(context)),
+		).toStrictEqual(['tools', 'schema', 'images', 'calls', 'think'])
+		expect(Object.keys(PROVIDER_REFUSALS.at(-1)?.[2] ?? {}).toSorted()).toStrictEqual([
+			'calls',
+			'images',
+			'schema',
+			'think',
+			'tools',
+		])
+		expect(PROVIDER_ADMISSIONS.map(([name]) => name)).toStrictEqual([
+			'an empty tools list',
+			'think set to false',
+			'empty images and calls',
+		])
+	})
+
+	it('collects every delta a provider stream yields and the result it returns', async () => {
+		const backbone = await createBackbone(new MemorySource(buildTinyChatBase()), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 32,
+		})
+		try {
+			const stream = createLearnProvider({
+				backbone,
+				sampler: { temperature: 0 },
+				limit: 2,
+			}).stream(PROVIDER_MESSAGES, new AbortController().signal)
+			expect(await collectProviderStream(stream)).toStrictEqual([
+				[
+					{ channel: 'content', text: '\n' },
+					{ channel: 'content', text: '\n' },
+				],
+				{ content: '\n\n', usage: { prompt: 21, completion: 2, total: 23 }, truncated: true },
+			])
+			expect(await stream.next()).toStrictEqual({ done: true, value: undefined })
 		} finally {
 			await backbone.destroy()
 		}

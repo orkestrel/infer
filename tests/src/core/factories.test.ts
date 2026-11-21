@@ -9,6 +9,7 @@ import {
 	createBackbone,
 	createHead,
 	createLearnJudge,
+	createLearnProvider,
 	createSampler,
 	createTokenizer,
 	createSerialExecutor,
@@ -18,6 +19,7 @@ import {
 	isLearnError,
 	isSeed,
 	LearnJudge,
+	LearnProvider,
 	MemorySource,
 	readGGUFHeader,
 	Sampler,
@@ -433,5 +435,39 @@ describe('createChatTemplate', () => {
 		])
 		const argument = captureError(() => Reflect.apply(createChatTemplate, undefined, ['{{ x }}']))
 		expect(isLearnError(argument) && argument.code).toBe('ARGUMENT')
+	})
+})
+
+describe('createLearnProvider', () => {
+	it('creates a learn provider over a backbone that names its model by the base digest', async () => {
+		const backbone = await createBackbone(new MemorySource(buildTinyChatBase()), {
+			executor: new SerialExecutor(),
+			limit: 32,
+		})
+		onTestFinished(() => backbone.destroy())
+		const provider = createLearnProvider({ backbone, sampler: { temperature: 0 }, limit: 2 })
+		expect(provider).toBeInstanceOf(LearnProvider)
+		expect(provider.model).toBe(`learn:${backbone.digest}`)
+		expect(
+			await provider.generate(
+				[{ id: 'm1', role: 'user', content: 'hi' }],
+				AbortSignal.timeout(MAX_TIMEOUT_MS),
+			),
+		).toMatchObject({ usage: { prompt: 21, completion: 2, total: 23 }, truncated: true })
+	})
+
+	it('refuses as the constructor does', async () => {
+		const backbone = await createBackbone(new MemorySource(buildTinyBase()), {
+			executor: new SerialExecutor(),
+			limit: 12,
+		})
+		onTestFinished(() => backbone.destroy())
+		const format = captureError(() => createLearnProvider({ backbone }))
+		expect(isLearnError(format) && format.code).toBe('FORMAT')
+		const argument = captureError(() => createLearnProvider({ backbone, limit: 0 }))
+		expect(isLearnError(argument) && [argument.code, argument.context]).toStrictEqual([
+			'ARGUMENT',
+			{ limit: 0 },
+		])
 	})
 })

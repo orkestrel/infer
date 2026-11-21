@@ -1,5 +1,13 @@
 import type { AnyFunction } from '@orkestrel/contract'
-import type { JudgeAnswer, JudgeQuestion, JudgeRequest, Message } from '@orkestrel/agent'
+import type {
+	JudgeAnswer,
+	JudgeQuestion,
+	JudgeRequest,
+	Message,
+	ProviderRequest,
+	ProviderResult,
+	ProviderStreamOptions,
+} from '@orkestrel/agent'
 import {
 	collectQuestionKeys,
 	copyJSON,
@@ -37,6 +45,7 @@ import type {
 	HeadRecord,
 	HeadWeights,
 	LearnErrorContext,
+	LearnProviderOptions,
 	MemoryLayout,
 	MultiplyCommand,
 	SamplerOptions,
@@ -119,6 +128,7 @@ import {
 	KERNEL_GROUP,
 	KERNEL_PAGES,
 	KERNEL_TILE,
+	LEARN_PROVIDER_SAMPLER,
 	LITTLE_ENDIAN,
 	MEMORY_ALIGNMENT,
 	MULTIPLY_LOCALS,
@@ -7365,4 +7375,207 @@ export function bindJinjaName(
 ): ChatTemplateScope {
 	const inner = frames.at(-1) ?? new Map<string, ChatTemplateValue>()
 	return [...frames.slice(0, -1), new Map([...inner, [name, value]])]
+}
+
+/**
+ * Resolves the sampler options a learn provider builds each call's sampler from: each key the
+ * options set, and the `LEARN_PROVIDER_SAMPLER` value of each other key.
+ *
+ * @remarks
+ * Each key defaults on its own, so a set `seed` keeps the default temperature, top-k, and top-p. An
+ * absent `seed` stays absent, so each call's sampler draws its own.
+ *
+ * @param options - The provider's sampler options
+ * @returns The effective sampler options
+ *
+ * @example
+ * ```ts
+ * resolveProviderSampler({ seed: 7 }) // { temperature: 0.8, topK: 40, topP: 0.9, seed: 7 }
+ * ```
+ */
+export function resolveProviderSampler(options: SamplerOptions = {}): SamplerOptions {
+	return {
+		temperature: options.temperature ?? LEARN_PROVIDER_SAMPLER.temperature,
+		topK: options.topK ?? LEARN_PROVIDER_SAMPLER.topK,
+		topP: options.topP ?? LEARN_PROVIDER_SAMPLER.topP,
+		...(options.seed === undefined ? {} : { seed: options.seed }),
+	}
+}
+
+/**
+ * Refuses a learn provider's token cap and stop strings with the `ARGUMENT` code, naming every fault
+ * in one refusal.
+ *
+ * @remarks
+ * `limit` is absent or a positive integer. Each stop string holds at least one character and is
+ * well-formed UTF-16, as `buildCompletion` admits it. The error's `context` holds `limit`, the
+ * option's value, when it is faulty, and `stop`, the index of each faulty stop string. The provider's
+ * sampler options are `checkSamplerOptions`'s to refuse.
+ *
+ * @param options - The provider's token cap and stop strings
+ *
+ * @example
+ * ```ts
+ * checkProviderOptions({ limit: 0, stop: [''] }) // throws a LearnError with the ARGUMENT code
+ * ```
+ */
+export function checkProviderOptions(options: Pick<LearnProviderOptions, 'limit' | 'stop'>): void {
+	const stops = options.stop ?? []
+	const indices = stops.flatMap((stop, index) =>
+		stop.length === 0 || !stop.isWellFormed() ? [index] : [],
+	)
+	const faults = (
+		[
+			[
+				'limit',
+				options.limit,
+				options.limit === undefined || isPositiveInteger(options.limit),
+				`its limit is ${isNumber(options.limit) ? String(options.limit) : `of type ${typeof options.limit}`}, not a positive integer`,
+			],
+			[
+				'stop',
+				indices,
+				indices.length === 0,
+				`its stop strings ${indices.map((index) => `${index}, ${renderQuoted(stops[index] ?? '')},`).join(' and ')} are not strings of at least one character in well-formed UTF-16`,
+			],
+		] as const
+	).filter(([, , valid]) => !valid)
+	if (faults.length === 0) return
+	throw new LearnError(
+		`A learn provider refuses its options: ${faults.map(([, , , fault]) => fault).join('; ')}.`,
+		{ code: 'ARGUMENT', context: Object.fromEntries(faults.map(([key, value]) => [key, value])) },
+	)
+}
+
+/**
+ * Encodes a learn provider's rendered prompt with the base file's tokenizer, keeping exactly one
+ * leading beginning-of-sequence token where the tokenizer prepends one.
+ *
+ * @remarks
+ * The tokenizer prepends its `begin` id when the base file's `add_bos_token` holds, which
+ * `encode('')` reads as that one id. A chat template that writes `bos_token` itself at the start of
+ * its text then encodes to a second leading `begin`, and this drops that second copy. Where the
+ * tokenizer prepends nothing, the prompt keeps every token its text encodes to, a leading `begin` the
+ * template wrote included.
+ *
+ * @param tokenizer - The base file's tokenizer
+ * @param text - The rendered prompt
+ * @returns The prompt's token ids
+ *
+ * @example
+ * ```ts
+ * encodeProviderPrompt(tokenizer, '<|im_start|>user\nhi<|im_end|>\n') // one leading begin id where it prepends one
+ * ```
+ */
+export function encodeProviderPrompt(
+	tokenizer: TokenizerInterface,
+	text: string,
+): readonly number[] {
+	const tokens = tokenizer.encode(text)
+	const prefix = tokenizer.encode('')
+	return prefix.length === 1 && tokens[0] === prefix[0] && tokens[1] === prefix[0]
+		? tokens.slice(1)
+		: tokens
+}
+
+/**
+ * Refuses a provider request that asks for more than plain text generation, with the `ARGUMENT`
+ * code, naming every refused field in one refusal.
+ *
+ * @remarks
+ * A learn provider renders no tool, decodes under no schema, reads no image, replays no tool call,
+ * and separates no reasoning. So it refuses a non-empty `tools`, an `options.schema`, an
+ * `options.think` of `true`, and every message whose `images` or `calls` holds an entry. An empty
+ * list and a `think` of `false` ask for nothing, and pass. The error's `context` holds `tools`, the
+ * advertised tool names; `schema` and `think`, each `true`; and `images` and `calls`, the ids of the
+ * messages that carry them.
+ *
+ * @param messages - The conversation
+ * @param tools - The tools the request advertises, if any
+ * @param options - The request's per-call options, if any
+ *
+ * @example
+ * ```ts
+ * checkProviderRequest([{ id: 'm1', role: 'user', content: 'Hi' }], undefined, { think: true }) // throws a LearnError with the ARGUMENT code
+ * ```
+ */
+export function checkProviderRequest(
+	messages: readonly Message[],
+	tools?: ProviderRequest['tools'],
+	options?: ProviderStreamOptions,
+): void {
+	const names = (tools ?? []).map((tool) => tool.name)
+	const images = messages.flatMap((message) =>
+		(message.images?.length ?? 0) > 0 ? [message.id] : [],
+	)
+	const calls = messages.flatMap((message) =>
+		(message.calls?.length ?? 0) > 0 ? [message.id] : [],
+	)
+	const faults = (
+		[
+			[
+				'tools',
+				names,
+				names.length === 0,
+				`tools advertises ${names.map((name) => renderQuoted(name)).join(', ')}, and learn calls no tool`,
+			],
+			[
+				'schema',
+				true,
+				options?.schema === undefined,
+				'options.schema asks for constrained decoding, which learn does not run',
+			],
+			[
+				'think',
+				true,
+				options?.think !== true,
+				'options.think is true, and learn separates no reasoning',
+			],
+			[
+				'images',
+				images,
+				images.length === 0,
+				`the messages ${images.map((id) => renderQuoted(id)).join(', ')} carry images, which learn does not read`,
+			],
+			[
+				'calls',
+				calls,
+				calls.length === 0,
+				`the messages ${calls.map((id) => renderQuoted(id)).join(', ')} carry tool calls, which learn does not replay`,
+			],
+		] as const
+	).filter(([, , valid]) => !valid)
+	if (faults.length === 0) return
+	throw new LearnError(
+		`A learn provider generates plain text and refuses its request: ${faults.map(([, , , fault]) => fault).join('; ')}. Send it without them.`,
+		{ code: 'ARGUMENT', context: Object.fromEntries(faults.map(([key, value]) => [key, value])) },
+	)
+}
+
+/**
+ * Computes the token usage of one learn provider call: the prompt's tokens, and the generated tokens
+ * with an end-of-generation draw counted.
+ *
+ * @remarks
+ * A generation never yields the end-of-generation token it draws, yet that draw costs a forward, so
+ * `completion` counts it when `reason` is `end`, as Ollama's `eval_count` does. `total` is the sum
+ * of `prompt` and `completion`.
+ *
+ * @param prompt - The prompt's token count
+ * @param tokens - The count of tokens the generation yielded
+ * @param reason - Why the generation ended, or undefined while it runs or after a stop string
+ * @returns The usage
+ *
+ * @example
+ * ```ts
+ * computeCompletionUsage(12, 3, 'end') // { prompt: 12, completion: 4, total: 16 }
+ * ```
+ */
+export function computeCompletionUsage(
+	prompt: number,
+	tokens: number,
+	reason?: GenerationReason,
+): NonNullable<ProviderResult['usage']> {
+	const completion = reason === 'end' ? tokens + 1 : tokens
+	return { prompt, completion, total: prompt + completion }
 }

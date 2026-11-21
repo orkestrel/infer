@@ -1,4 +1,4 @@
-import type { JudgeInterface } from '@orkestrel/agent'
+import type { JudgeInterface, ProviderInterface } from '@orkestrel/agent'
 import type { TimeoutInterface } from '@orkestrel/timeout'
 import type {
 	BackboneInput,
@@ -12,6 +12,7 @@ import type {
 	HeadInput,
 	HeadInterface,
 	LearnJudgeOptions,
+	LearnProviderOptions,
 	SamplerInterface,
 	SamplerOptions,
 	ThreadHostInterface,
@@ -57,6 +58,7 @@ import { SerialExecutor } from './executors/SerialExecutor.js'
 import { ThreadExecutor } from './executors/ThreadExecutor.js'
 import { Head } from './heads/Head.js'
 import { LearnJudge } from './judges/LearnJudge.js'
+import { LearnProvider } from './providers/LearnProvider.js'
 import { Sampler } from './samplers/Sampler.js'
 import { Tokenizer } from './tokenizers/Tokenizer.js'
 
@@ -421,4 +423,26 @@ export function createLearnJudge(options: LearnJudgeOptions): JudgeInterface {
  */
 export function createChatTemplate(options: ChatTemplateOptions): ChatTemplateInterface {
 	return new ChatTemplate(options)
+}
+
+/**
+ * Creates a learn provider that generates assistant turns with a backbone, behind
+ * `ProviderInterface`.
+ *
+ * @remarks
+ * Throws as the `LearnProvider` constructor states: with the `ARGUMENT` code for sampler options, a
+ * token cap, or stop strings it refuses, and with the `FORMAT` code for a base that carries no chat
+ * template or one the subset does not admit.
+ *
+ * @param options - The provider's id, name, backbone, sampler options, token cap, and stop strings
+ * @returns The provider
+ *
+ * @example
+ * ```ts
+ * const agent = createAgent(createLearnProvider({ backbone, sampler: { seed: 7 }, limit: 64 }))
+ * const result = await agent.generate({ prompt: { content: 'Where is my refund?' } })
+ * ```
+ */
+export function createLearnProvider(options: LearnProviderOptions): ProviderInterface {
+	return new LearnProvider(options)
 }

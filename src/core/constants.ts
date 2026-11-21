@@ -1252,6 +1252,30 @@ export const LEARN_JUDGE_NAME = 'learn'
 export const LEARN_MODEL_PREFIX = 'learn:'
 
 /**
+ * Holds the display name a learn provider takes when its options name none.
+ *
+ * @example
+ * ```ts
+ * LEARN_PROVIDER_NAME // 'learn'
+ * ```
+ */
+export const LEARN_PROVIDER_NAME = 'learn'
+
+/**
+ * Holds the sampler options a learn provider takes for each key its options leave out: a
+ * temperature of 0.8, a top-k of 40, and a top-p of 0.9.
+ *
+ * @remarks
+ * Each value mirrors the default Ollama gives its `temperature`, `top_k`, and `top_p` options.
+ *
+ * @example
+ * ```ts
+ * LEARN_PROVIDER_SAMPLER.topK // 40
+ * ```
+ */
+export const LEARN_PROVIDER_SAMPLER = Object.freeze({ temperature: 0.8, topK: 40, topP: 0.9 })
+
+/**
  * Holds the deepest a compiled chat template's tree nests: blocks, expressions, and parentheses.
  *
  * @remarks

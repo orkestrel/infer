@@ -10,6 +10,7 @@ import type {
 	GGUFValue,
 	HeadRecord,
 	HeadWeights,
+	LearnProviderOptions,
 	Architecture,
 	ExecutorContext,
 	ExecutorInterface,
@@ -25,7 +26,13 @@ import type {
 	ThreadSetup,
 	TokenizerInterface,
 } from '@src/core'
-import type { JudgeQuestion, Message } from '@orkestrel/agent'
+import type {
+	JudgeQuestion,
+	Message,
+	ProviderDelta,
+	ProviderRequest,
+	ProviderResult,
+} from '@orkestrel/agent'
 import type { RecorderInterface } from '@orkestrel/test'
 import {
 	buildByteTable,
@@ -3980,3 +3987,198 @@ export const JINJA_TRIMS: ReadonlyArray<
 	['Hi\u{feff}', '}}', '{%-', 'Hi\u{feff}'],
 	['\n\t \n x', '-%}', '{%', 'x'],
 ])
+
+/**
+ * Holds the conversation the provider proofs send: one user turn of `hi`, which `CHAT_BASE_TEMPLATE`
+ * renders with its generation prompt as `GENERATION_CHAT_PROMPT`, 21 tokens on the tiny chat base.
+ */
+export const PROVIDER_MESSAGES: readonly Message[] = Object.freeze([
+	{ id: 'm1', role: 'user', content: 'hi' },
+])
+
+/**
+ * Builds the tiny chat base of `buildTinyChatBase` with metadata entries replaced and nothing else
+ * changed, such as `GGUF_KEYS.prepend` set so its tokenizer prepends `<|im_start|>`, or
+ * `GGUF_KEYS.template` set to another chat template.
+ *
+ * @param changes - The metadata entries to replace or add, by key
+ * @returns The base file's bytes
+ */
+export function buildProviderChatBase(
+	changes: ReadonlyMap<string, GGUFValue>,
+): Uint8Array<ArrayBuffer> {
+	const base = buildTinyChatBase()
+	const header = readGGUFHeader(base)
+	return buildGGUF(
+		new Map<string, GGUFValue>([...header.metadata, ...changes]),
+		header.tensors,
+		base.subarray(header.offset),
+	)
+}
+
+/**
+ * Lists the agent proofs on the tiny chat base at a limit of 32, each filling the limit: greedily,
+ * and under seed 7 at the provider's default temperature, top-k, and top-p. Each row holds the
+ * provider's sampler options, then the options of a sampler that draws the same tokens through the
+ * backbone alone.
+ */
+export const PROVIDER_STREAMS: ReadonlyArray<
+	readonly [name: string, sampler: SamplerOptions, draws: SamplerOptions]
+> = Object.freeze([
+	['greedily', { temperature: 0 }, { temperature: 0 }],
+	['under a seed', { seed: 7 }, { temperature: 0.8, topK: 40, topP: 0.9, seed: 7 }],
+])
+
+/**
+ * Describes one provider proof on the tiny chat base in the strict mode: the reason its text ends,
+ * the backbone's limit, the provider's sampler, cap, and stop strings, and the deltas and the result
+ * the provider streams for `PROVIDER_MESSAGES`, as a probe read them on 2026-11-20.
+ */
+export interface ProviderCase {
+	readonly reason: CompletionReason
+	readonly context: number
+	readonly options: Omit<LearnProviderOptions, 'backbone'>
+	readonly deltas: readonly string[]
+	readonly result: ProviderResult
+}
+
+/**
+ * Lists the provider proofs, one per reason a text ends: `end` on `<|im_end|>` after three tokens, as
+ * `GENERATION_CASES` reads it, whose last byte begins a UTF-8 sequence no token finishes; `limit` at a
+ * cap of 2; `context` at a backbone limit of 24, 3 tokens past the prompt; and `stop` on `\n"`, whose
+ * first character is held back until the third token completes it. A greedy call yields `\n`, `\n`,
+ * and `"` first.
+ */
+export const PROVIDER_CASES: readonly ProviderCase[] = Object.freeze([
+	{
+		reason: 'end',
+		context: 32,
+		options: { sampler: { temperature: 2, seed: 14, topK: 266, topP: 1 } },
+		deltas: ['<', "'", String.fromCodePoint(0xfffd)],
+		result: {
+			content: `<'${String.fromCodePoint(0xfffd)}`,
+			usage: { prompt: 21, completion: 4, total: 25 },
+		},
+	},
+	{
+		reason: 'limit',
+		context: 32,
+		options: { sampler: { temperature: 0 }, limit: 2 },
+		deltas: ['\n', '\n'],
+		result: { content: '\n\n', usage: { prompt: 21, completion: 2, total: 23 }, truncated: true },
+	},
+	{
+		reason: 'context',
+		context: 24,
+		options: { sampler: { temperature: 0 } },
+		deltas: ['\n', '\n', '"'],
+		result: { content: '\n\n"', usage: { prompt: 21, completion: 3, total: 24 }, truncated: true },
+	},
+	{
+		reason: 'stop',
+		context: 32,
+		options: { sampler: { temperature: 0 }, stop: ['\n"'] },
+		deltas: ['\n'],
+		result: { content: '\n', usage: { prompt: 21, completion: 3, total: 24 } },
+	},
+])
+
+/**
+ * Lists the requests a learn provider refuses, each with the `context` its refusal carries:
+ * advertised tools, a schema, a message carrying images, a message carrying tool calls, a `think`
+ * of `true`, and every one of them in one request.
+ */
+export const PROVIDER_REFUSALS: ReadonlyArray<
+	readonly [name: string, request: ProviderRequest, context: Readonly<Record<string, unknown>>]
+> = Object.freeze([
+	[
+		'advertised tools',
+		{
+			messages: PROVIDER_MESSAGES,
+			tools: [{ name: 'lookup_order', description: 'Looks up an order by its number.' }],
+		},
+		{ tools: ['lookup_order'] },
+	],
+	[
+		'a schema',
+		{ messages: PROVIDER_MESSAGES, options: { schema: { type: 'object' } } },
+		{ schema: true },
+	],
+	[
+		'a message carrying images',
+		{ messages: [{ id: 'm1', role: 'user', content: 'hi', images: ['aGk='] }] },
+		{ images: ['m1'] },
+	],
+	[
+		'a message carrying tool calls',
+		{
+			messages: [
+				...PROVIDER_MESSAGES,
+				{
+					id: 'm2',
+					role: 'assistant',
+					content: '',
+					calls: [{ id: 'call-1', name: 'lookup_order', arguments: { order: 'BW-20931' } }],
+				},
+				{ id: 'm3', role: 'tool', content: 'Shipped.', call: 'call-1' },
+			],
+		},
+		{ calls: ['m2'] },
+	],
+	['think set to true', { messages: PROVIDER_MESSAGES, options: { think: true } }, { think: true }],
+	[
+		'every refused field at once',
+		{
+			messages: [
+				{ id: 'm1', role: 'user', content: 'hi', images: ['aGk='] },
+				{
+					id: 'm2',
+					role: 'assistant',
+					content: '',
+					calls: [{ id: 'call-1', name: 'lookup_order', arguments: {} }],
+				},
+			],
+			tools: [{ name: 'lookup_order' }, { name: 'refund_order' }],
+			options: { think: true, schema: { type: 'object' } },
+		},
+		{
+			tools: ['lookup_order', 'refund_order'],
+			schema: true,
+			think: true,
+			images: ['m1'],
+			calls: ['m2'],
+		},
+	],
+])
+
+/**
+ * Lists the requests a learn provider admits beside its refusals, each asking for nothing it
+ * refuses: an empty tools list, a `think` of `false`, and a message whose images and calls are empty.
+ */
+export const PROVIDER_ADMISSIONS: ReadonlyArray<readonly [name: string, request: ProviderRequest]> =
+	Object.freeze([
+		['an empty tools list', { messages: PROVIDER_MESSAGES, tools: [] }],
+		['think set to false', { messages: PROVIDER_MESSAGES, options: { think: false } }],
+		[
+			'empty images and calls',
+			{ messages: [{ id: 'm1', role: 'user', content: 'hi', images: [], calls: [] }] },
+		],
+	])
+
+/**
+ * Collects every delta a provider stream yields and the result it returns, calling `next` until it
+ * is done.
+ *
+ * @param stream - The provider stream
+ * @returns The yielded deltas, in order, and the result
+ */
+export async function collectProviderStream(
+	stream: AsyncGenerator<ProviderDelta, ProviderResult>,
+): Promise<readonly [deltas: readonly ProviderDelta[], result: ProviderResult]> {
+	const deltas: ProviderDelta[] = []
+	for (;;) {
+		const step = await stream.next()
+		if (step.done === true) return [deltas, step.value]
+		deltas.push(step.value)
+	}
+}

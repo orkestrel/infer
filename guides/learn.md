@@ -147,6 +147,73 @@ const probabilities = head.predict(feature)
 probabilities.length === head.record.labels.length // true
 ```
 
+## Generate text
+
+`LearnProvider` implements `ProviderInterface` from `@orkestrel/agent` over a backbone whose base
+file carries a chat template, and `createLearnProvider` returns one. The following fence streams a
+reply through `createAgent` with its default options, where `CHAT_BYTES` stands for the bytes of a
+base file that carries a chat template:
+
+```ts
+import { createAgent } from '@orkestrel/agent'
+import {
+	createBackbone,
+	createLearnProvider,
+	createSerialExecutor,
+	MemorySource,
+} from '@orkestrel/learn'
+
+const backbone = await createBackbone(new MemorySource(CHAT_BYTES), {
+	executor: createSerialExecutor(),
+	strict: true,
+})
+try {
+	const provider = createLearnProvider({ backbone, sampler: { temperature: 0 }, limit: 16 })
+	const run = createAgent(provider).stream({ prompt: { content: 'Where is my refund?' } })
+	const deltas: string[] = []
+	for await (const chunk of run.events) {
+		if (chunk.category === 'token') deltas.push(chunk.content)
+	}
+	const result = await run.result
+	deltas.join('') === result.content // true
+	result.usage?.completion // 16, the cap the provider's limit sets
+	provider.model === `learn:${backbone.digest}` // true
+} finally {
+	await backbone.destroy()
+}
+```
+
+The provider's behavior, by concern:
+
+- **Rendering.** Each call renders the messages with the base's template and its generation
+  prompt, with the texts of the tokenizer's `begin` and `end` tokens as `bos_token` and
+  `eos_token`. Construction refuses a base that carries no template, or one the subset refuses,
+  with the `FORMAT` code.
+- **One beginning-of-sequence token.** Where the base file's `add_bos_token` holds, the tokenizer
+  prepends its `begin` token, and a template that writes `bos_token` at the start of its text would
+  double it; `encodeProviderPrompt` keeps one. Where it does not hold, the prompt holds what the
+  template wrote.
+- **Sampling.** Each call builds a fresh sampler from the `sampler` option, whose keys each default
+  on their own to Ollama's temperature 0.8, top-k 40, and top-p 0.9, as `LEARN_PROVIDER_SAMPLER`
+  holds them. A set `seed` repeats the same text on every call; without one, each call draws its
+  own seed.
+- **Text.** `stream` assembles the tokens' bytes through `buildCompletion` with the `stop` strings,
+  which the text excludes, and yields each settled piece of text as a `content` delta, so the
+  deltas join to the result's `content`. `generate` returns the result alone.
+- **Result.** `usage` counts the prompt's tokens and the generated ones, an end-of-generation draw
+  included, as Ollama's `eval_count` counts it. `truncated` is `true` when the text ended at the
+  provider's `limit` or at the backbone's `limit`, and absent otherwise.
+- **Refusals.** A request that advertises tools, sets `options.schema` or a `think` of `true`, or
+  carries a message with images or tool calls rejects with the `ARGUMENT` code before any forward,
+  with each refused field named in its `context`.
+- **Cancel.** A cancel through the call's signal throws a `ProviderAbortError` whose `partial`
+  holds the text the deltas carried and the usage so far, and the backbone's next call writes what a
+  fresh backbone writes.
+- **Identity.** `model` is `learn:` followed by the base digest.
+- **Control tokens in messages.** The tokenizer encodes control-token text inside a message, such
+  as `<|im_end|>`, as that control token, so a message can close its own turn. The provider escapes
+  none, so send it no untrusted text.
+
 ## The judge
 
 `LearnJudge` implements `JudgeInterface` in-process, and `createLearnJudge` returns one. Its
@@ -664,6 +731,8 @@ The implementing classes and the factories that create them, from
 | `ChatTemplate`         | class    | `new (options: ChatTemplateOptions) => ChatTemplateInterface`                       | Renders a conversation into prompt text with the chat template a base file carries, through learn's Jinja subset.                                           |
 | `createChatTemplate`   | function | `(options: ChatTemplateOptions) => ChatTemplateInterface`                           | Creates a chat template from the Jinja source a base file carries, behind `ChatTemplateInterface`.                                                          |
 | `compileChatTemplate`  | function | `(source: string) => readonly ChatTemplateStatement[]`                              | Compiles a chat template's Jinja source into its statements, as learn's Jinja subset admits it.                                                             |
+| `LearnProvider`        | class    | `new (options: LearnProviderOptions) => ProviderInterface`                          | Generates assistant turns with a frozen backbone, rendering each conversation with the chat template its base file carries.                                 |
+| `createLearnProvider`  | function | `(options: LearnProviderOptions) => ProviderInterface`                              | Creates a learn provider that generates assistant turns with a backbone, behind `ProviderInterface`.                                                        |
 
 ### GGUF constants
 
@@ -1063,6 +1132,21 @@ The generation's refusal and the text assembly a consumer runs over the generate
 | `computeStopHoldback` | function | `(text: string, stops: readonly string[]) => number`                                                         | Computes how many characters at the end of a text could still begin a stop string: the length of the longest tail that is a proper prefix of one of the stop strings. |
 | `buildCompletion`     | function | `(bytes: Uint8Array, stops: readonly string[], reason?: GenerationReason) => CompletionResult`               | Builds the completion text a generation's bytes settle into: their UTF-8 text up to the first stop string, short of what a later token could still change.            |
 
+### Provider helpers and defaults
+
+The provider's option and request refusals, its prompt encoding, its usage, and its defaults, from
+[`helpers.ts`](../src/core/helpers.ts) and [`constants.ts`](../src/core/constants.ts):
+
+| Name                     | Kind     | Signature                                                                                                   | Summary                                                                                                                                                              |
+| ------------------------ | -------- | ----------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `resolveProviderSampler` | function | `(options?: SamplerOptions) => SamplerOptions`                                                              | Resolves the sampler options a learn provider builds each call's sampler from: each key the options set, and the `LEARN_PROVIDER_SAMPLER` value of each other key.   |
+| `checkProviderOptions`   | function | `(options: Pick<LearnProviderOptions, 'limit' \| 'stop'>) => void`                                          | Refuses a learn provider's token cap and stop strings with the `ARGUMENT` code, naming every fault in one refusal.                                                   |
+| `encodeProviderPrompt`   | function | `(tokenizer: TokenizerInterface, text: string) => readonly number[]`                                        | Encodes a learn provider's rendered prompt with the base file's tokenizer, keeping exactly one leading beginning-of-sequence token where the tokenizer prepends one. |
+| `checkProviderRequest`   | function | `(messages: readonly Message[], tools?: ProviderRequest['tools'], options?: ProviderStreamOptions) => void` | Refuses a provider request that asks for more than plain text generation, with the `ARGUMENT` code, naming every refused field in one refusal.                       |
+| `computeCompletionUsage` | function | `(prompt: number, tokens: number, reason?: GenerationReason) => NonNullable<ProviderResult['usage']>`       | Computes the token usage of one learn provider call: the prompt's tokens, and the generated tokens with an end-of-generation draw counted.                           |
+| `LEARN_PROVIDER_NAME`    | const    | `"learn"`                                                                                                   | Holds the display name a learn provider takes when its options name none.                                                                                            |
+| `LEARN_PROVIDER_SAMPLER` | const    | `Readonly<{ temperature: 0.8; topK: 40; topP: 0.9; }>`                                                      | Holds the sampler options a learn provider takes for each key its options leave out: a temperature of 0.8, a top-k of 40, and a top-p of 0.9.                        |
+
 ### Sampling
 
 The sampler's steps, its option check and guards, and its limits, from
@@ -1422,6 +1506,13 @@ parts.length <= 8 // true
 | ------ | ---------------------- | ---------------------------------------------------------------------------------- |
 | `ask`  | `Promise<JudgeResult>` | Asks every question of the request about its state and returns the merged answers. |
 
+#### `LearnProvider`
+
+| Method     | Returns                                         | Summary                                                                          |
+| ---------- | ----------------------------------------------- | -------------------------------------------------------------------------------- |
+| `generate` | `Promise<ProviderResult>`                       | Generates one assistant turn and resolves the assembled result.                  |
+| `stream`   | `AsyncGenerator<ProviderDelta, ProviderResult>` | Streams one assistant turn as `content` deltas and returns the assembled result. |
+
 ## Tests
 
 The proofs behind this guide, by subject:
@@ -1448,6 +1539,9 @@ The proofs behind this guide, by subject:
   beside a program that never fails.
 - [`tests/src/core/judges/LearnJudge.test.ts`](../tests/src/core/judges/LearnJudge.test.ts): binding,
   refusal by key, the state limit, and abort with partial answers.
+- [`tests/src/core/providers/LearnProvider.test.ts`](../tests/src/core/providers/LearnProvider.test.ts):
+  a reply streamed through `createAgent`, each refusal, each reason's `truncated` and usage, a
+  cancel's partial text, and one beginning-of-sequence token.
 - [`tests/src/core/heads/Head.test.ts`](../tests/src/core/heads/Head.test.ts): the head readout
   against an independent reference.
 - [`tests/src/core/helpers.test.ts`](../tests/src/core/helpers.test.ts): the GGUF reader and builder,
@@ -1459,6 +1553,6 @@ The proofs behind this guide, by subject:
 
 ## See also
 
-The guides of the packages this one builds on: [`agent.md`](agent.md) for `JudgeInterface` and its
-errors, [`contract.md`](contract.md) for the head record contract, [`codec.md`](codec.md) for the
+The guides of the packages this one builds on: [`agent.md`](agent.md) for `JudgeInterface`,
+`ProviderInterface`, and their errors, [`contract.md`](contract.md) for the head record contract, [`codec.md`](codec.md) for the
 byte codings, and [`timeout.md`](timeout.md) for the deadline the thread hosts bound their start with.
