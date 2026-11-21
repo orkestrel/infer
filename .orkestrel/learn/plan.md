@@ -124,6 +124,8 @@ Each item is owned by learn unless named.
 | A browser gate on a real model | A browser project reads model files (item 5) |
 | Fast-mode identity across CPUs | A consumer claims it |
 | `ignore_eos`, and keeping control-token text in content from encoding as control tokens | A consumer asks, or feeds untrusted content |
+| A direct llama.cpp and Ollama speed benchmark on the same file. The comparison read from U10's recording: Ollama decodes about 100 tokens per second against learn's 36, and prefills about 1,400–1,900 against 280. Not run now, by the user's direction of 2026-11-21. | `ROADMAP.md` items 3 and 5 |
+| Keep BF16 weights in memory instead of widening them to F32. Decode is memory-bandwidth bound, so this halves the bytes each token reads. | `ROADMAP.md` item 3 (compressed files) or item 5 (full strength) |
 
 ## State
 
