@@ -164,7 +164,14 @@ Each item is owned by learn unless named.
 - **More round 1 folds:** U4 (`d8cbd04`) and `ctor` (`1234740`). The last integrated run, with the browser project, read 32 files, 1,496 passed and 2 skipped; the service tokenizer and import files 30 of 30; the guide check 30 of 30.
 - **Scaffold's rulings on § Options** (`394aa6956` and its follow-up): a factory that reads or derives keeps `create` and takes one primary input then one options object, an `AbortSignal` as its `signal` option. So `createHead(source, { backbone, signal })`, `createBackbone(source, { executor, ... })`, and `createFileSource(path, { signal })`, with train moved in the same change.
 - **2026-11-20, the user ruled every implementation class exported and public, fleet-wide** (`tenets.md`). Learn's parity `INTERNAL` list (`Backbone`, `WordMerge`) goes, and scaffold removes the intern clause from `architecture.md` § Barrel exports.
-- **Next action:** fold U6; then the factory unit (export `Backbone` and `WordMerge` with options-object constructors, empty `INTERNAL`, reshape the three factories, and re-pin train with its stub tokenizer's `ends` and `bytes`); then U7 and U8.
+- **U6 folded** (`7eade59`): `generate`, `buildCompletion`, `checkGeneration`, and `computeStopHoldback`; reasons follow llama.cpp's server, and an end token is never yielded.
+- **The `export` unit** (`52cb9f0`, `f2fb8fb`): `Backbone` and `WordMerge` exported with options constructors, `INTERNAL` retired, and the reading factories take one input: `createBackbone(source, { executor, … })`, `createHead(source, { backbone, signal })`, `createFileSource(path, { signal })`, and `createHTTPSource(url, input)`. `checkBackboneOptions` guards the public constructor.
+- **Train followed** (train `935f0a5`), re-pinned to learn `52cb9f0`; its table stubs gained `ends`, `bytes`, `predict`, and `generate`.
+- **2026-11-20, the user ruled no Agent Ledger logic** while the agent session overhauls it; the provider's consumer proof is `createAgent(provider)` with default options (`tenets.md`). The agent session confirmed the overhaul touches no provider type.
+- **U8** (`ee19a23`): `GENERATION_DIGEST` `8c25e144…` over 13 strict generations is equal on Node serial, Node threads, Chromium serial, and Chromium threaded in the isolated page. C24 met, and the exit criterion's host-identity part with it.
+- **U7** (`b38b0ab`): `LearnProvider` and `createLearnProvider`; C21–C23 met. The last integrated run read 35 files, 1,666 passed and 2 skipped, and the guide check 31 of 31.
+- **Carried to cleanup:** the stop-string predicate appears twice (`checkProviderOptions`, `buildCompletion`), and softmax three times (`Head.predict`, `attendRows`, `computeSoftmax`); fold each into one, per the user's no-duplicates principle.
+- **Next action:** U9 (service readings, speed, and the real consumer run on SmolLM2-135M-Instruct); then U10 (the agreement and consumer Study), U11 (360M), U12 (the guide), and the audit.
 
 ## Sequence
 

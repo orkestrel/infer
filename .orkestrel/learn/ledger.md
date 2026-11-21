@@ -22,3 +22,9 @@
 | 2026-11-20 | `ctor`: constructors take an options object | `opus`, Claude Opus 5.5 (worktree) | `1234740` |
 | 2026-11-20 | Scaffold: the constructor rule and its factory clause (`patterns.md` § Options) | the scaffold session | `394aa6956` |
 | 2026-11-20 | User: every implementation class is exported and public, fleet-wide | `user` | `tenets.md` |
+| 2026-11-20 | U6: `generate` and the completion text assembly | `opus`, Claude Opus 5.5 (worktree) | `7eade59` |
+| 2026-11-20 | `export`: every class public, the reading factories' input | `opus`, Claude Opus 5.5 | `52cb9f0`, `f2fb8fb` |
+| 2026-11-20 | Train follows learn's item 2 surface | `opus`, Claude Opus 5.5 | train `935f0a5` |
+| 2026-11-20 | User: no Agent Ledger logic; the simplest Agent harness | `user` | `tenets.md` |
+| 2026-11-20 | U8: the generation digest on Node and Chromium | `opus`, Claude Opus 5.5 | `ee19a23` |
+| 2026-11-20 | U7: `LearnProvider` | `opus`, Claude Opus 5.5 (worktree) | `b38b0ab` |
