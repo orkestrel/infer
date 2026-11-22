@@ -1,4 +1,4 @@
-import type { GGUFFormat, ThreadProgram } from './types.js'
+import type { GGUFFormat, ThreadProgram, WeightFormat } from './types.js'
 
 /**
  * Lists the conditions a learn failure carries.
@@ -240,6 +240,30 @@ export const GGUF_BLOCKS = Object.freeze({
 } as const satisfies Readonly<
 	Record<GGUFFormat, { readonly elements: number; readonly bytes: number }>
 >)
+
+/**
+ * Maps each format a weight matrix keeps in the kernel memory to the format its multiply's
+ * activations take.
+ *
+ * @remarks
+ * Mirrors the `vec_dot_type` pairing of llama.cpp's CPU type traits: `Q5_0` and `Q8_0` weights take
+ * `Q8_0` activations, and `Q4_K` and `Q6_K` weights take `Q8_K`. `F32` and `BF16` weights take `F32`
+ * activations. A quantized activation row equals the one llama.cpp's reference quantizer,
+ * `quantize_row_q8_0_ref` or `quantize_row_q8_K_ref`, writes, and never follows a host's SIMD build.
+ *
+ * @example
+ * ```ts
+ * ACTIVATION_FORMATS.Q4_K // 'Q8_K'
+ * ```
+ */
+export const ACTIVATION_FORMATS = Object.freeze({
+	F32: 'F32',
+	Q5_0: 'Q8_0',
+	Q8_0: 'Q8_0',
+	Q4_K: 'Q8_K',
+	Q6_K: 'Q8_K',
+	BF16: 'F32',
+} as const satisfies Readonly<Record<WeightFormat, keyof typeof GGML_TYPES>>)
 
 /**
  * Holds whether the host stores typed array elements little-endian.
@@ -769,15 +793,27 @@ export const WASM_OPCODES = Object.freeze({
 	select: 0x1b,
 	localGet: 0x20,
 	localSet: 0x21,
+	i32Load: 0x28,
 	f32Load: 0x2a,
+	i32Load8S: 0x2c,
+	i32Load8U: 0x2d,
+	i32Load16U: 0x2f,
 	f32Store: 0x38,
+	i32Store16: 0x3b,
 	i32Const: 0x41,
 	i64Const: 0x42,
 	f32Const: 0x43,
 	f64Const: 0x44,
 	i32LtS: 0x48,
+	i32LtU: 0x49,
 	i32GtS: 0x4a,
+	i32GtU: 0x4b,
 	i32GeS: 0x4e,
+	i32GeU: 0x4f,
+	i32Eq: 0x46,
+	f32Ne: 0x5c,
+	f32Lt: 0x5d,
+	f32Gt: 0x5e,
 	f64Ne: 0x62,
 	f64Lt: 0x63,
 	f64Gt: 0x64,
@@ -785,10 +821,16 @@ export const WASM_OPCODES = Object.freeze({
 	i32Sub: 0x6b,
 	i32Mul: 0x6c,
 	i32DivU: 0x6e,
+	i32And: 0x71,
+	i32Or: 0x72,
 	i32Shl: 0x74,
+	i32ShrU: 0x76,
 	i64Shl: 0x86,
+	f32Abs: 0x8b,
 	f32Add: 0x92,
+	f32Sub: 0x93,
 	f32Mul: 0x94,
+	f32Div: 0x95,
 	f32Max: 0x97,
 	f64Neg: 0x9a,
 	f64Floor: 0x9c,
@@ -799,9 +841,12 @@ export const WASM_OPCODES = Object.freeze({
 	f64Div: 0xa3,
 	i32TruncF64S: 0xaa,
 	i64ExtendI32S: 0xac,
+	f32ConvertI32U: 0xb3,
 	f32DemoteF64: 0xb6,
 	f64ConvertI32U: 0xb8,
 	f64PromoteF32: 0xbb,
+	i32ReinterpretF32: 0xbc,
+	f32ReinterpretI32: 0xbe,
 	f64ReinterpretI64: 0xbf,
 	simd: 0xfd,
 } as const)
@@ -811,9 +856,15 @@ export const WASM_OPCODES = Object.freeze({
  *
  * @remarks
  * Mirrors the fixed-width SIMD and relaxed SIMD proposals of the WebAssembly specification:
- * `load` and `store` mirror `v128.load` and `v128.store`, `const` mirrors `v128.const`, and the
- * rest mirror the `f32x4` instructions of the same name, with `madd` mirroring
- * `f32x4.relaxed_madd`. The binary format writes each opcode as an unsigned LEB128 integer.
+ * `load` and `store` mirror `v128.load` and `v128.store`, `const` mirrors `v128.const`, `and` and
+ * `or` mirror `v128.and` and `v128.or`, and `swizzle` mirrors `i8x16.swizzle`. A name that opens
+ * with a lane shape mirrors that shape's instruction: `i8Splat` mirrors `i8x16.splat`, `i16LowS`
+ * mirrors `i16x8.extend_low_i8x16_s`, `i32Dot` mirrors `i32x4.dot_i16x8_s`, `i8Narrow` and
+ * `i16Narrow` mirror the signed narrowing instructions, and `i32MinS` mirrors `i32x4.min_s`. The
+ * rest mirror the `f32x4` instructions of the same name: `truncate` mirrors
+ * `i32x4.trunc_sat_f32x4_s`, `convert` mirrors `f32x4.convert_i32x4_s`, and `madd` mirrors
+ * `f32x4.relaxed_madd`, the one relaxed instruction. The binary format writes each opcode as an
+ * unsigned LEB128 integer.
  *
  * @example
  * ```ts
@@ -824,11 +875,43 @@ export const WASM_SIMD = Object.freeze({
 	load: 0x00,
 	store: 0x0b,
 	const: 0x0c,
+	swizzle: 0x0e,
+	i8Splat: 0x0f,
+	i16Splat: 0x10,
+	i32Splat: 0x11,
 	splat: 0x13,
+	i32Extract: 0x1b,
+	i32Replace: 0x1c,
 	extract: 0x1f,
+	i8Eq: 0x23,
+	ge: 0x46,
+	and: 0x4e,
+	or: 0x50,
+	i8Narrow: 0x65,
+	trunc: 0x69,
+	nearest: 0x6a,
+	i8Shl: 0x6b,
+	i8ShrU: 0x6d,
+	i8Sub: 0x71,
+	i16Narrow: 0x85,
+	i16LowS: 0x87,
+	i16HighS: 0x88,
+	i16LowU: 0x89,
+	i16HighU: 0x8a,
+	i16Mul: 0x95,
+	i32LowS: 0xa7,
+	i32HighS: 0xa8,
+	i32Add: 0xae,
+	i32MinS: 0xb6,
+	i32Dot: 0xba,
+	abs: 0xe0,
 	add: 0xe4,
+	sub: 0xe5,
 	mul: 0xe6,
 	div: 0xe7,
+	max: 0xe9,
+	truncate: 0xf8,
+	convert: 0xfa,
 	madd: 0x105,
 } as const)
 
@@ -837,11 +920,25 @@ export const WASM_SIMD = Object.freeze({
  *
  * @remarks
  * The parameters come first, in the export's order: the weight, input, and output byte addresses,
- * then `rows`, `columns`, `count`, `reach`, and the share's `start` and `end` rows. Fourteen `i32`
- * locals follow, from `row` to the last group pointer, then eleven `v128` locals: eight
- * accumulators, two weight lanes, and one input value. `band`, `group`, `sum`, and `lane` index the
- * first of their run; a band's or a group's local adds its position to that first index, and an
- * accumulator adds its band times `KERNEL_GROUP` plus its group.
+ * then `rows`, `columns`, `count`, the output row `stride` in elements, and the share's `start` and
+ * `end` rows. Fourteen `i32` locals follow, from `row` to the last group pointer, then eleven `v128`
+ * locals: eight accumulators, two weight lanes, and one input value. `pitch` holds the bytes from
+ * one weight row to the next, `span` from one input row to the next, and `limit` the bytes one
+ * reduction walks. `band`, `group`, `sum`, and `lane` index the first of their run; a band's or a
+ * group's local adds its position to that first index, and an accumulator adds its band times
+ * `KERNEL_GROUP` plus its group.
+ *
+ * `block` maps the locals of each multiply over quantized blocks, `multiplyQ5_0`, `multiplyQ8_0`,
+ * `multiplyQ4_K`, and `multiplyQ6_K`, which take the same parameters. Its `i32` locals run from
+ * `row` to the last group pointer, its `f32` locals from `scale` to `factor`, and its `v128` locals
+ * from `sum` to `bits`; `group`, `sum`, `dot`, and `weight` index the first of a run of
+ * `KERNEL_GROUP`, one per group token or weight vector. `origin` and `bound` hold the current weight
+ * row's first and last byte, `pointer` the current block, and `quants`, `scales`, and `sums` the
+ * byte offsets, within a quantized activation row, of the current block's quants, scale, and sums.
+ *
+ * `quantize` maps the locals of `quantizeQ8_0` and `quantizeQ8_K`: the input and output byte
+ * addresses, `columns`, and `count` first, then their `i32`, `f32`, and `v128` locals; `lanes`
+ * indexes the first of four integer vectors.
  *
  * @example
  * ```ts
@@ -855,13 +952,13 @@ export const MULTIPLY_LOCALS = Object.freeze({
 	rows: 3,
 	columns: 4,
 	count: 5,
-	reach: 6,
+	stride: 6,
 	start: 7,
 	end: 8,
 	row: 9,
 	token: 10,
 	column: 11,
-	stride: 12,
+	pitch: 12,
 	span: 13,
 	limit: 14,
 	tile: 15,
@@ -871,6 +968,76 @@ export const MULTIPLY_LOCALS = Object.freeze({
 	sum: 23,
 	lane: 31,
 	value: 33,
+	block: Object.freeze({
+		weights: 0,
+		input: 1,
+		output: 2,
+		rows: 3,
+		columns: 4,
+		count: 5,
+		stride: 6,
+		start: 7,
+		end: 8,
+		row: 9,
+		token: 10,
+		tile: 11,
+		stop: 12,
+		origin: 13,
+		bound: 14,
+		pointer: 15,
+		pitch: 16,
+		span: 17,
+		blocks: 18,
+		scratch: 19,
+		quants: 20,
+		scales: 21,
+		sums: 22,
+		scalesLow: 23,
+		scalesHigh: 24,
+		minsLow: 25,
+		minsHigh: 26,
+		group: 27,
+		scale: 31,
+		shift: 32,
+		factor: 33,
+		sum: 34,
+		dot: 38,
+		weight: 42,
+		multiplier: 46,
+		raw: 47,
+		value: 48,
+		bits: 49,
+	} as const),
+	quantize: Object.freeze({
+		input: 0,
+		output: 1,
+		columns: 2,
+		count: 3,
+		token: 4,
+		blocks: 5,
+		source: 6,
+		target: 7,
+		block: 8,
+		quants: 9,
+		scales: 10,
+		sums: 11,
+		word: 12,
+		shifted: 13,
+		bias: 14,
+		cursor: 15,
+		bound: 16,
+		peak: 17,
+		top: 18,
+		value: 19,
+		base: 20,
+		step: 21,
+		inverse: 22,
+		vector: 23,
+		whole: 24,
+		lanes: 25,
+		multiplier: 29,
+		total: 30,
+	} as const),
 } as const)
 
 /**
@@ -1149,8 +1316,11 @@ export const CONTROL_SLOTS = Object.freeze({
  * Maps each command of the thread protocol to the opcode the calling thread writes.
  *
  * @remarks
- * `multiply` runs the kernel's `multiply` export over the worker's share, `attend` runs its `attend`
- * export, `gate` runs its `gate` export, and `stop` ends the worker's command loop.
+ * `multiply` runs the kernel's `multiply` export, which multiplies `F32` weights, over the worker's
+ * share. `multiplyQ5_0`, `multiplyQ8_0`, `multiplyQ4_K`, `multiplyQ6_K`, and `multiplyBF16` each run
+ * the export of the same name, which multiplies weights of the format the name ends with, so the
+ * opcode alone selects the export and no argument slot carries a format. `attend` runs the `attend`
+ * export, `gate` runs the `gate` export, and `stop` ends the worker's command loop.
  *
  * @example
  * ```ts
@@ -1162,6 +1332,11 @@ export const THREAD_OPCODES = Object.freeze({
 	attend: 2,
 	stop: 3,
 	gate: 4,
+	multiplyQ5_0: 5,
+	multiplyQ8_0: 6,
+	multiplyQ4_K: 7,
+	multiplyQ6_K: 8,
+	multiplyBF16: 9,
 } as const)
 
 /**
@@ -1253,7 +1428,7 @@ export const THREAD_FAULT_RECORDER: string = `(status, control, index, failure) 
  * appends one bootstrap line that hands the first message, a `ThreadContext`, to `serveThread`. The
  * program imports nothing: it instantiates the kernel module over the shared memory, counts itself
  * into the control's `ready` slot, reports ready, and serves commands until `stop`, calling the
- * `multiply`, `attend`, or `gate` export over the share bounds its slots name. It reads the
+ * export the opcode's `THREAD_OPCODES` name names over the share bounds its slots name. It reads the
  * generation before it reports ready, so a command sent the moment every worker is ready is never
  * missed. It waits again while the generation still holds the one it last served, so a wake that
  * leaves the generation unchanged runs no share and counts nothing done: the calling thread raises
@@ -1270,6 +1445,7 @@ export const THREAD_FAULT_RECORDER: string = `(status, control, index, failure) 
 export const KERNEL_PROGRAM: ThreadProgram = Object.freeze({
 	source: `function serveThread(setup, post) {
 	const control = new Int32Array(setup.control)
+	const exports = ${JSON.stringify(Object.fromEntries(Object.entries(THREAD_OPCODES).map(([name, opcode]) => [opcode, name])))}
 	let kernel
 	try {
 		kernel = new WebAssembly.Instance(setup.module, { env: { memory: setup.memory, exp: Math.exp } }).exports
@@ -1291,7 +1467,7 @@ export const KERNEL_PROGRAM: ThreadProgram = Object.freeze({
 			const values = []
 			const arity = Atomics.load(control, ${CONTROL_SLOTS.arity})
 			for (let slot = 0; slot < arity; slot += 1) values.push(Atomics.load(control, ${CONTROL_SLOTS.arguments} + slot))
-			kernel[opcode === ${THREAD_OPCODES.multiply} ? 'multiply' : opcode === ${THREAD_OPCODES.attend} ? 'attend' : 'gate'](...values, start, end)
+			kernel[exports[opcode]](...values, start, end)
 		}
 		if (Atomics.add(control, ${CONTROL_SLOTS.done}, 1) + 1 === setup.size) Atomics.notify(control, ${CONTROL_SLOTS.done})
 	}

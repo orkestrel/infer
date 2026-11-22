@@ -54,7 +54,11 @@ import type {
 	ThreadMessage,
 	ThreadSetup,
 	TokenizerInterface,
+	MatrixLayout,
+	WeightFormat,
+	WeightLayout,
 } from './types.js'
+import type { THREAD_OPCODES } from './constants.js'
 import {
 	admitValue,
 	attempt,
@@ -149,6 +153,7 @@ import {
 	WASM_OPCODES,
 	WASM_SIMD,
 	WASM_TYPES,
+	ACTIVATION_FORMATS,
 } from './constants.js'
 import { headRecordContract } from './contracts.js'
 import { isLearnError, LearnError } from './errors.js'
@@ -3322,10 +3327,11 @@ export function interleaveRotary(
  * tensor matches `model.embed_tokens.weight` by `matchesTensor` and drops it; one that differs
  * refuses. An untied configuration needs `lm_head.weight`.
  *
- * The runtime widens every weight it loads to F32 in one 32-bit WebAssembly memory of at most
- * `KERNEL_PAGES` pages of `MEMORY_PAGE` bytes, 4 GiB, so the import refuses a model whose
- * `computeMemoryLength` at a 1-token limit needs more: about 1.07 billion loaded weights, the untied
- * output excluded.
+ * The runtime keeps every weight of an imported base resident as F32, since a checkpoint holds F32,
+ * F16, and BF16 tensors only, in one 32-bit WebAssembly memory of at most `KERNEL_PAGES` pages of
+ * `MEMORY_PAGE` bytes, 4 GiB, after the regions `computeMemoryLength` counts. So the import refuses a
+ * model whose 1-token regions and 4 bytes per `computeWeightLength` weight need more: about 1.07
+ * billion loaded weights, the untied output excluded.
  *
  * The first two checks read the configuration's `num_hidden_layers` without building anything per
  * layer. A checkpoint holding fewer tensors than `computeLlamaTensorCount` gives for that count
@@ -3381,7 +3387,7 @@ export function importTensors(
 			},
 		)
 	}
-	const needed = 4 * computeMemoryLength(architecture, 1)
+	const needed = 4 * (computeMemoryLength(architecture, 1) + computeWeightLength(architecture))
 	if (needed > KERNEL_PAGES * MEMORY_PAGE) {
 		throw new LearnError(
 			`The config.json model needs ${needed} bytes of WebAssembly memory for a 1-token state; the runtime's 32-bit memory holds ${KERNEL_PAGES * MEMORY_PAGE}.`,
@@ -4133,7 +4139,7 @@ export function emitAccumulate(strict: boolean, band: number, group: number): re
 }
 
 /**
- * Emits the store of one accumulator to `output[(token + group) * rows + row + band]`.
+ * Emits the store of one accumulator to `output[(token + group) * stride + row + band]`.
  *
  * @example
  * ```ts
@@ -4141,12 +4147,12 @@ export function emitAccumulate(strict: boolean, band: number, group: number): re
  * ```
  */
 export function emitResult(band: number, group: number): readonly number[] {
-	const { output, token, rows, row, sum } = MULTIPLY_LOCALS
+	const { output, token, stride, row, sum } = MULTIPLY_LOCALS
 	const { i32Mul, i32Add, i32Shl, f32Store } = WASM_OPCODES
 	return [
 		...emitGet(output),
 		...emitOffset(token, group),
-		...emitGet(rows),
+		...emitGet(stride),
 		i32Mul,
 		...emitOffset(row, band),
 		i32Add,
@@ -4242,12 +4248,12 @@ export function emitGroups(strict: boolean, height: number, width: number): read
  * ```
  */
 export function emitBands(strict: boolean, height: number): readonly number[] {
-	const { weights, row, stride, end, tile, token, band: first } = MULTIPLY_LOCALS
+	const { weights, row, pitch, end, tile, token, band: first } = MULTIPLY_LOCALS
 	const { i32Mul, i32Add, i32GtS } = WASM_OPCODES
 	const pointers = Array.from({ length: height }, (_, band) => [
 		...emitGet(weights),
 		...emitOffset(row, band),
-		...emitGet(stride),
+		...emitGet(pitch),
 		i32Mul,
 		i32Add,
 		...emitSet(first + band),
@@ -4269,12 +4275,12 @@ export function emitBands(strict: boolean, height: number): readonly number[] {
  * Emits the whole body of the kernel's `multiply` function, length-prefixed.
  *
  * @remarks
- * The function computes `output[t * rows + r] = sum over c < reach of weight[r, c] * input[t, c]` for
- * rows `r` in `[start, end)` and every token `t` below `count`. Its loops nest tiles of
- * `KERNEL_TILE` tokens outermost, then bands of `KERNEL_BAND` rows, then groups of `KERNEL_GROUP`
- * tokens, then the reduction four columns at a time, so `reach` must be a multiple of 4. A band of
- * one row catches an odd last row, and a group of one token catches a token count that is not a
- * multiple of 4.
+ * The function computes `output[t * stride + r] = sum over c < columns of weight[r, c] * input[t, c]`
+ * for rows `r` in `[start, end)` and every token `t` below `count`, on `F32` weights. Its loops nest
+ * tiles of `KERNEL_TILE` tokens outermost, then bands of `KERNEL_BAND` rows, then groups of
+ * `KERNEL_GROUP` tokens, then the reduction four columns at a time, so `columns` must be a multiple
+ * of 4. A band of one row catches an odd last row, and a group of one token catches a token count
+ * that is not a multiple of 4.
  *
  * @param strict - If `true`, multiplies and adds separately; if `false`, uses the relaxed fused form
  *
@@ -4284,7 +4290,7 @@ export function emitBands(strict: boolean, height: number): readonly number[] {
  * ```
  */
 export function emitMultiply(strict: boolean): readonly number[] {
-	const { columns, reach, stride, span, limit, tile, count, stop, start, row } = MULTIPLY_LOCALS
+	const { columns, pitch, span, limit, tile, count, stop, start, row } = MULTIPLY_LOCALS
 	const { i32Shl, i32GeS, i32LtS, select, end } = WASM_OPCODES
 	const locals = encodeVector([
 		[14, WASM_TYPES.i32],
@@ -4294,12 +4300,12 @@ export function emitMultiply(strict: boolean): readonly number[] {
 		...emitGet(columns),
 		...emitConstant(2),
 		i32Shl,
-		...emitSet(stride),
+		...emitSet(pitch),
 		...emitGet(columns),
 		...emitConstant(2),
 		i32Shl,
 		...emitSet(span),
-		...emitGet(reach),
+		...emitGet(columns),
 		...emitConstant(2),
 		i32Shl,
 		...emitSet(limit),
@@ -4327,6 +4333,1137 @@ export function emitMultiply(strict: boolean): readonly number[] {
 		],
 	)
 	const body = [...locals, ...prologue, ...tiles, end]
+	return [...encodeUnsigned(body.length), ...body]
+}
+
+/**
+ * Emits `f32.const` of a number, rounded to single precision.
+ *
+ * @example
+ * ```ts
+ * emitFloat(1) // [0x43, 0, 0, 0x80, 0x3f]
+ * ```
+ */
+export function emitFloat(value: number): readonly number[] {
+	return [WASM_OPCODES.f32Const, ...encodeFloat32(value)]
+}
+
+/**
+ * Emits `i32x4.splat` of an integer constant, so each lane holds its 32 bits.
+ *
+ * @example
+ * ```ts
+ * emitWords(0x0f0f0f0f).slice(-2) // [0xfd, 0x11]
+ * ```
+ */
+export function emitWords(value: number): readonly number[] {
+	return [...emitConstant(value | 0), ...emitSimd(WASM_SIMD.i32Splat)]
+}
+
+/**
+ * Emits `v128.const` of sixteen bytes, lane 0 first.
+ *
+ * @example
+ * ```ts
+ * emitBytes(Array.from({ length: 16 }, () => 0)) // emitZero()
+ * ```
+ */
+export function emitBytes(bytes: readonly number[]): readonly number[] {
+	return [...emitSimd(WASM_SIMD.const), ...bytes]
+}
+
+/**
+ * Emits one memory instruction with an alignment exponent and a constant byte offset.
+ *
+ * @param opcode - The instruction's bytes, such as `[WASM_OPCODES.i32Load]` or
+ * `emitSimd(WASM_SIMD.load)`
+ * @param align - The alignment exponent the instruction hints
+ * @param offset - The constant byte offset added to the address on the stack
+ *
+ * @example
+ * ```ts
+ * emitAccess([WASM_OPCODES.i32Load], 2, 4) // [0x28, 2, 4]
+ * ```
+ */
+export function emitAccess(
+	opcode: readonly number[],
+	align: number,
+	offset: number,
+): readonly number[] {
+	return [...opcode, align, ...encodeUnsigned(offset)]
+}
+
+/**
+ * Emits a `v128.load` of the sixteen bytes at an address plus a constant offset, with no alignment
+ * hint.
+ *
+ * @param address - Instructions that leave the base address on the stack
+ * @param offset - The constant byte offset
+ *
+ * @example
+ * ```ts
+ * emitVector(emitGet(15), 2) // [0x20, 15, 0xfd, 0, 0, 2]
+ * ```
+ */
+export function emitVector(address: readonly number[], offset: number): readonly number[] {
+	return [...address, ...emitAccess(emitSimd(WASM_SIMD.load), 0, offset)]
+}
+
+/**
+ * Emits the exact single-precision value of the half-precision value whose bits a local holds.
+ *
+ * @remarks
+ * It moves the magnitude bits into a single-precision value's exponent and fraction, which reads
+ * the value times 2^-112 exactly for a normal and a subnormal alike, multiplies by 2^112, and puts
+ * the sign back. It matches `widenHalf` on every finite half-precision value.
+ *
+ * @example
+ * ```ts
+ * emitWiden(19).at(-1) // 0xbe, f32.reinterpret_i32
+ * ```
+ */
+export function emitWiden(bits: number): readonly number[] {
+	const { i32And, i32Shl, i32Or, f32Mul, f32ReinterpretI32, i32ReinterpretF32 } = WASM_OPCODES
+	return [
+		...emitGet(bits),
+		...emitConstant(0x7fff),
+		i32And,
+		...emitConstant(13),
+		i32Shl,
+		f32ReinterpretI32,
+		...emitFloat(2 ** 112),
+		f32Mul,
+		i32ReinterpretF32,
+		...emitGet(bits),
+		...emitConstant(0x8000),
+		i32And,
+		...emitConstant(16),
+		i32Shl,
+		i32Or,
+		f32ReinterpretI32,
+	]
+}
+
+/**
+ * Emits the exact single-precision value of the little-endian half-precision value at a local's
+ * address plus a constant offset, through a scratch `i32` local.
+ *
+ * @example
+ * ```ts
+ * emitHalf(15, 208, 19).slice(0, 5) // [0x20, 15, 0x2f, 1, 0xd0]
+ * ```
+ */
+export function emitHalf(base: number, offset: number, scratch: number): readonly number[] {
+	return [
+		...emitGet(base),
+		...emitAccess([WASM_OPCODES.i32Load16U], 1, offset),
+		...emitSet(scratch),
+		...emitWiden(scratch),
+	]
+}
+
+/**
+ * Emits ggml's `fp32_to_fp16` of the single-precision value a local holds, rounding to the nearest
+ * half-precision value with ties to even, and widens the result back, leaving it on the stack.
+ *
+ * @remarks
+ * `word` and `shifted` are scratch `i32` locals, `base` a scratch `f32` local, and `bias` a scratch
+ * `i32` local. It mirrors `fp32_to_fp16` of llama.cpp's `ggml-impl.h`: the value's magnitude scaled
+ * by 2^112 then 2^-110, plus a bias that rounds at the half-precision fraction, an overflow giving
+ * the infinity of its sign. It matches `roundHalf` on every finite value.
+ *
+ * @example
+ * ```ts
+ * emitRoundHalf(21, 12, 13, 20, 14).at(-1) // 0xbe, f32.reinterpret_i32
+ * ```
+ */
+export function emitRoundHalf(
+	value: number,
+	word: number,
+	shifted: number,
+	base: number,
+	bias: number,
+): readonly number[] {
+	const opcodes = WASM_OPCODES
+	return [
+		...emitGet(value),
+		opcodes.i32ReinterpretF32,
+		...emitSet(word),
+		...emitGet(word),
+		...emitGet(word),
+		opcodes.i32Add,
+		...emitSet(shifted),
+		...emitGet(value),
+		opcodes.f32Abs,
+		...emitFloat(2 ** 112),
+		opcodes.f32Mul,
+		...emitFloat(2 ** -110),
+		opcodes.f32Mul,
+		...emitSet(base),
+		...emitGet(shifted),
+		...emitConstant(0xff000000 | 0),
+		opcodes.i32And,
+		...emitSet(bias),
+		...emitConstant(0x71000000),
+		...emitGet(bias),
+		...emitGet(bias),
+		...emitConstant(0x71000000),
+		opcodes.i32LtU,
+		opcodes.select,
+		...emitConstant(1),
+		opcodes.i32ShrU,
+		...emitConstant(0x07800000),
+		opcodes.i32Add,
+		opcodes.f32ReinterpretI32,
+		...emitGet(base),
+		opcodes.f32Add,
+		opcodes.i32ReinterpretF32,
+		...emitSet(bias),
+		...emitGet(word),
+		...emitConstant(16),
+		opcodes.i32ShrU,
+		...emitConstant(0x8000),
+		opcodes.i32And,
+		...emitConstant(0x7e00),
+		...emitGet(bias),
+		...emitConstant(13),
+		opcodes.i32ShrU,
+		...emitConstant(0x7c00),
+		opcodes.i32And,
+		...emitGet(bias),
+		...emitConstant(0xfff),
+		opcodes.i32And,
+		opcodes.i32Add,
+		...emitGet(shifted),
+		...emitConstant(0xff000000 | 0),
+		opcodes.i32GtU,
+		opcodes.select,
+		opcodes.i32Or,
+		...emitSet(word),
+		...emitWiden(word),
+	]
+}
+
+/**
+ * Emits `p += dot(weight[left], low(a)) + dot(weight[right], high(a))` for one group token of a
+ * multiply over quantized blocks, where `a` holds sixteen activation quants of the token's current
+ * block from a byte offset.
+ *
+ * @remarks
+ * `i32x4.dot_i16x8_s` adds each pair of adjacent 16-bit products into one lane, so the products of
+ * the element at position `i` of a block land in lane `floor((i mod 8) / 2)`, exactly, as the
+ * references' `computeLaneSum` reads them.
+ *
+ * @param group - The group token
+ * @param offset - The byte offset of the sixteen quants from the block's first quant
+ * @param left - The weight vector, by its position from `MULTIPLY_LOCALS.block.weight`, that
+ * multiplies the low eight quants
+ * @param right - The weight vector that multiplies the high eight quants
+ *
+ * @example
+ * ```ts
+ * emitBlockDots(0, 16, 2, 3).at(-1) // 38, the group's dot local
+ * ```
+ */
+export function emitBlockDots(
+	group: number,
+	offset: number,
+	left: number,
+	right: number,
+): readonly number[] {
+	const locals = MULTIPLY_LOCALS.block
+	const { i16LowS, i16HighS, i32Dot, i32Add } = WASM_SIMD
+	return [
+		...emitVector(emitAddress(locals.group + group, locals.quants), offset),
+		...emitSet(locals.value),
+		...emitGet(locals.dot + group),
+		...emitGet(locals.weight + left),
+		...emitGet(locals.value),
+		...emitSimd(i16LowS),
+		...emitSimd(i32Dot),
+		...emitSimd(i32Add),
+		...emitGet(locals.weight + right),
+		...emitGet(locals.value),
+		...emitSimd(i16HighS),
+		...emitSimd(i32Dot),
+		...emitSimd(i32Add),
+		...emitSet(locals.dot + group),
+	]
+}
+
+/**
+ * Emits `sum += f32(p) * splat(fround(scale * a))` for one group token of a multiply over quantized
+ * blocks: the block's integer lanes, each converted to single precision, times the weight block's
+ * scale times the token's activation scale.
+ *
+ * @example
+ * ```ts
+ * emitBlockScale(1).at(-1) // 35, the group's accumulator
+ * ```
+ */
+export function emitBlockScale(group: number): readonly number[] {
+	const locals = MULTIPLY_LOCALS.block
+	return [
+		...emitGet(locals.sum + group),
+		...emitGet(locals.dot + group),
+		...emitSimd(WASM_SIMD.convert),
+		...emitGet(locals.scale),
+		...emitAddress(locals.group + group, locals.scales),
+		...emitAccess([WASM_OPCODES.f32Load], 2, 0),
+		WASM_OPCODES.f32Mul,
+		...emitSimd(WASM_SIMD.splat),
+		...emitSimd(WASM_SIMD.mul),
+		...emitSimd(WASM_SIMD.add),
+		...emitSet(locals.sum + group),
+	]
+}
+
+/**
+ * Emits the step from one quantized block to the next: the weight pointer by the block's bytes, the
+ * activation quants by its elements, the activation scale by 4 bytes, and the activation sums by 16.
+ *
+ * @example
+ * ```ts
+ * emitBlockStep(34, 32).length // 28
+ * ```
+ */
+export function emitBlockStep(bytes: number, elements: number): readonly number[] {
+	const locals = MULTIPLY_LOCALS.block
+	return [
+		...emitIncrement(locals.pointer, bytes),
+		...emitIncrement(locals.quants, elements),
+		...emitIncrement(locals.scales, 4),
+		...emitIncrement(locals.sums, 16),
+	]
+}
+
+/**
+ * Emits the zeroing of each group token's integer lanes.
+ *
+ * @example
+ * ```ts
+ * emitBlockClear(1).at(-1) // 38, the first dot local
+ * ```
+ */
+export function emitBlockClear(width: number): readonly number[] {
+	const locals = MULTIPLY_LOCALS.block
+	return Array.from({ length: width }, (_, group) => [
+		...emitZero(),
+		...emitSet(locals.dot + group),
+	]).flat()
+}
+
+/**
+ * Emits the four weight vectors of 32 signed bytes held as sixteen-lane halves: the low and high
+ * eight bytes of each half widened to 16-bit lanes, into the weight vectors 0 to 3.
+ *
+ * @remarks
+ * The `raw` local holds the half; `half` 0 fills vectors 0 and 1, and `half` 1 vectors 2 and 3.
+ *
+ * @example
+ * ```ts
+ * emitBlockWiden(1).at(-1) // 45, weight vector 3
+ * ```
+ */
+export function emitBlockWiden(half: number): readonly number[] {
+	const locals = MULTIPLY_LOCALS.block
+	return [
+		...emitGet(locals.raw),
+		...emitSimd(WASM_SIMD.i16LowS),
+		...emitSet(locals.weight + 2 * half),
+		...emitGet(locals.raw),
+		...emitSimd(WASM_SIMD.i16HighS),
+		...emitSet(locals.weight + 2 * half + 1),
+	]
+}
+
+/**
+ * Emits one `Q8_0` block of a multiply over `width` group tokens.
+ *
+ * @remarks
+ * A `block_q8_0` holds its half-precision scale, then 32 signed quants. The block's integer lanes
+ * take the dot of the quants with the token's `Q8_0` activation quants, then `emitBlockScale` adds
+ * them, scaled, into the accumulators.
+ *
+ * @example
+ * ```ts
+ * emitQ8_0Block(4).length > 0 // true
+ * ```
+ */
+export function emitQ8_0Block(width: number): readonly number[] {
+	const locals = MULTIPLY_LOCALS.block
+	const groups = Array.from({ length: width }, (_, group) => group)
+	return [
+		...emitHalf(locals.pointer, 0, locals.scratch),
+		...emitSet(locals.scale),
+		...[0, 1].flatMap((half) => [
+			...emitVector(emitGet(locals.pointer), 2 + 16 * half),
+			...emitSet(locals.raw),
+			...emitBlockWiden(half),
+		]),
+		...emitBlockClear(width),
+		...groups.flatMap((group) => [
+			...emitBlockDots(group, 0, 0, 1),
+			...emitBlockDots(group, 16, 2, 3),
+			...emitBlockScale(group),
+		]),
+		...emitBlockStep(GGUF_BLOCKS.Q8_0.bytes, GGUF_BLOCKS.Q8_0.elements),
+	]
+}
+
+/**
+ * Emits one `Q5_0` block of a multiply over `width` group tokens.
+ *
+ * @remarks
+ * A `block_q5_0` holds its half-precision scale, the 32 fifth bits as one little-endian word, then
+ * 16 bytes of low nibbles (elements 0 to 15) and high nibbles (16 to 31). Element `j` reads its
+ * nibble with bit `j` of the word as its fifth bit, minus 16, as `dequantize_row_q5_0` does. A
+ * swizzle spreads the word's bytes across the lanes, and a mask and a compare turn each lane's bit
+ * into 16. The integer lanes then take the dot with the token's `Q8_0` activation quants.
+ *
+ * @example
+ * ```ts
+ * emitQ5_0Block(4).length > 0 // true
+ * ```
+ */
+export function emitQ5_0Block(width: number): readonly number[] {
+	const locals = MULTIPLY_LOCALS.block
+	const { and, or, swizzle, i8Eq, i8ShrU, i8Sub } = WASM_SIMD
+	const groups = Array.from({ length: width }, (_, group) => group)
+	const mask = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128]
+	return [
+		...emitHalf(locals.pointer, 0, locals.scratch),
+		...emitSet(locals.scale),
+		...emitGet(locals.pointer),
+		...emitAccess([WASM_OPCODES.i32Load], 0, 2),
+		...emitSimd(WASM_SIMD.i32Splat),
+		...emitSet(locals.bits),
+		...[0, 1].flatMap((half) => [
+			...emitVector(emitGet(locals.pointer), 6),
+			...(half === 0
+				? [...emitWords(0x0f0f0f0f), ...emitSimd(and)]
+				: [...emitConstant(4), ...emitSimd(i8ShrU)]),
+			...emitGet(locals.bits),
+			...emitBytes(Array.from({ length: 16 }, (_, lane) => 2 * half + Math.floor(lane / 8))),
+			...emitSimd(swizzle),
+			...emitBytes(mask),
+			...emitSimd(and),
+			...emitBytes(mask),
+			...emitSimd(i8Eq),
+			...emitWords(0x10101010),
+			...emitSimd(and),
+			...emitSimd(or),
+			...emitWords(0x10101010),
+			...emitSimd(i8Sub),
+			...emitSet(locals.raw),
+			...emitBlockWiden(half),
+		]),
+		...emitBlockClear(width),
+		...groups.flatMap((group) => [
+			...emitBlockDots(group, 0, 0, 1),
+			...emitBlockDots(group, 16, 2, 3),
+			...emitBlockScale(group),
+		]),
+		...emitBlockStep(GGUF_BLOCKS.Q5_0.bytes, GGUF_BLOCKS.Q5_0.elements),
+	]
+}
+
+/**
+ * Emits one `Q4_K` block of a multiply over `width` group tokens.
+ *
+ * @remarks
+ * A `block_q4_K` holds its half-precision scale and minimum scale, 12 bytes of 6-bit sub-block
+ * scales and minimums, then 128 bytes of nibbles: each 64 elements take 32 bytes, the low nibbles
+ * first. It unpacks the scales and minimums as llama.cpp's `utmp` words read `get_scale_min_k4`, then
+ * takes each 32-element sub-block's dot of its nibbles times its scale with the token's `Q8_K`
+ * quants. The minimums dot the token's per-32 sums, and each lane adds
+ * `fround(f32(p) * fround(d * a)) - fround(f32(m) * fround(dmin * a))`.
+ *
+ * @example
+ * ```ts
+ * emitQ4_KBlock(4).length > 0 // true
+ * ```
+ */
+export function emitQ4_KBlock(width: number): readonly number[] {
+	const locals = MULTIPLY_LOCALS.block
+	const opcodes = WASM_OPCODES
+	const simd = WASM_SIMD
+	const groups = Array.from({ length: width }, (_, group) => group)
+	const words = [4, 8, 12].map((offset) => [
+		...emitGet(locals.pointer),
+		...emitAccess([opcodes.i32Load], 0, offset),
+	])
+	const [first = [], second = [], third = []] = words
+	return [
+		...emitHalf(locals.pointer, 0, locals.scratch),
+		...emitSet(locals.scale),
+		...emitHalf(locals.pointer, 2, locals.scratch),
+		...emitSet(locals.shift),
+		...first,
+		...emitConstant(0x3f3f3f3f),
+		opcodes.i32And,
+		...emitSet(locals.scalesLow),
+		...third,
+		...emitConstant(0x0f0f0f0f),
+		opcodes.i32And,
+		...first,
+		...emitConstant(6),
+		opcodes.i32ShrU,
+		...emitConstant(0x03030303),
+		opcodes.i32And,
+		...emitConstant(4),
+		opcodes.i32Shl,
+		opcodes.i32Or,
+		...emitSet(locals.scalesHigh),
+		...second,
+		...emitConstant(0x3f3f3f3f),
+		opcodes.i32And,
+		...emitSet(locals.minsLow),
+		...third,
+		...emitConstant(4),
+		opcodes.i32ShrU,
+		...emitConstant(0x0f0f0f0f),
+		opcodes.i32And,
+		...second,
+		...emitConstant(6),
+		opcodes.i32ShrU,
+		...emitConstant(0x03030303),
+		opcodes.i32And,
+		...emitConstant(4),
+		opcodes.i32Shl,
+		opcodes.i32Or,
+		...emitSet(locals.minsHigh),
+		...emitBlockClear(width),
+		...[0, 1, 2, 3].flatMap((chunk) =>
+			[0, 1].flatMap((nibble) => {
+				const index = 2 * chunk + nibble
+				return [
+					...emitGet(index < 4 ? locals.scalesLow : locals.scalesHigh),
+					...emitConstant(8 * (index % 4)),
+					opcodes.i32ShrU,
+					...emitConstant(0xff),
+					opcodes.i32And,
+					...emitSimd(simd.i16Splat),
+					...emitSet(locals.multiplier),
+					...[0, 1].flatMap((quarter) => [
+						...emitVector(emitGet(locals.pointer), 16 + 32 * chunk + 16 * quarter),
+						...(nibble === 0
+							? [...emitWords(0x0f0f0f0f), ...emitSimd(simd.and)]
+							: [...emitConstant(4), ...emitSimd(simd.i8ShrU)]),
+						...emitSet(locals.raw),
+						...emitGet(locals.raw),
+						...emitSimd(simd.i16LowU),
+						...emitGet(locals.multiplier),
+						...emitSimd(simd.i16Mul),
+						...emitSet(locals.weight),
+						...emitGet(locals.raw),
+						...emitSimd(simd.i16HighU),
+						...emitGet(locals.multiplier),
+						...emitSimd(simd.i16Mul),
+						...emitSet(locals.weight + 1),
+						...groups.flatMap((group) =>
+							emitBlockDots(group, 64 * chunk + 32 * nibble + 16 * quarter, 0, 1),
+						),
+					]),
+				]
+			}),
+		),
+		...emitGet(locals.minsLow),
+		...emitSimd(simd.i32Splat),
+		...emitGet(locals.minsHigh),
+		...emitSimd(simd.i32Replace),
+		1,
+		...emitSimd(simd.i16LowU),
+		...emitSet(locals.weight + 2),
+		...groups.flatMap((group) => [
+			...emitAddress(locals.group + group, locals.scales),
+			...emitAccess([opcodes.f32Load], 2, 0),
+			...emitSet(locals.factor),
+			...emitGet(locals.sum + group),
+			...emitGet(locals.dot + group),
+			...emitSimd(simd.convert),
+			...emitGet(locals.scale),
+			...emitGet(locals.factor),
+			opcodes.f32Mul,
+			...emitSimd(simd.splat),
+			...emitSimd(simd.mul),
+			...emitGet(locals.weight + 2),
+			...emitVector(emitAddress(locals.group + group, locals.sums), 0),
+			...emitSimd(simd.i32Dot),
+			...emitSimd(simd.convert),
+			...emitGet(locals.shift),
+			...emitGet(locals.factor),
+			opcodes.f32Mul,
+			...emitSimd(simd.splat),
+			...emitSimd(simd.mul),
+			...emitSimd(simd.sub),
+			...emitSimd(simd.add),
+			...emitSet(locals.sum + group),
+		]),
+		...emitBlockStep(GGUF_BLOCKS.Q4_K.bytes, GGUF_BLOCKS.Q4_K.elements),
+	]
+}
+
+/**
+ * Emits one `Q6_K` block of a multiply over `width` group tokens.
+ *
+ * @remarks
+ * A `block_q6_K` holds 128 bytes of low nibbles, 64 bytes of high bit pairs, 16 signed 8-bit
+ * sub-block scales, then its half-precision scale. Each 16 elements rebuild their 6-bit values from
+ * a nibble and a bit pair, minus 32, as `dequantize_row_q6_K` does, times their sub-block's scale,
+ * and take the dot with the token's `Q8_K` quants. `emitBlockScale` then adds the lanes, scaled.
+ *
+ * @example
+ * ```ts
+ * emitQ6_KBlock(4).length > 0 // true
+ * ```
+ */
+export function emitQ6_KBlock(width: number): readonly number[] {
+	const locals = MULTIPLY_LOCALS.block
+	const simd = WASM_SIMD
+	const groups = Array.from({ length: width }, (_, group) => group)
+	const runs = [0, 1].flatMap((half) =>
+		[0, 1, 2, 3].flatMap((part) => [0, 1].map((quarter) => [half, part, quarter] as const)),
+	)
+	return [
+		...emitHalf(locals.pointer, 208, locals.scratch),
+		...emitSet(locals.scale),
+		...emitBlockClear(width),
+		...runs.flatMap(([half, part, quarter]) => [
+			...emitGet(locals.pointer),
+			...emitAccess([WASM_OPCODES.i32Load8S], 0, 192 + 8 * half + 2 * part + quarter),
+			...emitSimd(simd.i16Splat),
+			...emitSet(locals.multiplier),
+			...emitVector(emitGet(locals.pointer), 64 * half + 32 * (part % 2) + 16 * quarter),
+			...(part < 2
+				? [...emitWords(0x0f0f0f0f), ...emitSimd(simd.and)]
+				: [...emitConstant(4), ...emitSimd(simd.i8ShrU)]),
+			...emitVector(emitGet(locals.pointer), 128 + 32 * half + 16 * quarter),
+			...(part === 0 ? [] : [...emitConstant(2 * part), ...emitSimd(simd.i8ShrU)]),
+			...emitWords(0x03030303),
+			...emitSimd(simd.and),
+			...emitConstant(4),
+			...emitSimd(simd.i8Shl),
+			...emitSimd(simd.or),
+			...emitWords(0x20202020),
+			...emitSimd(simd.i8Sub),
+			...emitSet(locals.raw),
+			...emitGet(locals.raw),
+			...emitSimd(simd.i16LowS),
+			...emitGet(locals.multiplier),
+			...emitSimd(simd.i16Mul),
+			...emitSet(locals.weight),
+			...emitGet(locals.raw),
+			...emitSimd(simd.i16HighS),
+			...emitGet(locals.multiplier),
+			...emitSimd(simd.i16Mul),
+			...emitSet(locals.weight + 1),
+			...groups.flatMap((group) =>
+				emitBlockDots(group, 128 * half + 32 * part + 16 * quarter, 0, 1),
+			),
+		]),
+		...groups.flatMap((group) => emitBlockScale(group)),
+		...emitBlockStep(GGUF_BLOCKS.Q6_K.bytes, GGUF_BLOCKS.Q6_K.elements),
+	]
+}
+
+/**
+ * Emits one group step of a multiply over quantized blocks: the group's activation row pointers,
+ * zeroed accumulators, the walk over the weight row's blocks, and the stores to
+ * `output[(token + group) * stride + row]`.
+ *
+ * @remarks
+ * A quantized activation row holds the quants of every block, then each block's single-precision
+ * scale, then, for `Q8_K`, each block's eight 16-bit sums of 32 quants. The walk ends when the block
+ * pointer equals the row's end, which holds for a row that ends at the memory's last byte too.
+ *
+ * @param width - The group tokens the step holds
+ * @param block - Emits one block over `width` group tokens
+ *
+ * @example
+ * ```ts
+ * emitBlockGroup(1, emitQ8_0Block).at(-1) // 10, the token local's set
+ * ```
+ */
+export function emitBlockGroup(
+	width: number,
+	block: (width: number) => readonly number[],
+): readonly number[] {
+	const locals = MULTIPLY_LOCALS.block
+	const { i32Mul, i32Add, i32Shl, i32Eq, f32Store } = WASM_OPCODES
+	const groups = Array.from({ length: width }, (_, group) => group)
+	return [
+		...groups.flatMap((group) => [
+			...emitGet(locals.input),
+			...emitOffset(locals.token, group),
+			...emitGet(locals.span),
+			i32Mul,
+			i32Add,
+			...emitSet(locals.group + group),
+			...emitZero(),
+			...emitSet(locals.sum + group),
+		]),
+		...emitGet(locals.origin),
+		...emitSet(locals.pointer),
+		...emitConstant(0),
+		...emitSet(locals.quants),
+		...emitGet(locals.columns),
+		...emitSet(locals.scales),
+		...emitGet(locals.columns),
+		...emitGet(locals.blocks),
+		...emitConstant(2),
+		i32Shl,
+		i32Add,
+		...emitSet(locals.sums),
+		...emitLoop([...emitGet(locals.pointer), ...emitGet(locals.bound), i32Eq], block(width)),
+		...groups.flatMap((group) => [
+			...emitGet(locals.output),
+			...emitOffset(locals.token, group),
+			...emitGet(locals.stride),
+			i32Mul,
+			...emitGet(locals.row),
+			i32Add,
+			...emitConstant(2),
+			i32Shl,
+			i32Add,
+			...emitReduce(locals.sum + group),
+			f32Store,
+			2,
+			0,
+		]),
+		...emitIncrement(locals.token, width),
+	]
+}
+
+/**
+ * Emits the whole body of a multiply over quantized blocks, length-prefixed.
+ *
+ * @remarks
+ * The function takes the `multiply` export's parameters, with `input` the byte address of the
+ * quantized activation rows. It computes `output[t * stride + r]` for rows `r` in `[start, end)` and
+ * every token `t` below `count`, as the sum over the row's blocks that `block` emits, so `columns`
+ * must be a multiple of the block's elements. Its loops nest tiles of `KERNEL_TILE` tokens
+ * outermost, then each weight row of the share, then groups of `KERNEL_GROUP` tokens with a
+ * one-token tail. It holds no relaxed instruction and takes the same form in the strict and the fast
+ * mode, so its bits agree on every host.
+ *
+ * @param geometry - The weight block: its elements and its bytes
+ * @param activation - The bytes one block of the activations takes, as `computeActivationBytes`
+ * counts them
+ * @param block - Emits one block over a number of group tokens
+ *
+ * @example
+ * ```ts
+ * emitBlockMultiply(GGUF_BLOCKS.Q8_0, 36, emitQ8_0Block).length > 0 // true
+ * ```
+ */
+export function emitBlockMultiply(
+	geometry: { readonly elements: number; readonly bytes: number },
+	activation: number,
+	block: (width: number) => readonly number[],
+): readonly number[] {
+	const locals = MULTIPLY_LOCALS.block
+	const { i32Mul, i32Add, i32ShrU, i32GeS, i32GtS, i32LtS, select, end } = WASM_OPCODES
+	const declaration = encodeVector([
+		[22, WASM_TYPES.i32],
+		[3, WASM_TYPES.f32],
+		[16, WASM_TYPES.v128],
+	])
+	const prologue = [
+		...emitGet(locals.columns),
+		...emitConstant(Math.log2(geometry.elements)),
+		i32ShrU,
+		...emitSet(locals.blocks),
+		...emitGet(locals.blocks),
+		...emitConstant(geometry.bytes),
+		i32Mul,
+		...emitSet(locals.pitch),
+		...emitGet(locals.blocks),
+		...emitConstant(activation),
+		i32Mul,
+		...emitSet(locals.span),
+		...emitConstant(0),
+		...emitSet(locals.tile),
+	]
+	const rows = emitLoop(
+		[...emitGet(locals.row), ...emitGet(locals.end), i32GeS],
+		[
+			...emitGet(locals.weights),
+			...emitGet(locals.row),
+			...emitGet(locals.pitch),
+			i32Mul,
+			i32Add,
+			...emitSet(locals.origin),
+			...emitGet(locals.origin),
+			...emitGet(locals.pitch),
+			i32Add,
+			...emitSet(locals.bound),
+			...emitGet(locals.tile),
+			...emitSet(locals.token),
+			...emitLoop(
+				[...emitOffset(locals.token, KERNEL_GROUP), ...emitGet(locals.stop), i32GtS],
+				emitBlockGroup(KERNEL_GROUP, block),
+			),
+			...emitLoop(
+				[...emitOffset(locals.token, 1), ...emitGet(locals.stop), i32GtS],
+				emitBlockGroup(1, block),
+			),
+			...emitIncrement(locals.row, 1),
+		],
+	)
+	const tiles = emitLoop(
+		[...emitGet(locals.tile), ...emitGet(locals.count), i32GeS],
+		[
+			...emitOffset(locals.tile, KERNEL_TILE),
+			...emitGet(locals.count),
+			...emitOffset(locals.tile, KERNEL_TILE),
+			...emitGet(locals.count),
+			i32LtS,
+			select,
+			...emitSet(locals.stop),
+			...emitGet(locals.start),
+			...emitSet(locals.row),
+			...rows,
+			...emitIncrement(locals.tile, KERNEL_TILE),
+		],
+	)
+	const body = [...declaration, ...prologue, ...tiles, end]
+	return [...encodeUnsigned(body.length), ...body]
+}
+
+/**
+ * Emits the narrowing of a quantizer's four integer vectors to sixteen signed bytes, stored at the
+ * current quants pointer plus a constant offset.
+ *
+ * @example
+ * ```ts
+ * emitNarrow(16).slice(-3) // [0x0b, 0, 16], the store and its offset
+ * ```
+ */
+export function emitNarrow(offset: number): readonly number[] {
+	const { quants, lanes } = MULTIPLY_LOCALS.quantize
+	return [
+		...emitGet(quants),
+		...emitGet(lanes),
+		...emitGet(lanes + 1),
+		...emitSimd(WASM_SIMD.i16Narrow),
+		...emitGet(lanes + 2),
+		...emitGet(lanes + 3),
+		...emitSimd(WASM_SIMD.i16Narrow),
+		...emitSimd(WASM_SIMD.i8Narrow),
+		...emitAccess(emitSimd(WASM_SIMD.store), 0, offset),
+	]
+}
+
+/**
+ * Emits the rounding of a quantizer's `vector` local half away from zero, as C's `roundf` rounds,
+ * into one of its integer vectors.
+ *
+ * @remarks
+ * It adds to the truncated value the sign of the value wherever the dropped fraction is at least
+ * one half, then converts each lane to a 32-bit integer.
+ *
+ * @example
+ * ```ts
+ * emitRoundAway(26).at(-1) // 26, the integer vector's set
+ * ```
+ */
+export function emitRoundAway(target: number): readonly number[] {
+	const { vector, whole } = MULTIPLY_LOCALS.quantize
+	const simd = WASM_SIMD
+	return [
+		...emitGet(vector),
+		...emitSimd(simd.trunc),
+		...emitSet(whole),
+		...emitGet(whole),
+		...emitGet(vector),
+		...emitGet(whole),
+		...emitSimd(simd.sub),
+		...emitSimd(simd.abs),
+		...emitBytes([0, 1, 2, 3].flatMap(() => encodeFloat32(0.5))),
+		...emitSimd(simd.ge),
+		...emitGet(vector),
+		...emitWords(0x80000000),
+		...emitSimd(simd.and),
+		...emitBytes([0, 1, 2, 3].flatMap(() => encodeFloat32(1))),
+		...emitSimd(simd.or),
+		...emitSimd(simd.and),
+		...emitSimd(simd.add),
+		...emitSimd(simd.truncate),
+		...emitSet(target),
+	]
+}
+
+/**
+ * Emits one block of the `Q8_0` activation quantizer, as `quantize_row_q8_0_ref` quantizes 32
+ * values.
+ *
+ * @remarks
+ * The scale is `amax / 127`, stored as its half-precision rounding, and each value multiplied by
+ * `1 / scale` rounds half away from zero. An all-zero block takes a zero scale and zero quants.
+ *
+ * @example
+ * ```ts
+ * emitQ8_0Quantize().length > 0 // true
+ * ```
+ */
+export function emitQ8_0Quantize(): readonly number[] {
+	const locals = MULTIPLY_LOCALS.quantize
+	const opcodes = WASM_OPCODES
+	const simd = WASM_SIMD
+	return [
+		...emitVector(emitGet(locals.source), 0),
+		...emitSimd(simd.abs),
+		...[1, 2, 3, 4, 5, 6, 7].flatMap((part) => [
+			...emitVector(emitGet(locals.source), 16 * part),
+			...emitSimd(simd.abs),
+			...emitSimd(simd.max),
+		]),
+		...emitSet(locals.vector),
+		...emitLane(locals.vector, 0),
+		...emitLane(locals.vector, 1),
+		opcodes.f32Max,
+		...emitLane(locals.vector, 2),
+		...emitLane(locals.vector, 3),
+		opcodes.f32Max,
+		opcodes.f32Max,
+		...emitSet(locals.peak),
+		...emitGet(locals.peak),
+		...emitFloat(127),
+		opcodes.f32Div,
+		...emitSet(locals.step),
+		...emitFloat(1),
+		...emitGet(locals.step),
+		opcodes.f32Div,
+		...emitFloat(0),
+		...emitGet(locals.step),
+		...emitFloat(0),
+		opcodes.f32Ne,
+		opcodes.select,
+		...emitSet(locals.inverse),
+		...emitGet(locals.scales),
+		...emitRoundHalf(locals.step, locals.word, locals.shifted, locals.base, locals.bias),
+		opcodes.f32Store,
+		2,
+		0,
+		...emitGet(locals.inverse),
+		...emitSimd(simd.splat),
+		...emitSet(locals.multiplier),
+		...[0, 1].flatMap((half) => [
+			...[0, 1, 2, 3].flatMap((part) => [
+				...emitVector(emitGet(locals.source), 64 * half + 16 * part),
+				...emitGet(locals.multiplier),
+				...emitSimd(simd.mul),
+				...emitSet(locals.vector),
+				...emitRoundAway(locals.lanes + part),
+			]),
+			...emitNarrow(16 * half),
+		]),
+		...emitIncrement(locals.source, 128),
+		...emitIncrement(locals.quants, 32),
+		...emitIncrement(locals.scales, 4),
+	]
+}
+
+/**
+ * Emits one block of the `Q8_K` activation quantizer, as `quantize_row_q8_K_ref` quantizes 256
+ * values.
+ *
+ * @remarks
+ * `max` is the first value of the largest magnitude. The scale is `1 / iscale` with
+ * `iscale = -127 / max`, and each value times `iscale` rounds to the nearest integer, ties to even,
+ * at most 127. A block whose largest magnitude is below 1e-30 takes a zero scale and zero quants.
+ * Each run of 32 quants also stores its sum as a 16-bit integer.
+ *
+ * @example
+ * ```ts
+ * emitQ8_KQuantize().length > 0 // true
+ * ```
+ */
+export function emitQ8_KQuantize(): readonly number[] {
+	const locals = MULTIPLY_LOCALS.quantize
+	const opcodes = WASM_OPCODES
+	const simd = WASM_SIMD
+	return [
+		...emitFloat(0),
+		...emitSet(locals.peak),
+		...emitFloat(0),
+		...emitSet(locals.top),
+		...emitGet(locals.source),
+		...emitSet(locals.cursor),
+		...emitGet(locals.source),
+		...emitConstant(1024),
+		opcodes.i32Add,
+		...emitSet(locals.bound),
+		...emitLoop(
+			[...emitGet(locals.cursor), ...emitGet(locals.bound), opcodes.i32Eq],
+			[
+				...emitGet(locals.cursor),
+				...emitAccess([opcodes.f32Load], 2, 0),
+				...emitSet(locals.value),
+				...emitGet(locals.value),
+				opcodes.f32Abs,
+				...emitGet(locals.peak),
+				...emitGet(locals.value),
+				opcodes.f32Abs,
+				...emitGet(locals.peak),
+				opcodes.f32Gt,
+				opcodes.select,
+				...emitGet(locals.value),
+				...emitGet(locals.top),
+				...emitGet(locals.value),
+				opcodes.f32Abs,
+				...emitGet(locals.peak),
+				opcodes.f32Gt,
+				opcodes.select,
+				...emitSet(locals.top),
+				...emitSet(locals.peak),
+				...emitIncrement(locals.cursor, 4),
+			],
+		),
+		...emitFloat(0),
+		...emitFloat(-127),
+		...emitGet(locals.top),
+		opcodes.f32Div,
+		...emitGet(locals.peak),
+		...emitFloat(1e-30),
+		opcodes.f32Lt,
+		opcodes.select,
+		...emitSet(locals.inverse),
+		...emitGet(locals.scales),
+		...emitFloat(0),
+		...emitFloat(1),
+		...emitGet(locals.inverse),
+		opcodes.f32Div,
+		...emitGet(locals.peak),
+		...emitFloat(1e-30),
+		opcodes.f32Lt,
+		opcodes.select,
+		opcodes.f32Store,
+		2,
+		0,
+		...emitGet(locals.inverse),
+		...emitSimd(simd.splat),
+		...emitSet(locals.multiplier),
+		...[0, 1, 2, 3, 4, 5, 6, 7].flatMap((run) => [
+			...emitZero(),
+			...emitSet(locals.total),
+			...[0, 1].flatMap((half) => [
+				...[0, 1, 2, 3].flatMap((part) => [
+					...emitVector(emitGet(locals.source), 128 * run + 64 * half + 16 * part),
+					...emitGet(locals.multiplier),
+					...emitSimd(simd.mul),
+					...emitSimd(simd.nearest),
+					...emitSimd(simd.truncate),
+					...emitWords(127),
+					...emitSimd(simd.i32MinS),
+					...emitSet(locals.lanes + part),
+					...emitGet(locals.total),
+					...emitGet(locals.lanes + part),
+					...emitSimd(simd.i32Add),
+					...emitSet(locals.total),
+				]),
+				...emitNarrow(32 * run + 16 * half),
+			]),
+			...emitGet(locals.sums),
+			...[0, 1, 2, 3].flatMap((lane) => [
+				...emitGet(locals.total),
+				...emitSimd(simd.i32Extract),
+				lane,
+			]),
+			opcodes.i32Add,
+			opcodes.i32Add,
+			opcodes.i32Add,
+			...emitAccess([opcodes.i32Store16], 1, 2 * run),
+		]),
+		...emitIncrement(locals.source, 1024),
+		...emitIncrement(locals.quants, 256),
+		...emitIncrement(locals.scales, 4),
+		...emitIncrement(locals.sums, 16),
+	]
+}
+
+/**
+ * Emits the whole body of an activation quantizer, length-prefixed: `quantize(input, output,
+ * columns, count)` writes `count` rows of `columns` single-precision values from `input` as
+ * quantized rows from `output`.
+ *
+ * @remarks
+ * Each quantized row takes `columns / elements * activation` bytes: every block's quants, then each
+ * block's single-precision scale, then, for `Q8_K`, each block's sums. `block` quantizes one block
+ * and steps the pointers past it.
+ *
+ * @param elements - The values one block quantizes: 32 for `Q8_0`, 256 for `Q8_K`
+ * @param activation - The bytes one quantized block takes, as `computeActivationBytes` counts them
+ * @param block - The instructions of one block
+ *
+ * @example
+ * ```ts
+ * emitQuantize(32, 36, emitQ8_0Quantize()).length > 0 // true
+ * ```
+ */
+export function emitQuantize(
+	elements: number,
+	activation: number,
+	block: readonly number[],
+): readonly number[] {
+	const locals = MULTIPLY_LOCALS.quantize
+	const { i32Mul, i32Add, i32Shl, i32ShrU, i32GeS, end } = WASM_OPCODES
+	const declaration = encodeVector([
+		[13, WASM_TYPES.i32],
+		[6, WASM_TYPES.f32],
+		[8, WASM_TYPES.v128],
+	])
+	const instructions = [
+		...emitGet(locals.columns),
+		...emitConstant(Math.log2(elements)),
+		i32ShrU,
+		...emitSet(locals.blocks),
+		...emitConstant(0),
+		...emitSet(locals.token),
+		...emitLoop(
+			[...emitGet(locals.token), ...emitGet(locals.count), i32GeS],
+			[
+				...emitGet(locals.input),
+				...emitGet(locals.token),
+				...emitGet(locals.columns),
+				i32Mul,
+				...emitConstant(2),
+				i32Shl,
+				i32Add,
+				...emitSet(locals.source),
+				...emitGet(locals.output),
+				...emitGet(locals.token),
+				...emitGet(locals.blocks),
+				i32Mul,
+				...emitConstant(activation),
+				i32Mul,
+				i32Add,
+				...emitSet(locals.target),
+				...emitGet(locals.target),
+				...emitSet(locals.quants),
+				...emitGet(locals.target),
+				...emitGet(locals.columns),
+				i32Add,
+				...emitSet(locals.scales),
+				...emitGet(locals.scales),
+				...emitGet(locals.blocks),
+				...emitConstant(2),
+				i32Shl,
+				i32Add,
+				...emitSet(locals.sums),
+				...emitConstant(0),
+				...emitSet(locals.block),
+				...emitLoop(
+					[...emitGet(locals.block), ...emitGet(locals.blocks), i32GeS],
+					[...block, ...emitIncrement(locals.block, 1)],
+				),
+				...emitIncrement(locals.token, 1),
+			],
+		),
+		end,
+	]
+	const body = [...declaration, ...instructions]
 	return [...encodeUnsigned(body.length), ...body]
 }
 
@@ -4874,15 +6011,20 @@ export function emitGate(strict: boolean): readonly number[] {
  *
  * @remarks
  * The module imports the memory as `env.memory`. `multiply(weights, input, output, rows, columns,
- * count, reach, start, end)`, `attend(queries, keys, values, output, past, heads, ratio, head,
+ * count, stride, start, end)`, `attend(queries, keys, values, output, past, heads, ratio, head,
  * projection, span, dimension, start, end)`, and `gate(input, output, width, start, end)` take byte
  * addresses into the memory and run one share; `buildMultiplyArguments`, `buildAttendArguments`, and
- * `buildGateArguments` resolve every argument but the share. The strict build uses no relaxed
- * operation and exports its own arithmetic `exponentiate`, which matches `exponentiate` bit for bit,
- * and its `gate` calls it. The fast build uses `f32x4.relaxed_madd`, imports `env.exp`, which every caller supplies as
- * `Math.exp`, and exports that import as `exponentiate`. A shared build imports a shared memory with
- * a maximum of `KERNEL_PAGES`; a private build imports an unshared memory of any size. No toolchain
- * runs: TypeScript writes every byte.
+ * `buildGateArguments` resolve every argument but the share. `multiply` reads `F32` weights.
+ * `multiplyQ5_0`, `multiplyQ8_0`, `multiplyQ4_K`, and `multiplyQ6_K` take `multiply`'s parameters
+ * and read weights stored as the blocks of the format their name ends with, against activation rows
+ * that `quantizeQ8_0(input, output, columns, count)` or `quantizeQ8_K` wrote, as `ACTIVATION_FORMATS`
+ * pairs them. The block multiplies and the quantizers hold no relaxed instruction in either build.
+ * The strict build uses no relaxed operation and exports its own arithmetic `exponentiate`, which
+ * matches `exponentiate` bit for bit, and its `gate` calls it. The fast build's `multiply` uses
+ * `f32x4.relaxed_madd`; it imports `env.exp`, which every caller supplies as `Math.exp`, and exports
+ * that import as `exponentiate`. A shared build imports a shared memory with a maximum of
+ * `KERNEL_PAGES`; a private build imports an unshared memory of any size. No toolchain runs:
+ * TypeScript writes every byte.
  *
  * @param strict - If `true`, builds the strict mode; if `false`, the fast mode
  * @param shared - If `true`, imports a shared memory; if `false`, an unshared one
@@ -4901,22 +6043,63 @@ export function buildKernel(strict: boolean, shared: boolean): Uint8Array<ArrayB
 		[form, ...encodeVector(Array.from({ length: 13 }, () => [i32])), ...encodeVector([])],
 		[form, ...encodeVector([[f64]]), ...encodeVector([[f64]])],
 		[form, ...encodeVector(Array.from({ length: 5 }, () => [i32])), ...encodeVector([])],
+		[form, ...encodeVector(Array.from({ length: 4 }, () => [i32])), ...encodeVector([])],
 	])
 	const limits = shared
 		? [0x03, ...encodeUnsigned(0), ...encodeUnsigned(KERNEL_PAGES)]
 		: [0x00, ...encodeUnsigned(0)]
 	const memory = [...encodeName('env'), ...encodeName('memory'), 0x02, ...limits]
 	const exponential = [...encodeName('env'), ...encodeName('exp'), 0x00, ...encodeUnsigned(2)]
+	const blocks: ReadonlyArray<readonly [name: string, type: number, body: readonly number[]]> = [
+		[
+			'multiplyQ5_0',
+			0,
+			emitBlockMultiply(GGUF_BLOCKS.Q5_0, computeActivationBytes('Q5_0', 32), emitQ5_0Block),
+		],
+		[
+			'multiplyQ8_0',
+			0,
+			emitBlockMultiply(GGUF_BLOCKS.Q8_0, computeActivationBytes('Q8_0', 32), emitQ8_0Block),
+		],
+		[
+			'multiplyQ4_K',
+			0,
+			emitBlockMultiply(GGUF_BLOCKS.Q4_K, computeActivationBytes('Q4_K', 256), emitQ4_KBlock),
+		],
+		[
+			'multiplyQ6_K',
+			0,
+			emitBlockMultiply(GGUF_BLOCKS.Q6_K, computeActivationBytes('Q6_K', 256), emitQ6_KBlock),
+		],
+		['quantizeQ8_0', 4, emitQuantize(32, computeActivationBytes('Q8_0', 32), emitQ8_0Quantize())],
+		['quantizeQ8_K', 4, emitQuantize(256, computeActivationBytes('Q4_K', 256), emitQ8_KQuantize())],
+	]
+	const defined: ReadonlyArray<readonly [name: string, type: number, body: readonly number[]]> =
+		strict
+			? [
+					['multiply', 0, emitMultiply(true)],
+					['attend', 1, emitAttend(true)],
+					['exponentiate', 2, emitExponentiate()],
+					['gate', 3, emitGate(true)],
+					...blocks,
+				]
+			: [
+					['multiply', 0, emitMultiply(false)],
+					['attend', 1, emitAttend(false)],
+					['gate', 3, emitGate(false)],
+					...blocks,
+				]
 	const first = strict ? 0 : 1
 	const exports = encodeVector([
-		[...encodeName('multiply'), 0x00, ...encodeUnsigned(first)],
-		[...encodeName('attend'), 0x00, ...encodeUnsigned(first + 1)],
-		[...encodeName('exponentiate'), 0x00, ...encodeUnsigned(strict ? 2 : 0)],
-		[...encodeName('gate'), 0x00, ...encodeUnsigned(3)],
+		...defined.map(([name], index) => [
+			...encodeName(name),
+			0x00,
+			...encodeUnsigned(first + index),
+		]),
+		...(strict ? [] : [[...encodeName('exponentiate'), 0x00, ...encodeUnsigned(0)]]),
 	])
-	const bodies = strict
-		? [emitMultiply(true), emitAttend(true), emitExponentiate(), emitGate(true)]
-		: [emitMultiply(false), emitAttend(false), emitGate(false)]
+	const bodies = defined.map(([, , body]) => body)
+	const functions = defined.map(([, type]) => [type])
 	return new Uint8Array([
 		0x00,
 		0x61,
@@ -4928,7 +6111,7 @@ export function buildKernel(strict: boolean, shared: boolean): Uint8Array<ArrayB
 		0x00,
 		...encodeSection(1, types),
 		...encodeSection(2, encodeVector(strict ? [memory] : [memory, exponential])),
-		...encodeSection(3, encodeVector(strict ? [[0], [1], [2], [3]] : [[0], [1], [3]])),
+		...encodeSection(3, encodeVector(functions)),
 		...encodeSection(7, exports),
 		...encodeSection(10, encodeVector(bodies)),
 	])
@@ -5241,9 +6424,9 @@ export function computeDot(
  * @remarks
  * The exactness oracle of the WebAssembly `multiply` export, and the kernel where the host refuses
  * SIMD. It takes the export's arguments: byte addresses into the memory, then `rows`, `columns`,
- * `count`, `reach`, and the share's `[start, end)` rows. It writes `output[t * rows + r]`, the sum
- * over the first `reach` columns of `weight[r, c] * input[t, c]`, accumulated in double precision
- * and stored in single precision.
+ * `count`, `stride`, and the share's `[start, end)` rows. It writes `output[t * stride + r]`, the
+ * sum over the columns of `weight[r, c] * input[t, c]` for `F32` weights, accumulated in double
+ * precision and stored in single precision.
  *
  * @example
  * ```ts
@@ -5255,10 +6438,11 @@ export function multiplyRows(
 	weights: number,
 	input: number,
 	output: number,
-	rows: number,
+	// The export's row count, which the share's bounds already carry.
+	_rows: number,
 	columns: number,
 	count: number,
-	reach: number,
+	stride: number,
 	start: number,
 	end: number,
 ): void {
@@ -5269,7 +6453,451 @@ export function multiplyRows(
 	for (let token = 0; token < count; token += 1) {
 		const vector = source + token * columns
 		for (let row = start; row < end; row += 1) {
-			view[target + token * rows + row] = computeDot(view, matrix + row * columns, vector, reach)
+			view[target + token * stride + row] = computeDot(
+				view,
+				matrix + row * columns,
+				vector,
+				columns,
+			)
+		}
+	}
+}
+
+/**
+ * Counts the bytes one activation row of a multiply takes, for the format its weights keep.
+ *
+ * @remarks
+ * `F32` activations take 4 bytes a value. A quantized row holds one signed byte a value, then one
+ * single-precision scale a block, then, for `Q8_K`, eight 16-bit sums a block, one per 32 values:
+ * 36 bytes per 32 values for `Q8_0` and 276 per 256 for `Q8_K`. `ACTIVATION_FORMATS` names the
+ * activation format of each weight format.
+ *
+ * @param format - The weight format
+ * @param columns - The values the row holds, a whole number of activation blocks
+ * @returns The bytes
+ *
+ * @example
+ * ```ts
+ * computeActivationBytes('Q4_K', 256) // 276
+ * ```
+ */
+export function computeActivationBytes(format: WeightFormat, columns: number): number {
+	const activation = ACTIVATION_FORMATS[format]
+	if (activation === 'F32') return 4 * columns
+	return activation === 'Q8_0' ? columns + columns / 8 : columns + (5 * columns) / 64
+}
+
+/**
+ * Rounds a number to the nearest half-precision value, ties to even, from its exponent alone.
+ *
+ * @remarks
+ * It reads the value's binary exponent, takes the half-precision quantum at that exponent (at least
+ * the subnormal quantum, 2^-24), and rounds the value's multiple of the quantum. A magnitude of
+ * 65,520 or more rounds to the infinity of its sign. Zero, an infinity, and NaN return unchanged.
+ * It is the oracle of `emitRoundHalf`, from another mechanism than ggml's bit arithmetic.
+ *
+ * @example
+ * ```ts
+ * roundHalf(1 + 2 ** -11) // 1, a tie that rounds to the even neighbour
+ * ```
+ */
+export function roundHalf(value: number): number {
+	const magnitude = Math.abs(value)
+	if (magnitude === 0 || !Number.isFinite(value)) return value
+	if (magnitude >= 65_520) return Math.sign(value) * Number.POSITIVE_INFINITY
+	const estimate = Math.floor(Math.log2(magnitude))
+	const exponent =
+		2 ** estimate > magnitude
+			? estimate - 1
+			: 2 ** (estimate + 1) <= magnitude
+				? estimate + 1
+				: estimate
+	const quantum = 2 ** (Math.max(exponent, -14) - 10)
+	const scaled = magnitude / quantum
+	const floor = Math.floor(scaled)
+	const fraction = scaled - floor
+	const whole = fraction > 0.5 || (fraction === 0.5 && floor % 2 === 1) ? floor + 1 : floor
+	return Math.sign(value) * whole * quantum
+}
+
+/**
+ * Rounds a number half away from zero, as C's `roundf` rounds.
+ *
+ * @example
+ * ```ts
+ * roundAway(-2.5) // -3
+ * ```
+ */
+export function roundAway(value: number): number {
+	return Math.sign(value) * Math.floor(Math.abs(value) + 0.5)
+}
+
+/**
+ * Rounds a single-precision value to the nearest integer, ties to even, as llama.cpp's
+ * `nearest_int` rounds: by adding and subtracting 1.5 × 2^23 in single precision.
+ *
+ * @remarks
+ * It holds for magnitudes below 2^22, which every quantizer step stays within.
+ *
+ * @example
+ * ```ts
+ * roundEven(2.5) // 2
+ * ```
+ */
+export function roundEven(value: number): number {
+	return Math.fround(value + 12_582_912) - 12_582_912
+}
+
+/**
+ * Quantizes one activation row to `Q8_0`, as llama.cpp's `quantize_row_q8_0_ref` does, in the row
+ * layout the kernel's `quantizeQ8_0` export writes.
+ *
+ * @remarks
+ * Each 32 values take the scale `d = amax / 127` and the quants `roundf(value * (1 / d))`, a zero
+ * `d` giving zero quants. The row holds the quants, then each block's scale rounded to half
+ * precision and stored as a single-precision value, every step rounded to single precision.
+ *
+ * @param view - The values
+ * @param offset - The element of the row's first value
+ * @param columns - The values the row holds, a multiple of 32
+ * @returns A fresh row of `computeActivationBytes('Q8_0', columns)` bytes
+ *
+ * @example
+ * ```ts
+ * quantizeQ8_0Row(new Float32Array(32).fill(1), 0, 32)[0] // 127
+ * ```
+ */
+export function quantizeQ8_0Row(
+	view: Float32Array,
+	offset: number,
+	columns: number,
+): Uint8Array<ArrayBuffer> {
+	const steps = Float32Array.from(
+		{ length: columns / 32 },
+		(_, block) =>
+			view
+				.subarray(offset + 32 * block, offset + 32 * block + 32)
+				.reduce((peak, value) => Math.max(peak, Math.abs(value)), 0) / 127,
+	)
+	const inverses = steps.map((step) => (step === 0 ? 0 : 1 / step))
+	const quants = Int8Array.from({ length: columns }, (_, index) =>
+		roundAway(Math.fround((view[offset + index] ?? 0) * (inverses[Math.floor(index / 32)] ?? 0))),
+	)
+	const scales = steps.map((step) => roundHalf(step))
+	return Uint8Array.from([...new Uint8Array(quants.buffer), ...new Uint8Array(scales.buffer)])
+}
+
+/**
+ * Quantizes one activation row to `Q8_K`, as llama.cpp's `quantize_row_q8_K_ref` does, in the row
+ * layout the kernel's `quantizeQ8_K` export writes.
+ *
+ * @remarks
+ * Each 256 values take `iscale = -127 / max`, where `max` is the first value of the largest
+ * magnitude, the quants `min(127, nearest_int(iscale * value))`, and the scale `1 / iscale`; a block
+ * whose largest magnitude is below 1e-30 takes a zero scale and zero quants. The row holds the
+ * quants, then each block's single-precision scale, then each run of 32 quants' sum as a 16-bit
+ * integer, every step rounded to single precision.
+ *
+ * @param view - The values
+ * @param offset - The element of the row's first value
+ * @param columns - The values the row holds, a multiple of 256
+ * @returns A fresh row of `computeActivationBytes('Q4_K', columns)` bytes
+ *
+ * @example
+ * ```ts
+ * quantizeQ8_KRow(new Float32Array(256).fill(1), 0, 256)[0] // 129, the quant -127 as a byte
+ * ```
+ */
+export function quantizeQ8_KRow(
+	view: Float32Array,
+	offset: number,
+	columns: number,
+): Uint8Array<ArrayBuffer> {
+	const floor = Math.fround(1e-30)
+	const inverses = Float32Array.from({ length: columns / 256 }, (_, block) => {
+		const top = view
+			.subarray(offset + 256 * block, offset + 256 * block + 256)
+			.reduce((peak, value) => (Math.abs(value) > Math.abs(peak) ? value : peak), 0)
+		return Math.abs(top) < floor ? 0 : -127 / top
+	})
+	const quants = Int8Array.from({ length: columns }, (_, index) =>
+		Math.min(
+			127,
+			roundEven(
+				Math.fround((view[offset + index] ?? 0) * (inverses[Math.floor(index / 256)] ?? 0)),
+			),
+		),
+	)
+	const scales = inverses.map((inverse) => (inverse === 0 ? 0 : 1 / inverse))
+	const sums = Int16Array.from({ length: columns / 32 }, (_, run) =>
+		quants.subarray(32 * run, 32 * run + 32).reduce((total, quant) => total + quant, 0),
+	)
+	return Uint8Array.from([
+		...new Uint8Array(quants.buffer),
+		...new Uint8Array(scales.buffer),
+		...new Uint8Array(sums.buffer),
+	])
+}
+
+/**
+ * Sums a block's integer products into one lane, the lane `i32x4.dot_i16x8_s` gives them: the
+ * products of elements `i` with `floor((i mod 8) / 2)` equal to the lane, exactly.
+ *
+ * @param count - The elements of the block, a multiple of 8
+ * @param lane - The lane, from 0 to 3
+ * @param product - The integer product of the element at an index
+ * @returns The lane's exact sum
+ *
+ * @example
+ * ```ts
+ * computeLaneSum(8, 1, (index) => index) // 5, elements 2 and 3
+ * ```
+ */
+export function computeLaneSum(
+	count: number,
+	lane: number,
+	product: (index: number) => number,
+): number {
+	return Array.from(
+		{ length: count / 4 },
+		(_, pair) => 8 * Math.floor(pair / 2) + 2 * lane + (pair % 2),
+	).reduce((sum, index) => sum + product(index), 0)
+}
+
+/**
+ * Sums a multiply's blocks as the kernel's four lanes do: each lane adds its term of each block in
+ * single precision, then the lanes reduce as `(0 + 1) + (2 + 3)`.
+ *
+ * @param blocks - The blocks of the row
+ * @param term - The single-precision term a block adds to a lane
+ * @returns The sum, in single precision
+ *
+ * @example
+ * ```ts
+ * computeBlockSum(2, (block, lane) => lane) // 12
+ * ```
+ */
+export function computeBlockSum(
+	blocks: number,
+	term: (block: number, lane: number) => number,
+): number {
+	const lanes = Array.from({ length: blocks }, (_, block) => block).reduce<readonly number[]>(
+		(sums, block) => sums.map((sum, lane) => Math.fround(sum + term(block, lane))),
+		[0, 0, 0, 0],
+	)
+	return Math.fround(
+		Math.fround((lanes[0] ?? 0) + (lanes[1] ?? 0)) + Math.fround((lanes[2] ?? 0) + (lanes[3] ?? 0)),
+	)
+}
+
+/**
+ * Computes one output of the `multiplyQ8_0` export from a row of `Q8_0` blocks and a `Q8_0`
+ * activation row, as the kernel computes it, bit for bit.
+ *
+ * @remarks
+ * Each block's lanes hold exact integer dot products of its quants with the activation quants, and
+ * each lane adds `fround(f32(lane) * fround(d * a))`, where `d` is the block's half-precision scale
+ * and `a` the activation block's scale.
+ *
+ * @param view - The memory's bytes
+ * @param weight - The byte address of the weight row
+ * @param input - The byte address of the activation row
+ * @param columns - The values of each row, a multiple of 32
+ * @returns The output, in single precision
+ *
+ * @example
+ * ```ts
+ * computeQ8_0Dot(new DataView(memory.buffer), weight, input, 576)
+ * ```
+ */
+export function computeQ8_0Dot(
+	view: DataView,
+	weight: number,
+	input: number,
+	columns: number,
+): number {
+	return computeBlockSum(columns / 32, (block, lane) => {
+		const at = weight + 34 * block
+		const scale = Math.fround(
+			widenHalf(view.getUint16(at, true)) * view.getFloat32(input + columns + 4 * block, true),
+		)
+		const exact = computeLaneSum(
+			32,
+			lane,
+			(index) => view.getInt8(at + 2 + index) * view.getInt8(input + 32 * block + index),
+		)
+		return Math.fround(Math.fround(exact) * scale)
+	})
+}
+
+/**
+ * Computes one output of the `multiplyQ5_0` export from a row of `Q5_0` blocks and a `Q8_0`
+ * activation row, as the kernel computes it, bit for bit.
+ *
+ * @remarks
+ * Element `j` of a block reads its nibble (`j` below 16: the low nibble of byte `j`; otherwise the
+ * high nibble of byte `j - 16`) with bit `j` of the block's word as its fifth bit, minus 16, as
+ * `dequantize_row_q5_0` does; the lanes then add as `computeQ8_0Dot` states.
+ *
+ * @example
+ * ```ts
+ * computeQ5_0Dot(new DataView(memory.buffer), weight, input, 576)
+ * ```
+ */
+export function computeQ5_0Dot(
+	view: DataView,
+	weight: number,
+	input: number,
+	columns: number,
+): number {
+	return computeBlockSum(columns / 32, (block, lane) => {
+		const at = weight + 22 * block
+		const word = view.getUint32(at + 2, true)
+		const scale = Math.fround(
+			widenHalf(view.getUint16(at, true)) * view.getFloat32(input + columns + 4 * block, true),
+		)
+		const exact = computeLaneSum(32, lane, (index) => {
+			const byte = view.getUint8(at + 6 + (index % 16))
+			const nibble = index < 16 ? byte & 0x0f : byte >> 4
+			const value = (nibble | (((word >>> index) & 1) << 4)) - 16
+			return value * view.getInt8(input + 32 * block + index)
+		})
+		return Math.fround(Math.fround(exact) * scale)
+	})
+}
+
+/**
+ * Computes one output of the `multiplyQ4_K` export from a row of `Q4_K` blocks and a `Q8_K`
+ * activation row, as the kernel computes it, bit for bit.
+ *
+ * @remarks
+ * Run `r` of 32 elements takes the 6-bit scale and minimum `get_scale_min_k4(r)` reads. Each lane
+ * holds the exact sum of `scale * nibble * quant` and of `minimum * sum` over its runs, and adds
+ * `fround(fround(f32(p) * fround(d * a)) - fround(f32(m) * fround(dmin * a)))`.
+ *
+ * @example
+ * ```ts
+ * computeQ4_KDot(new DataView(memory.buffer), weight, input, 1536)
+ * ```
+ */
+export function computeQ4_KDot(
+	view: DataView,
+	weight: number,
+	input: number,
+	columns: number,
+): number {
+	const blocks = columns / 256
+	const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength)
+	return computeBlockSum(blocks, (block, lane) => {
+		const at = weight + 144 * block
+		const factor = view.getFloat32(input + columns + 4 * block, true)
+		const scale = Math.fround(widenHalf(view.getUint16(at, true)) * factor)
+		const shift = Math.fround(widenHalf(view.getUint16(at + 2, true)) * factor)
+		const pairs = Array.from({ length: 8 }, (_, run) => readScaleMin(bytes, at + 4, run))
+		const exact = computeLaneSum(256, lane, (index) => {
+			const run = Math.floor(index / 32)
+			const byte = view.getUint8(at + 16 + 32 * Math.floor(index / 64) + (index % 32))
+			const nibble = run % 2 === 0 ? byte & 0x0f : byte >> 4
+			return (pairs[run]?.[0] ?? 0) * nibble * view.getInt8(input + 256 * block + index)
+		})
+		const minimums = [2 * lane, 2 * lane + 1].reduce(
+			(sum, run) =>
+				sum +
+				(pairs[run]?.[1] ?? 0) *
+					view.getInt16(input + columns + 4 * blocks + 16 * block + 2 * run, true),
+			0,
+		)
+		return Math.fround(
+			Math.fround(Math.fround(exact) * scale) - Math.fround(Math.fround(minimums) * shift),
+		)
+	})
+}
+
+/**
+ * Computes one output of the `multiplyQ6_K` export from a row of `Q6_K` blocks and a `Q8_K`
+ * activation row, as the kernel computes it, bit for bit.
+ *
+ * @remarks
+ * Each 128 elements rebuild their 6-bit values from a nibble of `ql` and a bit pair of `qh`, minus
+ * 32, as `dequantize_row_q6_K` does, and each 16 take their signed 8-bit scale. Each lane holds the
+ * exact sum of `scale * value * quant`, and adds `fround(f32(p) * fround(d * a))`.
+ *
+ * @example
+ * ```ts
+ * computeQ6_KDot(new DataView(memory.buffer), weight, input, 1536)
+ * ```
+ */
+export function computeQ6_KDot(
+	view: DataView,
+	weight: number,
+	input: number,
+	columns: number,
+): number {
+	return computeBlockSum(columns / 256, (block, lane) => {
+		const at = weight + 210 * block
+		const scale = Math.fround(
+			widenHalf(view.getUint16(at + 208, true)) *
+				view.getFloat32(input + columns + 4 * block, true),
+		)
+		const exact = computeLaneSum(256, lane, (index) => {
+			const half = Math.floor(index / 128)
+			const part = Math.floor((index % 128) / 32)
+			const position = index % 32
+			const byte = view.getUint8(at + 64 * half + 32 * (part % 2) + position)
+			const nibble = part < 2 ? byte & 0x0f : byte >> 4
+			const pair = (view.getUint8(at + 128 + 32 * half + position) >> (2 * part)) & 3
+			const multiplier = view.getInt8(at + 192 + 8 * half + 2 * part + Math.floor(position / 16))
+			return multiplier * ((nibble | (pair << 4)) - 32) * view.getInt8(input + 256 * block + index)
+		})
+		return Math.fround(Math.fround(exact) * scale)
+	})
+}
+
+/**
+ * Runs a TypeScript reference multiply over quantized blocks across a share of weight rows, writing
+ * each output into the WebAssembly memory.
+ *
+ * @remarks
+ * The kernel where the host refuses SIMD, for a block format's multiply export. It takes `dot`, the
+ * format's reference (`computeQ8_0Dot`, `computeQ5_0Dot`, `computeQ4_KDot`, or `computeQ6_KDot`), the
+ * format, then the export's arguments: the weight byte address, the quantized activation rows' byte
+ * address, the output byte address, `rows`, `columns`, `count`, `stride`, and the share's
+ * `[start, end)` rows. It writes `output[t * stride + r]` with the bits the export writes.
+ *
+ * @example
+ * ```ts
+ * multiplyBlockRows(memory, computeQ8_0Dot, 'Q8_0', ...buildMultiplyArguments(context, command), 0, command.rows)
+ * ```
+ */
+export function multiplyBlockRows(
+	memory: WebAssembly.Memory,
+	dot: (view: DataView, weight: number, input: number, columns: number) => number,
+	format: WeightFormat,
+	weights: number,
+	input: number,
+	output: number,
+	// The export's row count, which the share's bounds already carry.
+	_rows: number,
+	columns: number,
+	count: number,
+	stride: number,
+	start: number,
+	end: number,
+): void {
+	const bytes = new DataView(memory.buffer)
+	const view = new Float32Array(memory.buffer)
+	const { elements, bytes: size } = GGUF_BLOCKS[format]
+	const pitch = (columns / elements) * size
+	const span = computeActivationBytes(format, columns)
+	const target = output / 4
+	for (let token = 0; token < count; token += 1) {
+		for (let row = start; row < end; row += 1) {
+			view[target + token * stride + row] = dot(
+				bytes,
+				weights + row * pitch,
+				input + token * span,
+				columns,
+			)
 		}
 	}
 }
@@ -5429,32 +7057,36 @@ export function computeWeightLength(architecture: Architecture): number {
  * Computes the element offset of the key-value cache in the kernel memory.
  *
  * @remarks
- * The kernel memory holds three regions, each aligned to `MEMORY_ALIGNMENT` elements: the weights
- * from element 0, which `MultiplyCommand.weight` offsets; then the cache; then the activations,
- * which `MultiplyCommand.input` and `MultiplyCommand.output` offset. The cache holds, for each
- * layer, `limit` key rows, then `limit` value rows, each row `groups * head` elements wide.
+ * The kernel memory holds four regions, each aligned to `MEMORY_ALIGNMENT` elements, in the order
+ * `MemoryLayout` names: the cache from element 0; then the activations, which
+ * `MultiplyCommand.input` and `MultiplyCommand.output` offset; then the quantized activations; then
+ * the weights, which `MultiplyCommand.weight` locates by byte. The cache holds, for each layer,
+ * `limit` key rows, then `limit` value rows, each row `groups * head` elements wide. The cache opens
+ * the memory at every shape, so the offset is 0; the architecture parameter keeps the signature the
+ * offsets of the other regions share.
  *
  * @example
  * ```ts
- * computeCacheOffset(architecture) === alignOffset(computeWeightLength(architecture), MEMORY_ALIGNMENT) // true
+ * computeCacheOffset(architecture) // 0
  * ```
  */
-export function computeCacheOffset(architecture: Architecture): number {
-	return alignOffset(computeWeightLength(architecture), MEMORY_ALIGNMENT)
+export function computeCacheOffset(_architecture: Architecture): number {
+	return 0
 }
 
 /**
  * Computes the element offset of the activations in the kernel memory.
  *
  * @remarks
- * The activations follow the cache. The executor's `attend` reads the fused projection rows from
+ * The activations follow the cache, so the offset derives from the architecture and the limit
+ * alone. The executor's `attend` reads the fused projection rows from
  * activation element 0, `limit` rows of `computeProjection` elements, and writes its output rows
  * from activation element `limit * computeProjection`, `limit` rows of `dimension` elements. A
  * forward places its other activation rows after those, and sizes the memory to hold them.
  *
  * @example
  * ```ts
- * computeActivationOffset(smollm, 128) // 135989568, for SmolLM2-135M's shape
+ * computeActivationOffset(smollm, 128) // 1474560, for SmolLM2-135M's shape
  * ```
  */
 export function computeActivationOffset(architecture: Architecture, limit: number): number {
@@ -5728,58 +7360,122 @@ export function requireKernel<T>(kernel: T | undefined, destroyed: boolean): T {
  * command the memory cannot hold with the `ARGUMENT` code.
  *
  * @remarks
- * It returns the weight, input, and output byte addresses, then `rows`, `columns`, `count`, and a
- * `reach` of `columns`. The weight offset counts from the weights, and the input and output offsets
- * count from the activations. With a compiled module, `columns` must be a multiple of 4.
+ * It returns the weight byte address, the byte address of the rows the multiply reads, and the
+ * output byte address, then `rows`, `columns`, `count`, and `stride`. The input and output offsets
+ * count elements from the activations. The rows the multiply reads are the input rows for an `F32`
+ * command, and the quantized region of `computeMemoryLayout` for a command whose
+ * `ACTIVATION_FORMATS` format quantizes, where `buildQuantizeArguments` puts them. `columns` must be
+ * a whole number of the format's blocks, and, for `F32` with a compiled module, a multiple of 4.
+ * The weight matrix must end within the memory's bytes, the input rows and each of the `count`
+ * output rows, `stride` elements apart, within the memory, and the quantized rows within their
+ * region. A `BF16` command is refused: its matrices widen to `F32` on load. Every offset is a
+ * non-negative number below 2^32, so a byte address at or above 2^31 compares unsigned here, and the
+ * kernel reads it unsigned.
  *
  * @example
  * ```ts
- * buildMultiplyArguments(context, { weight: 0, rows: 2, columns: 4, input: 0, output: 4, count: 1 })
+ * buildMultiplyArguments(context, { weight: 0, format: 'F32', rows: 2, columns: 4, input: 0, output: 4, stride: 2, count: 1 })
  * ```
  */
 export function buildMultiplyArguments(
 	context: ExecutorContext,
 	command: MultiplyCommand,
 ): readonly [number, number, number, number, number, number, number] {
-	const { weight, rows, columns, input, output, count } = command
+	const { weight, format, rows, columns, input, output, stride, count } = command
 	const { architecture, limit, memory, module } = context
 	if (
 		![rows, columns, count].every((size) => matchesCount(size, 1)) ||
-		![weight, input, output].every((offset) => matchesCount(offset, 0))
+		![weight, input, output].every((offset) => matchesCount(offset, 0)) ||
+		!matchesCount(stride, rows)
 	) {
 		throw new LearnError(
-			'A multiply needs positive integer rows, columns, and count, and non-negative integer offsets.',
-			{ code: 'ARGUMENT', context: { weight, rows, columns, input, output, count } },
+			'A multiply needs positive integer rows, columns, and count, non-negative integer offsets, and an integer stride of at least its rows.',
+			{ code: 'ARGUMENT', context: { weight, rows, columns, input, output, stride, count } },
 		)
 	}
-	if (module !== undefined && columns % 4 !== 0) {
+	// TODO: [BF16 resident] Run the multiplyBF16 opcode once item 4 keeps BF16 matrices resident.
+	if (!Object.hasOwn(ACTIVATION_FORMATS, format) || format === 'BF16') {
+		throw new LearnError(
+			`A multiply reads F32, Q5_0, Q8_0, Q4_K, or Q6_K weights; ${renderQuoted(String(format))} is not one, and a BF16 matrix widens to F32 on load.`,
+			{ code: 'ARGUMENT', context: { format: String(format) } },
+		)
+	}
+	const { elements, bytes } = GGUF_BLOCKS[format]
+	if (format === 'F32' && module !== undefined && columns % 4 !== 0) {
 		throw new LearnError(
 			`The SIMD kernel reduces four columns at a time; ${columns} columns is not a multiple of 4.`,
 			{ code: 'ARGUMENT', context: { columns } },
 		)
 	}
-	const cache = computeCacheOffset(architecture)
-	const activations = computeActivationOffset(architecture, limit)
-	const length = memory.buffer.byteLength / 4
+	if (columns % elements !== 0) {
+		throw new LearnError(
+			`A ${format} row holds whole blocks of ${elements} values; ${columns} columns is not a multiple of ${elements}.`,
+			{ code: 'ARGUMENT', context: { format, columns } },
+		)
+	}
+	const layout = computeMemoryLayout(architecture, limit)
+	const length = memory.buffer.byteLength
+	const quantized = ACTIVATION_FORMATS[format] !== 'F32'
+	const reading = quantized ? count * computeActivationBytes(format, columns) : 0
 	if (
-		weight + rows * columns > cache ||
-		activations + input + count * columns > length ||
-		activations + output + count * rows > length
+		weight + (rows * columns * bytes) / elements > length ||
+		4 * (layout.activations + input + count * columns) > length ||
+		4 * (layout.activations + output + (count - 1) * stride + rows) > length ||
+		layout.quantized + reading > layout.weights
 	) {
 		throw new LearnError(
-			'A multiply reaches past its region: the weight matrix must end within the weights, and the input and output rows within the memory.',
-			{ code: 'ARGUMENT', context: { weight, rows, columns, input, output, count, length } },
+			'A multiply reaches past its region: the weight matrix must end within the memory, the input and output rows within the memory, and the quantized rows within their region.',
+			{
+				code: 'ARGUMENT',
+				context: { weight, format, rows, columns, input, output, stride, count, length },
+			},
 		)
 	}
 	return [
-		weight * 4,
-		(activations + input) * 4,
-		(activations + output) * 4,
+		weight,
+		quantized ? layout.quantized : 4 * (layout.activations + input),
+		4 * (layout.activations + output),
 		rows,
 		columns,
 		count,
-		columns,
+		stride,
 	]
+}
+
+/**
+ * Builds the activation quantizer's arguments for a multiply command whose `ACTIVATION_FORMATS`
+ * format quantizes, refusing a command `buildMultiplyArguments` refuses, with the `ARGUMENT` code.
+ *
+ * @remarks
+ * It returns the input rows' byte address, the quantized region's byte address, `columns`, and
+ * `count`: the arguments of the kernel's `quantizeQ8_0` or `quantizeQ8_K` export, or of the
+ * reference that writes the same bytes.
+ *
+ * @example
+ * ```ts
+ * buildQuantizeArguments(context, command)[2] === command.columns // true
+ * ```
+ */
+export function buildQuantizeArguments(
+	context: ExecutorContext,
+	command: MultiplyCommand,
+): readonly [number, number, number, number] {
+	const [, quantized] = buildMultiplyArguments(context, command)
+	const activations = computeActivationOffset(context.architecture, context.limit)
+	return [4 * (activations + command.input), quantized, command.columns, command.count]
+}
+
+/**
+ * Renders the name of the kernel export, and of the `THREAD_OPCODES` command, that multiplies weights
+ * of a format.
+ *
+ * @example
+ * ```ts
+ * renderMultiplyExport('Q4_K') // 'multiplyQ4_K'
+ * ```
+ */
+export function renderMultiplyExport(format: WeightFormat): keyof typeof THREAD_OPCODES {
+	return format === 'F32' ? 'multiply' : (`multiply${format}` as const)
 }
 
 /**
@@ -6329,15 +8025,16 @@ export async function raceThreadStart(
 }
 
 /**
- * Computes where every region of the kernel memory sits for a decoder shape and a state limit.
+ * Computes where every region of the kernel memory that a decoder shape and a state limit fix
+ * sits: the cache, the activations, the quantized activations, and where the weights begin.
  *
  * @remarks
- * The weights follow the order `computeWeightLength` counts: the embedding from element 0, then
- * each block's attention gain, fused projection, output matrix, feed-forward gain, fused gate and
- * up matrix, and down matrix, then the final gain. The cache and the activations sit where
- * `computeCacheOffset` and `computeActivationOffset` place them, and the activation rows follow
- * the order `MemoryLayout` names, `limit` rows each, then the one logits row of `vocabulary`
- * elements.
+ * The cache sits from element 0, each layer's `limit` key rows then its `limit` value rows. The
+ * activations sit where `computeActivationOffset` places them, their rows in the order
+ * `MemoryLayout` names, `limit` rows each, then the one logits row of `vocabulary` elements. The
+ * quantized region follows, `4 * limit * widest` bytes, `widest` the largest of `dimension`,
+ * `queries * head`, and `width`, and the weights begin after it. Each region starts on a
+ * `MEMORY_ALIGNMENT` boundary. `computeWeightLayout` places the weights from `weights`.
  *
  * @param architecture - The decoder's shape
  * @param limit - The most state tokens one forward admits
@@ -6345,64 +8042,52 @@ export async function raceThreadStart(
  *
  * @example
  * ```ts
- * computeMemoryLayout(architecture, 128).blocks[0]?.attention // architecture.vocabulary * architecture.dimension
+ * computeMemoryLayout(architecture, 128).keys[0] // 0
  * ```
  */
 export function computeMemoryLayout(architecture: Architecture, limit: number): MemoryLayout {
-	const { dimension, layers, width, vocabulary } = architecture
+	const { dimension, layers, queries, width, vocabulary } = architecture
+	const head = computeHead(architecture)
 	const projection = computeProjection(architecture)
-	const span = architecture.groups * computeHead(architecture)
-	const embedding = vocabulary * dimension
-	const block = (computeWeightLength(architecture) - embedding - dimension) / layers
+	const span = architecture.groups * head
 	const cache = computeCacheOffset(architecture)
-	const blocks = Array.from({ length: layers }, (_, layer): BlockLayout => {
-		const attention = embedding + layer * block
-		const output = attention + dimension + projection * dimension
-		const feedforward = output + dimension * dimension
-		const gate = feedforward + dimension
-		const keys = cache + 2 * layer * limit * span
-		return {
-			attention,
-			projection: attention + dimension,
-			output,
-			feedforward,
-			gate,
-			down: gate + 2 * width * dimension,
-			keys,
-			values: keys + limit * span,
-		}
-	})
+	const keys = Array.from({ length: layers }, (_, layer) => cache + 2 * layer * limit * span)
+	const activations = computeActivationOffset(architecture, limit)
 	const attended = limit * projection
 	const residual = attended + limit * dimension
 	const normed = residual + limit * dimension
 	const gated = normed + limit * dimension
 	const product = gated + 2 * limit * width
+	const logits = product + limit * width
+	const quantized = alignOffset(activations + logits + vocabulary, MEMORY_ALIGNMENT)
+	const widest = Math.max(dimension, queries * head, width)
 	return {
-		blocks,
-		norm: embedding + layers * block,
 		cache,
-		activations: computeActivationOffset(architecture, limit),
+		keys,
+		values: keys.map((offset) => offset + limit * span),
+		activations,
 		projected: 0,
 		attended,
 		residual,
 		normed,
 		gated,
 		product,
-		logits: product + limit * width,
-		length: computeMemoryLength(architecture, limit),
+		logits,
+		quantized: 4 * quantized,
+		weights: 4 * alignOffset(quantized + limit * widest, MEMORY_ALIGNMENT),
 	}
 }
 
 /**
- * Computes the number of 32-bit elements the kernel memory holds for a decoder shape and a state
- * limit, without laying out any block.
+ * Computes the number of 32-bit elements of the kernel memory before its weights, for a decoder
+ * shape and a state limit, without laying out any block.
  *
  * @remarks
- * Equals the `length` of `computeMemoryLayout` for the same arguments: the activation offset, then
- * `limit` rows each of the fused projection, the attention output, the residual, the normalized
- * input, the fused gate and up product, and the gated product, then one logits row of `vocabulary`
- * elements. A caller reads it to refuse a shape that passes one WebAssembly memory before it builds
- * anything per layer.
+ * Equals a quarter of the `weights` byte of `computeMemoryLayout` for the same arguments: the cache,
+ * the activations, and the quantized region. The weights follow, as many bytes as
+ * `computeWeightLayout` counts for the base's tensor formats, so a memory holds at least this many
+ * elements, and a shape whose count passes one WebAssembly memory is refused before anything is
+ * read.
  *
  * @param architecture - The decoder's shape
  * @param limit - The most state tokens one forward admits
@@ -6410,18 +8095,141 @@ export function computeMemoryLayout(architecture: Architecture, limit: number): 
  *
  * @example
  * ```ts
- * computeMemoryLength(architecture, 128) === computeMemoryLayout(architecture, 128).length // true
+ * 4 * computeMemoryLength(architecture, 128) === computeMemoryLayout(architecture, 128).weights // true
  * ```
  */
 export function computeMemoryLength(architecture: Architecture, limit: number): number {
-	const { dimension, width, vocabulary } = architecture
-	return (
+	const { dimension, queries, width, vocabulary } = architecture
+	const quantized = alignOffset(
 		computeActivationOffset(architecture, limit) +
-		limit * computeProjection(architecture) +
-		3 * limit * dimension +
-		3 * limit * width +
-		vocabulary
+			limit * computeProjection(architecture) +
+			3 * limit * dimension +
+			3 * limit * width +
+			vocabulary,
+		MEMORY_ALIGNMENT,
 	)
+	const widest = Math.max(dimension, queries * computeHead(architecture), width)
+	return alignOffset(quantized + limit * widest, MEMORY_ALIGNMENT)
+}
+
+/**
+ * Computes where every weight of a Llama base sits in the kernel memory, from the byte where the
+ * memory layout begins the weights, keeping each matrix in its file's format.
+ *
+ * @remarks
+ * A two-dimensional tensor keeps its format, except `F16` and `BF16`, which widen to `F32`; a
+ * one-dimensional tensor widens to `F32`. The order is the embedding, then each block's attention
+ * gain, fused query, key, and value rows, output matrix, feed-forward gain, fused gate and up rows,
+ * and down matrix, then the final gain. Consecutive tensors of one fused matrix that keep one format
+ * share a run, and each run, matrix, and gain starts on a 64-byte boundary. Thrown with the `FORMAT`
+ * code when the tensors lack one the forward reads or hold one of other extents than
+ * `computeLlamaDimensions` gives.
+ *
+ * @param architecture - The decoder's shape
+ * @param limit - The most state tokens one forward admits
+ * @param tensors - The base file's tensor records
+ * @returns The layout; its `length` is the memory's bytes
+ *
+ * @example
+ * ```ts
+ * computeWeightLayout(architecture, 128, header.tensors).embedding.format // 'Q8_0', for a q8_0 file
+ * ```
+ */
+export function computeWeightLayout(
+	architecture: Architecture,
+	limit: number,
+	tensors: readonly GGUFTensor[],
+): WeightLayout {
+	const named = new Map(tensors.map((tensor) => [tensor.name, tensor]))
+	const placements: ReadonlyArray<readonly [name: string, suffix: string, fused: string]> = [
+		['token_embd.weight', 'token_embd.weight', 'embedding'],
+		...Array.from({ length: architecture.layers }, (_, layer) =>
+			Object.values(LLAMA_BLOCK_TENSORS).map((suffix): readonly [string, string, string] => [
+				`blk.${layer}.${suffix}`,
+				suffix,
+				`${layer}:${
+					suffix === 'attn_q.weight' || suffix === 'attn_k.weight' || suffix === 'attn_v.weight'
+						? 'projection'
+						: suffix === 'ffn_gate.weight' || suffix === 'ffn_up.weight'
+							? 'gate'
+							: suffix
+				}`,
+			]),
+		).flat(),
+		['output_norm.weight', 'output_norm.weight', 'norm'],
+	]
+	const entries = placements.map(([name, suffix, fused]) => {
+		const tensor = named.get(name)
+		if (tensor === undefined) {
+			throw new LearnError(`The file lacks the tensor ${renderQuoted(name)}.`, {
+				code: 'FORMAT',
+				context: { name },
+			})
+		}
+		const dimensions = computeLlamaDimensions(suffix, architecture)
+		if (!matchesElements(tensor.dimensions, dimensions)) {
+			throw new LearnError(
+				`The tensor ${renderQuoted(name)} has extents [${tensor.dimensions.join(', ')}]; the runtime reads [${dimensions.join(', ')}].`,
+				{ code: 'FORMAT', context: { name, dimensions: tensor.dimensions, expected: dimensions } },
+			)
+		}
+		const columns = dimensions[0] ?? 1
+		const rows = dimensions[1] ?? 1
+		const format: WeightFormat =
+			dimensions.length === 1 || tensor.format === 'F16' || tensor.format === 'BF16'
+				? 'F32'
+				: tensor.format
+		return { fused, format, rows, columns }
+	})
+	const starts = entries.flatMap((entry, index) =>
+		index === 0 ||
+		entries[index - 1]?.fused !== entry.fused ||
+		entries[index - 1]?.format !== entry.format
+			? [index]
+			: [],
+	)
+	const runs = starts.map((start, index) => {
+		const members = entries.slice(start, starts[index + 1] ?? entries.length)
+		const first = members[0] ?? { fused: '', format: 'F32' as const, rows: 0, columns: 0 }
+		const rows = members.reduce((sum, member) => sum + member.rows, 0)
+		const { elements, bytes } = GGUF_BLOCKS[first.format]
+		return {
+			fused: first.fused,
+			format: first.format,
+			rows,
+			size: (rows * first.columns * bytes) / elements,
+		}
+	})
+	const offsets = new Float64Array(runs.length)
+	let next = computeMemoryLayout(architecture, limit).weights
+	for (let index = 0; index < runs.length; index += 1) {
+		offsets[index] = next
+		next = alignOffset(next + (runs[index]?.size ?? 0), 4 * MEMORY_ALIGNMENT)
+	}
+	const matrices = new Map(
+		runs.map((current) => [
+			current.fused,
+			runs.flatMap((run, position): MatrixLayout[] =>
+				run.fused === current.fused
+					? [{ offset: offsets[position] ?? 0, format: run.format, rows: run.rows }]
+					: [],
+			),
+		]),
+	)
+	const empty: MatrixLayout = { offset: 0, format: 'F32', rows: 0 }
+	return {
+		embedding: matrices.get('embedding')?.[0] ?? empty,
+		blocks: Array.from({ length: architecture.layers }, (_, layer): BlockLayout => ({
+			attention: matrices.get(`${layer}:attn_norm.weight`)?.[0]?.offset ?? 0,
+			projection: matrices.get(`${layer}:projection`) ?? [],
+			output: matrices.get(`${layer}:attn_output.weight`)?.[0] ?? empty,
+			feedforward: matrices.get(`${layer}:ffn_norm.weight`)?.[0]?.offset ?? 0,
+			gate: matrices.get(`${layer}:gate`) ?? [],
+			down: matrices.get(`${layer}:ffn_down.weight`)?.[0] ?? empty,
+		})),
+		norm: matrices.get('norm')?.[0]?.offset ?? 0,
+		length: next,
+	}
 }
 
 /**
@@ -6496,61 +8304,146 @@ export function readNamedTensor(
 }
 
 /**
- * Writes a Llama base file's weights into the kernel memory at the offsets a layout names, widened
- * to 32-bit floats.
+ * Writes a Llama base file's weights into the kernel memory where a weight layout places them,
+ * each matrix in the format the layout names.
  *
  * @remarks
- * Each block's query, key, and value rows go into its fused projection in that order, and its gate
- * and up rows into its fused gate matrix in that order. An untied output projection is not read.
- * Thrown with the `FORMAT` code, as `readNamedTensor` states, when the file lacks a tensor the
- * forward reads or holds one of other extents than `computeLlamaDimensions` gives.
+ * Each block's query, key, and value rows go into its fused projection runs in that order, and its
+ * gate and up rows into its fused gate runs in that order. A tensor whose run keeps its file format
+ * is copied as its stored bytes, unrepacked; an `F16` or `BF16` tensor, and every one-dimensional
+ * tensor, is widened to 32-bit floats. An untied output projection is not read. The layout must come
+ * from `computeWeightLayout` over the same header, which refuses a missing tensor and one of other
+ * extents; a tensor the layout places and the header lacks is refused with the `FORMAT` code, and so
+ * is a copied block whose scale is infinite or NaN, as `readBlockScale` reads it.
  *
- * @param memory - The kernel memory, at least `layout.length` elements long
+ * @param memory - The kernel memory, at least `weights.length` bytes long
  * @param bytes - The whole base file
  * @param header - The file's header
- * @param architecture - The decoder's shape
- * @param layout - Where the weights go
+ * @param weights - Where the weights go
  *
  * @example
  * ```ts
- * writeWeights(memory, bytes, header, architecture, computeMemoryLayout(architecture, 128))
+ * writeWeights(memory, bytes, header, computeWeightLayout(architecture, 128, header.tensors))
  * ```
  */
 export function writeWeights(
 	memory: WebAssembly.Memory,
 	bytes: Uint8Array,
 	header: GGUFHeader,
-	architecture: Architecture,
-	layout: MemoryLayout,
+	weights: WeightLayout,
 ): void {
-	const { dimension, width } = architecture
-	const span = architecture.groups * computeHead(architecture)
-	const placements: ReadonlyArray<readonly [name: string, suffix: string, offset: number]> = [
-		['token_embd.weight', 'token_embd.weight', 0],
-		...layout.blocks.flatMap((block, layer): ReadonlyArray<readonly [string, string, number]> => [
-			[`blk.${layer}.attn_norm.weight`, 'attn_norm.weight', block.attention],
-			[`blk.${layer}.attn_q.weight`, 'attn_q.weight', block.projection],
-			[`blk.${layer}.attn_k.weight`, 'attn_k.weight', block.projection + dimension * dimension],
-			[
-				`blk.${layer}.attn_v.weight`,
-				'attn_v.weight',
-				block.projection + (dimension + span) * dimension,
-			],
-			[`blk.${layer}.attn_output.weight`, 'attn_output.weight', block.output],
-			[`blk.${layer}.ffn_norm.weight`, 'ffn_norm.weight', block.feedforward],
-			[`blk.${layer}.ffn_gate.weight`, 'ffn_gate.weight', block.gate],
-			[`blk.${layer}.ffn_up.weight`, 'ffn_up.weight', block.gate + width * dimension],
-			[`blk.${layer}.ffn_down.weight`, 'ffn_down.weight', block.down],
-		]),
-		['output_norm.weight', 'output_norm.weight', layout.norm],
-	]
-	const view = new Float32Array(memory.buffer)
-	for (const [name, suffix, offset] of placements) {
-		view.set(
-			readNamedTensor(bytes, header, name, computeLlamaDimensions(suffix, architecture)),
-			offset,
-		)
+	const target = new Uint8Array(memory.buffer)
+	const named = new Map(header.tensors.map((tensor) => [tensor.name, tensor]))
+	const groups: ReadonlyArray<readonly [names: readonly string[], runs: readonly MatrixLayout[]]> =
+		[
+			[['token_embd.weight'], [weights.embedding]],
+			...weights.blocks.flatMap(
+				(block, layer): ReadonlyArray<readonly [readonly string[], readonly MatrixLayout[]]> => [
+					[
+						[`blk.${layer}.attn_norm.weight`],
+						[{ offset: block.attention, format: 'F32', rows: 1 }],
+					],
+					[
+						[
+							`blk.${layer}.attn_q.weight`,
+							`blk.${layer}.attn_k.weight`,
+							`blk.${layer}.attn_v.weight`,
+						],
+						block.projection,
+					],
+					[[`blk.${layer}.attn_output.weight`], [block.output]],
+					[
+						[`blk.${layer}.ffn_norm.weight`],
+						[{ offset: block.feedforward, format: 'F32', rows: 1 }],
+					],
+					[[`blk.${layer}.ffn_gate.weight`, `blk.${layer}.ffn_up.weight`], block.gate],
+					[[`blk.${layer}.ffn_down.weight`], [block.down]],
+				],
+			),
+			[['output_norm.weight'], [{ offset: weights.norm, format: 'F32', rows: 1 }]],
+		]
+	for (const [names, runs] of groups) {
+		const members = names.map((name) => {
+			const tensor = named.get(name)
+			if (tensor === undefined) {
+				throw new LearnError(`The file lacks the tensor ${renderQuoted(name)}.`, {
+					code: 'FORMAT',
+					context: { name },
+				})
+			}
+			return tensor
+		})
+		const columns = members[0]?.dimensions[0] ?? 1
+		for (const [index, tensor] of members.entries()) {
+			const row = members
+				.slice(0, index)
+				.reduce((sum, member) => sum + (member.dimensions[1] ?? 1), 0)
+			const first = runs
+				.map((_, position) => runs.slice(0, position).reduce((sum, prior) => sum + prior.rows, 0))
+				.findLastIndex((start) => start <= row)
+			const run = runs[first] ?? weights.embedding
+			const start = runs.slice(0, first).reduce((sum, prior) => sum + prior.rows, 0)
+			const { elements, bytes: size } = GGUF_BLOCKS[run.format]
+			const offset = run.offset + ((row - start) * columns * size) / elements
+			const source = bytes.subarray(
+				header.offset + tensor.offset,
+				header.offset + tensor.offset + computeTensorBytes(tensor),
+			)
+			// A block copied as stored is never decoded, so each block scale is read for its refusal here.
+			const scales =
+				run.format !== tensor.format
+					? []
+					: tensor.format === 'Q4_K'
+						? [0, 2]
+						: tensor.format === 'Q6_K'
+							? [208]
+							: tensor.format === 'Q8_0' || tensor.format === 'Q5_0'
+								? [0]
+								: []
+			const view = new DataView(source.buffer, source.byteOffset, source.byteLength)
+			for (let block = 0; scales.length > 0 && block < source.length / size; block += 1) {
+				for (const at of scales) readBlockScale(view, block * size + at, tensor.format)
+			}
+			target.set(
+				run.format === tensor.format
+					? source
+					: new Uint8Array(widenTensor(source, tensor.format).buffer),
+				offset,
+			)
+		}
 	}
+}
+
+/**
+ * Reads one token's row of the embedding matrix from the kernel memory, decoded to 32-bit floats.
+ *
+ * @remarks
+ * The row takes `columns / GGUF_BLOCKS[format].elements` blocks from the matrix's byte offset plus
+ * the token times the row's bytes, and `widenTensor` decodes them as the file's format reads. The
+ * calling thread reads a row this way for each token a forward embeds, so the matrix stays in its
+ * file's format.
+ *
+ * @param memory - The kernel memory
+ * @param matrix - The embedding matrix, as `WeightLayout.embedding` locates it
+ * @param columns - The row's values, the embedding width
+ * @param token - The token id, below `matrix.rows`
+ * @returns A fresh array of `columns` values
+ *
+ * @example
+ * ```ts
+ * readEmbeddingRow(memory, weights.embedding, architecture.dimension, 42).length // the dimension
+ * ```
+ */
+export function readEmbeddingRow(
+	memory: WebAssembly.Memory,
+	matrix: MatrixLayout,
+	columns: number,
+	token: number,
+): Float32Array<ArrayBuffer> {
+	const { elements, bytes } = GGUF_BLOCKS[matrix.format]
+	const size = (columns / elements) * bytes
+	const start = matrix.offset + token * size
+	return widenTensor(new Uint8Array(memory.buffer, start, size), matrix.format)
 }
 
 /**

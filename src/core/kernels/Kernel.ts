@@ -1,15 +1,26 @@
 import type { AttendCommand, ExecutorContext, GateCommand, MultiplyCommand } from '../types.js'
+import { ACTIVATION_FORMATS } from '../constants.js'
 import { LearnError } from '../errors.js'
 import {
 	attendRows,
 	buildAttendArguments,
 	buildGateArguments,
 	buildMultiplyArguments,
+	buildQuantizeArguments,
 	checkContext,
 	checkShare,
+	computeActivationBytes,
+	computeQ4_KDot,
+	computeQ5_0Dot,
+	computeQ6_KDot,
+	computeQ8_0Dot,
 	gateRows,
+	multiplyBlockRows,
 	multiplyRows,
+	quantizeQ8_0Row,
+	quantizeQ8_KRow,
 	readExport,
+	renderMultiplyExport,
 } from '../helpers.js'
 
 /**
@@ -17,16 +28,20 @@ import {
  *
  * @remarks
  * The kernel instantiates the context's module over its memory when the context carries one, and
- * otherwise runs the TypeScript reference kernels, `multiplyRows`, `attendRows`, and `gateRows`.
- * Construction refuses a context the kernels cannot run with the `ARGUMENT` code, as `checkContext`
- * states, and a module that does not link to the memory with the same code. Each call refuses a command the
- * memory cannot hold, and a share outside the command's range, with the `ARGUMENT` code. Both
- * executors bind one kernel per start.
+ * otherwise runs the TypeScript reference kernels: `multiplyRows` for `F32` weights,
+ * `multiplyBlockRows` over each block format's reference for the others, `quantizeQ8_0Row` and
+ * `quantizeQ8_KRow`, `attendRows`, and `gateRows`. The block references write the bits the module
+ * writes. A multiply whose `ACTIVATION_FORMATS` format quantizes reads the rows `quantize` wrote, so
+ * call `quantize` with the command before its shares. Construction refuses a context the kernels
+ * cannot run with the `ARGUMENT` code, as `checkContext` states, and a module that does not link to
+ * the memory with the same code. Each call refuses a command the memory cannot hold, and a share
+ * outside the command's range, with the `ARGUMENT` code. Both executors bind one kernel per start.
  *
  * @example
  * ```ts
  * const kernel = new Kernel({ memory, module, strict: true, architecture, limit: 128 })
- * kernel.multiply({ weight: 0, rows: 1536, columns: 576, input: 0, output: 9216, count: 16 }, 0, 768)
+ * kernel.quantize(command)
+ * kernel.multiply(command, 0, 768)
  * ```
  */
 export class Kernel {
@@ -50,6 +65,34 @@ export class Kernel {
 	}
 
 	/**
+	 * Quantizes a multiply's input rows into the memory's quantized region, as
+	 * `ACTIVATION_FORMATS` pairs the command's format, and does nothing for `F32` activations.
+	 *
+	 * @param command - The multiply whose input rows to quantize
+	 */
+	quantize(command: MultiplyCommand): void {
+		const activation = ACTIVATION_FORMATS[command.format]
+		if (activation === 'F32') return
+		const [input, output, columns, count] = buildQuantizeArguments(this.#context, command)
+		if (this.#instance !== undefined) {
+			readExport(this.#instance, `quantize${activation}`)(input, output, columns, count)
+			return
+		}
+		const values = new Float32Array(this.#context.memory.buffer)
+		const bytes = new Uint8Array(this.#context.memory.buffer)
+		const span = computeActivationBytes(command.format, columns)
+		for (let token = 0; token < count; token += 1) {
+			const offset = input / 4 + token * columns
+			bytes.set(
+				activation === 'Q8_0'
+					? quantizeQ8_0Row(values, offset, columns)
+					: quantizeQ8_KRow(values, offset, columns),
+				output + token * span,
+			)
+		}
+	}
+
+	/**
 	 * Runs a matrix multiply over weight rows `[start, end)`.
 	 *
 	 * @param command - The multiply to run
@@ -59,8 +102,27 @@ export class Kernel {
 	multiply(command: MultiplyCommand, start: number, end: number): void {
 		const values = buildMultiplyArguments(this.#context, command)
 		checkShare(start, end, command.rows)
-		if (this.#instance === undefined) multiplyRows(this.#context.memory, ...values, start, end)
-		else readExport(this.#instance, 'multiply')(...values, start, end)
+		const { memory } = this.#context
+		if (this.#instance !== undefined) {
+			readExport(this.#instance, renderMultiplyExport(command.format))(...values, start, end)
+			return
+		}
+		switch (command.format) {
+			case 'Q5_0':
+				multiplyBlockRows(memory, computeQ5_0Dot, 'Q5_0', ...values, start, end)
+				return
+			case 'Q8_0':
+				multiplyBlockRows(memory, computeQ8_0Dot, 'Q8_0', ...values, start, end)
+				return
+			case 'Q4_K':
+				multiplyBlockRows(memory, computeQ4_KDot, 'Q4_K', ...values, start, end)
+				return
+			case 'Q6_K':
+				multiplyBlockRows(memory, computeQ6_KDot, 'Q6_K', ...values, start, end)
+				return
+			default:
+				multiplyRows(memory, ...values, start, end)
+		}
 	}
 
 	/**

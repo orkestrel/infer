@@ -29,6 +29,7 @@ import type {
 	ThreadProgram,
 	ThreadSetup,
 	TokenizerInterface,
+	WeightFormat,
 } from '@src/core'
 import type {
 	JudgeQuestion,
@@ -47,11 +48,9 @@ import {
 	findMergePair,
 	MemorySource,
 	compileKernel,
-	computeActivationOffset,
 	computeProjection,
 	computeElements,
 	computeMemoryLayout,
-	computeMemoryLength,
 	computeSignature,
 	computeTensorBytes,
 	createBackbone,
@@ -77,6 +76,12 @@ import {
 	THREAD_OPCODES,
 	UTF8_ENCODER,
 	writeWeights,
+	computeWeightLayout,
+	computeWeightLength,
+	computeQ4_KDot,
+	computeQ5_0Dot,
+	computeQ6_KDot,
+	computeQ8_0Dot,
 } from '@src/core'
 import { collectQuestionKeys } from '@orkestrel/agent'
 import { seededRandom } from '@orkestrel/contract'
@@ -1836,6 +1841,27 @@ export const MULTIPLY_SHAPES: readonly MultiplyShape[] = Object.freeze([
 ])
 
 /**
+ * Holds the byte where the weights begin in a memory `createMemory` lays out for `TEST_ARCHITECTURE`
+ * at a limit of 48.
+ */
+export const TEST_WEIGHTS = computeMemoryLayout(TEST_ARCHITECTURE, 48).weights
+
+/**
+ * Holds the `F32` multiply the executor proofs run on `TEST_ARCHITECTURE` at a limit of 48: 37 rows
+ * of 64 columns from `TEST_WEIGHTS`, over 37 tokens, writing from activation element 4,096.
+ */
+export const TEST_MULTIPLY: MultiplyCommand = Object.freeze({
+	weight: TEST_WEIGHTS,
+	format: 'F32',
+	rows: 37,
+	columns: 64,
+	input: 0,
+	output: 4096,
+	stride: 37,
+	count: 37,
+})
+
+/**
  * Lists the gate commands the exactness proofs run on `TEST_ARCHITECTURE` at a limit of 48: the
  * block's width over a token count past one tile, an odd width whose items are no multiple of 16, a
  * single item, and a full limit of rows. Each product region sits past its gate and up rows.
@@ -1883,17 +1909,17 @@ export const SMOLLM_ARCHITECTURE: Architecture = Object.freeze({
 })
 
 /**
- * Creates a fixed-size WebAssembly memory that holds a shape's weights, cache, and every activation
- * row a Llama-style forward writes, for `limit` tokens.
+ * Creates a fixed-size WebAssembly memory that holds a shape's cache, every activation row a
+ * Llama-style forward writes for `limit` tokens, its quantized region, and then its weights as
+ * 32-bit floats from `computeMemoryLayout`'s `weights` byte.
  */
 export function createMemory(
 	architecture: Architecture,
 	limit: number,
 	shared: boolean,
 ): WebAssembly.Memory {
-	const { dimension, width } = architecture
-	const rows = computeProjection(architecture) + 3 * dimension + 3 * width
-	const bytes = (computeActivationOffset(architecture, limit) + limit * rows) * 4
+	const bytes =
+		computeMemoryLayout(architecture, limit).weights + 4 * computeWeightLength(architecture)
 	const pages = Math.ceil(bytes / 65536)
 	return new WebAssembly.Memory({ initial: pages, maximum: pages, shared })
 }
@@ -1959,11 +1985,13 @@ export function matchesBits(left: Float32Array, right: Float32Array): boolean {
  * gate, and the down projection, over `count` tokens after `past` cached ones.
  *
  * @remarks
- * The weights sit at their canonical offsets: the embedding, then each block's norm gain, fused
- * projection, output projection, norm gain, gate and up matrices, and down matrix. The activations
- * hold the projection rows, the attention rows, the residual rows, the normed rows, the gate and up
- * rows, and the product rows, `limit` rows each. Norms, rotation, and the residual sums, which run
- * on the calling thread in a forward, are left out.
+ * The weights are 32-bit floats from `computeMemoryLayout`'s `weights` byte, where `createMemory`
+ * leaves room for them, in their canonical order: the embedding, then each block's norm gain, fused
+ * projection, output projection, norm gain, gate and up matrices, and down matrix. Each multiply
+ * names its byte offset, the `F32` format, and a stride of its rows. The activations hold the
+ * projection rows, the attention rows, the residual rows, the normed rows, the gate and up rows,
+ * and the product rows, `limit` rows each. Norms, rotation, and the residual sums, which run on the
+ * calling thread in a forward, are left out.
  */
 export function executeForward(
 	executor: ExecutorInterface,
@@ -1976,50 +2004,286 @@ export function executeForward(
 	const projection = computeProjection(architecture)
 	const block =
 		2 * dimension + projection * dimension + dimension * dimension + 3 * width * dimension
+	const layout = computeMemoryLayout(architecture, limit)
 	const attention = limit * projection
 	const normed = attention + 2 * limit * dimension
 	const gate = normed + limit * dimension
 	const product = gate + 2 * limit * width
 	for (const layer of Array.from({ length: layers }, (_, index) => index)) {
-		const qkv = vocabulary * dimension + layer * block + dimension
-		const output = qkv + projection * dimension
-		const up = output + dimension * dimension + dimension
-		const down = up + 2 * width * dimension
+		const qkv = layout.weights + 4 * (vocabulary * dimension + layer * block + dimension)
+		const output = qkv + 4 * projection * dimension
+		const up = output + 4 * (dimension * dimension + dimension)
+		const down = up + 4 * 2 * width * dimension
 		executor.multiply({
 			weight: qkv,
+			format: 'F32',
 			rows: projection,
 			columns: dimension,
 			input: normed,
 			output: 0,
+			stride: projection,
 			count,
 		})
 		executor.attend({ layer, count, past })
 		executor.multiply({
 			weight: output,
+			format: 'F32',
 			rows: dimension,
 			columns: dimension,
 			input: attention,
 			output: normed,
+			stride: dimension,
 			count,
 		})
 		executor.multiply({
 			weight: up,
+			format: 'F32',
 			rows: 2 * width,
 			columns: dimension,
 			input: normed,
 			output: gate,
+			stride: 2 * width,
 			count,
 		})
 		executor.gate({ input: gate, output: product, width, count })
 		executor.multiply({
 			weight: down,
+			format: 'F32',
 			rows: dimension,
 			columns: width,
 			input: product,
 			output: normed,
+			stride: dimension,
 			count,
 		})
 	}
+}
+
+/**
+ * Holds the decoder shape the block-multiply proofs run on: SmolLM2-135M's widths over one layer, so
+ * a multiply reads up to 64 tokens of 1,536 columns, and the quantized region holds them.
+ */
+export const BLOCK_ARCHITECTURE: Architecture = Object.freeze({
+	dimension: 576,
+	layers: 1,
+	queries: 9,
+	groups: 3,
+	width: 1536,
+	vocabulary: 8,
+	theta: 10_000,
+	epsilon: 1e-5,
+})
+
+/** Holds the most tokens a block-multiply proof runs: two tiles. */
+export const BLOCK_LIMIT = 64
+
+/**
+ * Lists each block format's proof matrix, rows by columns, holding at least 1,000 blocks: 56 rows of
+ * 576 for the 32-weight formats, and 167 of 1,536 for the 256-weight formats.
+ */
+export const BLOCK_MATRICES: ReadonlyArray<
+	readonly [format: Exclude<WeightFormat, 'F32' | 'BF16'>, rows: number, columns: number]
+> = Object.freeze([
+	['Q8_0', 56, 576],
+	['Q5_0', 56, 576],
+	['Q4_K', 167, 1536],
+	['Q6_K', 167, 1536],
+])
+
+/** Maps each block format to the TypeScript reference of its multiply. */
+export const BLOCK_REFERENCES = Object.freeze({
+	Q8_0: computeQ8_0Dot,
+	Q5_0: computeQ5_0Dot,
+	Q4_K: computeQ4_KDot,
+	Q6_K: computeQ6_KDot,
+})
+
+/** Lists the token counts the block-multiply proofs run: one, a group, a group and a tail, two tiles. */
+export const BLOCK_COUNTS: readonly number[] = Object.freeze([1, 4, 5, 64])
+
+/**
+ * Writes `count` random blocks of a format into bytes from an offset: every byte random, then each
+ * half-precision scale drawn over the normal and subnormal exponents below 2^6, a tenth of them
+ * negative.
+ *
+ * @param format - The block format
+ * @param bytes - The bytes to write, such as a kernel memory's
+ * @param offset - The byte of the first block
+ * @param count - The blocks to write
+ * @param seed - The seed of the draw
+ */
+export function writeRandomBlocks(
+	format: Exclude<WeightFormat, 'F32' | 'BF16'>,
+	bytes: Uint8Array,
+	offset: number,
+	count: number,
+	seed: number,
+): void {
+	const random = seededRandom(seed)
+	const size = GGUF_BLOCKS[format].bytes
+	const scales = format === 'Q4_K' ? [0, 2] : format === 'Q6_K' ? [208] : [0]
+	bytes.set(
+		Uint8Array.from({ length: count * size }, () => Math.floor(random() * 256)),
+		offset,
+	)
+	for (const block of Array.from({ length: count }, (_, index) => index)) {
+		for (const at of scales) {
+			const half =
+				(random() < 0.1 ? 0x8000 : 0) |
+				(Math.floor(random() * 21) << 10) |
+				Math.floor(random() * 1024)
+			bytes.set([half & 0xff, half >> 8], offset + block * size + at)
+		}
+	}
+}
+
+/**
+ * Writes `count` activation rows of `columns` seeded Gaussian values at unit scale into a view from
+ * an element, then plants three blocks in the first row: the format's rounding ties after a leading
+ * extreme value, an all-zero block, and a block small enough that a `Q8_0` scale is subnormal in
+ * half precision.
+ *
+ * @param elements - The activation block's values: 32 for `Q8_0`, 256 for `Q8_K`
+ * @param view - The values to write, such as a kernel memory's
+ * @param offset - The element of the first row
+ * @param columns - The values of each row
+ * @param count - The rows
+ * @param seed - The seed of the draw
+ */
+export function writeActivationRows(
+	elements: number,
+	view: Float32Array,
+	offset: number,
+	columns: number,
+	count: number,
+	seed: number,
+): void {
+	const random = seededRandom(seed)
+	view.set(
+		Float32Array.from({ length: columns * count }, () => {
+			const radius = Math.sqrt(-2 * Math.log(1 - random()))
+			return radius * Math.cos(2 * Math.PI * random())
+		}),
+		offset,
+	)
+	const ties = [0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 3.5, -3.5, 4.5, -4.5, 126.5, -126.5]
+	view.set(
+		Float32Array.from({ length: elements }, (_, index) =>
+			index === 0 ? (elements === 32 ? 127 : -127) : (ties[index % ties.length] ?? 0),
+		),
+		offset,
+	)
+	view.fill(0, offset + elements, offset + 2 * elements)
+	view.set(
+		view.subarray(offset + 2 * elements, offset + 3 * elements).map((value) => value * 3e-6),
+		offset + 2 * elements,
+	)
+}
+
+/**
+ * Creates an executor context over `BLOCK_ARCHITECTURE` at `BLOCK_LIMIT`, holding a format's random
+ * proof matrix from the weights' byte and `count` planted activation rows from activation element 0.
+ *
+ * @param format - The block format
+ * @param count - The activation rows
+ * @param fixture - The context's mode, sharing, and compilation, as `createContext` reads them
+ * @returns The context and the multiply command over the whole matrix, writing from activation
+ * element 98,304
+ */
+export function createBlockContext(
+	format: Exclude<WeightFormat, 'F32' | 'BF16'>,
+	count: number,
+	fixture: ContextFixture = {},
+): { readonly context: ExecutorContext; readonly command: MultiplyCommand } {
+	const context = createContext({
+		...fixture,
+		architecture: BLOCK_ARCHITECTURE,
+		limit: BLOCK_LIMIT,
+	})
+	const layout = computeMemoryLayout(BLOCK_ARCHITECTURE, BLOCK_LIMIT)
+	const [, rows = 0, columns = 0] = BLOCK_MATRICES.find(([entry]) => entry === format) ?? []
+	const { elements, bytes } = GGUF_BLOCKS[format]
+	writeRandomBlocks(
+		format,
+		new Uint8Array(context.memory.buffer),
+		layout.weights,
+		(rows * columns) / elements,
+		0x5eed + columns + bytes,
+	)
+	writeActivationRows(
+		format === 'Q8_0' || format === 'Q5_0' ? 32 : 256,
+		new Float32Array(context.memory.buffer),
+		layout.activations,
+		columns,
+		count,
+		0xac7 + count,
+	)
+	return {
+		context,
+		command: {
+			weight: layout.weights,
+			format,
+			rows,
+			columns,
+			input: 0,
+			output: BLOCK_LIMIT * BLOCK_ARCHITECTURE.width,
+			stride: rows,
+			count,
+		},
+	}
+}
+
+/**
+ * Holds the decoder shape the weight-layout proofs lay out: 256 wide over 2 blocks, 4 query heads of
+ * 64 lanes over 2 key-value heads, and a width of 512, so every block format holds whole blocks.
+ */
+export const LAYOUT_ARCHITECTURE: Architecture = Object.freeze({
+	dimension: 256,
+	layers: 2,
+	queries: 4,
+	groups: 2,
+	width: 512,
+	vocabulary: 8,
+	theta: 10_000,
+	epsilon: 1e-5,
+})
+
+/**
+ * Maps the tensors of `LAYOUT_ARCHITECTURE`'s first block, and its embedding, to mixed formats: a
+ * `Q8_0` embedding, query, and key, a `Q5_0` value, a `Q6_K` output, `Q4_K` gate and up rows, an
+ * `F16` down matrix, and a `BF16` gain. `buildLayoutTensors` gives every other matrix `Q8_0` and
+ * every other gain `F32`.
+ */
+export const LAYOUT_FORMATS: Readonly<Record<string, GGUFFormat>> = Object.freeze({
+	'token_embd.weight': 'Q8_0',
+	'blk.0.attn_norm.weight': 'BF16',
+	'blk.0.attn_q.weight': 'Q8_0',
+	'blk.0.attn_k.weight': 'Q8_0',
+	'blk.0.attn_v.weight': 'Q5_0',
+	'blk.0.attn_output.weight': 'Q6_K',
+	'blk.0.ffn_gate.weight': 'Q4_K',
+	'blk.0.ffn_up.weight': 'Q4_K',
+	'blk.0.ffn_down.weight': 'F16',
+})
+
+/**
+ * Builds the tensor records of a tied Llama base of a shape, in GGUF order, each in the format a
+ * table names, or else `Q8_0` for a matrix and `F32` for a gain, every offset 0.
+ *
+ * @param architecture - The decoder's shape
+ * @param formats - Each tensor's format, by GGUF name
+ * @returns The records, which only a layout reads
+ */
+export function buildLayoutTensors(
+	architecture: Architecture,
+	formats: Readonly<Record<string, GGUFFormat>>,
+): readonly GGUFTensor[] {
+	return listLlamaTensors(architecture, true).map(([, name, dimensions]) => ({
+		name,
+		dimensions,
+		format: formats[name] ?? (dimensions.length === 1 ? 'F32' : 'Q8_0'),
+		offset: 0,
+	}))
 }
 
 /**
@@ -2323,10 +2587,13 @@ export interface CompressedWeights {
  * `BF16` tensor from `buildFixtureValues` scaled by 1/64, and each norm gain near 1, with the values
  * the formats' arithmetic gives for each.
  *
- * @returns The tensors in `COMPRESSED_PLAN` order and their values, row-major
+ * @param plan - The tensors and their formats; default: `COMPRESSED_PLAN`, of mixed formats
+ * @returns The tensors in the plan's order and their values, row-major
  */
-export function buildCompressedWeights(): CompressedWeights {
-	const entries = COMPRESSED_PLAN.map(([name, dimensions, format], index) => {
+export function buildCompressedWeights(
+	plan: typeof COMPRESSED_PLAN = COMPRESSED_PLAN,
+): CompressedWeights {
+	const entries = plan.map(([name, dimensions, format], index) => {
 		const count = computeElements(dimensions)
 		if (format === 'Q5_0' || format === 'Q8_0' || format === 'Q4_K' || format === 'Q6_K') {
 			const block = format === 'Q4_K' || format === 'Q6_K' ? 256 : 32
@@ -2367,13 +2634,14 @@ export function buildCompressedWeights(): CompressedWeights {
  * its stored format, with the query and key projections' rows reordered as the importer reorders
  * them, so its tensors decode to the twin's tensors.
  *
+ * @param plan - The tensors and their formats; default: `COMPRESSED_PLAN`, of mixed formats
  * @returns The base in its stored formats and its twin
  */
-export function buildCompressedBase(): {
+export function buildCompressedBase(plan: typeof COMPRESSED_PLAN = COMPRESSED_PLAN): {
 	readonly compressed: Uint8Array<ArrayBuffer>
 	readonly twin: Uint8Array<ArrayBuffer>
 } {
-	const { tensors, values } = buildCompressedWeights()
+	const { tensors, values } = buildCompressedWeights(plan)
 	const twin = importTensors(
 		tensors.map((tensor) => ({
 			name: tensor.name,
@@ -2427,6 +2695,130 @@ export function buildCompressedBase(): {
 		),
 		twin,
 	}
+}
+
+/**
+ * Builds the compressed fixture's plan with every matrix in one format, the norm gains staying
+ * `F32`, so a fixture of each format and `COMPRESSED_PLAN`'s fixture of mixed formats share one
+ * shape.
+ *
+ * @param format - The format of every matrix
+ * @returns The plan, in `COMPRESSED_PLAN` order
+ */
+export function buildFormatPlan(format: QuantFormat): typeof COMPRESSED_PLAN {
+	return Object.freeze(
+		COMPRESSED_PLAN.map(([name, dimensions]): readonly [string, readonly number[], GGUFFormat] => [
+			name,
+			dimensions,
+			dimensions.length === 1 ? 'F32' : format,
+		]),
+	)
+}
+
+/**
+ * Lists the compressed fixtures the strict-identity proofs read, by name: one of each block format,
+ * from `buildFormatPlan`, and `COMPRESSED_PLAN`'s one of mixed formats.
+ */
+export const COMPRESSED_FIXTURES: ReadonlyArray<
+	readonly [name: string, plan: typeof COMPRESSED_PLAN]
+> = Object.freeze([
+	['Q8_0', buildFormatPlan('Q8_0')],
+	['Q5_0', buildFormatPlan('Q5_0')],
+	['Q4_K', buildFormatPlan('Q4_K')],
+	['Q6_K', buildFormatPlan('Q6_K')],
+	['mixed', COMPRESSED_PLAN],
+])
+
+/**
+ * Runs the strict-identity proof over a base of any width in the host it runs in: loads the base in
+ * the strict mode on an executor, the serial one by default, embeds every `PARITY_STATES` entry at
+ * the last block, predicts the logits after the first, and digests the feature and logits bytes.
+ *
+ * @param base - The base file, whose vocabulary the fixture tokenizer's
+ * @param executor - The executor the backbone then owns and destroys; default: a serial executor
+ * @returns The digest
+ */
+export async function computeCompressedDigest(
+	base: Uint8Array<ArrayBuffer>,
+	executor: ExecutorInterface = createSerialExecutor(),
+): Promise<Digest> {
+	const backbone = await createBackbone(new MemorySource(base), {
+		executor,
+		strict: true,
+		limit: PARITY_LIMIT,
+	})
+	try {
+		const depth = backbone.architecture.layers
+		const features: Float32Array[] = []
+		for (const state of PARITY_STATES) {
+			features.push(await backbone.embed(backbone.tokenizer.encode(state), depth))
+		}
+		const logits = await backbone.predict(backbone.tokenizer.encode(PARITY_STATES[0] ?? 'a'))
+		return await digestBytes(
+			joinBytes(
+				[...features, logits].map((values) => new Uint8Array(Float32Array.from(values).buffer)),
+			),
+		)
+	} finally {
+		await backbone.destroy()
+	}
+}
+
+/**
+ * Holds, by `COMPRESSED_FIXTURES` name, the digest `computeCompressedDigest` reads over each compressed
+ * fixture in the strict mode: one committed expectation that the serial executor, Node workers, and
+ * Chromium Web Workers each read. A kernel or layout change that moves one host and not another is a
+ * host mismatch, never a refresh.
+ */
+export const COMPRESSED_DIGESTS: Readonly<Record<string, Digest>> = Object.freeze({
+	Q8_0: 'c60a56ea281ee27c6101a414e23c4b74a1f29b208df726fada71f2c321538515',
+	Q5_0: '3d3631a8cdef80015ee5c1bbe2ea0ae380a4dbb68b0aa5395e1a08ba929e968f',
+	Q4_K: '7563ff5851f8492dbd9a3b5a37bf47bddc81558d102417629b8d3d811193757e',
+	Q6_K: 'fd026f9c65e7966a7699ef6ab1195121115273e31daa7065636f575034d15207',
+	mixed: 'c5f0726af6c21e48a7b9a36547822fae67ac76e451c01412c7379a66164565c1',
+})
+
+/**
+ * Holds the largest relative L2 distance a compressed fixture's logits may sit from its F32 twin's,
+ * the activation quantization's error.
+ *
+ * @remarks
+ * One serial run on 2026-11-22 read 0.0084 (`Q8_0`), 0.0035 (`Q5_0`), 0.0004 (`Q4_K`), 0.0167
+ * (`Q6_K`), and 0.0126 (mixed) over "hello world"; the bound sits at three times the largest. A
+ * multiply that read a block wrong sits near 1.
+ */
+export const COMPRESSED_TOLERANCE = 0.05
+
+/**
+ * Holds the largest relative L2 distance a block multiply's outputs may sit from the decoded
+ * weights' dot products with the unquantized activations, the activation quantization's error.
+ *
+ * @remarks
+ * One run on 2026-11-22 read 0.0040 (`Q8_0`), 0.0052 (`Q5_0`), 0.0085 (`Q4_K`), and 0.0110 (`Q6_K`)
+ * over `createBlockContext`'s random blocks at 5 tokens; the bound sits at three times the largest.
+ */
+export const BLOCK_TOLERANCE = 0.03
+
+/**
+ * Copies a compressed fixture with the lowest exponent bit of one block scale flipped: the first
+ * block of the embedding row the first `PARITY_STATES` entry's first token reads, so the change
+ * reaches the residual stream exactly rather than through a quantized activation that can absorb a
+ * one-quant change.
+ *
+ * @param base - The compressed fixture, its embedding in a block format
+ * @returns The changed copy, whose scale halves or doubles and stays finite
+ */
+export function flipEmbeddingScale(base: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
+	const header = readGGUFHeader(base)
+	const tensor = requireValue(
+		header.tensors.find((entry) => entry.name === 'token_embd.weight'),
+		'the fixture holds an embedding',
+	)
+	const token = createTokenizer(header.metadata).encode(PARITY_STATES[0] ?? 'a')[0] ?? 0
+	const { elements, bytes } = GGUF_BLOCKS[tensor.format]
+	const row = ((tensor.dimensions[0] ?? 0) / elements) * bytes
+	const scale = tensor.format === 'Q6_K' ? 208 : 0
+	return flipTensorBit(base, 'token_embd.weight', 8 * (token * row + scale) + 10)
 }
 
 /** Lists the byte offsets a decoding proof places a tensor's data at: two even, two odd. */
@@ -2859,8 +3251,9 @@ export function createRecordingExecutor(
 /**
  * Creates the options a backbone constructs over, from a base file's bytes, as a consumer that skips
  * `createBackbone` derives them: the base's weights written into an unshared memory sized for the
- * limit, a serial executor started on that context in the strict mode, the digest and the tokenizer
- * of the base, and whether it lacks its own output projection.
+ * limit where `computeWeightLayout` places them, that layout, a serial executor started on that
+ * context in the strict mode, the digest and the tokenizer of the base, and whether it lacks its own
+ * output projection.
  *
  * @param base - The base file's bytes
  * @param limit - The most tokens one forward reads
@@ -2872,14 +3265,16 @@ export async function createBackboneOptions(
 ): Promise<BackboneOptions> {
 	const header = readGGUFHeader(base)
 	const architecture = readArchitecture(header.metadata)
-	const pages = Math.ceil((4 * computeMemoryLength(architecture, limit)) / MEMORY_PAGE)
+	const weights = computeWeightLayout(architecture, limit, header.tensors)
+	const pages = Math.ceil(weights.length / MEMORY_PAGE)
 	const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
-	writeWeights(memory, base, header, architecture, computeMemoryLayout(architecture, limit))
+	writeWeights(memory, base, header, weights)
 	const context: ExecutorContext = { memory, strict: true, architecture, limit }
 	const executor = createSerialExecutor()
 	await executor.start(context)
 	return {
 		context,
+		weights,
 		executor,
 		digest: await digestBytes(base),
 		tokenizer: createTokenizer(header.metadata),

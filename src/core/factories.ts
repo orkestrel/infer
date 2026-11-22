@@ -38,8 +38,8 @@ import {
 	checkCount,
 	checkSignal,
 	computeLlamaTensorCount,
-	computeMemoryLayout,
 	computeMemoryLength,
+	computeWeightLayout,
 	readArchitecture,
 	readGGUFFile,
 	readHeadRecord,
@@ -228,8 +228,9 @@ export function createThreadDeadline(
  *
  * @remarks
  * Reads the whole file through the source, digests it, reads its architecture and tokenizer, lays
- * every block's weights into a memory sized by `computeMemoryLayout` and shared when the executor's
- * `shared` is `true`, compiles the kernel for the mode, and starts the executor. The memory holds
+ * every block's weights, each matrix in its file's format, into a memory sized by
+ * `computeWeightLayout` and shared when the executor's `shared` is `true`, compiles the kernel for
+ * the mode, and starts the executor. The memory holds
  * every block, so one backbone embeds at every depth from 1 to `architecture.layers`. Rejects with
  * the `ARGUMENT` code for a `limit` that is not a positive integer or whose memory exceeds one
  * WebAssembly memory of `KERNEL_PAGES` pages, the `ABORT` code when the signal aborts, the `FORMAT`
@@ -241,8 +242,10 @@ export function createThreadDeadline(
  *
  * Nothing is built per layer before two checks pass. A header holding fewer tensors than
  * `computeLlamaTensorCount` gives for its `llama.block_count` refuses with the `FORMAT` code, naming
- * the declared count, and `computeMemoryLength` sizes the memory before `computeMemoryLayout` lays it
- * out, so a hostile layer count costs no more than the file's own header.
+ * the declared count. Then the memory is counted in bytes before any of it exists: first the
+ * regions `computeMemoryLength` derives from the shape and the limit, then the weights
+ * `computeWeightLayout` places from the tensor records. A malformed layer count costs no more than
+ * the file's own header, and a base whose bytes pass one memory is refused before anything is built.
  *
  * A base that stores its own output projection, `output.weight`, loads and embeds; its backbone's
  * `predict` refuses with the `FORMAT` code, because the forward projects through the embedding.
@@ -281,21 +284,25 @@ export async function createBackbone(
 			{ code: 'FORMAT', context: { layers, needed: count, tensors: header.tensors.length } },
 		)
 	}
-	const pages = Math.ceil((4 * computeMemoryLength(architecture, limit)) / MEMORY_PAGE)
-	if (pages > KERNEL_PAGES) {
-		const least = Math.ceil((4 * computeMemoryLength(architecture, 1)) / MEMORY_PAGE)
+	const most = KERNEL_PAGES * MEMORY_PAGE
+	const regions = 4 * computeMemoryLength(architecture, limit)
+	const weights =
+		regions > most ? undefined : computeWeightLayout(architecture, limit, header.tensors)
+	const pages = Math.ceil((weights?.length ?? regions) / MEMORY_PAGE)
+	if (weights === undefined || pages > KERNEL_PAGES) {
+		const floor = 4 * computeMemoryLength(architecture, 1)
+		const least = floor > most ? floor : computeWeightLayout(architecture, 1, header.tensors).length
 		throw new LearnError(
 			`The base at a limit of ${limit} needs ${pages} memory pages; one WebAssembly memory holds ${KERNEL_PAGES}.`,
-			{ code: least > KERNEL_PAGES ? 'FORMAT' : 'ARGUMENT', context: { limit, pages } },
+			{ code: least > most ? 'FORMAT' : 'ARGUMENT', context: { limit, pages } },
 		)
 	}
-	const layout = computeMemoryLayout(architecture, limit)
 	const memory = new WebAssembly.Memory({
 		initial: pages,
 		maximum: pages,
 		shared: executor.shared,
 	})
-	writeWeights(memory, bytes, header, architecture, layout)
+	writeWeights(memory, bytes, header, weights)
 	const module = compileKernel(strict, executor.shared)
 	const context: ExecutorContext = {
 		memory,
@@ -312,7 +319,7 @@ export async function createBackbone(
 	}
 	const output = LLAMA_TENSORS['lm_head.weight']
 	const tied = !header.tensors.some((tensor) => tensor.name === output)
-	return new Backbone({ context, executor, digest, tokenizer, tied })
+	return new Backbone({ context, weights, executor, digest, tokenizer, tied })
 }
 
 /**

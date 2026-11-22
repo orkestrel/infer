@@ -27,13 +27,14 @@ import {
 	SLOT_CASES,
 	SLOT_PROGRAM,
 	TEST_ARCHITECTURE,
+	TEST_MULTIPLY,
 	TICK_WAIT,
 	TICKING_PROGRAM,
 } from '../../../setup.js'
 
 const ACTIVATIONS = computeActivationOffset(TEST_ARCHITECTURE, 48)
 const ATTENTION = ACTIVATIONS + 48 * computeProjection(TEST_ARCHITECTURE)
-const MULTIPLY = { weight: 0, rows: 37, columns: 64, input: 0, output: 4096, count: 37 }
+const MULTIPLY = TEST_MULTIPLY
 const ATTEND = { layer: 1, count: 5, past: 7 }
 const GATE = { input: 18_000, output: 30_000, width: 160, count: 37 }
 // The bound a wait spinning on a failed worker would otherwise sit out, in milliseconds: short

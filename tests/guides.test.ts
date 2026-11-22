@@ -85,6 +85,7 @@ await new GuideCommand({
 		buildGGUF,
 		buildHeadGGUF,
 		computeActivationOffset,
+		computeMemoryLayout,
 		computeProjection,
 		computeSignature,
 		CONTROL_SLOTS,
@@ -673,7 +674,17 @@ await new GuideCommand({
 			const reference = createContext({ shared: false })
 			const executor = createThreadExecutor(createNodeThreadHost({ size: 2 }))
 			const serial = createSerialExecutor()
-			const multiply = { weight: 0, rows: 64, columns: 64, input: 0, output: 256, count: 4 }
+			const weight = computeMemoryLayout(TEST_ARCHITECTURE, 48).weights
+			const multiply = {
+				weight,
+				format: 'F32',
+				rows: 64,
+				columns: 64,
+				input: 0,
+				output: 256,
+				stride: 64,
+				count: 4,
+			} as const
 			const attend = { layer: 0, count: 4, past: 0 }
 			const gate = { input: 256, output: 1024, width: 32, count: 4 }
 			const activations = computeActivationOffset(TEST_ARCHITECTURE, 48)
@@ -682,7 +693,16 @@ await new GuideCommand({
 			const ungated = readRegion(CONTEXT.memory, activations + 1024, 4 * 32)
 			try {
 				await executor.start(CONTEXT)
-				executor.multiply({ weight: 0, rows: 64, columns: 64, input: 0, output: 256, count: 4 })
+				executor.multiply({
+					weight,
+					format: 'F32',
+					rows: 64,
+					columns: 64,
+					input: 0,
+					output: 256,
+					stride: 64,
+					count: 4,
+				})
 				executor.attend({ layer: 0, count: 4, past: 0 })
 				executor.gate({ input: 256, output: 1024, width: 32, count: 4 })
 				await serial.start(reference)

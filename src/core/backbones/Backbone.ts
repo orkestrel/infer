@@ -8,8 +8,10 @@ import type {
 	ExecutorInterface,
 	GenerationOptions,
 	GenerationResult,
+	MatrixLayout,
 	MemoryLayout,
 	TokenizerInterface,
+	WeightLayout,
 } from '../types.js'
 import { LLAMA_TENSORS } from '../constants.js'
 import { LearnError } from '../errors.js'
@@ -26,6 +28,7 @@ import {
 	computeSharedPrefix,
 	computeTopK,
 	matchesOutOfVocabulary,
+	readEmbeddingRow,
 	renderQuoted,
 	yieldTurn,
 } from '../helpers.js'
@@ -36,13 +39,15 @@ import {
  *
  * @remarks
  * A backbone runs over an executor already started on a context whose memory holds the base's
- * weights; `createBackbone` loads a base file, starts the executor, and constructs one. The
- * constructor refuses with the `ARGUMENT` code what `checkBackboneOptions` reads from the options
- * alone: a context no executor starts on, a digest that is no SHA-256, a `tied` that is no boolean, a
- * memory shorter than the layout its context needs, and an executor that needs a shared memory over
- * one that is not. It trusts the rest: that `executor` started on `context`, that `writeWeights`
- * wrote the base's weights into the memory, and that `digest`, `tokenizer`, and `tied` describe that
- * base.
+ * weights where the options' `weights` places them; `createBackbone` loads a base file, starts the
+ * executor, and constructs one. The constructor refuses with the `ARGUMENT` code what
+ * `checkBackboneOptions` reads from the options alone: a context no executor starts on, a digest
+ * that is no SHA-256, a `tied` that is no boolean, a memory shorter than the layout its context
+ * needs, and an executor that needs a shared memory over one that is not; and a memory shorter than
+ * the `weights` layout's `length`. It trusts the rest: that `executor` started on `context`, that
+ * `writeWeights` wrote the base's weights where `weights` places them, and that `digest`,
+ * `tokenizer`, and `tied` describe that base. Each matrix keeps its file's format, and each
+ * multiply names it, one multiply per run of a fused matrix whose parts differ in format.
  *
  * A forward runs tokens at positions `past` onward: per block, the attention normalization, the
  * fused projection, the rotation of each query and key head's adjacent pairs at its position, the key
@@ -74,7 +79,8 @@ import {
  *
  * @example
  * ```ts
- * const backbone = new Backbone({ context, executor, digest, tokenizer, tied: true })
+ * const weights = computeWeightLayout(architecture, 128, header.tensors)
+ * const backbone = new Backbone({ context, weights, executor, digest, tokenizer, tied: true })
  * const logits = await backbone.predict(tokenizer.encode('The capital of France is'))
  * logits.length === context.architecture.vocabulary // true
  * await backbone.destroy()
@@ -87,6 +93,7 @@ export class Backbone implements BackboneInterface {
 	readonly #tokenizer: TokenizerInterface
 	readonly #tied: boolean
 	readonly #layout: MemoryLayout
+	readonly #weights: WeightLayout
 	readonly #rotary: Float64Array
 	readonly #view: Float32Array
 	readonly #forwards = new Set<Promise<Float32Array<ArrayBuffer>>>()
@@ -97,20 +104,29 @@ export class Backbone implements BackboneInterface {
 	 * Creates a backbone over an executor started on a context whose memory holds a base's weights.
 	 *
 	 * @remarks
-	 * Thrown with the `ARGUMENT` code as `checkBackboneOptions` states.
+	 * Thrown with the `ARGUMENT` code as `checkBackboneOptions` states, and when the memory holds
+	 * fewer bytes than the `weights` layout's `length`.
 	 *
-	 * @param options - The context the executor started on, the started executor, which the backbone
-	 * then owns, the digest and the tokenizer of the base file, and whether the base ties its output
-	 * projection to its embedding
+	 * @param options - The context the executor started on, where the base's weights sit in its
+	 * memory, the started executor, which the backbone then owns, the digest and the tokenizer of the
+	 * base file, and whether the base ties its output projection to its embedding
 	 */
 	constructor(options: BackboneOptions) {
 		checkBackboneOptions(options)
-		const { context, executor, digest, tokenizer, tied } = options
+		const { context, weights, executor, digest, tokenizer, tied } = options
+		const bytes = context.memory.buffer.byteLength
+		if (bytes < weights.length) {
+			throw new LearnError(
+				`A backbone refuses its weights: the memory holds ${bytes} bytes, fewer than the ${weights.length} its weight layout places.`,
+				{ code: 'ARGUMENT', context: { bytes, needed: weights.length } },
+			)
+		}
 		this.#context = context
 		this.#executor = executor
 		this.#digest = digest
 		this.#tokenizer = tokenizer
 		this.#tied = tied
+		this.#weights = weights
 		this.#layout = computeMemoryLayout(context.architecture, context.limit)
 		this.#rotary = computeRotaryTable(context.architecture, context.limit)
 		this.#view = new Float32Array(context.memory.buffer)
@@ -291,13 +307,12 @@ export class Backbone implements BackboneInterface {
 		const { dimension } = this.#context.architecture
 		const residual = this.#layout.activations + this.#layout.residual
 		for (const [index, token] of tokens.entries()) {
-			this.#view.copyWithin(
+			this.#view.set(
+				readEmbeddingRow(this.#context.memory, this.#weights.embedding, dimension, token),
 				residual + index * dimension,
-				token * dimension,
-				(token + 1) * dimension,
 			)
 		}
-		for (const [layer, block] of this.#layout.blocks.slice(0, depth).entries()) {
+		for (const [layer, block] of this.#weights.blocks.slice(0, depth).entries()) {
 			if (layer > 0) {
 				await yieldTurn()
 				this.#check(signal)
@@ -314,36 +329,24 @@ export class Backbone implements BackboneInterface {
 		const projection = computeProjection(architecture)
 		const span = groups * computeHead(architecture)
 		const { activations, projected, attended, normed } = this.#layout
+		const keys = this.#layout.keys[layer] ?? 0
+		const values = this.#layout.values[layer] ?? 0
 		this.#normalize(block.attention, 0, count)
-		this.#executor.multiply({
-			weight: block.projection,
-			rows: projection,
-			columns: dimension,
-			input: normed,
-			output: projected,
-			count,
-		})
+		this.#multiply(block.projection, dimension, normed, projected, projection, count)
 		for (let token = 0; token < count; token += 1) {
 			const position = past + token
 			const row = activations + projected + token * projection
 			this.#rotate(row, queries, position)
 			this.#rotate(row + dimension, groups, position)
-			this.#view.copyWithin(block.keys + position * span, row + dimension, row + dimension + span)
+			this.#view.copyWithin(keys + position * span, row + dimension, row + dimension + span)
 			this.#view.copyWithin(
-				block.values + position * span,
+				values + position * span,
 				row + dimension + span,
 				row + dimension + 2 * span,
 			)
 		}
 		this.#executor.attend({ layer, count, past })
-		this.#executor.multiply({
-			weight: block.output,
-			rows: dimension,
-			columns: dimension,
-			input: attended,
-			output: normed,
-			count,
-		})
+		this.#multiply([block.output], dimension, attended, normed, dimension, count)
 		this.#add(count)
 	}
 
@@ -352,39 +355,51 @@ export class Backbone implements BackboneInterface {
 		const { dimension, width } = this.#context.architecture
 		const { normed, gated, product } = this.#layout
 		this.#normalize(block.feedforward, 0, count)
-		this.#executor.multiply({
-			weight: block.gate,
-			rows: 2 * width,
-			columns: dimension,
-			input: normed,
-			output: gated,
-			count,
-		})
+		this.#multiply(block.gate, dimension, normed, gated, 2 * width, count)
 		this.#executor.gate({ input: gated, output: product, width, count })
-		this.#executor.multiply({
-			weight: block.down,
-			rows: dimension,
-			columns: width,
-			input: product,
-			output: normed,
-			count,
-		})
+		this.#multiply([block.down], width, product, normed, dimension, count)
 		this.#add(count)
 	}
 
-	// Writes `count` residual rows from row `first`, RMS-normalized and scaled by a gain, into the
-	// normed rows from row 0.
+	// Runs one multiply per run of a matrix, each writing its rows' columns of the `stride`-wide
+	// output rows, in run order.
+	#multiply(
+		runs: readonly MatrixLayout[],
+		columns: number,
+		input: number,
+		output: number,
+		stride: number,
+		count: number,
+	): void {
+		for (const [index, run] of runs.entries()) {
+			const first = runs.slice(0, index).reduce((rows, prior) => rows + prior.rows, 0)
+			this.#executor.multiply({
+				weight: run.offset,
+				format: run.format,
+				rows: run.rows,
+				columns,
+				input,
+				output: output + first,
+				stride,
+				count,
+			})
+		}
+	}
+
+	// Writes `count` residual rows from row `first`, RMS-normalized and scaled by the gain at a byte
+	// offset, into the normed rows from row 0.
 	#normalize(gain: number, first: number, count: number): void {
 		const { dimension } = this.#context.architecture
 		const view = this.#view
 		const source = this.#layout.activations + this.#layout.residual + first * dimension
 		const target = this.#layout.activations + this.#layout.normed
+		const weights = gain / 4
 		for (let token = 0; token < count; token += 1) {
 			const row = token * dimension
 			const scale = this.#scale(source + row)
 			for (let lane = 0; lane < dimension; lane += 1) {
 				view[target + row + lane] =
-					(view[gain + lane] ?? 0) * (view[source + row + lane] ?? 0) * scale
+					(view[weights + lane] ?? 0) * (view[source + row + lane] ?? 0) * scale
 			}
 		}
 	}
@@ -433,7 +448,7 @@ export class Backbone implements BackboneInterface {
 		const { dimension } = this.#context.architecture
 		const view = this.#view
 		const source = this.#layout.activations + this.#layout.residual
-		const gain = this.#layout.norm
+		const gain = this.#weights.norm / 4
 		const scales = Array.from({ length: count }, (_, token) =>
 			this.#scale(source + token * dimension),
 		)
@@ -454,16 +469,9 @@ export class Backbone implements BackboneInterface {
 	// the tied embedding into the logits row, and returns a copy of that row.
 	#project(count: number): Float32Array<ArrayBuffer> {
 		const { dimension, vocabulary } = this.#context.architecture
-		const { activations, normed, logits, norm } = this.#layout
-		this.#normalize(norm, count - 1, 1)
-		this.#executor.multiply({
-			weight: 0,
-			rows: vocabulary,
-			columns: dimension,
-			input: normed,
-			output: logits,
-			count: 1,
-		})
+		const { activations, normed, logits } = this.#layout
+		this.#normalize(this.#weights.norm, count - 1, 1)
+		this.#multiply([this.#weights.embedding], dimension, normed, logits, vocabulary, 1)
 		return this.#view.slice(activations + logits, activations + logits + vocabulary)
 	}
 }

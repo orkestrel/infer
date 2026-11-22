@@ -115,6 +115,47 @@ import {
 	buildGateArguments,
 	buildKernel,
 	buildMultiplyArguments,
+	buildQuantizeArguments,
+	computeActivationBytes,
+	computeBlockSum,
+	computeLaneSum,
+	computeQ4_KDot,
+	computeQ5_0Dot,
+	computeQ6_KDot,
+	computeQ8_0Dot,
+	computeWeightLayout,
+	emitAccess,
+	emitBlockClear,
+	emitBlockDots,
+	emitBlockGroup,
+	emitBlockMultiply,
+	emitBlockScale,
+	emitBlockStep,
+	emitBlockWiden,
+	emitBytes,
+	emitFloat,
+	emitHalf,
+	emitNarrow,
+	emitQ4_KBlock,
+	emitQ5_0Block,
+	emitQ6_KBlock,
+	emitQ8_0Block,
+	emitQ8_0Quantize,
+	emitQ8_KQuantize,
+	emitQuantize,
+	emitRoundAway,
+	emitRoundHalf,
+	emitVector,
+	emitWiden,
+	emitWords,
+	quantizeQ8_0Row,
+	quantizeQ8_KRow,
+	readEmbeddingRow,
+	renderMultiplyExport,
+	roundAway,
+	roundEven,
+	roundHalf,
+	THREAD_OPCODES,
 	checkContext,
 	checkShare,
 	checkSignal,
@@ -273,6 +314,7 @@ import {
 	buildShardNames,
 	buildShards,
 	buildCompressedBase,
+	buildCompressedWeights,
 	buildQuantBlock,
 	buildQuantData,
 	captureHeaderRefusal,
@@ -315,6 +357,10 @@ import {
 	readRegion,
 	SMOLLM_ARCHITECTURE,
 	TEST_ARCHITECTURE,
+	TEST_MULTIPLY,
+	LAYOUT_ARCHITECTURE,
+	LAYOUT_FORMATS,
+	buildLayoutTensors,
 	buildHeadFixture,
 	buildTinyBase,
 	countYieldsBeforeTimer,
@@ -3114,11 +3160,11 @@ describe('memory layout', () => {
 		expect(computeHead(SMOLLM_ARCHITECTURE)).toBe(64)
 		expect(computeProjection(SMOLLM_ARCHITECTURE)).toBe(960)
 		expect(computeWeightLength(SMOLLM_ARCHITECTURE)).toBe(134515008)
-		expect(computeCacheOffset(SMOLLM_ARCHITECTURE)).toBe(134515008)
-		expect(computeActivationOffset(SMOLLM_ARCHITECTURE, 128)).toBe(135989568)
+		expect(computeCacheOffset(SMOLLM_ARCHITECTURE)).toBe(0)
+		expect(computeActivationOffset(SMOLLM_ARCHITECTURE, 128)).toBe(1474560)
 	})
 
-	it('aligns each region to 16 elements', () => {
+	it('opens the memory with the cache and aligns the activations to 16 elements', () => {
 		const odd = {
 			...TEST_ARCHITECTURE,
 			dimension: 20,
@@ -3128,8 +3174,8 @@ describe('memory layout', () => {
 			vocabulary: 1,
 		}
 		expect(computeWeightLength(odd)).toBe(1140)
-		expect(computeCacheOffset(odd)).toBe(1152)
-		expect(computeActivationOffset(odd, 3)).toBe(1152 + 32)
+		expect(computeCacheOffset(odd)).toBe(0)
+		expect(computeActivationOffset(odd, 3)).toBe(32)
 	})
 })
 
@@ -3220,19 +3266,141 @@ describe('multiplyRows', () => {
 		view.set([1, 2, 3, 4, 5, 6], 0)
 		view.set([1, 0, -1, 2, 1, 0], 100)
 		view.set([99, 99, 99, 99], 200)
-		multiplyRows(memory, 0, 400, 800, 2, 3, 2, 3, 1, 2)
+		multiplyRows(memory, 0, 400, 800, 2, 3, 2, 2, 1, 2)
 		expect(readRegion(memory, 200, 4)).toStrictEqual(new Float32Array([99, -2, 99, 13]))
-		multiplyRows(memory, 0, 400, 800, 2, 3, 2, 3, 0, 1)
+		multiplyRows(memory, 0, 400, 800, 2, 3, 2, 2, 0, 1)
 		expect(readRegion(memory, 200, 4)).toStrictEqual(new Float32Array([-2, -2, 4, 13]))
 	})
 
-	it('sums only the first reach columns', () => {
+	it('writes each token row a stride apart, leaving the elements between untouched', () => {
 		const memory = createMemory(TEST_ARCHITECTURE, 8, false)
 		const view = new Float32Array(memory.buffer)
-		view.set([1, 2, 3], 0)
-		view.set([1, 1, 1], 100)
-		multiplyRows(memory, 0, 400, 800, 1, 3, 1, 2, 0, 1)
-		expect(readRegion(memory, 200, 1)).toStrictEqual(new Float32Array([3]))
+		view.set([1, 2, 3, 4, 5, 6], 0)
+		view.set([1, 0, -1, 2, 1, 0], 100)
+		view.fill(99, 200, 210)
+		multiplyRows(memory, 0, 400, 800, 2, 3, 2, 5, 0, 2)
+		expect(readRegion(memory, 200, 7)).toStrictEqual(new Float32Array([-2, -2, 99, 99, 99, 4, 13]))
+	})
+})
+
+describe('block kernel emission', () => {
+	it('emits constants, vectors, and memory accesses with their immediates', () => {
+		expect(emitFloat(1)).toStrictEqual([0x43, 0, 0, 0x80, 0x3f])
+		expect(emitWords(0x0f0f0f0f).slice(-2)).toStrictEqual([0xfd, 0x11])
+		expect(emitWords(0x80000000).slice(0, 2)).toStrictEqual([0x41, 0x80])
+		expect(emitBytes(Array.from({ length: 16 }, () => 0))).toStrictEqual(emitZero())
+		expect(emitAccess([0x28], 2, 4)).toStrictEqual([0x28, 2, 4])
+		expect(emitAccess([0x28], 0, 208)).toStrictEqual([0x28, 0, 0xd0, 0x01])
+		expect(emitVector([0x20, 15], 2)).toStrictEqual([0x20, 15, 0xfd, 0, 0, 2])
+	})
+
+	it('emits the half-precision widening, the rounding, and the block steps', () => {
+		expect(emitWiden(19).at(-1)).toBe(0xbe)
+		expect(emitHalf(15, 208, 19).slice(0, 5)).toStrictEqual([0x20, 15, 0x2f, 1, 0xd0])
+		expect(emitRoundHalf(21, 12, 13, 20, 14).at(-1)).toBe(0xbe)
+		expect(emitBlockDots(0, 16, 2, 3).at(-1)).toBe(38)
+		expect(emitBlockScale(1).at(-1)).toBe(35)
+		expect(emitBlockStep(34, 32)).toHaveLength(28)
+		expect(emitBlockClear(1).at(-1)).toBe(38)
+		expect(emitBlockWiden(1).at(-1)).toBe(45)
+		expect(emitBlockGroup(1, emitQ8_0Block).at(-1)).toBe(10)
+		expect(emitNarrow(16).slice(-3)).toStrictEqual([0x0b, 0, 16])
+		expect(emitRoundAway(26).at(-1)).toBe(26)
+	})
+
+	it('emits block and quantizer bodies that differ by format', () => {
+		const bodies = [
+			emitQ8_0Block(4),
+			emitQ5_0Block(4),
+			emitQ4_KBlock(4),
+			emitQ6_KBlock(4),
+			emitQ8_0Quantize(),
+			emitQ8_KQuantize(),
+		]
+		expect(new Set(bodies.map((body) => body.join(','))).size).toBe(bodies.length)
+		expect(emitBlockMultiply(GGUF_BLOCKS.Q8_0, 36, emitQ8_0Block).length).toBeGreaterThan(0)
+		expect(emitQuantize(32, 36, emitQ8_0Quantize()).length).toBeGreaterThan(0)
+	})
+})
+
+describe('block kernel references', () => {
+	it('counts the bytes of an activation row for each weight format', () => {
+		expect(computeActivationBytes('F32', 8)).toBe(32)
+		expect(computeActivationBytes('BF16', 8)).toBe(32)
+		expect(computeActivationBytes('Q8_0', 32)).toBe(36)
+		expect(computeActivationBytes('Q5_0', 64)).toBe(72)
+		expect(computeActivationBytes('Q4_K', 256)).toBe(276)
+		expect(computeActivationBytes('Q6_K', 512)).toBe(552)
+	})
+
+	it('rounds to half precision ties to even, through the subnormals, and to infinity past the largest', () => {
+		expect(roundHalf(1 + 2 ** -11)).toBe(1)
+		expect(roundHalf(1 + 3 * 2 ** -11)).toBe(1 + 2 ** -9)
+		expect(roundHalf(-(1 + 2 ** -10))).toBe(-(1 + 2 ** -10))
+		expect(roundHalf(2 ** -25)).toBe(0)
+		expect(roundHalf(3 * 2 ** -25)).toBe(2 ** -23)
+		expect(roundHalf(65_519)).toBe(65_504)
+		expect(roundHalf(65_520)).toBe(Number.POSITIVE_INFINITY)
+		expect(roundHalf(-0)).toBe(-0)
+		expect(roundHalf(Number.NaN)).toBeNaN()
+	})
+
+	it('rounds half away from zero and half to even', () => {
+		expect(
+			[2.5, -2.5, 0.5, Math.fround(0.49999997)].map((value) => roundAway(value)),
+		).toStrictEqual([3, -3, 1, 0])
+		expect([2.5, 3.5, -2.5, 0.5].map((value) => roundEven(value))).toStrictEqual([2, 4, -2, 0])
+	})
+
+	it('quantizes a Q8_0 row and a Q8_K row, a near-zero Q8_K block to zero', () => {
+		const ones = quantizeQ8_0Row(new Float32Array(32).fill(1), 0, 32)
+		expect(ones).toHaveLength(36)
+		expect(ones[0]).toBe(127)
+		expect(new Float32Array(ones.buffer, 32, 1)[0]).toBe(roundHalf(Math.fround(1 / 127)))
+		const keyed = quantizeQ8_KRow(new Float32Array(256).fill(1), 0, 256)
+		expect(keyed).toHaveLength(276)
+		expect(keyed[0]).toBe(129)
+		expect(new Int16Array(keyed.buffer, 260, 8)[0]).toBe(-127 * 32)
+		const tiny = quantizeQ8_KRow(new Float32Array(256).fill(1e-31), 0, 256)
+		expect(tiny.every((byte) => byte === 0)).toBe(true)
+	})
+
+	it('sums a block into the dot lanes and the lanes in the kernel order', () => {
+		expect(computeLaneSum(8, 1, (index) => index)).toBe(5)
+		expect(computeLaneSum(16, 3, (index) => index)).toBe(6 + 7 + 14 + 15)
+		expect(computeBlockSum(2, (_, lane) => lane)).toBe(12)
+		expect(computeBlockSum(1, () => 2 ** 24)).toBe(2 ** 26)
+	})
+
+	it('computes each format dot from hand-built blocks', () => {
+		// One block at byte 0 and its activation row at byte 1024, each weight scale 1, so each output
+		// is an integer sum read off the block layout.
+		const small = new Uint8Array(2048)
+		const smallView = new DataView(small.buffer)
+		smallView.setUint16(0, 0x3c00, true)
+		small.fill(1, 2, 34)
+		small.fill(2, 1024, 1056)
+		smallView.setFloat32(1056, 0.5, true)
+		expect(computeQ8_0Dot(smallView, 0, 1024, 32)).toBe(32)
+		small.fill(0xff, 2, 6)
+		small.fill(0x11, 6, 22)
+		expect(computeQ5_0Dot(smallView, 0, 1024, 32)).toBe(32)
+		const large = new Uint8Array(2048)
+		const largeView = new DataView(large.buffer)
+		large.fill(1, 1024, 1280)
+		largeView.setFloat32(1280, 1, true)
+		Array.from({ length: 8 }, (_, run) => largeView.setInt16(1284 + 2 * run, 32, true))
+		largeView.setUint16(0, 0x3c00, true)
+		largeView.setUint16(2, 0x3c00, true)
+		large.fill(1, 4, 8)
+		large.fill(2, 8, 12)
+		large.fill(0x21, 12, 16)
+		large.fill(0x11, 16, 144)
+		expect(computeQ4_KDot(largeView, 0, 1024, 256)).toBe(256 - 2 * 32 * 8)
+		large.fill(0, 0, 192)
+		large.fill(1, 192, 208)
+		largeView.setUint16(208, 0x3c00, true)
+		expect(computeQ6_KDot(largeView, 0, 1024, 256)).toBe(-32 * 256)
 	})
 })
 
@@ -3324,8 +3492,9 @@ describe('checkContext', () => {
 	})
 
 	it('refuses a memory too small for the layout', () => {
+		// One page holds the cache and the attention rows at a limit of 48, and not at 96.
 		const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
-		expect(captureError(() => checkContext({ ...context, memory }))).toMatchObject({
+		expect(captureError(() => checkContext({ ...context, memory, limit: 96 }))).toMatchObject({
 			code: 'ARGUMENT',
 		})
 	})
@@ -3336,9 +3505,9 @@ describe('checkBackboneOptions', async () => {
 	const pages = options.context.memory.buffer.byteLength / MEMORY_PAGE
 	const shared = new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true })
 	const threaded = createThreadExecutor(createInertHost(2).host)
-	// One page holds what the kernels read at a limit of 48 and not the backbone's whole layout.
-	const short = { ...options.context, memory: new WebAssembly.Memory({ initial: 1 }), limit: 48 }
-	const needed = 4 * computeMemoryLength(TINY_ARCHITECTURE, 48)
+	// One page holds what the kernels read at a limit of 128 and not the backbone's whole layout.
+	const short = { ...options.context, memory: new WebAssembly.Memory({ initial: 1 }), limit: 128 }
+	const needed = 4 * computeMemoryLength(TINY_ARCHITECTURE, 128)
 
 	it('admits the options a started executor holds, and a serial executor over a shared memory', () => {
 		expect(() => checkBackboneOptions(options)).not.toThrow()
@@ -3385,7 +3554,7 @@ describe('checkBackboneOptions', async () => {
 		expect(captureError(() => checkBackboneOptions({ ...options, context: short }))).toMatchObject({
 			code: 'ARGUMENT',
 			context: { bytes: MEMORY_PAGE, needed },
-			message: `A backbone refuses its options: the memory holds ${MEMORY_PAGE} bytes, fewer than the ${needed} its architecture lays out at a limit of 48.`,
+			message: `A backbone refuses its options: the memory holds ${MEMORY_PAGE} bytes, fewer than the ${needed} its architecture lays out at a limit of 128.`,
 		})
 		const exact = new WebAssembly.Memory({ initial: Math.ceil(needed / MEMORY_PAGE) })
 		const fits = { ...short, memory: exact }
@@ -3460,7 +3629,7 @@ describe('checkDestroyed', () => {
 	})
 
 	it('words the destroyed refusal of both executors', async () => {
-		const command = { weight: 0, rows: 1, columns: 4, input: 0, output: 64, count: 1 }
+		const command = TEST_MULTIPLY
 		for (const executor of [
 			createSerialExecutor(),
 			createThreadExecutor(createInertHost(1).host),
@@ -3524,7 +3693,7 @@ describe('requireKernel', () => {
 	})
 
 	it('guards every kernel call of both executors before a start', () => {
-		const command = { weight: 0, rows: 1, columns: 4, input: 0, output: 64, count: 1 }
+		const command = TEST_MULTIPLY
 		for (const executor of [
 			createSerialExecutor(),
 			createThreadExecutor(createInertHost(1).host),
@@ -3545,10 +3714,21 @@ describe('requireKernel', () => {
 
 describe('buildMultiplyArguments', () => {
 	const context = createContext({ limit: 8 })
-	const activations = computeActivationOffset(TEST_ARCHITECTURE, 8)
+	const layout = computeMemoryLayout(TEST_ARCHITECTURE, 8)
+	const activations = layout.activations
+	const base = {
+		weight: layout.weights,
+		format: 'F32',
+		rows: 2,
+		columns: 4,
+		input: 0,
+		output: 0,
+		stride: 2,
+		count: 1,
+	} as const
 
-	it('resolves byte addresses from the weights and the activations', () => {
-		const command = { weight: 12, rows: 2, columns: 4, input: 8, output: 40, count: 3 }
+	it('resolves byte addresses from the weight byte and the activations, and the stride', () => {
+		const command = { ...base, weight: 48, input: 8, output: 40, stride: 5, count: 3 }
 		expect(buildMultiplyArguments(context, command)).toStrictEqual([
 			48,
 			(activations + 8) * 4,
@@ -3556,23 +3736,36 @@ describe('buildMultiplyArguments', () => {
 			2,
 			4,
 			3,
-			4,
+			5,
 		])
 	})
 
-	it('refuses sizes and offsets that are not integers', () => {
-		const command = { weight: 0, rows: 0, columns: 4, input: 0, output: 0, count: 1 }
-		expect(captureError(() => buildMultiplyArguments(context, command))).toMatchObject({
-			code: 'ARGUMENT',
-		})
-		const negative = { weight: -1, rows: 1, columns: 4, input: 0, output: 0, count: 1 }
-		expect(captureError(() => buildMultiplyArguments(context, negative))).toMatchObject({
-			code: 'ARGUMENT',
-		})
+	it('reads a quantizing format from the quantized region', () => {
+		const command = { ...base, format: 'Q8_0', columns: 64, count: 2 } as const
+		expect(buildMultiplyArguments(context, command)[1]).toBe(layout.quantized)
+		expect(buildQuantizeArguments(context, command)).toStrictEqual([
+			activations * 4,
+			layout.quantized,
+			64,
+			2,
+		])
+	})
+
+	it('refuses sizes and offsets that are not integers, and a stride below the rows', () => {
+		for (const command of [
+			{ ...base, rows: 0 },
+			{ ...base, weight: -1 },
+			{ ...base, stride: 1 },
+			{ ...base, stride: 2.5 },
+		]) {
+			expect(captureError(() => buildMultiplyArguments(context, command))).toMatchObject({
+				code: 'ARGUMENT',
+			})
+		}
 	})
 
 	it('refuses SIMD columns that are not a multiple of 4, and admits them for the reference', () => {
-		const command = { weight: 0, rows: 1, columns: 3, input: 0, output: 4, count: 1 }
+		const command = { ...base, rows: 1, columns: 3, stride: 1 }
 		expect(captureError(() => buildMultiplyArguments(context, command))).toMatchObject({
 			code: 'ARGUMENT',
 		})
@@ -3580,16 +3773,68 @@ describe('buildMultiplyArguments', () => {
 		expect(buildMultiplyArguments(reference, command)[4]).toBe(3)
 	})
 
-	it('refuses a weight matrix past the weights and rows past the memory', () => {
-		const cache = computeCacheOffset(TEST_ARCHITECTURE)
-		const weights = { weight: cache - 4, rows: 2, columns: 4, input: 0, output: 0, count: 1 }
-		expect(captureError(() => buildMultiplyArguments(context, weights))).toMatchObject({
+	it('refuses a block row that is not whole blocks, a BF16 matrix, and an unknown format', () => {
+		expect(
+			captureError(() => buildMultiplyArguments(context, { ...base, format: 'Q4_K', columns: 64 })),
+		).toMatchObject({
 			code: 'ARGUMENT',
+			message: 'A Q4_K row holds whole blocks of 256 values; 64 columns is not a multiple of 256.',
 		})
-		const rows = { weight: 0, rows: 4, columns: 4, input: 2 ** 30, output: 0, count: 1 }
-		expect(captureError(() => buildMultiplyArguments(context, rows))).toMatchObject({
-			code: 'ARGUMENT',
-		})
+		expect(
+			captureError(() => buildMultiplyArguments(context, { ...base, format: 'BF16' })),
+		).toMatchObject({ code: 'ARGUMENT', context: { format: 'BF16' } })
+		expect(
+			captureError(() =>
+				Reflect.apply(buildMultiplyArguments, undefined, [context, { ...base, format: 'F16' }]),
+			),
+		).toMatchObject({ code: 'ARGUMENT', context: { format: 'F16' } })
+	})
+
+	it("refuses a weight matrix that ends past the memory's last byte, and admits one that ends on it", () => {
+		const length = context.memory.buffer.byteLength
+		const last = { ...base, weight: length - 2 * 4 * 4 }
+		expect(buildMultiplyArguments(context, last)[0]).toBe(length - 32)
+		expect(
+			captureError(() => buildMultiplyArguments(context, { ...last, weight: length - 28 })),
+		).toMatchObject({ code: 'ARGUMENT', context: { weight: length - 28, length } })
+		const blocks = { ...base, format: 'Q8_0', columns: 32, weight: length - 2 * 34 } as const
+		expect(buildMultiplyArguments(context, blocks)[0]).toBe(length - 68)
+		expect(
+			captureError(() => buildMultiplyArguments(context, { ...blocks, weight: length - 67 })),
+		).toMatchObject({ code: 'ARGUMENT' })
+		expect(
+			captureError(() => buildMultiplyArguments(context, { ...base, weight: 2 ** 32 })),
+		).toMatchObject({ code: 'ARGUMENT' })
+	})
+
+	it('refuses rows past the memory and quantized rows past their region', () => {
+		expect(
+			captureError(() => buildMultiplyArguments(context, { ...base, input: 2 ** 30 })),
+		).toMatchObject({ code: 'ARGUMENT' })
+		const region = layout.weights - layout.quantized
+		const columns = 160
+		const fits = Math.floor(region / computeActivationBytes('Q8_0', columns))
+		const quantized = { ...base, format: 'Q8_0', columns, count: fits } as const
+		expect(() => buildMultiplyArguments(createContext({ limit: 8 }), quantized)).not.toThrow()
+		expect(
+			captureError(() => buildMultiplyArguments(context, { ...quantized, count: fits + 1 })),
+		).toMatchObject({ code: 'ARGUMENT' })
+	})
+})
+
+describe('renderMultiplyExport', () => {
+	it('names the F32 multiply and each block format multiply, each a THREAD_OPCODES key', () => {
+		const formats = ['F32', 'Q5_0', 'Q8_0', 'Q4_K', 'Q6_K', 'BF16'] as const
+		const names = formats.map((format) => renderMultiplyExport(format))
+		expect(names).toStrictEqual([
+			'multiply',
+			'multiplyQ5_0',
+			'multiplyQ8_0',
+			'multiplyQ4_K',
+			'multiplyQ6_K',
+			'multiplyBF16',
+		])
+		expect(names.every((name) => Object.hasOwn(THREAD_OPCODES, name))).toBe(true)
 	})
 })
 
@@ -4077,23 +4322,12 @@ describe('forward helpers', () => {
 		width: 12,
 	}
 
-	it('lays out the weights, the cache, and the activation rows of a shape and a limit', () => {
+	it('lays out the cache from element 0, the activation rows, the quantized region, and where the weights begin', () => {
 		expect(computeMemoryLayout(fixture, 128)).toStrictEqual({
-			blocks: [
-				{
-					attention: 2112,
-					projection: 2120,
-					output: 2248,
-					feedforward: 2312,
-					gate: 2320,
-					down: 2512,
-					keys: 2624,
-					values: 3136,
-				},
-			],
-			norm: 2608,
-			cache: 2624,
-			activations: 3648,
+			cache: 0,
+			keys: [0],
+			values: [512],
+			activations: 1024,
 			projected: 0,
 			attended: 2048,
 			residual: 3072,
@@ -4101,43 +4335,102 @@ describe('forward helpers', () => {
 			gated: 5120,
 			product: 8192,
 			logits: 9728,
-			length: 13640,
+			quantized: 44_096,
+			weights: 50_240,
 		})
+		expect(computeCacheOffset(fixture)).toBe(0)
 	})
 
-	it('ends the weights where the weight count ends, and sizes a memory the executor context admits', () => {
-		for (const architecture of [TINY_ARCHITECTURE, SMOLLM_ARCHITECTURE]) {
-			const layout = computeMemoryLayout(architecture, 128)
-			const last = requireValue(layout.blocks.at(-1), 'a last block')
-			expect(last.down + architecture.dimension * architecture.width).toBe(layout.norm)
-			expect(layout.norm + architecture.dimension).toBe(computeWeightLength(architecture))
-			expect(layout.blocks[1]?.keys).toBe(
-				computeCacheOffset(architecture) +
-					2 * 128 * architecture.groups * computeHead(architecture),
-			)
+	it('derives every region but the weights from the shape and the limit, the quantized region holding 4 * limit * the widest input', () => {
+		for (const architecture of [TINY_ARCHITECTURE, SMOLLM_ARCHITECTURE, TEST_ARCHITECTURE]) {
+			for (const limit of [1, 16, 128]) {
+				const layout = computeMemoryLayout(architecture, limit)
+				const widest = Math.max(architecture.dimension, architecture.width)
+				expect(layout.logits).toBe(layout.product + limit * architecture.width)
+				expect(layout.keys[1] ?? layout.keys[0]).toBe(
+					architecture.layers > 1 ? 2 * limit * architecture.groups * computeHead(architecture) : 0,
+				)
+				expect(
+					4 * (layout.activations + layout.logits + architecture.vocabulary),
+				).toBeLessThanOrEqual(layout.quantized)
+				expect(layout.weights - layout.quantized).toBe(
+					4 * alignOffset(limit * widest, MEMORY_ALIGNMENT),
+				)
+				expect(4 * computeMemoryLength(architecture, limit)).toBe(layout.weights)
+			}
 		}
 		const layout = computeMemoryLayout(TINY_ARCHITECTURE, 16)
-		const pages = Math.ceil((4 * layout.length) / MEMORY_PAGE)
+		const pages = Math.ceil(layout.weights / MEMORY_PAGE)
 		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
 		expect(() =>
 			checkContext({ memory, strict: true, architecture: TINY_ARCHITECTURE, limit: 16 }),
 		).not.toThrow()
+		const malformed = { ...TINY_ARCHITECTURE, layers: 4_000_000_000 }
+		expect(4 * computeMemoryLength(malformed, 1)).toBeGreaterThan(KERNEL_PAGES * MEMORY_PAGE)
+		expect(Number.isSafeInteger(computeMemoryLength(malformed, 1))).toBe(true)
 	})
 
-	it('sizes the memory without laying out a block: the logits row follows the activation rows and ends where the layout ends', () => {
-		for (const architecture of [TINY_ARCHITECTURE, SMOLLM_ARCHITECTURE, TEST_ARCHITECTURE]) {
-			for (const limit of [1, 16, 128]) {
-				const layout = computeMemoryLayout(architecture, limit)
-				expect(layout.logits).toBe(layout.product + limit * architecture.width)
-				expect(computeMemoryLength(architecture, limit)).toBe(
-					layout.activations + layout.logits + architecture.vocabulary,
-				)
-				expect(layout.length).toBe(computeMemoryLength(architecture, limit))
-			}
-		}
-		const hostile = { ...TINY_ARCHITECTURE, layers: 4_000_000_000 }
-		expect(4 * computeMemoryLength(hostile, 1)).toBeGreaterThan(KERNEL_PAGES * MEMORY_PAGE)
-		expect(Number.isSafeInteger(computeMemoryLength(hostile, 1))).toBe(true)
+	it('keeps each matrix in its file format from the weights byte, one run per format of a fused matrix, each on a 64-byte boundary', () => {
+		const tensors = buildLayoutTensors(LAYOUT_ARCHITECTURE, LAYOUT_FORMATS)
+		const weights = computeWeightLayout(LAYOUT_ARCHITECTURE, 16, tensors)
+		const start = computeMemoryLayout(LAYOUT_ARCHITECTURE, 16).weights
+		expect(weights.embedding).toStrictEqual({ offset: start, format: 'Q8_0', rows: 8 })
+		const block = requireValue(weights.blocks[0], 'block 0')
+		expect(block.attention).toBe(start + alignOffset(8 * 8 * 34, 64))
+		expect(block.projection.map((run) => [run.format, run.rows])).toStrictEqual([
+			['Q8_0', 384],
+			['Q5_0', 128],
+		])
+		expect(block.gate.map((run) => [run.format, run.rows])).toStrictEqual([['Q4_K', 1024]])
+		expect([block.output.format, block.down.format]).toStrictEqual(['Q6_K', 'F32'])
+		const [first, second] = block.projection
+		expect((second?.offset ?? 0) - (first?.offset ?? 0)).toBe(alignOffset(384 * 8 * 34, 64))
+		expect(block.output.offset - (second?.offset ?? 0)).toBe(alignOffset(128 * 8 * 22, 64))
+		expect(block.feedforward - block.output.offset).toBe(alignOffset(256 * 210, 64))
+		expect(block.down.offset - (block.gate[0]?.offset ?? 0)).toBe(1024 * 144)
+		expect(weights.blocks[1]?.projection.map((run) => run.format)).toStrictEqual(['Q8_0'])
+		expect(weights.length).toBe(weights.norm + 4 * 256)
+		const offsets = [
+			weights.embedding.offset,
+			...weights.blocks.flatMap((entry) => [
+				entry.attention,
+				...entry.projection.map((run) => run.offset),
+				entry.output.offset,
+				entry.feedforward,
+				...entry.gate.map((run) => run.offset),
+				entry.down.offset,
+			]),
+			weights.norm,
+		]
+		expect(offsets.every((offset) => offset % 64 === 0)).toBe(true)
+		expect(offsets.toSorted((left, right) => left - right)).toStrictEqual(offsets)
+	})
+
+	it('counts the memory past 4 GiB in bytes for a shape whose weights pass it, and refuses a missing tensor or other extents with FORMAT', () => {
+		const tensors = buildLayoutTensors(LAYOUT_ARCHITECTURE, LAYOUT_FORMATS)
+		expect(computeWeightLayout(LAYOUT_ARCHITECTURE, 2 ** 20, tensors).length).toBeGreaterThan(
+			KERNEL_PAGES * MEMORY_PAGE,
+		)
+		expect(
+			captureError(() =>
+				computeWeightLayout(
+					LAYOUT_ARCHITECTURE,
+					16,
+					tensors.filter((tensor) => tensor.name !== 'blk.1.ffn_up.weight'),
+				),
+			),
+		).toMatchObject({ code: 'FORMAT', context: { name: 'blk.1.ffn_up.weight' } })
+		expect(
+			captureError(() =>
+				computeWeightLayout(
+					LAYOUT_ARCHITECTURE,
+					16,
+					tensors.map((tensor) =>
+						tensor.name === 'output_norm.weight' ? { ...tensor, dimensions: [255] } : tensor,
+					),
+				),
+			),
+		).toMatchObject({ code: 'FORMAT', context: { name: 'output_norm.weight' } })
 	})
 
 	it('tabulates the cosine and the sine of each position and pair', () => {
@@ -4172,20 +4465,62 @@ describe('forward helpers', () => {
 		})
 	})
 
-	it('writes the embedding, the value rows, the up rows, and the final gain where the layout places them', () => {
+	it('keeps the mixed fixture resident in its formats, reads a Q8_0 embedding row decoded, and refuses a copied block whose scale is not finite', () => {
+		const { compressed } = buildCompressedBase()
+		const header = readGGUFHeader(compressed)
+		const architecture = readArchitecture(header.metadata)
+		const weights = computeWeightLayout(architecture, 4, header.tensors)
+		const [first, second] = weights.blocks
+		expect(weights.embedding.format).toBe('Q8_0')
+		expect(first?.projection.map((run) => run.format)).toStrictEqual(['Q4_K', 'Q5_0', 'Q6_K'])
+		expect(second?.projection.map((run) => run.format)).toStrictEqual(['Q6_K', 'Q8_0', 'Q4_K'])
+		expect(second?.gate.map((run) => [run.format, run.rows])).toStrictEqual([
+			['Q8_0', 256],
+			['F32', 256],
+		])
+		expect(second?.down.format).toBe('F32')
+		const pages = Math.ceil(weights.length / MEMORY_PAGE)
+		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		writeWeights(memory, compressed, header, weights)
+		const embedding = requireValue(
+			buildCompressedWeights().values.get('model.embed_tokens.weight'),
+			'the embedding values',
+		)
+		expect(readEmbeddingRow(memory, weights.embedding, 256, 7)).toStrictEqual(
+			embedding.slice(7 * 256, 8 * 256),
+		)
+		const tensor = requireValue(
+			header.tensors.find((entry) => entry.name === 'token_embd.weight'),
+			'the embedding tensor',
+		)
+		const broken = Uint8Array.from(compressed)
+		broken.set([0x00, 0x7c], header.offset + tensor.offset + 34)
+		expect(captureError(() => writeWeights(memory, broken, header, weights))).toMatchObject({
+			code: 'FORMAT',
+			context: { format: 'Q8_0', offset: 34 },
+		})
+	})
+
+	it('writes the embedding, the value rows, the up rows, and the final gain where the weight layout places them', () => {
 		const base = buildTinyBase()
 		const header = readGGUFHeader(base)
-		const layout = computeMemoryLayout(TINY_ARCHITECTURE, 16)
-		const pages = Math.ceil((4 * layout.length) / MEMORY_PAGE)
+		const weights = computeWeightLayout(TINY_ARCHITECTURE, 16, header.tensors)
+		const pages = Math.ceil(weights.length / MEMORY_PAGE)
 		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
-		writeWeights(memory, base, header, TINY_ARCHITECTURE, layout)
-		const block = requireValue(layout.blocks[1], 'block 1')
+		writeWeights(memory, base, header, weights)
+		const embedding = readTinyTensor(buildTinyWeights(), 'model.embed_tokens.weight')
+		expect(readEmbeddingRow(memory, weights.embedding, 16, 5)).toStrictEqual(
+			embedding.slice(5 * 16, 6 * 16),
+		)
+		const block = requireValue(weights.blocks[1], 'block 1')
+		const projection = requireValue(block.projection[0], 'the projection run')
+		const gate = requireValue(block.gate[0], 'the gate run')
 		for (const [name, offset, length] of [
-			['token_embd.weight', 0, 264 * 16],
-			['blk.1.attn_v.weight', block.projection + (16 + 8) * 16, 8 * 16],
-			['blk.1.ffn_up.weight', block.gate + 24 * 16, 24 * 16],
-			['blk.1.ffn_down.weight', block.down, 16 * 24],
-			['output_norm.weight', layout.norm, 16],
+			['token_embd.weight', weights.embedding.offset / 4, 264 * 16],
+			['blk.1.attn_v.weight', projection.offset / 4 + (16 + 8) * 16, 8 * 16],
+			['blk.1.ffn_up.weight', gate.offset / 4 + 24 * 16, 24 * 16],
+			['blk.1.ffn_down.weight', block.down.offset / 4, 16 * 24],
+			['output_norm.weight', weights.norm / 4, 16],
 		] as const) {
 			const tensor = requireValue(
 				header.tensors.find((entry) => entry.name === name),
@@ -4212,8 +4547,7 @@ describe('forward helpers', () => {
 						...header,
 						tensors: header.tensors.filter((tensor) => tensor.name !== 'blk.2.ffn_gate.weight'),
 					},
-					TINY_ARCHITECTURE,
-					layout,
+					weights,
 				),
 			),
 		).toMatchObject({ code: 'FORMAT', context: { name: 'blk.2.ffn_gate.weight' } })

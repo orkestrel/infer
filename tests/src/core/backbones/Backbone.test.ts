@@ -3,6 +3,7 @@ import { captureError, requireValue } from '@orkestrel/test'
 import {
 	Backbone,
 	checkContext,
+	computeMemoryLayout,
 	computeMemoryLength,
 	digestBytes,
 	createBackbone,
@@ -96,13 +97,31 @@ describe('Backbone', () => {
 		await expect(untied.predict(STATES[1] ?? [])).rejects.toMatchObject({ code: 'FORMAT' })
 	})
 
+	it("reads where the weights sit from its options' weights, not from the shape", async () => {
+		const options = await createBackboneOptions(BASE, 12)
+		const exact = new Backbone(options)
+		onTestFinished(() => exact.destroy())
+		const tokens = STATES[1] ?? []
+		const logits = await exact.predict(tokens)
+		const block = requireValue(options.weights.blocks[0], 'block 0')
+		// The final gain read from block 0's attention gain: a backbone that laid the weights out
+		// itself would read the final gain and predict the same logits.
+		const moved = new Backbone({
+			...options,
+			weights: { ...options.weights, norm: block.attention },
+		})
+		expect(matchesBits(await moved.predict(tokens), logits)).toBe(false)
+		const reread = new Backbone({ ...options, weights: { ...options.weights } })
+		expect(matchesBits(await reread.predict(tokens), logits)).toBe(true)
+	})
+
 	it('refuses options it cannot run over with ARGUMENT, naming every fault in one refusal', async () => {
 		const options = await createBackboneOptions(BASE, 12)
 		onTestFinished(() => options.executor.destroy())
-		// One page holds what the kernels read at a limit of 48 and not the backbone's whole layout.
+		// One page holds what the kernels read at a limit of 128 and not the backbone's whole layout.
 		const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
-		const context = { ...options.context, memory, limit: 48 }
-		const needed = 4 * computeMemoryLength(context.architecture, 48)
+		const context = { ...options.context, memory, limit: 128 }
+		const needed = 4 * computeMemoryLength(context.architecture, 128)
 		expect(() => checkContext(context)).not.toThrow()
 		expect(needed).toBeGreaterThan(MEMORY_PAGE)
 		const error = captureError(() =>
@@ -120,13 +139,18 @@ describe('Backbone', () => {
 		expect(error).toMatchObject({
 			code: 'ARGUMENT',
 			context: { digest: 'abc', tied: 'yes', bytes: MEMORY_PAGE, needed, shared: true },
-			message: `A backbone refuses its options: digest is "abc", not 64 lowercase hexadecimal characters; tied is of type string, not a boolean; the memory holds ${MEMORY_PAGE} bytes, fewer than the ${needed} its architecture lays out at a limit of 48; the executor needs a shared memory, and the memory is not shared.`,
+			message: `A backbone refuses its options: digest is "abc", not 64 lowercase hexadecimal characters; tied is of type string, not a boolean; the memory holds ${MEMORY_PAGE} bytes, fewer than the ${needed} its architecture lays out at a limit of 128; the executor needs a shared memory, and the memory is not shared.`,
 		})
 		expect(
 			captureError(() => new Backbone({ ...options, context: { ...context, limit: 0 } })),
 		).toMatchObject({
 			code: 'ARGUMENT',
 			message: 'The executor context needs positive integers; limit is not one.',
+		})
+		const short = { ...options.weights, length: options.context.memory.buffer.byteLength + 1 }
+		expect(captureError(() => new Backbone({ ...options, weights: short }))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { bytes: options.context.memory.buffer.byteLength, needed: short.length },
 		})
 	})
 
@@ -338,7 +362,16 @@ describe('Backbone', () => {
 		await expect(backbone.embed([1], 1)).rejects.toMatchObject({ code: 'DESTROYED' })
 		expect(
 			captureError(() =>
-				executor.multiply({ weight: 0, rows: 1, columns: 4, input: 0, output: 0, count: 1 }),
+				executor.multiply({
+					weight: 0,
+					format: 'F32',
+					rows: 1,
+					columns: 4,
+					input: 0,
+					output: 0,
+					stride: 1,
+					count: 1,
+				}),
 			),
 		).toMatchObject({ code: 'DESTROYED' })
 	})
@@ -408,9 +441,11 @@ describe('Backbone', () => {
 			expect(commands).toHaveLength(4 * TINY_ARCHITECTURE.layers + 1)
 			expect(commands.slice(0, -1).every((command) => command.count === forwarded)).toBe(true)
 			expect(commands.at(-1)).toMatchObject({
-				weight: 0,
+				weight: computeMemoryLayout(TINY_ARCHITECTURE, 12).weights,
+				format: 'F32',
 				rows: TINY_ARCHITECTURE.vocabulary,
 				columns: TINY_ARCHITECTURE.dimension,
+				stride: TINY_ARCHITECTURE.vocabulary,
 				count: 1,
 			})
 		}

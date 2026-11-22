@@ -1,7 +1,22 @@
 import { captureError, requireValue } from '@orkestrel/test'
-import { compileKernel, computeActivationOffset, gateRows, Kernel, multiplyRows } from '@src/core'
+import {
+	compileKernel,
+	computeActivationOffset,
+	computeMemoryLayout,
+	gateRows,
+	Kernel,
+	multiplyRows,
+} from '@src/core'
 import { describe, expect, it } from 'vitest'
-import { createContext, matchesBits, readRegion, TEST_ARCHITECTURE } from '../../../setup.js'
+import {
+	createBlockContext,
+	createContext,
+	matchesBits,
+	readRegion,
+	TEST_ARCHITECTURE,
+	TEST_MULTIPLY,
+	TEST_WEIGHTS,
+} from '../../../setup.js'
 
 describe('Kernel', () => {
 	it('holds the context it runs over', () => {
@@ -27,7 +42,7 @@ describe('Kernel', () => {
 
 	it('refuses a share outside the command', () => {
 		const kernel = new Kernel(createContext())
-		const command = { weight: 0, rows: 4, columns: 4, input: 0, output: 64, count: 1 }
+		const command = { ...TEST_MULTIPLY, rows: 4, columns: 4, output: 64, stride: 4, count: 1 }
 		expect(captureError(() => kernel.multiply(command, 2, 1))).toMatchObject({ code: 'ARGUMENT' })
 		expect(captureError(() => kernel.multiply(command, 0, 5))).toMatchObject({ code: 'ARGUMENT' })
 		const pass = { layer: 0, count: 2, past: 0 }
@@ -37,6 +52,18 @@ describe('Kernel', () => {
 		expect(captureError(() => kernel.gate(gate, 0, 13))).toMatchObject({ code: 'ARGUMENT' })
 		expect(captureError(() => kernel.gate(gate, 5, 4))).toMatchObject({ code: 'ARGUMENT' })
 		expect(() => kernel.gate(gate, 0, 12)).not.toThrow()
+	})
+
+	it('quantizes nothing for an F32 multiply, and quantizes a block multiply input into the quantized region', () => {
+		const context = createContext()
+		const before = new Uint8Array(context.memory.buffer).slice()
+		new Kernel(context).quantize(TEST_MULTIPLY)
+		expect(new Uint8Array(context.memory.buffer)).toStrictEqual(before)
+		const block = createBlockContext('Q8_0', 2)
+		const region = computeMemoryLayout(block.context.architecture, block.context.limit).quantized
+		const untouched = new Uint8Array(block.context.memory.buffer, region, 1152).slice()
+		new Kernel(block.context).quantize(block.command)
+		expect(new Uint8Array(block.context.memory.buffer, region, 1152)).not.toStrictEqual(untouched)
 	})
 
 	it('refuses a gate the memory cannot hold before it runs', () => {
@@ -49,9 +76,20 @@ describe('Kernel', () => {
 		const context = createContext({ compiled: false })
 		const twin = createContext({ compiled: false })
 		const activations = computeActivationOffset(TEST_ARCHITECTURE, 48)
-		const command = { weight: 0, rows: 5, columns: 7, input: 0, output: 64, count: 3 }
+		const command = { ...TEST_MULTIPLY, rows: 5, columns: 7, output: 64, stride: 5, count: 3 }
 		new Kernel(context).multiply(command, 0, 5)
-		multiplyRows(twin.memory, 0, activations * 4, (activations + 64) * 4, 5, 7, 3, 7, 0, 5)
+		multiplyRows(
+			twin.memory,
+			TEST_WEIGHTS,
+			activations * 4,
+			(activations + 64) * 4,
+			5,
+			7,
+			3,
+			5,
+			0,
+			5,
+		)
 		expect(
 			matchesBits(
 				readRegion(context.memory, activations + 64, 15),

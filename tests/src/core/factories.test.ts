@@ -285,7 +285,7 @@ describe('createBackbone', () => {
 		).rejects.toMatchObject({ code: 'ARGUMENT', context: { limit: 2 ** 28 } })
 		const widened = new Map<string, GGUFValue>([
 			...BASE_HEADER.metadata,
-			['llama.embedding_length', { encoding: 'uint32', value: 2 ** 16 }],
+			['llama.feed_forward_length', { encoding: 'uint32', value: 2 ** 30 }],
 		])
 		await expect(
 			createBackbone(new MemorySource(buildGGUF(widened, BASE_HEADER.tensors, BASE_DATA)), {

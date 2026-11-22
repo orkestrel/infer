@@ -25,6 +25,7 @@ import {
 	checkSignal,
 	checkStart,
 	computeShare,
+	renderMultiplyExport,
 	requireKernel,
 } from '../helpers.js'
 import { Kernel } from '../kernels/Kernel.js'
@@ -103,17 +104,19 @@ export class ThreadExecutor implements ExecutorInterface {
 	}
 
 	/**
-	 * Runs a matrix multiply, one share of weight rows per worker, and returns when every share is
+	 * Quantizes the multiply's input rows on the calling thread where its format pairs quantized
+	 * activations, then runs it, one share of weight rows per worker, and returns when every share is
 	 * done.
 	 *
 	 * @param command - The multiply to run
 	 */
 	multiply(command: MultiplyCommand): void {
 		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		kernel.quantize(command)
 		if (kernel.context.module === undefined) kernel.multiply(command, 0, command.rows)
 		else {
 			this.#dispatch(
-				THREAD_OPCODES.multiply,
+				THREAD_OPCODES[renderMultiplyExport(command.format)],
 				buildMultiplyArguments(kernel.context, command),
 				command.rows,
 				KERNEL_BAND,

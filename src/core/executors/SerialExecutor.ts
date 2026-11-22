@@ -48,12 +48,15 @@ export class SerialExecutor implements ExecutorInterface {
 	}
 
 	/**
-	 * Runs a matrix multiply over every weight row on the calling thread.
+	 * Quantizes the multiply's input rows where its format pairs quantized activations, then runs it
+	 * over every weight row, both on the calling thread.
 	 *
 	 * @param command - The multiply to run
 	 */
 	multiply(command: MultiplyCommand): void {
-		requireKernel(this.#kernel, this.#destroyed).multiply(command, 0, command.rows)
+		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		kernel.quantize(command)
+		kernel.multiply(command, 0, command.rows)
 	}
 
 	/**

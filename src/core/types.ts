@@ -1,5 +1,6 @@
 import type { Message } from '@orkestrel/agent'
 import type {
+	ACTIVATION_FORMATS,
 	GGUF_ENCODINGS,
 	GGUF_FORMATS,
 	LEARN_ERROR_CODES,
@@ -602,79 +603,146 @@ export interface ExecutorContext {
 }
 
 /**
- * Locates one decoder block's weights and cache rows in the kernel memory, each as an element offset
- * from element 0.
- *
- * @remarks
- * `attention` and `feedforward` hold the gains of the block's two RMS normalizations, `dimension`
- * elements each. `projection` holds the fused `[projection, dimension]` matrix whose rows are the
- * query rows, then the key rows, then the value rows. `output` holds the `[dimension, dimension]`
- * attention output matrix. `gate` holds the fused `[2 * width, dimension]` matrix whose rows are the
- * gate rows, then the up rows. `down` holds the `[dimension, width]` matrix. `keys` and `values` hold
- * the block's cached key rows and value rows, `limit` rows of `groups * head` elements each, where
- * the executor's `attend` reads them.
+ * Names a format a weight matrix keeps in the kernel memory: every `GGUFFormat` but `F16`, whose
+ * matrices widen to `F32` on load.
  *
  * @example
  * ```ts
- * // The first block of an 8-wide decoder with 264 tokens, 2 query heads, 1 key-value head, and a
- * // width of 12, laid out for a limit of 128
- * const block: BlockLayout = {
- * 	attention: 2112,
- * 	projection: 2120,
- * 	output: 2248,
- * 	feedforward: 2312,
- * 	gate: 2320,
- * 	down: 2512,
- * 	keys: 2624,
- * 	values: 3136,
- * }
+ * const format: WeightFormat = 'Q8_0'
  * ```
  */
-export interface BlockLayout {
-	/** Holds the offset of the attention normalization's gain. */
-	readonly attention: number
-	/** Holds the offset of the fused query, key, and value matrix. */
-	readonly projection: number
-	/** Holds the offset of the attention output matrix. */
-	readonly output: number
-	/** Holds the offset of the feed-forward normalization's gain. */
-	readonly feedforward: number
-	/** Holds the offset of the fused gate and up matrix. */
-	readonly gate: number
-	/** Holds the offset of the down matrix. */
-	readonly down: number
-	/** Holds the offset of the cached key rows. */
-	readonly keys: number
-	/** Holds the offset of the cached value rows. */
-	readonly values: number
+export type WeightFormat = Exclude<GGUFFormat, 'F16'>
+
+/**
+ * Names the format a multiply's activations take, one of the `ACTIVATION_FORMATS` values.
+ *
+ * @remarks
+ * `F32` reads the activation rows as they are. `Q8_0` and `Q8_K` quantize them first, in blocks of
+ * 32 and of 256 values, mirroring the activation types of llama.cpp's CPU multiply. `Q8_K` is an
+ * activation format alone and never a `GGUFFormat`.
+ *
+ * @example
+ * ```ts
+ * const format: ActivationFormat = 'Q8_K'
+ * ```
+ */
+export type ActivationFormat = (typeof ACTIVATION_FORMATS)[WeightFormat]
+
+/**
+ * Locates one run of a weight matrix's rows in the kernel memory: where it starts, the format it
+ * keeps, and how many rows it holds.
+ *
+ * @remarks
+ * `offset` is a byte offset from byte 0, aligned to `MEMORY_ALIGNMENT` elements. Each of the run's
+ * `rows` rows takes `columns / GGUF_BLOCKS[format].elements` blocks, copied from the file unrepacked:
+ * the quantized formats as their block bytes, `BF16` as 16-bit values, and `F32` as 32-bit floats. A
+ * multiply over the run names `offset` as its `weight` and `format` as its `format`.
+ *
+ * @example
+ * ```ts
+ * const run: MatrixLayout = { offset: 1_048_576, format: 'Q5_0', rows: 768 }
+ * ```
+ */
+export interface MatrixLayout {
+	/** Holds the byte offset of the run's first row. */
+	readonly offset: number
+	/** Holds the format the run's rows keep. */
+	readonly format: WeightFormat
+	/** Holds the number of rows the run holds. */
+	readonly rows: number
 }
 
 /**
- * Locates every region of the kernel memory a forward reads and writes, for one shape and limit.
+ * Locates one decoder block's weights in the kernel memory, each from byte 0.
  *
  * @remarks
- * The weights sit from element 0: the `[vocabulary, dimension]` embedding, each block as `blocks`
- * locates it, then the final normalization's gain at `norm`. The key-value cache sits at `cache`, and
- * the activations at `activations`. The activation members count from `activations`, `limit` rows
- * each: `projected` holds the fused projection rows the executor's `attend` reads, `attended` the
- * rows it writes, `residual` the residual stream, `normed` the normalized rows and each projection's
- * output, `gated` the gate and up rows, and `product` the gated product rows. `logits` follows them,
- * one row of `vocabulary` elements holding the next-token logits. `length` is the number of 32-bit
- * elements the memory holds.
+ * `attention` and `feedforward` are the byte offsets of the gains of the block's two RMS
+ * normalizations, `dimension` 32-bit floats each. `projection` holds the fused query, key, and value
+ * rows, and `gate` the fused gate and up rows, each as runs in row order: consecutive tensors that
+ * keep one format share a run, and a change of format starts the next run. `output` holds the
+ * `[dimension, dimension]` attention output matrix, and `down` the `[dimension, width]` down matrix,
+ * each one run.
+ *
+ * @example
+ * ```ts
+ * // A block whose value rows keep another format than its query and key rows
+ * weights.blocks[0]?.projection.map((run) => run.format) // ['Q5_0', 'Q8_0']
+ * ```
+ */
+export interface BlockLayout {
+	/** Holds the byte offset of the attention normalization's gain. */
+	readonly attention: number
+	/** Holds the runs of the fused query, key, and value rows. */
+	readonly projection: readonly MatrixLayout[]
+	/** Holds the attention output matrix. */
+	readonly output: MatrixLayout
+	/** Holds the byte offset of the feed-forward normalization's gain. */
+	readonly feedforward: number
+	/** Holds the runs of the fused gate and up rows. */
+	readonly gate: readonly MatrixLayout[]
+	/** Holds the down matrix. */
+	readonly down: MatrixLayout
+}
+
+/**
+ * Locates every weight of a base in the kernel memory, from the byte where `MemoryLayout` begins the
+ * weights.
+ *
+ * @remarks
+ * It derives from the base file's tensor formats as well as its shape. `embedding` holds the
+ * `[vocabulary, dimension]` embedding, which a tied base's logits multiply reads as its weights.
+ * `blocks` holds each block's weights, in layer order. `norm` is the byte offset of the final
+ * normalization's gain, `dimension` 32-bit floats. Every one-dimensional tensor sits as 32-bit floats.
+ * The weights end the memory, so `length` is the number of bytes the memory holds.
+ *
+ * @example
+ * ```ts
+ * weights.blocks.length === architecture.layers // true
+ * ```
+ */
+export interface WeightLayout {
+	/** Holds the embedding matrix. */
+	readonly embedding: MatrixLayout
+	/** Holds the weights of each decoder block, in layer order. */
+	readonly blocks: readonly BlockLayout[]
+	/** Holds the byte offset of the final normalization's gain. */
+	readonly norm: number
+	/** Holds the number of bytes the memory holds. */
+	readonly length: number
+}
+
+/**
+ * Locates every region of the kernel memory that a decoder shape and a state limit fix: the cache,
+ * the activations, the quantized activations, and where the weights begin.
+ *
+ * @remarks
+ * Every member derives from the architecture and the limit alone, so a worker computes it rather than
+ * receiving it. The regions follow one another in this order, each aligned to `MEMORY_ALIGNMENT`
+ * elements: the key-value cache from element 0, the activations, the quantized activations, and then
+ * the weights, which `WeightLayout` locates. `keys` and `values` hold each block's cached key rows
+ * and value rows, `limit` rows of `groups * head` elements each, as element offsets. The activation
+ * members count elements from `activations`, `limit` rows each: `projected` holds the fused
+ * projection rows the executor's `attend` reads, `attended` the rows it writes, `residual` the
+ * residual stream, `normed` the normalized rows and each projection's output, `gated` the gate and up
+ * rows, and `product` the gated product rows. `logits` follows them, one row of `vocabulary` elements
+ * holding the next-token logits. `quantized` and `weights` count bytes. The quantized region holds
+ * `4 * limit * widest` bytes, where `widest` is the widest input any multiply reads: the largest of
+ * `dimension`, the attention output's `queries * head`, and `width`. That is the 32-bit size of the
+ * rows a multiply quantizes, which bounds every `ActivationFormat`'s encoding of them.
  *
  * @example
  * ```ts
  * const layout = computeMemoryLayout(architecture, 128)
- * layout.blocks.length === architecture.layers // true
+ * layout.keys.length === architecture.layers // true
  * ```
  */
 export interface MemoryLayout {
-	/** Holds the weights of each decoder block, in layer order. */
-	readonly blocks: readonly BlockLayout[]
-	/** Holds the element offset of the final normalization's gain. */
-	readonly norm: number
 	/** Holds the element offset of the key-value cache. */
 	readonly cache: number
+	/** Holds the element offset of each block's cached key rows, in layer order. */
+	readonly keys: readonly number[]
+	/** Holds the element offset of each block's cached value rows, in layer order. */
+	readonly values: readonly number[]
 	/** Holds the element offset of the activations. */
 	readonly activations: number
 	/** Holds the offset, from the activations, of the fused projection rows. */
@@ -691,26 +759,34 @@ export interface MemoryLayout {
 	readonly product: number
 	/** Holds the offset, from the activations, of the next-token logits row. */
 	readonly logits: number
-	/** Holds the number of 32-bit elements the memory holds. */
-	readonly length: number
+	/** Holds the byte offset of the quantized activation rows. */
+	readonly quantized: number
+	/** Holds the byte offset where the weights begin. */
+	readonly weights: number
 }
 
 /**
  * Describes one matrix multiply the executor splits across its threads by weight rows.
  *
  * @remarks
- * `weight` is an element offset into the memory's weights, and `input` and `output` are element
- * offsets into its activations. The multiply reads `count` activation rows of `columns` elements and
- * writes `count` rows of `rows` elements.
+ * `weight` is the byte offset of the matrix's first row, which keeps `format`. Each row takes
+ * `columns / GGUF_BLOCKS[format].elements` blocks, so `columns` is a whole number of the format's
+ * blocks. `input` and `output` are element offsets into the memory's activations. The multiply reads
+ * `count` activation rows of `columns` elements and writes `count` rows of `rows` elements, each
+ * output row `stride` elements after the one before it, so a run of a fused matrix writes its own
+ * columns of the fused rows; a whole matrix takes a `stride` of `rows`. The activations take
+ * `ACTIVATION_FORMATS[format]`, which no field of the command repeats.
  *
  * @example
  * ```ts
- * executor.multiply({ weight: 0, rows: 1536, columns: 576, input: 0, output: 9216, count: 16 })
+ * executor.multiply({ weight: 1_048_576, format: 'Q8_0', rows: 1536, columns: 576, input: 0, output: 9216, stride: 1536, count: 16 })
  * ```
  */
 export interface MultiplyCommand {
-	/** Holds the element offset of the `[rows, columns]` weight matrix. */
+	/** Holds the byte offset of the `[rows, columns]` weight matrix. */
 	readonly weight: number
+	/** Holds the format the weight matrix keeps. */
+	readonly format: WeightFormat
 	/** Holds the number of weight rows, which is the output width. */
 	readonly rows: number
 	/** Holds the number of weight columns, which is the input width. */
@@ -719,6 +795,8 @@ export interface MultiplyCommand {
 	readonly input: number
 	/** Holds the element offset of the output activation rows. */
 	readonly output: number
+	/** Holds the number of elements from one output row to the next. */
+	readonly stride: number
 	/** Holds the number of activation rows. */
 	readonly count: number
 }
@@ -794,6 +872,13 @@ export interface ExecutorInterface {
 	start(context: ExecutorContext, signal?: AbortSignal): Promise<void>
 	/**
 	 * Runs a matrix multiply, one share of weight rows per thread, and returns when every share is done.
+	 *
+	 * @remarks
+	 * When `ACTIVATION_FORMATS` pairs the command's format with `Q8_0` or `Q8_K`, the multiply first
+	 * quantizes the `count` input rows into the memory's quantized region on the calling thread, as
+	 * llama.cpp's `quantize_row_q8_0_ref` and `quantize_row_q8_K_ref` quantize them. The shares then
+	 * take integer dot products of those rows with the stored blocks. The shares of an `F32` or a
+	 * `BF16` command read the input rows as 32-bit floats.
 	 *
 	 * @param command - The multiply to run
 	 */
@@ -961,26 +1046,30 @@ export interface ThreadHostOptions {
 }
 
 /**
- * Configures a backbone: its started executor and that executor's context, the base file's digest
- * and tokenizer, and whether the base ties its output projection to its embedding.
+ * Configures a backbone: its started executor and that executor's context, where the base's weights
+ * sit in the context's memory, the base file's digest and tokenizer, and whether the base ties its
+ * output projection to its embedding.
  *
  * @remarks
- * `context` is the context `executor` started on, whose memory holds the base's weights where
- * `computeMemoryLayout` places them for its `architecture` and `limit`, as `writeWeights` writes
- * them; the backbone reads its `strict` mode, its `architecture`, and its `limit` from it.
- * `executor` is the started executor, which the backbone then owns and destroys. `digest` is the
- * digest of the base file, and `tokenizer` the tokenizer its metadata defines. If `tied` is `true`,
- * the base's output projection is its embedding; if `false`, the base stores its own, which
- * `predict` refuses. `createBackbone` derives each of them from the base file.
+ * `context` is the context `executor` started on; the backbone reads its `strict` mode, its
+ * `architecture`, and its `limit` from it. `weights` locates the base's weights in the context's
+ * memory, each matrix in its file's format, as `computeWeightLayout` places them for that
+ * `architecture` and `limit` and `writeWeights` writes them; the memory holds at least
+ * `weights.length` bytes. `executor` is the started executor, which the backbone then owns and
+ * destroys. `digest` is the digest of the base file, and `tokenizer` the tokenizer its metadata
+ * defines. If `tied` is `true`, the base's output projection is its embedding; if `false`, the base
+ * stores its own, which `predict` refuses. `createBackbone` derives each of them from the base file.
  *
  * @example
  * ```ts
- * const options: BackboneOptions = { context, executor, digest, tokenizer, tied: true }
+ * const options: BackboneOptions = { context, weights, executor, digest, tokenizer, tied: true }
  * ```
  */
 export interface BackboneOptions {
 	/** Holds the context the executor started on. */
 	readonly context: ExecutorContext
+	/** Holds where the base's weights sit in the context's memory. */
+	readonly weights: WeightLayout
 	/** Holds the started executor, which the backbone owns. */
 	readonly executor: ExecutorInterface
 	/** Holds the digest of the base file. */

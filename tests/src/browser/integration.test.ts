@@ -1,5 +1,7 @@
 import {
 	compileKernel,
+	computeActivationOffset,
+	createSerialExecutor,
 	createThreadExecutor,
 	HTTPSource,
 	readGGUF,
@@ -22,7 +24,66 @@ import {
 	HAND_FILE,
 	PARITY_DIGEST,
 	PARITY_STATES,
+	BLOCK_ARCHITECTURE,
+	BLOCK_LIMIT,
+	BLOCK_MATRICES,
+	buildCompressedBase,
+	COMPRESSED_DIGESTS,
+	COMPRESSED_FIXTURES,
+	computeCompressedDigest,
+	createBlockContext,
+	matchesBits,
+	readRegion,
 } from '../../setup.js'
+
+// The block multiplies across Web Workers: each format's planted matrix, multiplied through
+// KERNEL_PROGRAM on four workers in this cross-origin isolated page, writes the bits the serial
+// executor writes in the same page.
+describe('the block multiplies through ThreadExecutor on Web Workers, in Chromium', () => {
+	for (const [format] of BLOCK_MATRICES) {
+		it(`multiplies ${format} blocks on four workers to the serial bits, at 5 tokens`, async () => {
+			const shared = createBlockContext(format, 5, { shared: true })
+			const single = createBlockContext(format, 5)
+			const threaded = createThreadExecutor(new WebThreadHost({ size: 4 }))
+			const serial = createSerialExecutor()
+			try {
+				await threaded.start(shared.context)
+				await serial.start(single.context)
+				threaded.multiply(shared.command)
+				serial.multiply(single.command)
+			} finally {
+				await threaded.destroy()
+				await serial.destroy()
+			}
+			const output =
+				computeActivationOffset(BLOCK_ARCHITECTURE, BLOCK_LIMIT) + shared.command.output
+			const length = 5 * shared.command.rows
+			expect(
+				matchesBits(
+					readRegion(shared.context.memory, output, length),
+					readRegion(single.context.memory, output, length),
+				),
+			).toBe(true)
+		})
+	}
+})
+
+// K6, the Chromium half: each compressed fixture, built in this page, reads the digest Node's
+// serial executor reads, on the page's serial executor and through KERNEL_PROGRAM on three Web
+// Workers.
+describe('the strict forward over compressed fixtures, in Chromium', () => {
+	for (const [name, plan] of COMPRESSED_FIXTURES) {
+		it(`reads the committed digest of the ${name} fixture serially and on three Web Workers`, async () => {
+			const { compressed } = buildCompressedBase(plan)
+			expect(await computeCompressedDigest(compressed)).toBe(COMPRESSED_DIGESTS[name])
+			const threaded = await computeCompressedDigest(
+				compressed,
+				createThreadExecutor(new WebThreadHost({ size: 3 })),
+			)
+			expect(threaded).toBe(COMPRESSED_DIGESTS[name])
+		})
+	}
+})
 
 const BASE = buildTinyBase()
 const CHAT = buildTinyChatBase()

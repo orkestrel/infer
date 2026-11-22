@@ -36,6 +36,7 @@ import {
 	SILENT_TICKING_PROGRAM,
 	SLOT_PROGRAM,
 	TEST_ARCHITECTURE,
+	TEST_MULTIPLY,
 	THROWING_PROGRAM,
 	TICK_WAIT,
 	TICKING_PROGRAM,
@@ -43,7 +44,7 @@ import {
 
 const ACTIVATIONS = computeActivationOffset(TEST_ARCHITECTURE, 48)
 const ATTENTION = ACTIVATIONS + 48 * computeProjection(TEST_ARCHITECTURE)
-const MULTIPLY = { weight: 0, rows: 37, columns: 64, input: 0, output: 4096, count: 37 }
+const MULTIPLY = TEST_MULTIPLY
 const ATTEND = { layer: 1, count: 5, past: 7 }
 const PRODUCTS = 37 * 37
 const OUTPUTS = 5 * TEST_ARCHITECTURE.dimension

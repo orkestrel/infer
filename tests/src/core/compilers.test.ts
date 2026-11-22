@@ -1,9 +1,27 @@
 import { captureError, requireValue } from '@orkestrel/test'
 import {
+	ACTIVATION_FORMATS,
 	buildAttendArguments,
 	buildGateArguments,
 	buildKernel,
 	buildMultiplyArguments,
+	buildQuantizeArguments,
+	computeActivationBytes,
+	emitBlockMultiply,
+	emitMultiply,
+	emitQ4_KBlock,
+	emitQ5_0Block,
+	emitQ6_KBlock,
+	emitQ8_0Block,
+	emitQ8_0Quantize,
+	emitQ8_KQuantize,
+	emitQuantize,
+	GGUF_BLOCKS,
+	multiplyBlockRows,
+	quantizeQ8_0Row,
+	quantizeQ8_KRow,
+	computeDot,
+	widenTensor,
 	compileChatTemplate,
 	compileJinjaArguments,
 	compileJinjaBlock,
@@ -42,14 +60,23 @@ import {
 	MULTIPLY_SHAPES,
 	readRegion,
 	TEST_ARCHITECTURE,
+	BLOCK_ARCHITECTURE,
+	BLOCK_COUNTS,
+	BLOCK_LIMIT,
+	BLOCK_MATRICES,
+	BLOCK_REFERENCES,
+	BLOCK_TOLERANCE,
+	createBlockContext,
+	TEST_MULTIPLY,
 } from '../../setup.js'
 
 const ACTIVATIONS = computeActivationOffset(TEST_ARCHITECTURE, 48)
+const ACTIVATIONS_BLOCK = computeActivationOffset(BLOCK_ARCHITECTURE, BLOCK_LIMIT)
 const ATTENTION = ACTIVATIONS + 48 * computeProjection(TEST_ARCHITECTURE)
 const OUTPUT = 4096
 
 describe('compileKernel', () => {
-	it('compiles each mode and sharing with its imports and four exports', () => {
+	it('compiles each mode and sharing with its imports, a multiply per weight format, and the quantizers', () => {
 		for (const strict of [true, false]) {
 			for (const shared of [true, false]) {
 				const module = requireValue(compileKernel(strict, shared))
@@ -57,7 +84,18 @@ describe('compileKernel', () => {
 				const imports = WebAssembly.Module.imports(module).map(
 					(entry) => `${entry.module}.${entry.name}:${entry.kind}`,
 				)
-				expect(exports.toSorted()).toStrictEqual(['attend', 'exponentiate', 'gate', 'multiply'])
+				expect(exports.toSorted()).toStrictEqual([
+					'attend',
+					'exponentiate',
+					'gate',
+					'multiply',
+					'multiplyQ4_K',
+					'multiplyQ5_0',
+					'multiplyQ6_K',
+					'multiplyQ8_0',
+					'quantizeQ8_0',
+					'quantizeQ8_K',
+				])
 				expect(imports).toStrictEqual(
 					strict ? ['env.memory:memory'] : ['env.memory:memory', 'env.exp:function'],
 				)
@@ -137,7 +175,12 @@ describe('the WebAssembly multiply against the TypeScript reference', () => {
 			it(`sits within 1e-4 on ${shape.rows} by ${shape.columns} over ${shape.count} rows, strict ${strict}`, () => {
 				const reference = createContext({ strict, compiled: false })
 				const compiled = createContext({ strict })
-				const command = { weight: 0, ...shape, input: 0, output: OUTPUT }
+				const command = {
+					...TEST_MULTIPLY,
+					...shape,
+					output: OUTPUT,
+					stride: shape.rows,
+				}
 				new Kernel(reference).multiply(command, 0, shape.rows)
 				new Kernel(compiled).multiply(command, 0, shape.rows)
 				const length = shape.count * shape.rows
@@ -148,15 +191,15 @@ describe('the WebAssembly multiply against the TypeScript reference', () => {
 		}
 	}
 
-	it('fails the bound when the reduction skips its last four columns', () => {
+	it('fails the bound when the multiply reads four columns fewer', () => {
 		const reference = createContext({ compiled: false })
 		const compiled = createContext()
-		const command = { weight: 0, rows: 37, columns: 64, input: 0, output: OUTPUT, count: 37 }
+		const command = { ...TEST_MULTIPLY, output: OUTPUT }
 		new Kernel(reference).multiply(command, 0, 37)
 		const instance = new WebAssembly.Instance(requireValue(compiled.module), {
 			env: { memory: compiled.memory, exp: Math.exp },
 		})
-		const values = buildMultiplyArguments(compiled, command).with(6, command.columns - 4)
+		const values = buildMultiplyArguments(compiled, command).with(4, command.columns - 4)
 		readExport(instance, 'multiply')(...values, 0, 37)
 		const expected = readRegion(reference.memory, ACTIVATIONS + OUTPUT, 37 * 37)
 		const actual = readRegion(compiled.memory, ACTIVATIONS + OUTPUT, 37 * 37)
@@ -166,7 +209,7 @@ describe('the WebAssembly multiply against the TypeScript reference', () => {
 	it('writes the same bits whether one call or two shares run the rows', () => {
 		const whole = createContext()
 		const split = createContext()
-		const command = { weight: 0, rows: 37, columns: 64, input: 0, output: OUTPUT, count: 37 }
+		const command = { ...TEST_MULTIPLY, output: OUTPUT }
 		new Kernel(whole).multiply(command, 0, 37)
 		const kernel = new Kernel(split)
 		kernel.multiply(command, 0, 13)
@@ -182,7 +225,13 @@ describe('the WebAssembly multiply against the TypeScript reference', () => {
 	it('writes the same bits on two strict runs', () => {
 		const first = createContext()
 		const second = createContext()
-		const command = { weight: 0, rows: 160, columns: 64, input: 0, output: OUTPUT, count: 48 }
+		const command = {
+			...TEST_MULTIPLY,
+			rows: 160,
+			output: OUTPUT,
+			stride: 160,
+			count: 48,
+		}
 		new Kernel(first).multiply(command, 0, 160)
 		new Kernel(second).multiply(command, 0, 160)
 		expect(
@@ -191,6 +240,225 @@ describe('the WebAssembly multiply against the TypeScript reference', () => {
 				readRegion(second.memory, ACTIVATIONS + OUTPUT, 48 * 160),
 			),
 		).toBe(true)
+	})
+
+	it('writes each output row a stride apart, leaving the columns between untouched', () => {
+		const narrow = createContext()
+		const wide = createContext()
+		const command = { ...TEST_MULTIPLY, output: OUTPUT }
+		const before = readRegion(wide.memory, ACTIVATIONS + OUTPUT, 37 * 50)
+		new Kernel(narrow).multiply(command, 0, 37)
+		new Kernel(wide).multiply({ ...command, stride: 50 }, 0, 37)
+		const rows = Array.from({ length: 37 }, (_, token) => token)
+		for (const token of rows) {
+			expect(
+				matchesBits(
+					readRegion(narrow.memory, ACTIVATIONS + OUTPUT + 37 * token, 37),
+					readRegion(wide.memory, ACTIVATIONS + OUTPUT + 50 * token, 37),
+				),
+			).toBe(true)
+			expect(readRegion(wide.memory, ACTIVATIONS + OUTPUT + 50 * token + 37, 13)).toStrictEqual(
+				before.subarray(50 * token + 37, 50 * token + 50),
+			)
+		}
+	})
+})
+
+describe('the block multiplies against their TypeScript references', () => {
+	it('covers at least 1,000 random blocks per format', () => {
+		for (const [format, rows, columns] of BLOCK_MATRICES) {
+			expect((rows * columns) / GGUF_BLOCKS[format].elements).toBeGreaterThanOrEqual(1000)
+		}
+	})
+
+	for (const [format] of BLOCK_MATRICES) {
+		for (const count of BLOCK_COUNTS) {
+			it(`quantizes the ${format} multiply's activations byte for byte as the reference at ${count} tokens`, () => {
+				const { context, command } = createBlockContext(format, count)
+				new Kernel(context).quantize(command)
+				const [input, output, columns] = buildQuantizeArguments(context, command)
+				const span = computeActivationBytes(format, columns)
+				const values = new Float32Array(context.memory.buffer)
+				const tokens = Array.from({ length: count }, (_, token) => token)
+				for (const token of tokens) {
+					const written = new Uint8Array(context.memory.buffer, output + token * span, span)
+					const expected =
+						ACTIVATION_FORMATS[format] === 'Q8_0'
+							? quantizeQ8_0Row(values, input / 4 + token * columns, columns)
+							: quantizeQ8_KRow(values, input / 4 + token * columns, columns)
+					expect([...written]).toStrictEqual([...expected])
+				}
+			})
+
+			it(`multiplies ${format} blocks to the reference's bits at ${count} tokens`, () => {
+				const { context, command } = createBlockContext(format, count)
+				const kernel = new Kernel(context)
+				kernel.quantize(command)
+				kernel.multiply(command, 0, command.rows)
+				const length = count * command.rows
+				const output = ACTIVATIONS_BLOCK + command.output
+				const actual = readRegion(context.memory, output, length)
+				multiplyBlockRows(
+					context.memory,
+					BLOCK_REFERENCES[format],
+					format,
+					...buildMultiplyArguments(context, command),
+					0,
+					command.rows,
+				)
+				const expected = readRegion(context.memory, output, length)
+				expect(actual.every(Number.isFinite)).toBe(true)
+				expect(matchesBits(actual, expected)).toBe(true)
+			})
+		}
+	}
+
+	it('runs the references where the context carries no module, to the compiled bits', () => {
+		for (const [format] of BLOCK_MATRICES) {
+			const compiled = createBlockContext(format, 5)
+			const reference = createBlockContext(format, 5, { compiled: false })
+			for (const { context, command } of [compiled, reference]) {
+				const kernel = new Kernel(context)
+				kernel.quantize(command)
+				kernel.multiply(command, 0, command.rows)
+			}
+			const output = ACTIVATIONS_BLOCK + compiled.command.output
+			expect(
+				matchesBits(
+					readRegion(compiled.context.memory, output, 5 * compiled.command.rows),
+					readRegion(reference.context.memory, output, 5 * compiled.command.rows),
+				),
+			).toBe(true)
+		}
+	})
+
+	it('multiplies a fused matrix of one format to the bits of its parts split, each a stride apart', () => {
+		for (const [format] of BLOCK_MATRICES) {
+			const whole = createBlockContext(format, 5)
+			const split = createBlockContext(format, 5)
+			const { command } = whole
+			const first = 13
+			const { elements, bytes } = GGUF_BLOCKS[format]
+			const pitch = (command.columns / elements) * bytes
+			const fused = new Kernel(whole.context)
+			fused.quantize(command)
+			fused.multiply(command, 0, command.rows)
+			const parts = new Kernel(split.context)
+			parts.quantize(command)
+			parts.multiply({ ...command, rows: first }, 0, first)
+			const rest = {
+				...command,
+				weight: command.weight + first * pitch,
+				rows: command.rows - first,
+				output: command.output + first,
+			}
+			parts.multiply(rest, 0, rest.rows)
+			const output = ACTIVATIONS_BLOCK + command.output
+			expect(
+				matchesBits(
+					readRegion(whole.context.memory, output, 5 * command.rows),
+					readRegion(split.context.memory, output, 5 * command.rows),
+				),
+			).toBe(true)
+		}
+	})
+
+	it('writes the same bits whether one call or two shares run the rows', () => {
+		for (const [format] of BLOCK_MATRICES) {
+			const whole = createBlockContext(format, 5)
+			const split = createBlockContext(format, 5)
+			const { command } = whole
+			const kernel = new Kernel(whole.context)
+			kernel.quantize(command)
+			kernel.multiply(command, 0, command.rows)
+			const shares = new Kernel(split.context)
+			shares.quantize(command)
+			shares.multiply(command, 0, 7)
+			shares.multiply(command, 7, command.rows)
+			const output = ACTIVATIONS_BLOCK + command.output
+			expect(
+				matchesBits(
+					readRegion(whole.context.memory, output, 5 * command.rows),
+					readRegion(split.context.memory, output, 5 * command.rows),
+				),
+			).toBe(true)
+		}
+	})
+
+	it("multiplies each format's blocks near the decoded weights times the unquantized activations", () => {
+		for (const [format] of BLOCK_MATRICES) {
+			const { context, command } = createBlockContext(format, 5)
+			const kernel = new Kernel(context)
+			kernel.quantize(command)
+			kernel.multiply(command, 0, command.rows)
+			const { rows, columns } = command
+			const { elements, bytes } = GGUF_BLOCKS[format]
+			const decoded = widenTensor(
+				new Uint8Array(context.memory.buffer, command.weight, (rows * columns * bytes) / elements),
+				format,
+			)
+			const values = new Float32Array(context.memory.buffer)
+			const expected = Float32Array.from({ length: 5 * rows }, (_, index) =>
+				computeDot(
+					Float32Array.of(
+						...decoded.subarray((index % rows) * columns, ((index % rows) + 1) * columns),
+						...values.subarray(
+							ACTIVATIONS_BLOCK + Math.floor(index / rows) * columns,
+							ACTIVATIONS_BLOCK + (Math.floor(index / rows) + 1) * columns,
+						),
+					),
+					0,
+					columns,
+					columns,
+				),
+			)
+			const actual = readRegion(context.memory, ACTIVATIONS_BLOCK + command.output, 5 * rows)
+			expect(computeRelativeError(expected, actual)).toBeLessThan(BLOCK_TOLERANCE)
+		}
+	})
+
+	it('rounds the Q8_0 activations half away from zero and the Q8_K activations half to even', () => {
+		const values = Float32Array.of(127, 2.5, -2.5, 0.5, ...Array.from({ length: 28 }, () => 0))
+		expect([...new Int8Array(quantizeQ8_0Row(values, 0, 32).buffer, 0, 4)]).toStrictEqual([
+			127, 3, -3, 1,
+		])
+		const keyed = Float32Array.of(-127, 2.5, -2.5, 0.5, ...Array.from({ length: 252 }, () => 0))
+		expect([...new Int8Array(quantizeQ8_KRow(keyed, 0, 256).buffer, 0, 4)]).toStrictEqual([
+			-127, 2, -2, 0,
+		])
+	})
+
+	it('validates both builds and finds no relaxed instruction in a strict build or a block body, while the fast multiply carries one', () => {
+		const bodies = [
+			['strict shared', buildKernel(true, true)],
+			['strict private', buildKernel(true, false)],
+			['Q5_0', emitBlockMultiply(GGUF_BLOCKS.Q5_0, 36, emitQ5_0Block)],
+			['Q8_0', emitBlockMultiply(GGUF_BLOCKS.Q8_0, 36, emitQ8_0Block)],
+			['Q4_K', emitBlockMultiply(GGUF_BLOCKS.Q4_K, 276, emitQ4_KBlock)],
+			['Q6_K', emitBlockMultiply(GGUF_BLOCKS.Q6_K, 276, emitQ6_KBlock)],
+			['quantize Q8_0', emitQuantize(32, 36, emitQ8_0Quantize())],
+			['quantize Q8_K', emitQuantize(256, 276, emitQ8_KQuantize())],
+			['fast multiply', emitMultiply(false)],
+		] as const
+		expect(WebAssembly.validate(buildKernel(true, true))).toBe(true)
+		expect(WebAssembly.validate(buildKernel(false, true))).toBe(true)
+		// A relaxed SIMD opcode, 0x100 to 0x113, follows the prefix as the LEB128 bytes 0x80-0x93, 0x02.
+		const hits = new Map(
+			bodies.map(([name, bytes]) => [
+				name,
+				Array.from(bytes.keys()).filter(
+					(index) =>
+						bytes[index] === 0xfd &&
+						(bytes[index + 1] ?? 0) >= 0x80 &&
+						(bytes[index + 1] ?? 0) <= 0x93 &&
+						bytes[index + 2] === 0x02,
+				).length,
+			]),
+		)
+		expect([...hits].filter(([name]) => name !== 'fast multiply')).toStrictEqual(
+			bodies.filter(([name]) => name !== 'fast multiply').map(([name]) => [name, 0]),
+		)
+		expect(hits.get('fast multiply')).toBeGreaterThan(0)
 	})
 })
 

@@ -79,6 +79,7 @@ import {
 	readRegion,
 	SMOLLM_ARCHITECTURE,
 	TEST_ARCHITECTURE,
+	TEST_MULTIPLY,
 	attendReference,
 	buildHeadFixture,
 	buildProbeHeadFixtures,
@@ -171,6 +172,7 @@ import {
 	computeActivationOffset,
 	computeElements,
 	computeMemoryLayout,
+	computeWeightLength,
 	computeMemoryLength,
 	computeProjection,
 	computeSharedPrefix,
@@ -600,7 +602,10 @@ describe('kernel fixtures', () => {
 	it('sizes a memory for the weights, the cache, and every activation row', () => {
 		const memory = createMemory(TEST_ARCHITECTURE, 8, false)
 		const rows = computeProjection(TEST_ARCHITECTURE) + 3 * 64 + 3 * 160
-		const needed = (computeActivationOffset(TEST_ARCHITECTURE, 8) + 8 * rows) * 4
+		const activations = (computeActivationOffset(TEST_ARCHITECTURE, 8) + 8 * rows) * 4
+		const needed =
+			computeMemoryLayout(TEST_ARCHITECTURE, 8).weights + 4 * computeWeightLength(TEST_ARCHITECTURE)
+		expect(needed).toBeGreaterThan(activations)
 		expect(memory.buffer.byteLength).toBeGreaterThanOrEqual(needed)
 		expect(memory.buffer.byteLength - needed).toBeLessThan(65536)
 		expect(createMemory(TEST_ARCHITECTURE, 8, true).buffer).toBeInstanceOf(SharedArrayBuffer)
@@ -953,7 +958,13 @@ describe('setup judge fixtures', () => {
 		const recording = createRecordingExecutor(new SerialExecutor(), (count) => counts.push(count))
 		const context = createContext()
 		await recording.executor.start(context)
-		const command = { weight: 0, rows: 3, columns: 4, input: 0, output: 4096, count: 2 }
+		const command = {
+			...TEST_MULTIPLY,
+			rows: 3,
+			columns: 4,
+			stride: 3,
+			count: 2,
+		}
 		recording.executor.multiply(command)
 		recording.executor.multiply(command)
 		expect(counts).toStrictEqual([1, 2])
@@ -1138,8 +1149,10 @@ describe('setup prediction and chat-base fixtures', () => {
 				4 * computeMemoryLength(TINY_ARCHITECTURE, 12),
 			)
 			const embedding = readTinyTensor(buildTinyWeights(), 'model.embed_tokens.weight')
-			expect(readRegion(context.memory, 0, embedding.length)).toStrictEqual(embedding)
 			const layout = computeMemoryLayout(TINY_ARCHITECTURE, 12)
+			expect(readRegion(context.memory, layout.weights / 4, embedding.length)).toStrictEqual(
+				embedding,
+			)
 			const gate = {
 				input: layout.gated,
 				output: layout.product,

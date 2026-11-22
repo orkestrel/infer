@@ -1,6 +1,7 @@
 import {
 	buildHeadGGUF,
 	compileKernel,
+	computeActivationOffset,
 	createBackbone,
 	createHead,
 	createLearnJudge,
@@ -30,7 +31,65 @@ import {
 	PARITY_DIGEST,
 	PREDICT_STEPS,
 	TINY_ARCHITECTURE,
+	BLOCK_ARCHITECTURE,
+	BLOCK_LIMIT,
+	BLOCK_MATRICES,
+	buildCompressedBase,
+	COMPRESSED_DIGESTS,
+	COMPRESSED_FIXTURES,
+	computeCompressedDigest,
+	createBlockContext,
+	readRegion,
 } from '../../setup.js'
+
+// The block multiplies across Node workers: each format's planted matrix, multiplied through
+// KERNEL_PROGRAM on four workers, writes the bits the serial executor writes, the activation
+// quantizer running on the calling thread before the shares.
+describe('the block multiplies over Node worker threads', () => {
+	for (const [format] of BLOCK_MATRICES) {
+		it(`multiplies ${format} blocks on four workers to the serial bits, at 5 and 64 tokens`, async () => {
+			for (const count of [5, BLOCK_LIMIT]) {
+				const shared = createBlockContext(format, count, { shared: true })
+				const single = createBlockContext(format, count)
+				const threaded = createThreadExecutor(createNodeThreadHost({ size: 4 }))
+				const serial = createSerialExecutor()
+				try {
+					await threaded.start(shared.context)
+					await serial.start(single.context)
+					threaded.multiply(shared.command)
+					serial.multiply(single.command)
+				} finally {
+					await threaded.destroy()
+					await serial.destroy()
+				}
+				const output =
+					computeActivationOffset(BLOCK_ARCHITECTURE, BLOCK_LIMIT) + shared.command.output
+				const length = count * shared.command.rows
+				expect(
+					matchesBits(
+						readRegion(shared.context.memory, output, length),
+						readRegion(single.context.memory, output, length),
+					),
+				).toBe(true)
+			}
+		})
+	}
+})
+
+// K6, the Node-worker half: each compressed fixture reads the digest the serial executor reads,
+// through KERNEL_PROGRAM on three Node workers.
+describe('the strict forward over compressed fixtures on Node worker threads', () => {
+	for (const [name, plan] of COMPRESSED_FIXTURES) {
+		it(`reads the committed digest of the ${name} fixture on three Node workers`, async () => {
+			const { compressed } = buildCompressedBase(plan)
+			const digest = await computeCompressedDigest(
+				compressed,
+				createThreadExecutor(createNodeThreadHost({ size: 3 })),
+			)
+			expect(digest).toBe(COMPRESSED_DIGESTS[name])
+		})
+	}
+})
 
 const BASE = buildTinyBase()
 const CHAT = buildTinyChatBase()

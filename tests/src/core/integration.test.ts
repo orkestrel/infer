@@ -1,5 +1,13 @@
+import { createBackbone, createSerialExecutor, MemorySource } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
+	buildCompressedBase,
+	COMPRESSED_DIGESTS,
+	COMPRESSED_FIXTURES,
+	flipEmbeddingScale,
+	COMPRESSED_TOLERANCE,
+	computeCompressedDigest,
+	computeRelativeError,
 	buildTinyBase,
 	buildTinyChatBase,
 	computeGenerationParity,
@@ -14,6 +22,46 @@ import {
 
 const BASE = buildTinyBase()
 const CHAT = buildTinyChatBase()
+
+// K6, the serial half: each compressed fixture, its matrices resident in their file formats, reads
+// the committed digest on the serial executor; the Node-worker and Chromium halves read the same
+// constants. A flipped block-scale bit moves each digest. The compressed forward stays near its F32 twin,
+// whose weights cmp-read's decoders widen, which reads the block multiplies against a mechanism that
+// shares no code with them.
+describe('the strict forward over compressed fixtures on the serial executor, in Node', () => {
+	for (const [name, plan] of COMPRESSED_FIXTURES) {
+		it(`reads the committed digest of the ${name} fixture, and another when a block-scale bit flips`, async () => {
+			const { compressed } = buildCompressedBase(plan)
+			const digest = await computeCompressedDigest(compressed)
+			expect(digest).toBe(COMPRESSED_DIGESTS[name])
+			const flipped = await computeCompressedDigest(flipEmbeddingScale(compressed))
+			expect(flipped).toMatch(/^[0-9a-f]{64}$/)
+			expect(flipped).not.toBe(digest)
+		})
+
+		it(`predicts the ${name} fixture's logits near its F32 twin's`, async () => {
+			const { compressed, twin } = buildCompressedBase(plan)
+			const options = { executor: createSerialExecutor(), strict: true, limit: 12 }
+			const resident = await createBackbone(new MemorySource(compressed), options)
+			const widened = await createBackbone(new MemorySource(twin), {
+				...options,
+				executor: createSerialExecutor(),
+			})
+			try {
+				const tokens = resident.tokenizer.encode('hello world')
+				const error = computeRelativeError(
+					await widened.predict(tokens),
+					await resident.predict(tokens),
+				)
+				expect(error).toBeGreaterThan(0)
+				expect(error).toBeLessThan(COMPRESSED_TOLERANCE)
+			} finally {
+				await resident.destroy()
+				await widened.destroy()
+			}
+		})
+	}
+})
 
 // Claim 3, the Node half: one base file and one head file give the same decisions in Node and in
 // Chromium. `tests/src/browser/integration.test.ts` runs the same `computeParity` in Chromium, and
