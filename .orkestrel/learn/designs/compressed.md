@@ -14,12 +14,13 @@
 
 - **Owns:** in `src/core/types.ts`, `GGUFFormat`, `GGUFTensor`, `BlockLayout`, `MemoryLayout`, the weight layout's new types, the activation-format type, `MultiplyCommand`, and `ExecutorInterface.multiply`'s documentation. In `src/core/constants.ts`, `GGUF_FORMATS`, `GGUF_ELEMENT_BYTES` (replaced by a block-geometry table), a new ggml type-name table, a new safetensors data-type list, a frozen table from weight format to activation format, and `THREAD_OPCODES`. Also `tests/src/core/index.test.ts`.
 - **Work:** the contract for `plan.md` § Design. It rules and records five questions: one multiply opcode per format or one with a format argument (`names.md` on literals that select an action); the memory order, and whether workers still derive every activation and cache offset from the architecture and limit alone; whether the BF16-resident comparison is a bar or a stop's trigger; the quantized-activation region's place in the memory order, counted in bytes and sized from the architecture and limit alone, and whether the calling thread or a worker command quantizes; and the activation format, derived from the weight format by the frozen table, never a second command field, with where Q8_K sits beside `GGUFFormat`. Its brief cites `research/compressed.md` § The quantizers Ollama 0.40.16 runs on this host for the quantizers' rounding.
-- **Accept:** `npm run check` on the core scope; each type claim proved and its closing line quoted; every consumer's errors listed for the units that follow, none fixed here.
+- **Commits** (`plan.md` § Practices, Landing): in a worktree, the reading contract (`GGUFFormat`, `GGUFTensor`, `BlockLayout`, `GGUF_FORMATS`, the block-geometry table, the ggml type-name table, and the safetensors data-type list), then the execution contract (`MemoryLayout`, the weight layout's types, the activation-format type and its table, `MultiplyCommand`, `THREAD_OPCODES`, and `ExecutorInterface.multiply`'s documentation), as separate commits.
+- **Accept:** the type check over every scope (`npm run check`, which runs the root project and `check:src:core`, `check:src:browser`, and `check:src:server`), read at each commit. At the reading contract's commit it fails only in functions `cmp-read` owns; at the execution contract's commit it adds failures only in files `cmp-kernels` and `cmp-layout` own. Each failing consumer is listed under the unit that owns it, none fixed here; a failure in a declaration no later unit owns stops and reports. Each type claim proved and its closing line quoted. Before the first edit, the type check exits 0 on the untouched base.
 
 ## `cmp-read` (`builder`)
 
 - **Owns:** in `src/core/helpers.ts`, `findGGUFFormat`, `readGGUFTensorRecord`, `computeTensorBytes`, `checkGGUFTensors`, `widenTensor` and one decoding leaf per format, the block-scale check, `readGGUFTensor`, `readSafetensorsEntry`, and `matchesTensor`. In `tests/setup.ts`, the fixture block encoders and the compressed fixture builder. Their describes in `tests/src/core/helpers.test.ts` and cases in `tests/setup.test.ts`. The guide sentence its change makes false ("Its tensors are F32, F16, or BF16").
-- **Accept:** K1, and K2 with its three planted mutations, each failing a named test through `mutate.ts`; decoding at odd offsets equal; BF16 decoding equal to today's widening bits; a safetensors `Q8_0` data type refused.
+- **Accept:** K1, and K2 with its three planted mutations, each failing a named test through `mutate.ts`; decoding at odd offsets equal; BF16 decoding equal to today's widening bits; a safetensors `Q8_0` data type refused; the type check exits 0 over every scope on its commit; and a compressed fixture loads and generates through `createBackbone` and today's kernel, its weights widened on load. If that load needs an edit in a function `cmp-layout` owns (`importTensors`, `writeWeights`, `readNamedTensor`), the unit stops and reports, and the Orchestrator moves that declaration to it.
 
 ## The first fidelity reading (`verifier`)
 
@@ -46,7 +47,7 @@
 ## `cmp-layout` (`opus`)
 
 - **Owns:** in `src/core/helpers.ts`, `computeMemoryLayout`, the new weight-layout function, `computeMemoryLength`, `computeWeightLength`, `computeCacheOffset`, `computeActivationOffset`, `writeWeights`, `readNamedTensor`, `importTensors`, and an embedding-row decoder. Also `src/core/factories.ts` (`createBackbone`), `src/core/backbones/Backbone.ts`, their tests, and the guide sentences its change makes false.
-- **Accept:** K4; K5 in Node (`PARITY_DIGEST` and `GENERATION_DIGEST` unchanged with BF16 resident); K8; a shape past 4 GiB refused before anything is built, counted in bytes.
+- **Accept:** K4; K5 in Node (`PARITY_DIGEST` and `GENERATION_DIGEST` unchanged with BF16 resident); K8; a shape past 4 GiB refused before anything is built, counted in bytes; the type check exits 0 over every scope on its commit.
 
 ## `cmp-identity` (`builder`)
 

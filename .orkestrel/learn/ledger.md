@@ -36,4 +36,5 @@
 | 2026-11-22 | Consultation on what the quantized arm reaches, and the pilot's rule: fifteen changes, no user decision | `planner`, Claude Fable 5.2 (read-only consultation) | `plan.md` § Design, § Claims, § Stops, § Deferred, § Sequence; `designs/compressed.md` |
 | 2026-11-22 | `cmp-instrument` fix round: the daemon's thrown paths, F2, F4, F5, and the recording test's move | `opus`, Claude Opus 5.5 | pending |
 | 2026-11-22 | `cmp-instrument-reaudit`: the fix round's repaired claims | `reviewer`, Claude Sonnet 5.5 | pending |
-| 2026-11-22 | Consultation on where the proof over item 2's sealed recordings belongs | `planner`, Claude Fable 5.2 (read-only consultation) | pending |
+| 2026-11-22 | Consultation on where the proof over item 2's sealed recordings belongs: a committed replay, no user decision | `planner`, Claude Fable 5.2 (read-only consultation) | `cmp-instrument` brief 3 |
+| 2026-11-22 | Consultation on how `cmp-types` through `cmp-layout` land: two contracts on a worktree's branch, each folded with its consumers; eight changes, no user decision | `planner`, Claude Fable 5.2 (read-only consultation) | `plan.md` § Practices, § Sequence; `designs/compressed.md` |
