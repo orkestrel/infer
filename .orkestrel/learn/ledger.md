@@ -21,7 +21,11 @@
 | 2026-11-22 | `cmp-http` review: seven claims, objective lane | `reviewer`, Claude Sonnet 5.5 | `d6b875b` |
 | 2026-11-22 | `cmp-absorb`: GGML block formats, llama.cpp's quantized matmul, and Ollama's SmolLM2 tags | `researcher`, Claude Haiku 5.5 (the fallback from `grok`; Cursor dark) | none: the lane held no page-fetch tool and returned 12 unknowns |
 | 2026-11-22 | `cmp-absorb`, completed from the pinned llama.cpp sources and Ollama's tag page | Orchestrator | `research/compressed.md` |
-| 2026-11-22 | `cmp-seams`: the speed bar's comparison function, and the cancelled-start worker-leak case | `opus`, Claude Opus 5.5 | pending |
+| 2026-11-22 | `cmp-seams`: the speed bar's comparison function, and the cancelled-start worker-leak case | `opus`, Claude Opus 5.5 | `2cdd0a6` |
+| 2026-11-22 | User: consult Fable 5.2 on plans, designs, and decisions, with the evidence and the law handed over up front | `user` | `plan.md` § Design |
+| 2026-11-22 | Consultation on the reconciled design: eleven changes, no user decision | `planner`, Claude Fable 5.2 (read-only consultation) | `plan.md` § Design, `designs/compressed.md` |
+| 2026-11-22 | User: defer the agent session's full run to tonight | `user` | `plan.md` § State |
+| 2026-11-22 | `cmp-census`: Ollama's six SmolLM2 files and the Qwen3.5 byte totals | `builder`, Claude Sonnet 5.5 | pending |
 | 2026-11-22 | User: run owned-file checks beside other sessions' non-solo tickets; work in parallel with the agent session, without idling | `user` | `plan.md` § Practices |
 | 2026-11-22 | Design: the subjective lane | `planner`, Claude Opus 5.5 | `plan.md` § Design |
 | 2026-11-22 | Design: the objective lane, taking `analyst`'s arguments | `planner`, Claude Opus 5.5 (Astra dark) | `plan.md` § Design |

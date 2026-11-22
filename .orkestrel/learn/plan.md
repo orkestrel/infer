@@ -25,7 +25,7 @@ Learn loads Ollama's own files and agrees with Ollama on them, as `guides/learn.
 
 ## Design
 
-Reconciled on 2026-11-22 from the design round's two blind lanes, which both returned `DONE`: the subjective lane (`planner`) and the objective lane (`planner` holding `analyst`'s arguments while Astra is dark). Where they agree, the plan adopts the shared choice; each divergence is ruled with its reason. The facts behind it are in `research/compressed.md`.
+Reconciled on 2026-11-22 from the design round's two blind lanes, which both returned `DONE`: the subjective lane (`planner`) and the objective lane (`planner` holding `analyst`'s arguments). A read-only consultation (`planner`, 2026-11-22) then tested the reconciliation, and its eleven changes are folded in here. Where the lanes agree, the plan adopts the shared choice; each divergence is ruled with its reason. The facts behind it are in `research/compressed.md`, and the units' owned files and acceptance criteria are in `designs/compressed.md`.
 
 **Shared, adopted:**
 - **Storage.** Each two-dimensional weight matrix stays in kernel memory in its file's format, and the multiply decodes it: `Q8_0`, `Q4_K`, and `Q6_K` as the file's block bytes, unrepacked, and `BF16` as 16-bit values. `F16` matrices still widen to F32; one-dimensional tensors (the norm gains) load as F32. The embedding row a token reads is decoded on the calling thread. Widened to F32, item 4's Qwen3.5-2B and 4B can't fit one 4 GiB memory, and decoding is memory-bandwidth bound.
@@ -41,11 +41,24 @@ Reconciled on 2026-11-22 from the design round's two blind lanes, which both ret
 - **Speed:** the existing gates are re-based after BF16 goes resident; each compressed file gets a gate at 0.8 of the slowest of three solo Node medians; a compressed file is read against the same model's BF16-resident base, interleaved; and the direct benchmark against Ollama on the six files is reported as ratios, which item 5's bar takes as its first reading.
 
 **Rulings on divergences:**
-- **The multiply's numerics, ruled by a measurement with its rule fixed now.** The subjective lane quantizes the activations as llama.cpp's CPU does (Q8_0 for `Q8_0`, Q8_K for the K formats) and takes integer dot products. The objective lane multiplies F32 activations by weights decoded exactly in F32. Both keep strict identity, and both expect to pass the agreement bar. Item 2 passed at 100% of decisive positions while Ollama rounded its activations to BF16 and learn kept F32 (`ggml-cpu.c`, the `GGML_TYPE_BF16` entry). So the deciding question is speed against the added mechanism, a quantized-activation region and two activation formats. The viability probe times both arms on the real kernel shapes, single-threaded and interleaved. **Rule:** the quantized arm is adopted if, on both `Q8_0` and `Q4_K`, its time per weight at a 64-token count is at most 0.75 of the F32 arm's, and at a 1-token count at most the F32 arm's. Otherwise the F32 arm is adopted. Either way, the pilot reads the largest disagreement margin before any seal, and a margin of 0.5 nat or more opens a design question.
-- **`Q5_0` is in scope if the census finds it** in a SmolLM2 agreement file. llama.cpp falls back from `Q4_K` to `Q5_0` when a row's width isn't a multiple of 256 (`llama-quant.cpp`, `tensor_type_fallback`), and SmolLM2's widths are 576 and 960. The exit criterion's files force it, so it's a unit the exit requires, not a rescoping. It is a 32-weight block beside `Q8_0`.
+- **The multiply's numerics: the F32 arm by default, with fidelity read first and speed deciding.** The subjective lane quantizes the activations as llama.cpp's CPU does (Q8_0 for `Q8_0`, Q8_K for the K formats) and takes integer dot products. The objective lane multiplies F32 activations by weights decoded exactly in F32. Both keep strict identity. Item 2 passed at 100% of decisive positions while Ollama rounded its activations to BF16 and learn kept F32 (`ggml-cpu.c`, the `GGML_TYPE_BF16` entry), but the F32 arm's agreement on compressed files is an estimate (about 0.35 nat at most, from the objective lane), not a reading.
+  - **The price of each arm:** the F32 arm's kernels are about 6 lane hours; the quantized arm adds a quantized-activation region, two activation formats, and a quantizer per format, about 3 lane hours more (estimates).
+  - **Fidelity, read before the kernels.** Once `cmp-read` lands, learn decodes a compressed file to F32 on load and runs today's kernel: the F32 arm's numerics with no new code. It reads the pilot recording on all six files before `cmp-kernels`' brief is written. The margin at a position where learn and Ollama disagree is Ollama's top-1 log-probability minus its log-probability of learn's top-1 token; the report states how many positions were read. **Stop:** a largest margin of 0.5 nat or more opens a design question.
+  - **Speed, the viability probe.** It times both arms per weight, interleaved after an identical-sides calibration, at the cache-resident shapes on one thread and at the full-size logits matrix (the vocabulary by the embedding width) with all 15 workers busy, and states the coverage beside the result. **Rule:** the quantized arm is adopted if, on both `Q8_0` and `Q4_K` at the full-size shape, its time at 64 tokens is at most 0.75 of the F32 arm's by more than the calibration spread, and at 1 token no slower than the F32 arm's by more than the spread. Otherwise the F32 arm stands. **Why 0.75:** the quantized arm's extra mechanism earns its place only if it cuts prefill by at least a quarter, the share item 5's bar against Ollama needs from it. Decode, limited by memory bandwidth, is expected to tie.
+  - **A third outcome:** if the chosen arm is slower at 1 token than today's F32 kernel on widened weights at the full-size shape, a design question opens before `cmp-types`.
+- **`Q5_0` is in scope if the census finds it,** the Orchestrator's call, reported to the user. The design chose SmolLM2's files for the agreement reading because learn runs no Qwen model until item 4; the exit criterion names no SmolLM2 file. llama.cpp falls back from `Q4_K` to `Q5_0` when a row's width isn't a multiple of 256 (`llama-quant.cpp`, `tensor_type_fallback`), and SmolLM2's widths are 576 and 960, so admitting the format those files force keeps the exit criterion where it is. It is a 32-weight block beside `Q8_0`. **Any other format** outside the list, and **any non-finite block scale** (which § Design's refusal would otherwise refuse in a file Ollama runs), opens a ruling before `cmp-types`.
+- **Coverage.** If the census confirms the inference, the 4-bit K formats reach the agreement reading only through the feed-forward down matrices; their other matrix kinds are proven by fixtures in item 3 and against Ollama in item 4 (§ Deferred).
 - **The census fetches from Ollama's registry,** with no daemon, and checks each blob's SHA-256 against its name; § Practices keeps daemons for the agreement reading.
 - **The compressed kernels take one form in both modes,** with no relaxed instruction. Today's F32 fast kernel keeps its `relaxed_madd`.
-- **The planted controls:** a flipped exponent bit in one block scale of `blk.0.attn_q.weight` in a copy of each file, read on a subset of each stratum; the one-position shift; and a swapped-nibble decoding fault in learn's `Q4_K` decoder, read on each `q4_K_M` file's subset. Each must fall below the bar in every stratum it reads, and its value is reported.
+- **The planted controls,** each planted in a copy of the file, never in learn's source:
+  - a flipped exponent bit in the block scales of `blk.0.attn_q.weight`, its extent (one block or every block) fixed by rehearsing it on the pilot before the seal;
+  - the one-position shift;
+  - swapped nibbles in each `Q4_K` byte of each `q4_K_M` file, which a correct decoder reads as a nibble-swapping decoder would read the original;
+  - the matching fault for `Q6_K` on each `q6_K` file.
+
+  Each must fall below the bar in every stratum it reads, and its value is reported. The control subset's rule is committed with the seal, and each control is paired with the clean reading on the same subset.
+- **The pilot** reads item 2's sealed sets, which are developmental, sub-sampled by a rule fixed before the run; the non-ASCII stratum uses only members built under item 2's final clean-prefix rule. It records Ollama alone, for each stratum's yield, and learn's margin read (above) is a separate reading on the same recordings.
+- **The seal across six files:** learn's answers on all six files are committed by digest before any score is read, and a sealed reserve is held back for the one repair round the agreement stop allows.
 - **The TypeScript references** match the chosen arm: bit-exact with `Math.fround` at each step for the quantized arm, or exact decoded weights summed in double precision as today, with a stated tolerance, for the F32 arm.
 - **llama.cpp's command line isn't needed for item 3.** The per-token reference and the benchmark's llama.cpp half wait for item 5, where the question goes to the user.
 
@@ -81,7 +94,7 @@ Reconciled on 2026-11-22 from the design round's two blind lanes, which both ret
 | --- | --- | --- |
 | Template | The admitted feature list (`guides/learn.md` § Chat templates) | The census finds a refused feature in an adopted file |
 | Agreement | One repair round, then a design question | A planted control passes, or a stratum falls short of its decisive floor |
-| Numerics | The arm the viability rule chooses, held through the pilot and the sealed reading | A pilot margin of 0.5 nat or more, or a decisive disagreement the TypeScript reference reproduces |
+| Numerics | The F32 arm, unless the viability rule adopts the quantized arm; held through the pilot and the sealed reading | A fidelity-reading margin of 0.5 nat or more, a decisive disagreement the TypeScript reference reproduces, or the chosen arm slower than today's kernel (§ Design's third outcome) |
 | Decoding (K1–K3) | One repair round, then a design question | An element outside K3's bound, or a planted mutation that survives |
 | Kernel identity (K5–K8) | One repair round, then a design question | A digest differs across hosts or executors, or K5's digests move |
 | Kernel speed | In-register decoding, unrepacked | A compressed file decodes slower than its model's BF16-resident base |
@@ -101,13 +114,14 @@ Each item is owned by learn unless named.
 | Writing compressed files, a quantizer in the importer (owner: train) | A consumer imports to a compressed file, or train writes one |
 | A byte source reading straight into memory, and a streamed load | The memory-and-load stop fires (item 4); it raises `ROADMAP.md` item 10 to the user |
 | llama.cpp's command line: the per-token reference and the benchmark's llama.cpp half (owner: the user) | Item 5's benchmark |
+| The 4-bit K formats against Ollama on every matrix kind, if the SmolLM2 files hold them only in the feed-forward down matrices | Item 4's agreement reading on Qwen3.5's files |
 
 `guides/learn.md` § Deferred and limits holds item 2's deferrals, each with its trigger.
 
 ## Carried units
 
 From item 2's debrief (`.orkestrel/debrief.md`):
-1. **The agreement instrument** (debrief D39): item 2's scratch tools into the tracked Study bundle under `studies/generation/` and cases under `tests/studies/` (the forced reader, the seal and supplement builders, the merged-entry rule, the daemon preparation and run cases, and the two Modelfiles), the profiles' Ollama `store` out of scratch, and the daemon's CPU-only setting in tracked code (`GGML_VK_VISIBLE_DEVICES=-1` beside `CUDA_VISIBLE_DEVICES=-1`, checked by `/api/ps` reading `size_vram` 0). After learn re-pins `@orkestrel/study` and `@orkestrel/ollama`.
+1. **The agreement instrument** (debrief D39): item 2's scratch tools into the tracked Study bundle under `studies/generation/` and cases under `tests/studies/` (the forced reader, the seal and supplement builders, the merged-entry rule, the daemon preparation and run cases, and the two Modelfiles), the profiles' Ollama `store` out of scratch, and the daemon's CPU-only setting in tracked code (`GGML_VK_VISIBLE_DEVICES=-1` beside `CUDA_VISIBLE_DEVICES=-1`, checked by `/api/ps` reading `size_vram` 0). It runs now, on `@orkestrel/study` 0.0.29, because the pilot needs it; learn's re-pin to the Study re-release waits for it to return.
 2. **The isolated-page harness** into `tests/setupServer.ts`, through `createLoopback` and the declared Vite (debrief D27).
 3. **The missing seams** (debrief D23): the speed bar's comparison as a function a planted reading drives, and a positive control for the worker-leak instrument. The per-token reference waits for item 5 (§ Deferred).
 4. **`HTTPSource` into `src/core`** (debrief D29): done (`d6b875b`).
@@ -131,21 +145,22 @@ Learn's practices from item 2's debrief, under the user's ranking of the agent s
 
 ## Sequence
 
-Every figure is an estimate in lane hours, with the unit's stop cost after the slash. Each brief carries its charter's lines, passes `brief.ts --check`, and states both.
-1. **The carried units** (above), beside the next two.
-2. **`cmp-census`** (`builder`, Claude Sonnet 5.5; 0.75 / 1.5): the six SmolLM2 blobs from Ollama's registry, plus the two local Qwen3.5 blobs, each checked against its name; every tensor's name, extents, and format; `general.file_type`; any `output.weight`; non-finite block scales; the tokenizer and template fields against learn's import of the same model; and the Qwen files' resident byte totals.
-3. **`cmp-viability`** (`opus`, Claude Opus 5.5, taking `astra`'s unit; 2 / 3; a short solo window): both numerics arms on `Q8_0` and `Q4_K` at the real shapes, timed per weight at counts 1 and 64 against today's F32 kernel, interleaved; and each arm's TypeScript reference against its WebAssembly kernel, with a planted one-ulp control. It applies § Design's rule.
-4. **`cmp-types`** (`opus`; 2 / 4), after the census and the viability rule: the types and constants for § Design.
-5. **`cmp-read`** (`builder`, Sonnet; 3 / 6): the reader, the refusals, the decoders, and the fixture encoders (K1, K2).
-6. **`cmp-kernels`** (`opus`, taking `astra`'s unit; 6 / 10): the multiply per resident format, its dispatch, and its references (K7).
-7. **`cmp-layout`** (`opus`; 4 / 8): the layout, the load, and the forward, with BF16 resident (K4, K5, K8).
-8. **`cmp-identity`** (`builder`, Sonnet; 2 / 4), beside `cmp-layout`, committed after it: the fixtures' digests on every host (K6).
-9. **`cmp-files`** (`builder`, Sonnet; 3 / 6): the real files on both hosts, custody, metadata, and the cross-check (K3, K9, K11, K12), and a real consumer streaming a reply through `createAgent` on the 360M `q4_K_M` file.
-10. **`cmp-speed`** (`builder` writes, Sonnet; `verifier` runs, Claude Haiku 5.5; 3 / 5, with solo windows): K13.
-11. **The agreement reading:** the pilot (`verifier`; a solo window, about 40 minutes), the seal (`builder`, with K14), the recording (`verifier`; a solo window, about 40 to 90 minutes, priced first by a full-scale rehearsal), and the read and score (`verifier` and `checker`, Haiku), for K10.
-12. **The audit,** one `orkestrel-falsify` round on K1–K15; then the `verifier`'s tree-wide gates by the manifest's script names; then the guide unit (`opus`; 2 / 4).
+Every figure is an estimate in lane hours, with the unit's stop cost after the slash. Each brief carries its charter's lines, passes `brief.ts --check`, states both figures, and names the carried unit it depends on. `designs/compressed.md` holds each unit's owned files, declarations, and acceptance criteria.
+1. **Now, in parallel:** `cmp-census` (`builder`; 0.75 / 1.5), which writes only under scratch; and the agreement instrument (carried unit 1), the checkout's one writer, which the pilot needs. Learn's re-pin of `@orkestrel/study` and `@orkestrel/ollama` waits for that unit to return.
+2. **`cmp-viability`** (`opus`, taking `astra`'s unit; 2 / 3, with a 25-minute solo window): both arms, after § Design's rule is committed.
+3. **The pilot recording** (`verifier`; a solo window of about 40 minutes, priced first by a full-scale rehearsal with the model taken out), once the instrument and the census are in: Ollama alone on the six files, for each stratum's yield, the daemon's CPU-only setting, custody, and the control extents.
+4. **`cmp-types`** (`opus`; 2 / 4), after the census, the viability rule, and any ruling the census opens. It rules, with its reasons: one multiply opcode per format, or one with a format argument; the memory order, and whether workers still derive every offset from the architecture and limit alone; and whether reading a compressed file against its model's BF16-resident base is a bar or only a stop's trigger.
+5. **`cmp-read`** (`builder`; 3 / 6): the reader, the refusals, the decoders, and the fixture encoders (K1, K2).
+6. **The fidelity reading** (`verifier`; heavy, not solo): learn decodes each of the six files to F32 and reads the pilot's recordings through today's kernel, for § Design's margin stop. `cmp-kernels`' brief is written after it.
+7. **`cmp-kernels`** (`opus`, taking `astra`'s unit; 6 / 10): the multiply per resident format, its dispatch, and its references (K7).
+8. **`cmp-layout`** (`opus`; 4 / 8): the layout, the load, and the forward, with BF16 resident (K4, K5, K8). The page harness (carried unit 2) lands before it.
+9. **`cmp-identity`** (`builder`; 2 / 4), beside `cmp-layout`, committed after it, through the page harness: the fixtures' digests on every host (K6).
+10. **`cmp-files`** (`builder`; 3 / 6), through the page harness: the real files on both hosts, custody, metadata, and the cross-check (K3, K9, K11, K12), and a real consumer streaming a reply through `createAgent` on the 360M `q4_K_M` file.
+11. **`cmp-speed`** (`builder` writes, `verifier` runs; 3 / 5, with solo windows), through the seams unit's `scanSlowMeasures`: K13.
+12. **The agreement reading:** the seal (`builder`, with K14), the recording (`verifier`; a solo window of 40 to 90 minutes, priced by a rehearsal), learn's answers on all six files committed by digest, then the score (`verifier` and `checker`), for K10.
+13. **The guide unit** (`opus`; 2 / 4), then the release chain in a fresh clone as the baseline, then the completion audit with `discovery.ts` (`orkestrel-harden` § Run the round), then one `orkestrel-falsify` round on K1–K15, then the `verifier`'s tree-wide gates by the manifest's script names.
 
-**Spend:** about 38 lane hours, an estimate, with a ceiling of 55. The units' full briefs derive from the two lanes' reports and this section.
+**Spend:** about 40 lane hours, an estimate, with a ceiling of 55. Solo windows stay outside 19:00–21:30 on 2026-11-22, the agent session's run.
 
 ## State
 
@@ -157,5 +172,8 @@ Every figure is an estimate in lane hours, with the unit's stop cost after the s
   - **Re-pins:** `@orkestrel/agent` to `^0.0.49` in learn and train, queued ahead of the agent session's solo window; `@orkestrel/ollama` and `@orkestrel/study` after their re-releases, on the agent session's second message. Learn uses no Ledger API, so 0.0.49's Ledger changes don't reach it.
   - **Absorb:** `research/compressed.md` (`3bc7e94`).
   - **`HTTPSource` moved into `src/core`** (`d6b875b`), with an independent review that passed all seven claims.
-  - **The design round** reconciled into § Design.
-- **Next action:** finish the seams unit; then the census, and the viability probe in a solo window the agent session fits; then the harness and agreement-instrument units.
+  - **The design round** reconciled into § Design (`c3f4bd4`), then a consultation's eleven changes folded in.
+  - **`@orkestrel/agent` 0.0.49 adopted** (learn `d38c424`, train `f71c49a`).
+  - **The seams unit** (carried unit 3) landed (`2cdd0a6`): `scanSlowMeasures` with planted readings, and the aborted-start leak case with its positive control.
+  - **The lane:** the agent session's full run moved to 19:00–21:30 at the user's direction; the day is learn's, apart from its release visits and one announced solo ticket.
+- **Next action:** `cmp-census` running; dispatch the agreement instrument (carried unit 1), then `cmp-viability` in a solo window, then the pilot recording.

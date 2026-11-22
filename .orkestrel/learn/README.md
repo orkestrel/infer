@@ -7,6 +7,7 @@ The live campaign is `ROADMAP.md` item 3, compressed GGUF files, resumed on 2026
 | `plan.md` | item 3's holding plan: the goal, exit criterion, repositories, governing skills, the units carried from item 2, stops, deferrals, practices, § Sequence, and § State |
 | `ledger.md` | one row per dispatched unit and per user ruling, from item 2's close on |
 | `tenets.md` | the user's standing directives, which every `ROADMAP.md` item holds |
+| `designs/compressed.md` | item 3's units: each one's owned files, declarations, and acceptance criteria |
 | `research/compressed.md` | the compressed GGUF formats Ollama's files use, their block layouts, and llama.cpp's quantized multiply, read for `ROADMAP.md` item 3 |
 | `research/qwen.md` | Qwen3.5-0.8B's architecture and files, read for `ROADMAP.md` item 4 |
 | `research/template.md` | the fleet survey for an enriched `@orkestrel/template`, read for `ROADMAP.md` item 16 |
