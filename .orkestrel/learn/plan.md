@@ -70,15 +70,25 @@ Learn's practices from item 2's debrief, under the user's ranking of the agent s
 - **Isolation:** a unit that runs the browser project or a Study runs in the shared checkout, never in a worktree with a linked `node_modules`.
 - **Folds:** tag every commit a record cites before a worktree's branch goes.
 
+## `ROADMAP.md` items item 3 meets
+
+- **Item 15:** item 3's agreement reading is the next sealed read, so it takes the set's digest from `@orkestrel/study`.
+- **Item 10:** a dequantizing kernel may need to write a typed array its caller passed in; if a unit shows that need, it goes to the user before the unit builds it.
+- **Item 8:** only if a unit edits `FileSource.read`; the `HTTPSource` move doesn't.
+
 ## Sequence
 
-1. The carried units above, in order.
-2. Item 3's absorb and design rounds.
+1. The carried units: `HTTPSource` (4) and the seams (3) first. The agreement instrument (1) follows once learn re-pins `@orkestrel/study` and `@orkestrel/ollama` to their releases for `@orkestrel/agent` 0.0.49, so no install changes `node_modules` under it. Then the isolated-page harness (2).
+2. Item 3's absorb and design rounds. The absorb's reading runs beside the carried units, since it writes nothing.
 
 ## State
 
 - **2026-11-21.**
   - `ROADMAP.md` item 2 closed (`02a6fd9`, `ef0d1fc`, and `e670dcd`); train followed with no source change.
   - Item 2's debrief is `.orkestrel/debrief.md`. It stays open until the scaffold session lands its scaffold rows, on the user's word; the scaffold session was told on 2026-11-21 and holds until then.
-  - Learn paused so that the agent session's lane runs come first. Item 3 isn't open.
-- **Next action:** at the user's word, the scaffold session lands item 2's scaffold rows; then learn runs the carried units and opens item 3.
+  - Learn paused so that the agent session's lane runs come first.
+- **2026-11-22.**
+  - **The user ruled, through the agent session:** learn resumes and starts item 3, re-pinning to `@orkestrel/agent` 0.0.49 when the registry serves it. The scaffold rows aren't landed yet, so § Practices binds learn's units meanwhile.
+  - **Re-pins:** `@orkestrel/agent` to `^0.0.49` in learn and train when the agent session reports it served; `@orkestrel/ollama` and `@orkestrel/study` after their re-releases, on the agent session's second message. Learn uses no Ledger API, so 0.0.49's Ledger changes don't reach it.
+  - **Lane:** ordinary tickets in queue order; no solo ticket or daemon until item 3's agreement reading, whose window the agent session fits.
+- **Next action:** the `HTTPSource` unit's type check under core, then its brief and dispatch, beside item 3's absorb reading.

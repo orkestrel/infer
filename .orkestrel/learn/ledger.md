@@ -16,3 +16,4 @@
 | 2026-11-21 | User: keeping the campaign folder between items stays learn's practice | `user` | `tenets.md` |
 | 2026-11-21 | User: the scaffold session lands item 2's scaffold rows, on the user's word; tell it now, and let it start nothing | `user` | `.orkestrel/debrief.md` § Verdict |
 | 2026-11-21 | User: learn's campaign folder is an exception; it stays until learn and train are finished and published | `user` | `tenets.md` |
+| 2026-11-22 | User, through the agent session: learn resumes and starts item 3, re-pinning to `@orkestrel/agent` 0.0.49 when it serves | `user` | `plan.md` § State |

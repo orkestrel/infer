@@ -1,6 +1,6 @@
 # learn campaign folder
 
-No `ROADMAP.md` item is live. Item 2, text generation on the Llama family, closed on 2026-11-21, and item 3, compressed GGUF files, is next. The folder stays until learn and train are finished and published (`tenets.md`).
+The live campaign is `ROADMAP.md` item 3, compressed GGUF files, resumed on 2026-11-22. Item 2, text generation on the Llama family, closed on 2026-11-21. The folder stays until learn and train are finished and published (`tenets.md`).
 
 | File | Holds |
 | --- | --- |
@@ -18,5 +18,5 @@ Read `tenets.md`, then `plan.md` § State, then the first chunk of `plan.md` § 
 
 - A `ROADMAP.md` item keeps its number for life, and a closed item's number is never reused.
 - A debrief finding is `D` and a number in `.orkestrel/debrief.md`, cited as debrief D29.
-- A unit is `U` and a number within its item, or a short name such as `dedupe`. Its brief and report carry the item's prefix (`gen-` for item 2).
+- A unit is `U` and a number within its item, or a short name such as `dedupe`. Its brief and report carry the item's prefix (`gen-` for item 2, `cmp-` for item 3).
 - An id is never renumbered.
