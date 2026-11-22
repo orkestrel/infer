@@ -92,7 +92,7 @@ Reconciled on 2026-11-22 from the design round's two blind lanes, which both ret
 - **K11, custody:** `backbone.digest` equals the blob the daemon ran, for each file.
 - **K12, metadata:** each Ollama file's tokenizer and template fields equal learn's import of the same model, or each difference is listed and ruled.
 - **K13, speed:** the bars of § Design, and the recorded benchmark.
-- **K14, the Study digest:** the seal's digest comes from `@orkestrel/study` after the equality probe.
+- **K14, the Study digest:** the seal's digests come from `@orkestrel/study` (its fixtures and rubric digests), with learn's `computeStudySetDigest` kept beside them. Reworded 2026-11-22: the equality probe found the recipes differ by construction, Study's fixtures digest of item 2's set being `424626bb…` and its rubric digest `b3548f36…` against learn's `3dff45cb…`, and each of Study's digests moves under a one-byte change.
 - **K15, no output parameter:** no kernel writes an array its caller passed in (item 10 isn't raised).
 
 **Release bar.** A finding outside the claims blocks only if it shows:
@@ -169,7 +169,7 @@ Learn's practices from item 2's debrief, under the user's ranking of the agent s
 
 **The user, 2026-11-22, about 11:40:** "That is wildly too long, we need to have this complete by today, I thought we would have before the agent run. Audit your plans, see where we're wasting time, especially that 7 hour one, sounds like you're over doing it, I'm sure of it, we should be working with small models, not full production large models." The Orchestrator's audit cut the plan to what the exit criterion needs, on the smallest model and tiny fixtures:
 - **The agreement reading runs on SmolLM2-135M-Instruct's three files only** (`q8_0`, `q6_K`, `q4_K_M`), which hold every admitted format (`Q8_0`, `Q6_K`, `Q4_K`, `Q5_0`). The 360M files go to § Deferred.
-- **No pilot run and no fidelity readings.** The fresh set is sized by § Design's formula from item 2's recorded yields on the same model (Ollama's own replies). The planted exponent flip takes every block of `blk.0.attn_q.weight`. The agreement reading reports every disagreement's margin, and the Numerics stop reads it.
+- **No pilot run and no fidelity readings.** The fresh set is sized by § Design's formula from item 2's recorded yields on the same model (Ollama's own replies). The formula gave non-ASCII N = 342 (m 4.5, s 7.338, n 20); the stratum is capped at 146 members (86 main, 60 reserve) for the deadline, and reads unread on a file where it stays short of 384 decisive positions, as item 2's did. Every member is recorded at once, one trial per scenario. The planted exponent flip takes every block of `blk.0.attn_q.weight`. The agreement reading reports every disagreement's margin, and the Numerics stop reads it.
 - **`cmp-kernels` and `cmp-layout` become one `opus` unit**, `cmp-core`, which promotes the viability probe's bit-exact `Q8_0` and `Q4_K` kernels and their 29 proofs, adds `Q5_0` and `Q6_K`, and lays the weights out resident. It runs beside `cmp-read`, in its own worktree, and merges `cmp-read`'s fold before the embedding-row decoder. No separate measured bar: the probe read the quantized arm at 0.17 to 0.23 of today's kernel at 1 token.
 - **BF16 stays widened** (§ Deferred, for item 4's memory); K5 holds by construction.
 - **Hosts:** tiny compressed fixtures' strict digests on the serial executor, Node workers, and Chromium workers, through the existing `src:browser` project (K6). The real file in Chromium goes to item 5 with the page harness.
