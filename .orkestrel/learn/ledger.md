@@ -25,7 +25,9 @@
 | 2026-11-22 | User: consult Fable 5.2 on plans, designs, and decisions, with the evidence and the law handed over up front | `user` | `plan.md` § Design |
 | 2026-11-22 | Consultation on the reconciled design: eleven changes, no user decision | `planner`, Claude Fable 5.2 (read-only consultation) | `plan.md` § Design, `designs/compressed.md` |
 | 2026-11-22 | User: defer the agent session's full run to tonight | `user` | `plan.md` § State |
-| 2026-11-22 | `cmp-census`: Ollama's six SmolLM2 files and the Qwen3.5 byte totals | `builder`, Claude Sonnet 5.5 | pending |
+| 2026-11-22 | `cmp-census`: Ollama's six SmolLM2 files and the Qwen3.5 byte totals | `builder`, Claude Sonnet 5.5 | `plan.md` § State |
+| 2026-11-22 | `cmp-viability`: both multiply arms timed, and § Design's rule applied | `opus`, Claude Opus 5.5 (taking `astra`'s unit; Astra dark) | pending |
+| 2026-11-22 | `cmp-instrument`: item 2's agreement instrument into tracked code (carried unit 1) | `opus`, Claude Opus 5.5 | pending |
 | 2026-11-22 | User: run owned-file checks beside other sessions' non-solo tickets; work in parallel with the agent session, without idling | `user` | `plan.md` § Practices |
 | 2026-11-22 | Design: the subjective lane | `planner`, Claude Opus 5.5 | `plan.md` § Design |
 | 2026-11-22 | Design: the objective lane, taking `analyst`'s arguments | `planner`, Claude Opus 5.5 (Astra dark) | `plan.md` § Design |

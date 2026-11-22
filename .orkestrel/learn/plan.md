@@ -176,4 +176,11 @@ Every figure is an estimate in lane hours, with the unit's stop cost after the s
   - **`@orkestrel/agent` 0.0.49 adopted** (learn `d38c424`, train `f71c49a`).
   - **The seams unit** (carried unit 3) landed (`2cdd0a6`): `scanSlowMeasures` with planted readings, and the aborted-start leak case with its positive control.
   - **The lane:** the agent session's full run moved to 19:00–21:30 at the user's direction; the day is learn's, apart from its release visits and one announced solo ticket.
+  - **The census** (`cmp-census`), read 2026-11-22:
+    - **Downloads and identity:** the six SmolLM2 Instruct files came from Ollama's registry with no daemon, each matching its `sha256` name, and a planted wrong digest was refused.
+    - **`Q5_0` is in scope,** by § Design's ruling. Both `q4_K_M` files hold it (166 tensors in 135M, 176 in 360M): every `attn_q`, `attn_k`, `attn_output`, `ffn_gate`, and `ffn_up`, and half of `attn_v`.
+    - **Format by file:** in every file, `token_embd` is `Q8_0`. `Q4_K` and `Q6_K` appear only in `ffn_down` (`q6_K`: `Q6_K` throughout; `q4_K_M`: mixed), so § Deferred's coverage row stands. The `q8_0` files are `Q8_0` and F32 only.
+    - **Nothing else to rule:** no other format outside the list, and no non-finite block scale, in any of the eight files read. No file has an `output.weight`.
+    - **Tokenizer and template:** every field equals learn's import of the same model (`gpt2`, `smollm`, 49,152 tokens, 48,900 merges, the special ids, `add_bos_token`, and the template, which compiles and renders the same).
+    - **Item 4 fits resident:** `qwen3.5:2b-q4_K_M` 1,933,333,760 bytes (662 MB of it the F16 vision tower), `qwen3.5:4b-q4_K_M` 2,637,625,344 bytes.
 - **Next action:** `cmp-census` running; dispatch the agreement instrument (carried unit 1), then `cmp-viability` in a solo window, then the pilot recording.
