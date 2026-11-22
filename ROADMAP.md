@@ -28,6 +28,12 @@ GGUF files, at full strength on a server and in a browser, each on its own and t
     served by byte range to browsers.
   - **Together:** a page loads a model from the server and runs it locally, or hands the work to the
     server when the device can't run it.
+  - **Candidates, each decided by a measurement** (`.orkestrel/learn/research/delivery.md`): the
+    Cache API beside `@orkestrel/indexeddb` for the browser's copy, as Transformers.js caches; a
+    per-device choice among a model's compressed files; general-purpose compression of served bytes,
+    which saved 3% on Ollama's SmolLM2-135M `q4_K_M` file, 5% on its `q8_0` file, 22% on learn's BF16
+    import, and 29% on BF16 with each value's bytes split by position (zstd, 2026-11-22); and a
+    compressed key-value cache.
 
   Close when each host meets its speed bar (on the CPU, within about 3× of Ollama's CPU daemon on the
   same file, set exactly from the item's first reading; in the browser, the GPU path faster than the
