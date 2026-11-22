@@ -130,6 +130,12 @@ Each item is owned by learn unless named.
 | A byte source reading straight into memory, and a streamed load | The memory-and-load stop fires (item 4); it raises `ROADMAP.md` item 10 to the user |
 | llama.cpp's command line: the per-token reference and the benchmark's llama.cpp half (owner: the user) | Item 5's benchmark |
 | The 4-bit K formats against Ollama on every matrix kind, if the SmolLM2 files hold them only in the feed-forward down matrices | Item 4's agreement reading on Qwen3.5's files |
+| SmolLM2-360M-Instruct's three files against Ollama (cut 2026-11-22, the user's deadline) | Item 4's agreement reading, or a defect only a wider row shows |
+| `BF16` held resident (cut 2026-11-22) | Item 4, whose 2B and 4B files need the memory |
+| A real compressed file generating in Chromium through the page harness (cut 2026-11-22) | Item 5's browser work |
+| K13's speed gates per compressed file, the BF16-resident comparison, and the benchmark against Ollama (cut 2026-11-22) | Item 5's speed bar, which takes the first reading |
+| K3's real-file cross-check against the reference weights (cut 2026-11-22) | A decisive disagreement the agreement reading can't explain |
+| The yield pilot and both fidelity readings (cut 2026-11-22) | The agreement reading's Numerics stop fires |
 
 `guides/learn.md` § Deferred and limits holds item 2's deferrals, each with its trigger.
 
@@ -158,6 +164,24 @@ Learn's practices from item 2's debrief, under the user's ranking of the agent s
 - **Item 15:** the agreement reading is the next sealed read, so its set takes `@orkestrel/study`'s digest after an equality probe on item 2's sealed set; its three Study defects wait for the next Study pass.
 - **Item 10:** not raised. Weights load as a byte copy, and the decoders return fresh arrays. A writer that meets such a need stops and reports, and it goes to the user.
 - **Item 8:** not met; no unit edits `FileSource.read`.
+
+## Today's plan (supersedes § Sequence below)
+
+**The user, 2026-11-22, about 11:40:** "That is wildly too long, we need to have this complete by today, I thought we would have before the agent run. Audit your plans, see where we're wasting time, especially that 7 hour one, sounds like you're over doing it, I'm sure of it, we should be working with small models, not full production large models." The Orchestrator's audit cut the plan to what the exit criterion needs, on the smallest model and tiny fixtures:
+- **The agreement reading runs on SmolLM2-135M-Instruct's three files only** (`q8_0`, `q6_K`, `q4_K_M`), which hold every admitted format (`Q8_0`, `Q6_K`, `Q4_K`, `Q5_0`). The 360M files go to § Deferred.
+- **No pilot run and no fidelity readings.** The fresh set is sized by § Design's formula from item 2's recorded yields on the same model (Ollama's own replies). The planted exponent flip takes every block of `blk.0.attn_q.weight`. The agreement reading reports every disagreement's margin, and the Numerics stop reads it.
+- **`cmp-kernels` and `cmp-layout` become one `opus` unit**, `cmp-core`, which promotes the viability probe's bit-exact `Q8_0` and `Q4_K` kernels and their 29 proofs, adds `Q5_0` and `Q6_K`, and lays the weights out resident. It runs beside `cmp-read`, in its own worktree, and merges `cmp-read`'s fold before the embedding-row decoder. No separate measured bar: the probe read the quantized arm at 0.17 to 0.23 of today's kernel at 1 token.
+- **BF16 stays widened** (§ Deferred, for item 4's memory); K5 holds by construction.
+- **Hosts:** tiny compressed fixtures' strict digests on the serial executor, Node workers, and Chromium workers, through the existing `src:browser` project (K6). The real file in Chromium goes to item 5 with the page harness.
+- **Speed (K13), the real-file cross-check (K3):** to § Deferred. The existing gates' code paths are unchanged.
+- **Engines:** Sonnet for closed-shape units, Opus for `cmp-core` alone; consultations only for a blocking decision.
+
+**The order, today:**
+1. **Now, in parallel:** the agreement instrument's last round, then its commit and the re-pins (main checkout); `cmp-read` (worktree); `cmp-core` (worktree); the contract review (read-only).
+2. **After the instrument commits:** `cmp-seal` (`builder`, main checkout): the fresh 135M set drawn and sized, item 15's equality probe, the seal committed and tagged, then Ollama's recording on the three files (a short solo ticket, before 19:00).
+3. **The folds:** `cmp-read`'s, then `cmp-core`'s, each gated by a `verifier` in the main checkout.
+4. **`cmp-agree`** (`builder` writes, `verifier` runs): learn's answers on the three files on 15 workers, the planted controls (flipped copy, one-position shift, nibble swap on `q4_K_M`, `Q6_K` fault on `q6_K`), custody (K11), K9 on Node, and a consumer reply through `createAgent` on the `q4_K_M` file; then the score (K10, K14).
+5. **The close:** the guide pass, one `orkestrel-falsify` round on the kept claims, and the `verifier`'s gates. Lane tickets wait out 19:00–21:30.
 
 ## Sequence
 
