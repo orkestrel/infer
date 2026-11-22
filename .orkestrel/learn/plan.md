@@ -133,6 +133,7 @@ Each item is owned by learn unless named.
 | SmolLM2-360M-Instruct's three files against Ollama (cut 2026-11-22, the user's deadline) | Item 4's agreement reading, or a defect only a wider row shows |
 | `BF16` held resident (cut 2026-11-22). The contract already names it (`THREAD_OPCODES.multiplyBF16`, `ACTIVATION_FORMATS.BF16`, `WeightFormat`'s `BF16`), unreachable today: both executors refuse a `BF16` command (lane B's F3) | Item 4, whose 2B and 4B files need the memory |
 | `cmp-kernels`' measured bar: each built kernel at 1 and 64 tokens against today's kernel on widened weights; `Q5_0` and `Q6_K` untimed (cut 2026-11-22; lane A's claim 15) | Item 5's speed bar, or a compressed file decoding slower than its widened base |
+| `orkestrel-harden`'s release chain in a fresh clone and its `discovery.ts` completion audit, which § Sequence step 12 named and § Today's plan dropped (cut 2026-11-22; debrief D45) | Learn's next release visit, or the first item that publishes |
 | A sealed second draw for the agreement's repair round (cut 2026-11-22; lane A's A2) | A stratum falls short or below the bar, when a repair round would draw fresh |
 | Matching Ollama's AVX2 `Q8_0` activation rounding, and the agreement reader's byte match of zero-byte special tokens (the Numerics ruling) | A decisive disagreement, or item 4's files show the same pattern |
 | A real compressed file generating in Chromium through the page harness (cut 2026-11-22) | Item 5's browser work |

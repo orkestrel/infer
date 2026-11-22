@@ -40,7 +40,6 @@
 | 2026-11-22 | Consultation on how `cmp-types` through `cmp-layout` land: two contracts on a worktree's branch, each folded with its consumers; eight changes, no user decision | `planner`, Claude Fable 5.2 (read-only consultation) | `plan.md` § Practices, § Sequence; `designs/compressed.md` |
 | 2026-11-22 | `cmp-instrument` third round: the committed replay, the loader repair, claim 3 | `opus`, Claude Opus 5.5 | `c9cccac` |
 | 2026-11-22 | `cmp-instrument-closure`: claim 3 closed, the replay and the loader checked | `reviewer`, Claude Sonnet 5.5 | `c9cccac` |
-| 2026-11-22 | Consultation on how the source units land | `planner`, Claude Fable 5.2 (read-only consultation) | `plan.md` § Practices |
 | 2026-11-22 | `cmp-types`: the reading and execution contracts | `opus`, Claude Opus 5.5 (worktree) | `549dd99`, `edeb608` |
 | 2026-11-22 | `cmp-types-review`: nine claims confirmed, F1 to `cmp-read` | `reviewer`, Claude Sonnet 5.5 | `549dd99` |
 | 2026-11-22 | `cmp-pilot-build`: the faulted-copy writer and the reader; the pilot cancelled | `opus`, Claude Opus 5.5 | scratch only |
