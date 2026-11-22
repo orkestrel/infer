@@ -1,0 +1,88 @@
+{
+	"name": "sealed-135m-q4km",
+	"agent": "dist/src/core/index.js",
+	"subject": "dist/src/core/index.js",
+	"roots": [
+		".",
+		"node_modules/@orkestrel/agent",
+		"node_modules/@orkestrel/ollama",
+		"node_modules/@orkestrel/study",
+		"node_modules/@orkestrel/abort",
+		"node_modules/@orkestrel/budget",
+		"node_modules/@orkestrel/codec",
+		"node_modules/@orkestrel/contract",
+		"node_modules/@orkestrel/database",
+		"node_modules/@orkestrel/emitter",
+		"node_modules/@orkestrel/process",
+		"node_modules/@orkestrel/queue",
+		"node_modules/@orkestrel/timeout",
+		"node_modules/@orkestrel/tool",
+		"node_modules/@orkestrel/workflow",
+		"node_modules/@orkestrel/workspace",
+		"node_modules/@orkestrel/ndjson",
+		"node_modules/@orkestrel/indexeddb",
+		"node_modules/@orkestrel/sqlite"
+	],
+	"provider": {
+		"entry": "node_modules/@orkestrel/ollama/dist/src/core/index.js",
+		"url": "http://127.0.0.1:11441",
+		"model": "sealed-smollm2:135m-instruct-q4_K_M",
+		"digest": {
+			"model": "dbf797e1c75b7fef1a003984c21903e8aabb77e093eb3727cb9687bc0df49a6a"
+		}
+	},
+	"room": {
+		"context": 2048,
+		"output": 64,
+		"safety": 16,
+		"think": false
+	},
+	"settings": {
+		"store": "tmp/ref/ollama-smollm2/store",
+		"digest": "8030f04528538d47bda434f6f0bdf3952c40a58123e4d5e755332f23731a8684",
+		"limit": 2048,
+		"predict": 32,
+		"reply": 64,
+		"flip": {
+			"tensor": "output_norm.weight",
+			"element": 25,
+			"bit": 26
+		},
+		"metadata": {
+			"calls": 64,
+			"bytes": 67108864,
+			"duration": 600000
+		}
+	},
+	"bounds": {
+		"request": {
+			"duration": 600000,
+			"calls": 1,
+			"tokens": 2032,
+			"bytes": 16777216
+		},
+		"goal": {
+			"duration": 1800000,
+			"calls": 64,
+			"tokens": 65536,
+			"bytes": 268435456
+		},
+		"trial": {
+			"duration": 3600000,
+			"calls": 256,
+			"tokens": 262144,
+			"bytes": 1073741824
+		},
+		"series": {
+			"duration": 86400000,
+			"calls": 1048576,
+			"tokens": 1073741824,
+			"bytes": 1099511627776
+		}
+	},
+	"record": {
+		"duration": 3600000,
+		"calls": 64,
+		"bytes": 268435456
+	}
+}

@@ -1,0 +1,15 @@
+{
+	"id": "sealed-083",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The rows run one after another, because a statechart's rows drive one entity and a parallel run would have them arranging over each other. The run stops at the first row that fails, and the row's name opens the message — a table runs under one test name, so a bare assertion message never says which row produced it. A builder that refuses stops the run the same way and its row's name opens that message too, because a fixture is built under the same test name its phases run under."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

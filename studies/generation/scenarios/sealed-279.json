@@ -1,0 +1,15 @@
+{
+	"id": "sealed-279",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "7 x 5 = 35\n7 x 6 = 42\n7 x 7 = 49\n7 x 8 = 56\n7 x 9 ="
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

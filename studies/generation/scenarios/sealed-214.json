@@ -1,0 +1,15 @@
+{
+	"id": "sealed-214",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Quand l’été arrive en Provence, les champs de lavande se couvrent d’un tapis violet qui attire des"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

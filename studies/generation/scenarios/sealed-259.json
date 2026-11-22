@@ -1,0 +1,15 @@
+{
+	"id": "sealed-259",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Keyboard shortcuts: ⌘ + C copies, ⌘ + V pastes, ⌥ + ⇧ + K opens the symbol panel, and ⌃ + ⌘ + Space"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

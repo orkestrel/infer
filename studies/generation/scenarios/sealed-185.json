@@ -1,0 +1,15 @@
+{
+	"id": "sealed-185",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Budapest két részből áll, a hegyes Budából és a síkságon fekvő Pestből, amelyeket a Duna választ el, és a hidak"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

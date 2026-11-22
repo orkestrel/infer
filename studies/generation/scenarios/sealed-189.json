@@ -1,0 +1,15 @@
+{
+	"id": "sealed-189",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Distance covered: 12,5 km in 1 h 40 min, i.e. ≈ 7,5 km/h, which is ≥ the average pace we"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

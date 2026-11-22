@@ -1,0 +1,15 @@
+{
+	"id": "sealed-213",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Together these bound pathological or hostile input (deeply nested blockquotes, runaway emphasis, adversarially deep ASTs) so no parsing, projecting, or writing function can ever exhaust the call stack."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

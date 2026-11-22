@@ -1,0 +1,15 @@
+{
+	"id": "sealed-141",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The guard recognizes the self-brand across installed copies and module formats, including subclasses with a different name. It rejects a transparent proxy and validates the declared code and optional context. Context admits class instances and callable objects."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

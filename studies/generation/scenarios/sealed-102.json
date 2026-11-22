@@ -1,0 +1,15 @@
+{
+	"id": "sealed-102",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Cuando llegamos a Oaxaca, lo primero que hicimos fue probar el mole negro que preparaba la señora Rosario en su"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

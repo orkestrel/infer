@@ -1,0 +1,15 @@
+{
+	"id": "sealed-121",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name             | Kind     | Signature                                                                                           | Summary                                                                                                                           |\n| ---------------- | -------- | --------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |\n| `ProgramError`   | class    | `new (code: ProgramErrorCode, message: string, context?: unknown, cause?: unknown) => ProgramError` | Reports a coded programmer error thrown by the program layer, carrying a machine-readable code and an optional context and cause. |\n| `isProgramError` | function | `(value: unknown) => value is ProgramError`                                                         | Determines whether a caught value is a `ProgramError`.                                                                            |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

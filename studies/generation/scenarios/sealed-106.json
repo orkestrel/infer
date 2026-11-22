@@ -1,0 +1,15 @@
+{
+	"id": "sealed-106",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The rejection is the point. A suite that swallowed the block would leave the next test reading the previous test's records through a database that reports itself deleted, so the connection holding it open is handed back to the caller that owns it."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

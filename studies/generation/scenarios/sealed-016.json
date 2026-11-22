@@ -1,0 +1,15 @@
+{
+	"id": "sealed-016",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Le château de Chambord, bâti à la demande de François Ier, compte plus de quatre cents pièces et un escalier à double"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

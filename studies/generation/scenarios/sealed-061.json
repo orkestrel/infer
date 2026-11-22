@@ -1,0 +1,15 @@
+{
+	"id": "sealed-061",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name                   | Kind     | Signature                                                         | Summary                                                                       |\n| ---------------------- | -------- | ----------------------------------------------------------------- | ----------------------------------------------------------------------------- |\n| `ProbeError`           | class    | `new (message: string, options: ProbeErrorOptions) => ProbeError` | Reports one probe failure under stable ownership and condition axes.          |\n| `isProbeError`         | function | `(value: unknown) => value is ProbeError`                         | Checks whether an unknown value is a `ProbeError`.                            |\n| `createDestroyedError` | function | `(subject: string) => ProbeError`                                 | Creates the failure raised when an instrument is used after it was torn down. |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

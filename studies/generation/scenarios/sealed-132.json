@@ -1,0 +1,15 @@
+{
+	"id": "sealed-132",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Install the package in the consumer workspace, then run the study executable from that workspace. The selected declaration lives at studies/<name>/study.json, and its declared rubric path resolves inside that same directory. Its driver field selects a bundle at studies/<driver>/ containing scenarios/<scenario>.json, profiles/<profile>.json, and the adapter module index.ts. Several declarations can share one driver bundle while each keeps its own rubric. The profile defaults to local. JSON declarations use the public definition, scenario, profile, and rubric contracts."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

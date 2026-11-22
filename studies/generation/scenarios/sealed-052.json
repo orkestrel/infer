@@ -1,0 +1,15 @@
+{
+	"id": "sealed-052",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "69, 82, 95, 108, 121, 134,"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

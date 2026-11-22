@@ -1,0 +1,15 @@
+{
+	"id": "sealed-068",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Formula check: E = mc², a² + b² = c², and for every integer n ≥ 1 the sum 1 + 2 + … + n equals n(n + 1)/2, so"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

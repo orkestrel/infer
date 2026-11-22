@@ -1,0 +1,15 @@
+{
+	"id": "sealed-187",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Öğretmenimiz yarın sınıfa getirmemiz gereken kitapların listesini tahtaya yazdı, fakat bazı öğrenciler"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

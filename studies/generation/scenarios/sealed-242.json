@@ -1,0 +1,15 @@
+{
+	"id": "sealed-242",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Wie in Utrecht wil wonen, moet er rekening mee houden dat de huurprijzen flink zijn gestegen, waardoor veel studenten uitwijken naar dorpen als Zeist en Vleuten, waar ze financiële"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "sealed-136",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createWorkspace } from '@orkestrel/workspace'\n\nconst workspace = createWorkspace({ id: 'project' })\nworkspace.write({ 'old.ts': 'body', 'draft.md': 'notes' })\n\nworkspace.move('old.ts', 'src/new.ts') // true\nworkspace.move({ 'draft.md': 'docs/draft.md' }) // true — a mapping batch\nworkspace.move('ghost.ts', 'x.ts') // false — nothing to re-key\n\nworkspace.snapshot() // { id: 'project', files: [ … ] } — plain, serializable\n\nworkspace.remove('src/new.ts') // true\nworkspace.remove(['docs/draft.md', 'ghost.ts']) // false — 'ghost.ts' was never there\nworkspace.clear() // empties the workspace and emits clear"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

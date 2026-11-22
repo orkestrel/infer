@@ -1,0 +1,15 @@
+{
+	"id": "sealed-161",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { matchesFilter } from '@orkestrel/table'\nimport type { BetweenFilter, TextColumn } from '@orkestrel/table'\n\nconst when: TextColumn = { cell: 'text', key: 'when', label: 'Signed up' }\nconst range: BetweenFilter = {\n\tcolumn: 'when',\n\toperator: 'between',\n\tminimum: '2026-01-01',\n\tmaximum: '2026-06-30',\n}\n\nmatchesFilter(when, '2026-03-14', range) // true\nmatchesFilter(when, '2025-12-31', range) // false"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

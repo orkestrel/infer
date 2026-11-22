@@ -1,0 +1,15 @@
+{
+	"id": "sealed-228",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Stage   | Does                                                                     |\n| ------- | ------------------------------------------------------------------------ |\n| `draft` | Assembles the artifacts the selected groups cover, and applies overrides |\n| `gate`  | Measures the blueprint, its overrides, and the drafted artifacts         |\n| `pin`   | Gives the plan its content identity                                      |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

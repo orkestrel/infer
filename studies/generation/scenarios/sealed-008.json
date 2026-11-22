@@ -1,0 +1,15 @@
+{
+	"id": "sealed-008",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Quando a avó contava histórias à beira da lareira, todos os netos ficavam em silêncio, porque ninguém queria perder o"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

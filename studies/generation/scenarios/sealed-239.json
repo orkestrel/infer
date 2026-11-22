@@ -1,0 +1,15 @@
+{
+	"id": "sealed-239",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Whatever the projection emits, markdown can write it and re-read it as the same tree. That is why the projection normalizes rather than translates literally — whitespace collapsed, edges trimmed, a blank paragraph dropped, a hard break kept only where a line can end, an emphasis's padding moved outside its markers: a shape markdown cannot write back is a shape this projection has no business producing. The law is proved over a corpus with one entry per construct the projection can emit, and again over the whole corpus concatenated into one document."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "sealed-138",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Im Herbst färben sich die Blätter der Buchen im Schwarzwald rot und golden, und die Wanderer"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

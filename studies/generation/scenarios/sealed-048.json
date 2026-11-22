@@ -1,0 +1,15 @@
+{
+	"id": "sealed-048",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Method     | Summary                                                                          |\n| ---------- | -------------------------------------------------------------------------------- |\n| `driver`   | Constructs the consumer's driver over admitted module namespaces.                |\n| `grade`    | Judges retained evidence without changing the executed trajectory.               |\n| `progress` | Reads one listed goal's complete evidence into the adapter's own progress value. |\n| `validate` | Checks domain declarations before loading a selected agent, subject or provider. |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

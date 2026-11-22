@@ -1,0 +1,15 @@
+{
+	"id": "sealed-097",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Ieri sera siamo andati in una trattoria di Trastevere dove il cameriere ci ha consigliato i carciofi alla giudia e, siccome era già tardi, un"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

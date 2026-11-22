@@ -1,0 +1,15 @@
+{
+	"id": "sealed-034",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Native disabled controls, including disabled fieldsets with their first-legend exception, exclude a mounted field when every control in its group is disabled. A partially disabled choice group reads its enabled controls. Declared and observable application disables retain their logical authority. The binding reverses only its own native exclusion. Repeating disable while the field is already excluded is the core's no-op; it does not acquire a second exclusion lease. A removed population releases the binding's exclusion and retains its answer. Locked values remain logically enabled; text-like controls become readonly, while selections repaint the document's answer on mutation."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

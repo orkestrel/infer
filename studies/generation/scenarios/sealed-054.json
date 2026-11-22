@@ -1,0 +1,15 @@
+{
+	"id": "sealed-054",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Nous avons réservé une table près de la fenêtre, mais le serveur nous a expliqué qu’à cause d’un événement privé"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

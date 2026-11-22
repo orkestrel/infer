@@ -1,0 +1,15 @@
+{
+	"id": "sealed-269",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import type { StudyOllamaReplay, StudyOllamaReplayInterface } from '@orkestrel/study/server'\n\ndeclare const replay: StudyOllamaReplay\ndeclare const response: Response\nreplay.served(response)\nreplay.check()\nreplay.close()\ndeclare const contract: StudyOllamaReplayInterface\ncontract.served(response)\ncontract.check()\ncontract.close()"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

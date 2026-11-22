@@ -1,0 +1,15 @@
+{
+	"id": "sealed-158",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Wczoraj wieczorem wybraliśmy się nad Wisłę, gdzie rodziny z dziećmi grillowały kiełbaski i słuchały muzyki, a"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

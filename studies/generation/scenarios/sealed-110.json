@@ -1,0 +1,15 @@
+{
+	"id": "sealed-110",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Nasza babcia piecze najlepsze pierogi z jagodami, które podaje ze słodką śmietaną i odrobiną cukru, a każdy"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

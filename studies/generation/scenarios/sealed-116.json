@@ -1,0 +1,15 @@
+{
+	"id": "sealed-116",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "La città di Venezia è costruita su più di cento piccole isole collegate da ponti, e i vaporetti"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

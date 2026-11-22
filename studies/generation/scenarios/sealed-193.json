@@ -1,0 +1,15 @@
+{
+	"id": "sealed-193",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import type { DatabaseInterface } from '@orkestrel/database'\nimport type { DefinitionStoreInterface } from '@orkestrel/toolbox'\nimport { createMemoryDriver } from '@orkestrel/database'\nimport { DatabaseResolver } from '@orkestrel/toolbox'\n\ndeclare const database: DatabaseInterface\ndeclare const store: DefinitionStoreInterface\n\nconst resolver = new DatabaseResolver(new Map(), { memory: createMemoryDriver }, undefined, store)\nresolver.has('shop')\nresolver.set('shop', database)\nresolver.get('shop')\nresolver.delete('shop')\nawait resolver.resolve('shop')"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

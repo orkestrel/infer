@@ -1,0 +1,15 @@
+{
+	"id": "sealed-245",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Café menu: Crème brûlée 6,50 €, Tarte Tatin 5,80 €, Café noisette 2,20 €, Thé à la menthe 3,00 €, and our"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

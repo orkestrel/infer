@@ -1,0 +1,15 @@
+{
+	"id": "sealed-262",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createTimeout } from '@orkestrel/timeout'\n\nasync function fetchWithDeadline(url: string, ms: number): Promise<Response> {\n\tconst timeout = createTimeout({ ms })\n\ttimeout.start()\n\n\ttry {\n\t\treturn await fetch(url, { signal: timeout.signal })\n\t} finally {\n\t\ttimeout.clear() // cancels the still-armed deadline when the fetch won the race\n\t}\n}"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

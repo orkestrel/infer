@@ -1,0 +1,15 @@
+{
+	"id": "sealed-162",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "İstanbul’da vapurla Kadıköy’den Karaköy’e geçmek yaklaşık yirmi dakika sürer, ve yolcular simit yiyip martılara"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

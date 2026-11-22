@@ -1,0 +1,15 @@
+{
+	"id": "sealed-055",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Für die Prüfung im Frühjahr müssen die Studierenden mindestens zwölf Übungsaufgaben bearbeiten und außerdem"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

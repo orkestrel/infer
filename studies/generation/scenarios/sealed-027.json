@@ -1,0 +1,15 @@
+{
+	"id": "sealed-027",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The fence that follows ends the duplex's input, waits out a window of the caller's own, and terminates the child only when that window elapses."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

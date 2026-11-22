@@ -1,0 +1,15 @@
+{
+	"id": "sealed-196",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Où est passée la clé de l’appartement ? Je l’avais pourtant laissée sur la commode, à côté du"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

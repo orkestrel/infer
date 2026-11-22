@@ -1,0 +1,15 @@
+{
+	"id": "sealed-222",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Domani mattina andremo al mercato di Porta Palazzo per comprare verdure fresche, formaggi di montagna e, se avremo più tempo, anche qualche"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

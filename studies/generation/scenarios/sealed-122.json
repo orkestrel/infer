@@ -1,0 +1,15 @@
+{
+	"id": "sealed-122",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "¿Podrías decirme a qué hora sale el último autobús hacia Valencia? Mañana tengo que madrugar y no quisiera"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

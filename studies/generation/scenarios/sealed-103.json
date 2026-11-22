@@ -1,0 +1,15 @@
+{
+	"id": "sealed-103",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The rows-read instrument: a recorder wraps a real driver and counts the keys each storage call addresses and the rows it returns or yields. A call log records calls; this counts rows too."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -16,7 +16,9 @@ import type {
 	StudyAgreementContinuation,
 	StudyAgreementDraw,
 	StudyAgreementFlip,
+	StudyAgreementNaming,
 	StudyAgreementSize,
+	StudyAgreementStratumName,
 	StudyConsumerReply,
 	StudyConsumerTurn,
 	StudyGuide,
@@ -29,6 +31,10 @@ import {
 	ArtifactLoader,
 	StudyResultStore,
 	collectStudyEvidence,
+	computeStudyFixtureDigest,
+	encodeStudyJSON,
+	hashStudyBytes,
+	readStudyDeclaration,
 	readStudyResult,
 	resolveStudyInstrument,
 	valueToWire,
@@ -39,7 +45,12 @@ import { readFile, readdir } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
 import * as learn from '@src/core'
-import { StudyGenerationDriver } from '../studies/generation/index.js'
+import {
+	STUDY_SEALED_QUESTIONS,
+	STUDY_SEALED_UNICODE,
+	StudyGenerationDriver,
+	computeStudySetDigest,
+} from '../studies/generation/index.js'
 import { buildTinyChatBase, collectGeneration } from './setup.js'
 import {
 	INSTRUCT_BASE_DIGEST,
@@ -103,6 +114,149 @@ export const STUDY_AGREEMENT_FIGURES: Readonly<Record<string, number>> = Object.
 	whitespace: 406,
 	long: 403,
 })
+
+/** Holds the seed the fresh SmolLM2-135M-Instruct set was drawn under, the date it was sealed. */
+export const STUDY_SEALED_SEED = 20_261_122
+
+/**
+ * Holds each stratum's size in the fresh set: the plan's formula over item 2's recorded yields
+ * (`.orkestrel/learn/plan.md` § Design, "Sizing the fresh sets"), with the non-ASCII stratum capped at
+ * 86 main and 60 reserve where the formula reads 342, for the day's deadline.
+ */
+export const STUDY_SEALED_SIZES: Readonly<Record<StudyAgreementStratumName, StudyAgreementSize>> =
+	Object.freeze({
+		prose: { main: 22, reserve: 3 },
+		code: { main: 19, reserve: 5 },
+		digits: { main: 15, reserve: 3 },
+		unicode: { main: 86, reserve: 60 },
+		chat: { main: 19, reserve: 3 },
+		whitespace: { main: 19, reserve: 8 },
+		long: { main: 17, reserve: 3 },
+	})
+
+/** Holds how many of each stratum's first main scenarios, in id order, the control subset reads. */
+export const STUDY_SEALED_SUBSET = 4
+
+/** Holds the fresh set's scenario prefix and study directory. */
+export const STUDY_SEALED_NAMING: StudyAgreementNaming = Object.freeze({
+	prefix: 'sealed',
+	directory: 'sealed',
+})
+
+/**
+ * Holds the three Ollama files of SmolLM2-135M-Instruct the fresh set is recorded on, each with its
+ * profile, the model its dedicated store serves, the blob's SHA-256 the registry names (read by the
+ * census, 2026-11-22), and the model's inventory digest the store creates from that blob.
+ */
+export const STUDY_SEALED_FILES: Readonly<
+	Record<
+		string,
+		{
+			readonly profile: string
+			readonly model: string
+			readonly blob: string
+			readonly inventory: string
+		}
+	>
+> = Object.freeze({
+	q8: {
+		profile: 'sealed-135m-q8',
+		model: 'sealed-smollm2:135m-instruct-q8_0',
+		blob: '40f7094960b6ede829145d102ca79451b364b27d9d8694d4406e002024cff357',
+		inventory: 'cb86834ad61565072e5149d5e4c1598e63141e0f3792d7745696f99ee3f567e5',
+	},
+	q6k: {
+		profile: 'sealed-135m-q6k',
+		model: 'sealed-smollm2:135m-instruct-q6_K',
+		blob: '69d21ecb0220c0a5558b7a96645ac94d66ef1764bc221fe886d2e3309022420f',
+		inventory: '3cbf0c159e19b5c11740ded4974f66bdcd6062916776122cc232e20ec831251e',
+	},
+	q4km: {
+		profile: 'sealed-135m-q4km',
+		model: 'sealed-smollm2:135m-instruct-q4_K_M',
+		blob: '8030f04528538d47bda434f6f0bdf3952c40a58123e4d5e755332f23731a8684',
+		inventory: 'dbf797e1c75b7fef1a003984c21903e8aabb77e093eb3727cb9687bc0df49a6a',
+	},
+})
+
+/**
+ * Holds the fresh set's seal: Study's fixtures digest and rubric digest of the `sealed` declaration,
+ * and learn's `computeStudySetDigest` over its scenario files and rubric.
+ */
+export const STUDY_SEALED_SEALS: Readonly<Record<string, string>> = Object.freeze({
+	fixtures: 'ec78982dd0b3d6055b6e3dbbcddb9a50b5fd1a10684fd6e90796d739ca2f7770',
+	rubric: '569a30c82185ec7f690364ea7dee012f63487d06a8763f61f045aaf694e9bcfe',
+	files: 'cc2dd8ea26f78f253af8b60749c1568de824cb1171a3e7b927cda77c205ff35c',
+})
+
+/**
+ * Reads the fresh set's three digests from its committed files: Study's fixtures digest and rubric
+ * digest of the `sealed` declaration, and learn's `computeStudySetDigest` over its scenario files
+ * and rubric.
+ * @returns The digests, keyed `fixtures`, `rubric`, and `files`.
+ */
+export async function readStudySealedDigests(): Promise<Readonly<Record<string, string>>> {
+	const declaration = await readStudyDeclaration(WORKSPACE_ROOT, STUDY_SEALED_NAMING.directory)
+	const files = await readStudySetFiles([
+		...declaration.definition.scenarios.map((id) => `studies/generation/scenarios/${id}.json`),
+		`studies/${STUDY_SEALED_NAMING.directory}/rubric.json`,
+	])
+	return {
+		fixtures: computeStudyFixtureDigest(declaration.definition, declaration.fixtures),
+		rubric: hashStudyBytes(encodeStudyJSON(declaration.rubric)),
+		files: computeStudySetDigest(files),
+	}
+}
+
+/**
+ * Reads the prompt each scenario file of a prefix holds, in file-name order.
+ * @param prefix - The scenario prefix, such as `agreement`.
+ * @returns Each scenario's id and its first goal's prompt.
+ */
+export async function readStudyPrompts(
+	prefix: string,
+): Promise<ReadonlyArray<{ readonly id: string; readonly prompt: string }>> {
+	const directory = join(WORKSPACE_ROOT, 'studies', 'generation', 'scenarios')
+	const names = (await readdir(directory))
+		.filter((name) => name.startsWith(`${prefix}-`))
+		.toSorted()
+	return Promise.all(
+		names.map(async (name) => {
+			const value = parseJSON(await readFile(join(directory, name), 'utf8'))
+			const goals = isRecord(value) && Array.isArray(value.goals) ? value.goals : []
+			const input = isRecord(goals[0]) ? goals[0].input : undefined
+			return {
+				id: name.slice(0, -'.json'.length),
+				prompt: isRecord(input) && isString(input.prompt) ? input.prompt : '',
+			}
+		}),
+	)
+}
+
+/**
+ * Builds the fresh set's draw: its seed, sizes, authored lists, naming, control subset, and no
+ * consumer conversations, over an imported base's tokenizer and template.
+ * @param base - The imported base whose tokenizer counts and whose template renders.
+ * @param guides - The guides the draw reads.
+ * @param exclude - The prompts no pool may hold, item 2's.
+ * @returns The draw.
+ */
+export function buildStudySealedDraw(
+	base: Uint8Array,
+	guides: readonly StudyGuide[],
+	exclude: readonly string[],
+): StudyAgreementDraw {
+	return {
+		...buildStudyAgreementDraw(STUDY_SEALED_SEED, base, guides),
+		size: STUDY_SEALED_SIZES.prose,
+		sizes: STUDY_SEALED_SIZES,
+		authored: { unicode: STUDY_SEALED_UNICODE, questions: STUDY_SEALED_QUESTIONS },
+		exclude,
+		naming: STUDY_SEALED_NAMING,
+		consumer: false,
+		subset: STUDY_SEALED_SUBSET,
+	}
+}
 
 /** Holds the fleet guides scaffold installs, which the set's prose, code, whitespace, and long strata draw from. */
 export const STUDY_GUIDES_ROOT = join(

@@ -1,0 +1,15 @@
+{
+	"id": "sealed-263",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import type { DateField } from '@orkestrel/form'\n\nconst start: DateField = {\n\tcontrol: 'date',\n\tname: 'start',\n\tlabel: 'Start date',\n\trule: { minimum: '2026-01-01', maximum: '2026-12-31' },\n}"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

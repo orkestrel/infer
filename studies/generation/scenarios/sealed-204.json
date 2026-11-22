@@ -1,0 +1,15 @@
+{
+	"id": "sealed-204",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Mùa mưa ở miền Nam thường bắt đầu vào tháng Năm, khi những cơn mưa rào bất chợt làm ngập các con đường và"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

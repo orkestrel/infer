@@ -1,0 +1,15 @@
+{
+	"id": "sealed-134",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Method   | Summary                                                             |\n| -------- | ------------------------------------------------------------------- |\n| `check`  | Refuses a latched failure or cancellation.                          |\n| `close`  | Closes admission and cancels retained replay responses.             |\n| `served` | Reports whether this replay answered a response from the recording. |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

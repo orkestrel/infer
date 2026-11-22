@@ -1,0 +1,15 @@
+{
+	"id": "sealed-240",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Moje sestra se přestěhovala do Brna, protože tam našla práci v malé softwarové firmě, která se zabývá"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "sealed-112",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Los niños construyeron un castillo de arena tan grande que los turistas se detenían a fotografiarlo antes de que la"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

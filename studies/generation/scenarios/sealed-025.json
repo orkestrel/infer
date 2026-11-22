@@ -1,0 +1,15 @@
+{
+	"id": "sealed-025",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { parseStudyCheck } from '@orkestrel/study/server'\n\ndeclare const stdout: string\nconst reply = parseStudyCheck(JSON.parse(stdout))\nparseStudyCheck({ fingerprint: 'a'.repeat(64) }) // undefined"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

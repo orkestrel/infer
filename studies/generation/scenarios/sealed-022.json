@@ -1,0 +1,15 @@
+{
+	"id": "sealed-022",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Dün akşam arkadaşlarımla birlikte eski mahalledeki küçük bir lokantaya gittik; mercimek çorbası ve ızgara köfte sipariş ettik, ama"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

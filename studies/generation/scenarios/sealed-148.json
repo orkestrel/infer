@@ -1,0 +1,15 @@
+{
+	"id": "sealed-148",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "<|im_start|>system\nYou are a concise assistant. Answer in one or two sentences.<|im_end|>\n<|im_start|>user\nWhat is the boiling point of water in Celsius?<|im_end|>\n<|im_start|>assistant\n"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

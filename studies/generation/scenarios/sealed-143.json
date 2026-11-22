@@ -1,0 +1,15 @@
+{
+	"id": "sealed-143",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Hà Nội nổi tiếng với những con phố cổ nhộn nhịp, nơi người dân bán hoa quả, bún chả và cà phê trứng cho du khách"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

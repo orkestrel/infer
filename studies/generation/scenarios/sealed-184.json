@@ -1,0 +1,15 @@
+{
+	"id": "sealed-184",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createWorkflowTool } from '@orkestrel/toolbox'\nimport {\n\tcreateMemoryWorkflowStore,\n\tcreateWorkflowRunner,\n\tcreateRestoredWorkflow,\n} from '@orkestrel/workflow'\nimport type { WorkflowDefinition } from '@orkestrel/workflow'\n\nconst definition: WorkflowDefinition = {\n\tid: 'ingest',\n\tname: 'Ingest',\n\tphases: [{ id: 'load', name: 'Load', tasks: [{ id: 'read', name: 'Read' }] }],\n}\nconst store = createMemoryWorkflowStore()\nconst runner = createWorkflowRunner()\nconst tool = createWorkflowTool(definition, runner, { store })\n\nconst summary = await tool.execute({}, { signal: new AbortController().signal }) // native runner checkpoints through `store`\n// summary: { status: 'completed', count: 1, durable: true }\nconst snapshot = await store.get('ingest')\nconst restored = snapshot === undefined ? undefined : createRestoredWorkflow(snapshot)\nrestored?.status // 'completed' — the persisted run, rebuilt from its own snapshot"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

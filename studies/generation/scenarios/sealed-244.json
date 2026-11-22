@@ -1,0 +1,15 @@
+{
+	"id": "sealed-244",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Il treno regionale per Firenze parte dal binario quattro con dieci minuti di ritardo, perché un guasto alla linea elettrica ha reso più lenta la"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "sealed-192",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Name the wait in every case. The description is what the timeout message carries, and a wait nobody described times out saying nothing about what failed."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

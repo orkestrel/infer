@@ -1,0 +1,15 @@
+{
+	"id": "sealed-082",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Talvella Lapissa yö on pitkä ja pimeä, mutta revontulet värittävät taivaan vihreäksi ja turistit tulevat katsomaan"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

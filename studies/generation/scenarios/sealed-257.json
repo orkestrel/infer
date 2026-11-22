@@ -1,0 +1,15 @@
+{
+	"id": "sealed-257",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { StudyTaskWorker } from '@orkestrel/study/server'\n\n// Inside a child forked with an IPC channel, answer its one request and exit.\nawait new StudyTaskWorker().execute()"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

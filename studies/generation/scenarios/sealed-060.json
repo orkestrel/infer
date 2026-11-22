@@ -1,0 +1,15 @@
+{
+	"id": "sealed-060",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The transport owns its configuration before validation and snapshots each outbound URL, settings, headers, and request correlation before awaiting admission. Later caller mutation cannot change the admitted request. Cancellation signals, the timing callback, and the optional fetch collaborator retain their live identity."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

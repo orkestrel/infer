@@ -1,0 +1,15 @@
+{
+	"id": "sealed-063",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Per fare un buon ragù alla bolognese ci vogliono almeno tre ore di cottura lenta, con carne macinata, sedano, carota e"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

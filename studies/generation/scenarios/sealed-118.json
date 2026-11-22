@@ -1,0 +1,15 @@
+{
+	"id": "sealed-118",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "No Brasil, o café da manhã costuma incluir pão de queijo, frutas tropicais e, em algumas regiões, tapioca recheada com"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

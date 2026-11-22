@@ -1,0 +1,15 @@
+{
+	"id": "sealed-021",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Pour préparer une ratatouille réussie, il faut d’abord faire revenir les aubergines dans un peu d’huile d’olive avant de"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

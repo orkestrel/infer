@@ -1,0 +1,15 @@
+{
+	"id": "sealed-014",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "København er kendt for sine cykelstier, og om morgenen cykler tusindvis af mennesker over broerne mens solen"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

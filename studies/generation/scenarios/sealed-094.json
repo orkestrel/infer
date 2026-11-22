@@ -1,0 +1,15 @@
+{
+	"id": "sealed-094",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import type { EditorField } from '@orkestrel/form'\n\nconst bio: EditorField = {\n\tcontrol: 'editor',\n\tname: 'bio',\n\tlabel: 'About you',\n\trule: { maximum: 500 },\n}"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

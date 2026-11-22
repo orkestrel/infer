@@ -1,0 +1,15 @@
+{
+	"id": "sealed-220",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "const gates = createLogicalDefinition('batch-gates', 'Batch gates', [\n\tcreateRule(\n\t\t'portfolio-cap',\n\t\t[createAtom(['aggregate', 'sums', 'total'], 'above', 20_000_000)],\n\t\tcreateAtom('limited', 'equals', true),\n\t),\n])\n\nconst aggregate = buildAggregateDefinition(['total'], { gates })"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "sealed-080",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { readArtifact } from '@orkestrel/study/server'\n\ndeclare const path: string\nreadArtifact(path).source // the file's captured bytes"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

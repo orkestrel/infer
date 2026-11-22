@@ -1,0 +1,15 @@
+{
+	"id": "sealed-251",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name                   | Kind     | Signature                                                                                                                                   | Summary                                                                                                                                                                |\n| ---------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |\n| `compareValues`        | function | `(left: unknown, right: unknown) => number`                                                                                                 | Compares two arbitrary values under one total order — the comparator behind sorting and the range operators.                                                           |\n| `matchesCondition`     | function | `(row: Row, condition: Condition, scalars?: ReadonlySet<unknown>) => boolean`                                                               | Evaluates one `Condition` against a row — the per-operator predicate.                                                                                                  |\n| `matchesQuery`         | function | `(row: Row, conditions: readonly Condition[], scalars?: ReadonlyArray<ReadonlySet<unknown>>) => boolean`                                    | Folds a row through a list of conditions, joining each by its connector.                                                                                               |\n| `extractOrderKeys`     | function | `(row: Row, order: readonly Order[]) => readonly unknown[]`                                                                                 | Extracts the values an ordering specification compares from one row, one per term.                                                                                     |\n| `compareOrderKeys`     | function | `(left: readonly unknown[], right: readonly unknown[], order: readonly Order[]) => number`                                                  | Compares two rows' order keys under an ordering specification.                                                                                                         |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

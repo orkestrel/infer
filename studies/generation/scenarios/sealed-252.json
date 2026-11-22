@@ -1,0 +1,15 @@
+{
+	"id": "sealed-252",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Depois de três horas de viagem, o comboio chegou finalmente a Coimbra, cidade universitária cujas ruelas estreitas"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

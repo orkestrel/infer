@@ -1,0 +1,15 @@
+{
+	"id": "sealed-225",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Greek letters in physics: α for angular acceleration, β for the speed ratio, γ for the Lorentz factor, Δ for a change, and Σ for"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

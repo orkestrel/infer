@@ -1,0 +1,15 @@
+{
+	"id": "sealed-163",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Trip checklist ✈️: passport 🛂, tickets 🎫, charger 🔌, umbrella ☂️, and don’t forget the"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

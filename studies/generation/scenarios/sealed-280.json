@@ -1,0 +1,15 @@
+{
+	"id": "sealed-280",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Praha je město stověžaté, kde se po úzkých uličkách Malé Strany prochází turisté, zatímco místní spěchají do"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

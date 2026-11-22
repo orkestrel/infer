@@ -1,0 +1,15 @@
+{
+	"id": "sealed-115",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Files carry names in the document and bytes only in the native input. A mismatching document value clears the native selection; a nonempty saved filename never repopulates bytes. Explicit reading of an empty file picker imports an empty list. Display retained filenames separately when an application needs them, and keep upload transport outside the binding. Native range/color defaults and calendar sanitization also remain browser capabilities: a core value the browser cannot represent can display the native empty/default value, and a subsequent read imports that displayed answer."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

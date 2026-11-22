@@ -1,0 +1,15 @@
+{
+	"id": "sealed-261",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import type { StudyProfile, StudyScenario, StudyTrial } from '@orkestrel/study'\nimport { buildStudyExchangeDeclaration } from '@orkestrel/study/server'\n\ndeclare const profile: StudyProfile\ndeclare const trial: StudyTrial\ndeclare const scenario: StudyScenario\nbuildStudyExchangeDeclaration(profile, trial, scenario, false).maintenance // []"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

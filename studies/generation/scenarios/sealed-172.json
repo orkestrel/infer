@@ -1,0 +1,15 @@
+{
+	"id": "sealed-172",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name                | Kind     | Signature                                  | Summary                                                                                                                                |\n| ------------------- | -------- | ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------- |\n| `isTimeoutDuration` | function | `(value: unknown) => value is number`      | Determines whether a value is an integer in the inclusive range from `0` through `MAX_TIMEOUT_MS`, staying total for every input.      |\n| `isTimeoutSignal`   | function | `(value: unknown) => value is AbortSignal` | Determines whether a value is a genuine native `AbortSignal`, staying total for a structural spoof and for a hostile or revoked proxy. |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

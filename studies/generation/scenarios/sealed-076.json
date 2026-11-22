@@ -1,0 +1,15 @@
+{
+	"id": "sealed-076",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "En el mercado de la Boquería, los puestos de frutas ofrecen mangos, chirimoyas y fresas que los vecinos"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

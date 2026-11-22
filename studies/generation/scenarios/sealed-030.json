@@ -1,0 +1,15 @@
+{
+	"id": "sealed-030",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Bunica mea pregătește sarmale în fiecare iarnă, învelind carnea tocată în foi de varză murată și gătindu-le încet, până când"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

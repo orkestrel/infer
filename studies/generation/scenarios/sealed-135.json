@@ -1,0 +1,15 @@
+{
+	"id": "sealed-135",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name                      | Kind     | Signature                                                                                                           | Summary                                                                                           |\n| ------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |\n| `climbRealPath`           | function | `(current: string, pending: readonly string[], depth: number) => string \\| undefined`                               | Climbs from an absolute path to its deepest existing ancestor and resolves it through every link. |\n| `collectIndexed`          | function | `<TResult>(entries: ReadonlyArray<readonly [number, TResult]>) => readonly TResult[]`                               | Places each result at the index its entry names, in a fresh array.                                |\n| `computeDigest`           | function | `(content: string) => string`                                                                                       | Computes the SHA-256 digest of text.                                                              |\n| `computeFileDigest`       | function | `(path: string) => string \\| undefined`                                                                             | Computes the SHA-256 digest of one file's exact bytes.                                            |\n| `computeManifestDigest`   | function | `(entries: readonly HostManifestEntry[], roots: readonly string[], surface: readonly SurfaceCollision[]) => string` | Computes the digest of a vendored host's declared membership.                                     |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

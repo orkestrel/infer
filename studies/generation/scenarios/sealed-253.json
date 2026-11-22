@@ -1,0 +1,15 @@
+{
+	"id": "sealed-253",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Au petit matin, les pêcheurs du port de Concarneau déchargent leurs caisses de sardines pendant que les mouettes"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "sealed-133",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name                 | Kind     | Signature                                               | Summary                                                                                      |\n| -------------------- | -------- | ------------------------------------------------------- | -------------------------------------------------------------------------------------------- |\n| `trimHead`           | function | `(bytes: Uint8Array, limit: number) => Buffer`          | Trims a buffer to at most `limit` leading bytes without splitting a UTF-8 sequence.          |\n| `trimTail`           | function | `(bytes: Uint8Array, limit: number) => Buffer`          | Trims a buffer to at most `limit` trailing bytes without splitting a UTF-8 sequence.         |\n| `captureChunk`       | function | `(chunk: unknown, room: number) => Buffer \\| undefined` | Bounds one delivered stream chunk to the bytes a capture still has room for.                 |\n| `buildExecuteResult` | function | `(input: ExecuteInput) => ExecuteResult`                | Builds one settled `ExecuteResult` from a completed run's captured bytes and terminal facts. |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

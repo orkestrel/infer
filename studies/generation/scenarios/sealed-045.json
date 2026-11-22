@@ -1,0 +1,15 @@
+{
+	"id": "sealed-045",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "For a reset button behind a confirmation gate, let the gate hold the arming click back. The field stays untouched until the confirming click resets the form or focus moves on."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

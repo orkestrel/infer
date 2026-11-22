@@ -1,0 +1,15 @@
+{
+	"id": "sealed-101",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import {\n\tcreateDatabaseTerminalStore,\n\tcreateMemoryTerminalStore,\n\tcreateTerminalManager,\n} from '@orkestrel/terminal'\n\nconst memory = createMemoryTerminalStore()\nawait memory.set({ id: 'agent', timeout: 30_000 }) // keyed by the snapshot's own id\nawait memory.get('agent') // { id: 'agent', timeout: 30_000 }\nawait memory.delete('agent') // an absent id is a no-op\n\nconst database = createDatabaseTerminalStore() // an in-memory @orkestrel/database driver by default\nawait database.set({ id: 'agent', timeout: 30_000 })\nawait database.get('agent') // narrowed back from the opaque JSON column on read\n\ncreateTerminalManager({ store: database })"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

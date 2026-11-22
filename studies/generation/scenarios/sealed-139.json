@@ -1,0 +1,15 @@
+{
+	"id": "sealed-139",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createFormBinding } from '@orkestrel/form/browser'\n\nconst binding = createFormBinding(element, model, { defer: true })\nwindow.addEventListener(\n\t'click',\n\t(event) => {\n\t\tif (!event.composedPath().includes(discard) || gate.armed) return\n\t\tevent.preventDefault()\n\t\tevent.stopImmediatePropagation()\n\t\tgate.arm()\n\t},\n\t{ capture: true },\n)"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

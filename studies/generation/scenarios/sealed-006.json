@@ -1,0 +1,15 @@
+{
+	"id": "sealed-006",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Der Bürgermeister eröffnete gestern die neue Brücke über die Elbe und betonte, dass sie nicht nur den Verkehr,"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "sealed-182",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Method   | Returns                              | Summary                                                                           |\n| -------- | ------------------------------------ | --------------------------------------------------------------------------------- |\n| `save`   | `Promise<void>`                      | Upserts one entry by its `id`, overwriting an entry already stored under that id. |\n| `remove` | `Promise<void>`                      | Drops one finished entry by `id`, doing nothing when the store holds no such id.  |\n| `load`   | `Promise<readonly StoredEntry<…>[]>` | Returns every outstanding entry — the work a restart resumes.                     |\n| `clear`  | `Promise<void>`                      | Empties the store, dropping every outstanding entry.                              |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

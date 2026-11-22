@@ -1,0 +1,15 @@
+{
+	"id": "sealed-107",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Set theory: A ∪ B, A ∩ B, A ⊆ B, ∅ ⊂ A, and x ∈ A implies x ∈ B, while the complement of"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

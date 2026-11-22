@@ -1,0 +1,15 @@
+{
+	"id": "sealed-036",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createGrid } from '@orkestrel/table'\nimport { createTableBinding, readTable } from '@orkestrel/table/browser'\n\nconst element = document.createElement('table')\nelement.setAttribute('data-table-key', 'id')\nelement.innerHTML =\n\t'<caption>People</caption><thead><tr><th data-table-column=\"id\" data-table-cell=\"text\">Reference</th><th data-table-column=\"name\" data-table-cell=\"text\"><button data-table-sort=\"name\">Name</button></th></tr></thead><tbody><tr data-table-key=\"ash\"><td data-table-column=\"name\">Ash</td></tr><tr data-table-key=\"cedar\"><td data-table-column=\"name\">Cedar</td></tr></tbody>'\ndocument.body.append(element)\nconst projection = readTable(element)\nconst grid = createGrid(projection.schema, { rows: projection.rows })\nconst binding = createTableBinding(element, grid)\ngrid.filter.set({ column: 'name', operator: 'contains', text: 'Ash' })\nbinding.refresh()\nelement.tBodies[0]?.rows.length // 1\nbinding.destroy()\nelement.tBodies[0]?.rows.length // 2: restored in core store order\ngrid.destroyed // false\nelement.remove()"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

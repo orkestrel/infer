@@ -1,0 +1,15 @@
+{
+	"id": "sealed-046",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { validateStudyAgentUsage } from '@orkestrel/study'\n\nvalidateStudyAgentUsage({ prompt: 120, completion: 8 }, 'agent') // returns\nvalidateStudyAgentUsage({ prompt: 0, completion: 8 }, 'agent') // throws a FAULT StudyError"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

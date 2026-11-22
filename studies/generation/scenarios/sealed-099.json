@@ -1,0 +1,15 @@
+{
+	"id": "sealed-099",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Method     | Returns                    | Summary                                                                                                                                                                                                                                                                                                                                                                                         |\n| ---------- | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |\n| `sections` | `readonly string[]`        | Lists the `##` heading names, in document order — the non-vacuousness guard for section presence.                                                                                                                                                                                                                                                                                               |\n| `tagline`  | `string \\| undefined`      | Returns the text of the blockquote following the document's H1 — the guide's tagline, or `undefined` when a heading intervenes first.                                                                                                                                                                                                                                                           |\n| `surface`  | `readonly SurfaceSymbol[]` | Lists every `## Surface` identifier + keyword — table rows union H3 entity headings whose trimmed compared inline content is exactly their backticked code-span name. Each row carries its non-empty `Signature` and `Summary` cells, located by exact header text and normalized through the same text reader, when the table has those columns.                                               |\n| `methods`  | `readonly MethodGroup[]`   | Returns one `MethodGroup` per documented behavioral interface in `## Methods`, each row carrying its `Summary` cell.                                                                                                                                                                                                                                                                            |\n| `unnamed`  | `readonly string[]`        | Lists every `## Surface` or `## Methods` row whose first cell carries no code span — the rows `surface` and `methods` skip for want of a name, each entry being the row's cells joined by `\\|`. Such a row reaches neither projection, so no bijection check can report it and this one names it instead. The `## Surface` rows come first, then the `## Methods` rows, each in document order. |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "sealed-205",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The facts about the published artifact. Each is a decision carrying its number, not an omission, and a consumer meets each of them at install time rather than in a build log."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

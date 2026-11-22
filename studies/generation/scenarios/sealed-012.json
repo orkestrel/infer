@@ -1,0 +1,15 @@
+{
+	"id": "sealed-012",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name                     | Kind     | Signature                                                                                                       | Summary                                                                         |\n| ------------------------ | -------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |\n| `planMigration`          | function | `(deployed: readonly TableSchema[], declared: readonly TableSchema[], from?: number, to?: number) => Migration` | Diffs a deployed and a declared table set structurally into a `Migration` plan. |\n| `migrateRows`            | function | `(rows: readonly Row[], steps: readonly MigrationStep[]) => readonly Row[]`                                     | Applies one table's `MigrationStep`s to its rows — a pure row transform.        |\n| `projectMigrationSchema` | function | `(schema: readonly TableSchema[], steps: readonly MigrationStep[]) => readonly TableSchema[]`                   | Projects migration steps sequentially over a canonical validated owned schema.  |\n| `normalizeDriverSchema`  | function | `(value: unknown) => readonly TableSchema[]`                                                                    | Canonicalizes an unknown driver schema into a distinct deeply frozen snapshot.  |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

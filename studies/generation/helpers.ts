@@ -16,6 +16,7 @@ import type {
 	StudyAgreementChoice,
 	StudyAgreementContinuation,
 	StudyAgreementCriterion,
+	StudyAgreementDeclarationOptions,
 	StudyAgreementDraw,
 	StudyAgreementEntry,
 	StudyAgreementFlip,
@@ -25,7 +26,9 @@ import type {
 	StudyAgreementRecording,
 	StudyAgreementReplay,
 	StudyAgreementRows,
+	StudyAgreementSize,
 	StudyAgreementStratum,
+	StudyAgreementStratumName,
 	StudyAgreementSupplement,
 	StudyAgreementSupplementOptions,
 	StudyConsumerDivergence,
@@ -1176,13 +1179,17 @@ export function buildStudyAgreementLong(
  * lines and at most 400 tokens; whitespace takes the first 7 lines of a table of 4 lines or more with
  * a run of three spaces and at most 700 tokens; long takes three shuffled starts per guide. Digits are
  * generated; the non-ASCII and chat strata are authored, the chat prompts rendered by the template.
- * @param draw - The seeded generator, the guides, the tokenizer, the template, and the size.
+ * The draw's `authored` lists replace the non-ASCII and chat lists, and its `exclude` prompts leave
+ * every pool after the shuffles, so neither reads the generator.
+ * @param draw - The seeded generator, the guides, the tokenizer, the template, and the sizes.
  * @returns Each stratum's pool, in draw order.
  * @throws StudyError - Thrown with code `CONFIG` when a pool holds fewer prompts than a stratum draws.
  * @example collectStudyAgreementPools(draw).prose.length // every eligible prose passage
  */
 export function collectStudyAgreementPools(draw: StudyAgreementDraw): StudyAgreementPools {
-	const { random, tokenizer, template, size } = draw
+	const { random, tokenizer, template } = draw
+	const barred = new Set(draw.exclude ?? [])
+	const size = readStudyAgreementSize(draw, 'digits')
 	const guides = shuffleStudyItems(
 		draw.guides
 			.filter((guide) => guide.name.endsWith('.md'))
@@ -1239,43 +1246,75 @@ export function collectStudyAgreementPools(draw: StudyAgreementDraw): StudyAgree
 			.slice(0, 3)
 			.flatMap((start) => buildStudyAgreementLong(lines, start, draw) ?? [])
 	})
-	const chat = shuffleStudyItems(STUDY_AGREEMENT_QUESTIONS, random).map((question, index) =>
-		template.render(
-			index % 2 === 0
-				? [
-						{
-							id: 's',
-							role: 'system',
-							content: STUDY_AGREEMENT_SYSTEMS[index % STUDY_AGREEMENT_SYSTEMS.length] ?? '',
-						},
-						{ id: 'u', role: 'user', content: question },
-					]
-				: [{ id: 'u', role: 'user', content: question }],
-			{ addGenerationPrompt: true },
-		),
+	const chat = shuffleStudyItems(draw.authored?.questions ?? STUDY_AGREEMENT_QUESTIONS, random).map(
+		(question, index) =>
+			template.render(
+				index % 2 === 0
+					? [
+							{
+								id: 's',
+								role: 'system',
+								content: STUDY_AGREEMENT_SYSTEMS[index % STUDY_AGREEMENT_SYSTEMS.length] ?? '',
+							},
+							{ id: 'u', role: 'user', content: question },
+						]
+					: [{ id: 'u', role: 'user', content: question }],
+				{ addGenerationPrompt: true },
+			),
 	)
 	const digits = Array.from({ length: size.main + size.reserve }, (_, position) =>
 		buildStudyAgreementDigits(position, random),
 	)
-	const unicode = shuffleStudyItems(STUDY_AGREEMENT_UNICODE, random)
-	const pools = {
-		prose,
-		code,
-		digits,
-		unicode,
-		chat,
-		whitespace,
-		long: shuffleStudyItems(longs, random),
+	const unicode = shuffleStudyItems(draw.authored?.unicode ?? STUDY_AGREEMENT_UNICODE, random)
+	const pools: StudyAgreementPools = {
+		prose: filterStudyAgreementPool(prose, barred),
+		code: filterStudyAgreementPool(code, barred),
+		digits: filterStudyAgreementPool(digits, barred),
+		unicode: filterStudyAgreementPool(unicode, barred),
+		chat: filterStudyAgreementPool(chat, barred),
+		whitespace: filterStudyAgreementPool(whitespace, barred),
+		long: filterStudyAgreementPool(shuffleStudyItems(longs, random), barred),
 	}
-	const short = STUDY_AGREEMENT_STRATA.find(
-		(stratum) => pools[stratum].length < size.main + size.reserve,
-	)
-	if (short !== undefined)
+	const short = STUDY_AGREEMENT_STRATA.find((stratum) => {
+		const wanted = readStudyAgreementSize(draw, stratum)
+		return pools[stratum].length < wanted.main + wanted.reserve
+	})
+	if (short !== undefined) {
+		const wanted = readStudyAgreementSize(draw, short)
 		throw new StudyError(
 			'CONFIG',
-			`The ${short} pool holds ${pools[short].length} prompts where a stratum draws ${size.main + size.reserve}`,
+			`The ${short} pool holds ${pools[short].length} prompts where a stratum draws ${wanted.main + wanted.reserve}`,
 		)
+	}
 	return pools
+}
+
+/**
+ * Reads how many prompts a stratum draws: the draw's size for that stratum when it names one, else its default size.
+ * @param draw - The draw's default size and per-stratum sizes.
+ * @param stratum - The stratum.
+ * @returns The stratum's main and reserve counts.
+ * @example readStudyAgreementSize({ size: { main: 16, reserve: 8 } }, 'prose') // { main: 16, reserve: 8 }
+ */
+export function readStudyAgreementSize(
+	draw: Pick<StudyAgreementDraw, 'size' | 'sizes'>,
+	stratum: StudyAgreementStratumName,
+): StudyAgreementSize {
+	return draw.sizes?.[stratum] ?? draw.size
+}
+
+/**
+ * Filters a pool to the prompts a set may hold: those not in the barred set, in order.
+ * @param prompts - The pool's prompts.
+ * @param barred - The prompts no pool may hold.
+ * @returns The prompts that are not barred.
+ * @example filterStudyAgreementPool(['a', 'b'], new Set(['a'])) // ['b']
+ */
+export function filterStudyAgreementPool(
+	prompts: readonly string[],
+	barred: ReadonlySet<string>,
+): readonly string[] {
+	return prompts.filter((prompt) => !barred.has(prompt))
 }
 
 /**
@@ -1284,28 +1323,38 @@ export function collectStudyAgreementPools(draw: StudyAgreementDraw): StudyAgree
  * Each agreement scenario holds the `ollama` goal with its prompt and the `learn` goal. Each stratum
  * carries its floor, its bar, and its shifted control, anchored on its first main scenario, and a
  * continuation and a read criterion per prompt; each consumer turn carries a divergence and an
- * invariants criterion. Paths are slash-separated from the workspace root.
+ * invariants criterion. Paths are slash-separated from the workspace root. A draw whose `subset` is
+ * set adds, per stratum, `<stratum>-subset` and `<stratum>-subset-shifted` over that many of the
+ * stratum's first main scenarios in id order, with no reserve; a draw whose `consumer` is `false`
+ * returns no consumer file.
  * @param pools - The pools `collectStudyAgreementPools` collected with the same generator.
- * @param draw - The seeded generator, read after the pools, and the size.
+ * @param draw - The seeded generator, read after the pools, and the sizes, naming, and options.
  * @returns The scenario files, then the agreement rubric, then the consumer rubric.
  * @example buildStudyAgreementSet(pools, draw).length // 194 at a main of 16 and a reserve of 8
  */
 export function buildStudyAgreementSet(
 	pools: StudyAgreementPools,
-	draw: Pick<StudyAgreementDraw, 'random' | 'size'>,
+	draw: Pick<StudyAgreementDraw, 'random' | 'size' | 'sizes' | 'naming' | 'consumer' | 'subset'>,
 ): readonly StudySetFile[] {
-	const { random, size } = draw
+	const { random } = draw
+	const prefix = draw.naming?.prefix ?? 'agreement'
+	const directory = draw.naming?.directory ?? 'agreement'
 	const numbered = shuffleStudyItems(
-		STUDY_AGREEMENT_STRATA.flatMap((stratum) =>
-			pools[stratum]
+		STUDY_AGREEMENT_STRATA.flatMap((stratum) => {
+			const size = readStudyAgreementSize(draw, stratum)
+			return pools[stratum]
 				.slice(0, size.main + size.reserve)
-				.map((prompt, index) => ({ stratum, prompt, reserve: index >= size.main })),
-		),
+				.map((prompt, index) => ({ stratum, prompt, reserve: index >= size.main }))
+		}),
 		random,
-	).map((row, index) => ({ ...row, id: `agreement-${String(index + 1).padStart(3, '0')}` }))
-	const conversations = shuffleStudyItems(STUDY_CONSUMER_CONVERSATIONS, random).map(
-		(row, index) => ({ ...row, id: `consumer-${String(index + 1).padStart(2, '0')}` }),
-	)
+	).map((row, index) => ({ ...row, id: `${prefix}-${String(index + 1).padStart(3, '0')}` }))
+	const conversations =
+		draw.consumer === false
+			? []
+			: shuffleStudyItems(STUDY_CONSUMER_CONVERSATIONS, random).map((row, index) => ({
+					...row,
+					id: `consumer-${String(index + 1).padStart(2, '0')}`,
+				}))
 	const agreement = STUDY_AGREEMENT_STRATA.flatMap((stratum) => {
 		const members = numbered.filter((row) => row.stratum === stratum)
 		const main = members
@@ -1329,6 +1378,24 @@ export function buildStudyAgreementSet(
 				critical: criterion.id.endsWith('-bar'),
 				assertion: { stratum, main, reserve, shift: criterion.shift },
 			})),
+			...(draw.subset === undefined
+				? []
+				: [
+						{ id: `${stratum}-subset`, shift: 0 },
+						{ id: `${stratum}-subset-shifted`, shift: 1 },
+					].map((criterion) => ({
+						id: criterion.id,
+						scenario: main[0] ?? '',
+						goal: 'learn',
+						method: 'state',
+						critical: false,
+						assertion: {
+							stratum,
+							main: main.slice(0, draw.subset),
+							reserve: [],
+							shift: criterion.shift,
+						},
+					}))),
 			...buildStudyAgreementCriteria([...main, ...reserve], stratum),
 		]
 	})
@@ -1360,8 +1427,10 @@ export function buildStudyAgreementSet(
 				})),
 			},
 		})),
-		{ path: 'studies/agreement/rubric.json', value: { version: '1', criteria: agreement } },
-		{ path: 'studies/consumer/rubric.json', value: { version: '1', criteria: consumer } },
+		{ path: `studies/${directory}/rubric.json`, value: { version: '1', criteria: agreement } },
+		...(draw.consumer === false
+			? []
+			: [{ path: 'studies/consumer/rubric.json', value: { version: '1', criteria: consumer } }]),
 	]
 }
 
@@ -1429,22 +1498,38 @@ export function buildStudyAgreementSupplement(
 			path: `studies/${options.name}/rubric.json`,
 			value: { version: '1', criteria: buildStudyAgreementCriteria(ids, options.stratum) },
 		},
-		{
-			path: `studies/${options.name}/study.json`,
-			value: {
-				name: options.name,
-				version: '1',
-				question: options.question,
-				purpose: 'mechanism',
-				driver: STUDY_GENERATION_DRIVER,
-				arms: ['learn'],
-				order: [['learn']],
-				scenarios: ids,
-				retries: 0,
-				rubric: 'rubric.json',
-			},
-		},
+		buildStudyAgreementDeclaration({
+			name: options.name,
+			question: options.question,
+			scenarios: ids,
+		}),
 	]
+}
+
+/**
+ * Builds a declaration that runs the `learn` arm alone over a set's scenarios, with one trial per scenario.
+ * @param options - The declaration's name, question, and scenario ids in order.
+ * @returns The declaration file, `studies/<name>/study.json`.
+ * @example buildStudyAgreementDeclaration({ name: 'sealed', question: 'What does Ollama emit?', scenarios: ['sealed-001'] }).path // 'studies/sealed/study.json'
+ */
+export function buildStudyAgreementDeclaration(
+	options: StudyAgreementDeclarationOptions,
+): StudySetFile {
+	return {
+		path: `studies/${options.name}/study.json`,
+		value: {
+			name: options.name,
+			version: '1',
+			question: options.question,
+			purpose: 'mechanism',
+			driver: STUDY_GENERATION_DRIVER,
+			arms: ['learn'],
+			order: [['learn']],
+			scenarios: [...options.scenarios],
+			retries: 0,
+			rubric: 'rubric.json',
+		},
+	}
 }
 
 /**

@@ -1,0 +1,15 @@
+{
+	"id": "sealed-230",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "La profesora explicó que el examen de matemáticas incluiría problemas de álgebra, geometría y, por primera vez,"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

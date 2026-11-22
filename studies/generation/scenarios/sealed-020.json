@@ -1,0 +1,15 @@
+{
+	"id": "sealed-020",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Min morfar plockade varje höst svamp i skogen bakom stugan och torkade den på ett snöre ovanför spisen, så att"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

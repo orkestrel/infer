@@ -1,0 +1,15 @@
+{
+	"id": "sealed-081",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Zimą w Zakopanem śnieg pokrywa wszystkie szczyty Tatr, więc narciarze z całej Polski przyjeżdżają tu, żeby"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

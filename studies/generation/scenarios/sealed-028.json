@@ -1,0 +1,15 @@
+{
+	"id": "sealed-028",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Scoped result | Rating behavior | Program status                                             |\n| ------------- | --------------- | ---------------------------------------------------------- |\n| absent        | line selected   | unchanged                                                  |\n| `eligible`    | line selected   | unchanged                                                  |\n| `ineligible`  | line omitted    | `conditional` when another line rates; otherwise `unrated` |\n| `referral`    | line omitted    | `referral`                                                 |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

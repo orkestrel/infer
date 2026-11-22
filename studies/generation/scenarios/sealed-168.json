@@ -1,0 +1,15 @@
+{
+	"id": "sealed-168",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "El año pasado viajamos a Perú para recorrer el Camino Inca, una experiencia inolvidable que nos enseñó que la"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

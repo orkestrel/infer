@@ -1,0 +1,15 @@
+{
+	"id": "sealed-276",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Mi hermano pequeño aprendió a montar en bicicleta este verano, aunque se cayó tantas veces que mamá le compró"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

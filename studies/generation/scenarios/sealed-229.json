@@ -1,0 +1,15 @@
+{
+	"id": "sealed-229",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Weather this week: ☀️ Monday, ⛅ Tuesday, 🌧️ Wednesday, ❄️ Thursday, and a forecast of 🌈 for"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

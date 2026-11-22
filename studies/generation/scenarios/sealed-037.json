@@ -1,0 +1,15 @@
+{
+	"id": "sealed-037",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import type { StudySealedResult } from '@orkestrel/study/server'\nimport { readStudyExchanges } from '@orkestrel/study/server'\n\ndeclare const result: StudySealedResult\nconst history = await readStudyExchanges(result, 'r1-s1-a1')\nhistory.seal === result.seal.id // true"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

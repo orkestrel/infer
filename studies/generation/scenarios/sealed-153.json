@@ -1,0 +1,15 @@
+{
+	"id": "sealed-153",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name               | Kind      | Signature                                       | Summary                                                                                   |\n| ------------------ | --------- | ----------------------------------------------- | ----------------------------------------------------------------------------------------- |\n| `TimeoutOptions`   | interface | `{ id?, ms, signal? }`                          | Represents the options `createTimeout` and the `Timeout` constructor accept.              |\n| `TimeoutInterface` | interface | `{ id, ms, signal, expired, start(), clear() }` | Represents a controllable deadline exposing a native `AbortSignal` that aborts on expiry. |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

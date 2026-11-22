@@ -1,0 +1,15 @@
+{
+	"id": "sealed-164",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createGuide, createSource, findMissingSymbols } from '@orkestrel/guide'\n\nconst guide = createGuide(\n\t'## Surface\\n\\n| Name | Kind | Signature | Summary |\\n| --- | --- | --- | --- |\\n| `Guide` | class | `new () => Guide` | |',\n)\nconst source = createSource({\n\tfiles: {\n\t\t'src/core/index.ts': \"export * from './Guide.js'\\n\",\n\t\t'src/core/Guide.ts': 'export class Guide {}\\n',\n\t},\n\tmodule: 'src/core',\n})\n\n// Direct declarations, public barrel, and guide surface agree in every direction.\nfindMissingSymbols(source.exports(), source.surface()) // []\nfindMissingSymbols(source.surface(), source.exports()) // []\nfindMissingSymbols(source.surface(), guide.surface()) // []\nfindMissingSymbols(guide.surface(), source.surface()) // []"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

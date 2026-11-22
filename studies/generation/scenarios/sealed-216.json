@@ -1,0 +1,15 @@
+{
+	"id": "sealed-216",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The driver receives a borrowed admission interface and an evidence sink. The concrete engine owns the meter's closing lifecycle. Native workers await parent admission and acknowledge request settlement; each trial runs in a fresh child. Trusted adapters can access native resources, so process supervision is not a sandbox for untrusted code."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

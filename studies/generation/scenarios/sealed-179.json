@@ -1,0 +1,15 @@
+{
+	"id": "sealed-179",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "L’électricité du quartier a été coupée hier soir, et les habitants de l’immeuble se sont retrouvés dans l’escalier avec des"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "sealed-176",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nGive me two ideas for a rainy afternoon.<|im_end|>\n<|im_start|>assistant\n"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

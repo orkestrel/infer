@@ -1,0 +1,15 @@
+{
+	"id": "sealed-041",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Kapadokya’nın peri bacaları binlerce yıl boyunca rüzgâr ve yağmurun aşındırdığı volkanik kayalardan oluşmuştur ve her sabah"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

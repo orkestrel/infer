@@ -1,0 +1,15 @@
+{
+	"id": "sealed-209",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "In Amsterdam rijden de fietsers bijna altijd door, ook als het regent, en wie met de auto komt moet vaak lang zoeken naar één"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

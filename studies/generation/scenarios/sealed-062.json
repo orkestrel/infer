@@ -1,0 +1,15 @@
+{
+	"id": "sealed-062",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name         | Kind     | Signature                                                                                 | Summary                                                                                                         |\n| ------------ | -------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |\n| `belongsTo`  | function | `(column: string, model?: string) => RelationDescriptor`                                  | Builds a `belongs` relation — a foreign key on the owning table points at the related row (single).             |\n| `hasMany`    | function | `(key: string, model?: string) => RelationDescriptor`                                     | Builds a `many` relation — a foreign key on the related table points back at the owning row (array).            |\n| `hasOne`     | function | `(key: string, model?: string) => RelationDescriptor`                                     | Builds a `one` relation — like `hasMany`, but a single related row.                                             |\n| `hasThrough` | function | `(through: string, source: string, target: string, model?: string) => RelationDescriptor` | Builds a `through` relation — a junction table links the two sides (many-to-many).                              |\n| `hasMorph`   | function | `(key: string, tag: string, label: string, model?: string) => RelationDescriptor`         | Builds a `morph` relation — a polymorphic foreign key plus a discriminator column on the related table (array). |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

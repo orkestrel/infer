@@ -1,0 +1,15 @@
+{
+	"id": "sealed-154",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The keys are yours because they are how your own policy correlates each answer. A round asking nothing is refused, because it would seal state no retry could ever satisfy."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

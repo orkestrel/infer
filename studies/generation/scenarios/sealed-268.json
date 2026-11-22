@@ -1,0 +1,15 @@
+{
+	"id": "sealed-268",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Dacă vrei să ajungi la gară înainte de plecarea trenului, ar fi bine să iei un taxi, pentru că autobuzul"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "sealed-009",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Temperature readings: −12 °C at night, +3 °C at noon, ±1 °C accuracy, and the wind chill made it feel like −20 °C until the"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

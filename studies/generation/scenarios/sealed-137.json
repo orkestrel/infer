@@ -1,0 +1,15 @@
+{
+	"id": "sealed-137",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "La bibliothèque municipale de Lyon propose chaque mercredi un atelier de lecture pour les enfants qui"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

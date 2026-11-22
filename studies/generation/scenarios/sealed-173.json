@@ -1,0 +1,15 @@
+{
+	"id": "sealed-173",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import {\n\tbuildContrast,\n\tbuildEscapes,\n\textractStyles,\n\tmount,\n\treadContrast,\n} from '@orkestrel/test/browser'\n\nconst contrast = buildContrast(4.5)\nmount(contrast.root)\nreadContrast(contrast.refused) < 4.5 // true\nreadContrast(contrast.accepted) >= 4.5 // true\ncontrast.root.remove()\n\nconst escapes = buildEscapes('project-stylesheet')\nextractStyles(escapes.root).length // 3\n\n// Throws Error: Contrast control cannot straddle the bar 21\nbuildContrast(21)"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

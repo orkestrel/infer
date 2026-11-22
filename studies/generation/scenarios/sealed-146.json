@@ -1,0 +1,15 @@
+{
+	"id": "sealed-146",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createQueue } from '@orkestrel/queue'\n\nconst queue = createQueue<string, number>({\n\thandler: async (url, { signal }) => (await fetch(url, { signal })).status,\n\tconcurrency: 4, // up to four in flight at once (default 1 = ordered)\n\tretries: 2, // two extra attempts on failure\n\ttimeout: 5_000, // each attempt is bounded to 5s\n})\n\nconst status = await queue.enqueue('https://example.com')"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

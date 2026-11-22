@@ -1,0 +1,15 @@
+{
+	"id": "sealed-256",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Mes grands-parents habitaient un village niché au creux d’une vallée où l’hiver, la neige recouvrait toutes les"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

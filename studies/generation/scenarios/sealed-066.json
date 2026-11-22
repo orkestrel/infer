@@ -1,0 +1,15 @@
+{
+	"id": "sealed-066",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Chemical notes: H₂O boils at 100 °C, CO₂ is a gas, NaCl dissolves in water, and the pH of vinegar is about"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

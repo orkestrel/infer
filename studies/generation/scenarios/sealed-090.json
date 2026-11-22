@@ -1,0 +1,15 @@
+{
+	"id": "sealed-090",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The corpus is the positive proof input. Keep a negative control for every member too: perform the naive read or the naive structural reading that member is meant to break, and prove it fails the way the member's structure dictates. Without that control, an inert value can make the totality loop look stronger without exercising another untrusted-input boundary."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

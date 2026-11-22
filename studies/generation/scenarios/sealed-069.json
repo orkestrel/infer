@@ -1,0 +1,15 @@
+{
+	"id": "sealed-069",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Order is insertion order, and adding a name that already exists replaces the stored tool without moving it — the sequence a caller sees stays stable while a tool behind a name is swapped. Remove a name and add it again and it lands at the end, because the name is genuinely new to the map. In a batch, later entries win over earlier ones with the same name."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

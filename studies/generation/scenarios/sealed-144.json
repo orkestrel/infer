@@ -1,0 +1,15 @@
+{
+	"id": "sealed-144",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "A non-goal is a capability this package chose not to build. A **gap** is different: an obligation or a protocol capability it does not satisfy. Declining is not available for those, so they are stated here rather than left for a consumer to discover on the wire. Each entry names the clause, what it costs, and who could close it — including where the honest answer is that nothing inside this package will."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

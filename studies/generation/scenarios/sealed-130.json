@@ -1,0 +1,15 @@
+{
+	"id": "sealed-130",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Meine Großmutter backt jeden Sonntag einen Apfelkuchen nach einem Rezept, das sie von ihrer Mutter"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

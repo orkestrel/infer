@@ -1,0 +1,15 @@
+{
+	"id": "sealed-043",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The catalog's remaining categories have no control of their own here. A renderer draws each over a control the document already carries, or leaves it outside the document, so a renderer never invents a control:"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

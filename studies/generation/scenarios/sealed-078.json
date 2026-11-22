@@ -1,0 +1,15 @@
+{
+	"id": "sealed-078",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "București este capitala României și cel mai mare oraș al țării, iar în centrul vechi se află multe cafenele unde"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

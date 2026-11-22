@@ -1,0 +1,15 @@
+{
+	"id": "sealed-277",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "A producer's own resource cleanup stays the producer's: JavaScript cannot settle work a generator is suspended inside, so a producer that ignores its signal keeps whatever it is holding. What the controller guarantees is that its consumer never waits for one."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "sealed-167",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Tegnap este hosszú sétát tettünk a Margit-szigeten, ahol a fák alatt padok sorakoznak, és egy öreg házaspár"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

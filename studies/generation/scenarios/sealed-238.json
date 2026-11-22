@@ -1,0 +1,15 @@
+{
+	"id": "sealed-238",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Según el pronóstico, mañana habrá fuertes lluvias en el norte del país y, en consecuencia, las autoridades han pedido a los"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

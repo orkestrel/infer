@@ -1,0 +1,15 @@
+{
+	"id": "sealed-270",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "That split is deliberate rather than accidental, and § What containment reaches states it as a rule rather than as a limit on the token."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

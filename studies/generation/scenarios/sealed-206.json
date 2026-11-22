@@ -1,0 +1,15 @@
+{
+	"id": "sealed-206",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Method                | Returns                                    | Summary                                                               |\n| --------------------- | ------------------------------------------ | --------------------------------------------------------------------- |\n| `registerTool`        | `Promise<void>`                            | Registers one tool, resolving when the registry has accepted it.      |\n| `getTools`            | `Promise<readonly WebMCPRegisteredTool[]>` | Reads the registered tools this document may see.                     |\n| `executeTool`         | `Promise<unknown>`                         | Runs one registered tool and resolves whatever its callback returned. |\n| `addEventListener`    | `void`                                     | Subscribes to the registry's `toolchange` event.                      |\n| `removeEventListener` | `void`                                     | Drops a `toolchange` subscription.                                    |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

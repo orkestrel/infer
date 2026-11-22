@@ -1,0 +1,15 @@
+{
+	"id": "sealed-127",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Quotes from the speech: “We rise together,” she said, ‘not alone’, and «nous» became the word that"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,4 +1,4 @@
-import { isRecord, parseJSON } from '@orkestrel/contract'
+import { isRecord, parseJSON, seededRandom } from '@orkestrel/contract'
 import { createScratch, destroyScratch } from '@orkestrel/test/server'
 import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
@@ -21,6 +21,10 @@ import {
 	STUDY_GENERATION_BOUNDS,
 	STUDY_GENERATION_FLIP,
 	STUDY_GENERATION_MODEL,
+	STUDY_SEALED_NAMING,
+	STUDY_SEALED_SEED,
+	STUDY_SEALED_SIZES,
+	STUDY_SEALED_SUBSET,
 	answerStudyGenerationRequest,
 	buildStudyAgreementContinuation,
 	buildStudyAgreementDraw,
@@ -29,6 +33,7 @@ import {
 	buildStudyGenerationManifest,
 	buildStudyGenerationProfile,
 	buildStudyGenerationRubric,
+	buildStudySealedDraw,
 	createStudyGenerationFixture,
 	readStudyGenerationRow,
 	readStudyFreePort,
@@ -36,6 +41,7 @@ import {
 	readStudyOllamaExecutable,
 	readStudyPort,
 	readStudyProfile,
+	readStudyPrompts,
 	readStudySetFiles,
 	writeStudyGenerationStore,
 } from './setupStudy.js'
@@ -138,6 +144,23 @@ describe('the study harness', () => {
 		} finally {
 			await destroyScratch(scratch)
 		}
+	})
+
+	it('builds the fresh set’s draw: its seed, sizes, authored lists, naming, and control subset', async () => {
+		const held = (await readStudyPrompts('agreement')).map((row) => row.prompt)
+		const draw = buildStudySealedDraw(buildTinyChatBase(), [], held)
+		expect(draw.exclude).toBe(held)
+		expect(draw).toMatchObject({
+			sizes: STUDY_SEALED_SIZES,
+			naming: STUDY_SEALED_NAMING,
+			consumer: false,
+			subset: STUDY_SEALED_SUBSET,
+		})
+		expect(draw.authored?.unicode).toHaveLength(146)
+		expect([draw.random()]).toEqual([seededRandom(STUDY_SEALED_SEED)()])
+		expect(held).toHaveLength(208)
+		expect(held.every((prompt) => prompt !== '')).toBe(true)
+		expect((await readStudyPrompts('absent-prefix')).length).toBe(0)
 	})
 
 	it('builds a draw whose generator the seed fixes and whose template renders a chat', () => {

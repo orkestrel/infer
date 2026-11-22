@@ -1,0 +1,15 @@
+{
+	"id": "sealed-125",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name                  | Kind     | Signature                                                                           | Summary                                                             |\n| --------------------- | -------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------- |\n| `validateText`        | function | `(value: unknown, subject: string, required: boolean) => void`                      | Validates one spawn-bound string.                                   |\n| `validateTimer`       | function | `(value: number \\| undefined, subject: string) => void`                             | Validates one timer-valued option in milliseconds.                  |\n| `validateBytes`       | function | `(value: number \\| undefined, subject: string, minimum: number) => void`            | Validates one byte-valued option.                                   |\n| `validateEnvironment` | function | `(environment: Readonly<Record<string, string \\| undefined>> \\| undefined) => void` | Validates every spawn-bound string of one environment override map. |\n| `validateCommand`     | function | `(command: ProcessCommand) => void`                                                 | Validates every spawn-bound string of one command.                  |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

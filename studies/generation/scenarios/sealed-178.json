@@ -1,0 +1,15 @@
+{
+	"id": "sealed-178",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Shopping list: 2 × tomates, 1 kg of pommes de terre, ½ litre de lait, and a bunch of crème"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

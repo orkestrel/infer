@@ -1,0 +1,15 @@
+{
+	"id": "sealed-200",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Łódź była niegdyś największym ośrodkiem przemysłu włókienniczego w kraju, a dziś w dawnych fabrykach działają muzea, galerie i"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

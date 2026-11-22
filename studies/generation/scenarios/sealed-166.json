@@ -1,0 +1,15 @@
+{
+	"id": "sealed-166",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "<|im_start|>system\nYou are a cheerful kitchen assistant.<|im_end|>\n<|im_start|>user\nWhat is a good way to remember names?<|im_end|>\n<|im_start|>assistant\n"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

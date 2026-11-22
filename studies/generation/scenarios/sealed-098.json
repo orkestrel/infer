@@ -1,0 +1,15 @@
+{
+	"id": "sealed-098",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Chúng tôi đã đặt vé tàu từ Sài Gòn đi Nha Trang, nhưng vì trời bão nên chuyến đi bị hoãn và"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

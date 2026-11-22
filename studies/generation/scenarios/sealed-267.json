@@ -1,0 +1,15 @@
+{
+	"id": "sealed-267",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name             | Kind  | Signature                                                                           | Summary                                                                                                                                                       |\n| ---------------- | ----- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |\n| `Program`        | class | `new (definition: ProgramDefinition, options?: ProgramOptions) => ProgramInterface` | Composes one qualifier and one rater over a shared reason engine, compiling one authored definition and executing single subjects or aggregate-aware batches. |\n| `ProgramManager` | class | `new (options?: ProgramManagerOptions) => ProgramManagerInterface`                  | Manages compiled `ProgramInterface` programs in order, sharing one qualifier, rater, and reason engine across every program it compiles.                      |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

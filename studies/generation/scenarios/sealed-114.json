@@ -1,0 +1,15 @@
+{
+	"id": "sealed-114",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Code         | Meaning                                                                                                        |\n| ------------ | -------------------------------------------------------------------------------------------------------------- |\n| `DUPLICATE`  | A manager already contains the program id, or an authored definition has a duplicate rating-line or notice id. |\n| `MISSING`    | A notice, ruling scope, or other authored reference names no rating line.                                      |\n| `DEFINITION` | Program, qualification, rating, authority, or aggregate policy is invalid.                                     |\n| `MISMATCH`   | An injected entity or returned result has the wrong contract.                                                  |\n| `RESERVED`   | A subject already carries `aggregate` or `outcome`.                                                            |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

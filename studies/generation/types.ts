@@ -252,10 +252,33 @@ export interface StudyAgreementSize {
 }
 
 /**
+ * Holds the authored lists a set's non-ASCII and rendered-chat strata draw from.
+ * @example const authored: StudyAgreementAuthored = { unicode: ['Le café ouvre à'], questions: ['What is a comet?'] }
+ */
+export interface StudyAgreementAuthored {
+	readonly unicode: readonly string[]
+	readonly questions: readonly string[]
+}
+
+/**
+ * Names a set's scenarios and where its rubric lives: scenario ids run `<prefix>-001` on, and the rubric is `studies/<directory>/rubric.json`.
+ * @example const naming: StudyAgreementNaming = { prefix: 'sealed', directory: 'sealed' }
+ */
+export interface StudyAgreementNaming {
+	readonly prefix: string
+	readonly directory: string
+}
+
+/**
  * Configures a set's draw: the seeded generator every draw reads in a fixed order, the guides, the tokenizer that counts tokens, the chat template, and each stratum's size.
  * @remarks
  * `random` is read in the order `collectStudyAgreementPools` and then `buildStudyAgreementSet`
- * read it, so one seed fixes the whole set.
+ * read it, so one seed fixes the whole set. Every other member is optional, and a draw that omits
+ * them is item 2's: `sizes` overrides `size` for the strata it names; `authored` replaces the
+ * non-ASCII and chat lists; `exclude` lists prompts no pool may hold; `naming` replaces the
+ * `agreement` prefix and directory; `consumer` set to `false` leaves out the consumer
+ * conversations and their rubric; `subset` adds, per stratum, a clean and a shifted criterion over
+ * that many of its first main scenarios, the control subset.
  * @example const options: StudyAgreementDraw = { random: seededRandom(20_261_120), guides, tokenizer, template, size }
  */
 export interface StudyAgreementDraw {
@@ -264,6 +287,12 @@ export interface StudyAgreementDraw {
 	readonly tokenizer: Pick<TokenizerInterface, 'encode'>
 	readonly template: Pick<ChatTemplateInterface, 'render'>
 	readonly size: StudyAgreementSize
+	readonly sizes?: Readonly<Partial<Record<StudyAgreementStratumName, StudyAgreementSize>>>
+	readonly authored?: StudyAgreementAuthored
+	readonly exclude?: readonly string[]
+	readonly naming?: StudyAgreementNaming
+	readonly consumer?: boolean
+	readonly subset?: number
 }
 
 /** Names the agreement set's strata. */
@@ -312,6 +341,16 @@ export interface StudyAgreementSupplementOptions {
 	readonly stratum: string
 	readonly first: number
 	readonly prompts: readonly string[]
+}
+
+/**
+ * Configures a declaration that runs the `learn` arm alone over a set's scenarios: its name, its question, and its scenario ids in order.
+ * @example const options: StudyAgreementDeclarationOptions = { name: 'sealed', question: 'What does Ollama emit?', scenarios: ['sealed-001'] }
+ */
+export interface StudyAgreementDeclarationOptions {
+	readonly name: string
+	readonly question: string
+	readonly scenarios: readonly string[]
 }
 
 /**

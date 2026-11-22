@@ -1,0 +1,15 @@
+{
+	"id": "sealed-198",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "A feira de domingo em Belém vende pastéis de nata ainda quentes, e as filas chegam até a esquina onde"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

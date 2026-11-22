@@ -1,0 +1,15 @@
+{
+	"id": "sealed-152",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The total guards inspect untrusted input without throwing, while the cloners establish owned, deeply frozen boundaries for the complete schema or migration. The browser projection consumes the same portable table schema:"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

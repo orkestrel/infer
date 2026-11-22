@@ -1,0 +1,15 @@
+{
+	"id": "sealed-201",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Könnten Sie mir bitte erklären, wie ich die Fahrkarte für die Fähre nach Helgoland möglichst günstig"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

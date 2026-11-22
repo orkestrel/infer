@@ -1,0 +1,15 @@
+{
+	"id": "sealed-051",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Après la pluie, les vignerons de Bourgogne inspectent leurs parcelles afin de vérifier que le raisin"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

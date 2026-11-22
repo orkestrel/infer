@@ -1,0 +1,15 @@
+{
+	"id": "sealed-126",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "A previsão do tempo indica que, a partir de quinta-feira, o calor diminui e as noites ficarão mais"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "sealed-075",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "O professor pediu que cada aluno escrevesse uma redação sobre a importância da preservação das nascentes e dos"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "sealed-010",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "El río Guadalquivir atraviesa Sevilla y desemboca en el Atlántico, formando antes unas marismas donde cada invierno"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

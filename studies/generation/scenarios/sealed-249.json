@@ -1,0 +1,15 @@
+{
+	"id": "sealed-249",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "<|im_start|>system\nYou are a patient teacher for young students.<|im_end|>\n<|im_start|>user\nDescribe a quiet evening at home.<|im_end|>\n<|im_start|>assistant\n"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "sealed-131",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Bà tôi nấu món canh chua cá lóc rất ngon, với me, dứa, cà chua và rau thơm, và cả nhà thường"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

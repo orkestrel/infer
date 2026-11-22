@@ -1,6 +1,7 @@
 import type { StudyDefinition } from '@orkestrel/study'
+import type { StudyAgreementPools } from '../../studies/generation/index.js'
 import type { StudyGenerationSeries } from '../setupStudy.js'
-import { seededRandom } from '@orkestrel/contract'
+import { isRecord, seededRandom } from '@orkestrel/contract'
 import { createScratch, destroyScratch } from '@orkestrel/test/server'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -15,7 +16,10 @@ import { StudyGenerationDaemon } from '../../studies/generation/daemons/StudyGen
 import {
 	StudyAgreementReader,
 	StudyGenerationAdapter,
+	buildStudyAgreementDeclaration,
+	buildStudyAgreementSet,
 	buildStudyAgreementVocabulary,
+	collectStudyAgreementPools,
 	collectStudyAgreementRecording,
 	collectStudyAgreementRows,
 	computeStudyAgreementStratum,
@@ -38,6 +42,8 @@ import {
 	renderStudyAgreementReplay,
 	extractStudyAgreementSupplement,
 	extractStudyGenerationPlacement,
+	filterStudyAgreementPool,
+	readStudyAgreementSize,
 	selectStudyAgreementScenarios,
 	shuffleStudyItems,
 } from '../../studies/generation/index.js'
@@ -53,6 +59,7 @@ import {
 	STUDY_GENERATION_BOUNDS,
 	STUDY_GENERATION_FLIP,
 	buildStudyAgreementContinuation,
+	buildStudyAgreementDraw,
 	buildStudyAgreementEvidence,
 	buildStudyGenerationManifest,
 	buildStudyGenerationProfile,
@@ -980,5 +987,102 @@ describe('the set builders’ draws', () => {
 			{ fence: true, lines: ['open'] },
 		])
 		expect(extractStudyGuideBlocks('')).toEqual([])
+	})
+})
+
+describe('the set builders’ options', () => {
+	const pools: StudyAgreementPools = {
+		prose: Array.from({ length: 4 }, (_, index) => `prose ${index}`),
+		code: Array.from({ length: 4 }, (_, index) => `code ${index}`),
+		digits: Array.from({ length: 4 }, (_, index) => `digits ${index}`),
+		unicode: Array.from({ length: 4 }, (_, index) => `unicode ${index}`),
+		chat: Array.from({ length: 4 }, (_, index) => `chat ${index}`),
+		whitespace: Array.from({ length: 4 }, (_, index) => `whitespace ${index}`),
+		long: Array.from({ length: 4 }, (_, index) => `long ${index}`),
+	}
+	const size = { main: 2, reserve: 1 }
+
+	it('numbers a set by its prefix, sizes a stratum by its own entry, and writes its rubric to its directory', () => {
+		const files = buildStudyAgreementSet(pools, {
+			random: seededRandom(7),
+			size,
+			sizes: { unicode: { main: 1, reserve: 1 } },
+			naming: { prefix: 'fresh', directory: 'fresh' },
+			consumer: false,
+			subset: 1,
+		})
+		const paths = files.map((file) => file.path)
+		expect(paths).toHaveLength(20 + 1)
+		expect(
+			paths.filter((path) => path.startsWith('studies/generation/scenarios/fresh-')),
+		).toHaveLength(20)
+		expect(paths.at(-1)).toBe('studies/fresh/rubric.json')
+		expect(paths.some((path) => path.includes('consumer'))).toBe(false)
+		const rubric = files.at(-1)?.value
+		const criteria = isRecord(rubric) && Array.isArray(rubric.criteria) ? rubric.criteria : []
+		const byId = new Map(criteria.filter(isRecord).map((criterion) => [criterion.id, criterion]))
+		expect(byId.get('unicode-bar')?.assertion).toMatchObject({
+			main: [expect.any(String)],
+			reserve: [expect.any(String)],
+		})
+		expect(byId.get('prose-subset')?.assertion).toMatchObject({
+			main: [expect.any(String)],
+			reserve: [],
+			shift: 0,
+		})
+		expect(byId.get('prose-subset-shifted')?.assertion).toMatchObject({ reserve: [], shift: 1 })
+		expect(byId.get('prose-subset')).toMatchObject({ goal: 'learn', critical: false })
+	})
+
+	it('draws item 2’s names, consumer conversations, and criteria when the draw sets no option', () => {
+		const files = buildStudyAgreementSet(pools, { random: seededRandom(7), size })
+		const paths = files.map((file) => file.path)
+		expect(paths).toHaveLength(21 + 24 + 2)
+		expect(paths).toContain('studies/generation/scenarios/agreement-021.json')
+		expect(paths).toContain('studies/generation/scenarios/consumer-24.json')
+		expect(paths.slice(-2)).toEqual([
+			'studies/agreement/rubric.json',
+			'studies/consumer/rubric.json',
+		])
+		expect(JSON.stringify(files.at(-2)?.value)).not.toContain('-subset')
+	})
+
+	it('reads a stratum’s size from its entry or the default, and filters a pool in order', () => {
+		const draw = { size, sizes: { code: { main: 5, reserve: 0 } } }
+		expect(readStudyAgreementSize(draw, 'code')).toEqual({ main: 5, reserve: 0 })
+		expect(readStudyAgreementSize(draw, 'prose')).toEqual(size)
+		expect(filterStudyAgreementPool(['a', 'b', 'c'], new Set(['b']))).toEqual(['a', 'c'])
+		expect(filterStudyAgreementPool(['a'], new Set())).toEqual(['a'])
+	})
+
+	it('refuses a draw whose pool is short of its stratum’s own size', () => {
+		const draw = buildStudyAgreementDraw(7, buildTinyChatBase(), [])
+		expect(() =>
+			collectStudyAgreementPools({ ...draw, sizes: { prose: { main: 2, reserve: 1 } } }),
+		).toThrow('The prose pool holds 0 prompts where a stratum draws 3')
+	})
+
+	it('builds a declaration of the learn arm alone over the scenarios in order', () => {
+		expect(
+			buildStudyAgreementDeclaration({
+				name: 'fresh',
+				question: 'What?',
+				scenarios: ['fresh-001', 'fresh-002'],
+			}),
+		).toEqual({
+			path: 'studies/fresh/study.json',
+			value: {
+				name: 'fresh',
+				version: '1',
+				question: 'What?',
+				purpose: 'mechanism',
+				driver: 'generation',
+				arms: ['learn'],
+				order: [['learn']],
+				scenarios: ['fresh-001', 'fresh-002'],
+				retries: 0,
+				rubric: 'rubric.json',
+			},
+		})
 	})
 })

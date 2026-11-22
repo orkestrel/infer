@@ -1,0 +1,15 @@
+{
+	"id": "sealed-056",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Süßwasserfische wie Forellen und Äschen brauchen sauerstoffreiches Wasser, weshalb Naturschützer fordern, die"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

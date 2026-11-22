@@ -1,0 +1,15 @@
+{
+	"id": "sealed-124",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Method    | Summary                                                            |\n| --------- | ------------------------------------------------------------------ |\n| `start`   | Starts the daemon and returns its verified execution provenance.   |\n| `prepare` | Unloads the declared population before opening one trial worker.   |\n| `stop`    | Stops and joins the owned tree and refuses an unconfirmed cleanup. |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "sealed-140",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { buildStudySelectors } from '@orkestrel/study/server'\n\nbuildStudySelectors({ trial: 'r1-s1-a1', goals: { first: 'open', last: 'save' } })\n// ['--trial', 'r1-s1-a1', '--goals', 'open..save']"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

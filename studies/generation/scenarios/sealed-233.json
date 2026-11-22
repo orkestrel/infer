@@ -1,0 +1,15 @@
+{
+	"id": "sealed-233",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "V neděli jsme se vypravili na hrad Karlštejn a průvodkyně nám vyprávěla, že císař Karel IV. tam uschoval"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

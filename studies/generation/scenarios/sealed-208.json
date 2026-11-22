@@ -1,0 +1,15 @@
+{
+	"id": "sealed-208",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Method      | Summary                                                                           |\n| ----------- | --------------------------------------------------------------------------------- |\n| `create`    | Creates the result directory and initial manifest bytes exclusively.              |\n| `exchanges` | Reserves a trial's entire exchange allowance before any worker starts.            |\n| `finish`    | Closes evidence admission, drains admitted appends, and writes a terminal record. |\n| `seal`      | Seals exact execution inventory after every scheduled trial has terminated.       |\n| `start`     | Creates the evidence sink for an exact scheduled trial exclusively.               |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

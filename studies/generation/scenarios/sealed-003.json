@@ -1,0 +1,15 @@
+{
+	"id": "sealed-003",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Invoice 9415: 8 items at $50.58 each, subtotal $"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

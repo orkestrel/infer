@@ -1,0 +1,15 @@
+{
+	"id": "sealed-272",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name              | Kind     | Signature                                                                                                      | Summary                                                                                             |\n| ----------------- | -------- | -------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |\n| `RelationError`   | class    | `new (code: RelationErrorCode, message: string, context?: Readonly<Record<string, unknown>>) => RelationError` | Represents an error thrown by the relations layer, carrying a machine-readable `RelationErrorCode`. |\n| `isRelationError` | function | `(value: unknown) => value is RelationError`                                                                   | Narrows an unknown caught value to a `RelationError`.                                               |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

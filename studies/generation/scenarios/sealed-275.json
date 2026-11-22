@@ -1,0 +1,15 @@
+{
+	"id": "sealed-275",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The constructor adds an own, non-enumerable, non-writable symbol brand whose value is the error itself. The guard accepts errors from another installed copy and subclasses without requiring a particular name. It refuses transparent proxies, unbranded errors, and plain objects carrying the brand."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

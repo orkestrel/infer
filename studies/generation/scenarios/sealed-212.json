@@ -1,0 +1,15 @@
+{
+	"id": "sealed-212",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Das Münchner Oktoberfest zieht jedes Jahr Millionen Besucher an, die in großen Festzelten Brezeln essen und"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

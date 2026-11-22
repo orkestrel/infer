@@ -1,0 +1,15 @@
+{
+	"id": "sealed-013",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Stockholms tunnelbana kallas ofta världens längsta konstgalleri eftersom många stationer är dekorerade med skulpturer och"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "sealed-157",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Compute: 656 + 807 = 1463\nCompute: 102 + 664 ="
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

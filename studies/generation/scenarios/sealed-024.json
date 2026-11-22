@@ -1,0 +1,15 @@
+{
+	"id": "sealed-024",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Wegen der außergewöhnlichen Kälte haben die Stadtwerke angekündigt, dass die Heizungen in öffentlichen Gebäuden"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "sealed-088",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { matchesTerms, mergeTerms, removeTerms } from '@orkestrel/table'\nimport type { GridOrder } from '@orkestrel/table'\n\nconst current: readonly GridOrder[] = [\n\t{ column: 'team', direction: 'ascending' },\n\t{ column: 'age', direction: 'descending' },\n]\nconst next = mergeTerms(current, [{ column: 'age', direction: 'ascending' }])\n\nnext.map((order) => order.column) // ['team', 'age'] — the replaced term keeps its place\nmatchesTerms(next, current, (order, other) => order.direction === other.direction) // false\nremoveTerms(next, ['team']).map((order) => order.column) // ['age']"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

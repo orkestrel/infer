@@ -1,0 +1,15 @@
+{
+	"id": "sealed-105",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createStudyInstall } from '@orkestrel/study/server'\n\ndeclare const root: string\ndeclare const directory: string\nconst install = await createStudyInstall({ root, directory, studies: ['assessment'] })\nconst checked = await install.execute(['check', 'assessment', '--profile', 'local'])\nconst valid = checked.code === 0"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

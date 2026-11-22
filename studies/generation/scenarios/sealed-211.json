@@ -1,0 +1,15 @@
+{
+	"id": "sealed-211",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Census years: 1850, 1853, 1856, 1859, 1862,"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

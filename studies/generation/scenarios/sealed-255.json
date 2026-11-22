@@ -1,0 +1,15 @@
+{
+	"id": "sealed-255",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Method    | Returns         | Summary                                                                  |\n| --------- | --------------- | ------------------------------------------------------------------------ |\n| `execute` | `Promise<void>` | Drives every row in table order, from a fresh tally and a cleared state. |\n| `destroy` | `void`          | Removes the mounted root, and does nothing when it is already removed.   |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "sealed-199",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Mia sorella studia medicina a Bologna e dice che gli esami più difficili sono anatomia e fisiologia, perché bisogna"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "sealed-273",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Żeby dotrzeć na dworzec, trzeba przejść przez park, skręcić w lewo przy fontannie i dalej iść wzdłuż"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

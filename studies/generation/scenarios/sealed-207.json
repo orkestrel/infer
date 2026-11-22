@@ -1,0 +1,15 @@
+{
+	"id": "sealed-207",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Die Straßenbahnlinie drei fährt wegen einer Baustelle nur noch bis zum Hauptbahnhof, sodass Pendler"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

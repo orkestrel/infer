@@ -1,0 +1,15 @@
+{
+	"id": "sealed-109",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "A magyar konyha leghíresebb étele a gulyásleves, amelyet marhahúsból, burgonyából és paprikából főznek, és sok család"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

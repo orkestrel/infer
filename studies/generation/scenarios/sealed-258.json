@@ -1,0 +1,15 @@
+{
+	"id": "sealed-258",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Method       | Returns                    | Summary                                                                                        |\n| ------------ | -------------------------- | ---------------------------------------------------------------------------------------------- |\n| `field`      | `FormField` or `undefined` | Finds one field by name.                                                                       |\n| `fill`       | `void`                     | Answers one field, or several at once.                                                         |\n| `touch`      | `void`                     | Records that somebody has visited a field.                                                     |\n| `invalidate` | `boolean`                  | Fails a field from outside, for what the rules cannot see.                                     |\n| `disable`    | `void`                     | Takes one field, several fields, or every field out of the form.                               |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}
