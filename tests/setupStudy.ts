@@ -1,4 +1,4 @@
-import type { BackboneInterface } from '@src/core'
+import type { BackboneInterface, TokenizerInterface } from '@src/core'
 import type { OllamaFixtureInterface } from '@orkestrel/ollama/server'
 import type {
 	StudyAllowance,
@@ -12,12 +12,16 @@ import type {
 	StudyTrial,
 } from '@orkestrel/study'
 import type { StudyEvidenceTable, StudySealedResult } from '@orkestrel/study/server'
+import type { GenerationCase } from './setup.js'
 import type {
 	StudyAgreementContinuation,
+	StudyAgreementCriterion,
 	StudyAgreementDraw,
 	StudyAgreementFlip,
 	StudyAgreementNaming,
+	StudyAgreementRows,
 	StudyAgreementSize,
+	StudyAgreementStratum,
 	StudyAgreementStratumName,
 	StudyConsumerReply,
 	StudyConsumerTurn,
@@ -48,8 +52,14 @@ import * as learn from '@src/core'
 import {
 	STUDY_SEALED_QUESTIONS,
 	STUDY_SEALED_UNICODE,
+	STUDY_AGREEMENT_STRATA,
 	StudyGenerationDriver,
+	computeStudyAgreementStratum,
 	computeStudySetDigest,
+	matchesStudyAgreementDecisive,
+	readStudyAgreementClean,
+	renderStudyAgreementKey,
+	selectStudyAgreementScenarios,
 } from '../studies/generation/index.js'
 import { buildTinyChatBase, collectGeneration } from './setup.js'
 import {
@@ -206,6 +216,382 @@ export async function readStudySealedDigests(): Promise<Readonly<Record<string, 
 		rubric: hashStudyBytes(encodeStudyJSON(declaration.rubric)),
 		files: computeStudySetDigest(files),
 	}
+}
+
+/**
+ * Describes the committed replay of one fresh-set recording: where it sits, the digests that pin it
+ * and learn's rows over it, and the decisive positions each stratum holds in it.
+ */
+export interface StudyCompressedReplay {
+	/** Holds the replay's path. */
+	readonly path: string
+	/** Holds the SHA-256 of the replay's committed bytes. */
+	readonly digest: string
+	/** Holds the id of the sealed result the replay was rendered from. */
+	readonly result: string
+	/** Holds the SHA-256 `computeStudyRowsDigest` reads over learn's rows, recorded before any score. */
+	readonly rows: string
+	/** Holds, per stratum, the decisive positions the reserve rule selects from Ollama's replies alone. */
+	readonly decisive: Readonly<Record<string, number>>
+}
+
+/**
+ * Holds the committed replays of the fresh set's three recordings, by file: each is the tracked
+ * renderer's text of the sealed result (`tmp/studies/sealed-135m-<file>`, 282 scenarios), laid out
+ * by the formatter, rendered 2026-11-22.
+ */
+export const STUDY_COMPRESSED_REPLAYS: Readonly<Record<string, StudyCompressedReplay>> =
+	Object.freeze({
+		q8: {
+			path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'compressedQ8.json'),
+			digest: 'eba30abd5c8975778f3e32019b14c4f15235254470ab9ad57525d62345001ccc',
+			result: '72f73199-bc57-4bdc-b41d-2b9ae731a4bd',
+			rows: 'cd1fc64945954a746fe8a8363bf23f3dead902ceacb628abb87cfa12524bc802',
+			decisive: {
+				prose: 392,
+				code: 436,
+				digits: 400,
+				unicode: 663,
+				chat: 392,
+				whitespace: 461,
+				long: 403,
+			},
+		},
+		q6k: {
+			path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'compressedQ6K.json'),
+			digest: '0cc2934b20d2a6918fdd9112e0a87a0ce819bc4b50a6cbb52af9c6dcb5cfd926',
+			result: '42adfeab-cb31-4861-bd04-25c4a9907c72',
+			rows: '12514c3d1d11838752aa1901d84610f6425d9ada89fbb1750464654b62692787',
+			decisive: {
+				prose: 390,
+				code: 429,
+				digits: 402,
+				unicode: 608,
+				chat: 395,
+				whitespace: 445,
+				long: 396,
+			},
+		},
+		q4km: {
+			path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'compressedQ4KM.json'),
+			digest: 'f0c13e8d4d2339003eadc82277fc3bb1e14a1babeaef23f3eaeda529b2364035',
+			result: '0b709ecd-0b53-43da-b595-ffa6977c443f',
+			rows: '1cb2904af51426b812f567e3b6102e8d6d9f33f60cf26cf69de40a70f2b5c737',
+			decisive: {
+				prose: 432,
+				code: 428,
+				digits: 393,
+				unicode: 622,
+				chat: 388,
+				whitespace: 515,
+				long: 392,
+			},
+		},
+	})
+
+/**
+ * Computes the SHA-256 of learn's rows over a recording: each scenario's read in id order, then the
+ * scenarios whose read was a harness fault.
+ * @param rows - The rows a reader collected; Ollama's continuations are pinned by the replay's digest.
+ * @returns The digest in lowercase hexadecimal.
+ * @example computeStudyRowsDigest({ readings: new Map(), harness: new Set() }).length // 64
+ */
+export function computeStudyRowsDigest(
+	rows: Pick<StudyAgreementRows, 'readings' | 'harness'>,
+): string {
+	return createHash('sha256')
+		.update(
+			JSON.stringify({
+				readings: [...rows.readings].toSorted(([left], [right]) => left.localeCompare(right)),
+				harness: [...rows.harness].toSorted(),
+			}),
+		)
+		.digest('hex')
+}
+
+/** Holds the tensor the exponent flip plants its fault in. */
+export const STUDY_FAULT_TENSOR = 'blk.0.attn_q.weight'
+
+/**
+ * Holds the region of each block a nibble fault swaps: the `qs` bytes of a `Q4_K` block, and the
+ * `ql` bytes of a `Q6_K` block.
+ */
+export const STUDY_FAULT_REGIONS: Readonly<{
+	readonly nibble: StudyFaultRegion
+	readonly ql: StudyFaultRegion
+}> = Object.freeze({
+	nibble: Object.freeze({ format: 'Q4_K', offset: 16, length: 128 }),
+	ql: Object.freeze({ format: 'Q6_K', offset: 0, length: 128 }),
+})
+
+/** Names the bytes of each block of a format that a nibble fault swaps. */
+export interface StudyFaultRegion {
+	/** Holds the format whose blocks carry the region. */
+	readonly format: 'Q4_K' | 'Q6_K'
+	/** Holds the region's byte offset in a block. */
+	readonly offset: number
+	/** Holds the region's length in bytes. */
+	readonly length: number
+}
+
+/** Holds a faulted copy of a file's bytes, and which bytes the fault names. */
+export interface StudyPlantedFault {
+	/** Holds the copy, whose named bytes hold the fault's rule applied to the file's. */
+	readonly bytes: Uint8Array<ArrayBuffer>
+	/** Holds 1 at each byte the fault names and 0 elsewhere. */
+	readonly mask: Uint8Array<ArrayBuffer>
+	/** Holds how many bytes the fault names. */
+	readonly named: number
+}
+
+/**
+ * Flips bit 14 of a half-precision scale's high byte, an exponent bit.
+ * @param value - The scale's high byte.
+ * @returns The byte with bit 6 flipped.
+ * @example flipStudyByte(0x3c) // 0x7c
+ */
+export function flipStudyByte(value: number): number {
+	return value ^ 0x40
+}
+
+/**
+ * Swaps a byte's two nibbles.
+ * @param value - The byte.
+ * @returns The byte with its high and low nibbles exchanged.
+ * @example swapStudyByte(0x1f) // 0xf1
+ */
+export function swapStudyByte(value: number): number {
+	return ((value & 0x0f) << 4) | (value >> 4)
+}
+
+/**
+ * Builds a copy of a file with the exponent flipped in every block's scale of
+ * `STUDY_FAULT_TENSOR`, which must be `Q8_0` or `Q5_0`.
+ * @param bytes - The file's bytes; they stay unchanged.
+ * @param header - The file's header.
+ * @returns The faulted copy and the bytes it names.
+ * @throws Thrown when the tensor is absent or in another format, a flipped scale is not finite, or a flipped block decodes to its old values.
+ * @example flipStudyScales(bytes, readGGUFHeader(bytes)).named // 10368
+ */
+export function flipStudyScales(bytes: Uint8Array, header: learn.GGUFHeader): StudyPlantedFault {
+	const tensor = header.tensors.find((entry) => entry.name === STUDY_FAULT_TENSOR)
+	if (tensor === undefined || (tensor.format !== 'Q8_0' && tensor.format !== 'Q5_0'))
+		throw new Error(`${STUDY_FAULT_TENSOR} is absent or neither Q8_0 nor Q5_0`)
+	const geometry = learn.GGUF_BLOCKS[tensor.format]
+	const blocks =
+		tensor.dimensions.reduce((product, extent) => product * extent, 1) / geometry.elements
+	const starts = Array.from(
+		{ length: blocks },
+		(_, block) => header.offset + tensor.offset + block * geometry.bytes,
+	)
+	const copy = new Uint8Array(bytes)
+	const mask = new Uint8Array(bytes.length)
+	for (const start of starts) {
+		copy[start + 1] = flipStudyByte(bytes[start + 1] ?? 0)
+		mask[start + 1] = 1
+	}
+	const scales = starts.map((start) =>
+		learn.widenHalf((copy[start] ?? 0) | ((copy[start + 1] ?? 0) << 8)),
+	)
+	if (!scales.every((scale) => Number.isFinite(scale)))
+		throw new Error(`A flipped scale of ${STUDY_FAULT_TENSOR} is not finite`)
+	const unchanged = starts.filter((start) => {
+		const before = learn.widenTensor(bytes.subarray(start, start + geometry.bytes), tensor.format)
+		const after = learn.widenTensor(copy.subarray(start, start + geometry.bytes), tensor.format)
+		return before.every((value, index) => value === after[index])
+	})
+	if (unchanged.length > 0)
+		throw new Error(
+			`${unchanged.length} flipped blocks of ${STUDY_FAULT_TENSOR} decode to their old values`,
+		)
+	return { bytes: copy, mask, named: blocks }
+}
+
+/**
+ * Builds a copy of a file with the two nibbles of each byte of a region swapped, in every block of
+ * every tensor of the region's format.
+ * @param bytes - The file's bytes; they stay unchanged.
+ * @param header - The file's header.
+ * @param region - The region of each block to swap.
+ * @returns The faulted copy and the bytes it names.
+ * @throws Thrown when the file holds no tensor of the region's format.
+ * @example swapStudyNibbles(bytes, readGGUFHeader(bytes), STUDY_FAULT_REGIONS.nibble).named // 128 per block
+ */
+export function swapStudyNibbles(
+	bytes: Uint8Array,
+	header: learn.GGUFHeader,
+	region: StudyFaultRegion,
+): StudyPlantedFault {
+	const tensors = header.tensors.filter((tensor) => tensor.format === region.format)
+	if (tensors.length === 0) throw new Error(`The file holds no ${region.format} tensor`)
+	const geometry = learn.GGUF_BLOCKS[region.format]
+	const copy = new Uint8Array(bytes)
+	const mask = new Uint8Array(bytes.length)
+	for (const tensor of tensors) {
+		const blocks =
+			tensor.dimensions.reduce((product, extent) => product * extent, 1) / geometry.elements
+		for (let block = 0; block < blocks; block++) {
+			const base = header.offset + tensor.offset + block * geometry.bytes + region.offset
+			copy.set(bytes.subarray(base, base + region.length).map(swapStudyByte), base)
+			mask.fill(1, base, base + region.length)
+		}
+	}
+	return {
+		bytes: copy,
+		mask,
+		named: mask.reduce((count, value) => count + value, 0),
+	}
+}
+
+/**
+ * Scans a faulted copy against its source: each named byte must hold the rule's value of its
+ * source byte, and every other byte its source value.
+ * @param before - The file's bytes.
+ * @param fault - The faulted copy and its mask.
+ * @param rule - The byte rule the fault applies.
+ * @returns Whether the copy is exact, and how many bytes differ from the source.
+ * @example scanStudyFault(bytes, flipped, flipStudyByte).exact // true
+ */
+export function scanStudyFault(
+	before: Uint8Array,
+	fault: StudyPlantedFault,
+	rule: (value: number) => number,
+): { readonly exact: boolean; readonly changed: number } {
+	return {
+		exact:
+			before.length === fault.bytes.length &&
+			fault.bytes.every(
+				(value, at) => value === (fault.mask[at] === 1 ? rule(before[at] ?? 0) : before[at]),
+			),
+		changed: fault.bytes.reduce((count, value, at) => count + (value === before[at] ? 0 : 1), 0),
+	}
+}
+
+/** Names one planted file fault: how it plants itself in a file's bytes and the byte rule it applies. */
+export interface StudyCompressedFault {
+	/** Holds the fault's name: `scale`, `nibble`, or `ql`. */
+	readonly name: string
+	/** Builds the faulted copy of a file. */
+	readonly plant: (bytes: Uint8Array, header: learn.GGUFHeader) => StudyPlantedFault
+	/** Holds the rule each named byte takes. */
+	readonly rule: (value: number) => number
+}
+
+/**
+ * Holds the file faults each of the three files is read with: the exponent flip in every block's
+ * scale of `blk.0.attn_q.weight` on all three, the nibble swap on the `q4_K_M` file, and the `ql`
+ * nibble swap on the `q6_K` file.
+ */
+export const STUDY_COMPRESSED_FAULTS: Readonly<Record<string, readonly StudyCompressedFault[]>> =
+	Object.freeze({
+		q8: [{ name: 'scale', plant: flipStudyScales, rule: flipStudyByte }],
+		q6k: [
+			{ name: 'scale', plant: flipStudyScales, rule: flipStudyByte },
+			{
+				name: 'ql',
+				plant: (bytes, header) => swapStudyNibbles(bytes, header, STUDY_FAULT_REGIONS.ql),
+				rule: swapStudyByte,
+			},
+		],
+		q4km: [
+			{ name: 'scale', plant: flipStudyScales, rule: flipStudyByte },
+			{
+				name: 'nibble',
+				plant: (bytes, header) => swapStudyNibbles(bytes, header, STUDY_FAULT_REGIONS.nibble),
+				rule: swapStudyByte,
+			},
+		],
+	})
+
+/** Holds the generation the 16-token reading runs: a raw prompt, greedy, capped at 16 tokens. */
+export const STUDY_COMPRESSED_GENERATION: GenerationCase = Object.freeze({
+	name: 'sixteen greedy tokens from a raw prompt',
+	prompt: 'Once upon a time, in a small village by the sea,',
+	context: 128,
+	limit: 16,
+	tokens: [],
+	reason: 'limit',
+})
+
+/**
+ * Computes each stratum's agreement over rows, by the criterion of one kind the replay names for it.
+ * @param criteria - The replay's criteria.
+ * @param name - The criterion's suffix after the stratum: `bar`, `shifted`, `subset`, or `subset-shifted`.
+ * @param rows - The continuations and learn's reads.
+ * @returns One reading per stratum that has such a `learn` criterion, in stratum order.
+ * @example computeStudyAgreementStrata(criteria, 'bar', rows).map((reading) => reading.stratum)
+ */
+export function computeStudyAgreementStrata(
+	criteria: readonly StudyAgreementCriterion[],
+	name: string,
+	rows: StudyAgreementRows,
+): readonly StudyAgreementStratum[] {
+	return STUDY_AGREEMENT_STRATA.flatMap((stratum) => {
+		const criterion = criteria.find(
+			(entry) => entry.goal === 'learn' && entry.id === `${stratum}-${name}`,
+		)
+		return criterion === undefined
+			? []
+			: [
+					computeStudyAgreementStratum(
+						criterion.assertion,
+						rows.continuations,
+						rows.readings,
+						rows.harness,
+					),
+				]
+	})
+}
+
+/** Describes one position where learn's pick differs from Ollama's token. */
+export interface StudyAgreementMiss {
+	/** Holds the scenario's id. */
+	readonly scenario: string
+	/** Holds the position in the continuation's clean prefix. */
+	readonly position: number
+	/** If `true`, Ollama's top two separate by the decisive margin there; if `false`, they do not. */
+	readonly decisive: boolean
+	/** Holds Ollama's top-1 log-probability minus its log-probability of learn's pick; absent when learn's pick is outside Ollama's alternatives. */
+	readonly margin?: number
+}
+
+/**
+ * Collects every position of a stratum's selected scenarios where learn's pick differs from
+ * Ollama's token, with Ollama's margin to learn's pick.
+ * @param criterion - The stratum's criterion, whose reserve rule selects the scenarios.
+ * @param rows - The continuations and learn's reads.
+ * @param tokenizer - The tokenizer that gives each of learn's ids its bytes.
+ * @returns The misses, in scenario and position order.
+ * @example collectStudyAgreementMisses(criterion, rows, tokenizer)[0]?.margin // 0.31
+ */
+export function collectStudyAgreementMisses(
+	criterion: StudyAgreementCriterion,
+	rows: StudyAgreementRows,
+	tokenizer: Pick<TokenizerInterface, 'bytes'>,
+): readonly StudyAgreementMiss[] {
+	const { scenarios } = selectStudyAgreementScenarios(criterion.assertion, rows.continuations)
+	return scenarios.flatMap((scenario) => {
+		const entries = readStudyAgreementClean(rows.continuations.get(scenario))
+		const reading = rows.readings.get(scenario)
+		return (reading?.tokens ?? []).flatMap((token, position) => {
+			const pick = reading?.picks[position]
+			const entry = entries[position]
+			if (pick === undefined || entry === undefined || pick === token) return []
+			const key = renderStudyAgreementKey(tokenizer.bytes(pick))
+			const found = entry.top.find((choice) => renderStudyAgreementKey(choice.bytes) === key)
+			const [first] = entry.top
+			return [
+				{
+					scenario,
+					position,
+					decisive: matchesStudyAgreementDecisive(entry),
+					...(first === undefined || found === undefined
+						? {}
+						: { margin: first.logprob - found.logprob }),
+				},
+			]
+		})
+	})
 }
 
 /**

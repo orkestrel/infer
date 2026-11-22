@@ -180,6 +180,51 @@ export const INSTRUCT_360M_PIN: ModelPin = Object.freeze({
 export const INSTRUCT_360M_BASE_DIGEST =
 	'79023712387a8f94ac3ab35d8cb7c2d5c651a542e42db6937499957549eceb8d'
 
+/** Describes one of Ollama's SmolLM2-135M-Instruct files the agreement reading loads. */
+export interface OllamaModel {
+	/** Holds the file's key in the sealed set's files: `q8`, `q6k`, or `q4km`. */
+	readonly key: string
+	/** Holds the file's quantization, as Ollama's tag spells it. */
+	readonly name: string
+	/** Holds the blob's path. */
+	readonly path: string
+	/** Holds the blob's SHA-256, which Ollama's registry names the blob by. */
+	readonly digest: string
+	/** Pins the blob for the service project's readiness. */
+	readonly pin: ModelPin
+}
+
+/** Holds the git-ignored directory of Ollama's SmolLM2 files, each fetched from its registry. */
+export const OLLAMA_ROOT = join(WORKSPACE_ROOT, 'tmp', 'ref', 'ollama-smollm2')
+
+/**
+ * Lists Ollama's three SmolLM2-135M-Instruct files, `q8_0`, `q6_K`, and `q4_K_M`, each with its blob
+ * path and its SHA-256, read by the census on 2026-11-22 and equal to the name the registry gives
+ * the blob.
+ */
+export const OLLAMA_MODELS: readonly OllamaModel[] = Object.freeze(
+	[
+		['q8', 'q8_0', '40f7094960b6ede829145d102ca79451b364b27d9d8694d4406e002024cff357'],
+		['q6k', 'q6_K', '69d21ecb0220c0a5558b7a96645ac94d66ef1764bc221fe886d2e3309022420f'],
+		['q4km', 'q4_K_M', '8030f04528538d47bda434f6f0bdf3952c40a58123e4d5e755332f23731a8684'],
+	].map(([key = '', name = '', digest = '']) => {
+		const root = join(OLLAMA_ROOT, `135m-instruct-${name}`)
+		return {
+			key,
+			name,
+			path: join(root, 'model.gguf'),
+			digest,
+			pin: {
+				name: `smollm2:135m-instruct-${name}`,
+				revision: `sha256-${digest.slice(0, 12)}`,
+				root,
+				files: ['model.gguf'],
+				digests: new Map([['model.gguf', digest]]),
+			},
+		}
+	}),
+)
+
 /** Holds the share of a recorded speed below which a service reading fails, per the plan's § Design. */
 export const SPEED_FLOOR = 0.8
 
