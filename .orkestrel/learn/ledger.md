@@ -51,4 +51,11 @@
 | 2026-11-22 | `cmp-seal`: the fresh 135M set sealed, Ollama recorded on its three files | `builder`, Claude Sonnet 5.5 | `5236d2d` |
 | 2026-11-22 | `cmp-core`: the compressed multiply and the resident layout | `opus`, Claude Opus 5.5 (worktree) | `edeb608` |
 | 2026-11-22 | The reading fold's and the core fold's gates | `verifier`, Claude Haiku 5.5 | `549dd99`, `edeb608` |
-| 2026-11-22 | `cmp-agree`: learn's agreement with Ollama on the three files, and the guide pass | `builder`, Claude Sonnet 5.5 | pending |
+| 2026-11-22 | `cmp-agree`: learn's agreement with Ollama on the three files, and the guide pass | `builder`, Claude Sonnet 5.5 | `ea7b511`, `dcb9953` |
+| 2026-11-22 | `cmp-numerics`: the quantized and F32 arms at the 15 flagged positions | `builder`, Claude Sonnet 5.5 (scratch only) | `plan.md` § State |
+| 2026-11-22 | `cmp-falsify` lane A: claims 1, 2, 9–12 confirmed, 15 broken | `reviewer`, Claude Opus 5.5 | `plan.md` § State |
+| 2026-11-22 | `cmp-falsify` lane B: claims 3–5, 7, 8, 13, 14 confirmed, 6 broken | `reviewer`, Claude Sonnet 5.5 | `plan.md` § State |
+| 2026-11-22 | `cmp-fix`: K7's finite extremes, the alignment and resident-scale proofs, the aborted signal, the guide's rows | `builder`, Claude Sonnet 5.5 | `4622b14` |
+| 2026-11-22 | `cmp-fix-reaudit`: all six repaired claims confirmed | `reviewer`, Claude Opus 5.5 | `4622b14` |
+| 2026-11-22 | The closing gates | `verifier`, Claude Haiku 5.5 | `4622b14` |
+| 2026-11-22 | The re-audit's three findings below the bar (the aborted case's assertion, the shared picks' count, the deferral's trigger), and train's follow | Orchestrator | the close commit |

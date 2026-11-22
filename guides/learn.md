@@ -876,12 +876,13 @@ its piece in, and where a `ROADMAP.md` item plans it, the item; see [the roadmap
   agreement reading cannot explain shows.
 - **A yield pilot and a fidelity reading before the kernels.** No reading of the decoders alone,
   through the F32 kernel, preceded the multiplies on compressed blocks, and the agreement reading
-  needs neither. The two margins past 0.5 nat (0.516 on `q6_K`, 0.523 on `q4_K_M`) come from
+  needs neither; both come in when a decisive disagreement shows, or when a later reading has no
+  recorded yield to size from. The two margins past 0.5 nat (0.516 on `q6_K`, 0.523 on `q4_K_M`) come from
   activation quantization at positions where learn itself rates its top two tokens within 0.294
   nat, and an F32 copy of the same weights picks Ollama's top token there. Of the 13 picks outside
-  Ollama's five alternatives, 9 are shared with the F32 copy: tokens that end inside a UTF-8
-  character, which Ollama merges into its next entry and can't list, and two `<|im_end|>` picks
-  against a zero-byte entry. Matching Ollama's AVX2 `Q8_0` rounding, and the reader's byte match of
+  Ollama's five alternatives, 9 are shared with the F32 copy: six tokens that end inside a UTF-8
+  character, which Ollama merges into its next entry and can't list, two `<|im_end|>` picks against
+  a zero-byte entry, and one whole token on `q8_0`. Matching Ollama's AVX2 `Q8_0` rounding, and the reader's byte match of
   zero-byte special tokens, come in when a decisive disagreement shows or item 4's files show the
   pattern.
 - **A repair round on the agreement reading.** The fresh set holds no second draw for a repair

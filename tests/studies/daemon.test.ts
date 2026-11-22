@@ -1,7 +1,8 @@
 import { createScratch, destroyScratch } from '@orkestrel/test/server'
 import { spawn } from 'node:child_process'
-import { copyFileSync, mkdirSync, renameSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs'
 import { extname, join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { afterAll, describe, expect, it } from 'vitest'
 import { StudyGenerationDaemon } from '../../studies/generation/daemons/StudyGenerationDaemon.js'
 import { awaitStudyExit } from '../../studies/generation/index.js'
@@ -61,12 +62,18 @@ describe('a dedicated daemon’s thrown paths', () => {
 		expect(await readStudyPort(port)).toBe(true)
 	}, 120_000)
 
-	it('refuses at once when its signal is already aborted, though the child never listens', async () => {
+	it('refuses at once when its signal is already aborted, though the child never listens, and stops the child', async () => {
 		const port = await readStudyFreePort()
-		// The child neither listens nor exits within the test's bound, so only the refusal can settle it.
+		const marker = join(scratch.path, 'aborted-child-alive')
+		// The child neither listens nor exits within the test's bound, so only the refusal can settle
+		// it; it writes its marker 1.5 s after it starts, which only a stopped child never does.
 		const daemon = new StudyGenerationDaemon({
 			executable: process.execPath,
-			arguments: ['-e', 'setTimeout(() => undefined, 12_000)'],
+			arguments: [
+				'-e',
+				"setTimeout(() => require('node:fs').writeFileSync(process.argv[1], 'alive'), 1500); setTimeout(() => undefined, 12_000)",
+				marker,
+			],
 			url: `http://127.0.0.1:${port}`,
 			store,
 			workspace: scratch.path,
@@ -75,8 +82,9 @@ describe('a dedicated daemon’s thrown paths', () => {
 		await expect(
 			daemon.prepare([{ name: model.name, file: join(scratch.path, 'absent.gguf') }]),
 		).rejects.toMatchObject({ code: 'DEADLINE' })
-		expect(await readStudyPort(port)).toBe(true)
-	}, 6000)
+		await delay(2500)
+		expect(existsSync(marker)).toBe(false)
+	}, 8000)
 
 	it('reports a stop it cannot confirm on every later stop too', async () => {
 		const port = await readStudyFreePort()

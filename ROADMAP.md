@@ -7,9 +7,6 @@ decisions and text generation for the Llama family and for Qwen3.5, from compres
 GGUF files, at full strength on a server and in a browser, each on its own and the two together.
 `@orkestrel/train`'s `ROADMAP.md` carries the training half. Every item holds `.orkestrel/learn/tenets.md`.
 
-- **3.** Read compressed GGUF files: `Q8_0`, and the 4-bit formats Ollama ships for the fleet's
-  `qwen3.5:*-q4` tags. Close when learn loads Ollama's own files and agrees with Ollama on them, as
-  `guides/learn.md` § Agreement with Ollama reads agreement.
 - **4.** Run Qwen3.5's text model, 0.8B first, then 2B and 4B: Gated DeltaNet layers, gated full
   attention with partial rotary, and the `Split` pre-tokenizer
   (`.orkestrel/learn/research/qwen.md`). It covers decisions
@@ -20,7 +17,11 @@ GGUF files, at full strength on a server and in a browser, each on its own and t
   missed them (`713e0af`). Qwen3.5-0.8B's weights, widened to F32, pass 2³¹ bytes. A probe read on
   2026-11-20 that the compiled kernels give identical bits up to byte 4,294,966,527 of one 4 GiB
   shared memory, serially and on 15 threads, in Node and in an isolated page, and that a planted
-  address fault disagrees; make it a test before the first model past 2³¹ bytes runs.
+  address fault disagrees; make it a test before the first model past 2³¹ bytes runs. It takes item
+  3's deferrals that name it (`guides/learn.md` § Deferred and limits): `BF16` held resident, the
+  4-bit K formats against Ollama on every matrix kind, SmolLM2-360M-Instruct's compressed files, and
+  a look at matching Ollama's AVX2 `Q8_0` activation rounding if its files show item 3's near-tie
+  pattern.
 - **5.** Bring each host to full strength, on its own and together:
   - **Browser:** WebGPU kernels in WGSL (TypeGPU waits for the user's word), the base file cached
     through `@orkestrel/indexeddb`, and load and generation progress through `@orkestrel/emitter`.
@@ -34,6 +35,9 @@ GGUF files, at full strength on a server and in a browser, each on its own and t
     which saved 3% on Ollama's SmolLM2-135M `q4_K_M` file, 5% on its `q8_0` file, 22% on learn's BF16
     import, and 29% on BF16 with each value's bytes split by position (zstd, 2026-11-22); and a
     compressed key-value cache.
+  - **Item 3's speed deferrals:** the built compressed kernels timed against the F32 kernel at 1 and
+    64 tokens (`Q5_0` and `Q6_K` untimed), a speed gate per compressed file, and a real compressed
+    file generating in Chromium through the page harness.
 
   Close when each host meets its speed bar (on the CPU, within about 3× of Ollama's CPU daemon on the
   same file, set exactly from the item's first reading; in the browser, the GPU path faster than the
