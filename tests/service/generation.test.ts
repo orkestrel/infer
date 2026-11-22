@@ -20,6 +20,7 @@ import {
 	computeGenerationParity,
 	INSTRUCT_360M_GENERATION_CASES,
 	readGenerationSpeed,
+	scanSlowMeasures,
 	SERVICE_MESSAGES,
 	SERVICE_PROMPT,
 	SPEED_PREFILL,
@@ -168,11 +169,7 @@ describe.each(INSTRUCT_MODELS)('generation speed on $name over 15 Node workers',
 					reading.runs.every((run) => run.tokens.length === SPEED_TOKENS && run.reason === 'limit'),
 				).toBe(true)
 				expect(new Set(reading.runs.map((run) => run.tokens.join(','))).size).toBe(1)
-				// A time bounded at the recorded time over the floor is a speed bounded at the floor times
-				// the recorded speed.
-				expect(reading.rate).toBeGreaterThanOrEqual(SPEED_FLOOR * recorded.rate)
-				expect(reading.prefill).toBeLessThanOrEqual(recorded.prefill / SPEED_FLOOR)
-				expect(reading.first).toBeLessThanOrEqual(recorded.first / SPEED_FLOOR)
+				expect(scanSlowMeasures(reading, recorded, SPEED_FLOOR)).toStrictEqual([])
 			},
 		)
 	})

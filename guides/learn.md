@@ -1820,7 +1820,8 @@ The proofs behind this guide, by subject:
 - [`tests/src/server/hosts/NodeThreadHost.test.ts`](../tests/src/server/hosts/NodeThreadHost.test.ts):
   a worker that throws an `Error` or a string, or exits, after the start, through the host and
   through a thread executor, a kernel share that traps, each refusal's context, a wake that leaves
-  the generation unchanged, a program that never fails, and a `destroy` after which no worker runs.
+  the generation unchanged, a program that never fails, and an aborted start and a `destroy`, after
+  each of which no worker runs.
 - [`tests/src/core/backbones/Backbone.test.ts`](../tests/src/core/backbones/Backbone.test.ts):
   `predict` over the cache against a fresh backbone, each generation reason at its boundary, an
   abort mid-forward, between tokens, and after a forward's last block check, and two generations

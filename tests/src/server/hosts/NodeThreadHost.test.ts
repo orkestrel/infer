@@ -26,12 +26,14 @@ import {
 	MALFORMED_PROGRAMS,
 	matchesBits,
 	readRegion,
+	readSlotRise,
 	readTrap,
 	REFUSING_PROGRAM,
 	sendThreadCommand,
 	sendTrapCommand,
 	SERVING_PROGRAM,
 	SILENT_PROGRAM,
+	SILENT_TICKING_PROGRAM,
 	SLOT_PROGRAM,
 	TEST_ARCHITECTURE,
 	THROWING_PROGRAM,
@@ -213,10 +215,59 @@ describe('NodeThreadHost', () => {
 		)
 		await host.destroy()
 		await waitForDelay(TICK_WAIT)
-		const ended = Array.from(control)
-		await waitForDelay(TICK_WAIT)
-		expect(Array.from(control)).toStrictEqual(ended)
-		expect(ended.every((slot) => slot > 0)).toBe(true)
+		expect(await readSlotRise(control, TICK_WAIT)).toStrictEqual([0, 0, 0])
+		expect(Array.from(control).every((slot) => slot > 0)).toBe(true)
+	})
+
+	it('reads every slot rising while a start that never reports ready keeps its ticking workers alive, so the leak reading can fail', async () => {
+		const host = new NodeThreadHost({ size: 3, timeout: 10_000 })
+		onTestFinished(() => host.destroy())
+		const control = new Int32Array(new SharedArrayBuffer(3 * 4))
+		const controller = new AbortController()
+		const failure = new AbortController()
+		const outcome = host
+			.start(SILENT_TICKING_PROGRAM, { control: control.buffer }, controller.signal)
+			.catch((caught: unknown) => {
+				failure.abort(caught)
+				return caught
+			})
+		await waitForCondition(
+			'every worker of the pending start raises its slot',
+			() =>
+				Array.from(control, (_, index) => Atomics.load(control, index)).every((slot) => slot > 0),
+			{ budget: FAULT_WAIT, signal: failure.signal },
+		)
+		const rise = await readSlotRise(control, TICK_WAIT)
+		expect(rise).toHaveLength(3)
+		expect(rise.every((step) => step > 0)).toBe(true)
+		controller.abort(new Error('stop'))
+		expect(await outcome).toMatchObject({ code: 'ABORT' })
+	})
+
+	it('leaves no live worker after the caller aborts a start whose workers tick, so no slot moves after the ABORT rejection', async () => {
+		const host = new NodeThreadHost({ size: 3, timeout: 10_000 })
+		onTestFinished(() => host.destroy())
+		const control = new Int32Array(new SharedArrayBuffer(3 * 4))
+		const reason = new Error('stop')
+		const controller = new AbortController()
+		const failure = new AbortController()
+		const outcome = host
+			.start(SILENT_TICKING_PROGRAM, { control: control.buffer }, controller.signal)
+			.catch((caught: unknown) => {
+				failure.abort(caught)
+				return caught
+			})
+		await waitForCondition(
+			'every worker of the pending start raises its slot',
+			() =>
+				Array.from(control, (_, index) => Atomics.load(control, index)).every((slot) => slot > 0),
+			{ budget: FAULT_WAIT, signal: failure.signal },
+		)
+		controller.abort(reason)
+		expect(await outcome).toMatchObject({ code: 'ABORT', cause: reason })
+		// The host is not destroyed until the test ends, so only the start's own cleanup can have ended
+		// the workers, and the slots are read from the moment the start rejects.
+		expect(await readSlotRise(control, TICK_WAIT)).toStrictEqual([0, 0, 0])
 	})
 
 	it('blocks in wait until the slot changes or the timeout passes', () => {

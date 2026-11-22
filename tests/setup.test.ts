@@ -108,6 +108,8 @@ import {
 	STRING_THROWING_PROGRAM,
 	TICK_WAIT,
 	TICKING_PROGRAM,
+	readSlotRise,
+	SILENT_TICKING_PROGRAM,
 	TRAP_ARGUMENTS,
 	buildLayeredBase,
 	buildMergeRanks,
@@ -130,6 +132,10 @@ import {
 	INSTRUCT_360M_GENERATION_CASES,
 	readGenerationSpeed,
 	readSpeedRun,
+	scanSlowMeasures,
+	SPEED_FLOOR_CASES,
+	SPEED_FLOOR_RECORDED,
+	SPEED_FLOOR_SHARE,
 	SERVICE_MESSAGES,
 	SERVICE_PROMPT,
 	SMOLLM2_CHAT_TEMPLATE,
@@ -525,15 +531,28 @@ describe('kernel fixtures', () => {
 		expect(STRING_THROWING_PROGRAM.source).toContain("throw 'worker '")
 		expect(EXITING_PROGRAM.source).toContain('process.exit(7)')
 		expect(TICKING_PROGRAM.source).toContain('setInterval(')
+		expect(SILENT_TICKING_PROGRAM.source).toContain('setInterval(')
+		expect(SILENT_TICKING_PROGRAM.source).not.toContain('ready')
 		const sources = new Set([
 			SERVING_PROGRAM.source,
 			THROWING_PROGRAM.source,
 			STRING_THROWING_PROGRAM.source,
 			EXITING_PROGRAM.source,
 			TICKING_PROGRAM.source,
+			SILENT_TICKING_PROGRAM.source,
 		])
-		expect(sources.size).toBe(5)
+		expect(sources.size).toBe(6)
 		expect(TICK_WAIT).toBeGreaterThan(1)
+	})
+
+	it('reads no rise on slots nothing raises, and the rise of the one slot a timer raises', async () => {
+		const control = new Int32Array(new SharedArrayBuffer(3 * 4))
+		expect(await readSlotRise(control, TICK_WAIT)).toStrictEqual([0, 0, 0])
+		const timer = setInterval(() => Atomics.add(control, 1, 1), 1)
+		onTestFinished(() => clearInterval(timer))
+		const rise = await readSlotRise(control, TICK_WAIT)
+		expect([rise[0], rise[2]]).toStrictEqual([0, 0])
+		expect(rise[1]).toBeGreaterThan(0)
 	})
 
 	it('lists the raising programs and the faulting ones, each with the context its refusal carries', () => {
@@ -1236,6 +1255,25 @@ describe('setup completion and generation fixtures', () => {
 		expect(() => computeMedian([])).toThrow('at least one finite value')
 		expect(() => computeMedian([1, Number.NaN, 2])).toThrow('[1, NaN, 2]')
 		expect(() => computeMedian([1, Number.POSITIVE_INFINITY])).toThrow('finite')
+	})
+
+	it.each(SPEED_FLOOR_CASES)(
+		'names the measures past the speed floor for %s',
+		(_title, reading, slow) => {
+			expect(scanSlowMeasures(reading, SPEED_FLOOR_RECORDED, SPEED_FLOOR_SHARE)).toStrictEqual(slow)
+		},
+	)
+
+	it('passes a reading equal to the recorded one at a floor of 1, and refuses a floor outside (0, 1]', () => {
+		expect(scanSlowMeasures(SPEED_FLOOR_RECORDED, SPEED_FLOOR_RECORDED, 1)).toStrictEqual([])
+		expect(
+			scanSlowMeasures({ ...SPEED_FLOOR_RECORDED, rate: 31.999 }, SPEED_FLOOR_RECORDED, 1),
+		).toStrictEqual(['rate'])
+		for (const floor of [0, -0.5, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+			expect(() => scanSlowMeasures(SPEED_FLOOR_RECORDED, SPEED_FLOOR_RECORDED, floor)).toThrow(
+				`it was given ${floor}`,
+			)
+		}
 	})
 
 	it("builds the speed shape: the speed text's first 64 tokens, a text's first 1,024, 256 tokens, and 5 runs", () => {

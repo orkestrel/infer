@@ -1325,10 +1325,44 @@ export const TICKING_PROGRAM: ThreadProgram = Object.freeze({
 })
 
 /**
+ * Holds a caller program whose workers each add 1 to their own control slot every millisecond and
+ * never report ready, so a start on it stays pending while every slot rises, until the start bound,
+ * an abort, or a terminate ends it.
+ */
+export const SILENT_TICKING_PROGRAM: ThreadProgram = Object.freeze({
+	source: `function serveThread(setup) {
+	const control = new Int32Array(setup.control)
+	setInterval(() => Atomics.add(control, setup.index, 1), 1)
+}`,
+})
+
+/**
  * Holds the interval, in milliseconds, over which every slot of a live `TICKING_PROGRAM` rises and
  * no slot of an ended one moves: long enough that a loaded host still runs a 1 ms timer inside it.
  */
 export const TICK_WAIT = 200
+
+/**
+ * Reads how far each control slot rises over an interval: each slot's value after the interval less
+ * its value before it, so a slot no live worker raises reads 0.
+ *
+ * @param control - The control slots, which live workers of a ticking program raise
+ * @param interval - The milliseconds to watch, such as `TICK_WAIT`
+ * @returns Each slot's rise, in slot order
+ *
+ * @example
+ * ```ts
+ * await readSlotRise(new Int32Array(new SharedArrayBuffer(3 * 4)), TICK_WAIT) // [0, 0, 0]
+ * ```
+ */
+export async function readSlotRise(
+	control: Int32Array,
+	interval: number,
+): Promise<readonly number[]> {
+	const before = Array.from(control, (_, index) => Atomics.load(control, index))
+	await waitForDelay(interval)
+	return before.map((value, index) => Atomics.load(control, index) - value)
+}
 
 /**
  * Holds the `multiply` export's arguments for a share whose input address, 64 bytes below 2³¹, lies
@@ -2871,6 +2905,52 @@ export interface SpeedReading {
 	readonly rate: number
 }
 
+/** Names one measure a speed bar compares: the rate after the first token, the prefill, or the time to the first token. */
+export type SpeedMeasure = 'rate' | 'prefill' | 'first'
+
+/** Lists the measures a speed bar compares, in the order its comparison reports them. */
+export const SPEED_MEASURES: readonly SpeedMeasure[] = Object.freeze(['rate', 'prefill', 'first'])
+
+/**
+ * Lists planted speed readings against the recorded speed `SPEED_FLOOR_RECORDED` at the floor
+ * `SPEED_FLOOR_SHARE`, whose bounds are a rate of 24 and times of 400 and 160 ms, each with the
+ * measures the comparison reports past the floor: every measure at its bound and 0.001 inside it,
+ * each measure 0.001 past it, every measure past it, and a reading of `NaN`.
+ */
+export const SPEED_FLOOR_CASES: ReadonlyArray<
+	readonly [
+		title: string,
+		reading: Readonly<Record<SpeedMeasure, number>>,
+		slow: readonly SpeedMeasure[],
+	]
+> = Object.freeze([
+	['every measure at its bound', { rate: 24, prefill: 400, first: 160 }, []],
+	['every measure 0.001 inside its bound', { rate: 24.001, prefill: 399.999, first: 159.999 }, []],
+	['the rate 0.001 past its bound', { rate: 23.999, prefill: 400, first: 160 }, ['rate']],
+	['the prefill 0.001 past its bound', { rate: 24, prefill: 400.001, first: 160 }, ['prefill']],
+	['the first token 0.001 past its bound', { rate: 24, prefill: 400, first: 160.001 }, ['first']],
+	[
+		'every measure past its bound',
+		{ rate: 12, prefill: 800, first: 320 },
+		['rate', 'prefill', 'first'],
+	],
+	[
+		'a reading of NaN',
+		{ rate: Number.NaN, prefill: Number.NaN, first: Number.NaN },
+		['rate', 'prefill', 'first'],
+	],
+])
+
+/** Holds the recorded speed the planted readings of `SPEED_FLOOR_CASES` compare with. */
+export const SPEED_FLOOR_RECORDED: Readonly<Record<SpeedMeasure, number>> = Object.freeze({
+	rate: 32,
+	prefill: 300,
+	first: 120,
+})
+
+/** Holds the floor the planted readings of `SPEED_FLOOR_CASES` compare at, which keeps every bound exact in binary. */
+export const SPEED_FLOOR_SHARE = 0.75
+
 /**
  * Returns the median of a list of readings: the nearest-rank 50th percentile, which is the middle
  * value of an odd count and the lower middle value of an even one.
@@ -2976,6 +3056,41 @@ export async function readGenerationSpeed(
 		first: computeMedian(runs.map((run) => run.first)),
 		rate: computeMedian(runs.map((run) => run.rate)),
 	}
+}
+
+/**
+ * Lists the measures of a speed reading past the floor of a recorded speed, in the order rate,
+ * prefill, first: a rate below `floor` times the recorded rate, or a prefill or first-token time
+ * above the recorded time over `floor`. A measure that is not a number holds no bound.
+ *
+ * @remarks
+ * Thrown when `floor` is not above 0 and at most 1. A time bounded at the recorded time over the
+ * floor is a speed bounded at the floor times the recorded speed.
+ *
+ * @param reading - The medians a speed reading took
+ * @param recorded - The medians recorded on the reference host
+ * @param floor - The share of a recorded speed a reading must reach
+ * @returns The measures past the floor, empty when every measure holds its bound
+ *
+ * @example
+ * ```ts
+ * scanSlowMeasures({ rate: 20, prefill: 300, first: 120 }, { rate: 32, prefill: 300, first: 120 }, 0.75) // ['rate']
+ * ```
+ */
+export function scanSlowMeasures(
+	reading: Readonly<Record<SpeedMeasure, number>>,
+	recorded: Readonly<Record<SpeedMeasure, number>>,
+	floor: number,
+): readonly SpeedMeasure[] {
+	if (!(floor > 0 && floor <= 1)) {
+		throw new Error(`A speed floor is a share above 0 and at most 1; it was given ${floor}.`)
+	}
+	const held: Readonly<Record<SpeedMeasure, boolean>> = {
+		rate: reading.rate >= floor * recorded.rate,
+		prefill: reading.prefill <= recorded.prefill / floor,
+		first: reading.first <= recorded.first / floor,
+	}
+	return SPEED_MEASURES.filter((measure) => !held[measure])
 }
 
 /** Records one generation that ran to its end: its prompt, the tokens it yielded, and its reason. */
