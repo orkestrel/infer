@@ -33,3 +33,7 @@
 | 2026-11-22 | Design: the objective lane, taking `analyst`'s arguments | `planner`, Claude Opus 5.5 (Astra dark) | `plan.md` § Design |
 | 2026-11-22 | User: a quick measurement of general-purpose compression on GGUF files, and how Transformers.js and Hugging Face deliver models to a browser | `user` | `research/delivery.md`, `ROADMAP.md` item 5 |
 | 2026-11-22 | `cmp-compress`: gzip, brotli, and zstd on three SmolLM2-135M files | Orchestrator, Claude Opus 5.5 (a one-off probe) | `research/delivery.md` |
+| 2026-11-22 | Consultation on what the quantized arm reaches, and the pilot's rule: fifteen changes, no user decision | `planner`, Claude Fable 5.2 (read-only consultation) | `plan.md` § Design, § Claims, § Stops, § Deferred, § Sequence; `designs/compressed.md` |
+| 2026-11-22 | `cmp-instrument` fix round: the daemon's thrown paths, F2, F4, F5, and the recording test's move | `opus`, Claude Opus 5.5 | pending |
+| 2026-11-22 | `cmp-instrument-reaudit`: the fix round's repaired claims | `reviewer`, Claude Sonnet 5.5 | pending |
+| 2026-11-22 | Consultation on where the proof over item 2's sealed recordings belongs | `planner`, Claude Fable 5.2 (read-only consultation) | pending |

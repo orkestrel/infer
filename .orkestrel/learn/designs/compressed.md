@@ -2,28 +2,18 @@
 
 `ROADMAP.md` item 3's units, with each one's owned files and declarations, its dependencies, and its acceptance criteria. `plan.md` § Design holds the decisions and rulings, § Claims the claims (K1–K15), and § Sequence the order and estimates. Every unit's brief starts from scaffold's brief template, names only declarations listed here in a shared kind file, and puts no exported name in two briefs. A shared export list (`tests/src/core/index.test.ts`) and the guide's Surface tables are report-only for units that run in parallel; each returns an exact patch that `patch.ts` applies.
 
-## `cmp-census` (`builder`)
-
-- **Owns:** its probe folder and its download folder under the checkout's scratch, and its report.
-- **Work:** the six SmolLM2 Instruct blobs (`135m` and `360m`, each `q8_0`, `q6_K`, and `q4_K_M`) fetched from `registry.ollama.ai`, each checked against its `sha256` name, with a planted wrong digest refused; the two local Qwen3.5 `q4_K_M` model blobs read from disk. Per file: every tensor's name, extents, and format; `general.file_type`; any `output.weight`; the count of non-finite block scales. Per SmolLM2 file: the tokenizer and template fields against learn's import of the same model, with the template compiled through `createChatTemplate`. Per Qwen3.5 file: the resident byte total by format.
-- **Accept:** all eight files' format tables, the field comparison, and the digest checks, with the control's refusal.
-
-## `cmp-viability` (`opus`, taking `astra`'s unit)
-
-- **Owns:** its probe folder and its report.
-- **Work:** single-threaded and 15-worker WebAssembly SIMD multiplies for the F32 arm and the quantized arm, on `Q8_0` and `Q4_K`, and today's F32 kernel on widened weights. The shapes are the cache-resident ones (rows of 576 into 1,536 for `Q8_0`; 1,536 into 576 for `Q4_K`) and the full-size logits matrix. Counts are 1 and 64 tokens. Each arm gets a TypeScript reference.
-- **Accept:** each arm bit-equal to its reference on 1,000 random blocks at counts 1, 4, 5, and 64, with a planted one-ulp control failing; no relaxed opcode in any module, by a byte scan; the timings interleaved after an identical-sides calibration, each a median with its spread and the host's other load; and `plan.md` § Design's rule applied as written, with its third outcome.
+`cmp-census` and `cmp-viability` are closed; `plan.md` § State holds their results.
 
 ## The pilot recording (`verifier`)
 
 - **Writes:** its recordings under the checkout's scratch.
-- **Work:** through the promoted agreement instrument, on the dedicated CPU daemon: Ollama alone on the six files, over item 2's sealed sets sub-sampled by a rule fixed before the run (the non-ASCII stratum from members built under the final clean-prefix rule). It also rehearses each planted control's extent.
-- **Accept:** a stratum-by-file yield table, the daemon's CPU-only check, each served blob's digest equal to the census's, and the control values per stratum.
+- **Work:** through the promoted agreement instrument, on the dedicated CPU daemon: Ollama alone on the six files, over the 116 members `plan.md` § Design's pilot rule names (16 main members of each of six strata, and `supplement-2`'s 20 for non-ASCII). Then the control rehearsal on the first 4 members of each stratum's draw: the exponent flip at both extents on all six files, the nibble swap on the two `q4_K_M` files, and the `Q6_K` fault on the two `q6_K` files, each in a file copy.
+- **Accept:** a stratum-by-file table of decisive positions a prompt (mean, standard deviation, and n), with each stratum's fresh-set size N by § Design's formula; the daemon's CPU-only check; each served blob's digest equal to the census's; each faulted copy's scale asserted finite and its decoded block changed; and each control's catch count per stratum and file, with the extent the rule selects.
 
 ## `cmp-types` (`opus`)
 
-- **Owns:** in `src/core/types.ts`, `GGUFFormat`, `GGUFTensor`, `BlockLayout`, `MemoryLayout`, the weight layout's new types, `MultiplyCommand`, and `ExecutorInterface.multiply`'s documentation. In `src/core/constants.ts`, `GGUF_FORMATS`, `GGUF_ELEMENT_BYTES` (replaced by a block-geometry table), a new ggml type-name table, a new safetensors data-type list, and `THREAD_OPCODES`. Also `tests/src/core/index.test.ts`.
-- **Work:** the contract for `plan.md` § Design. It rules and records three questions: one multiply opcode per format or one with a format argument (`names.md` on literals that select an action); the memory order, and whether workers still derive every activation and cache offset from the architecture and limit alone; and whether the BF16-resident comparison is a bar or a stop's trigger.
+- **Owns:** in `src/core/types.ts`, `GGUFFormat`, `GGUFTensor`, `BlockLayout`, `MemoryLayout`, the weight layout's new types, the activation-format type, `MultiplyCommand`, and `ExecutorInterface.multiply`'s documentation. In `src/core/constants.ts`, `GGUF_FORMATS`, `GGUF_ELEMENT_BYTES` (replaced by a block-geometry table), a new ggml type-name table, a new safetensors data-type list, a frozen table from weight format to activation format, and `THREAD_OPCODES`. Also `tests/src/core/index.test.ts`.
+- **Work:** the contract for `plan.md` § Design. It rules and records five questions: one multiply opcode per format or one with a format argument (`names.md` on literals that select an action); the memory order, and whether workers still derive every activation and cache offset from the architecture and limit alone; whether the BF16-resident comparison is a bar or a stop's trigger; the quantized-activation region's place in the memory order, counted in bytes and sized from the architecture and limit alone, and whether the calling thread or a worker command quantizes; and the activation format, derived from the weight format by the frozen table, never a second command field, with where Q8_K sits beside `GGUFFormat`. Its brief cites the AVX2 quantizer check's reading for the quantizer's rounding.
 - **Accept:** `npm run check` on the core scope; each type claim proved and its closing line quoted; every consumer's errors listed for the units that follow, none fixed here.
 
 ## `cmp-read` (`builder`)
@@ -31,16 +21,27 @@
 - **Owns:** in `src/core/helpers.ts`, `findGGUFFormat`, `readGGUFTensorRecord`, `computeTensorBytes`, `checkGGUFTensors`, `widenTensor` and one decoding leaf per format, the block-scale check, `readGGUFTensor`, `readSafetensorsEntry`, and `matchesTensor`. In `tests/setup.ts`, the fixture block encoders and the compressed fixture builder. Their describes in `tests/src/core/helpers.test.ts` and cases in `tests/setup.test.ts`. The guide sentence its change makes false ("Its tensors are F32, F16, or BF16").
 - **Accept:** K1, and K2 with its three planted mutations, each failing a named test through `mutate.ts`; decoding at odd offsets equal; BF16 decoding equal to today's widening bits; a safetensors `Q8_0` data type refused.
 
-## The fidelity reading (`verifier`)
+## The first fidelity reading (`verifier`)
 
 - **Writes:** its readings under the checkout's scratch.
-- **Work:** learn decodes each of the six files to F32 on load and reads the pilot's recordings through today's kernel.
-- **Accept:** the largest disagreement margin per file, with the positions read, against `plan.md` § Design's 0.5-nat stop. `cmp-kernels`' brief follows it.
+- **Work:** learn decodes each of the six files to F32 on load and reads the pilot's recordings through today's kernel, then reads the one-position shift and one faulted file copy from the pilot as its planted controls.
+- **Accept:** the largest disagreement margin per file, with the positions read, against `plan.md` § Design's 0.5-nat stop, a margin from 0.35 nat flagged; each control's margin above the stop. `cmp-kernels`' brief follows it. Developmental: never reported as agreement evidence.
 
 ## `cmp-kernels` (`opus`, taking `astra`'s unit)
 
-- **Owns:** in `src/core/helpers.ts`, `emitMultiply` and the emitters it calls, one new emitter per format (and the quantizers, if the quantized arm is chosen), `buildKernel`, `multiplyRows`, `buildMultiplyArguments`, and the per-format references. In `src/core/constants.ts`, `KERNEL_PROGRAM`, `MULTIPLY_LOCALS`, and additions to `WASM_OPCODES` and `WASM_SIMD`. Also `src/core/kernels/Kernel.ts`, `src/core/executors/SerialExecutor.ts`, `src/core/executors/ThreadExecutor.ts`, and their tests, with `tests/src/core/compilers.test.ts`.
-- **Accept:** K7; threaded rows equal serial rows bit for bit; a module-byte scan finding no relaxed opcode in a strict or compressed body, with a planted relaxed opcode failing it; `WebAssembly.validate` accepting both builds.
+- **Owns:** in `src/core/helpers.ts`, `emitMultiply` and the emitters it calls, one new emitter per format, the activation quantizers (Q8_0 and Q8_K), `buildKernel`, `multiplyRows`, `buildMultiplyArguments`, and the per-format references. In `src/core/constants.ts`, `KERNEL_PROGRAM`, `MULTIPLY_LOCALS`, and additions to `WASM_OPCODES` and `WASM_SIMD`. Also `src/core/kernels/Kernel.ts`, `src/core/executors/SerialExecutor.ts`, `src/core/executors/ThreadExecutor.ts`, and their tests, with `tests/src/core/compilers.test.ts`.
+- **Accept:** K7; threaded rows equal serial rows bit for bit; a module-byte scan finding no relaxed opcode in a strict or compressed body, with a planted relaxed opcode failing it; `WebAssembly.validate` accepting both builds; the viability probe's 29 cases carried into its tests.
+- **Its measured bar** (`quality.md` § Performance), run by a `verifier`, interleaved after an identical-sides calibration, at the full-size shape on 15 workers, for all four formats at 1 and 64 tokens:
+  - `Q8_0` and `Q4_K` no slower than the viability probe's kernels by more than the spread;
+  - every format at 1 token no slower than today's kernel on widened weights;
+  - each 64-token ratio to today's kernel reported, with a stop and report above 1.5, about where the rejected F32 arm read;
+  - the cache-resident readings reported, since `Q5_0`'s matrices are that size.
+
+## The second fidelity reading (`verifier`)
+
+- **Writes:** its readings under the checkout's scratch.
+- **Work:** after `cmp-layout`, beside `cmp-identity` and before the seal's recording: learn replays the pilot's recordings through the built kernels.
+- **Accept:** the largest disagreement margin per file, with the positions read, against `plan.md` § Design's 0.5-nat stop for the adopted arm. Developmental: never reported as agreement evidence.
 
 ## `cmp-layout` (`opus`)
 
