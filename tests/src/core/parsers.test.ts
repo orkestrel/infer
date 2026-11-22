@@ -1,4 +1,4 @@
-import { parseContentRange, parseRangeResponse } from '@src/browser'
+import { parseContentRange, parseRangeResponse } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { createRangeFetch } from '../../setup.js'
 

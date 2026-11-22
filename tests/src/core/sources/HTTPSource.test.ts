@@ -1,5 +1,4 @@
-import { readGGUF, readGGUFHeader, readGGUFTensor } from '@src/core'
-import { HTTPSource } from '@src/browser'
+import { HTTPSource, readGGUF, readGGUFHeader, readGGUFTensor } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { buildHandGGUF, createRangeFetch, HAND_FILE } from '../../../setup.js'
 

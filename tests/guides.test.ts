@@ -91,6 +91,7 @@ await new GuideCommand({
 		createBackbone,
 		createChatTemplate,
 		createHead,
+		createHTTPSource,
 		createLearnJudge,
 		createLearnProvider,
 		createSampler,
@@ -113,7 +114,7 @@ await new GuideCommand({
 		THREAD_OPCODES,
 	} = await import('@src/core')
 	const { createFileSource, createNodeThreadHost } = await import('@src/server')
-	const { createHTTPSource, createWebThreadHost } = await import('@src/browser')
+	const { createWebThreadHost } = await import('@src/browser')
 	const {
 		buildConfigJSON,
 		buildHandGGUF,

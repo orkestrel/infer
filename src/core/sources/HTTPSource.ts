@@ -1,9 +1,12 @@
-import type { ByteSourceInterface } from '@src/core'
-import type { HTTPSourceOptions } from '../types.js'
-import { checkRead, checkSignal, checkSourceSize, LearnError, renderQuoted } from '@src/core'
+import type { ByteSourceInterface, HTTPSourceOptions } from '../types.js'
+import { LearnError } from '../errors.js'
 import {
 	buildRangeHeaders,
+	checkRead,
+	checkSignal,
+	checkSourceSize,
 	readResponseBytes,
+	renderQuoted,
 	renderRangeResponse,
 	requestRange,
 } from '../helpers.js'

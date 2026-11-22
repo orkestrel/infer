@@ -9,8 +9,8 @@ answers the choice, score, and noul questions `@orkestrel/agent` asks. From a ba
 a chat template, it generates and streams replies through `@orkestrel/agent`'s `createAgent`, with
 greedy or seeded sampling and stop strings. It imports a Hugging Face checkpoint into a base file in
 TypeScript, and it reads and writes the head-file format any trainer can write. `@orkestrel/learn`
-runs on any host; `@orkestrel/learn/server` adds file reads and Node worker threads, and
-`@orkestrel/learn/browser` adds HTTP range reads and Web Workers.
+runs on any host and reads model files over HTTP ranges; `@orkestrel/learn/server` adds file reads
+and Node worker threads, and `@orkestrel/learn/browser` adds Web Workers.
 
 ## Install
 

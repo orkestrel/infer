@@ -27,8 +27,8 @@ face adds host speed or host input and output, never behavior.
 The seams and their adapters, by face:
 
 - **Bytes**, behind `ByteSourceInterface`: `MemorySource` in `src/core` reads an array in memory,
-  `FileSource` in `src/server` reads a local file through `node:fs`, and `HTTPSource` in
-  `src/browser` reads a URL with one byte-range request per read.
+  `HTTPSource` in `src/core` reads a URL with one byte-range request per read through the host's
+  `fetch`, and `FileSource` in `src/server` reads a local file through `node:fs`.
 - **Threads**, behind `ExecutorInterface`: `SerialExecutor` in `src/core` runs every kernel on the
   calling thread. `ThreadExecutor` in `src/core` runs the shared-memory protocol over a
   `ThreadHostInterface`, which `NodeThreadHost` implements over `node:worker_threads` in
@@ -58,8 +58,13 @@ every read. The following fence picks the executor a page can run, where `BASE_U
 base file's URL:
 
 ```ts
-import { createBackbone, createSerialExecutor, createThreadExecutor } from '@orkestrel/learn'
-import { createHTTPSource, createWebThreadHost } from '@orkestrel/learn/browser'
+import {
+	createBackbone,
+	createHTTPSource,
+	createSerialExecutor,
+	createThreadExecutor,
+} from '@orkestrel/learn'
+import { createWebThreadHost } from '@orkestrel/learn/browser'
 
 const executor =
 	globalThis.crossOriginIsolated === true
@@ -857,6 +862,8 @@ from [`types.ts`](../src/core/types.ts):
 | Name                  | Kind      | Signature                                                                                       | Summary                                                                                                                                                                          |
 | --------------------- | --------- | ----------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `ByteSourceInterface` | interface | `{ size, read() }`                                                                              | Reads bytes of one model file by offset and length.                                                                                                                              |
+| `HTTPSourceOptions`   | interface | `{ size, headers?, fetch? }`                                                                    | Configures a byte source that reads a model file through HTTP range requests.                                                                                                    |
+| `HTTPSourceInput`     | interface | `{ headers?, fetch?, signal? }`                                                                 | Carries what `createHTTPSource` reads a file's size with: the request headers, the `fetch` function, and the request's signal.                                                   |
 | `TokenizerInterface`  | interface | `{ span, template?, begin?, end?, ends, encode(), decode(), bytes() }`                          | Encodes text into token ids and decodes token ids into text, as the base file's tokenizer metadata defines.                                                                      |
 | `TokenizerOptions`    | interface | `{ tokens, types, merges, patterns, begin?, prepend?, end?, ends?, template? }`                 | Configures a tokenizer: its byte-level BPE vocabulary, the patterns that split text, and the ids and chat template the base file names.                                          |
 | `WordMergeOptions`    | interface | `{ ranks }`                                                                                     | Configures the merge of one word: the ranks of a BPE merge list.                                                                                                                 |
@@ -955,6 +962,7 @@ and [`helpers.ts`](../src/core/helpers.ts):
 
 The implementing classes and the factories that create them, from
 [`MemorySource.ts`](../src/core/sources/MemorySource.ts),
+[`HTTPSource.ts`](../src/core/sources/HTTPSource.ts),
 [`Tokenizer.ts`](../src/core/tokenizers/Tokenizer.ts),
 [`WordMerge.ts`](../src/core/tokenizers/WordMerge.ts), [`Kernel.ts`](../src/core/kernels/Kernel.ts),
 [`SerialExecutor.ts`](../src/core/executors/SerialExecutor.ts),
@@ -966,6 +974,7 @@ The implementing classes and the factories that create them, from
 | Name                   | Kind     | Signature                                                                           | Summary                                                                                                                                                     |
 | ---------------------- | -------- | ----------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `MemorySource`         | class    | `new (bytes: Uint8Array) => ByteSourceInterface`                                    | Reads a model file held in memory, on any host.                                                                                                             |
+| `HTTPSource`           | class    | `new (url: string \| URL, options: HTTPSourceOptions) => ByteSourceInterface`       | Reads a model file over HTTP, one byte-range request per read.                                                                                              |
 | `Tokenizer`            | class    | `new (options: TokenizerOptions) => TokenizerInterface`                             | Encodes text into token ids and decodes token ids into text with a byte-level BPE vocabulary, as a GGUF base file's `tokenizer.ggml.*` metadata defines it. |
 | `WordMerge`            | class    | `new (symbols: readonly string[], options: WordMergeOptions) => WordMerge`          | Merges one word's symbols by a BPE merge list's ranks: the adjacent pair ranked first, the leftmost among equal ranks, until no adjacent pair has a rank.   |
 | `Kernel`               | class    | `new (context: ExecutorContext) => Kernel`                                          | Runs the forward's kernels over one context's memory on the calling thread, one share at a time.                                                            |
@@ -979,6 +988,7 @@ The implementing classes and the factories that create them, from
 | `createThreadExecutor` | function | `(host: ThreadHostInterface) => ExecutorInterface`                                  | Creates an executor that runs the forward's kernels across a thread host's workers, and owns that host.                                                     |
 | `createBackbone`       | function | `(source: ByteSourceInterface, input: BackboneInput) => Promise<BackboneInterface>` | Creates a backbone by loading a Llama base file onto an executor, which the backbone then owns.                                                             |
 | `createHead`           | function | `(source: ByteSourceInterface, input: HeadInput) => Promise<HeadInterface>`         | Creates a head by reading a head file and binding it to the backbone it was fitted on.                                                                      |
+| `createHTTPSource`     | function | `(url: string \| URL, input?: HTTPSourceInput) => Promise<HTTPSource>`              | Creates a byte source over a file at a URL, reading its size from a one-byte range request.                                                                 |
 | `createLearnJudge`     | function | `(options: LearnJudgeOptions) => JudgeInterface`                                    | Creates a learn judge over a backbone and its heads, behind `JudgeInterface`.                                                                               |
 | `compileKernel`        | function | `(strict: boolean, shared: boolean) => WebAssembly.Module \| undefined`             | Compiles the kernel module for one mode and one memory sharing, or returns undefined where the host refuses its bytes.                                      |
 | `Sampler`              | class    | `new (options?: SamplerOptions) => SamplerInterface`                                | Draws the next token id from next-token logits through llama.cpp's chain of top-k, top-p, temperature, and draw, repeatably under its seed.                 |
@@ -1435,15 +1445,24 @@ The sampler's steps, its option check and guards, and its limits, from
 
 ### Byte-source helpers
 
-The range and size checks, the source error, and the diagnostic quoting the byte sources share, from
+The range and size checks, the source error, and the diagnostic quoting the byte sources share, and
+the range requests and `Content-Range` readings `HTTPSource` and `createHTTPSource` send and admit,
+from [`constants.ts`](../src/core/constants.ts), [`parsers.ts`](../src/core/parsers.ts), and
 [`helpers.ts`](../src/core/helpers.ts):
 
-| Name               | Kind     | Signature                                                               | Summary                                                                                                                                          |
-| ------------------ | -------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `checkRead`        | function | `(offset: number, length: number, size: number) => void`                | Checks a byte range against the size of the file it reads.                                                                                       |
-| `checkSourceSize`  | function | `(size: number, subject: string) => void`                               | Refuses a byte source's size that is not a non-negative integer, with the `ARGUMENT` code.                                                       |
-| `buildSourceError` | function | `(cause: unknown, message: string, signal?: AbortSignal) => LearnError` | Builds the learn error a byte source raises for a host failure.                                                                                  |
-| `renderQuoted`     | function | `(text: string) => string`                                              | Renders untrusted text for a diagnostic: JSON-encoded and capped at 64 UTF-16 code units, so malformed input cannot fake or balloon the message. |
+| Name                    | Kind     | Signature                                                                                                                    | Summary                                                                                                                                             |
+| ----------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `checkRead`             | function | `(offset: number, length: number, size: number) => void`                                                                     | Checks a byte range against the size of the file it reads.                                                                                          |
+| `checkSourceSize`       | function | `(size: number, subject: string) => void`                                                                                    | Refuses a byte source's size that is not a non-negative integer, with the `ARGUMENT` code.                                                          |
+| `buildSourceError`      | function | `(cause: unknown, message: string, signal?: AbortSignal) => LearnError`                                                      | Builds the learn error a byte source raises for a host failure.                                                                                     |
+| `renderQuoted`          | function | `(text: string) => string`                                                                                                   | Renders untrusted text for a diagnostic: JSON-encoded and capped at 64 UTF-16 code units, so malformed input cannot fake or balloon the message.    |
+| `CONTENT_RANGE_PATTERN` | const    | `RegExp`                                                                                                                     | Holds the pattern a satisfied byte-range response's `Content-Range` header matches: the first and last byte sent and the file's full length.        |
+| `parseContentRange`     | function | `(value: string \| null) => readonly [first: number, last: number, size: number] \| undefined`                               | Parses a `Content-Range` header of a satisfied byte-range response.                                                                                 |
+| `parseRangeResponse`    | function | `(response: Response) => readonly [first: number, last: number, size: number] \| undefined`                                  | Parses the satisfied range a byte-range response answers with: its `Content-Range`, read as `parseContentRange` reads it, when its status is `206`. |
+| `buildRangeHeaders`     | function | `(headers: Readonly<Record<string, string>> \| undefined, first: number, last: number) => Readonly<Record<string, string>>`  | Builds the headers of one byte-range request: the caller's headers, without any `range` header of theirs, plus the range.                           |
+| `renderRangeResponse`   | function | `(response: Response) => string`                                                                                             | Renders the status and the `Content-Range` header a byte-range response answered with, for a refusal.                                               |
+| `requestRange`          | function | `(fetcher: typeof fetch, url: string, headers: Readonly<Record<string, string>>, signal?: AbortSignal) => Promise<Response>` | Sends one byte-range request and returns the response, mapping a failure to a learn error.                                                          |
+| `readResponseBytes`     | function | `(response: Response, signal?: AbortSignal) => Promise<Uint8Array<ArrayBuffer>>`                                             | Reads a response's whole body, mapping a failure to a learn error.                                                                                  |
 
 ### Chat templates
 
@@ -1590,28 +1609,16 @@ and [`constants.ts`](../src/server/constants.ts):
 ### Browser face
 
 The browser adapters, published through `@orkestrel/learn/browser`, from
-[`factories.ts`](../src/browser/factories.ts), [`HTTPSource.ts`](../src/browser/sources/HTTPSource.ts),
-[`WebThreadHost.ts`](../src/browser/hosts/WebThreadHost.ts), [`types.ts`](../src/browser/types.ts),
-[`constants.ts`](../src/browser/constants.ts), [`parsers.ts`](../src/browser/parsers.ts), and
-[`helpers.ts`](../src/browser/helpers.ts):
+[`factories.ts`](../src/browser/factories.ts),
+[`WebThreadHost.ts`](../src/browser/hosts/WebThreadHost.ts),
+[`constants.ts`](../src/browser/constants.ts), and [`helpers.ts`](../src/browser/helpers.ts):
 
-| Name                    | Kind      | Signature                                                                                                                    | Summary                                                                                                                                             |
-| ----------------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `createHTTPSource`      | function  | `(url: string \| URL, input?: HTTPSourceInput) => Promise<HTTPSource>`                                                       | Creates a byte source over a file at a URL, reading its size from a one-byte range request.                                                         |
-| `createWebThreadHost`   | function  | `(options?: ThreadHostOptions) => ThreadHostInterface`                                                                       | Creates a thread host over Web Workers, which starts only on a cross-origin isolated page.                                                          |
-| `HTTPSource`            | class     | `new (url: string \| URL, options: HTTPSourceOptions) => ByteSourceInterface`                                                | Reads a model file over HTTP, one byte-range request per read.                                                                                      |
-| `WebThreadHost`         | class     | `new (options?: ThreadHostOptions) => ThreadHostInterface`                                                                   | Starts, waits on, and destroys Web Workers for a thread program on a cross-origin isolated page.                                                    |
-| `HTTPSourceOptions`     | interface | `{ size, headers?, fetch? }`                                                                                                 | Configures a byte source that reads a model file through HTTP range requests.                                                                       |
-| `HTTPSourceInput`       | interface | `{ headers?, fetch?, signal? }`                                                                                              | Carries what `createHTTPSource` reads a file's size with: the request headers, the `fetch` function, and the request's signal.                      |
-| `WEB_THREAD_BOOTSTRAP`  | const     | `string`                                                                                                                     | Holds the bootstrap line a `WebThreadHost` appends to a program's source before a Web Worker runs it.                                               |
-| `CONTENT_RANGE_PATTERN` | const     | `RegExp`                                                                                                                     | Holds the pattern a satisfied byte-range response's `Content-Range` header matches: the first and last byte sent and the file's full length.        |
-| `parseContentRange`     | function  | `(value: string \| null) => readonly [first: number, last: number, size: number] \| undefined`                               | Parses a `Content-Range` header of a satisfied byte-range response.                                                                                 |
-| `parseRangeResponse`    | function  | `(response: Response) => readonly [first: number, last: number, size: number] \| undefined`                                  | Parses the satisfied range a byte-range response answers with: its `Content-Range`, read as `parseContentRange` reads it, when its status is `206`. |
-| `buildRangeHeaders`     | function  | `(headers: Readonly<Record<string, string>> \| undefined, first: number, last: number) => Readonly<Record<string, string>>`  | Builds the headers of one byte-range request: the caller's headers, without any `range` header of theirs, plus the range.                           |
-| `renderRangeResponse`   | function  | `(response: Response) => string`                                                                                             | Renders the status and the `Content-Range` header a byte-range response answered with, for a refusal.                                               |
-| `requestRange`          | function  | `(fetcher: typeof fetch, url: string, headers: Readonly<Record<string, string>>, signal?: AbortSignal) => Promise<Response>` | Sends one byte-range request and returns the response, mapping a failure to a learn error.                                                          |
-| `readResponseBytes`     | function  | `(response: Response, signal?: AbortSignal) => Promise<Uint8Array<ArrayBuffer>>`                                             | Reads a response's whole body, mapping a failure to a learn error.                                                                                  |
-| `watchThreadWorker`     | function  | `(worker: Worker, status: Int32Array, index: number) => void`                                                                | Records the first failure among a host's Web Workers in the host's status buffer, listening to one worker for its life.                             |
+| Name                   | Kind     | Signature                                                     | Summary                                                                                                                 |
+| ---------------------- | -------- | ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `createWebThreadHost`  | function | `(options?: ThreadHostOptions) => ThreadHostInterface`        | Creates a thread host over Web Workers, which starts only on a cross-origin isolated page.                              |
+| `WebThreadHost`        | class    | `new (options?: ThreadHostOptions) => ThreadHostInterface`    | Starts, waits on, and destroys Web Workers for a thread program on a cross-origin isolated page.                        |
+| `WEB_THREAD_BOOTSTRAP` | const    | `string`                                                      | Holds the bootstrap line a `WebThreadHost` appends to a program's source before a Web Worker runs it.                   |
+| `watchThreadWorker`    | function | `(worker: Worker, status: Int32Array, index: number) => void` | Records the first failure among a host's Web Workers in the host's status buffer, listening to one worker for its life. |
 
 ## Methods
 

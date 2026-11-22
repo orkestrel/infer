@@ -1,15 +1,25 @@
-import { compileKernel, createThreadExecutor } from '@src/core'
+import {
+	compileKernel,
+	createThreadExecutor,
+	HTTPSource,
+	readGGUF,
+	readGGUFHeader,
+	readGGUFTensor,
+} from '@src/core'
 import { WebThreadHost } from '@src/browser'
 import { describe, expect, it } from 'vitest'
 import {
+	buildHandGGUF,
 	buildTinyBase,
 	buildTinyChatBase,
 	computeGenerationParity,
 	computeParity,
+	createRangeFetch,
 	flipTensorBit,
 	GENERATION_DIGEST,
 	GENERATION_DIGEST_CASES,
 	GENERATION_DIGEST_OUTPUTS,
+	HAND_FILE,
 	PARITY_DIGEST,
 	PARITY_STATES,
 } from '../../setup.js'
@@ -45,6 +55,24 @@ describe('the strict forward and a head through ThreadExecutor on Web Workers, i
 		const parity = await computeParity(BASE, createThreadExecutor(new WebThreadHost({ size: 3 })))
 		expect(parity.decisions).toHaveLength(PARITY_STATES.length)
 		expect(parity.digest).toBe(PARITY_DIGEST)
+	})
+})
+
+// The byte source's Chromium reading: the case `tests/src/core/sources/HTTPSource.test.ts` runs on
+// Node, run through the page's own `Response`, `Headers`, and `AbortSignal`.
+describe('HTTPSource, in Chromium', () => {
+	const url = 'https://models.test/model.gguf'
+
+	it('reads a GGUF header and a tensor over ranges', async () => {
+		const file = buildHandGGUF(HAND_FILE)
+		const source = new HTTPSource(url, { size: file.length, fetch: createRangeFetch(file).fetch })
+		const header = await readGGUF(source)
+		expect(header).toStrictEqual(readGGUFHeader(file))
+		const [weights] = header.tensors
+		if (weights === undefined) throw new Error('The hand file holds a tensor.')
+		expect(Array.from(await readGGUFTensor(source, header, weights))).toStrictEqual([
+			1, 2, 3, 4, 5, 6,
+		])
 	})
 })
 

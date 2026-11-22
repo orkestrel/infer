@@ -365,6 +365,15 @@ describe('src core entry', () => {
 				'matchesOutOfVocabulary',
 				'checkSourceSize',
 				'checkCount',
+				'CONTENT_RANGE_PATTERN',
+				'HTTPSource',
+				'buildRangeHeaders',
+				'createHTTPSource',
+				'parseContentRange',
+				'parseRangeResponse',
+				'readResponseBytes',
+				'renderRangeResponse',
+				'requestRange',
 			].toSorted(),
 		)
 	})
