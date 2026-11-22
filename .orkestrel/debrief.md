@@ -230,7 +230,7 @@ The briefs' estimates summed to 1,582 minutes against 951 observed, a ratio of 0
 ## Verdict (item 3)
 
 **Resident fixes, re-proven by the evidence class that found them:**
-- **D50:** `cmp-close-check` reads R1–R3 closed or open; its verdict is below.
+- **D50:** `cmp-close-check` (`reviewer`, Claude Sonnet 5.5, an agent that wrote none of the repairs) read R1, R2, and R3 closed: `CLOSURE: CLOSED`. Its one referral, `daemon.test.ts`' native timer where `tests.md` § Delay asks for `waitForDelay`, is carried to item 4's holding plan.
 - **D44:** `tenets.md` records the user's Fable direction verbatim, bounded by "works well first".
 - **D45:** `plan.md` § Deferred records the fresh-clone release chain and the `discovery.ts` completion audit with their trigger.
 - **D64:** the verdict line above corrected, and the duplicate ledger row removed.
@@ -238,4 +238,4 @@ The briefs' estimates summed to 1,582 minutes against 951 observed, a ratio of 0
 
 **The canon delta, held:** every row whose carrier names scaffold joins item 2's held rows for the scaffold session, which lands them on the user's word; none is landed.
 
-DEBRIEF: OPEN (the scaffold rows wait for the scaffold session, on the user's word; the closure check's verdict pending)
+DEBRIEF: OPEN (the scaffold rows wait for the scaffold session, on the user's word)
