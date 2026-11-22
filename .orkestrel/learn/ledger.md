@@ -17,3 +17,6 @@
 | 2026-11-21 | User: the scaffold session lands item 2's scaffold rows, on the user's word; tell it now, and let it start nothing | `user` | `.orkestrel/debrief.md` § Verdict |
 | 2026-11-21 | User: learn's campaign folder is an exception; it stays until learn and train are finished and published | `user` | `tenets.md` |
 | 2026-11-22 | User, through the agent session: learn resumes and starts item 3, re-pinning to `@orkestrel/agent` 0.0.49 when it serves | `user` | `plan.md` § State |
+| 2026-11-22 | `cmp-http`: move the HTTP byte source into `src/core` | `opus`, Claude Opus 5.5 | pending |
+| 2026-11-22 | `cmp-absorb`: GGML block formats, llama.cpp's quantized matmul, and Ollama's SmolLM2 tags | `researcher`, Claude Haiku 5.5 (the fallback from `grok`; Cursor dark) | none: the lane held no page-fetch tool and returned 12 unknowns |
+| 2026-11-22 | `cmp-absorb`, completed from the pinned llama.cpp sources and Ollama's tag page | Orchestrator | `research/compressed.md` |
