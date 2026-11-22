@@ -79,7 +79,7 @@ export class StudyGenerationDaemon {
 	/** Creates the store and, in it, one model from each GGUF file, through a short-lived dedicated daemon stopped by its process tree.
 	 * @param sources - Each model's name and GGUF file.
 	 * @returns Each model's name, inventory digest, and blob digest, in order.
-	 * @throws StudyError - Thrown with code `CONFIG` while the serving daemon runs, `FAULT` when the preparation daemon exits or a request fails, `DEADLINE` when it does not listen in time or its process tree outlives `STUDY_GENERATION_TERMINATION` after its stop, and `CUSTODY` when the store lacks a model's blob.
+	 * @throws StudyError - Thrown with code `CONFIG` while the serving daemon runs, `FAULT` when the preparation daemon exits or a request fails, `DEADLINE` when it does not listen in time, its signal is already aborted, or its process tree outlives `STUDY_GENERATION_TERMINATION` after its stop, and `CUSTODY` when the store lacks a model's blob.
 	 * @example (await daemon.prepare([{ name: 'learn-smollm2:135m-instruct', file }]))[0].blob // the file's SHA-256
 	 */
 	async prepare(
@@ -186,6 +186,12 @@ export class StudyGenerationDaemon {
 			AbortSignal.timeout(OLLAMA_READINESS),
 			...(this.#options.signal === undefined ? [] : [this.#options.signal]),
 		])
+		// A signal already aborted never fires its event, so the wait below would have no deadline.
+		if (signal.aborted)
+			throw new StudyError(
+				'DEADLINE',
+				`The preparation daemon did not listen on ${this.#options.url}: the signal was aborted before the wait began`,
+			)
 		return new Promise((done, fail) => {
 			if (child.stderr !== null)
 				createInterface({ input: child.stderr }).on('line', (line) => {

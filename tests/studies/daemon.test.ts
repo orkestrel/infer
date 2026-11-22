@@ -61,6 +61,23 @@ describe('a dedicated daemon’s thrown paths', () => {
 		expect(await readStudyPort(port)).toBe(true)
 	}, 120_000)
 
+	it('refuses at once when its signal is already aborted, though the child never listens', async () => {
+		const port = await readStudyFreePort()
+		// The child neither listens nor exits within the test's bound, so only the refusal can settle it.
+		const daemon = new StudyGenerationDaemon({
+			executable: process.execPath,
+			arguments: ['-e', 'setTimeout(() => undefined, 12_000)'],
+			url: `http://127.0.0.1:${port}`,
+			store,
+			workspace: scratch.path,
+			signal: AbortSignal.abort(),
+		})
+		await expect(
+			daemon.prepare([{ name: model.name, file: join(scratch.path, 'absent.gguf') }]),
+		).rejects.toMatchObject({ code: 'DEADLINE' })
+		expect(await readStudyPort(port)).toBe(true)
+	}, 6000)
+
 	it('reports a stop it cannot confirm on every later stop too', async () => {
 		const port = await readStudyFreePort()
 		const executable = join(scratch.path, `node${extname(process.execPath)}`)

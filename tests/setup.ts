@@ -2141,7 +2141,8 @@ export function writeRandomBlocks(
  * Writes `count` activation rows of `columns` seeded Gaussian values at unit scale into a view from
  * an element, then plants three blocks in the first row: the format's rounding ties after a leading
  * extreme value, an all-zero block, and a block small enough that a `Q8_0` scale is subnormal in
- * half precision.
+ * half precision. It then plants one block per magnitude of `extremes` after them, each alternating
+ * the magnitude's two signs, for as many as the row holds.
  *
  * @param elements - The activation block's values: 32 for `Q8_0`, 256 for `Q8_K`
  * @param view - The values to write, such as a kernel memory's
@@ -2149,6 +2150,10 @@ export function writeRandomBlocks(
  * @param columns - The values of each row
  * @param count - The rows
  * @param seed - The seed of the draw
+ * @param extremes - The magnitudes to plant, one block each. Default: the three magnitudes below
+ * about 3.7e-37, where a `Q8_0` block's `1 / step` overflows. A magnitude of 8.33e6 or more makes
+ * the `Q8_0` scale overflow half precision and every output of the row infinite, so only a case that
+ * reads no output passes one.
  */
 export function writeActivationRows(
 	elements: number,
@@ -2157,6 +2162,7 @@ export function writeActivationRows(
 	columns: number,
 	count: number,
 	seed: number,
+	extremes: readonly number[] = [1e-37, 1e-38, 1e-40],
 ): void {
 	const random = seededRandom(seed)
 	view.set(
@@ -2178,6 +2184,13 @@ export function writeActivationRows(
 		view.subarray(offset + 2 * elements, offset + 3 * elements).map((value) => value * 3e-6),
 		offset + 2 * elements,
 	)
+	for (const [index, magnitude] of extremes.entries()) {
+		if ((index + 4) * elements > columns) break
+		view.set(
+			Float32Array.from({ length: elements }, (_, at) => (at % 2 === 0 ? magnitude : -magnitude)),
+			offset + (index + 3) * elements,
+		)
+	}
 }
 
 /**

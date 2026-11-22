@@ -1,4 +1,5 @@
 import type {
+	Architecture,
 	CheckpointTensor,
 	GGUFTensor,
 	GGUFValue,
@@ -226,6 +227,7 @@ import {
 	checkHeadWeights,
 	digestBytes,
 	computeMemoryLayout,
+	Kernel,
 	computeMemoryLength,
 	computeRotaryTable,
 	computeSharedPrefix,
@@ -360,6 +362,10 @@ import {
 	TEST_MULTIPLY,
 	LAYOUT_ARCHITECTURE,
 	LAYOUT_FORMATS,
+	BLOCK_ARCHITECTURE,
+	BLOCK_LIMIT,
+	createBlockContext,
+	writeActivationRows,
 	buildLayoutTensors,
 	buildHeadFixture,
 	buildTinyBase,
@@ -3297,7 +3303,7 @@ describe('block kernel emission', () => {
 	it('emits the half-precision widening, the rounding, and the block steps', () => {
 		expect(emitWiden(19).at(-1)).toBe(0xbe)
 		expect(emitHalf(15, 208, 19).slice(0, 5)).toStrictEqual([0x20, 15, 0x2f, 1, 0xd0])
-		expect(emitRoundHalf(21, 12, 13, 20, 14).at(-1)).toBe(0xbe)
+		expect(emitRoundHalf(21, 12, 13, 20, 14).at(-1)).toBe(0x1b)
 		expect(emitBlockDots(0, 16, 2, 3).at(-1)).toBe(38)
 		expect(emitBlockScale(1).at(-1)).toBe(35)
 		expect(emitBlockStep(34, 32)).toHaveLength(28)
@@ -3363,6 +3369,46 @@ describe('block kernel references', () => {
 		expect(new Int16Array(keyed.buffer, 260, 8)[0]).toBe(-127 * 32)
 		const tiny = quantizeQ8_KRow(new Float32Array(256).fill(1e-31), 0, 256)
 		expect(tiny.every((byte) => byte === 0)).toBe(true)
+	})
+
+	it('narrows a Q8_0 quant whose reciprocal step overflows to the ends of the signed byte, and writes a Q8_K scale as 1 / iscale', () => {
+		// Below about 3.7e-37 the step is subnormal and `1 / step` overflows to infinity, which llama.cpp's
+		// cast leaves undefined; the compiled kernel's saturating narrow gives +127 and -128.
+		const tiny = Float32Array.from({ length: 32 }, (_, index) => (index % 2 === 0 ? 1e-37 : -1e-37))
+		expect([...new Int8Array(quantizeQ8_0Row(tiny, 0, 32).buffer, 0, 4)]).toStrictEqual([
+			127, -128, 127, -128,
+		])
+		const infinite = new Float32Array(256)
+		infinite[0] = Number.POSITIVE_INFINITY
+		expect(new Float32Array(quantizeQ8_KRow(infinite, 0, 256).buffer, 256, 1)[0]).toBe(
+			Number.NEGATIVE_INFINITY,
+		)
+	})
+
+	it('quantizes a Q8_0 block whose scale overflows half precision to the infinity of its sign, as the reference does', () => {
+		const { context, command } = createBlockContext('Q8_0', 1)
+		const values = new Float32Array(context.memory.buffer)
+		writeActivationRows(
+			32,
+			values,
+			computeMemoryLayout(BLOCK_ARCHITECTURE, BLOCK_LIMIT).activations,
+			command.columns,
+			1,
+			1,
+			[8.32e6, 8.33e6, 1e7, 1e30],
+		)
+		new Kernel(context).quantize(command)
+		const [input, output, columns] = buildQuantizeArguments(context, command)
+		const span = computeActivationBytes('Q8_0', columns)
+		const written = new Uint8Array(context.memory.buffer, output, span)
+		expect([...written]).toStrictEqual([...quantizeQ8_0Row(values, input / 4, columns)])
+		const scales = new Float32Array(written.buffer, output + columns, columns / 32)
+		expect([3, 4, 5, 6].map((block) => scales[block])).toStrictEqual([
+			65_504,
+			Number.POSITIVE_INFINITY,
+			Number.POSITIVE_INFINITY,
+			Number.POSITIVE_INFINITY,
+		])
 	})
 
 	it('sums a block into the dot lanes and the lanes in the kernel order', () => {
@@ -4376,7 +4422,7 @@ describe('forward helpers', () => {
 		const start = computeMemoryLayout(LAYOUT_ARCHITECTURE, 16).weights
 		expect(weights.embedding).toStrictEqual({ offset: start, format: 'Q8_0', rows: 8 })
 		const block = requireValue(weights.blocks[0], 'block 0')
-		expect(block.attention).toBe(start + alignOffset(8 * 8 * 34, 64))
+		expect(block.attention).toBe(start + 2176)
 		expect(block.projection.map((run) => [run.format, run.rows])).toStrictEqual([
 			['Q8_0', 384],
 			['Q5_0', 128],
@@ -4384,9 +4430,9 @@ describe('forward helpers', () => {
 		expect(block.gate.map((run) => [run.format, run.rows])).toStrictEqual([['Q4_K', 1024]])
 		expect([block.output.format, block.down.format]).toStrictEqual(['Q6_K', 'F32'])
 		const [first, second] = block.projection
-		expect((second?.offset ?? 0) - (first?.offset ?? 0)).toBe(alignOffset(384 * 8 * 34, 64))
-		expect(block.output.offset - (second?.offset ?? 0)).toBe(alignOffset(128 * 8 * 22, 64))
-		expect(block.feedforward - block.output.offset).toBe(alignOffset(256 * 210, 64))
+		expect((second?.offset ?? 0) - (first?.offset ?? 0)).toBe(104_448)
+		expect(block.output.offset - (second?.offset ?? 0)).toBe(22_528)
+		expect(block.feedforward - block.output.offset).toBe(53_760)
 		expect(block.down.offset - (block.gate[0]?.offset ?? 0)).toBe(1024 * 144)
 		expect(weights.blocks[1]?.projection.map((run) => run.format)).toStrictEqual(['Q8_0'])
 		expect(weights.length).toBe(weights.norm + 4 * 256)
@@ -4404,6 +4450,42 @@ describe('forward helpers', () => {
 		]
 		expect(offsets.every((offset) => offset % 64 === 0)).toBe(true)
 		expect(offsets.toSorted((left, right) => left - right)).toStrictEqual(offsets)
+	})
+
+	it('rounds each run up to a 64-byte boundary, as literals, over a shape whose runs are not multiples of 64 bytes', () => {
+		// A head of 3 (768 over 256 query heads) makes the fused query and key run 771 rows of 816 bytes
+		// (629,136, which 64 does not divide) and the value run 3 rows of 528 bytes (1,584, likewise).
+		const shape: Architecture = {
+			...LAYOUT_ARCHITECTURE,
+			dimension: 768,
+			layers: 1,
+			queries: 256,
+			groups: 1,
+			width: 768,
+		}
+		const weights = computeWeightLayout(shape, 16, buildLayoutTensors(shape, LAYOUT_FORMATS))
+		const start = computeMemoryLayout(shape, 16).weights
+		const block = requireValue(weights.blocks[0], 'block 0')
+		expect(start % 64).toBe(0)
+		expect(block.projection.map((run) => [run.format, run.rows])).toStrictEqual([
+			['Q8_0', 771],
+			['Q5_0', 3],
+		])
+		expect(
+			[
+				weights.embedding.offset,
+				block.attention,
+				...block.projection.map((run) => run.offset),
+				block.output.offset,
+				block.feedforward,
+				...block.gate.map((run) => run.offset),
+				block.down.offset,
+				weights.norm,
+				weights.length,
+			].map((offset) => offset - start),
+		).toStrictEqual([
+			0, 6528, 9600, 638_784, 640_384, 1_124_224, 1_127_296, 1_790_848, 4_150_144, 4_153_216,
+		])
 	})
 
 	it('counts the memory past 4 GiB in bytes for a shape whose weights pass it, and refuses a missing tensor or other extents with FORMAT', () => {
@@ -4499,6 +4581,38 @@ describe('forward helpers', () => {
 			code: 'FORMAT',
 			context: { format: 'Q8_0', offset: 34 },
 		})
+	})
+
+	it('refuses to load a mixed file whose quantized matrix holds a non-finite scale, one matrix of each format', async () => {
+		const { compressed } = buildCompressedBase()
+		const header = readGGUFHeader(compressed)
+		const control = await createBackbone(new MemorySource(compressed), {
+			executor: createSerialExecutor(),
+			strict: true,
+		})
+		await control.destroy()
+		for (const [format, at] of [
+			['Q8_0', 0],
+			['Q5_0', 0],
+			['Q4_K', 2],
+			['Q6_K', 208],
+		] as const) {
+			const tensor = requireValue(
+				header.tensors.find((entry) => entry.format === format),
+				`a ${format} tensor`,
+			)
+			const broken = Uint8Array.from(compressed)
+			broken.set(
+				[0x00, 0x7c],
+				header.offset + tensor.offset + computeTensorBytes(tensor) - GGUF_BLOCKS[format].bytes + at,
+			)
+			await expect(
+				createBackbone(new MemorySource(broken), {
+					executor: createSerialExecutor(),
+					strict: true,
+				}),
+			).rejects.toMatchObject({ code: 'FORMAT', context: { format } })
+		}
 	})
 
 	it('writes the embedding, the value rows, the up rows, and the final gain where the weight layout places them', () => {

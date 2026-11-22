@@ -864,18 +864,28 @@ its piece in, and where a `ROADMAP.md` item plans it, the item; see [the roadmap
   executor, Node workers, and Chromium Web Workers, and Ollama's files read on Node. A real
   compressed file generating in Chromium through the page harness comes with item 5's browser work.
 - **Compressed-file speed.** No speed gate reads a compressed file, and no reading compares one with
-  the same model's BF16 base or with Ollama on the same file. Item 5's speed bar takes the first
-  reading.
+  the same model's BF16 base or with Ollama on the same file. No reading times the built compressed
+  kernels against the F32 kernel at 1 and 64 tokens, and the `Q5_0` and `Q6_K` kernels are untimed.
+  Item 5's speed bar takes the first reading, and a compressed file decoding slower than its widened
+  base brings it in.
 - **SmolLM2-360M-Instruct's compressed files.** The agreement reading runs SmolLM2-135M-Instruct's
   three files alone. The 360M files come in with item 4's agreement reading, or when a defect only
   a wider row shows.
 - **The decoders against reference weights.** No test reads each quantized tensor of a real file
   against the same model's unquantized weights. It comes in when a decisive disagreement the
   agreement reading cannot explain shows.
-- **A yield pilot and a fidelity reading before the kernels.** The fresh set's sizes come from item
-  2's recorded yields, and no reading of the decoders alone, through the F32 kernel, preceded the
-  multiplies on compressed blocks. Both come in when a ruling on the largest disagreement margins,
-  0.516 and 0.523 nats on `q6_K` and `q4_K_M`, calls for them.
+- **A yield pilot and a fidelity reading before the kernels.** No reading of the decoders alone,
+  through the F32 kernel, preceded the multiplies on compressed blocks, and the agreement reading
+  needs neither. The two margins past 0.5 nat (0.516 on `q6_K`, 0.523 on `q4_K_M`) come from
+  activation quantization at positions where learn itself rates its top two tokens within 0.294
+  nat, and an F32 copy of the same weights picks Ollama's top token there. Of the 13 picks outside
+  Ollama's five alternatives, 9 are shared with the F32 copy: tokens that end inside a UTF-8
+  character, which Ollama merges into its next entry and can't list, and two `<|im_end|>` picks
+  against a zero-byte entry. Matching Ollama's AVX2 `Q8_0` rounding, and the reader's byte match of
+  zero-byte special tokens, come in when a decisive disagreement shows or item 4's files show the
+  pattern.
+- **A repair round on the agreement reading.** The fresh set holds no second draw for a repair
+  round. The bar was met, and a repair round would draw fresh.
 - **Speed against Ollama and llama.cpp.** No benchmark compares learn with either on the same file.
   The agreement recording on SmolLM2-135M-Instruct, on 2026-11-20 on the host of the agreement
   readings, read Ollama decoding about 100 tokens per second against learn's 36 on Node workers, and prefilling

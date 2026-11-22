@@ -4470,11 +4470,13 @@ export function emitHalf(base: number, offset: number, scratch: number): readonl
  * `word` and `shifted` are scratch `i32` locals, `base` a scratch `f32` local, and `bias` a scratch
  * `i32` local. It mirrors `fp32_to_fp16` of llama.cpp's `ggml-impl.h`: the value's magnitude scaled
  * by 2^112 then 2^-110, plus a bias that rounds at the half-precision fraction, an overflow giving
- * the infinity of its sign. It matches `roundHalf` on every finite value.
+ * the infinity of its sign. `emitWiden` reads finite values only, so the half-precision infinity an
+ * overflow rounds to is replaced by a single-precision infinity of the same sign. It matches
+ * `roundHalf` on every finite value.
  *
  * @example
  * ```ts
- * emitRoundHalf(21, 12, 13, 20, 14).at(-1) // 0xbe, f32.reinterpret_i32
+ * emitRoundHalf(21, 12, 13, 20, 14).at(-1) // 0x1b, select
  * ```
  */
 export function emitRoundHalf(
@@ -4540,7 +4542,21 @@ export function emitRoundHalf(
 		opcodes.select,
 		opcodes.i32Or,
 		...emitSet(word),
+		...emitConstant(0x7f800000),
+		...emitGet(word),
+		...emitConstant(0x8000),
+		opcodes.i32And,
+		...emitConstant(16),
+		opcodes.i32Shl,
+		opcodes.i32Or,
+		opcodes.f32ReinterpretI32,
 		...emitWiden(word),
+		...emitGet(word),
+		...emitConstant(0x7fff),
+		opcodes.i32And,
+		...emitConstant(0x7c00),
+		opcodes.i32Eq,
+		opcodes.select,
 	]
 }
 
@@ -6555,7 +6571,10 @@ export function roundEven(value: number): number {
  * @remarks
  * Each 32 values take the scale `d = amax / 127` and the quants `roundf(value * (1 / d))`, a zero
  * `d` giving zero quants. The row holds the quants, then each block's scale rounded to half
- * precision and stored as a single-precision value, every step rounded to single precision.
+ * precision and stored as a single-precision value, every step rounded to single precision. A block
+ * whose nonzero largest magnitude is below about 3.7e-37 makes `1 / d` overflow to infinity; that
+ * cast is outside llama.cpp's defined behavior, and the quants take the compiled kernel's
+ * saturating narrow, +127 for an infinity and -128 for its negative.
  *
  * @param view - The values
  * @param offset - The element of the row's first value
@@ -6581,7 +6600,15 @@ export function quantizeQ8_0Row(
 	)
 	const inverses = steps.map((step) => (step === 0 ? 0 : 1 / step))
 	const quants = Int8Array.from({ length: columns }, (_, index) =>
-		roundAway(Math.fround((view[offset + index] ?? 0) * (inverses[Math.floor(index / 32)] ?? 0))),
+		Math.max(
+			-128,
+			Math.min(
+				127,
+				roundAway(
+					Math.fround((view[offset + index] ?? 0) * (inverses[Math.floor(index / 32)] ?? 0)),
+				),
+			),
+		),
 	)
 	const scales = steps.map((step) => roundHalf(step))
 	return Uint8Array.from([...new Uint8Array(quants.buffer), ...new Uint8Array(scales.buffer)])
@@ -6614,12 +6641,12 @@ export function quantizeQ8_KRow(
 	columns: number,
 ): Uint8Array<ArrayBuffer> {
 	const floor = Math.fround(1e-30)
-	const inverses = Float32Array.from({ length: columns / 256 }, (_, block) => {
-		const top = view
+	const tops = Float32Array.from({ length: columns / 256 }, (_, block) =>
+		view
 			.subarray(offset + 256 * block, offset + 256 * block + 256)
-			.reduce((peak, value) => (Math.abs(value) > Math.abs(peak) ? value : peak), 0)
-		return Math.abs(top) < floor ? 0 : -127 / top
-	})
+			.reduce((peak, value) => (Math.abs(value) > Math.abs(peak) ? value : peak), 0),
+	)
+	const inverses = tops.map((top) => (Math.abs(top) < floor ? 0 : -127 / top))
 	const quants = Int8Array.from({ length: columns }, (_, index) =>
 		Math.min(
 			127,
@@ -6628,7 +6655,7 @@ export function quantizeQ8_KRow(
 			),
 		),
 	)
-	const scales = inverses.map((inverse) => (inverse === 0 ? 0 : 1 / inverse))
+	const scales = tops.map((top, block) => (Math.abs(top) < floor ? 0 : 1 / (inverses[block] ?? 0)))
 	const sums = Int16Array.from({ length: columns / 32 }, (_, run) =>
 		quants.subarray(32 * run, 32 * run + 32).reduce((total, quant) => total + quant, 0),
 	)
