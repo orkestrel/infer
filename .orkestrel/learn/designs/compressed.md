@@ -21,6 +21,7 @@
 
 - **Owns:** in `src/core/helpers.ts`, `findGGUFFormat`, `readGGUFTensorRecord`, `computeTensorBytes`, `checkGGUFTensors`, `widenTensor` and one decoding leaf per format, the block-scale check, `readGGUFTensor`, `readSafetensorsEntry`, and `matchesTensor`. In `tests/setup.ts`, the fixture block encoders and the compressed fixture builder. Their describes in `tests/src/core/helpers.test.ts` and cases in `tests/setup.test.ts`. The guide sentence its change makes false ("Its tensors are F32, F16, or BF16").
 - **Accept:** K1, and K2 with its three planted mutations, each failing a named test through `mutate.ts`; decoding at odd offsets equal; BF16 decoding equal to today's widening bits; a safetensors `Q8_0` data type refused; the type check exits 0 over every scope on its commit; and a compressed fixture loads and generates through `createBackbone` and today's kernel, its weights widened on load. If that load needs an edit in a function `cmp-layout` owns (`importTensors`, `writeWeights`, `readNamedTensor`), the unit stops and reports, and the Orchestrator moves that declaration to it.
+- **`importTensors` moves here** (the Orchestrator's ruling of 2026-11-22, on `cmp-types`' report): `CheckpointTensor.format` is typed `GGUFFormat`, so the reading contract's wider `GGUFFormat` breaks `importTensors` whatever the contract does. `cmp-read` owns it through the reading fold; `cmp-layout` owns it again on the execution branch, cut after that fold.
 
 ## The first fidelity reading (`verifier`)
 
@@ -31,6 +32,7 @@
 ## `cmp-kernels` (`opus`, taking `astra`'s unit)
 
 - **Owns:** in `src/core/helpers.ts`, `emitMultiply` and the emitters it calls, one new emitter per format, the activation quantizers (Q8_0 and Q8_K), `buildKernel`, `multiplyRows`, `buildMultiplyArguments`, and the per-format references. In `src/core/constants.ts`, `KERNEL_PROGRAM`, `MULTIPLY_LOCALS`, and additions to `WASM_OPCODES` and `WASM_SIMD`. Also `src/core/kernels/Kernel.ts`, `src/core/executors/SerialExecutor.ts`, `src/core/executors/ThreadExecutor.ts`, and their tests, with `tests/src/core/compilers.test.ts`.
+- **Byte offsets:** its range checks compare offsets as unsigned, since a byte offset at or above 2³¹ wraps in the control buffer (`cmp-types`' report).
 - **Accept:** K7; threaded rows equal serial rows bit for bit; a module-byte scan finding no relaxed opcode in a strict or compressed body, with a planted relaxed opcode failing it; `WebAssembly.validate` accepting both builds; the viability probe's 29 cases carried into its tests.
 - **Its measured bar** (`quality.md` § Performance), run by a `verifier`, interleaved after an identical-sides calibration, at the full-size shape on 15 workers, for all four formats at 1 and 64 tokens:
   - `Q8_0` and `Q4_K` no slower than the viability probe's kernels by more than the spread;
@@ -46,7 +48,7 @@
 
 ## `cmp-layout` (`opus`)
 
-- **Owns:** in `src/core/helpers.ts`, `computeMemoryLayout`, the new weight-layout function, `computeMemoryLength`, `computeWeightLength`, `computeCacheOffset`, `computeActivationOffset`, `writeWeights`, `readNamedTensor`, `importTensors`, and an embedding-row decoder. Also `src/core/factories.ts` (`createBackbone`), `src/core/backbones/Backbone.ts`, their tests, and the guide sentences its change makes false.
+- **Owns:** in `src/core/helpers.ts`, `computeMemoryLayout`, the new weight-layout function, `computeMemoryLength`, `computeWeightLength`, `computeCacheOffset`, `computeActivationOffset`, `writeWeights`, `readNamedTensor`, `importTensors`, and an embedding-row decoder. Also `src/core/factories.ts` (`createBackbone`), `src/core/backbones/Backbone.ts`, their tests, the guide sentences its change makes false, and `executeForward` in `tests/setup.ts`, which still compiles under the execution contract but computes wrong once weights sit last at byte offsets (`cmp-types`' report).
 - **Accept:** K4; K5 in Node (`PARITY_DIGEST` and `GENERATION_DIGEST` unchanged with BF16 resident); K8; a shape past 4 GiB refused before anything is built, counted in bytes; the type check exits 0 over every scope on its commit.
 
 ## `cmp-identity` (`builder`)
