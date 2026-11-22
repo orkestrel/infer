@@ -1,24 +1,45 @@
 import type { StudyDefinition } from '@orkestrel/study'
 import type { StudyGenerationSeries } from '../setupStudy.js'
+import { seededRandom } from '@orkestrel/contract'
 import { createScratch, destroyScratch } from '@orkestrel/test/server'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { createBackbone, createSerialExecutor, MemorySource, readGGUFHeader } from '@src/core'
 import {
+	computeTopK,
+	createBackbone,
+	createSerialExecutor,
+	MemorySource,
+	readGGUFHeader,
+} from '@src/core'
+import { StudyGenerationDaemon } from '../../studies/generation/daemons/StudyGenerationDaemon.js'
+import {
+	StudyAgreementReader,
 	StudyGenerationAdapter,
 	buildStudyAgreementVocabulary,
+	collectStudyAgreementRecording,
+	collectStudyAgreementRows,
 	computeStudyAgreementStratum,
 	computeStudyAgreementTokens,
 	countStudyAgreementDecisive,
+	extractStudyGuideBlocks,
 	readStudyAgreementClean,
 	flipStudyAgreementBit,
 	isStudyAgreementContinuation,
 	isStudyAgreementReading,
 	judgeStudyAgreement,
 	judgeStudyAgreementPrompt,
+	judgeStudyAgreementStratum,
 	mapStudyAgreementTokens,
+	matchesStudyGenerationPlacement,
+	parseStudyAgreementEntry,
+	parseStudyAgreementReplay,
 	readStudyAgreementContinuation,
+	renderStudyAgreementEntry,
+	renderStudyAgreementReplay,
+	extractStudyAgreementSupplement,
+	extractStudyGenerationPlacement,
 	selectStudyAgreementScenarios,
+	shuffleStudyItems,
 } from '../../studies/generation/index.js'
 import { buildTinyChatBase } from '../setup.js'
 import {
@@ -375,6 +396,49 @@ describe('reading Ollama’s reply', () => {
 		expect(countStudyAgreementDecisive(['merged'], new Map([['merged', merged]]))).toBe(1)
 	})
 
+	it.each([
+		[
+			'stops before a merged non-ASCII entry, whose bytes carry the end of a character begun a token earlier',
+			[
+				[[72], [72]],
+				[[0xe2, 0x80, 0x94], [0x94]],
+				[[33], [33]],
+			],
+			1,
+		],
+		[
+			'stops before a merged stop prefix, whose bytes carry the held-back `<` ahead of its own',
+			[
+				[[72], [72]],
+				[[105], [105]],
+				[[60, 124], [124]],
+			],
+			2,
+		],
+		[
+			'reads a clean run whole',
+			[
+				[[72], [72]],
+				[
+					[0xe2, 0x80, 0x94],
+					[0xe2, 0x80, 0x94],
+				],
+				[[33], [33]],
+			],
+			3,
+		],
+		['reads an entry that reports no alternative as merged', [[[72], undefined]], 0],
+	] as const)('%s', (_, rows, clean) => {
+		const entries = rows.map(([bytes, top]) => ({
+			bytes,
+			logprob: 0,
+			top: top === undefined ? [] : [{ bytes: top, logprob: 0 }],
+		}))
+		expect(readStudyAgreementClean({ prompt: 3, reason: 'length', entries })).toEqual(
+			entries.slice(0, clean),
+		)
+	})
+
 	it('maps tokens to learn’s ids by their bytes, and refuses a missing or ambiguous match', () => {
 		const vocabulary = new Map([
 			['33', [33]],
@@ -606,5 +670,315 @@ describe('an agreement series over the protocol fixture and the tiny chat base',
 		const attempt = runs.refused?.result.attempts[0]
 		expect(attempt?.failure?.message).toBe('The model is not loaded on the CPU alone')
 		expect(attempt?.observations.map((observation) => observation.executed)).toEqual([true, false])
+	})
+
+	it('collects, outside Study, the reads the sessions retained, from the sealed result as a recording', async () => {
+		const { series } = runs
+		if (series === undefined) throw new Error('The series did not run')
+		const recording = collectStudyAgreementRecording(
+			[{ manifest: series.result.manifest, evidence: series.evidence }],
+			buildStudyGenerationRubric([
+				{
+					...STUDY_AGREEMENT_BAR,
+					scenario: 'fixture-0',
+					assertion: {
+						...STUDY_AGREEMENT_ASSERTION,
+						main: ['fixture-0', 'fixture-1', 'fixture-2', 'fixture-3'],
+						reserve: [],
+					},
+				},
+			]),
+			[],
+		)
+		expect([...recording.prompts.keys()]).toEqual(scenarios.map((scenario) => scenario.id))
+		const backbone = await createBackbone(new MemorySource(buildTinyChatBase()), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 2048,
+		})
+		try {
+			const rows = await new StudyAgreementReader({ backbone, computeTopK }).collect(recording)
+			const retained = series.result.manifest.schedule
+				.filter((trial) => trial.arm === 'learn' && trial.scenario !== 'fixture-3')
+				.map((trial) => [
+					trial.scenario,
+					readStudyGenerationRow(series.evidence, trial, 'reading', 'learn'),
+				])
+			expect([...rows.readings]).toEqual(retained)
+			expect([...rows.harness]).toEqual(['fixture-3'])
+		} finally {
+			await backbone.destroy()
+		}
+	})
+
+	it('renders the sealed series as a replay that parses to rows equal to the recording’s, and reads a changed log-probability apart', async () => {
+		const { series } = runs
+		if (series === undefined) throw new Error('The series did not run')
+		const replay = {
+			sources: [
+				{
+					result: series.result.manifest.id,
+					seal: series.result.seal.id,
+					date: series.result.manifest.created,
+				},
+			],
+			recording: collectStudyAgreementRecording(
+				[{ manifest: series.result.manifest, evidence: series.evidence }],
+				buildStudyGenerationRubric([
+					{
+						...STUDY_AGREEMENT_BAR,
+						scenario: 'fixture-0',
+						assertion: {
+							...STUDY_AGREEMENT_ASSERTION,
+							main: ['fixture-0', 'fixture-1', 'fixture-2', 'fixture-3'],
+							reserve: [],
+						},
+					},
+				]),
+				[],
+			),
+		}
+		const text = renderStudyAgreementReplay(replay)
+		const planted = text.replace(/=(-?[0-9][^ "]*)/, '=-12.5')
+		expect(planted).not.toBe(text)
+		const parsed = parseStudyAgreementReplay(text)
+		const changed = parseStudyAgreementReplay(planted)
+		if (parsed === undefined || changed === undefined)
+			throw new Error('A rendered replay did not parse')
+		expect(parsed.sources).toEqual(replay.sources)
+		const backbone = await createBackbone(new MemorySource(buildTinyChatBase()), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 2048,
+		})
+		try {
+			const reader = new StudyAgreementReader({ backbone, computeTopK })
+			const rows = await reader.collect(replay.recording)
+			expect(await reader.collect(parsed.recording)).toEqual(rows)
+			expect(await reader.collect(changed.recording)).not.toEqual(rows)
+		} finally {
+			await backbone.destroy()
+		}
+	})
+})
+
+describe('the replay text', () => {
+	it.each([
+		['a chosen token and its alternatives', '33=-0.1 33=-0.1 34=-2.5', true],
+		['a token whose text is empty', '=-7.114431381225586 32=-0.2', true],
+		['a byte past 255', '300=-0.1', false],
+		['a log-probability that is not a number', '33=low', false],
+		['a byte written with a leading zero', '033=-0.1', false],
+		['no equals sign', '33', false],
+		['no text', '', false],
+	])('parses a position that holds %s only when the renderer writes it', (_, text, admitted) => {
+		const entry = parseStudyAgreementEntry(text)
+		expect(entry === undefined ? undefined : renderStudyAgreementEntry(entry)).toBe(
+			admitted ? text : undefined,
+		)
+	})
+
+	it('refuses a replay with a missing, malformed, or undeclared member', () => {
+		const text = renderStudyAgreementReplay({
+			sources: [{ result: 'a'.repeat(64), seal: 'b'.repeat(64), date: '2026-11-20T12:00:00.000Z' }],
+			recording: {
+				continuations: new Map([['main-0', buildStudyAgreementContinuation([2, 2])]]),
+				prompts: new Map([['main-0', 'The capital of France is']]),
+				criteria: [{ id: 'prose-bar', goal: 'learn', assertion: STUDY_AGREEMENT_ASSERTION }],
+			},
+		})
+		expect(parseStudyAgreementReplay(text)?.recording.continuations.get('main-0')).toEqual(
+			buildStudyAgreementContinuation([2, 2]),
+		)
+		expect(parseStudyAgreementReplay('{}')).toBeUndefined()
+		expect(parseStudyAgreementReplay('not json')).toBeUndefined()
+		expect(
+			parseStudyAgreementReplay(text.replace('"version": "1"', '"version": "2"')),
+		).toBeUndefined()
+		expect(
+			parseStudyAgreementReplay(text.replace('"sources"', '"extra": 1,\n\t"sources"')),
+		).toBeUndefined()
+		expect(
+			parseStudyAgreementReplay(text.replace('"reason": "length"', '"reason": 7')),
+		).toBeUndefined()
+	})
+})
+
+describe('a recording for the forced read', () => {
+	const supplements = ['supplement-0', 'supplement-1']
+	const definition: StudyDefinition = {
+		...STUDY_AGREEMENT_DEFINITION,
+		scenarios: [...STUDY_AGREEMENT_SCENARIOS.map((scenario) => scenario.id), ...supplements],
+	}
+	const manifest = buildStudyGenerationManifest(
+		definition,
+		[
+			...STUDY_AGREEMENT_SCENARIOS,
+			...supplements.map((id) => ({
+				id,
+				goals: [
+					{ id: 'ollama', input: { prompt: id } },
+					{ id: 'learn', input: {} },
+				],
+			})),
+		],
+		STUDY_GENERATION_BOUNDS,
+	)
+	const evidence = Object.fromEntries(
+		manifest.schedule.map((trial) => [
+			trial.id,
+			buildStudyAgreementEvidence(STUDY_AGREEMENT_DECISIVE),
+		]),
+	)
+	const rubric = buildStudyGenerationRubric([
+		STUDY_AGREEMENT_BAR,
+		{
+			...STUDY_AGREEMENT_BAR,
+			id: 'code-bar',
+			assertion: { ...STUDY_AGREEMENT_ASSERTION, stratum: 'code' },
+		},
+		{ ...STUDY_AGREEMENT_BAR, id: 'main-0-read', assertion: { stratum: 'prose' } },
+	])
+
+	it('draws each supplement into the reserve of the stratum it extends, after the sealed reserve', () => {
+		const recording = collectStudyAgreementRecording([{ manifest, evidence }], rubric, [
+			{ stratum: 'prose', scenarios: ['supplement-0'] },
+			{ stratum: 'prose', scenarios: ['supplement-1'] },
+		])
+		expect(
+			recording.criteria.map((criterion) => [criterion.id, criterion.assertion.reserve]),
+		).toEqual([
+			['prose-bar', [...STUDY_AGREEMENT_RESERVE, 'supplement-0', 'supplement-1']],
+			['code-bar', STUDY_AGREEMENT_RESERVE],
+		])
+		expect(recording.continuations.size).toBe(26)
+		expect(recording.prompts.get('supplement-1')).toBe('supplement-1')
+	})
+
+	it('reads a supplement’s single stratum from its rubric, and refuses a rubric of two', () => {
+		const prose = buildStudyGenerationRubric([
+			{ ...STUDY_AGREEMENT_BAR, id: 'b-read', scenario: 'b', assertion: { stratum: 'prose' } },
+			{ ...STUDY_AGREEMENT_BAR, id: 'a-read', scenario: 'a', assertion: { stratum: 'prose' } },
+		])
+		const scenarios = ['b', 'a'].map((id) => ({ id, goals: [] }))
+		expect(extractStudyAgreementSupplement({ scenarios }, prose)).toEqual({
+			stratum: 'prose',
+			scenarios: ['a', 'b'],
+		})
+		const mixed = buildStudyGenerationRubric([
+			...prose.criteria,
+			{ ...STUDY_AGREEMENT_BAR, id: 'c-read', scenario: 'c', assertion: { stratum: 'code' } },
+		])
+		expect(() => extractStudyAgreementSupplement({ scenarios }, mixed)).toThrow(
+			'A supplement rubric assigns no single stratum',
+		)
+	})
+
+	it('judges a stratum over an arm’s rows as the Study grade does', () => {
+		const anchor = manifest.schedule.find((trial) => trial.scenario === 'main-0')
+		if (anchor === undefined) throw new Error('No anchor trial')
+		const recording = collectStudyAgreementRecording([{ manifest, evidence }], rubric, [])
+		const rows = collectStudyAgreementRows({ manifest, evidence }, 'learn')
+		const [criterion] = recording.criteria
+		if (criterion === undefined) throw new Error('No stratum criterion')
+		const graded = judgeStudyAgreement(
+			{
+				trial: anchor,
+				criterion: STUDY_AGREEMENT_BAR,
+				attempt: undefined,
+				evidence: evidence[anchor.id] ?? [],
+			},
+			{ manifest, evidence },
+		)
+		expect(judgeStudyAgreementStratum(criterion, rows)).toEqual({
+			verdict: graded.verdict,
+			reason: graded.reason,
+		})
+		expect(graded.verdict).toBe('achieved')
+		expect(judgeStudyAgreementStratum(criterion, { ...rows, readings: new Map() }).verdict).toBe(
+			'unknown',
+		)
+	})
+})
+
+describe('the CPU-only placement', () => {
+	it.each([
+		['loads the model alone at no video memory', [{ name: 'model', size_vram: 0 }], true],
+		['loads the model with video memory', [{ name: 'model', size_vram: 512 }], false],
+		[
+			'loads another model with video memory beside it',
+			[
+				{ name: 'model', size_vram: 0 },
+				{ name: 'other', size_vram: 1 },
+			],
+			false,
+		],
+		['does not load the model', [{ name: 'other', size_vram: 0 }], false],
+		['reports no size', [{ name: 'model' }], false],
+		['lists no model', [], false],
+	] as const)('reads a daemon that %s', (_, models, expected) => {
+		expect(
+			matchesStudyGenerationPlacement(extractStudyGenerationPlacement({ models }), 'model'),
+		).toBe(expected)
+	})
+
+	it('reads a malformed reply as no placement', () => {
+		expect(extractStudyGenerationPlacement({ models: 'none' })).toEqual([])
+		expect(extractStudyGenerationPlacement(undefined)).toEqual([])
+	})
+
+	it.each([
+		['the shared port', 'http://127.0.0.1:11434'],
+		['a host other than the loopback address', 'http://localhost:11436'],
+		['no explicit port', 'http://127.0.0.1'],
+	])('refuses a daemon on %s', (_, url) => {
+		expect(
+			() =>
+				new StudyGenerationDaemon({
+					executable: 'ollama',
+					url,
+					store: 'tmp/studies/store',
+					workspace: '.',
+				}),
+		).toThrow('is no dedicated loopback origin on a port other than 11434')
+	})
+})
+
+describe('the set builders’ draws', () => {
+	it('shuffles a list the same way for one seed, and another way for a moved seed', () => {
+		const items = Array.from({ length: 40 }, (_, index) => `passage-${index}`)
+		const once = shuffleStudyItems(items, seededRandom(7))
+		expect(shuffleStudyItems(items, seededRandom(7))).toEqual(once)
+		expect(once.toSorted()).toEqual(items.toSorted())
+		expect(once).not.toEqual(items)
+		expect(shuffleStudyItems(items, seededRandom(8))).not.toEqual(once)
+		expect(items[0]).toBe('passage-0')
+		expect(shuffleStudyItems([], seededRandom(7))).toEqual([])
+		expect(shuffleStudyItems(['only'], seededRandom(7))).toEqual(['only'])
+	})
+
+	it('reads one draw per position after the first, from the last position down', () => {
+		const draws = [0.99, 0, 0.5].values()
+		expect(shuffleStudyItems(['a', 'b', 'c', 'd'], () => draws.next().value ?? 1)).toEqual([
+			'c',
+			'b',
+			'a',
+			'd',
+		])
+		expect(draws.next().done).toBe(true)
+	})
+
+	it('splits a guide into text runs and fences, an unclosed one ending at the last line', () => {
+		expect(
+			extractStudyGuideBlocks(
+				'# Title\r\nFirst line\nsecond line\n\n```ts\nconst a = 1\n\nconst b = 2\n```\nAfter\n```\nopen',
+			),
+		).toEqual([
+			{ fence: false, lines: ['# Title', 'First line', 'second line'] },
+			{ fence: true, lines: ['const a = 1', '', 'const b = 2'] },
+			{ fence: false, lines: ['After'] },
+			{ fence: true, lines: ['open'] },
+		])
+		expect(extractStudyGuideBlocks('')).toEqual([])
 	})
 })

@@ -1,7 +1,8 @@
 import { isRecord, parseJSON } from '@orkestrel/contract'
 import { createScratch, destroyScratch } from '@orkestrel/test/server'
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { createBackbone, createSerialExecutor, MemorySource } from '@src/core'
@@ -16,11 +17,13 @@ import {
 	STUDY_AGREEMENT_DECISIVE,
 	STUDY_AGREEMENT_DEFINITION,
 	STUDY_AGREEMENT_SCENARIOS,
+	STUDY_AGREEMENT_SIZE,
 	STUDY_GENERATION_BOUNDS,
 	STUDY_GENERATION_FLIP,
 	STUDY_GENERATION_MODEL,
 	answerStudyGenerationRequest,
 	buildStudyAgreementContinuation,
+	buildStudyAgreementDraw,
 	buildStudyAgreementEvidence,
 	buildStudyConsumerTurn,
 	buildStudyGenerationManifest,
@@ -28,6 +31,12 @@ import {
 	buildStudyGenerationRubric,
 	createStudyGenerationFixture,
 	readStudyGenerationRow,
+	readStudyFreePort,
+	readStudyGuides,
+	readStudyOllamaExecutable,
+	readStudyPort,
+	readStudyProfile,
+	readStudySetFiles,
 	writeStudyGenerationStore,
 } from './setupStudy.js'
 
@@ -118,5 +127,69 @@ describe('the study harness', () => {
 			evidence[1]?.value,
 		)
 		expect(buildStudyGenerationRubric([]).criteria).toEqual([])
+	})
+
+	it('reads only the Markdown guides of a directory, each with its text', async () => {
+		const scratch = createScratch({ prefix: 'learn-setup-guides-' })
+		try {
+			writeFileSync(join(scratch.path, 'cedar.md'), '# Cedar\n')
+			writeFileSync(join(scratch.path, 'notes.txt'), 'skipped')
+			expect(await readStudyGuides(scratch.path)).toEqual([{ name: 'cedar.md', text: '# Cedar\n' }])
+		} finally {
+			await destroyScratch(scratch)
+		}
+	})
+
+	it('builds a draw whose generator the seed fixes and whose template renders a chat', () => {
+		const first = buildStudyAgreementDraw(7, buildTinyChatBase(), [])
+		const second = buildStudyAgreementDraw(7, buildTinyChatBase(), [])
+		expect([first.random(), first.random()]).toEqual([second.random(), second.random()])
+		expect(first.size).toEqual(STUDY_AGREEMENT_SIZE)
+		expect(
+			first.template.render([{ id: 'u', role: 'user', content: 'Hi' }], {
+				addGenerationPrompt: true,
+			}),
+		).toContain('Hi')
+		expect(first.tokenizer.encode('Hi').length).toBeGreaterThan(0)
+	})
+
+	it('reads a committed file as bytes and as JSON, and a profile by its name', async () => {
+		const [file] = await readStudySetFiles(['studies/agreement/study.json'])
+		expect(isRecord(file?.value) ? file.value.name : undefined).toBe('agreement')
+		expect(file?.bytes.length).toBeGreaterThan(0)
+		expect((await readStudyProfile('smollm2-135m')).settings).toMatchObject({
+			store: 'tmp/studies/store',
+		})
+	})
+
+	it('reads the Ollama binary from STUDY_OLLAMA when a test asks, and refuses it unset or naming no file', () => {
+		const inherited = process.env.STUDY_OLLAMA
+		try {
+			delete process.env.STUDY_OLLAMA
+			expect(() => readStudyOllamaExecutable()).toThrow('Set STUDY_OLLAMA to the path')
+			process.env.STUDY_OLLAMA = join(process.cwd(), 'tmp', 'no-such-ollama')
+			expect(() => readStudyOllamaExecutable()).toThrow('Set STUDY_OLLAMA to the path')
+			process.env.STUDY_OLLAMA = process.execPath
+			expect(readStudyOllamaExecutable()).toBe(process.execPath)
+		} finally {
+			if (inherited === undefined) delete process.env.STUDY_OLLAMA
+			else process.env.STUDY_OLLAMA = inherited
+		}
+	})
+
+	it('reads a free loopback port the host leaves unclaimed', async () => {
+		const port = await readStudyFreePort()
+		expect(port).toBeGreaterThan(0)
+		expect(await readStudyPort(port)).toBe(true)
+	})
+
+	it('reads a held loopback port as taken and the freed port as free', async () => {
+		const server = createServer()
+		await new Promise<void>((done) => server.listen(0, '127.0.0.1', () => done()))
+		const address = server.address()
+		const port = isRecord(address) && typeof address.port === 'number' ? address.port : 0
+		expect(await readStudyPort(port)).toBe(false)
+		await new Promise<void>((done) => server.close(() => done()))
+		expect(await readStudyPort(port)).toBe(true)
 	})
 })

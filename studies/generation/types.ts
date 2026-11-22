@@ -1,5 +1,7 @@
+import type { JSONValue, RandomFunction } from '@orkestrel/contract'
 import type {
 	BackboneInterface,
+	ChatTemplateInterface,
 	computeTopK,
 	createBackbone,
 	createChatTemplate,
@@ -8,12 +10,15 @@ import type {
 	GenerationReason,
 	MemorySource,
 	readGGUFHeader,
+	TokenizerInterface,
 } from '@orkestrel/learn'
 import type { extractTiming } from '@orkestrel/ollama'
+import type { OllamaModel } from '@orkestrel/ollama/server'
 import type { StudyProfile } from '@orkestrel/study'
 import type {
 	StudyDriverOptions,
 	StudyExchangeSinkInterface,
+	StudyGradeVerdict,
 	StudyOllamaMetadata,
 	StudyOllamaReplayInterface,
 } from '@orkestrel/study/server'
@@ -136,6 +141,223 @@ export interface StudyAgreementStratum {
 	readonly agreed: number
 	readonly decisive: number
 	readonly settled: number
+}
+
+/**
+ * Holds one arm's retained rows, keyed by scenario: Ollama's continuations, learn's forced reads, and the scenarios whose read retained a harness fault.
+ * @example const rows: StudyAgreementRows = { continuations: new Map(), readings: new Map(), harness: new Set() }
+ */
+export interface StudyAgreementRows {
+	readonly continuations: ReadonlyMap<string, StudyAgreementContinuation>
+	readonly readings: ReadonlyMap<string, StudyAgreementReading>
+	readonly harness: ReadonlySet<string>
+}
+
+/**
+ * Holds one stratum criterion a recording is judged by: its id, its goal, and the stratum's membership.
+ * @remarks
+ * On the `ollama` goal the criterion reads the stratum's decisive floor; on the `learn` goal, its bar
+ * at the assertion's shift.
+ * @example const criterion: StudyAgreementCriterion = { id: 'prose-bar', goal: 'learn', assertion }
+ */
+export interface StudyAgreementCriterion {
+	readonly id: string
+	readonly goal: string
+	readonly assertion: StudyAgreementAssertion
+}
+
+/**
+ * Holds what a forced read needs from sealed recordings: Ollama's continuation and the prompt of each scenario, and the stratum criteria with each supplement drawn into its stratum's reserve.
+ * @example const recording: StudyAgreementRecording = { continuations: new Map(), prompts: new Map(), criteria: [] }
+ */
+export interface StudyAgreementRecording {
+	readonly continuations: ReadonlyMap<string, StudyAgreementContinuation>
+	readonly prompts: ReadonlyMap<string, string>
+	readonly criteria: readonly StudyAgreementCriterion[]
+}
+
+/**
+ * Holds one sealed recording a replay was distilled from: its result id, its seal digest, and the date its manifest was created.
+ * @example const source: StudyAgreementSource = { result: 'a'.repeat(64), seal: 'b'.repeat(64), date: '2026-11-20T12:00:00.000Z' }
+ */
+export interface StudyAgreementSource {
+	readonly result: string
+	readonly seal: string
+	readonly date: string
+}
+
+/**
+ * Holds a replay of sealed recordings: what the forced read reads from them, and each recording it came from.
+ * @example const replay: StudyAgreementReplay = { sources: [], recording }
+ */
+export interface StudyAgreementReplay {
+	readonly sources: readonly StudyAgreementSource[]
+	readonly recording: StudyAgreementRecording
+}
+
+/**
+ * Holds one sealed supplement: the stratum its rubric assigns, and its scenarios in draw order.
+ * @example const supplement: StudyAgreementSupplement = { stratum: 'unicode', scenarios: ['agreement-169'] }
+ */
+export interface StudyAgreementSupplement {
+	readonly stratum: string
+	readonly scenarios: readonly string[]
+}
+
+/**
+ * Holds a verdict on one stratum criterion and the sentence that explains it.
+ * @example const judgment: StudyAgreementJudgment = { verdict: 'achieved', reason: 'prose: 392 of 392 decisive positions agree' }
+ */
+export interface StudyAgreementJudgment {
+	readonly verdict: StudyGradeVerdict['verdict']
+	readonly reason: string
+}
+
+/**
+ * Holds one fleet guide a set draws its passages from: its file name and its text.
+ * @example const guide: StudyGuide = { name: 'contract.md', text: '# Contract\n' }
+ */
+export interface StudyGuide {
+	readonly name: string
+	readonly text: string
+}
+
+/**
+ * Holds one block of a guide: a fenced code block's inner lines, or the lines of a run of text between blank lines.
+ * @example const block: StudyGuideBlock = { fence: true, lines: ['const a = 1'] }
+ */
+export interface StudyGuideBlock {
+	/** If `true`, the block is a fence's inner lines; if `false`, a run of text. */
+	readonly fence: boolean
+	readonly lines: readonly string[]
+}
+
+/**
+ * Holds the blocks a guide's lines have closed so far, the block still open, and whether a fence is open.
+ * @example const state: StudyGuideScan = { blocks: [], current: undefined, fenced: false }
+ */
+export interface StudyGuideScan {
+	readonly blocks: readonly StudyGuideBlock[]
+	readonly current: StudyGuideBlock | undefined
+	readonly fenced: boolean
+}
+
+/**
+ * Holds how many prompts each stratum of a set draws: its main scenarios and its sealed reserve.
+ * @example const size: StudyAgreementSize = { main: 16, reserve: 8 }
+ */
+export interface StudyAgreementSize {
+	readonly main: number
+	readonly reserve: number
+}
+
+/**
+ * Configures a set's draw: the seeded generator every draw reads in a fixed order, the guides, the tokenizer that counts tokens, the chat template, and each stratum's size.
+ * @remarks
+ * `random` is read in the order `collectStudyAgreementPools` and then `buildStudyAgreementSet`
+ * read it, so one seed fixes the whole set.
+ * @example const options: StudyAgreementDraw = { random: seededRandom(20_261_120), guides, tokenizer, template, size }
+ */
+export interface StudyAgreementDraw {
+	readonly random: RandomFunction
+	readonly guides: readonly StudyGuide[]
+	readonly tokenizer: Pick<TokenizerInterface, 'encode'>
+	readonly template: Pick<ChatTemplateInterface, 'render'>
+	readonly size: StudyAgreementSize
+}
+
+/** Names the agreement set's strata. */
+export type StudyAgreementStratumName =
+	| 'prose'
+	| 'code'
+	| 'digits'
+	| 'unicode'
+	| 'chat'
+	| 'whitespace'
+	| 'long'
+
+/**
+ * Holds each stratum's candidate prompts in draw order; a stratum reads the first `main` plus `reserve` of its pool.
+ * @example const pools: StudyAgreementPools = { prose: [], code: [], digits: [], unicode: [], chat: [], whitespace: [], long: [] }
+ */
+export type StudyAgreementPools = Readonly<Record<StudyAgreementStratumName, readonly string[]>>
+
+/**
+ * Holds one authored consumer conversation: its stratum, its configuration, and its user turns.
+ * @example const conversation: StudyConsumerConversation = { stratum: 'plain', turns: ['Hello'] }
+ */
+export interface StudyConsumerConversation {
+	readonly stratum: string
+	readonly system?: string
+	readonly stop?: readonly string[]
+	readonly turns: readonly string[]
+}
+
+/**
+ * Holds one file a set writes: its path from the workspace root, slash-separated, and its JSON value.
+ * @example const file: StudySetFile = { path: 'studies/agreement/rubric.json', value: { version: '1', criteria: [] } }
+ */
+export interface StudySetFile {
+	readonly path: string
+	readonly value: JSONValue
+}
+
+/**
+ * Configures one sealed supplement to a stratum: its declaration's name and question, its stratum, the number of its first scenario, and its prompts in draw order.
+ * @example const options: StudyAgreementSupplementOptions = { name: 'supplement', question: 'What does Ollama emit?', stratum: 'unicode', first: 169, prompts: ['Le café'] }
+ */
+export interface StudyAgreementSupplementOptions {
+	readonly name: string
+	readonly question: string
+	readonly stratum: string
+	readonly first: number
+	readonly prompts: readonly string[]
+}
+
+/**
+ * Names one GGUF file a dedicated store creates a model from: a learn import, or a library file Ollama's registry serves.
+ * @example const source: StudyGenerationSource = { name: 'learn-smollm2:135m-instruct', file: 'tmp/studies/imports/smollm2-135m-instruct.gguf' }
+ */
+export interface StudyGenerationSource {
+	readonly name: string
+	readonly file: string
+}
+
+/**
+ * Holds one model a dedicated store holds: its name, its inventory digest, and the SHA-256 of the GGUF file it loads, which names that file's blob.
+ * @example const model: StudyGenerationModel = { name: 'learn-smollm2:135m-instruct', digest: 'a'.repeat(64), blob: 'b'.repeat(64) }
+ */
+export interface StudyGenerationModel extends OllamaModel {
+	readonly blob: string
+}
+
+/**
+ * Holds where a daemon holds one model: its name and its `size_vram`, which mirrors the Ollama `/api/ps` member.
+ * @example const placement: StudyGenerationPlacement = { name: 'learn-smollm2:135m-instruct', vram: 0 }
+ */
+export interface StudyGenerationPlacement {
+	readonly name: unknown
+	readonly vram: unknown
+}
+
+/**
+ * Configures a dedicated CPU-only Ollama daemon over a store it creates.
+ * @remarks
+ * `executable` is the Ollama binary's path. `arguments` is the complete argument vector it runs
+ * with, which mirrors the installed `OllamaExecutable` member of that name; a protocol fixture
+ * passes a Node binary as `executable` and its entry here. Default: `['serve']`. `url` is a
+ * dedicated loopback origin on a port other than 11434. `store` is the model directory and
+ * `workspace` the daemon's working directory, each resolved against the working directory.
+ * `signal` aborts startup and use.
+ * @example const options: StudyGenerationDaemonOptions = { executable: 'C:/Tools/ollama.exe', url: 'http://127.0.0.1:11436', store: 'tmp/studies/store', workspace: '.' }
+ */
+export interface StudyGenerationDaemonOptions {
+	readonly executable: string
+	readonly arguments?: readonly string[]
+	readonly url: string
+	readonly store: string
+	readonly workspace: string
+	readonly signal?: AbortSignal
 }
 
 /** Holds one consumer turn's public input: the user's message and the conversation's configuration.

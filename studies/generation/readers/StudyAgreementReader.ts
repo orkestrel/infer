@@ -3,9 +3,15 @@ import type {
 	StudyAgreementContinuation,
 	StudyAgreementReaderOptions,
 	StudyAgreementReading,
+	StudyAgreementRecording,
+	StudyAgreementRows,
 } from '../types.js'
 import { StudyError } from '@orkestrel/study'
-import { buildStudyAgreementVocabulary, computeStudyAgreementTokens } from '../helpers.js'
+import {
+	buildStudyAgreementVocabulary,
+	computeStudyAgreementTokens,
+	selectStudyAgreementScenarios,
+} from '../helpers.js'
 
 /**
  * Reads learn's greedy pick at every position of an Ollama continuation, with Ollama's tokens forced as the prefix.
@@ -58,5 +64,42 @@ export class StudyAgreementReader {
 			picks.push(pick)
 		}
 		return { success: true, value: { prompt: tokens.length, tokens: ids, picks } }
+	}
+
+	/** Reads every scenario of a sealed recording that a stratum criterion's reserve rule selects, in id order.
+	 * @param recording - The recording's continuations, prompts, and stratum criteria.
+	 * @param signal - Cancels the reads.
+	 * @returns The recording's continuations, each selected scenario's read, and the scenarios whose read is a harness fault.
+	 * @throws StudyError - Thrown with code `FAULT` when learn predicts no token.
+	 * @example (await reader.collect(recording)).readings.size // every selected scenario that maps
+	 */
+	async collect(
+		recording: StudyAgreementRecording,
+		signal?: AbortSignal,
+	): Promise<StudyAgreementRows> {
+		const scenarios = [
+			...new Set(
+				recording.criteria.flatMap(
+					(criterion) =>
+						selectStudyAgreementScenarios(criterion.assertion, recording.continuations).scenarios,
+				),
+			),
+		].toSorted()
+		const outcomes: Array<readonly [string, Result<StudyAgreementReading, string>]> = []
+		for (const id of scenarios) {
+			const prompt = recording.prompts.get(id)
+			const continuation = recording.continuations.get(id)
+			if (prompt === undefined || continuation === undefined) continue
+			outcomes.push([id, await this.read(prompt, continuation, signal)])
+		}
+		return {
+			continuations: recording.continuations,
+			readings: new Map(
+				outcomes.flatMap(([id, outcome]) =>
+					outcome.success ? [[id, outcome.value] as const] : [],
+				),
+			),
+			harness: new Set(outcomes.flatMap(([id, outcome]) => (outcome.success ? [] : [id]))),
+		}
 	}
 }

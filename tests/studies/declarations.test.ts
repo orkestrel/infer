@@ -8,6 +8,7 @@ import { readStudyDeclaration } from '@orkestrel/study/server'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { loadStudyAdapter } from '../setupStudy.js'
 import {
 	StudyGenerationAdapter,
 	isStudyAgreementAssertion,
@@ -134,4 +135,11 @@ describe('the sealed declarations', () => {
 			}),
 		).toThrow('Generation profile differs from its settings')
 	})
+
+	it('loads the bundle’s adapter code through Study’s artifact loader, the daemon class left out', async () => {
+		const adapter = await loadStudyAdapter(resolve('studies/generation'))
+		const exports = typeof adapter === 'object' && adapter !== null ? Object.keys(adapter) : []
+		expect(exports).toContain('createStudyAdapter')
+		expect(exports).not.toContain('StudyGenerationDaemon')
+	}, 120_000)
 })

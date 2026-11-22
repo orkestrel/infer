@@ -14,26 +14,297 @@ import type {
 import type { StudyEvidenceTable, StudySealedResult } from '@orkestrel/study/server'
 import type {
 	StudyAgreementContinuation,
+	StudyAgreementDraw,
 	StudyAgreementFlip,
+	StudyAgreementSize,
 	StudyConsumerReply,
 	StudyConsumerTurn,
+	StudyGuide,
 } from '../studies/generation/index.js'
 import * as ollama from '@orkestrel/ollama'
-import { isNumber, isRecord, isString, parseJSON } from '@orkestrel/contract'
+import { isNumber, isRecord, isString, parseJSON, seededRandom } from '@orkestrel/contract'
 import { createOllamaFixture } from '@orkestrel/ollama/server'
-import { StudySeries, buildStudySchedule } from '@orkestrel/study'
+import { StudySeries, buildStudySchedule, parseStudyProfile } from '@orkestrel/study'
 import {
+	ArtifactLoader,
 	StudyResultStore,
 	collectStudyEvidence,
 	readStudyResult,
+	resolveStudyInstrument,
 	valueToWire,
 } from '@orkestrel/study/server'
 import { createHash } from 'node:crypto'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { readFile, readdir } from 'node:fs/promises'
+import { createServer } from 'node:net'
 import { join } from 'node:path'
 import * as learn from '@src/core'
 import { StudyGenerationDriver } from '../studies/generation/index.js'
 import { buildTinyChatBase, collectGeneration } from './setup.js'
+import {
+	INSTRUCT_BASE_DIGEST,
+	INSTRUCT_ROOT,
+	WORKSPACE_ROOT,
+	readCheckpointFiles,
+} from './setupServer.js'
+
+/** Holds the seed item 2's sealed agreement set and its prose supplement were drawn under. */
+export const STUDY_AGREEMENT_SEED = 20_261_120
+
+/** Holds the size each stratum of item 2's sealed set drew: 16 main prompts and a reserve of 8. */
+export const STUDY_AGREEMENT_SIZE: StudyAgreementSize = Object.freeze({ main: 16, reserve: 8 })
+
+/**
+ * Holds item 2's sealed digests, each the SHA-256 of "path LF sha256 LF" over a set's scenario files
+ * and rubrics as committed, in byte order of their paths: the main set's 194 files, and each
+ * supplement's scenarios and rubric; and the SHA-256 of the committed replay's bytes.
+ */
+export const STUDY_AGREEMENT_SEALS: Readonly<Record<string, string>> = Object.freeze({
+	main: '3dff45cb786918a5940680a56ecd887a2724f3420ba03d9e8db62c09fd262131',
+	supplement: '996743df7d6897d67a9008f213cfdae45a745033a2d239658c0f73873e03d732',
+	'supplement-2': 'c72328c7681c24a075b30907a95756df11f32920b77668a99a8248f2a53193c4',
+	'supplement-prose': '9c5dc0b32a1c3ad2f394b3d0a640e84d62c2f474680301d675d05070139703dd',
+	replay: '51bcf0c16fd14466c852c7ac013c6909089b43ae550555be055324afc756fd8f',
+})
+
+/**
+ * Holds the result ids of item 2's sealed SmolLM2-135M-Instruct recordings the committed replay
+ * was distilled from: the agreement set's, then the two non-ASCII supplements', in draw order.
+ */
+export const STUDY_AGREEMENT_SOURCES: readonly string[] = Object.freeze([
+	'cce74c2a-ef21-4034-880d-f67769dfebfb',
+	'ce171538-ff52-4ed6-aa20-d891b0e58de9',
+	'288e211c-ee8a-4021-b3be-2ca45d5e5212',
+])
+
+/**
+ * Holds the committed replay of those recordings: what the forced read reads from them, with each
+ * recording's result id, seal digest, and date, as `renderStudyAgreementReplay` writes it and the
+ * formatter lays it out.
+ */
+export const STUDY_AGREEMENT_REPLAY = join(
+	WORKSPACE_ROOT,
+	'tests',
+	'service',
+	'fixtures',
+	'recording.json',
+)
+
+/**
+ * Holds item 2's committed SmolLM2-135M-Instruct figures, as `guides/learn.md` § Agreement with
+ * Ollama records them: per stratum, the decisive positions read, every one of which agrees.
+ */
+export const STUDY_AGREEMENT_FIGURES: Readonly<Record<string, number>> = Object.freeze({
+	prose: 392,
+	code: 401,
+	digits: 414,
+	unicode: 365,
+	chat: 396,
+	whitespace: 406,
+	long: 403,
+})
+
+/** Holds the fleet guides scaffold installs, which the set's prose, code, whitespace, and long strata draw from. */
+export const STUDY_GUIDES_ROOT = join(
+	WORKSPACE_ROOT,
+	'node_modules',
+	'@orkestrel',
+	'scaffold',
+	'dist',
+	'host',
+	'guides',
+)
+
+/** Holds the dedicated origin the live preparation serves on, which item 2's profiles name. */
+export const STUDY_OLLAMA_URL = 'http://127.0.0.1:11436'
+
+/** Holds the Ollama protocol fixture the dedicated-daemon proofs start as their daemon's entry. */
+export const STUDY_OLLAMA_FIXTURE = join(
+	WORKSPACE_ROOT,
+	'tests',
+	'studies',
+	'fixtures',
+	'ollama.ts',
+)
+
+/**
+ * Reads the Ollama binary the live preparation runs, from the `STUDY_OLLAMA` environment variable.
+ * @returns The binary's path.
+ * @throws Thrown when `STUDY_OLLAMA` is unset or names no file.
+ */
+export function readStudyOllamaExecutable(): string {
+	const path = process.env.STUDY_OLLAMA
+	if (path === undefined || !existsSync(path))
+		throw new Error(
+			`Set STUDY_OLLAMA to the path of the Ollama binary the live preparation runs; it reads ${JSON.stringify(path)}`,
+		)
+	return path
+}
+
+/** Holds the git-ignored file the live preparation writes learn's SmolLM2-135M-Instruct import to. */
+export const STUDY_IMPORT_PATH = join(
+	WORKSPACE_ROOT,
+	'tmp',
+	'studies',
+	'imports',
+	'smollm2-135m-instruct.gguf',
+)
+
+/**
+ * Reads the Markdown guides in a directory, each with its name and text.
+ * @param directory - The guides' directory. Default: `STUDY_GUIDES_ROOT`
+ * @returns The guides, in the directory's listing order.
+ */
+export async function readStudyGuides(
+	directory: string = STUDY_GUIDES_ROOT,
+): Promise<readonly StudyGuide[]> {
+	const names = (await readdir(directory)).filter((name) => name.endsWith('.md'))
+	return Promise.all(
+		names.map(async (name) => ({ name, text: await readFile(join(directory, name), 'utf8') })),
+	)
+}
+
+/**
+ * Imports the pinned SmolLM2-135M-Instruct checkpoint with its `tokenizer_config.json`, the base
+ * every Instruct reading loads.
+ * @returns The base's bytes.
+ * @throws Thrown when the import's SHA-256 differs from `INSTRUCT_BASE_DIGEST`.
+ */
+export async function importStudyInstruct(): Promise<Uint8Array<ArrayBuffer>> {
+	const files = await readCheckpointFiles(INSTRUCT_ROOT)
+	const bytes = learn.importBase(files.weights, files.tokenizer, files.config, files.settings)
+	if (createHash('sha256').update(bytes).digest('hex') !== INSTRUCT_BASE_DIGEST)
+		throw new Error('The SmolLM2-135M-Instruct import differs from its pinned digest')
+	return bytes
+}
+
+/**
+ * Builds a set's draw over the installed guides, with the tokenizer and chat template of an
+ * imported base.
+ * @param seed - The draw's seed.
+ * @param base - The imported base whose tokenizer counts and whose template renders.
+ * @param guides - The guides the draw reads.
+ * @returns The draw, at item 2's size.
+ */
+export function buildStudyAgreementDraw(
+	seed: number,
+	base: Uint8Array,
+	guides: readonly StudyGuide[],
+): StudyAgreementDraw {
+	const tokenizer = learn.createTokenizer(learn.readGGUFHeader(base).metadata)
+	return {
+		random: seededRandom(seed),
+		guides,
+		tokenizer,
+		template: learn.createChatTemplate({
+			source: tokenizer.template ?? '',
+			...(tokenizer.begin === undefined ? {} : { bosToken: tokenizer.decode([tokenizer.begin]) }),
+			...(tokenizer.end === undefined ? {} : { eosToken: tokenizer.decode([tokenizer.end]) }),
+		}),
+		size: STUDY_AGREEMENT_SIZE,
+	}
+}
+
+/**
+ * Reads committed files by their slash-separated paths from the workspace root, as bytes and as parsed JSON.
+ * @param paths - The files' paths.
+ * @returns Each file's path, bytes, and parsed value, in order.
+ */
+export async function readStudySetFiles(
+	paths: readonly string[],
+): Promise<
+	ReadonlyArray<{ readonly path: string; readonly bytes: Uint8Array; readonly value: unknown }>
+> {
+	return Promise.all(
+		paths.map(async (path) => {
+			const bytes = await readFile(join(WORKSPACE_ROOT, path))
+			return { path, bytes, value: parseJSON(bytes.toString('utf8')) }
+		}),
+	)
+}
+
+/**
+ * Holds the nested `@orkestrel/agent` copies `@orkestrel/ollama` 0.0.45 and `@orkestrel/study` 0.0.29
+ * install, which the tracked profiles' `roots` omit; the loader proof admits each one present.
+ */
+export const STUDY_NESTED_ROOTS: readonly string[] = Object.freeze([
+	'node_modules/@orkestrel/ollama/node_modules/@orkestrel/agent',
+	'node_modules/@orkestrel/study/node_modules/@orkestrel/agent',
+])
+
+/**
+ * Loads a bundle's adapter code through Study's own artifact loader, built as `study check` and
+ * `study execute` build it: no built entries, the bundle as the consumer source with its
+ * `index.ts` entry, the Study package that owns the executable as the trusted instrument, and the
+ * 135M profile's roots with each present `STUDY_NESTED_ROOTS` copy.
+ * @param source - The bundle directory.
+ * @returns The adapter entry's module namespace.
+ * @throws Thrown when the loader refuses the adapter code, as Study refuses an import of a loader builtin.
+ */
+export async function loadStudyAdapter(source: string): Promise<unknown> {
+	const profile = await readStudyProfile('smollm2-135m')
+	const instrument = resolveStudyInstrument(
+		join(WORKSPACE_ROOT, 'node_modules', '@orkestrel', 'study', 'dist', 'bin', 'main.js'),
+	)
+	const roots = [
+		...profile.roots,
+		...STUDY_NESTED_ROOTS.filter((root) => existsSync(join(WORKSPACE_ROOT, root))),
+	].map((root) => join(WORKSPACE_ROOT, root))
+	const entry = join(source, 'index.ts')
+	const loader = new ArtifactLoader({
+		entries: [],
+		roots: [...new Set([...roots, instrument])],
+		source: { root: source, entry },
+		instrument,
+	})
+	loader.inspect()
+	return loader.load(entry)
+}
+
+/**
+ * Reads a profile under `studies/generation/profiles` by its name.
+ * @param name - The profile's name.
+ * @returns The parsed profile.
+ */
+export async function readStudyProfile(name: string): Promise<StudyProfile> {
+	return parseStudyProfile(
+		parseJSON(
+			await readFile(
+				join(WORKSPACE_ROOT, 'studies', 'generation', 'profiles', `${name}.json`),
+				'utf8',
+			),
+		),
+	)
+}
+
+/**
+ * Reads whether a loopback port is free by listening on it once and closing.
+ * @param port - The port.
+ * @returns True if the listen succeeded; false otherwise.
+ */
+export function readStudyPort(port: number): Promise<boolean> {
+	return new Promise((done) => {
+		const server = createServer()
+		server.once('error', () => done(false))
+		server.listen(port, '127.0.0.1', () => server.close(() => done(true)))
+	})
+}
+
+/**
+ * Reads a loopback port the host leaves free: it listens on an ephemeral port, reads the port, and closes.
+ * @returns The port, free when the listener closed.
+ */
+export function readStudyFreePort(): Promise<number> {
+	return new Promise((done, fail) => {
+		const server = createServer()
+		server.once('error', (error) => fail(error))
+		server.listen(0, '127.0.0.1', () => {
+			const address = server.address()
+			const port = isRecord(address) && isNumber(address.port) ? address.port : 0
+			server.close(() => done(port))
+		})
+	})
+}
 
 /** Holds the admitted entries an in-process generation driver runs over, as the profile selects them: learn's core as both agent and subject, and Ollama's core. */
 export const STUDY_GENERATION_MODULES = Object.freeze({

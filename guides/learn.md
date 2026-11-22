@@ -1858,12 +1858,32 @@ The proofs behind this guide, by subject:
   - [`tests/service/provider.test.ts`](../tests/service/provider.test.ts): a reply streamed through
     `createAgent` with its default options from a provider with its default sampler, its deltas,
     usage, and model stop checked against the prompt and draws the backbone recorded, and
-    `truncated` at a token cap.
+    `truncated` at a token cap;
+  - [`tests/service/ollama.test.ts`](../tests/service/ollama.test.ts): the agreement reading's
+    dedicated Ollama store, created from learn's SmolLM2-135M-Instruct import with the model the
+    135M profile pins, then served on its dedicated port with the CPU-only environment, where
+    `/api/ps` reports no video memory, for one raw greedy reply, each daemon stopped by its process
+    tree;
+  - [`tests/service/recording.test.ts`](../tests/service/recording.test.ts): over the installed
+    guides and the file `tests/service/fixtures/recording.json`, a committed replay of the 2026-11-20 reading's three sealed SmolLM2-135M-Instruct recordings
+    read under its pinned digest: the sealed set and its supplements drawn again from their seed
+    and prompts to the committed values, whose committed bytes carry the sealed digests, a moved
+    seed drawing another set, and the replay read on 15 Node workers to the figures in § Agreement
+    with Ollama, with the flipped arm and the shifted read below the bar in every stratum.
 - [`tests/studies`](../tests/studies): the `@orkestrel/study` Study of agreement with Ollama, whose
-  declarations and sealed sets live under the `studies` directory, driven over an Ollama protocol
-  fixture and the tiny chat base: the reserve rule, the bar and its planted controls, the forced
-  read, the consumer turn's first divergence and its provider invariants, and the sealed
-  declarations' strata. Run it with `npm run test:studies`.
+  declarations and sealed sets live under the `studies` directory. Over an Ollama protocol fixture
+  and the tiny chat base: the reserve rule, the bar and its planted controls, the forced read, the
+  entries before Ollama's first merged entry, the CPU-only placement, the consumer turn's first
+  divergence and its provider invariants, the sealed declarations' strata, the bundle's adapter
+  code loaded through Study's own artifact loader, which refuses adapter code that reaches
+  `node:child_process`, and a sealed series
+  rendered as a replay that parses to the rows its recording reads, where one changed
+  log-probability reads apart. Over a protocol
+  fixture run as the daemon's own process, in
+  [`tests/studies/daemon.test.ts`](../tests/studies/daemon.test.ts): the dedicated daemon stopped
+  by its process tree when its model reports video memory, when its warm request or a model's
+  creation is refused, a stop it cannot confirm reported on every later stop, and the bounded wait
+  for a process tree to exit. Run it with `npm run test:studies`.
 
 ## See also
 

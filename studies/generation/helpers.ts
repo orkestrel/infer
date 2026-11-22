@@ -1,6 +1,7 @@
-import type { Result } from '@orkestrel/contract'
+import type { ChildProcess } from 'node:child_process'
+import type { JSONValue, RandomFunction, Result } from '@orkestrel/contract'
 import type { GGUFHeader, TokenizerInterface } from '@orkestrel/learn'
-import type { StudyEvidence, StudyProfile } from '@orkestrel/study'
+import type { StudyEvidence, StudyManifest, StudyProfile, StudyRubric } from '@orkestrel/study'
 import type {
 	StudyAdjudication,
 	StudyGradeTarget,
@@ -14,13 +15,26 @@ import type {
 	StudyAgreementBase,
 	StudyAgreementChoice,
 	StudyAgreementContinuation,
+	StudyAgreementCriterion,
+	StudyAgreementDraw,
 	StudyAgreementEntry,
 	StudyAgreementFlip,
+	StudyAgreementJudgment,
+	StudyAgreementPools,
 	StudyAgreementReading,
+	StudyAgreementRecording,
+	StudyAgreementReplay,
+	StudyAgreementRows,
 	StudyAgreementStratum,
+	StudyAgreementSupplement,
+	StudyAgreementSupplementOptions,
 	StudyConsumerDivergence,
 	StudyConsumerTurn,
+	StudyGenerationPlacement,
 	StudyGenerationSettings,
+	StudyGuideBlock,
+	StudyGuideScan,
+	StudySetFile,
 } from './types.js'
 import {
 	attempt,
@@ -29,10 +43,13 @@ import {
 	isNumber,
 	isRecord,
 	isString,
+	parseJSON,
 } from '@orkestrel/contract'
-import { StudyError, isStudyError } from '@orkestrel/study'
+import { StudyError, isStudyError, parseStudyRubric } from '@orkestrel/study'
+import { collectStudyEvidence, readStudyResult } from '@orkestrel/study/server'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import {
 	STUDY_AGREEMENT_ALTERNATIVES,
@@ -41,7 +58,12 @@ import {
 	STUDY_AGREEMENT_FLOOR,
 	STUDY_AGREEMENT_GOALS,
 	STUDY_AGREEMENT_MARGIN,
+	STUDY_AGREEMENT_QUESTIONS,
+	STUDY_AGREEMENT_STRATA,
+	STUDY_AGREEMENT_SYSTEMS,
+	STUDY_AGREEMENT_UNICODE,
 	STUDY_CONSUMER_ARM,
+	STUDY_CONSUMER_CONVERSATIONS,
 	STUDY_GENERATION_DRIVER,
 	STUDY_GENERATION_OPTIONS,
 } from './constants.js'
@@ -529,11 +551,7 @@ export function computeStudyAgreementStratum(
 export function collectStudyAgreementRows(
 	input: Pick<StudyAdjudication, 'manifest' | 'evidence'>,
 	arm: string,
-): {
-	readonly continuations: ReadonlyMap<string, StudyAgreementContinuation>
-	readonly readings: ReadonlyMap<string, StudyAgreementReading>
-	readonly harness: ReadonlySet<string>
-} {
+): StudyAgreementRows {
 	const trials = input.manifest.schedule.filter((trial) => trial.arm === arm)
 	return {
 		harness: new Set(
@@ -680,16 +698,38 @@ export function judgeStudyAgreement(
 	target: StudyGradeTarget,
 	input: Pick<StudyAdjudication, 'manifest' | 'evidence'>,
 ): StudyGradeVerdict {
-	const assertion = target.criterion.assertion
+	const { id, goal, assertion } = target.criterion
 	if (isStudyAgreementPromptAssertion(assertion)) return judgeStudyAgreementPrompt(target)
 	if (!isStudyAgreementAssertion(assertion))
 		return { verdict: 'unknown', method: 'state', reason: 'Malformed assertion', references: [] }
-	const { continuations, readings, harness } = collectStudyAgreementRows(input, target.trial.arm)
-	const references = findStudyGenerationRow(target.evidence, 'continuation', 'ollama')
-	if (target.criterion.goal === 'ollama') {
-		const selection = selectStudyAgreementScenarios(assertion, continuations)
+	return {
+		...judgeStudyAgreementStratum(
+			{ id, goal, assertion },
+			collectStudyAgreementRows(input, target.trial.arm),
+		),
+		method: 'state',
+		references: findStudyGenerationRow(target.evidence, 'continuation', 'ollama'),
+	}
+}
+
+/**
+ * Judges one stratum criterion over an arm's rows: the decisive floor on the `ollama` goal, or the bar at the criterion's shift on the `learn` goal.
+ * @remarks
+ * A verdict is `unknown` whenever a scenario the reserve rule selects has no row, or, for the bar,
+ * while the stratum holds fewer decisive positions than `STUDY_AGREEMENT_FLOOR`.
+ * @param criterion - The criterion's goal and the stratum's membership.
+ * @param rows - The arm's continuations, readings, and harness faults.
+ * @returns The verdict and the sentence that explains it.
+ * @example judgeStudyAgreementStratum(criterion, rows).verdict // 'achieved'
+ */
+export function judgeStudyAgreementStratum(
+	criterion: StudyAgreementCriterion,
+	rows: StudyAgreementRows,
+): StudyAgreementJudgment {
+	const { assertion } = criterion
+	if (criterion.goal === 'ollama') {
+		const selection = selectStudyAgreementScenarios(assertion, rows.continuations)
 		const drawn = selection.scenarios.length - assertion.main.length
-		const reason = `${assertion.stratum}: ${selection.decisive} decisive of ${selection.positions} positions over ${selection.scenarios.length} scenarios, ${drawn} drawn from the reserve${selection.missing.length === 0 ? '' : `; missing ${selection.missing.join(', ')}`}`
 		return {
 			verdict:
 				selection.missing.length > 0
@@ -697,12 +737,15 @@ export function judgeStudyAgreement(
 					: selection.decisive >= STUDY_AGREEMENT_FLOOR
 						? 'achieved'
 						: 'unsuccessful',
-			method: 'state',
-			reason,
-			references,
+			reason: `${assertion.stratum}: ${selection.decisive} decisive of ${selection.positions} positions over ${selection.scenarios.length} scenarios, ${drawn} drawn from the reserve${selection.missing.length === 0 ? '' : `; missing ${selection.missing.join(', ')}`}`,
 		}
 	}
-	const reading = computeStudyAgreementStratum(assertion, continuations, readings, harness)
+	const reading = computeStudyAgreementStratum(
+		assertion,
+		rows.continuations,
+		rows.readings,
+		rows.harness,
+	)
 	return {
 		verdict:
 			reading.missing.length > 0 || reading.decisive < STUDY_AGREEMENT_FLOOR
@@ -710,10 +753,727 @@ export function judgeStudyAgreement(
 				: reading.settled >= STUDY_AGREEMENT_BAR * reading.decisive
 					? 'achieved'
 					: 'unsuccessful',
-		method: 'state',
 		reason: `shift ${assertion.shift}; ${describeStudyAgreementStratum(reading)}`,
-		references,
 	}
+}
+
+/**
+ * Collects what a forced read needs from sealed recordings: Ollama's continuation of each scenario from the `learn` arm's trials, each scenario's prompt, and the rubric's stratum criteria with each supplement appended, in order, to the reserve of the stratum it extends.
+ * @param sources - Each sealed recording's manifest and evidence; the first is the main set's.
+ * @param rubric - The main set's rubric.
+ * @param supplements - Each supplement's stratum and scenarios, in the order they are drawn.
+ * @returns The recording.
+ * @example collectStudyAgreementRecording([source], rubric, []).criteria.length // 21
+ */
+export function collectStudyAgreementRecording(
+	sources: ReadonlyArray<Pick<StudyAdjudication, 'manifest' | 'evidence'>>,
+	rubric: StudyRubric,
+	supplements: readonly StudyAgreementSupplement[],
+): StudyAgreementRecording {
+	const [arm = 'learn'] = STUDY_AGREEMENT_ARMS
+	return {
+		continuations: new Map(
+			sources.flatMap((source) => [...collectStudyAgreementRows(source, arm).continuations]),
+		),
+		prompts: new Map(
+			sources.flatMap((source) =>
+				source.manifest.scenarios.flatMap((scenario) => {
+					const input = scenario.goals[0]?.input
+					return isStudyAgreementInput(input) ? [[scenario.id, input.prompt] as const] : []
+				}),
+			),
+		),
+		criteria: rubric.criteria.flatMap((criterion) => {
+			const assertion = criterion.assertion
+			return isStudyAgreementAssertion(assertion)
+				? [
+						{
+							id: criterion.id,
+							goal: criterion.goal,
+							assertion: {
+								stratum: assertion.stratum,
+								main: assertion.main,
+								shift: assertion.shift,
+								reserve: [
+									...assertion.reserve,
+									...supplements
+										.filter((supplement) => supplement.stratum === assertion.stratum)
+										.flatMap((supplement) => supplement.scenarios),
+								],
+							},
+						},
+					]
+				: []
+		}),
+	}
+}
+
+/**
+ * Extracts the stratum a supplement's rubric assigns to every one of its prompts, and its scenarios in id order.
+ * @param manifest - The supplement's sealed manifest.
+ * @param rubric - The supplement's rubric.
+ * @returns The supplement's stratum and scenarios.
+ * @throws StudyError - Thrown with code `CONFIG` when the rubric assigns no single stratum.
+ * @example extractStudyAgreementSupplement(manifest, rubric).stratum // 'unicode'
+ */
+export function extractStudyAgreementSupplement(
+	manifest: Pick<StudyManifest, 'scenarios'>,
+	rubric: StudyRubric,
+): StudyAgreementSupplement {
+	const strata = [
+		...new Set(
+			rubric.criteria.map((criterion) =>
+				isStudyAgreementPromptAssertion(criterion.assertion)
+					? criterion.assertion.stratum
+					: undefined,
+			),
+		),
+	]
+	const [stratum] = strata
+	if (strata.length !== 1 || stratum === undefined)
+		throw new StudyError('CONFIG', 'A supplement rubric assigns no single stratum')
+	return { stratum, scenarios: manifest.scenarios.map((scenario) => scenario.id).toSorted() }
+}
+
+/**
+ * Reads sealed recordings into a replay for a forced read: the main set's result first, then each supplement's in the order its prompts are drawn, each declaration's rubric read from `studies/<name>/rubric.json` under the root.
+ * @param directories - The sealed result directories.
+ * @param root - The workspace root the declarations live under.
+ * @returns The recording `collectStudyAgreementRecording` collects, with each result's id, seal digest, and creation date.
+ * @throws StudyError - Thrown with code `CUSTODY` when a directory holds no sealed result, and `CONFIG` when no directory is named or a supplement assigns no single stratum.
+ * @example (await readStudyAgreementReplay(['tmp/studies/RESULT_ID'], '.')).recording.prompts.size // 168
+ */
+export async function readStudyAgreementReplay(
+	directories: readonly string[],
+	root: string,
+): Promise<StudyAgreementReplay> {
+	const sources = await Promise.all(
+		directories.map(async (directory) => {
+			const result = await readStudyResult(directory)
+			if (result.status !== 'sealed')
+				throw new StudyError('CUSTODY', `${directory} holds no sealed result`)
+			const text = await readFile(
+				join(root, 'studies', result.manifest.definition.name, 'rubric.json'),
+				'utf8',
+			)
+			return {
+				manifest: result.manifest,
+				evidence: await collectStudyEvidence(result),
+				rubric: parseStudyRubric(parseJSON(text)),
+				source: { result: result.manifest.id, seal: result.seal.id, date: result.manifest.created },
+			}
+		}),
+	)
+	const [main, ...supplements] = sources
+	if (main === undefined) throw new StudyError('CONFIG', 'A recording names no sealed result')
+	return {
+		sources: sources.map((source) => source.source),
+		recording: collectStudyAgreementRecording(
+			sources,
+			main.rubric,
+			supplements.map((source) => extractStudyAgreementSupplement(source.manifest, source.rubric)),
+		),
+	}
+}
+
+/**
+ * Renders one position of a continuation as replay text: the chosen token, then each alternative, each as its bytes in decimal, comma-separated, an equals sign, and its log-probability, the tokens space-separated.
+ * @param entry - The position's entry.
+ * @returns The text.
+ * @example renderStudyAgreementEntry({ bytes: [33], logprob: -0.1, top: [{ bytes: [33], logprob: -0.1 }] }) // '33=-0.1 33=-0.1'
+ */
+export function renderStudyAgreementEntry(entry: StudyAgreementEntry): string {
+	return [entry, ...entry.top]
+		.map((choice) => `${choice.bytes.join(',')}=${choice.logprob}`)
+		.join(' ')
+}
+
+/**
+ * Renders a replay as the committed JSON text: its version, its sources, its criteria, and each scenario that holds both a prompt and a continuation, in id order, each position of a continuation as `renderStudyAgreementEntry` text.
+ * @param replay - The replay.
+ * @returns The text, tab-indented, with a final line feed.
+ * @example parseStudyAgreementReplay(renderStudyAgreementReplay(replay)) // a replay equal to the one rendered
+ */
+export function renderStudyAgreementReplay(replay: StudyAgreementReplay): string {
+	const { continuations, prompts, criteria } = replay.recording
+	return `${JSON.stringify(
+		{
+			version: '1',
+			sources: replay.sources,
+			criteria,
+			scenarios: [...continuations.keys()].toSorted().flatMap((id) => {
+				const prompt = prompts.get(id)
+				const continuation = continuations.get(id)
+				return prompt === undefined || continuation === undefined
+					? []
+					: [
+							{
+								id,
+								prompt,
+								continuation: {
+									prompt: continuation.prompt,
+									...(continuation.completion === undefined
+										? {}
+										: { completion: continuation.completion }),
+									reason: continuation.reason,
+									entries: continuation.entries.map(renderStudyAgreementEntry),
+								},
+							},
+						]
+			}),
+		},
+		null,
+		'\t',
+	)}\n`
+}
+
+/**
+ * Checks whether a record holds no member outside a declared list.
+ * @param value - The record.
+ * @param keys - The declared members.
+ * @returns True if every own key of the record is declared; false otherwise.
+ * @example matchesStudyKeys({ id: 'a' }, ['id', 'prompt']) // true
+ */
+export function matchesStudyKeys(
+	value: Readonly<Record<string, unknown>>,
+	keys: readonly string[],
+): boolean {
+	return Object.keys(value).every((key) => keys.includes(key))
+}
+
+/**
+ * Extracts where a daemon holds its models from an `/api/ps` reply.
+ * @param value - The parsed reply.
+ * @returns Each listed model's name and `size_vram`, as the reply carries them; empty when it lists none.
+ * @example extractStudyGenerationPlacement({ models: [{ name: 'model', size_vram: 0 }] }) // [{ name: 'model', vram: 0 }]
+ */
+export function extractStudyGenerationPlacement(
+	value: unknown,
+): readonly StudyGenerationPlacement[] {
+	return (isRecord(value) && isArray(value.models) ? value.models : [])
+		.filter(isRecord)
+		.map((entry) => ({ name: entry.name, vram: entry.size_vram }))
+}
+
+/**
+ * Checks whether a daemon holds a model on the CPU alone: the model is loaded, and every loaded model reports `size_vram` 0.
+ * @param placements - The placements `extractStudyGenerationPlacement` extracts.
+ * @param model - The model's name.
+ * @returns True if the model is loaded and no model holds video memory; false otherwise.
+ * @example matchesStudyGenerationPlacement([{ name: 'model', vram: 0 }], 'model') // true
+ */
+export function matchesStudyGenerationPlacement(
+	placements: readonly StudyGenerationPlacement[],
+	model: string,
+): boolean {
+	return (
+		placements.some((entry) => entry.name === model) &&
+		placements.every((entry) => entry.vram === 0)
+	)
+}
+
+/**
+ * Waits for a child process to exit, and refuses when it outlives a bound.
+ * @param child - The child; one that already exited resolves at once.
+ * @param timeout - The bound, in milliseconds.
+ * @returns A promise that resolves on the child's exit.
+ * @throws StudyError - Thrown with code `DEADLINE` when the child has not exited within the bound.
+ * @example await awaitStudyExit(child, 30_000)
+ */
+export function awaitStudyExit(
+	child: Pick<ChildProcess, 'exitCode' | 'signalCode' | 'once'>,
+	timeout: number,
+): Promise<void> {
+	if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve()
+	return new Promise((done, fail) => {
+		const timer = setTimeout(
+			() =>
+				fail(new StudyError('DEADLINE', `The process tree outlived ${timeout} ms after its stop`)),
+			timeout,
+		)
+		child.once('exit', () => {
+			clearTimeout(timer)
+			done()
+		})
+	})
+}
+
+/**
+ * Shuffles a list with a seeded generator by the Fisher–Yates draw: from the last position down, each position takes the item at a drawn position at or before it.
+ * @param items - The list; it stays unchanged.
+ * @param random - The seeded generator, read once per position after the first.
+ * @returns A shuffled copy.
+ * @example shuffleStudyItems(['a', 'b', 'c'], seededRandom(7)) // the same order on every run
+ */
+export function shuffleStudyItems<T>(items: readonly T[], random: RandomFunction): readonly T[] {
+	const order = Array.from(
+		{ length: Math.max(0, items.length - 1) },
+		(_, step) => items.length - 1 - step,
+	).reduce<readonly number[]>(
+		(positions, index) => {
+			const other = Math.floor(random() * (index + 1))
+			return positions.with(index, positions[other] ?? other).with(other, positions[index] ?? index)
+		},
+		items.map((_, index) => index),
+	)
+	const rank = new Map(order.map((original, position) => [original, position] as const))
+	return items
+		.map((item, original) => ({ item, position: rank.get(original) ?? original }))
+		.toSorted((left, right) => left.position - right.position)
+		.map((entry) => entry.item)
+}
+
+/**
+ * Advances a guide's block scan by one line: a fence line opens or closes a fenced block, a blank line closes a run of text, and any other line joins the open block.
+ * @param scan - The scan so far.
+ * @param line - The next line.
+ * @returns The scan after the line.
+ * @example advanceStudyGuideScan({ blocks: [], current: undefined, fenced: false }, 'Text').current // { fence: false, lines: ['Text'] }
+ */
+export function advanceStudyGuideScan(scan: StudyGuideScan, line: string): StudyGuideScan {
+	const closed = scan.current === undefined ? scan.blocks : [...scan.blocks, scan.current]
+	if (line.startsWith('```'))
+		return scan.fenced
+			? { blocks: closed, current: undefined, fenced: false }
+			: { blocks: closed, current: { fence: true, lines: [] }, fenced: true }
+	if (scan.fenced)
+		return {
+			...scan,
+			current:
+				scan.current === undefined
+					? undefined
+					: { ...scan.current, lines: [...scan.current.lines, line] },
+		}
+	if (line.trim() === '') return { blocks: closed, current: undefined, fenced: false }
+	const current = scan.current ?? { fence: false, lines: [] }
+	return { ...scan, current: { ...current, lines: [...current.lines, line] } }
+}
+
+/**
+ * Extracts a guide's blocks: each fenced code block's inner lines, and each run of text lines between blank lines, in order.
+ * @param text - The guide's text.
+ * @returns The blocks; an unclosed fence or run ends at the last line.
+ * @example extractStudyGuideBlocks('One\n\n```\ncode\n```').length // 2
+ */
+export function extractStudyGuideBlocks(text: string): readonly StudyGuideBlock[] {
+	const scan = text.split(/\r\n|\n/).reduce<StudyGuideScan>(advanceStudyGuideScan, {
+		blocks: [],
+		current: undefined,
+		fenced: false,
+	})
+	return scan.current === undefined ? scan.blocks : [...scan.blocks, scan.current]
+}
+
+/**
+ * Picks an integer from a closed range with a seeded generator.
+ * @param random - The seeded generator, read once.
+ * @param low - The least integer.
+ * @param high - The greatest integer.
+ * @returns The integer.
+ * @example pickStudyInteger(seededRandom(7), 1, 6) // the same face on every run
+ */
+export function pickStudyInteger(random: RandomFunction, low: number, high: number): number {
+	return low + Math.floor(random() * (high - low + 1))
+}
+
+/**
+ * Builds one digits prompt by the form its position selects, cycling through eight: an arithmetic run, sums, a times table, dates, decimals, an invoice, hexadecimal codes, and census years.
+ * @param position - The prompt's position in the stratum's pool.
+ * @param random - The seeded generator, read in the form's own order.
+ * @returns The prompt.
+ * @example buildStudyAgreementDigits(0, seededRandom(7)) // an arithmetic run that ends on a comma
+ */
+export function buildStudyAgreementDigits(position: number, random: RandomFunction): string {
+	const form = position % 8
+	if (form === 0) {
+		const start = pickStudyInteger(random, 2, 90)
+		const step = pickStudyInteger(random, 2, 17)
+		return `${Array.from({ length: 6 }, (_, index) => start + step * index).join(', ')},`
+	}
+	if (form === 1) {
+		const a = pickStudyInteger(random, 100, 999)
+		const b = pickStudyInteger(random, 100, 999)
+		const c = pickStudyInteger(random, 100, 999)
+		const d = pickStudyInteger(random, 100, 999)
+		return `Compute: ${a} + ${b} = ${a + b}\nCompute: ${c} + ${d} =`
+	}
+	if (form === 2) {
+		const base = pickStudyInteger(random, 3, 12)
+		const from = pickStudyInteger(random, 2, 6)
+		return `${Array.from({ length: 4 }, (_, index) => `${base} x ${from + index} = ${base * (from + index)}`).join('\n')}\n${base} x ${from + 4} =`
+	}
+	if (form === 3) {
+		const year = pickStudyInteger(random, 1990, 2030)
+		const month = String(pickStudyInteger(random, 1, 12)).padStart(2, '0')
+		const day = pickStudyInteger(random, 1, 20)
+		return `${Array.from({ length: 4 }, (_, index) => `${year}-${month}-${String(day + index).padStart(2, '0')}`).join(', ')},`
+	}
+	if (form === 4) {
+		const step = pickStudyInteger(random, 1, 9) / 8
+		return `${Array.from({ length: 5 }, (_, index) => (step * (index + 1)).toFixed(3)).join(', ')},`
+	}
+	if (form === 5) {
+		const invoice = pickStudyInteger(random, 1000, 9999)
+		const items = pickStudyInteger(random, 2, 9)
+		const dollars = pickStudyInteger(random, 5, 99)
+		const cents = pickStudyInteger(random, 10, 99)
+		return `Invoice ${invoice}: ${items} items at $${dollars}.${cents} each, subtotal $`
+	}
+	if (form === 6) {
+		const start = pickStudyInteger(random, 10, 200)
+		return `${Array.from({ length: 5 }, (_, index) => `0x${(start + index).toString(16).toUpperCase().padStart(2, '0')}`).join(', ')},`
+	}
+	const start = pickStudyInteger(random, 1800, 1990)
+	const step = pickStudyInteger(random, 2, 12)
+	return `Census years: ${Array.from({ length: 5 }, (_, index) => start + step * index).join(', ')},`
+}
+
+/**
+ * Checks whether a passage can stand as a prompt: it is well-formed UTF-16 and carries no chat-template marker.
+ * @param text - The passage.
+ * @returns True if the passage is well-formed and holds no `<|`; false otherwise.
+ * @example matchesStudyAgreementPassage('Plain text.') // true
+ */
+export function matchesStudyAgreementPassage(text: string): boolean {
+	return !text.includes('<|') && text.isWellFormed()
+}
+
+/**
+ * Draws a long prompt from a guide's lines at one start: from the start, eight lines at a time, until the text reaches a token count drawn between 1,100 and 1,899 or the guide ends.
+ * @param lines - The guide's lines.
+ * @param start - The first line.
+ * @param draw - The seeded generator, read once for the target, and the tokenizer that counts.
+ * @returns The passage when it holds 1,024 to 1,980 tokens and can stand as a prompt; undefined otherwise.
+ * @example buildStudyAgreementLong(lines, 0, draw) // undefined when the guide is short
+ */
+export function buildStudyAgreementLong(
+	lines: readonly string[],
+	start: number,
+	draw: Pick<StudyAgreementDraw, 'random' | 'tokenizer'>,
+): string | undefined {
+	const target = 1100 + Math.floor(draw.random() * 800)
+	const end =
+		Array.from(
+			{ length: Math.ceil(Math.max(0, lines.length - start - 1) / 8) + 1 },
+			(_, step) => start + 1 + 8 * step,
+		).find(
+			(candidate) =>
+				candidate >= lines.length ||
+				draw.tokenizer.encode(lines.slice(start, candidate).join('\n')).length >= target,
+		) ?? lines.length
+	const text = lines.slice(start, end).join('\n')
+	const tokens = draw.tokenizer.encode(text).length
+	return tokens >= 1024 && tokens <= 1980 && matchesStudyAgreementPassage(text) ? text : undefined
+}
+
+/**
+ * Collects each stratum's candidate prompts by its rule, reading the generator in one fixed order, before any prompt is drawn into a set.
+ * @remarks
+ * The guides are shuffled by name and halved: the first half supplies the long stratum alone, and the
+ * second half the prose, code, and whitespace strata, so no long prompt shares a guide with another
+ * stratum. Prose takes text runs of 25 words or more and at most 700 characters that open with no
+ * table, heading, quote, list, or digit and hold no code span or link; code takes fences of 4 to 24
+ * lines and at most 400 tokens; whitespace takes the first 7 lines of a table of 4 lines or more with
+ * a run of three spaces and at most 700 tokens; long takes three shuffled starts per guide. Digits are
+ * generated; the non-ASCII and chat strata are authored, the chat prompts rendered by the template.
+ * @param draw - The seeded generator, the guides, the tokenizer, the template, and the size.
+ * @returns Each stratum's pool, in draw order.
+ * @throws StudyError - Thrown with code `CONFIG` when a pool holds fewer prompts than a stratum draws.
+ * @example collectStudyAgreementPools(draw).prose.length // every eligible prose passage
+ */
+export function collectStudyAgreementPools(draw: StudyAgreementDraw): StudyAgreementPools {
+	const { random, tokenizer, template, size } = draw
+	const guides = shuffleStudyItems(
+		draw.guides
+			.filter((guide) => guide.name.endsWith('.md'))
+			.toSorted((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0)),
+		random,
+	)
+	const half = Math.floor(guides.length / 2)
+	const blocks = guides.slice(half).flatMap((guide) => extractStudyGuideBlocks(guide.text))
+	const prose = shuffleStudyItems(
+		blocks
+			.filter((block) => !block.fence)
+			.map((block) => block.lines.join(' '))
+			.filter(
+				(text) =>
+					!/^[|#>\-*\d]/.test(text) &&
+					!text.includes('`') &&
+					!text.includes('](') &&
+					text.split(' ').length >= 25 &&
+					text.length <= 700 &&
+					matchesStudyAgreementPassage(text),
+			),
+		random,
+	)
+	const code = shuffleStudyItems(
+		blocks
+			.filter((block) => block.fence && block.lines.length >= 4 && block.lines.length <= 24)
+			.map((block) => block.lines.join('\n'))
+			.filter((text) => matchesStudyAgreementPassage(text) && tokenizer.encode(text).length <= 400),
+		random,
+	)
+	const whitespace = shuffleStudyItems(
+		blocks
+			.filter(
+				(block) =>
+					!block.fence &&
+					block.lines.length >= 4 &&
+					block.lines.every((line) => line.startsWith('|')),
+			)
+			.map((block) => block.lines.slice(0, 7).join('\n'))
+			.filter(
+				(text) =>
+					/  {2,}/.test(text) &&
+					matchesStudyAgreementPassage(text) &&
+					tokenizer.encode(text).length <= 700,
+			),
+		random,
+	)
+	const longs = guides.slice(0, half).flatMap((guide) => {
+		const lines = guide.text.split(/\r\n|\n/)
+		return shuffleStudyItems(
+			Array.from({ length: Math.max(0, lines.length - 40) }, (_, index) => index),
+			random,
+		)
+			.slice(0, 3)
+			.flatMap((start) => buildStudyAgreementLong(lines, start, draw) ?? [])
+	})
+	const chat = shuffleStudyItems(STUDY_AGREEMENT_QUESTIONS, random).map((question, index) =>
+		template.render(
+			index % 2 === 0
+				? [
+						{
+							id: 's',
+							role: 'system',
+							content: STUDY_AGREEMENT_SYSTEMS[index % STUDY_AGREEMENT_SYSTEMS.length] ?? '',
+						},
+						{ id: 'u', role: 'user', content: question },
+					]
+				: [{ id: 'u', role: 'user', content: question }],
+			{ addGenerationPrompt: true },
+		),
+	)
+	const digits = Array.from({ length: size.main + size.reserve }, (_, position) =>
+		buildStudyAgreementDigits(position, random),
+	)
+	const unicode = shuffleStudyItems(STUDY_AGREEMENT_UNICODE, random)
+	const pools = {
+		prose,
+		code,
+		digits,
+		unicode,
+		chat,
+		whitespace,
+		long: shuffleStudyItems(longs, random),
+	}
+	const short = STUDY_AGREEMENT_STRATA.find(
+		(stratum) => pools[stratum].length < size.main + size.reserve,
+	)
+	if (short !== undefined)
+		throw new StudyError(
+			'CONFIG',
+			`The ${short} pool holds ${pools[short].length} prompts where a stratum draws ${size.main + size.reserve}`,
+		)
+	return pools
+}
+
+/**
+ * Builds a set from its pools: each stratum's main and reserve prompts, numbered in one seeded shuffle, the consumer conversations numbered in a second, and the agreement and consumer rubrics.
+ * @remarks
+ * Each agreement scenario holds the `ollama` goal with its prompt and the `learn` goal. Each stratum
+ * carries its floor, its bar, and its shifted control, anchored on its first main scenario, and a
+ * continuation and a read criterion per prompt; each consumer turn carries a divergence and an
+ * invariants criterion. Paths are slash-separated from the workspace root.
+ * @param pools - The pools `collectStudyAgreementPools` collected with the same generator.
+ * @param draw - The seeded generator, read after the pools, and the size.
+ * @returns The scenario files, then the agreement rubric, then the consumer rubric.
+ * @example buildStudyAgreementSet(pools, draw).length // 194 at a main of 16 and a reserve of 8
+ */
+export function buildStudyAgreementSet(
+	pools: StudyAgreementPools,
+	draw: Pick<StudyAgreementDraw, 'random' | 'size'>,
+): readonly StudySetFile[] {
+	const { random, size } = draw
+	const numbered = shuffleStudyItems(
+		STUDY_AGREEMENT_STRATA.flatMap((stratum) =>
+			pools[stratum]
+				.slice(0, size.main + size.reserve)
+				.map((prompt, index) => ({ stratum, prompt, reserve: index >= size.main })),
+		),
+		random,
+	).map((row, index) => ({ ...row, id: `agreement-${String(index + 1).padStart(3, '0')}` }))
+	const conversations = shuffleStudyItems(STUDY_CONSUMER_CONVERSATIONS, random).map(
+		(row, index) => ({ ...row, id: `consumer-${String(index + 1).padStart(2, '0')}` }),
+	)
+	const agreement = STUDY_AGREEMENT_STRATA.flatMap((stratum) => {
+		const members = numbered.filter((row) => row.stratum === stratum)
+		const main = members
+			.filter((row) => !row.reserve)
+			.map((row) => row.id)
+			.toSorted()
+		const reserve = members
+			.filter((row) => row.reserve)
+			.map((row) => row.id)
+			.toSorted()
+		return [
+			...[
+				{ id: `${stratum}-floor`, goal: 'ollama', shift: 0 },
+				{ id: `${stratum}-bar`, goal: 'learn', shift: 0 },
+				{ id: `${stratum}-shifted`, goal: 'learn', shift: 1 },
+			].map((criterion) => ({
+				id: criterion.id,
+				scenario: main[0] ?? '',
+				goal: criterion.goal,
+				method: 'state',
+				critical: criterion.id.endsWith('-bar'),
+				assertion: { stratum, main, reserve, shift: criterion.shift },
+			})),
+			...buildStudyAgreementCriteria([...main, ...reserve], stratum),
+		]
+	})
+	const consumer = conversations.flatMap((row) =>
+		row.turns.flatMap((_, index) =>
+			['divergence', 'invariants'].map((property) => ({
+				id: `${row.id}-turn-${index + 1}-${property}`,
+				scenario: row.id,
+				goal: `turn-${index + 1}`,
+				method: 'state',
+				critical: property === 'divergence',
+				assertion: { stratum: row.stratum, property },
+			})),
+		),
+	)
+	return [
+		...numbered.map((row) => buildStudyAgreementScenario(row.id, row.prompt)),
+		...conversations.map((row) => ({
+			path: `studies/generation/scenarios/${row.id}.json`,
+			value: {
+				id: row.id,
+				goals: row.turns.map((content, index) => ({
+					id: `turn-${index + 1}`,
+					input: {
+						content,
+						...(row.system === undefined ? {} : { system: row.system }),
+						...(row.stop === undefined ? {} : { stop: [...row.stop] }),
+					},
+				})),
+			},
+		})),
+		{ path: 'studies/agreement/rubric.json', value: { version: '1', criteria: agreement } },
+		{ path: 'studies/consumer/rubric.json', value: { version: '1', criteria: consumer } },
+	]
+}
+
+/**
+ * Builds one agreement scenario's file: the `ollama` goal with its prompt, then the `learn` goal.
+ * @param id - The scenario's id.
+ * @param prompt - The raw prompt.
+ * @returns The scenario file.
+ * @example buildStudyAgreementScenario('agreement-001', 'The capital of France is').path // 'studies/generation/scenarios/agreement-001.json'
+ */
+export function buildStudyAgreementScenario(id: string, prompt: string): StudySetFile {
+	return {
+		path: `studies/generation/scenarios/${id}.json`,
+		value: {
+			id,
+			goals: [
+				{ id: 'ollama', input: { prompt } },
+				{ id: 'learn', input: {} },
+			],
+		},
+	}
+}
+
+/**
+ * Builds each prompt's own two criteria: Ollama's continuation retained on the `ollama` goal, and every decisive position agreeing on the `learn` goal.
+ * @param scenarios - The prompts' scenario ids.
+ * @param stratum - The stratum they read in.
+ * @returns Two criteria per scenario, in order.
+ * @example buildStudyAgreementCriteria(['agreement-001'], 'prose').length // 2
+ */
+export function buildStudyAgreementCriteria(
+	scenarios: readonly string[],
+	stratum: string,
+): readonly JSONValue[] {
+	return scenarios.flatMap((id) =>
+		[
+			{ suffix: 'continuation', goal: 'ollama' },
+			{ suffix: 'read', goal: 'learn' },
+		].map((criterion) => ({
+			id: `${id}-${criterion.suffix}`,
+			scenario: id,
+			goal: criterion.goal,
+			method: 'state',
+			critical: false,
+			assertion: { stratum },
+		})),
+	)
+}
+
+/**
+ * Builds one sealed supplement to a stratum: its scenarios, numbered on from `first`, its per-prompt rubric, and its declaration, which runs the `learn` arm alone.
+ * @param options - The supplement's name, question, stratum, first number, and prompts.
+ * @returns The scenario files, then the rubric, then the declaration.
+ * @example buildStudyAgreementSupplement({ name: 'supplement', question: 'What does Ollama emit?', stratum: 'unicode', first: 169, prompts: ['Le café'] }).length // 3
+ */
+export function buildStudyAgreementSupplement(
+	options: StudyAgreementSupplementOptions,
+): readonly StudySetFile[] {
+	const ids = options.prompts.map(
+		(_, index) => `agreement-${String(options.first + index).padStart(3, '0')}`,
+	)
+	return [
+		...ids.map((id, index) => buildStudyAgreementScenario(id, options.prompts[index] ?? '')),
+		{
+			path: `studies/${options.name}/rubric.json`,
+			value: { version: '1', criteria: buildStudyAgreementCriteria(ids, options.stratum) },
+		},
+		{
+			path: `studies/${options.name}/study.json`,
+			value: {
+				name: options.name,
+				version: '1',
+				question: options.question,
+				purpose: 'mechanism',
+				driver: STUDY_GENERATION_DRIVER,
+				arms: ['learn'],
+				order: [['learn']],
+				scenarios: ids,
+				retries: 0,
+				rubric: 'rubric.json',
+			},
+		},
+	]
+}
+
+/**
+ * Renders a set file's text as a set writes it: tab-indented JSON and a final line feed.
+ * @param file - The file.
+ * @returns The text.
+ * @example renderStudySetFile({ path: 'a.json', value: {} }) // '{}\n'
+ */
+export function renderStudySetFile(file: StudySetFile): string {
+	return `${JSON.stringify(file.value, null, '\t')}\n`
+}
+
+/**
+ * Computes a set's digest: the SHA-256 of each file's path, a line feed, its own SHA-256, and a line feed, over the files in byte order of their paths.
+ * @param files - Each file's slash-separated path from the workspace root and its bytes.
+ * @returns The digest as lowercase hexadecimal.
+ * @example computeStudySetDigest([{ path: 'a.json', bytes: '{}\n' }]).length // 64
+ */
+export function computeStudySetDigest(
+	files: ReadonlyArray<{ readonly path: string; readonly bytes: string | Uint8Array }>,
+): string {
+	return files
+		.toSorted((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0))
+		.reduce(
+			(hash, file) =>
+				hash.update(`${file.path}\n${createHash('sha256').update(file.bytes).digest('hex')}\n`),
+			createHash('sha256'),
+		)
+		.digest('hex')
 }
 
 /**

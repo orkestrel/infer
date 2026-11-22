@@ -1,12 +1,14 @@
 import type { StudyContext } from '@orkestrel/study'
 import type { StudyAgreementContinuation, StudyGenerationTransportOptions } from '../types.js'
-import { isArray, isRecord, parseJSON } from '@orkestrel/contract'
+import { parseJSON } from '@orkestrel/contract'
 import { StudyError } from '@orkestrel/study'
 import { StudyOllamaTransport, buildStudyOllamaModels, valueToWire } from '@orkestrel/study/server'
 import {
 	buildStudyGenerationRequest,
 	buildStudyGenerationRoles,
+	matchesStudyGenerationPlacement,
 	readStudyAgreementContinuation,
+	extractStudyGenerationPlacement,
 } from '../helpers.js'
 
 /**
@@ -112,12 +114,9 @@ export class StudyGenerationTransport {
 		const response = await fetch(new URL('/api/ps', url), {
 			signal: AbortSignal.any([this.#options.signal, context.signal]),
 		})
-		const value: unknown = parseJSON(await response.text())
-		const models = (isRecord(value) && isArray(value.models) ? value.models : [])
-			.filter(isRecord)
-			.map((entry) => ({ name: entry.name, vram: entry.size_vram }))
+		const models = extractStudyGenerationPlacement(parseJSON(await response.text()))
 		await context.evidence.append({ event: 'placement', goal, value: valueToWire({ models }) })
-		if (!models.some((entry) => entry.name === model) || models.some((entry) => entry.vram !== 0))
+		if (!matchesStudyGenerationPlacement(models, model))
 			throw new StudyError('FAULT', 'The model is not loaded on the CPU alone')
 	}
 }

@@ -38,7 +38,7 @@
 		"think": false
 	},
 	"settings": {
-		"store": "tmp/probes/gen-u10-ollama/store",
+		"store": "tmp/studies/store",
 		"digest": "79023712387a8f94ac3ab35d8cb7c2d5c651a542e42db6937499957549eceb8d",
 		"limit": 2048,
 		"predict": 32,
