@@ -51,7 +51,16 @@ From `src/llama-quant.cpp`:
 
 `https://ollama.com/library/smollm2/tags`, read 2026-11-22, lists for both `135m-instruct` and `360m-instruct`: `fp16`, `q2_K`, `q3_K_S`, `q3_K_M`, `q3_K_L`, `q4_0`, `q4_1`, `q4_K_S`, `q4_K_M`, `q5_0`, `q5_1`, `q5_K_S`, `q5_K_M`, `q6_K`, and `q8_0`. So item 3 can read agreement on Llama-family files in exactly the fleet's formats (`q8_0`, `q6_K`, `q4_K_M`) before Qwen3.5's architecture arrives in item 4.
 
+## The quantizers Ollama 0.40.16 runs on this host
+
+Read on 2026-11-22, before `cmp-types` fixes the quantizer's rounding. Ollama's tag `v0.40.16` (commit `d63b702609c4300a2ca07be2bdb0adb9834725e5`) vendors no ggml source; its `LLAMA_CPP_VERSION` file reads `b12177`, the llama.cpp release it builds. The files below are llama.cpp at tag `b12177` (`https://github.com/ggml-org/llama.cpp/tree/b12177`), downloaded to the checkout's scratch under `tmp/ref/ollama-0.40.16-src/`. Ollama's own patches to llama.cpp weren't read.
+- **Q8_0 activations, for `Q8_0` and `Q5_0` weights** (`ggml/src/ggml-cpu/arch/x86/quants.c`, `quantize_row_q8_0`, lines 302–398, the `__AVX2__` branch): `const float d = maxScalar / 127.f;`, then `const float id = ( maxScalar != 0.0f ) ? 127.f / maxScalar : 0.0f;`, then `_mm256_round_ps( v0, _MM_ROUND_NEAREST )`. It rounds ties to even and scales by `127 / max`. The reference rounds ties away from zero (`roundf`) and scales by `1 / d`, so the two can differ at a tie and by one unit in the last place of the scale. The viability probe's quantizer matched the reference.
+- **Q8_K activations, for `Q6_K` weights** (same file, lines 505–507): `quantize_row_q8_K` calls `quantize_row_q8_K_ref`. The reference is what runs.
+- **Q8_K activations, for `Q4_K` weights:** on a host with AVX2, a `Q4_K` matrix whose row count is a multiple of 8 is repacked (`ggml/src/ggml-cpu/repack.cpp`, `ggml_repack_get_optimal_repack_type`, line 4930 on: `} else if (cur->type == GGML_TYPE_Q4_K) { if (ggml_cpu_has_avx2()) { if (cur->ne[1] % 8 == 0) { return &q4_K_8x8_q8_K;`). Its activations go through `ggml_quantize_mat_q8_K_4x8` (`ggml/src/ggml-cpu/arch/x86/repack.cpp`, lines 290 on): `iscale` is `127.f / maxScalar`, negated when the largest-magnitude value is positive, `y[i].d[row_iter] = maxScalar ? 1/iscale[row_iter] : 0`, and `_mm256_round_ps( v0, _MM_ROUND_NEAREST )`. That is the reference's arithmetic (`-127.f/max`, `1/iscale`, and `nearest_int`, which also rounds ties to even), except at an all-tiny block: the reference zeroes a block when `amax < 1e-30f`, this path only when the maximum is 0.
+- **Not repacked on x86:** `Q6_K` and `Q8_0` repack only under NEON (the same function's `Q6_K` and `Q8_0` branches test `ggml_cpu_has_neon()`); `Q5_0` has no repack branch.
+- **What follows:** to match Ollama's build on this host, learn's Q8_0 quantizer would round ties to even and scale by `127 / max`, while its Q8_K quantizer stays the reference's. Another host's build (ARM's NEON paths) may differ again. `cmp-types` rules which one learn's quantizers follow.
+
 ## Unknowns
 
-- Whether the SIMD quantizers this host's llama.cpp build runs (x86, AVX2) round exactly as the reference ones above.
+- Whether Ollama's runner enables llama.cpp's repacked CPU buffers (its default), so that the `Q4_K` path above is the one it runs.
 - Whether Ollama 0.40.16 runs a Llama-architecture model through ggml's CPU backend, and so through the kernels above. Item 2's agreement on the same file suggests a ggml path, but no source was read for it.
