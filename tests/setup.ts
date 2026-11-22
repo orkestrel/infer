@@ -20,8 +20,10 @@ import type {
 	GenerationReason,
 	GenerationResult,
 	GGUFFormat,
+	GGUFTensor,
 	LearnErrorContext,
 	MultiplyCommand,
+	SafetensorsFormat,
 	SamplerOptions,
 	ThreadHostInterface,
 	ThreadProgram,
@@ -58,8 +60,14 @@ import {
 	createSerialExecutor,
 	createTokenizer,
 	digestBytes,
+	alignOffset,
+	GGUF_ALIGNMENT,
+	GGUF_BLOCKS,
 	importBase,
+	importTensors,
+	interleaveRotary,
 	joinBytes,
+	listLlamaTensors,
 	LLAMA_TENSORS,
 	MEMORY_PAGE,
 	readArchitecture,
@@ -361,10 +369,31 @@ export const GGUF_REFUSALS: ReadonlyArray<readonly [defect: string, bytes: Uint8
 			buildHandGGUF({ entries: [{ key: 'k', code: 13, payload: [0, 0, 0, 0] }] }),
 		],
 		[
-			'an unknown tensor format',
+			'a tensor format the reader refuses',
 			buildHandGGUF({
-				tensors: [{ name: 't', dimensions: [1], code: 8, offset: 0 }],
+				tensors: [{ name: 't', dimensions: [32], code: 2, offset: 0 }],
 				data: new Array<number>(32).fill(0),
+			}),
+		],
+		[
+			'a quantized tensor holding a partial block',
+			buildHandGGUF({
+				tensors: [{ name: 't', dimensions: [31], code: 8, offset: 0 }],
+				data: new Array<number>(64).fill(0),
+			}),
+		],
+		[
+			'a quantized tensor whose rows hold a partial block',
+			buildHandGGUF({
+				tensors: [{ name: 't', dimensions: [16, 2], code: 8, offset: 0 }],
+				data: new Array<number>(64).fill(0),
+			}),
+		],
+		[
+			'a quantized tensor that ends past the file',
+			buildHandGGUF({
+				tensors: [{ name: 't', dimensions: [64], code: 8, offset: 0 }],
+				data: new Array<number>(64).fill(0),
 			}),
 		],
 		['an oversized tensor count', buildHandGGUF({ counts: [2n ** 40n, 0] })],
@@ -965,11 +994,277 @@ export function encodeF16(values: readonly number[]): Uint8Array<ArrayBuffer> {
  */
 export function encodeFixtureValues(
 	values: readonly number[],
-	format: GGUFFormat,
+	format: SafetensorsFormat,
 ): Uint8Array<ArrayBuffer> {
 	if (format === 'F16') return encodeF16(values)
 	if (format === 'BF16') return encodeBF16(values)
 	return new Uint8Array(Float32Array.from(values).buffer)
+}
+
+/** Names the four block-quantized formats the reader admits. */
+export type QuantFormat = Extract<GGUFFormat, 'Q5_0' | 'Q8_0' | 'Q4_K' | 'Q6_K'>
+
+/** Holds one quantized block's encoded bytes and the values its dequantizer's arithmetic gives. */
+export interface QuantBlock {
+	readonly bytes: Uint8Array<ArrayBuffer>
+	readonly values: Float32Array<ArrayBuffer>
+}
+
+/** Lists the four block-quantized formats, in the order the fixtures take them. */
+export const QUANT_FORMATS: readonly QuantFormat[] = Object.freeze(['Q5_0', 'Q8_0', 'Q4_K', 'Q6_K'])
+
+/**
+ * Encodes one `block_q8_0` from `ggml-common.h`: the half-precision scale, then 32 signed bytes.
+ *
+ * @param scale - The scale; it must be exact in half precision
+ * @param quants - 32 integers from -128 to 127
+ * @returns The block's 34 bytes
+ */
+export function encodeQ80(scale: number, quants: readonly number[]): Uint8Array<ArrayBuffer> {
+	return Uint8Array.from([...encodeF16([scale]), ...quants.map((quant) => quant & 0xff)])
+}
+
+/**
+ * Encodes one `block_q5_0`: the half-precision scale, a 32-bit word whose bit `i` is the fifth bit
+ * of weight `i`, then 16 bytes whose low nibble holds the low four bits of weight `j` and whose
+ * high nibble those of weight `j + 16`.
+ *
+ * @param scale - The scale; it must be exact in half precision
+ * @param quants - 32 integers from 0 to 31, each stored as the weight plus 16
+ * @returns The block's 22 bytes
+ */
+export function encodeQ50(scale: number, quants: readonly number[]): Uint8Array<ArrayBuffer> {
+	const word = quants.reduce((bits, quant, index) => bits | (((quant >> 4) & 1) << index), 0) >>> 0
+	return Uint8Array.from([
+		...encodeF16([scale]),
+		word & 0xff,
+		(word >>> 8) & 0xff,
+		(word >>> 16) & 0xff,
+		(word >>> 24) & 0xff,
+		...Array.from(
+			{ length: 16 },
+			(_, index) => ((quants[index] ?? 0) & 0xf) | (((quants[index + 16] ?? 0) & 0xf) << 4),
+		),
+	])
+}
+
+/**
+ * Encodes one `block_q4_K`: the two half-precision scales, the 12 bytes `quantize_row_q4_K_ref`
+ * packs eight six-bit scales and eight six-bit minimums into, then 128 bytes whose low nibble holds
+ * weight `l` and whose high nibble weight `l + 32` of each run of 64.
+ *
+ * @param scale - The super-block scale; it must be exact in half precision
+ * @param minimum - The super-block minimum scale; it must be exact in half precision
+ * @param scales - Eight integers from 0 to 63
+ * @param minimums - Eight integers from 0 to 63
+ * @param quants - 256 integers from 0 to 15
+ * @returns The block's 144 bytes
+ */
+export function encodeQ4K(
+	scale: number,
+	minimum: number,
+	scales: readonly number[],
+	minimums: readonly number[],
+	quants: readonly number[],
+): Uint8Array<ArrayBuffer> {
+	const packed = new Uint8Array(12)
+	for (let index = 0; index < 8; index += 1) {
+		const low = scales[index] ?? 0
+		const high = minimums[index] ?? 0
+		if (index < 4) {
+			packed[index] = low
+			packed[index + 4] = high
+		} else {
+			packed[index + 4] = (low & 0xf) | ((high & 0xf) << 4)
+			packed[index - 4] = (packed[index - 4] ?? 0) | ((low >> 4) << 6)
+			packed[index] = (packed[index] ?? 0) | ((high >> 4) << 6)
+		}
+	}
+	return Uint8Array.from([
+		...encodeF16([scale]),
+		...encodeF16([minimum]),
+		...packed,
+		...Array.from({ length: 128 }, (_, index) => {
+			const base = Math.floor(index / 32) * 64 + (index % 32)
+			return ((quants[base] ?? 0) & 0xf) | (((quants[base + 32] ?? 0) & 0xf) << 4)
+		}),
+	])
+}
+
+/**
+ * Encodes one `block_q6_K`: 128 bytes of low nibbles, 64 bytes of upper bit pairs, sixteen signed
+ * scales, then the half-precision scale, in the order `quantize_row_q6_K_ref` writes them.
+ *
+ * @param scale - The super-block scale; it must be exact in half precision
+ * @param scales - Sixteen integers from -128 to 127
+ * @param quants - 256 integers from 0 to 63, each stored as the weight plus 32
+ * @returns The block's 210 bytes
+ */
+export function encodeQ6K(
+	scale: number,
+	scales: readonly number[],
+	quants: readonly number[],
+): Uint8Array<ArrayBuffer> {
+	const bytes = new Uint8Array(210)
+	for (let half = 0; half < 2; half += 1) {
+		for (let lane = 0; lane < 32; lane += 1) {
+			const base = half * 128 + lane
+			const parts = [0, 32, 64, 96].map((step) => quants[base + step] ?? 0)
+			bytes[half * 64 + lane] = ((parts[0] ?? 0) & 0xf) | (((parts[2] ?? 0) & 0xf) << 4)
+			bytes[half * 64 + lane + 32] = ((parts[1] ?? 0) & 0xf) | (((parts[3] ?? 0) & 0xf) << 4)
+			bytes[128 + half * 32 + lane] =
+				((parts[0] ?? 0) >> 4) |
+				(((parts[1] ?? 0) >> 4) << 2) |
+				(((parts[2] ?? 0) >> 4) << 4) |
+				(((parts[3] ?? 0) >> 4) << 6)
+		}
+	}
+	bytes.set(
+		scales.map((value) => value & 0xff),
+		192,
+	)
+	bytes.set(encodeF16([scale]), 208)
+	return bytes
+}
+
+/**
+ * Computes the values `dequantize_row_q8_0` gives a block: each weight times the scale, rounded to
+ * single precision.
+ *
+ * @param scale - The block's scale
+ * @param quants - The signed weights
+ * @returns The block's values
+ */
+export function referenceQ80(scale: number, quants: readonly number[]): Float32Array<ArrayBuffer> {
+	return Float32Array.from(quants, (quant) => Math.fround(quant * scale))
+}
+
+/**
+ * Computes the values `dequantize_row_q5_0` gives a block: each stored weight less 16, times the
+ * scale, rounded to single precision.
+ *
+ * @param scale - The block's scale
+ * @param quants - The stored five-bit weights
+ * @returns The block's values
+ */
+export function referenceQ50(scale: number, quants: readonly number[]): Float32Array<ArrayBuffer> {
+	return Float32Array.from(quants, (quant) => Math.fround((quant - 16) * scale))
+}
+
+/**
+ * Computes the values `dequantize_row_q4_K` gives a block, rounding to single precision at each
+ * operation: the sub-block scale and minimum, the product with the weight, then the difference.
+ *
+ * @param scale - The super-block scale
+ * @param minimum - The super-block minimum scale
+ * @param scales - The eight six-bit scales
+ * @param minimums - The eight six-bit minimums
+ * @param quants - The 256 four-bit weights
+ * @returns The block's values
+ */
+export function referenceQ4K(
+	scale: number,
+	minimum: number,
+	scales: readonly number[],
+	minimums: readonly number[],
+	quants: readonly number[],
+): Float32Array<ArrayBuffer> {
+	return Float32Array.from(quants, (quant, index) => {
+		const group = Math.floor(index / 32)
+		const step = Math.fround(scale * (scales[group] ?? 0))
+		const offset = Math.fround(minimum * (minimums[group] ?? 0))
+		return Math.fround(Math.fround(step * quant) - offset)
+	})
+}
+
+/**
+ * Computes the values `dequantize_row_q6_K` gives a block, rounding to single precision at each
+ * operation: the sub-block scale, then its product with the weight less 32.
+ *
+ * @param scale - The super-block scale
+ * @param scales - The sixteen signed scales
+ * @param quants - The 256 stored six-bit weights
+ * @returns The block's values
+ */
+export function referenceQ6K(
+	scale: number,
+	scales: readonly number[],
+	quants: readonly number[],
+): Float32Array<ArrayBuffer> {
+	return Float32Array.from(quants, (quant, index) =>
+		Math.fround(Math.fround(scale * (scales[Math.floor(index / 16)] ?? 0)) * (quant - 32)),
+	)
+}
+
+/**
+ * Builds one block of a quantized format from seeded fields, with the values its arithmetic gives.
+ *
+ * @remarks
+ * Every scale is a multiple of 2 to the power of -22 from 1 to 1024 of them, which half precision
+ * holds exactly, and the weights and sub-block scales span their stored ranges.
+ *
+ * @param format - The format
+ * @param seed - The seed of the draw
+ * @returns The block's bytes and values
+ */
+export function buildQuantBlock(format: QuantFormat, seed: number): QuantBlock {
+	const random = seededRandom(seed)
+	const scale = (drawIntegers(random, 1, 1, 1024)[0] ?? 0) / 2 ** 22
+	if (format === 'Q8_0') {
+		const quants = drawIntegers(random, 32, -128, 127)
+		return { bytes: encodeQ80(scale, quants), values: referenceQ80(scale, quants) }
+	}
+	if (format === 'Q5_0') {
+		const quants = drawIntegers(random, 32, 0, 31)
+		return { bytes: encodeQ50(scale, quants), values: referenceQ50(scale, quants) }
+	}
+	if (format === 'Q4_K') {
+		const minimum = (drawIntegers(random, 1, 1, 1024)[0] ?? 0) / 2 ** 22
+		const scales = drawIntegers(random, 8, 0, 63)
+		const minimums = drawIntegers(random, 8, 0, 63)
+		const quants = drawIntegers(random, 256, 0, 15)
+		return {
+			bytes: encodeQ4K(scale, minimum, scales, minimums, quants),
+			values: referenceQ4K(scale, minimum, scales, minimums, quants),
+		}
+	}
+	const scales = drawIntegers(random, 16, -20, 20)
+	const quants = drawIntegers(random, 256, 0, 63)
+	return { bytes: encodeQ6K(scale, scales, quants), values: referenceQ6K(scale, scales, quants) }
+}
+
+/**
+ * Draws integers from a seeded source, each from `low` to `high` inclusive.
+ *
+ * @param random - The source of numbers in [0, 1)
+ * @param count - The number of integers
+ * @param low - The least integer
+ * @param high - The greatest integer
+ * @returns The integers, in draw order
+ */
+export function drawIntegers(
+	random: () => number,
+	count: number,
+	low: number,
+	high: number,
+): readonly number[] {
+	return Array.from({ length: count }, () => low + Math.floor(random() * (high - low + 1)))
+}
+
+/**
+ * Builds a run of seeded blocks of one quantized format, joined into one tensor's data.
+ *
+ * @param format - The format
+ * @param count - The number of blocks
+ * @param seed - The seed of the first block; block `n` takes `seed + n`
+ * @returns The data's bytes and values
+ */
+export function buildQuantData(format: QuantFormat, count: number, seed: number): QuantBlock {
+	const blocks = Array.from({ length: count }, (_, index) => buildQuantBlock(format, seed + index))
+	return {
+		bytes: joinBytes(blocks.map((block) => block.bytes)),
+		values: Float32Array.from(blocks.flatMap((block) => Array.from(block.values))),
+	}
 }
 
 /**
@@ -979,7 +1274,7 @@ export function encodeFixtureValues(
  * @param format - The format every tensor is stored in
  * @returns The entries
  */
-export function buildFixtureEntries(format: GGUFFormat): readonly SafetensorsEntry[] {
+export function buildFixtureEntries(format: SafetensorsFormat): readonly SafetensorsEntry[] {
 	return FIXTURE_TENSORS.map(([name, shape], index) => ({
 		name,
 		dtype: format,
@@ -995,7 +1290,7 @@ export function buildFixtureEntries(format: GGUFFormat): readonly SafetensorsEnt
  * @param format - The format the tensor is stored in
  * @returns The entry
  */
-export function buildFixtureOutput(format: GGUFFormat): SafetensorsEntry {
+export function buildFixtureOutput(format: SafetensorsFormat): SafetensorsEntry {
 	return {
 		name: 'lm_head.weight',
 		dtype: format,
@@ -1013,7 +1308,7 @@ export function buildFixtureOutput(format: GGUFFormat): SafetensorsEntry {
  */
 export function buildFixtureTensor(
 	values: readonly number[],
-	format: GGUFFormat,
+	format: SafetensorsFormat,
 ): CheckpointTensor {
 	return {
 		name: 'w',
@@ -1967,6 +2262,224 @@ export function buildTinyBase(): Uint8Array<ArrayBuffer> {
 		buildTokenizerJSON(),
 		buildConfigJSON(TINY_CONFIG),
 	)
+}
+
+/** Holds the `config.json` members of the compressed fixture: 256 wide, 2 blocks, 4 query heads of 64 lanes over 2 key-value heads, a width of 256. */
+export const COMPRESSED_CONFIG: Readonly<Record<string, unknown>> = Object.freeze({
+	hidden_size: 256,
+	intermediate_size: 256,
+	num_attention_heads: 4,
+	num_key_value_heads: 2,
+	num_hidden_layers: 2,
+})
+
+/**
+ * Lists the compressed fixture's Hugging Face tensors, with their GGUF extents, innermost first, and
+ * the format each is stored in. Every innermost extent is a multiple of 256, so each format's blocks
+ * divide it. The first block holds `Q4_K`, `Q5_0`, `Q6_K`, and `Q8_0` projections; the second holds
+ * `Q6_K`, `Q8_0`, `Q4_K`, `Q5_0`, `Q8_0`, `F16`, and `BF16`; the norm gains stay `F32`.
+ */
+export const COMPRESSED_PLAN: ReadonlyArray<
+	readonly [name: string, dimensions: readonly number[], format: GGUFFormat]
+> = Object.freeze([
+	['model.embed_tokens.weight', [256, 264], 'Q8_0'],
+	['model.layers.0.input_layernorm.weight', [256], 'F32'],
+	['model.layers.0.self_attn.q_proj.weight', [256, 256], 'Q4_K'],
+	['model.layers.0.self_attn.k_proj.weight', [256, 128], 'Q5_0'],
+	['model.layers.0.self_attn.v_proj.weight', [256, 128], 'Q6_K'],
+	['model.layers.0.self_attn.o_proj.weight', [256, 256], 'Q8_0'],
+	['model.layers.0.post_attention_layernorm.weight', [256], 'F32'],
+	['model.layers.0.mlp.gate_proj.weight', [256, 256], 'Q4_K'],
+	['model.layers.0.mlp.up_proj.weight', [256, 256], 'Q5_0'],
+	['model.layers.0.mlp.down_proj.weight', [256, 256], 'Q6_K'],
+	['model.layers.1.input_layernorm.weight', [256], 'F32'],
+	['model.layers.1.self_attn.q_proj.weight', [256, 256], 'Q6_K'],
+	['model.layers.1.self_attn.k_proj.weight', [256, 128], 'Q8_0'],
+	['model.layers.1.self_attn.v_proj.weight', [256, 128], 'Q4_K'],
+	['model.layers.1.self_attn.o_proj.weight', [256, 256], 'Q5_0'],
+	['model.layers.1.post_attention_layernorm.weight', [256], 'F32'],
+	['model.layers.1.mlp.gate_proj.weight', [256, 256], 'Q8_0'],
+	['model.layers.1.mlp.up_proj.weight', [256, 256], 'F16'],
+	['model.layers.1.mlp.down_proj.weight', [256, 256], 'BF16'],
+	['model.norm.weight', [256], 'F32'],
+])
+
+/** Holds one compressed fixture tensor: its Hugging Face name, GGUF extents, stored format, and bytes. */
+export interface CompressedTensor {
+	readonly name: string
+	readonly dimensions: readonly number[]
+	readonly format: GGUFFormat
+	readonly bytes: Uint8Array<ArrayBuffer>
+}
+
+/** Holds the compressed fixture's tensors beside the values each one decodes to. */
+export interface CompressedWeights {
+	readonly tensors: readonly CompressedTensor[]
+	readonly values: ReadonlyMap<string, Float32Array<ArrayBuffer>>
+}
+
+/**
+ * Builds the compressed fixture's weights: each quantized tensor from seeded blocks, each `F16` and
+ * `BF16` tensor from `buildFixtureValues` scaled by 1/64, and each norm gain near 1, with the values
+ * the formats' arithmetic gives for each.
+ *
+ * @returns The tensors in `COMPRESSED_PLAN` order and their values, row-major
+ */
+export function buildCompressedWeights(): CompressedWeights {
+	const entries = COMPRESSED_PLAN.map(([name, dimensions, format], index) => {
+		const count = computeElements(dimensions)
+		if (format === 'Q5_0' || format === 'Q8_0' || format === 'Q4_K' || format === 'Q6_K') {
+			const block = format === 'Q4_K' || format === 'Q6_K' ? 256 : 32
+			const data = buildQuantData(format, count / block, 1000 * index + 1)
+			return { name, dimensions, format, bytes: data.bytes, values: data.values }
+		}
+		const values = Float32Array.from(buildFixtureValues(index, count), (value) =>
+			format === 'F32' ? 1 + value / 120 : value / 64,
+		)
+		return {
+			name,
+			dimensions,
+			format,
+			bytes:
+				format === 'F32'
+					? new Uint8Array(values.buffer)
+					: encodeFixtureValues(Array.from(values), format),
+			values,
+		}
+	})
+	return {
+		tensors: entries.map(({ name, dimensions, format, bytes }) => ({
+			name,
+			dimensions,
+			format,
+			bytes,
+		})),
+		values: new Map(entries.map((entry) => [entry.name, entry.values])),
+	}
+}
+
+/**
+ * Builds the compressed fixture's base file and its F32 twin.
+ *
+ * @remarks
+ * The twin goes through the importer with every tensor stored as the 32-bit floats its format
+ * decodes to. The compressed file takes the twin's metadata and tensor order, and each tensor in
+ * its stored format, with the query and key projections' rows reordered as the importer reorders
+ * them, so its tensors decode to the twin's tensors.
+ *
+ * @returns The base in its stored formats and its twin
+ */
+export function buildCompressedBase(): {
+	readonly compressed: Uint8Array<ArrayBuffer>
+	readonly twin: Uint8Array<ArrayBuffer>
+} {
+	const { tensors, values } = buildCompressedWeights()
+	const twin = importTensors(
+		tensors.map((tensor) => ({
+			name: tensor.name,
+			dimensions: tensor.dimensions,
+			format: 'F32',
+			bytes: new Uint8Array(
+				requireValue(values.get(tensor.name), `the fixture holds ${tensor.name}`).buffer,
+			),
+		})),
+		buildTokenizerJSON(),
+		buildConfigJSON(COMPRESSED_CONFIG),
+	)
+	const header = readGGUFHeader(twin)
+	const architecture = readArchitecture(header.metadata)
+	const named = new Map(tensors.map((tensor) => [tensor.name, tensor]))
+	const parts = listLlamaTensors(architecture, true).map(([source, target]) => {
+		const tensor = requireValue(named.get(source), `the fixture holds ${source}`)
+		const block = GGUF_BLOCKS[tensor.format]
+		const row = ((tensor.dimensions[0] ?? 0) / block.elements) * block.bytes
+		const heads = target.endsWith('.attn_q.weight')
+			? architecture.queries
+			: target.endsWith('.attn_k.weight')
+				? architecture.groups
+				: undefined
+		return {
+			name: target,
+			dimensions: tensor.dimensions,
+			format: tensor.format,
+			bytes: heads === undefined ? tensor.bytes : interleaveRotary(tensor.bytes, heads, row),
+		}
+	})
+	const offsets = parts.map((_, index) =>
+		parts
+			.slice(0, index)
+			.reduce((total, part) => alignOffset(total + part.bytes.length, GGUF_ALIGNMENT), 0),
+	)
+	const data = new Uint8Array(
+		alignOffset((offsets.at(-1) ?? 0) + (parts.at(-1)?.bytes.length ?? 0), GGUF_ALIGNMENT),
+	)
+	parts.forEach((part, index) => data.set(part.bytes, offsets[index] ?? 0))
+	return {
+		compressed: buildGGUF(
+			header.metadata,
+			parts.map((part, index): GGUFTensor => ({
+				name: part.name,
+				dimensions: part.dimensions,
+				format: part.format,
+				offset: offsets[index] ?? 0,
+			})),
+			data,
+		),
+		twin,
+	}
+}
+
+/** Lists the byte offsets a decoding proof places a tensor's data at: two even, two odd. */
+export const OFFSET_SHIFTS: readonly number[] = Object.freeze([0, 1, 2, 3])
+
+/**
+ * Reads a hand-written GGUF file holding one tensor named `blk.0.attn_q.weight` of zeroed data, and
+ * returns what the reader throws.
+ *
+ * @param code - The tensor's `ggml_type` identifier
+ * @param dimensions - The tensor's extents, innermost first
+ * @param size - The data's length in bytes
+ * @returns The error the reader threw; `undefined` when it read the file
+ */
+export function captureHeaderRefusal(
+	code: number,
+	dimensions: readonly number[],
+	size: number,
+): unknown {
+	return captureError(() =>
+		readGGUFHeader(
+			buildHandGGUF({
+				tensors: [{ name: 'blk.0.attn_q.weight', dimensions, code, offset: 0 }],
+				data: new Array<number>(size).fill(0),
+			}),
+		),
+	)
+}
+
+/**
+ * Loads a base through the serial executor in strict mode and generates a greedy continuation of a
+ * prompt.
+ *
+ * @param base - The base file's bytes
+ * @param prompt - The prompt text
+ * @param limit - The most tokens to generate
+ * @returns The generated tokens and the reason the generation returned
+ */
+export async function generateBase(
+	base: Uint8Array<ArrayBuffer>,
+	prompt: string,
+	limit: number,
+): Promise<readonly [tokens: readonly number[], reason: GenerationReason]> {
+	const backbone = await createBackbone(new MemorySource(base), {
+		executor: createSerialExecutor(),
+		strict: true,
+		limit: 32,
+	})
+	try {
+		return await collectGeneration(backbone.generate(backbone.tokenizer.encode(prompt), { limit }))
+	} finally {
+		await backbone.destroy()
+	}
 }
 
 /**

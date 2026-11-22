@@ -1,5 +1,10 @@
 import type { Message } from '@orkestrel/agent'
-import type { GGUF_ENCODINGS, GGUF_FORMATS, LEARN_ERROR_CODES } from './constants.js'
+import type {
+	GGUF_ENCODINGS,
+	GGUF_FORMATS,
+	LEARN_ERROR_CODES,
+	SAFETENSORS_FORMATS,
+} from './constants.js'
 
 /**
  * Names the condition a learn failure carries, one of the `LEARN_ERROR_CODES` members.
@@ -208,22 +213,59 @@ export type GGUFValue =
 /**
  * Names a tensor format the runtime reads, one of the `GGUF_FORMATS` keys.
  *
+ * @remarks
+ * `F32`, `F16`, and `BF16` store one value an element; `Q5_0`, `Q8_0`, `Q4_K`, and `Q6_K` store
+ * blocks of quantized weights, as `GGUF_BLOCKS` sizes them. `Q8_K` is no member: llama.cpp writes
+ * it only for activations, and the reader refuses a tensor that stores it.
+ *
  * @example
  * ```ts
- * const format: GGUFFormat = 'BF16'
+ * const format: GGUFFormat = 'Q4_K'
  * ```
  */
 export type GGUFFormat = keyof typeof GGUF_FORMATS
 
 /**
+ * Names a tensor format a safetensors checkpoint stores, one of the `SAFETENSORS_FORMATS` members.
+ *
+ * @remarks
+ * Each member is also a `GGUFFormat`. The block-quantized GGUF formats are no member, so a
+ * checkpoint tensor in one fails to compile.
+ *
+ * @example
+ * ```ts
+ * const format: SafetensorsFormat = 'BF16'
+ * ```
+ */
+export type SafetensorsFormat = (typeof SAFETENSORS_FORMATS)[number]
+
+/**
+ * Describes one tensor a safetensors header lists, as a GGUF tensor record whose format is a
+ * `SafetensorsFormat`.
+ *
+ * @example
+ * ```ts
+ * const tensor: SafetensorsTensor = { name: 'w', dimensions: [3, 2], format: 'BF16', offset: 0 }
+ * ```
+ */
+export interface SafetensorsTensor extends GGUFTensor {
+	/** Holds the tensor's format; mirrors the safetensors `dtype` field. */
+	readonly format: SafetensorsFormat
+}
+
+/**
  * Describes one tensor a GGUF file holds.
+ *
+ * @remarks
+ * The tensor's data takes `dimensions[0] / GGUF_BLOCKS[format].elements` blocks a row, so its
+ * innermost extent is a whole number of its format's blocks.
  *
  * @example
  * ```ts
  * const tensor: GGUFTensor = {
- * 	name: 'token_embd.weight',
- * 	dimensions: [576, 49152],
- * 	format: 'BF16',
+ * 	name: 'blk.0.ffn_down.weight',
+ * 	dimensions: [1536, 576],
+ * 	format: 'Q6_K',
  * 	offset: 0,
  * }
  * ```
@@ -233,7 +275,7 @@ export interface GGUFTensor {
 	readonly name: string
 	/** Holds the extent of each dimension, innermost first, as GGUF stores them. */
 	readonly dimensions: readonly number[]
-	/** Holds the tensor's element format; mirrors the GGUF `ggml_type` field. */
+	/** Holds the tensor's format; mirrors the GGUF `ggml_type` field. */
 	readonly format: GGUFFormat
 	/** Holds the tensor's byte offset from the start of the tensor data, as GGUF stores it. */
 	readonly offset: number
@@ -286,7 +328,7 @@ export interface CheckpointTensor {
 	/** Holds the extent of each dimension, innermost first, as GGUF orders them. */
 	readonly dimensions: readonly number[]
 	/** Holds the tensor's element format; mirrors the safetensors `dtype` field. */
-	readonly format: GGUFFormat
+	readonly format: SafetensorsFormat
 	/** Holds the tensor's little-endian data. */
 	readonly bytes: Uint8Array
 }

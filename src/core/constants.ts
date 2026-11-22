@@ -1,4 +1,4 @@
-import type { ThreadProgram } from './types.js'
+import type { GGUFFormat, ThreadProgram } from './types.js'
 
 /**
  * Lists the conditions a learn failure carries.
@@ -75,22 +75,99 @@ export const GGUF_ENCODINGS = Object.freeze({
 } as const)
 
 /**
- * Maps each tensor format the runtime reads to the identifier a GGUF file stores.
+ * Maps every ggml tensor type to the identifier a GGUF file stores.
  *
  * @remarks
- * Mirrors the `ggml_type` enumeration of the GGUF specification. The reader refuses every other
- * format with the `FORMAT` code.
+ * Mirrors the `ggml_type` enumeration of `ggml/include/ggml.h` at llama.cpp commit
+ * `8d60873dfb8619f2b5ed31adfbab07cccb40db5c`, in its names without the `GGML_TYPE_` prefix. The
+ * enumeration retired the identifiers 4, 5, 31 to 33, and 36 to 38, so no name maps to them. The
+ * reader names a format it refuses through this table, and `GGUF_FORMATS` takes each identifier it
+ * reads from here.
  *
  * @example
  * ```ts
- * GGUF_FORMATS.BF16 // 30
+ * GGML_TYPES.Q8_K // 15
+ * ```
+ */
+export const GGML_TYPES = Object.freeze({
+	F32: 0,
+	F16: 1,
+	Q4_0: 2,
+	Q4_1: 3,
+	Q5_0: 6,
+	Q5_1: 7,
+	Q8_0: 8,
+	Q8_1: 9,
+	Q2_K: 10,
+	Q3_K: 11,
+	Q4_K: 12,
+	Q5_K: 13,
+	Q6_K: 14,
+	Q8_K: 15,
+	IQ2_XXS: 16,
+	IQ2_XS: 17,
+	IQ3_XXS: 18,
+	IQ1_S: 19,
+	IQ4_NL: 20,
+	IQ3_S: 21,
+	IQ2_S: 22,
+	IQ4_XS: 23,
+	I8: 24,
+	I16: 25,
+	I32: 26,
+	I64: 27,
+	F64: 28,
+	IQ1_M: 29,
+	BF16: 30,
+	TQ1_0: 34,
+	TQ2_0: 35,
+	MXFP4: 39,
+	NVFP4: 40,
+	Q1_0: 41,
+	Q2_0: 42,
+	F8_E4M3: 43,
+} as const)
+
+/**
+ * Maps each tensor format the runtime reads to the identifier a GGUF file stores.
+ *
+ * @remarks
+ * Each identifier is the `GGML_TYPES` one. The reader refuses every other ggml type, `Q8_K`
+ * included, with the `FORMAT` code, naming it by its `GGML_TYPES` name and its identifier. A
+ * safetensors checkpoint admits only the `SAFETENSORS_FORMATS` members.
+ *
+ * @example
+ * ```ts
+ * GGUF_FORMATS.Q4_K // 12
  * ```
  */
 export const GGUF_FORMATS = Object.freeze({
-	F32: 0,
-	F16: 1,
-	BF16: 30,
+	F32: GGML_TYPES.F32,
+	F16: GGML_TYPES.F16,
+	Q5_0: GGML_TYPES.Q5_0,
+	Q8_0: GGML_TYPES.Q8_0,
+	Q4_K: GGML_TYPES.Q4_K,
+	Q6_K: GGML_TYPES.Q6_K,
+	BF16: GGML_TYPES.BF16,
 } as const)
+
+/**
+ * Lists the safetensors `dtype` values the checkpoint reader reads.
+ *
+ * @remarks
+ * Each value names the `GGUF_FORMATS` format of the same name. The reader refuses every other
+ * `dtype` with the `FORMAT` code, so the compressed GGUF formats stay outside a checkpoint.
+ *
+ * @example
+ * ```ts
+ * SAFETENSORS_FORMATS.includes('BF16') // true
+ * ```
+ */
+export const SAFETENSORS_FORMATS = Object.freeze([
+	'F32',
+	'F16',
+	'BF16',
+] as const satisfies readonly GGUFFormat[])
 
 /**
  * Holds the four bytes that open every GGUF file, `GGUF` in ASCII, read as a little-endian
@@ -138,18 +215,31 @@ export const GGUF_VERSION = 3
 export const GGUF_ALIGNMENT = 32
 
 /**
- * Maps each tensor format the runtime reads to the bytes one element occupies.
+ * Maps each tensor format the runtime reads to its block: the elements one block holds and the
+ * bytes it occupies.
+ *
+ * @remarks
+ * A tensor stores its innermost extent as whole blocks, so the extent is a multiple of `elements`
+ * and a row takes `extent / elements * bytes` bytes. `F32`, `F16`, and `BF16` hold one element a
+ * block. The quantized formats mirror the block structures of llama.cpp's `ggml-common.h`:
+ * `block_q5_0` and `block_q8_0` hold 32 weights, and `block_q4_K` and `block_q6_K` hold 256.
  *
  * @example
  * ```ts
- * GGUF_ELEMENT_BYTES.BF16 // 2
+ * GGUF_BLOCKS.Q4_K // { elements: 256, bytes: 144 }
  * ```
  */
-export const GGUF_ELEMENT_BYTES = Object.freeze({
-	F32: 4,
-	F16: 2,
-	BF16: 2,
-} as const)
+export const GGUF_BLOCKS = Object.freeze({
+	F32: Object.freeze({ elements: 1, bytes: 4 } as const),
+	F16: Object.freeze({ elements: 1, bytes: 2 } as const),
+	Q5_0: Object.freeze({ elements: 32, bytes: 22 } as const),
+	Q8_0: Object.freeze({ elements: 32, bytes: 34 } as const),
+	Q4_K: Object.freeze({ elements: 256, bytes: 144 } as const),
+	Q6_K: Object.freeze({ elements: 256, bytes: 210 } as const),
+	BF16: Object.freeze({ elements: 1, bytes: 2 } as const),
+} as const satisfies Readonly<
+	Record<GGUFFormat, { readonly elements: number; readonly bytes: number }>
+>)
 
 /**
  * Holds whether the host stores typed array elements little-endian.

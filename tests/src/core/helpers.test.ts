@@ -5,6 +5,7 @@ import type {
 	ExecutorContext,
 	ThreadSetup,
 } from '@src/core'
+import type { QuantFormat } from '../../setup.js'
 import {
 	admitHeadRecord,
 	alignOffset,
@@ -39,6 +40,17 @@ import {
 	computeLlamaDimensions,
 	computeLlamaTensorCount,
 	computeTensorBytes,
+	decodeQ4K,
+	decodeQ50,
+	decodeQ6K,
+	decodeQ80,
+	findGGMLType,
+	GGML_TYPES,
+	GGUF_BLOCKS,
+	matchesBlocks,
+	readBlockScale,
+	readSafetensorsEntry,
+	readScaleMin,
 	joinBytes,
 	configToMetadata,
 	createBackbone,
@@ -260,6 +272,13 @@ import {
 	buildShardIndex,
 	buildShardNames,
 	buildShards,
+	buildCompressedBase,
+	buildQuantBlock,
+	buildQuantData,
+	captureHeaderRefusal,
+	generateBase,
+	OFFSET_SHIFTS,
+	QUANT_FORMATS,
 	buildTinyChatBase,
 	buildTinyWeights,
 	buildTokenizerConfigJSON,
@@ -435,7 +454,6 @@ describe('byte and range helpers', () => {
 		for (const [name, code] of Object.entries(GGUF_FORMATS)) expect(findGGUFFormat(code)).toBe(name)
 		expect(findGGUFEncoding(13)).toBeUndefined()
 		expect(findGGUFEncoding(-1)).toBeUndefined()
-		expect(findGGUFFormat(8)).toBeUndefined()
 		expect(findGGUFFormat(2)).toBeUndefined()
 	})
 })
@@ -656,6 +674,418 @@ describe('widenTensor', () => {
 		expect(() => widenTensor(Uint8Array.of(1, 2, 3), 'BF16')).toThrow(
 			expect.objectContaining({ code: 'ARGUMENT' }),
 		)
+	})
+})
+
+describe('ggml type names and block geometry', () => {
+	it('names every ggml type by its identifier and no retired one', () => {
+		for (const [name, code] of Object.entries(GGML_TYPES)) expect(findGGMLType(code)).toBe(name)
+		for (const code of [4, 5, 31, 32, 33, 36, 37, 38, 44, 99, -1, 0.5]) {
+			expect(findGGMLType(code)).toBeUndefined()
+		}
+	})
+
+	it('sizes a tensor by whole blocks a row', () => {
+		expect(computeTensorBytes({ name: 'w', dimensions: [64, 2], format: 'Q8_0', offset: 0 })).toBe(
+			4 * 34,
+		)
+		expect(computeTensorBytes({ name: 'w', dimensions: [96, 3], format: 'Q5_0', offset: 0 })).toBe(
+			9 * 22,
+		)
+		expect(computeTensorBytes({ name: 'w', dimensions: [512, 3], format: 'Q4_K', offset: 0 })).toBe(
+			6 * 144,
+		)
+		expect(computeTensorBytes({ name: 'w', dimensions: [256], format: 'Q6_K', offset: 0 })).toBe(
+			210,
+		)
+		expect(computeTensorBytes({ name: 'w', dimensions: [3, 5], format: 'F16', offset: 0 })).toBe(30)
+	})
+
+	it('reads a partial block as a mismatch of the innermost extent alone', () => {
+		expect(matchesBlocks([32], 'Q8_0')).toBe(true)
+		expect(matchesBlocks([64, 3], 'Q5_0')).toBe(true)
+		expect(matchesBlocks([256, 2], 'Q4_K')).toBe(true)
+		expect(matchesBlocks([31], 'Q8_0')).toBe(false)
+		expect(matchesBlocks([16, 2], 'Q8_0')).toBe(false)
+		expect(matchesBlocks([255, 2], 'Q6_K')).toBe(false)
+		expect(matchesBlocks([3], 'F32')).toBe(true)
+		expect(matchesBlocks([3, 5], 'BF16')).toBe(true)
+	})
+
+	it('finds each admitted format by identifier and refuses the rest', () => {
+		expect(findGGUFFormat(8)).toBe('Q8_0')
+		expect(findGGUFFormat(6)).toBe('Q5_0')
+		expect(findGGUFFormat(12)).toBe('Q4_K')
+		expect(findGGUFFormat(14)).toBe('Q6_K')
+		for (const code of [2, 3, 7, 9, 10, 11, 13, 15, 16, 24, 28, 34, 39]) {
+			expect(findGGUFFormat(code)).toBeUndefined()
+		}
+	})
+})
+
+describe('K1: the reader admits the block formats and refuses the rest by name', () => {
+	it.each(QUANT_FORMATS)('reads a %s tensor of whole blocks', (format) => {
+		const code = GGUF_FORMATS[format]
+		const header = readGGUFHeader(
+			buildHandGGUF({
+				tensors: [
+					{ name: 'w', dimensions: [GGUF_BLOCKS[format].elements * 2, 2], code, offset: 0 },
+				],
+				data: new Array<number>(GGUF_BLOCKS[format].bytes * 4).fill(0),
+			}),
+		)
+		expect(header.tensors).toStrictEqual([
+			{ name: 'w', dimensions: [GGUF_BLOCKS[format].elements * 2, 2], format, offset: 0 },
+		])
+	})
+
+	it('names a refused format by its ggml name and identifier, and Q8_K as no format', () => {
+		for (const [name, code] of [
+			['Q4_0', 2],
+			['Q5_K', 13],
+			['Q8_K', 15],
+			['IQ4_XS', 23],
+			['F64', 28],
+			['MXFP4', 39],
+		] as const) {
+			const error = captureHeaderRefusal(code, [256], 1024)
+			expect(error).toMatchObject({
+				code: 'FORMAT',
+				context: { name: 'blk.0.attn_q.weight', format: code },
+			})
+			expect(isLearnError(error) && error.message).toContain(`${name} (${code})`)
+			expect(isLearnError(error) && error.message).toContain('Q4_K (12)')
+		}
+	})
+
+	it('refuses an identifier no ggml type holds, naming the number alone', () => {
+		const error = captureHeaderRefusal(99, [32], 64)
+		expect(error).toMatchObject({ code: 'FORMAT', context: { format: 99 } })
+		expect(isLearnError(error) && error.message).toContain('format 99')
+	})
+
+	it('refuses a partial block, a partial block in each row, and a truncated tensor', () => {
+		expect(captureHeaderRefusal(8, [31], 64)).toMatchObject({
+			code: 'FORMAT',
+			context: { extent: 31 },
+		})
+		expect(captureHeaderRefusal(8, [16, 2], 64)).toMatchObject({
+			code: 'FORMAT',
+			context: { extent: 16 },
+		})
+		expect(captureHeaderRefusal(14, [255], 512)).toMatchObject({
+			code: 'FORMAT',
+			context: { extent: 255 },
+		})
+		expect(captureHeaderRefusal(8, [64], 64)).toMatchObject({ code: 'FORMAT' })
+		expect(captureHeaderRefusal(12, [256], 128)).toMatchObject({ code: 'FORMAT' })
+	})
+
+	it('refuses a partial block in the records a writer is given, with ARGUMENT', () => {
+		expect(
+			captureError(() =>
+				checkGGUFTensors([{ name: 'w', dimensions: [16, 2], format: 'Q8_0', offset: 0 }], 64, 32),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+		expect(() =>
+			checkGGUFTensors([{ name: 'w', dimensions: [64], format: 'Q8_0', offset: 0 }], 68, 32),
+		).not.toThrow()
+	})
+
+	it('reads a compressed tensor through a byte source and decodes it', async () => {
+		const data = buildQuantData('Q8_0', 4, 7)
+		const bytes = buildGGUF(
+			HAND_METADATA,
+			[{ name: 'w', dimensions: [64, 2], format: 'Q8_0', offset: 0 }],
+			data.bytes,
+		)
+		const source = new MemorySource(bytes)
+		const header = await readGGUF(source)
+		const tensor = requireValue(header.tensors[0], 'the file holds one tensor')
+		expect(header.tensors.map((entry) => entry.format)).toStrictEqual(['Q8_0'])
+		expect(matchesBits(await readGGUFTensor(source, header, tensor), data.values)).toBe(true)
+	})
+
+	it('refuses a safetensors Q8_0 data type, and each other compressed one, with FORMAT', () => {
+		for (const dtype of ['Q8_0', 'Q4_K', 'Q6_K', 'Q5_0']) {
+			const bytes = buildSafetensors([{ name: 'a', dtype, shape: [32], bytes: new Uint8Array(34) }])
+			expect(captureError(() => readSafetensors(bytes))).toMatchObject({ code: 'FORMAT' })
+			expect(
+				captureError(() =>
+					readSafetensorsEntry('a', { dtype, shape: [32], data_offsets: [0, 34] }, 34),
+				),
+			).toMatchObject({ code: 'FORMAT' })
+		}
+		expect(
+			readSafetensorsEntry('a', { dtype: 'F16', shape: [2, 3], data_offsets: [0, 12] }, 12),
+		).toStrictEqual({ name: 'a', dimensions: [3, 2], format: 'F16', offset: 0 })
+	})
+
+	it('refuses a block whose scale is infinite or NaN, in any block of any format', () => {
+		const flaws: ReadonlyArray<readonly [name: string, bits: readonly [number, number]]> = [
+			['positive infinity', [0x00, 0x7c]],
+			['negative infinity', [0x00, 0xfc]],
+			['a quiet NaN', [0x00, 0x7e]],
+			['a signalling NaN', [0x01, 0x7c]],
+		]
+		const scales: ReadonlyArray<readonly [QuantFormat, number]> = [
+			['Q5_0', 0],
+			['Q8_0', 0],
+			['Q4_K', 0],
+			['Q4_K', 2],
+			['Q6_K', 208],
+		]
+		for (const [format, position] of scales) {
+			for (const [, bits] of flaws) {
+				for (const block of [0, 1]) {
+					const data = buildQuantData(format, 2, 3).bytes
+					const target = block * GGUF_BLOCKS[format].bytes + position
+					data.set(bits, target)
+					const error = captureError(() => widenTensor(data, format))
+					expect(error).toMatchObject({
+						code: 'FORMAT',
+						context: { format, offset: target },
+					})
+				}
+			}
+		}
+	})
+
+	it('reads a finite scale from any byte offset', () => {
+		const data = buildQuantData('Q4_K', 2, 5).bytes
+		const view = new DataView(data.buffer)
+		expect(readBlockScale(view, 0, 'Q4_K')).toBe(widenHalf(view.getUint16(0, true)))
+		expect(readBlockScale(view, 2, 'Q4_K')).toBe(widenHalf(view.getUint16(2, true)))
+		expect(readBlockScale(view, 145, 'Q4_K')).toBe(widenHalf(view.getUint16(145, true)))
+	})
+})
+
+describe("K2: each block format decodes to its dequantizer's values", () => {
+	it.each([
+		['Q5_0', decodeQ50],
+		['Q8_0', decodeQ80],
+		['Q4_K', decodeQ4K],
+		['Q6_K', decodeQ6K],
+	] as const)('decodes seeded %s blocks to the reference values, bit for bit', (format, leaf) => {
+		for (const seed of [1, 2, 3, 4, 5, 6, 7, 8]) {
+			const block = buildQuantBlock(format, seed)
+			expect(block.bytes.length).toBe(GGUF_BLOCKS[format].bytes)
+			expect(matchesBits(widenTensor(block.bytes, format), block.values)).toBe(true)
+			expect(matchesBits(leaf(block.bytes), block.values)).toBe(true)
+		}
+		const run = buildQuantData(format, 5, 40)
+		expect(matchesBits(widenTensor(run.bytes, format), run.values)).toBe(true)
+	})
+
+	it.each(QUANT_FORMATS)(
+		'decodes %s from an even and an odd byte offset to the same values',
+		(format) => {
+			const run = buildQuantData(format, 3, 90)
+			for (const shift of OFFSET_SHIFTS) {
+				const backing = new Uint8Array(run.bytes.length + shift + 1)
+				backing.set(run.bytes, shift)
+				const view = backing.subarray(shift, shift + run.bytes.length)
+				expect(view.byteOffset % 2).toBe(shift % 2)
+				expect(matchesBits(widenTensor(view, format), run.values)).toBe(true)
+			}
+		},
+	)
+
+	it('decodes a hand-written Q8_0 block', () => {
+		const bytes = Uint8Array.from([
+			0x00,
+			0x38,
+			1,
+			255,
+			127,
+			128,
+			0,
+			2,
+			254,
+			64,
+			...new Array<number>(24).fill(0),
+		])
+		expect(Array.from(widenTensor(bytes, 'Q8_0'))).toStrictEqual([
+			0.5,
+			-0.5,
+			63.5,
+			-64,
+			0,
+			1,
+			-1,
+			32,
+			...new Array<number>(24).fill(0),
+		])
+	})
+
+	it('decodes a hand-written Q5_0 block: nibbles low then high, the fifth bit from its word', () => {
+		const bytes = Uint8Array.from([
+			0x00,
+			0x3c,
+			0x00,
+			0x00,
+			0xff,
+			0xff,
+			...Array.from({ length: 16 }, (_, index) => index | (index << 4)),
+		])
+		expect(Array.from(widenTensor(bytes, 'Q5_0'))).toStrictEqual(
+			Array.from({ length: 32 }, (_, index) => index - 16),
+		)
+	})
+
+	it('decodes a hand-written Q4_K block: low nibbles then high, each from its sub-block scale', () => {
+		const bytes = Uint8Array.from([
+			0x00,
+			0x3c,
+			0x00,
+			0x3c,
+			1,
+			2,
+			3,
+			4,
+			0,
+			0,
+			0,
+			0,
+			5,
+			6,
+			7,
+			8,
+			...new Array<number>(128).fill(0x21),
+		])
+		expect(Array.from(widenTensor(bytes, 'Q4_K'))).toStrictEqual(
+			[1, 4, 3, 8, 5, 12, 7, 16].flatMap((value) => new Array<number>(32).fill(value)),
+		)
+	})
+
+	it('decodes a hand-written Q4_K block through its minimums', () => {
+		const bytes = Uint8Array.from([
+			0x00,
+			0x3c,
+			0x00,
+			0x38,
+			0,
+			0,
+			0,
+			0,
+			2,
+			4,
+			6,
+			8,
+			0,
+			0,
+			0,
+			0,
+			...new Array<number>(128).fill(0x00),
+		])
+		expect(Array.from(widenTensor(bytes, 'Q4_K'))).toStrictEqual(
+			[-1, -2, -3, -4, 0, 0, 0, 0].flatMap((value) => new Array<number>(32).fill(value)),
+		)
+	})
+
+	it('reads the scale and minimum of each sub-block through get_scale_min_k4, high bits included', () => {
+		const scales = Uint8Array.from([0x41, 0xc2, 0, 0, 0x80, 0x40, 0, 0, 0x35, 0x07, 0, 0])
+		expect(readScaleMin(scales, 0, 0)).toStrictEqual([1, 0])
+		expect(readScaleMin(scales, 0, 1)).toStrictEqual([2, 0])
+		expect(readScaleMin(scales, 0, 4)).toStrictEqual([21, 35])
+		expect(readScaleMin(scales, 0, 5)).toStrictEqual([55, 16])
+		const shifted = new Uint8Array(15)
+		shifted.set(scales, 3)
+		expect(readScaleMin(shifted, 3, 5)).toStrictEqual([55, 16])
+	})
+
+	it('decodes a hand-written Q6_K block: six-bit weights from low nibbles and high bit pairs', () => {
+		const bytes = new Uint8Array(210)
+		bytes.set(
+			Array.from({ length: 16 }, (_, index) => (index - 8) & 0xff),
+			192,
+		)
+		bytes.set([0x00, 0x3c], 208)
+		const base = Array.from({ length: 256 }, (_, index) => -32 * (Math.floor(index / 16) - 8))
+		expect(Array.from(widenTensor(bytes, 'Q6_K'))).toStrictEqual(base)
+		bytes[128] = 0xff
+		expect(Array.from(widenTensor(bytes, 'Q6_K'))).toStrictEqual(
+			base.map((value, index) =>
+				[0, 32, 64, 96].includes(index) ? 16 * (Math.floor(index / 16) - 8) : value,
+			),
+		)
+		bytes[128] = 0x01
+		expect(Array.from(widenTensor(bytes, 'Q6_K'))).toStrictEqual(
+			base.map((value, index) => (index === 0 ? -16 * -8 : value)),
+		)
+		bytes[128] = 0x10
+		expect(Array.from(widenTensor(bytes, 'Q6_K'))).toStrictEqual(
+			base.map((value, index) => (index === 64 ? -16 * -4 : value)),
+		)
+		bytes[128] = 0x00
+		bytes[0] = 0xf1
+		expect(Array.from(widenTensor(bytes, 'Q6_K'))).toStrictEqual(
+			base.map((value, index) => {
+				if (index === 0) return (1 - 32) * -8
+				if (index === 64) return (15 - 32) * -4
+				return value
+			}),
+		)
+	})
+
+	it('refuses data that is not a whole number of blocks with ARGUMENT', () => {
+		for (const format of QUANT_FORMATS) {
+			const block = buildQuantBlock(format, 1).bytes
+			expect(captureError(() => widenTensor(block.subarray(1), format))).toMatchObject({
+				code: 'ARGUMENT',
+				context: { format, bytes: block.length - 1 },
+			})
+			expect(widenTensor(new Uint8Array(0), format)).toHaveLength(0)
+		}
+	})
+
+	it('widens BF16 to the f32 whose high half it holds, from any byte offset', () => {
+		const halves = Uint16Array.from({ length: 64 }, (_, index) => (index * 1031 + 7) & 0xffff)
+		const expected = new Float32Array(Uint32Array.from(halves, (half) => half * 65_536).buffer)
+		for (const shift of OFFSET_SHIFTS) {
+			const backing = new Uint8Array(halves.byteLength + shift)
+			backing.set(new Uint8Array(halves.buffer), shift)
+			const widened = widenTensor(backing.subarray(shift), 'BF16')
+			expect(matchesBits(widened, expected)).toBe(true)
+		}
+	})
+})
+
+describe('a compressed base loads through the F32 kernel with its weights widened', () => {
+	const { compressed, twin } = buildCompressedBase()
+
+	it('holds every admitted format, with every innermost extent a multiple of 256', () => {
+		const header = readGGUFHeader(compressed)
+		expect(new Set(header.tensors.map((tensor) => tensor.format))).toStrictEqual(
+			new Set(['F32', 'F16', 'BF16', 'Q5_0', 'Q8_0', 'Q4_K', 'Q6_K']),
+		)
+		expect(header.tensors.every((tensor) => (tensor.dimensions[0] ?? 0) % 256 === 0)).toBe(true)
+	})
+
+	it('decodes each tensor to the bits its twin stores', async () => {
+		const source = new MemorySource(compressed)
+		const reference = new MemorySource(twin)
+		const header = await readGGUF(source)
+		const expected = await readGGUF(reference)
+		expect(header.tensors.map((tensor) => tensor.name)).toStrictEqual(
+			expected.tensors.map((tensor) => tensor.name),
+		)
+		for (const [index, tensor] of header.tensors.entries()) {
+			const twinTensor = requireValue(expected.tensors[index], 'the twin holds the tensor')
+			expect(
+				matchesBits(
+					await readGGUFTensor(source, header, tensor),
+					await readGGUFTensor(reference, expected, twinTensor),
+				),
+			).toBe(true)
+		}
+	})
+
+	it('generates the tokens its twin generates', async () => {
+		const [tokens, reason] = await generateBase(compressed, 'Refund my order', 6)
+		expect(tokens).toHaveLength(6)
+		expect(reason).toBe('limit')
+		expect(await generateBase(twin, 'Refund my order', 6)).toStrictEqual([tokens, reason])
 	})
 })
 

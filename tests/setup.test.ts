@@ -1,5 +1,22 @@
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
+	buildCompressedBase,
+	buildCompressedWeights,
+	buildQuantBlock,
+	buildQuantData,
+	captureHeaderRefusal,
+	COMPRESSED_PLAN,
+	drawIntegers,
+	encodeQ4K,
+	encodeQ50,
+	encodeQ6K,
+	encodeQ80,
+	OFFSET_SHIFTS,
+	QUANT_FORMATS,
+	referenceQ4K,
+	referenceQ50,
+	referenceQ6K,
+	referenceQ80,
 	buildChatBaseCheckpoint,
 	buildChatBaseTokenizerJSON,
 	buildGenerationOptions,
@@ -152,12 +169,15 @@ import { captureError, createRecorder, requireValue, waitForDelay } from '@orkes
 import { isRecord, parseJSON } from '@orkestrel/contract'
 import {
 	computeActivationOffset,
+	computeElements,
 	computeMemoryLayout,
 	computeMemoryLength,
 	computeProjection,
 	computeSharedPrefix,
+	computeTensorBytes,
 	CONTROL_SLOTS,
 	createBackbone,
+	GGUF_BLOCKS,
 	createChatTemplate,
 	createLearnProvider,
 	createTokenizer,
@@ -252,6 +272,131 @@ describe('setup byte encoders', () => {
 
 	it('encodes a GGUF string with its byte length', () => {
 		expect(encodeHandString('é')).toStrictEqual([2, 0, 0, 0, 0, 0, 0, 0, 0xc3, 0xa9])
+	})
+})
+
+describe('setup block encoders', () => {
+	it('lays out each block as the structure of ggml-common.h does', () => {
+		expect(
+			Array.from(encodeQ80(0.5, [1, -1, 127, -128, ...new Array<number>(28).fill(0)])),
+		).toStrictEqual([0x00, 0x38, 1, 255, 127, 128, ...new Array<number>(28).fill(0)])
+		expect(
+			Array.from(
+				encodeQ50(
+					1,
+					Array.from({ length: 32 }, (_, index) => index),
+				),
+			),
+		).toStrictEqual([
+			0x00,
+			0x3c,
+			0x00,
+			0x00,
+			0xff,
+			0xff,
+			...Array.from({ length: 16 }, (_, index) => index | (index << 4)),
+		])
+		const scales = [1, 2, 3, 4, 21, 55, 7, 8]
+		const minimums = [0, 0, 0, 0, 35, 16, 0, 0]
+		const packed = encodeQ4K(1, 0.5, scales, minimums, new Array<number>(256).fill(0))
+		expect(Array.from(packed.subarray(0, 4))).toStrictEqual([0x00, 0x3c, 0x00, 0x38])
+		expect(Array.from(packed.subarray(4, 16))).toStrictEqual([
+			0x41, 0xc2, 3, 4, 0x80, 0x40, 0, 0, 0x35, 0x07, 0x07, 0x08,
+		])
+		expect(packed).toHaveLength(144)
+	})
+
+	it('places the quantized weights of a Q6_K block in its nibbles and bit pairs', () => {
+		const quants = new Array<number>(256).fill(0)
+		quants[0] = 63
+		quants[96] = 48
+		const bytes = encodeQ6K(
+			1,
+			Array.from({ length: 16 }, (_, index) => index - 8),
+			quants,
+		)
+		expect(bytes).toHaveLength(210)
+		expect(bytes[0]).toBe(0x0f)
+		expect(bytes[32]).toBe(0x00)
+		expect(bytes[128]).toBe(0x03 | (0x03 << 6))
+		expect(Array.from(bytes.subarray(192, 200))).toStrictEqual([
+			248, 249, 250, 251, 252, 253, 254, 255,
+		])
+		expect(Array.from(bytes.subarray(208))).toStrictEqual([0x00, 0x3c])
+	})
+
+	it("computes each reference value by the dequantizer's arithmetic", () => {
+		expect(Array.from(referenceQ80(0.5, [2, -3]))).toStrictEqual([1, -1.5])
+		expect(Array.from(referenceQ50(2, [0, 16, 31]))).toStrictEqual([-32, 0, 30])
+		const fourth = referenceQ4K(
+			1,
+			0.5,
+			[1, 2, 0, 0, 0, 0, 0, 0],
+			[0, 2, 0, 0, 0, 0, 0, 0],
+			new Array<number>(33).fill(3),
+		)
+		expect([fourth[0], fourth[32]]).toStrictEqual([3, 5])
+		const sixth = referenceQ6K(
+			2,
+			[3, ...new Array<number>(15).fill(1)],
+			[33, ...new Array<number>(15).fill(32), 31],
+		)
+		expect([sixth[0], sixth[16]]).toStrictEqual([6, -2])
+	})
+
+	it("draws a block per seed, each of its format's size, the same block for the same seed", () => {
+		for (const format of QUANT_FORMATS) {
+			const block = buildQuantBlock(format, 11)
+			expect(block.bytes).toHaveLength(GGUF_BLOCKS[format].bytes)
+			expect(block.values).toHaveLength(GGUF_BLOCKS[format].elements)
+			expect(buildQuantBlock(format, 11)).toStrictEqual(block)
+			expect(buildQuantBlock(format, 12).bytes).not.toStrictEqual(block.bytes)
+			expect(Array.from(block.values).every(Number.isFinite)).toBe(true)
+		}
+		const run = buildQuantData('Q8_0', 3, 20)
+		expect(Array.from(run.bytes)).toStrictEqual(
+			[20, 21, 22].flatMap((seed) => Array.from(buildQuantBlock('Q8_0', seed).bytes)),
+		)
+		expect(run.values).toHaveLength(96)
+	})
+
+	it('draws integers inside their bounds, both ends included over many draws', () => {
+		const drawn = drawIntegers(() => 0, 2, -3, 4)
+		expect(drawn).toStrictEqual([-3, -3])
+		expect(drawIntegers(() => 0.999_999, 2, -3, 4)).toStrictEqual([4, 4])
+		expect(drawIntegers(() => 0.5, 0, 1, 2)).toStrictEqual([])
+	})
+})
+
+describe('setup compressed fixture', () => {
+	it("stores each tensor in its planned format, its bytes the format's size, its values its elements", () => {
+		const { tensors, values } = buildCompressedWeights()
+		expect(tensors.map((tensor) => [tensor.name, tensor.format])).toStrictEqual(
+			COMPRESSED_PLAN.map(([name, , format]) => [name, format]),
+		)
+		for (const tensor of tensors) {
+			expect(tensor.bytes).toHaveLength(computeTensorBytes({ ...tensor, offset: 0 }))
+			expect(values.get(tensor.name)).toHaveLength(computeElements(tensor.dimensions))
+		}
+	})
+
+	it('builds a compressed base and a twin that name the same tensors in the same order', () => {
+		const { compressed, twin } = buildCompressedBase()
+		const header = readGGUFHeader(compressed)
+		const other = readGGUFHeader(twin)
+		expect(header.tensors.map((tensor) => tensor.name)).toStrictEqual(
+			other.tensors.map((tensor) => tensor.name),
+		)
+		expect(new Set(other.tensors.map((tensor) => tensor.format))).toStrictEqual(new Set(['F32']))
+		expect(header.metadata).toStrictEqual(other.metadata)
+		expect(compressed.length).toBeLessThan(twin.length)
+	})
+
+	it('places a tensor at an offset a refusing reader would read, and each offset aligned', () => {
+		const header = readGGUFHeader(buildCompressedBase().compressed)
+		expect(header.tensors.every((tensor) => tensor.offset % 32 === 0)).toBe(true)
+		expect(OFFSET_SHIFTS.some((shift) => shift % 2 === 1)).toBe(true)
+		expect(captureHeaderRefusal(8, [31], 64)).toMatchObject({ code: 'FORMAT' })
 	})
 })
 

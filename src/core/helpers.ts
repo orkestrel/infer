@@ -49,6 +49,7 @@ import type {
 	LearnProviderOptions,
 	MemoryLayout,
 	MultiplyCommand,
+	SafetensorsTensor,
 	SamplerOptions,
 	ThreadMessage,
 	ThreadSetup,
@@ -72,6 +73,7 @@ import {
 	isString,
 	isUndefined,
 	keyOf,
+	literalOf,
 	parseJSON,
 	truncateFaultText,
 } from '@orkestrel/contract'
@@ -80,8 +82,9 @@ import { isTimeoutDuration, MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import {
 	GGUF_ALIGNMENT,
 	GGUF_BIGINT_BOUNDS,
+	GGML_TYPES,
+	GGUF_BLOCKS,
 	GGUF_DIMENSION_LIMIT,
-	GGUF_ELEMENT_BYTES,
 	GGUF_ENCODING_BYTES,
 	GGUF_ENCODINGS,
 	GGUF_FORMATS,
@@ -109,6 +112,7 @@ import {
 	LLAMA_TENSORS,
 	LLAMA_THETA,
 	MEMORY_PAGE,
+	SAFETENSORS_FORMATS,
 	SAFETENSORS_HEADER_LIMIT,
 	SAFETENSORS_INDEX,
 	TOKEN_TYPES,
@@ -470,16 +474,60 @@ export function computeElements(dimensions: readonly number[]): number {
 /**
  * Computes the number of bytes a tensor's data occupies.
  *
+ * @remarks
+ * A row of the innermost extent takes `extent / elements` blocks of `GGUF_BLOCKS[format]`, and the
+ * remaining extents count rows. An innermost extent that is no multiple of the format's block gives
+ * a fraction of a block, which `matchesBlocks` reports.
+ *
  * @param tensor - The tensor record
- * @returns The element count times the format's element width
+ * @returns The block count times the format's block bytes
  *
  * @example
  * ```ts
  * computeTensorBytes({ name: 'output_norm.weight', dimensions: [576], format: 'BF16', offset: 0 }) // 1152
+ * computeTensorBytes({ name: 'blk.0.ffn_down.weight', dimensions: [1536, 576], format: 'Q6_K', offset: 0 }) // 725760
  * ```
  */
 export function computeTensorBytes(tensor: GGUFTensor): number {
-	return computeElements(tensor.dimensions) * GGUF_ELEMENT_BYTES[tensor.format]
+	const { elements, bytes } = GGUF_BLOCKS[tensor.format]
+	return (computeElements(tensor.dimensions) / elements) * bytes
+}
+
+/**
+ * Checks whether a tensor's innermost extent holds a whole number of its format's blocks.
+ *
+ * @remarks
+ * A block never spans two rows, so each row of a quantized tensor must end on a block's boundary.
+ * Every extent of a format with one element a block qualifies.
+ *
+ * @param dimensions - The extent of each dimension, innermost first
+ * @param format - The tensor's format
+ * @returns True if the innermost extent is a multiple of the format's block elements; false otherwise
+ *
+ * @example
+ * ```ts
+ * matchesBlocks([256, 4], 'Q4_K') // true
+ * matchesBlocks([16, 2], 'Q8_0') // false, though the 32 elements fill one block
+ * ```
+ */
+export function matchesBlocks(dimensions: readonly number[], format: GGUFFormat): boolean {
+	return (dimensions[0] ?? 1) % GGUF_BLOCKS[format].elements === 0
+}
+
+/**
+ * Finds the ggml tensor type a GGUF file stores under a numeric identifier.
+ *
+ * @param code - The identifier the file stores
+ * @returns The type's `GGML_TYPES` name, or undefined when the identifier names no ggml type
+ *
+ * @example
+ * ```ts
+ * findGGMLType(2) // 'Q4_0'
+ * findGGMLType(4) // undefined, ggml retired it
+ * ```
+ */
+export function findGGMLType(code: number): string | undefined {
+	return Object.entries(GGML_TYPES).find(([, id]) => id === code)?.[0]
 }
 
 /**
@@ -508,7 +556,8 @@ export function findGGUFEncoding(code: number): GGUFEncoding | undefined {
  * @example
  * ```ts
  * findGGUFFormat(30) // 'BF16'
- * findGGUFFormat(8) // undefined, Q8_0 is not read
+ * findGGUFFormat(8) // 'Q8_0'
+ * findGGUFFormat(2) // undefined, Q4_0 is not read
  * ```
  */
 export function findGGUFFormat(code: number): GGUFFormat | undefined {
@@ -902,7 +951,9 @@ export function readGGUFMetadata(
  *
  * @remarks
  * Thrown with the `FORMAT` code for a dimension count outside 1 to `GGUF_DIMENSION_LIMIT`, a zero or
- * oversized extent, an unread format, or an offset past the file.
+ * oversized extent, a format the runtime does not read, an innermost extent that holds a partial
+ * block of the tensor's format, or an offset past the file. A refused format is named by its
+ * `GGML_TYPES` name and identifier, beside the formats the runtime reads.
  *
  * @param view - The header bytes
  * @param offset - The byte the record starts at
@@ -911,7 +962,7 @@ export function readGGUFMetadata(
  *
  * @example
  * ```ts
- * readGGUFTensorRecord(view, offset, size)[0].format // 'BF16'
+ * readGGUFTensorRecord(view, offset, size)[0].format // 'Q4_K'
  * ```
  */
 export function readGGUFTensorRecord(
@@ -943,9 +994,20 @@ export function readGGUFTensorRecord(
 	const code = view.getUint32(start + rank * 8, true)
 	const format = findGGUFFormat(code)
 	if (format === undefined) {
+		const named = findGGMLType(code)
 		throw new LearnError(
-			`The GGUF tensor ${renderQuoted(name)} has format ${code}; the runtime reads F32 (0), F16 (1), and BF16 (30).`,
-			{ code: 'FORMAT', context: { offset, name, format: code } },
+			`The GGUF tensor ${renderQuoted(name)} has format ${named === undefined ? String(code) : `${named} (${code})`}; the runtime reads ${Object.entries(
+				GGUF_FORMATS,
+			)
+				.map(([key, id]) => `${key} (${id})`)
+				.join(', ')}.`,
+			{ code: 'FORMAT', context: { offset, name, format: code, ggml: named } },
+		)
+	}
+	if (!matchesBlocks(dimensions, format)) {
+		throw new LearnError(
+			`The GGUF tensor ${renderQuoted(name)} is ${format} with an innermost extent of ${dimensions[0]}; each row holds whole blocks of ${GGUF_BLOCKS[format].elements} elements.`,
+			{ code: 'FORMAT', context: { offset, name, format, extent: dimensions[0] } },
 		)
 	}
 	const position = view.getBigUint64(start + rank * 8 + 4, true)
@@ -1183,13 +1245,247 @@ export function widenHalf(bits: number): number {
 }
 
 /**
+ * Reads one block's half-precision scale and refuses a scale that is infinite or NaN.
+ *
+ * @remarks
+ * Thrown with the `FORMAT` code, naming the format and the scale's byte in the tensor's data, when
+ * the half-precision value's exponent bits are all set. Any other half-precision value is finite.
+ *
+ * @param view - The tensor's data
+ * @param offset - The byte the scale's two little-endian bytes start at, which can be odd
+ * @param format - The format the block belongs to
+ * @returns The scale
+ *
+ * @example
+ * ```ts
+ * readBlockScale(new DataView(Uint8Array.of(0x00, 0x3c).buffer), 0, 'Q8_0') // 1
+ * ```
+ */
+export function readBlockScale(view: DataView, offset: number, format: GGUFFormat): number {
+	const scale = widenHalf(view.getUint16(offset, true))
+	if (Number.isFinite(scale)) return scale
+	throw new LearnError(
+		`A ${format} block at data byte ${offset} stores a scale that is ${Number.isNaN(scale) ? 'NaN' : 'infinite'}; the reader refuses a non-finite scale.`,
+		{ code: 'FORMAT', context: { format, offset } },
+	)
+}
+
+/**
+ * Reads the 6-bit scale and minimum a `Q4_K` block stores for one of its eight sub-blocks.
+ *
+ * @remarks
+ * Follows `get_scale_min_k4` of llama.cpp: a sub-block below 4 takes the low six bits of byte
+ * `index` and of byte `index + 4`; a sub-block from 4 takes the low nibble and the high nibble of
+ * byte `index + 4`, and the top two bits of bytes `index - 4` and `index` as their bits 4 and 5.
+ *
+ * @param bytes - The data holding the block's 12 scale bytes
+ * @param offset - The byte the 12 scale bytes start at
+ * @param index - The sub-block, 0 to 7
+ * @returns The sub-block's scale and minimum
+ *
+ * @example
+ * ```ts
+ * readScaleMin(Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12), 0, 1) // [2, 6]
+ * ```
+ */
+export function readScaleMin(
+	bytes: Uint8Array,
+	offset: number,
+	index: number,
+): readonly [scale: number, minimum: number] {
+	if (index < 4) {
+		return [(bytes[offset + index] ?? 0) & 63, (bytes[offset + index + 4] ?? 0) & 63]
+	}
+	const pair = bytes[offset + index + 4] ?? 0
+	return [
+		(pair & 0xf) | (((bytes[offset + index - 4] ?? 0) >> 6) << 4),
+		(pair >> 4) | (((bytes[offset + index] ?? 0) >> 6) << 4),
+	]
+}
+
+/**
+ * Decodes the `Q8_0` blocks of a tensor's data to 32-bit floats.
+ *
+ * @remarks
+ * Follows `dequantize_row_q8_0` of llama.cpp: each block holds a half-precision scale and 32 signed
+ * bytes, and each weight is its byte times the scale, rounded to single precision. Thrown with the
+ * `FORMAT` code when a scale is infinite or NaN, as `readBlockScale` states. A trailing partial
+ * block is ignored; `widenTensor` refuses one.
+ *
+ * @param bytes - The data, from any byte offset
+ * @returns A fresh array of 32 values a block
+ *
+ * @example
+ * ```ts
+ * decodeQ80(Uint8Array.of(0x00, 0x38, 1, 255, ...new Array<number>(30).fill(0)))[1] // -0.5
+ * ```
+ */
+export function decodeQ80(bytes: Uint8Array): Float32Array<ArrayBuffer> {
+	const { elements, bytes: size } = GGUF_BLOCKS.Q8_0
+	const blocks = Math.floor(bytes.length / size)
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+	const values = new Float32Array(blocks * elements)
+	for (let block = 0; block < blocks; block += 1) {
+		const start = block * size
+		const scale = readBlockScale(view, start, 'Q8_0')
+		for (let index = 0; index < elements; index += 1) {
+			values[block * elements + index] = Math.fround(view.getInt8(start + 2 + index) * scale)
+		}
+	}
+	return values
+}
+
+/**
+ * Decodes the `Q5_0` blocks of a tensor's data to 32-bit floats.
+ *
+ * @remarks
+ * Follows `dequantize_row_q5_0` of llama.cpp: each block holds a half-precision scale, a 32-bit word
+ * of fifth bits, and 16 bytes of nibbles. Weight `j` of the first 16 takes the low nibble of byte
+ * `j` and bit `j` of the word, and weight `j + 16` the high nibble and bit `j + 16`; each weight is
+ * its five bits less 16, times the scale, rounded to single precision. Thrown and trailing bytes as
+ * `decodeQ80` states.
+ *
+ * @param bytes - The data, from any byte offset
+ * @returns A fresh array of 32 values a block
+ *
+ * @example
+ * ```ts
+ * decodeQ50(new Uint8Array(22)).length // 32
+ * ```
+ */
+export function decodeQ50(bytes: Uint8Array): Float32Array<ArrayBuffer> {
+	const { elements, bytes: size } = GGUF_BLOCKS.Q5_0
+	const blocks = Math.floor(bytes.length / size)
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+	const values = new Float32Array(blocks * elements)
+	for (let block = 0; block < blocks; block += 1) {
+		const start = block * size
+		const scale = readBlockScale(view, start, 'Q5_0')
+		const fifths = view.getUint32(start + 2, true)
+		for (let index = 0; index < 16; index += 1) {
+			const packed = view.getUint8(start + 6 + index)
+			const low = ((packed & 0xf) | (((fifths >>> index) << 4) & 0x10)) - 16
+			const high = ((packed >> 4) | ((fifths >>> (index + 12)) & 0x10)) - 16
+			values[block * elements + index] = Math.fround(low * scale)
+			values[block * elements + index + 16] = Math.fround(high * scale)
+		}
+	}
+	return values
+}
+
+/**
+ * Decodes the `Q4_K` blocks of a tensor's data to 32-bit floats.
+ *
+ * @remarks
+ * Follows `dequantize_row_q4_K` of llama.cpp: each block holds two half-precision scales, 12 bytes
+ * of sub-block scales and minimums, and 128 bytes of nibbles. Each run of 64 weights takes two
+ * sub-blocks from `readScaleMin`, its first 32 weights from the low nibbles and its last 32 from the
+ * high nibbles. A weight is the sub-block's scale times the nibble, less the sub-block's minimum,
+ * each product and the difference rounded to single precision. Thrown and trailing bytes as
+ * `decodeQ80` states, for either scale.
+ *
+ * @param bytes - The data, from any byte offset
+ * @returns A fresh array of 256 values a block
+ *
+ * @example
+ * ```ts
+ * decodeQ4K(new Uint8Array(144)).length // 256
+ * ```
+ */
+export function decodeQ4K(bytes: Uint8Array): Float32Array<ArrayBuffer> {
+	const { elements, bytes: size } = GGUF_BLOCKS.Q4_K
+	const blocks = Math.floor(bytes.length / size)
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+	const values = new Float32Array(blocks * elements)
+	for (let block = 0; block < blocks; block += 1) {
+		const start = block * size
+		const scale = readBlockScale(view, start, 'Q4_K')
+		const minimum = readBlockScale(view, start + 2, 'Q4_K')
+		for (let run = 0; run < 4; run += 1) {
+			const [lowScale, lowMinimum] = readScaleMin(bytes, start + 4, 2 * run)
+			const [highScale, highMinimum] = readScaleMin(bytes, start + 4, 2 * run + 1)
+			const lowStep = Math.fround(scale * lowScale)
+			const lowShift = Math.fround(minimum * lowMinimum)
+			const highStep = Math.fround(scale * highScale)
+			const highShift = Math.fround(minimum * highMinimum)
+			for (let lane = 0; lane < 32; lane += 1) {
+				const packed = view.getUint8(start + 16 + run * 32 + lane)
+				const target = block * elements + run * 64 + lane
+				values[target] = Math.fround(Math.fround(lowStep * (packed & 0xf)) - lowShift)
+				values[target + 32] = Math.fround(Math.fround(highStep * (packed >> 4)) - highShift)
+			}
+		}
+	}
+	return values
+}
+
+/**
+ * Decodes the `Q6_K` blocks of a tensor's data to 32-bit floats.
+ *
+ * @remarks
+ * Follows `dequantize_row_q6_K` of llama.cpp: each block holds 128 bytes of low nibbles, 64 bytes of
+ * high bit pairs, sixteen signed sub-block scales, and a half-precision scale. Each run of 128
+ * weights takes lane `l` of four weights, `l`, `l + 32`, `l + 64`, and `l + 96`, each from a nibble
+ * of a byte of `ql` and a pair of bits of byte `l` of `qh`, less 32; a weight is the sub-block scale
+ * times the block scale, rounded to single precision, times that value, rounded again. Thrown and
+ * trailing bytes as `decodeQ80` states.
+ *
+ * @param bytes - The data, from any byte offset
+ * @returns A fresh array of 256 values a block
+ *
+ * @example
+ * ```ts
+ * decodeQ6K(new Uint8Array(210)).length // 256
+ * ```
+ */
+export function decodeQ6K(bytes: Uint8Array): Float32Array<ArrayBuffer> {
+	const { elements, bytes: size } = GGUF_BLOCKS.Q6_K
+	const blocks = Math.floor(bytes.length / size)
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+	const values = new Float32Array(blocks * elements)
+	for (let block = 0; block < blocks; block += 1) {
+		const start = block * size
+		const scale = readBlockScale(view, start + 208, 'Q6_K')
+		for (let half = 0; half < 2; half += 1) {
+			const nibbles = start + half * 64
+			const pairs = start + 128 + half * 32
+			const scales = start + 192 + half * 8
+			for (let lane = 0; lane < 32; lane += 1) {
+				const first = view.getUint8(nibbles + lane)
+				const second = view.getUint8(nibbles + lane + 32)
+				const bits = view.getUint8(pairs + lane)
+				const section = lane >> 4
+				const target = block * elements + half * 128 + lane
+				const one = ((first & 0xf) | (((bits >> 0) & 3) << 4)) - 32
+				const two = ((second & 0xf) | (((bits >> 2) & 3) << 4)) - 32
+				const three = ((first >> 4) | (((bits >> 4) & 3) << 4)) - 32
+				const four = ((second >> 4) | (((bits >> 6) & 3) << 4)) - 32
+				values[target] = Math.fround(Math.fround(scale * view.getInt8(scales + section)) * one)
+				values[target + 32] = Math.fround(
+					Math.fround(scale * view.getInt8(scales + section + 2)) * two,
+				)
+				values[target + 64] = Math.fround(
+					Math.fround(scale * view.getInt8(scales + section + 4)) * three,
+				)
+				values[target + 96] = Math.fround(
+					Math.fround(scale * view.getInt8(scales + section + 6)) * four,
+				)
+			}
+		}
+	}
+	return values
+}
+
+/**
  * Widens a tensor's little-endian data of a stored format into 32-bit floats.
  *
  * @remarks
  * A BF16 value is the high half of an f32, so it widens exactly. A BF16 or F16 tensor is read
  * through a `Uint16Array` view of its bytes when they start at an even offset and `LITTLE_ENDIAN`
- * holds, and byte by byte otherwise; both reads give the same values. Thrown with the `ARGUMENT`
- * code when the byte count is not a whole number of elements.
+ * holds, and byte by byte otherwise; both reads give the same values. A `Q5_0`, `Q8_0`, `Q4_K`, or
+ * `Q6_K` tensor decodes block by block through `decodeQ50`, `decodeQ80`, `decodeQ4K`, or `decodeQ6K`,
+ * from any byte offset, and a block with an infinite or NaN scale refuses with the `FORMAT` code.
+ * Thrown with the `ARGUMENT` code when the byte count is not a whole number of blocks.
  *
  * @param bytes - The tensor's data
  * @param format - The format the data is stored in
@@ -1201,13 +1497,17 @@ export function widenHalf(bits: number): number {
  * ```
  */
 export function widenTensor(bytes: Uint8Array, format: GGUFFormat): Float32Array<ArrayBuffer> {
-	const width = GGUF_ELEMENT_BYTES[format]
+	const width = GGUF_BLOCKS[format].bytes
 	if (bytes.length % width !== 0) {
 		throw new LearnError(
 			`A ${format} tensor's data is a multiple of ${width} bytes; it received ${bytes.length}.`,
 			{ code: 'ARGUMENT', context: { format, bytes: bytes.length } },
 		)
 	}
+	if (format === 'Q5_0') return decodeQ50(bytes)
+	if (format === 'Q8_0') return decodeQ80(bytes)
+	if (format === 'Q4_K') return decodeQ4K(bytes)
+	if (format === 'Q6_K') return decodeQ6K(bytes)
 	const count = bytes.length / width
 	const values = new Float32Array(count)
 	if (format === 'F32') {
@@ -1239,6 +1539,10 @@ export function widenTensor(bytes: Uint8Array, format: GGUFFormat): Float32Array
 
 /**
  * Reads one tensor of a GGUF file through a byte source and widens it to 32-bit floats.
+ *
+ * @remarks
+ * Reads the tensor's `computeTensorBytes` bytes and decodes them as `widenTensor` states, so a
+ * `Q5_0`, `Q8_0`, `Q4_K`, or `Q6_K` tensor returns the values its dequantizer gives.
  *
  * @param source - The file's bytes
  * @param header - The file's header
@@ -1534,9 +1838,9 @@ export function findTensorOverlap(tensors: readonly GGUFTensor[]): GGUFTensor | 
  *
  * @remarks
  * Thrown with the `ARGUMENT` code when two tensors share a name, a tensor has a dimension count
- * outside 1 to `GGUF_DIMENSION_LIMIT` or an extent that is not a positive safe integer, an offset is
- * not a non-negative multiple of the alignment, a tensor's data ends past the data, or two tensors'
- * data overlap.
+ * outside 1 to `GGUF_DIMENSION_LIMIT` or an extent that is not a positive safe integer, an innermost
+ * extent holds a partial block of the tensor's format, an offset is not a non-negative multiple of
+ * the alignment, a tensor's data ends past the data, or two tensors' data overlap.
  *
  * @param tensors - The tensor records
  * @param size - The data's length in bytes
@@ -1562,6 +1866,7 @@ export function checkGGUFTensors(
 			tensor.dimensions.length < 1 ||
 			tensor.dimensions.length > GGUF_DIMENSION_LIMIT ||
 			!tensor.dimensions.every((extent) => Number.isSafeInteger(extent) && extent > 0) ||
+			!matchesBlocks(tensor.dimensions, tensor.format) ||
 			!Number.isSafeInteger(tensor.offset) ||
 			tensor.offset < 0 ||
 			tensor.offset % alignment !== 0 ||
@@ -1569,7 +1874,7 @@ export function checkGGUFTensors(
 	)
 	if (defect !== undefined) {
 		throw new LearnError(
-			`The tensor ${renderQuoted(defect.name)} needs 1 to ${GGUF_DIMENSION_LIMIT} positive extents and an offset that is a multiple of ${alignment} whose data ends within the ${size} data bytes.`,
+			`The tensor ${renderQuoted(defect.name)} needs 1 to ${GGUF_DIMENSION_LIMIT} positive extents, an innermost extent of whole ${defect.format} blocks of ${GGUF_BLOCKS[defect.format].elements} elements, and an offset that is a multiple of ${alignment} whose data ends within the ${size} data bytes.`,
 			{
 				code: 'ARGUMENT',
 				context: { name: defect.name, dimensions: defect.dimensions, offset: defect.offset },
@@ -2526,7 +2831,7 @@ export function tokenizerToMetadata(
  * Each record keeps its safetensors name, lists its extents innermost first as GGUF does, and holds
  * its offset from the start of the data section, which begins at the returned offset. Thrown with
  * the `FORMAT` code for a header length past the file or `SAFETENSORS_HEADER_LIMIT`, a header that
- * is not a UTF-8 JSON object, a dtype other than F32, F16, and BF16, an entry whose offsets fall
+ * is not a UTF-8 JSON object, a dtype outside `SAFETENSORS_FORMATS` (F32, F16, and BF16), an entry whose offsets fall
  * outside the data section or disagree with its shape, or two entries whose data overlap.
  *
  * @param bytes - The safetensors file
@@ -2540,7 +2845,7 @@ export function tokenizerToMetadata(
  */
 export function readSafetensors(
 	bytes: Uint8Array,
-): readonly [tensors: readonly GGUFTensor[], offset: number] {
+): readonly [tensors: readonly SafetensorsTensor[], offset: number] {
 	if (bytes.length < 8) {
 		throw new LearnError(
 			`The safetensors file holds ${bytes.length} bytes, fewer than its 8-byte header length.`,
@@ -2581,7 +2886,8 @@ export function readSafetensors(
  * Reads one safetensors header entry into a tensor record.
  *
  * @remarks
- * Thrown with the `FORMAT` code as `readSafetensors` states.
+ * Thrown with the `FORMAT` code as `readSafetensors` states: the `dtype` is one of the
+ * `SAFETENSORS_FORMATS`, so a compressed GGUF format name such as `Q8_0` refuses.
  *
  * @param name - The entry's name
  * @param entry - The entry's parsed value
@@ -2593,12 +2899,16 @@ export function readSafetensors(
  * readSafetensorsEntry('w', { dtype: 'BF16', shape: [2, 3], data_offsets: [0, 12] }, 12).dimensions // [3, 2]
  * ```
  */
-export function readSafetensorsEntry(name: string, entry: unknown, available: number): GGUFTensor {
+export function readSafetensorsEntry(
+	name: string,
+	entry: unknown,
+	available: number,
+): SafetensorsTensor {
 	const subject = `safetensors entry ${renderQuoted(name)}`
 	if (!isRecord(entry)) {
 		throw new LearnError(`The ${subject} is not an object.`, { code: 'FORMAT', context: { name } })
 	}
-	const format = readJSONMember(entry, 'dtype', keyOf(GGUF_FORMATS), subject)
+	const format = readJSONMember(entry, 'dtype', literalOf(SAFETENSORS_FORMATS), subject)
 	const shape = readJSONMember(entry, 'shape', isIntegerList, subject)
 	const [first, last] = readJSONMember(
 		entry,
@@ -2608,7 +2918,7 @@ export function readSafetensorsEntry(name: string, entry: unknown, available: nu
 	)
 	const begin = first ?? 0
 	const end = last ?? 0
-	const expected = computeElements(shape) * GGUF_ELEMENT_BYTES[format]
+	const expected = computeElements(shape) * GGUF_BLOCKS[format].bytes
 	if (begin > end || end > available || end - begin !== expected) {
 		throw new LearnError(
 			`The ${subject} spans data bytes ${begin} to ${end}; its ${format} shape [${shape.join(', ')}] needs ${expected} bytes within the ${available}-byte data section.`,
@@ -3153,7 +3463,7 @@ export function importTensors(
 		}
 		if (
 			!matchesElements(tensor.dimensions, dimensions) ||
-			tensor.bytes.length !== computeElements(dimensions) * GGUF_ELEMENT_BYTES[tensor.format]
+			tensor.bytes.length !== computeElements(dimensions) * GGUF_BLOCKS[tensor.format].bytes
 		) {
 			throw new LearnError(
 				`The tensor ${renderQuoted(source)} has extents [${tensor.dimensions.join(', ')}] in ${tensor.bytes.length} ${tensor.format} bytes; config.json implies [${dimensions.join(', ')}].`,
@@ -3182,7 +3492,7 @@ export function importTensors(
 	const data = new Uint8Array(position)
 	const records = pairs.map(([tensor, target], index): GGUFTensor => {
 		const offset = offsets[index] ?? 0
-		const row = (tensor.dimensions[0] ?? 0) * GGUF_ELEMENT_BYTES[tensor.format]
+		const row = (tensor.dimensions[0] ?? 0) * GGUF_BLOCKS[tensor.format].bytes
 		const heads = target.endsWith('.attn_q.weight')
 			? architecture.queries
 			: target.endsWith('.attn_k.weight')
