@@ -22,9 +22,7 @@ import { readModelFiles } from '../setupServer.js'
 
 // The heads have the P2 heads' shape, a 7-way head and a binary head over 576 features at depth 18,
 // with seeded synthetic weights, so a call does the work a call with the P2 heads does and the
-// project needs the pinned model alone. The weights' values change no forward or readout cost. The
-// proof that the judge matches P2's decisions on its 500 reference rows runs on demand from the
-// `tmp/probes/learn-parity/` probe, because it reads machine-local probe outputs and E1 rows.
+// project needs the pinned model alone. The weights' values change no forward or readout cost.
 describe('the learn judge on SmolLM2-135M with seeded P2-shaped heads over 15 Node workers', async () => {
 	const files = await readModelFiles()
 	const backbone = await createBackbone(

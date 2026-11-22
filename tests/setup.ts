@@ -4240,10 +4240,8 @@ export const PARITY_SEED = 5
  * expectation, so a Node run and a Chromium run that both match it read equal bits.
  *
  * @remarks
- * Generated once from the Node run with
- * `npm run test:probe -- tmp/probes/learn-parity/expectation.test.ts`, which prints the digest and
- * the decisions. When the forward, the head readout, the tokenizer, or the tiny fixtures change
- * deliberately, the parity tests in `tests/src/core/integration.test.ts` and
+ * Generated once from the Node run of `computeParity` over `buildTinyBase`. When the forward, the
+ * head readout, the tokenizer, or the tiny fixtures change deliberately, the parity tests in `tests/src/core/integration.test.ts` and
  * `tests/src/browser/integration.test.ts` fail together and print the digest each host read.
  * Confirm that both hosts read the same new digest, then replace this value with it. A change that
  * moves one host and not the other is a flipped decision, never a refresh.

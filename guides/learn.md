@@ -364,14 +364,17 @@ A base file is a GGUF file in llama.cpp's conventions. `general.architecture` re
 `llama.*` keys give the decoder's shape, and the `tokenizer.ggml.*` keys give a byte-level BPE
 tokenizer whose `tokenizer.ggml.pre` is `smollm` or `gpt-2`. Its beginning-of-sequence,
 end-of-sequence, end-of-turn, and end-of-message ids and `tokenizer.chat_template`, each when
-present, give the tokenizer's `begin`, `end`, `ends`, and `template`. Its tensors are F32, F16, BF16, `Q5_0`, `Q8_0`, `Q4_K`, or `Q6_K`, and
-`createBackbone` widens each to F32 as it loads; a tensor of any other ggml type refuses with the
-`FORMAT` code, naming its type. The reader validates only the keys and tensors it
-reads, so a file another GGUF writer produced loads when it meets those reads. `backbone.digest` is
-the digest of the whole file, and every head names its base by that digest. A header holding fewer
-tensors than `computeLlamaTensorCount` gives for its `llama.block_count` refuses with the `FORMAT`
-code, naming the declared count, and `computeMemoryLength` sizes the memory, both before
-`createBackbone` builds anything per layer.
+present, give the tokenizer's `begin`, `end`, `ends`, and `template`. Its tensors are F32, F16, BF16, `Q5_0`, `Q8_0`, `Q4_K`, or `Q6_K`.
+`createBackbone` keeps each two-dimensional `Q5_0`, `Q8_0`, `Q4_K`, `Q6_K`, and F32 matrix in its
+file's format, and widens F16, BF16, and every one-dimensional tensor to F32 as it loads; a tensor
+of any other ggml type refuses with the `FORMAT` code, naming its type. The reader validates only
+the keys and tensors it reads, so a file another GGUF writer produced loads when it meets those
+reads. Ollama's own files load as they are: `backbone.digest` equals the SHA-256 that names the
+blob in Ollama's store. `backbone.digest` is the digest of the whole file, and every head names its
+base by that digest. A header holding fewer tensors than `computeLlamaTensorCount` gives for its
+`llama.block_count` refuses with the `FORMAT` code, naming the declared count, and
+`computeMemoryLength` and then `computeWeightLayout` count the memory in bytes, both before
+`createBackbone` builds anything.
 
 `importBase` and `importShards` write a base file in TypeScript from a Hugging Face Llama
 checkpoint: its weights, its `tokenizer.json`, its `config.json`, and, when you pass it, its
@@ -692,8 +695,9 @@ behind `5814a8b` (2026-11-20):
   Node workers, to a p50 within 450 ms over 101 calls, and report its p90 and p99. A `limit` option
   sets another.
 - **The memory ceiling** is one 32-bit WebAssembly memory, `KERNEL_PAGES` pages of `MEMORY_PAGE`
-  bytes, 4 GiB. The weights load widened to F32, so a model of more than about 1.07 billion loaded
-  weights refuses.
+  bytes, 4 GiB. The regions the shape and the limit fix and the weights count in bytes together: a
+  compressed matrix takes its file's bytes and a widened weight takes 4 bytes, so a model refuses
+  when those bytes pass the ceiling.
 
 Generation reads at one shape on SmolLM2-135M-Instruct, imported with its `tokenizer_config.json`
 to a 270,885,408-byte base: 15 workers, a 64-token prompt, 256 greedy tokens, and the median of 5
@@ -788,6 +792,59 @@ the same dates. On each model all 144 criteria hold: no turn first diverges from
 decisive position, and in every turn the deltas join to the reply's `content`, `truncated` matches
 the generation's reason, and the usage equals the counts.
 
+Learn also reads Ollama's own compressed files of SmolLM2-135M-Instruct, `q8_0`, `q6_K`, and
+`q4_K_M`, as Ollama's store holds them, with no conversion: `backbone.digest` equals each blob's
+SHA-256, which is its name in Ollama's registry. The prompts are a fresh set, drawn at seed
+20,261,122 and sealed before Ollama's replies to it were recorded and before learn answered any of
+it. Study's fixtures digest of its declaration is
+`ec78982dd0b3d6055b6e3dbbcddb9a50b5fd1a10684fd6e90796d739ca2f7770`, its rubric digest is
+`569a30c82185ec7f690364ea7dee012f63487d06a8763f61f045aaf694e9bcfe`, and `computeStudySetDigest`
+over the 282 scenario files and the rubric reads
+`cc2dd8ea26f78f253af8b60749c1568de824cb1171a3e7b927cda77c205ff35c`. Ollama 0.40.16 ran as a
+dedicated CPU daemon on each file, with `size_vram` 0 in `/api/ps`, and each recording is a sealed
+Study result of 282 scenarios, committed as a replay under its own digest. Learn read in the strict
+mode on 15 Node workers on 2026-11-22, and recorded the SHA-256 of its rows on each file before it
+read any score. The following table holds, per stratum, the decisive positions that agree of those
+read, on each file:
+
+| Stratum       | `q8_0`     | `q6_K`     | `q4_K_M`   |
+| ------------- | ---------- | ---------- | ---------- |
+| prose         | 392 of 392 | 390 of 390 | 432 of 432 |
+| code          | 436 of 436 | 429 of 429 | 428 of 428 |
+| digits        | 400 of 400 | 402 of 402 | 393 of 393 |
+| non-ASCII     | 663 of 663 | 608 of 608 | 622 of 622 |
+| rendered chat | 392 of 392 | 395 of 395 | 388 of 388 |
+| whitespace    | 461 of 461 | 445 of 445 | 515 of 515 |
+| long          | 403 of 403 | 396 of 396 | 392 of 392 |
+
+The bar is met in every stratum of every file, each at 100% of at least 384 decisive positions. The
+non-ASCII stratum holds 146 of the set's scenarios, 86 main and 60 reserve, where the sizing formula
+over item 2's recorded yields read 342 and the day's deadline set the cap. The stratum reads 608 to
+663 decisive positions on these files, so the cap left no stratum unread; a stratum that fell short
+of 384 would report unread, as item 2's did.
+
+Three controls read below the bar. The one-position shift reads at most 5.28% (`q8_0`), 4.61%
+(`q6_K`), and 5.61% (`q4_K_M`) of any stratum's decisive positions, and at most 8.08% on the control
+subset, the first four main scenarios of each stratum. Each file fault is built in memory from the
+clean blob and read on that subset, whose clean reading agrees at every decisive position:
+
+- **The exponent flip.** Bit 14 of every block's half-precision scale in `blk.0.attn_q.weight` reads
+  at 87.80% to 97.59% on `q8_0`, 82.50% to 96.91% on `q6_K`, and 76.32% to 98.20% on `q4_K_M`.
+- **The nibble swap.** Swapping the nibbles of every `Q4_K` block's `qs` bytes reads at 0.00% in
+  every stratum of `q4_K_M`.
+- **The `ql` swap.** Swapping the nibbles of every `Q6_K` block's `ql` bytes reads at 3.66% to
+  31.96% on `q6_K`.
+
+Learn disagrees with Ollama at 148 positions on `q8_0`, 174 on `q6_K`, and 166 on `q4_K_M`, none
+decisive. A disagreement's margin is Ollama's top-1 log-probability minus its log-probability of
+learn's pick, and the largest listed margins are 0.480, 0.516, and 0.523 nats. Ollama lists five
+alternatives a position, so a pick outside them has a lower bound only: it happens once on `q8_0`
+(at least 0.198), four times on `q6_K` (at least 0.197 to 2.672), and eight times on `q4_K_M` (at
+least 0.063 to 2.867), each in the non-ASCII stratum, at a position whose top two sit within 1.0 nat.
+Each file writes the same 16 greedy tokens on the serial executor and on 15 Node workers, and a
+reply through `createAgent` with its default options, on the `q4_K_M` file, streams a complete
+answer whose deltas join to its content.
+
 ## Deferred and limits
 
 Generation on the Llama family leaves out the following. Each bullet names the condition that brings
@@ -795,10 +852,30 @@ its piece in, and where a `ROADMAP.md` item plans it, the item; see [the roadmap
 
 - **Other model families.** Generation reads a Llama base. Qwen3.5's text model is item 4, and its
   thinking and tool-call chat formats are item 7.
-- **Compressed files.** A base loads from F32, F16, BF16, `Q5_0`, `Q8_0`, `Q4_K`, or `Q6_K` tensors,
-  each widened to F32 in memory, so a weight takes more than its file's bytes in memory and every
-  token reads it at the F32 width. A safetensors checkpoint holds only F32, F16, and BF16. Keeping
-  weights in their stored format in memory is item 3 or item 5.
+- **Other ggml formats.** A base loads F32, F16, BF16, `Q5_0`, `Q8_0`, `Q4_K`, and `Q6_K` tensors.
+  Every other ggml type (`Q4_0`, `Q4_1`, `Q5_1`, `Q2_K`, `Q3_K`, `Q5_K`, the IQ and TQ families,
+  `MXFP4`, and the FP8 types) refuses with the `FORMAT` code, and each comes in when a file the
+  fleet adopts holds it. A safetensors checkpoint holds only F32, F16, and BF16.
+- **Widened matrices.** An F16 matrix and a BF16 matrix widen to F32 on load, so each takes 4 bytes
+  a weight in memory. An F16 matrix stays resident in its format when a fleet file's F16 matrices
+  pass the memory widened, or when a speed reading on one asks. A BF16 matrix stays resident with
+  item 4, whose Qwen3.5 2B and 4B files need the memory.
+- **Compressed files in Chromium.** Tiny compressed fixtures carry the strict digests on the serial
+  executor, Node workers, and Chromium Web Workers, and Ollama's files read on Node. A real
+  compressed file generating in Chromium through the page harness comes with item 5's browser work.
+- **Compressed-file speed.** No speed gate reads a compressed file, and no reading compares one with
+  the same model's BF16 base or with Ollama on the same file. Item 5's speed bar takes the first
+  reading.
+- **SmolLM2-360M-Instruct's compressed files.** The agreement reading runs SmolLM2-135M-Instruct's
+  three files alone. The 360M files come in with item 4's agreement reading, or when a defect only
+  a wider row shows.
+- **The decoders against reference weights.** No test reads each quantized tensor of a real file
+  against the same model's unquantized weights. It comes in when a decisive disagreement the
+  agreement reading cannot explain shows.
+- **A yield pilot and a fidelity reading before the kernels.** The fresh set's sizes come from item
+  2's recorded yields, and no reading of the decoders alone, through the F32 kernel, preceded the
+  multiplies on compressed blocks. Both come in when a ruling on the largest disagreement margins,
+  0.516 and 0.523 nats on `q6_K` and `q4_K_M`, calls for them.
 - **Speed against Ollama and llama.cpp.** No benchmark compares learn with either on the same file.
   The agreement recording on SmolLM2-135M-Instruct, on 2026-11-20 on the host of the agreement
   readings, read Ollama decoding about 100 tokens per second against learn's 36 on Node workers, and prefilling
@@ -1947,6 +2024,14 @@ The proofs behind this guide, by subject:
     135M profile pins, then served on its dedicated port with the CPU-only environment, where
     `/api/ps` reports no video memory, for one raw greedy reply, each daemon stopped by its process
     tree;
+  - [`tests/service/compressed.test.ts`](../tests/service/compressed.test.ts): on each of Ollama's
+    three SmolLM2-135M-Instruct files, over the committed replays
+    `tests/service/fixtures/compressed{Q8,Q6K,Q4KM}.json` of the fresh sealed set's recordings, each
+    read under its pinned digest: custody against the census digest, learn's rows under the digest
+    recorded before any score, the bar per stratum, the shifted read and each planted file fault
+    below the bar, every disagreement's margin, 16 greedy tokens equal on the serial executor and
+    on Node workers, and, on the `q4_K_M` file, a reply streamed through `createAgent` with its
+    default options;
   - [`tests/service/recording.test.ts`](../tests/service/recording.test.ts): over the installed
     guides and the file `tests/service/fixtures/recording.json`, a committed replay of the 2026-11-20 reading's three sealed SmolLM2-135M-Instruct recordings
     read under its pinned digest: the sealed set and its supplements drawn again from their seed

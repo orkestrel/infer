@@ -181,7 +181,7 @@ export const INSTRUCT_360M_BASE_DIGEST =
 	'79023712387a8f94ac3ab35d8cb7c2d5c651a542e42db6937499957549eceb8d'
 
 /** Describes one of Ollama's SmolLM2-135M-Instruct files the agreement reading loads. */
-export interface OllamaModel {
+export interface RegistryFile {
 	/** Holds the file's key in the sealed set's files: `q8`, `q6k`, or `q4km`. */
 	readonly key: string
 	/** Holds the file's quantization, as Ollama's tag spells it. */
@@ -202,7 +202,7 @@ export const OLLAMA_ROOT = join(WORKSPACE_ROOT, 'tmp', 'ref', 'ollama-smollm2')
  * path and its SHA-256, read by the census on 2026-11-22 and equal to the name the registry gives
  * the blob.
  */
-export const OLLAMA_MODELS: readonly OllamaModel[] = Object.freeze(
+export const OLLAMA_MODELS: readonly RegistryFile[] = Object.freeze(
 	[
 		['q8', 'q8_0', '40f7094960b6ede829145d102ca79451b364b27d9d8694d4406e002024cff357'],
 		['q6k', 'q6_K', '69d21ecb0220c0a5558b7a96645ac94d66ef1764bc221fe886d2e3309022420f'],
@@ -279,7 +279,7 @@ export const SERVICE_EXECUTORS: ReadonlyArray<
 	['serially', () => createSerialExecutor()],
 ])
 
-/** Holds the git-ignored probe directory whose outputs the learn-parity probe compares against. */
+/** Holds the git-ignored probe directory whose P2 and rare-class outputs the readers in this module read. */
 export const PROBE_ROOT = join(WORKSPACE_ROOT, 'tmp', 'probes')
 
 /** Holds the P2 probe's head file. */
@@ -473,34 +473,4 @@ export async function readProbeReference(): Promise<ProbeReference> {
 		throw new Error(`${PROBE_RESULT_PATH} holds no fast decision counts.`)
 	}
 	return { ids, multinomial, binary, caught, raised }
-}
-
-/**
- * Throws a loud error unless the probe outputs and the E1 rows the `tmp/probes/learn-parity/` probe
- * compares against are present: the P2 head file with its pinned digest, the P2 result, round one's
- * features, and all 2,770 labelled rows.
- */
-export async function requireProbes(): Promise<void> {
-	const missing = [
-		PROBE_HEADS_PATH,
-		PROBE_RESULT_PATH,
-		PROBE_FEATURES_PATH,
-		PROBE_INDEX_PATH,
-		...E1_FILES.map((name) => join(E1_ROOT, name)),
-	].filter((path) => !existsSync(path))
-	if (missing.length > 0) {
-		throw new Error(
-			`The learn-parity probe needs the P2 and rare-class probe outputs under ${PROBE_ROOT} and the E1 labelled rows under ${E1_ROOT}; it lacks ${missing.join(', ')}.`,
-		)
-	}
-	const digest = await digestFile(PROBE_HEADS_PATH)
-	if (digest !== PROBE_HEADS_DIGEST) {
-		throw new Error(
-			`${PROBE_HEADS_PATH} has SHA-256 ${digest}; the learn-parity probe pins ${PROBE_HEADS_DIGEST}.`,
-		)
-	}
-	const rows = await readLabelledRows()
-	if (rows.length !== E1_ROWS) {
-		throw new Error(`${E1_ROOT} holds ${rows.length} labelled rows; the probes sealed ${E1_ROWS}.`)
-	}
 }
