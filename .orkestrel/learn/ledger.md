@@ -27,14 +27,28 @@
 | 2026-11-22 | User: defer the agent session's full run to tonight | `user` | `plan.md` § State |
 | 2026-11-22 | `cmp-census`: Ollama's six SmolLM2 files and the Qwen3.5 byte totals | `builder`, Claude Sonnet 5.5 | `plan.md` § State |
 | 2026-11-22 | `cmp-viability`: both multiply arms timed, and § Design's rule applied | `opus`, Claude Opus 5.5 (taking `astra`'s unit; Astra dark) | `plan.md` § State |
-| 2026-11-22 | `cmp-instrument`: item 2's agreement instrument into tracked code (carried unit 1) | `opus`, Claude Opus 5.5 | pending |
+| 2026-11-22 | `cmp-instrument`: item 2's agreement instrument into tracked code (carried unit 1) | `opus`, Claude Opus 5.5 | `c9cccac` |
 | 2026-11-22 | User: run owned-file checks beside other sessions' non-solo tickets; work in parallel with the agent session, without idling | `user` | `plan.md` § Practices |
 | 2026-11-22 | Design: the subjective lane | `planner`, Claude Opus 5.5 | `plan.md` § Design |
 | 2026-11-22 | Design: the objective lane, taking `analyst`'s arguments | `planner`, Claude Opus 5.5 (Astra dark) | `plan.md` § Design |
 | 2026-11-22 | User: a quick measurement of general-purpose compression on GGUF files, and how Transformers.js and Hugging Face deliver models to a browser | `user` | `research/delivery.md`, `ROADMAP.md` item 5 |
 | 2026-11-22 | `cmp-compress`: gzip, brotli, and zstd on three SmolLM2-135M files | Orchestrator, Claude Opus 5.5 (a one-off probe) | `research/delivery.md` |
 | 2026-11-22 | Consultation on what the quantized arm reaches, and the pilot's rule: fifteen changes, no user decision | `planner`, Claude Fable 5.2 (read-only consultation) | `plan.md` § Design, § Claims, § Stops, § Deferred, § Sequence; `designs/compressed.md` |
-| 2026-11-22 | `cmp-instrument` fix round: the daemon's thrown paths, F2, F4, F5, and the recording test's move | `opus`, Claude Opus 5.5 | pending |
-| 2026-11-22 | `cmp-instrument-reaudit`: the fix round's repaired claims | `reviewer`, Claude Sonnet 5.5 | pending |
+| 2026-11-22 | `cmp-instrument` fix round: the daemon's thrown paths, F2, F4, F5, and the recording test's move | `opus`, Claude Opus 5.5 | `c9cccac` |
+| 2026-11-22 | `cmp-instrument-reaudit`: the fix round's repaired claims | `reviewer`, Claude Sonnet 5.5 | `c9cccac` |
 | 2026-11-22 | Consultation on where the proof over item 2's sealed recordings belongs: a committed replay, no user decision | `planner`, Claude Fable 5.2 (read-only consultation) | `cmp-instrument` brief 3 |
 | 2026-11-22 | Consultation on how `cmp-types` through `cmp-layout` land: two contracts on a worktree's branch, each folded with its consumers; eight changes, no user decision | `planner`, Claude Fable 5.2 (read-only consultation) | `plan.md` § Practices, § Sequence; `designs/compressed.md` |
+| 2026-11-22 | `cmp-instrument` third round: the committed replay, the loader repair, claim 3 | `opus`, Claude Opus 5.5 | `c9cccac` |
+| 2026-11-22 | `cmp-instrument-closure`: claim 3 closed, the replay and the loader checked | `reviewer`, Claude Sonnet 5.5 | `c9cccac` |
+| 2026-11-22 | Consultation on how the source units land | `planner`, Claude Fable 5.2 (read-only consultation) | `plan.md` § Practices |
+| 2026-11-22 | `cmp-types`: the reading and execution contracts | `opus`, Claude Opus 5.5 (worktree) | `549dd99`, `edeb608` |
+| 2026-11-22 | `cmp-types-review`: nine claims confirmed, F1 to `cmp-read` | `reviewer`, Claude Sonnet 5.5 | `549dd99` |
+| 2026-11-22 | `cmp-pilot-build`: the faulted-copy writer and the reader; the pilot cancelled | `opus`, Claude Opus 5.5 | scratch only |
+| 2026-11-22 | User: finish item 3 today, on the smallest model and tiny fixtures, with lighter models for routine units | `user` | `plan.md` § Today's plan |
+| 2026-11-22 | User: works well first, limits later | `user` | `tenets.md` |
+| 2026-11-22 | Re-pin: `@orkestrel/ollama` 0.0.46 and `@orkestrel/study` 0.0.30 | Orchestrator | `d18eb14` |
+| 2026-11-22 | `cmp-read`: the reader, the refusals, and the decoders | `builder`, Claude Sonnet 5.5 (worktree) | `549dd99` |
+| 2026-11-22 | `cmp-seal`: the fresh 135M set sealed, Ollama recorded on its three files | `builder`, Claude Sonnet 5.5 | `5236d2d` |
+| 2026-11-22 | `cmp-core`: the compressed multiply and the resident layout | `opus`, Claude Opus 5.5 (worktree) | `edeb608` |
+| 2026-11-22 | The reading fold's and the core fold's gates | `verifier`, Claude Haiku 5.5 | `549dd99`, `edeb608` |
+| 2026-11-22 | `cmp-agree`: learn's agreement with Ollama on the three files, and the guide pass | `builder`, Claude Sonnet 5.5 | pending |
