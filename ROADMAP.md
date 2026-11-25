@@ -12,8 +12,9 @@ GGUF files, at full strength on a server and in a browser, each on its own and t
   (`.orkestrel/learn/research/qwen.md`). It covers decisions
   and generation from Ollama's files, which hold no vision tower and no multi-token-prediction head;
   a Hugging Face checkpoint waits for the user's word after learn's completion. Close when
-  learn agrees with Ollama on the same files and a judge call at the admitted limit meets its latency
-  bar, over a head nothing trained. Two reads wait for rows no hosted model wrote or labelled, after
+  learn agrees with Ollama on the same files, `@orkestrel/train` trains and reads a head on this base
+  on both hosts, over rows no hosted model wrote or labelled, and a judge call at the admitted limit
+  meets its latency bar. Two reads wait for rows no hosted model wrote or labelled, after
   learn and train are complete (`.orkestrel/learn/tenets.md`, "Provenance"; the user, 2026-11-25): a
   Qwen3.5 decision head against SmolLM2's on a sealed set, and the memory study's formal-record
   corrections on a fresh sealed study-register set against `tev1`, which SmolLM2's heads missed

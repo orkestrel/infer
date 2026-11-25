@@ -276,15 +276,13 @@ Generation through `createAgent` is in this chunk, as a proof that it runs, with
 
 The provider still refuses `think: true`. The claim covers system and user turns only. Ollama's rendering of an earlier assistant turn was not read.
 
-## 7. The decision read
+## 7. Train works on the hybrid base
 
-- **This chunk, two hours or less:**
-  - **Rows and recipe:** `A1`'s rows (6,645 plus 1,133 drafted, none generated) and its weighted 7-way head with mean pooling.
-  - **Depths:** 12 and 16, chosen between by cross-validated AUC on the training folds alone. Both end on an attention block, and both cost less at judge time than full depth.
-  - **Sets:** the register test and the endurance set, digests pinned before any Qwen feature exists.
-  - **Report:** corrections kept at 5 false and at 12 false, and the correction AUC difference from `A1` with a paired interval. Never at 0.5 alone.
-  - **Standing:** the sets were read before by SmolLM2's heads, so it claims no gain. It picks a depth and prices the pass.
-- **The formal-record read against `tev1` does not belong here.** A fresh sealed register set can be read once. Draw and seal it in the second chunk and read 0.8B, 2B, 4B, `A1`, and `tev1` together. `narrate.md:68` says the gap waits for a larger decoder, and those arrive there.
+The consultation's decision read over existing rows is out (§ 10). What stays is the proof that `@orkestrel/train` trains, calibrates, saves, loads, and judges on this base, with rows no hosted model wrote or labelled:
+
+- **On the tiny hybrid base, in Node and Chromium:** features at two depths, one ending on an attention block and one on a delta block; `Trainer.execute` with its folds and calibration; the head file written, read back, and bound; and `createLearnJudge` answering from it. The existing train proofs run the same on the Llama base, unchanged.
+- **On the real 0.8B file, once:** rows `reason` labels over generated subjects in its own definitions, worded by interpret's lexicon and glossaries, sealed by digest before any feature exists, with one whole domain held out of every fit. The head must beat its shuffled-label control on that domain. It claims that training works, and no quality against any other model.
+- **The reading of `tev1`, `A1`, and SmolLM2's heads** waits for clean rows (§ 10). The latency reading runs over this head.
 
 ## 8. Claims, bar, stops, and units
 
@@ -297,7 +295,7 @@ The provider still refuses `think: true`. The claim covers system and user turns
 5. Learn agrees with Ollama at 99.5% or more of decisive positions in each stratum that reaches 384, on a set sealed first, and the planted bit flip is caught.
 6. Learn's token count equals Ollama's `prompt_eval_count` on every sealed prompt.
 7. The provider answers one user turn through `createAgent` on both hosts.
-8. The head reading and the latency reading are recorded, each with its run.
+8. Train's every gate is green at its re-pin, a head trains, saves, loads, and judges on the hybrid base on both hosts, and on the real file it beats its shuffled control on a held-out domain; the latency reading is recorded with its run.
 
 **Release bar:** every claim confirmed by a lane that wrote none of it, the tree-wide gates green, and nothing published.
 
@@ -310,7 +308,7 @@ The provider still refuses `think: true`. The claim covers system and user turns
 | Kernels | Two failed attempts at bit-equality ship the reference path and report its cost | Item 5's speed bar |
 | Tokenizer | More than 1% of sealed prompts refused on count opens a design question | Any refused prompt is reported |
 | Agreement window | Priced past 90 minutes, the `long` stratum reads unread | A defect only long prompts show |
-| Head | Features priced past 45 minutes drop depth 16 | Neither depth reaches `A1`'s cross-validated AUC |
+| Train | Features priced past 45 minutes drop to the cheaper depth | The head does not beat its shuffled control |
 | Latency | A reading only; no tuning | The user's ruling (§ 10) |
 
 ### Units
@@ -325,7 +323,7 @@ All hours are estimates. Item 3's briefs summed to 1,582 minutes against 951 obs
 | `qwn-chat`: the option, the template, the `createAgent` proofs | `builder` | `LearnProvider.ts`, `templates.ts`, `LearnProviderOptions` | 1.25 | `qwn-kernels` |
 | `qwn-seal`: the profile, the draw, the seal, Ollama's recordings | `builder`, then `verifier` | `studies/generation/` | 2 | `qwn-forward` |
 | `qwn-agree`: learn's forced reads, the score, the control | `verifier`, `checker` | results under `tmp/studies/` | 1.5 | the guide |
-| `qwn-head`: train's re-pin, the features, the fit, the read | `builder`, then `verifier` | train's `tmp/probes/` | 2 | its writing beside `qwn-agree` |
+| `qwn-train`: train's re-pin, the tiny hybrid proofs on both hosts, the generated rows, the real reading | `opus` for the proofs, `verifier` for the reading | train's `src/` call sites, tests, and `tmp/probes/` | 2.5 | its writing beside `qwn-kernels` |
 | `qwn-latency`: 101 judge calls at 128 tokens, and the live generation | `verifier` | `tests/service/` | 0.75 | none (a timing solo) |
 | `qwn-guide`: the guide's narrative, `ROADMAP.md`, the plan | `opus` | `guides/learn.md` | 1 | the readings |
 | `qwn-audit`: one falsify round, the tree-wide gates, one fix allowance | reviewers on an engine that wrote none of it, `verifier` | none | 2.5 | none |
@@ -364,7 +362,7 @@ The probe agreed (`research/qwen.md` § 12): no type, operation, or state change
 
 ## 10. The user's decisions
 
-0. **The head reading (§ 7):** skipped in this item (ruled 2026-11-25): the provenance ruling covers the labels of `A1`'s rows, so claim 8's head half, the `qwn-head` unit, and the Head stop leave, and the latency reading runs over a head nothing trained.
+0. **The head reading:** skipped in this item (ruled 2026-11-25), because the provenance ruling covers the labels of every existing row. Train's own proof on the hybrid base stays, over rows `reason` labels (the user, the same day: "remember we still need to make sure train works as well, I hope you didn't confuse the request to get rid of anything important for building the train package").
 
 1. **The importer:** ruled 2026-11-25, "I think we are good with Ollama for now, but in the future we should look at supporting huggingface". Item 4 reads Ollama's files alone.
 2. **The latency bar:** due only if the reading misses 450 ms at 128 tokens: admit a smaller limit for this model, or carry the bar to item 5.
