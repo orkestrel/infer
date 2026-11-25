@@ -98,4 +98,5 @@ Learn's practices from item 2's and item 3's debriefs, under the user's ranking 
   - **The reason family's wave is on the registry,** interpret 0.0.28 among it: typed refusals, sound backward proving, and interpret as the family's one writer, which continues earlier work (reason's `.orkestrel/plan.md`). Item 4 resumes.
   - **The user, on item 4's scope:** "I think we are good with Ollama for now, but in the future we should look at supporting huggingface, I just think it's going to distract us from completion at this time." Item 4 reads Ollama's files alone.
   - **The design consultation is accepted** for the first chunk, on the arithmetic probe's agreement: 0.8B `q8_0` in Node against Ollama, a tiny hybrid base on both hosts, generation through `createAgent`, one head reading, and one latency reading.
-- **Next action:** `qwn-oracle` reads the forward against Ollama; the absorb round folds into `research/qwen.md` and the accepted design into `designs/`; then `qwn-types`.
+  - **`qwn-oracle` agreed** (`research/qwen.md` § 12): every decisive position on the tiny files and the real one, bit for bit whole against token by token. The design stands.
+- **Next action:** `qwn-types` lands; then `qwn-forward`, beside `qwn-seal`. The head reading waits for the user (design § 10).

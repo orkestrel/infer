@@ -332,7 +332,9 @@ All hours are estimates. Item 3's briefs summed to 1,582 minutes against 951 obs
 
 That is 22 lane hours estimated, about 13 at item 3's ratio. The critical path is about 11 hours observed, so the chunk is a day or a little over.
 
-## 9. What the oracle could overturn
+## 9. What the probe read, and what it could have overturned
+
+The probe agreed (`research/qwen.md` § 12): no type, operation, or state changes, the tiny files load, the runner is llama.cpp's graph, the pattern agrees with the runner's ids, and the whole run equals the token-by-token run. Two things it adds: the runner's cache is half precision for keys and values, which learn doesn't match, as it doesn't match its activations; and the delta kernel's shape has a measured start. What each disagreement would have changed:
 
 - **Tiny files don't load in Ollama:** the tiny fixtures stand on the oracle's forward alone. No type changes.
 - **Ollama runs its own runner, not llama.cpp's graph:** the tokenizer's reference becomes Ollama's splitter. Claim 6 already reads it. The Numerics stop may fire.

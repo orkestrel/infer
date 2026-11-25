@@ -483,3 +483,17 @@ Read on 2026-11-19 from Hugging Face's `config.json`, the file tree, and `model.
   - about 5 to 8 times the compute per token;
   - an estimate, not a reading, of 0.5 to 1 s per judge call at 75 tokens on 15 Node workers, by depth.
 - **The fleet's tags:** `qwen3.5:2b-q4` and `qwen3.5:4b-q4` lead.
+
+## 12. The forward, read against Ollama
+
+A plain TypeScript forward of § 4, decoded to F32, read against Ollama on a dedicated CPU daemon on 2026-11-25. A position is decisive where Ollama's top two tokens are at least 1.0 nat apart.
+
+- **It agrees at every decisive position:** 1,509 of 1,509 on four tiny files (dimension 32; a delta file, an attention file, the pattern of four, and one with fewer key heads than value heads) and 218 of 218 on `qwen3.5:0.8b-q8_0` over eight prompts. 255 of 256 of all its positions agree; the one that differs has Ollama's two leading tokens 0.098 nat apart.
+- **The whole run equals the token-by-token run,** bit for bit, over every logit and state: 821 tokens a tiny file and 56 tokens of the real one.
+- **Ten planted faults each disagree** on the tiny file that exercises them, beside an inert file that doesn't: the `1/√S` scale, the head norms, the delta's unit norms, the rotary on adjacent pairs and over the whole head, the query gate, the window shifted, `ssm_a`'s sign, `β`, the value heads grouped instead of tiled, and the gated norm's gain. The scale is nearly invisible, because the gated norm cancels it except through `ε`, so a test needs a value head with very small weights; grouping is readable only where value heads outnumber key heads, as in 4B.
+- **The runner** is Ollama 0.40.18 over llama.cpp `b12651`, where § 4 was read at `b12177`. It stores attention keys and values at half precision and delta states at single precision. Rounding the cached keys and values to half precision closes the attention file's largest gap from 1.6e-2 to 3.7e-4 nat; the query and the sums stay single.
+- **The real file's margins:** the largest gap on a shared alternative is 1.14 nat, on a chat prompt, with the top token agreeing. Half-precision caches don't close it, and rounding activations as `Q8_0` does didn't close it on the four prompts it was read on. Its cause is not established, so nothing here attributes it to quantization.
+- **A file with one layer kind alone** stops the runner, so a one-kind file carries an inert layer of the other kind.
+- **The tokenizer:** the `qwen35` expression over the file's metadata gives the runner's own ids on every prompt and on 34 of 34 awkward texts; a control without `\p{M}` gives 32.
+- **A non-raw request** still renders a user turn on the real model, whatever its template, so every recording sends `raw: true`.
+- **The delta update** at 0.8B's widths, one thread, a token's 18 layers: 35.8 ms in plain TypeScript, 1.99 ms in strict WebAssembly SIMD, and 1.59 ms relaxed. Single readings on a shared host, not solo.

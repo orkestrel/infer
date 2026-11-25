@@ -25,3 +25,4 @@
 | 2026-11-25 | `sub-inside`, `sub-outside`: what our packages hold and what exists outside for subjective training and data | `distiller` and `researcher`, Claude Sonnet 5.5 | `research/subjective.md`, `research/outside.md` |
 | 2026-11-25 | `sub-fable`: subjective training and outside data, designed | `planner`, Claude Fable 5.2 (read-only consultation) | `research/subjective.md` |
 | 2026-11-25 | User: no hosted-model row in a fit; FinQA first; all of it after learn and train | `user` | `tenets.md` |
+| 2026-11-25 | `qwn-oracle`: Qwen3.5's forward against Ollama | `opus`, Claude Opus 5.5 | `research/qwen.md` § 12 |
