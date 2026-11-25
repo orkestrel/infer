@@ -45,7 +45,7 @@ Item 3's debrief (`.orkestrel/debrief.md`, D40–D66) carries these into item 4.
 | Agreement | One repair round, then a design question | A planted control passes, or a stratum falls short of its decisive floor |
 | Numerics | The quantized arm item 3 adopted (`guides/learn.md`) | A decisive disagreement, or one the TypeScript reference reproduces. A non-decisive margin is reported, never a stop: item 3's diagnostic traced its two margins past 0.5 nat to activation quantization at learn-side near-ties (D62) |
 
-Item 4's design round sets the claims, the release bar, and the other seams' stops.
+Item 4's design round sets the claims, the release bar, and the other seams' stops. Its decision read reports corrections kept at a matched number of false ones, with a paired interval, and never at 0.5 alone; it trains on the existing rows, with no generated ones (`research/narrate.md`).
 
 ## Deferred
 
@@ -57,6 +57,10 @@ Each item is owned by learn unless named.
 | Matching Ollama's AVX2 `Q8_0` activation rounding, and the agreement reader's byte match of zero-byte special tokens (item 3's Numerics ruling) | A decisive disagreement, or Qwen3.5's files show item 3's near-tie pattern |
 | `orkestrel-harden`'s release chain in a fresh clone and its `discovery.ts` completion audit (item 3, D45) | Learn's next release visit, or the first item that publishes |
 | The isolated-page harness, carried from item 2 and never dispatched (D61) | Item 5's first browser unit |
+| The headroom reading (`research/narrate.md`): does Qwen3.5-0.8B reword a narrated record with every value kept, against Haiku's 592 of 600 | Item 4's close; protocol first, about an hour |
+| Faithful rewording as the generation adapter's task, generated rows as one arm of the sealed read, and a row `group` for folds (train) | Train item 2's design round |
+| `score`, one forward returning each position's log-probability | Train item 2's held-out loss, or `ROADMAP.md` item 11's trigger |
+| interpret's account of a result's evidence, its voices, and a read-back function (interpret, with the evidence statement in reason) | An application shows a `reason` result to a person, or train item 2's rewording task needs the text |
 
 Item 3's speed and browser deferrals sit on `ROADMAP.md` item 5; `guides/learn.md` § Deferred and limits holds the rest of item 2's and item 3's deferrals, each with its trigger.
 
@@ -81,4 +85,7 @@ Learn's practices from item 2's and item 3's debriefs, under the user's ranking 
   - **Item 3's debrief** is `.orkestrel/debrief.md` D40–D66 (`3963308`): `DEBRIEF: OPEN`, its scaffold rows held with item 2's for the scaffold session, on the user's word.
   - **The agent session** holds a solo lane run from 17:14 to about 20:45 (`agent-accept-u1`); learn keeps the lane clear until it says the lane is free.
   - **Learn is paused,** by the user's ruling of 2026-11-22, relayed by the taverna Orchestrator and checked against the user's own words in its thread: "Once agent is done, let's pause work on learn since we're at a good stopping point since we finished item 3, I don't want it to keep going right now. I want us to work on brokerage mainly and veneer." Learn takes no lane ticket when the agent session releases the lane; brokerage goes next, then veneer.
-- **Next action:** none. Learn resumes only when the user says so in learn's own thread; then § Before item 4's design round, then the absorb round on Qwen3.5's files.
+- **2026-11-25.**
+  - **The user resumed learn's thread** with a question to settle first: "I want you to pick back up your work but before we do so, I need you to look back … at the work we did with interpret". The probe, the consultation, and what they decided are `research/narrate.md`. Nothing in `src/` changed.
+  - **Two questions wait for the user:** whether interpret is visited to repair what it says when `reason` refuses, and whether its writing side is built out for its own sake.
+- **Next action:** the user's answer to the consultation, and their go for item 4; then § Before item 4's design round, then the absorb round on Qwen3.5's files.

@@ -8,3 +8,7 @@
 | 2026-11-22 | Debrief: the instruction audit, objective lane | `reviewer`, Claude Opus 5.5 (holding `analyst`'s lane; Astra dark) | `.orkestrel/debrief.md` |
 | 2026-11-22 | `cmp-close-check`: the closure check on item 3's last three repairs (D50): `CLOSURE: CLOSED` | `reviewer`, Claude Sonnet 5.5 | `.orkestrel/debrief.md` |
 | 2026-11-22 | User: pause learn at item 3's close; brokerage, then veneer, take the lane (relayed by the taverna Orchestrator, checked against the user's words) | `user` | `plan.md` § State |
+| 2026-11-25 | User: resume, after settling whether `reason` and `interpret`, from typed state to text, can improve learn or train; Fable 5.2 for the decision | `user` | `research/narrate.md` |
+| 2026-11-25 | `nar-voices`: the blind voices the records are narrated in | `builder`, Claude Sonnet 5.5 | `research/narrate.md` |
+| 2026-11-25 | `nar-reword`: 600 sentences reworded, values kept | `distiller`, Claude Haiku 5.5 | `research/narrate.md` |
+| 2026-11-25 | `nar-fable`: the plan, design, and decision | `planner`, Claude Fable 5.2 (read-only consultation) | `research/narrate.md` |
