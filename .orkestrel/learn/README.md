@@ -1,6 +1,6 @@
 # learn campaign folder
 
-The next campaign is `ROADMAP.md` item 4, Qwen3.5's text model, waiting for the user's word. Item 3, compressed GGUF files, closed on 2026-11-22, and item 2, text generation on the Llama family, on 2026-11-21. The folder stays until learn and train are finished and published (`tenets.md`).
+The live campaign is `ROADMAP.md` item 4, Qwen3.5's text model, resumed on 2026-11-25. Item 3, compressed GGUF files, closed on 2026-11-22, and item 2, text generation on the Llama family, on 2026-11-21. The folder stays until learn and train are finished and published (`tenets.md`).
 
 | File | Holds |
 | --- | --- |
@@ -10,7 +10,8 @@ The next campaign is `ROADMAP.md` item 4, Qwen3.5's text model, waiting for the 
 | `research/compressed.md` | the compressed GGUF formats Ollama's files use, their block layouts, llama.cpp's quantized multiply, and the quantizers Ollama 0.40.16 runs, read for `ROADMAP.md` item 3 and used by item 4 |
 | `research/delivery.md` | how Hugging Face delivers models to a browser (Transformers.js's variants and cache, the Hub's storage), and general-purpose compression measured on GGUF files, read for `ROADMAP.md` item 5 |
 | `research/narrate.md` | `reason` and `interpret` from typed state to text, read on 2026-11-25 for learn and train: the decision-head readings with their controls, the text readings, and what the consultation decided |
-| `research/qwen.md` | Qwen3.5-0.8B's architecture and files, read for `ROADMAP.md` item 4 |
+| `designs/qwen35.md` | item 4's first chunk: the shape, the state rule, the numerics, the kernel, the proofs, the claims, the stops, and the units |
+| `research/qwen.md` | Qwen3.5's files, metadata, tensors, forward, states, memory, tokenizer, template, and gaps against learn, read for `ROADMAP.md` item 4 |
 | `research/template.md` | the fleet survey for an enriched `@orkestrel/template`, read for `ROADMAP.md` item 16 |
 
 Item 2's and item 3's debriefs are `.orkestrel/debrief.md`, beside this folder, until their scaffold rows land. Item 3's closed plan and ledger are in git at the tag `item-3-closed`.
