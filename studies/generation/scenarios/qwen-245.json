@@ -1,0 +1,15 @@
+{
+	"id": "qwen-245",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "<|im_start|>user\nTell me how a compass points north.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

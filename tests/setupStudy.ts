@@ -51,6 +51,9 @@ import { createServer } from 'node:net'
 import { join } from 'node:path'
 import * as learn from '@src/core'
 import {
+	STUDY_QWEN_QUESTIONS,
+	STUDY_QWEN_TEMPLATE,
+	STUDY_QWEN_UNICODE,
 	STUDY_SEALED_QUESTIONS,
 	STUDY_SEALED_UNICODE,
 	STUDY_AGREEMENT_STRATA,
@@ -201,21 +204,112 @@ export const STUDY_SEALED_SEALS: Readonly<Record<string, string>> = Object.freez
 })
 
 /**
- * Reads the fresh set's three digests from its committed files: Study's fixtures digest and rubric
- * digest of the `sealed` declaration, and learn's `computeStudySetDigest` over its scenario files
- * and rubric.
+ * Reads a sealed set's three digests from its committed files: Study's fixtures digest and rubric
+ * digest of its declaration, and learn's `computeStudySetDigest` over its scenario files and rubric.
+ * @param naming - The set's naming, whose directory holds its declaration. Default: `STUDY_SEALED_NAMING`
  * @returns The digests, keyed `fixtures`, `rubric`, and `files`.
  */
-export async function readStudySealedDigests(): Promise<Readonly<Record<string, string>>> {
-	const declaration = await readStudyDeclaration(WORKSPACE_ROOT, STUDY_SEALED_NAMING.directory)
+export async function readStudySealedDigests(
+	naming: StudyAgreementNaming = STUDY_SEALED_NAMING,
+): Promise<Readonly<Record<string, string>>> {
+	const declaration = await readStudyDeclaration(WORKSPACE_ROOT, naming.directory)
 	const files = await readStudySetFiles([
 		...declaration.definition.scenarios.map((id) => `studies/generation/scenarios/${id}.json`),
-		`studies/${STUDY_SEALED_NAMING.directory}/rubric.json`,
+		`studies/${naming.directory}/rubric.json`,
 	])
 	return {
 		fixtures: computeStudyFixtureDigest(declaration.definition, declaration.fixtures),
 		rubric: hashStudyBytes(encodeStudyJSON(declaration.rubric)),
 		files: computeStudySetDigest(files),
+	}
+}
+
+/** Holds the seed the `qwen3.5:0.8b-q8_0` set was drawn under, the date it was sealed. */
+export const STUDY_QWEN_SEED = 20_261_125
+
+/**
+ * Holds each stratum's size in the Qwen3.5 set. A main of 15 reaches the floor of 384 decisive
+ * positions at the forward probe's yield, 218 decisive of 256 positions over 8 prompts, so 27 a
+ * prompt (`.orkestrel/learn/research/qwen.md` § 12). A reserve of 15 reaches it at 13 a prompt. The
+ * long stratum's reserve of 9 reaches it at 16 a prompt, and stops there because each of its
+ * prompts holds 1,024 to 1,980 tokens for both sides to read. The digits stratum's reserve of 5
+ * reaches it at 20 a prompt: the probe's digits prompt was decisive at all 32 positions, and the
+ * digits rule's decimal form has 9 prompts, 5 of them held by preceding sets, so a larger draw
+ * rarely avoids them. The non-ASCII stratum is 86 main and 60 reserve, the cap of the preceding
+ * fresh set.
+ */
+export const STUDY_QWEN_SIZES: Readonly<Record<StudyAgreementStratumName, StudyAgreementSize>> =
+	Object.freeze({
+		prose: { main: 15, reserve: 15 },
+		code: { main: 15, reserve: 15 },
+		digits: { main: 15, reserve: 5 },
+		unicode: { main: 86, reserve: 60 },
+		chat: { main: 15, reserve: 15 },
+		whitespace: { main: 15, reserve: 15 },
+		long: { main: 15, reserve: 9 },
+	})
+
+/** Holds the Qwen3.5 set's scenario prefix and study directory. */
+export const STUDY_QWEN_NAMING: StudyAgreementNaming = Object.freeze({
+	prefix: 'qwen',
+	directory: 'qwen',
+})
+
+/**
+ * Holds the Ollama file the Qwen3.5 set is recorded on: its profile, the model its dedicated store
+ * serves, the blob's SHA-256, which Ollama's registry names for `qwen3.5:0.8b-q8_0`, and the model's
+ * inventory digest the store creates from that blob.
+ */
+export const STUDY_QWEN_FILE = Object.freeze({
+	profile: 'qwen',
+	model: 'sealed-qwen3.5:0.8b-q8_0',
+	blob: '889ea3b9143cdc32146c7d530ce5f3d452ec18069086f6f4167ce9ae72a9691f',
+	inventory: '8e93d41317539f57ea80cb2c02278f830377c624d3d3ae91fd209b9030ad427b',
+})
+
+/**
+ * Holds the tensor the exponent flip plants its fault in on the Qwen3.5 file: the output matrix of
+ * the first block's delta mixer, whose result joins the residual stream with no norm between, so
+ * no later norm divides the rescale out of that sum.
+ */
+export const STUDY_QWEN_TENSOR = 'blk.0.ssm_out.weight'
+
+/**
+ * Holds the Qwen3.5 set's seal: Study's fixtures digest and rubric digest of the `qwen`
+ * declaration, and learn's `computeStudySetDigest` over its scenario files and rubric.
+ */
+export const STUDY_QWEN_SEALS: Readonly<Record<string, string>> = Object.freeze({
+	fixtures: '0f5ee632015d725968adc190cb4ada1cc325217699298b2fe390117138aac456',
+	rubric: 'ac4727cfd8fd1802dc5bb4fac7c2cda4c6ea43ba70c17bc4a4ac8255a4a26f23',
+	files: '6ef9a1ae62f817efee9bd8b19694357380ea219ede76c9b27230bf12a3829b76',
+})
+
+/**
+ * Builds the Qwen3.5 set's draw: its seed, sizes, authored lists, naming, control subset, and no
+ * consumer conversations, over a `qwen35` base's tokenizer and the template
+ * `STUDY_QWEN_TEMPLATE`.
+ * @param base - The `qwen35` base whose tokenizer counts; its header alone is read.
+ * @param guides - The guides the draw reads.
+ * @param exclude - The prompts no pool may hold, those of every preceding set.
+ * @returns The draw.
+ */
+export function buildStudyQwenDraw(
+	base: Uint8Array,
+	guides: readonly StudyGuide[],
+	exclude: readonly string[],
+): StudyAgreementDraw {
+	return {
+		random: seededRandom(STUDY_QWEN_SEED),
+		guides,
+		tokenizer: learn.createTokenizer(learn.readGGUFHeader(base).metadata),
+		template: learn.createChatTemplate({ source: STUDY_QWEN_TEMPLATE }),
+		size: STUDY_QWEN_SIZES.prose,
+		sizes: STUDY_QWEN_SIZES,
+		authored: { unicode: STUDY_QWEN_UNICODE, questions: STUDY_QWEN_QUESTIONS },
+		exclude,
+		naming: STUDY_QWEN_NAMING,
+		consumer: false,
+		subset: STUDY_SEALED_SUBSET,
 	}
 }
 
@@ -366,18 +460,23 @@ export function swapStudyByte(value: number): number {
 }
 
 /**
- * Builds a copy of a file with the exponent flipped in every block's scale of
- * `STUDY_FAULT_TENSOR`, which must be `Q8_0` or `Q5_0`.
+ * Builds a copy of a file with the exponent flipped in every block's scale of a tensor, which must
+ * be `Q8_0` or `Q5_0`.
  * @param bytes - The file's bytes; they stay unchanged.
  * @param header - The file's header.
+ * @param name - The tensor's name. Default: `STUDY_FAULT_TENSOR`
  * @returns The faulted copy and the bytes it names.
  * @throws Thrown when the tensor is absent or in another format, a flipped scale is not finite, or a flipped block decodes to its old values.
  * @example flipStudyScales(bytes, readGGUFHeader(bytes)).named // 10368
  */
-export function flipStudyScales(bytes: Uint8Array, header: learn.GGUFHeader): StudyPlantedFault {
-	const tensor = header.tensors.find((entry) => entry.name === STUDY_FAULT_TENSOR)
+export function flipStudyScales(
+	bytes: Uint8Array,
+	header: learn.GGUFHeader,
+	name: string = STUDY_FAULT_TENSOR,
+): StudyPlantedFault {
+	const tensor = header.tensors.find((entry) => entry.name === name)
 	if (tensor === undefined || (tensor.format !== 'Q8_0' && tensor.format !== 'Q5_0'))
-		throw new Error(`${STUDY_FAULT_TENSOR} is absent or neither Q8_0 nor Q5_0`)
+		throw new Error(`${name} is absent or neither Q8_0 nor Q5_0`)
 	const geometry = learn.GGUF_BLOCKS[tensor.format]
 	const blocks =
 		tensor.dimensions.reduce((product, extent) => product * extent, 1) / geometry.elements
@@ -392,16 +491,14 @@ export function flipStudyScales(bytes: Uint8Array, header: learn.GGUFHeader): St
 		learn.widenHalf((copy[start] ?? 0) | ((copy[start + 1] ?? 0) << 8)),
 	)
 	if (!scales.every((scale) => Number.isFinite(scale)))
-		throw new Error(`A flipped scale of ${STUDY_FAULT_TENSOR} is not finite`)
+		throw new Error(`A flipped scale of ${name} is not finite`)
 	const unchanged = starts.filter((start) => {
 		const before = learn.widenTensor(bytes.subarray(start, start + geometry.bytes), tensor.format)
 		const after = learn.widenTensor(copy.subarray(start, start + geometry.bytes), tensor.format)
 		return before.every((value, index) => value === after[index])
 	})
 	if (unchanged.length > 0)
-		throw new Error(
-			`${unchanged.length} flipped blocks of ${STUDY_FAULT_TENSOR} decode to their old values`,
-		)
+		throw new Error(`${unchanged.length} flipped blocks of ${name} decode to their old values`)
 	return { bytes: copy, mask, named: blocks }
 }
 

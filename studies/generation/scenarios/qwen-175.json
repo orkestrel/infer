@@ -1,0 +1,15 @@
+{
+	"id": "qwen-175",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "V Tatrách sa po celý rok turisti vydávajú na túry k horským plesám, no horskí záchranári upozorňujú, že počasie sa môže veľmi rýchlo"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

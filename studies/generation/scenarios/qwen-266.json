@@ -1,0 +1,15 @@
+{
+	"id": "qwen-266",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Na otoku Visu ribari još uvijek rano ujutro izvlače mreže, a gostioničari čekaju na rivi kako bi kupili svježu ribu za"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

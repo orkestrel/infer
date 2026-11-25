@@ -1,0 +1,15 @@
+{
+	"id": "qwen-090",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createPool } from '@orkestrel/pool'\n\nconst pool = createPool({\n\tcreate: () => connect(),\n\ton: {\n\t\tcreate: () => metrics.increment('pool.create'),\n\t\tdestroy: () => metrics.increment('pool.destroy'),\n\t},\n\terror: (error, event) => report(error, event),\n})"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

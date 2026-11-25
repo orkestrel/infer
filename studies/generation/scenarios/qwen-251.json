@@ -1,0 +1,15 @@
+{
+	"id": "qwen-251",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createEmitter } from '@orkestrel/emitter'\n\ntype FeedEventMap = {\n\tpost: readonly [id: string]\n}\n\nconst feed = createEmitter<FeedEventMap>()\nconst onPost = (id: string) => log(id)\n\nfeed.on('post', onPost)\nfeed.count('post') // 1\nfeed.count() // 1 — total across all events\n\nfeed.off('post', onPost)\nfeed.count('post') // 0\n\nfeed.on('post', onPost)\nfeed.clear('post') // drop only `post` listeners\nfeed.clear() // drop everything; `feed.destroyed` stays false"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

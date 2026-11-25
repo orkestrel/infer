@@ -1,0 +1,15 @@
+{
+	"id": "qwen-030",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Am Wochenende wollen wir eine Radtour entlang der Mosel unternehmen und unterwegs in einem Weingut übernachten, sofern das Wetter"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

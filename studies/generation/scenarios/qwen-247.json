@@ -1,0 +1,15 @@
+{
+	"id": "qwen-247",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The server face also exports a loopback protocol fixture, which hands each logged request to a reply callback before any built-in answer, together with its options guard and the builders that write Ollama's wire bodies."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

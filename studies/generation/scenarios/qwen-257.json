@@ -1,0 +1,15 @@
+{
+	"id": "qwen-257",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Jāņu naktī latvieši dedzina ugunskurus, dzied līgodziesmas, pin vainagus no pļavas ziediem un gaida, kad no rīta"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "qwen-181",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Method     | Returns  | Summary                                                                                                         |\n| ---------- | -------- | --------------------------------------------------------------------------------------------------------------- |\n| `phrase`   | `string` | Looks up a two-level `table` and `key` pair in the lexicon's `phrases`, falling back to `fallback` or to `key`. |\n| `label`    | `string` | Renders a field's display label from `labels`, falling back to `formatField`.                                   |\n| `line`     | `string` | Interpolates a named `templates` entry against `values`, falling back to an empty string when the id is absent. |\n| `value`    | `string` | Runs a named formatter over a raw value, catching a throw and falling back to `String(raw)`.                    |\n| `describe` | `string` | Renders a reasons `Definition` to a one-line, display-neutral description.                                      |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

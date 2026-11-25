@@ -1,0 +1,15 @@
+{
+	"id": "qwen-265",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "An edge counts only when it names a package this catalog publishes. An edge leaving the fleet and an edge to a row that found no version each constrain nothing, so neither holds its dependent back."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

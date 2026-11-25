@@ -1,0 +1,15 @@
+{
+	"id": "qwen-171",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Table ┌──────┬──────┐ │ Item │ Qty │ ├──────┼──────┤ │ Nails │ 40 │ and the next row lists"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

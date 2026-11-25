@@ -1,0 +1,7614 @@
+{
+	"version": "1",
+	"criteria": [
+		{
+			"id": "prose-floor",
+			"scenario": "qwen-008",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose",
+				"main": [
+					"qwen-008",
+					"qwen-010",
+					"qwen-021",
+					"qwen-038",
+					"qwen-039",
+					"qwen-066",
+					"qwen-088",
+					"qwen-106",
+					"qwen-164",
+					"qwen-178",
+					"qwen-196",
+					"qwen-201",
+					"qwen-250",
+					"qwen-272",
+					"qwen-286"
+				],
+				"reserve": [
+					"qwen-103",
+					"qwen-109",
+					"qwen-116",
+					"qwen-167",
+					"qwen-177",
+					"qwen-184",
+					"qwen-206",
+					"qwen-207",
+					"qwen-212",
+					"qwen-233",
+					"qwen-247",
+					"qwen-265",
+					"qwen-269",
+					"qwen-276",
+					"qwen-281"
+				],
+				"shift": 0
+			}
+		},
+		{
+			"id": "prose-bar",
+			"scenario": "qwen-008",
+			"goal": "learn",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "prose",
+				"main": [
+					"qwen-008",
+					"qwen-010",
+					"qwen-021",
+					"qwen-038",
+					"qwen-039",
+					"qwen-066",
+					"qwen-088",
+					"qwen-106",
+					"qwen-164",
+					"qwen-178",
+					"qwen-196",
+					"qwen-201",
+					"qwen-250",
+					"qwen-272",
+					"qwen-286"
+				],
+				"reserve": [
+					"qwen-103",
+					"qwen-109",
+					"qwen-116",
+					"qwen-167",
+					"qwen-177",
+					"qwen-184",
+					"qwen-206",
+					"qwen-207",
+					"qwen-212",
+					"qwen-233",
+					"qwen-247",
+					"qwen-265",
+					"qwen-269",
+					"qwen-276",
+					"qwen-281"
+				],
+				"shift": 0
+			}
+		},
+		{
+			"id": "prose-shifted",
+			"scenario": "qwen-008",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose",
+				"main": [
+					"qwen-008",
+					"qwen-010",
+					"qwen-021",
+					"qwen-038",
+					"qwen-039",
+					"qwen-066",
+					"qwen-088",
+					"qwen-106",
+					"qwen-164",
+					"qwen-178",
+					"qwen-196",
+					"qwen-201",
+					"qwen-250",
+					"qwen-272",
+					"qwen-286"
+				],
+				"reserve": [
+					"qwen-103",
+					"qwen-109",
+					"qwen-116",
+					"qwen-167",
+					"qwen-177",
+					"qwen-184",
+					"qwen-206",
+					"qwen-207",
+					"qwen-212",
+					"qwen-233",
+					"qwen-247",
+					"qwen-265",
+					"qwen-269",
+					"qwen-276",
+					"qwen-281"
+				],
+				"shift": 1
+			}
+		},
+		{
+			"id": "prose-subset",
+			"scenario": "qwen-008",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose",
+				"main": ["qwen-008", "qwen-010", "qwen-021", "qwen-038"],
+				"reserve": [],
+				"shift": 0
+			}
+		},
+		{
+			"id": "prose-subset-shifted",
+			"scenario": "qwen-008",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose",
+				"main": ["qwen-008", "qwen-010", "qwen-021", "qwen-038"],
+				"reserve": [],
+				"shift": 1
+			}
+		},
+		{
+			"id": "qwen-008-continuation",
+			"scenario": "qwen-008",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-008-read",
+			"scenario": "qwen-008",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-010-continuation",
+			"scenario": "qwen-010",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-010-read",
+			"scenario": "qwen-010",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-021-continuation",
+			"scenario": "qwen-021",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-021-read",
+			"scenario": "qwen-021",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-038-continuation",
+			"scenario": "qwen-038",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-038-read",
+			"scenario": "qwen-038",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-039-continuation",
+			"scenario": "qwen-039",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-039-read",
+			"scenario": "qwen-039",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-066-continuation",
+			"scenario": "qwen-066",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-066-read",
+			"scenario": "qwen-066",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-088-continuation",
+			"scenario": "qwen-088",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-088-read",
+			"scenario": "qwen-088",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-106-continuation",
+			"scenario": "qwen-106",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-106-read",
+			"scenario": "qwen-106",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-164-continuation",
+			"scenario": "qwen-164",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-164-read",
+			"scenario": "qwen-164",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-178-continuation",
+			"scenario": "qwen-178",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-178-read",
+			"scenario": "qwen-178",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-196-continuation",
+			"scenario": "qwen-196",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-196-read",
+			"scenario": "qwen-196",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-201-continuation",
+			"scenario": "qwen-201",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-201-read",
+			"scenario": "qwen-201",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-250-continuation",
+			"scenario": "qwen-250",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-250-read",
+			"scenario": "qwen-250",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-272-continuation",
+			"scenario": "qwen-272",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-272-read",
+			"scenario": "qwen-272",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-286-continuation",
+			"scenario": "qwen-286",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-286-read",
+			"scenario": "qwen-286",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-103-continuation",
+			"scenario": "qwen-103",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-103-read",
+			"scenario": "qwen-103",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-109-continuation",
+			"scenario": "qwen-109",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-109-read",
+			"scenario": "qwen-109",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-116-continuation",
+			"scenario": "qwen-116",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-116-read",
+			"scenario": "qwen-116",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-167-continuation",
+			"scenario": "qwen-167",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-167-read",
+			"scenario": "qwen-167",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-177-continuation",
+			"scenario": "qwen-177",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-177-read",
+			"scenario": "qwen-177",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-184-continuation",
+			"scenario": "qwen-184",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-184-read",
+			"scenario": "qwen-184",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-206-continuation",
+			"scenario": "qwen-206",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-206-read",
+			"scenario": "qwen-206",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-207-continuation",
+			"scenario": "qwen-207",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-207-read",
+			"scenario": "qwen-207",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-212-continuation",
+			"scenario": "qwen-212",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-212-read",
+			"scenario": "qwen-212",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-233-continuation",
+			"scenario": "qwen-233",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-233-read",
+			"scenario": "qwen-233",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-247-continuation",
+			"scenario": "qwen-247",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-247-read",
+			"scenario": "qwen-247",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-265-continuation",
+			"scenario": "qwen-265",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-265-read",
+			"scenario": "qwen-265",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-269-continuation",
+			"scenario": "qwen-269",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-269-read",
+			"scenario": "qwen-269",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-276-continuation",
+			"scenario": "qwen-276",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-276-read",
+			"scenario": "qwen-276",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-281-continuation",
+			"scenario": "qwen-281",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "qwen-281-read",
+			"scenario": "qwen-281",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "prose"
+			}
+		},
+		{
+			"id": "code-floor",
+			"scenario": "qwen-012",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code",
+				"main": [
+					"qwen-012",
+					"qwen-017",
+					"qwen-032",
+					"qwen-069",
+					"qwen-079",
+					"qwen-087",
+					"qwen-194",
+					"qwen-202",
+					"qwen-209",
+					"qwen-216",
+					"qwen-219",
+					"qwen-235",
+					"qwen-255",
+					"qwen-275",
+					"qwen-282"
+				],
+				"reserve": [
+					"qwen-004",
+					"qwen-041",
+					"qwen-044",
+					"qwen-045",
+					"qwen-060",
+					"qwen-061",
+					"qwen-073",
+					"qwen-090",
+					"qwen-097",
+					"qwen-143",
+					"qwen-168",
+					"qwen-237",
+					"qwen-251",
+					"qwen-259",
+					"qwen-297"
+				],
+				"shift": 0
+			}
+		},
+		{
+			"id": "code-bar",
+			"scenario": "qwen-012",
+			"goal": "learn",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "code",
+				"main": [
+					"qwen-012",
+					"qwen-017",
+					"qwen-032",
+					"qwen-069",
+					"qwen-079",
+					"qwen-087",
+					"qwen-194",
+					"qwen-202",
+					"qwen-209",
+					"qwen-216",
+					"qwen-219",
+					"qwen-235",
+					"qwen-255",
+					"qwen-275",
+					"qwen-282"
+				],
+				"reserve": [
+					"qwen-004",
+					"qwen-041",
+					"qwen-044",
+					"qwen-045",
+					"qwen-060",
+					"qwen-061",
+					"qwen-073",
+					"qwen-090",
+					"qwen-097",
+					"qwen-143",
+					"qwen-168",
+					"qwen-237",
+					"qwen-251",
+					"qwen-259",
+					"qwen-297"
+				],
+				"shift": 0
+			}
+		},
+		{
+			"id": "code-shifted",
+			"scenario": "qwen-012",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code",
+				"main": [
+					"qwen-012",
+					"qwen-017",
+					"qwen-032",
+					"qwen-069",
+					"qwen-079",
+					"qwen-087",
+					"qwen-194",
+					"qwen-202",
+					"qwen-209",
+					"qwen-216",
+					"qwen-219",
+					"qwen-235",
+					"qwen-255",
+					"qwen-275",
+					"qwen-282"
+				],
+				"reserve": [
+					"qwen-004",
+					"qwen-041",
+					"qwen-044",
+					"qwen-045",
+					"qwen-060",
+					"qwen-061",
+					"qwen-073",
+					"qwen-090",
+					"qwen-097",
+					"qwen-143",
+					"qwen-168",
+					"qwen-237",
+					"qwen-251",
+					"qwen-259",
+					"qwen-297"
+				],
+				"shift": 1
+			}
+		},
+		{
+			"id": "code-subset",
+			"scenario": "qwen-012",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code",
+				"main": ["qwen-012", "qwen-017", "qwen-032", "qwen-069"],
+				"reserve": [],
+				"shift": 0
+			}
+		},
+		{
+			"id": "code-subset-shifted",
+			"scenario": "qwen-012",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code",
+				"main": ["qwen-012", "qwen-017", "qwen-032", "qwen-069"],
+				"reserve": [],
+				"shift": 1
+			}
+		},
+		{
+			"id": "qwen-012-continuation",
+			"scenario": "qwen-012",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-012-read",
+			"scenario": "qwen-012",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-017-continuation",
+			"scenario": "qwen-017",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-017-read",
+			"scenario": "qwen-017",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-032-continuation",
+			"scenario": "qwen-032",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-032-read",
+			"scenario": "qwen-032",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-069-continuation",
+			"scenario": "qwen-069",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-069-read",
+			"scenario": "qwen-069",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-079-continuation",
+			"scenario": "qwen-079",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-079-read",
+			"scenario": "qwen-079",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-087-continuation",
+			"scenario": "qwen-087",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-087-read",
+			"scenario": "qwen-087",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-194-continuation",
+			"scenario": "qwen-194",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-194-read",
+			"scenario": "qwen-194",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-202-continuation",
+			"scenario": "qwen-202",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-202-read",
+			"scenario": "qwen-202",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-209-continuation",
+			"scenario": "qwen-209",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-209-read",
+			"scenario": "qwen-209",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-216-continuation",
+			"scenario": "qwen-216",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-216-read",
+			"scenario": "qwen-216",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-219-continuation",
+			"scenario": "qwen-219",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-219-read",
+			"scenario": "qwen-219",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-235-continuation",
+			"scenario": "qwen-235",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-235-read",
+			"scenario": "qwen-235",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-255-continuation",
+			"scenario": "qwen-255",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-255-read",
+			"scenario": "qwen-255",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-275-continuation",
+			"scenario": "qwen-275",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-275-read",
+			"scenario": "qwen-275",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-282-continuation",
+			"scenario": "qwen-282",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-282-read",
+			"scenario": "qwen-282",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-004-continuation",
+			"scenario": "qwen-004",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-004-read",
+			"scenario": "qwen-004",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-041-continuation",
+			"scenario": "qwen-041",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-041-read",
+			"scenario": "qwen-041",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-044-continuation",
+			"scenario": "qwen-044",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-044-read",
+			"scenario": "qwen-044",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-045-continuation",
+			"scenario": "qwen-045",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-045-read",
+			"scenario": "qwen-045",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-060-continuation",
+			"scenario": "qwen-060",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-060-read",
+			"scenario": "qwen-060",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-061-continuation",
+			"scenario": "qwen-061",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-061-read",
+			"scenario": "qwen-061",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-073-continuation",
+			"scenario": "qwen-073",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-073-read",
+			"scenario": "qwen-073",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-090-continuation",
+			"scenario": "qwen-090",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-090-read",
+			"scenario": "qwen-090",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-097-continuation",
+			"scenario": "qwen-097",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-097-read",
+			"scenario": "qwen-097",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-143-continuation",
+			"scenario": "qwen-143",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-143-read",
+			"scenario": "qwen-143",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-168-continuation",
+			"scenario": "qwen-168",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-168-read",
+			"scenario": "qwen-168",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-237-continuation",
+			"scenario": "qwen-237",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-237-read",
+			"scenario": "qwen-237",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-251-continuation",
+			"scenario": "qwen-251",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-251-read",
+			"scenario": "qwen-251",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-259-continuation",
+			"scenario": "qwen-259",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-259-read",
+			"scenario": "qwen-259",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-297-continuation",
+			"scenario": "qwen-297",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "qwen-297-read",
+			"scenario": "qwen-297",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "code"
+			}
+		},
+		{
+			"id": "digits-floor",
+			"scenario": "qwen-015",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits",
+				"main": [
+					"qwen-015",
+					"qwen-025",
+					"qwen-037",
+					"qwen-056",
+					"qwen-068",
+					"qwen-101",
+					"qwen-124",
+					"qwen-139",
+					"qwen-165",
+					"qwen-170",
+					"qwen-222",
+					"qwen-229",
+					"qwen-254",
+					"qwen-280",
+					"qwen-285"
+				],
+				"reserve": ["qwen-042", "qwen-052", "qwen-203", "qwen-260", "qwen-284"],
+				"shift": 0
+			}
+		},
+		{
+			"id": "digits-bar",
+			"scenario": "qwen-015",
+			"goal": "learn",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "digits",
+				"main": [
+					"qwen-015",
+					"qwen-025",
+					"qwen-037",
+					"qwen-056",
+					"qwen-068",
+					"qwen-101",
+					"qwen-124",
+					"qwen-139",
+					"qwen-165",
+					"qwen-170",
+					"qwen-222",
+					"qwen-229",
+					"qwen-254",
+					"qwen-280",
+					"qwen-285"
+				],
+				"reserve": ["qwen-042", "qwen-052", "qwen-203", "qwen-260", "qwen-284"],
+				"shift": 0
+			}
+		},
+		{
+			"id": "digits-shifted",
+			"scenario": "qwen-015",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits",
+				"main": [
+					"qwen-015",
+					"qwen-025",
+					"qwen-037",
+					"qwen-056",
+					"qwen-068",
+					"qwen-101",
+					"qwen-124",
+					"qwen-139",
+					"qwen-165",
+					"qwen-170",
+					"qwen-222",
+					"qwen-229",
+					"qwen-254",
+					"qwen-280",
+					"qwen-285"
+				],
+				"reserve": ["qwen-042", "qwen-052", "qwen-203", "qwen-260", "qwen-284"],
+				"shift": 1
+			}
+		},
+		{
+			"id": "digits-subset",
+			"scenario": "qwen-015",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits",
+				"main": ["qwen-015", "qwen-025", "qwen-037", "qwen-056"],
+				"reserve": [],
+				"shift": 0
+			}
+		},
+		{
+			"id": "digits-subset-shifted",
+			"scenario": "qwen-015",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits",
+				"main": ["qwen-015", "qwen-025", "qwen-037", "qwen-056"],
+				"reserve": [],
+				"shift": 1
+			}
+		},
+		{
+			"id": "qwen-015-continuation",
+			"scenario": "qwen-015",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-015-read",
+			"scenario": "qwen-015",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-025-continuation",
+			"scenario": "qwen-025",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-025-read",
+			"scenario": "qwen-025",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-037-continuation",
+			"scenario": "qwen-037",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-037-read",
+			"scenario": "qwen-037",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-056-continuation",
+			"scenario": "qwen-056",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-056-read",
+			"scenario": "qwen-056",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-068-continuation",
+			"scenario": "qwen-068",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-068-read",
+			"scenario": "qwen-068",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-101-continuation",
+			"scenario": "qwen-101",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-101-read",
+			"scenario": "qwen-101",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-124-continuation",
+			"scenario": "qwen-124",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-124-read",
+			"scenario": "qwen-124",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-139-continuation",
+			"scenario": "qwen-139",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-139-read",
+			"scenario": "qwen-139",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-165-continuation",
+			"scenario": "qwen-165",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-165-read",
+			"scenario": "qwen-165",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-170-continuation",
+			"scenario": "qwen-170",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-170-read",
+			"scenario": "qwen-170",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-222-continuation",
+			"scenario": "qwen-222",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-222-read",
+			"scenario": "qwen-222",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-229-continuation",
+			"scenario": "qwen-229",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-229-read",
+			"scenario": "qwen-229",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-254-continuation",
+			"scenario": "qwen-254",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-254-read",
+			"scenario": "qwen-254",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-280-continuation",
+			"scenario": "qwen-280",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-280-read",
+			"scenario": "qwen-280",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-285-continuation",
+			"scenario": "qwen-285",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-285-read",
+			"scenario": "qwen-285",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-042-continuation",
+			"scenario": "qwen-042",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-042-read",
+			"scenario": "qwen-042",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-052-continuation",
+			"scenario": "qwen-052",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-052-read",
+			"scenario": "qwen-052",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-203-continuation",
+			"scenario": "qwen-203",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-203-read",
+			"scenario": "qwen-203",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-260-continuation",
+			"scenario": "qwen-260",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-260-read",
+			"scenario": "qwen-260",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-284-continuation",
+			"scenario": "qwen-284",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "qwen-284-read",
+			"scenario": "qwen-284",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "digits"
+			}
+		},
+		{
+			"id": "unicode-floor",
+			"scenario": "qwen-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode",
+				"main": [
+					"qwen-001",
+					"qwen-003",
+					"qwen-005",
+					"qwen-007",
+					"qwen-009",
+					"qwen-011",
+					"qwen-018",
+					"qwen-022",
+					"qwen-027",
+					"qwen-030",
+					"qwen-034",
+					"qwen-035",
+					"qwen-040",
+					"qwen-043",
+					"qwen-046",
+					"qwen-047",
+					"qwen-050",
+					"qwen-053",
+					"qwen-054",
+					"qwen-057",
+					"qwen-062",
+					"qwen-065",
+					"qwen-067",
+					"qwen-070",
+					"qwen-071",
+					"qwen-076",
+					"qwen-078",
+					"qwen-084",
+					"qwen-086",
+					"qwen-094",
+					"qwen-108",
+					"qwen-111",
+					"qwen-113",
+					"qwen-114",
+					"qwen-115",
+					"qwen-120",
+					"qwen-122",
+					"qwen-126",
+					"qwen-127",
+					"qwen-129",
+					"qwen-130",
+					"qwen-134",
+					"qwen-135",
+					"qwen-137",
+					"qwen-140",
+					"qwen-141",
+					"qwen-146",
+					"qwen-150",
+					"qwen-151",
+					"qwen-175",
+					"qwen-176",
+					"qwen-192",
+					"qwen-198",
+					"qwen-200",
+					"qwen-205",
+					"qwen-214",
+					"qwen-220",
+					"qwen-221",
+					"qwen-223",
+					"qwen-228",
+					"qwen-230",
+					"qwen-234",
+					"qwen-236",
+					"qwen-238",
+					"qwen-240",
+					"qwen-241",
+					"qwen-242",
+					"qwen-246",
+					"qwen-248",
+					"qwen-249",
+					"qwen-252",
+					"qwen-257",
+					"qwen-261",
+					"qwen-266",
+					"qwen-270",
+					"qwen-273",
+					"qwen-277",
+					"qwen-279",
+					"qwen-287",
+					"qwen-289",
+					"qwen-295",
+					"qwen-300",
+					"qwen-301",
+					"qwen-303",
+					"qwen-308",
+					"qwen-310"
+				],
+				"reserve": [
+					"qwen-002",
+					"qwen-006",
+					"qwen-014",
+					"qwen-048",
+					"qwen-049",
+					"qwen-051",
+					"qwen-055",
+					"qwen-058",
+					"qwen-059",
+					"qwen-072",
+					"qwen-077",
+					"qwen-089",
+					"qwen-092",
+					"qwen-093",
+					"qwen-095",
+					"qwen-096",
+					"qwen-102",
+					"qwen-105",
+					"qwen-110",
+					"qwen-118",
+					"qwen-119",
+					"qwen-128",
+					"qwen-132",
+					"qwen-136",
+					"qwen-142",
+					"qwen-155",
+					"qwen-157",
+					"qwen-161",
+					"qwen-163",
+					"qwen-166",
+					"qwen-171",
+					"qwen-173",
+					"qwen-174",
+					"qwen-185",
+					"qwen-186",
+					"qwen-187",
+					"qwen-190",
+					"qwen-195",
+					"qwen-197",
+					"qwen-210",
+					"qwen-211",
+					"qwen-213",
+					"qwen-215",
+					"qwen-218",
+					"qwen-224",
+					"qwen-226",
+					"qwen-231",
+					"qwen-239",
+					"qwen-243",
+					"qwen-244",
+					"qwen-258",
+					"qwen-262",
+					"qwen-264",
+					"qwen-267",
+					"qwen-268",
+					"qwen-290",
+					"qwen-296",
+					"qwen-302",
+					"qwen-307",
+					"qwen-309"
+				],
+				"shift": 0
+			}
+		},
+		{
+			"id": "unicode-bar",
+			"scenario": "qwen-001",
+			"goal": "learn",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "unicode",
+				"main": [
+					"qwen-001",
+					"qwen-003",
+					"qwen-005",
+					"qwen-007",
+					"qwen-009",
+					"qwen-011",
+					"qwen-018",
+					"qwen-022",
+					"qwen-027",
+					"qwen-030",
+					"qwen-034",
+					"qwen-035",
+					"qwen-040",
+					"qwen-043",
+					"qwen-046",
+					"qwen-047",
+					"qwen-050",
+					"qwen-053",
+					"qwen-054",
+					"qwen-057",
+					"qwen-062",
+					"qwen-065",
+					"qwen-067",
+					"qwen-070",
+					"qwen-071",
+					"qwen-076",
+					"qwen-078",
+					"qwen-084",
+					"qwen-086",
+					"qwen-094",
+					"qwen-108",
+					"qwen-111",
+					"qwen-113",
+					"qwen-114",
+					"qwen-115",
+					"qwen-120",
+					"qwen-122",
+					"qwen-126",
+					"qwen-127",
+					"qwen-129",
+					"qwen-130",
+					"qwen-134",
+					"qwen-135",
+					"qwen-137",
+					"qwen-140",
+					"qwen-141",
+					"qwen-146",
+					"qwen-150",
+					"qwen-151",
+					"qwen-175",
+					"qwen-176",
+					"qwen-192",
+					"qwen-198",
+					"qwen-200",
+					"qwen-205",
+					"qwen-214",
+					"qwen-220",
+					"qwen-221",
+					"qwen-223",
+					"qwen-228",
+					"qwen-230",
+					"qwen-234",
+					"qwen-236",
+					"qwen-238",
+					"qwen-240",
+					"qwen-241",
+					"qwen-242",
+					"qwen-246",
+					"qwen-248",
+					"qwen-249",
+					"qwen-252",
+					"qwen-257",
+					"qwen-261",
+					"qwen-266",
+					"qwen-270",
+					"qwen-273",
+					"qwen-277",
+					"qwen-279",
+					"qwen-287",
+					"qwen-289",
+					"qwen-295",
+					"qwen-300",
+					"qwen-301",
+					"qwen-303",
+					"qwen-308",
+					"qwen-310"
+				],
+				"reserve": [
+					"qwen-002",
+					"qwen-006",
+					"qwen-014",
+					"qwen-048",
+					"qwen-049",
+					"qwen-051",
+					"qwen-055",
+					"qwen-058",
+					"qwen-059",
+					"qwen-072",
+					"qwen-077",
+					"qwen-089",
+					"qwen-092",
+					"qwen-093",
+					"qwen-095",
+					"qwen-096",
+					"qwen-102",
+					"qwen-105",
+					"qwen-110",
+					"qwen-118",
+					"qwen-119",
+					"qwen-128",
+					"qwen-132",
+					"qwen-136",
+					"qwen-142",
+					"qwen-155",
+					"qwen-157",
+					"qwen-161",
+					"qwen-163",
+					"qwen-166",
+					"qwen-171",
+					"qwen-173",
+					"qwen-174",
+					"qwen-185",
+					"qwen-186",
+					"qwen-187",
+					"qwen-190",
+					"qwen-195",
+					"qwen-197",
+					"qwen-210",
+					"qwen-211",
+					"qwen-213",
+					"qwen-215",
+					"qwen-218",
+					"qwen-224",
+					"qwen-226",
+					"qwen-231",
+					"qwen-239",
+					"qwen-243",
+					"qwen-244",
+					"qwen-258",
+					"qwen-262",
+					"qwen-264",
+					"qwen-267",
+					"qwen-268",
+					"qwen-290",
+					"qwen-296",
+					"qwen-302",
+					"qwen-307",
+					"qwen-309"
+				],
+				"shift": 0
+			}
+		},
+		{
+			"id": "unicode-shifted",
+			"scenario": "qwen-001",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode",
+				"main": [
+					"qwen-001",
+					"qwen-003",
+					"qwen-005",
+					"qwen-007",
+					"qwen-009",
+					"qwen-011",
+					"qwen-018",
+					"qwen-022",
+					"qwen-027",
+					"qwen-030",
+					"qwen-034",
+					"qwen-035",
+					"qwen-040",
+					"qwen-043",
+					"qwen-046",
+					"qwen-047",
+					"qwen-050",
+					"qwen-053",
+					"qwen-054",
+					"qwen-057",
+					"qwen-062",
+					"qwen-065",
+					"qwen-067",
+					"qwen-070",
+					"qwen-071",
+					"qwen-076",
+					"qwen-078",
+					"qwen-084",
+					"qwen-086",
+					"qwen-094",
+					"qwen-108",
+					"qwen-111",
+					"qwen-113",
+					"qwen-114",
+					"qwen-115",
+					"qwen-120",
+					"qwen-122",
+					"qwen-126",
+					"qwen-127",
+					"qwen-129",
+					"qwen-130",
+					"qwen-134",
+					"qwen-135",
+					"qwen-137",
+					"qwen-140",
+					"qwen-141",
+					"qwen-146",
+					"qwen-150",
+					"qwen-151",
+					"qwen-175",
+					"qwen-176",
+					"qwen-192",
+					"qwen-198",
+					"qwen-200",
+					"qwen-205",
+					"qwen-214",
+					"qwen-220",
+					"qwen-221",
+					"qwen-223",
+					"qwen-228",
+					"qwen-230",
+					"qwen-234",
+					"qwen-236",
+					"qwen-238",
+					"qwen-240",
+					"qwen-241",
+					"qwen-242",
+					"qwen-246",
+					"qwen-248",
+					"qwen-249",
+					"qwen-252",
+					"qwen-257",
+					"qwen-261",
+					"qwen-266",
+					"qwen-270",
+					"qwen-273",
+					"qwen-277",
+					"qwen-279",
+					"qwen-287",
+					"qwen-289",
+					"qwen-295",
+					"qwen-300",
+					"qwen-301",
+					"qwen-303",
+					"qwen-308",
+					"qwen-310"
+				],
+				"reserve": [
+					"qwen-002",
+					"qwen-006",
+					"qwen-014",
+					"qwen-048",
+					"qwen-049",
+					"qwen-051",
+					"qwen-055",
+					"qwen-058",
+					"qwen-059",
+					"qwen-072",
+					"qwen-077",
+					"qwen-089",
+					"qwen-092",
+					"qwen-093",
+					"qwen-095",
+					"qwen-096",
+					"qwen-102",
+					"qwen-105",
+					"qwen-110",
+					"qwen-118",
+					"qwen-119",
+					"qwen-128",
+					"qwen-132",
+					"qwen-136",
+					"qwen-142",
+					"qwen-155",
+					"qwen-157",
+					"qwen-161",
+					"qwen-163",
+					"qwen-166",
+					"qwen-171",
+					"qwen-173",
+					"qwen-174",
+					"qwen-185",
+					"qwen-186",
+					"qwen-187",
+					"qwen-190",
+					"qwen-195",
+					"qwen-197",
+					"qwen-210",
+					"qwen-211",
+					"qwen-213",
+					"qwen-215",
+					"qwen-218",
+					"qwen-224",
+					"qwen-226",
+					"qwen-231",
+					"qwen-239",
+					"qwen-243",
+					"qwen-244",
+					"qwen-258",
+					"qwen-262",
+					"qwen-264",
+					"qwen-267",
+					"qwen-268",
+					"qwen-290",
+					"qwen-296",
+					"qwen-302",
+					"qwen-307",
+					"qwen-309"
+				],
+				"shift": 1
+			}
+		},
+		{
+			"id": "unicode-subset",
+			"scenario": "qwen-001",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode",
+				"main": ["qwen-001", "qwen-003", "qwen-005", "qwen-007"],
+				"reserve": [],
+				"shift": 0
+			}
+		},
+		{
+			"id": "unicode-subset-shifted",
+			"scenario": "qwen-001",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode",
+				"main": ["qwen-001", "qwen-003", "qwen-005", "qwen-007"],
+				"reserve": [],
+				"shift": 1
+			}
+		},
+		{
+			"id": "qwen-001-continuation",
+			"scenario": "qwen-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-001-read",
+			"scenario": "qwen-001",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-003-continuation",
+			"scenario": "qwen-003",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-003-read",
+			"scenario": "qwen-003",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-005-continuation",
+			"scenario": "qwen-005",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-005-read",
+			"scenario": "qwen-005",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-007-continuation",
+			"scenario": "qwen-007",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-007-read",
+			"scenario": "qwen-007",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-009-continuation",
+			"scenario": "qwen-009",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-009-read",
+			"scenario": "qwen-009",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-011-continuation",
+			"scenario": "qwen-011",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-011-read",
+			"scenario": "qwen-011",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-018-continuation",
+			"scenario": "qwen-018",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-018-read",
+			"scenario": "qwen-018",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-022-continuation",
+			"scenario": "qwen-022",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-022-read",
+			"scenario": "qwen-022",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-027-continuation",
+			"scenario": "qwen-027",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-027-read",
+			"scenario": "qwen-027",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-030-continuation",
+			"scenario": "qwen-030",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-030-read",
+			"scenario": "qwen-030",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-034-continuation",
+			"scenario": "qwen-034",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-034-read",
+			"scenario": "qwen-034",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-035-continuation",
+			"scenario": "qwen-035",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-035-read",
+			"scenario": "qwen-035",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-040-continuation",
+			"scenario": "qwen-040",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-040-read",
+			"scenario": "qwen-040",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-043-continuation",
+			"scenario": "qwen-043",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-043-read",
+			"scenario": "qwen-043",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-046-continuation",
+			"scenario": "qwen-046",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-046-read",
+			"scenario": "qwen-046",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-047-continuation",
+			"scenario": "qwen-047",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-047-read",
+			"scenario": "qwen-047",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-050-continuation",
+			"scenario": "qwen-050",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-050-read",
+			"scenario": "qwen-050",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-053-continuation",
+			"scenario": "qwen-053",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-053-read",
+			"scenario": "qwen-053",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-054-continuation",
+			"scenario": "qwen-054",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-054-read",
+			"scenario": "qwen-054",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-057-continuation",
+			"scenario": "qwen-057",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-057-read",
+			"scenario": "qwen-057",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-062-continuation",
+			"scenario": "qwen-062",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-062-read",
+			"scenario": "qwen-062",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-065-continuation",
+			"scenario": "qwen-065",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-065-read",
+			"scenario": "qwen-065",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-067-continuation",
+			"scenario": "qwen-067",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-067-read",
+			"scenario": "qwen-067",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-070-continuation",
+			"scenario": "qwen-070",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-070-read",
+			"scenario": "qwen-070",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-071-continuation",
+			"scenario": "qwen-071",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-071-read",
+			"scenario": "qwen-071",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-076-continuation",
+			"scenario": "qwen-076",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-076-read",
+			"scenario": "qwen-076",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-078-continuation",
+			"scenario": "qwen-078",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-078-read",
+			"scenario": "qwen-078",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-084-continuation",
+			"scenario": "qwen-084",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-084-read",
+			"scenario": "qwen-084",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-086-continuation",
+			"scenario": "qwen-086",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-086-read",
+			"scenario": "qwen-086",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-094-continuation",
+			"scenario": "qwen-094",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-094-read",
+			"scenario": "qwen-094",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-108-continuation",
+			"scenario": "qwen-108",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-108-read",
+			"scenario": "qwen-108",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-111-continuation",
+			"scenario": "qwen-111",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-111-read",
+			"scenario": "qwen-111",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-113-continuation",
+			"scenario": "qwen-113",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-113-read",
+			"scenario": "qwen-113",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-114-continuation",
+			"scenario": "qwen-114",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-114-read",
+			"scenario": "qwen-114",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-115-continuation",
+			"scenario": "qwen-115",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-115-read",
+			"scenario": "qwen-115",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-120-continuation",
+			"scenario": "qwen-120",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-120-read",
+			"scenario": "qwen-120",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-122-continuation",
+			"scenario": "qwen-122",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-122-read",
+			"scenario": "qwen-122",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-126-continuation",
+			"scenario": "qwen-126",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-126-read",
+			"scenario": "qwen-126",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-127-continuation",
+			"scenario": "qwen-127",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-127-read",
+			"scenario": "qwen-127",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-129-continuation",
+			"scenario": "qwen-129",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-129-read",
+			"scenario": "qwen-129",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-130-continuation",
+			"scenario": "qwen-130",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-130-read",
+			"scenario": "qwen-130",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-134-continuation",
+			"scenario": "qwen-134",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-134-read",
+			"scenario": "qwen-134",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-135-continuation",
+			"scenario": "qwen-135",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-135-read",
+			"scenario": "qwen-135",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-137-continuation",
+			"scenario": "qwen-137",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-137-read",
+			"scenario": "qwen-137",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-140-continuation",
+			"scenario": "qwen-140",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-140-read",
+			"scenario": "qwen-140",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-141-continuation",
+			"scenario": "qwen-141",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-141-read",
+			"scenario": "qwen-141",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-146-continuation",
+			"scenario": "qwen-146",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-146-read",
+			"scenario": "qwen-146",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-150-continuation",
+			"scenario": "qwen-150",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-150-read",
+			"scenario": "qwen-150",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-151-continuation",
+			"scenario": "qwen-151",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-151-read",
+			"scenario": "qwen-151",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-175-continuation",
+			"scenario": "qwen-175",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-175-read",
+			"scenario": "qwen-175",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-176-continuation",
+			"scenario": "qwen-176",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-176-read",
+			"scenario": "qwen-176",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-192-continuation",
+			"scenario": "qwen-192",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-192-read",
+			"scenario": "qwen-192",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-198-continuation",
+			"scenario": "qwen-198",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-198-read",
+			"scenario": "qwen-198",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-200-continuation",
+			"scenario": "qwen-200",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-200-read",
+			"scenario": "qwen-200",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-205-continuation",
+			"scenario": "qwen-205",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-205-read",
+			"scenario": "qwen-205",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-214-continuation",
+			"scenario": "qwen-214",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-214-read",
+			"scenario": "qwen-214",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-220-continuation",
+			"scenario": "qwen-220",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-220-read",
+			"scenario": "qwen-220",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-221-continuation",
+			"scenario": "qwen-221",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-221-read",
+			"scenario": "qwen-221",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-223-continuation",
+			"scenario": "qwen-223",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-223-read",
+			"scenario": "qwen-223",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-228-continuation",
+			"scenario": "qwen-228",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-228-read",
+			"scenario": "qwen-228",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-230-continuation",
+			"scenario": "qwen-230",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-230-read",
+			"scenario": "qwen-230",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-234-continuation",
+			"scenario": "qwen-234",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-234-read",
+			"scenario": "qwen-234",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-236-continuation",
+			"scenario": "qwen-236",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-236-read",
+			"scenario": "qwen-236",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-238-continuation",
+			"scenario": "qwen-238",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-238-read",
+			"scenario": "qwen-238",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-240-continuation",
+			"scenario": "qwen-240",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-240-read",
+			"scenario": "qwen-240",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-241-continuation",
+			"scenario": "qwen-241",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-241-read",
+			"scenario": "qwen-241",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-242-continuation",
+			"scenario": "qwen-242",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-242-read",
+			"scenario": "qwen-242",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-246-continuation",
+			"scenario": "qwen-246",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-246-read",
+			"scenario": "qwen-246",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-248-continuation",
+			"scenario": "qwen-248",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-248-read",
+			"scenario": "qwen-248",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-249-continuation",
+			"scenario": "qwen-249",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-249-read",
+			"scenario": "qwen-249",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-252-continuation",
+			"scenario": "qwen-252",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-252-read",
+			"scenario": "qwen-252",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-257-continuation",
+			"scenario": "qwen-257",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-257-read",
+			"scenario": "qwen-257",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-261-continuation",
+			"scenario": "qwen-261",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-261-read",
+			"scenario": "qwen-261",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-266-continuation",
+			"scenario": "qwen-266",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-266-read",
+			"scenario": "qwen-266",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-270-continuation",
+			"scenario": "qwen-270",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-270-read",
+			"scenario": "qwen-270",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-273-continuation",
+			"scenario": "qwen-273",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-273-read",
+			"scenario": "qwen-273",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-277-continuation",
+			"scenario": "qwen-277",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-277-read",
+			"scenario": "qwen-277",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-279-continuation",
+			"scenario": "qwen-279",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-279-read",
+			"scenario": "qwen-279",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-287-continuation",
+			"scenario": "qwen-287",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-287-read",
+			"scenario": "qwen-287",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-289-continuation",
+			"scenario": "qwen-289",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-289-read",
+			"scenario": "qwen-289",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-295-continuation",
+			"scenario": "qwen-295",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-295-read",
+			"scenario": "qwen-295",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-300-continuation",
+			"scenario": "qwen-300",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-300-read",
+			"scenario": "qwen-300",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-301-continuation",
+			"scenario": "qwen-301",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-301-read",
+			"scenario": "qwen-301",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-303-continuation",
+			"scenario": "qwen-303",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-303-read",
+			"scenario": "qwen-303",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-308-continuation",
+			"scenario": "qwen-308",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-308-read",
+			"scenario": "qwen-308",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-310-continuation",
+			"scenario": "qwen-310",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-310-read",
+			"scenario": "qwen-310",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-002-continuation",
+			"scenario": "qwen-002",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-002-read",
+			"scenario": "qwen-002",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-006-continuation",
+			"scenario": "qwen-006",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-006-read",
+			"scenario": "qwen-006",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-014-continuation",
+			"scenario": "qwen-014",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-014-read",
+			"scenario": "qwen-014",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-048-continuation",
+			"scenario": "qwen-048",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-048-read",
+			"scenario": "qwen-048",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-049-continuation",
+			"scenario": "qwen-049",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-049-read",
+			"scenario": "qwen-049",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-051-continuation",
+			"scenario": "qwen-051",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-051-read",
+			"scenario": "qwen-051",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-055-continuation",
+			"scenario": "qwen-055",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-055-read",
+			"scenario": "qwen-055",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-058-continuation",
+			"scenario": "qwen-058",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-058-read",
+			"scenario": "qwen-058",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-059-continuation",
+			"scenario": "qwen-059",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-059-read",
+			"scenario": "qwen-059",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-072-continuation",
+			"scenario": "qwen-072",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-072-read",
+			"scenario": "qwen-072",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-077-continuation",
+			"scenario": "qwen-077",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-077-read",
+			"scenario": "qwen-077",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-089-continuation",
+			"scenario": "qwen-089",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-089-read",
+			"scenario": "qwen-089",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-092-continuation",
+			"scenario": "qwen-092",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-092-read",
+			"scenario": "qwen-092",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-093-continuation",
+			"scenario": "qwen-093",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-093-read",
+			"scenario": "qwen-093",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-095-continuation",
+			"scenario": "qwen-095",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-095-read",
+			"scenario": "qwen-095",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-096-continuation",
+			"scenario": "qwen-096",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-096-read",
+			"scenario": "qwen-096",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-102-continuation",
+			"scenario": "qwen-102",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-102-read",
+			"scenario": "qwen-102",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-105-continuation",
+			"scenario": "qwen-105",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-105-read",
+			"scenario": "qwen-105",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-110-continuation",
+			"scenario": "qwen-110",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-110-read",
+			"scenario": "qwen-110",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-118-continuation",
+			"scenario": "qwen-118",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-118-read",
+			"scenario": "qwen-118",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-119-continuation",
+			"scenario": "qwen-119",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-119-read",
+			"scenario": "qwen-119",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-128-continuation",
+			"scenario": "qwen-128",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-128-read",
+			"scenario": "qwen-128",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-132-continuation",
+			"scenario": "qwen-132",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-132-read",
+			"scenario": "qwen-132",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-136-continuation",
+			"scenario": "qwen-136",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-136-read",
+			"scenario": "qwen-136",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-142-continuation",
+			"scenario": "qwen-142",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-142-read",
+			"scenario": "qwen-142",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-155-continuation",
+			"scenario": "qwen-155",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-155-read",
+			"scenario": "qwen-155",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-157-continuation",
+			"scenario": "qwen-157",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-157-read",
+			"scenario": "qwen-157",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-161-continuation",
+			"scenario": "qwen-161",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-161-read",
+			"scenario": "qwen-161",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-163-continuation",
+			"scenario": "qwen-163",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-163-read",
+			"scenario": "qwen-163",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-166-continuation",
+			"scenario": "qwen-166",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-166-read",
+			"scenario": "qwen-166",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-171-continuation",
+			"scenario": "qwen-171",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-171-read",
+			"scenario": "qwen-171",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-173-continuation",
+			"scenario": "qwen-173",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-173-read",
+			"scenario": "qwen-173",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-174-continuation",
+			"scenario": "qwen-174",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-174-read",
+			"scenario": "qwen-174",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-185-continuation",
+			"scenario": "qwen-185",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-185-read",
+			"scenario": "qwen-185",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-186-continuation",
+			"scenario": "qwen-186",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-186-read",
+			"scenario": "qwen-186",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-187-continuation",
+			"scenario": "qwen-187",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-187-read",
+			"scenario": "qwen-187",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-190-continuation",
+			"scenario": "qwen-190",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-190-read",
+			"scenario": "qwen-190",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-195-continuation",
+			"scenario": "qwen-195",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-195-read",
+			"scenario": "qwen-195",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-197-continuation",
+			"scenario": "qwen-197",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-197-read",
+			"scenario": "qwen-197",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-210-continuation",
+			"scenario": "qwen-210",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-210-read",
+			"scenario": "qwen-210",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-211-continuation",
+			"scenario": "qwen-211",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-211-read",
+			"scenario": "qwen-211",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-213-continuation",
+			"scenario": "qwen-213",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-213-read",
+			"scenario": "qwen-213",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-215-continuation",
+			"scenario": "qwen-215",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-215-read",
+			"scenario": "qwen-215",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-218-continuation",
+			"scenario": "qwen-218",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-218-read",
+			"scenario": "qwen-218",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-224-continuation",
+			"scenario": "qwen-224",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-224-read",
+			"scenario": "qwen-224",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-226-continuation",
+			"scenario": "qwen-226",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-226-read",
+			"scenario": "qwen-226",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-231-continuation",
+			"scenario": "qwen-231",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-231-read",
+			"scenario": "qwen-231",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-239-continuation",
+			"scenario": "qwen-239",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-239-read",
+			"scenario": "qwen-239",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-243-continuation",
+			"scenario": "qwen-243",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-243-read",
+			"scenario": "qwen-243",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-244-continuation",
+			"scenario": "qwen-244",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-244-read",
+			"scenario": "qwen-244",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-258-continuation",
+			"scenario": "qwen-258",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-258-read",
+			"scenario": "qwen-258",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-262-continuation",
+			"scenario": "qwen-262",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-262-read",
+			"scenario": "qwen-262",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-264-continuation",
+			"scenario": "qwen-264",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-264-read",
+			"scenario": "qwen-264",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-267-continuation",
+			"scenario": "qwen-267",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-267-read",
+			"scenario": "qwen-267",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-268-continuation",
+			"scenario": "qwen-268",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-268-read",
+			"scenario": "qwen-268",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-290-continuation",
+			"scenario": "qwen-290",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-290-read",
+			"scenario": "qwen-290",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-296-continuation",
+			"scenario": "qwen-296",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-296-read",
+			"scenario": "qwen-296",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-302-continuation",
+			"scenario": "qwen-302",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-302-read",
+			"scenario": "qwen-302",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-307-continuation",
+			"scenario": "qwen-307",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-307-read",
+			"scenario": "qwen-307",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-309-continuation",
+			"scenario": "qwen-309",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "qwen-309-read",
+			"scenario": "qwen-309",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "unicode"
+			}
+		},
+		{
+			"id": "chat-floor",
+			"scenario": "qwen-019",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat",
+				"main": [
+					"qwen-019",
+					"qwen-029",
+					"qwen-033",
+					"qwen-063",
+					"qwen-074",
+					"qwen-080",
+					"qwen-082",
+					"qwen-169",
+					"qwen-189",
+					"qwen-193",
+					"qwen-227",
+					"qwen-256",
+					"qwen-263",
+					"qwen-292",
+					"qwen-293"
+				],
+				"reserve": [
+					"qwen-013",
+					"qwen-023",
+					"qwen-024",
+					"qwen-028",
+					"qwen-036",
+					"qwen-085",
+					"qwen-091",
+					"qwen-104",
+					"qwen-117",
+					"qwen-131",
+					"qwen-147",
+					"qwen-149",
+					"qwen-160",
+					"qwen-204",
+					"qwen-245"
+				],
+				"shift": 0
+			}
+		},
+		{
+			"id": "chat-bar",
+			"scenario": "qwen-019",
+			"goal": "learn",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "chat",
+				"main": [
+					"qwen-019",
+					"qwen-029",
+					"qwen-033",
+					"qwen-063",
+					"qwen-074",
+					"qwen-080",
+					"qwen-082",
+					"qwen-169",
+					"qwen-189",
+					"qwen-193",
+					"qwen-227",
+					"qwen-256",
+					"qwen-263",
+					"qwen-292",
+					"qwen-293"
+				],
+				"reserve": [
+					"qwen-013",
+					"qwen-023",
+					"qwen-024",
+					"qwen-028",
+					"qwen-036",
+					"qwen-085",
+					"qwen-091",
+					"qwen-104",
+					"qwen-117",
+					"qwen-131",
+					"qwen-147",
+					"qwen-149",
+					"qwen-160",
+					"qwen-204",
+					"qwen-245"
+				],
+				"shift": 0
+			}
+		},
+		{
+			"id": "chat-shifted",
+			"scenario": "qwen-019",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat",
+				"main": [
+					"qwen-019",
+					"qwen-029",
+					"qwen-033",
+					"qwen-063",
+					"qwen-074",
+					"qwen-080",
+					"qwen-082",
+					"qwen-169",
+					"qwen-189",
+					"qwen-193",
+					"qwen-227",
+					"qwen-256",
+					"qwen-263",
+					"qwen-292",
+					"qwen-293"
+				],
+				"reserve": [
+					"qwen-013",
+					"qwen-023",
+					"qwen-024",
+					"qwen-028",
+					"qwen-036",
+					"qwen-085",
+					"qwen-091",
+					"qwen-104",
+					"qwen-117",
+					"qwen-131",
+					"qwen-147",
+					"qwen-149",
+					"qwen-160",
+					"qwen-204",
+					"qwen-245"
+				],
+				"shift": 1
+			}
+		},
+		{
+			"id": "chat-subset",
+			"scenario": "qwen-019",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat",
+				"main": ["qwen-019", "qwen-029", "qwen-033", "qwen-063"],
+				"reserve": [],
+				"shift": 0
+			}
+		},
+		{
+			"id": "chat-subset-shifted",
+			"scenario": "qwen-019",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat",
+				"main": ["qwen-019", "qwen-029", "qwen-033", "qwen-063"],
+				"reserve": [],
+				"shift": 1
+			}
+		},
+		{
+			"id": "qwen-019-continuation",
+			"scenario": "qwen-019",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-019-read",
+			"scenario": "qwen-019",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-029-continuation",
+			"scenario": "qwen-029",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-029-read",
+			"scenario": "qwen-029",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-033-continuation",
+			"scenario": "qwen-033",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-033-read",
+			"scenario": "qwen-033",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-063-continuation",
+			"scenario": "qwen-063",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-063-read",
+			"scenario": "qwen-063",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-074-continuation",
+			"scenario": "qwen-074",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-074-read",
+			"scenario": "qwen-074",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-080-continuation",
+			"scenario": "qwen-080",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-080-read",
+			"scenario": "qwen-080",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-082-continuation",
+			"scenario": "qwen-082",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-082-read",
+			"scenario": "qwen-082",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-169-continuation",
+			"scenario": "qwen-169",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-169-read",
+			"scenario": "qwen-169",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-189-continuation",
+			"scenario": "qwen-189",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-189-read",
+			"scenario": "qwen-189",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-193-continuation",
+			"scenario": "qwen-193",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-193-read",
+			"scenario": "qwen-193",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-227-continuation",
+			"scenario": "qwen-227",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-227-read",
+			"scenario": "qwen-227",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-256-continuation",
+			"scenario": "qwen-256",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-256-read",
+			"scenario": "qwen-256",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-263-continuation",
+			"scenario": "qwen-263",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-263-read",
+			"scenario": "qwen-263",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-292-continuation",
+			"scenario": "qwen-292",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-292-read",
+			"scenario": "qwen-292",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-293-continuation",
+			"scenario": "qwen-293",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-293-read",
+			"scenario": "qwen-293",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-013-continuation",
+			"scenario": "qwen-013",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-013-read",
+			"scenario": "qwen-013",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-023-continuation",
+			"scenario": "qwen-023",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-023-read",
+			"scenario": "qwen-023",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-024-continuation",
+			"scenario": "qwen-024",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-024-read",
+			"scenario": "qwen-024",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-028-continuation",
+			"scenario": "qwen-028",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-028-read",
+			"scenario": "qwen-028",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-036-continuation",
+			"scenario": "qwen-036",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-036-read",
+			"scenario": "qwen-036",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-085-continuation",
+			"scenario": "qwen-085",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-085-read",
+			"scenario": "qwen-085",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-091-continuation",
+			"scenario": "qwen-091",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-091-read",
+			"scenario": "qwen-091",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-104-continuation",
+			"scenario": "qwen-104",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-104-read",
+			"scenario": "qwen-104",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-117-continuation",
+			"scenario": "qwen-117",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-117-read",
+			"scenario": "qwen-117",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-131-continuation",
+			"scenario": "qwen-131",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-131-read",
+			"scenario": "qwen-131",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-147-continuation",
+			"scenario": "qwen-147",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-147-read",
+			"scenario": "qwen-147",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-149-continuation",
+			"scenario": "qwen-149",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-149-read",
+			"scenario": "qwen-149",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-160-continuation",
+			"scenario": "qwen-160",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-160-read",
+			"scenario": "qwen-160",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-204-continuation",
+			"scenario": "qwen-204",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-204-read",
+			"scenario": "qwen-204",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-245-continuation",
+			"scenario": "qwen-245",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "qwen-245-read",
+			"scenario": "qwen-245",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "chat"
+			}
+		},
+		{
+			"id": "whitespace-floor",
+			"scenario": "qwen-020",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace",
+				"main": [
+					"qwen-020",
+					"qwen-026",
+					"qwen-075",
+					"qwen-112",
+					"qwen-145",
+					"qwen-148",
+					"qwen-152",
+					"qwen-180",
+					"qwen-182",
+					"qwen-191",
+					"qwen-232",
+					"qwen-253",
+					"qwen-271",
+					"qwen-304",
+					"qwen-305"
+				],
+				"reserve": [
+					"qwen-031",
+					"qwen-064",
+					"qwen-107",
+					"qwen-123",
+					"qwen-153",
+					"qwen-154",
+					"qwen-156",
+					"qwen-158",
+					"qwen-159",
+					"qwen-162",
+					"qwen-181",
+					"qwen-188",
+					"qwen-225",
+					"qwen-274",
+					"qwen-291"
+				],
+				"shift": 0
+			}
+		},
+		{
+			"id": "whitespace-bar",
+			"scenario": "qwen-020",
+			"goal": "learn",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "whitespace",
+				"main": [
+					"qwen-020",
+					"qwen-026",
+					"qwen-075",
+					"qwen-112",
+					"qwen-145",
+					"qwen-148",
+					"qwen-152",
+					"qwen-180",
+					"qwen-182",
+					"qwen-191",
+					"qwen-232",
+					"qwen-253",
+					"qwen-271",
+					"qwen-304",
+					"qwen-305"
+				],
+				"reserve": [
+					"qwen-031",
+					"qwen-064",
+					"qwen-107",
+					"qwen-123",
+					"qwen-153",
+					"qwen-154",
+					"qwen-156",
+					"qwen-158",
+					"qwen-159",
+					"qwen-162",
+					"qwen-181",
+					"qwen-188",
+					"qwen-225",
+					"qwen-274",
+					"qwen-291"
+				],
+				"shift": 0
+			}
+		},
+		{
+			"id": "whitespace-shifted",
+			"scenario": "qwen-020",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace",
+				"main": [
+					"qwen-020",
+					"qwen-026",
+					"qwen-075",
+					"qwen-112",
+					"qwen-145",
+					"qwen-148",
+					"qwen-152",
+					"qwen-180",
+					"qwen-182",
+					"qwen-191",
+					"qwen-232",
+					"qwen-253",
+					"qwen-271",
+					"qwen-304",
+					"qwen-305"
+				],
+				"reserve": [
+					"qwen-031",
+					"qwen-064",
+					"qwen-107",
+					"qwen-123",
+					"qwen-153",
+					"qwen-154",
+					"qwen-156",
+					"qwen-158",
+					"qwen-159",
+					"qwen-162",
+					"qwen-181",
+					"qwen-188",
+					"qwen-225",
+					"qwen-274",
+					"qwen-291"
+				],
+				"shift": 1
+			}
+		},
+		{
+			"id": "whitespace-subset",
+			"scenario": "qwen-020",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace",
+				"main": ["qwen-020", "qwen-026", "qwen-075", "qwen-112"],
+				"reserve": [],
+				"shift": 0
+			}
+		},
+		{
+			"id": "whitespace-subset-shifted",
+			"scenario": "qwen-020",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace",
+				"main": ["qwen-020", "qwen-026", "qwen-075", "qwen-112"],
+				"reserve": [],
+				"shift": 1
+			}
+		},
+		{
+			"id": "qwen-020-continuation",
+			"scenario": "qwen-020",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-020-read",
+			"scenario": "qwen-020",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-026-continuation",
+			"scenario": "qwen-026",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-026-read",
+			"scenario": "qwen-026",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-075-continuation",
+			"scenario": "qwen-075",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-075-read",
+			"scenario": "qwen-075",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-112-continuation",
+			"scenario": "qwen-112",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-112-read",
+			"scenario": "qwen-112",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-145-continuation",
+			"scenario": "qwen-145",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-145-read",
+			"scenario": "qwen-145",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-148-continuation",
+			"scenario": "qwen-148",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-148-read",
+			"scenario": "qwen-148",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-152-continuation",
+			"scenario": "qwen-152",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-152-read",
+			"scenario": "qwen-152",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-180-continuation",
+			"scenario": "qwen-180",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-180-read",
+			"scenario": "qwen-180",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-182-continuation",
+			"scenario": "qwen-182",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-182-read",
+			"scenario": "qwen-182",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-191-continuation",
+			"scenario": "qwen-191",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-191-read",
+			"scenario": "qwen-191",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-232-continuation",
+			"scenario": "qwen-232",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-232-read",
+			"scenario": "qwen-232",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-253-continuation",
+			"scenario": "qwen-253",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-253-read",
+			"scenario": "qwen-253",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-271-continuation",
+			"scenario": "qwen-271",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-271-read",
+			"scenario": "qwen-271",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-304-continuation",
+			"scenario": "qwen-304",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-304-read",
+			"scenario": "qwen-304",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-305-continuation",
+			"scenario": "qwen-305",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-305-read",
+			"scenario": "qwen-305",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-031-continuation",
+			"scenario": "qwen-031",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-031-read",
+			"scenario": "qwen-031",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-064-continuation",
+			"scenario": "qwen-064",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-064-read",
+			"scenario": "qwen-064",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-107-continuation",
+			"scenario": "qwen-107",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-107-read",
+			"scenario": "qwen-107",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-123-continuation",
+			"scenario": "qwen-123",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-123-read",
+			"scenario": "qwen-123",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-153-continuation",
+			"scenario": "qwen-153",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-153-read",
+			"scenario": "qwen-153",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-154-continuation",
+			"scenario": "qwen-154",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-154-read",
+			"scenario": "qwen-154",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-156-continuation",
+			"scenario": "qwen-156",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-156-read",
+			"scenario": "qwen-156",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-158-continuation",
+			"scenario": "qwen-158",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-158-read",
+			"scenario": "qwen-158",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-159-continuation",
+			"scenario": "qwen-159",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-159-read",
+			"scenario": "qwen-159",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-162-continuation",
+			"scenario": "qwen-162",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-162-read",
+			"scenario": "qwen-162",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-181-continuation",
+			"scenario": "qwen-181",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-181-read",
+			"scenario": "qwen-181",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-188-continuation",
+			"scenario": "qwen-188",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-188-read",
+			"scenario": "qwen-188",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-225-continuation",
+			"scenario": "qwen-225",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-225-read",
+			"scenario": "qwen-225",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-274-continuation",
+			"scenario": "qwen-274",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-274-read",
+			"scenario": "qwen-274",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-291-continuation",
+			"scenario": "qwen-291",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "qwen-291-read",
+			"scenario": "qwen-291",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "whitespace"
+			}
+		},
+		{
+			"id": "long-floor",
+			"scenario": "qwen-016",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long",
+				"main": [
+					"qwen-016",
+					"qwen-081",
+					"qwen-083",
+					"qwen-098",
+					"qwen-099",
+					"qwen-100",
+					"qwen-121",
+					"qwen-133",
+					"qwen-138",
+					"qwen-172",
+					"qwen-199",
+					"qwen-208",
+					"qwen-217",
+					"qwen-278",
+					"qwen-306"
+				],
+				"reserve": [
+					"qwen-125",
+					"qwen-144",
+					"qwen-179",
+					"qwen-183",
+					"qwen-283",
+					"qwen-288",
+					"qwen-294",
+					"qwen-298",
+					"qwen-299"
+				],
+				"shift": 0
+			}
+		},
+		{
+			"id": "long-bar",
+			"scenario": "qwen-016",
+			"goal": "learn",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"stratum": "long",
+				"main": [
+					"qwen-016",
+					"qwen-081",
+					"qwen-083",
+					"qwen-098",
+					"qwen-099",
+					"qwen-100",
+					"qwen-121",
+					"qwen-133",
+					"qwen-138",
+					"qwen-172",
+					"qwen-199",
+					"qwen-208",
+					"qwen-217",
+					"qwen-278",
+					"qwen-306"
+				],
+				"reserve": [
+					"qwen-125",
+					"qwen-144",
+					"qwen-179",
+					"qwen-183",
+					"qwen-283",
+					"qwen-288",
+					"qwen-294",
+					"qwen-298",
+					"qwen-299"
+				],
+				"shift": 0
+			}
+		},
+		{
+			"id": "long-shifted",
+			"scenario": "qwen-016",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long",
+				"main": [
+					"qwen-016",
+					"qwen-081",
+					"qwen-083",
+					"qwen-098",
+					"qwen-099",
+					"qwen-100",
+					"qwen-121",
+					"qwen-133",
+					"qwen-138",
+					"qwen-172",
+					"qwen-199",
+					"qwen-208",
+					"qwen-217",
+					"qwen-278",
+					"qwen-306"
+				],
+				"reserve": [
+					"qwen-125",
+					"qwen-144",
+					"qwen-179",
+					"qwen-183",
+					"qwen-283",
+					"qwen-288",
+					"qwen-294",
+					"qwen-298",
+					"qwen-299"
+				],
+				"shift": 1
+			}
+		},
+		{
+			"id": "long-subset",
+			"scenario": "qwen-016",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long",
+				"main": ["qwen-016", "qwen-081", "qwen-083", "qwen-098"],
+				"reserve": [],
+				"shift": 0
+			}
+		},
+		{
+			"id": "long-subset-shifted",
+			"scenario": "qwen-016",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long",
+				"main": ["qwen-016", "qwen-081", "qwen-083", "qwen-098"],
+				"reserve": [],
+				"shift": 1
+			}
+		},
+		{
+			"id": "qwen-016-continuation",
+			"scenario": "qwen-016",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-016-read",
+			"scenario": "qwen-016",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-081-continuation",
+			"scenario": "qwen-081",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-081-read",
+			"scenario": "qwen-081",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-083-continuation",
+			"scenario": "qwen-083",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-083-read",
+			"scenario": "qwen-083",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-098-continuation",
+			"scenario": "qwen-098",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-098-read",
+			"scenario": "qwen-098",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-099-continuation",
+			"scenario": "qwen-099",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-099-read",
+			"scenario": "qwen-099",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-100-continuation",
+			"scenario": "qwen-100",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-100-read",
+			"scenario": "qwen-100",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-121-continuation",
+			"scenario": "qwen-121",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-121-read",
+			"scenario": "qwen-121",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-133-continuation",
+			"scenario": "qwen-133",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-133-read",
+			"scenario": "qwen-133",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-138-continuation",
+			"scenario": "qwen-138",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-138-read",
+			"scenario": "qwen-138",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-172-continuation",
+			"scenario": "qwen-172",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-172-read",
+			"scenario": "qwen-172",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-199-continuation",
+			"scenario": "qwen-199",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-199-read",
+			"scenario": "qwen-199",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-208-continuation",
+			"scenario": "qwen-208",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-208-read",
+			"scenario": "qwen-208",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-217-continuation",
+			"scenario": "qwen-217",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-217-read",
+			"scenario": "qwen-217",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-278-continuation",
+			"scenario": "qwen-278",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-278-read",
+			"scenario": "qwen-278",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-306-continuation",
+			"scenario": "qwen-306",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-306-read",
+			"scenario": "qwen-306",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-125-continuation",
+			"scenario": "qwen-125",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-125-read",
+			"scenario": "qwen-125",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-144-continuation",
+			"scenario": "qwen-144",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-144-read",
+			"scenario": "qwen-144",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-179-continuation",
+			"scenario": "qwen-179",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-179-read",
+			"scenario": "qwen-179",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-183-continuation",
+			"scenario": "qwen-183",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-183-read",
+			"scenario": "qwen-183",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-283-continuation",
+			"scenario": "qwen-283",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-283-read",
+			"scenario": "qwen-283",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-288-continuation",
+			"scenario": "qwen-288",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-288-read",
+			"scenario": "qwen-288",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-294-continuation",
+			"scenario": "qwen-294",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-294-read",
+			"scenario": "qwen-294",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-298-continuation",
+			"scenario": "qwen-298",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-298-read",
+			"scenario": "qwen-298",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-299-continuation",
+			"scenario": "qwen-299",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		},
+		{
+			"id": "qwen-299-read",
+			"scenario": "qwen-299",
+			"goal": "learn",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"stratum": "long"
+			}
+		}
+	]
+}

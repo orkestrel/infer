@@ -1,0 +1,15 @@
+{
+	"id": "qwen-282",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "const condition = createRuling('vacant', 'gates', 'vacant', 'condition', {\n\tscope: 'exWind',\n\tmessage: 'Vacancy terms apply',\n})"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

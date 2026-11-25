@@ -1,0 +1,15 @@
+{
+	"id": "qwen-131",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "<|im_start|>user\nHow do I teach a dog to sit?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

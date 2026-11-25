@@ -1,0 +1,15 @@
+{
+	"id": "qwen-293",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "<|im_start|>user\nHow is cheese made from milk?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

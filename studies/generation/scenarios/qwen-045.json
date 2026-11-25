@@ -1,0 +1,15 @@
+{
+	"id": "qwen-045",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createDefinitionManager } from '@orkestrel/interpret'\nimport {\n\tcreateFactorGroup,\n\tcreateFieldFactor,\n\tcreateQuantitativeDefinition,\n} from '@orkestrel/reason'\n\nconst definitions = createDefinitionManager()\nconst record = definitions.add(\n\tcreateQuantitativeDefinition('d1', 'D1', [\n\t\tcreateFactorGroup('total', 'sum', [createFieldFactor('value', 'value')]),\n\t]),\n)\ndefinitions.count // 1\ndefinitions.has(record.id) // true\ndefinitions.definition(record.id) // the DefinitionRecord\ndefinitions.definitions() // every added record\ndefinitions.remove(record.id) // true\ndefinitions.destroy()"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

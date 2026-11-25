@@ -1,0 +1,15 @@
+{
+	"id": "qwen-209",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createDatabase, createMemoryDriver } from '@orkestrel/database'\nimport { integerShape, stringShape } from '@orkestrel/contract'\n\nconst users = createDatabase({\n\tdriver: createMemoryDriver(),\n\ttables: {\n\t\tusers: { id: stringShape(), age: integerShape(), role: stringShape() },\n\t},\n}).table('users')\n\nconst cursor = await users.cursor()\nwhile (!cursor.done) {\n\tif (cursor.value && cursor.value.age < 18) await cursor.remove()\n\telse await cursor.update({ role: 'member' })\n\tawait cursor.next()\n}\ncursor.close()"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

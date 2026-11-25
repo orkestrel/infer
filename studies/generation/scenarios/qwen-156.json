@@ -1,0 +1,15 @@
+{
+	"id": "qwen-156",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name          | Kind      | Signature                                               | Summary                                                                                                                                                                                                                                                                                                                                                                          |\n| ------------- | --------- | ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |\n| `KeyEvent`    | interface | `{ name?, sequence, ctrl, meta, shift }`                | Represents one decoded keypress — the TTY-agnostic representation of a single key, the output of `parseKey`. A driver reads `name` and the modifier flags to decide its transition; `sequence` is preserved so a printable character round-trips and an unknown escape is never lost.                                                                                            |\n| `parseKey`    | function  | `(input: string \\| Uint8Array) => KeyEvent`             | Decodes one keypress's bytes into a `KeyEvent` — total, never throws. A `Uint8Array` is read as UTF-8; the resulting string is matched against the known control bytes and the CRLF pair (`CONTROL_NAMES`) and escape sequences (`SEQUENCE_NAMES`), falling back to a single printable character. An unrecognized sequence carries no `name`, with the raw `sequence` preserved. |\n| `isPrintable` | function  | `(character: string) => boolean`                        | Checks whether a single character is printable — the fallback test `parseKey` applies after the control bytes and the escape sequences, so the C0 controls and DEL are excluded.                                                                                                                                                                                                 |\n| `editLine`    | function  | `(value: string, key: KeyEvent) => string \\| undefined` | Applies a single line-editing `KeyEvent` to a text buffer — the editing shared by input, password, and editor. A printable key appends its character; `backspace` drops the last character; `space` appends a space; ctrl-u clears the line; a key that edits nothing returns `undefined`.                                                                                       |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

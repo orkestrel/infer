@@ -1,0 +1,15 @@
+{
+	"id": "qwen-008",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The condition operators map to familiar SQL operators. The core engine evaluates each one over a residual; SQLite answers each natively on a flat declared column, and IndexedDB answers the conditions of one access path with a key range or a key list, under these same semantics:"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

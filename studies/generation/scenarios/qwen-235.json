@@ -1,0 +1,15 @@
+{
+	"id": "qwen-235",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { isOllamaError, verifyOllamaModels } from '@orkestrel/ollama/server'\n\nconst TAGS_DIGEST = '78a738cc751e89cba72bb1feabf70f30c31772eb81a89a66af94ecea90dc5d11'\nconst MANIFEST_DIGEST = '0645cd5db74c6b4e379efe781f6eada45759366e9123e2553a2b0801f81079f3'\nconst inventory = { models: [{ name: 'qwen3.5:2b-q4_K_M', digest: TAGS_DIGEST }] }\n\nverifyOllamaModels(inventory, [{ name: 'qwen3.5:2b-q4_K_M', digest: TAGS_DIGEST }]) // undefined — the digest matches\nlet mismatch: unknown\ntry {\n\tverifyOllamaModels(inventory, [{ name: 'qwen3.5:2b-q4_K_M', digest: MANIFEST_DIGEST }])\n} catch (error) {\n\tmismatch = error\n}\nisOllamaError(mismatch) && mismatch.code // 'model'\nisOllamaError(mismatch) && mismatch.context?.received // [TAGS_DIGEST] — the inventory's digest, not the manifest file's SHA-256"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

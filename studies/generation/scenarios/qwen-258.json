@@ -1,0 +1,15 @@
+{
+	"id": "qwen-258",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Flight board ✈: LH 442 → Boston ⏱ 14:05, AF 006 → New York ⏱ 14:20 ⚠ delayed, KL 611 → Chicago ⏱ 15:10, and gate B7 now"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

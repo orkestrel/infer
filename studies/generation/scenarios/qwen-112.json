@@ -1,0 +1,15 @@
+{
+	"id": "qwen-112",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Method      | Returns                                                                        | Summary                           |\n| ----------- | ------------------------------------------------------------------------------ | --------------------------------- |\n| `resources` | `MCPResourcePage` (or a promise of one)                                        | Reads one resource page.          |\n| `resource`  | `readonly MCPResourceContents[] \\| MCPInputResult \\| undefined` (or a promise) | Reads one concrete resource URI.  |\n| `templates` | `MCPResourceTemplatePage` (or a promise of one)                                | Reads one resource-template page. |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

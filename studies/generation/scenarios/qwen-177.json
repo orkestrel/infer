@@ -1,0 +1,15 @@
+{
+	"id": "qwen-177",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The package ships no native component, so the session detects executable replacement and a foreign listener instead of preventing them. The following list names each form and the limit it leaves."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

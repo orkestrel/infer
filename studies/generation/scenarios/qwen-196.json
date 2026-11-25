@@ -1,0 +1,15 @@
+{
+	"id": "qwen-196",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "   The digest is eight hex digits — 32 bits — so it is an identity for a working set, not a    cryptographic one. Read that as a birthday bound rather than a threshold: collisions become    likely in the tens of thousands of distinct briefs, around a 50% chance near 77,000, and    independent searches over this package's own builders hit their first pair at roughly    42,000 and 53,000. Those are draws from one distribution, not a limit — quoting either    as the safe size is the mistake, and an earlier revision of this paragraph quoted a single    measured index that overstated the safe scale by more than an order of magnitude."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

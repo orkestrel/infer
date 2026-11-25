@@ -1,0 +1,15 @@
+{
+	"id": "qwen-184",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "These patterns follow the layered arc — author, validate, and run a definition; then control a live run; then the execution substrate the engine composes; then the consolidated practices."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

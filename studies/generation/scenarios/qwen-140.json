@@ -1,0 +1,15 @@
+{
+	"id": "qwen-140",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "El ayuntamiento anunció que las obras de la estación de metro se retrasarán varios meses porque encontraron restos arqueológicos que"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

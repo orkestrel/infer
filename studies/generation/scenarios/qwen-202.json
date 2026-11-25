@@ -1,0 +1,15 @@
+{
+	"id": "qwen-202",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import {\n\tisQueueConcurrency,\n\tisQueueRetries,\n\tisQueueSignal,\n\tisQueueTimeout,\n\tisStoredEntry,\n} from '@orkestrel/queue'\n\nisQueueConcurrency(4) // true\nisQueueRetries(2) // true\nisQueueTimeout(Infinity) // false\nisQueueSignal(new AbortController().signal) // true\nisStoredEntry({ id: 'job-1', input: 'task', attempts: 0 }) // true"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

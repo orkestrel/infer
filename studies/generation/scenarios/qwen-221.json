@@ -1,0 +1,15 @@
+{
+	"id": "qwen-221",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "À la fin de la réunion, le directeur a précisé que les congés d’été devraient être déposés avant la"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

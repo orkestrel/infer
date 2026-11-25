@@ -1,0 +1,15 @@
+{
+	"id": "qwen-250",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The qualifier may stop after an unscoped restriction because no later finding can be more severe. It must not stop after a referral if later passes can still establish an ineligible restriction."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

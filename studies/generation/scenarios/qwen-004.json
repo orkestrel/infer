@@ -1,0 +1,15 @@
+{
+	"id": "qwen-004",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "// bail: false (default) — failures are data. Every phase runs to the end; the workflow completes.\nconst graceful = await runner.execute(definition) // a failed leaf is recorded; status === 'completed'\n\n// bail: true — the database-transaction halt. The first failure aborts in-flight siblings\n// (their controller.signal fires) and skips the remaining tasks / phases; status === 'failed'.\nconst transactional = await runner.execute(definition, { bail: true })"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

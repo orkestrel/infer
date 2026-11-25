@@ -1,0 +1,15 @@
+{
+	"id": "qwen-291",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name               | Kind  | Signature                      | Summary                                                                                                                                                                                                                                                                                                                               |\n| ------------------ | ----- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |\n| `NodeScheduler`    | class | `new () => SchedulerInterface` | Implements the Node `SchedulerInterface` — the server-native cooperative-yield backend whose `yield` waits on `setImmediate` and whose abort rejects with the caller's own reason. A `priority` hint is accepted and does nothing, because Node has no priority primitive.                                                            |\n| `BrowserScheduler` | class | `new () => SchedulerInterface` | Implements the browser `SchedulerInterface` — the browser-native cooperative-yield backend built on the Prioritized Task Scheduling API (`scheduler.postTask`) at the mapped priority, falling back to a zero-delay macrotask where it is absent, and rejecting an aborted wait with the caller's own reason.                         |\n| `FrameScheduler`   | class | `new () => SchedulerInterface` | Implements the frame-aligned `SchedulerInterface` — a browser cooperative-yield backend whose `yield` resumes before the next paint through `requestAnimationFrame`, rejecting an aborted wait with the caller's own reason. A `priority` hint is accepted and does nothing.                                                          |\n| `IdleScheduler`    | class | `new () => SchedulerInterface` | Implements the idle-time `SchedulerInterface` — a browser cooperative-yield backend whose `yield` resumes when the host is idle through `requestIdleCallback`, falling back to a zero-delay macrotask where it is absent, and rejecting an aborted wait with the caller's own reason. A `priority` hint is accepted and does nothing. |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

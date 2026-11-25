@@ -1,0 +1,15 @@
+{
+	"id": "qwen-267",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Chaque année, le festival de théâtre d’Avignon transforme la ville entière en une immense scène où les comédiens"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

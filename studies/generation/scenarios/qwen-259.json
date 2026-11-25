@@ -1,0 +1,15 @@
+{
+	"id": "qwen-259",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import type { Blueprint, Snapshot } from '@orkestrel/scaffold'\nimport { Compiler } from '@orkestrel/scaffold'\n\ndeclare const blueprint: Blueprint\ndeclare const current: Snapshot\n\nconst compiler = new Compiler()\nconst audit = compiler.audit(blueprint, current)\n\naudit.findings.filter(({ drift }) => drift !== 'aligned')\ncompiler.destroy()"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

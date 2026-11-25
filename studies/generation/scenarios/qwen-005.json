@@ -1,0 +1,15 @@
+{
+	"id": "qwen-005",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Nagyapám minden reggel kisétál a kertbe, megöntözi a paprikát és a paradicsomot, majd leül a diófa alá, hogy"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "qwen-310",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "In der Werkstatt roch es nach frisch gehobeltem Holz, während der Tischler die letzten Dübel in die Rückwand des Schranks"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "qwen-126",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Recipe card 🍰: preheat to 180 °C, whisk 3 🥚 with 150 g sugar, fold in the flour, then bake for about"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

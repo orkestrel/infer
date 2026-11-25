@@ -1,0 +1,15 @@
+{
+	"id": "qwen-154",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Method    | Returns         | Summary                                                                                                                                          |\n| --------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |\n| `release` | `void`          | Ends this exact lease once; a repeat call, and a call after loss or teardown took ownership, are no-ops. Other leases on the record remain live. |\n| `destroy` | `Promise<void>` | Destroys this exact record for every co-holder and invalidates their leases; a repeat call, and a call after release, are no-ops.                |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

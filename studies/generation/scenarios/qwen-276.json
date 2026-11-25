@@ -1,0 +1,15 @@
+{
+	"id": "qwen-276",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "What a workspace holds is equally open. Files a program generated, documents fetched from elsewhere, a scratch space that never becomes anything — the map does not care, because nothing here reaches outside the process to check."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

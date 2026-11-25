@@ -1,0 +1,15 @@
+{
+	"id": "qwen-091",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "<|im_start|>user\nWhy does bread rise when it bakes?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

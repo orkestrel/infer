@@ -1,0 +1,15 @@
+{
+	"id": "qwen-307",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "På Bornholm kan man cykle fra by til by langs kysten, spise røgede sild på havnen og se de runde kirker, som blev bygget for"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

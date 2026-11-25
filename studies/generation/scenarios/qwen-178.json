@@ -1,0 +1,15 @@
+{
+	"id": "qwen-178",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Construct the resolver over a caller-owned handle map, a driver registry, and a definition store, then drive its cache calls and resolve a database by id:"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

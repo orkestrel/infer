@@ -1,0 +1,15 @@
+{
+	"id": "qwen-129",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Logic table: p ∧ q is true only when both hold, p ∨ q when at least one does, ¬p flips p, and p → q is false only if"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

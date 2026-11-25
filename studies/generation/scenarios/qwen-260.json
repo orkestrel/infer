@@ -1,0 +1,15 @@
+{
+	"id": "qwen-260",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Compute: 125 + 838 = 963\nCompute: 795 + 723 ="
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

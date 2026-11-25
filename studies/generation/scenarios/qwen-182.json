@@ -1,0 +1,15 @@
+{
+	"id": "qwen-182",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Survivor                | What consumes it after the layer is deleted                                                                                                                                                   |\n| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |\n| `inferEra`              | Nothing inside `src`. It is the published era helper, and it reads `isMCPModernVersion` then `isMCPLegacyVersion` rather than restating either set.                                           |\n| `inferRequestEra`       | `MCPServer`'s `request` event and the HTTP ingress in `src/server/handlers.ts` — both report or route on the era a request's own structure selects, and neither reads a revision set.         |\n| `isInitializeRequest`   | Legacy server ingress: `src/server/middlewares.ts` mints and validates a session from it, and `src/server/inferers.ts` exempts a headerless `initialize` from the header demand.              |\n| `isPingRequest`         | Legacy server ingress: admits an id-bearing, non-modern ping without a protocol or session header.                                                                                            |\n| `MCPLegacyResult`       | The unstamped result arm of `JSONRPCResponse` in `src/core/types.ts`, its guard `isMCPLegacyResult`, and the decorator's projection.                                                          |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

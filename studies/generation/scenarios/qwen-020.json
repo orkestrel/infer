@@ -1,0 +1,15 @@
+{
+	"id": "qwen-020",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name                | Kind      | Signature                                                                                                                                                                              | Summary                                                                               |\n| ------------------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |\n| `Stage`             | type      | `(typeof PROBE_STAGES)[number]`                                                                                                                                                        | Names an inspection a claim passes through, derived from `PROBE_STAGES`.              |\n| `Draft`             | interface | `{ path, text }`                                                                                                                                                                       | Carries one proposed file's location and its contents.                                |\n| `Case`              | interface | `{ files, test }`                                                                                                                                                                      | Carries the candidate drafts a claim asserts about and the test that exercises them.  |\n| `Control`           | interface | `{ stage, reason }`                                                                                                                                                                    | Extends a case with the stage it must fail at and the reason it must fail there.      |\n| `Claim`             | interface | `{ project, case, control }`                                                                                                                                                           | Carries everything the service needs to produce one verdict.                          |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

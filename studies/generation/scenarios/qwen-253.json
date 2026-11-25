@@ -1,0 +1,15 @@
+{
+	"id": "qwen-253",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name                      | Kind  | Signature                    | Summary                                                                                                |\n| ------------------------- | ----- | ---------------------------- | ------------------------------------------------------------------------------------------------------ |\n| `aggregateResultContract` | const | `ContractInterface<unknown>` | Publishes an `AggregateResult`'s JSON projection as a contract, read through `projectAggregateResult`. |\n| `programResultContract`   | const | `ContractInterface<unknown>` | Publishes a `ProgramResult`'s JSON projection as a contract, read through `projectProgramResult`.      |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

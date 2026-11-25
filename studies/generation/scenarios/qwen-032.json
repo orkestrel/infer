@@ -1,0 +1,15 @@
+{
+	"id": "qwen-032",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import type { CSRFState, SessionState } from '@orkestrel/middleware'\n\ndeclare const context: { readonly url: URL; readonly state: SessionState & CSRFState }\ncontext.state.control?.regenerate() // after a login check passes\nconst response = Response.redirect(new URL('/account', context.url), 303)"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

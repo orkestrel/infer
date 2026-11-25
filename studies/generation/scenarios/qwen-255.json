@@ -1,0 +1,15 @@
+{
+	"id": "qwen-255",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createPool } from '@orkestrel/pool'\n\nconst pool = createPool<Connection>({\n\tcreate: () => connect(),\n\tdestroy: (connection) => connection.close(),\n\tvalidate: (connection) => connection.alive,\n\tmax: 8,\n})\n\nconst token = await pool.acquire()\ntry {\n\tawait token.value.query('select 1')\n} finally {\n\ttoken.release()\n}"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

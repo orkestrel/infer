@@ -1,0 +1,15 @@
+{
+	"id": "qwen-279",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "La settimana scorsa il nostro treno si è fermato in galleria per quasi un’ora, e un passeggero ha cominciato a raccontare barzellette per"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

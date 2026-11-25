@@ -1,0 +1,15 @@
+{
+	"id": "qwen-304",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name             | Kind     | Signature                                                                                                    | Summary                                                                                                                                                                                                                                                                          |\n| ---------------- | -------- | ------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |\n| `ToolboxError`   | class    | `new (code: ToolboxErrorCode, message: string, context?: Readonly<Record<string, unknown>>) => ToolboxError` | Represents a package-owned tool-call failure: malformed input or unresolved configuration (`TOOL`), delegation depth/cycle rejection (`DEPTH`), prompt failure (`DEADLOCK` / `EXPIRE` / `ANSWER`), or a translated upstream database/relation failure (`DATABASE` / `RELATION`). |\n| `isToolboxError` | function | `(value: unknown) => value is ToolboxError`                                                                  | Narrows an unknown caught value to a `ToolboxError`.                                                                                                                                                                                                                             |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

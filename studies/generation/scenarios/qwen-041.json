@@ -1,0 +1,15 @@
+{
+	"id": "qwen-041",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "const runner = createRunner<Job, Output>({\n\tconcurrency: 4,\n\thandler: (controller) => compile(controller.input, controller.signal),\n})\nconst run = runner.execute(jobs)\n\n// The first unit to throw (after its retries) aborts the rest and rejects the run; an\n// external abort does the same.\nconst aborting = runner.abort(new Error('shutting down'))\nawait run.catch((error) => report(error))\nawait aborting\n\n// Tear the runner down when it's no longer needed — abort plus stop the backing queue.\n// Idempotent: a second `destroy()` is a no-op.\nawait runner.destroy()"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

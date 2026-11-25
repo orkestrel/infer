@@ -1,0 +1,15 @@
+{
+	"id": "qwen-194",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { Probe } from '@orkestrel/probe/server'\n\nconst probe = new Probe({ workspace: process.cwd(), warm: 90_000 })\nawait probe.start()\nawait probe.destroy()"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

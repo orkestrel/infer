@@ -1,0 +1,15 @@
+{
+	"id": "qwen-010",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Rich-content guards require exact finite JSON metadata, standard padded base64, nonnegative integer resource sizes, and accept an embedded resource that satisfies both the text and blob alternatives."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "qwen-165",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Invoice 6235: 8 items at $48.97 each, subtotal $"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

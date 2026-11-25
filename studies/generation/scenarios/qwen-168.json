@@ -1,0 +1,15 @@
+{
+	"id": "qwen-168",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import {\n\tcreateDatabaseWorkflowStore,\n\tcreateMemoryWorkflowStore,\n\tcreateWorkflow,\n\tcreateRestoredWorkflow,\n} from '@orkestrel/workflow'\nimport { createMemoryDriver } from '@orkestrel/database'\n\n// The zero-plumbing default (a plain Map) — or the driver-pluggable twin (one opaque JSON column):\nconst store = createMemoryWorkflowStore()\n// const store = createDatabaseWorkflowStore(createMemoryDriver()) // pass a JSON / SQLite / IndexedDB driver for durability\nconst workflow = createWorkflow(definition)\n\nawait store.set(workflow.snapshot()) // persist the run state under its own id\n// …later, in another turn / process …\nconst snapshot = await store.get(definition.id) // the persisted snapshot, or undefined if absent\nconst restored = snapshot && createRestoredWorkflow(snapshot, { functions }) // exact live state\nawait store.delete(definition.id) // drop it (an absent id is a no-op)"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

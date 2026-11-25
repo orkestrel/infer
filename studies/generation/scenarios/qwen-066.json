@@ -1,0 +1,15 @@
+{
+	"id": "qwen-066",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Each maintenance record keeps the exact bytes it sent and received, so you can check a reply after the session ends without trusting a reparsed copy. The reply in the following fence is the one the 0.40.8 runner returned to the 2026-10-23 unload."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

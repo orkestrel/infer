@@ -1,0 +1,15 @@
+{
+	"id": "qwen-195",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Music notation: the key signature has two ♯, the melody starts on ♩ = 96, and a ♭ appears only in bar"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

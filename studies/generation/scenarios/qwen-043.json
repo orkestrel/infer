@@ -1,0 +1,15 @@
+{
+	"id": "qwen-043",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Mi tía prepara la paella los domingos con azafrán, judías verdes y conejo, y asegura que el secreto está en no remover el arroz"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

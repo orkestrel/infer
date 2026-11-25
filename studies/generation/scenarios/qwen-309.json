@@ -1,0 +1,15 @@
+{
+	"id": "qwen-309",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Exchange desk: ₩10,000 ≈ ₪27, ₹1,000 ≈ ฿420, ₴500 ≈ ₺400, and the rate for ₦ was posted as"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

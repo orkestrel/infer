@@ -1,0 +1,15 @@
+{
+	"id": "qwen-107",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Method      | Returns                                   | Summary                                                                                                                                                                                                                              |\n| ----------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |\n| `workflow`  | `WorkflowInterface \\| undefined`          | Looks up one registered workflow by its `id`.                                                                                                                                                                                        |\n| `workflows` | `readonly WorkflowInterface[]`            | Lists the registered workflows in insertion order.                                                                                                                                                                                   |\n| `add`       | `WorkflowInterface`                       | Mints a live `WorkflowInterface` from `definition` (through `createWorkflow`, flowing this manager's `functions` registry in) and registers it under `definition.id`, overwriting an already-registered id.                          |\n| `open`      | `Promise<WorkflowInterface \\| undefined>` | Resolves a workflow by id — from the registry when it holds one, otherwise hydrated from the optional `WorkflowStoreInterface` (`store`) and runnable, because this manager's `functions` registry is threaded into the rehydration. |\n| `save`      | `Promise<boolean>`                        | Persists a registered workflow's `WorkflowInterface.snapshot` to the optional `WorkflowStoreInterface` (`store`).                                                                                                                    |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

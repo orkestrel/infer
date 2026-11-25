@@ -1,0 +1,15 @@
+{
+	"id": "qwen-158",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name         | Kind     | Signature                                                                                            | Summary                                                                                                                                                           |\n| ------------ | -------- | ---------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |\n| `MSGError`   | class    | `new (code: MSGErrorCode, message: string, context?: Readonly<Record<string, unknown>>) => MSGError` | Represents an error thrown or returned by the MSG/EML parsing and burning surfaces, carrying a machine-readable `MSGErrorCode` and optional structured `context`. |\n| `isMSGError` | function | `(value: unknown) => value is MSGError`                                                              | Narrows an unknown caught (or `Failure.error`) value to an `MSGError`.                                                                                            |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

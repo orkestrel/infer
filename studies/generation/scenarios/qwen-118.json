@@ -1,0 +1,15 @@
+{
+	"id": "qwen-118",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Antes de salir de excursión por los Picos de Europa, conviene revisar la previsión del tiempo y avisar a alguien de la"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

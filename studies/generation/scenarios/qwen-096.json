@@ -1,0 +1,15 @@
+{
+	"id": "qwen-096",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Pour réparer une crevaison à vélo, retirez d’abord la roue, puis dégagez le pneu à l’aide de deux démonte-pneus en"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

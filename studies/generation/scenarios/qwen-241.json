@@ -1,0 +1,15 @@
+{
+	"id": "qwen-241",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "La sfârșitul săptămânii vom merge la târgul de meșteșugari din Sibiu, unde se vând oale de lut, țesături și"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

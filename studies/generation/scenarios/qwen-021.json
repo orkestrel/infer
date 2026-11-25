@@ -1,0 +1,15 @@
+{
+	"id": "qwen-021",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The scaled-integer fix carries the same chain as an exact rational (numerator over denominator) instead of folding a float at every step, and divides + rounds only once at the very end:"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

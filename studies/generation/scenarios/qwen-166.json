@@ -1,0 +1,15 @@
+{
+	"id": "qwen-166",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Dans le grenier de la vieille maison, nous avons découvert une malle remplie de lettres jaunies que personne n’avait"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

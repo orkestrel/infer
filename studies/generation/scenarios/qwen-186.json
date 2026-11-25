@@ -1,0 +1,15 @@
+{
+	"id": "qwen-186",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Ở Đà Lạt, buổi sáng trời se lạnh, người bán sữa đậu nành nóng đứng ở góc chợ và du khách co ro trong áo len chờ"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

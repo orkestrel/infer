@@ -1,0 +1,15 @@
+{
+	"id": "qwen-012",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createWorkspaceTool } from '@orkestrel/toolbox'\nimport { createMemoryWorkspaceStore } from '@orkestrel/workspace'\nimport { createToolManager } from '@orkestrel/tool'\n\nconst store = createMemoryWorkspaceStore()\nconst tool = createWorkspaceTool({ store }) // builds a fresh manager over `store`\n\nconst tools = createToolManager()\ntools.add(tool)\n\nawait tools.execute({\n\tid: 'w1',\n\tname: 'workspace',\n\targuments: { operation: 'write', path: 'notes.txt', content: 'hello' },\n})\nconst read = await tools.execute({\n\tid: 'w2',\n\tname: 'workspace',\n\targuments: { operation: 'read', path: 'notes.txt' },\n})\nread.value // 'hello'"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

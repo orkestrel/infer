@@ -1,0 +1,15 @@
+{
+	"id": "qwen-009",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Annem her bayram öncesi evde baklava açar; yufkaları incecik yapar, aralarına bol ceviz serper ve şerbeti"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

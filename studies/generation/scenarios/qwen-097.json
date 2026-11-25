@@ -1,0 +1,15 @@
+{
+	"id": "qwen-097",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "const queue = createQueue<Job, Output>({\n\ttimeout: 2_000, // each attempt is bounded to 2s; a timeout counts as a failed attempt\n\tretries: 1,\n\thandler: (job, { signal }) => run(job, signal), // honour `signal` to stop early\n})"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

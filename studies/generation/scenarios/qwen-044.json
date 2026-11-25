@@ -1,0 +1,15 @@
+{
+	"id": "qwen-044",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "// The runner-level retries / timeout are the defaults; `entries` overrides them per unit\n// (its result is a RunnerEntryOptions — { retries?, timeout? }). An omitted field falls back.\nconst runner = createRunner<Job, Output>({\n\tretries: 0, // the default for every unit…\n\thandler: (controller) => compile(controller.input, controller.signal),\n\tentries: (job) => (job.flaky ? { retries: 3 } : {}), // …overridden per input\n})"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

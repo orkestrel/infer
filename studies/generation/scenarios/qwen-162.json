@@ -1,0 +1,15 @@
+{
+	"id": "qwen-162",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Method    | Summary                                                                       |\n| --------- | ----------------------------------------------------------------------------- |\n| `compile` | Compiles a blueprint into a plan through the draft, gate, and pin stages.     |\n| `audit`   | Compiles a blueprint and compares its plan to a target's current content.     |\n| `destroy` | Tears the compiler down. Every later call throws, and teardown is idempotent. |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

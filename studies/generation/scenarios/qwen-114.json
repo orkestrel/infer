@@ -1,0 +1,15 @@
+{
+	"id": "qwen-114",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Si vous cherchez un cadeau original pour un passionné d’astronomie, une carte du ciel personnalisée à la date de sa"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

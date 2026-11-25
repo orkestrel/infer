@@ -1,0 +1,15 @@
+{
+	"id": "qwen-026",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Method   | Returns                                    | Summary                                                                                                      |\n| -------- | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------ |\n| `get`    | `Promise<DatabaseDefinition \\| undefined>` | Resolves the persisted definition for `id`, narrowing the opaque JSON column back to a `DatabaseDefinition`. |\n| `set`    | `Promise<void>`                            | Inserts or replaces a definition under its own `id` — the written row is `{ id, definition }`.               |\n| `delete` | `Promise<void>`                            | Drops the definition stored under `id`.                                                                      |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

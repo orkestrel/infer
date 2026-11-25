@@ -1,0 +1,15 @@
+{
+	"id": "qwen-002",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Yeni kütüphane binası gelecek ay açılacak; içinde sessiz çalışma odaları, çocuklar için bir okuma köşesi ve küçük bir"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

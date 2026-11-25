@@ -1,0 +1,15 @@
+{
+	"id": "qwen-103",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Plain-data constructors for the declarative definition vocabulary — no lifecycle, no emitter, no identity. Reach for the entity factories earlier when you need a working instance instead."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

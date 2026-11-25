@@ -1,0 +1,15 @@
+{
+	"id": "qwen-213",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Durante la Semana Santa en Zamora, las cofradías recorren el casco antiguo en silencio, y miles de personas se agolpan en las aceras para"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

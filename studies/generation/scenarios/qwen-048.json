@@ -1,0 +1,15 @@
+{
+	"id": "qwen-048",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Le boulanger du village se lève bien avant l’aube pour pétrir la pâte, car les premiers clients arrivent dès que"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "qwen-244",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Perché il caffè venga bene con la moka, bisogna riempire la caldaia fino alla valvola, non pressare la polvere e abbassare la fiamma non appena"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

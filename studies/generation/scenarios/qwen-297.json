@@ -1,0 +1,15 @@
+{
+	"id": "qwen-297",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { resolveRelation, hasThrough } from '@orkestrel/relation'\n\nconst resolved = resolveRelation('reps', hasThrough('accountReps', 'accountId', 'repId'))\nif (resolved.relationship === 'through') {\n\tresolved.through // 'accountReps' — a required string on this arm\n\tresolved.source // 'accountId'\n\tresolved.target // 'repId'\n}"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

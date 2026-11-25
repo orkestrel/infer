@@ -1,0 +1,15 @@
+{
+	"id": "qwen-271",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Method  | Returns | Summary                                                                                                                                                                                                                                                                                   |\n| ------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |\n| `start` | `void`  | Arms the pump: subscribes to `input` and dispatches every complete line through the bound `MCPDispatcherInterface`, writing each defined response back to `output`. The pump arms once, so a repeated call attaches nothing further and an inbound request still draws exactly one reply. |\n| `stop`  | `void`  | Unbinds the pump and closes the transport: removes the listeners the `start` method put on `input` and `output`, rejects every pending write, and releases `input` so the process can exit. A repeated call does nothing.                                                                 |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "qwen-264",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "A minha irmã mudou-se para o Porto no mês passado e ainda não conseguiu desempacotar todas as caixas, porque"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "qwen-204",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "<|im_start|>system\nYou are a cheerful kitchen assistant.<|im_end|>\n<|im_start|>user\nSuggest a name for a neighborhood book club.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

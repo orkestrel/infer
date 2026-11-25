@@ -1,0 +1,15 @@
+{
+	"id": "qwen-233",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Overrides replace a drafted artifact's content whole. The gate checks each override against the blueprint's full draft before a group selection narrows the returned plan, so an override outside a selected group does not block that compile. An override that matches no artifact in the full draft, that targets a host-origin artifact, or that targets the manifest is a blocking question rather than a silent no-op."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

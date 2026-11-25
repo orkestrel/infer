@@ -1,0 +1,15 @@
+{
+	"id": "qwen-093",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "La rivière a débordé après trois jours de pluie incessante, si bien que les pompiers ont dû évacuer les riverains du quartier de la"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

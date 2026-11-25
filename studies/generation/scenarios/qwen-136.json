@@ -1,0 +1,15 @@
+{
+	"id": "qwen-136",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Der Förster erklärte den Kindern, dass ein umgestürzter Baum noch jahrzehntelang Käfern, Pilzen und Moosen als Lebensraum"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

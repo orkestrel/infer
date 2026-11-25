@@ -1,0 +1,15 @@
+{
+	"id": "qwen-164",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Both handles are minted per dispatch from values only the driving engine holds — the unit's abort, the attempt signal, the spawn callback — so the package keeps their classes internal and a handler receives one rather than building one."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

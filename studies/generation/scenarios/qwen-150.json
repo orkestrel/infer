@@ -1,0 +1,15 @@
+{
+	"id": "qwen-150",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Babička vždycky říkala, že dobrá svíčková se pozná podle omáčky, která musí být hladká, mírně nakyslá a"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

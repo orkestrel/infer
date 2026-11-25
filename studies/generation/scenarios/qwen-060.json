@@ -1,0 +1,15 @@
+{
+	"id": "qwen-060",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createWorkspace } from '@orkestrel/workspace'\n\nconst workspace = createWorkspace()\nworkspace.destroy()\nworkspace.write('silent.txt', 'still stored') // succeeds without delivering an event"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

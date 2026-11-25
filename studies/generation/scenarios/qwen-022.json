@@ -1,0 +1,15 @@
+{
+	"id": "qwen-022",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Para plantar un limonero en maceta se necesita un recipiente con buen drenaje, tierra rica en materia orgánica y un rincón soleado donde la"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

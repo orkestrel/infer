@@ -1,0 +1,15 @@
+{
+	"id": "qwen-072",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Depois da aula de natação, os miúdos pediram um gelado, mas a mãe lembrou-lhes que o jantar já estava quase pronto e que"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

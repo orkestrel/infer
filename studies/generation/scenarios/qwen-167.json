@@ -1,0 +1,15 @@
+{
+	"id": "qwen-167",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The multipart guard requires an Error subclass with its own identity brand, a declared code, a numeric status, and a context of the declared type. It accepts subclasses across package copies and refuses transparent proxies and plain objects."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

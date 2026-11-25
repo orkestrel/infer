@@ -1,0 +1,15 @@
+{
+	"id": "qwen-269",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "This example drives the registry directly: it subscribes, registers a tool, reads the registry back, runs one entry, releases the subscription, and unregisters by aborting the registration signal — which is WebMCP's own removal path."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

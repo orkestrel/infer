@@ -1,0 +1,15 @@
+{
+	"id": "qwen-286",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The definitions and results are published as shapes and contracts, so they reach an LLM, a tool, or MCP as JSON Schema with nothing translated."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

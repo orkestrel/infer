@@ -1,0 +1,15 @@
+{
+	"id": "qwen-106",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "A code span delimited by more than one backtick sits outside the compared form and travels untouched, as does a code span whose own text carries a backtick. The form spells every span with one backtick per side, so neither can be written back: a summary carrying either cannot converge, and the construct belongs in prose instead."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

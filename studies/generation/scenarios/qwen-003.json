@@ -1,0 +1,15 @@
+{
+	"id": "qwen-003",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Á Íslandi eru margir heitir pottar þar sem fólk hittist eftir vinnu, spjallar um veðrið og horfir á fjöllin þangað til"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

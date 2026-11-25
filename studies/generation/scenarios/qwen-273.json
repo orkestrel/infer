@@ -1,0 +1,15 @@
+{
+	"id": "qwen-273",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "¿Sabes si todavía quedan entradas para el concierto del viernes en el auditorio? Mi compañera quería ir, pero"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

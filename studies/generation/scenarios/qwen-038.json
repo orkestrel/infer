@@ -1,0 +1,15 @@
+{
+	"id": "qwen-038",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The fence wires the session battery to a header transport and an injected memory store, then rotates and ends the session through the control handle a downstream handler reads."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "qwen-061",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import {\n\tcreatePrompt,\n\tserializeDestroy,\n\tserializeExpire,\n\tserializePending,\n} from '@orkestrel/terminal'\n\nconst prompt = createPrompt()\nprompt.emitter.on('pending', (form) => {\n\twriteSSE(serializePending(form)) // { event: 'pending', data: '{...}', id: form.id }\n})\nprompt.emitter.on('expire', (id) => writeSSE(serializeExpire(id))) // { event: 'expire', data: '{\"id\":\"...\"}' }\nonTeardown(() => writeSSE(serializeDestroy())) // { event: 'destroy', data: '' }"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

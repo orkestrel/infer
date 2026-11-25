@@ -1,0 +1,15 @@
+{
+	"id": "qwen-143",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { isProviderError } from '@orkestrel/agent'\nimport { createOllama } from '@orkestrel/ollama'\n\nconst provider = createOllama({ model: 'qwen3.5:2b', options: { num_ctx: 2048 } })\nconst messages = [{ id: '1', role: 'user', content: 'Summarize the attached report.' }] as const\n\ntry {\n\tawait provider.generate(messages, new AbortController().signal)\n} catch (error) {\n\tif (isProviderError(error) && error.code === 'HTTP' && error.status === 400) {\n\t\tconsole.log(error.message) // the daemon's text, then the remedy when it names the context\n\t} else throw error\n}"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

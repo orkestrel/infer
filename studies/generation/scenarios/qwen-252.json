@@ -1,0 +1,15 @@
+{
+	"id": "qwen-252",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "No inverno, as ondas da Nazaré atingem alturas impressionantes, e surfistas do mundo inteiro reúnem-se junto ao farol à espera da"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "qwen-212",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "A fresh window takes the current maximum and duration. An active window retains its budget. Share a store when middleware instances must enforce the same quota."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

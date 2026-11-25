@@ -1,0 +1,15 @@
+{
+	"id": "qwen-163",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "När isen på sjön blir tillräckligt tjock brukar byborna ploga upp en bana för skridskoåkning, och på kvällarna tänder någon"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

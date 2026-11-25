@@ -1,0 +1,15 @@
+{
+	"id": "qwen-108",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Když jsme přijeli do Českého Krumlova, pršelo tak silně, že jsme se schovali v malé čajovně pod zámkem a čekali, až"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "qwen-272",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "A failed pass adds a synthetic referral impact. Operational failure is therefore fail-closed: a subject with incomplete eligibility evidence must not proceed to any downstream decision step."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

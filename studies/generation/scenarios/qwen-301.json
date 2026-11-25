@@ -1,0 +1,15 @@
+{
+	"id": "qwen-301",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Når nordlyset danser over fjellene i Tromsø, stopper folk ofte midt på gaten for å se, mens guidene forklarer at fargene skyldes"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

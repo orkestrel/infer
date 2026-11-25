@@ -1,0 +1,15 @@
+{
+	"id": "qwen-075",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name                       | Kind  | Signature | Summary                                                                  |\n| -------------------------- | ----- | --------- | ------------------------------------------------------------------------ |\n| `JSONRPC_PARSE_ERROR`      | const | `-32700`  | Identifies a payload that is not valid JSON, `-32700`.                   |\n| `JSONRPC_INVALID_REQUEST`  | const | `-32600`  | Identifies a payload that is not a valid JSON-RPC 2.0 request, `-32600`. |\n| `JSONRPC_METHOD_NOT_FOUND` | const | `-32601`  | Identifies a method the receiver does not provide, `-32601`.             |\n| `JSONRPC_INVALID_PARAMS`   | const | `-32602`  | Identifies invalid method parameters, `-32602`.                          |\n| `JSONRPC_INTERNAL_ERROR`   | const | `-32603`  | Identifies an internal receiver failure, `-32603`.                       |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

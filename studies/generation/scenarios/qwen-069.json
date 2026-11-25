@@ -1,0 +1,15 @@
+{
+	"id": "qwen-069",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createWorkflow, RunHolder, WorkflowExecution } from '@orkestrel/workflow'\n\nconst workflow = createWorkflow({ id: 'run', name: 'Run', phases: [] })\nconst execution = new WorkflowExecution()\ntry {\n\tconst signal = execution.start(\n\t\tworkflow,\n\t\tnew RunHolder(),\n\t\tundefined,\n\t\tundefined,\n\t\tundefined,\n\t\tundefined,\n\t)\n\texecution.advance()\n\texecution.cursor // 1\n\tsignal === workflow.signal // true\n} finally {\n\texecution.clear()\n}"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

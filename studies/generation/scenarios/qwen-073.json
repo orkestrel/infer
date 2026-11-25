@@ -1,0 +1,15 @@
+{
+	"id": "qwen-073",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import {\n\tcreateMCPClient,\n\tcreateMCPLegacy,\n\tcreateMCPLegacyClientTransport,\n\tcreateMCPServer,\n} from '@orkestrel/mcp'\nimport { createStdioClientTransport, createStdioServer } from '@orkestrel/mcp/server'\nimport { createToolManager } from '@orkestrel/tool'\n\nconst mcp = createMCPServer({\n\tidentity: { name: 'docs', version: '1.0.0' },\n\ttools: createToolManager(),\n})\n// An MCP client now connects over this process's stdio:\ncreateStdioServer(createMCPLegacy(mcp)).start() // answers `initialize` too; pass `mcp` alone for modern-only\n\n// A client spawns a stdio MCP server as a child process and drives it the same way:\nconst carrier = createStdioClientTransport({ command: 'node', args: ['./server.js'] })\nconst client = createMCPClient({ transport: createMCPLegacyClientTransport(carrier) })\nawait client.connect()\nclient.version // '2026-07-28' — the consumer-visible client stays modern\nconst tools = await client.tools()"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

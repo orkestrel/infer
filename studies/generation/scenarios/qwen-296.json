@@ -1,0 +1,15 @@
+{
+	"id": "qwen-296",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Ông ngoại tôi trồng một vườn xoài sau nhà, mỗi mùa trái chín ông lại hái từng giỏ để chia cho hàng xóm và"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

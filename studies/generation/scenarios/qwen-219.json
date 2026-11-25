@@ -1,0 +1,15 @@
+{
+	"id": "qwen-219",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createRunner } from '@orkestrel/workflow'\n\nconst runner = createRunner<Job, Output>({\n\tconcurrency: 4,\n\thandler: async (controller) => {\n\t\tfor (const child of discover(controller.input)) {\n\t\t\tvoid controller.spawn(child) // fan out a sibling unit through the same queue\n\t\t}\n\t\tconst work = compile(controller.input, controller.signal) // honour the signal\n\t\tawait Promise.race([work, controller.wait()]) // wait() parks until cancelled — never a timer\n\t\tif (overBudget(controller.input)) controller.abort(new Error('over budget')) // cancel this unit\n\t\treturn work\n\t},\n})"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

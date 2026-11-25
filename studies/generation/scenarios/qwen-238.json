@@ -1,0 +1,15 @@
+{
+	"id": "qwen-238",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Na Šumavě se v zimě udržují desítky kilometrů běžkařských tratí, po kterých se dá dojet až k pramenům řeky, kde"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

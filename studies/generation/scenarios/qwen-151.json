@@ -1,0 +1,15 @@
+{
+	"id": "qwen-151",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Vilniaus senamiestyje siauros gatvelės veda pro bažnyčias, kavines ir amatininkų dirbtuves, kur galima įsigyti gintaro papuošalų ir"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

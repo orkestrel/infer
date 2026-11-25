@@ -1,0 +1,15 @@
+{
+	"id": "qwen-180",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name                    | Kind     | Signature                                                                                                                                                          | Summary                                                                                                                                 |\n| ----------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |\n| `matchesFilledField`    | function | `(field: string, filled: readonly string[]) => boolean`                                                                                                            | Determines whether a field is filled by one of the given fields: itself, one above it, or one inside it.                                |\n| `collectRequiredFields` | function | `(shape: ContractShape, path?: readonly string[]) => readonly string[]`                                                                                            | Lists the fields a shape requires, each as its dot-joined path.                                                                         |\n| `scanNumbers`           | function | `(text: string) => readonly ReadNumber[]`                                                                                                                          | Reads every number in a text exactly, or says why it cannot.                                                                            |\n| `findUnclaimedNumbers`  | function | `(numbers: readonly ReadNumber[], entities: readonly Entity[]) => ReadonlyArray<number \\| string>`                                                                 | Finds the numbers no entity claimed.                                                                                                    |\n| `findAnchoredNumber`    | function | `(text: string, anchor: TextSpan, numbers: readonly TextSpan[], refused?: AnchorRefusalHandler) => { readonly index: number; readonly gap: number; } \\| undefined` | Finds the nearest directly linked number in an unnegated clause, refusing ties.                                                         |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

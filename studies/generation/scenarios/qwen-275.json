@@ -1,0 +1,15 @@
+{
+	"id": "qwen-275",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { inferTerminalCode } from '@orkestrel/toolbox'\nimport { TerminalError } from '@orkestrel/terminal'\n\ninferTerminalCode(new TerminalError('DEADLOCK', 'cycle')) // 'DEADLOCK'\ninferTerminalCode(new TerminalError('EXPIRE', 'timed out')) // 'EXPIRE'\ninferTerminalCode(new TerminalError('TARGET', 'unknown')) // 'TOOL'\ninferTerminalCode(new Error('not a terminal error')) // undefined"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

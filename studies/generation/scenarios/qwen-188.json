@@ -1,0 +1,15 @@
+{
+	"id": "qwen-188",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Method       | Returns         | Summary                                                                                                                                |\n| ------------ | --------------- | -------------------------------------------------------------------------------------------------------------------------------------- |\n| `connect`    | `Promise<void>` | Opens the stream and pumps it, queueing each received form for the local terminal; reconnects on the `delay` backoff.                  |\n| `disconnect` | `void`          | Stops the current connection and the reconnect loop. An active local render continues, and a later `connect()` can restart the stream. |\n| `destroy`    | `void`          | Tears the client down permanently — disconnects, drops the queue, abandons the active local form, and destroys the emitter.            |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "qwen-300",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "In het voorjaar staan de bollenvelden bij Lisse in volle bloei, en toeristen uit de hele wereld komen er één"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

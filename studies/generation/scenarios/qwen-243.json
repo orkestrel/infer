@@ -1,0 +1,15 @@
+{
+	"id": "qwen-243",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Mój wujek od lat zbiera stare zegary, a w jego pokoju słychać tyle tykania, że goście początkowo nie mogą"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "qwen-148",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name                       | Kind     | Signature                                                                        | Summary                                                                                       |\n| -------------------------- | -------- | -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |\n| `toolAnnotationsToWebMCP`  | function | `(annotations: ToolAnnotations) => WebMCPAnnotations`                            | Projects domain tool annotations onto WebMCP registry hints without inventing defaults.       |\n| `webMCPAnnotationsToTool`  | function | `(annotations: WebMCPAnnotations) => ToolAnnotations`                            | Projects WebMCP registry hints onto domain tool annotations without inventing defaults.       |\n| `toolToWebMCP`             | function | `(definition: ToolDefinition) => WebMCPDescriptor \\| undefined`                  | Projects one advertised tool definition onto the WebMCP descriptor a registration carries.    |\n| `describeWebMCPTool`       | function | `(manager: ToolManagerInterface, name: string) => WebMCPDescriptor \\| undefined` | Projects the descriptor a registry advertises for one tool name, or reports that it has none. |\n| `webMCPToTool`             | function | `(registered: WebMCPRegisteredTool) => ToolDefinition`                           | Projects one registered WebMCP tool onto the tool definition an adopted tool advertises.      |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

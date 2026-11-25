@@ -1,0 +1,15 @@
+{
+	"id": "qwen-119",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "På midsommarafton samlas familjen runt den lövade stången, barnen binder blomsterkransar och de vuxna dukar fram sill, färskpotatis och"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

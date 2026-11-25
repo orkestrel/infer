@@ -1,0 +1,15 @@
+{
+	"id": "qwen-070",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Unsere Nachbarin züchtet seit vielen Jahren Rosen, und im Juni duftet ihr ganzer Vorgarten so stark, dass Spaziergänger stehen bleiben, um die Blüten zu"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

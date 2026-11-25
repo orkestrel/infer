@@ -1,0 +1,15 @@
+{
+	"id": "qwen-185",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Munții Apuseni ascund peșteri spectaculoase, cascade și sate izolate unde oamenii încă păstrează obiceiuri vechi, precum"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

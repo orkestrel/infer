@@ -1,0 +1,15 @@
+{
+	"id": "qwen-079",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "npm run format\nnpm run lint\nnpm run check\nnpm run build\nnpm run test:src:core"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

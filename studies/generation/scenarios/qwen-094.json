@@ -1,0 +1,15 @@
+{
+	"id": "qwen-094",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Syksyisin metsät täyttyvät mustikoiden ja puolukoiden poimijoista, jotka lähtevät liikkeelle jo aamuhämärissä, sillä parhaat paikat"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

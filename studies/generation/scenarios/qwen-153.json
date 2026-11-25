@@ -1,0 +1,15 @@
+{
+	"id": "qwen-153",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name                   | Kind     | Signature                                                 | Summary                                                                                                             |\n| ---------------------- | -------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |\n| `formatIssue`          | function | `(issue: Issue) => string`                                | Renders one tool message as a single line an agent can classify and locate.                                         |\n| `formatStageResult`    | function | `(result: StageResult) => string`                         | Renders one stage's outcome as its summary line followed by every message it reported.                              |\n| `formatProof`          | function | `(verdict: Verdict) => string`                            | Renders the closing line a rendered verdict ends with: the receipt it earned, or its absence.                       |\n| `formatReceipt`        | function | `(verdict: Verdict) => string`                            | Renders the smallest text a verdict can travel as: what it judged, and how it ended.                                |\n| `formatVerdict`        | function | `(verdict: Verdict) => string`                            | Renders a whole verdict as the text an agent reads.                                                                 |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

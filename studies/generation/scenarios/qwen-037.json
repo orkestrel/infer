@@ -1,0 +1,15 @@
+{
+	"id": "qwen-037",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "9 x 2 = 18\n9 x 3 = 27\n9 x 4 = 36\n9 x 5 = 45\n9 x 6 ="
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

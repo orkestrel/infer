@@ -1,0 +1,15 @@
+{
+	"id": "qwen-214",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "A la plaça del Mercadal, els diumenges al matí s’hi apleguen pagesos que venen mel, formatge i embotits, mentre la gent gran"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

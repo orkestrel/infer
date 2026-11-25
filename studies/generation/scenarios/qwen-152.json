@@ -1,0 +1,15 @@
+{
+	"id": "qwen-152",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name           | Kind     | Signature                                                                                                | Summary                                             |\n| -------------- | -------- | -------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |\n| `BriefError`   | class    | `new (code: BriefErrorCode, message: string, context?: Readonly<Record<string, unknown>>) => BriefError` | Represents the one error class this package throws. |\n| `isBriefError` | function | `(value: unknown) => value is BriefError`                                                                | Narrows a caught value to a `BriefError`.           |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

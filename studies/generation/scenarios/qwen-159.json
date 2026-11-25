@@ -1,0 +1,15 @@
+{
+	"id": "qwen-159",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name                  | Kind     | Signature             | Summary                                               |\n| --------------------- | -------- | --------------------- | ----------------------------------------------------- |\n| `readNumberShape`     | const    | `ContractShape`       | Describes a number `scanNumbers` read.                |\n| `interpretationShape` | const    | `ContractShape`       | Describes an `Interpretation` in its JSON projection. |\n| `stageFailureShape`   | const    | `ContractShape`       | Describes a `StageFailure`.                           |\n| `stageRecordShape`    | const    | `ContractShape`       | Describes a `StageRecord` in its JSON projection.     |\n| `fieldMappingShape`   | const    | `ContractShape`       | Describes a `FieldMapping` in its JSON projection.    |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

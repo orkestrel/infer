@@ -1,0 +1,15 @@
+{
+	"id": "qwen-290",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Conversion notes: 1 µm = 10⁻⁶ m, 1 Å = 10⁻¹⁰ m, 1 ly ≈ 9.46 × 10¹⁵ m, and a nanometre is"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

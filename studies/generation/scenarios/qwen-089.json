@@ -1,0 +1,15 @@
+{
+	"id": "qwen-089",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "A Balaton partján nyaranta zsúfolásig megtelnek a strandok, és a gyerekek lángost majszolva figyelik, ahogy a vitorlások"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

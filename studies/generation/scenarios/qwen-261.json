@@ -1,0 +1,15 @@
+{
+	"id": "qwen-261",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Pet census 🐾: 🐶 14, 🐱 22, 🐰 3, 🐢 2, 🦜 1, and the new arrivals this month include a very shy"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

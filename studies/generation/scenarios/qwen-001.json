@@ -1,0 +1,15 @@
+{
+	"id": "qwen-001",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Matrix rule: (AB)ᵀ = BᵀAᵀ, det(AB) = det(A)·det(B), and if det(A) ≠ 0 then A⁻¹ exists, which means"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

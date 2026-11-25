@@ -1,0 +1,15 @@
+{
+	"id": "qwen-207",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "That is the whole of the common case. The following sections add one capability at a time — the envelope arms, the method seam, the resource / prompt / completion ports and the adapters that fit an existing registry behind one, subscriptions, elicitation, input bounds, the duplex port, and the removable legacy layer — then the reference tables for the core, then one section per transport."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

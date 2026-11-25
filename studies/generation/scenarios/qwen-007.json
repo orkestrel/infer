@@ -1,0 +1,15 @@
+{
+	"id": "qwen-007",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Karadeniz yaylalarında sabahları vadiyi kaplayan sis öğleye doğru dağılır, ve çobanlar sürülerini yeşil otlaklara götürürken"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

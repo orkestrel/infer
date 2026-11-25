@@ -1,0 +1,15 @@
+{
+	"id": "qwen-087",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createDatabase, createMemoryDriver } from '@orkestrel/database'\nimport { stringShape } from '@orkestrel/contract'\n\nconst db = createDatabase({\n\tdriver: createMemoryDriver(),\n\ttables: { users: { id: stringShape() } },\n})\nawait db.open() // connects immediately — table() calls after this never wait on it"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

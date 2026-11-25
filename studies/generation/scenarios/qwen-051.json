@@ -1,0 +1,15 @@
+{
+	"id": "qwen-051",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Bevor Sie den Mietvertrag unterschreiben, sollten Sie prüfen, ob die Nebenkosten für Wasser, Heizung und Müllabfuhr bereits"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

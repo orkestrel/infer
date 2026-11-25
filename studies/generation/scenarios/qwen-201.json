@@ -1,0 +1,15 @@
+{
+	"id": "qwen-201",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The guard recognizes the shared brand across package copies, accepts subclasses, and refuses transparent proxies and unbranded look-alikes. It accepts class and callable contexts that satisfy the declared context type."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

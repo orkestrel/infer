@@ -1,0 +1,15 @@
+{
+	"id": "qwen-135",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "A biblioteca do bairro vai passar a abrir aos sábados de manhã, para que quem trabalha durante a semana possa requisitar livros e"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "qwen-054",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Die Ärztin riet meinem Vater, seinen Blutdruck regelmäßig zu überprüfen, weniger Kaffee zu trinken und sich häufiger an der frischen"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

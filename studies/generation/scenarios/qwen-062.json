@@ -1,0 +1,15 @@
+{
+	"id": "qwen-062",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Mio nonno coltivava un piccolo orto dietro casa e diceva sempre che i pomodori più saporiti sono quelli che maturano al sole, senza che nessuno li"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "qwen-206",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Everything in the following list is intentionally absent, with its reason. A capability named here is not a defect and not a roadmap entry: it is a decision, and the guide states it so a consumer can plan around it instead of discovering it."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

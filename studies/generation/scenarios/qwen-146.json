@@ -1,0 +1,15 @@
+{
+	"id": "qwen-146",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Release log: ▲ 12 % faster startup, ▼ 8 % memory use, ★ new export dialog, ● fixed the crash on resize, and ○ still pending:"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "qwen-236",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Wer in Köln den Dom besteigen möchte, muss über fünfhundert Stufen überwinden, wird dafür aber mit einem großartigen Blick über"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "qwen-262",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Projectile range: R = v²·sin(2θ)/g, so doubling v makes R four times larger, while θ = 45° gives the maximum, assuming"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

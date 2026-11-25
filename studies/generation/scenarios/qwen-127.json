@@ -1,0 +1,15 @@
+{
+	"id": "qwen-127",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Bestefar pleide å fiske torsk fra den lille robåten sin tidlig om morgenen, og han kom alltid hjem før vi"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

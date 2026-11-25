@@ -1,0 +1,15 @@
+{
+	"id": "qwen-092",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "W bieszczadzkich lasach żyją niedźwiedzie, wilki i żubry, dlatego turyści powinni trzymać się wyznaczonych szlaków i nie zostawiać"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

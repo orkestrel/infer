@@ -1,0 +1,15 @@
+{
+	"id": "qwen-116",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Workflow keeps all runtime/engine surface — the definition contract, live entity tree, pure runner, and durable store. Provider, tool, terminal, and protocol integrations remain composition concerns outside this package."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "qwen-232",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Code        | Owner                                                                               |\n| ----------- | ----------------------------------------------------------------------------------- |\n| `invalid`   | Invalid capacity, restart bound, watch hook, acquire signal, or internal boundary.  |\n| `destroyed` | Start, acquire, or clear attempted during terminal teardown.                        |\n| `create`    | A lazy create failed, or a floor refill bound was spent.                            |\n| `cleanup`   | Record disposal failed, including retained records blocking startup or acquisition. |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "qwen-198",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Legal footer: © 2026 Maple Crafts™ · All rights reserved · Section § 4.2 ¶ 3 states that returns made after"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "qwen-281",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Pure functions behind the IndexedDB driver's planner: it ranks the access paths a read's conditions admit, keeps the one it picks native with the order and page that path serves, and leaves the rest to the core engine."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

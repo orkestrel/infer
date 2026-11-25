@@ -1,0 +1,15 @@
+{
+	"id": "qwen-216",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createDatabase, createMemoryDriver } from '@orkestrel/database'\nimport { integerShape, stringShape } from '@orkestrel/contract'\n\nconst users = createDatabase({\n\tdriver: createMemoryDriver(),\n\ttables: { users: { id: stringShape(), age: integerShape() } },\n}).table('users')\n\nawait users.records({\n\tconditions: [{ column: 'age', operator: 'from', values: [18], connector: 'and' }],\n}) // every row aged 18 or over\nawait users.count() // every row, unfiltered\nawait users.aggregate('average', 'age') // number | undefined"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "qwen-130",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Nach dem Gewitter lagen überall Äste auf den Gehwegen, und die Müllabfuhr konnte erst gegen Mittag durch die schmalen Gassen"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

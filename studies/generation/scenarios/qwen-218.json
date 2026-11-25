@@ -1,0 +1,15 @@
+{
+	"id": "qwen-218",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Al museo egizio di Torino la guida ci ha spiegato che molte delle statue esposte erano state ritrovate più di un secolo fa, quando"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "qwen-086",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "La niña observaba cómo las hormigas llevaban migas de pan hasta un agujero junto al árbol y se preguntaba cuántas"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

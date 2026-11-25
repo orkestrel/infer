@@ -1,0 +1,15 @@
+{
+	"id": "qwen-110",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Suomalaisessa saunassa heitetään kiukaalle vettä, ja löylyn jälkeen moni pulahtaa järveen, vaikka vesi olisi vielä keväällä hyvin"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "qwen-302",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Trước Tết, cả gia đình quây quần gói bánh chưng, người rửa lá dong, người vo gạo nếp, còn bọn trẻ thì háo hức"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

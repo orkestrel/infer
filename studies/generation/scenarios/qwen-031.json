@@ -1,0 +1,15 @@
+{
+	"id": "qwen-031",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name              | Kind     | Signature                                                                                                      | Summary                                               |\n| ----------------- | -------- | -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |\n| `DatabaseError`   | class    | `new (code: DatabaseErrorCode, message: string, context?: Readonly<Record<string, unknown>>) => DatabaseError` | Represents an error thrown by the database layer.     |\n| `isDatabaseError` | function | `(value: unknown) => value is DatabaseError`                                                                   | Narrows an unknown caught value to a `DatabaseError`. |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

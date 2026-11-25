@@ -1,0 +1,15 @@
+{
+	"id": "qwen-128",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Para fazer um bom feijão tropeiro, é preciso cozinhar o feijão sem deixar que se desfaça e depois juntá-lo à farinha, ao torresmo e à"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "qwen-088",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Use the client and HTTP transport together and none of that wire anatomy reaches the call site — the transport derives all reserved metadata and headers:"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

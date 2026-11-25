@@ -1,0 +1,15 @@
+{
+	"id": "qwen-101",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "36, 47, 58, 69, 80, 91,"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

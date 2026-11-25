@@ -1,0 +1,15 @@
+{
+	"id": "qwen-225",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Method   | Returns                                    | Summary                                                                             |\n| -------- | ------------------------------------------ | ----------------------------------------------------------------------------------- |\n| `get`    | `Promise<DatabaseDefinition \\| undefined>` | Resolves the persisted definition for `id`, copied out of the backing `Map`.        |\n| `set`    | `Promise<void>`                            | Inserts or replaces a definition under its own `id`, copied into the backing `Map`. |\n| `delete` | `Promise<void>`                            | Drops the definition stored under `id`.                                             |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

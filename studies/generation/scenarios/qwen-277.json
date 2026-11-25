@@ -1,0 +1,15 @@
+{
+	"id": "qwen-277",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Mood tracker: 🙂 Monday, 😐 Tuesday, 😴 Wednesday, 🤩 Thursday, 😤 Friday, and the weekend looks like"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

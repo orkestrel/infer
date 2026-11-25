@@ -1,0 +1,15 @@
+{
+	"id": "qwen-017",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { readOllamaTerminal, retainOllamaBytes } from '@orkestrel/ollama/server'\n\nconst model = {\n\tname: 'qwen3.5:2b-q4_K_M',\n\tdigest: '78a738cc751e89cba72bb1feabf70f30c31772eb81a89a66af94ecea90dc5d11',\n}\nconst request = retainOllamaBytes(\n\tBuffer.from(JSON.stringify({ model: model.name, keep_alive: 0 })),\n\ttrue,\n)\nBuffer.from(request.content, 'base64').toString() // '{\"model\":\"qwen3.5:2b-q4_K_M\",\"keep_alive\":0}'\nrequest.size // 44\nconst reply = retainOllamaBytes(\n\tBuffer.from(\n\t\t'{\"model\":\"qwen3.5:2b-q4_K_M\",\"created_at\":\"2026-10-23T14:08:45.7014834Z\",\"response\":\"\",\"done\":true,\"done_reason\":\"unload\"}',\n\t),\n\ttrue,\n)\nconst timing = readOllamaTerminal(reply, model)\ntiming?.durations.total // undefined — the unload reply carries no timing fields\ntiming?.invalid // []"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

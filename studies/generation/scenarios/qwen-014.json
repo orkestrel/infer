@@ -1,0 +1,15 @@
+{
+	"id": "qwen-014",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Ob Bohinjskem jezeru je poleti prijetno hladno, zato mnogi Ljubljančani ob koncu tedna pobegnejo tja, da bi zaplavali ali se"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

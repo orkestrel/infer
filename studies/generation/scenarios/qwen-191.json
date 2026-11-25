@@ -1,0 +1,15 @@
+{
+	"id": "qwen-191",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Method      | Returns                 | Summary                                                                                                                                                        |\n| ----------- | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |\n| `equation`  | `Equation \\| undefined` | Returns the one equation carrying an id, or `undefined` when none does.                                                                                        |\n| `equations` | `readonly Equation[]`   | Lists every equation in solve order.                                                                                                                           |\n| `append`    | `void`                  | Inserts an equation at the end, or after `target`, removing a same-id equation first.                                                                          |\n| `prepend`   | `void`                  | Inserts an equation at the start, or before `target`, removing a same-id equation first.                                                                       |\n| `replace`   | `void`                  | Swaps a same-id equation in place, appending it when the collection carries none.                                                                              |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

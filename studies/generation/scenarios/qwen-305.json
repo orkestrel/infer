@@ -1,0 +1,15 @@
+{
+	"id": "qwen-305",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Method       | Returns         | Summary                                                                                                                                                                                                                                                          |\n| ------------ | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |\n| `attachment` | `MSGAttachment` | Reads attachment binary content by zero-based index, returning its `name` and `bytes`. Requires `'msg'` input: `'eml'` input carries no MAPI field tree, so every index throws — read an `.eml` file's attachments from `chain.messages[0].attachments` instead. |\n| `burn`       | `Uint8Array`    | Rebuilds the whole parsed message as a standalone CFB/`.msg` binary, from the directory entry list and allocated sector map read during construction.                                                                                                            |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

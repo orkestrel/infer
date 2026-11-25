@@ -1,0 +1,15 @@
+{
+	"id": "qwen-109",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "A table admits each read before any driver call, so a malformed read raises in place of an empty or a whole-table answer. The refusal names the table, and the key path and expected class of each fault; when the column pass reports, it also names the column and operator of its first fault and lists the declared columns:"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

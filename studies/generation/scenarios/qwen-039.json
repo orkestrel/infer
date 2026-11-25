@@ -1,0 +1,15 @@
+{
+	"id": "qwen-039",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "A false positive costs an invisible character: text that spells a listed token reaches the model with U+200B inside it, and a model can copy that character into a file."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

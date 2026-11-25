@@ -1,0 +1,15 @@
+{
+	"id": "qwen-246",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Przed świętami cała rodzina spotyka się w kuchni, żeby lepić uszka z grzybami, a dzieci próbują podjadać farsz, zanim"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

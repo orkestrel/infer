@@ -1,0 +1,15 @@
+{
+	"id": "qwen-237",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { buildLSPSegment } from '@orkestrel/lsp'\n\nconst state = buildLSPSegment(undefined, new TextEncoder().encode('Content-'))\nconst continued = buildLSPSegment(state, new TextEncoder().encode('Length: 40'))"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

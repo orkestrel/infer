@@ -1,0 +1,15 @@
+{
+	"id": "qwen-295",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Urząd miejski poinformował, że od przyszłego miesiąca śmieci segregowane będą odbierane częściej, ale mieszkańcy muszą"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

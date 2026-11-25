@@ -1,0 +1,15 @@
+{
+	"id": "qwen-284",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Census years: 1886, 1891, 1896, 1901, 1906,"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

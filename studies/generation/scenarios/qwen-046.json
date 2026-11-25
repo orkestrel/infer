@@ -1,0 +1,15 @@
+{
+	"id": "qwen-046",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Tallinna vanalinnas jalutades näed keskaegseid torne, kitsaid munakivitänavaid ja väikesi poode, kus müüakse käsitööd ning"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

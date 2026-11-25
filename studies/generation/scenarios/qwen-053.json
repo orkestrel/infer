@@ -1,0 +1,15 @@
+{
+	"id": "qwen-053",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Le médecin m’a conseillé de marcher chaque jour au moins une demi-heure, de réduire le sel et d’éviter les repas trop"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}
