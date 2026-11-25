@@ -53,6 +53,7 @@ Each item is owned by learn unless named.
 
 | Item | Trigger |
 | --- | --- |
+| Qwen3.5 from a Hugging Face checkpoint | The user's word after learn's completion (ruled 2026-11-25: "in the future we should look at supporting huggingface") |
 | SmolLM2-360M-Instruct's compressed files against Ollama (item 3) | Item 4's agreement reading, or a defect only a wider row shows |
 | Matching Ollama's AVX2 `Q8_0` activation rounding, and the agreement reader's byte match of zero-byte special tokens (item 3's Numerics ruling) | A decisive disagreement, or Qwen3.5's files show item 3's near-tie pattern |
 | `orkestrel-harden`'s release chain in a fresh clone and its `discovery.ts` completion audit (item 3, D45) | Learn's next release visit, or the first item that publishes |
@@ -60,7 +61,7 @@ Each item is owned by learn unless named.
 | The headroom reading (`research/narrate.md`): does Qwen3.5-0.8B reword a narrated record with every value kept, against Haiku's 592 of 600 | Item 4's close; protocol first, about an hour |
 | Faithful rewording as the generation adapter's task, generated rows as one arm of the sealed read, and a row `group` for folds (train) | Train item 2's design round |
 | `score`, one forward returning each position's log-probability | Train item 2's held-out loss, or `ROADMAP.md` item 11's trigger |
-| interpret's account of a result's evidence, its voices, and a read-back function (interpret, with the evidence statement in reason) | An application shows a `reason` result to a person, or train item 2's rewording task needs the text |
+| interpret's voices and its read-back function (interpret; its account of a result's evidence is built, 0.0.28) | Train item 2's rewording task needs the text |
 
 Item 3's speed and browser deferrals sit on `ROADMAP.md` item 5; `guides/learn.md` § Deferred and limits holds the rest of item 2's and item 3's deferrals, each with its trigger.
 
@@ -92,4 +93,7 @@ Learn's practices from item 2's and item 3's debriefs, under the user's ranking 
   - **`qwn-carry` landed.** The `studies` project now takes about 40 s, because one case waits the stop's real 30 s bound; the address tests cost about 5 s each in `src:server` and `src:browser`, each committing 4 GiB.
   - **The design round's inputs are in:** the absorb round, a census of where learn assumes Llama, and a design consultation whose ruling isn't read yet. The arithmetic probe (a plain forward against Ollama) was stopped before it ran; its model file is fetched.
   - **The user put interpret first** ("I would rather interpret work for now"), with the host's lane. Item 4 resumes after interpret's 0.0.27.
-- **Next action:** after interpret's release, rule on the design consultation, resume the arithmetic probe, and fold the absorb round into `research/qwen.md`.
+  - **The reason family's wave is on the registry,** interpret 0.0.28 among it: typed refusals, sound backward proving, and interpret as the family's one writer, which continues earlier work (reason's `.orkestrel/plan.md`). Item 4 resumes.
+  - **The user, on item 4's scope:** "I think we are good with Ollama for now, but in the future we should look at supporting huggingface, I just think it's going to distract us from completion at this time." Item 4 reads Ollama's files alone.
+  - **The design consultation is accepted** for the first chunk, on the arithmetic probe's agreement: 0.8B `q8_0` in Node against Ollama, a tiny hybrid base on both hosts, generation through `createAgent`, one head reading, and one latency reading.
+- **Next action:** `qwn-oracle` reads the forward against Ollama; the absorb round folds into `research/qwen.md` and the accepted design into `designs/`; then `qwn-types`.

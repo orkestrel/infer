@@ -10,7 +10,8 @@ GGUF files, at full strength on a server and in a browser, each on its own and t
 - **4.** Run Qwen3.5's text model, 0.8B first, then 2B and 4B: Gated DeltaNet layers, gated full
   attention with partial rotary, and the `Split` pre-tokenizer
   (`.orkestrel/learn/research/qwen.md`). It covers decisions
-  and generation, and imports skip the vision tower and the multi-token-prediction head. Close when
+  and generation from Ollama's files, which hold no vision tower and no multi-token-prediction head;
+  a Hugging Face checkpoint waits for the user's word after learn's completion. Close when
   learn agrees with Ollama on the same files, a Qwen3.5 decision head is read against SmolLM2's on a
   sealed set, and a judge call at the admitted limit meets its latency bar. Read the memory study's
   formal-record corrections on a fresh sealed study-register set against `tev1`: SmolLM2's heads

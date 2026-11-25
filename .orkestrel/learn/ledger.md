@@ -18,3 +18,6 @@
 | 2026-11-25 | `qwn-census`: where learn and train assume Llama | `distiller`, Claude Sonnet 5.5 | item 4's design |
 | 2026-11-25 | `qwn-fable`: item 4's first chunk, designed (not yet ruled on) | `planner`, Claude Fable 5.2 (read-only consultation) | item 4's design |
 | 2026-11-25 | User: interpret first, with the lane | `user` | `plan.md` § State |
+| 2026-11-25 | The reason family's wave released; item 4 resumes | Orchestrator | reason's `.orkestrel/plan.md` |
+| 2026-11-25 | User: item 4 reads Ollama's files alone; Hugging Face waits | `user` | `plan.md` § State |
+| 2026-11-25 | `qwn-fable`: item 4's first chunk, designed | `planner`, Claude Fable 5.2 (read-only consultation) | `plan.md` § State |
