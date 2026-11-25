@@ -103,12 +103,12 @@ describe('Backbone', () => {
 		onTestFinished(() => exact.destroy())
 		const tokens = STATES[1] ?? []
 		const logits = await exact.predict(tokens)
-		const block = requireValue(options.weights.blocks[0], 'block 0')
+		const [block] = options.weights.blocks.filter((entry) => entry.mixer === 'attention')
 		// The final gain read from block 0's attention gain: a backbone that laid the weights out
 		// itself would read the final gain and predict the same logits.
 		const moved = new Backbone({
 			...options,
-			weights: { ...options.weights, norm: block.attention },
+			weights: { ...options.weights, norm: requireValue(block, 'block 0').attention },
 		})
 		expect(matchesBits(await moved.predict(tokens), logits)).toBe(false)
 		const reread = new Backbone({ ...options, weights: { ...options.weights } })

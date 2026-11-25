@@ -1,5 +1,7 @@
 import type {
 	Architecture,
+	AttentionCache,
+	AttentionLayout,
 	BackboneInterface,
 	BackboneOptions,
 	BlockLayout,
@@ -21,7 +23,6 @@ import {
 	checkForward,
 	checkGeneration,
 	checkSignal,
-	computeHead,
 	computeMemoryLayout,
 	computeProjection,
 	computeRotaryTable,
@@ -41,10 +42,11 @@ import {
  * A backbone runs over an executor already started on a context whose memory holds the base's
  * weights where the options' `weights` places them; `createBackbone` loads a base file, starts the
  * executor, and constructs one. The constructor refuses with the `ARGUMENT` code what
- * `checkBackboneOptions` reads from the options alone: a context no executor starts on, a digest
- * that is no SHA-256, a `tied` that is no boolean, a memory shorter than the layout its context
- * needs, and an executor that needs a shared memory over one that is not; and a memory shorter than
- * the `weights` layout's `length`. It trusts the rest: that `executor` started on `context`, that
+ * `checkBackboneOptions` reads from the options alone: a context no executor starts on, an
+ * architecture of another family than `llama`, a digest that is no SHA-256, a `tied` that is no
+ * boolean, a memory shorter than the layout its context needs, and an executor that needs a shared
+ * memory over one that is not; and a memory shorter than the `weights` layout's `length`. It trusts
+ * the rest: that `executor` started on `context`, that
  * `writeWeights` wrote the base's weights where `weights` places them, and that `digest`,
  * `tokenizer`, and `tied` describe that base. Each matrix keeps its file's format, and each
  * multiply names it, one multiply per run of a fused matrix whose parts differ in format.
@@ -94,6 +96,8 @@ export class Backbone implements BackboneInterface {
 	readonly #tied: boolean
 	readonly #layout: MemoryLayout
 	readonly #weights: WeightLayout
+	readonly #blocks: readonly AttentionLayout[]
+	readonly #caches: readonly AttentionCache[]
 	readonly #rotary: Float64Array
 	readonly #view: Float32Array
 	readonly #forwards = new Set<Promise<Float32Array<ArrayBuffer>>>()
@@ -128,6 +132,8 @@ export class Backbone implements BackboneInterface {
 		this.#tied = tied
 		this.#weights = weights
 		this.#layout = computeMemoryLayout(context.architecture, context.limit)
+		this.#blocks = weights.blocks.filter((block) => block.mixer === 'attention')
+		this.#caches = this.#layout.blocks.filter((block) => block.mixer === 'attention')
 		this.#rotary = computeRotaryTable(context.architecture, context.limit)
 		this.#view = new Float32Array(context.memory.buffer)
 	}
@@ -312,7 +318,7 @@ export class Backbone implements BackboneInterface {
 				residual + index * dimension,
 			)
 		}
-		for (const [layer, block] of this.#weights.blocks.slice(0, depth).entries()) {
+		for (const [layer, block] of this.#blocks.slice(0, depth).entries()) {
 			if (layer > 0) {
 				await yieldTurn()
 				this.#check(signal)
@@ -323,14 +329,14 @@ export class Backbone implements BackboneInterface {
 	}
 
 	// Runs one block's attention half: normalize, project, rotate and cache, attend, project, add.
-	#attend(layer: number, block: BlockLayout, count: number, past: number): void {
+	#attend(layer: number, block: AttentionLayout, count: number, past: number): void {
 		const { architecture } = this.#context
-		const { dimension, queries, groups } = architecture
+		const { dimension, queries, groups, head } = architecture
 		const projection = computeProjection(architecture)
-		const span = groups * computeHead(architecture)
+		const span = groups * head
 		const { activations, projected, attended, normed } = this.#layout
-		const keys = this.#layout.keys[layer] ?? 0
-		const values = this.#layout.values[layer] ?? 0
+		const keys = this.#caches[layer]?.keys ?? 0
+		const values = this.#caches[layer]?.values ?? 0
 		this.#normalize(block.attention, 0, count)
 		this.#multiply(block.projection, dimension, normed, projected, projection, count)
 		for (let token = 0; token < count; token += 1) {
@@ -418,7 +424,7 @@ export class Backbone implements BackboneInterface {
 
 	// Rotates the adjacent pairs of `heads` heads of one row in place by a position's angles.
 	#rotate(offset: number, heads: number, position: number): void {
-		const half = computeHead(this.#context.architecture) / 2
+		const half = this.#context.architecture.head / 2
 		const view = this.#view
 		const table = this.#rotary
 		for (let index = 0; index < heads * half; index += 1) {

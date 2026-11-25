@@ -19,6 +19,19 @@ import {
 	referenceQ80,
 	buildChatBaseCheckpoint,
 	buildChatBaseTokenizerJSON,
+	buildHybridBase,
+	buildHybridMetadata,
+	buildQwen35Header,
+	buildQwen35Tensors,
+	buildQwen35Tokens,
+	HYBRID_ARCHITECTURE,
+	HYBRID_ATTENTION_EXTENTS,
+	HYBRID_DELTA_EXTENTS,
+	QWEN35_ENTRIES,
+	QWEN35_ENTRIES_DIGEST,
+	QWEN35_MERGES,
+	QWEN35_RECORDS_DIGEST,
+	QWEN35_SIZE,
 	buildGenerationOptions,
 	buildTinyChatBase,
 	buildTokenizerConfigJSON,
@@ -856,6 +869,49 @@ describe('kernel fixtures', () => {
 		expect(products[1]).toBeCloseTo((-1 * Math.exp(-2)) / (1 + Math.exp(-2)), 6)
 		expect(products[2]).toBe(0)
 		expect(products[3]).toBeCloseTo((8 * Math.exp(4)) / (1 + Math.exp(4)), 5)
+	})
+})
+
+describe('setup qwen35 fixtures', () => {
+	it("builds the 0.8B file's own header bytes: its entries before the tokenizer, and its tensor records", async () => {
+		const bytes = buildQwen35Header()
+		const entries = bytes.slice(24, 1497)
+		const records = bytes.slice(-18_837)
+		expect(await digestBytes(entries)).toBe(QWEN35_ENTRIES_DIGEST)
+		expect(await digestBytes(records)).toBe(QWEN35_RECORDS_DIGEST)
+		const header = readGGUFHeader(bytes, QWEN35_SIZE)
+		expect(Array.from(header.metadata).slice(0, QWEN35_ENTRIES.length)).toStrictEqual(
+			QWEN35_ENTRIES,
+		)
+		expect(header.tensors).toStrictEqual(buildQwen35Tensors())
+		expect(header.tensors).toHaveLength(320)
+	})
+
+	it('gives the recorded texts a vocabulary of every symbol their merges read and join', () => {
+		const tokens = new Set(buildQwen35Tokens())
+		expect(tokens.size).toBe(buildQwen35Tokens().length)
+		expect(
+			QWEN35_MERGES.flatMap((merge) => [...merge.split(' '), merge.replace(' ', '')]).filter(
+				(symbol) => !tokens.has(symbol),
+			),
+		).toStrictEqual([])
+		expect(new Set(QWEN35_MERGES).size).toBe(165)
+	})
+
+	it('builds a hybrid base whose every element differs, over the extents its tables state', () => {
+		const base = buildHybridBase()
+		const header = readGGUFHeader(base)
+		expect(readArchitecture(header.metadata)).toStrictEqual(HYBRID_ARCHITECTURE)
+		expect(header.tensors).toHaveLength(
+			2 +
+				3 * Object.keys(HYBRID_DELTA_EXTENTS).length +
+				Object.keys(HYBRID_ATTENTION_EXTENTS).length,
+		)
+		const values = new Float32Array(base.slice(header.offset).buffer)
+		expect(new Set(values).size).toBe(values.length)
+		expect(buildHybridMetadata([['qwen35.block_count', undefined]]).has('qwen35.block_count')).toBe(
+			false,
+		)
 	})
 })
 

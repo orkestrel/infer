@@ -20,9 +20,12 @@ import {
 import { decodeUTF8, encodeHex } from '@orkestrel/codec'
 import type {
 	Architecture,
+	ArchitectureFamily,
 	AttendCommand,
 	BackboneOptions,
+	BlockCache,
 	BlockLayout,
+	BlockMixer,
 	ChatTemplateExpression,
 	ChatTemplateScope,
 	ChatTemplateToken,
@@ -30,6 +33,7 @@ import type {
 	CheckFault,
 	CheckpointTensor,
 	CompletionResult,
+	DeltaBlock,
 	Digest,
 	ExecutorContext,
 	ByteSourceInterface,
@@ -84,6 +88,9 @@ import {
 import type { TimeoutInterface } from '@orkestrel/timeout'
 import { isTimeoutDuration, MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import {
+	ARCHITECTURE_FAMILIES,
+	ARCHITECTURE_KEYS,
+	BLOCK_TENSORS,
 	GGUF_ALIGNMENT,
 	GGUF_BIGINT_BOUNDS,
 	GGML_TYPES,
@@ -2168,14 +2175,167 @@ export function readMetadataIntegers(
 }
 
 /**
- * Reads a Llama-style decoder's shape from a base file's `llama.*` metadata.
+ * Reads a metadata value stored as an array of booleans.
  *
  * @remarks
- * Base metadata is foreign, so only the keys `Architecture` mirrors are read and checked. `groups`
- * defaults to `queries`, `vocabulary` to the token count of `tokenizer.ggml.tokens`, and `theta` to
- * `LLAMA_THETA`, as llama.cpp reads them. Thrown with the `FORMAT` code when `general.architecture`
- * is not `llama`, a required key is missing or holds another encoding, a count is not positive, or
- * the heads do not divide the width.
+ * Thrown with the `FORMAT` code when the key holds another encoding.
+ *
+ * @param metadata - The file's metadata
+ * @param key - The key to read
+ * @returns The booleans, or undefined when the key is absent
+ *
+ * @example
+ * ```ts
+ * readMetadataBooleans(metadata, 'qwen35.attention.recurrent_layers')?.length // 24
+ * ```
+ */
+export function readMetadataBooleans(
+	metadata: ReadonlyMap<string, GGUFValue>,
+	key: string,
+): readonly boolean[] | undefined {
+	const value = metadata.get(key)
+	if (value === undefined) return undefined
+	if (value.encoding === 'array' && value.element === 'bool') return value.value
+	throw new LearnError(
+		`The ${renderQuoted(key)} metadata key holds a ${value.encoding} value; it holds an array of bools.`,
+		{ code: 'FORMAT', context: { key, encoding: value.encoding } },
+	)
+}
+
+/**
+ * Renders the metadata key a decoder family's file holds a shape member under.
+ *
+ * @example
+ * ```ts
+ * renderArchitectureKey('qwen35', 'layers') // 'qwen35.block_count'
+ * ```
+ */
+export function renderArchitectureKey(
+	family: ArchitectureFamily,
+	name: keyof typeof ARCHITECTURE_KEYS,
+): string {
+	return `${family}.${ARCHITECTURE_KEYS[name]}`
+}
+
+/**
+ * Reads the decoder family a base file's `general.architecture` names.
+ *
+ * @remarks
+ * Thrown with the `FORMAT` code when the key is missing, holds another encoding, or names no
+ * `ARCHITECTURE_FAMILIES` key.
+ *
+ * @param metadata - The base file's metadata
+ * @returns The family
+ *
+ * @example
+ * ```ts
+ * readFamily(header.metadata) // 'qwen35'
+ * ```
+ */
+export function readFamily(metadata: ReadonlyMap<string, GGUFValue>): ArchitectureFamily {
+	const name = requireMetadata(
+		readMetadataString(metadata, GGUF_KEYS.architecture),
+		GGUF_KEYS.architecture,
+	)
+	if (keyOf(ARCHITECTURE_FAMILIES)(name)) return name
+	throw new LearnError(
+		`The file's architecture is ${renderQuoted(name)}; the runtime reads ${Object.keys(
+			ARCHITECTURE_FAMILIES,
+		)
+			.map((family) => JSON.stringify(family))
+			.join(' and ')}.`,
+		{ code: 'FORMAT', context: { key: GGUF_KEYS.architecture } },
+	)
+}
+
+/**
+ * Reads a required integer a decoder family's file holds under a family-prefixed key.
+ *
+ * @remarks
+ * Thrown with the `FORMAT` code when the key is missing or holds another encoding.
+ *
+ * @param metadata - The base file's metadata
+ * @param family - The decoder family
+ * @param name - The shape member
+ * @returns The integer
+ *
+ * @example
+ * ```ts
+ * readArchitectureInteger(metadata, 'qwen35', 'layers') // 24
+ * ```
+ */
+export function readArchitectureInteger(
+	metadata: ReadonlyMap<string, GGUFValue>,
+	family: ArchitectureFamily,
+	name: keyof typeof ARCHITECTURE_KEYS,
+): number {
+	const key = renderArchitectureKey(family, name)
+	return requireMetadata(readMetadataInteger(metadata, key), key)
+}
+
+/**
+ * Reads the shape of a `qwen35` file's gated delta blocks from its metadata.
+ *
+ * @remarks
+ * Every key `DeltaBlock` mirrors is required. Thrown with the `FORMAT` code when one is missing or
+ * holds another encoding, a count is not positive, `keys` does not divide `values`, the heads' inner
+ * width passes `width`, or `ssm.inner_size` is not that inner width.
+ *
+ * @param metadata - The base file's metadata
+ * @param width - The inner width of each feed-forward block, whose rows hold the gated heads
+ * @returns The delta blocks' shape
+ *
+ * @example
+ * ```ts
+ * readDeltaBlock(header.metadata, 3584).interval // 4
+ * ```
+ */
+export function readDeltaBlock(
+	metadata: ReadonlyMap<string, GGUFValue>,
+	width: number,
+): DeltaBlock {
+	const delta: DeltaBlock = {
+		interval: readArchitectureInteger(metadata, 'qwen35', 'interval'),
+		keys: readArchitectureInteger(metadata, 'qwen35', 'keys'),
+		values: readArchitectureInteger(metadata, 'qwen35', 'values'),
+		head: readArchitectureInteger(metadata, 'qwen35', 'state'),
+		taps: readArchitectureInteger(metadata, 'qwen35', 'taps'),
+	}
+	const inner = readArchitectureInteger(metadata, 'qwen35', 'inner')
+	if (
+		!Object.values({ ...delta }).every((count) => count > 0) ||
+		delta.values % delta.keys !== 0 ||
+		delta.values * delta.head > width ||
+		delta.values * delta.head !== inner
+	) {
+		throw new LearnError(
+			'The qwen35 metadata describes no delta block the runtime reads: each count is positive, the key heads divide the value heads, and the value heads span the inner size, which the feed-forward width holds.',
+			{ code: 'FORMAT', context: { ...delta, inner, width } },
+		)
+	}
+	return delta
+}
+
+/**
+ * Reads a decoder's shape from a base file's `general.architecture` and family-prefixed metadata.
+ *
+ * @remarks
+ * Base metadata is foreign, so only the keys `Architecture` mirrors, and the keys that state a fact
+ * its members imply, are read and checked. `groups` defaults to `queries`, `vocabulary` to the token
+ * count of `tokenizer.ggml.tokens`, and `theta` to `LLAMA_THETA`, as llama.cpp reads them.
+ *
+ * In the `llama` family the head is `dimension / queries` and rotates whole. In the `qwen35` family
+ * `attention.key_length`, `attention.value_length`, `rope.dimension_count`, and the keys
+ * `readDeltaBlock` reads are required, and `layers` is `block_count` less `nextn_predict_layers`,
+ * which leaves out the multi-token-prediction blocks a file appends. A file that lists its
+ * `attention.recurrent_layers` lists one flag for each of its blocks: those `computeMixers` derives
+ * from the interval, and `false` for each block left out.
+ *
+ * Thrown with the `FORMAT` code when `general.architecture` names another family, a required key is
+ * missing or holds another encoding, a count is not positive, the query heads do not divide a `llama`
+ * width into an even head, the key-value heads do not divide the query heads, a `qwen35` file's
+ * rotary width is odd or passes its head, its value heads are not as wide as its key heads, its delta
+ * blocks refuse as `readDeltaBlock` states, or its flags disagree with the interval.
  *
  * @param metadata - The base file's metadata
  * @returns The decoder's shape
@@ -2186,57 +2346,118 @@ export function readMetadataIntegers(
  * ```
  */
 export function readArchitecture(metadata: ReadonlyMap<string, GGUFValue>): Architecture {
-	const name = requireMetadata(
-		readMetadataString(metadata, GGUF_KEYS.architecture),
-		GGUF_KEYS.architecture,
-	)
-	if (name !== 'llama') {
-		throw new LearnError(
-			`The file's architecture is ${renderQuoted(name)}; the runtime reads "llama".`,
-			{ code: 'FORMAT', context: { key: GGUF_KEYS.architecture } },
-		)
-	}
-	const dimension = requireMetadata(
-		readMetadataInteger(metadata, GGUF_KEYS.dimension),
-		GGUF_KEYS.dimension,
-	)
-	const layers = requireMetadata(readMetadataInteger(metadata, GGUF_KEYS.layers), GGUF_KEYS.layers)
-	const queries = requireMetadata(
-		readMetadataInteger(metadata, GGUF_KEYS.queries),
-		GGUF_KEYS.queries,
-	)
-	const groups = readMetadataInteger(metadata, GGUF_KEYS.groups) ?? queries
-	const width = requireMetadata(readMetadataInteger(metadata, GGUF_KEYS.width), GGUF_KEYS.width)
+	const family = readFamily(metadata)
+	const dimension = readArchitectureInteger(metadata, family, 'dimension')
+	const blocks = readArchitectureInteger(metadata, family, 'layers')
+	const predictors =
+		family === 'llama'
+			? 0
+			: (readMetadataInteger(metadata, renderArchitectureKey(family, 'predictors')) ?? 0)
+	const layers = blocks - predictors
+	const queries = readArchitectureInteger(metadata, family, 'queries')
+	const groups = readMetadataInteger(metadata, renderArchitectureKey(family, 'groups')) ?? queries
+	const width = readArchitectureInteger(metadata, family, 'width')
 	const vocabulary = requireMetadata(
-		readMetadataInteger(metadata, GGUF_KEYS.vocabulary) ??
+		readMetadataInteger(metadata, renderArchitectureKey(family, 'vocabulary')) ??
 			readMetadataStrings(metadata, GGUF_KEYS.tokens)?.length,
-		GGUF_KEYS.vocabulary,
+		renderArchitectureKey(family, 'vocabulary'),
 	)
-	const theta = readMetadataNumber(metadata, GGUF_KEYS.theta) ?? LLAMA_THETA
+	const theta = readMetadataNumber(metadata, renderArchitectureKey(family, 'theta')) ?? LLAMA_THETA
 	const epsilon = requireMetadata(
-		readMetadataNumber(metadata, GGUF_KEYS.epsilon),
-		GGUF_KEYS.epsilon,
+		readMetadataNumber(metadata, renderArchitectureKey(family, 'epsilon')),
+		renderArchitectureKey(family, 'epsilon'),
 	)
-	const counts = [dimension, layers, queries, groups, width, vocabulary]
+	const head =
+		family === 'llama' ? dimension / queries : readArchitectureInteger(metadata, family, 'head')
+	const rotary = family === 'llama' ? head : readArchitectureInteger(metadata, family, 'rotary')
+	const value = family === 'llama' ? head : readArchitectureInteger(metadata, family, 'value')
+	const counts = [dimension, layers, queries, groups, head, rotary, width, vocabulary]
 	if (
 		!counts.every((count) => count > 0) ||
-		dimension % queries !== 0 ||
+		predictors < 0 ||
+		!Number.isInteger(head) ||
 		queries % groups !== 0 ||
-		(dimension / queries) % 2 !== 0 ||
+		rotary % 2 !== 0 ||
+		rotary > head ||
+		value !== head ||
 		!(theta > 0) ||
 		!(epsilon > 0) ||
 		!Number.isFinite(theta) ||
 		!Number.isFinite(epsilon)
 	) {
 		throw new LearnError(
-			`The llama metadata describes no decoder the runtime reads: each count is positive, the query heads divide the width into an even head size, the key-value heads divide the query heads, and theta and epsilon are positive and finite.`,
+			family === 'llama'
+				? 'The llama metadata describes no decoder the runtime reads: each count is positive, the query heads divide the width into an even head size, the key-value heads divide the query heads, and theta and epsilon are positive and finite.'
+				: `The ${family} metadata describes no decoder the runtime reads: each count is positive, the prediction blocks leave a decoder block, the key-value heads divide the query heads, the value heads are as wide as the key heads, an even rotary width fits the head, and theta and epsilon are positive and finite.`,
 			{
 				code: 'FORMAT',
-				context: { dimension, layers, queries, groups, width, vocabulary, theta, epsilon },
+				context: {
+					dimension,
+					layers,
+					queries,
+					groups,
+					head,
+					value,
+					rotary,
+					width,
+					vocabulary,
+					theta,
+					epsilon,
+				},
 			},
 		)
 	}
-	return { dimension, layers, queries, groups, width, vocabulary, theta, epsilon }
+	const shape = {
+		family,
+		dimension,
+		layers,
+		queries,
+		groups,
+		head,
+		rotary,
+		width,
+		vocabulary,
+		theta,
+		epsilon,
+	}
+	if (family === 'llama') return shape
+	const architecture: Architecture = { ...shape, delta: readDeltaBlock(metadata, width) }
+	const key = renderArchitectureKey(family, 'recurrent')
+	const flags = readMetadataBooleans(metadata, key)
+	if (flags === undefined) return architecture
+	// The file bounds its flags and not its count, so the mixers are built only where the two agree.
+	const agrees =
+		flags.length === blocks &&
+		computeMixers(architecture).every((mixer, layer) => flags[layer] === (mixer === 'delta')) &&
+		!flags.slice(layers).includes(true)
+	if (!agrees) {
+		throw new LearnError(
+			`The ${renderQuoted(key)} metadata key disagrees with the ${renderQuoted(
+				renderArchitectureKey(family, 'interval'),
+			)} key over ${blocks} blocks; the runtime reads a delta block wherever the interval places no attention block.`,
+			{ code: 'FORMAT', context: { key, blocks, flags: flags.length } },
+		)
+	}
+	return architecture
+}
+
+/**
+ * Computes the mixer each block of a decoder runs, in layer order.
+ *
+ * @remarks
+ * Block `i` runs attention where the architecture has no delta blocks or their `interval` divides
+ * `i + 1`, and the gated delta rule otherwise.
+ *
+ * @example
+ * ```ts
+ * computeMixers(architecture).slice(0, 4) // ['delta', 'delta', 'delta', 'attention'], at an interval of 4
+ * ```
+ */
+export function computeMixers(architecture: Architecture): readonly BlockMixer[] {
+	const { layers, delta } = architecture
+	return Array.from({ length: layers }, (_, layer) =>
+		delta === undefined || (layer + 1) % delta.interval === 0 ? 'attention' : 'delta',
+	)
 }
 
 /**
@@ -2572,16 +2793,19 @@ export function configToMetadata(config: string): ReadonlyMap<string, GGUFValue>
 	return new Map<string, GGUFValue>([
 		[GGUF_KEYS.architecture, { encoding: 'string', value: 'llama' }],
 		[GGUF_KEYS.alignment, { encoding: 'uint32', value: GGUF_ALIGNMENT }],
-		[GGUF_KEYS.context, { encoding: 'uint32', value: context }],
-		[GGUF_KEYS.dimension, { encoding: 'uint32', value: dimension }],
-		[GGUF_KEYS.layers, { encoding: 'uint32', value: layers }],
-		[GGUF_KEYS.width, { encoding: 'uint32', value: width }],
-		[GGUF_KEYS.queries, { encoding: 'uint32', value: queries }],
-		[GGUF_KEYS.groups, { encoding: 'uint32', value: groups }],
-		[GGUF_KEYS.theta, { encoding: 'float32', value: Math.fround(theta) }],
-		[GGUF_KEYS.epsilon, { encoding: 'float32', value: Math.fround(epsilon) }],
-		[GGUF_KEYS.rotary, { encoding: 'uint32', value: head }],
-		[GGUF_KEYS.vocabulary, { encoding: 'uint32', value: vocabulary }],
+		[renderArchitectureKey('llama', 'context'), { encoding: 'uint32', value: context }],
+		[renderArchitectureKey('llama', 'dimension'), { encoding: 'uint32', value: dimension }],
+		[renderArchitectureKey('llama', 'layers'), { encoding: 'uint32', value: layers }],
+		[renderArchitectureKey('llama', 'width'), { encoding: 'uint32', value: width }],
+		[renderArchitectureKey('llama', 'queries'), { encoding: 'uint32', value: queries }],
+		[renderArchitectureKey('llama', 'groups'), { encoding: 'uint32', value: groups }],
+		[renderArchitectureKey('llama', 'theta'), { encoding: 'float32', value: Math.fround(theta) }],
+		[
+			renderArchitectureKey('llama', 'epsilon'),
+			{ encoding: 'float32', value: Math.fround(epsilon) },
+		],
+		[renderArchitectureKey('llama', 'rotary'), { encoding: 'uint32', value: head }],
+		[renderArchitectureKey('llama', 'vocabulary'), { encoding: 'uint32', value: vocabulary }],
 		...specials,
 	])
 }
@@ -3146,10 +3370,11 @@ export function matchesTensor(one: CheckpointTensor, two: CheckpointTensor): boo
 }
 
 /**
- * Computes the GGUF extents, innermost first, of one Llama tensor from its GGUF name suffix.
+ * Computes the GGUF extents, innermost first, of one decoder tensor from its GGUF name suffix.
  *
  * @remarks
- * Thrown with the `ARGUMENT` code for a suffix outside `LLAMA_TENSORS` and `LLAMA_BLOCK_TENSORS`.
+ * Thrown with the `ARGUMENT` code for a suffix outside `LLAMA_TENSORS` and `BLOCK_TENSORS`, and for a
+ * delta block's own suffix where the architecture has no delta blocks.
  *
  * @param suffix - The GGUF name, or for a block tensor the part after `blk.<n>.`
  * @param architecture - The decoder's shape
@@ -3157,28 +3382,32 @@ export function matchesTensor(one: CheckpointTensor, two: CheckpointTensor): boo
  *
  * @example
  * ```ts
- * computeLlamaDimensions('attn_k.weight', architecture) // [576, 192]
+ * computeTensorDimensions('attn_k.weight', architecture) // [576, 192]
  * ```
  */
-export function computeLlamaDimensions(
+export function computeTensorDimensions(
 	suffix: string,
 	architecture: Architecture,
 ): readonly number[] {
-	const { dimension, queries, groups, width, vocabulary } = architecture
-	const head = dimension / queries
+	const { family, dimension, queries, groups, head, width, vocabulary, delta } = architecture
+	const gated = ARCHITECTURE_FAMILIES[family].gated ? 2 : 1
 	switch (suffix) {
 		case 'token_embd.weight':
 		case 'output.weight':
 			return [dimension, vocabulary]
 		case 'attn_norm.weight':
 		case 'ffn_norm.weight':
+		case 'post_attention_norm.weight':
 		case 'output_norm.weight':
 			return [dimension]
 		case 'attn_q.weight':
-			return [dimension, queries * head]
+			return [dimension, gated * queries * head]
 		case 'attn_k.weight':
 		case 'attn_v.weight':
 			return [dimension, groups * head]
+		case 'attn_q_norm.weight':
+		case 'attn_k_norm.weight':
+			return [head]
 		case 'attn_output.weight':
 			return [queries * head, dimension]
 		case 'ffn_gate.weight':
@@ -3187,11 +3416,34 @@ export function computeLlamaDimensions(
 		case 'ffn_down.weight':
 			return [width, dimension]
 		default:
-			throw new LearnError(`No Llama tensor has the GGUF suffix ${renderQuoted(suffix)}.`, {
-				code: 'ARGUMENT',
-				context: { suffix },
-			})
+			break
 	}
+	if (delta !== undefined) {
+		switch (suffix) {
+			case 'attn_qkv.weight':
+				return [dimension, computeChannels(delta)]
+			case 'attn_gate.weight':
+				return [dimension, delta.values * delta.head]
+			case 'ssm_beta.weight':
+			case 'ssm_alpha.weight':
+				return [dimension, delta.values]
+			case 'ssm_conv1d.weight':
+				return [delta.taps, computeChannels(delta)]
+			case 'ssm_dt.bias':
+			case 'ssm_a':
+				return [delta.values]
+			case 'ssm_norm.weight':
+				return [delta.head]
+			case 'ssm_out.weight':
+				return [delta.values * delta.head, dimension]
+			default:
+				break
+		}
+	}
+	throw new LearnError(
+		`No tensor of the decoder's shape has the GGUF suffix ${renderQuoted(suffix)}.`,
+		{ code: 'ARGUMENT', context: { suffix } },
+	)
 }
 
 /**
@@ -3222,12 +3474,12 @@ export function listLlamaTensors(
 				[
 					`model.layers.${layer}.${source}`,
 					`blk.${layer}.${target}`,
-					computeLlamaDimensions(target, architecture),
+					computeTensorDimensions(target, architecture),
 				] as const,
 		),
 	).flat()
 	const outer = Object.entries(LLAMA_TENSORS).map(
-		([source, target]) => [source, target, computeLlamaDimensions(target, architecture)] as const,
+		([source, target]) => [source, target, computeTensorDimensions(target, architecture)] as const,
 	)
 	const [embedding, norm, output] = outer
 	return [
@@ -3239,29 +3491,34 @@ export function listLlamaTensors(
 }
 
 /**
- * Computes the number of tensors `listLlamaTensors` lists for a layer count, without listing them.
+ * Computes the number of tensors a decoder's base file holds at least, without listing them.
  *
  * @remarks
- * The count is the embedding, `LLAMA_BLOCK_TENSORS` per layer, the final norm, and, when the output
- * projection is not tied to the embedding, the output projection. A file holding fewer distinct
- * tensors than the count for its declared layers cannot hold those layers, so a reader can refuse it
- * before it builds anything per layer.
+ * The count is the embedding, the `BLOCK_TENSORS` of each block's mixer, the final norm, and, when
+ * the output projection is not tied to the embedding, the output projection: for a `llama` shape, the
+ * tensors `listLlamaTensors` lists. A file holding fewer distinct tensors than the count for its
+ * declared layers cannot hold those layers, so a reader can refuse it before it builds anything per
+ * layer.
  *
- * @param layers - The declared number of decoder blocks
+ * @param architecture - The decoder's shape
  * @param tied - If `true`, the output projection reuses the embedding and is not counted; if
  * `false`, it is counted
  * @returns The tensor count
  *
  * @example
  * ```ts
- * computeLlamaTensorCount(30, true) // 272, the tensors of SmolLM2-135M's base
+ * computeTensorCount(architecture, true) // 272, the tensors of SmolLM2-135M's base
  * ```
  */
-export function computeLlamaTensorCount(layers: number, tied: boolean): number {
+export function computeTensorCount(architecture: Architecture, tied: boolean): number {
+	const { family, layers } = architecture
+	const { attention, delta } = BLOCK_TENSORS[family]
+	const deltas = computeDeltaCount(architecture, layers)
 	return (
 		Object.keys(LLAMA_TENSORS).length -
 		(tied ? 1 : 0) +
-		layers * Object.keys(LLAMA_BLOCK_TENSORS).length
+		(layers - deltas) * Object.keys(attention).length +
+		deltas * Object.keys(delta).length
 	)
 }
 
@@ -3334,7 +3591,7 @@ export function interleaveRotary(
  * billion loaded weights, the untied output excluded.
  *
  * The first two checks read the configuration's `num_hidden_layers` without building anything per
- * layer. A checkpoint holding fewer tensors than `computeLlamaTensorCount` gives for that count
+ * layer. A checkpoint holding fewer tensors than `computeTensorCount` gives for that count
  * refuses first, naming the first tensor it lacks and the declared count, so a hostile layer count
  * costs no more than the checkpoint's own size. The memory check follows.
  *
@@ -3369,7 +3626,7 @@ export function importTensors(
 	])
 	const architecture = readArchitecture(metadata)
 	const kept = dropTensors(tensors, LLAMA_BOOKKEEPING)
-	const count = computeLlamaTensorCount(architecture.layers, true)
+	const count = computeTensorCount(architecture, true)
 	if (kept.length < count) {
 		// A tensor of the first `kept.length` layers is missing, so the list that finds it stops there
 		// and grows with the checkpoint, never with the declared count.
@@ -6937,9 +7194,9 @@ export function multiplyBlockRows(
  * The exactness oracle of the WebAssembly `attend` export, and the kernel where the host refuses
  * SIMD. It takes the export's arguments: byte addresses of the query rows, the layer's key and value
  * rows, and the output rows, then `past`, `heads`, `ratio`, `head`, `projection`, `span`,
- * `dimension`, and the share's `[start, end)` items, where an item is `token * heads + index`. Each
- * item's query head attends its key-value group `index / ratio` at positions 0 to `past + token`,
- * in double precision. The strict mode exponentiates through `exponentiate`, and the fast mode
+ * `dimension`, which is the width of one output row, and the share's `[start, end)` items, where an
+ * item is `token * heads + index`. Each item's query head attends its key-value group `index / ratio`
+ * at positions 0 to `past + token`, in double precision. The strict mode exponentiates through `exponentiate`, and the fast mode
  * through `Math.exp`.
  *
  * @param strict - If `true`, uses the arithmetic exponential; if `false`, `Math.exp`
@@ -7033,37 +7290,93 @@ export function gateRows(
 }
 
 /**
- * Computes the width of one attention head: the residual width over the query heads.
+ * Computes the width of one row of an attention block's fused query, key, and value projection.
+ *
+ * @remarks
+ * Where the family's `gated` is `true`, the query rows hold a gate as wide as each head beside it.
  *
  * @example
  * ```ts
- * computeHead({ ...architecture, dimension: 576, queries: 9 }) // 64
- * ```
- */
-export function computeHead(architecture: Architecture): number {
-	return architecture.dimension / architecture.queries
-}
-
-/**
- * Computes the width of one row of the fused query, key, and value projection.
- *
- * @example
- * ```ts
- * computeProjection({ ...architecture, dimension: 576, queries: 9, groups: 3 }) // 960
+ * computeProjection({ ...architecture, family: 'llama', queries: 9, groups: 3, head: 64 }) // 960
  * ```
  */
 export function computeProjection(architecture: Architecture): number {
-	return architecture.dimension + 2 * architecture.groups * computeHead(architecture)
+	const { family, queries, groups, head } = architecture
+	return (ARCHITECTURE_FAMILIES[family].gated ? 2 : 1) * queries * head + 2 * groups * head
 }
 
 /**
- * Computes the number of weight elements a Llama-style decoder holds, however a forward arranges
- * them.
+ * Computes the number of channels a delta block's convolution reads: one for each element of its
+ * query, key, and value heads.
+ *
+ * @example
+ * ```ts
+ * computeChannels({ interval: 4, keys: 16, values: 16, head: 128, taps: 4 }) // 6144
+ * ```
+ */
+export function computeChannels(delta: DeltaBlock): number {
+	return (2 * delta.keys + delta.values) * delta.head
+}
+
+/**
+ * Computes the width of one row of a delta block's fused projection: its channels, its gate, its
+ * betas, and its alphas.
+ *
+ * @example
+ * ```ts
+ * computeDeltaProjection({ interval: 4, keys: 16, values: 16, head: 128, taps: 4 }) // 8224
+ * ```
+ */
+export function computeDeltaProjection(delta: DeltaBlock): number {
+	return computeChannels(delta) + delta.values * delta.head + 2 * delta.values
+}
+
+/**
+ * Computes the width of one row of the `projected` activations: the widest fused projection row a
+ * block of the decoder writes.
+ *
+ * @example
+ * ```ts
+ * computeProjectedWidth(architecture) // 8224, for Qwen3.5-0.8B's shape
+ * ```
+ */
+export function computeProjectedWidth(architecture: Architecture): number {
+	const { delta } = architecture
+	return Math.max(
+		computeProjection(architecture),
+		delta === undefined ? 0 : computeDeltaProjection(delta),
+	)
+}
+
+/**
+ * Computes the number of delta blocks among a decoder's first blocks, without listing them.
  *
  * @remarks
- * The embedding holds `vocabulary * dimension`. Each block holds two norm gains, the fused
- * projection, the output projection, and the gate, up, and down matrices of its feed-forward block.
- * The final norm holds one gain.
+ * Equals the count of `delta` in the same number of leading `computeMixers` members, so a shape whose
+ * layer count is malformed costs nothing to size.
+ *
+ * @param architecture - The decoder's shape
+ * @param depth - The number of leading blocks
+ * @returns The count
+ *
+ * @example
+ * ```ts
+ * computeDeltaCount(architecture, 24) // 18, at an interval of 4
+ * ```
+ */
+export function computeDeltaCount(architecture: Architecture, depth: number): number {
+	const { delta } = architecture
+	return delta === undefined ? 0 : depth - Math.floor(depth / delta.interval)
+}
+
+/**
+ * Computes the number of weight elements a tied decoder holds, however a forward arranges them.
+ *
+ * @remarks
+ * The embedding holds `vocabulary * dimension`. Each block holds two norm gains, its fused
+ * projection, its output projection, and the gate, up, and down matrices of its feed-forward block.
+ * An attention block adds its query and key gains where the family's `normed` is `true`, and a delta
+ * block its taps, its bias, its decay, and its gated gain. The final norm holds one gain.
  *
  * @example
  * ```ts
@@ -7071,24 +7384,39 @@ export function computeProjection(architecture: Architecture): number {
  * ```
  */
 export function computeWeightLength(architecture: Architecture): number {
-	const { dimension, layers, width, vocabulary } = architecture
-	const block =
-		2 * dimension +
+	const { family, dimension, layers, queries, head, width, vocabulary, delta } = architecture
+	const deltas = computeDeltaCount(architecture, layers)
+	const shared = 2 * dimension + 3 * width * dimension
+	const attention =
 		computeProjection(architecture) * dimension +
-		dimension * dimension +
-		3 * width * dimension
-	return vocabulary * dimension + layers * block + dimension
+		queries * head * dimension +
+		(ARCHITECTURE_FAMILIES[family].normed ? 2 * head : 0)
+	const mixed =
+		delta === undefined
+			? 0
+			: computeDeltaProjection(delta) * dimension +
+				delta.values * delta.head * dimension +
+				delta.taps * computeChannels(delta) +
+				2 * delta.values +
+				delta.head
+	return (
+		vocabulary * dimension +
+		layers * shared +
+		(layers - deltas) * attention +
+		deltas * mixed +
+		dimension
+	)
 }
 
 /**
- * Computes the element offset of the key-value cache in the kernel memory.
+ * Computes the element offset of the blocks' caches in the kernel memory.
  *
  * @remarks
  * The kernel memory holds four regions, each aligned to `MEMORY_ALIGNMENT` elements, in the order
  * `MemoryLayout` names: the cache from element 0; then the activations, which
  * `MultiplyCommand.input` and `MultiplyCommand.output` offset; then the quantized activations; then
- * the weights, which `MultiplyCommand.weight` locates by byte. The cache holds, for each layer,
- * `limit` key rows, then `limit` value rows, each row `groups * head` elements wide. The cache opens
+ * the weights, which `MultiplyCommand.weight` locates by byte. The cache holds each block's cache in
+ * layer order, as `computeBlockOffset` places them. The cache opens
  * the memory at every shape, so the offset is 0; the architecture parameter keeps the signature the
  * offsets of the other regions share.
  *
@@ -7102,14 +7430,49 @@ export function computeCacheOffset(_architecture: Architecture): number {
 }
 
 /**
+ * Computes the element offset of one block's cache in the kernel memory, without listing any block.
+ *
+ * @remarks
+ * An attention block's cache holds `limit` key rows, then `limit` value rows, each `groups * head`
+ * elements wide. A delta block's holds the `taps - 1` earlier rows its convolution reads, each as
+ * wide as its channels, then its value heads' matrices, `head * head` elements each, whatever the
+ * limit. The offset at `layers` is where the caches end.
+ *
+ * @param architecture - The decoder's shape
+ * @param limit - The most state tokens one forward admits
+ * @param layer - The block, from 0 to `layers`
+ * @returns The element offset
+ *
+ * @example
+ * ```ts
+ * computeBlockOffset(smollm, 128, 1) // 49152, for SmolLM2-135M's shape
+ * ```
+ */
+export function computeBlockOffset(
+	architecture: Architecture,
+	limit: number,
+	layer: number,
+): number {
+	const { groups, head, delta } = architecture
+	const deltas = computeDeltaCount(architecture, layer)
+	const state =
+		delta === undefined
+			? 0
+			: (delta.taps - 1) * computeChannels(delta) + delta.values * delta.head * delta.head
+	return (
+		computeCacheOffset(architecture) + (layer - deltas) * 2 * limit * groups * head + deltas * state
+	)
+}
+
+/**
  * Computes the element offset of the activations in the kernel memory.
  *
  * @remarks
  * The activations follow the cache, so the offset derives from the architecture and the limit
  * alone. The executor's `attend` reads the fused projection rows from
- * activation element 0, `limit` rows of `computeProjection` elements, and writes its output rows
- * from activation element `limit * computeProjection`, `limit` rows of `dimension` elements. A
- * forward places its other activation rows after those, and sizes the memory to hold them.
+ * activation element 0, `computeProjection` elements each, and writes its output rows
+ * from activation element `limit * computeProjectedWidth`, `limit` rows of `queries * head` elements.
+ * A forward places its other activation rows after those, and sizes the memory to hold them.
  *
  * @example
  * ```ts
@@ -7117,11 +7480,7 @@ export function computeCacheOffset(_architecture: Architecture): number {
  * ```
  */
 export function computeActivationOffset(architecture: Architecture, limit: number): number {
-	const span = architecture.groups * computeHead(architecture)
-	return alignOffset(
-		computeCacheOffset(architecture) + 2 * architecture.layers * limit * span,
-		MEMORY_ALIGNMENT,
-	)
+	return alignOffset(computeBlockOffset(architecture, limit, architecture.layers), MEMORY_ALIGNMENT)
 }
 
 /**
@@ -7188,10 +7547,13 @@ export function checkCount(value: number, subject: string, name: string): void {
  * Refuses an executor context the kernels cannot run, with the `ARGUMENT` code.
  *
  * @remarks
- * The architecture's counts and the limit must be positive integers, the query heads must divide
- * the dimension, and the key-value heads must divide the query heads. With a compiled module, the
- * head width must be a multiple of 4. The memory must hold the weights, the cache, and the
- * activation rows the executor's `attend` reads and writes.
+ * The architecture's counts, its delta blocks' counts, and the limit must be positive integers, the
+ * key-value heads must divide the query heads, and an even rotary width must fit the head. A `llama`
+ * shape's query heads must span the dimension and rotate whole, and it has no delta blocks. A delta
+ * block's key heads must divide its value heads, and its value heads must fit the feed-forward width,
+ * whose gate rows hold them. With a compiled module, the head width must be a multiple of 4. The
+ * memory must hold the weights, the cache, and the activation rows the executor's `attend` reads and
+ * writes.
  *
  * @example
  * ```ts
@@ -7200,8 +7562,28 @@ export function checkCount(value: number, subject: string, name: string): void {
  */
 export function checkContext(context: ExecutorContext): void {
 	const { architecture, limit, memory, module } = context
-	const { dimension, layers, queries, groups, width, vocabulary } = architecture
-	const counts = { dimension, layers, queries, groups, width, vocabulary, limit }
+	const { family, dimension, layers, queries, groups, head, rotary, width, vocabulary, delta } =
+		architecture
+	const counts = {
+		dimension,
+		layers,
+		queries,
+		groups,
+		head,
+		rotary,
+		width,
+		vocabulary,
+		limit,
+		...(delta === undefined
+			? {}
+			: {
+					'delta.interval': delta.interval,
+					'delta.keys': delta.keys,
+					'delta.values': delta.values,
+					'delta.head': delta.head,
+					'delta.taps': delta.taps,
+				}),
+	}
 	const invalid = Object.entries(counts).filter(([, count]) => !matchesCount(count, 1))
 	if (invalid.length > 0) {
 		throw new LearnError(
@@ -7209,13 +7591,33 @@ export function checkContext(context: ExecutorContext): void {
 			{ code: 'ARGUMENT', context: counts },
 		)
 	}
-	if (dimension % queries !== 0 || queries % groups !== 0) {
+	if (family === 'llama' && (queries * head !== dimension || delta !== undefined)) {
 		throw new LearnError(
-			`The architecture needs its ${queries} query heads to divide its dimension of ${dimension} and its ${groups} key-value heads to divide its query heads.`,
-			{ code: 'ARGUMENT', context: { dimension, queries, groups } },
+			`A llama architecture needs its ${queries} query heads of ${head} to span its dimension of ${dimension}, and no delta blocks.`,
+			{ code: 'ARGUMENT', context: { dimension, queries, head, delta } },
 		)
 	}
-	const head = computeHead(architecture)
+	if (queries % groups !== 0) {
+		throw new LearnError(
+			`The architecture needs its ${groups} key-value heads to divide its ${queries} query heads.`,
+			{ code: 'ARGUMENT', context: { queries, groups } },
+		)
+	}
+	if (rotary % 2 !== 0 || rotary > head || (family === 'llama' && rotary !== head)) {
+		throw new LearnError(
+			`The architecture needs an even rotary width no wider than its head of ${head}, and a llama one exactly as wide; ${rotary} is not one.`,
+			{ code: 'ARGUMENT', context: { head, rotary } },
+		)
+	}
+	if (
+		delta !== undefined &&
+		(delta.values % delta.keys !== 0 || delta.values * delta.head > width)
+	) {
+		throw new LearnError(
+			`The delta blocks need their ${delta.keys} key heads to divide their ${delta.values} value heads, and value heads of ${delta.head} that fit the feed-forward width of ${width}.`,
+			{ code: 'ARGUMENT', context: { delta, width } },
+		)
+	}
 	if (module !== undefined && head % 4 !== 0) {
 		throw new LearnError(
 			`The SIMD kernel steps four lanes at a time; a head width of ${head} is not a multiple of 4.`,
@@ -7224,7 +7626,7 @@ export function checkContext(context: ExecutorContext): void {
 	}
 	const needed =
 		(computeActivationOffset(architecture, limit) +
-			limit * (computeProjection(architecture) + dimension)) *
+			limit * (computeProjectedWidth(architecture) + queries * head)) *
 		4
 	if (memory.buffer.byteLength < needed) {
 		throw new LearnError(
@@ -7240,13 +7642,14 @@ export function checkContext(context: ExecutorContext): void {
  *
  * @remarks
  * It refuses first as `checkContext` states, for a context no executor starts on. Then it reads
- * four faults from the options alone: a `digest` that is not 64 lowercase hexadecimal characters, a
+ * these faults from the options alone: an architecture of another family than `llama`, a `digest`
+ * that is not 64 lowercase hexadecimal characters, a
  * `tied` that is not a boolean, a memory that holds fewer than the 4 bytes per element
  * `computeMemoryLength` gives for the context's `architecture` and `limit`, and an executor whose
- * `shared` is `true` over a memory that is not shared. The error's `context` holds `digest` and
- * `tied`, each the faulty value; `bytes` and `needed`, the memory's length and the layout's, when the
- * memory is short; and `shared`, the executor's, when it needs a shared memory. It reads no fact the
- * options do not carry, such as which context the executor started on.
+ * `shared` is `true` over a memory that is not shared. The error's `context` holds `family`, `digest`,
+ * and `tied`, each the faulty value; `bytes` and `needed`, the memory's length and the layout's, when
+ * the memory is short; and `shared`, the executor's, when it needs a shared memory. It reads no fact
+ * the options do not carry, such as which context the executor started on.
  *
  * @param options - The backbone's options
  *
@@ -7261,8 +7664,15 @@ export function checkBackboneOptions(options: BackboneOptions): void {
 	const { architecture, limit, memory } = context
 	const bytes = memory.buffer.byteLength
 	const needed = 4 * computeMemoryLength(architecture, limit)
+	const { family } = architecture
+	// TODO: [Qwen3.5 forward] Admit the qwen35 family when the backbone runs its blocks.
 	checkFaults(
 		[
+			[
+				{ family },
+				family === 'llama',
+				`the architecture's family is ${renderQuoted(family)}, and the forward runs "llama"`,
+			],
 			[
 				{ digest },
 				isString(digest) && SHA256_PATTERN.test(digest),
@@ -7512,8 +7922,9 @@ export function renderMultiplyExport(format: WeightFormat): keyof typeof THREAD_
  * @remarks
  * It returns the byte addresses of the projection rows, the layer's key rows, its value rows, and
  * the output rows, then `past`, the query heads, the query heads per key-value head, the head
- * width, the projection width, the cache row width, and the dimension. The pass covers `count *
- * architecture.queries` items.
+ * width, the projection width, the cache row width, and the width of one output row, `queries *
+ * head`. The pass covers `count * architecture.queries` items. A layer whose block is a delta block
+ * is refused.
  *
  * @example
  * ```ts
@@ -7538,35 +7949,32 @@ export function buildAttendArguments(
 ] {
 	const { layer, count, past } = command
 	const { architecture, limit } = context
+	const { layers, queries, groups, head } = architecture
+	const layout = computeMemoryLayout(architecture, limit)
+	const cache = layout.blocks[layer]
 	if (
-		!matchesCount(layer, 0) ||
-		layer >= architecture.layers ||
+		cache?.mixer !== 'attention' ||
 		!matchesCount(count, 1) ||
 		!matchesCount(past, 0) ||
 		past + count > limit
 	) {
 		throw new LearnError(
-			`An attention pass needs a layer below ${architecture.layers}, a positive count, and a past whose sum with the count is at most the limit of ${limit}.`,
+			`An attention pass needs a layer below ${layers} whose block is an attention block, a positive count, and a past whose sum with the count is at most the limit of ${limit}.`,
 			{ code: 'ARGUMENT', context: { layer, count, past, limit } },
 		)
 	}
-	const head = computeHead(architecture)
-	const span = architecture.groups * head
-	const projection = computeProjection(architecture)
-	const activations = computeActivationOffset(architecture, limit)
-	const keys = computeCacheOffset(architecture) + 2 * layer * limit * span
 	return [
-		activations * 4,
-		keys * 4,
-		(keys + limit * span) * 4,
-		(activations + limit * projection) * 4,
+		(layout.activations + layout.projected) * 4,
+		cache.keys * 4,
+		cache.values * 4,
+		(layout.activations + layout.attended) * 4,
 		past,
-		architecture.queries,
-		architecture.queries / architecture.groups,
+		queries,
+		queries / groups,
 		head,
-		projection,
-		span,
-		architecture.dimension,
+		computeProjection(architecture),
+		groups * head,
+		queries * head,
 	]
 }
 
@@ -8056,12 +8464,13 @@ export async function raceThreadStart(
  * sits: the cache, the activations, the quantized activations, and where the weights begin.
  *
  * @remarks
- * The cache sits from element 0, each layer's `limit` key rows then its `limit` value rows. The
- * activations sit where `computeActivationOffset` places them, their rows in the order
- * `MemoryLayout` names, `limit` rows each, then the one logits row of `vocabulary` elements. The
- * quantized region follows, `4 * limit * widest` bytes, `widest` the largest of `dimension`,
- * `queries * head`, and `width`, and the weights begin after it. Each region starts on a
- * `MEMORY_ALIGNMENT` boundary. `computeWeightLayout` places the weights from `weights`.
+ * The blocks' caches sit from element 0, one after another in layer order, as `computeBlockOffset`
+ * places them. The activations sit where `computeActivationOffset` places them, their rows in the
+ * order `MemoryLayout` names, `limit` rows each, then the one logits row of `vocabulary` elements and
+ * the gate rows of a family whose `gated` is `true`. The quantized region follows, `4 * limit *
+ * widest` bytes, `widest` the largest of `dimension`, `queries * head`, and `width`, and the weights
+ * begin after it. Each region starts on a `MEMORY_ALIGNMENT` boundary. `computeWeightLayout` places
+ * the weights from `weights`.
  *
  * @param architecture - The decoder's shape
  * @param limit - The most state tokens one forward admits
@@ -8069,29 +8478,31 @@ export async function raceThreadStart(
  *
  * @example
  * ```ts
- * computeMemoryLayout(architecture, 128).keys[0] // 0
+ * computeMemoryLayout(architecture, 128).blocks[0] // { mixer: 'attention', keys: 0, values: 24576 }, for SmolLM2-135M's shape
  * ```
  */
 export function computeMemoryLayout(architecture: Architecture, limit: number): MemoryLayout {
-	const { dimension, layers, queries, width, vocabulary } = architecture
-	const head = computeHead(architecture)
-	const projection = computeProjection(architecture)
-	const span = architecture.groups * head
-	const cache = computeCacheOffset(architecture)
-	const keys = Array.from({ length: layers }, (_, layer) => cache + 2 * layer * limit * span)
+	const { family, dimension, queries, groups, head, width, vocabulary, delta } = architecture
+	const window = delta === undefined ? 0 : (delta.taps - 1) * computeChannels(delta)
 	const activations = computeActivationOffset(architecture, limit)
-	const attended = limit * projection
-	const residual = attended + limit * dimension
+	const attended = limit * computeProjectedWidth(architecture)
+	const residual = attended + limit * queries * head
 	const normed = residual + limit * dimension
 	const gated = normed + limit * dimension
 	const product = gated + 2 * limit * width
 	const logits = product + limit * width
-	const quantized = alignOffset(activations + logits + vocabulary, MEMORY_ALIGNMENT)
+	const gates = logits + vocabulary
+	const end = gates + (ARCHITECTURE_FAMILIES[family].gated ? limit * queries * head : 0)
+	const quantized = alignOffset(activations + end, MEMORY_ALIGNMENT)
 	const widest = Math.max(dimension, queries * head, width)
 	return {
-		cache,
-		keys,
-		values: keys.map((offset) => offset + limit * span),
+		cache: computeCacheOffset(architecture),
+		blocks: computeMixers(architecture).map((mixer, layer): BlockCache => {
+			const offset = computeBlockOffset(architecture, limit, layer)
+			return mixer === 'attention'
+				? { mixer, keys: offset, values: offset + limit * groups * head }
+				: { mixer, window: offset, matrix: offset + window }
+		}),
 		activations,
 		projected: 0,
 		attended,
@@ -8100,6 +8511,7 @@ export function computeMemoryLayout(architecture: Architecture, limit: number): 
 		gated,
 		product,
 		logits,
+		gates,
 		quantized: 4 * quantized,
 		weights: 4 * alignOffset(quantized + limit * widest, MEMORY_ALIGNMENT),
 	}
@@ -8126,31 +8538,33 @@ export function computeMemoryLayout(architecture: Architecture, limit: number): 
  * ```
  */
 export function computeMemoryLength(architecture: Architecture, limit: number): number {
-	const { dimension, queries, width, vocabulary } = architecture
+	const { family, dimension, queries, head, width, vocabulary } = architecture
+	const attended = queries * head
 	const quantized = alignOffset(
 		computeActivationOffset(architecture, limit) +
-			limit * computeProjection(architecture) +
-			3 * limit * dimension +
+			limit * computeProjectedWidth(architecture) +
+			(ARCHITECTURE_FAMILIES[family].gated ? 2 : 1) * limit * attended +
+			2 * limit * dimension +
 			3 * limit * width +
 			vocabulary,
 		MEMORY_ALIGNMENT,
 	)
-	const widest = Math.max(dimension, queries * computeHead(architecture), width)
+	const widest = Math.max(dimension, attended, width)
 	return alignOffset(quantized + limit * widest, MEMORY_ALIGNMENT)
 }
 
 /**
- * Computes where every weight of a Llama base sits in the kernel memory, from the byte where the
- * memory layout begins the weights, keeping each matrix in its file's format.
+ * Computes where every weight of a base sits in the kernel memory, from the byte where the memory
+ * layout begins the weights, keeping each matrix in its file's format.
  *
  * @remarks
  * A two-dimensional tensor keeps its format, except `F16` and `BF16`, which widen to `F32`; a
- * one-dimensional tensor widens to `F32`. The order is the embedding, then each block's attention
- * gain, fused query, key, and value rows, output matrix, feed-forward gain, fused gate and up rows,
- * and down matrix, then the final gain. Consecutive tensors of one fused matrix that keep one format
- * share a run, and each run, matrix, and gain starts on a 64-byte boundary. Thrown with the `FORMAT`
- * code when the tensors lack one the forward reads or hold one of other extents than
- * `computeLlamaDimensions` gives.
+ * one-dimensional tensor widens to `F32`. The order is the embedding, then each block's tensors as
+ * `BLOCK_TENSORS` orders them for the family and the block's mixer, then the final gain. Consecutive
+ * tensors of one fused matrix that keep one format share a run, and each run, matrix, gain, and
+ * vector starts on a 64-byte boundary. Thrown with the `FORMAT` code when the tensors lack one the
+ * forward reads, hold one of other extents than `computeTensorDimensions` gives, or hold a
+ * convolution's taps in another format than `F32`.
  *
  * @param architecture - The decoder's shape
  * @param limit - The most state tokens one forward admits
@@ -8168,21 +8582,18 @@ export function computeWeightLayout(
 	tensors: readonly GGUFTensor[],
 ): WeightLayout {
 	const named = new Map(tensors.map((tensor) => [tensor.name, tensor]))
+	const mixers = computeMixers(architecture)
 	const placements: ReadonlyArray<readonly [name: string, suffix: string, fused: string]> = [
 		['token_embd.weight', 'token_embd.weight', 'embedding'],
-		...Array.from({ length: architecture.layers }, (_, layer) =>
-			Object.values(LLAMA_BLOCK_TENSORS).map((suffix): readonly [string, string, string] => [
-				`blk.${layer}.${suffix}`,
-				suffix,
-				`${layer}:${
-					suffix === 'attn_q.weight' || suffix === 'attn_k.weight' || suffix === 'attn_v.weight'
-						? 'projection'
-						: suffix === 'ffn_gate.weight' || suffix === 'ffn_up.weight'
-							? 'gate'
-							: suffix
-				}`,
-			]),
-		).flat(),
+		...mixers.flatMap((mixer, layer) =>
+			Object.entries(BLOCK_TENSORS[architecture.family][mixer]).map(
+				([suffix, member]): readonly [string, string, string] => [
+					`blk.${layer}.${suffix}`,
+					suffix,
+					`${layer}:${member}`,
+				],
+			),
+		),
 		['output_norm.weight', 'output_norm.weight', 'norm'],
 	]
 	const entries = placements.map(([name, suffix, fused]) => {
@@ -8193,11 +8604,17 @@ export function computeWeightLayout(
 				context: { name },
 			})
 		}
-		const dimensions = computeLlamaDimensions(suffix, architecture)
+		const dimensions = computeTensorDimensions(suffix, architecture)
 		if (!matchesElements(tensor.dimensions, dimensions)) {
 			throw new LearnError(
 				`The tensor ${renderQuoted(name)} has extents [${tensor.dimensions.join(', ')}]; the runtime reads [${dimensions.join(', ')}].`,
 				{ code: 'FORMAT', context: { name, dimensions: tensor.dimensions, expected: dimensions } },
+			)
+		}
+		if (suffix === 'ssm_conv1d.weight' && tensor.format !== 'F32') {
+			throw new LearnError(
+				`The tensor ${renderQuoted(name)} is stored as ${tensor.format}; the runtime reads a convolution's taps as F32.`,
+				{ code: 'FORMAT', context: { name, format: tensor.format } },
 			)
 		}
 		const columns = dimensions[0] ?? 1
@@ -8246,14 +8663,34 @@ export function computeWeightLayout(
 	const empty: MatrixLayout = { offset: 0, format: 'F32', rows: 0 }
 	return {
 		embedding: matrices.get('embedding')?.[0] ?? empty,
-		blocks: Array.from({ length: architecture.layers }, (_, layer): BlockLayout => ({
-			attention: matrices.get(`${layer}:attn_norm.weight`)?.[0]?.offset ?? 0,
-			projection: matrices.get(`${layer}:projection`) ?? [],
-			output: matrices.get(`${layer}:attn_output.weight`)?.[0] ?? empty,
-			feedforward: matrices.get(`${layer}:ffn_norm.weight`)?.[0]?.offset ?? 0,
-			gate: matrices.get(`${layer}:gate`) ?? [],
-			down: matrices.get(`${layer}:ffn_down.weight`)?.[0] ?? empty,
-		})),
+		blocks: mixers.map((mixer, layer): BlockLayout => {
+			const shared = {
+				projection: matrices.get(`${layer}:projection`) ?? [],
+				output: matrices.get(`${layer}:output`)?.[0] ?? empty,
+				feedforward: matrices.get(`${layer}:feedforward`)?.[0]?.offset ?? 0,
+				gate: matrices.get(`${layer}:gate`) ?? [],
+				down: matrices.get(`${layer}:down`)?.[0] ?? empty,
+			}
+			const query = matrices.get(`${layer}:query`)?.[0]?.offset
+			const key = matrices.get(`${layer}:key`)?.[0]?.offset
+			return mixer === 'attention'
+				? {
+						mixer,
+						attention: matrices.get(`${layer}:attention`)?.[0]?.offset ?? 0,
+						...shared,
+						...(query === undefined ? {} : { query }),
+						...(key === undefined ? {} : { key }),
+					}
+				: {
+						mixer,
+						delta: matrices.get(`${layer}:delta`)?.[0]?.offset ?? 0,
+						taps: matrices.get(`${layer}:taps`)?.[0]?.offset ?? 0,
+						bias: matrices.get(`${layer}:bias`)?.[0]?.offset ?? 0,
+						decay: matrices.get(`${layer}:decay`)?.[0]?.offset ?? 0,
+						norm: matrices.get(`${layer}:norm`)?.[0]?.offset ?? 0,
+						...shared,
+					}
+		}),
 		norm: matrices.get('norm')?.[0]?.offset ?? 0,
 		length: next,
 	}
@@ -8261,17 +8698,16 @@ export function computeWeightLayout(
 
 /**
  * Computes the rotary position table: the cosine and the sine of each position's angle for each
- * pair of a head.
+ * pair of a head's rotary elements.
  *
  * @remarks
- * Pair `j` of a head of width `head` turns by `position / theta ** (2j / head)` radians, in double
- * precision. Element `2 * (position * head / 2 + j)` holds the cosine and the next element the sine.
- * A GGUF base holds its query and key rows in llama.cpp's interleaved layout, so the pair `j` is
- * elements `2j` and `2j + 1` of each head.
+ * Pair `j` of a rotary width of `rotary` turns by `position / theta ** (2j / rotary)` radians, in
+ * double precision. Element `2 * (position * rotary / 2 + j)` holds the cosine and the next element
+ * the sine. Which elements of a head make a pair is the family's `interleaved`.
  *
  * @param architecture - The decoder's shape
  * @param limit - The number of positions
- * @returns A fresh table of `limit * head` values
+ * @returns A fresh table of `limit * rotary` values
  *
  * @example
  * ```ts
@@ -8282,12 +8718,13 @@ export function computeRotaryTable(
 	architecture: Architecture,
 	limit: number,
 ): Float64Array<ArrayBuffer> {
-	const head = computeHead(architecture)
-	const half = head / 2
-	return Float64Array.from({ length: limit * head }, (_, slot) => {
+	const { theta, rotary } = architecture
+	const half = rotary / 2
+	return Float64Array.from({ length: limit * rotary }, (_, slot) => {
 		const index = Math.floor(slot / 2)
 		const position = Math.floor(index / half)
-		const angle = position / Math.pow(architecture.theta, (2 * (index - position * half)) / head)
+		const pair = index - position * half
+		const angle = position / Math.pow(theta, (2 * pair) / rotary)
 		return slot % 2 === 0 ? Math.cos(angle) : Math.sin(angle)
 	})
 }
@@ -8331,12 +8768,55 @@ export function readNamedTensor(
 }
 
 /**
- * Writes a Llama base file's weights into the kernel memory where a weight layout places them,
- * each matrix in the format the layout names.
+ * Collects the runs of one block's layout that hold each of its members' tensors, by member.
  *
  * @remarks
- * Each block's query, key, and value rows go into its fused projection runs in that order, and its
- * gate and up rows into its fused gate runs in that order. A tensor whose run keeps its file format
+ * The members are those `BLOCK_TENSORS` names. A gain and a vector, which the layout holds as a byte
+ * offset alone, are one `F32` run.
+ *
+ * @param block - The block's layout
+ * @returns Each member's runs
+ *
+ * @example
+ * ```ts
+ * collectBlockRuns(block).get('gate') === block.gate // true
+ * ```
+ */
+export function collectBlockRuns(block: BlockLayout): ReadonlyMap<string, readonly MatrixLayout[]> {
+	const vectors: ReadonlyArray<readonly [member: string, offset: number | undefined]> =
+		block.mixer === 'attention'
+			? [
+					['attention', block.attention],
+					['query', block.query],
+					['key', block.key],
+					['feedforward', block.feedforward],
+				]
+			: [
+					['delta', block.delta],
+					['taps', block.taps],
+					['bias', block.bias],
+					['decay', block.decay],
+					['norm', block.norm],
+					['feedforward', block.feedforward],
+				]
+	return new Map<string, readonly MatrixLayout[]>([
+		...vectors.flatMap(([member, offset]): ReadonlyArray<readonly [string, MatrixLayout[]]> =>
+			offset === undefined ? [] : [[member, [{ offset, format: 'F32', rows: 1 }]]],
+		),
+		['projection', block.projection],
+		['output', [block.output]],
+		['gate', block.gate],
+		['down', [block.down]],
+	])
+}
+
+/**
+ * Writes a base file's weights into the kernel memory where a weight layout places them, each matrix
+ * in the format the layout names.
+ *
+ * @remarks
+ * The tensors `BLOCK_TENSORS` gives one member of a block for the file's family and the block's mixer
+ * go into that member's fused runs, in the table's order. A tensor whose run keeps its file format
  * is copied as its stored bytes, unrepacked; an `F16` or `BF16` tensor, and every one-dimensional
  * tensor, is widened to 32-bit floats. An untied output projection is not read. The layout must come
  * from `computeWeightLayout` over the same header, which refuses a missing tensor and one of other
@@ -8361,32 +8841,22 @@ export function writeWeights(
 ): void {
 	const target = new Uint8Array(memory.buffer)
 	const named = new Map(header.tensors.map((tensor) => [tensor.name, tensor]))
+	const tables = BLOCK_TENSORS[readFamily(header.metadata)]
 	const groups: ReadonlyArray<readonly [names: readonly string[], runs: readonly MatrixLayout[]]> =
 		[
 			[['token_embd.weight'], [weights.embedding]],
-			...weights.blocks.flatMap(
-				(block, layer): ReadonlyArray<readonly [readonly string[], readonly MatrixLayout[]]> => [
-					[
-						[`blk.${layer}.attn_norm.weight`],
-						[{ offset: block.attention, format: 'F32', rows: 1 }],
+			...weights.blocks.flatMap((block, layer) => {
+				const entries = Object.entries(tables[block.mixer])
+				return Array.from(
+					collectBlockRuns(block),
+					([member, runs]): readonly [readonly string[], readonly MatrixLayout[]] => [
+						entries
+							.filter(([, holder]) => holder === member)
+							.map(([suffix]) => `blk.${layer}.${suffix}`),
+						runs,
 					],
-					[
-						[
-							`blk.${layer}.attn_q.weight`,
-							`blk.${layer}.attn_k.weight`,
-							`blk.${layer}.attn_v.weight`,
-						],
-						block.projection,
-					],
-					[[`blk.${layer}.attn_output.weight`], [block.output]],
-					[
-						[`blk.${layer}.ffn_norm.weight`],
-						[{ offset: block.feedforward, format: 'F32', rows: 1 }],
-					],
-					[[`blk.${layer}.ffn_gate.weight`, `blk.${layer}.ffn_up.weight`], block.gate],
-					[[`blk.${layer}.ffn_down.weight`], [block.down]],
-				],
-			),
+				)
+			}),
 			[['output_norm.weight'], [{ offset: weights.norm, format: 'F32', rows: 1 }]],
 		]
 	for (const [names, runs] of groups) {

@@ -14,14 +14,17 @@ import { describe, expect, it } from 'vitest'
 import { computeRelativeError, matchesBits, readRegion, writeRandomBlocks } from '../../../setup.js'
 
 const SHAPE = {
+	family: 'llama',
 	dimension: 256,
 	queries: 8,
 	groups: 4,
+	head: 32,
+	rotary: 32,
 	width: 256,
 	vocabulary: 8,
 	theta: 10_000,
 	epsilon: 1e-5,
-}
+} as const
 const SPAN = 128
 const LIMIT = 1000
 const FORMATS: ReadonlyArray<Exclude<WeightFormat, 'BF16'>> = [
@@ -151,9 +154,11 @@ describe(
 								Float32Array.from({ length: PASS.count * 512 }, () => random() - 0.5),
 								activations,
 							)
-							const keys = requireValue(layout.keys[layer])
+							const { keys, values } = requireValue(
+								layout.blocks.filter((block) => block.mixer === 'attention')[layer],
+							)
 							const cached = (PASS.past + PASS.count + 1) * SPAN
-							for (const cache of [keys, requireValue(layout.values[layer])]) {
+							for (const cache of [keys, values]) {
 								view.set(
 									Float32Array.from({ length: cached }, () => random() - 0.5),
 									cache,

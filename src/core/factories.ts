@@ -37,8 +37,8 @@ import {
 	buildRangeHeaders,
 	checkCount,
 	checkSignal,
-	computeLlamaTensorCount,
 	computeMemoryLength,
+	computeTensorCount,
 	computeWeightLayout,
 	readArchitecture,
 	readGGUFFile,
@@ -49,6 +49,7 @@ import {
 	readMetadataIntegers,
 	readMetadataString,
 	readMetadataStrings,
+	renderArchitectureKey,
 	renderQuoted,
 	renderRangeResponse,
 	requestRange,
@@ -106,7 +107,7 @@ export function createTokenizer(metadata: ReadonlyMap<string, GGUFValue>): Token
 				TOKENIZER_PATTERNS,
 			)
 				.map((name) => JSON.stringify(name))
-				.join(' and ')}.`,
+				.join(', ')}.`,
 			{ code: 'FORMAT', context: { key: GGUF_KEYS.pre } },
 		)
 	}
@@ -241,7 +242,7 @@ export function createThreadDeadline(
  * and rejects with the start's failure.
  *
  * Nothing is built per layer before two checks pass. A header holding fewer tensors than
- * `computeLlamaTensorCount` gives for its `llama.block_count` refuses with the `FORMAT` code, naming
+ * `computeTensorCount` gives for its `llama.block_count` refuses with the `FORMAT` code, naming
  * the declared count. Then the memory is counted in bytes before any of it exists: first the
  * regions `computeMemoryLength` derives from the shape and the limit, then the weights
  * `computeWeightLayout` places from the tensor records. A malformed layer count costs no more than
@@ -275,12 +276,19 @@ export async function createBackbone(
 	checkSignal(signal, 'The backbone load')
 	const [bytes, digest, header] = await readGGUFFile(source, 'The backbone load', signal)
 	const architecture = readArchitecture(header.metadata)
+	const { family, layers } = architecture
+	// TODO: [Qwen3.5 forward] Load the qwen35 family when the backbone runs its blocks.
+	if (family !== 'llama') {
+		throw new LearnError(
+			`The base's architecture is ${renderQuoted(family)}; the forward runs "llama".`,
+			{ code: 'FORMAT', context: { key: GGUF_KEYS.architecture } },
+		)
+	}
 	const tokenizer = createTokenizer(header.metadata)
-	const { layers } = architecture
-	const count = computeLlamaTensorCount(layers, true)
+	const count = computeTensorCount(architecture, true)
 	if (header.tensors.length < count) {
 		throw new LearnError(
-			`The base declares ${layers} layers in ${GGUF_KEYS.layers}, which need at least ${count} tensors; its header holds ${header.tensors.length}.`,
+			`The base declares ${layers} layers in ${renderArchitectureKey(family, 'layers')}, which need at least ${count} tensors; its header holds ${header.tensors.length}.`,
 			{ code: 'FORMAT', context: { layers, needed: count, tensors: header.tensors.length } },
 		)
 	}

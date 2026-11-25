@@ -38,9 +38,9 @@ import {
 	checkVocabulary,
 	collectEndTokens,
 	computeElements,
-	computeLlamaDimensions,
-	computeLlamaTensorCount,
 	computeTensorBytes,
+	computeTensorCount,
+	computeTensorDimensions,
 	decodeQ4K,
 	decodeQ50,
 	decodeQ6K,
@@ -160,11 +160,25 @@ import {
 	checkContext,
 	checkShare,
 	checkSignal,
+	ARCHITECTURE_FAMILIES,
+	BLOCK_TENSORS,
+	collectBlockRuns,
 	computeActivationOffset,
+	computeBlockOffset,
 	computeCacheOffset,
-	computeHead,
+	computeChannels,
+	computeDeltaCount,
+	computeDeltaProjection,
+	computeMixers,
 	computePower,
+	computeProjectedWidth,
 	computeProjection,
+	LLAMA_BLOCK_TENSORS,
+	readArchitectureInteger,
+	readDeltaBlock,
+	readFamily,
+	readMetadataBooleans,
+	renderArchitectureKey,
 	computeShare,
 	computeWeightLength,
 	emitAddress,
@@ -362,6 +376,13 @@ import {
 	TEST_MULTIPLY,
 	LAYOUT_ARCHITECTURE,
 	LAYOUT_FORMATS,
+	buildHybridBase,
+	buildHybridMetadata,
+	buildQwen35Header,
+	buildQwen35Tensors,
+	HYBRID_ARCHITECTURE,
+	QWEN35_ARCHITECTURE,
+	QWEN35_SIZE,
 	BLOCK_ARCHITECTURE,
 	BLOCK_LIMIT,
 	createBlockContext,
@@ -1315,9 +1336,12 @@ describe('metadata readers', () => {
 		['n', { encoding: 'array', element: 'int32', value: [1, -2] }],
 		['u', { encoding: 'array', element: 'uint64', value: [3n] }],
 		['v', { encoding: 'array', element: 'float32', value: [0.5] }],
+		['w', { encoding: 'array', element: 'bool', value: [true, false] }],
 	])
 
 	it('reads each value of its encoding and undefined for an absent key', () => {
+		expect(readMetadataBooleans(metadata, 'w')).toStrictEqual([true, false])
+		expect(readMetadataBooleans(metadata, 'absent')).toBeUndefined()
 		expect(readMetadataInteger(metadata, 'i')).toBe(7)
 		expect(readMetadataInteger(metadata, 'b')).toBe(9)
 		expect(readMetadataNumber(metadata, 'f')).toBe(0.5)
@@ -1349,6 +1373,8 @@ describe('metadata readers', () => {
 			[readMetadataStrings, 'n'],
 			[readMetadataIntegers, 'v'],
 			[readMetadataIntegers, 's'],
+			[readMetadataBooleans, 't'],
+			[readMetadataBooleans, 'n'],
 		] as const) {
 			expect(() => read(metadata, key)).toThrow(expect.objectContaining({ code: 'FORMAT' }))
 		}
@@ -1377,10 +1403,13 @@ describe('readArchitecture', () => {
 
 	it('reads the decoder shape the llama keys record', () => {
 		expect(readArchitecture(llama)).toStrictEqual({
+			family: 'llama',
 			dimension: 576,
 			layers: 30,
 			queries: 9,
 			groups: 3,
+			head: 64,
+			rotary: 64,
 			width: 1536,
 			vocabulary: 49_152,
 			theta: 100_000,
@@ -1415,6 +1444,251 @@ describe('readArchitecture', () => {
 			else changed.set(key, value)
 			expect(() => readArchitecture(changed)).toThrow(expect.objectContaining({ code: 'FORMAT' }))
 		}
+	})
+
+	it("reads the 0.8B file's own header, whose delta shape, head, and rotary width are its keys'", () => {
+		const header = readGGUFHeader(buildQwen35Header(), QWEN35_SIZE)
+		expect(readArchitecture(header.metadata)).toStrictEqual({
+			family: 'qwen35',
+			dimension: 1024,
+			layers: 24,
+			queries: 8,
+			groups: 2,
+			head: 256,
+			rotary: 64,
+			width: 3584,
+			vocabulary: 248_320,
+			theta: 10_000_000,
+			epsilon: 9.999999974752427e-7,
+			delta: { interval: 4, keys: 16, values: 16, head: 128, taps: 4 },
+		})
+		expect(readArchitecture(header.metadata)).toStrictEqual(QWEN35_ARCHITECTURE)
+		expect(readArchitecture(buildHybridMetadata())).toStrictEqual(HYBRID_ARCHITECTURE)
+	})
+
+	it('leaves out the prediction blocks a qwen35 file counts, and derives its mixers where it lists no flags', () => {
+		const listed: GGUFValue = {
+			encoding: 'array',
+			element: 'bool',
+			value: [true, true, true, false, false],
+		}
+		const counted = [
+			['qwen35.block_count', { encoding: 'uint32', value: 5 }],
+			['qwen35.nextn_predict_layers', { encoding: 'uint32', value: 1 }],
+		] as const
+		for (const flags of [undefined, listed]) {
+			const metadata = buildHybridMetadata([
+				...counted,
+				['qwen35.attention.recurrent_layers', flags],
+			])
+			expect(readArchitecture(metadata)).toStrictEqual(HYBRID_ARCHITECTURE)
+		}
+		const defaulted = buildHybridMetadata([
+			['qwen35.attention.head_count_kv', undefined],
+			['qwen35.rope.freq_base', undefined],
+		])
+		expect(readArchitecture(defaulted)).toMatchObject({ groups: 2, theta: 10_000 })
+	})
+
+	it('reads an unlisted layer count past any file without building a list for it', () => {
+		const metadata = buildHybridMetadata([
+			['qwen35.block_count', { encoding: 'uint32', value: 4_000_000_000 }],
+			['qwen35.attention.recurrent_layers', undefined],
+		])
+		expect(readArchitecture(metadata).layers).toBe(4_000_000_000)
+	})
+
+	it('refuses recurrent flags that disagree with the interval with FORMAT, naming the key', () => {
+		const key = 'qwen35.attention.recurrent_layers'
+		for (const value of [
+			[true, true, false, true],
+			[true, true, true, true],
+			[false, false, false, false],
+			[true, true, true],
+			[true, true, true, false, true],
+			[true, true, true, false, false],
+			[],
+		]) {
+			const metadata = buildHybridMetadata([[key, { encoding: 'array', element: 'bool', value }]])
+			expect(captureError(() => readArchitecture(metadata))).toMatchObject({
+				code: 'FORMAT',
+				context: { key, blocks: 4, flags: value.length },
+			})
+		}
+		const flagged = buildHybridMetadata([
+			['qwen35.block_count', { encoding: 'uint32', value: 5 }],
+			['qwen35.nextn_predict_layers', { encoding: 'uint32', value: 1 }],
+			[key, { encoding: 'array', element: 'bool', value: [true, true, true, false, true] }],
+		])
+		expect(captureError(() => readArchitecture(flagged))).toMatchObject({
+			code: 'FORMAT',
+			context: { key },
+		})
+		const interval = buildHybridMetadata([
+			['qwen35.full_attention_interval', { encoding: 'uint32', value: 2 }],
+		])
+		expect(captureError(() => readArchitecture(interval))).toMatchObject({
+			code: 'FORMAT',
+			context: { key },
+		})
+		const scalar = buildHybridMetadata([[key, { encoding: 'bool', value: true }]])
+		expect(captureError(() => readArchitecture(scalar))).toMatchObject({
+			code: 'FORMAT',
+			context: { key, encoding: 'bool' },
+		})
+	})
+
+	it('refuses a qwen35 file that lacks a key its shape needs, naming the key', () => {
+		for (const name of [
+			'block_count',
+			'embedding_length',
+			'feed_forward_length',
+			'attention.head_count',
+			'attention.key_length',
+			'attention.value_length',
+			'attention.layer_norm_rms_epsilon',
+			'rope.dimension_count',
+			'ssm.conv_kernel',
+			'ssm.state_size',
+			'ssm.group_count',
+			'ssm.time_step_rank',
+			'ssm.inner_size',
+			'full_attention_interval',
+		]) {
+			const key = `qwen35.${name}`
+			expect(
+				captureError(() => readArchitecture(buildHybridMetadata([[key, undefined]]))),
+			).toMatchObject({ code: 'FORMAT', context: { key } })
+		}
+	})
+
+	it('refuses a qwen35 shape the runtime cannot read with FORMAT, each fault alone', () => {
+		const faults: ReadonlyArray<readonly [name: string, value: GGUFValue]> = [
+			['embedding_length', { encoding: 'uint32', value: 0 }],
+			['block_count', { encoding: 'uint32', value: 0 }],
+			['nextn_predict_layers', { encoding: 'uint32', value: 4 }],
+			['nextn_predict_layers', { encoding: 'int32', value: -1 }],
+			['attention.head_count_kv', { encoding: 'uint32', value: 3 }],
+			['attention.value_length', { encoding: 'uint32', value: 16 }],
+			['rope.dimension_count', { encoding: 'uint32', value: 7 }],
+			['rope.dimension_count', { encoding: 'uint32', value: 34 }],
+			['rope.dimension_count', { encoding: 'uint32', value: 0 }],
+			['rope.freq_base', { encoding: 'float32', value: 0 }],
+			['attention.layer_norm_rms_epsilon', { encoding: 'float32', value: 0 }],
+			['ssm.conv_kernel', { encoding: 'uint32', value: 0 }],
+			['full_attention_interval', { encoding: 'uint32', value: 0 }],
+			['ssm.group_count', { encoding: 'uint32', value: 3 }],
+			['ssm.inner_size', { encoding: 'uint32', value: 64 }],
+			['feed_forward_length', { encoding: 'uint32', value: 31 }],
+		]
+		for (const [name, value] of faults) {
+			const metadata = buildHybridMetadata([
+				['qwen35.attention.recurrent_layers', undefined],
+				[`qwen35.${name}`, value],
+			])
+			expect([name, captureError(() => readArchitecture(metadata))]).toMatchObject([
+				name,
+				{ code: 'FORMAT', message: expect.stringContaining('describes no') },
+			])
+		}
+		// The heads' inner width alone reaches the width, so the bound is read at its edge.
+		const edge = buildHybridMetadata([
+			['qwen35.feed_forward_length', { encoding: 'uint32', value: 32 }],
+		])
+		expect(readArchitecture(edge).width).toBe(32)
+		expect(readDeltaBlock(edge, 32)).toStrictEqual(HYBRID_ARCHITECTURE.delta)
+		expect(captureError(() => readDeltaBlock(edge, 31))).toMatchObject({
+			code: 'FORMAT',
+			context: { values: 4, head: 8, inner: 32, width: 31 },
+		})
+	})
+
+	it('names a family by its keys, and refuses another architecture naming the families it reads', () => {
+		expect(readFamily(llama)).toBe('llama')
+		expect(readFamily(buildHybridMetadata())).toBe('qwen35')
+		expect(renderArchitectureKey('qwen35', 'layers')).toBe('qwen35.block_count')
+		expect(renderArchitectureKey('llama', 'epsilon')).toBe('llama.attention.layer_norm_rms_epsilon')
+		expect(readArchitectureInteger(buildHybridMetadata(), 'qwen35', 'state')).toBe(8)
+		expect(captureError(() => readArchitectureInteger(llama, 'qwen35', 'state'))).toMatchObject({
+			code: 'FORMAT',
+			context: { key: 'qwen35.ssm.state_size' },
+		})
+		const other = new Map(llama)
+		other.set('general.architecture', { encoding: 'string', value: 'toString' })
+		expect(captureError(() => readFamily(other))).toMatchObject({
+			code: 'FORMAT',
+			message: 'The file\'s architecture is "toString"; the runtime reads "llama" and "qwen35".',
+			context: { key: 'general.architecture' },
+		})
+	})
+})
+
+describe('decoder mixers and tensors', () => {
+	it('derives the mixer of each block from the interval, and counts the delta blocks the same way', () => {
+		expect(computeMixers(SMOLLM_ARCHITECTURE)).toStrictEqual(
+			Array.from({ length: 30 }, () => 'attention'),
+		)
+		const mixers = computeMixers(QWEN35_ARCHITECTURE)
+		expect(mixers.flatMap((mixer, layer) => (mixer === 'attention' ? [layer] : []))).toStrictEqual([
+			3, 7, 11, 15, 19, 23,
+		])
+		expect(mixers).toHaveLength(24)
+		for (const interval of [1, 2, 3, 4, 30]) {
+			const architecture: Architecture = {
+				...QWEN35_ARCHITECTURE,
+				delta: { interval, keys: 16, values: 16, head: 128, taps: 4 },
+			}
+			const listed = computeMixers(architecture)
+			for (const depth of [0, 1, 2, 3, 4, 5, 23, 24]) {
+				expect(computeDeltaCount(architecture, depth)).toBe(
+					listed.slice(0, depth).filter((mixer) => mixer === 'delta').length,
+				)
+			}
+		}
+		expect(computeDeltaCount(SMOLLM_ARCHITECTURE, 30)).toBe(0)
+	})
+
+	it("gives each tensor of the 0.8B file's header the extents the file stores, and counts them", () => {
+		const header = readGGUFHeader(buildQwen35Header(), QWEN35_SIZE)
+		const computed = header.tensors.map((tensor) => [
+			tensor.name,
+			computeTensorDimensions(
+				tensor.name.replace(/^blk\.\d+\./, ''),
+				readArchitecture(header.metadata),
+			),
+		])
+		expect(computed).toStrictEqual(header.tensors.map((tensor) => [tensor.name, tensor.dimensions]))
+		expect(computeTensorCount(QWEN35_ARCHITECTURE, true)).toBe(320)
+		expect(computeTensorCount(QWEN35_ARCHITECTURE, false)).toBe(321)
+		expect(computeTensorCount({ ...QWEN35_ARCHITECTURE, layers: 4_000_000_000 }, true)).toBe(
+			3_000_000_000 * 14 + 1_000_000_000 * 11 + 2,
+		)
+		expect(computeWeightLength(QWEN35_ARCHITECTURE)).toBe(
+			header.tensors.reduce((sum, tensor) => sum + computeElements(tensor.dimensions), 0),
+		)
+		for (const suffix of ['ssm_a', 'attn_qkv.weight']) {
+			expect(
+				captureError(() => computeTensorDimensions(suffix, SMOLLM_ARCHITECTURE)),
+			).toMatchObject({ code: 'ARGUMENT', context: { suffix } })
+		}
+	})
+
+	it("holds the family table's facts and the GGUF names the Hugging Face table maps", () => {
+		expect(ARCHITECTURE_FAMILIES).toStrictEqual({
+			llama: { interleaved: true, normed: false, gated: false },
+			qwen35: { interleaved: false, normed: true, gated: true },
+		})
+		expect(Object.keys(BLOCK_TENSORS.llama.attention)).toStrictEqual(
+			Object.values(LLAMA_BLOCK_TENSORS),
+		)
+		expect(
+			Object.entries(BLOCK_TENSORS.qwen35.delta).filter(([, member]) => member === 'projection'),
+		).toStrictEqual([
+			['attn_qkv.weight', 'projection'],
+			['attn_gate.weight', 'projection'],
+			['ssm_beta.weight', 'projection'],
+			['ssm_alpha.weight', 'projection'],
+		])
 	})
 })
 
@@ -1566,10 +1840,13 @@ describe('configToMetadata', () => {
 			value: 'llama',
 		})
 		expect(readArchitecture(metadata)).toStrictEqual({
+			family: 'llama',
 			dimension: 8,
 			layers: 1,
 			queries: 2,
 			groups: 1,
+			head: 4,
+			rotary: 4,
 			width: 12,
 			vocabulary: 264,
 			theta: 10_000,
@@ -2117,23 +2394,24 @@ describe('importBase', () => {
 			'output.weight',
 			[8, 264],
 		])
-		expect(computeLlamaDimensions('attn_output.weight', architecture)).toStrictEqual([8, 8])
-		expect(() => computeLlamaDimensions('rope_freqs.weight', architecture)).toThrow(
+		expect(computeTensorDimensions('attn_output.weight', architecture)).toStrictEqual([8, 8])
+		expect(() => computeTensorDimensions('rope_freqs.weight', architecture)).toThrow(
 			expect.objectContaining({ code: 'ARGUMENT' }),
 		)
 	})
 
-	it('counts the tensors listLlamaTensors lists, from the layer count alone', () => {
+	it('counts the tensors listLlamaTensors lists, without listing them', () => {
+		const shape = readArchitecture(configToMetadata(buildConfigJSON()))
 		for (const layers of [1, 2, 3, 30]) {
-			const architecture = { ...readArchitecture(configToMetadata(buildConfigJSON())), layers }
+			const architecture = { ...shape, layers }
 			for (const tied of [true, false]) {
-				expect(computeLlamaTensorCount(layers, tied)).toBe(
+				expect(computeTensorCount(architecture, tied)).toBe(
 					listLlamaTensors(architecture, tied).length,
 				)
 			}
 		}
-		expect(computeLlamaTensorCount(1, true)).toBe(FIXTURE_TENSORS.length)
-		expect(computeLlamaTensorCount(4_000_000_000, true)).toBe(36_000_000_002)
+		expect(computeTensorCount({ ...shape, layers: 1 }, true)).toBe(FIXTURE_TENSORS.length)
+		expect(computeTensorCount({ ...shape, layers: 4_000_000_000 }, true)).toBe(36_000_000_002)
 	})
 
 	it('refuses a declared layer count the checkpoint cannot hold with FORMAT, naming the count and the first missing tensor', () => {
@@ -2151,7 +2429,7 @@ describe('importBase', () => {
 				context: {
 					name: 'model.layers.1.input_layernorm.weight',
 					layers,
-					needed: computeLlamaTensorCount(layers, true),
+					needed: computeTensorCount({ ...TINY_ARCHITECTURE, layers }, true),
 					tensors: FIXTURE_TENSORS.length,
 				},
 				message: expect.stringContaining(String(layers)),
@@ -3163,11 +3441,23 @@ describe('checkSamplerOptions', () => {
 
 describe('memory layout', () => {
 	it('lays out SmolLM2-135M at its known parameter count', () => {
-		expect(computeHead(SMOLLM_ARCHITECTURE)).toBe(64)
 		expect(computeProjection(SMOLLM_ARCHITECTURE)).toBe(960)
+		expect(computeProjectedWidth(SMOLLM_ARCHITECTURE)).toBe(960)
 		expect(computeWeightLength(SMOLLM_ARCHITECTURE)).toBe(134515008)
 		expect(computeCacheOffset(SMOLLM_ARCHITECTURE)).toBe(0)
+		expect(computeBlockOffset(SMOLLM_ARCHITECTURE, 128, 1)).toBe(49152)
 		expect(computeActivationOffset(SMOLLM_ARCHITECTURE, 128)).toBe(1474560)
+	})
+
+	it('sizes the rows of Qwen3.5-0.8B: its channels, and the fused rows of each mixer', () => {
+		const delta = requireValue(QWEN35_ARCHITECTURE.delta)
+		expect(computeChannels(delta)).toBe(6144)
+		expect(computeDeltaProjection(delta)).toBe(8224)
+		expect(computeProjection(QWEN35_ARCHITECTURE)).toBe(5120)
+		expect(computeProjectedWidth(QWEN35_ARCHITECTURE)).toBe(8224)
+		// Where the attention rows are the wider ones, they set the row.
+		const narrow = { ...QWEN35_ARCHITECTURE, delta: { ...delta, keys: 1, values: 1 } }
+		expect(computeProjectedWidth(narrow)).toBe(5120)
 	})
 
 	it('opens the memory with the cache and aligns the activations to 16 elements', () => {
@@ -3176,6 +3466,8 @@ describe('memory layout', () => {
 			dimension: 20,
 			layers: 1,
 			groups: 1,
+			head: 5,
+			rotary: 5,
 			width: 1,
 			vocabulary: 1,
 		}
@@ -3521,15 +3813,69 @@ describe('checkContext', () => {
 		})
 	})
 
-	it('refuses heads that do not divide the dimension or each other', () => {
-		const architecture = { ...TEST_ARCHITECTURE, queries: 5 }
-		expect(captureError(() => checkContext({ ...context, architecture }))).toMatchObject({
+	it('refuses a llama shape whose heads do not span the dimension, rotate whole, or divide each other, or that has delta blocks', () => {
+		const faults: ReadonlyArray<Partial<Architecture>> = [
+			{ queries: 5 },
+			{ groups: 3 },
+			{ head: 8, rotary: 8 },
+			{ rotary: 8 },
+			{ delta: { interval: 4, keys: 2, values: 2, head: 8, taps: 4 } },
+		]
+		for (const fault of faults) {
+			const architecture = { ...TEST_ARCHITECTURE, ...fault }
+			expect(captureError(() => checkContext({ ...context, architecture }))).toMatchObject({
+				code: 'ARGUMENT',
+				message: expect.stringContaining('architecture needs'),
+			})
+		}
+	})
+
+	it('admits a hybrid shape, and refuses its delta blocks, rotary width, or heads outside their bounds, each fault alone', () => {
+		const pages = Math.ceil(computeMemoryLayout(HYBRID_ARCHITECTURE, 8).weights / MEMORY_PAGE)
+		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		const hybrid = { ...context, memory, architecture: HYBRID_ARCHITECTURE }
+		const delta = requireValue(HYBRID_ARCHITECTURE.delta)
+		expect(() => checkContext(hybrid)).not.toThrow()
+		const faults: ReadonlyArray<readonly [fault: Partial<Architecture>, message: string]> = [
+			// 4 value heads of 8 pass a width of 31, and 3 key heads do not divide 4 value heads.
+			[{ width: 31 }, 'fit the feed-forward width of 31'],
+			[{ delta: { ...delta, keys: 3 } }, 'divide their 4 value heads'],
+			[{ delta: { ...delta, values: 16 } }, 'fit the feed-forward width of 64'],
+			[{ rotary: 7 }, 'even rotary width'],
+			[{ rotary: 34 }, 'even rotary width'],
+			[{ groups: 3 }, 'divide its 2 query heads'],
+			[{ head: 0 }, 'head is not one'],
+			[{ delta: { ...delta, interval: 0 } }, 'delta.interval is not one'],
+			[{ delta: { ...delta, keys: 1.5 } }, 'delta.keys is not one'],
+			[{ delta: { ...delta, values: -1 } }, 'delta.values is not one'],
+			[{ delta: { ...delta, head: Number.NaN } }, 'delta.head is not one'],
+			[{ delta: { ...delta, taps: 0 } }, 'delta.taps is not one'],
+		]
+		for (const [fault, message] of faults) {
+			const architecture = { ...HYBRID_ARCHITECTURE, ...fault }
+			expect(captureError(() => checkContext({ ...hybrid, architecture }))).toMatchObject({
+				code: 'ARGUMENT',
+				message: expect.stringContaining(message),
+			})
+		}
+		const edge = { ...HYBRID_ARCHITECTURE, width: 32 }
+		expect(() => checkContext({ ...hybrid, architecture: edge })).not.toThrow()
+	})
+
+	it("counts a hybrid shape's caches, its widest fused rows, and its attention rows as the least memory", () => {
+		// 3 delta blocks of 192 + 256 elements at any limit, an attention block's key and value rows of 32,
+		// and fused rows of 192 and attention rows of 64: one page holds 8 of each row and not 64.
+		const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
+		const hybrid = { ...context, memory, architecture: HYBRID_ARCHITECTURE }
+		expect(() => checkContext({ ...hybrid, limit: 8 })).not.toThrow()
+		expect(captureError(() => checkContext({ ...hybrid, limit: 64 }))).toMatchObject({
 			code: 'ARGUMENT',
+			context: { bytes: MEMORY_PAGE, needed: 4 * (3 * 448 + 64 * (2 * 32 + 192 + 64)) },
 		})
 	})
 
 	it('refuses a SIMD head width that is not a multiple of 4', () => {
-		const architecture = { ...TEST_ARCHITECTURE, queries: 32, groups: 16 }
+		const architecture = { ...TEST_ARCHITECTURE, queries: 32, groups: 16, head: 2, rotary: 2 }
 		const module = requireValue(createContext({ limit: 8 }).module)
 		expect(captureError(() => checkContext({ ...context, architecture, module }))).toMatchObject({
 			code: 'ARGUMENT',
@@ -3579,6 +3925,20 @@ describe('checkBackboneOptions', async () => {
 			context: { digest: 7 },
 			message:
 				'A backbone refuses its options: digest is of type number, not 64 lowercase hexadecimal characters.',
+		})
+	})
+
+	it('refuses a family the forward does not run, naming it', () => {
+		const architecture = HYBRID_ARCHITECTURE
+		const bytes = 4 * computeMemoryLength(architecture, 8)
+		const memory = new WebAssembly.Memory({ initial: Math.ceil(bytes / MEMORY_PAGE) })
+		const context = { memory, strict: true, architecture, limit: 8 }
+		expect(() => checkContext(context)).not.toThrow()
+		expect(captureError(() => checkBackboneOptions({ ...options, context }))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { family: 'qwen35' },
+			message:
+				'A backbone refuses its options: the architecture\'s family is "qwen35", and the forward runs "llama".',
 		})
 	})
 
@@ -3918,6 +4278,30 @@ describe('buildAttendArguments', () => {
 			})
 		}
 		expect(() => buildAttendArguments(context, { layer: 0, count: 4, past: 4 })).not.toThrow()
+	})
+
+	it("resolves a hybrid shape's attention block after its delta blocks, over its own head and output width, and refuses a delta block", () => {
+		const hybrid = { ...context, architecture: HYBRID_ARCHITECTURE }
+		const activations = computeActivationOffset(HYBRID_ARCHITECTURE, 8)
+		expect(activations).toBe(3 * 448 + 2 * 8 * 32)
+		expect(buildAttendArguments(hybrid, { layer: 3, count: 2, past: 3 })).toStrictEqual([
+			activations * 4,
+			3 * 448 * 4,
+			(3 * 448 + 8 * 32) * 4,
+			(activations + 8 * 192) * 4,
+			3,
+			2,
+			2,
+			32,
+			192,
+			32,
+			64,
+		])
+		for (const layer of [0, 2, 4]) {
+			expect(
+				captureError(() => buildAttendArguments(hybrid, { layer, count: 1, past: 0 })),
+			).toMatchObject({ code: 'ARGUMENT', context: { layer } })
+		}
 	})
 })
 
@@ -4371,8 +4755,7 @@ describe('forward helpers', () => {
 	it('lays out the cache from element 0, the activation rows, the quantized region, and where the weights begin', () => {
 		expect(computeMemoryLayout(fixture, 128)).toStrictEqual({
 			cache: 0,
-			keys: [0],
-			values: [512],
+			blocks: [{ mixer: 'attention', keys: 0, values: 512 }],
 			activations: 1024,
 			projected: 0,
 			attended: 2048,
@@ -4381,10 +4764,267 @@ describe('forward helpers', () => {
 			gated: 5120,
 			product: 8192,
 			logits: 9728,
+			gates: 9992,
 			quantized: 44_096,
 			weights: 50_240,
 		})
 		expect(computeCacheOffset(fixture)).toBe(0)
+	})
+
+	it("lays out SmolLM2-135M's caches, activations, quantized region, and weights as literals, at a limit of 128", () => {
+		expect(computeMemoryLayout(SMOLLM_ARCHITECTURE, 128)).toStrictEqual({
+			cache: 0,
+			blocks: Array.from({ length: 30 }, (_, layer) => ({
+				mixer: 'attention',
+				keys: 49_152 * layer,
+				values: 49_152 * layer + 24_576,
+			})),
+			activations: 1_474_560,
+			projected: 0,
+			attended: 122_880,
+			residual: 196_608,
+			normed: 270_336,
+			gated: 344_064,
+			product: 737_280,
+			logits: 933_888,
+			gates: 983_040,
+			quantized: 9_830_400,
+			weights: 10_616_832,
+		})
+		const weights = computeWeightLayout(
+			SMOLLM_ARCHITECTURE,
+			128,
+			buildLayoutTensors(SMOLLM_ARCHITECTURE, {}),
+		)
+		// An embedding of 49,152 rows of 612 bytes, then blocks of 3,764,736 bytes.
+		expect(weights).toStrictEqual({
+			embedding: { offset: 10_616_832, format: 'Q8_0', rows: 49_152 },
+			blocks: Array.from({ length: 30 }, (_, layer) => {
+				const start = 40_697_856 + 3_764_736 * layer
+				return {
+					mixer: 'attention',
+					attention: start,
+					projection: [{ offset: start + 2304, format: 'Q8_0', rows: 960 }],
+					output: { offset: start + 589_824, format: 'Q8_0', rows: 576 },
+					feedforward: start + 942_336,
+					gate: [{ offset: start + 944_640, format: 'Q8_0', rows: 3072 }],
+					down: { offset: start + 2_824_704, format: 'Q8_0', rows: 576 },
+				}
+			}),
+			norm: 153_639_936,
+			length: 153_642_240,
+		})
+	})
+
+	it("lays out Qwen3.5-0.8B's caches, activations, quantized region, and weights as literals, at a limit of 128", () => {
+		const layout = computeMemoryLayout(QWEN35_ARCHITECTURE, 128)
+		const { blocks, ...regions } = layout
+		expect(regions).toStrictEqual({
+			cache: 0,
+			activations: 5_836_800,
+			projected: 0,
+			attended: 1_052_672,
+			residual: 1_314_816,
+			normed: 1_445_888,
+			gated: 1_576_960,
+			product: 2_494_464,
+			logits: 2_953_216,
+			gates: 3_201_536,
+			quantized: 37_201_920,
+			weights: 39_036_928,
+		})
+		expect(blocks.slice(0, 5)).toStrictEqual([
+			{ mixer: 'delta', window: 0, matrix: 18_432 },
+			{ mixer: 'delta', window: 280_576, matrix: 299_008 },
+			{ mixer: 'delta', window: 561_152, matrix: 579_584 },
+			{ mixer: 'attention', keys: 841_728, values: 907_264 },
+			{ mixer: 'delta', window: 972_800, matrix: 991_232 },
+		])
+		expect(blocks.map((block) => block.mixer)).toStrictEqual(computeMixers(QWEN35_ARCHITECTURE))
+		expect(blocks.at(-1)).toStrictEqual({
+			mixer: 'attention',
+			keys: 5_705_728,
+			values: 5_771_264,
+		})
+		// The bytes the design states: the cache and its recurrent part, the activations, the quantized
+		// region, and the weights.
+		expect(4 * layout.activations).toBe(23_347_200)
+		expect(4 * 18 * 280_576).toBe(20_201_472)
+		expect(layout.quantized - 4 * layout.activations).toBe(13_854_720)
+		expect(layout.weights - layout.quantized).toBe(1_835_008)
+		expect(4 * computeMemoryLength(QWEN35_ARCHITECTURE, 128)).toBe(layout.weights)
+		const weights = computeWeightLayout(QWEN35_ARCHITECTURE, 128, buildQwen35Tensors())
+		expect(weights.embedding).toStrictEqual({
+			offset: 39_036_928,
+			format: 'Q8_0',
+			rows: 248_320,
+		})
+		expect(weights.blocks[0]).toStrictEqual({
+			mixer: 'delta',
+			delta: 309_209_088,
+			projection: [{ offset: 309_213_184, format: 'Q8_0', rows: 8224 }],
+			taps: 318_160_896,
+			bias: 318_259_200,
+			decay: 318_259_264,
+			norm: 318_259_328,
+			output: { offset: 318_259_840, format: 'Q8_0', rows: 1024 },
+			feedforward: 320_488_064,
+			gate: [{ offset: 320_492_160, format: 'Q8_0', rows: 7168 }],
+			down: { offset: 328_290_944, format: 'Q8_0', rows: 1024 },
+		})
+		expect(weights.blocks[3]).toStrictEqual({
+			mixer: 'attention',
+			attention: 378_152_832,
+			projection: [{ offset: 378_156_928, format: 'Q8_0', rows: 5120 }],
+			query: 383_727_488,
+			key: 383_728_512,
+			output: { offset: 383_729_536, format: 'Q8_0', rows: 1024 },
+			feedforward: 385_957_760,
+			gate: [{ offset: 385_961_856, format: 'Q8_0', rows: 7168 }],
+			down: { offset: 393_760_640, format: 'Q8_0', rows: 1024 },
+		})
+		expect(weights.blocks.map((block) => block.mixer)).toStrictEqual(
+			computeMixers(QWEN35_ARCHITECTURE),
+		)
+		expect(weights.length - layout.weights).toBe(800_881_920)
+		expect(weights.length).toBe(839_918_848)
+		expect(weights.length).toBeLessThan(2 ** 31)
+	})
+
+	it('sizes the caches of Qwen3.5-0.8B and 4B at three limits, the recurrent part fixed', () => {
+		const larger: Architecture = {
+			...QWEN35_ARCHITECTURE,
+			dimension: 2560,
+			layers: 32,
+			queries: 16,
+			groups: 4,
+			width: 9216,
+			delta: { interval: 4, keys: 16, values: 32, head: 128, taps: 4 },
+		}
+		for (const [architecture, recurrent, totals] of [
+			[QWEN35_ARCHITECTURE, 20_201_472, [23_347_200, 32_784_384, 70_533_120]],
+			[larger, 52_690_944, [61_079_552, 86_245_376, 186_908_672]],
+		] as const) {
+			expect(4 * computeBlockOffset(architecture, 0, architecture.layers)).toBe(recurrent)
+			expect(
+				[128, 512, 2048].map((limit) => 4 * computeActivationOffset(architecture, limit)),
+			).toStrictEqual(totals)
+		}
+	})
+
+	it("splits a delta block's fused rows into a run per format, in the table's order, and refuses taps that are not F32", () => {
+		const tensors = buildQwen35Tensors()
+		const mixed = tensors.map((tensor): GGUFTensor => {
+			if (tensor.name === 'blk.0.attn_gate.weight') return { ...tensor, format: 'Q4_K' }
+			return tensor.name === 'blk.0.ssm_alpha.weight' ? { ...tensor, format: 'BF16' } : tensor
+		})
+		const [block] = computeWeightLayout(QWEN35_ARCHITECTURE, 128, mixed).blocks
+		expect(block?.projection.map((run) => [run.format, run.rows])).toStrictEqual([
+			['Q8_0', 6144],
+			['Q4_K', 2048],
+			['Q8_0', 16],
+			['F32', 16],
+		])
+		for (const format of ['F16', 'BF16', 'Q8_0'] as const) {
+			const name = 'blk.5.ssm_conv1d.weight'
+			const stored = tensors.map((tensor) =>
+				tensor.name === name ? { ...tensor, format } : tensor,
+			)
+			expect(
+				captureError(() => computeWeightLayout(QWEN35_ARCHITECTURE, 128, stored)),
+			).toMatchObject({ code: 'FORMAT', context: { name, format } })
+		}
+		for (const name of ['blk.0.ssm_a', 'blk.3.attn_q_norm.weight', 'blk.3.attn_q.weight']) {
+			const lacking = tensors.filter((tensor) => tensor.name !== name)
+			expect(
+				captureError(() => computeWeightLayout(QWEN35_ARCHITECTURE, 128, lacking)),
+			).toMatchObject({ code: 'FORMAT', context: { name } })
+			const widened = tensors.map((tensor) =>
+				tensor.name === name ? { ...tensor, dimensions: [1, ...tensor.dimensions] } : tensor,
+			)
+			expect(
+				captureError(() => computeWeightLayout(QWEN35_ARCHITECTURE, 128, widened)),
+			).toMatchObject({ code: 'FORMAT', context: { name } })
+		}
+	})
+
+	it("writes each tensor of a hybrid base where the layout places its member, in the table's order", () => {
+		const base = buildHybridBase()
+		const header = readGGUFHeader(base)
+		const architecture = readArchitecture(header.metadata)
+		const weights = computeWeightLayout(architecture, 8, header.tensors)
+		const pages = Math.ceil(weights.length / MEMORY_PAGE)
+		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		writeWeights(memory, base, header, weights)
+		const [delta, attention] = [weights.blocks[1], weights.blocks[3]]
+		if (delta?.mixer !== 'delta' || attention?.mixer !== 'attention') {
+			throw new Error('The hybrid base lays out another block pattern.')
+		}
+		const places: ReadonlyArray<readonly [name: string, offset: number | undefined]> = [
+			['token_embd.weight', weights.embedding.offset],
+			['blk.1.attn_norm.weight', delta.delta],
+			['blk.1.attn_qkv.weight', delta.projection[0]?.offset],
+			['blk.1.attn_gate.weight', (delta.projection[0]?.offset ?? 0) + 4 * 32 * 64],
+			['blk.1.ssm_beta.weight', (delta.projection[0]?.offset ?? 0) + 4 * 32 * 96],
+			['blk.1.ssm_alpha.weight', (delta.projection[0]?.offset ?? 0) + 4 * 32 * 100],
+			['blk.1.ssm_conv1d.weight', delta.taps],
+			['blk.1.ssm_dt.bias', delta.bias],
+			['blk.1.ssm_a', delta.decay],
+			['blk.1.ssm_norm.weight', delta.norm],
+			['blk.1.ssm_out.weight', delta.output.offset],
+			['blk.1.post_attention_norm.weight', delta.feedforward],
+			['blk.1.ffn_gate.weight', delta.gate[0]?.offset],
+			['blk.1.ffn_up.weight', (delta.gate[0]?.offset ?? 0) + 4 * 32 * 64],
+			['blk.1.ffn_down.weight', delta.down.offset],
+			['blk.3.attn_norm.weight', attention.attention],
+			['blk.3.attn_q.weight', attention.projection[0]?.offset],
+			['blk.3.attn_k.weight', (attention.projection[0]?.offset ?? 0) + 4 * 32 * 128],
+			['blk.3.attn_v.weight', (attention.projection[0]?.offset ?? 0) + 4 * 32 * 160],
+			['blk.3.attn_q_norm.weight', attention.query],
+			['blk.3.attn_k_norm.weight', attention.key],
+			['blk.3.attn_output.weight', attention.output.offset],
+			['blk.3.post_attention_norm.weight', attention.feedforward],
+			['blk.3.ffn_gate.weight', attention.gate[0]?.offset],
+			['blk.3.ffn_up.weight', (attention.gate[0]?.offset ?? 0) + 4 * 32 * 64],
+			['blk.3.ffn_down.weight', attention.down.offset],
+			['output_norm.weight', weights.norm],
+		]
+		for (const [name, offset] of places) {
+			const tensor = requireValue(
+				header.tensors.find((entry) => entry.name === name),
+				name,
+			)
+			const start = header.offset + tensor.offset
+			const length = computeTensorBytes(tensor)
+			expect([
+				name,
+				new Uint8Array(memory.buffer).slice(requireValue(offset), requireValue(offset) + length),
+			]).toStrictEqual([name, base.slice(start, start + length)])
+		}
+		const runs = collectBlockRuns(delta)
+		expect([...runs.keys()].toSorted()).toStrictEqual(
+			[...new Set(Object.values(BLOCK_TENSORS.qwen35.delta))].toSorted(),
+		)
+		expect(runs.get('gate')).toBe(delta.gate)
+		expect(runs.get('taps')).toStrictEqual([{ offset: delta.taps, format: 'F32', rows: 1 }])
+		expect([...collectBlockRuns(attention).keys()].toSorted()).toStrictEqual(
+			[...new Set(Object.values(BLOCK_TENSORS.qwen35.attention))].toSorted(),
+		)
+	})
+
+	it('turns only the rotary width, over the base its own width divides, apart from the head', () => {
+		const table = computeRotaryTable(QWEN35_ARCHITECTURE, 3)
+		expect(table).toHaveLength(3 * 64)
+		for (const [position, pair] of [
+			[1, 0],
+			[2, 1],
+			[2, 31],
+		] as const) {
+			const angle = position * 10_000_000 ** -(pair / 32)
+			const slot = 2 * (position * 32 + pair)
+			expect(Math.abs((table[slot] ?? 0) - Math.cos(angle))).toBeLessThan(1e-12)
+			expect(Math.abs((table[slot + 1] ?? 0) - Math.sin(angle))).toBeLessThan(1e-12)
+		}
 	})
 
 	it('derives every region but the weights from the shape and the limit, the quantized region holding 4 * limit * the widest input', () => {
@@ -4393,12 +5033,14 @@ describe('forward helpers', () => {
 				const layout = computeMemoryLayout(architecture, limit)
 				const widest = Math.max(architecture.dimension, architecture.width)
 				expect(layout.logits).toBe(layout.product + limit * architecture.width)
-				expect(layout.keys[1] ?? layout.keys[0]).toBe(
-					architecture.layers > 1 ? 2 * limit * architecture.groups * computeHead(architecture) : 0,
-				)
-				expect(
-					4 * (layout.activations + layout.logits + architecture.vocabulary),
-				).toBeLessThanOrEqual(layout.quantized)
+				const span = limit * architecture.groups * architecture.head
+				expect(layout.blocks[1]).toStrictEqual({
+					mixer: 'attention',
+					keys: 2 * span,
+					values: 3 * span,
+				})
+				expect(layout.gates).toBe(layout.logits + architecture.vocabulary)
+				expect(4 * (layout.activations + layout.gates)).toBeLessThanOrEqual(layout.quantized)
 				expect(layout.weights - layout.quantized).toBe(
 					4 * alignOffset(limit * widest, MEMORY_ALIGNMENT),
 				)
@@ -4421,7 +5063,9 @@ describe('forward helpers', () => {
 		const weights = computeWeightLayout(LAYOUT_ARCHITECTURE, 16, tensors)
 		const start = computeMemoryLayout(LAYOUT_ARCHITECTURE, 16).weights
 		expect(weights.embedding).toStrictEqual({ offset: start, format: 'Q8_0', rows: 8 })
-		const block = requireValue(weights.blocks[0], 'block 0')
+		const blocks = weights.blocks.filter((entry) => entry.mixer === 'attention')
+		expect(blocks).toHaveLength(2)
+		const block = requireValue(blocks[0], 'block 0')
 		expect(block.attention).toBe(start + 2176)
 		expect(block.projection.map((run) => [run.format, run.rows])).toStrictEqual([
 			['Q8_0', 384],
@@ -4438,7 +5082,7 @@ describe('forward helpers', () => {
 		expect(weights.length).toBe(weights.norm + 4 * 256)
 		const offsets = [
 			weights.embedding.offset,
-			...weights.blocks.flatMap((entry) => [
+			...blocks.flatMap((entry) => [
 				entry.attention,
 				...entry.projection.map((run) => run.offset),
 				entry.output.offset,
@@ -4461,11 +5105,16 @@ describe('forward helpers', () => {
 			layers: 1,
 			queries: 256,
 			groups: 1,
+			head: 3,
+			rotary: 2,
 			width: 768,
 		}
 		const weights = computeWeightLayout(shape, 16, buildLayoutTensors(shape, LAYOUT_FORMATS))
 		const start = computeMemoryLayout(shape, 16).weights
-		const block = requireValue(weights.blocks[0], 'block 0')
+		const block = requireValue(
+			weights.blocks.filter((entry) => entry.mixer === 'attention')[0],
+			'block 0',
+		)
 		expect(start % 64).toBe(0)
 		expect(block.projection.map((run) => [run.format, run.rows])).toStrictEqual([
 			['Q8_0', 771],

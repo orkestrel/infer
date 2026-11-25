@@ -3,7 +3,7 @@ import {
 	buildGGUF,
 	buildHeadGGUF,
 	ChatTemplate,
-	computeLlamaTensorCount,
+	computeTensorCount,
 	createChatTemplate,
 	createHTTPSource,
 	digestBytes,
@@ -21,10 +21,13 @@ import {
 	isSeed,
 	LearnJudge,
 	LearnProvider,
+	matchesElements,
 	MemorySource,
+	QWEN35_PATTERN,
 	readGGUFHeader,
 	Sampler,
 	SerialExecutor,
+	splitPieces,
 	THREAD_FAULT_LIMIT,
 	THREAD_STATUS_SLOTS,
 	ThreadExecutor,
@@ -34,7 +37,10 @@ import { MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildHeadFixture,
+	buildHybridBase,
 	buildLayeredBase,
+	buildQwen35Metadata,
+	buildQwen35Tokens,
 	buildTinyBase,
 	buildTinyChatBase,
 	buildTokenizerMetadata,
@@ -44,6 +50,7 @@ import {
 	createRangeFetch,
 	HOSTILE_LAYERS,
 	JUDGE_QUESTIONS,
+	QWEN35_TEXTS,
 	TINY_ARCHITECTURE,
 } from '../../setup.js'
 
@@ -131,6 +138,49 @@ describe('createTokenizer', () => {
 		expect(tokenizer.decode([264, 265])).toBe('<|im_start|><|im_end|>')
 	})
 
+	it("encodes texts to the ids Ollama's runner gives them under the Qwen3.5 pre-tokenizer, and to others under another", () => {
+		const tokens = buildQwen35Tokens()
+		const ids = new Map(
+			QWEN35_TEXTS.flatMap(([, emitted, symbols]) =>
+				symbols.split(' ').map((symbol, index) => [symbol, emitted[index]] as const),
+			),
+		)
+		const tokenizer = createTokenizer(buildQwen35Metadata('qwen35'))
+		for (const [text, emitted, symbols] of QWEN35_TEXTS) {
+			expect(symbols.split(' ')).toHaveLength(emitted.length)
+			expect(tokenizer.encode(text).map((index) => ids.get(tokens[index] ?? ''))).toStrictEqual(
+				emitted,
+			)
+			expect(tokenizer.decode(tokenizer.encode(text))).toBe(text)
+		}
+		expect([tokenizer.begin, tokenizer.ends]).toStrictEqual([undefined, [0, 2]])
+		// Of the recorded texts, the first merges and the last splits its special tokens out alike under
+		// both patterns.
+		const other = createTokenizer(buildQwen35Metadata('gpt-2'))
+		expect(
+			QWEN35_TEXTS.map(([text]) => matchesElements(other.encode(text), tokenizer.encode(text))),
+		).toStrictEqual([true, false, false, false, true])
+	})
+
+	it('splits each digit, each line end, and each contraction of either case as the Qwen3.5 pre-tokenizer does', () => {
+		for (const [text, pieces] of [
+			["We'LL pay 12", ['We', "'LL", ' pay', ' ', '1', '2']],
+			["it'Sall x'TIS", ['it', "'S", 'all', ' x', "'T", 'IS']],
+			[
+				"it'S I'M 'RE 'Ve 'D 'T",
+				['it', "'S", ' I', "'M", " '", 'RE', " '", 'Ve', " '", 'D', " '", 'T'],
+			],
+			['x\u{301}y', ['x\u{301}y']],
+			['a \n\n b', ['a', ' \n\n', ' b']],
+			['a!\r\n\r\nb', ['a', '!\r\n\r\n', 'b']],
+			['a   b  ', ['a', '  ', ' b', '  ']],
+			['\u{663}\u{2177}', ['\u{663}', '\u{2177}']],
+		] as const) {
+			expect(splitPieces(text, QWEN35_PATTERN)).toStrictEqual(pieces)
+		}
+		expect(QWEN35_PATTERN.flags).toBe('gu')
+	})
+
 	it('refuses tokenizer keys it cannot read with FORMAT', () => {
 		for (const changes of [
 			[['tokenizer.ggml.model', { encoding: 'string', value: 'llama' }]],
@@ -153,6 +203,15 @@ describe('createTokenizer', () => {
 				expect.objectContaining({ code: 'FORMAT' }),
 			)
 		}
+		expect(
+			captureError(() =>
+				createTokenizer(
+					buildTokenizerMetadata([['tokenizer.ggml.pre', { encoding: 'string', value: 'qwen2' }]]),
+				),
+			),
+		).toMatchObject({
+			message: 'The pre-tokenizer is "qwen2"; the runtime reads "smollm", "gpt-2", "qwen35".',
+		})
 	})
 })
 
@@ -278,6 +337,20 @@ describe('createBackbone', () => {
 		expect(await backbone.embed([1, 2], 1)).toHaveLength(16)
 	})
 
+	it('refuses a base of a family the forward does not run with FORMAT, leaving the executor unstarted', async () => {
+		const executor = new SerialExecutor()
+		await expect(
+			createBackbone(new MemorySource(buildHybridBase()), { executor, limit: 8 }),
+		).rejects.toMatchObject({
+			code: 'FORMAT',
+			message: 'The base\'s architecture is "qwen35"; the forward runs "llama".',
+			context: { key: 'general.architecture' },
+		})
+		const backbone = await createBackbone(new MemorySource(BASE), { executor })
+		onTestFinished(() => backbone.destroy())
+		expect(await backbone.embed([1, 2], 1)).toHaveLength(16)
+	})
+
 	it('refuses memory past one WebAssembly memory before allocating it: ARGUMENT for a limit, FORMAT for a base', async () => {
 		const executor = new SerialExecutor()
 		await expect(
@@ -308,15 +381,13 @@ describe('createBackbone', () => {
 				code: 'FORMAT',
 				context: {
 					layers,
-					needed: computeLlamaTensorCount(layers, true),
+					needed: computeTensorCount({ ...TINY_ARCHITECTURE, layers }, true),
 					tensors: BASE_HEADER.tensors.length,
 				},
 				message: expect.stringContaining(String(layers)),
 			})
 		}
-		expect(BASE_HEADER.tensors).toHaveLength(
-			computeLlamaTensorCount(TINY_ARCHITECTURE.layers, true),
-		)
+		expect(BASE_HEADER.tensors).toHaveLength(computeTensorCount(TINY_ARCHITECTURE, true))
 		const backbone = await createBackbone(
 			new MemorySource(buildLayeredBase(TINY_ARCHITECTURE.layers)),
 			{ executor },

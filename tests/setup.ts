@@ -60,6 +60,11 @@ import {
 	createTokenizer,
 	digestBytes,
 	alignOffset,
+	encodeGGUFBigInts,
+	encodeGGUFNumbers,
+	encodeGGUFString,
+	encodeGGUFTensor,
+	encodeGGUFValue,
 	GGUF_ALIGNMENT,
 	GGUF_BLOCKS,
 	importBase,
@@ -1817,10 +1822,13 @@ export const MALFORMED_PROGRAMS: ReadonlyArray<readonly [value: unknown, fault: 
  * multiply of 160 rows by 64 columns.
  */
 export const TEST_ARCHITECTURE: Architecture = Object.freeze({
+	family: 'llama',
 	dimension: 64,
 	layers: 2,
 	queries: 4,
 	groups: 2,
+	head: 16,
+	rotary: 16,
 	width: 160,
 	vocabulary: 4,
 	theta: 10000,
@@ -1898,10 +1906,13 @@ export function computeGateReference(
 
 /** Holds SmolLM2-135M's decoder shape, as its GGUF metadata records it. */
 export const SMOLLM_ARCHITECTURE: Architecture = Object.freeze({
+	family: 'llama',
 	dimension: 576,
 	layers: 30,
 	queries: 9,
 	groups: 3,
+	head: 64,
+	rotary: 64,
 	width: 1536,
 	vocabulary: 49152,
 	theta: 100000,
@@ -2064,10 +2075,13 @@ export function executeForward(
  * a multiply reads up to 64 tokens of 1,536 columns, and the quantized region holds them.
  */
 export const BLOCK_ARCHITECTURE: Architecture = Object.freeze({
+	family: 'llama',
 	dimension: 576,
 	layers: 1,
 	queries: 9,
 	groups: 3,
+	head: 64,
+	rotary: 64,
 	width: 1536,
 	vocabulary: 8,
 	theta: 10_000,
@@ -2251,10 +2265,13 @@ export function createBlockContext(
  * 64 lanes over 2 key-value heads, and a width of 512, so every block format holds whole blocks.
  */
 export const LAYOUT_ARCHITECTURE: Architecture = Object.freeze({
+	family: 'llama',
 	dimension: 256,
 	layers: 2,
 	queries: 4,
 	groups: 2,
+	head: 64,
+	rotary: 64,
 	width: 512,
 	vocabulary: 8,
 	theta: 10_000,
@@ -2297,6 +2314,431 @@ export function buildLayoutTensors(
 		format: formats[name] ?? (dimensions.length === 1 ? 'F32' : 'Q8_0'),
 		offset: 0,
 	}))
+}
+
+/**
+ * Holds Qwen3.5-0.8B's decoder shape, as the header of Ollama's `qwen3.5:0.8b-q8_0` model blob records
+ * it.
+ */
+export const QWEN35_ARCHITECTURE: Architecture = Object.freeze({
+	family: 'qwen35',
+	dimension: 1024,
+	layers: 24,
+	queries: 8,
+	groups: 2,
+	head: 256,
+	rotary: 64,
+	width: 3584,
+	vocabulary: 248_320,
+	theta: 10_000_000,
+	epsilon: Math.fround(1e-6),
+	delta: Object.freeze({ interval: 4, keys: 16, values: 16, head: 128, taps: 4 }),
+})
+
+/**
+ * Lists the first metadata entries of Ollama's `qwen3.5:0.8b-q8_0` model blob (SHA-256 `889ea3b9143c…`),
+ * in file order: every `general.*` and `qwen35.*` key that precedes its `tokenizer.*` keys.
+ */
+export const QWEN35_ENTRIES: ReadonlyArray<readonly [key: string, value: GGUFValue]> =
+	Object.freeze([
+		['general.architecture', { encoding: 'string', value: 'qwen35' }],
+		['general.type', { encoding: 'string', value: 'model' }],
+		['general.name', { encoding: 'string', value: 'Source' }],
+		['general.size_label', { encoding: 'string', value: '752M' }],
+		['general.license', { encoding: 'string', value: 'apache-2.0' }],
+		[
+			'general.license.link',
+			{
+				encoding: 'string',
+				value: 'https://huggingface.co/Qwen/Qwen3.5-0.8B/blob/main/LICENSE',
+			},
+		],
+		['general.base_model.count', { encoding: 'uint32', value: 1 }],
+		['general.base_model.0.name', { encoding: 'string', value: 'Qwen3.5 0.8B Base' }],
+		['general.base_model.0.organization', { encoding: 'string', value: 'Qwen' }],
+		[
+			'general.base_model.0.repo_url',
+			{ encoding: 'string', value: 'https://huggingface.co/Qwen/Qwen3.5-0.8B-Base' },
+		],
+		['general.tags', { encoding: 'array', element: 'string', value: ['image-text-to-text'] }],
+		['qwen35.block_count', { encoding: 'uint32', value: 24 }],
+		['qwen35.context_length', { encoding: 'uint32', value: 262_144 }],
+		['qwen35.embedding_length', { encoding: 'uint32', value: 1024 }],
+		['qwen35.feed_forward_length', { encoding: 'uint32', value: 3584 }],
+		['qwen35.attention.head_count', { encoding: 'uint32', value: 8 }],
+		['qwen35.attention.head_count_kv', { encoding: 'uint32', value: 2 }],
+		[
+			'qwen35.rope.dimension_sections',
+			{ encoding: 'array', element: 'int32', value: [11, 11, 10, 0] },
+		],
+		['qwen35.rope.freq_base', { encoding: 'float32', value: 10_000_000 }],
+		[
+			'qwen35.attention.layer_norm_rms_epsilon',
+			{ encoding: 'float32', value: 9.999999974752427e-7 },
+		],
+		['qwen35.attention.key_length', { encoding: 'uint32', value: 256 }],
+		['qwen35.attention.value_length', { encoding: 'uint32', value: 256 }],
+		['qwen35.ssm.conv_kernel', { encoding: 'uint32', value: 4 }],
+		['qwen35.ssm.state_size', { encoding: 'uint32', value: 128 }],
+		['qwen35.ssm.group_count', { encoding: 'uint32', value: 16 }],
+		['qwen35.ssm.time_step_rank', { encoding: 'uint32', value: 16 }],
+		['qwen35.ssm.inner_size', { encoding: 'uint32', value: 2048 }],
+		[
+			'qwen35.attention.recurrent_layers',
+			{
+				encoding: 'array',
+				element: 'bool',
+				value: Array.from({ length: 6 }, () => [true, true, true, false]).flat(),
+			},
+		],
+		['qwen35.full_attention_interval', { encoding: 'uint32', value: 4 }],
+		['qwen35.rope.dimension_count', { encoding: 'uint32', value: 64 }],
+	])
+
+/** Holds the SHA-256 of bytes 24 to 1,497 of that blob, which are `QWEN35_ENTRIES` as it stores them. */
+export const QWEN35_ENTRIES_DIGEST =
+	'2bde8e36a30bce3cb7d6ca00c6b0cdd3b15070669d509265335b55b229cd4985'
+
+/** Holds the SHA-256 of that blob's 320 tensor records, 18,837 bytes as it stores them. */
+export const QWEN35_RECORDS_DIGEST =
+	'8204aa3d2cd4bd71898747c8576560179b4dfad72e770c658df46572402a175d'
+
+/** Holds the byte length of that blob, which a read of its header alone takes as the file's size. */
+export const QWEN35_SIZE = 811_843_520
+
+/** Lists the extents, innermost first, of a delta block's tensors in that blob, by suffix, in file order. */
+export const QWEN35_DELTA_EXTENTS: Readonly<Record<string, readonly number[]>> = Object.freeze({
+	'attn_gate.weight': [1024, 2048],
+	'attn_norm.weight': [1024],
+	'attn_qkv.weight': [1024, 6144],
+	'ffn_down.weight': [3584, 1024],
+	'ffn_gate.weight': [1024, 3584],
+	'ffn_up.weight': [1024, 3584],
+	'post_attention_norm.weight': [1024],
+	ssm_a: [16],
+	'ssm_alpha.weight': [1024, 16],
+	'ssm_beta.weight': [1024, 16],
+	'ssm_conv1d.weight': [4, 6144],
+	'ssm_dt.bias': [16],
+	'ssm_norm.weight': [128],
+	'ssm_out.weight': [2048, 1024],
+})
+
+/** Lists the extents of an attention block's tensors in that blob, by suffix, in file order. */
+export const QWEN35_ATTENTION_EXTENTS: Readonly<Record<string, readonly number[]>> = Object.freeze({
+	'attn_k.weight': [1024, 512],
+	'attn_k_norm.weight': [256],
+	'attn_norm.weight': [1024],
+	'attn_output.weight': [2048, 1024],
+	'attn_q.weight': [1024, 4096],
+	'attn_q_norm.weight': [256],
+	'attn_v.weight': [1024, 512],
+	'ffn_down.weight': [3584, 1024],
+	'ffn_gate.weight': [1024, 3584],
+	'ffn_up.weight': [1024, 3584],
+	'post_attention_norm.weight': [1024],
+})
+
+/**
+ * Builds the tensor records of a `qwen35` file whose every fourth block is an attention block, in the
+ * order and at the offsets Ollama's blobs store them, with matrices of one format and `F32` gains,
+ * vectors, and convolution taps.
+ *
+ * @param layers - The number of blocks
+ * @param outer - The extents of the tensors outside the blocks, by name
+ * @param delta - The extents of a delta block's tensors, by suffix
+ * @param attention - The extents of an attention block's tensors, by suffix
+ * @param format - The format of each matrix
+ * @returns The records
+ */
+export function buildHybridTensors(
+	layers: number,
+	outer: Readonly<Record<string, readonly number[]>>,
+	delta: Readonly<Record<string, readonly number[]>>,
+	attention: Readonly<Record<string, readonly number[]>>,
+	format: GGUFFormat,
+): readonly GGUFTensor[] {
+	const blocks = Array.from({ length: layers }, (_, layer) =>
+		Object.entries(layer % 4 === 3 ? attention : delta).map(
+			([suffix, dimensions]) => [`blk.${layer}.${suffix}`, dimensions] as const,
+		),
+	).flat()
+	return [...Object.entries(outer), ...blocks].reduce<readonly GGUFTensor[]>(
+		(placed, [name, dimensions]) => {
+			const prior = placed.at(-1)
+			const matrix = dimensions.length === 2 && !name.endsWith('.ssm_conv1d.weight')
+			return [
+				...placed,
+				{
+					name,
+					dimensions,
+					format: matrix ? format : 'F32',
+					offset:
+						prior === undefined
+							? 0
+							: alignOffset(prior.offset + computeTensorBytes(prior), GGUF_ALIGNMENT),
+				},
+			]
+		},
+		[],
+	)
+}
+
+/** Builds the tensor records of Ollama's `qwen3.5:0.8b-q8_0` model blob, in file order. */
+export function buildQwen35Tensors(): readonly GGUFTensor[] {
+	return buildHybridTensors(
+		24,
+		{ 'output_norm.weight': [1024], 'token_embd.weight': [1024, 248_320] },
+		QWEN35_DELTA_EXTENTS,
+		QWEN35_ATTENTION_EXTENTS,
+		'Q8_0',
+	)
+}
+
+/**
+ * Builds the header of Ollama's `qwen3.5:0.8b-q8_0` model blob, cut to what its decoder shape and its
+ * tensors need: `QWEN35_ENTRIES`, a token list of the blob's length whose tokens are empty, and its
+ * tensor records.
+ *
+ * @returns The header's bytes, which a reader takes with the size `QWEN35_SIZE`
+ */
+export function buildQwen35Header(): Uint8Array<ArrayBuffer> {
+	const tensors = buildQwen35Tensors()
+	const entries: ReadonlyArray<readonly [string, GGUFValue]> = [
+		...QWEN35_ENTRIES,
+		[
+			'tokenizer.ggml.tokens',
+			{ encoding: 'array', element: 'string', value: Array.from({ length: 248_320 }, () => '') },
+		],
+	]
+	return joinBytes([
+		Uint8Array.from(GGUF_MAGIC_BYTES),
+		encodeGGUFNumbers('uint32', [3]),
+		encodeGGUFBigInts('uint64', [BigInt(tensors.length), BigInt(entries.length)]),
+		...entries.flatMap(([key, value]) => [encodeGGUFString(key), encodeGGUFValue(value)]),
+		...tensors.map((tensor) => encodeGGUFTensor(tensor)),
+	])
+}
+
+/**
+ * Lists the merges of the Qwen3.5 tokenizer whose joined symbol sits inside a piece of a
+ * `QWEN35_TEXTS` text, in rank order: every merge of the file that could change how those texts encode.
+ */
+export const QWEN35_MERGES: readonly string[] = Object.freeze(
+	[
+		`i n|Ġ t|e r|o n|r e|e n|Ġt h|Ċ Ċ|Ġ c|l e|i t|a n|a r|Ġth e|o u|i s|in g|e d|Ġ d|Ġ m|r o|n d`,
+		`Ġ in|Ġ h|en t|Ġ n|a m|č Ċ|s e|Ġ l|a d|Ġ "|o l|t h|u s|Ġ '|am e|c k|Ġ y|h e|n t|en d|Ġ it|Ġ r`,
+		`d e|Ġ W|in e|in d|Ġy ou|o c|Ġ le|Ġh e|v e|Ġ i|n ame|Ġc an|Ġd o|l l|t e|Ġ #|Ġ Ċ|l i|R E|" :`,
+		`s er|Ġthe y|u se|n e|ar k|čĊ čĊ|us er|c a|Ġ ro|' t|ol l|n g|l ine|ro l|ro ll|o ck|e y|Ġin d`,
+		`ĊĊ Ċ|Ġd on|m a|th e|f e|Ġm ark|Ġc a|ad ing|' re|a f|m e|ad i|' m|d o|Ġle ad|e ad|n a|Ġm ar`,
+		`l in|m ark|L L|Ġn a|c an|{ "|Ġin de|d en|m ar|a fe|ĉ end|Ġle ading|t ed|ent e|Ġro ck|d ing`,
+		`Ġm a|ĉ e|d i|" }|y ou|t i|n am|W E|e a|' S|d on|ent ed|y o|' T|Ġind ent|ĠW E|th ey|ro ck`,
+		`le ading|nt e|le ad|in de|ro c|' D|Ġca f|Ġy o|ad in|ind ent|he y|Ã ¯|Ġca fe|nd e|V e|' n|r k`,
+		`Ì ģ|d ent|ind en|Ġro c|ca f|d in|ĉ en|le a|' L|Ġna Ã¯|' r|Ġind en|nd en|t is`,
+	].flatMap((line) => line.split('|')),
+)
+
+/**
+ * Lists texts with the ids that Ollama 0.40.16's runner gave them on its `qwen3.5:0.8b-q8_0` model
+ * blob, recorded on 2026-11-25, and each id's token in the byte-level alphabet, a space apart:
+ * combining marks, line ends, contractions of both cases, and the special tokens.
+ */
+export const QWEN35_TEXTS: ReadonlyArray<
+	readonly [text: string, ids: readonly number[], tokens: string]
+> = Object.freeze([
+	[
+		'e\u{301}te\u{301} cafe\u{301} na\u{ef}ve',
+		[68, 52033, 647, 52033, 39579, 52033, 91603, 571],
+		'e Ìģ te Ìģ Ġcafe Ìģ ĠnaÃ¯ ve',
+	],
+	[
+		'\u{301} leading mark, 9\u{301}, #\u{301}x, \n\u{301}y',
+		[52033, 6187, 1804, 11, 220, 24, 52033, 11, 653, 52033, 87, 11, 695, 52033, 88],
+		'Ìģ Ġleading Ġmark , Ġ 9 Ìģ , Ġ# Ìģ x , ĠĊ Ìģ y',
+	],
+	[
+		'line\r\nline\r\n\r\n  indented\n\n\n\tend\n',
+		[1021, 317, 1021, 845, 220, 1214, 15397, 1358, 6050, 198],
+		'line čĊ line čĊčĊ Ġ Ġind ented ĊĊĊ ĉend Ċ',
+	],
+	[
+		"I'm you're WE'LL they'Ve it'S can'T he'D don't 'tis rock'n'roll 'RE",
+		[
+			40, 2688, 488, 2224, 19076, 6, 3950, 781, 6, 41197, 424, 12887, 628, 16813, 551, 26807, 1459,
+			914, 359, 187652, 6730, 42336, 6, 1065, 359, 762,
+		],
+		"I 'm Ġyou 're ĠWE ' LL Ġthey ' Ve Ġit 'S Ġcan 'T Ġhe 'D Ġdon 't Ġ' tis Ġrock 'n ' roll Ġ' RE",
+	],
+	[
+		'<|im_start|>user\n<tool_call>\n{"name": "f"}\n</tool_call><|im_end|><|endoftext|>',
+		[248045, 846, 198, 248058, 198, 4754, 591, 763, 328, 69, 8934, 198, 248059, 248046, 248044],
+		'<|im_start|> user Ċ <tool_call> Ċ {" name ": Ġ" f "} Ċ </tool_call> <|im_end|> <|endoftext|>',
+	],
+])
+
+/**
+ * Lists the tokens `buildQwen35Metadata` gives its vocabulary: the special tokens of `QWEN35_TEXTS`,
+ * the byte-level alphabet, and the symbol each of `QWEN35_MERGES` joins.
+ */
+export function buildQwen35Tokens(): readonly string[] {
+	return [
+		...new Set([
+			'<|endoftext|>',
+			'<|im_start|>',
+			'<|im_end|>',
+			'<tool_call>',
+			'</tool_call>',
+			...buildByteTable(),
+			...QWEN35_MERGES.map((merge) => merge.replace(' ', '')),
+		]),
+	]
+}
+
+/**
+ * Builds the tokenizer metadata of a vocabulary of `buildQwen35Tokens`, with `QWEN35_MERGES`, the
+ * control and user-defined types the Qwen3.5 files give its special tokens, and a pre-tokenizer.
+ *
+ * @param pre - The `tokenizer.ggml.pre` value
+ * @returns The metadata
+ */
+export function buildQwen35Metadata(pre: string): ReadonlyMap<string, GGUFValue> {
+	const tokens = buildQwen35Tokens()
+	return new Map<string, GGUFValue>([
+		['tokenizer.ggml.model', { encoding: 'string', value: 'gpt2' }],
+		['tokenizer.ggml.pre', { encoding: 'string', value: pre }],
+		['tokenizer.ggml.tokens', { encoding: 'array', element: 'string', value: tokens }],
+		[
+			'tokenizer.ggml.token_type',
+			{
+				encoding: 'array',
+				element: 'int32',
+				value: tokens.map((_, id) => (id < 3 ? 3 : id < 5 ? 4 : 1)),
+			},
+		],
+		['tokenizer.ggml.merges', { encoding: 'array', element: 'string', value: QWEN35_MERGES }],
+		['tokenizer.ggml.add_bos_token', { encoding: 'bool', value: false }],
+	])
+}
+
+/**
+ * Holds a hybrid decoder shape small enough to lay out, write, and read back whole: 4 blocks, the last
+ * an attention block of 2 query heads of 32 lanes over 1 key-value head, and delta blocks of 2 key
+ * heads and 4 value heads of 8 lanes.
+ */
+export const HYBRID_ARCHITECTURE: Architecture = Object.freeze({
+	family: 'qwen35',
+	dimension: 32,
+	layers: 4,
+	queries: 2,
+	groups: 1,
+	head: 32,
+	rotary: 8,
+	width: 64,
+	vocabulary: 264,
+	theta: 10_000,
+	epsilon: Math.fround(1e-6),
+	delta: Object.freeze({ interval: 4, keys: 2, values: 4, head: 8, taps: 4 }),
+})
+
+/** Lists the extents of `HYBRID_ARCHITECTURE`'s delta tensors, by suffix, written from their roles. */
+export const HYBRID_DELTA_EXTENTS: Readonly<Record<string, readonly number[]>> = Object.freeze({
+	'attn_gate.weight': [32, 32],
+	'attn_norm.weight': [32],
+	'attn_qkv.weight': [32, 64],
+	'ffn_down.weight': [64, 32],
+	'ffn_gate.weight': [32, 64],
+	'ffn_up.weight': [32, 64],
+	'post_attention_norm.weight': [32],
+	ssm_a: [4],
+	'ssm_alpha.weight': [32, 4],
+	'ssm_beta.weight': [32, 4],
+	'ssm_conv1d.weight': [4, 64],
+	'ssm_dt.bias': [4],
+	'ssm_norm.weight': [8],
+	'ssm_out.weight': [32, 32],
+})
+
+/** Lists the extents of `HYBRID_ARCHITECTURE`'s attention tensors, by suffix, written from their roles. */
+export const HYBRID_ATTENTION_EXTENTS: Readonly<Record<string, readonly number[]>> = Object.freeze({
+	'attn_k.weight': [32, 32],
+	'attn_k_norm.weight': [32],
+	'attn_norm.weight': [32],
+	'attn_output.weight': [64, 32],
+	'attn_q.weight': [32, 128],
+	'attn_q_norm.weight': [32],
+	'attn_v.weight': [32, 32],
+	'ffn_down.weight': [64, 32],
+	'ffn_gate.weight': [32, 64],
+	'ffn_up.weight': [32, 64],
+	'post_attention_norm.weight': [32],
+})
+
+/**
+ * Builds the metadata of a `qwen35` file of `HYBRID_ARCHITECTURE`, its vocabulary the fixture's 264
+ * tokens, with entries replaced or removed.
+ *
+ * @param changes - Each entry to replace, or to remove where its value is undefined
+ * @returns The metadata
+ */
+export function buildHybridMetadata(
+	changes: ReadonlyArray<readonly [string, GGUFValue | undefined]> = [],
+): ReadonlyMap<string, GGUFValue> {
+	const counts: ReadonlyArray<readonly [string, number]> = [
+		['block_count', 4],
+		['embedding_length', 32],
+		['feed_forward_length', 64],
+		['attention.head_count', 2],
+		['attention.head_count_kv', 1],
+		['attention.key_length', 32],
+		['attention.value_length', 32],
+		['rope.dimension_count', 8],
+		['ssm.conv_kernel', 4],
+		['ssm.state_size', 8],
+		['ssm.group_count', 2],
+		['ssm.time_step_rank', 4],
+		['ssm.inner_size', 32],
+		['full_attention_interval', 4],
+	]
+	const merged = new Map<string, GGUFValue | undefined>([
+		...buildTokenizerMetadata([['tokenizer.ggml.pre', { encoding: 'string', value: 'qwen35' }]]),
+		['general.architecture', { encoding: 'string', value: 'qwen35' }],
+		...counts.map(([key, value]): readonly [string, GGUFValue] => [
+			`qwen35.${key}`,
+			{ encoding: 'uint32', value },
+		]),
+		['qwen35.rope.freq_base', { encoding: 'float32', value: 10_000 }],
+		['qwen35.attention.layer_norm_rms_epsilon', { encoding: 'float32', value: Math.fround(1e-6) }],
+		[
+			'qwen35.attention.recurrent_layers',
+			{ encoding: 'array', element: 'bool', value: [true, true, true, false] },
+		],
+		...changes,
+	])
+	return new Map(
+		Array.from(merged).filter((entry): entry is [string, GGUFValue] => entry[1] !== undefined),
+	)
+}
+
+/**
+ * Builds a `qwen35` file of `HYBRID_ARCHITECTURE`, every tensor `F32`, whose elements count up across
+ * the file, so no two elements of it are equal.
+ *
+ * @returns The file's bytes
+ */
+export function buildHybridBase(): Uint8Array<ArrayBuffer> {
+	const records = buildHybridTensors(
+		4,
+		{ 'output_norm.weight': [32], 'token_embd.weight': [32, 264] },
+		HYBRID_DELTA_EXTENTS,
+		HYBRID_ATTENTION_EXTENTS,
+		'F32',
+	)
+	const last = requireValue(records.at(-1), 'a hybrid tensor')
+	const values = Float32Array.from(
+		{ length: (last.offset + computeTensorBytes(last)) / 4 },
+		(_, index) => index + 1,
+	)
+	return buildGGUF(buildHybridMetadata(), records, new Uint8Array(values.buffer))
 }
 
 /**
@@ -2410,10 +2852,13 @@ export interface ProbeHeads {
  * precision value the importer stores.
  */
 export const TINY_ARCHITECTURE: Architecture = Object.freeze({
+	family: 'llama',
 	dimension: 16,
 	layers: 3,
 	queries: 4,
 	groups: 2,
+	head: 4,
+	rotary: 4,
 	width: 24,
 	vocabulary: 264,
 	theta: 10_000,

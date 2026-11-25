@@ -1,6 +1,7 @@
 import type { Message } from '@orkestrel/agent'
 import type {
 	ACTIVATION_FORMATS,
+	ARCHITECTURE_FAMILIES,
 	GGUF_ENCODINGS,
 	GGUF_FORMATS,
 	LEARN_ERROR_CODES,
@@ -335,22 +336,82 @@ export interface CheckpointTensor {
 }
 
 /**
- * Describes a Llama-style decoder, as the `llama.*` metadata keys record it.
+ * Names a decoder family the metadata reader reads, one of the `ARCHITECTURE_FAMILIES` keys; mirrors
+ * `general.architecture`.
+ *
+ * @example
+ * ```ts
+ * const family: ArchitectureFamily = 'qwen35'
+ * ```
+ */
+export type ArchitectureFamily = keyof typeof ARCHITECTURE_FAMILIES
+
+/**
+ * Names what a decoder block mixes its tokens with: causal attention, or the gated delta rule.
  *
  * @remarks
- * `dimension` mirrors `llama.embedding_length`, `layers` mirrors `llama.block_count`, `queries`
- * mirrors `llama.attention.head_count`, `groups` mirrors `llama.attention.head_count_kv`, `width`
- * mirrors `llama.feed_forward_length`, `vocabulary` mirrors `llama.vocab_size` or the tokenizer's
- * token count, `theta` mirrors `llama.rope.freq_base`, and `epsilon` mirrors
- * `llama.attention.layer_norm_rms_epsilon`.
+ * `computeMixers` derives each block's mixer from the architecture, which stores none of them.
+ *
+ * @example
+ * ```ts
+ * const mixer: BlockMixer = 'delta'
+ * ```
+ */
+export type BlockMixer = 'attention' | 'delta'
+
+/**
+ * Describes the gated delta blocks of a hybrid decoder, as the file's `ssm.*` keys record them, and
+ * how often an attention block takes a delta block's place.
+ *
+ * @remarks
+ * Block `i` is an attention block when `interval` divides `i + 1`, and a delta block otherwise.
+ * `interval` mirrors `full_attention_interval`, `keys` mirrors `ssm.group_count`, `values` mirrors
+ * `ssm.time_step_rank`, `head` mirrors `ssm.state_size`, and `taps` mirrors `ssm.conv_kernel`. Value
+ * head `j` reads key head `j % keys`.
+ *
+ * @example
+ * ```ts
+ * const delta: DeltaBlock = { interval: 4, keys: 16, values: 16, head: 128, taps: 4 }
+ * ```
+ */
+export interface DeltaBlock {
+	/** Holds the number of blocks from one attention block to the next. */
+	readonly interval: number
+	/** Holds the number of query heads, and of key heads. */
+	readonly keys: number
+	/** Holds the number of value heads, each with a matrix of its own. */
+	readonly values: number
+	/** Holds the width of every query, key, and value head. */
+	readonly head: number
+	/** Holds the number of tokens the causal convolution reads for each channel. */
+	readonly taps: number
+}
+
+/**
+ * Describes a decoder, as a base file's `general.architecture` and family-prefixed metadata keys
+ * record it.
+ *
+ * @remarks
+ * `family` mirrors `general.architecture`, and every other key carries it as its prefix, such as
+ * `llama.block_count`. `dimension` mirrors `embedding_length`, `layers` mirrors `block_count` less
+ * `nextn_predict_layers`, `queries` mirrors `attention.head_count`, `groups` mirrors
+ * `attention.head_count_kv`, `head` mirrors `attention.key_length`, `rotary` mirrors
+ * `rope.dimension_count`, `width` mirrors `feed_forward_length`, `vocabulary` mirrors `vocab_size` or
+ * the tokenizer's token count, `theta` mirrors `rope.freq_base`, and `epsilon` mirrors
+ * `attention.layer_norm_rms_epsilon`. In the `llama` family `head` is `dimension / queries`, `rotary`
+ * is `head`, and `delta` is absent. What the family alone implies is in `ARCHITECTURE_FAMILIES`, and
+ * which mixer each block runs is what `computeMixers` derives from `delta`.
  *
  * @example
  * ```ts
  * const architecture: Architecture = {
+ * 	family: 'llama',
  * 	dimension: 576,
  * 	layers: 30,
  * 	queries: 9,
  * 	groups: 3,
+ * 	head: 64,
+ * 	rotary: 64,
  * 	width: 1536,
  * 	vocabulary: 49152,
  * 	theta: 100000,
@@ -359,6 +420,8 @@ export interface CheckpointTensor {
  * ```
  */
 export interface Architecture {
+	/** Names the decoder family. */
+	readonly family: ArchitectureFamily
 	/** Holds the width of the residual stream. */
 	readonly dimension: number
 	/** Holds the number of decoder blocks. */
@@ -367,6 +430,10 @@ export interface Architecture {
 	readonly queries: number
 	/** Holds the number of key-value heads each attention block shares among its query heads. */
 	readonly groups: number
+	/** Holds the width of each attention head. */
+	readonly head: number
+	/** Holds the number of leading elements of each query and key head that rotate by position. */
+	readonly rotary: number
 	/** Holds the inner width of each feed-forward block. */
 	readonly width: number
 	/** Holds the number of tokens the embedding holds. */
@@ -375,6 +442,8 @@ export interface Architecture {
 	readonly theta: number
 	/** Holds the epsilon of each RMS normalization. */
 	readonly epsilon: number
+	/** Holds the shape of the gated delta blocks, or undefined where every block is an attention block. */
+	readonly delta?: DeltaBlock
 }
 
 /**
@@ -653,15 +722,16 @@ export interface MatrixLayout {
 }
 
 /**
- * Locates one decoder block's weights in the kernel memory, each from byte 0.
+ * Locates one attention block's weights in the kernel memory, each from byte 0.
  *
  * @remarks
  * `attention` and `feedforward` are the byte offsets of the gains of the block's two RMS
- * normalizations, `dimension` 32-bit floats each. `projection` holds the fused query, key, and value
- * rows, and `gate` the fused gate and up rows, each as runs in row order: consecutive tensors that
- * keep one format share a run, and a change of format starts the next run. `output` holds the
- * `[dimension, dimension]` attention output matrix, and `down` the `[dimension, width]` down matrix,
- * each one run.
+ * normalizations, `dimension` 32-bit floats each, and `query` and `key` those of the per-head gains
+ * of `head` 32-bit floats, present where the family's `normed` is `true`. `projection` holds the
+ * fused query, key, and value rows, and `gate` the fused gate and up rows, each as runs in row order:
+ * consecutive tensors that keep one format share a run, and a change of format starts the next run.
+ * `output` holds the `[dimension, queries * head]` attention output matrix, and `down` the
+ * `[dimension, width]` down matrix, each one run.
  *
  * @example
  * ```ts
@@ -669,11 +739,17 @@ export interface MatrixLayout {
  * weights.blocks[0]?.projection.map((run) => run.format) // ['Q5_0', 'Q8_0']
  * ```
  */
-export interface BlockLayout {
+export interface AttentionLayout {
+	/** Names the block's mixer. */
+	readonly mixer: 'attention'
 	/** Holds the byte offset of the attention normalization's gain. */
 	readonly attention: number
 	/** Holds the runs of the fused query, key, and value rows. */
 	readonly projection: readonly MatrixLayout[]
+	/** Holds the byte offset of the query normalization's gain, where the family normalizes queries. */
+	readonly query?: number
+	/** Holds the byte offset of the key normalization's gain, where the family normalizes keys. */
+	readonly key?: number
 	/** Holds the attention output matrix. */
 	readonly output: MatrixLayout
 	/** Holds the byte offset of the feed-forward normalization's gain. */
@@ -683,6 +759,60 @@ export interface BlockLayout {
 	/** Holds the down matrix. */
 	readonly down: MatrixLayout
 }
+
+/**
+ * Locates one gated delta block's weights in the kernel memory, each from byte 0.
+ *
+ * @remarks
+ * `delta` and `feedforward` are the byte offsets of the gains of the block's two RMS normalizations,
+ * `dimension` 32-bit floats each, and `norm` that of the gated normalization's gain, `delta.head`
+ * 32-bit floats every value head shares. `projection` holds the fused rows of the query, key, and
+ * value channels, the gate, the beta, and the alpha, mirroring `attn_qkv`, `attn_gate`, `ssm_beta`,
+ * and `ssm_alpha`, as runs in that order. `taps` is the byte offset of the convolution's
+ * `[channels, taps]` 32-bit floats, and `bias` and `decay` those of one 32-bit float per value head,
+ * mirroring `ssm_conv1d`, `ssm_dt`, and `ssm_a`. `output` holds the `[dimension, values * head]`
+ * output matrix, mirroring `ssm_out`. `gate` and `down` are the feed-forward block's, as an
+ * `AttentionLayout` holds them.
+ *
+ * @example
+ * ```ts
+ * weights.blocks.flatMap((block) => (block.mixer === 'delta' ? [block.taps] : [])).length // 18
+ * ```
+ */
+export interface DeltaLayout {
+	/** Names the block's mixer. */
+	readonly mixer: 'delta'
+	/** Holds the byte offset of the delta normalization's gain. */
+	readonly delta: number
+	/** Holds the runs of the fused channel, gate, beta, and alpha rows. */
+	readonly projection: readonly MatrixLayout[]
+	/** Holds the byte offset of the convolution's taps, `taps` values for each channel. */
+	readonly taps: number
+	/** Holds the byte offset of the bias added to each value head's alpha. */
+	readonly bias: number
+	/** Holds the byte offset of the factor each value head's decay exponent takes. */
+	readonly decay: number
+	/** Holds the byte offset of the gated normalization's gain. */
+	readonly norm: number
+	/** Holds the output matrix. */
+	readonly output: MatrixLayout
+	/** Holds the byte offset of the feed-forward normalization's gain. */
+	readonly feedforward: number
+	/** Holds the runs of the fused gate and up rows. */
+	readonly gate: readonly MatrixLayout[]
+	/** Holds the down matrix. */
+	readonly down: MatrixLayout
+}
+
+/**
+ * Locates one decoder block's weights in the kernel memory, under the mixer the block runs.
+ *
+ * @example
+ * ```ts
+ * weights.blocks[0]?.mixer // 'delta', for a qwen35 base
+ * ```
+ */
+export type BlockLayout = AttentionLayout | DeltaLayout
 
 /**
  * Locates every weight of a base in the kernel memory, from the byte where `MemoryLayout` begins the
@@ -712,37 +842,91 @@ export interface WeightLayout {
 }
 
 /**
+ * Locates one attention block's cache in the kernel memory, as element offsets.
+ *
+ * @remarks
+ * `keys` and `values` hold the block's cached key rows and value rows, `limit` rows of
+ * `groups * head` elements each.
+ *
+ * @example
+ * ```ts
+ * const cache: AttentionCache = { mixer: 'attention', keys: 0, values: 24_576 }
+ * ```
+ */
+export interface AttentionCache {
+	/** Names the block's mixer. */
+	readonly mixer: 'attention'
+	/** Holds the element offset of the cached key rows. */
+	readonly keys: number
+	/** Holds the element offset of the cached value rows. */
+	readonly values: number
+}
+
+/**
+ * Locates one gated delta block's cache in the kernel memory, as element offsets.
+ *
+ * @remarks
+ * `window` holds the last `taps - 1` projected rows of the convolution's channels, and `matrix` the
+ * block's `values` matrices of `head * head` elements. Neither grows with the tokens the block has
+ * read, so neither can return to an earlier position.
+ *
+ * @example
+ * ```ts
+ * const cache: DeltaCache = { mixer: 'delta', window: 0, matrix: 18_432 }
+ * ```
+ */
+export interface DeltaCache {
+	/** Names the block's mixer. */
+	readonly mixer: 'delta'
+	/** Holds the element offset of the convolution's earlier rows. */
+	readonly window: number
+	/** Holds the element offset of the value heads' matrices. */
+	readonly matrix: number
+}
+
+/**
+ * Locates one decoder block's cache in the kernel memory, under the mixer the block runs.
+ *
+ * @example
+ * ```ts
+ * computeMemoryLayout(architecture, 128).blocks[0]?.mixer // 'delta', for a qwen35 base
+ * ```
+ */
+export type BlockCache = AttentionCache | DeltaCache
+
+/**
  * Locates every region of the kernel memory that a decoder shape and a state limit fix: the cache,
  * the activations, the quantized activations, and where the weights begin.
  *
  * @remarks
  * Every member derives from the architecture and the limit alone, so a worker computes it rather than
  * receiving it. The regions follow one another in this order, each aligned to `MEMORY_ALIGNMENT`
- * elements: the key-value cache from element 0, the activations, the quantized activations, and then
- * the weights, which `WeightLayout` locates. `keys` and `values` hold each block's cached key rows
- * and value rows, `limit` rows of `groups * head` elements each, as element offsets. The activation
- * members count elements from `activations`, `limit` rows each: `projected` holds the fused
- * projection rows the executor's `attend` reads, `attended` the rows it writes, `residual` the
- * residual stream, `normed` the normalized rows and each projection's output, `gated` the gate and up
- * rows, and `product` the gated product rows. `logits` follows them, one row of `vocabulary` elements
- * holding the next-token logits. `quantized` and `weights` count bytes. The quantized region holds
- * `4 * limit * widest` bytes, where `widest` is the widest input any multiply reads: the largest of
- * `dimension`, the attention output's `queries * head`, and `width`. That is the 32-bit size of the
- * rows a multiply quantizes, which bounds every `ActivationFormat`'s encoding of them.
+ * elements: the blocks' caches from element 0, the activations, the quantized activations, and then
+ * the weights, which `WeightLayout` locates. `blocks` holds each block's cache, one after another in
+ * layer order. The activation members count elements from `activations`, `limit` rows each:
+ * `projected` holds each block's fused projection rows, as wide as the widest of them, which the
+ * executor's `attend` reads; `attended` the rows of `queries * head` elements it writes; `residual`
+ * the residual stream; `normed` the normalized rows and each projection's output; `gated` the gate
+ * and up rows; and `product` the gated product rows. `logits` follows them, one row of `vocabulary`
+ * elements holding the next-token logits. `gates` follows it, `limit` rows of `queries * head`
+ * elements holding each query head's gate, and no row where the family's `gated` is `false`.
+ * `quantized` and `weights` count bytes. The quantized region holds `4 * limit * widest` bytes, where
+ * `widest` is the widest input any multiply reads: the largest of `dimension`, the attention output's
+ * `queries * head`, and `width`, which a delta block's `values * head` never passes. That is the
+ * 32-bit size of the rows a multiply quantizes, which bounds every `ActivationFormat`'s encoding of
+ * them.
  *
  * @example
  * ```ts
  * const layout = computeMemoryLayout(architecture, 128)
- * layout.keys.length === architecture.layers // true
+ * layout.blocks.length === architecture.layers // true
  * ```
  */
 export interface MemoryLayout {
-	/** Holds the element offset of the key-value cache. */
+	/** Holds the element offset of the blocks' caches. */
 	readonly cache: number
-	/** Holds the element offset of each block's cached key rows, in layer order. */
-	readonly keys: readonly number[]
-	/** Holds the element offset of each block's cached value rows, in layer order. */
-	readonly values: readonly number[]
+	/** Holds each block's cache, in layer order. */
+	readonly blocks: readonly BlockCache[]
 	/** Holds the element offset of the activations. */
 	readonly activations: number
 	/** Holds the offset, from the activations, of the fused projection rows. */
@@ -759,6 +943,8 @@ export interface MemoryLayout {
 	readonly product: number
 	/** Holds the offset, from the activations, of the next-token logits row. */
 	readonly logits: number
+	/** Holds the offset, from the activations, of the query gate rows. */
+	readonly gates: number
 	/** Holds the byte offset of the quantized activation rows. */
 	readonly quantized: number
 	/** Holds the byte offset where the weights begin. */

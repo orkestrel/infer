@@ -1,4 +1,11 @@
-import type { GGUFFormat, ThreadProgram, WeightFormat } from './types.js'
+import type {
+	ArchitectureFamily,
+	AttentionLayout,
+	DeltaLayout,
+	GGUFFormat,
+	ThreadProgram,
+	WeightFormat,
+} from './types.js'
 
 /**
  * Lists the conditions a learn failure carries.
@@ -386,11 +393,12 @@ export const GGUF_CHUNK = 1_048_576
 export const GGUF_HEADER_LIMIT = 268_435_456
 
 /**
- * Maps each GGUF metadata key the reader, the builder, and the importer use to its key text.
+ * Maps each GGUF metadata key the reader, the builder, and the importer use to its key text, but the
+ * keys a decoder family prefixes, which `ARCHITECTURE_KEYS` holds.
  *
  * @remarks
- * The keys mirror the GGUF specification and the llama.cpp converter: `general.*` names the file,
- * `llama.*` the decoder's shape, and `tokenizer.ggml.*` a byte-level BPE tokenizer. `types` mirrors
+ * The keys mirror the GGUF specification and the llama.cpp converter: `general.*` names the file, and
+ * `tokenizer.ggml.*` a byte-level BPE tokenizer. `types` mirrors
  * `tokenizer.ggml.token_type`; `begin`, `end`, `turn`, and `message` mirror the `bos_token_id`,
  * `eos_token_id`, `eot_token_id`, and `eom_token_id` keys, the beginning-of-sequence,
  * end-of-sequence, end-of-turn, and end-of-message ids; `prepend` mirrors
@@ -404,16 +412,6 @@ export const GGUF_HEADER_LIMIT = 268_435_456
 export const GGUF_KEYS = Object.freeze({
 	architecture: 'general.architecture',
 	alignment: 'general.alignment',
-	context: 'llama.context_length',
-	dimension: 'llama.embedding_length',
-	layers: 'llama.block_count',
-	width: 'llama.feed_forward_length',
-	queries: 'llama.attention.head_count',
-	groups: 'llama.attention.head_count_kv',
-	epsilon: 'llama.attention.layer_norm_rms_epsilon',
-	theta: 'llama.rope.freq_base',
-	rotary: 'llama.rope.dimension_count',
-	vocabulary: 'llama.vocab_size',
 	model: 'tokenizer.ggml.model',
 	pre: 'tokenizer.ggml.pre',
 	tokens: 'tokenizer.ggml.tokens',
@@ -428,8 +426,67 @@ export const GGUF_KEYS = Object.freeze({
 } as const)
 
 /**
- * Holds the rotary frequency base a Llama-style file implies when its `llama.rope.freq_base` key is
- * absent, as llama.cpp reads it.
+ * Maps each decoder family the metadata reader reads, by its `general.architecture` value, to what
+ * the name alone implies.
+ *
+ * @remarks
+ * If `interleaved` is `true`, a rotary pair is elements `2j` and `2j + 1` of a head; if `false`, it
+ * is elements `j` and `j + rotary / 2`. If `normed` is `true`, each query and key head is
+ * RMS-normalized before it rotates; if `false`, it isn't. If `gated` is `true`, the query rows hold a
+ * gate beside each head's query, whose sigmoid multiplies what the head attends; if `false`, they
+ * hold the queries alone.
+ *
+ * @example
+ * ```ts
+ * ARCHITECTURE_FAMILIES.qwen35.gated // true
+ * ```
+ */
+export const ARCHITECTURE_FAMILIES = Object.freeze({
+	llama: Object.freeze({ interleaved: true, normed: false, gated: false } as const),
+	qwen35: Object.freeze({ interleaved: false, normed: true, gated: true } as const),
+} as const)
+
+/**
+ * Maps each metadata key a decoder family prefixes to its key text after the prefix.
+ *
+ * @remarks
+ * A file's key is its `general.architecture` value, a period, and this text, as
+ * `renderArchitectureKey` joins them. `inner` mirrors `ssm.inner_size`, `value` mirrors
+ * `attention.value_length`, `recurrent` mirrors `attention.recurrent_layers`, and `predictors`
+ * mirrors `nextn_predict_layers`. The other members name the `Architecture` and `DeltaBlock` members
+ * they give, `state` giving a delta block's `head`.
+ *
+ * @example
+ * ```ts
+ * ARCHITECTURE_KEYS.layers // 'block_count'
+ * ```
+ */
+export const ARCHITECTURE_KEYS = Object.freeze({
+	context: 'context_length',
+	dimension: 'embedding_length',
+	layers: 'block_count',
+	predictors: 'nextn_predict_layers',
+	width: 'feed_forward_length',
+	queries: 'attention.head_count',
+	groups: 'attention.head_count_kv',
+	head: 'attention.key_length',
+	value: 'attention.value_length',
+	epsilon: 'attention.layer_norm_rms_epsilon',
+	theta: 'rope.freq_base',
+	rotary: 'rope.dimension_count',
+	vocabulary: 'vocab_size',
+	interval: 'full_attention_interval',
+	recurrent: 'attention.recurrent_layers',
+	keys: 'ssm.group_count',
+	values: 'ssm.time_step_rank',
+	state: 'ssm.state_size',
+	inner: 'ssm.inner_size',
+	taps: 'ssm.conv_kernel',
+} as const)
+
+/**
+ * Holds the rotary frequency base a file implies when its `rope.freq_base` key is absent, as
+ * llama.cpp reads it.
  *
  * @example
  * ```ts
@@ -500,12 +557,30 @@ export const BYTE_LEVEL_PATTERN =
 export const DIGIT_PATTERN = /\p{N}/gu
 
 /**
+ * Holds the pattern the Qwen3.5 pre-tokenizer splits text with.
+ *
+ * @remarks
+ * Mirrors the expression llama.cpp names `LLAMA_VOCAB_PRE_TYPE_QWEN35`, in `src/llama-vocab.cpp` at
+ * tag `b12177`, which writes the case-insensitive contractions of the Hugging Face `Split`
+ * pre-tokenizer letter by letter. A run of letters takes the combining marks among them, and each
+ * digit stands alone.
+ *
+ * @example
+ * ```ts
+ * Array.from("We'LL pay 12".matchAll(QWEN35_PATTERN), (match) => match[0]) // ['We', "'LL", ' pay', ' ', '1', '2']
+ * ```
+ */
+export const QWEN35_PATTERN =
+	/(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+/gu
+
+/**
  * Maps each `tokenizer.ggml.pre` value the tokenizer reads to the patterns it splits text with, in
  * order.
  *
  * @remarks
  * `smollm` names the SmolLM pre-tokenizer of llama.cpp: each digit alone, then the GPT-2 pattern.
- * `gpt-2` names the GPT-2 pattern alone. Every other value refuses with the `FORMAT` code.
+ * `gpt-2` names the GPT-2 pattern alone, and `qwen35` the Qwen3.5 pattern alone. Every other value
+ * refuses with the `FORMAT` code.
  *
  * @example
  * ```ts
@@ -515,6 +590,7 @@ export const DIGIT_PATTERN = /\p{N}/gu
 export const TOKENIZER_PATTERNS = Object.freeze({
 	smollm: Object.freeze([DIGIT_PATTERN, BYTE_LEVEL_PATTERN]),
 	'gpt-2': Object.freeze([BYTE_LEVEL_PATTERN]),
+	qwen35: Object.freeze([QWEN35_PATTERN]),
 } as const)
 
 /**
@@ -646,6 +722,76 @@ export const LLAMA_BLOCK_TENSORS = Object.freeze({
 	'mlp.up_proj.weight': 'ffn_up.weight',
 	'mlp.down_proj.weight': 'ffn_down.weight',
 } as const)
+
+/**
+ * Maps each decoder family and mixer to the GGUF tensors of one block, in the order the weight layout
+ * places them, each by the layout member that holds it.
+ *
+ * @remarks
+ * A key is the part of a GGUF name after `blk.<n>.`, and its value a member of `AttentionLayout` or
+ * `DeltaLayout`; the tensors that share a member are one fused matrix, in this order. The `llama`
+ * family has no delta block.
+ *
+ * @example
+ * ```ts
+ * Object.keys(BLOCK_TENSORS.qwen35.delta).length // 14
+ * ```
+ */
+export const BLOCK_TENSORS = Object.freeze({
+	llama: Object.freeze({
+		attention: Object.freeze({
+			'attn_norm.weight': 'attention',
+			'attn_q.weight': 'projection',
+			'attn_k.weight': 'projection',
+			'attn_v.weight': 'projection',
+			'attn_output.weight': 'output',
+			'ffn_norm.weight': 'feedforward',
+			'ffn_gate.weight': 'gate',
+			'ffn_up.weight': 'gate',
+			'ffn_down.weight': 'down',
+		} as const),
+		delta: Object.freeze({} as const),
+	}),
+	qwen35: Object.freeze({
+		attention: Object.freeze({
+			'attn_norm.weight': 'attention',
+			'attn_q.weight': 'projection',
+			'attn_k.weight': 'projection',
+			'attn_v.weight': 'projection',
+			'attn_q_norm.weight': 'query',
+			'attn_k_norm.weight': 'key',
+			'attn_output.weight': 'output',
+			'post_attention_norm.weight': 'feedforward',
+			'ffn_gate.weight': 'gate',
+			'ffn_up.weight': 'gate',
+			'ffn_down.weight': 'down',
+		} as const),
+		delta: Object.freeze({
+			'attn_norm.weight': 'delta',
+			'attn_qkv.weight': 'projection',
+			'attn_gate.weight': 'projection',
+			'ssm_beta.weight': 'projection',
+			'ssm_alpha.weight': 'projection',
+			'ssm_conv1d.weight': 'taps',
+			'ssm_dt.bias': 'bias',
+			ssm_a: 'decay',
+			'ssm_norm.weight': 'norm',
+			'ssm_out.weight': 'output',
+			'post_attention_norm.weight': 'feedforward',
+			'ffn_gate.weight': 'gate',
+			'ffn_up.weight': 'gate',
+			'ffn_down.weight': 'down',
+		} as const),
+	}),
+} as const satisfies Readonly<
+	Record<
+		ArchitectureFamily,
+		{
+			readonly attention: Readonly<Record<string, Exclude<keyof AttentionLayout, 'mixer'>>>
+			readonly delta: Readonly<Record<string, Exclude<keyof DeltaLayout, 'mixer'>>>
+		}
+	>
+>)
 
 /**
  * Holds the file name a Hugging Face saver gives the index of a sharded safetensors checkpoint.

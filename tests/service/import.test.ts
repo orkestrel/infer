@@ -45,10 +45,13 @@ describe('importBase on SmolLM2-135M', async () => {
 			new Map([...configToMetadata(files.config), ...tokenizerToMetadata(files.tokenizer)]),
 		)
 		expect(readArchitecture(header.metadata)).toStrictEqual({
+			family: 'llama',
 			dimension: 576,
 			layers: 30,
 			queries: 9,
 			groups: 3,
+			head: 64,
+			rotary: 64,
 			width: 1536,
 			vocabulary: 49_152,
 			theta: 100_000,
