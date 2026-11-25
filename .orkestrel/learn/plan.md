@@ -58,8 +58,8 @@ Each item is owned by learn unless named.
 | Matching Ollama's AVX2 `Q8_0` activation rounding, and the agreement reader's byte match of zero-byte special tokens (item 3's Numerics ruling) | A decisive disagreement, or Qwen3.5's files show item 3's near-tie pattern |
 | `orkestrel-harden`'s release chain in a fresh clone and its `discovery.ts` completion audit (item 3, D45) | Learn's next release visit, or the first item that publishes |
 | The isolated-page harness, carried from item 2 and never dispatched (D61) | Item 5's first browser unit |
-| The headroom reading (`research/narrate.md`): does Qwen3.5-0.8B reword a narrated record with every value kept, against Haiku's 592 of 600 | Item 4's close; protocol first, about an hour |
-| Faithful rewording as the generation adapter's task, generated rows as one arm of the sealed read, and a row `group` for folds (train) | Train item 2's design round |
+| The headroom reading (`research/narrate.md`): given a generated record and its rules, does Qwen3.5-0.8B give reason's verdict, its values, and its cause, and state them with every value kept (Haiku kept 592 of 600 in rewording) | Item 4's close; protocol first, about an hour |
+| The generation adapter's task, objective alone (`tenets.md`): state and determine from a generated record, across domains with the general words and a glossary each, scored by reason's own answer (the verdict, each value, the cause), with whole domains held out of training so a template can't pass for the skill. It replaces rewording for its own sake. Generated rows as one arm of the sealed read, and a row `group` for folds (train) | Train item 2's design round |
 | `score`, one forward returning each position's log-probability | Train item 2's held-out loss, or `ROADMAP.md` item 11's trigger |
 | interpret's voices and its read-back function (interpret; its account of a result's evidence is built, 0.0.28) | Train item 2's rewording task needs the text |
 
