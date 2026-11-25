@@ -12,3 +12,6 @@
 | 2026-11-25 | `nar-voices`: the blind voices the records are narrated in | `builder`, Claude Sonnet 5.5 | `research/narrate.md` |
 | 2026-11-25 | `nar-reword`: 600 sentences reworded, values kept | `distiller`, Claude Haiku 5.5 | `research/narrate.md` |
 | 2026-11-25 | `nar-fable`: the plan, design, and decision | `planner`, Claude Fable 5.2 (read-only consultation) | `research/narrate.md` |
+| 2026-11-25 | User: interpret's writing side first (stages 1 and 2), then item 4 | `user` | `plan.md` § State |
+| 2026-11-25 | `qwn-carry`: item 3's three carried units | `opus`, Claude Opus 5.5 | `plan.md` § Before item 4's design round |
+| 2026-11-25 | `qwn-absorb`: Qwen3.5's text model, from its files and llama.cpp | `researcher`, Claude Sonnet 5.5 | `research/qwen.md` |

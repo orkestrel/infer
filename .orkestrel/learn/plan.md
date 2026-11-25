@@ -87,5 +87,6 @@ Learn's practices from item 2's and item 3's debriefs, under the user's ranking 
   - **Learn is paused,** by the user's ruling of 2026-11-22, relayed by the taverna Orchestrator and checked against the user's own words in its thread: "Once agent is done, let's pause work on learn since we're at a good stopping point since we finished item 3, I don't want it to keep going right now. I want us to work on brokerage mainly and veneer." Learn takes no lane ticket when the agent session releases the lane; brokerage goes next, then veneer.
 - **2026-11-25.**
   - **The user resumed learn's thread** with a question to settle first: "I want you to pick back up your work but before we do so, I need you to look back … at the work we did with interpret". The probe, the consultation, and what they decided are `research/narrate.md`. Nothing in `src/` changed.
-  - **Two questions wait for the user:** whether interpret is visited to repair what it says when `reason` refuses, and whether its writing side is built out for its own sake.
-- **Next action:** the user's answer to the consultation, and their go for item 4; then § Before item 4's design round, then the absorb round on Qwen3.5's files.
+  - **interpret's writing side** was then designed and built on the user's word ("Sounds good, proceed as recommended"), as `@orkestrel/interpret`'s own campaign; it adds nothing to learn or train.
+  - **Item 4 opens,** by the same word: its carried units (§ Before item 4's design round) as unit `qwn-carry`, and its absorb round as `qwn-absorb`, beside each other.
+- **Next action:** rule on `qwn-carry` and `qwn-absorb`, then item 4's design round.
