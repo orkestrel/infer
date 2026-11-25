@@ -362,5 +362,7 @@ That is 22 lane hours estimated, about 13 at item 3's ratio. The critical path i
 
 ## 10. The user's decisions
 
+0. **The head reading (§ 7):** the provenance ruling of 2026-11-25 covers the labels of `A1`'s rows, so the fit waits for the user: skipped until clean rows exist, or run as an internal, unpublished measurement.
+
 1. **The importer:** ruled 2026-11-25, "I think we are good with Ollama for now, but in the future we should look at supporting huggingface". Item 4 reads Ollama's files alone.
 2. **The latency bar:** due only if the reading misses 450 ms at 128 tokens: admit a smaller limit for this model, or carry the bar to item 5.

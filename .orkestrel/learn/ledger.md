@@ -22,3 +22,6 @@
 | 2026-11-25 | User: item 4 reads Ollama's files alone; Hugging Face waits | `user` | `plan.md` § State |
 | 2026-11-25 | `qwn-fable`: item 4's first chunk, designed | `planner`, Claude Fable 5.2 (read-only consultation) | `plan.md` § State |
 | 2026-11-25 | User: objective, not subjective; the general words, a domain's glossary, and generated records as the dataset for any subject | `user` | `tenets.md` |
+| 2026-11-25 | `sub-inside`, `sub-outside`: what our packages hold and what exists outside for subjective training and data | `distiller` and `researcher`, Claude Sonnet 5.5 | `research/subjective.md`, `research/outside.md` |
+| 2026-11-25 | `sub-fable`: subjective training and outside data, designed | `planner`, Claude Fable 5.2 (read-only consultation) | `research/subjective.md` |
+| 2026-11-25 | User: no hosted-model row in a fit; FinQA first; all of it after learn and train | `user` | `tenets.md` |

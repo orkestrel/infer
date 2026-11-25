@@ -11,6 +11,8 @@ The live campaign is `ROADMAP.md` item 4, Qwen3.5's text model, resumed on 2026-
 | `research/delivery.md` | how Hugging Face delivers models to a browser (Transformers.js's variants and cache, the Hub's storage), and general-purpose compression measured on GGUF files, read for `ROADMAP.md` item 5 |
 | `research/narrate.md` | `reason` and `interpret` from typed state to text, read on 2026-11-25 for learn and train: the decision-head readings with their controls, the text readings, and what the consultation decided |
 | `designs/qwen35.md` | item 4's first chunk: the shape, the state rule, the numerics, the kernel, the proofs, the claims, the stops, and the units |
+| `research/subjective.md` | subjective training over what the packages hold, and outside data into datasets: the answer, the stages, the pieces, and the user's rulings; it comes after learn and train |
+| `research/outside.md` | methods, judges, datasets with licences, provider terms quoted, cleaning practice, and what to leave out |
 | `research/qwen.md` | Qwen3.5's files, metadata, tensors, forward, states, memory, tokenizer, template, and gaps against learn, read for `ROADMAP.md` item 4 |
 | `research/template.md` | the fleet survey for an enriched `@orkestrel/template`, read for `ROADMAP.md` item 16 |
 
