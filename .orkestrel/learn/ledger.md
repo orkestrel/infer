@@ -26,3 +26,4 @@
 | 2026-11-25 | `sub-fable`: subjective training and outside data, designed | `planner`, Claude Fable 5.2 (read-only consultation) | `research/subjective.md` |
 | 2026-11-25 | User: no hosted-model row in a fit; FinQA first; all of it after learn and train | `user` | `tenets.md` |
 | 2026-11-25 | `qwn-oracle`: Qwen3.5's forward against Ollama | `opus`, Claude Opus 5.5 | `research/qwen.md` § 12 |
+| 2026-11-25 | User: no fit in item 4; the foundation first | `user` | `plan.md` § State |

@@ -12,10 +12,12 @@ GGUF files, at full strength on a server and in a browser, each on its own and t
   (`.orkestrel/learn/research/qwen.md`). It covers decisions
   and generation from Ollama's files, which hold no vision tower and no multi-token-prediction head;
   a Hugging Face checkpoint waits for the user's word after learn's completion. Close when
-  learn agrees with Ollama on the same files, a Qwen3.5 decision head is read against SmolLM2's on a
-  sealed set, and a judge call at the admitted limit meets its latency bar. Read the memory study's
-  formal-record corrections on a fresh sealed study-register set against `tev1`: SmolLM2's heads
-  missed them (`713e0af`). Qwen3.5-0.8B's weights, widened to F32, pass 2³¹ bytes. A probe read on
+  learn agrees with Ollama on the same files and a judge call at the admitted limit meets its latency
+  bar, over a head nothing trained. Two reads wait for rows no hosted model wrote or labelled, after
+  learn and train are complete (`.orkestrel/learn/tenets.md`, "Provenance"; the user, 2026-11-25): a
+  Qwen3.5 decision head against SmolLM2's on a sealed set, and the memory study's formal-record
+  corrections on a fresh sealed study-register set against `tev1`, which SmolLM2's heads missed
+  (`713e0af`). Qwen3.5-0.8B's weights, widened to F32, pass 2³¹ bytes. A probe read on
   2026-11-20 that the compiled kernels give identical bits up to byte 4,294,966,527 of one 4 GiB
   shared memory, serially and on 15 threads, in Node and in an isolated page, and that a planted
   address fault disagrees; make it a test before the first model past 2³¹ bytes runs. It takes item

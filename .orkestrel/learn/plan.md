@@ -6,7 +6,7 @@
 
 ## Exit criterion
 
-As `ROADMAP.md` item 4 states it: learn agrees with Ollama on the same files, a Qwen3.5 decision head is read against SmolLM2's on a sealed set, and a judge call at the admitted limit meets its latency bar. The agreement reads as `guides/learn.md` § Agreement with Ollama reads it: a dedicated CPU daemon, never port 11434, on a set sealed before learn answers it.
+As `ROADMAP.md` item 4 states it: learn agrees with Ollama on the same files, and a judge call at the admitted limit meets its latency bar. The decision-head reads wait for rows no hosted model wrote or labelled, after learn and train are complete. The agreement reads as `guides/learn.md` § Agreement with Ollama reads it: a dedicated CPU daemon, never port 11434, on a set sealed before learn answers it.
 
 ## Repositories
 
@@ -99,4 +99,5 @@ Learn's practices from item 2's and item 3's debriefs, under the user's ranking 
   - **The user, on item 4's scope:** "I think we are good with Ollama for now, but in the future we should look at supporting huggingface, I just think it's going to distract us from completion at this time." Item 4 reads Ollama's files alone.
   - **The design consultation is accepted** for the first chunk, on the arithmetic probe's agreement: 0.8B `q8_0` in Node against Ollama, a tiny hybrid base on both hosts, generation through `createAgent`, one head reading, and one latency reading.
   - **`qwn-oracle` agreed** (`research/qwen.md` § 12): every decisive position on the tiny files and the real one, bit for bit whole against token by token. The design stands.
-- **Next action:** `qwn-types` lands; then `qwn-forward`, beside `qwn-seal`. The head reading waits for the user (design § 10).
+  - **The user, on the head reading:** "Sounds good, let's go with your recommendations. For now we're just making sure our packages work with what exists and getting the foundation of these packages on solid foundation." Item 4 runs no fit; its head reads wait for clean rows.
+- **Next action:** `qwn-types` lands; then `qwn-forward`, beside `qwn-seal`.
