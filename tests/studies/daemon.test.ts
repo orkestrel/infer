@@ -1,11 +1,19 @@
+import { inspectProcess } from '@orkestrel/process/server'
+import { waitForCondition, waitForDelay } from '@orkestrel/test'
 import { createScratch, destroyScratch } from '@orkestrel/test/server'
 import { spawn } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs'
+import {
+	copyFileSync,
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	renameSync,
+	writeFileSync,
+} from 'node:fs'
 import { extname, join } from 'node:path'
-import { setTimeout as delay } from 'node:timers/promises'
 import { afterAll, describe, expect, it } from 'vitest'
 import { StudyGenerationDaemon } from '../../studies/generation/daemons/StudyGenerationDaemon.js'
-import { awaitStudyExit } from '../../studies/generation/index.js'
+import { STUDY_GENERATION_TERMINATION, awaitStudyExit } from '../../studies/generation/index.js'
 import { buildTinyChatBase } from '../setup.js'
 import { STUDY_OLLAMA_FIXTURE, readStudyFreePort, readStudyPort } from '../setupStudy.js'
 
@@ -82,9 +90,83 @@ describe('a dedicated daemon’s thrown paths', () => {
 		await expect(
 			daemon.prepare([{ name: model.name, file: join(scratch.path, 'absent.gguf') }]),
 		).rejects.toMatchObject({ code: 'DEADLINE' })
-		await delay(2500)
+		await waitForDelay(2500)
 		expect(existsSync(marker)).toBe(false)
 	}, 8000)
+
+	// On POSIX the stop signals the child alone, so a descendant there is outside its claim.
+	it.skipIf(process.platform !== 'win32')(
+		'stops the preparation daemon’s descendants with it, its tree ended through taskkill',
+		async () => {
+			const port = await readStudyFreePort()
+			const marker = join(scratch.path, 'descendant-pid')
+			// The child starts a descendant of its own, records its process id, and then announces its
+			// listener; `prepare` then refuses the absent file and stops the tree. The descendant is
+			// detached, because Node's job object ends any other descendant with the child alone. Each
+			// process ends by itself 60 s after it starts.
+			const daemon = new StudyGenerationDaemon({
+				executable: process.execPath,
+				arguments: [
+					'-e',
+					"const descendant = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => undefined, 60_000)'], { detached: true, stdio: 'ignore', windowsHide: true }); require('node:fs').writeFileSync(process.argv[1], String(descendant.pid)); process.stderr.write(`Listening on 127.0.0.1:${process.argv[2]} (version 0.40.16)\\n`); setTimeout(() => undefined, 60_000)",
+					marker,
+					String(port),
+				],
+				url: `http://127.0.0.1:${port}`,
+				store,
+				workspace: scratch.path,
+			})
+			await expect(
+				daemon.prepare([{ name: model.name, file: join(scratch.path, 'absent.gguf') }]),
+			).rejects.toMatchObject({ code: 'ENOENT' })
+			const pid = Number(readFileSync(marker, 'utf8'))
+			await waitForCondition('the descendant ends', () => inspectProcess(pid) === false, {
+				budget: 10_000,
+			})
+		},
+		30_000,
+	)
+
+	it('refuses a stop its preparation daemon outlives, at the bound', async () => {
+		const port = await readStudyFreePort()
+		const marker = join(scratch.path, 'survivor-pid')
+		const root = process.env.SystemRoot
+		// The child ignores SIGTERM, which is all a POSIX stop sends. A Windows child cannot ignore
+		// taskkill, so while the stop runs SystemRoot names a directory that holds none, and the kill
+		// fails as it does on a host without the utility. The child ends by itself 60 s after it
+		// starts, past the stop's bound, so an unbounded wait resolves and the refusal is ENOENT.
+		const daemon = new StudyGenerationDaemon({
+			executable: process.execPath,
+			arguments: [
+				'-e',
+				"process.on('SIGTERM', () => undefined); require('node:fs').writeFileSync(process.argv[1], String(process.pid)); process.stderr.write(`Listening on 127.0.0.1:${process.argv[2]} (version 0.40.16)\\n`); setTimeout(() => undefined, 60_000)",
+				marker,
+				String(port),
+			],
+			url: `http://127.0.0.1:${port}`,
+			store,
+			workspace: scratch.path,
+		})
+		try {
+			const prepared = daemon.prepare([
+				{ name: model.name, file: join(scratch.path, 'absent.gguf') },
+			])
+			process.env.SystemRoot = scratch.path
+			await expect(prepared).rejects.toMatchObject({
+				code: 'DEADLINE',
+				message: `The process tree outlived ${STUDY_GENERATION_TERMINATION} ms after its stop`,
+			})
+			expect(inspectProcess(Number(readFileSync(marker, 'utf8')))).toBe(true)
+		} finally {
+			if (root === undefined) delete process.env.SystemRoot
+			else process.env.SystemRoot = root
+			const pid = Number(readFileSync(marker, 'utf8'))
+			if (inspectProcess(pid) === true) process.kill(pid, 'SIGKILL')
+			await waitForCondition('the survivor ends', () => inspectProcess(pid) === false, {
+				budget: 10_000,
+			})
+		}
+	}, 90_000)
 
 	it('reports a stop it cannot confirm on every later stop too', async () => {
 		const port = await readStudyFreePort()

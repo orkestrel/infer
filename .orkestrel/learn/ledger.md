@@ -15,3 +15,6 @@
 | 2026-11-25 | User: interpret's writing side first (stages 1 and 2), then item 4 | `user` | `plan.md` § State |
 | 2026-11-25 | `qwn-carry`: item 3's three carried units | `opus`, Claude Opus 5.5 | `plan.md` § Before item 4's design round |
 | 2026-11-25 | `qwn-absorb`: Qwen3.5's text model, from its files and llama.cpp | `researcher`, Claude Sonnet 5.5 | `research/qwen.md` |
+| 2026-11-25 | `qwn-census`: where learn and train assume Llama | `distiller`, Claude Sonnet 5.5 | item 4's design |
+| 2026-11-25 | `qwn-fable`: item 4's first chunk, designed (not yet ruled on) | `planner`, Claude Fable 5.2 (read-only consultation) | item 4's design |
+| 2026-11-25 | User: interpret first, with the lane | `user` | `plan.md` § State |

@@ -1,5 +1,5 @@
 import { isRecord, parseJSON, seededRandom } from '@orkestrel/contract'
-import { createScratch, destroyScratch } from '@orkestrel/test/server'
+import { createLoopback, createScratch, destroyScratch } from '@orkestrel/test/server'
 import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
@@ -207,12 +207,9 @@ describe('the study harness', () => {
 	})
 
 	it('reads a held loopback port as taken and the freed port as free', async () => {
-		const server = createServer()
-		await new Promise<void>((done) => server.listen(0, '127.0.0.1', () => done()))
-		const address = server.address()
-		const port = isRecord(address) && typeof address.port === 'number' ? address.port : 0
-		expect(await readStudyPort(port)).toBe(false)
-		await new Promise<void>((done) => server.close(() => done()))
-		expect(await readStudyPort(port)).toBe(true)
+		const loopback = await createLoopback(createServer())
+		expect(await readStudyPort(loopback.port)).toBe(false)
+		await loopback.destroy()
+		expect(await readStudyPort(loopback.port)).toBe(true)
 	})
 })

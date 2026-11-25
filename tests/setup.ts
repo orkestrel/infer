@@ -2813,6 +2813,28 @@ export const COMPRESSED_TOLERANCE = 0.05
 export const BLOCK_TOLERANCE = 0.03
 
 /**
+ * Copies a file's bytes with one bit flipped in each of several little-endian half-precision scales.
+ *
+ * @param bytes - The file's bytes; they stay unchanged
+ * @param starts - The byte offset of each scale
+ * @param bit - The bit's index in the scale, least significant bit first: 10 is the lowest exponent
+ * bit, and 14 the highest
+ * @returns The changed copy
+ */
+export function flipScales(
+	bytes: Uint8Array,
+	starts: readonly number[],
+	bit: number,
+): Uint8Array<ArrayBuffer> {
+	const copy = new Uint8Array(bytes)
+	for (const start of starts) {
+		const target = start + Math.floor(bit / 8)
+		copy[target] = (bytes[target] ?? 0) ^ (1 << (bit % 8))
+	}
+	return copy
+}
+
+/**
  * Copies a compressed fixture with the lowest exponent bit of one block scale flipped: the first
  * block of the embedding row the first `PARITY_STATES` entry's first token reads, so the change
  * reaches the residual stream exactly rather than through a quantized activation that can absorb a
@@ -2831,7 +2853,7 @@ export function flipEmbeddingScale(base: Uint8Array<ArrayBuffer>): Uint8Array<Ar
 	const { elements, bytes } = GGUF_BLOCKS[tensor.format]
 	const row = ((tensor.dimensions[0] ?? 0) / elements) * bytes
 	const scale = tensor.format === 'Q6_K' ? 208 : 0
-	return flipTensorBit(base, 'token_embd.weight', 8 * (token * row + scale) + 10)
+	return flipScales(base, [header.offset + tensor.offset + token * row + scale], 10)
 }
 
 /** Lists the byte offsets a decoding proof places a tensor's data at: two even, two odd. */

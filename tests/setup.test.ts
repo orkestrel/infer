@@ -95,6 +95,7 @@ import {
 	createRecordingExecutor,
 	readTinyTensor,
 	buildSeededProbeHeads,
+	flipScales,
 	flipTensorBit,
 	gateReference,
 	PARITY_STATES,
@@ -1034,6 +1035,13 @@ describe('setup parity and yield fixtures', () => {
 		expect(changed).toStrictEqual([header.offset + (tensor?.offset ?? Number.NaN) + 2])
 		expect((flipped[changed[0] ?? 0] ?? 0) ^ (base[changed[0] ?? 0] ?? 0)).toBe(0x40)
 		expect(() => flipTensorBit(base, 'blk.9.attn_q.weight', 0)).toThrow('blk.9.attn_q.weight')
+	})
+
+	it('flips one bit of each half-precision scale it is given, and leaves every other byte', () => {
+		const bytes = Uint8Array.from([0x00, 0x3c, 0x11, 0x22, 0x00, 0xbc])
+		expect([...flipScales(bytes, [0, 4], 14)]).toStrictEqual([0x00, 0x7c, 0x11, 0x22, 0x00, 0xfc])
+		expect([...flipScales(bytes, [4], 10)]).toStrictEqual([0x00, 0x3c, 0x11, 0x22, 0x00, 0xb8])
+		expect([...bytes]).toStrictEqual([0x00, 0x3c, 0x11, 0x22, 0x00, 0xbc])
 	})
 
 	it('builds seeded heads of the P2 extents with a positive scale', () => {

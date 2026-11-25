@@ -17,8 +17,9 @@ import {
 	isOllamaOrigin,
 	matchesOllamaAnnouncement,
 } from '@orkestrel/ollama/server'
+import { isExited, killTree } from '@orkestrel/process/server'
 import { StudyError } from '@orkestrel/study'
-import { spawn, spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
@@ -46,8 +47,8 @@ import {
  * set to `-1`, loads each model with a one-token reply, and refuses unless `/api/ps` reports every
  * loaded model at `size_vram` 0; `stop` stops that daemon by its process tree. The origin must be a
  * dedicated loopback origin on a port other than 11434. On Windows the preparation daemon's tree
- * ends through `taskkill`, because a Windows child runs no signal handler; elsewhere it receives
- * `SIGTERM`.
+ * ends through `killTree`, because a Windows child runs no signal handler; elsewhere it receives
+ * `SIGTERM`. `STUDY_GENERATION_TERMINATION` bounds that stop, the wait for the exit included.
  *
  * The bundle's barrel leaves this class out, and callers import it from this module's path: it
  * imports `node:child_process`, and `@orkestrel/study` 0.0.29 refuses to load adapter code that
@@ -264,18 +265,16 @@ export class StudyGenerationDaemon {
 		return text
 	}
 
-	// Stops the preparation daemon by its process tree and waits for its exit, within a bound.
-	// Untested here: no test drives this wait past its bound, because on Windows `taskkill /T /F`
-	// leaves no tree alive to outlive it; `awaitStudyExit`'s own proof covers the bound. A child that
-	// survives its kill, such as a POSIX child that ignores `SIGTERM`, would drive it.
+	// Stops the preparation daemon by its process tree and waits for its exit, within one bound.
 	async #terminate(child: ChildProcess): Promise<void> {
-		if (child.pid === undefined) return
+		if (child.pid === undefined || isExited(child)) return
 		const exited = awaitStudyExit(child, STUDY_GENERATION_TERMINATION)
-		if (child.exitCode === null && child.signalCode === null) {
-			if (process.platform === 'win32')
-				spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true })
-			else child.kill('SIGTERM')
+		if (process.platform === 'win32') {
+			// Awaited together, so a kill that runs to its own bound leaves the wait's refusal handled.
+			await Promise.all([killTree(child.pid, STUDY_GENERATION_TERMINATION), exited])
+			return
 		}
+		child.kill('SIGTERM')
 		await exited
 	}
 }

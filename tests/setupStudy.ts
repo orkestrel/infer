@@ -43,6 +43,7 @@ import {
 	resolveStudyInstrument,
 	valueToWire,
 } from '@orkestrel/study/server'
+import { createLoopback } from '@orkestrel/test/server'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { readFile, readdir } from 'node:fs/promises'
@@ -61,7 +62,7 @@ import {
 	renderStudyAgreementKey,
 	selectStudyAgreementScenarios,
 } from '../studies/generation/index.js'
-import { buildTinyChatBase, collectGeneration } from './setup.js'
+import { buildTinyChatBase, collectGeneration, flipScales } from './setup.js'
 import {
 	INSTRUCT_BASE_DIGEST,
 	INSTRUCT_ROOT,
@@ -384,12 +385,9 @@ export function flipStudyScales(bytes: Uint8Array, header: learn.GGUFHeader): St
 		{ length: blocks },
 		(_, block) => header.offset + tensor.offset + block * geometry.bytes,
 	)
-	const copy = new Uint8Array(bytes)
+	const copy = flipScales(bytes, starts, 14)
 	const mask = new Uint8Array(bytes.length)
-	for (const start of starts) {
-		copy[start + 1] = flipStudyByte(bytes[start + 1] ?? 0)
-		mask[start + 1] = 1
-	}
+	for (const start of starts) mask[start + 1] = 1
 	const scales = starts.map((start) =>
 		learn.widenHalf((copy[start] ?? 0) | ((copy[start + 1] ?? 0) << 8)),
 	)
@@ -834,16 +832,10 @@ export function readStudyPort(port: number): Promise<boolean> {
  * Reads a loopback port the host leaves free: it listens on an ephemeral port, reads the port, and closes.
  * @returns The port, free when the listener closed.
  */
-export function readStudyFreePort(): Promise<number> {
-	return new Promise((done, fail) => {
-		const server = createServer()
-		server.once('error', (error) => fail(error))
-		server.listen(0, '127.0.0.1', () => {
-			const address = server.address()
-			const port = isRecord(address) && isNumber(address.port) ? address.port : 0
-			server.close(() => done(port))
-		})
-	})
+export async function readStudyFreePort(): Promise<number> {
+	const loopback = await createLoopback(createServer())
+	await loopback.destroy()
+	return loopback.port
 }
 
 /** Holds the admitted entries an in-process generation driver runs over, as the profile selects them: learn's core as both agent and subject, and Ollama's core. */

@@ -27,9 +27,9 @@ As `ROADMAP.md` item 4 states it: learn agrees with Ollama on the same files, a 
 
 Item 3's debrief (`.orkestrel/debrief.md`, D40–D66) carries these into item 4. Each is small, and they may run as one unit.
 
-1. **The daemon's process-tree stop** (D59): adopt `@orkestrel/process`'s `killTree` in `StudyGenerationDaemon`'s `#terminate`, bound its `taskkill`, and drive the exit wait's bound with a test.
-2. **The test infrastructure** (D66): adopt `@orkestrel/test/server`'s `createLoopback` for `readStudyFreePort` and the hand-bound server in `tests/setupStudy.test.ts`; merge the duplicate scale-flip leaves; and in `tests/studies/daemon.test.ts`, replace `node:timers/promises`' `setTimeout` with `@orkestrel/test`'s `waitForDelay`, as `tests.md` § Delay asks, and run its aborted-signal case repeatedly under the `studies` project's load, which § Size gate asks of a changed process proof (the closure check's two referrals, D50).
-3. **The 4 GiB address test** (`ROADMAP.md` item 4): a probe read on 2026-11-20 that the compiled kernels give identical bits up to byte 4,294,966,527 of one 4 GiB shared memory, serially and on 15 threads, in Node and in an isolated page, with a planted address fault disagreeing. Make it a test before the first model past 2³¹ bytes runs. Item 3's weight layout counts in bytes, and its kernels compare offsets as unsigned.
+1. **The daemon's process-tree stop** (D59): landed by `qwn-carry`. `#terminate` ends a Windows tree through `@orkestrel/process`'s `killTree`, and one 30,000 ms bound covers the kill and the exit wait together. `tests/studies/daemon.test.ts` drives that bound on Windows, where a missing `taskkill` fails the kill, and the same case drives a POSIX child that ignores `SIGTERM`, which no POSIX host has run.
+2. **The test infrastructure** (D66): landed by `qwn-carry`: `createLoopback` in `readStudyFreePort` and `tests/setupStudy.test.ts`, and `waitForDelay` in `tests/studies/daemon.test.ts`, whose aborted-signal case passed its repeat run under the `studies` project's load (D50). The two scale planters share one leaf, `flipScales` in `tests/setup.ts`.
+3. **The 4 GiB address test** (`ROADMAP.md` item 4): landed by `qwn-carry` in `tests/src/server/kernels/integration.test.ts` and `tests/src/browser/kernels/integration.test.ts`, which run the multiply of every resident format, the attention pass, and the gate past byte 2³¹ and across it, serially and on four workers, strict and fast, with moved addresses disagreeing. Item 3's weight layout counts in bytes, and its block walk ends when its pointer equals the row's end, so a matrix that ends at byte 2³² reads whole.
 
 ## Open design questions
 
@@ -89,4 +89,7 @@ Learn's practices from item 2's and item 3's debriefs, under the user's ranking 
   - **The user resumed learn's thread** with a question to settle first: "I want you to pick back up your work but before we do so, I need you to look back … at the work we did with interpret". The probe, the consultation, and what they decided are `research/narrate.md`. Nothing in `src/` changed.
   - **interpret's writing side** was then designed and built on the user's word ("Sounds good, proceed as recommended"), as `@orkestrel/interpret`'s own campaign; it adds nothing to learn or train.
   - **Item 4 opens,** by the same word: its carried units (§ Before item 4's design round) as unit `qwn-carry`, and its absorb round as `qwn-absorb`, beside each other.
-- **Next action:** rule on `qwn-carry` and `qwn-absorb`, then item 4's design round.
+  - **`qwn-carry` landed.** The `studies` project now takes about 40 s, because one case waits the stop's real 30 s bound; the address tests cost about 5 s each in `src:server` and `src:browser`, each committing 4 GiB.
+  - **The design round's inputs are in:** the absorb round, a census of where learn assumes Llama, and a design consultation whose ruling isn't read yet. The arithmetic probe (a plain forward against Ollama) was stopped before it ran; its model file is fetched.
+  - **The user put interpret first** ("I would rather interpret work for now"), with the host's lane. Item 4 resumes after interpret's 0.0.27.
+- **Next action:** after interpret's release, rule on the design consultation, resume the arithmetic probe, and fold the absorb round into `research/qwen.md`.
