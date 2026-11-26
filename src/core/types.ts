@@ -1031,12 +1031,64 @@ export interface GateCommand {
 }
 
 /**
+ * Describes one causal convolution of a delta block's channels, which the executor splits across its
+ * threads by channel.
+ *
+ * @remarks
+ * The convolution runs in place over the channels of the block's fused projection rows, `count` rows
+ * from activation element `projected`, each `computeDeltaProjection` elements wide. Each channel's
+ * output is the SiLU of the sum of its four taps, the oldest first, times its three earlier inputs and
+ * its own, in double precision, stored in single precision. The three earlier inputs come from the
+ * block's cached window, which the convolution then replaces with the channel's last three inputs.
+ * `weight` is the byte offset of the block's taps, four 32-bit floats per channel.
+ *
+ * @example
+ * ```ts
+ * executor.convolve({ layer: 0, weight: 1_048_576, count: 16 })
+ * ```
+ */
+export interface ConvolveCommand {
+	/** Holds the delta block whose window the convolution reads and replaces. */
+	readonly layer: number
+	/** Holds the byte offset of the block's taps. */
+	readonly weight: number
+	/** Holds the number of rows the convolution reads. */
+	readonly count: number
+}
+
+/**
+ * Describes one pass of the gated delta rule over a delta block's value heads, which the executor
+ * splits across its threads by value head.
+ *
+ * @remarks
+ * The pass reads `count` fused projection rows from activation element `projected`: each row's unit
+ * query and key heads, its value heads, and, over the slots of the beta and the alpha, each value
+ * head's beta and decay. For each value head and each token in order, it decays the head's matrix,
+ * corrects each matrix row towards the value along the key, and reads the row with the query, scaled
+ * by `1 / √head`, every product and sum rounded to single precision. Value head `j` reads key head
+ * `j % keys`. It writes each row's output heads over the up slots of the gate and up rows, where the
+ * gated normalization reads them.
+ *
+ * @example
+ * ```ts
+ * executor.recur({ layer: 0, count: 16 })
+ * ```
+ */
+export interface RecurCommand {
+	/** Holds the delta block whose matrices the pass updates. */
+	readonly layer: number
+	/** Holds the number of rows the pass reads. */
+	readonly count: number
+}
+
+/**
  * Runs the forward's kernels over one WebAssembly memory, on one thread or across several.
  *
  * @remarks
  * The thread seam. `src/core` ships a one-thread executor and an executor that runs the shared-memory
- * protocol over a `ThreadHostInterface`, which each host face implements. `multiply`, `attend`, and
- * `gate` return once every share has finished, so the forward runs its steps in order. `destroy` releases
+ * protocol over a `ThreadHostInterface`, which each host face implements. `multiply`, `attend`,
+ * `gate`, `convolve`, and `recur` return once every share has finished, so the forward runs its steps
+ * in order. `destroy` releases
  * every thread; a later call rejects or throws with the `DESTROYED` code.
  *
  * @example
@@ -1082,8 +1134,74 @@ export interface ExecutorInterface {
 	 * @param command - The gate to run
 	 */
 	gate(command: GateCommand): void
+	/**
+	 * Runs a delta block's causal convolution, one share of channels per thread, and returns when every
+	 * share is done.
+	 *
+	 * @param command - The convolution to run
+	 */
+	convolve(command: ConvolveCommand): void
+	/**
+	 * Runs the gated delta rule over a delta block's value heads, one share of value heads per thread,
+	 * and returns when every share is done.
+	 *
+	 * @param command - The pass to run
+	 */
+	recur(command: RecurCommand): void
 	/** Stops every thread and releases it. */
 	destroy(): Promise<void>
+}
+
+/**
+ * Runs one kind of decoder block's mixer over the kernel memory's activation rows.
+ *
+ * @remarks
+ * A backbone holds one mixer for each `BlockMixer` its architecture's blocks run, and calls the mixer
+ * a block's layout names for each block in turn. `mix` reads the residual rows, normalizes them with
+ * the block's gain, mixes the tokens with the block's cache, and writes the rows the residual adds into
+ * the normed rows; the backbone adds them. `clear` resets the block's cache, so a forward from
+ * position 0 starts from nothing. Each refuses a layer whose block runs another mixer with the
+ * `ARGUMENT` code.
+ *
+ * @example
+ * ```ts
+ * mixer.clear(0)
+ * mixer.mix(0, tokens.length, 0)
+ * ```
+ */
+export interface MixerInterface {
+	/**
+	 * Mixes `count` tokens at positions `past` onward through one block.
+	 *
+	 * @param layer - The block
+	 * @param count - The number of tokens
+	 * @param past - The number of tokens the block's cache already holds
+	 */
+	mix(layer: number, count: number, past: number): void
+	/**
+	 * Resets one block's cache.
+	 *
+	 * @param layer - The block
+	 */
+	clear(layer: number): void
+}
+
+/**
+ * Carries what a mixer runs over: the context the executor started on, the started executor, and
+ * where the base's weights sit in the context's memory.
+ *
+ * @example
+ * ```ts
+ * const options: MixerOptions = { context, executor, weights }
+ * ```
+ */
+export interface MixerOptions {
+	/** Holds the context the executor started on. */
+	readonly context: ExecutorContext
+	/** Holds the started executor, which the backbone owns. */
+	readonly executor: ExecutorInterface
+	/** Holds where the base's weights sit in the context's memory. */
+	readonly weights: WeightLayout
 }
 
 /**
@@ -1309,10 +1427,12 @@ export interface BackboneInput {
  * token through the tied output embedding into `architecture.vocabulary` logits. `generate` predicts
  * and draws one token at a time after a prompt.
  *
- * The backbone keeps the token list its key-value cache holds. A `predict` reuses the longest prefix
- * its sequence shares with that list, short of the last token, and runs the forward over the rest
- * alone; an `embed` keeps the prefix its state shares with the list and drops the rest. In the strict
- * mode the cache never changes a `predict` result's bits, so generations and other calls can
+ * The backbone keeps the token list its caches hold. On a base of attention blocks alone, a `predict`
+ * reuses the longest prefix its sequence shares with that list, short of the last token, and runs the
+ * forward over the rest alone, and an `embed` keeps the prefix its state shares with the list and
+ * drops the rest. On a base with delta blocks, whose states cannot return to an earlier position, a
+ * `predict` reuses the list only when its sequence extends it, and an `embed` empties it. In the
+ * strict mode the cache never changes a `predict` result's bits, so generations and other calls can
  * interleave on one backbone. Calls run one at a time, in the order they arrive. `destroy` releases
  * the executor's threads.
  *
@@ -1344,7 +1464,7 @@ export interface BackboneInterface {
 	 */
 	embed(tokens: readonly number[], depth: number, signal?: AbortSignal): Promise<Float32Array>
 	/**
-	 * Predicts the next-token logits for a sequence, reusing the longest prefix the cache holds.
+	 * Predicts the next-token logits for a sequence, reusing what the cache holds of it.
 	 *
 	 * @remarks
 	 * Rejects with the `FORMAT` code for a base that stores its own output projection,
@@ -1367,7 +1487,7 @@ export interface BackboneInterface {
 	 */
 	predict(tokens: readonly number[], signal?: AbortSignal): Promise<Float32Array>
 	/**
-	 * Generates token ids after a prompt, one at a time, over the key-value cache.
+	 * Generates token ids after a prompt, one at a time, over the cache.
 	 *
 	 * @remarks
 	 * Each step predicts over the prompt and every token drawn so far, so the cache forwards the prompt

@@ -1,8 +1,11 @@
-import { captureError } from '@orkestrel/test'
+import { captureError, requireValue } from '@orkestrel/test'
 import {
 	computeActivationOffset,
+	computeChannels,
+	computeMemoryLayout,
 	computeProjection,
 	CONTROL_SLOTS,
+	Kernel,
 	KERNEL_PROGRAM,
 	SerialExecutor,
 	ThreadExecutor,
@@ -15,6 +18,7 @@ import {
 	readRegion,
 	TEST_ARCHITECTURE,
 	TEST_MULTIPLY,
+	TINY_HYBRID_ARCHITECTURE,
 } from '../../../setup.js'
 
 const ACTIVATIONS = computeActivationOffset(TEST_ARCHITECTURE, 48)
@@ -66,6 +70,40 @@ describe('ThreadExecutor', () => {
 		expect(captureError(() => executor.attend(ATTEND))).toMatchObject({ code: 'THREAD' })
 		expect(captureError(() => executor.gate(GATE))).toMatchObject({ code: 'THREAD' })
 		await executor.destroy()
+	})
+
+	it("runs a delta block's convolution and delta rule on the calling thread beside a compiled module, dispatching to no worker", async () => {
+		const delta = requireValue(TINY_HYBRID_ARCHITECTURE.delta, 'the tiny hybrid delta blocks')
+		const weight = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, 8).weights
+		const context = createContext({
+			architecture: TINY_HYBRID_ARCHITECTURE,
+			limit: 8,
+			shared: true,
+		})
+		const executor = new ThreadExecutor(createInertHost(2).host)
+		await executor.start(context)
+		executor.convolve({ layer: 0, weight, count: 3 })
+		executor.recur({ layer: 0, count: 3 })
+		const direct = createContext({
+			architecture: TINY_HYBRID_ARCHITECTURE,
+			limit: 8,
+			compiled: false,
+		})
+		const kernel = new Kernel(direct)
+		kernel.convolve({ layer: 0, weight, count: 3 }, 0, computeChannels(delta))
+		kernel.recur({ layer: 0, count: 3 }, 0, delta.values)
+		const end = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, 8).quantized / 4
+		expect(matchesBits(readRegion(context.memory, 0, end), readRegion(direct.memory, 0, end))).toBe(
+			true,
+		)
+		expect(captureError(() => executor.multiply(MULTIPLY))).toMatchObject({ code: 'THREAD' })
+		await executor.destroy()
+		expect(captureError(() => executor.recur({ layer: 0, count: 3 }))).toMatchObject({
+			code: 'DESTROYED',
+		})
+		expect(captureError(() => executor.convolve({ layer: 0, weight, count: 3 }))).toMatchObject({
+			code: 'DESTROYED',
+		})
 	})
 
 	it('refuses a compiled module over an unshared memory before starting the host', async () => {

@@ -14,9 +14,16 @@ import {
 	buildHandGGUF,
 	buildTinyBase,
 	buildTinyChatBase,
+	buildTinyHybridBase,
 	computeGenerationParity,
+	computeHybridLogits,
+	computeHybridParity,
 	computeParity,
 	createRangeFetch,
+	HYBRID_DIGEST,
+	HYBRID_SEQUENCES,
+	predictCold,
+	TINY_HYBRID_LIMIT,
 	flipTensorBit,
 	GENERATION_DIGEST,
 	GENERATION_DIGEST_CASES,
@@ -87,6 +94,7 @@ describe('the strict forward over compressed fixtures, in Chromium', () => {
 
 const BASE = buildTinyBase()
 const CHAT = buildTinyChatBase()
+const HYBRID = buildTinyHybridBase()
 
 // Claim 3, the Chromium half: this page runs the same `computeParity` the Node half runs in
 // `tests/src/core/integration.test.ts`, over the same base built in the page, and asserts the same
@@ -108,6 +116,29 @@ describe('the strict forward and a head on the serial executor, in Chromium', ()
 		expect(flipped.digest).toMatch(/^[0-9a-f]{64}$/)
 		expect(flipped.digest).not.toBe(parity.digest)
 		expect(flipped.digest).not.toBe(PARITY_DIGEST)
+	})
+})
+
+// The hybrid forward in Chromium: the strict digest `tests/src/core/integration.test.ts` reads in
+// Node, on the serial executor and beside three Web Workers, and the promoted reference's bits on
+// the serial executor's TypeScript kernels.
+describe('the strict hybrid forward, in Chromium', () => {
+	it('reads the committed hybrid digest on the serial executor and running KERNEL_PROGRAM on three Web Workers', async () => {
+		expect(await computeHybridParity(HYBRID)).toBe(HYBRID_DIGEST)
+		expect(
+			await computeHybridParity(HYBRID, createThreadExecutor(new WebThreadHost({ size: 3 }))),
+		).toBe(HYBRID_DIGEST)
+	})
+
+	it("predicts the promoted reference forward's bits on the serial executor's TypeScript kernels", async () => {
+		for (const tokens of HYBRID_SEQUENCES) {
+			expect(
+				matchesBits(
+					await predictCold(HYBRID, tokens, TINY_HYBRID_LIMIT),
+					computeHybridLogits(HYBRID, tokens, true),
+				),
+			).toBe(true)
+		}
 	})
 })
 

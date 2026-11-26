@@ -37,7 +37,11 @@ import { MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildHeadFixture,
-	buildHybridBase,
+	buildTinyHybridBase,
+	computeHybridLogits,
+	computeRelativeError,
+	TINY_HYBRID_ARCHITECTURE,
+	TINY_HYBRID_LIMIT,
 	buildLayeredBase,
 	buildQwen35Metadata,
 	buildQwen35Tokens,
@@ -337,18 +341,22 @@ describe('createBackbone', () => {
 		expect(await backbone.embed([1, 2], 1)).toHaveLength(16)
 	})
 
-	it('refuses a base of a family the forward does not run with FORMAT, leaving the executor unstarted', async () => {
-		const executor = new SerialExecutor()
-		await expect(
-			createBackbone(new MemorySource(buildHybridBase()), { executor, limit: 8 }),
-		).rejects.toMatchObject({
-			code: 'FORMAT',
-			message: 'The base\'s architecture is "qwen35"; the forward runs "llama".',
-			context: { key: 'general.architecture' },
+	it('loads a qwen35 base and predicts within 1e-5 of the reference forward of its file on the compiled strict kernel', async () => {
+		const base = buildTinyHybridBase()
+		const backbone = await createBackbone(new MemorySource(base), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: TINY_HYBRID_LIMIT,
 		})
-		const backbone = await createBackbone(new MemorySource(BASE), { executor })
 		onTestFinished(() => backbone.destroy())
-		expect(await backbone.embed([1, 2], 1)).toHaveLength(16)
+		expect(backbone.architecture).toStrictEqual(TINY_HYBRID_ARCHITECTURE)
+		const tokens = [72, 101, 108, 108, 111]
+		const logits = await backbone.predict(tokens)
+		const reference = computeHybridLogits(base, tokens, true)
+		expect(computeRelativeError(reference, logits)).toBeLessThan(1e-5)
+		expect(
+			computeRelativeError(computeHybridLogits(base, tokens.slice(1), true), logits),
+		).toBeGreaterThan(1e-3)
 	})
 
 	it('refuses memory past one WebAssembly memory before allocating it: ARGUMENT for a limit, FORMAT for a base', async () => {

@@ -1,11 +1,13 @@
 import type {
 	AttendCommand,
+	ConvolveCommand,
 	ExecutorContext,
 	ExecutorInterface,
 	GateCommand,
 	MultiplyCommand,
+	RecurCommand,
 } from '../types.js'
-import { checkSignal, checkStart, requireKernel } from '../helpers.js'
+import { checkSignal, checkStart, computeChannels, requireKernel } from '../helpers.js'
 import { Kernel } from '../kernels/Kernel.js'
 
 /**
@@ -14,9 +16,10 @@ import { Kernel } from '../kernels/Kernel.js'
  * @remarks
  * The one-thread executor `src/core` ships, so a forward runs on any host with no host face. It runs
  * the context's compiled SIMD module when the context carries one, and the TypeScript reference
- * kernels otherwise. `start` binds one context; a second `start` throws with the `ARGUMENT` code.
- * `multiply`, `attend`, and `gate` before `start` throw with the `ARGUMENT` code, and every call
- * after `destroy` with the `DESTROYED` code.
+ * kernels otherwise; a delta block's `convolve` and `recur` run their TypeScript references either
+ * way. `start` binds one context; a second `start` throws with the `ARGUMENT` code. `multiply`,
+ * `attend`, `gate`, `convolve`, and `recur` before `start` throw with the `ARGUMENT` code, and every
+ * call after `destroy` with the `DESTROYED` code.
  *
  * @example
  * ```ts
@@ -76,6 +79,27 @@ export class SerialExecutor implements ExecutorInterface {
 	 */
 	gate(command: GateCommand): void {
 		requireKernel(this.#kernel, this.#destroyed).gate(command, 0, command.count * command.width)
+	}
+
+	/**
+	 * Runs a delta block's causal convolution over every channel on the calling thread.
+	 *
+	 * @param command - The convolution to run
+	 */
+	convolve(command: ConvolveCommand): void {
+		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		const { delta } = kernel.context.architecture
+		kernel.convolve(command, 0, delta === undefined ? 0 : computeChannels(delta))
+	}
+
+	/**
+	 * Runs the gated delta rule over every value head on the calling thread.
+	 *
+	 * @param command - The pass to run
+	 */
+	recur(command: RecurCommand): void {
+		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		kernel.recur(command, 0, kernel.context.architecture.delta?.values ?? 0)
 	}
 
 	/** Releases the kernel; a second call does nothing. */

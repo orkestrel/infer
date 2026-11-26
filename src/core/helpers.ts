@@ -33,6 +33,7 @@ import type {
 	CheckFault,
 	CheckpointTensor,
 	CompletionResult,
+	ConvolveCommand,
 	DeltaBlock,
 	Digest,
 	ExecutorContext,
@@ -53,6 +54,7 @@ import type {
 	LearnProviderOptions,
 	MemoryLayout,
 	MultiplyCommand,
+	RecurCommand,
 	SafetensorsTensor,
 	SamplerOptions,
 	ThreadMessage,
@@ -91,6 +93,7 @@ import {
 	ARCHITECTURE_FAMILIES,
 	ARCHITECTURE_KEYS,
 	BLOCK_TENSORS,
+	CONVOLUTION_TAPS,
 	GGUF_ALIGNMENT,
 	GGUF_BIGINT_BOUNDS,
 	GGML_TYPES,
@@ -7290,6 +7293,434 @@ export function gateRows(
 }
 
 /**
+ * Runs the TypeScript reference causal convolution over a share of a delta block's channels, in
+ * place in the WebAssembly memory.
+ *
+ * @remarks
+ * The kernel a `convolve` command runs. It takes `buildConvolveArguments`' values: the byte addresses
+ * of the fused projection rows, of the block's window, and of its taps, then `count`, the number of
+ * `channels`, the row `stride` in elements, and the share's `[start, end)` channels. Each channel
+ * carries its three earlier inputs from the window's rows, the oldest first; at each row it sums its
+ * `CONVOLUTION_TAPS` taps times those inputs and its own, the oldest under the first tap, in double
+ * precision, and stores the sum's SiLU, `sum / (1 + exp(-sum))`, in single precision over its input.
+ * The window then holds the channel's last three inputs. The strict mode exponentiates through
+ * `exponentiate`, and the fast mode through `Math.exp`.
+ *
+ * @param strict - If `true`, uses the arithmetic exponential; if `false`, `Math.exp`
+ *
+ * @example
+ * ```ts
+ * convolveRows(memory, true, ...buildConvolveArguments(context, command), 0, 6144)
+ * ```
+ */
+export function convolveRows(
+	memory: WebAssembly.Memory,
+	strict: boolean,
+	rows: number,
+	window: number,
+	taps: number,
+	count: number,
+	channels: number,
+	stride: number,
+	start: number,
+	end: number,
+): void {
+	const view = new Float32Array(memory.buffer)
+	const source = rows / 4
+	const cache = window / 4
+	for (let channel = start; channel < end; channel += 1) {
+		const weights = taps / 4 + channel * CONVOLUTION_TAPS
+		const oldest = view[weights] ?? 0
+		const older = view[weights + 1] ?? 0
+		const old = view[weights + 2] ?? 0
+		const own = view[weights + 3] ?? 0
+		let first = view[cache + channel] ?? 0
+		let second = view[cache + channels + channel] ?? 0
+		let third = view[cache + 2 * channels + channel] ?? 0
+		for (let token = 0; token < count; token += 1) {
+			const at = source + token * stride + channel
+			const input = view[at] ?? 0
+			const sum = oldest * first + older * second + old * third + own * input
+			view[at] = sum / (1 + (strict ? exponentiate(-sum) : Math.exp(-sum)))
+			first = second
+			second = third
+			third = input
+		}
+		view[cache + channel] = first
+		view[cache + channels + channel] = second
+		view[cache + 2 * channels + channel] = third
+	}
+}
+
+/**
+ * Runs the TypeScript reference gated delta rule over a share of a delta block's value heads, in the
+ * WebAssembly memory.
+ *
+ * @remarks
+ * The kernel a `recur` command runs. It takes `buildRecurArguments`' values: the byte addresses of
+ * the fused projection rows, of the block's matrices, and of the output rows, then `count`, the
+ * `keys`, the `values`, the `head` width, the projection row `stride`, and the output row `spacing`,
+ * in elements, and the share's `[start, end)` value heads. A projection row holds the unit query
+ * heads, the unit key heads, the value heads, the gate, and then each value head's beta and its
+ * decay factor. For each value head `j`, reading key head `j % keys`, and each row in order, it runs
+ * every matrix row in two passes: the first multiplies each element by the decay and takes the
+ * row's dot product with the key, and the second adds `(value - dot) * beta` times the key and takes
+ * the dot product with the query, which it writes scaled by `1 / √head`. Every product and sum is
+ * rounded to single precision, with no fused multiply-add, and a dot product sums column `k` into
+ * lane `k % 4`, in ascending order, and reduces the lanes as `(0 + 1) + (2 + 3)`.
+ *
+ * @example
+ * ```ts
+ * recurRows(memory, ...buildRecurArguments(context, command), 0, 16)
+ * ```
+ */
+export function recurRows(
+	memory: WebAssembly.Memory,
+	rows: number,
+	matrix: number,
+	output: number,
+	count: number,
+	keys: number,
+	values: number,
+	head: number,
+	stride: number,
+	spacing: number,
+	start: number,
+	end: number,
+): void {
+	const view = new Float32Array(memory.buffer)
+	const scale = Math.fround(1 / Math.sqrt(head))
+	const channels = (2 * keys + values) * head
+	for (let index = start; index < end; index += 1) {
+		const lane = (index % keys) * head
+		const cells = matrix / 4 + index * head * head
+		for (let token = 0; token < count; token += 1) {
+			const row = rows / 4 + token * stride
+			const query = row + lane
+			const key = row + keys * head + lane
+			const value = row + 2 * keys * head + index * head
+			const beta = view[row + channels + values * head + index] ?? 0
+			const decay = view[row + channels + values * head + values + index] ?? 0
+			const target = output / 4 + token * spacing + index * head
+			for (let line = 0; line < head; line += 1) {
+				const cell = cells + line * head
+				const predicted = decayLine(view, cell, key, head, decay)
+				const change = Math.fround(Math.fround((view[value + line] ?? 0) - predicted) * beta)
+				view[target + line] = Math.fround(correctLine(view, cell, key, query, head, change) * scale)
+			}
+		}
+	}
+}
+
+/**
+ * Multiplies one matrix row of the delta rule by its decay factor in place and returns the row's dot
+ * product with a key, every product and sum rounded to single precision over four lanes.
+ *
+ * @remarks
+ * The first pass `recurRows` runs over a row; `width` is a multiple of 4.
+ *
+ * @param view - The memory's 32-bit floats
+ * @param row - The element offset of the matrix row
+ * @param key - The element offset of the key head
+ * @param width - The row's width
+ * @param decay - The decay factor
+ * @returns The dot product, in single precision
+ *
+ * @example
+ * ```ts
+ * decayLine(view, cell, key, 128, 0.97)
+ * ```
+ */
+export function decayLine(
+	view: Float32Array,
+	row: number,
+	key: number,
+	width: number,
+	decay: number,
+): number {
+	let one = 0
+	let two = 0
+	let three = 0
+	let four = 0
+	for (let column = 0; column < width; column += 4) {
+		const at = row + column
+		const first = Math.fround((view[at] ?? 0) * decay)
+		const second = Math.fround((view[at + 1] ?? 0) * decay)
+		const third = Math.fround((view[at + 2] ?? 0) * decay)
+		const fourth = Math.fround((view[at + 3] ?? 0) * decay)
+		view[at] = first
+		view[at + 1] = second
+		view[at + 2] = third
+		view[at + 3] = fourth
+		one = Math.fround(one + Math.fround(first * (view[key + column] ?? 0)))
+		two = Math.fround(two + Math.fround(second * (view[key + column + 1] ?? 0)))
+		three = Math.fround(three + Math.fround(third * (view[key + column + 2] ?? 0)))
+		four = Math.fround(four + Math.fround(fourth * (view[key + column + 3] ?? 0)))
+	}
+	return Math.fround(Math.fround(one + two) + Math.fround(three + four))
+}
+
+/**
+ * Adds a correction times a key to one matrix row of the delta rule in place and returns the row's
+ * dot product with a query, every product and sum rounded to single precision over four lanes.
+ *
+ * @remarks
+ * The second pass `recurRows` runs over a row; `width` is a multiple of 4.
+ *
+ * @param view - The memory's 32-bit floats
+ * @param row - The element offset of the matrix row
+ * @param key - The element offset of the key head
+ * @param query - The element offset of the query head
+ * @param width - The row's width
+ * @param change - The correction, `(value - dot) * beta`
+ * @returns The dot product, in single precision
+ *
+ * @example
+ * ```ts
+ * correctLine(view, cell, key, query, 128, 0.25)
+ * ```
+ */
+export function correctLine(
+	view: Float32Array,
+	row: number,
+	key: number,
+	query: number,
+	width: number,
+	change: number,
+): number {
+	let one = 0
+	let two = 0
+	let three = 0
+	let four = 0
+	for (let column = 0; column < width; column += 4) {
+		const at = row + column
+		const first = Math.fround((view[at] ?? 0) + Math.fround(change * (view[key + column] ?? 0)))
+		const second = Math.fround(
+			(view[at + 1] ?? 0) + Math.fround(change * (view[key + column + 1] ?? 0)),
+		)
+		const third = Math.fround(
+			(view[at + 2] ?? 0) + Math.fround(change * (view[key + column + 2] ?? 0)),
+		)
+		const fourth = Math.fround(
+			(view[at + 3] ?? 0) + Math.fround(change * (view[key + column + 3] ?? 0)),
+		)
+		view[at] = first
+		view[at + 1] = second
+		view[at + 2] = third
+		view[at + 3] = fourth
+		one = Math.fround(one + Math.fround(first * (view[query + column] ?? 0)))
+		two = Math.fround(two + Math.fround(second * (view[query + column + 1] ?? 0)))
+		three = Math.fround(three + Math.fround(third * (view[query + column + 2] ?? 0)))
+		four = Math.fround(four + Math.fround(fourth * (view[query + column + 3] ?? 0)))
+	}
+	return Math.fround(Math.fround(one + two) + Math.fround(three + four))
+}
+
+/**
+ * Computes the RMS normalization's scale of one row, `1 / √(mean(x²) + epsilon)`, summing the squares
+ * in double precision in index order.
+ *
+ * @param view - The memory's 32-bit floats
+ * @param offset - The element offset of the row
+ * @param width - The row's width
+ * @param epsilon - The normalization's epsilon
+ * @returns The scale
+ *
+ * @example
+ * ```ts
+ * computeRowScale(new Float32Array([3, 4]), 0, 2, 0) // 1 / √12.5
+ * ```
+ */
+export function computeRowScale(
+	view: Float32Array,
+	offset: number,
+	width: number,
+	epsilon: number,
+): number {
+	let squares = 0
+	for (let index = 0; index < width; index += 1) {
+		const value = view[offset + index] ?? 0
+		squares += value * value
+	}
+	return 1 / Math.sqrt(squares / width + epsilon)
+}
+
+/**
+ * Writes rows RMS-normalized and multiplied by one gain, each element `gain * x * scale` in double
+ * precision, stored in single precision.
+ *
+ * @remarks
+ * The rows sit end to end, `width` elements each, and every row reads the same `width` gains. The
+ * target can be the source, since each element is read before it is written.
+ *
+ * @param view - The memory's 32-bit floats
+ * @param gain - The element offset of the gains
+ * @param source - The element offset of the first row read
+ * @param target - The element offset of the first row written
+ * @param rows - The number of rows
+ * @param width - The width of one row
+ * @param epsilon - The normalization's epsilon
+ *
+ * @example
+ * ```ts
+ * writeNormedRows(view, gain, residual, normed, count, 576, 1e-5)
+ * ```
+ */
+export function writeNormedRows(
+	view: Float32Array,
+	gain: number,
+	source: number,
+	target: number,
+	rows: number,
+	width: number,
+	epsilon: number,
+): void {
+	for (let row = 0; row < rows; row += 1) {
+		const scale = computeRowScale(view, source + row * width, width, epsilon)
+		for (let lane = 0; lane < width; lane += 1) {
+			view[target + row * width + lane] =
+				(view[gain + lane] ?? 0) * (view[source + row * width + lane] ?? 0) * scale
+		}
+	}
+}
+
+/**
+ * Scales rows to unit length in place, each element `x / √(Σx² + epsilon)` in double precision,
+ * stored in single precision.
+ *
+ * @remarks
+ * It equals llama.cpp's RMS normalization at `epsilon / width` followed by `1 / √width`, as the gated
+ * delta rule normalizes its queries and keys.
+ *
+ * @param view - The memory's 32-bit floats
+ * @param offset - The element offset of the first row
+ * @param rows - The number of rows, end to end
+ * @param width - The width of one row
+ * @param epsilon - The normalization's epsilon
+ *
+ * @example
+ * ```ts
+ * writeUnitRows(view, row, 32, 128, 1e-6)
+ * ```
+ */
+export function writeUnitRows(
+	view: Float32Array,
+	offset: number,
+	rows: number,
+	width: number,
+	epsilon: number,
+): void {
+	for (let row = 0; row < rows; row += 1) {
+		const start = offset + row * width
+		let squares = 0
+		for (let lane = 0; lane < width; lane += 1) {
+			const value = view[start + lane] ?? 0
+			squares += value * value
+		}
+		const scale = 1 / Math.sqrt(squares + epsilon)
+		for (let lane = 0; lane < width; lane += 1)
+			view[start + lane] = (view[start + lane] ?? 0) * scale
+	}
+}
+
+/**
+ * Computes the logistic sigmoid of a number, `1 / (1 + e^-x)`, in double precision.
+ *
+ * @param value - The number
+ * @param strict - If `true`, exponentiates through `exponentiate`; if `false`, through `Math.exp`
+ * @returns The sigmoid
+ *
+ * @example
+ * ```ts
+ * computeSigmoid(0, true) // 0.5
+ * ```
+ */
+export function computeSigmoid(value: number, strict: boolean): number {
+	return 1 / (1 + (strict ? exponentiate(-value) : Math.exp(-value)))
+}
+
+/**
+ * Computes the softplus of a number, `log(1 + e^x)`, or the number itself above 20, in double
+ * precision.
+ *
+ * @remarks
+ * The logarithm is the host's `Math.log1p`, in both modes, as the rotary table reads the host's
+ * `Math.cos` and `Math.sin`.
+ *
+ * @param value - The number
+ * @param strict - If `true`, exponentiates through `exponentiate`; if `false`, through `Math.exp`
+ * @returns The softplus
+ *
+ * @example
+ * ```ts
+ * computeSoftplus(21, true) // 21
+ * ```
+ */
+export function computeSoftplus(value: number, strict: boolean): number {
+	return value > 20 ? value : Math.log1p(strict ? exponentiate(value) : Math.exp(value))
+}
+
+/**
+ * Computes a delta block's decay factor for one value head, `exp(softplus(alpha + bias) * factor)`,
+ * in double precision.
+ *
+ * @remarks
+ * `factor` mirrors `ssm_a`, which a Qwen3.5 file stores as `-exp(A_log)`, so the factor is below 1.
+ *
+ * @param alpha - The value head's alpha projection
+ * @param bias - The value head's bias, mirroring `ssm_dt.bias`
+ * @param factor - The value head's factor, mirroring `ssm_a`
+ * @param strict - If `true`, exponentiates through `exponentiate`; if `false`, through `Math.exp`
+ * @returns The decay factor
+ *
+ * @example
+ * ```ts
+ * computeDecay(0, 0, 0, true) // 1
+ * ```
+ */
+export function computeDecay(alpha: number, bias: number, factor: number, strict: boolean): number {
+	const exponent = computeSoftplus(alpha + bias, strict) * factor
+	return strict ? exponentiate(exponent) : Math.exp(exponent)
+}
+
+/**
+ * Builds the multiply commands of a fused matrix's runs: one per run, each writing its rows' columns
+ * of the `stride`-wide output rows, in run order.
+ *
+ * @param runs - The matrix's runs
+ * @param columns - The width of the input rows
+ * @param input - The element offset, from the activations, of the input rows
+ * @param output - The element offset, from the activations, of the output rows
+ * @param stride - The number of elements from one output row to the next
+ * @param count - The number of rows
+ * @returns The commands
+ *
+ * @example
+ * ```ts
+ * for (const command of buildRunCommands(block.gate, 576, normed, gated, 3072, 4)) executor.multiply(command)
+ * ```
+ */
+export function buildRunCommands(
+	runs: readonly MatrixLayout[],
+	columns: number,
+	input: number,
+	output: number,
+	stride: number,
+	count: number,
+): readonly MultiplyCommand[] {
+	return runs.map((run, index) => ({
+		weight: run.offset,
+		format: run.format,
+		rows: run.rows,
+		columns,
+		input,
+		output: output + runs.slice(0, index).reduce((rows, prior) => rows + prior.rows, 0),
+		stride,
+		count,
+	}))
+}
+
+/**
  * Computes the width of one row of an attention block's fused query, key, and value projection.
  *
  * @remarks
@@ -7551,7 +7982,9 @@ export function checkCount(value: number, subject: string, name: string): void {
  * key-value heads must divide the query heads, and an even rotary width must fit the head. A `llama`
  * shape's query heads must span the dimension and rotate whole, and it has no delta blocks. A delta
  * block's key heads must divide its value heads, and its value heads must fit the feed-forward width,
- * whose gate rows hold them. With a compiled module, the head width must be a multiple of 4. The
+ * whose gate rows hold them; its convolution must read `CONVOLUTION_TAPS` taps, and its head width
+ * must be a multiple of 4, the lanes its dot products sum in. With a compiled module, the attention
+ * head width must be a multiple of 4. The
  * memory must hold the weights, the cache, and the activation rows the executor's `attend` reads and
  * writes.
  *
@@ -7618,6 +8051,12 @@ export function checkContext(context: ExecutorContext): void {
 			{ code: 'ARGUMENT', context: { delta, width } },
 		)
 	}
+	if (delta !== undefined && (delta.taps !== CONVOLUTION_TAPS || delta.head % 4 !== 0)) {
+		throw new LearnError(
+			`The delta blocks need a convolution of ${CONVOLUTION_TAPS} taps and heads whose width is a multiple of 4; ${delta.taps} taps of heads of ${delta.head} is not one.`,
+			{ code: 'ARGUMENT', context: { taps: delta.taps, head: delta.head } },
+		)
+	}
 	if (module !== undefined && head % 4 !== 0) {
 		throw new LearnError(
 			`The SIMD kernel steps four lanes at a time; a head width of ${head} is not a multiple of 4.`,
@@ -7642,12 +8081,11 @@ export function checkContext(context: ExecutorContext): void {
  *
  * @remarks
  * It refuses first as `checkContext` states, for a context no executor starts on. Then it reads
- * these faults from the options alone: an architecture of another family than `llama`, a `digest`
- * that is not 64 lowercase hexadecimal characters, a
+ * these faults from the options alone: a `digest` that is not 64 lowercase hexadecimal characters, a
  * `tied` that is not a boolean, a memory that holds fewer than the 4 bytes per element
  * `computeMemoryLength` gives for the context's `architecture` and `limit`, and an executor whose
- * `shared` is `true` over a memory that is not shared. The error's `context` holds `family`, `digest`,
- * and `tied`, each the faulty value; `bytes` and `needed`, the memory's length and the layout's, when
+ * `shared` is `true` over a memory that is not shared. The error's `context` holds `digest` and
+ * `tied`, each the faulty value; `bytes` and `needed`, the memory's length and the layout's, when
  * the memory is short; and `shared`, the executor's, when it needs a shared memory. It reads no fact
  * the options do not carry, such as which context the executor started on.
  *
@@ -7664,15 +8102,8 @@ export function checkBackboneOptions(options: BackboneOptions): void {
 	const { architecture, limit, memory } = context
 	const bytes = memory.buffer.byteLength
 	const needed = 4 * computeMemoryLength(architecture, limit)
-	const { family } = architecture
-	// TODO: [Qwen3.5 forward] Admit the qwen35 family when the backbone runs its blocks.
 	checkFaults(
 		[
-			[
-				{ family },
-				family === 'llama',
-				`the architecture's family is ${renderQuoted(family)}, and the forward runs "llama"`,
-			],
 			[
 				{ digest },
 				isString(digest) && SHA256_PATTERN.test(digest),
@@ -8018,6 +8449,98 @@ export function buildGateArguments(
 		)
 	}
 	return [(activations + input) * 4, (activations + output) * 4, width]
+}
+
+/**
+ * Builds a `convolve` command's arguments, every one but the share, refusing a command outside the
+ * context's delta blocks, limit, and memory with the `ARGUMENT` code.
+ *
+ * @remarks
+ * It returns the byte addresses of the fused projection rows, of the layer's window, and of its taps,
+ * then `count`, the number of channels, and the projection row's width, `computeDeltaProjection`. The
+ * convolution covers one item per channel. The layer's block must be a delta block, `count` a
+ * positive integer no larger than the limit, and the taps must end within the memory.
+ *
+ * @example
+ * ```ts
+ * buildConvolveArguments(context, { layer: 0, weight, count: 2 })[3] // 2, the count
+ * ```
+ */
+export function buildConvolveArguments(
+	context: ExecutorContext,
+	command: ConvolveCommand,
+): readonly [number, number, number, number, number, number] {
+	const { layer, weight, count } = command
+	const { architecture, limit, memory } = context
+	const layout = computeMemoryLayout(architecture, limit)
+	const cache = layout.blocks[layer]
+	const { delta } = architecture
+	const channels = delta === undefined ? 0 : computeChannels(delta)
+	if (
+		cache?.mixer !== 'delta' ||
+		delta === undefined ||
+		!matchesCount(count, 1) ||
+		count > limit ||
+		!matchesCount(weight, 0) ||
+		weight + 4 * CONVOLUTION_TAPS * channels > memory.buffer.byteLength
+	) {
+		throw new LearnError(
+			`A convolution needs a layer below ${architecture.layers} whose block is a delta block, a positive count of at most the limit of ${limit}, and taps that end within the memory.`,
+			{ code: 'ARGUMENT', context: { layer, weight, count, limit } },
+		)
+	}
+	return [
+		(layout.activations + layout.projected) * 4,
+		cache.window * 4,
+		weight,
+		count,
+		channels,
+		computeDeltaProjection(delta),
+	]
+}
+
+/**
+ * Builds a `recur` command's arguments, every one but the share, refusing a command outside the
+ * context's delta blocks and limit with the `ARGUMENT` code.
+ *
+ * @remarks
+ * It returns the byte addresses of the fused projection rows, of the layer's matrices, and of the
+ * output rows, which are the up slots of the gate and up rows, then `count`, the delta blocks' key
+ * heads, value heads, and head width, the projection row's width, `computeDeltaProjection`, and the
+ * output rows' spacing, twice the value heads' width. The pass covers one item per value head.
+ *
+ * @example
+ * ```ts
+ * buildRecurArguments(context, { layer: 0, count: 2 })[3] // 2, the count
+ * ```
+ */
+export function buildRecurArguments(
+	context: ExecutorContext,
+	command: RecurCommand,
+): readonly [number, number, number, number, number, number, number, number, number] {
+	const { layer, count } = command
+	const { architecture, limit } = context
+	const layout = computeMemoryLayout(architecture, limit)
+	const cache = layout.blocks[layer]
+	const { delta } = architecture
+	if (cache?.mixer !== 'delta' || delta === undefined || !matchesCount(count, 1) || count > limit) {
+		throw new LearnError(
+			`A delta pass needs a layer below ${architecture.layers} whose block is a delta block, and a positive count of at most the limit of ${limit}.`,
+			{ code: 'ARGUMENT', context: { layer, count, limit } },
+		)
+	}
+	const inner = delta.values * delta.head
+	return [
+		(layout.activations + layout.projected) * 4,
+		cache.matrix * 4,
+		(layout.activations + layout.gated + inner) * 4,
+		count,
+		delta.keys,
+		delta.values,
+		delta.head,
+		computeDeltaProjection(delta),
+		2 * inner,
+	]
 }
 
 /**
@@ -9012,8 +9535,9 @@ export function checkForward(
  * Computes the number of leading tokens two token sequences share.
  *
  * @remarks
- * The backbone reads it against the token list its key-value cache holds: a `predict` reuses that
- * many cached positions, short of its last token, and an `embed` keeps that many.
+ * A backbone of attention blocks alone reads it against the token list its cache holds: a `predict`
+ * reuses that many cached positions, short of its last token, and an `embed` keeps that many. A
+ * backbone with delta blocks reads it to test whether a sequence extends the cached list.
  *
  * @param one - One sequence
  * @param two - The other sequence

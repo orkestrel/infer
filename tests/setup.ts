@@ -20,6 +20,7 @@ import type {
 	GenerationReason,
 	GenerationResult,
 	GGUFFormat,
+	GGUFHeader,
 	GGUFTensor,
 	LearnErrorContext,
 	MultiplyCommand,
@@ -47,6 +48,7 @@ import {
 	CONTROL_SLOTS,
 	findMergePair,
 	MemorySource,
+	Backbone,
 	compileKernel,
 	computeProjection,
 	computeElements,
@@ -87,6 +89,10 @@ import {
 	computeQ5_0Dot,
 	computeQ6_KDot,
 	computeQ8_0Dot,
+	computeMixers,
+	exponentiate,
+	quantizeQ8_0Row,
+	widenTensor,
 } from '@src/core'
 import { collectQuestionKeys } from '@orkestrel/agent'
 import { seededRandom } from '@orkestrel/contract'
@@ -2742,6 +2748,837 @@ export function buildHybridBase(): Uint8Array<ArrayBuffer> {
 }
 
 /**
+ * Holds the shape of the tiny hybrid base the forward's proofs run: three delta blocks then an
+ * attention block, 4 query heads of 16 lanes over 2 key-value heads with 8 of them rotating, and delta
+ * blocks of 2 key heads and 4 value heads of 16 lanes, so value heads outnumber key heads.
+ */
+export const TINY_HYBRID_ARCHITECTURE: Architecture = Object.freeze({
+	family: 'qwen35',
+	dimension: 32,
+	layers: 4,
+	queries: 4,
+	groups: 2,
+	head: 16,
+	rotary: 8,
+	width: 64,
+	vocabulary: 264,
+	theta: 10_000_000,
+	epsilon: Math.fround(1e-6),
+	delta: Object.freeze({ interval: 4, keys: 2, values: 4, head: 16, taps: 4 }),
+})
+
+/** Holds the most tokens one forward of the tiny hybrid base reads in the proofs. */
+export const TINY_HYBRID_LIMIT = 24
+
+/** Lists sequences of the tiny hybrid base from one token to its limit, each a cold predict's input. */
+export const HYBRID_SEQUENCES: ReadonlyArray<readonly number[]> = Object.freeze([
+	[72],
+	[72, 101, 108, 108, 111],
+	[263, 0, 5, 200, 33, 17, 90, 1, 2, 3, 4, 5],
+	Array.from({ length: 24 }, (_, index) => (index * 37 + 11) % 264),
+])
+
+/**
+ * Lists the sequences the state rule's proof predicts on one hybrid backbone: a head; its extension;
+ * a longer sequence; one that diverges inside the longer one; a state that shares the head's opening
+ * tokens and extends it, which an `embed` reads; a sequence that extends that state; and another
+ * extension of the head, predicted after an aborted predict of the first.
+ */
+export const HYBRID_STATE_SEQUENCES: ReadonlyArray<readonly number[]> = Object.freeze([
+	[72, 101, 108, 108, 111],
+	[72, 101, 108, 108, 111, 32, 119],
+	[72, 101, 108, 108, 111, 32, 119, 111, 114],
+	[72, 101, 108, 200, 33, 17],
+	[72, 101, 108, 108, 111, 32],
+	[72, 101, 108, 108, 111, 32, 99],
+	[72, 101, 108, 108, 111, 32, 99],
+])
+
+/**
+ * Holds the multiply on which the state rule's proof aborts its second predict: one past the 17 a
+ * tiny hybrid predict issues, four per block and one for the logits, so the abort lands inside the
+ * second predict's first block.
+ */
+export const HYBRID_ABORT_MULTIPLY = 18
+
+/**
+ * Holds the factor the tiny hybrid base scales every second value head's value rows by, so that the
+ * delta rule's output of that head reaches the gated normalization's epsilon, where the `1 / √head`
+ * scale of the output no longer cancels.
+ */
+export const TINY_HYBRID_FAINT = 0.003
+
+/**
+ * Lists how the tiny hybrid base draws each tensor, by suffix: a normal deviation, or the bounds of an
+ * even spread. The matrices draw so that the blocks, not the token's own embedding, decide the logits,
+ * and so that the states stay finite.
+ */
+export const TINY_HYBRID_DRAWS: Readonly<
+	Record<
+		string,
+		| readonly [draw: 'normal', deviation: number]
+		| readonly [draw: 'spread', low: number, high: number]
+	>
+> = Object.freeze({
+	'token_embd.weight': ['normal', 1],
+	'output_norm.weight': ['spread', 0.7, 1.3],
+	'attn_norm.weight': ['spread', 0.7, 1.3],
+	'post_attention_norm.weight': ['spread', 0.7, 1.3],
+	'ffn_gate.weight': ['normal', 0.18],
+	'ffn_up.weight': ['normal', 0.18],
+	'ffn_down.weight': ['normal', 0.4],
+	'attn_qkv.weight': ['normal', 0.18],
+	'attn_gate.weight': ['normal', 0.18],
+	'ssm_beta.weight': ['normal', 0.25],
+	'ssm_alpha.weight': ['normal', 0.18],
+	'ssm_dt.bias': ['spread', -3, 0],
+	ssm_a: ['spread', -2, -0.05],
+	'ssm_conv1d.weight': ['normal', 0.5],
+	'ssm_norm.weight': ['spread', 0.5, 1.5],
+	'ssm_out.weight': ['normal', 1],
+	'attn_q.weight': ['normal', 0.18],
+	'attn_k.weight': ['normal', 0.18],
+	'attn_v.weight': ['normal', 0.18],
+	'attn_q_norm.weight': ['spread', 0.6, 1.8],
+	'attn_k_norm.weight': ['spread', 0.6, 1.8],
+	'attn_output.weight': ['normal', 1.5],
+})
+
+/**
+ * Draws values of one tensor of the tiny hybrid base from a seeded source: normal values by the
+ * Box-Muller transform, or an even spread between two bounds.
+ *
+ * @param random - The seeded source
+ * @param count - The number of values
+ * @param draw - How the tensor draws, a `TINY_HYBRID_DRAWS` entry
+ * @returns The values
+ */
+export function drawHybridValues(
+	random: () => number,
+	count: number,
+	draw: (typeof TINY_HYBRID_DRAWS)[string],
+): Float32Array<ArrayBuffer> {
+	return Float32Array.from({ length: count }, () =>
+		draw[0] === 'normal'
+			? draw[1] * Math.sqrt(-2 * Math.log(1 - random())) * Math.cos(2 * Math.PI * random())
+			: draw[1] + ((draw[2] ?? draw[1]) - draw[1]) * random(),
+	)
+}
+
+/**
+ * Encodes a matrix's values as `Q8_0` blocks, each block of 32 values scaled by its largest magnitude
+ * over 127, as llama.cpp's reference quantizer scales them.
+ *
+ * @param values - The values, row-major, a whole number of blocks
+ * @returns The blocks' bytes
+ */
+export function encodeQ8_0Values(values: Float32Array): Uint8Array<ArrayBuffer> {
+	return joinBytes(
+		Array.from({ length: values.length / 32 }, (_, block) => {
+			const row = quantizeQ8_0Row(values, 32 * block, 32)
+			const scale = new DataView(row.buffer, row.byteOffset).getFloat32(32, true)
+			return encodeQ80(scale, Array.from(new Int8Array(row.buffer, row.byteOffset, 32)))
+		}),
+	)
+}
+
+/**
+ * Builds the tiny hybrid base: a `qwen35` file of `TINY_HYBRID_ARCHITECTURE` whose matrices are
+ * `Q8_0` and whose gains, vectors, and convolution taps are `F32`, every value drawn from one seed as
+ * `TINY_HYBRID_DRAWS` states, with every second value head's value rows scaled by
+ * `TINY_HYBRID_FAINT`.
+ *
+ * @param seed - The seed; default: 13
+ * @returns The file's bytes
+ */
+export function buildTinyHybridBase(seed = 13): Uint8Array<ArrayBuffer> {
+	const { dimension, width, queries, groups, head, delta } = TINY_HYBRID_ARCHITECTURE
+	const { keys, values, head: state } = requireValue(delta, 'the tiny hybrid delta blocks')
+	const inner = values * state
+	const channels = (2 * keys + values) * state
+	const records = buildHybridTensors(
+		4,
+		{ 'output_norm.weight': [dimension], 'token_embd.weight': [dimension, 264] },
+		{
+			'attn_norm.weight': [dimension],
+			'attn_qkv.weight': [dimension, channels],
+			'attn_gate.weight': [dimension, inner],
+			'ssm_beta.weight': [dimension, values],
+			'ssm_alpha.weight': [dimension, values],
+			'ssm_dt.bias': [values],
+			ssm_a: [values],
+			'ssm_conv1d.weight': [4, channels],
+			'ssm_norm.weight': [state],
+			'ssm_out.weight': [inner, dimension],
+			'post_attention_norm.weight': [dimension],
+			'ffn_gate.weight': [dimension, width],
+			'ffn_up.weight': [dimension, width],
+			'ffn_down.weight': [width, dimension],
+		},
+		{
+			'attn_norm.weight': [dimension],
+			'attn_q.weight': [dimension, 2 * queries * head],
+			'attn_k.weight': [dimension, groups * head],
+			'attn_v.weight': [dimension, groups * head],
+			'attn_q_norm.weight': [head],
+			'attn_k_norm.weight': [head],
+			'attn_output.weight': [queries * head, dimension],
+			'post_attention_norm.weight': [dimension],
+			'ffn_gate.weight': [dimension, width],
+			'ffn_up.weight': [dimension, width],
+			'ffn_down.weight': [width, dimension],
+		},
+		'Q8_0',
+	)
+	const random = seededRandom(seed)
+	const data = joinBytes(
+		records.map((record, index) => {
+			const suffix = record.name.replace(/^blk\.\d+\./u, '')
+			const draw = requireValue(TINY_HYBRID_DRAWS[suffix], `a draw for ${suffix}`)
+			const drawn = drawHybridValues(random, computeElements(record.dimensions), draw)
+			const scaled =
+				suffix === 'attn_qkv.weight'
+					? drawn.map((value, at) => {
+							const line = Math.floor(at / dimension) - 2 * keys * state
+							return line >= 0 && Math.floor(line / state) % 2 === 0
+								? value * TINY_HYBRID_FAINT
+								: value
+						})
+					: drawn
+			const bytes =
+				record.format === 'Q8_0' ? encodeQ8_0Values(scaled) : new Uint8Array(scaled.buffer)
+			const next = records[index + 1]
+			const end = next === undefined ? bytes.length : next.offset - record.offset
+			return joinBytes([bytes, new Uint8Array(end - bytes.length)])
+		}),
+	)
+	return buildGGUF(
+		buildHybridMetadata([
+			['qwen35.attention.head_count', { encoding: 'uint32', value: queries }],
+			['qwen35.attention.head_count_kv', { encoding: 'uint32', value: groups }],
+			['qwen35.attention.key_length', { encoding: 'uint32', value: head }],
+			['qwen35.attention.value_length', { encoding: 'uint32', value: head }],
+			['qwen35.ssm.state_size', { encoding: 'uint32', value: state }],
+			['qwen35.ssm.inner_size', { encoding: 'uint32', value: inner }],
+			['qwen35.rope.freq_base', { encoding: 'float32', value: 10_000_000 }],
+		]),
+		records,
+		data,
+	)
+}
+
+/**
+ * Reads one tensor of a GGUF file held in memory as its stored bytes, refusing a missing one.
+ *
+ * @param base - The whole file
+ * @param header - The file's header
+ * @param name - The tensor's name
+ * @returns The tensor's name, extents, format, and bytes
+ */
+export function readHybridTensor(
+	base: Uint8Array,
+	header: GGUFHeader,
+	name: string,
+): CompressedTensor {
+	const tensor = requireValue(
+		header.tensors.find((entry) => entry.name === name),
+		`the tensor ${name}`,
+	)
+	const start = header.offset + tensor.offset
+	return {
+		name,
+		dimensions: tensor.dimensions,
+		format: tensor.format,
+		bytes: base.slice(start, start + computeTensorBytes(tensor)),
+	}
+}
+
+/**
+ * Multiplies each row of an input by a matrix, as the kernels' references define the product: for a
+ * `Q8_0` matrix, each input row quantized as `quantizeQ8_0Row` quantizes it and dotted with each
+ * weight row as `computeQ8_0Dot` sums it; for an `F32` matrix, a double-precision sum in index order.
+ *
+ * @param tensor - The matrix, `[columns, rows]`
+ * @param input - The input rows, `columns` values each
+ * @returns The output rows, stored in single precision
+ */
+export function multiplyHybridRows(
+	tensor: CompressedTensor,
+	input: Float32Array,
+): Float32Array<ArrayBuffer> {
+	const [columns = 1, rows = 1] = tensor.dimensions
+	const count = input.length / columns
+	if (tensor.format === 'Q8_0') {
+		const line = (columns / 32) * 34
+		return Float32Array.from({ length: count * rows }, (_, at) => {
+			const token = Math.floor(at / rows)
+			const activation = quantizeQ8_0Row(input, token * columns, columns)
+			const joined = joinBytes([tensor.bytes, activation])
+			return computeQ8_0Dot(
+				new DataView(joined.buffer),
+				(at - token * rows) * line,
+				tensor.bytes.length,
+				columns,
+			)
+		})
+	}
+	const matrix = widenTensor(tensor.bytes, tensor.format)
+	return Float32Array.from({ length: count * rows }, (_, at) => {
+		const token = Math.floor(at / rows)
+		const row = at - token * rows
+		return Array.from({ length: columns }, (_lane, lane) => lane).reduce(
+			(sum, lane) =>
+				sum +
+				(matrix[row * columns + lane] ?? Number.NaN) *
+					(input[token * columns + lane] ?? Number.NaN),
+			0,
+		)
+	})
+}
+
+/**
+ * Normalizes each run of a gain's width by its root mean square and multiplies it by the gain:
+ * `gain * x / √(mean(x²) + epsilon)`, in double precision, stored in single precision.
+ *
+ * @param input - The runs, end to end
+ * @param gain - The gain, as wide as a run
+ * @param epsilon - The normalization's epsilon
+ * @returns The normalized runs
+ */
+export function normalizeHybridRows(
+	input: Float32Array,
+	gain: Float32Array,
+	epsilon: number,
+): Float32Array<ArrayBuffer> {
+	const width = gain.length
+	return Float32Array.from(input, (value, at) => {
+		const start = at - (at % width)
+		const squares = Array.from(input.subarray(start, start + width)).reduce(
+			(sum, element) => sum + element * element,
+			0,
+		)
+		const scale = 1 / Math.sqrt(squares / width + epsilon)
+		return (gain[at % width] ?? Number.NaN) * value * scale
+	})
+}
+
+/**
+ * Computes the SiLU of each gate value times the value beside it, `gate / (1 + e^-gate) * up`, in
+ * double precision, stored in single precision.
+ *
+ * @param gates - The gate values
+ * @param ups - The values they gate
+ * @param strict - If `true`, exponentiates through `exponentiate`; if `false`, through `Math.exp`
+ * @returns The products
+ */
+export function gateHybridRows(
+	gates: Float32Array,
+	ups: Float32Array,
+	strict: boolean,
+): Float32Array<ArrayBuffer> {
+	return Float32Array.from(
+		gates,
+		(gate, at) =>
+			(gate / (1 + (strict ? exponentiate(-gate) : Math.exp(-gate)))) * (ups[at] ?? Number.NaN),
+	)
+}
+
+/**
+ * Reads one tensor of a GGUF file held in memory widened to 32-bit floats, refusing a missing one.
+ *
+ * @param base - The whole file
+ * @param header - The file's header
+ * @param name - The tensor's name
+ * @returns The tensor's values
+ */
+export function readHybridVector(
+	base: Uint8Array,
+	header: GGUFHeader,
+	name: string,
+): Float32Array<ArrayBuffer> {
+	const tensor = readHybridTensor(base, header, name)
+	return widenTensor(tensor.bytes, tensor.format)
+}
+
+/**
+ * Computes `e` raised to a number for the reference forward: through `exponentiate` in the strict mode
+ * and `Math.exp` in the fast mode.
+ *
+ * @param value - The exponent
+ * @param strict - If `true`, exponentiates through `exponentiate`; if `false`, through `Math.exp`
+ * @returns The power
+ */
+export function exponentiateReference(value: number, strict: boolean): number {
+	return strict ? exponentiate(value) : Math.exp(value)
+}
+
+/**
+ * Convolves each channel of a delta block's projected rows over a window of zeros, in the column form:
+ * each output reads its four taps over the three columns before it and its own, the oldest first,
+ * summed in double precision, and stores the sum's SiLU in single precision.
+ *
+ * @param rows - The projected channels, `channels` values a row
+ * @param taps - The taps, four a channel
+ * @param channels - The number of channels
+ * @param strict - If `true`, exponentiates through `exponentiate`; if `false`, through `Math.exp`
+ * @returns The convolved channels
+ */
+export function convolveHybridColumns(
+	rows: Float32Array,
+	taps: Float32Array,
+	channels: number,
+	strict: boolean,
+): Float32Array<ArrayBuffer> {
+	const joined = Float32Array.from({ length: rows.length + 3 * channels }, (_, at) =>
+		at < 3 * channels ? 0 : (rows[at - 3 * channels] ?? Number.NaN),
+	)
+	return Float32Array.from(rows, (_value, at) => {
+		const token = Math.floor(at / channels)
+		const channel = at - token * channels
+		const [first, second, third, fourth] = [0, 1, 2, 3].map(
+			(tap) =>
+				(taps[channel * 4 + tap] ?? Number.NaN) *
+				(joined[(token + tap) * channels + channel] ?? Number.NaN),
+		)
+		const sum =
+			(first ?? Number.NaN) +
+			(second ?? Number.NaN) +
+			(third ?? Number.NaN) +
+			(fourth ?? Number.NaN)
+		return sum / (1 + exponentiateReference(-sum, strict))
+	})
+}
+
+/**
+ * Scales the first `heads` heads of each projected row to unit length, `x / √(Σx² + epsilon)`, in
+ * double precision, stored in single precision, and keeps every other element.
+ *
+ * @param rows - The projected rows, `channels` values each
+ * @param channels - The width of a row
+ * @param heads - The number of leading heads to scale
+ * @param head - The width of a head
+ * @param epsilon - The normalization's epsilon
+ * @returns The rows
+ */
+export function unitHybridHeads(
+	rows: Float32Array,
+	channels: number,
+	heads: number,
+	head: number,
+	epsilon: number,
+): Float32Array<ArrayBuffer> {
+	return Float32Array.from(rows, (value, at) => {
+		const channel = at % channels
+		if (channel >= heads * head) return value
+		const start = at - (channel % head)
+		const squares = Array.from(rows.subarray(start, start + head)).reduce(
+			(sum, element) => sum + element * element,
+			0,
+		)
+		return value * (1 / Math.sqrt(squares + epsilon))
+	})
+}
+
+/**
+ * Computes a dot product of a run of a matrix with a vector over four single-precision lanes: column
+ * `k` into lane `k % 4`, in ascending order, each product and sum rounded once, the lanes reduced as
+ * `(0 + 1) + (2 + 3)`.
+ *
+ * @param matrix - The matrix
+ * @param start - The index of the run's first element
+ * @param vector - The vector, as wide as the run, a multiple of 4
+ * @returns The dot product
+ */
+export function computeLaneDot(matrix: Float32Array, start: number, vector: Float32Array): number {
+	const lanes = Array.from({ length: 4 }, (_, lane) =>
+		Array.from({ length: vector.length / 4 }, (_step, step) => 4 * step + lane).reduce(
+			(sum, column) =>
+				Math.fround(
+					sum +
+						Math.fround((matrix[start + column] ?? Number.NaN) * (vector[column] ?? Number.NaN)),
+				),
+			0,
+		),
+	)
+	return Math.fround(
+		Math.fround((lanes[0] ?? 0) + (lanes[1] ?? 0)) + Math.fround((lanes[2] ?? 0) + (lanes[3] ?? 0)),
+	)
+}
+
+/**
+ * Runs the gated delta rule for one value head and one token in four passes over the head's whole
+ * matrix: decay every element, take every row's correction `(value - row · key) * beta`, add each
+ * correction times the key, and read every row with the query, scaled by `1 / √head`. Every product
+ * and sum is rounded to single precision, and each dot product sums as `computeLaneDot` does.
+ *
+ * @param matrix - The head's matrix before the token, row-major
+ * @param heads - The token's unit query and key heads and its value head
+ * @param decay - The head's decay factor
+ * @param beta - The head's beta
+ * @returns The head's matrix after the token, and its output
+ */
+export function recurHybridHead(
+	matrix: Float32Array,
+	heads: {
+		readonly query: Float32Array
+		readonly key: Float32Array
+		readonly value: Float32Array
+	},
+	decay: number,
+	beta: number,
+): { readonly matrix: Float32Array<ArrayBuffer>; readonly output: Float32Array<ArrayBuffer> } {
+	const size = heads.key.length
+	const scale = Math.fround(1 / Math.sqrt(size))
+	const decayed = Float32Array.from(matrix, (cell) => Math.fround(cell * decay))
+	const changes = Float32Array.from({ length: size }, (_, row) =>
+		Math.fround(
+			Math.fround(
+				(heads.value[row] ?? Number.NaN) - computeLaneDot(decayed, row * size, heads.key),
+			) * beta,
+		),
+	)
+	const corrected = Float32Array.from(decayed, (cell, at) =>
+		Math.fround(
+			cell +
+				Math.fround(
+					(changes[Math.floor(at / size)] ?? Number.NaN) * (heads.key[at % size] ?? Number.NaN),
+				),
+		),
+	)
+	return {
+		matrix: corrected,
+		output: Float32Array.from({ length: size }, (_, row) =>
+			Math.fround(computeLaneDot(corrected, row * size, heads.query) * scale),
+		),
+	}
+}
+
+/**
+ * Runs one gated delta block of the reference forward over every token from position 0: the
+ * projections, the causal convolution over a window of zeros in the column form, the unit query and
+ * key heads, the sigmoid betas and the decay factors, the delta rule in four passes over each value
+ * head's whole matrix, value head `j` reading key head `j % keys`, the gated normalization, and the
+ * output projection.
+ *
+ * @param base - The whole file
+ * @param header - The file's header
+ * @param layer - The block
+ * @param input - The normalized input rows
+ * @param strict - If `true`, exponentiates through `exponentiate`; if `false`, through `Math.exp`
+ * @returns The rows the residual adds
+ */
+export function mixHybridDelta(
+	base: Uint8Array,
+	header: GGUFHeader,
+	layer: number,
+	input: Float32Array,
+	strict: boolean,
+): Float32Array<ArrayBuffer> {
+	const architecture = readArchitecture(header.metadata)
+	const { dimension, epsilon } = architecture
+	const { keys, values, head } = requireValue(architecture.delta, 'the delta blocks')
+	const prefix = `blk.${layer}.`
+	const count = input.length / dimension
+	const channels = (2 * keys + values) * head
+	const inner = values * head
+	const gate = multiplyHybridRows(
+		readHybridTensor(base, header, `${prefix}attn_gate.weight`),
+		input,
+	)
+	const betas = multiplyHybridRows(
+		readHybridTensor(base, header, `${prefix}ssm_beta.weight`),
+		input,
+	).map((value) => 1 / (1 + exponentiateReference(-value, strict)))
+	const bias = readHybridVector(base, header, `${prefix}ssm_dt.bias`)
+	const factor = readHybridVector(base, header, `${prefix}ssm_a`)
+	const decays = multiplyHybridRows(
+		readHybridTensor(base, header, `${prefix}ssm_alpha.weight`),
+		input,
+	).map((value, at) => {
+		const shifted = value + (bias[at % values] ?? Number.NaN)
+		const softplus = shifted > 20 ? shifted : Math.log1p(exponentiateReference(shifted, strict))
+		return exponentiateReference(softplus * (factor[at % values] ?? Number.NaN), strict)
+	})
+	const unit = unitHybridHeads(
+		convolveHybridColumns(
+			multiplyHybridRows(readHybridTensor(base, header, `${prefix}attn_qkv.weight`), input),
+			readHybridVector(base, header, `${prefix}ssm_conv1d.weight`),
+			channels,
+			strict,
+		),
+		channels,
+		2 * keys,
+		head,
+		epsilon,
+	)
+	const steps = Array.from({ length: count }, (_, token) => token).reduce<{
+		readonly matrices: readonly Float32Array[]
+		readonly outputs: readonly Float32Array[]
+	}>(
+		(pass, token) => {
+			const row = token * channels
+			const heads = pass.matrices.map((matrix, index) => {
+				const lane = (index % keys) * head
+				return recurHybridHead(
+					matrix,
+					{
+						query: unit.subarray(row + lane, row + lane + head),
+						key: unit.subarray(row + keys * head + lane, row + keys * head + lane + head),
+						value: unit.subarray(
+							row + 2 * keys * head + index * head,
+							row + 2 * keys * head + (index + 1) * head,
+						),
+					},
+					decays[token * values + index] ?? Number.NaN,
+					betas[token * values + index] ?? Number.NaN,
+				)
+			})
+			return {
+				matrices: heads.map((step) => step.matrix),
+				outputs: [...pass.outputs, ...heads.map((step) => step.output)],
+			}
+		},
+		{
+			matrices: Array.from({ length: values }, () => new Float32Array(head * head)),
+			outputs: [],
+		},
+	)
+	const outputs = Float32Array.from(steps.outputs.flatMap((output) => Array.from(output)))
+	const normed = normalizeHybridRows(
+		outputs,
+		readHybridVector(base, header, `${prefix}ssm_norm.weight`),
+		epsilon,
+	)
+	return multiplyHybridRows(
+		readHybridTensor(base, header, `${prefix}ssm_out.weight`),
+		gateHybridRows(gate.subarray(0, count * inner), normed, strict),
+	)
+}
+
+/**
+ * Takes each query head's query or gate from the attention projection's rows, where each head's query
+ * sits before its gate.
+ *
+ * @param full - The projection rows, `2 * queries * head` values each
+ * @param queries - The number of query heads
+ * @param head - The width of a head
+ * @param offset - 0 for the queries, `head` for the gates
+ * @returns The heads, `queries * head` values a row
+ */
+export function pickHybridHeads(
+	full: Float32Array,
+	queries: number,
+	head: number,
+	offset: number,
+): Float32Array<ArrayBuffer> {
+	const width = queries * head
+	return Float32Array.from({ length: full.length / 2 }, (_, at) => {
+		const token = Math.floor(at / width)
+		const lane = at - token * width
+		return full[token * 2 * width + 2 * lane - (lane % head) + offset] ?? Number.NaN
+	})
+}
+
+/**
+ * Rotates the first `rotary` elements of each head of each row by its row's position: element `i`
+ * pairs with element `i + rotary / 2` and turns by `position / theta ** (2i / rotary)` radians.
+ *
+ * @param rows - The heads, `heads * head` values a row, a row per position from 0
+ * @param heads - The number of heads a row holds
+ * @param architecture - The decoder's shape
+ * @returns The rotated rows
+ */
+export function rotateHybridHeads(
+	rows: Float32Array,
+	heads: number,
+	architecture: Architecture,
+): Float32Array<ArrayBuffer> {
+	const { head, rotary, theta } = architecture
+	const half = rotary / 2
+	return Float32Array.from(rows, (value, at) => {
+		const lane = at % head
+		if (lane >= rotary) return value
+		const position = Math.floor(at / (heads * head))
+		const pair = lane % half
+		const angle = position / Math.pow(theta, (2 * pair) / rotary)
+		const partner = rows[lane < half ? at + half : at - half] ?? Number.NaN
+		return lane < half
+			? value * Math.cos(angle) - partner * Math.sin(angle)
+			: partner * Math.sin(angle) + value * Math.cos(angle)
+	})
+}
+
+/**
+ * Runs one gated attention block of the reference forward over every token from position 0: the
+ * projections, each query head's gate beside it, the per-head normalizations, the rotation of each
+ * head's first `rotary` elements in pairs half the rotary width apart, causal attention whose softmax
+ * subtracts the peak score, each output scaled by its gate's sigmoid, and the output projection.
+ *
+ * @param base - The whole file
+ * @param header - The file's header
+ * @param layer - The block
+ * @param input - The normalized input rows
+ * @param strict - If `true`, exponentiates through `exponentiate`; if `false`, through `Math.exp`
+ * @returns The rows the residual adds
+ */
+export function mixHybridAttention(
+	base: Uint8Array,
+	header: GGUFHeader,
+	layer: number,
+	input: Float32Array,
+	strict: boolean,
+): Float32Array<ArrayBuffer> {
+	const architecture = readArchitecture(header.metadata)
+	const { queries, groups, head, epsilon } = architecture
+	const prefix = `blk.${layer}.`
+	const width = queries * head
+	const span = groups * head
+	const full = multiplyHybridRows(readHybridTensor(base, header, `${prefix}attn_q.weight`), input)
+	const gates = pickHybridHeads(full, queries, head, head).map(
+		(gate) => 1 / (1 + exponentiateReference(-gate, strict)),
+	)
+	const query = rotateHybridHeads(
+		normalizeHybridRows(
+			pickHybridHeads(full, queries, head, 0),
+			readHybridVector(base, header, `${prefix}attn_q_norm.weight`),
+			epsilon,
+		),
+		queries,
+		architecture,
+	)
+	const key = rotateHybridHeads(
+		normalizeHybridRows(
+			multiplyHybridRows(readHybridTensor(base, header, `${prefix}attn_k.weight`), input),
+			readHybridVector(base, header, `${prefix}attn_k_norm.weight`),
+			epsilon,
+		),
+		groups,
+		architecture,
+	)
+	const value = multiplyHybridRows(readHybridTensor(base, header, `${prefix}attn_v.weight`), input)
+	const attended = Float32Array.from(query, (_element, at) => {
+		const token = Math.floor(at / width)
+		const index = Math.floor((at - token * width) / head)
+		const lane = at % head
+		const group = Math.floor(index / (queries / groups))
+		const scores = Array.from(
+			{ length: token + 1 },
+			(_position, position) =>
+				Array.from({ length: head }, (_lane, element) => element).reduce(
+					(sum, element) =>
+						sum +
+						(query[token * width + index * head + element] ?? Number.NaN) *
+							(key[position * span + group * head + element] ?? Number.NaN),
+					0,
+				) *
+				(1 / Math.sqrt(head)),
+		)
+		const peak = scores.reduce((most, score) => Math.max(most, score), Number.NEGATIVE_INFINITY)
+		const weights = scores.map((score) => exponentiateReference(score - peak, strict))
+		const mass = weights.reduce((sum, weight) => sum + weight, 0)
+		return (
+			weights.reduce(
+				(sum, weight, position) =>
+					sum + weight * (value[position * span + group * head + lane] ?? Number.NaN),
+				0,
+			) / mass
+		)
+	})
+	return multiplyHybridRows(
+		readHybridTensor(base, header, `${prefix}attn_output.weight`),
+		Float32Array.from(attended, (element, at) => element * (gates[at] ?? Number.NaN)),
+	)
+}
+
+/**
+ * Predicts a sequence's logits on a fresh backbone over a base, on the serial executor's TypeScript
+ * kernels in the strict mode, then destroys the backbone.
+ *
+ * @param base - The base file's bytes
+ * @param tokens - The sequence's token ids
+ * @param limit - The most tokens one forward reads
+ * @returns The logits
+ */
+export async function predictCold(
+	base: Uint8Array<ArrayBuffer>,
+	tokens: readonly number[],
+	limit: number,
+): Promise<Float32Array<ArrayBuffer>> {
+	const backbone = new Backbone(await createBackboneOptions(base, limit))
+	try {
+		return await backbone.predict(tokens)
+	} finally {
+		await backbone.destroy()
+	}
+}
+
+/**
+ * Computes the next-token logits of a sequence on a `qwen35` base whose matrices are `Q8_0` from an
+ * independent reference forward from position 0, in the arithmetic learn's forward states: the
+ * embedding rows; per block, the input normalization, the block's mixer, the residual sum, the
+ * feed-forward normalization, the SwiGLU feed-forward block, and the residual sum; then the final
+ * normalization of the last token and the tied embedding. It holds no cache and reads every tensor
+ * from the file by name.
+ *
+ * @param base - The whole file
+ * @param tokens - The sequence's token ids
+ * @param strict - If `true`, exponentiates through `exponentiate`; if `false`, through `Math.exp`
+ * @returns The logits
+ */
+export function computeHybridLogits(
+	base: Uint8Array,
+	tokens: readonly number[],
+	strict: boolean,
+): Float32Array<ArrayBuffer> {
+	const header = readGGUFHeader(base)
+	const architecture = readArchitecture(header.metadata)
+	const { dimension, epsilon } = architecture
+	const embedding = readHybridTensor(base, header, 'token_embd.weight')
+	const line = (dimension / 32) * 34
+	const embedded = Float32Array.from(
+		tokens.flatMap((token) =>
+			Array.from(widenTensor(embedding.bytes.subarray(token * line, (token + 1) * line), 'Q8_0')),
+		),
+	)
+	const final = computeMixers(architecture).reduce<Float32Array>((rows, mixer, layer) => {
+		const prefix = `blk.${layer}.`
+		const normed = normalizeHybridRows(
+			rows,
+			readHybridVector(base, header, `${prefix}attn_norm.weight`),
+			epsilon,
+		)
+		const mixed =
+			mixer === 'delta'
+				? mixHybridDelta(base, header, layer, normed, strict)
+				: mixHybridAttention(base, header, layer, normed, strict)
+		const added = Float32Array.from(rows, (value, at) => value + (mixed[at] ?? Number.NaN))
+		const fed = normalizeHybridRows(
+			added,
+			readHybridVector(base, header, `${prefix}post_attention_norm.weight`),
+			epsilon,
+		)
+		const product = gateHybridRows(
+			multiplyHybridRows(readHybridTensor(base, header, `${prefix}ffn_gate.weight`), fed),
+			multiplyHybridRows(readHybridTensor(base, header, `${prefix}ffn_up.weight`), fed),
+			strict,
+		)
+		const down = multiplyHybridRows(
+			readHybridTensor(base, header, `${prefix}ffn_down.weight`),
+			product,
+		)
+		return Float32Array.from(added, (value, at) => value + (down[at] ?? Number.NaN))
+	}, embedded)
+	return multiplyHybridRows(
+		embedding,
+		normalizeHybridRows(
+			final.subarray(final.length - dimension),
+			readHybridVector(base, header, 'output_norm.weight'),
+			epsilon,
+		),
+	)
+}
+
+/**
  * Creates a thread host that starts no worker, recording its `start` and `destroy` calls.
  *
  * @remarks
@@ -3721,6 +4558,8 @@ export function createRecordingExecutor(
 				gates.handler(command)
 				inner.gate(command)
 			},
+			convolve: (command) => inner.convolve(command),
+			recur: (command) => inner.recur(command),
 			destroy: async () => inner.destroy(),
 		},
 		multiplies,
@@ -4781,6 +5620,42 @@ export async function computeParity(
 		await backbone.destroy()
 	}
 }
+
+/**
+ * Computes the digest of the tiny hybrid base's strict forward through an executor: the logits of
+ * each `HYBRID_SEQUENCES` sequence predicted in turn on one backbone `createBackbone` loads in the
+ * strict mode, then the feature of the longest at every depth, end to end.
+ *
+ * @param base - The base file's bytes
+ * @param executor - The executor; default: a fresh serial executor
+ * @returns The digest
+ */
+export async function computeHybridParity(
+	base: Uint8Array<ArrayBuffer>,
+	executor: ExecutorInterface = createSerialExecutor(),
+): Promise<Digest> {
+	const backbone = await createBackbone(new MemorySource(base), {
+		executor,
+		strict: true,
+		limit: TINY_HYBRID_LIMIT,
+	})
+	try {
+		const readings: Float32Array[] = []
+		for (const tokens of HYBRID_SEQUENCES) readings.push(await backbone.predict(tokens))
+		const longest = requireValue(HYBRID_SEQUENCES.at(-1), 'a longest hybrid sequence')
+		for (const depth of [1, 2, 3, 4]) readings.push(await backbone.embed(longest, depth))
+		return await digestBytes(joinBytes(readings.map((reading) => new Uint8Array(reading.buffer))))
+	} finally {
+		await backbone.destroy()
+	}
+}
+
+/**
+ * Holds the digest `computeHybridParity` reads from the tiny hybrid base built from its default seed,
+ * recorded on 2026-11-25 on the serial executor in Node; Chromium and Node workers read it too.
+ */
+export const HYBRID_DIGEST: Digest =
+	'708c013011f8049153d341bf86277a0d6a41be0916de5bade21d4c57c62e1e07'
 
 /**
  * Lists the generations the generation digest covers on the tiny chat base: every

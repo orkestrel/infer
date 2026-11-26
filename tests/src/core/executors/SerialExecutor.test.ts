@@ -1,5 +1,12 @@
-import { captureError } from '@orkestrel/test'
-import { computeActivationOffset, computeProjection, Kernel, SerialExecutor } from '@src/core'
+import { captureError, requireValue } from '@orkestrel/test'
+import {
+	computeActivationOffset,
+	computeChannels,
+	computeMemoryLayout,
+	computeProjection,
+	Kernel,
+	SerialExecutor,
+} from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
 	computeRelativeError,
@@ -8,6 +15,7 @@ import {
 	readRegion,
 	TEST_ARCHITECTURE,
 	TEST_MULTIPLY,
+	TINY_HYBRID_ARCHITECTURE,
 } from '../../../setup.js'
 
 const ACTIVATIONS = computeActivationOffset(TEST_ARCHITECTURE, 48)
@@ -18,6 +26,38 @@ const GATE = { input: 0, output: 12_000, width: 160, count: 37 }
 const PRODUCTS = GATE.count * GATE.width
 
 describe('SerialExecutor', () => {
+	it("runs a delta block's convolution over every channel and its delta rule over every value head, as a kernel over the whole range does", async () => {
+		const delta = requireValue(TINY_HYBRID_ARCHITECTURE.delta, 'the tiny hybrid delta blocks')
+		const weight = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, 8).weights
+		const fixture = { architecture: TINY_HYBRID_ARCHITECTURE, limit: 8, compiled: false }
+		const context = createContext(fixture)
+		const executor = new SerialExecutor()
+		await executor.start(context)
+		executor.convolve({ layer: 0, weight, count: 3 })
+		executor.recur({ layer: 0, count: 3 })
+		const direct = createContext(fixture)
+		const kernel = new Kernel(direct)
+		kernel.convolve({ layer: 0, weight, count: 3 }, 0, computeChannels(delta))
+		kernel.recur({ layer: 0, count: 3 }, 0, delta.values)
+		const end = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, 8).quantized / 4
+		expect(matchesBits(readRegion(context.memory, 0, end), readRegion(direct.memory, 0, end))).toBe(
+			true,
+		)
+		await executor.destroy()
+		expect(captureError(() => executor.convolve({ layer: 0, weight, count: 3 }))).toMatchObject({
+			code: 'DESTROYED',
+		})
+		expect(captureError(() => executor.recur({ layer: 0, count: 3 }))).toMatchObject({
+			code: 'DESTROYED',
+		})
+		expect(captureError(() => new SerialExecutor().recur({ layer: 0, count: 3 }))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		expect(
+			captureError(() => new SerialExecutor().convolve({ layer: 0, weight, count: 3 })),
+		).toMatchObject({ code: 'ARGUMENT' })
+	})
+
 	it('needs no shared memory', () => {
 		expect(new SerialExecutor().shared).toBe(false)
 	})

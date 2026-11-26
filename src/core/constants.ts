@@ -893,6 +893,20 @@ export const KERNEL_PAGES = 65536
 export const MEMORY_ALIGNMENT = 16
 
 /**
+ * Holds the number of taps a delta block's causal convolution reads for each channel: its own input
+ * and the three before it, which the convolution carries from one row to the next.
+ *
+ * @remarks
+ * Mirrors `ssm.conv_kernel` of every Qwen3.5 file; `checkContext` refuses a delta block of another.
+ *
+ * @example
+ * ```ts
+ * CONVOLUTION_TAPS // 4
+ * ```
+ */
+export const CONVOLUTION_TAPS = 4
+
+/**
  * Maps each WebAssembly value and form type the kernel module declares to its binary code.
  *
  * @remarks

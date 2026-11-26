@@ -1,9 +1,11 @@
 import type {
 	AttendCommand,
+	ConvolveCommand,
 	ExecutorContext,
 	ExecutorInterface,
 	GateCommand,
 	MultiplyCommand,
+	RecurCommand,
 	ThreadContext,
 	ThreadHostInterface,
 } from '../types.js'
@@ -24,6 +26,7 @@ import {
 	checkIsolation,
 	checkSignal,
 	checkStart,
+	computeChannels,
 	computeShare,
 	renderMultiplyExport,
 	requireKernel,
@@ -43,7 +46,9 @@ import { Kernel } from '../kernels/Kernel.js'
  * start, before or during the call, a share that throws on its worker included: the host's `wait`
  * reports that failure with the worker in `context.worker` and, when the worker raised, the error's
  * name and message in `context.name` and `context.message`. Then destroy the executor. A context with no compiled module runs the
- * TypeScript reference kernels on the calling thread and starts no worker. Construction refuses a
+ * TypeScript reference kernels on the calling thread and starts no worker. A delta block's
+ * `convolve` and `recur` run their TypeScript references on the calling thread either way, sharing
+ * nothing with the workers. Construction refuses a
  * host without `SharedArrayBuffer` with the `HOST` code, and `start` refuses a compiled module over
  * an unshared memory with the `ARGUMENT` code. A second `start` throws with the `ARGUMENT` code;
  * after a failed start, destroy the executor.
@@ -156,6 +161,29 @@ export class ThreadExecutor implements ExecutorInterface {
 				MEMORY_ALIGNMENT,
 			)
 		}
+	}
+
+	/**
+	 * Runs a delta block's causal convolution over every channel on the calling thread.
+	 *
+	 * @param command - The convolution to run
+	 */
+	convolve(command: ConvolveCommand): void {
+		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		const { delta } = kernel.context.architecture
+		// TODO: [Qwen3.5 kernels] Dispatch the convolve opcode to the workers once the module exports it.
+		kernel.convolve(command, 0, delta === undefined ? 0 : computeChannels(delta))
+	}
+
+	/**
+	 * Runs the gated delta rule over every value head on the calling thread.
+	 *
+	 * @param command - The pass to run
+	 */
+	recur(command: RecurCommand): void {
+		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		// TODO: [Qwen3.5 kernels] Dispatch the recur opcode to the workers once the module exports it.
+		kernel.recur(command, 0, kernel.context.architecture.delta?.values ?? 0)
 	}
 
 	/** Stops every worker and destroys the host; a second call does nothing. */

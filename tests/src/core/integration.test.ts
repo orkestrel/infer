@@ -10,9 +10,12 @@ import {
 	computeRelativeError,
 	buildTinyBase,
 	buildTinyChatBase,
+	buildTinyHybridBase,
 	computeGenerationParity,
+	computeHybridParity,
 	computeParity,
 	flipTensorBit,
+	HYBRID_DIGEST,
 	GENERATION_DIGEST,
 	GENERATION_DIGEST_CASES,
 	GENERATION_DIGEST_OUTPUTS,
@@ -22,6 +25,7 @@ import {
 
 const BASE = buildTinyBase()
 const CHAT = buildTinyChatBase()
+const HYBRID = buildTinyHybridBase()
 
 // K6, the serial half: each compressed fixture, its matrices resident in their file formats, reads
 // the committed digest on the serial executor; the Node-worker and Chromium halves read the same
@@ -73,6 +77,18 @@ describe('the strict forward over compressed fixtures on the serial executor, in
 // JavaScriptCore), and the fast mode across CPUs, where relaxed multiply-add may fuse differently.
 // The Chromium half also runs this digest through `ThreadExecutor` on `WebThreadHost`, whose Web
 // Workers share one memory on the cross-origin isolated page `tests/setupIsolation.ts` holds.
+// The hybrid forward's Node serial reading: Node workers in `tests/src/server/integration.test.ts`,
+// and Chromium serial and threaded in `tests/src/browser/integration.test.ts`, read the same
+// `HYBRID_DIGEST`. The planted control runs here, beside the reading it controls.
+describe('the strict hybrid forward on the serial executor, in Node', () => {
+	it('reads the committed hybrid digest, and another when one bit of one delta weight flips', async () => {
+		expect(await computeHybridParity(HYBRID)).toBe(HYBRID_DIGEST)
+		const flipped = await computeHybridParity(flipTensorBit(HYBRID, 'blk.1.ssm_conv1d.weight', 22))
+		expect(flipped).toMatch(/^[0-9a-f]{64}$/)
+		expect(flipped).not.toBe(HYBRID_DIGEST)
+	})
+})
+
 describe('the strict forward and a head on the serial executor, in Node', () => {
 	it('reads the feature bytes and decisions the committed parity digest names', async () => {
 		const parity = await computeParity(BASE)

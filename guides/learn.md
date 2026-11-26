@@ -363,8 +363,9 @@ are data, not code: weights adopted from any trainer load the same way.
 A base file is a GGUF file in llama.cpp's conventions. `general.architecture` reads `llama` or
 `qwen35`, the keys that value prefixes give the decoder's shape, and the `tokenizer.ggml.*` keys give
 a byte-level BPE tokenizer whose `tokenizer.ggml.pre` is `smollm`, `gpt-2`, or `qwen35`.
-`createBackbone` loads the `llama` family alone and refuses a `qwen35` base with the `FORMAT` code;
-`readArchitecture`, `computeWeightLayout`, `writeWeights`, and `createTokenizer` read both. Its
+`createBackbone` loads both families: a `qwen35` base's backbone runs each block through an
+`AttentionMixer` or a `DeltaMixer`, and continues a `predict` from its cache only when the sequence
+extends the cached one. Its
 beginning-of-sequence, end-of-sequence, end-of-turn, and end-of-message ids and `tokenizer.chat_template`, each when
 present, give the tokenizer's `begin`, `end`, `ends`, and `template`. Its tensors are F32, F16, BF16, `Q5_0`, `Q8_0`, `Q4_K`, or `Q6_K`.
 `createBackbone` keeps each two-dimensional `Q5_0`, `Q8_0`, `Q4_K`, `Q6_K`, and F32 matrix in its
@@ -577,7 +578,7 @@ between trainers through safetensors in Hugging Face's layout and through GGUF.
 
 `ThreadExecutor` splits each multiply across its host's workers by whole two-row bands of weight
 rows, each attention pass by items, and each SwiGLU gate by runs of elements, over one shared
-memory. Each call writes its command into a control buffer, raises the buffer's generation, wakes
+memory; a delta block's `convolve` and `recur` run on the calling thread. Each call writes its command into a control buffer, raises the buffer's generation, wakes
 the workers, and blocks the calling thread through the host's `wait` until every share is done, so
 the forward runs its steps in order. A worker can see a raised generation, serve that command, and
 block again before the call's notify arrives, so it waits again while the generation still holds
@@ -623,6 +624,24 @@ const kernel = new Kernel(CONTEXT)
 // Writes the input rows as Q8_0 activation rows into the memory's quantized region.
 kernel.quantize(COMMAND)
 kernel.multiply(COMMAND, 0, COMMAND.rows)
+```
+
+A Qwen3.5 base's delta blocks add two calls, which run on the calling thread through their
+TypeScript references whichever executor runs the rest. A backbone runs each block through the mixer
+its layout names, and clears each block a forward from position 0 runs. In the following fence,
+`OPTIONS` stands for the backbone's context, executor, and weights, and `TAPS` for the byte where
+block 0's convolution taps sit:
+
+```ts
+import { DeltaMixer } from '@orkestrel/learn'
+
+const mixer = new DeltaMixer(OPTIONS)
+// Zeroes block 0's window and matrices, then runs four tokens through it.
+mixer.clear(0)
+mixer.mix(0, 4, 0)
+// The two calls the mixer issues between its projections.
+OPTIONS.executor.convolve({ layer: 0, weight: TAPS, count: 4 })
+OPTIONS.executor.recur({ layer: 0, count: 4 })
 ```
 
 A thread host runs whatever `ThreadProgram` its caller names: `ThreadExecutor` passes
@@ -852,8 +871,8 @@ answer whose deltas join to its content.
 Generation on the Llama family leaves out the following. Each bullet names the condition that brings
 its piece in, and where a `ROADMAP.md` item plans it, the item; see [the roadmap](../ROADMAP.md).
 
-- **Other model families.** Generation reads a Llama base. Qwen3.5's text model is item 4, and its
-  thinking and tool-call chat formats are item 7.
+- **Other model families.** A backbone runs a Llama or a Qwen3.5 base. Qwen3.5's thinking and
+  tool-call chat formats are item 7.
 - **Other ggml formats.** A base loads F32, F16, BF16, `Q5_0`, `Q8_0`, `Q4_K`, and `Q6_K` tensors.
   Every other ggml type (`Q4_0`, `Q4_1`, `Q5_1`, `Q2_K`, `Q3_K`, `Q5_K`, the IQ and TQ families,
   `MXFP4`, and the FP8 types) refuses with the `FORMAT` code, and each comes in when a file the
@@ -1028,7 +1047,11 @@ The contracts of the thread seam and the kernel memory, from [`types.ts`](../src
 | Name                  | Kind      | Signature                                                                                                                  | Summary                                                                                                                                                                   |
 | --------------------- | --------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `ExecutorContext`     | interface | `{ memory, module?, strict, architecture, limit }`                                                                         | Carries what an executor needs to run the forward's kernels: the memory, the compiled kernel, the kernel mode, and the shape the memory is laid out for.                  |
-| `ExecutorInterface`   | interface | `{ shared, start(), multiply(), attend(), gate(), destroy() }`                                                             | Runs the forward's kernels over one WebAssembly memory, on one thread or across several.                                                                                  |
+| `ExecutorInterface`   | interface | `{ shared, start(), multiply(), attend(), gate(), convolve(), recur(), destroy() }`                                        | Runs the forward's kernels over one WebAssembly memory, on one thread or across several.                                                                                  |
+| `ConvolveCommand`     | interface | `{ layer, weight, count }`                                                                                                 | Describes one causal convolution of a delta block's channels, which the executor splits across its threads by channel.                                                    |
+| `RecurCommand`        | interface | `{ layer, count }`                                                                                                         | Describes one pass of the gated delta rule over a delta block's value heads, which the executor splits across its threads by value head.                                  |
+| `MixerInterface`      | interface | `{ mix(), clear() }`                                                                                                       | Runs one kind of decoder block's mixer over the kernel memory's activation rows.                                                                                          |
+| `MixerOptions`        | interface | `{ context, executor, weights }`                                                                                           | Carries what a mixer runs over: the context the executor started on, the started executor, and where the base's weights sit in the context's memory.                      |
 | `MultiplyCommand`     | interface | `{ weight, format, rows, columns, input, output, stride, count }`                                                          | Describes one matrix multiply the executor splits across its threads by weight rows.                                                                                      |
 | `AttendCommand`       | interface | `{ layer, count, past }`                                                                                                   | Describes one causal attention pass the executor splits across its threads by query head and token.                                                                       |
 | `GateCommand`         | interface | `{ input, output, width, count }`                                                                                          | Describes one SwiGLU gate the executor splits across its threads by element.                                                                                              |
@@ -1095,6 +1118,8 @@ The implementing classes and the factories that create them, from
 [`WordMerge.ts`](../src/core/tokenizers/WordMerge.ts), [`Kernel.ts`](../src/core/kernels/Kernel.ts),
 [`SerialExecutor.ts`](../src/core/executors/SerialExecutor.ts),
 [`ThreadExecutor.ts`](../src/core/executors/ThreadExecutor.ts),
+[`AttentionMixer.ts`](../src/core/mixers/AttentionMixer.ts),
+[`DeltaMixer.ts`](../src/core/mixers/DeltaMixer.ts),
 [`Backbone.ts`](../src/core/backbones/Backbone.ts),
 [`Head.ts`](../src/core/heads/Head.ts), [`LearnJudge.ts`](../src/core/judges/LearnJudge.ts),
 [`factories.ts`](../src/core/factories.ts), and [`compilers.ts`](../src/core/compilers.ts):
@@ -1108,13 +1133,15 @@ The implementing classes and the factories that create them, from
 | `Kernel`               | class    | `new (context: ExecutorContext) => Kernel`                                          | Runs the forward's kernels over one context's memory on the calling thread, one share at a time.                                                            |
 | `SerialExecutor`       | class    | `new () => ExecutorInterface`                                                       | Runs the forward's kernels on the calling thread alone, over a shared or an unshared memory.                                                                |
 | `ThreadExecutor`       | class    | `new (host: ThreadHostInterface) => ExecutorInterface`                              | Runs the forward's kernels across the worker threads of a host, over one shared memory.                                                                     |
-| `Backbone`             | class    | `new (options: BackboneOptions) => BackboneInterface`                               | Embeds token states, predicts next-token logits, and generates token ids with a Llama base whose weights an executor's memory holds, frozen.                |
+| `AttentionMixer`       | class    | `new (options: MixerOptions) => MixerInterface`                                     | Mixes a decoder's tokens through its attention blocks: causal attention over each block's cache of keys and values.                                         |
+| `DeltaMixer`           | class    | `new (options: MixerOptions) => MixerInterface`                                     | Mixes a hybrid decoder's tokens through its gated delta blocks: a causal convolution and the gated delta rule over each block's window and matrices.        |
+| `Backbone`             | class    | `new (options: BackboneOptions) => BackboneInterface`                               | Embeds token states, predicts next-token logits, and generates token ids with a Llama or a Qwen3.5 base whose weights an executor's memory holds, frozen.   |
 | `Head`                 | class    | `new (options: HeadOptions) => HeadInterface`                                       | Turns a backbone feature into a calibrated distribution over a head's labels.                                                                               |
 | `LearnJudge`           | class    | `new (options: LearnJudgeOptions) => JudgeInterface`                                | Answers typed questions about a state with a frozen backbone and the heads fitted on its features.                                                          |
 | `createTokenizer`      | function | `(metadata: ReadonlyMap<string, GGUFValue>) => Tokenizer`                           | Creates the tokenizer a GGUF base file's `tokenizer.ggml.*` metadata defines.                                                                               |
 | `createSerialExecutor` | function | `() => ExecutorInterface`                                                           | Creates an executor that runs the forward's kernels on the calling thread alone.                                                                            |
 | `createThreadExecutor` | function | `(host: ThreadHostInterface) => ExecutorInterface`                                  | Creates an executor that runs the forward's kernels across a thread host's workers, and owns that host.                                                     |
-| `createBackbone`       | function | `(source: ByteSourceInterface, input: BackboneInput) => Promise<BackboneInterface>` | Creates a backbone by loading a Llama base file onto an executor, which the backbone then owns.                                                             |
+| `createBackbone`       | function | `(source: ByteSourceInterface, input: BackboneInput) => Promise<BackboneInterface>` | Creates a backbone by loading a Llama or a Qwen3.5 base file onto an executor, which the backbone then owns.                                                |
 | `createHead`           | function | `(source: ByteSourceInterface, input: HeadInput) => Promise<HeadInterface>`         | Creates a head by reading a head file and binding it to the backbone it was fitted on.                                                                      |
 | `createHTTPSource`     | function | `(url: string \| URL, input?: HTTPSourceInput) => Promise<HTTPSource>`              | Creates a byte source over a file at a URL, reading its size from a one-byte range request.                                                                 |
 | `createLearnJudge`     | function | `(options: LearnJudgeOptions) => JudgeInterface`                                    | Creates a learn judge over a backbone and its heads, behind `JudgeInterface`.                                                                               |
@@ -1202,16 +1229,17 @@ The head record's prefix, the digest pattern, and the judge's defaults, from
 The kernel's tiling, the memory's units, and the thread protocol's deadline, from
 [`constants.ts`](../src/core/constants.ts):
 
-| Name                 | Kind  | Signature                                                                                                                                              | Summary                                                                                                    |
-| -------------------- | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
-| `KERNEL_TILE`        | const | `32`                                                                                                                                                   | Holds the number of activation rows the WebAssembly multiply walks per token tile.                         |
-| `KERNEL_BAND`        | const | `2`                                                                                                                                                    | Holds the number of weight rows one WebAssembly register tile reads at a time.                             |
-| `KERNEL_GROUP`       | const | `4`                                                                                                                                                    | Holds the number of activation rows one WebAssembly register tile reads at a time.                         |
-| `KERNEL_PAGES`       | const | `65536`                                                                                                                                                | Holds the maximum, in 64 KiB pages, of the memory the kernel module imports.                               |
-| `MEMORY_ALIGNMENT`   | const | `16`                                                                                                                                                   | Holds the alignment, in 32-bit elements, of each region of the kernel memory.                              |
-| `MEMORY_PAGE`        | const | `65536`                                                                                                                                                | Holds the bytes in one WebAssembly memory page.                                                            |
-| `THREAD_TIMEOUT`     | const | `60000`                                                                                                                                                | Holds the longest time, in milliseconds, a thread may take to report ready or to finish its share.         |
-| `ACTIVATION_FORMATS` | const | `Readonly<{ readonly F32: 'F32'; readonly Q5_0: 'Q8_0'; readonly Q8_0: 'Q8_0'; readonly Q4_K: 'Q8_K'; readonly Q6_K: 'Q8_K'; readonly BF16: 'F32'; }>` | Maps each format a weight matrix keeps in the kernel memory to the format its multiply's activations take. |
+| Name                 | Kind  | Signature                                                                                                                                              | Summary                                                                                                                                                                            |
+| -------------------- | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `KERNEL_TILE`        | const | `32`                                                                                                                                                   | Holds the number of activation rows the WebAssembly multiply walks per token tile.                                                                                                 |
+| `KERNEL_BAND`        | const | `2`                                                                                                                                                    | Holds the number of weight rows one WebAssembly register tile reads at a time.                                                                                                     |
+| `KERNEL_GROUP`       | const | `4`                                                                                                                                                    | Holds the number of activation rows one WebAssembly register tile reads at a time.                                                                                                 |
+| `KERNEL_PAGES`       | const | `65536`                                                                                                                                                | Holds the maximum, in 64 KiB pages, of the memory the kernel module imports.                                                                                                       |
+| `MEMORY_ALIGNMENT`   | const | `16`                                                                                                                                                   | Holds the alignment, in 32-bit elements, of each region of the kernel memory.                                                                                                      |
+| `CONVOLUTION_TAPS`   | const | `4`                                                                                                                                                    | Holds the number of taps a delta block's causal convolution reads for each channel: its own input and the three before it, which the convolution carries from one row to the next. |
+| `MEMORY_PAGE`        | const | `65536`                                                                                                                                                | Holds the bytes in one WebAssembly memory page.                                                                                                                                    |
+| `THREAD_TIMEOUT`     | const | `60000`                                                                                                                                                | Holds the longest time, in milliseconds, a thread may take to report ready or to finish its share.                                                                                 |
+| `ACTIVATION_FORMATS` | const | `Readonly<{ readonly F32: 'F32'; readonly Q5_0: 'Q8_0'; readonly Q8_0: 'Q8_0'; readonly Q4_K: 'Q8_K'; readonly Q6_K: 'Q8_K'; readonly BF16: 'F32'; }>` | Maps each format a weight matrix keeps in the kernel memory to the format its multiply's activations take.                                                                         |
 
 The WebAssembly type and SIMD codes, the exponential's locals, and the thread protocol's slots and
 opcodes, from the same file:
@@ -1511,6 +1539,15 @@ The arithmetic exponential, the kernel arguments and checks, and the memory layo
 | `buildMultiplyArguments`  | function | `(context: ExecutorContext, command: MultiplyCommand) => readonly [number, number, number, number, number, number, number]`                                                                                                                                                              | Builds the `multiply` export's arguments for a command, every one but the share, refusing a command the memory cannot hold with the `ARGUMENT` code.                                           |
 | `buildAttendArguments`    | function | `(context: ExecutorContext, command: AttendCommand) => readonly [ number, number, number, number, number, number, number, number, number, number, number ]`                                                                                                                              | Builds the `attend` export's arguments for a command, every one but the share, refusing a command outside the context's layers and limit with the `ARGUMENT` code.                             |
 | `buildGateArguments`      | function | `(context: ExecutorContext, command: GateCommand) => readonly [number, number, number]`                                                                                                                                                                                                  | Builds the `gate` export's arguments for a command, every one but the share, refusing a command the memory cannot hold with the `ARGUMENT` code.                                               |
+| `buildConvolveArguments`  | function | `(context: ExecutorContext, command: ConvolveCommand) => readonly [number, number, number, number, number, number]`                                                                                                                                                                      | Builds a `convolve` command's arguments, every one but the share, refusing a command outside the context's delta blocks, limit, and memory with the `ARGUMENT` code.                           |
+| `buildRecurArguments`     | function | `(context: ExecutorContext, command: RecurCommand) => readonly [number, number, number, number, number, number, number, number, number]`                                                                                                                                                 | Builds a `recur` command's arguments, every one but the share, refusing a command outside the context's delta blocks and limit with the `ARGUMENT` code.                                       |
+| `buildRunCommands`        | function | `(runs: readonly MatrixLayout[], columns: number, input: number, output: number, stride: number, count: number) => readonly MultiplyCommand[]`                                                                                                                                           | Builds the multiply commands of a fused matrix's runs: one per run, each writing its rows' columns of the `stride`-wide output rows, in run order.                                             |
+| `computeRowScale`         | function | `(view: Float32Array, offset: number, width: number, epsilon: number) => number`                                                                                                                                                                                                         | Computes the RMS normalization's scale of one row, `1 / √(mean(x²) + epsilon)`, summing the squares in double precision in index order.                                                        |
+| `writeNormedRows`         | function | `(view: Float32Array, gain: number, source: number, target: number, rows: number, width: number, epsilon: number) => void`                                                                                                                                                               | Writes rows RMS-normalized and multiplied by one gain, each element `gain * x * scale` in double precision, stored in single precision.                                                        |
+| `writeUnitRows`           | function | `(view: Float32Array, offset: number, rows: number, width: number, epsilon: number) => void`                                                                                                                                                                                             | Scales rows to unit length in place, each element `x / √(Σx² + epsilon)` in double precision, stored in single precision.                                                                      |
+| `computeSigmoid`          | function | `(value: number, strict: boolean) => number`                                                                                                                                                                                                                                             | Computes the logistic sigmoid of a number, `1 / (1 + e^-x)`, in double precision.                                                                                                              |
+| `computeSoftplus`         | function | `(value: number, strict: boolean) => number`                                                                                                                                                                                                                                             | Computes the softplus of a number, `log(1 + e^x)`, or the number itself above 20, in double precision.                                                                                         |
+| `computeDecay`            | function | `(alpha: number, bias: number, factor: number, strict: boolean) => number`                                                                                                                                                                                                               | Computes a delta block's decay factor for one value head, `exp(softplus(alpha + bias) * factor)`, in double precision.                                                                         |
 | `readExport`              | function | `(instance: WebAssembly.Instance, name: string) => AnyFunction`                                                                                                                                                                                                                          | Reads one function export of a kernel instance, refusing a missing one with the `ARGUMENT` code.                                                                                               |
 | `checkContext`            | function | `(context: ExecutorContext) => void`                                                                                                                                                                                                                                                     | Refuses an executor context the kernels cannot run, with the `ARGUMENT` code.                                                                                                                  |
 | `matchesOutOfVocabulary`  | function | `(token: number, vocabulary: number) => boolean`                                                                                                                                                                                                                                         | Checks whether a value falls outside a vocabulary: no safe integer, below 0, or at least the vocabulary's size.                                                                                |
@@ -1551,12 +1588,16 @@ The arithmetic exponential, the kernel arguments and checks, and the memory layo
 
 The TypeScript reference kernels, from the same file:
 
-| Name           | Kind     | Signature                                                                                                                                                                                                                                                         | Summary                                                                                                                     |
-| -------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `multiplyRows` | function | `(memory: WebAssembly.Memory, weights: number, input: number, output: number, _rows: number, columns: number, count: number, stride: number, start: number, end: number) => void`                                                                                 | Runs the TypeScript reference matrix multiply over a share of weight rows, writing each result into the WebAssembly memory. |
-| `attendRows`   | function | `(memory: WebAssembly.Memory, strict: boolean, queries: number, keys: number, values: number, output: number, past: number, heads: number, ratio: number, head: number, projection: number, span: number, dimension: number, start: number, end: number) => void` | Runs the TypeScript reference causal attention over a share of items, writing each output row into the WebAssembly memory.  |
-| `gateRows`     | function | `(memory: WebAssembly.Memory, strict: boolean, input: number, output: number, width: number, start: number, end: number) => void`                                                                                                                                 | Runs the TypeScript reference SwiGLU gate over a share of items, writing each product into the WebAssembly memory.          |
-| `computeDot`   | function | `(view: Float32Array, left: number, right: number, length: number) => number`                                                                                                                                                                                     | Computes the dot product of two runs of a 32-bit float view, summed in double precision from 0 in index order.              |
+| Name           | Kind     | Signature                                                                                                                                                                                                                                                         | Summary                                                                                                                                                                                       |
+| -------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `multiplyRows` | function | `(memory: WebAssembly.Memory, weights: number, input: number, output: number, _rows: number, columns: number, count: number, stride: number, start: number, end: number) => void`                                                                                 | Runs the TypeScript reference matrix multiply over a share of weight rows, writing each result into the WebAssembly memory.                                                                   |
+| `attendRows`   | function | `(memory: WebAssembly.Memory, strict: boolean, queries: number, keys: number, values: number, output: number, past: number, heads: number, ratio: number, head: number, projection: number, span: number, dimension: number, start: number, end: number) => void` | Runs the TypeScript reference causal attention over a share of items, writing each output row into the WebAssembly memory.                                                                    |
+| `gateRows`     | function | `(memory: WebAssembly.Memory, strict: boolean, input: number, output: number, width: number, start: number, end: number) => void`                                                                                                                                 | Runs the TypeScript reference SwiGLU gate over a share of items, writing each product into the WebAssembly memory.                                                                            |
+| `convolveRows` | function | `(memory: WebAssembly.Memory, strict: boolean, rows: number, window: number, taps: number, count: number, channels: number, stride: number, start: number, end: number) => void`                                                                                  | Runs the TypeScript reference causal convolution over a share of a delta block's channels, in place in the WebAssembly memory.                                                                |
+| `recurRows`    | function | `(memory: WebAssembly.Memory, rows: number, matrix: number, output: number, count: number, keys: number, values: number, head: number, stride: number, spacing: number, start: number, end: number) => void`                                                      | Runs the TypeScript reference gated delta rule over a share of a delta block's value heads, in the WebAssembly memory.                                                                        |
+| `decayLine`    | function | `(view: Float32Array, row: number, key: number, width: number, decay: number) => number`                                                                                                                                                                          | Multiplies one matrix row of the delta rule by its decay factor in place and returns the row's dot product with a key, every product and sum rounded to single precision over four lanes.     |
+| `correctLine`  | function | `(view: Float32Array, row: number, key: number, query: number, width: number, change: number) => number`                                                                                                                                                          | Adds a correction times a key to one matrix row of the delta rule in place and returns the row's dot product with a query, every product and sum rounded to single precision over four lanes. |
+| `computeDot`   | function | `(view: Float32Array, left: number, right: number, length: number) => number`                                                                                                                                                                                     | Computes the dot product of two runs of a 32-bit float view, summed in double precision from 0 in index order.                                                                                |
 
 ### Threads
 
@@ -1835,13 +1876,36 @@ The public methods of each behavioral interface, and of each public class that i
 
 #### `ExecutorInterface`
 
-| Method     | Returns         | Summary                                                                                                             |
-| ---------- | --------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `start`    | `Promise<void>` | Starts the executor's threads over a context's memory and kernel.                                                   |
-| `multiply` | `void`          | Runs a matrix multiply, one share of weight rows per thread, and returns when every share is done.                  |
-| `attend`   | `void`          | Runs a causal attention pass, one share of query heads and tokens per thread, and returns when every share is done. |
-| `gate`     | `void`          | Runs a SwiGLU gate, one share of elements per thread, and returns when every share is done.                         |
-| `destroy`  | `Promise<void>` | Stops every thread and releases it.                                                                                 |
+| Method     | Returns         | Summary                                                                                                                                |
+| ---------- | --------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `start`    | `Promise<void>` | Starts the executor's threads over a context's memory and kernel.                                                                      |
+| `multiply` | `void`          | Runs a matrix multiply, one share of weight rows per thread, and returns when every share is done.                                     |
+| `attend`   | `void`          | Runs a causal attention pass, one share of query heads and tokens per thread, and returns when every share is done.                    |
+| `gate`     | `void`          | Runs a SwiGLU gate, one share of elements per thread, and returns when every share is done.                                            |
+| `convolve` | `void`          | Runs a delta block's causal convolution, one share of channels per thread, and returns when every share is done.                       |
+| `recur`    | `void`          | Runs the gated delta rule over a delta block's value heads, one share of value heads per thread, and returns when every share is done. |
+| `destroy`  | `Promise<void>` | Stops every thread and releases it.                                                                                                    |
+
+#### `MixerInterface`
+
+| Method  | Returns | Summary                                                            |
+| ------- | ------- | ------------------------------------------------------------------ |
+| `mix`   | `void`  | Mixes `count` tokens at positions `past` onward through one block. |
+| `clear` | `void`  | Resets one block's cache.                                          |
+
+#### `AttentionMixer`
+
+| Method  | Returns | Summary                                                                                                                          |
+| ------- | ------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `mix`   | `void`  | Mixes `count` tokens at positions `past` onward through one attention block, writing the output projection into the normed rows. |
+| `clear` | `void`  | Resets nothing: a forward from position 0 writes every key and value row it reads.                                               |
+
+#### `DeltaMixer`
+
+| Method  | Returns | Summary                                                                                                                                         |
+| ------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mix`   | `void`  | Mixes `count` tokens through one delta block after the tokens its window and matrices hold, writing the output projection into the normed rows. |
+| `clear` | `void`  | Zeroes one delta block's window and matrices.                                                                                                   |
 
 #### `ThreadHostInterface`
 
@@ -1853,12 +1917,12 @@ The public methods of each behavioral interface, and of each public class that i
 
 #### `BackboneInterface`
 
-| Method     | Returns                                    | Summary                                                                                    |
-| ---------- | ------------------------------------------ | ------------------------------------------------------------------------------------------ |
-| `embed`    | `Promise<Float32Array>`                    | Embeds one state at a feature depth.                                                       |
-| `predict`  | `Promise<Float32Array>`                    | Predicts the next-token logits for a sequence, reusing the longest prefix the cache holds. |
-| `generate` | `AsyncGenerator<number, GenerationResult>` | Generates token ids after a prompt, one at a time, over the key-value cache.               |
-| `destroy`  | `Promise<void>`                            | Releases the executor's threads and the memory.                                            |
+| Method     | Returns                                    | Summary                                                                            |
+| ---------- | ------------------------------------------ | ---------------------------------------------------------------------------------- |
+| `embed`    | `Promise<Float32Array>`                    | Embeds one state at a feature depth.                                               |
+| `predict`  | `Promise<Float32Array>`                    | Predicts the next-token logits for a sequence, reusing what the cache holds of it. |
+| `generate` | `AsyncGenerator<number, GenerationResult>` | Generates token ids after a prompt, one at a time, over the cache.                 |
+| `destroy`  | `Promise<void>`                            | Releases the executor's threads and the memory.                                    |
 
 A generation yields each drawn token id and returns its reason: `end` on a token of
 `tokenizer.ends`, which it never yields; `limit` after the cap's last token; and `context` after the
@@ -1934,6 +1998,8 @@ parts.length <= 8 // true
 | `multiply` | `void`          | Quantizes the multiply's input rows where its format pairs quantized activations, then runs it over every weight row, both on the calling thread. |
 | `attend`   | `void`          | Runs a causal attention pass over every query head and token on the calling thread.                                                               |
 | `gate`     | `void`          | Runs a SwiGLU gate over every element on the calling thread.                                                                                      |
+| `convolve` | `void`          | Runs a delta block's causal convolution over every channel on the calling thread.                                                                 |
+| `recur`    | `void`          | Runs the gated delta rule over every value head on the calling thread.                                                                            |
 | `destroy`  | `Promise<void>` | Releases the kernel; a second call does nothing.                                                                                                  |
 
 #### `ThreadExecutor`
@@ -1944,6 +2010,8 @@ parts.length <= 8 // true
 | `multiply` | `void`          | Quantizes the multiply's input rows on the calling thread where its format pairs quantized activations, then runs it, one share of weight rows per worker, and returns when every share is done. |
 | `attend`   | `void`          | Runs a causal attention pass, one share of query heads and tokens per worker, and returns when every share is done.                                                                              |
 | `gate`     | `void`          | Runs a SwiGLU gate, one share of elements per worker, and returns when every share is done.                                                                                                      |
+| `convolve` | `void`          | Runs a delta block's causal convolution over every channel on the calling thread.                                                                                                                |
+| `recur`    | `void`          | Runs the gated delta rule over every value head on the calling thread.                                                                                                                           |
 | `destroy`  | `Promise<void>` | Stops every worker and destroys the host; a second call does nothing.                                                                                                                            |
 
 #### `NodeThreadHost`
@@ -1976,6 +2044,8 @@ parts.length <= 8 // true
 | `multiply` | `void`  | Runs a matrix multiply over weight rows `[start, end)`.                                                                                                           |
 | `attend`   | `void`  | Runs a causal attention pass over items `[start, end)`, where an item is a token times the query heads plus a query head.                                         |
 | `gate`     | `void`  | Runs a SwiGLU gate over items `[start, end)`, where an item is a row times the gate's width plus a lane.                                                          |
+| `convolve` | `void`  | Runs a delta block's causal convolution over channels `[start, end)`, through `convolveRows`.                                                                     |
+| `recur`    | `void`  | Runs the gated delta rule over value heads `[start, end)`, through `recurRows`.                                                                                   |
 
 #### `LearnJudge`
 

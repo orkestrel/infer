@@ -8,6 +8,20 @@ import type {
 } from '@src/core'
 import type { QuantFormat } from '../../setup.js'
 import {
+	buildConvolveArguments,
+	buildRecurArguments,
+	buildRunCommands,
+	computeDecay,
+	computeRowScale,
+	computeSigmoid,
+	computeSoftplus,
+	CONVOLUTION_TAPS,
+	convolveRows,
+	correctLine,
+	decayLine,
+	recurRows,
+	writeNormedRows,
+	writeUnitRows,
 	admitHeadRecord,
 	alignOffset,
 	buildLimitFault,
@@ -409,6 +423,9 @@ import {
 	PROVIDER_REFUSALS,
 	RECORDED_FAILURES,
 	createRangeFetch,
+	convolveHybridColumns,
+	recurHybridHead,
+	TINY_HYBRID_ARCHITECTURE,
 } from '../../setup.js'
 import { seededRandom } from '@orkestrel/contract'
 import {
@@ -3928,18 +3945,19 @@ describe('checkBackboneOptions', async () => {
 		})
 	})
 
-	it('refuses a family the forward does not run, naming it', () => {
+	it('admits a qwen35 architecture whose memory holds its layout, and refuses one whose memory does not', () => {
 		const architecture = HYBRID_ARCHITECTURE
 		const bytes = 4 * computeMemoryLength(architecture, 8)
 		const memory = new WebAssembly.Memory({ initial: Math.ceil(bytes / MEMORY_PAGE) })
 		const context = { memory, strict: true, architecture, limit: 8 }
 		expect(() => checkContext(context)).not.toThrow()
-		expect(captureError(() => checkBackboneOptions({ ...options, context }))).toMatchObject({
-			code: 'ARGUMENT',
-			context: { family: 'qwen35' },
-			message:
-				'A backbone refuses its options: the architecture\'s family is "qwen35", and the forward runs "llama".',
-		})
+		expect(() => checkBackboneOptions({ ...options, context })).not.toThrow()
+		const longer = { ...context, limit: 4096 }
+		expect(captureError(() => checkBackboneOptions({ ...options, context: longer }))).toMatchObject(
+			{
+				code: 'ARGUMENT',
+			},
+		)
 	})
 
 	it('refuses a tied that is no boolean', () => {
@@ -6498,5 +6516,234 @@ describe('renderRangeResponse', () => {
 			message:
 				'The server answered the range 10-14 of "https://models.test/a" with status 206 and Content-Range "bytes 11-15/100"; a read admits 206 with exactly bytes 10-14/100.',
 		})
+	})
+})
+
+describe('the delta block references', () => {
+	const architecture = TINY_HYBRID_ARCHITECTURE
+	const delta = requireValue(architecture.delta, 'the tiny hybrid delta blocks')
+	const channels = computeChannels(delta)
+	const stride = computeDeltaProjection(delta)
+	const layout = computeMemoryLayout(architecture, 8)
+	const context: ExecutorContext = {
+		memory: createMemory(architecture, 8, false),
+		strict: true,
+		architecture,
+		limit: 8,
+	}
+	const view = new Float32Array(context.memory.buffer)
+	const random = seededRandom(31)
+	const rows = Float32Array.from({ length: 6 * stride }, () => random() - 0.5)
+	const taps = Float32Array.from({ length: CONVOLUTION_TAPS * channels }, () => random() - 0.5)
+	const weight = layout.weights
+	const cache = layout.blocks[0]
+	const projected = layout.activations + layout.projected
+
+	it('convolves in place to the bits of the column form, carrying the window from one call to the next, and splits by channel', () => {
+		if (cache?.mixer !== 'delta') throw new Error('block 0 is a delta block')
+		const columns = Float32Array.from({ length: 6 * channels }, (_, at) => {
+			const token = Math.floor(at / channels)
+			return rows[token * stride + (at - token * channels)] ?? Number.NaN
+		})
+		const expected = convolveHybridColumns(columns, taps, channels, true)
+		view.set(rows, projected)
+		view.set(taps, weight / 4)
+		view.fill(0, cache.window, cache.matrix)
+		const first = buildConvolveArguments(context, { layer: 0, weight, count: 4 })
+		convolveRows(context.memory, true, ...first, 0, 5)
+		convolveRows(context.memory, true, ...first, 5, channels)
+		const last = buildConvolveArguments(context, { layer: 0, weight, count: 2 })
+		convolveRows(
+			context.memory,
+			true,
+			last[0] + 4 * stride * 4,
+			last[1],
+			last[2],
+			last[3],
+			last[4],
+			last[5],
+			0,
+			channels,
+		)
+		const actual = Float32Array.from({ length: 6 * channels }, (_, at) => {
+			const token = Math.floor(at / channels)
+			return view[projected + token * stride + (at - token * channels)] ?? Number.NaN
+		})
+		expect(matchesBits(actual, expected)).toBe(true)
+		expect(Array.from(view.subarray(cache.window, cache.window + 3 * channels))).toStrictEqual(
+			Array.from(rows.subarray(3 * stride, 6 * stride)).filter((_, at) => at % stride < channels),
+		)
+		expect(
+			matchesBits(actual, convolveHybridColumns(columns, taps.toReversed(), channels, true)),
+		).toBe(false)
+	})
+
+	it('updates each value head in two passes to the bits of four passes, value head j reading key head j % keys, and splits by value head', () => {
+		if (cache?.mixer !== 'delta') throw new Error('block 0 is a delta block')
+		const { keys, values, head } = delta
+		const inner = values * head
+		view.set(rows, projected)
+		for (let token = 0; token < 3; token += 1) {
+			const row = projected + token * stride
+			view.fill(0.75, row + channels + inner, row + channels + inner + values)
+			view.fill(0.9, row + channels + inner + values, row + channels + inner + 2 * values)
+		}
+		view.fill(0, cache.matrix, cache.matrix + values * head * head)
+		const call = buildRecurArguments(context, { layer: 0, count: 3 })
+		recurRows(context.memory, ...call, 0, 1)
+		recurRows(context.memory, ...call, 1, values)
+		const output = layout.activations + layout.gated + inner
+		const expected = [0, 1, 2].reduce<{
+			readonly matrices: readonly Float32Array[]
+			readonly outputs: readonly Float32Array[]
+		}>(
+			(pass, token) => {
+				const row = token * stride
+				const heads = pass.matrices.map((matrix, index) =>
+					recurHybridHead(
+						matrix,
+						{
+							query: rows.subarray(row + (index % keys) * head, row + ((index % keys) + 1) * head),
+							key: rows.subarray(
+								row + (keys + (index % keys)) * head,
+								row + (keys + (index % keys) + 1) * head,
+							),
+							value: rows.subarray(
+								row + (2 * keys + index) * head,
+								row + (2 * keys + index + 1) * head,
+							),
+						},
+						Math.fround(0.9),
+						Math.fround(0.75),
+					),
+				)
+				return {
+					matrices: heads.map((step) => step.matrix),
+					outputs: [...pass.outputs, ...heads.map((step) => step.output)],
+				}
+			},
+			{
+				matrices: Array.from({ length: values }, () => new Float32Array(head * head)),
+				outputs: [],
+			},
+		)
+		const actual = Float32Array.from({ length: 3 * inner }, (_, at) => {
+			const token = Math.floor(at / inner)
+			return view[output + 2 * token * inner + (at - token * inner)] ?? Number.NaN
+		})
+		expect(
+			matchesBits(actual, Float32Array.from(expected.outputs.flatMap((one) => Array.from(one)))),
+		).toBe(true)
+		expect(
+			matchesBits(
+				view.subarray(cache.matrix, cache.matrix + values * head * head),
+				Float32Array.from(expected.matrices.flatMap((one) => Array.from(one))),
+			),
+		).toBe(true)
+		expect(call.slice(3)).toStrictEqual([3, keys, values, head, stride, 2 * inner])
+	})
+
+	it('decays a row and takes its key dot, then corrects it and takes its query dot, over four lanes', () => {
+		const lines = Float32Array.from([
+			1, 2, 3, 4, 5, 6, 7, 8, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2,
+		])
+		expect(decayLine(lines, 0, 8, 8, 0.5)).toBe(18)
+		expect(Array.from(lines.subarray(0, 8))).toStrictEqual([0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4])
+		expect(correctLine(lines, 0, 8, 16, 8, 2)).toBe(2 * (18 + 16))
+		expect(Array.from(lines.subarray(0, 8))).toStrictEqual([2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6])
+	})
+
+	it('normalizes rows by their root mean square with a gain, in place or into other rows, and scales rows to unit length', () => {
+		const rowsView = Float32Array.from([3, 4, 0, 0, 1, 1, 2, 2])
+		expect(computeRowScale(rowsView, 0, 2, 0)).toBe(1 / Math.sqrt(12.5))
+		writeNormedRows(rowsView, 6, 0, 2, 1, 2, 0)
+		expect(Array.from(rowsView.subarray(2, 4))).toStrictEqual([
+			Math.fround((2 * 3) / Math.sqrt(12.5)),
+			Math.fround((2 * 4) / Math.sqrt(12.5)),
+		])
+		const units = Float32Array.from([3, 4, 6, 8])
+		writeUnitRows(units, 0, 2, 2, 0)
+		expect(Array.from(units)).toStrictEqual([
+			Math.fround(0.6),
+			Math.fround(0.8),
+			Math.fround(0.6),
+			Math.fround(0.8),
+		])
+	})
+
+	it('computes the sigmoid, the softplus, and the decay factor in both modes', () => {
+		expect(computeSigmoid(0, true)).toBe(0.5)
+		expect(computeSigmoid(2, true)).toBeCloseTo(1 / (1 + Math.exp(-2)), 15)
+		expect(computeSigmoid(2, false)).toBe(1 / (1 + Math.exp(-2)))
+		expect(computeSoftplus(21, true)).toBe(21)
+		expect(computeSoftplus(20, false)).toBe(Math.log1p(Math.exp(20)))
+		expect(computeSoftplus(-3, true)).toBe(Math.log1p(exponentiate(-3)))
+		expect(computeDecay(0, 0, 0, true)).toBe(1)
+		expect(computeDecay(0.5, -1, -2, false)).toBe(Math.exp(Math.log1p(Math.exp(-0.5)) * -2))
+		expect(computeDecay(0.5, -1, -2, true)).toBeLessThan(1)
+	})
+
+	it('builds one multiply per run, each writing its own columns of the fused rows', () => {
+		const runs = [
+			{ offset: 64, format: 'Q8_0' as const, rows: 3 },
+			{ offset: 512, format: 'F32' as const, rows: 2 },
+		]
+		expect(buildRunCommands(runs, 32, 10, 100, 5, 4)).toStrictEqual([
+			{
+				weight: 64,
+				format: 'Q8_0',
+				rows: 3,
+				columns: 32,
+				input: 10,
+				output: 100,
+				stride: 5,
+				count: 4,
+			},
+			{
+				weight: 512,
+				format: 'F32',
+				rows: 2,
+				columns: 32,
+				input: 10,
+				output: 103,
+				stride: 5,
+				count: 4,
+			},
+		])
+	})
+
+	it('refuses a convolution or a delta pass outside a delta block, the limit, or the memory with ARGUMENT', () => {
+		for (const command of [
+			{ layer: 3, weight, count: 1 },
+			{ layer: 0, weight, count: 0 },
+			{ layer: 0, weight, count: 9 },
+			{ layer: 0, weight: context.memory.buffer.byteLength, count: 1 },
+		]) {
+			expect(captureError(() => buildConvolveArguments(context, command))).toMatchObject({
+				code: 'ARGUMENT',
+			})
+		}
+		for (const command of [
+			{ layer: 3, count: 1 },
+			{ layer: 0, count: 0 },
+			{ layer: 0, count: 9 },
+		]) {
+			expect(captureError(() => buildRecurArguments(context, command))).toMatchObject({
+				code: 'ARGUMENT',
+			})
+		}
+	})
+
+	it('refuses a delta block of other than four taps or of heads no multiple of 4 wide with ARGUMENT', () => {
+		for (const changed of [
+			{ ...delta, taps: 3 },
+			{ ...delta, head: 6 },
+		]) {
+			expect(
+				captureError(() =>
+					checkContext({ ...context, architecture: { ...architecture, delta: changed } }),
+				),
+			).toMatchObject({ code: 'ARGUMENT', context: { taps: changed.taps, head: changed.head } })
+		}
 	})
 })

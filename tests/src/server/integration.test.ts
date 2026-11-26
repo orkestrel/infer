@@ -16,9 +16,12 @@ import {
 	buildHeadFixture,
 	buildTinyBase,
 	buildTinyChatBase,
+	buildTinyHybridBase,
 	buildTinyWeights,
 	collectGeneration,
 	computeGenerationParity,
+	computeHybridParity,
+	HYBRID_DIGEST,
 	computeParity,
 	computeReferenceFeature,
 	computeReferenceLogits,
@@ -185,6 +188,15 @@ describe('a backbone and a judge over Node worker threads', async () => {
 		expect(answered).toStrictEqual(
 			await requireValue(single, 'a serial judge').ask(request, signal),
 		)
+	})
+
+	it('reads the committed hybrid digest with KERNEL_PROGRAM on Node workers', async () => {
+		expect(
+			await computeHybridParity(
+				buildTinyHybridBase(),
+				createThreadExecutor(createNodeThreadHost({ size: 3 })),
+			),
+		).toBe(HYBRID_DIGEST)
 	})
 
 	it('reads the committed parity digest with KERNEL_PROGRAM on Node workers', async () => {

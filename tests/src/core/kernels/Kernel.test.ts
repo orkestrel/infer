@@ -2,6 +2,7 @@ import { captureError, requireValue } from '@orkestrel/test'
 import {
 	compileKernel,
 	computeActivationOffset,
+	computeChannels,
 	computeMemoryLayout,
 	gateRows,
 	Kernel,
@@ -16,9 +17,66 @@ import {
 	TEST_ARCHITECTURE,
 	TEST_MULTIPLY,
 	TEST_WEIGHTS,
+	TINY_HYBRID_ARCHITECTURE,
 } from '../../../setup.js'
 
 describe('Kernel', () => {
+	it('runs a delta block convolution and delta rule through their references, whole or by share, with a module or without', () => {
+		const delta = requireValue(TINY_HYBRID_ARCHITECTURE.delta, 'the tiny hybrid delta blocks')
+		const channels = computeChannels(delta)
+		const plain = createContext({
+			architecture: TINY_HYBRID_ARCHITECTURE,
+			limit: 8,
+			compiled: false,
+		})
+		const compiled = createContext({ architecture: TINY_HYBRID_ARCHITECTURE, limit: 8 })
+		const weight = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, 8).weights
+		const whole = new Kernel(plain)
+		const shared = new Kernel(compiled)
+		whole.convolve({ layer: 1, weight, count: 5 }, 0, channels)
+		shared.convolve({ layer: 1, weight, count: 5 }, 0, 7)
+		shared.convolve({ layer: 1, weight, count: 5 }, 7, channels)
+		whole.recur({ layer: 1, count: 5 }, 0, delta.values)
+		shared.recur({ layer: 1, count: 5 }, 0, 1)
+		shared.recur({ layer: 1, count: 5 }, 1, delta.values)
+		const end = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, 8).quantized / 4
+		expect(matchesBits(readRegion(plain.memory, 0, end), readRegion(compiled.memory, 0, end))).toBe(
+			true,
+		)
+		const untouched = createContext({
+			architecture: TINY_HYBRID_ARCHITECTURE,
+			limit: 8,
+			compiled: false,
+		})
+		expect(
+			matchesBits(readRegion(untouched.memory, 0, end), readRegion(plain.memory, 0, end)),
+		).toBe(false)
+	})
+
+	it('refuses a delta share outside its channels or value heads, and a layer whose block attends', () => {
+		const delta = requireValue(TINY_HYBRID_ARCHITECTURE.delta, 'the tiny hybrid delta blocks')
+		const context = createContext({
+			architecture: TINY_HYBRID_ARCHITECTURE,
+			limit: 8,
+			compiled: false,
+		})
+		const weight = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, 8).weights
+		const kernel = new Kernel(context)
+		const channels = computeChannels(delta)
+		expect(
+			captureError(() => kernel.convolve({ layer: 0, weight, count: 1 }, 0, channels + 1)),
+		).toMatchObject({ code: 'ARGUMENT' })
+		expect(
+			captureError(() => kernel.recur({ layer: 0, count: 1 }, 0, delta.values + 1)),
+		).toMatchObject({ code: 'ARGUMENT' })
+		expect(captureError(() => kernel.convolve({ layer: 3, weight, count: 1 }, 0, 1))).toMatchObject(
+			{ code: 'ARGUMENT' },
+		)
+		expect(captureError(() => kernel.recur({ layer: 3, count: 1 }, 0, 1))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+	})
+
 	it('holds the context it runs over', () => {
 		const context = createContext()
 		expect(new Kernel(context).context).toBe(context)

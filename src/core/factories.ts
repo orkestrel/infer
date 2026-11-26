@@ -225,7 +225,8 @@ export function createThreadDeadline(
 }
 
 /**
- * Creates a backbone by loading a Llama base file onto an executor, which the backbone then owns.
+ * Creates a backbone by loading a Llama or a Qwen3.5 base file onto an executor, which the backbone
+ * then owns.
  *
  * @remarks
  * Reads the whole file through the source, digests it, reads its architecture and tokenizer, lays
@@ -235,14 +236,14 @@ export function createThreadDeadline(
  * every block, so one backbone embeds at every depth from 1 to `architecture.layers`. Rejects with
  * the `ARGUMENT` code for a `limit` that is not a positive integer or whose memory exceeds one
  * WebAssembly memory of `KERNEL_PAGES` pages, the `ABORT` code when the signal aborts, the `FORMAT`
- * code for a file that is not a Llama base the forward reads or that exceeds that memory at a limit
- * of 1, the `SOURCE` code
+ * code for a file that is not a Llama or Qwen3.5 base the forward reads or that exceeds that memory
+ * at a limit of 1, the `SOURCE` code
  * for a read the source refuses, and the `HOST` code where the host withholds `crypto.subtle`; each
  * of those leaves the executor unstarted. When the executor's start fails, it destroys the executor
  * and rejects with the start's failure.
  *
  * Nothing is built per layer before two checks pass. A header holding fewer tensors than
- * `computeTensorCount` gives for its `llama.block_count` refuses with the `FORMAT` code, naming
+ * `computeTensorCount` gives for its family's `block_count` refuses with the `FORMAT` code, naming
  * the declared count. Then the memory is counted in bytes before any of it exists: first the
  * regions `computeMemoryLength` derives from the shape and the limit, then the weights
  * `computeWeightLayout` places from the tensor records. A malformed layer count costs no more than
@@ -277,13 +278,6 @@ export async function createBackbone(
 	const [bytes, digest, header] = await readGGUFFile(source, 'The backbone load', signal)
 	const architecture = readArchitecture(header.metadata)
 	const { family, layers } = architecture
-	// TODO: [Qwen3.5 forward] Load the qwen35 family when the backbone runs its blocks.
-	if (family !== 'llama') {
-		throw new LearnError(
-			`The base's architecture is ${renderQuoted(family)}; the forward runs "llama".`,
-			{ code: 'FORMAT', context: { key: GGUF_KEYS.architecture } },
-		)
-	}
 	const tokenizer = createTokenizer(header.metadata)
 	const count = computeTensorCount(architecture, true)
 	if (header.tensors.length < count) {

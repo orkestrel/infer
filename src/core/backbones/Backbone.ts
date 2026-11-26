@@ -1,75 +1,81 @@
 import type {
 	Architecture,
-	AttentionCache,
-	AttentionLayout,
 	BackboneInterface,
 	BackboneOptions,
 	BlockLayout,
+	BlockMixer,
 	Digest,
 	ExecutorContext,
 	ExecutorInterface,
 	GenerationOptions,
 	GenerationResult,
-	MatrixLayout,
 	MemoryLayout,
+	MixerInterface,
 	TokenizerInterface,
 	WeightLayout,
 } from '../types.js'
 import { LLAMA_TENSORS } from '../constants.js'
 import { LearnError } from '../errors.js'
 import {
+	buildRunCommands,
 	checkBackboneOptions,
 	checkDestroyed,
 	checkForward,
 	checkGeneration,
 	checkSignal,
 	computeMemoryLayout,
-	computeProjection,
-	computeRotaryTable,
+	computeRowScale,
 	computeSharedPrefix,
 	computeTopK,
 	matchesOutOfVocabulary,
 	readEmbeddingRow,
 	renderQuoted,
+	writeNormedRows,
 	yieldTurn,
 } from '../helpers.js'
+import { AttentionMixer } from '../mixers/AttentionMixer.js'
+import { DeltaMixer } from '../mixers/DeltaMixer.js'
 
 /**
- * Embeds token states, predicts next-token logits, and generates token ids with a Llama base whose
- * weights an executor's memory holds, frozen.
+ * Embeds token states, predicts next-token logits, and generates token ids with a Llama or a Qwen3.5
+ * base whose weights an executor's memory holds, frozen.
  *
  * @remarks
  * A backbone runs over an executor already started on a context whose memory holds the base's
  * weights where the options' `weights` places them; `createBackbone` loads a base file, starts the
  * executor, and constructs one. The constructor refuses with the `ARGUMENT` code what
- * `checkBackboneOptions` reads from the options alone: a context no executor starts on, an
- * architecture of another family than `llama`, a digest that is no SHA-256, a `tied` that is no
- * boolean, a memory shorter than the layout its context needs, and an executor that needs a shared
- * memory over one that is not; and a memory shorter than the `weights` layout's `length`. It trusts
- * the rest: that `executor` started on `context`, that
+ * `checkBackboneOptions` reads from the options alone: a context no executor starts on, a digest that
+ * is no SHA-256, a `tied` that is no boolean, a memory shorter than the layout its context needs, and
+ * an executor that needs a shared memory over one that is not; and a memory shorter than the
+ * `weights` layout's `length`. It trusts the rest: that `executor` started on `context`, that
  * `writeWeights` wrote the base's weights where `weights` places them, and that `digest`,
  * `tokenizer`, and `tied` describe that base. Each matrix keeps its file's format, and each
  * multiply names it, one multiply per run of a fused matrix whose parts differ in format.
  *
- * A forward runs tokens at positions `past` onward: per block, the attention normalization, the
- * fused projection, the rotation of each query and key head's adjacent pairs at its position, the key
- * and value rows cached at that position, the attention pass over every cached position up to its
- * own, the output projection, the residual sum, the feed-forward normalization, the fused gate and up
- * projection, the SiLU gate, the down projection, and the residual sum. The executor runs the
- * projections, the attention pass, and the SiLU gate, whose exponential is `exponentiate` in the
- * strict mode and `Math.exp` in the fast mode; the calling thread runs the rest in double precision,
- * storing each element in single precision. Both modes read the rotary table `computeRotaryTable`
- * builds with the host's `Math.cos` and `Math.sin`.
+ * A forward runs tokens at positions `past` onward: per block, the mixer the block's layout names
+ * (an `AttentionMixer` or a `DeltaMixer`, one of each the architecture's blocks run), the residual
+ * sum, the feed-forward normalization, the fused gate and up projection, the SiLU gate, the down
+ * projection, and the residual sum. A forward from position 0 first clears each block it runs. The
+ * executor runs the projections, the attention pass, the convolution, the delta rule, and the SiLU
+ * gate, whose exponential is `exponentiate` in the strict mode and `Math.exp` in the fast mode; the
+ * calling thread runs the rest in double precision, storing each element in single precision. Both
+ * modes read the rotary table `computeRotaryTable` builds with the host's `Math.cos` and `Math.sin`,
+ * and a delta block's softplus reads the host's `Math.log1p`.
  *
  * Each `embed` runs a cold forward over the state's tokens from position 0, stops after `depth`
- * blocks, applies the final normalization to each token, and averages the tokens. Each `predict` runs
- * every block over the tokens after the prefix its sequence shares with the cached list, and over the
- * last token at least, applies the final normalization to the last token, and multiplies it by the
- * embedding into the logits row. The backbone keeps the token list its cache rows hold and shortens
- * it before a forward writes rows it claims, so an abort, a thread fault, or an `embed` leaves it
- * claiming only rows that hold its tokens; a `predict` sets it to its sequence after its last block.
- * Each `generate` step is one `predict` over the prompt and the tokens drawn so far, so the cache
- * forwards the drawn token alone, and a generation holds no forward between its steps.
+ * blocks, applies the final normalization to each token, and averages the tokens. Each `predict`
+ * applies the final normalization to its last token and multiplies it by the embedding into the
+ * logits row. The backbone keeps the token list its caches hold. On a base of attention blocks alone,
+ * a `predict` runs every block over the tokens after the prefix its sequence shares with the cached
+ * list, and over the last token at least, and the backbone shortens the list before a forward writes
+ * rows it claims, so an abort, a thread fault, or an `embed` leaves it claiming only rows that hold
+ * its tokens. A delta block's window and matrices cannot return to an earlier position, so on a base
+ * with delta blocks a `predict` continues only a sequence the cached list is a proper prefix of, and
+ * runs every other sequence from position 0; the list is empty from before each forward until a
+ * `predict`'s last block, so an abort, a thread fault, or an `embed` leaves the next forward cold.
+ * Either way a `predict` sets the list to its sequence after its last block. Each `generate` step is
+ * one `predict` over the prompt and the tokens drawn so far, so the cache forwards the drawn token
+ * alone, and a generation holds no forward between its steps.
  *
  * Calls run one at a time, in the order they arrive, because they share the memory's activation and
  * cache rows. Each forward checks its signal and `destroy` when its turn comes, and yields to the host
@@ -96,9 +102,7 @@ export class Backbone implements BackboneInterface {
 	readonly #tied: boolean
 	readonly #layout: MemoryLayout
 	readonly #weights: WeightLayout
-	readonly #blocks: readonly AttentionLayout[]
-	readonly #caches: readonly AttentionCache[]
-	readonly #rotary: Float64Array
+	readonly #mixers: ReadonlyMap<BlockMixer, MixerInterface>
 	readonly #view: Float32Array
 	readonly #forwards = new Set<Promise<Float32Array<ArrayBuffer>>>()
 	#cached: readonly number[] = []
@@ -132,9 +136,15 @@ export class Backbone implements BackboneInterface {
 		this.#tied = tied
 		this.#weights = weights
 		this.#layout = computeMemoryLayout(context.architecture, context.limit)
-		this.#blocks = weights.blocks.filter((block) => block.mixer === 'attention')
-		this.#caches = this.#layout.blocks.filter((block) => block.mixer === 'attention')
-		this.#rotary = computeRotaryTable(context.architecture, context.limit)
+		const mixers = new Set(weights.blocks.map((block) => block.mixer))
+		this.#mixers = new Map<BlockMixer, MixerInterface>([
+			...(mixers.has('attention')
+				? [['attention', new AttentionMixer({ context, executor, weights })] as const]
+				: []),
+			...(mixers.has('delta')
+				? [['delta', new DeltaMixer({ context, executor, weights })] as const]
+				: []),
+		])
 		this.#view = new Float32Array(context.memory.buffer)
 	}
 
@@ -178,7 +188,7 @@ export class Backbone implements BackboneInterface {
 	}
 
 	/**
-	 * Predicts the next-token logits for a sequence, reusing the longest prefix the cache holds.
+	 * Predicts the next-token logits for a sequence, reusing what the cache holds of it.
 	 *
 	 * @param tokens - The sequence's token ids, from 1 to `limit` of them
 	 * @param signal - Cancels the forward at its next check; it then rejects with the `ABORT` code. An
@@ -204,7 +214,7 @@ export class Backbone implements BackboneInterface {
 	}
 
 	/**
-	 * Generates token ids after a prompt, one at a time, over the key-value cache.
+	 * Generates token ids after a prompt, one at a time, over the cache.
 	 *
 	 * @param tokens - The prompt's token ids, from 1 to `limit` − 1 of them
 	 * @param options - The sampler and the cap on new tokens
@@ -275,7 +285,8 @@ export class Backbone implements BackboneInterface {
 		this.#check(signal)
 	}
 
-	// Runs a state cold from position 0, keeping the cached prefix its rows rewrite with equal bits.
+	// Runs a state cold from position 0. On a base of attention blocks alone it keeps the cached prefix
+	// its rows rewrite with equal bits; on a base with delta blocks it leaves the list empty.
 	async #embed(
 		prior: ReadonlyArray<Promise<unknown>>,
 		tokens: readonly number[],
@@ -283,12 +294,15 @@ export class Backbone implements BackboneInterface {
 		signal: AbortSignal | undefined,
 	): Promise<Float32Array<ArrayBuffer>> {
 		await this.#follow(prior, signal)
-		this.#cached = this.#cached.slice(0, computeSharedPrefix(this.#cached, tokens))
+		this.#cached = this.#mixers.has('delta')
+			? []
+			: this.#cached.slice(0, computeSharedPrefix(this.#cached, tokens))
 		await this.#forward(tokens, 0, depth, signal)
 		return this.#pool(tokens.length)
 	}
 
-	// Runs every block over the tokens after the cached prefix, short of the last token, then
+	// Runs every block over the tokens after the cached prefix, short of the last token, or, with
+	// delta blocks, after a cached list the sequence extends and from position 0 otherwise; then
 	// projects the last token into the logits.
 	async #predict(
 		prior: ReadonlyArray<Promise<unknown>>,
@@ -296,14 +310,21 @@ export class Backbone implements BackboneInterface {
 		signal: AbortSignal | undefined,
 	): Promise<Float32Array<ArrayBuffer>> {
 		await this.#follow(prior, signal)
-		const past = Math.min(computeSharedPrefix(this.#cached, tokens), tokens.length - 1)
-		this.#cached = tokens.slice(0, past)
+		const cached = this.#cached
+		const hybrid = this.#mixers.has('delta')
+		const past = hybrid
+			? cached.length < tokens.length && computeSharedPrefix(cached, tokens) === cached.length
+				? cached.length
+				: 0
+			: Math.min(computeSharedPrefix(cached, tokens), tokens.length - 1)
+		this.#cached = hybrid ? [] : tokens.slice(0, past)
 		await this.#forward(tokens.slice(past), past, this.#context.architecture.layers, signal)
 		this.#cached = tokens
 		return this.#project(tokens.length - past)
 	}
 
-	// Runs tokens at positions `past` onward through `depth` blocks, yielding between blocks.
+	// Runs tokens at positions `past` onward through `depth` blocks, yielding between blocks; a forward
+	// from position 0 clears each block before it runs.
 	async #forward(
 		tokens: readonly number[],
 		past: number,
@@ -318,42 +339,23 @@ export class Backbone implements BackboneInterface {
 				residual + index * dimension,
 			)
 		}
-		for (const [layer, block] of this.#blocks.slice(0, depth).entries()) {
+		for (const [layer, block] of this.#weights.blocks.slice(0, depth).entries()) {
 			if (layer > 0) {
 				await yieldTurn()
 				this.#check(signal)
 			}
-			this.#attend(layer, block, tokens.length, past)
+			const mixer = this.#mixers.get(block.mixer)
+			if (mixer === undefined) {
+				throw new LearnError(`The backbone holds no ${block.mixer} mixer for block ${layer}.`, {
+					code: 'ARGUMENT',
+					context: { layer },
+				})
+			}
+			if (past === 0) mixer.clear(layer)
+			mixer.mix(layer, tokens.length, past)
+			this.#add(tokens.length)
 			this.#feed(block, tokens.length)
 		}
-	}
-
-	// Runs one block's attention half: normalize, project, rotate and cache, attend, project, add.
-	#attend(layer: number, block: AttentionLayout, count: number, past: number): void {
-		const { architecture } = this.#context
-		const { dimension, queries, groups, head } = architecture
-		const projection = computeProjection(architecture)
-		const span = groups * head
-		const { activations, projected, attended, normed } = this.#layout
-		const keys = this.#caches[layer]?.keys ?? 0
-		const values = this.#caches[layer]?.values ?? 0
-		this.#normalize(block.attention, 0, count)
-		this.#multiply(block.projection, dimension, normed, projected, projection, count)
-		for (let token = 0; token < count; token += 1) {
-			const position = past + token
-			const row = activations + projected + token * projection
-			this.#rotate(row, queries, position)
-			this.#rotate(row + dimension, groups, position)
-			this.#view.copyWithin(keys + position * span, row + dimension, row + dimension + span)
-			this.#view.copyWithin(
-				values + position * span,
-				row + dimension + span,
-				row + dimension + 2 * span,
-			)
-		}
-		this.#executor.attend({ layer, count, past })
-		this.#multiply([block.output], dimension, attended, normed, dimension, count)
-		this.#add(count)
 	}
 
 	// Runs one block's feed-forward half: normalize, project to gate and up, gate, project down, add.
@@ -361,81 +363,44 @@ export class Backbone implements BackboneInterface {
 		const { dimension, width } = this.#context.architecture
 		const { normed, gated, product } = this.#layout
 		this.#normalize(block.feedforward, 0, count)
-		this.#multiply(block.gate, dimension, normed, gated, 2 * width, count)
-		this.#executor.gate({ input: gated, output: product, width, count })
-		this.#multiply([block.down], width, product, normed, dimension, count)
-		this.#add(count)
-	}
-
-	// Runs one multiply per run of a matrix, each writing its rows' columns of the `stride`-wide
-	// output rows, in run order.
-	#multiply(
-		runs: readonly MatrixLayout[],
-		columns: number,
-		input: number,
-		output: number,
-		stride: number,
-		count: number,
-	): void {
-		for (const [index, run] of runs.entries()) {
-			const first = runs.slice(0, index).reduce((rows, prior) => rows + prior.rows, 0)
-			this.#executor.multiply({
-				weight: run.offset,
-				format: run.format,
-				rows: run.rows,
-				columns,
-				input,
-				output: output + first,
-				stride,
-				count,
-			})
+		for (const command of buildRunCommands(
+			block.gate,
+			dimension,
+			normed,
+			gated,
+			2 * width,
+			count,
+		)) {
+			this.#executor.multiply(command)
 		}
+		this.#executor.gate({ input: gated, output: product, width, count })
+		for (const command of buildRunCommands(
+			[block.down],
+			width,
+			product,
+			normed,
+			dimension,
+			count,
+		)) {
+			this.#executor.multiply(command)
+		}
+		this.#add(count)
 	}
 
 	// Writes `count` residual rows from row `first`, RMS-normalized and scaled by the gain at a byte
 	// offset, into the normed rows from row 0.
 	#normalize(gain: number, first: number, count: number): void {
-		const { dimension } = this.#context.architecture
-		const view = this.#view
-		const source = this.#layout.activations + this.#layout.residual + first * dimension
-		const target = this.#layout.activations + this.#layout.normed
-		const weights = gain / 4
-		for (let token = 0; token < count; token += 1) {
-			const row = token * dimension
-			const scale = this.#scale(source + row)
-			for (let lane = 0; lane < dimension; lane += 1) {
-				view[target + row + lane] =
-					(view[weights + lane] ?? 0) * (view[source + row + lane] ?? 0) * scale
-			}
-		}
-	}
-
-	// Computes the RMS normalization's scale of one row: 1 / sqrt(mean(x^2) + epsilon).
-	#scale(offset: number): number {
 		const { dimension, epsilon } = this.#context.architecture
-		const view = this.#view
-		let squares = 0
-		for (let index = 0; index < dimension; index += 1) {
-			const value = view[offset + index] ?? 0
-			squares += value * value
-		}
-		return 1 / Math.sqrt(squares / dimension + epsilon)
-	}
-
-	// Rotates the adjacent pairs of `heads` heads of one row in place by a position's angles.
-	#rotate(offset: number, heads: number, position: number): void {
-		const half = this.#context.architecture.head / 2
-		const view = this.#view
-		const table = this.#rotary
-		for (let index = 0; index < heads * half; index += 1) {
-			const angle = 2 * (position * half + (index % half))
-			const cosine = table[angle] ?? 0
-			const sine = table[angle + 1] ?? 0
-			const first = view[offset + 2 * index] ?? 0
-			const second = view[offset + 2 * index + 1] ?? 0
-			view[offset + 2 * index] = first * cosine - second * sine
-			view[offset + 2 * index + 1] = second * cosine + first * sine
-		}
+		const { activations, residual, normed } = this.#layout
+		writeNormedRows(
+			this.#view,
+			gain / 4,
+			activations + residual + first * dimension,
+			activations + normed,
+			count,
+			dimension,
+			epsilon,
+		)
 	}
 
 	// Adds each token's normed row, which holds a projection's output, into its residual row.
@@ -451,12 +416,12 @@ export class Backbone implements BackboneInterface {
 
 	// Averages the tokens' final-normalized residual rows, each rounded to single precision first.
 	#pool(count: number): Float32Array<ArrayBuffer> {
-		const { dimension } = this.#context.architecture
+		const { dimension, epsilon } = this.#context.architecture
 		const view = this.#view
 		const source = this.#layout.activations + this.#layout.residual
 		const gain = this.#weights.norm / 4
 		const scales = Array.from({ length: count }, (_, token) =>
-			this.#scale(source + token * dimension),
+			computeRowScale(view, source + token * dimension, dimension, epsilon),
 		)
 		return Float32Array.from({ length: dimension }, (_, lane) => {
 			let sum = 0
@@ -477,7 +442,16 @@ export class Backbone implements BackboneInterface {
 		const { dimension, vocabulary } = this.#context.architecture
 		const { activations, normed, logits } = this.#layout
 		this.#normalize(this.#weights.norm, count - 1, 1)
-		this.#multiply([this.#weights.embedding], dimension, normed, logits, vocabulary, 1)
+		for (const command of buildRunCommands(
+			[this.#weights.embedding],
+			dimension,
+			normed,
+			logits,
+			vocabulary,
+			1,
+		)) {
+			this.#executor.multiply(command)
+		}
 		return this.#view.slice(activations + logits, activations + logits + vocabulary)
 	}
 }

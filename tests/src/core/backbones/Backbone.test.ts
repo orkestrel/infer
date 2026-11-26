@@ -7,6 +7,7 @@ import {
 	computeMemoryLength,
 	digestBytes,
 	createBackbone,
+	computeTopK,
 	createSampler,
 	createThreadExecutor,
 	importBase,
@@ -25,9 +26,17 @@ import {
 	buildSafetensors,
 	buildTinyBase,
 	buildTinyChatBase,
+	buildTinyHybridBase,
 	buildTinyWeights,
 	buildTokenizerJSON,
 	collectGeneration,
+	computeHybridLogits,
+	HYBRID_ABORT_MULTIPLY,
+	HYBRID_SEQUENCES,
+	HYBRID_STATE_SEQUENCES,
+	predictCold,
+	TINY_HYBRID_ARCHITECTURE,
+	TINY_HYBRID_LIMIT,
 	computeReferenceFeature,
 	computeReferenceLogits,
 	computeReferenceStates,
@@ -43,6 +52,7 @@ import {
 } from '../../../setup.js'
 
 const BASE = buildTinyBase()
+const HYBRID = buildTinyHybridBase()
 const CHAT = buildTinyChatBase()
 const WEIGHTS = buildTinyWeights()
 const STATES: ReadonlyArray<readonly number[]> = [
@@ -862,6 +872,117 @@ describe('Backbone', () => {
 		expect(together).toStrictEqual(alone)
 		expect(alone.map(([tokens]) => tokens.length > 1)).toStrictEqual([true, true, true])
 		expect(alone[1]).not.toStrictEqual(alone[2])
+	})
+
+	it('predicts the promoted reference forward of a hybrid base bit for bit in the strict mode, at every length', async () => {
+		const backbone = new Backbone(await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT))
+		onTestFinished(() => backbone.destroy())
+		for (const tokens of HYBRID_SEQUENCES) {
+			const logits = await predictCold(HYBRID, tokens, TINY_HYBRID_LIMIT)
+			expect(matchesBits(logits, computeHybridLogits(HYBRID, tokens, true))).toBe(true)
+			expect(matchesBits(await backbone.predict(tokens), logits)).toBe(true)
+		}
+		const [one = [], two = []] = HYBRID_SEQUENCES
+		expect(
+			matchesBits(
+				await predictCold(HYBRID, one, TINY_HYBRID_LIMIT),
+				computeHybridLogits(HYBRID, two, true),
+			),
+		).toBe(false)
+	})
+
+	it('continues a hybrid predict only from a cached proper prefix, and gives the bits of a cold predict after an extension, a divergence, an embed, an abort, and a repeat', async () => {
+		const [
+			head = [],
+			extended = [],
+			longer = [],
+			divergent = [],
+			embedded = [],
+			after = [],
+			resumed = [],
+		] = HYBRID_STATE_SEQUENCES
+		const controller = new AbortController()
+		const options = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
+		const recording = createRecordingExecutor(options.executor, (count) => {
+			if (count === HYBRID_ABORT_MULTIPLY) controller.abort()
+		})
+		const backbone = new Backbone({ ...options, executor: recording.executor })
+		onTestFinished(() => backbone.destroy())
+		// An abort that lands inside the first block of an extension leaves the next predict cold.
+		await backbone.predict(head)
+		expect(recording.multiplies.count).toBe(HYBRID_ABORT_MULTIPLY - 1)
+		await expect(backbone.predict(extended, controller.signal)).rejects.toMatchObject({
+			code: 'ABORT',
+		})
+		expect(recording.multiplies.count).toBe(HYBRID_ABORT_MULTIPLY + 3)
+		const cases: ReadonlyArray<
+			readonly [prior: readonly number[], depth: number, tokens: readonly number[]]
+		> = [
+			[[], 0, resumed],
+			[head, 0, extended],
+			[longer, 0, divergent],
+			[embedded, 2, after],
+			[head, 0, head],
+		]
+		for (const [prior, depth, tokens] of cases) {
+			if (depth > 0) {
+				await backbone.predict(head)
+				await backbone.embed(prior, depth)
+			} else if (prior.length > 0) await backbone.predict(prior)
+			const logits = await backbone.predict(tokens)
+			expect(matchesBits(logits, await predictCold(HYBRID, tokens, TINY_HYBRID_LIMIT))).toBe(true)
+		}
+	})
+
+	it('forwards an extension of a hybrid predict alone, and a cold predict through every block from position 0', async () => {
+		const [head = [], extended = [], longer = [], divergent = []] = HYBRID_STATE_SEQUENCES
+		const options = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
+		const recording = createRecordingExecutor(options.executor)
+		const backbone = new Backbone({ ...options, executor: recording.executor })
+		onTestFinished(() => backbone.destroy())
+		const counts: Array<number | undefined> = []
+		for (const tokens of [head, extended, longer, divergent, divergent]) {
+			const before = recording.multiplies.count
+			await backbone.predict(tokens)
+			counts.push(recording.multiplies.calls[before]?.[0].count)
+		}
+		expect(counts).toStrictEqual([
+			head.length,
+			extended.length - head.length,
+			longer.length - extended.length,
+			divergent.length,
+			divergent.length,
+		])
+	})
+
+	it('generates on a hybrid base the greedy tokens of the reference forward, one forwarded token a step', async () => {
+		const [head = []] = HYBRID_STATE_SEQUENCES
+		const backbone = new Backbone(await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT))
+		onTestFinished(() => backbone.destroy())
+		const [drawn] = await collectGeneration(backbone.generate(head, { limit: 4 }))
+		const expected = [0, 1, 2, 3].reduce<readonly number[]>(
+			(sequence) => [
+				...sequence,
+				computeTopK(computeHybridLogits(HYBRID, sequence, true), 1)[0] ?? -1,
+			],
+			head,
+		)
+		expect(drawn).toStrictEqual(expected.slice(head.length, head.length + drawn.length))
+		expect(drawn.length).toBeGreaterThan(1)
+	})
+
+	it('embeds a hybrid state to the same feature fresh and after other calls, and a shorter depth to another', async () => {
+		const [head = [], , longer = [], , embedded = []] = HYBRID_STATE_SEQUENCES
+		const fresh = new Backbone(await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT))
+		onTestFinished(() => fresh.destroy())
+		const feature = await fresh.embed(embedded, 4)
+		const used = new Backbone(await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT))
+		onTestFinished(() => used.destroy())
+		await used.predict(longer)
+		await used.embed(head, 3)
+		expect(matchesBits(await used.embed(embedded, 4), feature)).toBe(true)
+		expect(matchesBits(await used.embed(embedded, 3), feature)).toBe(false)
+		expect(feature).toHaveLength(TINY_HYBRID_ARCHITECTURE.dimension)
 	})
 
 	it('refuses the next step of a generation the backbone was destroyed under, and a later generation, with DESTROYED', async () => {

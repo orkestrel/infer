@@ -183,6 +183,28 @@ import { createSerialExecutor } from '@src/core'
 import { captureError, createRecorder, requireValue, waitForDelay } from '@orkestrel/test'
 import { isRecord, parseJSON } from '@orkestrel/contract'
 import {
+	buildTinyHybridBase,
+	computeHybridLogits,
+	computeLaneDot,
+	convolveHybridColumns,
+	drawHybridValues,
+	encodeQ8_0Values,
+	exponentiateReference,
+	gateHybridRows,
+	multiplyHybridRows,
+	normalizeHybridRows,
+	pickHybridHeads,
+	readHybridTensor,
+	readHybridVector,
+	recurHybridHead,
+	rotateHybridHeads,
+	TINY_HYBRID_ARCHITECTURE,
+	TINY_HYBRID_DRAWS,
+	TINY_HYBRID_FAINT,
+	unitHybridHeads,
+} from './setup.js'
+import {
+	exponentiate,
 	computeActivationOffset,
 	computeElements,
 	computeMemoryLayout,
@@ -817,6 +839,8 @@ describe('kernel fixtures', () => {
 				multiply: multiplies.handler,
 				attend: passes.handler,
 				gate: gates.handler,
+				convolve: () => undefined,
+				recur: () => undefined,
 				destroy: async () => undefined,
 			},
 			TEST_ARCHITECTURE,
@@ -1700,5 +1724,116 @@ describe('setup provider fixtures', () => {
 		} finally {
 			await backbone.destroy()
 		}
+	})
+})
+
+describe('setup tiny hybrid base and its reference forward', () => {
+	const base = buildTinyHybridBase()
+	const header = readGGUFHeader(base)
+
+	it("builds a qwen35 file of the tiny hybrid shape, its matrices Q8_0 and its vectors and taps F32, the same from one seed and another from the next, every second value head's rows faint", () => {
+		expect(readArchitecture(header.metadata)).toStrictEqual(TINY_HYBRID_ARCHITECTURE)
+		expect(
+			new Set(
+				header.tensors.map((tensor) =>
+					tensor.dimensions.length === 2 && !tensor.name.endsWith('conv1d.weight')
+						? tensor.format
+						: `${tensor.format} vector`,
+				),
+			),
+		).toStrictEqual(new Set(['Q8_0', 'F32 vector']))
+		expect(buildTinyHybridBase()).toStrictEqual(base)
+		expect(buildTinyHybridBase(14)).not.toStrictEqual(base)
+		const qkv = widenTensor(readHybridTensor(base, header, 'blk.0.attn_qkv.weight').bytes, 'Q8_0')
+		const [faint = 0, strong = 0, other = 0, last = 0] = [0, 1, 2, 3].map((head) =>
+			Math.max(
+				...Array.from(qkv.subarray((64 + 16 * head) * 32, (64 + 16 * (head + 1)) * 32), Math.abs),
+			),
+		)
+		expect(faint).toBeLessThan(strong * TINY_HYBRID_FAINT * 4)
+		expect(other).toBeLessThan(last * TINY_HYBRID_FAINT * 4)
+		expect(
+			header.tensors.every(
+				(tensor) => tensor.name.replace(/^blk\.\d+\./u, '') in TINY_HYBRID_DRAWS,
+			),
+		).toBe(true)
+	})
+
+	it('draws normal values and spread values from a seeded source, and encodes values as Q8_0 within half a step of each block', () => {
+		const spread = drawHybridValues(() => 0.5, 4, ['spread', -2, 2])
+		expect(Array.from(spread)).toStrictEqual([0, 0, 0, 0])
+		const values = Float32Array.from({ length: 64 }, (_, index) => Math.sin(index) * 3)
+		const decoded = widenTensor(encodeQ8_0Values(values), 'Q8_0')
+		expect(decoded).toHaveLength(64)
+		expect(
+			Math.max(...Array.from(decoded, (value, at) => Math.abs(value - (values[at] ?? 0)))),
+		).toBeLessThan(3 / 127)
+	})
+
+	it('multiplies, normalizes, gates, and exponentiates as the arithmetic it names', () => {
+		const tensor = {
+			name: 'm',
+			dimensions: [2, 2],
+			format: 'F32' as const,
+			bytes: new Uint8Array(Float32Array.from([1, 2, 3, 4]).buffer),
+		}
+		expect(Array.from(multiplyHybridRows(tensor, Float32Array.from([1, 1, 2, 0])))).toStrictEqual([
+			3, 7, 2, 6,
+		])
+		expect(
+			Array.from(normalizeHybridRows(Float32Array.from([3, 4]), Float32Array.from([1, 2]), 0)),
+		).toStrictEqual([Math.fround(3 / Math.sqrt(12.5)), Math.fround(8 / Math.sqrt(12.5))])
+		expect(
+			Array.from(gateHybridRows(Float32Array.from([0]), Float32Array.from([5]), true)),
+		).toStrictEqual([0])
+		expect(exponentiateReference(1, true)).toBe(exponentiate(1))
+		expect(exponentiateReference(1, false)).toBe(Math.exp(1))
+		expect(readHybridVector(base, header, 'output_norm.weight')).toHaveLength(32)
+	})
+
+	it('convolves the first row over a window of zeros with its own tap alone, and scales the leading heads to unit length', () => {
+		const taps = Float32Array.from([1, 1, 1, 2])
+		const [first, second] = convolveHybridColumns(Float32Array.from([3, 5]), taps, 1, false)
+		expect(first).toBe(Math.fround(6 / (1 + Math.exp(-6))))
+		expect(second).toBe(Math.fround(13 / (1 + Math.exp(-13))))
+		expect(Array.from(unitHybridHeads(Float32Array.from([3, 4, 6, 8]), 4, 1, 2, 0))).toStrictEqual([
+			Math.fround(0.6),
+			Math.fround(0.8),
+			6,
+			8,
+		])
+	})
+
+	it('sums a lane dot in four lanes, and runs the delta rule from an empty matrix to the outer product of value and key', () => {
+		const vector = Float32Array.from([1, 2, 3, 4, 5, 6, 7, 8])
+		expect(computeLaneDot(vector, 0, vector)).toBe(204)
+		const key = Float32Array.from([1, 0, 0, 0])
+		const query = Float32Array.from([0, 0, 0, 2])
+		const value = Float32Array.from([1, 2, 3, 4])
+		const step = recurHybridHead(new Float32Array(16), { query: key, key, value }, 0.5, 1)
+		expect(Array.from(step.matrix)).toStrictEqual([1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0])
+		expect(Array.from(step.output)).toStrictEqual([0.5, 1, 1.5, 2])
+		const after = recurHybridHead(step.matrix, { query, key, value }, 0.5, 0)
+		expect(Array.from(after.output)).toStrictEqual([0, 0, 0, 0])
+	})
+
+	it('picks the query and the gate of each head, and rotates only the first rotary lanes, by position', () => {
+		const full = Float32Array.from({ length: 2 * 4 * 16 }, (_, index) => index)
+		expect(pickHybridHeads(full, 4, 16, 0)[16]).toBe(32)
+		expect(pickHybridHeads(full, 4, 16, 16)[0]).toBe(16)
+		const rows = Float32Array.from({ length: 2 * 16 }, (_, index) => index + 1)
+		const turned = rotateHybridHeads(rows, 1, TINY_HYBRID_ARCHITECTURE)
+		expect(Array.from(turned.subarray(0, 16))).toStrictEqual(Array.from(rows.subarray(0, 16)))
+		expect(Array.from(turned.subarray(24, 32))).toStrictEqual(Array.from(rows.subarray(24, 32)))
+		expect(turned[16]).not.toBe(rows[16])
+	})
+
+	it("computes finite logits that differ from a prefix's and from another seed's", () => {
+		const tokens = [72, 101, 108, 108, 111]
+		const logits = computeHybridLogits(base, tokens, true)
+		expect(logits).toHaveLength(264)
+		expect(logits.every(Number.isFinite)).toBe(true)
+		expect(computeHybridLogits(base, tokens.slice(0, 4), true)).not.toStrictEqual(logits)
+		expect(computeHybridLogits(buildTinyHybridBase(14), tokens, true)).not.toStrictEqual(logits)
 	})
 })
