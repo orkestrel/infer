@@ -1,0 +1,52 @@
+{
+	"seal": {
+		"rows": "fbfc0683acd3b7df5fa342cde51c0edcb65b2a6c53f084b6abf5cde17a8c5105"
+	},
+	"depth": 12,
+	"fit": {
+		"rows": 400,
+		"domains": [
+			"berth",
+			"loan"
+		],
+		"held": "shipment",
+		"heldRows": 200
+	},
+	"head": {
+		"auc": 1,
+		"accuracy": 0.965,
+		"penalty": 10,
+		"cv": 1,
+		"calibration": {
+			"temperature": 0.20989959131603936,
+			"bias": [
+				0,
+				1.570935095142998
+			]
+		},
+		"labels": [
+			"true",
+			"false"
+		]
+	},
+	"control": {
+		"auc": 0.8602,
+		"accuracy": 0.735,
+		"penalty": 0.1,
+		"cv": 0.5107625,
+		"flipped": 180
+	},
+	"difference": 0.13980000000000004,
+	"interval": [
+		0.08780878087808786,
+		0.19766505636070852
+	],
+	"pass": true,
+	"cost": {
+		"base": "889ea3b9143cdc32146c7d530ce5f3d452ec18069086f6f4167ce9ae72a9691f",
+		"bases": 1,
+		"rows": 534,
+		"tokens": 19541,
+		"ms": 534129.4536000001
+	}
+}
