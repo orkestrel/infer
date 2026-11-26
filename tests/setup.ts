@@ -7019,11 +7019,12 @@ export const JINJA_TRIMS: ReadonlyArray<
  * Lists the conversations `QWEN35_CHAT_TEMPLATE` renders, each with the text it writes, with
  * thinking off. The first row is, byte for byte, the system-and-user prompt the Qwen3.5 forward probe
  * sent Ollama on 2026-11-25 in raw mode, whose 29 ids the Ollama runner's tokenizer and learn's
- * agree on. For contents that hold none of U+001C to U+001F at either edge, the lines are the ones
- * Ollama 0.40.18's `qwen3.5` renderer writes for a system and a user turn when a request sets
+ * agree on. For contents from which Jinja's `trim` strips none of U+001C to U+001F, the lines are the
+ * ones Ollama 0.40.18's `qwen3.5` renderer writes for a system and a user turn when a request sets
  * `think` to `false`, as read from that renderer's source; no prompt the renderer wrote is
- * recorded. The row of contents edged with U+001C to U+001F pins learn's render of them: Jinja's
- * `trim` strips those characters, and the renderer's Go `strings.TrimSpace` keeps them.
+ * recorded. The two rows of contents whose trimmed runs hold U+001C to U+001F, at the very edge and
+ * behind or before whitespace, pin learn's render of them: Jinja's `trim` strips those characters,
+ * and the renderer's Go `strings.TrimSpace` keeps them.
  */
 export const QWEN35_CHAT_RENDERS: readonly ChatTemplateFixture[] = Object.freeze([
 	{
@@ -7057,6 +7058,16 @@ export const QWEN35_CHAT_RENDERS: readonly ChatTemplateFixture[] = Object.freeze
 		messages: [
 			{ id: 'm1', role: 'system', content: '\u001eBe brief.\u001f' },
 			{ id: 'm2', role: 'user', content: '\u001cHi\u001d' },
+		],
+		prompt: true,
+		expected:
+			'<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n',
+	},
+	{
+		name: "contents with U+001C to U+001F behind or before whitespace, trimmed as Jinja trims them where Ollama's renderer keeps them",
+		messages: [
+			{ id: 'm1', role: 'system', content: '\u001e Be brief.' },
+			{ id: 'm2', role: 'user', content: ' \u001cHi\u001f ' },
 		],
 		prompt: true,
 		expected:

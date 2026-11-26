@@ -1936,12 +1936,12 @@ The shipped template's limits, by concern:
 - **Thinking.** The generation prompt closes an empty think block, so the model answers without
   reasoning first, and the provider refuses a `think` of `true`. Ollama's `qwen3.5` renderer turns
   thinking on unless a request sets `think` to `false`, so compare against Ollama with that setting.
-- **Turns.** For one user turn after at most one leading system turn, whose contents hold none of
-  U+001C to U+001F at either edge, the text holds the lines Ollama 0.40.18's renderer writes with
-  `think` set to `false`. That match is read from the renderer's source, and no prompt the renderer
-  wrote is recorded. The template trims a content as Jinja's `trim` does, which strips U+001C to
-  U+001F at its edges where the renderer's Go `strings.TrimSpace` keeps them. The template writes
-  any other conversation's messages the same way, and learn claims no match for an earlier
+- **Turns.** For one user turn after at most one leading system turn, from whose contents Jinja's
+  `trim` strips none of U+001C to U+001F, the text holds the lines Ollama 0.40.18's renderer writes
+  with `think` set to `false`. That match is read from the renderer's source, and no prompt the
+  renderer wrote is recorded. The template trims a content as Jinja's `trim` does, which strips
+  U+001C to U+001F at its edges where the renderer's Go `strings.TrimSpace` keeps them. The template
+  writes any other conversation's messages the same way, and learn claims no match for an earlier
   assistant turn, a later system turn, or a tool turn.
 - **Tools.** It renders no tool definition and no tool call, which the provider refuses.
 

@@ -7,9 +7,9 @@
  * Each message is `<|im_start|>`, its role, a line break, its trimmed content, `<|im_end|>`, and a
  * line break. Pass it as a `LearnProvider`'s `template` option: the Qwen3.5 file's own template uses
  * features learn's Jinja subset refuses. For one user turn after at most one leading system turn,
- * whose contents hold none of U+001C to U+001F at either edge, its generation prompt holds the
- * lines Ollama 0.40.18's `qwen3.5` renderer writes when a request sets `think` to `false`, as read
- * from that renderer's source; no prompt the renderer wrote is recorded. Content is trimmed as
+ * from whose contents Jinja's `trim` strips none of U+001C to U+001F, its generation prompt holds
+ * the lines Ollama 0.40.18's `qwen3.5` renderer writes when a request sets `think` to `false`, as
+ * read from that renderer's source; no prompt the renderer wrote is recorded. Content is trimmed as
  * Jinja's `trim` filter trims it, which strips U+001C to U+001F at its edges where the renderer's
  * Go `strings.TrimSpace` keeps them. It writes any other conversation's messages the same way, and
  * learn claims no match for it: Ollama's rendering of an earlier assistant turn, a later system

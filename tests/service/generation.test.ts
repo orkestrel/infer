@@ -191,12 +191,12 @@ describe('one user turn on Qwen3.5-0.8B q8_0 through createAgent with default op
 					`<|im_start|>user\n${SERVICE_QUESTION}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n`,
 				),
 			)
+			// The provider sets no token cap, and the reply must end on an end token, not at the limit.
+			expect(reason).toBe('end')
 			expect(arrivals.map(([content]) => content).join('')).toBe(result.content)
 			expect(result.content).toBe(tokenizer.decode(tokens))
 			expect(result.content).not.toMatch(UNCLEAN_TEXT)
 			expect(result.content.trim().length).toBeGreaterThan(0)
-			// The provider sets no token cap, and the reply must end on an end token, not at the limit.
-			expect(reason).toBe('end')
 			const completion = tokens.length + 1
 			expect(result.usage).toStrictEqual({
 				prompt: sent.length,
