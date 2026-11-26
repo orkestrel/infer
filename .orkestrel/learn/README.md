@@ -14,6 +14,7 @@ The live campaign is `ROADMAP.md` item 4, Qwen3.5's text model, resumed on 2026-
 | `research/subjective.md` | subjective training over what the packages hold, and outside data into datasets: the answer, the stages, the pieces, and the user's rulings; it comes after learn and train |
 | `research/outside.md` | methods, judges, datasets with licences, provider terms quoted, cleaning practice, and what to leave out |
 | `research/qwen.md` | Qwen3.5's files, metadata, tensors, forward, states, memory, tokenizer, template, and gaps against learn, read for `ROADMAP.md` item 4 |
+| `research/train-reading/` | the protocol, seal, row generator, and result of train's one reading on Qwen3.5-0.8B, copied from train's ignored probe folder; `research/qwen.md` § 13 reads them |
 | `research/template.md` | the fleet survey for an enriched `@orkestrel/template`, read for `ROADMAP.md` item 16 |
 
 Item 2's and item 3's debriefs are `.orkestrel/debrief.md`, beside this folder, until their scaffold rows land. Item 3's closed plan and ledger are in git at the tag `item-3-closed`.

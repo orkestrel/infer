@@ -231,7 +231,7 @@ Adopt, with three rulings:
 **The test** runs on the tiny hybrid base, strict, each case bit-equal to a fresh backbone's `predict`:
 
 - An extension after a shorter `predict`.
-- A diverging sequence after a longer `predict`.
+- A diverging sequence after a longer `predict`, and one that diverges inside the cached sequence while longer than it, so the proper-prefix comparison decides (the falsify round's F3).
 - A `predict` after an `embed` that shares its opening tokens.
 - A `predict` after an abort that landed between blocks.
 - The same sequence twice.
@@ -250,7 +250,7 @@ Three mutation probes close it: on the line that empties the list, on the extens
   - Dot products sum in four lanes by `k mod 4`, ascending, reduced as `computeLaneSum` does.
 - **Strict on threads:** each value head runs whole on one thread, tokens in order, so a share split can't change bits.
 - **One form for both modes:** `recur` is emitted without relaxed instructions for strict and fast alike, as the block multiplies are. A relaxed variant waits for item 5's speed bar.
-- **Softplus** uses the host's `Math.log1p`, under the same precedent as the rotary table. An arithmetic logarithm waits for the first non-V8 host.
+- **Softplus** uses the host's `Math.log1p`, under the same precedent as the rotary table's `Math.cos` and `Math.sin`. Node 22.23.5 and Playwright Chromium return doubles one unit apart on a share of inputs (the falsify round's F1, 2026-11-26), while every committed digest and the hybrid memory digest read equal on both. Arithmetic `log1p`, `cos`, and `sin` come in when a committed digest or the memory digest reads different across hosts, when a host whose engine is not V8 is admitted, or with item 5's unit that moves work between a page and the server.
 
 ## 5. The delta kernel
 
@@ -353,7 +353,8 @@ The probe agreed (`research/qwen.md` § 12): no type, operation, or state change
 
 - Prefix snapshots: a consumer that replays a shorter prefix.
 - The fast-mode relaxed `recur`: item 5's speed bar.
-- An arithmetic `log1p`: a non-V8 host.
+- Arithmetic `log1p`, `cos`, and `sin`: a committed or memory digest that differs across hosts, a host whose engine is not V8, or item 5's page-and-server unit (F1).
+- Go's trim in `QWEN35_CHAT_TEMPLATE` (contents edged with U+001C to U+001F, which Jinja's `trim` strips and Ollama's `strings.TrimSpace` keeps): item 7's multi-turn template claim, which records Ollama's renders, or a recorded prompt mismatch traced to such a content.
 - Depth 24: the head stop above.
 - A multi-turn template claim: item 7.
 - The Jinja subset for Qwen's own template: `ROADMAP.md` item 16.
