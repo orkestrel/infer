@@ -35,3 +35,4 @@
 | 2026-11-25 | `qwn-kernels`: `convolve` and `recur` compiled and dispatched | `opus`, Claude Opus 5.5 | `0470433` |
 | 2026-11-25 | `qwn-chat`: the provider's template option and `QWEN35_CHAT_TEMPLATE` | `builder`, Claude Sonnet 5.5 | `0470433` |
 | 2026-11-25 | `qwn-latency`: the judge call's time and a live turn on the real file | `verifier`, Claude Sonnet 5.5 | `9b1b4c2` |
+| 2026-11-26 | `qwn-agree`: learn against Ollama on the sealed Qwen3.5 set | `builder`, Claude Sonnet 5.5 | `55533ad` |
