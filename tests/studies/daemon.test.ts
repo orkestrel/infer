@@ -134,7 +134,8 @@ describe('a dedicated daemon’s thrown paths', () => {
 		// The child ignores SIGTERM, which is all a POSIX stop sends. A Windows child cannot ignore
 		// taskkill, so while the stop runs SystemRoot names a directory that holds none, and the kill
 		// fails as it does on a host without the utility. The child ends by itself 60 s after it
-		// starts, past the stop's bound, so an unbounded wait resolves and the refusal is ENOENT.
+		// starts, past the stop's bound, so an unbounded wait resolves and the refusal is ENOENT. No
+		// POSIX host has run this case yet, so its SIGTERM branch waits for a Linux or macOS run.
 		const daemon = new StudyGenerationDaemon({
 			executable: process.execPath,
 			arguments: [

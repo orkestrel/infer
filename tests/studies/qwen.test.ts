@@ -7,12 +7,13 @@ import {
 	readStudyDeclaration,
 } from '@orkestrel/study/server'
 import { beforeAll, describe, expect, it } from 'vitest'
-import { readGGUFHeader } from '@src/core'
+import { QWEN35_CHAT_TEMPLATE, readGGUFHeader } from '@src/core'
 import {
 	STUDY_AGREEMENT_QUESTIONS,
 	STUDY_AGREEMENT_STRATA,
 	STUDY_AGREEMENT_UNICODE,
 	STUDY_QWEN_QUESTIONS,
+	STUDY_QWEN_TEMPLATE,
 	STUDY_QWEN_UNICODE,
 	STUDY_SEALED_QUESTIONS,
 	STUDY_SEALED_UNICODE,
@@ -173,9 +174,12 @@ describe('the sealed Qwen3.5 set', () => {
 		expect(prompts.toSorted()).toEqual(STUDY_QWEN_UNICODE.toSorted())
 	})
 
-	it('renders each chat prompt from a fresh question, ending where the assistant starts with thinking off', () => {
+	it('renders each chat prompt from a fresh question with the template learn ships, ending where the assistant starts with thinking off', () => {
 		const { rubric, declaration } = read
 		if (rubric === undefined || declaration === undefined) throw new Error('The set was not read')
+		// The sealed copy stays the set's own, so an edit to the shipped template reddens here before it
+		// could move a later draw.
+		expect(STUDY_QWEN_TEMPLATE).toBe(QWEN35_CHAT_TEMPLATE)
 		const preceding = [...STUDY_AGREEMENT_QUESTIONS, ...STUDY_SEALED_QUESTIONS]
 		expect(new Set(STUDY_QWEN_QUESTIONS).size).toBe(STUDY_QWEN_QUESTIONS.length)
 		expect(STUDY_QWEN_QUESTIONS.filter((question) => preceding.includes(question))).toEqual([])

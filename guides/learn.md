@@ -804,6 +804,10 @@ read a 19-token prompt and answered in 45 tokens before it ended on `<|im_end|>`
 20.11 tokens per second after the first. The first token chunk arrived 287.0 ms after the run
 started, and the whole turn took 2,522.7 ms.
 
+A second solo run on 2026-11-26, with `src/` as `27c63ba` holds it, loaded the file in 4,869.1 ms and
+read a p50 of 499.5 ms at depth 12 (p90 529.2 ms, p99 588.6 ms) and 1,020.6 ms at depth 24 (p90
+1,079.0 ms, p99 1,174.6 ms) over 101 calls each.
+
 At the 128-token limit the file takes 839,918,848 bytes of one memory, under 2³¹, as
 `tests/src/core/helpers.test.ts` pins its layout: 800,881,920 bytes of weights, each matrix kept in
 its `Q8_0` blocks, and 23,347,200 bytes of cache, of which 20,201,472 hold the 18 delta blocks'
@@ -1021,7 +1025,10 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
     readings.
   - **The real file in Chromium.** The browser gates read a tiny Qwen3.5 base, and the 0.8B file in
     a page comes with item 5's page harness.
-- The 450 ms bar for Qwen3.5-0.8B awaits the user's ruling.
+- **The 450 ms bar on Qwen3.5-0.8B.** A judge call on the 0.8B file at the 128-token limit read p50s
+  of 605.6 ms and 499.5 ms at depth 12 on 15 Node workers in two solo runs, past the bar
+  SmolLM2-135M meets, and the service gates report it at depths 12 and 24 with no bar. The bar
+  comes with item 5's speed bar, at the same limit, by the user's ruling of 2026-11-26.
 - **Other ggml formats.** A base loads F32, F16, BF16, `Q5_0`, `Q8_0`, `Q4_K`, and `Q6_K` tensors.
   Every other ggml type (`Q4_0`, `Q4_1`, `Q5_1`, `Q2_K`, `Q3_K`, `Q5_K`, the IQ and TQ families,
   `MXFP4`, and the FP8 types) refuses with the `FORMAT` code, and each comes in when a file the

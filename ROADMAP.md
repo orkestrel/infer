@@ -9,23 +9,23 @@ GGUF files, at full strength on a server and in a browser, each on its own and t
 
 - **4.** Run Qwen3.5's text model, 0.8B first, then 2B and 4B: Gated DeltaNet layers, gated full
   attention with partial rotary, and the `Split` pre-tokenizer
-  (`.orkestrel/learn/research/qwen.md`). It covers decisions
-  and generation from Ollama's files, which hold no vision tower and no multi-token-prediction head;
-  a Hugging Face checkpoint waits for the user's word after learn's completion. Close when
-  learn agrees with Ollama on the same files, `@orkestrel/train` trains and reads a head on this base
-  on both hosts, over rows no hosted model wrote or labelled, and a judge call at the admitted limit
-  meets its latency bar. Two reads wait for rows no hosted model wrote or labelled, after
-  learn and train are complete (`.orkestrel/learn/tenets.md`, "Provenance"; the user, 2026-11-25): a
-  Qwen3.5 decision head against SmolLM2's on a sealed set, and the memory study's formal-record
-  corrections on a fresh sealed study-register set against `tev1`, which SmolLM2's heads missed
-  (`713e0af`). Qwen3.5-0.8B's weights, widened to F32, pass 2³¹ bytes. A probe read on
-  2026-11-20 that the compiled kernels give identical bits up to byte 4,294,966,527 of one 4 GiB
-  shared memory, serially and on 15 threads, in Node and in an isolated page, and that a planted
-  address fault disagrees; make it a test before the first model past 2³¹ bytes runs. It takes item
-  3's deferrals that name it (`guides/learn.md` § Deferred and limits): `BF16` held resident, the
-  4-bit K formats against Ollama on every matrix kind, SmolLM2-360M-Instruct's compressed files, and
-  a look at matching Ollama's AVX2 `Q8_0` activation rounding if its files show item 3's near-tie
-  pattern.
+  (`.orkestrel/learn/research/qwen.md`). It covers decisions and generation from Ollama's files,
+  which hold no vision tower and no multi-token-prediction head; a Hugging Face checkpoint waits for
+  the user's word after learn's completion. Close when learn agrees with Ollama on the same files,
+  and `@orkestrel/train` trains and reads a head on this base on both hosts, over rows no hosted
+  model wrote or labelled. The first chunk, Qwen3.5-0.8B's `q8_0` file, closed on 2026-11-26
+  (`.orkestrel/learn/plan.md`); its judge call at the 128-token limit read p50s of 605.6 ms and
+  499.5 ms at depth 12 on 15 Node workers in two solo runs, and its 450 ms bar moved to item 5 by
+  the user's ruling of that day. The second chunk runs the 2B and 4B files. Two reads wait for rows
+  no hosted model wrote or labelled, after learn and train are complete
+  (`.orkestrel/learn/tenets.md`, "Provenance"; the user, 2026-11-25): a Qwen3.5 decision head
+  against SmolLM2's on a sealed set, and the memory study's formal-record corrections on a fresh
+  sealed study-register set against `tev1`, which SmolLM2's heads missed (`713e0af`). The address
+  test past byte 2³¹ landed ahead of the first chunk, in both kernel integration suites. The second
+  chunk takes item 3's deferrals that name it (`guides/learn.md` § Deferred and limits): `BF16` held
+  resident, the 4-bit K formats against Ollama on every matrix kind, SmolLM2-360M-Instruct's
+  compressed files, and a look at matching Ollama's AVX2 `Q8_0` activation rounding if its files
+  show item 3's near-tie pattern.
 - **5.** Bring each host to full strength, on its own and together:
   - **Browser:** WebGPU kernels in WGSL (TypeGPU waits for the user's word), the base file cached
     through `@orkestrel/indexeddb`, and load and generation progress through `@orkestrel/emitter`.
@@ -42,6 +42,11 @@ GGUF files, at full strength on a server and in a browser, each on its own and t
   - **Item 3's speed deferrals:** the built compressed kernels timed against the F32 kernel at 1 and
     64 tokens (`Q5_0` and `Q6_K` untimed), a speed gate per compressed file, and a real compressed
     file generating in Chromium through the page harness.
+  - **Item 4's latency bar:** a judge call on Qwen3.5-0.8B's `q8_0` file at the 128-token limit
+    within 450 ms at depth 12 on 15 Node workers, where it read p50s of 605.6 ms on 2026-11-25 and
+    499.5 ms on 2026-11-26 (the user's ruling, 2026-11-26). Read the spread over repeated solo runs,
+    with the host's other load recorded and only the model under test loaded, before the bar is held
+    (`.orkestrel/debrief.md` D92).
 
   Close when each host meets its speed bar (on the CPU, within about 3× of Ollama's CPU daemon on the
   same file, set exactly from the item's first reading; in the browser, the GPU path faster than the
@@ -80,7 +85,9 @@ Items 8 onward open on their trigger, not in sequence.
   place of the hand-built one, after a probe proves the two equal on item 2's sealed set. At the next
   `@orkestrel/study` pass, fix the three defects item 2 met: its keyed replay re-verifies the whole
   sealed result for each trial, which is too slow at 336 trials; its loader refuses `worker_threads`;
-  and `@orkestrel/study/server` imports `@orkestrel/agent` statically.
+  and `@orkestrel/study/server` imports `@orkestrel/agent` statically. Item 4 met a fourth: Study runs
+  one trial or all of them, not a resumable group within a time budget, so the Qwen3.5 recording paid
+  one startup per trial (`.orkestrel/debrief.md` D97).
 - **16.** When a second package renders chat templates (likely item 4's Qwen3.5 templates, or
   `@orkestrel/train`'s fine-tuning item), move learn's Jinja subset into `@orkestrel/template`, by the
   user's direction of 2026-11-20. Template becomes a template language in the shape of
