@@ -1,28 +1,34 @@
+import { createAgent } from '@orkestrel/agent'
 import { requireValue } from '@orkestrel/test'
+import { join } from 'node:path'
 import {
 	buildCompletion,
 	computeTopK,
 	createBackbone,
 	createChatTemplate,
+	createLearnProvider,
 	createThreadExecutor,
 	createTokenizer,
 	digestBytes,
 	importBase,
 	joinBytes,
 	MemorySource,
+	QWEN35_CHAT_TEMPLATE,
 	readGGUFHeader,
 } from '@src/core'
-import { createNodeThreadHost } from '@src/server'
+import { createFileSource, createNodeThreadHost } from '@src/server'
 import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildSpeedShape,
 	collectGeneration,
 	computeGenerationParity,
+	createRecordingBackbone,
 	INSTRUCT_360M_GENERATION_CASES,
 	readGenerationSpeed,
 	scanSlowMeasures,
 	SERVICE_MESSAGES,
 	SERVICE_PROMPT,
+	SERVICE_QUESTION,
 	SPEED_PREFILL,
 	SPEED_TOKENS,
 	UNCLEAN_TEXT,
@@ -31,6 +37,8 @@ import {
 	INSTRUCT_360M_BASE_DIGEST,
 	INSTRUCT_360M_ROOT,
 	INSTRUCT_MODELS,
+	QWEN35_DIGEST,
+	QWEN35_ROOT,
 	readCheckpointFiles,
 	readModelFiles,
 	SERVICE_EXECUTORS,
@@ -133,6 +141,81 @@ describe('host identity of greedy and seeded generation on SmolLM2-360M-Instruct
 		expect(reading.generations).toHaveLength(1)
 		expect(reading.generations[0]).not.toStrictEqual([seeded.tokens, seeded.reason])
 	})
+})
+
+// The Qwen3.5 file's live turn: `createAgent` with its default options streams one user turn from a
+// learn provider with the shipped Qwen3.5 template, greedy, through a backbone at its defaults, so
+// the turn's length limit is the backbone's 128-token context. The recording backbone runs every call
+// on that backbone and records the generation's prompt, tokens, and reason. The rate is an
+// observation and holds no bar.
+describe('one user turn on Qwen3.5-0.8B q8_0 through createAgent with default options, over 15 Node workers', () => {
+	it(
+		'answers greedily under the shipped template, its content decoding cleanly and ending on <|im_end|> or at the context limit',
+		{ timeout: 240_000 },
+		async () => {
+			const begun = performance.now()
+			const inner = await createBackbone(await createFileSource(join(QWEN35_ROOT, 'model.gguf')), {
+				executor: createThreadExecutor(createNodeThreadHost({ size: 15 })),
+			})
+			const loaded = performance.now() - begun
+			onTestFinished(() => inner.destroy())
+			expect([inner.digest, inner.strict, inner.limit]).toStrictEqual([QWEN35_DIGEST, false, 128])
+			const { backbone, generations } = createRecordingBackbone(inner)
+			const { tokenizer } = backbone
+			const provider = createLearnProvider({
+				backbone,
+				template: QWEN35_CHAT_TEMPLATE,
+				sampler: { temperature: 0 },
+			})
+			const asked = performance.now()
+			const run = createAgent(provider).stream({ prompt: { content: SERVICE_QUESTION } })
+			const arrivals: Array<readonly [content: string, at: number]> = []
+			for await (const chunk of run.events) {
+				if (chunk.category === 'token') arrivals.push([chunk.content, performance.now()])
+			}
+			const result = await run.result
+			const elapsed = performance.now() - asked
+			const [sent, tokens, reason] = requireValue(
+				generations.calls.at(-1),
+				'the recorded generation',
+			)
+			const [, first] = requireValue(arrivals[0], 'the first token chunk')
+			const [, last] = requireValue(arrivals.at(-1), 'the last token chunk')
+			const rate = ((tokens.length - 1) / (last - first)) * 1000
+			console.info(
+				`createAgent turn on Qwen3.5-0.8B q8_0, greedy: ${JSON.stringify(result.content)}, prompt ${sent.length} tokens, answer ${tokens.length} tokens, ${reason}, usage ${JSON.stringify(result.usage)}; ${rate.toFixed(2)} tokens/s after the first, first token chunk ${(first - asked).toFixed(1)} ms, whole turn ${elapsed.toFixed(1)} ms, load ${loaded.toFixed(1)} ms`,
+			)
+			expect(generations.count).toBe(1)
+			expect(sent).toStrictEqual(
+				tokenizer.encode(
+					`<|im_start|>user\n${SERVICE_QUESTION}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n`,
+				),
+			)
+			expect(arrivals.map(([content]) => content).join('')).toBe(result.content)
+			expect(result.content).toBe(tokenizer.decode(tokens))
+			expect(result.content).not.toMatch(UNCLEAN_TEXT)
+			expect(result.content.trim().length).toBeGreaterThan(0)
+			// The provider sets no token cap, so a reply ends on an end token or at the backbone's limit.
+			expect(['end', 'context']).toContain(reason)
+			expect(reason === 'end' || sent.length + tokens.length === backbone.limit).toBe(true)
+			const completion = tokens.length + (reason === 'end' ? 1 : 0)
+			expect(result.usage).toStrictEqual({
+				prompt: sent.length,
+				completion,
+				total: sent.length + completion,
+			})
+			expect(result.partial).toBe(false)
+			expect(result.stop?.layer).toBe(reason === 'end' ? undefined : 'model')
+			// A reply that ended on an end token ended on `<|im_end|>`: it is the greedy draw that follows.
+			const stop = tokenizer.encode('<|im_end|>')
+			expect(stop).toHaveLength(1)
+			const next =
+				reason === 'end'
+					? Array.from(computeTopK(await backbone.predict([...sent, ...tokens]), 1))
+					: stop
+			expect(next).toStrictEqual(stop)
+		},
+	)
 })
 
 // C25: § Design's speed shape on 15 Node workers, on each Instruct checkpoint in each mode, against

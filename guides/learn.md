@@ -703,10 +703,12 @@ rather than expiring it.
 
 ## Costs and limits
 
-Every figure here is a reading from a recorded run on SmolLM2-135M, whose imported base is
-270,814,720 bytes, except the generation readings, which name SmolLM2-135M-Instruct and
-SmolLM2-360M-Instruct. The P1 and P2 probes are recorded in `eb9eb20`, and the service gates in the run
-behind `5814a8b` (2026-11-20):
+Every figure here is a reading from a recorded run. The judge, load, state-limit, and host
+readings that name no model are SmolLM2-135M's, whose imported base is 270,814,720 bytes. The
+generation readings name SmolLM2-135M-Instruct and SmolLM2-360M-Instruct, and the readings on
+Qwen3.5-0.8B name that model. The P1 and P2 probes are recorded in `eb9eb20`, and the SmolLM2-135M
+service gates in the run behind `5814a8b` (2026-11-20). The following readings are
+SmolLM2-135M's:
 
 - **One judge call** at a 75-token state, depth 18, on 15 Node workers: a median of 73.0 ms over
   21 calls, fastest 71.4 ms and slowest 76.8 ms, in the `5814a8b` service gates.
@@ -768,6 +770,26 @@ The two more Node runs read strict medians of 17.3 and 17.7 tokens per second wi
 8,465.2 ms and 8,099.3 ms, and fast medians of 17.3 and 18.0. The larger base decodes at about half
 the speed of SmolLM2-135M-Instruct, and its prefill takes about twice as long. The service gates bar
 each of its Node measures the same way, at the slowest median of its three Node runs.
+
+Qwen3.5-0.8B reads from Ollama's `qwen3.5:0.8b-q8_0` blob of 811,843,520 bytes, which a backbone
+loads through `createFileSource` with no import step. Its readings come from one solo run on
+2026-11-25, with `src/` as `0470433` holds it, on the same Intel Core i7-10700 under Node 22.23.5:
+15 Node workers, the fast mode, and the 128-token limit. Each judge call reads a state of 128 tokens
+through one yes-or-no head with seeded weights, and depth 24 reads every layer of the text model.
+The following table holds, per depth, the percentiles and the range of 101 calls after two warm
+calls:
+
+| Depth | p50        | p90        | p99        | Fastest    | Slowest    |
+| ----- | ---------- | ---------- | ---------- | ---------- | ---------- |
+| 12    | 605.6 ms   | 723.7 ms   | 822.3 ms   | 552.5 ms   | 924.2 ms   |
+| 24    | 1,120.0 ms | 1,257.4 ms | 1,570.1 ms | 1,099.4 ms | 1,589.5 ms |
+
+In the same run, loading the file onto 15 Node workers took 5,137.8 ms ahead of the judge calls and
+4,990.6 ms ahead of the generation, each after the service readiness setup had read the file. One
+user turn through `createAgent` over a learn provider with `QWEN35_CHAT_TEMPLATE`, decoding greedily,
+read a 19-token prompt and answered in 45 tokens before it ended on `<|im_end|>`. It generated
+20.11 tokens per second after the first. The first token chunk arrived 287.0 ms after the run
+started, and the whole turn took 2,522.7 ms.
 
 Node and Chromium agree bit for bit in the strict mode, which uses no relaxed SIMD operation and
 no host exponential. The P2 probe read 500 of 500 rows bit-identical with zero flipped decisions in

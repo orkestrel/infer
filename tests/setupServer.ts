@@ -225,6 +225,24 @@ export const OLLAMA_MODELS: readonly RegistryFile[] = Object.freeze(
 	}),
 )
 
+/** Holds the git-ignored directory of Ollama's `qwen3.5:0.8b-q8_0` model blob, saved as `model.gguf`. */
+export const QWEN35_ROOT = join(WORKSPACE_ROOT, 'tmp', 'ref', 'qwen35')
+
+/**
+ * Holds the SHA-256 of that 811,843,520-byte blob, which Ollama's registry names it by and a
+ * backbone that loads the file reports as its digest.
+ */
+export const QWEN35_DIGEST = '889ea3b9143cdc32146c7d530ce5f3d452ec18069086f6f4167ce9ae72a9691f'
+
+/** Pins Ollama's `qwen3.5:0.8b-q8_0` blob, the Qwen3.5 file the service project reads. */
+export const QWEN35_PIN: ModelPin = Object.freeze({
+	name: 'qwen3.5:0.8b-q8_0',
+	revision: `sha256-${QWEN35_DIGEST.slice(0, 12)}`,
+	root: QWEN35_ROOT,
+	files: Object.freeze(['model.gguf']),
+	digests: new Map([['model.gguf', QWEN35_DIGEST]]),
+})
+
 /** Holds the share of a recorded speed below which a service reading fails, per the plan's § Design. */
 export const SPEED_FLOOR = 0.8
 
