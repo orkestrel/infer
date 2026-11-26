@@ -15,7 +15,7 @@ The live campaign is `ROADMAP.md` item 4's second chunk, Qwen3.5's 2B and 4B fil
 | `research/outside.md` | methods, judges, datasets with licences, provider terms quoted, cleaning practice, and what to leave out |
 | `research/qwen.md` | Qwen3.5's files, metadata, tensors, forward, states, memory, tokenizer, template, and gaps against learn, read for `ROADMAP.md` item 4 |
 | `research/qwen-agreement/` | the six scripts that drew, recorded, rendered, and read item 4's sealed agreement set, kept unchanged with their digests so its committed replay and rows can be regenerated |
-| `research/train-reading/` | the protocol, seal, row generator, and result of train's one reading on Qwen3.5-0.8B, copied from train's ignored probe folder; `research/qwen.md` § 13 reads them |
+| `research/train-reading/` | the protocol, seal, row generator, and result of train's one reading on Qwen3.5-0.8B, and the scripts that sealed the rows, embedded them, fitted and scored the heads, and read the hosts, each copied unchanged from train's ignored probe folder to run from it again; `research/qwen.md` § 13 reads them |
 | `research/template.md` | the fleet survey for an enriched `@orkestrel/template`, read for `ROADMAP.md` item 16 |
 
 Items 2's, 3's, and 4's first-chunk debriefs are `.orkestrel/debrief.md`, beside this folder, until their scaffold rows land. Item 3's closed plan and ledger are in git at the tag `item-3-closed`, and item 4's first chunk's at `item-4-first-chunk-closed`.
