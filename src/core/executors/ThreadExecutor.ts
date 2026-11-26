@@ -20,13 +20,14 @@ import {
 import { LearnError } from '../errors.js'
 import {
 	buildAttendArguments,
+	buildConvolveArguments,
 	buildGateArguments,
 	buildMultiplyArguments,
+	buildRecurArguments,
 	checkCount,
 	checkIsolation,
 	checkSignal,
 	checkStart,
-	computeChannels,
 	computeShare,
 	renderMultiplyExport,
 	requireKernel,
@@ -39,16 +40,16 @@ import { Kernel } from '../kernels/Kernel.js'
  * @remarks
  * The executor owns its host: `start` starts the host's workers on `KERNEL_PROGRAM` with the context
  * and a control buffer the executor holds, and `destroy` stops them and destroys the host. Each `multiply` hands every
- * worker a share of whole two-row bands of weight rows, each `attend` a share of the items, and each
- * `gate` a share of whole runs of `MEMORY_ALIGNMENT` elements, then blocks the calling thread
+ * worker a share of whole two-row bands of weight rows, each `attend` a share of the items, each
+ * `gate` a share of whole runs of `MEMORY_ALIGNMENT` elements, each `convolve` a share of whole runs
+ * of `MEMORY_ALIGNMENT` channels, and each `recur` a share of whole value heads, so each value head
+ * runs whole on one worker, then blocks the calling thread
  * through the host's `wait` until every share is done. A call fails with the `THREAD` code when not
  * every worker is running, when its shares miss `THREAD_TIMEOUT`, and when a worker fails after the
  * start, before or during the call, a share that throws on its worker included: the host's `wait`
  * reports that failure with the worker in `context.worker` and, when the worker raised, the error's
  * name and message in `context.name` and `context.message`. Then destroy the executor. A context with no compiled module runs the
- * TypeScript reference kernels on the calling thread and starts no worker. A delta block's
- * `convolve` and `recur` run their TypeScript references on the calling thread either way, sharing
- * nothing with the workers. Construction refuses a
+ * TypeScript reference kernels on the calling thread and starts no worker. Construction refuses a
  * host without `SharedArrayBuffer` with the `HOST` code, and `start` refuses a compiled module over
  * an unshared memory with the `ARGUMENT` code. A second `start` throws with the `ARGUMENT` code;
  * after a failed start, destroy the executor.
@@ -164,26 +165,31 @@ export class ThreadExecutor implements ExecutorInterface {
 	}
 
 	/**
-	 * Runs a delta block's causal convolution over every channel on the calling thread.
+	 * Runs a delta block's causal convolution, one share of whole runs of channels per worker, and
+	 * returns when every share is done.
 	 *
 	 * @param command - The convolution to run
 	 */
 	convolve(command: ConvolveCommand): void {
 		const kernel = requireKernel(this.#kernel, this.#destroyed)
-		const { delta } = kernel.context.architecture
-		// TODO: [Qwen3.5 kernels] Dispatch the convolve opcode to the workers once the module exports it.
-		kernel.convolve(command, 0, delta === undefined ? 0 : computeChannels(delta))
+		const values = buildConvolveArguments(kernel.context, command)
+		const [, , , , channels] = values
+		if (kernel.context.module === undefined) kernel.convolve(command, 0, channels)
+		else this.#dispatch(THREAD_OPCODES.convolve, values, channels, MEMORY_ALIGNMENT)
 	}
 
 	/**
-	 * Runs the gated delta rule over every value head on the calling thread.
+	 * Runs the gated delta rule, one share of whole value heads per worker, and returns when every
+	 * share is done.
 	 *
 	 * @param command - The pass to run
 	 */
 	recur(command: RecurCommand): void {
 		const kernel = requireKernel(this.#kernel, this.#destroyed)
-		// TODO: [Qwen3.5 kernels] Dispatch the recur opcode to the workers once the module exports it.
-		kernel.recur(command, 0, kernel.context.architecture.delta?.values ?? 0)
+		const values = buildRecurArguments(kernel.context, command)
+		const [, , , , , heads] = values
+		if (kernel.context.module === undefined) kernel.recur(command, 0, heads)
+		else this.#dispatch(THREAD_OPCODES.recur, values, heads, 1)
 	}
 
 	/** Stops every worker and destroys the host; a second call does nothing. */

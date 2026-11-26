@@ -72,15 +72,51 @@ describe('ThreadExecutor', () => {
 		await executor.destroy()
 	})
 
-	it("runs a delta block's convolution and delta rule on the calling thread beside a compiled module, dispatching to no worker", async () => {
-		const delta = requireValue(TINY_HYBRID_ARCHITECTURE.delta, 'the tiny hybrid delta blocks')
+	it("dispatches a delta block's convolution and delta rule beside a compiled module, refusing them while not every worker is running", async () => {
 		const weight = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, 8).weights
 		const context = createContext({
 			architecture: TINY_HYBRID_ARCHITECTURE,
 			limit: 8,
 			shared: true,
 		})
+		const before = readRegion(
+			context.memory,
+			0,
+			computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, 8).quantized / 4,
+		)
 		const executor = new ThreadExecutor(createInertHost(2).host)
+		await executor.start(context)
+		expect(captureError(() => executor.convolve({ layer: 0, weight, count: 3 }))).toMatchObject({
+			code: 'THREAD',
+			context: { ready: 0, size: 2 },
+		})
+		expect(captureError(() => executor.recur({ layer: 0, count: 3 }))).toMatchObject({
+			code: 'THREAD',
+			context: { ready: 0, size: 2 },
+		})
+		expect(matchesBits(readRegion(context.memory, 0, before.length), before)).toBe(true)
+		expect(captureError(() => executor.recur({ layer: 3, count: 3 }))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		await executor.destroy()
+		expect(captureError(() => executor.recur({ layer: 0, count: 3 }))).toMatchObject({
+			code: 'DESTROYED',
+		})
+		expect(captureError(() => executor.convolve({ layer: 0, weight, count: 3 }))).toMatchObject({
+			code: 'DESTROYED',
+		})
+	})
+
+	it("runs a delta block's convolution and delta rule on the calling thread when the context carries no module", async () => {
+		const delta = requireValue(TINY_HYBRID_ARCHITECTURE.delta, 'the tiny hybrid delta blocks')
+		const weight = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, 8).weights
+		const fixture = createInertHost(2)
+		const context = createContext({
+			architecture: TINY_HYBRID_ARCHITECTURE,
+			limit: 8,
+			compiled: false,
+		})
+		const executor = new ThreadExecutor(fixture.host)
 		await executor.start(context)
 		executor.convolve({ layer: 0, weight, count: 3 })
 		executor.recur({ layer: 0, count: 3 })
@@ -93,17 +129,11 @@ describe('ThreadExecutor', () => {
 		kernel.convolve({ layer: 0, weight, count: 3 }, 0, computeChannels(delta))
 		kernel.recur({ layer: 0, count: 3 }, 0, delta.values)
 		const end = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, 8).quantized / 4
+		expect(fixture.starts.count).toBe(0)
 		expect(matchesBits(readRegion(context.memory, 0, end), readRegion(direct.memory, 0, end))).toBe(
 			true,
 		)
-		expect(captureError(() => executor.multiply(MULTIPLY))).toMatchObject({ code: 'THREAD' })
 		await executor.destroy()
-		expect(captureError(() => executor.recur({ layer: 0, count: 3 }))).toMatchObject({
-			code: 'DESTROYED',
-		})
-		expect(captureError(() => executor.convolve({ layer: 0, weight, count: 3 }))).toMatchObject({
-			code: 'DESTROYED',
-		})
 	})
 
 	it('refuses a compiled module over an unshared memory before starting the host', async () => {

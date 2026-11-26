@@ -184,6 +184,8 @@ import { captureError, createRecorder, requireValue, waitForDelay } from '@orkes
 import { isRecord, parseJSON } from '@orkestrel/contract'
 import {
 	buildTinyHybridBase,
+	buildTinyHybridChatBase,
+	TINY_HYBRID_CHAT_TEMPLATE,
 	computeHybridLogits,
 	computeLaneDot,
 	convolveHybridColumns,
@@ -1724,6 +1726,29 @@ describe('setup provider fixtures', () => {
 		} finally {
 			await backbone.destroy()
 		}
+	})
+})
+
+describe('setup tiny hybrid chat base', () => {
+	it('builds the tiny hybrid shape over 266 tokens, with the chat markers as control tokens and a chat template learn refuses', () => {
+		const base = buildTinyHybridChatBase()
+		const header = readGGUFHeader(base)
+		expect(buildTinyHybridChatBase()).toStrictEqual(base)
+		expect(readArchitecture(header.metadata)).toStrictEqual({
+			...TINY_HYBRID_ARCHITECTURE,
+			vocabulary: 266,
+		})
+		const tokenizer = createTokenizer(header.metadata)
+		expect(tokenizer.encode('<|im_start|><|im_end|>')).toStrictEqual([264, 265])
+		expect([tokenizer.begin, tokenizer.end, tokenizer.ends]).toStrictEqual([
+			undefined,
+			265,
+			[0, 265],
+		])
+		expect(tokenizer.template).toBe(TINY_HYBRID_CHAT_TEMPLATE)
+		expect(
+			captureError(() => createChatTemplate({ source: TINY_HYBRID_CHAT_TEMPLATE })),
+		).toMatchObject({ code: 'FORMAT' })
 	})
 })
 

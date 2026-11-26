@@ -11,7 +11,14 @@ import {
 } from '@src/core'
 import { createWebThreadHost } from '@src/browser'
 import { describe, expect, it } from 'vitest'
-import { computeRelativeError, matchesBits, readRegion, writeRandomBlocks } from '../../../setup.js'
+import {
+	computeRelativeError,
+	createContext,
+	DELTA_CASES,
+	matchesBits,
+	readRegion,
+	writeRandomBlocks,
+} from '../../../setup.js'
 
 const SHAPE = {
 	family: 'llama',
@@ -38,6 +45,50 @@ const [ROWS, COLUMNS, COUNT] = [67, 256, 37]
 const PASS = { count: 5, past: 302 }
 const HALF = 2 ** 31
 const WHOLE = 2 ** 32
+
+// The delta kernels in this cross-origin isolated page: the cases
+// `tests/src/server/kernels/integration.test.ts` states, on the page's serial executor and through
+// KERNEL_PROGRAM on two and on three Web Workers.
+describe('the delta kernels serially and on Web Workers, in Chromium', { timeout: 60_000 }, () => {
+	for (const strict of [true, false]) {
+		for (const { name, architecture, limit, layer, count } of DELTA_CASES) {
+			it(`writes the references' bits serially and on two and three workers, at ${name}, strict ${strict}`, async () => {
+				const layout = computeMemoryLayout(architecture, limit)
+				const end = layout.quantized / 4
+				const convolution = { layer, weight: layout.weights, count }
+				const pass = { layer, count }
+				const reference = createContext({ architecture, limit, strict, compiled: false })
+				const plain = createSerialExecutor()
+				await plain.start(reference)
+				plain.convolve(convolution)
+				plain.recur(pass)
+				await plain.destroy()
+				const expected = readRegion(reference.memory, 0, end)
+				const readings: Array<readonly [size: number, matched: boolean]> = []
+				for (const size of [0, 2, 3]) {
+					const context = createContext({ architecture, limit, strict, shared: true })
+					const executor =
+						size === 0
+							? createSerialExecutor()
+							: createThreadExecutor(createWebThreadHost({ size }))
+					try {
+						await executor.start(context)
+						executor.convolve(convolution)
+						executor.recur(pass)
+					} finally {
+						await executor.destroy()
+					}
+					readings.push([size, matchesBits(readRegion(context.memory, 0, end), expected)])
+				}
+				expect(readings).toStrictEqual([
+					[0, true],
+					[2, true],
+					[3, true],
+				])
+			})
+		}
+	}
+})
 
 // The kernels' addresses, in this cross-origin isolated page: the commands
 // `tests/src/server/kernels/integration.test.ts` states, on the page's serial executor and through

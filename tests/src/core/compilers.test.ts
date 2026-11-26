@@ -2,13 +2,22 @@ import { captureError, requireValue } from '@orkestrel/test'
 import {
 	ACTIVATION_FORMATS,
 	buildAttendArguments,
+	buildConvolveArguments,
 	buildGateArguments,
 	buildKernel,
 	buildMultiplyArguments,
 	buildQuantizeArguments,
+	buildRecurArguments,
 	computeActivationBytes,
+	computeChannels,
+	computeDeltaProjection,
+	computeMemoryLayout,
+	convolveRows,
 	emitBlockMultiply,
+	emitConvolve,
 	emitMultiply,
+	emitRecur,
+	recurRows,
 	emitQ4_KBlock,
 	emitQ5_0Block,
 	emitQ6_KBlock,
@@ -67,6 +76,7 @@ import {
 	BLOCK_REFERENCES,
 	BLOCK_TOLERANCE,
 	createBlockContext,
+	DELTA_CASES,
 	TEST_MULTIPLY,
 } from '../../setup.js'
 
@@ -86,6 +96,7 @@ describe('compileKernel', () => {
 				)
 				expect(exports.toSorted()).toStrictEqual([
 					'attend',
+					'convolve',
 					'exponentiate',
 					'gate',
 					'multiply',
@@ -95,6 +106,7 @@ describe('compileKernel', () => {
 					'multiplyQ8_0',
 					'quantizeQ8_0',
 					'quantizeQ8_K',
+					'recur',
 				])
 				expect(imports).toStrictEqual(
 					strict ? ['env.memory:memory'] : ['env.memory:memory', 'env.exp:function'],
@@ -428,7 +440,7 @@ describe('the block multiplies against their TypeScript references', () => {
 		])
 	})
 
-	it('validates both builds and finds no relaxed instruction in a strict build or a block body, while the fast multiply carries one', () => {
+	it('validates both builds and finds no relaxed instruction in a strict build, a block body, the convolution, or the delta rule, while the fast multiply carries one', () => {
 		const bodies = [
 			['strict shared', buildKernel(true, true)],
 			['strict private', buildKernel(true, false)],
@@ -438,6 +450,9 @@ describe('the block multiplies against their TypeScript references', () => {
 			['Q6_K', emitBlockMultiply(GGUF_BLOCKS.Q6_K, 276, emitQ6_KBlock)],
 			['quantize Q8_0', emitQuantize(32, 36, emitQ8_0Quantize())],
 			['quantize Q8_K', emitQuantize(256, 276, emitQ8_KQuantize())],
+			['strict convolution', emitConvolve(true)],
+			['fast convolution', emitConvolve(false)],
+			['delta rule', emitRecur()],
 			['fast multiply', emitMultiply(false)],
 		] as const
 		expect(WebAssembly.validate(buildKernel(true, true))).toBe(true)
@@ -584,6 +599,121 @@ describe('the WebAssembly gate against the TypeScript reference', () => {
 		expect(matchesBits(after.subarray(0, 100), before.subarray(0, 100))).toBe(true)
 		expect(matchesBits(after.subarray(300), before.subarray(300))).toBe(true)
 		expect(matchesBits(after.subarray(100, 300), before.subarray(100, 300))).toBe(false)
+	})
+})
+
+// Each arm runs the module's export over its own memory, filled from one seed, and is read against
+// `convolveRows` or `recurRows` over another such memory: everything below the quantized region,
+// the cache and the activations, bit for bit.
+describe('the WebAssembly convolution and delta rule against their TypeScript references', () => {
+	for (const strict of [true, false]) {
+		for (const { name, architecture, limit, layer, count, channels, heads } of DELTA_CASES) {
+			const layout = computeMemoryLayout(architecture, limit)
+			const end = layout.quantized / 4
+			const delta = requireValue(architecture.delta, 'a delta shape')
+			const convolution = { layer, weight: layout.weights, count }
+			const pass = { layer, count }
+
+			it(`convolves to the reference's bits whole and on two share splits, at ${name}, strict ${strict}`, () => {
+				const reference = createContext({ architecture, limit, strict, compiled: false })
+				const untouched = readRegion(reference.memory, 0, end)
+				const values = buildConvolveArguments(reference, convolution)
+				convolveRows(reference.memory, strict, ...values, 0, computeChannels(delta))
+				const expected = readRegion(reference.memory, 0, end)
+				expect(matchesBits(expected, untouched)).toBe(false)
+				for (const bounds of [[0, computeChannels(delta)], ...channels]) {
+					const context = createContext({ architecture, limit, strict })
+					const instance = new WebAssembly.Instance(requireValue(context.module), {
+						env: { memory: context.memory, exp: Math.exp },
+					})
+					for (const [index, stop] of bounds.slice(1).entries()) {
+						readExport(instance, 'convolve')(...values, bounds[index], stop)
+					}
+					expect(matchesBits(readRegion(context.memory, 0, end), expected)).toBe(true)
+				}
+			})
+
+			it(`runs the delta rule to the reference's bits whole and on two share splits, at ${name}, strict ${strict}`, () => {
+				const reference = createContext({ architecture, limit, strict, compiled: false })
+				const untouched = readRegion(reference.memory, 0, end)
+				const values = buildRecurArguments(reference, pass)
+				recurRows(reference.memory, ...values, 0, delta.values)
+				const expected = readRegion(reference.memory, 0, end)
+				expect(matchesBits(expected, untouched)).toBe(false)
+				expect(expected.every(Number.isFinite)).toBe(true)
+				for (const bounds of [[0, delta.values], ...heads]) {
+					const context = createContext({ architecture, limit, strict })
+					const instance = new WebAssembly.Instance(requireValue(context.module), {
+						env: { memory: context.memory, exp: Math.exp },
+					})
+					for (const [index, stop] of bounds.slice(1).entries()) {
+						readExport(instance, 'recur')(...values, bounds[index], stop)
+					}
+					expect(matchesBits(readRegion(context.memory, 0, end), expected)).toBe(true)
+				}
+			})
+
+			it(`disagrees with the reference's rows when the convolution reads its window one channel late, at ${name}, strict ${strict}`, () => {
+				const reference = createContext({ architecture, limit, strict, compiled: false })
+				const values = buildConvolveArguments(reference, convolution)
+				convolveRows(reference.memory, strict, ...values, 0, computeChannels(delta))
+				const context = createContext({ architecture, limit, strict })
+				const instance = new WebAssembly.Instance(requireValue(context.module), {
+					env: { memory: context.memory, exp: Math.exp },
+				})
+				const late = values.with(1, values[1] + 4)
+				readExport(instance, 'convolve')(...late, 0, computeChannels(delta))
+				const rows = layout.activations + layout.projected
+				const length = count * computeDeltaProjection(delta)
+				expect(
+					matchesBits(
+						readRegion(context.memory, rows, length),
+						readRegion(reference.memory, rows, length),
+					),
+				).toBe(false)
+			})
+
+			it(`disagrees with the reference's output rows when the delta rule reads its matrices one element late, at ${name}, strict ${strict}`, () => {
+				const reference = createContext({ architecture, limit, strict, compiled: false })
+				const values = buildRecurArguments(reference, pass)
+				recurRows(reference.memory, ...values, 0, delta.values)
+				const context = createContext({ architecture, limit, strict })
+				const instance = new WebAssembly.Instance(requireValue(context.module), {
+					env: { memory: context.memory, exp: Math.exp },
+				})
+				readExport(instance, 'recur')(...values.with(1, values[1] + 4), 0, delta.values)
+				const output = layout.activations + layout.gated
+				const length = count * 2 * delta.values * delta.head
+				expect(
+					matchesBits(
+						readRegion(context.memory, output, length),
+						readRegion(reference.memory, output, length),
+					),
+				).toBe(false)
+			})
+		}
+	}
+
+	it('runs the exports through a kernel whose context carries a module, to the bits of one without', () => {
+		for (const strict of [true, false]) {
+			for (const { architecture, limit, layer, count } of DELTA_CASES) {
+				const layout = computeMemoryLayout(architecture, limit)
+				const delta = requireValue(architecture.delta, 'a delta shape')
+				const contexts = [
+					createContext({ architecture, limit, strict }),
+					createContext({ architecture, limit, strict, compiled: false }),
+				]
+				for (const context of contexts) {
+					const kernel = new Kernel(context)
+					kernel.convolve({ layer, weight: layout.weights, count }, 0, computeChannels(delta))
+					kernel.recur({ layer, count }, 0, delta.values)
+				}
+				const [compiled, plain] = contexts.map((context) =>
+					readRegion(context.memory, 0, layout.quantized / 4),
+				)
+				expect(matchesBits(requireValue(compiled), requireValue(plain))).toBe(true)
+			}
+		}
 	})
 })
 

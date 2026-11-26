@@ -41,9 +41,9 @@ import {
  * The kernel instantiates the context's module over its memory when the context carries one, and
  * otherwise runs the TypeScript reference kernels: `multiplyRows` for `F32` weights,
  * `multiplyBlockRows` over each block format's reference for the others, `quantizeQ8_0Row` and
- * `quantizeQ8_KRow`, `attendRows`, and `gateRows`. The block references write the bits the module
- * writes. A delta block's convolution and delta rule run their TypeScript references,
- * `convolveRows` and `recurRows`, whether or not the context carries a module. A multiply whose `ACTIVATION_FORMATS` format quantizes reads the rows `quantize` wrote, so
+ * `quantizeQ8_KRow`, `attendRows`, `gateRows`, `convolveRows`, and `recurRows`. The block
+ * references, the gate's, the convolution's, and the delta rule's write the bits the module writes.
+ * A multiply whose `ACTIVATION_FORMATS` format quantizes reads the rows `quantize` wrote, so
  * call `quantize` with the command before its shares. Construction refuses a context the kernels
  * cannot run with the `ARGUMENT` code, as `checkContext` states, and a module that does not link to
  * the memory with the same code. Each call refuses a command the memory cannot hold, and a share
@@ -170,7 +170,7 @@ export class Kernel {
 	}
 
 	/**
-	 * Runs a delta block's causal convolution over channels `[start, end)`, through `convolveRows`.
+	 * Runs a delta block's causal convolution over channels `[start, end)`.
 	 *
 	 * @param command - The convolution to run
 	 * @param start - The share's first channel
@@ -179,12 +179,13 @@ export class Kernel {
 	convolve(command: ConvolveCommand, start: number, end: number): void {
 		const values = buildConvolveArguments(this.#context, command)
 		checkShare(start, end, values[4])
-		// TODO: [Qwen3.5 kernels] Run the module's convolve export once it carries one.
-		convolveRows(this.#context.memory, this.#context.strict, ...values, start, end)
+		if (this.#instance === undefined) {
+			convolveRows(this.#context.memory, this.#context.strict, ...values, start, end)
+		} else readExport(this.#instance, 'convolve')(...values, start, end)
 	}
 
 	/**
-	 * Runs the gated delta rule over value heads `[start, end)`, through `recurRows`.
+	 * Runs the gated delta rule over value heads `[start, end)`.
 	 *
 	 * @param command - The pass to run
 	 * @param start - The share's first value head
@@ -193,8 +194,8 @@ export class Kernel {
 	recur(command: RecurCommand, start: number, end: number): void {
 		const values = buildRecurArguments(this.#context, command)
 		checkShare(start, end, values[5])
-		// TODO: [Qwen3.5 kernels] Run the module's recur export once it carries one.
-		recurRows(this.#context.memory, ...values, start, end)
+		if (this.#instance === undefined) recurRows(this.#context.memory, ...values, start, end)
+		else readExport(this.#instance, 'recur')(...values, start, end)
 	}
 
 	#instantiate(module: WebAssembly.Module): WebAssembly.Instance {

@@ -3,6 +3,7 @@ import { createAgent, isProviderAbortError } from '@orkestrel/agent'
 import { captureError } from '@orkestrel/test'
 import {
 	createBackbone,
+	createLearnProvider,
 	createSampler,
 	GGUF_KEYS,
 	isLearnError,
@@ -10,6 +11,7 @@ import {
 	LEARN_PROVIDER_NAME,
 	LearnProvider,
 	MemorySource,
+	QWEN35_CHAT_TEMPLATE,
 	SerialExecutor,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
@@ -17,21 +19,29 @@ import {
 	buildProviderChatBase,
 	buildTinyBase,
 	buildTinyChatBase,
+	buildTinyHybridChatBase,
 	collectGeneration,
 	collectProviderStream,
 	createRecordingExecutor,
 	GENERATION_CHAT_PROMPT,
+	HYBRID_CHAT_LIMIT,
+	HYBRID_CHAT_PROMPT,
+	HYBRID_CHAT_REPLY,
+	HYBRID_CHAT_SAMPLINGS,
 	PROVIDER_ADMISSIONS,
 	PROVIDER_CASES,
 	PROVIDER_MESSAGES,
 	PROVIDER_REFUSALS,
 	PROVIDER_STREAMS,
 	TINY_ARCHITECTURE,
+	TINY_HYBRID_ARCHITECTURE,
 } from '../../../setup.js'
 
 const CHAT = buildTinyChatBase()
+const HYBRID_CHAT = buildTinyHybridChatBase()
 const SIGNAL = new AbortController().signal
 const BLOCKS = 4 * TINY_ARCHITECTURE.layers
+const HYBRID_BLOCKS = 4 * TINY_HYBRID_ARCHITECTURE.layers
 
 describe('LearnProvider', () => {
 	it.each(PROVIDER_STREAMS)(
@@ -368,6 +378,138 @@ describe('LearnProvider', () => {
 			'ARGUMENT',
 			{ limit: 0, stop: [0, 2] },
 		])
+	})
+
+	it.each(HYBRID_CHAT_SAMPLINGS)(
+		'answers one user turn through createAgent on the tiny hybrid chat base under its template option, %s',
+		async (_name, options) => {
+			const recording = createRecordingExecutor(new SerialExecutor())
+			const backbone = await createBackbone(new MemorySource(HYBRID_CHAT), {
+				executor: recording.executor,
+				strict: true,
+				limit: HYBRID_CHAT_LIMIT,
+			})
+			onTestFinished(() => backbone.destroy())
+			const provider = createLearnProvider({ backbone, template: QWEN35_CHAT_TEMPLATE, ...options })
+			const run = createAgent(provider).stream({ prompt: { content: 'hi' } })
+			const chunks: AgentChunk[] = []
+			for await (const chunk of run.events) chunks.push(chunk)
+			const result = await run.result
+			const tokens = chunks.flatMap((chunk) => (chunk.category === 'token' ? [chunk.content] : []))
+			const usages = chunks.flatMap((chunk) => (chunk.category === 'usage' ? [chunk.usage] : []))
+			const prompt = backbone.tokenizer.encode(HYBRID_CHAT_PROMPT).length
+			const forwards = recording.multiplies.count / (HYBRID_BLOCKS + 1)
+			expect(recording.multiplies.calls[0]?.[0].count).toBe(prompt)
+			expect(forwards).toBeGreaterThan(0)
+			expect(tokens.join('')).toBe(result.content)
+			expect(result.partial).toBe(false)
+			expect(result.usage).toStrictEqual({
+				prompt,
+				completion: forwards,
+				total: prompt + forwards,
+			})
+			expect(usages).toStrictEqual([result.usage])
+		},
+	)
+
+	it('writes the committed greedy reply on the tiny hybrid chat base, which the backbone alone writes', async () => {
+		const backbone = await createBackbone(new MemorySource(HYBRID_CHAT), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: HYBRID_CHAT_LIMIT,
+		})
+		onTestFinished(() => backbone.destroy())
+		const provider = new LearnProvider({
+			backbone,
+			template: QWEN35_CHAT_TEMPLATE,
+			sampler: { temperature: 0 },
+			limit: 8,
+		})
+		const [deltas, result] = await collectProviderStream(provider.stream(PROVIDER_MESSAGES, SIGNAL))
+		const [generated] = await collectGeneration(
+			backbone.generate(backbone.tokenizer.encode(HYBRID_CHAT_PROMPT), { limit: 8 }),
+		)
+		expect(deltas.length).toBeGreaterThan(1)
+		expect(deltas.map((delta) => delta.text).join('')).toBe(result.content)
+		expect(result.content).toBe(backbone.tokenizer.decode(generated))
+		expect(result).toStrictEqual(HYBRID_CHAT_REPLY)
+	})
+
+	it("renders its template option in place of the base file's, whether that template is admitted, refused, or absent", async () => {
+		const options = { executor: new SerialExecutor(), strict: true, limit: HYBRID_CHAT_LIMIT }
+		const admitted = await createBackbone(new MemorySource(CHAT), options)
+		onTestFinished(() => admitted.destroy())
+		const refused = await createBackbone(new MemorySource(HYBRID_CHAT), {
+			...options,
+			executor: new SerialExecutor(),
+		})
+		onTestFinished(() => refused.destroy())
+		const absent = await createBackbone(new MemorySource(buildTinyBase()), {
+			...options,
+			executor: new SerialExecutor(),
+		})
+		onTestFinished(() => absent.destroy())
+		expect(captureError(() => new LearnProvider({ backbone: refused }))).toMatchObject({
+			code: 'FORMAT',
+		})
+		expect(captureError(() => new LearnProvider({ backbone: absent }))).toMatchObject({
+			code: 'FORMAT',
+			context: { digest: absent.digest },
+		})
+		for (const backbone of [admitted, refused, absent]) {
+			const provider = new LearnProvider({
+				backbone,
+				template: QWEN35_CHAT_TEMPLATE,
+				sampler: { temperature: 0 },
+				limit: 1,
+			})
+			const result = await provider.generate(PROVIDER_MESSAGES, SIGNAL)
+			expect(result.usage?.prompt).toBe(backbone.tokenizer.encode(HYBRID_CHAT_PROMPT).length)
+		}
+		const written = new LearnProvider({
+			backbone: admitted,
+			template: '{% for message in messages %}{{ message.content }}{% endfor %}',
+			limit: 1,
+		})
+		expect((await written.generate(PROVIDER_MESSAGES, SIGNAL)).usage?.prompt).toBe(
+			admitted.tokenizer.encode('hi').length,
+		)
+		const markers = new LearnProvider({
+			backbone: admitted,
+			template: '{{ bos_token }}{{ eos_token }}',
+			limit: 1,
+		})
+		expect((await markers.generate(PROVIDER_MESSAGES, SIGNAL)).usage?.prompt).toBe(2)
+	})
+
+	it('refuses a template option the subset refuses with FORMAT, and one that is not a string with ARGUMENT', async () => {
+		const backbone = await createBackbone(new MemorySource(CHAT), {
+			executor: new SerialExecutor(),
+			limit: 32,
+		})
+		onTestFinished(() => backbone.destroy())
+		expect(
+			captureError(() => new LearnProvider({ backbone, template: '{{ messages | tojson }}' })),
+		).toMatchObject({ code: 'FORMAT', context: { feature: 'tojson' } })
+		for (const given of [null, 7]) {
+			const options = { backbone }
+			Reflect.set(options, 'template', given)
+			expect(captureError(() => new LearnProvider(options))).toMatchObject({ code: 'ARGUMENT' })
+		}
+	})
+
+	it('refuses a think of true under a template option before any forward', async () => {
+		const recording = createRecordingExecutor(new SerialExecutor())
+		const backbone = await createBackbone(new MemorySource(HYBRID_CHAT), {
+			executor: recording.executor,
+			limit: HYBRID_CHAT_LIMIT,
+		})
+		onTestFinished(() => backbone.destroy())
+		const provider = new LearnProvider({ backbone, template: QWEN35_CHAT_TEMPLATE })
+		await expect(
+			provider.generate(PROVIDER_MESSAGES, SIGNAL, undefined, { think: true }),
+		).rejects.toMatchObject({ code: 'ARGUMENT', context: { think: true } })
+		expect(recording.multiplies.count).toBe(0)
 	})
 
 	it('rejects a prompt that fills the backbone limit and a call on a destroyed backbone with their learn errors', async () => {

@@ -133,6 +133,7 @@ import {
 	END_TOKEN_NAMES,
 	UTF8_ENCODER,
 	ATTEND_LOCALS,
+	CONVOLVE_LOCALS,
 	EXPONENTIAL_LARGEST,
 	EXPONENTIAL_LN2_HIGH,
 	EXPONENTIAL_LN2_LOW,
@@ -146,6 +147,7 @@ import {
 	EXPONENTIAL_TAYLOR,
 	EXPONENTIAL_UNDERFLOW,
 	GATE_LOCALS,
+	RECUR_LOCALS,
 	KERNEL_BAND,
 	KERNEL_GROUP,
 	KERNEL_PAGES,
@@ -6282,8 +6284,424 @@ export function emitGate(strict: boolean): readonly number[] {
 }
 
 /**
- * Builds the bytes of the kernel module, whose `multiply`, `attend`, `gate`, and `exponentiate`
- * exports run over the memory the module imports.
+ * Emits the whole body of the kernel's `convolve` function, length-prefixed.
+ *
+ * @remarks
+ * The function runs a delta block's causal convolution over channels `[start, end)`, in place: the
+ * operations `convolveRows` performs, in the same order, so both write the same bits. Each channel
+ * promotes its four taps and the three inputs its window carries to `f64`; at each row it sums the
+ * taps times the carried inputs and its own input, the oldest first, divides the sum by 1 plus the
+ * exponential of its negation, and stores the quotient demoted to `f32` over the input. It then
+ * stores the three inputs it carries back into the window. It holds no SIMD instruction.
+ *
+ * @param strict - If `true`, calls the arithmetic exponential; if `false`, the imported `Math.exp`
+ *
+ * @example
+ * ```ts
+ * emitConvolve(true).length > 0 // true
+ * ```
+ */
+export function emitConvolve(strict: boolean): readonly number[] {
+	const locals = CONVOLVE_LOCALS
+	const opcodes = WASM_OPCODES
+	const declarations = encodeVector([
+		[7, WASM_TYPES.i32],
+		[9, WASM_TYPES.f64],
+	])
+	const carried: ReadonlyArray<readonly [address: readonly number[], local: number]> = [
+		[emitGet(locals.cache), locals.first],
+		[emitAddress(locals.cache, locals.span), locals.second],
+		[
+			[...emitAddress(locals.cache, locals.span), ...emitGet(locals.span), opcodes.i32Add],
+			locals.third,
+		],
+	]
+	const taps = [locals.oldest, locals.older, locals.old, locals.own].flatMap((local, index) => [
+		...emitGet(locals.weights),
+		...emitAccess([opcodes.f32Load], 2, 4 * index),
+		opcodes.f64PromoteF32,
+		...emitSet(local),
+	])
+	const prologue = [
+		...emitGet(locals.stride),
+		...emitConstant(2),
+		opcodes.i32Shl,
+		...emitSet(locals.pitch),
+		...emitGet(locals.channels),
+		...emitConstant(2),
+		opcodes.i32Shl,
+		...emitSet(locals.span),
+		...emitGet(locals.start),
+		...emitSet(locals.channel),
+	]
+	const step = [
+		...emitGet(locals.address),
+		opcodes.f32Load,
+		2,
+		0,
+		opcodes.f64PromoteF32,
+		...emitSet(locals.input),
+		...emitGet(locals.oldest),
+		...emitGet(locals.first),
+		opcodes.f64Mul,
+		...emitGet(locals.older),
+		...emitGet(locals.second),
+		opcodes.f64Mul,
+		opcodes.f64Add,
+		...emitGet(locals.old),
+		...emitGet(locals.third),
+		opcodes.f64Mul,
+		opcodes.f64Add,
+		...emitGet(locals.own),
+		...emitGet(locals.input),
+		opcodes.f64Mul,
+		opcodes.f64Add,
+		...emitSet(locals.sum),
+		...emitGet(locals.address),
+		...emitGet(locals.sum),
+		...emitFloat64(1),
+		...emitGet(locals.sum),
+		opcodes.f64Neg,
+		opcodes.call,
+		strict ? 2 : 0,
+		opcodes.f64Add,
+		opcodes.f64Div,
+		opcodes.f32DemoteF64,
+		opcodes.f32Store,
+		2,
+		0,
+		...emitGet(locals.second),
+		...emitSet(locals.first),
+		...emitGet(locals.third),
+		...emitSet(locals.second),
+		...emitGet(locals.input),
+		...emitSet(locals.third),
+		...emitAddress(locals.address, locals.pitch),
+		...emitSet(locals.address),
+		...emitIncrement(locals.token, 1),
+	]
+	const channel = [
+		...emitGet(locals.taps),
+		...emitGet(locals.channel),
+		...emitConstant(4),
+		opcodes.i32Shl,
+		opcodes.i32Add,
+		...emitSet(locals.weights),
+		...taps,
+		...emitGet(locals.window),
+		...emitGet(locals.channel),
+		...emitConstant(2),
+		opcodes.i32Shl,
+		opcodes.i32Add,
+		...emitSet(locals.cache),
+		...carried.flatMap(([address, local]) => [
+			...address,
+			opcodes.f32Load,
+			2,
+			0,
+			opcodes.f64PromoteF32,
+			...emitSet(local),
+		]),
+		...emitGet(locals.rows),
+		...emitGet(locals.channel),
+		...emitConstant(2),
+		opcodes.i32Shl,
+		opcodes.i32Add,
+		...emitSet(locals.address),
+		...emitConstant(0),
+		...emitSet(locals.token),
+		...emitLoop([...emitGet(locals.token), ...emitGet(locals.count), opcodes.i32GeS], step),
+		...carried.flatMap(([address, local]) => [
+			...address,
+			...emitGet(local),
+			opcodes.f32DemoteF64,
+			opcodes.f32Store,
+			2,
+			0,
+		]),
+		...emitIncrement(locals.channel, 1),
+	]
+	const channels = emitLoop(
+		[...emitGet(locals.channel), ...emitGet(locals.end), opcodes.i32GeS],
+		channel,
+	)
+	const code = [...declarations, ...prologue, ...channels, opcodes.end]
+	return [...encodeUnsigned(code.length), ...code]
+}
+
+/**
+ * Emits the first pass of the kernel's `recur` over one matrix row: each four elements multiplied by
+ * the decay factor and stored, and the row's dot product with the key head summed into the `sum`
+ * local's four lanes.
+ *
+ * @remarks
+ * Every product and sum is a separate `f32x4` multiply and add, as `decayLine` rounds them, so lane
+ * `k % 4` sums column `k` in ascending order.
+ *
+ * @example
+ * ```ts
+ * emitDecayLine().length > 0 // true
+ * ```
+ */
+export function emitDecayLine(): readonly number[] {
+	const { sum, splat, column, width, cell, key, element, decay } = RECUR_LOCALS
+	return [
+		...emitZero(),
+		...emitSet(sum),
+		...emitGet(decay),
+		...emitSimd(WASM_SIMD.splat),
+		...emitSet(splat),
+		...emitConstant(0),
+		...emitSet(column),
+		...emitLoop(
+			[...emitGet(column), ...emitGet(width), WASM_OPCODES.i32GeS],
+			[
+				...emitAddress(cell, column),
+				...emitLoad(),
+				...emitGet(splat),
+				...emitSimd(WASM_SIMD.mul),
+				...emitSet(element),
+				...emitAddress(cell, column),
+				...emitGet(element),
+				...emitStore(),
+				...emitMultiplyAdd(
+					true,
+					emitGet(element),
+					[...emitAddress(key, column), ...emitLoad()],
+					emitGet(sum),
+				),
+				...emitSet(sum),
+				...emitIncrement(column, 16),
+			],
+		),
+	]
+}
+
+/**
+ * Emits the second pass of the kernel's `recur` over one matrix row: the correction times the key
+ * head added to each four elements and stored, and the row's dot product with the query head summed
+ * into the `sum` local's four lanes.
+ *
+ * @remarks
+ * Every product and sum is a separate `f32x4` multiply and add, as `correctLine` rounds them, so lane
+ * `k % 4` sums column `k` in ascending order.
+ *
+ * @example
+ * ```ts
+ * emitCorrectLine().length > 0 // true
+ * ```
+ */
+export function emitCorrectLine(): readonly number[] {
+	const { sum, splat, column, width, cell, key, query, element, change } = RECUR_LOCALS
+	return [
+		...emitZero(),
+		...emitSet(sum),
+		...emitGet(change),
+		...emitSimd(WASM_SIMD.splat),
+		...emitSet(splat),
+		...emitConstant(0),
+		...emitSet(column),
+		...emitLoop(
+			[...emitGet(column), ...emitGet(width), WASM_OPCODES.i32GeS],
+			[
+				...emitMultiplyAdd(
+					true,
+					emitGet(splat),
+					[...emitAddress(key, column), ...emitLoad()],
+					[...emitAddress(cell, column), ...emitLoad()],
+				),
+				...emitSet(element),
+				...emitAddress(cell, column),
+				...emitGet(element),
+				...emitStore(),
+				...emitMultiplyAdd(
+					true,
+					emitGet(element),
+					[...emitAddress(query, column), ...emitLoad()],
+					emitGet(sum),
+				),
+				...emitSet(sum),
+				...emitIncrement(column, 16),
+			],
+		),
+	]
+}
+
+/**
+ * Emits the whole body of the kernel's `recur` function, length-prefixed.
+ *
+ * @remarks
+ * The function runs the gated delta rule over value heads `[start, end)`: the operations
+ * `recurRows` performs, in the same order, so both write the same bits. Value head `j` reads key
+ * head `j % keys` and runs every token in order; at each token it reads its beta and decay factor
+ * from the projection row, then runs each matrix row's two passes, `emitDecayLine` and
+ * `emitCorrectLine`, and stores the second dot product times `1 / √head` in `f32`. Every product and
+ * sum is rounded to `f32`, and the module carries this one body for both modes, with no relaxed
+ * instruction. The head width must be a multiple of 4.
+ *
+ * @example
+ * ```ts
+ * emitRecur().length > 0 // true
+ * ```
+ */
+export function emitRecur(): readonly number[] {
+	const locals = RECUR_LOCALS
+	const opcodes = WASM_OPCODES
+	const declarations = encodeVector([
+		[15, WASM_TYPES.i32],
+		[4, WASM_TYPES.f32],
+		[3, WASM_TYPES.v128],
+	])
+	const prologue = [
+		...emitGet(locals.head),
+		...emitConstant(2),
+		opcodes.i32Shl,
+		...emitSet(locals.width),
+		...emitGet(locals.stride),
+		...emitConstant(2),
+		opcodes.i32Shl,
+		...emitSet(locals.pitch),
+		...emitGet(locals.keys),
+		...emitGet(locals.values),
+		opcodes.i32Add,
+		...emitGet(locals.head),
+		opcodes.i32Mul,
+		...emitConstant(3),
+		opcodes.i32Shl,
+		...emitSet(locals.extras),
+		...emitFloat64(1),
+		...emitGet(locals.head),
+		opcodes.f64ConvertI32U,
+		opcodes.f64Sqrt,
+		opcodes.f64Div,
+		opcodes.f32DemoteF64,
+		...emitSet(locals.scale),
+		...emitGet(locals.start),
+		...emitSet(locals.index),
+	]
+	const line = [
+		...emitDecayLine(),
+		...emitAddress(locals.value, locals.line),
+		opcodes.f32Load,
+		2,
+		0,
+		...emitReduce(locals.sum),
+		opcodes.f32Sub,
+		...emitGet(locals.beta),
+		opcodes.f32Mul,
+		...emitSet(locals.change),
+		...emitCorrectLine(),
+		...emitAddress(locals.target, locals.line),
+		...emitReduce(locals.sum),
+		...emitGet(locals.scale),
+		opcodes.f32Mul,
+		opcodes.f32Store,
+		2,
+		0,
+		...emitAddress(locals.cell, locals.width),
+		...emitSet(locals.cell),
+		...emitIncrement(locals.line, 4),
+	]
+	const token = [
+		...emitGet(locals.rows),
+		...emitGet(locals.token),
+		...emitGet(locals.pitch),
+		opcodes.i32Mul,
+		opcodes.i32Add,
+		...emitSet(locals.row),
+		...emitAddress(locals.row, locals.lane),
+		...emitSet(locals.query),
+		...emitGet(locals.query),
+		...emitGet(locals.keys),
+		...emitGet(locals.head),
+		opcodes.i32Mul,
+		...emitConstant(2),
+		opcodes.i32Shl,
+		opcodes.i32Add,
+		...emitSet(locals.key),
+		...emitGet(locals.row),
+		...emitGet(locals.keys),
+		...emitConstant(1),
+		opcodes.i32Shl,
+		...emitGet(locals.index),
+		opcodes.i32Add,
+		...emitGet(locals.head),
+		opcodes.i32Mul,
+		...emitConstant(2),
+		opcodes.i32Shl,
+		opcodes.i32Add,
+		...emitSet(locals.value),
+		...emitAddress(locals.row, locals.extras),
+		...emitGet(locals.index),
+		...emitConstant(2),
+		opcodes.i32Shl,
+		opcodes.i32Add,
+		opcodes.f32Load,
+		2,
+		0,
+		...emitSet(locals.beta),
+		...emitAddress(locals.row, locals.extras),
+		...emitGet(locals.values),
+		...emitGet(locals.index),
+		opcodes.i32Add,
+		...emitConstant(2),
+		opcodes.i32Shl,
+		opcodes.i32Add,
+		opcodes.f32Load,
+		2,
+		0,
+		...emitSet(locals.decay),
+		...emitGet(locals.output),
+		...emitGet(locals.token),
+		...emitGet(locals.spacing),
+		opcodes.i32Mul,
+		...emitGet(locals.index),
+		...emitGet(locals.head),
+		opcodes.i32Mul,
+		opcodes.i32Add,
+		...emitConstant(2),
+		opcodes.i32Shl,
+		opcodes.i32Add,
+		...emitSet(locals.target),
+		...emitGet(locals.cells),
+		...emitSet(locals.cell),
+		...emitConstant(0),
+		...emitSet(locals.line),
+		...emitLoop([...emitGet(locals.line), ...emitGet(locals.width), opcodes.i32GeS], line),
+		...emitIncrement(locals.token, 1),
+	]
+	const head = [
+		...emitGet(locals.index),
+		...emitGet(locals.keys),
+		opcodes.i32RemU,
+		...emitGet(locals.head),
+		opcodes.i32Mul,
+		...emitConstant(2),
+		opcodes.i32Shl,
+		...emitSet(locals.lane),
+		...emitGet(locals.matrix),
+		...emitGet(locals.index),
+		...emitGet(locals.head),
+		opcodes.i32Mul,
+		...emitGet(locals.head),
+		opcodes.i32Mul,
+		...emitConstant(2),
+		opcodes.i32Shl,
+		opcodes.i32Add,
+		...emitSet(locals.cells),
+		...emitConstant(0),
+		...emitSet(locals.token),
+		...emitLoop([...emitGet(locals.token), ...emitGet(locals.count), opcodes.i32GeS], token),
+		...emitIncrement(locals.index, 1),
+	]
+	const heads = emitLoop([...emitGet(locals.index), ...emitGet(locals.end), opcodes.i32GeS], head)
+	const code = [...declarations, ...prologue, ...heads, opcodes.end]
+	return [...encodeUnsigned(code.length), ...code]
+}
+
+/**
+ * Builds the bytes of the kernel module, whose `multiply`, `attend`, `gate`, `convolve`, `recur`,
+ * and `exponentiate` exports run over the memory the module imports.
  *
  * @remarks
  * The module imports the memory as `env.memory`. `multiply(weights, input, output, rows, columns,
@@ -6294,9 +6712,14 @@ export function emitGate(strict: boolean): readonly number[] {
  * `multiplyQ5_0`, `multiplyQ8_0`, `multiplyQ4_K`, and `multiplyQ6_K` take `multiply`'s parameters
  * and read weights stored as the blocks of the format their name ends with, against activation rows
  * that `quantizeQ8_0(input, output, columns, count)` or `quantizeQ8_K` wrote, as `ACTIVATION_FORMATS`
- * pairs them. The block multiplies and the quantizers hold no relaxed instruction in either build.
- * The strict build uses no relaxed operation and exports its own arithmetic `exponentiate`, which
- * matches `exponentiate` bit for bit, and its `gate` calls it. The fast build's `multiply` uses
+ * pairs them. `convolve(rows, window, taps, count, channels, stride, start, end)` and `recur(rows,
+ * matrix, output, count, keys, values, head, stride, spacing, start, end)` run a share of a delta
+ * block's channels and of its value heads over `buildConvolveArguments`' and `buildRecurArguments`'
+ * values, to the bits of `convolveRows` and `recurRows`. The block multiplies, the quantizers, the
+ * convolution, and the delta rule hold no relaxed instruction in either build, and the delta rule
+ * is one body in both. The strict build uses no relaxed operation and exports its own arithmetic
+ * `exponentiate`, which matches `exponentiate` bit for bit, and its `gate` and `convolve` call it.
+ * The fast build's `multiply` uses
  * `f32x4.relaxed_madd`; it imports `env.exp`, which every caller supplies as `Math.exp`, and exports
  * that import as `exponentiate`. A shared build imports a shared memory with a maximum of
  * `KERNEL_PAGES`; a private build imports an unshared memory of any size. No toolchain runs:
@@ -6320,6 +6743,8 @@ export function buildKernel(strict: boolean, shared: boolean): Uint8Array<ArrayB
 		[form, ...encodeVector([[f64]]), ...encodeVector([[f64]])],
 		[form, ...encodeVector(Array.from({ length: 5 }, () => [i32])), ...encodeVector([])],
 		[form, ...encodeVector(Array.from({ length: 4 }, () => [i32])), ...encodeVector([])],
+		[form, ...encodeVector(Array.from({ length: 8 }, () => [i32])), ...encodeVector([])],
+		[form, ...encodeVector(Array.from({ length: 11 }, () => [i32])), ...encodeVector([])],
 	])
 	const limits = shared
 		? [0x03, ...encodeUnsigned(0), ...encodeUnsigned(KERNEL_PAGES)]
@@ -6358,12 +6783,16 @@ export function buildKernel(strict: boolean, shared: boolean): Uint8Array<ArrayB
 					['exponentiate', 2, emitExponentiate()],
 					['gate', 3, emitGate(true)],
 					...blocks,
+					['convolve', 5, emitConvolve(true)],
+					['recur', 6, emitRecur()],
 				]
 			: [
 					['multiply', 0, emitMultiply(false)],
 					['attend', 1, emitAttend(false)],
 					['gate', 3, emitGate(false)],
 					...blocks,
+					['convolve', 5, emitConvolve(false)],
+					['recur', 6, emitRecur()],
 				]
 	const first = strict ? 0 : 1
 	const exports = encodeVector([

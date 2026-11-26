@@ -2108,11 +2108,16 @@ export interface ChatTemplateToken {
 }
 
 /**
- * Configures a learn provider: its identity, the backbone it generates with, its sampling, its token
- * cap, and its stop strings.
+ * Configures a learn provider: its identity, the backbone it generates with, its chat template, its
+ * sampling, its token cap, and its stop strings.
  *
  * @remarks
- * `id` defaults to a random UUID, and `name` defaults to `'learn'`. `sampler` configures the sampler
+ * `id` defaults to a random UUID, and `name` defaults to `'learn'`. `template` is a chat template's
+ * Jinja source, in the subset the `ChatTemplate` class admits, which the provider renders in place
+ * of the base file's `chat_template`; the file's template is then never compiled, so a base whose own
+ * template the subset refuses, or that carries none, takes one here. The tokenizer's `begin` and
+ * `end` texts stay its `bos_token` and `eos_token` variables. Default: the template the base file
+ * carries. `sampler` configures the sampler
  * the provider builds for each call, so a set `seed` repeats the same text on every call. Each of its
  * keys defaults alone to Ollama's default: `temperature` 0.8, `topK` 40, and `topP` 0.9. `limit` is
  * the most tokens one call generates, a positive integer. Default: no cap, so a call runs until an
@@ -2131,6 +2136,8 @@ export interface LearnProviderOptions {
 	readonly name?: string
 	/** Holds the backbone that generates each turn. */
 	readonly backbone: BackboneInterface
+	/** Holds the chat template's Jinja source rendered in place of the base file's. */
+	readonly template?: string
 	/** Holds the options of the sampler each call builds. */
 	readonly sampler?: SamplerOptions
 	/** Holds the most tokens one call generates. */

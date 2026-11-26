@@ -29,12 +29,12 @@ import { ChatTemplate } from '../chats/ChatTemplate.js'
 import { Sampler } from '../samplers/Sampler.js'
 
 /**
- * Generates assistant turns with a frozen backbone, rendering each conversation with the chat
- * template its base file carries.
+ * Generates assistant turns with a frozen backbone, rendering each conversation with its `template`
+ * option, or with the chat template its base file carries when the options hold none.
  *
  * @remarks
  * Implements `ProviderInterface` in-process. Each call refuses what `checkProviderRequest` refuses,
- * renders the messages with the base's template and its generation prompt, encodes the text with
+ * renders the messages with the provider's template and its generation prompt, encodes the text with
  * `encodeProviderPrompt`, so the prompt holds one beginning-of-sequence token where the base file's
  * `add_bos_token` holds, and generates through the backbone with a fresh `Sampler` of the provider's
  * sampler options and its `limit`. `stream` assembles each token's bytes through `buildCompletion`
@@ -52,8 +52,9 @@ import { Sampler } from '../samplers/Sampler.js'
  * conversation, and a backbone failure reject with their `LearnError`. `model` is
  * `LEARN_MODEL_PREFIX` followed by the base digest. Construction refuses options
  * `checkSamplerOptions` and `checkProviderOptions` refuse with the `ARGUMENT` code, a base that
- * carries no chat template with the `FORMAT` code, and a template the subset does not admit as the
- * `ChatTemplate` constructor states.
+ * carries no chat template, when the options hold none, with the `FORMAT` code, and the template it
+ * renders as the `ChatTemplate` constructor states: with the `FORMAT` code for a source the subset
+ * does not admit, and with the `ARGUMENT` code for a `template` option that is not a string.
  *
  * @example
  * ```ts
@@ -72,23 +73,27 @@ export class LearnProvider implements ProviderInterface {
 	readonly #stop: readonly string[]
 
 	/**
-	 * Creates a provider over a backbone whose base file carries a chat template.
+	 * Creates a provider over a backbone, with the template option or the base file's chat template.
 	 *
-	 * @param options - The provider's id, name, backbone, sampler options, token cap, and stop strings
+	 * @param options - The provider's id, name, backbone, template, sampler options, token cap, and
+	 * stop strings
 	 */
 	constructor(options: LearnProviderOptions) {
 		checkSamplerOptions(options.sampler ?? {})
 		checkProviderOptions(options)
 		const backbone = options.backbone
-		const { template, begin, end } = backbone.tokenizer
-		if (template === undefined) {
+		const { begin, end } = backbone.tokenizer
+		const given = options.template
+		// Only an absent option falls back, so a `null` reaches the template's refusal.
+		const source = given === undefined ? backbone.tokenizer.template : given
+		if (source === undefined) {
 			throw new LearnError(
-				`The base ${backbone.digest} carries no chat template; a learn provider renders each conversation with the template its base file carries.`,
+				`The base ${backbone.digest} carries no chat template and the options hold no template; a learn provider renders each conversation with the template option, or with the template its base file carries.`,
 				{ code: 'FORMAT', context: { digest: backbone.digest } },
 			)
 		}
 		this.#template = new ChatTemplate({
-			source: template,
+			source,
 			...(begin === undefined ? {} : { bosToken: backbone.tokenizer.decode([begin]) }),
 			...(end === undefined ? {} : { eosToken: backbone.tokenizer.decode([end]) }),
 		})

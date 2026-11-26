@@ -59,6 +59,7 @@ const FENCE_LINES: readonly string[] = Object.freeze([
 	'parts.length <= 32 // true',
 	'sampler.seed // 7',
 	"const run = createAgent(provider).stream({ prompt: { content: 'Where is my refund?' } })",
+	"'<|im_start|>system\\nBe brief.<|im_end|>\\n<|im_start|>user\\nHi<|im_end|>\\n<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n' // true",
 	"deltas.join('') === result.content // true",
 	"result.usage?.completion // 16, the cap the provider's limit sets",
 	'provider.model === `learn:${backbone.digest}` // true',
@@ -109,6 +110,7 @@ await new GuideCommand({
 		joinBytes,
 		KERNEL_PROGRAM,
 		MemorySource,
+		QWEN35_CHAT_TEMPLATE,
 		readArchitecture,
 		readGGUFHeader,
 		renderQuestion,
@@ -429,6 +431,19 @@ await new GuideCommand({
 			} finally {
 				scratch.destroy()
 			}
+		})
+
+		it('renders a system and a user turn through the shipped Qwen3.5 template, trimming content', () => {
+			const prompt = createChatTemplate({ source: QWEN35_CHAT_TEMPLATE }).render(
+				[
+					{ id: 'm1', role: 'system', content: 'Be brief.' },
+					{ id: 'm2', role: 'user', content: ' Hi\n' },
+				],
+				{ addGenerationPrompt: true },
+			)
+			expect(prompt).toBe(
+				'<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n',
+			)
 		})
 
 		it('streams a reply through createAgent with a learn provider on the tiny chat base', async () => {

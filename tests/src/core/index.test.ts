@@ -316,6 +316,7 @@ describe('src core entry', () => {
 				'LEARN_MODEL_PREFIX',
 				'LEARN_PROVIDER_NAME',
 				'LEARN_PROVIDER_SAMPLER',
+				'QWEN35_CHAT_TEMPLATE',
 				'LearnJudge',
 				'LearnProvider',
 				'createLearnProvider',
@@ -457,6 +458,12 @@ describe('src core entry', () => {
 				'recurRows',
 				'writeNormedRows',
 				'writeUnitRows',
+				'CONVOLVE_LOCALS',
+				'RECUR_LOCALS',
+				'emitConvolve',
+				'emitCorrectLine',
+				'emitDecayLine',
+				'emitRecur',
 			].toSorted(),
 		)
 	})

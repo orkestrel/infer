@@ -11,7 +11,14 @@ import {
 } from '@src/core'
 import { createNodeThreadHost } from '@src/server'
 import { describe, expect, it } from 'vitest'
-import { computeRelativeError, matchesBits, readRegion, writeRandomBlocks } from '../../../setup.js'
+import {
+	computeRelativeError,
+	createContext,
+	DELTA_CASES,
+	matchesBits,
+	readRegion,
+	writeRandomBlocks,
+} from '../../../setup.js'
 
 const SHAPE = {
 	family: 'llama',
@@ -38,6 +45,52 @@ const [ROWS, COLUMNS, COUNT] = [67, 256, 37]
 const PASS = { count: 5, past: 302 }
 const HALF = 2 ** 31
 const WHOLE = 2 ** 32
+
+// The delta kernels on Node: `tests/src/browser/kernels/integration.test.ts` runs the same cases in
+// Chromium. Each case's convolution, then its delta rule, runs through the module on the serial
+// executor and through KERNEL_PROGRAM on two and on three workers, which split the channels and the
+// value heads two ways, each over a memory filled from one seed, and is read against the TypeScript
+// references over another: everything below the quantized region, bit for bit.
+describe('the delta kernels serially and on Node workers', { timeout: 60_000 }, () => {
+	for (const strict of [true, false]) {
+		for (const { name, architecture, limit, layer, count } of DELTA_CASES) {
+			it(`writes the references' bits serially and on two and three workers, at ${name}, strict ${strict}`, async () => {
+				const layout = computeMemoryLayout(architecture, limit)
+				const end = layout.quantized / 4
+				const convolution = { layer, weight: layout.weights, count }
+				const pass = { layer, count }
+				const reference = createContext({ architecture, limit, strict, compiled: false })
+				const plain = createSerialExecutor()
+				await plain.start(reference)
+				plain.convolve(convolution)
+				plain.recur(pass)
+				await plain.destroy()
+				const expected = readRegion(reference.memory, 0, end)
+				const readings: Array<readonly [size: number, matched: boolean]> = []
+				for (const size of [0, 2, 3]) {
+					const context = createContext({ architecture, limit, strict, shared: true })
+					const executor =
+						size === 0
+							? createSerialExecutor()
+							: createThreadExecutor(createNodeThreadHost({ size }))
+					try {
+						await executor.start(context)
+						executor.convolve(convolution)
+						executor.recur(pass)
+					} finally {
+						await executor.destroy()
+					}
+					readings.push([size, matchesBits(readRegion(context.memory, 0, end), expected)])
+				}
+				expect(readings).toStrictEqual([
+					[0, true],
+					[2, true],
+					[3, true],
+				])
+			})
+		}
+	}
+})
 
 // The kernels' addresses, on Node: `tests/src/browser/kernels/integration.test.ts` runs the same
 // commands in Chromium. The `top` arm ends each weight matrix at the memory's last byte and attends

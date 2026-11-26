@@ -1,20 +1,33 @@
 import {
 	compileKernel,
 	computeActivationOffset,
+	createBackbone,
+	createLearnProvider,
 	createSerialExecutor,
 	createThreadExecutor,
 	HTTPSource,
+	MemorySource,
+	QWEN35_CHAT_TEMPLATE,
 	readGGUF,
 	readGGUFHeader,
 	readGGUFTensor,
 } from '@src/core'
 import { WebThreadHost } from '@src/browser'
+import { createAgent } from '@orkestrel/agent'
 import { describe, expect, it } from 'vitest'
 import {
 	buildHandGGUF,
 	buildTinyBase,
 	buildTinyChatBase,
 	buildTinyHybridBase,
+	buildTinyHybridChatBase,
+	createRecordingExecutor,
+	HYBRID_CHAT_LIMIT,
+	HYBRID_CHAT_PROMPT,
+	HYBRID_CHAT_REPLY,
+	HYBRID_CHAT_SAMPLINGS,
+	PROVIDER_MESSAGES,
+	TINY_HYBRID_ARCHITECTURE,
 	computeGenerationParity,
 	computeHybridLogits,
 	computeHybridParity,
@@ -95,6 +108,7 @@ describe('the strict forward over compressed fixtures, in Chromium', () => {
 const BASE = buildTinyBase()
 const CHAT = buildTinyChatBase()
 const HYBRID = buildTinyHybridBase()
+const HYBRID_CHAT = buildTinyHybridChatBase()
 
 // Claim 3, the Chromium half: this page runs the same `computeParity` the Node half runs in
 // `tests/src/core/integration.test.ts`, over the same base built in the page, and asserts the same
@@ -138,6 +152,69 @@ describe('the strict hybrid forward, in Chromium', () => {
 					computeHybridLogits(HYBRID, tokens, true),
 				),
 			).toBe(true)
+		}
+	})
+})
+
+// The provider on the tiny hybrid chat base in Chromium: `createAgent` with its default options
+// answers one user turn under the template option, and a greedy reply reads the committed
+// `HYBRID_CHAT_REPLY` that `tests/src/core/providers/LearnProvider.test.ts` reads in Node.
+describe('createAgent with a learn provider on the tiny hybrid chat base, in Chromium', () => {
+	for (const [name, options] of HYBRID_CHAT_SAMPLINGS) {
+		it(`answers one user turn under the template option, ${name}, its deltas joining to its content and its usage equal to the counts`, async () => {
+			const recording = createRecordingExecutor(createSerialExecutor())
+			const backbone = await createBackbone(new MemorySource(HYBRID_CHAT), {
+				executor: recording.executor,
+				strict: true,
+				limit: HYBRID_CHAT_LIMIT,
+			})
+			try {
+				const provider = createLearnProvider({
+					backbone,
+					template: QWEN35_CHAT_TEMPLATE,
+					...options,
+				})
+				const run = createAgent(provider).stream({ prompt: { content: 'hi' } })
+				const deltas: string[] = []
+				for await (const chunk of run.events) {
+					if (chunk.category === 'token') deltas.push(chunk.content)
+				}
+				const result = await run.result
+				const prompt = backbone.tokenizer.encode(HYBRID_CHAT_PROMPT).length
+				const forwards = recording.multiplies.count / (4 * TINY_HYBRID_ARCHITECTURE.layers + 1)
+				expect(recording.multiplies.calls[0]?.[0].count).toBe(prompt)
+				expect(forwards).toBeGreaterThan(0)
+				expect(deltas.join('')).toBe(result.content)
+				expect(result.partial).toBe(false)
+				expect(result.usage).toStrictEqual({
+					prompt,
+					completion: forwards,
+					total: prompt + forwards,
+				})
+			} finally {
+				await backbone.destroy()
+			}
+		})
+	}
+
+	it('writes the committed greedy reply that Node writes', async () => {
+		const backbone = await createBackbone(new MemorySource(HYBRID_CHAT), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: HYBRID_CHAT_LIMIT,
+		})
+		try {
+			const provider = createLearnProvider({
+				backbone,
+				template: QWEN35_CHAT_TEMPLATE,
+				sampler: { temperature: 0 },
+				limit: 8,
+			})
+			expect(
+				await provider.generate(PROVIDER_MESSAGES, new AbortController().signal),
+			).toStrictEqual(HYBRID_CHAT_REPLY)
+		} finally {
+			await backbone.destroy()
 		}
 	})
 })

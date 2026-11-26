@@ -438,10 +438,12 @@ export function createChatTemplate(options: ChatTemplateOptions): ChatTemplateIn
  *
  * @remarks
  * Throws as the `LearnProvider` constructor states: with the `ARGUMENT` code for sampler options, a
- * token cap, or stop strings it refuses, and with the `FORMAT` code for a base that carries no chat
- * template or one the subset does not admit.
+ * token cap, or stop strings it refuses, and for a `template` option that is not a string; and with
+ * the `FORMAT` code for a base that carries no chat template when the options hold none, and for a
+ * template the subset does not admit.
  *
- * @param options - The provider's id, name, backbone, sampler options, token cap, and stop strings
+ * @param options - The provider's id, name, backbone, template, sampler options, token cap, and
+ * stop strings
  * @returns The provider
  *
  * @example

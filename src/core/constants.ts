@@ -981,6 +981,7 @@ export const WASM_OPCODES = Object.freeze({
 	i32Sub: 0x6b,
 	i32Mul: 0x6c,
 	i32DivU: 0x6e,
+	i32RemU: 0x70,
 	i32And: 0x71,
 	i32Or: 0x72,
 	i32Shl: 0x74,
@@ -1279,6 +1280,107 @@ export const GATE_LOCALS = Object.freeze({
 } as const)
 
 /**
+ * Maps each parameter and local of the kernel's `convolve` function to its local index.
+ *
+ * @remarks
+ * The parameters come first, in the export's order: the byte addresses of the projection rows, of
+ * the window, and of the taps, then `count`, `channels`, the projection row `stride` in elements, and
+ * the share's `start` and `end` channels. Seven `i32` locals follow: the channel, the token, the byte
+ * address of the channel's input in the current row, of its taps, and of its first window element,
+ * and the bytes from one projection row and from one window row to the next. Nine `f64` locals
+ * follow: the four taps, oldest first, the three inputs the channel carries, oldest first, the
+ * current input, and the sum.
+ *
+ * @example
+ * ```ts
+ * CONVOLVE_LOCALS.sum // 23
+ * ```
+ */
+export const CONVOLVE_LOCALS = Object.freeze({
+	rows: 0,
+	window: 1,
+	taps: 2,
+	count: 3,
+	channels: 4,
+	stride: 5,
+	start: 6,
+	end: 7,
+	channel: 8,
+	token: 9,
+	address: 10,
+	weights: 11,
+	cache: 12,
+	pitch: 13,
+	span: 14,
+	oldest: 15,
+	older: 16,
+	old: 17,
+	own: 18,
+	first: 19,
+	second: 20,
+	third: 21,
+	input: 22,
+	sum: 23,
+} as const)
+
+/**
+ * Maps each parameter and local of the kernel's `recur` function to its local index.
+ *
+ * @remarks
+ * The parameters come first, in the export's order: the byte addresses of the projection rows, of
+ * the matrices, and of the output rows, then `count`, `keys`, `values`, the `head` width, the
+ * projection row `stride`, the output row `spacing`, all in elements, and the share's `start` and
+ * `end` value heads. Fifteen `i32` locals follow: the value head, the token, the byte addresses of
+ * the current projection row, query head, key head, value head, and output head, of the current
+ * matrix row, and of the value head's first matrix row; the byte offsets of the current matrix row's
+ * element within a head and of the current column within a row; the bytes of one head, of one projection
+ * row, and from a row's start to its betas; and the byte offset of the key head a value head reads
+ * within the query or key heads. Four `f32` locals hold the scale, the beta, the decay factor, and
+ * the correction, and three `v128` locals the four-lane sum, the splatted factor, and the current
+ * four elements.
+ *
+ * @example
+ * ```ts
+ * RECUR_LOCALS.sum // 30
+ * ```
+ */
+export const RECUR_LOCALS = Object.freeze({
+	rows: 0,
+	matrix: 1,
+	output: 2,
+	count: 3,
+	keys: 4,
+	values: 5,
+	head: 6,
+	stride: 7,
+	spacing: 8,
+	start: 9,
+	end: 10,
+	index: 11,
+	token: 12,
+	row: 13,
+	query: 14,
+	key: 15,
+	value: 16,
+	target: 17,
+	cell: 18,
+	cells: 19,
+	line: 20,
+	column: 21,
+	width: 22,
+	pitch: 23,
+	extras: 24,
+	lane: 25,
+	scale: 26,
+	beta: 27,
+	decay: 28,
+	change: 29,
+	sum: 30,
+	splat: 31,
+	element: 32,
+} as const)
+
+/**
  * Maps the parameter and each local of the kernel's `exponentiate` function to its local index.
  *
  * @remarks
@@ -1480,7 +1582,9 @@ export const CONTROL_SLOTS = Object.freeze({
  * share. `multiplyQ5_0`, `multiplyQ8_0`, `multiplyQ4_K`, `multiplyQ6_K`, and `multiplyBF16` each run
  * the export of the same name, which multiplies weights of the format the name ends with, so the
  * opcode alone selects the export and no argument slot carries a format. `attend` runs the `attend`
- * export, `gate` runs the `gate` export, and `stop` ends the worker's command loop.
+ * export, `gate` runs the `gate` export, `convolve` runs the `convolve` export over a share of a
+ * delta block's channels, `recur` runs the `recur` export over a share of its value heads, and
+ * `stop` ends the worker's command loop.
  *
  * @example
  * ```ts
@@ -1497,6 +1601,8 @@ export const THREAD_OPCODES = Object.freeze({
 	multiplyQ4_K: 7,
 	multiplyQ6_K: 8,
 	multiplyBF16: 9,
+	convolve: 10,
+	recur: 11,
 } as const)
 
 /**

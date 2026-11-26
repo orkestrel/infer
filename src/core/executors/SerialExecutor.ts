@@ -16,8 +16,7 @@ import { Kernel } from '../kernels/Kernel.js'
  * @remarks
  * The one-thread executor `src/core` ships, so a forward runs on any host with no host face. It runs
  * the context's compiled SIMD module when the context carries one, and the TypeScript reference
- * kernels otherwise; a delta block's `convolve` and `recur` run their TypeScript references either
- * way. `start` binds one context; a second `start` throws with the `ARGUMENT` code. `multiply`,
+ * kernels otherwise. `start` binds one context; a second `start` throws with the `ARGUMENT` code. `multiply`,
  * `attend`, `gate`, `convolve`, and `recur` before `start` throw with the `ARGUMENT` code, and every
  * call after `destroy` with the `DESTROYED` code.
  *

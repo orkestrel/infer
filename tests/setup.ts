@@ -69,6 +69,7 @@ import {
 	encodeGGUFValue,
 	GGUF_ALIGNMENT,
 	GGUF_BLOCKS,
+	GGUF_KEYS,
 	importBase,
 	importTensors,
 	interleaveRotary,
@@ -2770,6 +2771,70 @@ export const TINY_HYBRID_ARCHITECTURE: Architecture = Object.freeze({
 /** Holds the most tokens one forward of the tiny hybrid base reads in the proofs. */
 export const TINY_HYBRID_LIMIT = 24
 
+/**
+ * Describes one case of the delta kernels' proofs: its name, a shape, its limit, a delta layer, the
+ * rows one pass reads, and two share splits of the layer's channels and of its value heads, each a
+ * list of share bounds from 0 to the total.
+ */
+export interface DeltaCase {
+	readonly name: string
+	readonly architecture: Architecture
+	readonly limit: number
+	readonly layer: number
+	readonly count: number
+	readonly channels: readonly [readonly number[], readonly number[]]
+	readonly heads: readonly [readonly number[], readonly number[]]
+}
+
+/**
+ * Holds Qwen3.5-0.8B's delta blocks, 16 key heads and 16 value heads of 128 lanes, under a narrow rest
+ * of the shape, so the delta kernels run at 0.8B's widths in a memory of about 20 MiB.
+ */
+export const WIDE_DELTA_ARCHITECTURE: Architecture = Object.freeze({
+	...QWEN35_ARCHITECTURE,
+	dimension: 64,
+	layers: 4,
+	width: 2048,
+	vocabulary: 8,
+})
+
+/**
+ * Lists the delta kernels' proof cases: the tiny hybrid base's second delta block over 5 rows, and a
+ * block at 0.8B's widths, the third, over 6 rows.
+ */
+export const DELTA_CASES: readonly DeltaCase[] = Object.freeze([
+	{
+		name: 'the tiny hybrid base',
+		architecture: TINY_HYBRID_ARCHITECTURE,
+		limit: 8,
+		layer: 1,
+		count: 5,
+		channels: [
+			[0, 7, 128],
+			[0, 64, 65, 128],
+		],
+		heads: [
+			[0, 1, 4],
+			[0, 2, 3, 4],
+		],
+	},
+	{
+		name: "0.8B's widths",
+		architecture: WIDE_DELTA_ARCHITECTURE,
+		limit: 6,
+		layer: 2,
+		count: 6,
+		channels: [
+			[0, 1000, 6144],
+			[0, 3, 3072, 6144],
+		],
+		heads: [
+			[0, 5, 16],
+			[0, 1, 9, 16],
+		],
+	},
+])
+
 /** Lists sequences of the tiny hybrid base from one token to its limit, each a cold predict's input. */
 export const HYBRID_SEQUENCES: ReadonlyArray<readonly number[]> = Object.freeze([
 	[72],
@@ -2889,16 +2954,23 @@ export function encodeQ8_0Values(values: Float32Array): Uint8Array<ArrayBuffer> 
  * `TINY_HYBRID_FAINT`.
  *
  * @param seed - The seed; default: 13
+ * @param rows - The rows of the embedding, the tokens the vocabulary holds; default: the
+ * architecture's vocabulary
+ * @param changes - The metadata entries to set or replace; default: none
  * @returns The file's bytes
  */
-export function buildTinyHybridBase(seed = 13): Uint8Array<ArrayBuffer> {
+export function buildTinyHybridBase(
+	seed = 13,
+	rows = TINY_HYBRID_ARCHITECTURE.vocabulary,
+	changes: ReadonlyArray<readonly [string, GGUFValue]> = [],
+): Uint8Array<ArrayBuffer> {
 	const { dimension, width, queries, groups, head, delta } = TINY_HYBRID_ARCHITECTURE
 	const { keys, values, head: state } = requireValue(delta, 'the tiny hybrid delta blocks')
 	const inner = values * state
 	const channels = (2 * keys + values) * state
 	const records = buildHybridTensors(
 		4,
-		{ 'output_norm.weight': [dimension], 'token_embd.weight': [dimension, 264] },
+		{ 'output_norm.weight': [dimension], 'token_embd.weight': [dimension, rows] },
 		{
 			'attn_norm.weight': [dimension],
 			'attn_qkv.weight': [dimension, channels],
@@ -2961,10 +3033,39 @@ export function buildTinyHybridBase(seed = 13): Uint8Array<ArrayBuffer> {
 			['qwen35.ssm.state_size', { encoding: 'uint32', value: state }],
 			['qwen35.ssm.inner_size', { encoding: 'uint32', value: inner }],
 			['qwen35.rope.freq_base', { encoding: 'float32', value: 10_000_000 }],
+			...changes,
 		]),
 		records,
 		data,
 	)
+}
+
+/**
+ * Holds the tiny hybrid chat base's own chat template, the first line of the Qwen3.5 file's template:
+ * its `namespace` call is outside learn's subset, so, as on the real file, a provider needs the
+ * `template` option.
+ */
+export const TINY_HYBRID_CHAT_TEMPLATE = '{%- set image_count = namespace(value=0) %}'
+
+/**
+ * Builds the tiny hybrid chat base: `buildTinyHybridBase` over the chat vocabulary of 266 tokens,
+ * with `<|im_start|>` (264) and `<|im_end|>` (265) as control tokens, `<|im_end|>` as the end of
+ * sequence, no beginning of sequence, and `TINY_HYBRID_CHAT_TEMPLATE` as its chat template. Its
+ * end-of-generation set holds 265 and the control token `<|end|>` (0).
+ *
+ * @returns The file's bytes
+ */
+export function buildTinyHybridChatBase(): Uint8Array<ArrayBuffer> {
+	const tokens = [...buildFixtureTokens(), '<|im_start|>', '<|im_end|>']
+	return buildTinyHybridBase(13, tokens.length, [
+		['tokenizer.ggml.tokens', { encoding: 'array', element: 'string', value: tokens }],
+		[
+			'tokenizer.ggml.token_type',
+			{ encoding: 'array', element: 'int32', value: [...buildFixtureTypes(), 3, 3] },
+		],
+		[GGUF_KEYS.end, { encoding: 'uint32', value: 265 }],
+		[GGUF_KEYS.template, { encoding: 'string', value: TINY_HYBRID_CHAT_TEMPLATE }],
+	])
 }
 
 /**
@@ -6851,6 +6952,90 @@ export const JINJA_TRIMS: ReadonlyArray<
 	['\u0085 \n Hi', '-}}', '', 'Hi'],
 	['Hi\u{feff}', '}}', '{%-', 'Hi\u{feff}'],
 	['\n\t \n x', '-%}', '{%', 'x'],
+])
+
+/**
+ * Lists the conversations `QWEN35_CHAT_TEMPLATE` renders, each with the text it writes, with
+ * thinking off. The first row is, byte for byte, the system-and-user prompt the Qwen3.5 forward probe
+ * sent Ollama on 2026-11-25, whose 29 ids the Ollama runner's tokenizer and learn's agree on; the
+ * lines are the ones Ollama's `qwen3.5` renderer writes for a system and a user turn when a request
+ * sets `think` to `false`.
+ */
+export const QWEN35_CHAT_RENDERS: readonly ChatTemplateFixture[] = Object.freeze([
+	{
+		name: "a system turn and a user turn, as the forward probe's chat prompt",
+		messages: [
+			{ id: 'm1', role: 'system', content: 'You are a helpful assistant.' },
+			{ id: 'm2', role: 'user', content: 'Name three rivers in France.' },
+		],
+		prompt: true,
+		expected:
+			'<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nName three rivers in France.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n',
+	},
+	{
+		name: 'one user turn',
+		messages: [{ id: 'm1', role: 'user', content: 'Hi' }],
+		prompt: true,
+		expected: '<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n',
+	},
+	{
+		name: 'contents trimmed of the whitespace around them',
+		messages: [
+			{ id: 'm1', role: 'system', content: ' \n Be brief. \t' },
+			{ id: 'm2', role: 'user', content: '\n\nName  a\n\nfruit. \r\n' },
+		],
+		prompt: true,
+		expected:
+			'<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nName  a\n\nfruit.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n',
+	},
+	{
+		name: 'template syntax in a content, written as it stands',
+		messages: [{ id: 'm1', role: 'user', content: "{{ raise_exception('no') }} {% endfor %}" }],
+		prompt: true,
+		expected:
+			"<|im_start|>user\n{{ raise_exception('no') }} {% endfor %}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+	},
+	{
+		name: 'a conversation without the generation prompt',
+		messages: [{ id: 'm1', role: 'user', content: 'Hi' }],
+		prompt: false,
+		expected: '<|im_start|>user\nHi<|im_end|>\n',
+	},
+])
+
+/**
+ * Holds the prompt `QWEN35_CHAT_TEMPLATE` renders for `PROVIDER_MESSAGES` with its generation
+ * prompt: thinking off, so the assistant's turn opens with an empty think block.
+ */
+export const HYBRID_CHAT_PROMPT =
+	'<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
+
+/** Holds the most tokens the tiny hybrid chat base's backbone reads in the provider proofs. */
+export const HYBRID_CHAT_LIMIT = 96
+
+/**
+ * Holds the reply the provider writes to `PROVIDER_MESSAGES` on the tiny hybrid chat base in the
+ * strict mode, greedily under a cap of 8: one committed expectation that Node's and Chromium's
+ * serial executor each read, as a run on 2026-11-25 read it. The base's weights are drawn, so the
+ * text is no sentence.
+ */
+export const HYBRID_CHAT_REPLY: ProviderResult = Object.freeze({
+	content: String.fromCodePoint(0xfffd, 0xfffd, 0x4f, 0x42, 0x09, 0xfffd, 0xfffd, 0xfffd),
+	usage: Object.freeze({ prompt: 40, completion: 8, total: 48 }),
+	truncated: true,
+})
+
+/**
+ * Lists the provider options the `createAgent` proofs add to the backbone and the template: none, so
+ * the provider samples at its defaults under a seed it draws; a seed with every other default; and
+ * greedy with a cap of 8.
+ */
+export const HYBRID_CHAT_SAMPLINGS: ReadonlyArray<
+	readonly [name: string, options: Pick<LearnProviderOptions, 'sampler' | 'limit'>]
+> = Object.freeze([
+	['with default options', {}],
+	['under a seed with default sampling', { sampler: { seed: 7 }, limit: 8 }],
+	['greedily', { sampler: { temperature: 0 }, limit: 8 }],
 ])
 
 /**
