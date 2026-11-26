@@ -813,21 +813,26 @@ it, the `convolve` and `recur` calls of 18 delta blocks at the file's widths too
 6.18 ms a token through the strict WebAssembly exports on the calling thread and 4.46 ms on 15 Node
 workers, against 73.9 ms through the TypeScript references, each over 15 rounds of one token.
 
-Node and Chromium agree bit for bit in the strict mode, which uses no relaxed SIMD operation and
-no host exponential. The P2 probe read 500 of 500 rows bit-identical with zero flipped decisions in
-both modes, and the package proves the strict mode in Node and in Chromium against one committed
-digest. A tiny Qwen3.5 base, three Gated DeltaNet blocks and an attention block over `Q8_0`
-matrices, reads its own committed strict digest in Node and in Chromium, on the serial executor and
-on workers. A Qwen3.5 base's strict mode reads the host's `Math.log1p` for the delta blocks'
-softplus, as every base reads the host's `Math.cos`, `Math.sin`, and `Math.pow` for its rotary
-table. On SmolLM2-360M-Instruct, a greedy and a seeded generation from the rendered chat prompt
-write the committed tokens and reasons on the serial executor and on 15 workers, in Node in the
-service gates and in Chromium on the isolated page in a probe run on 2026-11-21. What stays
-unproved: another engine than V8, such as SpiderMonkey or JavaScriptCore, and the fast mode across
-CPUs, where a relaxed multiply-add can fuse differently. The browser tests run on a cross-origin
-isolated page, where `WebThreadHost` runs a caller program on Web Workers, carries the parity
-digest through `ThreadExecutor`, and wakes a spinning wait with the `THREAD` code for a worker that
-fails after the start.
+In the strict mode, which uses no relaxed SIMD operation and no host exponential, Node and Chromium
+read the same committed digests. The P2 probe read 500 of 500 rows bit-identical with zero flipped
+decisions in both modes, and the package proves the strict mode in Node and in Chromium against one
+committed digest. A tiny Qwen3.5 base, three Gated DeltaNet blocks and an attention block over
+`Q8_0` matrices, reads its own committed strict digest in Node and in Chromium, on the serial
+executor and on workers, with one committed digest of its memory from the blocks' caches up to the
+quantized activations, read after each predict. The strict mode reads the host's `Math.log1p` for a
+Qwen3.5 base's softplus, and every base reads the host's `Math.cos`, `Math.sin`, and `Math.pow` for
+its rotary table, each in double precision. In a probe run on 2026-11-26, Node 22.23.5 and the
+Chromium 159.0.8154.6 of Playwright 1.65.1 returned doubles one unit apart from `Math.log1p`,
+`Math.cos`, and `Math.sin` on a share of inputs, while every committed digest and the memory digest
+read equal on both hosts. On SmolLM2-360M-Instruct, a greedy and a seeded generation from the
+rendered chat prompt write the committed tokens and reasons on the serial executor and on 15
+workers, in Node in the service gates and in Chromium on the isolated page in a probe run on
+2026-11-21. What stays unproved: an input whose double lands within that unit of a single-precision
+rounding boundary, where the two hosts would store different values; another engine than V8, such
+as SpiderMonkey or JavaScriptCore; and the fast mode across CPUs, where a relaxed multiply-add can
+fuse differently. The browser tests run on a cross-origin isolated page, where `WebThreadHost` runs
+a caller program on Web Workers, carries the parity digest through `ThreadExecutor`, and wakes a
+spinning wait with the `THREAD` code for a worker that fails after the start.
 
 ### Agreement with Ollama
 
@@ -951,10 +956,10 @@ and every position that agrees, decisive or not:
 | long          | 400 of 400     | 510 of 512     |
 
 The bar is met in every stratum, each at 100% of at least 384 decisive positions, 4,019 in all.
-The reserve rule drew 2 reserve members in prose, 7 in code, and 11 in rendered chat, and the
-non-ASCII stratum's 86 main members reach 1,594 decisive positions although 11 of their replies end
-the reading at Ollama's first merged entry. Learn's token count equals Ollama's `prompt_eval_count`
-on all 310 sealed prompts, 56,227 tokens by Ollama's counts.
+The reserve rule drew 2 reserve members in prose, 7 in code, 11 in rendered chat, and 1 in long,
+and the non-ASCII stratum's 86 main members reach 1,594 decisive positions although 6 of their
+replies end the reading at Ollama's first merged entry. Learn's token count equals Ollama's
+`prompt_eval_count` on all 310 sealed prompts, 56,227 tokens by Ollama's counts.
 
 Two controls read below the bar in every stratum. The one-position shift reads at most 7.28% of a
 stratum's decisive positions, in non-ASCII, and at most 2.86% on the control subset, the first four
@@ -996,14 +1001,22 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
     consumer replays a shorter prefix.
   - **A relaxed `recur`.** `recur` runs one body in both modes, with no relaxed SIMD instruction.
     A fast-mode body with relaxed instructions comes with item 5's speed bar.
-  - **An arithmetic `log1p`.** The softplus reads the host's `Math.log1p` in both modes. An
-    arithmetic logarithm comes in with the first host whose engine is not V8.
+  - **Arithmetic `log1p`, `cos`, and `sin`.** The softplus reads the host's `Math.log1p`, and the
+    rotary table the host's `Math.cos` and `Math.sin`, in both modes, and Node and Chromium return
+    doubles one unit apart from them on a share of inputs. Arithmetic functions come in when a
+    committed digest or the hybrid memory digest reads different across hosts, when a host whose
+    engine is not V8 is admitted, or with item 5's unit that moves work between a page and the
+    server.
   - **A head at depth 24.** Train's reading on the 0.8B file fitted its head at depth 12. Depth 24
     comes in when a head at depth 12 does not beat its shuffled-label control.
   - **A multi-turn template claim.** `QWEN35_CHAT_TEMPLATE` is claimed for an optional system turn
     and one user turn. A claim over earlier assistant turns comes with item 7.
   - **Qwen3.5's own template.** The subset refuses the file's template at `namespace`. Rendering it
     comes with the template language of item 16.
+  - **Go's trim in `QWEN35_CHAT_TEMPLATE`.** The template trims a content as Jinja's `trim` does,
+    so it strips U+001C to U+001F at a content's edges, which Ollama's renderer keeps. A trim that
+    matches Go's `strings.TrimSpace` comes with item 7's multi-turn template claim, which records
+    Ollama's renders, or with a recorded prompt mismatch traced to such a content.
   - **A presence penalty.** The sampler has none for Qwen3.5. It comes with item 7's sampled
     readings.
   - **The real file in Chromium.** The browser gates read a tiny Qwen3.5 base, and the 0.8B file in
@@ -1923,10 +1936,13 @@ The shipped template's limits, by concern:
 - **Thinking.** The generation prompt closes an empty think block, so the model answers without
   reasoning first, and the provider refuses a `think` of `true`. Ollama's `qwen3.5` renderer turns
   thinking on unless a request sets `think` to `false`, so compare against Ollama with that setting.
-- **Turns.** For one user turn after at most one leading system turn, the text holds the lines
-  Ollama's renderer writes with `think` set to `false`. The template writes any other conversation's
-  messages the same way, and learn claims no match for an earlier assistant turn, a later system
-  turn, or a tool turn.
+- **Turns.** For one user turn after at most one leading system turn, whose contents hold none of
+  U+001C to U+001F at either edge, the text holds the lines Ollama 0.40.18's renderer writes with
+  `think` set to `false`. That match is read from the renderer's source, and no prompt the renderer
+  wrote is recorded. The template trims a content as Jinja's `trim` does, which strips U+001C to
+  U+001F at its edges where the renderer's Go `strings.TrimSpace` keeps them. The template writes
+  any other conversation's messages the same way, and learn claims no match for an earlier
+  assistant turn, a later system turn, or a tool turn.
 - **Tools.** It renders no tool definition and no tool call, which the provider refuses.
 
 The compiler's recursive descent, from [`compilers.ts`](../src/core/compilers.ts):
@@ -2252,7 +2268,8 @@ The proofs behind this guide, by subject:
   [`tests/src/browser/integration.test.ts`](../tests/src/browser/integration.test.ts): the strict
   mode's committed parity digest in Node, and in Chromium on the serial executor and through
   `ThreadExecutor` on Web Workers, and the tiny Qwen3.5 base's committed strict digest, which a
-  flipped convolution-tap bit changes.
+  flipped convolution-tap bit changes, beside its memory digest over the caches and working rows,
+  which a last-bit flip in a delta block changes where the strict digest does not.
 - [`tests/src/core/integration.test.ts`](../tests/src/core/integration.test.ts),
   [`tests/src/server/integration.test.ts`](../tests/src/server/integration.test.ts), and
   [`tests/src/browser/integration.test.ts`](../tests/src/browser/integration.test.ts): the strict
@@ -2275,7 +2292,8 @@ The proofs behind this guide, by subject:
   `predict` over the cache against a fresh backbone, each generation reason at its boundary, an
   abort mid-forward, between tokens, and after a forward's last block check, and two generations
   interleaved on one backbone; on the tiny Qwen3.5 base, the promoted reference forward's bits and
-  a cold `predict`'s bits after an extension, a divergence, an `embed`, an abort, and a repeat.
+  a cold `predict`'s bits after an extension, a divergence shorter and one longer than the cached
+  sequence, an `embed`, an abort, and a repeat.
 - [`tests/src/core/mixers/AttentionMixer.test.ts`](../tests/src/core/mixers/AttentionMixer.test.ts):
   an attention block's keys and values cached at their positions, and its refusals.
 - [`tests/src/core/mixers/DeltaMixer.test.ts`](../tests/src/core/mixers/DeltaMixer.test.ts): a delta
@@ -2312,8 +2330,8 @@ The proofs behind this guide, by subject:
     reference host; on SmolLM2-360M-Instruct, a greedy and a seeded generation from the rendered
     chat prompt that write the committed tokens and reasons on the serial executor and on 15 Node
     workers, where a moved seed writes others; on Qwen3.5-0.8B, one greedy user turn through
-    `createAgent` with `QWEN35_CHAT_TEMPLATE` that decodes cleanly and ends on `<|im_end|>` or at the
-    context limit;
+    `createAgent` with `QWEN35_CHAT_TEMPLATE` that decodes cleanly and ends on `<|im_end|>`, which
+    the case requires;
   - [`tests/service/provider.test.ts`](../tests/service/provider.test.ts): a reply streamed through
     `createAgent` with its default options from a provider with its default sampler, its deltas,
     usage, and model stop checked against the prompt and draws the backbone recorded, and

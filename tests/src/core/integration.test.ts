@@ -12,10 +12,12 @@ import {
 	buildTinyChatBase,
 	buildTinyHybridBase,
 	computeGenerationParity,
+	computeHybridMemory,
 	computeHybridParity,
 	computeParity,
 	flipTensorBit,
 	HYBRID_DIGEST,
+	HYBRID_MEMORY_DIGEST,
 	GENERATION_DIGEST,
 	GENERATION_DIGEST_CASES,
 	GENERATION_DIGEST_OUTPUTS,
@@ -79,13 +81,21 @@ describe('the strict forward over compressed fixtures on the serial executor, in
 // Workers share one memory on the cross-origin isolated page `tests/setupIsolation.ts` holds.
 // The hybrid forward's Node serial reading: Node workers in `tests/src/server/integration.test.ts`,
 // and Chromium serial and threaded in `tests/src/browser/integration.test.ts`, read the same
-// `HYBRID_DIGEST`. The planted control runs here, beside the reading it controls.
+// `HYBRID_DIGEST` and `HYBRID_MEMORY_DIGEST`. The planted controls run here, beside the readings
+// they control.
 describe('the strict hybrid forward on the serial executor, in Node', () => {
 	it('reads the committed hybrid digest, and another when one bit of one delta weight flips', async () => {
 		expect(await computeHybridParity(HYBRID)).toBe(HYBRID_DIGEST)
 		const flipped = await computeHybridParity(flipTensorBit(HYBRID, 'blk.1.ssm_conv1d.weight', 22))
 		expect(flipped).toMatch(/^[0-9a-f]{64}$/)
 		expect(flipped).not.toBe(HYBRID_DIGEST)
+	})
+
+	it('reads the committed hybrid memory digest, and another when the last bit of one delta weight flips', async () => {
+		expect(await computeHybridMemory(HYBRID)).toBe(HYBRID_MEMORY_DIGEST)
+		const flipped = await computeHybridMemory(flipTensorBit(HYBRID, 'blk.1.ssm_a', 0))
+		expect(flipped).toMatch(/^[0-9a-f]{64}$/)
+		expect(flipped).not.toBe(HYBRID_MEMORY_DIGEST)
 	})
 })
 

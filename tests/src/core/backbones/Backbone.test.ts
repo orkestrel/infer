@@ -891,7 +891,7 @@ describe('Backbone', () => {
 		).toBe(false)
 	})
 
-	it('continues a hybrid predict only from a cached proper prefix, and gives the bits of a cold predict after an extension, a divergence, an embed, an abort, and a repeat', async () => {
+	it('continues a hybrid predict only from a cached proper prefix, and gives the bits of a cold predict after an extension, a shorter and a longer divergence, an embed, an abort, and a repeat', async () => {
 		const [
 			head = [],
 			extended = [],
@@ -900,6 +900,7 @@ describe('Backbone', () => {
 			embedded = [],
 			after = [],
 			resumed = [],
+			branched = [],
 		] = HYBRID_STATE_SEQUENCES
 		const controller = new AbortController()
 		const options = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
@@ -921,6 +922,7 @@ describe('Backbone', () => {
 			[[], 0, resumed],
 			[head, 0, extended],
 			[longer, 0, divergent],
+			[longer, 0, branched],
 			[embedded, 2, after],
 			[head, 0, head],
 		]

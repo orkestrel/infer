@@ -2846,8 +2846,9 @@ export const HYBRID_SEQUENCES: ReadonlyArray<readonly number[]> = Object.freeze(
 /**
  * Lists the sequences the state rule's proof predicts on one hybrid backbone: a head; its extension;
  * a longer sequence; one that diverges inside the longer one; a state that shares the head's opening
- * tokens and extends it, which an `embed` reads; a sequence that extends that state; and another
- * extension of the head, predicted after an aborted predict of the first.
+ * tokens and extends it, which an `embed` reads; a sequence that extends that state; another
+ * extension of the head, predicted after an aborted predict of the first; and a sequence longer
+ * than the longer one that diverges inside it, which only the proper-prefix comparison runs cold.
  */
 export const HYBRID_STATE_SEQUENCES: ReadonlyArray<readonly number[]> = Object.freeze([
 	[72, 101, 108, 108, 111],
@@ -2857,6 +2858,7 @@ export const HYBRID_STATE_SEQUENCES: ReadonlyArray<readonly number[]> = Object.f
 	[72, 101, 108, 108, 111, 32],
 	[72, 101, 108, 108, 111, 32, 99],
 	[72, 101, 108, 108, 111, 32, 99],
+	[72, 101, 108, 108, 111, 32, 119, 200, 33, 17, 90],
 ])
 
 /**
@@ -3767,9 +3769,13 @@ export interface HeadFixture {
 	readonly weights: HeadWeights
 }
 
-/** Pairs an executor that delegates to a real one with the recorders of its multiplies and gates. */
+/**
+ * Pairs an executor that delegates to a real one with the recorders of its starts, multiplies, and
+ * gates.
+ */
 export interface RecordingExecutor {
 	readonly executor: ExecutorInterface
+	readonly starts: RecorderInterface<readonly [ExecutorContext]>
 	readonly multiplies: RecorderInterface<readonly [MultiplyCommand]>
 	readonly gates: RecorderInterface<readonly [GateCommand]>
 }
@@ -4630,8 +4636,8 @@ export function computeReferenceDistribution(
 }
 
 /**
- * Creates an executor that records each multiply and each gate, calls a hook with the multiplies so
- * far, and delegates every call to a real executor.
+ * Creates an executor that records each start's context, each multiply, and each gate, calls a hook
+ * with the multiplies so far, and delegates every call to a real executor.
  *
  * @param inner - The real executor
  * @param hook - Called after each multiply is recorded, before it runs
@@ -4641,6 +4647,7 @@ export function createRecordingExecutor(
 	inner: ExecutorInterface,
 	hook?: (count: number) => void,
 ): RecordingExecutor {
+	const starts = createRecorder<readonly [ExecutorContext]>()
 	const multiplies = createRecorder<readonly [MultiplyCommand]>()
 	const gates = createRecorder<readonly [GateCommand]>()
 	return {
@@ -4648,7 +4655,10 @@ export function createRecordingExecutor(
 			get shared() {
 				return inner.shared
 			},
-			start: async (context: ExecutorContext, signal?: AbortSignal) => inner.start(context, signal),
+			start: async (context: ExecutorContext, signal?: AbortSignal) => {
+				starts.handler(context)
+				await inner.start(context, signal)
+			},
 			multiply: (command: MultiplyCommand) => {
 				multiplies.handler(command)
 				hook?.(multiplies.count)
@@ -4663,6 +4673,7 @@ export function createRecordingExecutor(
 			recur: (command) => inner.recur(command),
 			destroy: async () => inner.destroy(),
 		},
+		starts,
 		multiplies,
 		gates,
 	}
@@ -5757,6 +5768,56 @@ export async function computeHybridParity(
  */
 export const HYBRID_DIGEST: Digest =
 	'708c013011f8049153d341bf86277a0d6a41be0916de5bade21d4c57c62e1e07'
+
+/**
+ * Computes the digest of what the tiny hybrid base's strict forward stores through an executor: the
+ * memory's bytes from the blocks' caches up to the quantized region, read after each
+ * `HYBRID_SEQUENCES` sequence is predicted in turn on one backbone `createBackbone` loads in the
+ * strict mode, end to end.
+ *
+ * @remarks
+ * The region holds every block's cache and every activation row. A delta block's output reaches the
+ * logits and features `computeHybridParity` digests only through its `Q8_0` output projection,
+ * whose input quantizer can erase a last-bit change; this digest reads that output as stored.
+ *
+ * @param base - The base file's bytes
+ * @param executor - The executor; default: a fresh serial executor
+ * @returns The digest
+ */
+export async function computeHybridMemory(
+	base: Uint8Array<ArrayBuffer>,
+	executor: ExecutorInterface = createSerialExecutor(),
+): Promise<Digest> {
+	const recording = createRecordingExecutor(executor)
+	const backbone = await createBackbone(new MemorySource(base), {
+		executor: recording.executor,
+		strict: true,
+		limit: TINY_HYBRID_LIMIT,
+	})
+	try {
+		const [{ memory, architecture, limit }] = requireValue(
+			recording.starts.calls[0],
+			'the context the backbone started its executor on',
+		)
+		const { cache, quantized } = computeMemoryLayout(architecture, limit)
+		const regions: Uint8Array[] = []
+		for (const tokens of HYBRID_SEQUENCES) {
+			await backbone.predict(tokens)
+			regions.push(new Uint8Array(memory.buffer).slice(4 * cache, quantized))
+		}
+		return await digestBytes(joinBytes(regions))
+	} finally {
+		await backbone.destroy()
+	}
+}
+
+/**
+ * Holds the digest `computeHybridMemory` reads from the tiny hybrid base built from its default
+ * seed, recorded on 2026-11-26 on the serial executor in Node; Node workers, and Chromium on the
+ * serial executor and on Web Workers, read it too.
+ */
+export const HYBRID_MEMORY_DIGEST: Digest =
+	'402c29f83e80315d9d5e3900a78680a39926983ed6ba32f719b2320d88e05c80'
 
 /**
  * Lists the generations the generation digest covers on the tiny chat base: every
@@ -6957,9 +7018,12 @@ export const JINJA_TRIMS: ReadonlyArray<
 /**
  * Lists the conversations `QWEN35_CHAT_TEMPLATE` renders, each with the text it writes, with
  * thinking off. The first row is, byte for byte, the system-and-user prompt the Qwen3.5 forward probe
- * sent Ollama on 2026-11-25, whose 29 ids the Ollama runner's tokenizer and learn's agree on; the
- * lines are the ones Ollama's `qwen3.5` renderer writes for a system and a user turn when a request
- * sets `think` to `false`.
+ * sent Ollama on 2026-11-25 in raw mode, whose 29 ids the Ollama runner's tokenizer and learn's
+ * agree on. For contents that hold none of U+001C to U+001F at either edge, the lines are the ones
+ * Ollama 0.40.18's `qwen3.5` renderer writes for a system and a user turn when a request sets
+ * `think` to `false`, as read from that renderer's source; no prompt the renderer wrote is
+ * recorded. The row of contents edged with U+001C to U+001F pins learn's render of them: Jinja's
+ * `trim` strips those characters, and the renderer's Go `strings.TrimSpace` keeps them.
  */
 export const QWEN35_CHAT_RENDERS: readonly ChatTemplateFixture[] = Object.freeze([
 	{
@@ -6987,6 +7051,16 @@ export const QWEN35_CHAT_RENDERS: readonly ChatTemplateFixture[] = Object.freeze
 		prompt: true,
 		expected:
 			'<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nName  a\n\nfruit.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n',
+	},
+	{
+		name: "contents edged with U+001C to U+001F, trimmed as Jinja trims them where Ollama's renderer keeps them",
+		messages: [
+			{ id: 'm1', role: 'system', content: '\u001eBe brief.\u001f' },
+			{ id: 'm2', role: 'user', content: '\u001cHi\u001d' },
+		],
+		prompt: true,
+		expected:
+			'<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n',
 	},
 	{
 		name: 'template syntax in a content, written as it stands',

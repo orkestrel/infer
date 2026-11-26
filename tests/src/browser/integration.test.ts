@@ -30,10 +30,12 @@ import {
 	TINY_HYBRID_ARCHITECTURE,
 	computeGenerationParity,
 	computeHybridLogits,
+	computeHybridMemory,
 	computeHybridParity,
 	computeParity,
 	createRangeFetch,
 	HYBRID_DIGEST,
+	HYBRID_MEMORY_DIGEST,
 	HYBRID_SEQUENCES,
 	predictCold,
 	TINY_HYBRID_LIMIT,
@@ -133,15 +135,19 @@ describe('the strict forward and a head on the serial executor, in Chromium', ()
 	})
 })
 
-// The hybrid forward in Chromium: the strict digest `tests/src/core/integration.test.ts` reads in
-// Node, on the serial executor and beside three Web Workers, and the promoted reference's bits on
-// the serial executor's TypeScript kernels.
+// The hybrid forward in Chromium: the strict digest and memory digest
+// `tests/src/core/integration.test.ts` reads in Node, on the serial executor and beside three Web
+// Workers, and the promoted reference's bits on the serial executor's TypeScript kernels.
 describe('the strict hybrid forward, in Chromium', () => {
-	it('reads the committed hybrid digest on the serial executor and running KERNEL_PROGRAM on three Web Workers', async () => {
+	it('reads the committed hybrid digest and hybrid memory digest on the serial executor and running KERNEL_PROGRAM on three Web Workers', async () => {
 		expect(await computeHybridParity(HYBRID)).toBe(HYBRID_DIGEST)
+		expect(await computeHybridMemory(HYBRID)).toBe(HYBRID_MEMORY_DIGEST)
 		expect(
 			await computeHybridParity(HYBRID, createThreadExecutor(new WebThreadHost({ size: 3 }))),
 		).toBe(HYBRID_DIGEST)
+		expect(
+			await computeHybridMemory(HYBRID, createThreadExecutor(new WebThreadHost({ size: 3 }))),
+		).toBe(HYBRID_MEMORY_DIGEST)
 	})
 
 	it("predicts the promoted reference forward's bits on the serial executor's TypeScript kernels", async () => {

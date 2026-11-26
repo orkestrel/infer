@@ -150,7 +150,7 @@ describe('host identity of greedy and seeded generation on SmolLM2-360M-Instruct
 // observation and holds no bar.
 describe('one user turn on Qwen3.5-0.8B q8_0 through createAgent with default options, over 15 Node workers', () => {
 	it(
-		'answers greedily under the shipped template, its content decoding cleanly and ending on <|im_end|> or at the context limit',
+		'answers greedily under the shipped template, its content decoding cleanly and ending on <|im_end|>',
 		{ timeout: 240_000 },
 		async () => {
 			const begun = performance.now()
@@ -195,25 +195,22 @@ describe('one user turn on Qwen3.5-0.8B q8_0 through createAgent with default op
 			expect(result.content).toBe(tokenizer.decode(tokens))
 			expect(result.content).not.toMatch(UNCLEAN_TEXT)
 			expect(result.content.trim().length).toBeGreaterThan(0)
-			// The provider sets no token cap, so a reply ends on an end token or at the backbone's limit.
-			expect(['end', 'context']).toContain(reason)
-			expect(reason === 'end' || sent.length + tokens.length === backbone.limit).toBe(true)
-			const completion = tokens.length + (reason === 'end' ? 1 : 0)
+			// The provider sets no token cap, and the reply must end on an end token, not at the limit.
+			expect(reason).toBe('end')
+			const completion = tokens.length + 1
 			expect(result.usage).toStrictEqual({
 				prompt: sent.length,
 				completion,
 				total: sent.length + completion,
 			})
 			expect(result.partial).toBe(false)
-			expect(result.stop?.layer).toBe(reason === 'end' ? undefined : 'model')
-			// A reply that ended on an end token ended on `<|im_end|>`: it is the greedy draw that follows.
+			expect(result.stop?.layer).toBeUndefined()
+			// The end token is `<|im_end|>`: it is the greedy draw that follows the reply.
 			const stop = tokenizer.encode('<|im_end|>')
 			expect(stop).toHaveLength(1)
-			const next =
-				reason === 'end'
-					? Array.from(computeTopK(await backbone.predict([...sent, ...tokens]), 1))
-					: stop
-			expect(next).toStrictEqual(stop)
+			expect(
+				Array.from(computeTopK(await backbone.predict([...sent, ...tokens]), 1)),
+			).toStrictEqual(stop)
 		},
 	)
 })

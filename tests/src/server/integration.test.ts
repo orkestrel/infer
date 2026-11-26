@@ -20,8 +20,10 @@ import {
 	buildTinyWeights,
 	collectGeneration,
 	computeGenerationParity,
+	computeHybridMemory,
 	computeHybridParity,
 	HYBRID_DIGEST,
+	HYBRID_MEMORY_DIGEST,
 	computeParity,
 	computeReferenceFeature,
 	computeReferenceLogits,
@@ -190,13 +192,19 @@ describe('a backbone and a judge over Node worker threads', async () => {
 		)
 	})
 
-	it('reads the committed hybrid digest with KERNEL_PROGRAM on Node workers', async () => {
+	it('reads the committed hybrid digest and hybrid memory digest with KERNEL_PROGRAM on Node workers', async () => {
 		expect(
 			await computeHybridParity(
 				buildTinyHybridBase(),
 				createThreadExecutor(createNodeThreadHost({ size: 3 })),
 			),
 		).toBe(HYBRID_DIGEST)
+		expect(
+			await computeHybridMemory(
+				buildTinyHybridBase(),
+				createThreadExecutor(createNodeThreadHost({ size: 3 })),
+			),
+		).toBe(HYBRID_MEMORY_DIGEST)
 	})
 
 	it('reads the committed parity digest with KERNEL_PROGRAM on Node workers', async () => {
