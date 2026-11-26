@@ -30,3 +30,4 @@
 | 2026-11-25 | User: train must work too; its proof on the hybrid base restored | `user` | `designs/qwen35.md` § 7 |
 | 2026-11-25 | `qwn-types`: the architecture, layouts, reader, and tokenizer | `opus`, Claude Opus 5.5 | `fc3d9e0` |
 | 2026-11-25 | `qwn-seal`: the fresh sealed set | `builder`, Claude Sonnet 5.5 | `f9fca92` |
+| 2026-11-25 | `qwn-forward`: the hybrid forward, its state rule, and the delta references | `opus`, Claude Opus 5.5 | `a5ec9d8` |

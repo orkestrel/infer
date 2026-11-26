@@ -101,4 +101,5 @@ Learn's practices from item 2's and item 3's debriefs, under the user's ranking 
   - **`qwn-oracle` agreed** (`research/qwen.md` § 12): every decisive position on the tiny files and the real one, bit for bit whole against token by token. The design stands.
   - **The user, on the head reading:** "Sounds good, let's go with your recommendations. For now we're just making sure our packages work with what exists and getting the foundation of these packages on solid foundation." Item 4 runs no fit; its head reads wait for clean rows.
   - **Train works on the hybrid base:** item 4 keeps the proof, over rows `reason` labels and no hosted model wrote (design § 7, unit `qwn-train`). Nothing of train's roadmap left.
-- **Next action:** `qwn-types` lands; then `qwn-forward`, beside `qwn-seal`.
+  - **`qwn-types`** (`fc3d9e0`) and **`qwn-forward`** (`a5ec9d8`) landed: learn reads and runs Qwen3.5, and the real 0.8B file agrees with Ollama's recorded replies at 218 of 218 decisive positions, with every SmolLM2 digest unchanged. **The fresh set is sealed** (`f9fca92`, tag `qwn-seal`), and Ollama's replies to it are being recorded.
+- **Next action:** `qwn-kernels`, `qwn-chat`, and `qwn-train` side by side; then `qwn-agree` on the recording.
