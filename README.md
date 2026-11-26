@@ -4,7 +4,8 @@
 > decisions behind `JudgeInterface`, and generates text behind `ProviderInterface`: on one thread
 > from `src/core` on any host, or across worker threads from its Node and browser faces.
 
-The package loads a frozen Llama-style base file and the linear head files fitted on it, and
+The package loads a frozen base file, a Llama-family decoder or Qwen3.5's text model, and the
+linear head files fitted on it, and
 answers the choice, score, and noul questions `@orkestrel/agent` asks. From a base file that carries
 a chat template, it generates and streams replies through `@orkestrel/agent`'s `createAgent`, with
 greedy or seeded sampling and stop strings. It imports a Hugging Face checkpoint into a base file in
