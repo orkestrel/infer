@@ -19,6 +19,7 @@ import type {
 	StudyAgreementDraw,
 	StudyAgreementFlip,
 	StudyAgreementNaming,
+	StudyAgreementRecording,
 	StudyAgreementRows,
 	StudyAgreementSize,
 	StudyAgreementStratum,
@@ -28,7 +29,7 @@ import type {
 	StudyGuide,
 } from '../studies/generation/index.js'
 import * as ollama from '@orkestrel/ollama'
-import { isNumber, isRecord, isString, parseJSON, seededRandom } from '@orkestrel/contract'
+import { isArray, isNumber, isRecord, isString, parseJSON, seededRandom } from '@orkestrel/contract'
 import { createOllamaFixture } from '@orkestrel/ollama/server'
 import { StudySeries, buildStudySchedule, parseStudyProfile } from '@orkestrel/study'
 import {
@@ -60,7 +61,9 @@ import {
 	StudyGenerationDriver,
 	computeStudyAgreementStratum,
 	computeStudySetDigest,
+	isStudyAgreementReading,
 	matchesStudyAgreementDecisive,
+	matchesStudyKeys,
 	readStudyAgreementClean,
 	renderStudyAgreementKey,
 	selectStudyAgreementScenarios,
@@ -283,6 +286,131 @@ export const STUDY_QWEN_SEALS: Readonly<Record<string, string>> = Object.freeze(
 	rubric: 'ac4727cfd8fd1802dc5bb4fac7c2cda4c6ea43ba70c17bc4a4ac8255a4a26f23',
 	files: '6ef9a1ae62f817efee9bd8b19694357380ea219ede76c9b27230bf12a3829b76',
 })
+
+/**
+ * Holds the committed replay of the Qwen3.5 set's recording: its path, the SHA-256 of its committed
+ * bytes, and per stratum the decisive positions the reserve rule selects from Ollama's replies alone.
+ * The replay is the tracked renderer's text of `collectStudyAgreementRecording` over the 310 sealed
+ * results under `tmp/studies/qwen`, one result a scenario, laid out by the formatter, rendered
+ * 2026-11-25.
+ */
+export const STUDY_QWEN_REPLAY: Readonly<{
+	readonly path: string
+	readonly digest: string
+	readonly decisive: Readonly<Record<string, number>>
+}> = Object.freeze({
+	path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'qwen.json'),
+	digest: '5cae890615a545cb28445413d821cec334765bf061d00373f95026839c59cd6c',
+	decisive: Object.freeze({
+		prose: 395,
+		code: 388,
+		digits: 439,
+		unicode: 1594,
+		chat: 388,
+		whitespace: 415,
+		long: 400,
+	}),
+})
+
+/**
+ * Holds learn's forced rows over the Qwen3.5 replay: the committed fixture that keeps them, and the
+ * SHA-256 `computeStudyRowsDigest` reads over each arm, recorded 2026-11-25 before any score. The
+ * `clean` arm reads the file Ollama loads, over every scenario the reserve rule selects; the
+ * `flipped` arm reads a copy with the exponent flipped in every block's scale of
+ * `STUDY_QWEN_TENSOR`, over the control subset. Both were computed in the strict mode on 15 Node
+ * workers at the limit the `qwen` profile names.
+ */
+export const STUDY_QWEN_ROWS: Readonly<{
+	readonly path: string
+	readonly clean: string
+	readonly flipped: string
+}> = Object.freeze({
+	path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'qwenRows.json'),
+	clean: '719cc0017804d70bf199dbee3c4f49035138364f0999ae81729caf3240e9411c',
+	flipped: 'cbb8f8122e307cee4cbc18460bddac443d825f6c924d120d601d1ba5bca9a0f5',
+})
+
+/** Holds one arm's forced rows without Ollama's continuations: learn's reads and the scenarios whose read was a harness fault. */
+export type StudyQwenArm = Pick<StudyAgreementRows, 'readings' | 'harness'>
+
+/** Holds both arms of the Qwen3.5 rows file. */
+export interface StudyQwenRows {
+	/** Holds the rows of the file as Ollama loads it. */
+	readonly clean: StudyQwenArm
+	/** Holds the rows of the copy that carries the exponent flip. */
+	readonly flipped: StudyQwenArm
+}
+
+/**
+ * Parses one arm of the Qwen3.5 rows file: its `readings` as id and read pairs, and its `harness`
+ * ids.
+ * @param value - The parsed arm.
+ * @returns The arm, or undefined when a member is missing, malformed, or undeclared, or an id repeats.
+ * @example parseStudyQwenArm({ readings: [], harness: [] })?.readings.size // 0
+ */
+export function parseStudyQwenArm(value: unknown): StudyQwenArm | undefined {
+	if (
+		!isRecord(value) ||
+		!matchesStudyKeys(value, ['readings', 'harness']) ||
+		!isArray(value.readings) ||
+		!isArray(value.harness) ||
+		!value.harness.every(isString)
+	)
+		return undefined
+	const readings = value.readings.flatMap((pair) => {
+		if (!isArray(pair) || pair.length !== 2) return []
+		const [id, reading] = pair
+		return isString(id) && isStudyAgreementReading(reading) ? [[id, reading] as const] : []
+	})
+	const map = new Map(readings)
+	return map.size === value.readings.length
+		? { readings: map, harness: new Set(value.harness) }
+		: undefined
+}
+
+/**
+ * Parses the Qwen3.5 rows file's JSON text.
+ * @param text - The text.
+ * @returns Both arms, or undefined when the text is no JSON or an arm does not parse.
+ * @example parseStudyQwenRows('{}') // undefined
+ */
+export function parseStudyQwenRows(text: string): StudyQwenRows | undefined {
+	const value = parseJSON(text)
+	if (
+		!isRecord(value) ||
+		!matchesStudyKeys(value, ['version', 'clean', 'flipped']) ||
+		value.version !== '1'
+	)
+		return undefined
+	const clean = parseStudyQwenArm(value.clean)
+	const flipped = parseStudyQwenArm(value.flipped)
+	return clean === undefined || flipped === undefined ? undefined : { clean, flipped }
+}
+
+/**
+ * Collects every recorded scenario whose prompt learn's tokenizer counts otherwise than Ollama's
+ * `prompt_eval_count`, a scenario with no prompt included.
+ * @param recording - The recording's continuations and prompts.
+ * @param tokenizer - The tokenizer that counts.
+ * @returns Each such scenario with learn's count, absent when the recording holds no prompt, and Ollama's, in the continuations' order.
+ * @example collectStudyAgreementMiscounts(recording, tokenizer) // [] when every count matches
+ */
+export function collectStudyAgreementMiscounts(
+	recording: Pick<StudyAgreementRecording, 'continuations' | 'prompts'>,
+	tokenizer: Pick<TokenizerInterface, 'encode'>,
+): ReadonlyArray<{
+	readonly scenario: string
+	readonly learned: number | undefined
+	readonly ollama: number
+}> {
+	return [...recording.continuations].flatMap(([scenario, continuation]) => {
+		const prompt = recording.prompts.get(scenario)
+		const learned = prompt === undefined ? undefined : tokenizer.encode(prompt).length
+		return learned === continuation.prompt
+			? []
+			: [{ scenario, learned, ollama: continuation.prompt }]
+	})
+}
 
 /**
  * Builds the Qwen3.5 set's draw: its seed, sizes, authored lists, naming, control subset, and no
