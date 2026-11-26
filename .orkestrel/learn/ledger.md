@@ -32,3 +32,5 @@
 | 2026-11-25 | `qwn-seal`: the fresh sealed set | `builder`, Claude Sonnet 5.5 | `f9fca92` |
 | 2026-11-25 | `qwn-forward`: the hybrid forward, its state rule, and the delta references | `opus`, Claude Opus 5.5 | `a5ec9d8` |
 | 2026-11-25 | `qwn-train`: train on the hybrid base, and the real-file reading | `opus`, Claude Opus 5.5 | train `6bd2786` |
+| 2026-11-25 | `qwn-kernels`: `convolve` and `recur` compiled and dispatched | `opus`, Claude Opus 5.5 | `0470433` |
+| 2026-11-25 | `qwn-chat`: the provider's template option and `QWEN35_CHAT_TEMPLATE` | `builder`, Claude Sonnet 5.5 | `0470433` |
