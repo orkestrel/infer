@@ -36,3 +36,9 @@
 | 2026-11-25 | `qwn-chat`: the provider's template option and `QWEN35_CHAT_TEMPLATE` | `builder`, Claude Sonnet 5.5 | `0470433` |
 | 2026-11-25 | `qwn-latency`: the judge call's time and a live turn on the real file | `verifier`, Claude Sonnet 5.5 | `9b1b4c2` |
 | 2026-11-26 | `qwn-agree`: learn against Ollama on the sealed Qwen3.5 set | `builder`, Claude Sonnet 5.5 | `55533ad` |
+| 2026-11-26 | `qwn-falsify`: lanes A (Sonnet 5.5) and B (Opus 5.5) | `reviewer` | `tmp/units/qwn-falsify-{a,b}-verdict.md` |
+| 2026-11-26 | `qwn-fixplan` and `qwn-claim7`: the fix and the re-audit's design question, ruled | `planner`, Claude Fable 5.2 (read-only consultation) | `tmp/units/qwn-fixplan-consult.md`, `qwn-claim7-consult.md` |
+| 2026-11-26 | `qwn-fix`: the falsify round's repairs | `opus`, Claude Opus 5.5 | `42369f6` |
+| 2026-11-26 | `qwn-verify`: the fix's mutations and the tree-wide gates | `verifier`, Claude Sonnet 5.5 | `tmp/units/qwn-verify-report.md` |
+| 2026-11-26 | `qwn-reaudit`: claims 7 and 11 re-verdicted, then R1 and R2 closed | `reviewer`, Claude Haiku 5.5 | `tmp/units/qwn-reaudit-verdict.md` |
+| 2026-11-26 | Claim 7's limit stated exactly, the live turn's end asserted first | Orchestrator, on Fable's ruling | `27c63ba` |
