@@ -162,13 +162,13 @@ Each one reads a timing, so each is `--solo` and runs only when the Orchestrator
 1. `s2-tile-1`, `--cap 290`, `--solo`, estimated 60 to 130 s:
 
    ```
-   export PATH="/c/Users/mikes/scoop/apps/nodejs22/current:$PATH" && node C:/Users/mikes/WebstormProjects/scaffold/.agents/skills/orkestrel-parallel/scripts/lane.ts --label s2-tile --journal tmp/units/s2-tile-1.jsonl --errors tmp/units/s2-tile-1.err --cap 290 --solo -- node node_modules/vitest/vitest.mjs run --config vite.config.ts --no-cache --reporter=verbose --project probe tmp/probes/s2-tile/tile.test.ts
+   export PATH="<home>/scoop/apps/nodejs22/current:$PATH" && node <home>/WebstormProjects/scaffold/.agents/skills/orkestrel-parallel/scripts/lane.ts --label s2-tile --journal tmp/units/s2-tile-1.jsonl --errors tmp/units/s2-tile-1.err --cap 290 --solo -- node node_modules/vitest/vitest.mjs run --config vite.config.ts --no-cache --reporter=verbose --project probe tmp/probes/s2-tile/tile.test.ts
    ```
 
 2. `s2-tile-2`, `--cap 290`, `--solo`, estimated 75 to 220 s:
 
    ```
-   export PATH="/c/Users/mikes/scoop/apps/nodejs22/current:$PATH" && node C:/Users/mikes/WebstormProjects/scaffold/.agents/skills/orkestrel-parallel/scripts/lane.ts --label s2-tile --journal tmp/units/s2-tile-2.jsonl --errors tmp/units/s2-tile-2.err --cap 290 --solo -- node node_modules/vitest/vitest.mjs run --config vite.config.ts --no-cache --reporter=verbose --project probe tmp/probes/s2-tile/scale.test.ts
+   export PATH="<home>/scoop/apps/nodejs22/current:$PATH" && node <home>/WebstormProjects/scaffold/.agents/skills/orkestrel-parallel/scripts/lane.ts --label s2-tile --journal tmp/units/s2-tile-2.jsonl --errors tmp/units/s2-tile-2.err --cap 290 --solo -- node node_modules/vitest/vitest.mjs run --config vite.config.ts --no-cache --reporter=verbose --project probe tmp/probes/s2-tile/scale.test.ts
    ```
 
 3. Reserve, `s2-tile-3`, `--cap 290`, `--solo`: a rerun of ticket 1 or 2 after a probe fix,
