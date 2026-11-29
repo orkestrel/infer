@@ -37,8 +37,22 @@ and `tests/studies/qwen4b.test.ts` proves them.
 `QAB_MODE=render`, and proves it equal to every sealed result with `QAB_MODE=verify`.
 `STUDY_QWEN4B_REPLAY` in `tests/setupStudy.ts` pins it. Run it from `tmp/probes/s1-agree4b/`.
 
+## The miss's diagnostic and the replacement control
+
+`s1-agree4b`'s brief 3, on 2026-11-29, ran two more probes from its own folder. Run them from
+`tmp/probes/s1-agree4b/` as their headers say.
+
+| File | Did |
+| --- | --- |
+| `diagnose.test.ts` | Fable's ruling A2: learn's own log-probabilities at `qwen4b-012`, positions 0 to 3, in the strict and the fast kernel modes, for Ollama's listed tokens and learn's top five. Its outcomes are written in its header and were fixed in the unit's report before it ran. |
+| `diagnosis.json` | Its output. At position 2 both modes pick a space and backquote (token 1510), Ollama's third choice, with learn's top two 3.956 nats apart in the strict mode and 1.918 in the fast one. Positions 0, 1, and 3 agree in both modes. It reads the ruling's second outcome: confident wrong. |
+| `identity.test.ts` | Computed the replacement control's identity, item 3's nibble swap over the 176 `Q4_K` tensors of the 4B file, by hashing each range with the swap applied in memory. It built no faulted copy and loaded no model. |
+| `identity.json` | Its output, which `STUDY_QWEN4B_SWAP` in `tests/setupStudy.ts` pins. |
+
 Each script's SHA-256 as copied:
 
+- `diagnose.test.ts`: `41009f5f4223b68d929c7e064b9120f38d989b06f1898e3919a60837aa5b7e41`
+- `identity.test.ts`: `4d4b1dccd6bdde8eadb5f8e413c816f80914d115b312533700e50d866619dc07`
 - `render.test.ts`: `2ef99fb6b5ad8088dca2bbd9566f4c132d812137b267595f886a33b2ac3900c2`
 
 - `draw.test.ts`: `6ff62d582ef5d61eac2c0fe8f8df56ed4e533a0abea71e4c2dbdb182127bebbb`

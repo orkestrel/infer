@@ -537,6 +537,73 @@ export const STUDY_QWEN4B_REPLAY: Readonly<{
 })
 
 /**
+ * Holds learn's forced rows over the `qwen4b` replay: the committed fixture that keeps them, and the
+ * SHA-256 `computeStudyRowsDigest` reads over each arm, recorded 2026-11-29 before any score. The
+ * `clean` arm reads the file Ollama loads, over every scenario the reserve rule selects; the
+ * `flipped` arm reads a copy with the exponent flipped in every block's scale of
+ * `STUDY_QWEN4B_TENSOR`, over the control subset. Both were computed in the strict mode on 15 Node
+ * workers at the limit the `qwen4b` profile names.
+ */
+export const STUDY_QWEN4B_ROWS: Readonly<{
+	readonly path: string
+	readonly clean: string
+	readonly flipped: string
+}> = Object.freeze({
+	path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'qwen4bRows.json'),
+	clean: '729836a7648cf024a41ebe0051eb337d211467ec454f40bc76b998abd7749914',
+	flipped: '3e46a77ce727c4c0a3592d0d963b974ea944923b44aabb31251015e5919b77be',
+})
+
+/**
+ * Holds what learn's clean rows read at the decisive positions of the `qwen4b` replay, pinned
+ * 2026-11-29 after the reading: `settled` of the replay's `decisive.mixed` agree with Ollama's token,
+ * and `miss` names the decisive position that does not, by its scenario and its position counted
+ * from 0.
+ */
+export const STUDY_QWEN4B_AGREEMENT: Readonly<{
+	readonly settled: number
+	readonly miss: Readonly<{ readonly scenario: string; readonly position: number }>
+}> = Object.freeze({
+	settled: 640,
+	miss: Object.freeze({ scenario: 'qwen4b-012', position: 2 }),
+})
+
+/**
+ * Holds the identity of the `qwen4b` set's replacement control, which the set's seal does not cover:
+ * it was declared 2026-11-29, before any run of it, because the exponent flip in
+ * `STUDY_QWEN4B_TENSOR` passed. The fault is the compressed files' nibble swap on their `q4_K_M`
+ * file, `swapStudyNibbles` over `STUDY_FAULT_REGIONS.nibble`, which swaps the nibbles of the `qs`
+ * bytes of every `Q4_K` block, here of the file `STUDY_QWEN4B_FILE.blob` names. `tensors` counts the
+ * `Q4_K` tensors, `named` the bytes the swap names, and `changed` those whose value it changes.
+ * `digest` is the SHA-256 of the planted file's bytes from `first`, the first named byte, up to
+ * `end`, the byte after the last named byte.
+ *
+ * The condition reads the control subset `criterion` names, learn in the strict mode on 15 Node
+ * workers at the limit the `qwen4b` profile names, against the clean rows `STUDY_QWEN4B_ROWS` pins.
+ * The control fails, as it must, only if the planted read misses no scenario and faults none, holds
+ * the clean read's count of decisive positions, above 0, and agrees at fewer than
+ * `STUDY_AGREEMENT_BAR` of them and at fewer than the clean read, which agrees at every one. A
+ * replacement that passes ends in a design question, with no third candidate.
+ */
+export const STUDY_QWEN4B_SWAP: Readonly<{
+	readonly criterion: string
+	readonly tensors: number
+	readonly named: number
+	readonly changed: number
+	readonly first: number
+	readonly end: number
+	readonly digest: string
+}> = Object.freeze({
+	criterion: 'mixed-subset',
+	tensors: 176,
+	named: 1_583_349_760,
+	changed: 1_465_823_635,
+	first: 532_450_128,
+	end: 2_648_582_976,
+	digest: '8b3b53ad66b046c41858c4605815b1f263f1cac66df7171a9ce964d1c8dee5cf',
+})
+
+/**
  * Builds the `qwen4b` set's draw: its seed, each class's size, its authored lists, naming, control
  * subset, and no consumer conversations, over a `qwen35` file's tokenizer and the template
  * `STUDY_QWEN_TEMPLATE`.
