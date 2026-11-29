@@ -1,12 +1,16 @@
-# learn: Qwen3.5's larger files (`ROADMAP.md` item 4, second chunk)
+# learn and train to publication; step 1, finishing Qwen3.5 (`ROADMAP.md` items 4 and 7)
 
 ## Goal
 
-`@orkestrel/learn` runs Qwen3.5's 2B and 4B text models from Ollama's `q4_K_M` files, as the first chunk runs 0.8B (`designs/qwen35.md`), in decisions and generation, with the 4-bit K formats read against Ollama on every matrix kind. `BF16` held resident and SmolLM2-360M-Instruct's compressed files move after completion (§ Deferred), since neither larger file needs the memory and the 360M files are wider coverage.
+`@orkestrel/learn` and `@orkestrel/train` reach a publishable pair that works well, in the five steps of § Sequence. The first step finishes Qwen3.5 on Ollama's files, as the first chunk runs 0.8B (`designs/qwen35.md`):
+- one larger file, `q4_K_M`, against Ollama, with the 4-bit K formats on every matrix kind;
+- the thinking and tool-call chat formats;
+- the multi-token-prediction head;
+- image input through the vision tower.
 
 ## Exit criterion
 
-As `ROADMAP.md` item 4 states it: learn agrees with Ollama on the same files, and `@orkestrel/train` trains and reads a head on this base on both hosts, over rows no hosted model wrote or labelled. The judge's latency bar is item 5's. The decision-head reads wait for rows no hosted model wrote or labelled, after learn and train are complete. The agreement reads as `guides/learn.md` § Agreement with Ollama reads it: a dedicated CPU daemon, never port 11434, on a set sealed before learn answers it.
+The first step closes as `ROADMAP.md` items 4 and 7 state it. Learn agrees with Ollama on the same files, on images, and on generation. `@orkestrel/train` trains and reads a head on this base on both hosts, over rows no hosted model wrote or labelled. The decision-head reads wait for rows no hosted model wrote or labelled (§ Open decisions). The agreement reads as `guides/learn.md` § Agreement with Ollama reads it: a dedicated CPU daemon, never port 11434, on a set sealed before learn answers it.
 
 ## Repositories
 
@@ -33,52 +37,58 @@ The first chunk's debrief (`.orkestrel/debrief.md`, D67–D97) carries these in.
 
 ## Open design questions
 
-- **Which files:** `qwen3.5:2b-q4_K_M` and `qwen3.5:4b-q4_K_M`. The user's Ollama store holds the 4B tag and not the 2B tag (listed 2026-11-28), so the 2B download is the chunk's first network read.
-- **Memory, answered:** neither file holds a `BF16` or `F16` matrix (`research/qwen.md` § 1, Published sizes: 2B `Q4_K` and `Q6_K`; 4B those and `Q8_0`), and with states and activations at a 2,048-token limit they take 38.5% and 77.0% of one 4 GiB memory (§ 6). The `F16` bytes are the vision tower's separate projector blob, which learn never opens. So `BF16` held resident is no longer this chunk's.
-- **The 4-bit K formats on every matrix kind:** item 3 read `Q4_K` and `Q6_K` against Ollama only through SmolLM2's feed-forward down matrices. The 2B file alone holds both on every matrix kind; the 4B file adds 32 value heads over 16 key heads, a layout learn admits and no real file has read.
-- **Set size (Fable, 2026-11-28):** one sealed set for both files, a single mixed stratum of about 40 scenarios (30 read, 10 in reserve) for one floor of 384 decisive positions, since the three sizes share one tokenizer and the 0.8B strata met their floors at about 27 scenarios each. About 34 minutes of Ollama time for 2B and 70 for 4B, scaled by parameter count from 21 s a trial and unmeasured: time one trial on each file before the seal.
+- **Which file:** one, by the user's direction of 2026-11-28 ("Why are we testing both 2b and 4b? I would rather just one or the other, not both"). Recommended: `qwen3.5:4b-q4_K_M` (§ Open decisions).
+  - It reads 32 value heads over 16 key heads, a layout learn admits and no real file has read.
+  - It takes 77.0% of one 4 GiB memory with states and activations at a 2,048-token limit (`research/qwen.md` § 6), so it tests the memory bound.
+  - It is already in the user's Ollama store (listed 2026-11-28).
+  - The 2B file adds only `Q4_K` on `ssm_alpha` and `ssm_beta` (`research/qwen.md` § 3, Formats across the layers), which tiny files cover.
+- **Memory, answered:** neither larger file holds a `BF16` or `F16` matrix (`research/qwen.md` § 1, Published sizes). The `F16` bytes are the vision tower's separate projector blob, which step 1 now opens for images.
+- **Set size (Fable, 2026-11-28):** a single mixed stratum of about 40 scenarios (30 read, 10 in reserve) for one floor of 384 decisive positions, since the sizes share one tokenizer and the 0.8B strata met their floors at about 27 scenarios each. That's about 70 minutes of Ollama time for 4B or 34 for 2B, scaled by parameter count from 21 s a trial and unmeasured, so time one trial before the seal.
+- **The vision tower:** the projector blob's encoder, Ollama's image preparation, and decoding PNG and JPEG files in learn, which moves to its own `@orkestrel` package when a second package needs it, as items 13 and 18 move theirs. No `@orkestrel` package decodes images today.
+- **The multi-token-prediction head:** Ollama's `*-mtp-*` tags carry it (`research/qwen.md` § 1); its drafts are kept only where greedy generation would emit the same tokens.
 
 ## Sequence
 
-The road from today to a finished, publishable pair that works well, in the ruled order (`tenets.md`, "The finished pair"). The user corrected the first version of this plan on 2026-11-28: "I think your estimates are way off, I want you to be more focused and provide more realistic estimates and making sure that we properly plan so we can get a works well first packages. I can understand the work in total taking a day or two but not each item." Remove an item's row when it closes.
+The road from today to a finished, publishable pair that works well, in the ruled order (`tenets.md`, "The finished pair"). The user corrected the first version of this plan on 2026-11-28: "I think your estimates are way off, I want you to be more focused and provide more realistic estimates and making sure that we properly plan so we can get a works well first packages. I can understand the work in total taking a day or two but not each item."
+
+Then, the same day, on what the second version moved after completion: "they are still important parts of the packages, I wouldn't want to publish without them, we just need to find proper ways to organize them into steps." The user's direction shapes the steps:
+- One larger Qwen3.5 file, not two.
+- Item 5's three parts built as "a single harness that runs them working together or independently as needed", run in sequence for every number.
+- Fine-tuning split into a preparation step and a training step.
+- Browser fine-tuning joined to the training step.
+- Item 7 joined to the rest of the Qwen3.5 work.
+
+Remove a step's row when it closes.
 
 **The measured pace.** The estimates are hours of running time, read from the commit times of the last two items:
 - Item 3 ran from 06:52 to its close at 16:32 on 2026-11-22, about 10 hours, design and audit included.
 - Item 4's first chunk, a new architecture, built from its accepted design (15:59 on 2026-11-25) to its sealed agreement (00:38) in about 9 hours, 1.8 of them Ollama's recording.
 - Its audit, repair, and re-audit took about 4 more hours. Its close and debrief took 3, mostly waiting on the user's ruling and two long test files.
 
-**How each item runs.**
-- One brief per item, with its units joined and disjoint writers in parallel.
-- One small sealed read against Ollama where the item claims agreement.
-- Fable reviews the next item's short design beside the current item's build.
-- Each item's independent audit (`tenets.md`, "Close each item with an independent audit") runs beside the next item's build, and its fixes land with that build.
+**How each step runs.**
+- One brief per step, with its units joined and disjoint writers in parallel.
+- One small sealed read against Ollama where the step claims agreement.
+- Fable reviews the next step's short design beside the current step's build.
+- Each step's independent audit (`tenets.md`, "Close each item with an independent audit") runs beside the next step's build, and its fixes land with that build.
 - One debrief covers the whole run, beside the release.
-- The ceremony that ran in series at item 4's first chunk now runs beside the build, so it adds little waiting.
 
-| # | Item | Works well first | Hours | Riskiest step |
+| # | Step | What it holds | Hours | Riskiest part |
 | --- | --- | --- | --- | --- |
-| 1 | Learn item 4, the rest | § Carried from the first chunk as one unit. The 2B and 4B `q4_K_M` files against Ollama on one sealed set of about 30 prompts with 10 in reserve, for one floor of 384 decisive positions. Train re-pins. | 3 | Ollama's recording, about 34 minutes for 2B and 70 for 4B (Fable's scaling, unmeasured), run while the carried units are written |
-| 2 | Learn item 5 | Server: a pool of backbones through `@orkestrel/pool`, and model files served by byte range. Browser: WGSL matrix kernels for the formats learn reads on both families, equal to the CPU path within a stated tolerance, the file cached through `@orkestrel/indexeddb`, progress through `@orkestrel/emitter`, and a real compressed file generating in Chromium. Together: a page loads the server's file and runs it, or hands the request to the server. The CPU speed against Ollama, the GPU against the CPU, and the 450 ms judge call are read and reported. Train item 1 closes. | 6 to 8 | Playwright's Chromium may get a software WebGPU adapter on this host: the GPU path is then proven correct, but its speed can't be read here |
-| 3 | Train item 2 with learn item 6 | The sealed generated-record test, with the unadapted models read on it as the headroom reading. A TypeScript backward pass and LoRA adapters on SmolLM2-135M's projections, checked against finite differences, with checkpoints. The backward multiply in WebAssembly on workers. A fit that beats the unadapted model on the sealed test. The GGUF LoRA file, which learn and Ollama load. PEFT safetensors both ways, and merged weights as safetensors. Rows read from recorded conversations built from generated records. Qwen3.5 adapters on the layers after its last recurrent layer, a short run and a load proof. | 8 to 10 | Whether Ollama loads a LoRA file on the `qwen35` architecture |
-| 4 | Train item 3 | The same fit in Chromium with WGSL backward multiplies, matching the server run on the tiny fixture within a stated tolerance | 2 to 3 | Rests on item 5's kernels |
-| 5 | Learn item 7 | The thinking and tool-call chat formats against Ollama's renders. Image input as decoded pixels through the projector blob's vision encoder, agreeing with Ollama's reply to one image that needs no resize. | 5 to 7 | Matching Ollama's image preprocessing exactly |
-| 6 | The release visit | The last audit and the run's one debrief, registry pins in both repositories, the fresh-clone release chain (D45), and the packed tarballs running a decision, a generation, and an adapter fit in a scratch consumer. Then the publication, with the user at the keyboard. | 2 to 3 | None known |
+| 1 | Finish Qwen3.5 (learn items 4 and 7) | § Carried from the first chunk as one unit. One `q4_K_M` file against Ollama on one sealed set, with tiny files for the K formats it lacks. The thinking and tool-call chat formats against Ollama's renders. The multi-token-prediction head from Ollama's `mtp` tag, its drafts kept only where greedy generation agrees. Image input through the projector's vision encoder, from PNG and JPEG files decoded in learn, agreeing with Ollama on images. Train re-pins. | 7 to 9 | Matching Ollama's image preparation exactly |
+| 2 | Both hosts at full strength, one harness (learn item 5, train item 1) | One harness runs a model on the server, in a page, or both, each alone or together, and takes every number in one pass in sequence. It covers a pool of backbones through `@orkestrel/pool`, files served by byte range, and WGSL kernels for every format learn reads on both families. It also covers `BF16` held resident, the file cached through `@orkestrel/indexeddb`, progress through `@orkestrel/emitter`, and the hand-off between page and server. The bars close it: the CPU within about 3× of Ollama, the GPU faster than the CPU, and the 450 ms judge call. Item 3's speed deferrals and item 5's four candidates are decided in the same pass. A missed bar gets one tuning unit (item 9 among it), then the user. | 8 to 10 | Playwright's Chromium may get a software WebGPU adapter on this host, so the GPU bar couldn't be read here |
+| 3 | Prepare fine-tuning (train item 2's pieces, learn item 6's loader, item 16) | Learn's template engine moved into `@orkestrel/template`, which learn and train render through. The generated-record sets, sealed, with the untrained models read on them as the headroom reading. Rows from recorded conversations, and a row `group` for folds. The adapter files: GGUF LoRA, PEFT safetensors both ways, merged weights as safetensors, and checkpoints. Learn loads adapters on both families. Ollama loads a hand-made adapter before any training. | 5 to 7 | Whether Ollama loads a LoRA file on the `qwen35` architecture |
+| 4 | Fine-tune on both hosts, one harness (train items 2 and 3, learn item 6) | The backward pass through both families, Qwen3.5's recurrent layers included, checked against finite differences on tiny files. Its multiplies run in WebAssembly on server workers and in WGSL in the page. One training harness runs the same fit on the server, in the browser, or both, resuming from checkpoints. Decision and generation adapters on SmolLM2-135M and Qwen3.5-0.8B must beat the untrained models on the sealed sets, load in learn and Ollama, and round-trip through PEFT. The browser run must match the server run within a stated tolerance. | 9 to 12 | The backward pass through the recurrent layers |
+| 5 | Release | The last audit and the run's one debrief. Registry pins in both repositories, with `@orkestrel/template` published first. The fresh-clone release chain (D45), and the packed tarballs running a decision, a generation, and an adapter fit in a scratch consumer. Then the publication, with the user at the keyboard. | 2 to 3 | None known |
 
-That is about 26 to 34 hours of running time: a day and a half to two days if the run lane is free around the clock, as it was for item 4's first chunk. Another session holding the lane, a long Ollama recording, or a wait on the user's word stretches it. The rows assume the user's answers in § Open decisions; `ROADMAP.md` changes with those answers.
+That is about 31 to 41 hours of running time. Steps 2 and 3 touch different code: step 2 learn's hosts and kernels, step 3 train, `@orkestrel/template`, and learn's adapter loader. Their writing overlaps, and only their timed runs queue. That brings the run to about 28 to 36 hours: a day and a half to two days if the run lane is free around the clock, as it was for item 4's first chunk. Another session holding the lane, a long Ollama recording, or a wait on the user's word stretches it. `ROADMAP.md`'s order and closes change to match once the user confirms these steps.
 
 ## Open decisions
 
-The user's, each with a recommendation:
+The user agreed on 2026-11-28 that item 6 closes when learn and Ollama both load train's adapter and it beats the untrained model on a sealed test of generated records, and that the scaffold session lands the held debrief rows (D1–D97) while learn is stopped. No scaffold session was running that day, so the rows wait for one. Open, each with a recommendation:
 
-1. **How item 6 closes.** The provenance ruling leaves no clean rows for the `tev1` comparison until after completion. Recommended: item 6 closes when learn and Ollama both load train's adapter and it beats the unadapted model on a sealed test of generated records; the `tev1` sentence moves after completion, where item 4 already places that read.
-2. **Item 5's speed bars become readings.** `tenets.md` defers "speed bars, wider model coverage, and hardening … until every item is complete". Recommended: item 5 closes when each host works on its own and together, with each speed read and reported; the bars, the 450 ms bar among them, are held after completion.
-3. **What else moves after completion:**
-   - The multi-token-prediction head, which only makes generation faster.
-   - Qwen3.5's backward pass through its recurrent layers. Its adapters train on the layers after the last recurrent layer until then.
-   - Decoding image files, since learn takes decoded pixels.
-   - Item 16, the template engine's move into `@orkestrel/template`; train calls learn's exported renderer.
-   Recommended: all four.
-4. **The held debrief rows (D1–D97).** Recommended: the scaffold session lands them while learn is stopped, so learn adopts them between items rather than at the release.
+1. **The larger Qwen3.5 file.** Recommended: 4B (§ Open design questions).
+2. **SmolLM2-360M-Instruct's compressed files** (item 3's deferral). Recommended: drop them as redundant, by the user's reasoning on 2B and 4B; SmolLM2-135M's three files already read every compressed format on the Llama family.
+3. **The comparison with `tev1`** (Agent's fast judge model) on the memory study's formal-record corrections. The provenance ruling needs real records no hosted model labelled, and those come after completion. Recommended: it stays after publication. The alternative is that step 4 tries it on generated records.
 
 ## Stops
 
@@ -103,15 +113,12 @@ Each item is owned by learn unless named.
 | Matching Ollama's AVX2 `Q8_0` activation rounding, and the agreement reader's byte match of zero-byte special tokens (item 3's Numerics ruling) | A decisive disagreement, or Qwen3.5's files show item 3's near-tie pattern |
 | `orkestrel-harden`'s release chain in a fresh clone and its `discovery.ts` completion audit (item 3, D45) | Learn's next release visit, or the first item that publishes |
 | The isolated-page harness, carried from item 2 and never dispatched (D61) | Item 5's first browser unit |
-| The headroom reading (`research/narrate.md`): given a generated record and its rules, does Qwen3.5-0.8B give reason's verdict, its values, and its cause, and state them with every value kept (the rewording lane kept 592 of 600), and with the form rules of `research/subjective.md` (the verdict first, no hedge, each value once, length against interpret's line) | Item 4's close; protocol first, about an hour |
+| The headroom reading (`research/narrate.md`): given a generated record and its rules, does Qwen3.5-0.8B give reason's verdict, its values, and its cause, and state them with every value kept (the rewording lane kept 592 of 600), and with the form rules of `research/subjective.md` (the verdict first, no hedge, each value once, length against interpret's line) | Step 3 of § Sequence, on its sealed generated-record sets; protocol first, about an hour |
 | The generation adapter's task, objective alone (`tenets.md`): state and determine from a generated record, across domains with the general words and a glossary each, scored by reason's own answer (the verdict, each value, the cause), with whole domains held out of training so a template can't pass for the skill. It replaces rewording for its own sake. Generated rows as one arm of the sealed read, and a row `group` for folds (train) | Train item 2's design round |
 | `score`, one forward returning each position's log-probability | Train item 2's held-out loss, or `ROADMAP.md` item 11's trigger |
 | interpret's voices and its read-back function (interpret; its account of a result's evidence is built, 0.0.28) | Train item 2's rewording task needs the text |
 | A row pinning whitespace before a U+001C-to-U+001F character at a content's trailing end in `QWEN35_CHAT_TEMPLATE`'s renders | Item 7's multi-turn template claim |
-| `BF16` held resident and Ollama's `bf16` tags: no adopted file needs the memory (§ Open design questions) | After completion |
-| SmolLM2-360M-Instruct's compressed files against Ollama: wider coverage | After completion |
-| Item 5's candidates no bar needs: a per-device choice among a model's files and a compressed key-value cache; served-bytes compression stays decided by its 3% to 5% measurement on compressed files (`research/delivery.md`); the Cache API is measured only if IndexedDB fails on the real file | After completion |
-| Item 3's kernel timings at 1 and 64 tokens and a speed gate per compressed file | After completion, unless chunk 2's CPU bar misses |
+| SmolLM2-360M-Instruct's compressed files against Ollama, recommended dropped as redundant | The user's answer (§ Open decisions) |
 
 Item 3's and item 4's speed and browser deferrals sit on `ROADMAP.md` item 5, the latency bar among them; `guides/learn.md` § Deferred and limits holds the rest, each with its trigger.
 
@@ -138,4 +145,5 @@ Learn's practices from items 2's, 3's, and 4's debriefs, under the user's rankin
   - **Its debrief** is `.orkestrel/debrief.md` D67–D97: `DEBRIEF: OPEN`, its scaffold rows held with items 2's and 3's for the scaffold session, on the user's word.
   - **Learn stops here,** by the user's ruling of 2026-11-26: "Proceed as recommended so we can finish item 4 and then we stop there for now."
 - **2026-11-28.** The user asked to "clean up and prepare for the next item, realign ourselves and the plan according to what we have accomplished so far". The first chunk's four leftover probe folders are gone, the oracle's scripts carried first (`2d6921a`). Fable's plan to completion (`cpl-fable`) landed first in days per chunk; the user corrected it the same day, and § Sequence now gives each item in hours from the measured pace, about two days in all. Four questions for the user are § Open decisions.
-- **Next action:** none until the user's word. Then item 1 in § Sequence: one brief for § Carried from the first chunk, written while the 2B file downloads and one timed trial runs on each file before the seal.
+- **2026-11-28, later.** The user kept every piece the second version moved after completion ("I wouldn't want to publish without them") and reorganized the run. § Sequence is now five steps: finish Qwen3.5, both hosts in one harness, prepare fine-tuning, fine-tune on both hosts in one harness, and the release. That is about 28 to 36 hours of running time. Three questions are § Open decisions.
+- **Next action:** on the user's answers, `ROADMAP.md`'s order and closes change to match § Sequence. Then step 1 starts: one brief for § Carried from the first chunk, written while one timed trial runs on the chosen file before the seal.
