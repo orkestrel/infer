@@ -1832,22 +1832,35 @@ export interface StudyQwen35Request {
  * @throws Thrown when a scenario holds no goal input with a route and a JSON object body with options.
  */
 export async function readStudyQwen35Requests(): Promise<readonly StudyQwen35Request[]> {
-	const sets = await Promise.all(STUDY_QWEN35_SETS.map((name) => readStudyQwen35Set(name)))
-	return sets.flatMap(({ declaration }) =>
-		declaration.scenarios.map((scenario) => {
-			const input = scenario.goals[0]?.input
-			const body = isRecord(input) && isString(input.body) ? parseJSON(input.body) : undefined
-			if (!isRecord(input) || !isString(input.route) || !isRecord(body) || !isRecord(body.options))
-				throw new Error(`Scenario ${scenario.id} sends no request`)
-			return {
-				set: declaration.definition.name,
-				scenario: scenario.id,
-				route: input.route,
-				body,
-				options: body.options,
-			}
-		}),
-	)
+	const sets = await Promise.all(STUDY_QWEN35_SETS.map((name) => readStudyQwen35SetRequests(name)))
+	return sets.flat()
+}
+
+/**
+ * Reads the request each scenario of one sealed Qwen3.5 set sends, in its declaration's order,
+ * the supplement's included, which `STUDY_QWEN35_SETS` does not name.
+ * @param name - The set's name, which names its study directory.
+ * @returns The requests.
+ * @throws Thrown when a scenario holds no goal input with a route and a JSON object body with options.
+ * @example (await readStudyQwen35SetRequests(STUDY_QWEN35_ADDENDA))[0]?.set // 'addenda'
+ */
+export async function readStudyQwen35SetRequests(
+	name: string,
+): Promise<readonly StudyQwen35Request[]> {
+	const { declaration } = await readStudyQwen35Set(name)
+	return declaration.scenarios.map((scenario) => {
+		const input = scenario.goals[0]?.input
+		const body = isRecord(input) && isString(input.body) ? parseJSON(input.body) : undefined
+		if (!isRecord(input) || !isString(input.route) || !isRecord(body) || !isRecord(body.options))
+			throw new Error(`Scenario ${scenario.id} sends no request`)
+		return {
+			set: declaration.definition.name,
+			scenario: scenario.id,
+			route: input.route,
+			body,
+			options: body.options,
+		}
+	})
 }
 
 /** Holds one stratum a Qwen3.5 rubric declares: its name, and the scenario ids of each role. */
@@ -2047,6 +2060,38 @@ export const STUDY_QWEN35_REPLAYS: Readonly<
 		path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'penalty.json'),
 		digest: '26b628451209b6f42a0f1035602822d13808b6dff77d52f5bae76726ffe44ac5',
 	},
+})
+
+/**
+ * Pins the committed replay of claim 4's successor reading: the `addenda` supplement's `parse` rows,
+ * its main `thinking` rows and the joined reserve row `addenda-013`, one sealed result a scenario,
+ * rendered on 2026-11-29 from the sealed results under the ignored `tmp/studies/addenda/`.
+ */
+export const STUDY_QWEN35_THINKING_REPLAY: StudyQwen35Pin = Object.freeze({
+	path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'thinking.json'),
+	digest: '91b8c2fc4ae6c099b069ba346879e35821b6ef171b1cc7dbd54756b69dab5b77',
+})
+
+/**
+ * Holds the class the supplement's count of 2026-11-29 gives each row of claim 4's successor reading:
+ * the supplement's `parse` rows, and the `replies` set's main rows of the `thinking` class.
+ */
+export const STUDY_QWEN35_THINKING_JOURNAL: Readonly<Record<string, string>> = Object.freeze({
+	'addenda-001': 'cut-thinking',
+	'addenda-002': 'cut-thinking',
+	'addenda-003': 'thinking',
+	'addenda-004': 'cut-thinking',
+	'addenda-005': 'cut-thinking',
+	'addenda-006': 'cut-thinking',
+	'addenda-007': 'cut-thinking',
+	'addenda-008': 'cut-thinking',
+	'addenda-009': 'cut-thinking',
+	'addenda-010': 'cut-thinking',
+	'addenda-011': 'cut-thinking',
+	'addenda-012': 'thinking',
+	'addenda-013': 'thinking',
+	'replies-033': 'thinking',
+	'replies-037': 'thinking',
 })
 
 /**
@@ -2772,6 +2817,64 @@ export async function readStudyQwen35Replies() {
 		main,
 		counts,
 		...selectStudyQwen35Replies(classed, main, floors),
+	}
+}
+
+/**
+ * Reads claim 4's successor reading: the `addenda` supplement's `parse` rows from their committed
+ * replay, and the `replies` set's main rows of the `thinking` class its floors leave short. The
+ * supplement rubric's `classify` rule classes each row, and its `thinking` floor is reported and not
+ * applied.
+ * @returns The rubric's class order, `thinking` floor, and `thinking` stratum, the supplement's row ids, the `replies` set's row ids, both sets' rows and requests, and each row's class by id.
+ * @throws Thrown when the rubric holds no class order, floors, or `thinking` stratum, or a committed replay does not parse.
+ * @example (await readStudyQwen35Thinking()).floor // 6
+ */
+export async function readStudyQwen35Thinking() {
+	const { declaration } = await readStudyQwen35Set(STUDY_QWEN35_ADDENDA)
+	const { criteria } = declaration.rubric
+	const { order } = findStudyQwen35Rule(criteria, 'classify')
+	const { floors } = findStudyQwen35Rule(criteria, 'floors')
+	const stratum = readStudyQwen35Strata(criteria).find((entry) => entry.stratum === 'thinking')
+	const supplement = parseStudyQwen35Replay(
+		(await readStudyQwen35Fixture(STUDY_QWEN35_THINKING_REPLAY)).text,
+		parseStudyQwen35Reply,
+	)
+	const recorded = parseStudyQwen35Replay(
+		(await readStudyQwen35Fixture(STUDY_QWEN35_REPLAYS.replies)).text,
+		parseStudyQwen35Reply,
+	)
+	if (
+		!isArray(order) ||
+		!isRecord(floors) ||
+		stratum === undefined ||
+		supplement === undefined ||
+		recorded === undefined
+	)
+		throw new Error('The supplement holds no class order, floors, thinking stratum, or replay')
+	const reading = await readStudyQwen35Replies()
+	const replies = reading.waiting
+		.filter((entry) => entry.name === 'thinking')
+		.flatMap((entry) => entry.rows)
+		.filter((id) => reading.main.includes(id))
+	const requests = [
+		...(await readStudyQwen35SetRequests('replies')),
+		...(await readStudyQwen35SetRequests(STUDY_QWEN35_ADDENDA)),
+	]
+	const rows = [...supplement.rows, ...replies.map((id) => findStudyQwen35Row(recorded.rows, id))]
+	return {
+		order: order.filter(isString),
+		floor: Number(floors.thinking),
+		stratum,
+		supplement: supplement.rows.map((row) => row.id),
+		replies,
+		rows,
+		requests,
+		classes: Object.fromEntries(
+			rows.map((row) => [
+				row.id,
+				classifyStudyQwen35Reply(row, findStudyQwen35Body(requests, row.id).think),
+			]),
+		),
 	}
 }
 

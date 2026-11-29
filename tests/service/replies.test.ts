@@ -1,7 +1,11 @@
 import {
+	STUDY_QWEN35_ADDENDA,
+	STUDY_QWEN35_ADDENDA_SEALS,
 	STUDY_QWEN35_CLASSES,
 	STUDY_QWEN35_REPLAYS,
 	STUDY_QWEN35_SEALS,
+	STUDY_QWEN35_THINKING_JOURNAL,
+	STUDY_QWEN35_THINKING_REPLAY,
 	classifyStudyQwen35Reply,
 	collectStudyQwen35ParseMisses,
 	collectStudyQwen35TagControls,
@@ -13,20 +17,27 @@ import {
 	readStudyQwen35Replies,
 	readStudyQwen35Requests,
 	readStudyQwen35Set,
+	readStudyQwen35Strata,
+	readStudyQwen35Thinking,
 } from '../setupStudy.js'
 import { requireValue } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 
-// Claim 4 of step 1's design: learn's streaming parser against Ollama 0.40.19's on the sealed
-// `replies` set, fed the retained token texts one at a time, under the committed replay
-// tests/service/fixtures/replies.json, one sealed result a scenario. The sealed rubric classes each
-// reply from Ollama's output alone and floors each class; the `thinking` class is short of its floor
-// on the main and reserve rows, so its rows wait for the sealed supplement and are not scored here.
-// The rubric's control removes a closing tag's token, `</think>` or `</tool_call>`, and the
-// `</tool_call>` removals meet it. The `</think>` half is unread, and its case is an observation: on
-// every read row that holds `</think>`, a `<tool_call>` follows it and closes the reasoning by itself,
-// as Ollama's parser reads it, so that removal leaves the parse unchanged there. Claim 4 stays open
-// until the `thinking` class is read.
+// Claim 4 of step 1's design: learn's streaming parser against Ollama 0.40.19's, fed the retained
+// token texts one at a time, under committed replays that hold one sealed result a scenario. The sealed
+// rubrics class each reply from Ollama's output alone and floor the `thinking` class. That class is
+// short of its floor in the `replies` set and with the supplement `addenda`, and both verdicts stand.
+// The cases over the `replies` set's read rows, replayed in tests/service/fixtures/replies.json, leave
+// its `thinking` rows unscored. Their control removes a closing tag's token, `</think>` or
+// `</tool_call>`; the `</tool_call>` removals meet it, and the `</think>` removals are an observation,
+// because the `<tool_call>` that follows closes the reasoning by itself, as Ollama's parser reads it.
+// The successor reading, decided on 2026-11-29 after the count, applies the supplement rubric's
+// `classify`, `parse`, and control sentences word for word to the supplement's `parse` rows, replayed
+// in tests/service/fixtures/thinking.json, and to the `replies` set's `thinking` rows. It sets no floor
+// and prints the class's count beside the sealed floor. Its control is read on the supplement's closed
+// rows, those of the `thinking` class; the removal on the `replies` set's closed rows is an
+// observation. Claim 4 closes only when the replay's digest and every class hold, every parse case
+// passes, and the removal changes the parse of each closed supplement row.
 
 describe('Qwen35Parser', () => {
 	it('reads the committed replies replay under its pinned digest and the set’s seals', async () => {
@@ -118,5 +129,121 @@ describe('Qwen35Parser', () => {
 		expect(observed.map((entry) => [entry.differs, entry.next])).toEqual(
 			observed.map(() => [false, '<tool_call>']),
 		)
+	})
+
+	it('reads the committed thinking replay under its pinned digest and the supplement’s seals', async () => {
+		const { text, digest } = await readStudyQwen35Fixture(STUDY_QWEN35_THINKING_REPLAY)
+		const replay = requireValue(parseStudyQwen35Replay(text, parseStudyQwen35Reply), 'the replay')
+		const set = await readStudyQwen35Set(STUDY_QWEN35_ADDENDA)
+		const stratum = requireValue(
+			readStudyQwen35Strata(set.declaration.rubric.criteria).find(
+				(entry) => entry.stratum === 'thinking',
+			),
+			'the thinking stratum',
+		)
+		expect(digest).toBe(STUDY_QWEN35_THINKING_REPLAY.digest)
+		expect(set.digests).toEqual(STUDY_QWEN35_ADDENDA_SEALS)
+		expect(stratum.reserve[0]).toBe('addenda-013')
+		expect(replay.rows.map((row) => row.id)).toEqual([...stratum.main, 'addenda-013'])
+		expect(replay.sources.map((source) => source.scenario)).toEqual(
+			replay.rows.map((row) => row.id),
+		)
+		expect(new Set(replay.sources.map((source) => source.result)).size).toBe(replay.rows.length)
+		expect(replay.rows.filter((row) => row.status !== 200)).toEqual([])
+	})
+
+	it('classes every row of the successor reading as the count journal does, beside the sealed floor', async () => {
+		const reading = await readStudyQwen35Thinking()
+		const counted = reading.rows
+			.map((row) => row.id)
+			.filter((id) => reading.classes[id] === 'thinking')
+		console.info(
+			`Thinking: ${counted.length} rows take the class, beside the sealed floor of ${reading.floor}, which this reading does not apply: ${JSON.stringify(counted)}; classes ${JSON.stringify(reading.classes)}`,
+		)
+		expect(reading.order).toEqual(STUDY_QWEN35_CLASSES)
+		expect(reading.classes).toEqual(STUDY_QWEN35_THINKING_JOURNAL)
+		expect(counted).toEqual([
+			'addenda-003',
+			'addenda-012',
+			'addenda-013',
+			'replies-033',
+			'replies-037',
+		])
+		expect(reading.floor).toBe(6)
+	})
+
+	it('gives Ollama’s thinking, content, and tool calls on every closed row from its token texts', async () => {
+		const reading = await readStudyQwen35Thinking()
+		const closed = reading.rows
+			.map((row) => row.id)
+			.filter((id) => STUDY_QWEN35_THINKING_JOURNAL[id] === 'thinking')
+		const misses = collectStudyQwen35ParseMisses(reading.requests, reading.rows, closed)
+		console.info(
+			`Closed rows: ${closed.length} read, ${closed.length - misses.length} equal to Ollama’s message; misses ${JSON.stringify(misses.map((miss) => miss.scenario))}`,
+		)
+		expect(closed).toEqual([
+			'addenda-003',
+			'addenda-012',
+			'addenda-013',
+			'replies-033',
+			'replies-037',
+		])
+		expect(misses).toEqual([])
+	})
+
+	it('gives Ollama’s thinking, content, and tool calls on every unclosed row from its token texts', async () => {
+		const reading = await readStudyQwen35Thinking()
+		const unclosed = reading.rows
+			.map((row) => row.id)
+			.filter((id) => STUDY_QWEN35_THINKING_JOURNAL[id] === 'cut-thinking')
+		const misses = collectStudyQwen35ParseMisses(reading.requests, reading.rows, unclosed)
+		console.info(
+			`Unclosed rows: ${unclosed.length} read, ${unclosed.length - misses.length} equal to Ollama’s message; misses ${JSON.stringify(misses.map((miss) => miss.scenario))}`,
+		)
+		expect(unclosed).toEqual([
+			'addenda-001',
+			'addenda-002',
+			'addenda-004',
+			'addenda-005',
+			'addenda-006',
+			'addenda-007',
+			'addenda-008',
+			'addenda-009',
+			'addenda-010',
+			'addenda-011',
+		])
+		expect(misses).toEqual([])
+	})
+
+	it('parses differently with the </think> token removed on every closed supplement row', async () => {
+		const reading = await readStudyQwen35Thinking()
+		const controls = collectStudyQwen35TagControls(
+			reading.requests,
+			reading.rows,
+			reading.supplement,
+			['</think>'],
+		)
+		console.info(
+			`Removed-tag control, </think>, supplement: ${controls.length} rows hold it, ${controls.filter((entry) => entry.differs).length} parse differently: ${JSON.stringify(controls)}`,
+		)
+		expect(controls.map((entry) => [entry.scenario, entry.differs])).toEqual([
+			['addenda-003', true],
+			['addenda-012', true],
+			['addenda-013', true],
+		])
+	})
+
+	it('shows, as an observation, the parse with </think> removed on the replies set’s closed rows', async () => {
+		const reading = await readStudyQwen35Thinking()
+		const observed = collectStudyQwen35TagControls(
+			reading.requests,
+			reading.rows,
+			reading.replies,
+			['</think>'],
+		)
+		console.info(
+			`Observation, not a control, </think> on the replies set’s closed rows: ${observed.length} rows hold it, ${observed.filter((entry) => entry.differs).length} parse differently: ${JSON.stringify(observed)}`,
+		)
+		expect(observed.map((entry) => entry.scenario)).toEqual(['replies-033', 'replies-037'])
 	})
 })
