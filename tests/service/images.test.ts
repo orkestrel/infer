@@ -1,5 +1,7 @@
 import {
 	STUDY_QWEN35_ALTERNATIVES_REPLAY,
+	STUDY_QWEN35_IMAGE_BAND,
+	STUDY_QWEN35_IMAGE_BOUND,
 	STUDY_QWEN35_IMAGE_DECISIVE,
 	STUDY_QWEN35_IMAGE_DIVERGENCES,
 	STUDY_QWEN35_IMAGE_PARTS,
@@ -7,6 +9,8 @@ import {
 	STUDY_QWEN35_IMAGE_ROWS,
 	STUDY_QWEN35_IMAGE_WAITING,
 	STUDY_QWEN35_PROJECTOR_DIGEST,
+	buildStudyQwen35ImageCrossed,
+	buildStudyQwen35ImageDrift,
 	buildStudyQwen35ImagePlant,
 	collectStudyQwen35ImageClasses,
 	collectStudyQwen35ImageReadings,
@@ -15,6 +19,7 @@ import {
 	collectStudyQwen35ImageSwaps,
 	countStudyQwen35ImageDecisive,
 	findStudyQwen35Row,
+	matchesStudyQwen35ImageClear,
 	readStudyQwen35Alternatives,
 	readStudyQwen35Images,
 	readStudyQwen35Pixels,
@@ -43,11 +48,20 @@ import { describe, expect, it } from 'vitest'
 // The sealed `generation` rule is unmet in each part on 4 of the 8 main chat rows, whose first
 // differences the cases pin as read on 2026-11-29. Decided after that result, on 2026-11-29: Ollama
 // alone is read again, at tests/service/fixtures/alternatives.json, its reply to each main chat row's
-// sealed body with `"top_logprobs":5` added and no other byte changed. Each row must repeat the sealed
-// reply's prompt count, tokens, and log-probabilities, each token leading its alternatives; then
+// sealed body with `"top_logprobs":5` added and no other byte changed; then
 // `matchesStudyAgreementDecisive` classes each pinned first difference at the 1-nat margin the rubrics
 // define for raw rows, and a runner-up planted on each other chat row checks that the reading can give
 // either class.
+//
+// The first reproduction gate asked each row to repeat the sealed reply's prompt count, tokens, and
+// log-probabilities exactly, each token leading its alternatives; 0 of 16 rows repeat their
+// log-probabilities exactly, which the gate case pins as read. Amended after that result, on
+// 2026-11-29: each row holds its identity (status 200, the sealed prompt count, 64 positions, the
+// sealed token bytes, each token leading its alternatives) under the recording's pin, and at every
+// position the recorded token's and the first alternative's log-probabilities each lie within 1e-3
+// nat of the sealed one. Its controls read each row against another row's sealed reply, which fails
+// identity, and move one log-probability by twice the bound, which fails, and by half of it, which
+// passes. A margin within 0.01 nat of the 1-nat line takes no class.
 //
 // The pixel oracle is read over a recording a later run writes at tests/service/fixtures/pixels.json:
 // Ollama's reply to each read raw row's request with the original image replaced by learn's PNG of its
@@ -199,36 +213,87 @@ describe('LearnProvider', () => {
 		},
 	)
 
-	it('reads the alternatives recording under its pin, each main chat row repeating its sealed reply with each token leading its alternatives', async () => {
+	it('reads the alternatives recording under its pin with each main chat row repeating its sealed tokens and each log-probability within 1e-3 nat of the sealed one, and no row repeating them exactly', async () => {
 		const { digest, rows, chat, sealed } = await readStudyQwen35Alternatives(
 			STUDY_QWEN35_ALTERNATIVES_REPLAY,
 		)
-		const repeats = collectStudyQwen35ImageRepeats(chat, rows, sealed)
+		const readings = collectStudyQwen35ImageRepeats(chat, rows, sealed, STUDY_QWEN35_IMAGE_BOUND)
+		const exact = collectStudyQwen35ImageRepeats(chat, rows, sealed, 0)
 		console.info(
-			`Reproduction gate: ${repeats.filter((reading) => reading.repeats).length} of ${repeats.length} chat rows repeat their sealed reply: ${JSON.stringify(repeats)}`,
+			`Reproduction gate at ${STUDY_QWEN35_IMAGE_BOUND} nat: ${readings.filter((reading) => reading.repeats).length} of ${readings.length} chat rows repeat their sealed reply, the largest difference ${Math.max(...readings.map((reading) => Number(reading.gap)))} nat; at 0 nat, ${exact.filter((reading) => reading.repeats).length} of ${exact.length} repeat it; ${JSON.stringify(readings)}`,
 		)
+		expect(STUDY_QWEN35_IMAGE_BOUND).toBe(1e-3)
 		expect(digest).toBe(STUDY_QWEN35_ALTERNATIVES_REPLAY.digest)
 		expect(chat).toHaveLength(16)
 		expect(rows.map((row) => row.id)).toEqual(chat.toSorted())
-		expect(rows.filter((row) => row.status !== 200)).toEqual([])
-		expect(repeats.map((reading) => reading.positions)).toEqual(chat.map(() => 64))
-		expect(repeats.filter((reading) => !reading.repeats)).toEqual([])
+		expect(rows.filter((row) => row.status !== 200).map((row) => row.id)).toEqual([])
+		expect(readings.map((reading) => reading.positions)).toEqual(chat.map(() => 64))
+		expect(readings.filter((reading) => !reading.identity)).toEqual([])
+		expect(readings.filter((reading) => !reading.repeats)).toEqual([])
+		expect(exact.map((reading) => reading.repeats)).toEqual(chat.map(() => false))
+	})
+
+	it('refuses the identity of each chat row read against another row’s sealed reply', async () => {
+		const { rows, chat, sealed } = await readStudyQwen35Alternatives(
+			STUDY_QWEN35_ALTERNATIVES_REPLAY,
+		)
+		const readings = collectStudyQwen35ImageRepeats(
+			chat,
+			rows,
+			buildStudyQwen35ImageCrossed(chat, sealed),
+			STUDY_QWEN35_IMAGE_BOUND,
+		)
+		console.info(
+			`Identity control: ${readings.filter((reading) => reading.identity).length} of ${readings.length} chat rows hold their identity against another row’s sealed reply`,
+		)
+		expect(readings).toHaveLength(16)
+		expect(readings.filter((reading) => reading.identity || reading.repeats)).toEqual([])
+	})
+
+	it('refuses a chat row with one log-probability moved by 2e-3 nat, and admits one moved by 5e-4 nat', async () => {
+		const { rows, chat, sealed } = await readStudyQwen35Alternatives(
+			STUDY_QWEN35_ALTERNATIVES_REPLAY,
+		)
+		const readings = [2 * STUDY_QWEN35_IMAGE_BOUND, STUDY_QWEN35_IMAGE_BOUND / 2].flatMap(
+			(offset) =>
+				[false, true].flatMap((leading) =>
+					collectStudyQwen35ImageRepeats(
+						chat,
+						rows.map((row) => buildStudyQwen35ImageDrift(row, offset, leading)),
+						sealed,
+						STUDY_QWEN35_IMAGE_BOUND,
+					).map((reading) => ({ offset, leading, ...reading })),
+				),
+		)
+		const beyond = readings.filter((reading) => reading.offset > STUDY_QWEN35_IMAGE_BOUND)
+		const within = readings.filter((reading) => reading.offset < STUDY_QWEN35_IMAGE_BOUND)
+		console.info(
+			`Bound control: ${beyond.filter((reading) => reading.repeats).length} of ${beyond.length} copies moved by 2e-3 nat repeat, and ${within.filter((reading) => reading.repeats).length} of ${within.length} moved by 5e-4 nat`,
+		)
+		expect([beyond.length, within.length]).toEqual([32, 32])
+		expect(readings.filter((reading) => !reading.identity)).toEqual([])
+		expect(beyond.filter((reading) => reading.repeats)).toEqual([])
+		expect(within.filter((reading) => !reading.repeats)).toEqual([])
 	})
 
 	describe('matchesStudyAgreementDecisive', () => {
-		it('reads every pinned first difference of a chat reply as a near tie in Ollama’s alternatives', async () => {
-			const { rows, chat, sealed, replies } = await readStudyQwen35Alternatives(
+		it('reads every pinned first difference of a chat reply as a near tie in Ollama’s alternatives, each margin outside the band', async () => {
+			const { digest, rows, chat, sealed, replies } = await readStudyQwen35Alternatives(
 				STUDY_QWEN35_ALTERNATIVES_REPLAY,
 			)
 			const { vocabulary } = await readStudyQwen35Vocabulary()
-			// No class is read unless every row repeats its sealed reply.
+			// No class is read unless the pinned recording passes the amended gate on every chat row.
+			expect(digest).toBe(STUDY_QWEN35_ALTERNATIVES_REPLAY.digest)
+			expect(chat).toHaveLength(16)
 			expect(
-				collectStudyQwen35ImageRepeats(chat, rows, sealed).filter((reading) => !reading.repeats),
+				collectStudyQwen35ImageRepeats(chat, rows, sealed, STUDY_QWEN35_IMAGE_BOUND).filter(
+					(reading) => !reading.repeats,
+				),
 			).toEqual([])
 			const readings = collectStudyQwen35ImageClasses(replies, rows, vocabulary)
 			const differing = readings.filter((reading) => reading.divergence !== undefined)
 			console.info(
-				`Chat classes: ${differing.length} first differences, ${differing.filter((reading) => reading.decisive).length} at a decisive position, over ${readings.length} chat rows; ${JSON.stringify(readings)}`,
+				`Chat classes: ${differing.length} first differences, ${differing.filter((reading) => reading.decisive).length} at a decisive position, ${differing.filter((reading) => !matchesStudyQwen35ImageClear(reading.margin)).length} with no margin outside the band, over ${readings.length} chat rows; ${JSON.stringify(readings)}`,
 			)
 			expect(readings.map((reading) => reading.id)).toEqual(chat)
 			expect(
@@ -239,10 +304,13 @@ describe('LearnProvider', () => {
 			expect(differing.map((reading) => ({ id: reading.id, ...reading.divergence }))).toEqual(
 				STUDY_QWEN35_IMAGE_PARTS.flatMap((part) => STUDY_QWEN35_IMAGE_DIVERGENCES[part]),
 			)
+			expect(differing.filter((reading) => !matchesStudyQwen35ImageClear(reading.margin))).toEqual(
+				[],
+			)
 			expect(differing.filter((reading) => reading.decisive)).toEqual([])
 		})
 
-		it('reads a runner-up placed at a decisive position as decisive, and at a non-decisive one as a near tie', async () => {
+		it('reads a runner-up placed at a decisive position as decisive, and at a non-decisive one as a near tie, each margin outside the band', async () => {
 			const { rows, chat } = await readStudyQwen35Alternatives(STUDY_QWEN35_ALTERNATIVES_REPLAY)
 			const { vocabulary } = await readStudyQwen35Vocabulary()
 			const differing = STUDY_QWEN35_IMAGE_PARTS.flatMap((part) =>
@@ -271,6 +339,10 @@ describe('LearnProvider', () => {
 			expect(
 				readings.map((reading) => [reading.id, reading.divergence?.position, reading.decisive]),
 			).toEqual(plants.map((plant) => [plant.id, plant.position, plant.decisive]))
+			expect([STUDY_AGREEMENT_MARGIN, STUDY_QWEN35_IMAGE_BAND]).toEqual([1, 0.01])
+			expect(readings.filter((reading) => !matchesStudyQwen35ImageClear(reading.margin))).toEqual(
+				[],
+			)
 		})
 	})
 

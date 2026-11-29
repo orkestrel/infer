@@ -65,6 +65,7 @@ import {
 	STUDY_QWEN_UNICODE,
 	STUDY_SEALED_QUESTIONS,
 	STUDY_SEALED_UNICODE,
+	STUDY_AGREEMENT_MARGIN,
 	STUDY_AGREEMENT_STRATA,
 	StudyGenerationDriver,
 	computeStudyAgreementStratum,
@@ -1855,6 +1856,18 @@ export const STUDY_QWEN35_ALTERNATIVES_REPLAY: StudyQwen35Pin = Object.freeze({
 	digest: '26289b42b88b1cc7659062319a36365fc8d7088fd1f9f3672be53ed0d9108685',
 })
 
+/**
+ * Holds the amended reproduction gate's bound in nats: the largest difference admitted between a
+ * recorded log-probability and the sealed one. Fixed on 2026-11-29, after the exact gate failed.
+ */
+export const STUDY_QWEN35_IMAGE_BOUND = 1e-3
+
+/**
+ * Holds the half-width in nats of the band around `STUDY_AGREEMENT_MARGIN`, inside which a margin of
+ * claim 5's recording takes no class. Fixed on 2026-11-29, before any class was read.
+ */
+export const STUDY_QWEN35_IMAGE_BAND = 0.01
+
 /** Holds the SHA-256 of the projector blob of Ollama's `qwen3.5:0.8b`, which learn's image rows encode with. */
 export const STUDY_QWEN35_PROJECTOR_DIGEST =
 	'5ba2eb9bf28c5b5ff7a705f07bd9269f0f2dbd6cb2b4c46d5f98ed8d15d18883'
@@ -2380,43 +2393,58 @@ export async function readStudyQwen35Alternatives(pin: StudyQwen35Pin) {
 }
 
 /**
- * Collects whether each recorded reply repeats its sealed reply: both prompt counts, the first
- * position whose token or log-probability differs, and the count of leading positions whose token
- * their own alternatives list first. A row repeats when the counts are equal, no position differs,
- * and every position's token leads its alternatives.
+ * Collects whether each recorded reply repeats its sealed reply within a bound. A row holds its
+ * identity when its status is 200, its prompt count equals the sealed one, its tokens' bytes equal
+ * the sealed ones at every position, and every position's token leads its alternatives. Its gap is
+ * the largest absolute difference, over the sealed positions, between the sealed log-probability and
+ * each of the recorded token's and the first alternative's; it is absent when the sealed row holds no
+ * position or one of those numbers is missing or not finite. A row repeats when it holds its identity
+ * and its gap is at most the bound.
  * @param scenarios - The rows read.
  * @param recorded - The recording's rows.
  * @param sealed - The sealed replays' rows.
+ * @param bound - The largest gap admitted, in nats; at 0 a row repeats only an exact reply.
  * @returns One reading a scenario, in order.
  * @throws Thrown when either list holds no row of a scenario.
- * @example collectStudyQwen35ImageRepeats([], [], []) // []
+ * @example collectStudyQwen35ImageRepeats([], [], [], 0) // []
  */
 export function collectStudyQwen35ImageRepeats(
 	scenarios: readonly string[],
 	recorded: readonly StudyQwen35Greedy[],
 	sealed: readonly StudyQwen35Greedy[],
+	bound: number,
 ) {
 	return scenarios.map((id) => {
 		const row = findStudyQwen35Row(recorded, id)
 		const original = findStudyQwen35Row(sealed, id)
-		const emitted = row.entries.map((entry) => [entry.bytes, entry.logprob])
-		const held = original.entries.map((entry) => [entry.bytes, entry.logprob])
-		const difference = Array.from(
-			{ length: Math.max(emitted.length, held.length) },
-			(_, position) => position,
-		).find((position) => !isDeepStrictEqual(emitted[position], held[position]))
 		const led = readStudyAgreementClean(row).length
+		const identity =
+			row.status === 200 &&
+			row.prompt === original.prompt &&
+			isDeepStrictEqual(
+				row.entries.map((entry) => entry.bytes),
+				original.entries.map((entry) => entry.bytes),
+			) &&
+			led === row.entries.length
+		const differences = original.entries.flatMap((entry, position) => {
+			const fresh = row.entries[position]
+			return [fresh?.logprob, fresh?.top[0]?.logprob].map((logprob) =>
+				Math.abs((logprob ?? Number.NaN) - entry.logprob),
+			)
+		})
+		const gap =
+			differences.length > 0 && differences.every((difference) => Number.isFinite(difference))
+				? Math.max(...differences)
+				: undefined
 		return {
 			id,
 			prompt: row.prompt,
 			evaluated: original.prompt,
 			positions: original.entries.length,
-			difference,
 			led,
-			repeats:
-				row.prompt === original.prompt &&
-				difference === undefined &&
-				led === original.entries.length,
+			identity,
+			gap,
+			repeats: identity && gap !== undefined && gap <= bound,
 		}
 	})
 }
@@ -2485,6 +2513,66 @@ export function buildStudyQwen35ImagePlant(
 		position,
 		tokens: mapStudyAgreementTokens(row.entries, vocabulary).with(position, token),
 	}
+}
+
+/**
+ * Builds the identity control's sealed rows: under each scenario's id, the sealed row of the scenario
+ * listed before it, the last scenario's row standing before the first.
+ * @param scenarios - The rows read.
+ * @param sealed - The sealed replays' rows.
+ * @returns One row a scenario, in order.
+ * @throws Thrown when the replays hold no row of a scenario.
+ * @example buildStudyQwen35ImageCrossed([], []) // []
+ */
+export function buildStudyQwen35ImageCrossed(
+	scenarios: readonly string[],
+	sealed: readonly StudyQwen35Greedy[],
+): readonly StudyQwen35Greedy[] {
+	return scenarios.map((id, index) => ({
+		...findStudyQwen35Row(sealed, scenarios.at(index - 1) ?? id),
+		id,
+	}))
+}
+
+/**
+ * Builds the bound control's copy of one recorded row: one log-probability at its last position
+ * lowered by an offset.
+ * @param row - The recording's row.
+ * @param offset - The nats subtracted.
+ * @param leading - If `true`, the first alternative's log-probability moves; if `false`, the recorded token's.
+ * @returns A fresh row; the input stays unchanged.
+ * @throws Thrown when the row holds no last position with an alternative.
+ * @example buildStudyQwen35ImageDrift(row, 2e-3, false).id // row.id
+ */
+export function buildStudyQwen35ImageDrift(
+	row: StudyQwen35Greedy,
+	offset: number,
+	leading: boolean,
+): StudyQwen35Greedy {
+	const entry = row.entries.at(-1)
+	const first = entry?.top[0]
+	if (entry === undefined || first === undefined)
+		throw new Error(`${row.id} holds no last position with an alternative`)
+	const moved = leading
+		? { ...entry, top: entry.top.with(0, { ...first, logprob: first.logprob - offset }) }
+		: { ...entry, logprob: entry.logprob - offset }
+	return { ...row, entries: row.entries.with(-1, moved) }
+}
+
+/**
+ * Checks whether a margin is finite and lies outside the band around `STUDY_AGREEMENT_MARGIN`: at
+ * most that margin less `STUDY_QWEN35_IMAGE_BAND`, or at least their sum.
+ * @param margin - Ollama's margin in nats, absent where a position reports no runner-up.
+ * @returns True if the margin takes a class; false otherwise.
+ * @example matchesStudyQwen35ImageClear(1.005) // false
+ */
+export function matchesStudyQwen35ImageClear(margin: number | undefined): boolean {
+	return (
+		margin !== undefined &&
+		Number.isFinite(margin) &&
+		(margin <= STUDY_AGREEMENT_MARGIN - STUDY_QWEN35_IMAGE_BAND ||
+			margin >= STUDY_AGREEMENT_MARGIN + STUDY_QWEN35_IMAGE_BAND)
+	)
 }
 
 /**

@@ -10,7 +10,13 @@
 | `manifest.json` | The requests, their rows, and their digests |
 | `record.test.ts` | Sent each request once to the `qwen35` profile's dedicated CPU daemon on port 11453, Ollama 0.40.19 at the profile's model digest with `size_vram` 0, rendered `tests/service/fixtures/alternatives.json` (SHA-256 `26289b42b88b1cc7659062319a36365fc8d7088fd1f9f3672be53ed0d9108685`, 16 rows), and proved it equal to every recorded reply |
 
+`controls.test.ts`, from `s1-gen-read`'s brief 2, planted a fault into each of the amended gate's two
+controls outside the test file and read each fail; it read no margin. It was moved here from
+`tmp/probes/s1-gen-read/` so the probe project no longer collects it.
+
 Each file's SHA-256 as committed:
+
+- `controls.test.ts`: `ad1f8a691dd53237716ab9ed65d6086a7836b75568216191f3b9655a433c2457`
 
 - `generate.test.ts`: `04b085f5e0050f71b3c15b895f3c9e3d4cd56643ea80fc6d8af7df300a7e59fb`
 - `manifest.json`: `6eeb21c5e06f48b09698ac8354115c59ef1c215dadb95d77ed009a4a15afc462`
