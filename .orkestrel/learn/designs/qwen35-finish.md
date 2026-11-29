@@ -261,8 +261,9 @@ One handoff is serial. `Backbone.ts` has one writer at a time (C7): `s1-backbone
 - **Owns whole:** its PNG fixtures under `tests/fixtures/png/` and their tracked generator.
 - **`types.ts`:** `Raster`, `ImageGrid`, and `ImageTensor`.
 - **`helpers.ts`:** adds `decodePNG`, `computeImageGrid`, `resizeRaster`, `normalizeRaster`,
-  `prepareImage`, and `computeBicubicWeights`. Pattern: the words `PNG`, `Raster`, `ImageGrid`,
-  `Bicubic`, and `Resample`.
+  `prepareImage`, `computeBicubicWeights`, and a host-free `inflate`, since no `@orkestrel` package
+  decompresses (`@orkestrel/codec` 0.0.13, read 2026-11-28). Pattern: the words `PNG`, `Raster`,
+  `ImageGrid`, `Bicubic`, `Resample`, and `Inflate`.
 - **`constants.ts`:** `PNG_SIGNATURE`. Pattern: `PNG_`, `IMAGE_`, `RESAMPLE_`.
 - **Guide:** a new "Image preparation" Surface subsection.
 
