@@ -143,6 +143,25 @@ against learn's own pass under one load; the 16,320-patch block prices at about 
 s, and a large encode at roughly 15.5 minutes against about 27. The promoted pass dispatches one
 tile at a time, so it should only do better.
 
+## `s2-baseline`, tickets 1 to 5, read (2026-11-29, journals `tmp/units/s2-baseline-1` to `-5`)
+
+- **The rehearsal:** every request well formed with no daemon, every planted fault refused.
+- **The forward's profile** (Qwen3.5-0.8B `q8_0`, 48 tokens, 15 workers, 20.9 tokens a second under
+  the profiler): the kernel threads spend 89.0% of their self time in `multiplyQ8_0`, then `recur`
+  2.4%; the calling thread waits on kernels 79.8% of its time, `computeTopK` 5.4%. The planted
+  function read in its place (a post-result rewrite of its body, the control's rule unchanged).
+- **The judge's profile** (20 calls, depth 12): median 734 ms under the profiler; `multiplyQ8_0`
+  85.1% of kernel time; the calling thread's `writeNormedRows` 4.5%, `quantizeQ8_0` 3.6%.
+- **The draft's prompt:** `verify` costs 2.29 times one `predict` on a 19-token prompt and 2.88 on 256
+  tokens, the identical arms' spread containing 1, so the draft's prompt in one forward is a ranked
+  tuning candidate.
+- **The pool** (four requests, 108 tokens): one backbone on 15 workers 17.9 and 18.2 tokens a
+  second; two backbones (8 and 7 workers) on one calling thread 16.8 and 19.2, unread by the fixed
+  outcomes; two backbones on two calling threads 21.1 and 24.5, 1.18 and 1.35 times one. Resident
+  growth about 1.94 GB for one 0.8B backbone and 3.68 GB for two. The control, two requests forced
+  onto one backbone, read 5.74 and 4.53 times as long. So a pool gains throughput only when each
+  backbone runs on its own calling thread.
+
 ## `s2-relay`, read (2026-11-29, journals `tmp/units/s2-relay-1` and `-2`)
 
 **Every row as declared.** On the tiny chat base, in Node through the page end's `fetch` with no
