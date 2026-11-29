@@ -100,6 +100,7 @@ describe('compileKernel', () => {
 					'exponentiate',
 					'gate',
 					'multiply',
+					'multiplyBF16',
 					'multiplyQ4_K',
 					'multiplyQ5_0',
 					'multiplyQ6_K',

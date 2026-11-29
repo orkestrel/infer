@@ -10,10 +10,12 @@ import {
 	isLearnError,
 	Kernel,
 	multiplyRows,
+	widenTensor,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	attendReferenceRows,
+	buildPassMatrix,
 	buildTinyProjector,
 	computeRelativeError,
 	createEncoderOptions,
@@ -137,6 +139,30 @@ describe('Kernel', () => {
 		const gate = { input: 2 ** 30, output: 0, width: 4, count: 1 }
 		expect(captureError(() => kernel.gate(gate, 0, 4))).toMatchObject({ code: 'ARGUMENT' })
 	})
+
+	it.each([
+		{ strict: true, compiled: true },
+		{ strict: false, compiled: true },
+		{ strict: true, compiled: false },
+	])(
+		'runs a BF16 matrix through its own multiply to the bits of the F32 multiply over its widened weights, strict $strict, compiled $compiled',
+		({ strict, compiled }) => {
+			const context = createContext({ strict, compiled })
+			const twin = createContext({ strict, compiled })
+			const bytes = buildPassMatrix('BF16', 5, 8, 11)
+			new Uint8Array(context.memory.buffer).set(bytes, TEST_WEIGHTS)
+			new Float32Array(twin.memory.buffer).set(widenTensor(bytes, 'BF16'), TEST_WEIGHTS / 4)
+			const command = { ...TEST_MULTIPLY, rows: 5, columns: 8, output: 64, stride: 5, count: 7 }
+			new Kernel(context).multiply({ ...command, format: 'BF16' }, 0, 5)
+			new Kernel(twin).multiply(command, 0, 5)
+			const activations = computeActivationOffset(TEST_ARCHITECTURE, 48)
+			const written = readRegion(context.memory, activations + 64, 35)
+			expect(matchesBits(written, readRegion(twin.memory, activations + 64, 35))).toBe(true)
+			expect(matchesBits(written, readRegion(createContext().memory, activations + 64, 35))).toBe(
+				false,
+			)
+		},
+	)
 
 	it('runs the TypeScript reference when the context carries no module', () => {
 		const context = createContext({ compiled: false })

@@ -301,6 +301,7 @@ describe('src core entry', () => {
 				'matchesPrintable',
 				'matchesReady',
 				'matchesTokenBound',
+				'multiplyBF16Rows',
 				'multiplyRows',
 				'nestEntries',
 				'readArchitecture',

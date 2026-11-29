@@ -2585,10 +2585,11 @@ export const WASM_OPCODES = Object.freeze({
  * `load` and `store` mirror `v128.load` and `v128.store`, `const` mirrors `v128.const`, `and` and
  * `or` mirror `v128.and` and `v128.or`, and `swizzle` mirrors `i8x16.swizzle`. A name that opens
  * with a lane shape mirrors that shape's instruction: `i8Splat` mirrors `i8x16.splat`, `i16LowS`
- * mirrors `i16x8.extend_low_i8x16_s`, `i32Dot` mirrors `i32x4.dot_i16x8_s`, `i8Narrow` and
- * `i16Narrow` mirror the signed narrowing instructions, and `i32MinS` mirrors `i32x4.min_s`. The
- * rest mirror the `f32x4` instructions of the same name: `truncate` mirrors
- * `i32x4.trunc_sat_f32x4_s`, `convert` mirrors `f32x4.convert_i32x4_s`, and `madd` mirrors
+ * mirrors `i16x8.extend_low_i8x16_s`, `i32LowU` mirrors `i32x4.extend_low_i16x8_u`, `i32Shl`
+ * mirrors `i32x4.shl`, `load64Zero` mirrors `v128.load64_zero`, `i32Dot` mirrors
+ * `i32x4.dot_i16x8_s`, `i8Narrow` and `i16Narrow` mirror the signed narrowing instructions, and
+ * `i32MinS` mirrors `i32x4.min_s`. The rest mirror the `f32x4` instructions of the same name:
+ * `truncate` mirrors `i32x4.trunc_sat_f32x4_s`, `convert` mirrors `f32x4.convert_i32x4_s`, and `madd` mirrors
  * `f32x4.relaxed_madd`, the one relaxed instruction. The binary format writes each opcode as an
  * unsigned LEB128 integer.
  *
@@ -2613,6 +2614,7 @@ export const WASM_SIMD = Object.freeze({
 	ge: 0x46,
 	and: 0x4e,
 	or: 0x50,
+	load64Zero: 0x5d,
 	i8Narrow: 0x65,
 	trunc: 0x69,
 	nearest: 0x6a,
@@ -2627,6 +2629,8 @@ export const WASM_SIMD = Object.freeze({
 	i16Mul: 0x95,
 	i32LowS: 0xa7,
 	i32HighS: 0xa8,
+	i32LowU: 0xa9,
+	i32Shl: 0xab,
 	i32Add: 0xae,
 	i32MinS: 0xb6,
 	i32Dot: 0xba,

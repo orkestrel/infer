@@ -249,6 +249,7 @@ import {
 	MEMORY_ALIGNMENT,
 	matchesCount,
 	matchesReady,
+	multiplyBF16Rows,
 	multiplyRows,
 	readExport,
 	renderThreadFault,
@@ -2014,7 +2015,7 @@ describe("K2: each block format decodes to its dequantizer's values", () => {
 	})
 })
 
-describe('a compressed base loads through the F32 kernel with its weights widened', () => {
+describe('a compressed base reads as its F32 twin, F16 matrices widened and the others resident', () => {
 	const { compressed, twin } = buildCompressedBase()
 
 	it('holds every admitted format, with every innermost extent a multiple of 256', () => {
@@ -4472,6 +4473,20 @@ describe('multiplyRows', () => {
 	})
 })
 
+describe('multiplyBF16Rows', () => {
+	it('multiplies a share of BF16 rows from any column count into the memory and leaves the rest', () => {
+		const memory = createMemory(TEST_ARCHITECTURE, 8, false)
+		const view = new Float32Array(memory.buffer)
+		new Uint8Array(memory.buffer).set(encodeBF16([1, 2, 3, 4, 5, 6]), 0)
+		view.set([1, 0, -1, 2, 1, 0], 100)
+		view.fill(99, 200, 210)
+		multiplyBF16Rows(memory, 0, 400, 800, 2, 3, 2, 5, 1, 2)
+		expect(readRegion(memory, 200, 7)).toStrictEqual(new Float32Array([99, -2, 99, 99, 99, 99, 13]))
+		multiplyBF16Rows(memory, 0, 400, 800, 2, 3, 2, 5, 0, 1)
+		expect(readRegion(memory, 200, 7)).toStrictEqual(new Float32Array([-2, -2, 99, 99, 99, 4, 13]))
+	})
+})
+
 describe('block kernel emission', () => {
 	it('emits constants, vectors, and memory accesses with their immediates', () => {
 		expect(emitFloat(1)).toStrictEqual([0x43, 0, 0, 0x80, 0x3f])
@@ -5071,16 +5086,25 @@ describe('buildMultiplyArguments', () => {
 		expect(buildMultiplyArguments(reference, command)[4]).toBe(3)
 	})
 
-	it('refuses a block row that is not whole blocks, a BF16 matrix, and an unknown format', () => {
+	it('admits a BF16 matrix at 2 bytes a weight, and refuses a compiled column count that is not a multiple of 4', () => {
+		const length = context.memory.buffer.byteLength
+		const half = { ...base, format: 'BF16', weight: length - 2 * 4 * 2 } as const
+		expect(buildMultiplyArguments(context, half)[0]).toBe(length - 16)
+		expect(
+			captureError(() => buildMultiplyArguments(context, { ...half, weight: length - 14 })),
+		).toMatchObject({ code: 'ARGUMENT' })
+		expect(
+			captureError(() => buildMultiplyArguments(context, { ...half, weight: 0, columns: 3 })),
+		).toMatchObject({ code: 'ARGUMENT', context: { columns: 3 } })
+	})
+
+	it('refuses a block row that is not whole blocks, and an unknown format', () => {
 		expect(
 			captureError(() => buildMultiplyArguments(context, { ...base, format: 'Q4_K', columns: 64 })),
 		).toMatchObject({
 			code: 'ARGUMENT',
 			message: 'A Q4_K row holds whole blocks of 256 values; 64 columns is not a multiple of 256.',
 		})
-		expect(
-			captureError(() => buildMultiplyArguments(context, { ...base, format: 'BF16' })),
-		).toMatchObject({ code: 'ARGUMENT', context: { format: 'BF16' } })
 		expect(
 			captureError(() =>
 				Reflect.apply(buildMultiplyArguments, undefined, [context, { ...base, format: 'F16' }]),
@@ -5815,7 +5839,7 @@ describe('forward helpers', () => {
 			['Q8_0', 6144],
 			['Q4_K', 2048],
 			['Q8_0', 16],
-			['F32', 16],
+			['BF16', 16],
 		])
 		for (const format of ['F16', 'BF16', 'Q8_0'] as const) {
 			const name = 'blk.5.ssm_conv1d.weight'
@@ -6101,10 +6125,34 @@ describe('forward helpers', () => {
 			['Q8_0', 256],
 			['F32', 256],
 		])
-		expect(second?.down.format).toBe('F32')
+		expect(second?.down.format).toBe('BF16')
+		// The same tensors named F32 place the down matrix over 4 bytes a weight instead of 2.
+		const widened = computeWeightLayout(
+			architecture,
+			4,
+			header.tensors.map((tensor): GGUFTensor =>
+				tensor.format === 'BF16' ? { ...tensor, format: 'F32' } : tensor,
+			),
+		)
+		const down = requireValue(second, 'the second block').down.offset
+		expect(weights.norm - down).toBe(256 * 256 * 2)
+		expect(widened.norm - (widened.blocks[1]?.down.offset ?? Number.NaN)).toBe(256 * 256 * 4)
 		const pages = Math.ceil(weights.length / MEMORY_PAGE)
 		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
 		writeWeights(memory, compressed, header, weights)
+		const stored = requireValue(
+			header.tensors.find((entry) => entry.name === 'blk.1.ffn_down.weight'),
+			'the down tensor',
+		)
+		expect(
+			matchesElements(
+				new Uint8Array(memory.buffer, down, 256 * 256 * 2),
+				compressed.subarray(
+					header.offset + stored.offset,
+					header.offset + stored.offset + 256 * 256 * 2,
+				),
+			),
+		).toBe(true)
 		const embedding = requireValue(
 			buildCompressedWeights().values.get('model.embed_tokens.weight'),
 			'the embedding values',
@@ -6436,6 +6484,18 @@ describe('computeDrafterLayout', () => {
 		expect(
 			[layout.token, layout.state, layout.projection.offset].every((at) => at % 64 === 0),
 		).toBe(true)
+	})
+
+	it('keeps a BF16 joining matrix at 2 bytes a weight', () => {
+		const header = readGGUFHeader(buildTinyDrafterFile())
+		const architecture = readDrafterArchitecture(header.metadata)
+		const tensors = header.tensors.map((tensor): GGUFTensor =>
+			tensor.name.endsWith('nextn.eh_proj.weight') ? { ...tensor, format: 'BF16' } : tensor,
+		)
+		const layout = computeDrafterLayout(architecture, TINY_HYBRID_LIMIT, tensors)
+		const { dimension } = architecture
+		expect(layout.projection.format).toBe('BF16')
+		expect(layout.length - layout.projection.offset).toBe(2 * dimension * dimension * 2)
 	})
 
 	it('refuses a joining tensor of other extents and a width below the dimension with FORMAT', () => {

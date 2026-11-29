@@ -4554,14 +4554,35 @@ export function emitMultiplyAdd(
 /**
  * Emits the load of four weight columns of one band row into that row's lane local.
  *
+ * @remarks
+ * A BF16 weight takes 2 bytes, so its row address advances by half the input's column bytes. The
+ * four 16-bit values widen to 32-bit lanes and shift left by 16, which is each value's exact `f32`.
+ *
+ * @param band - The band row to load
+ * @param bfloat - If `true`, loads BF16 weights and widens them; if `false`, loads `F32` weights
+ *
  * @example
  * ```ts
  * emitWeight(0).at(-2) // 0x21, the set of the band's lane
  * ```
  */
-export function emitWeight(band: number): readonly number[] {
+export function emitWeight(band: number, bfloat = false): readonly number[] {
 	const { band: first, column, lane } = MULTIPLY_LOCALS
-	return [...emitAddress(first + band, column), ...emitLoad(), ...emitSet(lane + band)]
+	const { i32Add, i32ShrU } = WASM_OPCODES
+	const load = bfloat
+		? [
+				...emitGet(first + band),
+				...emitGet(column),
+				...emitConstant(1),
+				i32ShrU,
+				i32Add,
+				...emitAccess(emitSimd(WASM_SIMD.load64Zero), 0, 0),
+				...emitSimd(WASM_SIMD.i32LowU),
+				...emitConstant(16),
+				...emitSimd(WASM_SIMD.i32Shl),
+			]
+		: [...emitAddress(first + band, column), ...emitLoad()]
+	return [...load, ...emitSet(lane + band)]
 }
 
 /**
@@ -4631,18 +4652,24 @@ export function emitResult(band: number, group: number): readonly number[] {
  * @param strict - If `true`, multiplies and adds separately; if `false`, uses the relaxed fused form
  * @param height - The band rows the tile holds
  * @param width - The group tokens the tile holds
+ * @param bfloat - If `true`, the weights are BF16; if `false`, `F32`
  *
  * @example
  * ```ts
  * emitReduction(true, 2, 4)[0] // 0x41, the column's reset
  * ```
  */
-export function emitReduction(strict: boolean, height: number, width: number): readonly number[] {
+export function emitReduction(
+	strict: boolean,
+	height: number,
+	width: number,
+	bfloat = false,
+): readonly number[] {
 	const { column, limit } = MULTIPLY_LOCALS
 	const bands = Array.from({ length: height }, (_, band) => band)
 	const groups = Array.from({ length: width }, (_, group) => group)
 	const body = [
-		...bands.flatMap((band) => emitWeight(band)),
+		...bands.flatMap((band) => emitWeight(band, bfloat)),
 		...groups.flatMap((group) => [
 			...emitInput(group),
 			...bands.flatMap((band) => emitAccumulate(strict, band, group)),
@@ -4661,12 +4688,19 @@ export function emitReduction(strict: boolean, height: number, width: number): r
  *
  * @param strict - If `true`, multiplies and adds separately; if `false`, uses the relaxed fused form
  *
+ * @param bfloat - If `true`, the weights are BF16; if `false`, `F32`
+ *
  * @example
  * ```ts
  * emitGroups(true, 1, 1)[0] // 0x02, the loop's block
  * ```
  */
-export function emitGroups(strict: boolean, height: number, width: number): readonly number[] {
+export function emitGroups(
+	strict: boolean,
+	height: number,
+	width: number,
+	bfloat = false,
+): readonly number[] {
 	const { input, token, span, stop, group: first, sum } = MULTIPLY_LOCALS
 	const { i32Mul, i32Add, i32GtS } = WASM_OPCODES
 	const bands = Array.from({ length: height }, (_, band) => band)
@@ -4688,7 +4722,7 @@ export function emitGroups(strict: boolean, height: number, width: number): read
 		[
 			...pointers,
 			...zeros,
-			...emitReduction(strict, height, width),
+			...emitReduction(strict, height, width, bfloat),
 			...stores,
 			...emitIncrement(token, width),
 		],
@@ -4700,12 +4734,14 @@ export function emitGroups(strict: boolean, height: number, width: number): read
  *
  * @param strict - If `true`, multiplies and adds separately; if `false`, uses the relaxed fused form
  *
+ * @param bfloat - If `true`, the weights are BF16; if `false`, `F32`
+ *
  * @example
  * ```ts
  * emitBands(true, 2)[0] // 0x02, the loop's block
  * ```
  */
-export function emitBands(strict: boolean, height: number): readonly number[] {
+export function emitBands(strict: boolean, height: number, bfloat = false): readonly number[] {
 	const { weights, row, pitch, end, tile, token, band: first } = MULTIPLY_LOCALS
 	const { i32Mul, i32Add, i32GtS } = WASM_OPCODES
 	const pointers = Array.from({ length: height }, (_, band) => [
@@ -4722,8 +4758,8 @@ export function emitBands(strict: boolean, height: number): readonly number[] {
 			...pointers,
 			...emitGet(tile),
 			...emitSet(token),
-			...emitGroups(strict, height, KERNEL_GROUP),
-			...emitGroups(strict, height, 1),
+			...emitGroups(strict, height, KERNEL_GROUP, bfloat),
+			...emitGroups(strict, height, 1, bfloat),
 			...emitIncrement(row, height),
 		],
 	)
@@ -4734,20 +4770,22 @@ export function emitBands(strict: boolean, height: number): readonly number[] {
  *
  * @remarks
  * The function computes `output[t * stride + r] = sum over c < columns of weight[r, c] * input[t, c]`
- * for rows `r` in `[start, end)` and every token `t` below `count`, on `F32` weights. Its loops nest
+ * for rows `r` in `[start, end)` and every token `t` below `count`, on `F32` weights, or on BF16
+ * weights widened as they load, so both run the same arithmetic over the same values. Its loops nest
  * tiles of `KERNEL_TILE` tokens outermost, then bands of `KERNEL_BAND` rows, then groups of
  * `KERNEL_GROUP` tokens, then the reduction four columns at a time, so `columns` must be a multiple
  * of 4. A band of one row catches an odd last row, and a group of one token catches a token count
  * that is not a multiple of 4.
  *
  * @param strict - If `true`, multiplies and adds separately; if `false`, uses the relaxed fused form
+ * @param bfloat - If `true`, the weights are BF16; if `false`, `F32`
  *
  * @example
  * ```ts
  * emitMultiply(true).length > 0 // true
  * ```
  */
-export function emitMultiply(strict: boolean): readonly number[] {
+export function emitMultiply(strict: boolean, bfloat = false): readonly number[] {
 	const { columns, pitch, span, limit, tile, count, stop, start, row } = MULTIPLY_LOCALS
 	const { i32Shl, i32GeS, i32LtS, select, end } = WASM_OPCODES
 	const locals = encodeVector([
@@ -4756,7 +4794,7 @@ export function emitMultiply(strict: boolean): readonly number[] {
 	])
 	const prologue = [
 		...emitGet(columns),
-		...emitConstant(2),
+		...emitConstant(bfloat ? 1 : 2),
 		i32Shl,
 		...emitSet(pitch),
 		...emitGet(columns),
@@ -4785,8 +4823,8 @@ export function emitMultiply(strict: boolean): readonly number[] {
 			...bound,
 			...emitGet(start),
 			...emitSet(row),
-			...emitBands(strict, KERNEL_BAND),
-			...emitBands(strict, 1),
+			...emitBands(strict, KERNEL_BAND, bfloat),
+			...emitBands(strict, 1, bfloat),
 			...emitIncrement(tile, KERNEL_TILE),
 		],
 	)
@@ -6904,8 +6942,9 @@ export function emitRecur(): readonly number[] {
  * count, stride, start, end)`, `attend(queries, keys, values, output, past, heads, ratio, head,
  * projection, span, dimension, start, end)`, and `gate(input, output, width, start, end)` take byte
  * addresses into the memory and run one share; `buildMultiplyArguments`, `buildAttendArguments`, and
- * `buildGateArguments` resolve every argument but the share. `multiply` reads `F32` weights.
- * `multiplyQ5_0`, `multiplyQ8_0`, `multiplyQ4_K`, and `multiplyQ6_K` take `multiply`'s parameters
+ * `buildGateArguments` resolve every argument but the share. `multiply` reads `F32` weights, and
+ * `multiplyBF16` takes its parameters, reads BF16 weights widened as they load, and returns the bits
+ * `multiply` returns over the widened weights in the same build. `multiplyQ5_0`, `multiplyQ8_0`, `multiplyQ4_K`, and `multiplyQ6_K` take `multiply`'s parameters
  * and read weights stored as the blocks of the format their name ends with, against activation rows
  * that `quantizeQ8_0(input, output, columns, count)` or `quantizeQ8_K` wrote, as `ACTIVATION_FORMATS`
  * pairs them. `convolve(rows, window, taps, count, channels, stride, start, end)` and `recur(rows,
@@ -6915,7 +6954,7 @@ export function emitRecur(): readonly number[] {
  * convolution, and the delta rule hold no relaxed instruction in either build, and the delta rule
  * is one body in both. The strict build uses no relaxed operation and exports its own arithmetic
  * `exponentiate`, which matches `exponentiate` bit for bit, and its `gate` and `convolve` call it.
- * The fast build's `multiply` uses
+ * The fast build's `multiply` and `multiplyBF16` use
  * `f32x4.relaxed_madd`; it imports `env.exp`, which every caller supplies as `Math.exp`, and exports
  * that import as `exponentiate`. A shared build imports a shared memory with a maximum of
  * `KERNEL_PAGES`; a private build imports an unshared memory of any size. No toolchain runs:
@@ -6947,7 +6986,9 @@ export function buildKernel(strict: boolean, shared: boolean): Uint8Array<ArrayB
 		: [0x00, ...encodeUnsigned(0)]
 	const memory = [...encodeName('env'), ...encodeName('memory'), 0x02, ...limits]
 	const exponential = [...encodeName('env'), ...encodeName('exp'), 0x00, ...encodeUnsigned(2)]
+	// The strict bodies call `exponentiate` by its function index, so no export goes before it.
 	const blocks: ReadonlyArray<readonly [name: string, type: number, body: readonly number[]]> = [
+		['multiplyBF16', 0, emitMultiply(strict, true)],
 		[
 			'multiplyQ5_0',
 			0,
@@ -7366,6 +7407,53 @@ export function multiplyRows(
 				vector,
 				columns,
 			)
+		}
+	}
+}
+
+/**
+ * Runs the TypeScript reference matrix multiply over a share of BF16 weight rows, writing each
+ * result into the WebAssembly memory.
+ *
+ * @remarks
+ * The exactness oracle of the WebAssembly `multiplyBF16` export, and the kernel where the host
+ * refuses SIMD. It takes the export's arguments: byte addresses into the memory, then `rows`,
+ * `columns`, `count`, `stride`, and the share's `[start, end)` rows. Each weight row widens as
+ * `widenTensor` widens BF16, which is exact, and each output `output[t * stride + r]` is summed in
+ * double precision from 0 in column order and stored in single precision, as `multiplyRows` sums
+ * the widened weights.
+ *
+ * @example
+ * ```ts
+ * multiplyBF16Rows(memory, ...buildMultiplyArguments(context, command), 0, command.rows)
+ * ```
+ */
+export function multiplyBF16Rows(
+	memory: WebAssembly.Memory,
+	weights: number,
+	input: number,
+	output: number,
+	// The export's row count, which the share's bounds already carry.
+	_rows: number,
+	columns: number,
+	count: number,
+	stride: number,
+	start: number,
+	end: number,
+): void {
+	const view = new Float32Array(memory.buffer)
+	const source = input / 4
+	const target = output / 4
+	const pitch = columns * GGUF_BLOCKS.BF16.bytes
+	for (let row = start; row < end; row += 1) {
+		const weight = widenTensor(new Uint8Array(memory.buffer, weights + row * pitch, pitch), 'BF16')
+		for (let token = 0; token < count; token += 1) {
+			const vector = source + token * columns
+			let sum = 0
+			for (let index = 0; index < columns; index += 1) {
+				sum += (weight[index] ?? 0) * (view[vector + index] ?? 0)
+			}
+			view[target + token * stride + row] = sum
 		}
 	}
 }
@@ -10181,11 +10269,10 @@ export function requireKernel<T>(kernel: T | undefined, destroyed: boolean): T {
  * count elements from the activations. The rows the multiply reads are the input rows for an `F32`
  * command, and the quantized region of `computeMemoryLayout` for a command whose
  * `ACTIVATION_FORMATS` format quantizes, where `buildQuantizeArguments` puts them. `columns` must be
- * a whole number of the format's blocks, and, for `F32` with a compiled module, a multiple of 4.
- * The weight matrix must end within the memory's bytes, the input rows and each of the `count`
- * output rows, `stride` elements apart, within the memory, and the quantized rows within their
- * region. A `BF16` command is refused: its matrices widen to `F32` on load. Every offset is a
- * non-negative number below 2^32, so a byte address at or above 2^31 compares unsigned here, and the
+ * a whole number of the format's blocks, and, for `F32` and `BF16` with a compiled module, a
+ * multiple of 4. The weight matrix must end within the memory's bytes, the input rows and each of
+ * the `count` output rows, `stride` elements apart, within the memory, and the quantized rows within
+ * their region. Every offset is a non-negative number below 2^32, so a byte address at or above 2^31 compares unsigned here, and the
  * kernel reads it unsigned. A vision context's regions are those `computeVisionLayout` places, and
  * a decoder context's those `computeMemoryLayout` places.
  *
@@ -10210,15 +10297,14 @@ export function buildMultiplyArguments(
 			{ code: 'ARGUMENT', context: { weight, rows, columns, input, output, stride, count } },
 		)
 	}
-	// TODO: [BF16 resident] Run the multiplyBF16 opcode once item 4 keeps BF16 matrices resident.
-	if (!Object.hasOwn(ACTIVATION_FORMATS, format) || format === 'BF16') {
+	if (!Object.hasOwn(ACTIVATION_FORMATS, format)) {
 		throw new LearnError(
-			`A multiply reads F32, Q5_0, Q8_0, Q4_K, or Q6_K weights; ${renderQuoted(String(format))} is not one, and a BF16 matrix widens to F32 on load.`,
+			`A multiply reads F32, BF16, Q5_0, Q8_0, Q4_K, or Q6_K weights; ${renderQuoted(String(format))} is not one.`,
 			{ code: 'ARGUMENT', context: { format: String(format) } },
 		)
 	}
 	const { elements, bytes } = GGUF_BLOCKS[format]
-	if (format === 'F32' && module !== undefined && columns % 4 !== 0) {
+	if ((format === 'F32' || format === 'BF16') && module !== undefined && columns % 4 !== 0) {
 		throw new LearnError(
 			`The SIMD kernel reduces four columns at a time; ${columns} columns is not a multiple of 4.`,
 			{ code: 'ARGUMENT', context: { columns } },
@@ -12061,7 +12147,7 @@ export function computeMemoryLength(architecture: Architecture, limit: number): 
  * layout begins the weights, keeping each matrix in its file's format.
  *
  * @remarks
- * A two-dimensional tensor keeps its format, except `F16` and `BF16`, which widen to `F32`; a
+ * A two-dimensional tensor keeps its format, except `F16`, which widens to `F32`; a
  * one-dimensional tensor widens to `F32`. The order is the embedding, then each block's tensors as
  * `BLOCK_TENSORS` orders them for the family and the block's mixer, then the final gain. Consecutive
  * tensors of one fused matrix that keep one format share a run, and each run, matrix, gain, and
@@ -12123,9 +12209,7 @@ export function computeWeightLayout(
 		const columns = dimensions[0] ?? 1
 		const rows = dimensions[1] ?? 1
 		const format: WeightFormat =
-			dimensions.length === 1 || tensor.format === 'F16' || tensor.format === 'BF16'
-				? 'F32'
-				: tensor.format
+			dimensions.length === 1 || tensor.format === 'F16' ? 'F32' : tensor.format
 		return { fused, format, rows, columns }
 	})
 	const starts = entries.flatMap((entry, index) =>
@@ -12320,8 +12404,8 @@ export function collectBlockRuns(block: BlockLayout): ReadonlyMap<string, readon
  * @remarks
  * The tensors `BLOCK_TENSORS` gives one member of a block for the file's family and the block's mixer
  * go into that member's fused runs, in the table's order. A tensor whose run keeps its file format
- * is copied as its stored bytes, unrepacked; an `F16` or `BF16` tensor, and every one-dimensional
- * tensor, is widened to 32-bit floats. An untied output projection is not read. The layout must come
+ * is copied as its stored bytes, unrepacked, a `BF16` matrix included; an `F16` tensor, and every
+ * one-dimensional tensor, is widened to 32-bit floats. An untied output projection is not read. The layout must come
  * from `computeWeightLayout` over the same header, which refuses a missing tensor and one of other
  * extents; a tensor the layout places and the header lacks is refused with the `FORMAT` code, and so
  * is a copied block whose scale is infinite or NaN, as `readBlockScale` reads it.
@@ -13059,7 +13143,7 @@ export function mapDrafterTensors(tensors: readonly GGUFTensor[]): readonly GGUF
  * The decoder's weights take the places `computeWeightLayout` gives the tensors `mapDrafterTensors`
  * names, after the regions `computeMemoryLayout` places. The token embedding normalization's gain,
  * the target state normalization's gain, and the `[dimension, 2 * dimension]` joining matrix follow,
- * each on a 64-byte boundary, the matrix in its file's format, `F16` and `BF16` widened to `F32`.
+ * each on a 64-byte boundary, the matrix in its file's format, `F16` widened to `F32`.
  * Thrown with the `FORMAT` code as `computeWeightLayout` throws, when a joining tensor is missing or
  * holds other extents, and when the feed-forward width is below the dimension, since the joining
  * stage's input rows of `2 * dimension` values sit in the gate and up rows.
@@ -13104,7 +13188,7 @@ export function computeDrafterLayout(
 		}
 	}
 	const stored = named.get(DRAFTER_TENSORS.projection)?.format ?? 'F32'
-	const format: WeightFormat = stored === 'F16' || stored === 'BF16' ? 'F32' : stored
+	const format: WeightFormat = stored === 'F16' ? 'F32' : stored
 	const { elements, bytes } = GGUF_BLOCKS[format]
 	const token = layout.length
 	const state = alignOffset(token + 4 * dimension, 4 * MEMORY_ALIGNMENT)

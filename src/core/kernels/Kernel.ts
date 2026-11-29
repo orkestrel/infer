@@ -29,6 +29,7 @@ import {
 	computeQ8_0Dot,
 	convolveRows,
 	gateRows,
+	multiplyBF16Rows,
 	multiplyBlockRows,
 	multiplyRows,
 	quantizeQ8_0Row,
@@ -44,8 +45,9 @@ import {
  * @remarks
  * The kernel instantiates the context's module over its memory when the context carries one, and
  * otherwise runs the TypeScript reference kernels: `multiplyRows` for `F32` weights,
- * `multiplyBlockRows` over each block format's reference for the others, `quantizeQ8_0Row` and
- * `quantizeQ8_KRow`, `attendRows`, `gateRows`, `convolveRows`, and `recurRows`. The block
+ * `multiplyBF16Rows` for `BF16` weights, `multiplyBlockRows` over each block format's reference for
+ * the block formats, `quantizeQ8_0Row` and `quantizeQ8_KRow`, `attendRows`, `gateRows`,
+ * `convolveRows`, and `recurRows`. The block
  * references, the gate's, the convolution's, and the delta rule's write the bits the module writes.
  * A multiply whose `ACTIVATION_FORMATS` format quantizes reads the rows `quantize` wrote, so
  * call `quantize` with the command before its shares. Construction refuses a context the kernels
@@ -130,6 +132,9 @@ export class Kernel {
 			return
 		}
 		switch (command.format) {
+			case 'BF16':
+				multiplyBF16Rows(memory, ...values, start, end)
+				return
 			case 'Q5_0':
 				multiplyBlockRows(memory, computeQ5_0Dot, 'Q5_0', ...values, start, end)
 				return
