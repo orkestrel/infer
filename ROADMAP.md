@@ -145,3 +145,8 @@ Items 8 onward open on their trigger, not in sequence.
   - a page may also hand them to the browser's own encoders for JPEG or WebP.
 
   No JPEG encoder is needed (the user, 2026-11-28: no npm package for test images).
+
+- **20.** When a sealed read isolates a class of generated-text error that an adapter fit does not fix,
+  trace it to a layer and a position by activation patching and attribution over
+  `@orkestrel/train`'s backward pass, read on SmolLM2-135M or Qwen3.5-0.8B first
+  (`.orkestrel/learn/research/editing.md`). No published work traces Qwen3.5's recurrent layers yet.
