@@ -32,3 +32,6 @@
 | 2026-11-28 | Scaffold session, at the user's direction: coordinate the lane, write tests to the coming title grammar; learn replied with its lane plan, the held rows D1–D97, and seven lessons for scaffold's rules | `scaffold` | `plan.md` § Practices |
 | 2026-11-29 | User: make the cross-package name changes in the packages; rename learn itself only right before publication | `user` | `plan.md` § Sequence, step 5 |
 | 2026-11-29 | `scaffold surface` over learn and train: one collision, `computeSigmoid`; train's `TrainerInterface` on scaffold's ROADMAP 190, ruling asked | Orchestrator | `plan.md` § Carried, item 5 |
+| 2026-11-29 | User: research e-means against k-means, mixture of experts, weight-space editing, tracing an error to its weights, and a model correcting its own weights | `user` | `idea-a`, `idea-b` |
+| 2026-11-29 | `idea-a`: e-means and mixture of experts, for learn and train | `researcher` (Sonnet 5.5) | running |
+| 2026-11-29 | `idea-b`: weight editing, tracing, and self-correction, for learn and train | `researcher` (Sonnet 5.5) | running |
