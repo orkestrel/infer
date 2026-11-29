@@ -25,7 +25,8 @@
 | 2026-11-28 | `s1-kformats`: tiny files for the K formats the 4B file lacks; bit-equal to the reference on both hosts, the flipped scale caught | `builder` (Sonnet 5.5) | `4530b6d` |
 | 2026-11-28 | User: "Download a few public test images, I don't want another npm package for something like that"; no JPEG encoder | `user` | `designs/qwen35-finish.md` § 6 |
 | 2026-11-28 | `s1-jpeg`: the JPEG decoder over downloaded public test images; accepted, `stb_image` 2.32's JPEG path transcribed, 28 public fixtures (341 KB) with source, licence, and digest, 193, 29, and 81 cases on `src:core`, `src:browser`, and `src:server` | `opus` (Opus 5.5) | lands with batch A |
-| 2026-11-29 | `s1-jpeg`, brief 2: four-component JPEG files (CMYK, YCCK) as `stb_image` converts them, by the Orchestrator's ruling | `opus` (Opus 5.5) | running |
+| 2026-11-29 | `s1-jpeg`, brief 2: four-component JPEG files (CMYK, YCCK) as `stb_image` converts them, by the Orchestrator's ruling, and `decodeImage`'s JPEG branch; accepted, a JPEG image reaches a reply in Node and Chromium, no earlier fixture's digest moved. Its two Mozilla-sourced fixtures were dropped, their licence unconfirmed | `opus` (Opus 5.5) | lands with batch A |
+| 2026-11-29 | `s1-land`: batch A's deferred mutations, then the gates on the combined tree | `verifier` (Sonnet 5.5) | running |
 | 2026-11-28 | `s1-absorb`: chat formats, the multi-token-prediction head, and the vision tower from Ollama 0.40.19 and llama.cpp | `researcher` (Sonnet 5.5) | `research/qwen-finish.md` |
 | 2026-11-28 | `s1-fable`: review of step 1's design, 18 changes and one decision for the user (the JPEG fixtures' source) | `planner` (Fable 5.2) | `designs/qwen35-finish.md` |
 | 2026-11-28 | `s1-types`: step 1's types, seams, and name table; two seams ruled (`generate` takes image rows in `s1-draft`; images through the provider in `s1-imagechat`) | `opus` (Opus 5.5) | `a6843d0` |

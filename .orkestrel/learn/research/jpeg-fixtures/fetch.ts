@@ -42,9 +42,11 @@ const FIXTURES = [
 	['restart.jpg', RS + 'restarts.jpg', RS_LICENCE, 'restart markers'],
 	['rgb.jpg', RS + 'rgb.jpg', RS_LICENCE, 'three components stored as red, green, and blue'],
 	['original.jpg', TURBO + 'testorig.jpg', TURBO_LICENCE, "baseline, three components, 4:2:0, 227 by 149, from libjpeg's test set"],
-	['cmyk.jpg', GO + 'video-001.cmyk.jpeg', GO_LICENCE, 'four components, refused'],
+	['cmyk.jpg', GO + 'video-001.cmyk.jpeg', GO_LICENCE, 'four components, CMYK under an Adobe transform of 0'],
 	['precision.jpg', TURBO + 'testorig12.jpg', TURBO_LICENCE, '12-bit samples, refused'],
 	['arithmetic.jpg', TURBO + 'testimgari.jpg', TURBO_LICENCE, 'arithmetic coding, refused'],
+	['cmykFirst.jpg', RS + 'mozilla/jpg-cmyk-1.jpg', RS_LICENCE, 'four components, CMYK under an Adobe transform of 0'],
+	['cmykSecond.jpg', RS + 'mozilla/jpg-cmyk-2.jpg', RS_LICENCE, 'four components, CMYK under an Adobe transform of 0'],
 ] as const
 
 // The reference decodes stay under tmp/ for the observation alone.
@@ -55,10 +57,53 @@ const REFERENCES = [
 	['rgb.png', RS + 'rgb.png'],
 ] as const
 
+// Brief 2's four-component candidates, at paths the same sources may hold; --add keeps those that
+// arrive and reports the rest, and appends rows to the manifest without touching its other rows.
+// Its run on 2026-11-29 (ticket s1-jpeg-24) brought jpg-cmyk-1 and jpg-cmyk-2, now in FIXTURES;
+// jpg-ycck.jpg and jpg-ycck.png answered 404.
+const CANDIDATES = [
+	['ycck.jpg', RS + 'mozilla/jpg-ycck.jpg', RS_LICENCE, 'four components, Mozilla YCCK test'],
+] as const
+const CANDIDATE_REFERENCES = [
+	['cmyk.png', GO + 'video-001.cmyk.png'],
+	['cmykFirst.png', RS + 'mozilla/jpg-cmyk-1.png'],
+	['cmykSecond.png', RS + 'mozilla/jpg-cmyk-2.png'],
+	['ycck.png', RS + 'mozilla/jpg-ycck.png'],
+] as const
+
 const root = 'tests/fixtures/jpeg'
 const verify = process.argv.includes('--verify')
+const add = process.argv.includes('--add')
 
-if (verify) {
+if (add) {
+	mkdirSync('tmp/probes/s1-jpeg/reference', { recursive: true })
+	const path = join(root, 'manifest.json')
+	const manifest = JSON.parse(readFileSync(path, 'utf8')) as { files: Record<string, unknown>[] }
+	const results = await Promise.all(
+		CANDIDATES.map(async ([file, url, licence, variant]) => {
+			const response = await fetch(url)
+			if (!response.ok) return { file, url, failed: response.status }
+			const bytes = new Uint8Array(await response.arrayBuffer())
+			writeFileSync(join(root, file), bytes)
+			const sha256 = createHash('sha256').update(bytes).digest('hex')
+			return { file, url, licence, variant, bytes: bytes.length, sha256 }
+		}),
+	)
+	const references = await Promise.all(
+		CANDIDATE_REFERENCES.map(async ([file, url]) => {
+			const response = await fetch(url)
+			if (!response.ok) return { file, url, failed: response.status }
+			const bytes = new Uint8Array(await response.arrayBuffer())
+			writeFileSync(join('tmp/probes/s1-jpeg/reference', file), bytes)
+			return { file, url, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') }
+		}),
+	)
+	for (const result of [...results, ...references]) console.log(JSON.stringify(result))
+	const arrived = results.filter((result) => !('failed' in result))
+	writeFileSync(path, JSON.stringify({ ...manifest, files: [...manifest.files, ...arrived] }, null, '\t') + '\n')
+	console.log(`added ${arrived.length} of ${results.length} candidates`)
+	process.exitCode = 0
+} else if (verify) {
 	const manifest: unknown = JSON.parse(readFileSync(join(root, 'manifest.json'), 'utf8'))
 	const files = typeof manifest === 'object' && manifest !== null && 'files' in manifest ? manifest.files : []
 	const refusals = typeof manifest === 'object' && manifest !== null && 'refusals' in manifest ? manifest.refusals : []

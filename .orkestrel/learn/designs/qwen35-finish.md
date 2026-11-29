@@ -92,8 +92,9 @@ sealed digest moves (C6).
 - **Images:**
   - **The PNG decoder** admits every variant `stb_image` accepts, interlace included.
   - **The JPEG decoder** admits baseline and progressive coding, gray and three components, at 4:4:4,
-    4:2:2, and 4:2:0 chroma, with restart markers. It refuses four components with `FORMAT` and a
-    trigger, and refuses 12-bit and arithmetic coding, as `stb_image` does. Both transcribe
+    4:2:2, and 4:2:0 chroma, with restart markers, and four components (CMYK and YCCK by Adobe's
+    transform byte), since `stb_image` reads them (the Orchestrator's ruling, 2026-11-29). It refuses
+    12-bit and arithmetic coding, as `stb_image` does. Both transcribe
     `stb_image`'s arithmetic, with no EXIF rotation and no alpha.
   - **The size rule** is Ollama's, 8 to 4,096 tokens, with its fixed-point bicubic resize and the
     normalization.
@@ -344,8 +345,8 @@ One handoff is serial. `Backbone.ts` has one writer at a time (C7): `s1-backbone
 - **`buildImageSequence`** moves from `s1-backbone`'s row to `s1-imagechat`'s, since its shape rests
   on `s1-formats`' image tags.
 - **Images through the provider** are `s1-imagechat`'s, by the same ruling. It adds `decodeImage`,
-  which tells PNG from JPEG by signature and refuses JPEG with `FORMAT` until `s1-jpeg` adds that
-  branch.
+  which tells PNG from JPEG by signature; `s1-jpeg`'s brief 2 added the JPEG branch after
+  `s1-imagechat` returned (`tmp/units/s1-build-common-4.md`).
 
 ### `s1-large`
 

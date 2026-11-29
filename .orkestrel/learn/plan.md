@@ -182,6 +182,12 @@ Learn's practices from items 2's, 3's, and 4's debriefs, under the user's rankin
     - **Rule slips:** one empty heredoc and three `node -e` runs, under `tmp/` or read-only.
     - **Guide lines** for `s1-guide`: `guides/learn.md:244` and `987-988`.
     - **The draft's speed (the Draft speed stop, design § 5):** on 0.8B in the fast mode it read slower on all three prompts. The likely costs: the prompt runs through `verify` 3 rows at a time so the drafter sees each position, and each draft step multiplies the full 248,320-token vocabulary. Claim 6's timing solo in `s1-readings` reads it, and a slower reading carries the speed to step 2's bars, before publication.
+  - `s1-jpeg`'s brief 2 is accepted on its report, its mutation `tmp/probes/s1-jpeg/mutationFour.md` deferred to the landing.
+    - **YCCK, and CMYK without an Adobe segment,** are proved by one byte of `cmyk.jpg` patched in memory with hand-worked values, since no public file holds them. That is a limit for `s1-guide`.
+    - **The two Mozilla CMYK fixtures** were dropped by the Orchestrator, their licence unconfirmed (`research/jpeg-fixtures/regenerate.md`).
+    - **For a later cleanup:** `createJPEGChat` nearly duplicates `s1-imagechat`'s `createImageChat`, for want of a limit parameter.
+    - **Guide lines** for `s1-guide`: `guides/learn.md:1949`.
+    - **Rule slip:** one read-only `node -e`.
   - `s1-encoder` is accepted on its report. One doc-comment edit to `src/core/types.ts` went through `node -e`, against the tools rule. Its numerics: the projector's `BF16` and `F16` matrices widen to F32, and dot products and attention run in double precision. llama.cpp rounds activations to `BF16` and attention keys and values to `F16`, so a disagreement on the sealed image set reopens both.
   - **Speed for step 2:** the 0.8B encoder takes 91 s for one 640 × 480 image in the fast mode, most of it attention in TypeScript on the calling thread. Step 2's harness reads the encoder's speed beside the text model's, and its kernels take the vision attention.
   - `s1-large` is accepted on its report. Its guide check could not run while the tree failed to compile in other units' files.
