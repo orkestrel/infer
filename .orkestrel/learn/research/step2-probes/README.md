@@ -85,3 +85,32 @@ time split into the multiply alone (`timestamp-query`) and the readback alone, t
 - **Behind at both, the multiply alone behind:** a design question for `s2-wgsl` before it builds.
 - **Control:** the faster kernel with one block's scale flipped fails the product bound in that row
   alone.
+
+**Brief 2, read** (2026-11-29, journal `tmp/units/s2-unpack-3`, bound per brief 3 at each entry's
+own depth): **ahead at 64 rows only.** Medians on the NVIDIA card, readback included:
+
+| Rows | Brief 1's kernel | Faster kernel | Its multiply alone | Readback alone | WebAssembly, 15 workers |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 18.47 ms | 16.47 ms | 13.76 ms | 3.77 ms | 10.84 ms |
+| 64 | 853.39 ms | 62.77 ms | 24.31 ms | 38.74 ms | 174.72 ms |
+
+At 1 row the multiply itself costs the time: the vector entry reads the 270 MB matrix at about
+20 GB/s, against a memory rate the probe recalls as 336 GB/s (unverified). At 64 rows the tiled
+entry is 33 times brief 1's kernel and 2.8 times ahead of the workers, and its 63.6 MB readback
+outweighs its multiply. Products within each entry's own bound on all 248,320 rows (largest ratios
+0.0266 and 0.0213; 0.0286 and 0.0335 against `γ(40) × M`); the control failed in row 124,161 alone
+at both counts; calibration held. So prefill can beat the workers and decode can't yet, and claim
+4's decode half is at risk until a 1-row kernel does better; brief 4 reads one in the probe first.
+
+**Brief 4's outcomes, fixed before it was sent** (`tmp/units/s2-unpack-brief-4.md`): one `Q8_0`
+kernel shaped for a matrix-vector product (contiguous loads per workgroup, a `subgroups` reduction
+where present, a repack of the device copy at upload admitted), read on the NVIDIA card against
+brief 2's vector entry and the WebAssembly arm, interleaved, at 1 row.
+- **Ahead at 1 row:** claim 4's decode half stays readable; `s2-wgsl` promotes this kernel for rows
+  below 8.
+- **Its multiply alone ahead, its whole run not:** the readback decides 1 row; the one-readback seam
+  answers it, and the next check is a whole forward's time.
+- **Behind:** claim 4's decode half becomes a design question for `s2-wgsl`; prefill stays on the
+  tiled entry.
+- **Control:** one block's scale bit toggled in the device's copy fails the full check in that row
+  alone.
