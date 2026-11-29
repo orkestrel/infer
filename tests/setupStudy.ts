@@ -83,6 +83,21 @@ import {
 	WORKSPACE_ROOT,
 	readCheckpointFiles,
 } from './setupServer.js'
+import type { ChatFormatOptions, GenerationResult, GoObject, GoValue } from '@src/core'
+import type { Message, ProviderRequest } from '@orkestrel/agent'
+import type { StudyAgreementEntry } from '../studies/generation/index.js'
+import type { StudyQwen35Draft } from '../studies/qwen35/index.js'
+import { MESSAGE_ROLES } from '@orkestrel/agent'
+import { attempt } from '@orkestrel/contract'
+import { collectDrafterGeneration } from './setup.js'
+import { mapStudyAgreementTokens, parseStudyAgreementEntry } from '../studies/generation/index.js'
+import { createFileSource, createNodeThreadHost } from '@src/server'
+import { isDeepStrictEqual } from 'node:util'
+import {
+	buildStudyAgreementVocabulary,
+	computeStudyAgreementMargin,
+} from '../studies/generation/index.js'
+import { QWEN35_PIN } from './setupServer.js'
 
 /** Holds the seed item 2's sealed agreement set and its prose supplement were drawn under. */
 export const STUDY_AGREEMENT_SEED = 20_261_120
@@ -1921,4 +1936,1569 @@ export async function createStudyQwen35Trial(
 			await destroyScratch(scratch)
 		},
 	}
+}
+
+/** Pins one committed Qwen3.5 fixture: its path, and the SHA-256 of its committed bytes. */
+export interface StudyQwen35Pin {
+	readonly path: string
+	readonly digest: string
+}
+
+/**
+ * Pins the committed replay of each step 1 set learn reads against Ollama: one sealed result a
+ * scenario, rendered on 2026-11-29 from the sets' sealed results under the ignored `tmp/studies/`.
+ */
+export const STUDY_QWEN35_REPLAYS: Readonly<
+	Record<'renders' | 'replies' | 'draft' | 'penalty', StudyQwen35Pin>
+> = Object.freeze({
+	renders: {
+		path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'renders.json'),
+		digest: 'c7eaac1859982f5ff92c8df78f68f6e217288dbdc65a9410b69ae8fc641e277a',
+	},
+	replies: {
+		path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'replies.json'),
+		digest: '0e473ada5516f9a8e78c372dcbe9c4f24a9a5c667494dfe35040e9b22ce44898',
+	},
+	draft: {
+		path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'draft.json'),
+		digest: '2ea5bbfe445b24d129439609c788f5a42f0ac35c95f82e4d82e71f5728053c21',
+	},
+	penalty: {
+		path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'penalty.json'),
+		digest: '26b628451209b6f42a0f1035602822d13808b6dff77d52f5bae76726ffe44ac5',
+	},
+})
+
+/**
+ * Pins learn's committed greedy runs on the 0.8B files in the fast mode, for the draft claim and the
+ * penalty claim, each recorded before any comparison with Ollama's replay.
+ */
+export const STUDY_QWEN35_ROWS: Readonly<Record<'draft' | 'penalty', StudyQwen35Pin>> =
+	Object.freeze({
+		draft: {
+			path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'draftRows.json'),
+			digest: '4935987b4aabd51e3acfd61a12f84028df45085594d3643c8a69341f15d83338',
+		},
+		penalty: {
+			path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'penaltyRows.json'),
+			digest: '0bd0465e2e37b552ed1049700ef8ebc84e8da753b4ddd7b8afc041140036c611',
+		},
+	})
+
+/** Holds Ollama's version and the model manifest digest every step 1 result was recorded under. */
+export const STUDY_QWEN35_IDENTITY = Object.freeze({
+	version: '0.40.19',
+	digest: '894ca12faf0f2686487a4bc2f8bd839c2b4ae17464364ec4466804d63c98466c',
+})
+
+/**
+ * Holds the SHA-256 of the draft file the recording's store names, `qwen3.5:0.8b`'s draft blob, which
+ * learn's drafted runs read.
+ */
+export const STUDY_QWEN35_DRAFT_DIGEST =
+	'b0108ebdcf5adea94899909c0cd6c12565f079f819991e68e464cb2e69a5d93d'
+
+/**
+ * Holds how learn's rows ran the 0.8B files: the backbone's cache rows, each executor's Node
+ * workers, and the output row of the draft's joining matrix the planted wrong row replaces.
+ */
+export const STUDY_QWEN35_RUN = Object.freeze({ limit: 256, workers: 15, row: 0 })
+
+/**
+ * Holds what claim 3's narrowed reading pins on a main row it excludes: the segment Ollama writes for
+ * a wire tool's own `items`, and the byte offset at which such a row first differs from learn's
+ * render, as recorded on 2026-11-29.
+ */
+export const STUDY_QWEN35_EXCLUSION = Object.freeze({
+	segment: '"items": {"type": "string"}, ',
+	offset: 651,
+})
+
+/** Names the reply classes the replies rubric reads, in the order a reply takes the first it fits. */
+export const STUDY_QWEN35_CLASSES: readonly string[] = Object.freeze([
+	'refused',
+	'cut-tag',
+	'cut-call',
+	'call',
+	'cut-thinking',
+	'cut',
+	'thinking',
+	'content',
+])
+
+/** Lists the tags a reply cut at its cap can end inside, as the replies rubric names them. */
+export const STUDY_QWEN35_TAGS: readonly string[] = Object.freeze([
+	'<think>',
+	'</think>',
+	'<tool_call>',
+	'</tool_call>',
+	'<function=',
+	'<parameter=',
+	'</parameter>',
+	'</function>',
+])
+
+/** Holds one scenario's sealed result: its scenario, its result and seal ids, and its creation date. */
+export interface StudyQwen35Source {
+	readonly scenario: string
+	readonly result: string
+	readonly seal: string
+	readonly date: string
+}
+
+/** Holds one committed replay: its sources, and one row a scenario. */
+export interface StudyQwen35Replay<TRow> {
+	readonly sources: readonly StudyQwen35Source[]
+	readonly rows: readonly TRow[]
+}
+
+/** Holds what a renders replay keeps of one scenario: Ollama's rendered prompt and the reply's status. */
+export interface StudyQwen35Render {
+	readonly id: string
+	readonly status: number
+	readonly prompt: string
+}
+
+/** Holds one tool call as a comparison reads it: its name and its arguments, with no id. */
+export interface StudyQwen35Call {
+	readonly name: string
+	readonly arguments: Readonly<Record<string, unknown>>
+}
+
+/** Holds a reply as a parser reads it: its reasoning, its content, and its calls. */
+export interface StudyQwen35Parse {
+	readonly thinking: string
+	readonly content: string
+	readonly calls: readonly StudyQwen35Call[]
+}
+
+/**
+ * Holds what a replies replay keeps of one scenario: the status, the prompt and completion counts, the
+ * finish reason, Ollama's parsed message, and the retained token texts in order.
+ */
+export interface StudyQwen35Reply {
+	readonly id: string
+	readonly status: number
+	readonly prompt: number
+	readonly completion: number
+	readonly reason: string
+	readonly message: StudyQwen35Parse
+	readonly tokens: readonly string[]
+}
+
+/** Holds one position of a greedy replay row: the entry and its alternatives, as the replay writes them. */
+export interface StudyQwen35Greedy {
+	readonly id: string
+	readonly status: number
+	readonly prompt: number
+	readonly completion: number
+	readonly reason: string
+	readonly entries: readonly StudyAgreementEntry[]
+	readonly drafts: readonly StudyQwen35Draft[]
+}
+
+/** Holds one of learn's greedy runs: the tokens it yielded, why it ended, and the drafter's counts. */
+export interface StudyQwen35Run {
+	readonly tokens: readonly number[]
+	readonly reason: string
+	readonly drafter?: Readonly<{ accepted: number; generated: number }>
+}
+
+/** Holds learn's runs of one draft pair's prompt: without the draft, with it, and with the planted wrong row. */
+export interface StudyQwen35DraftRow {
+	readonly pair: string
+	readonly prompt: number
+	readonly plain: StudyQwen35Run
+	readonly drafted: StudyQwen35Run
+	readonly faulted: StudyQwen35Run
+}
+
+/** Holds learn's runs of one penalty row's prompt: at the sealed presence penalty, and at none. */
+export interface StudyQwen35PenaltyRow {
+	readonly id: string
+	readonly prompt: number
+	readonly penalized: StudyQwen35Run
+	readonly plain: StudyQwen35Run
+}
+
+/** Holds a rows file: the base and draft digests learn ran, and one row a prompt. */
+export interface StudyQwen35Rows<TRow> {
+	readonly model: string
+	readonly draft?: string
+	readonly faulted?: string
+	readonly rows: readonly TRow[]
+}
+
+/**
+ * Parses a replay's committed JSON text, admitting the whole value against its shape.
+ * @param text - The text.
+ * @param parse - The parser of one row.
+ * @returns The replay, or undefined when the text is no JSON, a member is missing, malformed, or undeclared, or a row does not parse.
+ * @example parseStudyQwen35Replay('{}', parseStudyQwen35Render) // undefined
+ */
+export function parseStudyQwen35Replay<TRow>(
+	text: string,
+	parse: (value: unknown) => TRow | undefined,
+): StudyQwen35Replay<TRow> | undefined {
+	const value = parseJSON(text)
+	if (
+		!isRecord(value) ||
+		!matchesStudyKeys(value, ['version', 'sources', 'rows']) ||
+		value.version !== '1' ||
+		!isArray(value.sources) ||
+		!isArray(value.rows)
+	)
+		return undefined
+	const sources = value.sources.flatMap((source) =>
+		isRecord(source) &&
+		matchesStudyKeys(source, ['scenario', 'result', 'seal', 'date']) &&
+		isString(source.scenario) &&
+		isString(source.result) &&
+		isString(source.seal) &&
+		isString(source.date)
+			? [
+					{
+						scenario: source.scenario,
+						result: source.result,
+						seal: source.seal,
+						date: source.date,
+					},
+				]
+			: [],
+	)
+	const rows = value.rows.flatMap((row) => {
+		const parsed = parse(row)
+		return parsed === undefined ? [] : [parsed]
+	})
+	return sources.length === value.sources.length && rows.length === value.rows.length
+		? { sources, rows }
+		: undefined
+}
+
+/**
+ * Parses one row of a renders replay.
+ * @param value - The parsed row.
+ * @returns The row, or undefined when a member is missing, malformed, or undeclared.
+ * @example parseStudyQwen35Render({ id: 'renders-001', status: 200, prompt: '' })?.status // 200
+ */
+export function parseStudyQwen35Render(value: unknown): StudyQwen35Render | undefined {
+	return isRecord(value) &&
+		matchesStudyKeys(value, ['id', 'status', 'prompt']) &&
+		isString(value.id) &&
+		isNumber(value.status) &&
+		isString(value.prompt)
+		? { id: value.id, status: value.status, prompt: value.prompt }
+		: undefined
+}
+
+/**
+ * Parses one tool call of a replay's message, or of a rows file.
+ * @param value - The parsed call.
+ * @returns The call, or undefined when a member is missing, malformed, or undeclared.
+ * @example parseStudyQwen35Call({ name: 'refund', arguments: {} })?.name // 'refund'
+ */
+export function parseStudyQwen35Call(value: unknown): StudyQwen35Call | undefined {
+	return isRecord(value) &&
+		matchesStudyKeys(value, ['name', 'arguments']) &&
+		isString(value.name) &&
+		isRecord(value.arguments)
+		? { name: value.name, arguments: value.arguments }
+		: undefined
+}
+
+/**
+ * Parses one row of a replies replay.
+ * @param value - The parsed row.
+ * @returns The row, or undefined when a member is missing, malformed, or undeclared.
+ * @example parseStudyQwen35Reply({}) // undefined
+ */
+export function parseStudyQwen35Reply(value: unknown): StudyQwen35Reply | undefined {
+	if (
+		!isRecord(value) ||
+		!matchesStudyKeys(value, [
+			'id',
+			'status',
+			'prompt',
+			'completion',
+			'reason',
+			'message',
+			'tokens',
+		]) ||
+		!isString(value.id) ||
+		!isNumber(value.status) ||
+		!isNumber(value.prompt) ||
+		!isNumber(value.completion) ||
+		!isString(value.reason) ||
+		!isArray(value.tokens) ||
+		!value.tokens.every(isString) ||
+		!isRecord(value.message) ||
+		!matchesStudyKeys(value.message, ['thinking', 'content', 'calls']) ||
+		!isString(value.message.thinking) ||
+		!isString(value.message.content) ||
+		!isArray(value.message.calls)
+	)
+		return undefined
+	const calls = value.message.calls.flatMap((call) => {
+		const parsed = parseStudyQwen35Call(call)
+		return parsed === undefined ? [] : [parsed]
+	})
+	return calls.length === value.message.calls.length
+		? {
+				id: value.id,
+				status: value.status,
+				prompt: value.prompt,
+				completion: value.completion,
+				reason: value.reason,
+				message: { thinking: value.message.thinking, content: value.message.content, calls },
+				tokens: value.tokens.filter(isString),
+			}
+		: undefined
+}
+
+/**
+ * Parses one row of a greedy replay: a draft or penalty row, each position as
+ * `renderStudyAgreementEntry` text, with the daemon log's draft lines.
+ * @param value - The parsed row.
+ * @returns The row, or undefined when a member is missing, malformed, or undeclared, or a position does not parse.
+ * @example parseStudyQwen35Greedy({}) // undefined
+ */
+export function parseStudyQwen35Greedy(value: unknown): StudyQwen35Greedy | undefined {
+	if (
+		!isRecord(value) ||
+		!matchesStudyKeys(value, [
+			'id',
+			'status',
+			'prompt',
+			'completion',
+			'reason',
+			'entries',
+			'drafts',
+		]) ||
+		!isString(value.id) ||
+		!isNumber(value.status) ||
+		!isNumber(value.prompt) ||
+		!isNumber(value.completion) ||
+		!isString(value.reason) ||
+		!isArray(value.entries) ||
+		!isArray(value.drafts)
+	)
+		return undefined
+	const entries = value.entries.flatMap((entry) => {
+		const parsed = isString(entry) ? parseStudyAgreementEntry(entry) : undefined
+		return parsed === undefined ? [] : [parsed]
+	})
+	const drafts = value.drafts.flatMap((draft) =>
+		isRecord(draft) &&
+		matchesStudyKeys(draft, ['accepted', 'generated', 'line']) &&
+		isNumber(draft.accepted) &&
+		isNumber(draft.generated) &&
+		isString(draft.line)
+			? [{ accepted: draft.accepted, generated: draft.generated, line: draft.line }]
+			: [],
+	)
+	return entries.length === value.entries.length && drafts.length === value.drafts.length
+		? {
+				id: value.id,
+				status: value.status,
+				prompt: value.prompt,
+				completion: value.completion,
+				reason: value.reason,
+				entries,
+				drafts,
+			}
+		: undefined
+}
+
+/**
+ * Parses one of learn's runs from a rows file.
+ * @param value - The parsed run.
+ * @returns The run, or undefined when a member is missing, malformed, or undeclared.
+ * @example parseStudyQwen35Run({ tokens: [1], reason: 'limit' })?.tokens // [1]
+ */
+export function parseStudyQwen35Run(value: unknown): StudyQwen35Run | undefined {
+	if (
+		!isRecord(value) ||
+		!matchesStudyKeys(value, ['tokens', 'reason', 'drafter']) ||
+		!isArray(value.tokens) ||
+		!value.tokens.every(isNumber) ||
+		!isString(value.reason)
+	)
+		return undefined
+	const run = { tokens: value.tokens.filter(isNumber), reason: value.reason }
+	const { drafter } = value
+	if (drafter === undefined) return run
+	return isRecord(drafter) &&
+		matchesStudyKeys(drafter, ['accepted', 'generated']) &&
+		isNumber(drafter.accepted) &&
+		isNumber(drafter.generated)
+		? { ...run, drafter: { accepted: drafter.accepted, generated: drafter.generated } }
+		: undefined
+}
+
+/**
+ * Parses one row of the draft rows file.
+ * @param value - The parsed row.
+ * @returns The row, or undefined when a member is missing, malformed, or undeclared.
+ * @example parseStudyQwen35DraftRow({}) // undefined
+ */
+export function parseStudyQwen35DraftRow(value: unknown): StudyQwen35DraftRow | undefined {
+	if (
+		!isRecord(value) ||
+		!matchesStudyKeys(value, ['pair', 'prompt', 'plain', 'drafted', 'faulted']) ||
+		!isString(value.pair) ||
+		!isNumber(value.prompt)
+	)
+		return undefined
+	const plain = parseStudyQwen35Run(value.plain)
+	const drafted = parseStudyQwen35Run(value.drafted)
+	const faulted = parseStudyQwen35Run(value.faulted)
+	return plain === undefined || drafted === undefined || faulted === undefined
+		? undefined
+		: { pair: value.pair, prompt: value.prompt, plain, drafted, faulted }
+}
+
+/**
+ * Parses one row of the penalty rows file.
+ * @param value - The parsed row.
+ * @returns The row, or undefined when a member is missing, malformed, or undeclared.
+ * @example parseStudyQwen35PenaltyRow({}) // undefined
+ */
+export function parseStudyQwen35PenaltyRow(value: unknown): StudyQwen35PenaltyRow | undefined {
+	if (
+		!isRecord(value) ||
+		!matchesStudyKeys(value, ['id', 'prompt', 'penalized', 'plain']) ||
+		!isString(value.id) ||
+		!isNumber(value.prompt)
+	)
+		return undefined
+	const penalized = parseStudyQwen35Run(value.penalized)
+	const plain = parseStudyQwen35Run(value.plain)
+	return penalized === undefined || plain === undefined
+		? undefined
+		: { id: value.id, prompt: value.prompt, penalized, plain }
+}
+
+/**
+ * Parses a rows file's committed JSON text.
+ * @param text - The text.
+ * @param parse - The parser of one row.
+ * @returns The rows file, or undefined when the text is no JSON, a member is missing, malformed, or undeclared, or a row does not parse.
+ * @example parseStudyQwen35Rows('{}', parseStudyQwen35DraftRow) // undefined
+ */
+export function parseStudyQwen35Rows<TRow>(
+	text: string,
+	parse: (value: unknown) => TRow | undefined,
+): StudyQwen35Rows<TRow> | undefined {
+	const value = parseJSON(text)
+	if (
+		!isRecord(value) ||
+		!matchesStudyKeys(value, ['version', 'model', 'draft', 'faulted', 'rows']) ||
+		value.version !== '1' ||
+		!isString(value.model) ||
+		(value.draft !== undefined && !isString(value.draft)) ||
+		(value.faulted !== undefined && !isString(value.faulted)) ||
+		!isArray(value.rows)
+	)
+		return undefined
+	const rows = value.rows.flatMap((row) => {
+		const parsed = parse(row)
+		return parsed === undefined ? [] : [parsed]
+	})
+	return rows.length === value.rows.length
+		? {
+				model: value.model,
+				...(isString(value.draft) ? { draft: value.draft } : {}),
+				...(isString(value.faulted) ? { faulted: value.faulted } : {}),
+				rows,
+			}
+		: undefined
+}
+
+/**
+ * Reads a committed Qwen3.5 fixture's text and the SHA-256 of its bytes.
+ * @param pin - The fixture's pin.
+ * @returns The text and its digest.
+ * @example (await readStudyQwen35Fixture(STUDY_QWEN35_REPLAYS.renders)).digest.length // 64
+ */
+export async function readStudyQwen35Fixture(
+	pin: StudyQwen35Pin,
+): Promise<{ readonly text: string; readonly digest: string }> {
+	const text = await readFile(pin.path, 'utf8')
+	return { text, digest: createHash('sha256').update(text).digest('hex') }
+}
+
+/**
+ * Builds the conversation a sealed Ollama chat body carries, as learn's chat format reads it.
+ * @remarks
+ * A tool turn's `tool_name` has no member of `Message` and no part of the `qwen3.5` renderer's text, so it is dropped. Each call takes an id from its position.
+ * @param body - The request body.
+ * @returns The messages.
+ * @throws Thrown when a message holds a role, a member, or a call this reading does not read.
+ * @example buildStudyQwen35Messages({ messages: [{ role: 'user', content: 'Hi' }] })[0]?.role // 'user'
+ */
+export function buildStudyQwen35Messages(
+	body: Readonly<Record<string, unknown>>,
+): readonly Message[] {
+	return (isArray(body.messages) ? body.messages : []).map((value, position) => {
+		const role = isRecord(value) ? MESSAGE_ROLES.find((entry) => entry === value.role) : undefined
+		if (
+			!isRecord(value) ||
+			role === undefined ||
+			!matchesStudyKeys(value, ['role', 'content', 'thinking', 'tool_calls', 'tool_name']) ||
+			!isString(value.content) ||
+			(value.thinking !== undefined && !isString(value.thinking)) ||
+			(value.tool_calls !== undefined && !isArray(value.tool_calls))
+		)
+			throw new Error(`Message ${position} is none this reading reads`)
+		const calls = (isArray(value.tool_calls) ? value.tool_calls : []).map((call, index) => {
+			const target = isRecord(call) ? call.function : undefined
+			if (!isRecord(target) || !isString(target.name) || !isRecord(target.arguments))
+				throw new Error(`Call ${index} of message ${position} is none this reading reads`)
+			return { id: `call-${position}-${index}`, name: target.name, arguments: target.arguments }
+		})
+		return {
+			id: `m${position}`,
+			role,
+			content: value.content,
+			...(isString(value.thinking) ? { thinking: value.thinking } : {}),
+			...(value.tool_calls === undefined ? {} : { calls }),
+		}
+	})
+}
+
+/**
+ * Builds the chat format options a sealed Ollama chat body carries: its `think` switch, and its tools
+ * as the definitions `ProviderRequest` holds.
+ * @remarks
+ * A tool definition holds a name, a description, and parameters. A wire tool's own `items`, which
+ * `ToolDefinition` has no member for, is left out, so a render differs where Ollama writes it.
+ * @param body - The request body.
+ * @returns The options, each member absent where the body holds none.
+ * @throws Thrown when a tool is none this reading reads.
+ * @example buildStudyQwen35Options({ think: false }).think // false
+ */
+export function buildStudyQwen35Options(
+	body: Readonly<Record<string, unknown>>,
+): ChatFormatOptions {
+	const tools: ProviderRequest['tools'] = (isArray(body.tools) ? body.tools : []).map(
+		(value, position) => {
+			const target = isRecord(value) ? value.function : undefined
+			if (
+				!isRecord(target) ||
+				!matchesStudyKeys(target, ['name', 'description', 'parameters']) ||
+				!isString(target.name) ||
+				(target.description !== undefined && !isString(target.description)) ||
+				(target.parameters !== undefined && !isRecord(target.parameters))
+			)
+				throw new Error(`Tool ${position} is none this reading reads`)
+			return {
+				name: target.name,
+				...(isString(target.description) ? { description: target.description } : {}),
+				...(isRecord(target.parameters) ? { parameters: target.parameters } : {}),
+			}
+		},
+	)
+	return {
+		...(typeof body.think === 'boolean' ? { think: body.think } : {}),
+		...(body.tools === undefined ? {} : { tools }),
+	}
+}
+
+/**
+ * Finds where two texts first differ.
+ * @param expected - The text one side holds.
+ * @param actual - The text the other side holds.
+ * @returns Undefined when the texts are equal; otherwise the byte offset of the first difference in UTF-8, with the 40 characters of each side from 10 characters before it.
+ * @example findStudyDifference('ab', 'ac')?.offset // 1
+ */
+export function findStudyDifference(
+	expected: string,
+	actual: string,
+): Readonly<{ offset: number; expected: string; actual: string }> | undefined {
+	if (expected === actual) return undefined
+	const found = Array.from(expected).findIndex(
+		(character, index) => character !== Array.from(actual)[index],
+	)
+	const units = Array.from(expected)
+		.slice(0, found < 0 ? undefined : found)
+		.join('')
+	const start = Math.max(0, units.length - 10)
+	return {
+		offset: Buffer.byteLength(units),
+		expected: expected.slice(start, start + 40),
+		actual: actual.slice(start, start + 40),
+	}
+}
+
+/**
+ * Moves one key of a tool out of Go's order: the function's `name` moves after its other members.
+ * @param tool - The tool, as `buildGoTool` builds it.
+ * @returns The tool with that key moved.
+ * @throws Thrown when the tool holds no `function` object with a `name`.
+ * @example reorderStudyQwen35Tool(buildGoTool({ name: 'refund' }))
+ */
+export function reorderStudyQwen35Tool(tool: GoObject): GoObject {
+	const target = learn.findGoMember(tool, 'function')
+	if (
+		target === undefined ||
+		target === null ||
+		typeof target !== 'object' ||
+		isArray<GoValue>(target) ||
+		learn.findGoMember(target, 'name') === undefined
+	)
+		throw new Error('The tool holds no function to reorder')
+	const moved: GoObject = {
+		members: [
+			...target.members.filter(([key]) => key !== 'name'),
+			...target.members.filter(([key]) => key === 'name'),
+		],
+	}
+	return {
+		members: tool.members.map(([key, value]): readonly [string, GoValue] =>
+			key === 'function' ? [key, moved] : [key, value],
+		),
+	}
+}
+
+/**
+ * Classes a reply as the replies rubric's `classify` rule reads it from Ollama's output alone.
+ * @param row - The replay row.
+ * @param think - The request body's `think` member.
+ * @returns The first class of `STUDY_QWEN35_CLASSES` the reply fits.
+ * @example classifyStudyQwen35Reply({ ...row, status: 500 }, undefined) // 'refused'
+ */
+export function classifyStudyQwen35Reply(row: StudyQwen35Reply, think: unknown): string {
+	const raw = row.tokens.join('')
+	const cut = row.reason === 'length'
+	const prefixed = STUDY_QWEN35_TAGS.some((tag) =>
+		Array.from({ length: tag.length - 1 }, (_, index) => tag.slice(0, index + 1)).some((prefix) =>
+			raw.endsWith(prefix),
+		),
+	)
+	if (row.status !== 200) return 'refused'
+	if (cut && (prefixed || /<(?:function|parameter)=[^<>]*$/.test(raw))) return 'cut-tag'
+	if (cut && raw.split('<tool_call>').length > raw.split('</tool_call>').length) return 'cut-call'
+	if (row.reason === 'stop' && row.message.calls.length > 0) return 'call'
+	if (cut && think !== false && !raw.includes('</think>')) return 'cut-thinking'
+	if (cut) return 'cut'
+	return row.message.thinking === '' ? 'content' : 'thinking'
+}
+
+/**
+ * Selects the reply rows the sealed floors read: the main rows, the reserve rows of a class short of
+ * its floor, and no row of a class still short.
+ * @param rows - Each main and reserve scenario with its class, in scenario order.
+ * @param main - The main scenarios.
+ * @param floors - Each class's floor.
+ * @returns The read scenarios in order, and each class still short with its rows.
+ * @example selectStudyQwen35Replies([], [], { thinking: 6 }).waiting // [{ name: 'thinking', rows: [] }]
+ */
+export function selectStudyQwen35Replies(
+	rows: ReadonlyArray<{ readonly scenario: string; readonly name: string }>,
+	main: readonly string[],
+	floors: Readonly<Record<string, unknown>>,
+): Readonly<{
+	read: readonly string[]
+	waiting: ReadonlyArray<Readonly<{ name: string; rows: readonly string[] }>>
+}> {
+	const counted = Object.entries(floors).map(([name, floor]) => {
+		const own = rows.filter((row) => row.name === name)
+		const first = own.filter((row) => main.includes(row.scenario)).map((row) => row.scenario)
+		const joined =
+			first.length < Number(floor)
+				? [
+						...first,
+						...own.filter((row) => !main.includes(row.scenario)).map((row) => row.scenario),
+					]
+				: first
+		return { name, floor: Number(floor), rows: joined }
+	})
+	const waiting = counted
+		.filter((entry) => entry.rows.length < entry.floor)
+		.map((entry) => ({ name: entry.name, rows: entry.rows }))
+	const short = new Set(waiting.map((entry) => entry.name))
+	const joined = new Set(
+		counted.filter((entry) => !short.has(entry.name)).flatMap((entry) => entry.rows),
+	)
+	return {
+		read: rows
+			.filter(
+				(row) => !short.has(row.name) && (main.includes(row.scenario) || joined.has(row.scenario)),
+			)
+			.map((row) => row.scenario),
+		waiting,
+	}
+}
+
+/**
+ * Finds the assertion of a Qwen3.5 rubric's rule.
+ * @param criteria - The rubric's criteria.
+ * @param rule - The rule's name, such as `counts`.
+ * @returns The assertion.
+ * @throws Thrown when no criterion states the rule.
+ * @example findStudyQwen35Rule(criteria, 'decisive').margin // 1
+ */
+export function findStudyQwen35Rule(
+	criteria: StudyRubric['criteria'],
+	rule: string,
+): Readonly<Record<string, unknown>> {
+	const found = criteria
+		.map((criterion): unknown => criterion.assertion)
+		.filter(isRecord)
+		.find((assertion) => assertion.rule === rule)
+	if (found === undefined) throw new Error(`No criterion states the rule ${rule}`)
+	return found
+}
+
+/**
+ * Reads the sealed `replies` rows learn scores: each main and reserve reply classed by the rubric's
+ * `classify` rule, then selected under its `floors` rule.
+ * @returns The rubric's class order, the main rows, the main rows' count per class, the rows read, and each class still short with its rows.
+ * @throws Thrown when the rubric holds no class order or floors, or the committed replay does not parse.
+ * @example (await readStudyQwen35Replies()).waiting // the classes short of their floor
+ */
+export async function readStudyQwen35Replies() {
+	const set = await readStudyQwen35Set('replies')
+	const assertions = set.declaration.rubric.criteria
+		.map((criterion): unknown => criterion.assertion)
+		.filter(isRecord)
+	const order = assertions.find((entry) => entry.rule === 'classify')?.order
+	const floors = assertions.find((entry) => entry.rule === 'floors')?.floors
+	const { text } = await readStudyQwen35Fixture(STUDY_QWEN35_REPLAYS.replies)
+	const replay = parseStudyQwen35Replay(text, parseStudyQwen35Reply)
+	if (!isArray(order) || !isRecord(floors) || replay === undefined)
+		throw new Error('The replies set holds no class order, floors, or replay')
+	const strata = readStudyQwen35Strata(set.declaration.rubric.criteria)
+	const main = strata.flatMap((stratum) => stratum.main)
+	const reserve = strata.flatMap((stratum) => stratum.reserve)
+	const requests = await readStudyQwen35Requests()
+	const classed = [...main, ...reserve].toSorted().map((scenario) => ({
+		scenario,
+		name: classifyStudyQwen35Reply(
+			findStudyQwen35Row(replay.rows, scenario),
+			findStudyQwen35Body(requests, scenario).think,
+		),
+	}))
+	const counts = Object.fromEntries(
+		[
+			...Map.groupBy(
+				classed.filter((row) => main.includes(row.scenario)),
+				(row) => row.name,
+			),
+		].map(([name, rows]) => [name, rows.length]),
+	)
+	return {
+		order: order.filter(isString),
+		main,
+		counts,
+		...selectStudyQwen35Replies(classed, main, floors),
+	}
+}
+
+/**
+ * Parses a reply with learn's `qwen3.5` format, fed Ollama's token texts one at a time, then ended.
+ * @param body - The request body the reply answers.
+ * @param tokens - The token texts, in order.
+ * @returns What the parser read, calls without their ids, or the refusal's message.
+ * @example parseStudyQwen35Tokens({ messages: [], think: false }, ['Hi'])
+ */
+export function parseStudyQwen35Tokens(
+	body: Readonly<Record<string, unknown>>,
+	tokens: readonly string[],
+): StudyQwen35Parse | Readonly<{ refused: string }> {
+	const outcome = attempt(() => {
+		const parser = learn
+			.createQwen35Format()
+			.parse(buildStudyQwen35Messages(body), buildStudyQwen35Options(body))
+		for (const token of tokens) parser.read(token)
+		parser.stop()
+		const { thinking, content, calls } = parser.result
+		return {
+			thinking,
+			content,
+			calls: calls.map((call) => ({ name: call.name, arguments: call.arguments })),
+		}
+	})
+	return outcome.success ? outcome.value : { refused: String(outcome.error) }
+}
+
+/**
+ * Pairs the scenarios a Qwen3.5 rubric records by their `pair` member, over some roles.
+ * @param criteria - The rubric's criteria.
+ * @param roles - The roles read, of `main`, `reserve`, `open`, and `control`.
+ * @returns Each pair of those roles with the scenario of each stratum it records.
+ * @example readStudyQwen35Pairs([], ['main']).size // 0
+ */
+export function readStudyQwen35Pairs(
+	criteria: StudyRubric['criteria'],
+	roles: readonly string[],
+): ReadonlyMap<string, ReadonlyMap<string, string>> {
+	const recorded = criteria.flatMap((criterion) => {
+		const assertion: unknown = criterion.assertion
+		return isRecord(assertion) &&
+			assertion.rule === 'recorded' &&
+			isString(assertion.pair) &&
+			isString(assertion.stratum) &&
+			isString(assertion.role) &&
+			roles.includes(assertion.role)
+			? [{ pair: assertion.pair, stratum: assertion.stratum, scenario: criterion.scenario }]
+			: []
+	})
+	return new Map(
+		[...Map.groupBy(recorded, (entry) => entry.pair)].map(([pair, entries]) => [
+			pair,
+			new Map(entries.map((entry) => [entry.stratum, entry.scenario])),
+		]),
+	)
+}
+
+/**
+ * Finds where two token lists first differ.
+ * @param left - One list.
+ * @param right - The other.
+ * @returns Undefined when the lists are equal; otherwise the first position where they differ, with each side's token there, absent past its end.
+ * @example findStudyDivergence([1, 2], [1, 3])?.position // 1
+ */
+export function findStudyDivergence(
+	left: readonly number[],
+	right: readonly number[],
+): Readonly<{ position: number; left?: number; right?: number }> | undefined {
+	const length = Math.max(left.length, right.length)
+	const position = Array.from({ length }, (_, index) => index).find(
+		(index) => left[index] !== right[index],
+	)
+	if (position === undefined) return undefined
+	const first = left[position]
+	const second = right[position]
+	return {
+		position,
+		...(first === undefined ? {} : { left: first }),
+		...(second === undefined ? {} : { right: second }),
+	}
+}
+
+/**
+ * Computes Ollama's lead at each position of a penalized recording, as the penalty rubric's
+ * `decisive` rule scores its listed candidates under the penalty.
+ * @remarks
+ * A candidate whose token is among the last `window` ids of the prompt and the tokens before the position loses `penalty` from its log-probability. A candidate whose bytes map to several ids loses it where any of them is among those ids. The lead is Ollama's token's score less the higher of every other listed score and the last listed log-probability, so a position is decisive when its lead is at least the rubric's `margin`.
+ * @param row - The recording's entries.
+ * @param prompt - The prompt's ids.
+ * @param vocabulary - The index `buildStudyAgreementVocabulary` builds.
+ * @param rule - The rubric's `penalty` and `window`.
+ * @returns One lead a position, negative where another listed score is higher, and undefined where no alternative is listed.
+ * @throws StudyError - Thrown with code `FAULT` when a token maps to no id or more than one.
+ * @example computeStudyPenaltyLeads({ entries: [] }, [], new Map(), { penalty: 1.5, window: 64 }) // []
+ */
+export function computeStudyPenaltyLeads(
+	row: Pick<StudyQwen35Greedy, 'entries'>,
+	prompt: readonly number[],
+	vocabulary: ReadonlyMap<string, readonly number[]>,
+	rule: Readonly<{ penalty: number; window: number }>,
+): ReadonlyArray<number | undefined> {
+	const ids = mapStudyAgreementTokens(row.entries, vocabulary)
+	const sequence = [...prompt, ...ids]
+	return row.entries.map((entry, position) => {
+		const recent = new Set(sequence.slice(0, prompt.length + position).slice(-rule.window))
+		const score = entry.logprob - (recent.has(ids[position] ?? -1) ? rule.penalty : 0)
+		const key = entry.bytes.join(',')
+		const others = entry.top
+			.filter((candidate) => candidate.bytes.join(',') !== key)
+			.map(
+				(candidate) =>
+					candidate.logprob -
+					((vocabulary.get(candidate.bytes.join(',')) ?? []).some((id) => recent.has(id))
+						? rule.penalty
+						: 0),
+			)
+		const last = entry.top.at(-1)
+		return last === undefined ? undefined : score - Math.max(...others, last.logprob)
+	})
+}
+
+/**
+ * Collects one of learn's generations into a run.
+ * @param generation - The generation.
+ * @returns The tokens, the reason, and the drafter's counts where it ran with one.
+ * @example await collectStudyQwen35Run(backbone.generate(prompt, { limit: 1 }))
+ */
+export async function collectStudyQwen35Run(
+	generation: AsyncGenerator<number, GenerationResult>,
+): Promise<StudyQwen35Run> {
+	const [tokens, result] = await collectDrafterGeneration(generation)
+	return {
+		tokens,
+		reason: result.reason,
+		...(result.drafter === undefined
+			? {}
+			: {
+					drafter: {
+						accepted: result.drafter.accepted,
+						generated: result.drafter.generated,
+					},
+				}),
+	}
+}
+
+/**
+ * Builds a copy of the draft file with one output row of its joining matrix, `eh_proj`, replaced:
+ * the exponent flipped in every block scale of that row.
+ * @param bytes - The draft file's bytes; they stay unchanged.
+ * @param header - The draft file's header.
+ * @param row - The output row.
+ * @returns The faulted copy, its mask, and the scales it names.
+ * @throws Thrown when the matrix is absent or not `Q8_0`, the row lies outside it, or a flipped scale is not finite.
+ * @example flipStudyDraftRow(bytes, readGGUFHeader(bytes), 0).named // 64
+ */
+export function flipStudyDraftRow(
+	bytes: Uint8Array,
+	header: learn.GGUFHeader,
+	row: number,
+): StudyPlantedFault {
+	const tensor = header.tensors.find((entry) => entry.name.endsWith(learn.DRAFTER_TENSORS.block))
+	const columns = tensor?.dimensions[0] ?? 0
+	if (tensor === undefined || tensor.format !== 'Q8_0' || row >= (tensor.dimensions[1] ?? 0))
+		throw new Error('The draft file holds no Q8_0 joining matrix with that row')
+	const geometry = learn.GGUF_BLOCKS[tensor.format]
+	const blocks = columns / geometry.elements
+	const starts = Array.from(
+		{ length: blocks },
+		(_, block) => header.offset + tensor.offset + (row * blocks + block) * geometry.bytes,
+	)
+	const copy = flipScales(bytes, starts, 14)
+	const mask = new Uint8Array(bytes.length)
+	for (const start of starts) mask[start + 1] = 1
+	const scales = starts.map((start) =>
+		learn.widenHalf((copy[start] ?? 0) | ((copy[start + 1] ?? 0) << 8)),
+	)
+	if (!scales.every((scale) => Number.isFinite(scale)))
+		throw new Error('A flipped scale of the joining row is not finite')
+	return { bytes: copy, mask, named: blocks }
+}
+
+/**
+ * Finds the request body a sealed Qwen3.5 scenario sends.
+ * @param requests - The requests `readStudyQwen35Requests` reads.
+ * @param scenario - The scenario's id.
+ * @returns The body.
+ * @throws Thrown when no request names the scenario.
+ * @example findStudyQwen35Body(requests, 'renders-001').messages
+ */
+export function findStudyQwen35Body(
+	requests: readonly StudyQwen35Request[],
+	scenario: string,
+): Readonly<Record<string, unknown>> {
+	const request = requests.find((entry) => entry.scenario === scenario)
+	if (request === undefined) throw new Error(`No sealed request names ${scenario}`)
+	return request.body
+}
+
+/**
+ * Finds the replay row of a scenario.
+ * @param rows - The replay's rows.
+ * @param id - The scenario's id.
+ * @returns The row.
+ * @throws Thrown when no row holds the id.
+ * @example findStudyQwen35Row(replay.rows, 'renders-001').id // 'renders-001'
+ */
+export function findStudyQwen35Row<TRow extends { readonly id: string }>(
+	rows: readonly TRow[],
+	id: string,
+): TRow {
+	const row = rows.find((entry) => entry.id === id)
+	if (row === undefined) throw new Error(`The replay holds no row of ${id}`)
+	return row
+}
+
+/** Holds one scenario learn renders apart from Ollama: the first difference, or learn's refusal. */
+export interface StudyQwen35Miss {
+	readonly scenario: string
+	readonly difference?: ReturnType<typeof findStudyDifference>
+	readonly refused?: string
+}
+
+/**
+ * Collects every scenario whose prompt learn's `qwen3.5` format renders apart from Ollama's.
+ * @param requests - The sealed requests.
+ * @param rows - The renders replay's rows.
+ * @param scenarios - The scenarios read.
+ * @returns Each such scenario with the first difference, or the refusal learn raised instead.
+ * @example collectStudyQwen35RenderMisses(requests, replay.rows, main) // [] when every render agrees
+ */
+export function collectStudyQwen35RenderMisses(
+	requests: readonly StudyQwen35Request[],
+	rows: readonly StudyQwen35Render[],
+	scenarios: readonly string[],
+): readonly StudyQwen35Miss[] {
+	return scenarios.flatMap((scenario): readonly StudyQwen35Miss[] => {
+		const body = findStudyQwen35Body(requests, scenario)
+		const outcome = attempt(() =>
+			learn
+				.createQwen35Format()
+				.render(buildStudyQwen35Messages(body), buildStudyQwen35Options(body)),
+		)
+		if (!outcome.success) return [{ scenario, refused: String(outcome.error) }]
+		const difference = findStudyDifference(findStudyQwen35Row(rows, scenario).prompt, outcome.value)
+		return difference === undefined ? [] : [{ scenario, difference }]
+	})
+}
+
+/**
+ * Reads the key-order control of every scenario that advertises tools and that learn renders equal to
+ * Ollama's prompt: the render with the first tool's `name` moved after its other members, through the
+ * same renderer.
+ * @param requests - The sealed requests.
+ * @param rows - The renders replay's rows.
+ * @param scenarios - The scenarios read.
+ * @returns Each such scenario with whether the renderer over the unmoved tools equals the prompt, and the planted render's first difference from it.
+ * @example collectStudyQwen35RenderControls(requests, replay.rows, main).every((entry) => entry.planted !== undefined) // true
+ */
+export function collectStudyQwen35RenderControls(
+	requests: readonly StudyQwen35Request[],
+	rows: readonly StudyQwen35Render[],
+	scenarios: readonly string[],
+): ReadonlyArray<
+	Readonly<{
+		scenario: string
+		unmoved: boolean
+		planted: ReturnType<typeof findStudyDifference>
+	}>
+> {
+	const missed = new Set(
+		collectStudyQwen35RenderMisses(requests, rows, scenarios).map((miss) => miss.scenario),
+	)
+	return scenarios.flatMap((scenario) => {
+		const body = findStudyQwen35Body(requests, scenario)
+		if (missed.has(scenario) || body.tools === undefined) return []
+		const messages = buildStudyQwen35Messages(body)
+		const options = buildStudyQwen35Options(body)
+		const tools = (options.tools ?? []).map((tool) => learn.buildGoTool(tool))
+		const [first, ...others] = tools
+		if (first === undefined) return []
+		const expected = findStudyQwen35Row(rows, scenario).prompt
+		const think = options.think ?? true
+		return [
+			{
+				scenario,
+				unmoved: learn.renderQwen35Prompt(messages, tools, think) === expected,
+				planted: findStudyDifference(
+					expected,
+					learn.renderQwen35Prompt(messages, [reorderStudyQwen35Tool(first), ...others], think),
+				),
+			},
+		]
+	})
+}
+
+/**
+ * Collects what each tool of a sealed chat body holds under its own `items` member, which mirrors the
+ * wire field beside `function` that `ToolDefinition` has no member for.
+ * @param body - The request body.
+ * @returns One value per tool that holds the member, in the tools' order.
+ * @example collectStudyQwen35Items({ tools: [{ items: { type: 'string' } }, {}] }) // [{ type: 'string' }]
+ */
+export function collectStudyQwen35Items(
+	body: Readonly<Record<string, unknown>>,
+): readonly unknown[] {
+	return (isArray(body.tools) ? body.tools : []).flatMap((tool) =>
+		isRecord(tool) && Object.hasOwn(tool, 'items') ? [tool.items] : [],
+	)
+}
+
+/**
+ * Selects the render rows claim 3's narrowed reading reads, excluding a row by a property of its
+ * request: a tool that holds its own `items`.
+ * @param requests - The sealed requests.
+ * @param strata - The renders rubric's strata.
+ * @returns The main rows, those without such a tool, those with one, and the reserve rows of each stratum that holds an excluded row.
+ * @throws Thrown when no request names a main scenario.
+ * @example selectStudyQwen35Renders([], []).excluded // []
+ */
+export function selectStudyQwen35Renders(
+	requests: readonly StudyQwen35Request[],
+	strata: readonly StudyQwen35Stratum[],
+): Readonly<{
+	main: readonly string[]
+	kept: readonly string[]
+	excluded: readonly string[]
+	reserve: readonly string[]
+}> {
+	const main = strata.flatMap((stratum) => stratum.main)
+	const excluded = main.filter(
+		(scenario) => collectStudyQwen35Items(findStudyQwen35Body(requests, scenario)).length > 0,
+	)
+	const held = new Set(excluded)
+	return {
+		main,
+		kept: main.filter((scenario) => !held.has(scenario)),
+		excluded,
+		reserve: strata
+			.filter((stratum) => stratum.main.some((scenario) => held.has(scenario)))
+			.flatMap((stratum) => stratum.reserve),
+	}
+}
+
+/**
+ * Reads each excluded render row against learn's: Ollama's prompt as recorded, and with the segment
+ * `STUDY_QWEN35_EXCLUSION` names removed.
+ * @param requests - The sealed requests.
+ * @param rows - The renders replay's rows.
+ * @param scenarios - The excluded scenarios.
+ * @returns Each scenario with its tools' own `items`, how often the prompt holds the segment, the byte offset where the prompt first differs from learn's render, and the first difference left with the segment removed, absent when the two are equal.
+ * @throws Thrown when learn refuses a request, or no request or row names a scenario.
+ * @example collectStudyQwen35RenderExclusions(requests, replay.rows, excluded)[0]?.remainder // undefined
+ */
+export function collectStudyQwen35RenderExclusions(
+	requests: readonly StudyQwen35Request[],
+	rows: readonly StudyQwen35Render[],
+	scenarios: readonly string[],
+) {
+	return scenarios.map((scenario) => {
+		const body = findStudyQwen35Body(requests, scenario)
+		const { prompt } = findStudyQwen35Row(rows, scenario)
+		const learned = learn
+			.createQwen35Format()
+			.render(buildStudyQwen35Messages(body), buildStudyQwen35Options(body))
+		const parts = prompt.split(STUDY_QWEN35_EXCLUSION.segment)
+		return {
+			scenario,
+			items: collectStudyQwen35Items(body),
+			occurrences: parts.length - 1,
+			offset: findStudyDifference(prompt, learned)?.offset,
+			remainder: findStudyDifference(parts.join(''), learned),
+		}
+	})
+}
+
+/**
+ * Collects every reply learn's `qwen3.5` parser reads apart from Ollama's message when fed its token
+ * texts, call ids aside.
+ * @param requests - The sealed requests.
+ * @param rows - The replies replay's rows.
+ * @param scenarios - The scenarios read.
+ * @returns Each such scenario with both sides.
+ * @example collectStudyQwen35ParseMisses(requests, replay.rows, read) // [] when every parse agrees
+ */
+export function collectStudyQwen35ParseMisses(
+	requests: readonly StudyQwen35Request[],
+	rows: readonly StudyQwen35Reply[],
+	scenarios: readonly string[],
+): ReadonlyArray<
+	Readonly<{
+		scenario: string
+		learned: ReturnType<typeof parseStudyQwen35Tokens>
+		ollama: StudyQwen35Parse
+	}>
+> {
+	return scenarios.flatMap((scenario) => {
+		const row = findStudyQwen35Row(rows, scenario)
+		const learned = parseStudyQwen35Tokens(findStudyQwen35Body(requests, scenario), row.tokens)
+		return isDeepStrictEqual(learned, row.message)
+			? []
+			: [{ scenario, learned, ollama: row.message }]
+	})
+}
+
+/**
+ * Reads the removed-tag control of every scenario whose tokens hold a closing tag: the parse with that
+ * tag's first token removed, against learn's parse of the whole reply.
+ * @param requests - The sealed requests.
+ * @param rows - The replies replay's rows.
+ * @param scenarios - The scenarios read.
+ * @param tags - The closing tags removed, one at a time.
+ * @returns Each scenario and tag it holds, with whether the planted parse differs and the first token after the removed one that holds more than white space, empty where none follows.
+ * @example collectStudyQwen35TagControls(requests, replay.rows, read, ['</think>'])[0]?.differs // true
+ */
+export function collectStudyQwen35TagControls(
+	requests: readonly StudyQwen35Request[],
+	rows: readonly StudyQwen35Reply[],
+	scenarios: readonly string[],
+	tags: readonly string[],
+): ReadonlyArray<Readonly<{ scenario: string; tag: string; differs: boolean; next: string }>> {
+	return scenarios.flatMap((scenario) => {
+		const body = findStudyQwen35Body(requests, scenario)
+		const { tokens } = findStudyQwen35Row(rows, scenario)
+		const whole = parseStudyQwen35Tokens(body, tokens)
+		return tags.flatMap((tag) => {
+			const at = tokens.indexOf(tag)
+			if (at < 0) return []
+			const planted = parseStudyQwen35Tokens(body, tokens.toSpliced(at, 1))
+			const next = tokens.slice(at + 1).find((token) => token.trim() !== '') ?? ''
+			return [{ scenario, tag, differs: !isDeepStrictEqual(planted, whole), next }]
+		})
+	})
+}
+
+/**
+ * Reads the tokenizer of Ollama's `qwen3.5:0.8b-q8_0` blob from its header, and the index of its ids
+ * by their bytes.
+ * @returns The tokenizer and the index.
+ * @example (await readStudyQwen35Vocabulary()).tokenizer.encode('a')
+ */
+export async function readStudyQwen35Vocabulary(): Promise<
+	Readonly<{
+		tokenizer: learn.TokenizerInterface
+		vocabulary: ReadonlyMap<string, readonly number[]>
+	}>
+> {
+	const header = await learn.readGGUF(await createFileSource(join(QWEN35_PIN.root, 'model.gguf')))
+	const tokenizer = learn.createTokenizer(header.metadata)
+	return {
+		tokenizer,
+		vocabulary: buildStudyAgreementVocabulary(
+			tokenizer,
+			learn.readArchitecture(header.metadata).vocabulary,
+		),
+	}
+}
+
+/**
+ * Loads Ollama's `qwen3.5:0.8b-q8_0` blob in the fast mode over `STUDY_QWEN35_RUN`'s workers and
+ * cache rows.
+ * @returns The backbone, which the caller destroys.
+ * @example const backbone = await loadStudyQwen35Backbone()
+ */
+export async function loadStudyQwen35Backbone(): Promise<learn.BackboneInterface> {
+	const bytes = new Uint8Array(await readFile(join(QWEN35_PIN.root, 'model.gguf')))
+	return learn.createBackbone(new learn.MemorySource(bytes), {
+		executor: learn.createThreadExecutor(createNodeThreadHost({ size: STUDY_QWEN35_RUN.workers })),
+		strict: false,
+		limit: STUDY_QWEN35_RUN.limit,
+	})
+}
+
+/**
+ * Loads the draft file and its copy with the planted wrong `eh_proj` row, each bound to a backbone
+ * over its own `STUDY_QWEN35_RUN` workers.
+ * @param backbone - The backbone the drafters propose for.
+ * @param count - The tokens each proposal holds, the sealed rows' `draft_num_predict`.
+ * @returns Both drafters, which the caller destroys, and whether the copy changed the named scales alone.
+ * @throws Thrown when the draft file's digest differs from `STUDY_QWEN35_DRAFT_DIGEST`.
+ * @example const { drafter, faulted } = await loadStudyQwen35Drafters(backbone, 2)
+ */
+export async function loadStudyQwen35Drafters(
+	backbone: learn.BackboneInterface,
+	count: number,
+): Promise<
+	Readonly<{
+		drafter: learn.DrafterInterface
+		faulted: learn.DrafterInterface
+		exact: boolean
+	}>
+> {
+	const bytes = new Uint8Array(await readFile(join(QWEN35_PIN.root, 'draft.gguf')))
+	const plant = flipStudyDraftRow(bytes, learn.readGGUFHeader(bytes), STUDY_QWEN35_RUN.row)
+	const drafter = await learn.createDrafter(new learn.MemorySource(bytes), {
+		backbone,
+		executor: learn.createThreadExecutor(createNodeThreadHost({ size: STUDY_QWEN35_RUN.workers })),
+		count,
+	})
+	if (drafter.digest !== STUDY_QWEN35_DRAFT_DIGEST) {
+		await drafter.destroy()
+		throw new Error(`The draft file's digest is ${drafter.digest}, not the recording's`)
+	}
+	const faulted = await learn.createDrafter(new learn.MemorySource(plant.bytes), {
+		backbone,
+		executor: learn.createThreadExecutor(createNodeThreadHost({ size: STUDY_QWEN35_RUN.workers })),
+		count,
+	})
+	return { drafter, faulted, exact: scanStudyFault(bytes, plant, flipStudyByte).exact }
+}
+
+/**
+ * Reads a member of a sealed greedy request's options as a number.
+ * @param body - The request body.
+ * @param name - The option's name, such as `num_predict`.
+ * @returns The option's value.
+ * @throws Thrown when the options hold no number under the name.
+ * @example readStudyQwen35Option({ options: { num_predict: 64 } }, 'num_predict') // 64
+ */
+export function readStudyQwen35Option(
+	body: Readonly<Record<string, unknown>>,
+	name: string,
+): number {
+	const value = isRecord(body.options) ? body.options[name] : undefined
+	if (!isNumber(value)) throw new Error(`The request holds no ${name}`)
+	return value
+}
+
+/**
+ * Runs learn greedily over a sealed raw request's prompt, without a drafter, with the drafter, and with
+ * the faulted drafter, each capped at the request's `num_predict`.
+ * @param backbone - The backbone.
+ * @param drafters - The drafter and the faulted drafter.
+ * @param pair - The pair's name.
+ * @param body - The pair's drafting request body.
+ * @returns The pair's runs and learn's prompt count.
+ * @throws Thrown when the body holds no prompt or cap.
+ * @example await runStudyQwen35DraftPair(backbone, drafters, 'main-1', body)
+ */
+export async function runStudyQwen35DraftPair(
+	backbone: learn.BackboneInterface,
+	drafters: Readonly<{ drafter: learn.DrafterInterface; faulted: learn.DrafterInterface }>,
+	pair: string,
+	body: Readonly<Record<string, unknown>>,
+): Promise<StudyQwen35DraftRow> {
+	if (!isString(body.prompt)) throw new Error(`The request of ${pair} holds no prompt`)
+	const prompt = backbone.tokenizer.encode(body.prompt)
+	const limit = readStudyQwen35Option(body, 'num_predict')
+	const plain = await collectStudyQwen35Run(backbone.generate(prompt, { limit }))
+	const drafted = await collectStudyQwen35Run(
+		backbone.generate(prompt, { limit, drafter: drafters.drafter }),
+	)
+	const faulted = await collectStudyQwen35Run(
+		backbone.generate(prompt, { limit, drafter: drafters.faulted }),
+	)
+	return { pair, prompt: prompt.length, plain, drafted, faulted }
+}
+
+/**
+ * Runs learn greedily over a sealed raw request's prompt, at the request's `presence_penalty` and at
+ * none, each capped at its `num_predict`.
+ * @param backbone - The backbone.
+ * @param id - The penalized scenario's id.
+ * @param body - Its request body.
+ * @returns The row's runs and learn's prompt count.
+ * @throws Thrown when the body holds no prompt, cap, or penalty.
+ * @example await runStudyQwen35PenaltyRow(backbone, 'penalty-001', body)
+ */
+export async function runStudyQwen35PenaltyRow(
+	backbone: learn.BackboneInterface,
+	id: string,
+	body: Readonly<Record<string, unknown>>,
+): Promise<StudyQwen35PenaltyRow> {
+	if (!isString(body.prompt)) throw new Error(`The request of ${id} holds no prompt`)
+	const prompt = backbone.tokenizer.encode(body.prompt)
+	const limit = readStudyQwen35Option(body, 'num_predict')
+	const presence = readStudyQwen35Option(body, 'presence_penalty')
+	const penalized = await collectStudyQwen35Run(
+		backbone.generate(prompt, {
+			limit,
+			sampler: learn.createSampler({ temperature: 0, presence }),
+		}),
+	)
+	const plain = await collectStudyQwen35Run(
+		backbone.generate(prompt, { limit, sampler: learn.createSampler({ temperature: 0 }) }),
+	)
+	return { id, prompt: prompt.length, penalized, plain }
+}
+
+/**
+ * Reads each draft pair's tokens against each other: learn's drafted run against its plain run and
+ * against each of Ollama's rows, the plain run against each of Ollama's rows, and Ollama's rows
+ * against each other, each over every position.
+ * @param rows - Learn's rows.
+ * @param replay - The draft replay's rows.
+ * @param pairs - Each pair's drafting and plain scenario.
+ * @param vocabulary - The index `buildStudyAgreementVocabulary` builds.
+ * @returns Per pair, each comparison's first divergence, absent where the two lists are equal, and the positions compared.
+ * @example collectStudyQwen35DraftTokens(rows, replay, pairs, vocabulary)[0]?.drafted // undefined
+ */
+export function collectStudyQwen35DraftTokens(
+	rows: readonly StudyQwen35DraftRow[],
+	replay: readonly StudyQwen35Greedy[],
+	pairs: ReadonlyMap<string, ReadonlyMap<string, string>>,
+	vocabulary: ReadonlyMap<string, readonly number[]>,
+) {
+	return rows.map((row) => {
+		const scenarios = pairs.get(row.pair)
+		const first = findStudyQwen35Row(replay, scenarios?.get('draft-2') ?? '')
+		const second = findStudyQwen35Row(replay, scenarios?.get('draft-0') ?? '')
+		const drafting = mapStudyAgreementTokens(first.entries, vocabulary)
+		const plain = mapStudyAgreementTokens(second.entries, vocabulary)
+		return {
+			pair: row.pair,
+			positions: row.drafted.tokens.length,
+			ollama: [first.completion, second.completion],
+			drafted: findStudyDivergence(row.drafted.tokens, row.plain.tokens),
+			draftedDrafting: findStudyDivergence(row.drafted.tokens, drafting),
+			draftedPlain: findStudyDivergence(row.drafted.tokens, plain),
+			plainDrafting: findStudyDivergence(row.plain.tokens, drafting),
+			plainPlain: findStudyDivergence(row.plain.tokens, plain),
+			recorded: findStudyDivergence(drafting, plain),
+		}
+	})
+}
+
+/**
+ * Collects the first difference of learn's drafted run and of its plain run from each of Ollama's rows
+ * of a pair, with Ollama's reading of that position.
+ * @param rows - Learn's rows.
+ * @param replay - The draft replay's rows.
+ * @param pairs - Each pair's drafting and plain scenario.
+ * @param vocabulary - The index `buildStudyAgreementVocabulary` builds.
+ * @returns One entry per run and Ollama row that differ: the pair, learn's arm, the scenario, the position, Ollama's margin there, and whether the position is decisive. The margin is absent, and the position not decisive, where Ollama's row ends before it or lists no second candidate.
+ * @throws Thrown when the replay holds no row of a pair's scenario.
+ * @example collectStudyQwen35DraftDifferences(rows, replay, pairs, vocabulary).some((entry) => entry.decisive) // false
+ */
+export function collectStudyQwen35DraftDifferences(
+	rows: readonly StudyQwen35DraftRow[],
+	replay: readonly StudyQwen35Greedy[],
+	pairs: ReadonlyMap<string, ReadonlyMap<string, string>>,
+	vocabulary: ReadonlyMap<string, readonly number[]>,
+) {
+	return rows.flatMap((row) =>
+		Array.from(pairs.get(row.pair)?.values() ?? []).flatMap((scenario) => {
+			const recorded = findStudyQwen35Row(replay, scenario)
+			const ids = mapStudyAgreementTokens(recorded.entries, vocabulary)
+			return Object.entries({ drafted: row.drafted, plain: row.plain }).flatMap(([arm, run]) => {
+				const position = findStudyDivergence(run.tokens, ids)?.position
+				if (position === undefined) return []
+				const entry = recorded.entries[position]
+				return [
+					{
+						pair: row.pair,
+						arm,
+						scenario,
+						position,
+						margin: entry === undefined ? undefined : computeStudyAgreementMargin(entry),
+						decisive: entry !== undefined && matchesStudyAgreementDecisive(entry),
+					},
+				]
+			})
+		}),
+	)
+}
+
+/**
+ * Reads the tolerance the draft rubric's `counts` rule states, as a share of the log's total.
+ * @param criteria - The rubric's criteria.
+ * @returns The share.
+ * @throws Thrown when the rule states no share.
+ * @example readStudyQwen35Tolerance(criteria) // 0.02
+ */
+export function readStudyQwen35Tolerance(criteria: StudyRubric['criteria']): number {
+	const { tolerance } = findStudyQwen35Rule(criteria, 'counts')
+	if (!isRecord(tolerance) || !isNumber(tolerance.share))
+		throw new Error('The counts rule states no share')
+	return tolerance.share
+}
+
+/**
+ * Collects the daemon log's draft lines of each pair's drafting row.
+ * @param rows - Learn's draft rows.
+ * @param replay - The draft replay's rows.
+ * @param pairs - Each pair's drafting and plain scenario.
+ * @returns Per row, the pair and the lines its drafting scenario holds.
+ * @throws Thrown when the replay holds no drafting row of a pair.
+ * @example collectStudyQwen35Lines(rows, replay, pairs)[0]?.lines.length // 1
+ */
+export function collectStudyQwen35Lines(
+	rows: readonly StudyQwen35DraftRow[],
+	replay: readonly StudyQwen35Greedy[],
+	pairs: ReadonlyMap<string, ReadonlyMap<string, string>>,
+): ReadonlyArray<Readonly<{ pair: string; lines: readonly StudyQwen35Draft[] }>> {
+	return rows.map((row) => ({
+		pair: row.pair,
+		lines: findStudyQwen35Row(replay, pairs.get(row.pair)?.get('draft-2') ?? '').drafts,
+	}))
+}
+
+/**
+ * Compares learn's prompt count of each pair with Ollama's on every scenario of the pair.
+ * @param rows - Learn's draft rows.
+ * @param replay - The draft replay's rows.
+ * @param pairs - Each pair's drafting and plain scenario.
+ * @returns One entry per pair and scenario: Ollama's count less learn's.
+ * @example collectStudyQwen35Prompts(rows, replay, pairs).every((entry) => entry.excess === 0) // true
+ */
+export function collectStudyQwen35Prompts(
+	rows: readonly StudyQwen35DraftRow[],
+	replay: readonly StudyQwen35Greedy[],
+	pairs: ReadonlyMap<string, ReadonlyMap<string, string>>,
+): ReadonlyArray<Readonly<{ pair: string; scenario: string; excess: number }>> {
+	return rows.flatMap((row) =>
+		[...(pairs.get(row.pair)?.values() ?? [])].map((scenario) => ({
+			pair: row.pair,
+			scenario,
+			excess: findStudyQwen35Row(replay, scenario).prompt - row.prompt,
+		})),
+	)
+}
+
+/**
+ * Reads the share by which a count differs from the daemon log's count.
+ * @param learned - Learn's total.
+ * @param logged - The log's total.
+ * @returns The absolute difference over the log's total.
+ * @throws Thrown when the log's total is not positive.
+ * @example computeStudyQwen35Share(102, 100) // 0.02
+ */
+export function computeStudyQwen35Share(learned: number, logged: number): number {
+	if (!(logged > 0)) throw new Error('The daemon log reads no total')
+	return Math.abs(learned - logged) / logged
+}
+
+/**
+ * Sums accepted and generated draft tokens over learn's drafted runs or the daemon log's lines.
+ * @param counts - Each run's or line's counts.
+ * @returns The totals.
+ * @throws Thrown when an entry is absent, as a run without a drafter's counts is.
+ * @example sumStudyQwen35Counts([{ accepted: 1, generated: 2 }]) // { accepted: 1, generated: 2 }
+ */
+export function sumStudyQwen35Counts(
+	counts: ReadonlyArray<Readonly<{ accepted: number; generated: number }> | undefined>,
+): Readonly<{ accepted: number; generated: number }> {
+	const held = counts.map((entry) => {
+		if (entry === undefined) throw new Error('A drafted run holds no counts')
+		return entry
+	})
+	return {
+		accepted: held.reduce((sum, entry) => sum + entry.accepted, 0),
+		generated: held.reduce((sum, entry) => sum + entry.generated, 0),
+	}
+}
+
+/**
+ * Reads each penalized pair against Ollama's recording up to the first position that is not decisive:
+ * learn's penalized run, learn's run with no penalty, and Ollama's unpenalized recording of the same
+ * prompt.
+ * @param rows - Learn's rows.
+ * @param replay - The penalty replay's rows.
+ * @param pairs - Each pair's penalized and unpenalized scenario.
+ * @param vocabulary - The index and the tokenizer `readStudyQwen35Vocabulary` reads.
+ * @param requests - The sealed requests, whose prompts the penalty window reads.
+ * @param rule - The rubric's `penalty`, `window`, and `margin`.
+ * @returns Per pair, the decisive positions before the first that is not, each arm's first divergence inside them, each arm's first divergence from the penalized recording over every position, and Ollama's lead where learn's penalized run leaves it.
+ * @example collectStudyQwen35PenaltyReadings(rows, replay, pairs, held, requests, rule)[0]?.learned // undefined
+ */
+export function collectStudyQwen35PenaltyReadings(
+	rows: readonly StudyQwen35PenaltyRow[],
+	replay: readonly StudyQwen35Greedy[],
+	pairs: ReadonlyMap<string, ReadonlyMap<string, string>>,
+	held: Awaited<ReturnType<typeof readStudyQwen35Vocabulary>>,
+	requests: readonly StudyQwen35Request[],
+	rule: Readonly<{ penalty: number; window: number; margin: number }>,
+) {
+	return rows.map((row) => {
+		const pair = [...pairs.values()].find((entry) => entry.get('penalized') === row.id)
+		const recorded = findStudyQwen35Row(replay, row.id)
+		const other = findStudyQwen35Row(replay, pair?.get('unpenalized') ?? '')
+		const body = findStudyQwen35Body(requests, row.id)
+		const prompt = held.tokenizer.encode(String(body.prompt))
+		const leads = computeStudyPenaltyLeads(recorded, prompt, held.vocabulary, rule)
+		const first = leads.findIndex((lead) => lead === undefined || lead < rule.margin)
+		const prefix = first < 0 ? leads.length : first
+		const ids = mapStudyAgreementTokens(recorded.entries, held.vocabulary)
+		const expected = ids.slice(0, prefix)
+		const unpenalized = mapStudyAgreementTokens(other.entries, held.vocabulary)
+		const left = findStudyDivergence(row.penalized.tokens, ids)?.position
+		return {
+			id: row.id,
+			prompt: prompt.length,
+			ollamaPrompt: recorded.prompt,
+			positions: recorded.entries.length,
+			prefix,
+			learned: findStudyDivergence(row.penalized.tokens.slice(0, prefix), expected),
+			next: row.penalized.tokens[prefix] === ids[prefix],
+			unpenalized: findStudyDivergence(unpenalized.slice(0, prefix), expected),
+			plain: findStudyDivergence(row.plain.tokens.slice(0, prefix), expected),
+			whole: {
+				learned: left,
+				unpenalized: findStudyDivergence(unpenalized, ids)?.position,
+				plain: findStudyDivergence(row.plain.tokens, ids)?.position,
+			},
+			lead: left === undefined ? undefined : leads[left],
+		}
+	})
 }

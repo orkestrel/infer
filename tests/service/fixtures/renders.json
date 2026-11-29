@@ -1,0 +1,887 @@
+{
+	"version": "1",
+	"sources": [
+		{
+			"scenario": "renders-001",
+			"result": "e61529e0-fc29-4d25-a20b-252c2b26ad42",
+			"seal": "eeb7e147bd4a9fbe917069ccfb7a82f2f3ea193b28a8bc9d29b0aca57819de36",
+			"date": "2026-11-29T04:50:05.109Z"
+		},
+		{
+			"scenario": "renders-002",
+			"result": "3342c46f-0c09-4216-be00-a8ca5ceb00a2",
+			"seal": "d1f73efba462d88151239b3b09be0e64b9cb42fe6ea332359325917d81143744",
+			"date": "2026-11-29T04:50:19.933Z"
+		},
+		{
+			"scenario": "renders-003",
+			"result": "1ae726ab-f5f4-4a84-867d-9ea5b3aa2e6a",
+			"seal": "705bdadcd45d25b16fe23d2f1f5c7c98c8993296e8d570b11ef3bef627da3985",
+			"date": "2026-11-29T04:50:33.219Z"
+		},
+		{
+			"scenario": "renders-004",
+			"result": "40edf5aa-d6d8-4adb-b514-b4db6bce1d83",
+			"seal": "87c37d3d82eed4d2baa6355c42d46199e69b859c9ae78e54fbb8a6d8500e39ba",
+			"date": "2026-11-29T04:50:46.634Z"
+		},
+		{
+			"scenario": "renders-005",
+			"result": "0b46937a-1ff2-4b48-ab00-433f70c24e1b",
+			"seal": "83942a85e98ab7e420a0991e404c8e1828a2215573a703b3d82522d5a1aaaf4b",
+			"date": "2026-11-29T04:50:59.951Z"
+		},
+		{
+			"scenario": "renders-006",
+			"result": "cecbc712-ae6b-4efc-9fb9-c07445e41311",
+			"seal": "8bd5143ba4db6866e88ab914142a0e827528f920224d4c3ec7be18b3f1ea6933",
+			"date": "2026-11-29T04:51:13.249Z"
+		},
+		{
+			"scenario": "renders-007",
+			"result": "a9ed09ec-9e5a-4b6b-8f1d-ab6ec087cc0f",
+			"seal": "e900435302c7ecef99cea23cdf8ce4704d269e4ac1515911039a25151937ae3a",
+			"date": "2026-11-29T04:51:27.217Z"
+		},
+		{
+			"scenario": "renders-008",
+			"result": "e6526ba0-1424-4cde-b8f4-f7883d518b9d",
+			"seal": "2e33302ca4a86ef65f2d390332cbe0afd013b20734d029afc5b41ff8215d45ee",
+			"date": "2026-11-29T04:51:41.182Z"
+		},
+		{
+			"scenario": "renders-009",
+			"result": "6b183e92-97bd-4d1f-a840-d67f3af6ebb0",
+			"seal": "8d8cd939691e65018bf2dc3a1d13198c60412673318e254abf7f2a6188d4f052",
+			"date": "2026-11-29T04:51:55.328Z"
+		},
+		{
+			"scenario": "renders-010",
+			"result": "2c6d3aad-8824-460e-9820-2646231c589a",
+			"seal": "cedcb52a1a2d4968540c79c1c17bef7d3155762b32e5577a6b7cf587348ce56c",
+			"date": "2026-11-29T04:52:22.514Z"
+		},
+		{
+			"scenario": "renders-011",
+			"result": "0f8d217a-d60c-4d70-b482-6cf7cfbdcdbf",
+			"seal": "f5ebbe88e88245a0cfcbb6f635717410d6dca2f0d21c4b3f6d949272aee0133a",
+			"date": "2026-11-29T04:52:36.006Z"
+		},
+		{
+			"scenario": "renders-012",
+			"result": "6ea4f3c2-acd6-45cc-8045-4579f4db78d8",
+			"seal": "89a00cbfe3d14a0eaf229986c49eec3b507afb7653407b6d1cd01366bea88a9a",
+			"date": "2026-11-29T04:52:49.333Z"
+		},
+		{
+			"scenario": "renders-013",
+			"result": "8e5757f9-5101-4b12-aaaa-ee24e5e7a126",
+			"seal": "ca268a2cde9ad96e5407a367b18716d83fcdbb799b51175a4c1c5d7a1194d04b",
+			"date": "2026-11-29T04:53:02.816Z"
+		},
+		{
+			"scenario": "renders-014",
+			"result": "9c0b0b72-9d36-4916-b1a4-e191ca871750",
+			"seal": "cefaa8731dc9a290d5ffd79bfe28f26054fad3d629dc8bb3bb6cb5f2d5326db7",
+			"date": "2026-11-29T04:53:16.289Z"
+		},
+		{
+			"scenario": "renders-015",
+			"result": "06173860-0b27-490a-a63c-885eac6f9544",
+			"seal": "0f954c992b59726212d1d846e9190e25319edc1d7a0a3af32b6311ea818ef033",
+			"date": "2026-11-29T04:53:29.839Z"
+		},
+		{
+			"scenario": "renders-016",
+			"result": "bebdb0be-5dc8-47df-86a2-1b6958e4cb67",
+			"seal": "df2d9a5ee3abc054ab6480ac5e8fee2fda73e6dbebec9347b9fcc2af7035953f",
+			"date": "2026-11-29T04:53:43.346Z"
+		},
+		{
+			"scenario": "renders-017",
+			"result": "ab9a513a-f901-400a-9d75-37e5686a5b3e",
+			"seal": "74b1ae1fdabb502b4253032945387fb41e050c7e3d407910b69bb434ae409d49",
+			"date": "2026-11-29T04:54:08.451Z"
+		},
+		{
+			"scenario": "renders-018",
+			"result": "1953075f-5533-4ce8-9789-37d39ce2d0be",
+			"seal": "364a4428c4b93a38050fb8d7eab75a6fd37fa83a26bd8193f3d01ae724a32be8",
+			"date": "2026-11-29T04:54:23.913Z"
+		},
+		{
+			"scenario": "renders-019",
+			"result": "5e29472a-2f1e-4ef0-8b12-a28254bd1437",
+			"seal": "fb9b25ae5cf4a487b6eb283af44232bfe826701655e8d737925e15eab2372536",
+			"date": "2026-11-29T04:54:50.949Z"
+		},
+		{
+			"scenario": "renders-020",
+			"result": "4f228ca4-7b22-46fd-b04b-776a487e2cd3",
+			"seal": "3f26ba5e199dfff06d2b263076b989fa21acb4fd214e29b48ff954b9e5aca5e7",
+			"date": "2026-11-29T04:55:04.442Z"
+		},
+		{
+			"scenario": "renders-021",
+			"result": "68d313ce-87b4-4772-a692-ee053463aaaa",
+			"seal": "3c2c4e53cbd7b1a00f54111fb865b63813f89ad73576fc35c283b651e473f507",
+			"date": "2026-11-29T04:55:17.892Z"
+		},
+		{
+			"scenario": "renders-022",
+			"result": "7d36d90d-7ff0-4053-94f2-d9bdcb2c47ff",
+			"seal": "c18ce26dfd290c526f681da5f53040e973eb5977c46c7dc3e9f3311e0961216c",
+			"date": "2026-11-29T04:55:31.429Z"
+		},
+		{
+			"scenario": "renders-023",
+			"result": "f1361aa7-6a25-46ec-b4eb-cde2b657e80a",
+			"seal": "85f3d9d257844604e23216b60c7b0d25567dc2a93c6e5a524036c2b798665ce2",
+			"date": "2026-11-29T04:55:44.922Z"
+		},
+		{
+			"scenario": "renders-024",
+			"result": "ea3ddad5-6fe7-46fd-a596-76b98d3c206f",
+			"seal": "30ab1edb6596df57386f0dd8fc76dc0c313749e141ca9234d9e24a04d3a4e18b",
+			"date": "2026-11-29T04:55:58.582Z"
+		},
+		{
+			"scenario": "renders-025",
+			"result": "604d5a04-f9d6-4e3a-ab2f-a407f707b63f",
+			"seal": "8a712a799db87d583781efbf098ce2774bb7323cc660e3abf7dbf73ec20948fa",
+			"date": "2026-11-29T04:56:12.047Z"
+		},
+		{
+			"scenario": "renders-026",
+			"result": "f48ff29a-67ac-4a92-a632-8586e4587d27",
+			"seal": "675d737a56afdd3ba475e34b746698eb2f93afb29672bcbb85ff9250c57fb882",
+			"date": "2026-11-29T04:56:25.753Z"
+		},
+		{
+			"scenario": "renders-027",
+			"result": "a3ac3964-c943-4752-afdd-65f92c11d7ec",
+			"seal": "597cdeb03845a583463e2bbe4072c611ac46001c4080bd0b0bbf78190694fc92",
+			"date": "2026-11-29T04:56:39.706Z"
+		},
+		{
+			"scenario": "renders-028",
+			"result": "beb9ea47-30e4-47f2-8b9d-8927d90f19a1",
+			"seal": "396b1c04f46dd45212b9bf78996cde6134fc1d26e8f0af50a536da9cf48b7d55",
+			"date": "2026-11-29T04:57:07.225Z"
+		},
+		{
+			"scenario": "renders-029",
+			"result": "a6fb7798-8961-4204-b3c7-54c889d4658d",
+			"seal": "f72beb6a8a624ff89b922f5a0a4f10e661834228afe9f92d7535e1ec8ecc147f",
+			"date": "2026-11-29T04:57:20.662Z"
+		},
+		{
+			"scenario": "renders-030",
+			"result": "a3038c98-2547-4e29-b8dc-45c4251c03ad",
+			"seal": "0be37d973da1489d86410761856b5d5dd4d9051b10540d6ba59b45089c3ffbe9",
+			"date": "2026-11-29T04:57:34.745Z"
+		},
+		{
+			"scenario": "renders-031",
+			"result": "1a06ee9c-ea13-436f-a1c5-a41554afe356",
+			"seal": "214d62f9d0fc43a4d00b71c2bd110346a115c3d035f3e6cad6428ae4ed6ba6bc",
+			"date": "2026-11-29T04:57:48.632Z"
+		},
+		{
+			"scenario": "renders-032",
+			"result": "043a42c4-494d-4034-aa88-7cab238d424f",
+			"seal": "17df65b08c45baad1f02a3ac1bea19e4b4ef3d38a1b1f0647d7fc024073368b7",
+			"date": "2026-11-29T04:58:12.066Z"
+		},
+		{
+			"scenario": "renders-033",
+			"result": "7856beb7-8a2b-4fad-85bb-fa048b69cdfa",
+			"seal": "11f1df23394923f826df6ad76ffea6b370ec4bbd35777775b7d965c2cc6ce846",
+			"date": "2026-11-29T04:58:27.511Z"
+		},
+		{
+			"scenario": "renders-034",
+			"result": "4b9d5477-fb02-4440-8da1-e360d7f119a1",
+			"seal": "3244106857356d599eee75ba1d4d71ae8defb211d54d04fa090310636b9eb935",
+			"date": "2026-11-29T04:58:41.333Z"
+		},
+		{
+			"scenario": "renders-035",
+			"result": "c8eb5ec8-b8e6-4aab-be1e-e42b133bf050",
+			"seal": "470afb392445f3b8d875dcd505142423ae46748e66194adec0621b1581ef066d",
+			"date": "2026-11-29T04:58:55.269Z"
+		},
+		{
+			"scenario": "renders-036",
+			"result": "0ba35b80-25e4-4529-bbb7-7111ca189683",
+			"seal": "c7090636fbc4e89b31fcb2a60b9799e6c4162314dc17d95ac3d0977491447c50",
+			"date": "2026-11-29T04:59:10.879Z"
+		},
+		{
+			"scenario": "renders-037",
+			"result": "8afeaefa-693a-49f4-af1e-d0c4190494d3",
+			"seal": "ebb386a07183c31c9eeb44a36423ac3ba735fd97db2375fdc85075f00617350a",
+			"date": "2026-11-29T04:59:37.852Z"
+		},
+		{
+			"scenario": "renders-038",
+			"result": "aefc8596-bb51-465b-b7ec-0128b469e0a0",
+			"seal": "98d684b20393d73e26d025dfac62a368aeb099572a2a5a982a55ae3bfbd2f537",
+			"date": "2026-11-29T04:59:51.256Z"
+		},
+		{
+			"scenario": "renders-039",
+			"result": "91970a81-eaa8-48b1-952d-023bb30ba329",
+			"seal": "05b0b506eeb98359ace1c01345590574e465f69f79e31ef4c4fcb43dd186d1d5",
+			"date": "2026-11-29T05:00:04.774Z"
+		},
+		{
+			"scenario": "renders-040",
+			"result": "d0d8a2cb-079e-4911-a1fb-013bdd6c47e9",
+			"seal": "eebda3ea30adbd0084f0d64eb34f7c61eb716cb998407e1390e1937bacb52f5e",
+			"date": "2026-11-29T05:00:18.529Z"
+		},
+		{
+			"scenario": "renders-041",
+			"result": "2f5706a3-c10b-4867-9e98-2a75a27add89",
+			"seal": "25ed71d5ac0fbffe80137f17e379ddd823d2d55f8c954c4d509cc13f9ba3d6fa",
+			"date": "2026-11-29T05:00:31.965Z"
+		},
+		{
+			"scenario": "renders-042",
+			"result": "2f41eeca-03a5-4550-b9e2-90101265a1a4",
+			"seal": "7cdc9c003baf569c43f5e8fe49e3cdb4b971b939778d87aeaf70bf895be04f35",
+			"date": "2026-11-29T05:00:45.489Z"
+		},
+		{
+			"scenario": "renders-043",
+			"result": "92d9aecf-0d32-44d2-81cf-90cab8c33ec3",
+			"seal": "584f2e5fbbe13487ce837817a0bc1c1011ff06d9076358794039c0529811de99",
+			"date": "2026-11-29T05:00:59.065Z"
+		},
+		{
+			"scenario": "renders-044",
+			"result": "cdcf4e37-c9d0-4ce9-8f45-39473a31b399",
+			"seal": "653e4ace90ac0e96bc8955dca06783e033c59757c877b588a6c62f4eaf8f535d",
+			"date": "2026-11-29T05:01:12.669Z"
+		},
+		{
+			"scenario": "renders-045",
+			"result": "ffe45fe8-362b-4a37-bf3a-7f3a01e1777a",
+			"seal": "5b4197a9ede78401f8f2eb1470c2aecabd55cda714386733ed73587e65e74a69",
+			"date": "2026-11-29T05:01:26.270Z"
+		},
+		{
+			"scenario": "renders-046",
+			"result": "4e8eee73-926b-4a45-aec5-1a223bd59a3c",
+			"seal": "33ca60f0bde54489b81debf33334cfe9b7d98284251995e4be94b4701eeeb0b2",
+			"date": "2026-11-29T05:01:54.220Z"
+		},
+		{
+			"scenario": "renders-047",
+			"result": "3892b4be-5373-4855-aebf-6bfe7515005c",
+			"seal": "2e0983b56f7c2581bacfde528c214790c43523e26653047dbab2961c51ebce03",
+			"date": "2026-11-29T05:02:26.343Z"
+		},
+		{
+			"scenario": "renders-048",
+			"result": "6b0d13a5-6fe8-40a9-8028-2053ca32ff4c",
+			"seal": "d577b23c2d49e8e5eb2d098b252218f9318249599e4950d0eb234c5da1e4fe64",
+			"date": "2026-11-29T05:02:41.249Z"
+		},
+		{
+			"scenario": "renders-049",
+			"result": "1588961b-fc19-421f-836d-2e4a905c16c0",
+			"seal": "09dc6c612f6729936ee77378c13c7de8e752122cc807dc5614b1b6fd0d58b38e",
+			"date": "2026-11-29T05:02:54.638Z"
+		},
+		{
+			"scenario": "renders-050",
+			"result": "3085a73a-20d7-4eb9-8c8a-bf6ec850ac6c",
+			"seal": "4111852a328f4da596151342529f77cad82fe082de8c77e17620efe0343012ba",
+			"date": "2026-11-29T05:03:08.223Z"
+		},
+		{
+			"scenario": "renders-051",
+			"result": "f48f7cea-b90d-43a1-a6e0-c422715f58ed",
+			"seal": "ae3fbfac0b8515f283c1a93567e21891c06ab44d2df209c02f27c6cfd8cbf3c2",
+			"date": "2026-11-29T05:03:21.607Z"
+		},
+		{
+			"scenario": "renders-052",
+			"result": "73fc2f20-49e7-45f6-9339-96e8db9216f8",
+			"seal": "b1415ed388b124612f6494b56d757c78c26d770209067cc4247ea4eb29bce642",
+			"date": "2026-11-29T05:03:35.014Z"
+		},
+		{
+			"scenario": "renders-053",
+			"result": "ac62ab4c-a32f-48b4-993c-3fd92109df24",
+			"seal": "a04d9ef10d2217c43114a97329301d3764c956e19bda43e9ba493c33ae26efe1",
+			"date": "2026-11-29T05:03:48.484Z"
+		},
+		{
+			"scenario": "renders-054",
+			"result": "5107e8e1-da32-46f4-b8ab-a02d944846af",
+			"seal": "e790c094fe6e098367e9a62389b00a3ddefed152041eb62e5c22cfc180a6d146",
+			"date": "2026-11-29T05:04:02.103Z"
+		},
+		{
+			"scenario": "renders-055",
+			"result": "04120661-35eb-4018-b828-70067ec1298c",
+			"seal": "7ad3022929fc56b3f5398842ca8f1e725c829d9128d647c794e81027a0efb1ea",
+			"date": "2026-11-29T05:04:29.529Z"
+		},
+		{
+			"scenario": "renders-056",
+			"result": "1e0ff870-1736-43c3-afec-6b168cc50667",
+			"seal": "d1569d1c3dc04450acd326dec20c91e3794539dd1e39287c681e402e9561ed62",
+			"date": "2026-11-29T05:04:43.376Z"
+		},
+		{
+			"scenario": "renders-057",
+			"result": "331a7bb1-f2a3-46d4-8b15-f1531f7fbe49",
+			"seal": "64fd8b3a0399ab18d1dbaa45303c8045c2f5c28c5a913fd93c8f583bf2e9a965",
+			"date": "2026-11-29T05:04:56.708Z"
+		},
+		{
+			"scenario": "renders-058",
+			"result": "350f4332-f1a8-4b6d-a5a3-3c9ccfcb608c",
+			"seal": "2543d1c794a72a551a113d619203cc9e9ad9dd232ccf5dca33fb0d4d7532c241",
+			"date": "2026-11-29T05:05:10.272Z"
+		},
+		{
+			"scenario": "renders-059",
+			"result": "d55bab49-d22b-4630-83ea-db2a03ca1f3d",
+			"seal": "a2699cecff41805cc6dbbac96b2d81d03c3513a7200f717de4d5a77578a87949",
+			"date": "2026-11-29T05:05:23.728Z"
+		},
+		{
+			"scenario": "renders-060",
+			"result": "46ccfa0f-2311-4def-8376-3e03692791ac",
+			"seal": "77750c2bb1487c4ac5ae0552f0a7bc1dcf6232c125e084c3f9b6eec46bf1290a",
+			"date": "2026-11-29T05:05:37.164Z"
+		},
+		{
+			"scenario": "renders-061",
+			"result": "4f804ce8-a5c1-4560-9628-e44b27fdcc26",
+			"seal": "fb2d13b849f43080a3656f84aa2cb81dbab76de52450b04c7f3b7607579a2aa2",
+			"date": "2026-11-29T05:05:50.650Z"
+		},
+		{
+			"scenario": "renders-062",
+			"result": "c821be0f-f83b-4cca-84fb-170a014966e8",
+			"seal": "d443bf06f86abb179ac3e704a3617f4ff710b124069a20d7b48cf0df195d0899",
+			"date": "2026-11-29T05:06:04.403Z"
+		},
+		{
+			"scenario": "renders-063",
+			"result": "6abe6009-2604-4ed8-b8ef-587afbaec3cc",
+			"seal": "5446158b2ce40e4e595ab718ef212c13f466c5bc532f81ac90ff202067d1e20c",
+			"date": "2026-11-29T05:06:28.937Z"
+		},
+		{
+			"scenario": "renders-064",
+			"result": "c1c7e1a5-b396-4287-90d7-0e0ddd16a3df",
+			"seal": "615d8164c359da9a0d54cbf4c112087b11b4c77d6501c29c55a6a16dffa39026",
+			"date": "2026-11-29T05:06:58.320Z"
+		},
+		{
+			"scenario": "renders-065",
+			"result": "071697de-da76-4570-a823-6af91cd5636f",
+			"seal": "46c5bdca8e3b75820ff3d45a151b6ba3ec942ef1fe2c5d78eac72e057eb3ccfc",
+			"date": "2026-11-29T05:07:12.213Z"
+		},
+		{
+			"scenario": "renders-066",
+			"result": "0e0672f5-c18d-47ba-b829-88b92242edff",
+			"seal": "77390b7c1fcbc7f5f4dd5d6db38ce236f085109f84958224b8b745e397b5dd48",
+			"date": "2026-11-29T05:07:25.593Z"
+		},
+		{
+			"scenario": "renders-067",
+			"result": "9824b8a6-b6da-480c-aaad-5a3f8ba84754",
+			"seal": "6b290a4c90853f4c58233624858b64d84bdddb794712f7bc42e1e487e58d9c89",
+			"date": "2026-11-29T05:07:39.078Z"
+		},
+		{
+			"scenario": "renders-068",
+			"result": "03c1e71e-90de-4887-bd37-b76381f3464a",
+			"seal": "ad28263eac7210f95b9e8b51b99c15517eabb53764a4769b24f4aff9eaedf9e0",
+			"date": "2026-11-29T05:07:52.761Z"
+		},
+		{
+			"scenario": "renders-069",
+			"result": "e434a87d-4bfb-4680-8cd3-322ef22b9255",
+			"seal": "c7dc98725e8bedb5d8b9d6b935395ded3f6fad4dd1f9194f557e65c5b1dfae6c",
+			"date": "2026-11-29T05:08:06.310Z"
+		},
+		{
+			"scenario": "renders-070",
+			"result": "eb9be38c-c08b-4dc4-8c8e-1e6d891f96e2",
+			"seal": "acacbad3b3a1bb2b21f8c5aa98414cfd07a62f7eb1519e0ef739811e2439f7eb",
+			"date": "2026-11-29T05:08:20.053Z"
+		},
+		{
+			"scenario": "renders-071",
+			"result": "bb6010a0-7316-48ba-ba0b-2fa8904716f8",
+			"seal": "58c502453fe9c3a91a195068fcd609c46c526bd4672d72ccfcbc37e771378cd3",
+			"date": "2026-11-29T05:08:33.531Z"
+		},
+		{
+			"scenario": "renders-072",
+			"result": "1e1119fc-5f4b-4c44-9f2d-f5353aac8222",
+			"seal": "683c01543bc26b0b45232596fd5b1da138dc5eae7c5f6c8d1a4f508939fbe922",
+			"date": "2026-11-29T05:08:47.961Z"
+		},
+		{
+			"scenario": "renders-open-001",
+			"result": "e79f3fbb-b326-4166-a643-c8fb7da89ecf",
+			"seal": "1ffb269644eacd31c67a329d2001f0195fc41bdd9be6605b5ec5c9f2b410df46",
+			"date": "2026-11-29T04:52:09.007Z"
+		},
+		{
+			"scenario": "renders-open-002",
+			"result": "21887683-3158-40a5-91ac-65ca9bc546f7",
+			"seal": "7a36969a44d9b8a20b99fef47445db4767573dc93a223e9fa5975fe6e87ace47",
+			"date": "2026-11-29T04:54:37.420Z"
+		},
+		{
+			"scenario": "renders-open-003",
+			"result": "ce383d76-ae34-4e3a-9d18-a7001fc7b79b",
+			"seal": "83dd413549a0f1d3944271ff1208267722853574cce85ace4ab7c8ec34c02575",
+			"date": "2026-11-29T04:56:53.358Z"
+		},
+		{
+			"scenario": "renders-open-004",
+			"result": "18e04927-59d9-44a0-a140-0ee1df84299c",
+			"seal": "064ac77157fc3c00598489e5072b8f69c31d140c0f96aa5923a7b000f6d60934",
+			"date": "2026-11-29T04:59:24.410Z"
+		},
+		{
+			"scenario": "renders-open-005",
+			"result": "a91f5f66-67a2-41b5-837e-cad333b776fb",
+			"seal": "cdec7a7233327a93f4078f2adeb3d834e92777405681cc1e077770522b4b4921",
+			"date": "2026-11-29T05:01:40.386Z"
+		},
+		{
+			"scenario": "renders-open-006",
+			"result": "4643c51e-1c23-4f1f-bec0-a70ef9a49bc3",
+			"seal": "491a1f235c27d702b05a3718cdd299f95b77ced0337e2246db932b49e9c22fd0",
+			"date": "2026-11-29T05:04:16.076Z"
+		},
+		{
+			"scenario": "renders-open-007",
+			"result": "3d6a100c-4dba-4621-86e8-7e6aa52ebe8d",
+			"seal": "552954d9a56ee162011193096ef234eb85c39879aba484472c2e26b23febaabb",
+			"date": "2026-11-29T05:06:44.834Z"
+		},
+		{
+			"scenario": "renders-open-008",
+			"result": "008df7eb-eda7-4dfb-9b12-e3905a5febd7",
+			"seal": "8b5740c34880dc215c43915349c3f443bb4e5b210b7ff461ec5ef70fd00a048c",
+			"date": "2026-11-29T05:09:01.955Z"
+		}
+	],
+	"rows": [
+		{
+			"id": "renders-001",
+			"status": 200,
+			"prompt": "<|im_start|>system\nAnswer in one line.<|im_end|>\n<|im_start|>user\nWhat is 7 times 8?<|im_end|>\n<|im_start|>assistant\n56<|im_end|>\n<|im_start|>user\nAnd 9 times 9?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-002",
+			"status": 200,
+			"prompt": "<|im_start|>user\nName a river.<|im_end|>\n<|im_start|>assistant\nThe Nile.<|im_end|>\n<|im_start|>user\nAnother?<|im_end|>\n<|im_start|>assistant\nThe Amazon.<|im_end|>\n<|im_start|>user\nA third?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-003",
+			"status": 200,
+			"prompt": "<|im_start|>user\nSpell cat.<|im_end|>\n<|im_start|>assistant\n<|im_end|>\n<|im_start|>user\nSpell dog.<|im_end|>\n<|im_start|>assistant\nd o g<|im_end|>\n<|im_start|>user\nSpell owl.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-004",
+			"status": 200,
+			"prompt": "<|im_start|>system\nAnswer in one line.<|im_end|>\n<|im_start|>user\nWhat is 7 times 8?<|im_end|>\n<|im_start|>assistant\n56<|im_end|>\n<|im_start|>user\nAnd 9 times 9?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+		},
+		{
+			"id": "renders-005",
+			"status": 200,
+			"prompt": "<|im_start|>user\nName a river.<|im_end|>\n<|im_start|>assistant\nThe Nile.<|im_end|>\n<|im_start|>user\nAnother?<|im_end|>\n<|im_start|>assistant\nThe Amazon.<|im_end|>\n<|im_start|>user\nA third?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+		},
+		{
+			"id": "renders-006",
+			"status": 200,
+			"prompt": "<|im_start|>user\nSpell cat.<|im_end|>\n<|im_start|>assistant\n<|im_end|>\n<|im_start|>user\nSpell dog.<|im_end|>\n<|im_start|>assistant\nd o g<|im_end|>\n<|im_start|>user\nSpell owl.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+		},
+		{
+			"id": "renders-007",
+			"status": 200,
+			"prompt": "<|im_start|>system\nAnswer in one line.<|im_end|>\n<|im_start|>user\nWhat is 7 times 8?<|im_end|>\n<|im_start|>assistant\n56<|im_end|>\n<|im_start|>user\nAnd 9 times 9?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-008",
+			"status": 200,
+			"prompt": "<|im_start|>user\nName a river.<|im_end|>\n<|im_start|>assistant\nThe Nile.<|im_end|>\n<|im_start|>user\nAnother?<|im_end|>\n<|im_start|>assistant\nThe Amazon.<|im_end|>\n<|im_start|>user\nA third?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-009",
+			"status": 200,
+			"prompt": "<|im_start|>user\nSpell cat.<|im_end|>\n<|im_start|>assistant\n<|im_end|>\n<|im_start|>user\nSpell dog.<|im_end|>\n<|im_start|>assistant\nd o g<|im_end|>\n<|im_start|>user\nSpell owl.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-010",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather in a city.\", \"parameters\": {\"type\": \"object\", \"required\": [\"city\"], \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"The city name.\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWhat is the weather in Oslo?<|im_end|>\n<|im_start|>assistant\n<think>\nCall the weather tool.\n</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nRain, 6 degrees.\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-011",
+			"status": 200,
+			"prompt": "<|im_start|>user\nContinue the list: one, two,<|im_end|>\n<|im_start|>assistant\n<think>\nNext is three.\n</think>\n\nthree,"
+		},
+		{
+			"id": "renders-012",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add_numbers\", \"description\": \"Add two whole numbers.\", \"parameters\": {\"type\": \"object\", \"required\": [\"a\", \"b\"], \"properties\": {\"b\": {\"type\": \"integer\", \"description\": \"The second whole number.\"}, \"a\": {\"type\": \"integer\", \"description\": \"The first whole number.\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nAdd 2 and 3.<|im_end|>\n<|im_start|>assistant\n<think>\nUse add_numbers with a 2 and b 3.\n</think>\n\nCalling the tool.\n\n<tool_call>\n<function=add_numbers>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n3\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n5\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\nReport the sum.\n</think>\n\nThe sum is 5.<|im_end|>\n<|im_start|>user\n<tool_response>\nlate note\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-013",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather in a city.\", \"parameters\": {\"type\": \"object\", \"required\": [\"city\"], \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"The city name.\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWhat is the weather in Oslo?<|im_end|>\n<|im_start|>assistant\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nRain, 6 degrees.\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+		},
+		{
+			"id": "renders-014",
+			"status": 200,
+			"prompt": "<|im_start|>user\nContinue the list: one, two,<|im_end|>\n<|im_start|>assistant\nthree,"
+		},
+		{
+			"id": "renders-015",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add_numbers\", \"description\": \"Add two whole numbers.\", \"parameters\": {\"type\": \"object\", \"required\": [\"a\", \"b\"], \"properties\": {\"b\": {\"type\": \"integer\", \"description\": \"The second whole number.\"}, \"a\": {\"type\": \"integer\", \"description\": \"The first whole number.\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nAdd 2 and 3.<|im_end|>\n<|im_start|>assistant\nCalling the tool.\n\n<tool_call>\n<function=add_numbers>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n3\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n5\n</tool_response><|im_end|>\n<|im_start|>assistant\nThe sum is 5.<|im_end|>\n<|im_start|>user\n<tool_response>\nlate note\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+		},
+		{
+			"id": "renders-016",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather in a city.\", \"parameters\": {\"type\": \"object\", \"required\": [\"city\"], \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"The city name.\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWhat is the weather in Oslo?<|im_end|>\n<|im_start|>assistant\n<think>\nCall the weather tool.\n</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nRain, 6 degrees.\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-017",
+			"status": 200,
+			"prompt": "<|im_start|>user\nContinue the list: one, two,<|im_end|>\n<|im_start|>assistant\n<think>\nNext is three.\n</think>\n\nthree,"
+		},
+		{
+			"id": "renders-018",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add_numbers\", \"description\": \"Add two whole numbers.\", \"parameters\": {\"type\": \"object\", \"required\": [\"a\", \"b\"], \"properties\": {\"b\": {\"type\": \"integer\", \"description\": \"The second whole number.\"}, \"a\": {\"type\": \"integer\", \"description\": \"The first whole number.\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nAdd 2 and 3.<|im_end|>\n<|im_start|>assistant\n<think>\nUse add_numbers with a 2 and b 3.\n</think>\n\nCalling the tool.\n\n<tool_call>\n<function=add_numbers>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n3\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n5\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\nReport the sum.\n</think>\n\nThe sum is 5.<|im_end|>\n<|im_start|>user\n<tool_response>\nlate note\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-019",
+			"status": 200,
+			"prompt": "<|im_start|>user\nWhat is 6 plus 6?<|im_end|>\n<|im_start|>assistant\nTwelve.<|im_end|>\n<|im_start|>user\nAnd double that?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-020",
+			"status": 200,
+			"prompt": "<|im_start|>user\nName a planet.<|im_end|>\n<|im_start|>assistant\nMars.<|im_end|>\n<|im_start|>user\nAnother?<|im_end|>\n<|im_start|>assistant\n <think>second</think>Venus.<|im_end|>\n<|im_start|>user\nOne more?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-021",
+			"status": 200,
+			"prompt": "<|im_start|>user\nSay hi.<|im_end|>\n<|im_start|>assistant\nHi.<|im_end|>\n<|im_start|>user\nSay bye.<|im_end|>\n<|im_start|>assistant\nPlain content with <think> and no close.<|im_end|>\n<|im_start|>user\nAgain.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-022",
+			"status": 200,
+			"prompt": "<|im_start|>user\nWhat is 6 plus 6?<|im_end|>\n<|im_start|>assistant\nTwelve.<|im_end|>\n<|im_start|>user\nAnd double that?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+		},
+		{
+			"id": "renders-023",
+			"status": 200,
+			"prompt": "<|im_start|>user\nName a planet.<|im_end|>\n<|im_start|>assistant\nMars.<|im_end|>\n<|im_start|>user\nAnother?<|im_end|>\n<|im_start|>assistant\n <think>second</think>Venus.<|im_end|>\n<|im_start|>user\nOne more?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+		},
+		{
+			"id": "renders-024",
+			"status": 200,
+			"prompt": "<|im_start|>user\nSay hi.<|im_end|>\n<|im_start|>assistant\nHi.<|im_end|>\n<|im_start|>user\nSay bye.<|im_end|>\n<|im_start|>assistant\nPlain content with <think> and no close.<|im_end|>\n<|im_start|>user\nAgain.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+		},
+		{
+			"id": "renders-025",
+			"status": 200,
+			"prompt": "<|im_start|>user\nWhat is 6 plus 6?<|im_end|>\n<|im_start|>assistant\nTwelve.<|im_end|>\n<|im_start|>user\nAnd double that?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-026",
+			"status": 200,
+			"prompt": "<|im_start|>user\nName a planet.<|im_end|>\n<|im_start|>assistant\nMars.<|im_end|>\n<|im_start|>user\nAnother?<|im_end|>\n<|im_start|>assistant\n <think>second</think>Venus.<|im_end|>\n<|im_start|>user\nOne more?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-027",
+			"status": 200,
+			"prompt": "<|im_start|>user\nSay hi.<|im_end|>\n<|im_start|>assistant\nHi.<|im_end|>\n<|im_start|>user\nSay bye.<|im_end|>\n<|im_start|>assistant\nPlain content with <think> and no close.<|im_end|>\n<|im_start|>user\nAgain.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-028",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather in a city.\", \"parameters\": {\"type\": \"object\", \"required\": [\"city\"], \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"The city name.\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWhat is the weather in Rome?<|im_end|>\n<|im_start|>assistant\n<think>\nUse the tool.\n</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nSunny, 24 degrees.\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-029",
+			"status": 200,
+			"prompt": "<|im_start|>user\nFinish: the sun rises in the<|im_end|>\n<|im_start|>assistant\n<think>\nEast.\n</think>\n\neast"
+		},
+		{
+			"id": "renders-030",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add_numbers\", \"description\": \"Add two whole numbers.\", \"parameters\": {\"type\": \"object\", \"required\": [\"a\", \"b\"], \"properties\": {\"b\": {\"type\": \"integer\", \"description\": \"The second whole number.\"}, \"a\": {\"type\": \"integer\", \"description\": \"The first whole number.\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nAdd 4 and 5.<|im_end|>\n<|im_start|>assistant\n<think>\nReasoning that has no opening tag.\n</think>\n\nI will add.\n\n<tool_call>\n<function=add_numbers>\n<parameter=a>\n4\n</parameter>\n<parameter=b>\n5\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n9\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\nx\n</think>\n\n<|im_end|>\n<|im_start|>user\n<tool_response>\nextra\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-031",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather in a city.\", \"parameters\": {\"type\": \"object\", \"required\": [\"city\"], \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"The city name.\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWhat is the weather in Rome?<|im_end|>\n<|im_start|>assistant\n<tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nSunny, 24 degrees.\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+		},
+		{
+			"id": "renders-032",
+			"status": 200,
+			"prompt": "<|im_start|>user\nFinish: the sun rises in the<|im_end|>\n<|im_start|>assistant\neast"
+		},
+		{
+			"id": "renders-033",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add_numbers\", \"description\": \"Add two whole numbers.\", \"parameters\": {\"type\": \"object\", \"required\": [\"a\", \"b\"], \"properties\": {\"b\": {\"type\": \"integer\", \"description\": \"The second whole number.\"}, \"a\": {\"type\": \"integer\", \"description\": \"The first whole number.\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nAdd 4 and 5.<|im_end|>\n<|im_start|>assistant\nI will add.\n\n<tool_call>\n<function=add_numbers>\n<parameter=a>\n4\n</parameter>\n<parameter=b>\n5\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n9\n</tool_response><|im_end|>\n<|im_start|>assistant\n<|im_end|>\n<|im_start|>user\n<tool_response>\nextra\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+		},
+		{
+			"id": "renders-034",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather in a city.\", \"parameters\": {\"type\": \"object\", \"required\": [\"city\"], \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"The city name.\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWhat is the weather in Rome?<|im_end|>\n<|im_start|>assistant\n<think>\nUse the tool.\n</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nSunny, 24 degrees.\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-035",
+			"status": 200,
+			"prompt": "<|im_start|>user\nFinish: the sun rises in the<|im_end|>\n<|im_start|>assistant\n<think>\nEast.\n</think>\n\neast"
+		},
+		{
+			"id": "renders-036",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add_numbers\", \"description\": \"Add two whole numbers.\", \"parameters\": {\"type\": \"object\", \"required\": [\"a\", \"b\"], \"properties\": {\"b\": {\"type\": \"integer\", \"description\": \"The second whole number.\"}, \"a\": {\"type\": \"integer\", \"description\": \"The first whole number.\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nAdd 4 and 5.<|im_end|>\n<|im_start|>assistant\n<think>\nReasoning that has no opening tag.\n</think>\n\nI will add.\n\n<tool_call>\n<function=add_numbers>\n<parameter=a>\n4\n</parameter>\n<parameter=b>\n5\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n9\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\nx\n</think>\n\n<|im_end|>\n<|im_start|>user\n<tool_response>\nextra\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-037",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"plan_route\", \"description\": \"Plan a route where distance \\u003c 100 \\u0026 time \\u003e 5 minutes, \\\"quickly\\\".\", \"parameters\": {\"type\": \"object\", \"$defs\": {\"stop\": {\"properties\": {\"id\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"stops\"], \"properties\": {\"stops\": {\"type\": \"array\", \"items\": {\"properties\": {\"a\": {\"type\": \"string\"}, \"z\": {\"type\": \"string\"}}, \"type\": \"object\"}, \"description\": \"Stops in order; each \\u003e 0 \\u0026 \\u003c 10.\"}, \"options\": {\"type\": \"object\", \"properties\": {\"mode\": {\"type\": \"string\", \"enum\": [\"walk\", \"bike\", \"a\\u003cb\", \"c\\u0026d\"]}, \"limit\": {\"type\": \"number\", \"default\": 1e+21, \"maximum\": 1000000, \"minimum\": 0}, \"avoid\": {\"anyOf\": [{\"type\": \"string\"}, {\"type\": \"array\", \"items\": {\"type\": \"string\"}}]}}, \"required\": [\"mode\"]}, \"label\": {\"type\": \"string\"}, \"when\": {\"type\": \"string\", \"format\": \"date-time\", \"x-note\": \"line\\u2028separator\\u2029end\"}}, \"additionalProperties\": false, \"title\": \"Route \\u003crequest\\u003e \\u0026 options\"}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nBe brief.<|im_end|>\n<|im_start|>user\nPlan a route.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-038",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": null}}}\n{\"type\": \"function\", \"function\": {\"name\": \"record\", \"description\": \"Save a record.\\n\\nKeep \\u003ctags\\u003e \\u0026 \\\"quotes\\\" as given.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"second\": {\"type\": \"integer\", \"description\": \"A \\u003e B\", \"exclusiveMaximum\": 100}, \"first\": {\"type\": [\"integer\", \"null\"]}, \"a.b\": {\"type\": \"string\", \"pattern\": \"^\\u003c[a-z]\\u0026[0-9]\\u003e$\"}}, \"alpha\": {\"a\": 1, \"b\": 2}, \"zeta\": [1, 2.5, true, null]}}}\n{\"type\": \"function\", \"items\": {\"type\": \"string\"}, \"function\": {\"name\": \"echo\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"convert_amount\", \"parameters\": {\"type\": \"object\", \"required\": [\"amount\"], \"properties\": {\"amount\": {\"anyOf\": [{\"type\": \"number\"}, {\"type\": \"string\"}]}, \"note\": {\"type\": [\"string\", \"null\"]}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nPing then record.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-039",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"book_table\", \"description\": \"Book a restaurant table.\", \"parameters\": {\"type\": \"object\", \"required\": [\"restaurant\", \"party\"], \"properties\": {\"restaurant\": {\"type\": \"string\"}, \"party\": {\"type\": \"integer\"}, \"deposit\": {\"type\": \"number\"}, \"guest\": {\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\"}, \"phone\": {\"type\": \"string\"}}, \"required\": [\"name\"]}}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"plan_route\", \"description\": \"Plan a route where distance \\u003c 100 \\u0026 time \\u003e 5 minutes, \\\"quickly\\\".\", \"parameters\": {\"type\": \"object\", \"$defs\": {\"stop\": {\"properties\": {\"id\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"stops\"], \"properties\": {\"stops\": {\"type\": \"array\", \"items\": {\"properties\": {\"a\": {\"type\": \"string\"}, \"z\": {\"type\": \"string\"}}, \"type\": \"object\"}, \"description\": \"Stops in order; each \\u003e 0 \\u0026 \\u003c 10.\"}, \"options\": {\"type\": \"object\", \"properties\": {\"mode\": {\"type\": \"string\", \"enum\": [\"walk\", \"bike\", \"a\\u003cb\", \"c\\u0026d\"]}, \"limit\": {\"type\": \"number\", \"default\": 1e+21, \"maximum\": 1000000, \"minimum\": 0}, \"avoid\": {\"anyOf\": [{\"type\": \"string\"}, {\"type\": \"array\", \"items\": {\"type\": \"string\"}}]}}, \"required\": [\"mode\"]}, \"label\": {\"type\": \"string\"}, \"when\": {\"type\": \"string\", \"format\": \"date-time\", \"x-note\": \"line\\u2028separator\\u2029end\"}}, \"additionalProperties\": false, \"title\": \"Route \\u003crequest\\u003e \\u0026 options\"}}}\n{\"type\": \"function\", \"function\": {\"name\": \"add_numbers\", \"description\": \"Add two whole numbers.\", \"parameters\": {\"type\": \"object\", \"required\": [\"a\", \"b\"], \"properties\": {\"b\": {\"type\": \"integer\", \"description\": \"The second whole number.\"}, \"a\": {\"type\": \"integer\", \"description\": \"The first whole number.\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nBook a table.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-040",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"plan_route\", \"description\": \"Plan a route where distance \\u003c 100 \\u0026 time \\u003e 5 minutes, \\\"quickly\\\".\", \"parameters\": {\"type\": \"object\", \"$defs\": {\"stop\": {\"properties\": {\"id\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"stops\"], \"properties\": {\"stops\": {\"type\": \"array\", \"items\": {\"properties\": {\"a\": {\"type\": \"string\"}, \"z\": {\"type\": \"string\"}}, \"type\": \"object\"}, \"description\": \"Stops in order; each \\u003e 0 \\u0026 \\u003c 10.\"}, \"options\": {\"type\": \"object\", \"properties\": {\"mode\": {\"type\": \"string\", \"enum\": [\"walk\", \"bike\", \"a\\u003cb\", \"c\\u0026d\"]}, \"limit\": {\"type\": \"number\", \"default\": 1e+21, \"maximum\": 1000000, \"minimum\": 0}, \"avoid\": {\"anyOf\": [{\"type\": \"string\"}, {\"type\": \"array\", \"items\": {\"type\": \"string\"}}]}}, \"required\": [\"mode\"]}, \"label\": {\"type\": \"string\"}, \"when\": {\"type\": \"string\", \"format\": \"date-time\", \"x-note\": \"line\\u2028separator\\u2029end\"}}, \"additionalProperties\": false, \"title\": \"Route \\u003crequest\\u003e \\u0026 options\"}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nBe brief.<|im_end|>\n<|im_start|>user\nPlan a route.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+		},
+		{
+			"id": "renders-041",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": null}}}\n{\"type\": \"function\", \"function\": {\"name\": \"record\", \"description\": \"Save a record.\\n\\nKeep \\u003ctags\\u003e \\u0026 \\\"quotes\\\" as given.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"second\": {\"type\": \"integer\", \"description\": \"A \\u003e B\", \"exclusiveMaximum\": 100}, \"first\": {\"type\": [\"integer\", \"null\"]}, \"a.b\": {\"type\": \"string\", \"pattern\": \"^\\u003c[a-z]\\u0026[0-9]\\u003e$\"}}, \"alpha\": {\"a\": 1, \"b\": 2}, \"zeta\": [1, 2.5, true, null]}}}\n{\"type\": \"function\", \"items\": {\"type\": \"string\"}, \"function\": {\"name\": \"echo\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"convert_amount\", \"parameters\": {\"type\": \"object\", \"required\": [\"amount\"], \"properties\": {\"amount\": {\"anyOf\": [{\"type\": \"number\"}, {\"type\": \"string\"}]}, \"note\": {\"type\": [\"string\", \"null\"]}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nPing then record.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+		},
+		{
+			"id": "renders-042",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"book_table\", \"description\": \"Book a restaurant table.\", \"parameters\": {\"type\": \"object\", \"required\": [\"restaurant\", \"party\"], \"properties\": {\"restaurant\": {\"type\": \"string\"}, \"party\": {\"type\": \"integer\"}, \"deposit\": {\"type\": \"number\"}, \"guest\": {\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\"}, \"phone\": {\"type\": \"string\"}}, \"required\": [\"name\"]}}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"plan_route\", \"description\": \"Plan a route where distance \\u003c 100 \\u0026 time \\u003e 5 minutes, \\\"quickly\\\".\", \"parameters\": {\"type\": \"object\", \"$defs\": {\"stop\": {\"properties\": {\"id\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"stops\"], \"properties\": {\"stops\": {\"type\": \"array\", \"items\": {\"properties\": {\"a\": {\"type\": \"string\"}, \"z\": {\"type\": \"string\"}}, \"type\": \"object\"}, \"description\": \"Stops in order; each \\u003e 0 \\u0026 \\u003c 10.\"}, \"options\": {\"type\": \"object\", \"properties\": {\"mode\": {\"type\": \"string\", \"enum\": [\"walk\", \"bike\", \"a\\u003cb\", \"c\\u0026d\"]}, \"limit\": {\"type\": \"number\", \"default\": 1e+21, \"maximum\": 1000000, \"minimum\": 0}, \"avoid\": {\"anyOf\": [{\"type\": \"string\"}, {\"type\": \"array\", \"items\": {\"type\": \"string\"}}]}}, \"required\": [\"mode\"]}, \"label\": {\"type\": \"string\"}, \"when\": {\"type\": \"string\", \"format\": \"date-time\", \"x-note\": \"line\\u2028separator\\u2029end\"}}, \"additionalProperties\": false, \"title\": \"Route \\u003crequest\\u003e \\u0026 options\"}}}\n{\"type\": \"function\", \"function\": {\"name\": \"add_numbers\", \"description\": \"Add two whole numbers.\", \"parameters\": {\"type\": \"object\", \"required\": [\"a\", \"b\"], \"properties\": {\"b\": {\"type\": \"integer\", \"description\": \"The second whole number.\"}, \"a\": {\"type\": \"integer\", \"description\": \"The first whole number.\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nBook a table.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+		},
+		{
+			"id": "renders-043",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"plan_route\", \"description\": \"Plan a route where distance \\u003c 100 \\u0026 time \\u003e 5 minutes, \\\"quickly\\\".\", \"parameters\": {\"type\": \"object\", \"$defs\": {\"stop\": {\"properties\": {\"id\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"stops\"], \"properties\": {\"stops\": {\"type\": \"array\", \"items\": {\"properties\": {\"a\": {\"type\": \"string\"}, \"z\": {\"type\": \"string\"}}, \"type\": \"object\"}, \"description\": \"Stops in order; each \\u003e 0 \\u0026 \\u003c 10.\"}, \"options\": {\"type\": \"object\", \"properties\": {\"mode\": {\"type\": \"string\", \"enum\": [\"walk\", \"bike\", \"a\\u003cb\", \"c\\u0026d\"]}, \"limit\": {\"type\": \"number\", \"default\": 1e+21, \"maximum\": 1000000, \"minimum\": 0}, \"avoid\": {\"anyOf\": [{\"type\": \"string\"}, {\"type\": \"array\", \"items\": {\"type\": \"string\"}}]}}, \"required\": [\"mode\"]}, \"label\": {\"type\": \"string\"}, \"when\": {\"type\": \"string\", \"format\": \"date-time\", \"x-note\": \"line\\u2028separator\\u2029end\"}}, \"additionalProperties\": false, \"title\": \"Route \\u003crequest\\u003e \\u0026 options\"}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nBe brief.<|im_end|>\n<|im_start|>user\nPlan a route.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-044",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": null}}}\n{\"type\": \"function\", \"function\": {\"name\": \"record\", \"description\": \"Save a record.\\n\\nKeep \\u003ctags\\u003e \\u0026 \\\"quotes\\\" as given.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"second\": {\"type\": \"integer\", \"description\": \"A \\u003e B\", \"exclusiveMaximum\": 100}, \"first\": {\"type\": [\"integer\", \"null\"]}, \"a.b\": {\"type\": \"string\", \"pattern\": \"^\\u003c[a-z]\\u0026[0-9]\\u003e$\"}}, \"alpha\": {\"a\": 1, \"b\": 2}, \"zeta\": [1, 2.5, true, null]}}}\n{\"type\": \"function\", \"items\": {\"type\": \"string\"}, \"function\": {\"name\": \"echo\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"convert_amount\", \"parameters\": {\"type\": \"object\", \"required\": [\"amount\"], \"properties\": {\"amount\": {\"anyOf\": [{\"type\": \"number\"}, {\"type\": \"string\"}]}, \"note\": {\"type\": [\"string\", \"null\"]}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nPing then record.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-045",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"book_table\", \"description\": \"Book a restaurant table.\", \"parameters\": {\"type\": \"object\", \"required\": [\"restaurant\", \"party\"], \"properties\": {\"restaurant\": {\"type\": \"string\"}, \"party\": {\"type\": \"integer\"}, \"deposit\": {\"type\": \"number\"}, \"guest\": {\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\"}, \"phone\": {\"type\": \"string\"}}, \"required\": [\"name\"]}}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"plan_route\", \"description\": \"Plan a route where distance \\u003c 100 \\u0026 time \\u003e 5 minutes, \\\"quickly\\\".\", \"parameters\": {\"type\": \"object\", \"$defs\": {\"stop\": {\"properties\": {\"id\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"stops\"], \"properties\": {\"stops\": {\"type\": \"array\", \"items\": {\"properties\": {\"a\": {\"type\": \"string\"}, \"z\": {\"type\": \"string\"}}, \"type\": \"object\"}, \"description\": \"Stops in order; each \\u003e 0 \\u0026 \\u003c 10.\"}, \"options\": {\"type\": \"object\", \"properties\": {\"mode\": {\"type\": \"string\", \"enum\": [\"walk\", \"bike\", \"a\\u003cb\", \"c\\u0026d\"]}, \"limit\": {\"type\": \"number\", \"default\": 1e+21, \"maximum\": 1000000, \"minimum\": 0}, \"avoid\": {\"anyOf\": [{\"type\": \"string\"}, {\"type\": \"array\", \"items\": {\"type\": \"string\"}}]}}, \"required\": [\"mode\"]}, \"label\": {\"type\": \"string\"}, \"when\": {\"type\": \"string\", \"format\": \"date-time\", \"x-note\": \"line\\u2028separator\\u2029end\"}}, \"additionalProperties\": false, \"title\": \"Route \\u003crequest\\u003e \\u0026 options\"}}}\n{\"type\": \"function\", \"function\": {\"name\": \"add_numbers\", \"description\": \"Add two whole numbers.\", \"parameters\": {\"type\": \"object\", \"required\": [\"a\", \"b\"], \"properties\": {\"b\": {\"type\": \"integer\", \"description\": \"The second whole number.\"}, \"a\": {\"type\": \"integer\", \"description\": \"The first whole number.\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nBook a table.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-046",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"record\", \"description\": \"Save a record.\\n\\nKeep \\u003ctags\\u003e \\u0026 \\\"quotes\\\" as given.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"second\": {\"type\": \"integer\", \"description\": \"A \\u003e B\", \"exclusiveMaximum\": 100}, \"first\": {\"type\": [\"integer\", \"null\"]}, \"a.b\": {\"type\": \"string\", \"pattern\": \"^\\u003c[a-z]\\u0026[0-9]\\u003e$\"}}, \"alpha\": {\"a\": 1, \"b\": 2}, \"zeta\": [1, 2.5, true, null]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nRecord the numbers.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=record>\n<parameter=whole>\n100000\n</parameter>\n<parameter=below>\n999999\n</parameter>\n<parameter=million>\n1e+06\n</parameter>\n<parameter=seven>\n1.234567e+06\n</parameter>\n<parameter=ratio>\n1.23456789e+07\n</parameter>\n<parameter=small>\n0.0001\n</parameter>\n<parameter=tiny>\n1e-05\n</parameter>\n<parameter=negative>\n-1e+06\n</parameter>\n<parameter=huge>\n1e+21\n</parameter>\n<parameter=micro>\n1e-07\n</parameter>\n<parameter=zero>\n0\n</parameter>\n<parameter=half>\n1.5\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsaved\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-047",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"record\", \"description\": \"Save a record.\\n\\nKeep \\u003ctags\\u003e \\u0026 \\\"quotes\\\" as given.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"second\": {\"type\": \"integer\", \"description\": \"A \\u003e B\", \"exclusiveMaximum\": 100}, \"first\": {\"type\": [\"integer\", \"null\"]}, \"a.b\": {\"type\": \"string\", \"pattern\": \"^\\u003c[a-z]\\u0026[0-9]\\u003e$\"}}, \"alpha\": {\"a\": 1, \"b\": 2}, \"zeta\": [1, 2.5, true, null]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nRecord the nested values.<|im_end|>\n<|im_start|>assistant\nSaving.\n\n<tool_call>\n<function=record>\n<parameter=options>\n{\"alpha\":{\"bravo\":1e-7,\"yankee\":1000000},\"mike\":[1e+21,\"x\\u003cy\\u0026z\",null],\"zulu\":1}\n</parameter>\n<parameter=items>\n[{\"a\":1,\"b\":2},[3,2,1]]\n</parameter>\n<parameter=empty>\n{}\n</parameter>\n<parameter=list>\n[]\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=record>\n<parameter=on>\ntrue\n</parameter>\n<parameter=off>\nfalse\n</parameter>\n<parameter=nothing>\nnull\n</parameter>\n<parameter=text>\nline one\nline two\n\n</parameter>\n<parameter=markup>\n<a href=\"x\">&amp;</a>\n</parameter>\n<parameter=blank>\n\n</parameter>\n<parameter=spaced>\n  padded  \n</parameter>\n<parameter=accents>\ncafé ☕ 😀\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsaved\n</tool_response>\n<tool_response>\nsaved again\n</tool_response><|im_end|>\n<|im_start|>assistant\nDone.<|im_end|>\n<|im_start|>user\nThanks.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-048",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"record\", \"description\": \"Save a record.\\n\\nKeep \\u003ctags\\u003e \\u0026 \\\"quotes\\\" as given.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"second\": {\"type\": \"integer\", \"description\": \"A \\u003e B\", \"exclusiveMaximum\": 100}, \"first\": {\"type\": [\"integer\", \"null\"]}, \"a.b\": {\"type\": \"string\", \"pattern\": \"^\\u003c[a-z]\\u0026[0-9]\\u003e$\"}}, \"alpha\": {\"a\": 1, \"b\": 2}, \"zeta\": [1, 2.5, true, null]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": null}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nRecord everything.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=record>\n<parameter=on>\ntrue\n</parameter>\n<parameter=off>\nfalse\n</parameter>\n<parameter=nothing>\nnull\n</parameter>\n<parameter=text>\nline one\nline two\n\n</parameter>\n<parameter=markup>\n<a href=\"x\">&amp;</a>\n</parameter>\n<parameter=blank>\n\n</parameter>\n<parameter=spaced>\n  padded  \n</parameter>\n<parameter=accents>\ncafé ☕ 😀\n</parameter>\n<parameter=whole>\n100000\n</parameter>\n<parameter=below>\n999999\n</parameter>\n<parameter=million>\n1e+06\n</parameter>\n<parameter=seven>\n1.234567e+06\n</parameter>\n<parameter=ratio>\n1.23456789e+07\n</parameter>\n<parameter=small>\n0.0001\n</parameter>\n<parameter=tiny>\n1e-05\n</parameter>\n<parameter=negative>\n-1e+06\n</parameter>\n<parameter=huge>\n1e+21\n</parameter>\n<parameter=micro>\n1e-07\n</parameter>\n<parameter=zero>\n0\n</parameter>\n<parameter=half>\n1.5\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=ping>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nok\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-049",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"record\", \"description\": \"Save a record.\\n\\nKeep \\u003ctags\\u003e \\u0026 \\\"quotes\\\" as given.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"second\": {\"type\": \"integer\", \"description\": \"A \\u003e B\", \"exclusiveMaximum\": 100}, \"first\": {\"type\": [\"integer\", \"null\"]}, \"a.b\": {\"type\": \"string\", \"pattern\": \"^\\u003c[a-z]\\u0026[0-9]\\u003e$\"}}, \"alpha\": {\"a\": 1, \"b\": 2}, \"zeta\": [1, 2.5, true, null]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nRecord the numbers.<|im_end|>\n<|im_start|>assistant\n<tool_call>\n<function=record>\n<parameter=whole>\n100000\n</parameter>\n<parameter=below>\n999999\n</parameter>\n<parameter=million>\n1e+06\n</parameter>\n<parameter=seven>\n1.234567e+06\n</parameter>\n<parameter=ratio>\n1.23456789e+07\n</parameter>\n<parameter=small>\n0.0001\n</parameter>\n<parameter=tiny>\n1e-05\n</parameter>\n<parameter=negative>\n-1e+06\n</parameter>\n<parameter=huge>\n1e+21\n</parameter>\n<parameter=micro>\n1e-07\n</parameter>\n<parameter=zero>\n0\n</parameter>\n<parameter=half>\n1.5\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsaved\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+		},
+		{
+			"id": "renders-050",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"record\", \"description\": \"Save a record.\\n\\nKeep \\u003ctags\\u003e \\u0026 \\\"quotes\\\" as given.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"second\": {\"type\": \"integer\", \"description\": \"A \\u003e B\", \"exclusiveMaximum\": 100}, \"first\": {\"type\": [\"integer\", \"null\"]}, \"a.b\": {\"type\": \"string\", \"pattern\": \"^\\u003c[a-z]\\u0026[0-9]\\u003e$\"}}, \"alpha\": {\"a\": 1, \"b\": 2}, \"zeta\": [1, 2.5, true, null]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nRecord the nested values.<|im_end|>\n<|im_start|>assistant\nSaving.\n\n<tool_call>\n<function=record>\n<parameter=options>\n{\"alpha\":{\"bravo\":1e-7,\"yankee\":1000000},\"mike\":[1e+21,\"x\\u003cy\\u0026z\",null],\"zulu\":1}\n</parameter>\n<parameter=items>\n[{\"a\":1,\"b\":2},[3,2,1]]\n</parameter>\n<parameter=empty>\n{}\n</parameter>\n<parameter=list>\n[]\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=record>\n<parameter=on>\ntrue\n</parameter>\n<parameter=off>\nfalse\n</parameter>\n<parameter=nothing>\nnull\n</parameter>\n<parameter=text>\nline one\nline two\n\n</parameter>\n<parameter=markup>\n<a href=\"x\">&amp;</a>\n</parameter>\n<parameter=blank>\n\n</parameter>\n<parameter=spaced>\n  padded  \n</parameter>\n<parameter=accents>\ncafé ☕ 😀\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsaved\n</tool_response>\n<tool_response>\nsaved again\n</tool_response><|im_end|>\n<|im_start|>assistant\nDone.<|im_end|>\n<|im_start|>user\nThanks.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+		},
+		{
+			"id": "renders-051",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"record\", \"description\": \"Save a record.\\n\\nKeep \\u003ctags\\u003e \\u0026 \\\"quotes\\\" as given.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"second\": {\"type\": \"integer\", \"description\": \"A \\u003e B\", \"exclusiveMaximum\": 100}, \"first\": {\"type\": [\"integer\", \"null\"]}, \"a.b\": {\"type\": \"string\", \"pattern\": \"^\\u003c[a-z]\\u0026[0-9]\\u003e$\"}}, \"alpha\": {\"a\": 1, \"b\": 2}, \"zeta\": [1, 2.5, true, null]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": null}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nRecord everything.<|im_end|>\n<|im_start|>assistant\n<tool_call>\n<function=record>\n<parameter=on>\ntrue\n</parameter>\n<parameter=off>\nfalse\n</parameter>\n<parameter=nothing>\nnull\n</parameter>\n<parameter=text>\nline one\nline two\n\n</parameter>\n<parameter=markup>\n<a href=\"x\">&amp;</a>\n</parameter>\n<parameter=blank>\n\n</parameter>\n<parameter=spaced>\n  padded  \n</parameter>\n<parameter=accents>\ncafé ☕ 😀\n</parameter>\n<parameter=whole>\n100000\n</parameter>\n<parameter=below>\n999999\n</parameter>\n<parameter=million>\n1e+06\n</parameter>\n<parameter=seven>\n1.234567e+06\n</parameter>\n<parameter=ratio>\n1.23456789e+07\n</parameter>\n<parameter=small>\n0.0001\n</parameter>\n<parameter=tiny>\n1e-05\n</parameter>\n<parameter=negative>\n-1e+06\n</parameter>\n<parameter=huge>\n1e+21\n</parameter>\n<parameter=micro>\n1e-07\n</parameter>\n<parameter=zero>\n0\n</parameter>\n<parameter=half>\n1.5\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=ping>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nok\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+		},
+		{
+			"id": "renders-052",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"record\", \"description\": \"Save a record.\\n\\nKeep \\u003ctags\\u003e \\u0026 \\\"quotes\\\" as given.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"second\": {\"type\": \"integer\", \"description\": \"A \\u003e B\", \"exclusiveMaximum\": 100}, \"first\": {\"type\": [\"integer\", \"null\"]}, \"a.b\": {\"type\": \"string\", \"pattern\": \"^\\u003c[a-z]\\u0026[0-9]\\u003e$\"}}, \"alpha\": {\"a\": 1, \"b\": 2}, \"zeta\": [1, 2.5, true, null]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nRecord the numbers.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=record>\n<parameter=whole>\n100000\n</parameter>\n<parameter=below>\n999999\n</parameter>\n<parameter=million>\n1e+06\n</parameter>\n<parameter=seven>\n1.234567e+06\n</parameter>\n<parameter=ratio>\n1.23456789e+07\n</parameter>\n<parameter=small>\n0.0001\n</parameter>\n<parameter=tiny>\n1e-05\n</parameter>\n<parameter=negative>\n-1e+06\n</parameter>\n<parameter=huge>\n1e+21\n</parameter>\n<parameter=micro>\n1e-07\n</parameter>\n<parameter=zero>\n0\n</parameter>\n<parameter=half>\n1.5\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsaved\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-053",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"record\", \"description\": \"Save a record.\\n\\nKeep \\u003ctags\\u003e \\u0026 \\\"quotes\\\" as given.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"second\": {\"type\": \"integer\", \"description\": \"A \\u003e B\", \"exclusiveMaximum\": 100}, \"first\": {\"type\": [\"integer\", \"null\"]}, \"a.b\": {\"type\": \"string\", \"pattern\": \"^\\u003c[a-z]\\u0026[0-9]\\u003e$\"}}, \"alpha\": {\"a\": 1, \"b\": 2}, \"zeta\": [1, 2.5, true, null]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nRecord the nested values.<|im_end|>\n<|im_start|>assistant\nSaving.\n\n<tool_call>\n<function=record>\n<parameter=options>\n{\"alpha\":{\"bravo\":1e-7,\"yankee\":1000000},\"mike\":[1e+21,\"x\\u003cy\\u0026z\",null],\"zulu\":1}\n</parameter>\n<parameter=items>\n[{\"a\":1,\"b\":2},[3,2,1]]\n</parameter>\n<parameter=empty>\n{}\n</parameter>\n<parameter=list>\n[]\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=record>\n<parameter=on>\ntrue\n</parameter>\n<parameter=off>\nfalse\n</parameter>\n<parameter=nothing>\nnull\n</parameter>\n<parameter=text>\nline one\nline two\n\n</parameter>\n<parameter=markup>\n<a href=\"x\">&amp;</a>\n</parameter>\n<parameter=blank>\n\n</parameter>\n<parameter=spaced>\n  padded  \n</parameter>\n<parameter=accents>\ncafé ☕ 😀\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsaved\n</tool_response>\n<tool_response>\nsaved again\n</tool_response><|im_end|>\n<|im_start|>assistant\nDone.<|im_end|>\n<|im_start|>user\nThanks.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-054",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"record\", \"description\": \"Save a record.\\n\\nKeep \\u003ctags\\u003e \\u0026 \\\"quotes\\\" as given.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"second\": {\"type\": \"integer\", \"description\": \"A \\u003e B\", \"exclusiveMaximum\": 100}, \"first\": {\"type\": [\"integer\", \"null\"]}, \"a.b\": {\"type\": \"string\", \"pattern\": \"^\\u003c[a-z]\\u0026[0-9]\\u003e$\"}}, \"alpha\": {\"a\": 1, \"b\": 2}, \"zeta\": [1, 2.5, true, null]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": null}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nRecord everything.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=record>\n<parameter=on>\ntrue\n</parameter>\n<parameter=off>\nfalse\n</parameter>\n<parameter=nothing>\nnull\n</parameter>\n<parameter=text>\nline one\nline two\n\n</parameter>\n<parameter=markup>\n<a href=\"x\">&amp;</a>\n</parameter>\n<parameter=blank>\n\n</parameter>\n<parameter=spaced>\n  padded  \n</parameter>\n<parameter=accents>\ncafé ☕ 😀\n</parameter>\n<parameter=whole>\n100000\n</parameter>\n<parameter=below>\n999999\n</parameter>\n<parameter=million>\n1e+06\n</parameter>\n<parameter=seven>\n1.234567e+06\n</parameter>\n<parameter=ratio>\n1.23456789e+07\n</parameter>\n<parameter=small>\n0.0001\n</parameter>\n<parameter=tiny>\n1e-05\n</parameter>\n<parameter=negative>\n-1e+06\n</parameter>\n<parameter=huge>\n1e+21\n</parameter>\n<parameter=micro>\n1e-07\n</parameter>\n<parameter=zero>\n0\n</parameter>\n<parameter=half>\n1.5\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=ping>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nok\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-055",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather in a city.\", \"parameters\": {\"type\": \"object\", \"required\": [\"city\"], \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"The city name.\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWeather in Oslo and Rome?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nRain.\n</tool_response>\n<tool_response>\nSun.\n</tool_response>\n<tool_response>\n\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-056",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add_numbers\", \"description\": \"Add two whole numbers.\", \"parameters\": {\"type\": \"object\", \"required\": [\"a\", \"b\"], \"properties\": {\"b\": {\"type\": \"integer\", \"description\": \"The second whole number.\"}, \"a\": {\"type\": \"integer\", \"description\": \"The first whole number.\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nAdd 1 and 1, then 2 and 2.<|im_end|>\n<|im_start|>assistant\n<tool_call>\n<function=add_numbers>\n<parameter=a>\n1\n</parameter>\n<parameter=b>\n1\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n2\n</tool_response><|im_end|>\n<|im_start|>assistant\n<tool_call>\n<function=add_numbers>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n4\n</tool_response>\n<tool_response>\n<result>four</result> & done\n</tool_response><|im_end|>\n<|im_start|>assistant\n2 and 4.<|im_end|>\n<|im_start|>user\nAgain?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-057",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"search_items\", \"description\": \"Search the shop for items matching \\u003cquery\\u003e \\u0026 filters.\", \"parameters\": {\"type\": \"object\", \"required\": [\"query\"], \"properties\": {\"query\": {\"type\": \"string\"}, \"colours\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"sold\": {\"type\": \"boolean\", \"description\": \"Include sold items (true) or not (false).\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nLook up two things.<|im_end|>\n<|im_start|>assistant\n<think>\nSearch twice.\n</think>\n\n<tool_call>\n<function=search_items>\n<parameter=query>\none\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nfirst\n</tool_response><|im_end|>\n<|im_start|>user\n<tool_response>\nfrom the user\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\nThe user wrapped a result.\n</think>\n\n<|im_end|>\n<|im_start|>user\n<tool_response>\nsecond\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-058",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather in a city.\", \"parameters\": {\"type\": \"object\", \"required\": [\"city\"], \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"The city name.\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWeather in Oslo and Rome?<|im_end|>\n<|im_start|>assistant\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nRain.\n</tool_response>\n<tool_response>\nSun.\n</tool_response>\n<tool_response>\n\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+		},
+		{
+			"id": "renders-059",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add_numbers\", \"description\": \"Add two whole numbers.\", \"parameters\": {\"type\": \"object\", \"required\": [\"a\", \"b\"], \"properties\": {\"b\": {\"type\": \"integer\", \"description\": \"The second whole number.\"}, \"a\": {\"type\": \"integer\", \"description\": \"The first whole number.\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nAdd 1 and 1, then 2 and 2.<|im_end|>\n<|im_start|>assistant\n<tool_call>\n<function=add_numbers>\n<parameter=a>\n1\n</parameter>\n<parameter=b>\n1\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n2\n</tool_response><|im_end|>\n<|im_start|>assistant\n<tool_call>\n<function=add_numbers>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n4\n</tool_response>\n<tool_response>\n<result>four</result> & done\n</tool_response><|im_end|>\n<|im_start|>assistant\n2 and 4.<|im_end|>\n<|im_start|>user\nAgain?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+		},
+		{
+			"id": "renders-060",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"search_items\", \"description\": \"Search the shop for items matching \\u003cquery\\u003e \\u0026 filters.\", \"parameters\": {\"type\": \"object\", \"required\": [\"query\"], \"properties\": {\"query\": {\"type\": \"string\"}, \"colours\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"sold\": {\"type\": \"boolean\", \"description\": \"Include sold items (true) or not (false).\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nLook up two things.<|im_end|>\n<|im_start|>assistant\n<tool_call>\n<function=search_items>\n<parameter=query>\none\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nfirst\n</tool_response><|im_end|>\n<|im_start|>user\n<tool_response>\nfrom the user\n</tool_response><|im_end|>\n<|im_start|>assistant\n<|im_end|>\n<|im_start|>user\n<tool_response>\nsecond\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+		},
+		{
+			"id": "renders-061",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather in a city.\", \"parameters\": {\"type\": \"object\", \"required\": [\"city\"], \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"The city name.\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWeather in Oslo and Rome?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nRain.\n</tool_response>\n<tool_response>\nSun.\n</tool_response>\n<tool_response>\n\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-062",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add_numbers\", \"description\": \"Add two whole numbers.\", \"parameters\": {\"type\": \"object\", \"required\": [\"a\", \"b\"], \"properties\": {\"b\": {\"type\": \"integer\", \"description\": \"The second whole number.\"}, \"a\": {\"type\": \"integer\", \"description\": \"The first whole number.\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nAdd 1 and 1, then 2 and 2.<|im_end|>\n<|im_start|>assistant\n<tool_call>\n<function=add_numbers>\n<parameter=a>\n1\n</parameter>\n<parameter=b>\n1\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n2\n</tool_response><|im_end|>\n<|im_start|>assistant\n<tool_call>\n<function=add_numbers>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n4\n</tool_response>\n<tool_response>\n<result>four</result> & done\n</tool_response><|im_end|>\n<|im_start|>assistant\n2 and 4.<|im_end|>\n<|im_start|>user\nAgain?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-063",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"search_items\", \"description\": \"Search the shop for items matching \\u003cquery\\u003e \\u0026 filters.\", \"parameters\": {\"type\": \"object\", \"required\": [\"query\"], \"properties\": {\"query\": {\"type\": \"string\"}, \"colours\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"sold\": {\"type\": \"boolean\", \"description\": \"Include sold items (true) or not (false).\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nLook up two things.<|im_end|>\n<|im_start|>assistant\n<think>\nSearch twice.\n</think>\n\n<tool_call>\n<function=search_items>\n<parameter=query>\none\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nfirst\n</tool_response><|im_end|>\n<|im_start|>user\n<tool_response>\nfrom the user\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\nThe user wrapped a result.\n</think>\n\n<|im_end|>\n<|im_start|>user\n<tool_response>\nsecond\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-064",
+			"status": 200,
+			"prompt": "<|im_start|>system\nKeep the edges.<|im_end|>\n<|im_start|>user\n﻿Begin﻿<|im_end|>\n<|im_start|>assistant\nreply<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-065",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"record\", \"description\": \"Save a record.\\n\\nKeep \\u003ctags\\u003e \\u0026 \\\"quotes\\\" as given.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"second\": {\"type\": \"integer\", \"description\": \"A \\u003e B\", \"exclusiveMaximum\": 100}, \"first\": {\"type\": [\"integer\", \"null\"]}, \"a.b\": {\"type\": \"string\", \"pattern\": \"^\\u003c[a-z]\\u0026[0-9]\\u003e$\"}}, \"alpha\": {\"a\": 1, \"b\": 2}, \"zeta\": [1, 2.5, true, null]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\n﻿\n  padded question  \n﻿<|im_end|>\n<|im_start|>assistant\n<think>\ntrim me\n</think>\n\n﻿answer\n\n<tool_call>\n<function=record>\n<parameter=a.b>\n x \n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n﻿ result ﻿\n</tool_response>\n<tool_response>\nother\n</tool_response><|im_end|>\n<|im_start|>user\n<tool_response>wrapped</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-066",
+			"status": 200,
+			"prompt": "<|im_start|>system\n﻿<|im_end|>\n<|im_start|>user\nedge<|im_end|>\n<|im_start|>assistant\nline<|im_end|>\n<|im_start|>user\n﻿<tool_response>x</tool_response>﻿<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-067",
+			"status": 200,
+			"prompt": "<|im_start|>system\nKeep the edges.<|im_end|>\n<|im_start|>user\n﻿Begin﻿<|im_end|>\n<|im_start|>assistant\nreply<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+		},
+		{
+			"id": "renders-068",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"record\", \"description\": \"Save a record.\\n\\nKeep \\u003ctags\\u003e \\u0026 \\\"quotes\\\" as given.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"second\": {\"type\": \"integer\", \"description\": \"A \\u003e B\", \"exclusiveMaximum\": 100}, \"first\": {\"type\": [\"integer\", \"null\"]}, \"a.b\": {\"type\": \"string\", \"pattern\": \"^\\u003c[a-z]\\u0026[0-9]\\u003e$\"}}, \"alpha\": {\"a\": 1, \"b\": 2}, \"zeta\": [1, 2.5, true, null]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\n﻿\n  padded question  \n﻿<|im_end|>\n<|im_start|>assistant\n﻿answer\n\n<tool_call>\n<function=record>\n<parameter=a.b>\n x \n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n﻿ result ﻿\n</tool_response>\n<tool_response>\nother\n</tool_response><|im_end|>\n<|im_start|>user\n<tool_response>wrapped</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+		},
+		{
+			"id": "renders-069",
+			"status": 200,
+			"prompt": "<|im_start|>system\n﻿<|im_end|>\n<|im_start|>user\nedge<|im_end|>\n<|im_start|>assistant\nline<|im_end|>\n<|im_start|>user\n﻿<tool_response>x</tool_response>﻿<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+		},
+		{
+			"id": "renders-070",
+			"status": 200,
+			"prompt": "<|im_start|>system\nKeep the edges.<|im_end|>\n<|im_start|>user\n﻿Begin﻿<|im_end|>\n<|im_start|>assistant\nreply<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-071",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"record\", \"description\": \"Save a record.\\n\\nKeep \\u003ctags\\u003e \\u0026 \\\"quotes\\\" as given.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"second\": {\"type\": \"integer\", \"description\": \"A \\u003e B\", \"exclusiveMaximum\": 100}, \"first\": {\"type\": [\"integer\", \"null\"]}, \"a.b\": {\"type\": \"string\", \"pattern\": \"^\\u003c[a-z]\\u0026[0-9]\\u003e$\"}}, \"alpha\": {\"a\": 1, \"b\": 2}, \"zeta\": [1, 2.5, true, null]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\n﻿\n  padded question  \n﻿<|im_end|>\n<|im_start|>assistant\n<think>\ntrim me\n</think>\n\n﻿answer\n\n<tool_call>\n<function=record>\n<parameter=a.b>\n x \n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n﻿ result ﻿\n</tool_response>\n<tool_response>\nother\n</tool_response><|im_end|>\n<|im_start|>user\n<tool_response>wrapped</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-072",
+			"status": 200,
+			"prompt": "<|im_start|>system\n﻿<|im_end|>\n<|im_start|>user\nedge<|im_end|>\n<|im_start|>assistant\nline<|im_end|>\n<|im_start|>user\n﻿<tool_response>x</tool_response>﻿<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-open-001",
+			"status": 200,
+			"prompt": "<|im_start|>user\nPick a colour.<|im_end|>\n<|im_start|>assistant\nBlue.<|im_end|>\n<|im_start|>user\nWhy that one?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-open-002",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"search_items\", \"description\": \"Search the shop for items matching \\u003cquery\\u003e \\u0026 filters.\", \"parameters\": {\"type\": \"object\", \"required\": [\"query\"], \"properties\": {\"query\": {\"type\": \"string\"}, \"colours\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"sold\": {\"type\": \"boolean\", \"description\": \"Include sold items (true) or not (false).\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nFind a bike.<|im_end|>\n<|im_start|>assistant\n<think>\nSearch for bikes.\n</think>\n\n<tool_call>\n<function=search_items>\n<parameter=query>\nbike\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nTwo bikes found.\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-open-003",
+			"status": 200,
+			"prompt": "<|im_start|>user\nPick a number.<|im_end|>\n<|im_start|>assistant\n7<|im_end|>\n<|im_start|>user\nWhy?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-open-004",
+			"status": 200,
+			"prompt": "<|im_start|>user\nGreet me.<|im_end|>\n<|im_start|>assistant\n<think>\nSay hello.\n</think>\n\nHello"
+		},
+		{
+			"id": "renders-open-005",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"items\": {\"type\": \"string\"}, \"function\": {\"name\": \"echo\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search_items\", \"description\": \"Search the shop for items matching \\u003cquery\\u003e \\u0026 filters.\", \"parameters\": {\"type\": \"object\", \"required\": [\"query\"], \"properties\": {\"query\": {\"type\": \"string\"}, \"colours\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"sold\": {\"type\": \"boolean\", \"description\": \"Include sold items (true) or not (false).\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nUse <tags> & \"quotes\".<|im_end|>\n<|im_start|>user\nEcho something.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-open-006",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"convert_amount\", \"parameters\": {\"type\": \"object\", \"required\": [\"amount\"], \"properties\": {\"amount\": {\"anyOf\": [{\"type\": \"number\"}, {\"type\": \"string\"}]}, \"note\": {\"type\": [\"string\", \"null\"]}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nConvert.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=convert_amount>\n<parameter=amount>\n2.50000025e+06\n</parameter>\n<parameter=note>\nnull\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n2.5\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-open-007",
+			"status": 200,
+			"prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": null}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nPing twice.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=ping>\n</function>\n</tool_call>\n<tool_call>\n<function=ping>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\npong\n</tool_response>\n<tool_response>\npong\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+		},
+		{
+			"id": "renders-open-008",
+			"status": 200,
+			"prompt": "<|im_start|>system\nTrim<|im_end|>\n<|im_start|>user\n﻿Keep<|im_end|>\n<|im_start|>assistant\n<think>\n"
+		}
+	]
+}
