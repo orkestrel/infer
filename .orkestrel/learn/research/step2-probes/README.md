@@ -33,3 +33,12 @@ Playwright's Chromium, a bare launch (the control, which must return Intel), the
   change, since `configs/browsers.ts` is scaffold-owned.
 - **No setting does:** claim 4 reads on the Intel adapter here, and which card a consumer's browser
   picks is outside learn.
+
+**Brief 2, read** (2026-11-29, journal `tmp/units/s2-adapter-4`): **a setting returns the NVIDIA
+card.** On Playwright's Chromium, `--force_high_performance_gpu`, set in the probe's own config
+alone, gives a hardware `nvidia` `turing` adapter for both a plain and a `high-performance` request,
+with brief 1's limits and three more features (`subgroups`, `subgroup-size-control`,
+`atomic-vec2u-min-max`). The bare control returns Intel again. The other two settings weren't
+launched, by the brief's stop-at-first rule. So claim 4 reads on the discrete card, and the
+harness's browser config must carry the switch; `s2-harness` rules where it lives, since
+`configs/browsers.ts` is scaffold-owned. Every later graphics probe runs with the switch.
