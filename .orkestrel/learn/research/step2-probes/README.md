@@ -115,6 +115,20 @@ brief 2's vector entry and the WebAssembly arm, interleaved, at 1 row.
 - **Control:** one block's scale bit toggled in the device's copy fails the full check in that row
   alone.
 
+**Brief 4, read** (2026-11-29, journal `tmp/units/s2-unpack-4`): **its multiply alone ahead, its
+whole run not.** The decode kernel (the matrix repacked once at upload into aligned code and scale
+arrays, 8 rows a workgroup and 32 lanes a row reading 512 contiguous bytes per load, registers only,
+a two-stage workgroup reduction) at 1 row: multiply alone 7.01 ms, about 38.5 GB/s, against brief
+2's vector entry's 13.57; whole run 10.05 ms against the WebAssembly arm's 9.78, level; readback
+alone 3.54 ms. At 4 rows its multiply grows to 25.56 ms, so per-row work sets its time, and it trails
+the workers there. Products within `γ(19) × M` on all 248,320 rows (largest ratio 0.0325); the
+control failed in row 124,161 alone at both counts; calibration held; the repack took 323 ms on the
+host and 291 ms to upload, once at load. By the committed outcome, the readback decides 1 row, the
+one-readback seam answers it, and the next check is a whole forward's time. `s2-wgsl` takes this
+kernel's shape for decode and brief 2's tiled entry for prefill, and carries rows 2 to 7 and the
+memory rate (about a tenth of the card's, as the probe recalls it): the probe's lead is each lane
+rereading its activations from storage, which staging them in workgroup memory would test.
+
 ## `s2-relay`, read (2026-11-29, journals `tmp/units/s2-relay-1` and `-2`)
 
 **Every row as declared.** On the tiny chat base, in Node through the page end's `fetch` with no
