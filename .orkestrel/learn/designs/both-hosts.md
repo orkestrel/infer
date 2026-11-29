@@ -7,7 +7,9 @@ round of two lanes on one brief, in clean contexts, blind to each other (scaffol
 - **Lane O,** the objective lane: `planner` holding `analyst`'s design arguments on Claude Opus 5.5
   (`s2-design-analyst`), since the Astra route was dark.
 
-The Orchestrator reconciled them. Each ruling is marked `R1` to `R13` in § 7. The step 1 designs
+The Orchestrator reconciled them. Each ruling is marked `R1` to `R13` in § 7. Fable then reviewed
+the reconciliation (`s2-fable`) and returned seven changes, `F1` to `F7`, each ruled in § 8 and
+folded in where it is marked. The step 1 designs
 (`designs/qwen35.md`, `designs/qwen35-finish.md`) stand, and this one moves none of their sealed
 digests.
 
@@ -48,7 +50,10 @@ committed strict digest moves (`plan.md` § Stops).
    - **Control:** the four planted decoder faults each fail in their own row, and a nibble swap in
      one format's unpack lands past the bound.
 3. **The graphics forward agrees** (S, O).
-   - On the tiny bases, its logits sit within a bound of the strict CPU path's.
+   - On the tiny bases, its logits, and its `embed` rows at a stopped depth, sit within a bound of
+     the strict CPU path's (F1).
+   - The graphics half refuses a `verify` round and a drafter with a named code, as a tested row
+     (F1).
    - In a page, on Qwen3.5-0.8B's `q8_0` file, its forced next token equals Ollama's at 99.5% or
      more of at least 384 decisive positions of sealed rows, the control subset first (R11). Its
      greedy reply equals the page's CPU reply up to the first non-decisive position.
@@ -109,14 +114,20 @@ committed strict digest moves (`plan.md` § Stops).
 13. **A pool of backbones answers concurrent requests** (S, O). Concurrent strict generations over
     `@orkestrel/pool` each return a lone backbone's tokens. No backbone holds two leases at once; an
     abort releases its lease; a backbone that threw `THREAD` is destroyed, never released.
-    Responsiveness and throughput are read as separate claims.
-    - **Control:** a release moved ahead of the generation's end records overlapping forwards, and
+    Responsiveness and throughput are read as separate claims: `s2-baseline` times two 0.8B
+    backbones on split workers against one on 15, in tokens a second and resident bytes (F3).
+    - **Control:** both leases forced onto one backbone read as serial; a release moved ahead of the generation's end records overlapping forwards, and
       a release skipped on abort makes the next `acquire` miss its timed wait.
 14. **Page and server work together, both ways** (S, O).
     - A page loads the file from learn's server by range, caches it, and generates the strict tokens
       Node generates, its strict digest on the tiny base equal to Node's.
     - A page whose device reading refuses the run hands the conversation to the server through the
-      relay (R2), and its reply equals the server's direct reply.
+      relay (R2), and its reply equals the server's direct reply. The provider is seeded, since
+      learn's sampler defaults to temperature 0.8, and the conversation holds no earlier thinking,
+      since the relay applies its replay policy where a direct call sends messages as given (F5).
+    - The relay refuses a page system message or page tools with `422` unless admitted, caps the
+      body at 1,048,576 bytes, and replaces a `LearnError` with a fixed message; each is a tested
+      row of the hand-off (F5).
     - **Controls:** an admitting device reading shows no relay request, and a refusing one shows no
       model range request; a reply checked against another prompt's tokens fails.
 15. **The yield pilot and the fidelity reading are read** (S, O; R4).
@@ -156,6 +167,15 @@ committed strict digest moves (`plan.md` § Stops).
 - So the whole forward runs on the device and reads back once, behind an asynchronous forward seam
   that the CPU implements with today's code. `predict`, `embed`, and `generate` are already
   asynchronous.
+- **The seam's operations** (F1): the block loop, feed, normalize, and add; the mixers' per-token
+  loops; the embedding row write; `embed`'s stop at a depth and its pooled rows, which the judge and
+  every head read; and a `verify` round's gathered rows, kept projection rows, and replay, over
+  `DeltaState`'s arrays (20,201,472 bytes on the 0.8B file). The call queue, the cached list, the
+  rewind decision, and the generation, accept, step, walk, settle, and draw code stay above it, in
+  the one `Backbone`. `s2-types` maps `Backbone.ts`'s forward code to these operations first.
+- **Abort** (F1): the contract checks an abort before each block, and one graphics submission can't.
+  The CPU half keeps the per-block check; the graphics half checks before and after its submission;
+  the contract's wording is split by half, citing both of its tests.
 - **Refused:** an asynchronous executor, which still reads back per step and rewrites the strict
   CPU loop every sealed digest rests on; and a separate graphics backbone, which would repeat the
   accept loop, prefix reuse, `verify`, and the sampler (scaffold `architecture.md`: "Centralize any
@@ -218,9 +238,10 @@ tickets queue one at a time, after step 1's closing gate leaves the lane.
 | `s2-adapter` | `builder` | risks 1 and 4 | 0.3 | where claim 4 reads |
 | `s2-seam` | `opus` | risks 2 and 3, outcomes fixed first: build, design question, speed verdict refused, or stop | 1 | the seam |
 | `s2-unpack` | `opus` | risk 5 | 1 | the formats |
-| `s2-baseline` | `builder` | risk 7: the request rehearsal with no daemon, the profiles, the `verify` timing, then the solo first reading | 1.5 | fixes claims 5 to 7's factors |
+| `s2-baseline` | `builder` | risk 7: the request rehearsal with no daemon, the profiles, the `verify` timing, the pool ticket (F3), then the solo first reading | 1.7 | fixes claims 5 to 7's factors; claim 13's throughput; decision 1's table |
 | `s2-tile` | `opus` | risk 8 | 1 | fixes claim 8's factor |
-| `s2-store` | `builder` | risk 9 and the Cache API measurement | 0.5 | claim 11 in part |
+| `s2-store` | joined to `s2-adapter` | risk 9 and the Cache API measurement, in the same page | (in `s2-adapter`) | claim 11 in part |
+| `s2-relay` | `builder` | the relay hop in Node on the tiny base, no socket, through its `fetch` option; control: a system message without `accept` answers `422` (F5) | 0.2 | claim 14 in part |
 | `s2-yield` | `builder` | the yield pilot and the AVX2 probe on both arms | 1 | claims 15 and 16 in part |
 
 **Builds.**
@@ -234,21 +255,23 @@ tickets queue one at a time, after step 1's closing gate leaves the lane.
 | `s2-encoder` | `opus` | `s2-tile`'s pass promoted into the encoder | 1.5 | `s2-types`, `s2-tile` | 8 |
 | `s2-serve` | `builder` | the range handler | 1 | `s2-types` | 10 |
 | `s2-cache` | `opus` | the cached source and the progress events | 2 | `s2-types`, `s2-store` | 11, 12 |
-| `s2-pool` | `opus` | the pool of backbones on provider and judge | 1.5 | `s2-types`, decision 1 | 13 |
+| `s2-pool` | `opus` | the pool of backbones on provider and judge | 1.5 | `s2-types` | 13 |
 | `s2-rounding` | `opus` | the fidelity reading as a tracked test, the AVX2 verdict, the zero-byte reader | 1.5 | `s2-yield` | 15 to 17 |
-| `s2-gpu` | `opus` | the graphics half of the seam; tiny files, then 0.8B on the control subset | 2.5 | `s2-forward`, `s2-wgsl` | 3, 9 (graphics) |
-| `s2-cpu-speed` | `opus` | the one tuning unit: the draft's prompt in one forward, and only the candidates `s2-baseline` ranks, each confirmed by a probe on both arms | 2 to 3 | `s2-forward`, `s2-baseline` | 5 to 7 |
-| `s2-harness` | `opus` | the harness: each arm selectable, the relay hand-off, proven on a tiny file in an ordinary ticket, then rehearsed whole with the models taken out | 2 | `s2-serve`, `s2-cache`, `s2-pool`, `s2-gpu` | 14, 18 (Chromium) |
-| `s2-read` | `verifier` | the one pass: a solo long ticket, peers notified, outcomes fixed first | 2 | every build | 3 to 8, 18 |
+| `s2-cpu-speed` | `opus` | the one tuning unit: the draft's prompt in one forward, and only the candidates `s2-baseline` ranks, each confirmed by a probe on both arms; runs beside `s2-wgsl` (F2) | 2 to 3 | `s2-forward`, `s2-baseline` | 5 to 7 |
+| `s2-gpu` | `opus` | the graphics half of the seam, against the tuned seam (F2), its files under `src/browser` alone; tiny files, then 0.8B on the control subset, the file brought into the page by range through `s2-serve`'s handler, its route named in the brief (F6) | 2.75 | `s2-cpu-speed`, `s2-wgsl`, `s2-serve` | 3, 9 (graphics) |
+| `s2-harness` | `opus` | the harness: each arm selectable, the relay hand-off, proven on a tiny file in an ordinary ticket, then rehearsed whole with the models taken out; its report prices each arm of `s2-read` (F7); it closes the carried isolated-page harness row (`plan.md` § Deferred, F6) | 2 | `s2-serve`, `s2-cache`, `s2-pool`, `s2-gpu` | 14, 18 (Chromium) |
+| `s2-read` | `verifier` | the one pass: a solo long ticket, peers notified, outcomes fixed first, each arm priced at the rehearsal | 2 to 3 | every build | 3 to 8, 18 |
 | `s2-train` | `builder` | train's re-pin and gates | 0.5 | `s2-read` | 19 |
 | `s2-guide` | `opus` | the guide, `ROADMAP.md`, and the plan | 1 | `s2-read` | none |
 
-- **Parallel writers:** the seven probes; then `s2-forward`, `s2-wgsl`, `s2-bf16`, `s2-encoder`,
-  `s2-serve`, `s2-cache`, `s2-pool`, and `s2-rounding`. `s2-forward`, `s2-gpu`, and `s2-cpu-speed`
-  each write the backbone side, so they run in that order.
+- **Parallel writers:** the probes; then `s2-forward`, `s2-wgsl`, `s2-bf16`, `s2-encoder`,
+  `s2-serve`, `s2-cache`, `s2-pool`, and `s2-rounding`; `s2-cpu-speed` beside `s2-wgsl`.
+  `s2-forward`, `s2-cpu-speed`, and `s2-gpu` each write the backbone side or build on it, so they
+  run in that order (F2); a `s2-gpu` patch that touches `Backbone.ts` is a stop.
 - **Critical path:** the probes, `s2-types`, `s2-wgsl`, `s2-gpu`, `s2-harness`, `s2-read`, and
-  `s2-guide`: about **13 to 15 hours** if nothing repairs, about **16** with one repair round on
-  graphics numerics or one tuning round (R8). Writer hours are about 30.
+  `s2-guide`: about **14 to 16 hours** if nothing repairs, about **17** with one repair round on
+  graphics numerics (R8, F7). Writer hours are about 31. Step 1's audit fixes land with this build,
+  while `s2-forward` holds `Backbone.ts`.
 - **Then:** step 2's independent audit, one `orkestrel-falsify` round, runs beside step 3, and
   `verifier` runs the tree-wide gates once.
 
@@ -268,7 +291,7 @@ tickets queue one at a time, after step 1's closing gate leaves the lane.
 | Rounding | The AVX2 arm turns a decisive position toward Ollama | A design question; adoption moves sealed digests |
 | Long runs | The harness's full pass | Each piece passing in ordinary tickets first (`plan.md` § Practices) |
 | Scaffold | A needed launch flag lives in `configs/browsers.ts` | The scaffold session's release |
-| Estimate | The critical path passes 16 hours | Re-estimate, then cut, defer, or extend |
+| Estimate | The critical path passes 17 hours (F7) | Re-estimate, then cut, defer, or extend |
 
 ## 6. Candidates, deferrals, and the user's decisions
 
@@ -291,20 +314,25 @@ tickets queue one at a time, after step 1's closing gate leaves the lane.
 | The 4B file on the graphics path | A defect only the 4B file shows |
 | Bit equality on the graphics path | A consumer claims it |
 | Shared weights across pooled backbones | Pooled memory passes the host's |
-| A judge relay | `@orkestrel/agent` ships one |
+| A judge relay | `@orkestrel/agent` ships one. Until then a decision can't be handed from page to server in step 2, against `ROADMAP.md` item 5's "the work"; the guide records it as a limit (F5) |
 | Arithmetic `log1p`, `cos`, and `sin` | Their other two triggers (R5) |
 | Train's backward kernels | Train item 3's design (step 4) |
 | TypeGPU, and WebGPU in Node | The user's word (`ROADMAP.md`) |
 
 **The user's decisions.**
-1. **Several cache slots, chunked prefill, and context shift** (needed before `s2-pool`'s brief).
-   The guide promises them "with item 5's pool of backbones" (`guides/learn.md` § Deferred and
-   limits, "One sequence per backbone"). Both lanes would not build them now. Lane O's
-   recommendation: the pool's backbones are the cache slots; chunked prefill comes in when a
-   prompt's activations don't fit the memory; context shift is deferred for Llama, since learn
-   mirrors llama.cpp's server, whose default is off, and refused for Qwen3.5, since a delta block's
-   state can't drop old rows. Building chunked prefill and Llama's context shift in step 2 instead
-   adds about 2 to 3 hours.
+1. **Several cache slots, chunked prefill, and context shift.** The guide promises them "with item
+   5's pool of backbones" (`guides/learn.md` § Deferred and limits, "One sequence per backbone").
+   The pool is built under either answer, so this gates no unit; any added work is a unit on the
+   backbone side (F4). Put to the user as one table once `s2-baseline`'s pool ticket reads, its
+   hours marked unmeasured (F4):
+
+   | | Pool's backbones as the slots, the rest deferred (both lanes) | Built in step 2 |
+   | --- | --- | --- |
+   | Several slots | Each slot is a whole base, since shared weights are deferred: 811,843,520 bytes a conversation, against a cache of about 70 MB | Several caches over one base's weights |
+   | Cache reuse | `@orkestrel/pool`'s `acquire` takes no key and queues in arrival order, so a conversation's next turn can land on another backbone and prefill cold | A slot keyed to its conversation |
+   | Chunked prefill | Comes in when a prompt's activations don't fit the memory; it saves memory only if the activation rows shrink, and whether that moves `HYBRID_MEMORY_DIGEST` is unverified | Built and gated on the hybrid digest |
+   | Context shift | Off, as llama.cpp's server defaults; deferred for Llama, refused for Qwen3.5, whose delta state can't drop old rows | Llama's shift, with a reference to check it against and its graphics half |
+   | Hours | none | unmeasured; the earlier "2 to 3 hours" priced neither the reference nor the graphics half |
 2. **Only if `s2-adapter` finds a fallback adapter alone:** read claim 4 on another host, or record
    it as unread before publication.
 3. **Only if a CPU bar still misses after the tuning unit:** the user's ruling (`ROADMAP.md`).
@@ -335,7 +363,7 @@ tickets queue one at a time, after step 1's closing gate leaves the lane.
 - **R7, the dependencies.** `tenets.md` admits any `@orkestrel` package a unit needs, so declaring
   pool, emitter, indexeddb, and server needs no user word. No other npm package is added.
 - **R8, the hours.** Lane O's larger figure, since lane S priced no unit for moving the CPU behind
-  the seam: about 13 to 15 hours, 16 with one repair or tuning round, against the plan's 8 to 10.
+  the seam: about 13 to 15 hours, 16 with one repair or tuning round, against the plan's 8 to 10. F7 moves it to 14 to 16, 17 with one repair round.
 - **R9, the pool's promised features.** The user's decision 1. Lane S deferred them with a trigger;
   lane O named them the user's. Since the user rules what is deferred past publication, lane O
   stands.
@@ -346,3 +374,30 @@ tickets queue one at a time, after step 1's closing gate leaves the lane.
 - **R12, a 4B arm on claim 5.** Not in step 2's bar; priced from `s2-baseline`'s reading before it
   is ruled in.
 - **R13, names.** The seam's name and every new name are fixed in `s2-types`' name table.
+
+## 8. Fable's review, ruled
+
+`s2-fable` (`planner`, Claude Fable 5.2, 2026-11-29) answered five questions: R1 holds, read from
+`Backbone.ts`, the mixers, and `types.ts`, and train constructs no `Backbone`; R2 holds on the
+installed relay declarations; the probes prove each hard part but two; decision 1 leaned toward its
+recommendation and priced the wrong option; the hours fit the measured pace with three items outside
+them. It returned `S2-REVIEW: 7 changes; 1.65 hours added; 0 decisions for the user`. The
+Orchestrator accepts all seven, each folded in where it is marked:
+
+- **F1, the seam's operations.** `embed`, a `verify` round, and the per-block abort check were
+  missing from the seam's list. Accepted, with one placement change: `s2-types` maps `Backbone.ts`'s
+  forward code to the seam's operations first, rather than `s2-seam`, which was already drafting its
+  narrow chain. 0.25 hours in `s2-gpu`.
+- **F2, tuning before the graphics half.** `s2-cpu-speed` runs after `s2-forward`, beside `s2-wgsl`,
+  and ahead of `s2-gpu`, since tuning rewrites the draft's prompt run and the graphics half is
+  written against the tuned seam. No hours.
+- **F3, the pool ticket.** Lane S's pool ticket, lost in R3's union, joins `s2-baseline`. 0.2 hours.
+- **F4, decision 1.** Reworded as one table, unhooked from `s2-pool`, its hours marked unmeasured,
+  and put to the user once F3's ticket reads. No hours.
+- **F5, the relay's conditions.** Claim 14 names a seeded provider and a conversation with no
+  earlier thinking, the relay's refusals become tested rows, the judge-relay row records the limit,
+  and a small probe, `s2-relay`, runs the hop in Node. 0.2 hours.
+- **F6, the real file in a page.** `s2-gpu` waits on `s2-serve` and names its route, and
+  `s2-harness` closes the carried isolated-page harness row. No hours.
+- **F7, the final pass's price.** `s2-harness` prices each arm of `s2-read` at its rehearsal; the
+  path reads 14 to 16 hours, 17 with one repair round, and the estimate stop moves to 17. 1 hour.
