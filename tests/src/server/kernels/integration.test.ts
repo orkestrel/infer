@@ -6,6 +6,7 @@ import {
 	ADDRESS_HALF,
 	buildAddressReadings,
 	buildDeltaReadings,
+	buildPairReadings,
 	computeRelativeError,
 	createAddressMemories,
 	DELTA_CASES,
@@ -16,6 +17,17 @@ import {
 	Q4_K_Q6_K_CASES,
 	Q4_K_Q6_K_MATRICES,
 } from '../../../setup.js'
+
+// Two executors over two memories in one Node process: `tests/src/browser/kernels/integration.test.ts`
+// runs the same reading in Chromium. An encoder and a backbone each own a thread executor, a host of
+// two workers, and a memory, and their calls interleave.
+describe('Encoder', { timeout: 60_000 }, () => {
+	it('encodes beside a backbone on its own executor and memory to the bits each gives alone, on Node workers', async () => {
+		const [embedding, logits, distinct, error] = await buildPairReadings(createNodeThreadHost)
+		expect([embedding, logits, distinct]).toStrictEqual([true, true, true])
+		expect(error).toBeLessThan(1e-5)
+	})
+})
 
 // The delta kernels on Node: `tests/src/browser/kernels/integration.test.ts` runs the same cases in
 // Chromium. Each case's convolution, then its delta rule, runs through the module on the serial

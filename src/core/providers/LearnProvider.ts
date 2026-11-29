@@ -8,7 +8,12 @@ import type {
 } from '@orkestrel/agent'
 import type {
 	BackboneInterface,
+	ChatFormatInterface,
+	ChatFormatOptions,
+	ChatParserInterface,
 	ChatTemplateInterface,
+	EncoderInterface,
+	ImageEmbedding,
 	LearnProviderOptions,
 	SamplerOptions,
 } from '../types.js'
@@ -17,11 +22,14 @@ import { LEARN_MODEL_PREFIX, LEARN_PROVIDER_NAME } from '../constants.js'
 import { isLearnError, LearnError } from '../errors.js'
 import {
 	buildCompletion,
+	buildImageSequence,
+	checkImageChatOptions,
 	checkProviderOptions,
 	checkProviderRequest,
 	checkSamplerOptions,
 	computeCompletionUsage,
-	encodeProviderPrompt,
+	countSequenceRows,
+	encodeImages,
 	joinBytes,
 	resolveProviderSampler,
 } from '../helpers.js'
@@ -29,36 +37,53 @@ import { ChatTemplate } from '../chats/ChatTemplate.js'
 import { Sampler } from '../samplers/Sampler.js'
 
 /**
- * Generates assistant turns with a frozen backbone, rendering each conversation with its `template`
- * option, or with the chat template its base file carries when the options hold none.
+ * Generates assistant turns with a frozen backbone, rendering each conversation with its `format`
+ * option, its `template` option, or the chat template its base file carries when the options hold
+ * neither, and reading each image of a conversation with its `encoder` option.
  *
  * @remarks
  * Implements `ProviderInterface` in-process. Each call refuses what `checkProviderRequest` refuses,
- * renders the messages with the provider's template and its generation prompt, encodes the text with
- * `encodeProviderPrompt`, so the prompt holds one beginning-of-sequence token where the base file's
- * `add_bos_token` holds, and generates through the backbone with a fresh `Sampler` of the provider's
+ * renders the messages, encodes the conversation's images with `encodeImages` when the provider holds
+ * an encoder, builds the prompt with `buildImageSequence`, so the prompt holds one
+ * beginning-of-sequence token where the base file's `add_bos_token` holds and each image's rows in
+ * place of its tag, and generates through the backbone with a fresh `Sampler` of the provider's
  * sampler options and its `limit`. `stream` assembles each token's bytes through `buildCompletion`
- * with the provider's `stop` strings and yields each settled piece of text as a `content` delta, so
- * the deltas join to the result's `content`; `generate` returns that result alone. The result's
- * `usage` counts the prompt's tokens and the generated ones, an end-of-generation draw included, as
- * `computeCompletionUsage` counts them, and `truncated` is `true` when the text ended at the
+ * with the provider's `stop` strings.
+ *
+ * With an `encoder` beside its `format`, the provider admits each message's `images`, as base64 PNG
+ * or JPEG files, and encodes every image of the conversation on each call, in the encoder's own
+ * memory, before the generation starts.
+ *
+ * With a `format`, the provider admits a request's `think`, its tools, and the tool calls its
+ * history holds, and passes `think` and the tools to the format's `render` and `parse`. Each settled
+ * piece of text goes to the format's parser, and `stream` yields each `thinking` and `content` delta
+ * the parser returns; the result's `content`, `thinking`, and `tools` are what the parser read after
+ * its `stop`. Without a format, the provider renders with its template and its generation prompt,
+ * with the texts of the tokenizer's `begin` and `end` tokens as `bos_token` and `eos_token`, and
+ * yields each settled piece of text as a `content` delta, so the deltas join to the result's
+ * `content`. `generate` returns the result alone. The result's `usage` counts the prompt's rows, one
+ * per token and one per image token, and the generated tokens, an end-of-generation draw included,
+ * as `computeCompletionUsage` counts them, and `truncated` is `true` when the text ended at the
  * provider's `limit` or at the backbone's `limit`, and absent otherwise.
  *
  * A cancel through the call's signal throws a `ProviderAbortError` in one of two shapes, and leaves
- * the backbone ready for its next call. A signal that has aborted before the call starts gives a
- * `partial` of `{ content: '' }`, with no usage, and runs no forward. A signal that aborts during the
- * call gives a `partial` whose `content` holds the text the deltas carried and whose `usage` counts
- * the prompt and the tokens the generation yielded so far. A refusal, a template's refusal of the
- * conversation, and a backbone failure reject with their `LearnError`. `model` is
+ * the backbone ready for its next call. A signal that has aborted before the call starts, or while
+ * its images encode, gives a `partial` of `{ content: '' }`, with no usage, and runs no forward. A
+ * signal that aborts during the generation gives a `partial` whose `content` and `thinking` hold
+ * what the deltas carried and whose `usage` counts the prompt and the tokens the generation yielded
+ * so far. A refusal, a render's refusal of the conversation, an image's refusal, a parser's refusal
+ * of a tool call, and a backbone or encoder failure reject with their `LearnError`. `model` is
  * `LEARN_MODEL_PREFIX` followed by the base digest. Construction refuses options
- * `checkSamplerOptions` and `checkProviderOptions` refuse with the `ARGUMENT` code, a base that
- * carries no chat template, when the options hold none, with the `FORMAT` code, and the template it
- * renders as the `ChatTemplate` constructor states: with the `FORMAT` code for a source the subset
- * does not admit, and with the `ARGUMENT` code for a `template` option that is not a string.
+ * `checkSamplerOptions`, `checkProviderOptions`, and `checkImageChatOptions` refuse with the
+ * `ARGUMENT` code, a base that carries no chat template, when the options hold neither a template
+ * nor a format, with
+ * the `FORMAT` code, and the template it renders as the `ChatTemplate` constructor states: with the
+ * `FORMAT` code for a source the subset does not admit, and with the `ARGUMENT` code for a
+ * `template` option that is not a string.
  *
  * @example
  * ```ts
- * const provider = new LearnProvider({ backbone, sampler: { seed: 7 }, limit: 64 })
+ * const provider = new LearnProvider({ backbone, format: createQwen35Format(), sampler: { seed: 7 }, limit: 64 })
  * const result = await provider.generate([{ id: 'm1', role: 'user', content: 'Where is my refund?' }], signal)
  * ```
  */
@@ -67,36 +92,28 @@ export class LearnProvider implements ProviderInterface {
 	readonly #name: string
 	readonly #model: string
 	readonly #backbone: BackboneInterface
-	readonly #template: ChatTemplateInterface
+	readonly #template: ChatTemplateInterface | undefined
+	readonly #format: ChatFormatInterface | undefined
+	readonly #encoder: EncoderInterface | undefined
 	readonly #sampler: SamplerOptions
 	readonly #limit: number | undefined
 	readonly #stop: readonly string[]
 
 	/**
-	 * Creates a provider over a backbone, with the template option or the base file's chat template.
+	 * Creates a provider over a backbone, with the format option, the template option, or the base
+	 * file's chat template, and the encoder option.
 	 *
-	 * @param options - The provider's id, name, backbone, template, sampler options, token cap, and
-	 * stop strings
+	 * @param options - The provider's id, name, backbone, template or format, encoder, sampler options,
+	 * token cap, and stop strings
 	 */
 	constructor(options: LearnProviderOptions) {
 		checkSamplerOptions(options.sampler ?? {})
 		checkProviderOptions(options)
+		checkImageChatOptions(options)
 		const backbone = options.backbone
-		const { begin, end } = backbone.tokenizer
-		const given = options.template
-		// Only an absent option falls back, so a `null` reaches the template's refusal.
-		const source = given === undefined ? backbone.tokenizer.template : given
-		if (source === undefined) {
-			throw new LearnError(
-				`The base ${backbone.digest} carries no chat template and the options hold no template; a learn provider renders each conversation with the template option, or with the template its base file carries.`,
-				{ code: 'FORMAT', context: { digest: backbone.digest } },
-			)
-		}
-		this.#template = new ChatTemplate({
-			source,
-			...(begin === undefined ? {} : { bosToken: backbone.tokenizer.decode([begin]) }),
-			...(end === undefined ? {} : { eosToken: backbone.tokenizer.decode([end]) }),
-		})
+		this.#format = options.format
+		this.#encoder = options.encoder
+		this.#template = options.format === undefined ? LearnProvider.#compile(options) : undefined
 		this.#id = options.id ?? crypto.randomUUID()
 		this.#name = options.name ?? LEARN_PROVIDER_NAME
 		this.#model = `${LEARN_MODEL_PREFIX}${backbone.digest}`
@@ -125,9 +142,11 @@ export class LearnProvider implements ProviderInterface {
 	 * @param signal - Cancels the call; it then rejects with a `ProviderAbortError` whose `partial` is
 	 * `{ content: '' }` when the signal aborted before the call, and otherwise the text so far with its
 	 * usage
-	 * @param tools - Refused when it advertises a tool
-	 * @param options - Refused when it sets `schema` or a `think` of `true`
-	 * @returns The turn's content, its usage, and whether it was truncated
+	 * @param tools - The tools the turn may call; refused without a format when it advertises one
+	 * @param options - Refused when it sets `schema`, and without a format when it sets a `think` of
+	 * `true`
+	 * @returns The turn's content, its reasoning and tool calls under a format, its usage, and whether
+	 * it was truncated
 	 *
 	 * @example
 	 * ```ts
@@ -149,16 +168,18 @@ export class LearnProvider implements ProviderInterface {
 	}
 
 	/**
-	 * Streams one assistant turn as `content` deltas and returns the assembled result.
+	 * Streams one assistant turn as `content` deltas, and `thinking` deltas under a format, and
+	 * returns the assembled result.
 	 *
 	 * @param messages - The conversation so far
 	 * @param signal - Cancels the call; it then throws a `ProviderAbortError` whose `partial` is
 	 * `{ content: '' }` when the signal aborted before the call, and otherwise the text so far with its
 	 * usage
-	 * @param tools - Refused when it advertises a tool
-	 * @param options - Refused when it sets `schema` or a `think` of `true`
-	 * @returns A generator of each settled piece of text, returning the turn's content, its usage, and
-	 * whether it was truncated
+	 * @param tools - The tools the turn may call; refused without a format when it advertises one
+	 * @param options - Refused when it sets `schema`, and without a format when it sets a `think` of
+	 * `true`
+	 * @returns A generator of each settled delta, returning the turn's content, its reasoning and tool
+	 * calls under a format, its usage, and whether it was truncated
 	 *
 	 * @example
 	 * ```ts
@@ -173,12 +194,27 @@ export class LearnProvider implements ProviderInterface {
 		options?: ProviderStreamOptions,
 	): AsyncGenerator<ProviderDelta, ProviderResult> {
 		if (signal.aborted) throw new ProviderAbortError({ content: '' })
-		checkProviderRequest(messages, tools, options)
-		const { tokenizer } = this.#backbone
-		const prompt = encodeProviderPrompt(
-			tokenizer,
-			this.#template.render(messages, { addGenerationPrompt: true }),
+		const format = this.#format
+		checkProviderRequest(
+			messages,
+			tools,
+			options,
+			format !== undefined,
+			this.#encoder !== undefined,
 		)
+		const settings: ChatFormatOptions = {
+			...(options?.think === undefined ? {} : { think: options.think }),
+			...(tools === undefined || tools.length === 0 ? {} : { tools }),
+		}
+		const { tokenizer } = this.#backbone
+		const text =
+			format === undefined
+				? (this.#template?.render(messages, { addGenerationPrompt: true }) ?? '')
+				: format.render(messages, settings)
+		const parser = format?.parse(messages, settings)
+		const embeddings = await this.#encode(messages, signal)
+		const prompt = buildImageSequence(tokenizer, text, embeddings)
+		const rows = countSequenceRows(prompt)
 		const generation = this.#backbone.generate(
 			prompt,
 			{
@@ -188,22 +224,24 @@ export class LearnProvider implements ProviderInterface {
 			signal,
 		)
 		const parts: Uint8Array[] = []
-		const deltas: string[] = []
+		const settled: string[] = []
+		const deltas: ProviderDelta[] = []
 		try {
 			for (;;) {
 				const step = await generation.next()
 				if (step.done !== true) parts.push(tokenizer.bytes(step.value))
 				const reason = step.done === true ? step.value.reason : undefined
 				const result = buildCompletion(joinBytes(parts), this.#stop, reason)
-				const delta = result.text.slice(deltas.join('').length)
-				deltas.push(delta)
-				if (delta.length > 0) yield { channel: 'content', text: delta }
+				const piece = result.text.slice(settled.join('').length)
+				settled.push(piece)
+				const found = LearnProvider.#read(parser, piece, result.reason !== undefined)
+				deltas.push(...found)
+				yield* found
 				if (result.reason !== undefined) {
-					return buildProviderResult(
-						result.text,
-						'',
-						[],
-						computeCompletionUsage(prompt.length, parts.length, reason),
+					return LearnProvider.#assemble(
+						parser,
+						deltas,
+						computeCompletionUsage(rows, parts.length, reason),
 						result.reason === 'limit' || result.reason === 'context' ? true : undefined,
 					)
 				}
@@ -211,15 +249,78 @@ export class LearnProvider implements ProviderInterface {
 		} catch (error) {
 			if (!signal.aborted) throw error
 			throw new ProviderAbortError(
-				buildProviderResult(
-					deltas.join(''),
-					'',
-					[],
-					computeCompletionUsage(prompt.length, parts.length),
+				LearnProvider.#assemble(
+					parser,
+					deltas,
+					computeCompletionUsage(rows, parts.length),
 					undefined,
 				),
 				isLearnError(error) && error.code === 'ABORT' ? undefined : { cause: error },
 			)
 		}
+	}
+
+	// Encodes the conversation's images, turning an abort during the encodes into the provider's abort.
+	async #encode(
+		messages: readonly Message[],
+		signal: AbortSignal,
+	): Promise<readonly ImageEmbedding[]> {
+		const encoder = this.#encoder
+		if (encoder === undefined) return []
+		try {
+			return await encodeImages(messages, encoder, signal)
+		} catch (error) {
+			if (!signal.aborted) throw error
+			throw new ProviderAbortError(
+				{ content: '' },
+				isLearnError(error) && error.code === 'ABORT' ? undefined : { cause: error },
+			)
+		}
+	}
+
+	// Compiles the template option, or the base file's template when the options hold none.
+	static #compile(options: LearnProviderOptions): ChatTemplateInterface {
+		const backbone = options.backbone
+		const { begin, end } = backbone.tokenizer
+		const given = options.template
+		// Only an absent option falls back, so a `null` reaches the template's refusal.
+		const source = given === undefined ? backbone.tokenizer.template : given
+		if (source === undefined) {
+			throw new LearnError(
+				`The base ${backbone.digest} carries no chat template and the options hold no template or format; a learn provider renders each conversation with the format option, the template option, or the template its base file carries.`,
+				{ code: 'FORMAT', context: { digest: backbone.digest } },
+			)
+		}
+		return new ChatTemplate({
+			source,
+			...(begin === undefined ? {} : { bosToken: backbone.tokenizer.decode([begin]) }),
+			...(end === undefined ? {} : { eosToken: backbone.tokenizer.decode([end]) }),
+		})
+	}
+
+	// Passes one settled piece through the parser, ending it on the last piece, or yields it as content.
+	static #read(
+		parser: ChatParserInterface | undefined,
+		piece: string,
+		last: boolean,
+	): readonly ProviderDelta[] {
+		if (parser === undefined) return piece.length > 0 ? [{ channel: 'content', text: piece }] : []
+		const read = piece.length > 0 ? parser.read(piece) : []
+		return last ? [...read, ...parser.stop()] : read
+	}
+
+	// Assembles the result from the parser's reading, or from the content deltas without a parser.
+	static #assemble(
+		parser: ChatParserInterface | undefined,
+		deltas: readonly ProviderDelta[],
+		usage: NonNullable<ProviderResult['usage']>,
+		truncated: boolean | undefined,
+	): ProviderResult {
+		if (parser === undefined) {
+			const content = deltas.map((delta) => delta.text).join('')
+			return buildProviderResult(content, '', [], usage, truncated)
+		}
+		const { content, thinking, calls } = parser.result
+		return buildProviderResult(content, thinking, calls, usage, truncated)
 	}
 }

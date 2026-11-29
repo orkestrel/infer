@@ -7,6 +7,8 @@ import type {
 	MemoryLayout,
 	MixerInterface,
 	MixerOptions,
+	RotaryPosition,
+	RoundLayout,
 	WeightLayout,
 } from '../types.js'
 import { LearnError } from '../errors.js'
@@ -16,6 +18,8 @@ import {
 	computeDecay,
 	computeDeltaProjection,
 	computeMemoryLayout,
+	computeMixers,
+	computeRoundLayout,
 	computeSigmoid,
 	writeNormedRows,
 	writeUnitRows,
@@ -34,7 +38,10 @@ import {
  * beside the token's gate; the executor's SwiGLU gate, which multiplies each normalized output by the
  * SiLU of its gate; and the output projection into the normed rows. The calling thread's steps run in
  * double precision, storing each element in single precision, and exponentiate as the context's mode
- * does. `clear` zeroes the block's window and matrices. Construction refuses an architecture with no
+ * does. `clear` zeroes the block's window and matrices. A `mix` asked to keep its rows copies the
+ * fused projection rows, before the convolution reads them, into the block's rows of the
+ * `RoundLayout` region, and `replay` writes the first of them back and reruns the convolution, the
+ * per-token steps, and the delta rule over them alone. Construction refuses an architecture with no
  * delta blocks with the `ARGUMENT` code.
  *
  * @example
@@ -50,6 +57,8 @@ export class DeltaMixer implements MixerInterface {
 	readonly #weights: WeightLayout
 	readonly #delta: DeltaBlock
 	readonly #layout: MemoryLayout
+	readonly #round: RoundLayout
+	readonly #ranks: ReadonlyMap<number, number>
 	readonly #view: Float32Array
 
 	/**
@@ -71,6 +80,12 @@ export class DeltaMixer implements MixerInterface {
 		this.#weights = weights
 		this.#delta = delta
 		this.#layout = computeMemoryLayout(context.architecture, context.limit)
+		this.#round = computeRoundLayout(context.architecture, weights.length)
+		this.#ranks = new Map(
+			computeMixers(context.architecture)
+				.flatMap((mixer, layer) => (mixer === 'delta' ? [layer] : []))
+				.map((layer, rank) => [layer, rank]),
+		)
 		this.#view = new Float32Array(context.memory.buffer)
 	}
 
@@ -81,18 +96,25 @@ export class DeltaMixer implements MixerInterface {
 	 * @param layer - The block, a delta block
 	 * @param count - The number of tokens
 	 * @param _past - The number of tokens the block has read, which its window and matrices carry
+	 * @param _positions - Unread: a delta block takes no position
+	 * @param keep - If `true`, keeps the block's projection rows for `replay`; if `false`, keeps
+	 * nothing. Default: `false`
 	 */
-	mix(layer: number, count: number, _past: number): void {
+	mix(
+		layer: number,
+		count: number,
+		_past: number,
+		_positions?: readonly RotaryPosition[],
+		keep = false,
+	): void {
 		const [block] = this.#read(layer)
-		const { architecture, strict } = this.#context
+		const { architecture } = this.#context
 		const { dimension, epsilon } = architecture
-		const delta = this.#delta
-		const channels = computeChannels(delta)
-		const stride = computeDeltaProjection(delta)
-		const { keys, values, head } = delta
-		const inner = values * head
-		const { activations, projected, normed, gated, product } = this.#layout
+		const stride = computeDeltaProjection(this.#delta)
+		const { activations, projected, normed, product } = this.#layout
+		const inner = this.#delta.values * this.#delta.head
 		const view = this.#view
+		if (keep) this.#check(count)
 		writeNormedRows(
 			view,
 			block.delta / 4,
@@ -112,25 +134,14 @@ export class DeltaMixer implements MixerInterface {
 		)) {
 			this.#executor.multiply(command)
 		}
-		this.#executor.convolve({ layer, weight: block.taps, count })
-		const biases = block.bias / 4
-		const factors = block.decay / 4
-		for (let token = 0; token < count; token += 1) {
-			const row = activations + projected + token * stride
-			writeUnitRows(view, row, 2 * keys, head, epsilon)
-			const betas = row + channels + inner
-			const alphas = betas + values
-			for (let index = 0; index < values; index += 1) {
-				view[betas + index] = computeSigmoid(view[betas + index] ?? 0, strict)
-				view[alphas + index] = computeDecay(
-					view[alphas + index] ?? 0,
-					view[biases + index] ?? 0,
-					view[factors + index] ?? 0,
-					strict,
-				)
-			}
+		if (keep) {
+			const rows = activations + projected
+			view.copyWithin(this.#kept(layer), rows, rows + count * stride)
 		}
-		this.#executor.recur({ layer, count })
+		this.#advance(layer, block, count)
+		const channels = computeChannels(this.#delta)
+		const { values, head } = this.#delta
+		const { gated } = this.#layout
 		for (let token = 0; token < count; token += 1) {
 			const row = activations + gated + 2 * token * inner
 			writeNormedRows(view, block.norm / 4, row + inner, row + inner, values, head, epsilon)
@@ -159,6 +170,85 @@ export class DeltaMixer implements MixerInterface {
 		const [, cache] = this.#read(layer)
 		const { values, head } = this.#delta
 		this.#view.fill(0, cache.window, cache.matrix + values * head * head)
+	}
+
+	/**
+	 * Writes the first `count` projection rows the block's last kept `mix` holds back into the fused
+	 * projection rows, then reruns its convolution, the per-token steps, and its delta rule over them.
+	 *
+	 * @remarks
+	 * Thrown with the `ARGUMENT` code when `count` is no integer from 0 to the round's `rows`, or the
+	 * memory ends before the `RoundLayout` region does.
+	 *
+	 * @param layer - The block, a delta block
+	 * @param count - The number of kept rows to rerun
+	 *
+	 * @example
+	 * ```ts
+	 * mixer.mix(0, 3, past, undefined, true)
+	 * restoreDeltaState(memory, architecture, layout, state)
+	 * mixer.replay(0, 2) // block 0 holds what a mix of the first 2 rows alone leaves
+	 * ```
+	 */
+	replay(layer: number, count: number): void {
+		const [block] = this.#read(layer)
+		this.#check(count)
+		if (count === 0) return
+		const rows = this.#layout.activations + this.#layout.projected
+		const kept = this.#kept(layer)
+		this.#view.copyWithin(rows, kept, kept + count * computeDeltaProjection(this.#delta))
+		this.#advance(layer, block, count)
+	}
+
+	// Runs the convolution over `count` fused projection rows, then scales each query and key head to
+	// unit length, replaces each beta by its sigmoid and each alpha by its decay, and runs the delta rule.
+	#advance(layer: number, block: DeltaLayout, count: number): void {
+		const { strict, architecture } = this.#context
+		const { epsilon } = architecture
+		const { keys, values, head } = this.#delta
+		const channels = computeChannels(this.#delta)
+		const stride = computeDeltaProjection(this.#delta)
+		const inner = values * head
+		const start = this.#layout.activations + this.#layout.projected
+		const view = this.#view
+		this.#executor.convolve({ layer, weight: block.taps, count })
+		const biases = block.bias / 4
+		const factors = block.decay / 4
+		for (let token = 0; token < count; token += 1) {
+			const row = start + token * stride
+			writeUnitRows(view, row, 2 * keys, head, epsilon)
+			const betas = row + channels + inner
+			const alphas = betas + values
+			for (let index = 0; index < values; index += 1) {
+				view[betas + index] = computeSigmoid(view[betas + index] ?? 0, strict)
+				view[alphas + index] = computeDecay(
+					view[alphas + index] ?? 0,
+					view[biases + index] ?? 0,
+					view[factors + index] ?? 0,
+					strict,
+				)
+			}
+		}
+		this.#executor.recur({ layer, count })
+	}
+
+	// Gives the element offset of a delta block's kept projection rows in the round region.
+	#kept(layer: number): number {
+		const rank = this.#ranks.get(layer) ?? 0
+		const { projections, rows } = this.#round
+		return projections / 4 + rank * rows * computeDeltaProjection(this.#delta)
+	}
+
+	// Refuses a kept row count past the round's rows, or a memory that ends before the round region.
+	#check(count: number): void {
+		const { rows, length } = this.#round
+		const bytes = this.#context.memory.buffer.byteLength
+		if (!Number.isInteger(count) || count < 0 || count > rows || bytes < length) {
+			throw new LearnError(
+				`A delta block keeps 0 to ${rows} rows in a round region ending at byte ${length}; it was asked for ${count} in a memory of ${bytes} bytes.`,
+				{ code: 'ARGUMENT', context: { count, rows, bytes, length } },
+			)
+		}
 	}
 
 	// Reads one block's weights and cache, refusing a block that runs another mixer.

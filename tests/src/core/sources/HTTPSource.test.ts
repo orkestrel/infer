@@ -1,4 +1,4 @@
-import { HTTPSource, readGGUF, readGGUFHeader, readGGUFTensor } from '@src/core'
+import { HTTPSource, PIECE_LIMIT, readGGUF, readGGUFHeader, readGGUFTensor } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { buildHandGGUF, createRangeFetch, HAND_FILE } from '../../../setup.js'
 
@@ -16,6 +16,44 @@ describe('HTTPSource', () => {
 			'bytes=10-13',
 			'bytes=63-63',
 		])
+	})
+
+	it('reads a long range one range request per piece, in order, into one array', async () => {
+		const fixture = createRangeFetch(bytes)
+		const source = new HTTPSource(url, { size: bytes.length, fetch: fixture.fetch, piece: 3 })
+		expect(Array.from(await source.read(10, 8))).toStrictEqual([10, 11, 12, 13, 14, 15, 16, 17])
+		expect(Array.from(await source.read(20, 3))).toStrictEqual([20, 21, 22])
+		expect(fixture.recorder.calls.map(([range]) => range)).toStrictEqual([
+			'bytes=10-12',
+			'bytes=13-15',
+			'bytes=16-17',
+			'bytes=20-22',
+		])
+	})
+
+	it('refuses a long read whose piece the server answers short with SOURCE, naming the piece', async () => {
+		const source = new HTTPSource(url, {
+			size: 64,
+			fetch: createRangeFetch(bytes, { truncate: 1 }).fetch,
+			piece: 4,
+		})
+		await expect(source.read(4, 8)).rejects.toMatchObject({
+			code: 'SOURCE',
+			context: { offset: 4, length: 4 },
+		})
+	})
+
+	it('refuses a piece that is not an integer from 1 to PIECE_LIMIT with ARGUMENT', () => {
+		expect(new HTTPSource(url, { size: 64, piece: PIECE_LIMIT }).size).toBe(64)
+		for (const piece of [0, 1.5, PIECE_LIMIT + 1]) {
+			expect(() => new HTTPSource(url, { size: 64, piece })).toThrow(
+				expect.objectContaining({
+					code: 'ARGUMENT',
+					context: { piece },
+					message: `An HTTP source takes a piece from 1 to ${PIECE_LIMIT} bytes; it received ${String(piece)}.`,
+				}),
+			)
+		}
 	})
 
 	it('reads a GGUF header and a tensor over ranges', async () => {

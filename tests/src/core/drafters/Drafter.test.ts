@@ -1,0 +1,192 @@
+import { requireValue } from '@orkestrel/test'
+import { createBackbone, createDrafter, Drafter, MemorySource, SerialExecutor } from '@src/core'
+import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
+import {
+	buildDrafterStates,
+	buildTinyDrafterFile,
+	buildTinyHybridBase,
+	computeDrafterReference,
+	createRecordingExecutor,
+	TINY_HYBRID_ARCHITECTURE,
+	TINY_HYBRID_LIMIT,
+} from '../../../setup.js'
+
+const TOKENS: readonly number[] = [72, 101, 108, 108, 111, 33, 7]
+
+describe('Drafter', () => {
+	const held: { draft?: Uint8Array<ArrayBuffer>; base?: Uint8Array<ArrayBuffer> } = {}
+	beforeAll(() => {
+		held.draft = buildTinyDrafterFile()
+		held.base = buildTinyHybridBase()
+	})
+
+	it('proposes the greedy tokens of the reference forward in the strict and the fast mode, at 1, 2, and 4 tokens', async () => {
+		const draft = requireValue(held.draft, 'the draft file')
+		const { dimension } = TINY_HYBRID_ARCHITECTURE
+		for (const strict of [true, false]) {
+			const backbone = await createBackbone(new MemorySource(requireValue(held.base, 'the base')), {
+				executor: new SerialExecutor(),
+				strict,
+				limit: TINY_HYBRID_LIMIT,
+			})
+			onTestFinished(() => backbone.destroy())
+			for (const count of [1, 2, 4]) {
+				const drafter = await createDrafter(new MemorySource(draft), {
+					backbone,
+					executor: new SerialExecutor(),
+					count,
+				})
+				onTestFinished(() => drafter.destroy())
+				for (const seed of [5, 6]) {
+					const states = buildDrafterStates(TOKENS.length - 1, dimension, seed)
+					const proposals = await drafter.propose(TOKENS, states)
+					expect(proposals).toStrictEqual(
+						computeDrafterReference(draft, TOKENS, states, count, strict),
+					)
+					expect(proposals).toHaveLength(count)
+				}
+			}
+		}
+	})
+
+	it('reads the target states: zero states and drawn states each give their own reference proposals', async () => {
+		const draft = requireValue(held.draft, 'the draft file')
+		const backbone = await createBackbone(new MemorySource(requireValue(held.base, 'the base')), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: TINY_HYBRID_LIMIT,
+		})
+		onTestFinished(() => backbone.destroy())
+		const drafter = await createDrafter(new MemorySource(draft), {
+			backbone,
+			executor: new SerialExecutor(),
+			count: 4,
+		})
+		onTestFinished(() => drafter.destroy())
+		const { dimension } = TINY_HYBRID_ARCHITECTURE
+		const zeros = Array.from({ length: TOKENS.length - 1 }, () => new Float32Array(dimension))
+		const drawn = buildDrafterStates(TOKENS.length - 1, dimension, 11)
+		const plain = await drafter.propose(TOKENS, zeros)
+		const read = await drafter.propose(TOKENS, drawn)
+		expect(plain).toStrictEqual(computeDrafterReference(draft, TOKENS, zeros, 4, true))
+		expect(read).toStrictEqual(computeDrafterReference(draft, TOKENS, drawn, 4, true))
+		expect(read).not.toStrictEqual(plain)
+	})
+
+	it('proposes what a fresh drafter proposes after a shorter, a longer, a divergent, and the same sequence', async () => {
+		const draft = requireValue(held.draft, 'the draft file')
+		const backbone = await createBackbone(new MemorySource(requireValue(held.base, 'the base')), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: TINY_HYBRID_LIMIT,
+		})
+		onTestFinished(() => backbone.destroy())
+		const states = buildDrafterStates(TOKENS.length + 1, TINY_HYBRID_ARCHITECTURE.dimension, 3)
+		const fresh = await createDrafter(new MemorySource(draft), {
+			backbone,
+			executor: new SerialExecutor(),
+		})
+		onTestFinished(() => fresh.destroy())
+		const expected = await fresh.propose(TOKENS, states.slice(0, TOKENS.length - 1))
+		const used = await createDrafter(new MemorySource(draft), {
+			backbone,
+			executor: new SerialExecutor(),
+		})
+		onTestFinished(() => used.destroy())
+		for (const tokens of [TOKENS.slice(0, 3), [...TOKENS, 9, 9], [1, 2, 3, 4], TOKENS, TOKENS]) {
+			expect(await used.propose(tokens, states.slice(0, tokens.length - 1))).toHaveLength(2)
+		}
+		expect(await used.propose(TOKENS, states.slice(0, TOKENS.length - 1))).toStrictEqual(expected)
+	})
+
+	it('forwards only the rows its cache lacks, then one row per further proposal', async () => {
+		const draft = requireValue(held.draft, 'the draft file')
+		const backbone = await createBackbone(new MemorySource(requireValue(held.base, 'the base')), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: TINY_HYBRID_LIMIT,
+		})
+		onTestFinished(() => backbone.destroy())
+		const recording = createRecordingExecutor(new SerialExecutor())
+		const drafter = await createDrafter(new MemorySource(draft), {
+			backbone,
+			executor: recording.executor,
+			count: 3,
+		})
+		onTestFinished(() => drafter.destroy())
+		const states = buildDrafterStates(TOKENS.length, TINY_HYBRID_ARCHITECTURE.dimension, 4)
+		await drafter.propose(TOKENS, states.slice(0, -1))
+		const before = recording.multiplies.count
+		const gated = recording.gates.count
+		await drafter.propose([...TOKENS, 9], states)
+		expect(recording.multiplies.calls.slice(0, 1).map(([command]) => command.count)).toStrictEqual([
+			TOKENS.length,
+		])
+		expect(
+			recording.multiplies.calls.slice(before).filter(([command]) => command.count !== 1),
+		).toStrictEqual([])
+		expect(recording.gates.calls.slice(gated).map(([command]) => command.count)).toStrictEqual([
+			1, 1, 1,
+		])
+	})
+
+	it('refuses tokens and states it cannot read with ARGUMENT, naming each count', async () => {
+		const draft = requireValue(held.draft, 'the draft file')
+		const backbone = await createBackbone(new MemorySource(requireValue(held.base, 'the base')), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: TINY_HYBRID_LIMIT,
+		})
+		onTestFinished(() => backbone.destroy())
+		const drafter = await createDrafter(new MemorySource(draft), {
+			backbone,
+			executor: new SerialExecutor(),
+			count: 2,
+		})
+		onTestFinished(() => drafter.destroy())
+		const { dimension } = TINY_HYBRID_ARCHITECTURE
+		const wide = buildDrafterStates(TINY_HYBRID_LIMIT, dimension, 1)
+		const full = Array.from({ length: TINY_HYBRID_LIMIT }, () => 1)
+		for (const [tokens, states, context] of [
+			[[], [], { tokens: 0 }],
+			[[1, 2], [], { states: 0 }],
+			[[1, 2], wide.slice(0, 2), { states: 2 }],
+			[[1, 264], wide.slice(0, 1), { index: 1 }],
+			[[1, 2], [new Float32Array(dimension - 1)], { narrow: 0 }],
+			[full, wide.slice(0, TINY_HYBRID_LIMIT - 1), { tokens: TINY_HYBRID_LIMIT }],
+		] as const) {
+			await expect(drafter.propose(tokens, states)).rejects.toMatchObject({
+				code: 'ARGUMENT',
+				context,
+			})
+		}
+		const longest = full.slice(1)
+		expect(await drafter.propose(longest, wide.slice(0, longest.length - 1))).toHaveLength(2)
+	})
+
+	it('rejects an aborted proposal with ABORT and every call after destroy with DESTROYED, and holds its digests and count', async () => {
+		const draft = requireValue(held.draft, 'the draft file')
+		const backbone = await createBackbone(new MemorySource(requireValue(held.base, 'the base')), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: TINY_HYBRID_LIMIT,
+		})
+		onTestFinished(() => backbone.destroy())
+		const drafter = await createDrafter(new MemorySource(draft), {
+			backbone,
+			executor: new SerialExecutor(),
+			count: 2,
+		})
+		expect(drafter).toBeInstanceOf(Drafter)
+		expect([drafter.base, drafter.count]).toStrictEqual([backbone.digest, 2])
+		expect(drafter.digest).toMatch(/^[0-9a-f]{64}$/u)
+		expect(drafter.digest).not.toBe(backbone.digest)
+		await expect(
+			drafter.propose([1], [], AbortSignal.abort(new Error('stop'))),
+		).rejects.toMatchObject({ code: 'ABORT' })
+		expect(await drafter.propose([1], [])).toHaveLength(2)
+		await drafter.destroy()
+		await drafter.destroy()
+		await expect(drafter.propose([1], [])).rejects.toMatchObject({ code: 'DESTROYED' })
+	})
+})

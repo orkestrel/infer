@@ -8,6 +8,7 @@ import type {
 	RecurCommand,
 	ThreadContext,
 	ThreadHostInterface,
+	VisionContext,
 } from '../types.js'
 import {
 	CONTROL_SLOTS,
@@ -28,6 +29,7 @@ import {
 	checkIsolation,
 	checkSignal,
 	checkStart,
+	checkVisionCommand,
 	computeShare,
 	renderMultiplyExport,
 	requireKernel,
@@ -52,7 +54,10 @@ import { Kernel } from '../kernels/Kernel.js'
  * TypeScript reference kernels on the calling thread and starts no worker. Construction refuses a
  * host without `SharedArrayBuffer` with the `HOST` code, and `start` refuses a compiled module over
  * an unshared memory with the `ARGUMENT` code. A second `start` throws with the `ARGUMENT` code;
- * after a failed start, destroy the executor.
+ * after a failed start, destroy the executor. Started on a vision encoder's `VisionContext`, its
+ * workers run `KERNEL_PROGRAM` over the encoder's memory, it runs `multiply` alone, and the other
+ * four throw with the `ARGUMENT` code. Each executor owns its host and its memory, so a backbone's
+ * executor and an encoder's run side by side in one process, each over its own workers.
  *
  * @example
  * ```ts
@@ -90,10 +95,10 @@ export class ThreadExecutor implements ExecutorInterface {
 	/**
 	 * Starts the host's workers over a context's memory and kernel.
 	 *
-	 * @param context - The memory, kernel, mode, and shape to run
+	 * @param context - The memory, kernel, mode, and shape to run: a decoder's, or a vision encoder's
 	 * @param signal - Cancels the start; it then rejects with the `ABORT` code
 	 */
-	async start(context: ExecutorContext, signal?: AbortSignal): Promise<void> {
+	async start(context: ExecutorContext | VisionContext, signal?: AbortSignal): Promise<void> {
 		checkStart(this.#destroyed, this.#kernel !== undefined, 'The executor')
 		checkSignal(signal, 'The executor start')
 		if (context.module !== undefined && !(context.memory.buffer instanceof SharedArrayBuffer)) {
@@ -138,10 +143,12 @@ export class ThreadExecutor implements ExecutorInterface {
 	 */
 	attend(command: AttendCommand): void {
 		const kernel = requireKernel(this.#kernel, this.#destroyed)
-		const total = command.count * kernel.context.architecture.queries
-		if (kernel.context.module === undefined) kernel.attend(command, 0, total)
+		const { context } = kernel
+		checkVisionCommand(context, 'attend')
+		const total = command.count * context.architecture.queries
+		if (context.module === undefined) kernel.attend(command, 0, total)
 		else {
-			this.#dispatch(THREAD_OPCODES.attend, buildAttendArguments(kernel.context, command), total, 1)
+			this.#dispatch(THREAD_OPCODES.attend, buildAttendArguments(context, command), total, 1)
 		}
 	}
 
@@ -152,12 +159,14 @@ export class ThreadExecutor implements ExecutorInterface {
 	 */
 	gate(command: GateCommand): void {
 		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		const { context } = kernel
+		checkVisionCommand(context, 'gate')
 		const total = command.count * command.width
-		if (kernel.context.module === undefined) kernel.gate(command, 0, total)
+		if (context.module === undefined) kernel.gate(command, 0, total)
 		else {
 			this.#dispatch(
 				THREAD_OPCODES.gate,
-				buildGateArguments(kernel.context, command),
+				buildGateArguments(context, command),
 				total,
 				MEMORY_ALIGNMENT,
 			)
@@ -172,9 +181,11 @@ export class ThreadExecutor implements ExecutorInterface {
 	 */
 	convolve(command: ConvolveCommand): void {
 		const kernel = requireKernel(this.#kernel, this.#destroyed)
-		const values = buildConvolveArguments(kernel.context, command)
+		const { context } = kernel
+		checkVisionCommand(context, 'convolve')
+		const values = buildConvolveArguments(context, command)
 		const [, , , , channels] = values
-		if (kernel.context.module === undefined) kernel.convolve(command, 0, channels)
+		if (context.module === undefined) kernel.convolve(command, 0, channels)
 		else this.#dispatch(THREAD_OPCODES.convolve, values, channels, MEMORY_ALIGNMENT)
 	}
 
@@ -186,9 +197,11 @@ export class ThreadExecutor implements ExecutorInterface {
 	 */
 	recur(command: RecurCommand): void {
 		const kernel = requireKernel(this.#kernel, this.#destroyed)
-		const values = buildRecurArguments(kernel.context, command)
+		const { context } = kernel
+		checkVisionCommand(context, 'recur')
+		const values = buildRecurArguments(context, command)
 		const [, , , , , heads] = values
-		if (kernel.context.module === undefined) kernel.recur(command, 0, heads)
+		if (context.module === undefined) kernel.recur(command, 0, heads)
 		else this.#dispatch(THREAD_OPCODES.recur, values, heads, 1)
 	}
 

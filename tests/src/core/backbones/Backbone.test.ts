@@ -1,12 +1,14 @@
-import type { BackboneInterface, GenerationResult } from '@src/core'
+import type { BackboneInterface, GenerationResult, ImageEmbedding, SequenceEntry } from '@src/core'
 import { captureError, requireValue } from '@orkestrel/test'
 import {
 	Backbone,
 	checkContext,
 	computeMemoryLayout,
 	computeMemoryLength,
+	readEmbeddingRow,
 	digestBytes,
 	createBackbone,
+	createDrafter,
 	computeTopK,
 	createSampler,
 	createThreadExecutor,
@@ -17,8 +19,16 @@ import {
 	SerialExecutor,
 	yieldTurn,
 } from '@src/core'
-import { describe, expect, it, onTestFinished } from 'vitest'
+import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
+	buildTinyDrafterFile,
+	collectDrafterGeneration,
+	createScriptedDrafter,
+	buildRotaryHybridBase,
+	buildSequenceImage,
+	createRoundOptions,
+	readRegion,
+	ROTARY_HYBRID_SECTIONS,
 	buildConfigJSON,
 	buildFixtureEntries,
 	buildFixtureOutput,
@@ -667,8 +677,8 @@ describe('Backbone', () => {
 		const [admitted, reason] = await collectGeneration(backbone.generate([1, 2, 3, 4, 5]))
 		expect([admitted.length, reason]).toStrictEqual([1, 'context'])
 		for (const [tokens, limit, context] of [
-			[[], undefined, { tokens: 0 }],
-			[[1, 2, 3, 4, 5, 6], undefined, { tokens: 6 }],
+			[[], undefined, { rows: 0 }],
+			[[1, 2, 3, 4, 5, 6], undefined, { rows: 6 }],
 			[[1, 266], undefined, { index: 1 }],
 			[[-1], undefined, { index: 0 }],
 			[[1.5], undefined, { index: 0 }],
@@ -677,7 +687,7 @@ describe('Backbone', () => {
 			[[1], -1, { limit: -1 }],
 			[[1], 1.5, { limit: 1.5 }],
 			[[1], Number.POSITIVE_INFINITY, { limit: Number.POSITIVE_INFINITY }],
-			[[], 0, { tokens: 0, limit: 0 }],
+			[[], 0, { rows: 0, limit: 0 }],
 		] as const) {
 			const generation = backbone.generate(tokens, limit === undefined ? {} : { limit })
 			await expect(generation.next()).rejects.toMatchObject({ code: 'ARGUMENT', context })
@@ -997,5 +1007,488 @@ describe('Backbone', () => {
 		await backbone.destroy()
 		await expect(generation.next()).rejects.toMatchObject({ code: 'DESTROYED' })
 		await expect(backbone.generate([1]).next()).rejects.toMatchObject({ code: 'DESTROYED' })
+	})
+
+	describe('predict()', () => {
+		const held: { rotary?: Uint8Array<ArrayBuffer>; image?: ImageEmbedding } = {}
+		beforeAll(async () => {
+			held.rotary = buildRotaryHybridBase()
+			held.image = await buildSequenceImage(2, 2, TINY_HYBRID_ARCHITECTURE.dimension, 3)
+		})
+
+		it('gives a token-only sequence the bits it gives on the same base without rotary sections', async () => {
+			const rotary = requireValue(held.rotary, 'the rotary base')
+			const backbone = new Backbone(await createBackboneOptions(rotary, TINY_HYBRID_LIMIT))
+			onTestFinished(() => backbone.destroy())
+			expect(backbone.architecture.sections).toStrictEqual(ROTARY_HYBRID_SECTIONS)
+			for (const tokens of HYBRID_SEQUENCES) {
+				expect(
+					matchesBits(
+						await backbone.predict(tokens),
+						await predictCold(HYBRID, tokens, TINY_HYBRID_LIMIT),
+					),
+				).toBe(true)
+			}
+		})
+
+		it('reads a one-token image as the token whose embedding row it holds, bit for bit', async () => {
+			const rotary = requireValue(held.rotary, 'the rotary base')
+			const options = await createBackboneOptions(rotary, TINY_HYBRID_LIMIT)
+			const backbone = new Backbone(options)
+			onTestFinished(() => backbone.destroy())
+			const { dimension } = TINY_HYBRID_ARCHITECTURE
+			const row = readEmbeddingRow(
+				options.context.memory,
+				options.weights.embedding,
+				dimension,
+				101,
+			)
+			const image: ImageEmbedding = {
+				grid: { width: 16, height: 16, columns: 1, rows: 1 },
+				values: row,
+				digest: await digestBytes(new Uint8Array(row.buffer)),
+			}
+			expect(
+				matchesBits(
+					await backbone.predict([72, image, 108]),
+					await predictCold(rotary, [72, 101, 108], TINY_HYBRID_LIMIT),
+				),
+			).toBe(true)
+		})
+
+		it("turns an image's rows by their grid: a 2 × 2 image reads apart from its rows as four one-token images and as a 4 × 1 grid", async () => {
+			const rotary = requireValue(held.rotary, 'the rotary base')
+			const image = requireValue(held.image, 'the image')
+			const { dimension } = TINY_HYBRID_ARCHITECTURE
+			const singles = await Promise.all(
+				[0, 1, 2, 3].map((row) =>
+					buildSequenceImage(1, 1, dimension, 0).then((single): ImageEmbedding => ({
+						...single,
+						values: image.values.slice(row * dimension, (row + 1) * dimension),
+						digest: `${image.digest.slice(0, 63)}${row}`,
+					})),
+				),
+			)
+			const wide: ImageEmbedding = { ...image, grid: { ...image.grid, columns: 4, rows: 1 } }
+			const sequences: ReadonlyArray<readonly SequenceEntry[]> = [
+				[72, image, 101],
+				[72, ...singles, 101],
+				[72, wide, 101],
+			]
+			const readings = await Promise.all(
+				sequences.map(async (sequence) => {
+					const backbone = new Backbone(await createBackboneOptions(rotary, TINY_HYBRID_LIMIT))
+					onTestFinished(() => backbone.destroy())
+					return backbone.predict(sequence)
+				}),
+			)
+			const [grid, split, flat] = readings.map((reading) => requireValue(reading, 'a reading'))
+			expect(readings.every((reading) => reading.every(Number.isFinite))).toBe(true)
+			expect(matchesBits(requireValue(grid, 'grid'), requireValue(split, 'split'))).toBe(false)
+			expect(matchesBits(requireValue(grid, 'grid'), requireValue(flat, 'flat'))).toBe(false)
+			expect(matchesBits(requireValue(split, 'split'), requireValue(flat, 'flat'))).toBe(false)
+		})
+
+		it('reuses the cache past an image of the digest and grid it holds, and runs cold past another image', async () => {
+			const rotary = requireValue(held.rotary, 'the rotary base')
+			const image = requireValue(held.image, 'the image')
+			const other = await buildSequenceImage(2, 2, TINY_HYBRID_ARCHITECTURE.dimension, 4)
+			const options = await createBackboneOptions(rotary, TINY_HYBRID_LIMIT)
+			const recording = createRecordingExecutor(options.executor)
+			const backbone = new Backbone({ ...options, executor: recording.executor })
+			onTestFinished(() => backbone.destroy())
+			const counts: Array<number | undefined> = []
+			const readings: Float32Array[] = []
+			for (const sequence of [
+				[72, image, 101],
+				[72, image, 101, 108],
+				[72, other, 101, 108],
+			]) {
+				const before = recording.multiplies.count
+				readings.push(await backbone.predict(sequence))
+				counts.push(recording.multiplies.calls[before]?.[0].count)
+			}
+			expect(counts).toStrictEqual([6, 1, 7])
+			const fresh = new Backbone(await createBackboneOptions(rotary, TINY_HYBRID_LIMIT))
+			onTestFinished(() => fresh.destroy())
+			expect(
+				matchesBits(
+					requireValue(readings[1], 'the extension'),
+					await fresh.predict([72, image, 101, 108]),
+				),
+			).toBe(true)
+		})
+
+		it('refuses an image on a base without rotary sections, one of another width or an empty grid, a sequence ending with an image, and one past the limit, with ARGUMENT', async () => {
+			const rotary = requireValue(held.rotary, 'the rotary base')
+			const image = requireValue(held.image, 'the image')
+			const backbone = new Backbone(await createBackboneOptions(rotary, TINY_HYBRID_LIMIT))
+			onTestFinished(() => backbone.destroy())
+			const plain = new Backbone(await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT))
+			onTestFinished(() => plain.destroy())
+			const narrow: ImageEmbedding = { ...image, values: image.values.slice(1) }
+			const empty: ImageEmbedding = { ...image, grid: { ...image.grid, columns: 0 } }
+			const large = await buildSequenceImage(5, 5, TINY_HYBRID_ARCHITECTURE.dimension, 5)
+			await expect(plain.predict([72, image, 101])).rejects.toMatchObject({
+				code: 'ARGUMENT',
+				context: { index: 1 },
+			})
+			for (const sequence of [[72, narrow, 101], [72, empty, 101], [72, image], [large]]) {
+				await expect(backbone.predict(sequence)).rejects.toMatchObject({ code: 'ARGUMENT' })
+			}
+		})
+	})
+
+	describe('verify()', () => {
+		const prompt: readonly number[] = [72, 101, 108]
+		const round: readonly number[] = [108, 111, 32]
+
+		it('gives each of the last rows the logits a one-token predict gives at that row, bit for bit, on a hybrid and an attention base', async () => {
+			for (const base of [HYBRID, BASE]) {
+				const backbone = new Backbone(await createRoundOptions(base, 16))
+				onTestFinished(() => backbone.destroy())
+				const result = await backbone.verify([...prompt, ...round], 3)
+				const expected = await Promise.all(
+					[1, 2, 3].map((count) => predictCold(base, [...prompt, ...round.slice(0, count)], 16)),
+				)
+				expect(
+					result.logits.map((row, index) => matchesBits(row, expected[index] ?? row)),
+				).toStrictEqual([true, true, true])
+				expect(
+					matchesBits(requireValue(result.logits[0], 'row 0'), requireValue(expected[1], 'row 1')),
+				).toBe(false)
+			}
+		})
+
+		it('gives each of the last rows the final state a one-row round gives at that row, bit for bit', async () => {
+			const backbone = new Backbone(await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT))
+			onTestFinished(() => backbone.destroy())
+			const result = await backbone.verify([...prompt, ...round], 3)
+			const singles = await Promise.all(
+				[1, 2, 3].map(async (count) => {
+					const single = new Backbone(await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT))
+					onTestFinished(() => single.destroy())
+					const reading = await single.verify([...prompt, ...round.slice(0, count)], 1)
+					return requireValue(reading.states[0], 'the state')
+				}),
+			)
+			expect(
+				result.states.map((row, index) => matchesBits(row, singles[index] ?? row)),
+			).toStrictEqual([true, true, true])
+			expect(result.states.map((row) => row.length)).toStrictEqual([32, 32, 32])
+			expect(
+				matchesBits(requireValue(singles[0], 'row 0'), requireValue(singles[1], 'row 1')),
+			).toBe(false)
+		})
+
+		it('returns the delta blocks to the kept rows after a round, forwarding the replacement alone, to the bits of a backbone that never ran the rejected rows', async () => {
+			const { values, head } = requireValue(TINY_HYBRID_ARCHITECTURE.delta, 'the delta blocks')
+			const layout = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, TINY_HYBRID_LIMIT)
+			const deltas = layout.blocks.flatMap((block) => (block.mixer === 'delta' ? [block] : []))
+			const keeps: ReadonlyArray<readonly number[]> = [
+				[...prompt, 9],
+				[...prompt, 108, 200],
+				[...prompt, 108, 111, 7],
+			]
+			for (const kept of keeps) {
+				const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+				const recording = createRecordingExecutor(options.executor)
+				const backbone = new Backbone({ ...options, executor: recording.executor })
+				onTestFinished(() => backbone.destroy())
+				await backbone.verify([...prompt, ...round], 3)
+				const before = recording.multiplies.count
+				const logits = await backbone.predict(kept)
+				const never = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+				const clean = new Backbone(never)
+				onTestFinished(() => clean.destroy())
+				await clean.predict(kept.slice(0, -1))
+				const expected = await clean.predict(kept)
+				const states = [options, never].map(({ context }) =>
+					deltas.map((cache) =>
+						readRegion(
+							context.memory,
+							cache.window,
+							cache.matrix + values * head * head - cache.window,
+						),
+					),
+				)
+				expect(recording.multiplies.calls[before]?.[0].count).toBe(1)
+				expect(matchesBits(logits, expected)).toBe(true)
+				expect(
+					(states[0] ?? []).map((state, index) => matchesBits(state, states[1]?.[index] ?? state)),
+				).toStrictEqual([true, true, true])
+			}
+		})
+
+		it('runs cold after a round when a sequence leaves the list before its rows, or after a call between', async () => {
+			const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+			const recording = createRecordingExecutor(options.executor)
+			const backbone = new Backbone({ ...options, executor: recording.executor })
+			onTestFinished(() => backbone.destroy())
+			const counts: Array<number | undefined> = []
+			const readings: Float32Array[] = []
+			await backbone.verify([...prompt, ...round], 3)
+			const short = [72, 9]
+			const before = recording.multiplies.count
+			readings.push(await backbone.predict(short))
+			counts.push(recording.multiplies.calls[before]?.[0].count)
+			await backbone.verify([...prompt, ...round], 3)
+			await backbone.predict([...prompt, ...round, 5])
+			const branched = [...prompt, 108, 200]
+			const after = recording.multiplies.count
+			readings.push(await backbone.predict(branched))
+			counts.push(recording.multiplies.calls[after]?.[0].count)
+			expect(counts).toStrictEqual([2, 5])
+			expect(
+				matchesBits(
+					requireValue(readings[0], 'the short reading'),
+					await predictCold(HYBRID, short, TINY_HYBRID_LIMIT),
+				),
+			).toBe(true)
+			expect(
+				matchesBits(
+					requireValue(readings[1], 'the branched reading'),
+					await predictCold(HYBRID, branched, TINY_HYBRID_LIMIT),
+				),
+			).toBe(true)
+		})
+
+		it('rejects an aborted round with ABORT and leaves the next predict at the bits of a fresh backbone', async () => {
+			const controller = new AbortController()
+			const held = { at: 0 }
+			const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+			const recording = createRecordingExecutor(options.executor, (count) => {
+				if (count === held.at) controller.abort()
+			})
+			const backbone = new Backbone({ ...options, executor: recording.executor })
+			onTestFinished(() => backbone.destroy())
+			await backbone.predict(prompt)
+			held.at = recording.multiplies.count + 2
+			await expect(
+				backbone.verify([...prompt, ...round], 3, controller.signal),
+			).rejects.toMatchObject({
+				code: 'ABORT',
+			})
+			await expect(
+				backbone.verify([...prompt, ...round], 3, AbortSignal.abort()),
+			).rejects.toMatchObject({ code: 'ABORT' })
+			const sequence = [...prompt, 108, 200]
+			expect(
+				matchesBits(
+					await backbone.predict(sequence),
+					await predictCold(HYBRID, sequence, TINY_HYBRID_LIMIT),
+				),
+			).toBe(true)
+		})
+
+		it('refuses a count outside 1 to ROUND_ROWS, an image among the checked rows, and a memory that ends before the round, with ARGUMENT, and an untied base with FORMAT', async () => {
+			const options = await createRoundOptions(buildRotaryHybridBase(), TINY_HYBRID_LIMIT)
+			const backbone = new Backbone(options)
+			onTestFinished(() => backbone.destroy())
+			const image = await buildSequenceImage(1, 2, TINY_HYBRID_ARCHITECTURE.dimension, 6)
+			for (const count of [0, 4, 1.5, Number.NaN]) {
+				await expect(backbone.verify([...prompt, ...round], count)).rejects.toMatchObject({
+					code: 'ARGUMENT',
+					context: { count },
+				})
+			}
+			await expect(backbone.verify([72, image, 101], 2)).rejects.toMatchObject({
+				code: 'ARGUMENT',
+			})
+			const bytes = options.context.memory.buffer.byteLength
+			const short = new Backbone({ ...options, weights: { ...options.weights, length: bytes } })
+			await expect(short.verify([...prompt, ...round], 3)).rejects.toMatchObject({
+				code: 'ARGUMENT',
+				context: { bytes },
+			})
+			const untied = new Backbone({ ...options, tied: false })
+			await expect(untied.verify([...prompt, ...round], 3)).rejects.toMatchObject({
+				code: 'FORMAT',
+			})
+		})
+	})
+
+	describe('generate()', () => {
+		const prompt: readonly number[] = [72, 101, 108, 108, 111]
+		const held: { draft?: Uint8Array<ArrayBuffer>; rotary?: Uint8Array<ArrayBuffer> } = {}
+		beforeAll(() => {
+			held.draft = buildTinyDrafterFile()
+			held.rotary = buildRotaryHybridBase()
+		})
+
+		it('yields the tokens and reason of a generation without the drafter, at 1, 2, and 4 proposals a step, in the strict and the fast mode', async () => {
+			const draft = requireValue(held.draft, 'the draft file')
+			for (const strict of [true, false]) {
+				const alone = await createBackbone(new MemorySource(HYBRID), {
+					executor: new SerialExecutor(),
+					strict,
+					limit: TINY_HYBRID_LIMIT,
+				})
+				onTestFinished(() => alone.destroy())
+				const [tokens, result] = await collectDrafterGeneration(alone.generate(prompt))
+				const [capped] = await collectDrafterGeneration(alone.generate(prompt, { limit: 7 }))
+				expect(result).toStrictEqual({ reason: 'context' })
+				for (const count of [1, 2, 4]) {
+					const backbone = await createBackbone(new MemorySource(HYBRID), {
+						executor: new SerialExecutor(),
+						strict,
+						limit: TINY_HYBRID_LIMIT,
+					})
+					onTestFinished(() => backbone.destroy())
+					const drafter = await createDrafter(new MemorySource(draft), {
+						backbone,
+						executor: new SerialExecutor(),
+						count,
+					})
+					onTestFinished(() => drafter.destroy())
+					const [drafted, ended] = await collectDrafterGeneration(
+						backbone.generate(prompt, { drafter }),
+					)
+					expect([drafted, ended.reason]).toStrictEqual([tokens, 'context'])
+					expect(ended.drafter?.generated).toBeGreaterThan(0)
+					const [cut, stopped] = await collectDrafterGeneration(
+						backbone.generate(prompt, { drafter, limit: 7 }),
+					)
+					expect([cut, stopped.reason]).toStrictEqual([capped, 'limit'])
+				}
+			}
+		})
+
+		it('keeps every proposal of a drafter that proposes the continuation, none of one that proposes another, and some of one that errs every third token, yielding the same tokens', async () => {
+			for (const strict of [true, false]) {
+				const alone = await createBackbone(new MemorySource(HYBRID), {
+					executor: new SerialExecutor(),
+					strict,
+					limit: TINY_HYBRID_LIMIT,
+				})
+				onTestFinished(() => alone.destroy())
+				const [tokens] = await collectDrafterGeneration(alone.generate(prompt))
+				const backbone = await createBackbone(new MemorySource(HYBRID), {
+					executor: new SerialExecutor(),
+					strict,
+					limit: TINY_HYBRID_LIMIT,
+				})
+				onTestFinished(() => backbone.destroy())
+				const scripts = [
+					[...prompt, ...tokens],
+					[...prompt, ...tokens.map((token) => (token + 1) % 264)],
+					[
+						...prompt,
+						...tokens.map((token, index) => (index % 3 === 2 ? (token + 1) % 264 : token)),
+					],
+				]
+				const [right, wrong, partial] = await Promise.all(
+					scripts.map(async (script) => {
+						const { drafter } = createScriptedDrafter(backbone.digest, 4, script)
+						const [drafted, result] = await collectDrafterGeneration(
+							backbone.generate(prompt, { drafter }),
+						)
+						expect(drafted).toStrictEqual(tokens)
+						return requireValue(result.drafter, 'the drafter counts')
+					}),
+				)
+				expect(right?.accepted).toBe(right?.generated)
+				expect(right?.generated).toBeGreaterThan(0)
+				expect(wrong).toMatchObject({ accepted: 0 })
+				expect(wrong?.generated).toBeGreaterThan(0)
+				expect(partial?.accepted).toBeGreaterThan(0)
+				expect(partial?.accepted).toBeLessThan(partial?.generated ?? 0)
+			}
+		})
+
+		it('draws each position with the sampler in turn, so a seeded generation yields the same tokens with and without a drafter', async () => {
+			const draft = requireValue(held.draft, 'the draft file')
+			const backbone = await createBackbone(new MemorySource(HYBRID), {
+				executor: new SerialExecutor(),
+				strict: true,
+				limit: TINY_HYBRID_LIMIT,
+			})
+			onTestFinished(() => backbone.destroy())
+			const sampler = { temperature: 0.9, topK: 40, seed: 7 }
+			const [tokens] = await collectDrafterGeneration(
+				backbone.generate(prompt, { sampler: createSampler(sampler) }),
+			)
+			const { drafter: scripted } = createScriptedDrafter(backbone.digest, 2, [
+				...prompt,
+				...tokens,
+			])
+			const drafter = await createDrafter(new MemorySource(draft), {
+				backbone,
+				executor: new SerialExecutor(),
+				count: 2,
+			})
+			onTestFinished(() => drafter.destroy())
+			for (const proposer of [scripted, drafter]) {
+				const [drafted] = await collectDrafterGeneration(
+					backbone.generate(prompt, { sampler: createSampler(sampler), drafter: proposer }),
+				)
+				expect(drafted).toStrictEqual(tokens)
+			}
+			expect(tokens.length).toBeGreaterThan(4)
+		})
+
+		it('hands the drafter the whole sequence and one state per position but the last, from the prompt and its first draw on', async () => {
+			const backbone = await createBackbone(new MemorySource(HYBRID), {
+				executor: new SerialExecutor(),
+				strict: true,
+				limit: TINY_HYBRID_LIMIT,
+			})
+			onTestFinished(() => backbone.destroy())
+			const [tokens] = await collectDrafterGeneration(backbone.generate(prompt, { limit: 9 }))
+			const { drafter, proposals } = createScriptedDrafter(backbone.digest, 2, [
+				...prompt,
+				...tokens,
+			])
+			const [drafted, result] = await collectDrafterGeneration(
+				backbone.generate(prompt, { drafter, limit: 9 }),
+			)
+			expect(drafted).toStrictEqual(tokens)
+			expect(proposals.calls.at(0)).toStrictEqual([[...prompt, tokens[0]], prompt.length])
+			expect(proposals.calls.every(([sequence, states]) => states === sequence.length - 1)).toBe(
+				true,
+			)
+			expect(proposals.calls.map(([sequence]) => sequence.length)).toStrictEqual([6, 9, 12])
+			// Steps from 6, 9, and 12 tokens propose 2, 2, and 1: the last leaves one token of the cap of 9.
+			expect(result.drafter).toStrictEqual({ accepted: 5, generated: 5 })
+		})
+
+		it('turns the drafter off while the prompt holds an image: no proposal, no drafter counts, and the tokens of a generation without one', async () => {
+			const rotary = requireValue(held.rotary, 'the rotary base')
+			const image = await buildSequenceImage(2, 2, TINY_HYBRID_ARCHITECTURE.dimension, 3)
+			const backbone = await createBackbone(new MemorySource(rotary), {
+				executor: new SerialExecutor(),
+				strict: true,
+				limit: TINY_HYBRID_LIMIT,
+			})
+			onTestFinished(() => backbone.destroy())
+			const sequence = [72, image, 101, 108]
+			const [tokens, result] = await collectDrafterGeneration(backbone.generate(sequence))
+			const { drafter, proposals } = createScriptedDrafter(backbone.digest, 2, [])
+			const [drafted, ended] = await collectDrafterGeneration(
+				backbone.generate(sequence, { drafter }),
+			)
+			expect([drafted, ended]).toStrictEqual([tokens, result])
+			expect([ended.reason, ended.drafter, proposals.count]).toStrictEqual([
+				'context',
+				undefined,
+				0,
+			])
+			expect(tokens).toHaveLength(TINY_HYBRID_LIMIT - 7)
+		})
+
+		it('refuses a drafter that proposes for another base with BINDING on its first next()', async () => {
+			const backbone = await createBackbone(new MemorySource(HYBRID), {
+				executor: new SerialExecutor(),
+				limit: TINY_HYBRID_LIMIT,
+			})
+			onTestFinished(() => backbone.destroy())
+			const { drafter, proposals } = createScriptedDrafter('0'.repeat(64), 2, [])
+			const generation = backbone.generate(prompt, { drafter })
+			await expect(generation.next()).rejects.toMatchObject({
+				code: 'BINDING',
+				context: { base: '0'.repeat(64), digest: backbone.digest },
+			})
+			expect(proposals.count).toBe(0)
+		})
 	})
 })

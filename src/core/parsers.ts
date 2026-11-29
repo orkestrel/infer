@@ -25,6 +25,66 @@ export function parseContentRange(
 }
 
 /**
+ * Parses text as Go's `strconv.ParseInt` parses a base-10 integer of 64 bits: an optional sign and
+ * decimal digits, from −2⁶³ to 2⁶³ − 1.
+ *
+ * @remarks
+ * The number returned is the nearest 64-bit float, so an integer past 2⁵³ in size loses its low
+ * digits.
+ *
+ * @param text - The text
+ * @returns The integer, or undefined where `ParseInt` returns an error
+ *
+ * @example
+ * ```ts
+ * parseGoInteger('+007') // 7
+ * parseGoInteger('7.0') // undefined
+ * ```
+ */
+export function parseGoInteger(text: string): number | undefined {
+	if (!/^[+-]?[0-9]+$/.test(text)) return undefined
+	const value = BigInt(text)
+	return value >= -(2n ** 63n) && value < 2n ** 63n ? Number(value) : undefined
+}
+
+/**
+ * Parses text as Go's `strconv.ParseFloat` parses a 64-bit float: a decimal or a hexadecimal
+ * number, or an infinity or NaN by name, refusing a finite number past the 64-bit range.
+ *
+ * @remarks
+ * A decimal is an optional sign, digits with an optional fraction or a fraction alone, and an
+ * optional exponent. A hexadecimal number is `0x` with digits and an optional fraction, and a
+ * required binary `p` exponent. `inf` and `infinity`, in any letter case, take an optional sign, and
+ * `nan` takes none. A finite number whose value rounds past the range, where Go returns `ErrRange`,
+ * parses to undefined. Go's underscores between the digits of a hexadecimal number are refused.
+ *
+ * @param text - The text
+ * @returns The number, or undefined where `ParseFloat` returns an error
+ *
+ * @example
+ * ```ts
+ * parseGoFloat('-Infinity') // -Infinity
+ * parseGoFloat('1e400') // undefined
+ * ```
+ */
+export function parseGoFloat(text: string): number | undefined {
+	if (/^[+-]?(?:inf|infinity)$/i.test(text)) return text.startsWith('-') ? -Infinity : Infinity
+	if (/^nan$/i.test(text)) return Number.NaN
+	if (/^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/.test(text)) {
+		const value = Number(text)
+		return Number.isFinite(value) ? value : undefined
+	}
+	const match = /^([+-]?)0[xX]([0-9a-fA-F]*)(?:\.([0-9a-fA-F]*))?[pP]([+-]?[0-9]+)$/.exec(text)
+	const whole = match?.[2] ?? ''
+	const fraction = match?.[3] ?? ''
+	if (match === null || whole.length + fraction.length === 0) return undefined
+	const value =
+		Number(BigInt(`0x${whole}${fraction}`)) * 2 ** (Number(match[4]) - 4 * fraction.length)
+	if (!Number.isFinite(value)) return undefined
+	return match[1] === '-' ? -value : value
+}
+
+/**
  * Parses the satisfied range a byte-range response answers with: its `Content-Range`, read as
  * `parseContentRange` reads it, when its status is `206`.
  *

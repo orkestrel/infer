@@ -1,4 +1,4 @@
-import type { AnyFunction } from '@orkestrel/contract'
+import type { AnyFunction, JSONValue } from '@orkestrel/contract'
 import type {
 	JudgeAnswer,
 	JudgeQuestion,
@@ -16,8 +16,10 @@ import {
 	isJudgeQuestion,
 	JudgeError,
 	judgeQuestionContract,
+	THINK_CLOSE,
+	THINK_OPEN,
 } from '@orkestrel/agent'
-import { decodeUTF8, encodeHex } from '@orkestrel/codec'
+import { decodeBase64, decodeUTF8, encodeHex } from '@orkestrel/codec'
 import type {
 	Architecture,
 	ArchitectureFamily,
@@ -35,8 +37,34 @@ import type {
 	CompletionResult,
 	ConvolveCommand,
 	DeltaBlock,
+	DeltaState,
 	Digest,
+	DrafterLayout,
+	DrafterResult,
 	ExecutorContext,
+	ImageEmbedding,
+	ImageGrid,
+	ImageTensor,
+	PNGFile,
+	PNGHeader,
+	Projector,
+	Raster,
+	ResampleKernel,
+	JPEGBits,
+	JPEGComponent,
+	JPEGFrame,
+	JPEGHuffman,
+	JPEGScan,
+	JPEGTables,
+	RotaryPosition,
+	RoundLayout,
+	SequenceEntry,
+	EncoderInterface,
+	EncoderOptions,
+	ProjectorLayout,
+	VisionBlockLayout,
+	VisionContext,
+	VisionLayout,
 	ByteSourceInterface,
 	GateCommand,
 	GenerationOptions,
@@ -57,12 +85,16 @@ import type {
 	RecurCommand,
 	SafetensorsTensor,
 	SamplerOptions,
+	SHA256State,
 	ThreadMessage,
 	ThreadSetup,
 	TokenizerInterface,
 	MatrixLayout,
 	WeightFormat,
 	WeightLayout,
+	GoObject,
+	GoValue,
+	ToolScan,
 } from './types.js'
 import type { THREAD_OPCODES } from './constants.js'
 import {
@@ -73,6 +105,7 @@ import {
 	isArray,
 	isBoolean,
 	isFunction,
+	isJSONValue,
 	isMap,
 	isNonNegativeInteger,
 	isNull,
@@ -93,6 +126,15 @@ import {
 	ARCHITECTURE_FAMILIES,
 	ARCHITECTURE_KEYS,
 	BLOCK_TENSORS,
+	CLIP_ARCHITECTURE,
+	CLIP_KEYS,
+	CLIP_PROJECTOR,
+	GELU_COEFFICIENT,
+	GELU_LIMIT,
+	GELU_SCALE,
+	PROJECTOR_KEYS,
+	VISION_PRE_NORM,
+	VISION_THETA,
 	CONVOLUTION_TAPS,
 	GGUF_ALIGNMENT,
 	GGUF_BIGINT_BOUNDS,
@@ -125,6 +167,30 @@ import {
 	LLAMA_CONTEXT,
 	LLAMA_TENSORS,
 	LLAMA_THETA,
+	ROTARY_SECTIONS,
+	ROUND_ROWS,
+	DRAFTER_TENSORS,
+	IMAGE_TOKEN_CEILING,
+	IMAGE_TOKEN_FLOOR,
+	PNG_ADAM7,
+	PNG_CHANNELS,
+	PNG_CODE_ORDER,
+	PNG_DEPTH_SCALES,
+	PNG_DIMENSION_LIMIT,
+	PNG_DISTANCE_CODES,
+	PNG_LENGTH_CODES,
+	PNG_SAMPLE_LIMIT,
+	PNG_SIGNATURE,
+	RESAMPLE_LIMIT,
+	RESAMPLE_PRECISION,
+	JPEG_ARITHMETIC,
+	JPEG_FAST_BITS,
+	JPEG_IDCT,
+	JPEG_LOSSLESS,
+	JPEG_MARKERS,
+	JPEG_TAGS,
+	JPEG_YCBCR,
+	JPEG_ZIGZAG,
 	MEMORY_PAGE,
 	SAFETENSORS_FORMATS,
 	SAFETENSORS_HEADER_LIMIT,
@@ -159,6 +225,12 @@ import {
 	SAMPLER_SELECTION_LIMIT,
 	SEED_LIMIT,
 	SHA256_PATTERN,
+	SHA256_ROUNDS,
+	SHA256_START,
+	SHA256_BLOCKS,
+	SHA256_LIMIT,
+	SHA256_PIECE,
+	PIECE_LIMIT,
 	THREAD_FAULT_LIMIT,
 	THREAD_STATUS_SLOTS,
 	THREAD_TIMEOUT,
@@ -166,9 +238,24 @@ import {
 	WASM_SIMD,
 	WASM_TYPES,
 	ACTIVATION_FORMATS,
+	PRESENCE_WINDOW,
+	QWEN35_ELEMENT_PATTERN,
+	QWEN35_RESPONSE_CLOSE,
+	QWEN35_RESPONSE_OPEN,
+	QWEN35_TAG_PATTERN,
+	QWEN35_TOOL_CLOSE,
+	QWEN35_TOOL_OPEN,
+	QWEN35_TOOL_POSTAMBLE,
+	QWEN35_TOOL_PREAMBLE,
+	QWEN35_TURN_CLOSE,
+	QWEN35_TURN_OPEN,
+	TOOL_ID_ALPHABET,
+	TOOL_ID_LENGTH,
+	TOOL_ID_PREFIX,
 } from './constants.js'
 import { headRecordContract } from './contracts.js'
 import { isLearnError, LearnError } from './errors.js'
+import { parseGoFloat, parseGoInteger } from './parsers.js'
 import {
 	isAbsent,
 	isIntegerList,
@@ -346,6 +433,53 @@ export function checkSourceSize(size: number, subject: string): void {
 	throw new LearnError(
 		`${subject} takes a non-negative integer size; it received ${String(size)}.`,
 		{ code: 'ARGUMENT', context: { size } },
+	)
+}
+
+/**
+ * Refuses a byte source's piece that is not an integer from 1 to `PIECE_LIMIT`, with the
+ * `ARGUMENT` code.
+ *
+ * @remarks
+ * The message names the source that takes the piece, and the error's `context` holds `piece`.
+ *
+ * @param piece - The most bytes one host read takes
+ * @param subject - The source that takes the piece, such as `A file source`
+ *
+ * @example
+ * ```ts
+ * checkSourcePiece(0, 'A file source') // throws LearnError { code: 'ARGUMENT', context: { piece: 0 } }
+ * ```
+ */
+export function checkSourcePiece(piece: number, subject: string): void {
+	if (matchesCount(piece, 1) && piece <= PIECE_LIMIT) return
+	throw new LearnError(
+		`${subject} takes a piece from 1 to ${PIECE_LIMIT} bytes; it received ${String(piece)}.`,
+		{ code: 'ARGUMENT', context: { piece } },
+	)
+}
+
+/**
+ * Splits a byte range into consecutive pieces of at most `piece` bytes, in order.
+ *
+ * @param offset - The range's first byte
+ * @param length - The range's length in bytes, a non-negative integer
+ * @param piece - The most bytes one piece holds, a positive integer
+ * @returns Each piece's first byte and length; none for an empty range
+ *
+ * @example
+ * ```ts
+ * computePieces(10, 5, 2) // [[10, 2], [12, 2], [14, 1]]
+ * ```
+ */
+export function computePieces(
+	offset: number,
+	length: number,
+	piece: number,
+): ReadonlyArray<readonly [offset: number, length: number]> {
+	return Array.from(
+		{ length: Math.ceil(length / piece) },
+		(_, index) => [offset + index * piece, Math.min(piece, length - index * piece)] as const,
 	)
 }
 
@@ -2322,6 +2456,49 @@ export function readDeltaBlock(
 }
 
 /**
+ * Reads how many rotary pairs turn by each axis of a `RotaryPosition`, from a family's
+ * `rope.dimension_sections` metadata key.
+ *
+ * @remarks
+ * The key holds four counts, time, row, column, and a fourth axis llama.cpp keeps for the vision
+ * encoder, as `ggml_rope_multi` reads them. Thrown with the `FORMAT` code when the key holds another
+ * encoding, another number of counts, a count that is no non-negative integer, no positive count
+ * among the first three, or counts whose sum passes half the rotary width.
+ *
+ * @param metadata - The base file's metadata
+ * @param family - The decoder family whose prefix the key carries
+ * @param rotary - The rotary width, `rope.dimension_count`
+ * @returns The four counts, or undefined when the key is absent
+ *
+ * @example
+ * ```ts
+ * readRotarySections(header.metadata, 'qwen35', 64) // [11, 11, 10, 0], for Qwen3.5-0.8B
+ * ```
+ */
+export function readRotarySections(
+	metadata: ReadonlyMap<string, GGUFValue>,
+	family: ArchitectureFamily,
+	rotary: number,
+): readonly number[] | undefined {
+	const key = `${family}.${ROTARY_SECTIONS}`
+	const sections = readMetadataIntegers(metadata, key)
+	if (sections === undefined) return undefined
+	const sum = sections.reduce((total, count) => total + count, 0)
+	if (
+		sections.length !== 4 ||
+		!sections.every((count) => Number.isInteger(count) && count >= 0) ||
+		!sections.slice(0, 3).some((count) => count > 0) ||
+		sum > rotary / 2
+	) {
+		throw new LearnError(
+			`The ${renderQuoted(key)} metadata key holds ${sections.length} counts summing to ${sum}; it holds four non-negative integers, one of the first three positive, summing to at most ${rotary / 2} rotary pairs.`,
+			{ code: 'FORMAT', context: { key, length: sections.length, sum } },
+		)
+	}
+	return Object.freeze(Array.from(sections))
+}
+
+/**
  * Reads a decoder's shape from a base file's `general.architecture` and family-prefixed metadata.
  *
  * @remarks
@@ -2340,7 +2517,9 @@ export function readDeltaBlock(
  * missing or holds another encoding, a count is not positive, the query heads do not divide a `llama`
  * width into an even head, the key-value heads do not divide the query heads, a `qwen35` file's
  * rotary width is odd or passes its head, its value heads are not as wide as its key heads, its delta
- * blocks refuse as `readDeltaBlock` states, or its flags disagree with the interval.
+ * blocks refuse as `readDeltaBlock` states, its sections refuse as `readRotarySections` states, or
+ * its flags disagree with the interval. A `qwen35` file's `rope.dimension_sections` gives `sections`,
+ * which is absent where the file holds no such key.
  *
  * @param metadata - The base file's metadata
  * @returns The decoder's shape
@@ -2426,7 +2605,12 @@ export function readArchitecture(metadata: ReadonlyMap<string, GGUFValue>): Arch
 		epsilon,
 	}
 	if (family === 'llama') return shape
-	const architecture: Architecture = { ...shape, delta: readDeltaBlock(metadata, width) }
+	const sections = readRotarySections(metadata, family, rotary)
+	const architecture: Architecture = {
+		...shape,
+		delta: readDeltaBlock(metadata, width),
+		...(sections === undefined ? {} : { sections }),
+	}
 	const key = renderArchitectureKey(family, 'recurrent')
 	const flags = readMetadataBooleans(metadata, key)
 	if (flags === undefined) return architecture
@@ -7050,7 +7234,8 @@ export function computeDraw(probabilities: Float64Array, value: number): number 
  *
  * @remarks
  * An absent option passes. `temperature` passes `isTemperature`, `topK` passes `isPositiveInteger`,
- * `topP` passes `isTopP`, and `seed` passes `isSeed`. The error's `context` holds each faulty option
+ * `topP` passes `isTopP`, `presence` is a finite number, as llama.cpp refuses any other
+ * `penalty_present`, and `seed` passes `isSeed`. The error's `context` holds each faulty option
  * under its key, and the message names each one's value, or its type when it is not a number.
  *
  * @param options - The sampler's options
@@ -7061,7 +7246,7 @@ export function computeDraw(probabilities: Float64Array, value: number): number 
  * ```
  */
 export function checkSamplerOptions(options: SamplerOptions): void {
-	const { temperature, topK, topP, seed } = options
+	const { temperature, topK, topP, presence, seed } = options
 	checkFaults(
 		[
 			[
@@ -7078,6 +7263,11 @@ export function checkSamplerOptions(options: SamplerOptions): void {
 				{ topP },
 				topP === undefined || isTopP(topP),
 				`topP is ${renderNumber(topP)}, not a number above 0 and at most 1`,
+			],
+			[
+				{ presence },
+				presence === undefined || Number.isFinite(presence),
+				`presence is ${renderNumber(presence)}, not a finite number`,
 			],
 			[
 				{ seed },
@@ -7251,6 +7441,1298 @@ export function roundAway(value: number): number {
  */
 export function roundEven(value: number): number {
 	return Math.fround(value + 12_582_912) - 12_582_912
+}
+
+/**
+ * Reads bits of a deflate stream, the first bit in the lowest place, reading every bit past the
+ * stream's end as zero.
+ *
+ * @param bytes - The deflate stream
+ * @param position - The bit to start at, counted from the stream's first byte
+ * @param count - The bits to read, at most 24
+ * @returns The bits read
+ *
+ * @example
+ * ```ts
+ * peekInflateBits(Uint8Array.of(0b1011_0100), 2, 3) // 5
+ * ```
+ */
+export function peekInflateBits(bytes: Uint8Array, position: number, count: number): number {
+	const index = Math.floor(position / 8)
+	const word =
+		((bytes[index] ?? 0) |
+			((bytes[index + 1] ?? 0) << 8) |
+			((bytes[index + 2] ?? 0) << 16) |
+			((bytes[index + 3] ?? 0) << 24)) >>>
+		0
+	return (word >>> (position % 8)) & ((1 << count) - 1)
+}
+
+/**
+ * Reads bits of a deflate stream, the first bit in the lowest place, as `peekInflateBits` reads them.
+ *
+ * @remarks
+ * Thrown with the `FORMAT` code when the bits run past the stream's end.
+ *
+ * @param bytes - The deflate stream
+ * @param position - The bit to start at
+ * @param count - The bits to read, at most 24
+ * @returns The bits read
+ *
+ * @example
+ * ```ts
+ * readInflateBits(Uint8Array.of(0b1011_0100), 6, 2) // 2
+ * ```
+ */
+export function readInflateBits(bytes: Uint8Array, position: number, count: number): number {
+	if (position + count > bytes.length * 8) {
+		throw new LearnError(
+			`The deflate stream ends inside a block: it holds ${bytes.length * 8} bits, and the block reads to bit ${position + count}.`,
+			{ code: 'FORMAT', context: { position, count, length: bytes.length } },
+		)
+	}
+	return peekInflateBits(bytes, position, count)
+}
+
+/**
+ * Builds the decoding table of one canonical Huffman code from its code lengths, as RFC 1951 § 3.2.2
+ * assigns the codes and `stb_image`'s `stbi__zbuild_huffman` admits them.
+ *
+ * @remarks
+ * The table holds `2 ** n` entries, `n` the longest length (at least 1), indexed by the next `n` bits
+ * of the stream read as `peekInflateBits` reads them. Each entry holds `symbol << 4 | length`, and 0
+ * where no code begins with those bits, as an incomplete code leaves. A length of 0 gives its symbol no
+ * code. Thrown with the `FORMAT` code when the lengths hold more codes of one length than the code
+ * space admits.
+ *
+ * @param lengths - Each symbol's code length, from 0 to 15
+ * @returns The decoding table
+ *
+ * @example
+ * ```ts
+ * buildInflateTable([1, 2, 2]) // Int32Array [1, 18, 1, 34]: symbol 0 on bit 0, symbols 1 and 2 on 01 and 11
+ * ```
+ */
+export function buildInflateTable(lengths: ArrayLike<number>): Int32Array {
+	const sizes = Array.from(lengths)
+	const counts = Array.from({ length: 16 }, (_, bits) =>
+		bits === 0 ? 0 : sizes.filter((size) => size === bits).length,
+	)
+	const firsts = new Int32Array(16)
+	for (let bits = 2; bits < 16; bits += 1) {
+		firsts[bits] = ((firsts[bits - 1] ?? 0) + (counts[bits - 1] ?? 0)) << 1
+	}
+	const crowded = counts.findIndex(
+		(count, bits) => count > 0 && (firsts[bits] ?? 0) + count > 1 << bits,
+	)
+	if (crowded !== -1) {
+		throw new LearnError(
+			`The deflate stream's code lengths give ${counts[crowded] ?? 0} codes of length ${crowded}, more than a prefix code holds.`,
+			{ code: 'FORMAT', context: { length: crowded, count: counts[crowded] ?? 0 } },
+		)
+	}
+	const order = sizes
+		.flatMap((size, symbol) => (size > 0 ? [symbol] : []))
+		.sort((left, right) => (sizes[left] ?? 0) - (sizes[right] ?? 0))
+	const table = new Int32Array(1 << Math.max(1, ...sizes))
+	for (let rank = 0; rank < order.length; rank += 1) {
+		const symbol = order[rank] ?? 0
+		const bits = sizes[symbol] ?? 0
+		const code =
+			(firsts[bits] ?? 0) + rank - counts.slice(0, bits).reduce((sum, count) => sum + count, 0)
+		const pairs = ((code & 0xaaaa) >>> 1) | ((code & 0x5555) << 1)
+		const nibbles = ((pairs & 0xcccc) >>> 2) | ((pairs & 0x3333) << 2)
+		const octets = ((nibbles & 0xf0f0) >>> 4) | ((nibbles & 0x0f0f) << 4)
+		const reversed = (((octets & 0xff00) >>> 8) | ((octets & 0x00ff) << 8)) >>> (16 - bits)
+		for (let slot = reversed; slot < table.length; slot += 1 << bits) {
+			table[slot] = (symbol << 4) | bits
+		}
+	}
+	return table
+}
+
+/**
+ * Reads the next Huffman-coded symbol of a deflate stream through its decoding table.
+ *
+ * @remarks
+ * Returns the table's entry, `symbol << 4 | length`, so the caller advances by `entry & 15` bits.
+ * Thrown with the `FORMAT` code when no code of the table begins at the position, or when the code
+ * runs past the stream's end.
+ *
+ * @param bytes - The deflate stream
+ * @param position - The bit the code begins at
+ * @param table - The code's decoding table, from `buildInflateTable`
+ * @returns The symbol and its code length
+ *
+ * @example
+ * ```ts
+ * readInflateSymbol(Uint8Array.of(0b01), 0, buildInflateTable([1, 2, 2])) // 18: symbol 1, 2 bits
+ * ```
+ */
+export function readInflateSymbol(bytes: Uint8Array, position: number, table: Int32Array): number {
+	const entry = table[peekInflateBits(bytes, position, 31 - Math.clz32(table.length))] ?? 0
+	if ((entry & 15) === 0) {
+		throw new LearnError(
+			`The deflate stream holds a code its Huffman table does not define, at bit ${position}.`,
+			{ code: 'FORMAT', context: { position } },
+		)
+	}
+	if (position + (entry & 15) > bytes.length * 8) {
+		throw new LearnError(
+			`The deflate stream ends inside a code: it holds ${bytes.length * 8} bits, and the code reads to bit ${position + (entry & 15)}.`,
+			{ code: 'FORMAT', context: { position, length: bytes.length } },
+		)
+	}
+	return entry
+}
+
+/**
+ * Builds a buffer that holds a deflate output's first bytes and room for more.
+ *
+ * @remarks
+ * Returns the buffer itself when it has room for `need` bytes after `length`, and otherwise a copy
+ * of its first `length` bytes in a buffer at least twice as long.
+ *
+ * @param output - The output so far
+ * @param length - The bytes of the output written
+ * @param need - The bytes the next write takes
+ * @returns A buffer with room for the write
+ *
+ * @example
+ * ```ts
+ * growInflateOutput(new Uint8Array(4), 4, 1).length // 8
+ * ```
+ */
+export function growInflateOutput(output: Uint8Array, length: number, need: number): Uint8Array {
+	if (length + need <= output.length) return output
+	const grown = new Uint8Array(Math.max(output.length * 2, length + need))
+	grown.set(output.subarray(0, length))
+	return grown
+}
+
+/**
+ * Inflates one stored deflate block, after its three header bits, as RFC 1951 § 3.2.4 lays it out.
+ *
+ * @remarks
+ * The block skips to the next byte, reads its length and the length's complement, and copies that
+ * many bytes. Thrown with the `FORMAT` code when the complement does not match or the block runs
+ * past the stream's end.
+ *
+ * @param bytes - The deflate stream
+ * @param position - The bit after the block's header
+ * @param history - The output of the blocks before it
+ * @returns The bit after the block and the output with the block's bytes appended
+ *
+ * @example
+ * ```ts
+ * inflateStored(Uint8Array.of(1, 2, 0, 0xfd, 0xff, 7, 9), 3, new Uint8Array(0)) // [56, Uint8Array [7, 9]]
+ * ```
+ */
+export function inflateStored(
+	bytes: Uint8Array,
+	position: number,
+	history: Uint8Array,
+): readonly [position: number, output: Uint8Array] {
+	const start = Math.ceil(position / 8)
+	const size = readInflateBits(bytes, start * 8, 16)
+	const check = readInflateBits(bytes, start * 8 + 16, 16)
+	if (check !== (size ^ 0xffff)) {
+		throw new LearnError(
+			`The deflate stream's stored block gives length ${size} and complement ${check}, which do not match.`,
+			{ code: 'FORMAT', context: { size, check } },
+		)
+	}
+	const end = start + 4 + size
+	if (end > bytes.length) {
+		throw new LearnError(
+			`The deflate stream's stored block holds ${size} bytes and runs past the stream's ${bytes.length} bytes.`,
+			{ code: 'FORMAT', context: { size, length: bytes.length } },
+		)
+	}
+	const output = new Uint8Array(history.length + size)
+	output.set(history)
+	output.set(bytes.subarray(start + 4, end), history.length)
+	return [end * 8, output]
+}
+
+/**
+ * Reads a dynamic deflate block's code tables, after its three header bits, as RFC 1951 § 3.2.7 lays
+ * them out and `stb_image`'s `stbi__compute_huffman_codes` admits them.
+ *
+ * @remarks
+ * It admits up to 288 literal and length codes and 32 distance codes, as `stb_image` does, and
+ * refuses a symbol the block then decodes past 285 or 29. Thrown with the `FORMAT` code for a
+ * repeat with no length before it, repeats past the tables' length, or code lengths no prefix code
+ * holds.
+ *
+ * @param bytes - The deflate stream
+ * @param position - The bit after the block's header
+ * @returns The bit after the tables and the literal and distance decoding tables
+ *
+ * @example
+ * ```ts
+ * const [start, literals, distances] = readInflateTables(stream, 3)
+ * ```
+ */
+export function readInflateTables(
+	bytes: Uint8Array,
+	position: number,
+): readonly [position: number, literals: Int32Array, distances: Int32Array] {
+	const literalCount = readInflateBits(bytes, position, 5) + 257
+	const distanceCount = readInflateBits(bytes, position + 5, 5) + 1
+	const codeCount = readInflateBits(bytes, position + 10, 4) + 4
+	const codes = buildInflateTable(
+		Array.from({ length: 19 }, (_, symbol) => {
+			const rank = PNG_CODE_ORDER.findIndex((entry) => entry === symbol)
+			return rank < codeCount ? readInflateBits(bytes, position + 14 + rank * 3, 3) : 0
+		}),
+	)
+	const total = literalCount + distanceCount
+	const lengths = new Uint8Array(total)
+	let cursor = position + 14 + codeCount * 3
+	let filled = 0
+	for (let step = 0; step < total; step += 1) {
+		const entry = readInflateSymbol(bytes, cursor, codes)
+		const symbol = entry >>> 4
+		cursor += entry & 15
+		if (symbol < 16) {
+			lengths[filled] = symbol
+			filled += 1
+		} else {
+			const extra = symbol === 16 ? 2 : symbol === 17 ? 3 : 7
+			const repeat = (symbol === 18 ? 11 : 3) + readInflateBits(bytes, cursor, extra)
+			cursor += extra
+			if ((symbol === 16 && filled === 0) || filled + repeat > total) {
+				throw new LearnError(
+					`The deflate stream's code lengths repeat ${repeat} times at length ${filled} of ${total}, ${filled === 0 ? 'with no length before them' : 'past the tables'}.`,
+					{ code: 'FORMAT', context: { filled, repeat, total } },
+				)
+			}
+			const value = symbol === 16 ? (lengths[filled - 1] ?? 0) : 0
+			for (let index = 0; index < repeat; index += 1) {
+				lengths[filled + index] = value
+			}
+			filled += repeat
+		}
+		if (filled === total) {
+			return [
+				cursor,
+				buildInflateTable(lengths.subarray(0, literalCount)),
+				buildInflateTable(lengths.subarray(literalCount)),
+			]
+		}
+	}
+	throw new LearnError('The deflate stream ends its code lengths short of its tables.', {
+		code: 'FORMAT',
+		context: { filled, total },
+	})
+}
+
+/**
+ * Inflates one Huffman-coded deflate block, from its first code to its end-of-block code, as RFC
+ * 1951 § 3.2.5 lays it out.
+ *
+ * @remarks
+ * Thrown with the `FORMAT` code for a length symbol of 286 or 287, a distance symbol of 30 or 31, a
+ * distance past the output's start, a code its table does not define, or a block that runs past the
+ * stream's end.
+ *
+ * @param bytes - The deflate stream
+ * @param position - The bit of the block's first code
+ * @param literals - The literal and length decoding table
+ * @param distances - The distance decoding table
+ * @param history - The output of the blocks before it
+ * @returns The bit after the end-of-block code and the output with the block's bytes appended
+ *
+ * @example
+ * ```ts
+ * const [after, output] = inflateBlock(stream, start, literals, distances, history)
+ * ```
+ */
+export function inflateBlock(
+	bytes: Uint8Array,
+	position: number,
+	literals: Int32Array,
+	distances: Int32Array,
+	history: Uint8Array,
+): readonly [position: number, output: Uint8Array] {
+	let cursor = position
+	let output = growInflateOutput(history, history.length, Math.max(1024, history.length))
+	let end = history.length
+	const limit = bytes.length * 8 - position
+	for (let step = 0; step <= limit; step += 1) {
+		const entry = readInflateSymbol(bytes, cursor, literals)
+		const symbol = entry >>> 4
+		cursor += entry & 15
+		if (symbol === 256) return [cursor, output.subarray(0, end)]
+		if (symbol < 256) {
+			output = growInflateOutput(output, end, 1)
+			output[end] = symbol
+			end += 1
+		} else {
+			const [base, extra] = PNG_LENGTH_CODES[symbol - 257] ?? [0, -1]
+			if (base === undefined || extra === undefined || extra < 0) {
+				throw new LearnError(`The deflate stream holds length symbol ${symbol}, past 285.`, {
+					code: 'FORMAT',
+					context: { symbol, position: cursor },
+				})
+			}
+			const size = base + readInflateBits(bytes, cursor, extra)
+			cursor += extra
+			const code = readInflateSymbol(bytes, cursor, distances)
+			cursor += code & 15
+			const [start, more] = PNG_DISTANCE_CODES[code >>> 4] ?? [0, -1]
+			if (start === undefined || more === undefined || more < 0) {
+				throw new LearnError(`The deflate stream holds distance symbol ${code >>> 4}, past 29.`, {
+					code: 'FORMAT',
+					context: { symbol: code >>> 4, position: cursor },
+				})
+			}
+			const distance = start + readInflateBits(bytes, cursor, more)
+			cursor += more
+			if (distance > end) {
+				throw new LearnError(
+					`The deflate stream copies from ${distance} bytes back, past the ${end} bytes it has written.`,
+					{ code: 'FORMAT', context: { distance, written: end } },
+				)
+			}
+			output = growInflateOutput(output, end, size)
+			for (let index = 0; index < size; index += 1) {
+				output[end + index] = output[end + index - distance] ?? 0
+			}
+			end += size
+		}
+	}
+	throw new LearnError('The deflate stream ends inside a block, before its end-of-block code.', {
+		code: 'FORMAT',
+		context: { position: cursor },
+	})
+}
+
+/**
+ * Inflates a raw deflate stream, as RFC 1951 defines it and `stb_image`'s `stbi__parse_zlib` reads
+ * it.
+ *
+ * @remarks
+ * It reads blocks up to the one marked final and ignores the bytes after it. Stored, fixed-code, and
+ * dynamic-code blocks are read; a block of the reserved type is refused. Thrown with the `FORMAT` code
+ * for any malformed or truncated block, as `inflateStored`, `readInflateTables`, and `inflateBlock`
+ * state. A stream whose bits run out is refused, where `stb_image` reads a few such streams on as
+ * zeros.
+ *
+ * @param bytes - The raw deflate stream
+ * @returns The inflated bytes
+ *
+ * @example
+ * ```ts
+ * inflateRaw(Uint8Array.of(1, 2, 0, 0xfd, 0xff, 7, 9)) // Uint8Array [7, 9]
+ * ```
+ */
+export function inflateRaw(bytes: Uint8Array): Uint8Array {
+	let position = 0
+	let output: Uint8Array = new Uint8Array(0)
+	for (let block = 0; block <= bytes.length * 8; block += 1) {
+		const final = readInflateBits(bytes, position, 1)
+		const encoding = readInflateBits(bytes, position + 1, 2)
+		if (encoding === 3) {
+			throw new LearnError(
+				`The deflate stream holds a block of the reserved type 3, at bit ${position}.`,
+				{
+					code: 'FORMAT',
+					context: { position },
+				},
+			)
+		}
+		if (encoding === 0) {
+			const [after, inflated] = inflateStored(bytes, position + 3, output)
+			position = after
+			output = inflated
+		} else if (encoding === 1) {
+			const [after, inflated] = inflateBlock(
+				bytes,
+				position + 3,
+				buildInflateTable(
+					Array.from({ length: 288 }, (_, symbol) =>
+						symbol < 144 ? 8 : symbol < 256 ? 9 : symbol < 280 ? 7 : 8,
+					),
+				),
+				buildInflateTable(Array.from({ length: 32 }, () => 5)),
+				output,
+			)
+			position = after
+			output = inflated
+		} else {
+			const [start, literals, distances] = readInflateTables(bytes, position + 3)
+			const [after, inflated] = inflateBlock(bytes, start, literals, distances, output)
+			position = after
+			output = inflated
+		}
+		if (final === 1) return output.slice()
+	}
+	throw new LearnError('The deflate stream holds no final block.', {
+		code: 'FORMAT',
+		context: { length: bytes.length },
+	})
+}
+
+/**
+ * Inflates a zlib stream, as RFC 1950 wraps a deflate stream and `stb_image`'s
+ * `stbi__parse_zlib_header` admits it.
+ *
+ * @remarks
+ * The header's two bytes must form a multiple of 31, name compression method 8, and set no preset
+ * dictionary; the window size is not checked, and neither is the Adler-32 checksum after the deflate
+ * stream, as `stb_image` checks neither. Thrown with the `FORMAT` code for a header it refuses and for
+ * a deflate stream `inflateRaw` refuses.
+ *
+ * @param bytes - The zlib stream
+ * @returns The inflated bytes
+ *
+ * @example
+ * ```ts
+ * inflate(Uint8Array.of(0x78, 0x01, 1, 2, 0, 0xfd, 0xff, 7, 9)) // Uint8Array [7, 9]
+ * ```
+ */
+export function inflate(bytes: Uint8Array): Uint8Array {
+	const method = bytes[0] ?? 0
+	const flags = bytes[1] ?? 0
+	if (
+		bytes.length <= 2 ||
+		(method * 256 + flags) % 31 !== 0 ||
+		(flags & 32) !== 0 ||
+		(method & 15) !== 8
+	) {
+		throw new LearnError(
+			`The zlib stream opens with bytes ${method} and ${flags}; a PNG's image data opens with a zlib header for method 8, a multiple of 31, with no preset dictionary.`,
+			{ code: 'FORMAT', context: { method, flags, length: bytes.length } },
+		)
+	}
+	return inflateRaw(bytes.subarray(2))
+}
+
+/**
+ * Reads a PNG file's chunks up to its `IEND` chunk: each chunk's type, the offset of its data, and
+ * its data's length.
+ *
+ * @remarks
+ * Every chunk before `IEND` must hold its length, type, data, and checksum; `IEND` needs only its
+ * length and type, and the bytes after it are not read, as `stb_image` reads them. Checksums are not
+ * verified. Thrown with the `FORMAT` code when the file does not open with `PNG_SIGNATURE`, or ends
+ * before its `IEND` chunk.
+ *
+ * @param bytes - The PNG file's bytes
+ * @returns The chunks, in file order, `IEND` last
+ *
+ * @example
+ * ```ts
+ * readPNGChunks(file)[0] // ['IHDR', 16, 13]
+ * ```
+ */
+export function readPNGChunks(
+	bytes: Uint8Array,
+): ReadonlyArray<readonly [type: string, offset: number, length: number]> {
+	if (bytes.length < 8 || PNG_SIGNATURE.some((byte, index) => bytes[index] !== byte)) {
+		throw new LearnError('The image does not open with the PNG signature.', {
+			code: 'FORMAT',
+			context: { length: bytes.length },
+		})
+	}
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+	const chunks: Array<readonly [type: string, offset: number, length: number]> = []
+	let offset = 8
+	for (let index = 0; index < bytes.length; index += 1) {
+		if (offset + 8 > bytes.length) break
+		const length = view.getUint32(offset)
+		const type = String.fromCharCode(...bytes.subarray(offset + 4, offset + 8))
+		chunks.push([type, offset + 8, length])
+		if (type === 'IEND') return chunks
+		if (offset + 12 + length > bytes.length) {
+			throw new LearnError(
+				`The PNG file's ${renderQuoted(type)} chunk at byte ${offset} holds ${length} bytes and runs past the file's ${bytes.length} bytes.`,
+				{ code: 'FORMAT', context: { type, offset, length } },
+			)
+		}
+		offset += 12 + length
+	}
+	throw new LearnError(`The PNG file ends at byte ${bytes.length}, before its IEND chunk.`, {
+		code: 'FORMAT',
+		context: { length: bytes.length },
+	})
+}
+
+/**
+ * Reads a PNG file's `IHDR` chunk, as `stb_image`'s `stbi__parse_png_file` admits it.
+ *
+ * @remarks
+ * Thrown with the `FORMAT` code, naming every fault in one refusal, for a chunk length other than 13,
+ * a side of 0 or past `PNG_DIMENSION_LIMIT`, a bit depth other than 1, 2, 4, 8, or 16, a colour type
+ * other than 0, 2, 3, 4, or 6, a 16-bit palette, a depth under 8 outside gray and palette, a
+ * compression, filter, or interlace method PNG does not define, and rows of more samples than
+ * `PNG_SAMPLE_LIMIT` admits, a palette counted at 4 samples a pixel.
+ *
+ * @param bytes - The PNG file's bytes
+ * @param offset - The byte the chunk's data begins at
+ * @param length - The chunk's data length
+ * @returns The header
+ *
+ * @example
+ * ```ts
+ * readPNGHeader(file, 16, 13) // { width: 13, height: 11, depth: 8, color: 2, interlaced: false }
+ * ```
+ */
+export function readPNGHeader(bytes: Uint8Array, offset: number, length: number): PNGHeader {
+	if (length !== 13 || offset + 13 > bytes.length) {
+		throw new LearnError(`The PNG file's IHDR chunk holds ${length} bytes, not 13.`, {
+			code: 'FORMAT',
+			context: { offset, length },
+		})
+	}
+	const view = new DataView(bytes.buffer, bytes.byteOffset + offset, 13)
+	const width = view.getUint32(0)
+	const height = view.getUint32(4)
+	const depth = view.getUint8(8)
+	const color = view.getUint8(9)
+	const compression = view.getUint8(10)
+	const filter = view.getUint8(11)
+	const interlace = view.getUint8(12)
+	const channels = color === 3 ? 4 : (PNG_CHANNELS[color] ?? 0)
+	const rows: ReadonlyArray<readonly [valid: boolean, fault: string]> = [
+		[
+			width > 0 && width <= PNG_DIMENSION_LIMIT,
+			`its width is ${width}, not 1 to ${PNG_DIMENSION_LIMIT}`,
+		],
+		[
+			height > 0 && height <= PNG_DIMENSION_LIMIT,
+			`its height is ${height}, not 1 to ${PNG_DIMENSION_LIMIT}`,
+		],
+		[[1, 2, 4, 8, 16].includes(depth), `its bit depth is ${depth}, not 1, 2, 4, 8, or 16`],
+		[[0, 2, 3, 4, 6].includes(color), `its colour type is ${color}, not 0, 2, 3, 4, or 6`],
+		[!(color === 3 && depth === 16), 'its palette indices are 16 bits, which PNG does not define'],
+		[
+			depth >= 8 || color === 0 || color === 3,
+			`its depth ${depth} stands only for gray or palette, and its colour type is ${color}`,
+		],
+		[compression === 0, `its compression method is ${compression}, not 0`],
+		[filter === 0, `its filter method is ${filter}, not 0`],
+		[interlace <= 1, `its interlace method is ${interlace}, not 0 or 1`],
+		[
+			width === 0 ||
+				channels === 0 ||
+				Math.floor(Math.floor(PNG_SAMPLE_LIMIT / width) / channels) >= height,
+			`its ${width} by ${height} pixels of ${channels} samples pass ${PNG_SAMPLE_LIMIT} samples`,
+		],
+	]
+	const faults = rows.filter(([valid]) => !valid).map(([, fault]) => fault)
+	if (faults.length > 0) {
+		throw new LearnError(`The PNG file's IHDR chunk is refused: ${faults.join('; ')}.`, {
+			code: 'FORMAT',
+			context: { width, height, depth, color, compression, filter, interlace },
+		})
+	}
+	return { width, height, depth, color, interlaced: interlace === 1 }
+}
+
+/**
+ * Reads what a PNG file's chunks hold for its pixels, admitting the chunk order `stb_image`'s
+ * `stbi__parse_png_file` admits.
+ *
+ * @remarks
+ * Apple's `CgBI` chunk may stand anywhere and marks the image data as raw deflate. Every other chunk
+ * follows one `IHDR`. A `PLTE` holds at most 256 entries of three bytes, and a palette image's `IDAT`
+ * follows one. A `tRNS` precedes the first `IDAT` that holds data; a palette's holds at most one value
+ * per entry, and a gray or colour image's holds one 16-bit value per channel, refused beside an alpha
+ * channel. At least one `IDAT` holds data. Another chunk whose first letter is uppercase is refused,
+ * and one whose first letter is lowercase is skipped. Thrown with the `FORMAT` code for each refusal,
+ * and as `readPNGChunks` and `readPNGHeader` state.
+ *
+ * @param bytes - The PNG file's bytes
+ * @returns The header, the palette, the joined image data, and whether that data is a zlib stream
+ *
+ * @example
+ * ```ts
+ * readPNGFile(file).header.color // 3
+ * ```
+ */
+export function readPNGFile(bytes: Uint8Array): PNGFile {
+	const chunks = readPNGChunks(bytes)
+	const ordered = chunks.filter(([type]) => type !== 'CgBI')
+	const first = ordered.at(0)
+	if (first === undefined || first[0] !== 'IHDR') {
+		throw new LearnError(
+			`The PNG file opens with a ${renderQuoted(first?.[0] ?? '')} chunk, not IHDR.`,
+			{ code: 'FORMAT', context: { type: first?.[0] } },
+		)
+	}
+	const header = readPNGHeader(bytes, first[1], first[2])
+	const indexed = header.color === 3
+	const channels = PNG_CHANNELS[header.color] ?? 0
+	const filled = ordered.findIndex(([type, , length]) => type === 'IDAT' && length > 0)
+	const entries = ordered.map(
+		(_, index) => (ordered.slice(0, index).findLast(([type]) => type === 'PLTE')?.[2] ?? 0) / 3,
+	)
+	const faults = ordered.flatMap(([type, offset, length], index): readonly string[] => {
+		const palette = entries[index] ?? 0
+		if (type === 'IHDR') return index === 0 ? [] : [`a second IHDR chunk at byte ${offset}`]
+		if (type === 'PLTE') {
+			return length <= 768 && length % 3 === 0
+				? []
+				: [`a PLTE chunk of ${length} bytes, not a multiple of 3 up to 768`]
+		}
+		if (type === 'tRNS') {
+			if (filled !== -1 && index > filled) return ['a tRNS chunk after the image data']
+			if (indexed) {
+				return palette === 0
+					? ['a tRNS chunk before the PLTE chunk']
+					: length > palette
+						? [`a tRNS chunk of ${length} values for ${palette} palette entries`]
+						: []
+			}
+			return channels % 2 === 0
+				? ['a tRNS chunk beside an alpha channel']
+				: length !== channels * 2
+					? [`a tRNS chunk of ${length} bytes for ${channels} channels of 2 bytes`]
+					: []
+		}
+		if (type === 'IDAT') {
+			return indexed && palette === 0
+				? ['palette image data before any PLTE entry']
+				: length > PNG_SAMPLE_LIMIT
+					? [`an IDAT chunk of ${length} bytes, past ${PNG_SAMPLE_LIMIT}`]
+					: []
+		}
+		if (type === 'IEND') return filled === -1 ? ['no IDAT chunk that holds image data'] : []
+		return (type.charCodeAt(0) & 32) === 0
+			? [`an unknown critical chunk ${renderQuoted(type)}`]
+			: []
+	})
+	if (faults.length > 0) {
+		throw new LearnError(`The PNG file's chunks are refused: ${faults.join('; ')}.`, {
+			code: 'FORMAT',
+			context: { faults },
+		})
+	}
+	const palettes = ordered.filter(([type]) => type === 'PLTE')
+	const palette = Uint8Array.from({ length: 768 }, (_, index) => {
+		const source = palettes.findLast(([, , length]) => length / 3 > Math.floor(index / 3))
+		return source === undefined ? 0 : (bytes[source[1] + index] ?? 0)
+	})
+	const parts = ordered.filter(([type]) => type === 'IDAT')
+	const data = new Uint8Array(parts.reduce((sum, [, , length]) => sum + length, 0))
+	let written = 0
+	for (let index = 0; index < parts.length; index += 1) {
+		const [, offset, length] = parts[index] ?? ['IDAT', 0, 0]
+		data.set(bytes.subarray(offset, offset + length), written)
+		written += length
+	}
+	return { header, palette, data, wrapped: !chunks.some(([type]) => type === 'CgBI') }
+}
+
+/**
+ * Computes the value a PNG filter predicts for one byte from its neighbours, as the PNG
+ * specification's filter types 0 to 4 define it.
+ *
+ * @param filter - The filter type: 0 none, 1 sub, 2 up, 3 average, 4 Paeth
+ * @param left - The byte one pixel to the left, or 0 at the row's start
+ * @param up - The byte above, or 0 on the first row
+ * @param corner - The byte above and one pixel to the left, or 0 where either is absent
+ * @returns The predicted byte, from 0 to 255
+ *
+ * @example
+ * ```ts
+ * predictPNG(3, 10, 21, 0) // 15
+ * ```
+ */
+export function predictPNG(filter: number, left: number, up: number, corner: number): number {
+	if (filter === 1) return left
+	if (filter === 2) return up
+	if (filter === 3) return (left + up) >> 1
+	if (filter !== 4) return 0
+	const estimate = left + up - corner
+	const toLeft = Math.abs(estimate - left)
+	const toUp = Math.abs(estimate - up)
+	const toCorner = Math.abs(estimate - corner)
+	return toLeft <= toUp && toLeft <= toCorner ? left : toUp <= toCorner ? up : corner
+}
+
+/**
+ * Reverses the filters of a PNG image's rows: each row's filter-type byte, then its filtered bytes.
+ *
+ * @remarks
+ * Every row reads the row before it as its prior row, the first reading zeros, as `stb_image` does.
+ * Thrown with the `FORMAT` code for a filter type past 4.
+ *
+ * @param data - The inflated image data
+ * @param offset - The byte the first row's filter type sits at
+ * @param rows - The number of rows
+ * @param stride - The bytes of one row after its filter type
+ * @param step - The bytes one pixel spans, 1 for a depth under 8
+ * @returns The rows' bytes with the filter types removed
+ *
+ * @example
+ * ```ts
+ * unfilterPNG(Uint8Array.of(1, 5, 1, 2, 3, 1), 0, 2, 2, 1) // Uint8Array [5, 6, 8, 7]
+ * ```
+ */
+export function unfilterPNG(
+	data: Uint8Array,
+	offset: number,
+	rows: number,
+	stride: number,
+	step: number,
+): Uint8Array {
+	const output = new Uint8Array(rows * stride)
+	for (let index = 0; index < output.length; index += 1) {
+		const column = index % stride
+		const row = (index - column) / stride
+		const source = offset + row * (stride + 1)
+		const filter = data[source] ?? 0
+		if (filter > 4) {
+			throw new LearnError(`The PNG image's row ${row} names filter type ${filter}, past 4.`, {
+				code: 'FORMAT',
+				context: { row, filter },
+			})
+		}
+		const left = column >= step ? (output[index - step] ?? 0) : 0
+		const up = row > 0 ? (output[index - stride] ?? 0) : 0
+		const corner = row > 0 && column >= step ? (output[index - stride - step] ?? 0) : 0
+		output[index] = ((data[source + 1 + column] ?? 0) + predictPNG(filter, left, up, corner)) & 255
+	}
+	return output
+}
+
+/**
+ * Reads one sample of an unfiltered PNG row as `stb_image` keeps it in 8 bits: a 16-bit sample's
+ * high byte, an 8-bit sample, or the unscaled value of a sample under 8 bits.
+ *
+ * @param row - The unfiltered rows
+ * @param offset - The byte the row begins at
+ * @param index - The sample's index in the row
+ * @param depth - The bits per sample
+ * @returns The sample
+ *
+ * @example
+ * ```ts
+ * readPNGSample(Uint8Array.of(0b1101_0010), 0, 1, 2) // 1
+ * ```
+ */
+export function readPNGSample(
+	row: Uint8Array,
+	offset: number,
+	index: number,
+	depth: number,
+): number {
+	if (depth === 16) return row[offset + index * 2] ?? 0
+	if (depth === 8) return row[offset + index] ?? 0
+	const bit = index * depth
+	return ((row[offset + Math.floor(bit / 8)] ?? 0) >> (8 - depth - (bit % 8))) & ((1 << depth) - 1)
+}
+
+/**
+ * Reads one PNG image's or interlace pass's unfiltered rows into red, green, and blue samples, as
+ * `stb_image` loads a PNG for 3 channels.
+ *
+ * @remarks
+ * A gray sample is copied to the three channels, a gray sample under 8 bits scaled by
+ * `PNG_DEPTH_SCALES`, a palette index replaced by its entry, and alpha dropped with no compositing.
+ *
+ * @param rows - The unfiltered rows, from `unfilterPNG`
+ * @param columns - The pixels in a row
+ * @param height - The rows
+ * @param stride - The bytes of one row
+ * @param file - The file's header and palette
+ * @returns The samples, row by row
+ *
+ * @example
+ * ```ts
+ * readPNGPixels(Uint8Array.of(7), 1, 1, 1, file) // Uint8Array [7, 7, 7] for an 8-bit gray file
+ * ```
+ */
+export function readPNGPixels(
+	rows: Uint8Array,
+	columns: number,
+	height: number,
+	stride: number,
+	file: PNGFile,
+): Uint8Array {
+	const { depth, color } = file.header
+	const scale = depth < 8 && color === 0 ? (PNG_DEPTH_SCALES[depth] ?? 1) : 1
+	const step = PNG_CHANNELS[color] ?? 1
+	const pixels = new Uint8Array(columns * height * 3)
+	for (let index = 0; index < pixels.length; index += 1) {
+		const channel = index % 3
+		const pixel = (index - channel) / 3
+		const column = pixel % columns
+		const start = ((pixel - column) / columns) * stride
+		pixels[index] =
+			color === 3
+				? (file.palette[readPNGSample(rows, start, column, depth) * 3 + channel] ?? 0)
+				: color === 0 || color === 4
+					? readPNGSample(rows, start, column * step, depth) * scale
+					: readPNGSample(rows, start, column * step + channel, depth)
+	}
+	return pixels
+}
+
+/**
+ * Decodes a PNG file to 8-bit red, green, and blue samples, as llama.cpp's `stb_image` loads it for 3
+ * channels.
+ *
+ * @remarks
+ * It admits every variant `stb_image` 2.32 admits: bit depths 1, 2, 4, 8, and 16, gray, gray with
+ * alpha, colour, colour with alpha, and palette images, Adam7 interlace, every filter type, and
+ * Apple's `CgBI` variant, whose bytes it keeps as stored. It keeps a 16-bit sample's high byte with no
+ * rounding, copies gray to each channel, and drops alpha, `tRNS` included, with no compositing; it
+ * reads no EXIF orientation, gamma, or colour profile, and no checksum. Decompressed data past the
+ * image is ignored. Thrown with the `FORMAT` code for every refusal `readPNGFile`, `inflate`, and
+ * `unfilterPNG` state, and for image data short of the image.
+ *
+ * @param bytes - The PNG file's bytes
+ * @returns The decoded image
+ *
+ * @example
+ * ```ts
+ * decodePNG(file) // { width: 13, height: 11, samples: Uint8Array(429) }
+ * ```
+ */
+export function decodePNG(bytes: Uint8Array): Raster {
+	const file = readPNGFile(bytes)
+	const { width, height, depth, color, interlaced } = file.header
+	const data = file.wrapped ? inflate(file.data) : inflateRaw(file.data)
+	const channels = PNG_CHANNELS[color] ?? 1
+	const passes: ReadonlyArray<readonly number[]> = interlaced ? PNG_ADAM7 : [[0, 0, 1, 1]]
+	const samples = new Uint8Array(width * height * 3)
+	let offset = 0
+	for (let pass = 0; pass < passes.length; pass += 1) {
+		const [left = 0, top = 0, across = 1, down = 1] = passes[pass] ?? []
+		const columns = Math.floor((width - left + across - 1) / across)
+		const rows = Math.floor((height - top + down - 1) / down)
+		const stride = Math.ceil((channels * columns * depth) / 8)
+		const size = columns > 0 && rows > 0 ? (stride + 1) * rows : 0
+		if (data.length - offset < size) {
+			throw new LearnError(
+				`The PNG image data holds ${data.length} bytes, short of the ${offset + size} its ${width} by ${height} pixels take.`,
+				{ code: 'FORMAT', context: { length: data.length, needed: offset + size } },
+			)
+		}
+		const pixels =
+			size === 0
+				? new Uint8Array(0)
+				: readPNGPixels(
+						unfilterPNG(data, offset, rows, stride, depth < 8 ? 1 : (channels * depth) / 8),
+						columns,
+						rows,
+						stride,
+						file,
+					)
+		for (let index = 0; index < pixels.length; index += 1) {
+			const pixel = Math.floor(index / 3)
+			const x = left + (pixel % columns) * across
+			const y = top + Math.floor(pixel / columns) * down
+			samples[(y * width + x) * 3 + (index % 3)] = pixels[index] ?? 0
+		}
+		offset += size
+	}
+	return { width, height, samples }
+}
+
+/**
+ * Computes the size an image is prepared at and its token grid, as llama.cpp's
+ * `calc_size_preserved_ratio` computes them for a Qwen vision projector, in single precision.
+ *
+ * @remarks
+ * Each side rounds half to even to a multiple of `patch * merge`, at least one multiple. When the area
+ * passes `IMAGE_TOKEN_CEILING` tokens, each side scales by `1 / √(area / limit)` and floors to a
+ * multiple, at least one; when it falls short of `IMAGE_TOKEN_FLOOR` tokens, each side scales by
+ * `√(limit / area)` and ceils to a multiple. Thrown with the `ARGUMENT` code, naming every fault in one
+ * refusal, for a side or a projector `patch` or `merge` that is not a positive integer.
+ *
+ * @param width - The source width in pixels
+ * @param height - The source height in pixels
+ * @param projector - The projector, whose `patch` and `merge` fix the multiple
+ * @returns The prepared size and its token grid
+ *
+ * @example
+ * ```ts
+ * computeImageGrid(800, 600, projector) // { width: 800, height: 608, columns: 25, rows: 19 }
+ * ```
+ */
+export function computeImageGrid(width: number, height: number, projector: Projector): ImageGrid {
+	checkFaults(
+		[
+			[
+				{ width },
+				isPositiveInteger(width),
+				`its width is ${renderNumber(width)}, not a positive integer`,
+			],
+			[
+				{ height },
+				isPositiveInteger(height),
+				`its height is ${renderNumber(height)}, not a positive integer`,
+			],
+			[
+				{ patch: projector.patch },
+				isPositiveInteger(projector.patch),
+				`its projector's patch is ${renderNumber(projector.patch)}, not a positive integer`,
+			],
+			[
+				{ merge: projector.merge },
+				isPositiveInteger(projector.merge),
+				`its projector's merge is ${renderNumber(projector.merge)}, not a positive integer`,
+			],
+		],
+		(named) => `An image grid is refused: ${named}.`,
+	)
+	const align = projector.patch * projector.merge
+	const factor = Math.fround(align)
+	const sides = [width, height]
+	const [roundedWidth = align, roundedHeight = align] = sides.map((side) => {
+		const quotient = Math.fround(Math.fround(side) / factor)
+		const nearest = Math.round(quotient)
+		const even = nearest - quotient === 0.5 && nearest % 2 !== 0 ? nearest - 1 : nearest
+		return Math.max(align, even * align)
+	})
+	const area = Math.fround(Math.fround(height) * Math.fround(width))
+	const ceiling = IMAGE_TOKEN_CEILING * align * align
+	const floor = IMAGE_TOKEN_FLOOR * align * align
+	const [preparedWidth = align, preparedHeight = align] =
+		roundedWidth * roundedHeight > ceiling
+			? sides.map((side) => {
+					const beta = Math.fround(Math.sqrt(Math.fround(area / Math.fround(ceiling))))
+					return Math.max(
+						align,
+						Math.floor(Math.fround(Math.fround(Math.fround(side) / beta) / factor)) * align,
+					)
+				})
+			: roundedWidth * roundedHeight < floor
+				? sides.map((side) => {
+						const beta = Math.fround(Math.sqrt(Math.fround(Math.fround(floor) / area)))
+						return Math.ceil(Math.fround(Math.fround(Math.fround(side) * beta) / factor)) * align
+					})
+				: [roundedWidth, roundedHeight]
+	return {
+		width: preparedWidth,
+		height: preparedHeight,
+		columns: preparedWidth / align,
+		rows: preparedHeight / align,
+	}
+}
+
+/**
+ * Computes the fixed-point weights of one bicubic resampling pass, as llama.cpp's Pillow-style
+ * `precompute_weights` computes them for its bicubic filter.
+ *
+ * @remarks
+ * For output position `x`: `scale = input / output`, `f = max(1, scale)`, the support is `2 * f`, and
+ * the source positions run from `trunc(center - support + 0.5)` to `trunc(center + support + 0.5)`,
+ * clamped to the input, `center = (x + 0.5) * scale`. Each weight is the cubic with `a = -0.5` at
+ * `(i - center + 0.5) / f`, normalized to sum to 1 in double precision, then scaled by
+ * 2^`RESAMPLE_PRECISION` and truncated after adding 0.5 with the weight's sign. Thrown with the
+ * `ARGUMENT` code for a length that is not a positive integer.
+ *
+ * @param input - The input length
+ * @param output - The output length
+ * @returns The pass's weights
+ *
+ * @example
+ * ```ts
+ * computeBicubicWeights(4, 2).weights.subarray(0, 4) // Int32Array [1923834, 1923834, 502623, -155987]
+ * ```
+ */
+export function computeBicubicWeights(input: number, output: number): ResampleKernel {
+	checkFaults(
+		[
+			[
+				{ input },
+				isPositiveInteger(input),
+				`its input is ${renderNumber(input)}, not a positive integer`,
+			],
+			[
+				{ output },
+				isPositiveInteger(output),
+				`its output is ${renderNumber(output)}, not a positive integer`,
+			],
+		],
+		(named) => `A resampling pass is refused: ${named}.`,
+	)
+	const scale = input / output
+	const filterscale = Math.max(1, scale)
+	const support = 2 * filterscale
+	const size = Math.ceil(support) * 2 + 1
+	const bounds = new Int32Array(output * 2)
+	const weights = new Int32Array(output * size)
+	for (let index = 0; index < output; index += 1) {
+		const center = (index + 0.5) * scale
+		const first = Math.max(0, Math.trunc(center - support + 0.5))
+		const count = Math.min(input, Math.trunc(center + support + 0.5)) - first
+		const raw = Array.from({ length: count }, (_, position) => {
+			const distance = Math.abs((position + first - center + 0.5) * (1 / filterscale))
+			return distance < 1
+				? (1.5 * distance - 2.5) * distance * distance + 1
+				: distance < 2
+					? (((distance - 5) * distance + 8) * distance - 4) * -0.5
+					: 0
+		})
+		const total = raw.reduce((sum, weight) => sum + weight, 0)
+		bounds[index * 2] = first
+		bounds[index * 2 + 1] = count
+		for (let position = 0; position < count; position += 1) {
+			const weight = total === 0 ? (raw[position] ?? 0) : (raw[position] ?? 0) / total
+			weights[index * size + position] = Math.trunc(
+				weight * 2 ** RESAMPLE_PRECISION + (weight < 0 ? -0.5 : 0.5),
+			)
+		}
+	}
+	return { size, bounds, weights }
+}
+
+/**
+ * Computes one resampled 8-bit sample: the fixed-point sum of its source samples times their weights,
+ * from half a unit, shifted back by `RESAMPLE_PRECISION` bits and clamped to 0 through 255.
+ *
+ * @param samples - The source samples
+ * @param start - The first source sample's index
+ * @param step - The distance between source samples
+ * @param weights - The weights
+ * @param offset - The first weight's index
+ * @param count - The number of source samples
+ * @returns The sample
+ *
+ * @example
+ * ```ts
+ * computeResampleValue(Uint8Array.of(10, 20), 0, 1, Int32Array.of(2 ** 21, 2 ** 21), 0, 2) // 15
+ * ```
+ */
+export function computeResampleValue(
+	samples: Uint8Array,
+	start: number,
+	step: number,
+	weights: Int32Array,
+	offset: number,
+	count: number,
+): number {
+	let total = 2 ** (RESAMPLE_PRECISION - 1)
+	for (let index = 0; index < count; index += 1) {
+		total += (samples[start + index * step] ?? 0) * (weights[offset + index] ?? 0)
+	}
+	return Math.min(255, Math.max(0, total >> RESAMPLE_PRECISION))
+}
+
+/**
+ * Resamples an image to another width, keeping its height, as llama.cpp's horizontal bicubic pass
+ * does.
+ *
+ * @param raster - The image
+ * @param width - The width to resample to
+ * @returns The resampled image
+ *
+ * @example
+ * ```ts
+ * resampleWidth({ width: 4, height: 1, samples }, 2).width // 2
+ * ```
+ */
+export function resampleWidth(raster: Raster, width: number): Raster {
+	const kernel = computeBicubicWeights(raster.width, width)
+	const samples = new Uint8Array(width * raster.height * 3)
+	for (let index = 0; index < samples.length; index += 1) {
+		const channel = index % 3
+		const pixel = (index - channel) / 3
+		const column = pixel % width
+		const row = (pixel - column) / width
+		samples[index] = computeResampleValue(
+			raster.samples,
+			(row * raster.width + (kernel.bounds[column * 2] ?? 0)) * 3 + channel,
+			3,
+			kernel.weights,
+			column * kernel.size,
+			kernel.bounds[column * 2 + 1] ?? 0,
+		)
+	}
+	return { width, height: raster.height, samples }
+}
+
+/**
+ * Resamples an image to another height, keeping its width, as llama.cpp's vertical bicubic pass
+ * does.
+ *
+ * @param raster - The image
+ * @param height - The height to resample to
+ * @returns The resampled image
+ *
+ * @example
+ * ```ts
+ * resampleHeight({ width: 1, height: 4, samples }, 2).height // 2
+ * ```
+ */
+export function resampleHeight(raster: Raster, height: number): Raster {
+	const kernel = computeBicubicWeights(raster.height, height)
+	const stride = raster.width * 3
+	const samples = new Uint8Array(stride * height)
+	for (let index = 0; index < samples.length; index += 1) {
+		const element = index % stride
+		const row = (index - element) / stride
+		samples[index] = computeResampleValue(
+			raster.samples,
+			(kernel.bounds[row * 2] ?? 0) * stride + element,
+			stride,
+			kernel.weights,
+			row * kernel.size,
+			kernel.bounds[row * 2 + 1] ?? 0,
+		)
+	}
+	return { width: raster.width, height, samples }
+}
+
+/**
+ * Refuses an image whose sides are not positive integers or whose samples do not number three per
+ * pixel, with the `ARGUMENT` code, naming every fault in one refusal.
+ *
+ * @param raster - The image
+ *
+ * @example
+ * ```ts
+ * checkRaster({ width: 1, height: 1, samples: new Uint8Array(2) }) // throws a LearnError with the ARGUMENT code
+ * ```
+ */
+export function checkRaster(raster: Raster): void {
+	checkFaults(
+		[
+			[
+				{ width: raster.width },
+				isPositiveInteger(raster.width),
+				`its width is ${renderNumber(raster.width)}, not a positive integer`,
+			],
+			[
+				{ height: raster.height },
+				isPositiveInteger(raster.height),
+				`its height is ${renderNumber(raster.height)}, not a positive integer`,
+			],
+			[
+				{ samples: raster.samples.length },
+				raster.samples.length === raster.width * raster.height * 3,
+				`it holds ${raster.samples.length} samples, not 3 for each of its ${raster.width} by ${raster.height} pixels`,
+			],
+		],
+		(named) => `An image is refused: ${named}.`,
+	)
+}
+
+/**
+ * Resizes an image, as llama.cpp's `img_tool::resize` does for a Qwen vision projector: a copy at
+ * the same size, else a bicubic pass along each side that changes, width first, with 8-bit samples
+ * between the passes.
+ *
+ * @remarks
+ * Thrown with the `ARGUMENT` code, as `checkRaster` states, for a target side that is not a positive
+ * integer, and for a changed size with a side past `RESAMPLE_LIMIT`, as llama.cpp refuses it.
+ *
+ * @param raster - The image
+ * @param width - The width to resize to
+ * @param height - The height to resize to
+ * @returns The resized image
+ *
+ * @example
+ * ```ts
+ * resizeRaster({ width: 4, height: 1, samples }, 2, 1) // the horizontal pass alone
+ * ```
+ */
+export function resizeRaster(raster: Raster, width: number, height: number): Raster {
+	checkRaster(raster)
+	checkFaults(
+		[
+			[
+				{ width },
+				isPositiveInteger(width),
+				`its width is ${renderNumber(width)}, not a positive integer`,
+			],
+			[
+				{ height },
+				isPositiveInteger(height),
+				`its height is ${renderNumber(height)}, not a positive integer`,
+			],
+		],
+		(named) => `A resize is refused: ${named}.`,
+	)
+	if (width === raster.width && height === raster.height) {
+		return { width, height, samples: raster.samples.slice() }
+	}
+	if (width > RESAMPLE_LIMIT || height > RESAMPLE_LIMIT) {
+		throw new LearnError(
+			`A resize to ${width} by ${height} pixels is refused: each side is at most ${RESAMPLE_LIMIT}.`,
+			{ code: 'ARGUMENT', context: { width, height } },
+		)
+	}
+	const wide = width === raster.width ? raster : resampleWidth(raster, width)
+	return height === raster.height ? wide : resampleHeight(wide, height)
+}
+
+/**
+ * Normalizes an image's samples for a vision encoder, as llama.cpp does: each sample divided by 255,
+ * less its channel's mean, divided by its channel's scale, every step in single precision.
+ *
+ * @remarks
+ * Writes three planes, red, then green, then blue, each row by row. Thrown with the `ARGUMENT` code,
+ * as `checkRaster` states, and for a projector whose `mean` or `scale` does not hold three numbers.
+ *
+ * @param raster - The image
+ * @param projector - The projector, whose `mean` and `scale` normalize each channel
+ * @returns The normalized samples
+ *
+ * @example
+ * ```ts
+ * normalizeRaster({ width: 1, height: 1, samples: Uint8Array.of(0, 128, 255) }, projector) // Float32Array [-1, 0.003921628, 1]
+ * ```
+ */
+export function normalizeRaster(raster: Raster, projector: Projector): Float32Array {
+	checkRaster(raster)
+	checkFaults(
+		[
+			[
+				{ mean: projector.mean.length },
+				projector.mean.length === 3 && projector.mean.every((value) => isNumber(value)),
+				`its projector's mean holds ${projector.mean.length} values, not 3 numbers`,
+			],
+			[
+				{ scale: projector.scale.length },
+				projector.scale.length === 3 && projector.scale.every((value) => isNumber(value)),
+				`its projector's scale holds ${projector.scale.length} values, not 3 numbers`,
+			],
+		],
+		(named) => `A normalization is refused: ${named}.`,
+	)
+	const plane = raster.width * raster.height
+	const values = new Float32Array(plane * 3)
+	for (let index = 0; index < values.length; index += 1) {
+		const channel = Math.floor(index / plane)
+		const sample = Math.fround((raster.samples[(index - channel * plane) * 3 + channel] ?? 0) / 255)
+		values[index] = Math.fround(
+			Math.fround(sample - Math.fround(projector.mean[channel] ?? 0)) /
+				Math.fround(projector.scale[channel] ?? 1),
+		)
+	}
+	return values
+}
+
+/**
+ * Prepares a decoded image for a vision encoder, as Ollama's llama.cpp path does: its size and token
+ * grid by `computeImageGrid`, the resize by `resizeRaster`, and the normalization by
+ * `normalizeRaster`.
+ *
+ * @remarks
+ * Thrown with the `ARGUMENT` code, as those three state.
+ *
+ * @param raster - The decoded image
+ * @param projector - The projector the image is prepared for
+ * @returns The prepared image
+ *
+ * @example
+ * ```ts
+ * prepareImage(decodePNG(file), projector).grid // { width: 640, height: 480, columns: 20, rows: 15 }
+ * ```
+ */
+export function prepareImage(raster: Raster, projector: Projector): ImageTensor {
+	checkRaster(raster)
+	const grid = computeImageGrid(raster.width, raster.height, projector)
+	return { grid, values: normalizeRaster(resizeRaster(raster, grid.width, grid.height), projector) }
 }
 
 /**
@@ -8415,14 +9897,19 @@ export function checkCount(value: number, subject: string, name: string): void {
  * must be a multiple of 4, the lanes its dot products sum in. With a compiled module, the attention
  * head width must be a multiple of 4. The
  * memory must hold the weights, the cache, and the activation rows the executor's `attend` reads and
- * writes.
+ * writes. A vision encoder's context, which carries a `projector`, refuses as `checkVisionContext`
+ * states instead.
  *
  * @example
  * ```ts
  * checkContext({ ...context, limit: 0 }) // throws a LearnError with the ARGUMENT code
  * ```
  */
-export function checkContext(context: ExecutorContext): void {
+export function checkContext(context: ExecutorContext | VisionContext): void {
+	if ('projector' in context) {
+		checkVisionContext(context)
+		return
+	}
 	const { architecture, limit, memory, module } = context
 	const { family, dimension, layers, queries, groups, head, rotary, width, vocabulary, delta } =
 		architecture
@@ -8667,7 +10154,8 @@ export function requireKernel<T>(kernel: T | undefined, destroyed: boolean): T {
  * output rows, `stride` elements apart, within the memory, and the quantized rows within their
  * region. A `BF16` command is refused: its matrices widen to `F32` on load. Every offset is a
  * non-negative number below 2^32, so a byte address at or above 2^31 compares unsigned here, and the
- * kernel reads it unsigned.
+ * kernel reads it unsigned. A vision context's regions are those `computeVisionLayout` places, and
+ * a decoder context's those `computeMemoryLayout` places.
  *
  * @example
  * ```ts
@@ -8675,11 +10163,11 @@ export function requireKernel<T>(kernel: T | undefined, destroyed: boolean): T {
  * ```
  */
 export function buildMultiplyArguments(
-	context: ExecutorContext,
+	context: ExecutorContext | VisionContext,
 	command: MultiplyCommand,
 ): readonly [number, number, number, number, number, number, number] {
 	const { weight, format, rows, columns, input, output, stride, count } = command
-	const { architecture, limit, memory, module } = context
+	const { limit, memory, module } = context
 	if (
 		![rows, columns, count].every((size) => matchesCount(size, 1)) ||
 		![weight, input, output].every((offset) => matchesCount(offset, 0)) ||
@@ -8710,7 +10198,10 @@ export function buildMultiplyArguments(
 			{ code: 'ARGUMENT', context: { format, columns } },
 		)
 	}
-	const layout = computeMemoryLayout(architecture, limit)
+	const layout =
+		'projector' in context
+			? computeVisionLayout(context.projector, limit)
+			: computeMemoryLayout(context.architecture, limit)
 	const length = memory.buffer.byteLength
 	const quantized = ACTIVATION_FORMATS[format] !== 'F32'
 	const reading = quantized ? count * computeActivationBytes(format, columns) : 0
@@ -8754,12 +10245,1027 @@ export function buildMultiplyArguments(
  * ```
  */
 export function buildQuantizeArguments(
-	context: ExecutorContext,
+	context: ExecutorContext | VisionContext,
 	command: MultiplyCommand,
 ): readonly [number, number, number, number] {
 	const [, quantized] = buildMultiplyArguments(context, command)
-	const activations = computeActivationOffset(context.architecture, context.limit)
+	const activations =
+		'projector' in context
+			? computeVisionLayout(context.projector, context.limit).activations
+			: computeActivationOffset(context.architecture, context.limit)
 	return [4 * (activations + command.input), quantized, command.columns, command.count]
+}
+
+/**
+ * Reads a projector file's metadata array of numbers stored as `float32` or `float64` values.
+ *
+ * @remarks
+ * Thrown with the `FORMAT` code when the key holds another encoding.
+ *
+ * @param metadata - The file's metadata
+ * @param key - The key to read
+ * @returns The numbers, or undefined when the key is absent
+ *
+ * @example
+ * ```ts
+ * readProjectorNumbers(metadata, 'clip.vision.image_mean') // [0.5, 0.5, 0.5]
+ * ```
+ */
+export function readProjectorNumbers(
+	metadata: ReadonlyMap<string, GGUFValue>,
+	key: string,
+): readonly number[] | undefined {
+	const value = metadata.get(key)
+	if (value === undefined) return undefined
+	if (value.encoding === 'array' && (value.element === 'float32' || value.element === 'float64')) {
+		return value.value
+	}
+	throw new LearnError(
+		`The ${renderQuoted(key)} metadata key holds a ${value.encoding} value; it holds an array of floats.`,
+		{ code: 'FORMAT', context: { key, encoding: value.encoding } },
+	)
+}
+
+/**
+ * Reads a vision encoder's shape from a projector file's `clip.*` metadata.
+ *
+ * @remarks
+ * The file must be llama.cpp's `clip` projector of a vision encoder whose graph is `qwen3vl_merger`,
+ * with `clip.use_gelu` true and no deepstack block, the graph `tools/mtmd/models/qwen3vl.cpp` builds
+ * and the encoder runs. Every key `PROJECTOR_KEYS` names is required. Thrown with the `FORMAT` code
+ * when a key is missing or holds another encoding, the file names another graph, a count is not a
+ * positive integer, the heads do not divide the dimension into heads whose width is a multiple of 4,
+ * which the two-axis rotary turns by quarters, the patch does not divide the image size, the mean or
+ * the scale is not three finite numbers with no zero scale, or the epsilon is not positive and
+ * finite.
+ *
+ * @param metadata - The projector file's metadata
+ * @returns The encoder's shape
+ *
+ * @example
+ * ```ts
+ * readProjector(header.metadata).dimension // 768, for Qwen3.5-0.8B's projector
+ * ```
+ */
+export function readProjector(metadata: ReadonlyMap<string, GGUFValue>): Projector {
+	const architecture = requireMetadata(
+		readMetadataString(metadata, GGUF_KEYS.architecture),
+		GGUF_KEYS.architecture,
+	)
+	const vision = readMetadataBoolean(metadata, CLIP_KEYS.vision)
+	const graph = readMetadataString(metadata, CLIP_KEYS.projector)
+	const gelu = readMetadataBoolean(metadata, CLIP_KEYS.gelu)
+	const deepstack = readMetadataBooleans(metadata, CLIP_KEYS.deepstack) ?? []
+	if (
+		architecture !== CLIP_ARCHITECTURE ||
+		vision !== true ||
+		graph !== CLIP_PROJECTOR ||
+		gelu !== true ||
+		deepstack.includes(true)
+	) {
+		throw new LearnError(
+			`The file is no ${CLIP_ARCHITECTURE} projector the encoder runs: it reads a vision encoder of type ${JSON.stringify(CLIP_PROJECTOR)} with ${CLIP_KEYS.gelu} true and no deepstack block.`,
+			{
+				code: 'FORMAT',
+				context: {
+					architecture,
+					vision,
+					projector: graph,
+					gelu,
+					deepstack: deepstack.filter(Boolean).length,
+				},
+			},
+		)
+	}
+	const projector: Projector = {
+		dimension: requireMetadata(
+			readMetadataInteger(metadata, PROJECTOR_KEYS.dimension),
+			PROJECTOR_KEYS.dimension,
+		),
+		layers: requireMetadata(
+			readMetadataInteger(metadata, PROJECTOR_KEYS.layers),
+			PROJECTOR_KEYS.layers,
+		),
+		heads: requireMetadata(
+			readMetadataInteger(metadata, PROJECTOR_KEYS.heads),
+			PROJECTOR_KEYS.heads,
+		),
+		width: requireMetadata(
+			readMetadataInteger(metadata, PROJECTOR_KEYS.width),
+			PROJECTOR_KEYS.width,
+		),
+		projection: requireMetadata(
+			readMetadataInteger(metadata, PROJECTOR_KEYS.projection),
+			PROJECTOR_KEYS.projection,
+		),
+		patch: requireMetadata(
+			readMetadataInteger(metadata, PROJECTOR_KEYS.patch),
+			PROJECTOR_KEYS.patch,
+		),
+		merge: requireMetadata(
+			readMetadataInteger(metadata, PROJECTOR_KEYS.merge),
+			PROJECTOR_KEYS.merge,
+		),
+		size: requireMetadata(readMetadataInteger(metadata, PROJECTOR_KEYS.size), PROJECTOR_KEYS.size),
+		epsilon: requireMetadata(
+			readMetadataNumber(metadata, PROJECTOR_KEYS.epsilon),
+			PROJECTOR_KEYS.epsilon,
+		),
+		mean: requireMetadata(readProjectorNumbers(metadata, PROJECTOR_KEYS.mean), PROJECTOR_KEYS.mean),
+		scale: requireMetadata(
+			readProjectorNumbers(metadata, PROJECTOR_KEYS.scale),
+			PROJECTOR_KEYS.scale,
+		),
+	}
+	const { dimension, layers, heads, width, projection, patch, merge, size, epsilon, mean, scale } =
+		projector
+	if (
+		![dimension, layers, heads, width, projection, patch, merge, size].every((count) =>
+			matchesCount(count, 1),
+		) ||
+		dimension % heads !== 0 ||
+		(dimension / heads) % 4 !== 0 ||
+		size % patch !== 0 ||
+		mean.length !== 3 ||
+		scale.length !== 3 ||
+		![...mean, ...scale].every(Number.isFinite) ||
+		scale.includes(0) ||
+		!(epsilon > 0) ||
+		!Number.isFinite(epsilon)
+	) {
+		throw new LearnError(
+			'The clip metadata describes no vision encoder the runtime reads: each count is a positive integer, the heads divide the dimension into heads whose width is a multiple of 4, the patch divides the image size, the mean and the scale are three finite numbers with no zero scale, and the epsilon is positive and finite.',
+			{ code: 'FORMAT', context: { ...projector } },
+		)
+	}
+	return projector
+}
+
+/**
+ * Computes where every region of a vision encoder's memory that a projector's shape and a token
+ * limit fix sits: the activations, the quantized activations, and where the weights begin.
+ *
+ * @remarks
+ * The activations sit from element 0, their rows in the order `VisionLayout` names: `merge * merge *
+ * limit` patch rows each for `patches`, `residual`, `normed`, `projected`, `attended`, and `up`, and
+ * `limit` token rows each for `merged` and `output`. The quantized region follows on a
+ * `MEMORY_ALIGNMENT` boundary and holds no byte, so the weights begin there.
+ *
+ * @param projector - The encoder's shape
+ * @param limit - The most image tokens one encode admits
+ * @returns The layout
+ *
+ * @example
+ * ```ts
+ * computeVisionLayout(projector, 1024).residual // 3_145_728, for Qwen3.5-0.8B's projector
+ * ```
+ */
+export function computeVisionLayout(projector: Projector, limit: number): VisionLayout {
+	const { dimension, width, projection, patch, merge } = projector
+	const patches = merge * merge * limit
+	const residual = patches * 3 * patch * patch
+	const normed = residual + patches * dimension
+	const projected = normed + patches * dimension
+	const attended = projected + 3 * patches * dimension
+	const up = attended + patches * dimension
+	const merged = up + patches * width
+	const output = merged + patches * dimension
+	const quantized = 4 * alignOffset(output + limit * projection, MEMORY_ALIGNMENT)
+	return {
+		activations: 0,
+		patches: 0,
+		residual,
+		normed,
+		projected,
+		attended,
+		up,
+		merged,
+		output,
+		quantized,
+		weights: quantized,
+	}
+}
+
+/**
+ * Lists the tensors a projector's vision encoder reads, with the extents each holds, in the order
+ * `computeProjectorLayout` places them.
+ *
+ * @remarks
+ * The order is the patch convolution's two kernels and its bias, the position embedding, each
+ * block's `ln1`, `attn_qkv`, `attn_out`, `ln2`, `ffn_up`, and `ffn_down` tensors, each weight before
+ * its bias, then `v.post_ln`, `mm.0`, and `mm.2`. Each extent list is innermost first, as a GGUF
+ * record holds it, so a matrix lists its columns and then its rows.
+ *
+ * @param projector - The encoder's shape
+ * @returns Each tensor's name and extents
+ *
+ * @example
+ * ```ts
+ * listProjectorShapes(projector)[0] // ['v.patch_embd.weight', [16, 16, 3, 768]]
+ * ```
+ */
+export function listProjectorShapes(
+	projector: Projector,
+): ReadonlyArray<readonly [name: string, dimensions: readonly number[]]> {
+	const { dimension, layers, width, projection, patch, merge, size } = projector
+	const hidden = merge * merge * dimension
+	const kernel = [patch, patch, 3, dimension]
+	return [
+		['v.patch_embd.weight', kernel],
+		['v.patch_embd.weight.1', kernel],
+		['v.patch_embd.bias', [dimension]],
+		['v.position_embd.weight', [dimension, (size / patch) ** 2]],
+		...Array.from(
+			{ length: layers },
+			(_, layer): ReadonlyArray<readonly [string, readonly number[]]> => [
+				[`v.blk.${layer}.ln1.weight`, [dimension]],
+				[`v.blk.${layer}.ln1.bias`, [dimension]],
+				[`v.blk.${layer}.attn_qkv.weight`, [dimension, 3 * dimension]],
+				[`v.blk.${layer}.attn_qkv.bias`, [3 * dimension]],
+				[`v.blk.${layer}.attn_out.weight`, [dimension, dimension]],
+				[`v.blk.${layer}.attn_out.bias`, [dimension]],
+				[`v.blk.${layer}.ln2.weight`, [dimension]],
+				[`v.blk.${layer}.ln2.bias`, [dimension]],
+				[`v.blk.${layer}.ffn_up.weight`, [dimension, width]],
+				[`v.blk.${layer}.ffn_up.bias`, [width]],
+				[`v.blk.${layer}.ffn_down.weight`, [width, dimension]],
+				[`v.blk.${layer}.ffn_down.bias`, [dimension]],
+			],
+		).flat(),
+		['v.post_ln.weight', [dimension]],
+		['v.post_ln.bias', [dimension]],
+		['mm.0.weight', [hidden, hidden]],
+		['mm.0.bias', [hidden]],
+		['mm.2.weight', [hidden, projection]],
+		['mm.2.bias', [projection]],
+	]
+}
+
+/**
+ * Computes where every weight of a projector's vision encoder sits in the encoder's memory, from the
+ * byte where `computeVisionLayout` begins the weights.
+ *
+ * @remarks
+ * Every tensor takes 32-bit floats, an `F16` or `BF16` one widened on load, in the order
+ * `listProjectorShapes` lists, each starting on a 64-byte boundary. A matrix's rows are its outermost
+ * extent, so each patch kernel holds `dimension` rows of `patch * patch * 3` values. Thrown with the
+ * `FORMAT` code when the tensors lack one the forward reads, hold one of other extents, hold one in a
+ * format other than `F32`, `F16`, or `BF16`, or hold `VISION_PRE_NORM`, a normalization before the
+ * blocks that the encoder does not run.
+ *
+ * @param projector - The encoder's shape
+ * @param limit - The most image tokens one encode admits
+ * @param tensors - The projector file's tensor records
+ * @returns The layout; its `length` is the memory's bytes
+ *
+ * @example
+ * ```ts
+ * computeProjectorLayout(projector, 1024, header.tensors).blocks.length === projector.layers // true
+ * ```
+ */
+export function computeProjectorLayout(
+	projector: Projector,
+	limit: number,
+	tensors: readonly GGUFTensor[],
+): ProjectorLayout {
+	const named = new Map(tensors.map((tensor) => [tensor.name, tensor]))
+	if (named.has(VISION_PRE_NORM)) {
+		throw new LearnError(
+			`The file holds ${renderQuoted(VISION_PRE_NORM)}, a normalization before the blocks that the encoder does not run.`,
+			{ code: 'FORMAT', context: { name: VISION_PRE_NORM } },
+		)
+	}
+	const shapes = listProjectorShapes(projector)
+	const sizes = shapes.map(([name, dimensions]) => {
+		const tensor = named.get(name)
+		if (tensor === undefined) {
+			throw new LearnError(`The file lacks the tensor ${renderQuoted(name)}.`, {
+				code: 'FORMAT',
+				context: { name },
+			})
+		}
+		if (!matchesElements(tensor.dimensions, dimensions)) {
+			throw new LearnError(
+				`The tensor ${renderQuoted(name)} has extents [${tensor.dimensions.join(', ')}]; the encoder reads [${dimensions.join(', ')}].`,
+				{ code: 'FORMAT', context: { name, dimensions: tensor.dimensions, expected: dimensions } },
+			)
+		}
+		if (tensor.format !== 'F32' && tensor.format !== 'F16' && tensor.format !== 'BF16') {
+			throw new LearnError(
+				`The tensor ${renderQuoted(name)} is stored as ${tensor.format}; the encoder reads F32, F16, and BF16 tensors.`,
+				{ code: 'FORMAT', context: { name, format: tensor.format } },
+			)
+		}
+		return 4 * computeElements(dimensions)
+	})
+	const offsets = new Float64Array(sizes.length)
+	let next = computeVisionLayout(projector, limit).weights
+	for (let index = 0; index < sizes.length; index += 1) {
+		offsets[index] = next
+		next = alignOffset(next + (sizes[index] ?? 0), 4 * MEMORY_ALIGNMENT)
+	}
+	const regions = shapes.map(([, dimensions], index): MatrixLayout => ({
+		offset: offsets[index] ?? 0,
+		format: 'F32',
+		rows: dimensions.length > 1 ? (dimensions.at(-1) ?? 1) : 1,
+	}))
+	const empty: MatrixLayout = { offset: 0, format: 'F32', rows: 0 }
+	const [first = empty, second = empty, bias = empty, position = empty] = regions
+	const tail = regions.slice(4 + 12 * projector.layers)
+	const [gain = empty, shift = empty, hidden = empty, hiddenBias = empty, output = empty] = tail
+	const outputBias = tail[5] ?? empty
+	return {
+		patch: [first, second],
+		bias: bias.offset,
+		position: position.offset,
+		blocks: Array.from({ length: projector.layers }, (_, layer): VisionBlockLayout => {
+			const [
+				attention = empty,
+				attentionBias = empty,
+				projection = empty,
+				projectionBias = empty,
+				attended = empty,
+				attendedBias = empty,
+				feedforward = empty,
+				feedforwardBias = empty,
+				up = empty,
+				upBias = empty,
+				down = empty,
+				downBias = empty,
+			] = regions.slice(4 + 12 * layer, 16 + 12 * layer)
+			return {
+				attention: { gain: attention.offset, bias: attentionBias.offset },
+				projection: { matrix: projection, bias: projectionBias.offset },
+				output: { matrix: attended, bias: attendedBias.offset },
+				feedforward: { gain: feedforward.offset, bias: feedforwardBias.offset },
+				up: { matrix: up, bias: upBias.offset },
+				down: { matrix: down, bias: downBias.offset },
+			}
+		}),
+		norm: { gain: gain.offset, bias: shift.offset },
+		hidden: { matrix: hidden, bias: hiddenBias.offset },
+		output: { matrix: output, bias: outputBias.offset },
+		length: next,
+	}
+}
+
+/**
+ * Lists every region of a projector layout, in the order `listProjectorShapes` lists the tensors
+ * they hold: each matrix as its layout, and each gain, bias, and table as one `F32` row at its byte
+ * offset.
+ *
+ * @param weights - Where the projector's weights sit
+ * @returns The regions, in tensor order
+ *
+ * @example
+ * ```ts
+ * listProjectorRegions(weights).length === listProjectorShapes(projector).length // true
+ * ```
+ */
+export function listProjectorRegions(weights: ProjectorLayout): readonly MatrixLayout[] {
+	const entries: ReadonlyArray<number | MatrixLayout> = [
+		...weights.patch,
+		weights.bias,
+		weights.position,
+		...weights.blocks.flatMap((block) => [
+			block.attention.gain,
+			block.attention.bias,
+			block.projection.matrix,
+			block.projection.bias,
+			block.output.matrix,
+			block.output.bias,
+			block.feedforward.gain,
+			block.feedforward.bias,
+			block.up.matrix,
+			block.up.bias,
+			block.down.matrix,
+			block.down.bias,
+		]),
+		weights.norm.gain,
+		weights.norm.bias,
+		weights.hidden.matrix,
+		weights.hidden.bias,
+		weights.output.matrix,
+		weights.output.bias,
+	]
+	return entries.map((entry): MatrixLayout =>
+		typeof entry === 'number' ? { offset: entry, format: 'F32', rows: 1 } : entry,
+	)
+}
+
+/**
+ * Writes a projector file's vision weights into an encoder's memory where a projector layout places
+ * them, each tensor as 32-bit floats.
+ *
+ * @remarks
+ * An `F32` tensor is copied as its stored bytes, and an `F16` or `BF16` one widened. The layout must
+ * come from `computeProjectorLayout` over the same header, which refuses a missing tensor, one of
+ * other extents, and one of another format. Thrown with the `FORMAT` code when the header lacks a
+ * tensor the layout places, and with the `ARGUMENT` code when the layout places another number of
+ * regions than the header's projector reads.
+ *
+ * @param memory - The encoder's memory, at least `weights.length` bytes long
+ * @param bytes - The whole projector file
+ * @param header - The file's header
+ * @param weights - Where the weights go
+ *
+ * @example
+ * ```ts
+ * writeProjectorWeights(memory, bytes, header, computeProjectorLayout(projector, 1024, header.tensors))
+ * ```
+ */
+export function writeProjectorWeights(
+	memory: WebAssembly.Memory,
+	bytes: Uint8Array,
+	header: GGUFHeader,
+	weights: ProjectorLayout,
+): void {
+	const target = new Uint8Array(memory.buffer)
+	const named = new Map(header.tensors.map((tensor) => [tensor.name, tensor]))
+	const shapes = listProjectorShapes(readProjector(header.metadata))
+	const regions = listProjectorRegions(weights)
+	if (shapes.length !== regions.length) {
+		throw new LearnError(
+			`The layout places ${regions.length} regions; the file's projector reads ${shapes.length} tensors.`,
+			{ code: 'ARGUMENT', context: { regions: regions.length, tensors: shapes.length } },
+		)
+	}
+	for (const [index, [name]] of shapes.entries()) {
+		const tensor = named.get(name)
+		if (tensor === undefined) {
+			throw new LearnError(`The file lacks the tensor ${renderQuoted(name)}.`, {
+				code: 'FORMAT',
+				context: { name },
+			})
+		}
+		const source = bytes.subarray(
+			header.offset + tensor.offset,
+			header.offset + tensor.offset + computeTensorBytes(tensor),
+		)
+		target.set(
+			tensor.format === 'F32' ? source : new Uint8Array(widenTensor(source, tensor.format).buffer),
+			regions[index]?.offset ?? 0,
+		)
+	}
+}
+
+/**
+ * Refuses a vision context an executor cannot run an encoder's multiplies over, with the `ARGUMENT`
+ * code.
+ *
+ * @remarks
+ * The projector's counts and the limit must be positive integers, the heads must divide the
+ * dimension into heads whose width is a multiple of 4, the patch must divide the image size, and the
+ * memory must hold the activation rows `computeVisionLayout` places.
+ *
+ * @param context - The vision context
+ *
+ * @example
+ * ```ts
+ * checkVisionContext({ ...context, limit: 0 }) // throws a LearnError with the ARGUMENT code
+ * ```
+ */
+export function checkVisionContext(context: VisionContext): void {
+	const { projector, limit, memory } = context
+	const { dimension, layers, heads, width, projection, patch, merge, size } = projector
+	const counts = { dimension, layers, heads, width, projection, patch, merge, size, limit }
+	const invalid = Object.entries(counts).filter(([, count]) => !matchesCount(count, 1))
+	if (invalid.length > 0) {
+		throw new LearnError(
+			`The vision context needs positive integers; ${invalid.map(([key]) => key).join(', ')} is not one.`,
+			{ code: 'ARGUMENT', context: counts },
+		)
+	}
+	if (dimension % heads !== 0 || (dimension / heads) % 4 !== 0 || size % patch !== 0) {
+		throw new LearnError(
+			`The projector needs its ${heads} heads to divide its dimension of ${dimension} into heads whose width is a multiple of 4, and its patch of ${patch} to divide its image size of ${size}.`,
+			{ code: 'ARGUMENT', context: { dimension, heads, patch, size } },
+		)
+	}
+	const needed = computeVisionLayout(projector, limit).weights
+	if (memory.buffer.byteLength < needed) {
+		throw new LearnError(
+			`The memory holds ${memory.buffer.byteLength} bytes; the encoder's activation rows need at least ${needed}.`,
+			{ code: 'ARGUMENT', context: { bytes: memory.buffer.byteLength, needed } },
+		)
+	}
+}
+
+/**
+ * Refuses a command a vision context cannot run, with the `ARGUMENT` code, and narrows the context
+ * to a decoder's otherwise.
+ *
+ * @remarks
+ * A vision memory holds no decoder cache, so an executor started on a vision context runs `multiply`
+ * alone, and refuses `attend`, `gate`, `convolve`, and `recur`.
+ *
+ * @param context - The context the executor started on
+ * @param command - The command's name, named in the refusal
+ *
+ * @example
+ * ```ts
+ * checkVisionCommand(visionContext, 'attend') // throws a LearnError with the ARGUMENT code
+ * ```
+ */
+export function checkVisionCommand(
+	context: ExecutorContext | VisionContext,
+	command: string,
+): asserts context is ExecutorContext {
+	if ('projector' in context) {
+		throw new LearnError(
+			`An executor started on a vision context runs multiply alone; ${command} reads a decoder's cache.`,
+			{ code: 'ARGUMENT', context: { command } },
+		)
+	}
+}
+
+/**
+ * Computes the order a vision encoder reads an image's patches in: by token row, token column, row
+ * within the token, and column within the token, as llama.cpp's `qwen3vl` graph reorders them.
+ *
+ * @remarks
+ * A token merges a square of `merge * merge` patches, so the patches of one token sit together, as
+ * the merger reads them. Entry `s` holds the row and column of the patch at position `s`
+ * (`tools/mtmd/models/qwen3vl.cpp:18-31`, `mtmd-subcontext.cpp:1159-1180`).
+ *
+ * @param columns - The patches across, a multiple of `merge`
+ * @param rows - The patches down, a multiple of `merge`
+ * @param merge - The side, in patches, of one token's square
+ * @returns Each position's patch row and column
+ *
+ * @example
+ * ```ts
+ * computePatchOrder(4, 2, 2).slice(0, 5) // [[0, 0], [0, 1], [1, 0], [1, 1], [0, 2]]
+ * ```
+ */
+export function computePatchOrder(
+	columns: number,
+	rows: number,
+	merge: number,
+): ReadonlyArray<readonly [row: number, column: number]> {
+	const across = columns / merge
+	const square = merge * merge
+	return Array.from({ length: columns * rows }, (_, index): readonly [number, number] => {
+		const token = Math.floor(index / square)
+		const within = index - token * square
+		const line = Math.floor(token / across)
+		const step = Math.floor(within / merge)
+		return [line * merge + step, (token - line * across) * merge + (within - step * merge)]
+	})
+}
+
+/**
+ * Writes a prepared image's patch input rows, one per patch in `computePatchOrder`'s order, each the
+ * patch's `patch * patch * 3` values by channel, row, and column, as llama.cpp's `im2col` reads them
+ * for the patch convolution.
+ *
+ * @param view - The memory's 32-bit floats
+ * @param offset - The element offset of the first row
+ * @param image - The prepared image, whose sides are multiples of the projector's `patch * merge`
+ * @param projector - The encoder's shape
+ *
+ * @example
+ * ```ts
+ * writePatchRows(view, layout.activations + layout.patches, image, projector)
+ * ```
+ */
+export function writePatchRows(
+	view: Float32Array,
+	offset: number,
+	image: ImageTensor,
+	projector: Projector,
+): void {
+	const { patch, merge } = projector
+	const { width, height } = image.grid
+	const area = patch * patch
+	const span = 3 * area
+	const plane = width * height
+	for (const [position, [row, column]] of computePatchOrder(
+		width / patch,
+		height / patch,
+		merge,
+	).entries()) {
+		for (let item = 0; item < span; item += 1) {
+			const channel = Math.floor(item / area)
+			const rest = item - channel * area
+			const line = Math.floor(rest / patch)
+			view[offset + position * span + item] =
+				image.values[
+					channel * plane + (row * patch + line) * width + column * patch + (rest - line * patch)
+				] ?? 0
+		}
+	}
+}
+
+/**
+ * Computes the position embedding of an image's patches, in `computePatchOrder`'s order: the
+ * projector's grid resized to the image's patch grid, as llama.cpp's `qwen3vl` graph resizes it.
+ *
+ * @remarks
+ * The table holds a square grid of `size / patch` patches a side, row by row, `dimension` values a
+ * patch. A grid of the table's side is copied unchanged. Any other grid is resized bilinearly with
+ * aligned corners and no antialiasing, in single precision, as `ggml_compute_forward_upscale_f32`
+ * computes it (`ggml-cpu/ops.cpp:8340-8353, 8432-8468`, `tools/mtmd/mtmd-graph.cpp:82-102`).
+ *
+ * @param view - The memory's 32-bit floats
+ * @param table - The element offset of the projector's position embedding
+ * @param projector - The encoder's shape
+ * @param columns - The patches across
+ * @param rows - The patches down
+ * @returns A fresh array of `columns * rows * dimension` values
+ *
+ * @example
+ * ```ts
+ * computePatchPositions(view, weights.position / 4, projector, 40, 30).length // 40 * 30 * 768
+ * ```
+ */
+export function computePatchPositions(
+	view: Float32Array,
+	table: number,
+	projector: Projector,
+	columns: number,
+	rows: number,
+): Float32Array<ArrayBuffer> {
+	const { dimension, merge, patch, size } = projector
+	const side = size / patch
+	const order = computePatchOrder(columns, rows, merge)
+	const length = order.length * dimension
+	if (columns === side && rows === side) {
+		return Float32Array.from({ length }, (_, at) => {
+			const position = Math.floor(at / dimension)
+			const [row = 0, column = 0] = order[position] ?? []
+			return view[table + (row * side + column) * dimension + (at - position * dimension)] ?? 0
+		})
+	}
+	const across = Math.fround(columns > 1 && side > 1 ? (columns - 1) / (side - 1) : columns / side)
+	const down = Math.fround(rows > 1 && side > 1 ? (rows - 1) / (side - 1) : rows / side)
+	return Float32Array.from({ length }, (_, at) => {
+		const position = Math.floor(at / dimension)
+		const lane = at - position * dimension
+		const [row = 0, column = 0] = order[position] ?? []
+		const y = Math.fround(row / down)
+		const x = Math.fround(column / across)
+		const top = Math.max(0, Math.min(Math.floor(y), side - 1))
+		const bottom = Math.max(0, Math.min(Math.floor(y) + 1, side - 1))
+		const left = Math.max(0, Math.min(Math.floor(x), side - 1))
+		const right = Math.max(0, Math.min(Math.floor(x) + 1, side - 1))
+		const dy = Math.max(0, Math.min(Math.fround(y - top), 1))
+		const dx = Math.max(0, Math.min(Math.fround(x - left), 1))
+		const a = view[table + (top * side + left) * dimension + lane] ?? 0
+		const b = view[table + (top * side + right) * dimension + lane] ?? 0
+		const c = view[table + (bottom * side + left) * dimension + lane] ?? 0
+		const d = view[table + (bottom * side + right) * dimension + lane] ?? 0
+		const ex = Math.fround(1 - dx)
+		const ey = Math.fround(1 - dy)
+		const ab = Math.fround(
+			Math.fround(Math.fround(a * ex) * ey) + Math.fround(Math.fround(b * dx) * ey),
+		)
+		return Math.fround(
+			Math.fround(ab + Math.fround(Math.fround(c * ex) * dy)) +
+				Math.fround(Math.fround(d * dx) * dy),
+		)
+	})
+}
+
+/**
+ * Computes the two-axis rotary's cosine and sine for each patch and pair, in `computePatchOrder`'s
+ * order, as llama.cpp's vision rotary computes them.
+ *
+ * @remarks
+ * Pair `i` of a head turns elements `i` and `i + head / 2`. A pair below `head / 4` turns by the
+ * patch's row, and every other pair by its column, each angle the position times `scale^j`, where
+ * `j` counts the pairs from the first of its quarter and `scale` is `VISION_THETA^(-4 / head)`. Each
+ * angle is the position multiplied by `scale` once per step in single precision, as
+ * `ggml_mrope_cache_init` with its independent sections steps it (`ggml-cpu/ops.cpp:6351-6418,
+ * 6503`; `tools/mtmd/models/qwen3vl.cpp:103-109`). The cosine and sine are the host's `Math.cos` and
+ * `Math.sin`, stored in single precision. Entry `position * head + 2 * i` holds pair `i`'s cosine,
+ * and the entry after it its sine.
+ *
+ * @param head - The width of one head, a multiple of 4
+ * @param columns - The patches across
+ * @param rows - The patches down
+ * @param merge - The side, in patches, of one token's square
+ * @returns A fresh array of `columns * rows * head` values
+ *
+ * @example
+ * ```ts
+ * computePatchAngles(64, 40, 30, 2).length // 40 * 30 * 64
+ * ```
+ */
+export function computePatchAngles(
+	head: number,
+	columns: number,
+	rows: number,
+	merge: number,
+): Float32Array<ArrayBuffer> {
+	const order = computePatchOrder(columns, rows, merge)
+	const quarter = head / 4
+	const scale = Math.fround(VISION_THETA ** Math.fround(-2 / (head / 2)))
+	return Float32Array.from({ length: order.length * head }, (_, at) => {
+		const position = Math.floor(at / head)
+		const slot = at - position * head
+		const pair = Math.floor(slot / 2)
+		const [row = 0, column = 0] = order[position] ?? []
+		const start = pair < quarter ? row : column
+		const steps = pair < quarter ? pair : pair - quarter
+		const angle = Array.from({ length: steps }).reduce<number>(
+			(theta) => Math.fround(theta * scale),
+			start,
+		)
+		return slot % 2 === 0 ? Math.cos(angle) : Math.sin(angle)
+	})
+}
+
+/**
+ * Turns the query and key heads of an encoder's fused projection rows by the two-axis rotary, in
+ * place, as llama.cpp's `rotate_pairs` turns a vision rotary's pairs.
+ *
+ * @remarks
+ * Each row holds the queries, the keys, and the values, `heads * head` values each. The pair `(a, b)`
+ * of elements `i` and `i + head / 2` becomes `(a cos − b sin, a sin + b cos)`, each product and sum
+ * rounded to single precision (`ggml-cpu/ops.cpp:6422-6439, 6574-6576`).
+ *
+ * @param view - The memory's 32-bit floats
+ * @param offset - The element offset of the first fused row
+ * @param angles - The angles `computePatchAngles` gives for the image
+ * @param count - The number of rows
+ * @param heads - The heads of each of the queries and the keys
+ * @param head - The width of one head
+ *
+ * @example
+ * ```ts
+ * rotatePatchRows(view, layout.projected, angles, count, 12, 64)
+ * ```
+ */
+export function rotatePatchRows(
+	view: Float32Array,
+	offset: number,
+	angles: Float32Array,
+	count: number,
+	heads: number,
+	head: number,
+): void {
+	const stride = 3 * heads * head
+	const half = head / 2
+	for (let item = 0; item < 2 * heads * count; item += 1) {
+		const position = Math.floor(item / (2 * heads))
+		const base = offset + position * stride + (item - position * 2 * heads) * head
+		for (let pair = 0; pair < half; pair += 1) {
+			const cosine = angles[position * head + 2 * pair] ?? 0
+			const sine = angles[position * head + 2 * pair + 1] ?? 0
+			const first = view[base + pair] ?? 0
+			const second = view[base + pair + half] ?? 0
+			view[base + pair] = Math.fround(first * cosine) - Math.fround(second * sine)
+			view[base + pair + half] = Math.fround(first * sine) + Math.fround(second * cosine)
+		}
+	}
+}
+
+/**
+ * Runs an encoder block's attention over every patch, unmasked, writing each output row into the
+ * memory.
+ *
+ * @remarks
+ * Each fused row holds the queries, the keys, and the values, `heads * head` values each. Each head
+ * of each patch attends every patch of the image, with no mask and no window
+ * (`tools/mtmd/mtmd-graph.cpp:558-628`), in the arithmetic `attendRows` states: each score the double
+ * precision dot product scaled by `1 / √head`, the weights through `computeMasses`, and each output
+ * element the weighted sum over the mass, stored in single precision. Output row `p` holds patch
+ * `p`'s heads in order.
+ *
+ * @param view - The memory's 32-bit floats
+ * @param strict - If `true`, exponentiates through `exponentiate`; if `false`, through `Math.exp`
+ * @param projected - The element offset of the first fused row
+ * @param attended - The element offset of the first output row
+ * @param count - The number of patches
+ * @param heads - The number of heads
+ * @param head - The width of one head
+ *
+ * @example
+ * ```ts
+ * attendVisionRows(view, true, layout.projected, layout.attended, count, 12, 64)
+ * ```
+ */
+export function attendVisionRows(
+	view: Float32Array,
+	strict: boolean,
+	projected: number,
+	attended: number,
+	count: number,
+	heads: number,
+	head: number,
+): void {
+	const dimension = heads * head
+	const stride = 3 * dimension
+	const scale = 1 / Math.sqrt(head)
+	for (let item = 0; item < count * heads; item += 1) {
+		const position = Math.floor(item / heads)
+		const index = item - position * heads
+		const query = projected + position * stride + index * head
+		const key = projected + dimension + index * head
+		const value = projected + 2 * dimension + index * head
+		const target = attended + position * dimension + index * head
+		const scores = new Float64Array(count)
+		for (let other = 0; other < count; other += 1) {
+			scores[other] = computeDot(view, query, key + other * stride, head) * scale
+		}
+		const weights = computeMasses(scores, strict)
+		const mass = weights.reduce((total, weight) => total + weight, 0)
+		for (let lane = 0; lane < head; lane += 1) {
+			const column = value + lane
+			let sum = 0
+			for (let other = 0; other < weights.length; other += 1) {
+				sum += (weights[other] ?? 0) * (view[column + other * stride] ?? 0)
+			}
+			view[target + lane] = sum / mass
+		}
+	}
+}
+
+/**
+ * Writes rows layer-normalized, multiplied by a gain, and shifted by a bias, in single precision, as
+ * llama.cpp's scalar `ggml_norm`, `ggml_mul`, and `ggml_add` compute them.
+ *
+ * @remarks
+ * Each row's mean is its double precision sum, rounded, over the width; each centered value is
+ * rounded; the variance is the double precision sum of the rounded squares over the width; and the
+ * scale is `1 / √(variance + epsilon)`, every step rounded to single precision
+ * (`ggml-cpu/ops.cpp:4133-4176`, `ggml-cpu/vec.cpp:628-702`). Each element is then the rounded
+ * product of its centered value and the scale, times its gain, plus its bias, each step rounded.
+ *
+ * @param view - The memory's 32-bit floats
+ * @param gain - The element offset of the gains
+ * @param bias - The element offset of the biases
+ * @param source - The element offset of the first row read
+ * @param target - The element offset of the first row written
+ * @param rows - The number of rows
+ * @param width - The width of one row
+ * @param epsilon - The normalization's epsilon
+ *
+ * @example
+ * ```ts
+ * writeLayerNormRows(view, block.attention.gain / 4, block.attention.bias / 4, residual, normed, count, 768, 1e-6)
+ * ```
+ */
+export function writeLayerNormRows(
+	view: Float32Array,
+	gain: number,
+	bias: number,
+	source: number,
+	target: number,
+	rows: number,
+	width: number,
+	epsilon: number,
+): void {
+	for (let row = 0; row < rows; row += 1) {
+		const start = source + row * width
+		let sum = 0
+		for (let lane = 0; lane < width; lane += 1) sum += view[start + lane] ?? 0
+		const mean = Math.fround(Math.fround(sum) / width)
+		const centered = Float32Array.from(
+			{ length: width },
+			(_, lane) => (view[start + lane] ?? 0) - mean,
+		)
+		let squares = 0
+		for (let lane = 0; lane < width; lane += 1) {
+			squares += Math.fround((centered[lane] ?? 0) * (centered[lane] ?? 0))
+		}
+		const scale = Math.fround(
+			1 / Math.fround(Math.sqrt(Math.fround(Math.fround(squares / width) + epsilon))),
+		)
+		for (let lane = 0; lane < width; lane += 1) {
+			view[target + row * width + lane] =
+				Math.fround(Math.fround((centered[lane] ?? 0) * scale) * (view[gain + lane] ?? 0)) +
+				(view[bias + lane] ?? 0)
+		}
+	}
+}
+
+/**
+ * Computes llama.cpp's table GELU of a single-precision number on the CPU.
+ *
+ * @remarks
+ * At or below `-GELU_LIMIT` it returns 0, and at or above `GELU_LIMIT` the number itself. Otherwise
+ * it rounds the number to half precision, takes the tanh GELU `0.5x(1 + tanh(√(2/π) x (1 +
+ * 0.044715x²)))` of that value with every step in single precision, and rounds the result to half
+ * precision, which is the entry `ggml_table_gelu_f16` holds (`ggml-cpu/vec.h:992-999, 1029-1043`,
+ * `ggml-cpu.c:3927-3935`). The tanh is the host's `Math.tanh`, rounded to single precision.
+ *
+ * @param value - The number
+ * @returns The GELU, a half-precision value
+ *
+ * @example
+ * ```ts
+ * computeGELU(0) // 0
+ * computeGELU(12) // 12
+ * ```
+ */
+export function computeGELU(value: number): number {
+	if (value <= -GELU_LIMIT) return 0
+	if (value >= GELU_LIMIT) return value
+	const x = roundHalf(Math.fround(value))
+	const inner = Math.fround(
+		Math.fround(GELU_SCALE * x) *
+			Math.fround(1 + Math.fround(Math.fround(GELU_COEFFICIENT * x) * x)),
+	)
+	return roundHalf(
+		Math.fround(Math.fround(0.5 * x) * Math.fround(1 + Math.fround(Math.tanh(inner)))),
+	)
+}
+
+/**
+ * Refuses encoder options that an encoder cannot run over, with the `ARGUMENT` code, naming every
+ * fault in one refusal.
+ *
+ * @remarks
+ * It refuses first as `checkContext` states, for a vision context no executor starts on. Then it
+ * reads these faults from the options alone: a `digest` that is not 64 lowercase hexadecimal
+ * characters, a memory that holds fewer bytes than the `weights` layout's `length`, and an executor
+ * whose `shared` is `true` over a memory that is not shared.
+ *
+ * @param options - The encoder's options
+ *
+ * @example
+ * ```ts
+ * checkEncoderOptions({ ...options, digest: 'abc' }) // throws a LearnError with the ARGUMENT code
+ * ```
+ */
+export function checkEncoderOptions(options: EncoderOptions): void {
+	const { context, weights, executor, digest } = options
+	checkContext(context)
+	const bytes = context.memory.buffer.byteLength
+	checkFaults(
+		[
+			[
+				{ digest },
+				isString(digest) && SHA256_PATTERN.test(digest),
+				`digest is ${isString(digest) ? renderQuoted(digest) : `of type ${typeof digest}`}, not 64 lowercase hexadecimal characters`,
+			],
+			[
+				{ bytes, needed: weights.length },
+				bytes >= weights.length,
+				`the memory holds ${bytes} bytes, fewer than the ${weights.length} its weight layout places`,
+			],
+			[
+				{ shared: executor.shared },
+				!executor.shared || isSharedArrayBuffer(context.memory.buffer),
+				'the executor needs a shared memory, and the memory is not shared',
+			],
+		],
+		(named) => `An encoder refuses its options: ${named}.`,
+	)
+}
+
+/**
+ * Refuses a prepared image an encoder cannot read, with the `ARGUMENT` code, naming every fault in
+ * one refusal.
+ *
+ * @remarks
+ * The grid's sides must be positive multiples of the projector's `patch * merge`, its `columns` and
+ * `rows` must count those multiples, its tokens must be at most `limit`, and `values` must be a
+ * `Float32Array` of three planes of `width * height` values.
+ *
+ * @param image - The prepared image
+ * @param projector - The encoder's shape
+ * @param limit - The most image tokens one encode reads
+ *
+ * @example
+ * ```ts
+ * checkEncoderImage({ ...image, values: new Float32Array(1) }, projector, 1024) // throws a LearnError with the ARGUMENT code
+ * ```
+ */
+export function checkEncoderImage(image: ImageTensor, projector: Projector, limit: number): void {
+	const { grid, values } = image
+	const { width, height, columns, rows } = grid
+	const side = projector.patch * projector.merge
+	checkFaults(
+		[
+			[
+				{ width, height },
+				matchesCount(width, 1) &&
+					matchesCount(height, 1) &&
+					width % side === 0 &&
+					height % side === 0,
+				`the image of ${renderNumber(width)} by ${renderNumber(height)} pixels is no positive multiple of ${side} a side`,
+			],
+			[
+				{ columns, rows },
+				columns === width / side && rows === height / side,
+				`the grid counts ${renderNumber(columns)} by ${renderNumber(rows)} tokens, not ${width / side} by ${height / side}`,
+			],
+			[
+				{ tokens: columns * rows, limit },
+				columns * rows <= limit,
+				`the image takes ${columns * rows} tokens, more than the limit of ${limit}`,
+			],
+			[
+				{ values: values instanceof Float32Array ? values.length : typeof values },
+				values instanceof Float32Array && values.length === 3 * width * height,
+				`values holds ${values instanceof Float32Array ? values.length : 'no Float32Array of'} values, not the ${3 * width * height} of three planes`,
+			],
+		],
+		(named) => `An encoder refuses the image: ${named}.`,
+	)
 }
 
 /**
@@ -9917,14 +12423,17 @@ export function matchesOutOfVocabulary(token: number, vocabulary: number): boole
  * Refuses a forward the backbone cannot run, with the `ARGUMENT` code.
  *
  * @remarks
- * A forward reads 1 to `limit` tokens, each a safe integer from 0 to below
- * `architecture.vocabulary`, and the depth is an integer from 1 to `architecture.layers`. A
+ * A forward reads a sequence that fills 1 to `limit` cache rows, as `countSequenceRows` counts them,
+ * and ends with a token id. Each token id is a safe integer from 0 to below
+ * `architecture.vocabulary`. Each image's grid holds a positive whole number of columns and rows,
+ * its values hold one `architecture.dimension`-wide row per token of the grid, and the architecture
+ * holds the `sections` its rows turn by. The depth is an integer from 1 to `architecture.layers`. A
  * `predict` checks its sequence at the depth `architecture.layers`, because it runs every block.
  *
- * @param tokens - The forward's token ids
+ * @param sequence - The forward's token ids and image embeddings
  * @param depth - The number of decoder blocks to run
  * @param architecture - The decoder's shape
- * @param limit - The most tokens one forward admits
+ * @param limit - The most cache rows one forward admits
  *
  * @example
  * ```ts
@@ -9932,25 +12441,49 @@ export function matchesOutOfVocabulary(token: number, vocabulary: number): boole
  * ```
  */
 export function checkForward(
-	tokens: readonly number[],
+	sequence: readonly SequenceEntry[],
 	depth: number,
 	architecture: Architecture,
 	limit: number,
 ): void {
-	if (tokens.length === 0 || tokens.length > limit) {
-		throw new LearnError(`A forward reads 1 to ${limit} tokens; this one holds ${tokens.length}.`, {
+	const { dimension, vocabulary, sections } = architecture
+	const image = sequence.findIndex(
+		(entry) => typeof entry !== 'number' && !matchesSequenceImage(entry, dimension),
+	)
+	if (image >= 0) {
+		throw new LearnError(
+			`Entry ${image} of the forward is an image whose grid holds no positive whole columns and rows, or whose values hold no ${dimension}-wide row per token of the grid.`,
+			{ code: 'ARGUMENT', context: { index: image } },
+		)
+	}
+	const rows = countSequenceRows(sequence)
+	if (sequence.length === 0 || rows > limit) {
+		throw new LearnError(`A forward reads 1 to ${limit} tokens; this one holds ${rows}.`, {
 			code: 'ARGUMENT',
-			context: { tokens: tokens.length, limit },
+			context: { tokens: rows, limit },
 		})
 	}
-	const outside = tokens.findIndex((token) =>
-		matchesOutOfVocabulary(token, architecture.vocabulary),
+	const outside = sequence.findIndex(
+		(entry) => typeof entry === 'number' && matchesOutOfVocabulary(entry, vocabulary),
 	)
 	if (outside >= 0) {
 		throw new LearnError(
-			`Token ${outside} of the forward is no id of the ${architecture.vocabulary}-token vocabulary.`,
+			`Token ${outside} of the forward is no id of the ${vocabulary}-token vocabulary.`,
 			{ code: 'ARGUMENT', context: { index: outside } },
 		)
+	}
+	const placed = sequence.findIndex((entry) => typeof entry !== 'number')
+	if (placed >= 0 && sections === undefined) {
+		throw new LearnError(
+			`Entry ${placed} of the forward is an image, and the ${architecture.family} base holds no rope.dimension_sections to turn its rows by.`,
+			{ code: 'ARGUMENT', context: { index: placed } },
+		)
+	}
+	if (typeof sequence.at(-1) !== 'number') {
+		throw new LearnError('A forward ends with a token id; this one ends with an image.', {
+			code: 'ARGUMENT',
+			context: { index: sequence.length - 1 },
+		})
 	}
 	if (!matchesCount(depth, 1) || depth > architecture.layers) {
 		throw new LearnError(
@@ -9961,12 +12494,78 @@ export function checkForward(
 }
 
 /**
- * Computes the number of leading tokens two token sequences share.
+ * Checks whether an image embedding is one a forward reads: a grid of positive whole columns and
+ * rows, and one `dimension`-wide row of values per token of the grid.
+ *
+ * @param image - The image embedding
+ * @param dimension - The text model's width
+ * @returns True if a forward reads the embedding; false otherwise
+ *
+ * @example
+ * ```ts
+ * matchesSequenceImage({ grid, values: new Float32Array(4 * 32), digest }, 32) // true, for a 2 × 2 grid
+ * ```
+ */
+export function matchesSequenceImage(image: ImageEmbedding, dimension: number): boolean {
+	const { columns, rows } = image.grid
+	return (
+		matchesCount(columns, 1) &&
+		matchesCount(rows, 1) &&
+		image.values.length === columns * rows * dimension
+	)
+}
+
+/**
+ * Computes the number of cache rows a sequence fills: one per token id, and one per token of each
+ * image's grid.
+ *
+ * @param sequence - The token ids and image embeddings
+ * @returns The number of rows
+ *
+ * @example
+ * ```ts
+ * countSequenceRows([start, embedding, end]) // 2 + embedding.grid.columns * embedding.grid.rows
+ * ```
+ */
+export function countSequenceRows(sequence: readonly SequenceEntry[]): number {
+	return sequence.reduce<number>(
+		(rows, entry) => rows + (typeof entry === 'number' ? 1 : entry.grid.columns * entry.grid.rows),
+		0,
+	)
+}
+
+/**
+ * Checks whether two sequence entries are the same: two equal token ids, or two images of one grid
+ * whose rows' digests are equal.
+ *
+ * @param one - One entry
+ * @param two - The other entry, or undefined past the other sequence's end
+ * @returns True if the entries are the same; false otherwise
+ *
+ * @example
+ * ```ts
+ * matchesSequenceEntry(198, 198) // true
+ * matchesSequenceEntry(embedding, { ...embedding, grid: { ...embedding.grid, columns: 1 } }) // false
+ * ```
+ */
+export function matchesSequenceEntry(one: SequenceEntry, two: SequenceEntry | undefined): boolean {
+	if (typeof one === 'number' || typeof two === 'number' || two === undefined) return one === two
+	return (
+		one.digest === two.digest &&
+		one.grid.columns === two.grid.columns &&
+		one.grid.rows === two.grid.rows
+	)
+}
+
+/**
+ * Computes the number of leading entries two sequences share.
  *
  * @remarks
- * A backbone of attention blocks alone reads it against the token list its cache holds: a `predict`
- * reuses that many cached positions, short of its last token, and an `embed` keeps that many. A
- * backbone with delta blocks reads it to test whether a sequence extends the cached list.
+ * Token ids match by value and images as `matchesSequenceEntry` states, by their rows' digest and
+ * their grid. A backbone of attention blocks alone reads it against the list its cache holds: a
+ * `predict` reuses that many cached entries, short of its last token, and an `embed` keeps that many.
+ * A backbone with delta blocks reads it to test whether a sequence extends the cached list, and how
+ * far a round's rows still hold.
  *
  * @param one - One sequence
  * @param two - The other sequence
@@ -9977,9 +12576,305 @@ export function checkForward(
  * computeSharedPrefix([1, 4093, 198, 504], [1, 4093, 32]) // 2
  * ```
  */
-export function computeSharedPrefix(one: readonly number[], two: readonly number[]): number {
-	const index = one.findIndex((token, position) => token !== two[position])
+export function computeSharedPrefix(
+	one: readonly SequenceEntry[],
+	two: readonly SequenceEntry[],
+): number {
+	const index = one.findIndex((entry, position) => !matchesSequenceEntry(entry, two[position]))
 	return index < 0 ? Math.min(one.length, two.length) : index
+}
+
+/**
+ * Computes each cache row's rotary position for a sequence, as llama.cpp's `mtmd` places them.
+ *
+ * @remarks
+ * A token id at position `p` takes `[p, p, p]`, and the next entry starts at `p + 1`. Image token `i`
+ * of a grid `columns` wide, starting at `p`, takes `[p, p + Math.floor(i / columns), p + (i %
+ * columns)]`, and the next entry starts at `p` plus the larger of the grid's columns and rows.
+ *
+ * @param sequence - The token ids and image embeddings
+ * @returns One position per cache row, in row order
+ *
+ * @example
+ * ```ts
+ * computeRotaryPositions([7, embedding, 9]) // [[0, 0, 0], [1, 1, 1], [1, 1, 2], [1, 2, 1], [1, 2, 2], [3, 3, 3]], for a 2 × 2 grid
+ * ```
+ */
+export function computeRotaryPositions(
+	sequence: readonly SequenceEntry[],
+): readonly RotaryPosition[] {
+	const starts = new Float64Array(sequence.length)
+	let next = 0
+	for (let index = 0; index < sequence.length; index += 1) {
+		starts[index] = next
+		const entry = sequence[index]
+		next +=
+			entry === undefined || typeof entry === 'number'
+				? 1
+				: Math.max(entry.grid.columns, entry.grid.rows)
+	}
+	return sequence.flatMap((entry, index): RotaryPosition[] => {
+		const start = starts[index] ?? 0
+		if (typeof entry === 'number') return [[start, start, start]]
+		const { columns, rows } = entry.grid
+		return Array.from({ length: columns * rows }, (_, token): RotaryPosition => [
+			start,
+			start + Math.floor(token / columns),
+			start + (token % columns),
+		])
+	})
+}
+
+/**
+ * Computes which axis of a `RotaryPosition` each rotary pair turns by, as llama.cpp's interleaved
+ * multi-axis rotary assigns them.
+ *
+ * @remarks
+ * Pair `i` reads sector `i % total`, `total` the sum of the four `sections`. A sector `s` turns by the
+ * row (1) where `s % 3 === 1` and `s < 3 * sections[1]`, by the column (2) where `s % 3 === 2` and
+ * `s < 3 * sections[2]`, by time (0) where `s % 3 === 0` and `s < 3 * sections[0]`, and otherwise by
+ * the fourth axis (3), which every text and image row holds at 0, as `ggml_mrope_cache_init` reads
+ * them. Every pair turns by time where the architecture holds no `sections`.
+ *
+ * @param architecture - The decoder's shape
+ * @returns One axis per rotary pair, `rotary / 2` of them
+ *
+ * @example
+ * ```ts
+ * computeRotaryAxes({ ...architecture, rotary: 8, sections: [2, 1, 1, 0] }) // [0, 1, 2, 0]
+ * ```
+ */
+export function computeRotaryAxes(architecture: Architecture): readonly number[] {
+	const { rotary, sections } = architecture
+	const half = rotary / 2
+	if (sections === undefined) return Array.from({ length: half }, () => 0)
+	const [time = 0, row = 0, column = 0] = sections
+	const total = sections.reduce((sum, count) => sum + count, 0)
+	return Array.from({ length: half }, (_, pair) => {
+		const sector = pair % total
+		if (sector % 3 === 1 && sector < 3 * row) return 1
+		if (sector % 3 === 2 && sector < 3 * column) return 2
+		if (sector % 3 === 0 && sector < 3 * time) return 0
+		return 3
+	})
+}
+
+/**
+ * Writes a sequence's input rows from row `past` to before row `end` into the kernel memory: each
+ * token id's embedding row, decoded as `readEmbeddingRow` reads it, and each image token's row of
+ * values as it stands.
+ *
+ * @param memory - The kernel memory
+ * @param embedding - The embedding matrix, as `WeightLayout.embedding` locates it
+ * @param dimension - The width of each row
+ * @param sequence - The token ids and image embeddings
+ * @param past - The first row to write
+ * @param end - The row after the last one to write
+ * @param offset - The element offset the first written row lands at
+ *
+ * @example
+ * ```ts
+ * writeSequenceRows(memory, weights.embedding, 32, [7, embedding, 9], 0, 6, layout.activations + layout.residual)
+ * ```
+ */
+export function writeSequenceRows(
+	memory: WebAssembly.Memory,
+	embedding: MatrixLayout,
+	dimension: number,
+	sequence: readonly SequenceEntry[],
+	past: number,
+	end: number,
+	offset: number,
+): void {
+	const view = new Float32Array(memory.buffer)
+	const rows = sequence.flatMap((entry): Array<number | Float32Array> => {
+		if (typeof entry === 'number') return [entry]
+		const { columns, rows: down } = entry.grid
+		return Array.from({ length: columns * down }, (_, token) =>
+			entry.values.subarray(token * dimension, (token + 1) * dimension),
+		)
+	})
+	for (const [index, row] of rows.slice(past, end).entries()) {
+		view.set(
+			typeof row === 'number' ? readEmbeddingRow(memory, embedding, dimension, row) : row,
+			offset + index * dimension,
+		)
+	}
+}
+
+/**
+ * Computes where a backbone's verification round writes after its weights: `ROUND_ROWS` final state
+ * rows, as many logits rows, and as many projection rows for each delta block.
+ *
+ * @remarks
+ * The region starts on the first `MEMORY_ALIGNMENT` element boundary at or after `weights` bytes, and
+ * each part starts on one, as `RoundLayout` states.
+ *
+ * @param architecture - The decoder's shape
+ * @param weights - The number of bytes the weights end at, `WeightLayout.length`
+ * @returns The layout
+ *
+ * @example
+ * ```ts
+ * computeRoundLayout(architecture, weights.length).states >= weights.length // true
+ * ```
+ */
+export function computeRoundLayout(architecture: Architecture, weights: number): RoundLayout {
+	const { dimension, vocabulary, delta } = architecture
+	const blocks = computeMixers(architecture).filter((mixer) => mixer === 'delta').length
+	const stride = delta === undefined ? 0 : computeDeltaProjection(delta)
+	const rows = ROUND_ROWS
+	const states = alignOffset(Math.ceil(weights / 4), MEMORY_ALIGNMENT)
+	const logits = alignOffset(states + rows * dimension, MEMORY_ALIGNMENT)
+	const projections = alignOffset(logits + rows * vocabulary, MEMORY_ALIGNMENT)
+	const end = alignOffset(projections + rows * blocks * stride, MEMORY_ALIGNMENT)
+	return {
+		states: 4 * states,
+		logits: 4 * logits,
+		projections: 4 * projections,
+		rows,
+		length: 4 * end,
+	}
+}
+
+/**
+ * Refuses a verification round the backbone cannot run, with the `ARGUMENT` code, naming every
+ * fault in one refusal.
+ *
+ * @remarks
+ * A round checks a `count` that is an integer from 1 to `round.rows`, over a sequence whose last
+ * `count` entries are token ids, in a memory that holds `round.length` bytes. The error's `context`
+ * holds `count`, when it is faulty or the sequence ends in fewer token ids, and `bytes` and `needed`
+ * when the memory is short.
+ *
+ * @param sequence - The round's sequence
+ * @param count - The number of rows at its end the round checks
+ * @param memory - The kernel memory
+ * @param round - The round's layout
+ *
+ * @example
+ * ```ts
+ * checkRound([7, 9], 4, memory, round) // throws a LearnError with the ARGUMENT code
+ * ```
+ */
+export function checkRound(
+	sequence: readonly SequenceEntry[],
+	count: number,
+	memory: WebAssembly.Memory,
+	round: RoundLayout,
+): void {
+	const bytes = memory.buffer.byteLength
+	const counted = matchesCount(count, 1) && count <= round.rows
+	checkFaults(
+		[
+			[{ count }, counted, `count is ${count}, not an integer from 1 to ${round.rows}`],
+			[
+				{ count },
+				!counted ||
+					(count <= sequence.length &&
+						sequence.slice(-count).every((entry) => typeof entry === 'number')),
+				`its last ${count} entries are not all token ids`,
+			],
+			[
+				{ bytes, needed: round.length },
+				bytes >= round.length,
+				`the memory holds ${bytes} bytes, fewer than the ${round.length} its round region ends at`,
+			],
+		],
+		(named) => `A verification round refuses its input: ${named}.`,
+	)
+}
+
+/**
+ * Copies every delta block's convolution window and value matrices out of the kernel memory.
+ *
+ * @param memory - The kernel memory
+ * @param architecture - The decoder's shape
+ * @param layout - The memory's layout, which locates each delta block's cache
+ * @param past - The number of cache rows the blocks have read
+ * @returns A fresh copy, one window and one set of matrices per delta block, in layer order
+ *
+ * @example
+ * ```ts
+ * copyDeltaState(memory, architecture, layout, 12).windows.length // 18, for Qwen3.5-0.8B
+ * ```
+ */
+export function copyDeltaState(
+	memory: WebAssembly.Memory,
+	architecture: Architecture,
+	layout: MemoryLayout,
+	past: number,
+): DeltaState {
+	const [window, matrix] = computeDeltaStateSizes(architecture)
+	const view = new Float32Array(memory.buffer)
+	const blocks = layout.blocks.flatMap((block) => (block.mixer === 'delta' ? [block] : []))
+	return {
+		past,
+		windows: blocks.map((block) => view.slice(block.window, block.window + window)),
+		matrices: blocks.map((block) => view.slice(block.matrix, block.matrix + matrix)),
+	}
+}
+
+/**
+ * Writes a copy `copyDeltaState` took back over every delta block's convolution window and value
+ * matrices.
+ *
+ * @remarks
+ * Thrown with the `ARGUMENT` code when the copy holds another number of blocks than the layout, or a
+ * window or matrices of another length than the architecture's delta blocks hold.
+ *
+ * @param memory - The kernel memory
+ * @param architecture - The decoder's shape
+ * @param layout - The memory's layout, which locates each delta block's cache
+ * @param state - The copy
+ *
+ * @example
+ * ```ts
+ * restoreDeltaState(memory, architecture, layout, copyDeltaState(memory, architecture, layout, 12))
+ * ```
+ */
+export function restoreDeltaState(
+	memory: WebAssembly.Memory,
+	architecture: Architecture,
+	layout: MemoryLayout,
+	state: DeltaState,
+): void {
+	const [window, matrix] = computeDeltaStateSizes(architecture)
+	const blocks = layout.blocks.flatMap((block) => (block.mixer === 'delta' ? [block] : []))
+	const fits =
+		state.windows.length === blocks.length &&
+		state.matrices.length === blocks.length &&
+		state.windows.every((copy) => copy.length === window) &&
+		state.matrices.every((copy) => copy.length === matrix)
+	if (!fits) {
+		throw new LearnError(
+			`A delta state copy holds ${state.windows.length} windows and ${state.matrices.length} sets of matrices; the layout holds ${blocks.length} delta blocks of ${window} and ${matrix} values.`,
+			{ code: 'ARGUMENT', context: { blocks: blocks.length, windows: state.windows.length } },
+		)
+	}
+	const view = new Float32Array(memory.buffer)
+	for (const [index, block] of blocks.entries()) {
+		view.set(state.windows[index] ?? [], block.window)
+		view.set(state.matrices[index] ?? [], block.matrix)
+	}
+}
+
+/**
+ * Computes the number of 32-bit values one delta block's convolution window holds and its value
+ * matrices hold, both 0 where the architecture has no delta blocks.
+ *
+ * @param architecture - The decoder's shape
+ * @returns The window's values and the matrices' values
+ *
+ * @example
+ * ```ts
+ * computeDeltaStateSizes(architecture) // [18432, 262144], for Qwen3.5-0.8B
+ * ```
+ */
+export function computeDeltaStateSizes(architecture: Architecture): readonly [number, number] {
+	const { delta } = architecture
+	if (delta === undefined) return [0, 0]
+	return [(delta.taps - 1) * computeChannels(delta), delta.values * delta.head * delta.head]
 }
 
 /**
@@ -9987,16 +12882,17 @@ export function computeSharedPrefix(one: readonly number[], two: readonly number
  * refusal.
  *
  * @remarks
- * A generation reads a prompt of 1 to `limit` − 1 tokens, so one drawn token fits within `limit`,
- * each a safe integer from 0 to below `architecture.vocabulary`, and an `options.limit` that is
- * absent or a positive integer. The error's `context` holds `tokens`, the prompt's length, when that
- * length is out of range; `index`, the first position that holds no id; and `limit`, the option's
- * value, when it is faulty.
+ * A generation reads a prompt of token ids and image embeddings that fills 1 to `limit` − 1 cache
+ * rows, as `countSequenceRows` counts them, so one drawn token fits within `limit`, each id a safe
+ * integer from 0 to below `architecture.vocabulary`, and an `options.limit` that is absent or a
+ * positive integer. An embedding's own shape is the forward's to refuse. The error's `context` holds
+ * `rows`, the rows the prompt fills, when that count is out of range; `index`, the first entry that
+ * holds no id of the vocabulary; and `limit`, the option's value, when it is faulty.
  *
- * @param tokens - The prompt's token ids
+ * @param sequence - The prompt's token ids and image embeddings
  * @param options - The generation's options
  * @param architecture - The decoder's shape
- * @param limit - The backbone's limit, the most tokens one sequence holds
+ * @param limit - The backbone's limit, the most cache rows one sequence fills
  *
  * @example
  * ```ts
@@ -10004,28 +12900,337 @@ export function computeSharedPrefix(one: readonly number[], two: readonly number
  * ```
  */
 export function checkGeneration(
-	tokens: readonly number[],
+	sequence: readonly SequenceEntry[],
 	options: GenerationOptions,
 	architecture: Architecture,
 	limit: number,
 ): void {
-	const index = tokens.findIndex((token) => matchesOutOfVocabulary(token, architecture.vocabulary))
+	const rows = countSequenceRows(sequence)
+	const index = sequence.findIndex(
+		(entry) => typeof entry === 'number' && matchesOutOfVocabulary(entry, architecture.vocabulary),
+	)
 	checkFaults(
 		[
 			[
-				{ tokens: tokens.length },
-				tokens.length > 0 && tokens.length < limit,
-				`its prompt holds ${tokens.length} tokens, not 1 to ${limit - 1}`,
+				{ rows },
+				rows > 0 && rows < limit,
+				`its prompt fills ${rows} cache rows, not 1 to ${limit - 1}`,
 			],
 			[
 				{ index },
 				index < 0,
-				`token ${index} of its prompt is no id of the ${architecture.vocabulary}-token vocabulary`,
+				`entry ${index} of its prompt is no id of the ${architecture.vocabulary}-token vocabulary`,
 			],
 			buildLimitFault(options.limit),
 		],
 		(named) => `A generation refuses its input: ${named}.`,
 	)
+}
+
+/**
+ * Reads the shape of a draft file's one attention block, as a decoder of one block, from its
+ * metadata.
+ *
+ * @remarks
+ * A draft file is a `qwen35` file whose `block_count` counts its trunk's blocks and the
+ * multi-token-prediction block after them, whose `nextn_predict_layers` is 1, and which holds that
+ * block alone. Its shape reads as `readArchitecture` reads a `qwen35` file's, then keeps one block
+ * and no delta blocks, so `computeMemoryLayout` lays out the cache of one attention block. Thrown
+ * with the `FORMAT` code as `readArchitecture` throws, for another family, and for a
+ * `nextn_predict_layers` other than 1.
+ *
+ * @param metadata - The draft file's metadata
+ * @returns The shape of a decoder of one attention block
+ *
+ * @example
+ * ```ts
+ * readDrafterArchitecture(header.metadata).layers // 1
+ * ```
+ */
+export function readDrafterArchitecture(metadata: ReadonlyMap<string, GGUFValue>): Architecture {
+	const { delta: _delta, ...shape } = readArchitecture(metadata)
+	const key = renderArchitectureKey(shape.family, 'predictors')
+	const predictors = readMetadataInteger(metadata, key)
+	if (shape.family !== 'qwen35' || predictors !== 1) {
+		throw new LearnError(
+			`A draft file is a qwen35 file of one prediction block; this one is a ${shape.family} file whose ${renderQuoted(key)} holds ${predictors ?? 'nothing'}.`,
+			{ code: 'FORMAT', context: { family: shape.family, key } },
+		)
+	}
+	return { ...shape, layers: 1 }
+}
+
+/**
+ * Renames a draft file's tensors to those a decoder of one attention block reads: the draft block's
+ * tensors under block 0, and its shared head normalization as the final normalization.
+ *
+ * @remarks
+ * The draft block is the one whose `blk.N.` prefix names `nextn.eh_proj.weight`. Each of its tensors
+ * moves from `blk.N.` to `blk.0.`, so its joining stage lands at the `DRAFTER_TENSORS` names, and
+ * `nextn.shared_head_norm.weight` becomes `output_norm.weight`, the gain that normalizes the draft's
+ * state before its logits. The file's own `output_norm.weight` goes, as llama.cpp's draft graph
+ * reads the shared gain where the block holds one. Every other tensor keeps its name. Thrown with the
+ * `FORMAT` code when no block holds a joining matrix, or a tensor sits under another block.
+ *
+ * @param tensors - The draft file's tensor records
+ * @returns The renamed records, in the file's order
+ *
+ * @example
+ * ```ts
+ * mapDrafterTensors(header.tensors).some((tensor) => tensor.name === 'blk.0.attn_q.weight') // true
+ * ```
+ */
+export function mapDrafterTensors(tensors: readonly GGUFTensor[]): readonly GGUFTensor[] {
+	const joining = tensors.find(
+		(tensor) => tensor.name.startsWith('blk.') && tensor.name.endsWith(`.${DRAFTER_TENSORS.block}`),
+	)
+	const prefix = joining?.name.slice(0, -DRAFTER_TENSORS.block.length)
+	const stray = tensors.find(
+		(tensor) =>
+			tensor.name.startsWith('blk.') && (prefix === undefined || !tensor.name.startsWith(prefix)),
+	)
+	if (prefix === undefined || stray !== undefined) {
+		throw new LearnError(
+			`A draft file holds one block, whose prefix names ${renderQuoted(DRAFTER_TENSORS.block)}; ${prefix === undefined ? 'no block names it' : `${renderQuoted(stray?.name ?? '')} sits under another block`}.`,
+			{ code: 'FORMAT', context: { prefix: prefix ?? '', name: stray?.name ?? '' } },
+		)
+	}
+	return tensors.flatMap((tensor): GGUFTensor[] => {
+		if (tensor.name === 'output_norm.weight') return []
+		if (tensor.name === `${prefix}${DRAFTER_TENSORS.norm}`) {
+			return [{ ...tensor, name: 'output_norm.weight' }]
+		}
+		return tensor.name.startsWith(prefix)
+			? [{ ...tensor, name: `blk.0.${tensor.name.slice(prefix.length)}` }]
+			: [tensor]
+	})
+}
+
+/**
+ * Computes where every weight of a draft file sits in a drafter's memory: a decoder of one attention
+ * block's weights, then the joining stage's gains and matrix.
+ *
+ * @remarks
+ * The decoder's weights take the places `computeWeightLayout` gives the tensors `mapDrafterTensors`
+ * names, after the regions `computeMemoryLayout` places. The token embedding normalization's gain,
+ * the target state normalization's gain, and the `[dimension, 2 * dimension]` joining matrix follow,
+ * each on a 64-byte boundary, the matrix in its file's format, `F16` and `BF16` widened to `F32`.
+ * Thrown with the `FORMAT` code as `computeWeightLayout` throws, when a joining tensor is missing or
+ * holds other extents, and when the feed-forward width is below the dimension, since the joining
+ * stage's input rows of `2 * dimension` values sit in the gate and up rows.
+ *
+ * @param architecture - The drafter's shape, as `readDrafterArchitecture` reads it
+ * @param limit - The most cache rows the drafter's block holds
+ * @param tensors - The draft file's tensor records
+ * @returns The layout; its `length` is the memory's bytes
+ *
+ * @example
+ * ```ts
+ * computeDrafterLayout(architecture, 128, header.tensors).projection.rows // architecture.dimension
+ * ```
+ */
+export function computeDrafterLayout(
+	architecture: Architecture,
+	limit: number,
+	tensors: readonly GGUFTensor[],
+): DrafterLayout {
+	const { dimension, width } = architecture
+	if (width < dimension) {
+		throw new LearnError(
+			`A drafter's feed-forward width of ${width} holds no joining row of ${2 * dimension} values; it needs a width of at least ${dimension}.`,
+			{ code: 'FORMAT', context: { width, dimension } },
+		)
+	}
+	const mapped = mapDrafterTensors(tensors)
+	const layout = computeWeightLayout(architecture, limit, mapped)
+	const named = new Map(mapped.map((tensor) => [tensor.name, tensor]))
+	const joined: ReadonlyArray<readonly [name: string, dimensions: readonly number[]]> = [
+		[DRAFTER_TENSORS.token, [dimension]],
+		[DRAFTER_TENSORS.state, [dimension]],
+		[DRAFTER_TENSORS.projection, [2 * dimension, dimension]],
+	]
+	for (const [name, dimensions] of joined) {
+		const tensor = named.get(name)
+		if (tensor === undefined || !matchesElements(tensor.dimensions, dimensions)) {
+			throw new LearnError(
+				`The draft file's ${renderQuoted(name)} ${tensor === undefined ? 'is missing' : `has extents [${tensor.dimensions.join(', ')}]`}; the runtime reads [${dimensions.join(', ')}].`,
+				{ code: 'FORMAT', context: { name, expected: dimensions } },
+			)
+		}
+	}
+	const stored = named.get(DRAFTER_TENSORS.projection)?.format ?? 'F32'
+	const format: WeightFormat = stored === 'F16' || stored === 'BF16' ? 'F32' : stored
+	const { elements, bytes } = GGUF_BLOCKS[format]
+	const token = layout.length
+	const state = alignOffset(token + 4 * dimension, 4 * MEMORY_ALIGNMENT)
+	const offset = alignOffset(state + 4 * dimension, 4 * MEMORY_ALIGNMENT)
+	return {
+		...layout,
+		token,
+		state,
+		projection: { offset, format, rows: dimension },
+		length: alignOffset(
+			offset + (2 * dimension * dimension * bytes) / elements,
+			4 * MEMORY_ALIGNMENT,
+		),
+	}
+}
+
+/**
+ * Writes a draft file's weights into a drafter's memory where a drafter layout places them.
+ *
+ * @remarks
+ * The decoder's weights go as `writeWeights` writes the tensors `mapDrafterTensors` names. The
+ * joining matrix and the token embedding normalization's gain go through `writeWeights` too, over a
+ * header that names them as an embedding and a final gain, so they take its format handling and its
+ * block scale refusals; the target state normalization's gain is widened to 32-bit floats. The layout
+ * must come from `computeDrafterLayout` over the same header. Thrown with the `FORMAT` code as
+ * `writeWeights` throws.
+ *
+ * @param memory - The drafter's memory, at least `weights.length` bytes long
+ * @param bytes - The whole draft file
+ * @param header - The file's header
+ * @param weights - Where the weights go
+ *
+ * @example
+ * ```ts
+ * writeDrafterWeights(memory, bytes, header, computeDrafterLayout(architecture, 128, header.tensors))
+ * ```
+ */
+export function writeDrafterWeights(
+	memory: WebAssembly.Memory,
+	bytes: Uint8Array,
+	header: GGUFHeader,
+	weights: DrafterLayout,
+): void {
+	const mapped = mapDrafterTensors(header.tensors)
+	writeWeights(memory, bytes, { ...header, tensors: mapped }, weights)
+	const named = new Map(mapped.map((tensor) => [tensor.name, tensor]))
+	const joined = [DRAFTER_TENSORS.projection, DRAFTER_TENSORS.token, DRAFTER_TENSORS.state].map(
+		(name) => {
+			const tensor = named.get(name)
+			if (tensor === undefined) {
+				throw new LearnError(`The file lacks the tensor ${renderQuoted(name)}.`, {
+					code: 'FORMAT',
+					context: { name },
+				})
+			}
+			return tensor
+		},
+	)
+	const [projection, token, state] = joined
+	if (projection === undefined || token === undefined || state === undefined) return
+	writeWeights(
+		memory,
+		bytes,
+		{
+			...header,
+			tensors: [
+				{ ...projection, name: 'token_embd.weight' },
+				{ ...token, name: 'output_norm.weight' },
+			],
+		},
+		{ embedding: weights.projection, blocks: [], norm: weights.token, length: weights.length },
+	)
+	const start = header.offset + state.offset
+	new Uint8Array(memory.buffer).set(
+		new Uint8Array(
+			widenTensor(bytes.subarray(start, start + computeTensorBytes(state)), state.format).buffer,
+		),
+		weights.state,
+	)
+}
+
+/**
+ * Refuses a draft file's shape that does not fit the backbone it would propose for, with the
+ * `BINDING` code, naming every fault in one refusal.
+ *
+ * @remarks
+ * A drafter reads the backbone's final states, which are `dimension` wide, and proposes ids of the
+ * backbone's vocabulary, so both must match. The error's `context` holds each differing count, the
+ * drafter's and the backbone's.
+ *
+ * @param drafter - The draft file's shape
+ * @param backbone - The backbone's shape
+ *
+ * @example
+ * ```ts
+ * checkDrafterBinding({ ...architecture, vocabulary: 1000 }, architecture) // throws a LearnError with the BINDING code
+ * ```
+ */
+export function checkDrafterBinding(drafter: Architecture, backbone: Architecture): void {
+	const faults = (['vocabulary', 'dimension'] as const).filter(
+		(member) => drafter[member] !== backbone[member],
+	)
+	if (faults.length === 0) return
+	throw new LearnError(
+		`A draft file does not fit its backbone: ${faults
+			.map((member) => `its ${member} is ${drafter[member]}, the backbone's ${backbone[member]}`)
+			.join('; ')}.`,
+		{
+			code: 'BINDING',
+			context: Object.fromEntries(
+				faults.map((member) => [member, [drafter[member], backbone[member]]]),
+			),
+		},
+	)
+}
+
+/**
+ * Counts the leading rows a drafter's cache holds of a proposal's input: the rows whose token and
+ * paired state both equal what the cache was fed.
+ *
+ * @remarks
+ * Row `p` pairs the token at `p` with the state at `p − 1`, and row 0 pairs its token with no state,
+ * so `states` holds one fewer entry than `tokens`, and `cached` one fewer than `fed`. A state equals
+ * another when their bytes are equal, so a state rewritten with other values never reuses a row.
+ *
+ * @param tokens - The tokens a proposal reads
+ * @param states - The states a proposal reads, one per token but the last
+ * @param fed - The tokens the cache was fed
+ * @param cached - The states the cache was fed, one per fed token but the last
+ * @returns The number of leading rows both share, at most the shorter token list's length
+ *
+ * @example
+ * ```ts
+ * computeDrafterPrefix([7, 8, 9], [one, two], [7, 8], [one]) // 2
+ * ```
+ */
+export function computeDrafterPrefix(
+	tokens: readonly number[],
+	states: readonly Float32Array[],
+	fed: readonly number[],
+	cached: readonly Float32Array[],
+): number {
+	const index = tokens.findIndex((token, row) => {
+		if (row >= fed.length || token !== fed[row]) return true
+		if (row === 0) return false
+		const one = states[row - 1]
+		const two = cached[row - 1]
+		if (one === undefined || two === undefined || one.length !== two.length) return true
+		const left = new Uint8Array(one.buffer, one.byteOffset, one.byteLength)
+		const right = new Uint8Array(two.buffer, two.byteOffset, two.byteLength)
+		return left.some((byte, at) => byte !== right[at])
+	})
+	return index < 0 ? Math.min(tokens.length, fed.length) : index
+}
+
+/**
+ * Sums the proposed and kept counts of a generation's steps into the generation's drafter counts.
+ *
+ * @param results - Each step's counts, in order
+ * @returns The sums, both 0 for no step
+ *
+ * @example
+ * ```ts
+ * sumDrafterResults([{ accepted: 1, generated: 2 }, { accepted: 2, generated: 2 }]) // { accepted: 3, generated: 4 }
+ * ```
+ */
+export function sumDrafterResults(results: readonly DrafterResult[]): DrafterResult {
+	return {
+		accepted: results.reduce((sum, result) => sum + result.accepted, 0),
+		generated: results.reduce((sum, result) => sum + result.generated, 0),
+	}
 }
 
 /**
@@ -10113,11 +13318,179 @@ export function buildCompletion(
 }
 
 /**
- * Computes the SHA-256 digest of bytes through `crypto.subtle`, as lowercase hexadecimal.
+ * Compresses whole 64-byte blocks into SHA-256's eight chaining words, as FIPS 180-4 § 6.2.2
+ * states.
+ *
+ * @param words - The eight chaining words before the blocks
+ * @param bytes - The bytes the blocks are read from
+ * @param start - The first block's first byte in `bytes`
+ * @param blocks - The number of blocks to compress, each 64 bytes from `start` on
+ * @returns The eight chaining words after the blocks, a fresh frozen array
  *
  * @remarks
- * Rejects with the `HOST` code where the host exposes no `crypto.subtle`, such as a page served
- * outside a secure context.
+ * It computes in signed 32-bit integers over one message schedule of `64 * blocks` words, so a call
+ * holds four bytes of schedule per byte it reads; `updateSHA256` calls it on `SHA256_BLOCKS` blocks
+ * at most.
+ *
+ * @example
+ * ```ts
+ * compressSHA256(SHA256_START.words, new Uint8Array(64), 0, 1).length // 8
+ * ```
+ */
+export function compressSHA256(
+	words: readonly number[],
+	bytes: Uint8Array,
+	start: number,
+	blocks: number,
+): readonly number[] {
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+	const rounds = Int32Array.from(SHA256_ROUNDS)
+	const schedule = new Int32Array(64 * blocks)
+	let h0 = (words[0] ?? 0) | 0
+	let h1 = (words[1] ?? 0) | 0
+	let h2 = (words[2] ?? 0) | 0
+	let h3 = (words[3] ?? 0) | 0
+	let h4 = (words[4] ?? 0) | 0
+	let h5 = (words[5] ?? 0) | 0
+	let h6 = (words[6] ?? 0) | 0
+	let h7 = (words[7] ?? 0) | 0
+	for (let block = 0; block < blocks; block += 1) {
+		const at = start + block * 64
+		const base = block * 64
+		for (let index = 0; index < 16; index += 1) {
+			schedule[base + index] = view.getInt32(at + index * 4)
+		}
+		for (let index = 16; index < 64; index += 1) {
+			const early = schedule[base + index - 15] ?? 0
+			const late = schedule[base + index - 2] ?? 0
+			schedule[base + index] =
+				((((late >>> 17) | (late << 15)) ^ ((late >>> 19) | (late << 13)) ^ (late >>> 10)) +
+					(schedule[base + index - 7] ?? 0) +
+					(((early >>> 7) | (early << 25)) ^ ((early >>> 18) | (early << 14)) ^ (early >>> 3)) +
+					(schedule[base + index - 16] ?? 0)) |
+				0
+		}
+		let a = h0
+		let b = h1
+		let c = h2
+		let d = h3
+		let e = h4
+		let f = h5
+		let g = h6
+		let h = h7
+		for (let round = 0; round < 64; round += 1) {
+			const first =
+				(h +
+					(((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7))) +
+					((e & f) ^ (~e & g)) +
+					(rounds[round] ?? 0) +
+					(schedule[base + round] ?? 0)) |
+				0
+			const second =
+				((((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10))) +
+					((a & b) ^ (a & c) ^ (b & c))) |
+				0
+			h = g
+			g = f
+			f = e
+			e = (d + first) | 0
+			d = c
+			c = b
+			b = a
+			a = (first + second) | 0
+		}
+		h0 = (h0 + a) | 0
+		h1 = (h1 + b) | 0
+		h2 = (h2 + c) | 0
+		h3 = (h3 + d) | 0
+		h4 = (h4 + e) | 0
+		h5 = (h5 + f) | 0
+		h6 = (h6 + g) | 0
+		h7 = (h7 + h) | 0
+	}
+	return Object.freeze([
+		h0 >>> 0,
+		h1 >>> 0,
+		h2 >>> 0,
+		h3 >>> 0,
+		h4 >>> 0,
+		h5 >>> 0,
+		h6 >>> 0,
+		h7 >>> 0,
+	])
+}
+
+/**
+ * Absorbs bytes into a SHA-256 computation and returns the state after them.
+ *
+ * @remarks
+ * It compresses every whole block the state's buffered bytes and `bytes` complete, reading `bytes`
+ * in place through `compressSHA256` calls of at most `SHA256_BLOCKS` blocks, and buffers the rest,
+ * so splitting an input at any offsets gives the state one call over the whole input gives. It
+ * changes neither argument.
+ *
+ * @param state - The state before the bytes, `SHA256_START` for a fresh computation
+ * @param bytes - The bytes to absorb
+ * @returns A fresh frozen state
+ *
+ * @example
+ * ```ts
+ * finishSHA256(updateSHA256(SHA256_START, new TextEncoder().encode('abc')))
+ * // 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
+ * ```
+ */
+export function updateSHA256(state: SHA256State, bytes: Uint8Array): SHA256State {
+	const length = state.length + bytes.length
+	const fill = 64 - state.tail.length
+	if (bytes.length < fill) {
+		return Object.freeze({ words: state.words, tail: joinBytes([state.tail, bytes]), length })
+	}
+	const first = compressSHA256(state.words, joinBytes([state.tail, bytes.subarray(0, fill)]), 0, 1)
+	const blocks = Math.floor((bytes.length - fill) / 64)
+	const words = computePieces(fill, blocks * 64, SHA256_BLOCKS * 64).reduce(
+		(previous, [start, size]) => compressSHA256(previous, bytes, start, size / 64),
+		first,
+	)
+	return Object.freeze({ words, tail: bytes.slice(fill + blocks * 64), length })
+}
+
+/**
+ * Finishes a SHA-256 computation: pads its buffered bytes with the message length, as FIPS 180-4
+ * § 5.1.1 states, and returns the digest as lowercase hexadecimal.
+ *
+ * @param state - The state after every byte of the message
+ * @returns The digest
+ *
+ * @example
+ * ```ts
+ * finishSHA256(SHA256_START) // 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+ * ```
+ */
+export function finishSHA256(state: SHA256State): Digest {
+	const padded = new Uint8Array(state.tail.length < 56 ? 64 : 128)
+	const view = new DataView(padded.buffer)
+	const bits = state.length * 8
+	padded.set(state.tail)
+	padded[state.tail.length] = 0x80
+	view.setUint32(padded.length - 8, Math.floor(bits / 2 ** 32))
+	view.setUint32(padded.length - 4, bits >>> 0)
+	const words = compressSHA256(state.words, padded, 0, padded.length / 64)
+	const digest = new Uint8Array(32)
+	const out = new DataView(digest.buffer)
+	for (let index = 0; index < 8; index += 1) {
+		out.setUint32(index * 4, words[index] ?? 0)
+	}
+	return encodeHex(digest)
+}
+
+/**
+ * Computes the SHA-256 digest of bytes, as lowercase hexadecimal.
+ *
+ * @remarks
+ * Below `SHA256_LIMIT` bytes it digests through `crypto.subtle`, and rejects with the `HOST` code
+ * where the host exposes none, such as a page served outside a secure context. From `SHA256_LIMIT`
+ * bytes on it digests through `updateSHA256` in pieces of `SHA256_PIECE` bytes, yielding to the event
+ * loop through `yieldTurn` before each, on any host. Both paths give the same digest.
  *
  * @param bytes - The bytes to digest
  * @returns The digest
@@ -10129,6 +13502,17 @@ export function buildCompletion(
  * ```
  */
 export async function digestBytes(bytes: Uint8Array<ArrayBuffer>): Promise<Digest> {
+	if (bytes.length >= SHA256_LIMIT) {
+		const state = await computePieces(0, bytes.length, SHA256_PIECE).reduce<Promise<SHA256State>>(
+			async (pending, [start, length]) => {
+				const previous = await pending
+				await yieldTurn()
+				return updateSHA256(previous, bytes.subarray(start, start + length))
+			},
+			Promise.resolve(SHA256_START),
+		)
+		return finishSHA256(state)
+	}
 	if (typeof crypto !== 'object' || typeof crypto.subtle !== 'object') {
 		throw new LearnError(
 			'Digests need crypto.subtle, which this host withholds; a page must be a secure context.',
@@ -11564,7 +14948,9 @@ export function bindJinjaName(
  *
  * @remarks
  * Each key defaults on its own, so a set `seed` keeps the default temperature, top-k, and top-p. An
- * absent `seed` stays absent, so each call's sampler draws its own.
+ * absent `seed` stays absent, so each call's sampler draws its own. A set `presence` passes through,
+ * and an absent one stays absent, so the sampler applies no penalty, as Ollama's default
+ * `presence_penalty` of 0 applies none.
  *
  * @param options - The provider's sampler options
  * @returns The effective sampler options
@@ -11579,28 +14965,33 @@ export function resolveProviderSampler(options: SamplerOptions = {}): SamplerOpt
 		temperature: options.temperature ?? LEARN_PROVIDER_SAMPLER.temperature,
 		topK: options.topK ?? LEARN_PROVIDER_SAMPLER.topK,
 		topP: options.topP ?? LEARN_PROVIDER_SAMPLER.topP,
+		...(options.presence === undefined ? {} : { presence: options.presence }),
 		...(options.seed === undefined ? {} : { seed: options.seed }),
 	}
 }
 
 /**
- * Refuses a learn provider's token cap and stop strings with the `ARGUMENT` code, naming every fault
- * in one refusal.
+ * Refuses a learn provider's token cap, stop strings, and rendering options with the `ARGUMENT`
+ * code, naming every fault in one refusal.
  *
  * @remarks
  * `limit` is absent or a positive integer. Each stop string holds at least one character and is
- * well-formed UTF-16, as `buildCompletion` admits it. The error's `context` holds `limit`, the
- * option's value, when it is faulty, and `stop`, the index of each faulty stop string. The provider's
- * sampler options are `checkSamplerOptions`'s to refuse.
+ * well-formed UTF-16, as `buildCompletion` admits it. `template` and `format` are not both set,
+ * since each one renders every conversation. The error's `context` holds `limit`, the option's
+ * value, when it is faulty, `stop`, the index of each faulty stop string, and `format`, `true`, when
+ * both rendering options are set. The provider's sampler options are `checkSamplerOptions`'s to
+ * refuse.
  *
- * @param options - The provider's token cap and stop strings
+ * @param options - The provider's token cap, stop strings, template, and format
  *
  * @example
  * ```ts
  * checkProviderOptions({ limit: 0, stop: [''] }) // throws a LearnError with the ARGUMENT code
  * ```
  */
-export function checkProviderOptions(options: Pick<LearnProviderOptions, 'limit' | 'stop'>): void {
+export function checkProviderOptions(
+	options: Pick<LearnProviderOptions, 'limit' | 'stop' | 'template' | 'format'>,
+): void {
 	const stops = options.stop ?? []
 	const indices = stops.flatMap((stop, index) => (isStop(stop) ? [] : [index]))
 	checkFaults(
@@ -11610,6 +15001,11 @@ export function checkProviderOptions(options: Pick<LearnProviderOptions, 'limit'
 				{ stop: indices },
 				indices.length === 0,
 				`its stop strings ${indices.map((index) => `${index}, ${renderQuoted(stops[index] ?? '')},`).join(' and ')} are not strings of at least one character in well-formed UTF-16`,
+			],
+			[
+				{ format: true },
+				options.template === undefined || options.format === undefined,
+				'it sets both template and format, and each one renders every conversation; set one',
 			],
 		],
 		(named) => `A learn provider refuses its options: ${named}.`,
@@ -11648,20 +15044,26 @@ export function encodeProviderPrompt(
 }
 
 /**
- * Refuses a provider request that asks for more than plain text generation, with the `ARGUMENT`
- * code, naming every refused field in one refusal.
+ * Refuses a provider request that asks for more than a learn provider generates, with the
+ * `ARGUMENT` code, naming every refused field in one refusal.
  *
  * @remarks
- * A learn provider renders no tool, decodes under no schema, reads no image, replays no tool call,
- * and separates no reasoning. So it refuses a non-empty `tools`, an `options.schema`, an
- * `options.think` of `true`, and every message whose `images` or `calls` holds an entry. An empty
- * list and a `think` of `false` ask for nothing, and pass. The error's `context` holds `tools`, the
- * advertised tool names; `schema` and `think`, each `true`; and `images` and `calls`, the ids of the
- * messages that carry them.
+ * A learn provider decodes under no schema, so it refuses an `options.schema`. A provider without a
+ * chat format also renders no tool, replays no tool call, and separates no reasoning, so it refuses
+ * a non-empty `tools`, an `options.think` of `true`, and every message whose `calls` holds an entry;
+ * a provider with a format admits them. A provider reads images only with an encoder beside its
+ * format, so without both it refuses every message whose `images` holds an entry. An empty list and a
+ * `think` of `false` ask for nothing, and pass. The error's `context` holds `tools`, the advertised
+ * tool names; `schema` and `think`, each `true`; and `images` and `calls`, the ids of the messages
+ * that carry them.
  *
  * @param messages - The conversation
  * @param tools - The tools the request advertises, if any
  * @param options - The request's per-call options, if any
+ * @param formatted - If `true`, the provider renders with a chat format and admits tools, calls,
+ * and reasoning; if `false`, it refuses them. Default: `false`
+ * @param encoded - If `true`, the provider holds an encoder beside its format and admits images; if
+ * `false`, it refuses them. Default: `false`
  *
  * @example
  * ```ts
@@ -11672,20 +15074,22 @@ export function checkProviderRequest(
 	messages: readonly Message[],
 	tools?: ProviderRequest['tools'],
 	options?: ProviderStreamOptions,
+	formatted = false,
+	encoded = false,
 ): void {
-	const names = (tools ?? []).map((tool) => tool.name)
+	const names = formatted ? [] : (tools ?? []).map((tool) => tool.name)
 	const images = messages.flatMap((message) =>
-		(message.images?.length ?? 0) > 0 ? [message.id] : [],
+		!(formatted && encoded) && (message.images?.length ?? 0) > 0 ? [message.id] : [],
 	)
 	const calls = messages.flatMap((message) =>
-		(message.calls?.length ?? 0) > 0 ? [message.id] : [],
+		!formatted && (message.calls?.length ?? 0) > 0 ? [message.id] : [],
 	)
 	checkFaults(
 		[
 			[
 				{ tools: names },
 				names.length === 0,
-				`tools advertises ${names.map((name) => renderQuoted(name)).join(', ')}, and learn calls no tool`,
+				`tools advertises ${names.map((name) => renderQuoted(name)).join(', ')}, and learn calls no tool without a chat format`,
 			],
 			[
 				{ schema: true },
@@ -11694,23 +15098,252 @@ export function checkProviderRequest(
 			],
 			[
 				{ think: true },
-				options?.think !== true,
-				'options.think is true, and learn separates no reasoning',
+				formatted || options?.think !== true,
+				'options.think is true, and learn separates no reasoning without a chat format',
 			],
 			[
 				{ images },
 				images.length === 0,
-				`the messages ${images.map((id) => renderQuoted(id)).join(', ')} carry images, which learn does not read`,
+				`the messages ${images.map((id) => renderQuoted(id)).join(', ')} carry images, which learn reads only with an encoder beside a chat format`,
 			],
 			[
 				{ calls },
 				calls.length === 0,
-				`the messages ${calls.map((id) => renderQuoted(id)).join(', ')} carry tool calls, which learn does not replay`,
+				`the messages ${calls.map((id) => renderQuoted(id)).join(', ')} carry tool calls, which learn does not replay without a chat format`,
 			],
 		],
-		(named) =>
-			`A learn provider generates plain text and refuses its request: ${named}. Send it without them.`,
+		(named) => `A learn provider refuses its request: ${named}. Send it without them.`,
 	)
+}
+
+/**
+ * Finds the ids of the tokens a Qwen3.5 projector's image rows sit between, `<|vision_start|>` and
+ * `<|vision_end|>`, as llama.cpp's `mtmd` writes them for a `qwen3vl_merger` projector.
+ *
+ * @remarks
+ * Each text must encode to exactly one token, past the beginning-of-sequence id the tokenizer
+ * prepends, as a control token of the base file's vocabulary does.
+ *
+ * @param tokenizer - The base file's tokenizer
+ * @returns The opening and closing ids, or undefined when either text encodes to other than one token
+ *
+ * @example
+ * ```ts
+ * findImageChatTokens(tokenizer) // [248053, 248054] on Qwen3.5's vocabulary
+ * ```
+ */
+export function findImageChatTokens(
+	tokenizer: TokenizerInterface,
+): readonly [open: number, close: number] | undefined {
+	const prefix = tokenizer.encode('').length
+	const [open, close] = ['<|vision_start|>', '<|vision_end|>'].map((text) =>
+		tokenizer.encode(text).slice(prefix),
+	)
+	const [first] = open ?? []
+	const [last] = close ?? []
+	return open?.length === 1 && close?.length === 1 && first !== undefined && last !== undefined
+		? [first, last]
+		: undefined
+}
+
+/**
+ * Refuses a learn provider's image encoder when its images cannot reach the backbone, with the
+ * `ARGUMENT` code, naming every fault in one refusal.
+ *
+ * @remarks
+ * An encoder needs a `format`, which writes each image's tag. The encoder's `projector.projection`
+ * equals the backbone's `architecture.dimension`, since each row it writes stands in place of a
+ * token embedding; the backbone's architecture holds `sections`, the rotary axes of image rows; and
+ * the tokenizer holds the tokens `findImageChatTokens` finds. Options without an encoder pass. The
+ * error's `context` holds `format`, `false`, when the format is absent; `projection` and `dimension`
+ * when they differ; `sections`, `false`, when the architecture holds none; and `tokens`, `false`,
+ * when the tokenizer lacks them.
+ *
+ * @param options - The provider's backbone, format, and encoder
+ *
+ * @example
+ * ```ts
+ * checkImageChatOptions({ backbone, encoder }) // throws a LearnError with the ARGUMENT code: no format
+ * ```
+ */
+export function checkImageChatOptions(
+	options: Pick<LearnProviderOptions, 'backbone' | 'format' | 'encoder'>,
+): void {
+	const { backbone, encoder } = options
+	if (encoder === undefined) return
+	const { projection } = encoder.projector
+	const { dimension, sections } = backbone.architecture
+	checkFaults(
+		[
+			[
+				{ format: false },
+				options.format !== undefined,
+				'it sets an encoder without a format, and only a format writes the tags images take',
+			],
+			[
+				{ projection, dimension },
+				projection === dimension,
+				`its encoder writes rows of ${projection} values, and the backbone reads rows of ${dimension}`,
+			],
+			[
+				{ sections: false },
+				sections !== undefined,
+				'its backbone holds no rotary sections, so it reads no image rows',
+			],
+			[
+				{ tokens: false },
+				findImageChatTokens(backbone.tokenizer) !== undefined,
+				'its tokenizer holds no <|vision_start|> and <|vision_end|> tokens, which image rows sit between',
+			],
+		],
+		(named) => `A learn provider refuses its options: ${named}.`,
+	)
+}
+
+/**
+ * Decodes an image file to 8-bit red, green, and blue samples, telling its format by its signature
+ * as llama.cpp's `stb_image` does.
+ *
+ * @remarks
+ * A file that opens with `PNG_SIGNATURE` decodes as `decodePNG` states. A file that opens with a
+ * JPEG start-of-image marker, `0xFF` and `JPEG_MARKERS.start`, decodes as `decodeJPEG` states. Any
+ * other file refuses with the `FORMAT` code and its first bytes in hexadecimal, at most 8 of them, in
+ * `signature`.
+ *
+ * @param bytes - The file's bytes
+ * @returns The decoded image
+ *
+ * @example
+ * ```ts
+ * decodeImage(png) // { width: 13, height: 11, samples: Uint8Array(429) }
+ * ```
+ */
+export function decodeImage(bytes: Uint8Array): Raster {
+	if (PNG_SIGNATURE.every((byte, index) => bytes[index] === byte)) return decodePNG(bytes)
+	if (bytes[0] === 0xff && bytes[1] === JPEG_MARKERS.start) return decodeJPEG(bytes)
+	const signature = encodeHex(bytes.subarray(0, 8))
+	throw new LearnError(
+		`The image opens with the bytes ${signature === '' ? '(none)' : signature}, which are neither a PNG nor a JPEG signature; send a PNG or JPEG file.`,
+		{ code: 'FORMAT', context: { signature } },
+	)
+}
+
+/**
+ * Encodes every image a conversation's messages carry into embedding rows, in conversation order, as
+ * Ollama numbers them.
+ *
+ * @remarks
+ * Each image is read as canonical padded Base64 by `decodeBase64`, decoded by `decodeImage`,
+ * prepared for the encoder's projector by `prepareImage`, and checked by `checkEncoderImage` before
+ * the first encode, so a refused image costs no encode. Then each encodes in turn. A text that is not
+ * Base64 refuses with the `ARGUMENT` code, naming each one by its message's id and its index, in
+ * `images`; the other refusals are those helpers' and the encoder's. A conversation without images
+ * returns an empty list and never calls the encoder.
+ *
+ * @param messages - The conversation, in order
+ * @param encoder - The vision encoder
+ * @param signal - Cancels the encodes; they then reject with the `ABORT` code
+ * @returns One embedding per image, in conversation order
+ *
+ * @example
+ * ```ts
+ * const embeddings = await encodeImages([{ id: 'm1', role: 'user', content: 'What is this?', images: [png] }], encoder)
+ * embeddings.length // 1
+ * ```
+ */
+export async function encodeImages(
+	messages: readonly Message[],
+	encoder: EncoderInterface,
+	signal?: AbortSignal,
+): Promise<readonly ImageEmbedding[]> {
+	const texts = messages.flatMap((message) =>
+		(message.images ?? []).map((text, index) => ({ message: message.id, index, text })),
+	)
+	const decoded = texts.map(({ text }) => decodeBase64(text))
+	const faults = texts.flatMap(({ message, index }, position) =>
+		decoded[position] === undefined ? [{ message, index }] : [],
+	)
+	checkFaults(
+		[
+			[
+				{ images: faults },
+				faults.length === 0,
+				`the images ${faults.map(({ message, index }) => `${index} of ${renderQuoted(message)}`).join(', ')} are not canonical Base64 text`,
+			],
+		],
+		(named) => `A learn provider refuses its request: ${named}.`,
+	)
+	const tensors = decoded.flatMap((bytes) =>
+		bytes === undefined ? [] : [prepareImage(decodeImage(bytes), encoder.projector)],
+	)
+	for (const tensor of tensors) checkEncoderImage(tensor, encoder.projector, encoder.limit)
+	const embeddings: ImageEmbedding[] = []
+	for (const tensor of tensors) embeddings.push(await encoder.encode(tensor, signal))
+	return embeddings
+}
+
+/**
+ * Builds a backbone sequence from a rendered prompt and its images' rows, as Ollama's runner and
+ * llama.cpp's `mtmd` place them.
+ *
+ * @remarks
+ * Image `K`'s rows replace the first copy of the tag `[img-K]` in the text, between the tokens
+ * `findImageChatTokens` finds. As `mtmd` assigns images to their tags in text order, the first tag
+ * in the text takes the first embedding, whatever its number. Each text piece encodes as its own
+ * text, and the beginning-of-sequence id the tokenizer prepends opens the sequence alone, as
+ * `encodeProviderPrompt` keeps it; the space Ollama's renderer writes after a tag stays in the
+ * text after the image. Without embeddings, the sequence is `encodeProviderPrompt`'s. A text that
+ * lacks an image's tag refuses with the `ARGUMENT` code and the image numbers in `images`, and a
+ * tokenizer without those tokens refuses with the `FORMAT` code.
+ *
+ * @param tokenizer - The base file's tokenizer
+ * @param text - The rendered prompt, with its image tags
+ * @param embeddings - The images' rows, in conversation order
+ * @returns The sequence
+ *
+ * @example
+ * ```ts
+ * buildImageSequence(tokenizer, '<|im_start|>user\n[img-0] What is this?', [embedding])
+ * // [...'<|im_start|>user\n', open, embedding, close, ...' What is this?']
+ * ```
+ */
+export function buildImageSequence(
+	tokenizer: TokenizerInterface,
+	text: string,
+	embeddings: readonly ImageEmbedding[],
+): readonly SequenceEntry[] {
+	if (embeddings.length === 0) return encodeProviderPrompt(tokenizer, text)
+	const tokens = findImageChatTokens(tokenizer)
+	if (tokens === undefined) {
+		throw new LearnError(
+			'The tokenizer holds no <|vision_start|> and <|vision_end|> tokens, which image rows sit between; load a base whose vocabulary holds them.',
+			{ code: 'FORMAT' },
+		)
+	}
+	const tags = embeddings.map((_, index) => `[img-${index}]`)
+	const starts = tags.map((tag) => text.indexOf(tag))
+	const missing = starts.flatMap((start, index) => (start < 0 ? [index] : []))
+	if (missing.length > 0) {
+		throw new LearnError(
+			`The prompt holds no tag for the images ${missing.join(', ')}; each image's rows replace the first copy of its [img-K] tag.`,
+			{ code: 'ARGUMENT', context: { images: missing } },
+		)
+	}
+	const cuts = starts
+		.map((start, index) => [start, start + (tags[index] ?? '').length] as const)
+		.toSorted(([one], [two]) => one - two)
+	const pieces = [
+		...cuts.map(([start], index) => text.slice(cuts[index - 1]?.[1] ?? 0, start)),
+		text.slice(cuts.at(-1)?.[1] ?? 0),
+	]
+	const [open, close] = tokens
+	const prefix = tokenizer.encode('').length
+	return pieces.flatMap<SequenceEntry>((piece, index) => {
+		const ids =
+			index === 0 ? encodeProviderPrompt(tokenizer, piece) : tokenizer.encode(piece).slice(prefix)
+		const embedding = embeddings[index]
+		return embedding === undefined ? ids : [...ids, open, embedding, close]
+	})
 }
 
 /**
@@ -11739,4 +15372,3311 @@ export function computeCompletionUsage(
 ): NonNullable<ProviderResult['usage']> {
 	const completion = reason === 'end' ? tokens + 1 : tokens
 	return { prompt, completion, total: prompt + completion }
+}
+
+/**
+ * Checks whether a code point is white space as Go's `unicode.IsSpace` reads it.
+ *
+ * @remarks
+ * The set is tab to carriage return, space, U+0085, U+00A0, U+1680, U+2000 to U+200A, U+2028,
+ * U+2029, U+202F, U+205F, and U+3000. It holds U+0085, which JavaScript's `trim` keeps, and not
+ * U+FEFF, which JavaScript's `trim` strips.
+ *
+ * @param code - The code point
+ * @returns True if Go reads the code point as white space; false otherwise
+ *
+ * @example
+ * ```ts
+ * matchesGoSpace(0x85) // true
+ * matchesGoSpace(0xfeff) // false
+ * ```
+ */
+export function matchesGoSpace(code: number): boolean {
+	return (
+		(code >= 0x09 && code <= 0x0d) ||
+		code === 0x20 ||
+		code === 0x85 ||
+		code === 0xa0 ||
+		code === 0x1680 ||
+		(code >= 0x2000 && code <= 0x200a) ||
+		code === 0x2028 ||
+		code === 0x2029 ||
+		code === 0x202f ||
+		code === 0x205f ||
+		code === 0x3000
+	)
+}
+
+/**
+ * Returns text without the leading white space Go's `strings.TrimLeftFunc` drops with
+ * `unicode.IsSpace`.
+ *
+ * @param text - The text
+ * @returns The text from its first code point that `matchesGoSpace` refuses
+ *
+ * @example
+ * ```ts
+ * trimGoSpaceStart('\u0085 hi ') // 'hi '
+ * ```
+ */
+export function trimGoSpaceStart(text: string): string {
+	for (let index = 0; index < text.length; index += 1) {
+		if (!matchesGoSpace(text.charCodeAt(index))) return text.slice(index)
+	}
+	return ''
+}
+
+/**
+ * Returns text without the trailing white space Go's `strings.TrimRightFunc` drops with
+ * `unicode.IsSpace`.
+ *
+ * @param text - The text
+ * @returns The text through its last code point that `matchesGoSpace` refuses
+ *
+ * @example
+ * ```ts
+ * trimGoSpaceEnd(' hi\u0085') // ' hi'
+ * ```
+ */
+export function trimGoSpaceEnd(text: string): string {
+	for (let index = text.length - 1; index >= 0; index -= 1) {
+		if (!matchesGoSpace(text.charCodeAt(index))) return text.slice(0, index + 1)
+	}
+	return ''
+}
+
+/**
+ * Returns text without the white space at either end that Go's `strings.TrimSpace` drops.
+ *
+ * @remarks
+ * It differs from JavaScript's `trim` at U+0085, which it strips, and at U+FEFF, which it keeps.
+ *
+ * @param text - The text
+ * @returns The trimmed text
+ *
+ * @example
+ * ```ts
+ * trimGoSpace(`${String.fromCodePoint(0x85, 0xfeff)}Hi\n`).length // 3, as U+FEFF stays
+ * ```
+ */
+export function trimGoSpace(text: string): string {
+	return trimGoSpaceEnd(trimGoSpaceStart(text))
+}
+
+/**
+ * Splits text at the first copy of a tag as Ollama's parsers' `splitAtTag` does: the text before
+ * it without its trailing white space, and the text after it without its leading white space.
+ *
+ * @param text - The text, which holds the tag
+ * @param tag - The tag
+ * @returns The text before the tag and the text after it, each trimmed as Go trims them
+ *
+ * @example
+ * ```ts
+ * splitGoTag('Late. </think>\n\nShips.', '</think>') // ['Late.', 'Ships.']
+ * ```
+ */
+export function splitGoTag(text: string, tag: string): readonly [before: string, after: string] {
+	const index = text.indexOf(tag)
+	if (index === -1) return [text, '']
+	return [trimGoSpaceEnd(text.slice(0, index)), trimGoSpaceStart(text.slice(index + tag.length))]
+}
+
+/**
+ * Computes where the held suffix of a streamed piece starts, as Ollama's parsers hold one back: the
+ * longest tail that begins one of the tags, with the white space before it.
+ *
+ * @remarks
+ * The overlap is the longest suffix of the text that is a prefix of a tag, the whole tag included,
+ * as Ollama's `overlap` reads it. The white space before that suffix is held too, as
+ * `trailingWhitespaceLen` reads it, so a piece with no overlap holds its trailing white space.
+ *
+ * @param text - The text read so far and not yet settled
+ * @param tags - The tags a later piece could complete
+ * @returns The index where the held text starts, and the overlap's length
+ *
+ * @example
+ * ```ts
+ * computeHeldSuffix('Late. </th', ['</think>']) // [5, 4]
+ * ```
+ */
+export function computeHeldSuffix(
+	text: string,
+	tags: readonly string[],
+): readonly [start: number, overlap: number] {
+	const overlap = Math.max(
+		0,
+		...tags.map((tag) => {
+			const longest = Math.min(tag.length, text.length)
+			return (
+				Array.from({ length: longest }, (_, index) => longest - index).find((length) =>
+					text.endsWith(tag.slice(0, length)),
+				) ?? 0
+			)
+		}),
+	)
+	const before = text.slice(0, text.length - overlap)
+	return [trimGoSpaceEnd(before).length, overlap]
+}
+
+/**
+ * Renders a number as Go's `encoding/json` writes a 64-bit float.
+ *
+ * @remarks
+ * It writes the shortest decimal that reads back to the number, in exponent form below 10⁻⁶ and from
+ * 10²¹ in size, as JavaScript's `String` writes it, and `-0` for negative zero, which `String`
+ * writes as `0`.
+ *
+ * @param value - A finite number
+ * @returns The number's JSON text
+ *
+ * @example
+ * ```ts
+ * renderGoNumber(-0) // '-0'
+ * renderGoNumber(1e-7) // '1e-7'
+ * ```
+ */
+export function renderGoNumber(value: number): string {
+	return Object.is(value, -0) ? '-0' : String(value)
+}
+
+/**
+ * Renders a number as Go's `fmt` package writes a 64-bit float with the `%v` verb.
+ *
+ * @remarks
+ * `%v` is `strconv.FormatFloat` with the `g` format and the shortest digits: exponent form, with a
+ * signed exponent of at least 2 digits, when the decimal exponent is below −4 or at least 6, and
+ * plain digits otherwise. So 1,000,000 renders as `1e+06` and 123,456 as `123456`. Negative zero
+ * renders as `-0`, and the infinities and NaN as `+Inf`, `-Inf`, and `NaN`.
+ *
+ * @param value - The number
+ * @returns The number's `%v` text
+ *
+ * @example
+ * ```ts
+ * renderGoFloat(1e6) // '1e+06'
+ * renderGoFloat(0.00001) // '1e-05'
+ * ```
+ */
+export function renderGoFloat(value: number): string {
+	if (Number.isNaN(value)) return 'NaN'
+	if (!Number.isFinite(value)) return value > 0 ? '+Inf' : '-Inf'
+	if (value === 0) return Object.is(value, -0) ? '-0' : '0'
+	const sign = value < 0 ? '-' : ''
+	const [mantissa = '', power = '0'] = Math.abs(value).toExponential().split('e')
+	const digits = mantissa.replace('.', '')
+	const exponent = Number(power)
+	if (exponent < -4 || exponent >= 6) {
+		const fraction = digits.length > 1 ? `.${digits.slice(1)}` : ''
+		const size = String(Math.abs(exponent)).padStart(2, '0')
+		return `${sign}${digits.slice(0, 1)}${fraction}e${exponent < 0 ? '-' : '+'}${size}`
+	}
+	if (exponent < 0) return `${sign}0.${'0'.repeat(-exponent - 1)}${digits}`
+	const whole = digits.slice(0, exponent + 1).padEnd(exponent + 1, '0')
+	const fraction = digits.slice(exponent + 1)
+	return `${sign}${whole}${fraction.length > 0 ? `.${fraction}` : ''}`
+}
+
+/**
+ * Renders a string as Go's `json.Marshal` writes it: quoted, with Go's escapes and its HTML escapes.
+ *
+ * @remarks
+ * A quote and a backslash take a backslash; backspace, form feed, line feed, carriage return, and
+ * tab take their short escapes; every other code below U+0020 takes a `\u00XX` escape with lowercase
+ * hex; `<`, `>`, and `&` take the `u003c`, `u003e`, and `u0026` escapes after a backslash; and
+ * U+2028 and U+2029 take the `u2028` and `u2029` escapes. A lone surrogate writes U+FFFD, as Go
+ * writes a JSON escape it cannot hold.
+ *
+ * @param text - The text
+ * @returns The quoted JSON text
+ *
+ * @example
+ * ```ts
+ * renderGoString('a<b') // '"a\\u003cb"'
+ * ```
+ */
+export function renderGoString(text: string): string {
+	const body = Array.from(text, (character) => {
+		const code = character.codePointAt(0) ?? 0
+		if (character === '"' || character === '\\') return `\\${character}`
+		if (code === 0x08) return '\\b'
+		if (code === 0x0c) return '\\f'
+		if (code === 0x0a) return '\\n'
+		if (code === 0x0d) return '\\r'
+		if (code === 0x09) return '\\t'
+		if (code < 0x20 || code === 0x3c || code === 0x3e || code === 0x26) {
+			return `\\u${code.toString(16).padStart(4, '0')}`
+		}
+		if (code === 0x2028 || code === 0x2029) return `\\u${code.toString(16)}`
+		if (code >= 0xd800 && code <= 0xdfff) return String.fromCodePoint(0xfffd)
+		return character
+	})
+	return `"${body.join('')}"`
+}
+
+/**
+ * Renders a value as Go's `json.Marshal` writes it: compact, each object's members in their listed
+ * order, and every string as `renderGoString` writes it.
+ *
+ * @param value - The value
+ * @returns The compact JSON text
+ *
+ * @example
+ * ```ts
+ * renderGoJSON({ members: [['b', 1], ['a', [true, null]]] }) // '{"b":1,"a":[true,null]}'
+ * ```
+ */
+export function renderGoJSON(value: GoValue): string {
+	if (value === null) return 'null'
+	if (isBoolean(value)) return String(value)
+	if (isNumber(value)) return renderGoNumber(value)
+	if (isString(value)) return renderGoString(value)
+	if (isArray<GoValue>(value)) return `[${value.map((entry) => renderGoJSON(entry)).join(',')}]`
+	return `{${value.members.map(([key, entry]) => `${renderGoString(key)}:${renderGoJSON(entry)}`).join(',')}}`
+}
+
+/**
+ * Adds a space after each `:` and `,` outside the strings of compact JSON text, as Ollama's
+ * `AddJSONSpaces` does for a rendered tool definition.
+ *
+ * @param text - Compact JSON text
+ * @returns The text with the spaces added and every string unchanged
+ *
+ * @example
+ * ```ts
+ * spaceGoJSON('{"a":"x,y","b":[1,2]}') // '{"a": "x,y", "b": [1, 2]}'
+ * ```
+ */
+export function spaceGoJSON(text: string): string {
+	return text.replace(/"(?:[^"\\]|\\.)*"|[:,]/g, (match) =>
+		match === ':' || match === ',' ? `${match} ` : match,
+	)
+}
+
+/**
+ * Compares two object keys in the order Go's `encoding/json` writes a map's keys: by their UTF-8
+ * bytes, which is code point order.
+ *
+ * @param left - One key
+ * @param right - The other key
+ * @returns A negative number when `left` sorts first, a positive one when `right` does, else 0
+ *
+ * @example
+ * ```ts
+ * compareGoKeys('10', '9') // negative
+ * ```
+ */
+export function compareGoKeys(left: string, right: string): number {
+	const first = Array.from(left, (character) => character.codePointAt(0) ?? 0)
+	const second = Array.from(right, (character) => character.codePointAt(0) ?? 0)
+	const index = first.findIndex((code, at) => code !== second[at])
+	if (index === -1) return first.length - second.length
+	return index >= second.length ? 1 : (first[index] ?? 0) - (second[index] ?? 0)
+}
+
+/**
+ * Builds the value Go decodes a JSON value into as an `any` and writes back: each object a map,
+ * whose keys Go writes in sorted order.
+ *
+ * @param value - The JSON value
+ * @returns The value, with each object's members sorted by `compareGoKeys`
+ *
+ * @example
+ * ```ts
+ * buildGoValue({ b: 1, a: 2 }) // { members: [['a', 2], ['b', 1]] }
+ * ```
+ */
+export function buildGoValue(value: JSONValue): GoValue {
+	if (value === null || isBoolean(value) || isNumber(value) || isString(value)) return value
+	if (isArray<JSONValue>(value)) return value.map((entry) => buildGoValue(entry))
+	return {
+		members: Object.keys(value)
+			.toSorted(compareGoKeys)
+			.map((key): readonly [string, GoValue] => [key, buildGoValue(value[key] ?? null)]),
+	}
+}
+
+/**
+ * Finds the member of a JSON object that Go's decoder sets a struct field from: the last key, in
+ * the object's order, that equals the field's name in any letter case.
+ *
+ * @param record - The JSON object
+ * @param name - The struct field's JSON name
+ * @returns The member's value, or undefined when no key folds to the name
+ *
+ * @example
+ * ```ts
+ * findGoField({ type: 'object', Type: 'string' }, 'type') // 'string'
+ * ```
+ */
+export function findGoField(
+	record: Readonly<Record<string, JSONValue>>,
+	name: string,
+): JSONValue | undefined {
+	const folded = name.toUpperCase().toLowerCase()
+	const key = Object.keys(record).findLast((entry) => entry.toUpperCase().toLowerCase() === folded)
+	return key === undefined ? undefined : record[key]
+}
+
+/**
+ * Collects the members of a JSON object that Go's tool schema types do not model, in sorted key
+ * order, as Ollama's `marshalWithExtra` writes them after the modeled fields.
+ *
+ * @param record - The JSON object
+ * @param known - The modeled field names, matched in any letter case
+ * @returns The unmodeled members, sorted by `compareGoKeys`
+ *
+ * @example
+ * ```ts
+ * collectGoExtras({ type: 'string', minimum: 1, format: 'date' }, ['type']) // [['format', 'date'], ['minimum', 1]]
+ * ```
+ */
+export function collectGoExtras(
+	record: Readonly<Record<string, JSONValue>>,
+	known: readonly string[],
+): GoObject['members'] {
+	const folded = new Set(known.map((name) => name.toUpperCase().toLowerCase()))
+	return Object.keys(record)
+		.filter((key) => !folded.has(key.toUpperCase().toLowerCase()))
+		.toSorted(compareGoKeys)
+		.map((key): readonly [string, GoValue] => [key, buildGoValue(record[key] ?? null)])
+}
+
+/**
+ * Builds the refusal of a tool definition that Ollama's request decoder refuses, with the
+ * `ARGUMENT` code.
+ *
+ * @param path - The key path of the refused member, from the tool's name
+ * @param expected - The shape Go's struct field reads
+ * @param value - The refused value
+ * @returns The learn error, whose `context` holds `path`
+ *
+ * @example
+ * ```ts
+ * buildGoFieldError('refund.parameters.type', 'a string', 7) // a LearnError with the ARGUMENT code
+ * ```
+ */
+export function buildGoFieldError(path: string, expected: string, value: unknown): LearnError {
+	const found = value === null ? 'null' : isArray(value) ? 'an array' : `of type ${typeof value}`
+	return new LearnError(
+		`A Qwen3.5 format refuses the tool member ${renderQuoted(path)}: it is ${found}, and Ollama's request decoder reads ${expected} there.`,
+		{ code: 'ARGUMENT', context: { path } },
+	)
+}
+
+/**
+ * Reads a JSON member Go decodes into a `string` field: absent stays absent, `null` reads as the
+ * empty string, and any other value refuses.
+ *
+ * @param value - The member's value, or undefined when absent
+ * @param path - The member's key path, for the refusal
+ * @returns The string, or undefined when the member is absent
+ *
+ * @example
+ * ```ts
+ * readGoString(null, 'refund.description') // ''
+ * ```
+ */
+export function readGoString(value: unknown, path: string): string | undefined {
+	if (value === undefined) return undefined
+	if (value === null) return ''
+	if (isString(value)) return value
+	throw buildGoFieldError(path, 'a string', value)
+}
+
+/**
+ * Reads a JSON member Go decodes into a `[]string` field: absent and `null` stay absent, a `null`
+ * entry reads as the empty string, and any other value refuses.
+ *
+ * @param value - The member's value, or undefined when absent
+ * @param path - The member's key path, for the refusal
+ * @returns The strings, or undefined when the member is absent or `null`
+ *
+ * @example
+ * ```ts
+ * readGoStrings(['order', null], 'refund.parameters.required') // ['order', '']
+ * ```
+ */
+export function readGoStrings(value: unknown, path: string): readonly string[] | undefined {
+	if (value === undefined || value === null) return undefined
+	if (isArray(value) && value.every((entry) => entry === null || isString(entry))) {
+		return value.map((entry) => (isString(entry) ? entry : ''))
+	}
+	throw buildGoFieldError(path, 'an array of strings', value)
+}
+
+/**
+ * Builds a tool property as Ollama's `ToolProperty` writes it: `anyOf`, `type`, `items`,
+ * `description`, `enum`, `properties`, and `required`, each left out when empty, then every
+ * unmodeled member in sorted key order.
+ *
+ * @remarks
+ * `type` writes one type as a string and several as an array, and a `null` type reads as one empty
+ * type, as `PropertyType`'s decoder reads it. A `null` property reads as an empty one. A member Go
+ * cannot decode into its field refuses with the `ARGUMENT` code.
+ *
+ * @param value - The property's JSON value
+ * @param path - The property's key path, for a refusal
+ * @returns The property's members, in Go's order
+ *
+ * @example
+ * ```ts
+ * buildGoProperty({ description: 'Order', type: 'integer' }, 'refund.parameters.properties.order') // { members: [['type', 'integer'], ['description', 'Order']] }
+ * ```
+ */
+export function buildGoProperty(value: JSONValue, path: string): GoObject {
+	if (value === null) return { members: [] }
+	if (!isRecord(value)) throw buildGoFieldError(path, 'an object', value)
+	const record: Readonly<Record<string, JSONValue>> = value
+	const anyOf = findGoField(record, 'anyOf')
+	const type = findGoField(record, 'type')
+	const items = findGoField(record, 'items')
+	const description = readGoString(findGoField(record, 'description'), `${path}.description`)
+	const enumeration = findGoField(record, 'enum')
+	const properties = findGoField(record, 'properties')
+	const required = readGoStrings(findGoField(record, 'required'), `${path}.required`)
+	if (anyOf !== undefined && anyOf !== null && !isArray(anyOf)) {
+		throw buildGoFieldError(`${path}.anyOf`, 'an array of objects', anyOf)
+	}
+	if (enumeration !== undefined && enumeration !== null && !isArray(enumeration)) {
+		throw buildGoFieldError(`${path}.enum`, 'an array', enumeration)
+	}
+	const types =
+		type === undefined
+			? undefined
+			: isString(type) || type === null
+				? [type ?? '']
+				: readGoStrings(type, `${path}.type`)
+	const members: GoObject['members'] = [
+		...(isArray<JSONValue>(anyOf) && anyOf.length > 0
+			? [
+					[
+						'anyOf',
+						anyOf.map((entry, index) => buildGoProperty(entry, `${path}.anyOf.${index}`)),
+					] as const,
+				]
+			: []),
+		...(types === undefined || types.length === 0
+			? []
+			: [['type', types.length === 1 ? (types[0] ?? '') : [...types]] as const]),
+		...(items === undefined || items === null ? [] : [['items', buildGoValue(items)] as const]),
+		...(description === undefined || description === ''
+			? []
+			: [['description', description] as const]),
+		...(isArray<JSONValue>(enumeration) && enumeration.length > 0
+			? [['enum', enumeration.map((entry) => buildGoValue(entry))] as const]
+			: []),
+		...(properties === undefined || properties === null
+			? []
+			: [['properties', buildGoProperties(properties, `${path}.properties`)] as const]),
+		...(required === undefined || required.length === 0 ? [] : [['required', required] as const]),
+	]
+	return {
+		members: [
+			...members,
+			...collectGoExtras(record, [
+				'anyOf',
+				'type',
+				'items',
+				'description',
+				'enum',
+				'properties',
+				'required',
+			]),
+		],
+	}
+}
+
+/**
+ * Builds a tool schema's `properties` as Ollama's `ToolPropertiesMap` writes it: each property in
+ * the request's key order, as `buildGoProperty` builds it.
+ *
+ * @param value - The `properties` member's JSON value
+ * @param path - The member's key path, for a refusal
+ * @returns The properties, in the request's key order
+ *
+ * @example
+ * ```ts
+ * buildGoProperties({ order: { type: 'integer' } }, 'refund.parameters.properties') // { members: [['order', { members: [['type', 'integer']] }]] }
+ * ```
+ */
+export function buildGoProperties(value: JSONValue, path: string): GoObject {
+	if (!isRecord(value)) throw buildGoFieldError(path, 'an object', value)
+	return {
+		members: Object.entries(value).map(([key, entry]): readonly [string, GoValue] => [
+			key,
+			buildGoProperty(entry ?? null, `${path}.${key}`),
+		]),
+	}
+}
+
+/**
+ * Builds a tool definition as Ollama's `qwen3.5` renderer marshals it: Go's `Tool` struct, with
+ * `type` `function`, then the function's `name`, its `description` when not empty, and its
+ * `parameters` in `ToolFunctionParameters`' field order.
+ *
+ * @remarks
+ * The definition is the one `@orkestrel/ollama` sends on the wire. `parameters` writes `type`, then
+ * `$defs`, `items`, and `required`, each left out when empty, then `properties`, which writes `null`
+ * when absent, then every unmodeled member in sorted key order. Go matches a struct field's name in
+ * any letter case, and the last such key wins. Absent parameters write Go's zero value, an empty
+ * `type` and a `null` `properties`. Parameters that are not a JSON object, and a member Go cannot
+ * decode into its field, refuse with the `ARGUMENT` code.
+ *
+ * @param definition - The tool definition
+ * @returns The tool, in Go's member order
+ *
+ * @example
+ * ```ts
+ * renderGoJSON(buildGoTool({ name: 'refund' })) // '{"type":"function","function":{"name":"refund","parameters":{"type":"","properties":null}}}'
+ * ```
+ */
+export function buildGoTool(definition: NonNullable<ProviderRequest['tools']>[number]): GoObject {
+	const path = definition.name
+	const parameters = definition.parameters ?? {}
+	if (!isJSONValue(parameters) || !isRecord(parameters)) {
+		throw buildGoFieldError(`${path}.parameters`, 'a JSON object', parameters)
+	}
+	const record: Readonly<Record<string, JSONValue>> = parameters
+	const type = readGoString(findGoField(record, 'type'), `${path}.parameters.type`) ?? ''
+	const definitions = findGoField(record, '$defs')
+	const items = findGoField(record, 'items')
+	const required = readGoStrings(findGoField(record, 'required'), `${path}.parameters.required`)
+	const properties = findGoField(record, 'properties')
+	return {
+		members: [
+			['type', 'function'],
+			[
+				'function',
+				{
+					members: [
+						['name', definition.name],
+						...(definition.description === undefined || definition.description === ''
+							? []
+							: [['description', definition.description] as const]),
+						[
+							'parameters',
+							{
+								members: [
+									['type', type],
+									...(definitions === undefined || definitions === null
+										? []
+										: [['$defs', buildGoValue(definitions)] as const]),
+									...(items === undefined || items === null
+										? []
+										: [['items', buildGoValue(items)] as const]),
+									...(required === undefined || required.length === 0
+										? []
+										: [['required', required] as const]),
+									[
+										'properties',
+										properties === undefined || properties === null
+											? null
+											: buildGoProperties(properties, `${path}.parameters.properties`),
+									],
+									...collectGoExtras(record, ['type', '$defs', 'items', 'required', 'properties']),
+								],
+							},
+						],
+					],
+				},
+			],
+		],
+	}
+}
+
+/**
+ * Finds the first member of a Go object with a key.
+ *
+ * @param value - The value, read when it is a `GoObject`
+ * @param key - The key
+ * @returns The member's value, or undefined when the value is no object or holds no such key
+ *
+ * @example
+ * ```ts
+ * findGoMember({ members: [['name', 'refund']] }, 'name') // 'refund'
+ * ```
+ */
+export function findGoMember(value: GoValue | undefined, key: string): GoValue | undefined {
+	if (
+		value === undefined ||
+		value === null ||
+		typeof value !== 'object' ||
+		isArray<GoValue>(value)
+	) {
+		return undefined
+	}
+	return value.members.find(([name]) => name === key)?.[1]
+}
+
+/**
+ * Collects the types a tool call's parameter is typed by, as Ollama's `parseToolCall` reads them:
+ * from the first tool of the call's name, the property of the parameter's name, its `anyOf` members'
+ * types pooled when it has any, and its own `type` otherwise.
+ *
+ * @param tools - The tools, as `buildGoTool` builds them
+ * @param name - The call's function name
+ * @param parameter - The parameter's name
+ * @returns The types, in schema order, or none when no tool or property matches
+ *
+ * @example
+ * ```ts
+ * collectToolTypes([buildGoTool({ name: 'refund', parameters: { properties: { order: { type: 'integer' } } } })], 'refund', 'order') // ['integer']
+ * ```
+ */
+export function collectToolTypes(
+	tools: readonly GoObject[],
+	name: string,
+	parameter: string,
+): readonly string[] {
+	const tool = tools.find((entry) => findGoMember(findGoMember(entry, 'function'), 'name') === name)
+	const property = findGoMember(
+		findGoMember(findGoMember(findGoMember(tool, 'function'), 'parameters'), 'properties'),
+		parameter,
+	)
+	const anyOf = findGoMember(property, 'anyOf')
+	const sources: readonly GoValue[] =
+		isArray<GoValue>(anyOf) && anyOf.length > 0 ? anyOf : [property ?? null]
+	return sources.flatMap((source) => {
+		const type = findGoMember(source, 'type')
+		if (isString(type)) return [type]
+		return isArray<GoValue>(type) ? type.filter((entry) => isString(entry)) : []
+	})
+}
+
+/**
+ * Types one tool call argument's text by its declared types, as Ollama's `parseTypedToolValue` does.
+ *
+ * @remarks
+ * `null` in any letter case is null; with no type the text is a string. Otherwise the types try in
+ * the order boolean, integer, number, array, object, and string. A sole `boolean` type reads text
+ * other than `true` or `false` as `false`, and a sole `integer`, `number`, `array`, or `object` type
+ * keeps text it cannot read as a string. An integral number reads as an integer, and one at 2⁶³ or
+ * more in size reads as −2⁶³, as Go's conversion gives on the x86-64 host Ollama runs on. An array
+ * or object is JSON text, and `null` there reads as null. Each object's keys are sorted as Go writes
+ * a map. A `number` that reads as NaN, which a JSON reply cannot carry, refuses with the `FORMAT`
+ * code, as Ollama's reply then fails to encode.
+ *
+ * @param text - The argument's text
+ * @param types - The declared types, as `collectToolTypes` collects them
+ * @returns The typed value
+ *
+ * @example
+ * ```ts
+ * typeToolArgument('7', ['integer']) // 7
+ * typeToolArgument('yes', ['boolean']) // false
+ * ```
+ */
+export function typeToolArgument(text: string, types: readonly string[]): JSONValue {
+	if (text.toLowerCase() === 'null') return null
+	if (types.length === 0) return text
+	const sole = types.length === 1
+	const kinds = new Set(types)
+	if (kinds.has('boolean')) {
+		const lower = text.toLowerCase()
+		if (lower === 'true' || lower === 'false') return lower === 'true'
+		if (sole) return false
+	}
+	if (kinds.has('integer')) {
+		const integer = parseGoInteger(text)
+		if (integer !== undefined) return integer
+		if (sole) return text
+	}
+	if (kinds.has('number')) {
+		const number = parseGoFloat(text)
+		if (number !== undefined) {
+			if (Number.isNaN(number)) {
+				throw new LearnError(
+					`A Qwen3.5 reply's tool argument ${renderQuoted(text)} types as NaN under the number type, which a JSON reply cannot carry.`,
+					{ code: 'FORMAT', context: { text } },
+				)
+			}
+			if (number !== Math.trunc(number)) return number
+			return Math.abs(number) < 2 ** 63 ? number + 0 : -(2 ** 63)
+		}
+		if (sole) return text
+	}
+	if (kinds.has('array')) {
+		const parsed = parseJSON(text)
+		if (parsed === null) return null
+		if (isArray(parsed) && isJSONValue(parsed)) return normalizeToolValue(parsed)
+		if (sole) return text
+	}
+	if (kinds.has('object')) {
+		const parsed = parseJSON(text)
+		if (parsed === null) return null
+		if (isRecord(parsed) && isJSONValue(parsed)) return normalizeToolValue(parsed)
+		if (sole) return text
+	}
+	return text
+}
+
+/**
+ * Normalizes a JSON value to the form Ollama's reply writes a decoded tool argument in: each
+ * object's keys in Go's sorted map order.
+ *
+ * @remarks
+ * A JavaScript object lists keys that read as array indices first, in numeric order, so such keys
+ * keep that order rather than Go's.
+ *
+ * @param value - The JSON value
+ * @returns The value with each object rebuilt in sorted key order
+ *
+ * @example
+ * ```ts
+ * Object.keys(normalizeToolValue({ b: 1, a: 2 }) ?? {}) // ['a', 'b']
+ * ```
+ */
+export function normalizeToolValue(value: JSONValue): JSONValue {
+	if (isArray<JSONValue>(value)) return value.map((entry) => normalizeToolValue(entry))
+	if (!isRecord(value)) return value
+	const record: Readonly<Record<string, JSONValue>> = value
+	return Object.fromEntries(
+		Object.keys(record)
+			.toSorted(compareGoKeys)
+			.map((key) => [key, normalizeToolValue(record[key] ?? null)]),
+	)
+}
+
+/**
+ * Escapes text as Go's `xml.EscapeText` does, for the `name` attribute Ollama's tool-call reader
+ * writes.
+ *
+ * @remarks
+ * `"`, `'`, `&`, `<`, `>`, tab, line feed, and carriage return take `&#34;`, `&#39;`, `&amp;`,
+ * `&lt;`, `&gt;`, `&#x9;`, `&#xA;`, and `&#xD;`, and a code point outside XML's character range
+ * writes U+FFFD.
+ *
+ * @param text - The text
+ * @returns The escaped text
+ *
+ * @example
+ * ```ts
+ * escapeGoXML('a"b&c') // 'a&#34;b&amp;c'
+ * ```
+ */
+export function escapeGoXML(text: string): string {
+	const escapes: Readonly<Record<string, string>> = {
+		'"': '&#34;',
+		"'": '&#39;',
+		'&': '&amp;',
+		'<': '&lt;',
+		'>': '&gt;',
+		'\t': '&#x9;',
+		'\n': '&#xA;',
+		'\r': '&#xD;',
+	}
+	return Array.from(text, (character) => {
+		const escape = escapes[character]
+		if (escape !== undefined) return escape
+		return matchesGoXMLCharacter(character.codePointAt(0) ?? 0)
+			? character
+			: String.fromCodePoint(0xfffd)
+	}).join('')
+}
+
+/**
+ * Checks whether a code point is in XML's character range, as Go's XML decoder admits it: tab, line
+ * feed, carriage return, U+0020 to U+D7FF, U+E000 to U+FFFD, and U+10000 to U+10FFFF.
+ *
+ * @param code - The code point
+ * @returns True if the decoder admits the code point; false otherwise
+ *
+ * @example
+ * ```ts
+ * matchesGoXMLCharacter(0x01) // false
+ * ```
+ */
+export function matchesGoXMLCharacter(code: number): boolean {
+	return (
+		code === 0x09 ||
+		code === 0x0a ||
+		code === 0x0d ||
+		(code >= 0x20 && code <= 0xd7ff) ||
+		(code >= 0xe000 && code <= 0xfffd) ||
+		(code >= 0x10000 && code <= 0x10ffff)
+	)
+}
+
+/**
+ * Escapes the character data between the elements Ollama's tool-call reader keeps, as its
+ * `escapeTextNode` does: `&`, `<`, and `>` alone.
+ *
+ * @param text - The text
+ * @returns The escaped text
+ *
+ * @example
+ * ```ts
+ * escapeToolText('a < b') // 'a &lt; b'
+ * ```
+ */
+export function escapeToolText(text: string): string {
+	return text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+}
+
+/**
+ * Decodes XML text as Go's strict XML decoder does: a carriage return and a carriage return with a
+ * line feed read as a line feed, the five named entities and numeric character references read as
+ * their characters, and any other `&` or a code point outside XML's range refuses with the `FORMAT`
+ * code.
+ *
+ * @param text - Character data or an attribute value
+ * @returns The decoded text
+ *
+ * @example
+ * ```ts
+ * decodeGoXML('a &amp; b\r\nc') // 'a & b\nc'
+ * ```
+ */
+export function decodeGoXML(text: string): string {
+	const entities: Readonly<Record<string, string>> = {
+		'&lt;': '<',
+		'&gt;': '>',
+		'&amp;': '&',
+		'&apos;': "'",
+		'&quot;': '"',
+	}
+	const pieces = text
+		.replace(/\r\n?/g, '\n')
+		.split(/(&(?:#x[0-9a-fA-F]+|#[0-9]+|lt|gt|amp|apos|quot);)/)
+	const decoded = pieces.map((piece, index) => {
+		if (index % 2 === 0) {
+			if (piece.includes('&')) throw buildToolXMLError('invalid character entity')
+			return piece
+		}
+		const named = entities[piece]
+		if (named !== undefined) return named
+		const code = piece.startsWith('&#x')
+			? Number.parseInt(piece.slice(3, -1), 16)
+			: Number.parseInt(piece.slice(2, -1), 10)
+		if (code > 0x10ffff) throw buildToolXMLError(`invalid character entity ${piece}`)
+		return String.fromCodePoint(code >= 0xd800 && code <= 0xdfff ? 0xfffd : code)
+	})
+	const result = decoded.join('')
+	const fault = Array.from(result).find(
+		(character) => !matchesGoXMLCharacter(character.codePointAt(0) ?? 0),
+	)
+	if (fault !== undefined) {
+		throw buildToolXMLError(
+			`illegal character code U+${(fault.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, '0')}`,
+		)
+	}
+	return result
+}
+
+/**
+ * Builds the refusal of a tool call Go's XML decoder refuses, with the `FORMAT` code.
+ *
+ * @param reason - The decoder's reason
+ * @returns The learn error, whose `context` holds `reason`
+ *
+ * @example
+ * ```ts
+ * buildToolXMLError('unexpected EOF') // a LearnError with the FORMAT code
+ * ```
+ */
+export function buildToolXMLError(reason: string): LearnError {
+	return new LearnError(
+		`A Qwen3.5 reply's tool call does not read as Ollama's XML decoder reads it: ${reason}.`,
+		{ code: 'FORMAT', context: { reason } },
+	)
+}
+
+/**
+ * Advances the scan of a tool call's XML by one token, as Go's XML decoder unmarshals a `function`
+ * element and its `parameter` children.
+ *
+ * @remarks
+ * A token is character data or a `function` or `parameter` tag. Before the root, character data is
+ * decoded and dropped, an end tag refuses, and a start tag other than `function` refuses. Inside
+ * the root, a `parameter` child opens a parameter whose direct character data it collects, and
+ * every other nested element is skipped whole. An end tag must close the innermost open element.
+ * After the root closes, the scan reads nothing more. Each refusal carries the `FORMAT` code.
+ *
+ * @param scan - The scan so far
+ * @param token - The next token
+ * @returns The scan after the token
+ *
+ * @example
+ * ```ts
+ * scanToolXML(scan, '<function name="refund">') // the scan with its root open
+ * ```
+ */
+export function scanToolXML(scan: ToolScan, token: string): ToolScan {
+	if (scan.closed) return scan
+	const tag = /^<(\/?)(function|parameter)(?:[\t\n\f\r ]+name="([^"]*)")?>$/.exec(token)
+	if (tag === null) {
+		const text = decodeGoXML(token)
+		const open = scan.open
+		return scan.stack.length === 2 && open !== undefined
+			? { ...scan, open: [open[0], `${open[1]}${text}`] }
+			: scan
+	}
+	const [, slash = '', element = '', raw] = tag
+	if (slash === '/') {
+		if (raw !== undefined) throw buildToolXMLError(`invalid characters between </${element} and >`)
+		const top = scan.stack.at(-1)
+		if (top === undefined) throw buildToolXMLError(`unexpected end element </${element}>`)
+		if (top !== element) throw buildToolXMLError(`element <${top}> closed by </${element}>`)
+		const stack = scan.stack.slice(0, -1)
+		const open = scan.open
+		const closing = stack.length === 1 && element === 'parameter' && open !== undefined
+		return {
+			stack,
+			...(scan.name === undefined ? {} : { name: scan.name }),
+			parameters: closing ? [...scan.parameters, open] : scan.parameters,
+			...(closing || open === undefined ? {} : { open }),
+			closed: stack.length === 0,
+		}
+	}
+	if (raw?.includes('<') === true) throw buildToolXMLError('unescaped < inside quoted-attribute')
+	const value = raw === undefined ? '' : decodeGoXML(raw)
+	if (scan.stack.length === 0) {
+		if (element !== 'function') {
+			throw buildToolXMLError(`expected element type <function> but have <${element}>`)
+		}
+		return { ...scan, stack: [element], name: value }
+	}
+	const opening = scan.stack.length === 1 && element === 'parameter'
+	return {
+		...scan,
+		stack: [...scan.stack, element],
+		...(opening ? { open: [value, ''] as const } : {}),
+	}
+}
+
+/**
+ * Reads one tool call's text between `<tool_call>` and `</tool_call>` as Ollama's `parseToolCall`
+ * does: its `<tag=value>` tags rewritten as XML elements, decoded as Go's XML decoder decodes them,
+ * and each parameter typed by the tools' schema.
+ *
+ * @remarks
+ * Each `<tag=value>` becomes `<tag name="value">` with the value escaped as `escapeGoXML` escapes
+ * it, anywhere in the text. Character data between the `function` and `parameter` tags is escaped as
+ * `escapeToolText` escapes it, and a `</function>` inside an open parameter is character data. Each
+ * parameter's text loses one leading and one trailing line feed and is typed by `typeToolArgument`
+ * with the types `collectToolTypes` finds. A repeated parameter keeps its first place and its last
+ * value. A call the decoder refuses throws with the `FORMAT` code.
+ *
+ * @param text - The call's text
+ * @param tools - The tools, as `buildGoTool` builds them
+ * @returns The call's function name and its typed arguments, in reply order
+ *
+ * @example
+ * ```ts
+ * readToolCall('<function=refund>\n<parameter=order>\n7\n</parameter>\n</function>', []) // { name: 'refund', arguments: { order: '7' } }
+ * ```
+ */
+export function readToolCall(
+	text: string,
+	tools: readonly GoObject[],
+): Pick<NonNullable<ProviderResult['tools']>[number], 'name' | 'arguments'> {
+	const transformed = text.replace(
+		QWEN35_TAG_PATTERN,
+		(_match, tag: string, value: string) => `<${tag} name="${escapeGoXML(value)}">`,
+	)
+	const elements = [...transformed.matchAll(QWEN35_ELEMENT_PATTERN)]
+	const depths = elements.reduce<readonly number[]>((log, element) => {
+		const before = log.at(-1) ?? 0
+		const tag = element[0]
+		const after = tag.startsWith('<parameter')
+			? before + 1
+			: tag === '</parameter>' && before > 0
+				? before - 1
+				: before
+		return [...log, after]
+	}, [])
+	const ends = elements.map((element) => element.index + element[0].length)
+	const markup = elements.flatMap((element, index) => {
+		const start = index === 0 ? 0 : (ends[index - 1] ?? 0)
+		const between = transformed.slice(start, element.index)
+		const tag =
+			element[0] === '</function>' && (depths[index] ?? 0) > 0
+				? escapeToolText(element[0])
+				: element[0]
+		const kept = tag === element[0]
+		const before = between.length > 0 ? [escapeToolText(between)] : []
+		return kept ? [...before, tag] : [`${before.join('')}${tag}`]
+	})
+	const rest = transformed.slice(ends.at(-1) ?? 0)
+	const tokens = [...markup, ...(rest.length > 0 ? [escapeToolText(rest)] : [])]
+	const scan = tokens.reduce<ToolScan>((state, token) => scanToolXML(state, token), {
+		stack: [],
+		parameters: [],
+		closed: false,
+	})
+	if (!scan.closed) {
+		throw buildToolXMLError(scan.name === undefined ? 'EOF' : 'unexpected EOF')
+	}
+	const name = scan.name ?? ''
+	return {
+		name,
+		arguments: Object.fromEntries(
+			scan.parameters.map(([parameter, value]) => [
+				parameter,
+				typeToolArgument(
+					value.replace(/^\n/, '').replace(/\n$/, ''),
+					collectToolTypes(tools, name, parameter),
+				),
+			]),
+		),
+	}
+}
+
+/**
+ * Generates a tool call's id as Ollama's `toolCallId` does: `call_` and 8 random characters of
+ * lowercase letters and digits.
+ *
+ * @returns The id
+ *
+ * @example
+ * ```ts
+ * generateToolCallId() // 'call_' and 8 characters, such as 'call_k3v9q0ab'
+ * ```
+ */
+export function generateToolCallId(): string {
+	const random = crypto.getRandomValues(new Uint8Array(TOOL_ID_LENGTH))
+	return `${TOOL_ID_PREFIX}${Array.from(random, (byte) => TOOL_ID_ALPHABET.charAt(byte % TOOL_ID_ALPHABET.length)).join('')}`
+}
+
+/**
+ * Renders the image tags Ollama's server writes in a message's content for `_debug_render_only`
+ * and its runner, as its `renderContentWithImageTags` does.
+ *
+ * @remarks
+ * A content that already holds `[img-` is kept as it is. Otherwise each `[img]` placeholder, in
+ * order, takes the next image's `[img-K]` tag, numbered from the message's offset, and the tags of the
+ * images left over open the content, followed by a space when the content then starts with a code
+ * point that is neither white space nor U+FFFD.
+ *
+ * @param content - The message's content
+ * @param count - The message's image count
+ * @param offset - The count of images in the messages before it
+ * @returns The content with its image tags
+ *
+ * @example
+ * ```ts
+ * renderImageTags('What is this?', 1, 0) // '[img-0] What is this?'
+ * ```
+ */
+export function renderImageTags(content: string, count: number, offset: number): string {
+	if (count === 0 || content.includes('[img-')) return content
+	const pieces = content.split('[img]')
+	const replaced = Math.min(count, pieces.length - 1)
+	const head = pieces
+		.slice(0, replaced + 1)
+		.map((piece, index) => (index === 0 ? piece : `[img-${offset + index - 1}]${piece}`))
+		.join('')
+	const body = [head, ...pieces.slice(replaced + 1)].join('[img]')
+	const prefix = Array.from(
+		{ length: count - replaced },
+		(_, index) => `[img-${offset + replaced + index}]`,
+	).join('')
+	const first = body.codePointAt(0) ?? 0
+	const lone = first >= 0xd800 && first <= 0xdfff
+	const spaced =
+		prefix.length > 0 && body !== '' && !lone && first !== 0xfffd && !matchesGoSpace(first)
+	return `${prefix}${spaced ? ' ' : ''}${body}`
+}
+
+/**
+ * Splits an assistant turn's reasoning from its content as Ollama's `qwen3.5` renderer does.
+ *
+ * @remarks
+ * When the turn's think block is written and the message carries reasoning, the reasoning is that
+ * text trimmed and the content is kept. Otherwise a content holding `</think>` splits at its first
+ * copy: the reasoning is the text after the last `<think>` before it, or all the text before it,
+ * trimmed, and the content is the text after it without its leading line feeds. Without `</think>`,
+ * the reasoning is empty.
+ *
+ * @param content - The turn's trimmed content
+ * @param thinking - The message's reasoning, or the empty string
+ * @param block - If `true`, the turn's think block is written; if `false`, it is not
+ * @returns The reasoning and the content
+ *
+ * @example
+ * ```ts
+ * splitQwen35Reasoning('<think>Late.</think>\n\nShips.', '', true) // ['Late.', 'Ships.']
+ * ```
+ */
+export function splitQwen35Reasoning(
+	content: string,
+	thinking: string,
+	block: boolean,
+): readonly [reasoning: string, content: string] {
+	if (block && thinking !== '') return [trimGoSpace(thinking), content]
+	const index = content.indexOf(THINK_CLOSE)
+	if (index === -1) return ['', content]
+	const before = content.slice(0, index)
+	const open = before.lastIndexOf(THINK_OPEN)
+	const reasoning = open === -1 ? before : before.slice(open + THINK_OPEN.length)
+	return [trimGoSpace(reasoning), content.slice(index + THINK_CLOSE.length).replace(/^\n+/, '')]
+}
+
+/**
+ * Renders one tool call of an assistant turn as Ollama's `qwen3.5` renderer writes it: the
+ * function's name, then each argument in order with its value as `renderGoValue` writes it.
+ *
+ * @remarks
+ * An argument that is not a JSON value refuses with the `ARGUMENT` code.
+ *
+ * @param call - The tool call
+ * @returns The call's text, from `<tool_call>` through `</tool_call>`
+ *
+ * @example
+ * ```ts
+ * renderToolCall({ id: 'c1', name: 'refund', arguments: { order: 7 } }) // '<tool_call>\n<function=refund>\n<parameter=order>\n7\n</parameter>\n</function>\n</tool_call>'
+ * ```
+ */
+export function renderToolCall(call: NonNullable<Message['calls']>[number]): string {
+	const parameters = Object.entries(call.arguments).map(([key, value]) => {
+		if (!isJSONValue(value)) {
+			throw new LearnError(
+				`A Qwen3.5 format writes JSON tool arguments; the argument ${renderQuoted(key)} of the call ${renderQuoted(call.id)} is not a JSON value.`,
+				{ code: 'ARGUMENT', context: { call: call.id, argument: key } },
+			)
+		}
+		return `<parameter=${key}>\n${renderGoValue(buildGoValue(value))}\n</parameter>\n`
+	})
+	return `${QWEN35_TOOL_OPEN}\n<function=${call.name}>\n${parameters.join('')}</function>\n${QWEN35_TOOL_CLOSE}`
+}
+
+/**
+ * Renders a tool call argument as Ollama's `formatToolCallArgument` writes it: a string as it is,
+ * `null` as `null`, an array or object as compact `json.Marshal` text, and any other value through
+ * Go's `%v`.
+ *
+ * @remarks
+ * Go decodes a JSON number into a 64-bit float, so `%v` writes 1,000,000 as `1e+06`, as
+ * `renderGoFloat` writes it.
+ *
+ * @param value - The argument, as `buildGoValue` builds it
+ * @returns The argument's text
+ *
+ * @example
+ * ```ts
+ * renderGoValue(1e6) // '1e+06'
+ * renderGoValue('Paris') // 'Paris'
+ * ```
+ */
+export function renderGoValue(value: GoValue): string {
+	if (value === null) return 'null'
+	if (isString(value)) return value
+	if (isBoolean(value)) return String(value)
+	if (isNumber(value)) return renderGoFloat(value)
+	return renderGoJSON(value)
+}
+
+/**
+ * Renders a conversation as Ollama 0.40.19's built-in `qwen3.5` renderer writes its prompt, for
+ * `_debug_render_only` and for generation.
+ *
+ * @remarks
+ * Every content is first given its image tags, as `renderImageTags` writes them, and trimmed with
+ * `trimGoSpace`. With tools, the system turn holds `QWEN35_TOOL_PREAMBLE`, each tool's JSON on its
+ * own line as `renderGoJSON` and `spaceGoJSON` write it, `QWEN35_TOOL_POSTAMBLE`, and a leading
+ * system message's content after a blank line when it is not empty. Without tools, a leading system
+ * message is its own turn, even when empty. A user turn, and a system turn after the first, is its
+ * role and content. An assistant turn after the last user query writes its think block when thinking
+ * is on, with its reasoning as `splitQwen35Reasoning` splits it, then its content and its tool
+ * calls as `renderToolCall` writes them. The last user query is the last user message whose content
+ * is not wrapped in `<tool_response>` tags. Consecutive tool messages share one user turn. A last
+ * assistant message is a prefill, left open; otherwise the text ends by opening the assistant's turn,
+ * with `<think>` and a line break when thinking is on and an empty think block when it is off.
+ *
+ * @param messages - The conversation, in order
+ * @param tools - The tools the system turn advertises, as `buildGoTool` builds them
+ * @param think - If `true`, thinking is on; if `false`, it is off
+ * @returns The prompt text
+ *
+ * @example
+ * ```ts
+ * renderQwen35Prompt([{ id: 'm1', role: 'user', content: 'Hi' }], [], false)
+ * // '<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
+ * ```
+ */
+export function renderQwen35Prompt(
+	messages: readonly Message[],
+	tools: readonly GoObject[],
+	think: boolean,
+): string {
+	const contents = messages.map((message, index) =>
+		trimGoSpace(
+			renderImageTags(
+				message.content,
+				message.images?.length ?? 0,
+				messages.slice(0, index).reduce((sum, earlier) => sum + (earlier.images?.length ?? 0), 0),
+			),
+		),
+	)
+	const system = messages[0]?.role === 'system' ? (contents[0] ?? '') : undefined
+	const head =
+		tools.length > 0
+			? `${QWEN35_TURN_OPEN}system\n${QWEN35_TOOL_PREAMBLE}${tools.map((tool) => `\n${spaceGoJSON(renderGoJSON(tool))}`).join('')}${QWEN35_TOOL_POSTAMBLE}${system === undefined || system === '' ? '' : `\n\n${system}`}${QWEN35_TURN_CLOSE}\n`
+			: system === undefined
+				? ''
+				: `${QWEN35_TURN_OPEN}system\n${system}${QWEN35_TURN_CLOSE}\n`
+	const found = messages.findLastIndex(
+		(message, index) =>
+			message.role === 'user' &&
+			!(
+				(contents[index] ?? '').startsWith(QWEN35_RESPONSE_OPEN) &&
+				(contents[index] ?? '').endsWith(QWEN35_RESPONSE_CLOSE)
+			),
+	)
+	const query = found === -1 ? messages.length - 1 : found
+	const turns = messages.map((message, index) => {
+		const content = contents[index] ?? ''
+		const last = index === messages.length - 1
+		const prefill = last && message.role === 'assistant'
+		const opening =
+			last && !prefill
+				? `${QWEN35_TURN_OPEN}assistant\n${think ? '<think>\n' : '<think>\n\n</think>\n\n'}`
+				: ''
+		if (message.role === 'user' || (message.role === 'system' && index !== 0)) {
+			return `${QWEN35_TURN_OPEN}${message.role}\n${content}${QWEN35_TURN_CLOSE}\n${opening}`
+		}
+		if (message.role === 'assistant') {
+			const block = think && index > query
+			const [reasoning, rest] = splitQwen35Reasoning(content, message.thinking ?? '', block)
+			const body = block ? `<think>\n${reasoning}\n</think>\n\n${rest}` : rest
+			const calls = (message.calls ?? []).map(
+				(call, position) =>
+					`${position === 0 ? (trimGoSpace(rest) === '' ? '' : '\n\n') : '\n'}${renderToolCall(call)}`,
+			)
+			return `${QWEN35_TURN_OPEN}assistant\n${body}${calls.join('')}${prefill ? '' : `${QWEN35_TURN_CLOSE}\n`}${opening}`
+		}
+		if (message.role === 'tool') {
+			const first = index === 0 || messages[index - 1]?.role !== 'tool'
+			const final = last || messages[index + 1]?.role !== 'tool'
+			return `${first ? `${QWEN35_TURN_OPEN}user` : ''}\n${QWEN35_RESPONSE_OPEN}\n${content}\n${QWEN35_RESPONSE_CLOSE}${final ? `${QWEN35_TURN_CLOSE}\n` : ''}${opening}`
+		}
+		return opening
+	})
+	return `${head}${turns.join('')}`
+}
+
+/**
+ * Subtracts the presence penalty from the logit of each token among the last `PRESENCE_WINDOW` ids,
+ * as llama.cpp's penalty sampler does at the head of its chain.
+ *
+ * @remarks
+ * Each distinct id in the window, once, takes the penalty off its logit in single precision, as
+ * llama.cpp's `logit -= float(count > 0) * penalty_present` computes it. An id past the logits is
+ * skipped. A penalty of 0 or an empty window returns the logits themselves; otherwise the result is
+ * a copy, and the logits are never changed.
+ *
+ * @param logits - The next-token logits
+ * @param tokens - The token ids the logits follow, prompt and draws
+ * @param presence - The penalty
+ * @returns The penalized logits
+ *
+ * @example
+ * ```ts
+ * penalizePresence(Float32Array.of(2, 1), [0], 1.5) // Float32Array [0.5, 1]
+ * ```
+ */
+export function penalizePresence(
+	logits: Float32Array,
+	tokens: readonly number[],
+	presence: number,
+): Float32Array {
+	const window = new Set(tokens.slice(-PRESENCE_WINDOW))
+	if (presence === 0 || window.size === 0) return logits
+	const penalty = Math.fround(presence)
+	return Float32Array.from(logits, (logit, id) =>
+		window.has(id) ? Math.fround(logit - penalty) : logit,
+	)
+}
+
+/**
+ * Builds the learn error a JPEG decode raises, with the `FORMAT` code.
+ *
+ * @param message - What the file holds and what the decoder reads instead, after "The JPEG file"
+ * @param context - Structured detail, such as the byte offset
+ * @returns The error
+ *
+ * @example
+ * ```ts
+ * buildJPEGError('opens with no start-of-image marker', { offset: 0 }).code // 'FORMAT'
+ * ```
+ */
+export function buildJPEGError(message: string, context: LearnErrorContext): LearnError {
+	return new LearnError(`The JPEG file ${message}.`, { code: 'FORMAT', context })
+}
+
+/**
+ * Reads one byte of a JPEG file as `stb_image` reads memory: 0 at or past the end, where the offset
+ * stays (`stbi__get8`, `stb_image.h` 2.32).
+ *
+ * @param bytes - The file's bytes
+ * @param offset - The byte's offset
+ * @returns The byte and the offset after it
+ *
+ * @example
+ * ```ts
+ * readJPEGByte(Uint8Array.of(255), 0) // [255, 1]
+ * readJPEGByte(Uint8Array.of(255), 1) // [0, 1]
+ * ```
+ */
+export function readJPEGByte(
+	bytes: Uint8Array,
+	offset: number,
+): readonly [value: number, offset: number] {
+	return offset < bytes.length ? [bytes[offset] ?? 0, offset + 1] : [0, offset]
+}
+
+/**
+ * Reads a big-endian 16-bit word of a JPEG file, each byte as `readJPEGByte` reads it
+ * (`stbi__get16be`).
+ *
+ * @param bytes - The file's bytes
+ * @param offset - The word's offset
+ * @returns The word and the offset after it
+ *
+ * @example
+ * ```ts
+ * readJPEGWord(Uint8Array.of(1, 2), 0) // [258, 2]
+ * ```
+ */
+export function readJPEGWord(
+	bytes: Uint8Array,
+	offset: number,
+): readonly [value: number, offset: number] {
+	const [high, middle] = readJPEGByte(bytes, offset)
+	const [low, end] = readJPEGByte(bytes, middle)
+	return [high * 256 + low, end]
+}
+
+/**
+ * Reads a run of a JPEG file's bytes, each as `readJPEGByte` reads it: 0 past the end, where the
+ * offset stops.
+ *
+ * @param bytes - The file's bytes
+ * @param offset - The run's offset
+ * @param count - The number of bytes
+ * @returns The bytes and the offset after them
+ *
+ * @example
+ * ```ts
+ * readJPEGBytes(Uint8Array.of(7, 8), 1, 3) // [Uint8Array [8, 0, 0], 2]
+ * ```
+ */
+export function readJPEGBytes(
+	bytes: Uint8Array,
+	offset: number,
+	count: number,
+): readonly [values: Uint8Array, offset: number] {
+	const values = Uint8Array.from({ length: count }, (_, index) => bytes[offset + index] ?? 0)
+	return [values, offset >= bytes.length ? offset : Math.min(offset + count, bytes.length)]
+}
+
+/**
+ * Returns the offset of the first byte at or after `offset` that is not a `0xff` fill byte, as
+ * `stb_image`'s fill loops reach it.
+ *
+ * @param bytes - The file's bytes
+ * @param offset - Where the fill bytes start
+ * @returns The offset of the first other byte, or the end of the file
+ *
+ * @example
+ * ```ts
+ * findJPEGFill(Uint8Array.of(255, 255, 217), 0) // 2
+ * ```
+ */
+export function findJPEGFill(bytes: Uint8Array, offset: number): number {
+	for (let index = offset; index < bytes.length; index += 1) {
+		if (bytes[index] !== 0xff) return index
+	}
+	return Math.max(offset, bytes.length)
+}
+
+/**
+ * Returns the code of the first marker at or after `offset` and the offset after it, passing
+ * entropy-coded bytes, stuffed zeros, and fill bytes, as `stbi__skip_jpeg_junk_at_end` reads them
+ * (`stb_image.h` 2.32, lines 3456 to 3476).
+ *
+ * @param bytes - The file's bytes
+ * @param offset - Where the search starts
+ * @returns The marker's code and the offset after it, or undefined and the end of the file
+ *
+ * @example
+ * ```ts
+ * findJPEGMarker(Uint8Array.of(3, 255, 0, 255, 217), 0) // [217, 5]
+ * ```
+ */
+export function findJPEGMarker(
+	bytes: Uint8Array,
+	offset: number,
+): readonly [marker: number | undefined, offset: number] {
+	for (let index = offset; index + 1 < bytes.length; index += 1) {
+		const code = bytes[index + 1] ?? 0
+		if (bytes[index] === 0xff && code !== 0 && code !== 0xff) return [code, index + 2]
+	}
+	return [undefined, Math.max(offset, bytes.length)]
+}
+
+/**
+ * Reads the marker at `offset`, or returns the one an entropy decoder met, as `stbi__get_marker`
+ * does (`stb_image.h` 2.32, lines 2980 to 2989).
+ *
+ * @remarks
+ * A byte other than `0xff` opens no marker: the result is undefined, one byte on. Fill bytes after
+ * the `0xff` are passed, and the next byte is the marker's code, 0 included.
+ *
+ * @param bytes - The file's bytes
+ * @param offset - Where the marker opens
+ * @param pending - A marker the entropy decoder met, or undefined
+ * @returns The marker's code, or undefined, and the offset after it
+ *
+ * @example
+ * ```ts
+ * readJPEGMarker(Uint8Array.of(255, 216), 0, undefined) // [216, 2]
+ * ```
+ */
+export function readJPEGMarker(
+	bytes: Uint8Array,
+	offset: number,
+	pending: number | undefined,
+): readonly [marker: number | undefined, offset: number] {
+	if (pending !== undefined) return [pending, offset]
+	const [lead, after] = readJPEGByte(bytes, offset)
+	if (lead !== 0xff) return [undefined, after]
+	return readJPEGByte(bytes, findJPEGFill(bytes, after))
+}
+
+/**
+ * Reads markers from `offset` until one opens, passing bytes that open none, as
+ * `stbi__decode_jpeg_header` does between segments before the frame (`stb_image.h` 2.32, lines
+ * 3444 to 3449).
+ *
+ * @remarks
+ * Thrown with the `FORMAT` code when the file ends first.
+ *
+ * @param bytes - The file's bytes
+ * @param offset - Where the search starts
+ * @returns The marker's code and the offset after it
+ *
+ * @example
+ * ```ts
+ * seekJPEGMarker(Uint8Array.of(0, 0, 255, 219), 0) // [219, 4]
+ * ```
+ */
+export function seekJPEGMarker(
+	bytes: Uint8Array,
+	offset: number,
+): readonly [marker: number, offset: number] {
+	let position = offset
+	for (let step = 0; step <= bytes.length; step += 1) {
+		const [marker, after] = readJPEGMarker(bytes, position, undefined)
+		if (marker !== undefined) return [marker, after]
+		if (after >= bytes.length) break
+		position = after
+	}
+	throw buildJPEGError('ends before its start-of-frame marker', { offset: position })
+}
+
+/**
+ * Checks whether a marker is one of the eight restart markers, as `STBI__RESTART` does.
+ *
+ * @param marker - The marker's code, or undefined
+ * @returns True if the marker is a restart marker; false otherwise
+ *
+ * @example
+ * ```ts
+ * matchesJPEGRestart(0xd3) // true
+ * matchesJPEGRestart(0xd9) // false
+ * ```
+ */
+export function matchesJPEGRestart(marker: number | undefined): boolean {
+	return (
+		marker !== undefined && marker >= JPEG_MARKERS.restart && marker <= JPEG_MARKERS.restart + 7
+	)
+}
+
+/**
+ * Checks whether the product of two integers fits a signed 16-bit value, as
+ * `stbi__mul2shorts_valid` checks it (`stb_image.h` 2.32), C's truncating division included.
+ *
+ * @param left - The first factor
+ * @param right - The second factor
+ * @returns True if the product fits; false otherwise
+ *
+ * @example
+ * ```ts
+ * matchesJPEGShort(4096, 8) // true
+ * matchesJPEGShort(4096, 9) // false
+ * ```
+ */
+export function matchesJPEGShort(left: number, right: number): boolean {
+	if (right === 0 || right === -1) return true
+	if (left >= 0 === right >= 0) return left <= Math.trunc(32_767 / right)
+	if (right < 0) return left <= Math.trunc(-32_768 / right)
+	return left >= Math.trunc(-32_768 / right)
+}
+
+/**
+ * Builds one JPEG Huffman table from its code counts and symbol values, as `stbi__build_huffman`
+ * and `stbi__build_fast_ac` build it (`stb_image.h` 2.32, lines 2065 to 2135).
+ *
+ * @remarks
+ * Thrown with the `FORMAT` code when the counts hold more than 256 symbols, or when a length's codes
+ * overflow its bits.
+ *
+ * @param counts - The number of codes of each length from 1 to 16
+ * @param values - The symbols' values, in code order
+ * @returns The table
+ *
+ * @example
+ * ```ts
+ * const table = buildJPEGHuffman([0, 2], Uint8Array.of(3, 4))
+ * table.codes.subarray(0, 2) // Uint16Array [0, 1]
+ * table.fast[0] // 0, the index of the code 00 that opens 000000000
+ * ```
+ */
+export function buildJPEGHuffman(counts: readonly number[], values: Uint8Array): JPEGHuffman {
+	const total = counts.reduce((sum, count) => sum + count, 0)
+	if (total > 256) {
+		throw buildJPEGError(`defines a Huffman table of ${total} symbols; a table holds at most 256`, {
+			total,
+		})
+	}
+	const lengths = new Uint8Array(257)
+	const codes = new Uint16Array(256)
+	const limits = new Uint32Array(18)
+	const offsets = new Int32Array(17)
+	let index = 0
+	let code = 0
+	for (let length = 1; length <= 16; length += 1) {
+		const count = counts[length - 1] ?? 0
+		offsets[length] = index - code
+		lengths.fill(length, index, index + count)
+		for (let symbol = 0; symbol < count; symbol += 1) codes[index + symbol] = code + symbol
+		if (count > 0 && code + count - 1 >= 2 ** length) {
+			throw buildJPEGError(`defines a Huffman table whose ${length}-bit codes overflow`, { length })
+		}
+		index += count
+		limits[length] = (code + count) * 2 ** (16 - length)
+		code = (code + count) * 2
+	}
+	limits[17] = 0xffffffff
+	const fast = new Uint8Array(1 << JPEG_FAST_BITS).fill(255)
+	for (let symbol = 0; symbol < index; symbol += 1) {
+		const length = lengths[symbol] ?? 0
+		const start = (codes[symbol] ?? 0) << (JPEG_FAST_BITS - length)
+		if (length <= JPEG_FAST_BITS) fast.fill(symbol, start, start + (1 << (JPEG_FAST_BITS - length)))
+	}
+	const stored = new Uint8Array(256)
+	stored.set(values.subarray(0, 256))
+	const combined = new Int16Array(1 << JPEG_FAST_BITS)
+	for (let prefix = 0; prefix < combined.length; prefix += 1) {
+		const symbol = fast[prefix] ?? 255
+		const pair = stored[symbol] ?? 0
+		const length = lengths[symbol] ?? 0
+		const magnitude = pair & 15
+		const raw = ((prefix << length) & ((1 << JPEG_FAST_BITS) - 1)) >> (JPEG_FAST_BITS - magnitude)
+		const value = raw < 1 << (magnitude - 1) ? raw - (1 << magnitude) + 1 : raw
+		const fits = symbol < 255 && magnitude !== 0 && length + magnitude <= JPEG_FAST_BITS
+		if (fits && value >= -128 && value <= 127) {
+			combined[prefix] = value * 256 + ((pair >> 4) & 15) * 16 + length + magnitude
+		}
+	}
+	return { fast, codes, lengths, values: stored, limits, offsets, combined }
+}
+
+/**
+ * Fills a JPEG entropy decoder's bit buffer past 24 bits, as `stbi__grow_buffer_unsafe` does
+ * (`stb_image.h` 2.32, lines 2137 to 2153).
+ *
+ * @remarks
+ * A `0xff` byte followed by zero is a stuffed `0xff`; followed by fill bytes and a nonzero code, it
+ * is a marker, which the buffer keeps and stops at, adding no bits. After a marker the buffer fills
+ * with zero bytes.
+ *
+ * @param bytes - The file's bytes
+ * @param bits - The buffer
+ * @returns The filled buffer
+ *
+ * @example
+ * ```ts
+ * const bits = { offset: 0, buffer: 0, count: 0, marker: undefined, ended: false }
+ * fillJPEGBits(Uint8Array.of(0xab, 0xcd, 0xef, 0x12), bits).count // 32
+ * ```
+ */
+export function fillJPEGBits(bytes: Uint8Array, bits: JPEGBits): JPEGBits {
+	let offset = bits.offset
+	let buffer = bits.buffer
+	let count = bits.count
+	for (let step = 0; step < 8; step += 1) {
+		const [byte, after] = bits.ended ? [0, offset] : readJPEGByte(bytes, offset)
+		const [code, next] =
+			byte === 0xff ? readJPEGByte(bytes, findJPEGFill(bytes, after)) : [0, after]
+		if (code !== 0) return { offset: next, buffer, count, marker: code, ended: true }
+		offset = next
+		buffer = (buffer | (byte << (24 - count))) >>> 0
+		count += 8
+		if (count > 24) break
+	}
+	return { offset, buffer, count, marker: bits.marker, ended: bits.ended }
+}
+
+/**
+ * Decodes one Huffman symbol from a JPEG entropy decoder's bit buffer, as `stbi__jpeg_huff_decode`
+ * does (`stb_image.h` 2.32, lines 2159 to 2208).
+ *
+ * @remarks
+ * A symbol of 0 comes from an undefined table, which reads no bits, as `stb_image`'s zeroed table
+ * does. A code the table does not hold, or that runs past the buffered bits, returns -1.
+ *
+ * @param bytes - The file's bytes
+ * @param bits - The buffer
+ * @param table - The Huffman table, or undefined
+ * @returns The symbol, or -1, and the buffer after it
+ *
+ * @example
+ * ```ts
+ * const table = buildJPEGHuffman([0, 2], Uint8Array.of(3, 4))
+ * const bits = { offset: 0, buffer: 0, count: 0, marker: undefined, ended: false }
+ * decodeHuffman(Uint8Array.of(0x40, 0, 0, 0), bits, table)[0] // 4, the value of the code 01
+ * ```
+ */
+export function decodeHuffman(
+	bytes: Uint8Array,
+	bits: JPEGBits,
+	table: JPEGHuffman | undefined,
+): readonly [symbol: number, bits: JPEGBits] {
+	const filled = bits.count < 16 ? fillJPEGBits(bytes, bits) : bits
+	if (table === undefined) return [0, filled]
+	const symbol = table.fast[filled.buffer >>> (32 - JPEG_FAST_BITS)] ?? 255
+	if (symbol < 255) {
+		const length = table.lengths[symbol] ?? 0
+		if (length > filled.count) return [-1, filled]
+		const buffer = (filled.buffer << length) >>> 0
+		return [table.values[symbol] ?? 0, { ...filled, buffer, count: filled.count - length }]
+	}
+	const prefix = filled.buffer >>> 16
+	let length = 17
+	for (let candidate = JPEG_FAST_BITS + 1; candidate < 17; candidate += 1) {
+		if (prefix < (table.limits[candidate] ?? 0)) {
+			length = candidate
+			break
+		}
+	}
+	if (length === 17) return [-1, { ...filled, count: filled.count - 16 }]
+	if (length > filled.count) return [-1, filled]
+	const index = (filled.buffer >>> (32 - length)) + (table.offsets[length] ?? 0)
+	if (index < 0 || index >= 256) return [-1, filled]
+	const buffer = (filled.buffer << length) >>> 0
+	return [table.values[index] ?? 0, { ...filled, buffer, count: filled.count - length }]
+}
+
+/**
+ * Reads `count` unsigned bits from a JPEG entropy decoder's bit buffer, as `stbi__jpeg_get_bits`
+ * does (`stb_image.h` 2.32, lines 2231 to 2241): 0 when the stream has run out.
+ *
+ * @param bytes - The file's bytes
+ * @param bits - The buffer
+ * @param count - The number of bits, from 0 to 16
+ * @returns The bits' value and the buffer after them
+ *
+ * @example
+ * ```ts
+ * const bits = { offset: 0, buffer: 0, count: 0, marker: undefined, ended: false }
+ * readJPEGBits(Uint8Array.of(0xa0, 0, 0, 0), bits, 3)[0] // 5
+ * ```
+ */
+export function readJPEGBits(
+	bytes: Uint8Array,
+	bits: JPEGBits,
+	count: number,
+): readonly [value: number, bits: JPEGBits] {
+	const filled = bits.count < count ? fillJPEGBits(bytes, bits) : bits
+	if (filled.count < count) return [0, filled]
+	const rotated = ((filled.buffer << count) | (filled.buffer >>> (-count & 31))) >>> 0
+	const mask = (1 << count) - 1
+	const buffer = (rotated & ~mask) >>> 0
+	return [rotated & mask, { ...filled, buffer, count: filled.count - count }]
+}
+
+/**
+ * Reads `count` bits from a JPEG entropy decoder's bit buffer and extends them to a signed
+ * coefficient, as `stbi__extend_receive` does (`stb_image.h` 2.32, lines 2215 to 2228): a value whose
+ * first bit is 0 is negative.
+ *
+ * @param bytes - The file's bytes
+ * @param bits - The buffer
+ * @param count - The number of bits, from 1 to 15
+ * @returns The coefficient and the buffer after it
+ *
+ * @example
+ * ```ts
+ * const bits = { offset: 0, buffer: 0, count: 0, marker: undefined, ended: false }
+ * receiveJPEGBits(Uint8Array.of(0x40, 0, 0, 0), bits, 3)[0] // -5, from the bits 010
+ * ```
+ */
+export function receiveJPEGBits(
+	bytes: Uint8Array,
+	bits: JPEGBits,
+	count: number,
+): readonly [value: number, bits: JPEGBits] {
+	const filled = bits.count < count ? fillJPEGBits(bytes, bits) : bits
+	if (filled.count < count) return [0, filled]
+	const [value, after] = readJPEGBits(bytes, filled, count)
+	return [filled.buffer >>> 31 === 1 ? value : value + 1 - (1 << count), after]
+}
+
+/**
+ * Reads one bit from a JPEG entropy decoder's bit buffer, as `stbi__jpeg_get_bit` does
+ * (`stb_image.h` 2.32, lines 2243 to 2252): unset when the stream has run out.
+ *
+ * @param bytes - The file's bytes
+ * @param bits - The buffer
+ * @returns True if the bit is set, false otherwise, and the buffer after it
+ *
+ * @example
+ * ```ts
+ * const bits = { offset: 0, buffer: 0, count: 0, marker: undefined, ended: false }
+ * readJPEGBit(Uint8Array.of(0x80, 0, 0, 0), bits)[0] // true
+ * ```
+ */
+export function readJPEGBit(
+	bytes: Uint8Array,
+	bits: JPEGBits,
+): readonly [set: boolean, bits: JPEGBits] {
+	const filled = bits.count < 1 ? fillJPEGBits(bytes, bits) : bits
+	if (filled.count < 1) return [false, filled]
+	const buffer = (filled.buffer << 1) >>> 0
+	return [filled.buffer >>> 31 === 1, { ...filled, buffer, count: filled.count - 1 }]
+}
+
+/**
+ * Decodes one block of a sequential JPEG scan into dequantized coefficients in natural order, as
+ * `stbi__jpeg_decode_block` does (`stb_image.h` 2.32, lines 2272 to 2325).
+ *
+ * @remarks
+ * Each coefficient is the product of its value and its quantization step, kept to 16 bits as C's
+ * `short` keeps it. Thrown with the `FORMAT` code on a code no table holds, a DC sum past 32 bits,
+ * or a dequantized DC value past 16 bits.
+ *
+ * @param bytes - The file's bytes
+ * @param bits - The entropy decoder's buffer
+ * @param dc - The DC Huffman table, or undefined
+ * @param ac - The AC Huffman table, or undefined
+ * @param prediction - The component's DC prediction
+ * @param quantizer - The component's quantization table, or undefined for zeros
+ * @returns The block, the buffer after it, and the component's next DC prediction
+ *
+ * @example
+ * ```ts
+ * const [block, , prediction] = decodeJPEGBlock(bytes, bits, dc, ac, 0, quantizer)
+ * block.length // 64
+ * ```
+ */
+export function decodeJPEGBlock(
+	bytes: Uint8Array,
+	bits: JPEGBits,
+	dc: JPEGHuffman | undefined,
+	ac: JPEGHuffman | undefined,
+	prediction: number,
+	quantizer: Uint16Array | undefined,
+): readonly [block: Int16Array, bits: JPEGBits, prediction: number] {
+	const [size, coded] = decodeHuffman(bytes, bits.count < 16 ? fillJPEGBits(bytes, bits) : bits, dc)
+	if (size < 0 || size > 15) {
+		throw buildJPEGError('holds a DC code its Huffman table does not define', {
+			offset: coded.offset,
+		})
+	}
+	const [difference, received] = size === 0 ? [0, coded] : receiveJPEGBits(bytes, coded, size)
+	const value = prediction + difference
+	const scale = quantizer?.[0] ?? 0
+	if ((value | 0) !== value || !matchesJPEGShort(value, scale)) {
+		throw buildJPEGError(`holds a DC value of ${value}, which overflows`, {
+			offset: received.offset,
+			value,
+		})
+	}
+	const block = new Int16Array(64)
+	block[0] = value * scale
+	let position = 1
+	let state = received
+	for (let step = 0; step < 64; step += 1) {
+		const ready = state.count < 16 ? fillJPEGBits(bytes, state) : state
+		const fast = ac?.combined[ready.buffer >>> (32 - JPEG_FAST_BITS)] ?? 0
+		const [symbol, decoded] = fast === 0 ? decodeHuffman(bytes, ready, ac) : [0, ready]
+		if (symbol < 0) {
+			throw buildJPEGError('holds an AC code its Huffman table does not define', {
+				offset: ready.offset,
+			})
+		}
+		if (fast !== 0) {
+			const length = fast & 15
+			if (length > ready.count) {
+				throw buildJPEGError('ends inside an AC code', { offset: ready.offset })
+			}
+			const zig = JPEG_ZIGZAG[position + ((fast >> 4) & 15)] ?? 63
+			block[zig] = (fast >> 8) * (quantizer?.[zig] ?? 0)
+			position += ((fast >> 4) & 15) + 1
+			state = { ...ready, buffer: (ready.buffer << length) >>> 0, count: ready.count - length }
+		} else if ((symbol & 15) === 0) {
+			state = decoded
+			if (symbol !== 0xf0) break
+			position += 16
+		} else {
+			const zig = JPEG_ZIGZAG[position + (symbol >> 4)] ?? 63
+			const [coefficient, after] = receiveJPEGBits(bytes, decoded, symbol & 15)
+			block[zig] = coefficient * (quantizer?.[zig] ?? 0)
+			position += (symbol >> 4) + 1
+			state = after
+		}
+		if (position >= 64) break
+	}
+	return [block, state, value]
+}
+
+/**
+ * Decodes one block's DC coefficient in a progressive JPEG scan, the first pass or a refinement, as
+ * `stbi__jpeg_decode_block_prog_dc` does (`stb_image.h` 2.32, lines 2327 to 2352).
+ *
+ * @remarks
+ * Thrown with the `FORMAT` code when the scan codes AC positions too, on a code no table holds, and
+ * on a DC value that overflows.
+ *
+ * @param bytes - The file's bytes
+ * @param bits - The entropy decoder's buffer
+ * @param previous - The block's coefficients before the scan
+ * @param table - The DC Huffman table, or undefined
+ * @param prediction - The component's DC prediction
+ * @param scan - The scan
+ * @returns The block, the buffer after it, and the component's next DC prediction
+ *
+ * @example
+ * ```ts
+ * const [block] = decodeJPEGDC(bytes, bits, new Int16Array(64), table, 0, scan)
+ * block.length // 64
+ * ```
+ */
+export function decodeJPEGDC(
+	bytes: Uint8Array,
+	bits: JPEGBits,
+	previous: Int16Array,
+	table: JPEGHuffman | undefined,
+	prediction: number,
+	scan: JPEGScan,
+): readonly [block: Int16Array, bits: JPEGBits, prediction: number] {
+	if (scan.end !== 0) {
+		throw buildJPEGError('codes DC and AC coefficients in one progressive scan', {
+			offset: bits.offset,
+			end: scan.end,
+		})
+	}
+	const filled = bits.count < 16 ? fillJPEGBits(bytes, bits) : bits
+	const block = previous.slice()
+	if (scan.high !== 0) {
+		const [set, after] = readJPEGBit(bytes, filled)
+		if (set) block[0] = (block[0] ?? 0) + (1 << scan.low)
+		return [block, after, prediction]
+	}
+	const [size, coded] = decodeHuffman(bytes, filled, table)
+	if (size < 0 || size > 15) {
+		throw buildJPEGError('holds a DC code its Huffman table does not define', {
+			offset: filled.offset,
+		})
+	}
+	const [difference, received] = size === 0 ? [0, coded] : receiveJPEGBits(bytes, coded, size)
+	const value = prediction + difference
+	if ((value | 0) !== value || !matchesJPEGShort(value, 1 << scan.low)) {
+		throw buildJPEGError(`holds a DC value of ${value}, which overflows`, {
+			offset: received.offset,
+			value,
+		})
+	}
+	block[0] = value * (1 << scan.low)
+	return [block, received, value]
+}
+
+/**
+ * Decodes one block's first pass over a band of AC coefficients in a progressive JPEG scan, as
+ * `stbi__jpeg_decode_block_prog_ac` does when `succ_high` is 0 (`stb_image.h` 2.32, lines 2356 to
+ * 2404).
+ *
+ * @remarks
+ * A block inside an end-of-band run only shortens the run. Thrown with the `FORMAT` code when the
+ * scan codes the DC position, or on a code no table holds.
+ *
+ * @param bytes - The file's bytes
+ * @param bits - The entropy decoder's buffer
+ * @param previous - The block's coefficients before the scan
+ * @param table - The AC Huffman table, or undefined
+ * @param run - The blocks left in the end-of-band run
+ * @param scan - The scan
+ * @returns The block, the buffer after it, and the blocks left in the run
+ *
+ * @example
+ * ```ts
+ * decodeJPEGAC(bytes, bits, block, table, 3, scan)[2] // 2
+ * ```
+ */
+export function decodeJPEGAC(
+	bytes: Uint8Array,
+	bits: JPEGBits,
+	previous: Int16Array,
+	table: JPEGHuffman | undefined,
+	run: number,
+	scan: JPEGScan,
+): readonly [block: Int16Array, bits: JPEGBits, run: number] {
+	if (scan.start === 0) {
+		throw buildJPEGError('codes DC and AC coefficients in one progressive scan', {
+			offset: bits.offset,
+		})
+	}
+	if (run > 0) return [previous, bits, run - 1]
+	const block = previous.slice()
+	let position = scan.start
+	let state = bits
+	let left = 0
+	for (let step = 0; step < 64; step += 1) {
+		const ready = state.count < 16 ? fillJPEGBits(bytes, state) : state
+		const fast = table?.combined[ready.buffer >>> (32 - JPEG_FAST_BITS)] ?? 0
+		const [symbol, decoded] = fast === 0 ? decodeHuffman(bytes, ready, table) : [0, ready]
+		if (symbol < 0) {
+			throw buildJPEGError('holds an AC code its Huffman table does not define', {
+				offset: ready.offset,
+			})
+		}
+		if (fast !== 0) {
+			const length = fast & 15
+			if (length > ready.count) {
+				throw buildJPEGError('ends inside an AC code', { offset: ready.offset })
+			}
+			const zig = JPEG_ZIGZAG[position + ((fast >> 4) & 15)] ?? 63
+			block[zig] = (fast >> 8) * (1 << scan.low)
+			position += ((fast >> 4) & 15) + 1
+			state = { ...ready, buffer: (ready.buffer << length) >>> 0, count: ready.count - length }
+		} else if ((symbol & 15) === 0 && symbol >> 4 < 15) {
+			const zeros = symbol >> 4
+			const [extra, after] = zeros === 0 ? [0, decoded] : readJPEGBits(bytes, decoded, zeros)
+			left = (1 << zeros) + extra - 1
+			state = after
+			break
+		} else if ((symbol & 15) === 0) {
+			position += 16
+			state = decoded
+		} else {
+			const zig = JPEG_ZIGZAG[position + (symbol >> 4)] ?? 63
+			const [coefficient, after] = receiveJPEGBits(bytes, decoded, symbol & 15)
+			block[zig] = coefficient * (1 << scan.low)
+			position += (symbol >> 4) + 1
+			state = after
+		}
+		if (position > scan.end) break
+	}
+	return [block, state, left]
+}
+
+/**
+ * Decodes one block's refinement pass over a band of AC coefficients in a progressive JPEG scan, as
+ * `stbi__jpeg_decode_block_prog_ac` does when `succ_high` is not 0 (`stb_image.h` 2.32, lines 2405
+ * to 2473).
+ *
+ * @remarks
+ * Each nonzero coefficient in the band reads one correction bit, which moves it away from zero by
+ * the pass's bit when that bit is unset in it; each coded symbol places one new coefficient of that
+ * bit's size after its run of zeros. Thrown with the `FORMAT` code when the scan codes the DC
+ * position, or on a code no table holds or that codes a size other than 1.
+ *
+ * @param bytes - The file's bytes
+ * @param bits - The entropy decoder's buffer
+ * @param previous - The block's coefficients before the scan
+ * @param table - The AC Huffman table, or undefined
+ * @param run - The blocks left in the end-of-band run
+ * @param scan - The scan
+ * @returns The block, the buffer after it, and the blocks left in the run
+ *
+ * @example
+ * ```ts
+ * refineJPEGAC(bytes, bits, block, table, 0, scan)[0].length // 64
+ * ```
+ */
+export function refineJPEGAC(
+	bytes: Uint8Array,
+	bits: JPEGBits,
+	previous: Int16Array,
+	table: JPEGHuffman | undefined,
+	run: number,
+	scan: JPEGScan,
+): readonly [block: Int16Array, bits: JPEGBits, run: number] {
+	if (scan.start === 0) {
+		throw buildJPEGError('codes DC and AC coefficients in one progressive scan', {
+			offset: bits.offset,
+		})
+	}
+	const bit = 1 << scan.low
+	const block = previous.slice()
+	let position = scan.start
+	let state = bits
+	let left = run > 0 ? run - 1 : 0
+	for (let step = 0; step < 64; step += 1) {
+		const [symbol, decoded] = run > 0 ? [0, state] : decodeHuffman(bytes, state, table)
+		if (symbol < 0 || ((symbol & 15) !== 0 && (symbol & 15) !== 1)) {
+			throw buildJPEGError('holds an AC refinement code its Huffman table does not define', {
+				offset: state.offset,
+			})
+		}
+		const ending = run === 0 && (symbol & 15) === 0 && symbol >> 4 < 15
+		const zeros = symbol >> 4
+		const [extra, counted] =
+			ending && zeros > 0 ? readJPEGBits(bytes, decoded, zeros) : [0, decoded]
+		const [sign, signed] = (symbol & 15) === 1 ? readJPEGBit(bytes, counted) : [false, counted]
+		const value = (symbol & 15) === 1 ? (sign ? bit : -bit) : 0
+		const skips = run > 0 || ending ? 64 : zeros
+		if (ending) left = (1 << zeros) - 1 + extra
+		let skipped = skips
+		let inner = signed
+		let reached = position
+		for (let index = position; index <= scan.end; index += 1) {
+			const zig = JPEG_ZIGZAG[index] ?? 63
+			const coefficient = block[zig] ?? 0
+			reached = index + 1
+			if (coefficient !== 0) {
+				const [set, after] = readJPEGBit(bytes, inner)
+				inner = after
+				if (set && (coefficient & bit) === 0) {
+					block[zig] = coefficient > 0 ? coefficient + bit : coefficient - bit
+				}
+			} else if (skipped === 0) {
+				block[zig] = value
+				break
+			} else skipped -= 1
+		}
+		position = reached
+		state = inner
+		if (position > scan.end) break
+	}
+	return [block, state, left]
+}
+
+/**
+ * Collects the blocks of one interleaved unit of a JPEG scan, in coded order: each block's frame
+ * component, its scan position, and its column and row within the component's part of the unit.
+ *
+ * @param frame - The frame
+ * @param scan - The scan
+ * @returns The unit's blocks
+ *
+ * @example
+ * ```ts
+ * collectJPEGUnit(frame, scan).length // 6 for 4:2:0
+ * ```
+ */
+export function collectJPEGUnit(
+	frame: JPEGFrame,
+	scan: JPEGScan,
+): ReadonlyArray<readonly [component: number, position: number, column: number, row: number]> {
+	return scan.components.flatMap((component, position) => {
+		const horizontal = frame.components[component]?.horizontal ?? 1
+		const vertical = frame.components[component]?.vertical ?? 1
+		return Array.from(
+			{ length: horizontal * vertical },
+			(_, cell) => [component, position, cell % horizontal, Math.floor(cell / horizontal)] as const,
+		)
+	})
+}
+
+/**
+ * Locates the `index`th block a JPEG scan codes, as `stbi__parse_entropy_coded_data` walks them
+ * (`stb_image.h` 2.32, lines 3010 to 3136).
+ *
+ * @remarks
+ * A scan of one component codes that component's blocks across its samples, row by row, each its own
+ * unit. A scan of more codes whole interleaved units across the frame, each holding `unit`'s blocks.
+ * The block's number counts blocks across the component's padded plane, row by row.
+ *
+ * @param frame - The frame
+ * @param scan - The scan
+ * @param unit - The scan's interleaved unit, from `collectJPEGUnit`
+ * @param index - The block's place in the scan
+ * @returns The block's frame component, its scan position, its number, and whether it ends a unit
+ *
+ * @example
+ * ```ts
+ * locateJPEGBlock(frame, scan, unit, 0) // [0, 0, 0, false]
+ * ```
+ */
+export function locateJPEGBlock(
+	frame: JPEGFrame,
+	scan: JPEGScan,
+	unit: ReadonlyArray<readonly [component: number, position: number, column: number, row: number]>,
+	index: number,
+): readonly [component: number, position: number, block: number, last: boolean] {
+	if (scan.components.length === 1) {
+		const component = scan.components[0] ?? 0
+		const across = ((frame.components[component]?.width ?? 0) + 7) >> 3
+		const grid = (frame.components[component]?.stride ?? 0) >> 3
+		return [component, 0, (index % across) + Math.floor(index / across) * grid, true]
+	}
+	const [component, position, column, row] = unit[index % unit.length] ?? [0, 0, 0, 0]
+	const described = frame.components[component]
+	const cell = Math.floor(index / unit.length)
+	const x = (cell % frame.columns) * (described?.horizontal ?? 1) + column
+	const y = Math.floor(cell / frame.columns) * (described?.vertical ?? 1) + row
+	const block = x + y * ((described?.stride ?? 0) >> 3)
+	return [component, position, block, index % unit.length === unit.length - 1]
+}
+
+/**
+ * Decodes one JPEG scan's entropy-coded data into the frame's coefficients, as
+ * `stbi__parse_entropy_coded_data` does (`stb_image.h` 2.32, lines 2997 to 3136), restarts
+ * included.
+ *
+ * @remarks
+ * `coefficients` holds one plane per frame component, 64 coefficients a block across the padded
+ * plane; the scanned components' planes are copied, so the caller's are never changed. After each
+ * restart interval the buffer must have met a restart marker, which resets it and the predictions;
+ * otherwise the scan stops there, as `stb_image`'s does. A progressive scan of one component skips
+ * its remaining blocks after the buffer meets a marker, as `stb_image`'s `nomore` test does.
+ *
+ * @param bytes - The file's bytes
+ * @param offset - The first byte after the scan's header
+ * @param frame - The frame
+ * @param scan - The scan
+ * @param tables - The tables in force
+ * @param coefficients - Each component's coefficients before the scan
+ * @returns Each component's coefficients after the scan, and the buffer where it stopped
+ *
+ * @example
+ * ```ts
+ * const [coefficients, bits] = decodeJPEGScan(bytes, offset, frame, scan, tables, planes)
+ * coefficients.length === frame.components.length // true
+ * ```
+ */
+export function decodeJPEGScan(
+	bytes: Uint8Array,
+	offset: number,
+	frame: JPEGFrame,
+	scan: JPEGScan,
+	tables: JPEGTables,
+	coefficients: readonly Int16Array[],
+): readonly [coefficients: readonly Int16Array[], bits: JPEGBits] {
+	const planes = coefficients.map((plane, component) =>
+		scan.components.includes(component) ? plane.slice() : plane,
+	)
+	const unit = collectJPEGUnit(frame, scan)
+	const single = scan.components.length === 1
+	const only = frame.components[scan.components[0] ?? 0]
+	const blocks = (((only?.width ?? 0) + 7) >> 3) * (((only?.height ?? 0) + 7) >> 3)
+	const total = single ? blocks : frame.columns * frame.rows * unit.length
+	const interval = tables.interval === 0 ? 0x7fffffff : tables.interval
+	const reset: JPEGBits = { offset, buffer: 0, count: 0, marker: undefined, ended: false }
+	let bits = reset
+	let predictions: readonly number[] = [0, 0, 0, 0]
+	let run = 0
+	let todo = interval
+	for (let index = 0; index < total; index += 1) {
+		const [component, position, block, last] = locateJPEGBlock(frame, scan, unit, index)
+		const plane = planes[component] ?? new Int16Array(64)
+		const previous = plane.subarray(block * 64, block * 64 + 64)
+		const dc = tables.dc[scan.dc[position] ?? 0]
+		const ac = tables.ac[scan.ac[position] ?? 0]
+		const prediction = predictions[component] ?? 0
+		if (!frame.progressive) {
+			const quantizer = tables.quantizers[frame.components[component]?.quantizer ?? 0]
+			const [decoded, after, value] = decodeJPEGBlock(bytes, bits, dc, ac, prediction, quantizer)
+			plane.set(decoded, block * 64)
+			bits = after
+			predictions = predictions.with(component, value)
+		} else if (!single || (!bits.ended && scan.start === 0)) {
+			const [decoded, after, value] = decodeJPEGDC(bytes, bits, previous, dc, prediction, scan)
+			plane.set(decoded, block * 64)
+			bits = after
+			predictions = predictions.with(component, value)
+		} else if (!bits.ended) {
+			const [decoded, after, left] =
+				scan.high === 0
+					? decodeJPEGAC(bytes, bits, previous, ac, run, scan)
+					: refineJPEGAC(bytes, bits, previous, ac, run, scan)
+			plane.set(decoded, block * 64)
+			bits = after
+			run = left
+		}
+		todo -= last ? 1 : 0
+		const ready = last && todo <= 0 && bits.count < 24 ? fillJPEGBits(bytes, bits) : bits
+		if (last && todo <= 0 && !matchesJPEGRestart(ready.marker)) return [planes, ready]
+		if (last && todo <= 0) {
+			bits = { ...reset, offset: ready.offset }
+			predictions = [0, 0, 0, 0]
+			run = 0
+			todo = interval
+		}
+	}
+	return [planes, bits]
+}
+
+/**
+ * Multiplies each of a JPEG plane's coefficients by its quantization step, kept to 16 bits as
+ * `stbi__jpeg_dequantize` keeps it (`stb_image.h` 2.32, lines 3138 to 3143).
+ *
+ * @param coefficients - The plane's coefficients, 64 a block in natural order
+ * @param quantizer - The quantization table, or undefined for zeros
+ * @returns The dequantized coefficients
+ *
+ * @example
+ * ```ts
+ * dequantizeJPEG(Int16Array.of(3, 2), Uint16Array.of(4, 5))[1] // 10
+ * ```
+ */
+export function dequantizeJPEG(
+	coefficients: Int16Array,
+	quantizer: Uint16Array | undefined,
+): Int16Array {
+	return Int16Array.from(coefficients, (value, index) => value * (quantizer?.[index % 64] ?? 0))
+}
+
+/**
+ * Computes one pass of `stb_image`'s integer inverse transform over eight values, `STBI__IDCT_1D`
+ * (`stb_image.h` 2.32, lines 2491 to 2526).
+ *
+ * @remarks
+ * Reads the values at `start`, `start + stride`, and so on. The sums stay exact in double
+ * precision, so the shift that follows each pass reduces them modulo 2^32 as C's 32-bit `int`
+ * arithmetic does.
+ *
+ * @param values - The values
+ * @param start - The first value's index
+ * @param stride - The distance between values
+ * @returns The even part's `x0` to `x3` and the odd part's `t0` to `t3`
+ *
+ * @example
+ * ```ts
+ * computeIDCTPass(Int32Array.of(1, 0, 0, 0, 0, 0, 0, 0), 0, 1) // [4096, 4096, 4096, 4096, 0, 0, 0, 0]
+ * ```
+ */
+export function computeIDCTPass(
+	values: Int16Array | Int32Array,
+	start: number,
+	stride: number,
+): readonly [number, number, number, number, number, number, number, number] {
+	const [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11] = JPEG_IDCT
+	const s0 = values[start] ?? 0
+	const s1 = values[start + stride] ?? 0
+	const s2 = values[start + 2 * stride] ?? 0
+	const s3 = values[start + 3 * stride] ?? 0
+	const s4 = values[start + 4 * stride] ?? 0
+	const s5 = values[start + 5 * stride] ?? 0
+	const s6 = values[start + 6 * stride] ?? 0
+	const s7 = values[start + 7 * stride] ?? 0
+	const rotated = (s2 + s6) * c0
+	const even2 = rotated + s6 * c1
+	const even3 = rotated + s2 * c2
+	const even0 = (s0 + s4) * 4096
+	const even1 = (s0 - s4) * 4096
+	const shared = (s7 + s3 + s5 + s1) * c3
+	const p1 = shared + (s7 + s1) * c8
+	const p2 = shared + (s5 + s3) * c9
+	const p3 = (s7 + s3) * c10
+	const p4 = (s5 + s1) * c11
+	return [
+		even0 + even3,
+		even1 + even2,
+		even1 - even2,
+		even0 - even3,
+		s7 * c4 + p1 + p3,
+		s5 * c5 + p2 + p4,
+		s3 * c6 + p2 + p3,
+		s1 * c7 + p1 + p4,
+	]
+}
+
+/**
+ * Computes the 8 by 8 samples of one JPEG block from its dequantized coefficients, as
+ * `stbi__idct_block` computes them (`stb_image.h` 2.32, lines 2528 to 2585).
+ *
+ * @remarks
+ * The column pass keeps 2 extra bits and takes a column with no AC terms as its DC value times 4; the
+ * row pass rounds, adds the level shift of 128, and clamps to 0 through 255. `stb_image` states its
+ * SSE2 and NEON routines bit-identical to this one (line 2589).
+ *
+ * @param block - The 64 coefficients, in natural order
+ * @returns The 64 samples, row by row
+ *
+ * @example
+ * ```ts
+ * computeIDCT(new Int16Array(64))[0] // 128
+ * ```
+ */
+export function computeIDCT(block: Int16Array): Uint8Array {
+	const columns = new Int32Array(64)
+	for (let column = 0; column < 8; column += 1) {
+		const flat = [8, 16, 24, 32, 40, 48, 56].every((step) => block[column + step] === 0)
+		const [x0, x1, x2, x3, t0, t1, t2, t3] = computeIDCTPass(block, column, 8)
+		const dc = (block[column] ?? 0) * 4
+		columns[column] = flat ? dc : (x0 + 512 + t3) >> 10
+		columns[column + 56] = flat ? dc : (x0 + 512 - t3) >> 10
+		columns[column + 8] = flat ? dc : (x1 + 512 + t2) >> 10
+		columns[column + 48] = flat ? dc : (x1 + 512 - t2) >> 10
+		columns[column + 16] = flat ? dc : (x2 + 512 + t1) >> 10
+		columns[column + 40] = flat ? dc : (x2 + 512 - t1) >> 10
+		columns[column + 24] = flat ? dc : (x3 + 512 + t0) >> 10
+		columns[column + 32] = flat ? dc : (x3 + 512 - t0) >> 10
+	}
+	const samples = new Uint8ClampedArray(64)
+	const bias = 65_536 + (128 << 17)
+	for (let row = 0; row < 8; row += 1) {
+		const [x0, x1, x2, x3, t0, t1, t2, t3] = computeIDCTPass(columns, row * 8, 1)
+		samples[row * 8] = (x0 + bias + t3) >> 17
+		samples[row * 8 + 7] = (x0 + bias - t3) >> 17
+		samples[row * 8 + 1] = (x1 + bias + t2) >> 17
+		samples[row * 8 + 6] = (x1 + bias - t2) >> 17
+		samples[row * 8 + 2] = (x2 + bias + t1) >> 17
+		samples[row * 8 + 5] = (x2 + bias - t1) >> 17
+		samples[row * 8 + 3] = (x3 + bias + t0) >> 17
+		samples[row * 8 + 4] = (x3 + bias - t0) >> 17
+	}
+	return new Uint8Array(samples.buffer)
+}
+
+/**
+ * Computes one JPEG component's padded plane of samples from its dequantized coefficients, one
+ * inverse transform a block, as `stb_image` writes its `data` plane.
+ *
+ * @remarks
+ * Only the blocks that hold the component's samples are transformed; the plane's padding past them
+ * stays 0, and no output reads it.
+ *
+ * @param component - The component
+ * @param coefficients - Its coefficients, 64 a block across the padded plane
+ * @returns The plane, `component.stride` samples a row
+ *
+ * @example
+ * ```ts
+ * computeJPEGPlane(component, coefficients).length === component.stride * component.rows // true
+ * ```
+ */
+export function computeJPEGPlane(component: JPEGComponent, coefficients: Int16Array): Uint8Array {
+	const plane = new Uint8Array(component.stride * component.rows)
+	const across = (component.width + 7) >> 3
+	const down = (component.height + 7) >> 3
+	for (let index = 0; index < across * down; index += 1) {
+		const column = index % across
+		const row = Math.floor(index / across)
+		const at = (column + row * (component.stride >> 3)) * 64
+		const samples = computeIDCT(coefficients.subarray(at, at + 64))
+		for (let line = 0; line < 8; line += 1) {
+			const start = (row * 8 + line) * component.stride + column * 8
+			plane.set(samples.subarray(line * 8, line * 8 + 8), start)
+		}
+	}
+	return plane
+}
+
+/**
+ * Computes which two rows of a subsampled JPEG plane an output row reads, the nearer first, as
+ * `load_jpeg_image`'s `ystep`, `ypos`, `line0`, and `line1` move (`stb_image.h` 2.32, lines 3974 to
+ * 4008).
+ *
+ * @param row - The output row
+ * @param vertical - The component's vertical expansion, the largest factor over its own
+ * @param height - The rows the component holds
+ * @returns The nearer row and the farther row
+ *
+ * @example
+ * ```ts
+ * computeChromaRows(1, 2, 52) // [0, 1]
+ * computeChromaRows(2, 2, 52) // [1, 0]
+ * ```
+ */
+export function computeChromaRows(
+	row: number,
+	vertical: number,
+	height: number,
+): readonly [near: number, far: number] {
+	const half = vertical >> 1
+	const wraps = Math.floor((half + row) / vertical)
+	const later = Math.min(wraps, height - 1)
+	const earlier = Math.min(Math.max(wraps - 1, 0), height - 1)
+	return (half + row) % vertical >= half ? [later, earlier] : [earlier, later]
+}
+
+/**
+ * Doubles a JPEG chroma row vertically, `(3 * near + far + 2) >> 2` a sample, as
+ * `stbi__resample_row_v_2` does (`stb_image.h` 2.32, lines 3532 to 3540).
+ *
+ * @param near - The nearer row
+ * @param far - The farther row
+ * @param width - The samples the row holds
+ * @returns The output row
+ *
+ * @example
+ * ```ts
+ * resampleChromaVertical(Uint8Array.of(100), Uint8Array.of(0), 1) // Uint8Array [75]
+ * ```
+ */
+export function resampleChromaVertical(
+	near: Uint8Array,
+	far: Uint8Array,
+	width: number,
+): Uint8Array {
+	return Uint8Array.from(
+		{ length: width },
+		(_, index) => (3 * (near[index] ?? 0) + (far[index] ?? 0) + 2) >> 2,
+	)
+}
+
+/**
+ * Doubles a JPEG chroma row horizontally, as `stbi__resample_row_h_2` does (`stb_image.h` 2.32,
+ * lines 3542 to 3568).
+ *
+ * @remarks
+ * Each output weighs its sample 3 to 1 against the neighbour on its side, and the end samples are
+ * copied. The second-to-last output weighs the second-to-last sample over the last, as the source
+ * writes it.
+ *
+ * @param near - The row
+ * @param width - The samples the row holds
+ * @returns The output row, `2 * width` samples
+ *
+ * @example
+ * ```ts
+ * resampleChromaHorizontal(Uint8Array.of(0, 100), 2) // Uint8Array [0, 25, 25, 100]
+ * ```
+ */
+export function resampleChromaHorizontal(near: Uint8Array, width: number): Uint8Array {
+	const last = width - 1
+	return Uint8Array.from({ length: width * 2 }, (_, index) => {
+		const sample = index >> 1
+		if (width === 1 || index === 0) return near[0] ?? 0
+		if (index === 2 * last + 1) return near[last] ?? 0
+		if (index === 1) return ((near[0] ?? 0) * 3 + (near[1] ?? 0) + 2) >> 2
+		if (index === 2 * last) return ((near[last - 1] ?? 0) * 3 + (near[last] ?? 0) + 2) >> 2
+		const side = index % 2 === 0 ? sample - 1 : sample + 1
+		return (3 * (near[sample] ?? 0) + 2 + (near[side] ?? 0)) >> 2
+	})
+}
+
+/**
+ * Doubles a JPEG chroma row on both axes, as `stbi__resample_row_hv_2` does (`stb_image.h` 2.32,
+ * lines 3572 to 3594), whose SSE2 and NEON twins compute the same samples.
+ *
+ * @remarks
+ * Each input sample's vertical blend is `t = 3 * near + far`. An output inside the row is
+ * `(3 * t + t' + 8) >> 4` of its own sample's `t` and its neighbour's `t'`, and an end output is
+ * `(t + 2) >> 2`.
+ *
+ * @param near - The nearer row
+ * @param far - The farther row
+ * @param width - The samples the row holds
+ * @returns The output row, `2 * width` samples
+ *
+ * @example
+ * ```ts
+ * resampleChromaBoth(Uint8Array.of(0, 100), Uint8Array.of(0, 100), 2) // Uint8Array [0, 25, 75, 100]
+ * ```
+ */
+export function resampleChromaBoth(near: Uint8Array, far: Uint8Array, width: number): Uint8Array {
+	return Uint8Array.from({ length: width * 2 }, (_, index) => {
+		const sample = index === 0 ? 0 : index === 2 * width - 1 ? width - 1 : (index + 1) >> 1
+		const current = 3 * (near[sample] ?? 0) + (far[sample] ?? 0)
+		if (width === 1 || index === 0 || index === 2 * width - 1) return (current + 2) >> 2
+		const previous = 3 * (near[sample - 1] ?? 0) + (far[sample - 1] ?? 0)
+		return index % 2 === 1 ? (3 * previous + current + 8) >> 4 : (3 * current + previous + 8) >> 4
+	})
+}
+
+/**
+ * Repeats each sample of a JPEG chroma row `factor` times, as `stbi__resample_row_generic` does
+ * (`stb_image.h` 2.32, lines 3713 to 3722).
+ *
+ * @param near - The row
+ * @param width - The samples the row holds
+ * @param factor - The horizontal expansion
+ * @returns The output row, `width * factor` samples
+ *
+ * @example
+ * ```ts
+ * resampleChromaNearest(Uint8Array.of(7, 9), 2, 4) // Uint8Array [7, 7, 7, 7, 9, 9, 9, 9]
+ * ```
+ */
+export function resampleChromaNearest(near: Uint8Array, width: number, factor: number): Uint8Array {
+	return Uint8Array.from(
+		{ length: width * factor },
+		(_, index) => near[Math.floor(index / factor)] ?? 0,
+	)
+}
+
+/**
+ * Expands one row of a JPEG component to the frame's width by the routine `stb_image` picks for its
+ * expansion factors (`stb_image.h` 2.32, lines 3981 to 3985).
+ *
+ * @remarks
+ * Factors of 1 and 1 return the nearer row itself; 1 and 2 blend vertically, 2 and 1 horizontally,
+ * 2 and 2 on both axes, and every other pair repeats samples across and reads the nearer row alone.
+ *
+ * @param near - The nearer row
+ * @param far - The farther row
+ * @param width - The samples the row holds
+ * @param horizontal - The horizontal expansion
+ * @param vertical - The vertical expansion
+ * @returns The expanded row
+ *
+ * @example
+ * ```ts
+ * resampleChroma(Uint8Array.of(7), Uint8Array.of(9), 1, 4, 1) // Uint8Array [7, 7, 7, 7]
+ * ```
+ */
+export function resampleChroma(
+	near: Uint8Array,
+	far: Uint8Array,
+	width: number,
+	horizontal: number,
+	vertical: number,
+): Uint8Array {
+	if (horizontal === 1 && vertical === 1) return near
+	if (horizontal === 1 && vertical === 2) return resampleChromaVertical(near, far, width)
+	if (horizontal === 2 && vertical === 1) return resampleChromaHorizontal(near, width)
+	if (horizontal === 2 && vertical === 2) return resampleChromaBoth(near, far, width)
+	return resampleChromaNearest(near, width, horizontal)
+}
+
+/**
+ * Converts one row of JPEG YCbCr samples to red, green, and blue, as `stbi__YCbCr_to_RGB_row` does
+ * (`stb_image.h` 2.32, lines 3727 to 3750) in 20-bit fixed point, clamped to 0 through 255.
+ *
+ * @param luma - The Y samples
+ * @param blue - The Cb samples
+ * @param red - The Cr samples
+ * @param width - The pixels the row holds
+ * @returns The row's red, green, and blue samples, in turn
+ *
+ * @example
+ * ```ts
+ * convertYCbCr(Uint8Array.of(128), Uint8Array.of(128), Uint8Array.of(255), 1) // Uint8Array [255, 37, 128]
+ * ```
+ */
+export function convertYCbCr(
+	luma: Uint8Array,
+	blue: Uint8Array,
+	red: Uint8Array,
+	width: number,
+): Uint8Array {
+	const samples = new Uint8ClampedArray(width * 3)
+	for (let index = 0; index < width; index += 1) {
+		const y = ((luma[index] ?? 0) << 20) + (1 << 19)
+		const cr = (red[index] ?? 0) - 128
+		const cb = (blue[index] ?? 0) - 128
+		samples[index * 3] = (y + cr * JPEG_YCBCR.red) >> 20
+		samples[index * 3 + 1] =
+			(y - cr * JPEG_YCBCR.green + ((cb * -JPEG_YCBCR.mixed) & 0xffff0000)) >> 20
+		samples[index * 3 + 2] = (y + cb * JPEG_YCBCR.blue) >> 20
+	}
+	return new Uint8Array(samples.buffer)
+}
+
+/**
+ * Computes the product of two 8-bit JPEG samples over 255, rounded, as `stbi__blinn_8x8` computes
+ * it (`stb_image.h` 2.32, lines 3926 to 3930).
+ *
+ * @param left - A sample from 0 to 255
+ * @param right - A sample from 0 to 255
+ * @returns The rounded product over 255, from 0 to 255
+ *
+ * @example
+ * ```ts
+ * computeJPEGProduct(255, 128) // 128
+ * ```
+ */
+export function computeJPEGProduct(left: number, right: number): number {
+	const product = left * right + 128
+	return (product + (product >> 8)) >> 8
+}
+
+/**
+ * Converts one row of four JPEG components under an Adobe transform of 0 to red, green, and blue:
+ * each of the first three samples times the fourth over 255, as `load_jpeg_image` converts CMYK
+ * (`stb_image.h` 2.32, lines 4024 to 4032).
+ *
+ * @param cyan - The first component's samples
+ * @param magenta - The second component's samples
+ * @param yellow - The third component's samples
+ * @param black - The fourth component's samples
+ * @param width - The pixels the row holds
+ * @returns The row's red, green, and blue samples, in turn
+ *
+ * @example
+ * ```ts
+ * convertJPEGCMYK(Uint8Array.of(255), Uint8Array.of(128), Uint8Array.of(0), Uint8Array.of(128), 1) // Uint8Array [128, 64, 0]
+ * ```
+ */
+export function convertJPEGCMYK(
+	cyan: Uint8Array,
+	magenta: Uint8Array,
+	yellow: Uint8Array,
+	black: Uint8Array,
+	width: number,
+): Uint8Array {
+	const lines = [cyan, magenta, yellow]
+	return Uint8Array.from({ length: width * 3 }, (_, index) =>
+		computeJPEGProduct(
+			lines[index % 3]?.[Math.floor(index / 3)] ?? 0,
+			black[Math.floor(index / 3)] ?? 0,
+		),
+	)
+}
+
+/**
+ * Converts one row of four JPEG components under an Adobe transform of 2 to red, green, and blue:
+ * the first three converted from YCbCr, then each inverted and times the fourth over 255, as
+ * `load_jpeg_image` converts YCCK (`stb_image.h` 2.32, lines 4033 to 4041).
+ *
+ * @param luma - The Y samples
+ * @param blue - The Cb samples
+ * @param red - The Cr samples
+ * @param black - The fourth component's samples
+ * @param width - The pixels the row holds
+ * @returns The row's red, green, and blue samples, in turn
+ *
+ * @example
+ * ```ts
+ * convertJPEGYCCK(Uint8Array.of(0), Uint8Array.of(128), Uint8Array.of(128), Uint8Array.of(128), 1) // Uint8Array [128, 128, 128]
+ * ```
+ */
+export function convertJPEGYCCK(
+	luma: Uint8Array,
+	blue: Uint8Array,
+	red: Uint8Array,
+	black: Uint8Array,
+	width: number,
+): Uint8Array {
+	return convertYCbCr(luma, blue, red, width).map((sample, index) =>
+		computeJPEGProduct(255 - sample, black[Math.floor(index / 3)] ?? 0),
+	)
+}
+
+/**
+ * Computes one output row of a decoded JPEG image: each component's row expanded to the frame's
+ * width, then converted to red, green, and blue, as `load_jpeg_image` writes a 3-channel row
+ * (`stb_image.h` 2.32, lines 3993 to 4050).
+ *
+ * @remarks
+ * One component is gray, copied to all 3 channels. Three components are YCbCr, unless their
+ * identifiers spell `RGB`, or an `Adobe` segment's transform is 0 with no `JFIF` segment, when they
+ * are copied in order (line 3946). Four components are CMYK under an `Adobe` transform of 0, YCCK
+ * under a transform of 2, and otherwise YCbCr with the fourth ignored.
+ *
+ * @param frame - The frame
+ * @param planes - Each component's padded plane, from `computeJPEGPlane`
+ * @param tables - The tables in force at the end of the image
+ * @param row - The output row
+ * @returns The row's red, green, and blue samples, in turn
+ *
+ * @example
+ * ```ts
+ * computeJPEGRow(frame, planes, tables, 0).length === frame.width * 3 // true
+ * ```
+ */
+export function computeJPEGRow(
+	frame: JPEGFrame,
+	planes: readonly Uint8Array[],
+	tables: JPEGTables,
+	row: number,
+): Uint8Array {
+	const lines = frame.components.map((component, index) => {
+		const plane = planes[index] ?? new Uint8Array(0)
+		const horizontal = frame.horizontal / component.horizontal
+		const vertical = frame.vertical / component.vertical
+		const [near, far] = computeChromaRows(row, vertical, component.height)
+		const width = Math.floor((frame.width + horizontal - 1) / horizontal)
+		const nearer = plane.subarray(near * component.stride, (near + 1) * component.stride)
+		const farther = plane.subarray(far * component.stride, (far + 1) * component.stride)
+		return resampleChroma(nearer, farther, width, horizontal, vertical)
+	})
+	const [luma = new Uint8Array(0), blue = luma, red = luma, black = luma] = lines
+	if (lines.length === 4 && tables.transform === 0) {
+		return convertJPEGCMYK(luma, blue, red, black, frame.width)
+	}
+	if (lines.length === 4 && tables.transform === 2) {
+		return convertJPEGYCCK(luma, blue, red, black, frame.width)
+	}
+	const named = frame.components.every((component, index) => component.id === JPEG_TAGS.rgb[index])
+	const rgb = lines.length === 3 && (named || (tables.transform === 0 && !tables.jfif))
+	if (lines.length >= 3 && !rgb) return convertYCbCr(luma, blue, red, frame.width)
+	return Uint8Array.from(
+		{ length: frame.width * 3 },
+		(_, index) => lines[lines.length === 3 ? index % 3 : 0]?.[Math.floor(index / 3)] ?? 0,
+	)
+}
+
+/**
+ * Reads a JPEG quantization segment into the tables, as `stbi__process_marker` reads `DQT`
+ * (`stb_image.h` 2.32, lines 3176 to 3189).
+ *
+ * @remarks
+ * Thrown with the `FORMAT` code on a precision other than 8 or 16 bits, a table number past 3, or a
+ * length the tables do not fill.
+ *
+ * @param bytes - The file's bytes
+ * @param offset - The segment's length field
+ * @param tables - The tables before the segment
+ * @returns The tables after it and the offset after the segment
+ *
+ * @example
+ * ```ts
+ * readJPEGQuantizers(bytes, offset, tables)[0].quantizers.length // 4
+ * ```
+ */
+export function readJPEGQuantizers(
+	bytes: Uint8Array,
+	offset: number,
+	tables: JPEGTables,
+): readonly [tables: JPEGTables, offset: number] {
+	const [declared, start] = readJPEGWord(bytes, offset)
+	let left = declared - 2
+	let position = start
+	let quantizers = tables.quantizers
+	for (let step = 0; step < declared; step += 1) {
+		if (left <= 0) break
+		const [code, after] = readJPEGByte(bytes, position)
+		if (code >> 4 > 1 || (code & 15) > 3) {
+			throw buildJPEGError(
+				`defines quantization table ${code & 15} at precision ${code >> 4}; a table is 0 to 3 at precision 0 or 1`,
+				{ offset: position, code },
+			)
+		}
+		const wide = code >> 4 === 1
+		const [values, end] = readJPEGBytes(bytes, after, wide ? 128 : 64)
+		const table = new Uint16Array(64)
+		for (let index = 0; index < 64; index += 1) {
+			const value = wide
+				? (values[index * 2] ?? 0) * 256 + (values[index * 2 + 1] ?? 0)
+				: (values[index] ?? 0)
+			table[JPEG_ZIGZAG[index] ?? 63] = value
+		}
+		quantizers = quantizers.with(code & 15, table)
+		left -= wide ? 129 : 65
+		position = end
+	}
+	if (left !== 0) {
+		throw buildJPEGError('holds a quantization segment whose length its tables do not fill', {
+			offset,
+			length: declared,
+		})
+	}
+	return [{ ...tables, quantizers }, position]
+}
+
+/**
+ * Reads a JPEG Huffman segment into the tables, as `stbi__process_marker` reads `DHT`
+ * (`stb_image.h` 2.32, lines 3191 to 3219).
+ *
+ * @remarks
+ * Thrown with the `FORMAT` code on a class past 1, a table number past 3, more than 256 symbols, a
+ * length its tables do not fill, or codes that overflow.
+ *
+ * @param bytes - The file's bytes
+ * @param offset - The segment's length field
+ * @param tables - The tables before the segment
+ * @returns The tables after it and the offset after the segment
+ *
+ * @example
+ * ```ts
+ * readHuffmanTables(bytes, offset, tables)[0].dc.length // 4
+ * ```
+ */
+export function readHuffmanTables(
+	bytes: Uint8Array,
+	offset: number,
+	tables: JPEGTables,
+): readonly [tables: JPEGTables, offset: number] {
+	const [declared, start] = readJPEGWord(bytes, offset)
+	let left = declared - 2
+	let position = start
+	let dc = tables.dc
+	let ac = tables.ac
+	for (let step = 0; step < declared; step += 1) {
+		if (left <= 0) break
+		const [code, after] = readJPEGByte(bytes, position)
+		const [sizes, listed] = readJPEGBytes(bytes, after, 16)
+		const counts = Array.from(sizes)
+		const total = counts.reduce((sum, count) => sum + count, 0)
+		if (code >> 4 > 1 || (code & 15) > 3 || total > 256) {
+			throw buildJPEGError(
+				`defines Huffman table ${code & 15} of class ${code >> 4} with ${total} symbols; a table is 0 to 3 of class 0 or 1 with at most 256`,
+				{ offset: position, code, total },
+			)
+		}
+		const [values, end] = readJPEGBytes(bytes, listed, total)
+		const table = buildJPEGHuffman(counts, values)
+		dc = code >> 4 === 0 ? dc.with(code & 15, table) : dc
+		ac = code >> 4 === 1 ? ac.with(code & 15, table) : ac
+		left -= 17 + total
+		position = end
+	}
+	if (left !== 0) {
+		throw buildJPEGError('holds a Huffman segment whose length its tables do not fill', {
+			offset,
+			length: declared,
+		})
+	}
+	return [{ ...tables, dc, ac }, position]
+}
+
+/**
+ * Reads a JPEG application or comment segment, as `stbi__process_marker` reads them
+ * (`stb_image.h` 2.32, lines 3223 to 3262): a `JFIF` tag sets `jfif`, an `Adobe` tag sets
+ * `transform`, and every other byte is passed.
+ *
+ * @remarks
+ * Thrown with the `FORMAT` code on a length under 2.
+ *
+ * @param bytes - The file's bytes
+ * @param offset - The segment's length field
+ * @param marker - The segment's marker
+ * @param tables - The tables before the segment
+ * @returns The tables after it and the offset after the segment
+ *
+ * @example
+ * ```ts
+ * readJPEGApplication(bytes, 4, 0xe0, tables)[0].jfif // true
+ * ```
+ */
+export function readJPEGApplication(
+	bytes: Uint8Array,
+	offset: number,
+	marker: number,
+	tables: JPEGTables,
+): readonly [tables: JPEGTables, offset: number] {
+	const [declared, start] = readJPEGWord(bytes, offset)
+	if (declared < 2) {
+		throw buildJPEGError(`holds a marker 0x${marker.toString(16)} segment of length ${declared}`, {
+			offset,
+			length: declared,
+		})
+	}
+	const length = declared - 2
+	if (marker === 0xe0 && length >= 5) {
+		const [tag, after] = readJPEGBytes(bytes, start, 5)
+		const jfif = JPEG_TAGS.jfif.every((value, index) => tag[index] === value)
+		return [jfif ? { ...tables, jfif } : tables, after + length - 5]
+	}
+	if (marker === 0xee && length >= 12) {
+		const [tag, after] = readJPEGBytes(bytes, start, 6)
+		const [fields, end] = readJPEGBytes(bytes, after, 6)
+		if (!JPEG_TAGS.adobe.every((value, index) => tag[index] === value)) {
+			return [tables, after + length - 6]
+		}
+		return [{ ...tables, transform: fields[5] ?? 0 }, end + length - 12]
+	}
+	return [tables, start + length]
+}
+
+/**
+ * Reads one JPEG marker segment before or between scans into the tables, as `stbi__process_marker`
+ * does (`stb_image.h` 2.32, lines 3164 to 3265).
+ *
+ * @remarks
+ * Reads the restart interval, quantization, Huffman, application, and comment segments. Thrown with
+ * the `FORMAT` code on a missing marker and on every other marker, arithmetic coding's and lossless
+ * coding's among them, which `stb_image` refuses as unknown.
+ *
+ * @param bytes - The file's bytes
+ * @param offset - The segment's length field
+ * @param marker - The marker, or undefined when the bytes open none
+ * @param tables - The tables before the segment
+ * @returns The tables after it and the offset after the segment
+ *
+ * @example
+ * ```ts
+ * readJPEGTables(bytes, offset, 0xdd, tables)[0].interval // 5
+ * ```
+ */
+export function readJPEGTables(
+	bytes: Uint8Array,
+	offset: number,
+	marker: number | undefined,
+	tables: JPEGTables,
+): readonly [tables: JPEGTables, offset: number] {
+	if (marker === undefined) {
+		throw buildJPEGError('holds bytes where a marker belongs', { offset })
+	}
+	if (marker === JPEG_MARKERS.interval) {
+		const [length, after] = readJPEGWord(bytes, offset)
+		const [interval, end] = readJPEGWord(bytes, after)
+		if (length !== 4) {
+			throw buildJPEGError(`holds a restart interval segment of length ${length}, not 4`, {
+				offset,
+				length,
+			})
+		}
+		return [{ ...tables, interval }, end]
+	}
+	if (marker === JPEG_MARKERS.quantization) return readJPEGQuantizers(bytes, offset, tables)
+	if (marker === JPEG_MARKERS.huffman) return readHuffmanTables(bytes, offset, tables)
+	if ((marker >= 0xe0 && marker <= 0xef) || marker === JPEG_MARKERS.comment) {
+		return readJPEGApplication(bytes, offset, marker, tables)
+	}
+	const code = `0x${marker.toString(16)}`
+	if (JPEG_ARITHMETIC.some((value) => value === marker)) {
+		throw buildJPEGError(
+			`is arithmetic-coded (marker ${code}); the decoder reads Huffman coding only, as stb_image does`,
+			{ offset, marker },
+		)
+	}
+	if (JPEG_LOSSLESS.some((value) => value === marker)) {
+		throw buildJPEGError(
+			`uses lossless or hierarchical coding (marker ${code}); the decoder reads baseline, extended, and progressive coding only, as stb_image does`,
+			{ offset, marker },
+		)
+	}
+	throw buildJPEGError(`holds marker ${code}, which the decoder does not read`, { offset, marker })
+}
+
+/**
+ * Reads a JPEG frame header, as `stbi__process_frame_header` does (`stb_image.h` 2.32, lines 3329
+ * to 3421).
+ *
+ * @remarks
+ * A frame holds 1, 3, or 4 components, as `stb_image` reads them (line 3340). Thrown with the
+ * `FORMAT` code on a precision other than 8 bits, as `stb_image` refuses 12-bit samples; on a
+ * height of 0, which only a later line-count marker sets; and on every other defect `stb_image`
+ * refuses, sizes past its 32-bit limits included.
+ *
+ * @param bytes - The file's bytes
+ * @param offset - The segment's length field
+ * @param progressive - If `true`, the frame is progressive; if `false`, sequential
+ * @returns The frame and the offset after the segment
+ *
+ * @example
+ * ```ts
+ * readJPEGFrame(bytes, offset, false)[0].width // 150
+ * ```
+ */
+export function readJPEGFrame(
+	bytes: Uint8Array,
+	offset: number,
+	progressive: boolean,
+): readonly [frame: JPEGFrame, offset: number] {
+	const [length, measured] = readJPEGWord(bytes, offset)
+	const [precision, sized] = readJPEGByte(bytes, measured)
+	const [height, tall] = readJPEGWord(bytes, sized)
+	const [width, wide] = readJPEGWord(bytes, tall)
+	const [count, counted] = readJPEGByte(bytes, wide)
+	if (length < 11) {
+		throw buildJPEGError(`holds a frame header of length ${length}`, { offset, length })
+	}
+	if (precision !== 8) {
+		throw buildJPEGError(
+			`stores ${precision}-bit samples; the decoder reads 8-bit samples only, as stb_image does`,
+			{ offset: measured, precision },
+		)
+	}
+	if (height === 0 || width === 0) {
+		throw buildJPEGError(
+			`declares a size of ${width} by ${height}; the decoder reads a frame whose header declares both sides, as stb_image does`,
+			{ offset: sized, width, height },
+		)
+	}
+	if ((count !== 1 && count !== 3 && count !== 4) || length !== 8 + 3 * count) {
+		throw buildJPEGError(
+			`declares ${count} components in a frame header of length ${length}; a frame holds 1, 3, or 4 in 8 bytes plus 3 a component`,
+			{ offset: wide, components: count, length },
+		)
+	}
+	const [fields, end] = readJPEGBytes(bytes, counted, 3 * count)
+	const parsed = Array.from({ length: count }, (_, index) => ({
+		id: fields[index * 3] ?? 0,
+		horizontal: (fields[index * 3 + 1] ?? 0) >> 4,
+		vertical: (fields[index * 3 + 1] ?? 0) & 15,
+		quantizer: fields[index * 3 + 2] ?? 0,
+	}))
+	const horizontal = Math.max(1, ...parsed.map((component) => component.horizontal))
+	const vertical = Math.max(1, ...parsed.map((component) => component.vertical))
+	const defect = parsed.findIndex(
+		(component) =>
+			component.horizontal < 1 ||
+			component.horizontal > 4 ||
+			component.vertical < 1 ||
+			component.vertical > 4 ||
+			component.quantizer > 3,
+	)
+	const fraction = parsed.findIndex(
+		(component) => horizontal % component.horizontal !== 0 || vertical % component.vertical !== 0,
+	)
+	if (defect >= 0 || fraction >= 0) {
+		throw buildJPEGError(
+			`declares component ${Math.max(defect, fraction)} with factors or a quantization table stb_image refuses; factors are 1 to 4 and divide the largest, and tables are 0 to 3`,
+			{ offset: counted, component: Math.max(defect, fraction) },
+		)
+	}
+	const columns = Math.floor((width + horizontal * 8 - 1) / (horizontal * 8))
+	const rows = Math.floor((height + vertical * 8 - 1) / (vertical * 8))
+	const components = parsed.map((component) => ({
+		...component,
+		width: Math.floor((width * component.horizontal + horizontal - 1) / horizontal),
+		height: Math.floor((height * component.vertical + vertical - 1) / vertical),
+		stride: columns * component.horizontal * 8,
+		rows: rows * component.vertical * 8,
+	}))
+	const limit = 2_147_483_647
+	const large =
+		width * height > limit ||
+		count * width * height > limit ||
+		3 * width * height + 1 > limit ||
+		components.some(
+			(component) => component.stride * component.rows * (progressive ? 2 : 1) + 15 > limit,
+		)
+	if (large) {
+		throw buildJPEGError(
+			`declares a size of ${width} by ${height}, past stb_image's 32-bit limits`,
+			{ offset: sized, width, height },
+		)
+	}
+	return [{ width, height, progressive, components, horizontal, vertical, columns, rows }, end]
+}
+
+/**
+ * Reads a JPEG scan header, as `stbi__process_scan_header` does (`stb_image.h` 2.32, lines 3268 to
+ * 3305).
+ *
+ * @remarks
+ * Each scanned component reads the tables its last entry in the header names, as `stb_image` keeps
+ * them on the component. A sequential scan codes positions 0 to 63 at no successive approximation.
+ * Thrown with the `FORMAT` code on a component count past the frame's, a length that does not
+ * match it, a component the frame does not hold, a table number past 3, or a band or bit position
+ * `stb_image` refuses.
+ *
+ * @param bytes - The file's bytes
+ * @param offset - The segment's length field
+ * @param frame - The frame
+ * @returns The scan and the offset after the segment
+ *
+ * @example
+ * ```ts
+ * readJPEGScan(bytes, offset, frame)[0].components // [0, 1, 2]
+ * ```
+ */
+export function readJPEGScan(
+	bytes: Uint8Array,
+	offset: number,
+	frame: JPEGFrame,
+): readonly [scan: JPEGScan, offset: number] {
+	const [length, measured] = readJPEGWord(bytes, offset)
+	const [count, counted] = readJPEGByte(bytes, measured)
+	if (count < 1 || count > 4 || count > frame.components.length || length !== 6 + 2 * count) {
+		throw buildJPEGError(
+			`declares ${count} components in a scan header of length ${length}; a scan holds 1 to ${frame.components.length} in 6 bytes plus 2 a component`,
+			{ offset, components: count, length },
+		)
+	}
+	const [fields, listed] = readJPEGBytes(bytes, counted, 2 * count)
+	const ids = Array.from({ length: count }, (_, index) => fields[index * 2] ?? 0)
+	const codes = Array.from({ length: count }, (_, index) => fields[index * 2 + 1] ?? 0)
+	const components = ids.map((id) => frame.components.findIndex((component) => component.id === id))
+	const defect = components.findIndex(
+		(component, index) =>
+			component < 0 || (codes[index] ?? 0) >> 4 > 3 || ((codes[index] ?? 0) & 15) > 3,
+	)
+	if (defect >= 0) {
+		throw buildJPEGError(
+			`scans component ${ids[defect] ?? 0} with tables 0x${(codes[defect] ?? 0).toString(16)}; a scan names a frame component and tables 0 to 3`,
+			{ offset: counted, component: ids[defect] ?? 0 },
+		)
+	}
+	const latest = components.map((component) => codes[components.lastIndexOf(component)] ?? 0)
+	const [spectral, end] = readJPEGBytes(bytes, listed, 3)
+	const start = spectral[0] ?? 0
+	const stop = spectral[1] ?? 0
+	const high = (spectral[2] ?? 0) >> 4
+	const low = (spectral[2] ?? 0) & 15
+	const refused = frame.progressive
+		? start > 63 || stop > 63 || start > stop || high > 13 || low > 13
+		: start !== 0 || high !== 0 || low !== 0
+	if (refused) {
+		throw buildJPEGError(
+			`scans positions ${start} to ${stop} at bits ${high} and ${low}, which a ${frame.progressive ? 'progressive' : 'sequential'} scan does not code`,
+			{ offset: listed, start, end: stop, high, low },
+		)
+	}
+	return [
+		{
+			components,
+			dc: latest.map((code) => code >> 4),
+			ac: latest.map((code) => code & 15),
+			start,
+			end: frame.progressive ? stop : 63,
+			high,
+			low,
+		},
+		end,
+	]
+}
+
+/**
+ * Reads a JPEG file's opening up to and including its frame header: the start-of-image marker, the
+ * segments before the frame, and the frame, as `stbi__decode_jpeg_header` does (`stb_image.h` 2.32,
+ * lines 3432 to 3454).
+ *
+ * @remarks
+ * Thrown with the `FORMAT` code when the file opens with no start-of-image marker, ends before its
+ * frame, or holds a segment or frame the decoder refuses.
+ *
+ * @param bytes - The file's bytes
+ * @returns The frame, the tables the segments before it define, and the offset after the frame
+ *
+ * @example
+ * ```ts
+ * readJPEGHeader(bytes)[0].progressive // false
+ * ```
+ */
+export function readJPEGHeader(
+	bytes: Uint8Array,
+): readonly [frame: JPEGFrame, tables: JPEGTables, offset: number] {
+	const [first, opened] = readJPEGMarker(bytes, 0, undefined)
+	if (first !== JPEG_MARKERS.start) {
+		throw buildJPEGError('opens with no start-of-image marker', { offset: 0 })
+	}
+	const frames: readonly number[] = [
+		JPEG_MARKERS.baseline,
+		JPEG_MARKERS.extended,
+		JPEG_MARKERS.progressive,
+	]
+	const [opening, after] = readJPEGMarker(bytes, opened, undefined)
+	const empty: JPEGTables = {
+		quantizers: [undefined, undefined, undefined, undefined],
+		dc: [undefined, undefined, undefined, undefined],
+		ac: [undefined, undefined, undefined, undefined],
+		interval: 0,
+		jfif: false,
+		transform: undefined,
+	}
+	let marker = opening
+	let offset = after
+	let tables = empty
+	for (let step = 0; step < bytes.length; step += 1) {
+		if (marker !== undefined && frames.includes(marker)) break
+		const [read, consumed] = readJPEGTables(bytes, offset, marker, tables)
+		const [next, later] = seekJPEGMarker(bytes, consumed)
+		tables = read
+		marker = next
+		offset = later
+	}
+	if (marker === undefined || !frames.includes(marker)) {
+		throw buildJPEGError('ends before its start-of-frame marker', { offset })
+	}
+	const [frame, end] = readJPEGFrame(bytes, offset, marker === JPEG_MARKERS.progressive)
+	return [frame, tables, end]
+}
+
+/**
+ * Decodes every scan of a JPEG file after its frame header into the frame's coefficients, reading
+ * the segments between scans, up to the end-of-image marker, as `stbi__decode_jpeg_image` does
+ * (`stb_image.h` 2.32, lines 3479 to 3514).
+ *
+ * @remarks
+ * After each scan, bytes up to the next marker are passed and one restart marker is skipped.
+ * Thrown with the `FORMAT` code when the file ends before its end-of-image marker, on a line-count
+ * segment that does not repeat the frame's height, or on a scan or segment the decoder refuses.
+ *
+ * @param bytes - The file's bytes
+ * @param frame - The frame
+ * @param tables - The tables the segments before the frame define
+ * @param offset - The offset after the frame header
+ * @returns Each component's coefficients, and the tables in force at the end of the image
+ *
+ * @example
+ * ```ts
+ * const [frame, tables, offset] = readJPEGHeader(bytes)
+ * decodeJPEGScans(bytes, frame, tables, offset)[0].length === frame.components.length // true
+ * ```
+ */
+export function decodeJPEGScans(
+	bytes: Uint8Array,
+	frame: JPEGFrame,
+	tables: JPEGTables,
+	offset: number,
+): readonly [coefficients: readonly Int16Array[], tables: JPEGTables] {
+	const [opening, after] = readJPEGMarker(bytes, offset, undefined)
+	const empty = frame.components.map(
+		(component) => new Int16Array(component.stride * component.rows),
+	)
+	let marker = opening
+	let position = after
+	let current = tables
+	let coefficients: readonly Int16Array[] = empty
+	for (let step = 0; step < bytes.length; step += 1) {
+		if (marker === JPEG_MARKERS.end) break
+		if (marker === JPEG_MARKERS.scan) {
+			const [scan, scanned] = readJPEGScan(bytes, position, frame)
+			const [decoded, bits] = decodeJPEGScan(bytes, scanned, frame, scan, current, coefficients)
+			const [pending, resumed] =
+				bits.marker === undefined ? findJPEGMarker(bytes, bits.offset) : [bits.marker, bits.offset]
+			const [next, later] = readJPEGMarker(bytes, resumed, pending)
+			const [following, end] = matchesJPEGRestart(next)
+				? readJPEGMarker(bytes, later, undefined)
+				: [next, later]
+			coefficients = decoded
+			marker = following
+			position = end
+		} else if (marker === JPEG_MARKERS.lines) {
+			const [length, counted] = readJPEGWord(bytes, position)
+			const [lines, end] = readJPEGWord(bytes, counted)
+			if (length !== 4 || lines !== frame.height) {
+				throw buildJPEGError(
+					`holds a line-count segment of length ${length} for ${lines} lines; the frame has ${frame.height} lines`,
+					{ offset: position, length, lines },
+				)
+			}
+			const [next, later] = readJPEGMarker(bytes, end, undefined)
+			marker = next
+			position = later
+		} else {
+			const [read, consumed] = readJPEGTables(bytes, position, marker, current)
+			const [next, later] = readJPEGMarker(bytes, consumed, undefined)
+			current = read
+			marker = next
+			position = later
+		}
+	}
+	if (marker !== JPEG_MARKERS.end) {
+		throw buildJPEGError('ends before its end-of-image marker', { offset: position })
+	}
+	return [coefficients, current]
+}
+
+/**
+ * Decodes a JPEG file to its pixels as `stb_image` 2.32 decodes it for 3 channels, the path
+ * llama.cpp's `mtmd` reads an image through.
+ *
+ * @remarks
+ * Reads baseline, extended sequential, and progressive Huffman coding; one component, gray, or
+ * three, YCbCr, or red, green, and blue where the component identifiers spell `RGB` or an `Adobe`
+ * segment says so without a `JFIF` one; four, CMYK or YCCK by the `Adobe` segment's transform, or
+ * YCbCr with the fourth ignored where no `Adobe` segment names either; sampling factors from 1 to 4
+ * that divide the largest; and restart markers. Every step is `stb_image`'s integer arithmetic: the
+ * inverse transform, the chroma upsampling, and the colour conversion. No EXIF orientation is
+ * applied, as `stb_image` reads none. Thrown with the `FORMAT` code on 12-bit samples and arithmetic
+ * coding, which `stb_image` refuses, and on every file `stb_image` refuses as corrupt.
+ *
+ * @param bytes - The file's bytes
+ * @returns The decoded image
+ *
+ * @example
+ * ```ts
+ * const raster = decodeJPEG(bytes)
+ * raster.samples.length === raster.width * raster.height * 3 // true
+ * ```
+ */
+export function decodeJPEG(bytes: Uint8Array): Raster {
+	const [frame, tables, offset] = readJPEGHeader(bytes)
+	const [coefficients, final] = decodeJPEGScans(bytes, frame, tables, offset)
+	const planes = frame.components.map((component, index) => {
+		const stored = coefficients[index] ?? new Int16Array(0)
+		const quantizer = final.quantizers[component.quantizer]
+		return computeJPEGPlane(
+			component,
+			frame.progressive ? dequantizeJPEG(stored, quantizer) : stored,
+		)
+	})
+	const samples = new Uint8Array(frame.width * frame.height * 3)
+	for (let row = 0; row < frame.height; row += 1) {
+		samples.set(computeJPEGRow(frame, planes, final, row), row * frame.width * 3)
+	}
+	return { width: frame.width, height: frame.height, samples }
 }

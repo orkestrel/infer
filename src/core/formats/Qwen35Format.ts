@@ -1,0 +1,57 @@
+import type { Message } from '@orkestrel/agent'
+import type { ChatFormatInterface, ChatFormatOptions, ChatParserInterface } from '../types.js'
+import { buildGoTool, renderQwen35Prompt } from '../helpers.js'
+import { Qwen35Parser } from './Qwen35Parser.js'
+
+/**
+ * Renders a conversation as Ollama 0.40.19's built-in `qwen3.5` renderer writes its prompt, and
+ * parses the reply as its `qwen3.5` parser reads it.
+ *
+ * @remarks
+ * `render` builds each tool as `buildGoTool` builds it, takes thinking on when `think` is absent, as
+ * Ollama resolves a request's `think` for this renderer, and writes the prompt as
+ * `renderQwen35Prompt` writes it. A tool definition Ollama's request decoder refuses, and a tool
+ * argument that is not a JSON value, refuse with the `ARGUMENT` code. `parse` returns a
+ * `Qwen35Parser` over the same tools that opens in reasoning when thinking is on and the
+ * conversation does not end with an assistant message that holds content, as Ollama's parser
+ * starts.
+ *
+ * @example
+ * ```ts
+ * const format = new Qwen35Format()
+ * format.render([{ id: 'm1', role: 'user', content: 'Hi' }], { think: false })
+ * // '<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
+ * ```
+ */
+export class Qwen35Format implements ChatFormatInterface {
+	/**
+	 * Renders a conversation into prompt text that opens the assistant's reply.
+	 *
+	 * @param messages - The conversation, in order
+	 * @param options - The reasoning switch and the advertised tools
+	 * @returns The prompt text
+	 */
+	render(messages: readonly Message[], options: ChatFormatOptions = {}): string {
+		return renderQwen35Prompt(
+			messages,
+			(options.tools ?? []).map((tool) => buildGoTool(tool)),
+			options.think ?? true,
+		)
+	}
+
+	/**
+	 * Returns a fresh parser for the reply that follows a render.
+	 *
+	 * @param messages - The conversation the render wrote
+	 * @param options - The reasoning switch and the advertised tools the render read
+	 * @returns The parser of one reply
+	 */
+	parse(messages: readonly Message[], options: ChatFormatOptions = {}): ChatParserInterface {
+		const last = messages.at(-1)
+		const prefill = last?.role === 'assistant' && last.content !== ''
+		return new Qwen35Parser({
+			think: (options.think ?? true) && !prefill,
+			...(options.tools === undefined ? {} : { tools: options.tools }),
+		})
+	}
+}

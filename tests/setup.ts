@@ -8,10 +8,13 @@ import type {
 	CompletionReason,
 	CompletionResult,
 	Digest,
+	DrafterInterface,
 	GGUFValue,
 	HeadRecord,
 	HeadWeights,
+	ImageEmbedding,
 	LearnProviderOptions,
+	SequenceEntry,
 	Architecture,
 	ExecutorContext,
 	ExecutorInterface,
@@ -26,12 +29,21 @@ import type {
 	MultiplyCommand,
 	SafetensorsFormat,
 	SamplerOptions,
+	EncoderInterface,
+	EncoderOptions,
+	ImageGrid,
+	ImageTensor,
+	Projector,
+	VisionContext,
 	ThreadHostInterface,
 	ThreadHostOptions,
 	ThreadProgram,
 	ThreadSetup,
 	TokenizerInterface,
 	WeightFormat,
+	JPEGBits,
+	JPEGFrame,
+	JPEGTables,
 } from '@src/core'
 import type {
 	JudgeQuestion,
@@ -55,6 +67,7 @@ import {
 	computeProjection,
 	computeElements,
 	computeMemoryLayout,
+	computeRoundLayout,
 	computeSignature,
 	computeTensorBytes,
 	createBackbone,
@@ -101,8 +114,19 @@ import {
 	BLOCK_TENSORS,
 	buildRunCommands,
 	collectBlockRuns,
+	CLIP_KEYS,
+	computeProjectorLayout,
+	createEncoder,
+	listProjectorShapes,
+	PROJECTOR_KEYS,
+	readProjector,
+	roundHalf,
+	writeProjectorWeights,
+	computeTopK,
+	createDrafter,
 } from '@src/core'
 import { collectQuestionKeys } from '@orkestrel/agent'
+import { decodeBase64 } from '@orkestrel/codec'
 import { attempt, seededRandom } from '@orkestrel/contract'
 import {
 	captureError,
@@ -111,6 +135,119 @@ import {
 	waitForDelay,
 	requireValue,
 } from '@orkestrel/test'
+
+/**
+ * Holds the projector the image preparation cases prepare for: Qwen3.5's patch of 16 pixels, merge
+ * of 2, and mean and scale of 0.5 per channel, with the 0.8B tower's widths.
+ */
+export const IMAGE_PROJECTOR: Projector = Object.freeze({
+	dimension: 768,
+	layers: 12,
+	heads: 12,
+	width: 3072,
+	projection: 1024,
+	patch: 16,
+	merge: 2,
+	size: 768,
+	epsilon: 1e-6,
+	mean: Object.freeze([0.5, 0.5, 0.5]),
+	scale: Object.freeze([0.5, 0.5, 0.5]),
+})
+
+/**
+ * Holds the digest of the prepared `rgb8.png` fixture's values, read on 2026-11-28 in Node; Chromium
+ * reads the same.
+ */
+export const IMAGE_DIGEST: Digest =
+	'8b1153324f3d37883246c8dbf6c6e6c4e585e7009ef209334ae486eed4f84ad4'
+
+/**
+ * Reads a PNG fixture's bytes from the base64 data URL an `?inline` import gives.
+ *
+ * @param url - The data URL
+ * @returns The file's bytes
+ */
+export function readPNGFixture(url: string): Uint8Array {
+	const bytes = decodeBase64(url.slice(url.indexOf(',') + 1))
+	if (bytes === undefined) throw new Error(`The PNG fixture URL ${url.slice(0, 40)} is not base64.`)
+	return bytes
+}
+
+/**
+ * Holds a hand-written JPEG frame: 40 by 16 pixels at 4:2:0, so its luma takes 2 by 2 blocks of each
+ * of its 3 by 1 interleaved units and each chroma component one.
+ */
+export const JPEG_FRAME: JPEGFrame = Object.freeze({
+	width: 40,
+	height: 16,
+	progressive: false,
+	components: Object.freeze([
+		{
+			id: 1,
+			horizontal: 2,
+			vertical: 2,
+			quantizer: 0,
+			width: 40,
+			height: 16,
+			stride: 48,
+			rows: 16,
+		},
+		{ id: 2, horizontal: 1, vertical: 1, quantizer: 1, width: 20, height: 8, stride: 24, rows: 8 },
+		{ id: 3, horizontal: 1, vertical: 1, quantizer: 1, width: 20, height: 8, stride: 24, rows: 8 },
+	]),
+	horizontal: 2,
+	vertical: 2,
+	columns: 3,
+	rows: 1,
+})
+
+/** Holds the JPEG tables a file holds before any segment defines one. */
+export const JPEG_TABLES: JPEGTables = Object.freeze({
+	quantizers: Object.freeze([undefined, undefined, undefined, undefined]),
+	dc: Object.freeze([undefined, undefined, undefined, undefined]),
+	ac: Object.freeze([undefined, undefined, undefined, undefined]),
+	interval: 0,
+	jfif: false,
+	transform: undefined,
+})
+
+/** Holds a hand-written JPEG frame of 2 by 1 pixels and three components at 4:4:4. */
+export const JPEG_ROW_FRAME: JPEGFrame = Object.freeze({
+	width: 2,
+	height: 1,
+	progressive: false,
+	components: Object.freeze(
+		[1, 2, 3].map((id) => ({
+			id,
+			horizontal: 1,
+			vertical: 1,
+			quantizer: 0,
+			width: 2,
+			height: 1,
+			stride: 8,
+			rows: 8,
+		})),
+	),
+	horizontal: 1,
+	vertical: 1,
+	columns: 1,
+	rows: 1,
+})
+
+/** Holds each refused JPEG fixture with a phrase its refusal names. */
+export const JPEG_REFUSALS = Object.freeze([
+	['precision.jpg', '12-bit samples'],
+	['arithmetic.jpg', 'arithmetic-coded'],
+] as const)
+
+/** Holds an empty JPEG entropy buffer at a file's first byte. */
+export const JPEG_BITS: JPEGBits = Object.freeze({
+	offset: 0,
+	buffer: 0,
+	count: 0,
+	marker: undefined,
+	ended: false,
+})
 
 /** Describes one metadata entry of a hand-written GGUF file: its key, its encoding, its payload. */
 export interface HandEntry {
@@ -2347,6 +2484,7 @@ export const QWEN35_ARCHITECTURE: Architecture = Object.freeze({
 	theta: 10_000_000,
 	epsilon: Math.fround(1e-6),
 	delta: Object.freeze({ interval: 4, keys: 16, values: 16, head: 128, taps: 4 }),
+	sections: Object.freeze([11, 11, 10, 0]),
 })
 
 /**
@@ -5206,6 +5344,656 @@ export function createRecordingExecutor(
 	}
 }
 
+/** Describes one tiny projector the encoder proofs load: its shape, the token grids its cases read, and its limit. */
+export interface TinyProjector {
+	readonly name: string
+	readonly projector: Projector
+	readonly grids: ReadonlyArray<readonly [columns: number, rows: number]>
+	readonly limit: number
+}
+
+/**
+ * Lists the tiny projectors the encoder proofs load, at two widths. Each one's first grid is its
+ * position table's own side, which copies the table, and the others resize it, wider and narrower,
+ * on grids that are not square.
+ */
+export const TINY_PROJECTORS: readonly TinyProjector[] = Object.freeze([
+	{
+		name: 'narrow',
+		projector: {
+			dimension: 16,
+			layers: 2,
+			heads: 2,
+			width: 24,
+			projection: 12,
+			patch: 2,
+			merge: 2,
+			size: 8,
+			epsilon: Math.fround(1e-6),
+			mean: [0.5, 0.5, 0.5],
+			scale: [0.5, 0.5, 0.5],
+		},
+		grids: [
+			[2, 2],
+			[3, 2],
+			[1, 3],
+		],
+		limit: 8,
+	},
+	{
+		name: 'wide',
+		projector: {
+			dimension: 32,
+			layers: 1,
+			heads: 2,
+			width: 48,
+			projection: 20,
+			patch: 4,
+			merge: 2,
+			size: 24,
+			epsilon: Math.fround(1e-6),
+			mean: [0.5, 0.5, 0.5],
+			scale: [0.5, 0.5, 0.5],
+		},
+		grids: [
+			[3, 3],
+			[4, 2],
+			[2, 1],
+		],
+		limit: 12,
+	},
+])
+
+/**
+ * Builds a tiny projector file of a shape: llama.cpp's `clip` metadata for a `qwen3vl_merger`
+ * encoder, the patch kernels, the position table, and every gain and bias in `F32`, `mm.2.weight` in
+ * `F16`, and every other matrix in `BF16`, each from `buildFixtureValues`.
+ *
+ * @param projector - The shape
+ * @returns The file's bytes
+ */
+export function buildTinyProjector(projector: Projector): Uint8Array<ArrayBuffer> {
+	const { dimension, layers, heads, width, projection, patch, merge, size, epsilon, mean, scale } =
+		projector
+	const metadata = new Map<string, GGUFValue>([
+		[GGUF_KEYS.architecture, { encoding: 'string', value: 'clip' }],
+		[CLIP_KEYS.vision, { encoding: 'bool', value: true }],
+		[CLIP_KEYS.projector, { encoding: 'string', value: 'qwen3vl_merger' }],
+		[CLIP_KEYS.gelu, { encoding: 'bool', value: true }],
+		[
+			CLIP_KEYS.deepstack,
+			{ encoding: 'array', element: 'bool', value: Array.from({ length: layers }, () => false) },
+		],
+		[PROJECTOR_KEYS.dimension, { encoding: 'uint32', value: dimension }],
+		[PROJECTOR_KEYS.layers, { encoding: 'uint32', value: layers }],
+		[PROJECTOR_KEYS.heads, { encoding: 'uint32', value: heads }],
+		[PROJECTOR_KEYS.width, { encoding: 'uint32', value: width }],
+		[PROJECTOR_KEYS.projection, { encoding: 'uint32', value: projection }],
+		[PROJECTOR_KEYS.patch, { encoding: 'uint32', value: patch }],
+		[PROJECTOR_KEYS.merge, { encoding: 'uint32', value: merge }],
+		[PROJECTOR_KEYS.size, { encoding: 'uint32', value: size }],
+		[PROJECTOR_KEYS.epsilon, { encoding: 'float32', value: epsilon }],
+		[PROJECTOR_KEYS.mean, { encoding: 'array', element: 'float32', value: mean }],
+		[PROJECTOR_KEYS.scale, { encoding: 'array', element: 'float32', value: scale }],
+	])
+	const parts = listProjectorShapes(projector).map(([name, dimensions], index) => {
+		const values = buildFixtureValues(index, computeElements(dimensions))
+		const matrix =
+			dimensions.length > 1 && !name.startsWith('v.patch_embd') && !name.startsWith('v.position')
+		const format: GGUFFormat = !matrix ? 'F32' : name === 'mm.2.weight' ? 'F16' : 'BF16'
+		const scaled = values.map((value) =>
+			name.startsWith('v.position')
+				? value / 30
+				: dimensions.length > 1
+					? value / 64
+					: name.endsWith('.weight')
+						? 1 + value / 120
+						: value / 240,
+		)
+		return {
+			name,
+			dimensions,
+			format,
+			bytes:
+				format === 'F32'
+					? new Uint8Array(Float32Array.from(scaled).buffer)
+					: encodeFixtureValues(scaled, format),
+		}
+	})
+	const offsets = parts.map((_, index) =>
+		parts
+			.slice(0, index)
+			.reduce((total, part) => alignOffset(total + part.bytes.length, GGUF_ALIGNMENT), 0),
+	)
+	const data = new Uint8Array(
+		alignOffset((offsets.at(-1) ?? 0) + (parts.at(-1)?.bytes.length ?? 0), GGUF_ALIGNMENT),
+	)
+	parts.forEach((part, index) => data.set(part.bytes, offsets[index] ?? 0))
+	return buildGGUF(
+		metadata,
+		parts.map((part, index): GGUFTensor => ({
+			name: part.name,
+			dimensions: part.dimensions,
+			format: part.format,
+			offset: offsets[index] ?? 0,
+		})),
+		data,
+	)
+}
+
+/**
+ * Builds a prepared image of a token grid for a projector: its sides `patch * merge` pixels a token,
+ * and its three planes from `buildFixtureValues`, in [-1, 1].
+ *
+ * @param projector - The projector the image is prepared for
+ * @param columns - The tokens across
+ * @param rows - The tokens down
+ * @param seed - The fixture index the values come from
+ * @returns The image
+ */
+export function buildTinyImage(
+	projector: Projector,
+	columns: number,
+	rows: number,
+	seed = 7,
+): ImageTensor {
+	const side = projector.patch * projector.merge
+	const grid: ImageGrid = { width: columns * side, height: rows * side, columns, rows }
+	return {
+		grid,
+		values: Float32Array.from(
+			buildFixtureValues(seed, 3 * grid.width * grid.height),
+			(value) => value / 30,
+		),
+	}
+}
+
+/**
+ * Reads one tensor of a projector file by name, widened to 32-bit floats.
+ *
+ * @param bytes - The whole file
+ * @param header - The file's header
+ * @param name - The tensor's name
+ * @returns The tensor's values
+ */
+export function readProjectorTensor(
+	bytes: Uint8Array,
+	header: GGUFHeader,
+	name: string,
+): Float32Array<ArrayBuffer> {
+	const tensor = requireValue(
+		header.tensors.find((entry) => entry.name === name),
+		`the tensor ${name}`,
+	)
+	const start = header.offset + tensor.offset
+	return widenTensor(bytes.slice(start, start + computeTensorBytes(tensor)), tensor.format)
+}
+
+/**
+ * Multiplies rows by a `[rows, columns]` matrix and adds its bias, each dot product summed in double
+ * precision in column order and rounded, then the bias added in single precision.
+ *
+ * @param matrix - The matrix, row-major
+ * @param bias - The bias of each output, or undefined for none
+ * @param input - The input rows, end to end
+ * @param columns - The width of one input row
+ * @returns The output rows, end to end
+ */
+export function multiplyReferenceRows(
+	matrix: Float32Array,
+	bias: Float32Array | undefined,
+	input: Float32Array,
+	columns: number,
+): Float32Array<ArrayBuffer> {
+	const outputs = matrix.length / columns
+	return Float32Array.from({ length: (input.length / columns) * outputs }, (_, at) => {
+		const row = Math.floor(at / outputs)
+		const output = at - row * outputs
+		let sum = 0
+		for (let column = 0; column < columns; column += 1) {
+			sum += (matrix[output * columns + column] ?? 0) * (input[row * columns + column] ?? 0)
+		}
+		return Math.fround(sum) + (bias?.[output] ?? 0)
+	})
+}
+
+/**
+ * Layer-normalizes rows in single precision as llama.cpp's scalar `ggml_norm` does, then multiplies
+ * by a gain and adds a bias.
+ *
+ * @param rows - The rows, end to end
+ * @param gain - The gains
+ * @param bias - The biases
+ * @param epsilon - The normalization's epsilon
+ * @returns The normalized rows
+ */
+export function normalizeReferenceRows(
+	rows: Float32Array,
+	gain: Float32Array,
+	bias: Float32Array,
+	epsilon: number,
+): Float32Array<ArrayBuffer> {
+	const width = gain.length
+	const count = rows.length / width
+	const scales = Array.from({ length: count }, (_, row) => {
+		const slice = rows.subarray(row * width, (row + 1) * width)
+		const mean = Math.fround(Math.fround(slice.reduce((total, value) => total + value, 0)) / width)
+		const variance = Math.fround(
+			slice.reduce((total, value) => total + Math.fround(Math.fround(value - mean) ** 2), 0) /
+				width,
+		)
+		return [mean, Math.fround(1 / Math.fround(Math.sqrt(Math.fround(variance + epsilon))))] as const
+	})
+	return Float32Array.from(rows, (value, at) => {
+		const row = Math.floor(at / width)
+		const lane = at - row * width
+		const [mean = 0, scale = 0] = scales[row] ?? []
+		return (
+			Math.fround(Math.fround(Math.fround(value - mean) * scale) * (gain[lane] ?? 0)) +
+			(bias[lane] ?? 0)
+		)
+	})
+}
+
+/**
+ * Computes the tanh GELU of a value through llama.cpp's half-precision table: the value rounded to
+ * half precision, the formula in single precision, and the result rounded to half precision.
+ *
+ * @param value - The value
+ * @returns The GELU
+ */
+export function computeReferenceGELU(value: number): number {
+	if (value <= -10) return 0
+	if (value >= 10) return value
+	const x = roundHalf(value)
+	const cube = Math.fround(Math.fround(Math.fround(0.044715) * x) * x)
+	const argument = Math.fround(
+		Math.fround(Math.fround(Math.sqrt(2 / Math.PI)) * x) * Math.fround(1 + cube),
+	)
+	return roundHalf(
+		Math.fround(Math.fround(0.5 * x) * Math.fround(1 + Math.fround(Math.tanh(argument)))),
+	)
+}
+
+/**
+ * Computes a prepared image's embedding rows on a projector file from an independent reference
+ * forward: the patch convolution in raster order, the merged order by sorting, the bias and the
+ * position table resized bilinearly with aligned corners, each block's layer normalization, fused
+ * projection, two-axis rotary, unmasked attention, residual sums, and GELU feed-forward, the final
+ * normalization, and the merger. It reads every tensor from the file by name and holds no memory.
+ *
+ * @param bytes - The whole projector file
+ * @param image - The prepared image
+ * @param strict - If `true`, exponentiates through `exponentiate`; if `false`, through `Math.exp`
+ * @returns The embedding rows, one per token in raster order of the token grid
+ */
+export function computeEncoderReference(
+	bytes: Uint8Array,
+	image: ImageTensor,
+	strict: boolean,
+): Float32Array<ArrayBuffer> {
+	const header = readGGUFHeader(bytes)
+	const { dimension, heads, layers, patch, merge, size, epsilon } = readProjector(header.metadata)
+	const head = dimension / heads
+	const { width: pixels, height } = image.grid
+	const columns = pixels / patch
+	const rows = height / patch
+	const count = columns * rows
+	const side = size / patch
+	const kernels = [
+		readProjectorTensor(bytes, header, 'v.patch_embd.weight'),
+		readProjectorTensor(bytes, header, 'v.patch_embd.weight.1'),
+	]
+	const span = 3 * patch * patch
+	const order = Array.from({ length: count }, (_, raster) => raster).toSorted(
+		(left, right) =>
+			computeReferenceSequence(left, columns, merge) -
+			computeReferenceSequence(right, columns, merge),
+	)
+	const bias = readProjectorTensor(bytes, header, 'v.patch_embd.bias')
+	const table = readProjectorTensor(bytes, header, 'v.position_embd.weight')
+	const across = Math.fround(columns > 1 ? (columns - 1) / (side - 1) : columns / side)
+	const down = Math.fround(rows > 1 ? (rows - 1) / (side - 1) : rows / side)
+	const embedded = Float32Array.from({ length: count * dimension }, (_, at) => {
+		const raster = order[Math.floor(at / dimension)] ?? 0
+		const lane = at % dimension
+		const y = Math.floor(raster / columns)
+		const x = raster - y * columns
+		const convolved = kernels.map((kernel) => {
+			let sum = 0
+			for (let item = 0; item < span; item += 1) {
+				const channel = Math.floor(item / (patch * patch))
+				const line = Math.floor((item % (patch * patch)) / patch)
+				const pixel = (item % (patch * patch)) % patch
+				sum +=
+					(kernel[lane * span + item] ?? 0) *
+					(image.values[
+						channel * pixels * height + (y * patch + line) * pixels + x * patch + pixel
+					] ?? 0)
+			}
+			return Math.fround(sum)
+		})
+		const shifted = Math.fround(
+			Math.fround((convolved[0] ?? 0) + (convolved[1] ?? 0)) + (bias[lane] ?? 0),
+		)
+		if (columns === side && rows === side) {
+			return shifted + (table[(y * side + x) * dimension + lane] ?? 0)
+		}
+		const sy = Math.fround(y / down)
+		const sx = Math.fround(x / across)
+		const y0 = Math.min(Math.floor(sy), side - 1)
+		const y1 = Math.min(Math.floor(sy) + 1, side - 1)
+		const x0 = Math.min(Math.floor(sx), side - 1)
+		const x1 = Math.min(Math.floor(sx) + 1, side - 1)
+		const dy = Math.min(Math.fround(sy - y0), 1)
+		const dx = Math.min(Math.fround(sx - x0), 1)
+		const pick = [
+			[y0, x0, Math.fround(1 - dx), Math.fround(1 - dy)],
+			[y0, x1, dx, Math.fround(1 - dy)],
+			[y1, x0, Math.fround(1 - dx), dy],
+			[y1, x1, dx, dy],
+		] as const
+		const blended = pick.reduce(
+			(total, [row, column, wx, wy]) =>
+				Math.fround(
+					total +
+						Math.fround(
+							Math.fround((table[(row * side + column) * dimension + lane] ?? 0) * wx) * wy,
+						),
+				),
+			0,
+		)
+		return shifted + blended
+	})
+	const coordinates = order.map((raster): readonly [number, number] => [
+		Math.floor(raster / columns),
+		raster % columns,
+	])
+	const final = Array.from(
+		{ length: layers },
+		(_, layer) => `v.blk.${layer}.`,
+	).reduce<Float32Array>((residual, prefix) => {
+		const normed = normalizeReferenceRows(
+			residual,
+			readProjectorTensor(bytes, header, `${prefix}ln1.weight`),
+			readProjectorTensor(bytes, header, `${prefix}ln1.bias`),
+			epsilon,
+		)
+		const projected = rotateReferenceRows(
+			multiplyReferenceRows(
+				readProjectorTensor(bytes, header, `${prefix}attn_qkv.weight`),
+				readProjectorTensor(bytes, header, `${prefix}attn_qkv.bias`),
+				normed,
+				dimension,
+			),
+			coordinates,
+			dimension,
+			head,
+		)
+		const mixed = addReferenceRows(
+			residual,
+			multiplyReferenceRows(
+				readProjectorTensor(bytes, header, `${prefix}attn_out.weight`),
+				readProjectorTensor(bytes, header, `${prefix}attn_out.bias`),
+				attendReferenceRows(projected, dimension, head, strict),
+				dimension,
+			),
+		)
+		const fed = normalizeReferenceRows(
+			mixed,
+			readProjectorTensor(bytes, header, `${prefix}ln2.weight`),
+			readProjectorTensor(bytes, header, `${prefix}ln2.bias`),
+			epsilon,
+		)
+		const up = multiplyReferenceRows(
+			readProjectorTensor(bytes, header, `${prefix}ffn_up.weight`),
+			readProjectorTensor(bytes, header, `${prefix}ffn_up.bias`),
+			fed,
+			dimension,
+		)
+		const lowered = multiplyReferenceRows(
+			readProjectorTensor(bytes, header, `${prefix}ffn_down.weight`),
+			readProjectorTensor(bytes, header, `${prefix}ffn_down.bias`),
+			Float32Array.from(up, computeReferenceGELU),
+			up.length / count,
+		)
+		return addReferenceRows(mixed, lowered)
+	}, embedded)
+	const merged = normalizeReferenceRows(
+		final,
+		readProjectorTensor(bytes, header, 'v.post_ln.weight'),
+		readProjectorTensor(bytes, header, 'v.post_ln.bias'),
+		epsilon,
+	)
+	const hidden = multiplyReferenceRows(
+		readProjectorTensor(bytes, header, 'mm.0.weight'),
+		readProjectorTensor(bytes, header, 'mm.0.bias'),
+		merged,
+		merge * merge * dimension,
+	)
+	return multiplyReferenceRows(
+		readProjectorTensor(bytes, header, 'mm.2.weight'),
+		readProjectorTensor(bytes, header, 'mm.2.bias'),
+		Float32Array.from(hidden, computeReferenceGELU),
+		merge * merge * dimension,
+	)
+}
+
+/**
+ * Computes the position a patch takes in the merged order from its raster index: token row, token
+ * column, row within the token, column within the token.
+ *
+ * @param raster - The patch's index in raster order
+ * @param columns - The patches across
+ * @param merge - The side, in patches, of one token's square
+ * @returns The patch's position
+ */
+export function computeReferenceSequence(raster: number, columns: number, merge: number): number {
+	const y = Math.floor(raster / columns)
+	const x = raster - y * columns
+	return (
+		(Math.floor(y / merge) * (columns / merge) + Math.floor(x / merge)) * merge * merge +
+		(y % merge) * merge +
+		(x % merge)
+	)
+}
+
+/**
+ * Turns the query and key heads of fused rows by the two-axis rotary: a pair in the first quarter of
+ * a head by the patch's row, the rest by its column, each angle stepped by `10000^(-4 / head)` in
+ * single precision from the first pair of its quarter.
+ *
+ * @param values - The fused query, key, and value rows, end to end
+ * @param coordinates - Each row's patch row and column
+ * @param dimension - The width of each of the queries, the keys, and the values
+ * @param head - The width of one head
+ * @returns The turned rows
+ */
+export function rotateReferenceRows(
+	values: Float32Array,
+	coordinates: ReadonlyArray<readonly [row: number, column: number]>,
+	dimension: number,
+	head: number,
+): Float32Array<ArrayBuffer> {
+	const scale = Math.fround(10_000 ** Math.fround(-4 / head))
+	return Float32Array.from(values, (value, at) => {
+		const position = Math.floor(at / (3 * dimension))
+		const lane = at % (3 * dimension)
+		if (lane >= 2 * dimension) return value
+		const [row = 0, column = 0] = coordinates[position] ?? []
+		const within = lane % head
+		const pair = within % (head / 2)
+		const angle = Array.from({ length: pair % (head / 4) }).reduce<number>(
+			(theta) => Math.fround(theta * scale),
+			pair < head / 4 ? row : column,
+		)
+		const cosine = Math.fround(Math.cos(angle))
+		const sine = Math.fround(Math.sin(angle))
+		const base = at - within
+		const a = values[base + pair] ?? 0
+		const b = values[base + pair + head / 2] ?? 0
+		return within < head / 2
+			? Math.fround(a * cosine) - Math.fround(b * sine)
+			: Math.fround(a * sine) + Math.fround(b * cosine)
+	})
+}
+
+/**
+ * Attends every patch's heads over every patch, unmasked, in double precision: the scores scaled by
+ * `1 / √head`, the weights exponentiated from the peak, and each output the weighted sum over the
+ * mass.
+ *
+ * @param projected - The fused query, key, and value rows, end to end
+ * @param dimension - The width of each of the queries, the keys, and the values
+ * @param head - The width of one head
+ * @param strict - If `true`, exponentiates through `exponentiate`; if `false`, through `Math.exp`
+ * @returns The attention output rows
+ */
+export function attendReferenceRows(
+	projected: Float32Array,
+	dimension: number,
+	head: number,
+	strict: boolean,
+): Float32Array<ArrayBuffer> {
+	const count = projected.length / (3 * dimension)
+	return Float32Array.from({ length: count * dimension }, (_, at) => {
+		const position = Math.floor(at / dimension)
+		const index = Math.floor((at % dimension) / head)
+		const lane = at % head
+		const query = projected.subarray(
+			position * 3 * dimension + index * head,
+			position * 3 * dimension + (index + 1) * head,
+		)
+		const scores = Array.from(
+			{ length: count },
+			(_unused, other) =>
+				query.reduce(
+					(sum, value, element) =>
+						sum +
+						value * (projected[other * 3 * dimension + dimension + index * head + element] ?? 0),
+					0,
+				) *
+				(1 / Math.sqrt(head)),
+		)
+		const peak = Math.max(...scores)
+		const weights = scores.map((score) =>
+			strict ? exponentiate(score - peak) : Math.exp(score - peak),
+		)
+		const mass = weights.reduce((total, weight) => total + weight, 0)
+		return (
+			weights.reduce(
+				(sum, weight, other) =>
+					sum +
+					weight * (projected[other * 3 * dimension + 2 * dimension + index * head + lane] ?? 0),
+				0,
+			) / mass
+		)
+	})
+}
+
+/**
+ * Adds two runs of rows element by element, in single precision.
+ *
+ * @param left - The first rows
+ * @param right - The rows added to them
+ * @returns The sums
+ */
+export function addReferenceRows(
+	left: Float32Array,
+	right: Float32Array,
+): Float32Array<ArrayBuffer> {
+	return Float32Array.from(left, (value, at) => value + (right[at] ?? 0))
+}
+
+/**
+ * Creates the options an encoder constructs over, from a projector file's bytes: its weights written
+ * into an unshared memory sized for the limit, that layout, a serial executor started in the strict
+ * mode on a vision context with no compiled module, so it runs the TypeScript kernels, and the file's
+ * digest.
+ *
+ * @param bytes - The projector file's bytes
+ * @param limit - The most image tokens one encode reads
+ * @returns The options, whose executor has started
+ */
+export async function createEncoderOptions(
+	bytes: Uint8Array<ArrayBuffer>,
+	limit: number,
+): Promise<EncoderOptions> {
+	const header = readGGUFHeader(bytes)
+	const projector = readProjector(header.metadata)
+	const weights = computeProjectorLayout(projector, limit, header.tensors)
+	const pages = Math.ceil(weights.length / MEMORY_PAGE)
+	const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+	writeProjectorWeights(memory, bytes, header, weights)
+	const context: VisionContext = { memory, strict: true, projector, limit }
+	const executor = createSerialExecutor()
+	await executor.start(context)
+	return { context, weights, executor, digest: await digestBytes(bytes) }
+}
+
+/**
+ * Reads an encoder and a backbone, each on its own thread executor over its own memory and its own
+ * host's workers, in one process: each alone, then both alive with their calls interleaved.
+ *
+ * @remarks
+ * Each executor runs on a host of two workers in the strict mode with its compiled kernel. The
+ * encoder reads `TINY_PROJECTORS`' narrow projector on its resized grid, and the backbone the tiny
+ * decoder. It returns whether the interleaved embedding's rows and digest equal the lone encoder's,
+ * whether the interleaved logits equal the lone backbone's bits, whether a second image read between
+ * them differs from the first, and the interleaved rows' relative error against the reference forward.
+ *
+ * @param host - Creates a thread host on the host under test
+ * @returns The four readings, in that order
+ */
+export async function buildPairReadings(
+	host: ThreadHostFunction,
+): Promise<readonly [boolean, boolean, boolean, number]> {
+	const [tiny] = TINY_PROJECTORS
+	const { projector, grids, limit } = requireValue(tiny, 'a tiny projector')
+	const [, [columns = 1, rows = 1] = []] = grids
+	const bytes = buildTinyProjector(projector)
+	const image = buildTinyImage(projector, columns, rows)
+	const other = buildTinyImage(projector, columns, rows, 11)
+	const base = buildTinyBase()
+	const tokens = [72, 101, 108, 108, 111]
+	const encoderInput = { strict: true, limit }
+	const backboneInput = { strict: true, limit: 16 }
+	const lone = await createEncoder(new MemorySource(bytes), {
+		...encoderInput,
+		executor: createThreadExecutor(host({ size: 2 })),
+	})
+	const alone = await lone.encode(image).finally(async () => lone.destroy())
+	const single = await createBackbone(new MemorySource(base), {
+		...backboneInput,
+		executor: createThreadExecutor(host({ size: 2 })),
+	})
+	const logits = await single.predict(tokens).finally(async () => single.destroy())
+	const encoder = await createEncoder(new MemorySource(bytes), {
+		...encoderInput,
+		executor: createThreadExecutor(host({ size: 2 })),
+	})
+	const backbone = await createBackbone(new MemorySource(base), {
+		...backboneInput,
+		executor: createThreadExecutor(host({ size: 2 })),
+	})
+	try {
+		const [embedding, predicted, second] = await Promise.all([
+			encoder.encode(image),
+			backbone.predict(tokens),
+			encoder.encode(other),
+		])
+		return [
+			matchesBits(embedding.values, alone.values) && embedding.digest === alone.digest,
+			matchesBits(predicted, logits),
+			!matchesBits(second.values, embedding.values),
+			computeRelativeError(computeEncoderReference(bytes, image, true), embedding.values),
+		]
+	} finally {
+		await encoder.destroy()
+		await backbone.destroy()
+	}
+}
+
 /**
  * Creates the options a backbone constructs over, from a base file's bytes, as a consumer that skips
  * `createBackbone` derives them: the base's weights written into an unshared memory sized for the
@@ -5959,7 +6747,11 @@ export function scanSlowMeasures(
 	return SPEED_MEASURES.filter((measure) => !held[measure])
 }
 
-/** Records one generation that ran to its end: its prompt, the tokens it yielded, and its reason. */
+/**
+ * Records one generation that ran to its end: its prompt's token ids, the tokens it yielded, and its
+ * reason. The prompt leaves its image embeddings out, as a decode of it and the presence penalty read
+ * it.
+ */
 export type GenerationRecord = [
 	prompt: readonly number[],
 	tokens: readonly number[],
@@ -5975,16 +6767,17 @@ export interface RecordingBackbone {
 }
 
 /**
- * Yields a generation's tokens unchanged and, when it ends, records its prompt, its tokens, and its
- * reason. A generation that throws or that its consumer returns early is not recorded.
+ * Yields a generation's tokens unchanged and, when it ends, records its prompt's token ids, its
+ * tokens, and its reason. A generation that throws or that its consumer returns early is not
+ * recorded.
  *
- * @param prompt - The prompt the generation runs after
+ * @param prompt - The prompt the generation runs after, its token ids and image embeddings
  * @param generation - The generation
  * @param recorder - The recorder the ended generation goes to
  * @returns A generator of the same tokens, returning the same result
  */
 export async function* recordGeneration(
-	prompt: readonly number[],
+	prompt: readonly SequenceEntry[],
 	generation: AsyncGenerator<number, GenerationResult>,
 	recorder: RecorderInterface<GenerationRecord>,
 ): AsyncGenerator<number, GenerationResult> {
@@ -5992,7 +6785,11 @@ export async function* recordGeneration(
 	for (;;) {
 		const step = await generation.next()
 		if (step.done === true) {
-			recorder.handler([...prompt], [...tokens], step.value.reason)
+			recorder.handler(
+				prompt.filter((entry) => typeof entry === 'number'),
+				[...tokens],
+				step.value.reason,
+			)
 			return step.value
 		}
 		tokens.push(step.value)
@@ -6028,9 +6825,9 @@ export function createRecordingBackbone(inner: BackboneInterface): RecordingBack
 				return inner.limit
 			},
 			embed: async (tokens, depth, signal) => inner.embed(tokens, depth, signal),
-			predict: async (tokens, signal) => inner.predict(tokens, signal),
-			generate: (tokens, options, signal) =>
-				recordGeneration(tokens, inner.generate(tokens, options, signal), generations),
+			predict: async (sequence, signal) => inner.predict(sequence, signal),
+			generate: (prompt, options, signal) =>
+				recordGeneration(prompt, inner.generate(prompt, options, signal), generations),
 			destroy: async () => inner.destroy(),
 		},
 	}
@@ -7843,4 +8640,1313 @@ export async function collectProviderStream(
 		if (step.done === true) return [deltas, step.value]
 		deltas.push(step.value)
 	}
+}
+
+/**
+ * Lists the SHA-256 examples of NIST's FIPS 180-2 and its published test vectors: each message as a
+ * text repeated a count of times, and its digest. The 448-bit and 896-bit messages end one block
+ * short of and past the padding boundary.
+ */
+export const SHA256_VECTORS: ReadonlyArray<
+	readonly [text: string, repeat: number, digest: string]
+> = Object.freeze([
+	['', 1, 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'],
+	['abc', 1, 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'],
+	[
+		'abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq',
+		1,
+		'248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1',
+	],
+	[
+		'abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu',
+		1,
+		'cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1',
+	],
+	['a', 1_000_000, 'cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0'],
+])
+
+/**
+ * Holds the rotary sections the image-reading tiny hybrid base declares: its 4 rotary pairs turn by
+ * time, row, column, and time, as `computeRotaryAxes` assigns them.
+ */
+export const ROTARY_HYBRID_SECTIONS: readonly number[] = Object.freeze([2, 1, 1, 0])
+
+/**
+ * Builds the tiny hybrid base with `ROTARY_HYBRID_SECTIONS` as its `qwen35.rope.dimension_sections`,
+ * so its backbone reads image rows: the bytes of `buildTinyHybridBase` but that one metadata entry.
+ *
+ * @param seed - The seed; default: 13
+ * @returns The file's bytes
+ */
+export function buildRotaryHybridBase(seed = 13): Uint8Array<ArrayBuffer> {
+	return buildTinyHybridBase(seed, TINY_HYBRID_ARCHITECTURE.vocabulary, [
+		[
+			'qwen35.rope.dimension_sections',
+			{ encoding: 'array', element: 'int32', value: ROTARY_HYBRID_SECTIONS },
+		],
+	])
+}
+
+/**
+ * Rotates rows of attention heads by a three-axis position, as llama.cpp's multi-axis rotary turns a
+ * head that pairs element `j` with element `j + rotary / 2`: pair `j` turns by the value of axis
+ * `axes[j]` over `theta ** (2j / rotary)` radians, an axis past the position's three by 0, in double
+ * precision, and the elements past `rotary` stay as they are.
+ *
+ * @param rows - The unrotated heads, `head` elements each
+ * @param position - The time, row, and column values
+ * @param axes - The axis of each rotary pair, `rotary / 2` of them
+ * @param architecture - The decoder's shape, whose `head`, `rotary`, and `theta` it reads
+ * @returns The rotated heads
+ */
+export function rotateRotaryReference(
+	rows: Float32Array,
+	position: readonly number[],
+	axes: readonly number[],
+	architecture: Architecture,
+): Float32Array<ArrayBuffer> {
+	const { head, rotary, theta } = architecture
+	const half = rotary / 2
+	return Float32Array.from(rows, (element, index) => {
+		const lane = index % head
+		const pair = lane % half
+		const start = index - lane
+		const angle = (position[axes[pair] ?? 3] ?? 0) / theta ** ((2 * pair) / rotary)
+		const first = rows[start + pair] ?? 0
+		const second = rows[start + pair + half] ?? 0
+		if (lane >= rotary) return element
+		return lane < half
+			? first * Math.cos(angle) - second * Math.sin(angle)
+			: second * Math.cos(angle) + first * Math.sin(angle)
+	})
+}
+
+/**
+ * Builds an image embedding of a grid's rows for a backbone of a given width: values drawn from a
+ * seed, and the digest of their bytes.
+ *
+ * @param columns - The tokens across
+ * @param rows - The tokens down
+ * @param dimension - The width of each row
+ * @param seed - The seed of the values
+ * @returns The embedding, whose grid's pixel size is 16 pixels per token
+ */
+export async function buildSequenceImage(
+	columns: number,
+	rows: number,
+	dimension: number,
+	seed: number,
+): Promise<ImageEmbedding> {
+	const random = seededRandom(seed)
+	const values = Float32Array.from({ length: columns * rows * dimension }, () => random() - 0.5)
+	return {
+		grid: { width: 16 * columns, height: 16 * rows, columns, rows },
+		values,
+		digest: await digestBytes(new Uint8Array(values.buffer)),
+	}
+}
+
+/**
+ * Builds the sequence the round digest reads on the tiny hybrid base: a token, a 2 × 2 image, and two
+ * tokens.
+ *
+ * @returns The sequence
+ */
+export async function buildRoundSequence(): Promise<readonly SequenceEntry[]> {
+	const image = await buildSequenceImage(2, 2, TINY_HYBRID_ARCHITECTURE.dimension, 3)
+	return Object.freeze([72, image, 101, 108])
+}
+
+/**
+ * Creates the options `createBackboneOptions` creates, over a memory that also holds the
+ * `computeRoundLayout` region after the weights, so the backbone and its mixers run rounds: the same
+ * bytes copied into the larger memory, and a serial executor started on it in the strict mode.
+ *
+ * @param base - The base file's bytes
+ * @param limit - The most tokens one forward reads
+ * @returns The options, whose executor has started
+ */
+export async function createRoundOptions(
+	base: Uint8Array<ArrayBuffer>,
+	limit: number,
+): Promise<BackboneOptions> {
+	const options = await createBackboneOptions(base, limit)
+	await options.executor.destroy()
+	const { length } = computeRoundLayout(options.context.architecture, options.weights.length)
+	const pages = Math.ceil(length / MEMORY_PAGE)
+	const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+	new Uint8Array(memory.buffer).set(new Uint8Array(options.context.memory.buffer))
+	const context: ExecutorContext = { ...options.context, memory }
+	const executor = createSerialExecutor()
+	await executor.start(context)
+	return { ...options, context, executor }
+}
+
+/**
+ * Computes the digest of a verification round and its rollback on a base that reads images, through
+ * an executor: one backbone `createBackbone` loads in the strict mode verifies `buildRoundSequence`'s
+ * last two rows, then predicts a sequence that keeps one of them and replaces the other, which
+ * returns the delta blocks to the kept row. It digests the round's states and logits, the predict's
+ * logits, and the memory's cache region after that predict, end to end.
+ *
+ * @param base - The base file's bytes, as `buildRotaryHybridBase` builds them
+ * @param executor - The executor; default: a fresh serial executor
+ * @returns The digest
+ */
+export async function computeRoundDigest(
+	base: Uint8Array<ArrayBuffer>,
+	executor: ExecutorInterface = createSerialExecutor(),
+): Promise<Digest> {
+	const recording = createRecordingExecutor(executor)
+	const backbone = await createBackbone(new MemorySource(base), {
+		executor: recording.executor,
+		strict: true,
+		limit: TINY_HYBRID_LIMIT,
+	})
+	try {
+		const [{ memory, architecture, limit }] = requireValue(
+			recording.starts.calls[0],
+			'the context the backbone started its executor on',
+		)
+		const sequence = await buildRoundSequence()
+		const verify = requireValue(backbone.verify, 'a backbone that verifies')
+		const round = await verify.call(backbone, sequence, 2)
+		const logits = await backbone.predict([...sequence.slice(0, -1), 9])
+		const { cache, activations } = computeMemoryLayout(architecture, limit)
+		const region = new Uint8Array(memory.buffer).slice(4 * cache, 4 * activations)
+		const rows = [...round.states, ...round.logits, logits].map(
+			(row) => new Uint8Array(Float32Array.from(row).buffer),
+		)
+		return await digestBytes(joinBytes([...rows, region]))
+	} finally {
+		await backbone.destroy()
+	}
+}
+
+/**
+ * Holds the digest `computeRoundDigest` reads, recorded on 2026-11-28 on the serial executor in Node;
+ * Chromium reads it on the serial executor and on Web Workers.
+ */
+export const ROUND_DIGEST: Digest =
+	'c56f4f9b07edddb4327a5919c5f1d76728db50cb09877063ec21efdd3cef6d03'
+
+/**
+ * Lists how the tiny draft file draws the tensors of its joining stage and its shared head
+ * normalization, by suffix, as `TINY_HYBRID_DRAWS` lists the rest.
+ */
+export const DRAFTER_DRAWS: typeof TINY_HYBRID_DRAWS = Object.freeze({
+	'nextn.eh_proj.weight': ['normal', 0.25],
+	'nextn.enorm.weight': ['spread', 0.6, 1.4],
+	'nextn.hnorm.weight': ['spread', 0.6, 1.4],
+	'nextn.shared_head_norm.weight': ['spread', 0.7, 1.3],
+})
+
+/**
+ * Builds the tiny draft file: a `qwen35` draft block for the tiny hybrid base, as Ollama's draft
+ * files lay one out. Its metadata is the base's with a `block_count` of 5, a `nextn_predict_layers`
+ * of 1, and a fifth recurrent flag of `false`; it holds the embedding, a final gain the drafter never
+ * reads, and the 15 tensors of block 4, its matrices `Q8_0` and its gains `F32`, every value drawn
+ * from one seed as `TINY_HYBRID_DRAWS` and `DRAFTER_DRAWS` state.
+ *
+ * @param seed - The seed; default: 29
+ * @returns The file's bytes
+ */
+export function buildTinyDrafterFile(seed = 29): Uint8Array<ArrayBuffer> {
+	const { dimension, width, queries, groups, head, vocabulary } = TINY_HYBRID_ARCHITECTURE
+	const records = buildHybridTensors(
+		0,
+		{
+			'output_norm.weight': [dimension],
+			'token_embd.weight': [dimension, vocabulary],
+			'blk.4.attn_k.weight': [dimension, groups * head],
+			'blk.4.attn_k_norm.weight': [head],
+			'blk.4.attn_norm.weight': [dimension],
+			'blk.4.attn_output.weight': [queries * head, dimension],
+			'blk.4.attn_q.weight': [dimension, 2 * queries * head],
+			'blk.4.attn_q_norm.weight': [head],
+			'blk.4.attn_v.weight': [dimension, groups * head],
+			'blk.4.ffn_down.weight': [width, dimension],
+			'blk.4.ffn_gate.weight': [dimension, width],
+			'blk.4.ffn_up.weight': [dimension, width],
+			'blk.4.nextn.eh_proj.weight': [2 * dimension, dimension],
+			'blk.4.nextn.enorm.weight': [dimension],
+			'blk.4.nextn.hnorm.weight': [dimension],
+			'blk.4.nextn.shared_head_norm.weight': [dimension],
+			'blk.4.post_attention_norm.weight': [dimension],
+		},
+		{},
+		{},
+		'Q8_0',
+	)
+	const random = seededRandom(seed)
+	const data = joinBytes(
+		records.map((record, index) => {
+			const suffix = record.name.replace(/^blk\.\d+\./u, '')
+			const draw = requireValue(
+				DRAFTER_DRAWS[suffix] ?? TINY_HYBRID_DRAWS[suffix],
+				`a draw for ${suffix}`,
+			)
+			const drawn = drawHybridValues(random, computeElements(record.dimensions), draw)
+			const bytes =
+				record.format === 'Q8_0' ? encodeQ8_0Values(drawn) : new Uint8Array(drawn.buffer)
+			const next = records[index + 1]
+			const end = next === undefined ? bytes.length : next.offset - record.offset
+			return joinBytes([bytes, new Uint8Array(end - bytes.length)])
+		}),
+	)
+	const metadata = new Map<string, GGUFValue>([
+		...readGGUFHeader(buildTinyHybridBase()).metadata,
+		['qwen35.block_count', { encoding: 'uint32', value: 5 }],
+		['qwen35.nextn_predict_layers', { encoding: 'uint32', value: 1 }],
+		[
+			'qwen35.attention.recurrent_layers',
+			{ encoding: 'array', element: 'bool', value: [true, true, true, false, false] },
+		],
+	])
+	return buildGGUF(metadata, records, data)
+}
+
+/**
+ * Computes the last row of an independent reference forward of a draft file's block from position 0:
+ * each row's embedding and state RMS-normalized by the joining gains, the joining matrix, the
+ * attention block as `computeHybridLogits` runs one, the shared head normalization of the last row,
+ * and the embedding's logits. It holds no cache and reads every tensor from the file by name.
+ *
+ * @param draft - The whole draft file
+ * @param tokens - Each row's token
+ * @param states - Each row's state, one per token
+ * @param strict - If `true`, exponentiates through `exponentiate`; if `false`, through `Math.exp`
+ * @returns The last row's logits and its state after the shared head normalization
+ */
+export function computeDrafterRow(
+	draft: Uint8Array,
+	tokens: readonly number[],
+	states: readonly Float32Array[],
+	strict: boolean,
+): { readonly logits: Float32Array; readonly state: Float32Array } {
+	const header = readGGUFHeader(draft)
+	const architecture = readArchitecture(header.metadata)
+	const { dimension, epsilon, layers } = architecture
+	const prefix = `blk.${layers}.`
+	const embedding = readHybridTensor(draft, header, 'token_embd.weight')
+	const line = (dimension / 32) * 34
+	const embedded = normalizeHybridRows(
+		Float32Array.from(
+			tokens.flatMap((token) =>
+				Array.from(widenTensor(embedding.bytes.subarray(token * line, (token + 1) * line), 'Q8_0')),
+			),
+		),
+		readHybridVector(draft, header, `${prefix}nextn.enorm.weight`),
+		epsilon,
+	)
+	const carried = normalizeHybridRows(
+		Float32Array.from(states.flatMap((state) => Array.from(state))),
+		readHybridVector(draft, header, `${prefix}nextn.hnorm.weight`),
+		epsilon,
+	)
+	const joined = Float32Array.from({ length: 2 * tokens.length * dimension }, (_, at) => {
+		const row = Math.floor(at / (2 * dimension))
+		const lane = at - 2 * row * dimension
+		return lane < dimension
+			? (embedded[row * dimension + lane] ?? Number.NaN)
+			: (carried[row * dimension + lane - dimension] ?? Number.NaN)
+	})
+	const rows = multiplyHybridRows(
+		readHybridTensor(draft, header, `${prefix}nextn.eh_proj.weight`),
+		joined,
+	)
+	const mixed = mixHybridAttention(
+		draft,
+		header,
+		layers,
+		normalizeHybridRows(
+			rows,
+			readHybridVector(draft, header, `${prefix}attn_norm.weight`),
+			epsilon,
+		),
+		strict,
+	)
+	const added = Float32Array.from(rows, (value, at) => value + (mixed[at] ?? Number.NaN))
+	const fed = normalizeHybridRows(
+		added,
+		readHybridVector(draft, header, `${prefix}post_attention_norm.weight`),
+		epsilon,
+	)
+	const product = gateHybridRows(
+		multiplyHybridRows(readHybridTensor(draft, header, `${prefix}ffn_gate.weight`), fed),
+		multiplyHybridRows(readHybridTensor(draft, header, `${prefix}ffn_up.weight`), fed),
+		strict,
+	)
+	const down = multiplyHybridRows(
+		readHybridTensor(draft, header, `${prefix}ffn_down.weight`),
+		product,
+	)
+	const final = Float32Array.from(added, (value, at) => value + (down[at] ?? Number.NaN))
+	const state = normalizeHybridRows(
+		final.subarray(final.length - dimension),
+		readHybridVector(draft, header, `${prefix}nextn.shared_head_norm.weight`),
+		epsilon,
+	)
+	return { logits: multiplyHybridRows(embedding, state), state }
+}
+
+/**
+ * Computes a draft file's greedy proposals from an independent reference forward: the target's
+ * tokens, each row paired with the state of the row before it and row 0 with zeros, then each
+ * proposal, the top token of the last row's logits, fed with the reference's own state, `count`
+ * times, every row rerun from position 0.
+ *
+ * @param draft - The whole draft file
+ * @param tokens - The target's tokens
+ * @param states - The target's state at each position of `tokens` but the last
+ * @param count - The number of proposals
+ * @param strict - If `true`, exponentiates through `exponentiate`; if `false`, through `Math.exp`
+ * @returns The proposals, in order
+ */
+export function computeDrafterReference(
+	draft: Uint8Array,
+	tokens: readonly number[],
+	states: readonly Float32Array[],
+	count: number,
+	strict: boolean,
+): readonly number[] {
+	const zeros = new Float32Array(TINY_HYBRID_ARCHITECTURE.dimension)
+	const start: readonly [readonly number[], readonly Float32Array[], readonly number[]] = [
+		tokens,
+		[zeros, ...states],
+		[],
+	]
+	const [, , proposals] = Array.from({ length: count }).reduce<typeof start>(
+		([fed, paired, made]) => {
+			const { logits, state } = computeDrafterRow(draft, fed, paired, strict)
+			const token = computeTopK(logits, 1)[0] ?? -1
+			return [
+				[...fed, token],
+				[...paired, state],
+				[...made, token],
+			]
+		},
+		start,
+	)
+	return proposals
+}
+
+/**
+ * Builds a state row for each of a count of positions, `dimension` values drawn from a seed, as inert
+ * target states a drafter's proofs feed it.
+ *
+ * @param count - The number of rows
+ * @param dimension - The width of each row
+ * @param seed - The seed
+ * @returns The rows
+ */
+export function buildDrafterStates(
+	count: number,
+	dimension: number,
+	seed: number,
+): readonly Float32Array[] {
+	const random = seededRandom(seed)
+	return Array.from({ length: count }, () =>
+		Float32Array.from({ length: dimension }, () => 2 * random() - 1),
+	)
+}
+
+/** Holds a scripted drafter and the recorder of the tokens and the state count of each proposal. */
+export interface ScriptedDrafter {
+	/** Holds the drafter. */
+	readonly drafter: DrafterInterface
+	/** Records each `propose` call's tokens and the number of states it was given. */
+	readonly proposals: RecorderInterface<readonly [tokens: readonly number[], states: number]>
+}
+
+/**
+ * Creates a drafter that proposes from a script: the `count` ids of `script` after the tokens it is
+ * given, fewer where the script ends. It implements `DrafterInterface` minimally, to drive a
+ * generation's accept loop at a chosen acceptance; given a generation's own continuation, every
+ * proposal holds.
+ *
+ * @param base - The digest of the base file it proposes for
+ * @param count - The number of tokens each proposal holds
+ * @param script - The sequence the proposals read from, prompt first
+ * @returns The drafter and its recorder
+ */
+export function createScriptedDrafter(
+	base: Digest,
+	count: number,
+	script: readonly number[],
+): ScriptedDrafter {
+	const proposals = createRecorder<readonly [tokens: readonly number[], states: number]>()
+	return {
+		proposals,
+		drafter: {
+			digest: base,
+			base,
+			count,
+			propose: async (tokens, states) => {
+				proposals.handler([...tokens], states.length)
+				return script.slice(tokens.length, tokens.length + count)
+			},
+			destroy: async () => undefined,
+		},
+	}
+}
+
+/**
+ * Generates greedily on the tiny hybrid base in the strict mode with the tiny draft file's drafter,
+ * from `DRAFTER_PROMPT` until the limit fills, at each of 1, 2, and 4 proposals a step.
+ *
+ * @param executor - Creates the executor of the backbone and of each drafter; default: serial ones
+ * @returns Each run's tokens and result, in the order of the counts
+ */
+export async function computeDrafterGenerations(
+	executor: () => ExecutorInterface = createSerialExecutor,
+): Promise<ReadonlyArray<readonly [tokens: readonly number[], result: GenerationResult]>> {
+	const draft = buildTinyDrafterFile()
+	const backbone = await createBackbone(new MemorySource(buildTinyHybridBase()), {
+		executor: executor(),
+		strict: true,
+		limit: TINY_HYBRID_LIMIT,
+	})
+	try {
+		const runs: Array<readonly [readonly number[], GenerationResult]> = []
+		for (const count of [1, 2, 4]) {
+			const drafter = await createDrafter(new MemorySource(draft), {
+				backbone,
+				executor: executor(),
+				count,
+			})
+			try {
+				runs.push(await collectDrafterGeneration(backbone.generate(DRAFTER_PROMPT, { drafter })))
+			} finally {
+				await drafter.destroy()
+			}
+		}
+		return runs
+	} finally {
+		await backbone.destroy()
+	}
+}
+
+/** Holds the prompt the committed drafter generations read on the tiny hybrid base. */
+export const DRAFTER_PROMPT: readonly number[] = Object.freeze([72, 101, 108, 108, 111])
+
+/**
+ * Holds what `computeDrafterGenerations` reads at 1, 2, and 4 proposals a step, recorded on
+ * 2026-11-29 on the serial executor in Node: each run yields the greedy tokens a generation without
+ * the drafter yields from `DRAFTER_PROMPT`, and the tiny draft file's random block keeps none of its
+ * proposals.
+ */
+export const DRAFTER_GENERATIONS: ReadonlyArray<
+	readonly [tokens: readonly number[], result: GenerationResult]
+> = Object.freeze(
+	[17, 33, 61].map((generated) =>
+		Object.freeze([
+			Object.freeze([
+				178, 128, 68, 212, 99, 183, 100, 145, 201, 147, 114, 90, 253, 61, 166, 250, 27, 51, 60,
+			]),
+			Object.freeze({ reason: 'context', drafter: Object.freeze({ accepted: 0, generated }) }),
+		] as const),
+	),
+)
+
+/**
+ * Collects a generation's tokens and the result it returns.
+ *
+ * @param generation - The generation
+ * @returns The tokens it yielded and its result
+ */
+export async function collectDrafterGeneration(
+	generation: AsyncGenerator<number, GenerationResult>,
+): Promise<readonly [tokens: readonly number[], result: GenerationResult]> {
+	const tokens: number[] = []
+	for (;;) {
+		const step = await generation.next()
+		if (step.done) return [tokens, step.value]
+		tokens.push(step.value)
+	}
+}
+
+/**
+ * Holds the text Ollama 0.40.19's `qwen3.5` renderer writes after the last tool definition, copied
+ * byte for byte from `qwen35ToolPostamble` in `model/renderers/qwen35.go`, lines 19 to 43, as data the
+ * render cases compose their expectations from.
+ */
+export const QWEN35_EXPECTED_POSTAMBLE = [
+	'',
+	'</tools>',
+	'',
+	'If you choose to call a function ONLY reply in the following format with NO suffix:',
+	'',
+	'<tool_call>',
+	'<function=example_function_name>',
+	'<parameter=example_parameter_1>',
+	'value_1',
+	'</parameter>',
+	'<parameter=example_parameter_2>',
+	'This is the value for the second parameter',
+	'that can span',
+	'multiple lines',
+	'</parameter>',
+	'</function>',
+	'</tool_call>',
+	'',
+	'<IMPORTANT>',
+	'Reminder:',
+	'- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags',
+	'- Required parameters MUST be specified',
+	'- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after',
+	'- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls',
+	'</IMPORTANT>',
+].join('\n')
+
+/**
+ * Lists U+001C to U+001F, the separators Go's `strings.TrimSpace` keeps and Jinja's `trim` strips,
+ * where the format's render and `QWEN35_CHAT_TEMPLATE`'s part.
+ */
+export const QWEN35_SEPARATORS: readonly string[] = Object.freeze(
+	[0x1c, 0x1d, 0x1e, 0x1f].map((code) => String.fromCodePoint(code)),
+)
+
+/**
+ * Holds the system turn's opening with tools, as `qwen35.go` line 235 writes it after `system` and a
+ * line break.
+ */
+export const QWEN35_EXPECTED_PREAMBLE =
+	'<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>'
+
+/**
+ * Holds the tools of Ollama's `qwen35_test.go` `qwen35WeatherUVTools`, lines 348 to 389, as
+ * `@orkestrel/ollama` sends them: `get_weather` and `get_uv`, each with a described string
+ * `location` it requires.
+ */
+export const QWEN35_WEATHER_TOOLS: NonNullable<ProviderRequest['tools']> = Object.freeze([
+	{
+		name: 'get_weather',
+		description: 'Get weather for a location',
+		parameters: {
+			type: 'object',
+			properties: { location: { type: 'string' } },
+			required: ['location'],
+		},
+	},
+	{
+		name: 'get_uv',
+		description: 'Get UV index for a location',
+		parameters: {
+			type: 'object',
+			properties: { location: { type: 'string' } },
+			required: ['location'],
+		},
+	},
+])
+
+/**
+ * Holds the tools of Ollama's `qwen35_test.go` `qwen35MathTools`, lines 293 to 346: `add` and
+ * `multiply`, each over two required integers.
+ */
+export const QWEN35_MATH_TOOLS: NonNullable<ProviderRequest['tools']> = Object.freeze([
+	{
+		name: 'add',
+		description: 'Add two numbers',
+		parameters: {
+			type: 'object',
+			properties: { a: { type: 'integer' }, b: { type: 'integer' } },
+			required: ['a', 'b'],
+		},
+	},
+	{
+		name: 'multiply',
+		description: 'Multiply two numbers',
+		parameters: {
+			type: 'object',
+			properties: { x: { type: 'integer' }, y: { type: 'integer' } },
+			required: ['x', 'y'],
+		},
+	},
+])
+
+/**
+ * Holds a tool whose definition reaches every rule of Go's tool marshalling: a description with
+ * `<`, `>`, and `&`, a property with an unmodeled `minimum`, an `anyOf` property with an `enum`, and
+ * an unmodeled `additionalProperties`, each written in its request order where Go writes another.
+ */
+export const QWEN35_REFUND_TOOL: NonNullable<ProviderRequest['tools']>[number] = Object.freeze({
+	name: 'refund',
+	description: 'Refund <order> & notify',
+	parameters: {
+		additionalProperties: false,
+		properties: {
+			order: { minimum: 1, description: 'The order', type: 'integer' },
+			mode: { enum: ['card', 'cash'], anyOf: [{ type: 'string' }, { type: 'null' }] },
+		},
+		required: ['order'],
+		type: 'object',
+	},
+})
+
+/**
+ * Holds `QWEN35_REFUND_TOOL` as Go's `json.Marshal` writes it with Ollama's added spaces: Go's field
+ * order, the unmodeled keys after the modeled ones in sorted order, and the HTML characters
+ * escaped, as read from `api/types.go` lines 313 to 616 and `model/renderers/json.go`.
+ */
+export const QWEN35_REFUND_JSON =
+	'{"type": "function", "function": {"name": "refund", "description": "Refund \\u003corder\\u003e \\u0026 notify", "parameters": {"type": "object", "required": ["order"], "properties": {"order": {"type": "integer", "description": "The order", "minimum": 1}, "mode": {"anyOf": [{"type": "string"}, {"type": "null"}], "enum": ["card", "cash"]}}, "additionalProperties": false}}}'
+
+/**
+ * Holds `QWEN35_REFUND_TOOL` as JavaScript's `JSON.stringify` orders it with the same spaces and
+ * escapes: one key, `required`, out of Go's order, which no render may write.
+ */
+export const QWEN35_REFUND_MISORDERED =
+	'{"type": "function", "function": {"name": "refund", "description": "Refund \\u003corder\\u003e \\u0026 notify", "parameters": {"type": "object", "properties": {"order": {"type": "integer", "description": "The order", "minimum": 1}, "mode": {"anyOf": [{"type": "string"}, {"type": "null"}], "enum": ["card", "cash"]}}, "required": ["order"], "additionalProperties": false}}}'
+
+/** Describes one render case of the `qwen3.5` format: a conversation, its options, and its text. */
+export interface Qwen35RenderFixture {
+	/** Holds the case's title phrase. */
+	readonly name: string
+	/** Holds the conversation. */
+	readonly messages: readonly Message[]
+	/** Holds the advertised tools, if any. */
+	readonly tools?: ProviderRequest['tools']
+	/** Holds the reasoning switch, if set. */
+	readonly think?: boolean
+	/** Holds the text Ollama's renderer writes, as read from its source and its tests. */
+	readonly expected: string
+}
+
+/**
+ * Lists the render cases of the `qwen3.5` format. The first five port Ollama 0.40.19's
+ * `model/renderers/qwen35_test.go` cases, named in each title, with the whole text their substrings
+ * and suffixes sit in, as read from `qwen35.go`; the others reach the rules of `qwen35.go` those
+ * cases leave out. `s1-sets` records Ollama's own renders.
+ */
+export const QWEN35_RENDERS: readonly Qwen35RenderFixture[] = Object.freeze([
+	{
+		name: 'a tool definition, a call, a result, and the system prompt after the tools, as TestQwen35RendererUsesXMLToolCallingFormat does',
+		messages: [
+			{ id: 'm1', role: 'system', content: 'You are a helpful assistant.' },
+			{ id: 'm2', role: 'user', content: "What's the weather in Paris?" },
+			{
+				id: 'm3',
+				role: 'assistant',
+				content: "I'll check.",
+				calls: [{ id: 'c1', name: 'get_weather', arguments: { location: 'Paris' } }],
+			},
+			{ id: 'm4', role: 'tool', content: '22C', call: 'c1' },
+			{ id: 'm5', role: 'user', content: 'Thanks' },
+		],
+		tools: [
+			{
+				name: 'get_weather',
+				parameters: {
+					type: 'object',
+					properties: { location: { type: 'string' } },
+					required: ['location'],
+				},
+			},
+		],
+		expected: `${QWEN35_EXPECTED_PREAMBLE}\n{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "required": ["location"], "properties": {"location": {"type": "string"}}}}}${QWEN35_EXPECTED_POSTAMBLE}\n\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nWhat's the weather in Paris?<|im_end|>\n<|im_start|>assistant\nI'll check.\n\n<tool_call>\n<function=get_weather>\n<parameter=location>\nParis\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n22C\n</tool_response><|im_end|>\n<|im_start|>user\nThanks<|im_end|>\n<|im_start|>assistant\n<think>\n`,
+	},
+	{
+		name: 'the empty think block a think of false opens, as TestQwen35RendererNoThinkPrefill does',
+		messages: [{ id: 'm1', role: 'user', content: 'hello' }],
+		think: false,
+		expected: '<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n',
+	},
+	{
+		name: 'back-to-back calls and grouped results, with reasoning before the last query left out, as TestQwen35RendererBackToBackToolCallsAndResponses does',
+		messages: [
+			{ id: 'm1', role: 'system', content: 'You are a helpful assistant.' },
+			{ id: 'm2', role: 'user', content: 'Run add and multiply.' },
+			{
+				id: 'm3',
+				role: 'assistant',
+				content: "I'll run both now.",
+				thinking: 'Need to call add and multiply.',
+				calls: [
+					{ id: 'c1', name: 'add', arguments: { a: 2, b: 3 } },
+					{ id: 'c2', name: 'multiply', arguments: { x: 4, y: 5 } },
+				],
+			},
+			{ id: 'm4', role: 'tool', content: '5', call: 'c1' },
+			{ id: 'm5', role: 'tool', content: '20', call: 'c2' },
+			{ id: 'm6', role: 'user', content: 'Summarize the results.' },
+		],
+		tools: QWEN35_MATH_TOOLS,
+		expected: `${QWEN35_EXPECTED_PREAMBLE}\n{"type": "function", "function": {"name": "add", "description": "Add two numbers", "parameters": {"type": "object", "required": ["a", "b"], "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}}}}\n{"type": "function", "function": {"name": "multiply", "description": "Multiply two numbers", "parameters": {"type": "object", "required": ["x", "y"], "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}}}}${QWEN35_EXPECTED_POSTAMBLE}\n\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nRun add and multiply.<|im_end|>\n<|im_start|>assistant\nI'll run both now.\n\n<tool_call>\n<function=add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n3\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=multiply>\n<parameter=x>\n4\n</parameter>\n<parameter=y>\n5\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n5\n</tool_response>\n<tool_response>\n20\n</tool_response><|im_end|>\n<|im_start|>user\nSummarize the results.<|im_end|>\n<|im_start|>assistant\n<think>\n`,
+	},
+	{
+		name: 'think blocks on the turns after the last query, as TestQwen35RendererInterleavedThinkingAndTools does',
+		messages: [
+			{ id: 'm1', role: 'system', content: 'You are a helpful assistant.' },
+			{ id: 'm2', role: 'user', content: 'Plan a picnic in Paris.' },
+			{
+				id: 'm3',
+				role: 'assistant',
+				content: 'Checking weather first.',
+				thinking: 'Need weather before giving advice.',
+				calls: [{ id: 'c1', name: 'get_weather', arguments: { location: 'Paris' } }],
+			},
+			{ id: 'm4', role: 'tool', content: '22C', call: 'c1' },
+			{
+				id: 'm5',
+				role: 'assistant',
+				content: 'Checking UV too.',
+				thinking: 'Need UV index for sunscreen advice.',
+				calls: [{ id: 'c2', name: 'get_uv', arguments: { location: 'Paris' } }],
+			},
+			{ id: 'm6', role: 'tool', content: '5', call: 'c2' },
+		],
+		tools: QWEN35_WEATHER_TOOLS,
+		expected: `${QWEN35_EXPECTED_PREAMBLE}\n{"type": "function", "function": {"name": "get_weather", "description": "Get weather for a location", "parameters": {"type": "object", "required": ["location"], "properties": {"location": {"type": "string"}}}}}\n{"type": "function", "function": {"name": "get_uv", "description": "Get UV index for a location", "parameters": {"type": "object", "required": ["location"], "properties": {"location": {"type": "string"}}}}}${QWEN35_EXPECTED_POSTAMBLE}\n\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nPlan a picnic in Paris.<|im_end|>\n<|im_start|>assistant\n<think>\nNeed weather before giving advice.\n</think>\n\nChecking weather first.\n\n<tool_call>\n<function=get_weather>\n<parameter=location>\nParis\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n22C\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\nNeed UV index for sunscreen advice.\n</think>\n\nChecking UV too.\n\n<tool_call>\n<function=get_uv>\n<parameter=location>\nParis\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n5\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n`,
+	},
+	{
+		name: 'an assistant prefill left open after its think block, as TestQwen35RendererAssistantPrefillWithThinking does',
+		messages: [
+			{ id: 'm1', role: 'user', content: 'Write two words.' },
+			{ id: 'm2', role: 'assistant', content: 'Hello world', thinking: 'Keep it short.' },
+		],
+		expected:
+			'<|im_start|>user\nWrite two words.<|im_end|>\n<|im_start|>assistant\n<think>\nKeep it short.\n</think>\n\nHello world',
+	},
+	{
+		name: 'tagged reasoning in an assistant turn before the last query dropped from its content',
+		messages: [
+			{ id: 'm1', role: 'user', content: 'Is it late?' },
+			{ id: 'm2', role: 'assistant', content: '<think>\nCheck the date.\n</think>\n\nYes.' },
+			{ id: 'm3', role: 'user', content: 'Why?' },
+		],
+		expected:
+			'<|im_start|>user\nIs it late?<|im_end|>\n<|im_start|>assistant\nYes.<|im_end|>\n<|im_start|>user\nWhy?<|im_end|>\n<|im_start|>assistant\n<think>\n',
+	},
+	{
+		name: 'an empty leading system turn and a later system turn, each written',
+		messages: [
+			{ id: 'm1', role: 'system', content: '' },
+			{ id: 'm2', role: 'user', content: 'Hi' },
+			{ id: 'm3', role: 'system', content: ' Be brief. ' },
+		],
+		expected:
+			'<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>assistant\n<think>\n',
+	},
+	{
+		name: "call arguments in Go's %v text and compact JSON, with sorted keys and HTML escapes",
+		messages: [
+			{ id: 'm1', role: 'user', content: 'Look it up.' },
+			{
+				id: 'm2',
+				role: 'assistant',
+				content: '',
+				calls: [
+					{
+						id: 'c1',
+						name: 'lookup',
+						arguments: {
+							count: 1_000_000,
+							ratio: 0.00001,
+							flag: true,
+							none: null,
+							filter: { b: 1, a: '<x>' },
+							tags: ['a&b'],
+						},
+					},
+				],
+			},
+			{ id: 'm3', role: 'tool', content: 'ok', call: 'c1' },
+		],
+		think: false,
+		expected:
+			'<|im_start|>user\nLook it up.<|im_end|>\n<|im_start|>assistant\n<tool_call>\n<function=lookup>\n<parameter=count>\n1e+06\n</parameter>\n<parameter=ratio>\n1e-05\n</parameter>\n<parameter=flag>\ntrue\n</parameter>\n<parameter=none>\nnull\n</parameter>\n<parameter=filter>\n{"a":"\\u003cx\\u003e","b":1}\n</parameter>\n<parameter=tags>\n["a\\u0026b"]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nok\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n',
+	},
+	{
+		name: "a tool definition in Go's field order with its unmodeled keys sorted and its HTML characters escaped",
+		messages: [{ id: 'm1', role: 'user', content: 'Refund it.' }],
+		tools: [QWEN35_REFUND_TOOL],
+		think: false,
+		expected: `${QWEN35_EXPECTED_PREAMBLE}\n${QWEN35_REFUND_JSON}${QWEN35_EXPECTED_POSTAMBLE}<|im_end|>\n<|im_start|>user\nRefund it.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n`,
+	},
+	{
+		name: "a content trimmed of U+0085 and kept with U+FEFF, as Go's TrimSpace trims it",
+		messages: [{ id: 'm1', role: 'user', content: String.fromCodePoint(0x85, 0x48, 0x69, 0xfeff) }],
+		think: false,
+		expected: `<|im_start|>user\nHi${String.fromCodePoint(0xfeff)}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n`,
+	},
+	{
+		name: 'image tags numbered across the conversation, a placeholder filled first and a spaced prefix for the rest',
+		messages: [
+			{ id: 'm1', role: 'user', content: 'What is this?', images: ['AAAA'] },
+			{ id: 'm2', role: 'assistant', content: 'A cat.' },
+			{ id: 'm3', role: 'user', content: 'Compare [img] with it', images: ['BBBB', 'CCCC'] },
+		],
+		think: false,
+		expected:
+			'<|im_start|>user\n[img-0] What is this?<|im_end|>\n<|im_start|>assistant\nA cat.<|im_end|>\n<|im_start|>user\n[img-2] Compare [img-1] with it<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n',
+	},
+])
+
+/** Describes one step of a `qwen3.5` parser case: the piece read and the deltas it settles. */
+export interface Qwen35ParseStep {
+	/** Holds the piece of reply text. */
+	readonly text: string
+	/** Holds the reasoning the piece settles. */
+	readonly thinking: string
+	/** Holds the content the piece settles. */
+	readonly content: string
+	/** Holds the calls the piece closes, by name and arguments. */
+	readonly calls: ReadonlyArray<
+		readonly [name: string, arguments: Readonly<Record<string, unknown>>]
+	>
+}
+
+/** Describes one parser case of the `qwen3.5` format: the parser's start and its pieces. */
+export interface Qwen35ParseFixture {
+	/** Holds the case's title phrase. */
+	readonly name: string
+	/** Holds whether the reply opens in reasoning. */
+	readonly think: boolean
+	/** Holds the tools the calls are typed by. */
+	readonly tools?: ProviderRequest['tools']
+	/** Holds each piece in order with what it settles. */
+	readonly steps: readonly Qwen35ParseStep[]
+}
+
+/** Holds the tools Ollama's `qwen35_test.go` parser cases type their calls by: `get_weather`. */
+export const QWEN35_PARSER_TOOLS: NonNullable<ProviderRequest['tools']> = Object.freeze([
+	{
+		name: 'get_weather',
+		parameters: { properties: { location: { type: 'string' }, days: { type: 'integer' } } },
+	},
+])
+
+/**
+ * Lists the parser cases of the `qwen3.5` format. The first thirteen port Ollama 0.40.19's
+ * `model/parsers/qwen35_test.go` cases, named in each title, piece by piece; Ollama's final piece
+ * there carries its `done` flag, which a `read` then a `stop` reach, since none of those pieces ends
+ * with held text. The others reach the holdbacks, a cut reply, and the call reader's typing.
+ */
+export const QWEN35_PARSES: readonly Qwen35ParseFixture[] = Object.freeze([
+	{
+		name: 'an XML tool call with its arguments typed, as TestQwen35ParserXMLToolCall does',
+		think: false,
+		tools: QWEN35_PARSER_TOOLS,
+		steps: [
+			{
+				text: '<tool_call><function=get_weather><parameter=location>\nSan Francisco\n</parameter><parameter=days>\n3\n</parameter></function></tool_call>',
+				thinking: '',
+				content: '',
+				calls: [['get_weather', { location: 'San Francisco', days: 3 }]],
+			},
+		],
+	},
+	{
+		name: 'an explicit opening think tag dropped, as TestQwen35ParserThinkingWithExplicitOpeningTag does',
+		think: true,
+		steps: [
+			{
+				text: '<think>\nLet me think...</think>Answer.',
+				thinking: 'Let me think...',
+				content: 'Answer.',
+				calls: [],
+			},
+		],
+	},
+	{
+		name: 'content from the start after a prefill, as TestQwen35ParserAssistantPrefillStartsInContent does',
+		think: false,
+		steps: [{ text: ' and continued', thinking: '', content: ' and continued', calls: [] }],
+	},
+	{
+		name: 'a call in the reasoning closing it, as TestQwen35ParserToolCallEmittedInThinkingIsParsed does',
+		think: true,
+		tools: QWEN35_PARSER_TOOLS,
+		steps: [
+			{
+				text: 'Need weather lookup<tool_call><function=get_weather><parameter=location>\nSF\n</parameter></function></tool_call>',
+				thinking: 'Need weather lookup',
+				content: '',
+				calls: [['get_weather', { location: 'SF' }]],
+			},
+		],
+	},
+	{
+		name: 'a call tag split across pieces, as TestQwen35ParserToolCallEmittedInThinkingIsParsedWhenToolCallTagIsSplitAcrossChunks does',
+		think: true,
+		tools: QWEN35_PARSER_TOOLS,
+		steps: [
+			{
+				text: 'Need weather lookup<tool_c',
+				thinking: 'Need weather lookup',
+				content: '',
+				calls: [],
+			},
+			{
+				text: 'all><function=get_weather><parameter=location>\nSF\n</parameter></function></tool_call>',
+				thinking: '',
+				content: '',
+				calls: [['get_weather', { location: 'SF' }]],
+			},
+		],
+	},
+	{
+		name: 'a partial call tag that turns out to be reasoning, as TestQwen35ParserFakeoutPartialToolCallThenThinkCloseAcrossChunks does',
+		think: true,
+		tools: QWEN35_PARSER_TOOLS,
+		steps: [
+			{
+				text: 'Need weather lookup<tool_c',
+				thinking: 'Need weather lookup',
+				content: '',
+				calls: [],
+			},
+			{ text: '</thi', thinking: '<tool_c', content: '', calls: [] },
+			{ text: 'nk>', thinking: '', content: '', calls: [] },
+		],
+	},
+	{
+		name: 'a call after the reasoning closes, as TestQwen35ParserToolCallAfterThinkingCloseIsParsed does',
+		think: true,
+		tools: QWEN35_PARSER_TOOLS,
+		steps: [
+			{
+				text: 'Need weather lookup</think><tool_call><function=get_weather><parameter=location>\nSF\n</parameter></function></tool_call>',
+				thinking: 'Need weather lookup',
+				content: '',
+				calls: [['get_weather', { location: 'SF' }]],
+			},
+		],
+	},
+	{
+		name: 'content passed through with thinking off, as TestQwen35ParserThinkingDisabledPassesContentThrough does',
+		think: false,
+		steps: [
+			{
+				text: 'Plain answer without think close tag.',
+				thinking: '',
+				content: 'Plain answer without think close tag.',
+				calls: [],
+			},
+		],
+	},
+	{
+		name: 'a stray closing think tag kept as content with thinking off, as TestQwen35ParserThinkingDisabledWithCloseTagTreatsAsContent does',
+		think: false,
+		steps: [
+			{
+				text: '</think>Some content after spurious tag.',
+				thinking: '',
+				content: '</think>Some content after spurious tag.',
+				calls: [],
+			},
+		],
+	},
+	{
+		name: 'a leading closing think tag opening the content, as TestQwen35ParserLeadingThinkCloseProducesContent does',
+		think: true,
+		steps: [
+			{ text: '</think>The final answer.', thinking: '', content: 'The final answer.', calls: [] },
+		],
+	},
+	{
+		name: 'a closing think tag split across pieces, as TestQwen35ParserStreamingSplitThinkCloseTag does',
+		think: true,
+		steps: [
+			{ text: 'Reasoning text</thi', thinking: 'Reasoning text', content: '', calls: [] },
+			{ text: 'nk>The final answer.', thinking: '', content: 'The final answer.', calls: [] },
+		],
+	},
+	{
+		name: 'the white space after a closing think tag eaten, as TestQwen35ParserStreamingEatsWhitespaceAfterThinkClose does',
+		think: true,
+		steps: [
+			{ text: 'Reasoning</think>', thinking: 'Reasoning', content: '', calls: [] },
+			{ text: '\n \t', thinking: '', content: '', calls: [] },
+			{ text: 'The final answer.', thinking: '', content: 'The final answer.', calls: [] },
+		],
+	},
+	{
+		name: 'reasoning that never closes, as TestQwen35ParserThinkingTruncatedWithoutCloseTag does',
+		think: true,
+		steps: [
+			{
+				text: 'Reasoning that never closes',
+				thinking: 'Reasoning that never closes',
+				content: '',
+				calls: [],
+			},
+		],
+	},
+	{
+		name: 'trailing white space and a partial tag held until a later piece settles them',
+		think: true,
+		steps: [
+			{ text: 'Late. \n<', thinking: 'Late.', content: '', calls: [] },
+			{ text: 'b> now', thinking: ' \n<b> now', content: '', calls: [] },
+		],
+	},
+	{
+		name: 'content before a call trimmed, and the white space after the call dropped',
+		think: false,
+		tools: QWEN35_PARSER_TOOLS,
+		steps: [
+			{
+				text: 'Checking. \n<tool_call>\n<function=get_weather>\n<parameter=days>\n2\n</parameter>\n</function>\n</tool_call>\n\nDone.',
+				thinking: '',
+				content: 'Checking.Done.',
+				calls: [['get_weather', { days: 2 }]],
+			},
+		],
+	},
+	{
+		name: 'a reply cut inside a call tag, the partial tag and the white space before it left out',
+		think: false,
+		steps: [{ text: 'Answer <tool_c', thinking: '', content: 'Answer', calls: [] }],
+	},
+	{
+		name: 'a reply cut inside a call, the call and its text left out',
+		think: false,
+		tools: QWEN35_PARSER_TOOLS,
+		steps: [
+			{
+				text: 'Checking.<tool_call>\n<function=get_weather>\n<parameter=days>\n2\n</parameter>\n</function>',
+				thinking: '',
+				content: 'Checking.',
+				calls: [],
+			},
+		],
+	},
+	{
+		name: 'a reply cut inside the reasoning, its held white space left out',
+		think: true,
+		steps: [{ text: 'Still thinking \n', thinking: 'Still thinking', content: '', calls: [] }],
+	},
+])
+
+/**
+ * Lists the argument typing cases of `typeToolArgument`, each with the text, the declared types, and
+ * the value, as Ollama's `parseTypedToolValue` in `model/parsers/qwen3coder.go`, lines 316 to 418,
+ * types it.
+ */
+export const QWEN35_ARGUMENT_TYPES: ReadonlyArray<
+	readonly [text: string, types: readonly string[], value: unknown]
+> = Object.freeze([
+	['NULL', ['integer'], null],
+	['7', [], '7'],
+	['TRUE', ['boolean'], true],
+	['yes', ['boolean'], false],
+	['yes', ['boolean', 'string'], 'yes'],
+	['+007', ['integer'], 7],
+	['7.5', ['integer'], '7.5'],
+	['7.5', ['number'], 7.5],
+	['8.0', ['number'], 8],
+	['-0', ['number'], 0],
+	['1e400', ['number'], '1e400'],
+	['Infinity', ['number'], -(2 ** 63)],
+	['1e20', ['number'], -(2 ** 63)],
+	['0x1p-2', ['number'], 0.25],
+	['7.5', ['integer', 'number'], 7.5],
+	['[1, {"b": 2, "a": 1}]', ['array'], [1, { a: 1, b: 2 }]],
+	['null ', ['array'], null],
+	['{"b": 1}', ['array'], '{"b": 1}'],
+	['{"b": 1, "a": [true]}', ['object'], { a: [true], b: 1 }],
+	['[1e400]', ['array'], '[1e400]'],
+	['plain', ['array', 'string'], 'plain'],
+	['plain', ['date'], 'plain'],
+])
+
+/**
+ * Holds the backbone limit of the tool round trip: its second prompt, which holds the tools' system
+ * turn on the tiny base's byte-level vocabulary, runs past 1,300 tokens.
+ */
+export const QWEN35_ROUND_LIMIT = 1536
+
+/**
+ * Holds a reply that calls `refund` for order 7 after a line of reasoning, in the `qwen3.5` format's
+ * tool-call text, for the round trip through `createAgent`.
+ */
+export const QWEN35_REFUND_REPLY =
+	'The order is late.<tool_call>\n<function=refund>\n<parameter=order>\n7\n</parameter>\n</function>\n</tool_call>'
+
+/**
+ * Generates a fixed run of token ids as a backbone's generation does, then ends with `end`, for a
+ * scripted reply a proof drives a consumer with.
+ *
+ * @param tokens - The ids to yield
+ * @returns The generation
+ */
+export async function* replayTokens(
+	tokens: readonly number[],
+): AsyncGenerator<number, GenerationResult> {
+	yield* tokens
+	return { reason: 'end' }
+}
+
+/**
+ * Creates a backbone that answers a prompt holding no tool result with a scripted reply, and runs
+ * every other call on another backbone, so a tool round trip reaches its second turn on a real one.
+ *
+ * @param inner - The backbone every other call runs on
+ * @param reply - The text of the scripted reply, encoded with the inner backbone's tokenizer
+ * @returns The scripted backbone
+ */
+export function createScriptedBackbone(inner: BackboneInterface, reply: string): BackboneInterface {
+	return {
+		get architecture() {
+			return inner.architecture
+		},
+		get digest() {
+			return inner.digest
+		},
+		get tokenizer() {
+			return inner.tokenizer
+		},
+		get strict() {
+			return inner.strict
+		},
+		get limit() {
+			return inner.limit
+		},
+		embed: async (tokens, depth, signal) => inner.embed(tokens, depth, signal),
+		predict: async (tokens, signal) => inner.predict(tokens, signal),
+		generate: (prompt, options, signal) =>
+			inner.tokenizer
+				.decode(prompt.filter((entry) => typeof entry === 'number'))
+				.includes('<tool_response>')
+				? inner.generate(prompt, options, signal)
+				: replayTokens(inner.tokenizer.encode(reply)),
+		destroy: async () => inner.destroy(),
+	}
+}
+
+/**
+ * Holds the tiny projector the image chat proofs encode with: 2-pixel patches merged 2 by 2, so each
+ * token covers 4 by 4 pixels, writing rows as wide as the tiny hybrid base's `dimension`, through 2
+ * blocks, so an encode checks its signal between them.
+ */
+export const IMAGE_CHAT_PROJECTOR: Projector = Object.freeze({
+	dimension: 16,
+	layers: 2,
+	heads: 2,
+	width: 24,
+	projection: TINY_HYBRID_ARCHITECTURE.dimension,
+	patch: 2,
+	merge: 2,
+	size: 8,
+	epsilon: Math.fround(1e-6),
+	mean: Object.freeze([0.5, 0.5, 0.5]),
+	scale: Object.freeze([0.5, 0.5, 0.5]),
+})
+
+/** Holds the most cache rows one forward of the image chat proofs' backbone reads. */
+export const IMAGE_CHAT_LIMIT = 192
+
+/** Holds the most image tokens one encode of the image chat proofs' encoder reads. */
+export const IMAGE_CHAT_ENCODER_LIMIT = 16
+
+/**
+ * Builds the tiny image chat base: `buildTinyHybridBase` over the chat vocabulary of 268 tokens, with
+ * `<|im_start|>` (264), `<|im_end|>` (265), `<|vision_start|>` (266), and `<|vision_end|>` (267) as
+ * control tokens, `<|im_end|>` as the end of sequence, and `ROTARY_HYBRID_SECTIONS` as its rotary
+ * sections, so its backbone reads image rows.
+ *
+ * @returns The file's bytes
+ */
+export function buildImageChatBase(): Uint8Array<ArrayBuffer> {
+	const tokens = [
+		...buildFixtureTokens(),
+		'<|im_start|>',
+		'<|im_end|>',
+		'<|vision_start|>',
+		'<|vision_end|>',
+	]
+	return buildTinyHybridBase(13, tokens.length, [
+		['tokenizer.ggml.tokens', { encoding: 'array', element: 'string', value: tokens }],
+		[
+			'tokenizer.ggml.token_type',
+			{ encoding: 'array', element: 'int32', value: [...buildFixtureTypes(), 3, 3, 3, 3] },
+		],
+		[GGUF_KEYS.end, { encoding: 'uint32', value: 265 }],
+		[
+			'qwen35.rope.dimension_sections',
+			{ encoding: 'array', element: 'int32', value: ROTARY_HYBRID_SECTIONS },
+		],
+	])
+}
+
+/** Holds the backbone and the encoder an image chat proof runs on, each on its own serial executor. */
+export interface ImageChat {
+	readonly backbone: BackboneInterface
+	readonly encoder: EncoderInterface
+}
+
+/**
+ * Creates the backbone of `buildImageChatBase` at `IMAGE_CHAT_LIMIT` and the encoder of
+ * `IMAGE_CHAT_PROJECTOR` at `IMAGE_CHAT_ENCODER_LIMIT`, both in the strict mode, each on its own
+ * executor; the caller destroys both.
+ *
+ * @param executor - The encoder's executor, not yet started; default: a fresh serial executor
+ * @returns The backbone and the encoder
+ */
+export async function createImageChat(
+	executor: ExecutorInterface = createSerialExecutor(),
+): Promise<ImageChat> {
+	const backbone = await createBackbone(new MemorySource(buildImageChatBase()), {
+		executor: createSerialExecutor(),
+		strict: true,
+		limit: IMAGE_CHAT_LIMIT,
+	})
+	const encoder = await createEncoder(new MemorySource(buildTinyProjector(IMAGE_CHAT_PROJECTOR)), {
+		executor,
+		strict: true,
+		limit: IMAGE_CHAT_ENCODER_LIMIT,
+	})
+	return { backbone, encoder }
+}
+
+/**
+ * Holds the greedy reply of at most 8 tokens a provider over `createImageChat` writes through
+ * `createAgent` for the user turn `Compare them.` with the `rgb8.png` and `palette8.png` fixtures,
+ * in the `qwen3.5` format, read in Node and in Chromium alike.
+ */
+export const IMAGE_CHAT_REPLY = Object.freeze({
+	partial: false,
+	content: '',
+	thinking: `#R\u0016O${String.fromCodePoint(0xfffd)}\u001Ey`,
+	usage: Object.freeze({ prompt: 62, completion: 8, total: 70 }),
+})
+
+/** Holds the most image tokens one encode of the JPEG chat proofs' encoder reads: a 33 by 33 image's 64. */
+export const JPEG_CHAT_ENCODER_LIMIT = 64
+
+/**
+ * Holds the greedy reply of at most 8 tokens a provider over `createJPEGChat` writes through
+ * `createAgent` for the user turn `What is this?` with the `restart.jpg` fixture, in the `qwen3.5`
+ * format, read in Node and in Chromium alike.
+ */
+export const JPEG_CHAT_REPLY = Object.freeze({
+	partial: false,
+	content: '',
+	thinking: `${String.fromCodePoint(0xfffd)} wor\u001AE${String.fromCodePoint(0xfffd)}^0\\`,
+	usage: Object.freeze({ prompt: 107, completion: 8, total: 115 }),
+})
+
+/**
+ * Creates the image chat `createImageChat` creates, with its encoder at `JPEG_CHAT_ENCODER_LIMIT`, so
+ * a JPEG fixture of 33 by 33 pixels fits one encode.
+ *
+ * @param executor - The encoder's executor. Default: a serial executor
+ * @returns The backbone and the encoder
+ */
+export async function createJPEGChat(
+	executor: ExecutorInterface = createSerialExecutor(),
+): Promise<ImageChat> {
+	const backbone = await createBackbone(new MemorySource(buildImageChatBase()), {
+		executor: createSerialExecutor(),
+		strict: true,
+		limit: IMAGE_CHAT_LIMIT,
+	})
+	const encoder = await createEncoder(new MemorySource(buildTinyProjector(IMAGE_CHAT_PROJECTOR)), {
+		executor,
+		strict: true,
+		limit: JPEG_CHAT_ENCODER_LIMIT,
+	})
+	return { backbone, encoder }
 }

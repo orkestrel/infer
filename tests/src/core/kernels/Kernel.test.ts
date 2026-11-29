@@ -1,3 +1,4 @@
+import type { MultiplyCommand } from '@src/core'
 import { captureError, requireValue } from '@orkestrel/test'
 import {
 	compileKernel,
@@ -5,11 +6,15 @@ import {
 	computeChannels,
 	computeMemoryLayout,
 	gateRows,
+	isLearnError,
 	Kernel,
 	multiplyRows,
 } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
+	buildTinyProjector,
+	createEncoderOptions,
+	TINY_PROJECTORS,
 	createBlockContext,
 	createContext,
 	matchesBits,
@@ -163,5 +168,45 @@ describe('Kernel', () => {
 				readRegion(twin.memory, activations + 512, 18),
 			),
 		).toBe(true)
+	})
+
+	it("reads a vision context's multiply rows from element 0 and refuses its decoder commands with ARGUMENT", async () => {
+		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+		const options = await createEncoderOptions(buildTinyProjector(projector), 8)
+		const kernel = new Kernel(options.context)
+		const matrix = requireValue(options.weights.blocks[0], 'a block').up.matrix
+		const command: MultiplyCommand = {
+			weight: matrix.offset,
+			format: 'F32',
+			rows: 24,
+			columns: 16,
+			input: 896,
+			output: 3456,
+			stride: 24,
+			count: 2,
+		}
+		kernel.quantize(command)
+		kernel.multiply(command, 0, 24)
+		const twin = new WebAssembly.Memory({
+			initial: options.context.memory.buffer.byteLength / 65_536,
+		})
+		new Uint8Array(twin.buffer).set(new Uint8Array(options.context.memory.buffer))
+		multiplyRows(twin, matrix.offset, 896 * 4, 3456 * 4, 24, 16, 2, 24, 0, 24)
+		expect(
+			matchesBits(readRegion(options.context.memory, 3456, 48), readRegion(twin, 3456, 48)),
+		).toBe(true)
+		const refusals = [
+			captureError(() => kernel.attend({ layer: 0, count: 1, past: 0 }, 0, 1)),
+			captureError(() => kernel.gate({ input: 0, output: 0, width: 1, count: 1 }, 0, 1)),
+			captureError(() => kernel.convolve({ layer: 0, weight: 0, count: 1 }, 0, 1)),
+			captureError(() => kernel.recur({ layer: 0, count: 1 }, 0, 1)),
+		]
+		await options.executor.destroy()
+		expect(refusals.map((fault) => (isLearnError(fault) ? fault.code : fault))).toStrictEqual([
+			'ARGUMENT',
+			'ARGUMENT',
+			'ARGUMENT',
+			'ARGUMENT',
+		])
 	})
 })

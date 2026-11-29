@@ -3,6 +3,7 @@ import type {
 	AttentionLayout,
 	DeltaLayout,
 	GGUFFormat,
+	SHA256State,
 	ThreadProgram,
 	WeightFormat,
 } from './types.js'
@@ -52,6 +53,361 @@ export const LEARN_ERROR_CODES = Object.freeze([
  * ```
  */
 export const LEARN_ERROR_BRAND: unique symbol = Symbol.for('@orkestrel/learn.LearnError')
+
+/**
+ * Lists the eight bytes that open every PNG file.
+ *
+ * @example
+ * ```ts
+ * PNG_SIGNATURE[1] // 80, the letter P
+ * ```
+ */
+export const PNG_SIGNATURE = Object.freeze([137, 80, 78, 71, 13, 10, 26, 10] as const)
+
+/**
+ * Caps each side of a PNG image, as `stb_image`'s `STBI_MAX_DIMENSIONS` does: 2^24 pixels.
+ *
+ * @example
+ * ```ts
+ * PNG_DIMENSION_LIMIT // 16777216
+ * ```
+ */
+export const PNG_DIMENSION_LIMIT = 2 ** 24
+
+/**
+ * Caps the samples of a PNG image's rows, as `stb_image` does: the width times the channels times
+ * the height stays within 2^30, each division truncated.
+ *
+ * @example
+ * ```ts
+ * PNG_SAMPLE_LIMIT // 1073741824
+ * ```
+ */
+export const PNG_SAMPLE_LIMIT = 2 ** 30
+
+/**
+ * Lists the channels one stored PNG pixel holds, indexed by its colour type, with 0 for a type the
+ * format does not define and 1 for a palette index.
+ *
+ * @example
+ * ```ts
+ * PNG_CHANNELS[6] // 4: red, green, blue, and alpha
+ * ```
+ */
+export const PNG_CHANNELS = Object.freeze([1, 0, 3, 1, 2, 0, 4] as const)
+
+/**
+ * Lists the factor a gray sample below 8 bits is scaled by, indexed by its bit depth, as
+ * `stb_image`'s `stbi__depth_scale_table` holds it: 255, 85, and 17 for depths 1, 2, and 4.
+ *
+ * @example
+ * ```ts
+ * PNG_DEPTH_SCALES[2] // 85
+ * ```
+ */
+export const PNG_DEPTH_SCALES = Object.freeze([0, 255, 85, 0, 17, 0, 0, 0, 1] as const)
+
+/**
+ * Lists the Adam7 interlace passes, each as its first column, its first row, its column step, and
+ * its row step.
+ *
+ * @example
+ * ```ts
+ * PNG_ADAM7[1] // [4, 0, 8, 8]
+ * ```
+ */
+export const PNG_ADAM7 = Object.freeze([
+	Object.freeze([0, 0, 8, 8] as const),
+	Object.freeze([4, 0, 8, 8] as const),
+	Object.freeze([0, 4, 4, 8] as const),
+	Object.freeze([2, 0, 4, 4] as const),
+	Object.freeze([0, 2, 2, 4] as const),
+	Object.freeze([1, 0, 2, 2] as const),
+	Object.freeze([0, 1, 1, 2] as const),
+] as const)
+
+/**
+ * Lists the order in which a dynamic deflate block stores the lengths of its code-length code, as
+ * RFC 1951 § 3.2.7 fixes it.
+ *
+ * @remarks
+ * The PNG decoder's `inflate` and `inflateRaw` read it; no other format in this package inflates.
+ *
+ * @example
+ * ```ts
+ * PNG_CODE_ORDER[0] // 16
+ * ```
+ */
+export const PNG_CODE_ORDER = Object.freeze([
+	16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+] as const)
+
+/**
+ * Lists each deflate length symbol's base length and extra bits, for symbols 257 to 285, as RFC 1951
+ * § 3.2.5 fixes them.
+ *
+ * @remarks
+ * The PNG decoder's `inflate` and `inflateRaw` read it.
+ *
+ * @example
+ * ```ts
+ * PNG_LENGTH_CODES[28] // [258, 0], symbol 285
+ * ```
+ */
+export const PNG_LENGTH_CODES = Object.freeze(
+	[
+		[3, 0],
+		[4, 0],
+		[5, 0],
+		[6, 0],
+		[7, 0],
+		[8, 0],
+		[9, 0],
+		[10, 0],
+		[11, 1],
+		[13, 1],
+		[15, 1],
+		[17, 1],
+		[19, 2],
+		[23, 2],
+		[27, 2],
+		[31, 2],
+		[35, 3],
+		[43, 3],
+		[51, 3],
+		[59, 3],
+		[67, 4],
+		[83, 4],
+		[99, 4],
+		[115, 4],
+		[131, 5],
+		[163, 5],
+		[195, 5],
+		[227, 5],
+		[258, 0],
+	].map((code) => Object.freeze(code)),
+)
+
+/**
+ * Lists each deflate distance symbol's base distance and extra bits, for symbols 0 to 29, as RFC
+ * 1951 § 3.2.5 fixes them.
+ *
+ * @remarks
+ * The PNG decoder's `inflate` and `inflateRaw` read it.
+ *
+ * @example
+ * ```ts
+ * PNG_DISTANCE_CODES[4] // [5, 1]
+ * ```
+ */
+export const PNG_DISTANCE_CODES = Object.freeze(
+	[
+		[1, 0],
+		[2, 0],
+		[3, 0],
+		[4, 0],
+		[5, 1],
+		[7, 1],
+		[9, 2],
+		[13, 2],
+		[17, 3],
+		[25, 3],
+		[33, 4],
+		[49, 4],
+		[65, 5],
+		[97, 5],
+		[129, 6],
+		[193, 6],
+		[257, 7],
+		[385, 7],
+		[513, 8],
+		[769, 8],
+		[1025, 9],
+		[1537, 9],
+		[2049, 10],
+		[3073, 10],
+		[4097, 11],
+		[6145, 11],
+		[8193, 12],
+		[12289, 12],
+		[16385, 13],
+		[24577, 13],
+	].map((code) => Object.freeze(code)),
+)
+
+/**
+ * Holds the fewest tokens an image takes under llama.cpp's limits for a Qwen vision projector, as
+ * `set_limit_image_tokens(8, 4096)` sets them.
+ *
+ * @example
+ * ```ts
+ * IMAGE_TOKEN_FLOOR // 8
+ * ```
+ */
+export const IMAGE_TOKEN_FLOOR = 8
+
+/**
+ * Holds the most tokens an image takes under llama.cpp's limits for a Qwen vision projector.
+ *
+ * @example
+ * ```ts
+ * IMAGE_TOKEN_CEILING // 4096
+ * ```
+ */
+export const IMAGE_TOKEN_CEILING = 4096
+
+/**
+ * Holds the fractional bits of a resampling weight, as llama.cpp's `PRECISION_BITS` does: 32 minus 8
+ * for the sample minus 2 for headroom.
+ *
+ * @example
+ * ```ts
+ * RESAMPLE_PRECISION // 22
+ * ```
+ */
+export const RESAMPLE_PRECISION = 22
+
+/**
+ * Caps each side a resize writes, as llama.cpp's resize does: 65,536 pixels.
+ *
+ * @example
+ * ```ts
+ * RESAMPLE_LIMIT // 65536
+ * ```
+ */
+export const RESAMPLE_LIMIT = 65_536
+
+/**
+ * Holds the bits a JPEG Huffman table's fast lookup reads at once, as `stb_image`'s `FAST_BITS`
+ * does.
+ *
+ * @example
+ * ```ts
+ * JPEG_FAST_BITS // 9
+ * ```
+ */
+export const JPEG_FAST_BITS = 9
+
+/**
+ * Maps each zigzag position of a JPEG block to its natural, row-major position, with 15 more
+ * entries that hold 63 so a run past the block's end reads its last position, as
+ * `stbi__jpeg_dezigzag` does.
+ *
+ * @example
+ * ```ts
+ * JPEG_ZIGZAG[2] // 8
+ * ```
+ */
+export const JPEG_ZIGZAG = Object.freeze([
+	0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+	13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52,
+	45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63,
+	63, 63, 63, 63,
+] as const)
+
+/**
+ * Holds the 12-bit fixed-point constants of `stb_image`'s integer inverse transform, each
+ * `(int)(c * 4096 + 0.5f)` of its single-precision literal, truncated toward zero.
+ *
+ * @remarks
+ * In the order `STBI__IDCT_1D` reads them (`stb_image.h` 2.32, lines 2491 to 2526): 0.5411961,
+ * -1.847759065, 0.765366865, 1.175875602, 0.298631336, 2.053119869, 3.072711026, 1.501321110,
+ * -0.899976223, -2.562915447, -1.961570560, and -0.390180644.
+ *
+ * @example
+ * ```ts
+ * JPEG_IDCT[1] // -7567
+ * ```
+ */
+export const JPEG_IDCT = Object.freeze([
+	2217, -7567, 3135, 4816, 1223, 8410, 12586, 6149, -3685, -10497, -8034, -1597,
+] as const)
+
+/**
+ * Holds the fixed-point factors of `stb_image`'s YCbCr to RGB conversion, each
+ * `(int)(c * 4096 + 0.5f) << 8` of its single-precision literal.
+ *
+ * @remarks
+ * `red` scales Cr into red (1.402), `green` scales Cr into green (0.71414), `blue` scales Cb into
+ * blue (1.772), and `mixed` scales Cb into green (0.34414), as `stbi__YCbCr_to_RGB_row` writes them
+ * (`stb_image.h` 2.32, lines 3726 to 3737).
+ *
+ * @example
+ * ```ts
+ * JPEG_YCBCR.red // 1470208
+ * ```
+ */
+export const JPEG_YCBCR = Object.freeze({
+	red: 1_470_208,
+	green: 748_800,
+	blue: 1_858_048,
+	mixed: 360_960,
+})
+
+/**
+ * Maps the JPEG markers the decoder reads to their codes, the byte after `0xff`.
+ *
+ * @remarks
+ * `baseline`, `extended`, and `progressive` are the start-of-frame markers `stb_image` admits;
+ * every other start-of-frame marker, arithmetic coding's among them, is an unknown marker to it.
+ * `restart` is the first of the eight restart markers.
+ *
+ * @example
+ * ```ts
+ * JPEG_MARKERS.scan // 218
+ * ```
+ */
+export const JPEG_MARKERS = Object.freeze({
+	start: 0xd8,
+	end: 0xd9,
+	scan: 0xda,
+	quantization: 0xdb,
+	lines: 0xdc,
+	interval: 0xdd,
+	huffman: 0xc4,
+	baseline: 0xc0,
+	extended: 0xc1,
+	progressive: 0xc2,
+	restart: 0xd0,
+	comment: 0xfe,
+})
+
+/**
+ * Holds the start-of-frame markers of arithmetic coding and the marker that conditions it, which
+ * `stb_image` refuses as unknown markers.
+ *
+ * @example
+ * ```ts
+ * JPEG_ARITHMETIC.includes(0xc9) // true
+ * ```
+ */
+export const JPEG_ARITHMETIC = Object.freeze([0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xcf] as const)
+
+/**
+ * Holds the start-of-frame markers of lossless and hierarchical Huffman coding, which `stb_image`
+ * refuses as unknown markers.
+ *
+ * @example
+ * ```ts
+ * JPEG_LOSSLESS.includes(0xc3) // true
+ * ```
+ */
+export const JPEG_LOSSLESS = Object.freeze([0xc3, 0xc5, 0xc6, 0xc7] as const)
+
+/**
+ * Holds the byte strings `stb_image` matches in a JPEG file: the `JFIF` and `Adobe` application
+ * segment tags, each with its closing zero, and the component identifiers that spell `RGB`.
+ *
+ * @example
+ * ```ts
+ * JPEG_TAGS.rgb // [82, 71, 66]
+ * ```
+ */
+export const JPEG_TAGS = Object.freeze({
+	jfif: Object.freeze([0x4a, 0x46, 0x49, 0x46, 0] as const),
+	adobe: Object.freeze([0x41, 0x64, 0x6f, 0x62, 0x65, 0] as const),
+	rgb: Object.freeze([0x52, 0x47, 0x42] as const),
+})
 
 /**
  * Maps each GGUF metadata value encoding to the identifier the file stores.
@@ -494,6 +850,62 @@ export const ARCHITECTURE_KEYS = Object.freeze({
  * ```
  */
 export const LLAMA_THETA = 10_000
+
+/**
+ * Holds the metadata key text, after a decoder family's prefix, that holds how many rotary pairs turn
+ * by each axis of a `RotaryPosition`, mirroring `rope.dimension_sections`.
+ *
+ * @example
+ * ```ts
+ * `qwen35.${ROTARY_SECTIONS}` // 'qwen35.rope.dimension_sections'
+ * ```
+ */
+export const ROTARY_SECTIONS = 'rope.dimension_sections'
+
+/**
+ * Holds the most rows one verification round checks: the sampled token and the two tokens the
+ * `qwen3.5:0.8b` draft block proposes, its `draft_num_predict`.
+ *
+ * @example
+ * ```ts
+ * ROUND_ROWS // 3
+ * ```
+ */
+export const ROUND_ROWS = 3
+
+/**
+ * Holds the number of tokens a drafter proposes each step by default: the `qwen3.5:0.8b` tag's
+ * `draft_num_predict`.
+ *
+ * @example
+ * ```ts
+ * DRAFTER_COUNT // 2
+ * ```
+ */
+export const DRAFTER_COUNT = 2
+
+/**
+ * Holds the names a draft file's tensors take after `mapDrafterTensors` renames them: the joining
+ * stage's two gains and matrix, which a decoder of one attention block holds no place for.
+ *
+ * @remarks
+ * `token` mirrors `nextn.enorm`, `state` mirrors `nextn.hnorm`, and `projection` mirrors
+ * `nextn.eh_proj`, each under block 0. `norm` and `block` are the suffixes `mapDrafterTensors`
+ * reads: the shared head normalization, which takes `output_norm.weight`'s place, and the joining
+ * matrix, whose block index names the draft block.
+ *
+ * @example
+ * ```ts
+ * DRAFTER_TENSORS.projection // 'blk.0.nextn.eh_proj.weight'
+ * ```
+ */
+export const DRAFTER_TENSORS = Object.freeze({
+	token: 'blk.0.nextn.enorm.weight',
+	state: 'blk.0.nextn.hnorm.weight',
+	projection: 'blk.0.nextn.eh_proj.weight',
+	norm: 'nextn.shared_head_norm.weight',
+	block: 'nextn.eh_proj.weight',
+})
 
 /**
  * Holds the context length the importer records when a Hugging Face configuration declares no
@@ -1758,6 +2170,133 @@ export const KERNEL_PROGRAM: ThreadProgram = Object.freeze({
 export const BACKBONE_LIMIT = 128
 
 /**
+ * Holds the most image tokens one encoder `encode` admits when its input names no `limit`.
+ *
+ * @example
+ * ```ts
+ * ENCODER_LIMIT // 1024
+ * ```
+ */
+export const ENCODER_LIMIT = 1024
+
+/**
+ * Holds the `general.architecture` value of a projector file, mirroring llama.cpp's `clip` files.
+ *
+ * @example
+ * ```ts
+ * CLIP_ARCHITECTURE // 'clip'
+ * ```
+ */
+export const CLIP_ARCHITECTURE = 'clip'
+
+/**
+ * Holds the `clip.projector_type` value of the one projector graph the encoder runs, llama.cpp's
+ * `qwen3vl` graph (`tools/mtmd/models/qwen3vl.cpp`).
+ *
+ * @example
+ * ```ts
+ * CLIP_PROJECTOR // 'qwen3vl_merger'
+ * ```
+ */
+export const CLIP_PROJECTOR = 'qwen3vl_merger'
+
+/**
+ * Maps the facts a projector file states about its graph to the `clip.*` metadata keys that hold
+ * them.
+ *
+ * @remarks
+ * `vision` mirrors `clip.has_vision_encoder`, `projector` mirrors `clip.projector_type`, `gelu`
+ * mirrors `clip.use_gelu`, and `deepstack` mirrors `clip.vision.is_deepstack_layers`, one flag per
+ * block.
+ *
+ * @example
+ * ```ts
+ * CLIP_KEYS.projector // 'clip.projector_type'
+ * ```
+ */
+export const CLIP_KEYS = Object.freeze({
+	vision: 'clip.has_vision_encoder',
+	projector: 'clip.projector_type',
+	gelu: 'clip.use_gelu',
+	deepstack: 'clip.vision.is_deepstack_layers',
+} as const)
+
+/**
+ * Maps each `Projector` member to the `clip.vision.*` metadata key that holds it.
+ *
+ * @example
+ * ```ts
+ * PROJECTOR_KEYS.dimension // 'clip.vision.embedding_length'
+ * ```
+ */
+export const PROJECTOR_KEYS = Object.freeze({
+	dimension: 'clip.vision.embedding_length',
+	layers: 'clip.vision.block_count',
+	heads: 'clip.vision.attention.head_count',
+	width: 'clip.vision.feed_forward_length',
+	projection: 'clip.vision.projection_dim',
+	patch: 'clip.vision.patch_size',
+	merge: 'clip.vision.spatial_merge_size',
+	size: 'clip.vision.image_size',
+	epsilon: 'clip.vision.attention.layer_norm_epsilon',
+	mean: 'clip.vision.image_mean',
+	scale: 'clip.vision.image_std',
+} as const)
+
+/**
+ * Holds the name of the normalization before the vision blocks, which llama.cpp's `qwen3vl` graph
+ * applies when a file holds it and the encoder refuses.
+ *
+ * @example
+ * ```ts
+ * VISION_PRE_NORM // 'v.pre_ln.weight'
+ * ```
+ */
+export const VISION_PRE_NORM = 'v.pre_ln.weight'
+
+/**
+ * Holds the frequency base of the vision encoder's two-axis rotary, as llama.cpp's `qwen3vl` graph
+ * passes it to `ggml_rope_multi`.
+ *
+ * @example
+ * ```ts
+ * VISION_THETA // 10000
+ * ```
+ */
+export const VISION_THETA = 10_000
+
+/**
+ * Holds the cubic coefficient of the tanh GELU, `GELU_COEF_A` in llama.cpp's `ggml-cpu/vec.h`, in
+ * single precision.
+ *
+ * @example
+ * ```ts
+ * GELU_COEFFICIENT === Math.fround(0.044715) // true
+ * ```
+ */
+export const GELU_COEFFICIENT = Math.fround(0.044715)
+
+/**
+ * Holds √(2/π) in single precision, `SQRT_2_OVER_PI` in llama.cpp's `ggml-cpu/vec.h`.
+ *
+ * @example
+ * ```ts
+ * GELU_SCALE === Math.fround(Math.sqrt(2 / Math.PI)) // true
+ * ```
+ */
+export const GELU_SCALE = Math.fround(0.7978845608028654)
+
+/**
+ * Holds the magnitude past which llama.cpp's table GELU returns 0 below and the input above.
+ *
+ * @example
+ * ```ts
+ * GELU_LIMIT // 10
+ * ```
+ */
+export const GELU_LIMIT = 10
+
+/**
  * Holds the largest seed a sampler takes, 2³² − 1.
  *
  * @remarks
@@ -1864,6 +2403,167 @@ export const LEARN_PROVIDER_NAME = 'learn'
  * ```
  */
 export const LEARN_PROVIDER_SAMPLER = Object.freeze({ temperature: 0.8, topK: 40, topP: 0.9 })
+
+/**
+ * Holds how many of the last token ids the presence penalty reads: Ollama's default
+ * `repeat_last_n`, which it passes to llama.cpp's penalty sampler as `penalty_last_n`.
+ *
+ * @example
+ * ```ts
+ * PRESENCE_WINDOW // 64
+ * ```
+ */
+export const PRESENCE_WINDOW = 64
+
+/**
+ * Holds the text that opens a chat turn in Qwen3.5's format, Ollama's `imStartTag`.
+ *
+ * @example
+ * ```ts
+ * QWEN35_TURN_OPEN // '<|im_start|>'
+ * ```
+ */
+export const QWEN35_TURN_OPEN = '<|im_start|>'
+
+/**
+ * Holds the text that ends a chat turn in Qwen3.5's format, Ollama's `imEndTag`.
+ *
+ * @example
+ * ```ts
+ * QWEN35_TURN_CLOSE // '<|im_end|>'
+ * ```
+ */
+export const QWEN35_TURN_CLOSE = '<|im_end|>'
+
+/**
+ * Holds the tag that opens a tool call in a Qwen3.5 reply.
+ *
+ * @example
+ * ```ts
+ * QWEN35_TOOL_OPEN // '<tool_call>'
+ * ```
+ */
+export const QWEN35_TOOL_OPEN = '<tool_call>'
+
+/**
+ * Holds the tag that closes a tool call in a Qwen3.5 reply.
+ *
+ * @example
+ * ```ts
+ * QWEN35_TOOL_CLOSE // '</tool_call>'
+ * ```
+ */
+export const QWEN35_TOOL_CLOSE = '</tool_call>'
+
+/**
+ * Holds the tag that opens a tool result in a Qwen3.5 prompt.
+ *
+ * @example
+ * ```ts
+ * QWEN35_RESPONSE_OPEN // '<tool_response>'
+ * ```
+ */
+export const QWEN35_RESPONSE_OPEN = '<tool_response>'
+
+/**
+ * Holds the tag that closes a tool result in a Qwen3.5 prompt.
+ *
+ * @example
+ * ```ts
+ * QWEN35_RESPONSE_CLOSE // '</tool_response>'
+ * ```
+ */
+export const QWEN35_RESPONSE_CLOSE = '</tool_response>'
+
+/**
+ * Holds the text Ollama's `qwen3.5` renderer writes after `system` and a line break, before the
+ * first tool definition, when a request advertises tools.
+ *
+ * @remarks
+ * Read from Ollama 0.40.19's `model/renderers/qwen35.go`, line 235.
+ *
+ * @example
+ * ```ts
+ * QWEN35_TOOL_PREAMBLE.endsWith('<tools>') // true
+ * ```
+ */
+export const QWEN35_TOOL_PREAMBLE: string =
+	'# Tools\n\nYou have access to the following functions:\n\n<tools>'
+
+/**
+ * Holds the text Ollama's `qwen3.5` renderer writes after the last tool definition: the closing
+ * `</tools>` tag, the call format, and the reminder.
+ *
+ * @remarks
+ * Read from Ollama 0.40.19's `model/renderers/qwen35.go`, lines 19 to 43, its `qwen35ToolPostamble`.
+ *
+ * @example
+ * ```ts
+ * QWEN35_TOOL_POSTAMBLE.endsWith('</IMPORTANT>') // true
+ * ```
+ */
+export const QWEN35_TOOL_POSTAMBLE: string =
+	'\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>'
+
+/**
+ * Holds the pattern of a tag Ollama's tool-call reader rewrites into an XML element with a `name`
+ * attribute: `<tag=value>` becomes `<tag name="value">`, `qwenTagRegex`.
+ *
+ * @remarks
+ * Read from Ollama 0.40.19's `model/parsers/qwen3coder.go`, line 421. Go's `\w` is the ASCII word
+ * class JavaScript's `\w` matches without the `u` flag.
+ *
+ * @example
+ * ```ts
+ * '<function=refund>'.replace(QWEN35_TAG_PATTERN, '<$1 name="$2">') // '<function name="refund">'
+ * ```
+ */
+export const QWEN35_TAG_PATTERN = /<(\w+)=([^>]+)>/g
+
+/**
+ * Holds the pattern of an element tag Ollama's tool-call reader keeps as markup, `qwenXMLTagRegex`:
+ * an opening or closing `function` or `parameter` tag, with an optional `name` attribute.
+ *
+ * @remarks
+ * Read from Ollama 0.40.19's `model/parsers/qwen3coder.go`, line 422. Go's `\s` is the class of tab,
+ * line feed, form feed, carriage return, and space, written out here.
+ *
+ * @example
+ * ```ts
+ * '<parameter name="order">'.match(QWEN35_ELEMENT_PATTERN) // ['<parameter name="order">']
+ * ```
+ */
+export const QWEN35_ELEMENT_PATTERN = /<\/?(?:function|parameter)(?:[\t\n\f\r ]+name="[^"]*")?>/g
+
+/**
+ * Holds the prefix of a tool call's id, as Ollama's `toolCallId` writes it.
+ *
+ * @example
+ * ```ts
+ * TOOL_ID_PREFIX // 'call_'
+ * ```
+ */
+export const TOOL_ID_PREFIX = 'call_'
+
+/**
+ * Holds the characters of a tool call's id after its prefix, as Ollama's `toolCallId` draws them.
+ *
+ * @example
+ * ```ts
+ * TOOL_ID_ALPHABET.length // 36
+ * ```
+ */
+export const TOOL_ID_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789'
+
+/**
+ * Holds how many characters a tool call's id draws after its prefix, as Ollama's `toolCallId` does.
+ *
+ * @example
+ * ```ts
+ * TOOL_ID_LENGTH // 8
+ * ```
+ */
+export const TOOL_ID_LENGTH = 8
 
 /**
  * Holds the most levels a chat template nests below its top: blocks, expressions, and parentheses.
@@ -2143,3 +2843,83 @@ export const JINJA_OPERATOR_FEATURES = Object.freeze({
 	'%': 'modulo',
 	'**': 'power',
 } as const)
+
+/**
+ * Lists SHA-256's 64 round constants, FIPS 180-4 § 4.2.2.
+ *
+ * @example
+ * ```ts
+ * SHA256_ROUNDS[0] // 0x428a2f98
+ * ```
+ */
+export const SHA256_ROUNDS: readonly number[] = Object.freeze([
+	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+	0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+	0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+	0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+	0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+	0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+	0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+	0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+])
+
+/**
+ * Holds the state a SHA-256 computation starts from: FIPS 180-4 § 5.3.3's initial hash value, no
+ * buffered bytes, and no bytes absorbed.
+ *
+ * @example
+ * ```ts
+ * finishSHA256(SHA256_START) // 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+ * ```
+ */
+export const SHA256_START: SHA256State = Object.freeze({
+	words: Object.freeze([
+		0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+	]),
+	tail: Object.freeze(new Uint8Array(0)),
+	length: 0,
+})
+
+/**
+ * Holds the length from which `digestBytes` digests through `updateSHA256` rather than
+ * `crypto.subtle`, which refuses 2^31 bytes or more on Node 22 (read 2026-11-28 on Node 22.23.5).
+ *
+ * @example
+ * ```ts
+ * SHA256_LIMIT // 2147483648
+ * ```
+ */
+export const SHA256_LIMIT = 2 ** 31
+
+/**
+ * Holds the most bytes `digestBytes` absorbs between two yields to the event loop on its
+ * `updateSHA256` path.
+ *
+ * @example
+ * ```ts
+ * SHA256_PIECE // 67108864
+ * ```
+ */
+export const SHA256_PIECE = 2 ** 26
+
+/**
+ * Holds the most 64-byte blocks `updateSHA256` hands one `compressSHA256` call, so the call's
+ * message schedule stays at 256 KiB.
+ *
+ * @example
+ * ```ts
+ * SHA256_BLOCKS // 1024
+ * ```
+ */
+export const SHA256_BLOCKS = 1024
+
+/**
+ * Holds the most bytes one host read of a byte source takes, and its default: a longer range reads
+ * in pieces of this length, under the 2^31 bytes one `node:fs` read admits.
+ *
+ * @example
+ * ```ts
+ * PIECE_LIMIT // 1073741824
+ * ```
+ */
+export const PIECE_LIMIT = 2 ** 30

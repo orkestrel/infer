@@ -4,10 +4,16 @@ import type {
 	BackboneInput,
 	BackboneInterface,
 	ByteSourceInterface,
+	ChatFormatInterface,
 	ChatTemplateInterface,
 	ChatTemplateOptions,
+	DrafterInput,
+	DrafterInterface,
+	EncoderInput,
+	EncoderInterface,
 	ExecutorContext,
 	ExecutorInterface,
+	VisionContext,
 	GGUFValue,
 	HeadInput,
 	HeadInterface,
@@ -23,6 +29,8 @@ import { createTimeout, isTimeoutSignal } from '@orkestrel/timeout'
 import { compileKernel } from './compilers.js'
 import {
 	BACKBONE_LIMIT,
+	DRAFTER_COUNT,
+	ENCODER_LIMIT,
 	GGUF_KEYS,
 	KERNEL_PAGES,
 	LLAMA_TENSORS,
@@ -36,9 +44,18 @@ import { LearnError } from './errors.js'
 import {
 	buildRangeHeaders,
 	checkCount,
+	checkDrafterBinding,
 	checkSignal,
+	computeDrafterLayout,
 	computeMemoryLength,
+	readDrafterArchitecture,
+	writeDrafterWeights,
+	computeProjectorLayout,
 	computeTensorCount,
+	computeVisionLayout,
+	readProjector,
+	writeProjectorWeights,
+	computeRoundLayout,
 	computeWeightLayout,
 	readArchitecture,
 	readGGUFFile,
@@ -60,8 +77,11 @@ import {
 import { parseRangeResponse } from './parsers.js'
 import { Backbone } from './backbones/Backbone.js'
 import { ChatTemplate } from './chats/ChatTemplate.js'
+import { Drafter } from './drafters/Drafter.js'
+import { Encoder } from './encoders/Encoder.js'
 import { SerialExecutor } from './executors/SerialExecutor.js'
 import { ThreadExecutor } from './executors/ThreadExecutor.js'
+import { Qwen35Format } from './formats/Qwen35Format.js'
 import { Head } from './heads/Head.js'
 import { LearnJudge } from './judges/LearnJudge.js'
 import { LearnProvider } from './providers/LearnProvider.js'
@@ -231,7 +251,8 @@ export function createThreadDeadline(
  * @remarks
  * Reads the whole file through the source, digests it, reads its architecture and tokenizer, lays
  * every block's weights, each matrix in its file's format, into a memory sized by
- * `computeWeightLayout` and shared when the executor's `shared` is `true`, compiles the kernel for
+ * `computeWeightLayout` and the `computeRoundLayout` region after it, and shared when the executor's
+ * `shared` is `true`, compiles the kernel for
  * the mode, and starts the executor. The memory holds
  * every block, so one backbone embeds at every depth from 1 to `architecture.layers`. Rejects with
  * the `ARGUMENT` code for a `limit` that is not a positive integer or whose memory exceeds one
@@ -290,10 +311,18 @@ export async function createBackbone(
 	const regions = 4 * computeMemoryLength(architecture, limit)
 	const weights =
 		regions > most ? undefined : computeWeightLayout(architecture, limit, header.tensors)
-	const pages = Math.ceil((weights?.length ?? regions) / MEMORY_PAGE)
+	const length =
+		weights === undefined ? regions : computeRoundLayout(architecture, weights.length).length
+	const pages = Math.ceil(length / MEMORY_PAGE)
 	if (weights === undefined || pages > KERNEL_PAGES) {
 		const floor = 4 * computeMemoryLength(architecture, 1)
-		const least = floor > most ? floor : computeWeightLayout(architecture, 1, header.tensors).length
+		const least =
+			floor > most
+				? floor
+				: computeRoundLayout(
+						architecture,
+						computeWeightLayout(architecture, 1, header.tensors).length,
+					).length
 		throw new LearnError(
 			`The base at a limit of ${limit} needs ${pages} memory pages; one WebAssembly memory holds ${KERNEL_PAGES}.`,
 			{ code: least > most ? 'FORMAT' : 'ARGUMENT', context: { limit, pages } },
@@ -322,6 +351,145 @@ export async function createBackbone(
 	const output = LLAMA_TENSORS['lm_head.weight']
 	const tied = !header.tensors.some((tensor) => tensor.name === output)
 	return new Backbone({ context, weights, executor, digest, tokenizer, tied })
+}
+
+/**
+ * Creates an encoder by reading a projector file into a memory of its own and starting its executor
+ * on that memory.
+ *
+ * @remarks
+ * Reads the whole file through the source, digests it, reads its projector as `readProjector`
+ * states, lays its weights out as `computeProjectorLayout` places them after the activations
+ * `computeVisionLayout` places for the limit, writes them into a WebAssembly memory sized for that
+ * layout, shared when the executor's `shared` is `true`, compiles the kernel for the mode, and starts
+ * the executor on the vision context. The memory and the executor are the encoder's alone, so pass
+ * an executor no backbone holds. Rejects with the `ARGUMENT` code for a limit that is not a positive
+ * integer and for one whose layout passes `KERNEL_PAGES` pages, with the `FORMAT` code for a file
+ * `readProjector` or `computeProjectorLayout` refuses, and with the `ABORT` code when the signal
+ * aborts; an executor whose start fails is destroyed.
+ *
+ * @param source - The projector file's bytes
+ * @param input - The executor, not yet started, the kernel mode, the token limit, and the signal.
+ * Default `strict`: `false`; default `limit`: `ENCODER_LIMIT`
+ * @returns The encoder, loaded and started
+ *
+ * @example
+ * ```ts
+ * const encoder = await createEncoder(new MemorySource(bytes), { executor: createSerialExecutor() })
+ * const embedding = await encoder.encode(image)
+ * ```
+ */
+export async function createEncoder(
+	source: ByteSourceInterface,
+	input: EncoderInput,
+): Promise<EncoderInterface> {
+	const { executor, signal } = input
+	const strict = input.strict ?? false
+	const limit = input.limit ?? ENCODER_LIMIT
+	checkCount(limit, 'An encoder', 'limit')
+	checkSignal(signal, 'The encoder load')
+	const [bytes, digest, header] = await readGGUFFile(source, 'The encoder load', signal)
+	const projector = readProjector(header.metadata)
+	const most = KERNEL_PAGES * MEMORY_PAGE
+	const regions = computeVisionLayout(projector, limit).weights
+	const weights =
+		regions > most ? undefined : computeProjectorLayout(projector, limit, header.tensors)
+	const pages = Math.ceil((weights?.length ?? regions) / MEMORY_PAGE)
+	if (weights === undefined || pages > KERNEL_PAGES) {
+		throw new LearnError(
+			`The projector at a limit of ${limit} needs ${pages} memory pages; one WebAssembly memory holds ${KERNEL_PAGES}.`,
+			{ code: 'ARGUMENT', context: { limit, pages } },
+		)
+	}
+	const memory = new WebAssembly.Memory({ initial: pages, maximum: pages, shared: executor.shared })
+	writeProjectorWeights(memory, bytes, header, weights)
+	const module = compileKernel(strict, executor.shared)
+	const context: VisionContext = {
+		memory,
+		strict,
+		projector,
+		limit,
+		...(module === undefined ? {} : { module }),
+	}
+	try {
+		await executor.start(context, signal)
+	} catch (error) {
+		await executor.destroy()
+		throw error
+	}
+	return new Encoder({ context, weights, executor, digest })
+}
+
+/**
+ * Creates a drafter by reading a draft file into a memory of its own, bound to the backbone it
+ * proposes for, and starting its executor on that memory.
+ *
+ * @remarks
+ * Reads the whole file through the source, digests it, reads its shape as `readDrafterArchitecture`
+ * states, refuses a shape `checkDrafterBinding` refuses against the backbone's, lays its weights out
+ * as `computeDrafterLayout` places them for the backbone's `limit`, writes them into a WebAssembly
+ * memory sized for that layout, shared when the executor's `shared` is `true`, compiles the kernel
+ * for the backbone's mode, and starts the executor. The memory and the executor are the drafter's
+ * alone, so pass an executor no backbone holds. Rejects with the `ARGUMENT` code for a `count` that is
+ * no positive integer and for a layout that passes `KERNEL_PAGES` pages, with the `BINDING` code for
+ * a shape that does not fit the backbone, with the `FORMAT` code for a file that is no draft file the
+ * forward reads, and with the `ABORT` code when the signal aborts; each leaves the executor
+ * unstarted. An executor whose start fails is destroyed.
+ *
+ * @param source - The draft file's bytes
+ * @param input - The backbone, the executor, not yet started, the tokens each proposal holds, and the
+ * signal. Default `count`: `DRAFTER_COUNT`
+ * @returns The drafter, loaded and started
+ *
+ * @example
+ * ```ts
+ * const drafter = await createDrafter(new MemorySource(bytes), {
+ * 	backbone,
+ * 	executor: createSerialExecutor(),
+ * })
+ * const tokens = await Array.fromAsync(backbone.generate(prompt, { drafter, limit: 8 }))
+ * ```
+ */
+export async function createDrafter(
+	source: ByteSourceInterface,
+	input: DrafterInput,
+): Promise<DrafterInterface> {
+	const { backbone, executor, signal } = input
+	const count = input.count ?? DRAFTER_COUNT
+	const { strict, limit } = backbone
+	checkCount(count, 'A drafter', 'count')
+	checkSignal(signal, 'The drafter load')
+	const [bytes, digest, header] = await readGGUFFile(source, 'The drafter load', signal)
+	const architecture = readDrafterArchitecture(header.metadata)
+	checkDrafterBinding(architecture, backbone.architecture)
+	const most = KERNEL_PAGES * MEMORY_PAGE
+	const regions = 4 * computeMemoryLength(architecture, limit)
+	const weights =
+		regions > most ? undefined : computeDrafterLayout(architecture, limit, header.tensors)
+	const pages = Math.ceil((weights?.length ?? regions) / MEMORY_PAGE)
+	if (weights === undefined || pages > KERNEL_PAGES) {
+		throw new LearnError(
+			`The draft file at a limit of ${limit} needs ${pages} memory pages; one WebAssembly memory holds ${KERNEL_PAGES}.`,
+			{ code: 'ARGUMENT', context: { limit, pages } },
+		)
+	}
+	const memory = new WebAssembly.Memory({ initial: pages, maximum: pages, shared: executor.shared })
+	writeDrafterWeights(memory, bytes, header, weights)
+	const module = compileKernel(strict, executor.shared)
+	const context: ExecutorContext = {
+		memory,
+		strict,
+		architecture,
+		limit,
+		...(module === undefined ? {} : { module }),
+	}
+	try {
+		await executor.start(context, signal)
+	} catch (error) {
+		await executor.destroy()
+		throw error
+	}
+	return new Drafter({ context, weights, executor, digest, base: backbone.digest, count })
 }
 
 /**
@@ -430,6 +598,21 @@ export function createLearnJudge(options: LearnJudgeOptions): JudgeInterface {
  */
 export function createChatTemplate(options: ChatTemplateOptions): ChatTemplateInterface {
 	return new ChatTemplate(options)
+}
+
+/**
+ * Creates the chat format of Ollama's built-in `qwen3.5` renderer and parser, behind
+ * `ChatFormatInterface`.
+ *
+ * @returns The format
+ *
+ * @example
+ * ```ts
+ * const provider = createLearnProvider({ backbone, format: createQwen35Format() })
+ * ```
+ */
+export function createQwen35Format(): ChatFormatInterface {
+	return new Qwen35Format()
 }
 
 /**

@@ -1,4 +1,4 @@
-import { parseContentRange, parseRangeResponse } from '@src/core'
+import { parseContentRange, parseGoFloat, parseGoInteger, parseRangeResponse } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { createRangeFetch } from '../../setup.js'
 
@@ -64,5 +64,35 @@ describe('parseRangeResponse', () => {
 				new Response(null, { status: 206, headers: { 'content-range': 'bytes 5-3/100' } }),
 			),
 		).toBeUndefined()
+	})
+})
+
+describe('parseGoInteger', () => {
+	it("parses a signed base-10 integer of 64 bits as Go's ParseInt does, and refuses the rest", () => {
+		expect(
+			['+007', '-0', '9223372036854775807', '-9223372036854775808'].map((text) =>
+				parseGoInteger(text),
+			),
+		).toStrictEqual([7, 0, 2 ** 63, -(2 ** 63)])
+		for (const text of ['9223372036854775808', '7.0', '1e3', '0x10', ' 7', '', '1_000']) {
+			expect(parseGoInteger(text)).toBeUndefined()
+		}
+	})
+})
+
+describe('parseGoFloat', () => {
+	it("parses decimals, hexadecimals, and the named values as Go's ParseFloat does", () => {
+		expect(
+			['1.', '.5', '+2e3', '0x1.8p1', 'INF', '-infinity', '1e-400'].map((text) =>
+				parseGoFloat(text),
+			),
+		).toStrictEqual([1, 0.5, 2000, 3, Infinity, -Infinity, 0])
+		expect(parseGoFloat('NaN')).toBeNaN()
+	})
+
+	it('refuses a number past the 64-bit range and text Go refuses', () => {
+		for (const text of ['1e400', '-1e400', '+nan', 'infin', '0x1.8', '1_0', '', '.', 'e5']) {
+			expect(parseGoFloat(text)).toBeUndefined()
+		}
 	})
 })

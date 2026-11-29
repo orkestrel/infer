@@ -6,6 +6,7 @@ import type {
 	MemoryLayout,
 	MixerInterface,
 	MixerOptions,
+	RotaryPosition,
 	WeightLayout,
 } from '../types.js'
 import { ARCHITECTURE_FAMILIES } from '../constants.js'
@@ -14,6 +15,7 @@ import {
 	buildRunCommands,
 	computeMemoryLayout,
 	computeProjection,
+	computeRotaryAxes,
 	computeRotaryTable,
 	computeSigmoid,
 	writeNormedRows,
@@ -28,14 +30,17 @@ import {
  * thread, the steps its family's `ARCHITECTURE_FAMILIES` entry names: where `gated` is `true`, each
  * query head's gate, stored as its sigmoid in the `gates` rows, and the query heads moved together over
  * the gates; where `normed` is `true`, each query and key head's RMS normalization with its block's
- * gain; and the rotation of each query and key head's first `rotary` elements at the token's position,
- * pairing adjacent elements where `interleaved` is `true` and elements half the rotary width apart
- * otherwise. It caches the keys and values at the position, runs the executor's attention pass, scales
- * each output by its gate where `gated` is `true`, and writes the output projection into the normed
- * rows. The calling thread's steps run in double precision, storing each element in single precision,
- * and the sigmoid exponentiates as the context's mode does. A forward reads only cache rows it has
- * written, so `clear` has nothing to reset. Construction refuses an architecture with no attention
- * block with the `ARGUMENT` code.
+ * gain; and the rotation of each query and key head's first `rotary` elements at the token's
+ * `RotaryPosition`, pairing adjacent elements where `interleaved` is `true` and elements half the
+ * rotary width apart otherwise. Each pair turns by the axis `computeRotaryAxes` gives it, and a pair
+ * of the fourth axis by position 0. It caches the keys and values at the token's cache row, runs the
+ * executor's attention pass, scales each output by its gate where `gated` is `true`, and writes the
+ * output projection into the normed rows. The calling thread's steps run in double precision,
+ * storing each element in single precision, and the sigmoid exponentiates as the context's mode does.
+ * A forward reads only cache rows it has written, so `clear` and `replay` have nothing to reset or
+ * rerun, and `mix` keeps nothing. Construction refuses an architecture with no attention block with
+ * the `ARGUMENT` code, and `mix` refuses positions of another count than its tokens, or an axis value
+ * that is no integer from 0 to below the context's `limit`, with the `ARGUMENT` code.
  *
  * @example
  * ```ts
@@ -50,6 +55,7 @@ export class AttentionMixer implements MixerInterface {
 	readonly #weights: WeightLayout
 	readonly #layout: MemoryLayout
 	readonly #rotary: Float64Array
+	readonly #axes: readonly number[]
 	readonly #view: Float32Array
 
 	/**
@@ -70,19 +76,30 @@ export class AttentionMixer implements MixerInterface {
 		this.#weights = weights
 		this.#layout = computeMemoryLayout(context.architecture, context.limit)
 		this.#rotary = computeRotaryTable(context.architecture, context.limit)
+		this.#axes = computeRotaryAxes(context.architecture)
 		this.#view = new Float32Array(context.memory.buffer)
 	}
 
 	/**
-	 * Mixes `count` tokens at positions `past` onward through one attention block, writing the output
-	 * projection into the normed rows.
+	 * Mixes `count` tokens into cache rows `past` onward through one attention block, each turning by
+	 * its rotary position, writing the output projection into the normed rows.
 	 *
 	 * @param layer - The block, an attention block
 	 * @param count - The number of tokens
 	 * @param past - The number of tokens the block's cache already holds
+	 * @param positions - Each token's rotary position, in order. Default: `[past + i, past + i, past + i]`
+	 * for token `i`
+	 * @param _keep - Unread: an attention block keeps nothing for `replay`
 	 */
-	mix(layer: number, count: number, past: number): void {
+	mix(
+		layer: number,
+		count: number,
+		past: number,
+		positions?: readonly RotaryPosition[],
+		_keep?: boolean,
+	): void {
 		const [block, cache] = this.#read(layer)
+		this.#check(count, positions)
 		const { architecture, strict } = this.#context
 		const { family, dimension, queries, groups, head, epsilon } = architecture
 		const { gated, normed } = ARCHITECTURE_FAMILIES[family]
@@ -112,7 +129,8 @@ export class AttentionMixer implements MixerInterface {
 			this.#executor.multiply(command)
 		}
 		for (let token = 0; token < count; token += 1) {
-			const position = past + token
+			const slot = past + token
+			const position = positions?.[token] ?? [slot, slot, slot]
 			const row = activations + projected + token * projection
 			if (gated) this.#gate(row, activations + gates + token * width, strict)
 			if (normed) {
@@ -121,8 +139,8 @@ export class AttentionMixer implements MixerInterface {
 			}
 			this.#rotate(row, queries, position)
 			this.#rotate(row + keyed, groups, position)
-			view.copyWithin(cache.keys + position * span, row + keyed, row + keyed + span)
-			view.copyWithin(cache.values + position * span, row + keyed + span, row + keyed + 2 * span)
+			view.copyWithin(cache.keys + slot * span, row + keyed, row + keyed + span)
+			view.copyWithin(cache.values + slot * span, row + keyed + span, row + keyed + 2 * span)
 		}
 		this.#executor.attend({ layer, count, past })
 		if (gated) {
@@ -153,6 +171,39 @@ export class AttentionMixer implements MixerInterface {
 		this.#read(layer)
 	}
 
+	/**
+	 * Reruns nothing: a forward reads only the key and value rows it wrote, so the rows past the kept
+	 * ones are never read.
+	 *
+	 * @param layer - The block, an attention block
+	 * @param _count - Unread: the number of kept rows
+	 *
+	 * @example
+	 * ```ts
+	 * mixer.replay(3, 1) // leaves block 3's key and value rows as they are
+	 * ```
+	 */
+	replay(layer: number, _count: number): void {
+		this.#read(layer)
+	}
+
+	// Refuses positions of another count than the tokens, or an axis value the rotary table lacks.
+	#check(count: number, positions: readonly RotaryPosition[] | undefined): void {
+		if (positions === undefined) return
+		const { limit } = this.#context
+		const fits =
+			positions.length === count &&
+			positions.every((position) =>
+				position.every((value) => Number.isInteger(value) && value >= 0 && value < limit),
+			)
+		if (!fits) {
+			throw new LearnError(
+				`An attention block turns ${count} tokens by ${positions.length} rotary positions; it needs one per token, each axis an integer from 0 to below ${limit}.`,
+				{ code: 'ARGUMENT', context: { count, positions: positions.length, limit } },
+			)
+		}
+	}
+
 	// Reads one block's weights and cache, refusing a block that runs another mixer.
 	#read(layer: number): readonly [AttentionLayout, AttentionCache] {
 		const block = this.#weights.blocks[layer]
@@ -180,16 +231,19 @@ export class AttentionMixer implements MixerInterface {
 		}
 	}
 
-	// Rotates the first `rotary` elements of `heads` heads of one row in place by a position's angles.
-	#rotate(offset: number, heads: number, position: number): void {
+	// Rotates the first `rotary` elements of `heads` heads of one row in place, each pair by its axis's
+	// value of the position, and a pair of the fourth axis by position 0.
+	#rotate(offset: number, heads: number, position: RotaryPosition): void {
 		const { family, head, rotary } = this.#context.architecture
 		const { interleaved } = ARCHITECTURE_FAMILIES[family]
 		const half = rotary / 2
 		const view = this.#view
 		const table = this.#rotary
+		const axes = this.#axes
 		for (let index = 0; index < heads * half; index += 1) {
 			const pair = index % half
-			const angle = 2 * (position * half + pair)
+			const value = position[axes[pair] ?? 3] ?? 0
+			const angle = 2 * (value * half + pair)
 			const cosine = table[angle] ?? 0
 			const sine = table[angle + 1] ?? 0
 			const start = offset + Math.floor(index / half) * head + (interleaved ? 2 * pair : pair)

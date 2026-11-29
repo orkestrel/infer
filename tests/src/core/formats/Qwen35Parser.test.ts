@@ -1,0 +1,105 @@
+import { captureError } from '@orkestrel/test'
+import { isLearnError, Qwen35Parser, TOOL_ID_ALPHABET } from '@src/core'
+import { describe, expect, it } from 'vitest'
+import { QWEN35_PARSER_TOOLS, QWEN35_PARSES } from '../../../setup.js'
+
+describe('Qwen35Parser', () => {
+	it.each(QWEN35_PARSES)('reads $name, piece by piece', (fixture) => {
+		const parser = new Qwen35Parser({
+			think: fixture.think,
+			...(fixture.tools === undefined ? {} : { tools: fixture.tools }),
+		})
+		const read = fixture.steps.map((step) => {
+			const before = parser.result.calls.length
+			const deltas = parser.read(step.text)
+			return {
+				thinking: deltas
+					.flatMap((delta) => (delta.channel === 'thinking' ? [delta.text] : []))
+					.join(''),
+				content: deltas
+					.flatMap((delta) => (delta.channel === 'content' ? [delta.text] : []))
+					.join(''),
+				calls: parser.result.calls.slice(before).map((call) => [call.name, call.arguments]),
+			}
+		})
+		expect(read).toStrictEqual(
+			fixture.steps.map((step) => ({
+				thinking: step.thinking,
+				content: step.content,
+				calls: step.calls,
+			})),
+		)
+		expect(parser.stop()).toStrictEqual([])
+		expect(parser.result.thinking).toBe(fixture.steps.map((step) => step.thinking).join(''))
+		expect(parser.result.content).toBe(fixture.steps.map((step) => step.content).join(''))
+	})
+
+	it('reads the same deltas whole as split into single characters', () => {
+		const text =
+			'<think>\nThe order is late. </think>\n\nIt ships <today>.<tool_call>\n<function=get_weather>\n<parameter=days>\n2\n</parameter>\n</function>\n</tool_call>Done.'
+		const whole = new Qwen35Parser({ tools: QWEN35_PARSER_TOOLS })
+		const split = new Qwen35Parser({ tools: QWEN35_PARSER_TOOLS })
+		whole.read(text)
+		for (const character of text) split.read(character)
+		whole.stop()
+		split.stop()
+		expect(split.result.thinking).toBe(whole.result.thinking)
+		expect(split.result.content).toBe(whole.result.content)
+		expect(whole.result).toMatchObject({
+			thinking: 'The order is late.',
+			content: 'It ships <today>.Done.',
+		})
+		expect(split.result.calls.map((call) => call.arguments)).toStrictEqual([{ days: 2 }])
+	})
+
+	it('reads a call only once its closing tag arrives, so a reply without it parses no call', () => {
+		const call =
+			'<tool_call>\n<function=get_weather>\n<parameter=days>\n2\n</parameter>\n</function>'
+		const closed = new Qwen35Parser({ think: false, tools: QWEN35_PARSER_TOOLS })
+		const open = new Qwen35Parser({ think: false, tools: QWEN35_PARSER_TOOLS })
+		closed.read(`${call}\n</tool_call>`)
+		open.read(call)
+		closed.stop()
+		open.stop()
+		expect(closed.result.calls.map((entry) => entry.name)).toStrictEqual(['get_weather'])
+		expect(open.result.calls).toStrictEqual([])
+	})
+
+	it("gives each call Ollama's id form, call_ and 8 lowercase letters or digits", () => {
+		const parser = new Qwen35Parser({ think: false })
+		parser.read(
+			'<tool_call><function=a></function></tool_call><tool_call><function=b></function></tool_call>',
+		)
+		const ids = parser.result.calls.map((call) => call.id)
+		expect(ids).toHaveLength(2)
+		for (const id of ids) {
+			expect(id).toMatch(/^call_.{8}$/)
+			expect([...id.slice(5)].every((character) => TOOL_ID_ALPHABET.includes(character))).toBe(true)
+		}
+	})
+
+	it('refuses a call Go cannot decode with FORMAT, and a read after stop with ARGUMENT', () => {
+		const parser = new Qwen35Parser({ think: false })
+		const decoded = captureError(() =>
+			parser.read('<tool_call><parameter=order>7</parameter></tool_call>'),
+		)
+		const stopped = new Qwen35Parser()
+		stopped.stop()
+		const again = captureError(() => stopped.read('more'))
+		expect(isLearnError(decoded) && [decoded.code, decoded.context]).toStrictEqual([
+			'FORMAT',
+			{ reason: 'expected element type <function> but have <parameter>' },
+		])
+		expect(isLearnError(again) && again.code).toBe('ARGUMENT')
+	})
+
+	it('refuses a tool definition Go cannot decode with ARGUMENT at construction', () => {
+		const error = captureError(
+			() => new Qwen35Parser({ tools: [{ name: 'refund', parameters: { required: 'order' } }] }),
+		)
+		expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
+			'ARGUMENT',
+			{ path: 'refund.parameters.required' },
+		])
+	})
+})

@@ -4,9 +4,12 @@ import {
 	buildSourceError,
 	checkRead,
 	checkSignal,
+	checkSourcePiece,
 	checkSourceSize,
 	LearnError,
 	renderQuoted,
+	PIECE_LIMIT,
+	computePieces,
 } from '@src/core'
 import { open } from 'node:fs/promises'
 
@@ -14,12 +17,15 @@ import { open } from 'node:fs/promises'
  * Reads a model file from the local file system through `node:fs`.
  *
  * @remarks
- * Each read opens the file, reads its range, and closes it, so the source holds no handle and needs
- * no teardown. `size` is the length the file had when the source was created; a read the file no
- * longer holds rejects with the `SOURCE` code, as does a host failure, which the error carries as its
- * cause. A read past `size` rejects with the `SOURCE` code, a negative or fractional range with the
- * `ARGUMENT` code, and an aborted signal with the `ABORT` code. Create one through
- * `createFileSource`, which reads the size.
+ * Each read opens the file, reads its range one host read per piece of at most `piece` bytes, in
+ * order, into one array, and closes it, so the source holds no handle and needs no teardown. A
+ * failing close leaves the read's own outcome in place. `size` is the length the file had when the
+ * source was created; a read the file no longer holds rejects with the `SOURCE` code, naming the
+ * piece that came up short, as does a host failure, which the error carries as its cause. A read past
+ * `size` rejects with the `SOURCE` code, a negative or fractional range with the `ARGUMENT` code, and
+ * an aborted signal with the `ABORT` code. A `size` that is not a non-negative integer, or a `piece`
+ * that is not an integer from 1 to `PIECE_LIMIT`, throws with the `ARGUMENT` code. Create one
+ * through `createFileSource`, which reads the size.
  *
  * @example
  * ```ts
@@ -30,18 +36,24 @@ import { open } from 'node:fs/promises'
 export class FileSource implements ByteSourceInterface {
 	readonly #path: string | URL
 	readonly #size: number
+	readonly #piece: number
+	readonly #open: typeof open
 
 	/**
 	 * Creates a source over a file of a known length.
 	 *
 	 * @param path - The file's path or `file:` URL
-	 * @param options - The file's length in bytes
+	 * @param options - The file's length in bytes, the most bytes one host read takes, and the
+	 * function that opens the file
 	 */
 	constructor(path: string | URL, options: FileSourceOptions) {
-		const { size } = options
+		const { size, piece = PIECE_LIMIT } = options
 		checkSourceSize(size, 'A file source')
+		checkSourcePiece(piece, 'A file source')
 		this.#path = path
 		this.#size = size
+		this.#piece = piece
+		this.#open = options.open ?? open
 	}
 
 	get size(): number {
@@ -65,7 +77,7 @@ export class FileSource implements ByteSourceInterface {
 		checkSignal(signal, 'The read')
 		const bytes = new Uint8Array(length)
 		if (length === 0) return bytes
-		const handle = await open(this.#path, 'r').catch((error: unknown) => {
+		const handle = await this.#open(this.#path, 'r').catch((error: unknown) => {
 			throw buildSourceError(
 				error,
 				`The file ${renderQuoted(String(this.#path))} cannot be opened.`,
@@ -73,12 +85,14 @@ export class FileSource implements ByteSourceInterface {
 			)
 		})
 		try {
-			const { bytesRead } = await handle.read(bytes, 0, length, offset)
-			if (bytesRead !== length) {
-				throw new LearnError(
-					`The file ${renderQuoted(String(this.#path))} returned ${bytesRead} of the ${length} bytes at ${offset}; it is shorter than its ${this.#size}-byte size.`,
-					{ code: 'SOURCE', context: { offset, length, read: bytesRead } },
-				)
+			for (const [first, size] of computePieces(offset, length, this.#piece)) {
+				const { bytesRead } = await handle.read(bytes, first - offset, size, first)
+				if (bytesRead !== size) {
+					throw new LearnError(
+						`The file ${renderQuoted(String(this.#path))} returned ${bytesRead} of the ${size} bytes at ${first}; it is shorter than its ${this.#size}-byte size.`,
+						{ code: 'SOURCE', context: { offset: first, length: size, read: bytesRead } },
+					)
+				}
 			}
 		} catch (error) {
 			throw buildSourceError(
@@ -87,7 +101,7 @@ export class FileSource implements ByteSourceInterface {
 				signal,
 			)
 		} finally {
-			await handle.close()
+			await handle.close().catch(() => undefined)
 		}
 		checkSignal(signal, 'The read')
 		return bytes

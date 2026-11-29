@@ -23,6 +23,11 @@ import {
 	GENERATION_DIGEST_OUTPUTS,
 	PARITY_DIGEST,
 	PARITY_STATES,
+	buildRotaryHybridBase,
+	computeRoundDigest,
+	ROUND_DIGEST,
+	computeDrafterGenerations,
+	DRAFTER_GENERATIONS,
 } from '../../setup.js'
 
 const BASE = buildTinyBase()
@@ -148,5 +153,23 @@ describe('the strict generations on the serial executor, in Node', () => {
 		expect(reseeded.digest).toMatch(/^[0-9a-f]{64}$/)
 		expect(reseeded.digest).not.toBe(reading.digest)
 		expect(reseeded.digest).not.toBe(GENERATION_DIGEST)
+	})
+})
+
+// A round over an image and its rollback: Node and Chromium read one committed digest.
+describe('Drafter', () => {
+	it('reads the committed drafter generations on the serial executor: the tokens of a generation without the drafter, at 1, 2, and 4 proposals a step', async () => {
+		expect(await computeDrafterGenerations()).toStrictEqual(DRAFTER_GENERATIONS)
+	})
+})
+
+describe('verify()', () => {
+	it('reads the committed round digest on the serial executor, and another when one bit of one delta weight flips', async () => {
+		expect(await computeRoundDigest(buildRotaryHybridBase())).toBe(ROUND_DIGEST)
+		const flipped = await computeRoundDigest(
+			flipTensorBit(buildRotaryHybridBase(), 'blk.1.ssm_conv1d.weight', 22),
+		)
+		expect(flipped).toMatch(/^[0-9a-f]{64}$/)
+		expect(flipped).not.toBe(ROUND_DIGEST)
 	})
 })

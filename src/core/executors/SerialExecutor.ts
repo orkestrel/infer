@@ -6,8 +6,15 @@ import type {
 	GateCommand,
 	MultiplyCommand,
 	RecurCommand,
+	VisionContext,
 } from '../types.js'
-import { checkSignal, checkStart, computeChannels, requireKernel } from '../helpers.js'
+import {
+	checkSignal,
+	checkStart,
+	checkVisionCommand,
+	computeChannels,
+	requireKernel,
+} from '../helpers.js'
 import { Kernel } from '../kernels/Kernel.js'
 
 /**
@@ -18,7 +25,8 @@ import { Kernel } from '../kernels/Kernel.js'
  * the context's compiled SIMD module when the context carries one, and the TypeScript reference
  * kernels otherwise. `start` binds one context; a second `start` throws with the `ARGUMENT` code. `multiply`,
  * `attend`, `gate`, `convolve`, and `recur` before `start` throw with the `ARGUMENT` code, and every
- * call after `destroy` with the `DESTROYED` code.
+ * call after `destroy` with the `DESTROYED` code. Started on a vision encoder's `VisionContext`, it
+ * runs `multiply` alone, and the other four throw with the `ARGUMENT` code.
  *
  * @example
  * ```ts
@@ -40,10 +48,10 @@ export class SerialExecutor implements ExecutorInterface {
 	/**
 	 * Binds the executor to a context's memory and kernel.
 	 *
-	 * @param context - The memory, kernel, mode, and shape to run
+	 * @param context - The memory, kernel, mode, and shape to run: a decoder's, or a vision encoder's
 	 * @param signal - Cancels the start; it then rejects with the `ABORT` code
 	 */
-	async start(context: ExecutorContext, signal?: AbortSignal): Promise<void> {
+	async start(context: ExecutorContext | VisionContext, signal?: AbortSignal): Promise<void> {
 		checkStart(this.#destroyed, this.#kernel !== undefined, 'The executor')
 		checkSignal(signal, 'The executor start')
 		this.#kernel = new Kernel(context)
@@ -68,7 +76,9 @@ export class SerialExecutor implements ExecutorInterface {
 	 */
 	attend(command: AttendCommand): void {
 		const kernel = requireKernel(this.#kernel, this.#destroyed)
-		kernel.attend(command, 0, command.count * kernel.context.architecture.queries)
+		const { context } = kernel
+		checkVisionCommand(context, 'attend')
+		kernel.attend(command, 0, command.count * context.architecture.queries)
 	}
 
 	/**
@@ -87,7 +97,9 @@ export class SerialExecutor implements ExecutorInterface {
 	 */
 	convolve(command: ConvolveCommand): void {
 		const kernel = requireKernel(this.#kernel, this.#destroyed)
-		const { delta } = kernel.context.architecture
+		const { context } = kernel
+		checkVisionCommand(context, 'convolve')
+		const { delta } = context.architecture
 		kernel.convolve(command, 0, delta === undefined ? 0 : computeChannels(delta))
 	}
 
@@ -98,7 +110,9 @@ export class SerialExecutor implements ExecutorInterface {
 	 */
 	recur(command: RecurCommand): void {
 		const kernel = requireKernel(this.#kernel, this.#destroyed)
-		kernel.recur(command, 0, kernel.context.architecture.delta?.values ?? 0)
+		const { context } = kernel
+		checkVisionCommand(context, 'recur')
+		kernel.recur(command, 0, context.architecture.delta?.values ?? 0)
 	}
 
 	/** Releases the kernel; a second call does nothing. */

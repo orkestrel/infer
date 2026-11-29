@@ -5,6 +5,7 @@ import type {
 	GGUFValue,
 	ExecutorContext,
 	ThreadSetup,
+	GoValue,
 } from '@src/core'
 import type { QuantFormat } from '../../setup.js'
 import {
@@ -40,6 +41,13 @@ import {
 	requireKernel,
 	matchesOutOfVocabulary,
 	checkSourceSize,
+	checkSourcePiece,
+	compressSHA256,
+	computePieces,
+	finishSHA256,
+	PIECE_LIMIT,
+	SHA256_START,
+	updateSHA256,
 	checkCount,
 	buildByteTable,
 	buildGGUF,
@@ -103,6 +111,14 @@ import {
 	MemorySource,
 	nestEntries,
 	readArchitecture,
+	checkDrafterBinding,
+	computeDrafterLayout,
+	computeDrafterPrefix,
+	mapDrafterTensors,
+	readDrafterArchitecture,
+	sumDrafterResults,
+	writeDrafterWeights,
+	DRAFTER_TENSORS,
 	readGGUF,
 	readGGUFHeader,
 	readGGUFPrefix,
@@ -319,11 +335,144 @@ import {
 	readResponseBytes,
 	renderRangeResponse,
 	requestRange,
+	buildInflateTable,
+	checkRaster,
+	computeBicubicWeights,
+	computeImageGrid,
+	computeResampleValue,
+	decodePNG,
+	growInflateOutput,
+	inflate,
+	inflateBlock,
+	inflateRaw,
+	inflateStored,
+	normalizeRaster,
+	peekInflateBits,
+	predictPNG,
+	prepareImage,
+	readInflateBits,
+	readInflateSymbol,
+	readInflateTables,
+	readPNGChunks,
+	readPNGFile,
+	readPNGHeader,
+	readPNGPixels,
+	readPNGSample,
+	resampleHeight,
+	resampleWidth,
+	resizeRaster,
+	RESAMPLE_LIMIT,
+	unfilterPNG,
+	checkRound,
+	computeDeltaStateSizes,
+	computeRotaryAxes,
+	computeRotaryPositions,
+	computeRoundLayout,
+	copyDeltaState,
+	countSequenceRows,
+	matchesSequenceEntry,
+	matchesSequenceImage,
+	readRotarySections,
+	restoreDeltaState,
+	ROUND_ROWS,
+	writeSequenceRows,
+	attendVisionRows,
+	checkEncoderImage,
+	checkEncoderOptions,
+	checkVisionCommand,
+	checkVisionContext,
+	computeGELU,
+	computePatchAngles,
+	computePatchOrder,
+	computePatchPositions,
+	computeProjectorLayout,
+	computeVisionLayout,
+	listProjectorRegions,
+	listProjectorShapes,
+	readProjector,
+	readProjectorNumbers,
+	rotatePatchRows,
+	writeLayerNormRows,
+	writePatchRows,
+	writeProjectorWeights,
+	buildGoTool,
+	compareGoKeys,
+	computeHeldSuffix,
+	decodeGoXML,
+	penalizePresence,
+	readToolCall,
+	renderGoFloat,
+	renderGoJSON,
+	renderGoString,
+	renderGoValue,
+	renderImageTags,
+	renderQwen35Prompt,
+	spaceGoJSON,
+	splitQwen35Reasoning,
+	trimGoSpace,
+	typeToolArgument,
+	buildJPEGError,
+	buildJPEGHuffman,
+	collectJPEGUnit,
+	computeChromaRows,
+	computeIDCT,
+	computeIDCTPass,
+	computeJPEGPlane,
+	computeJPEGRow,
+	convertYCbCr,
+	computeJPEGProduct,
+	convertJPEGCMYK,
+	convertJPEGYCCK,
+	decodeHuffman,
+	decodeJPEG,
+	decodeJPEGAC,
+	decodeJPEGBlock,
+	decodeJPEGDC,
+	decodeJPEGScan,
+	decodeJPEGScans,
+	dequantizeJPEG,
+	fillJPEGBits,
+	findJPEGFill,
+	findJPEGMarker,
+	locateJPEGBlock,
+	matchesJPEGRestart,
+	matchesJPEGShort,
+	readHuffmanTables,
+	readJPEGApplication,
+	readJPEGBit,
+	readJPEGBits,
+	readJPEGByte,
+	readJPEGBytes,
+	readJPEGFrame,
+	readJPEGHeader,
+	readJPEGMarker,
+	readJPEGQuantizers,
+	readJPEGScan,
+	readJPEGTables,
+	readJPEGWord,
+	receiveJPEGBits,
+	refineJPEGAC,
+	resampleChroma,
+	resampleChromaBoth,
+	resampleChromaHorizontal,
+	resampleChromaNearest,
+	resampleChromaVertical,
+	seekJPEGMarker,
+	buildImageSequence,
+	checkImageChatOptions,
+	createEncoder,
+	createQwen35Format,
+	decodeImage,
+	encodeImages,
+	findImageChatTokens,
 } from '@src/core'
 import type { JudgeRequest } from '@orkestrel/agent'
 import { isJudgeError } from '@orkestrel/agent'
 import { MAX_TIMEOUT_MS } from '@orkestrel/timeout'
-import { describe, expect, it } from 'vitest'
+import { decodeBase64, encodeHex } from '@orkestrel/codec'
+import manifest from '../../fixtures/png/manifest.json' with { type: 'json' }
+import jpegManifest from '../../fixtures/jpeg/manifest.json' with { type: 'json' }
+import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildChatBaseCheckpoint,
 	buildChatBaseTokenizerJSON,
@@ -426,6 +575,37 @@ import {
 	convolveHybridColumns,
 	recurHybridHead,
 	TINY_HYBRID_ARCHITECTURE,
+	drawIntegers,
+	SHA256_VECTORS,
+	IMAGE_DIGEST,
+	IMAGE_PROJECTOR,
+	readPNGFixture,
+	buildTinyHybridBase,
+	TINY_HYBRID_LIMIT,
+	buildTinyDrafterFile,
+	buildDrafterStates,
+	buildRotaryHybridBase,
+	buildSequenceImage,
+	createRoundOptions,
+	ROTARY_HYBRID_SECTIONS,
+	buildTinyImage,
+	buildTinyProjector,
+	createEncoderOptions,
+	readProjectorTensor,
+	TINY_PROJECTORS,
+	QWEN35_ARGUMENT_TYPES,
+	QWEN35_REFUND_JSON,
+	QWEN35_REFUND_TOOL,
+	JPEG_BITS,
+	JPEG_FRAME,
+	JPEG_REFUSALS,
+	JPEG_ROW_FRAME,
+	JPEG_TABLES,
+	buildImageChatBase,
+	buildTinyHybridChatBase,
+	createImageChat,
+	createRecordingExecutor,
+	IMAGE_CHAT_PROJECTOR,
 } from '../../setup.js'
 import { seededRandom } from '@orkestrel/contract'
 import {
@@ -436,6 +616,646 @@ import {
 	requireValue,
 	waitForDelay,
 } from '@orkestrel/test'
+
+describe('peekInflateBits', () => {
+	it('reads bits from the lowest place and reads past the end as zero', () => {
+		expect(peekInflateBits(Uint8Array.of(0b1011_0100), 2, 3)).toBe(5)
+		expect(peekInflateBits(Uint8Array.of(0xff), 4, 8)).toBe(0x0f)
+		expect(peekInflateBits(Uint8Array.of(0x34, 0x12), 0, 16)).toBe(0x1234)
+	})
+})
+
+describe('readInflateBits', () => {
+	it('reads the bits within the stream and refuses bits past its end with the FORMAT code', () => {
+		expect(readInflateBits(Uint8Array.of(0b1011_0100), 6, 2)).toBe(2)
+		expect(captureError(() => readInflateBits(Uint8Array.of(0xff), 4, 5))).toMatchObject({
+			code: 'FORMAT',
+			context: { position: 4, count: 5, length: 1 },
+		})
+	})
+})
+
+describe('buildInflateTable', () => {
+	it('assigns canonical codes and indexes them by their reversed bits', () => {
+		expect(Array.from(buildInflateTable([1, 2, 2]))).toStrictEqual([1, 18, 1, 34])
+		expect(Array.from(buildInflateTable([2, 1, 3, 3]))).toStrictEqual([
+			17, 2, 17, 35, 17, 2, 17, 51,
+		])
+	})
+
+	it('leaves the slots of an incomplete code empty and refuses an oversubscribed one', () => {
+		expect(Array.from(buildInflateTable([1]))).toStrictEqual([1, 0])
+		expect(Array.from(buildInflateTable([0, 0]))).toStrictEqual([0, 0])
+		expect(captureError(() => buildInflateTable([1, 1, 1]))).toMatchObject({
+			code: 'FORMAT',
+			context: { length: 1, count: 3 },
+		})
+	})
+})
+
+describe('readInflateSymbol', () => {
+	it('returns the entry of the code at the position', () => {
+		const table = buildInflateTable([1, 2, 2])
+		expect(readInflateSymbol(Uint8Array.of(0b01), 0, table)).toBe(18)
+		expect(readInflateSymbol(Uint8Array.of(0b11), 0, table)).toBe(34)
+		expect(readInflateSymbol(Uint8Array.of(0b01), 1, table)).toBe(1)
+	})
+
+	it('refuses a code the table leaves undefined and a code past the end with the FORMAT code', () => {
+		expect(
+			captureError(() => readInflateSymbol(Uint8Array.of(1), 0, buildInflateTable([1]))),
+		).toMatchObject({
+			code: 'FORMAT',
+			context: { position: 0 },
+		})
+		expect(
+			captureError(() => readInflateSymbol(Uint8Array.of(0xff), 7, buildInflateTable([1, 2, 2]))),
+		).toMatchObject({
+			code: 'FORMAT',
+			context: { position: 7, length: 1 },
+		})
+	})
+})
+
+describe('growInflateOutput', () => {
+	it('keeps a buffer with room and copies one without it into a buffer twice as long', () => {
+		const output = Uint8Array.of(1, 2, 3, 4)
+		expect(growInflateOutput(output, 2, 2)).toBe(output)
+		const grown = growInflateOutput(output, 3, 2)
+		expect(Array.from(grown)).toStrictEqual([1, 2, 3, 0, 0, 0, 0, 0])
+		expect(growInflateOutput(output, 4, 9).length).toBe(13)
+	})
+})
+
+describe('inflateStored', () => {
+	it('copies a stored block after the history and refuses a wrong complement with the FORMAT code', () => {
+		const [after, output] = inflateStored(
+			Uint8Array.of(1, 2, 0, 0xfd, 0xff, 7, 9),
+			3,
+			Uint8Array.of(5),
+		)
+		expect(after).toBe(56)
+		expect(Array.from(output)).toStrictEqual([5, 7, 9])
+		expect(
+			captureError(() =>
+				inflateStored(Uint8Array.of(1, 2, 0, 0xfd, 0xfe, 7, 9), 3, new Uint8Array(0)),
+			),
+		).toMatchObject({
+			code: 'FORMAT',
+			context: { size: 2, check: 0xfefd },
+		})
+		expect(
+			captureError(() =>
+				inflateStored(Uint8Array.of(1, 3, 0, 0xfc, 0xff, 7, 9), 3, new Uint8Array(0)),
+			),
+		).toMatchObject({
+			code: 'FORMAT',
+			context: { size: 3, length: 7 },
+		})
+	})
+})
+
+describe('readInflateTables', () => {
+	it('reads the code tables of every dynamic stream fixture whose first block is dynamic', () => {
+		const dynamic = manifest.streams.filter((stream) => stream.encoding === 2)
+		expect(dynamic.map((stream) => stream.name)).toStrictEqual(['dynamic', 'blocks', 'raw'])
+		const tables = dynamic.map((stream) => {
+			const packed = requireValue(decodeBase64(stream.packed))
+			const bytes = stream.raw ? packed : packed.subarray(2)
+			return readInflateTables(bytes, 3)
+		})
+		expect(
+			tables.every(
+				([position, literals, distances]) =>
+					position > 17 && literals.length > 0 && distances.length > 0,
+			),
+		).toBe(true)
+	})
+
+	it('refuses a repeat with no length before it and code lengths no prefix code holds', () => {
+		// Four code-length lengths give symbols 16 and 0 one bit each, and the first code read is 16.
+		expect(captureError(() => readInflateTables(Uint8Array.of(0, 64, 128, 4), 0))).toMatchObject({
+			code: 'FORMAT',
+			context: { filled: 0, repeat: 3, total: 258 },
+		})
+		// Nineteen code-length lengths of one bit each hold more codes than one bit admits.
+		expect(
+			captureError(() => readInflateTables(Uint8Array.of(0, 124, 146, 36, 73, 146, 36, 73, 18), 0)),
+		).toMatchObject({
+			code: 'FORMAT',
+			context: { length: 1, count: 19 },
+		})
+	})
+})
+
+describe('inflateBlock', () => {
+	it('inflates a fixed-code block that copies one byte four times and refuses a copy before the output', () => {
+		const literals = buildInflateTable(
+			Array.from({ length: 288 }, (_, symbol) =>
+				symbol < 144 ? 8 : symbol < 256 ? 9 : symbol < 280 ? 7 : 8,
+			),
+		)
+		const distances = buildInflateTable(Array.from({ length: 32 }, () => 5))
+		// The literal 65 is 01110001, length symbol 258 (4 bytes) is 0000010, distance 1 is 00000, and the end is 0000000.
+		const [after, output] = inflateBlock(
+			Uint8Array.of(0x8e, 0x20, 0x00, 0x00),
+			0,
+			literals,
+			distances,
+			Uint8Array.of(9),
+		)
+		expect(Array.from(output)).toStrictEqual([9, 65, 65, 65, 65, 65])
+		expect(after).toBe(27)
+		expect(
+			captureError(() =>
+				inflateBlock(Uint8Array.of(0x20, 0x00, 0x00), 0, literals, distances, new Uint8Array(0)),
+			),
+		).toMatchObject({
+			code: 'FORMAT',
+			context: { distance: 1, written: 0 },
+		})
+	})
+})
+
+describe('inflateRaw', () => {
+	it('inflates a hand-written stored block and a hand-written fixed block', () => {
+		expect(Array.from(inflateRaw(Uint8Array.of(1, 2, 0, 0xfd, 0xff, 7, 9)))).toStrictEqual([7, 9])
+		expect(Array.from(inflateRaw(Uint8Array.of(0x73, 0x04, 0x00)))).toStrictEqual([65])
+	})
+
+	it('inflates the raw stream fixture node:zlib wrote to its plain bytes', () => {
+		const [stream] = manifest.streams.filter((entry) => entry.raw)
+		const entry = requireValue(stream)
+		expect(inflateRaw(requireValue(decodeBase64(entry.packed)))).toStrictEqual(
+			requireValue(decodeBase64(entry.plain)),
+		)
+	})
+
+	it('refuses an empty stream, the reserved block type, and a stream that ends inside a block', () => {
+		expect(captureError(() => inflateRaw(new Uint8Array(0)))).toMatchObject({ code: 'FORMAT' })
+		expect(captureError(() => inflateRaw(Uint8Array.of(0b111)))).toMatchObject({
+			code: 'FORMAT',
+			context: { position: 0 },
+		})
+		expect(captureError(() => inflateRaw(Uint8Array.of(0x73, 0x04)))).toMatchObject({
+			code: 'FORMAT',
+		})
+	})
+})
+
+describe('inflate', () => {
+	it.each(manifest.streams.filter((stream) => !stream.raw))(
+		'inflates the $name stream node:zlib wrote to its plain bytes',
+		({ packed, plain, encoding }) => {
+			const bytes = requireValue(decodeBase64(packed))
+			expect(((bytes[2] ?? 0) >> 1) & 3).toBe(encoding)
+			expect(inflate(bytes)).toStrictEqual(requireValue(decodeBase64(plain)))
+		},
+	)
+
+	it('covers every block type among the stream fixtures', () => {
+		expect([...new Set(manifest.streams.map((stream) => stream.encoding))].sort()).toStrictEqual([
+			0, 1, 2,
+		])
+	})
+
+	it('ignores the checksum and any bytes after the final block', () => {
+		expect(Array.from(inflate(Uint8Array.of(0x78, 0x01, 1, 2, 0, 0xfd, 0xff, 7, 9)))).toStrictEqual(
+			[7, 9],
+		)
+		expect(
+			Array.from(inflate(Uint8Array.of(0x78, 0x01, 1, 2, 0, 0xfd, 0xff, 7, 9, 1, 2, 3, 4, 5))),
+		).toStrictEqual([7, 9])
+	})
+
+	it.each([
+		['a header that is not a multiple of 31', Uint8Array.of(0x78, 0x02, 3, 0)],
+		['a preset dictionary', Uint8Array.of(0x78, 0xbb, 3, 0)],
+		['compression method 7', Uint8Array.of(0x77, 0x09, 3, 0)],
+		['a stream of two bytes', Uint8Array.of(0x78, 0x01)],
+	])('refuses %s with the FORMAT code', (_, bytes) => {
+		expect(captureError(() => inflate(bytes))).toMatchObject({
+			code: 'FORMAT',
+			context: { method: bytes[0], flags: bytes[1] },
+		})
+	})
+})
+
+describe('readPNGChunks', () => {
+	it('reads each chunk to IEND and refuses a wrong signature and a file that ends early', () => {
+		const files = import.meta.glob<string>('../../fixtures/png/*.png', {
+			query: '?inline',
+			import: 'default',
+			eager: true,
+		})
+		const file = readPNGFixture(requireValue(files['../../fixtures/png/rgb8.png']))
+		const chunks = readPNGChunks(file)
+		expect(chunks.map(([type]) => type)).toStrictEqual(['IHDR', 'IDAT', 'IEND'])
+		expect(chunks[0]).toStrictEqual(['IHDR', 16, 13])
+		expect(
+			captureError(() =>
+				readPNGChunks(Uint8Array.from(file, (byte, index) => (index === 0 ? 0 : byte))),
+			),
+		).toMatchObject({ code: 'FORMAT' })
+		expect(captureError(() => readPNGChunks(file.subarray(0, 40)))).toMatchObject({
+			code: 'FORMAT',
+		})
+	})
+})
+
+describe('readPNGHeader', () => {
+	it('reads the header and names every fault of a refused one', () => {
+		const header = Uint8Array.of(0, 0, 0, 13, 0, 0, 0, 11, 16, 6, 0, 0, 1)
+		expect(readPNGHeader(header, 0, 13)).toStrictEqual({
+			width: 13,
+			height: 11,
+			depth: 16,
+			color: 6,
+			interlaced: true,
+		})
+		const error = captureError(() =>
+			readPNGHeader(Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 1, 3, 1, 0, 0, 2), 0, 13),
+		)
+		expect(isLearnError(error) ? error.message : '').toBe(
+			"The PNG file's IHDR chunk is refused: its width is 0, not 1 to 16777216; its bit depth is 3, not 1, 2, 4, 8, or 16; its colour type is 1, not 0, 2, 3, 4, or 6; its depth 3 stands only for gray or palette, and its colour type is 1; its interlace method is 2, not 0 or 1.",
+		)
+		expect(captureError(() => readPNGHeader(header, 0, 12))).toMatchObject({
+			code: 'FORMAT',
+			context: { length: 12 },
+		})
+	})
+})
+
+describe('readPNGFile', () => {
+	it('keeps the palette the last long-enough PLTE sets and marks the CgBI data unwrapped', () => {
+		const files = import.meta.glob<string>('../../fixtures/png/*.png', {
+			query: '?inline',
+			import: 'default',
+			eager: true,
+		})
+		const overlay = readPNGFile(
+			readPNGFixture(requireValue(files['../../fixtures/png/paletteOverlay.png'])),
+		)
+		const single = readPNGFile(
+			readPNGFixture(requireValue(files['../../fixtures/png/palette2.png'])),
+		)
+		expect(overlay.palette.length).toBe(768)
+		expect(Array.from(overlay.palette.subarray(12))).toStrictEqual(new Array(756).fill(0))
+		expect(
+			readPNGFile(readPNGFixture(requireValue(files['../../fixtures/png/apple.png']))).wrapped,
+		).toBe(false)
+		expect(single.wrapped).toBe(true)
+		expect(single.header).toStrictEqual({
+			width: 13,
+			height: 11,
+			depth: 2,
+			color: 3,
+			interlaced: false,
+		})
+	})
+})
+
+describe('predictPNG', () => {
+	it('predicts each filter type, Paeth breaking ties toward the left and then up', () => {
+		expect([0, 1, 2, 3, 4].map((filter) => predictPNG(filter, 10, 21, 3))).toStrictEqual([
+			0, 10, 21, 15, 21,
+		])
+		expect(predictPNG(4, 5, 5, 5)).toBe(5)
+		expect(predictPNG(4, 8, 2, 8)).toBe(2)
+		expect(predictPNG(4, 1, 9, 9)).toBe(1)
+		expect(predictPNG(4, 0, 0, 7)).toBe(0)
+	})
+})
+
+describe('unfilterPNG', () => {
+	it('reverses sub and up, and average and Paeth over a first row of zeros', () => {
+		expect(Array.from(unfilterPNG(Uint8Array.of(1, 5, 1, 2, 3, 1), 0, 2, 2, 1))).toStrictEqual([
+			5, 6, 8, 7,
+		])
+		expect(Array.from(unfilterPNG(Uint8Array.of(3, 10, 20, 4, 1, 2), 0, 2, 2, 1))).toStrictEqual([
+			10, 25, 11, 27,
+		])
+		expect(Array.from(unfilterPNG(Uint8Array.of(9, 4, 250, 10), 1, 1, 2, 1))).toStrictEqual([
+			250, 4,
+		])
+	})
+
+	it('refuses a filter type past 4 with the FORMAT code', () => {
+		expect(captureError(() => unfilterPNG(Uint8Array.of(0, 1, 5, 1), 0, 2, 1, 1))).toMatchObject({
+			code: 'FORMAT',
+			context: { row: 1, filter: 5 },
+		})
+	})
+})
+
+describe('readPNGSample', () => {
+	it('reads a sample under 8 bits from the high bit and keeps a 16-bit sample high byte', () => {
+		expect(
+			[0, 1, 2, 3].map((index) => readPNGSample(Uint8Array.of(0b1101_0010), 0, index, 2)),
+		).toStrictEqual([3, 1, 0, 2])
+		expect(readPNGSample(Uint8Array.of(0, 0xab, 0xcd), 1, 0, 16)).toBe(0xab)
+		expect(readPNGSample(Uint8Array.of(0b1000_0001), 0, 7, 1)).toBe(1)
+	})
+})
+
+describe('readPNGPixels', () => {
+	it('copies gray to each channel, scales low-depth gray, and looks up palette entries', () => {
+		const palette = Uint8Array.from({ length: 768 }, (_, index) => (index < 6 ? index + 1 : 0))
+		const gray = {
+			header: { width: 2, height: 1, depth: 4, color: 0, interlaced: false },
+			palette,
+			data: new Uint8Array(0),
+			wrapped: true,
+		}
+		const indexed = { ...gray, header: { ...gray.header, color: 3 } }
+		expect(Array.from(readPNGPixels(Uint8Array.of(0xf1), 2, 1, 1, gray))).toStrictEqual([
+			255, 255, 255, 17, 17, 17,
+		])
+		expect(Array.from(readPNGPixels(Uint8Array.of(0x12), 2, 1, 1, indexed))).toStrictEqual([
+			4, 5, 6, 0, 0, 0,
+		])
+	})
+})
+
+describe('decodePNG', () => {
+	const files = import.meta.glob<string>('../../fixtures/png/*.png', {
+		query: '?inline',
+		import: 'default',
+		eager: true,
+	})
+
+	it('finds every fixture the manifest names and no other', () => {
+		const named = [...manifest.images.map((image) => image.file), ...manifest.refusals]
+		expect(
+			Object.keys(files)
+				.map((path) => path.slice('../../fixtures/png/'.length))
+				.sort(),
+		).toStrictEqual(named.sort())
+	})
+
+	it('covers every depth of every colour type, each with and without interlace', () => {
+		const names = new Set(manifest.images.map((image) => image.file))
+		const variants = [
+			'gray1',
+			'gray2',
+			'gray4',
+			'gray8',
+			'gray16',
+			'rgb8',
+			'rgb16',
+			'palette1',
+			'palette2',
+			'palette4',
+			'palette8',
+			'grayAlpha8',
+			'grayAlpha16',
+			'rgba8',
+			'rgba16',
+		]
+		expect(
+			variants
+				.flatMap((variant) => [`${variant}.png`, `${variant}Interlaced.png`])
+				.filter((file) => !names.has(file)),
+		).toStrictEqual([])
+	})
+
+	it.each(manifest.images)(
+		'decodes $file to the samples it was written from',
+		({ file, width, height, samples }) => {
+			const raster = decodePNG(readPNGFixture(requireValue(files[`../../fixtures/png/${file}`])))
+			expect([raster.width, raster.height]).toStrictEqual([width, height])
+			expect(raster.samples).toStrictEqual(requireValue(decodeBase64(samples)))
+		},
+	)
+
+	it.each(manifest.refusals)('refuses %s with the FORMAT code', (file) => {
+		const error = captureError(() =>
+			decodePNG(readPNGFixture(requireValue(files[`../../fixtures/png/${file}`]))),
+		)
+		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+	})
+})
+
+describe('computeImageGrid', () => {
+	it.each([
+		[32, 32, 96, 96, 9],
+		[50, 50, 96, 96, 9],
+		[80, 80, 96, 96, 9],
+		[96, 96, 96, 96, 9],
+		[100, 100, 96, 96, 9],
+		[256, 256, 256, 256, 64],
+		[640, 480, 640, 480, 300],
+		[800, 600, 800, 608, 475],
+		[1024, 768, 1024, 768, 768],
+		[1920, 1080, 1920, 1088, 2040],
+		[2048, 2048, 2048, 2048, 4096],
+		[4000, 3000, 2336, 1760, 4015],
+		[1000, 4, 992, 32, 31],
+		[80, 400, 64, 384, 24],
+		[2, 2, 96, 96, 9],
+		[13, 11, 128, 96, 12],
+	])(
+		'sizes a %i by %i image at %i by %i pixels, %i tokens',
+		(width, height, preparedWidth, preparedHeight, tokens) => {
+			const grid = computeImageGrid(width, height, IMAGE_PROJECTOR)
+			expect(grid).toStrictEqual({
+				width: preparedWidth,
+				height: preparedHeight,
+				columns: preparedWidth / 32,
+				rows: preparedHeight / 32,
+			})
+			expect(grid.columns * grid.rows).toBe(tokens)
+		},
+	)
+
+	it('refuses a side or a projector field that is not a positive integer, naming each', () => {
+		expect(
+			captureError(() => computeImageGrid(0, 1.5, { ...IMAGE_PROJECTOR, merge: 0 })),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { width: 0, height: 1.5, merge: 0 },
+		})
+	})
+})
+
+describe('computeBicubicWeights', () => {
+	it('weights a halving by the cubic at a widened support, as worked by hand', () => {
+		const kernel = computeBicubicWeights(4, 2)
+		expect(kernel.size).toBe(9)
+		expect(Array.from(kernel.bounds)).toStrictEqual([0, 4, 0, 4])
+		expect(Array.from(kernel.weights)).toStrictEqual([
+			1923834, 1923834, 502623, -155987, 0, 0, 0, 0, 0, -155987, 502623, 1923834, 1923834, 0, 0, 0,
+			0, 0,
+		])
+	})
+
+	it('weights a doubling by the cubic at its own support, each position summing to 2^22', () => {
+		const kernel = computeBicubicWeights(2, 4)
+		expect(kernel.size).toBe(5)
+		expect(Array.from(kernel.bounds)).toStrictEqual([0, 2, 0, 2, 0, 2, 0, 2])
+		expect(Array.from(kernel.weights)).toStrictEqual([
+			4564390, -370086, 0, 0, 0, 3325484, 868820, 0, 0, 0, 868820, 3325484, 0, 0, 0, -370086,
+			4564390, 0, 0, 0,
+		])
+	})
+
+	it('refuses a length that is not a positive integer', () => {
+		expect(captureError(() => computeBicubicWeights(0, 2))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { input: 0 },
+		})
+	})
+})
+
+describe('computeResampleValue', () => {
+	it('sums from half a unit, shifts by 22 bits, and clamps to a byte', () => {
+		expect(
+			computeResampleValue(Uint8Array.of(10, 20), 0, 1, Int32Array.of(2 ** 21, 2 ** 21), 0, 2),
+		).toBe(15)
+		expect(computeResampleValue(Uint8Array.of(255), 0, 1, Int32Array.of(-1), 0, 1)).toBe(0)
+		expect(
+			computeResampleValue(Uint8Array.of(255, 255), 0, 1, Int32Array.of(2 ** 22, 2 ** 22), 0, 2),
+		).toBe(255)
+	})
+})
+
+describe('resampleWidth', () => {
+	it('halves and doubles a row as the hand-worked weights give', () => {
+		const row = {
+			width: 4,
+			height: 1,
+			samples: Uint8Array.of(10, 10, 10, 20, 20, 20, 30, 30, 30, 40, 40, 40),
+		}
+		expect(resampleWidth(row, 2)).toStrictEqual({
+			width: 2,
+			height: 1,
+			samples: Uint8Array.of(16, 16, 16, 34, 34, 34),
+		})
+		const edge = { width: 2, height: 1, samples: Uint8Array.of(0, 0, 0, 255, 255, 255) }
+		expect(
+			Array.from(resampleWidth(edge, 4).samples.filter((_, index) => index % 3 === 0)),
+		).toStrictEqual([0, 53, 202, 255])
+	})
+})
+
+describe('resampleHeight', () => {
+	it('halves a column as the hand-worked weights give', () => {
+		const column = {
+			width: 1,
+			height: 4,
+			samples: Uint8Array.of(10, 10, 10, 20, 20, 20, 30, 30, 30, 40, 40, 40),
+		}
+		expect(resampleHeight(column, 2)).toStrictEqual({
+			width: 1,
+			height: 2,
+			samples: Uint8Array.of(16, 16, 16, 34, 34, 34),
+		})
+	})
+})
+
+describe('checkRaster', () => {
+	it('refuses an image whose samples do not number three per pixel', () => {
+		expect(() => checkRaster({ width: 1, height: 1, samples: new Uint8Array(3) })).not.toThrow()
+		expect(
+			captureError(() => checkRaster({ width: 1, height: 1, samples: new Uint8Array(2) })),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { samples: 2 },
+		})
+	})
+})
+
+describe('resizeRaster', () => {
+	it('copies an image at its own size and runs each pass that changes a side, width first', () => {
+		const raster = {
+			width: 4,
+			height: 4,
+			samples: Uint8Array.from({ length: 48 }, (_, index) => (index * 37) % 256),
+		}
+		const copy = resizeRaster(raster, 4, 4)
+		expect(copy).toStrictEqual(raster)
+		expect(copy.samples).not.toBe(raster.samples)
+		expect(resizeRaster(raster, 2, 4)).toStrictEqual(resampleWidth(raster, 2))
+		expect(resizeRaster(raster, 4, 2)).toStrictEqual(resampleHeight(raster, 2))
+		expect(resizeRaster(raster, 2, 3)).toStrictEqual(resampleHeight(resampleWidth(raster, 2), 3))
+	})
+
+	it('refuses a changed size past the limit and a side that is not a positive integer', () => {
+		const pixel = { width: 1, height: 1, samples: new Uint8Array(3) }
+		expect(captureError(() => resizeRaster(pixel, RESAMPLE_LIMIT + 1, 1))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { width: RESAMPLE_LIMIT + 1, height: 1 },
+		})
+		expect(captureError(() => resizeRaster(pixel, 1, -1))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { height: -1 },
+		})
+	})
+})
+
+describe('normalizeRaster', () => {
+	it('writes three planes of each sample over 255, less its mean, over its scale, in single precision', () => {
+		const pixel = { width: 1, height: 1, samples: Uint8Array.of(0, 128, 255) }
+		// 128 / 255 rounds to 8421505 / 2^24; less 0.5 leaves 32897 / 2^24, which over 0.5 is 65794 / 2^24.
+		expect(Array.from(normalizeRaster(pixel, IMAGE_PROJECTOR))).toStrictEqual([
+			-1,
+			65794 / 2 ** 24,
+			1,
+		])
+		const pair = { width: 2, height: 1, samples: Uint8Array.of(255, 255, 255, 0, 0, 0) }
+		const projector = { ...IMAGE_PROJECTOR, mean: [0, 0.5, 1], scale: [1, 0.5, 0.25] }
+		expect(Array.from(normalizeRaster(pair, projector))).toStrictEqual([1, 0, 1, -1, 0, -4])
+	})
+
+	it('refuses a mean that does not hold three numbers', () => {
+		const pixel = { width: 1, height: 1, samples: new Uint8Array(3) }
+		expect(
+			captureError(() => normalizeRaster(pixel, { ...IMAGE_PROJECTOR, mean: [0.5, 0.5] })),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { mean: 2 },
+		})
+	})
+})
+
+describe('prepareImage', () => {
+	it('enlarges a small uniform image to its grid and normalizes every value alike', () => {
+		const image = prepareImage(
+			{ width: 2, height: 2, samples: new Uint8Array(12).fill(128) },
+			IMAGE_PROJECTOR,
+		)
+		expect(image.grid).toStrictEqual({ width: 96, height: 96, columns: 3, rows: 3 })
+		expect(image.values.length).toBe(3 * 96 * 96)
+		expect(image.values.every((value) => value === 65794 / 2 ** 24)).toBe(true)
+	})
+
+	it('copies an image already at its grid size before it normalizes', () => {
+		const raster = {
+			width: 128,
+			height: 64,
+			samples: Uint8Array.from({ length: 128 * 64 * 3 }, (_, index) => (index * 7) % 256),
+		}
+		const image = prepareImage(raster, IMAGE_PROJECTOR)
+		expect(image.grid).toStrictEqual({ width: 128, height: 64, columns: 4, rows: 2 })
+		expect(image.values).toStrictEqual(normalizeRaster(raster, IMAGE_PROJECTOR))
+	})
+
+	it('prepares the rgb8 fixture to the values whose digest Chromium reads too', async () => {
+		const files = import.meta.glob<string>('../../fixtures/png/rgb8.png', {
+			query: '?inline',
+			import: 'default',
+			eager: true,
+		})
+		const image = prepareImage(
+			decodePNG(readPNGFixture(requireValue(files['../../fixtures/png/rgb8.png']))),
+			IMAGE_PROJECTOR,
+		)
+		expect(image.grid).toStrictEqual({ width: 128, height: 96, columns: 4, rows: 3 })
+		expect(await digestBytes(new Uint8Array(Float32Array.from(image.values).buffer))).toBe(
+			IMAGE_DIGEST,
+		)
+	})
+})
 
 describe('byte and range helpers', () => {
 	it('aligns an offset up to the next multiple', () => {
@@ -1478,6 +2298,7 @@ describe('readArchitecture', () => {
 			theta: 10_000_000,
 			epsilon: 9.999999974752427e-7,
 			delta: { interval: 4, keys: 16, values: 16, head: 128, taps: 4 },
+			sections: [11, 11, 10, 0],
 		})
 		expect(readArchitecture(header.metadata)).toStrictEqual(QWEN35_ARCHITECTURE)
 		expect(readArchitecture(buildHybridMetadata())).toStrictEqual(HYBRID_ARCHITECTURE)
@@ -5414,6 +6235,13 @@ describe('computeSharedPrefix', () => {
 		expect(computeSharedPrefix([], [])).toBe(0)
 		expect(cached).toStrictEqual([1, 4093, 198, 504])
 	})
+
+	it('counts an image as shared by its digest and grid, and stops at the first image that differs', async () => {
+		const image = await buildSequenceImage(2, 2, 4, 1)
+		const other = await buildSequenceImage(2, 2, 4, 2)
+		expect(computeSharedPrefix([1, image, 2, 3], [1, image, 2])).toBe(3)
+		expect(computeSharedPrefix([1, image, 2], [1, other, 2])).toBe(1)
+	})
 })
 
 describe('matchesOutOfVocabulary', () => {
@@ -5429,21 +6257,26 @@ describe('matchesOutOfVocabulary', () => {
 })
 
 describe('checkGeneration', () => {
-	it('admits a prompt of 1 to limit - 1 vocabulary ids with or without a positive integer cap', () => {
+	it('admits a prompt filling 1 to limit - 1 cache rows of ids and images, with or without a positive integer cap', async () => {
+		const image = await buildSequenceImage(2, 2, TINY_ARCHITECTURE.dimension, 1)
 		for (const [tokens, options] of [
 			[[0], {}],
 			[[1, 2, 263], { limit: 1 }],
 			[Array.from({ length: 11 }, () => 263), { limit: Number.MAX_SAFE_INTEGER }],
+			[[1, image, 2, 3, 4, 5, 6], {}],
 		] as const) {
 			expect(checkGeneration(tokens, options, TINY_ARCHITECTURE, 12)).toBeUndefined()
 		}
 	})
 
-	it('refuses with ARGUMENT, naming every fault of the prompt and the cap in one refusal', () => {
+	it('refuses with ARGUMENT, naming every fault of the prompt and the cap in one refusal', async () => {
+		const image = await buildSequenceImage(2, 2, TINY_ARCHITECTURE.dimension, 1)
 		for (const [tokens, options, context] of [
-			[[], {}, { tokens: 0 }],
-			[Array.from({ length: 12 }, () => 1), {}, { tokens: 12 }],
+			[[], {}, { rows: 0 }],
+			[Array.from({ length: 12 }, () => 1), {}, { rows: 12 }],
+			[[1, image, 2, 3, 4, 5, 6, 7, 8], {}, { rows: 12 }],
 			[[1, 264], {}, { index: 1 }],
+			[[image, 264], {}, { index: 1 }],
 			[[Number.NaN], {}, { index: 0 }],
 			[[1], { limit: 0 }, { limit: 0 }],
 			[[1], { limit: 2.5 }, { limit: 2.5 }],
@@ -5457,9 +6290,9 @@ describe('checkGeneration', () => {
 		)
 		expect(error).toMatchObject({
 			code: 'ARGUMENT',
-			context: { tokens: 1, index: 0, limit: Number.NaN },
+			context: { rows: 1, index: 0, limit: Number.NaN },
 			message:
-				'A generation refuses its input: its prompt holds 1 tokens, not 1 to 0; token 0 of its prompt is no id of the 264-token vocabulary; its limit is NaN, not a positive integer.',
+				'A generation refuses its input: its prompt fills 1 cache rows, not 1 to 0; entry 0 of its prompt is no id of the 264-token vocabulary; its limit is NaN, not a positive integer.',
 		})
 		expect(
 			captureError(() =>
@@ -5471,6 +6304,186 @@ describe('checkGeneration', () => {
 			message:
 				'A generation refuses its input: its limit is of type string, not a positive integer.',
 		})
+	})
+})
+
+describe('readDrafterArchitecture', () => {
+	it("reads a draft file's block as a decoder of one attention block, with the base's shape", () => {
+		const { delta: _delta, ...shape } = TINY_HYBRID_ARCHITECTURE
+		expect(readDrafterArchitecture(readGGUFHeader(buildTinyDrafterFile()).metadata)).toStrictEqual({
+			...shape,
+			layers: 1,
+		})
+	})
+
+	it('refuses a file of no prediction block with FORMAT', () => {
+		expect(
+			captureError(() => readDrafterArchitecture(readGGUFHeader(buildTinyHybridBase()).metadata)),
+		).toMatchObject({ code: 'FORMAT', context: { family: 'qwen35' } })
+	})
+})
+
+describe('mapDrafterTensors', () => {
+	it('moves the draft block to block 0 and its shared head gain to the final gain, dropping the file final gain', () => {
+		const tensors = readGGUFHeader(buildTinyDrafterFile()).tensors
+		const mapped = mapDrafterTensors(tensors)
+		const names = mapped.map((tensor) => tensor.name)
+		expect(names).toContain(DRAFTER_TENSORS.projection)
+		expect(names).toContain('blk.0.attn_q.weight')
+		expect(names.filter((name) => name === 'output_norm.weight')).toHaveLength(1)
+		expect(names.some((name) => name.startsWith('blk.4.'))).toBe(false)
+		const shared = tensors.find((tensor) => tensor.name === 'blk.4.nextn.shared_head_norm.weight')
+		expect(mapped.find((tensor) => tensor.name === 'output_norm.weight')?.offset).toBe(
+			shared?.offset,
+		)
+		expect(mapped).toHaveLength(tensors.length - 1)
+	})
+
+	it('refuses tensors with no joining matrix, or a tensor under another block, with FORMAT', () => {
+		const tensors = readGGUFHeader(buildTinyDrafterFile()).tensors
+		const lacking = tensors.filter((tensor) => !tensor.name.endsWith(DRAFTER_TENSORS.block))
+		const stray = [
+			...tensors,
+			{
+				...tensors[2],
+				name: 'blk.3.attn_k.weight',
+				offset: 0,
+				dimensions: [1],
+				format: 'F32' as const,
+			},
+		]
+		for (const records of [lacking, stray, readGGUFHeader(buildTinyHybridBase()).tensors]) {
+			expect(captureError(() => mapDrafterTensors(records))).toMatchObject({ code: 'FORMAT' })
+		}
+	})
+})
+
+describe('computeDrafterLayout', () => {
+	it("places one block's weights after the regions, then the two joining gains and the joining matrix on 64-byte boundaries", () => {
+		const header = readGGUFHeader(buildTinyDrafterFile())
+		const architecture = readDrafterArchitecture(header.metadata)
+		const layout = computeDrafterLayout(architecture, TINY_HYBRID_LIMIT, header.tensors)
+		const decoder = computeWeightLayout(
+			architecture,
+			TINY_HYBRID_LIMIT,
+			mapDrafterTensors(header.tensors),
+		)
+		const { dimension } = architecture
+		expect(layout.blocks).toStrictEqual(decoder.blocks)
+		expect(layout.token).toBe(decoder.length)
+		expect(layout.state).toBe(decoder.length + 4 * dimension)
+		expect(layout.projection).toStrictEqual({
+			offset: decoder.length + 8 * dimension,
+			format: 'Q8_0',
+			rows: dimension,
+		})
+		expect(layout.length).toBe(
+			decoder.length + 8 * dimension + (2 * dimension * dimension * 34) / 32,
+		)
+		expect(
+			[layout.token, layout.state, layout.projection.offset].every((at) => at % 64 === 0),
+		).toBe(true)
+	})
+
+	it('refuses a joining tensor of other extents and a width below the dimension with FORMAT', () => {
+		const header = readGGUFHeader(buildTinyDrafterFile())
+		const architecture = readDrafterArchitecture(header.metadata)
+		const bent = header.tensors.map((tensor) =>
+			tensor.name.endsWith('nextn.hnorm.weight') ? { ...tensor, dimensions: [16] } : tensor,
+		)
+		expect(
+			captureError(() => computeDrafterLayout(architecture, TINY_HYBRID_LIMIT, bent)),
+		).toMatchObject({ code: 'FORMAT', context: { name: DRAFTER_TENSORS.state } })
+		expect(
+			captureError(() =>
+				computeDrafterLayout({ ...architecture, width: 16 }, TINY_HYBRID_LIMIT, header.tensors),
+			),
+		).toMatchObject({ code: 'FORMAT', context: { width: 16, dimension: 32 } })
+	})
+})
+
+describe('writeDrafterWeights', () => {
+	it('writes the joining gains as the file holds them and the joining matrix as its stored blocks', () => {
+		const bytes = buildTinyDrafterFile()
+		const header = readGGUFHeader(bytes)
+		const architecture = readDrafterArchitecture(header.metadata)
+		const layout = computeDrafterLayout(architecture, TINY_HYBRID_LIMIT, header.tensors)
+		const memory = new WebAssembly.Memory({ initial: Math.ceil(layout.length / 65_536) })
+		writeDrafterWeights(memory, bytes, header, layout)
+		const view = new Uint8Array(memory.buffer)
+		for (const [suffix, offset] of [
+			['nextn.enorm.weight', layout.token],
+			['nextn.hnorm.weight', layout.state],
+			['nextn.eh_proj.weight', layout.projection.offset],
+			['nextn.shared_head_norm.weight', layout.norm],
+		] as const) {
+			const tensor = requireValue(header.tensors.find((entry) => entry.name === `blk.4.${suffix}`))
+			const size = suffix === 'nextn.eh_proj.weight' ? (64 * 32 * 34) / 32 : 4 * 32
+			const stored = bytes.subarray(
+				header.offset + tensor.offset,
+				header.offset + tensor.offset + size,
+			)
+			expect(Array.from(view.subarray(offset, offset + size))).toStrictEqual(Array.from(stored))
+		}
+	})
+})
+
+describe('checkDrafterBinding', () => {
+	it('admits a draft shape of the backbone vocabulary and dimension, whatever its depth', () => {
+		expect(
+			checkDrafterBinding({ ...TINY_HYBRID_ARCHITECTURE, layers: 1 }, TINY_HYBRID_ARCHITECTURE),
+		).toBeUndefined()
+	})
+
+	it('refuses another vocabulary or dimension with BINDING, naming both counts of each', () => {
+		expect(
+			captureError(() =>
+				checkDrafterBinding(
+					{ ...TINY_HYBRID_ARCHITECTURE, vocabulary: 266, dimension: 16 },
+					TINY_HYBRID_ARCHITECTURE,
+				),
+			),
+		).toMatchObject({
+			code: 'BINDING',
+			context: { vocabulary: [266, 264], dimension: [16, 32] },
+			message:
+				"A draft file does not fit its backbone: its vocabulary is 266, the backbone's 264; its dimension is 16, the backbone's 32.",
+		})
+	})
+})
+
+describe('computeDrafterPrefix', () => {
+	it('counts the leading rows whose token and paired state bytes both match', () => {
+		const [one, two, three] = buildDrafterStates(3, 4, 1)
+		const copy = Float32Array.from(one ?? [])
+		const other = Float32Array.of(0, 0, 0, 0)
+		const states = [one ?? other, two ?? other]
+		for (const [tokens, paired, fed, cached, count] of [
+			[[7, 8, 9], states, [7, 8, 9], states, 3],
+			[[7, 8, 9], states, [7, 8], [one ?? other], 2],
+			[[7, 8, 9], [copy, two ?? other], [7, 8, 9], states, 3],
+			[[7, 8, 9], [other, two ?? other], [7, 8, 9], states, 1],
+			[[7, 5, 9], states, [7, 8, 9], states, 1],
+			[[6], [], [7], [], 0],
+			[[7], [], [7, 8, 9], states, 1],
+			[[7, 8, 9], [one ?? other, three ?? other], [7, 8, 9], states, 2],
+			[[], [], [], [], 0],
+		] as const) {
+			expect(computeDrafterPrefix(tokens, paired, fed, cached)).toBe(count)
+		}
+	})
+})
+
+describe('sumDrafterResults', () => {
+	it('sums each count over the steps, and gives zeros for none', () => {
+		expect(
+			sumDrafterResults([
+				{ accepted: 1, generated: 2 },
+				{ accepted: 2, generated: 2 },
+				{ accepted: 0, generated: 1 },
+			]),
+		).toStrictEqual({ accepted: 3, generated: 5 })
+		expect(sumDrafterResults([])).toStrictEqual({ accepted: 0, generated: 0 })
 	})
 })
 
@@ -6398,9 +7411,374 @@ describe('checkProviderRequest', () => {
 			),
 		)
 		expect(isLearnError(error) && error.message).toBe(
-			'A learn provider generates plain text and refuses its request: tools advertises "lookup_order", and learn calls no tool; options.schema asks for constrained decoding, which learn does not run; options.think is true, and learn separates no reasoning; the messages "m\\"1" carry images, which learn does not read. Send it without them.',
+			'A learn provider refuses its request: tools advertises "lookup_order", and learn calls no tool without a chat format; options.schema asks for constrained decoding, which learn does not run; options.think is true, and learn separates no reasoning without a chat format; the messages "m\\"1" carry images, which learn reads only with an encoder beside a chat format. Send it without them.',
 		)
 		expect(() => checkProviderRequest(PROVIDER_MESSAGES)).not.toThrow()
+	})
+
+	it('admits tools, a think of true, and replayed calls under a chat format, and still refuses a schema and images', () => {
+		const calls = [
+			{ id: 'm1', role: 'user' as const, content: 'hi' },
+			{
+				id: 'm2',
+				role: 'assistant' as const,
+				content: '',
+				calls: [{ id: 'c1', name: 'lookup_order', arguments: {} }],
+			},
+		]
+		expect(() =>
+			checkProviderRequest(calls, [{ name: 'lookup_order' }], { think: true }, true),
+		).not.toThrow()
+		const error = captureError(() =>
+			checkProviderRequest(
+				[{ id: 'm3', role: 'user', content: 'hi', images: ['aGk='] }],
+				[{ name: 'lookup_order' }],
+				{ schema: { type: 'object' }, think: true },
+				true,
+			),
+		)
+		expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
+			'ARGUMENT',
+			{ schema: true, images: ['m3'] },
+		])
+	})
+
+	it('admits images only with an encoder beside a chat format, and refuses them with an encoder alone', () => {
+		const images = [{ id: 'm4', role: 'user' as const, content: 'hi', images: ['aGk='] }]
+		expect(() => checkProviderRequest(images, undefined, undefined, true, true)).not.toThrow()
+		const error = captureError(() =>
+			checkProviderRequest(images, undefined, undefined, false, true),
+		)
+		expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
+			'ARGUMENT',
+			{ images: ['m4'] },
+		])
+	})
+})
+
+describe('findImageChatTokens', () => {
+	it('finds the vision tokens of the image chat base, and none on a base without them', async () => {
+		const chat = await createBackbone(new MemorySource(buildImageChatBase()), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 8,
+		})
+		onTestFinished(() => chat.destroy())
+		const plain = await createBackbone(new MemorySource(buildTinyHybridChatBase()), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 8,
+		})
+		onTestFinished(() => plain.destroy())
+		expect(findImageChatTokens(chat.tokenizer)).toStrictEqual([266, 267])
+		expect(findImageChatTokens(plain.tokenizer)).toBeUndefined()
+	})
+})
+
+describe('checkImageChatOptions', () => {
+	it('admits an encoder beside a format on a base that reads images, and options without an encoder', async () => {
+		const { backbone, encoder } = await createImageChat()
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		expect(() =>
+			checkImageChatOptions({ backbone, encoder, format: createQwen35Format() }),
+		).not.toThrow()
+		expect(() => checkImageChatOptions({ backbone })).not.toThrow()
+	})
+
+	it('refuses an encoder without a format, on a base without sections or vision tokens, with ARGUMENT, naming every fault', async () => {
+		const { backbone, encoder } = await createImageChat()
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const plain = await createBackbone(new MemorySource(buildTinyHybridChatBase()), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 8,
+		})
+		onTestFinished(() => plain.destroy())
+		const error = captureError(() => checkImageChatOptions({ backbone: plain, encoder }))
+		expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
+			'ARGUMENT',
+			{ format: false, sections: false, tokens: false },
+		])
+	})
+
+	it('refuses an encoder whose rows are not as wide as the backbone reads them, with ARGUMENT', async () => {
+		const { backbone, encoder } = await createImageChat()
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const [narrow] = TINY_PROJECTORS
+		const other = await createEncoder(
+			new MemorySource(buildTinyProjector(requireValue(narrow).projector)),
+			{ executor: createSerialExecutor(), strict: true, limit: 8 },
+		)
+		onTestFinished(() => other.destroy())
+		const error = captureError(() =>
+			checkImageChatOptions({ backbone, encoder: other, format: createQwen35Format() }),
+		)
+		expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
+			'ARGUMENT',
+			{ projection: 12, dimension: TINY_HYBRID_ARCHITECTURE.dimension },
+		])
+	})
+})
+
+describe('decodeImage', () => {
+	const files = import.meta.glob<string>('../../fixtures/png/*.png', {
+		query: '?inline',
+		import: 'default',
+		eager: true,
+	})
+	const jpegs = import.meta.glob<string>('../../fixtures/jpeg/*.jpg', {
+		query: '?inline',
+		import: 'default',
+		eager: true,
+	})
+
+	it('decodes a PNG file to the samples it was written from', () => {
+		const image = requireValue(manifest.images.find(({ file }) => file === 'rgb8.png'))
+		const raster = decodeImage(readPNGFixture(requireValue(files['../../fixtures/png/rgb8.png'])))
+		expect([raster.width, raster.height]).toStrictEqual([image.width, image.height])
+		expect(raster.samples).toStrictEqual(requireValue(decodeBase64(image.samples)))
+	})
+
+	it('refuses a PNG file decodePNG refuses with FORMAT', () => {
+		const bytes = readPNGFixture(requireValue(files['../../fixtures/png/refuseTruncated.png']))
+		expect(captureError(() => decodeImage(bytes))).toMatchObject({ code: 'FORMAT' })
+	})
+
+	it('decodes a JPEG file to the samples whose digest its manifest pins', async () => {
+		const entry = requireValue(jpegManifest.files.find(({ file }) => file === 'baseline.jpg'))
+		const raster = decodeImage(
+			readPNGFixture(requireValue(jpegs['../../fixtures/jpeg/baseline.jpg'])),
+		)
+		expect([
+			raster.width,
+			raster.height,
+			await digestBytes(new Uint8Array(raster.samples)),
+		]).toStrictEqual([entry.frame.width, entry.frame.height, entry.decoded])
+	})
+
+	it('refuses a JPEG file decodeJPEG refuses with FORMAT', () => {
+		const bytes = readPNGFixture(requireValue(jpegs['../../fixtures/jpeg/arithmetic.jpg']))
+		expect(captureError(() => decodeImage(bytes))).toMatchObject({ code: 'FORMAT' })
+	})
+
+	it('refuses bytes of neither signature with FORMAT, naming at most their first 8 bytes', () => {
+		const gif = captureError(() => decodeImage(Uint8Array.of(71, 73, 70, 56, 57, 97, 1, 0, 1)))
+		const empty = captureError(() => decodeImage(new Uint8Array(0)))
+		expect(isLearnError(gif) && [gif.code, gif.context]).toStrictEqual([
+			'FORMAT',
+			{ signature: '4749463839610100' },
+		])
+		expect(isLearnError(empty) && [empty.code, empty.context]).toStrictEqual([
+			'FORMAT',
+			{ signature: '' },
+		])
+	})
+})
+
+describe('encodeImages', () => {
+	const files = import.meta.glob<string>('../../fixtures/png/*.png', {
+		query: '?inline',
+		import: 'default',
+		eager: true,
+	})
+	const color = requireValue(files['../../fixtures/png/rgb8.png'])
+	const palette = requireValue(files['../../fixtures/png/palette8.png'])
+
+	it('encodes every image of a conversation in conversation order, as the encoder encodes each prepared image', async () => {
+		const { backbone, encoder } = await createImageChat()
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const embeddings = await encodeImages(
+			[
+				{ id: 'm1', role: 'user', content: 'a', images: [color.slice(color.indexOf(',') + 1)] },
+				{ id: 'm2', role: 'assistant', content: 'b' },
+				{ id: 'm3', role: 'user', content: 'c', images: [palette.slice(palette.indexOf(',') + 1)] },
+			],
+			encoder,
+		)
+		const first = await encoder.encode(
+			prepareImage(decodePNG(readPNGFixture(color)), IMAGE_CHAT_PROJECTOR),
+		)
+		const second = await encoder.encode(
+			prepareImage(decodePNG(readPNGFixture(palette)), IMAGE_CHAT_PROJECTOR),
+		)
+		expect(embeddings).toStrictEqual([first, second])
+		expect(first.digest).not.toBe(second.digest)
+	})
+
+	it('returns no embeddings for a conversation without images, and runs no encode', async () => {
+		const recording = createRecordingExecutor(createSerialExecutor())
+		const { backbone, encoder } = await createImageChat(recording.executor)
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		expect(await encodeImages(PROVIDER_MESSAGES, encoder)).toStrictEqual([])
+		expect(recording.multiplies.count).toBe(0)
+	})
+
+	it('refuses texts that are not canonical Base64 with ARGUMENT before any encode, naming each image', async () => {
+		const recording = createRecordingExecutor(createSerialExecutor())
+		const { backbone, encoder } = await createImageChat(recording.executor)
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		await expect(
+			encodeImages(
+				[
+					{
+						id: 'm1',
+						role: 'user',
+						content: 'a',
+						images: [color.slice(color.indexOf(',') + 1), 'aa=='],
+					},
+					{ id: 'm2', role: 'user', content: 'b', images: ['%%%%'] },
+				],
+				encoder,
+			),
+		).rejects.toMatchObject({
+			code: 'ARGUMENT',
+			context: {
+				images: [
+					{ message: 'm1', index: 1 },
+					{ message: 'm2', index: 0 },
+				],
+			},
+		})
+		expect(recording.multiplies.count).toBe(0)
+	})
+
+	it('refuses an image past the encoder limit with ARGUMENT before any encode', async () => {
+		const grid = prepareImage(decodePNG(readPNGFixture(palette)), IMAGE_CHAT_PROJECTOR).grid
+		const recording = createRecordingExecutor(createSerialExecutor())
+		const encoder = await createEncoder(
+			new MemorySource(buildTinyProjector(IMAGE_CHAT_PROJECTOR)),
+			{
+				executor: recording.executor,
+				strict: true,
+				limit: grid.columns * grid.rows - 1,
+			},
+		)
+		onTestFinished(() => encoder.destroy())
+		await expect(
+			encodeImages(
+				[
+					{
+						id: 'm1',
+						role: 'user',
+						content: 'a',
+						images: [palette.slice(palette.indexOf(',') + 1)],
+					},
+				],
+				encoder,
+			),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+		expect(recording.multiplies.count).toBe(0)
+	})
+})
+
+describe('buildImageSequence', () => {
+	it('places each image between the vision tokens in place of its tag, keeping the space after it', async () => {
+		const backbone = await createBackbone(new MemorySource(buildImageChatBase()), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 8,
+		})
+		onTestFinished(() => backbone.destroy())
+		const { tokenizer } = backbone
+		const one = await buildSequenceImage(2, 1, TINY_HYBRID_ARCHITECTURE.dimension, 3)
+		const two = await buildSequenceImage(1, 2, TINY_HYBRID_ARCHITECTURE.dimension, 5)
+		expect(
+			buildImageSequence(tokenizer, '<|im_start|>user\n[img-0][img-1] Compare them.<|im_end|>\n', [
+				one,
+				two,
+			]),
+		).toStrictEqual([
+			...tokenizer.encode('<|im_start|>user\n'),
+			266,
+			one,
+			267,
+			266,
+			two,
+			267,
+			...tokenizer.encode(' Compare them.<|im_end|>\n'),
+		])
+	})
+
+	it('gives the first tag in the text the first image whatever its number, and replaces only the first copy of a tag', async () => {
+		const backbone = await createBackbone(new MemorySource(buildImageChatBase()), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 8,
+		})
+		onTestFinished(() => backbone.destroy())
+		const { tokenizer } = backbone
+		const one = await buildSequenceImage(2, 1, TINY_HYBRID_ARCHITECTURE.dimension, 3)
+		const two = await buildSequenceImage(1, 2, TINY_HYBRID_ARCHITECTURE.dimension, 5)
+		expect(
+			buildImageSequence(tokenizer, 'a [img-1] b [img-0] c [img-0]', [one, two]),
+		).toStrictEqual([
+			...tokenizer.encode('a '),
+			266,
+			one,
+			267,
+			...tokenizer.encode(' b '),
+			266,
+			two,
+			267,
+			...tokenizer.encode(' c [img-0]'),
+		])
+	})
+
+	it('encodes a text without images as encodeProviderPrompt encodes it, its tags kept as text', async () => {
+		const backbone = await createBackbone(new MemorySource(buildImageChatBase()), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 8,
+		})
+		onTestFinished(() => backbone.destroy())
+		const text = '<|im_start|>user\n[img-0] hi<|im_end|>\n'
+		expect(buildImageSequence(backbone.tokenizer, text, [])).toStrictEqual(
+			encodeProviderPrompt(backbone.tokenizer, text),
+		)
+	})
+
+	it('refuses an image whose tag the text lacks with ARGUMENT, naming its number', async () => {
+		const backbone = await createBackbone(new MemorySource(buildImageChatBase()), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 8,
+		})
+		onTestFinished(() => backbone.destroy())
+		const one = await buildSequenceImage(2, 1, TINY_HYBRID_ARCHITECTURE.dimension, 3)
+		const error = captureError(() =>
+			buildImageSequence(backbone.tokenizer, '[img-0] [img-10]', [one, one]),
+		)
+		expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
+			'ARGUMENT',
+			{ images: [1] },
+		])
+	})
+
+	it('refuses images on a tokenizer without the vision tokens with FORMAT', async () => {
+		const backbone = await createBackbone(new MemorySource(buildTinyHybridChatBase()), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 8,
+		})
+		onTestFinished(() => backbone.destroy())
+		const one = await buildSequenceImage(2, 1, TINY_HYBRID_ARCHITECTURE.dimension, 3)
+		expect(
+			captureError(() => buildImageSequence(backbone.tokenizer, '[img-0]', [one])),
+		).toMatchObject({
+			code: 'FORMAT',
+		})
 	})
 })
 
@@ -6745,5 +8123,2307 @@ describe('the delta block references', () => {
 				),
 			).toMatchObject({ code: 'ARGUMENT', context: { taps: changed.taps, head: changed.head } })
 		}
+	})
+})
+
+describe('readProjector', () => {
+	it.for(TINY_PROJECTORS)(
+		'reads the $name projector file to the shape it was built from',
+		({ projector }) => {
+			expect(readProjector(readGGUFHeader(buildTinyProjector(projector)).metadata)).toStrictEqual(
+				projector,
+			)
+		},
+	)
+
+	it('refuses another graph, a feed-forward without GELU, a deepstack block, a missing key, and heads that split the dimension unevenly, with FORMAT', () => {
+		const [tiny] = TINY_PROJECTORS
+		const { metadata } = readGGUFHeader(
+			buildTinyProjector(requireValue(tiny, 'a projector').projector),
+		)
+		const cases: ReadonlyArray<readonly [string, GGUFValue | undefined]> = [
+			['clip.projector_type', { encoding: 'string', value: 'qwen2vl_merger' }],
+			['clip.use_gelu', { encoding: 'bool', value: false }],
+			[
+				'clip.vision.is_deepstack_layers',
+				{ encoding: 'array', element: 'bool', value: [false, true] },
+			],
+			['clip.vision.patch_size', undefined],
+			['clip.vision.attention.head_count', { encoding: 'uint32', value: 3 }],
+		]
+		const codes = cases.map(([key, value]) => {
+			const changed = new Map(metadata)
+			if (value === undefined) changed.delete(key)
+			else changed.set(key, value)
+			const fault = captureError(() => readProjector(changed))
+			return isLearnError(fault) ? fault.code : fault
+		})
+		expect(codes).toStrictEqual(cases.map(() => 'FORMAT'))
+	})
+})
+
+describe('readProjectorNumbers', () => {
+	it('reads a float array, returns undefined for an absent key, and refuses a string with FORMAT', () => {
+		const metadata = new Map<string, GGUFValue>([
+			['mean', { encoding: 'array', element: 'float32', value: [0.5, 0.25] }],
+			['name', { encoding: 'string', value: 'clip' }],
+		])
+		expect(readProjectorNumbers(metadata, 'mean')).toStrictEqual([0.5, 0.25])
+		expect(readProjectorNumbers(metadata, 'absent')).toBeUndefined()
+		expect(captureError(() => readProjectorNumbers(metadata, 'name'))).toMatchObject({
+			code: 'FORMAT',
+		})
+	})
+})
+
+describe('computeVisionLayout', () => {
+	it('places the patch rows from element 0, each region after the last, and the weights at the aligned end with an empty quantized region', () => {
+		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+		expect(computeVisionLayout(projector, 8)).toStrictEqual({
+			activations: 0,
+			patches: 0,
+			residual: 384,
+			normed: 896,
+			projected: 1408,
+			attended: 2944,
+			up: 3456,
+			merged: 4224,
+			output: 4736,
+			quantized: 19_328,
+			weights: 19_328,
+		})
+	})
+})
+
+describe('listProjectorShapes', () => {
+	it('lists the patch tensors, twelve tensors a block, and the post norm and merger, innermost extent first', () => {
+		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+		const shapes = listProjectorShapes(projector)
+		expect(shapes).toHaveLength(4 + 12 * projector.layers + 6)
+		expect(shapes.slice(0, 4)).toStrictEqual([
+			['v.patch_embd.weight', [2, 2, 3, 16]],
+			['v.patch_embd.weight.1', [2, 2, 3, 16]],
+			['v.patch_embd.bias', [16]],
+			['v.position_embd.weight', [16, 16]],
+		])
+		expect(shapes.slice(-2)).toStrictEqual([
+			['mm.2.weight', [64, 12]],
+			['mm.2.bias', [12]],
+		])
+	})
+})
+
+describe('computeProjectorLayout', () => {
+	it('places every tensor as F32 from the vision weights on 64-byte boundaries, a matrix holding its outermost extent as rows', () => {
+		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+		const header = readGGUFHeader(buildTinyProjector(projector))
+		const weights = computeProjectorLayout(projector, 8, header.tensors)
+		const regions = listProjectorRegions(weights)
+		expect(regions[0]?.offset).toBe(computeVisionLayout(projector, 8).weights)
+		expect(
+			regions.every(
+				(region, index) =>
+					region.offset % 64 === 0 &&
+					(index === 0 || region.offset > (regions[index - 1]?.offset ?? 0)),
+			),
+		).toBe(true)
+		expect(regions.every((region) => region.format === 'F32')).toBe(true)
+		expect(weights.blocks.map((block) => block.projection.matrix.rows)).toStrictEqual([48, 48])
+		expect([
+			weights.patch[0]?.rows,
+			weights.hidden.matrix.rows,
+			weights.output.matrix.rows,
+		]).toStrictEqual([16, 64, 12])
+		expect(weights.length).toBeGreaterThan(regions.at(-1)?.offset ?? 0)
+	})
+
+	it('refuses a missing tensor, other extents, a quantized tensor, and a normalization before the blocks, with FORMAT', () => {
+		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+		const { tensors } = readGGUFHeader(buildTinyProjector(projector))
+		const variants: ReadonlyArray<readonly GGUFTensor[]> = [
+			tensors.filter((tensor) => tensor.name !== 'mm.0.bias'),
+			tensors.map((tensor) =>
+				tensor.name === 'mm.0.bias' ? { ...tensor, dimensions: [32] } : tensor,
+			),
+			tensors.map((tensor) =>
+				tensor.name === 'mm.0.weight' ? { ...tensor, format: 'Q8_0' } : tensor,
+			),
+			[...tensors, { name: 'v.pre_ln.weight', dimensions: [16], format: 'F32', offset: 0 }],
+		]
+		expect(
+			variants.map((variant) => {
+				const fault = captureError(() => computeProjectorLayout(projector, 8, variant))
+				return isLearnError(fault) ? fault.code : fault
+			}),
+		).toStrictEqual(['FORMAT', 'FORMAT', 'FORMAT', 'FORMAT'])
+	})
+})
+
+describe('listProjectorRegions', () => {
+	it('lists one region for each tensor the shapes list, the patch kernels first and the merger output bias last', () => {
+		const projector = requireValue(TINY_PROJECTORS[1], 'a projector').projector
+		const weights = computeProjectorLayout(
+			projector,
+			4,
+			readGGUFHeader(buildTinyProjector(projector)).tensors,
+		)
+		const regions = listProjectorRegions(weights)
+		expect(regions).toHaveLength(listProjectorShapes(projector).length)
+		expect(regions[0]).toStrictEqual(weights.patch[0])
+		expect(regions.at(-1)).toStrictEqual({ offset: weights.output.bias, format: 'F32', rows: 1 })
+	})
+})
+
+describe('writeProjectorWeights', () => {
+	it('writes every tensor as the values it widens to, BF16, F16, and F32 alike, and refuses a header that lacks one with FORMAT', () => {
+		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+		const bytes = buildTinyProjector(projector)
+		const header = readGGUFHeader(bytes)
+		const weights = computeProjectorLayout(projector, 8, header.tensors)
+		const pages = Math.ceil(weights.length / MEMORY_PAGE)
+		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		writeProjectorWeights(memory, bytes, header, weights)
+		const regions = listProjectorRegions(weights)
+		const matched = listProjectorShapes(projector).map(([name], index) => {
+			const expected = readProjectorTensor(bytes, header, name)
+			const start = (regions[index]?.offset ?? 0) / 4
+			return matchesBits(new Float32Array(memory.buffer, start * 4, expected.length), expected)
+		})
+		expect(matched.every(Boolean)).toBe(true)
+		expect(header.tensors.find((tensor) => tensor.name === 'mm.2.weight')?.format).toBe('F16')
+		expect(header.tensors.find((tensor) => tensor.name === 'mm.0.weight')?.format).toBe('BF16')
+		const lacking = {
+			...header,
+			tensors: header.tensors.filter((tensor) => tensor.name !== 'mm.2.bias'),
+		}
+		expect(
+			captureError(() => writeProjectorWeights(memory, bytes, lacking, weights)),
+		).toMatchObject({
+			code: 'FORMAT',
+		})
+	})
+})
+
+describe('checkVisionContext', () => {
+	it('admits a context whose memory holds the activations, and refuses a zero limit, uneven heads, and a short memory with ARGUMENT, also through checkContext', () => {
+		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+		const needed = computeVisionLayout(projector, 8).weights
+		const pages = Math.ceil(needed / MEMORY_PAGE)
+		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		const context = { memory, strict: true, projector, limit: 8 }
+		checkVisionContext(context)
+		checkContext(context)
+		const faults = [
+			{ ...context, limit: 0 },
+			{ ...context, projector: { ...projector, heads: 3 } },
+			{ ...context, limit: 65_536 * pages },
+		].map((variant) => {
+			const fault = captureError(() => checkContext(variant))
+			return isLearnError(fault) ? fault.code : fault
+		})
+		expect(faults).toStrictEqual(['ARGUMENT', 'ARGUMENT', 'ARGUMENT'])
+	})
+})
+
+describe('checkVisionCommand', () => {
+	it('refuses a command on a vision context with ARGUMENT and passes a decoder context', () => {
+		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+		const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
+		const decoder = createContext({ architecture: TEST_ARCHITECTURE, limit: 4, compiled: false })
+		expect(
+			captureError(() =>
+				checkVisionCommand({ memory, strict: true, projector, limit: 1 }, 'attend'),
+			),
+		).toMatchObject({ code: 'ARGUMENT', context: { command: 'attend' } })
+		expect(captureError(() => checkVisionCommand(decoder, 'attend'))).toBeUndefined()
+	})
+})
+
+describe('computePatchOrder', () => {
+	it('orders patches by token row, token column, row within the token, and column within it', () => {
+		expect(computePatchOrder(4, 2, 2)).toStrictEqual([
+			[0, 0],
+			[0, 1],
+			[1, 0],
+			[1, 1],
+			[0, 2],
+			[0, 3],
+			[1, 2],
+			[1, 3],
+		])
+		expect(computePatchOrder(2, 2, 1)).toStrictEqual([
+			[0, 0],
+			[0, 1],
+			[1, 0],
+			[1, 1],
+		])
+	})
+})
+
+describe('writePatchRows', () => {
+	it("writes each patch's values by channel, row, and column, in the merged order", () => {
+		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+		const image = buildTinyImage(projector, 2, 1)
+		const view = new Float32Array(8 * 12)
+		writePatchRows(view, 0, image, projector)
+		const plane = 8 * 4
+		// Position 1 is the patch at row 0, column 1, and position 4 the patch at row 0, column 2.
+		expect([view[12], view[12 + 5], view[48 + 10]]).toStrictEqual([
+			image.values[2],
+			image.values[plane + 3],
+			image.values[2 * plane + 8 + 4],
+		])
+	})
+})
+
+describe('computePatchPositions', () => {
+	it('copies a grid of the table side in the merged order, and resizes another grid bilinearly with aligned corners', () => {
+		const projector = {
+			...requireValue(TINY_PROJECTORS[0], 'a projector').projector,
+			dimension: 1,
+			patch: 1,
+			merge: 1,
+			size: 2,
+		}
+		const view = Float32Array.of(0, 1, 2, 3)
+		expect(Array.from(computePatchPositions(view, 0, projector, 2, 2))).toStrictEqual([0, 1, 2, 3])
+		expect(Array.from(computePatchPositions(view, 0, projector, 3, 3))).toStrictEqual([
+			0, 0.5, 1, 1, 1.5, 2, 2, 2.5, 3,
+		])
+	})
+})
+
+describe('computePatchAngles', () => {
+	it('turns the first quarter of pairs by the row and the second by the column, stepping each by 10000^(-4 / head)', () => {
+		const angles = computePatchAngles(8, 2, 2, 2)
+		const step = Math.fround(10_000 ** -0.5)
+		// Position 1 is the patch at row 0, column 1; position 2 the patch at row 1, column 0.
+		expect(Array.from(angles.subarray(8, 16))).toStrictEqual(
+			[0, Math.fround(0 * step), 1, step].flatMap((angle) => [
+				Math.fround(Math.cos(angle)),
+				Math.fround(Math.sin(angle)),
+			]),
+		)
+		expect(Array.from(angles.subarray(16, 24))).toStrictEqual(
+			[1, step, 0, 0].flatMap((angle) => [
+				Math.fround(Math.cos(angle)),
+				Math.fround(Math.sin(angle)),
+			]),
+		)
+	})
+})
+
+describe('rotatePatchRows', () => {
+	it('turns the query and key pairs by their angles in single precision and leaves the values', () => {
+		const view = Float32Array.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+		const angles = Float32Array.of(0, 1, 1, 0, 0, 0, 0, 0)
+		rotatePatchRows(view, 0, angles, 1, 1, 4)
+		// Pair 0 turns by a quarter turn (cos 0, sin 1), and pair 1 not at all (cos 1, sin 0).
+		expect(Array.from(view)).toStrictEqual([-3, 2, 1, 4, -7, 6, 5, 8, 9, 10, 11, 12])
+	})
+})
+
+describe('attendVisionRows', () => {
+	it('averages the values of patches whose keys score alike, with no mask on later patches', () => {
+		const view = new Float32Array(12)
+		view.set([1, 0, 1, 1, 2, 4, 0, 1, 1, 1, 6, 8])
+		attendVisionRows(view, true, 0, 12, 0, 1, 2)
+		const output = new Float32Array(16)
+		output.set(view)
+		attendVisionRows(output, true, 0, 12, 2, 1, 2)
+		expect(Array.from(output.subarray(12, 16))).toStrictEqual([4, 6, 4, 6])
+	})
+})
+
+describe('writeLayerNormRows', () => {
+	it('centers, scales, gains, and shifts each row in single precision steps', () => {
+		const view = Float32Array.of(1, 2, 3, 4, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0)
+		writeLayerNormRows(view, 4, 12, 0, 16, 1, 4, 0)
+		const scale = Math.fround(1 / Math.fround(Math.sqrt(1.25)))
+		expect(Array.from(view.subarray(16, 20))).toStrictEqual(
+			[-1.5, -0.5, 0.5, 1.5].map((value) => Math.fround(Math.fround(value * scale) * 2)),
+		)
+	})
+})
+
+describe('computeGELU', () => {
+	it("returns llama.cpp's half-precision table GELU: 0 at -10 and below, the input at 10 and above, and the rounded tanh form between", () => {
+		expect([
+			computeGELU(-10),
+			computeGELU(-12),
+			computeGELU(10),
+			computeGELU(12),
+			computeGELU(0),
+		]).toStrictEqual([0, 0, 10, 12, 0])
+		expect([computeGELU(1), computeGELU(-1)]).toStrictEqual([0.84130859375, -0.1588134765625])
+		expect(computeGELU(1.0001)).toBe(computeGELU(1))
+		expect(computeGELU(9.99)).toBe(9.9921875)
+	})
+})
+
+describe('checkEncoderOptions', () => {
+	it('refuses a shared executor over an unshared memory and a digest that is no SHA-256 in one refusal, with ARGUMENT', async () => {
+		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+		const options = await createEncoderOptions(buildTinyProjector(projector), 8)
+		const shared = { ...options.executor, shared: true }
+		const fault = captureError(() =>
+			checkEncoderOptions({ ...options, executor: shared, digest: 'abc' }),
+		)
+		await options.executor.destroy()
+		expect(fault).toMatchObject({ code: 'ARGUMENT' })
+		expect(String(fault)).toContain(
+			'not 64 lowercase hexadecimal characters; the executor needs a shared memory',
+		)
+	})
+})
+
+describe('checkEncoderImage', () => {
+	it('names every fault of an image in one refusal, with ARGUMENT', () => {
+		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+		const image = buildTinyImage(projector, 2, 2)
+		const fault = captureError(() =>
+			checkEncoderImage(
+				{ grid: { ...image.grid, columns: 3 }, values: new Float32Array(2) },
+				projector,
+				3,
+			),
+		)
+		expect(fault).toMatchObject({ code: 'ARGUMENT' })
+		expect(String(fault)).toContain(
+			'the grid counts 3 by 2 tokens, not 2 by 2; the image takes 6 tokens, more than the limit of 3; values holds 2 values',
+		)
+	})
+})
+
+describe('updateSHA256', () => {
+	it('gives the digest of each standard example through finishSHA256', () => {
+		expect(
+			SHA256_VECTORS.map(([text, repeat]) =>
+				finishSHA256(updateSHA256(SHA256_START, UTF8_ENCODER.encode(text.repeat(repeat)))),
+			),
+		).toStrictEqual(SHA256_VECTORS.map(([, , digest]) => digest))
+	})
+
+	it('gives the crypto.subtle digest of seeded bytes at every length from 0 to 256 bytes', async () => {
+		const random = seededRandom(7)
+		const inputs = Array.from({ length: 257 }, (_, length) =>
+			Uint8Array.from(drawIntegers(random, length, 0, 255)),
+		)
+		const expected = await Promise.all(
+			inputs.map(async (bytes) =>
+				encodeHex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))),
+			),
+		)
+		expect(inputs.map((bytes) => finishSHA256(updateSHA256(SHA256_START, bytes)))).toStrictEqual(
+			expected,
+		)
+	})
+
+	it('returns the one-call state for an input split at every offset or absorbed a byte at a time', () => {
+		const bytes = Uint8Array.from(drawIntegers(seededRandom(11), 200, 0, 255))
+		const whole = updateSHA256(SHA256_START, bytes)
+		expect(whole).toMatchObject({ length: 200, tail: bytes.slice(192) })
+		expect(
+			Array.from({ length: 201 }, (_, at) =>
+				updateSHA256(updateSHA256(SHA256_START, bytes.subarray(0, at)), bytes.subarray(at)),
+			),
+		).toStrictEqual(Array.from({ length: 201 }, () => whole))
+		expect(
+			bytes.reduce((state, byte) => updateSHA256(state, Uint8Array.of(byte)), SHA256_START),
+		).toStrictEqual(whole)
+	})
+
+	it('returns a fresh frozen state and changes neither argument', () => {
+		const bytes = Uint8Array.from({ length: 100 }, (_, index) => index)
+		const state = updateSHA256(SHA256_START, bytes.subarray(0, 30))
+		const words = [...state.words]
+		const tail = Array.from(state.tail)
+		const next = updateSHA256(state, bytes.subarray(30))
+		expect(next).not.toBe(state)
+		expect(Object.isFrozen(next)).toBe(true)
+		expect([state.words, Array.from(state.tail), state.length]).toStrictEqual([words, tail, 30])
+		expect(Array.from(bytes)).toStrictEqual(Array.from({ length: 100 }, (_, index) => index))
+		expect([SHA256_START.length, SHA256_START.tail.length]).toStrictEqual([0, 0])
+	})
+})
+
+describe('finishSHA256', () => {
+	it('digests the start state as the empty message and leaves the state unchanged', () => {
+		const state = updateSHA256(SHA256_START, UTF8_ENCODER.encode('abc'))
+		expect(finishSHA256(SHA256_START)).toBe(
+			'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+		)
+		const digest = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
+		expect([finishSHA256(state), finishSHA256(state)]).toStrictEqual([digest, digest])
+		expect([Array.from(state.tail), state.length]).toStrictEqual([[97, 98, 99], 3])
+	})
+})
+
+describe('compressSHA256', () => {
+	it('returns the words it takes for no blocks', () => {
+		expect(compressSHA256(SHA256_START.words, new Uint8Array(0), 0, 0)).toStrictEqual(
+			SHA256_START.words,
+		)
+	})
+
+	it('reads each block from its start byte, through a view at its own offset', () => {
+		const block = Uint8Array.from({ length: 64 }, (_, index) => index * 3)
+		const padded = Uint8Array.from([7, 7, 7, ...block, 9])
+		const words = compressSHA256(SHA256_START.words, block, 0, 1)
+		expect(words).not.toStrictEqual(SHA256_START.words)
+		expect(compressSHA256(SHA256_START.words, padded, 3, 1)).toStrictEqual(words)
+		expect(compressSHA256(SHA256_START.words, padded.subarray(3), 0, 1)).toStrictEqual(words)
+	})
+})
+
+describe('computePieces', () => {
+	it('splits a range into consecutive pieces of at most the piece length, in order', () => {
+		expect(computePieces(10, 5, 2)).toStrictEqual([
+			[10, 2],
+			[12, 2],
+			[14, 1],
+		])
+		expect(computePieces(0, 6, 3)).toStrictEqual([
+			[0, 3],
+			[3, 3],
+		])
+		expect(computePieces(4, 2, 8)).toStrictEqual([[4, 2]])
+		expect(computePieces(7, 0, 3)).toStrictEqual([])
+		expect(computePieces(0, 2 ** 31 + 5, PIECE_LIMIT)).toStrictEqual([
+			[0, 2 ** 30],
+			[2 ** 30, 2 ** 30],
+			[2 ** 31, 5],
+		])
+	})
+})
+
+describe('checkSourcePiece', () => {
+	it('refuses a piece that is not an integer from 1 to PIECE_LIMIT with ARGUMENT, naming the source', () => {
+		expect(checkSourcePiece(1, 'A file source')).toBeUndefined()
+		expect(checkSourcePiece(PIECE_LIMIT, 'A file source')).toBeUndefined()
+		for (const piece of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, PIECE_LIMIT + 1]) {
+			expect(captureError(() => checkSourcePiece(piece, 'An HTTP source'))).toMatchObject({
+				code: 'ARGUMENT',
+				context: { piece },
+				message: `An HTTP source takes a piece from 1 to ${PIECE_LIMIT} bytes; it received ${String(piece)}.`,
+			})
+		}
+	})
+})
+
+describe('readRotarySections', () => {
+	it('reads the four counts a file declares, and undefined from a file without them', () => {
+		const rotary = readGGUFHeader(buildRotaryHybridBase()).metadata
+		const plain = readGGUFHeader(buildTinyHybridBase()).metadata
+		expect(readRotarySections(rotary, 'qwen35', 8)).toStrictEqual(ROTARY_HYBRID_SECTIONS)
+		expect(readArchitecture(rotary).sections).toStrictEqual(ROTARY_HYBRID_SECTIONS)
+		expect(readRotarySections(plain, 'qwen35', 8)).toBeUndefined()
+		expect(readArchitecture(plain).sections).toBeUndefined()
+	})
+
+	it('refuses another count of sections, a negative count, no positive count among the first three, and a sum past half the rotary width, with FORMAT', () => {
+		for (const value of [
+			[2, 1, 1],
+			[2, 1, -1, 0],
+			[0, 0, 0, 4],
+			[3, 1, 1, 0],
+		]) {
+			const metadata = readGGUFHeader(
+				buildTinyHybridBase(13, 264, [
+					['qwen35.rope.dimension_sections', { encoding: 'array', element: 'int32', value }],
+				]),
+			).metadata
+			expect(captureError(() => readRotarySections(metadata, 'qwen35', 8))).toMatchObject({
+				code: 'FORMAT',
+				context: { key: 'qwen35.rope.dimension_sections' },
+			})
+		}
+		const text = readGGUFHeader(
+			buildTinyHybridBase(13, 264, [
+				['qwen35.rope.dimension_sections', { encoding: 'string', value: '2,1,1,0' }],
+			]),
+		).metadata
+		expect(captureError(() => readArchitecture(text))).toMatchObject({ code: 'FORMAT' })
+	})
+})
+
+describe('computeRotaryAxes', () => {
+	it("assigns each pair llama.cpp's interleaved sector: Qwen3.5's sections, the tiny sections, a fourth-axis pair, and every pair by time without sections", () => {
+		const architecture = TINY_HYBRID_ARCHITECTURE
+		expect(
+			computeRotaryAxes({ ...architecture, rotary: 64, sections: [11, 11, 10, 0] }),
+		).toStrictEqual([
+			0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0,
+			1,
+		])
+		expect(computeRotaryAxes({ ...architecture, sections: [2, 1, 1, 0] })).toStrictEqual([
+			0, 1, 2, 0,
+		])
+		expect(computeRotaryAxes({ ...architecture, sections: [1, 1, 1, 1] })).toStrictEqual([
+			0, 1, 2, 3,
+		])
+		expect(computeRotaryAxes({ ...architecture, sections: [1, 1, 0, 0] })).toStrictEqual([
+			0, 1, 0, 1,
+		])
+		expect(computeRotaryAxes(architecture)).toStrictEqual([0, 0, 0, 0])
+	})
+})
+
+describe('computeRotaryPositions', () => {
+	it("places text at its own position on every axis, an image's rows on its grid, and the text after it at the grid's longer side", async () => {
+		const square = await buildSequenceImage(2, 2, 4, 1)
+		const wide = await buildSequenceImage(3, 1, 4, 2)
+		expect(computeRotaryPositions([7, square, 9])).toStrictEqual([
+			[0, 0, 0],
+			[1, 1, 1],
+			[1, 1, 2],
+			[1, 2, 1],
+			[1, 2, 2],
+			[3, 3, 3],
+		])
+		expect(computeRotaryPositions([wide, 9, 9])).toStrictEqual([
+			[0, 0, 0],
+			[0, 0, 1],
+			[0, 0, 2],
+			[3, 3, 3],
+			[4, 4, 4],
+		])
+		expect(computeRotaryPositions([5, 6])).toStrictEqual([
+			[0, 0, 0],
+			[1, 1, 1],
+		])
+		expect(computeRotaryPositions([])).toStrictEqual([])
+	})
+})
+
+describe('countSequenceRows', () => {
+	it('counts one row per token and one per token of each grid', async () => {
+		const image = await buildSequenceImage(3, 2, 4, 1)
+		expect(countSequenceRows([1, image, 2, image])).toBe(14)
+		expect(countSequenceRows([1, 2])).toBe(2)
+		expect(countSequenceRows([])).toBe(0)
+	})
+})
+
+describe('matchesSequenceImage', () => {
+	it('admits a grid of positive whole sides with one row per token, and refuses every other shape', async () => {
+		const image = await buildSequenceImage(2, 3, 4, 1)
+		expect(matchesSequenceImage(image, 4)).toBe(true)
+		expect(matchesSequenceImage(image, 5)).toBe(false)
+		expect(matchesSequenceImage({ ...image, values: image.values.slice(1) }, 4)).toBe(false)
+		for (const columns of [0, -2, 1.5, Number.NaN]) {
+			expect(matchesSequenceImage({ ...image, grid: { ...image.grid, columns } }, 4)).toBe(false)
+		}
+	})
+})
+
+describe('matchesSequenceEntry', () => {
+	it('matches equal ids, and images of one digest and grid, and nothing else', async () => {
+		const image = await buildSequenceImage(2, 2, 4, 1)
+		const other = await buildSequenceImage(2, 2, 4, 2)
+		expect(matchesSequenceEntry(198, 198)).toBe(true)
+		expect(matchesSequenceEntry(198, 199)).toBe(false)
+		expect(matchesSequenceEntry(image, { ...image, values: image.values.slice() })).toBe(true)
+		expect(matchesSequenceEntry(image, other)).toBe(false)
+		expect(
+			matchesSequenceEntry(image, { ...image, grid: { ...image.grid, columns: 4, rows: 1 } }),
+		).toBe(false)
+		expect(matchesSequenceEntry(image, 198)).toBe(false)
+		expect(matchesSequenceEntry(198, image)).toBe(false)
+		expect(matchesSequenceEntry(198, undefined)).toBe(false)
+		expect(matchesSequenceEntry(image, undefined)).toBe(false)
+	})
+})
+
+describe('checkForward', () => {
+	it('admits images on a base with sections, and refuses an image without them, of another width, at the end, or past the limit, with ARGUMENT', async () => {
+		const architecture = { ...TINY_HYBRID_ARCHITECTURE, sections: ROTARY_HYBRID_SECTIONS }
+		const image = await buildSequenceImage(2, 2, 32, 1)
+		expect(() => checkForward([1, image, 2], 4, architecture, 6)).not.toThrow()
+		for (const [sequence, shape, limit, index] of [
+			[[1, image, 2], TINY_HYBRID_ARCHITECTURE, 6, 1],
+			[[1, { ...image, values: image.values.slice(32) }, 2], architecture, 6, 1],
+			[[1, image], architecture, 6, 1],
+		] as const) {
+			expect(captureError(() => checkForward(sequence, 4, shape, limit))).toMatchObject({
+				code: 'ARGUMENT',
+				context: { index },
+			})
+		}
+		expect(captureError(() => checkForward([1, image, 2], 4, architecture, 5))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { tokens: 6, limit: 5 },
+		})
+	})
+})
+
+describe('writeSequenceRows', () => {
+	it("writes each token's embedding row and each image row from the first row to before the end, and nothing past it", async () => {
+		const options = await createBackboneOptions(buildTinyHybridBase(), TINY_HYBRID_LIMIT)
+		onTestFinished(() => options.executor.destroy())
+		const { memory } = options.context
+		const { embedding } = options.weights
+		const layout = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, TINY_HYBRID_LIMIT)
+		const start = layout.activations + layout.residual
+		const image = await buildSequenceImage(1, 2, 32, 1)
+		new Float32Array(memory.buffer).fill(7, start, start + 4 * 32)
+		writeSequenceRows(memory, embedding, 32, [5, image, 9], 1, 3, start)
+		expect(matchesBits(readRegion(memory, start, 2 * 32), image.values)).toBe(true)
+		expect(readRegion(memory, start + 2 * 32, 32).every((value) => value === 7)).toBe(true)
+		writeSequenceRows(memory, embedding, 32, [5, image, 9], 0, 4, start)
+		expect(
+			matchesBits(readRegion(memory, start, 32), readEmbeddingRow(memory, embedding, 32, 5)),
+		).toBe(true)
+		expect(
+			matchesBits(
+				readRegion(memory, start + 3 * 32, 32),
+				readEmbeddingRow(memory, embedding, 32, 9),
+			),
+		).toBe(true)
+	})
+})
+
+describe('computeRoundLayout', () => {
+	it('places the state, logits, and projection rows after the weights, in order and aligned, and ends at its length', () => {
+		const round = computeRoundLayout(TINY_HYBRID_ARCHITECTURE, 1000)
+		expect(round).toStrictEqual({
+			states: 1024,
+			logits: 1024 + 4 * 96,
+			projections: 1024 + 4 * 96 + 4 * 800,
+			rows: ROUND_ROWS,
+			// 2,952 elements end the projection rows, and the region ends at the next 16-element boundary.
+			length: 4 * 2960,
+		})
+		expect(computeRoundLayout(TINY_ARCHITECTURE, 1024).projections).toBe(
+			computeRoundLayout(TINY_ARCHITECTURE, 1024).length,
+		)
+	})
+})
+
+describe('checkRound', () => {
+	it('admits a round of 1 to ROUND_ROWS trailing token ids in a memory that holds it, and refuses every fault in one ARGUMENT', async () => {
+		const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
+		const round = computeRoundLayout(TINY_HYBRID_ARCHITECTURE, 1024)
+		const image = await buildSequenceImage(1, 1, 32, 1)
+		expect(() => checkRound([1, 2, 3], 3, memory, round)).not.toThrow()
+		for (const count of [0, ROUND_ROWS + 1, 1.5, Number.NaN]) {
+			expect(captureError(() => checkRound([1, 2, 3, 4], count, memory, round))).toMatchObject({
+				code: 'ARGUMENT',
+				context: { count },
+			})
+		}
+		expect(captureError(() => checkRound([1, image, 2], 2, memory, round))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { count: 2 },
+		})
+		expect(captureError(() => checkRound([2], 2, memory, round))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		const short = { ...round, length: 2 * 65_536 }
+		expect(captureError(() => checkRound([1, 2], 2, memory, short))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { bytes: 65_536, needed: 2 * 65_536 },
+		})
+	})
+})
+
+describe('copyDeltaState', () => {
+	it("copies every delta block's window and matrices out of the memory, apart from later writes", async () => {
+		const options = await createRoundOptions(buildTinyHybridBase(), TINY_HYBRID_LIMIT)
+		onTestFinished(() => options.executor.destroy())
+		const { memory } = options.context
+		const layout = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, TINY_HYBRID_LIMIT)
+		const deltas = layout.blocks.flatMap((block) => (block.mixer === 'delta' ? [block] : []))
+		const [window, matrix] = computeDeltaStateSizes(TINY_HYBRID_ARCHITECTURE)
+		const view = new Float32Array(memory.buffer)
+		view.fill(0.75, deltas[0]?.window ?? 0, (deltas[2]?.matrix ?? 0) + matrix)
+		const state = copyDeltaState(memory, TINY_HYBRID_ARCHITECTURE, layout, 6)
+		view.fill(0, deltas[0]?.window ?? 0, (deltas[2]?.matrix ?? 0) + matrix)
+		expect(state.past).toBe(6)
+		expect(state.windows.map((copy) => copy.length)).toStrictEqual([window, window, window])
+		expect(state.matrices.map((copy) => copy.length)).toStrictEqual([matrix, matrix, matrix])
+		expect(
+			[...state.windows, ...state.matrices].every((copy) => copy.every((value) => value === 0.75)),
+		).toBe(true)
+	})
+})
+
+describe('restoreDeltaState', () => {
+	it('writes a copy back over every delta block, and refuses a copy of another shape with ARGUMENT', async () => {
+		const options = await createRoundOptions(buildTinyHybridBase(), TINY_HYBRID_LIMIT)
+		onTestFinished(() => options.executor.destroy())
+		const { memory } = options.context
+		const layout = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, TINY_HYBRID_LIMIT)
+		const deltas = layout.blocks.flatMap((block) => (block.mixer === 'delta' ? [block] : []))
+		const [window, matrix] = computeDeltaStateSizes(TINY_HYBRID_ARCHITECTURE)
+		const state = {
+			past: 2,
+			windows: deltas.map((_, index) => new Float32Array(window).fill(index + 1)),
+			matrices: deltas.map((_, index) => new Float32Array(matrix).fill(-index - 1)),
+		}
+		restoreDeltaState(memory, TINY_HYBRID_ARCHITECTURE, layout, state)
+		const copy = copyDeltaState(memory, TINY_HYBRID_ARCHITECTURE, layout, 2)
+		expect(
+			copy.windows.map((values) => matchesBits(values, state.windows[0] ?? values)),
+		).toStrictEqual([true, false, false])
+		expect(copy.matrices.map((values, index) => values[0] === -index - 1)).toStrictEqual([
+			true,
+			true,
+			true,
+		])
+		for (const shaped of [
+			{ ...state, windows: state.windows.slice(1) },
+			{ ...state, matrices: [...state.matrices.slice(1), new Float32Array(matrix - 1)] },
+		]) {
+			expect(
+				captureError(() => restoreDeltaState(memory, TINY_HYBRID_ARCHITECTURE, layout, shaped)),
+			).toMatchObject({ code: 'ARGUMENT' })
+		}
+	})
+})
+
+describe('computeDeltaStateSizes', () => {
+	it("counts a delta block's window and matrices: Qwen3.5-0.8B's 18,432 and 262,144 values, and none without delta blocks", () => {
+		const qwen = {
+			...TINY_HYBRID_ARCHITECTURE,
+			delta: { interval: 4, keys: 16, values: 16, head: 128, taps: 4 },
+		}
+		expect(computeDeltaStateSizes(qwen)).toStrictEqual([18_432, 262_144])
+		expect(18 * 4 * (18_432 + 262_144)).toBe(20_201_472)
+		expect(computeDeltaStateSizes(TINY_ARCHITECTURE)).toStrictEqual([0, 0])
+	})
+})
+
+describe('renderGoFloat', () => {
+	it("writes Go's %v text: exponent form from 10⁶ and below 10⁻⁴, plain digits between", () => {
+		expect(
+			[1e6, 123_456, 1_234_567, 0.0001, 0.00001, 1.5e-7, 2.5, -0, 0, 1e21, 2 ** 53, -42].map(
+				(value) => renderGoFloat(value),
+			),
+		).toStrictEqual([
+			'1e+06',
+			'123456',
+			'1.234567e+06',
+			'0.0001',
+			'1e-05',
+			'1.5e-07',
+			'2.5',
+			'-0',
+			'0',
+			'1e+21',
+			'9.007199254740992e+15',
+			'-42',
+		])
+		expect([Number.NaN, Infinity, -Infinity].map((value) => renderGoFloat(value))).toStrictEqual([
+			'NaN',
+			'+Inf',
+			'-Inf',
+		])
+	})
+})
+
+describe('renderGoString', () => {
+	it("writes Go's escapes: the short ones, lowercase \\u00XX, the HTML characters, and U+2028", () => {
+		const text = String.fromCodePoint(
+			0x22,
+			0x5c,
+			0x08,
+			0x0c,
+			0x0a,
+			0x0d,
+			0x09,
+			0x01,
+			0x3c,
+			0x3e,
+			0x26,
+			0x2028,
+			0x7f,
+		)
+		expect(renderGoString(text)).toBe(
+			`"\\"\\\\\\b\\f\\n\\r\\t\\u0001\\u003c\\u003e\\u0026\\u2028${String.fromCodePoint(0x7f)}"`,
+		)
+		expect(renderGoString(String.fromCharCode(0xd800))).toBe(`"${String.fromCodePoint(0xfffd)}"`)
+	})
+})
+
+describe('renderGoJSON', () => {
+	it("writes members in their listed order and -0 as Go writes it, and spaceGoJSON adds Ollama's spaces outside strings", () => {
+		const json = renderGoJSON({
+			members: [
+				['b', [1, -0, 1e-7]],
+				['a', { members: [['k', 'x:y, z']] }],
+			],
+		})
+		expect(json).toBe('{"b":[1,-0,1e-7],"a":{"k":"x:y, z"}}')
+		expect(spaceGoJSON(json)).toBe('{"b": [1, -0, 1e-7], "a": {"k": "x:y, z"}}')
+	})
+})
+
+describe('compareGoKeys', () => {
+	it('sorts keys by code point, as Go sorts a map by its UTF-8 bytes', () => {
+		const keys = ['b', '10', '9', String.fromCodePoint(0xff5e), String.fromCodePoint(0x1f600), 'B']
+		expect(keys.toSorted(compareGoKeys)).toStrictEqual([
+			'10',
+			'9',
+			'B',
+			'b',
+			String.fromCodePoint(0xff5e),
+			String.fromCodePoint(0x1f600),
+		])
+	})
+})
+
+describe('buildGoTool', () => {
+	it("builds a tool in Go's field order, its unmodeled keys sorted and its HTML characters escaped", () => {
+		expect(spaceGoJSON(renderGoJSON(buildGoTool(QWEN35_REFUND_TOOL)))).toBe(QWEN35_REFUND_JSON)
+	})
+
+	it("writes Go's zero parameters, reads a field in any letter case with the last key winning, and a null type as one empty type", () => {
+		expect(renderGoJSON(buildGoTool({ name: 'ping' }))).toBe(
+			'{"type":"function","function":{"name":"ping","parameters":{"type":"","properties":null}}}',
+		)
+		expect(
+			renderGoJSON(
+				buildGoTool({
+					name: 'ping',
+					description: '',
+					parameters: {
+						TYPE: 'array',
+						type: 'object',
+						properties: { at: { type: null, enum: [] } },
+					},
+				}),
+			),
+		).toBe(
+			'{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{"at":{"type":""}}}}}',
+		)
+	})
+
+	it('refuses a member Go cannot decode into its field with ARGUMENT, naming its path', () => {
+		const error = captureError(() =>
+			buildGoTool({ name: 'ping', parameters: { properties: { at: { description: 3 } } } }),
+		)
+		expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
+			'ARGUMENT',
+			{ path: 'ping.parameters.properties.at.description' },
+		])
+	})
+})
+
+describe('trimGoSpace', () => {
+	it("strips U+0085 and keeps U+FEFF, where JavaScript's trim does the reverse", () => {
+		const text = String.fromCodePoint(0x85, 0x3000, 0x48, 0xfeff)
+		expect(trimGoSpace(text)).toBe(String.fromCodePoint(0x48, 0xfeff))
+		expect(text.trim()).toBe(String.fromCodePoint(0x85, 0x3000, 0x48))
+	})
+})
+
+describe('computeHeldSuffix', () => {
+	it('holds the longest tail that begins a tag, a whole tag included, with the white space before it', () => {
+		expect(computeHeldSuffix('Late. </th', ['</think>'])).toStrictEqual([5, 4])
+		expect(computeHeldSuffix('Late. \n', ['</think>'])).toStrictEqual([5, 0])
+		expect(computeHeldSuffix('a<tool_call>', ['</think>', '<tool_call>'])).toStrictEqual([1, 11])
+		expect(computeHeldSuffix('a<b', ['<tool_call>'])).toStrictEqual([3, 0])
+	})
+})
+
+describe('typeToolArgument', () => {
+	it.each(QWEN35_ARGUMENT_TYPES)('types %j under %j as Ollama types it', (text, types, value) => {
+		expect(typeToolArgument(text, types)).toStrictEqual(value)
+	})
+
+	it('sorts the keys of a typed object as Go writes a map', () => {
+		expect(Object.keys(typeToolArgument('{"b": 1, "a": 2}', ['object']) ?? {})).toStrictEqual([
+			'a',
+			'b',
+		])
+	})
+
+	it('refuses NaN under the number type with FORMAT', () => {
+		const error = captureError(() => typeToolArgument('nan', ['number']))
+		expect(isLearnError(error) && error.code).toBe('FORMAT')
+	})
+})
+
+describe('decodeGoXML', () => {
+	it('decodes the named and numeric entities and reads carriage returns as line feeds', () => {
+		expect(decodeGoXML('a &amp; &lt;b&gt; &#34;&#x41;\r\nc\rd')).toBe('a & <b> "A\nc\nd')
+	})
+
+	it('refuses an unknown entity and a character outside XML with FORMAT', () => {
+		for (const text of ['&nbsp;', 'a & b', String.fromCodePoint(0x01), '&#1;']) {
+			const error = captureError(() => decodeGoXML(text))
+			expect(isLearnError(error) && error.code).toBe('FORMAT')
+		}
+	})
+})
+
+describe('readToolCall', () => {
+	it('reads a call as Ollama does: one line feed trimmed each side, a </function> in a parameter kept as text, and its \\r\\n read as \\n', () => {
+		expect(
+			readToolCall(
+				'<function=note>\n<parameter=text>\n\na </function> & <b=c>\r\nz\n\n</parameter>\n</function>',
+				[],
+			),
+		).toStrictEqual({ name: 'note', arguments: { text: '\na </function> & <b name="c">\nz\n' } })
+	})
+
+	it('keeps a repeated parameter in its first place with its last value, typed by the tool schema', () => {
+		const tools = [
+			buildGoTool({
+				name: 'add',
+				parameters: { properties: { a: { anyOf: [{ type: 'integer' }, { type: 'string' }] } } },
+			}),
+		]
+		const call = readToolCall(
+			'<function=add><parameter=a>1</parameter><parameter=b>2</parameter><parameter=a>x</parameter></function>',
+			tools,
+		)
+		expect(call).toStrictEqual({ name: 'add', arguments: { a: 'x', b: '2' } })
+		expect(Object.keys(call.arguments)).toStrictEqual(['a', 'b'])
+	})
+
+	it('refuses a call Go cannot decode with FORMAT: no root, a stray end tag, a mismatch, and an open root', () => {
+		const reasons = [
+			'plain text',
+			'</parameter><function=x></function>',
+			'<function=x></parameter>',
+			'<function=x><parameter=a>1</function>',
+		].map((text) => {
+			const error = captureError(() => readToolCall(text, []))
+			return isLearnError(error) ? error.context?.reason : undefined
+		})
+		expect(reasons).toStrictEqual([
+			'EOF',
+			'unexpected end element </parameter>',
+			'element <function> closed by </parameter>',
+			'unexpected EOF',
+		])
+	})
+})
+
+describe('renderImageTags', () => {
+	it("places tags as Ollama's server does: placeholders first, the rest as a prefix spaced from a non-space start", () => {
+		expect(renderImageTags('Hi', 0, 3)).toBe('Hi')
+		expect(renderImageTags('Hi', 2, 3)).toBe('[img-3][img-4] Hi')
+		expect(renderImageTags(' Hi', 1, 0)).toBe('[img-0] Hi')
+		expect(renderImageTags('', 1, 0)).toBe('[img-0]')
+		expect(renderImageTags('a [img] b [img]', 1, 0)).toBe('a [img-0] b [img]')
+		expect(renderImageTags('a [img-7]', 1, 0)).toBe('a [img-7]')
+		expect(renderImageTags(String.fromCodePoint(0xfffd), 1, 0)).toBe(
+			`[img-0]${String.fromCodePoint(0xfffd)}`,
+		)
+	})
+})
+
+describe('splitQwen35Reasoning', () => {
+	it("takes the message's reasoning when the block is written, and otherwise the text before the first </think>", () => {
+		expect(splitQwen35Reasoning('Ships.', ' Late. ', true)).toStrictEqual(['Late.', 'Ships.'])
+		expect(splitQwen35Reasoning('x<think>Late.</think>\n\nShips.', '', true)).toStrictEqual([
+			'Late.',
+			'Ships.',
+		])
+		expect(splitQwen35Reasoning('Late.</think>\nShips.</think>', 'kept', false)).toStrictEqual([
+			'Late.',
+			'Ships.</think>',
+		])
+		expect(splitQwen35Reasoning('Ships.', '', false)).toStrictEqual(['', 'Ships.'])
+	})
+})
+
+describe('renderGoValue', () => {
+	it("writes an argument as Ollama's formatToolCallArgument does", () => {
+		const values: readonly GoValue[] = [
+			'Paris',
+			null,
+			true,
+			1e6,
+			[1, 'a<b'],
+			{ members: [['k', 2]] },
+		]
+		expect(values.map((value) => renderGoValue(value))).toStrictEqual([
+			'Paris',
+			'null',
+			'true',
+			'1e+06',
+			'[1,"a\\u003cb"]',
+			'{"k":2}',
+		])
+	})
+})
+
+describe('renderQwen35Prompt', () => {
+	it('opens the reply with <think> and a line break when thinking is on, and with an empty block when off', () => {
+		const messages = [{ id: 'm1', role: 'user' as const, content: 'Hi' }]
+		expect(renderQwen35Prompt(messages, [], true)).toBe(
+			'<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n',
+		)
+		expect(renderQwen35Prompt(messages, [], false)).toBe(
+			'<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n',
+		)
+	})
+})
+
+describe('penalizePresence', () => {
+	it('subtracts the penalty once per distinct recent id in single precision, on a copy', () => {
+		const logits = Float32Array.of(2, 1, 3.4)
+		const penalized = penalizePresence(logits, [2, 0, 2, 9], 1.5)
+		expect(Array.from(penalized)).toStrictEqual([0.5, 1, 1.9000000953674316])
+		expect(Array.from(logits)).toStrictEqual(Array.from(Float32Array.of(2, 1, 3.4)))
+		expect(penalizePresence(logits, [], 1.5)).toBe(logits)
+		expect(penalizePresence(logits, [0], 0)).toBe(logits)
+	})
+})
+
+describe('buildJPEGError', () => {
+	it('names the file and carries the FORMAT code and the context', () => {
+		const error = buildJPEGError('opens with no start-of-image marker', { offset: 0 })
+		expect([error.message, error.code, error.context]).toStrictEqual([
+			'The JPEG file opens with no start-of-image marker.',
+			'FORMAT',
+			{ offset: 0 },
+		])
+	})
+})
+
+describe('readJPEGByte', () => {
+	it('returns the byte and the offset after it', () => {
+		expect(readJPEGByte(Uint8Array.of(7, 255), 1)).toStrictEqual([255, 2])
+	})
+
+	it('returns 0 and keeps the offset at and past the end', () => {
+		expect([readJPEGByte(Uint8Array.of(7), 1), readJPEGByte(Uint8Array.of(7), 5)]).toStrictEqual([
+			[0, 1],
+			[0, 5],
+		])
+	})
+})
+
+describe('readJPEGWord', () => {
+	it('reads a big-endian word with zero past the end', () => {
+		expect([readJPEGWord(Uint8Array.of(1, 2), 0), readJPEGWord(Uint8Array.of(1), 0)]).toStrictEqual(
+			[
+				[258, 2],
+				[256, 1],
+			],
+		)
+	})
+})
+
+describe('readJPEGBytes', () => {
+	it('reads a run with zeros past the end, where the offset stops', () => {
+		const [values, offset] = readJPEGBytes(Uint8Array.of(7, 8), 1, 3)
+		expect([Array.from(values), offset]).toStrictEqual([[8, 0, 0], 2])
+	})
+
+	it('keeps an offset already past the end', () => {
+		expect(readJPEGBytes(Uint8Array.of(7), 4, 2)[1]).toBe(4)
+	})
+})
+
+describe('findJPEGFill', () => {
+	it('returns the first byte that is not a fill byte', () => {
+		expect(findJPEGFill(Uint8Array.of(255, 255, 217), 0)).toBe(2)
+	})
+
+	it('returns the end of the file after fill bytes alone', () => {
+		expect([
+			findJPEGFill(Uint8Array.of(255, 255), 0),
+			findJPEGFill(Uint8Array.of(255), 3),
+		]).toStrictEqual([2, 3])
+	})
+})
+
+describe('findJPEGMarker', () => {
+	it('passes data, stuffed zeros, and fill bytes to the next marker', () => {
+		expect(findJPEGMarker(Uint8Array.of(3, 255, 0, 255, 255, 217, 9), 0)).toStrictEqual([217, 6])
+	})
+
+	it('returns undefined at the end of the file', () => {
+		expect(findJPEGMarker(Uint8Array.of(3, 255, 0, 255), 0)).toStrictEqual([undefined, 4])
+	})
+})
+
+describe('readJPEGMarker', () => {
+	it('returns a pending marker without reading', () => {
+		expect(readJPEGMarker(Uint8Array.of(0), 0, 0xd9)).toStrictEqual([0xd9, 0])
+	})
+
+	it('passes fill bytes to the marker code', () => {
+		expect(readJPEGMarker(Uint8Array.of(255, 255, 216), 0, undefined)).toStrictEqual([216, 3])
+	})
+
+	it('returns undefined one byte on where no marker opens', () => {
+		expect(readJPEGMarker(Uint8Array.of(7, 255, 216), 0, undefined)).toStrictEqual([undefined, 1])
+	})
+})
+
+describe('seekJPEGMarker', () => {
+	it('passes bytes that open no marker', () => {
+		expect(seekJPEGMarker(Uint8Array.of(0, 0, 255, 219), 0)).toStrictEqual([219, 4])
+	})
+
+	it('refuses the end of the file with the FORMAT code', () => {
+		const error = captureError(() => seekJPEGMarker(Uint8Array.of(0, 0), 0))
+		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+	})
+})
+
+describe('matchesJPEGRestart', () => {
+	it('accepts the eight restart markers alone', () => {
+		expect(
+			[0xcf, 0xd0, 0xd7, 0xd8, undefined].map((marker) => matchesJPEGRestart(marker)),
+		).toStrictEqual([false, true, true, false, false])
+	})
+})
+
+describe('matchesJPEGShort', () => {
+	it('accepts a product inside signed 16 bits and refuses one past them', () => {
+		expect([
+			matchesJPEGShort(4095, 8),
+			matchesJPEGShort(4096, 8),
+			matchesJPEGShort(-4096, 8),
+			matchesJPEGShort(-4097, 8),
+			matchesJPEGShort(100_000, 0),
+		]).toStrictEqual([true, false, true, false, true])
+	})
+})
+
+describe('buildJPEGHuffman', () => {
+	it('builds the codes of the standard DC luminance table', () => {
+		// ITU-T T.81 Annex K, table K.3.
+		const counts = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]
+		const table = buildJPEGHuffman(
+			counts,
+			Uint8Array.from({ length: 12 }, (_, index) => index),
+		)
+		expect(Array.from(table.codes.subarray(0, 12))).toStrictEqual([
+			0, 2, 3, 4, 5, 6, 14, 30, 62, 126, 254, 510,
+		])
+		expect(Array.from(table.lengths.subarray(0, 13))).toStrictEqual([
+			2, 3, 3, 3, 3, 3, 4, 5, 6, 7, 8, 9, 0,
+		])
+		expect([
+			table.fast[510],
+			table.fast[511],
+			table.limits[2],
+			table.limits[3],
+			table.limits[17],
+		]).toStrictEqual([11, 255, 16_384, 57_344, 0xffffffff])
+	})
+
+	it('combines a short AC code with its magnitude bit in one lookup', () => {
+		// The code 01 then the bit 0 is -1, and then the bit 1 is +1, each 3 bits in all.
+		const table = buildJPEGHuffman([0, 2], Uint8Array.of(0x00, 0x01))
+		expect([
+			table.combined[0b010000000],
+			table.combined[0b011000000],
+			table.combined[0],
+		]).toStrictEqual([-253, 259, 0])
+	})
+
+	it('refuses codes that overflow their length with the FORMAT code', () => {
+		const error = captureError(() => buildJPEGHuffman([3], Uint8Array.of(1, 2, 3)))
+		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+	})
+
+	it('refuses more than 256 symbols with the FORMAT code', () => {
+		const counts = [0, 0, 0, 0, 0, 0, 0, 0, 257]
+		const error = captureError(() => buildJPEGHuffman(counts, new Uint8Array(257)))
+		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+	})
+})
+
+describe('fillJPEGBits', () => {
+	it('fills past 24 bits, the first byte highest', () => {
+		expect(fillJPEGBits(Uint8Array.of(0xab, 0xcd, 0xef, 0x12, 0x34), JPEG_BITS)).toStrictEqual({
+			offset: 4,
+			buffer: 0xabcdef12,
+			count: 32,
+			marker: undefined,
+			ended: false,
+		})
+	})
+
+	it('reads a stuffed zero as 0xff and zeros past the end', () => {
+		expect(fillJPEGBits(Uint8Array.of(0xff, 0, 1), JPEG_BITS)).toStrictEqual({
+			offset: 3,
+			buffer: 0xff010000,
+			count: 32,
+			marker: undefined,
+			ended: false,
+		})
+	})
+
+	it('stops at a marker past its fill bytes and adds no bits', () => {
+		expect(fillJPEGBits(Uint8Array.of(0x12, 0xff, 0xff, 0xd0, 0x34), JPEG_BITS)).toStrictEqual({
+			offset: 4,
+			buffer: 0x12000000,
+			count: 8,
+			marker: 0xd0,
+			ended: true,
+		})
+	})
+
+	it('fills with zero bytes after a marker', () => {
+		const ended = { offset: 4, buffer: 0x12000000, count: 8, marker: 0xd0, ended: true }
+		expect(fillJPEGBits(Uint8Array.of(0x12, 0xff, 0xd0, 0x34, 0x56), ended)).toStrictEqual({
+			...ended,
+			count: 32,
+		})
+	})
+})
+
+describe('decodeHuffman', () => {
+	it('decodes a short code through the fast lookup', () => {
+		const table = buildJPEGHuffman([0, 2], Uint8Array.of(3, 4))
+		const [symbol, bits] = decodeHuffman(Uint8Array.of(0x40, 0, 0, 0), JPEG_BITS, table)
+		expect([symbol, bits.count, bits.buffer]).toStrictEqual([4, 30, 0])
+	})
+
+	it('decodes a code longer than the fast lookup', () => {
+		// The second symbol's code is 1000000000, ten bits.
+		const table = buildJPEGHuffman([1, 0, 0, 0, 0, 0, 0, 0, 0, 1], Uint8Array.of(7, 9))
+		const [symbol, bits] = decodeHuffman(Uint8Array.of(0x80, 0, 0, 0), JPEG_BITS, table)
+		expect([symbol, bits.count]).toStrictEqual([9, 22])
+	})
+
+	it('returns -1 for a code the table does not hold', () => {
+		const table = buildJPEGHuffman([1, 0, 0, 0, 0, 0, 0, 0, 0, 1], Uint8Array.of(7, 9))
+		const [symbol, bits] = decodeHuffman(Uint8Array.of(0xff, 0, 0xff, 0), JPEG_BITS, table)
+		expect([symbol, bits.count]).toStrictEqual([-1, 16])
+	})
+
+	it('returns 0 from an undefined table and reads no bits', () => {
+		const [symbol, bits] = decodeHuffman(Uint8Array.of(0xab, 0, 0, 0), JPEG_BITS, undefined)
+		expect([symbol, bits.count, bits.buffer]).toStrictEqual([0, 32, 0xab000000])
+	})
+
+	it('returns -1 when the bits run out at a marker', () => {
+		const table = buildJPEGHuffman([0, 2], Uint8Array.of(3, 4))
+		expect(decodeHuffman(Uint8Array.of(0xff, 0xd9), JPEG_BITS, table)[0]).toBe(-1)
+	})
+})
+
+describe('readJPEGBits', () => {
+	it('reads unsigned bits, the first highest', () => {
+		const [value, bits] = readJPEGBits(Uint8Array.of(0xa0, 0, 0, 0), JPEG_BITS, 3)
+		expect([value, bits.count, bits.buffer]).toStrictEqual([5, 29, 0])
+	})
+
+	it('returns 0 when the bits run out at a marker', () => {
+		expect(readJPEGBits(Uint8Array.of(0xff, 0xd9), JPEG_BITS, 3)[0]).toBe(0)
+	})
+})
+
+describe('receiveJPEGBits', () => {
+	it('extends bits whose first bit is 0 to a negative coefficient', () => {
+		expect([
+			receiveJPEGBits(Uint8Array.of(0x40, 0, 0, 0), JPEG_BITS, 3)[0],
+			receiveJPEGBits(Uint8Array.of(0xa0, 0, 0, 0), JPEG_BITS, 3)[0],
+		]).toStrictEqual([-5, 5])
+	})
+
+	it('returns 0 when the bits run out at a marker', () => {
+		expect(receiveJPEGBits(Uint8Array.of(0xff, 0xd9), JPEG_BITS, 3)[0]).toBe(0)
+	})
+})
+
+describe('readJPEGBit', () => {
+	it('reads the next bit as set or unset, and unset after a marker', () => {
+		expect([
+			readJPEGBit(Uint8Array.of(0x80), JPEG_BITS)[0],
+			readJPEGBit(Uint8Array.of(0x7f), JPEG_BITS)[0],
+			readJPEGBit(Uint8Array.of(0xff, 0xd9), JPEG_BITS)[0],
+		]).toStrictEqual([true, false, false])
+	})
+})
+
+describe('decodeJPEGBlock', () => {
+	it('decodes a DC difference and an AC coefficient, each times its step', () => {
+		// 00 codes DC size 2 and 11 is +3; 01 then 1 is +1 at zigzag position 1; 00 ends the block.
+		const dc = buildJPEGHuffman([0, 1], Uint8Array.of(2))
+		const ac = buildJPEGHuffman([0, 2], Uint8Array.of(0x00, 0x01))
+		const quantizer = new Uint16Array(64).fill(2)
+		const [block, , prediction] = decodeJPEGBlock(
+			Uint8Array.of(0x36, 0x7f),
+			JPEG_BITS,
+			dc,
+			ac,
+			10,
+			quantizer,
+		)
+		expect([
+			Array.from(block.subarray(0, 3)),
+			block.subarray(3).every((value) => value === 0),
+			prediction,
+		]).toStrictEqual([[26, 2, 0], true, 13])
+	})
+
+	it('reads an undefined AC table as an immediate end of block', () => {
+		const dc = buildJPEGHuffman([0, 1], Uint8Array.of(2))
+		const quantizer = new Uint16Array(64).fill(2)
+		const [block] = decodeJPEGBlock(Uint8Array.of(0x3f), JPEG_BITS, dc, undefined, 0, quantizer)
+		expect(Array.from(block.subarray(0, 2))).toStrictEqual([6, 0])
+	})
+
+	it('refuses a DC value whose product with its step overflows 16 bits with the FORMAT code', () => {
+		const dc = buildJPEGHuffman([0, 1], Uint8Array.of(2))
+		const quantizer = new Uint16Array(64).fill(4)
+		const error = captureError(() =>
+			decodeJPEGBlock(Uint8Array.of(0x3f), JPEG_BITS, dc, undefined, 10_000, quantizer),
+		)
+		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+	})
+})
+
+describe('decodeJPEGDC', () => {
+	it('decodes a first-pass DC value shifted by its bit position', () => {
+		const table = buildJPEGHuffman([0, 1], Uint8Array.of(2))
+		const scan = { components: [0], dc: [0], ac: [0], start: 0, end: 0, high: 0, low: 1 }
+		const [block, , prediction] = decodeJPEGDC(
+			Uint8Array.of(0x3f),
+			JPEG_BITS,
+			new Int16Array(64),
+			table,
+			4,
+			scan,
+		)
+		expect([block[0], prediction]).toStrictEqual([14, 7])
+	})
+
+	it('adds the pass bit where a refinement bit is set and keeps the value where it is unset', () => {
+		const scan = { components: [0], dc: [0], ac: [0], start: 0, end: 0, high: 1, low: 0 }
+		const previous = Int16Array.from({ length: 64 }, (_, index) => (index === 0 ? 6 : 0))
+		expect([
+			decodeJPEGDC(Uint8Array.of(0x80), JPEG_BITS, previous, undefined, 0, scan)[0][0],
+			decodeJPEGDC(Uint8Array.of(0x7f), JPEG_BITS, previous, undefined, 0, scan)[0][0],
+		]).toStrictEqual([7, 6])
+	})
+
+	it('refuses a scan that codes AC positions with the FORMAT code', () => {
+		const scan = { components: [0], dc: [0], ac: [0], start: 0, end: 5, high: 0, low: 0 }
+		const error = captureError(() =>
+			decodeJPEGDC(Uint8Array.of(0), JPEG_BITS, new Int16Array(64), undefined, 0, scan),
+		)
+		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+	})
+})
+
+describe('decodeJPEGAC', () => {
+	it('decodes a first-pass AC coefficient shifted by its bit position, then ends the band', () => {
+		// 01 then 1 is +1 at zigzag position 1, and 00 ends the band with no run after it.
+		const table = buildJPEGHuffman([0, 3], Uint8Array.of(0x00, 0x01, 0x20))
+		const scan = { components: [0], dc: [0], ac: [0], start: 1, end: 5, high: 0, low: 1 }
+		const [block, , run] = decodeJPEGAC(
+			Uint8Array.of(0x67),
+			JPEG_BITS,
+			new Int16Array(64),
+			table,
+			0,
+			scan,
+		)
+		expect([block[1], run]).toStrictEqual([2, 0])
+	})
+
+	it('reads an end-of-band run with its extra bits', () => {
+		// 10 is a run of 2^2 blocks plus the next 2 bits, 01; this block is the run's first.
+		const table = buildJPEGHuffman([0, 3], Uint8Array.of(0x00, 0x01, 0x20))
+		const scan = { components: [0], dc: [0], ac: [0], start: 1, end: 5, high: 0, low: 1 }
+		const [block, , run] = decodeJPEGAC(
+			Uint8Array.of(0x9f),
+			JPEG_BITS,
+			new Int16Array(64),
+			table,
+			0,
+			scan,
+		)
+		expect([block.every((value) => value === 0), run]).toStrictEqual([true, 4])
+	})
+
+	it('shortens a run the block falls inside and reads nothing', () => {
+		const table = buildJPEGHuffman([0, 3], Uint8Array.of(0x00, 0x01, 0x20))
+		const scan = { components: [0], dc: [0], ac: [0], start: 1, end: 5, high: 0, low: 1 }
+		const previous = new Int16Array(64)
+		const [block, bits, run] = decodeJPEGAC(
+			Uint8Array.of(0x67),
+			JPEG_BITS,
+			previous,
+			table,
+			3,
+			scan,
+		)
+		expect([block, bits, run]).toStrictEqual([previous, JPEG_BITS, 2])
+	})
+
+	it('refuses a band that holds the DC position with the FORMAT code', () => {
+		const scan = { components: [0], dc: [0], ac: [0], start: 0, end: 5, high: 0, low: 0 }
+		const error = captureError(() =>
+			decodeJPEGAC(Uint8Array.of(0), JPEG_BITS, new Int16Array(64), undefined, 0, scan),
+		)
+		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+	})
+})
+
+describe('refineJPEGAC', () => {
+	it('corrects a nonzero coefficient and places a new one after its run of zeros', () => {
+		// 01 codes size 1 and the sign bit 1 is +1; the correction bit 1 moves 2 to 3; the +1
+		// lands at zigzag position 2, natural position 8; 00 ends the band.
+		const table = buildJPEGHuffman([0, 2], Uint8Array.of(0x00, 0x01))
+		const scan = { components: [0], dc: [0], ac: [0], start: 1, end: 5, high: 1, low: 0 }
+		const previous = Int16Array.from({ length: 64 }, (_, index) => (index === 1 ? 2 : 0))
+		const [block, , run] = refineJPEGAC(Uint8Array.of(0x73), JPEG_BITS, previous, table, 0, scan)
+		expect([block[1], block[8], run]).toStrictEqual([3, 1, 0])
+	})
+
+	it('corrects each nonzero coefficient inside an end-of-band run, away from zero', () => {
+		const table = buildJPEGHuffman([0, 2], Uint8Array.of(0x00, 0x01))
+		const scan = { components: [0], dc: [0], ac: [0], start: 1, end: 5, high: 1, low: 0 }
+		const previous = Int16Array.from({ length: 64 }, (_, index) =>
+			index === 1 ? 2 : index === 2 ? -2 : 0,
+		)
+		const [block, , run] = refineJPEGAC(Uint8Array.of(0xff, 0), JPEG_BITS, previous, table, 2, scan)
+		expect([block[1], block[2], run]).toStrictEqual([3, -3, 1])
+	})
+
+	it('refuses a code of size 2 with the FORMAT code', () => {
+		const table = buildJPEGHuffman([0, 1], Uint8Array.of(0x02))
+		const scan = { components: [0], dc: [0], ac: [0], start: 1, end: 5, high: 1, low: 0 }
+		const error = captureError(() =>
+			refineJPEGAC(Uint8Array.of(0), JPEG_BITS, new Int16Array(64), table, 0, scan),
+		)
+		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+	})
+})
+
+describe('collectJPEGUnit', () => {
+	it('lists a 4:2:0 unit as four luma blocks, then each chroma block', () => {
+		const scan = {
+			components: [0, 1, 2],
+			dc: [0, 1, 1],
+			ac: [0, 1, 1],
+			start: 0,
+			end: 63,
+			high: 0,
+			low: 0,
+		}
+		expect(collectJPEGUnit(JPEG_FRAME, scan)).toStrictEqual([
+			[0, 0, 0, 0],
+			[0, 0, 1, 0],
+			[0, 0, 0, 1],
+			[0, 0, 1, 1],
+			[1, 1, 0, 0],
+			[2, 2, 0, 0],
+		])
+	})
+})
+
+describe('locateJPEGBlock', () => {
+	it('walks interleaved units across the frame, luma blocks two by two', () => {
+		const scan = {
+			components: [0, 1, 2],
+			dc: [0, 1, 1],
+			ac: [0, 1, 1],
+			start: 0,
+			end: 63,
+			high: 0,
+			low: 0,
+		}
+		const unit = collectJPEGUnit(JPEG_FRAME, scan)
+		expect(
+			[0, 2, 3, 4, 5, 6].map((index) => locateJPEGBlock(JPEG_FRAME, scan, unit, index)),
+		).toStrictEqual([
+			[0, 0, 0, false],
+			[0, 0, 6, false],
+			[0, 0, 7, false],
+			[1, 1, 0, false],
+			[2, 2, 0, true],
+			[0, 0, 2, false],
+		])
+	})
+
+	it('walks one component across its samples, each block its own unit', () => {
+		const scan = { components: [1], dc: [0], ac: [0], start: 0, end: 63, high: 0, low: 0 }
+		const unit = collectJPEGUnit(JPEG_FRAME, scan)
+		expect([0, 2, 3].map((index) => locateJPEGBlock(JPEG_FRAME, scan, unit, index))).toStrictEqual([
+			[1, 0, 0, true],
+			[1, 0, 2, true],
+			[1, 0, 3, true],
+		])
+	})
+})
+
+describe('decodeJPEGScan', () => {
+	it('skips the rest of a one-component progressive scan after the buffer meets a marker', () => {
+		// Both blocks' refinement bits are set, but filling for the first block meets the marker.
+		const frame = {
+			width: 16,
+			height: 8,
+			progressive: true,
+			components: [
+				{
+					id: 1,
+					horizontal: 1,
+					vertical: 1,
+					quantizer: 0,
+					width: 16,
+					height: 8,
+					stride: 16,
+					rows: 8,
+				},
+			],
+			horizontal: 1,
+			vertical: 1,
+			columns: 2,
+			rows: 1,
+		}
+		const scan = { components: [0], dc: [0], ac: [0], start: 0, end: 0, high: 1, low: 0 }
+		const [planes, bits] = decodeJPEGScan(
+			Uint8Array.of(0xc0, 0xff, 0xd9),
+			0,
+			frame,
+			scan,
+			JPEG_TABLES,
+			[new Int16Array(128)],
+		)
+		expect([planes[0]?.[0], planes[0]?.[64], bits.marker]).toStrictEqual([1, 0, 0xd9])
+	})
+
+	it('copies the scanned planes and leaves the caller its own', () => {
+		const frame = {
+			width: 8,
+			height: 8,
+			progressive: true,
+			components: [
+				{
+					id: 1,
+					horizontal: 1,
+					vertical: 1,
+					quantizer: 0,
+					width: 8,
+					height: 8,
+					stride: 8,
+					rows: 8,
+				},
+			],
+			horizontal: 1,
+			vertical: 1,
+			columns: 1,
+			rows: 1,
+		}
+		const scan = { components: [0], dc: [0], ac: [0], start: 0, end: 0, high: 1, low: 0 }
+		const before = new Int16Array(64)
+		const [planes] = decodeJPEGScan(Uint8Array.of(0x80), 0, frame, scan, JPEG_TABLES, [before])
+		expect([planes[0]?.[0], before[0]]).toStrictEqual([1, 0])
+	})
+})
+
+describe('dequantizeJPEG', () => {
+	it('multiplies each coefficient by its step, kept to 16 bits', () => {
+		expect(
+			Array.from(dequantizeJPEG(Int16Array.of(3, 2, 300), Uint16Array.of(4, 5, 200))),
+		).toStrictEqual([12, 10, -5536])
+	})
+
+	it('reads an undefined table as zeros', () => {
+		expect(Array.from(dequantizeJPEG(Int16Array.of(3, 2), undefined))).toStrictEqual([0, 0])
+	})
+})
+
+describe('computeIDCTPass', () => {
+	it('spreads a DC term over the even part', () => {
+		expect(computeIDCTPass(Int32Array.of(1, 0, 0, 0, 0, 0, 0, 0), 0, 1)).toStrictEqual([
+			4096, 4096, 4096, 4096, 0, 0, 0, 0,
+		])
+	})
+
+	it('weighs the first AC term by the odd part, reading at its stride', () => {
+		// t0 to t3 are -3685 + 4816, 4816 - 1597, 4816, and 6149 - 3685 + 4816 - 1597 of JPEG_IDCT.
+		const values = Int16Array.from({ length: 64 }, (_, index) => (index === 8 ? 1 : 0))
+		expect(computeIDCTPass(values, 0, 8)).toStrictEqual([0, 0, 0, 0, 1131, 3219, 4816, 5683])
+	})
+})
+
+describe('computeIDCT', () => {
+	it('gives a block with no terms the level of 128', () => {
+		expect(computeIDCT(new Int16Array(64)).every((value) => value === 128)).toBe(true)
+	})
+
+	it('raises every sample by an eighth of the DC term and clamps', () => {
+		expect([
+			computeIDCT(Int16Array.from({ length: 64 }, (_, index) => (index === 0 ? 8 : 0)))[27],
+			computeIDCT(Int16Array.from({ length: 64 }, (_, index) => (index === 0 ? 2000 : 0)))[27],
+			computeIDCT(Int16Array.from({ length: 64 }, (_, index) => (index === 0 ? -2000 : 0)))[27],
+		]).toStrictEqual([129, 255, 0])
+	})
+
+	it('rounds a vertical term through both passes', () => {
+		// The column pass keeps 89, 75, and -89 for rows 0, 1, and 7; the row pass gives
+		// (v * 4096 + 65536 + 2^24) >> 17 to every sample of the row.
+		const samples = computeIDCT(
+			Int16Array.from({ length: 64 }, (_, index) => (index === 8 ? 16 : 0)),
+		)
+		expect([
+			Array.from(samples.subarray(0, 8)),
+			Array.from(samples.subarray(8, 16)),
+			Array.from(samples.subarray(56)),
+		]).toStrictEqual([new Array(8).fill(131), new Array(8).fill(130), new Array(8).fill(125)])
+	})
+})
+
+describe('computeJPEGPlane', () => {
+	it('transforms each block holding samples into the padded plane', () => {
+		const component = {
+			id: 1,
+			horizontal: 1,
+			vertical: 1,
+			quantizer: 0,
+			width: 10,
+			height: 1,
+			stride: 16,
+			rows: 8,
+		}
+		const coefficients = Int16Array.from({ length: 128 }, (_, index) => (index === 0 ? 8 : 0))
+		const plane = computeJPEGPlane(component, coefficients)
+		expect([plane.length, plane[0], plane[7 * 16 + 7], plane[8], plane[7 * 16 + 15]]).toStrictEqual(
+			[128, 129, 129, 128, 128],
+		)
+	})
+})
+
+describe('computeChromaRows', () => {
+	it('reads each row of a full-height component, clamped to its last', () => {
+		expect([
+			computeChromaRows(0, 1, 5),
+			computeChromaRows(3, 1, 5),
+			computeChromaRows(9, 1, 5),
+		]).toStrictEqual([
+			[0, 0],
+			[3, 2],
+			[4, 4],
+		])
+	})
+
+	it('centres a half-height component between its rows', () => {
+		expect([0, 1, 2, 3].map((row) => computeChromaRows(row, 2, 2))).toStrictEqual([
+			[0, 0],
+			[0, 1],
+			[1, 0],
+			[1, 1],
+		])
+	})
+
+	it('repeats each row of a quarter-height component four times', () => {
+		expect([0, 1, 2, 3, 4, 5, 6, 7].map((row) => computeChromaRows(row, 4, 2)[0])).toStrictEqual([
+			0, 0, 0, 0, 1, 1, 1, 1,
+		])
+	})
+})
+
+describe('resampleChromaVertical', () => {
+	it('weighs the nearer row 3 to 1, rounded', () => {
+		expect(
+			Array.from(resampleChromaVertical(Uint8Array.of(100, 1), Uint8Array.of(0, 2), 2)),
+		).toStrictEqual([75, 1])
+	})
+})
+
+describe('resampleChromaHorizontal', () => {
+	it('weighs each sample 3 to 1 against its side and copies the ends', () => {
+		expect(Array.from(resampleChromaHorizontal(Uint8Array.of(0, 100, 200), 3))).toStrictEqual([
+			0, 25, 75, 125, 125, 200,
+		])
+	})
+
+	it('doubles a single sample', () => {
+		expect(Array.from(resampleChromaHorizontal(Uint8Array.of(9), 1))).toStrictEqual([9, 9])
+	})
+})
+
+describe('resampleChromaBoth', () => {
+	it('blends the rows 3 to 1, then each blend 3 to 1 against its side', () => {
+		expect(
+			Array.from(resampleChromaBoth(Uint8Array.of(0, 100), Uint8Array.of(0, 100), 2)),
+		).toStrictEqual([0, 25, 75, 100])
+	})
+
+	it('doubles a single blended sample', () => {
+		expect(Array.from(resampleChromaBoth(Uint8Array.of(100), Uint8Array.of(0), 1))).toStrictEqual([
+			75, 75,
+		])
+	})
+})
+
+describe('resampleChromaNearest', () => {
+	it('repeats each sample by the factor', () => {
+		expect(Array.from(resampleChromaNearest(Uint8Array.of(7, 9), 2, 4))).toStrictEqual([
+			7, 7, 7, 7, 9, 9, 9, 9,
+		])
+	})
+})
+
+describe('resampleChroma', () => {
+	it('picks stb_image routine for each pair of factors', () => {
+		const near = Uint8Array.of(100, 0)
+		const far = Uint8Array.of(0, 0)
+		expect(resampleChroma(near, far, 2, 1, 1)).toBe(near)
+		expect(
+			[
+				resampleChroma(near, far, 2, 1, 2),
+				resampleChroma(near, far, 2, 2, 1),
+				resampleChroma(near, far, 2, 2, 2),
+				resampleChroma(near, far, 1, 4, 2),
+			].map((row) => Array.from(row)),
+		).toStrictEqual([
+			[75, 0],
+			[100, 75, 75, 0],
+			[75, 56, 19, 0],
+			[100, 100, 100, 100],
+		])
+	})
+})
+
+describe('convertYCbCr', () => {
+	it('converts in 20-bit fixed point and clamps', () => {
+		expect(
+			Array.from(
+				convertYCbCr(Uint8Array.of(128, 128), Uint8Array.of(128, 128), Uint8Array.of(128, 255), 2),
+			),
+		).toStrictEqual([128, 128, 128, 255, 37, 128])
+	})
+
+	it('drops the low 16 bits of the blue term of green, as stb_image masks it', () => {
+		// Unmasked, green would be 126: (128 << 20) + 2^19 - 3 * 748800 - 360960 is 126.01 * 2^20.
+		expect(
+			Array.from(convertYCbCr(Uint8Array.of(128), Uint8Array.of(129), Uint8Array.of(131), 1)),
+		).toStrictEqual([132, 125, 130])
+	})
+})
+
+describe('computeJPEGProduct', () => {
+	it('computes the rounded product over 255 of known samples', () => {
+		expect([
+			computeJPEGProduct(255, 255),
+			computeJPEGProduct(255, 128),
+			computeJPEGProduct(128, 128),
+			computeJPEGProduct(200, 200),
+			computeJPEGProduct(1, 1),
+			computeJPEGProduct(0, 255),
+		]).toStrictEqual([255, 128, 64, 157, 0, 0])
+	})
+
+	it('equals the product over 255 rounded to nearest for every pair of samples', () => {
+		const pairs = Array.from({ length: 65_536 }, (_, index) => [index >> 8, index & 255] as const)
+		expect(
+			pairs.filter(
+				([left, right]) => computeJPEGProduct(left, right) !== Math.round((left * right) / 255),
+			),
+		).toStrictEqual([])
+	})
+})
+
+describe('convertJPEGCMYK', () => {
+	it('multiplies each of the first three samples by the fourth over 255', () => {
+		expect(
+			Array.from(
+				convertJPEGCMYK(
+					Uint8Array.of(255, 255, 90),
+					Uint8Array.of(128, 128, 180),
+					Uint8Array.of(0, 0, 30),
+					Uint8Array.of(128, 255, 0),
+					3,
+				),
+			),
+		).toStrictEqual([128, 64, 0, 255, 128, 0, 0, 0, 0])
+	})
+})
+
+describe('convertJPEGYCCK', () => {
+	it('converts the first three samples from YCbCr, then inverts each and multiplies it by the fourth over 255', () => {
+		// YCbCr (128, 128, 255) is (255, 37, 128), so its inverse is (0, 218, 127).
+		expect(
+			Array.from(
+				convertJPEGYCCK(
+					Uint8Array.of(0, 255, 128),
+					Uint8Array.of(128, 128, 128),
+					Uint8Array.of(128, 128, 255),
+					Uint8Array.of(128, 255, 255),
+					3,
+				),
+			),
+		).toStrictEqual([128, 128, 128, 0, 0, 0, 0, 218, 127])
+	})
+})
+
+describe('computeJPEGRow', () => {
+	it('converts three YCbCr components, or copies them in order under an Adobe transform of 0 with no JFIF segment', () => {
+		const luma = Uint8Array.from({ length: 64 }, (_, index) =>
+			index === 0 ? 128 : index === 1 ? 255 : 0,
+		)
+		const chroma = new Uint8Array(64).fill(128)
+		const planes = [luma, chroma, chroma]
+		expect([
+			Array.from(computeJPEGRow(JPEG_ROW_FRAME, planes, JPEG_TABLES, 0)),
+			Array.from(computeJPEGRow(JPEG_ROW_FRAME, planes, { ...JPEG_TABLES, transform: 0 }, 0)),
+			Array.from(
+				computeJPEGRow(JPEG_ROW_FRAME, planes, { ...JPEG_TABLES, transform: 0, jfif: true }, 0),
+			),
+		]).toStrictEqual([
+			[128, 128, 128, 255, 255, 255],
+			[128, 128, 128, 255, 128, 128],
+			[128, 128, 128, 255, 255, 255],
+		])
+	})
+
+	it('copies three components whose identifiers spell RGB in order', () => {
+		const luma = Uint8Array.from({ length: 64 }, (_, index) =>
+			index === 0 ? 128 : index === 1 ? 255 : 0,
+		)
+		const chroma = new Uint8Array(64).fill(128)
+		const frame = {
+			...JPEG_ROW_FRAME,
+			components: JPEG_ROW_FRAME.components.map((component, index) => ({
+				...component,
+				id: [0x52, 0x47, 0x42][index] ?? 0,
+			})),
+		}
+		expect(Array.from(computeJPEGRow(frame, [luma, chroma, chroma], JPEG_TABLES, 0))).toStrictEqual(
+			[128, 128, 128, 255, 128, 128],
+		)
+	})
+
+	it('copies one gray component to all three channels', () => {
+		const luma = Uint8Array.from({ length: 64 }, (_, index) =>
+			index === 0 ? 128 : index === 1 ? 255 : 0,
+		)
+		const frame = { ...JPEG_ROW_FRAME, components: JPEG_ROW_FRAME.components.slice(0, 1) }
+		expect(Array.from(computeJPEGRow(frame, [luma], JPEG_TABLES, 0))).toStrictEqual([
+			128, 128, 128, 255, 255, 255,
+		])
+	})
+
+	it.each([
+		['CMYK under an Adobe transform of 0', 0, [128, 64, 64, 0, 128, 128]],
+		['YCCK under an Adobe transform of 2', 2, [0, 0, 0, 255, 255, 255]],
+		['YCbCr with the fourth ignored under an Adobe transform of 1', 1, [255, 255, 255, 0, 0, 0]],
+		['YCbCr with the fourth ignored with no Adobe segment', undefined, [255, 255, 255, 0, 0, 0]],
+	])('converts four components as %s', (_, transform, expected) => {
+		const first = Uint8Array.from({ length: 64 }, (_value, index) => (index === 0 ? 255 : 0))
+		const chroma = new Uint8Array(64).fill(128)
+		const black = Uint8Array.from({ length: 64 }, (_value, index) => (index === 1 ? 255 : 128))
+		const frame = {
+			...JPEG_ROW_FRAME,
+			components: [
+				...JPEG_ROW_FRAME.components,
+				...JPEG_ROW_FRAME.components.slice(0, 1).map((component) => ({ ...component, id: 4 })),
+			],
+		}
+		expect(
+			Array.from(
+				computeJPEGRow(frame, [first, chroma, chroma, black], { ...JPEG_TABLES, transform }, 0),
+			),
+		).toStrictEqual(expected)
+	})
+})
+
+describe('readJPEGQuantizers', () => {
+	it('reads an 8-bit table into natural order', () => {
+		const bytes = Uint8Array.of(0, 67, 0, ...Array.from({ length: 64 }, (_, index) => index + 1))
+		const [tables, offset] = readJPEGQuantizers(bytes, 0, JPEG_TABLES)
+		const table = tables.quantizers[0]
+		expect([table?.[0], table?.[1], table?.[8], table?.[63], offset]).toStrictEqual([
+			1, 2, 3, 64, 67,
+		])
+	})
+
+	it('reads a 16-bit table', () => {
+		const bytes = Uint8Array.of(0, 131, 0x11, ...new Array<number>(128).fill(1))
+		const [tables, offset] = readJPEGQuantizers(bytes, 0, JPEG_TABLES)
+		expect([tables.quantizers[1]?.[0], tables.quantizers[0], offset]).toStrictEqual([
+			257,
+			undefined,
+			131,
+		])
+	})
+
+	it.each([
+		['a precision past 16 bits', Uint8Array.of(0, 67, 0x20, ...new Array<number>(64).fill(1))],
+		['a length its tables do not fill', Uint8Array.of(0, 68, 0, ...new Array<number>(65).fill(1))],
+	])('refuses %s with the FORMAT code', (_, bytes) => {
+		const error = captureError(() => readJPEGQuantizers(bytes, 0, JPEG_TABLES))
+		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+	})
+})
+
+describe('readHuffmanTables', () => {
+	it('reads a DC table and leaves the AC tables', () => {
+		const bytes = Uint8Array.of(0, 21, 0x01, 0, 2, ...new Array<number>(14).fill(0), 3, 4)
+		const [tables, offset] = readHuffmanTables(bytes, 0, JPEG_TABLES)
+		expect([
+			Array.from(tables.dc[1]?.values.subarray(0, 2) ?? []),
+			tables.ac[1],
+			offset,
+		]).toStrictEqual([[3, 4], undefined, 21])
+	})
+
+	it('refuses a class past 1 with the FORMAT code', () => {
+		const bytes = Uint8Array.of(0, 21, 0x20, 0, 2, ...new Array<number>(14).fill(0), 3, 4)
+		const error = captureError(() => readHuffmanTables(bytes, 0, JPEG_TABLES))
+		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+	})
+})
+
+describe('readJPEGApplication', () => {
+	it('sets jfif after a JFIF tag', () => {
+		const bytes = Uint8Array.of(0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0)
+		expect(readJPEGApplication(bytes, 0, 0xe0, JPEG_TABLES)).toStrictEqual([
+			{ ...JPEG_TABLES, jfif: true },
+			16,
+		])
+	})
+
+	it('sets the transform after an Adobe tag', () => {
+		const bytes = Uint8Array.of(0, 14, 0x41, 0x64, 0x6f, 0x62, 0x65, 0, 100, 0, 0, 0, 0, 1)
+		expect(readJPEGApplication(bytes, 0, 0xee, JPEG_TABLES)).toStrictEqual([
+			{ ...JPEG_TABLES, transform: 1 },
+			14,
+		])
+	})
+
+	it('passes a comment', () => {
+		expect(
+			readJPEGApplication(Uint8Array.of(0, 5, 97, 98, 99), 0, 0xfe, JPEG_TABLES),
+		).toStrictEqual([JPEG_TABLES, 5])
+	})
+
+	it('refuses a length under 2 with the FORMAT code', () => {
+		const error = captureError(() => readJPEGApplication(Uint8Array.of(0, 1), 0, 0xe1, JPEG_TABLES))
+		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+	})
+})
+
+describe('readJPEGTables', () => {
+	it('reads a restart interval', () => {
+		expect(readJPEGTables(Uint8Array.of(0, 4, 0, 5), 0, 0xdd, JPEG_TABLES)).toStrictEqual([
+			{ ...JPEG_TABLES, interval: 5 },
+			4,
+		])
+	})
+
+	it.each([
+		[undefined, 'holds bytes where a marker belongs'],
+		[0xc9, 'arithmetic-coded'],
+		[0xc3, 'lossless or hierarchical'],
+		[0xc8, 'holds marker 0xc8'],
+	])('refuses marker %s with the FORMAT code', (marker, phrase) => {
+		const error = captureError(() =>
+			readJPEGTables(Uint8Array.of(0, 4, 0, 5), 0, marker, JPEG_TABLES),
+		)
+		expect(
+			isLearnError(error) ? [error.code, error.message.includes(phrase)] : error,
+		).toStrictEqual(['FORMAT', true])
+	})
+
+	it('refuses a restart interval segment of another length with the FORMAT code', () => {
+		const error = captureError(() =>
+			readJPEGTables(Uint8Array.of(0, 5, 0, 5, 0), 0, 0xdd, JPEG_TABLES),
+		)
+		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+	})
+})
+
+describe('readJPEGFrame', () => {
+	it('reads a 4:2:0 frame and its padded planes', () => {
+		const bytes = Uint8Array.of(0, 17, 8, 0, 16, 0, 40, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1)
+		expect(readJPEGFrame(bytes, 0, false)).toStrictEqual([JPEG_FRAME, 17])
+	})
+
+	it('reads a frame of four components', () => {
+		const header = [0, 20, 8, 0, 16, 0, 40, 4]
+		const components = [1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1, 4, 0x11, 0]
+		const [frame, offset] = readJPEGFrame(Uint8Array.of(...header, ...components), 0, false)
+		expect([
+			frame.components.map(({ id, quantizer, width, height, stride, rows }) => [
+				id,
+				quantizer,
+				width,
+				height,
+				stride,
+				rows,
+			]),
+			offset,
+		]).toStrictEqual([
+			[
+				[1, 0, 40, 16, 40, 16],
+				[2, 1, 40, 16, 40, 16],
+				[3, 1, 40, 16, 40, 16],
+				[4, 0, 40, 16, 40, 16],
+			],
+			20,
+		])
+	})
+
+	it('refuses four components whose samples pass 32 bits, which three of the same size do not', () => {
+		// 65,535 by 8,193 is 536,928,255 pixels: 4 a pixel passes 2^31 - 1, 3 a pixel and 1 does not.
+		const components = [1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 4, 0x11, 0]
+		const three = Uint8Array.of(0, 17, 8, 0x20, 0x01, 0xff, 0xff, 3, ...components.slice(0, 9))
+		const four = Uint8Array.of(0, 20, 8, 0x20, 0x01, 0xff, 0xff, 4, ...components)
+		const error = captureError(() => readJPEGFrame(four, 0, false))
+		expect([
+			readJPEGFrame(three, 0, false)[0].width,
+			isLearnError(error) ? [error.code, error.message.includes('32-bit limits')] : error,
+		]).toStrictEqual([65_535, ['FORMAT', true]])
+	})
+
+	it.each([
+		[
+			'12-bit samples',
+			Uint8Array.of(0, 17, 12, 0, 16, 0, 40, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1),
+		],
+		['5 components', Uint8Array.of(0, 23, 8, 0, 16, 0, 40, 5, ...new Array<number>(15).fill(0x11))],
+		[
+			'a size of 0 by 16',
+			Uint8Array.of(0, 17, 8, 0, 16, 0, 0, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1),
+		],
+		['factors', Uint8Array.of(0, 17, 8, 0, 16, 0, 40, 3, 1, 0x32, 0, 2, 0x21, 0, 3, 0x11, 0)],
+		[
+			'frame header of length 16',
+			Uint8Array.of(0, 16, 8, 0, 16, 0, 40, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11),
+		],
+	])('refuses a frame naming %s with the FORMAT code', (phrase, bytes) => {
+		const error = captureError(() => readJPEGFrame(bytes, 0, false))
+		expect(
+			isLearnError(error) ? [error.code, error.message.includes(phrase)] : error,
+		).toStrictEqual(['FORMAT', true])
+	})
+})
+
+describe('readJPEGScan', () => {
+	const files = import.meta.glob<string>('../../fixtures/jpeg/*.jpg', {
+		query: '?inline',
+		import: 'default',
+		eager: true,
+	})
+
+	it('reads a sequential scan of three components with its band forced to 63', () => {
+		const bytes = Uint8Array.of(0, 12, 3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 0, 0)
+		expect(readJPEGScan(bytes, 0, JPEG_FRAME)).toStrictEqual([
+			{ components: [0, 1, 2], dc: [0, 1, 1], ac: [0, 1, 1], start: 0, end: 63, high: 0, low: 0 },
+			12,
+		])
+	})
+
+	it('reads a progressive band and its bit positions', () => {
+		const bytes = Uint8Array.of(0, 8, 1, 2, 0x10, 1, 5, 0x21)
+		expect(readJPEGScan(bytes, 0, { ...JPEG_FRAME, progressive: true })).toStrictEqual([
+			{ components: [1], dc: [1], ac: [0], start: 1, end: 5, high: 2, low: 1 },
+			8,
+		])
+	})
+
+	it('gives a component named twice the tables of its last entry', () => {
+		const bytes = Uint8Array.of(0, 10, 2, 1, 0x00, 1, 0x11, 0, 0, 0)
+		expect(readJPEGScan(bytes, 0, JPEG_FRAME)[0]).toMatchObject({
+			components: [0, 0],
+			dc: [1, 1],
+			ac: [1, 1],
+		})
+	})
+
+	it.each([
+		['a component the frame does not hold', false, Uint8Array.of(0, 8, 1, 9, 0, 0, 0, 0)],
+		['a table number past 3', false, Uint8Array.of(0, 8, 1, 1, 0x40, 0, 63, 0)],
+		['a sequential band that starts past 0', false, Uint8Array.of(0, 8, 1, 1, 0, 1, 63, 0)],
+		['a progressive band that ends before it starts', true, Uint8Array.of(0, 8, 1, 1, 0, 6, 5, 0)],
+		[
+			'more components than the frame holds',
+			false,
+			Uint8Array.of(0, 14, 4, 1, 0, 2, 0, 3, 0, 4, 0),
+		],
+	])('refuses %s with the FORMAT code', (_, progressive, bytes) => {
+		const error = captureError(() => readJPEGScan(bytes, 0, { ...JPEG_FRAME, progressive }))
+		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+	})
+
+	it.each(jpegManifest.files)(
+		'reads each scan header of $file as an independent walk of its markers does',
+		({ file, scans }) => {
+			const bytes = readPNGFixture(requireValue(files[`../../fixtures/jpeg/${file}`]))
+			const [frame] = readJPEGHeader(bytes)
+			expect(
+				scans.map(({ offset }) => {
+					const [scan] = readJPEGScan(bytes, offset + 2, frame)
+					const components = scan.components.map((index) => frame.components[index]?.id)
+					return { components, start: scan.start, end: scan.end, high: scan.high, low: scan.low }
+				}),
+			).toStrictEqual(scans.map(({ offset: _offset, ...scan }) => scan))
+		},
+	)
+})
+
+describe('readJPEGHeader', () => {
+	const files = import.meta.glob<string>('../../fixtures/jpeg/*.jpg', {
+		query: '?inline',
+		import: 'default',
+		eager: true,
+	})
+
+	it.each(jpegManifest.files)(
+		'reads the frame of $file as an independent walk of its markers does',
+		({ file, frame }) => {
+			const [read] = readJPEGHeader(
+				readPNGFixture(requireValue(files[`../../fixtures/jpeg/${file}`])),
+			)
+			expect({
+				width: read.width,
+				height: read.height,
+				progressive: read.progressive,
+				components: read.components.map(({ id, horizontal, vertical }) => ({
+					id,
+					horizontal,
+					vertical,
+				})),
+			}).toStrictEqual({
+				width: frame.width,
+				height: frame.height,
+				progressive: frame.marker === 0xc2,
+				components: frame.components,
+			})
+		},
+	)
+
+	it('passes a segment and bytes that open no marker before the frame', () => {
+		const bytes = Uint8Array.of(
+			...[0xff, 0xd8, 0xff, 0xfe, 0, 2, 0, 0, 0xff, 0xc0],
+			...[0, 17, 8, 0, 16, 0, 40, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1],
+		)
+		expect(readJPEGHeader(bytes)).toStrictEqual([JPEG_FRAME, JPEG_TABLES, 27])
+	})
+
+	it.each([
+		['no start-of-image marker', Uint8Array.of(0xff, 0xd9)],
+		['an end before the frame', Uint8Array.of(0xff, 0xd8, 0xff, 0xfe, 0, 2)],
+	])('refuses a file with %s with the FORMAT code', (_, bytes) => {
+		const error = captureError(() => readJPEGHeader(bytes))
+		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+	})
+})
+
+describe('decodeJPEGScans', () => {
+	const files = import.meta.glob<string>('../../fixtures/jpeg/*.jpg', {
+		query: '?inline',
+		import: 'default',
+		eager: true,
+	})
+
+	it('refuses a file that ends before its end-of-image marker with the FORMAT code', () => {
+		const bytes = readPNGFixture(requireValue(files['../../fixtures/jpeg/baseline444.jpg']))
+		const cut = bytes.subarray(0, bytes.length - 2)
+		const [frame, tables, offset] = readJPEGHeader(cut)
+		const error = captureError(() => decodeJPEGScans(cut, frame, tables, offset))
+		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+	})
+})
+
+describe('decodeJPEG', () => {
+	const files = import.meta.glob<string>('../../fixtures/jpeg/*.jpg', {
+		query: '?inline',
+		import: 'default',
+		eager: true,
+	})
+
+	it('finds every fixture the manifest names and no other', () => {
+		const named = [...jpegManifest.files, ...jpegManifest.refusals].map((entry) => entry.file)
+		expect(
+			Object.keys(files)
+				.map((path) => path.slice('../../fixtures/jpeg/'.length))
+				.sort(),
+		).toStrictEqual(named.sort())
+	})
+
+	it.each(jpegManifest.files)(
+		'decodes $file to its pinned samples',
+		async ({ file, frame, decoded }) => {
+			const raster = decodeJPEG(readPNGFixture(requireValue(files[`../../fixtures/jpeg/${file}`])))
+			expect([
+				raster.width,
+				raster.height,
+				await digestBytes(new Uint8Array(raster.samples)),
+			]).toStrictEqual([frame.width, frame.height, decoded])
+		},
+	)
+
+	it('decodes progressive.jpg to the samples of its baseline twin', () => {
+		const baseline = decodeJPEG(
+			readPNGFixture(requireValue(files['../../fixtures/jpeg/baseline.jpg'])),
+		)
+		const progressive = decodeJPEG(
+			readPNGFixture(requireValue(files['../../fixtures/jpeg/progressive.jpg'])),
+		)
+		expect(progressive.samples).toStrictEqual(baseline.samples)
+	})
+
+	it('decodes a gray component sampled 2 by 2 to the samples of its 1 by 1 twin', () => {
+		const blocks = decodeJPEG(
+			readPNGFixture(requireValue(files['../../fixtures/jpeg/grayBlocks.jpg'])),
+		)
+		const plain = decodeJPEG(
+			readPNGFixture(requireValue(files['../../fixtures/jpeg/grayQuality.jpg'])),
+		)
+		expect(blocks.samples).toStrictEqual(plain.samples)
+	})
+
+	it('copies each gray sample to all three channels', () => {
+		const raster = decodeJPEG(readPNGFixture(requireValue(files['../../fixtures/jpeg/gray.jpg'])))
+		expect(
+			raster.samples.every((value, index) => value === raster.samples[index - (index % 3)]),
+		).toBe(true)
+	})
+
+	it.each(jpegManifest.variants)(
+		'decodes $file with byte $offset set to $value to its pinned samples',
+		async ({ file, offset, value, decoded }) => {
+			const bytes = readPNGFixture(requireValue(files[`../../fixtures/jpeg/${file}`]))
+			const changed = Uint8Array.from(bytes, (byte, index) => (index === offset ? value : byte))
+			expect(await digestBytes(new Uint8Array(decodeJPEG(changed).samples))).toBe(decoded)
+		},
+	)
+
+	it('decodes four components with no Adobe tag to the samples of an Adobe transform of 1', () => {
+		const bytes = readPNGFixture(requireValue(files['../../fixtures/jpeg/cmyk.jpg']))
+		const at = bytes.findIndex((value, index) => value === 0xff && bytes[index + 1] === 0xee)
+		const untagged = Uint8Array.from(bytes, (value, index) => (index === at + 4 ? 0x61 : value))
+		const plain = Uint8Array.from(bytes, (value, index) => (index === at + 15 ? 1 : value))
+		const samples = decodeJPEG(untagged).samples
+		const original = decodeJPEG(bytes).samples
+		expect([
+			readJPEGTables(untagged, at + 2, 0xee, JPEG_TABLES)[0].transform,
+			readJPEGTables(plain, at + 2, 0xee, JPEG_TABLES)[0].transform,
+			samples,
+			samples.some((value, index) => value !== original[index]),
+		]).toStrictEqual([undefined, 1, decodeJPEG(plain).samples, true])
+	})
+
+	it.each(JPEG_REFUSALS)('refuses %s with the FORMAT code', (file, phrase) => {
+		const error = captureError(() =>
+			decodeJPEG(readPNGFixture(requireValue(files[`../../fixtures/jpeg/${file}`]))),
+		)
+		expect(
+			isLearnError(error) ? [error.code, error.message.includes(phrase)] : error,
+		).toStrictEqual(['FORMAT', true])
+	})
+
+	it('refuses a restart interval its markers do not keep with the FORMAT code', () => {
+		const bytes = readPNGFixture(requireValue(files['../../fixtures/jpeg/restart.jpg']))
+		const at = bytes.findIndex((value, index) => value === 0xff && bytes[index + 1] === 0xdd)
+		const changed = Uint8Array.from(bytes, (value, index) => (index === at + 5 ? 3 : value))
+		expect(decodeJPEG(bytes).width).toBe(33)
+		const error = captureError(() => decodeJPEG(changed))
+		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+	})
+
+	it('refuses a file with no start-of-image marker with the FORMAT code', () => {
+		const error = captureError(() => decodeJPEG(Uint8Array.of(0x89, 0x50, 0x4e, 0x47)))
+		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
 	})
 })

@@ -1,10 +1,15 @@
 import type { AgentChunk } from '@orkestrel/agent'
 import { createAgent, isProviderAbortError } from '@orkestrel/agent'
-import { captureError } from '@orkestrel/test'
+import { captureError, createRecorder, requireValue } from '@orkestrel/test'
 import {
 	createBackbone,
 	createLearnProvider,
+	createQwen35Format,
 	createSampler,
+	createSerialExecutor,
+	decodeJPEG,
+	decodePNG,
+	prepareImage,
 	GGUF_KEYS,
 	isLearnError,
 	LEARN_MODEL_PREFIX,
@@ -22,21 +27,46 @@ import {
 	buildTinyHybridChatBase,
 	collectGeneration,
 	collectProviderStream,
+	createImageChat,
+	createJPEGChat,
+	createRecordingBackbone,
 	createRecordingExecutor,
+	createScriptedBackbone,
 	GENERATION_CHAT_PROMPT,
 	HYBRID_CHAT_LIMIT,
 	HYBRID_CHAT_PROMPT,
 	HYBRID_CHAT_REPLY,
 	HYBRID_CHAT_SAMPLINGS,
+	IMAGE_CHAT_PROJECTOR,
+	IMAGE_CHAT_REPLY,
+	JPEG_CHAT_REPLY,
+	readPNGFixture,
 	PROVIDER_ADMISSIONS,
 	PROVIDER_CASES,
 	PROVIDER_MESSAGES,
 	PROVIDER_REFUSALS,
 	PROVIDER_STREAMS,
+	QWEN35_REFUND_REPLY,
+	QWEN35_ROUND_LIMIT,
 	TINY_ARCHITECTURE,
 	TINY_HYBRID_ARCHITECTURE,
 } from '../../../setup.js'
 
+const PNG_FILES = import.meta.glob<string>('../../../fixtures/png/{rgb8,palette8}.png', {
+	query: '?inline',
+	import: 'default',
+	eager: true,
+})
+const IMAGE_CHAT_FILES = {
+	color: requireValue(PNG_FILES['../../../fixtures/png/rgb8.png']),
+	palette: requireValue(PNG_FILES['../../../fixtures/png/palette8.png']),
+}
+const JPEG_FILES = import.meta.glob<string>('../../../fixtures/jpeg/restart.jpg', {
+	query: '?inline',
+	import: 'default',
+	eager: true,
+})
+const JPEG_CHAT_FILE = requireValue(JPEG_FILES['../../../fixtures/jpeg/restart.jpg'])
 const CHAT = buildTinyChatBase()
 const HYBRID_CHAT = buildTinyHybridChatBase()
 const SIGNAL = new AbortController().signal
@@ -520,7 +550,7 @@ describe('LearnProvider', () => {
 		const provider = new LearnProvider({ backbone: full })
 		await expect(provider.generate(PROVIDER_MESSAGES, SIGNAL)).rejects.toMatchObject({
 			code: 'ARGUMENT',
-			context: { tokens: 21 },
+			context: { rows: 21 },
 		})
 		await full.destroy()
 		const destroyed = await provider
@@ -528,5 +558,249 @@ describe('LearnProvider', () => {
 			.catch((error: unknown) => error)
 		expect(isLearnError(destroyed) && destroyed.code).toBe('DESTROYED')
 		expect(isProviderAbortError(destroyed)).toBe(false)
+	})
+
+	it('runs one tool round trip through createAgent with default options on the tiny hybrid chat base, its call typed and the default denial rendered as its result', async () => {
+		const inner = await createBackbone(new MemorySource(HYBRID_CHAT), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: QWEN35_ROUND_LIMIT,
+		})
+		onTestFinished(() => inner.destroy())
+		const recording = createRecordingBackbone(inner)
+		const backbone = createScriptedBackbone(recording.backbone, QWEN35_REFUND_REPLY)
+		const provider = createLearnProvider({
+			backbone,
+			format: createQwen35Format(),
+			sampler: { temperature: 0 },
+			limit: 8,
+		})
+		const executions = createRecorder<readonly [Readonly<Record<string, unknown>>]>()
+		const agent = createAgent(provider)
+		agent.context.tools.add({
+			name: 'refund',
+			description: 'Refunds an order',
+			parameters: {
+				type: 'object',
+				properties: { order: { type: 'integer' } },
+				required: ['order'],
+			},
+			execute: (args) => {
+				executions.handler(args)
+				return 'refund 7 sent'
+			},
+		})
+		const run = agent.stream({ prompt: { content: 'Refund order 7.' } })
+		const chunks: AgentChunk[] = []
+		for await (const chunk of run.events) chunks.push(chunk)
+		const result = await run.result
+		const [tool] = chunks.flatMap((chunk) => (chunk.category === 'tool' ? [chunk] : []))
+		const answer = tool?.result.success === false ? tool.result.error : undefined
+		const [second] = recording.generations.calls
+		expect(tool?.call).toMatchObject({ name: 'refund', arguments: { order: 7 } })
+		expect(answer).toContain('"refund" did not run')
+		expect(executions.calls).toStrictEqual([])
+		expect(recording.generations.count).toBe(1)
+		expect(inner.tokenizer.decode(second?.[0] ?? [])).toContain(
+			`<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=refund>\n<parameter=order>\n7\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n${answer ?? ''}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n`,
+		)
+		expect(second?.[1]).toHaveLength(8)
+		expect(result).toMatchObject({
+			partial: false,
+			thinking: expect.stringContaining('The order is late.'),
+		})
+	})
+
+	it('streams thinking and content deltas under a format when a request sets think, and returns both', async () => {
+		const inner = await createBackbone(new MemorySource(HYBRID_CHAT), {
+			executor: new SerialExecutor(),
+			limit: HYBRID_CHAT_LIMIT,
+		})
+		onTestFinished(() => inner.destroy())
+		const provider = new LearnProvider({
+			backbone: createScriptedBackbone(inner, 'The order is late.\n</think>\n\nIt ships today.'),
+			format: createQwen35Format(),
+		})
+		const [deltas, result] = await collectProviderStream(
+			provider.stream(PROVIDER_MESSAGES, SIGNAL, undefined, { think: true }),
+		)
+		expect(
+			deltas
+				.filter((delta) => delta.channel === 'thinking')
+				.map((delta) => delta.text)
+				.join(''),
+		).toBe('The order is late.')
+		expect(
+			deltas
+				.filter((delta) => delta.channel === 'content')
+				.map((delta) => delta.text)
+				.join(''),
+		).toBe('It ships today.')
+		expect(result).toMatchObject({ content: 'It ships today.', thinking: 'The order is late.' })
+		expect(result.tools).toBeUndefined()
+	})
+
+	it('refuses options that set both a template and a format with ARGUMENT', async () => {
+		const backbone = await createBackbone(new MemorySource(HYBRID_CHAT), {
+			executor: new SerialExecutor(),
+			limit: HYBRID_CHAT_LIMIT,
+		})
+		onTestFinished(() => backbone.destroy())
+		const error = captureError(
+			() =>
+				new LearnProvider({
+					backbone,
+					template: QWEN35_CHAT_TEMPLATE,
+					format: createQwen35Format(),
+				}),
+		)
+		expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
+			'ARGUMENT',
+			{ format: true },
+		])
+	})
+
+	it('answers a user turn with two images through createAgent with the reply a greedy generation after the image rows draws', async () => {
+		const { backbone, encoder } = await createImageChat()
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const format = createQwen35Format()
+		const provider = new LearnProvider({
+			backbone,
+			encoder,
+			format,
+			sampler: { temperature: 0 },
+			limit: 8,
+		})
+		const urls = [IMAGE_CHAT_FILES.color, IMAGE_CHAT_FILES.palette]
+		const images = urls.map((url) => url.slice(url.indexOf(',') + 1))
+		const result = await createAgent(provider).stream({
+			prompt: { content: 'Compare them.', images },
+		}).result
+		const one = await encoder.encode(
+			prepareImage(decodePNG(readPNGFixture(IMAGE_CHAT_FILES.color)), IMAGE_CHAT_PROJECTOR),
+		)
+		const two = await encoder.encode(
+			prepareImage(decodePNG(readPNGFixture(IMAGE_CHAT_FILES.palette)), IMAGE_CHAT_PROJECTOR),
+		)
+		const { tokenizer } = backbone
+		const head = tokenizer.encode('<|im_start|>user\n')
+		const tail = tokenizer.encode(' Compare them.<|im_end|>\n<|im_start|>assistant\n<think>\n')
+		const [tokens] = await collectGeneration(
+			backbone.generate([...head, 266, one, 267, 266, two, 267, ...tail], { limit: 8 }),
+		)
+		const [crossed] = await collectGeneration(
+			backbone.generate([...head, 266, two, 267, 266, one, 267, ...tail], { limit: 8 }),
+		)
+		const parser = format.parse([{ id: 'm1', role: 'user', content: 'Compare them.', images }])
+		parser.read(tokenizer.decode(tokens))
+		parser.stop()
+		const rows = one.grid.columns * one.grid.rows + two.grid.columns * two.grid.rows
+		expect(crossed).not.toStrictEqual(tokens)
+		expect(parser.result.thinking).not.toBe('')
+		expect([result.thinking, result.content]).toStrictEqual([
+			parser.result.thinking,
+			parser.result.content,
+		])
+		expect(result.usage?.prompt).toBe(head.length + 4 + rows + tail.length)
+		expect(result).toMatchObject(IMAGE_CHAT_REPLY)
+	})
+
+	it('answers a user turn with a JPEG image through createAgent with the reply a greedy generation after its image rows draws', async () => {
+		const { backbone, encoder } = await createJPEGChat()
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const format = createQwen35Format()
+		const provider = new LearnProvider({
+			backbone,
+			encoder,
+			format,
+			sampler: { temperature: 0 },
+			limit: 8,
+		})
+		const images = [JPEG_CHAT_FILE.slice(JPEG_CHAT_FILE.indexOf(',') + 1)]
+		const result = await createAgent(provider).stream({
+			prompt: { content: 'What is this?', images },
+		}).result
+		const embedded = await encoder.encode(
+			prepareImage(decodeJPEG(readPNGFixture(JPEG_CHAT_FILE)), IMAGE_CHAT_PROJECTOR),
+		)
+		const { tokenizer } = backbone
+		const head = tokenizer.encode('<|im_start|>user\n')
+		const tail = tokenizer.encode(' What is this?<|im_end|>\n<|im_start|>assistant\n<think>\n')
+		const [tokens] = await collectGeneration(
+			backbone.generate([...head, 266, embedded, 267, ...tail], { limit: 8 }),
+		)
+		const parser = format.parse([{ id: 'm1', role: 'user', content: 'What is this?', images }])
+		parser.read(tokenizer.decode(tokens))
+		parser.stop()
+		const rows = embedded.grid.columns * embedded.grid.rows
+		expect([result.thinking, result.content]).toStrictEqual([
+			parser.result.thinking,
+			parser.result.content,
+		])
+		expect(result.usage?.prompt).toBe(head.length + 2 + rows + tail.length)
+		expect(result).toMatchObject(JPEG_CHAT_REPLY)
+	})
+
+	it('refuses images without an encoder with ARGUMENT, naming their messages', async () => {
+		const { backbone, encoder } = await createImageChat()
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const provider = new LearnProvider({ backbone, format: createQwen35Format() })
+		const image = IMAGE_CHAT_FILES.color.slice(IMAGE_CHAT_FILES.color.indexOf(',') + 1)
+		await expect(
+			provider.generate(
+				[{ id: 'm1', role: 'user', content: 'What is this?', images: [image] }],
+				SIGNAL,
+			),
+		).rejects.toMatchObject({ code: 'ARGUMENT', context: { images: ['m1'] } })
+	})
+
+	it('refuses an encoder over a base that reads no image rows with ARGUMENT at construction', async () => {
+		const { backbone, encoder } = await createImageChat()
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const plain = await createBackbone(new MemorySource(HYBRID_CHAT), {
+			executor: new SerialExecutor(),
+			limit: HYBRID_CHAT_LIMIT,
+		})
+		onTestFinished(() => plain.destroy())
+		const error = captureError(
+			() => new LearnProvider({ backbone: plain, encoder, format: createQwen35Format() }),
+		)
+		expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
+			'ARGUMENT',
+			{ sections: false, tokens: false },
+		])
+	})
+
+	it('rejects an abort while the images encode with a ProviderAbortError whose partial holds no text', async () => {
+		const controller = new AbortController()
+		const recording = createRecordingExecutor(createSerialExecutor(), () => controller.abort())
+		const { backbone, encoder } = await createImageChat(recording.executor)
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const provider = new LearnProvider({ backbone, encoder, format: createQwen35Format() })
+		const image = IMAGE_CHAT_FILES.color.slice(IMAGE_CHAT_FILES.color.indexOf(',') + 1)
+		const error = await provider
+			.generate(
+				[{ id: 'm1', role: 'user', content: 'What is this?', images: [image] }],
+				controller.signal,
+			)
+			.then(
+				() => undefined,
+				(reason: unknown) => reason,
+			)
+		expect(isProviderAbortError(error) && [error.partial, error.cause]).toStrictEqual([
+			{ content: '' },
+			undefined,
+		])
+		expect(recording.multiplies.count).toBeGreaterThan(0)
 	})
 })

@@ -6,6 +6,7 @@ import {
 	ADDRESS_HALF,
 	buildAddressReadings,
 	buildDeltaReadings,
+	buildPairReadings,
 	computeRelativeError,
 	createAddressMemories,
 	DELTA_CASES,
@@ -16,6 +17,16 @@ import {
 	Q4_K_Q6_K_CASES,
 	Q4_K_Q6_K_MATRICES,
 } from '../../../setup.js'
+
+// Two executors over two memories in this cross-origin isolated page: the reading
+// `tests/src/server/kernels/integration.test.ts` states, on Web Workers.
+describe('Encoder', { timeout: 60_000 }, () => {
+	it('encodes beside a backbone on its own executor and memory to the bits each gives alone, on Web Workers', async () => {
+		const [embedding, logits, distinct, error] = await buildPairReadings(createWebThreadHost)
+		expect([embedding, logits, distinct]).toStrictEqual([true, true, true])
+		expect(error).toBeLessThan(1e-5)
+	})
+})
 
 // The delta kernels in this cross-origin isolated page: the cases
 // `tests/src/server/kernels/integration.test.ts` states, on the page's serial executor and through

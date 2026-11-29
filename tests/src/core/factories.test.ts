@@ -1,4 +1,4 @@
-import type { GGUFHeader, GGUFValue } from '@src/core'
+import type { EncoderInput, GGUFHeader, GGUFValue } from '@src/core'
 import {
 	buildGGUF,
 	buildHeadGGUF,
@@ -8,6 +8,8 @@ import {
 	createHTTPSource,
 	digestBytes,
 	createBackbone,
+	createDrafter,
+	createEncoder,
 	createHead,
 	createLearnJudge,
 	createLearnProvider,
@@ -32,11 +34,13 @@ import {
 	THREAD_STATUS_SLOTS,
 	ThreadExecutor,
 } from '@src/core'
-import { captureError, waitForAbort, waitForDelay } from '@orkestrel/test'
+import { captureError, requireValue, waitForAbort, waitForDelay } from '@orkestrel/test'
 import { MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildHeadFixture,
+	buildTinyDrafterFile,
+	createRecordingExecutor,
 	buildTinyHybridBase,
 	computeHybridLogits,
 	computeRelativeError,
@@ -56,6 +60,9 @@ import {
 	JUDGE_QUESTIONS,
 	QWEN35_TEXTS,
 	TINY_ARCHITECTURE,
+	buildTinyProjector,
+	createEncoderOptions,
+	TINY_PROJECTORS,
 } from '../../setup.js'
 
 const BASE = buildTinyBase()
@@ -411,6 +418,104 @@ describe('createBackbone', () => {
 		await expect(createBackbone(new MemorySource(BASE), { executor })).rejects.toMatchObject({
 			code: 'DESTROYED',
 		})
+	})
+})
+
+describe('createEncoder', () => {
+	it('refuses a limit that is no positive integer and a limit past one memory with ARGUMENT, a base file with FORMAT, and an aborted load with ABORT, destroying an executor whose start fails', async () => {
+		const bytes = buildTinyProjector(requireValue(TINY_PROJECTORS[0], 'a projector').projector)
+		const started = (await createEncoderOptions(bytes, 8)).executor
+		const loads: ReadonlyArray<readonly [Uint8Array<ArrayBuffer>, EncoderInput]> = [
+			[bytes, { executor: createSerialExecutor(), limit: 0 }],
+			[bytes, { executor: createSerialExecutor(), limit: 1 << 24 }],
+			[buildTinyBase(), { executor: createSerialExecutor() }],
+			[bytes, { executor: createSerialExecutor(), signal: AbortSignal.abort() }],
+			[bytes, { executor: started, limit: 8 }],
+		]
+		const faults = await Promise.all(
+			loads.map(async ([file, input]) =>
+				createEncoder(new MemorySource(file), input).then(
+					() => undefined,
+					(error: unknown) => (isLearnError(error) ? error.code : error),
+				),
+			),
+		)
+		expect(faults).toStrictEqual(['ARGUMENT', 'ARGUMENT', 'FORMAT', 'ABORT', 'ARGUMENT'])
+		// The already started executor's second start fails, and the factory destroys it.
+		expect(
+			captureError(() =>
+				started.multiply({
+					weight: 0,
+					format: 'F32',
+					rows: 1,
+					columns: 4,
+					input: 0,
+					output: 0,
+					stride: 1,
+					count: 1,
+				}),
+			),
+		).toMatchObject({ code: 'DESTROYED' })
+	})
+})
+
+describe('createDrafter', () => {
+	it("loads a draft file onto its own executor, in the backbone's mode and limit, bound to the backbone's digest", async () => {
+		const backbone = await createBackbone(new MemorySource(buildTinyHybridBase()), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: TINY_HYBRID_LIMIT,
+		})
+		onTestFinished(() => backbone.destroy())
+		const draft = buildTinyDrafterFile()
+		const recording = createRecordingExecutor(new SerialExecutor())
+		const drafter = await createDrafter(new MemorySource(draft), {
+			backbone,
+			executor: recording.executor,
+		})
+		onTestFinished(() => drafter.destroy())
+		const [context] = requireValue(recording.starts.calls[0], 'the drafter context')
+		expect([context.strict, context.limit, context.architecture.layers]).toStrictEqual([
+			true,
+			TINY_HYBRID_LIMIT,
+			1,
+		])
+		expect([drafter.base, drafter.digest, drafter.count]).toStrictEqual([
+			backbone.digest,
+			await digestBytes(draft),
+			2,
+		])
+	})
+
+	it('refuses a draft of another vocabulary with BINDING, a base file with FORMAT, and a count that is no positive integer with ARGUMENT, starting no executor', async () => {
+		const hybrid = await createBackbone(new MemorySource(buildTinyHybridBase()), {
+			executor: new SerialExecutor(),
+			limit: TINY_HYBRID_LIMIT,
+		})
+		onTestFinished(() => hybrid.destroy())
+		const chat = await createBackbone(new MemorySource(buildTinyChatBase()), {
+			executor: new SerialExecutor(),
+			limit: 12,
+		})
+		onTestFinished(() => chat.destroy())
+		const draft = new MemorySource(buildTinyDrafterFile())
+		for (const [input, code] of [
+			[{ backbone: chat }, 'BINDING'],
+			[{ backbone: hybrid, count: 0 }, 'ARGUMENT'],
+			[{ backbone: hybrid, count: 1.5 }, 'ARGUMENT'],
+		] as const) {
+			const recording = createRecordingExecutor(new SerialExecutor())
+			await expect(
+				createDrafter(draft, { ...input, executor: recording.executor }),
+			).rejects.toMatchObject({ code })
+			expect(recording.starts.count).toBe(0)
+		}
+		await expect(
+			createDrafter(new MemorySource(buildTinyHybridBase()), {
+				backbone: hybrid,
+				executor: new SerialExecutor(),
+			}),
+		).rejects.toMatchObject({ code: 'FORMAT' })
 	})
 })
 

@@ -1,7 +1,9 @@
-import { LearnError, readGGUF, readGGUFHeader } from '@src/core'
+import { LearnError, PIECE_LIMIT, readGGUF, readGGUFHeader } from '@src/core'
 import { FileSource } from '@src/server'
+import { createRecorder } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
 import { truncateSync, writeFileSync } from 'node:fs'
+import { open } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterAll, beforeEach, describe, expect, it } from 'vitest'
@@ -104,6 +106,80 @@ describe('FileSource', () => {
 		await expect(
 			new FileSource(join(scratch.path, 'absent.bin'), { size: 8 }).read(0, 1, live),
 		).rejects.toMatchObject({ code: 'SOURCE' })
+	})
+
+	it('reads a long range one host read per piece, in order, into one array', async () => {
+		const reads = createRecorder<[offset: number, length: number, position: number]>()
+		const source = new FileSource(path, {
+			size: bytes.length,
+			piece: 3,
+			open: async (file, flags) => {
+				const handle = await open(file, flags)
+				const read = handle.read.bind(handle)
+				return Object.defineProperty(handle, 'read', {
+					value: async (buffer: Uint8Array, offset: number, length: number, position: number) => {
+						reads.handler(offset, length, position)
+						return read(buffer, offset, length, position)
+					},
+				})
+			},
+		})
+		expect(Array.from(await source.read(1, 7))).toStrictEqual([1, 2, 3, 4, 5, 6, 7])
+		expect(Array.from(await source.read(2, 3))).toStrictEqual([2, 3, 4])
+		expect(reads.calls).toStrictEqual([
+			[0, 3, 1],
+			[3, 3, 4],
+			[6, 1, 7],
+			[0, 3, 2],
+		])
+	})
+
+	it('names the piece that came up short on a file that shrank below its size', async () => {
+		const source = new FileSource(path, { size: bytes.length, piece: 4 })
+		truncateSync(path, 6)
+		await expect(source.read(0, 8)).rejects.toMatchObject({
+			code: 'SOURCE',
+			context: { offset: 4, length: 4, read: 2 },
+		})
+	})
+
+	it('keeps the read outcome when the close fails', async () => {
+		const failure = new Error('The close failed.')
+		const closes = createRecorder<[]>()
+		const source = new FileSource(path, {
+			size: bytes.length,
+			open: async (file, flags) => {
+				const handle = await open(file, flags)
+				const close = handle.close.bind(handle)
+				return Object.defineProperty(handle, 'close', {
+					value: async () => {
+						closes.handler()
+						await close()
+						throw failure
+					},
+				})
+			},
+		})
+		expect(Array.from(await source.read(2, 3))).toStrictEqual([2, 3, 4])
+		truncateSync(path, 4)
+		await expect(source.read(2, 4)).rejects.toMatchObject({
+			code: 'SOURCE',
+			context: { offset: 2, length: 4, read: 2 },
+		})
+		expect(closes.count).toBe(2)
+	})
+
+	it('refuses a piece that is not an integer from 1 to PIECE_LIMIT with ARGUMENT', () => {
+		expect(new FileSource(path, { size: 8, piece: PIECE_LIMIT }).size).toBe(8)
+		for (const piece of [0, 1.5, PIECE_LIMIT + 1]) {
+			expect(() => new FileSource(path, { size: 8, piece })).toThrow(
+				expect.objectContaining({
+					code: 'ARGUMENT',
+					context: { piece },
+					message: `A file source takes a piece from 1 to ${PIECE_LIMIT} bytes; it received ${String(piece)}.`,
+				}),
+			)
+		}
 	})
 
 	it('refuses a size that is not a non-negative integer with ARGUMENT', () => {

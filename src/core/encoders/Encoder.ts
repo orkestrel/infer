@@ -1,0 +1,281 @@
+import type {
+	Digest,
+	EncoderInterface,
+	EncoderOptions,
+	ExecutorInterface,
+	ImageEmbedding,
+	ImageTensor,
+	MatrixLayout,
+	NormLayout,
+	Projector,
+	ProjectorLayout,
+	VisionContext,
+	VisionLayout,
+} from '../types.js'
+import {
+	attendVisionRows,
+	checkDestroyed,
+	checkEncoderImage,
+	checkEncoderOptions,
+	checkSignal,
+	computeGELU,
+	computePatchAngles,
+	computePatchPositions,
+	computeVisionLayout,
+	digestBytes,
+	rotatePatchRows,
+	writeLayerNormRows,
+	writePatchRows,
+	yieldTurn,
+} from '../helpers.js'
+
+/**
+ * Encodes a prepared image into rows of a text model's embedding space with a projector file's vision
+ * encoder, whose weights an executor's memory of its own holds, frozen.
+ *
+ * @remarks
+ * An encoder runs over an executor already started on a `VisionContext` whose memory holds the
+ * projector's weights where the options' `weights` places them; `createEncoder` loads a projector
+ * file, starts the executor, and constructs one. The memory and the executor are the encoder's own,
+ * apart from every backbone's, so a projector's bytes never add to a text model's memory. The
+ * constructor refuses with the `ARGUMENT` code what `checkEncoderOptions` reads from the options.
+ *
+ * `encode` runs llama.cpp's `qwen3vl` graph (`tools/mtmd/models/qwen3vl.cpp:3-186`) over the image's
+ * patches, in the order `computePatchOrder` gives: the two patch convolution kernels, summed; the
+ * patch bias; the position embedding `computePatchPositions` resizes; and in each block the layer
+ * normalization, the fused query, key, and value projection with its bias, the two-axis rotary of
+ * `rotatePatchRows`, the unmasked attention of `attendVisionRows`, the output projection with its
+ * bias and the residual sum, the second layer normalization, the up projection with its bias, the
+ * GELU of `computeGELU`, the down projection with its bias, and the residual sum. Then the final
+ * layer normalization, and the merger: each token's `merge * merge` patch rows read as one row, the
+ * hidden projection with its bias, the GELU, and the output projection with its bias, which writes
+ * one row of `projection` values per token in raster order of the token grid. The executor runs the
+ * projections; the calling thread runs the rest, in the arithmetic each helper states.
+ *
+ * Calls run one at a time, in the order they arrive, because they share the memory's activation
+ * rows. Each encode checks its signal and `destroy` when its turn comes, and yields to the host
+ * between blocks and checks them again, so an abort rejects with the `ABORT` code and a `destroy`
+ * with the `DESTROYED` code at the next block. No check follows the last block's. `destroy` waits for
+ * the encodes in flight, then destroys the executor.
+ *
+ * @example
+ * ```ts
+ * const encoder = new Encoder({ context, weights, executor, digest })
+ * const embedding = await encoder.encode(image)
+ * embedding.values.length === image.grid.columns * image.grid.rows * context.projector.projection // true
+ * await encoder.destroy()
+ * ```
+ */
+export class Encoder implements EncoderInterface {
+	readonly #context: VisionContext
+	readonly #executor: ExecutorInterface
+	readonly #digest: Digest
+	readonly #weights: ProjectorLayout
+	readonly #layout: VisionLayout
+	readonly #view: Float32Array
+	readonly #encodes = new Set<Promise<ImageEmbedding>>()
+	#destroyed = false
+
+	/**
+	 * Creates an encoder over an executor started on a vision context whose memory holds a
+	 * projector's weights.
+	 *
+	 * @remarks
+	 * Thrown with the `ARGUMENT` code as `checkEncoderOptions` states.
+	 *
+	 * @param options - The vision context the executor started on, where the projector's weights sit
+	 * in its memory, the started executor, which the encoder then owns, and the projector file's
+	 * digest
+	 */
+	constructor(options: EncoderOptions) {
+		checkEncoderOptions(options)
+		const { context, weights, executor, digest } = options
+		this.#context = context
+		this.#executor = executor
+		this.#digest = digest
+		this.#weights = weights
+		this.#layout = computeVisionLayout(context.projector, context.limit)
+		this.#view = new Float32Array(context.memory.buffer)
+	}
+
+	get projector(): Projector {
+		return this.#context.projector
+	}
+
+	get digest(): Digest {
+		return this.#digest
+	}
+
+	get strict(): boolean {
+		return this.#context.strict
+	}
+
+	get limit(): number {
+		return this.#context.limit
+	}
+
+	/**
+	 * Encodes one prepared image into embedding rows.
+	 *
+	 * @remarks
+	 * Rejects with the `ARGUMENT` code for an image `checkEncoderImage` refuses.
+	 *
+	 * @param image - The prepared image, of at most `limit` tokens
+	 * @param signal - Cancels the forward at its next check; it then rejects with the `ABORT` code
+	 * @returns The image's rows, grid, and digest
+	 */
+	async encode(image: ImageTensor, signal?: AbortSignal): Promise<ImageEmbedding> {
+		this.#check(signal)
+		checkEncoderImage(image, this.#context.projector, this.#context.limit)
+		const forward = this.#encode(Array.from(this.#encodes), image, signal)
+		this.#encodes.add(forward)
+		try {
+			return await forward
+		} finally {
+			this.#encodes.delete(forward)
+		}
+	}
+
+	/** Waits for the encodes in flight, then destroys the executor; a second call does nothing. */
+	async destroy(): Promise<void> {
+		if (this.#destroyed) return
+		this.#destroyed = true
+		await Promise.allSettled(Array.from(this.#encodes))
+		await this.#executor.destroy()
+	}
+
+	#check(signal: AbortSignal | undefined): void {
+		checkDestroyed(this.#destroyed, 'The encoder')
+		checkSignal(signal, 'The encode')
+	}
+
+	// Waits for every encode that arrived earlier, then runs the graph over the image.
+	async #encode(
+		prior: ReadonlyArray<Promise<unknown>>,
+		image: ImageTensor,
+		signal: AbortSignal | undefined,
+	): Promise<ImageEmbedding> {
+		await Promise.allSettled(prior)
+		this.#check(signal)
+		const { projector, strict } = this.#context
+		const { dimension, heads, width, patch, merge, projection } = projector
+		const { patches, residual, normed, projected, attended, up, merged, output } = this.#layout
+		const columns = image.grid.width / patch
+		const rows = image.grid.height / patch
+		const count = columns * rows
+		const tokens = count / (merge * merge)
+		const head = dimension / heads
+		const hidden = merge * merge * dimension
+		const view = this.#view
+		writePatchRows(view, patches, image, projector)
+		// Each temporal kernel convolves the same still frame, and their outputs sum.
+		for (const [index, kernel] of this.#weights.patch.entries()) {
+			this.#multiply(kernel, 3 * patch * patch, patches, index === 0 ? residual : normed, count)
+			if (index > 0) this.#add(normed, count * dimension)
+		}
+		this.#shift(this.#weights.bias, residual, dimension, count)
+		this.#place(computePatchPositions(view, this.#weights.position / 4, projector, columns, rows))
+		const angles = computePatchAngles(head, columns, rows, merge)
+		for (const [layer, block] of this.#weights.blocks.entries()) {
+			if (layer > 0) {
+				await yieldTurn()
+				this.#check(signal)
+			}
+			this.#normalize(block.attention, count)
+			this.#multiply(block.projection.matrix, dimension, normed, projected, count)
+			this.#shift(block.projection.bias, projected, 3 * dimension, count)
+			rotatePatchRows(view, projected, angles, count, heads, head)
+			attendVisionRows(view, strict, projected, attended, count, heads, head)
+			this.#multiply(block.output.matrix, dimension, attended, normed, count)
+			this.#shift(block.output.bias, normed, dimension, count)
+			this.#add(normed, count * dimension)
+			this.#normalize(block.feedforward, count)
+			this.#multiply(block.up.matrix, dimension, normed, up, count)
+			this.#shift(block.up.bias, up, width, count)
+			this.#activate(up, count * width)
+			this.#multiply(block.down.matrix, width, up, normed, count)
+			this.#shift(block.down.bias, normed, dimension, count)
+			this.#add(normed, count * dimension)
+		}
+		this.#normalize(this.#weights.norm, count)
+		this.#multiply(this.#weights.hidden.matrix, hidden, normed, merged, tokens)
+		this.#shift(this.#weights.hidden.bias, merged, hidden, tokens)
+		this.#activate(merged, tokens * hidden)
+		this.#multiply(this.#weights.output.matrix, hidden, merged, output, tokens)
+		this.#shift(this.#weights.output.bias, output, projection, tokens)
+		const values = view.slice(output, output + tokens * projection)
+		return { grid: image.grid, values, digest: await digestBytes(new Uint8Array(values.buffer)) }
+	}
+
+	// Multiplies `count` rows of `columns` elements by a matrix into rows as wide as its rows.
+	#multiply(
+		matrix: MatrixLayout,
+		columns: number,
+		input: number,
+		output: number,
+		count: number,
+	): void {
+		this.#executor.multiply({
+			weight: matrix.offset,
+			format: matrix.format,
+			rows: matrix.rows,
+			columns,
+			input,
+			output,
+			stride: matrix.rows,
+			count,
+		})
+	}
+
+	// Writes the residual rows layer-normalized with a normalization's gain and bias into the normed
+	// rows.
+	#normalize(norm: NormLayout, count: number): void {
+		const { dimension, epsilon } = this.#context.projector
+		const { residual, normed } = this.#layout
+		writeLayerNormRows(
+			this.#view,
+			norm.gain / 4,
+			norm.bias / 4,
+			residual,
+			normed,
+			count,
+			dimension,
+			epsilon,
+		)
+	}
+
+	// Adds `length` elements from `source` into the residual rows, in single precision.
+	#add(source: number, length: number): void {
+		const view = this.#view
+		const { residual } = this.#layout
+		for (let index = 0; index < length; index += 1) {
+			view[residual + index] = (view[residual + index] ?? 0) + (view[source + index] ?? 0)
+		}
+	}
+
+	// Adds a bias at a byte offset to each of `count` rows of `width` elements, in single precision.
+	#shift(bias: number, target: number, width: number, count: number): void {
+		const view = this.#view
+		const gain = bias / 4
+		for (let index = 0; index < count * width; index += 1) {
+			view[target + index] = (view[target + index] ?? 0) + (view[gain + (index % width)] ?? 0)
+		}
+	}
+
+	// Adds the position embedding's rows into the residual rows, in single precision.
+	#place(positions: Float32Array): void {
+		const view = this.#view
+		const { residual } = this.#layout
+		for (let index = 0; index < positions.length; index += 1) {
+			view[residual + index] = (view[residual + index] ?? 0) + (positions[index] ?? 0)
+		}
+	}
+
+	// Replaces `length` elements in place with their GELU.
+	#activate(offset: number, length: number): void {
+		const view = this.#view
+		for (let index = 0; index < length; index += 1) {
+			view[offset + index] = computeGELU(view[offset + index] ?? 0)
+		}
+	}
+}

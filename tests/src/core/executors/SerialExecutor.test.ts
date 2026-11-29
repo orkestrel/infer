@@ -4,13 +4,18 @@ import {
 	computeChannels,
 	computeMemoryLayout,
 	computeProjection,
+	computeVisionLayout,
+	isLearnError,
 	Kernel,
 	SerialExecutor,
 } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
+	buildTinyProjector,
 	computeRelativeError,
 	createContext,
+	createEncoderOptions,
+	TINY_PROJECTORS,
 	matchesBits,
 	readRegion,
 	TEST_ARCHITECTURE,
@@ -147,5 +152,48 @@ describe('SerialExecutor', () => {
 		expect(captureError(() => executor.attend(ATTEND))).toMatchObject({ code: 'DESTROYED' })
 		expect(captureError(() => executor.gate(GATE))).toMatchObject({ code: 'DESTROYED' })
 		await expect(executor.start(createContext())).rejects.toMatchObject({ code: 'DESTROYED' })
+	})
+
+	it("runs a vision context's multiply and refuses its attend, gate, convolve, and recur with ARGUMENT", async () => {
+		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+		const options = await createEncoderOptions(buildTinyProjector(projector), 8)
+		const executor = new SerialExecutor()
+		await executor.start(options.context)
+		const matrix = requireValue(options.weights.blocks[0], 'a block').projection.matrix
+		const layout = computeVisionLayout(projector, 8)
+		const view = new Float32Array(options.context.memory.buffer)
+		view.set(
+			Float32Array.from({ length: 16 }, (_, at) => at / 16),
+			layout.normed,
+		)
+		executor.multiply({
+			weight: matrix.offset,
+			format: 'F32',
+			rows: 48,
+			columns: 16,
+			input: layout.normed,
+			output: layout.projected,
+			stride: 48,
+			count: 1,
+		})
+		const expected = Array.from(
+			{ length: 16 },
+			(_, at) => (view[matrix.offset / 4 + 16 + at] ?? 0) * (at / 16),
+		).reduce((total, value) => total + value, 0)
+		expect(view[layout.projected + 1]).toBe(Math.fround(expected))
+		const refusals = [
+			captureError(() => executor.attend(ATTEND)),
+			captureError(() => executor.gate(GATE)),
+			captureError(() => executor.convolve({ layer: 0, weight: 0, count: 1 })),
+			captureError(() => executor.recur({ layer: 0, count: 1 })),
+		]
+		await executor.destroy()
+		await options.executor.destroy()
+		expect(refusals.map((fault) => (isLearnError(fault) ? fault.code : fault))).toStrictEqual([
+			'ARGUMENT',
+			'ARGUMENT',
+			'ARGUMENT',
+			'ARGUMENT',
+		])
 	})
 })

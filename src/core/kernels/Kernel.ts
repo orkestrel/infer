@@ -5,6 +5,7 @@ import type {
 	GateCommand,
 	MultiplyCommand,
 	RecurCommand,
+	VisionContext,
 } from '../types.js'
 import { ACTIVATION_FORMATS } from '../constants.js'
 import { LearnError } from '../errors.js'
@@ -18,6 +19,7 @@ import {
 	buildRecurArguments,
 	checkContext,
 	checkShare,
+	checkVisionCommand,
 	computeActivationBytes,
 	computeQ4_KDot,
 	computeQ5_0Dot,
@@ -48,6 +50,9 @@ import {
  * cannot run with the `ARGUMENT` code, as `checkContext` states, and a module that does not link to
  * the memory with the same code. Each call refuses a command the memory cannot hold, and a share
  * outside the command's range, with the `ARGUMENT` code. Both executors bind one kernel per start.
+ * A kernel over a vision encoder's `VisionContext` runs `quantize` and `multiply` over the regions
+ * `computeVisionLayout` places, and refuses `attend`, `gate`, `convolve`, and `recur` with the
+ * `ARGUMENT` code, as `checkVisionCommand` states; a decoder context's multiplies keep their bits.
  *
  * @example
  * ```ts
@@ -57,22 +62,23 @@ import {
  * ```
  */
 export class Kernel {
-	readonly #context: ExecutorContext
+	readonly #context: ExecutorContext | VisionContext
 	readonly #instance: WebAssembly.Instance | undefined
 
 	/**
 	 * Creates a kernel over a context.
 	 *
-	 * @param context - The memory, the optional compiled module, the mode, and the shape
+	 * @param context - The memory, the optional compiled module, the mode, and the shape: a decoder's
+	 * or a vision encoder's
 	 */
-	constructor(context: ExecutorContext) {
+	constructor(context: ExecutorContext | VisionContext) {
 		checkContext(context)
 		this.#context = context
 		this.#instance = context.module === undefined ? undefined : this.#instantiate(context.module)
 	}
 
 	/** Holds the context the kernel runs over. */
-	get context(): ExecutorContext {
+	get context(): ExecutorContext | VisionContext {
 		return this.#context
 	}
 
@@ -146,10 +152,12 @@ export class Kernel {
 	 * @param end - The item after the share's last
 	 */
 	attend(command: AttendCommand, start: number, end: number): void {
-		const values = buildAttendArguments(this.#context, command)
-		checkShare(start, end, command.count * this.#context.architecture.queries)
+		const context = this.#context
+		checkVisionCommand(context, 'attend')
+		const values = buildAttendArguments(context, command)
+		checkShare(start, end, command.count * context.architecture.queries)
 		if (this.#instance === undefined) {
-			attendRows(this.#context.memory, this.#context.strict, ...values, start, end)
+			attendRows(context.memory, context.strict, ...values, start, end)
 		} else readExport(this.#instance, 'attend')(...values, start, end)
 	}
 
@@ -162,10 +170,12 @@ export class Kernel {
 	 * @param end - The item after the share's last
 	 */
 	gate(command: GateCommand, start: number, end: number): void {
-		const values = buildGateArguments(this.#context, command)
+		const context = this.#context
+		checkVisionCommand(context, 'gate')
+		const values = buildGateArguments(context, command)
 		checkShare(start, end, command.count * command.width)
 		if (this.#instance === undefined) {
-			gateRows(this.#context.memory, this.#context.strict, ...values, start, end)
+			gateRows(context.memory, context.strict, ...values, start, end)
 		} else readExport(this.#instance, 'gate')(...values, start, end)
 	}
 
@@ -177,10 +187,12 @@ export class Kernel {
 	 * @param end - The channel after the share's last
 	 */
 	convolve(command: ConvolveCommand, start: number, end: number): void {
-		const values = buildConvolveArguments(this.#context, command)
+		const context = this.#context
+		checkVisionCommand(context, 'convolve')
+		const values = buildConvolveArguments(context, command)
 		checkShare(start, end, values[4])
 		if (this.#instance === undefined) {
-			convolveRows(this.#context.memory, this.#context.strict, ...values, start, end)
+			convolveRows(context.memory, context.strict, ...values, start, end)
 		} else readExport(this.#instance, 'convolve')(...values, start, end)
 	}
 
@@ -192,9 +204,11 @@ export class Kernel {
 	 * @param end - The value head after the share's last
 	 */
 	recur(command: RecurCommand, start: number, end: number): void {
-		const values = buildRecurArguments(this.#context, command)
+		const context = this.#context
+		checkVisionCommand(context, 'recur')
+		const values = buildRecurArguments(context, command)
 		checkShare(start, end, values[5])
-		if (this.#instance === undefined) recurRows(this.#context.memory, ...values, start, end)
+		if (this.#instance === undefined) recurRows(context.memory, ...values, start, end)
 		else readExport(this.#instance, 'recur')(...values, start, end)
 	}
 

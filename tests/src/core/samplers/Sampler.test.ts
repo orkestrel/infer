@@ -25,6 +25,35 @@ const CHI_SQUARE_BOUND = 16.266
 const CHI_SQUARE_DRAWS = 10_000
 
 describe('Sampler', () => {
+	it('takes the presence penalty off each recent token before the greedy pick and before top-k', () => {
+		const logits = Float32Array.of(2, 1.95, 0.5, 3.4)
+		// By hand: ids 0 and 3 sit in the window, so 2 − 1.5 = 0.5 and float32(3.4) − 1.5 =
+		// 1.9000000953674316, both below 1.95, and id 1 wins where id 3 wins unpenalized.
+		expect(new Sampler({ temperature: 0 }).sample(logits, [3, 0, 3])).toBe(3)
+		expect(new Sampler({ temperature: 0, presence: 1.5 }).sample(logits, [3, 0, 3])).toBe(1)
+		expect(
+			new Sampler({ temperature: 0.8, topK: 1, presence: 1.5, seed: 7 }).sample(logits, [3, 0]),
+		).toBe(1)
+		expect(new Sampler({ temperature: 0, presence: 1.5 }).sample(logits)).toBe(3)
+		expect(Array.from(logits)).toStrictEqual(Array.from(Float32Array.of(2, 1.95, 0.5, 3.4)))
+	})
+
+	it('penalizes only the last 64 token ids', () => {
+		const logits = Float32Array.of(1, 0, 1.2)
+		const sampler = new Sampler({ temperature: 0, presence: 1.5 })
+		expect(sampler.sample(logits, [2])).toBe(0)
+		expect(sampler.sample(logits, [2, ...Array.from({ length: 64 }, () => 0)])).toBe(2)
+		expect(sampler.sample(logits, [2, ...Array.from({ length: 63 }, () => 0)])).toBe(1)
+	})
+
+	it('refuses a presence penalty that is not a finite number with ARGUMENT', () => {
+		const error = captureError(() => new Sampler({ presence: Number.POSITIVE_INFINITY }))
+		expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
+			'ARGUMENT',
+			{ presence: Number.POSITIVE_INFINITY },
+		])
+	})
+
 	it('reads the first draw each fixture seed names', () => {
 		for (const [seed, draw] of SAMPLER_SEEDS) expect(seededRandom(seed)()).toBe(draw)
 	})
