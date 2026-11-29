@@ -1,0 +1,5590 @@
+{
+	"node": "v22.23.5",
+	"file": "135m-instruct-q4_K_M",
+	"size": 105454144,
+	"digest": "8030f04528538d47bda434f6f0bdf3952c40a58123e4d5e755332f23731a8684",
+	"unquantized": 61,
+	"seconds": {
+		"load": 0.5658065999999999,
+		"clean": 7.8895717,
+		"faults": 16.2650107
+	},
+	"clean": {
+		"tensors": 211,
+		"formats": {
+			"Q8_0": {
+				"tensors": 15,
+				"elements": 29859840,
+				"checked": 29859840,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 0,
+				"failed": 0,
+				"blocks": 0,
+				"strays": 0,
+				"ratio": 0.8861366557056447,
+				"passed": 15,
+				"exact": 6,
+				"share": 0.0073319844261514585,
+				"rule": 1.1793073999999957,
+				"kernel": 0.1253892999999971
+			},
+			"Q6_K": {
+				"tensors": 14,
+				"elements": 12386304,
+				"checked": 12386304,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 259,
+				"failed": 0,
+				"blocks": 0,
+				"strays": 0,
+				"ratio": 0.996078431372549,
+				"passed": 14,
+				"exact": 2,
+				"share": 0.00886951986778126,
+				"rule": 0.8268838999999998,
+				"kernel": 0.11771340000000056
+			},
+			"Q5_0": {
+				"tensors": 166,
+				"elements": 78077952,
+				"checked": 78077952,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 146470,
+				"failed": 0,
+				"blocks": 0,
+				"strays": 0,
+				"ratio": 0.9803510959776278,
+				"passed": 166,
+				"exact": 42,
+				"share": 0.020208239757705786,
+				"rule": 3.5256621000000004,
+				"kernel": 1.1501007999999933
+			},
+			"Q4_K": {
+				"tensors": 16,
+				"elements": 14155776,
+				"checked": 14155776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 14711,
+				"failed": 0,
+				"blocks": 0,
+				"strays": 0,
+				"ratio": 0.9999564962972766,
+				"passed": 16,
+				"exact": 1,
+				"share": 0.005531243117980918,
+				"rule": 0.8463051000000024,
+				"kernel": 0.11515839999999844
+			}
+		},
+		"failing": [],
+		"unequal": []
+	},
+	"planted": [
+		{
+			"fault": "nibble",
+			"tensor": "blk.11.ffn_down.weight",
+			"block": 1731,
+			"row": 288,
+			"failures": [
+				[
+					"blk.11.ffn_down.weight",
+					1731
+				]
+			],
+			"reading": {
+				"tensors": 211,
+				"formats": {
+					"Q8_0": {
+						"tensors": 15,
+						"elements": 29859840,
+						"checked": 29859840,
+						"zero": 0,
+						"uneven": 0,
+						"ends": 0,
+						"failed": 0,
+						"blocks": 0,
+						"strays": 0,
+						"ratio": 0.8861366557056447,
+						"passed": 15,
+						"exact": 6,
+						"share": 0.0073319844261514585,
+						"rule": 1.205676199999995,
+						"kernel": 0.09894620000000758
+					},
+					"Q6_K": {
+						"tensors": 14,
+						"elements": 12386304,
+						"checked": 12386304,
+						"zero": 0,
+						"uneven": 0,
+						"ends": 259,
+						"failed": 0,
+						"blocks": 0,
+						"strays": 0,
+						"ratio": 0.996078431372549,
+						"passed": 14,
+						"exact": 2,
+						"share": 0.00886951986778126,
+						"rule": 0.8491415000000051,
+						"kernel": 0.09807099999999082
+					},
+					"Q5_0": {
+						"tensors": 166,
+						"elements": 78077952,
+						"checked": 78077952,
+						"zero": 0,
+						"uneven": 0,
+						"ends": 146470,
+						"failed": 0,
+						"blocks": 0,
+						"strays": 0,
+						"ratio": 0.9803510959776278,
+						"passed": 166,
+						"exact": 42,
+						"share": 0.020208239757705786,
+						"rule": 3.7028649999999943,
+						"kernel": 1.1312091
+					},
+					"Q4_K": {
+						"tensors": 16,
+						"elements": 14155776,
+						"checked": 14155776,
+						"zero": 0,
+						"uneven": 0,
+						"ends": 14711,
+						"failed": 230,
+						"blocks": 1,
+						"strays": 0,
+						"ratio": 26.811078218051044,
+						"passed": 16,
+						"exact": 1,
+						"share": 0.005531243117980918,
+						"rule": 0.8904651999999933,
+						"kernel": 0.1391830000000027
+					}
+				},
+				"failing": [
+					{
+						"name": "blk.11.ffn_down.weight",
+						"format": "Q4_K",
+						"failed": 230,
+						"count": 1,
+						"blocks": [
+							1731
+						],
+						"ratio": 26.811078218051044
+					}
+				],
+				"unequal": []
+			},
+			"honest": {
+				"kernel": 0.8521738052368164,
+				"decoded": 0.8521744040352139,
+				"bound": 0.0006397256989789518,
+				"exact": false,
+				"passed": true
+			},
+			"control": {
+				"kernel": 0.8521738052368164,
+				"decoded": -6.637564995399028,
+				"bound": 0.0006395762978703848,
+				"exact": false,
+				"passed": false
+			}
+		},
+		{
+			"fault": "q5",
+			"tensor": "blk.0.attn_q.weight",
+			"block": 5193,
+			"row": 288,
+			"failures": [
+				[
+					"blk.0.attn_q.weight",
+					5193
+				]
+			],
+			"reading": {
+				"tensors": 211,
+				"formats": {
+					"Q8_0": {
+						"tensors": 15,
+						"elements": 29859840,
+						"checked": 29859840,
+						"zero": 0,
+						"uneven": 0,
+						"ends": 0,
+						"failed": 0,
+						"blocks": 0,
+						"strays": 0,
+						"ratio": 0.8861366557056447,
+						"passed": 15,
+						"exact": 6,
+						"share": 0.0073319844261514585,
+						"rule": 1.292841000000004,
+						"kernel": 0.09995490000000427
+					},
+					"Q6_K": {
+						"tensors": 14,
+						"elements": 12386304,
+						"checked": 12386304,
+						"zero": 0,
+						"uneven": 0,
+						"ends": 259,
+						"failed": 0,
+						"blocks": 0,
+						"strays": 0,
+						"ratio": 0.996078431372549,
+						"passed": 14,
+						"exact": 2,
+						"share": 0.00886951986778126,
+						"rule": 0.8332881000000016,
+						"kernel": 0.0906961999999912
+					},
+					"Q5_0": {
+						"tensors": 166,
+						"elements": 78077952,
+						"checked": 78077952,
+						"zero": 0,
+						"uneven": 0,
+						"ends": 146470,
+						"failed": 30,
+						"blocks": 1,
+						"strays": 0,
+						"ratio": 26.084517625792483,
+						"passed": 166,
+						"exact": 41,
+						"share": 0.020208239757705786,
+						"rule": 3.6968935999999784,
+						"kernel": 1.1075631000000248
+					},
+					"Q4_K": {
+						"tensors": 16,
+						"elements": 14155776,
+						"checked": 14155776,
+						"zero": 0,
+						"uneven": 0,
+						"ends": 14711,
+						"failed": 0,
+						"blocks": 0,
+						"strays": 0,
+						"ratio": 0.9999564962972766,
+						"passed": 16,
+						"exact": 1,
+						"share": 0.005531243117980918,
+						"rule": 0.8401342999999979,
+						"kernel": 0.112695499999998
+					}
+				},
+				"failing": [
+					{
+						"name": "blk.0.attn_q.weight",
+						"format": "Q5_0",
+						"failed": 30,
+						"count": 1,
+						"blocks": [
+							5193
+						],
+						"ratio": 26.084517625792483
+					}
+				],
+				"unequal": []
+			},
+			"honest": {
+				"kernel": 0.5029618740081787,
+				"decoded": 0.5029628332704306,
+				"bound": 0.0001368374060853578,
+				"exact": false,
+				"passed": true
+			},
+			"control": {
+				"kernel": 0.5029618740081787,
+				"decoded": -2.3597698900848627,
+				"bound": 0.0001465698007719994,
+				"exact": false,
+				"passed": false
+			}
+		}
+	],
+	"entries": [
+		{
+			"name": "token_embd.weight",
+			"format": "Q8_0",
+			"tally": {
+				"elements": 28311552,
+				"checked": 28311552,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 0,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.8861366557056447,
+				"strays": 0
+			},
+			"row": 24576,
+			"product": {
+				"kernel": -1.3585987091064453,
+				"decoded": -1.3585989519560826,
+				"bound": 0.00004680595633347517,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 1.1121769,
+			"kernel": 0.02625630000000001
+		},
+		{
+			"name": "blk.0.ffn_down.weight",
+			"format": "Q6_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 11,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9957805907172996,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 7.226594924926758,
+				"decoded": 7.226594308074354,
+				"bound": 0.00009498344874103798,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.08275200000000041,
+			"kernel": 0.013171400000000177
+		},
+		{
+			"name": "blk.0.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1637,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -3.1929385662078857,
+				"decoded": -3.19293877761811,
+				"bound": 0.00008360411739494475,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.047610200000000075,
+			"kernel": 0.01081760000000031
+		},
+		{
+			"name": "blk.0.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1742,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -5.338388442993164,
+				"decoded": -5.338388726115227,
+				"bound": 0.0000891928826766875,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.03792830000000049,
+			"kernel": 0.010328199999999925
+		},
+		{
+			"name": "blk.0.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 174,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803062292975958,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 6.714616775512695,
+				"decoded": 6.714616620913148,
+				"bound": 0.00019163251449952692,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.004713200000000143,
+			"kernel": 0.009950699999999415
+		},
+		{
+			"name": "blk.0.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 502,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803213026252776,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -2.002978801727295,
+				"decoded": -2.0029788988176733,
+				"bound": 0.00002757156447179806,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.014281600000000253,
+			"kernel": 0.011154499999999644
+		},
+		{
+			"name": "blk.0.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 490,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 16.84954833984375,
+				"decoded": 16.849548436701298,
+				"bound": 0.00014511096396270415,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.015398400000000038,
+			"kernel": 0.010536000000000057
+		},
+		{
+			"name": "blk.0.attn_v.weight",
+			"format": "Q8_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 0,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.885465240840331,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 2.029207944869995,
+				"decoded": 2.0292078830498212,
+				"bound": 0.000020219259909068172,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.005542099999999664,
+			"kernel": 0.01027850000000035
+		},
+		{
+			"name": "blk.1.ffn_down.weight",
+			"format": "Q6_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 14,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.996063052436465,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -6.929986476898193,
+				"decoded": -6.929986727491797,
+				"bound": 0.00011441125979775143,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.05549330000000009,
+			"kernel": 0.008515199999999822
+		},
+		{
+			"name": "blk.1.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1710,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -0.09899771213531494,
+				"decoded": -0.09899802692234516,
+				"bound": 0.00010076954686849309,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.04184599999999955,
+			"kernel": 0.009278299999999944
+		},
+		{
+			"name": "blk.1.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1713,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 3.4280290603637695,
+				"decoded": 3.428028928115964,
+				"bound": 0.00009146882688193734,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.037429900000000085,
+			"kernel": 0.008301400000000285
+		},
+		{
+			"name": "blk.1.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 210,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803062292975958,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 1.3280107975006104,
+				"decoded": 1.3280105721205473,
+				"bound": 0.00010009686610303487,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004751500000000306,
+			"kernel": 0.010957400000000235
+		},
+		{
+			"name": "blk.1.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 629,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802910363327972,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 1.376856803894043,
+				"decoded": 1.3768568113446236,
+				"bound": 0.00006603426287110781,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.014095900000000256,
+			"kernel": 0.008466199999999844
+		},
+		{
+			"name": "blk.1.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 577,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803062292975958,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 9.12138557434082,
+				"decoded": 9.12138640228659,
+				"bound": 0.0001377793657178256,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.01471730000000025,
+			"kernel": 0.009945800000000418
+		},
+		{
+			"name": "blk.1.attn_v.weight",
+			"format": "Q8_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 0,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.8833209501221558,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -2.1681630611419678,
+				"decoded": -2.168163082591491,
+				"bound": 0.000058682966399194865,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.004858799999999974,
+			"kernel": 0.00709729999999945
+		},
+		{
+			"name": "blk.10.ffn_down.weight",
+			"format": "Q6_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 24,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.996001230390649,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 1.3668136596679688,
+				"decoded": 1.3668139010001439,
+				"bound": 0.00012419130393618056,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.055120999999999185,
+			"kernel": 0.006943200000000616
+		},
+		{
+			"name": "blk.10.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1689,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -4.590668678283691,
+				"decoded": -4.590669084340334,
+				"bound": 0.00009743655785103255,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.03964639999999963,
+			"kernel": 0.0068627000000005866
+		},
+		{
+			"name": "blk.10.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1670,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 4.653537750244141,
+				"decoded": 4.653536934405565,
+				"bound": 0.00010768403873819109,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.03711160000000018,
+			"kernel": 0.007800699999999779
+		},
+		{
+			"name": "blk.10.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 221,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802602857489033,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -11.640327453613281,
+				"decoded": -11.640326875261962,
+				"bound": 0.00012285176448612042,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004588399999999638,
+			"kernel": 0.007066200000000208
+		},
+		{
+			"name": "blk.10.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 666,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802910363327972,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -1.4545615911483765,
+				"decoded": -1.4545617708936334,
+				"bound": 0.00008605748188512849,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.015870499999999992,
+			"kernel": 0.007671400000000176
+		},
+		{
+			"name": "blk.10.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 661,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 5.303827285766602,
+				"decoded": 5.303826743736863,
+				"bound": 0.0001225946917869703,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.014433100000000195,
+			"kernel": 0.007014900000000125
+		},
+		{
+			"name": "blk.10.attn_v.weight",
+			"format": "Q8_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 0,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.8853686943699446,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 5.90192174911499,
+				"decoded": 5.901921876647975,
+				"bound": 0.00006943926107756053,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.005646499999999833,
+			"kernel": 0.009422999999999775
+		},
+		{
+			"name": "blk.11.ffn_down.weight",
+			"format": "Q4_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 920,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9995511899576391,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -6.887029647827148,
+				"decoded": -6.887028392964172,
+				"bound": 0.0006343049057869178,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.06660460000000057,
+			"kernel": 0.007262799999999516
+		},
+		{
+			"name": "blk.11.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1678,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 6.626481056213379,
+				"decoded": 6.626481084153056,
+				"bound": 0.000056075167489276525,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.040128000000000615,
+			"kernel": 0.008745099999999183
+		},
+		{
+			"name": "blk.11.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1697,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 3.674290657043457,
+				"decoded": 3.674290757626295,
+				"bound": 0.00005506372719339031,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.0382487000000001,
+			"kernel": 0.0069248999999999795
+		},
+		{
+			"name": "blk.11.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 225,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9801972844558846,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -3.5504798889160156,
+				"decoded": -3.5504797734320164,
+				"bound": 0.00014502661714756274,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.004670600000000377,
+			"kernel": 0.007466899999999441
+		},
+		{
+			"name": "blk.11.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 637,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802910363327972,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 3.2624869346618652,
+				"decoded": 3.262486663646996,
+				"bound": 0.00008277296559817119,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.016603900000000067,
+			"kernel": 0.011785600000000158
+		},
+		{
+			"name": "blk.11.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 581,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802602857489033,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 2.6213042736053467,
+				"decoded": 2.621304706670344,
+				"bound": 0.0000893258218277579,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.01572070000000076,
+			"kernel": 0.0064424999999992
+		},
+		{
+			"name": "blk.11.attn_v.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 204,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9801155917142645,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -2.053972005844116,
+				"decoded": -2.053971704095602,
+				"bound": 0.00009171570194146486,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.005341300000000046,
+			"kernel": 0.006080600000000231
+		},
+		{
+			"name": "blk.12.ffn_down.weight",
+			"format": "Q4_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 888,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9996895530921708,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -2.5807552337646484,
+				"decoded": -2.5807586952522747,
+				"bound": 0.0006258064511859956,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.05145940000000064,
+			"kernel": 0.007082299999999123
+		},
+		{
+			"name": "blk.12.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1663,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -7.214182376861572,
+				"decoded": -7.214182607829571,
+				"bound": 0.00009075286002951093,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.03778520000000026,
+			"kernel": 0.005980399999999463
+		},
+		{
+			"name": "blk.12.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1685,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 2.279655933380127,
+				"decoded": 2.279656248167157,
+				"bound": 0.0000957657932885426,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.03746149999999943,
+			"kernel": 0.006600400000000263
+		},
+		{
+			"name": "blk.12.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 231,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802757223008657,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -2.480257987976074,
+				"decoded": -2.480258146300912,
+				"bound": 0.00009869644980612783,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004573599999999714,
+			"kernel": 0.0066243999999996955
+		},
+		{
+			"name": "blk.12.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 625,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 0.5597209930419922,
+				"decoded": 0.5597200952470303,
+				"bound": 0.00009611213760753317,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.013690499999999701,
+			"kernel": 0.006419700000000375
+		},
+		{
+			"name": "blk.12.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 640,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802910363327972,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 5.7647199630737305,
+				"decoded": 5.7647188156843185,
+				"bound": 0.0001486871405400294,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.013600400000000264,
+			"kernel": 0.005962199999999939
+		},
+		{
+			"name": "blk.12.attn_v.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 172,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803213026252776,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 1.73970365524292,
+				"decoded": 1.7397036189213395,
+				"bound": 0.0000759094493645628,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.005056300000000192,
+			"kernel": 0.005977399999999761
+		},
+		{
+			"name": "blk.13.ffn_down.weight",
+			"format": "Q6_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 9,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9958639214908197,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -9.099771499633789,
+				"decoded": -9.099771807533706,
+				"bound": 0.00012279092239501772,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.05574169999999958,
+			"kernel": 0.00680370000000039
+		},
+		{
+			"name": "blk.13.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1660,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803213026252776,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 8.267439842224121,
+				"decoded": 8.267439479008317,
+				"bound": 0.00009341959349535187,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.04995710000000054,
+			"kernel": 0.0072041999999992185
+		},
+		{
+			"name": "blk.13.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1594,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803213026252776,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 2.3706541061401367,
+				"decoded": 2.370652955956757,
+				"bound": 0.00008228455914602775,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.03737809999999991,
+			"kernel": 0.005796900000000278
+		},
+		{
+			"name": "blk.13.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 206,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9800988446752289,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 10.343947410583496,
+				"decoded": 10.34394809231162,
+				"bound": 0.0001300670891511636,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004581299999999828,
+			"kernel": 0.00618159999999989
+		},
+		{
+			"name": "blk.13.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 705,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -1.178649663925171,
+				"decoded": -1.1786494832485914,
+				"bound": 0.00008492217377411088,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.013809500000000299,
+			"kernel": 0.007070399999999609
+		},
+		{
+			"name": "blk.13.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 613,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -0.07145929336547852,
+				"decoded": -0.0714592058211565,
+				"bound": 0.0001119570235898272,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.013676000000000386,
+			"kernel": 0.006794399999999768
+		},
+		{
+			"name": "blk.13.attn_v.weight",
+			"format": "Q8_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 0,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.8855719444328306,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 5.264473915100098,
+				"decoded": 5.264474128518486,
+				"bound": 0.00008304477681915373,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.004317599999999402,
+			"kernel": 0.006903299999999945
+		},
+		{
+			"name": "blk.14.ffn_down.weight",
+			"format": "Q4_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 952,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9994295635683262,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -10.550715446472168,
+				"decoded": -10.550716803827132,
+				"bound": 0.0006555999908739407,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.05602390000000014,
+			"kernel": 0.00628690000000006
+		},
+		{
+			"name": "blk.14.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1693,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 5.004988670349121,
+				"decoded": 5.004988983273506,
+				"bound": 0.00014433353603412956,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.03789649999999983,
+			"kernel": 0.0066431000000002315
+		},
+		{
+			"name": "blk.14.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1665,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -9.86850357055664,
+				"decoded": -9.868503171950579,
+				"bound": 0.0000793938231158403,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.037490300000000386,
+			"kernel": 0.0060219999999999345
+		},
+		{
+			"name": "blk.14.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 179,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -0.40908968448638916,
+				"decoded": -0.40909027121961117,
+				"bound": 0.00010644281563509177,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004570199999999204,
+			"kernel": 0.0066968999999999146
+		},
+		{
+			"name": "blk.14.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 633,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -3.8228912353515625,
+				"decoded": -3.822891442105174,
+				"bound": 0.00008487430592565085,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.014728500000000167,
+			"kernel": 0.006849400000000059
+		},
+		{
+			"name": "blk.14.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 601,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 9.971078872680664,
+				"decoded": 9.971078854054213,
+				"bound": 0.00014327496505929085,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.014127700000000005,
+			"kernel": 0.0061400000000003275
+		},
+		{
+			"name": "blk.14.attn_v.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 189,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9801650091529438,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -2.438100814819336,
+				"decoded": -2.438100878149271,
+				"bound": 0.00007341301547752555,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.004617699999999786,
+			"kernel": 0.006380199999999604
+		},
+		{
+			"name": "blk.15.ffn_down.weight",
+			"format": "Q4_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 974,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9996331222690118,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 7.027702331542969,
+				"decoded": 7.027703390402671,
+				"bound": 0.0006397005670715023,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.05204049999999916,
+			"kernel": 0.006508900000000721
+		},
+		{
+			"name": "blk.15.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1525,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -6.463685035705566,
+				"decoded": -6.4636855367571115,
+				"bound": 0.00008552172124602942,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.04716489999999976,
+			"kernel": 0.006031399999999848
+		},
+		{
+			"name": "blk.15.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1652,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -0.1746121644973755,
+				"decoded": -0.17461209371685982,
+				"bound": 0.00010826003140133452,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.03751530000000002,
+			"kernel": 0.006084800000000542
+		},
+		{
+			"name": "blk.15.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 187,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802757223008657,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 1.1659482717514038,
+				"decoded": 1.1659484505653381,
+				"bound": 0.00009548139080387066,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004545900000000074,
+			"kernel": 0.006685599999999795
+		},
+		{
+			"name": "blk.15.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 688,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -1.662045955657959,
+				"decoded": -1.6620452301576734,
+				"bound": 0.00010344136819892209,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.013733299999999872,
+			"kernel": 0.006447099999999409
+		},
+		{
+			"name": "blk.15.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 616,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803213026252776,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -13.575995445251465,
+				"decoded": -13.575997695326805,
+				"bound": 0.00011134444994958056,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.015100800000000162,
+			"kernel": 0.006364599999999882
+		},
+		{
+			"name": "blk.15.attn_v.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 211,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803213026252776,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -5.747447490692139,
+				"decoded": -5.747447419911623,
+				"bound": 0.00009743012070461237,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.004853000000000066,
+			"kernel": 0.006468800000000556
+		},
+		{
+			"name": "blk.16.ffn_down.weight",
+			"format": "Q6_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 28,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9957490641022685,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -1.532261848449707,
+				"decoded": -1.5322613601439063,
+				"bound": 0.00012155792508900109,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.05385379999999986,
+			"kernel": 0.006462500000000546
+		},
+		{
+			"name": "blk.16.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1615,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803062292975958,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -0.4876689910888672,
+				"decoded": -0.4876688811928034,
+				"bound": 0.00008488859672546963,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.037730999999999765,
+			"kernel": 0.005962400000000343
+		},
+		{
+			"name": "blk.16.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1591,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -3.237121105194092,
+				"decoded": -3.23712089471519,
+				"bound": 0.00011345625392413414,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.037169300000000474,
+			"kernel": 0.006414699999999357
+		},
+		{
+			"name": "blk.16.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 199,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802910363327972,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 0.09828615188598633,
+				"decoded": 0.09828632790595293,
+				"bound": 0.00012808027689639647,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.007309199999999691,
+			"kernel": 0.007595000000000254
+		},
+		{
+			"name": "blk.16.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 620,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802132260909004,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 1.0714991092681885,
+				"decoded": 1.0714989379048347,
+				"bound": 0.00008718928816009841,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.014538700000000062,
+			"kernel": 0.00594459999999981
+		},
+		{
+			"name": "blk.16.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 614,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 1.2848498821258545,
+				"decoded": 1.2848494816571474,
+				"bound": 0.00010739559817905286,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.014220500000000356,
+			"kernel": 0.0057483999999994925
+		},
+		{
+			"name": "blk.16.attn_v.weight",
+			"format": "Q8_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 0,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.8860624603429843,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -1.1673192977905273,
+				"decoded": -1.1673194608883932,
+				"bound": 0.0000779863507170043,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.00436869999999999,
+			"kernel": 0.0065037000000002084
+		},
+		{
+			"name": "blk.17.ffn_down.weight",
+			"format": "Q4_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 872,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9999564962972766,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -3.71359920501709,
+				"decoded": -3.7135993157792075,
+				"bound": 0.0006758198756258655,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.047350400000000264,
+			"kernel": 0.006341999999999643
+		},
+		{
+			"name": "blk.17.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1715,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -2.654557228088379,
+				"decoded": -2.654557691887021,
+				"bound": 0.00009327193335229841,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.03747530000000006,
+			"kernel": 0.005674299999999676
+		},
+		{
+			"name": "blk.17.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1496,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 4.584120273590088,
+				"decoded": 4.584120094776154,
+				"bound": 0.00009493062035477626,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.03697249999999985,
+			"kernel": 0.006098500000000058
+		},
+		{
+			"name": "blk.17.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 167,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9801486722581998,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 0.839154839515686,
+				"decoded": 0.8391549596562982,
+				"bound": 0.00007989535726028882,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004533000000000356,
+			"kernel": 0.0057112999999999374
+		},
+		{
+			"name": "blk.17.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 612,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -0.4471435546875,
+				"decoded": -0.44714419171214104,
+				"bound": 0.00009441960317478935,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.014194699999999102,
+			"kernel": 0.006067600000000312
+		},
+		{
+			"name": "blk.17.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 567,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 6.616734504699707,
+				"decoded": 6.616734540089965,
+				"bound": 0.00009150426890651405,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.01421849999999995,
+			"kernel": 0.00576680000000033
+		},
+		{
+			"name": "blk.17.attn_v.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 200,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 4.145783424377441,
+				"decoded": 4.145783652551472,
+				"bound": 0.0000742681350058079,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.004518599999999423,
+			"kernel": 0.005969200000000455
+		},
+		{
+			"name": "blk.18.ffn_down.weight",
+			"format": "Q4_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 907,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9998241293345671,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 6.088586807250977,
+				"decoded": 6.088586528774767,
+				"bound": 0.000587120867093724,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.047527300000000654,
+			"kernel": 0.006374299999999494
+		},
+		{
+			"name": "blk.18.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1617,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -4.445586204528809,
+				"decoded": -4.445587006397545,
+				"bound": 0.00007198876353484629,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.03978399999999965,
+			"kernel": 0.010314100000000508
+		},
+		{
+			"name": "blk.18.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1612,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 3.135256290435791,
+				"decoded": 3.135256444104016,
+				"bound": 0.00008821351094353098,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.03903510000000006,
+			"kernel": 0.006361499999999978
+		},
+		{
+			"name": "blk.18.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 187,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802910363327972,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -1.5610122680664062,
+				"decoded": -1.5610125046223402,
+				"bound": 0.0000888352355345239,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.005633200000000216,
+			"kernel": 0.00622440000000006
+		},
+		{
+			"name": "blk.18.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 669,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 1.869285225868225,
+				"decoded": 1.8692858340218663,
+				"bound": 0.00009325969190378125,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.014929200000000491,
+			"kernel": 0.007858399999999165
+		},
+		{
+			"name": "blk.18.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 546,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 7.101714134216309,
+				"decoded": 7.1017151065170765,
+				"bound": 0.00011623898415843172,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.014934799999999996,
+			"kernel": 0.0057381999999997785
+		},
+		{
+			"name": "blk.18.attn_v.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 188,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -2.5904550552368164,
+				"decoded": -2.590455064550042,
+				"bound": 0.0000810091947195366,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.004644500000000335,
+			"kernel": 0.006287900000000264
+		},
+		{
+			"name": "blk.19.ffn_down.weight",
+			"format": "Q6_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 35,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.996078431372549,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -6.459107875823975,
+				"decoded": -6.459108472126033,
+				"bound": 0.00013152078694215135,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.05928620000000046,
+			"kernel": 0.0062021999999997204
+		},
+		{
+			"name": "blk.19.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1561,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -0.8796765804290771,
+				"decoded": -0.8796767769381404,
+				"bound": 0.00007379914157946312,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.03831620000000021,
+			"kernel": 0.006006999999999607
+		},
+		{
+			"name": "blk.19.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1533,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 2.998382329940796,
+				"decoded": 2.99838232062757,
+				"bound": 0.00008792738658325258,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.037466599999999746,
+			"kernel": 0.005468700000000354
+		},
+		{
+			"name": "blk.19.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 218,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802757223008657,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 6.592127799987793,
+				"decoded": 6.592127779498696,
+				"bound": 0.00009704783681350516,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.0045240999999996345,
+			"kernel": 0.006426400000000285
+		},
+		{
+			"name": "blk.19.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 556,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802910363327972,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 2.2245218753814697,
+				"decoded": 2.2245222236961126,
+				"bound": 0.00010512624563604676,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.013670600000000376,
+			"kernel": 0.0058913000000002285
+		},
+		{
+			"name": "blk.19.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 561,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803213026252776,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 8.716036796569824,
+				"decoded": 8.71603681333363,
+				"bound": 0.00007775007940042843,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.013695200000000114,
+			"kernel": 0.0061212999999997915
+		},
+		{
+			"name": "blk.19.attn_v.weight",
+			"format": "Q8_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 0,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.8828305600193973,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 3.836071252822876,
+				"decoded": 3.8360708660184173,
+				"bound": 0.00009701861768705383,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004434699999999793,
+			"kernel": 0.006089500000000044
+		},
+		{
+			"name": "blk.2.ffn_down.weight",
+			"format": "Q4_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 945,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.999482313742929,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -9.123254776000977,
+				"decoded": -9.12325346494178,
+				"bound": 0.0005897511909820028,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.057326199999999515,
+			"kernel": 0.007690100000000711
+		},
+		{
+			"name": "blk.2.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1659,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 0.03419637680053711,
+				"decoded": 0.034195974469184875,
+				"bound": 0.00009518739001155168,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.03713839999999982,
+			"kernel": 0.005894400000000132
+		},
+		{
+			"name": "blk.2.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1722,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -3.751304864883423,
+				"decoded": -3.7513053100556135,
+				"bound": 0.00009046640216851568,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.037231399999999665,
+			"kernel": 0.005948699999999917
+		},
+		{
+			"name": "blk.2.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 213,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 1.4794124364852905,
+				"decoded": 1.4794128946959972,
+				"bound": 0.00012272727766289378,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004548600000000079,
+			"kernel": 0.006154299999999239
+		},
+		{
+			"name": "blk.2.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 622,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802757223008657,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 3.7710258960723877,
+				"decoded": 3.7710256818681955,
+				"bound": 0.00006297286893228427,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.013669200000000273,
+			"kernel": 0.006052799999999479
+		},
+		{
+			"name": "blk.2.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 586,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -8.920310020446777,
+				"decoded": -8.92031056061387,
+				"bound": 0.00011491059240808194,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.013538300000000163,
+			"kernel": 0.0061730999999999765
+		},
+		{
+			"name": "blk.2.attn_v.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 214,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9799953563583986,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 1.3678611516952515,
+				"decoded": 1.367860903032124,
+				"bound": 0.000053804044349573386,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004524399999999332,
+			"kernel": 0.005769000000000233
+		},
+		{
+			"name": "blk.20.ffn_down.weight",
+			"format": "Q4_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 899,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9996763177700182,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -11.495784759521484,
+				"decoded": -11.495786915351685,
+				"bound": 0.0007049822634911071,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.0473180999999995,
+			"kernel": 0.006837900000000445
+		},
+		{
+			"name": "blk.20.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1609,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -7.6317644119262695,
+				"decoded": -7.6317645804956555,
+				"bound": 0.00010194663149915317,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.0461864000000005,
+			"kernel": 0.007746599999999489
+		},
+		{
+			"name": "blk.20.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1543,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -5.835124969482422,
+				"decoded": -5.8351246528327465,
+				"bound": 0.00009659264316878036,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.037910399999999754,
+			"kernel": 0.005952000000000225
+		},
+		{
+			"name": "blk.20.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 190,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -3.8494629859924316,
+				"decoded": -3.8494626795873046,
+				"bound": 0.000058294186880040185,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004729400000000169,
+			"kernel": 0.006147399999999834
+		},
+		{
+			"name": "blk.20.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 646,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803062292975958,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -0.347659707069397,
+				"decoded": -0.3476602900773287,
+				"bound": 0.00011355298257628744,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.014019600000000536,
+			"kernel": 0.006356599999999162
+		},
+		{
+			"name": "blk.20.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 603,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803213026252776,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 3.955141067504883,
+				"decoded": 3.955141391605139,
+				"bound": 0.0000554594799865851,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.013935600000000704,
+			"kernel": 0.0063988999999992306
+		},
+		{
+			"name": "blk.20.attn_v.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 178,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802447252006712,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 1.9154267311096191,
+				"decoded": 1.9154272507876158,
+				"bound": 0.00010476553737942415,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.0045865999999996345,
+			"kernel": 0.0062516999999998
+		},
+		{
+			"name": "blk.21.ffn_down.weight",
+			"format": "Q6_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 14,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9956645087425392,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -3.8057966232299805,
+				"decoded": -3.8057970976574182,
+				"bound": 0.00012459752203463023,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.05646079999999984,
+			"kernel": 0.006622800000000098
+		},
+		{
+			"name": "blk.21.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1673,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 3.6350488662719727,
+				"decoded": 3.63504933193326,
+				"bound": 0.00008302632368442265,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.04902520000000004,
+			"kernel": 0.008205799999999727
+		},
+		{
+			"name": "blk.21.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1631,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -0.012780427932739258,
+				"decoded": -0.012780427932739258,
+				"bound": 0.00008433503838305104,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.04158839999999964,
+			"kernel": 0.006359600000000683
+		},
+		{
+			"name": "blk.21.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 208,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803213026252776,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -1.571052074432373,
+				"decoded": -1.571051892824471,
+				"bound": 0.00008711478214600071,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.00472400000000016,
+			"kernel": 0.0062361000000000786
+		},
+		{
+			"name": "blk.21.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 623,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 2.933475971221924,
+				"decoded": 2.9334755586460233,
+				"bound": 0.0001013608982362216,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.017680599999999685,
+			"kernel": 0.005775200000000041
+		},
+		{
+			"name": "blk.21.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 591,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803213026252776,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -0.03094482421875,
+				"decoded": -0.03094512317329645,
+				"bound": 0.00009202554696140068,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.01986070000000018,
+			"kernel": 0.006018500000000131
+		},
+		{
+			"name": "blk.21.attn_v.weight",
+			"format": "Q8_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 0,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.8826443948964313,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 0.05886387825012207,
+				"decoded": 0.058864009857643396,
+				"bound": 0.00011205103411997753,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004391999999999826,
+			"kernel": 0.008395400000000336
+		},
+		{
+			"name": "blk.22.ffn_down.weight",
+			"format": "Q4_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 898,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9998122047700758,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -13.062700271606445,
+				"decoded": -13.062700758826535,
+				"bound": 0.0006923416905328004,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.04952399999999943,
+			"kernel": 0.006483100000000377
+		},
+		{
+			"name": "blk.22.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1608,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803213026252776,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -4.671370506286621,
+				"decoded": -4.671370703727007,
+				"bound": 0.00007977641095454373,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.04329079999999976,
+			"kernel": 0.005620899999999892
+		},
+		{
+			"name": "blk.22.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1717,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -9.211342811584473,
+				"decoded": -9.2113419752568,
+				"bound": 0.00010197653131965085,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.037767100000000026,
+			"kernel": 0.005887600000000021
+		},
+		{
+			"name": "blk.22.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 175,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803062292975958,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -2.7867000102996826,
+				"decoded": -2.78669988270849,
+				"bound": 0.00008361819882174975,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004570999999999913,
+			"kernel": 0.00660570000000007
+		},
+		{
+			"name": "blk.22.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 665,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 3.1476688385009766,
+				"decoded": 3.1476685889065266,
+				"bound": 0.00010393352866089011,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.01562960000000021,
+			"kernel": 0.00814810000000034
+		},
+		{
+			"name": "blk.22.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 604,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 11.506633758544922,
+				"decoded": 11.506633863784373,
+				"bound": 0.00009383614943200978,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.02092860000000019,
+			"kernel": 0.005757300000000214
+		},
+		{
+			"name": "blk.22.attn_v.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 192,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802910363327972,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -1.5820443630218506,
+				"decoded": -1.582043569535017,
+				"bound": 0.00011636917008143815,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004545700000000579,
+			"kernel": 0.006466899999999441
+		},
+		{
+			"name": "blk.23.ffn_down.weight",
+			"format": "Q4_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 922,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9997480777918616,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -1.9657893180847168,
+				"decoded": -1.9657884764841516,
+				"bound": 0.0006916958351871552,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.04864699999999993,
+			"kernel": 0.006551100000000588
+		},
+		{
+			"name": "blk.23.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1615,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 3.5325632095336914,
+				"decoded": 3.53256369009614,
+				"bound": 0.00007875211403104275,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.03758179999999993,
+			"kernel": 0.006088900000000649
+		},
+		{
+			"name": "blk.23.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1597,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 5.392457008361816,
+				"decoded": 5.392456964589655,
+				"bound": 0.00009747752980748909,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.039638800000000626,
+			"kernel": 0.006374299999999494
+		},
+		{
+			"name": "blk.23.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 185,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 0.6952827572822571,
+				"decoded": 0.6952826399356127,
+				"bound": 0.00007306120855394214,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.00460989999999947,
+			"kernel": 0.006290000000000873
+		},
+		{
+			"name": "blk.23.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 642,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802910363327972,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 8.821601867675781,
+				"decoded": 8.821602746844292,
+				"bound": 0.00013392722295908074,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.014348200000000361,
+			"kernel": 0.005596400000000358
+		},
+		{
+			"name": "blk.23.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 603,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -8.925663948059082,
+				"decoded": -8.925663304515183,
+				"bound": 0.00006352425967006235,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.01526969999999892,
+			"kernel": 0.005993800000000192
+		},
+		{
+			"name": "blk.23.attn_v.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 156,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803062292975958,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -4.007386207580566,
+				"decoded": -4.007386516779661,
+				"bound": 0.00011949423534604902,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004651599999999235,
+			"kernel": 0.006128000000000611
+		},
+		{
+			"name": "blk.24.ffn_down.weight",
+			"format": "Q6_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 10,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9957060177982451,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 0.5948061943054199,
+				"decoded": 0.5948061469962767,
+				"bound": 0.00012661882193603058,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.057984199999998966,
+			"kernel": 0.008964700000000448
+		},
+		{
+			"name": "blk.24.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1709,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -0.4450477361679077,
+				"decoded": -0.4450478386133909,
+				"bound": 0.00008589336228556701,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.05122539999999935,
+			"kernel": 0.0069238999999997755
+		},
+		{
+			"name": "blk.24.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1763,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 0.33426928520202637,
+				"decoded": 0.3342699706554413,
+				"bound": 0.00010051073664578877,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.04365960000000087,
+			"kernel": 0.009406100000000151
+		},
+		{
+			"name": "blk.24.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 205,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9801650091529438,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -2.6024272441864014,
+				"decoded": -2.602427378296852,
+				"bound": 0.0000694276424081236,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004745100000000093,
+			"kernel": 0.006459600000000136
+		},
+		{
+			"name": "blk.24.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 635,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803062292975958,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 1.5010275840759277,
+				"decoded": 1.501027524471283,
+				"bound": 0.00011149537476319674,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.014311999999999898,
+			"kernel": 0.006047699999999168
+		},
+		{
+			"name": "blk.24.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 597,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -4.558613300323486,
+				"decoded": -4.558613361790776,
+				"bound": 0.00009209531447151678,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.013759500000000117,
+			"kernel": 0.006846299999999246
+		},
+		{
+			"name": "blk.24.attn_v.weight",
+			"format": "Q8_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 0,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.8855420804698222,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -7.359957695007324,
+				"decoded": -7.359958594170166,
+				"bound": 0.00012263567265005174,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004311299999999392,
+			"kernel": 0.0054763000000002645
+		},
+		{
+			"name": "blk.25.ffn_down.weight",
+			"format": "Q4_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 934,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9999464399588643,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 10.790528297424316,
+				"decoded": 10.790527782799836,
+				"bound": 0.0006540842164478381,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.049226300000000264,
+			"kernel": 0.0077682999999997265
+		},
+		{
+			"name": "blk.25.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1753,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803213026252776,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 5.910781383514404,
+				"decoded": 5.910780411213636,
+				"bound": 0.00008572110330817964,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.03758569999999963,
+			"kernel": 0.006524900000000344
+		},
+		{
+			"name": "blk.25.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1824,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -7.003109931945801,
+				"decoded": -7.00311051029712,
+				"bound": 0.00010045149351940804,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.03758249999999862,
+			"kernel": 0.007192000000000916
+		},
+		{
+			"name": "blk.25.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 226,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802447252006712,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -5.4037861824035645,
+				"decoded": -5.403785698115826,
+				"bound": 0.00007905335260693659,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.005786299999999756,
+			"kernel": 0.007391200000000027
+		},
+		{
+			"name": "blk.25.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 637,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -6.476264953613281,
+				"decoded": -6.476265726611018,
+				"bound": 0.00011258570738725976,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.01530370000000039,
+			"kernel": 0.007196899999999004
+		},
+		{
+			"name": "blk.25.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 695,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803062292975958,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -3.9351043701171875,
+				"decoded": -3.935104127973318,
+				"bound": 0.00011119348694557492,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.014178599999999278,
+			"kernel": 0.007661600000001272
+		},
+		{
+			"name": "blk.25.attn_v.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 204,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802757223008657,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -3.8649847507476807,
+				"decoded": -3.8649858701974154,
+				"bound": 0.00012631585216693698,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.008074399999999513,
+			"kernel": 0.010747199999999794
+		},
+		{
+			"name": "blk.26.ffn_down.weight",
+			"format": "Q4_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 943,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9995503891746157,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -2.2662582397460938,
+				"decoded": -2.2662586499616033,
+				"bound": 0.0006651302042725243,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.06359499999999935,
+			"kernel": 0.011487999999999374
+		},
+		{
+			"name": "blk.26.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1647,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -7.680843353271484,
+				"decoded": -7.680843457579613,
+				"bound": 0.00007763135544339008,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.043484699999999064,
+			"kernel": 0.006037000000000262
+		},
+		{
+			"name": "blk.26.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1796,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 9.506096839904785,
+				"decoded": 9.506097361445427,
+				"bound": 0.0000975701652253942,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.037844700000001466,
+			"kernel": 0.010458699999999226
+		},
+		{
+			"name": "blk.26.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 201,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803213026252776,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -8.076519012451172,
+				"decoded": -8.076519461348653,
+				"bound": 0.00006085394802952782,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.004557099999999991,
+			"kernel": 0.006754600000000209
+		},
+		{
+			"name": "blk.26.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 634,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -2.025574207305908,
+				"decoded": -2.02557472884655,
+				"bound": 0.00011840038382078904,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.014250599999999395,
+			"kernel": 0.006204299999999421
+		},
+		{
+			"name": "blk.26.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 597,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802602857489033,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -3.9514970779418945,
+				"decoded": -3.9514972157776356,
+				"bound": 0.0001255087610790302,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.013816800000000512,
+			"kernel": 0.00589639999999963
+		},
+		{
+			"name": "blk.26.attn_v.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 157,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802132260909004,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -6.885492324829102,
+				"decoded": -6.885491669178009,
+				"bound": 0.00014624389619663297,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004789399999999659,
+			"kernel": 0.006190699999999196
+		},
+		{
+			"name": "blk.27.ffn_down.weight",
+			"format": "Q6_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 33,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9958195464450004,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 5.6097002029418945,
+				"decoded": 5.6097001498279555,
+				"bound": 0.0001273779813317807,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.05856530000000021,
+			"kernel": 0.0062927999999992604
+		},
+		{
+			"name": "blk.27.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1716,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 1.1154789924621582,
+				"decoded": 1.1154787745326757,
+				"bound": 0.0000918979850457669,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.039837300000001054,
+			"kernel": 0.022856299999999465
+		},
+		{
+			"name": "blk.27.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1718,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 1.0827579498291016,
+				"decoded": 1.0827575577422976,
+				"bound": 0.00010224832044382016,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.044055699999998976,
+			"kernel": 0.006805599999999685
+		},
+		{
+			"name": "blk.27.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 203,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802447252006712,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -6.158847808837891,
+				"decoded": -6.158847872167826,
+				"bound": 0.00008368784910759404,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.004657599999998638,
+			"kernel": 0.006488100000000486
+		},
+		{
+			"name": "blk.27.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 647,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803062292975958,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -2.4019839763641357,
+				"decoded": -2.401983550749719,
+				"bound": 0.00010232531801695464,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.01421939999999995,
+			"kernel": 0.007340000000000146
+		},
+		{
+			"name": "blk.27.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 648,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803213026252776,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 1.4709992408752441,
+				"decoded": 1.470999543555081,
+				"bound": 0.00007005501798937287,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.014961499999999432,
+			"kernel": 0.006360700000001088
+		},
+		{
+			"name": "blk.27.attn_v.weight",
+			"format": "Q8_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 0,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.883062068606708,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -7.078785419464111,
+				"decoded": -7.078784953613649,
+				"bound": 0.0001232310059916335,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.0055603999999984804,
+			"kernel": 0.007796000000000277
+		},
+		{
+			"name": "blk.28.ffn_down.weight",
+			"format": "Q4_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 923,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.999741351681186,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 1.1751346588134766,
+				"decoded": 1.1751338419960211,
+				"bound": 0.0006327327017293958,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.056083400000001345,
+			"kernel": 0.00796479999999974
+		},
+		{
+			"name": "blk.28.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1746,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 5.394570827484131,
+				"decoded": 5.394571013748646,
+				"bound": 0.00008576871694898706,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.04083970000000045,
+			"kernel": 0.005846799999999348
+		},
+		{
+			"name": "blk.28.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1757,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 6.069692134857178,
+				"decoded": 6.069692078977823,
+				"bound": 0.00010692074560491173,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.03797569999999905,
+			"kernel": 0.007052499999999782
+		},
+		{
+			"name": "blk.28.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 226,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9800819574843035,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -0.20252960920333862,
+				"decoded": -0.20252966787666082,
+				"bound": 0.00007863843162802125,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004574800000000323,
+			"kernel": 0.006581000000000131
+		},
+		{
+			"name": "blk.28.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 640,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802910363327972,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 3.5593838691711426,
+				"decoded": 3.5593831408768892,
+				"bound": 0.00010153005607150551,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.014557799999998679,
+			"kernel": 0.006371699999999691
+		},
+		{
+			"name": "blk.28.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 633,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -0.28271520137786865,
+				"decoded": -0.2827153103426099,
+				"bound": 0.00008933211435578361,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.014757700000000113,
+			"kernel": 0.005668800000001284
+		},
+		{
+			"name": "blk.28.attn_v.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 217,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802910363327972,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 6.656279563903809,
+				"decoded": 6.656280385330319,
+				"bound": 0.00015572382940425684,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.005062300000001414,
+			"kernel": 0.005829699999998411
+		},
+		{
+			"name": "blk.29.ffn_down.weight",
+			"format": "Q4_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 911,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9994007907510831,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -2.5081748962402344,
+				"decoded": -2.508172298941984,
+				"bound": 0.0005815097604913088,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.047990100000000896,
+			"kernel": 0.006988699999999881
+		},
+		{
+			"name": "blk.29.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1667,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 1.7235146760940552,
+				"decoded": 1.7235148716717958,
+				"bound": 0.00007772761255812026,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.03792900000000009,
+			"kernel": 0.0059325000000008
+		},
+		{
+			"name": "blk.29.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1677,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -0.05453836917877197,
+				"decoded": -0.054537853226065636,
+				"bound": 0.00010804949756160621,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.040838699999998423,
+			"kernel": 0.007227100000000064
+		},
+		{
+			"name": "blk.29.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 206,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803062292975958,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -3.1281590461730957,
+				"decoded": -3.1281591467559338,
+				"bound": 0.00006522825556573155,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.0045545000000001895,
+			"kernel": 0.006415100000000166
+		},
+		{
+			"name": "blk.29.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 650,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -13.066391944885254,
+				"decoded": -13.066391626372933,
+				"bound": 0.00011008911007901094,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.013778299999999945,
+			"kernel": 0.005998099999998886
+		},
+		{
+			"name": "blk.29.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 616,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802757223008657,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -4.6801228523254395,
+				"decoded": -4.680122971534729,
+				"bound": 0.00007742871779098104,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.013815399999999499,
+			"kernel": 0.005744999999998981
+		},
+		{
+			"name": "blk.29.attn_v.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 192,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803062292975958,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -1.1011593341827393,
+				"decoded": -1.1011597150936723,
+				"bound": 0.00009608775241952254,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.005620300000000498,
+			"kernel": 0.005595900000000256
+		},
+		{
+			"name": "blk.3.ffn_down.weight",
+			"format": "Q6_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 9,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9955903968642822,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 6.083849906921387,
+				"decoded": 6.083849428051458,
+				"bound": 0.00011549713779736606,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.055042900000000373,
+			"kernel": 0.006050600000000486
+		},
+		{
+			"name": "blk.3.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1772,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 0.4822500944137573,
+				"decoded": 0.4822498355060816,
+				"bound": 0.00009760801251164828,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.03891300000000047,
+			"kernel": 0.006573099999999613
+		},
+		{
+			"name": "blk.3.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1677,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803213026252776,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -0.731269121170044,
+				"decoded": -0.7312692645937204,
+				"bound": 0.00008527317763980618,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.04130340000000069,
+			"kernel": 0.00647729999999865
+		},
+		{
+			"name": "blk.3.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 221,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 2.9961423873901367,
+				"decoded": 2.9961417764425278,
+				"bound": 0.00016282933012896322,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.0046700000000000725,
+			"kernel": 0.006252199999998993
+		},
+		{
+			"name": "blk.3.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 621,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803213026252776,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 3.501116991043091,
+				"decoded": 3.501117712818086,
+				"bound": 0.00007706305413342732,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.013810999999999695,
+			"kernel": 0.006814500000000407
+		},
+		{
+			"name": "blk.3.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 561,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 0.7141914367675781,
+				"decoded": 0.7141920924186707,
+				"bound": 0.00017393326228357938,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.013884899999999107,
+			"kernel": 0.006715500000000247
+		},
+		{
+			"name": "blk.3.attn_v.weight",
+			"format": "Q8_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 0,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.8861366557056447,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -0.17650258541107178,
+				"decoded": -0.1765025642234832,
+				"bound": 0.00007529313326089372,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004947700000000623,
+			"kernel": 0.006535499999999956
+		},
+		{
+			"name": "blk.4.ffn_down.weight",
+			"format": "Q4_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 920,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.999389743626466,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -1.0985493659973145,
+				"decoded": -1.0985486221438485,
+				"bound": 0.0005775025970266632,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.0489963000000007,
+			"kernel": 0.00595339999999851
+		},
+		{
+			"name": "blk.4.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1788,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -2.0459723472595215,
+				"decoded": -2.0459724254906178,
+				"bound": 0.00009863133819757198,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.03875170000000071,
+			"kernel": 0.0064426999999996045
+		},
+		{
+			"name": "blk.4.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1734,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 2.678220748901367,
+				"decoded": 2.6782208122313023,
+				"bound": 0.0000973370175144439,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.03790320000000065,
+			"kernel": 0.005981700000000274
+		},
+		{
+			"name": "blk.4.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 236,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9800988446752289,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -6.645046234130859,
+				"decoded": -6.6450474280864,
+				"bound": 0.00016663078450815554,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004575300000000425,
+			"kernel": 0.006295099999999366
+		},
+		{
+			"name": "blk.4.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 658,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 5.113317489624023,
+				"decoded": 5.113316559232771,
+				"bound": 0.00008452755140852847,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.013906499999999142,
+			"kernel": 0.006210300000000643
+		},
+		{
+			"name": "blk.4.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 636,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 1.0860743522644043,
+				"decoded": 1.0860748160630465,
+				"bound": 0.00013236987532712263,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.013903800000000046,
+			"kernel": 0.006227499999999054
+		},
+		{
+			"name": "blk.4.attn_v.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 190,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9799775900884635,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -3.1626126766204834,
+				"decoded": -3.162612539716065,
+				"bound": 0.00007881300594245671,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004557600000000093,
+			"kernel": 0.006630000000001019
+		},
+		{
+			"name": "blk.5.ffn_down.weight",
+			"format": "Q4_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 903,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9998495551510977,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 3.031876802444458,
+				"decoded": 3.031877569903883,
+				"bound": 0.0005817893303222655,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.056592599999999944,
+			"kernel": 0.007575800000000527
+		},
+		{
+			"name": "blk.5.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1660,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -1.1485919952392578,
+				"decoded": -1.148591567762196,
+				"bound": 0.0001127905029128588,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.03694170000000122,
+			"kernel": 0.006909599999999045
+		},
+		{
+			"name": "blk.5.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1655,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -12.016253471374512,
+				"decoded": -12.016254697926342,
+				"bound": 0.00009495188378231624,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.044435600000000706,
+			"kernel": 0.006942900000000009
+		},
+		{
+			"name": "blk.5.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 192,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802447252006712,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -0.1497352123260498,
+				"decoded": -0.14973529055714607,
+				"bound": 0.00014394852672147392,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.0047599000000009255,
+			"kernel": 0.008685699999999998
+		},
+		{
+			"name": "blk.5.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 596,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 6.159563064575195,
+				"decoded": 6.159562991000712,
+				"bound": 0.00007453367081247072,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.01586360000000059,
+			"kernel": 0.007111300000000483
+		},
+		{
+			"name": "blk.5.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 597,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 1.7385104894638062,
+				"decoded": 1.7385101476684213,
+				"bound": 0.00012218087434331067,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.013828299999999218,
+			"kernel": 0.006951699999999619
+		},
+		{
+			"name": "blk.5.attn_v.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 197,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 2.6390128135681152,
+				"decoded": 2.6390132224187255,
+				"bound": 0.0000796903576231963,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004608599999999569,
+			"kernel": 0.006337100000000646
+		},
+		{
+			"name": "blk.6.ffn_down.weight",
+			"format": "Q6_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 17,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9955168930482623,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -7.212779521942139,
+				"decoded": -7.212779075968417,
+				"bound": 0.00011890326789156505,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.06673149999999987,
+			"kernel": 0.012978399999999965
+		},
+		{
+			"name": "blk.6.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1633,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 0.4476855993270874,
+				"decoded": 0.4476856319233775,
+				"bound": 0.00008956714262933276,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.041256199999999806,
+			"kernel": 0.006070200000000113
+		},
+		{
+			"name": "blk.6.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1652,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -2.097078323364258,
+				"decoded": -2.097078148275614,
+				"bound": 0.0000874827135941294,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.04466380000000027,
+			"kernel": 0.006834899999999834
+		},
+		{
+			"name": "blk.6.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 179,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802910363327972,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 9.019624710083008,
+				"decoded": 9.019625592976809,
+				"bound": 0.00012626528795083676,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.005203400000000329,
+			"kernel": 0.009462700000000041
+		},
+		{
+			"name": "blk.6.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 624,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 0.2713184356689453,
+				"decoded": 0.27131843380630016,
+				"bound": 0.0000746825971357225,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.018611399999999775,
+			"kernel": 0.00564980000000105
+		},
+		{
+			"name": "blk.6.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 623,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802757223008657,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 1.3378551006317139,
+				"decoded": 1.3378550577908754,
+				"bound": 0.00005433743249116246,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.02016769999999997,
+			"kernel": 0.0059488000000001194
+		},
+		{
+			"name": "blk.6.attn_v.weight",
+			"format": "Q8_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 0,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.8860750726780677,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 4.985894203186035,
+				"decoded": 4.9858942218415905,
+				"bound": 0.00008582037405948157,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.004502199999998993,
+			"kernel": 0.006259599999999409
+		},
+		{
+			"name": "blk.7.ffn_down.weight",
+			"format": "Q6_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 22,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9958183409510843,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -0.7047333717346191,
+				"decoded": -0.7047323347292576,
+				"bound": 0.00011691786895348464,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.05727040000000125,
+			"kernel": 0.00640349999999853
+		},
+		{
+			"name": "blk.7.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1751,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 6.578397750854492,
+				"decoded": 6.5783973364159465,
+				"bound": 0.0000934218764397692,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.03779160000000047,
+			"kernel": 0.008753099999999904
+		},
+		{
+			"name": "blk.7.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1701,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 2.455288887023926,
+				"decoded": 2.455289057455957,
+				"bound": 0.00009108545739785657,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.03982639999999992,
+			"kernel": 0.005783400000000256
+		},
+		{
+			"name": "blk.7.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 200,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802602857489033,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 0.12131774425506592,
+				"decoded": 0.12131755985319614,
+				"bound": 0.00008926583762498971,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004518200000000434,
+			"kernel": 0.00605869999999959
+		},
+		{
+			"name": "blk.7.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 592,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803062292975958,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -0.7734148502349854,
+				"decoded": -0.7734148111194372,
+				"bound": 0.00007811803488608262,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.013667600000000675,
+			"kernel": 0.0062392999999992755
+		},
+		{
+			"name": "blk.7.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 611,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 6.216552257537842,
+				"decoded": 6.216552114114165,
+				"bound": 0.00010024021409250577,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.013931800000000294,
+			"kernel": 0.006318799999999101
+		},
+		{
+			"name": "blk.7.attn_v.weight",
+			"format": "Q8_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 0,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.8833209501221558,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 0.0077173709869384766,
+				"decoded": 0.007717836313531734,
+				"bound": 0.00010607558114140211,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.00432510000000002,
+			"kernel": 0.005663799999998446
+		},
+		{
+			"name": "blk.8.ffn_down.weight",
+			"format": "Q6_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 14,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9956695563996643,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -7.899041652679443,
+				"decoded": -7.899042150331493,
+				"bound": 0.00011565489970093135,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.05631400000000031,
+			"kernel": 0.006510000000000218
+		},
+		{
+			"name": "blk.8.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1645,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": -0.8379833698272705,
+				"decoded": -0.8379832748323679,
+				"bound": 0.00008904244122582833,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.038110599999999974,
+			"kernel": 0.005570200000000114
+		},
+		{
+			"name": "blk.8.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1678,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 1.7546188831329346,
+				"decoded": 1.7546186968684196,
+				"bound": 0.00009001412481812766,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.040458599999999935,
+			"kernel": 0.006693699999999808
+		},
+		{
+			"name": "blk.8.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 213,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802910363327972,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 15.951560974121094,
+				"decoded": 15.951561900787055,
+				"bound": 0.00013503605022787538,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.0045804000000007365,
+			"kernel": 0.006451900000000023
+		},
+		{
+			"name": "blk.8.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 655,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803213026252776,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 3.5890700817108154,
+				"decoded": 3.589069348759949,
+				"bound": 0.00008550778647404811,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.014234200000000783,
+			"kernel": 0.005545599999999468
+		},
+		{
+			"name": "blk.8.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 587,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 4.891674995422363,
+				"decoded": 4.891675589606166,
+				"bound": 0.0001252825011079827,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.019426300000000993,
+			"kernel": 0.0068328000000001336
+		},
+		{
+			"name": "blk.8.attn_v.weight",
+			"format": "Q8_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 0,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.8853686943699446,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -4.890519142150879,
+				"decoded": -4.890519592387136,
+				"bound": 0.00009097682352497859,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004380499999999302,
+			"kernel": 0.006006199999999808
+		},
+		{
+			"name": "blk.9.ffn_down.weight",
+			"format": "Q6_K",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 19,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9957847441077708,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -7.612523555755615,
+				"decoded": -7.612522757413531,
+				"bound": 0.0001152219293801965,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.05626679999999942,
+			"kernel": 0.015792400000000272
+		},
+		{
+			"name": "blk.9.ffn_gate.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1693,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 3.879028797149658,
+				"decoded": 3.87902944535017,
+				"bound": 0.00008574633268739536,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.03866889999999876,
+			"kernel": 0.008189400000001115
+		},
+		{
+			"name": "blk.9.ffn_up.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 884736,
+				"checked": 884736,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 1727,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803362577234255,
+				"strays": 0
+			},
+			"row": 768,
+			"product": {
+				"kernel": 6.885734558105469,
+				"decoded": 6.885734144598246,
+				"bound": 0.00008553604081631612,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.039623099999998884,
+			"kernel": 0.009449300000000221
+		},
+		{
+			"name": "blk.9.attn_k.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 157,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803510959776278,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": 3.2010505199432373,
+				"decoded": 3.201050130650401,
+				"bound": 0.00011545312132465495,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.004894800000000032,
+			"kernel": 0.005798500000000786
+		},
+		{
+			"name": "blk.9.attn_output.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 682,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9802757223008657,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": -2.786670207977295,
+				"decoded": -2.7866698559373617,
+				"bound": 0.00009170753459625192,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.018460999999999332,
+			"kernel": 0.006800800000000891
+		},
+		{
+			"name": "blk.9.attn_q.weight",
+			"format": "Q5_0",
+			"tally": {
+				"elements": 331776,
+				"checked": 331776,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 577,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.9803213026252776,
+				"strays": 0
+			},
+			"row": 288,
+			"product": {
+				"kernel": 6.380453109741211,
+				"decoded": 6.380452239885926,
+				"bound": 0.00009365223362088975,
+				"exact": false,
+				"passed": true
+			},
+			"rule": 0.013662299999999959,
+			"kernel": 0.006962600000000748
+		},
+		{
+			"name": "blk.9.attn_v.weight",
+			"format": "Q8_0",
+			"tally": {
+				"elements": 110592,
+				"checked": 110592,
+				"zero": 0,
+				"uneven": 0,
+				"ends": 0,
+				"failed": 0,
+				"blocks": [],
+				"ratio": 0.8855570732086697,
+				"strays": 0
+			},
+			"row": 96,
+			"product": {
+				"kernel": -1.7368568181991577,
+				"decoded": -1.7368568085075822,
+				"bound": 0.00007737622177693538,
+				"exact": true,
+				"passed": true
+			},
+			"rule": 0.005542900000000373,
+			"kernel": 0.006704899999998816
+		}
+	]
+}
