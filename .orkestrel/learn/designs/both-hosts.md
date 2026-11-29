@@ -248,14 +248,14 @@ tickets queue one at a time, after step 1's closing gate leaves the lane.
 
 | Unit | Role | Holds | Hours | After | Closes |
 | --- | --- | --- | --- | --- | --- |
-| `s2-types` | `opus` | the seam's types; the device, served, cached, progress, and pool types; the name table; the four declared packages | 2 | `s2-adapter`, `s2-seam`, `s2-unpack` | none |
+| `s2-types` | `opus` | the seam's operation mapping (F1); the seam's types; the device, served, cached, and progress types; the name table; the four packages declared by the Orchestrator | 2 | `s2-adapter`, `s2-seam`, `s2-unpack` | none |
 | `s2-forward` | `opus` | `Backbone.ts` and the mixers behind the seam, as the CPU half; sole writer of `Backbone.ts` until it lands | 2 | `s2-types` | 1 |
 | `s2-wgsl` | `opus` | the shader texts and pass planner: each kernel alone on a hand tensor, then the Llama blocks, then the delta blocks; the binding split | 3 to 4 | `s2-types` | 2 |
 | `s2-bf16` | `builder` | BF16 resident on the CPU | 1 | `s2-types` | 9 (CPU) |
 | `s2-encoder` | `opus` | `s2-tile`'s pass promoted into the encoder | 1.5 | `s2-types`, `s2-tile` | 8 |
 | `s2-serve` | `builder` | the range handler | 1 | `s2-types` | 10 |
 | `s2-cache` | `opus` | the cached source and the progress events | 2 | `s2-types`, `s2-store` | 11, 12 |
-| `s2-pool` | `opus` | the pool of backbones on provider and judge | 1.5 | `s2-types` | 13 |
+| `s2-pool` | `opus` | the pool's own types and the pool of backbones on provider and judge, after `s2-baseline`'s pool ticket reads whether two backbones on one calling thread run side by side | 1.5 | `s2-types`, `s2-baseline` | 13 |
 | `s2-rounding` | `opus` | the fidelity reading as a tracked test, the AVX2 verdict, the zero-byte reader | 1.5 | `s2-yield` | 15 to 17 |
 | `s2-cpu-speed` | `opus` | the one tuning unit: the draft's prompt in one forward, and only the candidates `s2-baseline` ranks, each confirmed by a probe on both arms; runs beside `s2-wgsl` (F2) | 2 to 3 | `s2-forward`, `s2-baseline` | 5 to 7 |
 | `s2-gpu` | `opus` | the graphics half of the seam, against the tuned seam (F2), its files under `src/browser` alone; tiny files, then 0.8B on the control subset, the file brought into the page by range through `s2-serve`'s handler, its route named in the brief (F6) | 2.75 | `s2-cpu-speed`, `s2-wgsl`, `s2-serve` | 3, 9 (graphics) |
