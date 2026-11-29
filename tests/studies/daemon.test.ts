@@ -1,5 +1,5 @@
 import { instanceOf, isNumber, recordOf } from '@orkestrel/contract'
-import { inspectProcess } from '@orkestrel/process/server'
+import { executeSync, inspectProcess } from '@orkestrel/process/server'
 import { createRecorder, waitForCondition } from '@orkestrel/test'
 import { createScratch, destroyScratch } from '@orkestrel/test/server'
 import { ChildProcess, spawn } from 'node:child_process'
@@ -10,6 +10,8 @@ import {
 	mkdirSync,
 	readFileSync,
 	renameSync,
+	statSync,
+	truncateSync,
 	writeFileSync,
 } from 'node:fs'
 import { extname, join } from 'node:path'
@@ -66,6 +68,61 @@ describe('StudyGenerationDaemon', () => {
 			url: `http://127.0.0.1:${port}`,
 			store,
 			workspace: scratch.path,
+		})
+		await expect(daemon.prepare([{ name: model.name, file }])).rejects.toThrow(
+			'/api/create answered 500',
+		)
+		expect(await readStudyPort(port)).toBe(true)
+	}, 120_000)
+
+	it('uploads a file past 4 GiB as the body at its whole size', async () => {
+		const port = await readStudyFreePort()
+		const file = join(scratch.path, 'large.gguf')
+		const size = 2 ** 32 + 2 ** 20
+		writeFileSync(file, '')
+		// NTFS allocates a truncated file's whole length unless `fsutil` flags it sparse first. The
+		// block count asserts the result, and no POSIX host has run this case yet.
+		executeSync({ file: 'fsutil', arguments: ['sparse', 'setflag', file] }, { strict: false })
+		truncateSync(file, size)
+		expect(statSync(file).blocks * 512).toBeLessThan(2 ** 20)
+		// The child refuses the blob with the length declared and the bytes received: at once for a
+		// length other than the file's, so a short upload cannot stall the case.
+		const daemon = new StudyGenerationDaemon({
+			executable: process.execPath,
+			arguments: [
+				'-e',
+				"const [port, size] = process.argv.slice(1); require('node:http').createServer((request, response) => { const declared = Number(request.headers['content-length']); const chunks = []; const refuse = () => response.writeHead(500).end(JSON.stringify({ declared, received: chunks.reduce((total, length) => total + length, 0) })); if (declared !== Number(size)) return refuse(); request.on('data', (chunk) => chunks.push(chunk.length)).on('end', refuse) }).listen(Number(port), '127.0.0.1', () => process.stderr.write(`Listening on 127.0.0.1:${port} (version 0.40.16)\\n`))",
+				String(port),
+				String(size),
+			],
+			url: `http://127.0.0.1:${port}`,
+			store,
+			workspace: scratch.path,
+		})
+		await expect(daemon.prepare([{ name: model.name, file }])).rejects.toThrow(
+			`answered 500: {"declared":${size},"received":${size}}`,
+		)
+		expect(await readStudyPort(port)).toBe(true)
+	}, 120_000)
+
+	it('settles an upload on a reply that arrives before the body is read', async () => {
+		const port = await readStudyFreePort()
+		const file = join(scratch.path, 'held.gguf')
+		writeFileSync(file, '')
+		truncateSync(file, 2 ** 26)
+		// The child replies 200 to the blob, takes no more of its body than one buffer, and keeps the
+		// connection open, so a daemon that waits to send the whole body meets its signal.
+		const daemon = new StudyGenerationDaemon({
+			executable: process.execPath,
+			arguments: [
+				'-e',
+				"const server = require('node:http').createServer((request, response) => { if (!request.url.startsWith('/api/blobs/')) return response.writeHead(500).end('planted refusal'); request.read(0); response.writeHead(200).end() }); server.keepAliveTimeout = 0; server.listen(Number(process.argv[1]), '127.0.0.1', () => process.stderr.write(`Listening on 127.0.0.1:${process.argv[1]} (version 0.40.16)\\n`))",
+				String(port),
+			],
+			url: `http://127.0.0.1:${port}`,
+			store,
+			workspace: scratch.path,
+			signal: AbortSignal.timeout(30_000),
 		})
 		await expect(daemon.prepare([{ name: model.name, file }])).rejects.toThrow(
 			'/api/create answered 500',

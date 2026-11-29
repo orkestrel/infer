@@ -1,4 +1,5 @@
 import type { ChildProcess } from 'node:child_process'
+import type { IncomingMessage } from 'node:http'
 import type {
 	OllamaDaemonIdentity,
 	OllamaDaemonInterface,
@@ -21,9 +22,13 @@ import { isExited, killTree } from '@orkestrel/process/server'
 import { StudyError } from '@orkestrel/study'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, openAsBlob, readFileSync, realpathSync } from 'node:fs'
+import { createReadStream, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
+import { stat } from 'node:fs/promises'
+import { request } from 'node:http'
 import { basename, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
+import { text } from 'node:stream/consumers'
+import { pipeline } from 'node:stream/promises'
 import {
 	STUDY_GENERATION_DEVICES,
 	STUDY_GENERATION_TEMPLATE,
@@ -43,9 +48,10 @@ import {
  * `prepare` creates the store, starts a short-lived `ollama serve` over it, uploads each GGUF file
  * (a model file, and its projector and draft where it has them) as the blob its SHA-256 names,
  * creates a model from them, reads the model's inventory digest, and stops that daemon by its
- * recorded process tree. Each file is read from disk as it is sent, so a file past 2 GiB loads. The
- * model's template is the raw prompt, and it takes the source's renderer and parser where the source
- * names them. `start` runs the installed `OllamaDaemon` over the store with `CUDA_VISIBLE_DEVICES`
+ * recorded process tree. Each file is streamed from disk as its upload's body, under its size as the
+ * `Content-Length`, so a file past 4 GiB uploads whole. The model's template is the raw prompt, and
+ * it takes the source's renderer and parser where the source names them. `start` runs the installed
+ * `OllamaDaemon` over the store with `CUDA_VISIBLE_DEVICES`
  * and `GGML_VK_VISIBLE_DEVICES` set to `-1`, loads each model with a one-token reply, and refuses
  * unless `/api/ps` reports every loaded model at `size_vram` 0; `stop` stops that daemon by its
  * process tree. The origin must be a dedicated loopback origin on a port other than 11434. On
@@ -261,11 +267,11 @@ export class StudyGenerationDaemon {
 		return { name: source.name, digest: entry.digest, blob }
 	}
 
-	// Uploads a file as the blob its SHA-256 names, read from disk as it is sent; returns the digest.
+	// Uploads a file as the blob its SHA-256 names; returns the digest.
 	async #upload(file: string): Promise<string> {
 		const path = resolve(file)
 		const digest = await computeStudyFileDigest(path)
-		await this.#send(`/api/blobs/sha256:${digest}`, await openAsBlob(path))
+		await this.#send(`/api/blobs/sha256:${digest}`, { file: path })
 		return digest
 	}
 
@@ -275,19 +281,44 @@ export class StudyGenerationDaemon {
 	}
 
 	// Sends one request to the dedicated origin under the preparation's deadline and returns its text.
-	async #send(path: string, body?: string | Blob): Promise<string> {
-		const response = await fetch(new URL(path, this.#options.url), {
-			method: body === undefined ? 'GET' : 'POST',
-			...(body === undefined ? {} : { body }),
-			signal: AbortSignal.any([
-				AbortSignal.timeout(STUDY_GENERATION_TIMEOUT),
-				...(this.#options.signal === undefined ? [] : [this.#options.signal]),
-			]),
-		})
-		const text = await response.text()
+	async #send(path: string, body?: string | { readonly file: string }): Promise<string> {
+		const url = new URL(path, this.#options.url)
+		const signal = AbortSignal.any([
+			AbortSignal.timeout(STUDY_GENERATION_TIMEOUT),
+			...(this.#options.signal === undefined ? [] : [this.#options.signal]),
+		])
+		const response =
+			typeof body === 'object'
+				? await this.#stream(url, body.file, signal)
+				: await fetch(url, {
+						method: body === undefined ? 'GET' : 'POST',
+						...(body === undefined ? {} : { body }),
+						signal,
+					})
+		const reply = await response.text()
 		if (!response.ok)
-			throw new StudyError('FAULT', `${path} answered ${response.status}: ${text.slice(0, 400)}`)
-		return text
+			throw new StudyError('FAULT', `${path} answered ${response.status}: ${reply.slice(0, 400)}`)
+		return reply
+	}
+
+	// Posts a file as one request's body, streamed from disk under the size `stat` reads as its length.
+	async #stream(url: URL, file: string, signal: AbortSignal): Promise<Response> {
+		const { size } = await stat(file)
+		const upload = request(url, { method: 'POST', headers: { 'content-length': size }, signal })
+		const replied = new Promise<IncomingMessage>((done, fail) => {
+			upload.once('response', done)
+			// Stays attached, because a send that fails after the reply raises the request's error too.
+			upload.on('error', fail)
+		})
+		// The reply alone settles the request, because a daemon can reply before it reads the whole body.
+		const sent = Promise.allSettled([pipeline(createReadStream(file), upload)])
+		try {
+			const reply = await replied
+			return new Response(await text(reply), { status: reply.statusCode ?? 502 })
+		} finally {
+			upload.destroy()
+			await sent
+		}
 	}
 
 	// Stops the preparation daemon by its process tree and waits for its exit, within one bound.
