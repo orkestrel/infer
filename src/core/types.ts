@@ -1,10 +1,13 @@
 import type { Message, ProviderDelta, ProviderRequest, ProviderResult } from '@orkestrel/agent'
+import type { EmitterErrorHandler, EmitterHooks, EmitterInterface } from '@orkestrel/emitter'
 import type {
 	ACTIVATION_FORMATS,
 	ARCHITECTURE_FAMILIES,
+	DEVICE_REFUSALS,
 	GGUF_ENCODINGS,
 	GGUF_FORMATS,
 	LEARN_ERROR_CODES,
+	PASS_PROGRAMS,
 	SAFETENSORS_FORMATS,
 } from './constants.js'
 
@@ -2181,6 +2184,13 @@ export interface Projector {
  * defines. If `tied` is `true`, the base's output projection is its embedding; if `false`, the base
  * stores its own, which `predict` refuses. `createBackbone` derives each of them from the base file.
  *
+ * `forward` is the forward seam every `embed`, `predict`, and `verify` runs through, which the
+ * backbone then owns and destroys before the executor. Default: the CPU half over `context`,
+ * `weights`, and `executor`. A forward that leaves `verify` out runs no rounds, so the backbone's
+ * `verify` and a generation with a drafter then reject with the `UNSUPPORTED` code. `on` wires the
+ * initial listeners of the backbone's `BackboneEventMap`, and `error` receives a listener's throw,
+ * as `@orkestrel/emitter`'s `EmitterOptions` states.
+ *
  * @example
  * ```ts
  * const options: BackboneOptions = { context, weights, executor, digest, tokenizer, tied: true }
@@ -2199,6 +2209,12 @@ export interface BackboneOptions {
 	readonly tokenizer: TokenizerInterface
 	/** If `true`, the base's output projection is its embedding; if `false`, the base stores its own. */
 	readonly tied: boolean
+	/** Holds the forward seam the backbone runs its forwards through, which the backbone owns. */
+	readonly forward?: ForwardInterface
+	/** Holds the initial listeners of the backbone's events. */
+	readonly on?: EmitterHooks<BackboneEventMap>
+	/** Holds the handler a throwing listener's error is routed to. */
+	readonly error?: EmitterErrorHandler
 }
 
 /**
@@ -2214,6 +2230,12 @@ export interface BackboneOptions {
  * one forward reads: one `embed`'s state, one `predict`'s sequence, and one generation's prompt and
  * drawn tokens together. It sizes the memory. Default: 128. `signal` cancels the load.
  *
+ * `forward` creates the forward seam the loaded backbone runs through, over the context and the
+ * weights the load lays out, once the executor has started. Default: the CPU half over them and
+ * `executor`. `on` wires the initial listeners of `BackboneEventMap`: the load's `load` events reach
+ * these hooks alone, since they fire before the backbone exists, and the backbone's later events
+ * reach them too. `error` receives a listener's throw.
+ *
  * @example
  * ```ts
  * const input: BackboneInput = { executor: createSerialExecutor(), strict: true, limit: 128 }
@@ -2228,6 +2250,12 @@ export interface BackboneInput {
 	readonly limit?: number
 	/** Cancels the load. */
 	readonly signal?: AbortSignal
+	/** Holds the function that creates the loaded backbone's forward seam. */
+	readonly forward?: ForwardFunction
+	/** Holds the initial listeners of the load's and the backbone's events. */
+	readonly on?: EmitterHooks<BackboneEventMap>
+	/** Holds the handler a throwing listener's error is routed to. */
+	readonly error?: EmitterErrorHandler
 }
 
 /**
@@ -2266,6 +2294,9 @@ export interface BackboneInput {
  * convolution and delta rule over the kept rows alone, rather than running from position 0. An
  * implementation that runs no rounds leaves `verify` out.
  *
+ * `emitter` carries the `BackboneEventMap` events a backbone emits after its creation: one `token`
+ * per token a generation yields. An implementation that emits no events leaves it out.
+ *
  * @example
  * ```ts
  * const feature = await backbone.embed(backbone.tokenizer.encode('Refund my order'), 18)
@@ -2287,6 +2318,8 @@ export interface BackboneInterface {
 	 * one per token of each image's grid.
 	 */
 	readonly limit: number
+	/** Holds the emitter of the backbone's events, where the implementation emits them. */
+	readonly emitter?: EmitterInterface<BackboneEventMap>
 	/**
 	 * Embeds one state at a feature depth.
 	 *
@@ -2632,6 +2665,517 @@ export interface ForwardResult {
 	readonly states: readonly Float32Array[]
 	/** Holds each checked position's next-token logits, in order. */
 	readonly logits: readonly Float32Array[]
+}
+
+/**
+ * Describes one `embed` forward: a state's tokens run cold from position 0 through its first
+ * `depth` blocks, then pooled.
+ *
+ * @remarks
+ * The forward writes each token's embedding row into the residual rows, runs the first `depth`
+ * blocks, clearing each before it runs, applies the final normalization to each token's row, and
+ * averages them, each element rounded to single precision first. `check` throws when the call must
+ * stop, with the `ABORT` or the `DESTROYED` code; `ForwardInterface` states where each half calls
+ * it. The backbone admits `tokens` and `depth` before the command reaches the seam.
+ *
+ * @example
+ * ```ts
+ * const command: EmbedCommand = { tokens: [1, 2, 3], depth: 12, check: () => checkSignal(signal, 'The forward') }
+ * ```
+ */
+export interface EmbedCommand {
+	/** Holds the state's token ids, from 1 to the context's `limit` of them. */
+	readonly tokens: readonly number[]
+	/** Holds the number of decoder blocks to run, from 1 to `architecture.layers`. */
+	readonly depth: number
+	/** Throws when the forward must stop: the caller's abort and destroy check. */
+	readonly check: () => void
+}
+
+/**
+ * Describes one `predict` forward: a sequence's rows from cache row `past` on, run through every
+ * block, the last row projected into the next-token logits.
+ *
+ * @remarks
+ * `sequence` is the whole sequence, whose rows before `past` the blocks' caches already hold. The
+ * forward writes each entry's rows from `past` on into the residual rows, each token id's embedding
+ * row and each image's rows, turns each by its `RotaryPosition`, runs every block, clearing each
+ * first when `past` is 0, final-normalizes the last row, and multiplies it by the tied embedding.
+ * The backbone chooses `past` from the cached list it keeps and admits the sequence first. `check`
+ * is as `EmbedCommand` states.
+ *
+ * @example
+ * ```ts
+ * const command: PredictCommand = { sequence: tokens, past: 12, check: () => checkSignal(signal, 'The forward') }
+ * ```
+ */
+export interface PredictCommand {
+	/** Holds the whole sequence's token ids and image embeddings. */
+	readonly sequence: readonly SequenceEntry[]
+	/** Holds the number of cache rows the blocks already hold of the sequence. */
+	readonly past: number
+	/** Throws when the forward must stop: the caller's abort and destroy check. */
+	readonly check: () => void
+}
+
+/**
+ * Describes one `verify` round: a sequence's rows from `past` to before its last `count`, run as
+ * `predict` runs them, then its last `count` rows in one forward that keeps them for a later
+ * `restore`.
+ *
+ * @remarks
+ * On a base with delta blocks the round copies every delta block's window and matrices after the
+ * rows before the last `count`, into the result's `state`, and keeps the last `count` rows'
+ * projection rows in the `RoundLayout` region. It final-normalizes each of the last `count` rows
+ * and projects each into its logits. `count` runs from 1 to `ROUND_ROWS`, and the last `count`
+ * entries are token ids; the backbone admits both first.
+ *
+ * @example
+ * ```ts
+ * const command: RoundCommand = { sequence: [...tokens, ...proposals], past: 12, count: 3, check }
+ * ```
+ */
+export interface RoundCommand extends PredictCommand {
+	/** Holds the number of rows at the end of the sequence the round checks. */
+	readonly count: number
+}
+
+/**
+ * Carries what one `verify` round reads at each checked row, and the delta blocks' state before
+ * those rows.
+ *
+ * @remarks
+ * `states` and `logits` are as `ForwardResult` holds them. `state` holds every delta block's window
+ * and matrices after the rows before the checked ones, which a later `restore` writes back; it is
+ * absent on a base of attention blocks alone, whose caches need no copy.
+ *
+ * @example
+ * ```ts
+ * result.state?.past === rows - command.count // true, on a base with delta blocks
+ * ```
+ */
+export interface RoundResult extends ForwardResult {
+	/** Holds the delta blocks' state before the checked rows, where the base has delta blocks. */
+	readonly state?: DeltaState
+}
+
+/**
+ * Describes one `restore`: a round's delta state written back, then the first `count` rows that
+ * round kept rerun through every delta block.
+ *
+ * @remarks
+ * After a `restore`, every delta block holds what a forward over the rows up to `state.past` plus
+ * `count` leaves. `count` runs from 0 to the round's `count`. The backbone decides when a sequence
+ * leaves its cached list inside a round's rows and how many of them it keeps.
+ *
+ * @example
+ * ```ts
+ * const command: RestoreCommand = { state, count: kept - state.past }
+ * ```
+ */
+export interface RestoreCommand {
+	/** Holds the delta state the last round copied. */
+	readonly state: DeltaState
+	/** Holds the number of the round's kept rows to rerun. */
+	readonly count: number
+}
+
+/**
+ * Runs a backbone's whole forward pass behind one asynchronous seam: the embedding rows, every
+ * block, the final normalization, and the readout, and a round's state save and restore.
+ *
+ * @remarks
+ * The forward seam. A backbone keeps above it the call queue, the cached list, the rewind decision,
+ * and the generation's accept, step, walk, settle, and draw, and sends each forward through it as
+ * one command. The CPU half runs the forward over the kernel memory with the mixers and the
+ * executor, its strict bits equal to the forward it replaces. The graphics half runs it on a
+ * graphics device with one submission and one readback per command, and no graphics claim is a bit
+ * claim.
+ *
+ * Each command's `check` throws to stop the forward. The CPU half yields to the host before each
+ * block after the first and calls `check` then, so an abort or a `destroy` rejects at the next
+ * block, and no check follows the last block's. The graphics half cannot stop inside one
+ * submission: it calls `check` before it submits and after it reads back, so an abort during the
+ * submission rejects once the readback ends.
+ *
+ * `verify` and `restore` run a verification round and return the delta blocks to its kept rows.
+ * An implementation that runs no rounds, the graphics half, leaves both out. Each command's array
+ * results are fresh arrays the caller owns. `destroy` releases what the forward holds; a later
+ * command rejects with the `DESTROYED` code.
+ *
+ * @example
+ * ```ts
+ * const logits = await forward.predict({ sequence: tokens, past: 0, check: () => undefined })
+ * logits.length === architecture.vocabulary // true
+ * ```
+ */
+export interface ForwardInterface {
+	/**
+	 * Runs a state cold through its first `depth` blocks and pools its final-normalized rows.
+	 *
+	 * @param command - The state's tokens, the depth, and the stop check
+	 * @returns A fresh feature of `architecture.dimension` elements
+	 */
+	embed(command: EmbedCommand): Promise<Float32Array<ArrayBuffer>>
+	/**
+	 * Runs a sequence's rows from `past` on through every block and projects its last row.
+	 *
+	 * @param command - The sequence, the rows its caches hold, and the stop check
+	 * @returns A fresh array of `architecture.vocabulary` logits
+	 */
+	predict(command: PredictCommand): Promise<Float32Array<ArrayBuffer>>
+	/**
+	 * Runs a verification round over a sequence's last `count` rows.
+	 *
+	 * @param command - The sequence, the rows its caches hold, the rows to check, and the stop check
+	 * @returns Each checked row's final state and logits, and the delta state before them
+	 *
+	 * @example
+	 * ```ts
+	 * const round = await forward.verify?.({ sequence: [...tokens, ...proposals], past, count: 3, check })
+	 * round?.logits.length // 3
+	 * ```
+	 */
+	verify?(command: RoundCommand): Promise<RoundResult>
+	/**
+	 * Writes a round's delta state back and reruns the first `count` of its kept rows.
+	 *
+	 * @param command - The round's delta state and the number of kept rows to rerun
+	 *
+	 * @example
+	 * ```ts
+	 * await forward.restore?.({ state, count: 1 }) // the delta blocks hold the round's first kept row
+	 * ```
+	 */
+	restore?(command: RestoreCommand): Promise<void>
+	/** Releases what the forward holds; a second call does nothing. */
+	destroy(): Promise<void>
+}
+
+/**
+ * Carries what every forward seam runs over: the context whose memory holds the base's weights,
+ * and where they sit in it.
+ *
+ * @remarks
+ * `context` is the context the backbone's executor started on, and `weights` locates the base's
+ * weights in its memory, as `BackboneOptions` holds both. The graphics half reads the weights' bytes
+ * from that memory.
+ *
+ * @example
+ * ```ts
+ * const options: ForwardOptions = { context, weights }
+ * ```
+ */
+export interface ForwardOptions {
+	/** Holds the context the executor started on. */
+	readonly context: ExecutorContext
+	/** Holds where the base's weights sit in the context's memory. */
+	readonly weights: WeightLayout
+}
+
+/**
+ * Configures the CPU half of the forward seam: the context, the weights, and the started executor
+ * its mixers run over.
+ *
+ * @remarks
+ * `executor` is the started executor, which the backbone owns and destroys; the CPU half runs its
+ * multiplies, attention passes, gates, convolutions, and delta rules through it.
+ *
+ * @example
+ * ```ts
+ * const options: KernelForwardOptions = { context, weights, executor }
+ * ```
+ */
+export interface KernelForwardOptions extends ForwardOptions {
+	/** Holds the started executor, which the backbone owns. */
+	readonly executor: ExecutorInterface
+}
+
+/**
+ * Creates a forward seam over a loaded base's context and weights.
+ *
+ * @remarks
+ * `createBackbone` calls it once its executor has started, and the backbone then owns the forward.
+ * `signal` cancels the creation; it then rejects with the `ABORT` code.
+ *
+ * @example
+ * ```ts
+ * const input: BackboneInput = { executor: createSerialExecutor(), forward }
+ * ```
+ */
+export type ForwardFunction = (
+	options: ForwardOptions,
+	signal?: AbortSignal,
+) => Promise<ForwardInterface>
+
+/**
+ * Names the events a backbone and its load emit, each to its listener's arguments.
+ *
+ * @remarks
+ * `load` reports the bytes of the base file read so far and the file's size: its `bytes` never
+ * decrease, and it reports `bytes` equal to `size` exactly once, last. `token` reports each token a
+ * generation yields, once per token, before the generator yields it. A throwing listener never
+ * stops the work; its error reaches the `error` handler.
+ *
+ * @example
+ * ```ts
+ * const on: EmitterHooks<BackboneEventMap> = { load: (bytes, size) => render(bytes / size) }
+ * ```
+ */
+export type BackboneEventMap = {
+	readonly load: readonly [bytes: number, size: number]
+	readonly token: readonly [token: number]
+}
+
+/**
+ * Names a program a graphics forward's compute pass runs, one of the `PASS_PROGRAMS` members.
+ *
+ * @remarks
+ * Each program mirrors one step of the CPU forward: `embed` the embedding row write, `normalize`
+ * the RMS normalization with a gain, `multiply` a matrix multiply in its weight's format, `sigmoid`
+ * a gate or a beta replaced by its sigmoid, `rotate` the rotary turn, `copy` a row copy, `attend`
+ * the causal attention pass, `scale` the gated attention output, `add` the residual sum, `gate` the
+ * SwiGLU gate, `convolve` a delta block's convolution, `unit` the unit-length query and key heads,
+ * `decay` an alpha replaced by its decay, `recur` the gated delta rule, and `pool` the mean of the
+ * final-normalized rows.
+ *
+ * @example
+ * ```ts
+ * const program: PassProgram = 'multiply'
+ * ```
+ */
+export type PassProgram = (typeof PASS_PROGRAMS)[number]
+
+/**
+ * Locates one storage binding of a compute pass: a byte window of one device buffer.
+ *
+ * @remarks
+ * `buffer` indexes the plan's `buffers`, and `offset` and `size` count bytes in it. `offset` is a
+ * multiple of the limits' `alignment`, and `size` is at most their `binding`. A matrix whose bytes
+ * pass `binding` splits by runs of whole rows across several bindings.
+ *
+ * @example
+ * ```ts
+ * const binding: PassBinding = { buffer: 0, offset: 1_048_576, size: 270_172_160 }
+ * ```
+ */
+export interface PassBinding {
+	/** Holds the index of the device buffer the binding reads or writes. */
+	readonly buffer: number
+	/** Holds the byte offset of the binding's window in the buffer. */
+	readonly offset: number
+	/** Holds the byte length of the binding's window. */
+	readonly size: number
+}
+
+/**
+ * Describes one compute pass a graphics forward dispatches: its program, its bindings, its
+ * workgroups, and its uniform values.
+ *
+ * @remarks
+ * `format` is the weight format a `multiply` or an `embed` decodes, and absent for every other
+ * program. `bindings` are in the order the program's binding slots declare them. `groups` is the
+ * workgroup count on each of the three axes, each at most the limits' `groups`. `parameters` are the
+ * values the program's uniform block holds, in its order, each written as the 32-bit type the
+ * program declares at its position.
+ *
+ * @example
+ * ```ts
+ * const dispatch: PassDispatch = { program: 'add', bindings, groups: [4, 1, 1], parameters: [1024] }
+ * ```
+ */
+export interface PassDispatch {
+	/** Names the program the pass runs. */
+	readonly program: PassProgram
+	/** Names the weight format the program decodes, where it decodes one. */
+	readonly format?: WeightFormat
+	/** Holds the pass's storage bindings, in slot order. */
+	readonly bindings: readonly PassBinding[]
+	/** Holds the workgroup count on each axis. */
+	readonly groups: readonly [x: number, y: number, z: number]
+	/** Holds the values of the program's uniform block, in order. */
+	readonly parameters: readonly number[]
+}
+
+/**
+ * Carries what the pass planner plans one graphics forward's block passes from: the shape, the
+ * weights, the state limit, the device's limits, and the rows the forward runs.
+ *
+ * @remarks
+ * `architecture`, `weights`, and `limit` are the backbone's, as `ForwardOptions` and its context
+ * hold them. `limits` are the limits the device was created with. The forward runs `count` rows
+ * into cache rows `past` onward through the first `depth` blocks. The planner reads nothing else,
+ * so it runs on every host.
+ *
+ * @example
+ * ```ts
+ * const input: PassPlanInput = { architecture, weights, limit: 128, limits, count: 1, past: 12, depth: 24 }
+ * ```
+ */
+export interface PassPlanInput {
+	/** Holds the decoder's shape. */
+	readonly architecture: Architecture
+	/** Holds where the base's weights sit in the kernel memory. */
+	readonly weights: WeightLayout
+	/** Holds the most cache rows one forward holds. */
+	readonly limit: number
+	/** Holds the limits the device was created with. */
+	readonly limits: DeviceLimits
+	/** Holds the number of rows the forward runs. */
+	readonly count: number
+	/** Holds the number of cache rows the blocks already hold. */
+	readonly past: number
+	/** Holds the number of decoder blocks the forward runs. */
+	readonly depth: number
+}
+
+/**
+ * Carries one graphics forward's plan: the device buffers it binds and its block passes, in
+ * dispatch order.
+ *
+ * @remarks
+ * `buffers` holds each device buffer's byte length, each at most the limits' `buffer`. Every
+ * binding of `passes` lies inside one of them. `passes` runs the embedding rows and the blocks the
+ * input names, in order, so one submission encodes them all; the readout's passes follow them in
+ * the same submission.
+ *
+ * @example
+ * ```ts
+ * plan.passes.every((pass) => pass.bindings.every((binding) => binding.buffer < plan.buffers.length)) // true
+ * ```
+ */
+export interface PassPlan {
+	/** Holds each device buffer's byte length. */
+	readonly buffers: readonly number[]
+	/** Holds the forward's compute passes, in dispatch order. */
+	readonly passes: readonly PassDispatch[]
+}
+
+/**
+ * Carries the graphics device limits the pass planner and the device chooser read.
+ *
+ * @remarks
+ * Each member mirrors a WebGPU `GPUSupportedLimits` member: `buffer` mirrors `maxBufferSize`,
+ * `binding` `maxStorageBufferBindingSize`, `bindings` `maxStorageBuffersPerShaderStage`, `alignment`
+ * `minStorageBufferOffsetAlignment`, `groups` `maxComputeWorkgroupsPerDimension`, `invocations`
+ * `maxComputeInvocationsPerWorkgroup`, and `storage` `maxComputeWorkgroupStorageSize`. Byte members
+ * count bytes.
+ *
+ * @example
+ * ```ts
+ * const limits: DeviceLimits = {
+ * 	buffer: 2_147_483_648,
+ * 	binding: 2_147_483_644,
+ * 	bindings: 8,
+ * 	alignment: 256,
+ * 	groups: 65_535,
+ * 	invocations: 256,
+ * 	storage: 16_384,
+ * }
+ * ```
+ */
+export interface DeviceLimits {
+	/** Holds the most bytes one device buffer holds. */
+	readonly buffer: number
+	/** Holds the most bytes one storage binding spans. */
+	readonly binding: number
+	/** Holds the most storage bindings one compute stage takes. */
+	readonly bindings: number
+	/** Holds the byte multiple a storage binding's offset takes. */
+	readonly alignment: number
+	/** Holds the most workgroups one dispatch takes on each axis. */
+	readonly groups: number
+	/** Holds the most invocations one workgroup runs. */
+	readonly invocations: number
+	/** Holds the most bytes of workgroup storage one workgroup holds. */
+	readonly storage: number
+}
+
+/**
+ * Carries what a page read of its graphics adapter: who made it, whether it is a fallback adapter,
+ * its limits, and its features.
+ *
+ * @remarks
+ * `vendor` and `architecture` mirror `GPUAdapterInfo`'s members of those names, and `fallback` its
+ * `isFallbackAdapter`: a fallback adapter runs WGSL on the CPU, so it proves correctness but not
+ * speed. `limits` holds the adapter's limits. `features` mirrors the adapter's `features` and
+ * `language` the `wgslLanguageFeatures` of `navigator.gpu`, each a list of names. The reading is
+ * plain data, so the chooser reads it on every host.
+ *
+ * @example
+ * ```ts
+ * const reading: DeviceReading = { vendor: 'nvidia', architecture: 'turing', fallback: false, limits, features: ['shader-f16'], language: [] }
+ * ```
+ */
+export interface DeviceReading {
+	/** Holds the adapter's vendor. */
+	readonly vendor: string
+	/** Holds the adapter's architecture family. */
+	readonly architecture: string
+	/** True if the adapter is a fallback adapter; false otherwise. */
+	readonly fallback: boolean
+	/** Holds the adapter's limits. */
+	readonly limits: DeviceLimits
+	/** Holds the names of the adapter's features. */
+	readonly features: readonly string[]
+	/** Holds the names of the WGSL language features the page's WebGPU supports. */
+	readonly language: readonly string[]
+}
+
+/**
+ * Names why the device chooser refuses a graphics run, one of the `DEVICE_REFUSALS` members.
+ *
+ * @remarks
+ * `absent` names a page with no adapter, `fallback` a fallback adapter, `buffer` a run whose largest
+ * buffer passes the adapter's `buffer` limit, and `binding` a run whose largest binding passes its
+ * `binding` limit.
+ *
+ * @example
+ * ```ts
+ * const refusal: DeviceRefusal = 'fallback'
+ * ```
+ */
+export type DeviceRefusal = (typeof DEVICE_REFUSALS)[number]
+
+/**
+ * Carries what the device chooser judges: the page's device reading and the largest buffer and
+ * binding the graphics run needs.
+ *
+ * @remarks
+ * `reading` is absent where the page has no adapter. `buffer` and `binding` count bytes: the most
+ * one device buffer and one storage binding of the run must hold whole, as the run's pass plan
+ * gives them.
+ *
+ * @example
+ * ```ts
+ * const input: DeviceChoiceInput = { reading, buffer: 811_843_520, binding: 270_172_160 }
+ * ```
+ */
+export interface DeviceChoiceInput {
+	/** Holds the page's device reading, or undefined where it has no adapter. */
+	readonly reading?: DeviceReading
+	/** Holds the most bytes one device buffer of the run holds. */
+	readonly buffer: number
+	/** Holds the most bytes one storage binding of the run spans. */
+	readonly binding: number
+}
+
+/**
+ * Carries the device chooser's verdict: every reason it refuses the graphics run, in
+ * `DEVICE_REFUSALS` order.
+ *
+ * @remarks
+ * An empty `refusals` admits the run. What a refused page does next is the consumer's decision: it
+ * can run the CPU half, or hand the conversation to a server through `@orkestrel/agent`'s relay.
+ *
+ * @example
+ * ```ts
+ * result.refusals.length === 0 // true, where the device admits the run
+ * ```
+ */
+export interface DeviceChoiceResult {
+	/** Holds each reason the chooser refuses the run, in `DEVICE_REFUSALS` order. */
+	readonly refusals: readonly DeviceRefusal[]
 }
 
 /**

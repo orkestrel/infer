@@ -23,8 +23,11 @@ import type {
  * heads that answer one question signature. `SOURCE` names a byte source that cannot answer a read.
  * `HOST` names a host capability the operation needs and the host lacks, such as
  * `crossOriginIsolated`, `SharedArrayBuffer`, or `crypto.subtle`. `THREAD` names a worker that
- * failed to start, raised, exited, or missed its deadline. `ABORT` names work the caller's signal
- * cancelled. `DESTROYED` names a call on a destroyed entity.
+ * failed to start, raised, exited, or missed its deadline. `DEVICE` names a graphics device that
+ * refused a request, raised a validation or an out-of-memory error, or was lost. `UNSUPPORTED`
+ * names a call the backbone's forward seam does not run: a verification round, or a generation with
+ * a drafter, over a forward that runs no rounds, such as the graphics half. `ABORT` names work the
+ * caller's signal cancelled. `DESTROYED` names a call on a destroyed entity.
  *
  * @example
  * ```ts
@@ -39,9 +42,53 @@ export const LEARN_ERROR_CODES = Object.freeze([
 	'SOURCE',
 	'HOST',
 	'THREAD',
+	'DEVICE',
+	'UNSUPPORTED',
 	'ABORT',
 	'DESTROYED',
 ] as const)
+
+/**
+ * Lists the programs a graphics forward's compute passes run, one per step of the CPU forward.
+ *
+ * @remarks
+ * `PassProgram` names each member's step.
+ *
+ * @example
+ * ```ts
+ * PASS_PROGRAMS.includes('recur') // true
+ * ```
+ */
+export const PASS_PROGRAMS = Object.freeze([
+	'embed',
+	'normalize',
+	'multiply',
+	'sigmoid',
+	'rotate',
+	'copy',
+	'attend',
+	'scale',
+	'add',
+	'gate',
+	'convolve',
+	'unit',
+	'decay',
+	'recur',
+	'pool',
+] as const)
+
+/**
+ * Lists the reasons the device chooser refuses a graphics run, in the order it reports them.
+ *
+ * @remarks
+ * `DeviceRefusal` names each member's condition.
+ *
+ * @example
+ * ```ts
+ * DEVICE_REFUSALS.includes('fallback') // true
+ * ```
+ */
+export const DEVICE_REFUSALS = Object.freeze(['absent', 'fallback', 'buffer', 'binding'] as const)
 
 /**
  * Keys the global brand a learn error carries, so another installed copy recognizes it.

@@ -1,0 +1,53 @@
+import type { DeviceLimits, ForwardOptions } from '@src/core'
+
+/**
+ * Configures the graphics half of the forward seam: the context and weights it runs over, the
+ * adapter it requests, and the device limits it requests.
+ *
+ * @remarks
+ * `context` and `weights` are as `ForwardOptions` holds them; the graphics half uploads the
+ * weights' bytes from the context's memory to the device. `adapter` is the request passed to
+ * `navigator.gpu.requestAdapter`, such as `{ powerPreference: 'high-performance' }`; which adapter
+ * it returns can also depend on how the browser was launched. Default: `{}`. `limits` holds the
+ * device limits the graphics half requests by their `DeviceLimits` names, each at most the
+ * adapter's value of it, whichever adapter the request returns. Default: the adapter's value of
+ * each member.
+ *
+ * @example
+ * ```ts
+ * const options: GraphicsForwardOptions = { context, weights, adapter: { powerPreference: 'high-performance' } }
+ * ```
+ */
+export interface GraphicsForwardOptions extends ForwardOptions {
+	/** Holds the adapter request. */
+	readonly adapter?: GPURequestAdapterOptions
+	/** Holds the device limits the graphics half requests. */
+	readonly limits?: Partial<DeviceLimits>
+}
+
+/**
+ * Configures a byte source that keeps a model file in the page's IndexedDB and reads it from there
+ * after the first load.
+ *
+ * @remarks
+ * The cached source reads through an upstream byte source, such as an HTTP source, on a miss, and
+ * stores the file's bytes under `key` through `@orkestrel/indexeddb`. `key` names the file's entry,
+ * such as its URL. `name` is the database's name, passed to `createIndexedDBDatabase`. Default:
+ * `'learn'`. `piece` is the most bytes one stored record holds and one upstream read asks for, an
+ * integer from 1 to `PIECE_LIMIT`. Default: `PIECE_LIMIT`. An entry is readable only once every
+ * piece of it is stored, so a store aborted partway leaves no entry a later load reads, and an
+ * entry whose bytes no longer match its digest is refused with the `SOURCE` code.
+ *
+ * @example
+ * ```ts
+ * const options: CachedSourceOptions = { key: 'https://example.com/qwen3.5-0.8b-q8_0.gguf' }
+ * ```
+ */
+export interface CachedSourceOptions {
+	/** Holds the name the file's entry is stored under. */
+	readonly key: string
+	/** Holds the name of the database the entries are stored in. */
+	readonly name?: string
+	/** Holds the most bytes one stored record holds. */
+	readonly piece?: number
+}
