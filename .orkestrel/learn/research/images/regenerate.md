@@ -12,6 +12,15 @@ to it. No gate runs them.
 | `oracle.test.ts` | Wrote the pixel oracle's files under `tmp/studies/s1-image-read/oracle/`: learn's decoded and resized pixels as a PNG for each read raw row's image, a copy with one sample changed by one level, and each request with the images replaced; `oracle-manifest.json` lists them with their SHA-256 |
 | `readers.test.ts` | Checked the new readers of `tests/setupStudy.ts` on planted inputs built from Ollama's replay alone |
 
+**The pixel oracle's recording** (`s1-pixel-run`, 2026-11-29): `pixels.test.ts`, copied from
+`tmp/probes/s1-pixel-run/record.test.ts` (it imports `../s1-sets/serve.ts`, so copy it back there),
+sent each of the 91 requests as its file holds it to the `qwen35` profile's dedicated daemon on port
+11453, Ollama 0.40.19 at the profile's model digest with `size_vram` 0, and wrote
+`tests/service/fixtures/pixels.json` (SHA-256
+`a4a57772ba6594da718adf9b9e353e672753d44c266e23b84a6931c0c0f86e42`, 91 rows) with no reply compared
+with an original. Its SHA-256 as copied:
+`483eb4e8805e3f75aef3232fa37f14eee390e122e374b2c2f26028758d674baa`.
+
 **Regenerating the rows:** `rows.test.ts` caches by image and row, not by source. After a change to
 the encoder, run it over an empty cache folder, or it returns the old rows and their digests match
 without testing anything.
