@@ -114,3 +114,17 @@ brief 2's vector entry and the WebAssembly arm, interleaved, at 1 row.
   tiled entry.
 - **Control:** one block's scale bit toggled in the device's copy fails the full check in that row
   alone.
+
+## `s2-relay`, read (2026-11-29, journals `tmp/units/s2-relay-1` and `-2`)
+
+**Every row as declared.** On the tiny chat base, in Node through the page end's `fetch` with no
+socket, `createRelay` over learn's provider and `createRelayProvider` gave the direct reply exactly,
+seeded, for one turn (21 prompt tokens, 12 generated) and for three with no thinking (49 and 12).
+The control, a page system message without `accept`, failed the hop with `422` naming `messages[0]`
+and no upstream call; admitted, it gave the direct reply. Page tools got `422`; a body of 1,048,576
+bytes got `413` with an empty body, one byte fewer `200`; learn's `LearnError` reached the page only
+as `relay provider failed`, after a `200`. The comparison's control read different prompts and
+seeds as different; an unseeded pair differed. For the harness: keep the seed; the page can't see
+learn's refusal code across the hop, and a `413` carries no reason, so the page checks what it can
+before sending and knows the cap; learn's provider with no chat format refuses tools, and base64
+images spend the cap fast, so the server sets `limit`.
