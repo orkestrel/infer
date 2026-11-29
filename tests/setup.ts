@@ -27,6 +27,7 @@ import type {
 	SafetensorsFormat,
 	SamplerOptions,
 	ThreadHostInterface,
+	ThreadHostOptions,
 	ThreadProgram,
 	ThreadSetup,
 	TokenizerInterface,
@@ -39,6 +40,7 @@ import type {
 	ProviderRequest,
 	ProviderResult,
 } from '@orkestrel/agent'
+import type { Result } from '@orkestrel/contract'
 import type { RecorderInterface } from '@orkestrel/test'
 import {
 	buildByteTable,
@@ -59,6 +61,7 @@ import {
 	createHead,
 	createSampler,
 	createSerialExecutor,
+	createThreadExecutor,
 	createTokenizer,
 	digestBytes,
 	alignOffset,
@@ -96,7 +99,7 @@ import {
 	widenTensor,
 } from '@src/core'
 import { collectQuestionKeys } from '@orkestrel/agent'
-import { seededRandom } from '@orkestrel/contract'
+import { attempt, seededRandom } from '@orkestrel/contract'
 import {
 	captureError,
 	createRecorder,
@@ -2834,6 +2837,299 @@ export const DELTA_CASES: readonly DeltaCase[] = Object.freeze([
 		],
 	},
 ])
+
+/** Creates a thread host on the host under test, as `createNodeThreadHost` or `createWebThreadHost`. */
+export type ThreadHostFunction = (options: ThreadHostOptions) => ThreadHostInterface
+
+/** Describes one command's reading in the kernels' address proofs. */
+export interface AddressReading {
+	/** Holds the arm: `low`, `top`, or `straddle`. */
+	readonly arm: string
+	/** Holds the command and, for a multiply, its weight format. */
+	readonly command: string
+	/** If `true`, the output must match the reference bit for bit; if `false`, within 1e-4. */
+	readonly exact: boolean
+	/** Holds the first byte of the region the command reads. */
+	readonly start: number
+	/** Holds the byte past the region the command reads. */
+	readonly end: number
+	/** Holds the TypeScript reference's output over the same memory. */
+	readonly expected: Float32Array
+	/** Holds the command's output. */
+	readonly actual: Float32Array
+	/** Holds the command's output with its address moved. */
+	readonly moved: Float32Array
+}
+
+/** Pairs the address proofs' 16 MiB shared memory with their 4 GiB one, which a host may refuse. */
+export interface AddressMemories {
+	readonly low: WebAssembly.Memory
+	readonly high: Result<WebAssembly.Memory>
+}
+
+/** Holds the Llama shape, less its layer count, of the kernels' address proofs. */
+export const ADDRESS_SHAPE: Omit<Architecture, 'layers'> = Object.freeze({
+	family: 'llama',
+	dimension: 256,
+	queries: 8,
+	groups: 4,
+	head: 32,
+	rotary: 32,
+	width: 256,
+	vocabulary: 8,
+	theta: 10_000,
+	epsilon: 1e-5,
+})
+
+/** Lists the weight formats the address proofs multiply, one matrix each. */
+export const ADDRESS_FORMATS: ReadonlyArray<Exclude<WeightFormat, 'BF16'>> = Object.freeze([
+	'F32',
+	'Q8_0',
+	'Q5_0',
+	'Q4_K',
+	'Q6_K',
+])
+
+/** Holds byte 2^31, which the `straddle` arm puts inside each region and the `top` arm reads past. */
+export const ADDRESS_HALF = 2 ** 31
+
+/** Holds 2^32, the byte length of the address proofs' 4 GiB memory. */
+export const ADDRESS_WHOLE = 2 ** 32
+
+/** Holds the address proofs' multiply: 67 rows of 256 columns over 37 activation rows. */
+export const ADDRESS_MULTIPLY: MultiplyShape = Object.freeze({ rows: 67, columns: 256, count: 37 })
+
+/** Holds the address proofs' attention pass: 5 rows after 302 cached positions. */
+export const ADDRESS_PASS: Readonly<{ count: number; past: number }> = Object.freeze({
+	count: 5,
+	past: 302,
+})
+
+/** Holds the address proofs' cache row: 4 key heads of 32 lanes. */
+export const ADDRESS_SPAN = 128
+
+/** Holds the token limit the address proofs lay their memory out for. */
+export const ADDRESS_LIMIT = 1000
+
+/**
+ * Builds one delta case's reading on a host: the case's convolution, then its delta rule, runs
+ * through the module on the serial executor and through KERNEL_PROGRAM on two and on three workers,
+ * which split the channels and the value heads two ways, each over a memory filled from one seed,
+ * and each is read against the TypeScript references over another: everything below the quantized
+ * region, bit for bit.
+ *
+ * @param host - Creates the host's thread host
+ * @param delta - The delta case
+ * @param strict - If `true`, the kernels run in the strict mode; if `false`, in the fast mode
+ * @returns Each worker count, 0 for the serial executor, with whether its bits matched
+ */
+export async function buildDeltaReadings(
+	host: ThreadHostFunction,
+	delta: DeltaCase,
+	strict: boolean,
+): Promise<ReadonlyArray<readonly [size: number, matched: boolean]>> {
+	const { architecture, limit, layer, count } = delta
+	const layout = computeMemoryLayout(architecture, limit)
+	const end = layout.quantized / 4
+	const convolution = { layer, weight: layout.weights, count }
+	const pass = { layer, count }
+	const reference = createContext({ architecture, limit, strict, compiled: false })
+	const plain = createSerialExecutor()
+	await plain.start(reference)
+	plain.convolve(convolution)
+	plain.recur(pass)
+	await plain.destroy()
+	const expected = readRegion(reference.memory, 0, end)
+	const readings: Array<readonly [size: number, matched: boolean]> = []
+	for (const size of [0, 2, 3]) {
+		const context = createContext({ architecture, limit, strict, shared: true })
+		const executor = size === 0 ? createSerialExecutor() : createThreadExecutor(host({ size }))
+		try {
+			await executor.start(context)
+			executor.convolve(convolution)
+			executor.recur(pass)
+		} finally {
+			await executor.destroy()
+		}
+		readings.push([size, matchesBits(readRegion(context.memory, 0, end), expected)])
+	}
+	return readings
+}
+
+/**
+ * Creates the address proofs' memories: 16 MiB, and 4 GiB unless the host refuses it, both shared.
+ *
+ * @returns The low memory, and the high memory's result
+ */
+export function createAddressMemories(): AddressMemories {
+	return {
+		low: new WebAssembly.Memory({ initial: 256, maximum: 256, shared: true }),
+		high: attempt(
+			() =>
+				new WebAssembly.Memory({
+					initial: ADDRESS_WHOLE / MEMORY_PAGE,
+					maximum: ADDRESS_WHOLE / MEMORY_PAGE,
+					shared: true,
+				}),
+		),
+	}
+}
+
+/**
+ * Builds the kernels' address readings on a host. The `top` arm ends each weight matrix at the
+ * memory's last byte and attends the last layer's cache; the `straddle` arm puts byte 2^31 inside the
+ * weights and inside the cache; both gate rows past 2^31, where the activations sit. Each command's
+ * output is read against the TypeScript reference over the same memory, and the `low` arm runs the
+ * same commands over the same values in the 16 MiB memory. Each command then runs again with its
+ * address moved: a multiply one row low, an attention one position late, a gate 16 elements late.
+ *
+ * @param host - Creates the host's thread host
+ * @param low - The 16 MiB shared memory
+ * @param high - The 4 GiB shared memory
+ * @param strict - If `true`, the kernels run in the strict mode; if `false`, in the fast mode
+ * @param threaded - If `true`, the `top` and `straddle` arms run on four workers; if `false`, serially
+ * @returns Each arm's readings, in arm order: each format's multiply, then the attention, then the gate
+ */
+export async function buildAddressReadings(
+	host: ThreadHostFunction,
+	low: WebAssembly.Memory,
+	high: WebAssembly.Memory,
+	strict: boolean,
+	threaded: boolean,
+): Promise<readonly AddressReading[]> {
+	const { rows: matrix, columns, count } = ADDRESS_MULTIPLY
+	const module = requireValue(compileKernel(strict, true))
+	const readings: AddressReading[] = []
+	for (const [arm, memory, layers, layer] of [
+		['low', low, 1, 0],
+		['top', high, 4180, 4179],
+		['straddle', high, 4180, 2097],
+	] as const) {
+		const architecture = { ...ADDRESS_SHAPE, layers }
+		const layout = computeMemoryLayout(architecture, ADDRESS_LIMIT)
+		const { activations, normed, gated, attended, product } = layout
+		const view = new Float32Array(memory.buffer)
+		const random = seededRandom(31)
+		const compiled =
+			threaded && arm !== 'low' ? createThreadExecutor(host({ size: 4 })) : createSerialExecutor()
+		const reference = createSerialExecutor()
+		try {
+			await compiled.start({ memory, module, strict, architecture, limit: ADDRESS_LIMIT })
+			await reference.start({ memory, strict, architecture, limit: ADDRESS_LIMIT })
+			for (const format of ADDRESS_FORMATS) {
+				const { elements, bytes } = GGUF_BLOCKS[format]
+				const pitch = (columns / elements) * bytes
+				const size = matrix * pitch
+				const weight =
+					arm === 'low'
+						? layout.weights + 4096
+						: arm === 'top'
+							? ADDRESS_WHOLE - size
+							: ADDRESS_HALF - 64 * Math.round(size / 128)
+				if (format === 'F32') {
+					view.set(
+						Float32Array.from({ length: (matrix + 1) * columns }, () => random() - 0.5),
+						(weight - pitch) / 4,
+					)
+				} else {
+					writeRandomBlocks(
+						format,
+						new Uint8Array(memory.buffer),
+						weight - pitch,
+						((matrix + 1) * columns) / elements,
+						0x5eed + bytes,
+					)
+				}
+				view.set(
+					Float32Array.from({ length: count * columns }, () => random() - 0.5),
+					activations + normed,
+				)
+				const command = {
+					weight,
+					format,
+					rows: matrix,
+					columns,
+					input: normed,
+					output: gated,
+					stride: matrix,
+					count,
+				}
+				compiled.multiply(command)
+				const actual = readRegion(memory, activations + gated, count * matrix)
+				compiled.multiply({ ...command, weight: weight - pitch })
+				const moved = readRegion(memory, activations + gated, count * matrix)
+				reference.multiply(command)
+				const expected = readRegion(memory, activations + gated, count * matrix)
+				readings.push({
+					arm,
+					command: `multiply ${format}`,
+					exact: format !== 'F32',
+					start: weight,
+					end: weight + size,
+					expected,
+					actual,
+					moved,
+				})
+			}
+			view.set(
+				Float32Array.from({ length: ADDRESS_PASS.count * 512 }, () => random() - 0.5),
+				activations,
+			)
+			const { keys, values } = requireValue(
+				layout.blocks.filter((block) => block.mixer === 'attention')[layer],
+			)
+			const cached = (ADDRESS_PASS.past + ADDRESS_PASS.count + 1) * ADDRESS_SPAN
+			for (const cache of [keys, values]) {
+				view.set(
+					Float32Array.from({ length: cached }, () => random() - 0.5),
+					cache,
+				)
+			}
+			const rows = ADDRESS_PASS.count * ADDRESS_SHAPE.dimension
+			compiled.attend({ ...ADDRESS_PASS, layer })
+			const actual = readRegion(memory, activations + attended, rows)
+			compiled.attend({ ...ADDRESS_PASS, layer, past: ADDRESS_PASS.past + 1 })
+			const moved = readRegion(memory, activations + attended, rows)
+			reference.attend({ ...ADDRESS_PASS, layer })
+			const expected = readRegion(memory, activations + attended, rows)
+			readings.push({
+				arm,
+				command: 'attend',
+				exact: false,
+				start: 4 * keys,
+				end: 4 * (keys + (ADDRESS_PASS.past + ADDRESS_PASS.count) * ADDRESS_SPAN),
+				expected,
+				actual,
+				moved,
+			})
+			const gate = { input: gated, output: product, width: ADDRESS_SHAPE.width, count }
+			const products = count * ADDRESS_SHAPE.width
+			view.set(
+				Float32Array.from({ length: 2 * products + 16 }, () => 8 * random() - 4),
+				activations + gated,
+			)
+			compiled.gate(gate)
+			const open = readRegion(memory, activations + product, products)
+			compiled.gate({ ...gate, input: gated + 16 })
+			const late = readRegion(memory, activations + product, products)
+			reference.gate(gate)
+			readings.push({
+				arm,
+				command: 'gate',
+				exact: true,
+				start: 4 * (activations + gated),
+				end: 4 * (activations + product + products),
+				expected: readRegion(memory, activations + product, products),
+				actual: open,
+				moved: late,
+			})
+		} finally {
+			await compiled.destroy()
+			await reference.destroy()
+		}
+	}
+	return readings
+}
 
 /** Lists sequences of the tiny hybrid base from one token to its limit, each a cold predict's input. */
 export const HYBRID_SEQUENCES: ReadonlyArray<readonly number[]> = Object.freeze([

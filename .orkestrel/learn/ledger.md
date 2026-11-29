@@ -8,9 +8,11 @@
 | 2026-11-28 | User: the estimates are "way off"; plan for works-well-first packages, the whole run in a day or two | `user` | `plan.md` § Sequence, § Practices |
 | 2026-11-28 | User: agrees with the recommendations, but publishes nothing without the moved pieces; one larger Qwen3.5 file; one host harness; fine-tuning split into preparation and training; item 7 joined to the Qwen3.5 work | `user` | `plan.md` § Sequence, § Decisions |
 | 2026-11-28 | User: proceed as recommended (4B, no SmolLM2-360M, `tev1` after publication); align `.orkestrel`; start work; push `main` to GitHub | `user` | `ROADMAP.md` both; `tenets.md`; `plan.md` § Decisions, § State |
-| 2026-11-28 | `s1-carry`: the three carried test units | `opus` (Opus 5.5) | running |
+| 2026-11-28 | `s1-carry`: the three carried test units; units 2 and 3 landed, unit 1 stopped and ruled to the closing gate | `opus` (Opus 5.5) | this commit |
 | 2026-11-28 | `s1-seal`: the 4B file's priced trial and sealed set, to `SEALED-READY` | `builder` (Sonnet 5.5) | `91b796f` |
-| 2026-11-28 | `s1-record`: Ollama's recording of the sealed 4B set, and its floor | `builder` (Sonnet 5.5) | running |
+| 2026-11-28 | `s1-record`: Ollama's recording of the sealed 4B set, and its floor: 40 of 40 sealed, 641 decisive positions on the 30 main prompts, no reserve drawn, `size_vram` 0 throughout, 952.8 s of lane time | `builder` (Sonnet 5.5) | results under the ignored `tmp/studies/qwen4b/` |
+| 2026-11-28 | `s1-agree4b`: learn's reading of the 4B set against the recording | `builder` (Sonnet 5.5) | running |
+| 2026-11-28 | `s1-daemon`: the daemon's projector, draft, renderer, and parser; the 2 GiB upload; the 0.8B downloads; the absence-wait fix | `builder` (Sonnet 5.5) | running |
 | 2026-11-28 | `s1-absorb`: chat formats, the multi-token-prediction head, and the vision tower from Ollama 0.40.19 and llama.cpp | `researcher` (Sonnet 5.5) | `research/qwen-finish.md` |
 | 2026-11-28 | `s1-fable`: review of step 1's design, 18 changes and one decision for the user (the JPEG fixtures' source) | `planner` (Fable 5.2) | `designs/qwen35-finish.md` |
 | 2026-11-28 | `s1-types`: step 1's types, seams, and name table | `opus` (Opus 5.5) | running |

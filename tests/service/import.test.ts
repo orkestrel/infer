@@ -1,3 +1,6 @@
+import type { GGUFHeader, SafetensorsTensor } from '@src/core'
+import type { CheckpointFiles, ModelFiles } from '../setupServer.js'
+import { requireValue } from '@orkestrel/test'
 import { join } from 'node:path'
 import {
 	computeElements,
@@ -20,7 +23,7 @@ import {
 	tokenizerToMetadata,
 	widenTensor,
 } from '@src/core'
-import { describe, expect, it } from 'vitest'
+import { beforeAll, describe, expect, it } from 'vitest'
 import { buildLlamaSources, buildShardNames, buildShards } from '../setup.js'
 import {
 	digestFile,
@@ -31,15 +34,35 @@ import {
 	readModelFiles,
 } from '../setupServer.js'
 
-describe('importBase on SmolLM2-135M', async () => {
-	const files = await readModelFiles()
-	const base = importBase(files.weights, files.tokenizer, files.config)
-	const source = new MemorySource(base)
-	const header = await readGGUF(source)
-	const [checkpoint, start] = readSafetensors(files.weights)
-	const stored = new Map(checkpoint.map((tensor) => [tensor.name, tensor]))
+describe('importBase on SmolLM2-135M', () => {
+	const held: {
+		files?: ModelFiles
+		base?: Uint8Array<ArrayBuffer>
+		source?: MemorySource
+		header?: GGUFHeader
+		checkpoint?: readonly SafetensorsTensor[]
+		start?: number
+		stored?: ReadonlyMap<string, SafetensorsTensor>
+	} = {}
+
+	beforeAll(async () => {
+		const files = await readModelFiles()
+		held.files = files
+		const base = importBase(files.weights, files.tokenizer, files.config)
+		held.base = base
+		const source = new MemorySource(base)
+		held.source = source
+		held.header = await readGGUF(source)
+		const [checkpoint, start] = readSafetensors(files.weights)
+		held.checkpoint = checkpoint
+		held.start = start
+		held.stored = new Map(checkpoint.map((tensor) => [tensor.name, tensor]))
+	})
 
 	it('writes the header the configuration and the tokenizer define', () => {
+		const files = requireValue(held.files, 'the model files')
+		const header = requireValue(held.header, 'the header')
+		const checkpoint = requireValue(held.checkpoint, 'the checkpoint tensors')
 		expect(header.version).toBe(3)
 		expect(header.metadata).toStrictEqual(
 			new Map([...configToMetadata(files.config), ...tokenizerToMetadata(files.tokenizer)]),
@@ -75,6 +98,11 @@ describe('importBase on SmolLM2-135M', async () => {
 	})
 
 	it('keeps every tensor value, with query and key rows reordered into interleaved heads and each gain widened to F32', () => {
+		const files = requireValue(held.files, 'the model files')
+		const base = requireValue(held.base, 'the base')
+		const header = requireValue(held.header, 'the header')
+		const start = requireValue(held.start, 'the checkpoint data offset')
+		const stored = requireValue(held.stored, 'the checkpoint tensors by name')
 		const heads = new Map([
 			['attn_q', 9],
 			['attn_k', 3],
@@ -131,6 +159,12 @@ describe('importBase on SmolLM2-135M', async () => {
 	})
 
 	it('reads and widens the whole base through a memory source within twice the 437 ms P1 reading', async () => {
+		const files = requireValue(held.files, 'the model files')
+		const source = requireValue(held.source, 'the memory source')
+		const header = requireValue(held.header, 'the header')
+		const checkpoint = requireValue(held.checkpoint, 'the checkpoint tensors')
+		const start = requireValue(held.start, 'the checkpoint data offset')
+		const stored = requireValue(held.stored, 'the checkpoint tensors by name')
 		const elapsed: number[] = []
 		for (const _ of [0, 1, 2]) {
 			const begun = performance.now()
@@ -160,6 +194,9 @@ describe('importBase on SmolLM2-135M', async () => {
 	})
 
 	it('imports the checkpoint split into two shards at a tensor boundary, with an index, to the same bytes as the one file', () => {
+		const files = requireValue(held.files, 'the model files')
+		const base = requireValue(held.base, 'the base')
+		const checkpoint = requireValue(held.checkpoint, 'the checkpoint tensors')
 		const begun = performance.now()
 		const { index, shards } = buildShards(files.weights, buildShardNames(2))
 		const split = performance.now()
@@ -179,6 +216,8 @@ describe('importBase on SmolLM2-135M', async () => {
 	})
 
 	it('reads its own tokenizer_config.json to the same ids config.json gives, and no template', async () => {
+		const files = requireValue(held.files, 'the model files')
+		const header = requireValue(held.header, 'the header')
 		const read = await readGGUF(
 			new MemorySource(importBase(files.weights, files.tokenizer, files.config, files.settings)),
 		)
@@ -189,18 +228,32 @@ describe('importBase on SmolLM2-135M', async () => {
 
 // SmolLM2-135M-Instruct at Hugging Face commit `12fd25f`, the checkpoint the exit criterion reads,
 // sits beside the pinned base; `tests/setupService.ts` checks its pinned digests before this runs.
-describe('importBase on SmolLM2-135M-Instruct, with its tokenizer_config.json', async () => {
-	const { weights, tokenizer, config, settings } = await readCheckpointFiles(INSTRUCT_ROOT)
-	const base = importBase(weights, tokenizer, config, settings)
-	const header = await readGGUF(new MemorySource(base))
-	const template = readJSONRecord(settings, 'tokenizer_config.json')['chat_template']
+describe('importBase on SmolLM2-135M-Instruct, with its tokenizer_config.json', () => {
+	const held: {
+		files?: CheckpointFiles
+		base?: Uint8Array<ArrayBuffer>
+		header?: GGUFHeader
+		template?: unknown
+	} = {}
+
+	beforeAll(async () => {
+		const files = await readCheckpointFiles(INSTRUCT_ROOT)
+		held.files = files
+		const base = importBase(files.weights, files.tokenizer, files.config, files.settings)
+		held.base = base
+		held.header = await readGGUF(new MemorySource(base))
+		held.template = readJSONRecord(files.settings, 'tokenizer_config.json')['chat_template']
+	})
 
 	it('reads the pinned checkpoint, to the pinned file the service readings load', async () => {
+		const base = requireValue(held.base, 'the base')
 		expect(await digestFile(join(INSTRUCT_ROOT, 'model.safetensors'))).toBe(INSTRUCT_DIGEST)
 		expect(await digestBytes(base)).toBe(INSTRUCT_BASE_DIGEST)
 	})
 
 	it('writes, without the tokenizer_config.json, the bytes of the F32-gain file Ollama 0.40.16 loads', async () => {
+		const { weights, tokenizer, config } = requireValue(held.files, 'the checkpoint files')
+		const base = requireValue(held.base, 'the base')
 		// U0 widened the gains of the BF16-gain import by hand to this file, which loaded and ran on
 		// Ollama's CPU path where the BF16-gain file crashed it.
 		const plain = importBase(weights, tokenizer, config)
@@ -211,6 +264,9 @@ describe('importBase on SmolLM2-135M-Instruct, with its tokenizer_config.json', 
 	})
 
 	it('writes the chat template, the BOS and EOS ids, and add_bos_token the file names', () => {
+		const { tokenizer, config, settings } = requireValue(held.files, 'the checkpoint files')
+		const header = requireValue(held.header, 'the header')
+		const { template } = held
 		expect(typeof template).toBe('string')
 		expect(readMetadataString(header.metadata, 'tokenizer.chat_template')).toBe(template)
 		expect(readMetadataInteger(header.metadata, 'tokenizer.ggml.bos_token_id')).toBe(1)
@@ -228,6 +284,8 @@ describe('importBase on SmolLM2-135M-Instruct, with its tokenizer_config.json', 
 	})
 
 	it('loads a tokenizer holding the template, its ids, and an end-of-generation set with <|im_end|>', () => {
+		const header = requireValue(held.header, 'the header')
+		const { template } = held
 		const loaded = createTokenizer(header.metadata)
 		expect(loaded.template).toBe(template)
 		expect([loaded.begin, loaded.end]).toStrictEqual([1, 2])

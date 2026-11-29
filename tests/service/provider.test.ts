@@ -1,4 +1,5 @@
 import type { AgentChunk } from '@orkestrel/agent'
+import type { BackboneInterface } from '@src/core'
 import { createAgent } from '@orkestrel/agent'
 import { requireValue } from '@orkestrel/test'
 import {
@@ -10,7 +11,8 @@ import {
 	MemorySource,
 } from '@src/core'
 import { createNodeThreadHost } from '@src/server'
-import { afterAll, describe, expect, it } from 'vitest'
+import type { RecordingBackbone } from '../setup.js'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
 	createRecordingBackbone,
 	SERVICE_MESSAGES,
@@ -23,25 +25,39 @@ import { INSTRUCT_BASE_DIGEST, INSTRUCT_ROOT, readCheckpointFiles } from '../set
 // learn provider with its default sampler on the Instruct file, through a backbone at its defaults:
 // the fast mode and a 128-token limit. The recording backbone runs every call on that backbone and
 // records each generation's prompt, tokens, and reason, which the provider's report must match.
-describe('a learn provider on SmolLM2-135M-Instruct through createAgent with default options, over 15 Node workers', async () => {
-	const files = await readCheckpointFiles(INSTRUCT_ROOT)
-	const inner = await createBackbone(
-		new MemorySource(importBase(files.weights, files.tokenizer, files.config, files.settings)),
-		{ executor: createThreadExecutor(createNodeThreadHost({ size: 15 })) },
-	)
-	const { backbone, generations } = createRecordingBackbone(inner)
-	const { tokenizer } = backbone
-	const prompt = tokenizer.encode(
-		createChatTemplate({
-			source: requireValue(tokenizer.template, 'the chat template the Instruct file carries'),
-			bosToken: tokenizer.decode([requireValue(tokenizer.begin, 'the begin token')]),
-			eosToken: tokenizer.decode([requireValue(tokenizer.end, 'the end token')]),
-		}).render(SERVICE_MESSAGES, { addGenerationPrompt: true }),
-	)
+describe('a learn provider on SmolLM2-135M-Instruct through createAgent with default options, over 15 Node workers', () => {
+	const held: {
+		inner?: BackboneInterface
+		recording?: RecordingBackbone
+		prompt?: readonly number[]
+	} = {}
 
-	afterAll(() => inner.destroy())
+	beforeAll(async () => {
+		const files = await readCheckpointFiles(INSTRUCT_ROOT)
+		const inner = await createBackbone(
+			new MemorySource(importBase(files.weights, files.tokenizer, files.config, files.settings)),
+			{ executor: createThreadExecutor(createNodeThreadHost({ size: 15 })) },
+		)
+		held.inner = inner
+		const recording = createRecordingBackbone(inner)
+		held.recording = recording
+		const { tokenizer } = recording.backbone
+		held.prompt = tokenizer.encode(
+			createChatTemplate({
+				source: requireValue(tokenizer.template, 'the chat template the Instruct file carries'),
+				bosToken: tokenizer.decode([requireValue(tokenizer.begin, 'the begin token')]),
+				eosToken: tokenizer.decode([requireValue(tokenizer.end, 'the end token')]),
+			}).render(SERVICE_MESSAGES, { addGenerationPrompt: true }),
+		)
+	})
+
+	afterAll(() => held.inner?.destroy())
 
 	it('streams a reply whose token chunks join to its content, the text of its draws, with usage counting the prompt and every draw, and a model stop only at a limit', async () => {
+		const inner = requireValue(held.inner, 'the backbone')
+		const { backbone, generations } = requireValue(held.recording, 'the recording backbone')
+		const { tokenizer } = backbone
+		const prompt = requireValue(held.prompt, 'the rendered prompt')
 		expect([inner.digest, inner.strict, inner.limit]).toStrictEqual([
 			INSTRUCT_BASE_DIGEST,
 			false,
@@ -74,6 +90,9 @@ describe('a learn provider on SmolLM2-135M-Instruct through createAgent with def
 	})
 
 	it('reports truncated at its token cap, with usage counting the prompt and the capped draws', async () => {
+		const { backbone, generations } = requireValue(held.recording, 'the recording backbone')
+		const { tokenizer } = backbone
+		const prompt = requireValue(held.prompt, 'the rendered prompt')
 		const provider = createLearnProvider({ backbone, limit: 4 })
 		const reply = await provider.generate(SERVICE_MESSAGES, new AbortController().signal)
 		const [sent, tokens, reason] = requireValue(generations.calls.at(-1), 'the recorded generation')

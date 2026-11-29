@@ -1,3 +1,5 @@
+import type { BackboneInterface } from '@src/core'
+import { requireValue } from '@orkestrel/test'
 import { createHash } from 'node:crypto'
 import {
 	createBackbone,
@@ -8,7 +10,7 @@ import {
 	readNamedTensor,
 } from '@src/core'
 import { createNodeThreadHost } from '@src/server'
-import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
 	computeLogits,
 	matchesBits,
@@ -24,21 +26,27 @@ import {
 	SERVICE_EXECUTORS,
 } from '../setupServer.js'
 
-describe('the forward on SmolLM2-135M over 15 Node workers', async () => {
-	const files = await readModelFiles()
-	const base = importBase(files.weights, files.tokenizer, files.config)
-	const begun = performance.now()
-	const backbone = await createBackbone(new MemorySource(base), {
-		executor: createThreadExecutor(createNodeThreadHost({ size: 15 })),
-	})
-	console.info(
-		`backbone load of the ${base.length}-byte base onto 15 Node workers: ${(performance.now() - begun).toFixed(1)} ms`,
-	)
-	const tokenizer = backbone.tokenizer
+describe('the forward on SmolLM2-135M over 15 Node workers', () => {
+	const held: { base?: Uint8Array<ArrayBuffer>; backbone?: BackboneInterface } = {}
 
-	afterAll(() => backbone.destroy())
+	beforeAll(async () => {
+		const files = await readModelFiles()
+		const base = importBase(files.weights, files.tokenizer, files.config)
+		held.base = base
+		const begun = performance.now()
+		held.backbone = await createBackbone(new MemorySource(base), {
+			executor: createThreadExecutor(createNodeThreadHost({ size: 15 })),
+		})
+		console.info(
+			`backbone load of the ${base.length}-byte base onto 15 Node workers: ${(performance.now() - begun).toFixed(1)} ms`,
+		)
+	})
+
+	afterAll(() => held.backbone?.destroy())
 
 	it('loads the base it was given', () => {
+		const base = requireValue(held.base, 'the base')
+		const backbone = requireValue(held.backbone, 'the backbone')
 		expect(backbone.digest).toBe(createHash('sha256').update(base).digest('hex'))
 		expect(backbone.architecture).toStrictEqual({
 			...SMOLLM_ARCHITECTURE,
@@ -48,6 +56,9 @@ describe('the forward on SmolLM2-135M over 15 Node workers', async () => {
 	})
 
 	it('ranks " Paris" in the top 5 after "The capital of France is" through the tied output embedding', async () => {
+		const base = requireValue(held.base, 'the base')
+		const backbone = requireValue(held.backbone, 'the backbone')
+		const { tokenizer } = backbone
 		const embedding = readNamedTensor(
 			base,
 			readGGUFHeader(base),
@@ -85,23 +96,38 @@ describe('the forward on SmolLM2-135M over 15 Node workers', async () => {
 // extension or a divergence of the cached sequence, gives the logits a predict on a fresh backbone
 // gives, bit for bit in the strict mode.
 describe.each(INSTRUCT_MODELS)('predict on $name in the strict mode', (model) => {
-	describe.each(SERVICE_EXECUTORS)('%s', async (_label, create) => {
-		const files = await readCheckpointFiles(model.root)
-		const base = importBase(files.weights, files.tokenizer, files.config, files.settings)
-		const backbone = await createBackbone(new MemorySource(base), {
-			executor: create(),
-			strict: true,
-		})
-		const tokens = backbone.tokenizer.encode(SPEED_TEXT)
+	describe.each(SERVICE_EXECUTORS)('%s', (_label, create) => {
+		const held: {
+			base?: Uint8Array<ArrayBuffer>
+			backbone?: BackboneInterface
+			tokens?: readonly number[]
+		} = {}
 
-		afterAll(() => backbone.destroy())
+		beforeAll(async () => {
+			const files = await readCheckpointFiles(model.root)
+			const base = importBase(files.weights, files.tokenizer, files.config, files.settings)
+			held.base = base
+			const backbone = await createBackbone(new MemorySource(base), {
+				executor: create(),
+				strict: true,
+			})
+			held.backbone = backbone
+			held.tokens = backbone.tokenizer.encode(SPEED_TEXT)
+		})
+
+		afterAll(() => held.backbone?.destroy())
 
 		it('loads the pinned Instruct file in the strict mode', () => {
+			const backbone = requireValue(held.backbone, 'the backbone')
+			const tokens = requireValue(held.tokens, 'the tokens')
 			expect([backbone.digest, backbone.strict]).toStrictEqual([model.digest, true])
 			expect(tokens.length).toBeGreaterThan(41)
 		})
 
 		it('predicts an extension of the cached sequence, by many tokens and then by one, to the bits of a fresh backbone', async () => {
+			const base = requireValue(held.base, 'the base')
+			const backbone = requireValue(held.backbone, 'the backbone')
+			const tokens = requireValue(held.tokens, 'the tokens')
 			await backbone.predict(tokens.slice(0, 24))
 			for (const length of [40, 41]) {
 				const fresh = await createBackbone(new MemorySource(base), {
@@ -117,6 +143,9 @@ describe.each(INSTRUCT_MODELS)('predict on $name in the strict mode', (model) =>
 		})
 
 		it('predicts a divergence from the cached sequence to the bits of a fresh backbone, and to other bits than the cached sequence', async () => {
+			const base = requireValue(held.base, 'the base')
+			const backbone = requireValue(held.backbone, 'the backbone')
+			const tokens = requireValue(held.tokens, 'the tokens')
 			const cached = await backbone.predict(tokens.slice(0, 40))
 			const divergence = [
 				...tokens.slice(0, 12),

@@ -1,3 +1,6 @@
+import type { JudgeInterface } from '@orkestrel/agent'
+import type { BackboneInterface } from '@src/core'
+import type { ModelFiles } from '../setupServer.js'
 import { requireValue } from '@orkestrel/test'
 import { join } from 'node:path'
 import {
@@ -11,7 +14,7 @@ import {
 	MemorySource,
 } from '@src/core'
 import { createFileSource, createNodeThreadHost } from '@src/server'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
 	buildProbeHeadFixtures,
 	buildSeededProbeHeads,
@@ -24,31 +27,42 @@ import { QWEN35_DIGEST, QWEN35_ROOT, readModelFiles } from '../setupServer.js'
 // The heads have the P2 heads' shape, a 7-way head and a binary head over 576 features at depth 18,
 // with seeded synthetic weights, so a call does the work a call with the P2 heads does and the
 // project needs the pinned model alone. The weights' values change no forward or readout cost.
-describe('the learn judge on SmolLM2-135M with seeded P2-shaped heads over 15 Node workers', async () => {
-	const files = await readModelFiles()
-	const backbone = await createBackbone(
-		new MemorySource(importBase(files.weights, files.tokenizer, files.config)),
-		{ executor: createThreadExecutor(createNodeThreadHost({ size: 15 })) },
-	)
-	const fixtures = await buildProbeHeadFixtures(
-		buildSeededProbeHeads(backbone.architecture.dimension, PROBE_CATEGORIES.length),
-		backbone.digest,
-		18,
-		'd'.repeat(64),
-	)
-	const judge = createLearnJudge({
-		backbone,
-		heads: await Promise.all(
-			fixtures.map(async (fixture) =>
-				createHead(new MemorySource(buildHeadGGUF(fixture.record, fixture.weights)), { backbone }),
-			),
-		),
-	})
+describe('the learn judge on SmolLM2-135M with seeded P2-shaped heads over 15 Node workers', () => {
+	const held: { files?: ModelFiles; backbone?: BackboneInterface; judge?: JudgeInterface } = {}
 	const signal = new AbortController().signal
 
-	afterAll(() => backbone.destroy())
+	beforeAll(async () => {
+		const files = await readModelFiles()
+		held.files = files
+		const backbone = await createBackbone(
+			new MemorySource(importBase(files.weights, files.tokenizer, files.config)),
+			{ executor: createThreadExecutor(createNodeThreadHost({ size: 15 })) },
+		)
+		held.backbone = backbone
+		const fixtures = await buildProbeHeadFixtures(
+			buildSeededProbeHeads(backbone.architecture.dimension, PROBE_CATEGORIES.length),
+			backbone.digest,
+			18,
+			'd'.repeat(64),
+		)
+		held.judge = createLearnJudge({
+			backbone,
+			heads: await Promise.all(
+				fixtures.map(async (fixture) =>
+					createHead(new MemorySource(buildHeadGGUF(fixture.record, fixture.weights)), {
+						backbone,
+					}),
+				),
+			),
+		})
+	})
+
+	afterAll(() => held.backbone?.destroy())
 
 	it('answers one call at the 75-token state at depth 18 within the 450 ms bar', async () => {
+		const files = requireValue(held.files, 'the model files')
+		const backbone = requireValue(held.backbone, 'the backbone')
+		const judge = requireValue(held.judge, 'the judge')
 		const state = requireValue(
 			cutState(backbone.tokenizer, files.readme, 75),
 			'a state of 75 tokens from the model card',
@@ -72,6 +86,9 @@ describe('the learn judge on SmolLM2-135M with seeded P2-shaped heads over 15 No
 	})
 
 	it('answers calls at the admitted limit of BACKBONE_LIMIT tokens at depth 18 with a p50 within the 450 ms bar', async () => {
+		const files = requireValue(held.files, 'the model files')
+		const backbone = requireValue(held.backbone, 'the backbone')
+		const judge = requireValue(held.judge, 'the judge')
 		expect(backbone.limit).toBe(BACKBONE_LIMIT)
 		const state = requireValue(
 			cutState(backbone.tokenizer, files.readme, BACKBONE_LIMIT),
@@ -105,21 +122,28 @@ describe('the learn judge on SmolLM2-135M with seeded P2-shaped heads over 15 No
 // alone. The depth of 12 ends on an attention block. Both depths are observations with no bar: the
 // 450 ms bar on this file comes with item 5's speed bar, at the same limit, by the user's ruling of
 // 2026-11-26.
-describe('the learn judge on Qwen3.5-0.8B q8_0 with a seeded binary head over 15 Node workers', async () => {
-	const { readme } = await readModelFiles()
-	const begun = performance.now()
-	const backbone = await createBackbone(await createFileSource(join(QWEN35_ROOT, 'model.gguf')), {
-		executor: createThreadExecutor(createNodeThreadHost({ size: 15 })),
-	})
-	const loaded = performance.now() - begun
+describe('the learn judge on Qwen3.5-0.8B q8_0 with a seeded binary head over 15 Node workers', () => {
+	const held: { readme?: string; backbone?: BackboneInterface; loaded?: number } = {}
 	const signal = new AbortController().signal
 
-	afterAll(() => backbone.destroy())
+	beforeAll(async () => {
+		held.readme = (await readModelFiles()).readme
+		const begun = performance.now()
+		held.backbone = await createBackbone(await createFileSource(join(QWEN35_ROOT, 'model.gguf')), {
+			executor: createThreadExecutor(createNodeThreadHost({ size: 15 })),
+		})
+		held.loaded = performance.now() - begun
+	})
+
+	afterAll(() => held.backbone?.destroy())
 
 	it(
 		'answers calls at the admitted limit of BACKBONE_LIMIT tokens at depth 12 and through the whole stack, and reports the percentiles at each depth',
 		{ timeout: 240_000 },
 		async () => {
+			const readme = requireValue(held.readme, 'the SmolLM2 model card')
+			const backbone = requireValue(held.backbone, 'the backbone')
+			const loaded = requireValue(held.loaded, 'the load duration')
 			expect([backbone.digest, backbone.strict, backbone.limit]).toStrictEqual([
 				QWEN35_DIGEST,
 				false,

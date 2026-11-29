@@ -1,3 +1,4 @@
+import type { BackboneInterface, TokenizerInterface } from '@src/core'
 import { createAgent } from '@orkestrel/agent'
 import { requireValue } from '@orkestrel/test'
 import { join } from 'node:path'
@@ -17,7 +18,7 @@ import {
 	readGGUFHeader,
 } from '@src/core'
 import { createFileSource, createNodeThreadHost } from '@src/server'
-import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildSpeedShape,
 	collectGeneration,
@@ -47,26 +48,31 @@ import {
 
 describe.each(INSTRUCT_MODELS)(
 	'greedy generation on $name in the strict mode over 15 Node workers',
-	async (model) => {
-		const files = await readCheckpointFiles(model.root)
-		const backbone = await createBackbone(
-			new MemorySource(importBase(files.weights, files.tokenizer, files.config, files.settings)),
-			{
-				executor: createThreadExecutor(createNodeThreadHost({ size: 15 })),
-				strict: true,
-				limit: 256,
-			},
-		)
-		const { tokenizer } = backbone
-		const template = createChatTemplate({
-			source: requireValue(tokenizer.template, 'the chat template the Instruct file carries'),
-			bosToken: tokenizer.decode([requireValue(tokenizer.begin, 'the begin token')]),
-			eosToken: tokenizer.decode([requireValue(tokenizer.end, 'the end token')]),
+	(model) => {
+		const held: { backbone?: BackboneInterface } = {}
+
+		beforeAll(async () => {
+			const files = await readCheckpointFiles(model.root)
+			held.backbone = await createBackbone(
+				new MemorySource(importBase(files.weights, files.tokenizer, files.config, files.settings)),
+				{
+					executor: createThreadExecutor(createNodeThreadHost({ size: 15 })),
+					strict: true,
+					limit: 256,
+				},
+			)
 		})
 
-		afterAll(() => backbone.destroy())
+		afterAll(() => held.backbone?.destroy())
 
 		it('answers the rendered chat prompt and ends with end on <|im_end|>, its text decoding cleanly', async () => {
+			const backbone = requireValue(held.backbone, 'the backbone')
+			const { tokenizer } = backbone
+			const template = createChatTemplate({
+				source: requireValue(tokenizer.template, 'the chat template the Instruct file carries'),
+				bosToken: tokenizer.decode([requireValue(tokenizer.begin, 'the begin token')]),
+				eosToken: tokenizer.decode([requireValue(tokenizer.end, 'the end token')]),
+			})
 			expect(backbone.digest).toBe(model.digest)
 			const prompt = tokenizer.encode(
 				template.render(SERVICE_MESSAGES, { addGenerationPrompt: true }),
@@ -96,12 +102,19 @@ describe.each(INSTRUCT_MODELS)(
 // C24 on the larger base, Node's half: the greedy and the seeded generation from the rendered chat
 // prompt write the tokens and reasons the cases declare, on the serial executor and on 15 Node
 // workers; the Chromium probe page reads the same file against the same cases.
-describe('host identity of greedy and seeded generation on SmolLM2-360M-Instruct from the rendered chat prompt, in the strict mode', async () => {
-	const files = await readCheckpointFiles(INSTRUCT_360M_ROOT)
-	const base = importBase(files.weights, files.tokenizer, files.config, files.settings)
-	const tokenizer = createTokenizer(readGGUFHeader(base).metadata)
+describe('host identity of greedy and seeded generation on SmolLM2-360M-Instruct from the rendered chat prompt, in the strict mode', () => {
+	const held: { base?: Uint8Array<ArrayBuffer>; tokenizer?: TokenizerInterface } = {}
+
+	beforeAll(async () => {
+		const files = await readCheckpointFiles(INSTRUCT_360M_ROOT)
+		const base = importBase(files.weights, files.tokenizer, files.config, files.settings)
+		held.base = base
+		held.tokenizer = createTokenizer(readGGUFHeader(base).metadata)
+	})
 
 	it('imports the pinned file, whose chat template renders the service conversation to the prompt every case reads', async () => {
+		const base = requireValue(held.base, 'the base')
+		const tokenizer = requireValue(held.tokenizer, 'the tokenizer')
 		expect(await digestBytes(base)).toBe(INSTRUCT_360M_BASE_DIGEST)
 		const template = createChatTemplate({
 			source: requireValue(tokenizer.template, 'the chat template the Instruct file carries'),
@@ -121,6 +134,8 @@ describe('host identity of greedy and seeded generation on SmolLM2-360M-Instruct
 	it.each(SERVICE_EXECUTORS)(
 		'writes the tokens and reasons the cases declare %s',
 		async (label, create) => {
+			const base = requireValue(held.base, 'the base')
+			const tokenizer = requireValue(held.tokenizer, 'the tokenizer')
 			const reading = await computeGenerationParity(base, INSTRUCT_360M_GENERATION_CASES, create)
 			console.info(
 				`generations on SmolLM2-360M-Instruct ${label}: ${reading.generations.map(([tokens, reason]) => `${JSON.stringify(tokenizer.decode(tokens))} (${tokens.length} tokens, ${reason})`).join('; ')}, digest ${reading.digest}`,
@@ -132,6 +147,7 @@ describe('host identity of greedy and seeded generation on SmolLM2-360M-Instruct
 	)
 
 	it('writes other tokens under a moved seed, so the comparison can fail', async () => {
+		const base = requireValue(held.base, 'the base')
 		const seeded = requireValue(INSTRUCT_360M_GENERATION_CASES[1], 'the seeded case')
 		const sampler = requireValue(seeded.sampler, "the seeded case's sampler")
 		const seed = requireValue(sampler.seed, "the seeded case's seed")
