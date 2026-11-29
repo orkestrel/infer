@@ -14,7 +14,7 @@ The live campaign is `ROADMAP.md` item 4's second chunk, Qwen3.5's 2B and 4B fil
 | `research/subjective.md` | subjective training over what the packages hold, and outside data into datasets: the answer, the stages, the pieces, and the user's rulings; it comes after learn and train |
 | `research/outside.md` | methods, judges, datasets with licences, provider terms quoted, cleaning practice, and what to leave out |
 | `research/qwen.md` | Qwen3.5's files, metadata, tensors, forward, states, memory, tokenizer, template, and gaps against learn, read for `ROADMAP.md` item 4 |
-| `research/qwen-agreement/` | the six scripts that drew, recorded, rendered, and read item 4's sealed agreement set, kept unchanged with their digests so its committed replay and rows can be regenerated |
+| `research/qwen-agreement/` | the six scripts that drew, recorded, rendered, and read item 4's sealed agreement set, and under `oracle/` the four oracle scripts the draw and the evidence read, kept unchanged with their digests so its committed replay and rows can be regenerated |
 | `research/train-reading/` | the protocol, seal, row generator, and result of train's one reading on Qwen3.5-0.8B, and the scripts that sealed the rows, embedded them, fitted and scored the heads, and read the hosts, each copied unchanged from train's ignored probe folder to run from it again; `research/qwen.md` § 13 reads them |
 | `research/template.md` | the fleet survey for an enriched `@orkestrel/template`, read for `ROADMAP.md` item 16 |
 

@@ -32,5 +32,28 @@ Each script's SHA-256 as copied:
 - `rows.test.ts`: `337cbe170586378ec093af4fbc70905f0944875c7d66217ba757036fb62fbafd`
 - `seal.test.ts`: `38f85fe685405e17ad1165c2cfafc65a2d15b62f765f9f2d2d8310bad95d7279`
 
+## The oracle's scripts
+
+`oracle/` holds four scripts from the throwaway forward that ran before learn's code, copied
+unchanged on 2026-11-28 from `tmp/probes/qwn-oracle/` before that folder went. `draw.test.ts` imports
+`prompts.ts` from it, and `evidence.test.ts` reads the record `record.test.ts` writes with
+`ORACLE_SET=real`. To run either, copy `oracle/` back to `tmp/probes/qwn-oracle/` first; to run the
+recorder, copy it there too and run its header's command with `ORACLE_SET=real` and `STUDY_OLLAMA`.
+`tiny.ts` builds the tiny files the recorder's `tiny` set reads, over learn's built `dist/`.
+
+| Script | Holds or produced |
+| --- | --- |
+| `oracle/prompts.ts` | The comparison's raw prompts: the tiny files' texts, the real file's prose, code, digits, accented text, and fixed chat lines, and the tokenizer texts. |
+| `oracle/record.test.ts` | Ollama's greedy replies with their log-probabilities, as `records/<set>.json`, on one dedicated CPU daemon; `real.json` is the record `evidence.test.ts` reads. |
+| `oracle/serve.ts` | The daemon's wrapper, which runs `ollama serve` and keeps its log. |
+| `oracle/tiny.ts` | The tiny `qwen35` files, as `files/<name>.gguf`. |
+
+Each script's SHA-256 as copied:
+
+- `oracle/prompts.ts`: `6aae304bc33ea66f92a2c09187a7d6f422df82bd76a16d363d7bfcdacd9b7d89`
+- `oracle/record.test.ts`: `1e44e2fef2aa8a13b7d1abc3937215cb12d18144d330c3b413efc081cff4dee9`
+- `oracle/serve.ts`: `19915e614f3e820248240760bb1436fe355db85fe340c5fb024f659f94a492f1`
+- `oracle/tiny.ts`: `96a98a9febf1f5ffb7c4de13a8ceb12eb2bc80e37f5dcace85028ce7f7dfca75`
+
 The recordings the replay came from stay under `tmp/studies/qwen/` until learn and train are
 published. The replay's digest names the recording the tests read.
