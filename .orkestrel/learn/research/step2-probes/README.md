@@ -56,3 +56,32 @@ bounds. Timings from an ordinary heavy ticket: an empty submission's median 0.17
 call encodes the forward, submits once, and reads back once. A stray copy of the reading the probe
 wrote at learn's root, untracked and byte-equal to its folder's copy, was removed by the
 Orchestrator.
+
+## `s2-unpack`, read (2026-11-29, journals `tmp/units/s2-unpack-1` and `-2`)
+
+**Every format decodes bit for bit on both cards.** BF16 (512 elements), `Q8_0` (512), `Q5_0`
+(512), `Q4_K` (2,048), and `Q6_K` (2,048) decoded in WGSL equal `widenTensor`'s decode on the NVIDIA
+card and the Intel one, scales subnormal, zero, negative zero, negative, and largest finite
+included; WGSL reads bytes out of 32-bit words, and `unpack2x16float` matched the integer half
+widening on all 63,490 non-NaN half patterns. Both controls failed in their own block alone: the
+`Q4_K` nibble swap at its 240 predicted elements, the `Q8_0` scale flip at its 32. No fallback
+adapter exists on either route, so claim 2's second hardware family here is the Intel card.
+
+**The timing reads behind at both row counts,** on the NVIDIA card, a placeholder `Q8_0` matrix of
+248,320 × 1,024 in one binding against learn's WebAssembly kernel on 15 workers in the same page,
+interleaved, both arms' products within their bounds: at 1 row 18.68 ms against 9.81 ms, at 64 rows
+838.66 ms against 170.60 ms. The probe's first kernel reads one byte at a time and synchronizes its
+workgroup six times per 8 rows: about 14 GB/s at 1 row, readback included. By the committed table,
+this opens a kernel question before claim 4 reads; brief 2 reads it in a probe first.
+
+**Brief 2's outcomes, fixed before it was sent** (`tmp/units/s2-unpack-brief-2.md`): the 1-row
+time split into the multiply alone (`timestamp-query`) and the readback alone, then one faster
+`Q8_0` kernel against brief 1's kernel and the WebAssembly arm, interleaved, at 1 and 64 rows.
+- **Ahead at 1 row:** claim 4 stays readable; `s2-wgsl` promotes this kernel.
+- **Ahead at 64 rows only:** prefill can beat the workers and decode can't yet; claim 4's decode
+  half is at risk, and `s2-wgsl` carries the 1-row question.
+- **Behind at both, the multiply alone ahead:** the readback costs the time; the one-readback seam
+  answers it, and the next check is a whole forward's readback.
+- **Behind at both, the multiply alone behind:** a design question for `s2-wgsl` before it builds.
+- **Control:** the faster kernel with one block's scale flipped fails the product bound in that row
+  alone.
