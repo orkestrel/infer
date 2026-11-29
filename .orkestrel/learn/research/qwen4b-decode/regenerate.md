@@ -31,6 +31,15 @@ and its shifted control fails at positions 1 to 3. On the reference, Ollama pick
 backquote at position 2, the token learn picks in both kernel modes, with its top two 0.735 nat
 apart: the committed **Turns** class.
 
+## The tracked fixture
+
+`convert.ts`, `s1-decode-read`'s brief 3 probe, wrote `tests/service/fixtures/decodeRows.json`
+(SHA-256 `27ee2c548f94705347837892e03dcfd8c8b6648da06f75bf28e60c7b137df51c`) from
+`read/rows-4b.jsonl`, each record unchanged, and with `--check` proves every record equal in order.
+Run it from learn's root as `node .orkestrel/learn/research/qwen4b-decode/convert.ts --check`, after
+pointing its `SOURCE` at the committed rows, which it already names. Its SHA-256 as copied:
+`88982dbd79c07e2d5a40fbe730b7cbff34ec492e8a1b47616e0c074e9c9cffe1`.
+
 Each file's SHA-256 as copied:
 
 - `bf16.json`: `33d12ec53844eda261e389a0a03a04528e90dd6accdd8f9e6d8c858807f3cb3b`

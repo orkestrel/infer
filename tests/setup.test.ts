@@ -205,8 +205,42 @@ import {
 	TINY_HYBRID_FAINT,
 	unitHybridHeads,
 } from './setup.js'
+import type { DecodeEntry } from './setup.js'
+import {
+	buildDecodeBlock,
+	buildDecodeFaults,
+	buildDecodeReference,
+	buildDecodeTotal,
+	buildDecodeUnits,
+	computeDecodeBound,
+	computeDecodeCenter,
+	drawDecodeActivations,
+	findDecodeReference,
+	findDecodeTensor,
+	isDecodeFormat,
+	isolateDecodeTensor,
+	judgeDecodeLevels,
+	listDecodeTensors,
+	mapDecodeRun,
+	mergeDecodeTallies,
+	parseDecodeRecords,
+	plantDecodeFault,
+	readDecodeControl,
+	readDecodeData,
+	readDecodeFile,
+	readDecodeHalf,
+	readDecodeLevels,
+	readDecodeProduct,
+	readDecodeRange,
+	readDecodeRow,
+	readDecodeTensor,
+	scanDecodeChange,
+	summarizeDecodeEntries,
+	DECODE_SHAPES,
+} from './setup.js'
 import {
 	exponentiate,
+	joinBytes,
 	computeActivationOffset,
 	computeElements,
 	computeMemoryLayout,
@@ -1860,5 +1894,328 @@ describe('setup tiny hybrid base and its reference forward', () => {
 		expect(logits.every(Number.isFinite)).toBe(true)
 		expect(computeHybridLogits(base, tokens.slice(0, 4), true)).not.toStrictEqual(logits)
 		expect(computeHybridLogits(buildTinyHybridBase(14), tokens, true)).not.toStrictEqual(logits)
+	})
+})
+
+describe('setup decoder helpers', () => {
+	it('reads every half-precision word as learn’s widenHalf widens it', () => {
+		const word = new DataView(new ArrayBuffer(2))
+		const unequal = Array.from({ length: 65536 }, (_, bits) => bits).filter((bits) => {
+			word.setUint16(0, bits, true)
+			return !Object.is(readDecodeHalf(word, 0), widenHalf(bits))
+		})
+		expect(unequal).toStrictEqual([])
+	})
+
+	it('reads each block format’s steps, shifts, and codes to the values the fixtures’ arithmetic gives', () => {
+		const rebuilt = QUANT_FORMATS.map((format) => {
+			const { bytes } = buildQuantBlock(format, 11)
+			const { steps, shifts, codes } = readDecodeLevels(format, bytes)
+			const { span } = DECODE_SHAPES[format]
+			return Float32Array.from(codes, (code, index) => {
+				const subblock = Math.floor(index / span)
+				return (steps[subblock] ?? Number.NaN) * code - (shifts[subblock] ?? Number.NaN)
+			})
+		})
+		expect(rebuilt).toStrictEqual(QUANT_FORMATS.map((format) => buildQuantBlock(format, 11).values))
+		expect(() => readDecodeLevels('Q8_0', new Uint8Array(33))).toThrow('Refused')
+		expect(() => readDecodeLevels('Q8_0', new Uint8Array(0))).toThrow('Refused')
+	})
+
+	it('lists the reference’s spacing under each exponent field, subnormal values included', () => {
+		const half = buildDecodeUnits('BF16')
+		const single = buildDecodeUnits('F32')
+		expect([half.length, half[127], half[128], half[1], half[0]]).toStrictEqual([
+			256,
+			2 ** -7,
+			2 ** -6,
+			2 ** -133,
+			2 ** -133,
+		])
+		expect([single[127], single[0]]).toStrictEqual([2 ** -23, 2 ** -149])
+	})
+
+	it('refuses a run whose counts disagree or whose step is not finite, and a format the rule skips', () => {
+		const levels = readDecodeLevels('Q8_0', buildDecodeBlock('Q8_0', [[0, 0x3c00]]))
+		const zeros = new Float32Array(32)
+		expect(() => judgeDecodeLevels('Q8_0', levels, zeros, new Float32Array(31), 'F32', 0)).toThrow(
+			'references',
+		)
+		expect(() =>
+			judgeDecodeLevels(
+				'Q8_0',
+				{ ...levels, steps: Float64Array.from([Number.POSITIVE_INFINITY]) },
+				zeros,
+				zeros,
+				'F32',
+				0,
+			),
+		).toThrow('step or shift')
+		expect(judgeDecodeLevels('Q8_0', levels, zeros, zeros, 'F32', 7)).toMatchObject({
+			checked: 32,
+			failed: 0,
+			blocks: [],
+		})
+		expect(() =>
+			readDecodeTensor(
+				{ name: 'plain', dimensions: [32, 1], format: 'F32', offset: 0 },
+				new Uint8Array(128),
+				new Uint8Array(128),
+				'F32',
+			),
+		).toThrow('which the rule does not read')
+	})
+
+	it('adds two tallies of one tensor and keeps the larger ratio', () => {
+		const one = {
+			elements: 32,
+			checked: 32,
+			zero: 0,
+			uneven: 0,
+			ends: 1,
+			failed: 2,
+			blocks: [0],
+			ratio: 0.5,
+			strays: 3,
+		}
+		const two = { ...one, zero: 1, ratio: 0.25, blocks: [4] }
+		expect(mergeDecodeTallies(one, two)).toStrictEqual({
+			elements: 64,
+			checked: 64,
+			zero: 1,
+			uneven: 0,
+			ends: 2,
+			failed: 4,
+			blocks: [0, 4],
+			ratio: 0.5,
+			strays: 6,
+		})
+	})
+
+	it('bounds the kernel arm’s gap by its roundings and its underflows', () => {
+		expect(computeDecodeBound(1, 32, 0)).toBe(8 * 2 ** -149)
+		expect(computeDecodeBound(1, 32, 1)).toBeGreaterThan(6 * 2 ** -24)
+		expect(computeDecodeBound(1, 32, 1)).toBeLessThan(6.001 * 2 ** -24)
+		expect(computeDecodeBound(9, 288, 1)).toBeGreaterThan(computeDecodeBound(1, 32, 1))
+	})
+
+	it('draws the same activations from one seed and others from another', () => {
+		const drawn = drawDecodeActivations(64, 5)
+		expect(drawn).toHaveLength(64)
+		expect(drawn.every(Number.isFinite)).toBe(true)
+		expect(drawDecodeActivations(64, 5)).toStrictEqual(drawn)
+		expect(drawDecodeActivations(64, 6)).not.toStrictEqual(drawn)
+	})
+
+	it('passes the kernel arm on a row and fails a read whose decoded side holds another scale', () => {
+		const row = joinBytes([buildQuantBlock('Q8_0', 1).bytes, buildQuantBlock('Q8_0', 2).bytes])
+		const input = drawDecodeActivations(64, 5)
+		expect(readDecodeProduct(TEST_ARCHITECTURE, 'Q8_0', row, input).passed).toBe(true)
+		expect(
+			readDecodeProduct(TEST_ARCHITECTURE, 'Q8_0', row, input, flipScales(row, [0], 14)).passed,
+		).toBe(false)
+		expect(() => readDecodeProduct(TEST_ARCHITECTURE, 'Q8_0', row.subarray(0, 34), input)).toThrow(
+			'takes 68 bytes',
+		)
+	})
+
+	it('reads a compressed fixture clean against its F32 twin and fails a planted scale in its block alone', () => {
+		const { compressed, twin } = buildCompressedBase()
+		const header = readGGUFHeader(compressed)
+		const reference = readGGUFHeader(twin)
+		const entries = readDecodeFile(compressed, header, twin, reference)
+		expect(entries.map((entry) => entry.name)).toStrictEqual(
+			listDecodeTensors(header).map((tensor) => tensor.name),
+		)
+		const clean = summarizeDecodeEntries(entries)
+		expect(Object.keys(clean.formats).toSorted()).toStrictEqual(['Q4_K', 'Q5_0', 'Q6_K', 'Q8_0'])
+		expect(Object.values(clean.formats).map((total) => total.strays)).toStrictEqual([0, 0, 0, 0])
+		expect(clean.failures).toStrictEqual([])
+		expect(clean.unpassed).toStrictEqual([])
+		const fault = buildDecodeFaults(
+			{ nibble: { offset: 16, length: 128 }, ql: { offset: 0, length: 128 } },
+			(value) => ((value & 0xf) << 4) | (value >> 4),
+		).scale
+		const tensor = findDecodeTensor(header, fault.format)
+		const { block } = computeDecodeCenter(tensor)
+		const copy = plantDecodeFault(
+			compressed,
+			header.offset + tensor.offset + block * GGUF_BLOCKS.Q8_0.bytes,
+			fault,
+		)
+		const planted = summarizeDecodeEntries(readDecodeFile(copy, header, twin, reference))
+		expect(planted.failures).toStrictEqual([[tensor.name, block]])
+	})
+
+	it('lists a header’s compressed tensors, picks a fault’s tensor and a reference, and refuses each absence', async () => {
+		const { compressed, twin } = buildCompressedBase()
+		const header = readGGUFHeader(compressed)
+		const reference = readGGUFHeader(twin)
+		expect(new Set(listDecodeTensors(header).map((tensor) => tensor.format))).toStrictEqual(
+			new Set(['Q4_K', 'Q5_0', 'Q6_K', 'Q8_0']),
+		)
+		expect(() => listDecodeTensors(reference)).toThrow('no compressed tensor')
+		const preferred = findDecodeTensor(header, 'Q4_K')
+		expect(preferred.name).toBe('blk.0.attn_q.weight')
+		expect(findDecodeTensor(header, 'Q5_0').format).toBe('Q5_0')
+		expect(() => findDecodeTensor(reference, 'Q4_K')).toThrow('Q4_K')
+		const found = findDecodeReference(reference, preferred)
+		expect([found.tensor.name, found.precision]).toStrictEqual(['blk.0.attn_q.weight', 'F32'])
+		expect(() => findDecodeReference(header, preferred)).toThrow('no BF16 or F32 reference')
+		expect(() => findDecodeReference(reference, { ...preferred, dimensions: [256] })).toThrow(
+			'other extents',
+		)
+		const data = readDecodeData(compressed, header, preferred)
+		expect(data).toHaveLength(computeTensorBytes(preferred))
+		expect(await readDecodeRange(new MemorySource(compressed), header, preferred)).toStrictEqual(
+			new Uint8Array(data),
+		)
+		expect(isolateDecodeTensor(header, preferred)).toMatchObject({
+			offset: 0,
+			tensors: [{ name: 'blk.0.attn_q.weight', offset: 0 }],
+		})
+		expect(isDecodeFormat('Q6_K')).toBe(true)
+		expect(isDecodeFormat('F16')).toBe(false)
+	})
+
+	it('reads the middle row and block of a tensor, and one row of its data', () => {
+		const wide = { name: 'wide', dimensions: [512, 4], format: 'Q4_K', offset: 0 } as const
+		expect(computeDecodeCenter(wide)).toStrictEqual({ row: 2, block: 5 })
+		const tensor = { name: 'rows', dimensions: [64, 3], format: 'Q8_0', offset: 0 } as const
+		const data = Uint8Array.from({ length: 204 }, (_, index) => index % 251)
+		expect(readDecodeRow(tensor, data, 1)).toStrictEqual(data.subarray(68, 136))
+	})
+
+	it('maps a byte rule over one run alone and scans the bytes it changed', () => {
+		const bytes = Uint8Array.from([1, 2, 3, 4, 5])
+		const copy = mapDecodeRun(bytes, 1, 3, (value) => value + 10)
+		expect([...copy]).toStrictEqual([1, 12, 13, 14, 5])
+		expect([...bytes]).toStrictEqual([1, 2, 3, 4, 5])
+		expect(scanDecodeChange(bytes, copy)).toStrictEqual({ count: 3, first: 1, last: 3 })
+		expect(scanDecodeChange(bytes, bytes)).toStrictEqual({ count: 0, first: -1, last: -1 })
+		expect(() => scanDecodeChange(bytes, copy.subarray(1))).toThrow('another length')
+	})
+
+	it.for([
+		['nibble', 16, 144],
+		['q5', 6, 22],
+		['ql', 0, 128],
+		['scale', 1, 2],
+	] as const)(
+		'plants the %s fault inside its region of one block alone, and refuses a block it leaves alike or lacks',
+		([name, first, end]) => {
+			const fault = buildDecodeFaults(
+				{ nibble: { offset: 16, length: 128 }, ql: { offset: 0, length: 128 } },
+				(value) => ((value & 0xf) << 4) | (value >> 4),
+			)[name]
+			const size = GGUF_BLOCKS[fault.format].bytes
+			const bytes = joinBytes([
+				buildQuantBlock(fault.format, 3).bytes,
+				buildQuantBlock(fault.format, 4).bytes,
+			])
+			const change = scanDecodeChange(bytes, plantDecodeFault(bytes, size, fault))
+			expect(change.count).toBeGreaterThan(0)
+			expect(change.first).toBeGreaterThanOrEqual(size + first)
+			expect(change.last).toBeLessThan(size + end)
+			expect(() => plantDecodeFault(new Uint8Array(size), 0, fault)).toThrow('no value')
+			expect(() => plantDecodeFault(bytes, 2 * size, fault)).toThrow('hold no')
+		},
+	)
+
+	it('reads the kernel arm around a planted row: both sides alike pass, and a mismatched pair fails', () => {
+		const tensor = { name: 'pair', dimensions: [64, 2], format: 'Q8_0', offset: 0 } as const
+		const data = joinBytes([1, 2, 3, 4].map((seed) => buildQuantBlock('Q8_0', seed).bytes))
+		const control = readDecodeControl(
+			TEST_ARCHITECTURE,
+			tensor,
+			data,
+			flipScales(data, [68], 14),
+			1,
+		)
+		expect([
+			control.honest.passed,
+			control.planted.passed,
+			control.mismatched.passed,
+		]).toStrictEqual([true, true, false])
+		expect(control.planted.decoded).not.toBe(control.honest.decoded)
+	})
+
+	it('builds a zeroed block with words joined at their bytes, and a reference of zeros with values set', () => {
+		const block = buildDecodeBlock('Q8_0', [
+			[0, 0x3c00],
+			[2, 0x0001],
+			[2, 0x0010],
+			[4, 0x7f7f],
+		])
+		expect(block).toHaveLength(34)
+		expect([...block.subarray(0, 7)]).toStrictEqual([0, 0x3c, 0x11, 0, 0x7f, 0x7f, 0])
+		const reference = buildDecodeReference(4, [[1, 2.5]])
+		expect([...new Float32Array(reference.buffer)]).toStrictEqual([0, 2.5, 0, 0])
+	})
+
+	it('sums entries by format and lists each failing block and each unpassed row', () => {
+		const tally = {
+			elements: 32,
+			checked: 32,
+			zero: 0,
+			uneven: 0,
+			ends: 2,
+			failed: 0,
+			blocks: [],
+			ratio: 0.5,
+			strays: 0,
+		}
+		const product = { kernel: 1, decoded: 1, bound: 0.5, exact: true, passed: true }
+		const clean: DecodeEntry = { name: 'one', format: 'Q8_0', tally, row: 0, product }
+		const failing: DecodeEntry = {
+			...clean,
+			name: 'two',
+			tally: { ...tally, failed: 3, blocks: [4, 9] },
+			product: { ...product, exact: false, passed: false },
+		}
+		expect(summarizeDecodeEntries([clean])).toStrictEqual({
+			formats: { Q8_0: buildDecodeTotal(1, 32, 2, 1) },
+			failures: [],
+			unpassed: [],
+		})
+		expect(summarizeDecodeEntries([clean, failing])).toStrictEqual({
+			formats: { Q8_0: { ...buildDecodeTotal(2, 64, 4, 1), failed: 3, passed: 1 } },
+			failures: [
+				['two', 4],
+				['two', 9],
+			],
+			unpassed: ['two'],
+		})
+	})
+
+	it('parses rows in their positions and refuses an empty list, another value, and a moved row', () => {
+		const record = {
+			position: 0,
+			name: 'one',
+			format: 'Q8_0',
+			dimensions: [32, 1],
+			row: 0,
+			tally: {
+				elements: 32,
+				checked: 32,
+				zero: 0,
+				uneven: 0,
+				ends: 0,
+				failed: 0,
+				blocks: [],
+				ratio: 0.5,
+				strays: 0,
+			},
+			product: { kernel: 1, decoded: 1, bound: 0.5, exact: true, passed: true },
+			share: 0,
+			seconds: { read: 0, rule: 0, kernel: 0 },
+			ticket: '2026-11-29T00:00:00.000Z',
+		}
+		const second = { ...record, position: 1, name: 'two' }
+		expect(parseDecodeRecords(JSON.stringify([record, second]))).toStrictEqual([record, second])
+		expect(parseDecodeRecords('[]')).toBeUndefined()
+		expect(parseDecodeRecords('[')).toBeUndefined()
+		expect(parseDecodeRecords(JSON.stringify([{ ...record, format: 'F16' }]))).toBeUndefined()
+		expect(parseDecodeRecords(JSON.stringify([second]))).toBeUndefined()
 	})
 })

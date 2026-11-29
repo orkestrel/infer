@@ -124,10 +124,23 @@ import {
 	writeProjectorWeights,
 	computeTopK,
 	createDrafter,
+	ACTIVATION_FORMATS,
+	buildQuantizeArguments,
+	Kernel,
 } from '@src/core'
 import { collectQuestionKeys } from '@orkestrel/agent'
 import { decodeBase64 } from '@orkestrel/codec'
-import { attempt, seededRandom } from '@orkestrel/contract'
+import {
+	arrayOf,
+	attempt,
+	isBoolean,
+	isFiniteNumber,
+	isString,
+	literalOf,
+	parseJSON,
+	recordOf,
+	seededRandom,
+} from '@orkestrel/contract'
 import {
 	captureError,
 	createRecorder,
@@ -9949,4 +9962,1261 @@ export async function createJPEGChat(
 		limit: JPEG_CHAT_ENCODER_LIMIT,
 	})
 	return { backbone, encoder }
+}
+
+/** Names a block format the decoder rule reads. */
+export type DecodeFormat = 'Q4_K' | 'Q5_0' | 'Q6_K' | 'Q8_0'
+
+/** Names a format the decoder rule's reference tensor holds. */
+export type DecodeReferenceFormat = 'BF16' | 'F32'
+
+/** Names a fault planted in one block: a nibble swap by the block's format, or a scale flip. */
+export type DecodeFaultName = 'nibble' | 'q5' | 'ql' | 'scale'
+
+/** Describes how one format's elements sit under their steps. */
+export interface DecodeShape {
+	/** Holds the elements of one sub-block, the run that shares one step. */
+	readonly span: number
+	/** Holds the least code, where the quantizer clamps, or `undefined` where it never clamps low. */
+	readonly low: number | undefined
+	/** Holds the greatest code, where the quantizer clamps, or `undefined` where it never clamps high. */
+	readonly high: number | undefined
+	/** Holds the share of a step the bound adds beyond half a step. */
+	readonly allowance: number
+	/** Holds the least amount the allowance takes, where the stored scale is a subnormal half. */
+	readonly floor: number
+}
+
+/** Describes what a run of blocks stores: a step and a shift per sub-block, and a code per element. */
+export interface DecodeLevels {
+	/** Holds each sub-block's signed step, the spacing between neighbouring levels. */
+	readonly steps: Float64Array
+	/** Holds each sub-block's shift, subtracted from every level; 0 outside `Q4_K`. */
+	readonly shifts: Float64Array
+	/** Holds each element's stored code. */
+	readonly codes: Int8Array
+}
+
+/** Describes what the rule read over one sub-block. */
+export interface DecodeVerdict {
+	/** Counts the failing elements. */
+	readonly failed: number
+	/** Counts the elements that pass by the end-level case alone. */
+	readonly ends: number
+	/** Holds the largest gap over its bound among the elements the end-level case does not reach. */
+	readonly ratio: number
+	/** Counts the elements whose decoded value is not the stored level rounded to single precision. */
+	readonly strays: number
+}
+
+/** Describes what the rule read over one run of a tensor's blocks. */
+export interface DecodeTally {
+	/** Counts the elements read. */
+	readonly elements: number
+	/** Counts the elements judged against a bound, those of every sub-block with a non-zero step. */
+	readonly checked: number
+	/** Counts the sub-blocks whose step is zero. */
+	readonly zero: number
+	/** Counts the zero-step sub-blocks that do not decode to one constant. */
+	readonly uneven: number
+	/** Counts the elements that pass by the end-level case alone. */
+	readonly ends: number
+	/** Counts the failing elements. */
+	readonly failed: number
+	/** Lists the failing blocks, by their index in the tensor, ascending. */
+	readonly blocks: readonly number[]
+	/** Holds the largest gap over its bound among the elements the end-level case does not reach. */
+	readonly ratio: number
+	/** Counts the elements whose decoded value is not the stored level rounded to single precision. */
+	readonly strays: number
+}
+
+/** Describes what the kernel arm read on one weight row. */
+export interface DecodeProduct {
+	/** Holds the strict kernel's product. */
+	readonly kernel: number
+	/** Holds the double-precision product over the decoded row with the kernel's activations. */
+	readonly decoded: number
+	/** Holds the bound the gap between the two must stay within. */
+	readonly bound: number
+	/** If `true`, the kernel's product is the decoded product rounded to single precision. */
+	readonly exact: boolean
+	/** If `true`, the gap is within the bound. */
+	readonly passed: boolean
+}
+
+/** Describes one compressed tensor's readings by both arms. */
+export interface DecodeEntry {
+	/** Holds the tensor's name. */
+	readonly name: string
+	/** Holds the tensor's format. */
+	readonly format: DecodeFormat
+	/** Holds the nearest-level rule's tally. */
+	readonly tally: DecodeTally
+	/** Holds the row the kernel arm read. */
+	readonly row: number
+	/** Holds the kernel arm's reading. */
+	readonly product: DecodeProduct
+}
+
+/** Describes one tensor's row of the committed 4B rows fixture. */
+export interface DecodeRecord extends DecodeEntry {
+	/** Holds the tensor's position among the file's compressed tensors, in header order. */
+	readonly position: number
+	/** Holds the tensor's extents, innermost first. */
+	readonly dimensions: readonly number[]
+	/** Holds the kernel arm's gap over its bound. */
+	readonly share: number
+	/** Holds the seconds the recorded read took: the two range reads and each arm. */
+	readonly seconds: { readonly read: number; readonly rule: number; readonly kernel: number }
+	/** Holds the time the recorded read's run started, in ISO 8601. */
+	readonly ticket: string
+}
+
+/** Describes the totals of one format's entries. */
+export interface DecodeTotal {
+	/** Counts the tensors. */
+	readonly tensors: number
+	/** Counts the elements read. */
+	readonly elements: number
+	/** Counts the elements judged against a bound. */
+	readonly checked: number
+	/** Counts the sub-blocks whose step is zero. */
+	readonly zero: number
+	/** Counts the zero-step sub-blocks that do not decode to one constant. */
+	readonly uneven: number
+	/** Counts the elements that pass by the end-level case alone. */
+	readonly ends: number
+	/** Counts the failing elements. */
+	readonly failed: number
+	/** Counts the elements whose decoded value is not the stored level rounded to single precision. */
+	readonly strays: number
+	/** Counts the rows the kernel arm passes. */
+	readonly passed: number
+	/** Counts the rows whose kernel product is the decoded product rounded to single precision. */
+	readonly exact: number
+}
+
+/** Describes a set of entries by format, and what either arm fails. */
+export interface DecodeSummary {
+	/** Holds each format's totals, by format name. */
+	readonly formats: Readonly<Record<string, DecodeTotal>>
+	/** Lists each failing block as its tensor's name and its index, in entry order. */
+	readonly failures: ReadonlyArray<readonly [name: string, block: number]>
+	/** Lists the tensors whose row the kernel arm fails. */
+	readonly unpassed: readonly string[]
+}
+
+/** Describes a run of bytes inside one block. */
+export interface DecodeRegion {
+	/** Holds the run's byte offset in a block. */
+	readonly offset: number
+	/** Holds the run's length in bytes. */
+	readonly length: number
+}
+
+/** Describes how one fault plants itself in a block. */
+export interface DecodeFault {
+	/** Holds the format whose block the fault changes. */
+	readonly format: DecodeFormat
+	/** Copies bytes with the fault in the block that starts at a byte offset. */
+	readonly plant: (bytes: Uint8Array, start: number) => Uint8Array<ArrayBuffer>
+}
+
+/** Describes what the kernel arm reads around one planted row. */
+export interface DecodeControl {
+	/** Holds the arm's reading with both sides on the clean row. */
+	readonly honest: DecodeProduct
+	/** Holds the arm's reading with both sides on the planted row. */
+	readonly planted: DecodeProduct
+	/** Holds the arm's reading with the kernel on the clean row and the decoded side on the planted row. */
+	readonly mismatched: DecodeProduct
+}
+
+/**
+ * Holds each format's sub-block, clamped end codes, and allowance.
+ *
+ * @remarks
+ * A quantizer's last pass (ggml-quants.c, such as `quantize_row_q4_K_ref` and its `_impl`) rounds each
+ * source weight to the nearest level under the scales it stored, so a correct decode sits within half
+ * a step of the reference. The rule reads each block's steps and codes from the bytes in the order
+ * llama.cpp's structs and `get_scale_min_k4` give them, apart from learn's decoders, and judges the
+ * values learn's `widenTensor` decodes.
+ *
+ * The `Q8_0` quantizer divides by the unrounded scale `d = amax / 127` and stores `d` rounded to half
+ * precision as `h`, with `|h - d| <= |d| / 2048` for a normal half, so
+ * `|x - q h| <= |d| / 2 + 127 |d| / 2048 <= |h| (1 / 2 + 255 / 4094)`. The `Q5_0` quantizer divides by
+ * the unrounded `d = max / -16`, rounds `x / d + 16.5` down, clamps the code at 15, and stores `d` in
+ * half precision, so `|x - q h| <= |h| (1 / 2 + 33 / 4094)`; the value of largest magnitude maps to
+ * code -16, so no value clamps low. Under `2^-14` the half is subnormal and `|h - d|` reaches `2^-25`,
+ * so `|x - q h| <= |h| / 2 + (2 qmax + 1) 2^-26`, which is each floor.
+ */
+export const DECODE_SHAPES: Readonly<Record<DecodeFormat, DecodeShape>> = Object.freeze({
+	Q4_K: Object.freeze({ span: 32, low: 0, high: 15, allowance: 0, floor: 0 }),
+	Q5_0: Object.freeze({
+		span: 32,
+		low: undefined,
+		high: 15,
+		allowance: 33 / 4094,
+		floor: 33 * 2 ** -26,
+	}),
+	Q6_K: Object.freeze({ span: 16, low: -32, high: 31, allowance: 0, floor: 0 }),
+	Q8_0: Object.freeze({
+		span: 32,
+		low: undefined,
+		high: undefined,
+		allowance: 255 / 4094,
+		floor: 255 * 2 ** -26,
+	}),
+})
+
+/** Holds the unit roundoff of single precision. */
+export const SINGLE_ROUNDOFF = 2 ** -24
+
+/** Holds the unit roundoff of double precision. */
+export const DOUBLE_ROUNDOFF = 2 ** -53
+
+/** Holds the blocks the rule decodes at a time, which bounds the memory one tensor takes. */
+export const DECODE_RUN_BLOCKS = 4096
+
+/** Holds the seed of the kernel arm's activations at position 0 of a file's compressed tensors. */
+export const DECODE_SEED = 0xdec0
+
+/** Holds the seed of the kernel arm's activations around a planted row. */
+export const DECODE_PLANT_SEED = 0xc0
+
+/** Holds the bytes of a `Q5_0` block its nibble swap takes: the 16 nibble bytes. */
+export const DECODE_Q5_REGION: DecodeRegion = Object.freeze({ offset: 6, length: 16 })
+
+/**
+ * Builds the totals of tensors the rule reads clean and the kernel arm passes: every element judged,
+ * none failing, no zero-step sub-block, and no stray value.
+ *
+ * @param tensors - The format's tensors
+ * @param elements - Their elements
+ * @param ends - The elements that pass by the end-level case
+ * @param exact - The rows whose kernel product is exact
+ * @returns The totals
+ */
+export function buildDecodeTotal(
+	tensors: number,
+	elements: number,
+	ends: number,
+	exact: number,
+): DecodeTotal {
+	return Object.freeze({
+		tensors,
+		elements,
+		checked: elements,
+		zero: 0,
+		uneven: 0,
+		ends,
+		failed: 0,
+		strays: 0,
+		passed: tensors,
+		exact,
+	})
+}
+
+/**
+ * Lists the rehearsal's cases over SmolLM2-135M-Instruct's compressed files, by the key
+ * `OLLAMA_MODELS` gives each: each fault planted in the file with the elements it failed, and the
+ * clean file's totals by format, as read on 2026-11-29.
+ */
+export const DECODE_REHEARSALS: ReadonlyArray<
+	readonly [
+		file: string,
+		faults: ReadonlyArray<readonly [fault: DecodeFaultName, failed: number]>,
+		totals: Readonly<Record<string, DecodeTotal>>,
+	]
+> = Object.freeze([
+	[
+		'q4km',
+		[
+			['nibble', 230],
+			['q5', 30],
+		],
+		{
+			Q4_K: buildDecodeTotal(16, 14_155_776, 14_711, 1),
+			Q5_0: buildDecodeTotal(166, 78_077_952, 146_470, 42),
+			Q6_K: buildDecodeTotal(14, 12_386_304, 259, 2),
+			Q8_0: buildDecodeTotal(15, 29_859_840, 0, 6),
+		},
+	],
+	[
+		'q6k',
+		[['ql', 246]],
+		{
+			Q6_K: buildDecodeTotal(30, 26_542_080, 554, 6),
+			Q8_0: buildDecodeTotal(181, 107_937_792, 0, 51),
+		},
+	],
+	['q8', [['scale', 32]], { Q8_0: buildDecodeTotal(211, 134_479_872, 0, 59) }],
+])
+
+/**
+ * Holds the SHA-256 of tests/service/fixtures/decodeRows.json, the rows the rule and the kernel arm
+ * read on 2026-11-29 over every compressed tensor of Ollama's `qwen3.5:4b-q4_K_M` file against its
+ * `qwen3.5:4b-bf16` file.
+ */
+export const DECODE_ROWS_DIGEST: Digest =
+	'27ee2c548f94705347837892e03dcfd8c8b6648da06f75bf28e60c7b137df51c'
+
+/** Holds the totals of those rows by format. */
+export const DECODE_ROWS_TOTALS: Readonly<Record<string, DecodeTotal>> = Object.freeze({
+	Q4_K: buildDecodeTotal(176, 3_166_699_520, 3_256_108, 20),
+	Q6_K: buildDecodeTotal(25, 1_034_158_080, 21_072, 7),
+	Q8_0: buildDecodeTotal(48, 3_932_160, 0, 2),
+})
+
+/** Holds the byte sizes of the two files those rows read. */
+export const DECODE_FILE_SIZES = Object.freeze({
+	file: 2_648_593_216,
+	reference: 8_666_611_968,
+})
+
+/** Lists one tensor of each of the 4B file's compressed formats, which a proof reads again. */
+export const DECODE_LIVE_TENSORS: readonly string[] = Object.freeze([
+	'blk.0.attn_gate.weight',
+	'blk.0.ffn_down.weight',
+	'blk.0.ssm_alpha.weight',
+])
+
+/**
+ * Lists the 4B file's block faults, each in the middle block of the middle row of its tensor: the
+ * bytes it changes and the elements that failed on 2026-11-29.
+ */
+export const DECODE_BLOCK_CONTROLS: ReadonlyArray<
+	readonly [fault: DecodeFaultName, tensor: string, block: number, changed: number, failed: number]
+> = Object.freeze([
+	['nibble', 'blk.0.attn_gate.weight', 20_485, 120, 240],
+	['ql', 'blk.0.ffn_down.weight', 46_098, 122, 243],
+	['scale', 'blk.0.ssm_alpha.weight', 1_320, 1, 32],
+])
+
+/**
+ * Holds what the 4B file's exponent flip, in every block's scale of `STUDY_QWEN4B_TENSOR`, read on
+ * 2026-11-29: the bytes it changes, the blocks it fails, and the elements that failed.
+ */
+export const DECODE_FLIP_CONTROL = Object.freeze({
+	changed: 2_560,
+	blocks: 2_560,
+	failed: 81_266,
+})
+
+/** Checks whether a value names a block format the decoder rule reads. */
+export const isDecodeFormat = literalOf('Q4_K', 'Q5_0', 'Q6_K', 'Q8_0')
+
+/** Checks whether a value is a row of the committed 4B rows fixture. */
+export const isDecodeRecord = recordOf({
+	position: isFiniteNumber,
+	name: isString,
+	format: isDecodeFormat,
+	dimensions: arrayOf(isFiniteNumber),
+	row: isFiniteNumber,
+	tally: recordOf({
+		elements: isFiniteNumber,
+		checked: isFiniteNumber,
+		zero: isFiniteNumber,
+		uneven: isFiniteNumber,
+		ends: isFiniteNumber,
+		failed: isFiniteNumber,
+		blocks: arrayOf(isFiniteNumber),
+		ratio: isFiniteNumber,
+		strays: isFiniteNumber,
+	}),
+	product: recordOf({
+		kernel: isFiniteNumber,
+		decoded: isFiniteNumber,
+		bound: isFiniteNumber,
+		exact: isBoolean,
+		passed: isBoolean,
+	}),
+	share: isFiniteNumber,
+	seconds: recordOf({ read: isFiniteNumber, rule: isFiniteNumber, kernel: isFiniteNumber }),
+	ticket: isString,
+})
+
+/**
+ * Parses the committed 4B rows fixture.
+ *
+ * @param text - The fixture's text, a JSON array of rows
+ * @returns The rows; `undefined` when the text holds no row, a value that is no row, or a row out of
+ * its position
+ */
+export function parseDecodeRecords(text: string): readonly DecodeRecord[] | undefined {
+	const parsed = parseJSON(text)
+	if (!arrayOf(isDecodeRecord)(parsed) || parsed.length === 0) return undefined
+	return parsed.every((record, position) => record.position === position) ? parsed : undefined
+}
+
+/**
+ * Reads a half-precision value by placing its bits in a single-precision word, apart from learn's
+ * decoders.
+ *
+ * @param view - The bytes
+ * @param offset - The value's byte offset, little-endian
+ * @returns The value
+ */
+export function readDecodeHalf(view: DataView, offset: number): number {
+	const bits = view.getUint16(offset, true)
+	const sign = bits >>> 15
+	const exponent = (bits >>> 10) & 0x1f
+	const fraction = bits & 0x3ff
+	if (exponent === 0) return (sign === 0 ? 1 : -1) * fraction * 2 ** -24
+	const word = new DataView(new ArrayBuffer(4))
+	const widened = exponent === 31 ? 255 : exponent + 112
+	word.setUint32(0, ((sign << 31) | (widened << 23) | (fraction << 13)) >>> 0)
+	return word.getFloat32(0)
+}
+
+/**
+ * Reads one sub-block's signed step: a `Q4_K` block's `d` times the sub-block's 6-bit scale as
+ * `get_scale_min_k4` reads it, a `Q6_K` block's `d` times the sub-block's signed byte, or a `Q5_0`
+ * or `Q8_0` block's `d`.
+ *
+ * @param format - The format
+ * @param view - A run of whole blocks
+ * @param subblock - The sub-block's index in the run
+ * @returns The step
+ */
+export function readDecodeStep(format: DecodeFormat, view: DataView, subblock: number): number {
+	if (format === 'Q8_0') return readDecodeHalf(view, 34 * subblock)
+	if (format === 'Q5_0') return readDecodeHalf(view, 22 * subblock)
+	if (format === 'Q6_K') {
+		const start = 210 * Math.floor(subblock / 16)
+		return readDecodeHalf(view, start + 208) * view.getInt8(start + 192 + (subblock % 16))
+	}
+	// A Q4_K block holds d, dmin, 12 scale bytes from byte 4, then 128 bytes of nibbles.
+	const start = 144 * Math.floor(subblock / 8)
+	const part = subblock % 8
+	const scale =
+		part < 4
+			? view.getUint8(start + 4 + part) & 63
+			: (view.getUint8(start + 8 + part) & 0xf) | ((view.getUint8(start + part) >> 6) << 4)
+	return readDecodeHalf(view, start) * scale
+}
+
+/**
+ * Reads one `Q4_K` sub-block's shift: the block's `dmin` times the sub-block's 6-bit minimum.
+ *
+ * @param view - A run of whole `Q4_K` blocks
+ * @param subblock - The sub-block's index in the run
+ * @returns The shift
+ */
+export function readDecodeShift(view: DataView, subblock: number): number {
+	const start = 144 * Math.floor(subblock / 8)
+	const part = subblock % 8
+	const minimum =
+		part < 4
+			? view.getUint8(start + 8 + part) & 63
+			: (view.getUint8(start + 8 + part) >> 4) | ((view.getUint8(start + 4 + part) >> 6) << 4)
+	return readDecodeHalf(view, start + 2) * minimum
+}
+
+/**
+ * Reads one element's stored code.
+ *
+ * @remarks
+ * `Q4_K`: run `r` of 64 elements takes the low nibbles of nibble bytes `32 r` to `32 r + 31` for its
+ * first 32 elements and the high nibbles for its last 32. `Q6_K`: in each half of 128 elements,
+ * element `32 p + l` takes the low (`p` under 2) or high nibble of byte `32 (p mod 2) + l` of its
+ * half's low nibbles and bit pair `p` of byte `l` of its half's high pairs, less 32. `Q5_0`: element
+ * `j` of a block of `d`, a 32-bit word of fifth bits, and 16 nibble bytes takes the low (`j` under
+ * 16) or high nibble of byte `j mod 16` and bit `j` of the word as its fifth bit, less 16. `Q8_0`:
+ * the element's signed byte.
+ *
+ * @param format - The format
+ * @param view - A run of whole blocks
+ * @param index - The element's index in the run
+ * @returns The code
+ */
+export function readDecodeCode(format: DecodeFormat, view: DataView, index: number): number {
+	if (format === 'Q8_0') return view.getInt8(34 * Math.floor(index / 32) + 2 + (index % 32))
+	if (format === 'Q5_0') {
+		const start = 22 * Math.floor(index / 32)
+		const lane = index % 32
+		const packed = view.getUint8(start + 6 + (lane % 16))
+		const nibble = lane < 16 ? packed & 0xf : packed >> 4
+		return (nibble | (((view.getUint32(start + 2, true) >>> lane) & 1) << 4)) - 16
+	}
+	const within = index % 256
+	if (format === 'Q4_K') {
+		const start = 144 * Math.floor(index / 256)
+		const packed = view.getUint8(start + 16 + 32 * Math.floor(within / 64) + (within % 32))
+		return Math.floor(within / 32) % 2 === 0 ? packed & 0xf : packed >> 4
+	}
+	const start = 210 * Math.floor(index / 256)
+	const half = Math.floor(within / 128)
+	const part = Math.floor((within % 128) / 32)
+	const lane = within % 32
+	const packed = view.getUint8(start + 64 * half + 32 * (part % 2) + lane)
+	const nibble = part < 2 ? packed & 0xf : packed >> 4
+	const pair = (view.getUint8(start + 128 + 32 * half + lane) >> (2 * part)) & 3
+	return (nibble | (pair << 4)) - 32
+}
+
+/**
+ * Reads the steps, shifts, and codes a run of whole blocks stores.
+ *
+ * @param format - The format
+ * @param bytes - The run's bytes
+ * @returns The levels
+ * @throws Thrown when the bytes hold no block or a part of one
+ */
+export function readDecodeLevels(format: DecodeFormat, bytes: Uint8Array): DecodeLevels {
+	const { elements, bytes: size } = GGUF_BLOCKS[format]
+	const blocks = bytes.length / size
+	if (!Number.isInteger(blocks) || blocks === 0)
+		throw new Error(`Refused: ${bytes.length} bytes are no whole number of ${format} blocks`)
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+	const steps = new Float64Array((blocks * elements) / DECODE_SHAPES[format].span)
+	const shifts = new Float64Array(steps.length)
+	const codes = new Int8Array(blocks * elements)
+	for (let subblock = 0; subblock < steps.length; subblock += 1) {
+		steps[subblock] = readDecodeStep(format, view, subblock)
+		shifts[subblock] = format === 'Q4_K' ? readDecodeShift(view, subblock) : 0
+	}
+	for (let index = 0; index < codes.length; index += 1) {
+		codes[index] = readDecodeCode(format, view, index)
+	}
+	return { steps, shifts, codes }
+}
+
+/**
+ * Lists the reference's rounding unit under each of the 256 single-precision exponent fields: the
+ * spacing of the reference format at a value of that exponent, at least its subnormal spacing.
+ *
+ * @param precision - The reference's format
+ * @returns The units, indexed by exponent field
+ */
+export function buildDecodeUnits(precision: DecodeReferenceFormat): Float64Array {
+	const mantissa = precision === 'BF16' ? 7 : 23
+	return Float64Array.from(
+		{ length: 256 },
+		(_, field) => 2 ** (Math.max(field - 127, -126) - mantissa),
+	)
+}
+
+/**
+ * Judges one sub-block by the nearest-level rule.
+ *
+ * @remarks
+ * An element of a sub-block with a non-zero step passes when `|reference - decoded| <= |step| / 2 +
+ * max(allowance |step|, floor) + unit + 2^-23 |shift|`, where `unit` is the reference format's
+ * spacing at the reference value. The last term, 0 outside `Q4_K`, covers that quantizer's
+ * single-precision `(x + shift) / step`, which can round a value on a level midpoint to the farther
+ * level. An element also passes by the end-level case: its code is an end code, the reference lies
+ * beyond that end level, on the side away from the other levels, and the decoded value is the end
+ * level rounded to single precision. A sub-block with a zero step is judged by one rule alone: all its
+ * elements decode to one constant, or every one of them fails.
+ *
+ * @param format - The format
+ * @param levels - The run's levels
+ * @param decoded - The run's decoded values
+ * @param reference - The run's reference values
+ * @param units - The reference's units, as `buildDecodeUnits` lists them
+ * @param subblock - The sub-block's index in the run
+ * @returns The verdict
+ * @throws Thrown, refusing a verdict, when a decoded or reference value is not finite
+ */
+export function judgeDecodeSubblock(
+	format: DecodeFormat,
+	levels: DecodeLevels,
+	decoded: Float32Array,
+	reference: Float32Array,
+	units: Float64Array,
+	subblock: number,
+): DecodeVerdict {
+	const { span, low, high, allowance, floor } = DECODE_SHAPES[format]
+	const step = levels.steps[subblock] ?? Number.NaN
+	const shift = levels.shifts[subblock] ?? Number.NaN
+	const reach =
+		Math.abs(step) / 2 +
+		Math.max(Math.abs(step) * allowance, floor) +
+		2 * SINGLE_ROUNDOFF * Math.abs(shift)
+	const words = new Uint32Array(reference.buffer, reference.byteOffset, reference.length)
+	const start = subblock * span
+	let failed = 0
+	let ends = 0
+	let ratio = 0
+	let strays = 0
+	let uneven = false
+	for (let index = start; index < start + span; index += 1) {
+		const value = decoded[index] ?? Number.NaN
+		const truth = reference[index] ?? Number.NaN
+		if (!Number.isFinite(value) || !Number.isFinite(truth))
+			throw new Error(`Refused: element ${index} of a ${format} run is not finite`)
+		const code = levels.codes[index] ?? 0
+		const level = step * code - shift
+		if (value !== Math.fround(level)) strays += 1
+		if (step === 0) {
+			if (value !== decoded[start]) uneven = true
+			continue
+		}
+		const gap = Math.abs(truth - value)
+		const bound = reach + (units[((words[index] ?? 0) >>> 23) & 255] ?? Number.NaN)
+		const outward = code === low ? -Math.sign(step) : code === high ? Math.sign(step) : 0
+		const beyond = (truth - level) * outward > 0 && value === Math.fround(level)
+		if (!beyond && gap > bound) failed += 1
+		if (beyond && gap > bound) ends += 1
+		if (!beyond && gap / bound > ratio) ratio = gap / bound
+	}
+	return { failed: uneven ? span : failed, ends, ratio, strays }
+}
+
+/**
+ * Judges a run of a tensor's blocks by the nearest-level rule, sub-block by sub-block, as
+ * `judgeDecodeSubblock` states.
+ *
+ * @param format - The format
+ * @param levels - The run's levels
+ * @param decoded - The run's decoded values
+ * @param reference - The run's reference values
+ * @param precision - The reference's format
+ * @param first - The tensor's block the run starts at, which the failing blocks count from
+ * @returns The tally
+ * @throws Thrown, refusing a verdict, when the run is empty, the counts disagree, or a step, a shift,
+ * a decoded value, or a reference value is not finite
+ */
+export function judgeDecodeLevels(
+	format: DecodeFormat,
+	levels: DecodeLevels,
+	decoded: Float32Array,
+	reference: Float32Array,
+	precision: DecodeReferenceFormat,
+	first: number,
+): DecodeTally {
+	const { span } = DECODE_SHAPES[format]
+	const count = levels.codes.length
+	if (count === 0 || decoded.length !== count || reference.length !== count)
+		throw new Error(
+			`Refused: ${count} codes, ${decoded.length} decoded values, ${reference.length} references`,
+		)
+	if (![levels.steps, levels.shifts].every((values) => values.every(Number.isFinite)))
+		throw new Error(`Refused: a ${format} step or shift is not finite`)
+	const units = buildDecodeUnits(precision)
+	const subblocks = count / span
+	const failures = new Uint16Array(subblocks)
+	const passes = new Uint16Array(subblocks)
+	const strayed = new Uint16Array(subblocks)
+	const ratios = new Float64Array(subblocks)
+	for (let subblock = 0; subblock < subblocks; subblock += 1) {
+		const verdict = judgeDecodeSubblock(format, levels, decoded, reference, units, subblock)
+		failures[subblock] = verdict.failed
+		passes[subblock] = verdict.ends
+		strayed[subblock] = verdict.strays
+		ratios[subblock] = verdict.ratio
+	}
+	const per = GGUF_BLOCKS[format].elements / span
+	const zero = levels.steps.reduce((total, step) => total + (step === 0 ? 1 : 0), 0)
+	const failing = Array.from(failures.keys()).filter((subblock) => (failures[subblock] ?? 0) > 0)
+	return {
+		elements: count,
+		checked: count - zero * span,
+		zero,
+		uneven: failing.filter((subblock) => levels.steps[subblock] === 0).length,
+		ends: passes.reduce((total, value) => total + value, 0),
+		failed: failures.reduce((total, value) => total + value, 0),
+		blocks: [...new Set(failing.map((subblock) => first + Math.floor(subblock / per)))],
+		ratio: ratios.reduce((peak, value) => Math.max(peak, value), 0),
+		strays: strayed.reduce((total, value) => total + value, 0),
+	}
+}
+
+/**
+ * Adds two tallies of one tensor, the second's blocks following the first's.
+ *
+ * @param one - The earlier run's tally
+ * @param two - The later run's tally
+ * @returns The sum, with the larger ratio
+ */
+export function mergeDecodeTallies(one: DecodeTally, two: DecodeTally): DecodeTally {
+	return {
+		elements: one.elements + two.elements,
+		checked: one.checked + two.checked,
+		zero: one.zero + two.zero,
+		uneven: one.uneven + two.uneven,
+		ends: one.ends + two.ends,
+		failed: one.failed + two.failed,
+		blocks: [...one.blocks, ...two.blocks],
+		ratio: Math.max(one.ratio, two.ratio),
+		strays: one.strays + two.strays,
+	}
+}
+
+/**
+ * Reads one tensor by the nearest-level rule, `DECODE_RUN_BLOCKS` blocks at a time.
+ *
+ * @param tensor - The compressed tensor, whose format the rule reads
+ * @param data - The tensor's compressed bytes
+ * @param reference - The reference tensor's bytes, in the same element order
+ * @param precision - The reference's format
+ * @returns The tally
+ * @throws Thrown, refusing a verdict, when the format or the byte counts disagree, a run holds a
+ * value that is not finite, or no element of the tensor is judged against a bound
+ * @example readDecodeTensor(tensor, data, target, 'BF16').failed // 0
+ */
+export function readDecodeTensor(
+	tensor: GGUFTensor,
+	data: Uint8Array,
+	reference: Uint8Array,
+	precision: DecodeReferenceFormat,
+): DecodeTally {
+	const { format } = tensor
+	if (!isDecodeFormat(format))
+		throw new Error(`Refused: ${tensor.name} holds ${format}, which the rule does not read`)
+	const { elements, bytes: size } = GGUF_BLOCKS[format]
+	const width = GGUF_BLOCKS[precision].bytes
+	const blocks = data.length / size
+	if (data.length !== computeTensorBytes(tensor) || reference.length !== blocks * elements * width)
+		throw new Error(`Refused: ${tensor.name}'s bytes and its reference's disagree`)
+	if (blocks === 0) throw new Error(`Refused: ${tensor.name} holds no block`)
+	const tally = Array.from(
+		{ length: Math.ceil(blocks / DECODE_RUN_BLOCKS) },
+		(_, run) => run * DECODE_RUN_BLOCKS,
+	)
+		.map((first) => {
+			const last = Math.min(blocks, first + DECODE_RUN_BLOCKS)
+			const part = data.subarray(first * size, last * size)
+			return judgeDecodeLevels(
+				format,
+				readDecodeLevels(format, part),
+				widenTensor(part, format),
+				widenTensor(
+					reference.subarray(first * elements * width, last * elements * width),
+					precision,
+				),
+				precision,
+				first,
+			)
+		})
+		.reduce(mergeDecodeTallies)
+	if (tally.checked === 0) throw new Error(`Refused: no element of ${tensor.name} has a step`)
+	return tally
+}
+
+/**
+ * Computes the bound on the kernel arm's gap.
+ *
+ * @remarks
+ * The kernel adds, per block and lane, one single-precision term of exact integer sums times the
+ * rounded product of the block's scale and the activation's, so each exact part passes through at most
+ * `blocks + 4` roundings: at most three in its term, `blocks - 1` in its lane's sum, and two in the
+ * reduction. Its error is at most `gamma(blocks + 4) M`, where `M` is the sum over elements of
+ * `(|step code| + |shift|) |activation|`. The decoded weights round the stored ones one time, within
+ * `2^-24 M`, and the double-precision sum adds at most `(columns + 2) 2^-53 M`. Eight subnormal
+ * spacings a block bound the underflows.
+ *
+ * @param blocks - The row's blocks
+ * @param columns - The row's columns
+ * @param magnitude - The sum `M`
+ * @returns The bound
+ */
+export function computeDecodeBound(blocks: number, columns: number, magnitude: number): number {
+	const roundings = (blocks + 4) * SINGLE_ROUNDOFF
+	const relative = roundings / (1 - roundings) + SINGLE_ROUNDOFF + (columns + 2) * DOUBLE_ROUNDOFF
+	return relative * magnitude + 8 * blocks * 2 ** -149
+}
+
+/**
+ * Reads one weight row by the kernel arm: the strict kernel's product against the product over
+ * `widenTensor`'s decode of the row, both with the activations the kernel's `quantize` wrote.
+ *
+ * @param architecture - The file's shape, which sizes the kernel's memory for one token
+ * @param format - The row's format
+ * @param row - The bytes the kernel multiplies, one row of whole blocks
+ * @param input - The activation values before quantizing, one per column
+ * @param decode - The bytes the decoded side reads. Default: `row`. A control passes other bytes
+ * @returns The reading
+ * @throws Thrown, refusing a verdict, when the host compiles no strict kernel, the row is empty, or a
+ * value is not finite
+ * @example readDecodeProduct(architecture, 'Q8_0', row, input).passed // true
+ */
+export function readDecodeProduct(
+	architecture: Architecture,
+	format: DecodeFormat,
+	row: Uint8Array,
+	input: Float32Array,
+	decode: Uint8Array = row,
+): DecodeProduct {
+	const { elements, bytes: size } = GGUF_BLOCKS[format]
+	const columns = input.length
+	const blocks = columns / elements
+	if (columns === 0 || row.length !== blocks * size || decode.length !== row.length)
+		throw new Error(`Refused: a row of ${columns} ${format} columns takes ${blocks * size} bytes`)
+	const module = compileKernel(true, false)
+	if (module === undefined) throw new Error('Refused: the host compiles no strict kernel')
+	const layout = computeMemoryLayout(architecture, 1)
+	const pages = Math.ceil((layout.weights + row.length) / MEMORY_PAGE)
+	const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+	new Uint8Array(memory.buffer).set(row, layout.weights)
+	const command: MultiplyCommand = {
+		weight: layout.weights,
+		format,
+		rows: 1,
+		columns,
+		input: 0,
+		output: columns,
+		stride: 1,
+		count: 1,
+	}
+	const context = { memory, module, strict: true, architecture, limit: 1 }
+	const [source, quantized] = buildQuantizeArguments(context, command)
+	new Float32Array(memory.buffer).set(input, source / 4)
+	const kernel = new Kernel(context)
+	kernel.quantize(command)
+	kernel.multiply(command, 0, 1)
+	const product = new Float32Array(memory.buffer)[source / 4 + columns] ?? Number.NaN
+	// A Q5_0 or Q8_0 row's activations are Q8_0 blocks of 32; a Q4_K or Q6_K row's are Q8_K blocks of 256.
+	const chunk = ACTIVATION_FORMATS[format] === 'Q8_0' ? 32 : 256
+	const view = new DataView(memory.buffer)
+	const activations = Float64Array.from(
+		{ length: columns },
+		(_, index) =>
+			view.getInt8(quantized + index) *
+			view.getFloat32(quantized + columns + 4 * Math.floor(index / chunk), true),
+	)
+	const weights = widenTensor(decode, format)
+	const levels = readDecodeLevels(format, decode)
+	const { span } = DECODE_SHAPES[format]
+	const decoded = activations.reduce(
+		(sum, activation, index) => sum + (weights[index] ?? Number.NaN) * activation,
+		0,
+	)
+	const magnitude = activations.reduce((sum, activation, index) => {
+		const subblock = Math.floor(index / span)
+		const part =
+			Math.abs((levels.steps[subblock] ?? Number.NaN) * (levels.codes[index] ?? 0)) +
+			Math.abs(levels.shifts[subblock] ?? Number.NaN)
+		return sum + part * Math.abs(activation)
+	}, 0)
+	const bound = computeDecodeBound(blocks, columns, magnitude)
+	if (![product, decoded, bound].every(Number.isFinite) || magnitude === 0)
+		throw new Error('Refused: the kernel arm read a value that is not finite, or an empty product')
+	return {
+		kernel: product,
+		decoded,
+		bound,
+		exact: product === Math.fround(decoded),
+		passed: Math.abs(product - decoded) <= bound,
+	}
+}
+
+/**
+ * Draws a row of standard-normal activation values from a seed.
+ *
+ * @param columns - The values to draw
+ * @param seed - The seed of the draw
+ * @returns The values
+ */
+export function drawDecodeActivations(columns: number, seed: number): Float32Array<ArrayBuffer> {
+	return drawHybridValues(seededRandom(seed), columns, ['normal', 1])
+}
+
+/**
+ * Reads the bytes of one tensor out of its file's bytes.
+ *
+ * @param bytes - The file's bytes
+ * @param header - The file's header
+ * @param tensor - The tensor
+ * @returns A view of the tensor's data
+ */
+export function readDecodeData(
+	bytes: Uint8Array,
+	header: GGUFHeader,
+	tensor: GGUFTensor,
+): Uint8Array {
+	const start = header.offset + tensor.offset
+	return bytes.subarray(start, start + computeTensorBytes(tensor))
+}
+
+/**
+ * Reads one tensor's bytes from a source by their range.
+ *
+ * @param source - The file's source
+ * @param header - The file's header
+ * @param tensor - The tensor
+ * @returns The tensor's data
+ */
+export function readDecodeRange(
+	source: ByteSourceInterface,
+	header: GGUFHeader,
+	tensor: GGUFTensor,
+): Promise<Uint8Array> {
+	return source.read(header.offset + tensor.offset, computeTensorBytes(tensor))
+}
+
+/**
+ * Reads the bytes of one weight row of a tensor out of its data.
+ *
+ * @param tensor - The tensor
+ * @param data - The tensor's data
+ * @param row - The row's index
+ * @returns A view of the row
+ */
+export function readDecodeRow(tensor: GGUFTensor, data: Uint8Array, row: number): Uint8Array {
+	const pitch = computeTensorBytes({ ...tensor, dimensions: [tensor.dimensions[0] ?? 0] })
+	return data.subarray(row * pitch, (row + 1) * pitch)
+}
+
+/**
+ * Computes the middle row of a compressed tensor and the middle block of that row.
+ *
+ * @param tensor - The tensor
+ * @returns The row, and the block's index in the tensor
+ */
+export function computeDecodeCenter(tensor: GGUFTensor): {
+	readonly row: number
+	readonly block: number
+} {
+	const columns = tensor.dimensions[0] ?? 0
+	const per = columns / GGUF_BLOCKS[tensor.format].elements
+	const row = Math.floor(computeElements(tensor.dimensions) / columns / 2)
+	return { row, block: row * per + Math.floor(per / 2) }
+}
+
+/**
+ * Lists a header's tensors in a format the rule reads.
+ *
+ * @param header - The header
+ * @returns The tensors, in header order
+ * @throws Thrown when another compressed format is held, or none is
+ */
+export function listDecodeTensors(header: GGUFHeader): readonly GGUFTensor[] {
+	const other = header.tensors.find(
+		(tensor) => GGUF_BLOCKS[tensor.format].elements > 1 && !isDecodeFormat(tensor.format),
+	)
+	if (other !== undefined) throw new Error(`Refused: ${other.name} holds ${other.format}`)
+	const tensors = header.tensors.filter((tensor) => isDecodeFormat(tensor.format))
+	if (tensors.length === 0) throw new Error('Refused: the file holds no compressed tensor')
+	return tensors
+}
+
+/**
+ * Picks the tensor a fault of one format plants in: `blk.0.attn_q.weight` where it holds the format,
+ * and otherwise the file's first block tensor that does.
+ *
+ * @param header - The header
+ * @param format - The format
+ * @returns The tensor
+ * @throws Thrown when no block tensor holds the format
+ */
+export function findDecodeTensor(header: GGUFHeader, format: DecodeFormat): GGUFTensor {
+	const held = header.tensors.filter(
+		(tensor) => tensor.format === format && tensor.name.startsWith('blk.'),
+	)
+	const found = held.find((tensor) => tensor.name === 'blk.0.attn_q.weight') ?? held[0]
+	if (found === undefined) throw new Error(`The file holds no ${format} block tensor`)
+	return found
+}
+
+/**
+ * Picks the reference tensor of a compressed tensor's name.
+ *
+ * @param header - The reference file's header
+ * @param tensor - The compressed tensor
+ * @returns The reference tensor and its format
+ * @throws Thrown, refusing a verdict, when the reference holds no `BF16` or `F32` tensor of the name
+ * and extents
+ */
+export function findDecodeReference(
+	header: GGUFHeader,
+	tensor: GGUFTensor,
+): { readonly tensor: GGUFTensor; readonly precision: DecodeReferenceFormat } {
+	const found = header.tensors.find((entry) => entry.name === tensor.name)
+	if (found === undefined || (found.format !== 'BF16' && found.format !== 'F32'))
+		throw new Error(`Refused: ${tensor.name} has no BF16 or F32 reference`)
+	if (found.dimensions.join() !== tensor.dimensions.join())
+		throw new Error(`Refused: ${tensor.name} and its reference hold other extents`)
+	return { tensor: found, precision: found.format }
+}
+
+/**
+ * Reads one compressed tensor by both arms: the rule over the whole tensor, and the kernel arm on its
+ * middle row with the activations `DECODE_SEED` plus the tensor's position draws.
+ *
+ * @param architecture - The file's shape
+ * @param tensor - The compressed tensor
+ * @param data - Its bytes
+ * @param reference - The reference tensor's bytes
+ * @param precision - The reference's format
+ * @param position - The tensor's position among the file's compressed tensors
+ * @returns The entry
+ * @throws Thrown, refusing a verdict, when either arm refuses
+ */
+export function readDecodeEntry(
+	architecture: Architecture,
+	tensor: GGUFTensor,
+	data: Uint8Array,
+	reference: Uint8Array,
+	precision: DecodeReferenceFormat,
+	position: number,
+): DecodeEntry {
+	const { name, format, dimensions } = tensor
+	if (!isDecodeFormat(format))
+		throw new Error(`Refused: ${name} holds ${format}, which the rule does not read`)
+	const tally = readDecodeTensor(tensor, data, reference, precision)
+	const { row } = computeDecodeCenter(tensor)
+	const product = readDecodeProduct(
+		architecture,
+		format,
+		readDecodeRow(tensor, data, row),
+		drawDecodeActivations(dimensions[0] ?? 0, DECODE_SEED + position),
+	)
+	return { name, format, tally, row, product }
+}
+
+/**
+ * Reads every compressed tensor of a file by both arms against the reference tensor of its name.
+ *
+ * @param bytes - The compressed file's bytes
+ * @param header - Its header
+ * @param base - The reference file's bytes
+ * @param reference - The reference file's header
+ * @returns The entries, in header order
+ * @throws Thrown, refusing a verdict, when a tensor has no reference or either arm refuses
+ */
+export function readDecodeFile(
+	bytes: Uint8Array,
+	header: GGUFHeader,
+	base: Uint8Array,
+	reference: GGUFHeader,
+): readonly DecodeEntry[] {
+	const architecture = readArchitecture(header.metadata)
+	return listDecodeTensors(header).map((tensor, position) => {
+		const truth = findDecodeReference(reference, tensor)
+		return readDecodeEntry(
+			architecture,
+			tensor,
+			readDecodeData(bytes, header, tensor),
+			readDecodeData(base, reference, truth.tensor),
+			truth.precision,
+			position,
+		)
+	})
+}
+
+/**
+ * Sums entries by format and lists what either arm fails.
+ *
+ * @param entries - The entries, a file's or the committed rows
+ * @returns The summary
+ */
+export function summarizeDecodeEntries(entries: readonly DecodeEntry[]): DecodeSummary {
+	const formats = [...new Set(entries.map((entry) => entry.format))].map((format) => {
+		const held = entries.filter((entry) => entry.format === format)
+		const total = held.reduce<DecodeTotal>(
+			(sum, { tally, product }) => ({
+				tensors: sum.tensors + 1,
+				elements: sum.elements + tally.elements,
+				checked: sum.checked + tally.checked,
+				zero: sum.zero + tally.zero,
+				uneven: sum.uneven + tally.uneven,
+				ends: sum.ends + tally.ends,
+				failed: sum.failed + tally.failed,
+				strays: sum.strays + tally.strays,
+				passed: sum.passed + (product.passed ? 1 : 0),
+				exact: sum.exact + (product.exact ? 1 : 0),
+			}),
+			{
+				tensors: 0,
+				elements: 0,
+				checked: 0,
+				zero: 0,
+				uneven: 0,
+				ends: 0,
+				failed: 0,
+				strays: 0,
+				passed: 0,
+				exact: 0,
+			},
+		)
+		return [format, total] as const
+	})
+	return {
+		formats: Object.fromEntries(formats),
+		failures: entries.flatMap(({ name, tally }) =>
+			tally.blocks.map((block): readonly [string, number] => [name, block]),
+		),
+		unpassed: entries.filter((entry) => !entry.product.passed).map((entry) => entry.name),
+	}
+}
+
+/**
+ * Copies bytes with a byte rule applied to one run of them.
+ *
+ * @param bytes - The bytes; they stay unchanged
+ * @param start - The run's byte offset
+ * @param length - The run's length
+ * @param rule - The rule each byte of the run takes
+ * @returns The changed copy
+ */
+export function mapDecodeRun(
+	bytes: Uint8Array,
+	start: number,
+	length: number,
+	rule: (value: number) => number,
+): Uint8Array<ArrayBuffer> {
+	const copy = new Uint8Array(bytes)
+	copy.set(bytes.subarray(start, start + length).map(rule), start)
+	return copy
+}
+
+/**
+ * Builds the block faults: a nibble swap of a `Q4_K`, a `Q5_0`, or a `Q6_K` block's region, and a
+ * flip of bit 14 of a `Q8_0` block's scale.
+ *
+ * @param regions - The `qs` bytes of a `Q4_K` block and the `ql` bytes of a `Q6_K` block
+ * @param swap - The byte rule that exchanges a byte's nibbles
+ * @returns The faults, by name
+ */
+export function buildDecodeFaults(
+	regions: { readonly nibble: DecodeRegion; readonly ql: DecodeRegion },
+	swap: (value: number) => number,
+): Readonly<Record<DecodeFaultName, DecodeFault>> {
+	return {
+		nibble: {
+			format: 'Q4_K',
+			plant: (bytes, start) =>
+				mapDecodeRun(bytes, start + regions.nibble.offset, regions.nibble.length, swap),
+		},
+		q5: {
+			format: 'Q5_0',
+			plant: (bytes, start) =>
+				mapDecodeRun(bytes, start + DECODE_Q5_REGION.offset, DECODE_Q5_REGION.length, swap),
+		},
+		ql: {
+			format: 'Q6_K',
+			plant: (bytes, start) =>
+				mapDecodeRun(bytes, start + regions.ql.offset, regions.ql.length, swap),
+		},
+		scale: { format: 'Q8_0', plant: (bytes, start) => flipScales(bytes, [start], 14) },
+	}
+}
+
+/**
+ * Copies bytes with one fault in the block that starts at a byte offset.
+ *
+ * @param bytes - The bytes; they stay unchanged
+ * @param start - The block's byte offset
+ * @param fault - The fault
+ * @returns The planted copy
+ * @throws Thrown when the bytes hold no block at the offset, or the fault changes no decoded value of
+ * the block
+ */
+export function plantDecodeFault(
+	bytes: Uint8Array,
+	start: number,
+	fault: DecodeFault,
+): Uint8Array<ArrayBuffer> {
+	const size = GGUF_BLOCKS[fault.format].bytes
+	if (start < 0 || start + size > bytes.length)
+		throw new Error(`The bytes hold no ${fault.format} block at ${start}`)
+	const copy = fault.plant(bytes, start)
+	const before = widenTensor(bytes.subarray(start, start + size), fault.format)
+	const after = widenTensor(copy.subarray(start, start + size), fault.format)
+	if (before.every((value, index) => value === after[index]))
+		throw new Error(`The fault changes no value of the ${fault.format} block at ${start}`)
+	return copy
+}
+
+/**
+ * Builds a header that holds one tensor at the start of its own data, for a read of that data alone.
+ *
+ * @param header - The file's header
+ * @param tensor - The tensor
+ * @returns The header, with a data offset of 0 and the tensor at offset 0
+ */
+export function isolateDecodeTensor(header: GGUFHeader, tensor: GGUFTensor): GGUFHeader {
+	return { ...header, offset: 0, tensors: [{ ...tensor, offset: 0 }] }
+}
+
+/**
+ * Scans which bytes a planted copy changes.
+ *
+ * @param bytes - The bytes the copy came from
+ * @param copy - The planted copy
+ * @returns The changed bytes' count, and the first and last changed offsets, -1 when none changed
+ * @throws Thrown, refusing a verdict, when the two differ in length or are empty
+ */
+export function scanDecodeChange(
+	bytes: Uint8Array,
+	copy: Uint8Array,
+): { readonly count: number; readonly first: number; readonly last: number } {
+	if (bytes.length !== copy.length || bytes.length === 0)
+		throw new Error('Refused: a planted copy holds another length')
+	return {
+		count: copy.reduce((count, value, index) => count + (value === bytes[index] ? 0 : 1), 0),
+		first: copy.findIndex((value, index) => value !== bytes[index]),
+		last: copy.findLastIndex((value, index) => value !== bytes[index]),
+	}
+}
+
+/**
+ * Reads the kernel arm around one planted row, with the activations `DECODE_PLANT_SEED` draws: on the
+ * clean row, on the planted row, and, as the arm's control, on a mismatched pair.
+ *
+ * @param architecture - The file's shape
+ * @param tensor - The planted tensor
+ * @param data - Its clean bytes
+ * @param copy - Its planted bytes
+ * @param row - The row the arm reads
+ * @returns The readings
+ */
+export function readDecodeControl(
+	architecture: Architecture,
+	tensor: GGUFTensor,
+	data: Uint8Array,
+	copy: Uint8Array,
+	row: number,
+): DecodeControl {
+	const { name, format, dimensions } = tensor
+	if (!isDecodeFormat(format))
+		throw new Error(`Refused: ${name} holds ${format}, which the rule does not read`)
+	const input = drawDecodeActivations(dimensions[0] ?? 0, DECODE_PLANT_SEED)
+	const clean = readDecodeRow(tensor, data, row)
+	const planted = readDecodeRow(tensor, copy, row)
+	return {
+		honest: readDecodeProduct(architecture, format, clean, input),
+		planted: readDecodeProduct(architecture, format, planted, input),
+		mismatched: readDecodeProduct(architecture, format, clean, input, planted),
+	}
+}
+
+/**
+ * Builds one zeroed block of a format with little-endian 16-bit words written at byte offsets. A word
+ * under 256 sets its one byte and leaves the next one zero.
+ *
+ * @param format - The format
+ * @param words - Each word with its byte offset; words that share a byte join their bits
+ * @returns The block's bytes
+ * @example buildDecodeBlock('Q8_0', [[0, 0x3c00]]) // a block of scale 1 and zero codes
+ */
+export function buildDecodeBlock(
+	format: DecodeFormat,
+	words: ReadonlyArray<readonly [offset: number, word: number]>,
+): Uint8Array<ArrayBuffer> {
+	const block = new Uint8Array(GGUF_BLOCKS[format].bytes)
+	for (const [offset, word] of words) {
+		block[offset] = (block[offset] ?? 0) | (word & 0xff)
+		if (word > 0xff) block[offset + 1] = (block[offset + 1] ?? 0) | (word >> 8)
+	}
+	return block
+}
+
+/**
+ * Builds the bytes of an `F32` reference of zeros with values set at element indexes.
+ *
+ * @param length - The reference's elements
+ * @param values - Each set value with its element index
+ * @returns The bytes
+ */
+export function buildDecodeReference(
+	length: number,
+	values: ReadonlyArray<readonly [index: number, value: number]>,
+): Uint8Array<ArrayBuffer> {
+	const named = new Map(values)
+	const reference = Float32Array.from({ length }, (_, index) => named.get(index) ?? 0)
+	return new Uint8Array(reference.buffer)
 }

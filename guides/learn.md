@@ -1048,21 +1048,33 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
 - **SmolLM2-360M-Instruct's compressed files.** The agreement reading runs SmolLM2-135M-Instruct's
   three files alone. The 360M files come in when a defect only a wider row shows; the user left
   them out of item 4 as redundant on 2026-11-28.
-- **The decoders against reference weights.** No test reads each quantized tensor of a real file
-  against the same model's unquantized weights. It comes in when a decisive disagreement the
-  agreement reading cannot explain shows.
+- **The decoders against reference weights.** `tests/service/decoders.test.ts` reads learn's
+  decoders against unquantized weights, and its strict kernels against the decoded weights. A
+  compressed format stores each run of weights under a step, the spacing between the neighbouring
+  values the run can hold. A decoded element passes when it sits within half a step of the reference
+  weight, plus the allowance its format's quantizer needs, or when it holds an end code and the
+  reference lies past that code's value. SmolLM2-135M-Instruct's `q8_0`, `q6_K`, and `q4_K_M` files
+  read with no failing element against that model's safetensors weights. Ollama's
+  `qwen3.5:4b-q4_K_M` file reads with none against its `4b-bf16` file: on 2026-11-29, 0 of
+  4,204,789,760 elements failed over 249 compressed tensors. On both models, the strict kernel's
+  product on one row of each compressed tensor stays within its rounding bound of the product over
+  the decoded row. The test reads the 4B figures from rows committed under their SHA-256 digest,
+  reads a tensor of each of that file's compressed formats again from both files, and fails each
+  fault planted in memory in its own block or tensor. A difference inside the rule's bound doesn't
+  show, and the kernel check reads one row of each tensor with one set of activations. A wider
+  reading comes in when a decisive disagreement the agreement reading can't explain shows.
 - **A yield pilot and a fidelity reading before the kernels.** No reading of the decoders alone,
   through the F32 kernel, preceded the multiplies on compressed blocks, and the agreement reading
-  needs neither; both come in when a decisive disagreement shows, or when a later reading has no
-  recorded yield to size from. The two margins past 0.5 nat (0.516 on `q6_K`, 0.523 on `q4_K_M`) come from
-  activation quantization at positions where learn itself rates its top two tokens within 0.294
-  nat, and an F32 copy of the same weights picks Ollama's top token there. Of the 13 picks outside
-  Ollama's five alternatives, 9 are shared with the F32 copy: six tokens that end inside a UTF-8
-  character, which Ollama merges into its next entry and can't list, two `<|im_end|>` picks against
-  a zero-byte entry, and one whole token on `q8_0`. Matching Ollama's AVX2 `Q8_0` rounding, and the reader's byte match of
-  zero-byte special tokens, come in when a decisive disagreement shows or item 4's files show the
-  pattern. Qwen3.5-0.8B's `q8_0` file shows neither: no decisive disagreement, and no margin past
-  0.159 nats.
+  needs neither. Both are due in item 5, beside its kernel work, before publication: at the 4B
+  `q4_K_M` file's one decisive disagreement, Ollama's own `4b-bf16` file picks learn's token. The
+  two margins past 0.5 nat (0.516 on `q6_K`, 0.523 on `q4_K_M`) come from activation quantization at
+  positions where learn itself rates its top two tokens within 0.294 nat, and an F32 copy of the
+  same weights picks Ollama's top token there. Of the 13 picks outside Ollama's five alternatives, 9
+  are shared with the F32 copy: six tokens that end inside a UTF-8 character, which Ollama merges
+  into its next entry and can't list, two `<|im_end|>` picks against a zero-byte entry, and one
+  whole token on `q8_0`. Matching Ollama's AVX2 `Q8_0` rounding, and the reader's byte match of
+  zero-byte special tokens, are due with them. Qwen3.5-0.8B's `q8_0` file shows no decisive
+  disagreement, and no margin past 0.159 nats.
 - **A repair round on the agreement reading.** The fresh set holds no second draw for a repair
   round. The bar was met, and a repair round would draw fresh.
 - **Speed against Ollama and llama.cpp.** No benchmark compares learn with either on the same file.
