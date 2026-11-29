@@ -43,3 +43,4 @@
 | 2026-11-29 | `s1-sets`, brief 3: the sealed supplement of `thinking` replies and JPEG images, to `SEALED-READY` | `builder` (Sonnet 5.5) | running |
 | 2026-11-29 | `s1-read`: learn's reading of claims 3, 4, 6, and 7 against Ollama's recordings | `builder` (Sonnet 5.5) | running |
 | 2026-11-29 | User: mixture of experts after publication, in the plans; the two small step 4 pieces; weight edits from local means for the base, a consumer free with its own copy | `user` | learn `ROADMAP.md` item 21; train items 2, 11 to 13; `plan.md`; `tenets.md` |
+| 2026-11-29 | User: add section retraining to step 4, beside adapters ("proceed as recommended") | `user` | `plan.md` § Sequence, step 4; train `ROADMAP.md` item 2 |
