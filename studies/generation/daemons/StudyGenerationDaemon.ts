@@ -90,6 +90,7 @@ export class StudyGenerationDaemon {
 	 * @param sources - Each model's name and GGUF file, with its projector, draft, renderer, and parser where it has them.
 	 * @returns Each model's name, inventory digest, and the blob digest of its `file`, in order.
 	 * @throws StudyError - Thrown with code `CONFIG` while the serving daemon runs or when a projector has its model file's name, `FAULT` when the preparation daemon exits or a request fails, `DEADLINE` when it does not listen in time, its signal is already aborted, or its process tree outlives `STUDY_GENERATION_TERMINATION` after its stop, and `CUSTODY` when the store lacks a model's blob.
+	 * @throws Error - Thrown with the name `AbortError`, no `StudyError`, when the options' signal aborts while a file's upload streams its body.
 	 * @example (await daemon.prepare([{ name: 'learn-smollm2:135m-instruct', file }]))[0].blob // the file's SHA-256
 	 */
 	async prepare(

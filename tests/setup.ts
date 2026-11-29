@@ -11396,6 +11396,149 @@ export function buildDecodeReference(
 	return new Uint8Array(reference.buffer)
 }
 
+/**
+ * Holds one block per format whose element 0 sits at an exact edge of the decoder rule: `edge` is the
+ * reference value whose gap equals the bound, `past` the reference one reference unit farther, and
+ * `rest` the level every other element decodes to.
+ *
+ * @remarks
+ * Each bound is the rule's own formula worked by hand: half the step, the format's allowance or
+ * floor, and the `F32` unit at the reference. The `Q8_0` and `Q5_0` steps are the subnormal half
+ * 20 * 2^-24, where the floor exceeds the allowance, so every term is a binary fraction. Element 0
+ * holds an interior code: 7 for `Q4_K` and `Q6_K` code 0, `Q5_0` code 0, and `Q8_0` code 100.
+ */
+export const DECODE_EDGES: ReadonlyArray<
+	Readonly<{
+		format: DecodeFormat
+		words: ReadonlyArray<readonly [offset: number, word: number]>
+		rest: number
+		edge: number
+		past: number
+	}>
+> = Object.freeze([
+	{
+		format: 'Q4_K',
+		words: [
+			[0, 0x3c00],
+			[4, 0x0001],
+			[16, 0x0007],
+		],
+		rest: 0,
+		edge: 7.5 + 2 ** -21,
+		past: 7.5 + 2 ** -20,
+	},
+	{
+		format: 'Q5_0',
+		words: [
+			[0, 0x0014],
+			[2, 0x0001],
+		],
+		rest: -320 * 2 ** -24,
+		edge: (73 + 2 ** -17) * 2 ** -26,
+		past: (73 + 2 ** -16) * 2 ** -26,
+	},
+	{
+		format: 'Q6_K',
+		words: [
+			[208, 0x3c00],
+			...Array.from({ length: 16 }, (_, subblock): [number, number] => [192 + subblock, 1]),
+			[128, 0x0002],
+		],
+		rest: -32,
+		edge: 0.5 + 2 ** -24,
+		past: 0.5 + 2 ** -23,
+	},
+	{
+		format: 'Q8_0',
+		words: [
+			[0, 0x0014],
+			[2, 0x0064],
+		],
+		rest: 0,
+		edge: (8295 + 2 ** -10) * 2 ** -26,
+		past: (8295 + 2 ** -9) * 2 ** -26,
+	},
+])
+
+/** Holds the byte where Ollama's excluded `items` segment starts in each excluded render row. */
+export const RENDERS_SEGMENT_START = 650
+
+/**
+ * Moves a segment of a text one code unit later, so the text after the segment's start differs.
+ *
+ * @param text - The text that holds the segment at `start`
+ * @param segment - The segment
+ * @param start - The index where the segment starts
+ * @returns The text with the code unit after the segment moved before it
+ * @example moveSegment('a"x, "b', '"x, ', 1) // 'a""x, b'
+ */
+export function moveSegment(text: string, segment: string, start: number): string {
+	const end = start + segment.length
+	return `${text.slice(0, start)}${text.slice(end, end + 1)}${segment}${text.slice(end + 1)}`
+}
+
+/**
+ * Builds a zlib stream of stored deflate blocks, whose checksum is left out.
+ *
+ * @param parts - Each block's bytes, at most 65,535 a block
+ * @param trailing - Bytes appended after the blocks, in which case no block is marked final
+ * @returns The stream
+ * @example buildStoredZlib([Uint8Array.of(7, 9)]) // Uint8Array [0x78, 1, 1, 2, 0, 253, 255, 7, 9]
+ */
+export function buildStoredZlib(
+	parts: readonly Uint8Array[],
+	trailing?: Uint8Array,
+): Uint8Array<ArrayBuffer> {
+	const blocks = parts.flatMap((part, index) => [
+		Uint8Array.of(
+			trailing === undefined && index === parts.length - 1 ? 1 : 0,
+			part.length & 255,
+			part.length >> 8,
+			~part.length & 255,
+			(~part.length >> 8) & 255,
+		),
+		part,
+	])
+	return joinBytes([Uint8Array.of(0x78, 0x01), ...blocks, trailing ?? new Uint8Array(0)])
+}
+
+/**
+ * Builds a PNG file of 8 bits a sample, not interlaced, with one `IDAT` chunk and zero checksums.
+ *
+ * @param width - The width in pixels, under 2^32
+ * @param height - The height in pixels, under 2^32
+ * @param color - The colour type
+ * @param data - The `IDAT` chunk's bytes
+ * @returns The file
+ * @example buildPNGFile(1, 1, 2, buildStoredZlib([Uint8Array.of(0, 1, 2, 3)]))
+ */
+export function buildPNGFile(
+	width: number,
+	height: number,
+	color: number,
+	data: Uint8Array,
+): Uint8Array<ArrayBuffer> {
+	const header = new Uint8Array(13)
+	const view = new DataView(header.buffer)
+	view.setUint32(0, width)
+	view.setUint32(4, height)
+	header.set([8, color], 8)
+	const chunks: ReadonlyArray<readonly [type: string, data: Uint8Array]> = [
+		['IHDR', header],
+		['IDAT', data],
+		['IEND', new Uint8Array(0)],
+	]
+	return joinBytes([
+		Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10),
+		...chunks.flatMap(([type, content]) => {
+			const head = new Uint8Array(8)
+			new DataView(head.buffer).setUint32(0, content.length)
+			head.set(UTF8_ENCODER.encode(type), 4)
+			return [head, content, new Uint8Array(4)]
+		}),
+	])
+}
+
 /** Holds one device rounding's relative size: WGSL lets an inexact result take either neighbour. */
 export const PASS_UNIT = 2 ** -23
 

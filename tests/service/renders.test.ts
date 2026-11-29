@@ -2,11 +2,14 @@ import {
 	STUDY_QWEN35_EXCLUSION,
 	STUDY_QWEN35_REPLAYS,
 	STUDY_QWEN35_SEALS,
+	buildStudyQwen35Messages,
+	buildStudyQwen35Options,
 	collectStudyQwen35Items,
 	collectStudyQwen35RenderControls,
 	collectStudyQwen35RenderExclusions,
 	collectStudyQwen35RenderMisses,
 	findStudyQwen35Body,
+	findStudyQwen35Row,
 	parseStudyQwen35Render,
 	parseStudyQwen35Replay,
 	readStudyQwen35Fixture,
@@ -15,6 +18,8 @@ import {
 	readStudyQwen35Strata,
 	selectStudyQwen35Renders,
 } from '../setupStudy.js'
+import { RENDERS_SEGMENT_START, moveSegment } from '../setup.js'
+import { createQwen35Format } from '@src/core'
 import { requireValue } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 
@@ -92,6 +97,55 @@ describe('Qwen35Format', () => {
 		).toEqual(
 			readings.map(() => [[{ type: 'string' }], 1, STUDY_QWEN35_EXCLUSION.offset, undefined]),
 		)
+		for (const { scenario } of readings) {
+			const body = findStudyQwen35Body(requests, scenario)
+			const learned = createQwen35Format().render(
+				buildStudyQwen35Messages(body),
+				buildStudyQwen35Options(body),
+			)
+			expect(findStudyQwen35Row(replay.rows, scenario).prompt).toBe(
+				learned.slice(0, RENDERS_SEGMENT_START) +
+					STUDY_QWEN35_EXCLUSION.segment +
+					learned.slice(RENDERS_SEGMENT_START),
+			)
+		}
+	})
+
+	it('differs from the splice at the segment’s start with Ollama’s segment one byte later', async () => {
+		const { text } = await readStudyQwen35Fixture(STUDY_QWEN35_REPLAYS.renders)
+		const replay = requireValue(parseStudyQwen35Replay(text, parseStudyQwen35Render), 'the replay')
+		const strata = readStudyQwen35Strata(
+			(await readStudyQwen35Set('renders')).declaration.rubric.criteria,
+		)
+		const requests = await readStudyQwen35Requests()
+		const { excluded } = selectStudyQwen35Renders(requests, strata)
+		const { segment } = STUDY_QWEN35_EXCLUSION
+		const planted = replay.rows.map((row) =>
+			excluded.includes(row.id)
+				? {
+						...row,
+						prompt: moveSegment(row.prompt, segment, RENDERS_SEGMENT_START),
+					}
+				: row,
+		)
+		// The offset and remainder readings pass on the planted rows, so they cannot see the move.
+		expect(
+			collectStudyQwen35RenderExclusions(requests, planted, excluded).map((reading) => [
+				reading.occurrences,
+				reading.offset,
+				reading.remainder,
+			]),
+		).toEqual(excluded.map(() => [1, STUDY_QWEN35_EXCLUSION.offset, undefined]))
+		for (const scenario of excluded) {
+			const body = findStudyQwen35Body(requests, scenario)
+			const learned = createQwen35Format().render(
+				buildStudyQwen35Messages(body),
+				buildStudyQwen35Options(body),
+			)
+			expect(findStudyQwen35Row(planted, scenario).prompt).not.toBe(
+				learned.slice(0, RENDERS_SEGMENT_START) + segment + learned.slice(RENDERS_SEGMENT_START),
+			)
+		}
 	})
 
 	it('renders each reserve row of an excluded row’s stratum as Ollama does, byte for byte', async () => {

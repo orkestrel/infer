@@ -9,6 +9,7 @@ import {
 	createSerialExecutor,
 	decodeJPEG,
 	decodePNG,
+	encodeImages,
 	prepareImage,
 	GGUF_KEYS,
 	isLearnError,
@@ -780,6 +781,98 @@ describe('LearnProvider', () => {
 		expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
 			'ARGUMENT',
 			{ sections: false, tokens: false },
+		])
+	})
+
+	it('refuses a typed tag that leaves an image without one with ARGUMENT, before any encode', async () => {
+		const recording = createRecordingExecutor(createSerialExecutor())
+		const { backbone, encoder } = await createImageChat(recording.executor)
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const provider = new LearnProvider({ backbone, encoder, format: createQwen35Format() })
+		const images = [IMAGE_CHAT_FILES.color, IMAGE_CHAT_FILES.palette].map((url) =>
+			url.slice(url.indexOf(',') + 1),
+		)
+		await expect(
+			provider.generate([{ id: 'm1', role: 'user', content: 'See [img-9].', images }], SIGNAL),
+		).rejects.toMatchObject({ code: 'ARGUMENT', context: { images: [0, 1] } })
+		expect(recording.multiplies.count).toBe(0)
+	})
+
+	it('refuses images whose rows pass the backbone limit with ARGUMENT, before any encode', async () => {
+		const recording = createRecordingExecutor(createSerialExecutor())
+		const { backbone, encoder } = await createImageChat(recording.executor)
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const provider = new LearnProvider({ backbone, encoder, format: createQwen35Format() })
+		const image = IMAGE_CHAT_FILES.color.slice(IMAGE_CHAT_FILES.color.indexOf(',') + 1)
+		await expect(
+			provider.generate(
+				[
+					{
+						id: 'm1',
+						role: 'user',
+						content: 'Compare them.',
+						images: Array.from({ length: 24 }, () => image),
+					},
+				],
+				SIGNAL,
+			),
+		).rejects.toMatchObject({ code: 'ARGUMENT', context: { rows: expect.any(Number) } })
+		expect(recording.multiplies.count).toBe(0)
+	})
+
+	it('admits a typed tag that takes an image', async () => {
+		const { backbone, encoder } = await createImageChat()
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const provider = new LearnProvider({
+			backbone,
+			encoder,
+			format: createQwen35Format(),
+			sampler: { temperature: 0 },
+			limit: 2,
+		})
+		const image = IMAGE_CHAT_FILES.color.slice(IMAGE_CHAT_FILES.color.indexOf(',') + 1)
+		const result = await provider.generate(
+			[{ id: 'm1', role: 'user', content: 'Look at [img-0] first.', images: [image] }],
+			SIGNAL,
+		)
+		expect(result.usage?.completion).toBeGreaterThan(0)
+	})
+
+	it('ends an abort in the last image’s last block with a partial of no text and no usage', async () => {
+		const images = [IMAGE_CHAT_FILES.color, IMAGE_CHAT_FILES.palette].map((url) =>
+			url.slice(url.indexOf(',') + 1),
+		)
+		const messages = [{ id: 'm1', role: 'user' as const, content: 'Compare them.', images }]
+		const counted = createRecordingExecutor(createSerialExecutor())
+		const whole = await createImageChat(counted.executor)
+		onTestFinished(async () => {
+			await Promise.all([whole.backbone.destroy(), whole.encoder.destroy()])
+		})
+		await encodeImages(messages, whole.encoder)
+		const total = counted.multiplies.count
+		const controller = new AbortController()
+		const recording = createRecordingExecutor(createSerialExecutor(), (count) => {
+			if (count === total) controller.abort()
+		})
+		const { backbone, encoder } = await createImageChat(recording.executor)
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const provider = new LearnProvider({ backbone, encoder, format: createQwen35Format() })
+		const error = await provider.generate(messages, controller.signal).then(
+			() => undefined,
+			(reason: unknown) => reason,
+		)
+		expect(recording.multiplies.count).toBe(total)
+		expect(isProviderAbortError(error) && [error.partial, error.cause]).toStrictEqual([
+			{ content: '' },
+			undefined,
 		])
 	})
 

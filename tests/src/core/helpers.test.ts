@@ -606,6 +606,8 @@ import {
 	createImageChat,
 	createRecordingExecutor,
 	IMAGE_CHAT_PROJECTOR,
+	buildPNGFile,
+	buildStoredZlib,
 } from '../../setup.js'
 import { seededRandom } from '@orkestrel/contract'
 import {
@@ -766,6 +768,16 @@ describe('inflateBlock', () => {
 		)
 		expect(Array.from(output)).toStrictEqual([9, 65, 65, 65, 65, 65])
 		expect(after).toBe(27)
+		// Under a limit of 3, the copy that reaches it is the last code read.
+		const [stopped, bounded] = inflateBlock(
+			Uint8Array.of(0x8e, 0x20, 0x00, 0x00),
+			0,
+			literals,
+			distances,
+			Uint8Array.of(9),
+			3,
+		)
+		expect([stopped, Array.from(bounded)]).toStrictEqual([20, [9, 65, 65, 65, 65, 65]])
 		expect(
 			captureError(() =>
 				inflateBlock(Uint8Array.of(0x20, 0x00, 0x00), 0, literals, distances, new Uint8Array(0)),
@@ -817,6 +829,20 @@ describe('inflate', () => {
 		expect([...new Set(manifest.streams.map((stream) => stream.encoding))].sort()).toStrictEqual([
 			0, 1, 2,
 		])
+	})
+
+	it('inflates at most the limit and reads nothing after the code that reaches it', () => {
+		const length = 2 ** 22 + 1
+		const stream = buildStoredZlib(
+			Array.from(
+				{ length: 65 },
+				(_, index) => new Uint8Array(index < 64 ? 65_535 : length - 64 * 65_535),
+			),
+		)
+		expect(inflate(stream)).toHaveLength(length)
+		expect(inflate(stream, 4)).toHaveLength(4)
+		// A fixed block cut after its first literal, which a limit of 1 reaches.
+		expect(Array.from(inflateRaw(Uint8Array.of(0x73, 0x04), 1))).toStrictEqual([65])
 	})
 
 	it('ignores the checksum and any bytes after the final block', () => {
@@ -1033,6 +1059,33 @@ describe('decodePNG', () => {
 			decodePNG(readPNGFixture(requireValue(files[`../../fixtures/png/${file}`]))),
 		)
 		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+	})
+
+	it('decodes a 1 by 1 image whose stream inflates far past its need, reading nothing after it', () => {
+		// The zeros after the pixel total 2^22 + 1 bytes with it, and a reserved block type ends them.
+		const zeros = 2 ** 22 + 1 - 4
+		const data = buildStoredZlib(
+			[
+				Uint8Array.of(0, 10, 20, 30),
+				...Array.from(
+					{ length: 65 },
+					(_, index) => new Uint8Array(index < 64 ? 65_535 : zeros - 64 * 65_535),
+				),
+			],
+			Uint8Array.of(0b111),
+		)
+		expect(Array.from(decodePNG(buildPNGFile(1, 1, 2, data)).samples)).toStrictEqual([10, 20, 30])
+	})
+
+	it('refuses a 66-byte file declaring 32768 by 32768 pixels before allocating its samples', () => {
+		const file = buildPNGFile(32_768, 32_768, 0, buildStoredZlib([Uint8Array.of(7, 9)]))
+		expect(file).toHaveLength(66)
+		const before = process.memoryUsage().arrayBuffers
+		const error = captureError(() => decodePNG(file))
+		const grown = process.memoryUsage().arrayBuffers - before
+		expect(error).toMatchObject({ code: 'FORMAT', context: { length: 2, needed: 32_769 * 32_768 } })
+		// The samples alone take 3 * 32768 * 32768 bytes.
+		expect(grown).toBeLessThan(2 ** 30)
 	})
 })
 
@@ -8567,6 +8620,15 @@ describe('updateSHA256', () => {
 		expect(
 			bytes.reduce((state, byte) => updateSHA256(state, Uint8Array.of(byte)), SHA256_START),
 		).toStrictEqual(whole)
+	})
+
+	it('returns a state that keeps its tail when the caller refills a reused Node Buffer', async () => {
+		const buffer = Buffer.alloc(100, 1)
+		const first = updateSHA256(SHA256_START, buffer)
+		buffer.fill(2)
+		const digest = finishSHA256(updateSHA256(first, buffer))
+		const bytes = Uint8Array.from({ length: 200 }, (_, index) => (index < 100 ? 1 : 2))
+		expect(digest).toBe(encodeHex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))))
 	})
 
 	it('returns a fresh frozen state and changes neither argument', () => {

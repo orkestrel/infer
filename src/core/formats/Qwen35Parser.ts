@@ -41,9 +41,9 @@ import {
  * @example
  * ```ts
  * const parser = new Qwen35Parser({ think: true })
- * parser.read('The order is late.\n</think>\n\nIt ships today.') // the reasoning, then 'It ships today'
+ * parser.read('The order is late.\n</think>\n\nIt ships today.') // the reasoning, then 'It ships today.'
  * parser.stop()
- * parser.result.content // 'It ships today'
+ * parser.result.content // 'It ships today.'
  * ```
  */
 export class Qwen35Parser implements ChatParserInterface {

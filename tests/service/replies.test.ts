@@ -23,8 +23,9 @@ import {
 import { requireValue } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 
-// Claim 4 of step 1's design: learn's streaming parser against Ollama 0.40.19's, fed the retained
-// token texts one at a time, under committed replays that hold one sealed result a scenario. The sealed
+// Claim 4 of step 1's design: learn's streaming parser against Ollama 0.40.19's over each reply's
+// retained text, under committed replays that hold one sealed result a scenario. The recorded rows
+// parse alike split at their tokens or joined, so the reading witnesses no split. The sealed
 // rubrics class each reply from Ollama's output alone and floor the `thinking` class. That class is
 // short of its floor in the `replies` set and with the supplement `addenda`, and both verdicts stand.
 // The cases over the `replies` set's read rows, replayed in tests/service/fixtures/replies.json, leave
@@ -76,7 +77,7 @@ describe('Qwen35Parser', () => {
 		expect(reading.read.filter((id) => !reading.main.includes(id))).toEqual([])
 	})
 
-	it('gives Ollama’s thinking, content, and tool calls on every read row from its token texts', async () => {
+	it('gives Ollama’s thinking, content, and tool calls on every read row', async () => {
 		const reading = await readStudyQwen35Replies()
 		const { text } = await readStudyQwen35Fixture(STUDY_QWEN35_REPLAYS.replies)
 		const replay = requireValue(parseStudyQwen35Replay(text, parseStudyQwen35Reply), 'the replay')
@@ -172,7 +173,7 @@ describe('Qwen35Parser', () => {
 		expect(reading.floor).toBe(6)
 	})
 
-	it('gives Ollama’s thinking, content, and tool calls on every closed row from its token texts', async () => {
+	it('gives Ollama’s thinking, content, and tool calls on every closed row', async () => {
 		const reading = await readStudyQwen35Thinking()
 		const closed = reading.rows
 			.map((row) => row.id)
@@ -191,7 +192,7 @@ describe('Qwen35Parser', () => {
 		expect(misses).toEqual([])
 	})
 
-	it('gives Ollama’s thinking, content, and tool calls on every unclosed row from its token texts', async () => {
+	it('gives Ollama’s thinking, content, and tool calls on every unclosed row', async () => {
 		const reading = await readStudyQwen35Thinking()
 		const unclosed = reading.rows
 			.map((row) => row.id)

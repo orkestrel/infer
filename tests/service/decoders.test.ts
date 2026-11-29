@@ -9,6 +9,7 @@ import { GGUF_BLOCKS, importBase, readArchitecture, readGGUF, readGGUFHeader } f
 import { createFileSource } from '@src/server'
 import {
 	DECODE_BLOCK_CONTROLS,
+	DECODE_EDGES,
 	DECODE_FILE_SIZES,
 	DECODE_FLIP_CONTROL,
 	DECODE_LIVE_TENSORS,
@@ -167,6 +168,29 @@ describe('readDecodeTensor', () => {
 		)
 		expect(tally).toMatchObject({ checked: 32, failed: 1, ends: 0, strays: 0 })
 	})
+
+	it.each(DECODE_EDGES)(
+		'passes a $format gap equal to its bound and fails one reference unit past it',
+		({ format, words, rest, edge, past }) => {
+			const { elements } = GGUF_BLOCKS[format]
+			const tallies = [edge, past].map((truth) =>
+				readDecodeTensor(
+					{ name: 'edge', dimensions: [elements, 1], format, offset: 0 },
+					buildDecodeBlock(format, words),
+					buildDecodeReference(
+						elements,
+						Array.from({ length: elements }, (_, index): [number, number] => [
+							index,
+							index === 0 ? truth : rest,
+						]),
+					),
+					'F32',
+				),
+			)
+			expect(tallies[0]).toMatchObject({ failed: 0, ends: 0, ratio: 1, strays: 0 })
+			expect(tallies[1]).toMatchObject({ failed: 1, ends: 0, strays: 0 })
+		},
+	)
 
 	it('refuses a verdict on a reference value that is not finite', () => {
 		expect(() =>

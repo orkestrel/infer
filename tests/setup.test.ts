@@ -215,6 +215,9 @@ import {
 	buildDecodeBlock,
 	buildDecodeFaults,
 	buildDecodeReference,
+	buildPNGFile,
+	buildStoredZlib,
+	moveSegment,
 	buildDecodeTotal,
 	buildDecodeUnits,
 	computeDecodeBound,
@@ -284,6 +287,8 @@ import {
 	readArchitecture,
 	readCheckpoint,
 	readGGUFHeader,
+	readPNGChunks,
+	readPNGHeader,
 	SerialExecutor,
 	THREAD_OPCODES,
 	UTF8_ENCODER,
@@ -2299,6 +2304,31 @@ describe('setup decoder helpers', () => {
 		expect(parseDecodeRecords('[')).toBeUndefined()
 		expect(parseDecodeRecords(JSON.stringify([{ ...record, format: 'F16' }]))).toBeUndefined()
 		expect(parseDecodeRecords(JSON.stringify([second]))).toBeUndefined()
+	})
+})
+
+describe('the image fixture and segment builders', () => {
+	it('moves the segment one code unit later and keeps the length', () => {
+		expect(moveSegment('a"x, "b', '"x, ', 1)).toBe('a""x, b')
+	})
+
+	it('marks the last stored block final, and none when trailing bytes follow', () => {
+		expect(Array.from(buildStoredZlib([Uint8Array.of(7, 9)]))).toStrictEqual([
+			0x78, 1, 1, 2, 0, 253, 255, 7, 9,
+		])
+		expect(Array.from(buildStoredZlib([Uint8Array.of(7)], Uint8Array.of(5)))).toStrictEqual([
+			0x78, 1, 0, 1, 0, 254, 255, 7, 5,
+		])
+	})
+
+	it('writes a PNG file the chunk reader reads back', () => {
+		const file = buildPNGFile(2, 1, 0, Uint8Array.of(1, 2, 3))
+		expect(readPNGChunks(file).map(([type, , length]) => [type, length])).toStrictEqual([
+			['IHDR', 13],
+			['IDAT', 3],
+			['IEND', 0],
+		])
+		expect(readPNGHeader(file, 16, 13)).toMatchObject({ width: 2, height: 1, depth: 8 })
 	})
 })
 

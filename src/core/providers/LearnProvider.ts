@@ -18,17 +18,21 @@ import type {
 	SamplerOptions,
 } from '../types.js'
 import { buildProviderResult, ProviderAbortError } from '@orkestrel/agent'
+import { decodeBase64 } from '@orkestrel/codec'
 import { LEARN_MODEL_PREFIX, LEARN_PROVIDER_NAME } from '../constants.js'
 import { isLearnError, LearnError } from '../errors.js'
 import {
 	buildCompletion,
 	buildImageSequence,
+	checkGeneration,
 	checkImageChatOptions,
 	checkProviderOptions,
 	checkProviderRequest,
 	checkSamplerOptions,
 	computeCompletionUsage,
+	computeImageGrid,
 	countSequenceRows,
+	decodeImage,
 	encodeImages,
 	joinBytes,
 	resolveProviderSampler,
@@ -52,7 +56,9 @@ import { Sampler } from '../samplers/Sampler.js'
  *
  * With an `encoder` beside its `format`, the provider admits each message's `images`, as base64 PNG
  * or JPEG files, and encodes every image of the conversation on each call, in the encoder's own
- * memory, before the generation starts.
+ * memory, before the generation starts. Before the first encode, it refuses a prompt that lacks an
+ * image's tag, as `buildImageSequence` does, and one whose rows, each image's included, do not fit
+ * the backbone's `limit`, as `checkGeneration` does.
  *
  * With a `format`, the provider admits a request's `think`, its tools, and the tool calls its
  * history holds, and passes `think` and the tools to the format's `render` and `parse`. Each settled
@@ -212,7 +218,10 @@ export class LearnProvider implements ProviderInterface {
 				? (this.#template?.render(messages, { addGenerationPrompt: true }) ?? '')
 				: format.render(messages, settings)
 		const parser = format?.parse(messages, settings)
+		this.#admit(messages, text)
 		const embeddings = await this.#encode(messages, signal)
+		// An encoder reads the signal between its blocks, so an abort in the last one resolves.
+		if (embeddings.length > 0 && signal.aborted) throw new ProviderAbortError({ content: '' })
 		const prompt = buildImageSequence(tokenizer, text, embeddings)
 		const rows = countSequenceRows(prompt)
 		const generation = this.#backbone.generate(
@@ -258,6 +267,32 @@ export class LearnProvider implements ProviderInterface {
 				isLearnError(error) && error.code === 'ABORT' ? undefined : { cause: error },
 			)
 		}
+	}
+
+	// Refuses, before any image encodes, what the prompt of the images' grids refuses. It leaves an
+	// image `encodeImages` refuses to that call, which refuses it before its first encode.
+	#admit(messages: readonly Message[], text: string): void {
+		const encoder = this.#encoder
+		if (encoder === undefined) return
+		const images = messages.flatMap((message) => message.images ?? [])
+		const files = images.flatMap((image) => {
+			const bytes = decodeBase64(image)
+			return bytes === undefined ? [] : [bytes]
+		})
+		if (images.length === 0 || files.length < images.length) return
+		const grids = files.map((file) => {
+			const { width, height } = decodeImage(file)
+			return computeImageGrid(width, height, encoder.projector)
+		})
+		if (grids.some(({ columns, rows }) => columns * rows > encoder.limit)) return
+		const { architecture, digest, limit, tokenizer } = this.#backbone
+		// The sequence's tags and rows depend on each image's grid alone, not on its embedding rows.
+		const sequence = buildImageSequence(
+			tokenizer,
+			text,
+			grids.map((grid) => ({ grid, values: new Float32Array(0), digest })),
+		)
+		checkGeneration(sequence, {}, architecture, limit)
 	}
 
 	// Encodes the conversation's images, turning an abort during the encodes into the provider's abort.

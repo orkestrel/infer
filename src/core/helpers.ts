@@ -7747,14 +7747,16 @@ export function readInflateTables(
  * @remarks
  * Thrown with the `FORMAT` code for a length symbol of 286 or 287, a distance symbol of 30 or 31, a
  * distance past the output's start, a code its table does not define, or a block that runs past the
- * stream's end.
+ * stream's end. The block stops after the code that brings the output to `limit` bytes or more,
+ * a copy's last byte included, and reads no code after it.
  *
  * @param bytes - The deflate stream
  * @param position - The bit of the block's first code
  * @param literals - The literal and length decoding table
  * @param distances - The distance decoding table
  * @param history - The output of the blocks before it
- * @returns The bit after the end-of-block code and the output with the block's bytes appended
+ * @param limit - The output bytes after which the block stops. Default: no limit
+ * @returns The bit after the last code read and the output with the block's bytes appended
  *
  * @example
  * ```ts
@@ -7767,12 +7769,14 @@ export function inflateBlock(
 	literals: Int32Array,
 	distances: Int32Array,
 	history: Uint8Array,
+	limit = Number.POSITIVE_INFINITY,
 ): readonly [position: number, output: Uint8Array] {
 	let cursor = position
 	let output = growInflateOutput(history, history.length, Math.max(1024, history.length))
 	let end = history.length
-	const limit = bytes.length * 8 - position
-	for (let step = 0; step <= limit; step += 1) {
+	const steps = bytes.length * 8 - position
+	for (let step = 0; step <= steps; step += 1) {
+		if (end >= limit) return [cursor, output.subarray(0, end)]
 		const entry = readInflateSymbol(bytes, cursor, literals)
 		const symbol = entry >>> 4
 		cursor += entry & 15
@@ -7830,17 +7834,19 @@ export function inflateBlock(
  * dynamic-code blocks are read; a block of the reserved type is refused. Thrown with the `FORMAT` code
  * for any malformed or truncated block, as `inflateStored`, `readInflateTables`, and `inflateBlock`
  * state. A stream whose bits run out is refused, where `stb_image` reads a few such streams on as
- * zeros.
+ * zeros. Under a `limit`, it stops at the code or block that brings the output to `limit` bytes,
+ * returns the first `limit` bytes, and reads, and so refuses, nothing after that point.
  *
  * @param bytes - The raw deflate stream
- * @returns The inflated bytes
+ * @param limit - The most bytes to inflate. Default: no limit
+ * @returns The inflated bytes, at most `limit` of them
  *
  * @example
  * ```ts
  * inflateRaw(Uint8Array.of(1, 2, 0, 0xfd, 0xff, 7, 9)) // Uint8Array [7, 9]
  * ```
  */
-export function inflateRaw(bytes: Uint8Array): Uint8Array {
+export function inflateRaw(bytes: Uint8Array, limit = Number.POSITIVE_INFINITY): Uint8Array {
 	let position = 0
 	let output: Uint8Array = new Uint8Array(0)
 	for (let block = 0; block <= bytes.length * 8; block += 1) {
@@ -7870,16 +7876,17 @@ export function inflateRaw(bytes: Uint8Array): Uint8Array {
 				),
 				buildInflateTable(Array.from({ length: 32 }, () => 5)),
 				output,
+				limit,
 			)
 			position = after
 			output = inflated
 		} else {
 			const [start, literals, distances] = readInflateTables(bytes, position + 3)
-			const [after, inflated] = inflateBlock(bytes, start, literals, distances, output)
+			const [after, inflated] = inflateBlock(bytes, start, literals, distances, output, limit)
 			position = after
 			output = inflated
 		}
-		if (final === 1) return output.slice()
+		if (final === 1 || output.length >= limit) return output.slice(0, limit)
 	}
 	throw new LearnError('The deflate stream holds no final block.', {
 		code: 'FORMAT',
@@ -7895,17 +7902,18 @@ export function inflateRaw(bytes: Uint8Array): Uint8Array {
  * The header's two bytes must form a multiple of 31, name compression method 8, and set no preset
  * dictionary; the window size is not checked, and neither is the Adler-32 checksum after the deflate
  * stream, as `stb_image` checks neither. Thrown with the `FORMAT` code for a header it refuses and for
- * a deflate stream `inflateRaw` refuses.
+ * a deflate stream `inflateRaw` refuses under the same `limit`.
  *
  * @param bytes - The zlib stream
- * @returns The inflated bytes
+ * @param limit - The most bytes to inflate, as `inflateRaw` states it. Default: no limit
+ * @returns The inflated bytes, at most `limit` of them
  *
  * @example
  * ```ts
  * inflate(Uint8Array.of(0x78, 0x01, 1, 2, 0, 0xfd, 0xff, 7, 9)) // Uint8Array [7, 9]
  * ```
  */
-export function inflate(bytes: Uint8Array): Uint8Array {
+export function inflate(bytes: Uint8Array, limit = Number.POSITIVE_INFINITY): Uint8Array {
 	const method = bytes[0] ?? 0
 	const flags = bytes[1] ?? 0
 	if (
@@ -7919,7 +7927,7 @@ export function inflate(bytes: Uint8Array): Uint8Array {
 			{ code: 'FORMAT', context: { method, flags, length: bytes.length } },
 		)
 	}
-	return inflateRaw(bytes.subarray(2))
+	return inflateRaw(bytes.subarray(2), limit)
 }
 
 /**
@@ -8295,8 +8303,10 @@ export function readPNGPixels(
  * Apple's `CgBI` variant, whose bytes it keeps as stored. It keeps a 16-bit sample's high byte with no
  * rounding, copies gray to each channel, and drops alpha, `tRNS` included, with no compositing; it
  * reads no EXIF orientation, gamma, or colour profile, and no checksum. Decompressed data past the
- * image is ignored. Thrown with the `FORMAT` code for every refusal `readPNGFile`, `inflate`, and
- * `unfilterPNG` state, and for image data short of the image.
+ * image is ignored: the inflate stops at the bytes the header needs and reads nothing after them,
+ * and the data's length is checked before the samples are allocated. Thrown with the `FORMAT` code
+ * for every refusal `readPNGFile`, `inflate`, and `unfilterPNG` state, and for image data short of
+ * the image.
  *
  * @param bytes - The PNG file's bytes
  * @returns The decoded image
@@ -8309,23 +8319,34 @@ export function readPNGPixels(
 export function decodePNG(bytes: Uint8Array): Raster {
 	const file = readPNGFile(bytes)
 	const { width, height, depth, color, interlaced } = file.header
-	const data = file.wrapped ? inflate(file.data) : inflateRaw(file.data)
 	const channels = PNG_CHANNELS[color] ?? 1
 	const passes: ReadonlyArray<readonly number[]> = interlaced ? PNG_ADAM7 : [[0, 0, 1, 1]]
-	const samples = new Uint8Array(width * height * 3)
-	let offset = 0
-	for (let pass = 0; pass < passes.length; pass += 1) {
-		const [left = 0, top = 0, across = 1, down = 1] = passes[pass] ?? []
+	const layouts = passes.map(([left = 0, top = 0, across = 1, down = 1]) => {
 		const columns = Math.floor((width - left + across - 1) / across)
 		const rows = Math.floor((height - top + down - 1) / down)
 		const stride = Math.ceil((channels * columns * depth) / 8)
 		const size = columns > 0 && rows > 0 ? (stride + 1) * rows : 0
-		if (data.length - offset < size) {
-			throw new LearnError(
-				`The PNG image data holds ${data.length} bytes, short of the ${offset + size} its ${width} by ${height} pixels take.`,
-				{ code: 'FORMAT', context: { length: data.length, needed: offset + size } },
-			)
-		}
+		return { left, top, across, down, columns, rows, stride, size }
+	})
+	// Each pass's end in the inflated data, so the last is the bytes the image needs.
+	const ends = layouts.map((_, pass) =>
+		layouts.slice(0, pass + 1).reduce((sum, { size }) => sum + size, 0),
+	)
+	const need = ends.at(-1) ?? 0
+	const data = file.wrapped ? inflate(file.data, need) : inflateRaw(file.data, need)
+	const short = ends.find((end) => end > data.length)
+	if (short !== undefined) {
+		throw new LearnError(
+			`The PNG image data holds ${data.length} bytes, short of the ${short} its ${width} by ${height} pixels take.`,
+			{ code: 'FORMAT', context: { length: data.length, needed: short } },
+		)
+	}
+	const samples = new Uint8Array(width * height * 3)
+	for (const [
+		pass,
+		{ left, top, across, down, columns, rows, stride, size },
+	] of layouts.entries()) {
+		const offset = (ends[pass] ?? 0) - size
 		const pixels =
 			size === 0
 				? new Uint8Array(0)
@@ -8342,7 +8363,6 @@ export function decodePNG(bytes: Uint8Array): Raster {
 			const y = top + Math.floor(pixel / columns) * down
 			samples[(y * width + x) * 3 + (index % 3)] = pixels[index] ?? 0
 		}
-		offset += size
 	}
 	return { width, height, samples }
 }
@@ -13452,7 +13472,8 @@ export function compressSHA256(
  * It compresses every whole block the state's buffered bytes and `bytes` complete, reading `bytes`
  * in place through `compressSHA256` calls of at most `SHA256_BLOCKS` blocks, and buffers the rest,
  * so splitting an input at any offsets gives the state one call over the whole input gives. It
- * changes neither argument.
+ * changes neither argument, and its state holds a copy of the buffered bytes, so the caller can
+ * reuse `bytes` after the call.
  *
  * @param state - The state before the bytes, `SHA256_START` for a fresh computation
  * @param bytes - The bytes to absorb
@@ -13476,7 +13497,9 @@ export function updateSHA256(state: SHA256State, bytes: Uint8Array): SHA256State
 		(previous, [start, size]) => compressSHA256(previous, bytes, start, size / 64),
 		first,
 	)
-	return Object.freeze({ words, tail: bytes.slice(fill + blocks * 64), length })
+	// A Node Buffer's `slice` is a view, so the constructor copies the tail.
+	const tail = new Uint8Array(bytes.subarray(fill + blocks * 64))
+	return Object.freeze({ words, tail, length })
 }
 
 /**
@@ -15914,11 +15937,12 @@ export function buildGoProperty(value: JSONValue, path: string): GoObject {
 
 /**
  * Builds a tool schema's `properties` as Ollama's `ToolPropertiesMap` writes it: each property in
- * the request's key order, as `buildGoProperty` builds it.
+ * the request's key order, as `buildGoProperty` builds it. A JavaScript object enumerates
+ * integer-like keys first, so the request's order holds for other keys alone.
  *
  * @param value - The `properties` member's JSON value
  * @param path - The member's key path, for a refusal
- * @returns The properties, in the request's key order
+ * @returns The properties, in the object's enumeration order
  *
  * @example
  * ```ts
@@ -16138,11 +16162,8 @@ export function typeToolArgument(text: string, types: readonly string[]): JSONVa
 
 /**
  * Normalizes a JSON value to the form Ollama's reply writes a decoded tool argument in: each
- * object's keys in Go's sorted map order.
- *
- * @remarks
- * A JavaScript object lists keys that read as array indices first, in numeric order, so such keys
- * keep that order rather than Go's.
+ * object's keys in Go's sorted map order. A JavaScript object enumerates integer-like keys first,
+ * so Go's order holds for other keys alone.
  *
  * @param value - The JSON value
  * @returns The value with each object rebuilt in sorted key order
