@@ -31,7 +31,15 @@ The set's digests (SHA-256): fixtures
 `4096e80dd461c36c7b458faf7f17e91699abeb152f136b7214368befcab4aa3d`. `tests/setupStudy.ts` pins them,
 and `tests/studies/qwen4b.test.ts` proves them.
 
+`render.test.ts`, from `s1-agree4b`'s probe folder, merged the 40 sealed results into the replay
+`tests/service/fixtures/qwen4b.json` (SHA-256
+`08af09a5db4eb28725fa380a4b90691b83369340abe16ee22b222d28b4bab326`, 337,050 bytes) with
+`QAB_MODE=render`, and proves it equal to every sealed result with `QAB_MODE=verify`.
+`STUDY_QWEN4B_REPLAY` in `tests/setupStudy.ts` pins it. Run it from `tmp/probes/s1-agree4b/`.
+
 Each script's SHA-256 as copied:
+
+- `render.test.ts`: `2ef99fb6b5ad8088dca2bbd9566f4c132d812137b267595f886a33b2ac3900c2`
 
 - `draw.test.ts`: `6ff62d582ef5d61eac2c0fe8f8df56ed4e533a0abea71e4c2dbdb182127bebbb`
 - `file.test.ts`: `17033761bf6b5eb5da9b4c65cd921cd308948a47a971bf746a8a4622ec7b6000`

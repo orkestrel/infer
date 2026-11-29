@@ -500,6 +500,22 @@ export const STUDY_QWEN4B_SEALS: Readonly<Record<string, string>> = Object.freez
 })
 
 /**
+ * Holds the committed replay of the `qwen4b` set's recording: its path, the SHA-256 of its committed
+ * bytes, and the decisive positions the reserve rule selects from Ollama's replies alone. The replay
+ * is the tracked renderer's text of `collectStudyAgreementRecording` over the sealed results under
+ * `tmp/studies/qwen4b`, one result a scenario, laid out by the formatter, rendered 2026-11-28.
+ */
+export const STUDY_QWEN4B_REPLAY: Readonly<{
+	readonly path: string
+	readonly digest: string
+	readonly decisive: Readonly<Record<string, number>>
+}> = Object.freeze({
+	path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'qwen4b.json'),
+	digest: '08af09a5db4eb28725fa380a4b90691b83369340abe16ee22b222d28b4bab326',
+	decisive: Object.freeze({ mixed: 641 }),
+})
+
+/**
  * Builds the `qwen4b` set's draw: its seed, each class's size, its authored lists, naming, control
  * subset, and no consumer conversations, over a `qwen35` file's tokenizer and the template
  * `STUDY_QWEN_TEMPLATE`.
