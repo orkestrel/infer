@@ -244,6 +244,22 @@ import {
 	DECODE_SHAPES,
 } from './setup.js'
 import {
+	buildMultiplyCase,
+	buildPassFaultCase,
+	buildPassKernelCase,
+	checkPassOutput,
+	computeMultiplyDepth,
+	computePassGamma,
+	createPassMemory,
+	drawPassValues,
+	padPassBytes,
+	PASS_FAULT_ROW,
+	PASS_KERNEL_CASES,
+	PASS_LIMITS,
+	plantPassFault,
+} from './setup.js'
+import { PASS_USAGE, readPassLimits } from './setupBrowser.js'
+import {
 	exponentiate,
 	joinBytes,
 	computeActivationOffset,
@@ -2283,5 +2299,165 @@ describe('setup decoder helpers', () => {
 		expect(parseDecodeRecords('[')).toBeUndefined()
 		expect(parseDecodeRecords(JSON.stringify([{ ...record, format: 'F16' }]))).toBeUndefined()
 		expect(parseDecodeRecords(JSON.stringify([second]))).toBeUndefined()
+	})
+})
+
+describe('computePassGamma', () => {
+	it('bounds n single-precision roundings as n u over one less n u', () => {
+		expect(computePassGamma(0)).toBe(0)
+		expect(computePassGamma(1)).toBe(2 ** -24 / (1 - 2 ** -24))
+		expect(computePassGamma(40)).toBeGreaterThan(40 * 2 ** -24)
+	})
+})
+
+describe('computeMultiplyDepth', () => {
+	it("reads each entry's longest rounding path, the probe's decode and tile depths among them", () => {
+		expect([
+			computeMultiplyDepth('F32', 96, 3),
+			computeMultiplyDepth('Q8_0', 1_024, 1),
+			computeMultiplyDepth('Q8_0', 1_024, 8),
+		]).toStrictEqual([13, 19, 63])
+	})
+})
+
+describe('drawPassValues', () => {
+	it('draws the same values from one seed, each between its bounds', () => {
+		const values = drawPassValues(64, 5, -2, 3)
+		expect(values).toStrictEqual(drawPassValues(64, 5, -2, 3))
+		expect(values).not.toStrictEqual(drawPassValues(64, 6, -2, 3))
+		expect(values.every((value) => value >= -2 && value < 3)).toBe(true)
+	})
+})
+
+describe('padPassBytes', () => {
+	it('pads bytes with zeros to a whole number of words', () => {
+		expect(Array.from(padPassBytes(Uint8Array.of(1, 2, 3, 4, 5)))).toStrictEqual([
+			1, 2, 3, 4, 5, 0, 0, 0,
+		])
+		expect(padPassBytes(new Uint8Array(8))).toHaveLength(8)
+	})
+})
+
+describe('createPassMemory', () => {
+	it('holds the state from byte 0 and the weight bytes after it', () => {
+		const memory = createPassMemory(Float32Array.of(1.5, -2), Uint8Array.of(7, 9))
+		expect(Array.from(new Float32Array(memory.buffer, 0, 2))).toStrictEqual([1.5, -2])
+		expect(Array.from(new Uint8Array(memory.buffer, 8, 3))).toStrictEqual([7, 9, 0])
+	})
+})
+
+describe('checkPassOutput', () => {
+	it('reads the largest ratio and every element past its bound, and refuses a mismatched output', () => {
+		const kase = buildMultiplyCase('F32', 3, PASS_LIMITS)
+		const exact = Float32Array.from(kase.reference)
+		const within = checkPassOutput(kase, exact)
+		expect(within.refusal).toBeUndefined()
+		expect(within.ratio).toBeLessThanOrEqual(1)
+		const moved = Float32Array.from(exact, (value, index) =>
+			index === 7 ? value + 4 * (kase.bounds[7] ?? 0) : value,
+		)
+		expect(checkPassOutput(kase, moved).failing).toStrictEqual([7])
+		const broken = Float32Array.from(exact, (value, index) => (index === 2 ? Number.NaN : value))
+		expect(checkPassOutput(kase, broken).failing).toStrictEqual([2])
+		expect(checkPassOutput(kase, exact.subarray(1)).refusal).toBeDefined()
+	})
+})
+
+describe('PASS_KERNEL_CASES', () => {
+	it('builds every case with a finite reference, positive bounds, and bindings inside its buffers', () => {
+		const malformed = PASS_KERNEL_CASES.flatMap(([name]) => {
+			const kase = buildPassKernelCase(name, PASS_LIMITS)
+			const [offset, length] = kase.output
+			const bindings = kase.steps.flatMap((step) => step.passes.flatMap((pass) => pass.bindings))
+			const sound =
+				kase.reference.every(Number.isFinite) &&
+				kase.bounds.every((bound) => bound > 0 && Number.isFinite(bound)) &&
+				kase.reference.length === length &&
+				kase.bounds.length === length &&
+				4 * (offset + length) <= (kase.buffers[0]?.length ?? 0) &&
+				kase.buffers.every((bytes) => bytes.length % 4 === 0) &&
+				bindings.every(
+					(binding) =>
+						binding.offset + binding.size <=
+						Math.ceil((kase.buffers[binding.buffer]?.length ?? 0) / 16) * 16,
+				)
+			return sound ? [] : [name]
+		})
+		expect(PASS_KERNEL_CASES.length).toBeGreaterThan(30)
+		expect(malformed).toStrictEqual([])
+	})
+})
+
+describe('buildPassFaultCase', () => {
+	it('plants each fault in the device bytes of its row alone, the reference kept clean', () => {
+		const readings = (['nibble', 'q5', 'ql', 'scale'] as const).map((fault) => {
+			const kase = buildPassFaultCase(fault, PASS_LIMITS)
+			const format = requireValue(kase.steps[0]?.passes[0]?.format, 'the case format')
+			const clean = buildMultiplyCase(format, 3, PASS_LIMITS)
+			const planted = requireValue(kase.buffers[1], 'the planted bytes')
+			const original = requireValue(clean.buffers[1], 'the clean bytes')
+			const changed = Array.from(planted).flatMap((value, index) =>
+				value === original[index] ? [] : [index],
+			)
+			// A repacked Q8_0 run holds its scales after every row, so its row reads from its scale's offset.
+			const pitch = format === 'Q8_0' ? 2 * 3 : planted.length / kase.width
+			const start = format === 'Q8_0' ? 40 * 96 : 0
+			return [
+				fault,
+				format,
+				kase.reference.every((value, index) => value === clean.reference[index]),
+				[...new Set(changed.map((index) => Math.floor((index - start) / pitch)))],
+			]
+		})
+		expect(readings).toStrictEqual([
+			['nibble', 'Q4_K', true, [PASS_FAULT_ROW]],
+			['q5', 'Q5_0', true, [PASS_FAULT_ROW]],
+			['ql', 'Q6_K', true, [PASS_FAULT_ROW]],
+			['scale', 'Q8_0', true, [PASS_FAULT_ROW]],
+		])
+	})
+})
+
+describe('plantPassFault', () => {
+	it("moves the last normalize pass onto the first one's gain and leaves every other pass", () => {
+		const kase = buildPassKernelCase('normalize rows', PASS_LIMITS)
+		const pass = requireValue(kase.steps[0]?.passes[0], 'the normalize pass')
+		const other = {
+			...pass,
+			bindings: [...pass.bindings.slice(0, 1), { buffer: 1, offset: 256, size: 384 }],
+			parameters: pass.parameters.map((value, index) => (index === 9 ? 64 : value)),
+		}
+		const planted = plantPassFault([pass, other])
+		expect(planted[0]).toBe(pass)
+		expect(planted[1]?.bindings).toStrictEqual(pass.bindings)
+		expect(planted[1]?.parameters).toStrictEqual(pass.parameters)
+		expect(() => plantPassFault([pass])).toThrow('fewer than two normalize passes')
+	})
+})
+
+describe('readPassLimits', () => {
+	it("reads the planner's limits from a device's WebGPU limits", () => {
+		expect(
+			readPassLimits({
+				maxBufferSize: 1,
+				maxStorageBufferBindingSize: 2,
+				maxStorageBuffersPerShaderStage: 3,
+				minStorageBufferOffsetAlignment: 4,
+				maxComputeWorkgroupsPerDimension: 5,
+				maxComputeInvocationsPerWorkgroup: 6,
+				maxComputeWorkgroupStorageSize: 7,
+			}),
+		).toStrictEqual({
+			buffer: 1,
+			binding: 2,
+			bindings: 3,
+			alignment: 4,
+			groups: 5,
+			invocations: 6,
+			storage: 7,
+		})
+		expect([PASS_USAGE.storage, PASS_USAGE.uniform, PASS_USAGE.map]).toStrictEqual([
+			0x80, 0x40, 0x1,
+		])
 	})
 })

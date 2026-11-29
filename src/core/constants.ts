@@ -3,6 +3,7 @@ import type {
 	AttentionLayout,
 	DeltaLayout,
 	GGUFFormat,
+	PassProgram,
 	SHA256State,
 	ThreadProgram,
 	WeightFormat,
@@ -24,7 +25,8 @@ import type {
  * `HOST` names a host capability the operation needs and the host lacks, such as
  * `crossOriginIsolated`, `SharedArrayBuffer`, or `crypto.subtle`. `THREAD` names a worker that
  * failed to start, raised, exited, or missed its deadline. `DEVICE` names a graphics device that
- * refused a request, raised a validation or an out-of-memory error, or was lost. `UNSUPPORTED`
+ * refused a request, raised a validation or an out-of-memory error, or was lost, and a pass plan the
+ * device's limits cannot hold. `UNSUPPORTED`
  * names a call the backbone's forward seam does not run: a verification round, or a generation with
  * a drafter, over a forward that runs no rounds, such as the graphics half. `ABORT` names work the
  * caller's signal cancelled. `DESTROYED` names a call on a destroyed entity.
@@ -89,6 +91,1107 @@ export const PASS_PROGRAMS = Object.freeze([
  * ```
  */
 export const DEVICE_REFUSALS = Object.freeze(['absent', 'fallback', 'buffer', 'binding'] as const)
+
+/**
+ * Holds the invocations of one workgroup of every pass program but the multiply.
+ *
+ * @example
+ * ```ts
+ * PASS_WORKGROUP // 64
+ * ```
+ */
+export const PASS_WORKGROUP = 64
+
+/**
+ * Holds the weight rows one workgroup of a multiply's decode entry reduces, and the activation rows
+ * from which a multiply takes its tile entry instead.
+ *
+ * @remarks
+ * The decode entry reads a weight row with 32 lanes and reduces 8 rows a workgroup, so its work
+ * grows with the activation rows; the tile entry stages 64 weight rows and 64 activation rows in
+ * workgroup storage, so it pays from this many activation rows on.
+ *
+ * @example
+ * ```ts
+ * PASS_DECODE // 8
+ * ```
+ */
+export const PASS_DECODE = 8
+
+/**
+ * Holds the weight rows, and the activation rows, one workgroup of a multiply's tile entry computes.
+ *
+ * @example
+ * ```ts
+ * PASS_TILE // 64
+ * ```
+ */
+export const PASS_TILE = 64
+
+/**
+ * Holds the WGSL text the pass programs share: the workgroup index, the byte readers over a `weights`
+ * binding of 32-bit words, the half widening, and the workgroup sum.
+ *
+ * @remarks
+ * `place` reads a dispatch's workgroup index from its x and y counts. `bytes` reads a byte, a
+ * little-endian 16-bit word, and a signed byte out of `weights`, since storage holds no 8- or 16-bit
+ * type. `half` widens a half's bits to single precision by integer operations alone, a subnormal
+ * half included, so the widening is exact on every device. `sum` adds one value from each of a
+ * workgroup's 64 invocations through `partials` in a tree, behind barriers, and returns the total to
+ * every invocation; a caller reaches it from uniform control flow.
+ *
+ * @example
+ * ```ts
+ * PASS_FRAGMENTS.half.includes('fn widenHalf(bits: u32) -> f32') // true
+ * ```
+ */
+export const PASS_FRAGMENTS = Object.freeze({
+	place: /* wgsl */ `
+fn readPlace(place: vec3<u32>, places: vec3<u32>) -> u32 {
+	return place.x + place.y * places.x;
+}
+`,
+	bytes: /* wgsl */ `
+fn readByte(address: u32) -> u32 {
+	return (weights[address >> 2u] >> ((address & 3u) * 8u)) & 0xffu;
+}
+
+fn readHalf(address: u32) -> u32 {
+	return readByte(address) | (readByte(address + 1u) << 8u);
+}
+
+fn signByte(value: u32) -> i32 {
+	return bitcast<i32>(value << 24u) >> 24u;
+}
+`,
+	half: /* wgsl */ `
+fn widenHalf(bits: u32) -> f32 {
+	let negative = (bits & 0x8000u) << 16u;
+	let exponent = (bits >> 10u) & 0x1fu;
+	let fraction = bits & 0x3ffu;
+	if (exponent != 0u) {
+		return bitcast<f32>(negative | ((exponent + 112u) << 23u) | (fraction << 13u));
+	}
+	if (fraction == 0u) {
+		return bitcast<f32>(negative);
+	}
+	let top = firstLeadingBit(fraction);
+	return bitcast<f32>(negative | ((top + 103u) << 23u) | ((fraction << (23u - top)) & 0x7fffffu));
+}
+`,
+	sum: /* wgsl */ `
+var<workgroup> partials: array<f32, 64>;
+
+fn sumPartials(local: u32, value: f32) -> f32 {
+	partials[local] = value;
+	workgroupBarrier();
+	for (var span = 32u; span > 0u; span >>= 1u) {
+		if (local < span) {
+			partials[local] = partials[local] + partials[local + span];
+		}
+		workgroupBarrier();
+	}
+	let total = partials[0];
+	workgroupBarrier();
+	return total;
+}
+`,
+} as const)
+
+/**
+ * Maps each weight format to the WGSL function that reads one decoded weight of a matrix part:
+ * `readWeight(row, column)`, equal to `widenTensor`'s decode of that element.
+ *
+ * @remarks
+ * Each reader reads the part from the `weights` binding at the byte offset `shape.weights`, rows
+ * `shape.columns` wide, in the bytes the kernel memory holds: `F32` as 32-bit floats, `BF16` as
+ * 16-bit values, and `Q5_0`, `Q4_K`, and `Q6_K` as their file blocks. `Q8_0` reads the part as
+ * `repackQ8_0Run` repacks it: its codes, one byte each, from `shape.weights`, and its half scales
+ * from the `scales` binding, which the reader declares, at the byte offset `shape.scales`. Every
+ * product the decode takes is exact in single precision but `Q4_K`'s one subtraction, which rounds
+ * once as the CPU's decode rounds it.
+ *
+ * @example
+ * ```ts
+ * PASS_READERS.Q8_0.includes('var<storage, read> scales') // true
+ * ```
+ */
+export const PASS_READERS: Readonly<Record<WeightFormat, string>> = Object.freeze({
+	F32: /* wgsl */ `
+fn readWeight(row: u32, column: u32) -> f32 {
+	return bitcast<f32>(weights[(shape.weights >> 2u) + row * shape.columns + column]);
+}
+`,
+	BF16: /* wgsl */ `
+fn readWeight(row: u32, column: u32) -> f32 {
+	return bitcast<f32>(readHalf(shape.weights + 2u * (row * shape.columns + column)) << 16u);
+}
+`,
+	Q8_0: /* wgsl */ `
+@group(0) @binding(2) var<storage, read> scales: array<u32>;
+
+fn readScale(block: u32) -> f32 {
+	let address = shape.scales + 2u * block;
+	return widenHalf((scales[address >> 2u] >> ((address & 2u) * 8u)) & 0xffffu);
+}
+
+fn readWeight(row: u32, column: u32) -> f32 {
+	let code = signByte(readByte(shape.weights + row * shape.columns + column));
+	return f32(code) * readScale(row * (shape.columns / 32u) + column / 32u);
+}
+`,
+	Q5_0: /* wgsl */ `
+fn readWeight(row: u32, column: u32) -> f32 {
+	let start = shape.weights + (row * (shape.columns / 32u) + column / 32u) * 22u;
+	let lane = column % 32u;
+	let scale = widenHalf(readHalf(start));
+	let fifths = readHalf(start + 2u) | (readHalf(start + 4u) << 16u);
+	let packed = readByte(start + 6u + lane % 16u);
+	var code: u32;
+	if (lane < 16u) {
+		code = (packed & 0xfu) | (((fifths >> lane) << 4u) & 0x10u);
+	} else {
+		code = (packed >> 4u) | ((fifths >> (lane - 4u)) & 0x10u);
+	}
+	return f32(i32(code) - 16) * scale;
+}
+`,
+	Q4_K: /* wgsl */ `
+fn readScaleMin(offset: u32, part: u32) -> vec2<u32> {
+	if (part < 4u) {
+		return vec2<u32>(readByte(offset + part) & 63u, readByte(offset + part + 4u) & 63u);
+	}
+	let pair = readByte(offset + part + 4u);
+	return vec2<u32>(
+		(pair & 0xfu) | ((readByte(offset + part - 4u) >> 6u) << 4u),
+		(pair >> 4u) | ((readByte(offset + part) >> 6u) << 4u),
+	);
+}
+
+fn readWeight(row: u32, column: u32) -> f32 {
+	let start = shape.weights + (row * (shape.columns / 256u) + column / 256u) * 144u;
+	let within = column % 256u;
+	let run = within / 64u;
+	let upper = (within % 64u) >= 32u;
+	let lane = within % 32u;
+	let scale = widenHalf(readHalf(start));
+	let least = widenHalf(readHalf(start + 2u));
+	let pairs = readScaleMin(start + 4u, 2u * run + select(0u, 1u, upper));
+	let spacing = scale * f32(pairs.x);
+	let shift = least * f32(pairs.y);
+	let packed = readByte(start + 16u + run * 32u + lane);
+	let code = select(packed & 0xfu, packed >> 4u, upper);
+	return spacing * f32(code) - shift;
+}
+`,
+	Q6_K: /* wgsl */ `
+fn readWeight(row: u32, column: u32) -> f32 {
+	let start = shape.weights + (row * (shape.columns / 256u) + column / 256u) * 210u;
+	let within = column % 256u;
+	let upper = within / 128u;
+	let part = (within % 128u) / 32u;
+	let lane = within % 32u;
+	let scale = widenHalf(readHalf(start + 208u));
+	let packed = readByte(start + upper * 64u + (part % 2u) * 32u + lane);
+	let nibble = select(packed & 0xfu, packed >> 4u, part >= 2u);
+	let pair = (readByte(start + 128u + upper * 32u + lane) >> (2u * part)) & 3u;
+	let code = i32(nibble | (pair << 4u)) - 32;
+	let factor = signByte(readByte(start + 192u + upper * 8u + lane / 16u + 2u * part));
+	return (scale * f32(factor)) * f32(code);
+}
+`,
+})
+
+/**
+ * Holds the WGSL text the multiply sources join: their uniform block and bindings, the decode
+ * entries and their row reduction, and the tile entry.
+ *
+ * @remarks
+ * `head` declares the uniform block, whose members `buildMultiplyPasses` writes in order: the
+ * part's weight byte offset in its binding, its `Q8_0` scale byte offset, its rows, the columns, the
+ * activation rows' element offset, the output rows' element offset, the output stride, and the
+ * activation rows' count. `reduce` writes one weight row's product from its 32 lanes: 8 lanes sum 4
+ * each, then one lane sums those 8. `tile` is the entry for `PASS_DECODE` activation rows and more:
+ * for each 32 columns, the workgroup stages 64 decoded weight rows and 64 activation rows in its
+ * storage, and each invocation adds a 4 × 4 tile of products into a partial that starts from zero and
+ * joins its running sum once. `decode` is the generic entry for fewer rows: 32 lanes a weight row,
+ * lane `l` summing columns `l`, `l + 32`, and onward, 8 rows a workgroup. `vector` is `Q8_0`'s
+ * decode entry, which `MULTIPLY_SOURCES` describes.
+ *
+ * @example
+ * ```ts
+ * MULTIPLY_PARTS.tile.includes('fn tile(') // true
+ * ```
+ */
+export const MULTIPLY_PARTS = Object.freeze({
+	head: /* wgsl */ `
+struct Shape {
+	weights: u32,
+	scales: u32,
+	rows: u32,
+	columns: u32,
+	source: u32,
+	destination: u32,
+	stride: u32,
+	count: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<f32>;
+@group(0) @binding(1) var<storage, read> weights: array<u32>;
+@group(1) @binding(0) var<uniform> shape: Shape;
+`,
+	reduce: /* wgsl */ `
+var<workgroup> lanes: array<f32, 256>;
+var<workgroup> eighths: array<f32, 64>;
+
+fn writeRow(local: u32, live: bool, sum: f32, address: u32) {
+	let slot = local / 32u;
+	let lane = local % 32u;
+	lanes[local] = sum;
+	workgroupBarrier();
+	if (lane < 8u) {
+		let at = slot * 32u + lane * 4u;
+		eighths[slot * 8u + lane] = lanes[at] + lanes[at + 1u] + lanes[at + 2u] + lanes[at + 3u];
+	}
+	workgroupBarrier();
+	if (live && lane == 0u) {
+		var total = 0.0;
+		for (var part = 0u; part < 8u; part += 1u) {
+			total = total + eighths[slot * 8u + part];
+		}
+		state[address] = total;
+	}
+}
+`,
+	decode: /* wgsl */ `
+@compute @workgroup_size(256)
+fn decode(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let row = readPlace(place, places) * 8u + local / 32u;
+	let lane = local % 32u;
+	let live = row < shape.rows;
+	for (var activation = 0u; activation < shape.count; activation += 1u) {
+		var sum = 0.0;
+		if (live) {
+			let start = shape.source + activation * shape.columns;
+			for (var column = lane; column < shape.columns; column += 32u) {
+				sum = sum + readWeight(row, column) * state[start + column];
+			}
+		}
+		writeRow(local, live, sum, shape.destination + activation * shape.stride + row);
+	}
+}
+`,
+	tile: /* wgsl */ `
+var<workgroup> tileWeights: array<f32, 2048>;
+var<workgroup> tileInputs: array<f32, 2048>;
+
+@compute @workgroup_size(256)
+fn tile(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+) {
+	let rowBase = place.x * 64u;
+	let activationBase = place.y * 64u;
+	let loader = local / 4u;
+	let quarter = local % 4u;
+	let rowGroup = local / 16u;
+	let activationGroup = local % 16u;
+	let chunks = (shape.columns + 31u) / 32u;
+	var sums: array<vec4<f32>, 4>;
+	for (var chunk = 0u; chunk < chunks; chunk += 1u) {
+		let row = rowBase + loader;
+		let activation = activationBase + loader;
+		for (var part = 0u; part < 8u; part += 1u) {
+			let column = chunk * 32u + 8u * quarter + part;
+			let at = (8u * quarter + part) * 64u + loader;
+			var weight = 0.0;
+			if (row < shape.rows && column < shape.columns) {
+				weight = readWeight(row, column);
+			}
+			tileWeights[at] = weight;
+			var value = 0.0;
+			if (activation < shape.count && column < shape.columns) {
+				value = state[shape.source + activation * shape.columns + column];
+			}
+			tileInputs[at] = value;
+		}
+		workgroupBarrier();
+		var partial: array<vec4<f32>, 4>;
+		for (var lane = 0u; lane < 32u; lane += 1u) {
+			let wide = lane * 64u + rowGroup * 4u;
+			let deep = lane * 64u + activationGroup * 4u;
+			let inputs = vec4<f32>(tileInputs[deep], tileInputs[deep + 1u], tileInputs[deep + 2u], tileInputs[deep + 3u]);
+			partial[0] = partial[0] + tileWeights[wide] * inputs;
+			partial[1] = partial[1] + tileWeights[wide + 1u] * inputs;
+			partial[2] = partial[2] + tileWeights[wide + 2u] * inputs;
+			partial[3] = partial[3] + tileWeights[wide + 3u] * inputs;
+		}
+		for (var index = 0u; index < 4u; index += 1u) {
+			sums[index] = sums[index] + partial[index];
+		}
+		workgroupBarrier();
+	}
+	for (var index = 0u; index < 4u; index += 1u) {
+		let row = rowBase + rowGroup * 4u + index;
+		for (var slot = 0u; slot < 4u; slot += 1u) {
+			let activation = activationBase + activationGroup * 4u + slot;
+			if (row < shape.rows && activation < shape.count) {
+				state[shape.destination + activation * shape.stride + row] = sums[index][slot];
+			}
+		}
+	}
+}
+`,
+	vector: /* wgsl */ `
+fn signBytes(word: u32) -> vec4<f32> {
+	let spread = vec4<u32>(word << 24u, word << 16u, word << 8u, word);
+	return vec4<f32>(bitcast<vec4<i32>>(spread) >> vec4<u32>(24u));
+}
+
+fn readInputs(address: u32) -> vec4<f32> {
+	return vec4<f32>(state[address], state[address + 1u], state[address + 2u], state[address + 3u]);
+}
+
+@compute @workgroup_size(256)
+fn decode(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let row = readPlace(place, places) * 8u + local / 32u;
+	let lane = local % 32u;
+	let live = row < shape.rows;
+	let pieces = shape.columns / 16u;
+	let codes = (shape.weights >> 2u) + row * (shape.columns / 4u);
+	let blocks = row * (shape.columns / 32u);
+	for (var activation = 0u; activation < shape.count; activation += 1u) {
+		var sum = 0.0;
+		if (live) {
+			let start = shape.source + activation * shape.columns;
+			for (var piece = lane; piece < pieces; piece += 32u) {
+				let word = codes + 4u * piece;
+				let column = start + 16u * piece;
+				let part = dot(signBytes(weights[word]), readInputs(column)) +
+					dot(signBytes(weights[word + 1u]), readInputs(column + 4u)) +
+					dot(signBytes(weights[word + 2u]), readInputs(column + 8u)) +
+					dot(signBytes(weights[word + 3u]), readInputs(column + 12u));
+				sum = sum + part * readScale(blocks + piece / 2u);
+			}
+		}
+		writeRow(local, live, sum, shape.destination + activation * shape.stride + row);
+	}
+}
+`,
+} as const)
+
+/**
+ * Maps each weight format to the WGSL source of its `multiply` pass, with a `decode` entry for fewer
+ * than `PASS_DECODE` activation rows and a `tile` entry for more.
+ *
+ * @remarks
+ * Each source joins `MULTIPLY_PARTS`, the format's `PASS_READERS` entry, and the shared byte and
+ * half readers. Every format but `Q8_0` runs the generic `decode` entry. `Q8_0` runs the `vector`
+ * entry over `repackQ8_0Run`'s layout: 32 lanes a weight row, each reading 16 contiguous codes as
+ * four 32-bit words per load, taking four `dot` products, and scaling their sum once by its
+ * block's scale, so a row's 32 lanes read 512 contiguous bytes per load and keep their codes in
+ * registers. No entry depends on the `subgroups` feature. A product's longest rounding path, the
+ * exact additions onto a zero start left out, is `ceil(columns / 32) + 10` on the generic `decode`
+ * entry, `ceil(columns / 512) + 17` on `Q8_0`'s, and `ceil(columns / 32) + 31` on the `tile` entry.
+ *
+ * @example
+ * ```ts
+ * MULTIPLY_SOURCES.Q8_0.includes('fn decode(') // true
+ * ```
+ */
+export const MULTIPLY_SOURCES: Readonly<Record<WeightFormat, string>> = Object.freeze({
+	F32: `${MULTIPLY_PARTS.head}${PASS_FRAGMENTS.place}${PASS_READERS.F32}${MULTIPLY_PARTS.reduce}${MULTIPLY_PARTS.decode}${MULTIPLY_PARTS.tile}`,
+	BF16: `${MULTIPLY_PARTS.head}${PASS_FRAGMENTS.place}${PASS_FRAGMENTS.bytes}${PASS_READERS.BF16}${MULTIPLY_PARTS.reduce}${MULTIPLY_PARTS.decode}${MULTIPLY_PARTS.tile}`,
+	Q8_0: `${MULTIPLY_PARTS.head}${PASS_FRAGMENTS.place}${PASS_FRAGMENTS.bytes}${PASS_FRAGMENTS.half}${PASS_READERS.Q8_0}${MULTIPLY_PARTS.reduce}${MULTIPLY_PARTS.vector}${MULTIPLY_PARTS.tile}`,
+	Q5_0: `${MULTIPLY_PARTS.head}${PASS_FRAGMENTS.place}${PASS_FRAGMENTS.bytes}${PASS_FRAGMENTS.half}${PASS_READERS.Q5_0}${MULTIPLY_PARTS.reduce}${MULTIPLY_PARTS.decode}${MULTIPLY_PARTS.tile}`,
+	Q4_K: `${MULTIPLY_PARTS.head}${PASS_FRAGMENTS.place}${PASS_FRAGMENTS.bytes}${PASS_FRAGMENTS.half}${PASS_READERS.Q4_K}${MULTIPLY_PARTS.reduce}${MULTIPLY_PARTS.decode}${MULTIPLY_PARTS.tile}`,
+	Q6_K: `${MULTIPLY_PARTS.head}${PASS_FRAGMENTS.place}${PASS_FRAGMENTS.bytes}${PASS_FRAGMENTS.half}${PASS_READERS.Q6_K}${MULTIPLY_PARTS.reduce}${MULTIPLY_PARTS.decode}${MULTIPLY_PARTS.tile}`,
+})
+
+/**
+ * Holds the WGSL text every embed source shares: its uniform block, its bindings, and its entry,
+ * which writes each token's embedding row into the residual rows.
+ *
+ * @remarks
+ * The uniform block's members, which `buildEmbedPasses` writes in order: the part's weight byte
+ * offset, its `Q8_0` scale byte offset, its rows, the token id of its first row, the columns, the
+ * element offset of the token ids, the element offset of the residual rows, and the token count. The
+ * state binds as 32-bit words, so a token id reads and a decoded weight stores bit for bit: an
+ * invocation per element reads its token's id and writes the element only where the id falls in the
+ * part's rows.
+ *
+ * @example
+ * ```ts
+ * EMBED_PART.includes('fn main(') // true
+ * ```
+ */
+export const EMBED_PART = /* wgsl */ `
+struct Shape {
+	weights: u32,
+	scales: u32,
+	rows: u32,
+	first: u32,
+	columns: u32,
+	ids: u32,
+	destination: u32,
+	count: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<u32>;
+@group(0) @binding(1) var<storage, read> weights: array<u32>;
+@group(1) @binding(0) var<uniform> shape: Shape;
+
+@compute @workgroup_size(64)
+fn main(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let index = readPlace(place, places) * 64u + local;
+	let token = index / shape.columns;
+	if (token >= shape.count) {
+		return;
+	}
+	let id = state[shape.ids + token];
+	if (id < shape.first || id - shape.first >= shape.rows) {
+		return;
+	}
+	let lane = index % shape.columns;
+	state[shape.destination + token * shape.columns + lane] = bitcast<u32>(readWeight(id - shape.first, lane));
+}
+`
+
+/**
+ * Maps each weight format to the WGSL source of its `embed` pass, whose one entry is `main`.
+ *
+ * @remarks
+ * Each source joins `EMBED_PART`, the format's `PASS_READERS` entry, and the shared byte and half
+ * readers.
+ *
+ * @example
+ * ```ts
+ * EMBED_SOURCES.Q4_K.includes('fn readScaleMin(') // true
+ * ```
+ */
+export const EMBED_SOURCES: Readonly<Record<WeightFormat, string>> = Object.freeze({
+	F32: `${EMBED_PART}${PASS_FRAGMENTS.place}${PASS_READERS.F32}`,
+	BF16: `${EMBED_PART}${PASS_FRAGMENTS.place}${PASS_FRAGMENTS.bytes}${PASS_READERS.BF16}`,
+	Q8_0: `${EMBED_PART}${PASS_FRAGMENTS.place}${PASS_FRAGMENTS.bytes}${PASS_FRAGMENTS.half}${PASS_READERS.Q8_0}`,
+	Q5_0: `${EMBED_PART}${PASS_FRAGMENTS.place}${PASS_FRAGMENTS.bytes}${PASS_FRAGMENTS.half}${PASS_READERS.Q5_0}`,
+	Q4_K: `${EMBED_PART}${PASS_FRAGMENTS.place}${PASS_FRAGMENTS.bytes}${PASS_FRAGMENTS.half}${PASS_READERS.Q4_K}`,
+	Q6_K: `${EMBED_PART}${PASS_FRAGMENTS.place}${PASS_FRAGMENTS.bytes}${PASS_FRAGMENTS.half}${PASS_READERS.Q6_K}`,
+})
+
+/**
+ * Maps each pass program that decodes no weight format to its WGSL source, whose one entry is `main`.
+ *
+ * @remarks
+ * Every source binds the state, the kernel memory's region before its weights, as its first storage
+ * binding, and its uniform block at group 1, binding 0, every member a 32-bit unsigned integer: a
+ * float travels as its single-precision bits, as `readFloatBits` gives them. A source that reads
+ * weights binds them next, from the weights' buffer. Each program's builder (`buildNormalizePass`
+ * and its siblings) writes the uniform members in order and states what each pass computes. Every
+ * product, sum, and quotient rounds to single precision, and `exp`, `log`, and `inverseSqrt` are the
+ * device's, so no pass is a bit claim against the CPU: `copy` and `embed` alone move bits unchanged.
+ *
+ * @example
+ * ```ts
+ * PASS_SOURCES.recur.includes('fn main(') // true
+ * ```
+ */
+export const PASS_SOURCES: Readonly<Record<Exclude<PassProgram, 'multiply' | 'embed'>, string>> =
+	Object.freeze({
+		normalize: /* wgsl */ `
+struct Shape {
+	source: u32,
+	sourceStride: u32,
+	sourcePitch: u32,
+	destination: u32,
+	destinationStride: u32,
+	destinationPitch: u32,
+	count: u32,
+	heads: u32,
+	width: u32,
+	gain: u32,
+	epsilon: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<f32>;
+@group(0) @binding(1) var<storage, read> weights: array<u32>;
+@group(1) @binding(0) var<uniform> shape: Shape;
+${PASS_FRAGMENTS.place}${PASS_FRAGMENTS.sum}
+@compute @workgroup_size(64)
+fn main(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let row = readPlace(place, places);
+	let live = row < shape.count * shape.heads;
+	let token = row / shape.heads;
+	let head = row % shape.heads;
+	let source = shape.source + token * shape.sourceStride + head * shape.sourcePitch;
+	let destination = shape.destination + token * shape.destinationStride + head * shape.destinationPitch;
+	var squares = 0.0;
+	if (live) {
+		for (var lane = local; lane < shape.width; lane += 64u) {
+			let value = state[source + lane];
+			squares = squares + value * value;
+		}
+	}
+	let scale = inverseSqrt(sumPartials(local, squares) / f32(shape.width) + bitcast<f32>(shape.epsilon));
+	if (live) {
+		for (var lane = local; lane < shape.width; lane += 64u) {
+			state[destination + lane] = bitcast<f32>(weights[shape.gain + lane]) * state[source + lane] * scale;
+		}
+	}
+}
+`,
+		sigmoid: /* wgsl */ `
+struct Shape {
+	source: u32,
+	sourceStride: u32,
+	span: u32,
+	pitch: u32,
+	destination: u32,
+	destinationStride: u32,
+	count: u32,
+	width: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<f32>;
+@group(1) @binding(0) var<uniform> shape: Shape;
+${PASS_FRAGMENTS.place}
+@compute @workgroup_size(64)
+fn main(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let index = readPlace(place, places) * 64u + local;
+	let token = index / shape.width;
+	if (token >= shape.count) {
+		return;
+	}
+	let element = index % shape.width;
+	let value = state[shape.source + token * shape.sourceStride + (element / shape.span) * shape.pitch + element % shape.span];
+	state[shape.destination + token * shape.destinationStride + element] = 1.0 / (1.0 + exp(-value));
+}
+`,
+		rotate: /* wgsl */ `
+struct Shape {
+	base: u32,
+	stride: u32,
+	heads: u32,
+	pitch: u32,
+	pairs: u32,
+	interleaved: u32,
+	past: u32,
+	count: u32,
+	angles: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<f32>;
+@group(0) @binding(1) var<storage, read> table: array<f32>;
+@group(1) @binding(0) var<uniform> shape: Shape;
+${PASS_FRAGMENTS.place}
+@compute @workgroup_size(64)
+fn main(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let index = readPlace(place, places) * 64u + local;
+	let each = shape.heads * shape.pairs;
+	let token = index / each;
+	if (token >= shape.count) {
+		return;
+	}
+	let rest = index % each;
+	let head = rest / shape.pairs;
+	let pair = rest % shape.pairs;
+	let interleaved = shape.interleaved == 1u;
+	let start = shape.base + token * shape.stride + head * shape.pitch + select(pair, 2u * pair, interleaved);
+	let partner = select(start + shape.pairs, start + 1u, interleaved);
+	let at = shape.angles + 2u * ((shape.past + token) * shape.pairs + pair);
+	let cosine = table[at];
+	let sine = table[at + 1u];
+	let first = state[start];
+	let second = state[partner];
+	state[start] = first * cosine - second * sine;
+	state[partner] = second * cosine + first * sine;
+}
+`,
+		copy: /* wgsl */ `
+struct Shape {
+	source: u32,
+	sourceStride: u32,
+	destination: u32,
+	destinationStride: u32,
+	count: u32,
+	width: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<u32>;
+@group(1) @binding(0) var<uniform> shape: Shape;
+${PASS_FRAGMENTS.place}
+@compute @workgroup_size(64)
+fn main(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let index = readPlace(place, places) * 64u + local;
+	let token = index / shape.width;
+	if (token >= shape.count) {
+		return;
+	}
+	let lane = index % shape.width;
+	state[shape.destination + token * shape.destinationStride + lane] = state[shape.source + token * shape.sourceStride + lane];
+}
+`,
+		attend: /* wgsl */ `
+struct Shape {
+	queries: u32,
+	queryStride: u32,
+	queryPitch: u32,
+	keys: u32,
+	values: u32,
+	span: u32,
+	destination: u32,
+	destinationStride: u32,
+	past: u32,
+	count: u32,
+	heads: u32,
+	ratio: u32,
+	width: u32,
+	scale: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<f32>;
+@group(1) @binding(0) var<uniform> shape: Shape;
+
+var<workgroup> partials: array<f32, 64>;
+var<workgroup> masses: array<f32, 64>;
+${PASS_FRAGMENTS.place}
+fn readScore(query: u32, key: u32) -> f32 {
+	var sum = 0.0;
+	for (var lane = 0u; lane < shape.width; lane += 1u) {
+		sum = sum + state[query + lane] * state[key + lane];
+	}
+	return sum * bitcast<f32>(shape.scale);
+}
+
+fn peakPartials(local: u32, value: f32) -> f32 {
+	partials[local] = value;
+	workgroupBarrier();
+	for (var span = 32u; span > 0u; span >>= 1u) {
+		if (local < span) {
+			partials[local] = max(partials[local], partials[local + span]);
+		}
+		workgroupBarrier();
+	}
+	let peak = partials[0];
+	workgroupBarrier();
+	return peak;
+}
+
+@compute @workgroup_size(64)
+fn main(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let item = readPlace(place, places);
+	let live = item < shape.count * shape.heads;
+	let token = item / shape.heads;
+	let index = item % shape.heads;
+	let bundle = index / shape.ratio;
+	let query = shape.queries + token * shape.queryStride + index * shape.queryPitch;
+	let key = shape.keys + bundle * shape.width;
+	let value = shape.values + bundle * shape.width;
+	let positions = select(0u, shape.past + token + 1u, live);
+	var highest = -3.4028234663852886e38;
+	for (var at = local; at < positions; at += 64u) {
+		highest = max(highest, readScore(query, key + at * shape.span));
+	}
+	let peak = peakPartials(local, highest);
+	var sums: array<f32, 8>;
+	var mass = 0.0;
+	for (var start = 0u; start < positions; start += 64u) {
+		var weight = 0.0;
+		if (start + local < positions) {
+			weight = exp(readScore(query, key + (start + local) * shape.span) - peak);
+		}
+		masses[local] = weight;
+		workgroupBarrier();
+		let reach = min(64u, positions - start);
+		for (var at = 0u; at < reach; at += 1u) {
+			let share = masses[at];
+			mass = mass + share;
+			let row = value + (start + at) * shape.span;
+			for (var slot = 0u; slot < 8u; slot += 1u) {
+				let lane = local + 64u * slot;
+				if (lane < shape.width) {
+					sums[slot] = sums[slot] + share * state[row + lane];
+				}
+			}
+		}
+		workgroupBarrier();
+	}
+	if (live) {
+		let destination = shape.destination + token * shape.destinationStride + index * shape.width;
+		for (var slot = 0u; slot < 8u; slot += 1u) {
+			let lane = local + 64u * slot;
+			if (lane < shape.width) {
+				state[destination + lane] = sums[slot] / mass;
+			}
+		}
+	}
+}
+`,
+		scale: /* wgsl */ `
+struct Shape {
+	base: u32,
+	factors: u32,
+	length: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<f32>;
+@group(1) @binding(0) var<uniform> shape: Shape;
+${PASS_FRAGMENTS.place}
+@compute @workgroup_size(64)
+fn main(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let index = readPlace(place, places) * 64u + local;
+	if (index >= shape.length) {
+		return;
+	}
+	state[shape.base + index] = state[shape.base + index] * state[shape.factors + index];
+}
+`,
+		add: /* wgsl */ `
+struct Shape {
+	base: u32,
+	source: u32,
+	length: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<f32>;
+@group(1) @binding(0) var<uniform> shape: Shape;
+${PASS_FRAGMENTS.place}
+@compute @workgroup_size(64)
+fn main(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let index = readPlace(place, places) * 64u + local;
+	if (index >= shape.length) {
+		return;
+	}
+	state[shape.base + index] = state[shape.base + index] + state[shape.source + index];
+}
+`,
+		gate: /* wgsl */ `
+struct Shape {
+	source: u32,
+	destination: u32,
+	width: u32,
+	count: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<f32>;
+@group(1) @binding(0) var<uniform> shape: Shape;
+${PASS_FRAGMENTS.place}
+@compute @workgroup_size(64)
+fn main(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let index = readPlace(place, places) * 64u + local;
+	if (index >= shape.count * shape.width) {
+		return;
+	}
+	let row = shape.source + index + (index / shape.width) * shape.width;
+	let lead = state[row];
+	let up = state[row + shape.width];
+	state[shape.destination + index] = lead / (1.0 + exp(-lead)) * up;
+}
+`,
+		convolve: /* wgsl */ `
+struct Shape {
+	rows: u32,
+	stride: u32,
+	window: u32,
+	count: u32,
+	channels: u32,
+	taps: u32,
+	cold: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<f32>;
+@group(0) @binding(1) var<storage, read> weights: array<u32>;
+@group(1) @binding(0) var<uniform> shape: Shape;
+${PASS_FRAGMENTS.place}
+@compute @workgroup_size(64)
+fn main(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let channel = readPlace(place, places) * 64u + local;
+	if (channel >= shape.channels) {
+		return;
+	}
+	let tap = shape.taps + 4u * channel;
+	let oldest = bitcast<f32>(weights[tap]);
+	let older = bitcast<f32>(weights[tap + 1u]);
+	let old = bitcast<f32>(weights[tap + 2u]);
+	let own = bitcast<f32>(weights[tap + 3u]);
+	let cache = shape.window + channel;
+	var first = 0.0;
+	var second = 0.0;
+	var third = 0.0;
+	if (shape.cold == 0u) {
+		first = state[cache];
+		second = state[cache + shape.channels];
+		third = state[cache + 2u * shape.channels];
+	}
+	for (var token = 0u; token < shape.count; token += 1u) {
+		let at = shape.rows + token * shape.stride + channel;
+		let fresh = state[at];
+		let sum = oldest * first + older * second + old * third + own * fresh;
+		state[at] = sum / (1.0 + exp(-sum));
+		first = second;
+		second = third;
+		third = fresh;
+	}
+	state[cache] = first;
+	state[cache + shape.channels] = second;
+	state[cache + 2u * shape.channels] = third;
+}
+`,
+		unit: /* wgsl */ `
+struct Shape {
+	base: u32,
+	stride: u32,
+	rows: u32,
+	width: u32,
+	count: u32,
+	epsilon: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<f32>;
+@group(1) @binding(0) var<uniform> shape: Shape;
+${PASS_FRAGMENTS.place}${PASS_FRAGMENTS.sum}
+@compute @workgroup_size(64)
+fn main(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let row = readPlace(place, places);
+	let live = row < shape.count * shape.rows;
+	let start = shape.base + (row / shape.rows) * shape.stride + (row % shape.rows) * shape.width;
+	var squares = 0.0;
+	if (live) {
+		for (var lane = local; lane < shape.width; lane += 64u) {
+			let value = state[start + lane];
+			squares = squares + value * value;
+		}
+	}
+	let scale = inverseSqrt(sumPartials(local, squares) + bitcast<f32>(shape.epsilon));
+	if (live) {
+		for (var lane = local; lane < shape.width; lane += 64u) {
+			state[start + lane] = state[start + lane] * scale;
+		}
+	}
+}
+`,
+		decay: /* wgsl */ `
+struct Shape {
+	base: u32,
+	stride: u32,
+	width: u32,
+	count: u32,
+	bias: u32,
+	factor: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<f32>;
+@group(0) @binding(1) var<storage, read> biases: array<u32>;
+@group(0) @binding(2) var<storage, read> factors: array<u32>;
+@group(1) @binding(0) var<uniform> shape: Shape;
+${PASS_FRAGMENTS.place}
+fn computeLogOnePlus(value: f32) -> f32 {
+	let sum = 1.0 + value;
+	if (sum == 1.0) {
+		return value;
+	}
+	return log(sum) * (value / (sum - 1.0));
+}
+
+@compute @workgroup_size(64)
+fn main(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let index = readPlace(place, places) * 64u + local;
+	let token = index / shape.width;
+	if (token >= shape.count) {
+		return;
+	}
+	let head = index % shape.width;
+	let at = shape.base + token * shape.stride + head;
+	let raised = state[at] + bitcast<f32>(biases[shape.bias + head]);
+	var softplus = raised;
+	if (raised <= 20.0) {
+		softplus = computeLogOnePlus(exp(raised));
+	}
+	state[at] = exp(softplus * bitcast<f32>(factors[shape.factor + head]));
+}
+`,
+		recur: /* wgsl */ `
+struct Shape {
+	rows: u32,
+	cells: u32,
+	destination: u32,
+	spacing: u32,
+	count: u32,
+	keys: u32,
+	values: u32,
+	width: u32,
+	stride: u32,
+	cold: u32,
+	scale: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<f32>;
+@group(1) @binding(0) var<uniform> shape: Shape;
+${PASS_FRAGMENTS.place}
+@compute @workgroup_size(64)
+fn main(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let index = readPlace(place, places) * 64u + local;
+	let head = index / shape.width;
+	if (head >= shape.values) {
+		return;
+	}
+	let line = index % shape.width;
+	let lane = (head % shape.keys) * shape.width;
+	let cell = shape.cells + (head * shape.width + line) * shape.width;
+	if (shape.cold == 1u) {
+		for (var column = 0u; column < shape.width; column += 1u) {
+			state[cell + column] = 0.0;
+		}
+	}
+	let channels = (2u * shape.keys + shape.values) * shape.width;
+	let inner = shape.values * shape.width;
+	for (var token = 0u; token < shape.count; token += 1u) {
+		let row = shape.rows + token * shape.stride;
+		let query = row + lane;
+		let key = row + shape.keys * shape.width + lane;
+		let value = row + 2u * shape.keys * shape.width + head * shape.width;
+		let beta = state[row + channels + inner + head];
+		let decay = state[row + channels + inner + shape.values + head];
+		var one = 0.0;
+		var two = 0.0;
+		var three = 0.0;
+		var four = 0.0;
+		for (var column = 0u; column < shape.width; column += 4u) {
+			let at = cell + column;
+			let first = state[at] * decay;
+			let second = state[at + 1u] * decay;
+			let third = state[at + 2u] * decay;
+			let fourth = state[at + 3u] * decay;
+			state[at] = first;
+			state[at + 1u] = second;
+			state[at + 2u] = third;
+			state[at + 3u] = fourth;
+			one = one + first * state[key + column];
+			two = two + second * state[key + column + 1u];
+			three = three + third * state[key + column + 2u];
+			four = four + fourth * state[key + column + 3u];
+		}
+		let predicted = (one + two) + (three + four);
+		let change = (state[value + line] - predicted) * beta;
+		one = 0.0;
+		two = 0.0;
+		three = 0.0;
+		four = 0.0;
+		for (var column = 0u; column < shape.width; column += 4u) {
+			let at = cell + column;
+			let first = state[at] + change * state[key + column];
+			let second = state[at + 1u] + change * state[key + column + 1u];
+			let third = state[at + 2u] + change * state[key + column + 2u];
+			let fourth = state[at + 3u] + change * state[key + column + 3u];
+			state[at] = first;
+			state[at + 1u] = second;
+			state[at + 2u] = third;
+			state[at + 3u] = fourth;
+			one = one + first * state[query + column];
+			two = two + second * state[query + column + 1u];
+			three = three + third * state[query + column + 2u];
+			four = four + fourth * state[query + column + 3u];
+		}
+		state[shape.destination + token * shape.spacing + head * shape.width + line] = ((one + two) + (three + four)) * bitcast<f32>(shape.scale);
+	}
+}
+`,
+		pool: /* wgsl */ `
+struct Shape {
+	source: u32,
+	count: u32,
+	width: u32,
+	gain: u32,
+	epsilon: u32,
+	destination: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<f32>;
+@group(0) @binding(1) var<storage, read> weights: array<u32>;
+@group(1) @binding(0) var<uniform> shape: Shape;
+${PASS_FRAGMENTS.sum}
+@compute @workgroup_size(64)
+fn main(@builtin(local_invocation_index) local: u32) {
+	for (var lane = local; lane < shape.width; lane += 64u) {
+		state[shape.destination + lane] = 0.0;
+	}
+	for (var token = 0u; token < shape.count; token += 1u) {
+		let row = shape.source + token * shape.width;
+		var squares = 0.0;
+		for (var lane = local; lane < shape.width; lane += 64u) {
+			let value = state[row + lane];
+			squares = squares + value * value;
+		}
+		let scale = inverseSqrt(sumPartials(local, squares) / f32(shape.width) + bitcast<f32>(shape.epsilon));
+		for (var lane = local; lane < shape.width; lane += 64u) {
+			state[shape.destination + lane] = state[shape.destination + lane] + bitcast<f32>(weights[shape.gain + lane]) * state[row + lane] * scale;
+		}
+	}
+	for (var lane = local; lane < shape.width; lane += 64u) {
+		state[shape.destination + lane] = state[shape.destination + lane] / f32(shape.count);
+	}
+}
+`,
+	})
 
 /**
  * Keys the global brand a learn error carries, so another installed copy recognizes it.

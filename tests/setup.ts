@@ -15,7 +15,9 @@ import type {
 	HeadRecord,
 	HeadWeights,
 	ImageEmbedding,
-	KernelForward,
+	DeviceLimits,
+	PassBinding,
+	PassDispatch,
 	LearnProviderOptions,
 	PredictCommand,
 	RestoreCommand,
@@ -134,6 +136,37 @@ import {
 	ACTIVATION_FORMATS,
 	buildQuantizeArguments,
 	Kernel,
+	KernelForward,
+	attendRows,
+	buildAddPass,
+	buildAttendPass,
+	buildConvolvePass,
+	buildCopyPass,
+	buildDecayPass,
+	buildEmbedPasses,
+	buildGatePass,
+	buildMultiplyPasses,
+	buildNormalizePass,
+	buildPassWeights,
+	buildPoolPass,
+	buildRecurPass,
+	buildRotatePass,
+	buildScalePass,
+	buildSigmoidPass,
+	buildUnitPass,
+	computeDecay,
+	computeRotaryImage,
+	computeRotaryTable,
+	computeRowScale,
+	computeSigmoid,
+	convolveRows,
+	gateRows,
+	PASS_DECODE,
+	planPasses,
+	recurRows,
+	repackQ8_0Run,
+	writeNormedRows,
+	writeUnitRows,
 } from '@src/core'
 import { collectQuestionKeys } from '@orkestrel/agent'
 import { decodeBase64 } from '@orkestrel/codec'
@@ -3635,8 +3668,8 @@ export function encodeQ8_0Values(values: Float32Array): Uint8Array<ArrayBuffer> 
 }
 
 /**
- * Builds the tiny hybrid base: a `qwen35` file of `TINY_HYBRID_ARCHITECTURE` whose matrices are
- * `Q8_0` and whose gains, vectors, and convolution taps are `F32`, every value drawn from one seed as
+ * Builds the tiny hybrid base: a `qwen35` file of `TINY_HYBRID_ARCHITECTURE` whose matrices keep
+ * `format` and whose gains, vectors, and convolution taps are `F32`, every value drawn from one seed as
  * `TINY_HYBRID_DRAWS` states, with every second value head's value rows scaled by
  * `TINY_HYBRID_FAINT`.
  *
@@ -3644,12 +3677,15 @@ export function encodeQ8_0Values(values: Float32Array): Uint8Array<ArrayBuffer> 
  * @param rows - The rows of the embedding, the tokens the vocabulary holds; default: the
  * architecture's vocabulary
  * @param changes - The metadata entries to set or replace; default: none
+ * @param format - The format each matrix keeps, its drawn values stored unrounded in `F32`;
+ * default: `Q8_0`
  * @returns The file's bytes
  */
 export function buildTinyHybridBase(
 	seed = 13,
 	rows = TINY_HYBRID_ARCHITECTURE.vocabulary,
 	changes: ReadonlyArray<readonly [string, GGUFValue]> = [],
+	format: 'Q8_0' | 'F32' = 'Q8_0',
 ): Uint8Array<ArrayBuffer> {
 	const { dimension, width, queries, groups, head, delta } = TINY_HYBRID_ARCHITECTURE
 	const { keys, values, head: state } = requireValue(delta, 'the tiny hybrid delta blocks')
@@ -3687,7 +3723,7 @@ export function buildTinyHybridBase(
 			'ffn_up.weight': [dimension, width],
 			'ffn_down.weight': [width, dimension],
 		},
-		'Q8_0',
+		format,
 	)
 	const random = seededRandom(seed)
 	const data = joinBytes(
@@ -11359,3 +11395,1503 @@ export function buildDecodeReference(
 	const reference = Float32Array.from({ length }, (_, index) => named.get(index) ?? 0)
 	return new Uint8Array(reference.buffer)
 }
+
+/** Holds one device rounding's relative size: WGSL lets an inexact result take either neighbour. */
+export const PASS_UNIT = 2 ** -23
+
+/** Holds the most a flushed subnormal moves a device result: WGSL may flush subnormals to zero. */
+export const PASS_FLUSH = 2 ** -126
+
+/**
+ * Holds the block bound, fixed before any device ran: the largest gap a device block's residual
+ * element may show from the strict CPU block's, as a share of the reference rows' root mean square.
+ * The kernels' own bounds, about 16 to 64 roundings of 2^-23 each over a block's passes, sit near
+ * 2^-17; this bound leaves a factor of 8 above that and stays far under a planted fault's gap.
+ */
+export const PASS_BLOCK_BOUND = 2 ** -14
+
+/** Holds the binding limit the forced splits take, small enough that each case's matrix splits. */
+export const PASS_SPLIT_BINDING = 1_024
+
+/** Holds the row the planted decoder faults land in. */
+export const PASS_FAULT_ROW = 5
+
+/** Holds the seed of the pass cases' hand tensors. */
+export const PASS_SEED = 0x2605
+
+/** Holds the tokens the embed cases read, one of them twice. */
+export const PASS_TOKENS: readonly number[] = Object.freeze([3, 0, 11, 7, 3])
+
+/** Holds the tokens the block cases run, from the tiny bases' 264-token vocabulary. */
+export const PASS_BLOCK_TOKENS: readonly number[] = Object.freeze([263, 0, 5, 200, 33, 17, 90])
+
+/** Holds the `Q4_K` unpack's nibble choice, then the swapped choice the unpack control writes. */
+export const PASS_NIBBLES = Object.freeze([
+	'select(packed & 0xfu, packed >> 4u, upper)',
+	'select(packed >> 4u, packed & 0xfu, upper)',
+] as const)
+
+/** Holds the regions the planted `Q4_K` and `Q6_K` faults swap, as the decoder rule's faults do. */
+export const PASS_FAULT_REGIONS = Object.freeze({
+	nibble: Object.freeze({ offset: 16, length: 128 }),
+	ql: Object.freeze({ offset: 0, length: 128 }),
+})
+
+/** Holds the WebGPU specification's default limits, the floor every device meets. */
+export const PASS_LIMITS: DeviceLimits = Object.freeze({
+	buffer: 268_435_456,
+	binding: 134_217_728,
+	bindings: 8,
+	alignment: 256,
+	groups: 65_535,
+	invocations: 256,
+	storage: 16_384,
+})
+
+/** Holds the shape the rotary cases turn by: 8 rotary lanes of 16-lane heads, over 8 cache rows. */
+export const PASS_ARCHITECTURE: Architecture = Object.freeze({
+	family: 'llama',
+	dimension: 32,
+	layers: 1,
+	queries: 4,
+	groups: 2,
+	head: 16,
+	rotary: 8,
+	width: 64,
+	vocabulary: 64,
+	theta: 10_000,
+	epsilon: Math.fround(1e-5),
+})
+
+/** Lists the weight formats a multiply and an embed read, in the order the cases take them. */
+export const PASS_FORMATS: readonly WeightFormat[] = Object.freeze([
+	'F32',
+	'BF16',
+	'Q8_0',
+	'Q5_0',
+	'Q4_K',
+	'Q6_K',
+])
+
+/** Maps each weight format to the rows and columns of its hand matrices. */
+export const PASS_SHAPES: Readonly<Record<WeightFormat, readonly [rows: number, columns: number]>> =
+	Object.freeze({
+		F32: Object.freeze([40, 96] as const),
+		BF16: Object.freeze([40, 96] as const),
+		Q8_0: Object.freeze([40, 96] as const),
+		Q5_0: Object.freeze([40, 96] as const),
+		Q4_K: Object.freeze([24, 512] as const),
+		Q6_K: Object.freeze([24, 512] as const),
+	})
+
+/** Describes one step of a pass case: the bytes it writes into its buffers, then its passes in one submission. */
+export interface PassStep {
+	readonly writes: ReadonlyArray<
+		readonly [buffer: number, offset: number, bytes: Uint8Array<ArrayBuffer>]
+	>
+	readonly passes: readonly PassDispatch[]
+}
+
+/**
+ * Describes one device case of the pass programs against the CPU path: the starting bytes of its
+ * buffers, state then weights, its steps, the state elements it reads back as `[offset, length]`,
+ * each element's reference and bound, and the width of the output's rows.
+ */
+export interface PassCase {
+	readonly name: string
+	readonly buffers: ReadonlyArray<Uint8Array<ArrayBuffer>>
+	readonly steps: readonly PassStep[]
+	readonly output: readonly [offset: number, length: number]
+	readonly reference: Float64Array<ArrayBuffer>
+	readonly bounds: Float64Array<ArrayBuffer>
+	readonly width: number
+}
+
+/**
+ * Carries one comparison of a device output with a pass case's reference: the largest ratio of gap to
+ * bound, its element, and every element past its bound, or the refusal that read no gap.
+ */
+export interface PassCheck {
+	readonly name: string
+	readonly elements: number
+	readonly ratio: number
+	readonly worst: number
+	readonly failing: readonly number[]
+	readonly refusal?: string
+}
+
+/**
+ * Computes `γ(n) = n u / (1 - n u)`, the relative bound of `n` chained single-precision roundings.
+ *
+ * @param depth - The longest rounding path
+ * @returns The bound
+ */
+export function computePassGamma(depth: number): number {
+	const roundings = depth * 2 ** -24
+	return roundings / (1 - roundings)
+}
+
+/**
+ * Computes the relative bound of one RMS normalization on the device: half of `γ` over its squares'
+ * summation path, its division, its epsilon, its `inverseSqrt`, and its two products, at `PASS_UNIT`.
+ *
+ * @param width - The row's width
+ * @returns The bound
+ */
+export function computeNormRelative(width: number): number {
+	return (0.5 * (Math.ceil(width / 64) + 7) + 6) * PASS_UNIT
+}
+
+/**
+ * Computes the longest rounding path of a multiply's product on the entry it takes, the exact
+ * additions onto a zero start left out, as `MULTIPLY_SOURCES` states it.
+ *
+ * @param format - The weight format
+ * @param columns - The columns
+ * @param count - The activation rows
+ * @returns The path's length
+ */
+export function computeMultiplyDepth(format: WeightFormat, columns: number, count: number): number {
+	if (count >= PASS_DECODE) return Math.ceil(columns / 32) + 31
+	return format === 'Q8_0' ? Math.ceil(columns / 512) + 17 : Math.ceil(columns / 32) + 10
+}
+
+/**
+ * Draws seeded values spread evenly between two bounds.
+ *
+ * @param count - The values to draw
+ * @param seed - The seed
+ * @param low - The least value
+ * @param high - The bound above every value
+ * @returns The values
+ */
+export function drawPassValues(
+	count: number,
+	seed: number,
+	low: number,
+	high: number,
+): Float32Array<ArrayBuffer> {
+	const random = seededRandom(seed)
+	return Float32Array.from({ length: count }, () => low + (high - low) * random())
+}
+
+/**
+ * Copies bytes into a fresh array padded with zeros to a whole number of 32-bit words.
+ *
+ * @param bytes - The bytes
+ * @returns The padded copy
+ */
+export function padPassBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+	return joinBytes([bytes, new Uint8Array((4 - (bytes.length % 4)) % 4)])
+}
+
+/**
+ * Creates a WebAssembly memory holding a pass case's CPU side: its state's elements from byte 0, then
+ * its weight bytes.
+ *
+ * @param state - The state's elements
+ * @param weights - The weight bytes
+ * @returns The memory
+ */
+export function createPassMemory(state: Float32Array, weights: Uint8Array): WebAssembly.Memory {
+	const pages = Math.ceil((4 * state.length + weights.length) / MEMORY_PAGE) + 1
+	const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+	new Float32Array(memory.buffer).set(state)
+	new Uint8Array(memory.buffer).set(weights, 4 * state.length)
+	return memory
+}
+
+/**
+ * Builds the binding of a pass case's whole state, buffer 0 from byte 0.
+ *
+ * @param state - The state's elements
+ * @returns The binding
+ */
+export function bindPassState(state: Float32Array | Uint32Array): PassBinding {
+	return { buffer: 0, offset: 0, size: 4 * state.length }
+}
+
+/**
+ * Builds a hand matrix of one weight format from a seed: `F32` values in [-1, 1), `BF16` those
+ * values' high halves, and the block formats `buildQuantData`'s blocks.
+ *
+ * @param format - The format
+ * @param rows - The rows
+ * @param columns - The columns, a whole number of the format's blocks
+ * @param seed - The seed
+ * @returns The matrix's bytes, rows in order
+ */
+export function buildPassMatrix(
+	format: WeightFormat,
+	rows: number,
+	columns: number,
+	seed: number,
+): Uint8Array<ArrayBuffer> {
+	if (format === 'F32') return new Uint8Array(drawPassValues(rows * columns, seed, -1, 1).buffer)
+	if (format === 'BF16') {
+		const words = new Uint32Array(drawPassValues(rows * columns, seed, -1, 1).buffer)
+		return new Uint8Array(Uint16Array.from(words, (word) => word >>> 16).buffer)
+	}
+	return buildQuantData(format, (rows * columns) / GGUF_BLOCKS[format].elements, seed).bytes
+}
+
+/**
+ * Computes each product of a multiply in double precision over decoded weights, with its sum of
+ * absolute products, laid out as the multiply writes them: activation row `t`'s row `r` at
+ * `t * rows + r`.
+ *
+ * @param decoded - The decoded weights, row-major
+ * @param activations - The activation rows
+ * @param rows - The weight rows
+ * @param columns - The columns
+ * @returns The products and their sums of absolute products
+ */
+export function computePassProducts(
+	decoded: Float32Array,
+	activations: Float32Array,
+	rows: number,
+	columns: number,
+): readonly [products: Float64Array<ArrayBuffer>, magnitudes: Float64Array<ArrayBuffer>] {
+	const count = activations.length / columns
+	const terms = Array.from({ length: count * rows }, (_, index) => {
+		const token = Math.floor(index / rows)
+		const row = index % rows
+		return Array.from(
+			{ length: columns },
+			(_term, column) =>
+				(decoded[row * columns + column] ?? 0) * (activations[token * columns + column] ?? 0),
+		)
+	})
+	return [
+		Float64Array.from(terms, (products) => products.reduce((sum, product) => sum + product, 0)),
+		Float64Array.from(terms, (products) =>
+			products.reduce((sum, product) => sum + Math.abs(product), 0),
+		),
+	]
+}
+
+/**
+ * Builds a multiply case: a hand matrix of one format times `count` hand activation rows, against the
+ * double-precision product over `widenTensor`'s decode, within `γ(depth) M` at the entry's own depth.
+ *
+ * @remarks
+ * Where `fault` names a decoder fault of the format, the device reads the matrix with that fault
+ * planted in the middle block of `PASS_FAULT_ROW`, and the reference keeps the clean matrix.
+ *
+ * @param format - The format
+ * @param count - The activation rows
+ * @param limits - The device's limits
+ * @param fault - The planted fault, or undefined for none
+ * @returns The case
+ */
+export function buildMultiplyCase(
+	format: WeightFormat,
+	count: number,
+	limits: DeviceLimits,
+	fault?: DecodeFaultName,
+): PassCase {
+	const [rows, columns] = PASS_SHAPES[format]
+	const clean = buildPassMatrix(format, rows, columns, PASS_SEED)
+	const { elements, bytes } = GGUF_BLOCKS[format]
+	const planted =
+		fault === undefined
+			? clean
+			: plantDecodeFault(
+					clean,
+					PASS_FAULT_ROW * (columns / elements) * bytes +
+						Math.floor(columns / elements / 2) * bytes,
+					buildDecodeFaults(PASS_FAULT_REGIONS, (value) => ((value & 0xf) << 4) | (value >> 4))[
+						fault
+					],
+				)
+	const activations = drawPassValues(count * columns, PASS_SEED + 1, -1, 1)
+	const state = Float32Array.from({ length: count * (columns + rows) }, (_, index) =>
+		index < activations.length ? (activations[index] ?? 0) : 0,
+	)
+	const [products, magnitudes] = computePassProducts(
+		widenTensor(clean, format),
+		activations,
+		rows,
+		columns,
+	)
+	const depth = computeMultiplyDepth(format, columns, count)
+	const gamma = computePassGamma(depth)
+	return {
+		name: `multiply ${format} ${count}${fault === undefined ? '' : ` ${fault}`}`,
+		buffers: [
+			new Uint8Array(state.buffer),
+			padPassBytes(format === 'Q8_0' ? repackQ8_0Run(planted) : planted),
+		],
+		steps: [
+			{
+				writes: [],
+				passes: buildMultiplyPasses(
+					limits,
+					bindPassState(state),
+					{ offset: 0, format, rows },
+					{ columns, count, source: 0, destination: { offset: count * columns, stride: rows } },
+				),
+			},
+		],
+		output: [count * columns, count * rows],
+		reference: products,
+		bounds: magnitudes.map((magnitude) => gamma * magnitude + depth * PASS_FLUSH),
+		width: rows,
+	}
+}
+
+/**
+ * Builds an embed case: `PASS_TOKENS`' rows of a 12-row hand embedding of one format, against
+ * `widenTensor`'s decode, within one rounding.
+ *
+ * @param format - The format
+ * @param limits - The device's limits
+ * @returns The case
+ */
+export function buildEmbedCase(format: WeightFormat, limits: DeviceLimits): PassCase {
+	const [, columns] = PASS_SHAPES[format]
+	const rows = 12
+	const matrix = buildPassMatrix(format, rows, columns, PASS_SEED + 2)
+	const decoded = widenTensor(matrix, format)
+	const count = PASS_TOKENS.length
+	const destination = 8
+	const state = Uint32Array.from({ length: destination + count * columns }, (_, index) =>
+		index < count ? (PASS_TOKENS[index] ?? 0) : 0,
+	)
+	const reference = Float64Array.from(
+		{ length: count * columns },
+		(_, index) =>
+			decoded[(PASS_TOKENS[Math.floor(index / columns)] ?? 0) * columns + (index % columns)] ?? 0,
+	)
+	return {
+		name: `embed ${format}`,
+		buffers: [
+			new Uint8Array(state.buffer),
+			padPassBytes(format === 'Q8_0' ? repackQ8_0Run(matrix) : matrix),
+		],
+		steps: [
+			{
+				writes: [],
+				passes: buildEmbedPasses(
+					limits,
+					bindPassState(state),
+					{ offset: 0, format, rows },
+					{ columns, ids: 0, destination, count },
+				),
+			},
+		],
+		output: [destination, count * columns],
+		reference,
+		bounds: reference.map((value) => PASS_UNIT * Math.abs(value) + PASS_FLUSH),
+		width: columns,
+	}
+}
+
+/**
+ * Builds a normalize case over whole rows: 5 rows of 96 hand values into their own rows, against
+ * `writeNormedRows`, within `computeNormRelative`.
+ *
+ * @param limits - The device's limits
+ * @returns The case
+ */
+export function buildNormalizeCase(limits: DeviceLimits): PassCase {
+	const width = 96
+	const count = 5
+	const epsilon = Math.fround(1e-5)
+	const values = drawPassValues(count * width, PASS_SEED + 3, -4, 4)
+	const gains = drawPassValues(width, PASS_SEED + 4, 0.75, 1.25)
+	const state = Float32Array.from({ length: 2 * count * width }, (_, index) => values[index] ?? 0)
+	const view = Float32Array.from([...state, ...gains])
+	writeNormedRows(view, state.length, 0, count * width, count, width, epsilon)
+	const reference = Float64Array.from(view.subarray(count * width, 2 * count * width))
+	const relative = computeNormRelative(width)
+	return {
+		name: 'normalize rows',
+		buffers: [new Uint8Array(state.buffer), new Uint8Array(gains.buffer)],
+		steps: [
+			{
+				writes: [],
+				passes: [
+					buildNormalizePass(limits, bindPassState(state), 0, {
+						width,
+						epsilon,
+						count,
+						heads: 1,
+						source: { offset: 0, stride: width, pitch: width },
+						destination: { offset: count * width, stride: width, pitch: width },
+					}),
+				],
+			},
+		],
+		output: [count * width, count * width],
+		reference,
+		bounds: reference.map((value) => relative * Math.abs(value) * (1 + 2 ** -10) + 4 * PASS_FLUSH),
+		width,
+	}
+}
+
+/**
+ * Builds a normalize case over heads in place: 3 tokens of 4 heads of 16 lanes, 32 lanes apart and
+ * 160 lanes a token, against `writeNormedRows` on each head, within `computeNormRelative`; every
+ * lane between the heads stays as it was.
+ *
+ * @param limits - The device's limits
+ * @returns The case
+ */
+export function buildHeadNormalizeCase(limits: DeviceLimits): PassCase {
+	const [width, heads, count, pitch, stride] = [16, 4, 3, 32, 160]
+	const epsilon = Math.fround(1e-6)
+	const state = drawPassValues(count * stride, PASS_SEED + 5, -2, 2)
+	const gains = drawPassValues(width, PASS_SEED + 6, 0.6, 1.8)
+	const view = Float32Array.from([...state, ...gains])
+	for (let row = 0; row < count * heads; row += 1) {
+		const start = Math.floor(row / heads) * stride + (row % heads) * pitch
+		writeNormedRows(view, state.length, start, start, 1, width, epsilon)
+	}
+	const reference = Float64Array.from(view.subarray(0, state.length))
+	const relative = computeNormRelative(width)
+	return {
+		name: 'normalize heads',
+		buffers: [new Uint8Array(state.buffer), new Uint8Array(gains.buffer)],
+		steps: [
+			{
+				writes: [],
+				passes: [
+					buildNormalizePass(limits, bindPassState(state), 0, {
+						width,
+						epsilon,
+						count,
+						heads,
+						source: { offset: 0, stride, pitch },
+						destination: { offset: 0, stride, pitch },
+					}),
+				],
+			},
+		],
+		output: [0, state.length],
+		reference,
+		bounds: reference.map((value, index) =>
+			(index % stride) % pitch < width && Math.floor((index % stride) / pitch) < heads
+				? relative * Math.abs(value) * (1 + 2 ** -10) + 4 * PASS_FLUSH
+				: PASS_FLUSH,
+		),
+		width: stride,
+	}
+}
+
+/**
+ * Builds a unit case: 3 tokens of 4 rows of 16 lanes, 80 lanes a token, scaled to unit length in
+ * place, against `writeUnitRows`, within `computeNormRelative`.
+ *
+ * @param limits - The device's limits
+ * @returns The case
+ */
+export function buildUnitCase(limits: DeviceLimits): PassCase {
+	const [width, rows, count, stride] = [16, 4, 3, 80]
+	const epsilon = Math.fround(1e-6)
+	const state = drawPassValues(count * stride, PASS_SEED + 7, -1, 1)
+	const view = Float32Array.from(state)
+	for (let token = 0; token < count; token += 1) {
+		writeUnitRows(view, token * stride, rows, width, epsilon)
+	}
+	const reference = Float64Array.from(view)
+	const relative = computeNormRelative(width)
+	return {
+		name: 'unit',
+		buffers: [new Uint8Array(state.buffer), new Uint8Array(4)],
+		steps: [
+			{
+				writes: [],
+				passes: [
+					buildUnitPass(limits, bindPassState(state), {
+						base: 0,
+						stride,
+						rows,
+						width,
+						epsilon,
+						count,
+					}),
+				],
+			},
+		],
+		output: [0, state.length],
+		reference,
+		bounds: reference.map((value, index) =>
+			index % stride < rows * width
+				? relative * Math.abs(value) * (1 + 2 ** -10) + 4 * PASS_FLUSH
+				: PASS_FLUSH,
+		),
+		width: stride,
+	}
+}
+
+/**
+ * Builds a sigmoid case that gathers spans: 3 tokens of 4 gates of 8 lanes, each gate 8 lanes past
+ * its head and 16 lanes after the last, against `computeSigmoid`, within `(8 + 2|x|)` roundings.
+ *
+ * @param limits - The device's limits
+ * @returns The case
+ */
+export function buildSigmoidCase(limits: DeviceLimits): PassCase {
+	const [span, heads, count, stride] = [8, 4, 3, 96]
+	const width = span * heads
+	const values = drawPassValues(count * stride, PASS_SEED + 8, -6, 6)
+	const state = Float32Array.from(
+		{ length: count * (stride + width) },
+		(_, index) => values[index] ?? 0,
+	)
+	const inputs = Array.from(
+		{ length: count * width },
+		(_, index) =>
+			values[
+				Math.floor(index / width) * stride +
+					span +
+					Math.floor((index % width) / span) * 2 * span +
+					(index % span)
+			] ?? 0,
+	)
+	const reference = Float64Array.from(inputs, (value) => computeSigmoid(value, true))
+	return {
+		name: 'sigmoid',
+		buffers: [new Uint8Array(state.buffer), new Uint8Array(4)],
+		steps: [
+			{
+				writes: [],
+				passes: [
+					buildSigmoidPass(limits, bindPassState(state), {
+						count,
+						width,
+						source: { offset: span, stride, span, pitch: 2 * span },
+						destination: { offset: count * stride, stride: width },
+					}),
+				],
+			},
+		],
+		output: [count * stride, count * width],
+		reference,
+		bounds: reference.map(
+			(value, index) =>
+				(8 + 2 * Math.abs(inputs[index] ?? 0)) * PASS_UNIT * Math.abs(value) + PASS_FLUSH,
+		),
+		width,
+	}
+}
+
+/**
+ * Builds a rotate case: 3 tokens after 2 cached ones, 3 heads of 16 lanes, 64 lanes a token, each
+ * head's first 8 lanes turned by `PASS_ARCHITECTURE`'s rotary table in double precision, pairs
+ * adjacent or half the rotary width apart, within 4 roundings of its two products.
+ *
+ * @param interleaved - If `true`, pairs adjacent lanes; if `false`, lanes 4 apart
+ * @param limits - The device's limits
+ * @returns The case
+ */
+export function buildRotateCase(interleaved: boolean, limits: DeviceLimits): PassCase {
+	const { head, rotary } = PASS_ARCHITECTURE
+	const [heads, count, past, stride, limit] = [3, 3, 2, 64, 8]
+	const pairs = rotary / 2
+	const state = drawPassValues(count * stride, PASS_SEED + 9, -2, 2)
+	const table = computeRotaryTable(PASS_ARCHITECTURE, limit)
+	const turns = Array.from({ length: state.length }, (_, index): readonly [number, number] => {
+		const lane = index % stride
+		const at = lane % head
+		if (Math.floor(lane / head) >= heads || at >= rotary) return [state[index] ?? 0, 0]
+		const pair = interleaved ? Math.floor(at / 2) : at % pairs
+		const leading = interleaved ? at % 2 === 0 : at < pairs
+		const start = index - at + (interleaved ? 2 * pair : pair)
+		const partner = interleaved ? start + 1 : start + pairs
+		const angle = 2 * ((past + Math.floor(index / stride)) * pairs + pair)
+		const cosine = table[angle] ?? 0
+		const sine = table[angle + 1] ?? 0
+		const first = state[start] ?? 0
+		const second = state[partner] ?? 0
+		return leading
+			? [first * cosine - second * sine, Math.abs(first * cosine) + Math.abs(second * sine)]
+			: [second * cosine + first * sine, Math.abs(second * cosine) + Math.abs(first * sine)]
+	})
+	return {
+		name: `rotate ${interleaved ? 'interleaved' : 'halves'}`,
+		buffers: [
+			new Uint8Array(state.buffer),
+			new Uint8Array(computeRotaryImage(PASS_ARCHITECTURE, limit).buffer),
+		],
+		steps: [
+			{
+				writes: [],
+				passes: [
+					buildRotatePass(limits, bindPassState(state), 0, {
+						base: 0,
+						stride,
+						heads,
+						pitch: head,
+						pairs,
+						interleaved,
+						past,
+						count,
+					}),
+				],
+			},
+		],
+		output: [0, state.length],
+		reference: Float64Array.from(turns, ([value]) => value),
+		bounds: Float64Array.from(turns, ([, size]) => 4 * PASS_UNIT * size + PASS_FLUSH),
+		width: stride,
+	}
+}
+
+/**
+ * Builds a copy case: 3 rows of 24 lanes, 40 lanes apart, into rows 24 apart, bit for bit.
+ *
+ * @param limits - The device's limits
+ * @returns The case
+ */
+export function buildCopyCase(limits: DeviceLimits): PassCase {
+	const [width, count, stride] = [24, 3, 40]
+	const values = drawPassValues(count * stride, PASS_SEED + 10, -3, 3)
+	const state = Float32Array.from(
+		{ length: count * (stride + width) },
+		(_, index) => values[index] ?? 0,
+	)
+	const reference = Float64Array.from(
+		{ length: count * width },
+		(_, index) => values[Math.floor(index / width) * stride + (index % width)] ?? 0,
+	)
+	return {
+		name: 'copy',
+		buffers: [new Uint8Array(state.buffer), new Uint8Array(4)],
+		steps: [
+			{
+				writes: [],
+				passes: [
+					buildCopyPass(limits, bindPassState(state), {
+						count,
+						width,
+						source: { offset: 0, stride },
+						destination: { offset: count * stride, stride: width },
+					}),
+				],
+			},
+		],
+		output: [count * stride, count * width],
+		reference,
+		bounds: reference.map(() => PASS_FLUSH),
+		width,
+	}
+}
+
+/**
+ * Bounds each output lane of causal attention from its CPU inputs: twice the largest relative error
+ * of a position's weight, from its score's rounding and the device's `exp`, plus the summations'
+ * `γ`, times the lane's weighted mean of absolute values.
+ *
+ * @param view - The CPU memory's 32-bit floats
+ * @param layout - The element offsets of the queries, keys, and values, then the past, the heads, the
+ * query heads per group, the head width, the query row width, and the cache row width
+ * @param count - The tokens
+ * @returns Each output lane's bound, laid out as the pass writes it
+ */
+export function boundAttendRows(
+	view: Float32Array,
+	layout: readonly [
+		queries: number,
+		keys: number,
+		values: number,
+		past: number,
+		heads: number,
+		ratio: number,
+		width: number,
+		projection: number,
+		span: number,
+	],
+	count: number,
+): Float64Array<ArrayBuffer> {
+	const [queries, keys, values, past, heads, ratio, width, projection, span] = layout
+	const scale = Math.fround(1 / Math.sqrt(width))
+	return Float64Array.from({ length: count * heads * width }, (_, index) => {
+		const token = Math.floor(index / (heads * width))
+		const head = Math.floor((index % (heads * width)) / width)
+		const lane = index % width
+		const group = Math.floor(head / ratio)
+		const query = queries + token * projection + head * width
+		const positions = Array.from({ length: past + token + 1 }, (_score, position) => {
+			const key = keys + position * span + group * width
+			const products = Array.from(
+				{ length: width },
+				(_product, at) => (view[query + at] ?? 0) * (view[key + at] ?? 0),
+			)
+			return [
+				products.reduce((sum, product) => sum + product, 0) * scale,
+				products.reduce((sum, product) => sum + Math.abs(product), 0) * scale,
+			] as const
+		})
+		const peak = Math.max(...positions.map(([score]) => score))
+		const weights = positions.map(([score]) => Math.exp(score - peak))
+		const mass = weights.reduce((sum, weight) => sum + weight, 0)
+		const spread = Math.max(
+			...positions.map(
+				([score, size]) =>
+					2 * (computePassGamma(width + 1) * size + PASS_UNIT * Math.abs(score)) +
+					(4 + 2 * Math.abs(score - peak)) * PASS_UNIT,
+			),
+		)
+		const absolute = weights.reduce(
+			(sum, weight, position) =>
+				sum + weight * Math.abs(view[values + position * span + group * width + lane] ?? 0),
+			0,
+		)
+		return (
+			(2 * spread + 2 * computePassGamma(positions.length + 1) + 4 * PASS_UNIT) *
+				(absolute / mass) +
+			PASS_FLUSH
+		)
+	})
+}
+
+/**
+ * Builds an attend case: 3 tokens after 2 cached ones, 4 query heads of 16 lanes over 2 key-value
+ * groups, against `attendRows`, within `boundAttendRows`.
+ *
+ * @remarks
+ * Where `gated` is `true`, the device's query heads sit 32 lanes apart, as a gated family's heads sit
+ * beside their gates, while the CPU's sit end to end; both hold the same values.
+ *
+ * @param gated - If `true`, spaces the device's query heads 32 lanes apart; if `false`, 16
+ * @param limits - The device's limits
+ * @returns The case
+ */
+export function buildAttendCase(gated: boolean, limits: DeviceLimits): PassCase {
+	const [heads, ratio, width, past, count] = [4, 2, 16, 2, 3]
+	const span = (heads / ratio) * width
+	const projection = 96
+	const pitch = gated ? 2 * width : width
+	const stride = gated ? heads * pitch + 32 : projection
+	const rows = past + count
+	const [keys, values] = [count * projection, count * projection + rows * span]
+	const output = values + rows * span
+	const cpu = Float32Array.from([
+		...drawPassValues(count * projection, PASS_SEED + 11, -2, 2),
+		...drawPassValues(rows * span, PASS_SEED + 12, -2, 2),
+		...drawPassValues(rows * span, PASS_SEED + 13, -1, 1),
+	])
+	const queries = count * stride
+	const state = Float32Array.from(
+		{ length: queries + 2 * rows * span + count * heads * width },
+		(_, index) => {
+			if (index < queries) {
+				const token = Math.floor(index / stride)
+				const head = Math.floor((index % stride) / pitch)
+				const lane = (index % stride) % pitch
+				return head < heads && lane < width
+					? (cpu[token * projection + head * width + lane] ?? 0)
+					: 0
+			}
+			return index < queries + 2 * rows * span ? (cpu[keys + index - queries] ?? 0) : 0
+		},
+	)
+	const memory = createPassMemory(
+		Float32Array.from({ length: output + count * heads * width }, (_, index) => cpu[index] ?? 0),
+		new Uint8Array(0),
+	)
+	attendRows(
+		memory,
+		true,
+		0,
+		4 * keys,
+		4 * values,
+		4 * output,
+		past,
+		heads,
+		ratio,
+		width,
+		projection,
+		span,
+		heads * width,
+		0,
+		count * heads,
+	)
+	const view = new Float32Array(memory.buffer)
+	return {
+		name: `attend ${gated ? 'gated' : 'plain'}`,
+		buffers: [new Uint8Array(state.buffer), new Uint8Array(4)],
+		steps: [
+			{
+				writes: [],
+				passes: [
+					buildAttendPass(limits, bindPassState(state), {
+						query: { offset: 0, stride, pitch },
+						keys: queries,
+						values: queries + rows * span,
+						span,
+						destination: { offset: queries + 2 * rows * span, stride: heads * width },
+						past,
+						count,
+						heads,
+						ratio,
+						width,
+					}),
+				],
+			},
+		],
+		output: [queries + 2 * rows * span, count * heads * width],
+		reference: Float64Array.from(view.subarray(output, output + count * heads * width)),
+		bounds: boundAttendRows(
+			view,
+			[0, keys, values, past, heads, ratio, width, projection, span],
+			count,
+		),
+		width: heads * width,
+	}
+}
+
+/**
+ * Builds an elementwise case over 40 hand pairs from one pass: the first 40 elements against the
+ * exact result of each pair, within one rounding.
+ *
+ * @param name - The case's name
+ * @param state - The 80 elements: the first operands, then the second
+ * @param pass - The pass, writing the first 40 elements
+ * @param reference - The exact result of each pair
+ * @returns The case
+ */
+export function buildPairCase(
+	name: string,
+	state: Float32Array<ArrayBuffer>,
+	pass: PassDispatch,
+	reference: Float64Array<ArrayBuffer>,
+): PassCase {
+	return {
+		name,
+		buffers: [new Uint8Array(state.buffer), new Uint8Array(4)],
+		steps: [{ writes: [], passes: [pass] }],
+		output: [0, reference.length],
+		reference,
+		bounds: reference.map((value) => PASS_UNIT * Math.abs(value) + PASS_FLUSH),
+		width: reference.length,
+	}
+}
+
+/**
+ * Builds the scale case: 40 hand elements, each multiplied by its factor in place, within one
+ * rounding of the exact product.
+ *
+ * @param limits - The device's limits
+ * @returns The case
+ */
+export function buildScaleCase(limits: DeviceLimits): PassCase {
+	const length = 40
+	const state = drawPassValues(2 * length, PASS_SEED + 14, -3, 3)
+	return buildPairCase(
+		'scale',
+		state,
+		buildScalePass(limits, bindPassState(state), { base: 0, factors: length, length }),
+		Float64Array.from({ length }, (_, index) => (state[index] ?? 0) * (state[length + index] ?? 0)),
+	)
+}
+
+/**
+ * Builds the add case: 40 hand elements, each added to its addend in place, within one rounding of
+ * the exact sum.
+ *
+ * @param limits - The device's limits
+ * @returns The case
+ */
+export function buildAddCase(limits: DeviceLimits): PassCase {
+	const length = 40
+	const state = drawPassValues(2 * length, PASS_SEED + 26, -3, 3)
+	return buildPairCase(
+		'add',
+		state,
+		buildAddPass(limits, bindPassState(state), { base: 0, source: length, length }),
+		Float64Array.from({ length }, (_, index) => (state[index] ?? 0) + (state[length + index] ?? 0)),
+	)
+}
+
+/**
+ * Builds a gate case: 3 tokens of 24 gate and 24 up values, against `gateRows`, within `(10 + 2|g|)`
+ * roundings.
+ *
+ * @param limits - The device's limits
+ * @returns The case
+ */
+export function buildGateCase(limits: DeviceLimits): PassCase {
+	const [width, count] = [24, 3]
+	const inputs = drawPassValues(2 * count * width, PASS_SEED + 15, -6, 6)
+	const state = Float32Array.from({ length: 3 * count * width }, (_, index) => inputs[index] ?? 0)
+	const memory = createPassMemory(state, new Uint8Array(0))
+	gateRows(memory, true, 0, 4 * 2 * count * width, width, 0, count * width)
+	const view = new Float32Array(memory.buffer)
+	const reference = Float64Array.from(view.subarray(2 * count * width, 3 * count * width))
+	return {
+		name: 'gate',
+		buffers: [new Uint8Array(state.buffer), new Uint8Array(4)],
+		steps: [
+			{
+				writes: [],
+				passes: [
+					buildGatePass(limits, bindPassState(state), {
+						source: 0,
+						destination: 2 * count * width,
+						width,
+						count,
+					}),
+				],
+			},
+		],
+		output: [2 * count * width, count * width],
+		reference,
+		bounds: reference.map((value, index) => {
+			const gate = inputs[index + Math.floor(index / width) * width] ?? 0
+			return (10 + 2 * Math.abs(gate)) * PASS_UNIT * Math.abs(value) + PASS_FLUSH
+		}),
+		width,
+	}
+}
+
+/**
+ * Builds a convolve case: 40 channels over 3 rows 48 lanes apart, against `convolveRows`, within
+ * the four-tap sum's `γ(5)` through the SiLU's slope and the SiLU's own roundings; the window and
+ * every lane between the rows match bit for bit.
+ *
+ * @remarks
+ * Where `cold` is `true`, the device's window holds hand values the pass must ignore, and the CPU's
+ * holds zeros.
+ *
+ * @param cold - If `true`, starts the window from zeros; if `false`, from hand values
+ * @param limits - The device's limits
+ * @returns The case
+ */
+export function buildConvolveCase(cold: boolean, limits: DeviceLimits): PassCase {
+	const [channels, count, stride] = [40, 3, 48]
+	const window = count * stride
+	const rows = drawPassValues(count * stride, PASS_SEED + 16, -2, 2)
+	const history = drawPassValues(3 * channels, PASS_SEED + 17, -2, 2)
+	const taps = drawPassValues(4 * channels, PASS_SEED + 18, -0.5, 0.5)
+	const state = Float32Array.from([...rows, ...history])
+	const start = Float32Array.from([...rows, ...(cold ? new Float32Array(3 * channels) : history)])
+	const memory = createPassMemory(start, new Uint8Array(taps.buffer))
+	convolveRows(memory, true, 0, 4 * window, 4 * start.length, count, channels, stride, 0, channels)
+	const reference = Float64Array.from(new Float32Array(memory.buffer, 0, start.length))
+	return {
+		name: `convolve ${cold ? 'cold' : 'warm'}`,
+		buffers: [new Uint8Array(state.buffer), new Uint8Array(taps.buffer)],
+		steps: [
+			{
+				writes: [],
+				passes: [
+					buildConvolvePass(limits, bindPassState(state), 0, {
+						rows: 0,
+						stride,
+						window,
+						count,
+						channels,
+						cold,
+					}),
+				],
+			},
+		],
+		output: [0, start.length],
+		reference,
+		bounds: reference.map((value, index) => {
+			const channel = index % stride
+			if (index >= window || channel >= channels) return PASS_FLUSH
+			const token = Math.floor(index / stride)
+			const inputs = [0, 1, 2, 3].map((tap) => {
+				const at = token + tap
+				return at < 3
+					? (start[window + at * channels + channel] ?? 0)
+					: (rows[(at - 3) * stride + channel] ?? 0)
+			})
+			const terms = inputs.map((input, tap) => (taps[4 * channel + tap] ?? 0) * input)
+			const sum = terms.reduce((total, term) => total + term, 0)
+			const size = terms.reduce((total, term) => total + Math.abs(term), 0)
+			return (
+				1.1 * computePassGamma(5) * size +
+				(8 + 2 * Math.abs(sum)) * PASS_UNIT * Math.abs(value) +
+				PASS_FLUSH
+			)
+		}),
+		width: stride,
+	}
+}
+
+/**
+ * Builds a decay case: 3 tokens of 4 alphas 12 lanes apart, their biases and factors in separate
+ * bindings, against `computeDecay`, within the device's `exp` and `log` errors carried through the
+ * softplus and its factor.
+ *
+ * @param limits - The device's limits
+ * @returns The case
+ */
+export function buildDecayCase(limits: DeviceLimits): PassCase {
+	const [width, count, stride, base] = [4, 3, 12, 2]
+	const state = drawPassValues(count * stride, PASS_SEED + 19, -3, 3)
+	const biases = drawPassValues(width, PASS_SEED + 20, -3, 0)
+	const factors = drawPassValues(width, PASS_SEED + 21, -2, -0.05)
+	const weights = new Uint8Array(256 + 4 * width)
+	weights.set(new Uint8Array(biases.buffer))
+	weights.set(new Uint8Array(factors.buffer), 256)
+	const rows = Array.from({ length: state.length }, (_, index): readonly [number, number] => {
+		const head = (index % stride) - base
+		const alpha = state[index] ?? 0
+		if (head < 0 || head >= width) return [alpha, 0]
+		const bias = biases[head] ?? 0
+		const factor = factors[head] ?? 0
+		const decay = computeDecay(alpha, bias, factor, true)
+		const raised = alpha + bias
+		const softplus = raised > 20 ? raised : Math.log1p(Math.exp(raised))
+		const exponent = softplus * factor
+		return [
+			decay,
+			decay *
+				(5 +
+					2 * Math.abs(exponent) +
+					Math.abs(factor) * (11 + 3 * Math.abs(raised) + 4 * Math.abs(softplus))) *
+				PASS_UNIT,
+		]
+	})
+	return {
+		name: 'decay',
+		buffers: [new Uint8Array(state.buffer), weights],
+		steps: [
+			{
+				writes: [],
+				passes: [
+					buildDecayPass(
+						limits,
+						bindPassState(state),
+						{ bias: 0, factor: 256 },
+						{ base, stride, width, count },
+					),
+				],
+			},
+		],
+		output: [0, state.length],
+		reference: Float64Array.from(rows, ([value]) => value),
+		bounds: Float64Array.from(rows, ([, size]) => size + PASS_FLUSH),
+		width: stride,
+	}
+}
+
+/**
+ * Builds a recur case: 3 rows of the gated delta rule over 4 value heads of 8 lanes reading 2 key
+ * heads, against `recurRows`, within `8 (width + 8) (t + 1)` roundings of each output's terms.
+ *
+ * @remarks
+ * Where `cold` is `true`, the device's matrices hold hand values the pass must ignore, and the CPU's
+ * hold zeros.
+ *
+ * @param cold - If `true`, starts the matrices from zeros; if `false`, from hand values
+ * @param limits - The device's limits
+ * @returns The case
+ */
+export function buildRecurCase(cold: boolean, limits: DeviceLimits): PassCase {
+	const [keys, values, width, count] = [2, 4, 8, 3]
+	const inner = values * width
+	const channels = (2 * keys + values) * width
+	const stride = channels + inner + 2 * values
+	const cells = count * stride
+	const output = cells + values * width * width
+	const spacing = 2 * inner
+	const rows = Float32Array.from(
+		drawPassValues(count * stride, PASS_SEED + 22, -0.5, 0.5),
+		(value, index) => {
+			const lane = index % stride
+			if (lane >= channels + inner && lane < channels + inner + values)
+				return 0.1 + Math.abs(value) * 1.6
+			if (lane >= channels + inner + values) return 0.6 + Math.abs(value) * 0.78
+			return value
+		},
+	)
+	const matrix = drawPassValues(values * width * width, PASS_SEED + 23, -0.5, 0.5)
+	const blank = new Float32Array(count * spacing)
+	const state = Float32Array.from([...rows, ...matrix, ...blank])
+	const start = Float32Array.from([
+		...rows,
+		...(cold ? new Float32Array(matrix.length) : matrix),
+		...blank,
+	])
+	const memory = createPassMemory(start, new Uint8Array(0))
+	recurRows(
+		memory,
+		0,
+		4 * cells,
+		4 * output,
+		count,
+		keys,
+		values,
+		width,
+		stride,
+		spacing,
+		0,
+		values,
+	)
+	const view = new Float32Array(memory.buffer)
+	const scale = Math.fround(1 / Math.sqrt(width))
+	const reference = Float64Array.from(view.subarray(output, output + count * spacing))
+	return {
+		name: `recur ${cold ? 'cold' : 'warm'}`,
+		buffers: [new Uint8Array(state.buffer), new Uint8Array(4)],
+		steps: [
+			{
+				writes: [],
+				passes: [
+					buildRecurPass(limits, bindPassState(state), {
+						rows: 0,
+						cells,
+						destination: { offset: output, spacing },
+						count,
+						keys,
+						values,
+						width,
+						stride,
+						cold,
+					}),
+				],
+			},
+		],
+		output: [output, count * spacing],
+		reference,
+		bounds: reference.map((value, index) => {
+			const token = Math.floor(index / spacing)
+			const at = index % spacing
+			if (at >= inner) return PASS_FLUSH
+			const head = Math.floor(at / width)
+			const line = at % width
+			const query = token * stride + (head % keys) * width
+			const terms = Array.from(
+				{ length: width },
+				(_, column) =>
+					Math.abs(view[cells + (head * width + line) * width + column] ?? 0) *
+					Math.abs(view[query + column] ?? 0),
+			)
+			const size = Math.abs(value) + scale * terms.reduce((sum, term) => sum + term, 0)
+			return 8 * (width + 8) * (token + 1) * PASS_UNIT * size + PASS_FLUSH
+		}),
+		width: spacing,
+	}
+}
+
+/**
+ * Builds a pool case: the mean of 4 rows of 96 hand values, each RMS-normalized and multiplied by
+ * one gain, against the CPU forward's pooling arithmetic, within `computeNormRelative` and the
+ * mean's `γ`.
+ *
+ * @param limits - The device's limits
+ * @returns The case
+ */
+export function buildPoolCase(limits: DeviceLimits): PassCase {
+	const [width, count] = [96, 4]
+	const epsilon = Math.fround(1e-5)
+	const rows = drawPassValues(count * width, PASS_SEED + 24, -3, 3)
+	const gains = drawPassValues(width, PASS_SEED + 25, 0.7, 1.3)
+	const state = Float32Array.from({ length: (count + 1) * width }, (_, index) => rows[index] ?? 0)
+	const scales = Array.from({ length: count }, (_, token) =>
+		computeRowScale(rows, token * width, width, epsilon),
+	)
+	const terms = Array.from({ length: width }, (_, lane) =>
+		scales.map((scale, token) =>
+			Math.fround((gains[lane] ?? 0) * (rows[token * width + lane] ?? 0) * scale),
+		),
+	)
+	const reference = Float64Array.from(
+		terms,
+		(lane) => lane.reduce((sum, term) => sum + term, 0) / count,
+	)
+	const relative = computeNormRelative(width) + computePassGamma(count + 2)
+	return {
+		name: 'pool',
+		buffers: [new Uint8Array(state.buffer), new Uint8Array(gains.buffer)],
+		steps: [
+			{
+				writes: [],
+				passes: [
+					buildPoolPass(limits, bindPassState(state), 0, {
+						source: 0,
+						count,
+						width,
+						epsilon,
+						destination: count * width,
+					}),
+				],
+			},
+		],
+		output: [count * width, width],
+		reference,
+		bounds: Float64Array.from(
+			terms,
+			(lane, index) =>
+				(relative * lane.reduce((sum, term) => sum + Math.abs(term), 0)) / count +
+				PASS_UNIT * Math.abs(reference[index] ?? 0) +
+				PASS_FLUSH,
+		),
+		width,
+	}
+}
+
+/**
+ * Lists every kernel case of the pass programs, each alone on hand tensors, by name, with the
+ * builder that reads the device's limits.
+ */
+export const PASS_KERNEL_CASES: ReadonlyArray<
+	readonly [name: string, build: (limits: DeviceLimits) => PassCase]
+> = Object.freeze([
+	...PASS_FORMATS.flatMap(
+		(format): ReadonlyArray<readonly [string, (limits: DeviceLimits) => PassCase]> => [
+			[`embed ${format}`, (limits) => buildEmbedCase(format, limits)],
+			[`multiply ${format} 3`, (limits) => buildMultiplyCase(format, 3, limits)],
+			[`multiply ${format} 9`, (limits) => buildMultiplyCase(format, 9, limits)],
+		],
+	),
+	['normalize rows', buildNormalizeCase],
+	['normalize heads', buildHeadNormalizeCase],
+	['unit', buildUnitCase],
+	['sigmoid', buildSigmoidCase],
+	['rotate interleaved', (limits) => buildRotateCase(true, limits)],
+	['rotate halves', (limits) => buildRotateCase(false, limits)],
+	['copy', buildCopyCase],
+	['attend plain', (limits) => buildAttendCase(false, limits)],
+	['attend gated', (limits) => buildAttendCase(true, limits)],
+	['scale', buildScaleCase],
+	['add', buildAddCase],
+	['gate', buildGateCase],
+	['convolve warm', (limits) => buildConvolveCase(false, limits)],
+	['convolve cold', (limits) => buildConvolveCase(true, limits)],
+	['decay', buildDecayCase],
+	['recur warm', (limits) => buildRecurCase(false, limits)],
+	['recur cold', (limits) => buildRecurCase(true, limits)],
+	['pool', buildPoolCase],
+])
+
+/**
+ * Builds a kernel case by its name in `PASS_KERNEL_CASES`.
+ *
+ * @param name - The case's name
+ * @param limits - The device's limits
+ * @returns The case
+ * @throws Thrown when no case holds the name
+ */
+export function buildPassKernelCase(name: string, limits: DeviceLimits): PassCase {
+	const [, build] = requireValue(
+		PASS_KERNEL_CASES.find(([entry]) => entry === name),
+		`the pass case ${name}`,
+	)
+	return build(limits)
+}
+
+/**
+ * Compares a device output with a pass case's reference element by element, refusing an empty or
+ * mismatched output and a non-finite reference or bound; a non-finite device value fails its element.
+ *
+ * @param kase - The case
+ * @param output - The device's values
+ * @returns The comparison
+ */
+export function checkPassOutput(kase: PassCase, output: Float32Array): PassCheck {
+	const { name, reference, bounds } = kase
+	if (
+		output.length === 0 ||
+		output.length !== reference.length ||
+		bounds.length !== reference.length
+	) {
+		return refusePassCheck(
+			name,
+			output.length,
+			`lengths ${output.length}, ${reference.length}, ${bounds.length}`,
+		)
+	}
+	if (
+		!reference.every(Number.isFinite) ||
+		!bounds.every((bound) => bound > 0 && Number.isFinite(bound))
+	) {
+		return refusePassCheck(
+			name,
+			output.length,
+			'a non-finite reference or a bound that is not positive',
+		)
+	}
+	const ratios = Float64Array.from(output, (value, index) =>
+		Number.isFinite(value)
+			? Math.abs(value - (reference[index] ?? 0)) / (bounds[index] ?? 1)
+			: Number.POSITIVE_INFINITY,
+	)
+	const ratio = ratios.reduce((most, value) => Math.max(most, value), 0)
+	return {
+		name,
+		elements: output.length,
+		ratio,
+		worst: ratios.indexOf(ratio),
+		failing: Array.from(ratios).flatMap((value, index) => (value > 1 ? [index] : [])),
+	}
+}
+
+/**
+ * Builds the comparison that read no gap, with its refusal.
+ *
+ * @param name - The case's name
+ * @param elements - The device's values
+ * @param refusal - Why no gap was read
+ * @returns The comparison
+ */
+export function refusePassCheck(name: string, elements: number, refusal: string): PassCheck {
+	return { name, elements, ratio: Number.NaN, worst: -1, failing: [], refusal }
+}
+
+/**
+ * Builds the multiply case of one planted decoder fault, in the format the fault plants into, over 3
+ * activation rows.
+ *
+ * @param fault - The fault
+ * @param limits - The device's limits
+ * @returns The case
+ */
+export function buildPassFaultCase(fault: DecodeFaultName, limits: DeviceLimits): PassCase {
+	const { format } = buildDecodeFaults(
+		PASS_FAULT_REGIONS,
+		(value) => ((value & 0xf) << 4) | (value >> 4),
+	)[fault]
+	return buildMultiplyCase(format, 3, limits, fault)
+}
+
+/**
+ * Copies a plan's passes with the last `normalize` pass reading the first one's gain: a planted fault
+ * in the plan that a block case must land past its bound.
+ *
+ * @param passes - The plan's passes
+ * @returns The planted copy
+ * @throws Thrown when the passes hold fewer than two `normalize` passes
+ */
+export function plantPassFault(passes: readonly PassDispatch[]): readonly PassDispatch[] {
+	const first = passes.find((pass) => pass.program === 'normalize')
+	const last = passes.findLast((pass) => pass.program === 'normalize')
+	if (first === undefined || last === undefined || first === last) {
+		throw new Error('The plan holds fewer than two normalize passes')
+	}
+	return passes.map((pass) =>
+		pass === last
+			? {
+					...pass,
+					bindings: [...pass.bindings.slice(0, 1), ...first.bindings.slice(1)],
+					parameters: pass.parameters.map((value, index) =>
+						index === 9 ? (first.parameters[9] ?? value) : value,
+					),
+				}
+			: pass,
+	)
+}
+
+/**
+ * Builds a block case: the tiny base's strict CPU forward over `tokens`, and the planned device
+ * forward over the same weights, compared on the residual rows the last forward leaves, each within
+ * `PASS_BLOCK_BOUND` of the reference rows' root mean square.
+ *
+ * @remarks
+ * Where `split` is below the token count, the forward first runs the first `split` tokens cold
+ * through every block, then the rest after them as `predict` runs them; the device plans the same two
+ * forwards in two steps. Where `fault` is `true`, every device step runs `plantPassFault`'s copy.
+ *
+ * @param name - The case's name
+ * @param base - The tiny base's bytes
+ * @param limit - The state limit
+ * @param tokens - The tokens
+ * @param split - The tokens of the first forward
+ * @param depth - The blocks a one-forward case runs; a two-forward case runs every block
+ * @param limits - The device's limits
+ * @param fault - If `true`, plants the plan's fault; if `false`, runs the plan as it is. Default: `false`
+ * @returns The case
+ */
+export async function buildPassBlockCase(
+	name: string,
+	base: Uint8Array<ArrayBuffer>,
+	limit: number,
+	tokens: readonly number[],
+	split: number,
+	depth: number,
+	limits: DeviceLimits,
+	fault = false,
+): Promise<PassCase> {
+	const options = await createBackboneOptions(base, limit)
+	const { architecture, memory } = options.context
+	const forward = new KernelForward(options)
+	const warm = split < tokens.length
+	if (warm) {
+		await forward.embed({
+			tokens: tokens.slice(0, split),
+			depth: architecture.layers,
+			check: () => undefined,
+		})
+		await forward.predict({ sequence: tokens, past: split, check: () => undefined })
+	} else {
+		await forward.embed({ tokens, depth, check: () => undefined })
+	}
+	await options.executor.destroy()
+	const layout = computeMemoryLayout(architecture, limit)
+	const residual = layout.activations + layout.residual
+	const rows = warm ? tokens.length - split : tokens.length
+	const reference = Float64Array.from(readRegion(memory, residual, rows * architecture.dimension))
+	const first = {
+		architecture,
+		weights: options.weights,
+		limit,
+		limits,
+		count: split,
+		past: 0,
+		depth: warm ? architecture.layers : depth,
+	}
+	const forwards: ReadonlyArray<readonly [typeof first, readonly number[]]> = warm
+		? [
+				[first, tokens.slice(0, split)],
+				[{ ...first, count: tokens.length - split, past: split }, tokens.slice(split)],
+			]
+		: [[first, tokens]]
+	const rms = Math.sqrt(reference.reduce((sum, value) => sum + value * value, 0) / reference.length)
+	return {
+		name,
+		buffers: [
+			new Uint8Array(layout.weights),
+			buildPassWeights(new Uint8Array(memory.buffer), first),
+		],
+		steps: forwards.map(([input, ids]): PassStep => {
+			const { passes } = planPasses(input)
+			return {
+				writes: [
+					[
+						0,
+						4 * (layout.activations + layout.normed),
+						new Uint8Array(Uint32Array.from(ids).buffer),
+					],
+				],
+				passes: fault ? plantPassFault(passes) : passes,
+			}
+		}),
+		output: [residual, rows * architecture.dimension],
+		reference,
+		bounds: reference.map(() => PASS_BLOCK_BOUND * rms + PASS_FLUSH),
+		width: architecture.dimension,
+	}
+}
+
+/**
+ * Lists the block cases on the tiny bases: one Llama block, one delta block of the tiny hybrid base
+ * with `F32` matrices, and every block of each followed by two warm rows, as name, base, state
+ * limit, first forward's tokens, and depth.
+ */
+export const PASS_BLOCK_CASES: ReadonlyArray<
+	readonly [
+		name: string,
+		base: () => Uint8Array<ArrayBuffer>,
+		limit: number,
+		split: number,
+		depth: number,
+	]
+> = Object.freeze([
+	['one Llama block', () => buildTinyBase(), 12, 7, 1],
+	['one delta block', () => buildTinyHybridBase(13, 264, [], 'F32'), TINY_HYBRID_LIMIT, 7, 1],
+	['every Llama block with two warm rows', () => buildTinyBase(), 12, 5, 3],
+	[
+		'every hybrid block with two warm rows',
+		() => buildTinyHybridBase(13, 264, [], 'F32'),
+		TINY_HYBRID_LIMIT,
+		5,
+		4,
+	],
+])

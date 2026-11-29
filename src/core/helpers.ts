@@ -83,6 +83,11 @@ import type {
 	LearnProviderOptions,
 	MemoryLayout,
 	MultiplyCommand,
+	DeviceLimits,
+	PassBinding,
+	PassDispatch,
+	PassPlan,
+	PassPlanInput,
 	RecurCommand,
 	SafetensorsTensor,
 	SamplerOptions,
@@ -223,6 +228,12 @@ import {
 	LITTLE_ENDIAN,
 	MEMORY_ALIGNMENT,
 	MULTIPLY_LOCALS,
+	MULTIPLY_SOURCES,
+	EMBED_SOURCES,
+	PASS_DECODE,
+	PASS_SOURCES,
+	PASS_TILE,
+	PASS_WORKGROUP,
 	SAMPLER_SELECTION_LIMIT,
 	SEED_LIMIT,
 	SHA256_PATTERN,
@@ -18693,4 +18704,1487 @@ export function decodeJPEG(bytes: Uint8Array): Raster {
 		samples.set(computeJPEGRow(frame, planes, final, row), row * frame.width * 3)
 	}
 	return { width: frame.width, height: frame.height, samples }
+}
+
+/**
+ * Reads a number's single-precision bits as a 32-bit unsigned integer.
+ *
+ * @remarks
+ * A pass program's uniform block holds 32-bit unsigned integers alone, so a float, such as an
+ * epsilon, travels as these bits, and the program reads it back through `bitcast<f32>`.
+ *
+ * @example
+ * ```ts
+ * readFloatBits(1) // 1065353216
+ * ```
+ */
+export function readFloatBits(value: number): number {
+	return new Uint32Array(Float32Array.of(value).buffer)[0] ?? 0
+}
+
+/**
+ * Computes a dispatch's workgroup counts for a number of workgroups: the x axis up to the device's
+ * per-axis limit, then the y axis.
+ *
+ * @remarks
+ * A pass program reads its workgroup's index as `x + y * xs`, so a workgroup past the total finds
+ * no work and writes nothing. Thrown with the `DEVICE` code when the total passes the square of the
+ * device's `groups` limit.
+ *
+ * @param total - The number of workgroups
+ * @param limits - The device's limits
+ * @returns The counts on the x, y, and z axes
+ *
+ * @example
+ * ```ts
+ * computePassGroups(70_000, { ...limits, groups: 65_535 }) // [65535, 2, 1]
+ * ```
+ */
+export function computePassGroups(
+	total: number,
+	limits: DeviceLimits,
+): readonly [x: number, y: number, z: number] {
+	const x = Math.max(1, Math.min(total, limits.groups))
+	const y = Math.max(1, Math.ceil(total / x))
+	if (y > limits.groups) {
+		throw new LearnError(
+			`A pass of ${total} workgroups passes the device's ${limits.groups} on each of two axes.`,
+			{ code: 'DEVICE', context: { total, groups: limits.groups } },
+		)
+	}
+	return [x, y, 1]
+}
+
+/**
+ * Builds the storage binding that holds a byte range of one device buffer, its offset rounded down to
+ * the device's alignment, and the range's byte offset within it.
+ *
+ * @remarks
+ * The binding's size rounds up to a whole 32-bit word. Thrown with the `DEVICE` code when the
+ * binding passes the device's `binding` limit.
+ *
+ * @param buffer - The index of the device buffer
+ * @param start - The range's first byte
+ * @param end - The byte after the range
+ * @param limits - The device's limits
+ * @returns The binding, and the byte offset of `start` from the binding's first byte
+ *
+ * @example
+ * ```ts
+ * buildPassBinding(1, 1_000, 1_064, { ...limits, alignment: 256 }) // [{ buffer: 1, offset: 768, size: 296 }, 232]
+ * ```
+ */
+export function buildPassBinding(
+	buffer: number,
+	start: number,
+	end: number,
+	limits: DeviceLimits,
+): readonly [binding: PassBinding, offset: number] {
+	const offset = start - (start % limits.alignment)
+	const size = alignOffset(end - offset, 4)
+	if (size > limits.binding) {
+		throw new LearnError(
+			`A binding of ${size} bytes passes the device's limit of ${limits.binding}.`,
+			{ code: 'DEVICE', context: { buffer, start, end, binding: limits.binding } },
+		)
+	}
+	return [{ buffer, offset, size }, start - offset]
+}
+
+/**
+ * Builds the parts a matrix run splits into across storage bindings: runs of whole rows, each
+ * binding at most the device's `binding` limit, in row order.
+ *
+ * @remarks
+ * `run.offset` counts bytes in the weights' device buffer, buffer 1 of a `PassPlan`. A `Q8_0` run
+ * sits there as `repackQ8_0Run` repacks it, so each part binds its codes and its scales apart; every
+ * other format binds its rows' bytes once. Each part gives its first row, its row count, its
+ * bindings, and the byte offset of the part's first row in each binding. A part holds at most
+ * `PASS_TILE` rows for each workgroup the device's `groups` limit admits. Thrown with the `DEVICE`
+ * code when a binding cannot hold one row.
+ *
+ * @param limits - The device's limits
+ * @param run - The run, its offset counted in the weights' buffer
+ * @param columns - The width of each row
+ * @param first - The row to split from. Default: 0
+ * @returns The parts
+ *
+ * @example
+ * ```ts
+ * buildMatrixParts({ ...limits, binding: 8_192 }, { offset: 0, format: 'F32', rows: 64 }, 64).length // 2
+ * ```
+ */
+export function buildMatrixParts(
+	limits: DeviceLimits,
+	run: MatrixLayout,
+	columns: number,
+	first = 0,
+): ReadonlyArray<
+	readonly [
+		first: number,
+		rows: number,
+		bindings: readonly PassBinding[],
+		offsets: readonly number[],
+	]
+> {
+	if (first >= run.rows) return []
+	const { elements, bytes } = GGUF_BLOCKS[run.format]
+	const packed = run.format === 'Q8_0'
+	const pitches = packed ? [columns, columns / 16] : [(columns / elements) * bytes]
+	const starts = packed ? [run.offset, run.offset + run.rows * columns] : [run.offset]
+	const room = limits.binding - (limits.binding % 4)
+	const fits = pitches.map((pitch, index) =>
+		Math.floor((room - (((starts[index] ?? 0) + first * pitch) % limits.alignment)) / pitch),
+	)
+	const rows = Math.min(run.rows - first, PASS_TILE * limits.groups, ...fits)
+	if (rows < 1) {
+		throw new LearnError(
+			`A binding of ${limits.binding} bytes holds no row of a ${run.format} matrix ${columns} wide.`,
+			{ code: 'DEVICE', context: { binding: limits.binding, format: run.format, columns } },
+		)
+	}
+	const windows = pitches.map((pitch, index) => {
+		const start = (starts[index] ?? 0) + first * pitch
+		return buildPassBinding(1, start, start + rows * pitch, limits)
+	})
+	return [
+		[first, rows, windows.map(([binding]) => binding), windows.map(([, offset]) => offset)],
+		...buildMatrixParts(limits, run, columns, first + rows),
+	]
+}
+
+/**
+ * Builds the `embed` passes that write each token's embedding row into the residual rows, one per
+ * part of the embedding matrix.
+ *
+ * @remarks
+ * The forward writes each row's token id, as a 32-bit unsigned integer, at element `ids` of the
+ * state before the passes run; each part's pass writes the rows whose ids fall in its rows. Offsets
+ * in `options` count the state's 32-bit elements, and `embedding.offset` counts bytes in the
+ * weights' buffer. The decoded rows equal `widenTensor`'s.
+ *
+ * @param limits - The device's limits
+ * @param state - The state's binding
+ * @param embedding - The embedding matrix
+ * @param options - The row width as `columns`, the token ids' offset as `ids`, the first residual
+ * row's offset as `destination`, and the token count as `count`
+ * @returns The passes, in part order
+ *
+ * @example
+ * ```ts
+ * buildEmbedPasses(limits, state, embedding, { columns: 1024, ids, destination, count: 4 })[0]?.program // 'embed'
+ * ```
+ */
+export function buildEmbedPasses(
+	limits: DeviceLimits,
+	state: PassBinding,
+	embedding: MatrixLayout,
+	options: {
+		readonly columns: number
+		readonly ids: number
+		readonly destination: number
+		readonly count: number
+	},
+): readonly PassDispatch[] {
+	const { columns, ids, destination, count } = options
+	return buildMatrixParts(limits, embedding, columns).map(
+		([first, rows, bindings, offsets]): PassDispatch => ({
+			program: 'embed',
+			format: embedding.format,
+			bindings: [state, ...bindings],
+			groups: computePassGroups(Math.ceil((count * columns) / PASS_WORKGROUP), limits),
+			parameters: [offsets[0] ?? 0, offsets[1] ?? 0, rows, first, columns, ids, destination, count],
+		}),
+	)
+}
+
+/**
+ * Builds the `multiply` passes of one matrix run over `count` activation rows, one per part of the
+ * run.
+ *
+ * @remarks
+ * Each pass writes `output[t * stride + r]`, `r` the part's rows from its first, of the product of
+ * weight row `r` and activation row `t`, the activation rows `columns` wide from `source`. The run's
+ * rows are decoded as `widenTensor` decodes them and the activations are read unrounded. A pass of
+ * fewer than `PASS_DECODE` rows takes the program's `decode` entry and dispatches a workgroup per
+ * `PASS_DECODE` weight rows; one of more takes its `tile` entry and dispatches a workgroup per
+ * `PASS_TILE` weight rows and `PASS_TILE` activation rows. Thrown with the `DEVICE` code when the
+ * activation rows' tiles pass the device's `groups` limit.
+ *
+ * @param limits - The device's limits
+ * @param state - The state's binding
+ * @param run - The run, its offset counted in the weights' buffer
+ * @param options - The activation rows' width as `columns`, their count as `count`, their offset as
+ * `source`, and the output rows' offset and stride as `destination`
+ * @returns The passes, in part order
+ *
+ * @example
+ * ```ts
+ * buildMultiplyPasses(limits, state, run, { columns: 1024, count: 1, source, destination: { offset, stride: 2048 } })
+ * ```
+ */
+export function buildMultiplyPasses(
+	limits: DeviceLimits,
+	state: PassBinding,
+	run: MatrixLayout,
+	options: {
+		readonly columns: number
+		readonly count: number
+		readonly source: number
+		readonly destination: { readonly offset: number; readonly stride: number }
+	},
+): readonly PassDispatch[] {
+	const { columns, count, source, destination } = options
+	const tiled = count >= PASS_DECODE
+	if (tiled && Math.ceil(count / PASS_TILE) > limits.groups) {
+		throw new LearnError(
+			`A multiply of ${count} activation rows passes the device's ${limits.groups} workgroups on an axis.`,
+			{ code: 'DEVICE', context: { count, groups: limits.groups } },
+		)
+	}
+	return buildMatrixParts(limits, run, columns).map(
+		([first, rows, bindings, offsets]): PassDispatch => ({
+			program: 'multiply',
+			format: run.format,
+			bindings: [state, ...bindings],
+			groups: tiled
+				? [Math.ceil(rows / PASS_TILE), Math.ceil(count / PASS_TILE), 1]
+				: computePassGroups(Math.ceil(rows / PASS_DECODE), limits),
+			parameters: [
+				offsets[0] ?? 0,
+				offsets[1] ?? 0,
+				rows,
+				columns,
+				source,
+				destination.offset + first,
+				destination.stride,
+				count,
+			],
+		}),
+	)
+}
+
+/**
+ * Builds the `normalize` pass that writes rows RMS-normalized and multiplied by one gain, as
+ * `writeNormedRows` writes them.
+ *
+ * @remarks
+ * The pass reads `count * heads` rows of `width` elements, row `h` of token `t` at `source.offset +
+ * t * source.stride + h * source.pitch`, and writes each at the same place under `destination`,
+ * which can be the source. Each row's scale is `inverseSqrt(mean(x²) + epsilon)`, its squares summed
+ * by one workgroup. `gain` counts bytes in the weights' buffer, and every other offset counts the
+ * state's elements.
+ *
+ * @param limits - The device's limits
+ * @param state - The state's binding
+ * @param gain - The byte offset of the `width` gains
+ * @param options - The row width, the epsilon, the token count, the rows each token holds as
+ * `heads`, and where the rows are read and written
+ * @returns The pass
+ *
+ * @example
+ * ```ts
+ * buildNormalizePass(limits, state, gain, { width: 1024, epsilon, count: 1, heads: 1, source, destination }).program // 'normalize'
+ * ```
+ */
+export function buildNormalizePass(
+	limits: DeviceLimits,
+	state: PassBinding,
+	gain: number,
+	options: {
+		readonly width: number
+		readonly epsilon: number
+		readonly count: number
+		readonly heads: number
+		readonly source: { readonly offset: number; readonly stride: number; readonly pitch: number }
+		readonly destination: {
+			readonly offset: number
+			readonly stride: number
+			readonly pitch: number
+		}
+	},
+): PassDispatch {
+	const { width, epsilon, count, heads, source, destination } = options
+	const [binding, offset] = buildPassBinding(1, gain, gain + 4 * width, limits)
+	return {
+		program: 'normalize',
+		bindings: [state, binding],
+		groups: computePassGroups(count * heads, limits),
+		parameters: [
+			source.offset,
+			source.stride,
+			source.pitch,
+			destination.offset,
+			destination.stride,
+			destination.pitch,
+			count,
+			heads,
+			width,
+			offset / 4,
+			readFloatBits(epsilon),
+		],
+	}
+}
+
+/**
+ * Builds the `unit` pass that scales rows to unit length in place, as `writeUnitRows` scales them.
+ *
+ * @remarks
+ * Token `t` holds `rows` rows of `width` elements end to end from `base + t * stride`, each scaled by
+ * `inverseSqrt(Σx² + epsilon)`. Offsets count the state's elements.
+ *
+ * @param limits - The device's limits
+ * @param state - The state's binding
+ * @param options - The first row's offset as `base`, the token stride, the rows per token, the row
+ * width, the epsilon, and the token count
+ * @returns The pass
+ *
+ * @example
+ * ```ts
+ * buildUnitPass(limits, state, { base, stride: 8224, rows: 32, width: 128, epsilon, count: 1 }).program // 'unit'
+ * ```
+ */
+export function buildUnitPass(
+	limits: DeviceLimits,
+	state: PassBinding,
+	options: {
+		readonly base: number
+		readonly stride: number
+		readonly rows: number
+		readonly width: number
+		readonly epsilon: number
+		readonly count: number
+	},
+): PassDispatch {
+	const { base, stride, rows, width, epsilon, count } = options
+	return {
+		program: 'unit',
+		bindings: [state],
+		groups: computePassGroups(count * rows, limits),
+		parameters: [base, stride, rows, width, count, readFloatBits(epsilon)],
+	}
+}
+
+/**
+ * Builds the `sigmoid` pass that writes the logistic sigmoid of each of a gathered row's elements.
+ *
+ * @remarks
+ * Element `e` of token `t` reads `source.offset + t * source.stride + floor(e / source.span) *
+ * source.pitch + e % source.span`, so a row gathers spans `pitch` apart, and writes `destination.offset
+ * + t * destination.stride + e`, which can be the element it read. Offsets count the state's
+ * elements.
+ *
+ * @param limits - The device's limits
+ * @param state - The state's binding
+ * @param options - The token count, the row width, and where the rows are read and written
+ * @returns The pass
+ *
+ * @example
+ * ```ts
+ * buildSigmoidPass(limits, state, { count: 1, width: 16, source: { offset, stride, span: 16, pitch: 0 }, destination: { offset, stride } }).program // 'sigmoid'
+ * ```
+ */
+export function buildSigmoidPass(
+	limits: DeviceLimits,
+	state: PassBinding,
+	options: {
+		readonly count: number
+		readonly width: number
+		readonly source: {
+			readonly offset: number
+			readonly stride: number
+			readonly span: number
+			readonly pitch: number
+		}
+		readonly destination: { readonly offset: number; readonly stride: number }
+	},
+): PassDispatch {
+	const { count, width, source, destination } = options
+	return {
+		program: 'sigmoid',
+		bindings: [state],
+		groups: computePassGroups(Math.ceil((count * width) / PASS_WORKGROUP), limits),
+		parameters: [
+			source.offset,
+			source.stride,
+			source.span,
+			source.pitch,
+			destination.offset,
+			destination.stride,
+			count,
+			width,
+		],
+	}
+}
+
+/**
+ * Builds the `rotate` pass that turns the first `2 * pairs` elements of each head in place by its
+ * token's rotary position, as an attention mixer turns them.
+ *
+ * @remarks
+ * Head `h` of token `t` starts at `base + t * stride + h * pitch`, and token `t` turns by position
+ * `past + t`. Each pair pairs adjacent elements where `interleaved` is `true` and elements `pairs`
+ * apart otherwise, and reads its cosine and sine from the table `computeRotaryImage` writes, at byte
+ * `table` of the weights' buffer. Every other offset counts the state's elements.
+ *
+ * @param limits - The device's limits
+ * @param state - The state's binding
+ * @param table - The byte offset of the rotary table
+ * @param options - The first head's offset as `base`, the token stride, the head count, the head
+ * pitch, the pairs per head, whether pairs are adjacent, the past, and the token count
+ * @returns The pass
+ *
+ * @example
+ * ```ts
+ * buildRotatePass(limits, state, table, { base, stride, heads: 8, pitch: 256, pairs: 32, interleaved: false, past: 12, count: 1 }).program // 'rotate'
+ * ```
+ */
+export function buildRotatePass(
+	limits: DeviceLimits,
+	state: PassBinding,
+	table: number,
+	options: {
+		readonly base: number
+		readonly stride: number
+		readonly heads: number
+		readonly pitch: number
+		readonly pairs: number
+		readonly interleaved: boolean
+		readonly past: number
+		readonly count: number
+	},
+): PassDispatch {
+	const { base, stride, heads, pitch, pairs, interleaved, past, count } = options
+	const [binding, offset] = buildPassBinding(1, table, table + 8 * pairs * (past + count), limits)
+	return {
+		program: 'rotate',
+		bindings: [state, binding],
+		groups: computePassGroups(Math.ceil((count * heads * pairs) / PASS_WORKGROUP), limits),
+		parameters: [base, stride, heads, pitch, pairs, interleaved ? 1 : 0, past, count, offset / 4],
+	}
+}
+
+/**
+ * Builds the `copy` pass that copies `count` rows of `width` elements bit for bit.
+ *
+ * @remarks
+ * Row `t` reads from `source.offset + t * source.stride` and writes to `destination.offset + t *
+ * destination.stride`; the two ranges must not overlap. Offsets count the state's elements.
+ *
+ * @param limits - The device's limits
+ * @param state - The state's binding
+ * @param options - The row count, the row width, and where the rows are read and written
+ * @returns The pass
+ *
+ * @example
+ * ```ts
+ * buildCopyPass(limits, state, { count: 1, width: 512, source: { offset, stride }, destination: { offset: keys, stride: 512 } }).program // 'copy'
+ * ```
+ */
+export function buildCopyPass(
+	limits: DeviceLimits,
+	state: PassBinding,
+	options: {
+		readonly count: number
+		readonly width: number
+		readonly source: { readonly offset: number; readonly stride: number }
+		readonly destination: { readonly offset: number; readonly stride: number }
+	},
+): PassDispatch {
+	const { count, width, source, destination } = options
+	return {
+		program: 'copy',
+		bindings: [state],
+		groups: computePassGroups(Math.ceil((count * width) / PASS_WORKGROUP), limits),
+		parameters: [
+			source.offset,
+			source.stride,
+			destination.offset,
+			destination.stride,
+			count,
+			width,
+		],
+	}
+}
+
+/**
+ * Builds the `attend` pass of causal attention over cached keys and values, as `attendRows` runs it,
+ * one workgroup per token and query head.
+ *
+ * @remarks
+ * Query head `h` of token `t` sits at `query.offset + t * query.stride + h * query.pitch` and attends
+ * key-value group `floor(h / ratio)` at cache rows 0 to `past + t`, the rows `span` apart from
+ * `keys` and `values`. Its scores take the scale `1 / √width` rounded to single precision, its
+ * weights `exp(score - peak)`, and its output, at `destination.offset + t * destination.stride + h *
+ * width`, the weighted mean of the values. Offsets count the state's elements. Thrown with the
+ * `ARGUMENT` code when `width` passes 512, the most lanes the program's workgroup holds.
+ *
+ * @param limits - The device's limits
+ * @param state - The state's binding
+ * @param options - Where the queries, keys, values, and outputs sit, the cache row width as `span`,
+ * the past, the token count, the query heads, the query heads per group as `ratio`, and the head
+ * width
+ * @returns The pass
+ *
+ * @example
+ * ```ts
+ * buildAttendPass(limits, state, { query, keys, values, span: 512, destination, past: 12, count: 1, heads: 8, ratio: 4, width: 256 }).program // 'attend'
+ * ```
+ */
+export function buildAttendPass(
+	limits: DeviceLimits,
+	state: PassBinding,
+	options: {
+		readonly query: { readonly offset: number; readonly stride: number; readonly pitch: number }
+		readonly keys: number
+		readonly values: number
+		readonly span: number
+		readonly destination: { readonly offset: number; readonly stride: number }
+		readonly past: number
+		readonly count: number
+		readonly heads: number
+		readonly ratio: number
+		readonly width: number
+	},
+): PassDispatch {
+	const { query, keys, values, span, destination, past, count, heads, ratio, width } = options
+	if (width > 8 * PASS_WORKGROUP) {
+		throw new LearnError(
+			`An attention pass holds heads of at most ${8 * PASS_WORKGROUP} lanes; it was asked for ${width}.`,
+			{ code: 'ARGUMENT', context: { width } },
+		)
+	}
+	return {
+		program: 'attend',
+		bindings: [state],
+		groups: computePassGroups(count * heads, limits),
+		parameters: [
+			query.offset,
+			query.stride,
+			query.pitch,
+			keys,
+			values,
+			span,
+			destination.offset,
+			destination.stride,
+			past,
+			count,
+			heads,
+			ratio,
+			width,
+			readFloatBits(1 / Math.sqrt(width)),
+		],
+	}
+}
+
+/**
+ * Builds the `scale` pass that multiplies each of `length` elements by the factor at the same index
+ * from `factors`, in place.
+ *
+ * @param limits - The device's limits
+ * @param state - The state's binding
+ * @param options - The first element's offset as `base`, the first factor's offset as `factors`, and
+ * the element count, each counting the state's elements
+ * @returns The pass
+ *
+ * @example
+ * ```ts
+ * buildScalePass(limits, state, { base: attended, factors: gates, length: 2048 }).program // 'scale'
+ * ```
+ */
+export function buildScalePass(
+	limits: DeviceLimits,
+	state: PassBinding,
+	options: { readonly base: number; readonly factors: number; readonly length: number },
+): PassDispatch {
+	const { base, factors, length } = options
+	return {
+		program: 'scale',
+		bindings: [state],
+		groups: computePassGroups(Math.ceil(length / PASS_WORKGROUP), limits),
+		parameters: [base, factors, length],
+	}
+}
+
+/**
+ * Builds the `add` pass that adds each of `length` elements from `source` into the element at the
+ * same index from `base`, as a forward's residual sum adds them.
+ *
+ * @param limits - The device's limits
+ * @param state - The state's binding
+ * @param options - The first sum's offset as `base`, the first addend's offset as `source`, and the
+ * element count, each counting the state's elements
+ * @returns The pass
+ *
+ * @example
+ * ```ts
+ * buildAddPass(limits, state, { base: residual, source: normed, length: 1024 }).program // 'add'
+ * ```
+ */
+export function buildAddPass(
+	limits: DeviceLimits,
+	state: PassBinding,
+	options: { readonly base: number; readonly source: number; readonly length: number },
+): PassDispatch {
+	const { base, source, length } = options
+	return {
+		program: 'add',
+		bindings: [state],
+		groups: computePassGroups(Math.ceil(length / PASS_WORKGROUP), limits),
+		parameters: [base, source, length],
+	}
+}
+
+/**
+ * Builds the `gate` pass of the SwiGLU gate, as `gateRows` runs it.
+ *
+ * @remarks
+ * Token `t`'s row from `source` holds `width` gate values, then `width` up values; the pass writes
+ * `gate / (1 + exp(-gate)) * up` at `destination + t * width`. Offsets count the state's elements.
+ *
+ * @param limits - The device's limits
+ * @param state - The state's binding
+ * @param options - The gate and up rows' offset, the product rows' offset, the width, and the token
+ * count
+ * @returns The pass
+ *
+ * @example
+ * ```ts
+ * buildGatePass(limits, state, { source: gated, destination: product, width: 3584, count: 1 }).program // 'gate'
+ * ```
+ */
+export function buildGatePass(
+	limits: DeviceLimits,
+	state: PassBinding,
+	options: {
+		readonly source: number
+		readonly destination: number
+		readonly width: number
+		readonly count: number
+	},
+): PassDispatch {
+	const { source, destination, width, count } = options
+	return {
+		program: 'gate',
+		bindings: [state],
+		groups: computePassGroups(Math.ceil((count * width) / PASS_WORKGROUP), limits),
+		parameters: [source, destination, width, count],
+	}
+}
+
+/**
+ * Builds the `convolve` pass of a delta block's causal convolution, as `convolveRows` runs it, one
+ * invocation per channel.
+ *
+ * @remarks
+ * Each channel reads its three earlier inputs from the window, `channels` elements a row, or zeros
+ * where `cold` is `true`, convolves each of `count` rows from `rows` in order with its four taps,
+ * stores the sum's SiLU over its input, and writes its last three inputs back to the window. `taps`
+ * counts bytes in the weights' buffer, and every other offset counts the state's elements.
+ *
+ * @param limits - The device's limits
+ * @param state - The state's binding
+ * @param taps - The byte offset of the taps, four for each channel
+ * @param options - The rows' offset and stride, the window's offset, the row count, the channel
+ * count, and whether the window starts from zeros
+ * @returns The pass
+ *
+ * @example
+ * ```ts
+ * buildConvolvePass(limits, state, taps, { rows, stride: 8224, window, count: 1, channels: 6144, cold: false }).program // 'convolve'
+ * ```
+ */
+export function buildConvolvePass(
+	limits: DeviceLimits,
+	state: PassBinding,
+	taps: number,
+	options: {
+		readonly rows: number
+		readonly stride: number
+		readonly window: number
+		readonly count: number
+		readonly channels: number
+		readonly cold: boolean
+	},
+): PassDispatch {
+	const { rows, stride, window, count, channels, cold } = options
+	const [binding, offset] = buildPassBinding(1, taps, taps + 16 * channels, limits)
+	return {
+		program: 'convolve',
+		bindings: [state, binding],
+		groups: computePassGroups(Math.ceil(channels / PASS_WORKGROUP), limits),
+		parameters: [rows, stride, window, count, channels, offset / 4, cold ? 1 : 0],
+	}
+}
+
+/**
+ * Builds the `decay` pass that replaces each value head's alpha by its decay factor in place, as
+ * `computeDecay` computes it.
+ *
+ * @remarks
+ * Token `t`'s `width` alphas sit from `base + t * stride`; each becomes `exp(softplus(alpha + bias) *
+ * factor)`, the softplus `log(1 + e^x)` or `x` itself above 20. `weights.bias` and `weights.factor`
+ * count bytes in the weights' buffer, and every other offset counts the state's elements.
+ *
+ * @param limits - The device's limits
+ * @param state - The state's binding
+ * @param weights - The byte offsets of the value heads' biases and factors
+ * @param options - The first alpha's offset as `base`, the token stride, the value heads as `width`,
+ * and the token count
+ * @returns The pass
+ *
+ * @example
+ * ```ts
+ * buildDecayPass(limits, state, { bias, factor }, { base, stride: 8224, width: 16, count: 1 }).program // 'decay'
+ * ```
+ */
+export function buildDecayPass(
+	limits: DeviceLimits,
+	state: PassBinding,
+	weights: { readonly bias: number; readonly factor: number },
+	options: {
+		readonly base: number
+		readonly stride: number
+		readonly width: number
+		readonly count: number
+	},
+): PassDispatch {
+	const { base, stride, width, count } = options
+	const [biases, bias] = buildPassBinding(1, weights.bias, weights.bias + 4 * width, limits)
+	const [factors, factor] = buildPassBinding(1, weights.factor, weights.factor + 4 * width, limits)
+	return {
+		program: 'decay',
+		bindings: [state, biases, factors],
+		groups: computePassGroups(Math.ceil((count * width) / PASS_WORKGROUP), limits),
+		parameters: [base, stride, width, count, bias / 4, factor / 4],
+	}
+}
+
+/**
+ * Builds the `recur` pass of the gated delta rule, as `recurRows` runs it, one invocation per matrix
+ * row of each value head.
+ *
+ * @remarks
+ * A projection row of `stride` elements from `rows` holds the unit query heads, the unit key heads,
+ * the value heads, the gate, then each value head's beta and decay. Value head `j` reads key head `j
+ * % keys`; its `width * width` matrix sits from `cells + j * width * width`, starting from zeros
+ * where `cold` is `true`. Each of `count` rows, in order, decays and corrects every matrix row and
+ * writes its dot product with the query, scaled by `1 / √width` rounded to single precision, at
+ * `destination.offset + t * destination.spacing + j * width`. Each dot product sums column `k` into
+ * lane `k % 4` and reduces the lanes as `(0 + 1) + (2 + 3)`, as the CPU's does; `width` is a
+ * multiple of 4. Offsets count the state's elements.
+ *
+ * @param limits - The device's limits
+ * @param state - The state's binding
+ * @param options - The projection rows' offset, the matrices' offset, the outputs' offset and
+ * spacing, the row count, the key and value heads, the head width, the row stride, and whether the
+ * matrices start from zeros
+ * @returns The pass
+ *
+ * @example
+ * ```ts
+ * buildRecurPass(limits, state, { rows, cells, destination: { offset, spacing: 4096 }, count: 1, keys: 16, values: 16, width: 128, stride: 8224, cold: false }).program // 'recur'
+ * ```
+ */
+export function buildRecurPass(
+	limits: DeviceLimits,
+	state: PassBinding,
+	options: {
+		readonly rows: number
+		readonly cells: number
+		readonly destination: { readonly offset: number; readonly spacing: number }
+		readonly count: number
+		readonly keys: number
+		readonly values: number
+		readonly width: number
+		readonly stride: number
+		readonly cold: boolean
+	},
+): PassDispatch {
+	const { rows, cells, destination, count, keys, values, width, stride, cold } = options
+	return {
+		program: 'recur',
+		bindings: [state],
+		groups: computePassGroups(Math.ceil((values * width) / PASS_WORKGROUP), limits),
+		parameters: [
+			rows,
+			cells,
+			destination.offset,
+			destination.spacing,
+			count,
+			keys,
+			values,
+			width,
+			stride,
+			cold ? 1 : 0,
+			readFloatBits(1 / Math.sqrt(width)),
+		],
+	}
+}
+
+/**
+ * Builds the `pool` pass that writes the mean of `count` rows, each RMS-normalized and multiplied by
+ * one gain, as a forward's `embed` pools its final-normalized rows.
+ *
+ * @remarks
+ * One workgroup reads the rows end to end from `source` and writes the `width` means from
+ * `destination`, which must not overlap them. `gain` counts bytes in the weights' buffer, and every
+ * other offset counts the state's elements.
+ *
+ * @param limits - The device's limits
+ * @param state - The state's binding
+ * @param gain - The byte offset of the `width` gains
+ * @param options - The rows' offset, their count, their width, the epsilon, and the means' offset
+ * @returns The pass
+ *
+ * @example
+ * ```ts
+ * buildPoolPass(limits, state, gain, { source: residual, count: 12, width: 1024, epsilon, destination: logits }).program // 'pool'
+ * ```
+ */
+export function buildPoolPass(
+	limits: DeviceLimits,
+	state: PassBinding,
+	gain: number,
+	options: {
+		readonly source: number
+		readonly count: number
+		readonly width: number
+		readonly epsilon: number
+		readonly destination: number
+	},
+): PassDispatch {
+	const { source, count, width, epsilon, destination } = options
+	const [binding, offset] = buildPassBinding(1, gain, gain + 4 * width, limits)
+	return {
+		program: 'pool',
+		bindings: [state, binding],
+		groups: [1, 1, 1],
+		parameters: [source, count, width, offset / 4, readFloatBits(epsilon), destination],
+	}
+}
+
+/**
+ * Computes the byte offset of the rotary table in a pass plan's weights buffer: the first multiple of
+ * the device's alignment at or after the weights' bytes.
+ *
+ * @param input - The plan's input
+ * @returns The byte offset
+ *
+ * @example
+ * ```ts
+ * computePassTable(input) % input.limits.alignment // 0
+ * ```
+ */
+export function computePassTable(input: PassPlanInput): number {
+	const { architecture, weights, limit, limits } = input
+	return alignOffset(
+		weights.length - computeMemoryLayout(architecture, limit).weights,
+		limits.alignment,
+	)
+}
+
+/**
+ * Computes the rotary table a `rotate` pass reads: for each cache row and each pair of a head's
+ * rotary elements, the cosine and the sine of its angle, in single precision.
+ *
+ * @remarks
+ * Each pair takes its value of a text token's position as an attention mixer takes it: a pair whose
+ * `computeRotaryAxes` axis is the fourth turns by position 0, and every other pair by the row. The
+ * values are `computeRotaryTable`'s, each rounded once.
+ *
+ * @param architecture - The decoder's shape
+ * @param limit - The most cache rows one forward holds
+ * @returns `limit * rotary` values: row `r`'s pair `p` holds its cosine at `2 * (r * rotary / 2 + p)`
+ * and its sine after it
+ *
+ * @example
+ * ```ts
+ * computeRotaryImage(architecture, 128).length === 128 * architecture.rotary // true
+ * ```
+ */
+export function computeRotaryImage(
+	architecture: Architecture,
+	limit: number,
+): Float32Array<ArrayBuffer> {
+	const pairs = architecture.rotary / 2
+	const table = computeRotaryTable(architecture, limit)
+	const axes = computeRotaryAxes(architecture)
+	return Float32Array.from({ length: limit * architecture.rotary }, (_, at) => {
+		const index = Math.floor(at / 2)
+		const slot = Math.floor(index / pairs)
+		const pair = index - slot * pairs
+		const value = (axes[pair] ?? 3) === 3 ? 0 : slot
+		return table[2 * (value * pairs + pair) + (at % 2)] ?? 0
+	})
+}
+
+/**
+ * Repacks a run of `Q8_0` blocks into the layout a pass program reads: every block's 32 codes, block
+ * after block, then every block's half scale, in the run's own bytes.
+ *
+ * @remarks
+ * Bytes move unchanged, so the repacked run holds as many bytes as the run, and a row of `columns`
+ * codes starts on a 32-byte boundary of it.
+ *
+ * @param bytes - The run's blocks, 34 bytes each
+ * @returns A fresh array of the repacked bytes
+ *
+ * @example
+ * ```ts
+ * repackQ8_0Run(blocks).length === blocks.length // true
+ * ```
+ */
+export function repackQ8_0Run(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+	const { elements, bytes: size } = GGUF_BLOCKS.Q8_0
+	const blocks = Math.floor(bytes.length / size)
+	const codes = blocks * elements
+	return Uint8Array.from({ length: blocks * size }, (_, at) =>
+		at < codes
+			? (bytes[Math.floor(at / elements) * size + 2 + (at % elements)] ?? 0)
+			: (bytes[Math.floor((at - codes) / 2) * size + ((at - codes) % 2)] ?? 0),
+	)
+}
+
+/**
+ * Builds the bytes of a pass plan's weights buffer from the kernel memory's: its weights, each `Q8_0`
+ * run repacked by `repackQ8_0Run`, then the rotary table where the base runs an attention block.
+ *
+ * @remarks
+ * Every weight keeps its byte offset from the memory's `weights` byte, so a `WeightLayout` offset
+ * less that byte counts the buffer's bytes. The table, `computeRotaryImage`'s values, starts at
+ * `computePassTable`. The plan's state buffer starts as zeros, and the forward writes its token ids.
+ *
+ * @param memory - The kernel memory's bytes, its weights in place
+ * @param input - The plan's input
+ * @returns A fresh array of the buffer's bytes, as long as the plan's second buffer
+ *
+ * @example
+ * ```ts
+ * buildPassWeights(new Uint8Array(memory.buffer), input).length === planPasses(input).buffers[1] // true
+ * ```
+ */
+export function buildPassWeights(
+	memory: Uint8Array,
+	input: PassPlanInput,
+): Uint8Array<ArrayBuffer> {
+	const { architecture, weights, limit } = input
+	const { dimension, queries, head, width, delta } = architecture
+	const base = computeMemoryLayout(architecture, limit).weights
+	const table = computePassTable(input)
+	const attention = weights.blocks.some((block) => block.mixer === 'attention')
+	const image = attention ? computeRotaryImage(architecture, limit) : new Float32Array(0)
+	const inner = (delta?.values ?? 0) * (delta?.head ?? 0)
+	const runs: ReadonlyArray<readonly [run: MatrixLayout, columns: number]> = [
+		[weights.embedding, dimension],
+		...weights.blocks.flatMap((block): ReadonlyArray<readonly [MatrixLayout, number]> => [
+			...block.projection.map((run) => [run, dimension] as const),
+			[block.output, block.mixer === 'attention' ? queries * head : inner],
+			...block.gate.map((run) => [run, dimension] as const),
+			[block.down, width],
+		]),
+	]
+	const bytes = new Uint8Array(table + image.byteLength)
+	bytes.set(memory.subarray(base, weights.length))
+	for (const [run, columns] of runs) {
+		if (run.format !== 'Q8_0') continue
+		const size = (run.rows * columns * GGUF_BLOCKS.Q8_0.bytes) / GGUF_BLOCKS.Q8_0.elements
+		bytes.set(repackQ8_0Run(memory.subarray(run.offset, run.offset + size)), run.offset - base)
+	}
+	bytes.set(new Uint8Array(image.buffer), table)
+	return bytes
+}
+
+/**
+ * Picks the WGSL source and the entry point that run a pass.
+ *
+ * @remarks
+ * A `multiply` pass runs its format's `MULTIPLY_SOURCES` entry, `decode` below `PASS_DECODE`
+ * activation rows, its parameters' eighth member, and `tile` from there; an `embed` pass runs its
+ * format's `EMBED_SOURCES` entry; every other pass runs its program's `PASS_SOURCES` entry. Every
+ * entry but the multiply's is `main`. Thrown with the `ARGUMENT` code when a `multiply` or an
+ * `embed` pass names no format.
+ *
+ * @param dispatch - The pass
+ * @returns The source and the entry point's name
+ *
+ * @example
+ * ```ts
+ * resolvePassShader({ program: 'add', bindings, groups: [1, 1, 1], parameters: [0, 64, 64] })[1] // 'main'
+ * ```
+ */
+export function resolvePassShader(
+	dispatch: PassDispatch,
+): readonly [source: string, entry: string] {
+	const { program, format, parameters } = dispatch
+	if (program === 'multiply' || program === 'embed') {
+		if (format === undefined) {
+			throw new LearnError(`A ${program} pass names no weight format.`, {
+				code: 'ARGUMENT',
+				context: { program },
+			})
+		}
+		return program === 'multiply'
+			? [MULTIPLY_SOURCES[format], (parameters[7] ?? 0) < PASS_DECODE ? 'decode' : 'tile']
+			: [EMBED_SOURCES[format], 'main']
+	}
+	return [PASS_SOURCES[program], 'main']
+}
+
+/**
+ * Builds the passes of one attention block's mixer, as an `AttentionMixer` mixes: the attention
+ * normalization, the fused projection, each query head's gate, the query and key normalizations, the
+ * rotations, the key and value rows cached, the attention pass, the gated output, the output
+ * projection, and the residual sum.
+ *
+ * @remarks
+ * The gate and the query and key normalizations run where the family's `ARCHITECTURE_FAMILIES` entry
+ * names them. A gated family's query heads stay beside their gates, `2 * head` apart, where the CPU
+ * moves them together, so the device keeps the CPU's values in its own layout. Thrown with the
+ * `ARGUMENT` code when `layer` is no attention block of the weights.
+ *
+ * @param input - The plan's input
+ * @param layer - The block
+ * @returns The passes, in dispatch order
+ *
+ * @example
+ * ```ts
+ * buildAttentionPasses(input, 3).at(-1)?.program // 'add'
+ * ```
+ */
+export function buildAttentionPasses(input: PassPlanInput, layer: number): readonly PassDispatch[] {
+	const { architecture, weights, limit, limits, count, past } = input
+	const { family, dimension, queries, groups, head, rotary, epsilon } = architecture
+	const { gated, normed, interleaved } = ARCHITECTURE_FAMILIES[family]
+	const layout = computeMemoryLayout(architecture, limit)
+	const block = weights.blocks[layer]
+	const cache = layout.blocks[layer]
+	if (block?.mixer !== 'attention' || cache?.mixer !== 'attention') {
+		throw new LearnError(`Block ${layer} is no attention block of the weights.`, {
+			code: 'ARGUMENT',
+			context: { layer },
+		})
+	}
+	const base = layout.weights
+	const state: PassBinding = { buffer: 0, offset: 0, size: base }
+	const projection = computeProjection(architecture)
+	const width = queries * head
+	const span = groups * head
+	const keyed = (gated ? 2 : 1) * width
+	const pitch = (gated ? 2 : 1) * head
+	const projected = layout.activations + layout.projected
+	const residual = layout.activations + layout.residual
+	const normedRows = layout.activations + layout.normed
+	const attended = layout.activations + layout.attended
+	const gates = layout.activations + layout.gates
+	const table = computePassTable(input)
+	return [
+		buildNormalizePass(limits, state, block.attention - base, {
+			width: dimension,
+			epsilon,
+			count,
+			heads: 1,
+			source: { offset: residual, stride: dimension, pitch: dimension },
+			destination: { offset: normedRows, stride: dimension, pitch: dimension },
+		}),
+		...block.projection.flatMap((run, index) =>
+			buildMultiplyPasses(
+				limits,
+				state,
+				{ ...run, offset: run.offset - base },
+				{
+					columns: dimension,
+					count,
+					source: normedRows,
+					destination: {
+						offset:
+							projected +
+							block.projection.slice(0, index).reduce((sum, prior) => sum + prior.rows, 0),
+						stride: projection,
+					},
+				},
+			),
+		),
+		...(gated
+			? [
+					buildSigmoidPass(limits, state, {
+						count,
+						width,
+						source: { offset: projected + head, stride: projection, span: head, pitch: 2 * head },
+						destination: { offset: gates, stride: width },
+					}),
+				]
+			: []),
+		...(normed
+			? [
+					buildNormalizePass(limits, state, (block.query ?? 0) - base, {
+						width: head,
+						epsilon,
+						count,
+						heads: queries,
+						source: { offset: projected, stride: projection, pitch },
+						destination: { offset: projected, stride: projection, pitch },
+					}),
+					buildNormalizePass(limits, state, (block.key ?? 0) - base, {
+						width: head,
+						epsilon,
+						count,
+						heads: groups,
+						source: { offset: projected + keyed, stride: projection, pitch: head },
+						destination: { offset: projected + keyed, stride: projection, pitch: head },
+					}),
+				]
+			: []),
+		buildRotatePass(limits, state, table, {
+			base: projected,
+			stride: projection,
+			heads: queries,
+			pitch,
+			pairs: rotary / 2,
+			interleaved,
+			past,
+			count,
+		}),
+		buildRotatePass(limits, state, table, {
+			base: projected + keyed,
+			stride: projection,
+			heads: groups,
+			pitch: head,
+			pairs: rotary / 2,
+			interleaved,
+			past,
+			count,
+		}),
+		buildCopyPass(limits, state, {
+			count,
+			width: span,
+			source: { offset: projected + keyed, stride: projection },
+			destination: { offset: cache.keys + past * span, stride: span },
+		}),
+		buildCopyPass(limits, state, {
+			count,
+			width: span,
+			source: { offset: projected + keyed + span, stride: projection },
+			destination: { offset: cache.values + past * span, stride: span },
+		}),
+		buildAttendPass(limits, state, {
+			query: { offset: projected, stride: projection, pitch },
+			keys: cache.keys,
+			values: cache.values,
+			span,
+			destination: { offset: attended, stride: width },
+			past,
+			count,
+			heads: queries,
+			ratio: queries / groups,
+			width: head,
+		}),
+		...(gated
+			? [buildScalePass(limits, state, { base: attended, factors: gates, length: count * width })]
+			: []),
+		...buildMultiplyPasses(
+			limits,
+			state,
+			{ ...block.output, offset: block.output.offset - base },
+			{
+				columns: width,
+				count,
+				source: attended,
+				destination: { offset: normedRows, stride: dimension },
+			},
+		),
+		buildAddPass(limits, state, { base: residual, source: normedRows, length: count * dimension }),
+	]
+}
+
+/**
+ * Builds the passes of one gated delta block's mixer, as a `DeltaMixer` mixes: the delta
+ * normalization, the fused projection, the convolution, the unit query and key heads, the betas'
+ * sigmoids, the alphas' decays, the delta rule, the gated normalization beside each token's gate, the
+ * SwiGLU gate, the output projection, and the residual sum.
+ *
+ * @remarks
+ * A plan from cache row 0 starts the block's window and matrices from zeros, as a forward from
+ * position 0 clears them. Thrown with the `ARGUMENT` code when `layer` is no delta block of the
+ * weights.
+ *
+ * @param input - The plan's input
+ * @param layer - The block
+ * @returns The passes, in dispatch order
+ *
+ * @example
+ * ```ts
+ * buildDeltaPasses(input, 0).some((pass) => pass.program === 'recur') // true
+ * ```
+ */
+export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly PassDispatch[] {
+	const { architecture, weights, limit, limits, count, past } = input
+	const { dimension, epsilon, delta } = architecture
+	const layout = computeMemoryLayout(architecture, limit)
+	const block = weights.blocks[layer]
+	const cache = layout.blocks[layer]
+	if (delta === undefined || block?.mixer !== 'delta' || cache?.mixer !== 'delta') {
+		throw new LearnError(`Block ${layer} is no delta block of the weights.`, {
+			code: 'ARGUMENT',
+			context: { layer },
+		})
+	}
+	const { keys, values, head } = delta
+	const base = layout.weights
+	const state: PassBinding = { buffer: 0, offset: 0, size: base }
+	const stride = computeDeltaProjection(delta)
+	const channels = computeChannels(delta)
+	const inner = values * head
+	const projected = layout.activations + layout.projected
+	const residual = layout.activations + layout.residual
+	const normedRows = layout.activations + layout.normed
+	const gatedRows = layout.activations + layout.gated
+	const product = layout.activations + layout.product
+	const betas = projected + channels + inner
+	const outputs = { offset: gatedRows + inner, stride: 2 * inner, pitch: head }
+	const cold = past === 0
+	return [
+		buildNormalizePass(limits, state, block.delta - base, {
+			width: dimension,
+			epsilon,
+			count,
+			heads: 1,
+			source: { offset: residual, stride: dimension, pitch: dimension },
+			destination: { offset: normedRows, stride: dimension, pitch: dimension },
+		}),
+		...block.projection.flatMap((run, index) =>
+			buildMultiplyPasses(
+				limits,
+				state,
+				{ ...run, offset: run.offset - base },
+				{
+					columns: dimension,
+					count,
+					source: normedRows,
+					destination: {
+						offset:
+							projected +
+							block.projection.slice(0, index).reduce((sum, prior) => sum + prior.rows, 0),
+						stride,
+					},
+				},
+			),
+		),
+		buildConvolvePass(limits, state, block.taps - base, {
+			rows: projected,
+			stride,
+			window: cache.window,
+			count,
+			channels,
+			cold,
+		}),
+		buildUnitPass(limits, state, {
+			base: projected,
+			stride,
+			rows: 2 * keys,
+			width: head,
+			epsilon,
+			count,
+		}),
+		buildSigmoidPass(limits, state, {
+			count,
+			width: values,
+			source: { offset: betas, stride, span: values, pitch: 0 },
+			destination: { offset: betas, stride },
+		}),
+		buildDecayPass(
+			limits,
+			state,
+			{ bias: block.bias - base, factor: block.decay - base },
+			{ base: betas + values, stride, width: values, count },
+		),
+		buildRecurPass(limits, state, {
+			rows: projected,
+			cells: cache.matrix,
+			destination: { offset: outputs.offset, spacing: outputs.stride },
+			count,
+			keys,
+			values,
+			width: head,
+			stride,
+			cold,
+		}),
+		buildNormalizePass(limits, state, block.norm - base, {
+			width: head,
+			epsilon,
+			count,
+			heads: values,
+			source: outputs,
+			destination: outputs,
+		}),
+		buildCopyPass(limits, state, {
+			count,
+			width: inner,
+			source: { offset: projected + channels, stride },
+			destination: { offset: gatedRows, stride: 2 * inner },
+		}),
+		buildGatePass(limits, state, { source: gatedRows, destination: product, width: inner, count }),
+		...buildMultiplyPasses(
+			limits,
+			state,
+			{ ...block.output, offset: block.output.offset - base },
+			{
+				columns: inner,
+				count,
+				source: product,
+				destination: { offset: normedRows, stride: dimension },
+			},
+		),
+		buildAddPass(limits, state, { base: residual, source: normedRows, length: count * dimension }),
+	]
+}
+
+/**
+ * Builds the passes of one block's feed-forward half, as a forward runs it: the feed-forward
+ * normalization, the fused gate and up projection, the SwiGLU gate, the down projection, and the
+ * residual sum.
+ *
+ * @param input - The plan's input
+ * @param layer - The block
+ * @returns The passes, in dispatch order
+ *
+ * @example
+ * ```ts
+ * buildFeedPasses(input, 0)[0]?.program // 'normalize'
+ * ```
+ */
+export function buildFeedPasses(input: PassPlanInput, layer: number): readonly PassDispatch[] {
+	const { architecture, weights, limit, limits, count } = input
+	const { dimension, width, epsilon } = architecture
+	const layout = computeMemoryLayout(architecture, limit)
+	const block = weights.blocks[layer]
+	if (block === undefined) {
+		throw new LearnError(`Block ${layer} is no block of the weights.`, {
+			code: 'ARGUMENT',
+			context: { layer },
+		})
+	}
+	const base = layout.weights
+	const state: PassBinding = { buffer: 0, offset: 0, size: base }
+	const residual = layout.activations + layout.residual
+	const normedRows = layout.activations + layout.normed
+	const gatedRows = layout.activations + layout.gated
+	const product = layout.activations + layout.product
+	return [
+		buildNormalizePass(limits, state, block.feedforward - base, {
+			width: dimension,
+			epsilon,
+			count,
+			heads: 1,
+			source: { offset: residual, stride: dimension, pitch: dimension },
+			destination: { offset: normedRows, stride: dimension, pitch: dimension },
+		}),
+		...block.gate.flatMap((run, index) =>
+			buildMultiplyPasses(
+				limits,
+				state,
+				{ ...run, offset: run.offset - base },
+				{
+					columns: dimension,
+					count,
+					source: normedRows,
+					destination: {
+						offset:
+							gatedRows + block.gate.slice(0, index).reduce((sum, prior) => sum + prior.rows, 0),
+						stride: 2 * width,
+					},
+				},
+			),
+		),
+		buildGatePass(limits, state, { source: gatedRows, destination: product, width, count }),
+		...buildMultiplyPasses(
+			limits,
+			state,
+			{ ...block.down, offset: block.down.offset - base },
+			{
+				columns: width,
+				count,
+				source: product,
+				destination: { offset: normedRows, stride: dimension },
+			},
+		),
+		buildAddPass(limits, state, { base: residual, source: normedRows, length: count * dimension }),
+	]
+}
+
+/**
+ * Plans one graphics forward's passes: its two device buffers, the embedding rows, and the first
+ * `depth` blocks over `count` rows into cache rows `past` onward.
+ *
+ * @remarks
+ * Buffer 0 holds the state, the kernel memory's bytes before its weights, which every pass binds
+ * whole as its first binding; the forward writes each row's token id there, as a 32-bit unsigned
+ * integer, from the normed rows' first element. Buffer 1 holds `buildPassWeights`' bytes. The passes
+ * run the embedding rows, then each block's mixer, `buildAttentionPasses` or `buildDeltaPasses`, and
+ * its `buildFeedPasses`, so the block's output stands in the residual rows, as the CPU's forward
+ * leaves it. A readout's passes follow them. Thrown with the `ARGUMENT` code when `count` is no
+ * positive integer, `past` no non-negative one, their sum past the limit, or `depth` outside 0 to the
+ * blocks; and with the `DEVICE` code when a buffer passes the device's `buffer` limit, the state
+ * passes its `binding` limit, or a pass's binding or workgroups pass theirs.
+ *
+ * @param input - The shape, the weights, the limit, the device's limits, and the rows the forward runs
+ * @returns The plan
+ *
+ * @example
+ * ```ts
+ * const plan = planPasses({ architecture, weights, limit: 128, limits, count: 1, past: 12, depth: 24 })
+ * plan.passes[0]?.program // 'embed'
+ * ```
+ */
+export function planPasses(input: PassPlanInput): PassPlan {
+	const { architecture, weights, limit, limits, count, past, depth } = input
+	if (
+		!matchesCount(count, 1) ||
+		!matchesCount(past, 0) ||
+		past + count > limit ||
+		!matchesCount(depth, 0) ||
+		depth > weights.blocks.length
+	) {
+		throw new LearnError(
+			`A pass plan runs a positive count of rows after a past whose sum with it is at most the limit of ${limit}, through 0 to ${weights.blocks.length} blocks.`,
+			{ code: 'ARGUMENT', context: { count, past, limit, depth } },
+		)
+	}
+	const layout = computeMemoryLayout(architecture, limit)
+	const attention = weights.blocks.some((block) => block.mixer === 'attention')
+	const buffers = [
+		layout.weights,
+		computePassTable(input) + (attention ? 4 * limit * architecture.rotary : 0),
+	]
+	if (buffers.some((bytes) => bytes > limits.buffer) || layout.weights > limits.binding) {
+		throw new LearnError(
+			`A pass plan needs buffers of ${buffers.join(' and ')} bytes and a state binding of ${layout.weights}; the device admits ${limits.buffer} and ${limits.binding}.`,
+			{ code: 'DEVICE', context: { buffers, buffer: limits.buffer, binding: limits.binding } },
+		)
+	}
+	const state: PassBinding = { buffer: 0, offset: 0, size: layout.weights }
+	return {
+		buffers,
+		passes: [
+			...buildEmbedPasses(
+				limits,
+				state,
+				{ ...weights.embedding, offset: weights.embedding.offset - layout.weights },
+				{
+					columns: architecture.dimension,
+					ids: layout.activations + layout.normed,
+					destination: layout.activations + layout.residual,
+					count,
+				},
+			),
+			...weights.blocks
+				.slice(0, depth)
+				.flatMap((block, layer) => [
+					...(block.mixer === 'attention'
+						? buildAttentionPasses(input, layer)
+						: buildDeltaPasses(input, layer)),
+					...buildFeedPasses(input, layer),
+				]),
+		],
+	}
 }
