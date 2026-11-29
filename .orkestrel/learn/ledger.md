@@ -17,7 +17,7 @@
 | 2026-11-28 | `s1-large`: load and digest files past 2 GiB, a host-free SHA-256 by the Orchestrator's ruling, reads in pieces, and `ROADMAP.md` item 8; accepted, the 4B file loads in 22.9 s with its digest equal to the blob's (the SHA-256 19.7 s against `node:crypto`'s 4.5 s) | `opus` (Opus 5.5) | lands with batch A (`plan.md` § State) |
 | 2026-11-28 | `s1-backbone`: image rows, three-axis positions, per-row results, and the delta-state rollback | `opus` (Opus 5.5) | running |
 | 2026-11-28 | `s1-formats`: the renderer mirror, the parser, the provider's admission, and the presence penalty | `opus` (Opus 5.5) | running |
-| 2026-11-28 | `s1-png`: PNG decoding, a host-free inflate, the size rule, the resize, and the normalization | `opus` (Opus 5.5) | running |
+| 2026-11-28 | `s1-png`: PNG decoding, a host-free inflate, the size rule, the resize, and the normalization; accepted, every `stb_image` variant with Adam7 and CgBI, 147, 81, and 88 cases on `src:core`, `src:server`, and `src:browser`, the size table matched; a 640 × 480 PNG decodes in about 53 ms | `opus` (Opus 5.5) | lands with batch A |
 | 2026-11-28 | `s1-encoder`: the projector reader and the vision forward in their own memory and executor | `opus` (Opus 5.5) | running |
 | 2026-11-28 | `s1-kformats`: tiny files for the K formats the 4B file lacks; bit-equal to the reference on both hosts, the flipped scale caught | `builder` (Sonnet 5.5) | `4530b6d` |
 | 2026-11-28 | User: "Download a few public test images, I don't want another npm package for something like that"; no JPEG encoder | `user` | `designs/qwen35-finish.md` § 6 |
