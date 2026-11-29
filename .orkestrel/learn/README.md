@@ -1,10 +1,10 @@
 # learn campaign folder
 
-The live campaign is `ROADMAP.md` item 4's second chunk, Qwen3.5's 2B and 4B files, waiting for the user's word. Item 4's first chunk, Qwen3.5-0.8B, closed on 2026-11-26; item 3, compressed GGUF files, on 2026-11-22; and item 2, text generation on the Llama family, on 2026-11-21. The folder stays until learn and train are finished and published (`tenets.md`).
+The live campaign is `ROADMAP.md` item 4's second chunk, Qwen3.5's 2B and 4B files, waiting for the user's word; `plan.md` § Sequence holds the road from there to a finished, publishable pair. Item 4's first chunk, Qwen3.5-0.8B, closed on 2026-11-26; item 3, compressed GGUF files, on 2026-11-22; and item 2, text generation on the Llama family, on 2026-11-21. The folder stays until learn and train are finished and published (`tenets.md`).
 
 | File | Holds |
 | --- | --- |
-| `plan.md` | item 4's second chunk's holding plan: the goal, exit criterion, repositories, governing skills, the units carried from the first chunk, open design questions, stops, deferrals, practices, and § State |
+| `plan.md` | item 4's second chunk's holding plan: the goal, exit criterion, repositories, governing skills, the units carried from the first chunk, open design questions, § Sequence to completion, the user's open decisions, stops, deferrals, practices, and § State |
 | `ledger.md` | one row per dispatched unit and per user ruling, from item 4's first chunk's close on |
 | `tenets.md` | the user's standing directives, which every `ROADMAP.md` item holds |
 | `research/compressed.md` | the compressed GGUF formats Ollama's files use, their block layouts, llama.cpp's quantized multiply, and the quantizers Ollama 0.40.16 runs, read for `ROADMAP.md` item 3 and used by item 4 |
@@ -20,7 +20,7 @@ The live campaign is `ROADMAP.md` item 4's second chunk, Qwen3.5's 2B and 4B fil
 
 Items 2's, 3's, and 4's first-chunk debriefs are `.orkestrel/debrief.md`, beside this folder, until their scaffold rows land. Item 3's closed plan and ledger are in git at the tag `item-3-closed`, and item 4's first chunk's at `item-4-first-chunk-closed`.
 
-Read `tenets.md`, then `plan.md` § State, then § Carried from the first chunk.
+Read `tenets.md`, then `plan.md` § State, then § Sequence and its first open chunk, then § Carried from the first chunk.
 
 ## Ids
 

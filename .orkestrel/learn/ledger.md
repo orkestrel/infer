@@ -3,3 +3,5 @@
 | Date | Unit | Role | Carrier |
 | --- | --- | --- | --- |
 | 2026-11-26 | User: stop after item 4's first chunk closes; the second chunk waits | `user` | `plan.md` § State |
+| 2026-11-28 | User: delete lane B's page and the four leftover probe folders; clean up, realign the plan, and set the goals to completion | `user` | `2d6921a`; `plan.md` § Sequence |
+| 2026-11-28 | `cpl-fable`: the plan to completion, 13 chunks, four decisions for the user | `planner` (Fable 5.2) | `plan.md` § Sequence, § Open decisions |
