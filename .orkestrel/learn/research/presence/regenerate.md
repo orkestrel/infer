@@ -33,7 +33,33 @@ The set's digests (SHA-256), which `STUDY_QWEN35_PRESENCE_SEALS` in `tests/setup
 `b734c5e6fd96904bdbc3422aa6f7f0518f451a6ed6064137660191952f37f06b`, and files
 `2523b855d9ca1d3156c2194845c83481f3185ce9b5924fc0424472a15440fd13`.
 
+## The recording, the replay, and the control from Ollama
+
+`s1-pen`'s brief 2, on 2026-11-29, recorded the set and read its counts from Ollama alone. Copy
+`record/recordPresence.test.ts` back to `tmp/probes/s1-sets/`, beside `serve.ts`, and the rest to
+`tmp/probes/s1-pen/`.
+
+| File | Did |
+| --- | --- |
+| `copy.ts` | Wrote the recorder's copy, adding the `presence` seal to its `SEALS` map |
+| `record/recordPresence.test.ts` | Recorded the 38 rows on the `qwen35` profile's daemon on port 11453, and summarized them |
+| `replay.test.ts` | Rendered `tests/service/fixtures/presence.json` (SHA-256 `266852ce6d9b5002cdcf3a1d4a1c703f688d022bc9e81c3773ec91e823781aa4`, 2,798,301 bytes) and proved it equal to all 38 sealed results |
+| `count.test.ts` | Read the sealed `decisive`, `floor`, and `unpenalized` rules from the replay alone, under three readings of `presence-012` |
+| `counts.json` | Its output: 1,470 decisive positions on the main rows, 1,445 of them unmoved (98.30%), no reserve row joined |
+| `gap.test.ts` | Compared each row's entry bytes with its response |
+| `unmapped.test.ts` | Listed the entries that map to no single id: one, at `presence-012` position 65 |
+
 Each file's SHA-256 as copied:
+
+- `copy.ts`: `24e9deb1f17cc6a248b159a01e35f52bef9ef972c78e4ddde026b7123345ebfb`
+- `count.test.ts`: `48e5ce4ec5686fd9ab0282625c59a9a193637b67c3598e6f164d83e961f25a8e`
+- `counts.json`: `c2bb1f9bf89e1d029c4c54506decd1997250d0e86a5d733a8c96832604330bc9`
+- `gap.test.ts`: `9763c207a9421ea0e2b4b9833dfae6446a058bd0715e446b61dfee0e465ac00b`
+- `record/recordPresence.test.ts`: `cf777b11dc6b52f403af707c14655ce612ce9045b94433c1f13f77d756c8a97e`
+- `replay.test.ts`: `ef14471be174721c0aa9d2a05bfed4905f0a152b032324a29fdf6456f72609fa`, formatted after it last ran
+- `unmapped.test.ts`: `65e45b74f8eb32792f374a7ef87b627b23673c0876c039666460895a6f9f80b7`
+
+The sealing files, by SHA-256 as copied:
 
 - `generate.test.ts`: `6fbc4de1247b9e57783937b9e8fa326b2455efcd8925784c782def425f0e7e2d`
 - `held.ts`: `45355884333798adf8a611cf4ed3ceaac91ab1194bcf8626f9e361898d383e02`
