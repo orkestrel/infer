@@ -1,0 +1,39 @@
+{
+	"file": {
+		"digest": "a9d0a3e1d8c91732a3812becd31f8d4a8ff57414903f226306069f0437e2ac50",
+		"stamp": {
+			"size": 2648593216,
+			"modified": 1795919827620.1785
+		}
+	},
+	"reference": {
+		"digest": "bb5b8b1308515427ca45544a46ec828f7a5472a505f2e8c9e60f26ce665a4a4d",
+		"stamp": {
+			"size": 8666611968,
+			"modified": 1795942341069.084
+		}
+	},
+	"probes": [
+		{
+			"name": "rule.ts",
+			"probe": "1d907f1816f49222ba14ab22703010c3b61668abc1aa6f2d4d105c60b8fabccd",
+			"committed": "1d907f1816f49222ba14ab22703010c3b61668abc1aa6f2d4d105c60b8fabccd"
+		},
+		{
+			"name": "faults.ts",
+			"probe": "e5b07f77d0f231c21494a26a143ea91e795fa733b9d308b3a390aea20de7b86d",
+			"committed": "e5b07f77d0f231c21494a26a143ea91e795fa733b9d308b3a390aea20de7b86d"
+		},
+		{
+			"name": "files.ts",
+			"probe": "e78b67d197985189097cc9913aabfed1ef1a1ca10b04cca480c1063a42edfdbc",
+			"committed": "e78b67d197985189097cc9913aabfed1ef1a1ca10b04cca480c1063a42edfdbc"
+		},
+		{
+			"name": "blocks.ts",
+			"probe": "99ae897b9e364f9cb26bae602e50b9248351ec58e8ea58e06c4e862dc2f661e6",
+			"committed": "99ae897b9e364f9cb26bae602e50b9248351ec58e8ea58e06c4e862dc2f661e6"
+		}
+	],
+	"gate": true
+}

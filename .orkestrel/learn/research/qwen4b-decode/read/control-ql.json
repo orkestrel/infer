@@ -1,0 +1,73 @@
+{
+	"fault": "ql",
+	"block": 46098,
+	"tensor": "blk.0.ffn_down.weight",
+	"format": "Q6_K",
+	"dimensions": [
+		9216,
+		2560
+	],
+	"blocks": 92160,
+	"change": {
+		"count": 122,
+		"first": 9680580,
+		"last": 9680707
+	},
+	"clean": {
+		"elements": 23592960,
+		"checked": 23592960,
+		"zero": 0,
+		"uneven": 0,
+		"ends": 518,
+		"failed": 0,
+		"blocks": [],
+		"ratio": 0.99609375,
+		"strays": 0
+	},
+	"planted": {
+		"elements": 23592960,
+		"checked": 23592960,
+		"zero": 0,
+		"uneven": 0,
+		"ends": 518,
+		"failed": 243,
+		"blocks": [
+			46098
+		],
+		"ratio": 28.153056861906798,
+		"strays": 0
+	},
+	"row": 1280,
+	"kernel": {
+		"honest": {
+			"kernel": 0.8296509981155396,
+			"decoded": 0.8296509726886411,
+			"bound": 0.00012305028266221328,
+			"exact": true,
+			"passed": true
+		},
+		"planted": {
+			"kernel": 0.8548595905303955,
+			"decoded": 0.8548594787603072,
+			"bound": 0.00012293848302140026,
+			"exact": false,
+			"passed": true
+		},
+		"control": {
+			"kernel": 0.8296509981155396,
+			"decoded": 0.8548594787603072,
+			"bound": 0.00012293848302140026,
+			"exact": false,
+			"passed": false
+		}
+	},
+	"seconds": 3.358816200000001,
+	"host": {
+		"cpus": 16,
+		"total": 137153998848,
+		"free": 113474576384,
+		"processes": 376,
+		"node": 33,
+		"conhost": 44
+	}
+}
