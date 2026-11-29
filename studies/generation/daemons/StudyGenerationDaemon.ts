@@ -5,9 +5,9 @@ import type {
 	OllamaModel,
 } from '@orkestrel/ollama/server'
 import type {
+	StudyGenerationAssembly,
 	StudyGenerationDaemonOptions,
 	StudyGenerationModel,
-	StudyGenerationSource,
 } from '../types.js'
 import { isArray, isRecord, isString, parseJSON } from '@orkestrel/contract'
 import {
@@ -21,8 +21,7 @@ import { isExited, killTree } from '@orkestrel/process/server'
 import { StudyError } from '@orkestrel/study'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
+import { existsSync, mkdirSync, openAsBlob, readFileSync, realpathSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import {
@@ -33,6 +32,7 @@ import {
 } from '../constants.js'
 import {
 	awaitStudyExit,
+	computeStudyFileDigest,
 	extractStudyGenerationPlacement,
 	matchesStudyGenerationPlacement,
 } from '../helpers.js'
@@ -41,12 +41,15 @@ import {
  * Prepares a dedicated, CPU-only Ollama store and serves its models on a dedicated loopback port.
  * @remarks
  * `prepare` creates the store, starts a short-lived `ollama serve` over it, uploads each GGUF file
- * as the blob its SHA-256 names, creates a model from it whose template is the raw prompt, reads the
- * model's inventory digest, and stops that daemon by its recorded process tree. `start` runs the
- * installed `OllamaDaemon` over the store with `CUDA_VISIBLE_DEVICES` and `GGML_VK_VISIBLE_DEVICES`
- * set to `-1`, loads each model with a one-token reply, and refuses unless `/api/ps` reports every
- * loaded model at `size_vram` 0; `stop` stops that daemon by its process tree. The origin must be a
- * dedicated loopback origin on a port other than 11434. On Windows the preparation daemon's tree
+ * (a model file, and its projector and draft where it has them) as the blob its SHA-256 names,
+ * creates a model from them, reads the model's inventory digest, and stops that daemon by its
+ * recorded process tree. Each file is read from disk as it is sent, so a file past 2 GiB loads. The
+ * model's template is the raw prompt, and it takes the source's renderer and parser where the source
+ * names them. `start` runs the installed `OllamaDaemon` over the store with `CUDA_VISIBLE_DEVICES`
+ * and `GGML_VK_VISIBLE_DEVICES` set to `-1`, loads each model with a one-token reply, and refuses
+ * unless `/api/ps` reports every loaded model at `size_vram` 0; `stop` stops that daemon by its
+ * process tree. The origin must be a dedicated loopback origin on a port other than 11434. On
+ * Windows the preparation daemon's tree
  * ends through `killTree`, because a Windows child runs no signal handler; elsewhere it receives
  * `SIGTERM`. `STUDY_GENERATION_TERMINATION` bounds that stop, the wait for the exit included.
  *
@@ -77,14 +80,14 @@ export class StudyGenerationDaemon {
 		this.#options = options
 	}
 
-	/** Creates the store and, in it, one model from each GGUF file, through a short-lived dedicated daemon stopped by its process tree.
-	 * @param sources - Each model's name and GGUF file.
-	 * @returns Each model's name, inventory digest, and blob digest, in order.
-	 * @throws StudyError - Thrown with code `CONFIG` while the serving daemon runs, `FAULT` when the preparation daemon exits or a request fails, `DEADLINE` when it does not listen in time, its signal is already aborted, or its process tree outlives `STUDY_GENERATION_TERMINATION` after its stop, and `CUSTODY` when the store lacks a model's blob.
+	/** Creates the store and, in it, one model from each source's files, through a short-lived dedicated daemon stopped by its process tree.
+	 * @param sources - Each model's name and GGUF file, with its projector, draft, renderer, and parser where it has them.
+	 * @returns Each model's name, inventory digest, and the blob digest of its `file`, in order.
+	 * @throws StudyError - Thrown with code `CONFIG` while the serving daemon runs or when a projector has its model file's name, `FAULT` when the preparation daemon exits or a request fails, `DEADLINE` when it does not listen in time, its signal is already aborted, or its process tree outlives `STUDY_GENERATION_TERMINATION` after its stop, and `CUSTODY` when the store lacks a model's blob.
 	 * @example (await daemon.prepare([{ name: 'learn-smollm2:135m-instruct', file }]))[0].blob // the file's SHA-256
 	 */
 	async prepare(
-		sources: readonly StudyGenerationSource[],
+		sources: readonly StudyGenerationAssembly[],
 	): Promise<readonly StudyGenerationModel[]> {
 		if (this.#daemon !== undefined)
 			throw new StudyError('CONFIG', 'The serving daemon holds the port; stop it first')
@@ -222,15 +225,29 @@ export class StudyGenerationDaemon {
 		})
 	}
 
-	// Uploads one GGUF file as its blob, creates its model, and reads the model's inventory digest.
-	async #create(source: StudyGenerationSource, store: string): Promise<StudyGenerationModel> {
-		const bytes = await readFile(resolve(source.file))
-		const blob = createHash('sha256').update(bytes).digest('hex')
-		await this.#send(`/api/blobs/sha256:${blob}`, new Blob([bytes]))
+	// Uploads each of the model's files as its blob, creates the model, and reads its inventory digest.
+	async #create(source: StudyGenerationAssembly, store: string): Promise<StudyGenerationModel> {
+		const { file, projector, draft, renderer, parser } = source
+		// Ollama's `files` member is keyed by file name, so one shared name would drop a file.
+		if (projector !== undefined && basename(projector) === basename(file))
+			throw new StudyError(
+				'CONFIG',
+				`The projector of ${source.name} has the model file's name, ${basename(file)}; rename one`,
+			)
+		const blob = await this.#upload(file)
+		const projected =
+			projector === undefined
+				? undefined
+				: { [basename(projector)]: `sha256:${await this.#upload(projector)}` }
+		const drafted =
+			draft === undefined ? undefined : { [basename(draft)]: `sha256:${await this.#upload(draft)}` }
 		await this.#request('/api/create', {
 			model: source.name,
-			files: { [basename(source.file)]: `sha256:${blob}` },
+			files: { [basename(file)]: `sha256:${blob}`, ...projected },
+			...(drafted === undefined ? {} : { draft_files: drafted }),
 			template: STUDY_GENERATION_TEMPLATE,
+			...(renderer === undefined ? {} : { renderer }),
+			...(parser === undefined ? {} : { parser }),
 			stream: false,
 		})
 		if (!existsSync(join(store, 'blobs', `sha256-${blob}`)))
@@ -242,6 +259,14 @@ export class StudyGenerationDaemon {
 		if (entry === undefined || !isString(entry.digest))
 			throw new StudyError('FAULT', `The store lists no digest for ${source.name}`)
 		return { name: source.name, digest: entry.digest, blob }
+	}
+
+	// Uploads a file as the blob its SHA-256 names, read from disk as it is sent; returns the digest.
+	async #upload(file: string): Promise<string> {
+		const path = resolve(file)
+		const digest = await computeStudyFileDigest(path)
+		await this.#send(`/api/blobs/sha256:${digest}`, await openAsBlob(path))
+		return digest
 	}
 
 	// Sends a JSON request, or a GET with no body, and returns its parsed reply.

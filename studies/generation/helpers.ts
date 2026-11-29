@@ -51,9 +51,10 @@ import {
 import { StudyError, isStudyError, parseStudyRubric } from '@orkestrel/study'
 import { collectStudyEvidence, readStudyResult } from '@orkestrel/study/server'
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { createReadStream, readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
+import { pipeline } from 'node:stream/promises'
 import {
 	STUDY_AGREEMENT_ALTERNATIVES,
 	STUDY_AGREEMENT_ARMS,
@@ -999,6 +1000,19 @@ export function awaitStudyExit(
 			done()
 		})
 	})
+}
+
+/**
+ * Computes a file's SHA-256, reading the file in pieces, so a file of any size is read.
+ * @param path - The file's path, resolved against the working directory.
+ * @returns The digest, as lowercase hexadecimal.
+ * @throws Thrown when the file cannot be read, with the system's error code.
+ * @example await computeStudyFileDigest('tmp/ref/qwen35/model.gguf') // the file's 64 hexadecimal characters
+ */
+export async function computeStudyFileDigest(path: string): Promise<string> {
+	const hash = createHash('sha256')
+	await pipeline(createReadStream(path), hash)
+	return hash.digest('hex')
 }
 
 /**

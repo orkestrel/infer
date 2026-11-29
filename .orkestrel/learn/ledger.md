@@ -12,8 +12,13 @@
 | 2026-11-28 | `s1-seal`: the 4B file's priced trial and sealed set, to `SEALED-READY` | `builder` (Sonnet 5.5) | `91b796f` |
 | 2026-11-28 | `s1-record`: Ollama's recording of the sealed 4B set, and its floor: 40 of 40 sealed, 641 decisive positions on the 30 main prompts, no reserve drawn, `size_vram` 0 throughout, 952.8 s of lane time | `builder` (Sonnet 5.5) | results under the ignored `tmp/studies/qwen4b/` |
 | 2026-11-28 | `s1-agree4b`: learn's reading of the 4B set; stopped, learn cannot load a file past 2 GiB, the replay landed | `builder` (Sonnet 5.5) | `00a12d2` |
-| 2026-11-28 | `s1-daemon`: the daemon's projector, draft, renderer, and parser; the 2 GiB upload; the 0.8B downloads; the absence-wait fix | `builder` (Sonnet 5.5) | running |
+| 2026-11-28 | `s1-daemon`: the daemon's projector, draft, renderer, and parser; the 2 GiB upload; the 0.8B downloads; the absence-wait fix | `builder` (Sonnet 5.5) | this commit |
 | 2026-11-28 | `s1-large`: load and digest files past 2 GiB, a host-free SHA-256 by the Orchestrator's ruling, reads in pieces, and `ROADMAP.md` item 8 | `opus` (Opus 5.5) | running |
+| 2026-11-28 | `s1-backbone`: image rows, three-axis positions, per-row results, and the delta-state rollback | `opus` (Opus 5.5) | running |
+| 2026-11-28 | `s1-formats`: the renderer mirror, the parser, the provider's admission, and the presence penalty | `opus` (Opus 5.5) | running |
+| 2026-11-28 | `s1-png`: PNG decoding, a host-free inflate, the size rule, the resize, and the normalization | `opus` (Opus 5.5) | running |
+| 2026-11-28 | `s1-encoder`: the projector reader and the vision forward in their own memory and executor | `opus` (Opus 5.5) | running |
+| 2026-11-28 | `s1-kformats`: tiny files for the K formats the 4B file lacks | `builder` (Sonnet 5.5) | running |
 | 2026-11-28 | `s1-absorb`: chat formats, the multi-token-prediction head, and the vision tower from Ollama 0.40.19 and llama.cpp | `researcher` (Sonnet 5.5) | `research/qwen-finish.md` |
 | 2026-11-28 | `s1-fable`: review of step 1's design, 18 changes and one decision for the user (the JPEG fixtures' source) | `planner` (Fable 5.2) | `designs/qwen35-finish.md` |
 | 2026-11-28 | `s1-types`: step 1's types, seams, and name table; two seams ruled (`generate` takes image rows in `s1-draft`; images through the provider in `s1-imagechat`) | `opus` (Opus 5.5) | this commit |

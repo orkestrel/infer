@@ -363,6 +363,19 @@ export interface StudyGenerationSource {
 }
 
 /**
+ * Names what a dedicated store creates a model from: its GGUF file, and optionally its projector, its draft, and the renderer and parser Ollama runs it with.
+ * @remarks
+ * `projector` and `draft` are GGUF files; the create request names the projector in Ollama's `files` member beside `file`, and the draft in its `draft_files` member. `renderer` and `parser` mirror the Ollama create request's members of those names. A member left out is left out of the request.
+ * @example const assembly: StudyGenerationAssembly = { name: 'learn-qwen3.5:0.8b', file: 'tmp/ref/qwen35/model.gguf', projector: 'tmp/ref/qwen35/projector.gguf', draft: 'tmp/ref/qwen35/draft.gguf', renderer: 'qwen3.5', parser: 'qwen3.5' }
+ */
+export interface StudyGenerationAssembly extends StudyGenerationSource {
+	readonly projector?: string
+	readonly draft?: string
+	readonly renderer?: string
+	readonly parser?: string
+}
+
+/**
  * Holds one model a dedicated store holds: its name, its inventory digest, and the SHA-256 of the GGUF file it loads, which names that file's blob.
  * @example const model: StudyGenerationModel = { name: 'learn-smollm2:135m-instruct', digest: 'a'.repeat(64), blob: 'b'.repeat(64) }
  */
