@@ -7,7 +7,10 @@ the brief asks for. Brief 1's `outcomes.md` stands unchanged.
 
 **The Orchestrator's amendment, before any result** (2026-11-29): the faster kernel's product is held
 to the same bound formula at its own longest rounding path, `γ(43) × M` for the vector entry and
-`γ(65) × M` for the tiled entry, and its ratio to brief 1's `γ(40) × M` is reported beside it. The
+`γ(63) × M` for the tiled entry, and its ratio to brief 1's `γ(40) × M` is reported beside it. (Corrected
+the same day, still before any result: the amendment first read `γ(65)`, which counted the tiled
+entry's two exact additions onto a zero start as roundings; counted as the vector entry's 43 is,
+the tiled entry's longest path is 32 within a block and 31 joining blocks, 63.) The
 brief's "the same bound" means the same formula, which the kernel arm's rule writes at the
 summation's own depth; holding a deeper summation to a shallower depth's bound would fail a correct
 kernel. A row past its own entry's bound fails the precondition.
