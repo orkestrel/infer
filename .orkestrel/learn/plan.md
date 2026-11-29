@@ -45,7 +45,7 @@ The first chunk's debrief (`.orkestrel/debrief.md`, D67–D97) carried these int
 ## Open design questions
 
 Step 2's open questions:
-- **The pool's promised features** (`designs/both-hosts.md` § 6, decision 1): several cache slots, chunked prefill, and context shift. The user's, as one priced table once `s2-baseline`'s pool ticket reads; it gates no unit.
+- **The pool's promised features, ruled** (`designs/both-hosts.md` § 6, decision 1; the user, 2026-11-29: "I would agree with your recommendation for option c but make sure we are not missing anything important, at least move it to an appropriate step"): `s2-pool` builds several cache slots over one base's weights, each keyed to its conversation, the pool's backbones each on its own calling thread; chunked prefill and context shift, on both families, move to step 2's `s2-context`, off by default, so none is left past publication. Step 2's other deferrals each keep a step or a trigger that can fire before publication (design § 6).
 - **The launch switch's home:** `--force_high_performance_gpu` gives Playwright's Chromium the NVIDIA card (`research/step2-probes/README.md`); `s2-harness` rules whether learn's own config carries it or `configs/browsers.ts` needs a scaffold change.
 - **The device kernel's speed:** the first `Q8_0` kernel trailed the 15 WebAssembly workers; `s2-unpack`'s brief 2 reads a faster one before `s2-wgsl` builds.
 

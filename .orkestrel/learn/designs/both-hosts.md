@@ -255,7 +255,8 @@ tickets queue one at a time, after step 1's closing gate leaves the lane.
 | `s2-encoder` | `opus` | `s2-tile`'s pass promoted into the encoder | 1.5 | `s2-types`, `s2-tile` | 8 |
 | `s2-serve` | `builder` | the range handler | 1 | `s2-types` | 10 |
 | `s2-cache` | `opus` | the cached source and the progress events | 2 | `s2-types`, `s2-store` | 11, 12 |
-| `s2-pool` | `opus` | the pool's own types and the pool of backbones on provider and judge, after `s2-baseline`'s pool ticket reads whether two backbones on one calling thread run side by side | 1.5 | `s2-types`, `s2-baseline` | 13 |
+| `s2-pool` | `opus` | the pool's own types and the pool of backbones on provider and judge, each backbone on its own calling thread, and option C's cache slots over one base's weights, keyed to their conversations (decision 1) | 3, unmeasured | `s2-types`, `s2-baseline`, `s2-cpu-speed` | 13 |
+| `s2-context` | `opus` | chunked prefill, gated on `HYBRID_MEMORY_DIGEST`, and context shift on both families, off by default: Llama's oldest rows dropped against llama.cpp's shift, Qwen3.5's conversation cut and prefilled again against a cold prefill of the kept tokens (decision 1) | 2 to 3, unmeasured | `s2-pool` | 13 in part |
 | `s2-rounding` | `opus` | the fidelity reading as a tracked test, the AVX2 verdict, the zero-byte reader | 1.5 | `s2-yield` | 15 to 17 |
 | `s2-cpu-speed` | `opus` | the one tuning unit: the draft's prompt in one forward, and only the candidates `s2-baseline` ranks, each confirmed by a probe on both arms; runs beside `s2-wgsl` (F2) | 2 to 3 | `s2-forward`, `s2-baseline` | 5 to 7 |
 | `s2-gpu` | `opus` | the graphics half of the seam, against the tuned seam (F2), its files under `src/browser` alone; tiny files, then 0.8B on the control subset, the file brought into the page by range through `s2-serve`'s handler, its route named in the brief (F6) | 2.75 | `s2-cpu-speed`, `s2-wgsl`, `s2-serve` | 3, 9 (graphics) |
@@ -313,7 +314,7 @@ tickets queue one at a time, after step 1's closing gate leaves the lane.
 | The draft block on the graphics path | Claim 6 holds and a page consumer passes a drafter |
 | The 4B file on the graphics path | A defect only the 4B file shows |
 | Bit equality on the graphics path | A consumer claims it |
-| Shared weights across pooled backbones | Pooled memory passes the host's |
+| Shared weights across pooled backbones on separate threads | Pooled memory passes the host's; option C's slots already share one base's weights within a backbone |
 | A judge relay | `@orkestrel/agent` ships one. Until then a decision can't be handed from page to server in step 2, against `ROADMAP.md` item 5's "the work"; the guide records it as a limit (F5) |
 | Arithmetic `log1p`, `cos`, and `sin` | Their other two triggers (R5) |
 | Train's backward kernels | Train item 3's design (step 4) |
@@ -339,6 +340,18 @@ tickets queue one at a time, after step 1's closing gate leaves the lane.
    threads give 1.18 and 1.35 times one backbone's throughput. Put to the user the same day, with a
    middle option: several cache slots over one base's weights, each keyed to its conversation, built
    in step 2, with chunked prefill and context shift deferred as in the first column.
+
+   **The user's ruling** (2026-11-29): "I would agree with your recommendation for option c but make
+   sure we are not missing anything important, at least move it to an appropriate step." So:
+   - **`s2-pool` builds option C:** several cache slots over one base's weights, each keyed to its
+     conversation, so a conversation's next turn reuses its own slot; the pool's backbones each run
+     on their own calling thread, since `s2-baseline` read a gain only then.
+   - **Chunked prefill and context shift move to step 2's `s2-context`,** not past publication: both
+     touch the backbone step 2 already reshapes. Context shift covers both families: Llama drops its
+     oldest key and value rows; Qwen3.5, whose delta state can't drop old rows, cuts the conversation
+     and prefills the kept part again, at that recompute's cost. Both stay off by default, as
+     llama.cpp's server leaves them, and each is checked against a reference: llama.cpp's shift on
+     the same file for Llama, and a cold prefill of the kept tokens for Qwen3.5.
 2. **Only if `s2-adapter` finds a fallback adapter alone:** read claim 4 on another host, or record
    it as unread before publication.
 3. **Only if a CPU bar still misses after the tuning unit:** the user's ruling (`ROADMAP.md`).
