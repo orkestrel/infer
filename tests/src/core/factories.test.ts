@@ -1,4 +1,4 @@
-import type { EncoderInput, GGUFHeader, GGUFValue } from '@src/core'
+import type { EncoderInput, ForwardOptions, GGUFHeader, GGUFValue } from '@src/core'
 import {
 	buildGGUF,
 	buildHeadGGUF,
@@ -11,6 +11,7 @@ import {
 	createDrafter,
 	createEncoder,
 	createHead,
+	createKernelForward,
 	createLearnJudge,
 	createLearnProvider,
 	createSampler,
@@ -34,7 +35,13 @@ import {
 	THREAD_STATUS_SLOTS,
 	ThreadExecutor,
 } from '@src/core'
-import { captureError, requireValue, waitForAbort, waitForDelay } from '@orkestrel/test'
+import {
+	captureError,
+	createRecorder,
+	requireValue,
+	waitForAbort,
+	waitForDelay,
+} from '@orkestrel/test'
 import { MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
@@ -42,8 +49,12 @@ import {
 	buildTinyDrafterFile,
 	createRecordingExecutor,
 	buildTinyHybridBase,
+	buildTinyWeights,
 	computeHybridLogits,
+	computeReferenceLogits,
 	computeRelativeError,
+	createBackboneOptions,
+	createRoundlessForward,
 	TINY_HYBRID_ARCHITECTURE,
 	TINY_HYBRID_LIMIT,
 	buildLayeredBase,
@@ -418,6 +429,68 @@ describe('createBackbone', () => {
 		await expect(createBackbone(new MemorySource(BASE), { executor })).rejects.toMatchObject({
 			code: 'DESTROYED',
 		})
+	})
+
+	it('creates the forward through its forward function over the started context and the weights, passing the signal, and runs every call through it', async () => {
+		const base = buildTinyHybridBase()
+		const executor = new SerialExecutor()
+		const controller = new AbortController()
+		const created = createRecorder<readonly [ForwardOptions, AbortSignal | undefined]>()
+		const backbone = await createBackbone(new MemorySource(base), {
+			executor,
+			strict: true,
+			limit: TINY_HYBRID_LIMIT,
+			signal: controller.signal,
+			forward: async (options, signal) => {
+				created.handler(options, signal)
+				return createRoundlessForward(createKernelForward({ ...options, executor }))
+			},
+		})
+		onTestFinished(() => backbone.destroy())
+		expect(created.count).toBe(1)
+		const [options, signal] = requireValue(created.calls[0], 'the creation')
+		expect(signal).toBe(controller.signal)
+		expect([
+			options.context.limit,
+			options.context.strict,
+			options.weights.blocks.length,
+		]).toStrictEqual([TINY_HYBRID_LIMIT, true, TINY_HYBRID_ARCHITECTURE.layers])
+		await expect(backbone.verify?.([72, 101], 1)).rejects.toMatchObject({ code: 'UNSUPPORTED' })
+		const tokens = [72, 101, 108, 108, 111]
+		expect(
+			computeRelativeError(computeHybridLogits(base, tokens, true), await backbone.predict(tokens)),
+		).toBeLessThan(1e-5)
+	})
+
+	it('destroys the started executor when its forward function rejects, and rejects with that failure', async () => {
+		const inert = createInertHost(2)
+		const reason = new Error('no forward')
+		await expect(
+			createBackbone(new MemorySource(BASE), {
+				executor: createThreadExecutor(inert.host),
+				forward: () => Promise.reject(reason),
+			}),
+		).rejects.toBe(reason)
+		expect([inert.starts.count, inert.destroys.count]).toStrictEqual([1, 1])
+	})
+})
+
+describe('createKernelForward', () => {
+	it('creates the CPU half over a started executor, predicting the reference forward within 1e-5, and leaves the executor to its owner', async () => {
+		const options = await createBackboneOptions(BASE, 12)
+		onTestFinished(() => options.executor.destroy())
+		const tokens = [72, 101, 108]
+		const reference = computeReferenceLogits(buildTinyWeights(), TINY_ARCHITECTURE, tokens)
+		const forward = createKernelForward(options)
+		const logits = await forward.predict({ sequence: tokens, past: 0, check: () => undefined })
+		expect(computeRelativeError(reference, logits)).toBeLessThan(1e-5)
+		await forward.destroy()
+		await expect(
+			forward.predict({ sequence: tokens, past: 0, check: () => undefined }),
+		).rejects.toMatchObject({ code: 'DESTROYED' })
+		const again = createKernelForward(options)
+		const repeated = await again.predict({ sequence: tokens, past: 0, check: () => undefined })
+		expect(computeRelativeError(reference, repeated)).toBeLessThan(1e-5)
 	})
 })
 

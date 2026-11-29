@@ -2,54 +2,40 @@ import type {
 	Architecture,
 	BackboneInterface,
 	BackboneOptions,
-	BlockLayout,
-	BlockMixer,
 	DeltaState,
 	Digest,
 	DrafterInterface,
 	DrafterResult,
 	ExecutorContext,
 	ExecutorInterface,
+	ForwardInterface,
 	ForwardResult,
 	GenerationOptions,
 	GenerationReason,
 	GenerationResult,
-	MemoryLayout,
-	MixerInterface,
 	RoundLayout,
 	SamplerInterface,
 	SequenceEntry,
 	TokenizerInterface,
-	WeightLayout,
 } from '../types.js'
 import { LLAMA_TENSORS, ROUND_ROWS } from '../constants.js'
 import { LearnError } from '../errors.js'
 import {
-	buildRunCommands,
 	checkBackboneOptions,
 	checkDestroyed,
 	checkForward,
 	checkGeneration,
 	checkRound,
 	checkSignal,
-	computeMemoryLayout,
-	computeRotaryPositions,
 	computeRoundLayout,
-	computeRowScale,
 	computeSharedPrefix,
 	computeTopK,
-	copyDeltaState,
 	countSequenceRows,
 	matchesOutOfVocabulary,
 	renderQuoted,
-	restoreDeltaState,
 	sumDrafterResults,
-	writeNormedRows,
-	writeSequenceRows,
-	yieldTurn,
 } from '../helpers.js'
-import { AttentionMixer } from '../mixers/AttentionMixer.js'
-import { DeltaMixer } from '../mixers/DeltaMixer.js'
+import { KernelForward } from '../forwards/KernelForward.js'
 
 /**
  * Embeds token states, predicts next-token logits, and generates token ids with a Llama or a Qwen3.5
@@ -64,27 +50,19 @@ import { DeltaMixer } from '../mixers/DeltaMixer.js'
  * an executor that needs a shared memory over one that is not; and a memory shorter than the
  * `weights` layout's `length`. It trusts the rest: that `executor` started on `context`, that
  * `writeWeights` wrote the base's weights where `weights` places them, and that `digest`,
- * `tokenizer`, and `tied` describe that base. Each matrix keeps its file's format, and each
- * multiply names it, one multiply per run of a fused matrix whose parts differ in format.
+ * `tokenizer`, and `tied` describe that base.
  *
- * A forward runs a sequence's rows into cache rows `past` onward: each token id's embedding row and
- * each image token's row stand in the residual rows, and each row turns by its `RotaryPosition`, as
- * `computeRotaryPositions` places it. Per block, it runs the mixer the block's layout names (an
- * `AttentionMixer` or a `DeltaMixer`, one of each the architecture's blocks run), the residual sum,
- * the feed-forward normalization, the fused gate and up projection, the SiLU gate, the down
- * projection, and the residual sum. A forward from position 0 first clears each block it runs. The
- * executor runs the projections, the attention pass, the convolution, the delta rule, and the SiLU
- * gate, whose exponential is `exponentiate` in the strict mode and `Math.exp` in the fast mode; the
- * calling thread runs the rest in double precision, storing each element in single precision. Both
- * modes read the rotary table `computeRotaryTable` builds with the host's `Math.cos` and `Math.sin`,
- * and a delta block's softplus reads the host's `Math.log1p`.
- *
- * Each `embed` runs a cold forward over the state's tokens from position 0, stops after `depth`
- * blocks, applies the final normalization to each token, and averages the tokens. Each `predict`
- * applies the final normalization to its last row and multiplies it by the embedding into the
- * logits row. Each `verify` runs the rows before its last `count` as `predict` runs them, then the
- * last `count` in one forward, and writes each one's final-normalized state and its logits into the
- * `RoundLayout` region after the weights, which `createBackbone` sizes the memory for.
+ * Every forward runs through the options' `forward`, a `ForwardInterface`, which the backbone owns:
+ * by default a `KernelForward` over `context`, `weights`, and `executor`, which runs the forward on
+ * the CPU as its own remarks state. The backbone admits each call, picks the rows the caches already
+ * hold, and sends the forward one `EmbedCommand`, `PredictCommand`, `RoundCommand`, or
+ * `RestoreCommand`. Each `embed` runs a cold forward over the state's tokens from position 0, stops
+ * after `depth` blocks, and pools the tokens' final-normalized rows. Each `predict` projects its last
+ * row into the logits. Each `verify` runs the rows before its last `count` as `predict` runs them,
+ * then the last `count` in one forward, and returns each one's final-normalized state and its
+ * logits; the default forward writes them into the `RoundLayout` region after the weights, which
+ * `createBackbone` sizes the memory for. Over a forward that leaves `verify` out, `verify` and a
+ * generation with a drafter reject with the `UNSUPPORTED` code.
  *
  * The backbone keeps the sequence its caches hold. On a base of attention blocks alone, a forward
  * runs every block over the rows after the prefix its sequence shares with the cached list, and over
@@ -96,20 +74,21 @@ import { DeltaMixer } from '../mixers/DeltaMixer.js'
  * states before its last `count` rows and keeps those rows' projection rows, the next forward whose
  * sequence leaves the cached list inside them writes the copy back, reruns the delta blocks'
  * convolution and delta rule over the rows it keeps, and continues from there. The list is empty
- * from before each forward until its last block, so an abort, a thread fault, or an `embed` leaves
- * the next forward cold. A forward sets the list to its sequence after its last block. Without a
+ * from before each forward until it resolves, so an abort, a thread fault, or an `embed` leaves the
+ * next forward cold. A forward sets the list to its sequence once it resolves. Without a
  * drafter, or while the prompt holds an image embedding, each `generate` step is one `predict` over
  * the prompt and the tokens drawn so far, so the cache forwards the drawn token alone; with a
  * drafter over a prompt of token ids alone, a generation checks its prompt's rows and each step's
  * proposals through `verify`. Either way a generation holds no forward between its steps.
  *
  * Calls run one at a time, in the order they arrive, because they share the memory's activation and
- * cache rows. Each forward checks its signal and `destroy` when its turn comes, and yields to the host
- * between blocks and checks them again, so an abort rejects with the `ABORT` code and a `destroy`
- * with the `DESTROYED` code at the next block. No check follows the last block's, so an abort that
- * lands after it lets the forward complete, and `predict` resolves with its logits. A generation
- * checks them again each time it resumes after a token. `destroy` waits for the forwards in flight,
- * then destroys the executor.
+ * cache rows. Each forward checks its signal and `destroy` when its turn comes, and its command's
+ * `check` checks them again where `ForwardInterface` states: the default forward yields to the host
+ * between blocks and checks them, so an abort rejects with the `ABORT` code and a `destroy` with the
+ * `DESTROYED` code at the next block. No check follows the last block's, so an abort that lands after
+ * it lets the forward complete, and `predict` resolves with its logits. A generation checks them
+ * again each time it resumes after a token. `destroy` waits for the forwards in flight, then
+ * destroys the forward, then the executor.
  *
  * @example
  * ```ts
@@ -123,14 +102,12 @@ import { DeltaMixer } from '../mixers/DeltaMixer.js'
 export class Backbone implements BackboneInterface {
 	readonly #context: ExecutorContext
 	readonly #executor: ExecutorInterface
+	readonly #forward: ForwardInterface
 	readonly #digest: Digest
 	readonly #tokenizer: TokenizerInterface
 	readonly #tied: boolean
-	readonly #layout: MemoryLayout
+	readonly #hybrid: boolean
 	readonly #round: RoundLayout
-	readonly #weights: WeightLayout
-	readonly #mixers: ReadonlyMap<BlockMixer, MixerInterface>
-	readonly #view: Float32Array
 	readonly #forwards = new Set<Promise<unknown>>()
 	#cached: readonly SequenceEntry[] = []
 	#state: DeltaState | undefined
@@ -145,7 +122,9 @@ export class Backbone implements BackboneInterface {
 	 *
 	 * @param options - The context the executor started on, where the base's weights sit in its
 	 * memory, the started executor, which the backbone then owns, the digest and the tokenizer of the
-	 * base file, and whether the base ties its output projection to its embedding
+	 * base file, whether the base ties its output projection to its embedding, and the forward seam,
+	 * which the backbone then owns. Default: a `KernelForward` over the context, the weights, and the
+	 * executor.
 	 */
 	constructor(options: BackboneOptions) {
 		checkBackboneOptions(options)
@@ -159,22 +138,12 @@ export class Backbone implements BackboneInterface {
 		}
 		this.#context = context
 		this.#executor = executor
+		this.#forward = options.forward ?? new KernelForward({ context, weights, executor })
 		this.#digest = digest
 		this.#tokenizer = tokenizer
 		this.#tied = tied
-		this.#weights = weights
-		this.#layout = computeMemoryLayout(context.architecture, context.limit)
+		this.#hybrid = weights.blocks.some((block) => block.mixer === 'delta')
 		this.#round = computeRoundLayout(context.architecture, weights.length)
-		const mixers = new Set(weights.blocks.map((block) => block.mixer))
-		this.#mixers = new Map<BlockMixer, MixerInterface>([
-			...(mixers.has('attention')
-				? [['attention', new AttentionMixer({ context, executor, weights })] as const]
-				: []),
-			...(mixers.has('delta')
-				? [['delta', new DeltaMixer({ context, executor, weights })] as const]
-				: []),
-		])
-		this.#view = new Float32Array(context.memory.buffer)
 	}
 
 	get architecture(): Architecture {
@@ -238,6 +207,9 @@ export class Backbone implements BackboneInterface {
 	 * Predicts the final state and the next-token logits at each of a sequence's last `count` rows in
 	 * one forward, reusing what the cache holds of the rows before them.
 	 *
+	 * @remarks
+	 * Rejects with the `UNSUPPORTED` code over a forward that runs no rounds.
+	 *
 	 * @param sequence - The sequence's token ids and image embeddings, as `predict` takes them
 	 * @param count - The number of rows at the end of the sequence to check, from 1 to `ROUND_ROWS`,
 	 * each a token id
@@ -250,6 +222,7 @@ export class Backbone implements BackboneInterface {
 		signal?: AbortSignal,
 	): Promise<ForwardResult> {
 		const entries = this.#admit(sequence, signal)
+		if (this.#forward.verify === undefined) this.#refuse()
 		checkRound(entries, count, this.#context.memory, this.#round)
 		return this.#track(this.#verify(Array.from(this.#forwards), entries, count, signal))
 	}
@@ -280,6 +253,7 @@ export class Backbone implements BackboneInterface {
 				{ code: 'BINDING', context: { base: drafter.base, digest: this.#digest } },
 			)
 		}
+		if (drafter !== undefined && this.#forward.verify === undefined) this.#refuse()
 		const room = limit - (countSequenceRows(sequence) - sequence.length)
 		const end = Math.min(room, sequence.length + (options.limit ?? limit))
 		const tokens = sequence.flatMap((entry) => (typeof entry === 'number' ? [entry] : []))
@@ -301,17 +275,32 @@ export class Backbone implements BackboneInterface {
 		return { reason: end === room ? 'context' : 'limit' }
 	}
 
-	/** Waits for the forwards in flight, then destroys the executor; a second call does nothing. */
+	/**
+	 * Waits for the forwards in flight, then destroys the forward and the executor; a second call does
+	 * nothing.
+	 */
 	async destroy(): Promise<void> {
 		if (this.#destroyed) return
 		this.#destroyed = true
 		await Promise.allSettled(Array.from(this.#forwards))
-		await this.#executor.destroy()
+		try {
+			await this.#forward.destroy()
+		} finally {
+			await this.#executor.destroy()
+		}
 	}
 
 	#check(signal: AbortSignal | undefined, subject = 'The forward'): void {
 		checkDestroyed(this.#destroyed, 'The backbone')
 		checkSignal(signal, subject)
+	}
+
+	// Refuses a verification round, and a generation with a drafter, over a forward that runs no rounds.
+	#refuse(): never {
+		throw new LearnError(
+			"The backbone's forward runs no verification rounds, so it refuses verify and a generation with a drafter; generate without a drafter, or load the backbone on a forward that runs rounds, such as the default KernelForward.",
+			{ code: 'UNSUPPORTED' },
+		)
 	}
 
 	// Draws one token from next-token logits with the sampler, or takes the highest logit, refusing a
@@ -494,11 +483,10 @@ export class Backbone implements BackboneInterface {
 	): Promise<Float32Array<ArrayBuffer>> {
 		await this.#follow(prior, signal)
 		this.#state = undefined
-		this.#cached = this.#mixers.has('delta')
+		this.#cached = this.#hybrid
 			? []
 			: this.#cached.slice(0, computeSharedPrefix(this.#cached, tokens))
-		await this.#forward(tokens, 0, tokens.length, depth, signal, false)
-		return this.#pool(tokens.length)
+		return this.#forward.embed({ tokens, depth, check: () => this.#check(signal) })
 	}
 
 	// Runs every block over the rows the cache does not hold, then projects the last row into the
@@ -509,16 +497,18 @@ export class Backbone implements BackboneInterface {
 		signal: AbortSignal | undefined,
 	): Promise<Float32Array<ArrayBuffer>> {
 		await this.#follow(prior, signal)
-		const past = this.#rewind(sequence, 1)
-		const rows = countSequenceRows(sequence)
-		await this.#forward(sequence, past, rows, this.#context.architecture.layers, signal, false)
+		const past = await this.#rewind(sequence, 1)
+		const logits = await this.#forward.predict({
+			sequence,
+			past,
+			check: () => this.#check(signal),
+		})
 		this.#cached = sequence
-		return this.#project(rows - past)
+		return logits
 	}
 
-	// Runs the rows before the last `count` as a predict does, copies the delta blocks' states, then
-	// runs the last `count` rows in one forward that keeps their projection rows, and gathers each
-	// one's final state and logits.
+	// Runs the rows before the last `count` as a predict does, then the last `count` rows in one
+	// round, and keeps the round's delta state for the next rewind.
 	async #verify(
 		prior: ReadonlyArray<Promise<unknown>>,
 		sequence: readonly SequenceEntry[],
@@ -526,215 +516,38 @@ export class Backbone implements BackboneInterface {
 		signal: AbortSignal | undefined,
 	): Promise<ForwardResult> {
 		await this.#follow(prior, signal)
-		const { architecture, memory } = this.#context
-		const past = this.#rewind(sequence, count)
-		const rows = countSequenceRows(sequence)
-		const mark = rows - count
-		if (past < mark) await this.#forward(sequence, past, mark, architecture.layers, signal, false)
-		const hybrid = this.#mixers.has('delta')
-		const state = hybrid ? copyDeltaState(memory, architecture, this.#layout, mark) : undefined
-		await this.#forward(sequence, mark, rows, architecture.layers, signal, hybrid)
+		const past = await this.#rewind(sequence, count)
+		const round =
+			(await this.#forward.verify?.({
+				sequence,
+				past,
+				count,
+				check: () => this.#check(signal),
+			})) ?? this.#refuse()
 		this.#cached = sequence
-		this.#state = state
-		return this.#gather(count)
+		this.#state = round.state
+		return { states: round.states, logits: round.logits }
 	}
 
 	// Picks the first row a forward over a sequence runs, leaving `need` rows at its end to run, and
-	// sets the cached list to what that forward leaves claimed. On a base with delta blocks it writes
-	// a round's copy back and reruns the rows it keeps when the sequence leaves the list inside them.
-	#rewind(sequence: readonly SequenceEntry[], need: number): number {
+	// sets the cached list to what that forward leaves claimed. On a base with delta blocks it has the
+	// forward write a round's copy back and rerun the rows it keeps when the sequence leaves the list
+	// inside them.
+	async #rewind(sequence: readonly SequenceEntry[], need: number): Promise<number> {
 		const cached = this.#cached
 		const state = this.#state
 		this.#state = undefined
 		const shared = computeSharedPrefix(cached, sequence)
 		const bound = sequence.length - need
-		if (!this.#mixers.has('delta')) {
+		if (!this.#hybrid) {
 			this.#cached = sequence.slice(0, Math.min(shared, bound))
 			return countSequenceRows(this.#cached)
 		}
 		this.#cached = []
 		if (shared === cached.length && cached.length <= bound) return countSequenceRows(cached)
 		const kept = countSequenceRows(sequence.slice(0, Math.min(shared, bound)))
-		if (state === undefined || kept < state.past) return 0
-		const { architecture, memory } = this.#context
-		restoreDeltaState(memory, architecture, this.#layout, state)
-		this.#replay(kept - state.past)
+		if (state === undefined || kept < state.past || this.#forward.restore === undefined) return 0
+		await this.#forward.restore({ state, count: kept - state.past })
 		return kept
-	}
-
-	// Reruns every block's state over the first `count` rows the last round kept.
-	#replay(count: number): void {
-		for (const [layer, block] of this.#weights.blocks.entries()) {
-			this.#mixers.get(block.mixer)?.replay(layer, count)
-		}
-	}
-
-	// Runs rows `from` to before `to` of a sequence through `depth` blocks, yielding between blocks; a
-	// forward from position 0 clears each block before it runs.
-	async #forward(
-		sequence: readonly SequenceEntry[],
-		from: number,
-		to: number,
-		depth: number,
-		signal: AbortSignal | undefined,
-		keep: boolean,
-	): Promise<void> {
-		const { dimension } = this.#context.architecture
-		const count = to - from
-		const residual = this.#layout.activations + this.#layout.residual
-		writeSequenceRows(
-			this.#context.memory,
-			this.#weights.embedding,
-			dimension,
-			sequence,
-			from,
-			to,
-			residual,
-		)
-		const positions = computeRotaryPositions(sequence).slice(from, to)
-		for (const [layer, block] of this.#weights.blocks.slice(0, depth).entries()) {
-			if (layer > 0) {
-				await yieldTurn()
-				this.#check(signal)
-			}
-			const mixer = this.#mixers.get(block.mixer)
-			if (mixer === undefined) {
-				throw new LearnError(`The backbone holds no ${block.mixer} mixer for block ${layer}.`, {
-					code: 'ARGUMENT',
-					context: { layer },
-				})
-			}
-			if (from === 0) mixer.clear(layer)
-			mixer.mix(layer, count, from, positions, keep)
-			this.#add(count)
-			this.#feed(block, count)
-		}
-	}
-
-	// Runs one block's feed-forward half: normalize, project to gate and up, gate, project down, add.
-	#feed(block: BlockLayout, count: number): void {
-		const { dimension, width } = this.#context.architecture
-		const { normed, gated, product } = this.#layout
-		this.#normalize(block.feedforward, 0, count)
-		for (const command of buildRunCommands(
-			block.gate,
-			dimension,
-			normed,
-			gated,
-			2 * width,
-			count,
-		)) {
-			this.#executor.multiply(command)
-		}
-		this.#executor.gate({ input: gated, output: product, width, count })
-		for (const command of buildRunCommands(
-			[block.down],
-			width,
-			product,
-			normed,
-			dimension,
-			count,
-		)) {
-			this.#executor.multiply(command)
-		}
-		this.#add(count)
-	}
-
-	// Writes `count` residual rows from row `first`, RMS-normalized and scaled by the gain at a byte
-	// offset, into the normed rows from row 0.
-	#normalize(gain: number, first: number, count: number): void {
-		const { dimension, epsilon } = this.#context.architecture
-		const { activations, residual, normed } = this.#layout
-		writeNormedRows(
-			this.#view,
-			gain / 4,
-			activations + residual + first * dimension,
-			activations + normed,
-			count,
-			dimension,
-			epsilon,
-		)
-	}
-
-	// Adds each token's normed row, which holds a projection's output, into its residual row.
-	#add(count: number): void {
-		const length = count * this.#context.architecture.dimension
-		const view = this.#view
-		const residual = this.#layout.activations + this.#layout.residual
-		const normed = this.#layout.activations + this.#layout.normed
-		for (let index = 0; index < length; index += 1) {
-			view[residual + index] = (view[residual + index] ?? 0) + (view[normed + index] ?? 0)
-		}
-	}
-
-	// Averages the tokens' final-normalized residual rows, each rounded to single precision first.
-	#pool(count: number): Float32Array<ArrayBuffer> {
-		const { dimension, epsilon } = this.#context.architecture
-		const view = this.#view
-		const source = this.#layout.activations + this.#layout.residual
-		const gain = this.#weights.norm / 4
-		const scales = Array.from({ length: count }, (_, token) =>
-			computeRowScale(view, source + token * dimension, dimension, epsilon),
-		)
-		return Float32Array.from({ length: dimension }, (_, lane) => {
-			let sum = 0
-			for (let token = 0; token < count; token += 1) {
-				sum += Math.fround(
-					(view[gain + lane] ?? 0) *
-						(view[source + token * dimension + lane] ?? 0) *
-						(scales[token] ?? 0),
-				)
-			}
-			return sum / count
-		})
-	}
-
-	// Final-normalizes the last of `count` residual rows into the first normed row, multiplies it by
-	// the tied embedding into the logits row, and returns a copy of that row.
-	#project(count: number): Float32Array<ArrayBuffer> {
-		const { dimension, vocabulary } = this.#context.architecture
-		const { activations, normed, logits } = this.#layout
-		this.#normalize(this.#weights.norm, count - 1, 1)
-		for (const command of buildRunCommands(
-			[this.#weights.embedding],
-			dimension,
-			normed,
-			logits,
-			vocabulary,
-			1,
-		)) {
-			this.#executor.multiply(command)
-		}
-		return this.#view.slice(activations + logits, activations + logits + vocabulary)
-	}
-
-	// Final-normalizes the first `count` residual rows into the round's state rows, multiplies them by
-	// the tied embedding into the round's logits rows, and returns a copy of each row.
-	#gather(count: number): ForwardResult {
-		const { dimension, vocabulary } = this.#context.architecture
-		const { activations, normed } = this.#layout
-		const states = this.#round.states / 4
-		const logits = this.#round.logits / 4
-		const view = this.#view
-		this.#normalize(this.#weights.norm, 0, count)
-		view.copyWithin(states, activations + normed, activations + normed + count * dimension)
-		for (const command of buildRunCommands(
-			[this.#weights.embedding],
-			dimension,
-			normed,
-			logits - activations,
-			vocabulary,
-			count,
-		)) {
-			this.#executor.multiply(command)
-		}
-		return {
-			states: Array.from({ length: count }, (_, row) =>
-				view.slice(states + row * dimension, states + (row + 1) * dimension),
-			),
-			logits: Array.from({ length: count }, (_, row) =>
-				view.slice(logits + row * vocabulary, logits + (row + 1) * vocabulary),
-			),
-		}
 	}
 }

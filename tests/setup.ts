@@ -9,11 +9,17 @@ import type {
 	CompletionResult,
 	Digest,
 	DrafterInterface,
+	EmbedCommand,
+	ForwardInterface,
 	GGUFValue,
 	HeadRecord,
 	HeadWeights,
 	ImageEmbedding,
+	KernelForward,
 	LearnProviderOptions,
+	PredictCommand,
+	RestoreCommand,
+	RoundCommand,
 	SequenceEntry,
 	Architecture,
 	ExecutorContext,
@@ -4458,6 +4464,15 @@ export interface RecordingExecutor {
 	readonly gates: RecorderInterface<readonly [GateCommand]>
 }
 
+/**
+ * Pairs a forward that delegates to a real one with the recorder of each call it receives: the
+ * operation's name, and the cache rows a `predict` or a `verify` command names as held.
+ */
+export interface RecordingForward {
+	readonly forward: ForwardInterface
+	readonly commands: RecorderInterface<readonly [operation: string, past: number | undefined]>
+}
+
 /** Holds the parameters of the P2 probe's two heads, as its `heads.bin` stores them. */
 export interface ProbeHeads {
 	readonly columns: number
@@ -5354,6 +5369,61 @@ export function createRecordingExecutor(
 		starts,
 		multiplies,
 		gates,
+	}
+}
+
+/**
+ * Creates a forward that records each call's operation, and the rows a `predict` or a `verify`
+ * command names as held, then delegates the call to a real CPU forward.
+ *
+ * @param inner - The real forward
+ * @returns The recording forward and its recorder
+ */
+export function createRecordingForward(inner: KernelForward): RecordingForward {
+	const commands = createRecorder<readonly [operation: string, past: number | undefined]>()
+	return {
+		commands,
+		forward: {
+			embed: async (command: EmbedCommand) => {
+				commands.handler('embed', undefined)
+				return inner.embed(command)
+			},
+			predict: async (command: PredictCommand) => {
+				commands.handler('predict', command.past)
+				return inner.predict(command)
+			},
+			verify: async (command: RoundCommand) => {
+				commands.handler('verify', command.past)
+				return inner.verify(command)
+			},
+			restore: async (command: RestoreCommand) => {
+				commands.handler('restore', undefined)
+				await inner.restore(command)
+			},
+			destroy: async () => {
+				commands.handler('destroy', undefined)
+				await inner.destroy()
+			},
+		},
+	}
+}
+
+/**
+ * Creates a forward that runs no rounds: it passes `embed`, `predict`, and `destroy` to another
+ * forward and leaves `verify` and `restore` out, as the graphics half does.
+ *
+ * @remarks
+ * It implements `ForwardInterface` minimally, to drive a backbone's paths over a forward that runs
+ * no rounds.
+ *
+ * @param inner - The forward each call runs on
+ * @returns The forward without rounds
+ */
+export function createRoundlessForward(inner: ForwardInterface): ForwardInterface {
+	return {
+		embed: async (command: EmbedCommand) => inner.embed(command),
+		predict: async (command: PredictCommand) => inner.predict(command),
+		destroy: async () => inner.destroy(),
 	}
 }
 

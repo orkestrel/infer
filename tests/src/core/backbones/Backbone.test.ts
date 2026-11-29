@@ -14,6 +14,7 @@ import {
 	createThreadExecutor,
 	importBase,
 	isLearnError,
+	KernelForward,
 	MEMORY_PAGE,
 	MemorySource,
 	SerialExecutor,
@@ -54,6 +55,8 @@ import {
 	createBackboneOptions,
 	createInertHost,
 	createRecordingExecutor,
+	createRecordingForward,
+	createRoundlessForward,
 	GENERATION_CASES,
 	GENERATION_CHAT_PROMPT,
 	matchesBits,
@@ -1489,6 +1492,116 @@ describe('Backbone', () => {
 				context: { base: '0'.repeat(64), digest: backbone.digest },
 			})
 			expect(proposals.count).toBe(0)
+		})
+	})
+
+	describe('forward', () => {
+		const sequence: readonly number[] = [72, 101, 108, 108, 111]
+
+		it('runs every call through the forward its options hold, naming the rows the caches hold, and destroys that forward', async () => {
+			const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+			const recording = createRecordingForward(new KernelForward(options))
+			const backbone = new Backbone({ ...options, forward: recording.forward })
+			onTestFinished(() => backbone.destroy())
+			const feature = await backbone.embed(sequence, 2)
+			const short = await backbone.predict(sequence.slice(0, 3))
+			const longer = await backbone.predict(sequence.slice(0, 4))
+			const round = await backbone.verify([...sequence, 32, 9], 3)
+			const branched = await backbone.predict([...sequence, 32, 5])
+			expect(recording.commands.calls).toStrictEqual([
+				['embed', undefined],
+				['predict', 0],
+				['predict', 3],
+				['verify', 4],
+				['restore', undefined],
+				['predict', 6],
+			])
+			const fresh = new Backbone(await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT))
+			onTestFinished(() => fresh.destroy())
+			expect(matchesBits(feature, await fresh.embed(sequence, 2))).toBe(true)
+			expect(
+				matchesBits(short, await predictCold(HYBRID, sequence.slice(0, 3), TINY_HYBRID_LIMIT)),
+			).toBe(true)
+			expect(
+				matchesBits(longer, await predictCold(HYBRID, sequence.slice(0, 4), TINY_HYBRID_LIMIT)),
+			).toBe(true)
+			expect(
+				matchesBits(
+					requireValue(round.logits[2], 'the last row'),
+					await predictCold(HYBRID, [...sequence, 32, 9], TINY_HYBRID_LIMIT),
+				),
+			).toBe(true)
+			expect(Object.keys(round).toSorted()).toStrictEqual(['logits', 'states'])
+			expect(
+				matchesBits(branched, await predictCold(HYBRID, [...sequence, 32, 5], TINY_HYBRID_LIMIT)),
+			).toBe(true)
+			await backbone.destroy()
+			expect(recording.commands.calls.at(-1)).toStrictEqual(['destroy', undefined])
+			await expect(backbone.predict(sequence)).rejects.toMatchObject({ code: 'DESTROYED' })
+		})
+
+		it('claims no row of a sequence whose final projection faults, so the next predict of it runs cold to the bits of a fresh backbone', async () => {
+			const fault = new Error('projection fault')
+			const held = { at: 0 }
+			const options = await createBackboneOptions(BASE, 12)
+			const recording = createRecordingExecutor(options.executor, (count) => {
+				if (count === held.at) throw fault
+			})
+			const backbone = new Backbone({ ...options, executor: recording.executor })
+			onTestFinished(() => backbone.destroy())
+			const tokens = STATES[2] ?? []
+			// Each block runs four projections, so the multiply after the last block's is the readout.
+			held.at = 4 * TINY_ARCHITECTURE.layers + 1
+			await expect(backbone.predict(tokens)).rejects.toBe(fault)
+			const before = recording.multiplies.count
+			expect(before).toBe(held.at)
+			const logits = await backbone.predict(tokens)
+			expect(recording.multiplies.calls[before]?.[0].count).toBe(tokens.length)
+			expect(matchesBits(logits, await predictCold(BASE, tokens, 12))).toBe(true)
+			const again = recording.multiplies.count
+			await backbone.predict(tokens)
+			expect(recording.multiplies.calls[again]?.[0].count).toBe(1)
+		})
+
+		it('refuses verify and a generation with a drafter with UNSUPPORTED over a forward that runs no rounds, and embeds, predicts, and generates through it', async () => {
+			const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+			const recording = createRecordingForward(new KernelForward(options))
+			const backbone = new Backbone({
+				...options,
+				forward: createRoundlessForward(recording.forward),
+			})
+			onTestFinished(() => backbone.destroy())
+			const refusal = await backbone.verify(sequence, 1).catch((caught: unknown) => caught)
+			expect(isLearnError(refusal)).toBe(true)
+			expect(refusal).toMatchObject({
+				code: 'UNSUPPORTED',
+				message: expect.stringContaining('verify'),
+			})
+			const { drafter, proposals } = createScriptedDrafter(backbone.digest, 2, [])
+			await expect(backbone.generate(sequence, { drafter }).next()).rejects.toMatchObject({
+				code: 'UNSUPPORTED',
+			})
+			expect([proposals.count, recording.commands.count]).toStrictEqual([0, 0])
+			const fresh = new Backbone(await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT))
+			onTestFinished(() => fresh.destroy())
+			const [tokens, result] = await collectDrafterGeneration(
+				backbone.generate(sequence, { limit: 3 }),
+			)
+			expect([tokens, result]).toStrictEqual(
+				await collectDrafterGeneration(fresh.generate(sequence, { limit: 3 })),
+			)
+			expect(matchesBits(await backbone.embed(sequence, 3), await fresh.embed(sequence, 3))).toBe(
+				true,
+			)
+			expect(tokens.length).toBeGreaterThan(0)
+			expect(
+				recording.commands.calls.every(
+					([operation]) => operation === 'predict' || operation === 'embed',
+				),
+			).toBe(true)
+			await expect(fresh.verify(sequence, 1)).resolves.toMatchObject({
+				logits: [expect.any(Float32Array)],
+			})
 		})
 	})
 })

@@ -1396,12 +1396,14 @@ ahead, from [`types.ts`](../src/core/types.ts):
 
 The seam a backbone runs its forwards through, the graphics planner's shapes, the device chooser's
 shapes, and the backbone's events, from [`types.ts`](../src/core/types.ts) and
-[`constants.ts`](../src/core/constants.ts). These contracts are declared and inert: no class
-implements `ForwardInterface` yet, no function plans passes or chooses a device yet, and a backbone
-and `createBackbone` read none of the `forward`, `on`, and `error` options yet, so `emitter` is
-absent and no `load` or `token` event fires. A backbone runs its forwards as the
-[thread seam](#the-thread-seam) describes. The `DEVICE` and `UNSUPPORTED` codes are declared, and
-no call rejects with either yet.
+[`constants.ts`](../src/core/constants.ts). A backbone runs every forward through its
+`ForwardInterface`: by default `KernelForward`, the CPU half, which runs it as the
+[thread seam](#the-thread-seam) describes, or the forward that `BackboneOptions.forward` holds or
+`BackboneInput.forward` creates. Over a forward that leaves `verify` out, a backbone's `verify` and a
+generation with a drafter reject with the `UNSUPPORTED` code. The rest is declared and inert: no
+function plans passes or chooses a device yet, and a backbone and `createBackbone` read neither the
+`on` nor the `error` option yet, so `emitter` is absent and no `load` or `token` event fires. The
+`DEVICE` code is declared, and no call rejects with it yet.
 
 | Name                   | Kind      | Signature                                                                                                                                                  | Summary                                                                                                                                                                                              |
 | ---------------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1519,6 +1521,7 @@ The implementing classes and the factories that create them, from
 [`ThreadExecutor.ts`](../src/core/executors/ThreadExecutor.ts),
 [`AttentionMixer.ts`](../src/core/mixers/AttentionMixer.ts),
 [`DeltaMixer.ts`](../src/core/mixers/DeltaMixer.ts),
+[`KernelForward.ts`](../src/core/forwards/KernelForward.ts),
 [`Backbone.ts`](../src/core/backbones/Backbone.ts),
 [`Head.ts`](../src/core/heads/Head.ts), [`LearnJudge.ts`](../src/core/judges/LearnJudge.ts),
 [`factories.ts`](../src/core/factories.ts), and [`compilers.ts`](../src/core/compilers.ts):
@@ -1534,6 +1537,8 @@ The implementing classes and the factories that create them, from
 | `ThreadExecutor`       | class    | `new (host: ThreadHostInterface) => ExecutorInterface`                              | Runs the forward's kernels across the worker threads of a host, over one shared memory.                                                                                                                                                                                      |
 | `AttentionMixer`       | class    | `new (options: MixerOptions) => MixerInterface`                                     | Mixes a decoder's tokens through its attention blocks: causal attention over each block's cache of keys and values.                                                                                                                                                          |
 | `DeltaMixer`           | class    | `new (options: MixerOptions) => MixerInterface`                                     | Mixes a hybrid decoder's tokens through its gated delta blocks: a causal convolution and the gated delta rule over each block's window and matrices.                                                                                                                         |
+| `KernelForward`        | class    | `new (options: KernelForwardOptions) => ForwardInterface`                           | Runs a backbone's whole forward pass on the CPU, over the kernel memory, with the mixers and the executor: the CPU half of the forward seam.                                                                                                                                 |
+| `createKernelForward`  | function | `(options: KernelForwardOptions) => ForwardInterface`                               | Creates the CPU half of the forward seam over a started executor's context and a base's weights.                                                                                                                                                                             |
 | `Backbone`             | class    | `new (options: BackboneOptions) => BackboneInterface`                               | Embeds token states, predicts next-token logits, and generates token ids with a Llama or a Qwen3.5 base whose weights an executor's memory holds, frozen.                                                                                                                    |
 | `Encoder`              | class    | `new (options: EncoderOptions) => EncoderInterface`                                 | Encodes a prepared image into rows of a text model's embedding space with a projector file's vision encoder, whose weights an executor's memory of its own holds, frozen.                                                                                                    |
 | `Drafter`              | class    | `new (options: DrafterOptions) => DrafterInterface`                                 | Proposes the next tokens of a Qwen3.5 backbone's generation with the draft block of a draft file, Qwen3.5's multi-token-prediction head, whose weights an executor's memory holds, frozen.                                                                                   |
@@ -2750,6 +2755,16 @@ parts.length <= 8 // true
 | `verify`  | `Promise<RoundResult>`               | Runs a verification round over a sequence's last `count` rows.                          |
 | `restore` | `Promise<void>`                      | Writes a round's delta state back and reruns the first `count` of its kept rows.        |
 | `destroy` | `Promise<void>`                      | Releases what the forward holds; a second call does nothing.                            |
+
+#### `KernelForward`
+
+| Method    | Returns                              | Summary                                                                                  |
+| --------- | ------------------------------------ | ---------------------------------------------------------------------------------------- |
+| `embed`   | `Promise<Float32Array<ArrayBuffer>>` | Runs a state cold through its first `depth` blocks and pools its final-normalized rows.  |
+| `predict` | `Promise<Float32Array<ArrayBuffer>>` | Runs a sequence's rows from `past` on through every block and projects its last row.     |
+| `verify`  | `Promise<RoundResult>`               | Runs a verification round over a sequence's last `count` rows.                           |
+| `restore` | `Promise<void>`                      | Writes a round's delta state back and reruns the first `count` of its kept rows.         |
+| `destroy` | `Promise<void>`                      | Marks the forward destroyed, so every later command rejects; a second call does nothing. |
 
 #### `HeadInterface`
 

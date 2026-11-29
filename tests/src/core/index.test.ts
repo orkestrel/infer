@@ -519,6 +519,8 @@ describe('src core entry', () => {
 				'requestRange',
 				'AttentionMixer',
 				'DeltaMixer',
+				'KernelForward',
+				'createKernelForward',
 				'CONVOLUTION_TAPS',
 				'buildConvolveArguments',
 				'buildRecurArguments',

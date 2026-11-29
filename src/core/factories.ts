@@ -13,11 +13,13 @@ import type {
 	EncoderInterface,
 	ExecutorContext,
 	ExecutorInterface,
+	ForwardInterface,
 	VisionContext,
 	GGUFValue,
 	HeadInput,
 	HeadInterface,
 	HTTPSourceInput,
+	KernelForwardOptions,
 	LearnJudgeOptions,
 	LearnProviderOptions,
 	SamplerInterface,
@@ -82,6 +84,7 @@ import { Encoder } from './encoders/Encoder.js'
 import { SerialExecutor } from './executors/SerialExecutor.js'
 import { ThreadExecutor } from './executors/ThreadExecutor.js'
 import { Qwen35Format } from './formats/Qwen35Format.js'
+import { KernelForward } from './forwards/KernelForward.js'
 import { Head } from './heads/Head.js'
 import { LearnJudge } from './judges/LearnJudge.js'
 import { LearnProvider } from './providers/LearnProvider.js'
@@ -263,6 +266,11 @@ export function createThreadDeadline(
  * loads on a host that withholds `crypto.subtle`; each of those leaves the executor unstarted. When
  * the executor's start fails, it destroys the executor and rejects with the start's failure.
  *
+ * With a `forward` function, it creates the backbone's forward seam over the context and the weights
+ * once the executor has started, passing the load's signal; when that creation rejects, it destroys
+ * the executor and rejects with the creation's failure. Without one, the backbone runs a
+ * `KernelForward` over the executor.
+ *
  * Nothing is built per layer before two checks pass. A header holding fewer tensors than
  * `computeTensorCount` gives for its family's `block_count` refuses with the `FORMAT` code, naming
  * the declared count. Then the memory is counted in bytes before any of it exists: first the
@@ -274,8 +282,8 @@ export function createThreadDeadline(
  * `predict` refuses with the `FORMAT` code, because the forward projects through the embedding.
  *
  * @param source - The base file's bytes
- * @param input - The executor, which has not started, the kernel mode, the state limit, and the
- * load's signal
+ * @param input - The executor, which has not started, the kernel mode, the state limit, the load's
+ * signal, and the function that creates the forward seam
  * @returns The loaded backbone
  *
  * @example
@@ -348,9 +356,46 @@ export async function createBackbone(
 		await executor.destroy()
 		throw error
 	}
-	const output = LLAMA_TENSORS['lm_head.weight']
-	const tied = !header.tensors.some((tensor) => tensor.name === output)
-	return new Backbone({ context, weights, executor, digest, tokenizer, tied })
+	try {
+		const forward = await input.forward?.({ context, weights }, signal)
+		const output = LLAMA_TENSORS['lm_head.weight']
+		const tied = !header.tensors.some((tensor) => tensor.name === output)
+		return new Backbone({
+			context,
+			weights,
+			executor,
+			digest,
+			tokenizer,
+			tied,
+			...(forward === undefined ? {} : { forward }),
+		})
+	} catch (error) {
+		await executor.destroy()
+		throw error
+	}
+}
+
+/**
+ * Creates the CPU half of the forward seam over a started executor's context and a base's weights.
+ *
+ * @remarks
+ * The forward runs its mixers and multiplies through `executor`, which stays the caller's to destroy.
+ * A backbone constructs one by default; pass one through `BackboneOptions.forward`, or create one
+ * from `BackboneInput.forward`'s options and the executor the caller holds.
+ *
+ * @param options - The context the executor started on, where the base's weights sit in its memory,
+ * and the started executor
+ * @returns The forward
+ *
+ * @example
+ * ```ts
+ * const forward = createKernelForward({ context, weights, executor })
+ * const logits = await forward.predict({ sequence: tokens, past: 0, check: () => undefined })
+ * logits.length === context.architecture.vocabulary // true
+ * ```
+ */
+export function createKernelForward(options: KernelForwardOptions): ForwardInterface {
+	return new KernelForward(options)
 }
 
 /**

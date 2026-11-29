@@ -106,6 +106,11 @@ import {
 	countYieldsBeforeTimer,
 	createBackboneOptions,
 	createRecordingExecutor,
+	createRecordingForward,
+	createRoundlessForward,
+	createRoundOptions,
+	predictCold,
+	TINY_HYBRID_LIMIT,
 	readTinyTensor,
 	buildSeededProbeHeads,
 	flipScales,
@@ -258,6 +263,7 @@ import {
 	GGUF_KEYS,
 	digestBytes,
 	KERNEL_PROGRAM,
+	KernelForward,
 	MemorySource,
 	readArchitecture,
 	readCheckpoint,
@@ -1097,6 +1103,66 @@ describe('setup judge fixtures', () => {
 		expect(() => recording.executor.attend({ layer: 0, count: 1, past: 0 })).toThrow(
 			expect.objectContaining({ code: 'DESTROYED' }),
 		)
+	})
+
+	it('records each forward call with the rows its command names as held, and delegates it to the real forward', async () => {
+		const base = buildTinyHybridBase()
+		const options = await createRoundOptions(base, TINY_HYBRID_LIMIT)
+		onTestFinished(() => options.executor.destroy())
+		const inner = new KernelForward(options)
+		const recording = createRecordingForward(inner)
+		await recording.forward.embed({ tokens: [72, 101], depth: 1, check: () => undefined })
+		const logits = await recording.forward.predict({
+			sequence: [72, 101, 108],
+			past: 0,
+			check: () => undefined,
+		})
+		const round = await recording.forward.verify?.({
+			sequence: [72, 101, 108, 111],
+			past: 3,
+			count: 1,
+			check: () => undefined,
+		})
+		const state = requireValue(round?.state, 'the delta state')
+		await recording.forward.restore?.({ state, count: 0 })
+		await recording.forward.destroy()
+		expect(recording.commands.calls).toStrictEqual([
+			['embed', undefined],
+			['predict', 0],
+			['verify', 3],
+			['restore', undefined],
+			['destroy', undefined],
+		])
+		expect(matchesBits(logits, await predictCold(base, [72, 101, 108], TINY_HYBRID_LIMIT))).toBe(
+			true,
+		)
+		expect(state.past).toBe(3)
+		await expect(
+			inner.predict({ sequence: [72], past: 0, check: () => undefined }),
+		).rejects.toMatchObject({ code: 'DESTROYED' })
+	})
+
+	it('passes embed, predict, and destroy to its forward and leaves verify and restore out', async () => {
+		const options = await createRoundOptions(buildTinyHybridBase(), TINY_HYBRID_LIMIT)
+		onTestFinished(() => options.executor.destroy())
+		const recording = createRecordingForward(new KernelForward(options))
+		const roundless = createRoundlessForward(recording.forward)
+		expect(Object.keys(roundless).toSorted()).toStrictEqual(['destroy', 'embed', 'predict'])
+		expect([roundless.verify, roundless.restore]).toStrictEqual([undefined, undefined])
+		const { dimension, vocabulary } = options.context.architecture
+		const feature = await roundless.embed({ tokens: [72, 101], depth: 1, check: () => undefined })
+		const logits = await roundless.predict({
+			sequence: [72, 101, 108],
+			past: 0,
+			check: () => undefined,
+		})
+		await roundless.destroy()
+		expect([feature.length, logits.length]).toStrictEqual([dimension, vocabulary])
+		expect(recording.commands.calls).toStrictEqual([
+			['embed', undefined],
+			['predict', 0],
+			['destroy', undefined],
+		])
 	})
 
 	it('decodes P2 heads and rebuilds them as a 7-way head and a two-label correction head', async () => {
