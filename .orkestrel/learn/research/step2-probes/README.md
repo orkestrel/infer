@@ -129,6 +129,20 @@ kernel's shape for decode and brief 2's tiled entry for prefill, and carries row
 memory rate (about a tenth of the card's, as the probe recalls it): the probe's lead is each lane
 rereading its activations from storage, which staging them in workgroup memory would test.
 
+## `s2-tile`, read (2026-11-29, journals `tmp/units/s2-tile-1` and `-2`)
+
+**Bit-equal and faster, over the 1.2 bar.** Learn's strict vision attention with its queries tiled
+16 at a time, each key and value row read once per tile, in learn's own kernel module with only the
+attention body swapped and run by learn's own executor: 0 differing elements at 1,020, 4,080 (six
+passes), and 8,160 patches (four); learn's own repeats equal the reference too. The control, the
+window one row short, differed in 3,133,343 of 3,133,440 elements. Interleaved medians, ordinary
+heavy tickets: 7,725 ms against 3,623 ms at 4,080 (factor 2.13, per round 1.87 to 2.36 against the
+identical side's largest ratio of 1.53), and 32,635 ms against 13,711 ms at 8,160 (2.38). The
+tiled copy used about half the processor time. Claim 8's factor is fixed at **2.13**, read as a ratio
+against learn's own pass under one load; the 16,320-patch block prices at about 51 s against 108.4
+s, and a large encode at roughly 15.5 minutes against about 27. The promoted pass dispatches one
+tile at a time, so it should only do better.
+
 ## `s2-relay`, read (2026-11-29, journals `tmp/units/s2-relay-1` and `-2`)
 
 **Every row as declared.** On the tiny chat base, in Node through the page end's `fetch` with no
