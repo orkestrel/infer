@@ -34,7 +34,7 @@
 | 2026-11-29 | User: make the cross-package name changes in the packages; rename learn itself only right before publication | `user` | `plan.md` § Sequence, step 5 |
 | 2026-11-29 | `scaffold surface` over learn and train: one collision, `computeSigmoid`; train's `TrainerInterface` on scaffold's ROADMAP 190, ruling asked | Orchestrator | `plan.md` § Carried, item 5 |
 | 2026-11-29 | User: research e-means against k-means, mixture of experts, weight-space editing, tracing an error to its weights, and a model correcting its own weights | `user` | `idea-a`, `idea-b` |
-| 2026-11-29 | `idea-a`: e-means and mixture of experts, for learn and train | `researcher` (Sonnet 5.5) | running |
+| 2026-11-29 | `idea-a`: e-means and mixture of experts, for learn and train; e-means deferred, mixture of experts put to the user | `researcher` (Sonnet 5.5) | `research/clustering-moe.md` |
 | 2026-11-29 | `idea-b`: weight editing, tracing, and self-correction, for learn and train; three small pieces for steps 3 and 4 put to the user, the rest deferred or left | `researcher` (Sonnet 5.5) | `research/editing.md` |
 | 2026-11-29 | User: add the three model-fixing pieces (negative flips, a decision head traced to its input tokens, a head refitted on its errors) | `user` | `plan.md` § Sequence, steps 3 and 4; train `ROADMAP.md` item 2 |
 | 2026-11-29 | User: research retraining, auditing and revising the weights directly, and one model improving another | `user` | `idea-c` |
