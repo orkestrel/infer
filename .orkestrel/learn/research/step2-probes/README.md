@@ -7,3 +7,4 @@ is fixed before a result exists. A probe's readings are recorded here when it re
 | Probe | Outcomes | SHA-256 of the drafted file | Committed before |
 | --- | --- | --- | --- |
 | `s2-adapter` | `s2-adapter-outcomes.md` | `f9fbe7739a54bd49d9ce0f97410342c1f02b519593b28a24afb647339d78fb9b` | its first ticket |
+| `s2-relay` | `s2-relay-outcomes.md` | `ccefd47d877421fd8f19dfbd0b6263d352b00cf0e7a254ae9fcdaa58026dc0fc` | its first ticket |
