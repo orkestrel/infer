@@ -1,4 +1,4 @@
-import type { Message } from '@orkestrel/agent'
+import type { Message, ProviderDelta, ProviderRequest, ProviderResult } from '@orkestrel/agent'
 import type {
 	ACTIVATION_FORMATS,
 	ARCHITECTURE_FAMILIES,
@@ -398,9 +398,11 @@ export interface DeltaBlock {
  * `attention.head_count_kv`, `head` mirrors `attention.key_length`, `rotary` mirrors
  * `rope.dimension_count`, `width` mirrors `feed_forward_length`, `vocabulary` mirrors `vocab_size` or
  * the tokenizer's token count, `theta` mirrors `rope.freq_base`, and `epsilon` mirrors
- * `attention.layer_norm_rms_epsilon`. In the `llama` family `head` is `dimension / queries`, `rotary`
- * is `head`, and `delta` is absent. What the family alone implies is in `ARCHITECTURE_FAMILIES`, and
- * which mixer each block runs is what `computeMixers` derives from `delta`.
+ * `attention.layer_norm_rms_epsilon`. `sections` mirrors `rope.dimension_sections`: how many rotary
+ * pairs turn by each axis of a `RotaryPosition`, time first, which an image's rows need. In the
+ * `llama` family `head` is `dimension / queries`, `rotary` is `head`, and `delta` and `sections` are
+ * absent. What the family alone implies is in `ARCHITECTURE_FAMILIES`, and which mixer each block
+ * runs is what `computeMixers` derives from `delta`.
  *
  * @example
  * ```ts
@@ -444,6 +446,8 @@ export interface Architecture {
 	readonly epsilon: number
 	/** Holds the shape of the gated delta blocks, or undefined where every block is an attention block. */
 	readonly delta?: DeltaBlock
+	/** Holds the rotary pairs each position axis turns, or undefined where every pair turns by one position. */
+	readonly sections?: readonly number[]
 }
 
 /**
@@ -952,6 +956,284 @@ export interface MemoryLayout {
 }
 
 /**
+ * Locates the rows a backbone's verification round writes after its weights: a final state row and
+ * a logits row for each position the round checks.
+ *
+ * @remarks
+ * Every member counts bytes from byte 0, so the region leaves every byte `MemoryLayout` and
+ * `WeightLayout` place unchanged. `states` holds `rows` rows of `dimension` 32-bit floats, and
+ * `logits` holds `rows` rows of `vocabulary` 32-bit floats, each aligned to `MEMORY_ALIGNMENT`
+ * elements. `rows` is the most positions one round checks: the sampled token and every token a
+ * drafter proposes. `length` is the number of bytes the memory holds.
+ *
+ * @example
+ * ```ts
+ * const round: RoundLayout = { states: 269_484_032, logits: 269_496_320, rows: 3, length: 272_475_136 }
+ * ```
+ */
+export interface RoundLayout {
+	/** Holds the byte offset of the final state rows. */
+	readonly states: number
+	/** Holds the byte offset of the logits rows. */
+	readonly logits: number
+	/** Holds the most positions one round checks. */
+	readonly rows: number
+	/** Holds the number of bytes the memory holds. */
+	readonly length: number
+}
+
+/**
+ * Carries one row's rotary position on the three axes a multi-axis rotary turns: time, row, and
+ * column.
+ *
+ * @remarks
+ * A text token at position `p` takes `[p, p, p]`. Image token `i` of a grid `columns` wide, after the
+ * text position `p`, takes `[p, p + Math.floor(i / columns), p + (i % columns)]`, as llama.cpp's
+ * `mtmd` places it. A row's position is apart from the cache row it fills: an image of `columns * rows`
+ * tokens fills that many cache rows, and the text after it resumes at `p` plus the longer side of the
+ * grid. A family that turns every pair by one position reads `time` alone.
+ *
+ * @example
+ * ```ts
+ * const position: RotaryPosition = [12, 13, 14]
+ * ```
+ */
+export type RotaryPosition = readonly [time: number, row: number, column: number]
+
+/**
+ * Carries a copy of every delta block's convolution window and value matrices, held outside the
+ * kernel memory, so a verification round can return the blocks to the rows it keeps.
+ *
+ * @remarks
+ * `windows` and `matrices` hold one copy for each delta block, in layer order, of the regions its
+ * `DeltaCache` locates. Writing both back and rerunning each delta block's `convolve` and `recur`
+ * over the kept rows' saved projection rows leaves the blocks as a forward over the kept tokens alone
+ * leaves them. The copy is 20,201,472 bytes on Qwen3.5-0.8B.
+ *
+ * @example
+ * ```ts
+ * state.windows.length === state.matrices.length // true, one of each per delta block
+ * ```
+ */
+export interface DeltaState {
+	/** Holds each delta block's convolution window, in layer order. */
+	readonly windows: readonly Float32Array[]
+	/** Holds each delta block's value matrices, in layer order. */
+	readonly matrices: readonly Float32Array[]
+}
+
+/**
+ * Locates one layer normalization's gain and bias in a vision encoder's memory, each from byte 0.
+ *
+ * @remarks
+ * Each is the byte offset of `projector.dimension` 32-bit floats, mirroring a `.weight` and a `.bias`
+ * tensor such as `v.blk.0.ln1.weight` and `v.blk.0.ln1.bias`.
+ *
+ * @example
+ * ```ts
+ * const norm: NormLayout = { gain: 25_202_688, bias: 25_206_784 }
+ * ```
+ */
+export interface NormLayout {
+	/** Holds the byte offset of the gain. */
+	readonly gain: number
+	/** Holds the byte offset of the bias. */
+	readonly bias: number
+}
+
+/**
+ * Locates one linear layer of a vision encoder: its weight matrix and the bias added to each output.
+ *
+ * @remarks
+ * `matrix` holds the weight rows as one run, and `bias` is the byte offset of one 32-bit float per
+ * row, mirroring a `.weight` and a `.bias` tensor such as `v.blk.0.attn_qkv.weight` and
+ * `v.blk.0.attn_qkv.bias`.
+ *
+ * @example
+ * ```ts
+ * const layer: LinearLayout = { matrix: { offset: 2_113_536, format: 'BF16', rows: 3072 }, bias: 2_101_248 }
+ * ```
+ */
+export interface LinearLayout {
+	/** Holds the weight matrix. */
+	readonly matrix: MatrixLayout
+	/** Holds the byte offset of the bias. */
+	readonly bias: number
+}
+
+/**
+ * Locates one vision encoder block's weights in the encoder's memory.
+ *
+ * @remarks
+ * `attention` and `feedforward` are the block's two layer normalizations, mirroring `ln1` and `ln2`.
+ * `projection` holds the fused query, key, and value rows, mirroring `attn_qkv`, and `output` the
+ * attention output, mirroring `attn_out`. `up` and `down` are the feed-forward block's layers,
+ * mirroring `ffn_up` and `ffn_down`.
+ *
+ * @example
+ * ```ts
+ * weights.blocks[0]?.projection.matrix.rows // 3 * projector.dimension
+ * ```
+ */
+export interface VisionBlockLayout {
+	/** Holds the normalization before the attention. */
+	readonly attention: NormLayout
+	/** Holds the fused query, key, and value layer. */
+	readonly projection: LinearLayout
+	/** Holds the attention output layer. */
+	readonly output: LinearLayout
+	/** Holds the normalization before the feed-forward block. */
+	readonly feedforward: NormLayout
+	/** Holds the feed-forward up layer. */
+	readonly up: LinearLayout
+	/** Holds the feed-forward down layer. */
+	readonly down: LinearLayout
+}
+
+/**
+ * Locates every weight of a projector file's vision encoder in the encoder's memory, from the byte
+ * where `VisionLayout` begins the weights.
+ *
+ * @remarks
+ * It derives from the projector file's tensor formats as well as its shape. `patch` holds the patch
+ * convolution's kernels, mirroring `v.patch_embd.weight` and `v.patch_embd.weight.1`, the two
+ * temporal slices of a still frame, each as `projector.dimension` rows of `patch * patch * 3` values;
+ * `bias` is the byte offset of the convolution's bias, mirroring `v.patch_embd.bias`. `position` is
+ * the byte offset of the position embedding, mirroring `v.position_embd.weight`: a grid of
+ * `size / patch` patches a side, `projector.dimension` 32-bit floats a patch. `blocks` holds each
+ * block's weights, in layer order, and `norm` the final normalization, mirroring `v.post_ln`.
+ * `hidden` and `output` are the merger's two layers, mirroring `mm.0` and `mm.2`. The weights end the
+ * memory, so `length` is the number of bytes the memory holds.
+ *
+ * @example
+ * ```ts
+ * weights.blocks.length === projector.layers // true
+ * ```
+ */
+export interface ProjectorLayout {
+	/** Holds the patch convolution's kernels, one per temporal slice. */
+	readonly patch: readonly MatrixLayout[]
+	/** Holds the byte offset of the patch convolution's bias. */
+	readonly bias: number
+	/** Holds the byte offset of the position embedding. */
+	readonly position: number
+	/** Holds the weights of each encoder block, in layer order. */
+	readonly blocks: readonly VisionBlockLayout[]
+	/** Holds the final normalization. */
+	readonly norm: NormLayout
+	/** Holds the merger's first layer. */
+	readonly hidden: LinearLayout
+	/** Holds the merger's second layer, which writes the text model's embedding rows. */
+	readonly output: LinearLayout
+	/** Holds the number of bytes the memory holds. */
+	readonly length: number
+}
+
+/**
+ * Locates every region of a vision encoder's memory that a projector's shape and a token limit fix:
+ * the activations, the quantized activations, and where the weights begin.
+ *
+ * @remarks
+ * Every member derives from the projector and the limit alone, so a worker computes it rather than
+ * receiving it. The regions follow one another in this order, each aligned to `MEMORY_ALIGNMENT`
+ * elements: the activations from element 0, the quantized activations, and then the weights, which
+ * `ProjectorLayout` locates. The image holds `merge * merge * limit` patches at most. The activation
+ * members count elements from `activations`, one row per patch unless named otherwise: `patches`
+ * holds each patch's `patch * patch * 3` input values, `residual` the residual stream, `normed` the
+ * normalized rows, `projected` the fused query, key, and value rows, `attended` the attention output
+ * rows, and `up` the feed-forward up rows. `merged` holds one row of `merge * merge * dimension`
+ * values per token, the merger's hidden rows, and `output` one row of `projection` values per token.
+ * `quantized` and `weights` count bytes, as `MemoryLayout`'s do.
+ *
+ * @example
+ * ```ts
+ * layout.activations // 0: the activations open the encoder's memory
+ * layout.quantized < layout.weights // true
+ * ```
+ */
+export interface VisionLayout {
+	/** Holds the element offset of the activations. */
+	readonly activations: number
+	/** Holds the offset, from the activations, of the patch input rows. */
+	readonly patches: number
+	/** Holds the offset, from the activations, of the residual rows. */
+	readonly residual: number
+	/** Holds the offset, from the activations, of the normalized rows. */
+	readonly normed: number
+	/** Holds the offset, from the activations, of the fused query, key, and value rows. */
+	readonly projected: number
+	/** Holds the offset, from the activations, of the attention output rows. */
+	readonly attended: number
+	/** Holds the offset, from the activations, of the feed-forward up rows. */
+	readonly up: number
+	/** Holds the offset, from the activations, of the merger's hidden rows. */
+	readonly merged: number
+	/** Holds the offset, from the activations, of the embedding rows the encoder writes. */
+	readonly output: number
+	/** Holds the byte offset of the quantized activation rows. */
+	readonly quantized: number
+	/** Holds the byte offset where the weights begin. */
+	readonly weights: number
+}
+
+/**
+ * Carries what an executor needs to run a vision encoder's multiplies: the encoder's own memory, the
+ * compiled kernel, the kernel mode, and the shape the memory is laid out for.
+ *
+ * @remarks
+ * The encoder owns `memory`, apart from every backbone's, so a projector's bytes never add to a text
+ * model's memory. The memory's layout derives from `projector` and `limit`, as `VisionLayout` places
+ * it, so a worker computes it rather than receiving it. An executor started on a vision context runs
+ * `multiply` alone: a vision memory holds no decoder cache, so `attend`, `gate`, `convolve`, and
+ * `recur` refuse with the `ARGUMENT` code.
+ *
+ * @example
+ * ```ts
+ * await executor.start({ memory, module, strict: false, projector, limit: 1024 })
+ * ```
+ */
+export interface VisionContext {
+	/** Holds the memory every thread's kernel instance imports. */
+	readonly memory: WebAssembly.Memory
+	/** Holds the compiled SIMD kernel, or undefined where the host refuses SIMD. */
+	readonly module?: WebAssembly.Module
+	/** If `true`, the kernel runs the strict mode; if `false`, the fast mode. */
+	readonly strict: boolean
+	/** Holds the shape the memory is laid out for. */
+	readonly projector: Projector
+	/** Holds the most image tokens one encode admits. */
+	readonly limit: number
+}
+
+/**
+ * Locates every weight of a drafter in its memory: a one-block decoder's weights, and the stage that
+ * joins a token's embedding with a target state.
+ *
+ * @remarks
+ * A drafter's memory is laid out as a decoder's of one attention block, so `MemoryLayout` places its
+ * cache and activations. `embedding` mirrors the draft file's `token_embd`, which its logits multiply
+ * also reads. `blocks` holds the one attention block, whose `feedforward` gain mirrors
+ * `post_attention_norm`, and `norm` mirrors `nextn.shared_head_norm`. `token` and `state` are the
+ * byte offsets of the gains of the token embedding's and the target state's RMS normalizations,
+ * mirroring `nextn.enorm` and `nextn.hnorm`, `dimension` 32-bit floats each. `projection` holds the
+ * `[dimension, 2 * dimension]` matrix that joins them, the embedding's half first, mirroring
+ * `nextn.eh_proj`.
+ *
+ * @example
+ * ```ts
+ * weights.blocks.length // 1
+ * ```
+ */
+export interface DrafterLayout extends WeightLayout {
+	/** Holds the byte offset of the token embedding normalization's gain. */
+	readonly token: number
+	/** Holds the byte offset of the target state normalization's gain. */
+	readonly state: number
+	/** Holds the matrix that joins the normalized embedding and state. */
+	readonly projection: MatrixLayout
+}
+
+/**
  * Describes one matrix multiply the executor splits across its threads by weight rows.
  *
  * @remarks
@@ -1088,8 +1370,9 @@ export interface RecurCommand {
  * The thread seam. `src/core` ships a one-thread executor and an executor that runs the shared-memory
  * protocol over a `ThreadHostInterface`, which each host face implements. `multiply`, `attend`,
  * `gate`, `convolve`, and `recur` return once every share has finished, so the forward runs its steps
- * in order. `destroy` releases
- * every thread; a later call rejects or throws with the `DESTROYED` code.
+ * in order. An executor starts on a decoder's `ExecutorContext` or on a vision encoder's
+ * `VisionContext`, and on a vision context it runs `multiply` alone. `destroy` releases every thread;
+ * a later call rejects or throws with the `DESTROYED` code.
  *
  * @example
  * ```ts
@@ -1104,10 +1387,10 @@ export interface ExecutorInterface {
 	/**
 	 * Starts the executor's threads over a context's memory and kernel.
 	 *
-	 * @param context - The memory, kernel, mode, and shape to run
+	 * @param context - The memory, kernel, mode, and shape to run: a decoder's, or a vision encoder's
 	 * @param signal - Cancels the start; it then rejects with the `ABORT` code
 	 */
-	start(context: ExecutorContext, signal?: AbortSignal): Promise<void>
+	start(context: ExecutorContext | VisionContext, signal?: AbortSignal): Promise<void>
 	/**
 	 * Runs a matrix multiply, one share of weight rows per thread, and returns when every share is done.
 	 *
@@ -1159,9 +1442,10 @@ export interface ExecutorInterface {
  * A backbone holds one mixer for each `BlockMixer` its architecture's blocks run, and calls the mixer
  * a block's layout names for each block in turn. `mix` reads the residual rows, normalizes them with
  * the block's gain, mixes the tokens with the block's cache, and writes the rows the residual adds into
- * the normed rows; the backbone adds them. `clear` resets the block's cache, so a forward from
- * position 0 starts from nothing. Each refuses a layer whose block runs another mixer with the
- * `ARGUMENT` code.
+ * the normed rows; the backbone adds them. A token's cache row and its rotary position are apart: the
+ * tokens fill the cache rows from `past` on, and each turns by its own `RotaryPosition`, so the rows of
+ * an image turn by their grid. `clear` resets the block's cache, so a forward from position 0 starts
+ * from nothing. Each refuses a layer whose block runs another mixer with the `ARGUMENT` code.
  *
  * @example
  * ```ts
@@ -1176,8 +1460,10 @@ export interface MixerInterface {
 	 * @param layer - The block
 	 * @param count - The number of tokens
 	 * @param past - The number of tokens the block's cache already holds
+	 * @param positions - Each token's rotary position, in order. Default: `[past + i, past + i, past + i]`
+	 * for token `i`
 	 */
-	mix(layer: number, count: number, past: number): void
+	mix(layer: number, count: number, past: number, positions?: readonly RotaryPosition[]): void
 	/**
 	 * Resets one block's cache.
 	 *
@@ -1350,6 +1636,163 @@ export interface ThreadHostOptions {
 }
 
 /**
+ * Carries one decoded image: its width and height in pixels and its 8-bit red, green, and blue
+ * samples.
+ *
+ * @remarks
+ * `samples` holds `width * height * 3` bytes, row by row from the top, each pixel's red, green, and
+ * blue in turn, as `stb_image` writes a 3-channel image: a gray image's value copied to each channel,
+ * alpha dropped with no compositing, and a 16-bit sample's high byte kept.
+ *
+ * @example
+ * ```ts
+ * const raster: Raster = { width: 1, height: 1, samples: Uint8Array.of(255, 0, 0) }
+ * ```
+ */
+export interface Raster {
+	/** Holds the width in pixels. */
+	readonly width: number
+	/** Holds the height in pixels. */
+	readonly height: number
+	/** Holds the red, green, and blue samples, row by row from the top. */
+	readonly samples: Uint8Array
+}
+
+/**
+ * Describes the size an image is prepared at and the grid of tokens it yields, as Ollama's size rule
+ * computes them.
+ *
+ * @remarks
+ * `width` and `height` are the prepared size in pixels, each a multiple of the projector's
+ * `patch * merge`. `columns` and `rows` count the image's tokens across and down,
+ * `width / (patch * merge)` and `height / (patch * merge)`, so the image takes `columns * rows`
+ * tokens, from 8 to 4,096 under llama.cpp's limits for a Qwen3.5 projector.
+ *
+ * @example
+ * ```ts
+ * const grid: ImageGrid = { width: 640, height: 480, columns: 20, rows: 15 } // 300 tokens
+ * ```
+ */
+export interface ImageGrid {
+	/** Holds the prepared width in pixels. */
+	readonly width: number
+	/** Holds the prepared height in pixels. */
+	readonly height: number
+	/** Holds the number of tokens across. */
+	readonly columns: number
+	/** Holds the number of tokens down. */
+	readonly rows: number
+}
+
+/**
+ * Carries one prepared image: its grid and its normalized samples, as a vision encoder reads them.
+ *
+ * @remarks
+ * `values` holds three planes of `grid.width * grid.height` single-precision values, red, then green,
+ * then blue, each row by row from the top. Each value is `(sample / 255 - mean) / scale`, with its
+ * channel's `mean` and `scale` from the projector, as llama.cpp normalizes them.
+ *
+ * @example
+ * ```ts
+ * image.values.length === 3 * image.grid.width * image.grid.height // true
+ * ```
+ */
+export interface ImageTensor {
+	/** Holds the size the image is prepared at and its token grid. */
+	readonly grid: ImageGrid
+	/** Holds the normalized samples, as three planes. */
+	readonly values: Float32Array
+}
+
+/**
+ * Carries one image's rows in a text model's embedding space, with its token grid and the digest that
+ * identifies it.
+ *
+ * @remarks
+ * `values` holds `grid.columns * grid.rows` rows, one per token in raster order of the grid, each the
+ * text model's `dimension` wide. A backbone reads the rows in place of token embeddings, one cache row
+ * each, and turns each by its `RotaryPosition` on the grid. `digest` is the digest of `values`' bytes,
+ * so a backbone's cache matches an image by its content.
+ *
+ * @example
+ * ```ts
+ * embedding.values.length === embedding.grid.columns * embedding.grid.rows * backbone.architecture.dimension // true
+ * ```
+ */
+export interface ImageEmbedding {
+	/** Holds the image's token grid. */
+	readonly grid: ImageGrid
+	/** Holds one embedding row per token, in raster order. */
+	readonly values: Float32Array
+	/** Holds the digest of the rows' bytes. */
+	readonly digest: Digest
+}
+
+/**
+ * Names one entry of a backbone's sequence: a token id, or an image's embedding rows.
+ *
+ * @example
+ * ```ts
+ * const sequence: readonly SequenceEntry[] = [start, embedding, end, ...tokenizer.encode(' Describe it.')]
+ * ```
+ */
+export type SequenceEntry = number | ImageEmbedding
+
+/**
+ * Describes a vision encoder, as a projector file's `clip.vision.*` metadata keys record it.
+ *
+ * @remarks
+ * `dimension` mirrors `embedding_length`, `layers` mirrors `block_count`, `heads` mirrors
+ * `attention.head_count`, `width` mirrors `feed_forward_length`, and `epsilon` mirrors
+ * `attention.layer_norm_epsilon`; each head is `dimension / heads` wide. `projection` mirrors
+ * `projection_dim`: the width of each row the encoder writes, which is the text model's `dimension`.
+ * `patch` mirrors `patch_size`, `merge` mirrors `spatial_merge_size`, and `size` mirrors
+ * `image_size`, the side in pixels of the image the position embedding's grid is stored for. `mean`
+ * and `scale` mirror `image_mean` and `image_std`, one value per red, green, and blue channel.
+ *
+ * @example
+ * ```ts
+ * const projector: Projector = {
+ * 	dimension: 768,
+ * 	layers: 12,
+ * 	heads: 12,
+ * 	width: 3072,
+ * 	projection: 1024,
+ * 	patch: 16,
+ * 	merge: 2,
+ * 	size: 768,
+ * 	epsilon: 1e-6,
+ * 	mean: [0.5, 0.5, 0.5],
+ * 	scale: [0.5, 0.5, 0.5],
+ * }
+ * ```
+ */
+export interface Projector {
+	/** Holds the width of the encoder's residual stream. */
+	readonly dimension: number
+	/** Holds the number of encoder blocks. */
+	readonly layers: number
+	/** Holds the number of attention heads in each block. */
+	readonly heads: number
+	/** Holds the inner width of each feed-forward block. */
+	readonly width: number
+	/** Holds the width of each row the encoder writes into the text model's embedding space. */
+	readonly projection: number
+	/** Holds the side of one patch, in pixels. */
+	readonly patch: number
+	/** Holds the side, in patches, of the square of patches one token merges. */
+	readonly merge: number
+	/** Holds the side, in pixels, of the image the position embedding's grid is stored for. */
+	readonly size: number
+	/** Holds the epsilon of each layer normalization. */
+	readonly epsilon: number
+	/** Holds the mean subtracted from each channel's sample, red, green, and blue. */
+	readonly mean: readonly number[]
+	/** Holds the scale each channel's centered sample is divided by, red, green, and blue. */
+	readonly scale: readonly number[]
+}
+
+/**
  * Configures a backbone: its started executor and that executor's context, where the base's weights
  * sit in the context's memory, the base file's digest and tokenizer, and whether the base ties its
  * output projection to its embedding.
@@ -1427,6 +1870,12 @@ export interface BackboneInput {
  * token through the tied output embedding into `architecture.vocabulary` logits. `generate` predicts
  * and draws one token at a time after a prompt.
  *
+ * A `predict` sequence holds `SequenceEntry` values: token ids, and image embeddings whose rows stand
+ * in place of token embeddings. An image fills one cache row per token of its grid, and its rows turn
+ * by their `RotaryPosition`, so `limit` counts cache rows. `predict` refuses an embedding whose rows
+ * are not `architecture.dimension` wide, and any embedding on a base whose architecture holds no
+ * `sections`, with the `ARGUMENT` code. A `generate` prompt holds token ids alone.
+ *
  * The backbone keeps the token list its caches hold. On a base of attention blocks alone, a `predict`
  * reuses the longest prefix its sequence shares with that list, short of the last token, and runs the
  * forward over the rest alone, and an `embed` keeps the prefix its state shares with the list and
@@ -1452,7 +1901,10 @@ export interface BackboneInterface {
 	readonly tokenizer: TokenizerInterface
 	/** True if the kernel runs the strict mode; false otherwise. */
 	readonly strict: boolean
-	/** Holds the most tokens one `embed`, one `predict`, or one generation reads. */
+	/**
+	 * Holds the most cache rows one `embed`, one `predict`, or one generation reads: one per token, and
+	 * one per token of each image's grid.
+	 */
 	readonly limit: number
 	/**
 	 * Embeds one state at a feature depth.
@@ -1475,9 +1927,11 @@ export interface BackboneInterface {
 	 * nowhere after the last block's check. An abort that lands after that check rejects nothing: the
 	 * forward completes, and `predict` resolves with the logits.
 	 *
-	 * @param tokens - The sequence's token ids, at least 1 and at most `limit`
+	 * @param sequence - The sequence's token ids and image embeddings, filling at least 1 and at most
+	 * `limit` cache rows, and ending with a token id
 	 * @param signal - Cancels the forward at its next check; it then rejects with the `ABORT` code
-	 * @returns A fresh array of `architecture.vocabulary` logits, the score of each token after `tokens`
+	 * @returns A fresh array of `architecture.vocabulary` logits, the score of each token after the
+	 * sequence
 	 *
 	 * @example
 	 * ```ts
@@ -1485,7 +1939,7 @@ export interface BackboneInterface {
 	 * logits.length === backbone.architecture.vocabulary // true
 	 * ```
 	 */
-	predict(tokens: readonly number[], signal?: AbortSignal): Promise<Float32Array>
+	predict(sequence: readonly SequenceEntry[], signal?: AbortSignal): Promise<Float32Array>
 	/**
 	 * Generates token ids after a prompt, one at a time, over the cache.
 	 *
@@ -1513,8 +1967,13 @@ export interface BackboneInterface {
 	 * that step finish: it yields its token, and the next `next()` rejects with the `ABORT` code, or,
 	 * when the draw is an end token, it returns `end`.
 	 *
+	 * With `options.drafter`, each step after the prompt checks the drawn token and the drafter's
+	 * proposals in one forward, keeps each proposal while it equals the token the sampler draws at its
+	 * position, and returns the delta blocks to the rows it keeps, so the generation yields the tokens a
+	 * generation without the drafter yields.
+	 *
 	 * @param tokens - The prompt's token ids, at least 1 and fewer than `limit`
-	 * @param options - The sampler and the cap on new tokens
+	 * @param options - The sampler, the cap on new tokens, and the drafter
 	 * @param signal - Cancels the generation; the pending `next()` then rejects with the `ABORT` code
 	 * @returns A generator of each drawn token id, returning why the generation ended
 	 *
@@ -1638,6 +2097,259 @@ export interface HeadInput {
 }
 
 /**
+ * Encodes a prepared image into rows of a text model's embedding space with a projector file's vision
+ * encoder, frozen.
+ *
+ * @remarks
+ * An encoder is created loaded: its creation reads the projector through a byte source, digests it,
+ * lays its weights into a memory of its own, and starts its own executor on a `VisionContext`, so a
+ * projector's bytes never add to a backbone's memory. `encode` runs llama.cpp's `qwen3vl` graph: the
+ * patch convolution, the position embedding, and in each block the layer normalization, the two-axis
+ * rotary, attention over every patch with no mask, and the GELU feed-forward; then the final
+ * normalization and the merger, which writes one row of `projector.projection` values per token. It
+ * refuses an image of more than `limit` tokens, or one whose grid is not a whole number of the
+ * projector's `patch * merge`, with the `ARGUMENT` code. Calls run one at a time, in the order they
+ * arrive. `destroy` releases the executor's threads and the memory.
+ *
+ * @example
+ * ```ts
+ * const embedding = await encoder.encode(image)
+ * embedding.values.length === image.grid.columns * image.grid.rows * encoder.projector.projection // true
+ * ```
+ */
+export interface EncoderInterface {
+	/** Holds the vision encoder's shape. */
+	readonly projector: Projector
+	/** Holds the digest of the projector file. */
+	readonly digest: Digest
+	/** True if the kernel runs the strict mode; false otherwise. */
+	readonly strict: boolean
+	/** Holds the most image tokens one `encode` reads. */
+	readonly limit: number
+	/**
+	 * Encodes one prepared image into embedding rows.
+	 *
+	 * @param image - The prepared image, of at most `limit` tokens
+	 * @param signal - Cancels the forward; it then rejects with the `ABORT` code
+	 * @returns The image's rows, grid, and digest
+	 *
+	 * @example
+	 * ```ts
+	 * const embedding = await encoder.encode(image, AbortSignal.timeout(60_000))
+	 * ```
+	 */
+	encode(image: ImageTensor, signal?: AbortSignal): Promise<ImageEmbedding>
+	/** Releases the executor's threads and the memory. */
+	destroy(): Promise<void>
+}
+
+/**
+ * Configures an encoder: its started executor and that executor's vision context, where the
+ * projector's weights sit in the context's memory, and the projector file's digest.
+ *
+ * @remarks
+ * `context` is the context `executor` started on; the encoder reads its `strict` mode, its
+ * `projector`, and its `limit` from it. `weights` locates the projector's weights in the context's
+ * memory, which holds at least `weights.length` bytes. `executor` is the started executor, which the
+ * encoder then owns and destroys. `digest` is the digest of the projector file. An encoder's factory
+ * derives each of them from the projector file.
+ *
+ * @example
+ * ```ts
+ * const options: EncoderOptions = { context, weights, executor, digest }
+ * ```
+ */
+export interface EncoderOptions {
+	/** Holds the vision context the executor started on. */
+	readonly context: VisionContext
+	/** Holds where the projector's weights sit in the context's memory. */
+	readonly weights: ProjectorLayout
+	/** Holds the started executor, which the encoder owns. */
+	readonly executor: ExecutorInterface
+	/** Holds the digest of the projector file. */
+	readonly digest: Digest
+}
+
+/**
+ * Carries what an encoder's factory loads a projector file with: the executor, the kernel mode, the
+ * token limit, and the load's signal.
+ *
+ * @remarks
+ * `executor` is an executor that has not started, and a different one from every backbone's; the
+ * encoder owns it once the load starts it. `strict` selects the kernel mode, as `BackboneInput`'s
+ * does. Default: `false`. `limit` is the most image tokens one `encode` reads, which sizes the memory.
+ * Default: 1,024. `signal` cancels the load.
+ *
+ * @example
+ * ```ts
+ * const input: EncoderInput = { executor: createSerialExecutor(), strict: true, limit: 512 }
+ * ```
+ */
+export interface EncoderInput {
+	/** Holds the executor that runs the encoder's multiplies, not yet started. */
+	readonly executor: ExecutorInterface
+	/** If `true`, the kernel runs the strict mode; if `false`, the fast mode. */
+	readonly strict?: boolean
+	/** Holds the most image tokens one `encode` reads. */
+	readonly limit?: number
+	/** Cancels the load. */
+	readonly signal?: AbortSignal
+}
+
+/**
+ * Carries what one verification forward reads at each position it checks: the final state and the
+ * next-token logits.
+ *
+ * @remarks
+ * `states[i]` holds the `architecture.dimension` values of the residual row after the final
+ * normalization at the `i`th checked position, before the output projection: the state a drafter
+ * pairs with the token after it. `logits[i]` holds the `architecture.vocabulary` logits that row
+ * projects to. Both hold one fresh row per checked position, in order.
+ *
+ * @example
+ * ```ts
+ * result.states.length === result.logits.length // true
+ * ```
+ */
+export interface ForwardResult {
+	/** Holds each checked position's final state, in order. */
+	readonly states: readonly Float32Array[]
+	/** Holds each checked position's next-token logits, in order. */
+	readonly logits: readonly Float32Array[]
+}
+
+/**
+ * Proposes the next tokens of a backbone's generation from its final states, so the backbone checks
+ * several in one forward.
+ *
+ * @remarks
+ * A drafter is read from a draft file, Qwen3.5's multi-token-prediction block, and binds to the
+ * backbone it drafts for: its creation refuses a draft file whose vocabulary or dimension differs
+ * from the backbone's with the `BINDING` code. It runs one attention block with a cache of its own,
+ * in a memory of its own. `propose` drops its cache past `past`, then feeds each of `tokens` from
+ * position `past` on, each with the target's final state at the position before it, through the
+ * embedding's and the state's normalizations, the joining matrix, the block, the shared
+ * normalization, and the embedding's logits. It then takes its own top token `count` times, each
+ * step feeding the token it took with its own state, and resolves those tokens, as llama.cpp's
+ * greedy draft does. `destroy` releases the executor's threads and the memory.
+ *
+ * @example
+ * ```ts
+ * const proposals = await drafter.propose([token], [state], past)
+ * proposals.length === drafter.count // true
+ * ```
+ */
+export interface DrafterInterface {
+	/** Holds the digest of the draft file. */
+	readonly digest: Digest
+	/** Holds the number of tokens each `propose` resolves; mirrors Ollama's `draft_num_predict`. */
+	readonly count: number
+	/**
+	 * Feeds the target's tokens and states from a position on, then proposes `count` tokens.
+	 *
+	 * @remarks
+	 * Rejects with the `ARGUMENT` code when `tokens` and `states` differ in length, a state is not
+	 * `dimension` wide, or `past` passes the rows its cache holds.
+	 *
+	 * @param tokens - The tokens the target decoded from position `past` on
+	 * @param states - The target's final state at the position before each token
+	 * @param past - The number of cache rows to keep
+	 * @param signal - Cancels the forward; it then rejects with the `ABORT` code
+	 * @returns The proposed token ids, in order
+	 *
+	 * @example
+	 * ```ts
+	 * const proposals = await drafter.propose([token], [state], past) // drafter.count token ids
+	 * ```
+	 */
+	propose(
+		tokens: readonly number[],
+		states: readonly Float32Array[],
+		past: number,
+		signal?: AbortSignal,
+	): Promise<readonly number[]>
+	/** Releases the executor's threads and the memory. */
+	destroy(): Promise<void>
+}
+
+/**
+ * Configures a drafter: its started executor and that executor's context, where the draft block's
+ * weights sit in the context's memory, the draft file's digest, and the tokens each proposal holds.
+ *
+ * @remarks
+ * `context` is the context `executor` started on, laid out for a decoder of one attention block.
+ * `weights` locates the draft block's weights in the context's memory, which holds at least
+ * `weights.length` bytes. `executor` is the started executor, which the drafter then owns and
+ * destroys. `digest` is the digest of the draft file, and `count` the positive integer number of
+ * tokens each `propose` resolves. A drafter's factory derives each of them from the draft file and
+ * the backbone it binds to.
+ *
+ * @example
+ * ```ts
+ * const options: DrafterOptions = { context, weights, executor, digest, count: 2 }
+ * ```
+ */
+export interface DrafterOptions {
+	/** Holds the context the executor started on. */
+	readonly context: ExecutorContext
+	/** Holds where the draft block's weights sit in the context's memory. */
+	readonly weights: DrafterLayout
+	/** Holds the started executor, which the drafter owns. */
+	readonly executor: ExecutorInterface
+	/** Holds the digest of the draft file. */
+	readonly digest: Digest
+	/** Holds the number of tokens each `propose` resolves. */
+	readonly count: number
+}
+
+/**
+ * Carries what a drafter's factory binds a draft file with: the backbone it drafts for, the executor,
+ * the tokens each proposal holds, and the load's signal.
+ *
+ * @remarks
+ * `backbone` is the backbone the drafter proposes for: the draft file must match its vocabulary and
+ * its dimension, and the drafter takes its `strict` mode and its `limit`. `executor` is an executor
+ * that has not started, and a different one from the backbone's; the drafter owns it once the load
+ * starts it. `count` is the positive integer number of tokens each `propose` resolves; it mirrors
+ * Ollama's `draft_num_predict`. Default: 2, the `qwen3.5:0.8b` tag's. `signal` cancels the load.
+ *
+ * @example
+ * ```ts
+ * const input: DrafterInput = { backbone, executor: createSerialExecutor(), count: 2 }
+ * ```
+ */
+export interface DrafterInput {
+	/** Holds the backbone the drafter proposes for. */
+	readonly backbone: BackboneInterface
+	/** Holds the executor that runs the draft block's kernels, not yet started. */
+	readonly executor: ExecutorInterface
+	/** Holds the number of tokens each `propose` resolves; mirrors Ollama's `draft_num_predict`. */
+	readonly count?: number
+	/** Cancels the load. */
+	readonly signal?: AbortSignal
+}
+
+/**
+ * Carries how many of a generation's proposals a drafter made and how many the backbone kept.
+ *
+ * @remarks
+ * `generated` counts every token the drafter proposed, and `accepted` the proposals the generation
+ * kept, mirroring the `draft acceptance` line llama.cpp's server writes for each request,
+ * `(accepted accepted / generated generated)`.
+ *
+ * @example
+ * ```ts
+ * const result: DrafterResult = { accepted: 41, generated: 64 }
+ * ```
+ */
+export interface DrafterResult {
+	/** Holds the number of proposals the generation kept. */
+	readonly accepted: number
+	/** Holds the number of tokens the drafter proposed. */
+	readonly generated: number
+}
+
+/**
  * Configures a learn judge: its identity, the backbone it embeds states with, and the heads that
  * answer its questions.
  *
@@ -1663,7 +2375,8 @@ export interface LearnJudgeOptions {
 }
 
 /**
- * Configures a sampler: its temperature, its top-k and top-p cuts, and its seed.
+ * Configures a sampler: its temperature, its top-k and top-p cuts, its presence penalty, and its
+ * seed.
  *
  * @remarks
  * `temperature` is a finite number of at least 0, and 0 picks the token with the highest logit, the
@@ -1671,13 +2384,17 @@ export interface LearnJudgeOptions {
  * with the highest logits; it mirrors Ollama's and llama.cpp's `top_k` option. Default: every token.
  * `topP` keeps the shortest run of the highest-logit tokens whose probability reaches it, never fewer
  * than one, from a number above 0 and at most 1; it mirrors their `top_p` option. Default: 1, every
- * token. `seed` is an integer from 0 to 2³² − 1. Default: one drawn from `crypto.getRandomValues`,
+ * token. `presence` is a finite number subtracted from the logit of each token among the last 64 ids
+ * the sampled sequence holds, Ollama's default `repeat_last_n` window, before every other step and at
+ * every temperature, as llama.cpp's penalty sampler opens its chain; it mirrors their
+ * `presence_penalty` option. Default: 0, no penalty. `seed` is an integer from 0 to 2³² − 1. Default:
+ * one drawn from `crypto.getRandomValues`,
  * which the sampler reports as its `seed`. A value outside these ranges refuses with the `ARGUMENT`
  * code.
  *
  * @example
  * ```ts
- * const options: SamplerOptions = { temperature: 0.8, topK: 40, topP: 0.9, seed: 7 }
+ * const options: SamplerOptions = { temperature: 0.8, topK: 40, topP: 0.9, presence: 1.5, seed: 7 }
  * ```
  */
 export interface SamplerOptions {
@@ -1687,6 +2404,8 @@ export interface SamplerOptions {
 	readonly topK?: number
 	/** Holds the probability the kept highest-logit tokens reach; mirrors the `top_p` option. */
 	readonly topP?: number
+	/** Holds the penalty subtracted from each recent token's logit; mirrors `presence_penalty`. */
+	readonly presence?: number
 	/** Holds the seed of the draws, an integer from 0 to 2³² − 1. */
 	readonly seed?: number
 }
@@ -1713,6 +2432,8 @@ export interface SamplerInterface {
 	 * Draws one token id from next-token logits.
 	 *
 	 * @param logits - The score of each token in the vocabulary, by id
+	 * @param tokens - The token ids the logits follow, prompt and draws, whose last 64 the presence
+	 * penalty reads. Default: none, so no token is penalized
 	 * @returns The drawn token id
 	 *
 	 * @example
@@ -1720,7 +2441,7 @@ export interface SamplerInterface {
 	 * const token = sampler.sample(logits) // one id below logits.length
 	 * ```
 	 */
-	sample(logits: Float32Array): number
+	sample(logits: Float32Array, tokens?: readonly number[]): number
 }
 
 /**
@@ -1739,12 +2460,16 @@ export interface SamplerInterface {
 export type GenerationReason = 'end' | 'limit' | 'context'
 
 /**
- * Configures one generation: the sampler that draws each token and the cap on new tokens.
+ * Configures one generation: the sampler that draws each token, the cap on new tokens, and the
+ * drafter that proposes tokens ahead.
  *
  * @remarks
  * `sampler` draws each token. Default: the token with the highest logit, the lowest id among equal
  * logits, with no randomness. `limit` is the most tokens the generation draws, a positive integer.
  * Default: no cap, so the generation runs until an end-of-generation token or the backbone's `limit`.
+ * `drafter` proposes the tokens after each drawn one, which the backbone checks in one forward; it
+ * changes no token the generation yields. A drafter bound to another backbone refuses with the
+ * `BINDING` code. Default: none, so each step forwards one token.
  *
  * @example
  * ```ts
@@ -1756,10 +2481,15 @@ export interface GenerationOptions {
 	readonly sampler?: SamplerInterface
 	/** Holds the most tokens the generation draws. */
 	readonly limit?: number
+	/** Holds the drafter that proposes tokens ahead. */
+	readonly drafter?: DrafterInterface
 }
 
 /**
- * Carries how a backbone's generation ended.
+ * Carries how a backbone's generation ended, and what its drafter proposed.
+ *
+ * @remarks
+ * `drafter` is present only when the generation ran with one.
  *
  * @example
  * ```ts
@@ -1769,6 +2499,8 @@ export interface GenerationOptions {
 export interface GenerationResult {
 	/** Holds why the generation ended. */
 	readonly reason: GenerationReason
+	/** Holds the drafter's proposed and kept counts, where the generation ran with one. */
+	readonly drafter?: DrafterResult
 }
 
 /**
@@ -1858,6 +2590,145 @@ export interface ChatTemplateInterface {
 	 * ```
 	 */
 	render(messages: readonly Message[], options?: ChatTemplateRenderOptions): string
+}
+
+/**
+ * Configures one render of a chat format, and the parse of the reply after it: the reasoning switch
+ * and the tools the request advertises.
+ *
+ * @remarks
+ * `think` mirrors Ollama's `think` request field. If `true`, the prompt opens the reply's reasoning
+ * and the parser reads it apart from the content; if `false`, the prompt closes an empty reasoning
+ * block and the parser reads content alone. Default: the format's own, `true` for Ollama's `qwen3.5`
+ * renderer. `tools` holds the tool definitions the system turn advertises, which the parser also
+ * types each call's arguments by. Default: none.
+ *
+ * @example
+ * ```ts
+ * const options: ChatFormatOptions = { think: false, tools: [{ name: 'refund', parameters }] }
+ * ```
+ */
+export interface ChatFormatOptions {
+	/** If `true`, the reply opens with reasoning; if `false`, it opens with content. */
+	readonly think?: boolean
+	/** Holds the tool definitions the request advertises. */
+	readonly tools?: ProviderRequest['tools']
+}
+
+/**
+ * Carries what a chat parser has read of one reply: its reasoning, its content, and its tool calls.
+ *
+ * @remarks
+ * `thinking` joins every `thinking` delta the parser returned, and `content` every `content` delta,
+ * each in order. `calls` holds each tool call the reply closed, in reply order, with its arguments
+ * typed by the tool's declared schema.
+ *
+ * @example
+ * ```ts
+ * const result: ChatParserResult = { thinking: 'The order is late.', content: '', calls: [call] }
+ * ```
+ */
+export interface ChatParserResult {
+	/** Holds the reasoning read so far. */
+	readonly thinking: string
+	/** Holds the content read so far. */
+	readonly content: string
+	/** Holds each tool call read so far, in reply order. */
+	readonly calls: NonNullable<ProviderResult['tools']>
+}
+
+/**
+ * Splits one reply's generated text into reasoning, content, and tool calls as the text streams.
+ *
+ * @remarks
+ * `read` takes each piece of decoded text in order and returns the deltas it settles; text that may
+ * still open or close a tag is held back until a later piece settles it. `stop` ends the reply and
+ * returns the deltas the held text settles, as the format's own parser settles them. `result` holds
+ * everything read so far. A call the parser cannot read throws with the `FORMAT` code, and a `read`
+ * or `stop` after `stop` throws with the `ARGUMENT` code. One parser reads one reply.
+ *
+ * @example
+ * ```ts
+ * const parser = format.parse(messages, { think: true })
+ * const deltas = [...parser.read('The order is late.\n</think>\n\nIt ships today.'), ...parser.stop()]
+ * parser.result.content // 'It ships today.'
+ * ```
+ */
+export interface ChatParserInterface {
+	/** Holds what the parser has read of the reply so far. */
+	readonly result: ChatParserResult
+	/**
+	 * Reads one piece of the reply's text and returns the deltas it settles.
+	 *
+	 * @param text - The next piece of decoded text
+	 * @returns The `thinking` and `content` deltas the piece settles, in order
+	 *
+	 * @example
+	 * ```ts
+	 * parser.read('The order is late.\n</th') // [{ channel: 'thinking', text: 'The order is late.' }]
+	 * ```
+	 */
+	read(text: string): readonly ProviderDelta[]
+	/**
+	 * Ends the reply and returns the deltas the held text settles.
+	 *
+	 * @returns The `thinking` and `content` deltas the held text settles, in order
+	 *
+	 * @example
+	 * ```ts
+	 * const deltas = parser.stop() // what the held text settles
+	 * parser.result.content // every content delta of the reply, joined
+	 * ```
+	 */
+	stop(): readonly ProviderDelta[]
+}
+
+/**
+ * Renders a conversation into prompt text and opens the parser of the reply, as one model's chat
+ * format writes and reads them.
+ *
+ * @remarks
+ * The seam beside the Jinja `ChatTemplateInterface`: a format writes what a template cannot, such as
+ * the built-in renderer Ollama writes a model's prompt with in place of the model's own template.
+ * `render` writes every message with its reasoning, its tool calls, and its tool results, each image
+ * as the tag that marks its place, the tools `options` advertises, and the text that opens the
+ * assistant's reply; it refuses a conversation the format cannot write with the `ARGUMENT` code.
+ * `parse` returns a fresh parser for the reply that follows the text `render` writes for the same
+ * messages and options.
+ *
+ * @example
+ * ```ts
+ * const prompt = format.render(messages, { think: false })
+ * const parser = format.parse(messages, { think: false })
+ * ```
+ */
+export interface ChatFormatInterface {
+	/**
+	 * Renders a conversation into prompt text that opens the assistant's reply.
+	 *
+	 * @param messages - The conversation, in order
+	 * @param options - The reasoning switch and the advertised tools
+	 * @returns The prompt text
+	 *
+	 * @example
+	 * ```ts
+	 * format.render([{ id: 'm1', role: 'user', content: 'Hi' }], { think: false })
+	 * ```
+	 */
+	render(messages: readonly Message[], options?: ChatFormatOptions): string
+	/**
+	 * Returns a fresh parser for the reply that follows a render.
+	 *
+	 * @param messages - The conversation the render wrote
+	 * @param options - The reasoning switch and the advertised tools the render read
+	 * @returns The parser of one reply
+	 *
+	 * @example
+	 * ```ts
+	 * const parser = format.parse([{ id: 'm1', role: 'user', content: 'Hi' }], { think: false })
+	 * ```
+	 */
+	parse(messages: readonly Message[], options?: ChatFormatOptions): ChatParserInterface
 }
 
 /**
@@ -2108,8 +2979,8 @@ export interface ChatTemplateToken {
 }
 
 /**
- * Configures a learn provider: its identity, the backbone it generates with, its chat template, its
- * sampling, its token cap, and its stop strings.
+ * Configures a learn provider: its identity, the backbone it generates with, its chat template or
+ * chat format, its sampling, its token cap, and its stop strings.
  *
  * @remarks
  * `id` defaults to a random UUID, and `name` defaults to `'learn'`. `template` is a chat template's
@@ -2117,7 +2988,11 @@ export interface ChatTemplateToken {
  * of the base file's `chat_template`; the file's template is then never compiled, so a base whose own
  * template the subset refuses, or that carries none, takes one here. The tokenizer's `begin` and
  * `end` texts stay its `bos_token` and `eos_token` variables. Default: the template the base file
- * carries. `sampler` configures the sampler
+ * carries. `format` renders each conversation and parses each reply in place of a template: the
+ * provider then admits a request's `think` and `tools` and the tool calls its history holds, passes
+ * them to the format, and returns the reasoning and the calls the format's parser reads. Options that
+ * hold both `template` and `format` refuse with the `ARGUMENT` code. Default: none, so the provider
+ * renders with a template and generates plain text. `sampler` configures the sampler
  * the provider builds for each call, so a set `seed` repeats the same text on every call. Each of its
  * keys defaults alone to Ollama's default: `temperature` 0.8, `topK` 40, and `topP` 0.9. `limit` is
  * the most tokens one call generates, a positive integer. Default: no cap, so a call runs until an
@@ -2138,6 +3013,8 @@ export interface LearnProviderOptions {
 	readonly backbone: BackboneInterface
 	/** Holds the chat template's Jinja source rendered in place of the base file's. */
 	readonly template?: string
+	/** Holds the chat format that renders each conversation and parses each reply. */
+	readonly format?: ChatFormatInterface
 	/** Holds the options of the sampler each call builds. */
 	readonly sampler?: SamplerOptions
 	/** Holds the most tokens one call generates. */

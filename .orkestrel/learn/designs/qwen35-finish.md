@@ -41,6 +41,10 @@ Each claim names its failing control (C3), and each reads on the 0.8B files unle
    - **Prompt token count:** learn's count equals Ollama's `prompt_eval_count`.
    - **Forced next token:** learn agrees with Ollama at 100% of at least 384 decisive positions on
      the sealed image set (C17).
+   - **Generation after an image:** a greedy reply to an image prompt through `createAgent` with
+     default options equals Ollama's `/api/chat` reply tokens on the sealed image prompts (the
+     Orchestrator's ruling of 2026-11-28, on `s1-types`' report: image input is no use without a
+     reply).
    - **Controls:** a PNG copy with one pixel changed by one level reads different values, and a
      swapped image fails.
 6. **The draft block keeps every token, and its speed is read** (C3, C4).
@@ -96,6 +100,10 @@ sealed digest moves (C6).
   - **The projector reader** reads architecture `clip`.
   - **The vision forward** runs the patch convolution, `LayerNorm`, the 2-D rotary, unmasked
     attention, the table GELU, and the merger into the text model's embedding space.
+  - **Images through the provider:** `LearnProvider` reads a user turn's base64 `images` through
+    `@orkestrel/codec`, tells PNG from JPEG by signature, decodes and prepares each image, encodes it
+    in the encoder's own memory, and generates after the image rows. `generate` takes the same
+    `SequenceEntry` values `predict` takes.
 - **Image rows in the backbone:**
   - Embedding rows stand in place of token ids.
   - The cache row and the rotary position separate. Today one `past` serves both
@@ -141,6 +149,8 @@ new test follows § Practices' title grammar.
 | `s1-encoder` | the projector reader and the vision forward, in their own memory and executor | 3.5 | `s1-types` |
 | `s1-draft` | the draft probe (C4), the draft reader and forward, and the accept loop over `s1-backbone`'s seams | 1.5 after the backbone | `s1-backbone` |
 | `s1-kformats` | the tiny K-format files and their reading (C1) | 0.5 | `s1-types` |
+| `s1-large` | files past 2 GiB: a host-free SHA-256 for inputs of 2^31 bytes or more, reads in pieces, and `ROADMAP.md` item 8 (found by `s1-agree4b`) | 1.5 | the design |
+| `s1-imagechat` | images through `LearnProvider`: base64 through `@orkestrel/codec`, the PNG and JPEG choice, the encoder, and generation after image rows | 1.5 | `s1-formats`, `s1-encoder`, `s1-png`, `s1-draft` |
 | `s1-daemon` | the daemon's model creation, the 2 GiB upload, the 0.8B projector and draft downloads, and the absence-wait fix | 1.5 | the 4B recording |
 | `s1-agree4b` | learn's forced rows on the 4B set, the agreement test, and the planted control under learn; one 4B forced row timed first | 1.5 | the 4B recording |
 | `s1-sets` | the sealed conversations, replies, images, and draft runs, each with reserve rows for one repair round and a small open set for the writers, authored by tracked generators and recorded on Ollama, beside the builds (C12) | 2 | `s1-daemon` |
@@ -181,3 +191,167 @@ user's decision. Until it is made, `s1-jpeg` holds; every other unit runs.
   and the head in a draft layer.
 - `plan.md` § Open design questions names the `*-mtp-*` tags alone. The default `0.8b` tag carries
   and runs the head too.
+
+## 8. Name table
+
+`s1-types` wrote the types and seams in `src/core/types.ts` and their guide rows. This table gives
+each build unit the files it owns whole, the `types.ts` declarations it alone may revise, and the
+names it alone may add or revise in each shared kind file. Each unit owns the names its row lists,
+and any further name whose camelCase words, or whose constant prefix, its row's pattern names. No
+name and no pattern sits in two rows. A unit that needs a name outside its row stops per
+`.agents/orchestration.md` § Deviation protocol.
+
+The shared kind files are `src/core/types.ts`, `helpers.ts`, `constants.ts`, `parsers.ts`,
+`factories.ts`, `templates.ts`, and `index.ts`; `tests/src/core/helpers.test.ts`,
+`tests/src/core/factories.test.ts`, `tests/setup.ts`, both `integration.test.ts` files under
+`tests/src/core/` and `tests/src/browser/`, and `tests/guides.test.ts`; and `guides/learn.md`. In a
+test file a unit owns the `describe` blocks named for its names. In the guide it owns the Surface rows
+and Methods tables of its names and the subsection its row names. `tests/setup.ts` and the kernel
+integration tests open to the units once `s1-carry` has landed (`5b362cc`).
+
+The new folders follow the plural rule: `src/core/formats/`, `src/core/encoders/`, and
+`src/core/drafters/`. The draft block's entity is `Drafter`, because `@orkestrel/probe` owns the bare
+name `Draft`; it stays apart from the decision `Head`.
+
+One handoff is serial. `Backbone.ts` has one writer at a time (C7): `s1-backbone` first, then
+`s1-draft`, which writes `generate`'s accept loop once `s1-backbone` has landed.
+
+### `s1-backbone`
+
+- **Owns whole:** `src/core/backbones/Backbone.ts` until `s1-draft` takes `generate`; both files
+  under `src/core/mixers/`; and their tests under `tests/src/core/backbones/` and
+  `tests/src/core/mixers/`.
+- **`types.ts`:** `Architecture` (its `sections`), `RotaryPosition`, `MixerInterface`,
+  `SequenceEntry`, `BackboneInterface` but its `generate`, `BackboneOptions`, `BackboneInput`,
+  `MemoryLayout`, `RoundLayout`, `ForwardResult`, and `DeltaState`.
+- **`helpers.ts`:** adds `computeRotaryPositions`, `countSequenceRows`, `buildImageSequence`,
+  `computeRoundLayout`, `copyDeltaState`, and `restoreDeltaState`; revises `readArchitecture`,
+  `computeRotaryTable`, `computeSharedPrefix`, `checkForward`, and `checkBackboneOptions`. Pattern:
+  the words `Sequence`, `Rotary`, `Round`, and `DeltaState`.
+- **`constants.ts`:** `ROUND_ROWS`. Pattern: `ROUND_`, `SEQUENCE_`, `ROTARY_`.
+- **`factories.ts`:** revises `createBackbone`, which sizes the memory for `RoundLayout`.
+- **Also:** `Backbone.generate` passes its sequence to `sample`, so the presence penalty reads it.
+- **Guide:** the rows of its names, the `Backbone` class row, and `BackboneInterface`'s Methods
+  table.
+
+### `s1-formats`
+
+- **Owns whole:** `src/core/formats/Qwen35Format.ts`, `src/core/formats/Qwen35Parser.ts`,
+  `src/core/providers/LearnProvider.ts`, `src/core/samplers/Sampler.ts`, and their tests under
+  `tests/src/core/formats/`, `tests/src/core/providers/`, and `tests/src/core/samplers/`.
+- **`types.ts`:** `ChatFormatOptions`, `ChatFormatInterface`, `ChatParserInterface`,
+  `ChatParserResult`, `SamplerOptions`, `SamplerInterface`, and `LearnProviderOptions`.
+- **`helpers.ts` and `parsers.ts`:** adds `renderQwen35Prompt`, `renderGoJSON`, `renderGoValue`,
+  `trimGoSpace`, `renderImageTags`, `computeHeldSuffix`, `readToolCall`, `typeToolArgument`, and
+  `penalizePresence`; revises `checkProviderRequest`, `checkProviderOptions`, `checkSamplerOptions`,
+  and `resolveProviderSampler`. Pattern: the words `Qwen35`, `Go`, `Tool`, `Think`, `Presence`, and
+  `Provider`.
+- **`constants.ts`:** `PRESENCE_WINDOW`. Pattern: `PRESENCE_`, `TOOL_`, `THINK_`, `GO_`, and every new
+  `QWEN35_` constant.
+- **`templates.ts`:** removes `QWEN35_CHAT_TEMPLATE` after claim 3's equality control, with
+  `s1-train`'s re-pin (C15).
+- **`factories.ts`:** `createQwen35Format`. **`index.ts`:** the rows of both `formats/` files.
+- **`tests/guides.test.ts`:** the flagship cases that read `QWEN35_CHAT_TEMPLATE` or a learn provider.
+- **Guide:** the rows of its names, a new "Chat formats" Surface subsection, § Chat templates'
+  retirement text, and the Methods tables of `Qwen35Format`, `Qwen35Parser`, `LearnProvider`, and
+  `Sampler`.
+
+### `s1-png`
+
+- **Owns whole:** its PNG fixtures under `tests/fixtures/png/` and their tracked generator.
+- **`types.ts`:** `Raster`, `ImageGrid`, and `ImageTensor`.
+- **`helpers.ts`:** adds `decodePNG`, `computeImageGrid`, `resizeRaster`, `normalizeRaster`,
+  `prepareImage`, and `computeBicubicWeights`. Pattern: the words `PNG`, `Raster`, `ImageGrid`,
+  `Bicubic`, and `Resample`.
+- **`constants.ts`:** `PNG_SIGNATURE`. Pattern: `PNG_`, `IMAGE_`, `RESAMPLE_`.
+- **Guide:** a new "Image preparation" Surface subsection.
+
+### `s1-jpeg`
+
+- **Owns whole:** its JPEG fixtures under `tests/fixtures/jpeg/` and their generator, once § 6's
+  source is the user's ruling.
+- **`types.ts`:** none; it writes a `Raster`.
+- **`helpers.ts`:** adds `decodeJPEG`, and adds `decodeImage`'s JPEG branch once `s1-imagechat` has
+  landed. Pattern: the words `JPEG`, `Huffman`, `IDCT`, `Chroma`, and `YCbCr`.
+- **`constants.ts`:** pattern `JPEG_`.
+- **Guide:** a new "JPEG decoding" Surface subsection.
+
+### `s1-encoder`
+
+- **Owns whole:** `src/core/encoders/Encoder.ts`, `src/core/kernels/Kernel.ts`, both files under
+  `src/core/executors/`, and their tests under `tests/src/core/encoders/`,
+  `tests/src/core/kernels/`, and `tests/src/core/executors/`.
+- **`types.ts`:** `Projector`, `NormLayout`, `LinearLayout`, `VisionBlockLayout`, `ProjectorLayout`,
+  `VisionLayout`, `VisionContext`, `ImageEmbedding`, `EncoderInterface`, `EncoderOptions`,
+  `EncoderInput`, `ExecutorContext`, `ExecutorInterface`, and `ThreadContext`.
+- **`helpers.ts`:** adds `readProjector`, `computeProjectorLayout`, `computeVisionLayout`,
+  `writeProjectorWeights`, `computePatchAngles`, and `computeGELU`; revises `checkContext`,
+  `buildMultiplyArguments`, and `buildQuantizeArguments` for a `VisionContext`, leaving every decoder
+  multiply's bits unchanged. Pattern: the words `Projector`, `Vision`, `GELU`, `Patch`, `Encoder`, and
+  `LayerNorm`.
+- **`constants.ts`:** `KERNEL_PROGRAM`'s vision branch, if the thread executor needs one. Pattern:
+  `CLIP_`, `VISION_`, `PROJECTOR_`, `GELU_`, `ENCODER_`.
+- **`factories.ts`:** `createEncoder`. **`index.ts`:** the `encoders/` row.
+- **Guide:** a new "Vision encoder" Surface subsection, the rows of its names, and the `Encoder` class
+  row; `EncoderInterface`'s Methods table serves the class.
+
+### `s1-draft`
+
+- **Owns whole:** `src/core/drafters/Drafter.ts`, its test under `tests/src/core/drafters/`, the
+  draft probe under `tmp/probes/`, and, after `s1-backbone` lands, `Backbone.generate` with the
+  generation cases of `tests/src/core/backbones/Backbone.test.ts`.
+- **`types.ts`:** `DrafterLayout`, `DrafterInterface`, `DrafterOptions`, `DrafterInput`,
+  `DrafterResult`, `GenerationOptions`, `GenerationResult`, and `BackboneInterface.generate`.
+- **`helpers.ts`:** adds `readDrafterArchitecture`, `computeDrafterLayout`, `writeDrafterWeights`, and
+  `checkDrafterBinding`; revises `checkGeneration`. Pattern: the words `Drafter` and `Accept`.
+- **`constants.ts`:** `DRAFTER_COUNT`. Pattern: `DRAFTER_`.
+- **`factories.ts`:** `createDrafter`. **`index.ts`:** the `drafters/` row.
+- **Guide:** a new "Drafter" Surface subsection, the rows of its names, and the `Drafter` class row;
+  `DrafterInterface`'s Methods table serves the class.
+
+### `s1-kformats`
+
+- **Owns:** the `describe` blocks over K-format fixtures in both `integration.test.ts` files, and the
+  `tests/setup.ts` declarations whose names hold `Q4_K` or `Q6_K` after this unit starts.
+- **Shared kind files under `src/`:** none.
+
+### The other units
+
+- **`s1-daemon`:** the files under `studies/generation/` it changes, `tests/studies/daemon.test.ts`,
+  and the study's own kind files there. No `src/` name.
+- **`s1-agree4b`, `s1-sets`, and `s1-readings`:** their files under `tests/service/`, `studies/`, and
+  `tmp/`. No `src/` name; a reading that needs one stops.
+- **`s1-train`:** train's checkout alone.
+- **`s1-guide`:** the guide's narrative outside § Surface and § Methods, `ROADMAP.md`, and the plan.
+
+### Seams the units build against
+
+- **`ExecutorInterface.start`** takes a `VisionContext` beside an `ExecutorContext`. The executors
+  accept one only once `s1-encoder` lands; until then a vision context fails in `checkContext`.
+- **`BackboneInterface.predict`** takes `SequenceEntry` values. `generate` takes them too, by the
+  Orchestrator's ruling of 2026-11-28: `s1-draft` widens its prompt with the accept loop and updates
+  `createRecordingBackbone` in `tests/setup.ts`, which the widening breaks today, and keeps the
+  draft off while a sequence holds image rows (C16).
+- **Images through the provider** are `s1-imagechat`'s, by the same ruling. It adds `decodeImage`,
+  which tells PNG from JPEG by signature and refuses JPEG with `FORMAT` until `s1-jpeg` adds that
+  branch.
+
+### `s1-large`
+
+- **Owns whole:** `src/server/sources/FileSource.ts`, `src/core/sources/HTTPSource.ts`, their tests
+  under `tests/src/server/sources/` and `tests/src/core/sources/`, and one new `service` file that
+  loads the 4B file.
+- **`helpers.ts`:** revises `digestBytes` and `readGGUFFile`; adds the host-free SHA-256. Pattern: the
+  words `SHA256`, `Digest`, and `Piece`.
+- **`constants.ts`:** pattern `SHA256_` (beside the existing `SHA256_PATTERN`, which it leaves as it
+  is) and `PIECE_`.
+- **Guide:** the rows of its names, and the source classes' Methods tables.
+
+### `s1-imagechat`
+
+- **Owns whole:** `src/core/providers/LearnProvider.ts` once `s1-formats` has landed, and the image
+  cases of its tests.
+- **`types.ts`:** the image members of `LearnProviderOptions`, after `s1-formats`.
+- **`helpers.ts`:** adds `decodeImage` and `encodeImages`; revises `checkProviderRequest` for images.
+  Pattern: the words `ImageChat` and `DecodeImage`.
+- **Guide:** the provider's image rows and the image example of § Surface's provider subsection.
