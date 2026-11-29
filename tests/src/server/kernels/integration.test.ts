@@ -10,6 +10,11 @@ import {
 	createAddressMemories,
 	DELTA_CASES,
 	matchesBits,
+	buildQ4_KQ6_KBase,
+	buildQ4_KQ6_KReadings,
+	flipTensorBit,
+	Q4_K_Q6_K_CASES,
+	Q4_K_Q6_K_MATRICES,
 } from '../../../setup.js'
 
 // The delta kernels on Node: `tests/src/browser/kernels/integration.test.ts` runs the same cases in
@@ -29,6 +34,35 @@ describe('the delta kernels serially and on Node workers', { timeout: 60_000 }, 
 			})
 		}
 	}
+})
+
+// The 4-bit K formats on every matrix kind of a tiny `qwen35` file, on Node:
+// `tests/src/browser/kernels/integration.test.ts` runs the same cases in Chromium. The control loads
+// a copy of the file with one scale's sign flipped and reads it against the base.
+describe('writeWeights', { timeout: 60_000 }, () => {
+	it.for(Q4_K_Q6_K_CASES)(
+		"places every matrix of a %s qwen35 file for the TypeScript reference's bits serially and on two and three Node workers",
+		async ([format]) => {
+			expect(
+				await buildQ4_KQ6_KReadings(createNodeThreadHost, buildQ4_KQ6_KBase(format)),
+			).toStrictEqual(Q4_K_Q6_K_MATRICES.map((name) => [name, [format], [true, true, true]]))
+		},
+	)
+
+	it.for(Q4_K_Q6_K_CASES)(
+		'carries a flipped ssm_alpha scale of a %s file into other bits of that matrix alone, on Node',
+		async ([format, sign]) => {
+			const base = buildQ4_KQ6_KBase(format)
+			const readings = await buildQ4_KQ6_KReadings(
+				createNodeThreadHost,
+				base,
+				flipTensorBit(base, 'blk.0.ssm_alpha.weight', sign),
+			)
+			expect(readings.filter(([, , matched]) => matched.includes(false))).toStrictEqual([
+				['blk.0.ssm_alpha.weight', [format], [false, false, false]],
+			])
+		},
+	)
 })
 
 // The kernels' addresses, on Node: `tests/src/browser/kernels/integration.test.ts` runs the same

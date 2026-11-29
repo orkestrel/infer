@@ -96,7 +96,11 @@ import {
 	computeMixers,
 	exponentiate,
 	quantizeQ8_0Row,
+	quantizeQ8_KRow,
 	widenTensor,
+	BLOCK_TENSORS,
+	buildRunCommands,
+	collectBlockRuns,
 } from '@src/core'
 import { collectQuestionKeys } from '@orkestrel/agent'
 import { attempt, seededRandom } from '@orkestrel/contract'
@@ -3129,6 +3133,233 @@ export async function buildAddressReadings(
 		}
 	}
 	return readings
+}
+
+/**
+ * Holds the shape of the tiny `Q4_K` and `Q6_K` files: three delta blocks then an attention block,
+ * every matrix a whole number of 256-value blocks wide, 4 query heads of 64 lanes over 2 key-value
+ * heads, and delta blocks of 2 key heads and 4 value heads of 64 lanes.
+ */
+export const Q4_K_Q6_K_ARCHITECTURE: Architecture = Object.freeze({
+	family: 'qwen35',
+	dimension: 256,
+	layers: 4,
+	queries: 4,
+	groups: 2,
+	head: 64,
+	rotary: 8,
+	width: 512,
+	vocabulary: 264,
+	theta: 10_000_000,
+	epsilon: Math.fround(1e-6),
+	delta: Object.freeze({ interval: 4, keys: 2, values: 4, head: 64, taps: 4 }),
+})
+
+/**
+ * Lists each 4-bit K format with the sign bit of the first block's scale, counted from a tensor's
+ * first byte: a `Q4_K` block stores that scale from byte 0, and a `Q6_K` block from byte 208.
+ */
+export const Q4_K_Q6_K_CASES: ReadonlyArray<readonly [format: 'Q4_K' | 'Q6_K', sign: number]> =
+	Object.freeze([
+		['Q4_K', 15],
+		['Q6_K', 1679],
+	])
+
+/**
+ * Lists the matrices `buildQ4_KQ6_KReadings` reads, in order: the embedding, then each matrix of the
+ * first delta block and of the attention block.
+ */
+export const Q4_K_Q6_K_MATRICES: readonly string[] = Object.freeze([
+	'token_embd.weight',
+	'blk.0.attn_qkv.weight',
+	'blk.0.attn_gate.weight',
+	'blk.0.ssm_beta.weight',
+	'blk.0.ssm_alpha.weight',
+	'blk.0.ssm_out.weight',
+	'blk.0.ffn_gate.weight',
+	'blk.0.ffn_up.weight',
+	'blk.0.ffn_down.weight',
+	'blk.3.attn_q.weight',
+	'blk.3.attn_k.weight',
+	'blk.3.attn_v.weight',
+	'blk.3.attn_output.weight',
+	'blk.3.ffn_gate.weight',
+	'blk.3.ffn_up.weight',
+	'blk.3.ffn_down.weight',
+])
+
+/**
+ * Builds a `qwen35` file of `Q4_K_Q6_K_ARCHITECTURE` whose matrices are random blocks of one 4-bit K
+ * format, drawn from one seed, and whose gains, vectors, and convolution taps are zero `F32`: a file
+ * for kernel readings, not for a forward.
+ *
+ * @param format - The format of each matrix
+ * @returns The file's bytes
+ */
+export function buildQ4_KQ6_KBase(format: 'Q4_K' | 'Q6_K'): Uint8Array<ArrayBuffer> {
+	const { dimension, width, queries, groups, head, vocabulary, delta } = Q4_K_Q6_K_ARCHITECTURE
+	const { keys, values, head: state } = requireValue(delta, 'the K-format delta blocks')
+	const inner = values * state
+	const channels = (2 * keys + values) * state
+	const records = buildHybridTensors(
+		4,
+		{ 'output_norm.weight': [dimension], 'token_embd.weight': [dimension, vocabulary] },
+		{
+			'attn_norm.weight': [dimension],
+			'attn_qkv.weight': [dimension, channels],
+			'attn_gate.weight': [dimension, inner],
+			'ssm_beta.weight': [dimension, values],
+			'ssm_alpha.weight': [dimension, values],
+			'ssm_dt.bias': [values],
+			ssm_a: [values],
+			'ssm_conv1d.weight': [4, channels],
+			'ssm_norm.weight': [state],
+			'ssm_out.weight': [inner, dimension],
+			'post_attention_norm.weight': [dimension],
+			'ffn_gate.weight': [dimension, width],
+			'ffn_up.weight': [dimension, width],
+			'ffn_down.weight': [width, dimension],
+		},
+		{
+			'attn_norm.weight': [dimension],
+			'attn_q.weight': [dimension, 2 * queries * head],
+			'attn_k.weight': [dimension, groups * head],
+			'attn_v.weight': [dimension, groups * head],
+			'attn_q_norm.weight': [head],
+			'attn_k_norm.weight': [head],
+			'attn_output.weight': [queries * head, dimension],
+			'post_attention_norm.weight': [dimension],
+			'ffn_gate.weight': [dimension, width],
+			'ffn_up.weight': [dimension, width],
+			'ffn_down.weight': [width, dimension],
+		},
+		format,
+	)
+	const last = requireValue(records.at(-1), 'a K-format tensor')
+	const data = new Uint8Array(last.offset + computeTensorBytes(last))
+	for (const [index, record] of records.entries()) {
+		if (record.format !== format) continue
+		const blocks = computeTensorBytes(record) / GGUF_BLOCKS[format].bytes
+		writeRandomBlocks(format, data, record.offset, blocks, 0x4b + index)
+	}
+	return buildGGUF(
+		buildHybridMetadata([
+			['qwen35.embedding_length', { encoding: 'uint32', value: dimension }],
+			['qwen35.feed_forward_length', { encoding: 'uint32', value: width }],
+			['qwen35.attention.head_count', { encoding: 'uint32', value: queries }],
+			['qwen35.attention.head_count_kv', { encoding: 'uint32', value: groups }],
+			['qwen35.attention.key_length', { encoding: 'uint32', value: head }],
+			['qwen35.attention.value_length', { encoding: 'uint32', value: head }],
+			['qwen35.ssm.state_size', { encoding: 'uint32', value: state }],
+			['qwen35.ssm.inner_size', { encoding: 'uint32', value: inner }],
+			['qwen35.rope.freq_base', { encoding: 'float32', value: 10_000_000 }],
+		]),
+		records,
+		data,
+	)
+}
+
+/**
+ * Builds the readings of a `Q4_K` or `Q6_K` file's matrices on a host, in the strict mode:
+ * `writeWeights` places the loaded file into a shared memory where `computeWeightLayout` lays out the
+ * base, and the module multiplies each fused run over 4 activation rows on the serial executor and
+ * through `KERNEL_PROGRAM` on two and on three workers. Each matrix's output rows are compared, bit
+ * for bit, with the TypeScript reference computed from that matrix's own bytes in the base.
+ *
+ * @param host - Creates the host's thread host
+ * @param base - The file the layout and the reference read
+ * @param loaded - The file the memory takes its weights from, of the base's tensor records; default:
+ * the base
+ * @returns Each `Q4_K_Q6_K_MATRICES` matrix of such a file, with the formats of its member's runs and
+ * whether the serial executor, two workers, and three workers matched the reference
+ */
+export async function buildQ4_KQ6_KReadings(
+	host: ThreadHostFunction,
+	base: Uint8Array<ArrayBuffer>,
+	loaded: Uint8Array<ArrayBuffer> = base,
+): Promise<
+	ReadonlyArray<
+		readonly [name: string, formats: readonly WeightFormat[], matched: readonly boolean[]]
+	>
+> {
+	const header = readGGUFHeader(base)
+	const architecture = readArchitecture(header.metadata)
+	const limit = 8
+	const count = 4
+	const weights = computeWeightLayout(architecture, limit, header.tensors)
+	const { activations } = computeMemoryLayout(architecture, limit)
+	const members = [
+		{ names: ['token_embd.weight'], runs: [weights.embedding] },
+		...[0, 3].flatMap((layer) => {
+			const block = requireValue(weights.blocks[layer], `block ${layer}`)
+			const runs = collectBlockRuns(block)
+			return ['projection', 'output', 'gate', 'down'].map((member) => ({
+				names: Object.entries(BLOCK_TENSORS.qwen35[block.mixer])
+					.filter(([, holder]) => holder === member)
+					.map(([suffix]) => `blk.${layer}.${suffix}`),
+				runs: requireValue(runs.get(member), `the ${member} runs`),
+			}))
+		}),
+	].map(({ names, runs }) => {
+		const tensors = names.map((name) => readHybridTensor(base, header, name))
+		const columns = requireValue(tensors[0]?.dimensions[0], 'the columns of a member')
+		const stride = tensors.reduce((sum, tensor) => sum + (tensor.dimensions[1] ?? 0), 0)
+		const input = new Float32Array(count * columns)
+		writeActivationRows(256, input, 0, columns, count, 0xac7 + columns)
+		const commands = buildRunCommands(runs, columns, 0, count * columns, stride, count)
+		return { tensors, columns, stride, input, commands }
+	})
+	const module = requireValue(compileKernel(true, true))
+	const pages = Math.ceil(weights.length / MEMORY_PAGE)
+	const arms: Array<readonly Float32Array[]> = []
+	for (const size of [0, 2, 3]) {
+		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true })
+		writeWeights(memory, loaded, readGGUFHeader(loaded), weights)
+		const executor = size === 0 ? createSerialExecutor() : createThreadExecutor(host({ size }))
+		try {
+			await executor.start({ memory, module, strict: true, architecture, limit })
+			arms.push(
+				members.map(({ columns, stride, input, commands }) => {
+					new Float32Array(memory.buffer).set(input, activations)
+					for (const command of commands) executor.multiply(command)
+					return readRegion(memory, activations + count * columns, count * stride)
+				}),
+			)
+		} finally {
+			await executor.destroy()
+		}
+	}
+	return members.flatMap(({ tensors, columns, stride, input, commands }, member) =>
+		tensors.map((tensor, index): readonly [string, readonly WeightFormat[], readonly boolean[]] => {
+			const rows = tensor.dimensions[1] ?? 0
+			const first = tensors
+				.slice(0, index)
+				.reduce((sum, prior) => sum + (prior.dimensions[1] ?? 0), 0)
+			const dot = tensor.format === 'Q4_K' ? computeQ4_KDot : computeQ6_KDot
+			const quantized = Array.from({ length: count }, (_, token) =>
+				joinBytes([tensor.bytes, quantizeQ8_KRow(input, token * columns, columns)]),
+			)
+			const expected = Float32Array.from({ length: count * rows }, (_, at) => {
+				const token = Math.floor(at / rows)
+				const joined = requireValue(quantized[token], 'an activation row')
+				return dot(
+					new DataView(joined.buffer),
+					(at - token * rows) * (tensor.bytes.length / rows),
+					tensor.bytes.length,
+					columns,
+				)
+			})
+			const matched = arms.map((outputs) => {
+				const output = requireValue(outputs[member], 'a member output')
+				const actual = Float32Array.from({ length: count * rows }, (_, at) => {
+					const token = Math.floor(at / rows)
+					return output[token * stride + first + at - token * rows] ?? Number.NaN
+				})
+				return matchesBits(actual, expected)
+			})
+			return [tensor.name, commands.map((command) => command.format), matched]
+		}),
+	)
 }
 
 /** Lists sequences of the tiny hybrid base from one token to its limit, each a cold predict's input. */
