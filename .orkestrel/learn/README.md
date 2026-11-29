@@ -1,10 +1,10 @@
 # learn campaign folder
 
-The live campaign is `ROADMAP.md` item 4's second chunk, Qwen3.5's 2B and 4B files, waiting for the user's word; `plan.md` § Sequence holds the road from there to a finished, publishable pair. Item 4's first chunk, Qwen3.5-0.8B, closed on 2026-11-26; item 3, compressed GGUF files, on 2026-11-22; and item 2, text generation on the Llama family, on 2026-11-21. The folder stays until learn and train are finished and published (`tenets.md`).
+The live campaign is the road to a finished, publishable pair, in the five steps of `plan.md` § Sequence (the user, 2026-11-28); its first step, finishing Qwen3.5 (`ROADMAP.md` items 4 and 7), started that day. Item 4's first chunk, Qwen3.5-0.8B, closed on 2026-11-26; item 3, compressed GGUF files, on 2026-11-22; and item 2, text generation on the Llama family, on 2026-11-21. The folder stays until learn and train are finished and published (`tenets.md`).
 
 | File | Holds |
 | --- | --- |
-| `plan.md` | item 4's second chunk's holding plan: the goal, exit criterion, repositories, governing skills, the units carried from the first chunk, open design questions, § Sequence to completion, the user's open decisions, stops, deferrals, practices, and § State |
+| `plan.md` | the plan to publication: the goal and exit criterion of the live step, repositories, governing skills, the units carried from item 4's first chunk, design questions, § Sequence's five steps, the user's § Decisions, stops, deferrals, practices, and § State |
 | `ledger.md` | one row per dispatched unit and per user ruling, from item 4's first chunk's close on |
 | `tenets.md` | the user's standing directives, which every `ROADMAP.md` item holds |
 | `research/compressed.md` | the compressed GGUF formats Ollama's files use, their block layouts, llama.cpp's quantized multiply, and the quantizers Ollama 0.40.16 runs, read for `ROADMAP.md` item 3 and used by item 4 |

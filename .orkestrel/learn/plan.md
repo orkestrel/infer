@@ -3,19 +3,19 @@
 ## Goal
 
 `@orkestrel/learn` and `@orkestrel/train` reach a publishable pair that works well, in the five steps of § Sequence. The first step finishes Qwen3.5 on Ollama's files, as the first chunk runs 0.8B (`designs/qwen35.md`):
-- one larger file, `q4_K_M`, against Ollama, with the 4-bit K formats on every matrix kind;
+- the 4B `q4_K_M` file against Ollama, with the 4-bit K formats on every matrix kind;
 - the thinking and tool-call chat formats;
 - the multi-token-prediction head;
 - image input through the vision tower.
 
 ## Exit criterion
 
-The first step closes as `ROADMAP.md` items 4 and 7 state it. Learn agrees with Ollama on the same files, on images, and on generation. `@orkestrel/train` trains and reads a head on this base on both hosts, over rows no hosted model wrote or labelled. The decision-head reads wait for rows no hosted model wrote or labelled (§ Open decisions). The agreement reads as `guides/learn.md` § Agreement with Ollama reads it: a dedicated CPU daemon, never port 11434, on a set sealed before learn answers it.
+The first step closes as `ROADMAP.md` items 4 and 7 state it. Learn agrees with Ollama on the same files, on images, and on generation. `@orkestrel/train` trains and reads a head on this base on both hosts, over rows no hosted model wrote or labelled. The decision-head reads, and the `tev1` comparison, wait for rows no hosted model wrote or labelled, after publication (the user, 2026-11-28). The agreement reads as `guides/learn.md` § Agreement with Ollama reads it: a dedicated CPU daemon, never port 11434, on a set sealed before learn answers it.
 
 ## Repositories
 
-- **`@orkestrel/learn`:** this repository, private at `https://github.com/orkestrel/learn`, which the user pushes. Its lockfile resolves `@orkestrel/scaffold` from a local tarball, committed by the user (`7c74d6b`).
-- **`@orkestrel/train`:** its own repository beside this one, private at `https://github.com/orkestrel/train`. It follows learn by a tarball pin, committed by the user (`f57ba70`).
+- **`@orkestrel/learn`:** this repository, private at `https://github.com/orkestrel/learn`; the Orchestrator may push `main` (the user, 2026-11-28). Its lockfile resolves `@orkestrel/scaffold` from a local tarball, committed by the user (`7c74d6b`).
+- **`@orkestrel/train`:** its own repository beside this one, private at `https://github.com/orkestrel/train`; the Orchestrator may push `main` (the user, 2026-11-28). It follows learn by a tarball pin, committed by the user (`f57ba70`).
 - **`@orkestrel/agent`** (`https://github.com/orkestrel/agent`): the in-process consumer, coordinated with the agent session.
 - **`@orkestrel/scaffold`** (`https://github.com/orkestrel/scaffold`): the canon.
 
@@ -29,7 +29,7 @@ The first step closes as `ROADMAP.md` items 4 and 7 state it. Learn agrees with 
 
 ## Carried from the first chunk
 
-The first chunk's debrief (`.orkestrel/debrief.md`, D67–D97) carries these in. Each is small, and they may run as one unit ahead of the design round.
+The first chunk's debrief (`.orkestrel/debrief.md`, D67–D97) carries these in. Each is small, and they run as one unit ahead of step 1's design.
 
 1. **The long `service` files** (D91, D97 T4): `compressed.test.ts` (about 19 minutes) and `recording.test.ts` (about 10) each share one setup per model. Split each model's block so one ticket reads one model within the five-minute bound learn gives its peers, or schedule the long tickets in the chunk's closing gate.
 2. **Backbones loaded at collection** (D92, D97 T3): `async` describe bodies under `tests/service/` load their backbones at collection, so `-t` and a timing run load every model in the file. Load in `beforeAll`.
@@ -37,13 +37,13 @@ The first chunk's debrief (`.orkestrel/debrief.md`, D67–D97) carries these in.
 
 ## Open design questions
 
-- **Which file:** one, by the user's direction of 2026-11-28 ("Why are we testing both 2b and 4b? I would rather just one or the other, not both"). Recommended: `qwen3.5:4b-q4_K_M` (§ Open decisions).
+- **Which file, answered:** `qwen3.5:4b-q4_K_M`, one file by the user's direction of 2026-11-28 ("Why are we testing both 2b and 4b? I would rather just one or the other, not both"), and the 4B file by the user's answer the same day.
   - It reads 32 value heads over 16 key heads, a layout learn admits and no real file has read.
   - It takes 77.0% of one 4 GiB memory with states and activations at a 2,048-token limit (`research/qwen.md` § 6), so it tests the memory bound.
   - It is already in the user's Ollama store (listed 2026-11-28).
   - The 2B file adds only `Q4_K` on `ssm_alpha` and `ssm_beta` (`research/qwen.md` § 3, Formats across the layers), which tiny files cover.
 - **Memory, answered:** neither larger file holds a `BF16` or `F16` matrix (`research/qwen.md` § 1, Published sizes). The `F16` bytes are the vision tower's separate projector blob, which step 1 now opens for images.
-- **Set size (Fable, 2026-11-28):** a single mixed stratum of about 40 scenarios (30 read, 10 in reserve) for one floor of 384 decisive positions, since the sizes share one tokenizer and the 0.8B strata met their floors at about 27 scenarios each. That's about 70 minutes of Ollama time for 4B or 34 for 2B, scaled by parameter count from 21 s a trial and unmeasured, so time one trial before the seal.
+- **Set size (Fable, 2026-11-28):** a single mixed stratum of about 40 scenarios (30 read, 10 in reserve) for one floor of 384 decisive positions, since the sizes share one tokenizer and the 0.8B strata met their floors at about 27 scenarios each. That's about 70 minutes of Ollama time for 4B, scaled by parameter count from 21 s a trial and unmeasured, so time one trial before the seal.
 - **The vision tower:** the projector blob's encoder, Ollama's image preparation, and decoding PNG and JPEG files in learn, which moves to its own `@orkestrel` package when a second package needs it, as items 13 and 18 move theirs. No `@orkestrel` package decodes images today.
 - **The multi-token-prediction head:** Ollama's `*-mtp-*` tags carry it (`research/qwen.md` § 1); its drafts are kept only where greedy generation would emit the same tokens.
 
@@ -82,13 +82,15 @@ Remove a step's row when it closes.
 
 That is about 31 to 41 hours of running time. Steps 2 and 3 touch different code: step 2 learn's hosts and kernels, step 3 train, `@orkestrel/template`, and learn's adapter loader. Their writing overlaps, and only their timed runs queue. That brings the run to about 28 to 36 hours: a day and a half to two days if the run lane is free around the clock, as it was for item 4's first chunk. Another session holding the lane, a long Ollama recording, or a wait on the user's word stretches it. `ROADMAP.md`'s order and closes change to match once the user confirms these steps.
 
-## Open decisions
+## Decisions
 
-The user agreed on 2026-11-28 that item 6 closes when learn and Ollama both load train's adapter and it beats the untrained model on a sealed test of generated records, and that the scaffold session lands the held debrief rows (D1–D97) while learn is stopped. No scaffold session was running that day, so the rows wait for one. Open, each with a recommendation:
+The user ruled each of these on 2026-11-28, the last three by "Sounds good, proceed as recommended":
 
-1. **The larger Qwen3.5 file.** Recommended: 4B (§ Open design questions).
-2. **SmolLM2-360M-Instruct's compressed files** (item 3's deferral). Recommended: drop them as redundant, by the user's reasoning on 2B and 4B; SmolLM2-135M's three files already read every compressed format on the Llama family.
-3. **The comparison with `tev1`** (Agent's fast judge model) on the memory study's formal-record corrections. The provenance ruling needs real records no hosted model labelled, and those come after completion. Recommended: it stays after publication. The alternative is that step 4 tries it on generated records.
+- **Item 6's close:** learn and Ollama both load train's adapter, and it beats the untrained model on a sealed test of generated records.
+- **The held debrief rows (D1–D97):** the scaffold session lands them while learn works, and learn adopts them between steps. No scaffold session was running that day, so the rows wait in `.orkestrel/debrief.md` for one.
+- **The larger Qwen3.5 file:** 4B (§ Open design questions).
+- **SmolLM2-360M-Instruct's compressed files:** dropped as redundant. SmolLM2-135M's three files already read every compressed format on the Llama family.
+- **The comparison with `tev1`** (Agent's fast judge model) on the memory study's formal-record corrections: after publication, with item 4's other decision-head read. The provenance ruling needs real records no hosted model labelled.
 
 ## Stops
 
@@ -118,7 +120,7 @@ Each item is owned by learn unless named.
 | `score`, one forward returning each position's log-probability | Train item 2's held-out loss, or `ROADMAP.md` item 11's trigger |
 | interpret's voices and its read-back function (interpret; its account of a result's evidence is built, 0.0.28) | Train item 2's rewording task needs the text |
 | A row pinning whitespace before a U+001C-to-U+001F character at a content's trailing end in `QWEN35_CHAT_TEMPLATE`'s renders | Item 7's multi-turn template claim |
-| SmolLM2-360M-Instruct's compressed files against Ollama, recommended dropped as redundant | The user's answer (§ Open decisions) |
+| SmolLM2-360M-Instruct's compressed files against Ollama, dropped as redundant (the user, 2026-11-28) | A defect only a wider row shows |
 
 Item 3's and item 4's speed and browser deferrals sit on `ROADMAP.md` item 5, the latency bar among them; `guides/learn.md` § Deferred and limits holds the rest, each with its trigger.
 
@@ -144,6 +146,7 @@ Learn's practices from items 2's, 3's, and 4's debriefs, under the user's rankin
   - **Item 4's first chunk closed** at `daeb23f` (tag `item-4-first-chunk-closed`): learn reads and runs Qwen3.5-0.8B's `q8_0` file, agrees with Ollama's next token at all 4,019 decisive positions of a sealed set, and generates through `createAgent`; train trains and reads a head on the hybrid base in Node and Chromium. Its closed plan and ledger are in git at that tag.
   - **Its debrief** is `.orkestrel/debrief.md` D67–D97: `DEBRIEF: OPEN`, its scaffold rows held with items 2's and 3's for the scaffold session, on the user's word.
   - **Learn stops here,** by the user's ruling of 2026-11-26: "Proceed as recommended so we can finish item 4 and then we stop there for now."
-- **2026-11-28.** The user asked to "clean up and prepare for the next item, realign ourselves and the plan according to what we have accomplished so far". The first chunk's four leftover probe folders are gone, the oracle's scripts carried first (`2d6921a`). Fable's plan to completion (`cpl-fable`) landed first in days per chunk; the user corrected it the same day, and § Sequence now gives each item in hours from the measured pace, about two days in all. Four questions for the user are § Open decisions.
-- **2026-11-28, later.** The user kept every piece the second version moved after completion ("I wouldn't want to publish without them") and reorganized the run. § Sequence is now five steps: finish Qwen3.5, both hosts in one harness, prepare fine-tuning, fine-tune on both hosts in one harness, and the release. That is about 28 to 36 hours of running time. Three questions are § Open decisions.
-- **Next action:** on the user's answers, `ROADMAP.md`'s order and closes change to match § Sequence. Then step 1 starts: one brief for § Carried from the first chunk, written while one timed trial runs on the chosen file before the seal.
+- **2026-11-28.** The user asked to "clean up and prepare for the next item, realign ourselves and the plan according to what we have accomplished so far". The first chunk's four leftover probe folders are gone, the oracle's scripts carried first (`2d6921a`). Fable's plan to completion (`cpl-fable`) landed first in days per chunk; the user corrected it the same day, and § Sequence now gives each item in hours from the measured pace, about two days in all. Four questions for the user are § Decisions.
+- **2026-11-28, later.** The user kept every piece the second version moved after completion ("I wouldn't want to publish without them") and reorganized the run. § Sequence is now five steps: finish Qwen3.5, both hosts in one harness, prepare fine-tuning, fine-tune on both hosts in one harness, and the release. That is about 28 to 36 hours of running time. Three questions are § Decisions.
+- **2026-11-28, the go.** The user: "Sounds good, proceed as recommended, make sure to update `.orkestrel` accordingly so all is documented and properly aligned and let's get to work. Also, both learn and train have been published to GitHub so feel free to push to main." `ROADMAP.md` in both repositories, `guides/learn.md` § Deferred and limits, and `tenets.md` now match § Sequence and § Decisions.
+- **Next action:** step 1. The carried units run as one unit while one timed trial runs on the 4B file. The absorb round for the chat formats, the multi-token-prediction head, and the vision tower runs beside them, and step 1's design follows it.

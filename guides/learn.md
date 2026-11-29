@@ -986,17 +986,17 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
 - **Other model families.** A backbone runs a Llama or a Qwen3.5 base, and reads Qwen3.5's text
   model from Ollama's files, which hold no vision tower and no multi-token-prediction head. Qwen3.5's
   image input, its multi-token-prediction head, and its thinking and tool-call chat formats are
-  item 7.
-- **Qwen3.5's larger files.** Item 4's first chunk reads Qwen3.5-0.8B's `q8_0` file alone. Its
-  second chunk brings in the 2B and 4B files, with the 4-bit K formats read against Ollama on every
-  matrix kind, a BF16 matrix held resident, and SmolLM2-360M-Instruct's compressed files.
+  item 7, which runs with the rest of item 4.
+- **Qwen3.5's larger files.** Item 4's first chunk reads Qwen3.5-0.8B's `q8_0` file alone. The
+  rest of item 4 brings in the 4B `q4_K_M` file, with the 4-bit K formats read against Ollama on
+  every matrix kind. The 2B file is left out as redundant, by the user's ruling of 2026-11-28.
 - **Qwen3.5 from a Hugging Face checkpoint.** `importBase` and `importShards` read a Llama
   checkpoint alone, so a Qwen3.5 base loads from Ollama's files. A Qwen3.5 import comes in on the
   user's word after learn's completion, by the user's ruling of 2026-11-25.
 - **Two decision-head reads.** A Qwen3.5 decision head against SmolLM2's on a sealed set, and the
   memory study's formal-record corrections on a fresh sealed study-register set against `tev1`,
   which SmolLM2's heads missed, wait for rows no hosted model wrote or labelled, after learn and
-  `@orkestrel/train` are complete. Until then, train's proof on this base trains, writes, loads,
+  `@orkestrel/train` are published, by the user's ruling of 2026-11-28. Until then, train's proof on this base trains, writes, loads,
   and judges a head over rows `@orkestrel/reason` labels, and claims no quality against another
   model.
 - **Qwen3.5's first-chunk limits.** Each of the following comes in on its own condition:
@@ -1036,7 +1036,7 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
 - **Widened matrices.** An F16 matrix and a BF16 matrix widen to F32 on load, so each takes 4 bytes
   a weight in memory. An F16 matrix stays resident in its format when a fleet file's F16 matrices
   pass the memory widened, or when a speed reading on one asks. A BF16 matrix stays resident with
-  item 4's second chunk, when its Qwen3.5 2B and 4B files need the memory.
+  item 5's kernels, by the user's ruling of 2026-11-28.
 - **Compressed files in Chromium.** Tiny compressed fixtures carry the strict digests on the serial
   executor, Node workers, and Chromium Web Workers, and Ollama's files read on Node. A real
   compressed file generating in Chromium through the page harness comes with item 5's browser work.
@@ -1046,8 +1046,8 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   Item 5's speed bar takes the first reading, and a compressed file decoding slower than its widened
   base brings it in.
 - **SmolLM2-360M-Instruct's compressed files.** The agreement reading runs SmolLM2-135M-Instruct's
-  three files alone. The 360M files come in with item 4's second chunk, or when a defect only a
-  wider row shows.
+  three files alone. The 360M files come in when a defect only a wider row shows; the user left
+  them out of item 4 as redundant on 2026-11-28.
 - **The decoders against reference weights.** No test reads each quantized tensor of a real file
   against the same model's unquantized weights. It comes in when a decisive disagreement the
   agreement reading cannot explain shows.
