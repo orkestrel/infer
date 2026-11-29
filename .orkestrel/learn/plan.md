@@ -221,4 +221,7 @@ Learn's practices from items 2's, 3's, and 4's debriefs, under the user's rankin
   - **E, the penalty:** the sealed reading cannot fail, so a forced reading takes its place, with a control from Ollama's own output read before learn answers.
     - The Orchestrator's adaptation: its fresh rows go in a new sealed set, since the supplement is sealed.
     - A yield probe over the committed `penalty.json` comes first.
+  - **E read** (`s1-pen`, 2026-11-29): the penalty changed Ollama's choice at 8 of 945 decisive positions in the replay (0.85%), and at 2 of 124 on two priced rows. The control from Ollama needs more than 0.5%, so the yield allows a set.
+    - The set `presence` is sealed with 24 main, 12 reserve, and 2 open rows (`research/presence/`). Its rules are the forced reading at the bar and floor, the control from Ollama read and committed before learn answers, and the control under learn without the penalty.
+    - Reserve rows join, in order, while the read rows fall short of the floor or the control from Ollama, both counted from Ollama alone. The rate's interval reaches under 0.5%, so the control can stop the reading before learn answers.
 - **Next action:** step 1. The carried units run as one unit while one timed trial runs on the 4B file. The absorb round for the chat formats, the multi-token-prediction head, and the vision tower runs beside them, and step 1's design follows it.

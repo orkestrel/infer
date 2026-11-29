@@ -1,0 +1,578 @@
+{
+	"version": "1",
+	"criteria": [
+		{
+			"id": "rule-decisive",
+			"scenario": "presence-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"rule": "decisive",
+				"margin": 1,
+				"penalty": 1.5,
+				"window": 64,
+				"reading": "Ollama’s log-probabilities carry no penalty. At each position of a penalized row, a listed candidate’s score is its log-probability less `penalty` when its token is among the last `window` tokens of the prompt and the emitted tokens before the position. The position is decisive when Ollama’s emitted token has the highest score and leads both the next listed score and the last listed log-probability by at least `margin`."
+			}
+		},
+		{
+			"id": "rule-floor",
+			"scenario": "presence-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"rule": "floor",
+				"floor": 384,
+				"bar": 0.995,
+				"reading": "The main rows are read. While the read rows hold fewer than `floor` decisive positions, or the share the `unpenalized` rule reads over them is not under `bar`, the next reserve row in scenario order joins them. Both are counted from Ollama’s output alone, before learn answers a row of this set. The reading refuses a set that still fails either one with every reserve row joined."
+			}
+		},
+		{
+			"id": "rule-unpenalized",
+			"scenario": "presence-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"rule": "unpenalized",
+				"bar": 0.995,
+				"reading": "Over the decisive positions of the read rows, pooled, Ollama’s unpenalized top token, the listed alternative with the highest log-probability, equals the token Ollama emitted, by bytes, at a share under `bar`. It is read from Ollama’s output alone and committed before learn answers a row of this set. A share at or over `bar` leaves the forced reading unable to fail, and stops it."
+			}
+		},
+		{
+			"id": "rule-agree",
+			"scenario": "presence-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"rule": "agree",
+				"bar": 0.995,
+				"floor": 384,
+				"reading": "On every read row, learn’s prompt token count equals prompt_eval_count. Learn is forced on the prompt and on Ollama’s emitted tokens: at each position, a sampler at temperature 0 and the presence penalty of the `decisive` rule picks from learn’s next-token logits after the prompt and Ollama’s tokens before the position, and reads those same tokens for its penalty. Over the decisive positions of the read rows, pooled, learn’s pick equals Ollama’s emitted token at a share of at least `bar`, over at least `floor` positions."
+			}
+		},
+		{
+			"id": "rule-plain",
+			"scenario": "presence-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"rule": "plain",
+				"bar": 0.995,
+				"reading": "The forced reading of the `agree` rule with a sampler at no presence penalty, over the same rows, prefixes, and decisive positions: learn’s pick equals Ollama’s emitted token at a share under `bar`."
+			}
+		},
+		{
+			"id": "stratum-penalized",
+			"scenario": "presence-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "penalized",
+				"main": [
+					"presence-001",
+					"presence-002",
+					"presence-003",
+					"presence-004",
+					"presence-005",
+					"presence-006",
+					"presence-007",
+					"presence-008",
+					"presence-009",
+					"presence-010",
+					"presence-011",
+					"presence-012",
+					"presence-013",
+					"presence-014",
+					"presence-015",
+					"presence-016",
+					"presence-017",
+					"presence-018",
+					"presence-019",
+					"presence-020",
+					"presence-021",
+					"presence-022",
+					"presence-023",
+					"presence-024"
+				],
+				"reserve": [
+					"presence-025",
+					"presence-026",
+					"presence-027",
+					"presence-028",
+					"presence-029",
+					"presence-030",
+					"presence-031",
+					"presence-032",
+					"presence-033",
+					"presence-034",
+					"presence-035",
+					"presence-036"
+				],
+				"open": ["presence-open-001", "presence-open-002"],
+				"control": []
+			}
+		},
+		{
+			"id": "presence-001-recorded",
+			"scenario": "presence-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main"
+			}
+		},
+		{
+			"id": "presence-002-recorded",
+			"scenario": "presence-002",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main"
+			}
+		},
+		{
+			"id": "presence-003-recorded",
+			"scenario": "presence-003",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main"
+			}
+		},
+		{
+			"id": "presence-004-recorded",
+			"scenario": "presence-004",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main"
+			}
+		},
+		{
+			"id": "presence-005-recorded",
+			"scenario": "presence-005",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main"
+			}
+		},
+		{
+			"id": "presence-006-recorded",
+			"scenario": "presence-006",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main"
+			}
+		},
+		{
+			"id": "presence-007-recorded",
+			"scenario": "presence-007",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main"
+			}
+		},
+		{
+			"id": "presence-008-recorded",
+			"scenario": "presence-008",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main"
+			}
+		},
+		{
+			"id": "presence-009-recorded",
+			"scenario": "presence-009",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main"
+			}
+		},
+		{
+			"id": "presence-010-recorded",
+			"scenario": "presence-010",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main"
+			}
+		},
+		{
+			"id": "presence-011-recorded",
+			"scenario": "presence-011",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main"
+			}
+		},
+		{
+			"id": "presence-012-recorded",
+			"scenario": "presence-012",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main"
+			}
+		},
+		{
+			"id": "presence-013-recorded",
+			"scenario": "presence-013",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main"
+			}
+		},
+		{
+			"id": "presence-014-recorded",
+			"scenario": "presence-014",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main"
+			}
+		},
+		{
+			"id": "presence-015-recorded",
+			"scenario": "presence-015",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main"
+			}
+		},
+		{
+			"id": "presence-016-recorded",
+			"scenario": "presence-016",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main"
+			}
+		},
+		{
+			"id": "presence-017-recorded",
+			"scenario": "presence-017",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main"
+			}
+		},
+		{
+			"id": "presence-018-recorded",
+			"scenario": "presence-018",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main"
+			}
+		},
+		{
+			"id": "presence-019-recorded",
+			"scenario": "presence-019",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main"
+			}
+		},
+		{
+			"id": "presence-020-recorded",
+			"scenario": "presence-020",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main"
+			}
+		},
+		{
+			"id": "presence-021-recorded",
+			"scenario": "presence-021",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main"
+			}
+		},
+		{
+			"id": "presence-022-recorded",
+			"scenario": "presence-022",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main"
+			}
+		},
+		{
+			"id": "presence-023-recorded",
+			"scenario": "presence-023",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main"
+			}
+		},
+		{
+			"id": "presence-024-recorded",
+			"scenario": "presence-024",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main"
+			}
+		},
+		{
+			"id": "presence-025-recorded",
+			"scenario": "presence-025",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "presence-026-recorded",
+			"scenario": "presence-026",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "presence-027-recorded",
+			"scenario": "presence-027",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "presence-028-recorded",
+			"scenario": "presence-028",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "presence-029-recorded",
+			"scenario": "presence-029",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "presence-030-recorded",
+			"scenario": "presence-030",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "presence-031-recorded",
+			"scenario": "presence-031",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "presence-032-recorded",
+			"scenario": "presence-032",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "presence-033-recorded",
+			"scenario": "presence-033",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "presence-034-recorded",
+			"scenario": "presence-034",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "presence-035-recorded",
+			"scenario": "presence-035",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "presence-036-recorded",
+			"scenario": "presence-036",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "presence-open-001-recorded",
+			"scenario": "presence-open-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "open"
+			}
+		},
+		{
+			"id": "presence-open-002-recorded",
+			"scenario": "presence-open-002",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "open"
+			}
+		}
+	]
+}

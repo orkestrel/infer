@@ -1771,6 +1771,19 @@ export const STUDY_QWEN35_ADDENDA_SEALS: Readonly<Record<string, string>> = Obje
 })
 
 /**
+ * Names the sealed set of penalized rows that learn reads while forced on Ollama's tokens, a
+ * declaration of the `qwen35` driver whose scenario ids carry its name.
+ */
+export const STUDY_QWEN35_PRESENCE = 'presence'
+
+/** Holds the `presence` set's seal, keyed as each entry of `STUDY_QWEN35_SEALS` is. */
+export const STUDY_QWEN35_PRESENCE_SEALS: Readonly<Record<string, string>> = Object.freeze({
+	fixtures: 'e2f4d9ead6907604ca8fc766f8904ed859a286491a3f2a923feb504ee32a3c5d',
+	rubric: 'b734c5e6fd96904bdbc3422aa6f7f0518f451a6ed6064137660191952f37f06b',
+	files: '2523b855d9ca1d3156c2194845c83481f3185ce9b5924fc0424472a15440fd13',
+})
+
+/**
  * Reads the profile the Qwen3.5 sets run under, `studies/qwen35/profiles/qwen35.json`.
  * @returns The parsed profile.
  */

@@ -10,6 +10,8 @@ import {
 import {
 	STUDY_QWEN35_ADDENDA,
 	STUDY_QWEN35_ADDENDA_SEALS,
+	STUDY_QWEN35_PRESENCE,
+	STUDY_QWEN35_PRESENCE_SEALS,
 	STUDY_QWEN35_SEALS,
 	STUDY_QWEN35_SETS,
 	collectStudyQwen35Classes,
@@ -32,6 +34,11 @@ describe('the sealed qwen35 sets', () => {
 	it('pins the three digests of the addenda supplement', async () => {
 		const { digests } = await readStudyQwen35Set(STUDY_QWEN35_ADDENDA)
 		expect(digests).toEqual(STUDY_QWEN35_ADDENDA_SEALS)
+	})
+
+	it('pins the three digests of the presence set', async () => {
+		const { digests } = await readStudyQwen35Set(STUDY_QWEN35_PRESENCE)
+		expect(digests).toEqual(STUDY_QWEN35_PRESENCE_SEALS)
 	})
 
 	it.for(STUDY_QWEN35_SETS)('moves each digest of the %s set when a file changes', async (name) => {
