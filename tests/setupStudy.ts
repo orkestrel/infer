@@ -1784,6 +1784,24 @@ export const STUDY_QWEN35_PRESENCE_SEALS: Readonly<Record<string, string>> = Obj
 })
 
 /**
+ * Pins the committed replay of the `presence` set's recording: one sealed result a scenario,
+ * rendered on 2026-11-29 from the sealed results under the ignored `tmp/studies/presence/`.
+ */
+export const STUDY_QWEN35_PRESENCE_REPLAY: StudyQwen35Pin = Object.freeze({
+	path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'presence.json'),
+	digest: '266852ce6d9b5002cdcf3a1d4a1c703f688d022bc9e81c3773ec91e823781aa4',
+})
+
+/**
+ * Pins learn's committed forced picks on the `presence` set's main rows, computed in the strict mode
+ * on 2026-11-29 before any comparison with Ollama's tokens.
+ */
+export const STUDY_QWEN35_PRESENCE_ROWS: StudyQwen35Pin = Object.freeze({
+	path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'presenceRows.json'),
+	digest: '1fdf1995e55443052817da4f0c528da72981eca1fd719749703b94a3954fc3d9',
+})
+
+/**
  * Reads the profile the Qwen3.5 sets run under, `studies/qwen35/profiles/qwen35.json`.
  * @returns The parsed profile.
  */
@@ -2961,6 +2979,275 @@ export function findStudyDivergence(
 }
 
 /**
+ * Holds learn's forced picks on one `presence` row: the prompt's count, and at each position before
+ * the row's cut the pick under the sealed presence penalty and the pick at no penalty.
+ */
+export interface StudyQwen35PresenceRow {
+	readonly id: string
+	readonly prompt: number
+	readonly penalized: readonly number[]
+	readonly plain: readonly number[]
+}
+
+/**
+ * Holds what one `presence` row reads from Ollama's output: learn's and Ollama's prompt counts,
+ * Ollama's ids up to the row's cut, the decisive positions, and the decisive positions whose
+ * unpenalized top token is the token Ollama emitted.
+ */
+export interface StudyQwen35PresenceReading {
+	readonly id: string
+	readonly prompt: number
+	readonly evaluated: number
+	readonly tokens: readonly number[]
+	readonly decisive: readonly number[]
+	readonly unmoved: readonly number[]
+}
+
+/**
+ * Parses one row of the `presence` rows file.
+ * @param value - The parsed row.
+ * @returns The row, or undefined when a member is missing, malformed, or undeclared.
+ * @example parseStudyQwen35PresenceRow({}) // undefined
+ */
+export function parseStudyQwen35PresenceRow(value: unknown): StudyQwen35PresenceRow | undefined {
+	return isRecord(value) &&
+		matchesStudyKeys(value, ['id', 'prompt', 'penalized', 'plain']) &&
+		isString(value.id) &&
+		isNumber(value.prompt) &&
+		isArray(value.penalized) &&
+		value.penalized.every(isNumber) &&
+		isArray(value.plain) &&
+		value.plain.every(isNumber)
+		? {
+				id: value.id,
+				prompt: value.prompt,
+				penalized: value.penalized.filter(isNumber),
+				plain: value.plain.filter(isNumber),
+			}
+		: undefined
+}
+
+/**
+ * Collects Ollama's ids of a `presence` row up to its cut: the first entry whose bytes map to no
+ * single id, such as an entry that stands for several tokens.
+ * @remarks
+ * `readStudyAgreementClean` cuts at an entry that differs from its own top alternative, as each
+ * position the penalty moves does, so it does not read these rows.
+ * @param entries - The row's entries.
+ * @param vocabulary - The index `buildStudyAgreementVocabulary` builds.
+ * @returns One id per entry before the cut, in order.
+ * @example collectStudyQwen35PresenceIds([{ bytes: [33] }, { bytes: [34] }], new Map([['33', [33]]])) // [33]
+ */
+export function collectStudyQwen35PresenceIds(
+	entries: ReadonlyArray<Pick<StudyAgreementEntry, 'bytes'>>,
+	vocabulary: ReadonlyMap<string, readonly number[]>,
+): readonly number[] {
+	const cut = entries.findIndex(
+		(entry) => vocabulary.get(renderStudyAgreementKey(entry.bytes))?.length !== 1,
+	)
+	return mapStudyAgreementTokens(cut < 0 ? entries : entries.slice(0, cut), vocabulary)
+}
+
+/**
+ * Runs learn forced over one `presence` row: on the sealed prompt and on Ollama's ids up to the row's
+ * cut. At each position, a sampler at temperature 0 and the presence penalty and a sampler at
+ * temperature 0 alone pick from learn's next-token logits after the prompt and the ids before the
+ * position, and read those same ids.
+ * @param backbone - The backbone.
+ * @param recorded - The replay row's id and entries.
+ * @param body - The scenario's request body.
+ * @param vocabulary - The index `buildStudyAgreementVocabulary` builds.
+ * @param penalty - The presence penalty.
+ * @returns The row's picks and learn's prompt count.
+ * @throws Thrown when the body holds no prompt.
+ * @example await runStudyQwen35PresenceRow(backbone, recorded, body, vocabulary, 1.5)
+ */
+export async function runStudyQwen35PresenceRow(
+	backbone: learn.BackboneInterface,
+	recorded: Pick<StudyQwen35Greedy, 'id' | 'entries'>,
+	body: Readonly<Record<string, unknown>>,
+	vocabulary: ReadonlyMap<string, readonly number[]>,
+	penalty: number,
+): Promise<StudyQwen35PresenceRow> {
+	if (!isString(body.prompt)) throw new Error(`The request of ${recorded.id} holds no prompt`)
+	const prompt = backbone.tokenizer.encode(body.prompt)
+	const tokens = collectStudyQwen35PresenceIds(recorded.entries, vocabulary)
+	const penalized = learn.createSampler({ temperature: 0, presence: penalty })
+	const plain = learn.createSampler({ temperature: 0 })
+	const picks: Array<Readonly<{ penalized: number; plain: number }>> = []
+	for (const position of tokens.keys()) {
+		const sequence = [...prompt, ...tokens.slice(0, position)]
+		const logits = await backbone.predict(sequence)
+		picks.push({
+			penalized: penalized.sample(logits, sequence),
+			plain: plain.sample(logits, sequence),
+		})
+	}
+	return {
+		id: recorded.id,
+		prompt: prompt.length,
+		penalized: picks.map((pick) => pick.penalized),
+		plain: picks.map((pick) => pick.plain),
+	}
+}
+
+/**
+ * Collects what each `presence` row reads from Ollama's output: its ids up to the cut, the positions
+ * the rubric's `decisive` rule reads as decisive, and those among them whose listed alternative with
+ * the highest log-probability is, by bytes, the token Ollama emitted.
+ * @param scenarios - The scenarios read.
+ * @param replay - The `presence` replay's rows.
+ * @param requests - The set's requests.
+ * @param held - The index and the tokenizer `readStudyQwen35Vocabulary` reads.
+ * @param rule - The rubric's `penalty`, `window`, and `margin`.
+ * @returns One reading a scenario, in order.
+ * @throws Thrown when a scenario holds no prompt, or a position before its cut holds no finite lead.
+ * @example collectStudyQwen35PresenceReadings([], [], [], held, rule) // []
+ */
+export function collectStudyQwen35PresenceReadings(
+	scenarios: readonly string[],
+	replay: readonly StudyQwen35Greedy[],
+	requests: readonly StudyQwen35Request[],
+	held: Awaited<ReturnType<typeof readStudyQwen35Vocabulary>>,
+	rule: Readonly<{ penalty: number; window: number; margin: number }>,
+): readonly StudyQwen35PresenceReading[] {
+	return scenarios.map((id) => {
+		const recorded = findStudyQwen35Row(replay, id)
+		const body = findStudyQwen35Body(requests, id)
+		if (!isString(body.prompt)) throw new Error(`The request of ${id} holds no prompt`)
+		const prompt = held.tokenizer.encode(body.prompt)
+		const tokens = collectStudyQwen35PresenceIds(recorded.entries, held.vocabulary)
+		const entries = recorded.entries.slice(0, tokens.length)
+		const leads = computeStudyPenaltyLeads({ entries }, prompt, held.vocabulary, rule)
+		if (!leads.every((lead) => Number.isFinite(lead)))
+			throw new Error(`A position of ${id} holds no finite lead`)
+		const decisive = leads.flatMap((lead, position) =>
+			Number(lead) >= rule.margin ? [position] : [],
+		)
+		return {
+			id,
+			prompt: prompt.length,
+			evaluated: recorded.prompt,
+			tokens,
+			decisive,
+			unmoved: decisive.filter((position) => {
+				const top = entries[position]?.top
+					.toSorted((left, right) => right.logprob - left.logprob)
+					.at(0)
+				return (
+					top !== undefined &&
+					renderStudyAgreementKey(top.bytes) ===
+						renderStudyAgreementKey(entries[position]?.bytes ?? [])
+				)
+			}),
+		}
+	})
+}
+
+/**
+ * Reads the `presence` set from its sealed files and its committed replay, with each main row's reading
+ * from Ollama's output. No pick of learn's enters it.
+ * @returns The set, the replay and its digest, the main scenarios, the `decisive` rule's numbers, the requests, the index and tokenizer, and the main rows' readings.
+ * @throws Thrown when the replay does not parse, or a main row does not read.
+ * @example (await readStudyQwen35Presence()).main.length // 24
+ */
+export async function readStudyQwen35Presence() {
+	const set = await readStudyQwen35Set(STUDY_QWEN35_PRESENCE)
+	const { criteria } = set.declaration.rubric
+	const { text, digest } = await readStudyQwen35Fixture(STUDY_QWEN35_PRESENCE_REPLAY)
+	const replay = parseStudyQwen35Replay(text, parseStudyQwen35Greedy)
+	if (replay === undefined) throw new Error(`${STUDY_QWEN35_PRESENCE_REPLAY.path} holds no replay`)
+	const decisive = findStudyQwen35Rule(criteria, 'decisive')
+	const rule = {
+		penalty: Number(decisive.penalty),
+		window: Number(decisive.window),
+		margin: Number(decisive.margin),
+	}
+	const main = readStudyQwen35Strata(criteria).flatMap((stratum) => stratum.main)
+	const requests = await readStudyQwen35SetRequests(STUDY_QWEN35_PRESENCE)
+	const held = await readStudyQwen35Vocabulary()
+	return {
+		set,
+		digest,
+		replay,
+		main,
+		rule,
+		requests,
+		held,
+		readings: collectStudyQwen35PresenceReadings(main, replay.rows, requests, held, rule),
+	}
+}
+
+/**
+ * Reads learn's committed forced picks on the `presence` set.
+ * @returns The SHA-256 of the file's bytes, and the rows file's members.
+ * @throws Thrown when the file does not parse.
+ * @example (await readStudyQwen35PresenceRows()).rows.length // 24
+ */
+export async function readStudyQwen35PresenceRows() {
+	const { text, digest } = await readStudyQwen35Fixture(STUDY_QWEN35_PRESENCE_ROWS)
+	const held = parseStudyQwen35Rows(text, parseStudyQwen35PresenceRow)
+	if (held === undefined) throw new Error(`${STUDY_QWEN35_PRESENCE_ROWS.path} holds no rows`)
+	return { digest, ...held }
+}
+
+/**
+ * Collects the decisive positions where learn's pick under the penalty differs from Ollama's emitted
+ * token.
+ * @param readings - Ollama's reading of each row.
+ * @param rows - Learn's rows.
+ * @returns One entry per such position: the row, the position, Ollama's id, and learn's pick.
+ * @throws Thrown when a row is absent.
+ * @example collectStudyQwen35PresenceMisses([], []) // []
+ */
+export function collectStudyQwen35PresenceMisses(
+	readings: readonly StudyQwen35PresenceReading[],
+	rows: readonly StudyQwen35PresenceRow[],
+) {
+	return readings.flatMap((reading) => {
+		const row = findStudyQwen35Row(rows, reading.id)
+		return reading.decisive
+			.filter((position) => row.penalized[position] !== reading.tokens[position])
+			.map((position) => ({
+				id: reading.id,
+				position,
+				token: reading.tokens[position],
+				pick: row.penalized[position],
+			}))
+	})
+}
+
+/**
+ * Counts, over the readings' decisive positions pooled, learn's picks that equal Ollama's emitted
+ * token, under the penalty and at none.
+ * @param readings - Ollama's reading of each row.
+ * @param rows - Learn's rows.
+ * @returns The decisive positions, and the positions where each sampler's pick equals Ollama's token.
+ * @throws Thrown when a row is absent, or holds a pick count other than its positions before the cut.
+ * @example countStudyQwen35PresenceMatches([], []) // { decisive: 0, penalized: 0, plain: 0 }
+ */
+export function countStudyQwen35PresenceMatches(
+	readings: readonly StudyQwen35PresenceReading[],
+	rows: readonly StudyQwen35PresenceRow[],
+): Readonly<{ decisive: number; penalized: number; plain: number }> {
+	const positions = readings.flatMap((reading) => {
+		const row = findStudyQwen35Row(rows, reading.id)
+		const { length } = reading.tokens
+		if (row.penalized.length !== length || row.plain.length !== length)
+			throw new Error(`The row of ${reading.id} holds no pick at each position before its cut`)
+		return reading.decisive.map((position) => ({
+			penalized: row.penalized[position] === reading.tokens[position],
+			plain: row.plain[position] === reading.tokens[position],
+		}))
+	})
+	return {
+		decisive: positions.length,
+		penalized: positions.filter((position) => position.penalized).length,
+		plain: positions.filter((position) => position.plain).length,
+	}
+}
+
+/**
  * Computes Ollama's lead at each position of a penalized recording, as the penalty rubric's
  * `decisive` rule scores its listed candidates under the penalty.
  * @remarks
@@ -3336,16 +3623,17 @@ export async function readStudyQwen35Vocabulary(): Promise<
 }
 
 /**
- * Loads Ollama's `qwen3.5:0.8b-q8_0` blob in the fast mode over `STUDY_QWEN35_RUN`'s workers and
- * cache rows.
+ * Loads Ollama's `qwen3.5:0.8b-q8_0` blob over `STUDY_QWEN35_RUN`'s workers and cache rows, in the
+ * fast mode or, for the forced rows, the strict one.
+ * @param strict - Whether the kernels run in the strict mode; the fast mode when omitted.
  * @returns The backbone, which the caller destroys.
- * @example const backbone = await loadStudyQwen35Backbone()
+ * @example const backbone = await loadStudyQwen35Backbone(true)
  */
-export async function loadStudyQwen35Backbone(): Promise<learn.BackboneInterface> {
+export async function loadStudyQwen35Backbone(strict = false): Promise<learn.BackboneInterface> {
 	const bytes = new Uint8Array(await readFile(join(QWEN35_PIN.root, 'model.gguf')))
 	return learn.createBackbone(new learn.MemorySource(bytes), {
 		executor: learn.createThreadExecutor(createNodeThreadHost({ size: STUDY_QWEN35_RUN.workers })),
-		strict: false,
+		strict,
 		limit: STUDY_QWEN35_RUN.limit,
 	})
 }

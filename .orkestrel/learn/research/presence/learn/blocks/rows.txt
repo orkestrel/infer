@@ -1,0 +1,9 @@
+
+/**
+ * Pins learn's committed forced picks on the `presence` set's main rows, computed in the strict mode
+ * on 2026-11-29 before any comparison with Ollama's tokens.
+ */
+export const STUDY_QWEN35_PRESENCE_ROWS: StudyQwen35Pin = Object.freeze({
+	path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'presenceRows.json'),
+	digest: 'DIGEST',
+})

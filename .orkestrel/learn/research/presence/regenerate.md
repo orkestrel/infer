@@ -59,6 +59,31 @@ Each file's SHA-256 as copied:
 - `replay.test.ts`: `ef14471be174721c0aa9d2a05bfed4905f0a152b032324a29fdf6456f72609fa`, formatted after it last ran
 - `unmapped.test.ts`: `65e45b74f8eb32792f374a7ef87b627b23673c0876c039666460895a6f9f80b7`
 
+## Learn's forced rows
+
+`s1-read`'s brief 3, on 2026-11-29, computed learn's picks on the 24 main rows with no comparison
+with Ollama's tokens. The files under `learn/` are copied unchanged from `tmp/probes/s1-read/`; copy
+them back there to run them. They ran against `tests/setupStudy.ts` before the Orchestrator folded
+`loadStudyQwen35StrictBackbone` into `loadStudyQwen35Backbone(true)`.
+
+| File | Did |
+| --- | --- |
+| `learn/presence.test.ts` | Ran learn forced in the strict mode on each row's prompt and Ollama's ids up to the row's cut, picking at the sealed penalty and at none (`S1_MODE=price`, `rows`, `merge`), into `tests/service/fixtures/presenceRows.json` (SHA-256 `1fdf1995e55443052817da4f0c528da72981eca1fd719749703b94a3954fc3d9`, 24 rows, 2,273 positions) |
+| `learn/check.ts` | Merged, formatted, and hashed the rows, and ran the format, lint, and type checks |
+| `learn/declare.ts` and `learn/blocks/` | Inserted the reading's lines into `tests/setupStudy.ts` at their anchors, in lane tickets |
+| `learn/evidence.ts` | Wrote the unit's diffs and digests |
+
+Each file's SHA-256 as copied:
+
+- `learn/blocks/helpers.txt`: `2ed746a3d64ad35275ed536c471aa955ad46536c2ae02f49f8a621cf19b38f18`
+- `learn/blocks/reader.txt`: `52a6c5047cb53b07bf1433a615be56ae2d7acf0aa50f74389428c0ea2cb549b4`
+- `learn/blocks/replay.txt`: `3a535e4fb1c7b05982b2c97315157ebaf3a3079111736407267856b4cf5b62e1`
+- `learn/blocks/rows.txt`: `8728a9fbf7e72eb6caffa24d9b9185fc2889fc0e3a71f74fa24445a0172902b8`
+- `learn/check.ts`: `5418a8d038d5e977250df4b321be86d64901beb45fb05f9ae19e25341306582b`
+- `learn/declare.ts`: `9dde7621441eb0eebca9a7f9e38849d164c0876f7cfa87087d67fdb5b3ed06c1`
+- `learn/evidence.ts`: `1499fc15bd275e18fd0fa4df6f6c9850a32bac8cae152548d85468473fa459a0`
+- `learn/presence.test.ts`: `96b28f3eeb34931dcf57487b85e00335b4c799c821e9bc0ae458de9310436591`
+
 The sealing files, by SHA-256 as copied:
 
 - `generate.test.ts`: `6fbc4de1247b9e57783937b9e8fa326b2455efcd8925784c782def425f0e7e2d`
