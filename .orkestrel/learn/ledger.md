@@ -30,3 +30,4 @@
 | 2026-11-28 | `s1-types`: step 1's types, seams, and name table; two seams ruled (`generate` takes image rows in `s1-draft`; images through the provider in `s1-imagechat`) | `opus` (Opus 5.5) | `a6843d0` |
 | 2026-11-28 | Scaffold session, at the user's direction: coordinate the lane, write tests to the coming title grammar; learn replied with its lane plan, the held rows D1–D97, and seven lessons for scaffold's rules | `scaffold` | `plan.md` § Practices |
 | 2026-11-29 | User: make the cross-package name changes in the packages; rename learn itself only right before publication | `user` | `plan.md` § Sequence, step 5 |
+| 2026-11-29 | `scaffold surface` over learn and train: one collision, `computeSigmoid`; train's `TrainerInterface` on scaffold's ROADMAP 190, ruling asked | Orchestrator | `plan.md` § Carried, item 5 |
