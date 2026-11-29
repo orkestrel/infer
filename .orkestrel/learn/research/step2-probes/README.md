@@ -162,6 +162,37 @@ tile at a time, so it should only do better.
   onto one backbone, read 5.74 and 4.53 times as long. So a pool gains throughput only when each
   backbone runs on its own calling thread.
 
+## `s2-baseline`, ticket 6, the solo first reading (2026-11-29, journal `tmp/units/s2-baseline-6-2`)
+
+**The first reading, fixed before any tuning (claims 5 to 7):** learn against a dedicated CPU-only
+Ollama daemon (port 11449, `size_vram` 0 in all six readings), interleaved, 5 paired rounds, the
+median ratio of learn's time to Ollama's with its range:
+
+| Reading | Qwen3.5-0.8B `q8_0` | SmolLM2-135M-Instruct `q8_0` |
+| --- | --- | --- |
+| Prefill, 256 tokens | 2.20 (1.86 to 2.67) | 2.67 (2.28 to 3.35) |
+| Decode, three sealed draft prompts | 1.45, 1.51, 1.54 | 3.50, 3.23, 3.46 (two unheld) |
+| Decode with the draft, learn's | 1.64, 1.33, 1.35 | not run |
+| Median rates, learn against Ollama | prefill 114 against 249, decode 21 to 22 against 32 to 34 tokens a second | prefill 396 against 1,043, decode 50 to 53 against 173 to 175 |
+
+- **Calibration:** learn against itself held on every Qwen3.5 measure and on SmolLM2's prefill, but
+  not on SmolLM2's moon and 12×12 decode (0.91 to 0.98) or its moon first token, so those ratios are
+  approximate. The planted difference, one worker against 15, read 1.36 to 1.43 times slower on
+  decode, above the calibration's spread: 15 workers buy SmolLM2-135M little.
+- **The bar (about 3 times):** Qwen3.5-0.8B meets it on decode and prefill; SmolLM2-135M meets it on
+  prefill and misses it on decode, about 3.2 to 3.5.
+- **The draft (claim 6):** learn's drafted generation took 1.27, 1.04, and 1.59 times the plain one,
+  tokens equal in every round; the 12×12 prompt was slowest though all 8 proposals were accepted.
+- **The judge (claim 7):** depth 12, three repeats, medians 565, 691, and 618 ms; the reading is the
+  slowest, **691 ms**, against 450 ms.
+- **First-token time:** SmolLM2 70 to 90 ms against Ollama's 29 to 33; Qwen3.5's Ollama side
+  reloaded when the draft setting changed, so its ratio isn't read.
+- Post-result change: the first run failed at Ollama listing an untagged name as `:latest`; the
+  probe tagged the names and reran once, no outcome or control changed.
+
+So the tuning unit (`s2-cpu-speed`) aims at the `Q8_0` multiply, the draft's prompt in one forward,
+and SmolLM2-135M's per-token overhead, and claim 7 needs about 35% off the judge call.
+
 ## `s2-relay`, read (2026-11-29, journals `tmp/units/s2-relay-1` and `-2`)
 
 **Every row as declared.** On the tiny chat base, in Node through the page end's `fetch` with no
