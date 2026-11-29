@@ -128,3 +128,25 @@ seeds as different; an unseeded pair differed. For the harness: keep the seed; t
 learn's refusal code across the hop, and a `413` carries no reason, so the page checks what it can
 before sending and knows the cap; learn's provider with no chat format refuses tools, and base64
 images spend the cap fast, so the server sets `limit`.
+
+## `s2-yield`, read (2026-11-29, journals `tmp/units/s2-yield-1` to `-5`)
+
+**The yield:** about a third of each file's positions are close, Ollama's top two under 1 nat
+apart, from committed rows alone: SmolLM2-135M `q8_0` 1,744 of 4,891, `q6_K` 1,647 of 4,712,
+`q4_K_M` 1,530 of 4,700, Qwen3.5-0.8B `q8_0` 1,757 of 5,776, Qwen3.5-4B `q4_K_M` 275 of 916; every
+replay digest and stratum count matched its pin.
+
+**The arms:** the AVX2 copy (ties to even, scale `127 / max`) and learn's reference quantizer give
+the hand-built ties as written beforehand, and on one real prompt per file the AVX2 rounding changes
+activation codes on all four files run forward: 30, 27, 50, and 27 codes, across 25, 22, 40, and 26
+rows. `q6_K` and `q4_K_M` reach it through their `Q8_0` and `Q5_0` matrices, so no file is ruled
+out, against the probe's own phase A guess. Each choice alone changes codes. The control arm, both
+choices off, equalled learn, and learn equalled the compiled kernel's bytes. Whether any logit or
+pick moves is unread. The source copied is llama.cpp `b12177`, Ollama 0.40.16's build; whether the
+function differs at `b12734` is unread.
+
+**The price:** about 49 minutes for `s2-rounding`'s full reading (three F32, three quantized, and
+three AVX2 arms), extrapolated from two scenarios per file in an ordinary heavy ticket; no arm fits
+one 290 s ticket, so each splits by stratum. Reading the AVX2 verdict on the scenarios that hold the
+13 picks and the two margins alone should cost far less, unpriced. A post-result change: ticket 1's
+one case took a 60 s timeout after it passed the 5 s default, its counts already printed.
