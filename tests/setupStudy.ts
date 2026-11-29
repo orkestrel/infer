@@ -1801,6 +1801,523 @@ export const STUDY_QWEN35_PRESENCE_ROWS: StudyQwen35Pin = Object.freeze({
 	digest: '1fdf1995e55443052817da4f0c528da72981eca1fd719749703b94a3954fc3d9',
 })
 
+/** Names a part of claim 5's reading: the `images` set's read rows, or the read rows of the supplement `addenda`'s `jpeg-` strata. */
+export type StudyQwen35ImagePart = 'images' | 'jpeg'
+
+/** Lists the parts of claim 5's reading, each under its own sealed rubric. */
+export const STUDY_QWEN35_IMAGE_PARTS: readonly StudyQwen35ImagePart[] = Object.freeze([
+	'images',
+	'jpeg',
+])
+
+/**
+ * Pins the committed replay of each part's read rows, its main and swap rows, one sealed result a
+ * scenario, rendered on 2026-11-29 from the sealed results under the ignored `tmp/studies/images/`
+ * and `tmp/studies/addenda/`.
+ */
+export const STUDY_QWEN35_IMAGE_REPLAYS: Readonly<Record<StudyQwen35ImagePart, StudyQwen35Pin>> =
+	Object.freeze({
+		images: {
+			path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'images.json'),
+			digest: '3a376d68c6f53cf9297fff67d814a48606032b55b7bb1d996a3ab5cd36782cf1',
+		},
+		jpeg: {
+			path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'jpeg.json'),
+			digest: '3d58e504a8488b2c8d8145cdf3a904561eb3a3a31e772ca984225439b4afe849',
+		},
+	})
+
+/**
+ * Pins learn's committed rows of each part, computed on 2026-11-29 on Ollama's 0.8B files before any
+ * comparison with Ollama's tokens: the forced picks in the strict mode, and the `createAgent` replies
+ * with default options.
+ */
+export const STUDY_QWEN35_IMAGE_ROWS: Readonly<Record<StudyQwen35ImagePart, StudyQwen35Pin>> =
+	Object.freeze({
+		images: {
+			path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'imagesRows.json'),
+			digest: 'bff6cb3faee78a02e0655b155920d66e98b2ca465c18b9a0f404442e4e2ca204',
+		},
+		jpeg: {
+			path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'jpegRows.json'),
+			digest: 'a928e3bdee1f1547658019912faf397863866792e39062241840c393bf9701a0',
+		},
+	})
+
+/** Holds the SHA-256 of the projector blob of Ollama's `qwen3.5:0.8b`, which learn's image rows encode with. */
+export const STUDY_QWEN35_PROJECTOR_DIGEST =
+	'5ba2eb9bf28c5b5ff7a705f07bd9269f0f2dbd6cb2b4c46d5f98ed8d15d18883'
+
+/**
+ * Lists the read rows of each part learn waits on: the rows of the `images` set whose one image
+ * prepares at 4,080 tokens, past what one lane ticket encodes.
+ */
+export const STUDY_QWEN35_IMAGE_WAITING: Readonly<Record<StudyQwen35ImagePart, readonly string[]>> =
+	Object.freeze({
+		images: Object.freeze(['images-014', 'images-015', 'images-036']),
+		jpeg: Object.freeze([]),
+	})
+
+/**
+ * Holds each part's decisive positions on its main raw rows, counted from Ollama's output alone: over
+ * every main raw row, and over those learn does not wait on.
+ */
+export const STUDY_QWEN35_IMAGE_DECISIVE: Readonly<
+	Record<StudyQwen35ImagePart, Readonly<{ main: number; answered: number }>>
+> = Object.freeze({
+	images: { main: 640, answered: 573 },
+	jpeg: { main: 547, answered: 547 },
+})
+
+/**
+ * Names the replay of the pixel oracle's recording, which no run has written yet: Ollama's reply to
+ * each read raw row's request with every image replaced by learn's PNG of its decoded and resized
+ * pixels, under the row's id, and to each control request, which holds one image's copy with one
+ * sample changed by one level, under the row's id followed by `-control-` and the image's index.
+ */
+export const STUDY_QWEN35_PIXELS_REPLAY = join(
+	WORKSPACE_ROOT,
+	'tests',
+	'service',
+	'fixtures',
+	'pixels.json',
+)
+
+/** Holds learn's forced picks on one raw row: its prompt's row count, and one pick at each position. */
+export interface StudyQwen35ImagePicks {
+	readonly id: string
+	readonly prompt: number
+	readonly picks: readonly number[]
+}
+
+/** Holds learn's forced picks on one swap row, read with the prompt and ids of the row it swaps, `of`. */
+export interface StudyQwen35ImageSwap {
+	readonly id: string
+	readonly of: string
+	readonly prompt: number
+	readonly picks: readonly number[]
+}
+
+/** Holds learn's reply to one chat row: its prompt's row count, the tokens it yielded, and why it ended. */
+export interface StudyQwen35ImageReply {
+	readonly id: string
+	readonly prompt: number
+	readonly tokens: readonly number[]
+	readonly reason: string
+}
+
+/** Holds one read row learn has not answered, and why. */
+export interface StudyQwen35ImageWaiting {
+	readonly id: string
+	readonly reason: string
+}
+
+/**
+ * Holds one part's rows file: the model and projector digests learn ran, the read rows it waits on,
+ * its forced picks on the other read raw rows, its swap reads, and its chat replies.
+ */
+export interface StudyQwen35ImageRows {
+	readonly model: string
+	readonly projector: string
+	readonly waiting: readonly StudyQwen35ImageWaiting[]
+	readonly forced: readonly StudyQwen35ImagePicks[]
+	readonly controls: readonly StudyQwen35ImageSwap[]
+	readonly replies: readonly StudyQwen35ImageReply[]
+}
+
+/**
+ * Parses every member of a list, admitting the list only whole.
+ * @param value - The parsed list.
+ * @param parse - The parser of one member.
+ * @returns The members, or undefined when the value is no list or a member does not parse.
+ * @example parseStudyQwen35List([1], (value) => (isNumber(value) ? value : undefined)) // [1]
+ */
+export function parseStudyQwen35List<TMember>(
+	value: unknown,
+	parse: (member: unknown) => TMember | undefined,
+): readonly TMember[] | undefined {
+	if (!isArray(value)) return undefined
+	const members = value.flatMap((member) => {
+		const parsed = parse(member)
+		return parsed === undefined ? [] : [parsed]
+	})
+	return members.length === value.length ? members : undefined
+}
+
+/**
+ * Parses learn's forced picks on one raw row.
+ * @param value - The parsed row.
+ * @returns The row, or undefined when a member is missing, malformed, or undeclared.
+ * @example parseStudyQwen35ImagePicks({}) // undefined
+ */
+export function parseStudyQwen35ImagePicks(value: unknown): StudyQwen35ImagePicks | undefined {
+	return isRecord(value) &&
+		matchesStudyKeys(value, ['id', 'prompt', 'picks']) &&
+		isString(value.id) &&
+		isNumber(value.prompt) &&
+		isArray(value.picks) &&
+		value.picks.every(isNumber)
+		? { id: value.id, prompt: value.prompt, picks: value.picks.filter(isNumber) }
+		: undefined
+}
+
+/**
+ * Parses learn's forced picks on one swap row.
+ * @param value - The parsed row.
+ * @returns The row, or undefined when a member is missing, malformed, or undeclared.
+ * @example parseStudyQwen35ImageSwap({}) // undefined
+ */
+export function parseStudyQwen35ImageSwap(value: unknown): StudyQwen35ImageSwap | undefined {
+	return isRecord(value) &&
+		matchesStudyKeys(value, ['id', 'of', 'prompt', 'picks']) &&
+		isString(value.id) &&
+		isString(value.of) &&
+		isNumber(value.prompt) &&
+		isArray(value.picks) &&
+		value.picks.every(isNumber)
+		? { id: value.id, of: value.of, prompt: value.prompt, picks: value.picks.filter(isNumber) }
+		: undefined
+}
+
+/**
+ * Parses learn's reply to one chat row.
+ * @param value - The parsed row.
+ * @returns The row, or undefined when a member is missing, malformed, or undeclared.
+ * @example parseStudyQwen35ImageReply({}) // undefined
+ */
+export function parseStudyQwen35ImageReply(value: unknown): StudyQwen35ImageReply | undefined {
+	return isRecord(value) &&
+		matchesStudyKeys(value, ['id', 'prompt', 'tokens', 'reason']) &&
+		isString(value.id) &&
+		isNumber(value.prompt) &&
+		isArray(value.tokens) &&
+		value.tokens.every(isNumber) &&
+		isString(value.reason)
+		? {
+				id: value.id,
+				prompt: value.prompt,
+				tokens: value.tokens.filter(isNumber),
+				reason: value.reason,
+			}
+		: undefined
+}
+
+/**
+ * Parses one read row learn waits on.
+ * @param value - The parsed entry.
+ * @returns The entry, or undefined when a member is missing, malformed, or undeclared.
+ * @example parseStudyQwen35ImageWaiting({ id: 'images-014', reason: 'too large' })?.id // 'images-014'
+ */
+export function parseStudyQwen35ImageWaiting(value: unknown): StudyQwen35ImageWaiting | undefined {
+	return isRecord(value) &&
+		matchesStudyKeys(value, ['id', 'reason']) &&
+		isString(value.id) &&
+		isString(value.reason)
+		? { id: value.id, reason: value.reason }
+		: undefined
+}
+
+/**
+ * Parses an image rows file's committed JSON text, admitting the whole value against its shape.
+ * @param text - The text.
+ * @returns The rows file, or undefined when the text is no JSON, a member is missing, malformed, or undeclared, or a row does not parse.
+ * @example parseStudyQwen35ImageRows('{}') // undefined
+ */
+export function parseStudyQwen35ImageRows(text: string): StudyQwen35ImageRows | undefined {
+	const value = parseJSON(text)
+	if (
+		!isRecord(value) ||
+		!matchesStudyKeys(value, [
+			'version',
+			'model',
+			'projector',
+			'waiting',
+			'forced',
+			'controls',
+			'replies',
+		]) ||
+		value.version !== '1' ||
+		!isString(value.model) ||
+		!isString(value.projector)
+	)
+		return undefined
+	const waiting = parseStudyQwen35List(value.waiting, parseStudyQwen35ImageWaiting)
+	const forced = parseStudyQwen35List(value.forced, parseStudyQwen35ImagePicks)
+	const controls = parseStudyQwen35List(value.controls, parseStudyQwen35ImageSwap)
+	const replies = parseStudyQwen35List(value.replies, parseStudyQwen35ImageReply)
+	return waiting === undefined ||
+		forced === undefined ||
+		controls === undefined ||
+		replies === undefined
+		? undefined
+		: { model: value.model, projector: value.projector, waiting, forced, controls, replies }
+}
+
+/**
+ * Resolves the scenario a swap row swaps from its `recorded` criterion, whose `of` member holds the
+ * scenario's id in the supplement's rubric and the id's number in the `images` set's.
+ * @param criteria - The rubric's criteria.
+ * @param scenario - The swap row's id.
+ * @returns The swapped scenario's id.
+ * @throws Thrown when no `recorded` criterion of the row names the row it swaps.
+ * @example resolveStudyQwen35ImageSwap(criteria, 'images-029') // 'images-001'
+ */
+export function resolveStudyQwen35ImageSwap(
+	criteria: StudyRubric['criteria'],
+	scenario: string,
+): string {
+	const assertion = criteria
+		.filter((criterion) => criterion.scenario === scenario)
+		.map((criterion): unknown => criterion.assertion)
+		.filter(isRecord)
+		.find((entry) => entry.rule === 'recorded')
+	const of = assertion?.of
+	if (isString(of)) return of
+	if (isNumber(of)) return `images-${String(of).padStart(3, '0')}`
+	throw new Error(`The rubric names no row that ${scenario} swaps`)
+}
+
+/**
+ * Reads one part of claim 5 from its sealed files and its committed fixtures: the set, the requests,
+ * the read rows by role, and the replay and learn's rows with their digests. It compares nothing.
+ * @param part - The part.
+ * @returns The set's declaration and digests with the seal they must equal, its floor rule, its requests, its main raw and chat rows, its swap rows with the rows they swap, the replay and its digest, and learn's rows and their digest.
+ * @throws Thrown when the replay or the rows file does not parse.
+ * @example (await readStudyQwen35Images('jpeg')).swaps.map((swap) => swap.of) // ['addenda-021', 'addenda-035']
+ */
+export async function readStudyQwen35Images(part: StudyQwen35ImagePart) {
+	const name = part === 'images' ? 'images' : STUDY_QWEN35_ADDENDA
+	const seals = part === 'images' ? STUDY_QWEN35_SEALS.images : STUDY_QWEN35_ADDENDA_SEALS
+	const set = await readStudyQwen35Set(name)
+	const { criteria } = set.declaration.rubric
+	const strata = readStudyQwen35Strata(criteria).filter(
+		(stratum) => part === 'images' || stratum.stratum.startsWith('jpeg-'),
+	)
+	const requests = await readStudyQwen35SetRequests(name)
+	const main = strata.flatMap((stratum) => stratum.main).toSorted()
+	const raw = main.filter(
+		(id) => requests.find((request) => request.scenario === id)?.route === '/api/generate',
+	)
+	const rule = findStudyQwen35Rule(criteria, 'floor')
+	const recorded = await readStudyQwen35Fixture(STUDY_QWEN35_IMAGE_REPLAYS[part])
+	const replay = parseStudyQwen35Replay(recorded.text, parseStudyQwen35Greedy)
+	if (replay === undefined)
+		throw new Error(`${STUDY_QWEN35_IMAGE_REPLAYS[part].path} holds no replay`)
+	const held = await readStudyQwen35Fixture(STUDY_QWEN35_IMAGE_ROWS[part])
+	const rows = parseStudyQwen35ImageRows(held.text)
+	if (rows === undefined) throw new Error(`${STUDY_QWEN35_IMAGE_ROWS[part].path} holds no rows`)
+	return {
+		set,
+		seals,
+		floor: { floor: Number(rule.floor), margin: Number(rule.margin) },
+		requests,
+		raw,
+		chat: main.filter((id) => !raw.includes(id)),
+		swaps: strata
+			.flatMap((stratum) => stratum.control)
+			.toSorted()
+			.map((id) => ({ id, of: resolveStudyQwen35ImageSwap(criteria, id) })),
+		replay: { ...replay, digest: recorded.digest },
+		rows: { ...rows, digest: held.digest },
+	}
+}
+
+/**
+ * Counts the decisive positions Ollama's replay holds over some rows, from its output alone.
+ * @param scenarios - The rows read.
+ * @param replay - The replay's rows.
+ * @returns The decisive positions before each row's first merged entry, summed.
+ * @throws Thrown when the replay holds no row of a scenario.
+ * @example countStudyQwen35ImageDecisive([], []) // 0
+ */
+export function countStudyQwen35ImageDecisive(
+	scenarios: readonly string[],
+	replay: readonly StudyQwen35Greedy[],
+): number {
+	return scenarios
+		.flatMap((id) => readStudyAgreementClean(findStudyQwen35Row(replay, id)))
+		.filter(matchesStudyAgreementDecisive).length
+}
+
+/**
+ * Collects what learn's forced picks read against the replay row each was forced on, its own row or,
+ * for a swap read, the row it swaps: the positions forced, the picks held, the decisive positions,
+ * and each decisive position where the pick differs from Ollama's token.
+ * @param rows - Learn's forced rows or swap reads.
+ * @param replay - The replay's rows.
+ * @param vocabulary - The index `buildStudyAgreementVocabulary` builds.
+ * @returns One reading a row, in order.
+ * @throws Thrown when the replay holds no row, or a token maps to no single id.
+ * @example collectStudyQwen35ImageReadings([], [], new Map()) // []
+ */
+export function collectStudyQwen35ImageReadings(
+	rows: ReadonlyArray<StudyQwen35ImagePicks | StudyQwen35ImageSwap>,
+	replay: readonly StudyQwen35Greedy[],
+	vocabulary: ReadonlyMap<string, readonly number[]>,
+) {
+	return rows.map((row) => {
+		const source = 'of' in row ? row.of : row.id
+		const entries = readStudyAgreementClean(findStudyQwen35Row(replay, source))
+		const tokens = mapStudyAgreementTokens(entries, vocabulary)
+		const decisive = entries.flatMap((entry, position) =>
+			matchesStudyAgreementDecisive(entry) ? [position] : [],
+		)
+		return {
+			id: row.id,
+			source,
+			positions: tokens.length,
+			picks: row.picks.length,
+			decisive: decisive.length,
+			misses: decisive.flatMap((position) =>
+				row.picks[position] === tokens[position]
+					? []
+					: [{ position, token: tokens[position], pick: row.picks[position] }],
+			),
+		}
+	})
+}
+
+/**
+ * Collects what learn's chat replies read against Ollama's retained chat replies: both prompt counts,
+ * and where the tokens first differ.
+ * @param replies - Learn's replies.
+ * @param replay - The replay's rows.
+ * @param vocabulary - The index `buildStudyAgreementVocabulary` builds.
+ * @returns One reading a reply, in order, with no divergence where learn's tokens equal Ollama's.
+ * @throws Thrown when the replay holds no row, or a token maps to no single id.
+ * @example collectStudyQwen35ImageReplies([], [], new Map()) // []
+ */
+export function collectStudyQwen35ImageReplies(
+	replies: readonly StudyQwen35ImageReply[],
+	replay: readonly StudyQwen35Greedy[],
+	vocabulary: ReadonlyMap<string, readonly number[]>,
+) {
+	return replies.map((reply) => {
+		const recorded = findStudyQwen35Row(replay, reply.id)
+		const tokens = mapStudyAgreementTokens(recorded.entries, vocabulary)
+		return {
+			id: reply.id,
+			prompt: reply.prompt,
+			evaluated: recorded.prompt,
+			tokens: reply.tokens.length,
+			recorded: tokens.length,
+			divergence: findStudyDivergence(reply.tokens, tokens),
+		}
+	})
+}
+
+/**
+ * Collects where Ollama's own tokens on each swap row first differ from its tokens on the row it
+ * swaps, from Ollama's output alone.
+ * @param swaps - Each swap row with the row it swaps.
+ * @param replay - The replay's rows.
+ * @param vocabulary - The index `buildStudyAgreementVocabulary` builds.
+ * @returns One reading a swap row, with no divergence where the tokens are equal.
+ * @throws Thrown when the replay holds no row, or a token maps to no single id.
+ * @example collectStudyQwen35ImageSwaps([], [], new Map()) // []
+ */
+export function collectStudyQwen35ImageSwaps(
+	swaps: ReadonlyArray<Readonly<{ id: string; of: string }>>,
+	replay: readonly StudyQwen35Greedy[],
+	vocabulary: ReadonlyMap<string, readonly number[]>,
+) {
+	return swaps.map((swap) => {
+		const [own, other] = [swap.id, swap.of].map((id) =>
+			mapStudyAgreementTokens(readStudyAgreementClean(findStudyQwen35Row(replay, id)), vocabulary),
+		)
+		return { ...swap, divergence: findStudyDivergence(own ?? [], other ?? []) }
+	})
+}
+
+/**
+ * Collects the rows the pixel oracle's recording holds for some read raw rows: each row sent with
+ * learn's PNGs, then one control a image, that image replaced by its one-sample copy.
+ * @param requests - The sealed requests.
+ * @param scenarios - The read raw rows.
+ * @returns Each recording row's id, the scenario it sends, and whether it is a control.
+ * @throws Thrown when no request names a scenario.
+ * @example collectStudyQwen35PixelRows(requests, ['images-016']).map((row) => row.id) // ['images-016', 'images-016-control-0', 'images-016-control-1']
+ */
+export function collectStudyQwen35PixelRows(
+	requests: readonly StudyQwen35Request[],
+	scenarios: readonly string[],
+): ReadonlyArray<Readonly<{ id: string; source: string; control: boolean }>> {
+	return scenarios.flatMap((source) => {
+		const { images } = findStudyQwen35Body(requests, source)
+		return [
+			{ id: source, source, control: false },
+			...(isArray(images) ? images : []).map((_, index) => ({
+				id: `${source}-control-${index}`,
+				source,
+				control: true,
+			})),
+		]
+	})
+}
+
+/**
+ * Collects what the pixel oracle's recording reads against the recorded replies to the original
+ * images: whether each row repeats the original's prompt count, tokens, and log-probabilities entry
+ * for entry, and whether any log-probability differs.
+ * @param rows - The recording rows `collectStudyQwen35PixelRows` lists.
+ * @param pixels - The pixel recording's rows.
+ * @param originals - The replay rows of the original images.
+ * @returns One reading a row, in order.
+ * @throws Thrown when either replay holds no row of an id.
+ * @example collectStudyQwen35PixelReadings([], [], []) // []
+ */
+export function collectStudyQwen35PixelReadings(
+	rows: ReturnType<typeof collectStudyQwen35PixelRows>,
+	pixels: readonly StudyQwen35Greedy[],
+	originals: readonly StudyQwen35Greedy[],
+) {
+	return rows.map((row) => {
+		const sent = findStudyQwen35Row(pixels, row.id)
+		const original = findStudyQwen35Row(originals, row.source)
+		return {
+			...row,
+			same: sent.prompt === original.prompt && isDeepStrictEqual(sent.entries, original.entries),
+			moved: !isDeepStrictEqual(
+				sent.entries.map((entry) => [entry.logprob, entry.top.map((choice) => choice.logprob)]),
+				original.entries.map((entry) => [entry.logprob, entry.top.map((choice) => choice.logprob)]),
+			),
+		}
+	})
+}
+
+/**
+ * Reads the pixel oracle's recording against both parts' replays, from the sealed requests alone: the
+ * recording rows it holds, the rows it must hold, and each row's reading.
+ * @returns The recording's row ids, the ids both parts' read raw rows list, and one reading a listed row.
+ * @throws Thrown when the recording is absent or does not parse, or it lacks a listed row.
+ * @example (await readStudyQwen35Pixels()).readings.filter((reading) => !reading.control)
+ */
+export async function readStudyQwen35Pixels() {
+	const pixels = parseStudyQwen35Replay(
+		await readFile(STUDY_QWEN35_PIXELS_REPLAY, 'utf8'),
+		parseStudyQwen35Greedy,
+	)
+	if (pixels === undefined) throw new Error(`${STUDY_QWEN35_PIXELS_REPLAY} holds no replay`)
+	const parts = await Promise.all(
+		STUDY_QWEN35_IMAGE_PARTS.map((part) => readStudyQwen35Images(part)),
+	)
+	const rows = parts.flatMap((part) =>
+		collectStudyQwen35PixelRows(
+			part.requests,
+			[...part.raw, ...part.swaps.map((swap) => swap.id)].toSorted(),
+		),
+	)
+	return {
+		ids: pixels.rows.map((row) => row.id),
+		listed: rows.map((row) => row.id),
+		readings: collectStudyQwen35PixelReadings(
+			rows,
+			pixels.rows,
+			parts.flatMap((part) => part.replay.rows),
+		),
+	}
+}
+
 /**
  * Reads the profile the Qwen3.5 sets run under, `studies/qwen35/profiles/qwen35.json`.
  * @returns The parsed profile.

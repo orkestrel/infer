@@ -1,0 +1,27 @@
+# Claim 5's image reading: the probes that rendered the replays, computed learn's rows, and wrote the pixel oracle's files
+
+`s1-image-read`'s probes of 2026-11-29 (briefs 1 and 2), copied unchanged from
+`tmp/probes/s1-image-read/`. Copy them back to that folder to run them: their imports are relative
+to it. No gate runs them.
+
+| File | Did |
+| --- | --- |
+| `price.test.ts`, `price.json` | Brief 1's price: each read image's prepared size and tokens, and the encoder's time; one image of `images-014`, `-015`, and `-036` prepares at 4,080 tokens |
+| `replay.test.ts` | Rendered `tests/service/fixtures/images.json` and `tests/service/fixtures/jpeg.json` from the sealed results of each set's main rows and swap controls, and proved each equal to every sealed result |
+| `rows.test.ts` | Computed learn's rows, `tests/service/fixtures/imagesRows.json` and `tests/service/fixtures/jpegRows.json`: prompt counts, forced next tokens in the strict mode on raw rows, and `createAgent` replies on main chat rows, with the three large-image rows written as waiting |
+| `oracle.test.ts` | Wrote the pixel oracle's files under `tmp/studies/s1-image-read/oracle/`: learn's decoded and resized pixels as a PNG for each read raw row's image, a copy with one sample changed by one level, and each request with the images replaced; `oracle-manifest.json` lists them with their SHA-256 |
+| `readers.test.ts` | Checked the new readers of `tests/setupStudy.ts` on planted inputs built from Ollama's replay alone |
+
+**Regenerating the rows:** `rows.test.ts` caches by image and row, not by source. After a change to
+the encoder, run it over an empty cache folder, or it returns the old rows and their digests match
+without testing anything.
+
+Each file's SHA-256 as copied:
+
+- `oracle-manifest.json`: `37e422afad557f43c1800908da6ae60c23f9fdfe523ce6a356199f7bbed46f8b`
+- `oracle.test.ts`: `51174bbaa76d883c3c34d8e8e61009aa8cb7d81d15d0c0f4c480e326c16d9e7e`
+- `price.json`: `650246a40547672a989e98668c069dc3bbfb5888ae801a7c4629dcf413a493ae`
+- `price.test.ts`: `ef64598c47bfa2cb196cecc58b1f1d37748ce5d7a6ddbc8fe36ead66cccb66ee`
+- `readers.test.ts`: `62a9a071a7ef1a63c50e99d621b17cabafba1591fa6779719c1631283693b520`
+- `replay.test.ts`: `a677b22147d6ecc25a559975b9596db17ed4a15b476927d89f1ce5e169484103`
+- `rows.test.ts`: `f08de1baccfe2c10cf10f34251ccb448a4b5e89d618f5420f70b3441f5893191`
