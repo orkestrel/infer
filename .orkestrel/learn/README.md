@@ -11,6 +11,8 @@ The live campaign is the road to a finished, publishable pair, in the five steps
 | `research/delivery.md` | how Hugging Face delivers models to a browser (Transformers.js's variants and cache, the Hub's storage), and general-purpose compression measured on GGUF files, read for `ROADMAP.md` item 5 |
 | `research/narrate.md` | `reason` and `interpret` from typed state to text, read on 2026-11-25 for learn and train: the decision-head readings with their controls, the text readings, and what the consultation decided |
 | `designs/qwen35.md` | item 4's first chunk: the shape, the state rule, the numerics, the kernel, the proofs, the claims, the stops, and the units, which the second chunk builds on |
+| `designs/qwen35-finish.md` | step 1 of `plan.md` § Sequence, finishing Qwen3.5: the claims, the files, the shape, the units, the stops, the JPEG fixtures' open decision, and the records it corrects, with Fable's 18 changes |
+| `research/qwen-finish.md` | Qwen3.5's chat formats, draft head, and vision tower as Ollama 0.40.19 and llama.cpp `b12734` run them, read on 2026-11-28 for step 1 |
 | `research/subjective.md` | subjective training over what the packages hold, and outside data into datasets: the answer, the stages, the pieces, and the user's rulings; it comes after learn and train |
 | `research/outside.md` | methods, judges, datasets with licences, provider terms quoted, cleaning practice, and what to leave out |
 | `research/qwen.md` | Qwen3.5's files, metadata, tensors, forward, states, memory, tokenizer, template, and gaps against learn, read for `ROADMAP.md` item 4 |
