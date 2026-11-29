@@ -210,7 +210,7 @@ and subnormal handling vary by implementation, so no graphics claim is a bit cla
 | --- | --- | --- |
 | 1 | No hardware adapter in Playwright's Chromium, or one only behind a launch flag. `configs/browsers.ts` is scaffold-owned, so a flag there is a scaffold change; `PLAYWRIGHT_CHANNEL` selects the system browser with no config edit. | `s2-adapter`: request an adapter on both routes; read `isFallbackAdapter`, `maxBufferSize`, `maxStorageBufferBindingSize`, and the WGSL language features. Control: a forced fallback request reads as fallback. |
 | 2 | Chaining passes on the device with one readback. | `s2-seam`: one F32 multiply, one norm, and one add on hand data, read back once, against `multiplyRows` and `writeNormedRows`; an empty pass timed. Control: a transposed weight lands past the bound. |
-| 3 | Dispatch and readback at one decode row lose to 15 workers. | In `s2-seam`, on a hardware adapter: the 0.8B logits matrix (248,320 × 1,024 `Q8_0`, 270,172,160 bytes) at 1 and 64 rows, readback included, against the WebAssembly kernel in the same page. |
+| 3 | Dispatch and readback at one decode row lose to 15 workers. | In `s2-unpack`, since it needs the `Q8_0` multiply, on a hardware adapter: the 0.8B logits matrix (248,320 × 1,024 `Q8_0`, 270,172,160 bytes) at 1 and 64 rows, readback included, against the WebAssembly kernel in the same page. |
 | 4 | Device limits against the largest tensor. | In `s2-adapter`: one placeholder buffer of the logits matrix's byte length, whole and split by row runs. |
 | 5 | Unpacking 4-, 5-, 6-, and 8-bit blocks in WGSL. | `s2-unpack`: one tiny tensor of each format decoded on the device against `widenTensor`'s decode. Controls: a nibble swap and a `Q8_0` scale flip fail. |
 | 6 | Moving the CPU behind the seam moves a sealed digest. | `s2-forward` moves it with no reordering; the committed digest cases are its gate. |
@@ -236,8 +236,8 @@ tickets queue one at a time, after step 1's closing gate leaves the lane.
 | Unit | Role | Holds | Hours | Closes |
 | --- | --- | --- | --- | --- |
 | `s2-adapter` | `builder` | risks 1 and 4 | 0.3 | where claim 4 reads |
-| `s2-seam` | `opus` | risks 2 and 3, outcomes fixed first: build, design question, speed verdict refused, or stop | 1 | the seam |
-| `s2-unpack` | `opus` | risk 5 | 1 | the formats |
+| `s2-seam` | `opus` | risk 2, outcomes fixed first: build, design question, speed verdict refused, or stop | 1 | the seam |
+| `s2-unpack` | `opus` | risks 5 and 3: the formats, then one decode row's cost against the workers | 1 | the formats; the graphics gap |
 | `s2-baseline` | `builder` | risk 7: the request rehearsal with no daemon, the profiles, the `verify` timing, the pool ticket (F3), then the solo first reading | 1.7 | fixes claims 5 to 7's factors; claim 13's throughput; decision 1's table |
 | `s2-tile` | `opus` | risk 8 | 1 | fixes claim 8's factor |
 | `s2-store` | joined to `s2-adapter` | risk 9 and the Cache API measurement, in the same page | (in `s2-adapter`) | claim 11 in part |
@@ -348,7 +348,7 @@ tickets queue one at a time, after step 1's closing gate leaves the lane.
   learn. The fleet ships the hop (the installed agent guide, § The relay), and learn's provider is a
   `ProviderInterface`, so learn writes no wire. Lane S found no judge relay; it is deferred.
 - **R3, the probes.** The union: lane S's six, lane O's tiling probe, lane O's graphics timing at 1
-  and 64 rows inside `s2-seam`, and lane O's CPU-gap reading inside `s2-baseline`.
+  and 64 rows inside `s2-unpack`, which holds the `Q8_0` multiply it needs, and lane O's CPU-gap reading inside `s2-baseline`.
 - **R4, the yield pilot.** Lane S's sense, which matches the debrief's (D30: read a yield of
   countable positions before sizing): the positions any rounding change can turn, counted from
   committed rows. Lane O's comparison of the F32 and quantized arms is the fidelity reading.
