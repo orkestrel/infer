@@ -13,7 +13,6 @@ import {
 	updateSHA256,
 	UTF8_ENCODER,
 	MemorySource,
-	QWEN35_CHAT_TEMPLATE,
 	readGGUF,
 	readGGUFHeader,
 	readGGUFTensor,
@@ -50,6 +49,7 @@ import {
 	HYBRID_CHAT_PROMPT,
 	HYBRID_CHAT_REPLY,
 	HYBRID_CHAT_SAMPLINGS,
+	HYBRID_OPTION_TEMPLATE,
 	PROVIDER_MESSAGES,
 	TINY_HYBRID_ARCHITECTURE,
 	computeGenerationParity,
@@ -219,7 +219,7 @@ describe('createAgent with a learn provider on the tiny hybrid chat base, in Chr
 			try {
 				const provider = createLearnProvider({
 					backbone,
-					template: QWEN35_CHAT_TEMPLATE,
+					template: HYBRID_OPTION_TEMPLATE,
 					...options,
 				})
 				const run = createAgent(provider).stream({ prompt: { content: 'hi' } })
@@ -254,7 +254,7 @@ describe('createAgent with a learn provider on the tiny hybrid chat base, in Chr
 		try {
 			const provider = createLearnProvider({
 				backbone,
-				template: QWEN35_CHAT_TEMPLATE,
+				template: HYBRID_OPTION_TEMPLATE,
 				sampler: { temperature: 0 },
 				limit: 8,
 			})

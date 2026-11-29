@@ -16,7 +16,6 @@ import {
 	LEARN_PROVIDER_NAME,
 	LearnProvider,
 	MemorySource,
-	QWEN35_CHAT_TEMPLATE,
 	SerialExecutor,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
@@ -37,6 +36,7 @@ import {
 	HYBRID_CHAT_PROMPT,
 	HYBRID_CHAT_REPLY,
 	HYBRID_CHAT_SAMPLINGS,
+	HYBRID_OPTION_TEMPLATE,
 	IMAGE_CHAT_PROJECTOR,
 	IMAGE_CHAT_REPLY,
 	JPEG_CHAT_REPLY,
@@ -420,7 +420,11 @@ describe('LearnProvider', () => {
 				limit: HYBRID_CHAT_LIMIT,
 			})
 			onTestFinished(() => backbone.destroy())
-			const provider = createLearnProvider({ backbone, template: QWEN35_CHAT_TEMPLATE, ...options })
+			const provider = createLearnProvider({
+				backbone,
+				template: HYBRID_OPTION_TEMPLATE,
+				...options,
+			})
 			const run = createAgent(provider).stream({ prompt: { content: 'hi' } })
 			const chunks: AgentChunk[] = []
 			for await (const chunk of run.events) chunks.push(chunk)
@@ -451,7 +455,7 @@ describe('LearnProvider', () => {
 		onTestFinished(() => backbone.destroy())
 		const provider = new LearnProvider({
 			backbone,
-			template: QWEN35_CHAT_TEMPLATE,
+			template: HYBRID_OPTION_TEMPLATE,
 			sampler: { temperature: 0 },
 			limit: 8,
 		})
@@ -489,7 +493,7 @@ describe('LearnProvider', () => {
 		for (const backbone of [admitted, refused, absent]) {
 			const provider = new LearnProvider({
 				backbone,
-				template: QWEN35_CHAT_TEMPLATE,
+				template: HYBRID_OPTION_TEMPLATE,
 				sampler: { temperature: 0 },
 				limit: 1,
 			})
@@ -535,7 +539,7 @@ describe('LearnProvider', () => {
 			limit: HYBRID_CHAT_LIMIT,
 		})
 		onTestFinished(() => backbone.destroy())
-		const provider = new LearnProvider({ backbone, template: QWEN35_CHAT_TEMPLATE })
+		const provider = new LearnProvider({ backbone, template: HYBRID_OPTION_TEMPLATE })
 		await expect(
 			provider.generate(PROVIDER_MESSAGES, SIGNAL, undefined, { think: true }),
 		).rejects.toMatchObject({ code: 'ARGUMENT', context: { think: true } })
@@ -650,7 +654,7 @@ describe('LearnProvider', () => {
 			() =>
 				new LearnProvider({
 					backbone,
-					template: QWEN35_CHAT_TEMPLATE,
+					template: HYBRID_OPTION_TEMPLATE,
 					format: createQwen35Format(),
 				}),
 		)

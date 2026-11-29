@@ -8,13 +8,13 @@ import {
 	createBackbone,
 	createChatTemplate,
 	createLearnProvider,
+	createQwen35Format,
 	createThreadExecutor,
 	createTokenizer,
 	digestBytes,
 	importBase,
 	joinBytes,
 	MemorySource,
-	QWEN35_CHAT_TEMPLATE,
 	readGGUFHeader,
 } from '@src/core'
 import { createFileSource, createNodeThreadHost } from '@src/server'
@@ -159,14 +159,14 @@ describe('host identity of greedy and seeded generation on SmolLM2-360M-Instruct
 	})
 })
 
-// The Qwen3.5 file's live turn: `createAgent` with its default options streams one user turn from a
-// learn provider with the shipped Qwen3.5 template, greedy, through a backbone at its defaults, so
-// the turn's length limit is the backbone's 128-token context. The recording backbone runs every call
-// on that backbone and records the generation's prompt, tokens, and reason. The rate is an
-// observation and holds no bar.
-describe('one user turn on Qwen3.5-0.8B q8_0 through createAgent with default options, over 15 Node workers', () => {
+// The Qwen3.5 file's live turn: `createAgent` streams one user turn, with thinking off, from a learn
+// provider with the Qwen3.5 format, greedy, through a backbone at its defaults, so the turn's length
+// limit is the backbone's 128-token context. The recording backbone runs every call on that backbone
+// and records the generation's prompt, tokens, and reason. The rate is an observation and holds no
+// bar.
+describe('one user turn on Qwen3.5-0.8B q8_0 through createAgent with thinking off, over 15 Node workers', () => {
 	it(
-		'answers greedily under the shipped template, its content decoding cleanly and ending on <|im_end|>',
+		'answers greedily under the Qwen3.5 format, its content decoding cleanly and ending on <|im_end|>',
 		{ timeout: 240_000 },
 		async () => {
 			const begun = performance.now()
@@ -180,11 +180,14 @@ describe('one user turn on Qwen3.5-0.8B q8_0 through createAgent with default op
 			const { tokenizer } = backbone
 			const provider = createLearnProvider({
 				backbone,
-				template: QWEN35_CHAT_TEMPLATE,
+				format: createQwen35Format(),
 				sampler: { temperature: 0 },
 			})
 			const asked = performance.now()
-			const run = createAgent(provider).stream({ prompt: { content: SERVICE_QUESTION } })
+			const run = createAgent(provider).stream({
+				prompt: { content: SERVICE_QUESTION },
+				think: false,
+			})
 			const arrivals: Array<readonly [content: string, at: number]> = []
 			for await (const chunk of run.events) {
 				if (chunk.category === 'token') arrivals.push([chunk.content, performance.now()])

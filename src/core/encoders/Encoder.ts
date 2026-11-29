@@ -13,7 +13,6 @@ import type {
 	VisionLayout,
 } from '../types.js'
 import {
-	attendVisionRows,
 	checkDestroyed,
 	checkEncoderImage,
 	checkEncoderOptions,
@@ -44,13 +43,15 @@ import {
  * patches, in the order `computePatchOrder` gives: the two patch convolution kernels, summed; the
  * patch bias; the position embedding `computePatchPositions` resizes; and in each block the layer
  * normalization, the fused query, key, and value projection with its bias, the two-axis rotary of
- * `rotatePatchRows`, the unmasked attention of `attendVisionRows`, the output projection with its
- * bias and the residual sum, the second layer normalization, the up projection with its bias, the
- * GELU of `computeGELU`, the down projection with its bias, and the residual sum. Then the final
- * layer normalization, and the merger: each token's `merge * merge` patch rows read as one row, the
- * hidden projection with its bias, the GELU, and the output projection with its bias, which writes
- * one row of `projection` values per token in raster order of the token grid. The executor runs the
- * projections; the calling thread runs the rest, in the arithmetic each helper states.
+ * `rotatePatchRows`, the unmasked attention of the executor's `attend` over every patch, the output
+ * projection with its bias and the residual sum, the second layer normalization, the up projection
+ * with its bias, the GELU of `computeGELU`, the down projection with its bias, and the residual sum.
+ * Then the final layer normalization, and the merger: each token's `merge * merge` patch rows read as
+ * one row, the hidden projection with its bias, the GELU, and the output projection with its bias,
+ * which writes one row of `projection` values per token in raster order of the token grid. The
+ * executor runs the projections and the attention, the attention in the arithmetic `attendRows`
+ * states where the context carries no module, and through the module's `attend` export where it
+ * carries one; the calling thread runs the rest, in the arithmetic each helper states.
  *
  * Calls run one at a time, in the order they arrive, because they share the memory's activation
  * rows. Each encode checks its signal and `destroy` when its turn comes, and yields to the host
@@ -157,7 +158,7 @@ export class Encoder implements EncoderInterface {
 	): Promise<ImageEmbedding> {
 		await Promise.allSettled(prior)
 		this.#check(signal)
-		const { projector, strict } = this.#context
+		const { projector } = this.#context
 		const { dimension, heads, width, patch, merge, projection } = projector
 		const { patches, residual, normed, projected, attended, up, merged, output } = this.#layout
 		const columns = image.grid.width / patch
@@ -185,7 +186,7 @@ export class Encoder implements EncoderInterface {
 			this.#multiply(block.projection.matrix, dimension, normed, projected, count)
 			this.#shift(block.projection.bias, projected, 3 * dimension, count)
 			rotatePatchRows(view, projected, angles, count, heads, head)
-			attendVisionRows(view, strict, projected, attended, count, heads, head)
+			this.#executor.attend({ patches: count })
 			this.#multiply(block.output.matrix, dimension, attended, normed, count)
 			this.#shift(block.output.bias, normed, dimension, count)
 			this.#add(normed, count * dimension)

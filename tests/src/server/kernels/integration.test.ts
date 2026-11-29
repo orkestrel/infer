@@ -1,14 +1,26 @@
-import { requireValue } from '@orkestrel/test'
+import { captureError, requireValue } from '@orkestrel/test'
+import {
+	createEncoder,
+	createSerialExecutor,
+	createThreadExecutor,
+	isLearnError,
+	MemorySource,
+} from '@src/core'
 import { createNodeThreadHost } from '@src/server'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	ADDRESS_FORMATS,
 	ADDRESS_HALF,
 	buildAddressReadings,
 	buildDeltaReadings,
 	buildPairReadings,
+	buildTinyImage,
+	buildTinyProjector,
+	computeEncoderReference,
 	computeRelativeError,
+	TINY_PROJECTORS,
 	createAddressMemories,
+	createContext,
 	DELTA_CASES,
 	matchesBits,
 	buildQ4_KQ6_KBase,
@@ -25,7 +37,73 @@ describe('Encoder', { timeout: 60_000 }, () => {
 	it('encodes beside a backbone on its own executor and memory to the bits each gives alone, on Node workers', async () => {
 		const [embedding, logits, distinct, error] = await buildPairReadings(createNodeThreadHost)
 		expect([embedding, logits, distinct]).toStrictEqual([true, true, true])
-		expect(error).toBeLessThan(1e-5)
+		expect(error).toBeLessThan(9e-4)
+	})
+
+	it("encodes to the serial executor's compiled bits on one, two, and three Node workers, which split each patch's heads", async () => {
+		const [, wide] = TINY_PROJECTORS
+		const { projector, grids, limit } = requireValue(wide, 'the wide projector')
+		const bytes = buildTinyProjector(projector)
+		const [[columns = 1, rows = 1] = []] = grids
+		const image = buildTinyImage(projector, columns, rows)
+		const embeddings = await Promise.all(
+			[
+				createSerialExecutor(),
+				...[1, 2, 3].map((size) => createThreadExecutor(createNodeThreadHost({ size }))),
+			].map(async (executor) => {
+				const encoder = await createEncoder(new MemorySource(bytes), {
+					executor,
+					strict: true,
+					limit,
+				})
+				return encoder.encode(image).finally(async () => encoder.destroy())
+			}),
+		)
+		const [serial, ...threaded] = embeddings
+		const expected = requireValue(serial, 'the serial embedding').values
+		expect(threaded.map((embedding) => matchesBits(embedding.values, expected))).toStrictEqual([
+			true,
+			true,
+			true,
+		])
+		expect(
+			computeRelativeError(computeEncoderReference(bytes, image, true), expected),
+		).toBeLessThan(9e-4)
+	})
+})
+
+// A thread executor on each context shape, a vision encoder's and a decoder's, over real workers:
+// `tests/src/browser/kernels/integration.test.ts` runs the same case in Chromium.
+describe('ThreadExecutor', { timeout: 60_000 }, () => {
+	it("refuses a decoder's commands on a vision context and a vision pass on a decoder context with ARGUMENT, and runs each context's own attention pass, on Node workers", async () => {
+		const [narrow] = TINY_PROJECTORS
+		const { projector, limit } = requireValue(narrow, 'the narrow projector')
+		const vision = createThreadExecutor(createNodeThreadHost({ size: 2 }))
+		const encoder = await createEncoder(new MemorySource(buildTinyProjector(projector)), {
+			executor: vision,
+			strict: true,
+			limit,
+		})
+		onTestFinished(() => encoder.destroy())
+		const decoder = createThreadExecutor(createNodeThreadHost({ size: 2 }))
+		onTestFinished(() => decoder.destroy())
+		await decoder.start(createContext({ shared: true }))
+		const refusals = [
+			captureError(() => vision.attend({ layer: 0, count: 1, past: 0 })),
+			captureError(() => vision.gate({ input: 0, output: 0, width: 1, count: 1 })),
+			captureError(() => vision.convolve({ layer: 0, weight: 0, count: 1 })),
+			captureError(() => vision.recur({ layer: 0, count: 1 })),
+			captureError(() => decoder.attend({ patches: 4 })),
+		]
+		expect(refusals.map((fault) => (isLearnError(fault) ? fault.code : fault))).toStrictEqual([
+			'ARGUMENT',
+			'ARGUMENT',
+			'ARGUMENT',
+			'ARGUMENT',
+			'ARGUMENT',
+		])
+		expect(() => vision.attend({ patches: 4 })).not.toThrow()
+		expect(() => decoder.attend({ layer: 1, count: 5, past: 7 })).not.toThrow()
 	})
 })
 

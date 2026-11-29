@@ -8,6 +8,7 @@ import type {
 	RecurCommand,
 	ThreadContext,
 	ThreadHostInterface,
+	VisionAttendCommand,
 	VisionContext,
 } from '../types.js'
 import {
@@ -25,6 +26,7 @@ import {
 	buildGateArguments,
 	buildMultiplyArguments,
 	buildRecurArguments,
+	buildVisionAttendArguments,
 	checkCount,
 	checkIsolation,
 	checkSignal,
@@ -42,7 +44,8 @@ import { Kernel } from '../kernels/Kernel.js'
  * @remarks
  * The executor owns its host: `start` starts the host's workers on `KERNEL_PROGRAM` with the context
  * and a control buffer the executor holds, and `destroy` stops them and destroys the host. Each `multiply` hands every
- * worker a share of whole two-row bands of weight rows, each `attend` a share of the items, each
+ * worker a share of whole two-row bands of weight rows, each decoder `attend` a share of the items,
+ * each vision `attend` a share of one patch's heads, one patch after another, each
  * `gate` a share of whole runs of `MEMORY_ALIGNMENT` elements, each `convolve` a share of whole runs
  * of `MEMORY_ALIGNMENT` channels, and each `recur` a share of whole value heads, so each value head
  * runs whole on one worker, then blocks the calling thread
@@ -55,9 +58,10 @@ import { Kernel } from '../kernels/Kernel.js'
  * host without `SharedArrayBuffer` with the `HOST` code, and `start` refuses a compiled module over
  * an unshared memory with the `ARGUMENT` code. A second `start` throws with the `ARGUMENT` code;
  * after a failed start, destroy the executor. Started on a vision encoder's `VisionContext`, its
- * workers run `KERNEL_PROGRAM` over the encoder's memory, it runs `multiply` alone, and the other
- * four throw with the `ARGUMENT` code. Each executor owns its host and its memory, so a backbone's
- * executor and an encoder's run side by side in one process, each over its own workers.
+ * workers run `KERNEL_PROGRAM` over the encoder's memory, it runs `multiply` and the attention pass
+ * of a `VisionAttendCommand`, and a decoder's `attend`, `gate`, `convolve`, and `recur` throw with
+ * the `ARGUMENT` code. Each executor owns its host and its memory, so a backbone's executor and an
+ * encoder's run side by side in one process, each over its own workers.
  *
  * @example
  * ```ts
@@ -136,14 +140,25 @@ export class ThreadExecutor implements ExecutorInterface {
 	}
 
 	/**
-	 * Runs a causal attention pass, one share of query heads and tokens per worker, and returns when
-	 * every share is done.
+	 * Runs a decoder's attention pass, one share of query heads and tokens per worker, or a vision
+	 * encoder's, one patch at a time by head, and returns when every share is done.
 	 *
 	 * @param command - The attention pass to run
 	 */
-	attend(command: AttendCommand): void {
+	attend(command: AttendCommand | VisionAttendCommand): void {
 		const kernel = requireKernel(this.#kernel, this.#destroyed)
 		const { context } = kernel
+		if ('patches' in command) {
+			const [, , , , , heads] = buildVisionAttendArguments(context, command, 0)
+			if (context.module === undefined) kernel.attend(command, 0, command.patches * heads)
+			else {
+				for (let patch = 0; patch < command.patches; patch += 1) {
+					const values = buildVisionAttendArguments(context, command, patch)
+					this.#dispatch(THREAD_OPCODES.attend, values, heads, 1)
+				}
+			}
+			return
+		}
 		checkVisionCommand(context, 'attend')
 		const total = command.count * context.architecture.queries
 		if (context.module === undefined) kernel.attend(command, 0, total)

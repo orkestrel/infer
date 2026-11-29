@@ -5,6 +5,7 @@ import type {
 	GateCommand,
 	MultiplyCommand,
 	RecurCommand,
+	VisionAttendCommand,
 	VisionContext,
 } from '../types.js'
 import { ACTIVATION_FORMATS } from '../constants.js'
@@ -17,6 +18,7 @@ import {
 	buildMultiplyArguments,
 	buildQuantizeArguments,
 	buildRecurArguments,
+	buildVisionAttendArguments,
 	checkContext,
 	checkShare,
 	checkVisionCommand,
@@ -50,9 +52,11 @@ import {
  * cannot run with the `ARGUMENT` code, as `checkContext` states, and a module that does not link to
  * the memory with the same code. Each call refuses a command the memory cannot hold, and a share
  * outside the command's range, with the `ARGUMENT` code. Both executors bind one kernel per start.
- * A kernel over a vision encoder's `VisionContext` runs `quantize` and `multiply` over the regions
- * `computeVisionLayout` places, and refuses `attend`, `gate`, `convolve`, and `recur` with the
- * `ARGUMENT` code, as `checkVisionCommand` states; a decoder context's multiplies keep their bits.
+ * A kernel over a vision encoder's `VisionContext` runs `quantize`, `multiply`, and the attention
+ * pass of a `VisionAttendCommand` over the regions `computeVisionLayout` places, and refuses a
+ * decoder's `attend`, `gate`, `convolve`, and `recur` with the `ARGUMENT` code, as
+ * `checkVisionCommand` states; a decoder context refuses a vision attention pass with that code, and
+ * its multiplies keep their bits.
  *
  * @example
  * ```ts
@@ -144,21 +148,35 @@ export class Kernel {
 	}
 
 	/**
-	 * Runs a causal attention pass over items `[start, end)`, where an item is a token times the
-	 * query heads plus a query head.
+	 * Runs a decoder's or a vision encoder's attention pass over items `[start, end)`, where an item
+	 * is a token or a patch times its heads plus a head.
+	 *
+	 * @remarks
+	 * A decoder's pass is causal, over its context's query heads; a vision encoder's runs each patch of
+	 * the share against every patch, unmasked, over the projector's heads.
 	 *
 	 * @param command - The attention pass to run
 	 * @param start - The share's first item
 	 * @param end - The item after the share's last
 	 */
-	attend(command: AttendCommand, start: number, end: number): void {
+	attend(command: AttendCommand | VisionAttendCommand, start: number, end: number): void {
 		const context = this.#context
+		if ('patches' in command) {
+			const [, , , , , heads] = buildVisionAttendArguments(context, command, 0)
+			checkShare(start, end, command.patches * heads)
+			for (let patch = Math.floor(start / heads); patch * heads < end; patch += 1) {
+				this.#attend(
+					buildVisionAttendArguments(context, command, patch),
+					Math.max(start - patch * heads, 0),
+					Math.min(end - patch * heads, heads),
+				)
+			}
+			return
+		}
 		checkVisionCommand(context, 'attend')
 		const values = buildAttendArguments(context, command)
 		checkShare(start, end, command.count * context.architecture.queries)
-		if (this.#instance === undefined) {
-			attendRows(context.memory, context.strict, ...values, start, end)
-		} else readExport(this.#instance, 'attend')(...values, start, end)
+		this.#attend(values, start, end)
 	}
 
 	/**
@@ -210,6 +228,14 @@ export class Kernel {
 		checkShare(start, end, values[5])
 		if (this.#instance === undefined) recurRows(context.memory, ...values, start, end)
 		else readExport(this.#instance, 'recur')(...values, start, end)
+	}
+
+	// Runs one share of the `attend` kernel, the module's export or its reference, over built
+	// arguments.
+	#attend(values: ReturnType<typeof buildAttendArguments>, start: number, end: number): void {
+		const { memory, strict } = this.#context
+		if (this.#instance === undefined) attendRows(memory, strict, ...values, start, end)
+		else readExport(this.#instance, 'attend')(...values, start, end)
 	}
 
 	#instantiate(module: WebAssembly.Module): WebAssembly.Instance {

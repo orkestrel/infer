@@ -62,6 +62,7 @@ import type {
 	EncoderInterface,
 	EncoderOptions,
 	ProjectorLayout,
+	VisionAttendCommand,
 	VisionBlockLayout,
 	VisionContext,
 	VisionLayout,
@@ -10757,7 +10758,8 @@ export function checkVisionContext(context: VisionContext): void {
  *
  * @remarks
  * A vision memory holds no decoder cache, so an executor started on a vision context runs `multiply`
- * alone, and refuses `attend`, `gate`, `convolve`, and `recur`.
+ * and the pass of a `VisionAttendCommand`, and refuses a decoder's `attend`, `gate`, `convolve`, and
+ * `recur`.
  *
  * @param context - The context the executor started on
  * @param command - The command's name, named in the refusal
@@ -10773,7 +10775,7 @@ export function checkVisionCommand(
 ): asserts context is ExecutorContext {
 	if ('projector' in context) {
 		throw new LearnError(
-			`An executor started on a vision context runs multiply alone; ${command} reads a decoder's cache.`,
+			`An executor started on a vision context runs multiply and the vision attention pass; this ${command} reads a decoder's cache.`,
 			{ code: 'ARGUMENT', context: { command } },
 		)
 	}
@@ -11017,67 +11019,6 @@ export function rotatePatchRows(
 			const second = view[base + pair + half] ?? 0
 			view[base + pair] = Math.fround(first * cosine) - Math.fround(second * sine)
 			view[base + pair + half] = Math.fround(first * sine) + Math.fround(second * cosine)
-		}
-	}
-}
-
-/**
- * Runs an encoder block's attention over every patch, unmasked, writing each output row into the
- * memory.
- *
- * @remarks
- * Each fused row holds the queries, the keys, and the values, `heads * head` values each. Each head
- * of each patch attends every patch of the image, with no mask and no window
- * (`tools/mtmd/mtmd-graph.cpp:558-628`), in the arithmetic `attendRows` states: each score the double
- * precision dot product scaled by `1 / √head`, the weights through `computeMasses`, and each output
- * element the weighted sum over the mass, stored in single precision. Output row `p` holds patch
- * `p`'s heads in order.
- *
- * @param view - The memory's 32-bit floats
- * @param strict - If `true`, exponentiates through `exponentiate`; if `false`, through `Math.exp`
- * @param projected - The element offset of the first fused row
- * @param attended - The element offset of the first output row
- * @param count - The number of patches
- * @param heads - The number of heads
- * @param head - The width of one head
- *
- * @example
- * ```ts
- * attendVisionRows(view, true, layout.projected, layout.attended, count, 12, 64)
- * ```
- */
-export function attendVisionRows(
-	view: Float32Array,
-	strict: boolean,
-	projected: number,
-	attended: number,
-	count: number,
-	heads: number,
-	head: number,
-): void {
-	const dimension = heads * head
-	const stride = 3 * dimension
-	const scale = 1 / Math.sqrt(head)
-	for (let item = 0; item < count * heads; item += 1) {
-		const position = Math.floor(item / heads)
-		const index = item - position * heads
-		const query = projected + position * stride + index * head
-		const key = projected + dimension + index * head
-		const value = projected + 2 * dimension + index * head
-		const target = attended + position * dimension + index * head
-		const scores = new Float64Array(count)
-		for (let other = 0; other < count; other += 1) {
-			scores[other] = computeDot(view, query, key + other * stride, head) * scale
-		}
-		const weights = computeMasses(scores, strict)
-		const mass = weights.reduce((total, weight) => total + weight, 0)
-		for (let lane = 0; lane < head; lane += 1) {
-			const column = value + lane
-			let sum = 0
-			for (let other = 0; other < weights.length; other += 1) {
-				sum += (weights[other] ?? 0) * (view[column + other * stride] ?? 0)
-			}
-			view[target + lane] = sum / mass
 		}
 	}
 }
@@ -11341,6 +11282,79 @@ export function buildAttendArguments(
 		computeProjection(architecture),
 		groups * head,
 		queries * head,
+	]
+}
+
+/**
+ * Builds the `attend` export's arguments for one patch of a vision pass, every one but the share,
+ * refusing a decoder context or a patch outside the encoder's limit with the `ARGUMENT` code.
+ *
+ * @remarks
+ * The patch attends every patch of the image as one token after `patches - 1` cached ones, over one
+ * key-value group per head. It returns the byte addresses of the patch's fused row, of the first
+ * fused row's keys and values, and of the patch's output row, then `past`, which is `patches - 1`,
+ * the heads, a ratio of 1, the head width, the fused row width `3 * dimension` as both the projection
+ * and the cache row width, and `dimension` as the width of one output row. The share counts the
+ * patch's heads, `projector.heads` items. A command holds at most `merge * merge * limit` patches.
+ *
+ * @param patch - The patch that attends, below the command's `patches`
+ *
+ * @example
+ * ```ts
+ * buildVisionAttendArguments(visionContext, { patches: 16 }, 0)[4] // 15, the past
+ * ```
+ */
+export function buildVisionAttendArguments(
+	context: ExecutorContext | VisionContext,
+	command: VisionAttendCommand,
+	patch: number,
+): readonly [
+	number,
+	number,
+	number,
+	number,
+	number,
+	number,
+	number,
+	number,
+	number,
+	number,
+	number,
+] {
+	const { patches } = command
+	if (!('projector' in context)) {
+		throw new LearnError(
+			"A vision attention pass reads a vision context's fused rows; a decoder context holds none.",
+			{ code: 'ARGUMENT', context: { patches, patch } },
+		)
+	}
+	const { projector, limit } = context
+	const { dimension, heads, merge } = projector
+	if (
+		!matchesCount(patches, 1) ||
+		patches > merge * merge * limit ||
+		!matchesCount(patch, 0) ||
+		patch >= patches
+	) {
+		throw new LearnError(
+			`A vision attention pass needs from 1 to ${merge * merge * limit} patches and a patch below that count.`,
+			{ code: 'ARGUMENT', context: { patches, patch, limit } },
+		)
+	}
+	const { activations, projected, attended } = computeVisionLayout(projector, limit)
+	const stride = 3 * dimension
+	return [
+		4 * (activations + projected + patch * stride),
+		4 * (activations + projected + dimension),
+		4 * (activations + projected + 2 * dimension),
+		4 * (activations + attended + patch * dimension),
+		patches - 1,
+		heads,
+		1,
+		dimension / heads,
+		stride,
+		stride,
+		dimension,
 	]
 }
 

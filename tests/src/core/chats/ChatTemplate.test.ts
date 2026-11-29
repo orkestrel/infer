@@ -1,5 +1,5 @@
 import type { Message } from '@orkestrel/agent'
-import { ChatTemplate, isLearnError, QWEN35_CHAT_TEMPLATE } from '@src/core'
+import { ChatTemplate, isLearnError } from '@src/core'
 import { captureError } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 import {
@@ -7,6 +7,7 @@ import {
 	CHAT_TEMPLATE_MESSAGES,
 	CHAT_TEMPLATE_REFUSALS,
 	CHAT_TEMPLATE_RENDER_REFUSALS,
+	HYBRID_OPTION_TEMPLATE,
 	QWEN35_CHAT_RENDERS,
 	SMOLLM2_CHAT_TEMPLATE,
 	SMOLLM2_RENDERS,
@@ -55,8 +56,8 @@ describe('ChatTemplate', () => {
 		})
 	})
 
-	describe('the Qwen3.5 template', () => {
-		const template = new ChatTemplate({ source: QWEN35_CHAT_TEMPLATE })
+	describe('the hybrid option template', () => {
+		const template = new ChatTemplate({ source: HYBRID_OPTION_TEMPLATE })
 
 		for (const fixture of QWEN35_CHAT_RENDERS) {
 			it(`renders ${fixture.name} byte for byte, with thinking off`, () => {

@@ -11,6 +11,7 @@ import {
 } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
+	attendReferenceRows,
 	buildTinyProjector,
 	computeRelativeError,
 	createContext,
@@ -154,7 +155,7 @@ describe('SerialExecutor', () => {
 		await expect(executor.start(createContext())).rejects.toMatchObject({ code: 'DESTROYED' })
 	})
 
-	it("runs a vision context's multiply and refuses its attend, gate, convolve, and recur with ARGUMENT", async () => {
+	it("runs a vision context's multiply and attention pass, and refuses a decoder's attend, gate, convolve, and recur with ARGUMENT", async () => {
 		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
 		const options = await createEncoderOptions(buildTinyProjector(projector), 8)
 		const executor = new SerialExecutor()
@@ -181,6 +182,15 @@ describe('SerialExecutor', () => {
 			(_, at) => (view[matrix.offset / 4 + 16 + at] ?? 0) * (at / 16),
 		).reduce((total, value) => total + value, 0)
 		expect(view[layout.projected + 1]).toBe(Math.fround(expected))
+		const rows = Float32Array.from({ length: 4 * 48 }, (_, at) => Math.sin(at) / 2)
+		view.set(rows, layout.projected)
+		executor.attend({ patches: 4 })
+		expect(
+			matchesBits(
+				view.slice(layout.attended, layout.attended + 4 * 16),
+				attendReferenceRows(rows, 16, 8, true),
+			),
+		).toBe(true)
 		const refusals = [
 			captureError(() => executor.attend(ATTEND)),
 			captureError(() => executor.gate(GATE)),

@@ -6,9 +6,11 @@ import type {
 	GateCommand,
 	MultiplyCommand,
 	RecurCommand,
+	VisionAttendCommand,
 	VisionContext,
 } from '../types.js'
 import {
+	buildVisionAttendArguments,
 	checkSignal,
 	checkStart,
 	checkVisionCommand,
@@ -26,7 +28,8 @@ import { Kernel } from '../kernels/Kernel.js'
  * kernels otherwise. `start` binds one context; a second `start` throws with the `ARGUMENT` code. `multiply`,
  * `attend`, `gate`, `convolve`, and `recur` before `start` throw with the `ARGUMENT` code, and every
  * call after `destroy` with the `DESTROYED` code. Started on a vision encoder's `VisionContext`, it
- * runs `multiply` alone, and the other four throw with the `ARGUMENT` code.
+ * runs `multiply` and the attention pass of a `VisionAttendCommand`, and a decoder's `attend`,
+ * `gate`, `convolve`, and `recur` throw with the `ARGUMENT` code.
  *
  * @example
  * ```ts
@@ -70,13 +73,18 @@ export class SerialExecutor implements ExecutorInterface {
 	}
 
 	/**
-	 * Runs a causal attention pass over every query head and token on the calling thread.
+	 * Runs a decoder's or a vision encoder's attention pass over every item on the calling thread.
 	 *
 	 * @param command - The attention pass to run
 	 */
-	attend(command: AttendCommand): void {
+	attend(command: AttendCommand | VisionAttendCommand): void {
 		const kernel = requireKernel(this.#kernel, this.#destroyed)
 		const { context } = kernel
+		if ('patches' in command) {
+			const [, , , , , heads] = buildVisionAttendArguments(context, command, 0)
+			kernel.attend(command, 0, command.patches * heads)
+			return
+		}
 		checkVisionCommand(context, 'attend')
 		kernel.attend(command, 0, command.count * context.architecture.queries)
 	}

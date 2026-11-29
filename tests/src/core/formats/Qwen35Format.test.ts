@@ -1,12 +1,5 @@
 import { captureError } from '@orkestrel/test'
-import {
-	ChatTemplate,
-	createQwen35Format,
-	isLearnError,
-	Qwen35Format,
-	Qwen35Parser,
-	QWEN35_CHAT_TEMPLATE,
-} from '@src/core'
+import { createQwen35Format, isLearnError, Qwen35Format, Qwen35Parser } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
 	QWEN35_CHAT_RENDERS,
@@ -41,8 +34,7 @@ describe('Qwen35Format', () => {
 			expect(prompt).not.toContain(QWEN35_REFUND_MISORDERED)
 		})
 
-		it('equals QWEN35_CHAT_TEMPLATE with thinking off on the first chunk turns that Go and Jinja trim alike', () => {
-			const template = new ChatTemplate({ source: QWEN35_CHAT_TEMPLATE })
+		it('writes the first chunk turns that Go and Jinja trim alike byte for byte with thinking off', () => {
 			const format = createQwen35Format()
 			const shared = QWEN35_CHAT_RENDERS.filter(
 				(fixture) =>
@@ -53,14 +45,11 @@ describe('Qwen35Format', () => {
 			)
 			expect(shared.length).toBeGreaterThan(3)
 			for (const fixture of shared) {
-				expect(format.render(fixture.messages, { think: false })).toBe(
-					template.render(fixture.messages, { addGenerationPrompt: true }),
-				)
+				expect(format.render(fixture.messages, { think: false })).toBe(fixture.expected)
 			}
 		})
 
-		it('differs from QWEN35_CHAT_TEMPLATE on contents edged with U+001C to U+001F, which Go keeps', () => {
-			const template = new ChatTemplate({ source: QWEN35_CHAT_TEMPLATE })
+		it('keeps U+001C to U+001F at the edges of a content, as Go keeps them and Jinja does not', () => {
 			const edged = QWEN35_CHAT_RENDERS.filter((fixture) =>
 				fixture.messages.some((message) =>
 					QWEN35_SEPARATORS.some((separator) => message.content.includes(separator)),
@@ -69,7 +58,7 @@ describe('Qwen35Format', () => {
 			expect(edged.length).toBe(2)
 			for (const fixture of edged) {
 				const prompt = new Qwen35Format().render(fixture.messages, { think: false })
-				expect(prompt).not.toBe(template.render(fixture.messages, { addGenerationPrompt: true }))
+				expect(prompt).not.toBe(fixture.expected)
 				expect(QWEN35_SEPARATORS.some((separator) => prompt.includes(separator))).toBe(true)
 			}
 		})

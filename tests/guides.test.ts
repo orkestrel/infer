@@ -59,7 +59,8 @@ const FENCE_LINES: readonly string[] = Object.freeze([
 	'parts.length <= 32 // true',
 	'sampler.seed // 7',
 	"const run = createAgent(provider).stream({ prompt: { content: 'Where is my refund?' } })",
-	"'<|im_start|>system\\nBe brief.<|im_end|>\\n<|im_start|>user\\nHi<|im_end|>\\n<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n' // true",
+	"// '<|im_start|>user\\nWhere is order 7?<|im_end|>\\n<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n'",
+	"parser.result.content // 'It ships today.'",
 	"deltas.join('') === result.content // true",
 	"result.usage?.completion // 16, the cap the provider's limit sets",
 	'provider.model === `learn:${backbone.digest}` // true',
@@ -96,6 +97,7 @@ await new GuideCommand({
 		createHTTPSource,
 		createLearnJudge,
 		createLearnProvider,
+		createQwen35Format,
 		createSampler,
 		createSerialExecutor,
 		createThreadDeadline,
@@ -110,7 +112,6 @@ await new GuideCommand({
 		joinBytes,
 		KERNEL_PROGRAM,
 		MemorySource,
-		QWEN35_CHAT_TEMPLATE,
 		readArchitecture,
 		readGGUFHeader,
 		renderQuestion,
@@ -433,17 +434,17 @@ await new GuideCommand({
 			}
 		})
 
-		it('renders a system and a user turn through the shipped Qwen3.5 template, trimming content', () => {
-			const prompt = createChatTemplate({ source: QWEN35_CHAT_TEMPLATE }).render(
-				[
-					{ id: 'm1', role: 'system', content: 'Be brief.' },
-					{ id: 'm2', role: 'user', content: ' Hi\n' },
-				],
-				{ addGenerationPrompt: true },
-			)
+		it('renders a user turn with thinking off through the Qwen3.5 format and parses the reply', () => {
+			const messages = [{ id: 'm1', role: 'user' as const, content: 'Where is order 7?' }]
+			const format = createQwen35Format()
+			const prompt = format.render(messages, { think: false })
 			expect(prompt).toBe(
-				'<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n',
+				'<|im_start|>user\nWhere is order 7?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n',
 			)
+			const parser = format.parse(messages, { think: false })
+			parser.read('It ships today.')
+			parser.stop()
+			expect(parser.result.content).toBe('It ships today.')
 		})
 
 		it('streams a reply through createAgent with a learn provider on the tiny chat base', async () => {

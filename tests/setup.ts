@@ -8353,15 +8353,23 @@ export const JINJA_TRIMS: ReadonlyArray<
 ])
 
 /**
- * Lists the conversations `QWEN35_CHAT_TEMPLATE` renders, each with the text it writes, with
+ * Holds the chat template source the proofs pass as the `template` option on the tiny hybrid chat
+ * base, whose own template learn's subset refuses: each message as its role and trimmed content
+ * between the start and end markers, then, for a generation prompt, the assistant's turn opening
+ * with an empty think block.
+ */
+export const HYBRID_OPTION_TEMPLATE =
+	"{%- for message in messages %}{{ '<|im_start|>' + message.role + '\\n' + message.content|trim + '<|im_end|>\\n' }}{%- endfor %}{%- if add_generation_prompt %}{{ '<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n' }}{%- endif %}"
+
+/**
+ * Lists the conversations `HYBRID_OPTION_TEMPLATE` renders, each with the text it writes, with
  * thinking off. The first row is, byte for byte, the system-and-user prompt the Qwen3.5 forward probe
  * sent Ollama on 2026-11-25 in raw mode, whose 29 ids the Ollama runner's tokenizer and learn's
- * agree on. For contents from which Jinja's `trim` strips none of U+001C to U+001F, the lines are the
- * ones Ollama 0.40.18's `qwen3.5` renderer writes for a system and a user turn when a request sets
- * `think` to `false`, as read from that renderer's source; no prompt the renderer wrote is
- * recorded. The two rows of contents whose trimmed runs hold U+001C to U+001F, at the very edge and
- * behind or before whitespace, pin learn's render of them: Jinja's `trim` strips those characters,
- * and the renderer's Go `strings.TrimSpace` keeps them.
+ * agree on. For contents from which Jinja's `trim` strips none of U+001C to U+001F, the `qwen3.5`
+ * format writes each text that holds a generation prompt too, with `think` set to `false`. The two
+ * rows of contents whose trimmed runs hold U+001C to U+001F, at the very edge and behind or before
+ * whitespace, pin the template's render of them: Jinja's `trim` strips those characters, and the
+ * format keeps them, as Go's `strings.TrimSpace` does.
  */
 export const QWEN35_CHAT_RENDERS: readonly ChatTemplateFixture[] = Object.freeze([
 	{
@@ -8426,7 +8434,7 @@ export const QWEN35_CHAT_RENDERS: readonly ChatTemplateFixture[] = Object.freeze
 ])
 
 /**
- * Holds the prompt `QWEN35_CHAT_TEMPLATE` renders for `PROVIDER_MESSAGES` with its generation
+ * Holds the prompt `HYBRID_OPTION_TEMPLATE` renders for `PROVIDER_MESSAGES` with its generation
  * prompt: thinking off, so the assistant's turn opens with an empty think block.
  */
 export const HYBRID_CHAT_PROMPT =
@@ -9214,7 +9222,7 @@ export const QWEN35_EXPECTED_POSTAMBLE = [
 
 /**
  * Lists U+001C to U+001F, the separators Go's `strings.TrimSpace` keeps and Jinja's `trim` strips,
- * where the format's render and `QWEN35_CHAT_TEMPLATE`'s part.
+ * where the format's render and `HYBRID_OPTION_TEMPLATE`'s part.
  */
 export const QWEN35_SEPARATORS: readonly string[] = Object.freeze(
 	[0x1c, 0x1d, 0x1e, 0x1f].map((code) => String.fromCodePoint(code)),

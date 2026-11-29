@@ -1216,15 +1216,16 @@ export interface VisionLayout {
 }
 
 /**
- * Carries what an executor needs to run a vision encoder's multiplies: the encoder's own memory, the
+ * Carries what an executor needs to run a vision encoder's kernels: the encoder's own memory, the
  * compiled kernel, the kernel mode, and the shape the memory is laid out for.
  *
  * @remarks
  * The encoder owns `memory`, apart from every backbone's, so a projector's bytes never add to a text
  * model's memory. The memory's layout derives from `projector` and `limit`, as `VisionLayout` places
  * it, so a worker computes it rather than receiving it. An executor started on a vision context runs
- * `multiply` alone: a vision memory holds no decoder cache, so `attend`, `gate`, `convolve`, and
- * `recur` refuse with the `ARGUMENT` code.
+ * `multiply` and the attention pass of a `VisionAttendCommand`: a vision memory holds no decoder
+ * cache, so `attend` with an `AttendCommand`, `gate`, `convolve`, and `recur` refuse with the
+ * `ARGUMENT` code.
  *
  * @example
  * ```ts
@@ -1327,6 +1328,26 @@ export interface AttendCommand {
 }
 
 /**
+ * Describes one attention pass of a vision encoder block, in which every patch attends every patch,
+ * unmasked, split by patch and by head.
+ *
+ * @remarks
+ * The pass reads the block's fused query, key, and value rows, one row per patch from
+ * `VisionLayout.projected`, and writes each patch's output row from `VisionLayout.attended`. Its
+ * items are a patch times the heads plus a head. A thread executor dispatches one patch's heads at a
+ * time.
+ *
+ * @example
+ * ```ts
+ * executor.attend({ patches: 1200 })
+ * ```
+ */
+export interface VisionAttendCommand {
+	/** Holds the number of patches the image holds. */
+	readonly patches: number
+}
+
+/**
  * Describes one SwiGLU gate the executor splits across its threads by element.
  *
  * @remarks
@@ -1410,8 +1431,9 @@ export interface RecurCommand {
  * protocol over a `ThreadHostInterface`, which each host face implements. `multiply`, `attend`,
  * `gate`, `convolve`, and `recur` return once every share has finished, so the forward runs its steps
  * in order. An executor starts on a decoder's `ExecutorContext` or on a vision encoder's
- * `VisionContext`, and on a vision context it runs `multiply` alone. `destroy` releases every thread;
- * a later call rejects or throws with the `DESTROYED` code.
+ * `VisionContext`, and on a vision context it runs `multiply` and the attention pass of a
+ * `VisionAttendCommand`. `destroy` releases every thread; a later call rejects or throws with the
+ * `DESTROYED` code.
  *
  * @example
  * ```ts
@@ -1444,12 +1466,13 @@ export interface ExecutorInterface {
 	 */
 	multiply(command: MultiplyCommand): void
 	/**
-	 * Runs a causal attention pass, one share of query heads and tokens per thread, and returns when
+	 * Runs a decoder's or a vision encoder's attention pass, split across threads, and returns when
 	 * every share is done.
 	 *
-	 * @param command - The attention pass to run
+	 * @param command - The pass to run: a decoder context takes an `AttendCommand`, its causal pass;
+	 * a vision context a `VisionAttendCommand`, its unmasked pass over every patch
 	 */
-	attend(command: AttendCommand): void
+	attend(command: AttendCommand | VisionAttendCommand): void
 	/**
 	 * Runs a SwiGLU gate, one share of elements per thread, and returns when every share is done.
 	 *

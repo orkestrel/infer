@@ -147,6 +147,7 @@ import {
 	buildKernel,
 	buildMultiplyArguments,
 	buildQuantizeArguments,
+	buildVisionAttendArguments,
 	computeActivationBytes,
 	computeBlockSum,
 	computeLaneSum,
@@ -376,7 +377,6 @@ import {
 	restoreDeltaState,
 	ROUND_ROWS,
 	writeSequenceRows,
-	attendVisionRows,
 	checkEncoderImage,
 	checkEncoderOptions,
 	checkVisionCommand,
@@ -8326,16 +8326,64 @@ describe('checkVisionContext', () => {
 })
 
 describe('checkVisionCommand', () => {
-	it('refuses a command on a vision context with ARGUMENT and passes a decoder context', () => {
+	it('refuses a decoder command on a vision context with ARGUMENT, naming the vision attention pass it runs, and passes a decoder context', () => {
 		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
 		const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
 		const decoder = createContext({ architecture: TEST_ARCHITECTURE, limit: 4, compiled: false })
-		expect(
-			captureError(() =>
-				checkVisionCommand({ memory, strict: true, projector, limit: 1 }, 'attend'),
-			),
-		).toMatchObject({ code: 'ARGUMENT', context: { command: 'attend' } })
+		const refusal = captureError(() =>
+			checkVisionCommand({ memory, strict: true, projector, limit: 1 }, 'attend'),
+		)
+		expect(refusal).toMatchObject({ code: 'ARGUMENT', context: { command: 'attend' } })
+		expect(String(refusal)).toContain('multiply and the vision attention pass')
 		expect(captureError(() => checkVisionCommand(decoder, 'attend'))).toBeUndefined()
+	})
+})
+
+describe('buildVisionAttendArguments', () => {
+	it("returns a patch's fused row, the first rows' keys and values, its output row, and the pass over every patch", () => {
+		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+		const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
+		const context = { memory, strict: true, projector, limit: 8 }
+		// At a limit of 8, the narrow projector places 32 patches: its fused rows start at element
+		// 1408 and its output rows at element 2944, a fused row 48 elements and an output row 16.
+		expect(buildVisionAttendArguments(context, { patches: 16 }, 3)).toStrictEqual([
+			4 * (1408 + 3 * 48),
+			4 * (1408 + 16),
+			4 * (1408 + 32),
+			4 * (2944 + 3 * 16),
+			15,
+			2,
+			1,
+			8,
+			48,
+			48,
+			16,
+		])
+		expect(buildVisionAttendArguments(context, { patches: 32 }, 31)[4]).toBe(31)
+		expect(buildVisionAttendArguments(context, { patches: 1 }, 0)[4]).toBe(0)
+	})
+
+	it('refuses a decoder context, and patches or a patch outside the limit, with ARGUMENT', () => {
+		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+		const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
+		const context = { memory, strict: true, projector, limit: 8 }
+		const decoder = createContext({ architecture: TEST_ARCHITECTURE, limit: 4, compiled: false })
+		const refusals = [
+			captureError(() => buildVisionAttendArguments(decoder, { patches: 4 }, 0)),
+			captureError(() => buildVisionAttendArguments(context, { patches: 0 }, 0)),
+			captureError(() => buildVisionAttendArguments(context, { patches: 1.5 }, 0)),
+			captureError(() => buildVisionAttendArguments(context, { patches: 33 }, 0)),
+			captureError(() => buildVisionAttendArguments(context, { patches: 4 }, 4)),
+			captureError(() => buildVisionAttendArguments(context, { patches: 4 }, -1)),
+		]
+		expect(refusals.map((fault) => (isLearnError(fault) ? fault.code : fault))).toStrictEqual([
+			'ARGUMENT',
+			'ARGUMENT',
+			'ARGUMENT',
+			'ARGUMENT',
+			'ARGUMENT',
+			'ARGUMENT',
+		])
 	})
 })
 
@@ -8420,18 +8468,6 @@ describe('rotatePatchRows', () => {
 		rotatePatchRows(view, 0, angles, 1, 1, 4)
 		// Pair 0 turns by a quarter turn (cos 0, sin 1), and pair 1 not at all (cos 1, sin 0).
 		expect(Array.from(view)).toStrictEqual([-3, 2, 1, 4, -7, 6, 5, 8, 9, 10, 11, 12])
-	})
-})
-
-describe('attendVisionRows', () => {
-	it('averages the values of patches whose keys score alike, with no mask on later patches', () => {
-		const view = new Float32Array(12)
-		view.set([1, 0, 1, 1, 2, 4, 0, 1, 1, 1, 6, 8])
-		attendVisionRows(view, true, 0, 12, 0, 1, 2)
-		const output = new Float32Array(16)
-		output.set(view)
-		attendVisionRows(output, true, 0, 12, 2, 1, 2)
-		expect(Array.from(output.subarray(12, 16))).toStrictEqual([4, 6, 4, 6])
 	})
 })
 

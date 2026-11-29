@@ -5,14 +5,17 @@ import {
 	computeActivationOffset,
 	computeChannels,
 	computeMemoryLayout,
+	computeVisionLayout,
 	gateRows,
 	isLearnError,
 	Kernel,
 	multiplyRows,
 } from '@src/core'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished } from 'vitest'
 import {
+	attendReferenceRows,
 	buildTinyProjector,
+	computeRelativeError,
 	createEncoderOptions,
 	TINY_PROJECTORS,
 	createBlockContext,
@@ -203,6 +206,75 @@ describe('Kernel', () => {
 		]
 		await options.executor.destroy()
 		expect(refusals.map((fault) => (isLearnError(fault) ? fault.code : fault))).toStrictEqual([
+			'ARGUMENT',
+			'ARGUMENT',
+			'ARGUMENT',
+			'ARGUMENT',
+		])
+	})
+
+	it("runs a vision attention pass by shares of patch heads to the reference attention's bits, and within 1e-5 of them through the compiled kernel", async () => {
+		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+		const options = await createEncoderOptions(buildTinyProjector(projector), 8)
+		onTestFinished(() => options.executor.destroy())
+		const layout = computeVisionLayout(projector, 8)
+		const rows = Float32Array.from({ length: 12 * 48 }, (_, at) => Math.sin(at) / 2)
+		const view = new Float32Array(options.context.memory.buffer)
+		view.set(rows, layout.projected)
+		const expected = attendReferenceRows(rows, 16, 8, true)
+		// A patch holds 2 heads, so the shares end inside a patch and inside the next one.
+		const shares = [
+			[0, 3],
+			[3, 3],
+			[3, 18],
+			[18, 24],
+		] as const
+		const kernel = new Kernel(options.context)
+		for (const [start, end] of shares) kernel.attend({ patches: 12 }, start, end)
+		const referenced = readRegion(options.context.memory, layout.attended, 12 * 16)
+		view.fill(0, layout.attended, layout.attended + 12 * 16)
+		const module = requireValue(compileKernel(true, false), 'the strict module')
+		const compiled = new Kernel({ ...options.context, module })
+		for (const [start, end] of shares) compiled.attend({ patches: 12 }, start, end)
+		const actual = readRegion(options.context.memory, layout.attended, 12 * 16)
+		expect(matchesBits(referenced, expected)).toBe(true)
+		expect(computeRelativeError(expected, actual)).toBeLessThan(1e-5)
+	})
+
+	it('writes a vision pass share over its own patch heads alone, leaving every other head of the output untouched', async () => {
+		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+		const options = await createEncoderOptions(buildTinyProjector(projector), 8)
+		onTestFinished(() => options.executor.destroy())
+		const layout = computeVisionLayout(projector, 8)
+		const rows = Float32Array.from({ length: 12 * 48 }, (_, at) => Math.sin(at) / 2)
+		const view = new Float32Array(options.context.memory.buffer)
+		view.set(rows, layout.projected)
+		view.fill(0, layout.attended, layout.attended + 12 * 16)
+		// A patch holds 2 heads of 8 lanes, so items 3 to 17 start and end inside a patch.
+		const inside = new Float32Array(12 * 16)
+		inside.set(attendReferenceRows(rows, 16, 8, true).subarray(3 * 8, 18 * 8), 3 * 8)
+		new Kernel(options.context).attend({ patches: 12 }, 3, 18)
+		expect(matchesBits(readRegion(options.context.memory, layout.attended, 12 * 16), inside)).toBe(
+			true,
+		)
+	})
+
+	it('refuses a vision pass share outside its patch heads, patches outside the limit, and a vision pass on a decoder context, with ARGUMENT', async () => {
+		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+		const options = await createEncoderOptions(buildTinyProjector(projector), 8)
+		onTestFinished(() => options.executor.destroy())
+		const kernel = new Kernel(options.context)
+		const decoder = new Kernel(createContext())
+		const refusals = [
+			captureError(() => kernel.attend({ patches: 4 }, 0, 9)),
+			captureError(() => kernel.attend({ patches: 4 }, 5, 4)),
+			captureError(() => kernel.attend({ patches: 0 }, 0, 0)),
+			captureError(() => kernel.attend({ patches: 33 }, 0, 1)),
+			captureError(() => decoder.attend({ patches: 4 }, 0, 1)),
+		]
+		expect(() => kernel.attend({ patches: 4 }, 0, 8)).not.toThrow()
+		expect(refusals.map((fault) => (isLearnError(fault) ? fault.code : fault))).toStrictEqual([
+			'ARGUMENT',
 			'ARGUMENT',
 			'ARGUMENT',
 			'ARGUMENT',

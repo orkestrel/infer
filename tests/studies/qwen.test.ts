@@ -7,13 +7,12 @@ import {
 	readStudyDeclaration,
 } from '@orkestrel/study/server'
 import { beforeAll, describe, expect, it } from 'vitest'
-import { QWEN35_CHAT_TEMPLATE, readGGUFHeader } from '@src/core'
+import { createQwen35Format, readGGUFHeader } from '@src/core'
 import {
 	STUDY_AGREEMENT_QUESTIONS,
 	STUDY_AGREEMENT_STRATA,
 	STUDY_AGREEMENT_UNICODE,
 	STUDY_QWEN_QUESTIONS,
-	STUDY_QWEN_TEMPLATE,
 	STUDY_QWEN_UNICODE,
 	STUDY_SEALED_QUESTIONS,
 	STUDY_SEALED_UNICODE,
@@ -174,12 +173,9 @@ describe('the sealed Qwen3.5 set', () => {
 		expect(prompts.toSorted()).toEqual(STUDY_QWEN_UNICODE.toSorted())
 	})
 
-	it('renders each chat prompt from a fresh question with the template learn ships, ending where the assistant starts with thinking off', () => {
+	it('holds each chat prompt of a fresh question as the Qwen3.5 format writes it with thinking off', () => {
 		const { rubric, declaration } = read
 		if (rubric === undefined || declaration === undefined) throw new Error('The set was not read')
-		// The sealed copy stays the set's own, so an edit to the shipped template reddens here before it
-		// could move a later draw.
-		expect(STUDY_QWEN_TEMPLATE).toBe(QWEN35_CHAT_TEMPLATE)
 		const preceding = [...STUDY_AGREEMENT_QUESTIONS, ...STUDY_SEALED_QUESTIONS]
 		expect(new Set(STUDY_QWEN_QUESTIONS).size).toBe(STUDY_QWEN_QUESTIONS.length)
 		expect(STUDY_QWEN_QUESTIONS.filter((question) => preceding.includes(question))).toEqual([])
@@ -193,15 +189,30 @@ describe('the sealed Qwen3.5 set', () => {
 			return members.includes(scenario.id) && isStudyAgreementInput(input) ? [input.prompt] : []
 		})
 		expect(prompts).toHaveLength(30)
-		const asked = prompts.map((prompt) => {
+		const turns = prompts.map((prompt) => {
 			const match =
-				/^(?:<\|im_start\|>system\n[^\n]+<\|im_end\|>\n)?<\|im_start\|>user\n([^\n]+)<\|im_end\|>\n<\|im_start\|>assistant\n<think>\n\n<\/think>\n\n$/.exec(
+				/^(?:<\|im_start\|>system\n([^\n]+)<\|im_end\|>\n)?<\|im_start\|>user\n([^\n]+)<\|im_end\|>\n<\|im_start\|>assistant\n<think>\n\n<\/think>\n\n$/.exec(
 					prompt,
 				)
-			return match?.[1] ?? ''
+			return { system: match?.[1], question: match?.[2] ?? '' }
 		})
+		const asked = turns.map((turn) => turn.question)
 		expect(asked.filter((question) => !STUDY_QWEN_QUESTIONS.includes(question))).toEqual([])
 		expect(new Set(asked).size).toBe(30)
+		const format = createQwen35Format()
+		expect(
+			turns.map(({ system, question }) =>
+				format.render(
+					[
+						...(system === undefined
+							? []
+							: [{ id: 's', role: 'system' as const, content: system }]),
+						{ id: 'u', role: 'user' as const, content: question },
+					],
+					{ think: false },
+				),
+			),
+		).toEqual(prompts)
 		expect(prompts.some((prompt) => prompt.startsWith('<|im_start|>system\n'))).toBe(true)
 		expect(prompts.some((prompt) => prompt.startsWith('<|im_start|>user\n'))).toBe(true)
 	})

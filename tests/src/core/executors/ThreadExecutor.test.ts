@@ -4,6 +4,7 @@ import {
 	computeChannels,
 	computeMemoryLayout,
 	computeProjection,
+	computeVisionLayout,
 	CONTROL_SLOTS,
 	Kernel,
 	KERNEL_PROGRAM,
@@ -12,13 +13,17 @@ import {
 } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
+	attendReferenceRows,
+	buildTinyProjector,
 	createContext,
+	createEncoderOptions,
 	createInertHost,
 	matchesBits,
 	readRegion,
 	TEST_ARCHITECTURE,
 	TEST_MULTIPLY,
 	TINY_HYBRID_ARCHITECTURE,
+	TINY_PROJECTORS,
 } from '../../../setup.js'
 
 const ACTIVATIONS = computeActivationOffset(TEST_ARCHITECTURE, 48)
@@ -182,6 +187,27 @@ describe('ThreadExecutor', () => {
 		).toBe(true)
 		await executor.destroy()
 		await serial.destroy()
+	})
+
+	it("runs a vision attention pass over every patch's heads on the calling thread when the context carries no module, to the reference attention's bits", async () => {
+		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+		const options = await createEncoderOptions(buildTinyProjector(projector), 8)
+		const fixture = createInertHost(2)
+		const executor = new ThreadExecutor(fixture.host)
+		await executor.start(options.context)
+		const layout = computeVisionLayout(projector, 8)
+		const rows = Float32Array.from({ length: 12 * 48 }, (_, at) => Math.sin(at) / 2)
+		new Float32Array(options.context.memory.buffer).set(rows, layout.projected)
+		executor.attend({ patches: 12 })
+		expect(fixture.starts.count).toBe(0)
+		expect(
+			matchesBits(
+				readRegion(options.context.memory, layout.attended, 12 * 16),
+				attendReferenceRows(rows, 16, 8, true),
+			),
+		).toBe(true)
+		await executor.destroy()
+		await options.executor.destroy()
 	})
 
 	it('refuses a call before start, a second start, and an aborted start', async () => {
