@@ -42,3 +42,17 @@ with brief 1's limits and three more features (`subgroups`, `subgroup-size-contr
 launched, by the brief's stop-at-first rule. So claim 4 reads on the discrete card, and the
 harness's browser config must carry the switch; `s2-harness` rules where it lives, since
 `configs/browsers.ts` is scaffold-owned. Every later graphics probe runs with the switch.
+
+## `s2-seam`, read (2026-11-29, journals `tmp/units/s2-seam-1` and `-2`)
+
+**Chains with one readback**, on the NVIDIA card. A 64 × 256 F32 multiply over 4 rows, a residual
+add, and an RMS norm ran as three compute passes in one submission, read back once, each within its
+bound fixed from the CPU chain's values before any device value existed: the largest ratio of gap to
+bound was 0.0046 for the multiply and 0.0019 for the normed rows end to end. The split arm, a
+readback between passes, matched element for element. The control, the weight transposed, landed
+the multiply at ratio 9,721 and the normed rows at 6,324, with the add and norm alone inside their
+bounds. Timings from an ordinary heavy ticket: an empty submission's median 0.170 ms, an empty
+4-byte readback's 3.065 ms, the whole chain's 3.44 ms. So the forward seam of R1 is buildable: one
+call encodes the forward, submits once, and reads back once. A stray copy of the reading the probe
+wrote at learn's root, untracked and byte-equal to its folder's copy, was removed by the
+Orchestrator.
