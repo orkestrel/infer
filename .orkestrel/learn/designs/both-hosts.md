@@ -58,7 +58,9 @@ committed strict digest moves (`plan.md` § Stops).
      more of at least 384 decisive positions of sealed rows, the control subset first (R11). Its
      greedy reply equals the page's CPU reply up to the first non-decisive position.
    - **Controls:** the set's planted fault and its one-position shift fail, and the exponent flip in
-     `blk.0.ssm_beta.weight` moves decisive positions on the control subset.
+     `blk.0.ssm_out.weight` moves decisive positions on the control subset (corrected 2026-11-29:
+     the 0.8B set's committed fault is `STUDY_QWEN_TENSOR`, `blk.0.ssm_out.weight`;
+     `blk.0.ssm_beta.weight` is the 4B set's, `STUDY_QWEN4B_TENSOR`).
 4. **In the page, the graphics path is faster than the CPU path** (S, O). On a hardware adapter,
    the 0.8B file's greedy decode rate (readback included) and its prefill rate each beat the
    WebAssembly path on 15 Web Workers, interleaved, outside their spread (`ROADMAP.md` item 5).
