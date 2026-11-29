@@ -21,6 +21,17 @@ sent each of the 91 requests as its file holds it to the `qwen35` profile's dedi
 with an original. Its SHA-256 as copied:
 `483eb4e8805e3f75aef3232fa37f14eee390e122e374b2c2f26028758d674baa`.
 
+**The rows on the routed encoder** (brief 3, 2026-11-29): `rows.test.ts` is replaced by its brief 3
+form (SHA-256 `0400bd3a990e69468ea323139d5b46cde65203f2f5267501e24b68adcfd01852`), which selects the
+large rows by `S1_ROWS=large`, runs them in long tickets, and caches under
+`tmp/studies/s1-image-read/routed/`. `check.test.ts`
+(`05df7418faa6b2c610556138eb3f1bce80262840f72666bb62f829e18f1773ca`) and `check-strict.json` and
+`check-fast.json` hold the backbone at 4,167 rows and the placeholder forward over the 4,103-row
+prompt in each mode; `moved.ts` (`76227a21ba774a112779dd260684375131bcc11e18996f3d6364217cf4553876`)
+and `moved.json` the comparison with brief 2's rows, learn against learn; `finite.ts`
+(`fbac2c8fa7e8f0664a3146e5bed227e788030d3a2e21acb45415a50124dbee7a`) the encodes' finiteness and
+digest check.
+
 **Regenerating the rows:** `rows.test.ts` caches by image and row, not by source. After a change to
 the encoder, run it over an empty cache folder, or it returns the old rows and their digests match
 without testing anything.

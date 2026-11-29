@@ -1,0 +1,38 @@
+{
+	"mode": "strict",
+	"workers": 15,
+	"limit": 4167,
+	"rows": 4103,
+	"encoderMs": 770,
+	"constructedMs": 4959,
+	"coldMs": 105959,
+	"extensionMs": [
+		99,
+		60,
+		60,
+		61
+	],
+	"forcedReadMs": 109249,
+	"replyMs": 110369,
+	"finite": true,
+	"before": {
+		"rss": 464936960,
+		"free": 115821916160,
+		"consoles": 34
+	},
+	"encoderLoad": {
+		"rss": 1259855872,
+		"free": 115017777152,
+		"consoles": 34
+	},
+	"loaded": {
+		"rss": 2742579200,
+		"free": 113544200192,
+		"consoles": 34
+	},
+	"after": {
+		"rss": 2280845312,
+		"free": 113923760128,
+		"consoles": 34
+	}
+}

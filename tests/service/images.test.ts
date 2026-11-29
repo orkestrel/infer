@@ -27,9 +27,9 @@ import { describe, expect, it } from 'vitest'
 // row, in the strict mode, its prompt's row count and its pick at every position forced on Ollama's
 // tokens; on each swap row, also the picks forced on the prompt and tokens of the row it swaps, over
 // its own image; and on each main chat row, `createAgent`'s greedy reply with default options in the
-// fast mode, capped at the row's `num_predict`. The `images` set's rows `images-014`, `images-015`,
-// and `images-036` share one image that prepares at 4,080 tokens and wait unread, so claim 5 cannot
-// close on this reading. The reserve and open rows are not scored.
+// fast mode, capped at the row's `num_predict`. No read row waits: the cases require a row of every
+// read row, the `images` set's `images-014`, `images-015`, and `images-036` included, which share one
+// image that prepares at 4,080 tokens. The reserve and open rows are not scored.
 //
 // The pixel oracle is read over a recording a later run writes at tests/service/fixtures/pixels.json:
 // Ollama's reply to each read raw row's request with the original image replaced by learn's PNG of its
@@ -58,33 +58,21 @@ describe('LearnProvider', () => {
 		},
 	)
 
-	it('waits on images-014, images-015, and images-036 alone, each with its reason', async () => {
-		const images = await readStudyQwen35Images('images')
-		const jpeg = await readStudyQwen35Images('jpeg')
-		expect(STUDY_QWEN35_IMAGE_WAITING).toEqual({
-			images: ['images-014', 'images-015', 'images-036'],
-			jpeg: [],
-		})
-		expect(images.rows.waiting.map((row) => row.id)).toEqual(STUDY_QWEN35_IMAGE_WAITING.images)
-		expect(jpeg.rows.waiting).toEqual(STUDY_QWEN35_IMAGE_WAITING.jpeg)
-		expect(images.rows.waiting.filter((row) => !row.reason.includes('4,080 tokens'))).toEqual([])
+	it.for(STUDY_QWEN35_IMAGE_PARTS)('waits on no read %s row', async (part) => {
+		const { rows } = await readStudyQwen35Images(part)
+		expect(STUDY_QWEN35_IMAGE_WAITING[part]).toEqual([])
+		expect(rows.waiting).toEqual([])
 	})
 
-	it.for(STUDY_QWEN35_IMAGE_PARTS)(
-		'holds a row for every read %s row it does not wait on',
-		async (part) => {
-			const { raw, chat, swaps, rows } = await readStudyQwen35Images(part)
-			const waiting = STUDY_QWEN35_IMAGE_WAITING[part]
-			const forced = [...raw, ...swaps.map((swap) => swap.id)]
-				.filter((id) => !waiting.includes(id))
-				.toSorted()
-			expect(rows.forced.map((row) => row.id)).toEqual(forced)
-			expect(rows.controls.map((row) => [row.id, row.of])).toEqual(
-				swaps.map((swap) => [swap.id, swap.of]),
-			)
-			expect(rows.replies.map((row) => row.id)).toEqual(chat.filter((id) => !waiting.includes(id)))
-		},
-	)
+	it.for(STUDY_QWEN35_IMAGE_PARTS)('holds a row for every read %s row', async (part) => {
+		const { raw, chat, swaps, rows } = await readStudyQwen35Images(part)
+		const forced = [...raw, ...swaps.map((swap) => swap.id)].toSorted()
+		expect(rows.forced.map((row) => row.id)).toEqual(forced)
+		expect(rows.controls.map((row) => [row.id, row.of])).toEqual(
+			swaps.map((swap) => [swap.id, swap.of]),
+		)
+		expect(rows.replies.map((row) => row.id)).toEqual(chat)
+	})
 
 	it.for(STUDY_QWEN35_IMAGE_PARTS)(
 		'counts each read %s raw prompt as Ollama’s prompt_eval_count',
@@ -98,26 +86,21 @@ describe('LearnProvider', () => {
 	)
 
 	it.for(STUDY_QWEN35_IMAGE_PARTS)(
-		'meets the %s floor on the main raw rows it reads, counted from Ollama alone',
+		'meets the %s floor on the main raw rows, counted from Ollama alone',
 		async (part) => {
 			const { raw, floor, replay } = await readStudyQwen35Images(part)
-			const waiting = STUDY_QWEN35_IMAGE_WAITING[part]
 			const main = countStudyQwen35ImageDecisive(raw, replay.rows)
-			const answered = countStudyQwen35ImageDecisive(
-				raw.filter((id) => !waiting.includes(id)),
-				replay.rows,
-			)
 			console.info(
-				`${part}: ${main} decisive positions on the ${raw.length} main raw rows, ${answered} on those learn does not wait on, against a floor of ${floor.floor}`,
+				`${part}: ${main} decisive positions on the ${raw.length} main raw rows, against a floor of ${floor.floor}`,
 			)
 			expect([floor.floor, floor.margin]).toEqual([384, STUDY_AGREEMENT_MARGIN])
-			expect({ main, answered }).toEqual(STUDY_QWEN35_IMAGE_DECISIVE[part])
-			expect(answered).toBeGreaterThanOrEqual(floor.floor)
+			expect(main).toBe(STUDY_QWEN35_IMAGE_DECISIVE[part].main)
+			expect(main).toBeGreaterThanOrEqual(floor.floor)
 		},
 	)
 
 	it.for(STUDY_QWEN35_IMAGE_PARTS)(
-		'picks Ollama’s token at every decisive position of each %s raw row it does not wait on',
+		'picks Ollama’s token at every decisive position of each read %s raw row',
 		{ timeout: 60_000 },
 		async (part) => {
 			const { raw, swaps, replay, rows } = await readStudyQwen35Images(part)
@@ -131,9 +114,7 @@ describe('LearnProvider', () => {
 				`${part}: learn picks Ollama’s token at ${decisive - misses.length} of ${decisive} decisive positions over ${readings.length} read raw rows; the others ${JSON.stringify(misses)}`,
 			)
 			expect(readings.map((reading) => reading.id)).toEqual(
-				[...raw, ...swaps.map((swap) => swap.id)]
-					.filter((id) => !STUDY_QWEN35_IMAGE_WAITING[part].includes(id))
-					.toSorted(),
+				[...raw, ...swaps.map((swap) => swap.id)].toSorted(),
 			)
 			expect(readings.map((reading) => reading.picks)).toEqual(
 				readings.map((reading) => reading.positions),
@@ -178,7 +159,7 @@ describe('LearnProvider', () => {
 	)
 
 	it.for(STUDY_QWEN35_IMAGE_PARTS)(
-		'replies through createAgent with the tokens of Ollama’s chat reply on each %s main chat row it does not wait on',
+		'replies through createAgent with the tokens of Ollama’s chat reply on each %s main chat row',
 		{ timeout: 60_000 },
 		async (part) => {
 			const { chat, replay, rows } = await readStudyQwen35Images(part)
@@ -187,9 +168,7 @@ describe('LearnProvider', () => {
 			console.info(
 				`${part}: ${readings.filter((reading) => reading.divergence === undefined).length} of ${readings.length} chat replies equal Ollama’s tokens in order: ${JSON.stringify(readings)}`,
 			)
-			expect(readings.map((reading) => reading.id)).toEqual(
-				chat.filter((id) => !STUDY_QWEN35_IMAGE_WAITING[part].includes(id)),
-			)
+			expect(readings.map((reading) => reading.id)).toEqual(chat)
 			expect(readings.length).toBeGreaterThan(0)
 			expect(readings.map((reading) => [reading.id, reading.prompt])).toEqual(
 				readings.map((reading) => [reading.id, reading.evaluated]),

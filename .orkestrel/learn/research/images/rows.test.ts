@@ -1,17 +1,25 @@
 // Computes learn's rows for claim 5's read rows, the `images` set's and the supplement's `jpeg-`
-// strata, every row but the waiting ones, and writes them to tests/service/fixtures/imagesRows.json
-// and jpegRows.json. It scores nothing and prints no pick, token, or reply of learn's or Ollama's: a
-// forced read takes Ollama's ids from the committed replay as its prefix, and nothing compares them
-// with learn's picks. Every step caches under tmp/studies/s1-image-read/, so a run resumes where the
-// last one stopped, and a run stops starting work before its ticket's cap.
+// strata, and writes them to tests/service/fixtures/imagesRows.json and jpegRows.json. It scores
+// nothing and prints no pick, token, or reply of learn's or Ollama's: a forced read takes Ollama's
+// ids from the committed replay as its prefix, and nothing compares them with learn's picks. Every
+// step caches under tmp/studies/s1-image-read/routed/, so a run resumes where the last one stopped,
+// and a run stops starting work before its ticket's cap. The cache is keyed by image bytes and row
+// id, not by source, so a change to the encoder or the backbone needs an empty cache folder.
+//   S1_ROWS=large    reads the three large rows alone, images-014, -015, and -036; unset reads every
+//                    other row
 //   S1_MODE=price    encodes the first read raw row's image in the strict mode, timed, and prices the
-//                    other encodes from each image's tokens
+//                    other encodes from each image's tokens; it reads no large row
 //   S1_MODE=encode   encodes the read raw rows' images in the strict mode into the cache
 //   S1_MODE=forced   reads each raw row forced in the strict mode over the cached rows, and each swap
 //                    row against its `of` row's prompt and ids
 //   S1_MODE=replies  answers each main chat row through createAgent with default options, in the fast
 //                    mode, greedily, capped at the row's num_predict
-//   S1_MODE=merge    writes both rows files from the cache; format them with oxfmt afterwards
+//   S1_MODE=merge    writes both rows files from the cache, a large row the cache lacks as waiting;
+//                    format them with oxfmt afterwards
+// S1_MODE takes a comma list, and its steps run in the preceding order. The long tickets are
+// `S1_ROWS=large S1_MODE=encode,forced` (strict) and `S1_ROWS=large S1_MODE=replies` (fast). Both
+// need the first ordinary encode in the cache, so the ordinary rows run first. A forced read left
+// over resumes with `S1_ROWS=large S1_MODE=forced` in an ordinary ticket.
 // Run from learn's root, through the execution lane, after the replays are written:
 //   node node_modules/vitest/vitest.mjs run --config vite.config.ts --no-cache --reporter=verbose --project probe tmp/probes/s1-image-read/rows.test.ts
 import { createHash } from 'node:crypto'
@@ -44,23 +52,33 @@ import {
 } from '../../../tests/setupStudy.js'
 
 const ROOT = process.cwd()
-const MODE = process.env.S1_MODE ?? ''
-const CACHE = join(ROOT, 'tmp', 'studies', 's1-image-read')
+const MODES = (process.env.S1_MODE ?? '').split(',')
+const CACHE = join(ROOT, 'tmp', 'studies', 's1-image-read', 'routed')
 const FIXTURES = join(ROOT, 'tests', 'service', 'fixtures')
+// The rows whose one image prepares at 4,080 tokens.
+const LARGE: readonly string[] = ['images-014', 'images-015', 'images-036']
+const LARGE_ROWS = process.env.S1_ROWS === 'large'
+// The reason a rows file gives for a large row the cache holds no answer of.
+const WAITING =
+	'its image prepares at 4,080 tokens, and one encode of it runs past a lane ticket; it waits on a ruling'
+// A ticket that encodes the large image or answers its chat row runs long.
+const LONG = LARGE_ROWS && (MODES.includes('encode') || MODES.includes('replies'))
+// The long tickets' caps, in seconds, each its price times 1.25: strict, the 1,640 s encode and two
+// forced reads of 109 s; fast, the 1,590 s encode and a 94 s reply past it. Unit s1-attend priced
+// the encodes, and check.test.ts the text forwards.
+const CAPS = { strict: 2_325, fast: 2_110 }
+// A test's timeout: an ordinary ticket's, or the long ticket's whole cap.
+const TIMEOUT = LONG ? 1_000 * (MODES.includes('replies') ? CAPS.fast : CAPS.strict) : 285_000
 // A run starts no step it prices past this many milliseconds, inside its ticket's cap.
-const BUDGET = 235_000
-// The most cache rows a read row's prompt and reply need: the longest is under 512.
-const LIMIT = 512
-// The strict encode of 300 tokens, measured by unit s1-encoder (tmp/probes/s1-encoder/real.json).
-const MEASURED = { tokens: 300, strict: 157_423, fast: 91_160 }
-const WAITING: Readonly<Record<string, string>> = {
-	'images-014':
-		'its image prepares at 4,080 tokens, and one encode of it runs past a lane ticket; it waits on a ruling',
-	'images-015':
-		'its image prepares at 4,080 tokens, and one encode of it runs past a lane ticket; it waits on a ruling',
-	'images-036':
-		'its image prepares at 4,080 tokens, and one encode of it runs past a lane ticket; it waits on a ruling',
-}
+const BUDGET = TIMEOUT - 50_000
+// The most cache rows a read row's prompt and reply need: an ordinary row's are under 512, and the
+// large rows' longest prompt, 4,103, plus their longest cap, 64, are 4,167.
+const LIMIT = LARGE_ROWS ? 4_167 : 512
+// The most image tokens one encode admits: the encoder's default, or the large image's 4,080.
+const TOKENS = LARGE_ROWS ? 4_080 : learn.ENCODER_LIMIT
+// The encode of the routed 640 × 480 tensor, 300 tokens, measured by unit s1-attend
+// (tmp/probes/s1-attend/arms/candidate/).
+const MEASURED = { tokens: 300, strict: 27_169, fast: 25_471 }
 const PARTS = [
 	{ part: 'images', set: 'images' },
 	{ part: 'jpeg', set: 'addenda' },
@@ -144,6 +162,7 @@ async function createStrictEncoder() {
 	return learn.createEncoder(await createFileSource(join(QWEN35_ROOT, 'projector.gguf')), {
 		executor: learn.createThreadExecutor(createNodeThreadHost({ size: STUDY_QWEN35_RUN.workers })),
 		strict: true,
+		limit: TOKENS,
 	})
 }
 
@@ -192,13 +211,13 @@ async function readEncode(image: string) {
 	}
 }
 
-// Every distinct image the read raw rows send, in row order, without the waiting rows' images.
-async function listRawImages() {
+// Every distinct image the read raw rows send, in row order: the large rows' or the other rows'.
+async function listRawImages(large: boolean) {
 	const parts = await Promise.all(PARTS.map((part) => readPart(part)))
 	const projector = await readProjectorHeader()
 	const sent = parts.flatMap((part) =>
 		part.raw
-			.filter((id) => WAITING[id] === undefined)
+			.filter((id) => LARGE.includes(id) === large)
 			.flatMap((id) =>
 				readImages(findStudyQwen35Body(part.requests, id)).map((image) => ({ id, image })),
 			),
@@ -211,8 +230,8 @@ async function listRawImages() {
 	)
 }
 
-it('prices the encodes from the first read raw row', { timeout: 285_000, skip: MODE !== 'price' }, async () => {
-	const images = await listRawImages()
+it('prices the encodes from the first read raw row', { timeout: TIMEOUT, skip: !MODES.includes('price') }, async () => {
+	const images = await listRawImages(false)
 	const first = images[0]
 	if (first === undefined) throw new Error('No read raw image')
 	const encoder = await createStrictEncoder()
@@ -224,7 +243,7 @@ it('prices the encodes from the first read raw row', { timeout: 285_000, skip: M
 		const strict = images.map((image) => [image.id, image.tokens, Math.round(estimate(image.tokens, measured, 'strict'))] as const)
 		const fast = parts.flatMap((part) =>
 			part.chat
-				.filter((id) => WAITING[id] === undefined)
+				.filter((id) => !LARGE.includes(id))
 				.map((id) => {
 					const tokens = readImages(findStudyQwen35Body(part.requests, id)).map((image) => {
 						const { grid } = readTensor(image, projector)
@@ -251,11 +270,11 @@ it('prices the encodes from the first read raw row', { timeout: 285_000, skip: M
 	}
 })
 
-it('encodes the read raw rows’ images in the strict mode', { timeout: 285_000, skip: MODE !== 'encode' }, async () => {
+it('encodes the read raw rows’ images in the strict mode', { timeout: TIMEOUT, skip: !MODES.includes('encode') }, async () => {
 	const began = performance.now()
-	const images = await listRawImages()
+	const images = await listRawImages(LARGE_ROWS)
 	const missing = images.filter((image) => !existsSync(join(CACHE, 'encodes', `${image.key}.json`)))
-	const first = images[0]
+	const first = (await listRawImages(false))[0]
 	if (first === undefined) throw new Error('No read raw image')
 	const priced = await readCached(join(CACHE, 'encodes', `${first.key}.json`))
 	if (priced === undefined || !isNumber(priced.ms)) throw new Error('Price the first encode first')
@@ -276,16 +295,16 @@ it('encodes the read raw rows’ images in the strict mode', { timeout: 285_000,
 	expect(done.length > 0 || missing.length === 0).toBe(true)
 })
 
-it('reads the raw rows forced in the strict mode', { timeout: 285_000, skip: MODE !== 'forced' }, async () => {
+it('reads the raw rows forced in the strict mode', { timeout: TIMEOUT, skip: !MODES.includes('forced') }, async () => {
 	const began = performance.now()
 	const parts = await Promise.all(PARTS.map((part) => readPart(part)))
 	const { vocabulary } = await readStudyQwen35Vocabulary()
 	const work = parts.flatMap((part) => [
 		...part.raw
-			.filter((id) => WAITING[id] === undefined)
+			.filter((id) => LARGE.includes(id) === LARGE_ROWS)
 			.map((id) => ({ part, id, source: id, folder: 'forced' })),
 		...part.swaps
-			.filter((swap) => WAITING[swap.id] === undefined)
+			.filter((swap) => LARGE.includes(swap.id) === LARGE_ROWS)
 			.map((swap) => ({ part, id: swap.id, source: swap.of, folder: 'controls' })),
 	])
 	const missing = work.filter((item) => !existsSync(join(CACHE, item.folder, `${item.id}.json`)))
@@ -343,15 +362,15 @@ it('reads the raw rows forced in the strict mode', { timeout: 285_000, skip: MOD
 	console.log(JSON.stringify({ reads: work.length, done: spent.length, left: missing.length - spent.length, elapsed: Math.round(performance.now() - began) }))
 })
 
-it('answers the main chat rows through createAgent with default options', { timeout: 285_000, skip: MODE !== 'replies' }, async () => {
+it('answers the main chat rows through createAgent with default options', { timeout: TIMEOUT, skip: !MODES.includes('replies') }, async () => {
 	const began = performance.now()
 	const parts = await Promise.all(PARTS.map((part) => readPart(part)))
 	const projector = await readProjectorHeader()
 	const work = parts.flatMap((part) =>
-		part.chat.filter((id) => WAITING[id] === undefined).map((id) => ({ part, id })),
+		part.chat.filter((id) => LARGE.includes(id) === LARGE_ROWS).map((id) => ({ part, id })),
 	)
 	const missing = work.filter((item) => !existsSync(join(CACHE, 'chat', `${item.id}.json`)))
-	const first = (await listRawImages())[0]
+	const first = (await listRawImages(false))[0]
 	if (first === undefined) throw new Error('No read raw image')
 	const priced = await readCached(join(CACHE, 'encodes', `${first.key}.json`))
 	if (priced === undefined || !isNumber(priced.ms)) throw new Error('Price the first encode first')
@@ -362,6 +381,7 @@ it('answers the main chat rows through createAgent with default options', { time
 	})
 	const encoder = await learn.createEncoder(await createFileSource(join(QWEN35_ROOT, 'projector.gguf')), {
 		executor: learn.createThreadExecutor(createNodeThreadHost({ size: STUDY_QWEN35_RUN.workers })),
+		limit: TOKENS,
 	})
 	const spent: number[] = []
 	// The longest reply's time past its priced encodes, as the text forwards cost.
@@ -426,7 +446,7 @@ it('answers the main chat rows through createAgent with default options', { time
 	console.log(JSON.stringify({ rows: work.length, done: spent.length, left: missing.length - spent.length, elapsed: Math.round(performance.now() - began) }))
 })
 
-it('writes both rows files from the cache', { timeout: 285_000, skip: MODE !== 'merge' }, async () => {
+it('writes both rows files from the cache', { timeout: TIMEOUT, skip: !MODES.includes('merge') }, async () => {
 	const priced = parseJSON(await readFile(join(ROOT, 'tmp', 'probes', 's1-image-read', 'price.json'), 'utf8'))
 	const counts = new Map(
 		(isRecord(priced) && isArray(priced.rows) ? priced.rows : [])
@@ -443,11 +463,14 @@ it('writes both rows files from the cache', { timeout: 285_000, skip: MODE !== '
 					return { row: record.row, model: record.model, projector: record.projector }
 				}),
 			)
-		const answered = (ids: readonly string[]) => ids.filter((id) => WAITING[id] === undefined)
-		const forced = await held('forced', answered(part.raw))
-		const controls = await held('controls', answered(part.swaps.map((swap) => swap.id)))
-		const replies = await held('chat', answered(part.chat))
+		// Every other row must be cached; a large row is read where the cache holds it.
+		const answered = (folder: string, ids: readonly string[]) =>
+			ids.filter((id) => !LARGE.includes(id) || existsSync(join(CACHE, folder, `${id}.json`)))
+		const forced = await held('forced', answered('forced', part.raw))
+		const controls = await held('controls', answered('controls', part.swaps.map((swap) => swap.id)))
+		const replies = await held('chat', answered('chat', part.chat))
 		const all = [...forced, ...controls, ...replies]
+		const done = new Set(all.map((entry) => entry.row.id))
 		const models = [...new Set(all.map((entry) => entry.model))]
 		const projectors = [...new Set(all.map((entry) => entry.projector))]
 		expect([models, projectors.length]).toStrictEqual([[QWEN35_DIGEST], 1])
@@ -456,8 +479,8 @@ it('writes both rows files from the cache', { timeout: 285_000, skip: MODE !== '
 			model: QWEN35_DIGEST,
 			projector: projectors[0],
 			waiting: part.read
-				.filter((id) => WAITING[id] !== undefined)
-				.map((id) => ({ id, reason: WAITING[id] })),
+				.filter((id) => LARGE.includes(id) && !done.has(id))
+				.map((id) => ({ id, reason: WAITING })),
 			forced: forced.map((entry) => entry.row),
 			controls: controls.map((entry) => entry.row),
 			replies: replies.map((entry) => entry.row),

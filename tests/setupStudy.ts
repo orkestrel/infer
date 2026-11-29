@@ -1836,11 +1836,11 @@ export const STUDY_QWEN35_IMAGE_ROWS: Readonly<Record<StudyQwen35ImagePart, Stud
 	Object.freeze({
 		images: {
 			path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'imagesRows.json'),
-			digest: 'bff6cb3faee78a02e0655b155920d66e98b2ca465c18b9a0f404442e4e2ca204',
+			digest: 'e73cce6cbbc220fedef1b35b12c2de11d99042c2f32c76953587cc040c2702e4',
 		},
 		jpeg: {
 			path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'jpegRows.json'),
-			digest: 'a928e3bdee1f1547658019912faf397863866792e39062241840c393bf9701a0',
+			digest: 'd4ee5d36a5150d6750fc8b145761cd4170437a7ecc304dd9abea5889be341b9c',
 		},
 	})
 
@@ -1848,29 +1848,23 @@ export const STUDY_QWEN35_IMAGE_ROWS: Readonly<Record<StudyQwen35ImagePart, Stud
 export const STUDY_QWEN35_PROJECTOR_DIGEST =
 	'5ba2eb9bf28c5b5ff7a705f07bd9269f0f2dbd6cb2b4c46d5f98ed8d15d18883'
 
-/**
- * Lists the read rows of each part learn waits on: the rows of the `images` set whose one image
- * prepares at 4,080 tokens, past what one lane ticket encodes.
- */
+/** Lists the read rows of each part learn waits on: none, in either part. */
 export const STUDY_QWEN35_IMAGE_WAITING: Readonly<Record<StudyQwen35ImagePart, readonly string[]>> =
 	Object.freeze({
-		images: Object.freeze(['images-014', 'images-015', 'images-036']),
+		images: Object.freeze([]),
 		jpeg: Object.freeze([]),
 	})
 
-/**
- * Holds each part's decisive positions on its main raw rows, counted from Ollama's output alone: over
- * every main raw row, and over those learn does not wait on.
- */
+/** Holds each part's decisive positions on its main raw rows, counted from Ollama's output alone. */
 export const STUDY_QWEN35_IMAGE_DECISIVE: Readonly<
-	Record<StudyQwen35ImagePart, Readonly<{ main: number; answered: number }>>
+	Record<StudyQwen35ImagePart, Readonly<{ main: number }>>
 > = Object.freeze({
-	images: { main: 640, answered: 573 },
-	jpeg: { main: 547, answered: 547 },
+	images: { main: 640 },
+	jpeg: { main: 547 },
 })
 
 /**
- * Names the replay of the pixel oracle's recording, which no run has written yet: Ollama's reply to
+ * Names the replay of the pixel oracle's recording, written by `s1-pixel-run`: Ollama's reply to
  * each read raw row's request with every image replaced by learn's PNG of its decoded and resized
  * pixels, under the row's id, and to each control request, which holds one image's copy with one
  * sample changed by one level, under the row's id followed by `-control-` and the image's index.
