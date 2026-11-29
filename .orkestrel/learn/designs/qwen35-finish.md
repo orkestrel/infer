@@ -335,6 +335,14 @@ One handoff is serial. `Backbone.ts` has one writer at a time (C7): `s1-backbone
   Orchestrator's ruling of 2026-11-28: `s1-draft` widens its prompt with the accept loop and updates
   `createRecordingBackbone` in `tests/setup.ts`, which the widening breaks today, and keeps the
   draft off while a sequence holds image rows (C16).
+- **The verification round** is a public, optional `verify` method on `BackboneInterface`, by the
+  Orchestrator's ruling on `s1-backbone`'s report (2026-11-28). A private round with no caller fails
+  the lint gate, a required method breaks the study's backbone wrapper, and every implementation is
+  public (`tenets.md`). After a round, the next call that leaves the round's rows partway writes the
+  saved delta state back and replays the kept rows; a plain `predict` takes no copy. `s1-draft`'s
+  accept loop calls `verify`.
+- **`buildImageSequence`** moves from `s1-backbone`'s row to `s1-imagechat`'s, since its shape rests
+  on `s1-formats`' image tags.
 - **Images through the provider** are `s1-imagechat`'s, by the same ruling. It adds `decodeImage`,
   which tells PNG from JPEG by signature and refuses JPEG with `FORMAT` until `s1-jpeg` adds that
   branch.
