@@ -1836,7 +1836,7 @@ export const STUDY_QWEN35_IMAGE_ROWS: Readonly<Record<StudyQwen35ImagePart, Stud
 	Object.freeze({
 		images: {
 			path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'imagesRows.json'),
-			digest: 'e73cce6cbbc220fedef1b35b12c2de11d99042c2f32c76953587cc040c2702e4',
+			digest: '60a58e48b3e94b0c0edcf6c6195af21f48f5199dc982d86c64a269b7cac5267d',
 		},
 		jpeg: {
 			path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'jpegRows.json'),
