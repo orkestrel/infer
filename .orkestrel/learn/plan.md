@@ -253,6 +253,20 @@ Learn's practices from items 2's, 3's, and 4's debriefs, under the user's rankin
     | Unclassed | No margin is 1.01 or more, and at least one sits within 0.01 nat of 1 | Claim 5 stays open; a second recording of the 16 alternatives requests comes due, its outcomes fixed first |
     | Near tie | All eight margins are 0.99 nat or less | Claim 5 closes in the wording fixed before the score; the sealed rule stays reported as unmet, each row, position, token pair, and margin named |
 
+  - **Claim 5 closes** (`s1-gen-run`, brief 2, 2026-11-29, on the cases committed unrun in `5b8536d`): outcome row Near tie. 25 of 25 cases pass. The amended gate holds on 16 of 16 rows, the largest difference 6.26e-5 nat; the identity control holds on none, and the bound control refuses every copy moved by 2e-3 and admits every one moved by 5e-4; the planted pair reads its decisive plants at 4.48 to 7.43 nats and its others at 0.20 to 0.89, all outside the band. The eight first divergences are near ties, far inside the line:
+
+    | Row | Position | learn | Ollama | Ollama's margin (nat) |
+    | --- | --- | --- | --- | --- |
+    | `images-031` | 43 | 11 | 13 | 0.0305 |
+    | `images-036` | 31 | 11 | 17865 | 0.0853 |
+    | `images-037` | 30 | 8771 | 561 | 0.1029 |
+    | `images-038` | 52 | 34099 | 91020 | 0.0664 |
+    | `addenda-048` | 23 | 2859 | 1208 | 0.1129 |
+    | `addenda-049` | 57 | 4022 | 11 | 0.0549 |
+    | `addenda-050` | 42 | 303 | 4661 | 0.0612 |
+    | `addenda-053` | 26 | 42842 | 6121 | 0.0351 |
+
+    So claim 5 closes in the wording fixed before the score: learn's default reply equals Ollama's up to the first non-decisive position, on every main chat row of both parts. The sealed `rule-generation` stays reported as unmet, 4 of 8 rows a part, each row, position, token pair, and margin named above. With the floor, `rule-agree`, the swap controls, and the pixel oracle held, every part of claim 5 is read.
   - **The writer's order keeps the classes unread:** the gate, its controls, and the planted pair's band check first, with the class case still refusing on the equality check; one run of the file, where the class case must fail at its refusal and print no class; then, as the last edit, the class case moved to the amended gate and the band, with the format, lint, and type checks alone.
   - **The units:** `s1-gen-read` writes the generator, the pinned verdict case, and the class case with its planted pair, and records Ollama's replies, the Orchestrator's join of Fable's writer and recorder units, the recording after every write to `tests/setupStudy.ts`; its replay is pinned before any class is read. Then `s1-gen-run` (`verifier`) runs the file once, and `s1-guide`'s brief 2 writes claim 5's sentences.
 - **Claim 6's timing solo** (`s1-draft-time`, 2026-11-29; `research/draft-time/`): on Qwen3.5-0.8B in the fast mode, medians of 3 runs after a warm run, the draft takes 1.184 times as long on one prompt, 0.994 on another, inside the spread of the runs without it, and 1.350 on the third; every draft run's tokens equal the run without it. By claim 6's stop, the draft's speed carries to step 2's bars, before publication: the likely costs are the prompt checked through `verify` 3 rows at a time and each draft step's multiply over the full 248,320-row vocabulary (`s1-draft`). Claim 6 is read: the draft keeps every token, and its speed is recorded.
