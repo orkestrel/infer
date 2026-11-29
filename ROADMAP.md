@@ -150,3 +150,10 @@ Items 8 onward open on their trigger, not in sequence.
   trace it to a layer and a position by activation patching and attribution over
   `@orkestrel/train`'s backward pass, read on SmolLM2-135M or Qwen3.5-0.8B first
   (`.orkestrel/learn/research/editing.md`). No published work traces Qwen3.5's recurrent layers yet.
+- **21.** After learn and train are published, as the first model family added then (the user,
+  2026-11-29: "Agreed, make sure it is part of the plans"), run mixture-of-experts models: a router
+  that sends each token to a few expert blocks, top-k selection, shared experts, the expert matrices
+  in the GGUF names llama.cpp reads, and the kernels on both hosts. The first file is IBM's
+  `granite3.1-moe:1b-instruct-q4_K_M` from Ollama (1.33 billion weights, about 0.43 billion active,
+  834 MB), read against Ollama on a sealed set (`.orkestrel/learn/research/clustering-moe.md`; 6 to
+  8 hours, and about 2 for the browser's GPU path). `@orkestrel/train` item 13 trains it.
