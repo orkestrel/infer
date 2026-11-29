@@ -259,9 +259,9 @@ export function createThreadDeadline(
  * WebAssembly memory of `KERNEL_PAGES` pages, the `ABORT` code when the signal aborts, the `FORMAT`
  * code for a file that is not a Llama or Qwen3.5 base the forward reads or that exceeds that memory
  * at a limit of 1, the `SOURCE` code
- * for a read the source refuses, and the `HOST` code where the host withholds `crypto.subtle`; each
- * of those leaves the executor unstarted. When the executor's start fails, it destroys the executor
- * and rejects with the start's failure.
+ * for a read the source refuses, and the `HOST` code where a file of fewer than `SHA256_LIMIT` bytes
+ * loads on a host that withholds `crypto.subtle`; each of those leaves the executor unstarted. When
+ * the executor's start fails, it destroys the executor and rejects with the start's failure.
  *
  * Nothing is built per layer before two checks pass. A header holding fewer tensors than
  * `computeTensorCount` gives for its family's `block_count` refuses with the `FORMAT` code, naming

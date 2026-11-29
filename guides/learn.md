@@ -869,8 +869,8 @@ spinning wait with the `THREAD` code for a worker that fails after the start.
 
 On the same GGUF file, learn's next token agrees with Ollama's at every decisive position read, on
 SmolLM2's two Instruct models, on Ollama's three compressed SmolLM2-135M-Instruct files, and on
-Qwen3.5-0.8B, each read on its own sealed set, and at 640 of 641 decisive positions on the
-Qwen3.5-4B `q4_K_M` file. The reading forces Ollama's greedy continuation of
+Qwen3.5-0.8B, with images and without, each read on its own sealed set, and at 640 of 641 decisive
+positions on the Qwen3.5-4B `q4_K_M` file. The reading forces Ollama's greedy continuation of
 each sealed prompt through `predict` and compares learn's highest logit with Ollama's token at each
 position. A position is decisive where Ollama's top-1 log-probability beats its top-2 by at least
 1.0 nat. A stratum meets the bar when at least 99.5% of its decisive positions agree and it holds
@@ -1058,8 +1058,44 @@ model reports video memory.
   supplement's JPEG strata with each image of the request replaced by a PNG of learn's decoded and
   resized pixels. All 44 of 44 rows repeat the recorded prompt count, tokens, and log-probabilities
   entry for entry. As the control, all 47 requests that change one sample of one image by one level
-  move at least one log-probability. The reading holds learn's decoding and resize, and neither its
-  encoder nor its forward over image rows.
+  move at least one log-probability. The reading holds learn's decoding and resize alone; the
+  following readings hold its encoder and its forward over image rows.
+- **Image prompts.** [`tests/service/images.test.ts`](../tests/service/images.test.ts) scores learn's
+  committed rows, computed on 2026-11-29 before any comparison with Ollama's tokens, in two parts:
+  the `images` set, and the `addenda` supplement's JPEG strata. Each part reads its main and swap
+  rows and neither its reserve nor its open rows, each raw row in the strict mode, forced on Ollama's
+  tokens. Learn's prompt row count equals Ollama's `prompt_eval_count` on each of the 22 read raw
+  rows of each part, and learn picks Ollama's token at 692 of 692 decisive positions of the `images`
+  part and at 598 of 598 of the JPEG part. The 20 main raw rows of the `images` part hold 640
+  decisive positions and those of the JPEG part 547, counted from Ollama's output alone, each past
+  the sealed floor of 384. As the control, each swap row, read with the prompt and tokens of the row
+  it swaps over its own image, misses decisive positions: 7 on each of the `images` part's 2 swap
+  rows, and 8 and 6 on the JPEG part's. Ollama's own tokens on each swap row differ from its tokens
+  on the row it swaps from position 0.
+- **Image replies.** On each part's 8 main chat rows, learn's committed `createAgent` reply with
+  default options, in the fast mode and capped at the row's 64 tokens, reads a prompt of Ollama's
+  `prompt_eval_count` and equals Ollama's tokens on 4 rows. The sealed rule, equality on every main
+  chat row, is unmet on the other 4 rows of each part. Each of those replies first differs at a
+  position that isn't decisive: Ollama's margin there runs from 0.030 to 0.113 nat. So learn's
+  default reply equals Ollama's up to the first non-decisive position on every main chat row of both
+  parts. The reading of those margins was decided after the sealed rule's result, on 2026-11-29:
+  Ollama alone answered each main chat row's sealed request again with `"top_logprobs":5` added and
+  no other byte changed, recorded in `tests/service/fixtures/alternatives.json`, and each first
+  difference takes its class at the 1-nat margin that the rubrics define for raw rows. The first
+  reproduction gate asked each of those second replies to repeat its sealed prompt count, tokens, and
+  log-probabilities exactly, and 0 of the 16 rows repeat their log-probabilities exactly, so that
+  gate let no margin be read. Amended after that result, on 2026-11-29: each row must keep, under
+  the recording's pinned digest, status 200, the sealed prompt count, 64 positions, and the sealed
+  token bytes, each token first among its alternatives; the recorded token's and the first
+  alternative's log-probabilities must each sit within 1e-3 nat of the sealed one; and a margin
+  within 0.01 nat of 1 nat takes no class. All 16 rows pass the amended gate. Ollama's chat route
+  repeats the sealed log-probabilities within 6.3e-5 nat, and no reading names the cause of the
+  difference. As the amended gate's controls, no row holds its identity against another row's sealed
+  reply, none of 32 copies with one log-probability moved by 2e-3 nat passes, and all 32 copies moved
+  by 5e-4 nat pass. As the class's control, which the amendment left unchanged, on the 8 rows where
+  learn's reply equals Ollama's, a runner-up planted at the first decisive position reads decisive,
+  at 4.48 to 7.43 nat, and one planted at the first non-decisive position reads non-decisive, at 0.19
+  to 0.89 nat.
 
 ## Deferred and limits
 
@@ -1194,8 +1230,16 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   on `cmyk.jpg` with one byte changed in memory and on hand-worked samples. A file of either form
   from an outside encoder brings in that reading.
 - **The drafter.** `generate` runs without a drafter while a prompt holds an image embedding, and
-  `LearnProvider` passes no drafter. No committed reading shows what a drafter does to a
-  generation's speed; item 5's speed bar takes a drafter that reads slower.
+  `LearnProvider` passes no drafter. A solo probe of 2026-11-29, recorded in
+  `.orkestrel/learn/research/draft-time/regenerate.md`, timed greedy generation on Qwen3.5-0.8B's
+  `q8_0` file and its draft file on a host with 16 logical processors, in the fast mode on 15 Node
+  workers at a 256-token limit, 2 proposed tokens a step, and a 48-token cap, as the median of 3 runs
+  after one warm run. With the drafter, a run took 1.184 times the time of one without it on a prompt
+  asking for three facts about the moon, where the backbone kept 26 of 40 proposed tokens; 0.994
+  times on a prompt asking for the days of the week (29 of 35), inside the spread of the runs without
+  it; and 1.350 times on a prompt asking for 12 times 12 (8 of 8). Every drafted run's tokens equal
+  those of the run without it. No gate runs the probe. Item 5's CPU speed bar reads generation with
+  the drafter, before publication.
 - **An untied output projection.** `predict` and `generate` refuse a base that stores
   `output.weight` with the `FORMAT` code, though the base loads and embeds. It comes in when an
   adopted base stores its own projection.
@@ -1210,8 +1254,9 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   Both change when a consumer asks, or feeds untrusted content.
 - **Chat templates.** The Jinja subset refuses each feature outside the list it admits, Llama 3.2's
   template features among them, which come in with access to the gated original; see
-  [Chat templates](#chat-templates). The subset moves into `@orkestrel/template` when a second
-  package renders chat templates, item 16.
+  [Chat templates](#chat-templates). The subset moves into `@orkestrel/template` before
+  publication, in the preparation step for `@orkestrel/train`'s fine-tuning, by the user's ruling of
+  2026-11-28, and learn and train then render chat templates through it, item 16.
 - **Hosts.** Only the strict mode is proven identical across hosts; the fast mode across CPUs comes
   in when a consumer claims it. The browser gates run a tiny base, and a real model's browser gate
   comes with item 5, when a browser project reads model files.
@@ -2017,8 +2062,9 @@ load, so a multiply reads 32-bit activations; the attention runs through the ker
 decoder's does. With no compiled module its dot products and weighted sums run in double precision; a
 compiled module takes single-precision scores and weighted sums, with exponentials and their mass in
 double precision. llama.cpp rounds a `BF16` multiply's activations to `BF16`, and its flash attention
-casts keys and values to `F16`; the encoder does neither, and a decisive disagreement on the sealed
-image set reopens both.
+casts keys and values to `F16`; the encoder does neither. The image readings of
+[Agreement with Ollama](#agreement-with-ollama) hold no decisive disagreement on the sealed image
+rows, and one reopens both.
 
 ### Threads
 

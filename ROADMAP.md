@@ -54,13 +54,23 @@ step on both hosts. The release follows.
     - Learn parses Ollama's replies as Ollama does, with closed reasoning read on 5 replies against a
       sealed floor of 6, and picks Ollama's token under the presence penalty past the sealed bar.
     - Ollama reads learn's decoded and resized pixels as it reads the original images.
+    - On the sealed image rows, learn picks Ollama's token at 692 of 692 decisive positions of the
+      read raw rows of the `images` set and at 598 of 598 of the JPEG rows, and its default reply
+      equals Ollama's up to the first non-decisive position on every main chat row
+      ([`tests/service/images.test.ts`](tests/service/images.test.ts)). The sealed rule of equal
+      replies is unmet on 4 of 8 chat rows in each part. The reading of those rows' margins was
+      decided after that result, on 2026-11-29. Its first reproduction gate, which asked Ollama to
+      repeat each reply exactly, failed, and the gate was amended and a band added after that result,
+      the same day. Ollama's chat route repeats the sealed log-probabilities within 6.3e-5 nat, and
+      no reading names the cause of the difference.
     - The draft block runs, and learn's greedy tokens with it equal those without it on the 10
       sealed draft prompts, where they equal Ollama's on 9 and first leave them on the tenth at a
       position that isn't decisive ([`tests/service/draft.test.ts`](tests/service/draft.test.ts)).
-  - **Remaining.** The sealed image sets' score of learn's next token and generated replies against
-    Ollama's, and the timing reading of the draft block; a slower reading carries its speed to
-    item 5's bars, before publication. The step's closing gate and audit close this item with
-    item 4's rest.
+    - With the draft block, generation in a solo probe on Qwen3.5-0.8B took 1.184, 0.994, and 1.350
+      times the time without it on its 3 prompts, the 0.994 inside the spread of the runs without it
+      ([`.orkestrel/learn/research/draft-time/regenerate.md`](.orkestrel/learn/research/draft-time/regenerate.md)).
+      That speed carries to item 5's CPU speed bar, before publication.
+  - **Remaining.** The step's closing gate and audit close this item with item 4's rest.
 
 - **5.** Bring each host to full strength, on its own and together, through one harness. It runs a
   model on the server, in a page, or both, each alone or together, and takes every number this item

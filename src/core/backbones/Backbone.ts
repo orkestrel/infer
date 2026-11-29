@@ -97,9 +97,11 @@ import { DeltaMixer } from '../mixers/DeltaMixer.js'
  * sequence leaves the cached list inside them writes the copy back, reruns the delta blocks'
  * convolution and delta rule over the rows it keeps, and continues from there. The list is empty
  * from before each forward until its last block, so an abort, a thread fault, or an `embed` leaves
- * the next forward cold. A forward sets the list to its sequence after its last block. Each
- * `generate` step is one `predict` over the prompt and the tokens drawn so far, so the cache
- * forwards the drawn token alone, and a generation holds no forward between its steps.
+ * the next forward cold. A forward sets the list to its sequence after its last block. Without a
+ * drafter, or while the prompt holds an image embedding, each `generate` step is one `predict` over
+ * the prompt and the tokens drawn so far, so the cache forwards the drawn token alone; with a
+ * drafter over a prompt of token ids alone, a generation checks its prompt's rows and each step's
+ * proposals through `verify`. Either way a generation holds no forward between its steps.
  *
  * Calls run one at a time, in the order they arrive, because they share the memory's activation and
  * cache rows. Each forward checks its signal and `destroy` when its turn comes, and yields to the host

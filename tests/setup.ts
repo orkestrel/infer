@@ -6812,7 +6812,9 @@ export async function* recordGeneration(
 
 /**
  * Creates a backbone that runs every call on another backbone and records each generation that runs
- * to its end, so a proof reads a consumer's prompt and draws beside what the consumer reports.
+ * to its end, so a proof reads a consumer's prompt token ids and draws beside what the consumer
+ * reports. A record leaves image embeddings out, so it can't count an image prompt's rows; read the
+ * consumer's `usage.prompt` for those.
  *
  * @param inner - The backbone each call runs on
  * @returns The recording backbone and its recorder

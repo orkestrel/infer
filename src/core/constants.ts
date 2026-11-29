@@ -13,11 +13,14 @@ import type {
  *
  * @remarks
  * `ARGUMENT` names a call the contract refuses, such as a state above the admitted limit or a
- * depth past the last layer. `FORMAT` names model-file bytes the reader cannot read: a wrong magic,
- * an unsupported version, encoding, or tensor format, a truncated header, or a missing
- * architecture or tokenizer key. `RECORD` names an `orkestrel.*` head record that fails its
- * contract. `BINDING` names a head that does not fit its backbone: another base digest, a depth past
- * the last layer, or another feature width. `SOURCE` names a byte source that cannot answer a read.
+ * depth past the last layer. `FORMAT` names bytes or source text learn cannot read: model-file
+ * bytes with a wrong magic, an unsupported version, encoding, or tensor format, a truncated header,
+ * or a missing architecture or tokenizer key; PNG, deflate, or JPEG bytes a decoder refuses, and an
+ * image of any other signature; a chat template outside the Jinja subset; and a tool call a chat
+ * format cannot read. `RECORD` names an `orkestrel.*` head record that fails its contract.
+ * `BINDING` names a head or a drafter that does not fit its backbone: another base digest, a depth
+ * past the last layer, another feature width, or a draft block of another shape; it also names two
+ * heads that answer one question signature. `SOURCE` names a byte source that cannot answer a read.
  * `HOST` names a host capability the operation needs and the host lacks, such as
  * `crossOriginIsolated`, `SharedArrayBuffer`, or `crypto.subtle`. `THREAD` names a worker that
  * failed to start, raised, exited, or missed its deadline. `ABORT` names work the caller's signal
