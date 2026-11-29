@@ -1,4 +1,8 @@
-import type { ThreadHostInterface, ThreadHostOptions } from '@src/core'
+import type { ForwardInterface, ThreadHostInterface, ThreadHostOptions } from '@src/core'
+import type { GraphicsForwardOptions } from './types.js'
+import { checkSignal, LearnError } from '@src/core'
+import { GraphicsForward } from './forwards/GraphicsForward.js'
+import { readDeviceLimits, resolveRequiredLimits } from './helpers.js'
 import { WebThreadHost } from './hosts/WebThreadHost.js'
 
 /**
@@ -14,4 +18,81 @@ import { WebThreadHost } from './hosts/WebThreadHost.js'
  */
 export function createWebThreadHost(options?: ThreadHostOptions): ThreadHostInterface {
 	return new WebThreadHost(options)
+}
+
+/**
+ * Creates the graphics half of the forward seam: requests the page's WebGPU adapter and a device
+ * with the requested limits, then writes the base's weights to the device and awaits the write.
+ *
+ * @remarks
+ * A fallback adapter is admitted, since it proves correctness, though not speed. Rejects with the
+ * `HOST` code on a page with no WebGPU; with the `DEVICE` code when the page offers no adapter for
+ * the request, the adapter refuses the device, the device's limits cannot hold the plan, or the
+ * weights' write reports a validation or an out-of-memory error; and with the `ABORT` code when the
+ * signal aborts, after destroying any device it created. Pass it to `createBackbone` through
+ * `BackboneInput.forward`, with the adapter and the limits bound.
+ *
+ * @param options - The context and weights the forward runs over, the adapter request, and the
+ * device limits
+ * @param signal - Cancels the creation
+ * @returns The forward, which owns its device
+ *
+ * @example
+ * ```ts
+ * const backbone = await createBackbone(source, {
+ * 	executor: createSerialExecutor(),
+ * 	forward: (options, signal) => createGraphicsForward({ ...options, adapter: { powerPreference: 'high-performance' } }, signal),
+ * })
+ * ```
+ */
+export async function createGraphicsForward(
+	options: GraphicsForwardOptions,
+	signal?: AbortSignal,
+): Promise<ForwardInterface> {
+	checkSignal(signal, 'The graphics forward')
+	if (!('gpu' in navigator)) {
+		throw new LearnError('The page offers no WebGPU, which the graphics forward runs on.', {
+			code: 'HOST',
+			context: { capability: 'navigator.gpu' },
+		})
+	}
+	const adapter = await navigator.gpu.requestAdapter(options.adapter ?? {})
+	if (adapter === null) {
+		throw new LearnError('The page offers no WebGPU adapter for the request.', {
+			code: 'DEVICE',
+			context: { adapter: options.adapter ?? {} },
+		})
+	}
+	checkSignal(signal, 'The graphics forward')
+	const device = await adapter
+		.requestDevice({
+			requiredLimits: resolveRequiredLimits(readDeviceLimits(adapter.limits), options.limits),
+		})
+		.catch((cause: unknown) => {
+			throw new LearnError('The WebGPU adapter refused a device with the requested limits.', {
+				code: 'DEVICE',
+				context: { limits: options.limits ?? {} },
+				cause,
+			})
+		})
+	try {
+		device.pushErrorScope('out-of-memory')
+		device.pushErrorScope('validation')
+		const forward = new GraphicsForward(device, options)
+		await device.queue.onSubmittedWorkDone()
+		const invalid = await device.popErrorScope()
+		const exhausted = await device.popErrorScope()
+		const error = invalid ?? exhausted
+		if (error !== null) {
+			throw new LearnError(`The graphics device refused the base's weights: ${error.message}`, {
+				code: 'DEVICE',
+				cause: error,
+			})
+		}
+		checkSignal(signal, 'The graphics forward')
+		return forward
+	} catch (cause) {
+		device.destroy()
+		throw cause
+	}
 }
