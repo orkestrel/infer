@@ -140,7 +140,10 @@ committed strict digest moves (`plan.md` § Stops).
       the F32 kernel, against the sealed tokens beside the quantized arm: where the two arms pick
       differently, and the F32 arm's agreement with Ollama.
     - Outcomes are fixed before each run. **Control:** the planted fault.
-16. **Ollama's AVX2 `Q8_0` rounding is read** (S, O). A probe transcription of llama.cpp `b12734`'s
+16. **Ollama's AVX2 `Q8_0` rounding is read** (S, O). A probe transcription of llama.cpp `b12177`'s
+    (corrected 2026-11-29 from `b12734`, the build step 1 read for Qwen3.5: the 13 picks and two
+    margins come from SmolLM2-135M-Instruct replays recorded by Ollama 0.40.16, which builds
+    `b12177`; `s2-yield` and `s2-rounding` read it there)
     AVX2 quantizer matches it on hand-built ties. The reading asks whether, applied by temporary
     mutation to both arms, it moves any of the 13 picks or the two margins past 0.5 nat.
     - No movement closes the row as read. Movement opens a design question, because strict's
