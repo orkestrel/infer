@@ -34,6 +34,7 @@ import type {
 	LearnErrorContext,
 	MultiplyCommand,
 	SafetensorsFormat,
+	SamplerInterface,
 	SamplerOptions,
 	EncoderInterface,
 	EncoderOptions,
@@ -5373,8 +5374,8 @@ export function createRecordingExecutor(
 }
 
 /**
- * Creates a forward that records each call's operation, and the rows a `predict` or a `verify`
- * command names as held, then delegates the call to a real CPU forward.
+ * Creates a forward that records each call's operation, and the rows a `predict`, a `verify`, or a
+ * `prefill` command names as held, then delegates the call to a real CPU forward.
  *
  * @param inner - The real forward
  * @returns The recording forward and its recorder
@@ -5396,6 +5397,10 @@ export function createRecordingForward(inner: KernelForward): RecordingForward {
 				commands.handler('verify', command.past)
 				return inner.verify(command)
 			},
+			prefill: async (command: PredictCommand) => {
+				commands.handler('prefill', command.past)
+				return inner.prefill(command)
+			},
 			restore: async (command: RestoreCommand) => {
 				commands.handler('restore', undefined)
 				await inner.restore(command)
@@ -5410,7 +5415,7 @@ export function createRecordingForward(inner: KernelForward): RecordingForward {
 
 /**
  * Creates a forward that runs no rounds: it passes `embed`, `predict`, and `destroy` to another
- * forward and leaves `verify` and `restore` out, as the graphics half does.
+ * forward and leaves `verify`, `restore`, and `prefill` out, as the graphics half does.
  *
  * @remarks
  * It implements `ForwardInterface` minimally, to drive a backbone's paths over a forward that runs
@@ -9142,6 +9147,60 @@ export function buildDrafterStates(
 	return Array.from({ length: count }, () =>
 		Float32Array.from({ length: dimension }, () => 2 * random() - 1),
 	)
+}
+
+/** Holds the sequence a backbone predicts before each round from row 0 that step 1's audit read. */
+export const ROUND_RESET_PREFIX: readonly number[] = Object.freeze([1, 2, 3, 4])
+
+/** Describes one round from row 0 after `ROUND_RESET_PREFIX`, and the sequence predicted after it. */
+export interface RoundResetCase {
+	readonly name: string
+	readonly round: readonly number[]
+	readonly count: number
+	readonly after: readonly number[]
+}
+
+/**
+ * Lists the rounds from row 0, each checking every row of its sequence, and the predicts after them
+ * that step 1's audit read past a cold backbone's bits on the tiny hybrid base: the round's own
+ * rows, a branch that keeps two of them, one, two and one more, and a shorter round's branch.
+ */
+export const ROUND_RESET_CASES: readonly RoundResetCase[] = Object.freeze([
+	{ name: "the round's own rows", round: [5, 6, 7], count: 3, after: [5, 6, 7] },
+	{ name: 'a branch that keeps two rows', round: [5, 6, 7], count: 3, after: [5, 6, 9] },
+	{ name: 'a branch that keeps one row', round: [5, 6, 7], count: 3, after: [5, 9] },
+	{ name: 'a longer branch that keeps two rows', round: [5, 6, 7], count: 3, after: [5, 6, 9, 10] },
+	{ name: "a two-row round's branch", round: [5, 6], count: 2, after: [5, 9] },
+])
+
+/** Holds a greedy sampler that keeps each history it is handed, and the recorder of them. */
+export interface KeepingSampler {
+	/** Holds the sampler. */
+	readonly sampler: SamplerInterface
+	/** Records each draw's history as handed, beside a copy taken at the draw. */
+	readonly histories: RecorderInterface<readonly [kept: readonly number[], copy: readonly number[]]>
+}
+
+/**
+ * Creates a sampler that keeps a reference to each history it is handed, beside a copy taken when
+ * it draws, and draws the highest logit, the lowest id among equal logits, as a generation without
+ * a sampler does. It implements `SamplerInterface` minimally, to read whether a generation hands it
+ * a history that changes after the draw.
+ *
+ * @returns The sampler and its recorder
+ */
+export function createKeepingSampler(): KeepingSampler {
+	const histories = createRecorder<readonly [kept: readonly number[], copy: readonly number[]]>()
+	return {
+		histories,
+		sampler: {
+			seed: 0,
+			sample: (logits: Float32Array, tokens: readonly number[] = []) => {
+				histories.handler(tokens, [...tokens])
+				return computeTopK(logits, 1)[0] ?? 0
+			},
+		},
+	}
 }
 
 /** Holds a scripted drafter and the recorder of the tokens and the state count of each proposal. */

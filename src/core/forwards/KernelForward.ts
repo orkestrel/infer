@@ -10,6 +10,7 @@ import type {
 	MemoryLayout,
 	MixerInterface,
 	PredictCommand,
+	PrefillResult,
 	RestoreCommand,
 	RoundCommand,
 	RoundLayout,
@@ -56,10 +57,13 @@ import { DeltaMixer } from '../mixers/DeltaMixer.js'
  * `embed` stops after `depth` blocks, applies the final normalization to each token, and averages the
  * tokens. `predict` applies the final normalization to its last row and multiplies it by the
  * embedding into the logits row. `verify` runs the rows before its last `count` as `predict` runs
- * them, copies the delta blocks' states on a base with delta blocks, then runs the last `count` in
+ * them, copies the delta blocks' states on a base with delta blocks when those rows hold at least
+ * one, since a round from row 0 clears every block and copies none, then runs the last `count` in
  * one forward that keeps their projection rows, and writes each one's final-normalized state and its
- * logits into the `RoundLayout` region after the weights. `restore` writes a round's copy back and
- * reruns every block's state over the kept rows it names.
+ * logits into the `RoundLayout` region after the weights. `prefill` runs rows `past` onward as
+ * `predict` runs them, then copies each row's final-normalized state out of the normed rows and
+ * projects the last row as `predict` does. `restore` writes a round's copy back and reruns every
+ * block's state over the kept rows it names.
  *
  * Before each block after the first, a forward yields to the host and calls its command's `check`,
  * so a throw there rejects the command at that block; no check follows the last block's. The forward
@@ -160,9 +164,40 @@ export class KernelForward implements ForwardInterface {
 		const mark = rows - count
 		if (past < mark) await this.#forward(sequence, past, mark, architecture.layers, check, false)
 		const hybrid = this.#mixers.has('delta')
-		const state = hybrid ? copyDeltaState(memory, architecture, this.#layout, mark) : undefined
+		// A round from row 0 clears every block before its forward, so the blocks hold another
+		// sequence's state there: it copies none, and a later rewind into it runs cold.
+		const state =
+			hybrid && mark > 0 ? copyDeltaState(memory, architecture, this.#layout, mark) : undefined
 		await this.#forward(sequence, mark, rows, architecture.layers, check, hybrid)
 		return { ...this.#gather(count), ...(state === undefined ? {} : { state }) }
+	}
+
+	/**
+	 * Runs a sequence's rows from `past` on through every block in one forward, keeps each row's final
+	 * state, and projects its last row.
+	 *
+	 * @param command - The sequence, the rows its caches hold, and the stop check
+	 * @returns Each row's final state, and the last row's logits
+	 *
+	 * @example
+	 * ```ts
+	 * const opening = await forward.prefill({ sequence: prompt, past: 0, check })
+	 * opening.states.length === prompt.length // true
+	 * ```
+	 */
+	async prefill(command: PredictCommand): Promise<PrefillResult> {
+		checkDestroyed(this.#destroyed, 'The forward')
+		const { sequence, past, check } = command
+		const { dimension, layers } = this.#context.architecture
+		const rows = countSequenceRows(sequence)
+		const count = rows - past
+		await this.#forward(sequence, past, rows, layers, check, false)
+		const normed = this.#layout.activations + this.#layout.normed
+		this.#normalize(this.#weights.norm, 0, count)
+		const states = Array.from({ length: count }, (_, row) =>
+			this.#view.slice(normed + row * dimension, normed + (row + 1) * dimension),
+		)
+		return { states, logits: this.#project(count) }
 	}
 
 	/**

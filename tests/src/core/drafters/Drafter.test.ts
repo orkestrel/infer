@@ -20,34 +20,43 @@ describe('Drafter', () => {
 		held.base = buildTinyHybridBase()
 	})
 
-	it('proposes the greedy tokens of the reference forward in the strict and the fast mode, at 1, 2, and 4 tokens', async () => {
-		const draft = requireValue(held.draft, 'the draft file')
-		const { dimension } = TINY_HYBRID_ARCHITECTURE
-		for (const strict of [true, false]) {
-			const backbone = await createBackbone(new MemorySource(requireValue(held.base, 'the base')), {
-				executor: new SerialExecutor(),
-				strict,
-				limit: TINY_HYBRID_LIMIT,
-			})
-			onTestFinished(() => backbone.destroy())
-			for (const count of [1, 2, 4]) {
-				const drafter = await createDrafter(new MemorySource(draft), {
-					backbone,
-					executor: new SerialExecutor(),
-					count,
-				})
-				onTestFinished(() => drafter.destroy())
-				for (const seed of [5, 6]) {
-					const states = buildDrafterStates(TOKENS.length - 1, dimension, seed)
-					const proposals = await drafter.propose(TOKENS, states)
-					expect(proposals).toStrictEqual(
-						computeDrafterReference(draft, TOKENS, states, count, strict),
-					)
-					expect(proposals).toHaveLength(count)
+	// The `src:core` gate read this case at 1,651 to 5,283 ms under its lane's load (2026-11-29), past
+	// the 5,000 ms default once, so its timeout is about three times the slowest reading.
+	it(
+		'proposes the greedy tokens of the reference forward in the strict and the fast mode, at 1, 2, and 4 tokens',
+		{ timeout: 15_000 },
+		async () => {
+			const draft = requireValue(held.draft, 'the draft file')
+			const { dimension } = TINY_HYBRID_ARCHITECTURE
+			for (const strict of [true, false]) {
+				const backbone = await createBackbone(
+					new MemorySource(requireValue(held.base, 'the base')),
+					{
+						executor: new SerialExecutor(),
+						strict,
+						limit: TINY_HYBRID_LIMIT,
+					},
+				)
+				onTestFinished(() => backbone.destroy())
+				for (const count of [1, 2, 4]) {
+					const drafter = await createDrafter(new MemorySource(draft), {
+						backbone,
+						executor: new SerialExecutor(),
+						count,
+					})
+					onTestFinished(() => drafter.destroy())
+					for (const seed of [5, 6]) {
+						const states = buildDrafterStates(TOKENS.length - 1, dimension, seed)
+						const proposals = await drafter.propose(TOKENS, states)
+						expect(proposals).toStrictEqual(
+							computeDrafterReference(draft, TOKENS, states, count, strict),
+						)
+						expect(proposals).toHaveLength(count)
+					}
 				}
 			}
-		}
-	})
+		},
+	)
 
 	it('reads the target states: zero states and drawn states each give their own reference proposals', async () => {
 		const draft = requireValue(held.draft, 'the draft file')

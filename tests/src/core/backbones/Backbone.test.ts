@@ -24,6 +24,7 @@ import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildTinyDrafterFile,
 	collectDrafterGeneration,
+	createKeepingSampler,
 	createScriptedDrafter,
 	buildRotaryHybridBase,
 	buildSequenceImage,
@@ -46,6 +47,8 @@ import {
 	HYBRID_SEQUENCES,
 	HYBRID_STATE_SEQUENCES,
 	predictCold,
+	ROUND_RESET_CASES,
+	ROUND_RESET_PREFIX,
 	TINY_HYBRID_ARCHITECTURE,
 	TINY_HYBRID_LIMIT,
 	computeReferenceFeature,
@@ -1311,6 +1314,79 @@ describe('Backbone', () => {
 		})
 	})
 
+	describe('a round from row 0', () => {
+		it.for(ROUND_RESET_CASES)(
+			"predicts $name to a cold backbone's bits after the round, in the strict and the fast mode",
+			async ({ round, count, after }) => {
+				for (const strict of [true, false]) {
+					const options = { executor: new SerialExecutor(), strict, limit: TINY_HYBRID_LIMIT }
+					const warm = await createBackbone(new MemorySource(HYBRID), options)
+					onTestFinished(() => warm.destroy())
+					const cold = await createBackbone(new MemorySource(HYBRID), {
+						...options,
+						executor: new SerialExecutor(),
+					})
+					onTestFinished(() => cold.destroy())
+					await warm.predict(ROUND_RESET_PREFIX)
+					const result = requireValue(await warm.verify?.(round, count), 'the round')
+					expect(result.logits).toHaveLength(count)
+					const logits = await warm.predict(after)
+					expect(matchesBits(logits, await cold.predict(after))).toBe(true)
+				}
+			},
+		)
+
+		it('checks each row of a later round to the logits of a cold predict of its prefix, in the strict and the fast mode', async () => {
+			const later = [5, 6, 9, 10]
+			for (const strict of [true, false]) {
+				const options = { executor: new SerialExecutor(), strict, limit: TINY_HYBRID_LIMIT }
+				const warm = await createBackbone(new MemorySource(HYBRID), options)
+				onTestFinished(() => warm.destroy())
+				await warm.predict(ROUND_RESET_PREFIX)
+				await warm.verify?.([5, 6, 7], 3)
+				const result = requireValue(await warm.verify?.(later, 2), 'the later round')
+				const expected = await Promise.all(
+					[later.slice(0, 3), later].map(async (prefix) => {
+						const cold = await createBackbone(new MemorySource(HYBRID), {
+							...options,
+							executor: new SerialExecutor(),
+						})
+						onTestFinished(() => cold.destroy())
+						return cold.predict(prefix)
+					}),
+				)
+				expect(
+					result.logits.map((row, index) =>
+						matchesBits(row, requireValue(expected[index], 'the cold row')),
+					),
+				).toStrictEqual([true, true])
+			}
+		})
+
+		it("generates a prompt to a fresh backbone's tokens after a drafted generation of it, in the strict and the fast mode", async () => {
+			const opening = [72, 101, 108]
+			for (const strict of [true, false]) {
+				const options = { executor: new SerialExecutor(), strict, limit: TINY_HYBRID_LIMIT }
+				const warm = await createBackbone(new MemorySource(HYBRID), options)
+				onTestFinished(() => warm.destroy())
+				const fresh = await createBackbone(new MemorySource(HYBRID), {
+					...options,
+					executor: new SerialExecutor(),
+				})
+				onTestFinished(() => fresh.destroy())
+				await warm.predict([1, 2, 3, 4, 5, 6])
+				const { drafter } = createScriptedDrafter(warm.digest, 2, [])
+				const [drafted] = await collectDrafterGeneration(
+					warm.generate(opening, { drafter, limit: 1 }),
+				)
+				expect(drafted).toHaveLength(1)
+				const [tokens] = await collectDrafterGeneration(warm.generate(opening, { limit: 4 }))
+				const [expected] = await collectDrafterGeneration(fresh.generate(opening, { limit: 4 }))
+				expect(tokens).toStrictEqual(expected)
+			}
+		})
+	})
+
 	describe('generate()', () => {
 		const prompt: readonly number[] = [72, 101, 108, 108, 111]
 		const held: { draft?: Uint8Array<ArrayBuffer>; rotary?: Uint8Array<ArrayBuffer> } = {}
@@ -1455,6 +1531,28 @@ describe('Backbone', () => {
 			expect(result.drafter).toStrictEqual({ accepted: 5, generated: 5 })
 		})
 
+		it('hands the sampler a history that stays as it was handed after the later steps, with and without a drafter', async () => {
+			const backbone = await createBackbone(new MemorySource(HYBRID), {
+				executor: new SerialExecutor(),
+				strict: true,
+				limit: TINY_HYBRID_LIMIT,
+			})
+			onTestFinished(() => backbone.destroy())
+			const [tokens] = await collectDrafterGeneration(backbone.generate(prompt, { limit: 9 }))
+			const { drafter } = createScriptedDrafter(backbone.digest, 2, [...prompt, ...tokens])
+			for (const options of [{}, { drafter }]) {
+				const keeping = createKeepingSampler()
+				const [drawn] = await collectDrafterGeneration(
+					backbone.generate(prompt, { ...options, sampler: keeping.sampler, limit: 9 }),
+				)
+				expect(drawn).toStrictEqual(tokens)
+				expect(keeping.histories.count).toBeGreaterThan(1)
+				expect(keeping.histories.calls.map(([kept]) => [...kept])).toStrictEqual(
+					keeping.histories.calls.map(([, copy]) => copy),
+				)
+			}
+		})
+
 		it('turns the drafter off while the prompt holds an image: no proposal, no drafter counts, and the tokens of a generation without one', async () => {
 			const rotary = requireValue(held.rotary, 'the rotary base')
 			const image = await buildSequenceImage(2, 2, TINY_HYBRID_ARCHITECTURE.dimension, 3)
@@ -1538,6 +1636,33 @@ describe('Backbone', () => {
 			await backbone.destroy()
 			expect(recording.commands.calls.at(-1)).toStrictEqual(['destroy', undefined])
 			await expect(backbone.predict(sequence)).rejects.toMatchObject({ code: 'DESTROYED' })
+		})
+
+		it("runs a drafted generation's prompt through one prefill from position 0, then one verify a step after the rows it holds", async () => {
+			const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+			const recording = createRecordingForward(new KernelForward(options))
+			const backbone = new Backbone({ ...options, forward: recording.forward })
+			onTestFinished(() => backbone.destroy())
+			const fresh = new Backbone(await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT))
+			onTestFinished(() => fresh.destroy())
+			const prompt = [...sequence, 32, 9, 44]
+			const [tokens] = await collectDrafterGeneration(fresh.generate(prompt, { limit: 5 }))
+			const { drafter, proposals } = createScriptedDrafter(backbone.digest, 2, [
+				...prompt,
+				...tokens,
+			])
+			const [drafted] = await collectDrafterGeneration(
+				backbone.generate(prompt, { drafter, limit: 5 }),
+			)
+			expect(drafted).toStrictEqual(tokens)
+			expect(proposals.calls.at(0)).toStrictEqual([[...prompt, tokens[0]], prompt.length])
+			// The first draw follows the prefill; the step from 9 tokens checks 3 rows, and the one from
+			// 12, with no room left to propose, checks 1.
+			expect(recording.commands.calls).toStrictEqual([
+				['prefill', 0],
+				['verify', prompt.length],
+				['verify', prompt.length + 3],
+			])
 		})
 
 		it('claims no row of a sequence whose final projection faults, so the next predict of it runs cold to the bits of a fresh backbone', async () => {

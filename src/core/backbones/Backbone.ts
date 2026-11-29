@@ -13,6 +13,7 @@ import type {
 	GenerationOptions,
 	GenerationReason,
 	GenerationResult,
+	PrefillResult,
 	RoundLayout,
 	SamplerInterface,
 	SequenceEntry,
@@ -61,8 +62,9 @@ import { KernelForward } from '../forwards/KernelForward.js'
  * row into the logits. Each `verify` runs the rows before its last `count` as `predict` runs them,
  * then the last `count` in one forward, and returns each one's final-normalized state and its
  * logits; the default forward writes them into the `RoundLayout` region after the weights, which
- * `createBackbone` sizes the memory for. Over a forward that leaves `verify` out, `verify` and a
- * generation with a drafter reject with the `UNSUPPORTED` code.
+ * `createBackbone` sizes the memory for. Over a forward that leaves `verify` out, `verify` rejects
+ * with the `UNSUPPORTED` code, and over one that leaves `verify` or `prefill` out, so does a
+ * generation with a drafter.
  *
  * The backbone keeps the sequence its caches hold. On a base of attention blocks alone, a forward
  * runs every block over the rows after the prefix its sequence shares with the cached list, and over
@@ -70,16 +72,19 @@ import { KernelForward } from '../forwards/KernelForward.js'
  * so an abort, a thread fault, or an `embed` leaves it claiming only rows that hold its sequence. A
  * delta block's window and matrices cannot return to an earlier position, so on a base with delta
  * blocks a forward continues a sequence the cached list is a proper prefix of, and runs every other
- * sequence from position 0, with one exception: after a `verify`, which copies the delta blocks'
- * states before its last `count` rows and keeps those rows' projection rows, the next forward whose
+ * sequence from position 0, with one exception: after a `verify` that starts past row 0, which
+ * copies the delta blocks' states before its last `count` rows and keeps those rows' projection
+ * rows, the next forward whose
  * sequence leaves the cached list inside them writes the copy back, reruns the delta blocks'
  * convolution and delta rule over the rows it keeps, and continues from there. The list is empty
  * from before each forward until it resolves, so an abort, a thread fault, or an `embed` leaves the
  * next forward cold. A forward sets the list to its sequence once it resolves. Without a
  * drafter, or while the prompt holds an image embedding, each `generate` step is one `predict` over
  * the prompt and the tokens drawn so far, so the cache forwards the drawn token alone; with a
- * drafter over a prompt of token ids alone, a generation checks its prompt's rows and each step's
- * proposals through `verify`. Either way a generation holds no forward between its steps.
+ * drafter over a prompt of token ids alone, a generation runs its prompt cold from position 0
+ * through the forward's `prefill`, in one forward that keeps every row's state for the drafter, and
+ * checks each step's proposals through `verify`. Either way a generation holds no forward between
+ * its steps.
  *
  * Calls run one at a time, in the order they arrive, because they share the memory's activation and
  * cache rows. Each forward checks its signal and `destroy` when its turn comes, and its command's
@@ -253,7 +258,12 @@ export class Backbone implements BackboneInterface {
 				{ code: 'BINDING', context: { base: drafter.base, digest: this.#digest } },
 			)
 		}
-		if (drafter !== undefined && this.#forward.verify === undefined) this.#refuse()
+		if (
+			drafter !== undefined &&
+			(this.#forward.verify === undefined || this.#forward.prefill === undefined)
+		) {
+			this.#refuse()
+		}
 		const room = limit - (countSequenceRows(sequence) - sequence.length)
 		const end = Math.min(room, sequence.length + (options.limit ?? limit))
 		const tokens = sequence.flatMap((entry) => (typeof entry === 'number' ? [entry] : []))
@@ -295,7 +305,8 @@ export class Backbone implements BackboneInterface {
 		checkSignal(signal, subject)
 	}
 
-	// Refuses a verification round, and a generation with a drafter, over a forward that runs no rounds.
+	// Refuses a verification round, and a generation with a drafter, over a forward that runs no rounds
+	// or no prefill.
 	#refuse(): never {
 		throw new LearnError(
 			"The backbone's forward runs no verification rounds, so it refuses verify and a generation with a drafter; generate without a drafter, or load the backbone on a forward that runs rounds, such as the default KernelForward.",
@@ -303,12 +314,15 @@ export class Backbone implements BackboneInterface {
 		)
 	}
 
-	// Draws one token from next-token logits with the sampler, or takes the highest logit, refusing a
+	// Draws one token from next-token logits with the sampler, handed a copy of the history, since a
+	// drafted generation's history is the sequence it extends; or takes the highest logit. Refuses a
 	// draw outside the vocabulary.
 	#draw(logits: Float32Array, history: readonly number[], sampler?: SamplerInterface): number {
 		const { vocabulary } = this.#context.architecture
 		const token =
-			sampler === undefined ? (computeTopK(logits, 1)[0] ?? 0) : sampler.sample(logits, history)
+			sampler === undefined
+				? (computeTopK(logits, 1)[0] ?? 0)
+				: sampler.sample(logits, Array.from(history))
 		if (matchesOutOfVocabulary(token, vocabulary)) {
 			throw new LearnError(
 				`The sampler drew ${token}, which is no id of the ${vocabulary}-token vocabulary.`,
@@ -318,7 +332,7 @@ export class Backbone implements BackboneInterface {
 		return token
 	}
 
-	// Generates with a drafter: checks the prompt's rows through `verify`, `ROUND_ROWS` at a time, so
+	// Generates with a drafter: runs the prompt through the forward's `prefill` in one forward, so
 	// every row's state reaches the drafter, then checks each step's drawn token and proposals.
 	async *#accept(
 		sequence: number[],
@@ -328,18 +342,11 @@ export class Backbone implements BackboneInterface {
 		signal: AbortSignal | undefined,
 	): AsyncGenerator<number, GenerationResult> {
 		const { limit } = this.#context
-		const states: Float32Array[] = []
 		const steps: DrafterResult[] = []
-		const head = ROUND_ROWS * Math.floor((sequence.length - 1) / ROUND_ROWS)
-		const stops = Array.from({ length: head / ROUND_ROWS }, (_, chunk) => (chunk + 1) * ROUND_ROWS)
-		for (const stop of stops) {
-			const chunk = await this.verify(sequence.slice(0, stop), ROUND_ROWS, signal)
-			states.push(...chunk.states)
-		}
-		const opening = await this.verify(sequence, sequence.length - head, signal)
-		states.push(...opening.states.slice(0, -1))
-		const logits = opening.logits.at(-1) ?? new Float32Array()
-		const first = [this.#draw(logits, sequence, sampler)]
+		const entries = this.#admit(sequence, signal)
+		const opening = await this.#track(this.#prefill(Array.from(this.#forwards), entries, signal))
+		const states = opening.states.slice(0, -1)
+		const first = [this.#draw(opening.logits, sequence, sampler)]
 		const reason = yield* this.#settle(
 			sequence,
 			states,
@@ -527,6 +534,26 @@ export class Backbone implements BackboneInterface {
 		this.#cached = sequence
 		this.#state = round.state
 		return { states: round.states, logits: round.logits }
+	}
+
+	// Runs a drafted generation's prompt cold from position 0 through the forward's prefill, which
+	// keeps every row's state, and sets the cached list to the prompt once it resolves.
+	async #prefill(
+		prior: ReadonlyArray<Promise<unknown>>,
+		sequence: readonly SequenceEntry[],
+		signal: AbortSignal | undefined,
+	): Promise<PrefillResult> {
+		await this.#follow(prior, signal)
+		this.#state = undefined
+		this.#cached = []
+		const opening =
+			(await this.#forward.prefill?.({
+				sequence,
+				past: 0,
+				check: () => this.#check(signal),
+			})) ?? this.#refuse()
+		this.#cached = sequence
+		return opening
 	}
 
 	// Picks the first row a forward over a sequence runs, leaving `need` rows at its end to run, and

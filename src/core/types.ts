@@ -2288,8 +2288,9 @@ export interface BackboneInput {
  * the executor's threads.
  *
  * `verify` runs a verification round: one forward over a sequence's last rows, which gives each of
- * them its final state and its logits. On a base with delta blocks it copies the delta blocks' states
- * before those rows and keeps their projection rows, so the next `predict` or `verify` whose sequence
+ * them its final state and its logits. On a base with delta blocks a round that starts past row 0
+ * copies the delta blocks' states before those rows and keeps their projection rows, so the next
+ * `predict` or `verify` whose sequence
  * leaves the list inside those rows returns the delta blocks to the rows it keeps, rerunning their
  * convolution and delta rule over the kept rows alone, rather than running from position 0. An
  * implementation that runs no rounds leaves `verify` out.
@@ -2668,6 +2669,28 @@ export interface ForwardResult {
 }
 
 /**
+ * Carries what one `prefill` reads: the final state of each row it runs, and the next-token logits
+ * of its last row.
+ *
+ * @remarks
+ * `states[i]` holds the `architecture.dimension` values of row `past + i` after the final
+ * normalization, as `ForwardResult` holds a checked position's state: the state a drafter pairs with
+ * the token after it. `logits` holds the `architecture.vocabulary` logits the last row projects to.
+ * Each array is fresh.
+ *
+ * @example
+ * ```ts
+ * result.states.length === rows - command.past // true
+ * ```
+ */
+export interface PrefillResult {
+	/** Holds each row's final state, in order. */
+	readonly states: readonly Float32Array[]
+	/** Holds the last row's next-token logits. */
+	readonly logits: Float32Array<ArrayBuffer>
+}
+
+/**
  * Describes one `embed` forward: a state's tokens run cold from position 0 through its first
  * `depth` blocks, then pooled.
  *
@@ -2725,7 +2748,8 @@ export interface PredictCommand {
  *
  * @remarks
  * On a base with delta blocks the round copies every delta block's window and matrices after the
- * rows before the last `count`, into the result's `state`, and keeps the last `count` rows'
+ * rows before the last `count`, into the result's `state`, when those rows hold at least one: a
+ * round from row 0 clears every block, so it copies none. It keeps the last `count` rows'
  * projection rows in the `RoundLayout` region. It final-normalizes each of the last `count` rows
  * and projects each into its logits. `count` runs from 1 to `ROUND_ROWS`, and the last `count`
  * entries are token ids; the backbone admits both first.
@@ -2747,7 +2771,8 @@ export interface RoundCommand extends PredictCommand {
  * @remarks
  * `states` and `logits` are as `ForwardResult` holds them. `state` holds every delta block's window
  * and matrices after the rows before the checked ones, which a later `restore` writes back; it is
- * absent on a base of attention blocks alone, whose caches need no copy.
+ * absent on a base of attention blocks alone, whose caches need no copy, and after a round from row
+ * 0, which a later rewind runs cold.
  *
  * @example
  * ```ts
@@ -2798,8 +2823,9 @@ export interface RestoreCommand {
  * submission: it calls `check` before it submits and after it reads back, so an abort during the
  * submission rejects once the readback ends.
  *
- * `verify` and `restore` run a verification round and return the delta blocks to its kept rows.
- * An implementation that runs no rounds, the graphics half, leaves both out. Each command's array
+ * `verify` and `restore` run a verification round and return the delta blocks to its kept rows,
+ * and `prefill` runs a drafted generation's prompt in one forward, keeping each row's final state.
+ * An implementation that runs no rounds, the graphics half, leaves all three out. Each command's array
  * results are fresh arrays the caller owns. `destroy` releases what the forward holds; a later
  * command rejects with the `DESTROYED` code.
  *
@@ -2837,6 +2863,20 @@ export interface ForwardInterface {
 	 * ```
 	 */
 	verify?(command: RoundCommand): Promise<RoundResult>
+	/**
+	 * Runs a sequence's rows from `past` on through every block in one forward, keeps each row's final
+	 * state, and projects its last row.
+	 *
+	 * @param command - The sequence, the rows its caches hold, and the stop check
+	 * @returns Each row's final state, and the last row's logits
+	 *
+	 * @example
+	 * ```ts
+	 * const opening = await forward.prefill?.({ sequence: prompt, past: 0, check })
+	 * opening?.states.length === prompt.length // true
+	 * ```
+	 */
+	prefill?(command: PredictCommand): Promise<PrefillResult>
 	/**
 	 * Writes a round's delta state back and reruns the first `count` of its kept rows.
 	 *

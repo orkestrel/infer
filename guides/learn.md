@@ -254,9 +254,10 @@ never take back. A generation's behavior, by concern:
   so the cache forwards the prompt once and one token per later step. In the strict mode the cache
   never changes a result's bits, so two generations that interleave on one backbone each write what
   they write alone.
-- **Drafter.** With a `drafter` option from `createDrafter`, `generate` checks the prompt's rows,
-  then each step's drawn token and the drafter's proposals, through `verify`, and yields the tokens a
-  generation without one yields. It runs without the drafter while the prompt holds an image
+- **Drafter.** With a `drafter` option from `createDrafter`, `generate` runs the prompt through the
+  forward's `prefill` in one forward that keeps each row's state, then checks each step's drawn
+  token and the drafter's proposals through `verify`, and yields the tokens a generation without one
+  yields. It runs without the drafter while the prompt holds an image
   embedding. See [Drafter](#drafter).
 - **Hosts.** In the strict mode, Node and Chromium write the same tokens and reasons under one
   seed, each on one thread and across workers; see [Tests](#tests) for the generation digest that
@@ -413,8 +414,8 @@ is a multiple of its `full_attention_interval`, while every other block is a Gat
 An `AttentionMixer` caches each position's keys and values. A `DeltaMixer` holds a convolution window
 and one state matrix per value head, which no position indexes, so its state can't be cut back to a
 shorter prefix. A `qwen35` backbone therefore continues a `predict` from its cache when the cached
-sequence is a proper prefix of the one it reads. After a `verify`, which copies the delta blocks'
-states before the rows it checks, the next `predict` or `verify` whose sequence leaves the cached
+sequence is a proper prefix of the one it reads. After a `verify` that starts past row 0, which
+copies the delta blocks' states before the rows it checks, the next `predict` or `verify` whose sequence leaves the cached
 list inside those rows writes the copy back, reruns the delta blocks' convolution and delta rule
 over the rows it keeps, and continues from there. It forwards every other sequence from position 0,
 clearing each block it runs, so without a preceding `verify` a `predict` of the cached sequence
@@ -1127,7 +1128,7 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   model.
 - **Qwen3.5's first-chunk limits.** Each of the following comes in on its own condition:
   - **Prefix snapshots.** A `qwen35` backbone copies its delta blocks' states for a `verify` round
-    alone, so a `predict` of the cached sequence or of a shorter prefix runs cold unless it ends
+    that starts past row 0 alone, so a `predict` of the cached sequence or of a shorter prefix runs cold unless it ends
     within the rows the preceding `verify` checked. Snapshots come in when a consumer replays a
     shorter prefix.
   - **A relaxed `recur`.** `recur` runs one body in both modes, with no relaxed SIMD instruction.
@@ -1399,15 +1400,16 @@ shapes, and the backbone's events, from [`types.ts`](../src/core/types.ts) and
 [`constants.ts`](../src/core/constants.ts). A backbone runs every forward through its
 `ForwardInterface`: by default `KernelForward`, the CPU half, which runs it as the
 [thread seam](#the-thread-seam) describes, or the forward that `BackboneOptions.forward` holds or
-`BackboneInput.forward` creates. Over a forward that leaves `verify` out, a backbone's `verify` and a
-generation with a drafter reject with the `UNSUPPORTED` code. The rest is declared and inert: no
+`BackboneInput.forward` creates. Over a forward that leaves `verify` out, a backbone's `verify`
+rejects with the `UNSUPPORTED` code, and over one that leaves `verify` or `prefill` out, so does a
+generation with a drafter. The rest is declared and inert: no
 function plans passes or chooses a device yet, and a backbone and `createBackbone` read neither the
 `on` nor the `error` option yet, so `emitter` is absent and no `load` or `token` event fires. The
 `DEVICE` code is declared, and no call rejects with it yet.
 
 | Name                   | Kind      | Signature                                                                                                                                                  | Summary                                                                                                                                                                                              |
 | ---------------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ForwardInterface`     | interface | `{ embed(), predict(), verify?(), restore?(), destroy() }`                                                                                                 | Runs a backbone's whole forward pass behind one asynchronous seam: the embedding rows, every block, the final normalization, and the readout, and a round's state save and restore.                  |
+| `ForwardInterface`     | interface | `{ embed(), predict(), verify?(), prefill?(), restore?(), destroy() }`                                                                                     | Runs a backbone's whole forward pass behind one asynchronous seam: the embedding rows, every block, the final normalization, and the readout, and a round's state save and restore.                  |
 | `ForwardOptions`       | interface | `{ context, weights }`                                                                                                                                     | Carries what every forward seam runs over: the context whose memory holds the base's weights, and where they sit in it.                                                                              |
 | `KernelForwardOptions` | interface | `{ executor }`                                                                                                                                             | Configures the CPU half of the forward seam: the context, the weights, and the started executor its mixers run over.                                                                                 |
 | `ForwardFunction`      | type      | `(options: ForwardOptions, signal?: AbortSignal) => Promise<ForwardInterface>`                                                                             | Creates a forward seam over a loaded base's context and weights.                                                                                                                                     |
@@ -1415,6 +1417,7 @@ function plans passes or chooses a device yet, and a backbone and `createBackbon
 | `PredictCommand`       | interface | `{ sequence, past, check }`                                                                                                                                | Describes one `predict` forward: a sequence's rows from cache row `past` on, run through every block, the last row projected into the next-token logits.                                             |
 | `RoundCommand`         | interface | `{ count }`                                                                                                                                                | Describes one `verify` round: a sequence's rows from `past` to before its last `count`, run as `predict` runs them, then its last `count` rows in one forward that keeps them for a later `restore`. |
 | `RoundResult`          | interface | `{ state? }`                                                                                                                                               | Carries what one `verify` round reads at each checked row, and the delta blocks' state before those rows.                                                                                            |
+| `PrefillResult`        | interface | `{ states, logits }`                                                                                                                                       | Carries what one `prefill` reads: the final state of each row it runs, and the next-token logits of its last row.                                                                                    |
 | `RestoreCommand`       | interface | `{ state, count }`                                                                                                                                         | Describes one `restore`: a round's delta state written back, then the first `count` rows that round kept rerun through every delta block.                                                            |
 | `BackboneEventMap`     | type      | `{ readonly load: readonly [bytes: number, size: number]; readonly token: readonly [token: number]; }`                                                     | Names the events a backbone and its load emit, each to its listener's arguments.                                                                                                                     |
 | `PassProgram`          | type      | `(typeof PASS_PROGRAMS)[number]`                                                                                                                           | Names a program a graphics forward's compute pass runs, one of the `PASS_PROGRAMS` members.                                                                                                          |
@@ -2042,8 +2045,9 @@ The draft file's reader, the drafter's memory layout, its cache rule, and the ge
 counts, from [`helpers.ts`](../src/core/helpers.ts) and [`constants.ts`](../src/core/constants.ts),
 beside the [`Drafter`](../src/core/drafters/Drafter.ts) class. A drafter holds a memory and an
 executor of its own, laid out as a decoder of one attention block, so a draft file's bytes never add
-to a backbone's memory. With a drafter, `generate` checks the prompt's rows and each step's proposals
-through `verify`, and yields the tokens a generation without one yields; while a prompt holds an image
+to a backbone's memory. With a drafter, `generate` runs the prompt through the forward's `prefill`
+and checks each step's proposals through `verify`, and yields the tokens a generation without one
+yields; while a prompt holds an image
 embedding, the drafter is off:
 
 | Name                      | Kind     | Signature                                                                                                                                                                                             | Summary                                                                                                                                                                                  |
@@ -2748,23 +2752,25 @@ parts.length <= 8 // true
 
 #### `ForwardInterface`
 
-| Method    | Returns                              | Summary                                                                                 |
-| --------- | ------------------------------------ | --------------------------------------------------------------------------------------- |
-| `embed`   | `Promise<Float32Array<ArrayBuffer>>` | Runs a state cold through its first `depth` blocks and pools its final-normalized rows. |
-| `predict` | `Promise<Float32Array<ArrayBuffer>>` | Runs a sequence's rows from `past` on through every block and projects its last row.    |
-| `verify`  | `Promise<RoundResult>`               | Runs a verification round over a sequence's last `count` rows.                          |
-| `restore` | `Promise<void>`                      | Writes a round's delta state back and reruns the first `count` of its kept rows.        |
-| `destroy` | `Promise<void>`                      | Releases what the forward holds; a second call does nothing.                            |
+| Method    | Returns                              | Summary                                                                                                                            |
+| --------- | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `embed`   | `Promise<Float32Array<ArrayBuffer>>` | Runs a state cold through its first `depth` blocks and pools its final-normalized rows.                                            |
+| `predict` | `Promise<Float32Array<ArrayBuffer>>` | Runs a sequence's rows from `past` on through every block and projects its last row.                                               |
+| `verify`  | `Promise<RoundResult>`               | Runs a verification round over a sequence's last `count` rows.                                                                     |
+| `prefill` | `Promise<PrefillResult>`             | Runs a sequence's rows from `past` on through every block in one forward, keeps each row's final state, and projects its last row. |
+| `restore` | `Promise<void>`                      | Writes a round's delta state back and reruns the first `count` of its kept rows.                                                   |
+| `destroy` | `Promise<void>`                      | Releases what the forward holds; a second call does nothing.                                                                       |
 
 #### `KernelForward`
 
-| Method    | Returns                              | Summary                                                                                  |
-| --------- | ------------------------------------ | ---------------------------------------------------------------------------------------- |
-| `embed`   | `Promise<Float32Array<ArrayBuffer>>` | Runs a state cold through its first `depth` blocks and pools its final-normalized rows.  |
-| `predict` | `Promise<Float32Array<ArrayBuffer>>` | Runs a sequence's rows from `past` on through every block and projects its last row.     |
-| `verify`  | `Promise<RoundResult>`               | Runs a verification round over a sequence's last `count` rows.                           |
-| `restore` | `Promise<void>`                      | Writes a round's delta state back and reruns the first `count` of its kept rows.         |
-| `destroy` | `Promise<void>`                      | Marks the forward destroyed, so every later command rejects; a second call does nothing. |
+| Method    | Returns                              | Summary                                                                                                                            |
+| --------- | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `embed`   | `Promise<Float32Array<ArrayBuffer>>` | Runs a state cold through its first `depth` blocks and pools its final-normalized rows.                                            |
+| `predict` | `Promise<Float32Array<ArrayBuffer>>` | Runs a sequence's rows from `past` on through every block and projects its last row.                                               |
+| `verify`  | `Promise<RoundResult>`               | Runs a verification round over a sequence's last `count` rows.                                                                     |
+| `prefill` | `Promise<PrefillResult>`             | Runs a sequence's rows from `past` on through every block in one forward, keeps each row's final state, and projects its last row. |
+| `restore` | `Promise<void>`                      | Writes a round's delta state back and reruns the first `count` of its kept rows.                                                   |
+| `destroy` | `Promise<void>`                      | Marks the forward destroyed, so every later command rejects; a second call does nothing.                                           |
 
 #### `HeadInterface`
 

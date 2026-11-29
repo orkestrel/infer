@@ -99,6 +99,27 @@ describe('KernelForward', () => {
 		expect(readings).toStrictEqual([true, false])
 	})
 
+	it('copies no delta state from a round from row 0, whose forward clears every block, and still copies one past row 0', async () => {
+		const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+		onTestFinished(() => options.executor.destroy())
+		const forward = new KernelForward(options)
+		await forward.predict({ sequence: [1, 2, 3, 4], past: 0, check: () => undefined })
+		const whole = await forward.verify({
+			sequence: [5, 6, 7],
+			past: 0,
+			count: 3,
+			check: () => undefined,
+		})
+		expect(whole.state).toBeUndefined()
+		const later = await forward.verify({
+			sequence: [5, 6, 7, 8],
+			past: 3,
+			count: 1,
+			check: () => undefined,
+		})
+		expect(requireValue(later.state, 'the later round').past).toBe(3)
+	})
+
 	it('keeps no delta state from a round on a base of attention blocks alone', async () => {
 		const options = await createRoundOptions(BASE, 16)
 		onTestFinished(() => options.executor.destroy())
@@ -145,6 +166,81 @@ describe('KernelForward', () => {
 		await expect(
 			forward.verify({ sequence: [72], past: 0, count: 1, check: () => undefined }),
 		).rejects.toMatchObject(destroyed)
+		await expect(
+			forward.prefill({ sequence: [72], past: 0, check: () => undefined }),
+		).rejects.toMatchObject(destroyed)
 		await expect(forward.restore({ state, count: 0 })).rejects.toMatchObject(destroyed)
+	})
+
+	it('prefills each row to the state a one-row round gives at it and the last row to the logits of a cold predict, bit for bit, on a hybrid and an attention base', async () => {
+		const cases = [
+			{ base: HYBRID, limit: TINY_HYBRID_LIMIT, sequence: [72, 101, 108, 108, 111, 32] },
+			{ base: BASE, limit: 16, sequence: TOKENS },
+		]
+		for (const { base, limit, sequence } of cases) {
+			const options = await createRoundOptions(base, limit)
+			onTestFinished(() => options.executor.destroy())
+			const forward = new KernelForward(options)
+			const opening = await forward.prefill({ sequence, past: 0, check: () => undefined })
+			expect(opening.states.map((row) => row.length)).toStrictEqual(
+				sequence.map(() => options.context.architecture.dimension),
+			)
+			expect(matchesBits(opening.logits, await predictCold(base, sequence, limit))).toBe(true)
+			const single = await createRoundOptions(base, limit)
+			onTestFinished(() => single.executor.destroy())
+			const rounds = new KernelForward(single)
+			const matched: boolean[] = []
+			for (const row of sequence.keys()) {
+				const round = await rounds.verify({
+					sequence: sequence.slice(0, row + 1),
+					past: 0,
+					count: 1,
+					check: () => undefined,
+				})
+				matched.push(
+					matchesBits(
+						requireValue(opening.states[row], 'the prefilled row'),
+						requireValue(round.states[0], 'the round row'),
+					),
+				)
+			}
+			expect(matched).toStrictEqual(sequence.map(() => true))
+		}
+	})
+
+	it('prefills the rows after the ones its caches hold to the states and logits of a cold prefill', async () => {
+		const sequence = [72, 101, 108, 108, 111, 32]
+		const readings = await Promise.all(
+			[0, 3].map(async (past) => {
+				const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+				onTestFinished(() => options.executor.destroy())
+				const forward = new KernelForward(options)
+				if (past > 0) {
+					await forward.predict({
+						sequence: sequence.slice(0, past),
+						past: 0,
+						check: () => undefined,
+					})
+				}
+				return forward.prefill({ sequence, past, check: () => undefined })
+			}),
+		)
+		const [cold, warm] = readings
+		const full = requireValue(cold, 'the cold prefill')
+		const part = requireValue(warm, 'the warm prefill')
+		expect(part.states).toHaveLength(sequence.length - 3)
+		expect(
+			part.states.map((row, index) =>
+				matchesBits(row, requireValue(full.states[index + 3], 'the cold row')),
+			),
+		).toStrictEqual([true, true, true])
+		expect(matchesBits(part.logits, full.logits)).toBe(true)
+		// The rows the caches held are not in the warm result: its first state is row 3's, not row 0's.
+		expect(
+			matchesBits(
+				requireValue(part.states[0], 'the first warm row'),
+				requireValue(full.states[0], 'the first cold row'),
+			),
+		).toBe(false)
 	})
 })
