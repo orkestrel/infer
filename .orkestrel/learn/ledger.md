@@ -47,5 +47,6 @@
 | 2026-11-29 | User: add section retraining to step 4, beside adapters ("proceed as recommended") | `user` | `plan.md` § Sequence, step 4; train `ROADMAP.md` item 2 |
 | 2026-11-29 | `s1-sets`, brief 4: Ollama's recording of the sealed supplement, and its two floors | `builder` (Sonnet 5.5) | running |
 | 2026-11-29 | `s1-agree4b`, brief 3: the 4B miss's diagnostic, the replacement control unrun, and the test correction, to `CONTROL-READY` | `builder` (Sonnet 5.5) | running |
-| 2026-11-29 | `s1-read`, brief 2: the narrowed render reading to `RENDERS-READY`, the draft test, and the replies label; the draft test 8 of 8 and the replies test 5 of 5, the renders reading committed unrun | `builder` (Sonnet 5.5) | this commit |
+| 2026-11-29 | `s1-read`, brief 2: the narrowed render reading to `RENDERS-READY`, the draft test, and the replies label; the draft test 8 of 8 and the replies test 5 of 5, the renders reading committed unrun | `builder` (Sonnet 5.5) | `489212d` |
 | 2026-11-29 | `s1-pen`: the penalty's yield probe and a new sealed penalty set | `builder` (Sonnet 5.5) | running |
+| 2026-11-29 | Claim 3 read after its commit: 5 of 5, the 45 main rows byte equal, the 3 excluded rows equal with the one segment removed, reserve rows `renders-039`, `-042`, `-045` byte equal on their first read, the control failing | Orchestrator, rerun by the close's verifier | `tmp/units/s1-renders.jsonl` |
