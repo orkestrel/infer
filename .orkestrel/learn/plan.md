@@ -49,6 +49,7 @@ Step 2's open questions:
 - **The launch switch's home:** `--force_high_performance_gpu` gives Playwright's Chromium the NVIDIA card (`research/step2-probes/README.md`); `s2-harness` rules whether learn's own config carries it or `configs/browsers.ts` needs a scaffold change.
 - **The device kernel's speed:** the first `Q8_0` kernel trailed the 15 WebAssembly workers; `s2-unpack`'s brief 2 reads a faster one before `s2-wgsl` builds.
 
+- **Speed cases run alone** (2026-11-29): the generation speed suite's strict cases failed on first-token time in ordinary heavy tickets after `s2-forward`'s fold (187.4 and 466.1 ms against 133.1 and 359.9 recorded), the trees before and after the fold read level interleaved in one process (first token 0.972, inside a same-against-same spread of 0.662 to 1.561), and both cases passed as `--solo` tickets (138.3 and 367.2 ms). So a speed case in any gate runs `--solo`, the peers told, and `s2-harness` reads first-token time with more runs or a floor fixed from its spread.
 - **A timing flake to fix in step 2:** `tests/src/core/drafters/Drafter.test.ts` has a case at about 4.3 s of its 5 s timeout (noted in step 1); under the lane's load it timed out once in `s2-forward`'s `src:core` ticket (journal `tmp/units/s2-forward-10`), then passed alone and in the rerun (1,595 of 1,595). The unit that next owns `src/core/drafters/` or its test gives the case a timeout fixed from its measured time, or a smaller fixture.
 
 Step 1's questions, all answered:
