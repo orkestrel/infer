@@ -46,3 +46,6 @@
 | 2026-11-29 | User: mixture of experts after publication, in the plans; the two small step 4 pieces; weight edits from local means for the base, a consumer free with its own copy | `user` | learn `ROADMAP.md` item 21; train items 2, 11 to 13; `plan.md`; `tenets.md` |
 | 2026-11-29 | User: add section retraining to step 4, beside adapters ("proceed as recommended") | `user` | `plan.md` § Sequence, step 4; train `ROADMAP.md` item 2 |
 | 2026-11-29 | `s1-sets`, brief 4: Ollama's recording of the sealed supplement, and its two floors | `builder` (Sonnet 5.5) | running |
+| 2026-11-29 | `s1-agree4b`, brief 3: the 4B miss's diagnostic, the replacement control unrun, and the test correction, to `CONTROL-READY` | `builder` (Sonnet 5.5) | running |
+| 2026-11-29 | `s1-read`, brief 2: the narrowed render reading to `RENDERS-READY`, the draft test, and the replies label | `builder` (Sonnet 5.5) | running |
+| 2026-11-29 | `s1-pen`: the penalty's yield probe and a new sealed penalty set | `builder` (Sonnet 5.5) | running |
