@@ -52,6 +52,8 @@ import { createServer } from 'node:net'
 import { join } from 'node:path'
 import * as learn from '@src/core'
 import {
+	STUDY_QWEN4B_QUESTIONS,
+	STUDY_QWEN4B_UNICODE,
 	STUDY_QWEN_QUESTIONS,
 	STUDY_QWEN_TEMPLATE,
 	STUDY_QWEN_UNICODE,
@@ -436,6 +438,91 @@ export function buildStudyQwenDraw(
 		authored: { unicode: STUDY_QWEN_UNICODE, questions: STUDY_QWEN_QUESTIONS },
 		exclude,
 		naming: STUDY_QWEN_NAMING,
+		consumer: false,
+		subset: STUDY_SEALED_SUBSET,
+	}
+}
+
+/** Holds the seed the `qwen3.5:4b-q4_K_M` set was drawn under, the date it was sealed. */
+export const STUDY_QWEN4B_SEED = 20_261_128
+
+/**
+ * Holds each input class's share of the `qwen4b` set's one mixed stratum: its main and reserve
+ * prompts, 30 main and 10 reserve in all. Two priced trials on the file read 44 decisive positions
+ * of 64, 22 a prompt (2026-11-28), so the main alone reaches the floor of 384 decisive positions at
+ * 12.8 a prompt and the whole stratum at 9.6. The digits class stops at 4 prompts, so its draw never
+ * reaches the digits rule's decimal form, which has 9 prompts, most of them held by preceding sets.
+ */
+export const STUDY_QWEN4B_SIZES: Readonly<Record<StudyAgreementStratumName, StudyAgreementSize>> =
+	Object.freeze({
+		prose: { main: 5, reserve: 1 },
+		code: { main: 4, reserve: 2 },
+		digits: { main: 3, reserve: 1 },
+		unicode: { main: 5, reserve: 2 },
+		chat: { main: 4, reserve: 2 },
+		whitespace: { main: 5, reserve: 1 },
+		long: { main: 4, reserve: 1 },
+	})
+
+/** Holds the `qwen4b` set's scenario prefix and study directory. */
+export const STUDY_QWEN4B_NAMING: StudyAgreementNaming = Object.freeze({
+	prefix: 'qwen4b',
+	directory: 'qwen4b',
+})
+
+/**
+ * Holds the Ollama file the `qwen4b` set is recorded on: its profile, the model its dedicated store
+ * serves, the blob's SHA-256, which is the model layer Ollama's store holds for
+ * `qwen3.5:4b-q4_K_M`, and the model's inventory digest the dedicated store creates from that blob.
+ */
+export const STUDY_QWEN4B_FILE = Object.freeze({
+	profile: 'qwen4b',
+	model: 'sealed-qwen3.5:4b-q4_K_M',
+	blob: 'a9d0a3e1d8c91732a3812becd31f8d4a8ff57414903f226306069f0437e2ac50',
+	inventory: 'a8edc0cbbad0e52df2e5a0f221176c7d1adbd09715adee76ebdadaf4699b13c3',
+})
+
+/**
+ * Holds the tensor the exponent flip plants its fault in on the 4B file: the beta projection of the
+ * first delta block, whose sigmoid is that block's write gate. The file's `Q8_0` matrices, the only
+ * ones the planter reads there, are the delta blocks' alpha and beta projections.
+ */
+export const STUDY_QWEN4B_TENSOR = 'blk.0.ssm_beta.weight'
+
+/**
+ * Holds the `qwen4b` set's seal: Study's fixtures digest and rubric digest of the `qwen4b`
+ * declaration, and learn's `computeStudySetDigest` over its scenario files and rubric.
+ */
+export const STUDY_QWEN4B_SEALS: Readonly<Record<string, string>> = Object.freeze({
+	fixtures: '861fe053472bc0da8d3c7b909f9db60ba07e625d270f917b8af0bbc0f131e7bd',
+	rubric: '90669f66afc6c453b81c1d830357eeb377b4d837930d515c0b87b90742c13f05',
+	files: '4096e80dd461c36c7b458faf7f17e91699abeb152f136b7214368befcab4aa3d',
+})
+
+/**
+ * Builds the `qwen4b` set's draw: its seed, each class's size, its authored lists, naming, control
+ * subset, and no consumer conversations, over a `qwen35` file's tokenizer and the template
+ * `STUDY_QWEN_TEMPLATE`.
+ * @param metadata - The metadata of the file's header, whose tokenizer counts.
+ * @param guides - The guides the draw reads.
+ * @param exclude - The prompts no pool may hold, those of every preceding set.
+ * @returns The draw.
+ */
+export function buildStudyQwen4bDraw(
+	metadata: learn.GGUFHeader['metadata'],
+	guides: readonly StudyGuide[],
+	exclude: readonly string[],
+): StudyAgreementDraw {
+	return {
+		random: seededRandom(STUDY_QWEN4B_SEED),
+		guides,
+		tokenizer: learn.createTokenizer(metadata),
+		template: learn.createChatTemplate({ source: STUDY_QWEN_TEMPLATE }),
+		size: STUDY_QWEN4B_SIZES.prose,
+		sizes: STUDY_QWEN4B_SIZES,
+		authored: { unicode: STUDY_QWEN4B_UNICODE, questions: STUDY_QWEN4B_QUESTIONS },
+		exclude,
+		naming: STUDY_QWEN4B_NAMING,
 		consumer: false,
 		subset: STUDY_SEALED_SUBSET,
 	}

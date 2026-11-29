@@ -1,0 +1,15 @@
+{
+	"id": "qwen4b-022",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "<|im_start|>system\nYou are a concise assistant. Answer in one or two sentences.<|im_end|>\n<|im_start|>user\nWhat is a metaphor? Give one example.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

@@ -1,0 +1,15 @@
+{
+	"id": "qwen4b-031",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The levels are exactly those, positional, and never a graph: this is not a general DAG engine, and it trades arbitrary dependency edges for a fixed, deterministic shape. It writes none of its own concurrency, retry, or abort machinery either — it reuses what already ships."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

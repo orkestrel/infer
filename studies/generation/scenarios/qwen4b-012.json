@@ -1,0 +1,15 @@
+{
+	"id": "qwen4b-012",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Name                        | Kind     | Signature                                                                         | Summary                                                                                     |\n| --------------------------- | -------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |\n| `isDefinitionMetadata`      | const    | `import(\"@orkestrel/contract\").Guard<Record<string, unknown>>`                    | Determines whether a value is a definition's `metadata`: a record of JSON values.           |\n| `isEligibility`             | const    | `import(\"@orkestrel/contract\").Guard<\"eligible\" \\| \"ineligible\" \\| \"referral\">`   | Determines whether a value is an `Eligibility` literal.                                     |\n| `isQualificationEffect`     | const    | `import(\"@orkestrel/contract\").Guard<\"condition\" \\| \"referral\" \\| \"restriction\">` | Determines whether a value is a `QualificationEffect` literal.                              |\n| `isEligibilityRecord`       | function | `(value: unknown) => value is Readonly<Record<string, Eligibility>>`              | Determines whether a value is an open string-keyed record of `Eligibility` values.          |\n| `isPremise`                 | function | `(value: unknown) => value is Premise`                                            | Determines whether a value is an open result-side `Premise`.                                |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

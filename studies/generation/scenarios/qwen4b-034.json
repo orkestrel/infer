@@ -1,0 +1,15 @@
+{
+	"id": "qwen4b-034",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "|                       | MRTR `resultType: 'input_required'`                           | `MCPTaskStatus` `'input_required'`                  |\n| --------------------- | ------------------------------------------------------------- | --------------------------------------------------- |\n| Who owns it           | MCP, through `MCPServerOptions.input`                         | the consumer's store                                |\n| What is suspended     | one live request                                              | one durable task                                    |\n| Where the state lives | the sealed opaque `requestState` MCP mints                    | wherever the store keeps it                         |\n| How it resumes        | a new `tools/call` carrying `requestState` + `inputResponses` | `tasks/update` carrying `taskId` + `inputResponses` |\n| Guard                 | `isMCPInputResult`                                            | `isMCPTaskStatus` / `isMCPTaskDetail`               |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

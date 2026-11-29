@@ -1,0 +1,15 @@
+{
+	"id": "qwen4b-037",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createCaptureRunner } from '@orkestrel/capture/server'\n\nconst runner = createCaptureRunner({\n\tcommand: 'journey',\n\troot: process.cwd(),\n\tconfig: 'configs/app/vite.journey.config.ts',\n\trequests: 'tmp/units',\n\targv: ['pages:mail', '--variant', 'light-390'],\n})\nconst exit = await runner.execute() // 0 when every stage passed and work ran"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

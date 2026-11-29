@@ -1,0 +1,15 @@
+{
+	"id": "qwen4b-007",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "const answer = await server.dispatch({\n\tjsonrpc: '2.0',\n\tmethod: 'tools/list',\n\tid: 1,\n\tparams: {\n\t\t_meta: {\n\t\t\t'io.modelcontextprotocol/protocolVersion': '2026-07-28',\n\t\t\t'io.modelcontextprotocol/clientCapabilities': {},\n\t\t},\n\t},\n})\n// a request answers a response or a held-open stream, never `undefined`:\nif (!(Symbol.asyncIterator in answer)) answer.result // { tools: [ … ] }\n\nconst notification = await server.dispatch({ jsonrpc: '2.0', method: 'notifications/initialized' })\nnotification // undefined — the notification overload resolves nothing else"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

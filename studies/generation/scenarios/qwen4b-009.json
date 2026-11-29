@@ -1,0 +1,15 @@
+{
+	"id": "qwen4b-009",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Lab sheet 🧪: sample A reads 4.2 µg/mL ± 0.3, sample B ≈ 7.9 µg/mL, Δ = 3.7, and the ratio B∶A rounds to"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

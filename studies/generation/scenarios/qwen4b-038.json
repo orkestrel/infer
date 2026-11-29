@@ -1,0 +1,15 @@
+{
+	"id": "qwen4b-038",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "A window does not end on a heading while more page rows follow it. If the last fitting row is a heading, the window ends before it and the next read opens at that heading. The partial-view line and footer both reflect this boundary. A one-row window and a window reaching the page's end keep their heading."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

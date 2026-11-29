@@ -1,0 +1,15 @@
+{
+	"id": "qwen4b-035",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Run | Call to receipt | Spawn to receipt |\n| --- | --------------- | ---------------- |\n| 1   | 43.389 s        | 50.829 s         |\n| 2   | 45.011 s        | 52.119 s         |\n| 3   | 46.209 s        | 54.148 s         |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

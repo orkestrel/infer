@@ -1,0 +1,88 @@
+{
+	"name": "qwen4b",
+	"agent": "dist/src/core/index.js",
+	"subject": "dist/src/core/index.js",
+	"roots": [
+		".",
+		"node_modules/@orkestrel/agent",
+		"node_modules/@orkestrel/ollama",
+		"node_modules/@orkestrel/study",
+		"node_modules/@orkestrel/abort",
+		"node_modules/@orkestrel/budget",
+		"node_modules/@orkestrel/codec",
+		"node_modules/@orkestrel/contract",
+		"node_modules/@orkestrel/database",
+		"node_modules/@orkestrel/emitter",
+		"node_modules/@orkestrel/process",
+		"node_modules/@orkestrel/queue",
+		"node_modules/@orkestrel/timeout",
+		"node_modules/@orkestrel/tool",
+		"node_modules/@orkestrel/workflow",
+		"node_modules/@orkestrel/workspace",
+		"node_modules/@orkestrel/ndjson",
+		"node_modules/@orkestrel/indexeddb",
+		"node_modules/@orkestrel/sqlite"
+	],
+	"provider": {
+		"entry": "node_modules/@orkestrel/ollama/dist/src/core/index.js",
+		"url": "http://127.0.0.1:11451",
+		"model": "sealed-qwen3.5:4b-q4_K_M",
+		"digest": {
+			"model": "a8edc0cbbad0e52df2e5a0f221176c7d1adbd09715adee76ebdadaf4699b13c3"
+		}
+	},
+	"room": {
+		"context": 2048,
+		"output": 64,
+		"safety": 16,
+		"think": false
+	},
+	"settings": {
+		"store": "tmp/studies/qwen4b-store",
+		"digest": "a9d0a3e1d8c91732a3812becd31f8d4a8ff57414903f226306069f0437e2ac50",
+		"limit": 2048,
+		"predict": 32,
+		"reply": 64,
+		"flip": {
+			"tensor": "output_norm.weight",
+			"element": 25,
+			"bit": 26
+		},
+		"metadata": {
+			"calls": 64,
+			"bytes": 67108864,
+			"duration": 600000
+		}
+	},
+	"bounds": {
+		"request": {
+			"duration": 600000,
+			"calls": 1,
+			"tokens": 2032,
+			"bytes": 16777216
+		},
+		"goal": {
+			"duration": 1800000,
+			"calls": 64,
+			"tokens": 65536,
+			"bytes": 268435456
+		},
+		"trial": {
+			"duration": 3600000,
+			"calls": 256,
+			"tokens": 262144,
+			"bytes": 1073741824
+		},
+		"series": {
+			"duration": 86400000,
+			"calls": 1048576,
+			"tokens": 1073741824,
+			"bytes": 1099511627776
+		}
+	},
+	"record": {
+		"duration": 3600000,
+		"calls": 64,
+		"bytes": 268435456
+	}
+}

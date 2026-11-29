@@ -1,0 +1,15 @@
+{
+	"id": "qwen4b-010",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The dominant use of the scheduler: a long-running loop that periodically hands the host control so it stays responsive, checking an abort signal each pass."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

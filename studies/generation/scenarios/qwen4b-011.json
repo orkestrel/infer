@@ -1,0 +1,15 @@
+{
+	"id": "qwen4b-011",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Au marché aux puces de Saint-Ouen, les brocanteurs étalent des théières ébréchées et des disques rayés, tandis que les curieux hésitent entre"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

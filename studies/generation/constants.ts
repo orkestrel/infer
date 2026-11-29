@@ -483,6 +483,27 @@ export const STUDY_QWEN_UNICODE: readonly string[] = Object.freeze([
 	'Flight board ✈: LH 442 → Boston ⏱ 14:05, AF 006 → New York ⏱ 14:20 ⚠ delayed, KL 611 → Chicago ⏱ 15:10, and gate B7 now',
 ])
 
+/** Holds the `qwen4b` set's authored user questions, none among `STUDY_AGREEMENT_QUESTIONS`, `STUDY_SEALED_QUESTIONS`, or `STUDY_QWEN_QUESTIONS`. */
+export const STUDY_QWEN4B_QUESTIONS: readonly string[] = Object.freeze([
+	'How do I keep cut flowers fresh for longer?',
+	'What is a metaphor? Give one example.',
+	'Name three birds that cannot fly.',
+	'How does a thermometer measure temperature?',
+	'What should I check before buying a used bicycle?',
+	'Why does ice float on water?',
+])
+
+/** Holds the `qwen4b` set's authored non-ASCII prompts: multilingual text and symbols cut mid-sentence, none among `STUDY_AGREEMENT_UNICODE`, `STUDY_SEALED_UNICODE`, or `STUDY_QWEN_UNICODE`. */
+export const STUDY_QWEN4B_UNICODE: readonly string[] = Object.freeze([
+	'Au marché aux puces de Saint-Ouen, les brocanteurs étalent des théières ébréchées et des disques rayés, tandis que les curieux hésitent entre',
+	'金沢の兼六園では、冬になると雪の重みから松の枝を守るために縄を張る雪吊りが行われ、その風景を撮ろうと',
+	'杭州西湖边的柳树刚抽出嫩芽，划船的老人一边摇桨一边讲起白娘子的传说，游客们听得入了神，连',
+	'전주 한옥마을을 걷다 보면 기와지붕 아래에서 전통차를 파는 찻집들이 줄지어 있고, 주말에는 한복을 입은 방문객들이',
+	'في صباح يوم الجمعة تفتح أسواق عمّان القديمة أبوابها، فيعلو صوت الباعة وهم يعرضون الزعتر والزيتون، ويتوقف المارة ليتذوقوا',
+	'На Камчатке туман часто скрывает вулканы до самого полудня, и проводники советуют туристам не спешить с восхождением, пока',
+	'Lab sheet 🧪: sample A reads 4.2 µg/mL ± 0.3, sample B ≈ 7.9 µg/mL, Δ = 3.7, and the ratio B∶A rounds to',
+])
+
 /** Holds the consumer read's authored three-turn conversations, in five strata. */
 export const STUDY_CONSUMER_CONVERSATIONS: readonly StudyConsumerConversation[] = Object.freeze([
 	{

@@ -1,0 +1,15 @@
+{
+	"id": "qwen4b-024",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import { createWorkflow } from '@orkestrel/workflow'\n\nconst workflow = createWorkflow(definition)\nconst phase = workflow.phase('optional-step')\nconst task = phase?.task('probe')\n\ntask?.skip() // leaf → 'skipped'; emits `skip` — never run, distinct from a stop\ntask?.stop() // leaf → 'stopped'; emits `stop` — ended early (guarded: only from a live status)\n\nphase?.skip() // force the whole phase 'skipped' — an override, survives a snapshot\nphase?.stop() // force the whole phase 'stopped'; emits `stop`\n\nworkflow.skip() // force the whole workflow 'skipped' — overrides the derived status\nworkflow.stop() // force the whole workflow 'stopped'; emits `stop`"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

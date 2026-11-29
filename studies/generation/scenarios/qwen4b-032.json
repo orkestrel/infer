@@ -1,0 +1,15 @@
+{
+	"id": "qwen4b-032",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import {\n\tDEFAULT_BRIEF_TURNS,\n\tGATE_ID,\n\tINTERPRETATION_MEMBERS,\n\tOUTPUT_FORMATS,\n\tRISK_SEVERITIES,\n\tTASK_DOMAINS,\n\tTASK_OPERATIONS,\n} from '@orkestrel/brief'\n\nTASK_OPERATIONS.length // 12\nTASK_DOMAINS // ['code', 'writing', 'research', 'analysis', 'design', 'data', 'ops', 'other']\nOUTPUT_FORMATS // ['markdown', 'json', 'code', 'diff', 'prose']\nRISK_SEVERITIES // ['low', 'medium', 'high']\nDEFAULT_BRIEF_TURNS // 16\nGATE_ID // 'gate'\nINTERPRETATION_MEMBERS.includes('subject') // true — the optional members are captured too"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

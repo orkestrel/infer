@@ -1,0 +1,15 @@
+{
+	"id": "qwen4b-025",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "10 x 6 = 60\n10 x 7 = 70\n10 x 8 = 80\n10 x 9 = 90\n10 x 10 ="
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

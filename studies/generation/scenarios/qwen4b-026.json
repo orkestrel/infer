@@ -1,0 +1,15 @@
+{
+	"id": "qwen4b-026",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import type { Duplex } from 'node:stream'\nimport { createServer } from '@orkestrel/server'\nimport { createDispatcher } from '@orkestrel/router'\n\nconst live = new Set<Duplex>()\nconst server = createServer({ dispatcher: createDispatcher(), state: () => ({}) })\nserver.upgrade((_request, socket) => {\n\tsocket.write('HTTP/1.1 101 Switching Protocols\\r\\n\\r\\n')\n\tlive.add(socket)\n\treturn true\n})\nserver.emitter.on('stop', () => {\n\tfor (const socket of live) socket.end() // your protocol's clean goodbye\n})"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

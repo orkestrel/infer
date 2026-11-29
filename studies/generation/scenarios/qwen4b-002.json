@@ -1,0 +1,15 @@
+{
+	"id": "qwen4b-002",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "| Reading    | Sources, freshest first                                                                                                                       |\n| ---------- | --------------------------------------------------------------------------------------------------------------------------------------------- |\n| Membership | Every candidate, then the registry's organization list through `Upstream.catalog`, or the data root's catalog table when that read fails      |\n| Claims     | The candidate's working tree, then the owner's guide on `main` through `Upstream.fetch`, then the data root's `guides/<owner>.md`             |\n| Record     | A `--from` root's `manifest.json` or `host.json`, then scaffold's `host.json` on `main` through `Upstream.inventory`, then the bundled record |"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

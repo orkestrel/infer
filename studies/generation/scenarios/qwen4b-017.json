@@ -1,0 +1,15 @@
+{
+	"id": "qwen4b-017",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Every command removes its invocation's run directory on a usage refusal (exit 64). A failure with exit 1 after discovery retains that directory and its logs as evidence."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

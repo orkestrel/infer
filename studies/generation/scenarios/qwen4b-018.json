@@ -1,0 +1,15 @@
+{
+	"id": "qwen4b-018",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "Compute: 603 + 216 = 819\nCompute: 224 + 976 ="
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

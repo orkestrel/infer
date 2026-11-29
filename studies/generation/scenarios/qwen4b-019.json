@@ -1,0 +1,15 @@
+{
+	"id": "qwen4b-019",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The fault shape builds lazily and is reused. Its inferred values are assignable to the audit-fault type, with discriminator hints coupled more narrowly than that type's independent optional fields. Fault guards refuse non-finite limits, counts, and numeric discriminator hints."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

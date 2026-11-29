@@ -1,0 +1,15 @@
+{
+	"id": "qwen4b-036",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "import {\n\tassertProgramDefinition,\n\tassertProgramSubject,\n\tdecideEligibility,\n\thasProgramKey,\n\tselectProgramLines,\n} from '@orkestrel/program'\n\nhasProgramKey({ id: 'r1' }) // false\nhasProgramKey({ id: 'r1', aggregate: {} }) // true\nassertProgramSubject({ id: 'r1' }) // narrows to Subject; throws ProgramError('RESERVED') on a reserved key\nassertProgramDefinition(definition) // throws ProgramError('MISSING' | 'DUPLICATE') at construction, regardless of options.validate\nselectProgramLines(lines, { wind: 'ineligible' }) // every line except the 'wind' line\ndecideEligibility('eligible') // 'approved'"
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}

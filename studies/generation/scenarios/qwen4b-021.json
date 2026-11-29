@@ -1,0 +1,15 @@
+{
+	"id": "qwen4b-021",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"prompt": "The paging wave changes these exports and behaviors; under the no-shim law, each consumer changes in the release that adopts it. A name in this section that the package no longer exports is written plain, without code formatting."
+			}
+		},
+		{
+			"id": "learn",
+			"input": {}
+		}
+	]
+}
