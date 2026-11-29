@@ -40,34 +40,45 @@ The first chunk's debrief (`.orkestrel/debrief.md`, D67–D97) carries these in.
 
 ## Sequence
 
-The road from today to a finished, publishable pair, in the ruled order (`tenets.md`, "The finished pair"), from the consultation `cpl-fable` (Fable 5.2, 2026-11-28). Each chunk runs serially, because the run lane, not the writers, is the limit; only an item's read-only design round runs beside the prior chunk's audit. The days are estimates. Items 5 and train 2 have no design yet, and the widest unknowns are the WebGPU kernels and the backward pass through Qwen3.5's recurrent blocks. Remove a chunk when it closes.
+The road from today to a finished, publishable pair that works well, in the ruled order (`tenets.md`, "The finished pair"). The user corrected the first version of this plan on 2026-11-28: "I think your estimates are way off, I want you to be more focused and provide more realistic estimates and making sure that we properly plan so we can get a works well first packages. I can understand the work in total taking a day or two but not each item." Remove an item's row when it closes.
 
-| # | Chunk | Package | Days | First unit | Closes on |
-| --- | --- | --- | --- | --- | --- |
-| 1 | Item 4's second chunk: § Carried from the first chunk as one unit; 2B, then 4B, against Ollama on one sealed set; train's re-pin; the headroom reading, run on chunk 5's sealed set as its baseline | learn, train | 1.5 | the carried units, beside one timed trial on each file before the seal | `ROADMAP.md` item 4 |
-| 2 | Item 5, server: a pool of backbones, byte-range serving, the CPU bar against Ollama, and the latency bar's spread over repeated solo runs. On a miss, one tuning unit (item 9 and the relaxed recurrence kernel); on a second, the user | learn | 1 | the first speed reading against Ollama's CPU daemon | item 5's CPU bar |
-| 3 | Item 5, browser: the page harness, the IndexedDB copy, progress events, WGSL kernels for both families, a real compressed file generating in Chromium | learn | 2 | a page probe reading the WebGPU adapter Playwright's Chromium gets on this host, and whether it is a software fallback | item 5's GPU bar |
-| 4 | Item 5, together: a page loads a model from the server and runs it, or hands whole requests to the server; train item 1 closes on its gates at that pin | learn, train | 1 | the hand-off contract | item 5; train item 1 |
-| 5 | Train item 2's data: the sealed generated-record set, the unadapted models' readings on it, the row sources (recorded conversations built from generated records), and a row `group` for folds, in train's `studies/`, promoted from `research/train-reading/` with `reason`, `interpret`, and `study` as development dependencies | train | 1 | promote the seal script | the sealed test train item 2 reads |
-| 6 | The backward pass in TypeScript, LoRA adapters, and checkpoints, on the Llama family | train | 1.5 | a finite-difference gradient check on the tiny fixture | train item 2's first bullet |
-| 7 | The WebAssembly backward kernels on workers, the fit, and the sealed read on SmolLM2-135M | train | 1.5 | a kernel equal to the reference | train item 2's improvement read |
-| 8 | The adapter files: the GGUF LoRA writer, learn's loader (item 6), an Ollama load, PEFT safetensors both ways, and full weights as safetensors | train, learn | 1.5 | the writer and loader on the tiny base | train item 2's file bullets; item 6 |
-| 9 | Qwen3.5's backward and adapters, a short run and a load proof; train item 2 and learn item 6 close | train, learn | 1.5 | a gradient check on the tiny hybrid fixture; the fallback is adapters on the last attention block alone, with the user told | train item 2; item 6 |
-| 10 | Train item 3: fine-tuning in the browser on WebGPU | train | 2 | the GPU gradient against the TypeScript reference on the tiny fixture, which sets the tolerance | train item 3 |
-| 11 | Item 7, chat formats: thinking and tool calls | learn | 1 | record Ollama's renders | item 7's formats |
-| 12 | Item 7, vision: the projector blob and image input | learn | 2 | read the 0.8B projector's tensors, and Ollama's reply to one image that needs no resize | item 7 |
-| 13 | The release visit: registry pins in both repositories, the fresh-clone release chain (D45), the packed tarballs running a decision, a generation, and an adapter fit in a scratch consumer, the held debrief rows adopted, each research file a later item cites carried to a root home, and the publication on the user's word | learn, train | 1 | read which versions the registry has held under both names | publication |
+**The measured pace.** The estimates are hours of running time, read from the commit times of the last two items:
+- Item 3 ran from 06:52 to its close at 16:32 on 2026-11-22, about 10 hours, design and audit included.
+- Item 4's first chunk, a new architecture, built from its accepted design (15:59 on 2026-11-25) to its sealed agreement (00:38) in about 9 hours, 1.8 of them Ollama's recording.
+- Its audit, repair, and re-audit took about 4 more hours. Its close and debrief took 3, mostly waiting on the user's ruling and two long test files.
 
-That is about 19 working days, between 17 and 22. Chunks 6 to 9 and 11 to 12 assume the user's answers in § Open decisions; `ROADMAP.md` changes with those answers, together with the moves in § Deferred marked "after completion".
+**How each item runs.**
+- One brief per item, with its units joined and disjoint writers in parallel.
+- One small sealed read against Ollama where the item claims agreement.
+- Fable reviews the next item's short design beside the current item's build.
+- Each item's independent audit (`tenets.md`, "Close each item with an independent audit") runs beside the next item's build, and its fixes land with that build.
+- One debrief covers the whole run, beside the release.
+- The ceremony that ran in series at item 4's first chunk now runs beside the build, so it adds little waiting.
+
+| # | Item | Works well first | Hours | Riskiest step |
+| --- | --- | --- | --- | --- |
+| 1 | Learn item 4, the rest | § Carried from the first chunk as one unit. The 2B and 4B `q4_K_M` files against Ollama on one sealed set of about 30 prompts with 10 in reserve, for one floor of 384 decisive positions. Train re-pins. | 3 | Ollama's recording, about 34 minutes for 2B and 70 for 4B (Fable's scaling, unmeasured), run while the carried units are written |
+| 2 | Learn item 5 | Server: a pool of backbones through `@orkestrel/pool`, and model files served by byte range. Browser: WGSL matrix kernels for the formats learn reads on both families, equal to the CPU path within a stated tolerance, the file cached through `@orkestrel/indexeddb`, progress through `@orkestrel/emitter`, and a real compressed file generating in Chromium. Together: a page loads the server's file and runs it, or hands the request to the server. The CPU speed against Ollama, the GPU against the CPU, and the 450 ms judge call are read and reported. Train item 1 closes. | 6 to 8 | Playwright's Chromium may get a software WebGPU adapter on this host: the GPU path is then proven correct, but its speed can't be read here |
+| 3 | Train item 2 with learn item 6 | The sealed generated-record test, with the unadapted models read on it as the headroom reading. A TypeScript backward pass and LoRA adapters on SmolLM2-135M's projections, checked against finite differences, with checkpoints. The backward multiply in WebAssembly on workers. A fit that beats the unadapted model on the sealed test. The GGUF LoRA file, which learn and Ollama load. PEFT safetensors both ways, and merged weights as safetensors. Rows read from recorded conversations built from generated records. Qwen3.5 adapters on the layers after its last recurrent layer, a short run and a load proof. | 8 to 10 | Whether Ollama loads a LoRA file on the `qwen35` architecture |
+| 4 | Train item 3 | The same fit in Chromium with WGSL backward multiplies, matching the server run on the tiny fixture within a stated tolerance | 2 to 3 | Rests on item 5's kernels |
+| 5 | Learn item 7 | The thinking and tool-call chat formats against Ollama's renders. Image input as decoded pixels through the projector blob's vision encoder, agreeing with Ollama's reply to one image that needs no resize. | 5 to 7 | Matching Ollama's image preprocessing exactly |
+| 6 | The release visit | The last audit and the run's one debrief, registry pins in both repositories, the fresh-clone release chain (D45), and the packed tarballs running a decision, a generation, and an adapter fit in a scratch consumer. Then the publication, with the user at the keyboard. | 2 to 3 | None known |
+
+That is about 26 to 34 hours of running time: a day and a half to two days if the run lane is free around the clock, as it was for item 4's first chunk. Another session holding the lane, a long Ollama recording, or a wait on the user's word stretches it. The rows assume the user's answers in § Open decisions; `ROADMAP.md` changes with those answers.
 
 ## Open decisions
 
-The user's, each with Fable's recommendation:
+The user's, each with a recommendation:
 
-1. **How item 6 closes.** The provenance ruling leaves no clean rows for the `tev1` comparison until after completion. Recommended: item 6 closes when learn and Ollama both load train's adapter on both families and it beats the unadapted model on a sealed test of generated records; the `tev1` sentence moves after completion, where item 4 already places that read.
-2. **The multi-token-prediction head.** It drafts several tokens a step and only makes generation faster. Recommended: it moves after completion with the other speed work, and item 7 closes on images, thinking, and tool calls, which saves about a day.
-3. **Item 16, the template engine's move into `@orkestrel/template`.** Recommended: it waits until after completion, with train calling learn's exported renderer.
-4. **The held debrief rows (D1–D97).** Recommended: the scaffold session lands them while learn is stopped, so learn adopts them at a chunk boundary rather than at the release.
+1. **How item 6 closes.** The provenance ruling leaves no clean rows for the `tev1` comparison until after completion. Recommended: item 6 closes when learn and Ollama both load train's adapter and it beats the unadapted model on a sealed test of generated records; the `tev1` sentence moves after completion, where item 4 already places that read.
+2. **Item 5's speed bars become readings.** `tenets.md` defers "speed bars, wider model coverage, and hardening … until every item is complete". Recommended: item 5 closes when each host works on its own and together, with each speed read and reported; the bars, the 450 ms bar among them, are held after completion.
+3. **What else moves after completion:**
+   - The multi-token-prediction head, which only makes generation faster.
+   - Qwen3.5's backward pass through its recurrent layers. Its adapters train on the layers after the last recurrent layer until then.
+   - Decoding image files, since learn takes decoded pixels.
+   - Item 16, the template engine's move into `@orkestrel/template`; train calls learn's exported renderer.
+   Recommended: all four.
+4. **The held debrief rows (D1–D97).** Recommended: the scaffold session lands them while learn is stopped, so learn adopts them between items rather than at the release.
 
 ## Stops
 
@@ -107,7 +118,7 @@ Item 3's and item 4's speed and browser deferrals sit on `ROADMAP.md` item 5, th
 ## Practices
 
 Learn's practices from items 2's, 3's, and 4's debriefs, under the user's ranking of the agent session's lane runs first, until scaffold carries them. Every brief restates the ones its unit meets, since children don't read this file (D60).
-- **Sizing:** each item finishes in a day (`tenets.md`, "Works well first, limits later"): the smallest model and tiny fixtures for proofs, real files only where the exit criterion reads them, probes promoted rather than rebuilt, units joined where they only hand off, reviews running beside the next unit. A plan states its working window beside its estimate (D46), and a cut records each claim, bar, and skill step it drops in § Deferred with its trigger (D45), and each capability it drops goes to the user when the user's goal doesn't settle it (D86).
+- **Sizing:** estimate in hours of running time from the commit times of the items before, never in days per chunk (the user, 2026-11-28); the remaining items together are about two days (§ Sequence). Each item works well first (`tenets.md`, "Works well first, limits later"): the smallest model and tiny fixtures for proofs, real files only where the exit criterion reads them, probes promoted rather than rebuilt, units joined where they only hand off, reviews running beside the next unit. A plan states its working window beside its estimate (D46), and a cut records each claim, bar, and skill step it drops in § Deferred with its trigger (D45), and each capability it drops goes to the user when the user's goal doesn't settle it (D86).
 - **Briefs:** every brief starts from scaffold's brief template, names its role charter's path to read in full, and passes `brief.ts --check` before it launches (D43). Its Host and Tools rows name each daemon and port a command reaches, the solo rule with the peers to notify, and refuse network reads and page publication unless granted (D69, D82). A stop order, an added finding, a second pass, or a closure check goes as a numbered successor brief file or a fresh task, never a bare message, and a unit that has returned gets nothing sent (D51, D68).
 - **Writes:** a unit writes a file only through the harness's file-edit tool or a command its brief names, never through a shell redirection, heredoc, `sed -i`, or inline interpreter; no `python`, `python3`, or `py`, not even `--version`; the checkout's `tmp/` is the only scratch folder, whatever folder the harness names (D40).
 - **Guide rows:** a unit that adds or changes an export writes the guide's Surface rows in that unit, and its acceptance runs the guide check (D47). A guide figure comes from committed code over committed data, never from a unit's report (D85).
@@ -126,5 +137,5 @@ Learn's practices from items 2's, 3's, and 4's debriefs, under the user's rankin
   - **Item 4's first chunk closed** at `daeb23f` (tag `item-4-first-chunk-closed`): learn reads and runs Qwen3.5-0.8B's `q8_0` file, agrees with Ollama's next token at all 4,019 decisive positions of a sealed set, and generates through `createAgent`; train trains and reads a head on the hybrid base in Node and Chromium. Its closed plan and ledger are in git at that tag.
   - **Its debrief** is `.orkestrel/debrief.md` D67–D97: `DEBRIEF: OPEN`, its scaffold rows held with items 2's and 3's for the scaffold session, on the user's word.
   - **Learn stops here,** by the user's ruling of 2026-11-26: "Proceed as recommended so we can finish item 4 and then we stop there for now."
-- **2026-11-28.** The user asked to "clean up and prepare for the next item, realign ourselves and the plan according to what we have accomplished so far". The first chunk's four leftover probe folders are gone, the oracle's scripts carried first (`2d6921a`). Fable's plan to completion is § Sequence, and its four questions for the user are § Open decisions.
-- **Next action:** none until the user's word. Then chunk 1: one brief for § Carried from the first chunk, the 2B download and one timed trial on each file beside it, then the chunk's design round.
+- **2026-11-28.** The user asked to "clean up and prepare for the next item, realign ourselves and the plan according to what we have accomplished so far". The first chunk's four leftover probe folders are gone, the oracle's scripts carried first (`2d6921a`). Fable's plan to completion (`cpl-fable`) landed first in days per chunk; the user corrected it the same day, and § Sequence now gives each item in hours from the measured pace, about two days in all. Four questions for the user are § Open decisions.
+- **Next action:** none until the user's word. Then item 1 in § Sequence: one brief for § Carried from the first chunk, written while the 2B file downloads and one timed trial runs on each file before the seal.
