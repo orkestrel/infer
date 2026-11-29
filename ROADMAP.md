@@ -131,3 +131,17 @@ Items 8 onward open on their trigger, not in sequence.
 - **18.** When a second package streams text from token bytes, or draws from logits, move learn's
   text assembly (`buildCompletion`, `computeStopHoldback`, and `isStop`) or its sampler out of learn,
   after `@orkestrel/codec`. A new package for them is the user's call.
+- **19.** On the user's word, after learn and train are published, generate images (the user,
+  2026-11-28: "Image generation would be a separate model family, so it's not in the current plan,
+  but make sure to record that for a future plan"). Qwen3.5's vision tower reads images and writes
+  none, so this is a new model family:
+  - most likely a diffusion model, which refines noise into an image over many steps and decodes it
+    to pixels;
+  - or a model whose image tokens its own decoder turns into pixels.
+
+  Its design round picks the family and a small model that fits one 4 GiB memory, by
+  `.orkestrel/learn/tenets.md`, "Small and fine-tunable". The output is pixels:
+  - written as PNG on both hosts, over the inflate step 1 builds and a deflate beside it;
+  - a page may also hand them to the browser's own encoders for JPEG or WebP.
+
+  No JPEG encoder is needed (the user, 2026-11-28: no npm package for test images).
