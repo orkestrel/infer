@@ -354,7 +354,7 @@ tickets queue one at a time, after step 1's closing gate leaves the lane.
      the same file for Llama, and a cold prefill of the kept tokens for Qwen3.5.
 2. **Only if `s2-adapter` finds a fallback adapter alone:** read claim 4 on another host, or record
    it as unread before publication.
-3. **Only if a CPU bar still misses after the tuning unit:** the user's ruling (`ROADMAP.md`).
+3. **Only if a CPU bar still misses after the tuning unit:** the user's ruling (`ROADMAP.md`). **Ruled** (2026-11-29), after `s2-cpu-speed` missed three: SmolLM2-135M's decode at 3.13 to 3.19 times Ollama stands, recorded; claim 7's 450 ms holds on the graphics path in a page, its CPU reading recorded at 616 ms; claim 6's moon prompt (the draft 1.09 times plain, 25 or 26 of 41 or 42 proposals accepted) goes to a breadth investigation before any remedy, in the user's words "a breadth approach and attack from multiple angles upstream to figure out the issue like we do with recurring issues": `s2-draft-lenses`, three blind lenses on the drafter's wiring, its proposals, and Ollama's own drafting.
 4. **Only if the AVX2 reading favors adoption:** adopting it moves sealed digests.
 
 ## 7. The Orchestrator's reconciliation
