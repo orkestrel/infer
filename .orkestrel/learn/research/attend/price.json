@@ -1,0 +1,16 @@
+{
+	"workers": 15,
+	"parallelism": 16,
+	"pages": 9435,
+	"dimension": 768,
+	"heads": 12,
+	"attend-1200": {
+		"ms": 313.4103,
+		"finite": true
+	},
+	"memory": 704802816,
+	"attend-16320": {
+		"ms": 109808.1058,
+		"finite": true
+	}
+}

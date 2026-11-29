@@ -1,0 +1,441 @@
+{
+	"largest": {
+		"forward": 0.0000870960822679877,
+		"attention": 1.538500867589504e-7,
+		"control": 0.004916310594609706
+	},
+	"readings": [
+		{
+			"name": "narrow",
+			"columns": 2,
+			"rows": 2,
+			"seed": null,
+			"forward": 6.935744253469258e-8,
+			"attention": 1.0148448255938679e-7,
+			"control": 0.0752138219515799
+		},
+		{
+			"name": "narrow",
+			"columns": 2,
+			"rows": 2,
+			"seed": 1,
+			"forward": 1.176064002138944e-7,
+			"attention": 8.715863517955248e-8,
+			"control": 0.12167551991326035
+		},
+		{
+			"name": "narrow",
+			"columns": 2,
+			"rows": 2,
+			"seed": 2,
+			"forward": 5.017489233226536e-8,
+			"attention": 9.04528407606838e-8,
+			"control": 0.08209179124651109
+		},
+		{
+			"name": "narrow",
+			"columns": 2,
+			"rows": 2,
+			"seed": 3,
+			"forward": 5.1461442062803445e-8,
+			"attention": 8.340794340753335e-8,
+			"control": 0.09822243324844172
+		},
+		{
+			"name": "narrow",
+			"columns": 2,
+			"rows": 2,
+			"seed": 5,
+			"forward": 4.755091695400678e-8,
+			"attention": 8.611350697236908e-8,
+			"control": 0.06055479457521216
+		},
+		{
+			"name": "narrow",
+			"columns": 2,
+			"rows": 2,
+			"seed": 7,
+			"forward": 6.935744253469258e-8,
+			"attention": 1.0148448255938679e-7,
+			"control": 0.0752138219515799
+		},
+		{
+			"name": "narrow",
+			"columns": 2,
+			"rows": 2,
+			"seed": 11,
+			"forward": 4.824409617446843e-8,
+			"attention": 1.1088161004690386e-7,
+			"control": 0.025881059859543334
+		},
+		{
+			"name": "narrow",
+			"columns": 2,
+			"rows": 2,
+			"seed": 13,
+			"forward": 0.00003157934767153755,
+			"attention": 1.2101907426610065e-7,
+			"control": 0.05565079840158107
+		},
+		{
+			"name": "narrow",
+			"columns": 3,
+			"rows": 2,
+			"seed": null,
+			"forward": 4.577858706225588e-8,
+			"attention": 1.0228561802213012e-7,
+			"control": 0.031939786164397965
+		},
+		{
+			"name": "narrow",
+			"columns": 3,
+			"rows": 2,
+			"seed": 1,
+			"forward": 0.000005301500262752927,
+			"attention": 9.981936595547903e-8,
+			"control": 0.047386816072128926
+		},
+		{
+			"name": "narrow",
+			"columns": 3,
+			"rows": 2,
+			"seed": 2,
+			"forward": 0.0000870960822679877,
+			"attention": 9.493588249420933e-8,
+			"control": 0.029735199395499096
+		},
+		{
+			"name": "narrow",
+			"columns": 3,
+			"rows": 2,
+			"seed": 3,
+			"forward": 5.6615909912005784e-8,
+			"attention": 1.1631378681071196e-7,
+			"control": 0.02756159408712113
+		},
+		{
+			"name": "narrow",
+			"columns": 3,
+			"rows": 2,
+			"seed": 5,
+			"forward": 0.00002196068482270541,
+			"attention": 1.0361730940647955e-7,
+			"control": 0.04765151673767218
+		},
+		{
+			"name": "narrow",
+			"columns": 3,
+			"rows": 2,
+			"seed": 7,
+			"forward": 4.577858706225588e-8,
+			"attention": 1.0228561802213012e-7,
+			"control": 0.031939786164397965
+		},
+		{
+			"name": "narrow",
+			"columns": 3,
+			"rows": 2,
+			"seed": 11,
+			"forward": 5.827147068165608e-8,
+			"attention": 9.599119746319809e-8,
+			"control": 0.04029685295251403
+		},
+		{
+			"name": "narrow",
+			"columns": 3,
+			"rows": 2,
+			"seed": 13,
+			"forward": 4.90303216418116e-8,
+			"attention": 1.0750992577528693e-7,
+			"control": 0.17288651703303282
+		},
+		{
+			"name": "narrow",
+			"columns": 1,
+			"rows": 3,
+			"seed": null,
+			"forward": 5.7787006950063046e-8,
+			"attention": 7.612306260292205e-8,
+			"control": 0.14661452541309866
+		},
+		{
+			"name": "narrow",
+			"columns": 1,
+			"rows": 3,
+			"seed": 1,
+			"forward": 7.762275683349238e-8,
+			"attention": 6.880749162843709e-8,
+			"control": 0.36571378992676895
+		},
+		{
+			"name": "narrow",
+			"columns": 1,
+			"rows": 3,
+			"seed": 2,
+			"forward": 0.000001074511752061225,
+			"attention": 7.52790500153987e-8,
+			"control": 0.2989595150028077
+		},
+		{
+			"name": "narrow",
+			"columns": 1,
+			"rows": 3,
+			"seed": 3,
+			"forward": 3.669561655924365e-8,
+			"attention": 8.47233420224274e-8,
+			"control": 0.29842169288914344
+		},
+		{
+			"name": "narrow",
+			"columns": 1,
+			"rows": 3,
+			"seed": 5,
+			"forward": 4.839352886734116e-8,
+			"attention": 8.490581502764071e-8,
+			"control": 0.13617980827173892
+		},
+		{
+			"name": "narrow",
+			"columns": 1,
+			"rows": 3,
+			"seed": 7,
+			"forward": 5.7787006950063046e-8,
+			"attention": 7.612306260292205e-8,
+			"control": 0.14661452541309866
+		},
+		{
+			"name": "narrow",
+			"columns": 1,
+			"rows": 3,
+			"seed": 11,
+			"forward": 4.090658410998428e-8,
+			"attention": 8.439095086423788e-8,
+			"control": 0.1453285367560608
+		},
+		{
+			"name": "narrow",
+			"columns": 1,
+			"rows": 3,
+			"seed": 13,
+			"forward": 6.774489582673975e-8,
+			"attention": 8.276136437050746e-8,
+			"control": 0.38233906673228485
+		},
+		{
+			"name": "wide",
+			"columns": 3,
+			"rows": 3,
+			"seed": null,
+			"forward": 0.000005038277899167874,
+			"attention": 1.268434442375121e-7,
+			"control": 0.0714153755127416
+		},
+		{
+			"name": "wide",
+			"columns": 3,
+			"rows": 3,
+			"seed": 1,
+			"forward": 0.00003276359509220984,
+			"attention": 1.3385004491723639e-7,
+			"control": 0.004916310594609706
+		},
+		{
+			"name": "wide",
+			"columns": 3,
+			"rows": 3,
+			"seed": 2,
+			"forward": 6.198426129673699e-8,
+			"attention": 1.4856528055199312e-7,
+			"control": 0.023842342965575747
+		},
+		{
+			"name": "wide",
+			"columns": 3,
+			"rows": 3,
+			"seed": 3,
+			"forward": 0.000038608612966991896,
+			"attention": 1.385791058085288e-7,
+			"control": 0.027971452149633737
+		},
+		{
+			"name": "wide",
+			"columns": 3,
+			"rows": 3,
+			"seed": 5,
+			"forward": 0.000008450471326809515,
+			"attention": 1.4049946423903792e-7,
+			"control": 0.08386186266231867
+		},
+		{
+			"name": "wide",
+			"columns": 3,
+			"rows": 3,
+			"seed": 7,
+			"forward": 0.000005038277899167874,
+			"attention": 1.268434442375121e-7,
+			"control": 0.0714153755127416
+		},
+		{
+			"name": "wide",
+			"columns": 3,
+			"rows": 3,
+			"seed": 11,
+			"forward": 6.63858248860278e-8,
+			"attention": 1.4989858290269082e-7,
+			"control": 0.00528909073791882
+		},
+		{
+			"name": "wide",
+			"columns": 3,
+			"rows": 3,
+			"seed": 13,
+			"forward": 0.0000033827130360172855,
+			"attention": 1.2210444680231506e-7,
+			"control": 0.1932264723767266
+		},
+		{
+			"name": "wide",
+			"columns": 4,
+			"rows": 2,
+			"seed": null,
+			"forward": 0.000006320198947503548,
+			"attention": 1.444953246914123e-7,
+			"control": 0.05554601815031906
+		},
+		{
+			"name": "wide",
+			"columns": 4,
+			"rows": 2,
+			"seed": 1,
+			"forward": 0.000004525029266078093,
+			"attention": 1.3906782020621196e-7,
+			"control": 0.1388062363733656
+		},
+		{
+			"name": "wide",
+			"columns": 4,
+			"rows": 2,
+			"seed": 2,
+			"forward": 5.8890254973709995e-8,
+			"attention": 1.4529722510221393e-7,
+			"control": 0.02258281193755666
+		},
+		{
+			"name": "wide",
+			"columns": 4,
+			"rows": 2,
+			"seed": 3,
+			"forward": 5.50189390519797e-8,
+			"attention": 1.4303150682873229e-7,
+			"control": 0.1222685413992711
+		},
+		{
+			"name": "wide",
+			"columns": 4,
+			"rows": 2,
+			"seed": 5,
+			"forward": 0.000005450482440109831,
+			"attention": 1.2200525154967448e-7,
+			"control": 0.009531368403665313
+		},
+		{
+			"name": "wide",
+			"columns": 4,
+			"rows": 2,
+			"seed": 7,
+			"forward": 0.000006320198947503548,
+			"attention": 1.444953246914123e-7,
+			"control": 0.05554601815031906
+		},
+		{
+			"name": "wide",
+			"columns": 4,
+			"rows": 2,
+			"seed": 11,
+			"forward": 0.0000010359545676484852,
+			"attention": 1.3637499788300566e-7,
+			"control": 0.008028647085283077
+		},
+		{
+			"name": "wide",
+			"columns": 4,
+			"rows": 2,
+			"seed": 13,
+			"forward": 9.537325311515058e-8,
+			"attention": 1.538500867589504e-7,
+			"control": 0.04646328907148247
+		},
+		{
+			"name": "wide",
+			"columns": 2,
+			"rows": 1,
+			"seed": null,
+			"forward": 5.995603465869654e-8,
+			"attention": 6.819175748338647e-8,
+			"control": 0.5356230330218991
+		},
+		{
+			"name": "wide",
+			"columns": 2,
+			"rows": 1,
+			"seed": 1,
+			"forward": 5.493992203822327e-8,
+			"attention": 8.46371724886579e-8,
+			"control": 0.2675659327690951
+		},
+		{
+			"name": "wide",
+			"columns": 2,
+			"rows": 1,
+			"seed": 2,
+			"forward": 5.957936890582248e-8,
+			"attention": 7.487761092821632e-8,
+			"control": 0.5021111789577268
+		},
+		{
+			"name": "wide",
+			"columns": 2,
+			"rows": 1,
+			"seed": 3,
+			"forward": 4.984843499846012e-8,
+			"attention": 6.689445803624429e-8,
+			"control": 0.16051121003130056
+		},
+		{
+			"name": "wide",
+			"columns": 2,
+			"rows": 1,
+			"seed": 5,
+			"forward": 4.7810249477630304e-8,
+			"attention": 8.962531583460859e-8,
+			"control": 0.3113948349103482
+		},
+		{
+			"name": "wide",
+			"columns": 2,
+			"rows": 1,
+			"seed": 7,
+			"forward": 5.995603465869654e-8,
+			"attention": 6.819175748338647e-8,
+			"control": 0.5356230330218991
+		},
+		{
+			"name": "wide",
+			"columns": 2,
+			"rows": 1,
+			"seed": 11,
+			"forward": 5.5919480160855514e-8,
+			"attention": 6.204642071896526e-8,
+			"control": 0.7895559177408902
+		},
+		{
+			"name": "wide",
+			"columns": 2,
+			"rows": 1,
+			"seed": 13,
+			"forward": 7.070328837298607e-8,
+			"attention": 7.607100433754828e-8,
+			"control": 0.46573929964254207
+		}
+	]
+}
