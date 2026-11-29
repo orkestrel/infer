@@ -224,4 +224,35 @@ Learn's practices from items 2's, 3's, and 4's debriefs, under the user's rankin
   - **E read** (`s1-pen`, 2026-11-29): the penalty changed Ollama's choice at 8 of 945 decisive positions in the replay (0.85%), and at 2 of 124 on two priced rows. The control from Ollama needs more than 0.5%, so the yield allows a set.
     - The set `presence` is sealed with 24 main, 12 reserve, and 2 open rows (`research/presence/`). Its rules are the forced reading at the bar and floor, the control from Ollama read and committed before learn answers, and the control under learn without the penalty.
     - Reserve rows join, in order, while the read rows fall short of the floor or the control from Ollama, both counted from Ollama alone. The rate's interval reaches under 0.5%, so the control can stop the reading before learn answers.
+- **Fable's design of the decoder check** (`s1-decode-rule`, 2026-11-29; the consultation whole in `tmp/units/s1-decode-rule-report.md`). Its outcomes are fixed here, before any reading runs.
+  - **The reference:** Ollama's `qwen3.5:4b-bf16` (model layer `bb5b8b130851…`, 8,666,611,968 bytes). The `4b-q8_0` file would test a decoder with itself. Hugging Face's weights need the Qwen3.5 import the user deferred.
+  - **The gate, before any block is read:** every tensor name of the `q4_K_M` file is in the reference; each shared name holds the same dimensions; each of the 177 `F32` tensors equals the reference's within its rounding unit. A failure stops the reading with no verdict on the decoders. Whether Hugging Face's weights then serve is the user's question.
+  - **The rule:** every element sits within half its sub-block's step of the reference, plus the reference's rounding unit. An end-level code may lie past its end. `Q8_0` adds about 0.06 of a step for its scale's rounding. Zero-step sub-blocks are counted apart and must decode to one constant.
+  - **The kernel arm:** for one real row of each quantized tensor, the strict kernel's product equals the product over `widenTensor`'s decode of that row, with the kernel's own quantized activations.
+  - **The control:** four faults planted in memory, each of which must fail in exactly its planted block or tensor: a `Q4_K` nibble swap, a `Q6_K` `ql` nibble swap, bit 14 of one `Q8_0` scale, and the exponent flip in `blk.0.ssm_beta.weight`.
+  - **The rehearsal:** the same rule on SmolLM2-135M-Instruct's three compressed files against its own unquantized weights must read clean, with its planted faults failing. A failure there corrects the rule, never the decoders.
+  - **The decoder outcomes:**
+
+    | Outcome | Reading | Consequence |
+    | --- | --- | --- |
+    | No reading | The gate fails, or a planted fault goes unflagged | A design question |
+    | Clean | The gate and control hold, and no element fails in either arm | The decoder row closes as read |
+    | Fault | The gate and control hold, and whole sub-blocks fail | Each failing tensor is re-read with the reference's axes exchanged; a pass there is a layout difference, otherwise a decoder finding |
+    | Neither | Scattered single failing elements, or anything else | Stop and report |
+
+  - **The miss on Ollama's side:** Ollama is sent the sealed prompt with the recorded tokens before positions 0 to 3 of `qwen4b-012` as raw text, for one token with its log-probabilities, on both files. Learn can't load the reference: widened, it passes one 4 GiB memory.
+    - **The method gate:** on the `q4_K_M` file it reproduces the recorded pick at all four positions within 0.072 nat, with `prompt_eval_count` equal to the prompt's count plus the position. The same request with the forced tokens shifted by one must fail it.
+    - **Turns:** at position 2 the reference picks another token, or its top two sit under 1.0 nat apart, or its newline lies at least 1.0 nat from the `q4_K_M` reading.
+    - **Holds:** the same pick at least 1.0 nat clear, within 1.0 nat of the `q4_K_M` reading.
+  - **Claim 1's consequence:**
+
+    | Decoders | Miss | Claim 1 | `guides/learn.md:1054-1065` |
+    | --- | --- | --- | --- |
+    | No reading | any | Stays open | Not due yet |
+    | Fault | any | Stays open until the repair, its mutation probe, a re-read of the miss in both modes, and the set's reserve rows | Not due if the miss then agrees |
+    | Clean | Turns | Closes at the bar, 640 of 641, with the miss named and classed | Due before publication, in step 2 beside the kernel work |
+    | Clean | Holds | Stays open for one locating unit of at most 2 hours | Due at once, in its narrowest form: the miss position alone |
+
+    The locating unit finds the first block where learn's two modes part at position 2 by more than at position 3, and reads that one multiply against double-precision arithmetic. With no cause named inside its bound, claim 1 closes at the bar, the miss is recorded as an open decisive disagreement, and the rows carry to step 2, before publication.
+  - **The units:** `s1-decode-ref` (the pull, the gate, and the miss on both files, 1 to 1.5 hours plus the pull) and `s1-decode-read` (the rehearsal, both arms over 249 quantized tensors, the control, and the test, 2 to 3 hours), then 0 to 2 hours by the outcome. The Orchestrator's adaptation: `s1-decode-read` writes its rule and runs its rehearsal beside `s1-decode-ref`, and reads the 4B file only after the gate holds.
 - **Next action:** step 1. The carried units run as one unit while one timed trial runs on the 4B file. The absorb round for the chat formats, the multi-token-prediction head, and the vision tower runs beside them, and step 1's design follows it.
