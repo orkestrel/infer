@@ -48,7 +48,7 @@ The scripts added or changed for it, as copied:
 - `generate.test.ts` (changed): `04e999106234ea7f2d350ad00f758c731b7cdec33e1df471e9e157a18ff2b9f7`
 - `record.test.ts` (changed): `60cba5b40e3b2438982698c0fba72bad2c51185725ab999d8bafec14e360fa86`
 
-Each script's SHA-256 as copied:
+Each script's SHA-256 as first copied, for the first seal. The tracked `generate.test.ts` and `record.test.ts` now hold brief 3's versions, digested above:
 
 - `sets.ts`: `4c0e14a201d3ce87a749fbc3a23e50d60921ee9b510c50e3c3b7769050848912`
 - `png.ts`: `dbabdd158ace5ea15fcf33df5e618724efd0eabb3fc34f43cc0831402d1ffacb`
