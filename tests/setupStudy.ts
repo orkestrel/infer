@@ -1844,6 +1844,17 @@ export const STUDY_QWEN35_IMAGE_ROWS: Readonly<Record<StudyQwen35ImagePart, Stud
 		},
 	})
 
+/**
+ * Pins the committed recording of claim 5's alternatives: Ollama's reply to each main chat row's
+ * sealed body with `"top_logprobs":5` added and no other byte changed, one reply a row, recorded on
+ * 2026-11-29 under the ignored `tmp/studies/s1-gen-read/`. Each source names the reply text by its
+ * SHA-256 as `result`, and the request bytes by theirs as `seal`.
+ */
+export const STUDY_QWEN35_ALTERNATIVES_REPLAY: StudyQwen35Pin = Object.freeze({
+	path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'alternatives.json'),
+	digest: '26289b42b88b1cc7659062319a36365fc8d7088fd1f9f3672be53ed0d9108685',
+})
+
 /** Holds the SHA-256 of the projector blob of Ollama's `qwen3.5:0.8b`, which learn's image rows encode with. */
 export const STUDY_QWEN35_PROJECTOR_DIGEST =
 	'5ba2eb9bf28c5b5ff7a705f07bd9269f0f2dbd6cb2b4c46d5f98ed8d15d18883'
@@ -1861,6 +1872,37 @@ export const STUDY_QWEN35_IMAGE_DECISIVE: Readonly<
 > = Object.freeze({
 	images: { main: 640 },
 	jpeg: { main: 547 },
+})
+
+/** Holds where learn's reply to one chat row first differs from Ollama's retained tokens: the position, learn's id there as `left`, and Ollama's as `right`. */
+export interface StudyQwen35ImageDivergence {
+	readonly id: string
+	readonly position: number
+	readonly left: number
+	readonly right: number
+}
+
+/**
+ * Pins claim 5's `generation` verdict as read on 2026-11-29: each part's main chat rows whose
+ * `createAgent` reply, in learn's committed rows, differs from Ollama's retained chat reply, each at
+ * its first differing position. The sealed rule asks every main chat row to equal that reply, so it is
+ * unmet on these rows.
+ */
+export const STUDY_QWEN35_IMAGE_DIVERGENCES: Readonly<
+	Record<StudyQwen35ImagePart, readonly StudyQwen35ImageDivergence[]>
+> = Object.freeze({
+	images: Object.freeze([
+		{ id: 'images-031', position: 43, left: 11, right: 13 },
+		{ id: 'images-036', position: 31, left: 11, right: 17865 },
+		{ id: 'images-037', position: 30, left: 8771, right: 561 },
+		{ id: 'images-038', position: 52, left: 34099, right: 91020 },
+	]),
+	jpeg: Object.freeze([
+		{ id: 'addenda-048', position: 23, left: 2859, right: 1208 },
+		{ id: 'addenda-049', position: 57, left: 4022, right: 11 },
+		{ id: 'addenda-050', position: 42, left: 303, right: 4661 },
+		{ id: 'addenda-053', position: 26, left: 42842, right: 6121 },
+	]),
 })
 
 /**
@@ -2309,6 +2351,139 @@ export async function readStudyQwen35Pixels() {
 			pixels.rows,
 			parts.flatMap((part) => part.replay.rows),
 		),
+	}
+}
+
+/**
+ * Reads claim 5's recording of Ollama's alternatives beside both parts: the recording's rows and
+ * digest, the parts' main chat rows, their sealed replay rows, and learn's replies. It compares
+ * nothing.
+ * @param pin - The recording's pin.
+ * @returns The recording's digest and rows, the chat scenarios of both parts, both sealed replays' rows, and learn's chat replies.
+ * @throws Thrown when the recording is absent or does not parse, or a part does not read.
+ * @example (await readStudyQwen35Alternatives(STUDY_QWEN35_ALTERNATIVES_REPLAY)).chat.length // 16
+ */
+export async function readStudyQwen35Alternatives(pin: StudyQwen35Pin) {
+	const { text, digest } = await readStudyQwen35Fixture(pin)
+	const replay = parseStudyQwen35Replay(text, parseStudyQwen35Greedy)
+	if (replay === undefined) throw new Error(`${pin.path} holds no replay`)
+	const parts = await Promise.all(
+		STUDY_QWEN35_IMAGE_PARTS.map((part) => readStudyQwen35Images(part)),
+	)
+	return {
+		digest,
+		rows: replay.rows,
+		chat: parts.flatMap((part) => part.chat),
+		sealed: parts.flatMap((part) => part.replay.rows),
+		replies: parts.flatMap((part) => part.rows.replies),
+	}
+}
+
+/**
+ * Collects whether each recorded reply repeats its sealed reply: both prompt counts, the first
+ * position whose token or log-probability differs, and the count of leading positions whose token
+ * their own alternatives list first. A row repeats when the counts are equal, no position differs,
+ * and every position's token leads its alternatives.
+ * @param scenarios - The rows read.
+ * @param recorded - The recording's rows.
+ * @param sealed - The sealed replays' rows.
+ * @returns One reading a scenario, in order.
+ * @throws Thrown when either list holds no row of a scenario.
+ * @example collectStudyQwen35ImageRepeats([], [], []) // []
+ */
+export function collectStudyQwen35ImageRepeats(
+	scenarios: readonly string[],
+	recorded: readonly StudyQwen35Greedy[],
+	sealed: readonly StudyQwen35Greedy[],
+) {
+	return scenarios.map((id) => {
+		const row = findStudyQwen35Row(recorded, id)
+		const original = findStudyQwen35Row(sealed, id)
+		const emitted = row.entries.map((entry) => [entry.bytes, entry.logprob])
+		const held = original.entries.map((entry) => [entry.bytes, entry.logprob])
+		const difference = Array.from(
+			{ length: Math.max(emitted.length, held.length) },
+			(_, position) => position,
+		).find((position) => !isDeepStrictEqual(emitted[position], held[position]))
+		const led = readStudyAgreementClean(row).length
+		return {
+			id,
+			prompt: row.prompt,
+			evaluated: original.prompt,
+			positions: original.entries.length,
+			difference,
+			led,
+			repeats:
+				row.prompt === original.prompt &&
+				difference === undefined &&
+				led === original.entries.length,
+		}
+	})
+}
+
+/**
+ * Collects what each token list reads against a recording's alternatives: where it first differs from
+ * Ollama's tokens, Ollama's margin and class there as `matchesStudyAgreementDecisive` reads it, and
+ * the decisive positions before that difference, or in the whole row when the list equals it.
+ * @param replies - Each row's id and the tokens read against it.
+ * @param recorded - The recording's rows.
+ * @param vocabulary - The index `buildStudyAgreementVocabulary` builds.
+ * @returns One reading a list, in order; `margin` is undefined and `decisive` false where the list equals Ollama's tokens.
+ * @throws Thrown when the recording holds no row of an id, or a token maps to no single id.
+ * @example collectStudyQwen35ImageClasses([], [], new Map()) // []
+ */
+export function collectStudyQwen35ImageClasses(
+	replies: ReadonlyArray<Pick<StudyQwen35ImageReply, 'id' | 'tokens'>>,
+	recorded: readonly StudyQwen35Greedy[],
+	vocabulary: ReadonlyMap<string, readonly number[]>,
+) {
+	return replies.map((reply) => {
+		const row = findStudyQwen35Row(recorded, reply.id)
+		const divergence = findStudyDivergence(
+			reply.tokens,
+			mapStudyAgreementTokens(row.entries, vocabulary),
+		)
+		const entry = divergence === undefined ? undefined : row.entries[divergence.position]
+		return {
+			id: reply.id,
+			positions: row.entries.length,
+			before: row.entries.slice(0, divergence?.position).filter(matchesStudyAgreementDecisive)
+				.length,
+			divergence,
+			margin: entry === undefined ? undefined : computeStudyAgreementMargin(entry),
+			decisive: entry !== undefined && matchesStudyAgreementDecisive(entry),
+		}
+	})
+}
+
+/**
+ * Builds a planted copy of Ollama's tokens on one row: the runner-up of the alternatives placed at the
+ * row's first position of the asked class.
+ * @param row - The recording's row.
+ * @param decisive - If `true`, the first decisive position; if `false`, the first non-decisive one.
+ * @param vocabulary - The index `buildStudyAgreementVocabulary` builds.
+ * @returns The row's id, the planted position, and the copy.
+ * @throws Thrown when the row holds no position of the class with a runner-up, or a token maps to no single id.
+ * @example buildStudyQwen35ImagePlant(row, true, vocabulary).tokens
+ */
+export function buildStudyQwen35ImagePlant(
+	row: Pick<StudyQwen35Greedy, 'id' | 'entries'>,
+	decisive: boolean,
+	vocabulary: ReadonlyMap<string, readonly number[]>,
+) {
+	const position = row.entries.findIndex(
+		(entry) => matchesStudyAgreementDecisive(entry) === decisive,
+	)
+	const runner = row.entries[position]?.top[1]
+	const [token] = runner === undefined ? [] : mapStudyAgreementTokens([runner], vocabulary)
+	if (token === undefined)
+		throw new Error(
+			`${row.id} holds no ${decisive ? 'decisive' : 'non-decisive'} position with a runner-up`,
+		)
+	return {
+		id: row.id,
+		position,
+		tokens: mapStudyAgreementTokens(row.entries, vocabulary).with(position, token),
 	}
 }
 
