@@ -34,6 +34,7 @@ The first chunk's debrief (`.orkestrel/debrief.md`, D67–D97) carries these in.
 1. **The long `service` files** (D91, D97 T4): `compressed.test.ts` (about 19 minutes) and `recording.test.ts` (about 10) each share one setup per model. Split each model's block so one ticket reads one model within the five-minute bound learn gives its peers, or schedule the long tickets in the chunk's closing gate.
 2. **Backbones loaded at collection** (D92, D97 T3): `async` describe bodies under `tests/service/` load their backbones at collection, so `-t` and a timing run load every model in the file. Load in `beforeAll`.
 3. **One kernel integration reading** (D97 T1): `tests/src/server/kernels/integration.test.ts` and its browser twin repeat one reading; move its builder, taking a thread host factory, into `tests/setup.ts`.
+4. **The fixed absence wait** (the scaffold session's absence-proof rule, 2026-11-28): `tests/studies/daemon.test.ts`'s aborted-signal case waits a fixed 2,500 ms before asserting its marker absent. Record the stopped child's pid, wait by convergence until that process has ended, then assert. It lands in step 1's next unit that touches `tests/studies/`, after `s1-carry`.
 
 ## Open design questions
 
