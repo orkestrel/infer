@@ -1,0 +1,12 @@
+{
+	"id": "renders-044",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"route": "/api/chat",
+				"body": "{\"model\":\"sealed-qwen3.5:0.8b\",\"messages\":[{\"role\":\"user\",\"content\":\"Ping then record.\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"parameters\":{\"type\":\"object\"}}},{\"type\":\"function\",\"function\":{\"name\":\"record\",\"description\":\"Save a record.\\n\\nKeep <tags> & \\\"quotes\\\" as given.\",\"parameters\":{\"type\":\"object\",\"items\":null,\"zeta\":[1,2.5,true,null],\"alpha\":{\"b\":2,\"a\":1},\"required\":[],\"properties\":{\"second\":{\"type\":\"integer\",\"exclusiveMaximum\":100,\"description\":\"A > B\"},\"first\":{\"type\":[\"integer\",\"null\"]},\"a.b\":{\"type\":\"string\",\"pattern\":\"^<[a-z]&[0-9]>$\"}}}}},{\"type\":\"function\",\"items\":{\"type\":\"string\"},\"function\":{\"name\":\"echo\",\"description\":\"\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}},{\"type\":\"function\",\"function\":{\"name\":\"convert_amount\",\"parameters\":{\"type\":\"object\",\"properties\":{\"amount\":{\"anyOf\":[{\"type\":\"number\"},{\"type\":\"string\"}]},\"note\":{\"type\":[\"string\",\"null\"]}},\"required\":[\"amount\"]}}}],\"stream\":false,\"_debug_render_only\":true,\"options\":{\"temperature\":0,\"top_k\":1,\"repeat_penalty\":1,\"repeat_last_n\":64,\"presence_penalty\":0,\"seed\":0,\"num_batch\":512,\"num_ctx\":8192,\"draft_num_predict\":0,\"num_predict\":1}}"
+			}
+		}
+	]
+}

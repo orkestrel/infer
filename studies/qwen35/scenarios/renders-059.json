@@ -1,0 +1,12 @@
+{
+	"id": "renders-059",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"route": "/api/chat",
+				"body": "{\"model\":\"sealed-qwen3.5:0.8b\",\"messages\":[{\"role\":\"user\",\"content\":\"Add 1 and 1, then 2 and 2.\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"add_numbers\",\"arguments\":{\"a\":1,\"b\":1}}}]},{\"role\":\"tool\",\"content\":\"2\",\"tool_name\":\"add_numbers\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"add_numbers\",\"arguments\":{\"a\":2,\"b\":2}}}]},{\"role\":\"tool\",\"content\":\"4\",\"tool_name\":\"add_numbers\"},{\"role\":\"tool\",\"content\":\"<result>four</result> & done\",\"tool_name\":\"add_numbers\"},{\"role\":\"assistant\",\"content\":\"2 and 4.\"},{\"role\":\"user\",\"content\":\"Again?\"}],\"tools\":[{\"function\":{\"parameters\":{\"required\":[\"a\",\"b\"],\"properties\":{\"b\":{\"description\":\"The second whole number.\",\"type\":\"integer\"},\"a\":{\"description\":\"The first whole number.\",\"type\":\"integer\"}},\"type\":\"object\"},\"description\":\"Add two whole numbers.\",\"name\":\"add_numbers\"},\"type\":\"function\"}],\"think\":false,\"stream\":false,\"_debug_render_only\":true,\"options\":{\"temperature\":0,\"top_k\":1,\"repeat_penalty\":1,\"repeat_last_n\":64,\"presence_penalty\":0,\"seed\":0,\"num_batch\":512,\"num_ctx\":8192,\"draft_num_predict\":0,\"num_predict\":1}}"
+			}
+		}
+	]
+}

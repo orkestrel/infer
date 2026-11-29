@@ -1,0 +1,12 @@
+{
+	"id": "replies-056",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"route": "/api/chat",
+				"body": "{\"model\":\"sealed-qwen3.5:0.8b\",\"messages\":[{\"role\":\"user\",\"content\":\"Convert the amount 19.99 and note that it is urgent.\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"convert_amount\",\"parameters\":{\"type\":\"object\",\"properties\":{\"amount\":{\"anyOf\":[{\"type\":\"number\"},{\"type\":\"string\"}]},\"note\":{\"type\":[\"string\",\"null\"]}},\"required\":[\"amount\"]}}}],\"think\":false,\"stream\":false,\"logprobs\":true,\"options\":{\"temperature\":0,\"top_k\":1,\"repeat_penalty\":1,\"repeat_last_n\":64,\"presence_penalty\":0,\"seed\":0,\"num_batch\":512,\"num_ctx\":8192,\"draft_num_predict\":0,\"num_predict\":96}}"
+			}
+		}
+	]
+}

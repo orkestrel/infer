@@ -13,7 +13,7 @@
 | 2026-11-28 | `s1-record`: Ollama's recording of the sealed 4B set, and its floor: 40 of 40 sealed, 641 decisive positions on the 30 main prompts, no reserve drawn, `size_vram` 0 throughout, 952.8 s of lane time | `builder` (Sonnet 5.5) | results under the ignored `tmp/studies/qwen4b/` |
 | 2026-11-28 | `s1-agree4b`: learn's reading of the 4B set; stopped, learn cannot load a file past 2 GiB, the replay landed | `builder` (Sonnet 5.5) | `00a12d2` |
 | 2026-11-28 | `s1-daemon`: the daemon's projector, draft, renderer, and parser; the 2 GiB upload; the 0.8B downloads; the absence-wait fix | `builder` (Sonnet 5.5) | `31d596d` |
-| 2026-11-28 | `s1-sets`: the sealed renders, replies, PNG images, draft, and penalty sets, to `SEALED-READY`; the daemon's live cases moved to `tests/service/` | `builder` (Sonnet 5.5) | running |
+| 2026-11-28 | `s1-sets`: the sealed renders, replies, PNG images, draft, and penalty sets, to `SEALED-READY`; the daemon's live cases moved to `tests/service/` | `builder` (Sonnet 5.5) | this commit |
 | 2026-11-28 | `s1-large`: load and digest files past 2 GiB, a host-free SHA-256 by the Orchestrator's ruling, reads in pieces, and `ROADMAP.md` item 8; accepted, the 4B file loads in 22.9 s with its digest equal to the blob's (the SHA-256 19.7 s against `node:crypto`'s 4.5 s) | `opus` (Opus 5.5) | lands with batch A (`plan.md` § State) |
 | 2026-11-28 | `s1-backbone`: image rows, three-axis positions, per-row results, and the delta-state rollback | `opus` (Opus 5.5) | running |
 | 2026-11-28 | `s1-formats`: the renderer mirror, the parser, the provider's admission, and the presence penalty | `opus` (Opus 5.5) | running |

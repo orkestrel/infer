@@ -1,0 +1,12 @@
+{
+	"id": "renders-063",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"route": "/api/chat",
+				"body": "{\"model\":\"sealed-qwen3.5:0.8b\",\"messages\":[{\"role\":\"user\",\"content\":\"Look up two things.\"},{\"role\":\"assistant\",\"content\":\"<think>Search twice.</think>\",\"tool_calls\":[{\"function\":{\"name\":\"search_items\",\"arguments\":{\"query\":\"one\"}}}]},{\"role\":\"tool\",\"content\":\"first\",\"tool_name\":\"search_items\"},{\"role\":\"user\",\"content\":\"<tool_response>\\nfrom the user\\n</tool_response>\"},{\"role\":\"assistant\",\"content\":\"\",\"thinking\":\"The user wrapped a result.\"},{\"role\":\"tool\",\"content\":\"second\",\"tool_name\":\"search_items\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"search_items\",\"description\":\"Search the shop for items matching <query> & filters.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"colours\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"sold\":{\"type\":\"boolean\",\"description\":\"Include sold items (true) or not (false).\"}},\"required\":[\"query\"]}}}],\"stream\":false,\"_debug_render_only\":true,\"options\":{\"temperature\":0,\"top_k\":1,\"repeat_penalty\":1,\"repeat_last_n\":64,\"presence_penalty\":0,\"seed\":0,\"num_batch\":512,\"num_ctx\":8192,\"draft_num_predict\":0,\"num_predict\":1}}"
+			}
+		}
+	]
+}

@@ -1,0 +1,417 @@
+{
+	"version": "1",
+	"criteria": [
+		{
+			"id": "rule-decisive",
+			"scenario": "penalty-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"rule": "decisive",
+				"margin": 1,
+				"penalty": 1.5,
+				"window": 64,
+				"reading": "Ollama’s log-probabilities carry no penalty. At each position of a penalized row, a listed candidate’s score is its log-probability less `penalty` when its token is among the last `window` tokens of the prompt and the emitted tokens before the position. The position is decisive when Ollama’s emitted token has the highest score and leads both the next listed score and the last listed log-probability by at least `margin`."
+			}
+		},
+		{
+			"id": "rule-agree",
+			"scenario": "penalty-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"rule": "agree",
+				"reading": "On every main penalized row, learn’s greedy token equals Ollama’s at each position up to the first position that is not decisive.",
+				"control": "The same reading with no penalty differs on a main row: the unpenalized recording of the same prompt leaves the penalized one on at least one main pair."
+			}
+		},
+		{
+			"id": "stratum-penalized",
+			"scenario": "penalty-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "penalized",
+				"main": [
+					"penalty-001",
+					"penalty-002",
+					"penalty-003",
+					"penalty-004",
+					"penalty-005",
+					"penalty-006",
+					"penalty-007",
+					"penalty-008"
+				],
+				"reserve": ["penalty-009", "penalty-010", "penalty-011"],
+				"open": ["penalty-open-001", "penalty-open-002"],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-unpenalized",
+			"scenario": "penalty-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "unpenalized",
+				"main": [],
+				"reserve": ["penalty-020", "penalty-021", "penalty-022"],
+				"open": ["penalty-open-003", "penalty-open-004"],
+				"control": [
+					"penalty-012",
+					"penalty-013",
+					"penalty-014",
+					"penalty-015",
+					"penalty-016",
+					"penalty-017",
+					"penalty-018",
+					"penalty-019"
+				]
+			}
+		},
+		{
+			"id": "penalty-001-recorded",
+			"scenario": "penalty-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main",
+				"pair": "main-1"
+			}
+		},
+		{
+			"id": "penalty-002-recorded",
+			"scenario": "penalty-002",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main",
+				"pair": "main-2"
+			}
+		},
+		{
+			"id": "penalty-003-recorded",
+			"scenario": "penalty-003",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main",
+				"pair": "main-3"
+			}
+		},
+		{
+			"id": "penalty-004-recorded",
+			"scenario": "penalty-004",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main",
+				"pair": "main-4"
+			}
+		},
+		{
+			"id": "penalty-005-recorded",
+			"scenario": "penalty-005",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main",
+				"pair": "main-5"
+			}
+		},
+		{
+			"id": "penalty-006-recorded",
+			"scenario": "penalty-006",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main",
+				"pair": "main-6"
+			}
+		},
+		{
+			"id": "penalty-007-recorded",
+			"scenario": "penalty-007",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main",
+				"pair": "main-7"
+			}
+		},
+		{
+			"id": "penalty-008-recorded",
+			"scenario": "penalty-008",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "main",
+				"pair": "main-8"
+			}
+		},
+		{
+			"id": "penalty-009-recorded",
+			"scenario": "penalty-009",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "reserve",
+				"pair": "reserve-1"
+			}
+		},
+		{
+			"id": "penalty-010-recorded",
+			"scenario": "penalty-010",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "reserve",
+				"pair": "reserve-2"
+			}
+		},
+		{
+			"id": "penalty-011-recorded",
+			"scenario": "penalty-011",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "reserve",
+				"pair": "reserve-3"
+			}
+		},
+		{
+			"id": "penalty-open-001-recorded",
+			"scenario": "penalty-open-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "open",
+				"pair": "open-1"
+			}
+		},
+		{
+			"id": "penalty-open-002-recorded",
+			"scenario": "penalty-open-002",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "penalized",
+				"role": "open",
+				"pair": "open-2"
+			}
+		},
+		{
+			"id": "penalty-012-recorded",
+			"scenario": "penalty-012",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "unpenalized",
+				"role": "control",
+				"pair": "main-1"
+			}
+		},
+		{
+			"id": "penalty-013-recorded",
+			"scenario": "penalty-013",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "unpenalized",
+				"role": "control",
+				"pair": "main-2"
+			}
+		},
+		{
+			"id": "penalty-014-recorded",
+			"scenario": "penalty-014",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "unpenalized",
+				"role": "control",
+				"pair": "main-3"
+			}
+		},
+		{
+			"id": "penalty-015-recorded",
+			"scenario": "penalty-015",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "unpenalized",
+				"role": "control",
+				"pair": "main-4"
+			}
+		},
+		{
+			"id": "penalty-016-recorded",
+			"scenario": "penalty-016",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "unpenalized",
+				"role": "control",
+				"pair": "main-5"
+			}
+		},
+		{
+			"id": "penalty-017-recorded",
+			"scenario": "penalty-017",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "unpenalized",
+				"role": "control",
+				"pair": "main-6"
+			}
+		},
+		{
+			"id": "penalty-018-recorded",
+			"scenario": "penalty-018",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "unpenalized",
+				"role": "control",
+				"pair": "main-7"
+			}
+		},
+		{
+			"id": "penalty-019-recorded",
+			"scenario": "penalty-019",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "unpenalized",
+				"role": "control",
+				"pair": "main-8"
+			}
+		},
+		{
+			"id": "penalty-020-recorded",
+			"scenario": "penalty-020",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "unpenalized",
+				"role": "reserve",
+				"pair": "reserve-1"
+			}
+		},
+		{
+			"id": "penalty-021-recorded",
+			"scenario": "penalty-021",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "unpenalized",
+				"role": "reserve",
+				"pair": "reserve-2"
+			}
+		},
+		{
+			"id": "penalty-022-recorded",
+			"scenario": "penalty-022",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "unpenalized",
+				"role": "reserve",
+				"pair": "reserve-3"
+			}
+		},
+		{
+			"id": "penalty-open-003-recorded",
+			"scenario": "penalty-open-003",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "unpenalized",
+				"role": "open",
+				"pair": "open-1"
+			}
+		},
+		{
+			"id": "penalty-open-004-recorded",
+			"scenario": "penalty-open-004",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "unpenalized",
+				"role": "open",
+				"pair": "open-2"
+			}
+		}
+	]
+}

@@ -1,0 +1,69 @@
+{
+	"name": "qwen35",
+	"agent": "dist/src/core/index.js",
+	"subject": "dist/src/core/index.js",
+	"roots": [
+		".",
+		"node_modules/@orkestrel/agent",
+		"node_modules/@orkestrel/ollama",
+		"node_modules/@orkestrel/study",
+		"node_modules/@orkestrel/abort",
+		"node_modules/@orkestrel/budget",
+		"node_modules/@orkestrel/codec",
+		"node_modules/@orkestrel/contract",
+		"node_modules/@orkestrel/database",
+		"node_modules/@orkestrel/emitter",
+		"node_modules/@orkestrel/process",
+		"node_modules/@orkestrel/queue",
+		"node_modules/@orkestrel/timeout",
+		"node_modules/@orkestrel/tool",
+		"node_modules/@orkestrel/workflow",
+		"node_modules/@orkestrel/workspace",
+		"node_modules/@orkestrel/ndjson",
+		"node_modules/@orkestrel/indexeddb",
+		"node_modules/@orkestrel/sqlite"
+	],
+	"provider": {
+		"entry": "node_modules/@orkestrel/ollama/dist/src/core/index.js",
+		"url": "http://127.0.0.1:11453",
+		"model": "sealed-qwen3.5:0.8b",
+		"digest": {
+			"model": "894ca12faf0f2686487a4bc2f8bd839c2b4ae17464364ec4466804d63c98466c"
+		}
+	},
+	"room": {
+		"context": 8192,
+		"output": 256,
+		"safety": 16,
+		"think": false
+	},
+	"settings": {
+		"log": "tmp/studies/s1-sets/daemon.log"
+	},
+	"bounds": {
+		"request": {
+			"duration": 600000,
+			"calls": 1,
+			"tokens": 8176,
+			"bytes": 16777216
+		},
+		"goal": {
+			"duration": 900000,
+			"calls": 1,
+			"tokens": 8192,
+			"bytes": 16777216
+		},
+		"trial": {
+			"duration": 900000,
+			"calls": 1,
+			"tokens": 8192,
+			"bytes": 33554432
+		},
+		"series": {
+			"duration": 86400000,
+			"calls": 1048576,
+			"tokens": 1073741824,
+			"bytes": 1099511627776
+		}
+	}
+}

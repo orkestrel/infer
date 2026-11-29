@@ -1,0 +1,12 @@
+{
+	"id": "renders-054",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"route": "/api/chat",
+				"body": "{\"model\":\"sealed-qwen3.5:0.8b\",\"messages\":[{\"role\":\"user\",\"content\":\"Record everything.\"},{\"role\":\"assistant\",\"content\":\"   \",\"tool_calls\":[{\"function\":{\"name\":\"record\",\"arguments\":{\"on\":true,\"off\":false,\"nothing\":null,\"text\":\"line one\\nline two\\n\",\"markup\":\"<a href=\\\"x\\\">&amp;</a>\",\"blank\":\"\",\"spaced\":\"  padded  \",\"accents\":\"café ☕ 😀\",\"whole\":100000,\"below\":999999,\"million\":1000000,\"seven\":1234567,\"ratio\":12345678.9,\"small\":0.0001,\"tiny\":0.00001,\"negative\":-1000000,\"huge\":1e+21,\"micro\":1e-7,\"zero\":0,\"half\":1.5}}},{\"function\":{\"name\":\"ping\",\"arguments\":{}}}]},{\"role\":\"tool\",\"content\":\"ok\",\"tool_name\":\"record\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"record\",\"description\":\"Save a record.\\n\\nKeep <tags> & \\\"quotes\\\" as given.\",\"parameters\":{\"type\":\"object\",\"items\":null,\"zeta\":[1,2.5,true,null],\"alpha\":{\"b\":2,\"a\":1},\"required\":[],\"properties\":{\"second\":{\"type\":\"integer\",\"exclusiveMaximum\":100,\"description\":\"A > B\"},\"first\":{\"type\":[\"integer\",\"null\"]},\"a.b\":{\"type\":\"string\",\"pattern\":\"^<[a-z]&[0-9]>$\"}}}}},{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"parameters\":{\"type\":\"object\"}}}],\"stream\":false,\"_debug_render_only\":true,\"options\":{\"temperature\":0,\"top_k\":1,\"repeat_penalty\":1,\"repeat_last_n\":64,\"presence_penalty\":0,\"seed\":0,\"num_batch\":512,\"num_ctx\":8192,\"draft_num_predict\":0,\"num_predict\":1}}"
+			}
+		}
+	]
+}

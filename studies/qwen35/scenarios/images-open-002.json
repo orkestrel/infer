@@ -1,0 +1,12 @@
+{
+	"id": "images-open-002",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"route": "/api/generate",
+				"body": "{\"model\":\"sealed-qwen3.5:0.8b\",\"prompt\":\"<|im_start|>user\\n[img-0] List the colours and shapes in the picture.<|im_end|>\\n<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n\",\"images\":[\"iVBORw0KGgoAAAANSUhEUgAAAGQAAAAeCAYAAADaW7vzAAACoklEQVR42u3XO6+UVRTG8TmizWlo/vWalsSET7AKaaxtKP0AJjYnoSaAoKBHGBAXiIgLRUHlLspFbioqKshFlKOicjTZlY3FQ2JszMzEPVaW551iP8nKztPtZL/7/WX3LH2dpa+39A2W/oylb7T0TZb+rKU/Z+mbLX2LpT9v6S9Y+rylv2jpWy19m6UPLH27pe+w9Jcsfaelv2zpYem7LH23pb9i6Xss/VVL32vpr1n6Pkt/3dLT0vdLekPSm5IOSHpL0tuSDko6JOkdSe9Kek/SYUlHJB2VdEzScUknJJ2U9L6kU5I+kPShpNOSzkg6K+mcpI8knZd0QdJFSZckXZb0saRPSvBpCa6U4LMSfF6CL0pwtQRfluCrEnxdgmsluF6Cb0pwowQ3S3CrBLdL8G0J7pTguxJ8X4K7JVgowQ8l+LEEP5XgXgl+LsEvJfi1BPdLsFiC30rw+8zwQHq93kzXc3f12c738Of+fud7eKjXMlVZtvwJe2wabsjTjz7Z+R7+ujXofA8Pt29yytJQb6g31BvqDfWGekO9od5Qb6g31Fsa6g31loZ6Q72h3lBvaag31Fsa6g31hvqSov5gzUJvOP+m697v90fTVV+5djxd9WWzs7Mj1B95nNEJ/X3uj5ku+tzc3GgdDAad9SHquy6Nv9SnVo3Xpe4N9WkLsA6oqAMbgYo6sBmoqAPzQEUdGAAVdWAnUFEHdgMVdWAvUFEHEqioAweAijpwCKioA4eBijpwHKioA6eAijpwBqioA+eBijpwGaioA1dggjpwFSaoA9dggjpwEyaoA3dggjqwABPUgXswQR24D/9BfXggw6syO79idGUerFmY6aIvLi6O1n6/31kfor5y7fjXcXvDeF3q3l7q0/ZSb6g31Fv+J/8A42e9i2Wj0lcAAAAASUVORK5CYII=\"],\"raw\":true,\"stream\":false,\"logprobs\":true,\"top_logprobs\":5,\"options\":{\"temperature\":0,\"top_k\":1,\"repeat_penalty\":1,\"repeat_last_n\":64,\"presence_penalty\":0,\"seed\":0,\"num_batch\":512,\"num_ctx\":8192,\"draft_num_predict\":0,\"num_predict\":48}}"
+			}
+		}
+	]
+}

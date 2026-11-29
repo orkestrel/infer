@@ -1,0 +1,12 @@
+{
+	"id": "images-040",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"route": "/api/chat",
+				"body": "{\"model\":\"sealed-qwen3.5:0.8b\",\"messages\":[{\"role\":\"user\",\"content\":\"Name what you see in the picture.\",\"images\":[\"iVBORw0KGgoAAAANSUhEUgAAAggAAAGkCAAAAABxoYK3AAAEi0lEQVR42u3dsQ3CMBCGUYfQsgCbeJ8swEBZgEU8RzZBBClB7nKVpXtfH/0V6MnNlWegLZCdsXemZ7leC3xT7Qy9cytSKWV+BD5aAt+sdobeufstaA+u7MCiHVgULNqBRcGiHVi0A4uCRTuwKFi0A4t2YFGwaAcWBYt2YNEOLAoW7cCiYNEOLNqBRcGiHVgULNqBRTuwKFi0A4uCRTuwCHGwKFiEOFgULEIcLEIcLAoWIQ4WBYsQB4twBYuCRbiCRcEiXMEiXCXCYgtUA9kZe2d+gZIdWNQRKNn5Nm2gZMfLoo6XRVi0A4uCRTuwaAcWBYt2YFGwaAcW7cCiYNEOLAoW7cCiHVgULNqBRcGiHVi0A4uCRTuwKFi0A4t2YFGwaAcWBYt2YNEOLAoW7cCiYBHiYBHiYFGwCHGwKFiEOFiEOFgULEIcLAoW4QoW4QoWBYtwlQOL/hbt7IGSHef+7MCiOiy6DW3Hy6Jg0Q4s2oFFwaIdWBQs2oFFO7AoWLQDi4JFO7BoBxYFi3ZgUbBoBxbtwKJg0Q4sChbtwKIdWBQs2oFFwaIdWLQDi4JFO7AoWIQ4WIQ4WBQsQhwsChYhDhYhDhYFixAHi4JFuIJFuIJFwSJcwaJgEa6yYdG5PzuwqBOLzv3ZgUWdgZIdt6HtwKJg0Q4sChbtwKIdWBQs2oFFwaIdWLQDi4JFO7AoWLQDi3ZgUbBoBxYFi3Zg0Q4sChbtwKJg0Q4s2oFFwaIdWBQs2oFFiINFwSLEwaJgEeJgEeJgUbAIcbAoWIQ4WIQrWBQswhUsChbhChbhChaVDYvv9XptuV61M/QOLOoXKNlxG9oOLKrDotvQdrwsChbtwKIdWBQs2oFFwaIdWLQDi4JFO7AoWLQDi3ZgUbBoBxYFi3Zg0Q4sChbtwKJg0Q4s2oFFwaIdWBQs2oFFO7AoWLQDi4JFiINFiINFwSLEwaJgEeJgEeJgUbAIcbAoWIQrWIQrWBQswhUsKlGgZMe5PzuwqA6LbkPbgUXBoh1YtAOLgkU7sChYtAOLdmBRsGgHFgWLdmDRDiwKFu3AomDRDizagUXBoh1YFCzagUU7sChYtAOLgkU7sGgHFgWLdmBRsAhxsAhxsChYhDhYFCxCHCxCHCwKFiEOFgWLcAWLcAWLgkW4gkXBIlzBIlylxGIN1ALZGXvHuT87sKi/QMmO29B2vCyqe1mERTuwKFi0A4t2YFGwaAcWBYt2YNEOLAoW7cCiYNEOLNqBRcGiHVgULNqBRTuwKFi0A4uCRTuwaAcWBYt2YFGwaAcW7cCiYNEOLAoWIQ4WIQ4WBYsQB4uCRYiDRYiDRcEixMGiYBGuYBGuYFGwCFc5sOhv0c4eKNlx7s8OLKrDotvQdrwsChbtwKIdWBQs2oFFwaIdWLQDi4JFO7AoWLQDi3ZgUbBoBxYFi3Zg0Q4sChbtwKJg0Q4s2oFFwaIdWBQs2oFFO7AoWLQDi4JFiINFiINFwSLEwaJgEeJgEeJgUbAIcbAoWIQrWIQrWBQswhUsChbhKhsWnfuzA4s6sejcnx1Y1NEHwy3zoh4JC0kAAAAASUVORK5CYII=\"]}],\"stream\":false,\"logprobs\":true,\"options\":{\"temperature\":0,\"top_k\":1,\"repeat_penalty\":1,\"repeat_last_n\":64,\"presence_penalty\":0,\"seed\":0,\"num_batch\":512,\"num_ctx\":8192,\"draft_num_predict\":0,\"num_predict\":64}}"
+			}
+		}
+	]
+}

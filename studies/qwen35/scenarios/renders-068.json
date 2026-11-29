@@ -1,0 +1,12 @@
+{
+	"id": "renders-068",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"route": "/api/chat",
+				"body": "{\"model\":\"sealed-qwen3.5:0.8b\",\"messages\":[{\"role\":\"user\",\"content\":\"﻿\\n  padded question  \\n﻿\"},{\"role\":\"assistant\",\"content\":\"﻿<think>trim me</think>\\n\\n﻿answer\",\"tool_calls\":[{\"function\":{\"name\":\"record\",\"arguments\":{\"a.b\":\" x \"}}}]},{\"role\":\"tool\",\"content\":\"﻿ result ﻿\",\"tool_name\":\"record\"},{\"role\":\"tool\",\"content\":\" other \",\"tool_name\":\"record\"},{\"role\":\"user\",\"content\":\"<tool_response>wrapped</tool_response>\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"record\",\"description\":\"Save a record.\\n\\nKeep <tags> & \\\"quotes\\\" as given.\",\"parameters\":{\"type\":\"object\",\"items\":null,\"zeta\":[1,2.5,true,null],\"alpha\":{\"b\":2,\"a\":1},\"required\":[],\"properties\":{\"second\":{\"type\":\"integer\",\"exclusiveMaximum\":100,\"description\":\"A > B\"},\"first\":{\"type\":[\"integer\",\"null\"]},\"a.b\":{\"type\":\"string\",\"pattern\":\"^<[a-z]&[0-9]>$\"}}}}}],\"think\":false,\"stream\":false,\"_debug_render_only\":true,\"options\":{\"temperature\":0,\"top_k\":1,\"repeat_penalty\":1,\"repeat_last_n\":64,\"presence_penalty\":0,\"seed\":0,\"num_batch\":512,\"num_ctx\":8192,\"draft_num_predict\":0,\"num_predict\":1}}"
+			}
+		}
+	]
+}

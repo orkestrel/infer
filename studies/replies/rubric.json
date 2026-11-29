@@ -1,0 +1,1095 @@
+{
+	"version": "1",
+	"criteria": [
+		{
+			"id": "rule-classify",
+			"scenario": "replies-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"rule": "classify",
+				"order": [
+					"refused",
+					"cut-tag",
+					"cut-call",
+					"call",
+					"cut-thinking",
+					"cut",
+					"thinking",
+					"content"
+				],
+				"reading": "Each recorded reply takes the first class of `order` it fits, read from Ollama’s output alone; `raw` is the retained token texts joined in order. refused: status is not 200. cut-tag: done_reason is length and raw ends with a non-empty proper prefix of one of <think>, </think>, <tool_call>, </tool_call>, <function=, <parameter=, </parameter>, or </function>, or inside an open <function=…> or <parameter=…> name before its >. cut-call: done_reason is length and raw holds more <tool_call> than </tool_call>. call: done_reason is stop and message.tool_calls is non-empty. cut-thinking: done_reason is length, the body’s think is not false, and raw holds no </think>. cut: done_reason is length. thinking: message.thinking is non-empty. content: every other reply."
+			}
+		},
+		{
+			"id": "rule-floors",
+			"scenario": "replies-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"rule": "floors",
+				"floors": {
+					"call": 6,
+					"cut-call": 3,
+					"cut-tag": 3,
+					"cut-thinking": 2,
+					"thinking": 6,
+					"content": 4
+				},
+				"reading": "A class’s main rows are the main rows that take it. When a class holds fewer than its floor, the reserve rows that take it join in scenario order; a class still short is reported and stops the reading."
+			}
+		},
+		{
+			"id": "rule-parse",
+			"scenario": "replies-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"rule": "parse",
+				"reading": "On every main row and every joined reserve row, learn’s parser fed the retained token texts one at a time gives message.thinking, message.content, and message.tool_calls, call ids aside. A refused row passes when learn’s parser refuses it.",
+				"control": "The same tokens with the </think> or </tool_call> token removed parse differently on a row that holds it."
+			}
+		},
+		{
+			"id": "stratum-output",
+			"scenario": "replies-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "output",
+				"main": [
+					"replies-001",
+					"replies-002",
+					"replies-003",
+					"replies-004",
+					"replies-005",
+					"replies-006",
+					"replies-007",
+					"replies-008",
+					"replies-009",
+					"replies-010",
+					"replies-011",
+					"replies-012",
+					"replies-013",
+					"replies-014",
+					"replies-015",
+					"replies-016",
+					"replies-017",
+					"replies-018",
+					"replies-019",
+					"replies-020",
+					"replies-021",
+					"replies-022",
+					"replies-023",
+					"replies-024",
+					"replies-025",
+					"replies-026",
+					"replies-027",
+					"replies-028",
+					"replies-029",
+					"replies-030",
+					"replies-031",
+					"replies-032",
+					"replies-033",
+					"replies-034",
+					"replies-035",
+					"replies-036",
+					"replies-037",
+					"replies-038",
+					"replies-039",
+					"replies-040",
+					"replies-041",
+					"replies-042",
+					"replies-043",
+					"replies-044",
+					"replies-045",
+					"replies-046"
+				],
+				"reserve": [
+					"replies-047",
+					"replies-048",
+					"replies-049",
+					"replies-050",
+					"replies-051",
+					"replies-052",
+					"replies-053",
+					"replies-054",
+					"replies-055",
+					"replies-056",
+					"replies-057",
+					"replies-058",
+					"replies-059",
+					"replies-060",
+					"replies-061"
+				],
+				"open": ["replies-open-001", "replies-open-002", "replies-open-003"],
+				"control": []
+			}
+		},
+		{
+			"id": "replies-001-recorded",
+			"scenario": "replies-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "weather",
+				"think": "off",
+				"cap": 96
+			}
+		},
+		{
+			"id": "replies-002-recorded",
+			"scenario": "replies-002",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "weather",
+				"think": "off",
+				"cap": 1
+			}
+		},
+		{
+			"id": "replies-003-recorded",
+			"scenario": "replies-003",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "weather",
+				"think": "off",
+				"cap": 3
+			}
+		},
+		{
+			"id": "replies-004-recorded",
+			"scenario": "replies-004",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "weather",
+				"think": "off",
+				"cap": 4
+			}
+		},
+		{
+			"id": "replies-005-recorded",
+			"scenario": "replies-005",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "weather",
+				"think": "off",
+				"cap": 7
+			}
+		},
+		{
+			"id": "replies-006-recorded",
+			"scenario": "replies-006",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "weather",
+				"think": "off",
+				"cap": 12
+			}
+		},
+		{
+			"id": "replies-007-recorded",
+			"scenario": "replies-007",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "weather",
+				"think": "off",
+				"cap": 17
+			}
+		},
+		{
+			"id": "replies-008-recorded",
+			"scenario": "replies-008",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "weather",
+				"think": "off",
+				"cap": 24
+			}
+		},
+		{
+			"id": "replies-009-recorded",
+			"scenario": "replies-009",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "weather",
+				"think": "absent",
+				"cap": 192
+			}
+		},
+		{
+			"id": "replies-010-recorded",
+			"scenario": "replies-010",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "weather",
+				"think": "absent",
+				"cap": 12
+			}
+		},
+		{
+			"id": "replies-011-recorded",
+			"scenario": "replies-011",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "weather",
+				"think": "absent",
+				"cap": 40
+			}
+		},
+		{
+			"id": "replies-012-recorded",
+			"scenario": "replies-012",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "weather",
+				"think": "absent",
+				"cap": 49
+			}
+		},
+		{
+			"id": "replies-013-recorded",
+			"scenario": "replies-013",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "weather",
+				"think": "absent",
+				"cap": 50
+			}
+		},
+		{
+			"id": "replies-014-recorded",
+			"scenario": "replies-014",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "weather",
+				"think": "absent",
+				"cap": 53
+			}
+		},
+		{
+			"id": "replies-015-recorded",
+			"scenario": "replies-015",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "weather",
+				"think": "absent",
+				"cap": 62
+			}
+		},
+		{
+			"id": "replies-016-recorded",
+			"scenario": "replies-016",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "weather",
+				"think": "on",
+				"cap": 192
+			}
+		},
+		{
+			"id": "replies-017-recorded",
+			"scenario": "replies-017",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "add",
+				"think": "off",
+				"cap": 96
+			}
+		},
+		{
+			"id": "replies-018-recorded",
+			"scenario": "replies-018",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "add",
+				"think": "off",
+				"cap": 2
+			}
+		},
+		{
+			"id": "replies-019-recorded",
+			"scenario": "replies-019",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "add",
+				"think": "off",
+				"cap": 5
+			}
+		},
+		{
+			"id": "replies-020-recorded",
+			"scenario": "replies-020",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "add",
+				"think": "off",
+				"cap": 10
+			}
+		},
+		{
+			"id": "replies-021-recorded",
+			"scenario": "replies-021",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "add",
+				"think": "off",
+				"cap": 18
+			}
+		},
+		{
+			"id": "replies-022-recorded",
+			"scenario": "replies-022",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "add",
+				"think": "absent",
+				"cap": 256
+			}
+		},
+		{
+			"id": "replies-023-recorded",
+			"scenario": "replies-023",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "search",
+				"think": "off",
+				"cap": 128
+			}
+		},
+		{
+			"id": "replies-024-recorded",
+			"scenario": "replies-024",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "search",
+				"think": "off",
+				"cap": 9
+			}
+		},
+		{
+			"id": "replies-025-recorded",
+			"scenario": "replies-025",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "search",
+				"think": "off",
+				"cap": 20
+			}
+		},
+		{
+			"id": "replies-026-recorded",
+			"scenario": "replies-026",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "search",
+				"think": "off",
+				"cap": 30
+			}
+		},
+		{
+			"id": "replies-027-recorded",
+			"scenario": "replies-027",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "search",
+				"think": "absent",
+				"cap": 256
+			}
+		},
+		{
+			"id": "replies-028-recorded",
+			"scenario": "replies-028",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "cities",
+				"think": "off",
+				"cap": 128
+			}
+		},
+		{
+			"id": "replies-029-recorded",
+			"scenario": "replies-029",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "cities",
+				"think": "off",
+				"cap": 27
+			}
+		},
+		{
+			"id": "replies-030-recorded",
+			"scenario": "replies-030",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "cities",
+				"think": "off",
+				"cap": 33
+			}
+		},
+		{
+			"id": "replies-031-recorded",
+			"scenario": "replies-031",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "cities",
+				"think": "absent",
+				"cap": 256
+			}
+		},
+		{
+			"id": "replies-032-recorded",
+			"scenario": "replies-032",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "loop",
+				"think": "off",
+				"cap": 96
+			}
+		},
+		{
+			"id": "replies-033-recorded",
+			"scenario": "replies-033",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "loop",
+				"think": "absent",
+				"cap": 192
+			}
+		},
+		{
+			"id": "replies-034-recorded",
+			"scenario": "replies-034",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "loop",
+				"think": "absent",
+				"cap": 5
+			}
+		},
+		{
+			"id": "replies-035-recorded",
+			"scenario": "replies-035",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "capital",
+				"think": "off",
+				"cap": 32
+			}
+		},
+		{
+			"id": "replies-036-recorded",
+			"scenario": "replies-036",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "capital",
+				"think": "off",
+				"cap": 1
+			}
+		},
+		{
+			"id": "replies-037-recorded",
+			"scenario": "replies-037",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "capital",
+				"think": "absent",
+				"cap": 192
+			}
+		},
+		{
+			"id": "replies-038-recorded",
+			"scenario": "replies-038",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "capital",
+				"think": "absent",
+				"cap": 6
+			}
+		},
+		{
+			"id": "replies-039-recorded",
+			"scenario": "replies-039",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "capital",
+				"think": "absent",
+				"cap": 20
+			}
+		},
+		{
+			"id": "replies-040-recorded",
+			"scenario": "replies-040",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "colours",
+				"think": "off",
+				"cap": 48
+			}
+		},
+		{
+			"id": "replies-041-recorded",
+			"scenario": "replies-041",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "colours",
+				"think": "absent",
+				"cap": 192
+			}
+		},
+		{
+			"id": "replies-042-recorded",
+			"scenario": "replies-042",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "sky",
+				"think": "off",
+				"cap": 64
+			}
+		},
+		{
+			"id": "replies-043-recorded",
+			"scenario": "replies-043",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "sky",
+				"think": "on",
+				"cap": 192
+			}
+		},
+		{
+			"id": "replies-044-recorded",
+			"scenario": "replies-044",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "sky",
+				"think": "on",
+				"cap": 15
+			}
+		},
+		{
+			"id": "replies-045-recorded",
+			"scenario": "replies-045",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "prefill",
+				"think": "off",
+				"cap": 32
+			}
+		},
+		{
+			"id": "replies-046-recorded",
+			"scenario": "replies-046",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "main",
+				"prompt": "prefill",
+				"think": "absent",
+				"cap": 32
+			}
+		},
+		{
+			"id": "replies-047-recorded",
+			"scenario": "replies-047",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "reserve",
+				"prompt": "book",
+				"think": "off",
+				"cap": 192
+			}
+		},
+		{
+			"id": "replies-048-recorded",
+			"scenario": "replies-048",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "reserve",
+				"prompt": "book",
+				"think": "off",
+				"cap": 3
+			}
+		},
+		{
+			"id": "replies-049-recorded",
+			"scenario": "replies-049",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "reserve",
+				"prompt": "book",
+				"think": "off",
+				"cap": 22
+			}
+		},
+		{
+			"id": "replies-050-recorded",
+			"scenario": "replies-050",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "reserve",
+				"prompt": "book",
+				"think": "off",
+				"cap": 41
+			}
+		},
+		{
+			"id": "replies-051-recorded",
+			"scenario": "replies-051",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "reserve",
+				"prompt": "book",
+				"think": "absent",
+				"cap": 256
+			}
+		},
+		{
+			"id": "replies-052-recorded",
+			"scenario": "replies-052",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "reserve",
+				"prompt": "markup",
+				"think": "off",
+				"cap": 128
+			}
+		},
+		{
+			"id": "replies-053-recorded",
+			"scenario": "replies-053",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "reserve",
+				"prompt": "markup",
+				"think": "off",
+				"cap": 6
+			}
+		},
+		{
+			"id": "replies-054-recorded",
+			"scenario": "replies-054",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "reserve",
+				"prompt": "markup",
+				"think": "off",
+				"cap": 19
+			}
+		},
+		{
+			"id": "replies-055-recorded",
+			"scenario": "replies-055",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "reserve",
+				"prompt": "markup",
+				"think": "absent",
+				"cap": 256
+			}
+		},
+		{
+			"id": "replies-056-recorded",
+			"scenario": "replies-056",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "reserve",
+				"prompt": "convert",
+				"think": "off",
+				"cap": 96
+			}
+		},
+		{
+			"id": "replies-057-recorded",
+			"scenario": "replies-057",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "reserve",
+				"prompt": "convert",
+				"think": "off",
+				"cap": 15
+			}
+		},
+		{
+			"id": "replies-058-recorded",
+			"scenario": "replies-058",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "reserve",
+				"prompt": "convert",
+				"think": "absent",
+				"cap": 256
+			}
+		},
+		{
+			"id": "replies-059-recorded",
+			"scenario": "replies-059",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "reserve",
+				"prompt": "convert",
+				"think": "absent",
+				"cap": 10
+			}
+		},
+		{
+			"id": "replies-060-recorded",
+			"scenario": "replies-060",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "reserve",
+				"prompt": "planets",
+				"think": "off",
+				"cap": 64
+			}
+		},
+		{
+			"id": "replies-061-recorded",
+			"scenario": "replies-061",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "reserve",
+				"prompt": "planets",
+				"think": "absent",
+				"cap": 192
+			}
+		},
+		{
+			"id": "replies-open-001-recorded",
+			"scenario": "replies-open-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "open",
+				"prompt": "rain",
+				"think": "off",
+				"cap": 96
+			}
+		},
+		{
+			"id": "replies-open-002-recorded",
+			"scenario": "replies-open-002",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "open",
+				"prompt": "rain",
+				"think": "off",
+				"cap": 8
+			}
+		},
+		{
+			"id": "replies-open-003-recorded",
+			"scenario": "replies-open-003",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "output",
+				"role": "open",
+				"prompt": "hello",
+				"think": "absent",
+				"cap": 64
+			}
+		}
+	]
+}

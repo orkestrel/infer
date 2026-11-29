@@ -1,0 +1,12 @@
+{
+	"id": "images-009",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"route": "/api/generate",
+				"body": "{\"model\":\"sealed-qwen3.5:0.8b\",\"prompt\":\"<|im_start|>user\\n[img-0] Describe the picture from top to bottom.<|im_end|>\\n<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n\",\"images\":[\"iVBORw0KGgoAAAANSUhEUgAAAGQAAABGCAIAAAC15KY+AAACVklEQVR42u2Zv0rDUBTGc01dBBFBrIr4b+rSDAXpooPQzTcQERFEgi9wM3TpkheQ9kUUdMigoKCDQro4OOgiUiuIiMMtqEiktLGm55bGxJvv8i1f7iU0h5MfX080vi8gohg/EBoWbQ1oTIOI0pfWi6gCUSm8XBKLHwqIKMaPAHgAPhTAb6gPeHvBKIxWmnKezV4Bz1R+cew5o8PF+a+L1q0rD3hHqKqPm0ywZG/IuKMm4O1Zg3LMunMBeHIB5AC/qSDg7RmDWKvCSMV5MQF4meaiAv5YqKeuaG/DPPm2jJ8oCHh7yqAftu7dZANe9jWkAn6rqF5nFYYr9MPOq0k8qSbgrQfXnjCIJ2UAfyqUFJXuMvdk/EzZEY093qW5rJrc30OVRzTWY1AtvnalRzTbKo9onDfTU2HoG/lW3fWuYETzex89udJ5vQPgzwVEFOMXmMED8KHM4HfwkRWAD+Uj66WAiGL8CoCnAx6LvPQlE4AH4EMBvCsgohivAvBI8KEk+F0Angz4ob3l62xD07RMddBrNthf7Vo556lk5ktmHjbAsrVyDo1DtG0J3tuD7biusw09uzrZrFw9/d5ayIRbX1vV0+8p9JGE9dDVhBlsgGUlM99aSK/rorK+5pfa/QMrMaJp/uLwrA8TUrt9tz8fX19ZnCbWdaymJ8r+fPxUhH0Ure3leZHR/2uC9zU/EnyQ9WECCR4JHgkeNtYJPuZ2IFHZqp8JPmkZvfcEj7ZCgkeCj0OCD15I8G0JPriuSPCpCPsobo2DBJ/UGTwSfJRTdiR4JPh42E8aW0RlxXqEewAAAABJRU5ErkJggg==\"],\"raw\":true,\"stream\":false,\"logprobs\":true,\"top_logprobs\":5,\"options\":{\"temperature\":0,\"top_k\":1,\"repeat_penalty\":1,\"repeat_last_n\":64,\"presence_penalty\":0,\"seed\":0,\"num_batch\":512,\"num_ctx\":8192,\"draft_num_predict\":0,\"num_predict\":48}}"
+			}
+		}
+	]
+}

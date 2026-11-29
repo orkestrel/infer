@@ -1,0 +1,12 @@
+{
+	"id": "images-open-003",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"route": "/api/chat",
+				"body": "{\"model\":\"sealed-qwen3.5:0.8b\",\"messages\":[{\"role\":\"user\",\"content\":\"Name what you see in the picture.\",\"images\":[\"iVBORw0KGgoAAAANSUhEUgAAAMAAAACACAIAAADS5vE8AAAFUElEQVR42u2d32scVRTH9+76vi/zfF725f4PouhFj8Wqpa0bqlam/kBRsNiHaJFoKdVS2waLikGtqdcaSetqlGCVYkeKlhYUFAUdRUVB3+aPEBI3oFhIZuLOPed8v3yhfWn25tx7znzm22SmQ3wchmvbEc92IKiuuigB1ES9/mBLp+NguJ6vWfkDguqK+AQM17YjPoEugppANC7kcH33+oNbUQW4CURDUCOIfgmGa9sRv4wugpBEQ60l0VtBgjCSaKg1iJ6D4dp2xHPoIghJNNxaEn07qgAjiYZag+jXYLi2HfHr6CIISfQmqChn12+Uay2J3maZAYtyNq8ur3pDhVv7V3l1OWbXIom2NmyObepXO776l+CnDUL0vB3/TH4ytlNSRzxvY+QcnfyHBv8EkmgFlHO0ldOzempXPlp5Er1d9el5vvUezatLMbsOSbS4a9aR1BYT/H6VEB31eWKwvHG41lZqR/yWrsFzOP1FBv8UIDpN4jks55TrgegdWmbPc4JWm1efx+x6BWVXkkQX5bMST3zwMwogekG6k0Xm9WG17OI74gXhs+eQ9B4O/mlAdFvULP70jHtAMETfKXf1eXVRxx1AzG5AEj35xj2oKL46GPwBoRC9KNGiwfnqQC1vIxzxGZkte6CjTsHLm6ldmeys8PSMu0IeRA+lVfmZjl7l1WcxuxFJNNREonaEeCTIKtn5v2hazI444pGo69eMhREUvJj/2uuKYucZI9ewle9UDETvkpM7X7DDQTG7CUk0ZEDESyJsBJ//idIC9sURfyAEC/Zb6+3gj6S/SEEQbTMQEgDRd0kYP08aPD559WnMbkYSDalOpYmX07dBgh5zdOpb44iXJVzCpm3On+CPJb7CroQAetrsBWzle08dou9JPoA+bxmCYnYLkmhIcxJ9LnGbJegxRye9O4744+Q5YJ/lDg/+BUA0Mmi1eXSvP9idfCD7iW2I3oIkGtIbRhOfT9zmITrp3XHEqacsRbnXNkS/CIgGRGuG6Dz5JPqcbYjemngSjRYHRDeC6AuJ2zxEJ707jrhIHqIftQ3RrwCiGzn4OcOnZy59iN6Tfh3z6iOrBH1b4isERIOgm0L0xfRtmKBT3xpHLONBp0X5sD0AejX9ReIXC5FBN4Xo+4U8mmPZ2vGJ2R147fcmzvOTRfmgpevXSRkLJf5Cio3hs4xNccSXpDRlUT5gaQK9IWKdkh5xF/y8mdMzL+gRd5LaOq8+tIHP26QsVVgSHfyporxP+/g5JWm5xFdk2QA+S9oOR3xFXI8W5R694+dNWQsW+bKV4KPS0xMlvmzlIZnvKlzSyM47JL6x0Mls1tNFea+u8XNa5LqJv5RrReAsdQsc8Vdyu7Yod2sZP28LXbns134Hv6Di9CyIfu237B/UitnOvHpf+OkRLA0/Ex38O0V5t9CVi5+fxF/rsEBw1lB2R/yNmjvhotwlZ/Ys6qh5V1eUsoh1Tli9/uAR0Tdi/3LMhjEb5tUo1aNzJmZDTQXX+YuFwZ8tyqkEV6Wv1B3ibxU7GV5WW2FH/F1HtYpy2PbgeVdxebuarsdXSatHwY9aOjqrH625vL3+wMTTd2I2FbOpvDo7saMTsykLhbX1dI7g3xtf13b+r1/fkIi/t+xNYmS7BXTEP3Sgv8fS9o0MmyVUTFsS3fgCtLR+o1xrSfRj6m/EYCTRULoQ/SMM17Yj/gldBCGJhltLoveijSAk0VBrEP0LDNe2I/4VXQQhiYZaS6Ifx60EjCQaag2if4Ph2nbEv6OLICTRcGtJ9D60EYQkGmoNov+A4dp2xH+iiyAk0VA7+gsczwWSP+X5rAAAAABJRU5ErkJggg==\"]}],\"stream\":false,\"logprobs\":true,\"options\":{\"temperature\":0,\"top_k\":1,\"repeat_penalty\":1,\"repeat_last_n\":64,\"presence_penalty\":0,\"seed\":0,\"num_batch\":512,\"num_ctx\":8192,\"draft_num_predict\":0,\"num_predict\":64}}"
+			}
+		}
+	]
+}

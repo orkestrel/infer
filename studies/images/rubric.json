@@ -1,0 +1,805 @@
+{
+	"version": "1",
+	"criteria": [
+		{
+			"id": "rule-floor",
+			"scenario": "images-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"rule": "floor",
+				"floor": 384,
+				"margin": 1,
+				"reading": "A position of a raw row is decisive when Ollama’s top log-probability leads its second by at least `margin`. The main raw rows are read whole; reserve raw rows join in scenario order while the main raw rows hold fewer than `floor` decisive positions. The reading refuses a set whose read rows hold fewer."
+			}
+		},
+		{
+			"id": "rule-agree",
+			"scenario": "images-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"rule": "agree",
+				"reading": "On every read raw row, learn’s prompt token count equals prompt_eval_count, and learn’s forced next token equals Ollama’s at every decisive position.",
+				"control": "A swap row is read with its `of` row’s prompt and tokens against the swap row’s image, and fails; Ollama’s own tokens on the swap row differ from the `of` row’s."
+			}
+		},
+		{
+			"id": "rule-generation",
+			"scenario": "images-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"rule": "generation",
+				"reading": "On every main chat row, a greedy reply from createAgent with default options, capped at the row’s num_predict, equals the tokens of the retained chat reply in order."
+			}
+		},
+		{
+			"id": "rule-jpeg",
+			"scenario": "images-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"rule": "jpeg",
+				"reading": "No JPEG image is in this set. JPEG rows are a later supplement set with its own seal, over the public test images the JPEG unit records; this set’s floor holds on its PNG rows alone."
+			}
+		},
+		{
+			"id": "stratum-unresized",
+			"scenario": "images-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "unresized",
+				"main": ["images-001", "images-002", "images-003", "images-031"],
+				"reserve": ["images-021", "images-039"],
+				"open": ["images-open-001", "images-open-003"],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-downscaled",
+			"scenario": "images-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "downscaled",
+				"main": ["images-004", "images-005", "images-006", "images-032"],
+				"reserve": ["images-022", "images-040"],
+				"open": [],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-upscaled",
+			"scenario": "images-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "upscaled",
+				"main": ["images-007", "images-008", "images-009", "images-033"],
+				"reserve": ["images-023", "images-041"],
+				"open": ["images-open-002"],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-portrait",
+			"scenario": "images-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "portrait",
+				"main": ["images-010", "images-011", "images-034"],
+				"reserve": ["images-024"],
+				"open": [],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-landscape",
+			"scenario": "images-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "landscape",
+				"main": ["images-012", "images-013", "images-035"],
+				"reserve": ["images-025"],
+				"open": [],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-large",
+			"scenario": "images-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "large",
+				"main": ["images-014", "images-015", "images-036"],
+				"reserve": ["images-026"],
+				"open": [],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-pair",
+			"scenario": "images-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "pair",
+				"main": ["images-016", "images-017", "images-018", "images-037"],
+				"reserve": ["images-027"],
+				"open": [],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-history",
+			"scenario": "images-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "history",
+				"main": ["images-019", "images-020", "images-038"],
+				"reserve": ["images-028"],
+				"open": [],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-swap",
+			"scenario": "images-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "swap",
+				"main": [],
+				"reserve": [],
+				"open": [],
+				"control": ["images-029", "images-030"]
+			}
+		},
+		{
+			"id": "images-001-recorded",
+			"scenario": "images-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "unresized",
+				"role": "main",
+				"form": "raw",
+				"pictures": ["square"]
+			}
+		},
+		{
+			"id": "images-002-recorded",
+			"scenario": "images-002",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "unresized",
+				"role": "main",
+				"form": "raw",
+				"pictures": ["square"]
+			}
+		},
+		{
+			"id": "images-003-recorded",
+			"scenario": "images-003",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "unresized",
+				"role": "main",
+				"form": "raw",
+				"pictures": ["square"]
+			}
+		},
+		{
+			"id": "images-004-recorded",
+			"scenario": "images-004",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "downscaled",
+				"role": "main",
+				"form": "raw",
+				"pictures": ["shrunk"]
+			}
+		},
+		{
+			"id": "images-005-recorded",
+			"scenario": "images-005",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "downscaled",
+				"role": "main",
+				"form": "raw",
+				"pictures": ["shrunk"]
+			}
+		},
+		{
+			"id": "images-006-recorded",
+			"scenario": "images-006",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "downscaled",
+				"role": "main",
+				"form": "raw",
+				"pictures": ["deep"]
+			}
+		},
+		{
+			"id": "images-007-recorded",
+			"scenario": "images-007",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "upscaled",
+				"role": "main",
+				"form": "raw",
+				"pictures": ["grown"]
+			}
+		},
+		{
+			"id": "images-008-recorded",
+			"scenario": "images-008",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "upscaled",
+				"role": "main",
+				"form": "raw",
+				"pictures": ["grown"]
+			}
+		},
+		{
+			"id": "images-009-recorded",
+			"scenario": "images-009",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "upscaled",
+				"role": "main",
+				"form": "raw",
+				"pictures": ["wide"]
+			}
+		},
+		{
+			"id": "images-010-recorded",
+			"scenario": "images-010",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "portrait",
+				"role": "main",
+				"form": "raw",
+				"pictures": ["portrait"]
+			}
+		},
+		{
+			"id": "images-011-recorded",
+			"scenario": "images-011",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "portrait",
+				"role": "main",
+				"form": "raw",
+				"pictures": ["portrait"]
+			}
+		},
+		{
+			"id": "images-012-recorded",
+			"scenario": "images-012",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "landscape",
+				"role": "main",
+				"form": "raw",
+				"pictures": ["landscape"]
+			}
+		},
+		{
+			"id": "images-013-recorded",
+			"scenario": "images-013",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "landscape",
+				"role": "main",
+				"form": "raw",
+				"pictures": ["landscape"]
+			}
+		},
+		{
+			"id": "images-014-recorded",
+			"scenario": "images-014",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "large",
+				"role": "main",
+				"form": "raw",
+				"pictures": ["large"]
+			}
+		},
+		{
+			"id": "images-015-recorded",
+			"scenario": "images-015",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "large",
+				"role": "main",
+				"form": "raw",
+				"pictures": ["large"]
+			}
+		},
+		{
+			"id": "images-016-recorded",
+			"scenario": "images-016",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "pair",
+				"role": "main",
+				"form": "raw",
+				"pictures": ["first", "second"]
+			}
+		},
+		{
+			"id": "images-017-recorded",
+			"scenario": "images-017",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "pair",
+				"role": "main",
+				"form": "raw",
+				"pictures": ["first", "second"]
+			}
+		},
+		{
+			"id": "images-018-recorded",
+			"scenario": "images-018",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "pair",
+				"role": "main",
+				"form": "raw",
+				"pictures": ["second", "first"]
+			}
+		},
+		{
+			"id": "images-019-recorded",
+			"scenario": "images-019",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "history",
+				"role": "main",
+				"form": "raw",
+				"pictures": ["earlier"]
+			}
+		},
+		{
+			"id": "images-020-recorded",
+			"scenario": "images-020",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "history",
+				"role": "main",
+				"form": "raw",
+				"pictures": ["earlier"]
+			}
+		},
+		{
+			"id": "images-021-recorded",
+			"scenario": "images-021",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "unresized",
+				"role": "reserve",
+				"form": "raw",
+				"pictures": ["spare"]
+			}
+		},
+		{
+			"id": "images-022-recorded",
+			"scenario": "images-022",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "downscaled",
+				"role": "reserve",
+				"form": "raw",
+				"pictures": ["spareShrunk"]
+			}
+		},
+		{
+			"id": "images-023-recorded",
+			"scenario": "images-023",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "upscaled",
+				"role": "reserve",
+				"form": "raw",
+				"pictures": ["spareGrown"]
+			}
+		},
+		{
+			"id": "images-024-recorded",
+			"scenario": "images-024",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "portrait",
+				"role": "reserve",
+				"form": "raw",
+				"pictures": ["sparePortrait"]
+			}
+		},
+		{
+			"id": "images-025-recorded",
+			"scenario": "images-025",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "landscape",
+				"role": "reserve",
+				"form": "raw",
+				"pictures": ["spareLandscape"]
+			}
+		},
+		{
+			"id": "images-026-recorded",
+			"scenario": "images-026",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "large",
+				"role": "reserve",
+				"form": "raw",
+				"pictures": ["spareLarge"]
+			}
+		},
+		{
+			"id": "images-027-recorded",
+			"scenario": "images-027",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "pair",
+				"role": "reserve",
+				"form": "raw",
+				"pictures": ["spare", "square"]
+			}
+		},
+		{
+			"id": "images-028-recorded",
+			"scenario": "images-028",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "history",
+				"role": "reserve",
+				"form": "raw",
+				"pictures": ["spare"]
+			}
+		},
+		{
+			"id": "images-029-recorded",
+			"scenario": "images-029",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "swap",
+				"role": "control",
+				"form": "raw",
+				"pictures": ["swapSquare"],
+				"of": 1
+			}
+		},
+		{
+			"id": "images-030-recorded",
+			"scenario": "images-030",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "swap",
+				"role": "control",
+				"form": "raw",
+				"pictures": ["swapShrunk"],
+				"of": 4
+			}
+		},
+		{
+			"id": "images-open-001-recorded",
+			"scenario": "images-open-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "unresized",
+				"role": "open",
+				"form": "raw",
+				"pictures": ["openSmall"]
+			}
+		},
+		{
+			"id": "images-open-002-recorded",
+			"scenario": "images-open-002",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "upscaled",
+				"role": "open",
+				"form": "raw",
+				"pictures": ["openGrown"]
+			}
+		},
+		{
+			"id": "images-031-recorded",
+			"scenario": "images-031",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "unresized",
+				"role": "main",
+				"form": "chat",
+				"of": 1
+			}
+		},
+		{
+			"id": "images-032-recorded",
+			"scenario": "images-032",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "downscaled",
+				"role": "main",
+				"form": "chat",
+				"of": 4
+			}
+		},
+		{
+			"id": "images-033-recorded",
+			"scenario": "images-033",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "upscaled",
+				"role": "main",
+				"form": "chat",
+				"of": 7
+			}
+		},
+		{
+			"id": "images-034-recorded",
+			"scenario": "images-034",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "portrait",
+				"role": "main",
+				"form": "chat",
+				"of": 10
+			}
+		},
+		{
+			"id": "images-035-recorded",
+			"scenario": "images-035",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "landscape",
+				"role": "main",
+				"form": "chat",
+				"of": 12
+			}
+		},
+		{
+			"id": "images-036-recorded",
+			"scenario": "images-036",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "large",
+				"role": "main",
+				"form": "chat",
+				"of": 14
+			}
+		},
+		{
+			"id": "images-037-recorded",
+			"scenario": "images-037",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "pair",
+				"role": "main",
+				"form": "chat",
+				"of": 16
+			}
+		},
+		{
+			"id": "images-038-recorded",
+			"scenario": "images-038",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "history",
+				"role": "main",
+				"form": "chat",
+				"of": 19
+			}
+		},
+		{
+			"id": "images-039-recorded",
+			"scenario": "images-039",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "unresized",
+				"role": "reserve",
+				"form": "chat",
+				"of": 21
+			}
+		},
+		{
+			"id": "images-040-recorded",
+			"scenario": "images-040",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "downscaled",
+				"role": "reserve",
+				"form": "chat",
+				"of": 22
+			}
+		},
+		{
+			"id": "images-041-recorded",
+			"scenario": "images-041",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "upscaled",
+				"role": "reserve",
+				"form": "chat",
+				"of": 23
+			}
+		},
+		{
+			"id": "images-open-003-recorded",
+			"scenario": "images-open-003",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "unresized",
+				"role": "open",
+				"form": "chat",
+				"of": 31
+			}
+		}
+	]
+}

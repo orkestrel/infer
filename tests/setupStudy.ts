@@ -46,6 +46,12 @@ import {
 } from '@orkestrel/study/server'
 import { createLoopback } from '@orkestrel/test/server'
 import { createHash } from 'node:crypto'
+import { appendFileSync } from 'node:fs'
+import { createServer as createWebServer } from 'node:http'
+import { StudyControl, StudyMeter, StudyScope } from '@orkestrel/study'
+import { createRecorder } from '@orkestrel/test'
+import { createScratch, destroyScratch } from '@orkestrel/test/server'
+import { StudyQwen35Session } from '../studies/qwen35/sessions/StudyQwen35Session.js'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { readFile, readdir } from 'node:fs/promises'
 import { createServer } from 'node:net'
@@ -1625,4 +1631,281 @@ export function buildStudyConsumerTurn(options: {
  */
 export function buildStudyGenerationRubric(criteria: StudyRubric['criteria']): StudyRubric {
 	return { version: '1', criteria }
+}
+
+/** Names step 1's sealed Qwen3.5 sets, each a declaration of the `qwen35` driver whose scenario ids carry its name. */
+export const STUDY_QWEN35_SETS: readonly string[] = Object.freeze([
+	'renders',
+	'replies',
+	'images',
+	'draft',
+	'penalty',
+])
+
+/**
+ * Holds each Qwen3.5 set's seal: Study's fixtures digest and rubric digest of its declaration, and
+ * learn's `computeStudySetDigest` over its scenario files and rubric.
+ */
+export const STUDY_QWEN35_SEALS: Readonly<Record<string, Readonly<Record<string, string>>>> =
+	Object.freeze({
+		renders: {
+			fixtures: '4939f2a7dc10ae21f4e51df0dacca2a6411aa621ad6734e10488334b5c4a9886',
+			rubric: 'df94b8086c07e2d28b88eedd7221570694c64b955abfbc49a8da8b078e4ad6f7',
+			files: '66bd6b6efa75109911bde055907f73740fbf82adc29004d099d6e04652cdf487',
+		},
+		replies: {
+			fixtures: 'a916757430dfbf7e20030a91bf6da8675be69bba8935e2d373d36c3983caec33',
+			rubric: 'de8c672eea8dd3cbde515c756a01b24c63385a0d54c1d148b0b55f7b6a3a352a',
+			files: 'a15c13ac0eac8860258e66762e68a035fc4ef050f9c544624bdc4a252fa0177b',
+		},
+		images: {
+			fixtures: '13cc438d125cb5a733dafd0215bd002e0e6bc10ce86f7f240afc501ea0633923',
+			rubric: 'c192b14e363f5f69927f7bce6d3307c72b1890e29d5038d0dc24b8d37c4680c0',
+			files: 'a4ca826a351f2e1265b8b7ad5a8566cee4812a138921ea14da2b4386e01d88e2',
+		},
+		draft: {
+			fixtures: '141adda9c85bf367c034aefe10420039ebd0312e9c1848c22e58eb80ccece478',
+			rubric: 'f12a025c9622e20917d0cc11ab3ceeb8c9f974fde8d68f441280cf82af7ed87a',
+			files: '41700949d5057c3fa7e50b1c50b3c06a5baa088e2a98fcdaadec105592500696',
+		},
+		penalty: {
+			fixtures: '8230b76de2ccb953084b914c1c452008b82c9b80c05af6793a17a989ffe783d0',
+			rubric: '8258b5ed776e6f86e8d1c3e4be6cfad794f665ed9e9c98c00500dedb540fe097',
+			files: 'e8aac569be754a46827bb2dfed3f9eaf4d7ec15b41f8e82e4a987809659183c9',
+		},
+	})
+
+/**
+ * Reads the profile the Qwen3.5 sets run under, `studies/qwen35/profiles/qwen35.json`.
+ * @returns The parsed profile.
+ */
+export async function readStudyQwen35Profile(): Promise<StudyProfile> {
+	return parseStudyProfile(
+		parseJSON(
+			await readFile(join(WORKSPACE_ROOT, 'studies', 'qwen35', 'profiles', 'qwen35.json'), 'utf8'),
+		),
+	)
+}
+
+/**
+ * Reads one Qwen3.5 set from its committed files: its declaration, and its three digests.
+ * @param name - The set's name, which names its study directory.
+ * @returns The declaration, the scenario files and rubric as bytes, and the digests keyed `fixtures`, `rubric`, and `files`.
+ */
+export async function readStudyQwen35Set(name: string) {
+	const declaration = await readStudyDeclaration(WORKSPACE_ROOT, name)
+	const files = await readStudySetFiles([
+		...declaration.definition.scenarios.map((id) => `studies/qwen35/scenarios/${id}.json`),
+		`studies/${name}/rubric.json`,
+	])
+	return {
+		declaration,
+		files,
+		digests: {
+			fixtures: computeStudyFixtureDigest(declaration.definition, declaration.fixtures),
+			rubric: hashStudyBytes(encodeStudyJSON(declaration.rubric)),
+			files: computeStudySetDigest(files),
+		},
+	}
+}
+
+/** Holds one request a sealed Qwen3.5 scenario sends: its set, its scenario, its route, and its parsed body with the body's options. */
+export interface StudyQwen35Request {
+	readonly set: string
+	readonly scenario: string
+	readonly route: string
+	readonly body: Readonly<Record<string, unknown>>
+	readonly options: Readonly<Record<string, unknown>>
+}
+
+/**
+ * Reads the request each scenario of every sealed Qwen3.5 set sends, in each declaration's order.
+ * @returns The requests.
+ * @throws Thrown when a scenario holds no goal input with a route and a JSON object body with options.
+ */
+export async function readStudyQwen35Requests(): Promise<readonly StudyQwen35Request[]> {
+	const sets = await Promise.all(STUDY_QWEN35_SETS.map((name) => readStudyQwen35Set(name)))
+	return sets.flatMap(({ declaration }) =>
+		declaration.scenarios.map((scenario) => {
+			const input = scenario.goals[0]?.input
+			const body = isRecord(input) && isString(input.body) ? parseJSON(input.body) : undefined
+			if (!isRecord(input) || !isString(input.route) || !isRecord(body) || !isRecord(body.options))
+				throw new Error(`Scenario ${scenario.id} sends no request`)
+			return {
+				set: declaration.definition.name,
+				scenario: scenario.id,
+				route: input.route,
+				body,
+				options: body.options,
+			}
+		}),
+	)
+}
+
+/** Holds one stratum a Qwen3.5 rubric declares: its name, and the scenario ids of each role. */
+export interface StudyQwen35Stratum {
+	readonly stratum: string
+	readonly main: readonly string[]
+	readonly reserve: readonly string[]
+	readonly open: readonly string[]
+	readonly control: readonly string[]
+}
+
+/**
+ * Reads the strata a Qwen3.5 rubric declares in its `stratum` criteria.
+ * @param criteria - The rubric's criteria.
+ * @returns Each stratum with its scenario ids by role.
+ */
+export function readStudyQwen35Strata(
+	criteria: StudyRubric['criteria'],
+): readonly StudyQwen35Stratum[] {
+	return criteria
+		.map((criterion): unknown => criterion.assertion)
+		.filter(isRecord)
+		.filter((assertion) => assertion.rule === 'stratum')
+		.map((assertion) => ({
+			stratum: String(assertion.stratum),
+			main: (isArray(assertion.main) ? assertion.main : []).filter(isString),
+			reserve: (isArray(assertion.reserve) ? assertion.reserve : []).filter(isString),
+			open: (isArray(assertion.open) ? assertion.open : []).filter(isString),
+			control: (isArray(assertion.control) ? assertion.control : []).filter(isString),
+		}))
+}
+
+/**
+ * Names the size classes of each picture the image requests send, read from each PNG's header
+ * against llama.cpp's size rule: a picture whose sides are multiples of 32 within the pixel limits
+ * is `unresized`, one past 4,194,304 pixels `large`, one under 8,192 pixels `grown`, one taller than
+ * wide `portrait`, and one wider than tall with an uneven width `landscape`.
+ * @param requests - The image set's requests.
+ * @returns The classes any sent picture falls in, sorted.
+ */
+export function collectStudyQwen35Classes(
+	requests: readonly StudyQwen35Request[],
+): readonly string[] {
+	const sizes = requests
+		.flatMap((request) => (isArray(request.body.images) ? request.body.images : []))
+		.map((image) => {
+			const header = Buffer.from(String(image), 'base64')
+			return { width: header.readUInt32BE(16), height: header.readUInt32BE(20) }
+		})
+	return [
+		...new Set(
+			sizes.flatMap(({ width, height }) => {
+				const area = width * height
+				return [
+					...(width % 32 === 0 && height % 32 === 0 && area >= 8_192 && area <= 4_194_304
+						? ['unresized']
+						: []),
+					...(area > 4_194_304 ? ['large'] : []),
+					...(area < 8_192 ? ['grown'] : []),
+					...(height > width ? ['portrait'] : []),
+					...(width > height && width % 32 !== 0 ? ['landscape'] : []),
+				]
+			}),
+		),
+	].toSorted()
+}
+
+/** Configures the Qwen3.5 protocol server: the model it lists, its digest, the video memory it reports, and the log file it appends draft lines to. */
+export interface StudyQwen35ServerOptions {
+	readonly model: string
+	readonly digest: string
+	readonly vram: number
+	readonly log: string
+}
+
+/**
+ * Builds the server the Qwen3.5 driver's proofs and rehearsal answer from, which speaks the routes
+ * the driver sends: `/api/version`, `/api/tags`, `/api/ps`, `/api/chat`, and `/api/generate`. A
+ * generate or chat request is answered with one fixed reply, and a request whose options ask for
+ * draft tokens appends `llama-server`'s acceptance line to the log after the reply, as a daemon
+ * relays it.
+ * @param options - The listed model, its digest, the reported `size_vram`, and the log file.
+ * @returns The unstarted server, for `createLoopback` or a fixed port.
+ */
+export function createStudyQwen35Server(options: StudyQwen35ServerOptions) {
+	return createWebServer((request, response) => {
+		const chunks: Buffer[] = []
+		request.on('data', (chunk: Buffer) => chunks.push(chunk))
+		request.on('end', () => {
+			const body = parseJSON(Buffer.concat(chunks).toString('utf8'))
+			const settings = isRecord(body) && isRecord(body.options) ? body.options : undefined
+			const reply =
+				request.url === '/api/version'
+					? { version: '0.0.0' }
+					: request.url === '/api/tags'
+						? { models: [{ name: options.model, digest: options.digest }] }
+						: request.url === '/api/ps'
+							? { models: [{ name: options.model, size_vram: options.vram }] }
+							: { model: options.model, done: true, prompt_eval_count: 3, eval_count: 1 }
+			response.writeHead(200, { 'content-type': 'application/json' })
+			response.end(JSON.stringify(reply))
+			if (isNumber(settings?.draft_num_predict) && settings.draft_num_predict > 0)
+				appendFileSync(
+					options.log,
+					'slot print_timing: id  0 | task 0 | draft acceptance = 0.50000 (    3 accepted /     6 generated), mean len =  2.00\n',
+				)
+		})
+	})
+}
+
+/**
+ * Builds one Qwen3.5 trial against its protocol server: a started server, a session over the
+ * tracked profile pointed at it, and a goal context whose meter is Study's own and whose evidence a
+ * recorder keeps.
+ * @param options - The digest the server lists, when it differs from the profile's, and the video memory it reports.
+ * @returns The session, the context, the recorder of evidence rows, and the profile's model, with a teardown.
+ */
+export async function createStudyQwen35Trial(
+	options: { readonly digest?: string; readonly vram?: number } = {},
+) {
+	const profile = await readStudyQwen35Profile()
+	const provider = profile.provider
+	if (provider === undefined) throw new Error('The Qwen3.5 profile names no provider')
+	const scratch = createScratch({ prefix: 'learn-study-qwen35-' })
+	const log = join(scratch.path, 'daemon.log')
+	writeFileSync(log, '')
+	const loopback = await createLoopback(
+		createStudyQwen35Server({
+			model: provider.model,
+			digest: options.digest ?? provider.digest.model ?? '',
+			vram: options.vram ?? 0,
+			log,
+		}),
+	)
+	const served = {
+		...profile,
+		provider: { ...provider, url: loopback.url },
+		settings: { log },
+	}
+	const control = new StudyControl()
+	const scope = new StudyScope({ limit: profile.bounds.goal, control, label: 'Goal' })
+	const meter = new StudyMeter({ request: profile.bounds.request, scopes: [scope], control })
+	const rows = createRecorder<[StudyEvidence]>()
+	const session = new StudyQwen35Session({
+		...STUDY_GENERATION_MODULES,
+		profile: served,
+		directory: scratch.path,
+		settings: served.settings,
+		signal: control.signal,
+	})
+	return {
+		model: provider.model,
+		rows,
+		session,
+		context: {
+			signal: control.signal,
+			meter,
+			evidence: { append: async (row: StudyEvidence) => rows.handler(row) },
+		},
+		async destroy() {
+			await session.close()
+			meter.close()
+			scope.close()
+			control.close()
+			await loopback.destroy()
+			await destroyScratch(scratch)
+		},
+	}
 }

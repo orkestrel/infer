@@ -1,0 +1,473 @@
+{
+	"version": "1",
+	"criteria": [
+		{
+			"id": "rule-tokens",
+			"scenario": "draft-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"rule": "tokens",
+				"reading": "On every main pair, learn’s greedy tokens with the draft equal learn’s without it, and equal Ollama’s tokens on both rows of the pair, at every position. Ollama’s own two rows of a pair are compared the same way, and a difference between them is reported."
+			}
+		},
+		{
+			"id": "rule-counts",
+			"scenario": "draft-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"rule": "counts",
+				"tolerance": {
+					"share": 0.02
+				},
+				"reading": "Over the main draft-2 rows together, learn’s accepted draft tokens differ from the daemon log’s accepted total by at most `tolerance.share` of that total, and its generated draft tokens from the log’s generated total by at most the same share of that total. Per-row differences are reported beside the totals.",
+				"control": "A draft block given a wrong eh_proj row keeps the tokens and its accepted total falls outside the tolerance."
+			}
+		},
+		{
+			"id": "stratum-draft-2",
+			"scenario": "draft-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "draft-2",
+				"main": [
+					"draft-001",
+					"draft-002",
+					"draft-003",
+					"draft-004",
+					"draft-005",
+					"draft-006",
+					"draft-007",
+					"draft-008",
+					"draft-009",
+					"draft-010"
+				],
+				"reserve": ["draft-011", "draft-012", "draft-013"],
+				"open": ["draft-open-001", "draft-open-002"],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-draft-0",
+			"scenario": "draft-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "draft-0",
+				"main": [
+					"draft-014",
+					"draft-015",
+					"draft-016",
+					"draft-017",
+					"draft-018",
+					"draft-019",
+					"draft-020",
+					"draft-021",
+					"draft-022",
+					"draft-023"
+				],
+				"reserve": ["draft-024", "draft-025", "draft-026"],
+				"open": ["draft-open-003", "draft-open-004"],
+				"control": []
+			}
+		},
+		{
+			"id": "draft-001-recorded",
+			"scenario": "draft-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-2",
+				"role": "main",
+				"pair": "main-1"
+			}
+		},
+		{
+			"id": "draft-002-recorded",
+			"scenario": "draft-002",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-2",
+				"role": "main",
+				"pair": "main-2"
+			}
+		},
+		{
+			"id": "draft-003-recorded",
+			"scenario": "draft-003",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-2",
+				"role": "main",
+				"pair": "main-3"
+			}
+		},
+		{
+			"id": "draft-004-recorded",
+			"scenario": "draft-004",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-2",
+				"role": "main",
+				"pair": "main-4"
+			}
+		},
+		{
+			"id": "draft-005-recorded",
+			"scenario": "draft-005",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-2",
+				"role": "main",
+				"pair": "main-5"
+			}
+		},
+		{
+			"id": "draft-006-recorded",
+			"scenario": "draft-006",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-2",
+				"role": "main",
+				"pair": "main-6"
+			}
+		},
+		{
+			"id": "draft-007-recorded",
+			"scenario": "draft-007",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-2",
+				"role": "main",
+				"pair": "main-7"
+			}
+		},
+		{
+			"id": "draft-008-recorded",
+			"scenario": "draft-008",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-2",
+				"role": "main",
+				"pair": "main-8"
+			}
+		},
+		{
+			"id": "draft-009-recorded",
+			"scenario": "draft-009",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-2",
+				"role": "main",
+				"pair": "main-9"
+			}
+		},
+		{
+			"id": "draft-010-recorded",
+			"scenario": "draft-010",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-2",
+				"role": "main",
+				"pair": "main-10"
+			}
+		},
+		{
+			"id": "draft-011-recorded",
+			"scenario": "draft-011",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-2",
+				"role": "reserve",
+				"pair": "reserve-1"
+			}
+		},
+		{
+			"id": "draft-012-recorded",
+			"scenario": "draft-012",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-2",
+				"role": "reserve",
+				"pair": "reserve-2"
+			}
+		},
+		{
+			"id": "draft-013-recorded",
+			"scenario": "draft-013",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-2",
+				"role": "reserve",
+				"pair": "reserve-3"
+			}
+		},
+		{
+			"id": "draft-open-001-recorded",
+			"scenario": "draft-open-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-2",
+				"role": "open",
+				"pair": "open-1"
+			}
+		},
+		{
+			"id": "draft-open-002-recorded",
+			"scenario": "draft-open-002",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-2",
+				"role": "open",
+				"pair": "open-2"
+			}
+		},
+		{
+			"id": "draft-014-recorded",
+			"scenario": "draft-014",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-0",
+				"role": "main",
+				"pair": "main-1"
+			}
+		},
+		{
+			"id": "draft-015-recorded",
+			"scenario": "draft-015",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-0",
+				"role": "main",
+				"pair": "main-2"
+			}
+		},
+		{
+			"id": "draft-016-recorded",
+			"scenario": "draft-016",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-0",
+				"role": "main",
+				"pair": "main-3"
+			}
+		},
+		{
+			"id": "draft-017-recorded",
+			"scenario": "draft-017",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-0",
+				"role": "main",
+				"pair": "main-4"
+			}
+		},
+		{
+			"id": "draft-018-recorded",
+			"scenario": "draft-018",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-0",
+				"role": "main",
+				"pair": "main-5"
+			}
+		},
+		{
+			"id": "draft-019-recorded",
+			"scenario": "draft-019",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-0",
+				"role": "main",
+				"pair": "main-6"
+			}
+		},
+		{
+			"id": "draft-020-recorded",
+			"scenario": "draft-020",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-0",
+				"role": "main",
+				"pair": "main-7"
+			}
+		},
+		{
+			"id": "draft-021-recorded",
+			"scenario": "draft-021",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-0",
+				"role": "main",
+				"pair": "main-8"
+			}
+		},
+		{
+			"id": "draft-022-recorded",
+			"scenario": "draft-022",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-0",
+				"role": "main",
+				"pair": "main-9"
+			}
+		},
+		{
+			"id": "draft-023-recorded",
+			"scenario": "draft-023",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-0",
+				"role": "main",
+				"pair": "main-10"
+			}
+		},
+		{
+			"id": "draft-024-recorded",
+			"scenario": "draft-024",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-0",
+				"role": "reserve",
+				"pair": "reserve-1"
+			}
+		},
+		{
+			"id": "draft-025-recorded",
+			"scenario": "draft-025",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-0",
+				"role": "reserve",
+				"pair": "reserve-2"
+			}
+		},
+		{
+			"id": "draft-026-recorded",
+			"scenario": "draft-026",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-0",
+				"role": "reserve",
+				"pair": "reserve-3"
+			}
+		},
+		{
+			"id": "draft-open-003-recorded",
+			"scenario": "draft-open-003",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-0",
+				"role": "open",
+				"pair": "open-1"
+			}
+		},
+		{
+			"id": "draft-open-004-recorded",
+			"scenario": "draft-open-004",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "draft-0",
+				"role": "open",
+				"pair": "open-2"
+			}
+		}
+	]
+}

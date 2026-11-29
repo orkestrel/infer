@@ -1,0 +1,12 @@
+{
+	"id": "renders-036",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"route": "/api/chat",
+				"body": "{\"model\":\"sealed-qwen3.5:0.8b\",\"messages\":[{\"role\":\"user\",\"content\":\"Add 4 and 5.\"},{\"role\":\"assistant\",\"content\":\"Reasoning that has no opening tag.\\n</think>\\n\\nI will add.\",\"tool_calls\":[{\"function\":{\"name\":\"add_numbers\",\"arguments\":{\"a\":4,\"b\":5}}}]},{\"role\":\"tool\",\"content\":\"9\",\"tool_name\":\"add_numbers\"},{\"role\":\"assistant\",\"content\":\"<think>\\nx\\n</think>\"},{\"role\":\"tool\",\"content\":\"extra\",\"tool_name\":\"add_numbers\"}],\"tools\":[{\"function\":{\"parameters\":{\"required\":[\"a\",\"b\"],\"properties\":{\"b\":{\"description\":\"The second whole number.\",\"type\":\"integer\"},\"a\":{\"description\":\"The first whole number.\",\"type\":\"integer\"}},\"type\":\"object\"},\"description\":\"Add two whole numbers.\",\"name\":\"add_numbers\"},\"type\":\"function\"}],\"stream\":false,\"_debug_render_only\":true,\"options\":{\"temperature\":0,\"top_k\":1,\"repeat_penalty\":1,\"repeat_last_n\":64,\"presence_penalty\":0,\"seed\":0,\"num_batch\":512,\"num_ctx\":8192,\"draft_num_predict\":0,\"num_predict\":1}}"
+			}
+		}
+	]
+}

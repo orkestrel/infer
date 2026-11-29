@@ -1,0 +1,1337 @@
+{
+	"version": "1",
+	"criteria": [
+		{
+			"id": "rule-bytes",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"rule": "bytes",
+				"reading": "On every main row, learn’s prompt for the body’s messages, tools, and think equals the retained reply’s _debug_info.rendered_template byte for byte. A reserve row of a stratum is read only after a repair round on that stratum.",
+				"control": "A render with one tool key out of Go’s order differs from the retained prompt on a tools row."
+			}
+		},
+		{
+			"id": "stratum-field-before-on",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "field-before-on",
+				"main": ["renders-001", "renders-002"],
+				"reserve": ["renders-003"],
+				"open": [],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-field-before-off",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "field-before-off",
+				"main": ["renders-004", "renders-005"],
+				"reserve": ["renders-006"],
+				"open": [],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-field-before-absent",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "field-before-absent",
+				"main": ["renders-007", "renders-008"],
+				"reserve": ["renders-009"],
+				"open": ["renders-open-001"],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-field-after-on",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "field-after-on",
+				"main": ["renders-010", "renders-011"],
+				"reserve": ["renders-012"],
+				"open": [],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-field-after-off",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "field-after-off",
+				"main": ["renders-013", "renders-014"],
+				"reserve": ["renders-015"],
+				"open": [],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-field-after-absent",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "field-after-absent",
+				"main": ["renders-016", "renders-017"],
+				"reserve": ["renders-018"],
+				"open": ["renders-open-002"],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-tags-before-on",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "tags-before-on",
+				"main": ["renders-019", "renders-020"],
+				"reserve": ["renders-021"],
+				"open": [],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-tags-before-off",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "tags-before-off",
+				"main": ["renders-022", "renders-023"],
+				"reserve": ["renders-024"],
+				"open": [],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-tags-before-absent",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "tags-before-absent",
+				"main": ["renders-025", "renders-026"],
+				"reserve": ["renders-027"],
+				"open": ["renders-open-003"],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-tags-after-on",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "tags-after-on",
+				"main": ["renders-028", "renders-029"],
+				"reserve": ["renders-030"],
+				"open": [],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-tags-after-off",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "tags-after-off",
+				"main": ["renders-031", "renders-032"],
+				"reserve": ["renders-033"],
+				"open": [],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-tags-after-absent",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "tags-after-absent",
+				"main": ["renders-034", "renders-035"],
+				"reserve": ["renders-036"],
+				"open": ["renders-open-004"],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-tools-on",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "tools-on",
+				"main": ["renders-037", "renders-038"],
+				"reserve": ["renders-039"],
+				"open": [],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-tools-off",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "tools-off",
+				"main": ["renders-040", "renders-041"],
+				"reserve": ["renders-042"],
+				"open": [],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-tools-absent",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "tools-absent",
+				"main": ["renders-043", "renders-044"],
+				"reserve": ["renders-045"],
+				"open": ["renders-open-005"],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-arguments-on",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "arguments-on",
+				"main": ["renders-046", "renders-047"],
+				"reserve": ["renders-048"],
+				"open": [],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-arguments-off",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "arguments-off",
+				"main": ["renders-049", "renders-050"],
+				"reserve": ["renders-051"],
+				"open": [],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-arguments-absent",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "arguments-absent",
+				"main": ["renders-052", "renders-053"],
+				"reserve": ["renders-054"],
+				"open": ["renders-open-006"],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-results-on",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "results-on",
+				"main": ["renders-055", "renders-056"],
+				"reserve": ["renders-057"],
+				"open": [],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-results-off",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "results-off",
+				"main": ["renders-058", "renders-059"],
+				"reserve": ["renders-060"],
+				"open": [],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-results-absent",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "results-absent",
+				"main": ["renders-061", "renders-062"],
+				"reserve": ["renders-063"],
+				"open": ["renders-open-007"],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-whitespace-on",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "whitespace-on",
+				"main": ["renders-064", "renders-065"],
+				"reserve": ["renders-066"],
+				"open": [],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-whitespace-off",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "whitespace-off",
+				"main": ["renders-067", "renders-068"],
+				"reserve": ["renders-069"],
+				"open": [],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-whitespace-absent",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "whitespace-absent",
+				"main": ["renders-070", "renders-071"],
+				"reserve": ["renders-072"],
+				"open": ["renders-open-008"],
+				"control": []
+			}
+		},
+		{
+			"id": "renders-001-recorded",
+			"scenario": "renders-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "field-before-on",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-002-recorded",
+			"scenario": "renders-002",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "field-before-on",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-003-recorded",
+			"scenario": "renders-003",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "field-before-on",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "renders-004-recorded",
+			"scenario": "renders-004",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "field-before-off",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-005-recorded",
+			"scenario": "renders-005",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "field-before-off",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-006-recorded",
+			"scenario": "renders-006",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "field-before-off",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "renders-007-recorded",
+			"scenario": "renders-007",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "field-before-absent",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-008-recorded",
+			"scenario": "renders-008",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "field-before-absent",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-009-recorded",
+			"scenario": "renders-009",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "field-before-absent",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "renders-open-001-recorded",
+			"scenario": "renders-open-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "field-before-absent",
+				"role": "open"
+			}
+		},
+		{
+			"id": "renders-010-recorded",
+			"scenario": "renders-010",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "field-after-on",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-011-recorded",
+			"scenario": "renders-011",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "field-after-on",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-012-recorded",
+			"scenario": "renders-012",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "field-after-on",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "renders-013-recorded",
+			"scenario": "renders-013",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "field-after-off",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-014-recorded",
+			"scenario": "renders-014",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "field-after-off",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-015-recorded",
+			"scenario": "renders-015",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "field-after-off",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "renders-016-recorded",
+			"scenario": "renders-016",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "field-after-absent",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-017-recorded",
+			"scenario": "renders-017",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "field-after-absent",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-018-recorded",
+			"scenario": "renders-018",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "field-after-absent",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "renders-open-002-recorded",
+			"scenario": "renders-open-002",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "field-after-absent",
+				"role": "open"
+			}
+		},
+		{
+			"id": "renders-019-recorded",
+			"scenario": "renders-019",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tags-before-on",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-020-recorded",
+			"scenario": "renders-020",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tags-before-on",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-021-recorded",
+			"scenario": "renders-021",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tags-before-on",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "renders-022-recorded",
+			"scenario": "renders-022",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tags-before-off",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-023-recorded",
+			"scenario": "renders-023",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tags-before-off",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-024-recorded",
+			"scenario": "renders-024",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tags-before-off",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "renders-025-recorded",
+			"scenario": "renders-025",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tags-before-absent",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-026-recorded",
+			"scenario": "renders-026",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tags-before-absent",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-027-recorded",
+			"scenario": "renders-027",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tags-before-absent",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "renders-open-003-recorded",
+			"scenario": "renders-open-003",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tags-before-absent",
+				"role": "open"
+			}
+		},
+		{
+			"id": "renders-028-recorded",
+			"scenario": "renders-028",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tags-after-on",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-029-recorded",
+			"scenario": "renders-029",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tags-after-on",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-030-recorded",
+			"scenario": "renders-030",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tags-after-on",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "renders-031-recorded",
+			"scenario": "renders-031",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tags-after-off",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-032-recorded",
+			"scenario": "renders-032",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tags-after-off",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-033-recorded",
+			"scenario": "renders-033",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tags-after-off",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "renders-034-recorded",
+			"scenario": "renders-034",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tags-after-absent",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-035-recorded",
+			"scenario": "renders-035",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tags-after-absent",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-036-recorded",
+			"scenario": "renders-036",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tags-after-absent",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "renders-open-004-recorded",
+			"scenario": "renders-open-004",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tags-after-absent",
+				"role": "open"
+			}
+		},
+		{
+			"id": "renders-037-recorded",
+			"scenario": "renders-037",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tools-on",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-038-recorded",
+			"scenario": "renders-038",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tools-on",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-039-recorded",
+			"scenario": "renders-039",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tools-on",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "renders-040-recorded",
+			"scenario": "renders-040",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tools-off",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-041-recorded",
+			"scenario": "renders-041",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tools-off",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-042-recorded",
+			"scenario": "renders-042",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tools-off",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "renders-043-recorded",
+			"scenario": "renders-043",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tools-absent",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-044-recorded",
+			"scenario": "renders-044",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tools-absent",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-045-recorded",
+			"scenario": "renders-045",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tools-absent",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "renders-open-005-recorded",
+			"scenario": "renders-open-005",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "tools-absent",
+				"role": "open"
+			}
+		},
+		{
+			"id": "renders-046-recorded",
+			"scenario": "renders-046",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "arguments-on",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-047-recorded",
+			"scenario": "renders-047",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "arguments-on",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-048-recorded",
+			"scenario": "renders-048",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "arguments-on",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "renders-049-recorded",
+			"scenario": "renders-049",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "arguments-off",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-050-recorded",
+			"scenario": "renders-050",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "arguments-off",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-051-recorded",
+			"scenario": "renders-051",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "arguments-off",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "renders-052-recorded",
+			"scenario": "renders-052",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "arguments-absent",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-053-recorded",
+			"scenario": "renders-053",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "arguments-absent",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-054-recorded",
+			"scenario": "renders-054",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "arguments-absent",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "renders-open-006-recorded",
+			"scenario": "renders-open-006",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "arguments-absent",
+				"role": "open"
+			}
+		},
+		{
+			"id": "renders-055-recorded",
+			"scenario": "renders-055",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "results-on",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-056-recorded",
+			"scenario": "renders-056",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "results-on",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-057-recorded",
+			"scenario": "renders-057",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "results-on",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "renders-058-recorded",
+			"scenario": "renders-058",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "results-off",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-059-recorded",
+			"scenario": "renders-059",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "results-off",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-060-recorded",
+			"scenario": "renders-060",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "results-off",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "renders-061-recorded",
+			"scenario": "renders-061",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "results-absent",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-062-recorded",
+			"scenario": "renders-062",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "results-absent",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-063-recorded",
+			"scenario": "renders-063",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "results-absent",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "renders-open-007-recorded",
+			"scenario": "renders-open-007",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "results-absent",
+				"role": "open"
+			}
+		},
+		{
+			"id": "renders-064-recorded",
+			"scenario": "renders-064",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "whitespace-on",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-065-recorded",
+			"scenario": "renders-065",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "whitespace-on",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-066-recorded",
+			"scenario": "renders-066",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "whitespace-on",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "renders-067-recorded",
+			"scenario": "renders-067",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "whitespace-off",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-068-recorded",
+			"scenario": "renders-068",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "whitespace-off",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-069-recorded",
+			"scenario": "renders-069",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "whitespace-off",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "renders-070-recorded",
+			"scenario": "renders-070",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "whitespace-absent",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-071-recorded",
+			"scenario": "renders-071",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "whitespace-absent",
+				"role": "main"
+			}
+		},
+		{
+			"id": "renders-072-recorded",
+			"scenario": "renders-072",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "whitespace-absent",
+				"role": "reserve"
+			}
+		},
+		{
+			"id": "renders-open-008-recorded",
+			"scenario": "renders-open-008",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "whitespace-absent",
+				"role": "open"
+			}
+		}
+	]
+}

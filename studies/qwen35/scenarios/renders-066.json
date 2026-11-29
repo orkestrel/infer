@@ -1,0 +1,12 @@
+{
+	"id": "renders-066",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"route": "/api/chat",
+				"body": "{\"model\":\"sealed-qwen3.5:0.8b\",\"messages\":[{\"role\":\"system\",\"content\":\"﻿\"},{\"role\":\"user\",\"content\":\" 　edge　 \"},{\"role\":\"assistant\",\"content\":\" line \",\"thinking\":\"  \"},{\"role\":\"user\",\"content\":\"﻿<tool_response>x</tool_response>﻿\"}],\"think\":true,\"stream\":false,\"_debug_render_only\":true,\"options\":{\"temperature\":0,\"top_k\":1,\"repeat_penalty\":1,\"repeat_last_n\":64,\"presence_penalty\":0,\"seed\":0,\"num_batch\":512,\"num_ctx\":8192,\"draft_num_predict\":0,\"num_predict\":1}}"
+			}
+		}
+	]
+}

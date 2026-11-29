@@ -1,0 +1,12 @@
+{
+	"id": "renders-053",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"route": "/api/chat",
+				"body": "{\"model\":\"sealed-qwen3.5:0.8b\",\"messages\":[{\"role\":\"user\",\"content\":\"Record the nested values.\"},{\"role\":\"assistant\",\"content\":\"Saving.\\n\\n\",\"tool_calls\":[{\"function\":{\"name\":\"record\",\"arguments\":{\"options\":{\"zulu\":1,\"alpha\":{\"yankee\":1000000,\"bravo\":1e-7},\"mike\":[1e+21,\"x<y&z\",null]},\"items\":[{\"b\":2,\"a\":1},[3,2,1]],\"empty\":{},\"list\":[]}}},{\"function\":{\"name\":\"record\",\"arguments\":{\"on\":true,\"off\":false,\"nothing\":null,\"text\":\"line one\\nline two\\n\",\"markup\":\"<a href=\\\"x\\\">&amp;</a>\",\"blank\":\"\",\"spaced\":\"  padded  \",\"accents\":\"café ☕ 😀\"}}}]},{\"role\":\"tool\",\"content\":\"saved\",\"tool_name\":\"record\"},{\"role\":\"tool\",\"content\":\"saved again\",\"tool_name\":\"record\"},{\"role\":\"assistant\",\"content\":\"Done.\"},{\"role\":\"user\",\"content\":\"Thanks.\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"record\",\"description\":\"Save a record.\\n\\nKeep <tags> & \\\"quotes\\\" as given.\",\"parameters\":{\"type\":\"object\",\"items\":null,\"zeta\":[1,2.5,true,null],\"alpha\":{\"b\":2,\"a\":1},\"required\":[],\"properties\":{\"second\":{\"type\":\"integer\",\"exclusiveMaximum\":100,\"description\":\"A > B\"},\"first\":{\"type\":[\"integer\",\"null\"]},\"a.b\":{\"type\":\"string\",\"pattern\":\"^<[a-z]&[0-9]>$\"}}}}}],\"stream\":false,\"_debug_render_only\":true,\"options\":{\"temperature\":0,\"top_k\":1,\"repeat_penalty\":1,\"repeat_last_n\":64,\"presence_penalty\":0,\"seed\":0,\"num_batch\":512,\"num_ctx\":8192,\"draft_num_predict\":0,\"num_predict\":1}}"
+			}
+		}
+	]
+}
