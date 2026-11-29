@@ -1,35 +1,33 @@
 // Writes step 1's sealed sets from `sets.ts`: studies/<set>/{study,rubric}.json and one scenario file
 // per row under studies/qwen35/scenarios/. Open rows take ids `<set>-open-NNN`, which writers may
 // read; every other row takes `<set>-NNN`. Every check runs before the first write. Neither Ollama nor
-// learn is asked anything. Run from learn's root, then format the written files with oxfmt:
+// learn is asked anything. It then formats the files it wrote with oxfmt. Run from learn's root:
 //   node node_modules/vitest/vitest.mjs run --config vite.config.ts --no-cache --reporter=verbose --project probe tmp/probes/s1-sets/generate.test.ts
+//   S1_SETS=<set,...> writes only the sets it names, the supplement `addenda` of `addenda.ts` among
+//   them; unset, it writes the sets of `sets.ts`.
 import type { Row, SetPlan } from './sets.ts'
+import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { expect, it } from 'vitest'
+import { planAddenda } from './addenda.ts'
+import { numberRows } from './number.ts'
 import { planSets } from './sets.ts'
 
 const ROOT = process.cwd()
+const NAMED = (process.env.S1_SETS ?? '').split(',').filter(Boolean)
 
-function write(path: string, value: unknown): void {
+function write(path: string, value: unknown): string {
 	const file = join(ROOT, ...path.split('/'))
 	mkdirSync(dirname(file), { recursive: true })
 	writeFileSync(file, `${JSON.stringify(value, null, '\t')}\n`)
+	return path
 }
 
-function number(plan: SetPlan) {
-	let sealed = 0
-	let open = 0
-	return plan.rows.map((row) => ({
-		row,
-		id:
-			row.role === 'open'
-				? `${plan.name}-open-${String(++open).padStart(3, '0')}`
-				: `${plan.name}-${String(++sealed).padStart(3, '0')}`,
-	}))
-}
-
-function buildCriteria(plan: SetPlan, numbered: ReadonlyArray<{ readonly id: string; readonly row: Row }>) {
+function buildCriteria(
+	plan: SetPlan,
+	numbered: ReadonlyArray<{ readonly id: string; readonly row: Row }>,
+) {
 	const first = numbered.find((entry) => entry.row.role === 'main')?.id ?? ''
 	const strata = [...new Set(numbered.map((entry) => entry.row.stratum))]
 	const members = (stratum: string, role: Row['role']) =>
@@ -77,16 +75,21 @@ function buildCriteria(plan: SetPlan, numbered: ReadonlyArray<{ readonly id: str
 	]
 }
 
-it('writes the sealed sets', () => {
-	const plans = planSets()
+it('writes the sealed sets', { timeout: 200_000 }, () => {
+	const plans =
+		NAMED.length === 0
+			? planSets()
+			: [...planSets(), planAddenda()].filter((plan) => NAMED.includes(plan.name))
+	// A name no plan carries would write nothing and pass.
+	expect(NAMED.filter((name) => !plans.some((plan) => plan.name === name))).toEqual([])
 	// A redraw overwrites this unit's own uncommitted files; no trial of any set has recorded.
 	for (const plan of plans) expect(existsSync(join(ROOT, 'tmp', 'studies', plan.name))).toBe(false)
-	for (const plan of plans) {
-		const numbered = number(plan)
+	const written = plans.flatMap((plan) => {
+		const numbered = numberRows(plan)
 		const bodies = numbered.map((entry) => JSON.stringify(entry.row.body))
 		// No two rows of a set send one request, so no row's answer stands for another's.
 		expect(new Set(bodies).size).toBe(bodies.length)
-		for (const entry of numbered)
+		const scenarios = numbered.map((entry) =>
 			write(`studies/qwen35/scenarios/${entry.id}.json`, {
 				id: entry.id,
 				goals: [
@@ -95,9 +98,13 @@ it('writes the sealed sets', () => {
 						input: { route: entry.row.route, body: JSON.stringify(entry.row.body) },
 					},
 				],
-			})
-		write(`studies/${plan.name}/rubric.json`, { version: '1', criteria: buildCriteria(plan, numbered) })
-		write(`studies/${plan.name}/study.json`, {
+			}),
+		)
+		const rubric = write(`studies/${plan.name}/rubric.json`, {
+			version: '1',
+			criteria: buildCriteria(plan, numbered),
+		})
+		const study = write(`studies/${plan.name}/study.json`, {
 			name: plan.name,
 			version: '1',
 			question: plan.question,
@@ -122,5 +129,13 @@ it('writes the sealed sets', () => {
 				largest: Math.max(...bodies.map((body) => body.length)),
 			}),
 		)
-	}
+		return [...scenarios, rubric, study]
+	})
+	execFileSync(process.execPath, [
+		join(ROOT, 'node_modules', 'oxfmt', 'bin', 'oxfmt'),
+		'--config',
+		'.oxfmtrc.json',
+		'--write',
+		...written,
+	])
 })

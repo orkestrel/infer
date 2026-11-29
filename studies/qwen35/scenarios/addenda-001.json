@@ -1,0 +1,12 @@
+{
+	"id": "addenda-001",
+	"goals": [
+		{
+			"id": "ollama",
+			"input": {
+				"route": "/api/chat",
+				"body": "{\"model\":\"sealed-qwen3.5:0.8b\",\"messages\":[{\"role\":\"user\",\"content\":\"Maria had 12 apples and gave away 5. How many apples are left?\"}],\"think\":true,\"stream\":false,\"logprobs\":true,\"options\":{\"temperature\":0,\"top_k\":1,\"repeat_penalty\":1,\"repeat_last_n\":64,\"presence_penalty\":0,\"seed\":0,\"num_batch\":512,\"num_ctx\":8192,\"draft_num_predict\":0,\"num_predict\":2048}}"
+			}
+		}
+	]
+}

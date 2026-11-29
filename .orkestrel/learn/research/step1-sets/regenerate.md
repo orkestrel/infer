@@ -23,6 +23,31 @@ The Orchestrator ran `generate.test.ts` again before the seal commit, then the f
 `tests/setupStudy.ts` pins the sets' digests as `STUDY_QWEN35_SEALS`, and
 `tests/studies/qwen35.test.ts` proves them.
 
+## The supplement (`addenda`), 2026-11-29
+
+`s1-sets`' brief 3 sealed one supplement of 61 rows, as the Agreement stop's repair round:
+- 19 `thinking` rows, with thinking on, no tools, and a 2,048-token cap;
+- 30 raw and 12 chat JPEG rows over learn's public JPEG fixtures, two swapped-picture controls among
+  them.
+
+Its four-component part reads `cmyk.jpg` and two copies with one byte changed, for YCCK and for a file
+without an Adobe segment, as `tests/fixtures/jpeg/manifest.json` describes. Its digests are fixtures
+`9949b2434fdba58ecb4db63f2e6069f6eeac505c8f3e4efc2a06330385362cb0`, rubric
+`e234560e1c9136983561deecc5e2d7aa2248a8d914529b1afad67079c0dd6f18`, and files
+`de4dba4c01581f3226d505d76cdc7bc667bbba1f777bd4870db039613c62f72a`, pinned as
+`STUDY_QWEN35_ADDENDA_SEALS`.
+
+The scripts added or changed for it, as copied:
+
+- `addenda.ts` (new): `3fce00fd18e5db850c1daf4fa2e3bbdef2309f2c384dfa9301daf78f192b8199`
+- `number.ts` (new): `e18ebc46ea3e98c0a0913e6e8ac9f8469ad8ae847ab9e0b027ce8b2acb448cd6`
+- `held.ts` (new): `c8b48eb20e69395cd5ea0dabab195584192ed846a0206feece97546754ca990a`
+- `price.test.ts` (new): `4debdff3feba255254fdac4957ab1bb3973d6da05a878f0ac7e4e68703cb9184`
+- `addendaSeal.test.ts` (new): `f50685d36cd2935ae15e07aa766aad2f5fe0e981bdf141cef608ca3cdac54aad`
+- `mutateAddenda.md` (new): `c031d677c3ae4646084f6d03e43311b9a1f5fe46ae574334581ca28ba0fa45c9`
+- `generate.test.ts` (changed): `04e999106234ea7f2d350ad00f758c731b7cdec33e1df471e9e157a18ff2b9f7`
+- `record.test.ts` (changed): `60cba5b40e3b2438982698c0fba72bad2c51185725ab999d8bafec14e360fa86`
+
 Each script's SHA-256 as copied:
 
 - `sets.ts`: `4c0e14a201d3ce87a749fbc3a23e50d60921ee9b510c50e3c3b7769050848912`

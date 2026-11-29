@@ -1676,6 +1676,19 @@ export const STUDY_QWEN35_SEALS: Readonly<Record<string, Readonly<Record<string,
 	})
 
 /**
+ * Names the sealed supplement of step 1's Qwen3.5 sets, a declaration of the `qwen35` driver whose
+ * scenario ids carry its name: the `thinking` reply rows, and the JPEG image rows.
+ */
+export const STUDY_QWEN35_ADDENDA = 'addenda'
+
+/** Holds the supplement's seal, keyed as each entry of `STUDY_QWEN35_SEALS` is. */
+export const STUDY_QWEN35_ADDENDA_SEALS: Readonly<Record<string, string>> = Object.freeze({
+	fixtures: '9949b2434fdba58ecb4db63f2e6069f6eeac505c8f3e4efc2a06330385362cb0',
+	rubric: 'e234560e1c9136983561deecc5e2d7aa2248a8d914529b1afad67079c0dd6f18',
+	files: 'de4dba4c01581f3226d505d76cdc7bc667bbba1f777bd4870db039613c62f72a',
+})
+
+/**
  * Reads the profile the Qwen3.5 sets run under, `studies/qwen35/profiles/qwen35.json`.
  * @returns The parsed profile.
  */

@@ -1,0 +1,1178 @@
+{
+	"version": "1",
+	"criteria": [
+		{
+			"id": "rule-classify",
+			"scenario": "addenda-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"rule": "classify",
+				"order": [
+					"refused",
+					"cut-tag",
+					"cut-call",
+					"call",
+					"cut-thinking",
+					"cut",
+					"thinking",
+					"content"
+				],
+				"reading": "Each recorded reply takes the first class of `order` it fits, read from Ollama’s output alone; `raw` is the retained token texts joined in order. refused: status is not 200. cut-tag: done_reason is length and raw ends with a non-empty proper prefix of one of <think>, </think>, <tool_call>, </tool_call>, <function=, <parameter=, </parameter>, or </function>, or inside an open <function=…> or <parameter=…> name before its >. cut-call: done_reason is length and raw holds more <tool_call> than </tool_call>. call: done_reason is stop and message.tool_calls is non-empty. cut-thinking: done_reason is length, the body’s think is not false, and raw holds no </think>. cut: done_reason is length. thinking: message.thinking is non-empty. content: every other reply."
+			}
+		},
+		{
+			"id": "rule-floors",
+			"scenario": "addenda-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"rule": "floors",
+				"floors": {
+					"thinking": 6
+				},
+				"reading": "The thinking class is read by the `classify` rule. Its rows are the replies set’s main rows that took it and the main rows of the stratum `thinking` that take it. While it holds fewer than its floor, the reserve rows of the stratum that take it join in scenario order; a class still short is reported and stops the reading. No other class has a floor in this set."
+			}
+		},
+		{
+			"id": "rule-parse",
+			"scenario": "addenda-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"rule": "parse",
+				"reading": "On every main row and every joined reserve row of the stratum `thinking`, whatever class it takes, learn’s parser fed the retained token texts one at a time gives message.thinking, message.content, and message.tool_calls, call ids aside. A refused row passes when learn’s parser refuses it.",
+				"control": "The same tokens with the </think> token removed parse differently on a row that holds it."
+			}
+		},
+		{
+			"id": "rule-floor",
+			"scenario": "addenda-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"rule": "floor",
+				"floor": 384,
+				"margin": 1,
+				"reading": "A position of a raw row is decisive when Ollama’s top log-probability leads its second by at least `margin`. The main raw rows of the `jpeg-` strata are read whole; their reserve raw rows join in scenario order while the main raw rows hold fewer than `floor` decisive positions. The reading refuses a JPEG part whose read rows hold fewer. No position of the images set counts toward this floor."
+			}
+		},
+		{
+			"id": "rule-agree",
+			"scenario": "addenda-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"rule": "agree",
+				"reading": "On every read raw row of the `jpeg-` strata, learn’s prompt token count equals prompt_eval_count, and learn’s forced next token equals Ollama’s at every decisive position.",
+				"control": "A swap row is read with its `of` row’s prompt and tokens against the swap row’s image, and fails; Ollama’s own tokens on the swap row differ from the `of` row’s."
+			}
+		},
+		{
+			"id": "rule-generation",
+			"scenario": "addenda-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": true,
+			"assertion": {
+				"rule": "generation",
+				"reading": "On every main chat row of the `jpeg-` strata, a greedy reply from createAgent with default options, capped at the row’s num_predict, equals the tokens of the retained chat reply in order."
+			}
+		},
+		{
+			"id": "stratum-thinking",
+			"scenario": "addenda-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "thinking",
+				"main": [
+					"addenda-001",
+					"addenda-002",
+					"addenda-003",
+					"addenda-004",
+					"addenda-005",
+					"addenda-006",
+					"addenda-007",
+					"addenda-008",
+					"addenda-009",
+					"addenda-010",
+					"addenda-011",
+					"addenda-012"
+				],
+				"reserve": [
+					"addenda-013",
+					"addenda-014",
+					"addenda-015",
+					"addenda-016",
+					"addenda-017",
+					"addenda-018"
+				],
+				"open": ["addenda-open-001"],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-jpeg-sequential",
+			"scenario": "addenda-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "jpeg-sequential",
+				"main": [
+					"addenda-019",
+					"addenda-020",
+					"addenda-021",
+					"addenda-022",
+					"addenda-023",
+					"addenda-024",
+					"addenda-025",
+					"addenda-026",
+					"addenda-047",
+					"addenda-048",
+					"addenda-049"
+				],
+				"reserve": ["addenda-039", "addenda-040", "addenda-055"],
+				"open": ["addenda-open-002", "addenda-open-004"],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-jpeg-progressive",
+			"scenario": "addenda-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "jpeg-progressive",
+				"main": [
+					"addenda-027",
+					"addenda-028",
+					"addenda-029",
+					"addenda-030",
+					"addenda-031",
+					"addenda-032",
+					"addenda-033",
+					"addenda-050",
+					"addenda-051"
+				],
+				"reserve": ["addenda-041", "addenda-056"],
+				"open": ["addenda-open-003"],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-jpeg-gray",
+			"scenario": "addenda-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "jpeg-gray",
+				"main": ["addenda-034", "addenda-035", "addenda-036", "addenda-052", "addenda-053"],
+				"reserve": ["addenda-042", "addenda-043", "addenda-057"],
+				"open": [],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-jpeg-four",
+			"scenario": "addenda-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "jpeg-four",
+				"main": ["addenda-037", "addenda-038", "addenda-054"],
+				"reserve": ["addenda-044"],
+				"open": [],
+				"control": []
+			}
+		},
+		{
+			"id": "stratum-jpeg-swap",
+			"scenario": "addenda-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "stratum",
+				"stratum": "jpeg-swap",
+				"main": [],
+				"reserve": [],
+				"open": [],
+				"control": ["addenda-045", "addenda-046"]
+			}
+		},
+		{
+			"id": "addenda-001-recorded",
+			"scenario": "addenda-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "thinking",
+				"role": "main",
+				"think": "on",
+				"cap": 2048
+			}
+		},
+		{
+			"id": "addenda-002-recorded",
+			"scenario": "addenda-002",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "thinking",
+				"role": "main",
+				"think": "on",
+				"cap": 2048
+			}
+		},
+		{
+			"id": "addenda-003-recorded",
+			"scenario": "addenda-003",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "thinking",
+				"role": "main",
+				"think": "on",
+				"cap": 2048
+			}
+		},
+		{
+			"id": "addenda-004-recorded",
+			"scenario": "addenda-004",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "thinking",
+				"role": "main",
+				"think": "on",
+				"cap": 2048
+			}
+		},
+		{
+			"id": "addenda-005-recorded",
+			"scenario": "addenda-005",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "thinking",
+				"role": "main",
+				"think": "on",
+				"cap": 2048
+			}
+		},
+		{
+			"id": "addenda-006-recorded",
+			"scenario": "addenda-006",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "thinking",
+				"role": "main",
+				"think": "on",
+				"cap": 2048
+			}
+		},
+		{
+			"id": "addenda-007-recorded",
+			"scenario": "addenda-007",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "thinking",
+				"role": "main",
+				"think": "on",
+				"cap": 2048
+			}
+		},
+		{
+			"id": "addenda-008-recorded",
+			"scenario": "addenda-008",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "thinking",
+				"role": "main",
+				"think": "on",
+				"cap": 2048
+			}
+		},
+		{
+			"id": "addenda-009-recorded",
+			"scenario": "addenda-009",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "thinking",
+				"role": "main",
+				"think": "on",
+				"cap": 2048
+			}
+		},
+		{
+			"id": "addenda-010-recorded",
+			"scenario": "addenda-010",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "thinking",
+				"role": "main",
+				"think": "on",
+				"cap": 2048
+			}
+		},
+		{
+			"id": "addenda-011-recorded",
+			"scenario": "addenda-011",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "thinking",
+				"role": "main",
+				"think": "on",
+				"cap": 2048
+			}
+		},
+		{
+			"id": "addenda-012-recorded",
+			"scenario": "addenda-012",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "thinking",
+				"role": "main",
+				"think": "on",
+				"cap": 2048
+			}
+		},
+		{
+			"id": "addenda-013-recorded",
+			"scenario": "addenda-013",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "thinking",
+				"role": "reserve",
+				"think": "on",
+				"cap": 2048
+			}
+		},
+		{
+			"id": "addenda-014-recorded",
+			"scenario": "addenda-014",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "thinking",
+				"role": "reserve",
+				"think": "on",
+				"cap": 2048
+			}
+		},
+		{
+			"id": "addenda-015-recorded",
+			"scenario": "addenda-015",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "thinking",
+				"role": "reserve",
+				"think": "on",
+				"cap": 2048
+			}
+		},
+		{
+			"id": "addenda-016-recorded",
+			"scenario": "addenda-016",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "thinking",
+				"role": "reserve",
+				"think": "on",
+				"cap": 2048
+			}
+		},
+		{
+			"id": "addenda-017-recorded",
+			"scenario": "addenda-017",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "thinking",
+				"role": "reserve",
+				"think": "on",
+				"cap": 2048
+			}
+		},
+		{
+			"id": "addenda-018-recorded",
+			"scenario": "addenda-018",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "thinking",
+				"role": "reserve",
+				"think": "on",
+				"cap": 2048
+			}
+		},
+		{
+			"id": "addenda-open-001-recorded",
+			"scenario": "addenda-open-001",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "thinking",
+				"role": "open",
+				"think": "on",
+				"cap": 2048
+			}
+		},
+		{
+			"id": "addenda-019-recorded",
+			"scenario": "addenda-019",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-sequential",
+				"role": "main",
+				"form": "raw",
+				"picture": "baseline",
+				"file": "baseline.jpg",
+				"frame": "baseline 1x1,1x1,1x1",
+				"size": "150x103"
+			}
+		},
+		{
+			"id": "addenda-020-recorded",
+			"scenario": "addenda-020",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-sequential",
+				"role": "main",
+				"form": "raw",
+				"picture": "baseline422",
+				"file": "baseline422.jpg",
+				"frame": "baseline 2x1,1x1,1x1",
+				"size": "150x103"
+			}
+		},
+		{
+			"id": "addenda-021-recorded",
+			"scenario": "addenda-021",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-sequential",
+				"role": "main",
+				"form": "raw",
+				"picture": "baseline420",
+				"file": "baseline420.jpg",
+				"frame": "baseline 2x2,1x1,1x1",
+				"size": "150x103"
+			}
+		},
+		{
+			"id": "addenda-022-recorded",
+			"scenario": "addenda-022",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-sequential",
+				"role": "main",
+				"form": "raw",
+				"picture": "baseline440",
+				"file": "baseline440.jpg",
+				"frame": "baseline 1x2,1x1,1x1",
+				"size": "150x103"
+			}
+		},
+		{
+			"id": "addenda-023-recorded",
+			"scenario": "addenda-023",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-sequential",
+				"role": "main",
+				"form": "raw",
+				"picture": "baseline411",
+				"file": "baseline411.jpg",
+				"frame": "baseline 4x1,1x1,1x1",
+				"size": "150x103"
+			}
+		},
+		{
+			"id": "addenda-024-recorded",
+			"scenario": "addenda-024",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-sequential",
+				"role": "main",
+				"form": "raw",
+				"picture": "baseline410",
+				"file": "baseline410.jpg",
+				"frame": "baseline 4x2,1x1,1x1",
+				"size": "150x103"
+			}
+		},
+		{
+			"id": "addenda-025-recorded",
+			"scenario": "addenda-025",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-sequential",
+				"role": "main",
+				"form": "raw",
+				"picture": "baseline221212",
+				"file": "baseline221212.jpg",
+				"frame": "baseline 2x2,1x2,1x2",
+				"size": "150x103"
+			}
+		},
+		{
+			"id": "addenda-026-recorded",
+			"scenario": "addenda-026",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-sequential",
+				"role": "main",
+				"form": "raw",
+				"picture": "rgb",
+				"file": "rgb.jpg",
+				"frame": "baseline 1x1,1x1,1x1",
+				"size": "500x333"
+			}
+		},
+		{
+			"id": "addenda-027-recorded",
+			"scenario": "addenda-027",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-progressive",
+				"role": "main",
+				"form": "raw",
+				"picture": "progressive444",
+				"file": "progressive444.jpg",
+				"frame": "progressive 1x1,1x1,1x1",
+				"size": "150x103"
+			}
+		},
+		{
+			"id": "addenda-028-recorded",
+			"scenario": "addenda-028",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-progressive",
+				"role": "main",
+				"form": "raw",
+				"picture": "progressive422",
+				"file": "progressive422.jpg",
+				"frame": "progressive 2x1,1x1,1x1",
+				"size": "150x103"
+			}
+		},
+		{
+			"id": "addenda-029-recorded",
+			"scenario": "addenda-029",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-progressive",
+				"role": "main",
+				"form": "raw",
+				"picture": "progressive420",
+				"file": "progressive420.jpg",
+				"frame": "progressive 2x2,1x1,1x1",
+				"size": "150x103"
+			}
+		},
+		{
+			"id": "addenda-030-recorded",
+			"scenario": "addenda-030",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-progressive",
+				"role": "main",
+				"form": "raw",
+				"picture": "progressive440",
+				"file": "progressive440.jpg",
+				"frame": "progressive 1x2,1x1,1x1",
+				"size": "150x103"
+			}
+		},
+		{
+			"id": "addenda-031-recorded",
+			"scenario": "addenda-031",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-progressive",
+				"role": "main",
+				"form": "raw",
+				"picture": "progressive411",
+				"file": "progressive411.jpg",
+				"frame": "progressive 4x1,1x1,1x1",
+				"size": "150x103"
+			}
+		},
+		{
+			"id": "addenda-032-recorded",
+			"scenario": "addenda-032",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-progressive",
+				"role": "main",
+				"form": "raw",
+				"picture": "progressive410",
+				"file": "progressive410.jpg",
+				"frame": "progressive 4x2,1x1,1x1",
+				"size": "150x103"
+			}
+		},
+		{
+			"id": "addenda-033-recorded",
+			"scenario": "addenda-033",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-progressive",
+				"role": "main",
+				"form": "raw",
+				"picture": "separate",
+				"file": "separate.jpg",
+				"frame": "progressive 2x2,1x1,1x1",
+				"size": "150x103"
+			}
+		},
+		{
+			"id": "addenda-034-recorded",
+			"scenario": "addenda-034",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-gray",
+				"role": "main",
+				"form": "raw",
+				"picture": "gray",
+				"file": "gray.jpg",
+				"frame": "baseline 1x1",
+				"size": "150x103"
+			}
+		},
+		{
+			"id": "addenda-035-recorded",
+			"scenario": "addenda-035",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-gray",
+				"role": "main",
+				"form": "raw",
+				"picture": "grayProgressive",
+				"file": "grayProgressive.jpg",
+				"frame": "progressive 1x1",
+				"size": "150x103"
+			}
+		},
+		{
+			"id": "addenda-036-recorded",
+			"scenario": "addenda-036",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-gray",
+				"role": "main",
+				"form": "raw",
+				"picture": "grayBlocks",
+				"file": "grayBlocks.jpg",
+				"frame": "baseline 2x2",
+				"size": "150x103"
+			}
+		},
+		{
+			"id": "addenda-037-recorded",
+			"scenario": "addenda-037",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-four",
+				"role": "main",
+				"form": "raw",
+				"picture": "cmyk",
+				"file": "cmyk.jpg",
+				"frame": "baseline 1x1,1x1,1x1,1x1",
+				"size": "150x103"
+			}
+		},
+		{
+			"id": "addenda-038-recorded",
+			"scenario": "addenda-038",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-four",
+				"role": "main",
+				"form": "raw",
+				"picture": "ycck",
+				"file": "cmyk.jpg",
+				"frame": "baseline 1x1,1x1,1x1,1x1",
+				"size": "150x103"
+			}
+		},
+		{
+			"id": "addenda-039-recorded",
+			"scenario": "addenda-039",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-sequential",
+				"role": "reserve",
+				"form": "raw",
+				"picture": "baseline444",
+				"file": "baseline444.jpg",
+				"frame": "baseline 1x1,1x1,1x1",
+				"size": "150x103"
+			}
+		},
+		{
+			"id": "addenda-040-recorded",
+			"scenario": "addenda-040",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-sequential",
+				"role": "reserve",
+				"form": "raw",
+				"picture": "original",
+				"file": "original.jpg",
+				"frame": "baseline 2x2,1x1,1x1",
+				"size": "227x149"
+			}
+		},
+		{
+			"id": "addenda-041-recorded",
+			"scenario": "addenda-041",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-progressive",
+				"role": "reserve",
+				"form": "raw",
+				"picture": "progressive",
+				"file": "progressive.jpg",
+				"frame": "progressive 1x1,1x1,1x1",
+				"size": "150x103"
+			}
+		},
+		{
+			"id": "addenda-042-recorded",
+			"scenario": "addenda-042",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-gray",
+				"role": "reserve",
+				"form": "raw",
+				"picture": "grayQuality",
+				"file": "grayQuality.jpg",
+				"frame": "baseline 1x1",
+				"size": "150x103"
+			}
+		},
+		{
+			"id": "addenda-043-recorded",
+			"scenario": "addenda-043",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-gray",
+				"role": "reserve",
+				"form": "raw",
+				"picture": "grayBlocksProgressive",
+				"file": "grayBlocksProgressive.jpg",
+				"frame": "progressive 2x2",
+				"size": "150x103"
+			}
+		},
+		{
+			"id": "addenda-044-recorded",
+			"scenario": "addenda-044",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-four",
+				"role": "reserve",
+				"form": "raw",
+				"picture": "ignored",
+				"file": "cmyk.jpg",
+				"frame": "baseline 1x1,1x1,1x1,1x1",
+				"size": "150x103"
+			}
+		},
+		{
+			"id": "addenda-045-recorded",
+			"scenario": "addenda-045",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-swap",
+				"role": "control",
+				"form": "raw",
+				"picture": "gray",
+				"file": "gray.jpg",
+				"frame": "baseline 1x1",
+				"size": "150x103",
+				"of": "addenda-021"
+			}
+		},
+		{
+			"id": "addenda-046-recorded",
+			"scenario": "addenda-046",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-swap",
+				"role": "control",
+				"form": "raw",
+				"picture": "baseline444",
+				"file": "baseline444.jpg",
+				"frame": "baseline 1x1,1x1,1x1",
+				"size": "150x103",
+				"of": "addenda-035"
+			}
+		},
+		{
+			"id": "addenda-open-002-recorded",
+			"scenario": "addenda-open-002",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-sequential",
+				"role": "open",
+				"form": "raw",
+				"picture": "restart",
+				"file": "restart.jpg",
+				"frame": "baseline 1x1,1x1,1x1",
+				"size": "33x33"
+			}
+		},
+		{
+			"id": "addenda-open-003-recorded",
+			"scenario": "addenda-open-003",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-progressive",
+				"role": "open",
+				"form": "raw",
+				"picture": "interleaved",
+				"file": "interleaved.jpg",
+				"frame": "progressive 2x2,1x1,1x1",
+				"size": "150x103"
+			}
+		},
+		{
+			"id": "addenda-047-recorded",
+			"scenario": "addenda-047",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-sequential",
+				"role": "main",
+				"form": "chat",
+				"picture": "baseline",
+				"of": "addenda-019"
+			}
+		},
+		{
+			"id": "addenda-048-recorded",
+			"scenario": "addenda-048",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-sequential",
+				"role": "main",
+				"form": "chat",
+				"picture": "baseline420",
+				"of": "addenda-021"
+			}
+		},
+		{
+			"id": "addenda-049-recorded",
+			"scenario": "addenda-049",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-sequential",
+				"role": "main",
+				"form": "chat",
+				"picture": "rgb",
+				"of": "addenda-026"
+			}
+		},
+		{
+			"id": "addenda-050-recorded",
+			"scenario": "addenda-050",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-progressive",
+				"role": "main",
+				"form": "chat",
+				"picture": "progressive420",
+				"of": "addenda-029"
+			}
+		},
+		{
+			"id": "addenda-051-recorded",
+			"scenario": "addenda-051",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-progressive",
+				"role": "main",
+				"form": "chat",
+				"picture": "separate",
+				"of": "addenda-033"
+			}
+		},
+		{
+			"id": "addenda-052-recorded",
+			"scenario": "addenda-052",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-gray",
+				"role": "main",
+				"form": "chat",
+				"picture": "gray",
+				"of": "addenda-034"
+			}
+		},
+		{
+			"id": "addenda-053-recorded",
+			"scenario": "addenda-053",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-gray",
+				"role": "main",
+				"form": "chat",
+				"picture": "grayProgressive",
+				"of": "addenda-035"
+			}
+		},
+		{
+			"id": "addenda-054-recorded",
+			"scenario": "addenda-054",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-four",
+				"role": "main",
+				"form": "chat",
+				"picture": "cmyk",
+				"of": "addenda-037"
+			}
+		},
+		{
+			"id": "addenda-055-recorded",
+			"scenario": "addenda-055",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-sequential",
+				"role": "reserve",
+				"form": "chat",
+				"picture": "original",
+				"of": "addenda-040"
+			}
+		},
+		{
+			"id": "addenda-056-recorded",
+			"scenario": "addenda-056",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-progressive",
+				"role": "reserve",
+				"form": "chat",
+				"picture": "progressive",
+				"of": "addenda-041"
+			}
+		},
+		{
+			"id": "addenda-057-recorded",
+			"scenario": "addenda-057",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-gray",
+				"role": "reserve",
+				"form": "chat",
+				"picture": "grayQuality",
+				"of": "addenda-042"
+			}
+		},
+		{
+			"id": "addenda-open-004-recorded",
+			"scenario": "addenda-open-004",
+			"goal": "ollama",
+			"method": "state",
+			"critical": false,
+			"assertion": {
+				"rule": "recorded",
+				"stratum": "jpeg-sequential",
+				"role": "open",
+				"form": "chat",
+				"picture": "restart",
+				"of": "addenda-open-002"
+			}
+		}
+	]
+}
