@@ -49,6 +49,8 @@ Step 2's open questions:
 - **The launch switch's home:** `--force_high_performance_gpu` gives Playwright's Chromium the NVIDIA card (`research/step2-probes/README.md`); `s2-harness` rules whether learn's own config carries it or `configs/browsers.ts` needs a scaffold change.
 - **The device kernel's speed:** the first `Q8_0` kernel trailed the 15 WebAssembly workers; `s2-unpack`'s brief 2 reads a faster one before `s2-wgsl` builds.
 
+- **A timing flake to fix in step 2:** `tests/src/core/drafters/Drafter.test.ts` has a case at about 4.3 s of its 5 s timeout (noted in step 1); under the lane's load it timed out once in `s2-forward`'s `src:core` ticket (journal `tmp/units/s2-forward-10`), then passed alone and in the rerun (1,595 of 1,595). The unit that next owns `src/core/drafters/` or its test gives the case a timeout fixed from its measured time, or a smaller fixture.
+
 Step 1's questions, all answered:
 - **Which file, answered:** `qwen3.5:4b-q4_K_M`, one file by the user's direction of 2026-11-28 ("Why are we testing both 2b and 4b? I would rather just one or the other, not both"), and the 4B file by the user's answer the same day.
   - It reads 32 value heads over 16 key heads, a layout learn admits and no real file has read.
