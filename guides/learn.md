@@ -18,7 +18,7 @@ run time, beside TypeScript reference kernels that serve as the exactness oracle
 where a host refuses SIMD. The package publishes `src/core` through `@orkestrel/learn`, the Node
 face `src/server` through `@orkestrel/learn/server`, and the browser face `src/browser` through
 `@orkestrel/learn/browser`. Its runtime dependencies are `@orkestrel/agent`, `@orkestrel/contract`,
-`@orkestrel/codec`, and `@orkestrel/timeout`. Source: [`src/core`](../src/core),
+`@orkestrel/codec`, `@orkestrel/timeout`, and, in the Node face, `@orkestrel/server`. Source: [`src/core`](../src/core),
 [`src/server`](../src/server), and [`src/browser`](../src/browser).
 
 ## The environments
@@ -2672,7 +2672,8 @@ The names, by concern:
 ### Node face
 
 The Node adapters, published through `@orkestrel/learn/server`, from
-[`factories.ts`](../src/server/factories.ts), [`FileSource.ts`](../src/server/sources/FileSource.ts),
+[`factories.ts`](../src/server/factories.ts), [`handlers.ts`](../src/server/handlers.ts),
+[`FileSource.ts`](../src/server/sources/FileSource.ts),
 [`NodeThreadHost.ts`](../src/server/hosts/NodeThreadHost.ts), [`types.ts`](../src/server/types.ts),
 and [`constants.ts`](../src/server/constants.ts):
 
@@ -2686,8 +2687,13 @@ and [`constants.ts`](../src/server/constants.ts):
 | `RangeHandlerOptions`   | interface | `{ source, headers?, piece? }`                                                 | Configures a request handler that serves one model file by byte range.                                                                   |
 | `NodeThreadHost`        | class     | `new (options?: ThreadHostOptions) => ThreadHostInterface`                     | Starts, waits on, and destroys `node:worker_threads` workers for a thread program.                                                       |
 | `NODE_THREAD_BOOTSTRAP` | const     | `string`                                                                       | Holds the bootstrap line a `NodeThreadHost` appends to a program's source before a worker evaluates it.                                  |
+| `createRangeHandler`    | function  | `(options: RangeHandlerOptions) => (request: Request) => Promise<Response>`    | Creates a request handler that serves one model file whole or by byte range, through `serveRange`.                                       |
+| `serveRange`            | function  | `(request: Request, options: RangeHandlerOptions) => Promise<Response>`        | Answers one request for a model file, whole or by byte range.                                                                            |
 
-`RangeHandlerOptions` is declared and inert: no handler that serves a file by range exists yet.
+`createRangeHandler` serves a file to `HTTPSource`. A cross-origin isolated page reads it when
+`headers` carries `Cross-Origin-Resource-Policy`, and, from another origin,
+`Access-Control-Allow-Origin` and an `Access-Control-Expose-Headers` that lists `Content-Range` and
+`Content-Length`.
 
 ### Browser face
 
@@ -3004,6 +3010,9 @@ The proofs behind this guide, by subject:
   cross-origin isolated page.
 - [`tests/src/server/integration.test.ts`](../tests/src/server/integration.test.ts): the threaded
   backbone and judge against the serial executor, bit for bit.
+- [`tests/src/server/handlers.test.ts`](../tests/src/server/handlers.test.ts): the range handler's
+  `206`, `416`, and `200` answers, `HTTPSource` over it on a loopback socket against `FileSource`,
+  an offset past 2^32 on a sparse file among them, and the refusal of a whole-body answer.
 - [`tests/src/server/hosts/NodeThreadHost.test.ts`](../tests/src/server/hosts/NodeThreadHost.test.ts):
   a worker that throws an `Error` or a string, or exits, after the start, through the host and
   through a thread executor, a kernel share that traps, each refusal's context, a wake that leaves

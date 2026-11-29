@@ -1,10 +1,14 @@
 import type { ExecutorInterface } from '@src/core'
+import type { LoopbackInterface } from '@orkestrel/test/server'
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isArray, isNumber, isRecord, isString, parseJSON } from '@orkestrel/contract'
+import { createLoopback } from '@orkestrel/test/server'
 import { createSerialExecutor, createThreadExecutor } from '@src/core'
 import { createNodeThreadHost } from '@src/server'
 
@@ -491,4 +495,49 @@ export async function readProbeReference(): Promise<ProbeReference> {
 		throw new Error(`${PROBE_RESULT_PATH} holds no fast decision counts.`)
 	}
 	return { ids, multinomial, binary, caught, raised }
+}
+
+/**
+ * Answers one `node:http` request through a fetch handler: the request's method, path, and headers
+ * go in, and the response's status, headers, and whole body come out.
+ *
+ * @remarks
+ * Holds the whole body in memory, so a case asks for small ranges of a large file.
+ *
+ * @param handler - The handler under test
+ * @param incoming - The host's request
+ * @param outgoing - The host's response
+ */
+export async function answerRequest(
+	handler: (request: Request) => Promise<Response>,
+	incoming: IncomingMessage,
+	outgoing: ServerResponse,
+): Promise<void> {
+	const headers = Object.entries(incoming.headers).flatMap(([name, value]) =>
+		isString(value) ? [[name, value] satisfies [string, string]] : [],
+	)
+	const request = new Request(new URL(incoming.url ?? '/', 'http://127.0.0.1'), {
+		method: incoming.method ?? 'GET',
+		headers,
+	})
+	const response = await handler(request)
+	const body = new Uint8Array(await response.arrayBuffer())
+	outgoing.writeHead(response.status, Object.fromEntries(response.headers))
+	outgoing.end(body)
+}
+
+/**
+ * Serves a fetch handler on an ephemeral loopback port; a failing answer drops the connection.
+ *
+ * @param handler - The handler under test
+ * @returns The listening server's origin and teardown
+ */
+export function serveLoopback(
+	handler: (request: Request) => Promise<Response>,
+): Promise<LoopbackInterface> {
+	return createLoopback(
+		createServer((incoming, outgoing) => {
+			answerRequest(handler, incoming, outgoing).catch(() => outgoing.destroy())
+		}),
+	)
 }

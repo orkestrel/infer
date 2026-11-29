@@ -1,7 +1,15 @@
 import type { ThreadHostInterface, ThreadHostOptions } from '@src/core'
-import type { FileSourceInput } from './types.js'
-import { buildSourceError, checkSignal, LearnError, renderQuoted } from '@src/core'
+import type { FileSourceInput, RangeHandlerOptions } from './types.js'
+import {
+	buildSourceError,
+	checkSignal,
+	checkSourcePiece,
+	LearnError,
+	PIECE_LIMIT,
+	renderQuoted,
+} from '@src/core'
 import { stat } from 'node:fs/promises'
+import { serveRange } from './handlers.js'
 import { NodeThreadHost } from './hosts/NodeThreadHost.js'
 import { FileSource } from './sources/FileSource.js'
 
@@ -54,4 +62,32 @@ export async function createFileSource(
  */
 export function createNodeThreadHost(options?: ThreadHostOptions): ThreadHostInterface {
 	return new NodeThreadHost(options)
+}
+
+/**
+ * Creates a request handler that serves one model file whole or by byte range, through
+ * `serveRange`.
+ *
+ * @remarks
+ * Throws a `LearnError` with the `ARGUMENT` code when `options.piece` is not an integer from 1 to
+ * `PIECE_LIMIT`. The handler copies `options.headers` at creation, and it serves any route of an
+ * `@orkestrel/router` dispatcher.
+ *
+ * @param options - The file's source, the headers each answer adds, and the piece
+ * @returns The handler
+ *
+ * @example
+ * ```ts
+ * const handler = createRangeHandler({ source: await createFileSource('model.gguf') })
+ * const response = await handler(new Request('http://localhost/model.gguf'))
+ * response.status // 200
+ * ```
+ */
+export function createRangeHandler(
+	options: RangeHandlerOptions,
+): (request: Request) => Promise<Response> {
+	const { source, headers, piece = PIECE_LIMIT } = options
+	checkSourcePiece(piece, 'A range handler')
+	const settled: RangeHandlerOptions = { source, headers: { ...headers }, piece }
+	return (request) => serveRange(request, settled)
 }

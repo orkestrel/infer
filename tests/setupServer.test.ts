@@ -33,6 +33,7 @@ import {
 	readModelFiles,
 	requireModel,
 	SERVICE_EXECUTORS,
+	serveLoopback,
 	SPEED_FLOOR,
 	SPEED_READINGS,
 	WORKSPACE_ROOT,
@@ -243,5 +244,31 @@ describe('setup server helpers', () => {
 			expect(path.startsWith(join(WORKSPACE_ROOT, 'tmp', 'probes'))).toBe(true)
 		}
 		expect(E1_ROOT.endsWith(join('agent', 'tmp', 'thresholds', 'e1'))).toBe(true)
+	})
+
+	it('serves a handler on loopback with the request and the response carried across', async () => {
+		const loopback = await serveLoopback(async (request) => {
+			const echoed = `${request.method} ${new URL(request.url).pathname} ${request.headers.get('range')}`
+			return new Response(echoed, { status: 206, headers: { 'x-probe': 'yes' } })
+		})
+		try {
+			const response = await fetch(`${loopback.url}/model`, { headers: { range: 'bytes=0-1' } })
+			expect(response.status).toBe(206)
+			expect(response.headers.get('x-probe')).toBe('yes')
+			expect(await response.text()).toBe('GET /model bytes=0-1')
+		} finally {
+			await loopback.destroy()
+		}
+	})
+
+	it('drops the connection when the handler fails', async () => {
+		const loopback = await serveLoopback(async () => {
+			throw new Error('The handler failed.')
+		})
+		try {
+			await expect(fetch(loopback.url)).rejects.toThrow(TypeError)
+		} finally {
+			await loopback.destroy()
+		}
 	})
 })

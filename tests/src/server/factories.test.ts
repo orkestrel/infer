@@ -1,5 +1,10 @@
-import { LearnError } from '@src/core'
-import { createFileSource, createNodeThreadHost, NodeThreadHost } from '@src/server'
+import { LearnError, MemorySource, PIECE_LIMIT } from '@src/core'
+import {
+	createFileSource,
+	createNodeThreadHost,
+	createRangeHandler,
+	NodeThreadHost,
+} from '@src/server'
 import { createScratch } from '@orkestrel/test/server'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -48,6 +53,30 @@ describe('createFileSource', () => {
 		await expect(
 			createFileSource(join(scratch.path, 'absent.bin'), { signal: new AbortController().signal }),
 		).rejects.toMatchObject({ code: 'SOURCE' })
+	})
+})
+
+describe('createRangeHandler', () => {
+	const source = new MemorySource(Uint8Array.of(9, 8, 7))
+
+	it('answers requests through the source with the headers it copied at creation', async () => {
+		const headers = { 'x-probe': 'first' }
+		const handler = createRangeHandler({ source, headers })
+		headers['x-probe'] = 'second'
+		const response = await handler(
+			new Request('http://127.0.0.1/model.bin', { headers: { range: 'bytes=1-2' } }),
+		)
+		expect(response.status).toBe(206)
+		expect(response.headers.get('x-probe')).toBe('first')
+		expect(Array.from(new Uint8Array(await response.arrayBuffer()))).toStrictEqual([8, 7])
+	})
+
+	it('refuses a piece that is not an integer from 1 to PIECE_LIMIT with ARGUMENT', () => {
+		for (const piece of [0, 1.5, PIECE_LIMIT + 1]) {
+			expect(() => createRangeHandler({ source, piece })).toThrow(
+				expect.objectContaining({ code: 'ARGUMENT', context: { piece } }),
+			)
+		}
 	})
 })
 
