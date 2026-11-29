@@ -39,3 +39,6 @@
 | 2026-11-29 | User: add the three model-fixing pieces (negative flips, a decision head traced to its input tokens, a head refitted on its errors) | `user` | `plan.md` § Sequence, steps 3 and 4; train `ROADMAP.md` item 2 |
 | 2026-11-29 | User: research retraining, auditing and revising the weights directly, and one model improving another | `user` | `idea-c` |
 | 2026-11-29 | `idea-c`: retraining, weight audit, and model-to-model revision, for learn and train; three decisions put to the user | `researcher` (Sonnet 5.5) | `research/retraining.md` |
+| 2026-11-29 | `s1-agree4b`, brief 2: learn's rows on the sealed 4B set, the agreement test, and the control | `builder` (Sonnet 5.5) | running |
+| 2026-11-29 | `s1-sets`, brief 3: the sealed supplement of `thinking` replies and JPEG images, to `SEALED-READY` | `builder` (Sonnet 5.5) | running |
+| 2026-11-29 | `s1-read`: learn's reading of claims 3, 4, 6, and 7 against Ollama's recordings | `builder` (Sonnet 5.5) | running |
