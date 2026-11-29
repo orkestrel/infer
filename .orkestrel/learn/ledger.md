@@ -35,4 +35,4 @@
 | 2026-11-29 | `scaffold surface` over learn and train: one collision, `computeSigmoid`; train's `TrainerInterface` on scaffold's ROADMAP 190, ruling asked | Orchestrator | `plan.md` § Carried, item 5 |
 | 2026-11-29 | User: research e-means against k-means, mixture of experts, weight-space editing, tracing an error to its weights, and a model correcting its own weights | `user` | `idea-a`, `idea-b` |
 | 2026-11-29 | `idea-a`: e-means and mixture of experts, for learn and train | `researcher` (Sonnet 5.5) | running |
-| 2026-11-29 | `idea-b`: weight editing, tracing, and self-correction, for learn and train | `researcher` (Sonnet 5.5) | running |
+| 2026-11-29 | `idea-b`: weight editing, tracing, and self-correction, for learn and train; three small pieces for steps 3 and 4 put to the user, the rest deferred or left | `researcher` (Sonnet 5.5) | `research/editing.md` |
