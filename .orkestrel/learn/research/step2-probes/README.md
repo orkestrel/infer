@@ -13,3 +13,23 @@ is fixed before a result exists. A probe's readings are recorded here when it re
 | `s2-baseline` | `s2-baseline-outcomes.md` | `136d650d1e149570821a656985c63974e992185b5c88ad06d7cd18bd6097124c` | its first ticket; its daemon store's model copies in its folder admitted by the Orchestrator, removed after its last ticket; ticket 6 runs `--solo` with the peer sessions told first |
 | `s2-tile` | `s2-tile-outcomes.md`, its two home paths redacted to `<home>/` | `a6cb5f4584ecdf46f2c0fd32214b4daac7728f256feb9116b2f51a521616e314` (as drafted) | its first ticket; its tickets run as ordinary heavy tickets, which share the host with light tickets alone, its interleaved arms and identical side reading the spread |
 | `s2-unpack` | `s2-unpack-outcomes.md` | `7176ecc473b78489a455d0e0a6a7e6acca0da2a10335b1d4268dc2021683fe1d` (as drafted) | its first ticket; its timing ticket runs as an ordinary heavy ticket, on a hardware adapter only |
+
+## `s2-adapter`, read (2026-11-29)
+
+Both routes, Playwright's Chromium 159 and the system Edge 158, headless with no launch flag, give
+WebGPU a hardware adapter: the integrated Intel UHD Graphics 630 (`intel`, `gen-9`), not the host's
+NVIDIA GeForce GTX 1660 SUPER, and a `high-performance` request returns the same Intel adapter.
+`maxBufferSize` 2,147,483,648, `maxStorageBufferBindingSize` 2,147,483,644, `shader-f16` present,
+`subgroups` absent. The 270,172,160-byte buffer matches whole and split at WebGPU's default binding
+limit. IndexedDB and the Cache API each hold 811,843,520 bytes with equal digests (quota about
+10.7 GB). All three controls fail as they must. Journals `tmp/units/s2-adapter-1` and `-2`.
+
+**Brief 2's outcomes, fixed before it was sent** (`tmp/units/s2-adapter-brief-2.md`): on
+Playwright's Chromium, a bare launch (the control, which must return Intel), then
+`--force_high_performance_gpu`, then `--use-webgpu-power-preference=force-high-performance`, then
+`--use-angle=d3d11` with the first, stopping at the first that returns the NVIDIA card.
+- **A setting returns the NVIDIA card:** claim 4 can read on the discrete card through the
+  probe-local config; the harness needs that setting in its own config, which may be a scaffold
+  change, since `configs/browsers.ts` is scaffold-owned.
+- **No setting does:** claim 4 reads on the Intel adapter here, and which card a consumer's browser
+  picks is outside learn.
