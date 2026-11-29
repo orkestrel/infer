@@ -27,9 +27,14 @@ step on both hosts. The release follows.
   - **The rest runs with item 7.** It reads the 4B `q4_K_M` file against Ollama, which holds the
     4-bit K formats and 32 value heads over 16 key heads, with tiny files for the K formats it
     lacks. One larger file is enough, so the 2B file and SmolLM2-360M-Instruct's compressed files
-    are left out as redundant (the user, 2026-11-28). `BF16` held resident is item 5's. A look at
-    matching Ollama's AVX2 `Q8_0` activation rounding follows if the 4B results show item 3's
-    near-tie pattern.
+    are left out as redundant (the user, 2026-11-28). `BF16` held resident is item 5's.
+  - **Read on 2026-11-29.** Learn's next token agrees with Ollama's at 640 of 641 decisive
+    positions of the sealed 4B set, past the 99.5% bar, and the miss is a position Ollama's own two
+    4B files disagree on. The tiny files read the 4-bit K formats on the matrix kinds the 4B file
+    stores otherwise (`guides/learn.md` § Agreement with Ollama and § Deferred and limits). Matching
+    Ollama's AVX2 `Q8_0` activation rounding comes due in item 5, before publication.
+  - **Remaining.** `@orkestrel/train` re-pins to learn's final commit of this step and passes its
+    gates, and the step runs its closing gate and its independent audit.
   - **Two reads wait** for rows no hosted model wrote or labelled, after learn and train are
     published (`.orkestrel/learn/tenets.md`, "Provenance"; the user, 2026-11-25 and 2026-11-28): a
     Qwen3.5 decision head against SmolLM2's on a sealed set, and the memory study's formal-record
@@ -38,11 +43,24 @@ step on both hosts. The release follows.
 - **7.** Complete Qwen3.5, with item 4's rest:
   - image input through the vision tower in Ollama's projector blob, from PNG and JPEG files learn
     decodes;
-  - the multi-token-prediction head from Ollama's `mtp` tags, for faster generation that emits the
-    same greedy tokens;
+  - the multi-token-prediction head from the draft blob Ollama's tags carry, for faster generation
+    that emits the same greedy tokens;
   - the thinking and tool-call chat formats.
 
   Close when learn agrees with Ollama on images and on generation.
+  - **Built and read on 2026-11-29** (`guides/learn.md` § Agreement with Ollama):
+    - Learn's renders equal Ollama's on the sealed set but where a tool carries its own `items`
+      field, which the fleet's tool type lacks; adding it is the user's decision.
+    - Learn parses Ollama's replies as Ollama does, with closed reasoning read on 5 replies against a
+      sealed floor of 6, and picks Ollama's token under the presence penalty past the sealed bar.
+    - Ollama reads learn's decoded and resized pixels as it reads the original images.
+    - The draft block runs, and learn's greedy tokens with it equal those without it on the 10
+      sealed draft prompts, where they equal Ollama's on 9 and first leave them on the tenth at a
+      position that isn't decisive ([`tests/service/draft.test.ts`](tests/service/draft.test.ts)).
+  - **Remaining.** The sealed image sets' score of learn's next token and generated replies against
+    Ollama's, and the timing reading of the draft block; a slower reading carries its speed to
+    item 5's bars, before publication. The step's closing gate and audit close this item with
+    item 4's rest.
 
 - **5.** Bring each host to full strength, on its own and together, through one harness. It runs a
   model on the server, in a page, or both, each alone or together, and takes every number this item
