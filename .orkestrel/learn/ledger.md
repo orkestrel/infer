@@ -19,8 +19,10 @@
 | 2026-11-28 | `s1-formats`: the renderer mirror, the parser, the provider's admission, and the presence penalty | `opus` (Opus 5.5) | running |
 | 2026-11-28 | `s1-png`: PNG decoding, a host-free inflate, the size rule, the resize, and the normalization | `opus` (Opus 5.5) | running |
 | 2026-11-28 | `s1-encoder`: the projector reader and the vision forward in their own memory and executor | `opus` (Opus 5.5) | running |
-| 2026-11-28 | `s1-kformats`: tiny files for the K formats the 4B file lacks; bit-equal to the reference on both hosts, the flipped scale caught | `builder` (Sonnet 5.5) | this commit |
+| 2026-11-28 | `s1-kformats`: tiny files for the K formats the 4B file lacks; bit-equal to the reference on both hosts, the flipped scale caught | `builder` (Sonnet 5.5) | `4530b6d` |
+| 2026-11-28 | User: "Download a few public test images, I don't want another npm package for something like that"; no JPEG encoder | `user` | `designs/qwen35-finish.md` § 6 |
+| 2026-11-28 | `s1-jpeg`: the JPEG decoder over downloaded public test images | `opus` (Opus 5.5) | running |
 | 2026-11-28 | `s1-absorb`: chat formats, the multi-token-prediction head, and the vision tower from Ollama 0.40.19 and llama.cpp | `researcher` (Sonnet 5.5) | `research/qwen-finish.md` |
 | 2026-11-28 | `s1-fable`: review of step 1's design, 18 changes and one decision for the user (the JPEG fixtures' source) | `planner` (Fable 5.2) | `designs/qwen35-finish.md` |
-| 2026-11-28 | `s1-types`: step 1's types, seams, and name table; two seams ruled (`generate` takes image rows in `s1-draft`; images through the provider in `s1-imagechat`) | `opus` (Opus 5.5) | this commit |
+| 2026-11-28 | `s1-types`: step 1's types, seams, and name table; two seams ruled (`generate` takes image rows in `s1-draft`; images through the provider in `s1-imagechat`) | `opus` (Opus 5.5) | `a6843d0` |
 | 2026-11-28 | Scaffold session, at the user's direction: coordinate the lane, write tests to the coming title grammar; learn replied with its lane plan, the held rows D1–D97, and seven lessons for scaffold's rules | `scaffold` | `plan.md` § Practices |

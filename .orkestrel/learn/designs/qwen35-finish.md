@@ -178,8 +178,10 @@ has been timed, and six writers' tests queue on one lane. The audit runs beside 
 ## 6. The JPEG fixtures
 
 No JPEG encoder ships with Node, the browser writes baseline only, and no image tool is installed
-on this host (read 2026-11-28). The source of the progressive and chroma-variant fixtures is the
-user's decision. Until it is made, `s1-jpeg` holds; every other unit runs.
+on this host (read 2026-11-28). The user ruled on 2026-11-28: "Download a few public test images, I don't want another npm package
+for something like that". `s1-jpeg` downloads a few small public JPEG test images that cover the
+variants of § 3, each recorded with its source, licence, and SHA-256 in a manifest beside the
+fixtures, and writes no encoder. A variant no public file covers is reported, not encoded.
 
 ## 7. Records this step corrects
 
