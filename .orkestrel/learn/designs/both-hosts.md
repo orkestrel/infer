@@ -333,6 +333,12 @@ tickets queue one at a time, after step 1's closing gate leaves the lane.
    | Chunked prefill | Comes in when a prompt's activations don't fit the memory; it saves memory only if the activation rows shrink, and whether that moves `HYBRID_MEMORY_DIGEST` is unverified | Built and gated on the hybrid digest |
    | Context shift | Off, as llama.cpp's server defaults; deferred for Llama, refused for Qwen3.5, whose delta state can't drop old rows | Llama's shift, with a reference to check it against and its graphics half |
    | Hours | none | unmeasured; the earlier "2 to 3 hours" priced neither the reference nor the graphics half |
+
+   **`s2-baseline`'s pool ticket, read** (2026-11-29): one 0.8B backbone holds about 1.94 GB
+   resident; two backbones on one calling thread gain nothing measurable, and two on two calling
+   threads give 1.18 and 1.35 times one backbone's throughput. Put to the user the same day, with a
+   middle option: several cache slots over one base's weights, each keyed to its conversation, built
+   in step 2, with chunked prefill and context shift deferred as in the first column.
 2. **Only if `s2-adapter` finds a fallback adapter alone:** read claim 4 on another host, or record
    it as unread before publication.
 3. **Only if a CPU bar still misses after the tuning unit:** the user's ruling (`ROADMAP.md`).
