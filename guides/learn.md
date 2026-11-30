@@ -1437,10 +1437,21 @@ generation with a drafter. `planPasses` plans a graphics forward's passes over t
 [Pass programs and the pass planner](#pass-programs-and-the-pass-planner) lists, and throws the
 `DEVICE` code for a plan the device's limits cannot hold. `GraphicsForward`, the graphics half in
 the [browser face](#browser-face), runs the plan on a WebGPU device and leaves `verify` and
-`prefill` out. The rest is declared and inert: no function chooses a device yet. `createBackbone`
+`prefill` out. `readDevice` in the [browser face](#browser-face) reads a page's adapter, and
+`chooseDevice`, from [`helpers.ts`](../src/core/helpers.ts), judges the largest buffer and binding
+of a run against that reading and lists every reason to refuse the run. What a refused page does
+next is the consumer's decision. `createBackbone`
 reads the file in pieces and emits `load` after each, to the `on` hooks, and the backbone it returns
 emits `token` through its `emitter` once per token a generation yields, before the generator yields
 it; a listener's throw reaches the `error` handler and stops nothing.
+
+The chooser refuses a page with no reading:
+
+```ts
+import { chooseDevice } from '@orkestrel/learn'
+
+chooseDevice({ buffer: 64, binding: 64 }).refusals // ['absent']
+```
 
 | Name                   | Kind      | Signature                                                                                                                                                  | Summary                                                                                                                                                                                              |
 | ---------------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1467,6 +1478,7 @@ it; a listener's throw reaches the `error` handler and stops nothing.
 | `PassPlan`             | interface | `{ buffers, passes }`                                                                                                                                      | Carries one graphics forward's plan: the device buffers it binds and its block passes, in dispatch order.                                                                                            |
 | `DeviceLimits`         | interface | `{ buffer, binding, bindings, alignment, groups, invocations, storage }`                                                                                   | Carries the graphics device limits the pass planner and the device chooser read.                                                                                                                     |
 | `DeviceReading`        | interface | `{ vendor, architecture, fallback, limits, features, language }`                                                                                           | Carries what a page read of its graphics adapter: who made it, whether it is a fallback adapter, its limits, and its features.                                                                       |
+| `chooseDevice`         | function  | `(input: DeviceChoiceInput) => DeviceChoiceResult`                                                                                                         | Judges whether a graphics run fits a page's device, returning every reason to refuse it in `DEVICE_REFUSALS` order.                                                                                  |
 | `DeviceRefusal`        | type      | `(typeof DEVICE_REFUSALS)[number]`                                                                                                                         | Names why the device chooser refuses a graphics run, one of the `DEVICE_REFUSALS` members.                                                                                                           |
 | `DEVICE_REFUSALS`      | const     | `readonly ["absent", "fallback", "buffer", "binding"]`                                                                                                     | Lists the reasons the device chooser refuses a graphics run, in the order it reports them.                                                                                                           |
 | `DeviceChoiceInput`    | interface | `{ reading?, buffer, binding }`                                                                                                                            | Carries what the device chooser judges: the page's device reading and the largest buffer and binding the graphics run needs.                                                                         |
@@ -2753,6 +2765,21 @@ reads the file with no request to the upstream source. An entry is readable only
 is stored, and a stored piece whose bytes no longer match its digest is refused with the `SOURCE`
 code.
 
+A page reads its adapter and asks the chooser whether the run fits:
+
+```ts
+import { chooseDevice } from '@orkestrel/learn'
+import { readDevice } from '@orkestrel/learn/browser'
+
+const adapter = await navigator.gpu.requestAdapter()
+const reading = adapter === null ? undefined : readDevice(adapter)
+const { refusals } = chooseDevice({
+	...(reading === undefined ? {} : { reading }),
+	buffer: 811_843_520,
+	binding: 270_172_160,
+}) // [] where the device admits the run
+```
+
 | Name                     | Kind      | Signature                                                                                                                                                                                                                                                                                         | Summary                                                                                                                                                                                             |
 | ------------------------ | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `createWebThreadHost`    | function  | `(options?: ThreadHostOptions) => ThreadHostInterface`                                                                                                                                                                                                                                            | Creates a thread host over Web Workers, which starts only on a cross-origin isolated page.                                                                                                          |
@@ -2768,6 +2795,7 @@ code.
 | `CACHE_PIECE`            | const     | `number`                                                                                                                                                                                                                                                                                          | Holds the most bytes one record of a cached source holds and one of its upstream reads asks for, when its options name no piece length: 64 MiB.                                                     |
 | `CACHE_STORES`           | const     | `IndexedDBSchema`                                                                                                                                                                                                                                                                                 | Holds the object stores of a cached source's database, each by its name and key path.                                                                                                               |
 | `readDeviceLimits`       | function  | `(limits: Pick<GPUSupportedLimits, 'maxBufferSize' \| 'maxStorageBufferBindingSize' \| 'maxStorageBuffersPerShaderStage' \| 'minStorageBufferOffsetAlignment' \| 'maxComputeWorkgroupsPerDimension' \| 'maxComputeInvocationsPerWorkgroup' \| 'maxComputeWorkgroupStorageSize'>) => DeviceLimits` | Reads the limits the pass planner takes from a WebGPU adapter's or device's limits.                                                                                                                 |
+| `readDevice`             | function  | `(adapter: GPUAdapter) => DeviceReading`                                                                                                                                                                                                                                                          | Reads what the device chooser judges from a page's WebGPU adapter: who made it, whether it is a fallback adapter, its limits, its features, and the page's WGSL language features.                  |
 | `resolveRequiredLimits`  | function  | `(adapter: DeviceLimits, requested: Partial<DeviceLimits> \| undefined) => Readonly<Record<string, number>>`                                                                                                                                                                                      | Resolves the limits a graphics forward requests of its device, by their WebGPU names: each requested member, and the adapter's value of every member the request leaves out.                        |
 | `buildPassUniforms`      | function  | `(passes: readonly PassDispatch[], alignment: number) => readonly [values: Uint32Array<ArrayBuffer>, stride: number]`                                                                                                                                                                             | Builds the uniform values of a run of passes: each pass's parameters as 32-bit unsigned integers in a slot of its own, every slot one stride long, so one buffer serves every pass of a submission. |
 | `createPassBuffer`       | function  | `(device: GPUDevice, size: number) => GPUBuffer`                                                                                                                                                                                                                                                  | Creates one storage buffer a pass plan binds, which a copy can write and read: at least `size` bytes, rounded up to a multiple of 16 and at least 16, and zeros until written.                      |

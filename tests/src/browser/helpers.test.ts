@@ -11,6 +11,7 @@ import {
 	extractCachedDigests,
 	extractPieceBytes,
 	PASS_USAGE,
+	readDevice,
 	readDeviceLimits,
 	resolveRequiredLimits,
 	watchThreadWorker,
@@ -77,6 +78,74 @@ describe('readDeviceLimits', () => {
 			invocations: 6,
 			storage: 7,
 		})
+	})
+})
+
+describe('readDevice', () => {
+	it('reads each member of the page adapter, its lists sorted, frozen, and equal as sets', async () => {
+		const adapter = requireValue(await navigator.gpu.requestAdapter(), 'a WebGPU adapter')
+		const reading = readDevice(adapter)
+		expect(reading.vendor).toBe(adapter.info.vendor)
+		expect(reading.architecture).toBe(adapter.info.architecture)
+		expect(reading.fallback).toBe(adapter.info.isFallbackAdapter)
+		expect(reading.limits).toStrictEqual(readDeviceLimits(adapter.limits))
+		expect(new Set(reading.features)).toStrictEqual(new Set(adapter.features))
+		expect(reading.features.length).toBe(adapter.features.size)
+		expect(reading.features).toStrictEqual(reading.features.toSorted())
+		expect(new Set(reading.language)).toStrictEqual(new Set(navigator.gpu.wgslLanguageFeatures))
+		expect(reading.language.length).toBe(navigator.gpu.wgslLanguageFeatures.size)
+		expect(reading.language).toStrictEqual(reading.language.toSorted())
+		expect([Object.isFrozen(reading.features), Object.isFrozen(reading.language)]).toStrictEqual([
+			true,
+			true,
+		])
+	})
+
+	// The stand-in is the page's own adapter object with inert data defined over the members read.
+	it('maps each member of a stand-in adapter, a fallback adapter included', async () => {
+		const adapter = requireValue(await navigator.gpu.requestAdapter(), 'a WebGPU adapter')
+		const info: GPUAdapterInfo = {
+			vendor: 'maker',
+			architecture: 'family',
+			description: 'a stand-in adapter',
+			device: 'model',
+			isFallbackAdapter: true,
+			subgroupMinSize: 4,
+			subgroupMaxSize: 128,
+		}
+		const limits: Parameters<typeof readDeviceLimits>[0] = {
+			maxBufferSize: 1,
+			maxStorageBufferBindingSize: 2,
+			maxStorageBuffersPerShaderStage: 3,
+			minStorageBufferOffsetAlignment: 4,
+			maxComputeWorkgroupsPerDimension: 5,
+			maxComputeInvocationsPerWorkgroup: 6,
+			maxComputeWorkgroupStorageSize: 7,
+		}
+		const features = new Set(['timestamp-query', 'shader-f16'])
+		Object.defineProperties(adapter, {
+			info: { value: info },
+			limits: { value: limits },
+			features: { value: features },
+		})
+		const reading = readDevice(adapter)
+		expect(reading).toStrictEqual({
+			vendor: 'maker',
+			architecture: 'family',
+			fallback: true,
+			limits: {
+				buffer: 1,
+				binding: 2,
+				bindings: 3,
+				alignment: 4,
+				groups: 5,
+				invocations: 6,
+				storage: 7,
+			},
+			features: ['shader-f16', 'timestamp-query'],
+			language: Array.from(navigator.gpu.wgslLanguageFeatures).toSorted(),
+		})
+		expect(Array.from(features)).toStrictEqual(['timestamp-query', 'shader-f16'])
 	})
 })
 

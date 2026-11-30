@@ -17,6 +17,7 @@ describe('src browser entry', () => {
 				'createGraphicsForward',
 				'createCachedSource',
 				'watchThreadWorker',
+				'readDevice',
 				'readDeviceLimits',
 				'resolveRequiredLimits',
 				'buildPassUniforms',

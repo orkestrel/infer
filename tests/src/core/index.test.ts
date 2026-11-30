@@ -73,6 +73,7 @@ describe('src core entry', () => {
 				'buildFeedPasses',
 				'planPasses',
 				'DEVICE_REFUSALS',
+				'chooseDevice',
 				'DIGIT_PATTERN',
 				'END_TOKEN_NAMES',
 				'EXPONENTIAL_LARGEST',

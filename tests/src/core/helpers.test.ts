@@ -7,6 +7,7 @@ import type {
 	ThreadSetup,
 	GoValue,
 	BackboneOptions,
+	DeviceReading,
 } from '@src/core'
 import type { QuantFormat } from '../../setup.js'
 import {
@@ -475,6 +476,7 @@ import {
 	emitMember,
 	emitPositions,
 	emitTileItem,
+	chooseDevice,
 } from '@src/core'
 import type { JudgeRequest } from '@orkestrel/agent'
 import { isJudgeError } from '@orkestrel/agent'
@@ -622,6 +624,7 @@ import {
 	buildPNGFile,
 	buildStoredZlib,
 	countSequence,
+	PASS_LIMITS,
 } from '../../setup.js'
 import { seededRandom } from '@orkestrel/contract'
 import {
@@ -10829,5 +10832,74 @@ describe('decodeJPEG', () => {
 	it('refuses a file with no start-of-image marker with the FORMAT code', () => {
 		const error = captureError(() => decodeJPEG(Uint8Array.of(0x89, 0x50, 0x4e, 0x47)))
 		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+	})
+})
+
+describe('chooseDevice', () => {
+	const reading: DeviceReading = {
+		vendor: 'maker',
+		architecture: 'family',
+		fallback: false,
+		limits: PASS_LIMITS,
+		features: [],
+		language: [],
+	}
+	const { buffer, binding } = PASS_LIMITS
+
+	it('admits a run whose buffer and binding equal the limits, in a frozen result', () => {
+		const result = chooseDevice({ reading, buffer, binding })
+		expect(result).toStrictEqual({ refusals: [] })
+		expect([Object.isFrozen(result), Object.isFrozen(result.refusals)]).toStrictEqual([true, true])
+	})
+
+	it('refuses a page with no reading as absent alone', () => {
+		expect(chooseDevice({ buffer: buffer + 1, binding: binding + 1 }).refusals).toStrictEqual([
+			'absent',
+		])
+	})
+
+	it('refuses a fallback adapter as fallback alone', () => {
+		expect(
+			chooseDevice({ reading: { ...reading, fallback: true }, buffer, binding }).refusals,
+		).toStrictEqual(['fallback'])
+	})
+
+	it('refuses a buffer one byte past its limit as buffer alone', () => {
+		expect(chooseDevice({ reading, buffer: buffer + 1, binding }).refusals).toStrictEqual([
+			'buffer',
+		])
+	})
+
+	it('refuses a binding one byte past its limit as binding alone', () => {
+		expect(chooseDevice({ reading, buffer, binding: binding + 1 }).refusals).toStrictEqual([
+			'binding',
+		])
+	})
+
+	it('returns every refusal a reading earns, in the order of the refusal list', () => {
+		expect(
+			chooseDevice({
+				reading: { ...reading, fallback: true },
+				buffer: buffer + 1,
+				binding: binding + 1,
+			}).refusals,
+		).toStrictEqual(['fallback', 'buffer', 'binding'])
+	})
+
+	it.each([-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53])(
+		'refuses a byte count of %s with ARGUMENT, with or without a reading',
+		(count) => {
+			for (const input of [
+				{ reading, buffer: count, binding: 0 },
+				{ reading, buffer: 0, binding: count },
+				{ buffer: count, binding: 0 },
+			]) {
+				expect(() => chooseDevice(input)).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+			}
+		},
+	)
+
+	it('admits a run of no bytes on a reading', () => {
+		expect(chooseDevice({ reading, buffer: 0, binding: 0 }).refusals).toStrictEqual([])
 	})
 })

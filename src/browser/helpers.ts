@@ -1,4 +1,4 @@
-import type { DeviceLimits, Digest, PassDispatch } from '@src/core'
+import type { DeviceLimits, DeviceReading, Digest, PassDispatch } from '@src/core'
 import { isArray, isRecord, isString, isUint8Array } from '@orkestrel/contract'
 import { alignOffset, LearnError, recordThreadFault, SHA256_PATTERN } from '@src/core'
 import { PASS_USAGE } from './constants.js'
@@ -62,6 +62,34 @@ export function readDeviceLimits(
 		groups: limits.maxComputeWorkgroupsPerDimension,
 		invocations: limits.maxComputeInvocationsPerWorkgroup,
 		storage: limits.maxComputeWorkgroupStorageSize,
+	}
+}
+
+/**
+ * Reads what the device chooser judges from a page's WebGPU adapter: who made it, whether it is a
+ * fallback adapter, its limits, its features, and the page's WGSL language features.
+ *
+ * @remarks
+ * It reads `navigator.gpu.wgslLanguageFeatures` at the call, and each list of names it returns is a
+ * sorted, frozen copy.
+ *
+ * @param adapter - The page's adapter
+ * @returns The reading, its limits as `readDeviceLimits` reads them
+ *
+ * @example
+ * ```ts
+ * readDevice(adapter).fallback === adapter.info.isFallbackAdapter // true
+ * ```
+ */
+export function readDevice(adapter: GPUAdapter): DeviceReading {
+	const { vendor, architecture, isFallbackAdapter } = adapter.info
+	return {
+		vendor,
+		architecture,
+		fallback: isFallbackAdapter,
+		limits: readDeviceLimits(adapter.limits),
+		features: Object.freeze(Array.from(adapter.features).toSorted()),
+		language: Object.freeze(Array.from(navigator.gpu.wgslLanguageFeatures).toSorted()),
 	}
 }
 

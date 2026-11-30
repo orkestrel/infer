@@ -83,7 +83,10 @@ import type {
 	LearnProviderOptions,
 	MemoryLayout,
 	MultiplyCommand,
+	DeviceChoiceInput,
+	DeviceChoiceResult,
 	DeviceLimits,
+	DeviceRefusal,
 	PassBinding,
 	PassDispatch,
 	PassPlan,
@@ -142,6 +145,7 @@ import {
 	VISION_PRE_NORM,
 	VISION_THETA,
 	CONVOLUTION_TAPS,
+	DEVICE_REFUSALS,
 	GGUF_ALIGNMENT,
 	GGUF_BIGINT_BOUNDS,
 	GGML_TYPES,
@@ -20621,4 +20625,49 @@ export function planPasses(input: PassPlanInput): PassPlan {
 				]),
 		],
 	}
+}
+
+/**
+ * Judges whether a graphics run fits a page's device, returning every reason to refuse it in
+ * `DEVICE_REFUSALS` order.
+ *
+ * @remarks
+ * A page with no reading is refused as `absent` alone. A run whose largest buffer or binding equals
+ * the reading's limit is admitted. The result and its list are frozen. Thrown with the `ARGUMENT`
+ * code when `buffer` or `binding` is not a non-negative safe integer, naming each such member.
+ *
+ * @param input - The reading, and the most bytes one buffer and one binding of the run hold
+ * @returns The refusals; an empty list admits the run
+ *
+ * @example
+ * ```ts
+ * chooseDevice({ buffer: 64, binding: 64 }).refusals // ['absent']
+ * ```
+ */
+export function chooseDevice(input: DeviceChoiceInput): DeviceChoiceResult {
+	const { reading, buffer, binding } = input
+	checkFaults(
+		[
+			[
+				{ buffer },
+				matchesCount(buffer, 0),
+				`its buffer is ${renderNumber(buffer)}, not a non-negative safe integer`,
+			],
+			[
+				{ binding },
+				matchesCount(binding, 0),
+				`its binding is ${renderNumber(binding)}, not a non-negative safe integer`,
+			],
+		],
+		(named) => `A device choice refuses its input: ${named}.`,
+	)
+	const found: Readonly<Record<DeviceRefusal, boolean>> = {
+		absent: reading === undefined,
+		fallback: reading !== undefined && reading.fallback,
+		buffer: reading !== undefined && buffer > reading.limits.buffer,
+		binding: reading !== undefined && binding > reading.limits.binding,
+	}
+	return Object.freeze({
+		refusals: Object.freeze(DEVICE_REFUSALS.filter((refusal) => found[refusal])),
+	})
 }
