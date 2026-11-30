@@ -40,6 +40,16 @@ the relay, `upstream` for the calls that reached its provider.
 - **Stop (design R5):** a page digest that differs from Node's on the tiny base stops the unit; it
   brings the arithmetic functions in.
 
+**Amendment, 2026-11-30, after a result (ticket 3, journal `tmp/units/s2-harness-22`):**
+- **The result:** `setup:browser`'s `readServedBytes` case read 3 requests where 2 were expected.
+- **The cause, from the instrument's side alone:** `createHTTPSource` sends a one-byte size probe,
+  `Range: bytes=0-0`, every time a source is created, so a second load always sends that 1 request.
+- **What the load row now counts:** the threshold "the second load adds 0" counts the server's range
+  requests for the file's bytes, every range but that probe, as design claim 11 words it ("no range
+  request for the file's bytes"). `GET /count` reports them as `bytes`. The total `requests` count is
+  recorded beside it, and must read exactly 1 more for the probe.
+- **Unchanged:** no other threshold or control. The load row had not run when this changed.
+
 ## Mutations (each through `mutate.ts`, one ticket each, both exits read)
 
 - **M1, the cache:** `readServedBytes` reads from the upstream source in place of the cached one. It
