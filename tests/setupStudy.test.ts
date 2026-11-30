@@ -21,6 +21,7 @@ import {
 	STUDY_GENERATION_BOUNDS,
 	STUDY_GENERATION_FLIP,
 	STUDY_GENERATION_MODEL,
+	STUDY_GUIDES_FIXTURE,
 	STUDY_SEALED_NAMING,
 	STUDY_SEALED_SEED,
 	STUDY_SEALED_SIZES,
@@ -37,6 +38,7 @@ import {
 	createStudyGenerationFixture,
 	readStudyGenerationRow,
 	readStudyFreePort,
+	readStudyGuideFixture,
 	readStudyGuides,
 	readStudyOllamaExecutable,
 	readStudyPort,
@@ -141,6 +143,22 @@ describe('the study harness', () => {
 			writeFileSync(join(scratch.path, 'cedar.md'), '# Cedar\n')
 			writeFileSync(join(scratch.path, 'notes.txt'), 'skipped')
 			expect(await readStudyGuides(scratch.path)).toEqual([{ name: 'cedar.md', text: '# Cedar\n' }])
+		} finally {
+			await destroyScratch(scratch)
+		}
+	})
+
+	it('reads 53 guides from the committed fixture and refuses a copy with one byte changed', async () => {
+		const scratch = createScratch({ prefix: 'learn-setup-guide-fixture-' })
+		try {
+			expect(await readStudyGuideFixture()).toHaveLength(53)
+			const bytes = readFileSync(STUDY_GUIDES_FIXTURE)
+			bytes.writeUInt8(bytes.readUInt8(bytes.length - 1) ^ 1, bytes.length - 1)
+			const copy = join(scratch.path, 'guides.json.gz')
+			writeFileSync(copy, bytes)
+			await expect(readStudyGuideFixture(copy)).rejects.toThrow(
+				`${copy} differs from the committed guides' pinned digest`,
+			)
 		} finally {
 			await destroyScratch(scratch)
 		}

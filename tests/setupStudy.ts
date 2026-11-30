@@ -29,7 +29,16 @@ import type {
 	StudyGuide,
 } from '../studies/generation/index.js'
 import * as ollama from '@orkestrel/ollama'
-import { isArray, isNumber, isRecord, isString, parseJSON, seededRandom } from '@orkestrel/contract'
+import {
+	arrayOf,
+	isArray,
+	isNumber,
+	isRecord,
+	isString,
+	parseJSON,
+	recordOf,
+	seededRandom,
+} from '@orkestrel/contract'
 import { createOllamaFixture } from '@orkestrel/ollama/server'
 import { StudySeries, buildStudySchedule, parseStudyProfile } from '@orkestrel/study'
 import {
@@ -94,6 +103,7 @@ import { collectDrafterGeneration } from './setup.js'
 import { mapStudyAgreementTokens, parseStudyAgreementEntry } from '../studies/generation/index.js'
 import { createFileSource, createNodeThreadHost } from '@src/server'
 import { isDeepStrictEqual } from 'node:util'
+import { gunzipSync } from 'node:zlib'
 import {
 	buildStudyAgreementVocabulary,
 	computeStudyAgreementMargin,
@@ -142,6 +152,23 @@ export const STUDY_AGREEMENT_REPLAY = join(
 	'fixtures',
 	'recording.json',
 )
+
+/**
+ * Holds the committed guides item 2's sealed set was drawn over: the guides of `@orkestrel/scaffold`
+ * 0.0.145 as gzipped JSON, which `.orkestrel/learn/research/guides/draw.ts` draws.
+ */
+export const STUDY_GUIDES_FIXTURE = join(
+	WORKSPACE_ROOT,
+	'tests',
+	'services',
+	'ollama',
+	'fixtures',
+	'guides.json.gz',
+)
+
+/** Holds the SHA-256 of the committed guides' bytes, as their generator printed it. */
+export const STUDY_GUIDES_DIGEST =
+	'ef4c6d974634049b87643437d0e810e5313a6f0e2b54371e32d88d7d07b70079'
 
 /**
  * Holds item 2's committed SmolLM2-135M-Instruct figures, as `guides/learn.md` § Agreement with
@@ -1359,6 +1386,24 @@ export async function readStudyGuides(
 }
 
 /**
+ * Reads the committed guides from their fixture, after checking its bytes against their pinned digest.
+ * @param path - The fixture's path. Default: `STUDY_GUIDES_FIXTURE`
+ * @returns The guides, in name order.
+ * @throws Thrown when the file's SHA-256 differs from `STUDY_GUIDES_DIGEST`, or its rows are no guides.
+ */
+export async function readStudyGuideFixture(
+	path: string = STUDY_GUIDES_FIXTURE,
+): Promise<readonly StudyGuide[]> {
+	const bytes = await readFile(path)
+	if (createHash('sha256').update(bytes).digest('hex') !== STUDY_GUIDES_DIGEST)
+		throw new Error(`${path} differs from the committed guides' pinned digest`)
+	const rows = parseJSON(gunzipSync(bytes).toString('utf8'))
+	if (!arrayOf(recordOf({ name: isString, text: isString }))(rows))
+		throw new Error(`${path} holds no guide rows`)
+	return rows
+}
+
+/**
  * Imports the pinned SmolLM2-135M-Instruct checkpoint with its `tokenizer_config.json`, the base
  * every Instruct reading loads.
  * @returns The base's bytes.
@@ -1373,7 +1418,7 @@ export async function importStudyInstruct(): Promise<Uint8Array<ArrayBuffer>> {
 }
 
 /**
- * Builds a set's draw over the installed guides, with the tokenizer and chat template of an
+ * Builds a set's draw over the guides it is given, with the tokenizer and chat template of an
  * imported base.
  * @param seed - The draw's seed.
  * @param base - The imported base whose tokenizer counts and whose template renders.

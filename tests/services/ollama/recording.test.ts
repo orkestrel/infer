@@ -40,13 +40,14 @@ import {
 	STUDY_AGREEMENT_SOURCES,
 	buildStudyAgreementDraw,
 	importStudyInstruct,
-	readStudyGuides,
+	readStudyGuideFixture,
 	readStudyProfile,
 	readStudySetFiles,
 } from '../../setupStudy.js'
 
 // These proofs read the pinned SmolLM2-135M-Instruct checkpoint under tmp/ref, which
-// tests/setupServices.ts requires, the installed scaffold guides, and the committed replay
+// tests/setupServices.ts requires, the committed guides
+// tests/services/ollama/fixtures/guides.json.gz, and the committed replay
 // tests/services/ollama/fixtures/recording.json, distilled from the 2026-11-20 reading's three
 // sealed recordings, which carries each recording's result id, seal digest, and date and is checked
 // by its own digest. Learn reads the base its own import writes, the file whose SHA-256 the 135M
@@ -61,7 +62,7 @@ describe('item 2’s sealed set, drawn again by the promoted builders', () => {
 
 	beforeAll(async () => {
 		const base = await importStudyInstruct()
-		const guides = await readStudyGuides()
+		const guides = await readStudyGuideFixture()
 		const draw = buildStudyAgreementDraw(STUDY_AGREEMENT_SEED, base, guides)
 		drawn.pools = collectStudyAgreementPools(draw)
 		drawn.set = buildStudyAgreementSet(drawn.pools, draw)
