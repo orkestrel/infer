@@ -210,3 +210,20 @@ inside its lane ticket.
 - The 4,103-row image prompt: the graphics half refuses images with `ARGUMENT`.
 - A long `embed` on a slow card keeps long dispatches; recorded as a limit, not read.
 - Whether Windows times a submission or a dispatch; the split bounds both.
+
+## Amendments
+
+**2026-11-30, after a result (P9, ticket 17: the prefill +7.1% against the 5% bar), admitted by the Orchestrator on Fable's ruling (`tmp/units/s2-submit-budget.md`).** No bar moves; the subject read changes.
+
+- **First, a confirming `--solo` ticket**, P9c: the existing cost probe at `S2_SUBMIT_CHUNK=303`, no code change, so the 303-row prefill runs as one pass of rows in 24 one-block submissions against one submission. It prints the 0.8B file's block count. Its outcomes:
+  1. The split's `difference` at least 14 ms and above `spread`: the cost is per submission; build the budget below.
+  2. The `difference` under 14 ms: the cost is per pass of rows; build nothing, and the reading returns to the planner.
+- **On outcome 1, the build:** `GraphicsForwardOptions.budget` with `FORWARD_BUDGET` 384; a pass of `count` rows puts `max(1, floor(budget / count))` blocks in each submission; `chunk` means rows alone; `ARGUMENT` for a `budget` that is no positive integer.
+- **The rows that change:**
+  - P1 adds literal rows at 384.
+  - P2, P5, and P6 pass `budget` equal to `chunk`, so their counts hold. P5 adds `chunk` 4 with `budget` 8 (6, 1, 3) and `chunk` 12 with `budget` 24 (2, 1, 2), and mutation 1 must also fail the first of them.
+  - P3, P4, and the loss case are unchanged.
+- **Read again:**
+  - **P9**, `--solo`, under a new suffix: `whole` and `twin` at a `chunk` of the limit and a `budget` of the limit times the blocks, `split` at the defaults, the same 5% bar and step bar, the control at `S2_SUBMIT_CHUNK=8`.
+  - **P7a**, as one ticket, its threshold unchanged.
+  - **P8a**, its outcomes: (1) it returns, so 384 stands; (2) the device is lost, so rerun at `budget` 256, a return making 256 the default after P9 is read again at 256; (3) lost at 256 too: stop, as a design question.
