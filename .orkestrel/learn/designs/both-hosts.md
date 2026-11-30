@@ -384,6 +384,13 @@ tickets queue one at a time, after step 1's closing gate leaves the lane.
 - **R6, the harness's home.** Lane S's: shared helpers in a `tests/setup*.ts` module that
   `s2-harness`'s brief names against scaffold `tests.md`, and one file in the `service` project,
   promoted from its probe. Lane O's Vitest browser commands are the page arm's mechanism.
+  Amended 2026-11-30 (`s2-harness`'s design, ruled after Fable's review `s2-harness-review`): the
+  commands stay the mechanism for claim 14's tiny-file rows in `src:browser`. The real-model page
+  arms run from a Node test in `service:ollama` that launches the pinned Chromium through
+  `@orkestrel/browser`'s `Browser` with the launch switch, since no browser project can take a
+  launch switch from a learn file and only `src:browser` carries the isolation headers. Each arm
+  asserts a hardware adapter by its property, never its vendor. A separate unit, `s2-device`, writes
+  the chooser.
 - **R7, the dependencies.** `tenets.md` admits any `@orkestrel` package a unit needs, so declaring
   pool, emitter, indexeddb, and server needs no user word. No other npm package is added.
 - **R8, the hours.** Lane O's larger figure, since lane S priced no unit for moving the CPU behind
