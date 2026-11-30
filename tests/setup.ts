@@ -22,6 +22,8 @@ import type {
 	PredictCommand,
 	RestoreCommand,
 	RoundCommand,
+	SaveCommand,
+	LoadCommand,
 	SequenceEntry,
 	Architecture,
 	ExecutorContext,
@@ -5421,7 +5423,8 @@ export function createRecordingExecutor(
 
 /**
  * Creates a forward that records each call's operation, and the rows a `predict`, a `verify`, or a
- * `prefill` command names as held, then delegates the call to a real CPU forward.
+ * `prefill` command names as held and the rows a `save` copies or a `load` writes back, then
+ * delegates the call to a real CPU forward.
  *
  * @param inner - The real forward
  * @returns The recording forward and its recorder
@@ -5450,6 +5453,14 @@ export function createRecordingForward(inner: KernelForward): RecordingForward {
 			restore: async (command: RestoreCommand) => {
 				commands.handler('restore', undefined)
 				await inner.restore(command)
+			},
+			save: async (command: SaveCommand) => {
+				commands.handler('save', command.rows)
+				return inner.save(command)
+			},
+			load: async (command: LoadCommand) => {
+				commands.handler('load', command.state.rows)
+				await inner.load(command)
 			},
 			destroy: async () => {
 				commands.handler('destroy', undefined)
@@ -6967,6 +6978,133 @@ export function createRecordingBackbone(inner: BackboneInterface): RecordingBack
 			destroy: async () => inner.destroy(),
 		},
 	}
+}
+
+/**
+ * Names one event a traced pool member records: a call's start or end, or the member's destroy, with
+ * the backbone the member runs on.
+ */
+export type LeaseEvent = readonly [event: 'start' | 'end' | 'destroy', member: BackboneInterface]
+
+/**
+ * Runs one call and records its start before it and its end after it settles, under its member.
+ *
+ * @param call - The call
+ * @param member - The backbone the call runs on
+ * @param events - The recorder the events go to
+ * @returns The call's value
+ */
+export async function traceCall<T>(
+	call: () => Promise<T>,
+	member: BackboneInterface,
+	events: RecorderInterface<LeaseEvent>,
+): Promise<T> {
+	events.handler('start', member)
+	try {
+		return await call()
+	} finally {
+		events.handler('end', member)
+	}
+}
+
+/**
+ * Yields a generation's tokens unchanged, recording its start at its first `next()` and its end once
+ * it returns, throws, or its consumer returns it, under its member.
+ *
+ * @param generation - The generation
+ * @param member - The backbone the generation runs on
+ * @param events - The recorder the events go to
+ * @returns A generator of the same tokens, returning the same result
+ */
+export async function* traceGeneration(
+	generation: AsyncGenerator<number, GenerationResult>,
+	member: BackboneInterface,
+	events: RecorderInterface<LeaseEvent>,
+): AsyncGenerator<number, GenerationResult> {
+	events.handler('start', member)
+	try {
+		return yield* generation
+	} finally {
+		events.handler('end', member)
+	}
+}
+
+/**
+ * Creates a backbone that runs every call on another backbone and records, under that backbone, when
+ * each `embed`, `predict`, and generation starts and ends and when it is destroyed, so a proof reads
+ * which pool member each lease ran on and whether two leases overlapped.
+ *
+ * @param inner - The backbone each call runs on
+ * @param events - The recorder the events go to
+ * @returns The traced backbone
+ */
+export function createTracedBackbone(
+	inner: BackboneInterface,
+	events: RecorderInterface<LeaseEvent>,
+): BackboneInterface {
+	return {
+		get architecture() {
+			return inner.architecture
+		},
+		get digest() {
+			return inner.digest
+		},
+		get tokenizer() {
+			return inner.tokenizer
+		},
+		get strict() {
+			return inner.strict
+		},
+		get limit() {
+			return inner.limit
+		},
+		embed: async (tokens, depth, signal) =>
+			traceCall(() => inner.embed(tokens, depth, signal), inner, events),
+		predict: async (sequence, signal) =>
+			traceCall(() => inner.predict(sequence, signal), inner, events),
+		generate: (prompt, options, signal) =>
+			traceGeneration(inner.generate(prompt, options, signal), inner, events),
+		destroy: async () => {
+			events.handler('destroy', inner)
+			await inner.destroy()
+		},
+	}
+}
+
+/**
+ * Checks whether one pool member ran two calls at once: a call started on it while an earlier call
+ * on it had not ended.
+ *
+ * @param events - The traced members' events, in order
+ * @returns True if a member held two leases at once; false otherwise
+ */
+export function matchesSharedLease(events: readonly LeaseEvent[]): boolean {
+	return events.some(([event, member], index) => {
+		const earlier = events.slice(0, index).filter(([, held]) => held === member)
+		return (
+			event === 'start' &&
+			earlier.filter(([kind]) => kind === 'start').length >
+				earlier.filter(([kind]) => kind === 'end').length
+		)
+	})
+}
+
+/**
+ * Checks whether two pool members ran calls at once: a call started on one while a call on another
+ * had not ended.
+ *
+ * @param events - The traced members' events, in order
+ * @returns True if two members held leases at once; false otherwise
+ */
+export function matchesConcurrentMembers(events: readonly LeaseEvent[]): boolean {
+	return events.some(([event, member], index) => {
+		const earlier = events.slice(0, index).filter(([, held]) => held !== member)
+		return (
+			event === 'start' &&
+			earlier.filter(([kind]) => kind === 'start').length >
+				earlier.filter(([kind]) => kind === 'end').length
+		)
+	})
 }
 
 /**

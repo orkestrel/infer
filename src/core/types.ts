@@ -2192,6 +2192,11 @@ export interface Projector {
  * initial listeners of the backbone's `BackboneEventMap`, and `error` receives a listener's throw,
  * as `@orkestrel/emitter`'s `EmitterOptions` states.
  *
+ * `slots` is the most conversations whose caches the backbone keeps at once over the one base's
+ * weights, a positive integer: the slot the forward holds, and the copies the forward's `save`
+ * parks outside it. Default: 1. More than one over a forward that leaves `save` or `load` out
+ * refuses with the `UNSUPPORTED` code.
+ *
  * @example
  * ```ts
  * const options: BackboneOptions = { context, weights, executor, digest, tokenizer, tied: true }
@@ -2216,6 +2221,8 @@ export interface BackboneOptions {
 	readonly on?: EmitterHooks<BackboneEventMap>
 	/** Holds the handler a throwing listener's error is routed to. */
 	readonly error?: EmitterErrorHandler
+	/** Holds the most conversations whose cache slots the backbone keeps at once. */
+	readonly slots?: number
 }
 
 /**
@@ -2235,7 +2242,8 @@ export interface BackboneOptions {
  * weights the load lays out, once the executor has started. Default: the CPU half over them and
  * `executor`. `on` wires the initial listeners of `BackboneEventMap`: the load's `load` events reach
  * these hooks alone, since they fire before the backbone exists, and the backbone's later events
- * reach them too. `error` receives a listener's throw.
+ * reach them too. `error` receives a listener's throw. `slots` is the backbone's, as
+ * `BackboneOptions` states it.
  *
  * @example
  * ```ts
@@ -2257,6 +2265,8 @@ export interface BackboneInput {
 	readonly on?: EmitterHooks<BackboneEventMap>
 	/** Holds the handler a throwing listener's error is routed to. */
 	readonly error?: EmitterErrorHandler
+	/** Holds the most conversations whose cache slots the loaded backbone keeps at once. */
+	readonly slots?: number
 }
 
 /**
@@ -2827,9 +2837,12 @@ export interface RestoreCommand {
  *
  * `verify` and `restore` run a verification round and return the delta blocks to its kept rows,
  * and `prefill` runs a drafted generation's prompt in one forward, keeping each row's final state.
- * An implementation that runs no rounds, the graphics half, leaves all three out. Each command's array
- * results are fresh arrays the caller owns. `destroy` releases what the forward holds; a later
- * command rejects with the `DESTROYED` code.
+ * An implementation that runs no rounds, the graphics half, leaves all three out. `save` copies the
+ * cache rows the blocks hold of a sequence out of the forward, and `load` writes such a copy back,
+ * so a backbone parks one conversation's slot while another's runs; an implementation that keeps no
+ * slots, the graphics half, leaves both out. Each command's array results are fresh arrays the
+ * caller owns. `destroy` releases what the forward holds; a later command rejects with the
+ * `DESTROYED` code.
  *
  * @example
  * ```ts
@@ -2890,6 +2903,30 @@ export interface ForwardInterface {
 	 * ```
 	 */
 	restore?(command: RestoreCommand): Promise<void>
+	/**
+	 * Copies the cache rows the blocks hold of a sequence's first `rows` rows out of the forward.
+	 *
+	 * @param command - The number of cache rows to copy
+	 * @returns A fresh copy of those rows, and of the delta blocks' state after them
+	 *
+	 * @example
+	 * ```ts
+	 * const cache = await forward.save?.({ rows: 12 })
+	 * cache?.rows // 12
+	 * ```
+	 */
+	save?(command: SaveCommand): Promise<CacheState>
+	/**
+	 * Writes a saved copy back, so the blocks hold what they held when it was saved.
+	 *
+	 * @param command - The copy to write back
+	 *
+	 * @example
+	 * ```ts
+	 * await forward.load?.({ state: cache }) // a predict from `cache.rows` continues the saved sequence
+	 * ```
+	 */
+	load?(command: LoadCommand): Promise<void>
 	/** Releases what the forward holds; a second call does nothing. */
 	destroy(): Promise<void>
 }
@@ -3479,7 +3516,10 @@ export type GenerationReason = 'end' | 'limit' | 'context'
  * `drafter` proposes the tokens after each drawn one, which the backbone checks in one forward; it
  * changes no token the generation yields. A drafter whose `base` is not the backbone's `digest`
  * refuses with the `BINDING` code on the first `next()`. Default: none, so each step forwards one
- * token.
+ * token. `slot` keys the conversation the generation continues: on a backbone that keeps several
+ * cache slots, each step runs on that key's slot, so the conversation's next turn forwards only what
+ * its slot does not hold. A `slot` that is not a string refuses with the `ARGUMENT` code on the
+ * first `next()`. Default: none, so the generation runs on the slot the forward holds.
  *
  * @example
  * ```ts
@@ -3493,6 +3533,8 @@ export interface GenerationOptions {
 	readonly limit?: number
 	/** Holds the drafter that proposes tokens ahead. */
 	readonly drafter?: DrafterInterface
+	/** Holds the key of the conversation whose cache slot the generation runs on. */
+	readonly slot?: string
 }
 
 /**
@@ -4129,4 +4171,116 @@ export interface LearnProviderOptions {
 	readonly limit?: number
 	/** Holds the strings that end a call's text; mirrors Ollama's `stop` option. */
 	readonly stop?: readonly string[]
+}
+
+/**
+ * Carries a copy of the cache rows a forward's blocks hold for a sequence's first rows, held outside
+ * the forward, so a backbone can park one conversation's slot while another's runs.
+ *
+ * @remarks
+ * `keys` and `values` hold, for each attention block in layer order, its first `rows` key rows and
+ * value rows, `groups * head` elements each, as its `AttentionCache` locates them. `delta` holds
+ * every delta block's window and matrices after those rows, with its `past` equal to `rows`, on a
+ * base with delta blocks, and is absent on a base of attention blocks alone. A copy takes
+ * `8 * rows * groups * head` bytes for each attention block, and one `DeltaState` beside them.
+ *
+ * @example
+ * ```ts
+ * cache.keys.length === cache.values.length // true, one of each per attention block
+ * ```
+ */
+export interface CacheState {
+	/** Holds the number of cache rows the copy holds. */
+	readonly rows: number
+	/** Holds each attention block's first `rows` key rows, in layer order. */
+	readonly keys: readonly Float32Array[]
+	/** Holds each attention block's first `rows` value rows, in layer order. */
+	readonly values: readonly Float32Array[]
+	/** Holds the delta blocks' state after those rows, where the base has delta blocks. */
+	readonly delta?: DeltaState
+}
+
+/**
+ * Describes one `save`: the number of a sequence's cache rows the forward copies out.
+ *
+ * @remarks
+ * `rows` runs from 1 to the context's `limit`, and the blocks hold those rows of one sequence; the
+ * backbone saves the rows its cached list claims.
+ *
+ * @example
+ * ```ts
+ * const command: SaveCommand = { rows: countSequenceRows(cached) }
+ * ```
+ */
+export interface SaveCommand {
+	/** Holds the number of cache rows to copy. */
+	readonly rows: number
+}
+
+/**
+ * Describes one `load`: a copy a `save` of the same forward returned, written back.
+ *
+ * @example
+ * ```ts
+ * const command: LoadCommand = { state: cache }
+ * ```
+ */
+export interface LoadCommand {
+	/** Holds the copy to write back. */
+	readonly state: CacheState
+}
+
+/**
+ * Carries one parked cache slot: the sequence its copy holds, the copy, and the order it was parked
+ * in.
+ *
+ * @remarks
+ * A backbone keeps one for each conversation it has parked, keyed by the conversation's key.
+ * `order` is 1 more than the highest `order` the other parked slots held when this one was parked,
+ * so the parked slot with the lowest `order` is the least recently used.
+ *
+ * @example
+ * ```ts
+ * const slot: CacheSlot = { cached: [1, 2, 3], cache, order: 1 }
+ * ```
+ */
+export interface CacheSlot {
+	/** Holds the sequence whose rows the copy holds. */
+	readonly cached: readonly SequenceEntry[]
+	/** Holds the copy of those rows. */
+	readonly cache: CacheState
+	/** Holds the order the slot was parked in, the earliest lowest. */
+	readonly order: number
+}
+
+/**
+ * Creates one backbone of a pool, loaded, such as `createBackbone` over a base file.
+ *
+ * @example
+ * ```ts
+ * const create: BackboneFunction = () => createBackbone(source, { executor: createSerialExecutor() })
+ * ```
+ */
+export type BackboneFunction = () => Promise<BackboneInterface>
+
+/**
+ * Configures a pool of backbones over one base: the function that creates each one, and the most it
+ * holds.
+ *
+ * @remarks
+ * `create` loads one backbone of the pool's base when a call finds none idle and the pool holds
+ * fewer than `size`, and once more after a backbone that failed with the `THREAD` code is destroyed.
+ * Each backbone it creates must carry the first one's digest, mode, and limit. `size` is the most
+ * backbones the pool holds, a positive integer; each holds its own copy of the base's weights.
+ *
+ * @example
+ * ```ts
+ * const options: BackbonePoolOptions = { create: () => createBackbone(source, input), size: 2 }
+ * ```
+ */
+export interface BackbonePoolOptions {
+	/** Holds the function that creates each backbone. */
+	readonly create: BackboneFunction
+	/** Holds the most backbones the pool holds. */
+	readonly size: number
 }

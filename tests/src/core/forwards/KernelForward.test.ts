@@ -22,8 +22,62 @@ const BASE = buildTinyBase()
 const HYBRID = buildTinyHybridBase()
 const WEIGHTS = buildTinyWeights()
 const TOKENS: readonly number[] = [263, 0, 5, 200, 33, 17, 90]
+const FAMILIES: ReadonlyArray<readonly [base: Uint8Array<ArrayBuffer>, limit: number]> = [
+	[BASE, 16],
+	[HYBRID, TINY_HYBRID_LIMIT],
+]
 
 describe('KernelForward', () => {
+	it("saves a sequence's cache and loads it back after another sequence, so a predict continues it to the bits of a cold forward, which skipping the load misses", async () => {
+		const saved = [72, 101, 108, 108]
+		const next = [...saved, 111]
+		const readings = await Promise.all(
+			FAMILIES.flatMap(([base, limit]) =>
+				[true, false].map(async (loaded) => {
+					const options = await createBackboneOptions(base, limit)
+					onTestFinished(() => options.executor.destroy())
+					const forward = new KernelForward(options)
+					await forward.predict({ sequence: saved, past: 0, check: () => undefined })
+					const cache = await forward.save({ rows: saved.length })
+					await forward.predict({ sequence: TOKENS, past: 0, check: () => undefined })
+					if (loaded) await forward.load({ state: cache })
+					const logits = await forward.predict({
+						sequence: next,
+						past: saved.length,
+						check: () => undefined,
+					})
+					return matchesBits(logits, await predictCold(base, next, limit))
+				}),
+			),
+		)
+		expect(readings).toStrictEqual([true, false, true, false])
+	})
+
+	it("copies each attention block's first rows of keys and values, and the delta blocks' state after them on a hybrid base alone", async () => {
+		const copies = await Promise.all(
+			FAMILIES.map(async ([base, limit]) => {
+				const options = await createBackboneOptions(base, limit)
+				onTestFinished(() => options.executor.destroy())
+				const forward = new KernelForward(options)
+				await forward.predict({ sequence: TOKENS.slice(0, 5), past: 0, check: () => undefined })
+				const cache = await forward.save({ rows: 5 })
+				return [
+					cache.rows,
+					cache.keys.map((rows) => rows.length),
+					cache.values.map((rows) => rows.length),
+					cache.delta?.past,
+					cache.delta?.windows.length,
+				]
+			}),
+		)
+		// The tiny decoder runs 3 attention blocks of 2 key-value heads of 4 lanes; the tiny hybrid base
+		// runs 3 delta blocks and 1 attention block of 2 key-value heads of 16 lanes.
+		expect(copies).toStrictEqual([
+			[5, [40, 40, 40], [40, 40, 40], undefined, undefined],
+			[5, [160], [160], 5, 3],
+		])
+	})
+
 	it('embeds the feature and predicts the logits of the independent reference forward within 1e-5, at every depth', async () => {
 		const options = await createBackboneOptions(BASE, 12)
 		onTestFinished(() => options.executor.destroy())

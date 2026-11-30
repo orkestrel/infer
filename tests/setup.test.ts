@@ -183,9 +183,14 @@ import {
 	SPEED_TEXT,
 	SPEED_TOKENS,
 	UNCLEAN_TEXT,
+	createTracedBackbone,
+	matchesConcurrentMembers,
+	matchesSharedLease,
+	traceCall,
 } from './setup.js'
+import type { LeaseEvent } from './setup.js'
 import type { AttendCommand, GateCommand, MultiplyCommand } from '@src/core'
-import { createSerialExecutor } from '@src/core'
+import { Backbone, createSerialExecutor } from '@src/core'
 import { captureError, createRecorder, requireValue, waitForDelay } from '@orkestrel/test'
 import { isRecord, parseJSON } from '@orkestrel/contract'
 import {
@@ -2551,5 +2556,68 @@ describe('computeResidualGap', () => {
 	it("takes the block bound's share of the rows' root mean square, plus the flush", () => {
 		expect(computeResidualGap(Float32Array.of(3, 4))).toBe(2 ** -14 * Math.sqrt(12.5) + 2 ** -126)
 		expect(computeResidualGap(new Float32Array(4))).toBe(2 ** -126)
+	})
+})
+
+describe('setup lease tracing', () => {
+	it('records each call and generation start and end under the backbone it runs on, then the destroy, and yields the inner tokens', async () => {
+		const events = createRecorder<LeaseEvent>()
+		const inner = new Backbone(await createBackboneOptions(buildTinyBase(), 12))
+		const traced = createTracedBackbone(inner, events)
+		const lone = new Backbone(await createBackboneOptions(buildTinyBase(), 12))
+		onTestFinished(() => lone.destroy())
+		await traced.embed([72, 101], 1)
+		const [tokens] = await collectGeneration(traced.generate([72, 101], { limit: 2 }))
+		await traced.destroy()
+		expect(events.calls).toStrictEqual([
+			['start', inner],
+			['end', inner],
+			['start', inner],
+			['end', inner],
+			['destroy', inner],
+		])
+		expect(tokens).toStrictEqual(
+			(await collectGeneration(lone.generate([72, 101], { limit: 2 })))[0],
+		)
+		const failed = createRecorder<LeaseEvent>()
+		await expect(
+			traceCall(async () => Promise.reject(new Error('call fault')), lone, failed),
+		).rejects.toThrow('call fault')
+		expect(failed.calls).toStrictEqual([
+			['start', lone],
+			['end', lone],
+		])
+	})
+
+	it('reads a shared lease on one member and concurrent leases on two from the order of their events', async () => {
+		const one = new Backbone(await createBackboneOptions(buildTinyBase(), 12))
+		const two = new Backbone(await createBackboneOptions(buildTinyBase(), 12))
+		onTestFinished(() => one.destroy())
+		onTestFinished(() => two.destroy())
+		const shared: readonly LeaseEvent[] = [
+			['start', one],
+			['start', one],
+			['end', one],
+			['end', one],
+		]
+		const concurrent: readonly LeaseEvent[] = [
+			['start', one],
+			['start', two],
+			['end', one],
+			['end', two],
+		]
+		const serial: readonly LeaseEvent[] = [
+			['start', one],
+			['end', one],
+			['destroy', one],
+			['start', two],
+			['end', two],
+		]
+		expect([shared, concurrent, serial].map(matchesSharedLease)).toStrictEqual([true, false, false])
+		expect([shared, concurrent, serial].map(matchesConcurrentMembers)).toStrictEqual([
+			false,
+			true,
+			false,
+		])
 	})
 })

@@ -38,7 +38,8 @@ import {
  * `signature` is the question's `computeSignature`, never to the id the request keys it by. A
  * question no head binds, or whose bound head's labels are not its candidate keys, is refused under
  * its id with every candidate key missing. The backbone then embeds the state once per depth the
- * bound heads read, shallowest first, and each head's distribution becomes its question's answer.
+ * bound heads read, shallowest first, and each head's distribution becomes its question's answer. A
+ * `BackbonePool` as the `backbone` serves concurrent asks, each embed on one leased backbone.
  * `model` is `LEARN_MODEL_PREFIX` followed by the base digest and the head digests in ascending
  * order, joined by `+`, so it changes whenever a file that changes an answer changes.
  *

@@ -1,12 +1,15 @@
 import type {
+	AttentionCache,
 	BlockLayout,
 	BlockMixer,
+	CacheState,
 	EmbedCommand,
 	ExecutorContext,
 	ExecutorInterface,
 	ForwardInterface,
 	ForwardResult,
 	KernelForwardOptions,
+	LoadCommand,
 	MemoryLayout,
 	MixerInterface,
 	PredictCommand,
@@ -15,6 +18,7 @@ import type {
 	RoundCommand,
 	RoundLayout,
 	RoundResult,
+	SaveCommand,
 	SequenceEntry,
 	WeightLayout,
 } from '../types.js'
@@ -63,7 +67,9 @@ import { DeltaMixer } from '../mixers/DeltaMixer.js'
  * logits into the `RoundLayout` region after the weights. `prefill` runs rows `past` onward as
  * `predict` runs them, then copies each row's final-normalized state out of the normed rows and
  * projects the last row as `predict` does. `restore` writes a round's copy back and reruns every
- * block's state over the kept rows it names.
+ * block's state over the kept rows it names. `save` copies each attention block's first `rows` key
+ * and value rows, and every delta block's window and matrices, out of the kernel memory, and `load`
+ * writes such a copy back, so the blocks hold what they held at the `save`.
  *
  * Before each block after the first, a forward yields to the host and calls its command's `check`,
  * so a throw there rejects the command at that block; no check follows the last block's. The forward
@@ -219,9 +225,66 @@ export class KernelForward implements ForwardInterface {
 		}
 	}
 
+	/**
+	 * Copies the cache rows the blocks hold of a sequence's first `rows` rows out of the kernel memory.
+	 *
+	 * @param command - The number of cache rows to copy
+	 * @returns A fresh copy of those rows, and of the delta blocks' state after them
+	 *
+	 * @example
+	 * ```ts
+	 * const cache = await forward.save({ rows: 12 })
+	 * cache.rows // 12
+	 * ```
+	 */
+	async save(command: SaveCommand): Promise<CacheState> {
+		checkDestroyed(this.#destroyed, 'The forward')
+		const { rows } = command
+		const { architecture, memory } = this.#context
+		const length = rows * architecture.groups * architecture.head
+		const blocks = this.#attention()
+		const view = this.#view
+		return {
+			rows,
+			keys: blocks.map((block) => view.slice(block.keys, block.keys + length)),
+			values: blocks.map((block) => view.slice(block.values, block.values + length)),
+			...(this.#mixers.has('delta')
+				? { delta: copyDeltaState(memory, architecture, this.#layout, rows) }
+				: {}),
+		}
+	}
+
+	/**
+	 * Writes a copy a `save` returned back into the kernel memory.
+	 *
+	 * @param command - The copy to write back
+	 *
+	 * @example
+	 * ```ts
+	 * await forward.load({ state: cache }) // a predict from `cache.rows` continues the saved sequence
+	 * ```
+	 */
+	async load(command: LoadCommand): Promise<void> {
+		checkDestroyed(this.#destroyed, 'The forward')
+		const { state } = command
+		const { architecture, memory } = this.#context
+		for (const [index, block] of this.#attention().entries()) {
+			this.#view.set(state.keys[index] ?? new Float32Array(), block.keys)
+			this.#view.set(state.values[index] ?? new Float32Array(), block.values)
+		}
+		if (state.delta !== undefined) {
+			restoreDeltaState(memory, architecture, this.#layout, state.delta)
+		}
+	}
+
 	/** Marks the forward destroyed, so every later command rejects; a second call does nothing. */
 	async destroy(): Promise<void> {
 		this.#destroyed = true
+	}
+
+	// Lists the attention blocks' caches, in layer order.
+	#attention(): readonly AttentionCache[] {
+		return this.#layout.blocks.flatMap((block) => (block.mixer === 'attention' ? [block] : []))
 	}
 
 	// Runs rows `from` to before `to` of a sequence through `depth` blocks, yielding and checking

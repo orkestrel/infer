@@ -1,7 +1,9 @@
-import type { AgentChunk } from '@orkestrel/agent'
+import type { AgentChunk, Message } from '@orkestrel/agent'
 import { createAgent, isProviderAbortError } from '@orkestrel/agent'
 import { captureError, createRecorder, requireValue } from '@orkestrel/test'
 import {
+	Backbone,
+	KernelForward,
 	createBackbone,
 	createLearnProvider,
 	createQwen35Format,
@@ -29,8 +31,10 @@ import {
 	collectProviderStream,
 	createImageChat,
 	createJPEGChat,
+	createBackboneOptions,
 	createRecordingBackbone,
 	createRecordingExecutor,
+	createRecordingForward,
 	createScriptedBackbone,
 	GENERATION_CHAT_PROMPT,
 	HYBRID_CHAT_LIMIT,
@@ -909,5 +913,35 @@ describe('LearnProvider', () => {
 		])
 		expect(recording.multiplies.count).toBeGreaterThan(0)
 		expect(decoder.multiplies.count).toBe(0)
+	})
+
+	it("keys each conversation's slot by its first message's id, so its next turn after another conversation's reuses its slot and writes a fresh provider's reply", async () => {
+		const options = await createBackboneOptions(CHAT, 96)
+		const recording = createRecordingForward(new KernelForward(options))
+		const backbone = new Backbone({ ...options, forward: recording.forward, slots: 2 })
+		onTestFinished(() => backbone.destroy())
+		const fresh = new Backbone(await createBackboneOptions(CHAT, 96))
+		onTestFinished(() => fresh.destroy())
+		const settings = { sampler: { temperature: 0 }, limit: 3 }
+		const provider = new LearnProvider({ backbone, ...settings })
+		const opening: Message = { id: 'first', role: 'user', content: 'hi' }
+		const reply = await provider.generate([opening], SIGNAL)
+		await provider.generate(
+			[{ id: 'second', role: 'user', content: 'Where is my refund?' }],
+			SIGNAL,
+		)
+		const turn: readonly Message[] = [
+			opening,
+			{ id: 'answer', role: 'assistant', content: reply.content },
+			{ id: 'again', role: 'user', content: 'hi' },
+		]
+		const resumed = await provider.generate(turn, SIGNAL)
+		const loaded = recording.commands.calls.findLastIndex(([operation]) => operation === 'load')
+		expect(loaded).toBeGreaterThan(0)
+		expect(recording.commands.calls[loaded + 1]).toStrictEqual(['predict', expect.any(Number)])
+		expect(recording.commands.calls[loaded + 1]?.[1]).toBeGreaterThan(0)
+		expect(resumed).toStrictEqual(
+			await new LearnProvider({ backbone: fresh, ...settings }).generate(turn, SIGNAL),
+		)
 	})
 })

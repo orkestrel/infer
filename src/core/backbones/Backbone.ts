@@ -4,6 +4,7 @@ import type {
 	BackboneEventMap,
 	BackboneInterface,
 	BackboneOptions,
+	CacheSlot,
 	DeltaState,
 	Digest,
 	DrafterInterface,
@@ -26,6 +27,7 @@ import { LLAMA_TENSORS, ROUND_ROWS } from '../constants.js'
 import { LearnError } from '../errors.js'
 import {
 	checkBackboneOptions,
+	checkCount,
 	checkDestroyed,
 	checkForward,
 	checkGeneration,
@@ -89,6 +91,15 @@ import { KernelForward } from '../forwards/KernelForward.js'
  * checks each step's proposals through `verify`. Either way a generation holds no forward between
  * its steps.
  *
+ * The options' `slots` sets how many conversations' caches the backbone keeps. The forward's cache
+ * holds one slot; each other slot is a copy the forward's `save` parked, with the sequence it holds.
+ * A generation whose `slot` names a key that the forward's slot does not hold first parks that slot,
+ * unless no key names it or its list is empty, then loads the key's parked copy, or starts the key
+ * with an empty list. When the slots are all held, the parked slot used least recently is dropped
+ * for the new key. With one slot, a new key takes the forward's slot with its rows, so the shared
+ * prefix decides what it reuses, as it does for a call that names no key. A parked slot drops a
+ * round's delta copy, so a rewind inside that round's rows runs from position 0.
+ *
  * Calls run one at a time, in the order they arrive, because they share the memory's activation and
  * cache rows. Each forward checks its signal and `destroy` when its turn comes, and its command's
  * `check` checks them again where `ForwardInterface` states: the default forward yields to the host
@@ -120,28 +131,36 @@ export class Backbone implements BackboneInterface {
 	readonly #tied: boolean
 	readonly #hybrid: boolean
 	readonly #round: RoundLayout
+	readonly #slots: number
 	readonly #emitter: Emitter<BackboneEventMap>
 	readonly #forwards = new Set<Promise<unknown>>()
 	#cached: readonly SequenceEntry[] = []
 	#state: DeltaState | undefined
+	#key: string | undefined
+	#parked: ReadonlyMap<string, CacheSlot> = new Map()
 	#destroyed = false
 
 	/**
 	 * Creates a backbone over an executor started on a context whose memory holds a base's weights.
 	 *
 	 * @remarks
-	 * Thrown with the `ARGUMENT` code as `checkBackboneOptions` states, and when the memory holds
-	 * fewer bytes than the `weights` layout's `length`.
+	 * Thrown with the `ARGUMENT` code as `checkBackboneOptions` states, when the memory holds fewer
+	 * bytes than the `weights` layout's `length`, and for a `slots` that is no positive integer; and
+	 * with the `UNSUPPORTED` code for more than one slot over a forward that leaves `save` or `load`
+	 * out.
 	 *
 	 * @param options - The context the executor started on, where the base's weights sit in its
 	 * memory, the started executor, which the backbone then owns, the digest and the tokenizer of the
 	 * base file, whether the base ties its output projection to its embedding, the forward seam,
-	 * which the backbone then owns, and the event hooks and their error handler. Default forward: a
-	 * `KernelForward` over the context, the weights, and the executor.
+	 * which the backbone then owns, the event hooks and their error handler, and the most cache slots
+	 * it keeps. Default forward: a `KernelForward` over the context, the weights, and the executor.
+	 * Default slots: 1.
 	 */
 	constructor(options: BackboneOptions) {
 		checkBackboneOptions(options)
 		const { context, weights, executor, digest, tokenizer, tied } = options
+		const slots = options.slots ?? 1
+		checkCount(slots, 'A backbone', 'slots')
 		const bytes = context.memory.buffer.byteLength
 		if (bytes < weights.length) {
 			throw new LearnError(
@@ -149,9 +168,17 @@ export class Backbone implements BackboneInterface {
 				{ code: 'ARGUMENT', context: { bytes, needed: weights.length } },
 			)
 		}
+		const forward = options.forward ?? new KernelForward({ context, weights, executor })
+		if (slots > 1 && (forward.save === undefined || forward.load === undefined)) {
+			throw new LearnError(
+				`A backbone keeps ${slots} cache slots only over a forward that saves and loads its cache, and its forward leaves save or load out; load it with one slot, or on a forward that saves and loads, such as the default KernelForward.`,
+				{ code: 'UNSUPPORTED', context: { slots } },
+			)
+		}
 		this.#context = context
 		this.#executor = executor
-		this.#forward = options.forward ?? new KernelForward({ context, weights, executor })
+		this.#forward = forward
+		this.#slots = slots
 		this.#digest = digest
 		this.#tokenizer = tokenizer
 		this.#tied = tied
@@ -218,7 +245,7 @@ export class Backbone implements BackboneInterface {
 		signal?: AbortSignal,
 	): Promise<Float32Array<ArrayBuffer>> {
 		const entries = this.#admit(sequence, signal)
-		return this.#track(this.#predict(Array.from(this.#forwards), entries, signal))
+		return this.#track(this.#predict(Array.from(this.#forwards), entries, signal, undefined))
 	}
 
 	/**
@@ -239,17 +266,14 @@ export class Backbone implements BackboneInterface {
 		count: number,
 		signal?: AbortSignal,
 	): Promise<ForwardResult> {
-		const entries = this.#admit(sequence, signal)
-		if (this.#forward.verify === undefined) this.#refuse()
-		checkRound(entries, count, this.#context.memory, this.#round)
-		return this.#track(this.#verify(Array.from(this.#forwards), entries, count, signal))
+		return this.#queueRound(sequence, count, signal, undefined)
 	}
 
 	/**
 	 * Generates token ids after a prompt, one at a time, over the cache.
 	 *
 	 * @param prompt - The prompt's token ids and image embeddings, filling 1 to `limit` − 1 cache rows
-	 * @param options - The sampler, the cap on new tokens, and the drafter
+	 * @param options - The sampler, the cap on new tokens, the drafter, and the conversation's slot key
 	 * @param signal - Cancels the generation; the pending `next()` then rejects with the `ABORT` code.
 	 * An abort after a step's last block check lets that step yield its token, after which the next
 	 * `next()` rejects, or return `end` for an end token.
@@ -262,9 +286,15 @@ export class Backbone implements BackboneInterface {
 	): AsyncGenerator<number, GenerationResult> {
 		this.#check(signal, 'The generation')
 		const { architecture, limit } = this.#context
-		const { sampler, drafter } = options
+		const { sampler, drafter, slot } = options
 		const sequence = Array.from(prompt)
 		checkGeneration(sequence, options, architecture, limit)
+		if (slot !== undefined && typeof slot !== 'string') {
+			throw new LearnError(
+				`A generation's slot is the key of its conversation, a string; it is of type ${typeof slot}.`,
+				{ code: 'ARGUMENT', context: { slot: typeof slot } },
+			)
+		}
 		if (drafter !== undefined && drafter.base !== this.#digest) {
 			throw new LearnError(
 				`The drafter proposes for the base ${drafter.base}; this backbone runs ${this.#digest}.`,
@@ -281,10 +311,13 @@ export class Backbone implements BackboneInterface {
 		const end = Math.min(room, sequence.length + (options.limit ?? limit))
 		const tokens = sequence.flatMap((entry) => (typeof entry === 'number' ? [entry] : []))
 		if (drafter !== undefined && tokens.length === sequence.length) {
-			return yield* this.#accept(tokens, drafter, sampler, end, signal)
+			return yield* this.#accept(tokens, drafter, sampler, end, signal, slot)
 		}
 		while (sequence.length < end) {
-			const logits = await this.predict(sequence, signal)
+			const entries = this.#admit(sequence, signal)
+			const logits = await this.#track(
+				this.#predict(Array.from(this.#forwards), entries, signal, slot),
+			)
 			const token = this.#draw(
 				logits,
 				sequence.filter((entry) => typeof entry === 'number'),
@@ -300,13 +333,14 @@ export class Backbone implements BackboneInterface {
 	}
 
 	/**
-	 * Waits for the forwards in flight, then destroys the forward and the executor; a second call does
-	 * nothing.
+	 * Waits for the forwards in flight, then drops the parked slots and destroys the forward and the
+	 * executor; a second call does nothing.
 	 */
 	async destroy(): Promise<void> {
 		if (this.#destroyed) return
 		this.#destroyed = true
 		await Promise.allSettled(Array.from(this.#forwards))
+		this.#parked = new Map()
 		try {
 			await this.#forward.destroy()
 		} finally {
@@ -357,11 +391,14 @@ export class Backbone implements BackboneInterface {
 		sampler: SamplerInterface | undefined,
 		end: number,
 		signal: AbortSignal | undefined,
+		key: string | undefined,
 	): AsyncGenerator<number, GenerationResult> {
 		const { limit } = this.#context
 		const steps: DrafterResult[] = []
 		const entries = this.#admit(sequence, signal)
-		const opening = await this.#track(this.#prefill(Array.from(this.#forwards), entries, signal))
+		const opening = await this.#track(
+			this.#prefill(Array.from(this.#forwards), entries, signal, key),
+		)
 		const states = opening.states.slice(0, -1)
 		const first = [this.#draw(opening.logits, sequence, sampler)]
 		const reason = yield* this.#settle(
@@ -377,7 +414,7 @@ export class Backbone implements BackboneInterface {
 			const room = Math.min(drafter.count, end - sequence.length - 1)
 			const fits = room > 0 && sequence.length + drafter.count - 1 <= limit
 			const proposals = fits ? (await drafter.propose(sequence, states, signal)).slice(0, room) : []
-			const [samples, rows] = await this.#step(sequence, proposals, sampler, signal)
+			const [samples, rows] = await this.#step(sequence, proposals, sampler, signal, key)
 			steps.push({
 				accepted: samples.filter((token, index) => token === proposals[index]).length,
 				generated: proposals.length,
@@ -396,9 +433,10 @@ export class Backbone implements BackboneInterface {
 		proposals: readonly number[],
 		sampler: SamplerInterface | undefined,
 		signal: AbortSignal | undefined,
+		key: string | undefined,
 	): Promise<readonly [samples: readonly number[], states: readonly Float32Array[]]> {
 		const chunk = proposals.slice(0, ROUND_ROWS - 1)
-		const round = await this.verify([...sequence, ...chunk], chunk.length + 1, signal)
+		const round = await this.#queueRound([...sequence, ...chunk], chunk.length + 1, signal, key)
 		const samples = this.#walk(
 			round.logits,
 			proposals.slice(0, chunk.length + 1),
@@ -417,6 +455,7 @@ export class Backbone implements BackboneInterface {
 			proposals.slice(chunk.length + 1),
 			sampler,
 			signal,
+			key,
 		)
 		return [
 			[...samples, ...more],
@@ -479,6 +518,20 @@ export class Backbone implements BackboneInterface {
 		return entries
 	}
 
+	// Admits a verification round's sequence and count, refusing a forward that runs no rounds, and
+	// queues the round on the slot a key names.
+	#queueRound(
+		sequence: readonly SequenceEntry[],
+		count: number,
+		signal: AbortSignal | undefined,
+		key: string | undefined,
+	): Promise<ForwardResult> {
+		const entries = this.#admit(sequence, signal)
+		if (this.#forward.verify === undefined) this.#refuse()
+		checkRound(entries, count, this.#context.memory, this.#round)
+		return this.#track(this.#verify(Array.from(this.#forwards), entries, count, signal, key))
+	}
+
 	// Holds a forward among those in flight until it settles, so later forwards and `destroy` wait.
 	async #track<T>(forward: Promise<T>): Promise<T> {
 		this.#forwards.add(forward)
@@ -514,14 +567,16 @@ export class Backbone implements BackboneInterface {
 		return this.#forward.embed({ tokens, depth, check: () => this.#check(signal) })
 	}
 
-	// Runs every block over the rows the cache does not hold, then projects the last row into the
-	// logits.
+	// Runs every block over the rows the slot a key names does not hold, then projects the last row
+	// into the logits.
 	async #predict(
 		prior: ReadonlyArray<Promise<unknown>>,
 		sequence: readonly SequenceEntry[],
 		signal: AbortSignal | undefined,
+		key: string | undefined,
 	): Promise<Float32Array<ArrayBuffer>> {
 		await this.#follow(prior, signal)
+		await this.#select(key)
 		const past = await this.#rewind(sequence, 1)
 		const logits = await this.#forward.predict({
 			sequence,
@@ -539,8 +594,10 @@ export class Backbone implements BackboneInterface {
 		sequence: readonly SequenceEntry[],
 		count: number,
 		signal: AbortSignal | undefined,
+		key: string | undefined,
 	): Promise<ForwardResult> {
 		await this.#follow(prior, signal)
+		await this.#select(key)
 		const past = await this.#rewind(sequence, count)
 		const round =
 			(await this.#forward.verify?.({
@@ -560,8 +617,10 @@ export class Backbone implements BackboneInterface {
 		prior: ReadonlyArray<Promise<unknown>>,
 		sequence: readonly SequenceEntry[],
 		signal: AbortSignal | undefined,
+		key: string | undefined,
 	): Promise<PrefillResult> {
 		await this.#follow(prior, signal)
+		await this.#select(key)
 		this.#state = undefined
 		this.#cached = []
 		const opening =
@@ -572,6 +631,44 @@ export class Backbone implements BackboneInterface {
 			})) ?? this.#refuse()
 		this.#cached = sequence
 		return opening
+	}
+
+	// Moves the slot a key names into the forward's cache before a forward runs on it. With one slot,
+	// the key takes the forward's slot, rows and all. With more, it parks the forward's slot when a key
+	// names it and its list holds rows, first dropping the parked slot used least recently when every
+	// slot would be held, then loads the key's parked copy, or leaves the list empty for the key.
+	async #select(key: string | undefined): Promise<void> {
+		if (key === undefined || key === this.#key) return
+		if (this.#slots === 1) {
+			this.#key = key
+			return
+		}
+		const live = this.#key
+		const cached = this.#cached
+		const target = this.#parked.get(key)
+		const others = Array.from(this.#parked).filter(([held]) => held !== key)
+		const parks = live !== undefined && cached.length > 0
+		const oldest = Math.min(...others.map(([, slot]) => slot.order))
+		const kept =
+			others.length + (parks ? 1 : 0) >= this.#slots
+				? others.filter(([, slot]) => slot.order !== oldest)
+				: others
+		const cache = parks
+			? await this.#forward.save?.({ rows: countSequenceRows(cached) })
+			: undefined
+		const order = 1 + Math.max(0, ...kept.map(([, slot]) => slot.order))
+		this.#parked = new Map<string, CacheSlot>([
+			...kept,
+			...(live === undefined || cache === undefined
+				? []
+				: [[live, { cached, cache, order }] as const]),
+		])
+		this.#key = key
+		this.#state = undefined
+		this.#cached = []
+		if (target === undefined) return
+		await this.#forward.load?.({ state: target.cache })
+		this.#cached = target.cached
 	}
 
 	// Picks the first row a forward over a sequence runs, leaving `need` rows at its end to run, and

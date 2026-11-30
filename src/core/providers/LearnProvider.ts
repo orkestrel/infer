@@ -51,8 +51,10 @@ import { Sampler } from '../samplers/Sampler.js'
  * an encoder, builds the prompt with `buildImageSequence`, so the prompt holds one
  * beginning-of-sequence token where the base file's `add_bos_token` holds and each image's rows in
  * place of its tag, and generates through the backbone with a fresh `Sampler` of the provider's
- * sampler options and its `limit`. `stream` assembles each token's bytes through `buildCompletion`
- * with the provider's `stop` strings.
+ * sampler options and its `limit`, on the cache slot its first message's `id` keys, so a
+ * conversation's next turn on a backbone that keeps several slots forwards only what its slot does
+ * not hold. `stream` assembles each token's bytes through `buildCompletion` with the provider's
+ * `stop` strings. A `BackbonePool` as the `backbone` serves concurrent calls, one backbone each.
  *
  * With an `encoder` beside its `format`, the provider admits each message's `images`, as base64 PNG
  * or JPEG files, and encodes every image of the conversation on each call, in the encoder's own
@@ -224,11 +226,13 @@ export class LearnProvider implements ProviderInterface {
 		if (embeddings.length > 0 && signal.aborted) throw new ProviderAbortError({ content: '' })
 		const prompt = buildImageSequence(tokenizer, text, embeddings)
 		const rows = countSequenceRows(prompt)
+		const slot = messages[0]?.id
 		const generation = this.#backbone.generate(
 			prompt,
 			{
 				sampler: new Sampler(this.#sampler),
 				...(this.#limit === undefined ? {} : { limit: this.#limit }),
+				...(slot === undefined ? {} : { slot }),
 			},
 			signal,
 		)

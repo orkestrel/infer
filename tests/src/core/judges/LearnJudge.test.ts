@@ -14,6 +14,7 @@ import {
 	buildHeadGGUF,
 	digestBytes,
 	createBackbone,
+	createBackbonePool,
 	createHead,
 	Head,
 	LEARN_MODEL_PREFIX,
@@ -319,5 +320,25 @@ describe('LearnJudge', () => {
 		).toMatchObject({
 			code: 'BINDING',
 		})
+	})
+
+	it("answers concurrent asks over a pool of backbones with the lone judge's answers and model", async () => {
+		const { heads, judge } = requireValue(held.setup, 'the judge setup')
+		const pool = await createBackbonePool({
+			create: async () =>
+				createBackbone(new MemorySource(BASE), {
+					executor: new SerialExecutor(),
+					strict: true,
+					limit: 12,
+				}),
+			size: 2,
+		})
+		onTestFinished(() => pool.destroy())
+		const pooled = new LearnJudge({ backbone: pool, heads })
+		const other: JudgeRequest = { state: 'hi there', questions: JUDGE_QUESTIONS }
+		const answers = await Promise.all([pooled.ask(request, SIGNAL), pooled.ask(other, SIGNAL)])
+		const alone = await Promise.all([judge.ask(request, SIGNAL), judge.ask(other, SIGNAL)])
+		expect(answers).toStrictEqual(alone)
+		expect(pooled.model).toBe(judge.model)
 	})
 })

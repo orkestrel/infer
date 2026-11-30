@@ -4,6 +4,7 @@ import type {
 	BackboneEventMap,
 	BackboneInput,
 	BackboneInterface,
+	BackbonePoolOptions,
 	ByteSourceInterface,
 	ChatFormatInterface,
 	ChatTemplateInterface,
@@ -94,6 +95,7 @@ import { Qwen35Format } from './formats/Qwen35Format.js'
 import { KernelForward } from './forwards/KernelForward.js'
 import { Head } from './heads/Head.js'
 import { LearnJudge } from './judges/LearnJudge.js'
+import { BackbonePool } from './pools/BackbonePool.js'
 import { LearnProvider } from './providers/LearnProvider.js'
 import { Sampler } from './samplers/Sampler.js'
 import { HTTPSource } from './sources/HTTPSource.js'
@@ -297,7 +299,8 @@ export function createThreadDeadline(
  *
  * @param source - The base file's bytes
  * @param input - The executor, which has not started, the kernel mode, the state limit, the load's
- * signal, the function that creates the forward seam, and the event hooks and their error handler
+ * signal, the function that creates the forward seam, the event hooks and their error handler, and
+ * the most cache slots the backbone keeps
  * @returns The loaded backbone
  *
  * @example
@@ -394,11 +397,35 @@ export async function createBackbone(
 			...(forward === undefined ? {} : { forward }),
 			...(input.on === undefined ? {} : { on: input.on }),
 			...(input.error === undefined ? {} : { error: input.error }),
+			...(input.slots === undefined ? {} : { slots: input.slots }),
 		})
 	} catch (error) {
 		await executor.destroy()
 		throw error
 	}
+}
+
+/**
+ * Creates a pool of backbones over one base, loading its first backbone through the options'
+ * `create`.
+ *
+ * @remarks
+ * Refuses a `size` that is no positive integer with the `ARGUMENT` code before it loads anything.
+ * A failure of the first `create` rejects with that failure. The pool then creates each later
+ * backbone when a call finds none idle, as `BackbonePool` states.
+ *
+ * @param options - The function that creates each backbone, and the most backbones the pool holds
+ * @returns The pool, holding its first backbone
+ *
+ * @example
+ * ```ts
+ * const pool = await createBackbonePool({ create: () => createBackbone(source, input), size: 2 })
+ * const provider = createLearnProvider({ backbone: pool, sampler: { seed: 7 } })
+ * ```
+ */
+export async function createBackbonePool(options: BackbonePoolOptions): Promise<BackboneInterface> {
+	checkCount(options.size, 'A backbone pool', 'size')
+	return new BackbonePool(await options.create(), options)
 }
 
 /**

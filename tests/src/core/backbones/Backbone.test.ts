@@ -1858,4 +1858,147 @@ describe('Backbone', () => {
 			})
 		})
 	})
+
+	describe('slots', () => {
+		const one: readonly number[] = [72, 101, 108]
+		const two: readonly number[] = [263, 0, 5]
+		const three: readonly number[] = [33, 17, 90]
+
+		it.each([
+			['an attention base', BASE, 16],
+			['a hybrid base', HYBRID, TINY_HYBRID_LIMIT],
+		] as const)(
+			"keeps each conversation's slot on %s, so its next turn forwards only the tokens past its slot and draws a cold backbone's tokens",
+			async (_, base, limit) => {
+				const options = await createBackboneOptions(base, limit)
+				const recording = createRecordingForward(new KernelForward(options))
+				const backbone = new Backbone({ ...options, forward: recording.forward, slots: 2 })
+				onTestFinished(() => backbone.destroy())
+				const cold = new Backbone(await createBackboneOptions(base, limit))
+				onTestFinished(() => cold.destroy())
+				const [first] = await collectGeneration(backbone.generate(one, { limit: 3, slot: 'one' }))
+				const [second] = await collectGeneration(backbone.generate(two, { limit: 3, slot: 'two' }))
+				const again = [...one, ...first, 32]
+				const later = [...two, ...second, 9]
+				const [third] = await collectGeneration(backbone.generate(again, { limit: 2, slot: 'one' }))
+				const [fourth] = await collectGeneration(
+					backbone.generate(later, { limit: 2, slot: 'two' }),
+				)
+				// Each turn of 3 tokens forwards its prompt and 2 drawn tokens, so its slot holds 5 rows; the
+				// next turn's prompt repeats those 5 rows, and its 2 new rows run from row 5.
+				expect(recording.commands.calls).toStrictEqual([
+					['predict', 0],
+					['predict', 3],
+					['predict', 4],
+					['save', 5],
+					['predict', 0],
+					['predict', 3],
+					['predict', 4],
+					['save', 5],
+					['load', 5],
+					['predict', 5],
+					['predict', 7],
+					['save', 8],
+					['load', 5],
+					['predict', 5],
+					['predict', 7],
+				])
+				const [coldFirst] = await collectGeneration(cold.generate(one, { limit: 3 }))
+				const [coldSecond] = await collectGeneration(cold.generate(two, { limit: 3 }))
+				const [coldThird] = await collectGeneration(cold.generate(again, { limit: 2 }))
+				const [coldFourth] = await collectGeneration(cold.generate(later, { limit: 2 }))
+				expect([first, second, third, fourth]).toStrictEqual([
+					coldFirst,
+					coldSecond,
+					coldThird,
+					coldFourth,
+				])
+			},
+		)
+
+		it('drops the parked slot used least recently when every slot is held, so that conversation starts cold and the others continue', async () => {
+			const options = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
+			const recording = createRecordingForward(new KernelForward(options))
+			const backbone = new Backbone({ ...options, forward: recording.forward, slots: 2 })
+			onTestFinished(() => backbone.destroy())
+			const cold = new Backbone(await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT))
+			onTestFinished(() => cold.destroy())
+			const [first] = await collectGeneration(backbone.generate(one, { limit: 1, slot: 'one' }))
+			const [second] = await collectGeneration(backbone.generate(two, { limit: 1, slot: 'two' }))
+			await collectGeneration(backbone.generate(three, { limit: 1, slot: 'three' }))
+			const resumed = [...two, ...second, 5]
+			const dropped = [...one, ...first, 5]
+			const [kept] = await collectGeneration(backbone.generate(resumed, { limit: 1, slot: 'two' }))
+			const [restarted] = await collectGeneration(
+				backbone.generate(dropped, { limit: 1, slot: 'one' }),
+			)
+			// A turn of 1 token forwards its prompt alone, so its slot holds 3 rows. The third key drops
+			// the first, parked earliest; the second resumes from its 3 rows, and the first runs from 0.
+			expect(recording.commands.calls).toStrictEqual([
+				['predict', 0],
+				['save', 3],
+				['predict', 0],
+				['save', 3],
+				['predict', 0],
+				['save', 3],
+				['load', 3],
+				['predict', 3],
+				['save', 5],
+				['predict', 0],
+			])
+			const [coldKept] = await collectGeneration(cold.generate(resumed, { limit: 1 }))
+			const [coldRestarted] = await collectGeneration(cold.generate(dropped, { limit: 1 }))
+			expect([kept, restarted]).toStrictEqual([coldKept, coldRestarted])
+		})
+
+		it('hands a new key the one slot with its rows when the backbone keeps one slot, so the shared prefix decides what it reuses', async () => {
+			const options = await createBackboneOptions(BASE, 16)
+			const recording = createRecordingForward(new KernelForward(options))
+			const backbone = new Backbone({ ...options, forward: recording.forward })
+			onTestFinished(() => backbone.destroy())
+			const [first] = await collectGeneration(backbone.generate(one, { limit: 2, slot: 'one' }))
+			const shared = [...one, ...first, 9]
+			const [tokens] = await collectGeneration(backbone.generate(shared, { limit: 1, slot: 'two' }))
+			expect(recording.commands.calls).toStrictEqual([
+				['predict', 0],
+				['predict', 3],
+				['predict', 4],
+			])
+			const cold = new Backbone(await createBackboneOptions(BASE, 16))
+			onTestFinished(() => cold.destroy())
+			const [coldTokens] = await collectGeneration(cold.generate(shared, { limit: 1 }))
+			expect(tokens).toStrictEqual(coldTokens)
+		})
+
+		it('refuses a slots option that is no positive integer with ARGUMENT, more than one slot over a forward that saves no cache with UNSUPPORTED, and a slot key that is no string with ARGUMENT', async () => {
+			const options = await createBackboneOptions(BASE, 16)
+			onTestFinished(() => options.executor.destroy())
+			expect(captureError(() => new Backbone({ ...options, slots: 0 }))).toMatchObject({
+				code: 'ARGUMENT',
+				message: expect.stringContaining('slots'),
+			})
+			expect(captureError(() => new Backbone({ ...options, slots: 1.5 }))).toMatchObject({
+				code: 'ARGUMENT',
+			})
+			expect(
+				captureError(
+					() =>
+						new Backbone({
+							...options,
+							forward: createRoundlessForward(new KernelForward(options)),
+							slots: 2,
+						}),
+				),
+			).toMatchObject({ code: 'UNSUPPORTED', message: expect.stringContaining('save or load') })
+			const backbone = new Backbone({ ...options, slots: 2 })
+			// A JavaScript caller's options reach the generation untyped.
+			const generation: AsyncGenerator<number, GenerationResult> = Reflect.apply(
+				backbone.generate,
+				backbone,
+				[one, { slot: 7 }],
+			)
+			const refusal = await generation.next().catch((caught: unknown) => caught)
+			expect(refusal).toMatchObject({ code: 'ARGUMENT', message: expect.stringContaining('slot') })
+		})
+	})
 })
