@@ -378,7 +378,12 @@ throughout. The resident `ollama` processes, the user's desktop app, were left a
   identical sides 1.005, 0.993, and 1.000). SmolLM2-135M-Instruct's prefill row reads **unread**:
   ticket 12 and its same-settings re-read 12c were both refused on an identical-sides band that
   excludes 1 (ticket 12's third band 0.922 to 0.965, 12c's third 0.824 to 0.993; the void prefill
-  medians 2.49 and 2.831). The first-token case (13b) **passed**: 46.68 tokens a second against 35.7,
+  medians 2.49 and 2.831). **After its repair** (`0074f49`, the identical sides read on prefill, the
+  measure the bar holds, by the amendment on `s2-read-rule`), ticket `12d` (85.8 s, solo) **passed**:
+  prefill 2.404 (1.911 to 4.165) against 3; the prefill identical sides 1.018 (0.991 to 1.032); the
+  one-worker prefill control 5.624 (3.838 to 5.796), every round apart; the decodes 3.379, 3.368, and
+  3.096, recorded with no bar, their identical sides holding 1 (0.858 to 1.066, 0.953 to 1.050, 0.955
+  to 1.030) and their one-worker controls apart; host busy 0.336. So claim 5 passes on both models. The first-token case (13b) **passed**: 46.68 tokens a second against 35.7,
   prefill 3,459.6 ms against 3,826, and first token 136.4 ms against 133.1.
 - **Claim 6** (tickets 9 and 21): **pass**. `Drafter` 8 of 8 with its controls; drafted over plain
   0.960, 0.863, and 0.927, tokens equal.
@@ -550,7 +555,7 @@ the missing-piece control, which had passed by removing nothing, plants its remo
 Receipts: outcomes committed before any reading (`56f2f9c`), the folded unit `0e2b2e1`, and its gate.
 No amendment.
 
-## `s2-rounding`, unfinished (read through 2026-11-30, journals `tmp/units/s2-rounding-1` to `-27`)
+## `s2-rounding`, read (2026-11-30, journals `tmp/units/s2-rounding-1` to `-38`)
 
 **Read so far.** Block 1 (tickets 1 to 10, worktree head `aa1b379`). **Claim 17:** the controls held
 (by bytes the outside picks are item 3's 13, the margins 0.516 and 0.523), and **the 13 outside picks
@@ -572,12 +577,41 @@ the `-2` journal): the quantized and decoded arms of `q8_0` and `q6_K` (parts `s
 and `flipped`) and the quantized arm of `q4_K_M`, part `short`. No score from them is read: the
 figures case reads the rows after their digests are committed.
 
-**Remaining:** tickets 28 to 38: the rest of claim 15's rows, the join and figures, the tracked test,
-and the closing checks. The guide figure needs the AVX2 picks of the 15 scenarios as committed rows.
+**The 4B check's numbers** (the probe's `fourb-learn.json` and `fourb-avx2.json`, 192 rows each, not
+committed as fixtures, so recorded here): at `qwen4b-012` position 2, Ollama picks a newline at
+-0.834 with a space and backquote third at -1.967; learn picks the space and backquote at -0.045 with
+the newline at -4.002, and under the AVX2 arm at -0.028 with the newline third at -4.881. Positions
+0, 1, and 3 agree in both arms. The AVX2 arm's tally reads 1 position at learn's original pick and 0
+at its own; learn's reads 0 and 2.
 
-Receipts: outcomes committed before any reading (`edfca88`), `tmp/units/s2-rounding-block1.md`, and
-commits `2eb4bc5`, `c644536`, and `6503810`. Amendment, **2026-11-30, before its ticket**: the 4B
-miss under the AVX2 arm.
+**Claim 15, read** (tickets 28 to 38, worktree head `59d75bd`): every scenario of every row ticket read
+with no harness fault; tickets 31 to 34 each ran on their second try after the lane ended a first run
+as light (exit 69). The join (35) and figures (36) read the committed rows, and the tracked test
+`tests/services/ollama/fidelity.test.ts` (37) reads them clean, 24 of 24.
+
+| File | Arms differ at | Decoded agrees with Ollama there | Quantized agrees there | Neither | Decisive |
+| --- | --- | --- | --- | --- | --- |
+| `q8_0` | 120 | 69 | 49 | 2 | 0 |
+| `q6_K` | 156 | 81 | 68 | 7 | 0 |
+| `q4_K_M` | 145 | 72 | 56 | 17 | 0 |
+
+- **The outcome:** "activation quantization isn't needed for the bar": the decoded arm agrees at every
+  decisive position in every stratum of all three files, as the quantized arm does, and no difference
+  sits at a decisive position. The two margins past 0.5 nat (`q6_K` `sealed-157` at 4 and `q4_K_M`
+  `sealed-135` at 19) are among the positions where the decoded arm agrees with Ollama.
+- **The controls:** each joined quantized arm's digest equals item 3's pin, so no sealed digest moved;
+  both clean arms read every scenario; the planted exponent flip reads below the bar on the decoded arm
+  in every stratum (76.32% to 98.99%) and below its clean reading.
+- **Time per token, an observation under shared load:** the quantized arm 5.1 to 7.0 ms; the decoded arm
+  8.1 to 8.6 ms on the `short` parts and 5.1 to 7.1 ms on the others.
+- **Claims 16 and 17 from committed data:** the tracked test re-derives the recount (13 outside picks
+  become 9) and the AVX2 counts (9 of the 15 flagged positions move, none decisive) from the committed
+  fixtures `rounding{Q8,Q6K,Q4KM}.json`.
+
+Receipts: outcomes committed before any reading (`edfca88`), `tmp/units/s2-rounding-block1.md`, the
+worktree's commits `2eb4bc5`, `c644536`, `6503810`, `c3c6ee1` (the nine fixtures and their pins, before
+any score), `59d75bd` (the figure pins), and `e7d9e70` (its merge of `main` at `6766b8b`), folded into
+`main` as one commit. Amendment, **2026-11-30, before its ticket**: the 4B miss under the AVX2 arm.
 
 ## `s2-gpu`, ticket 11, read (2026-11-29, journal `tmp/units/s2-gpu-11`)
 
