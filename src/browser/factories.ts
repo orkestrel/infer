@@ -60,14 +60,17 @@ export function createWebThreadHost(options?: ThreadHostOptions): ThreadHostInte
  *
  * @remarks
  * A fallback adapter is admitted, since it proves correctness, though not speed. Rejects with the
- * `HOST` code on a page with no WebGPU; with the `DEVICE` code when the page offers no adapter for
- * the request, the adapter refuses the device, the device's limits cannot hold the plan, or the
- * weights' write reports a validation or an out-of-memory error; and with the `ABORT` code when the
- * signal aborts, after destroying any device it created. Pass it to `createBackbone` through
- * `BackboneInput.forward`, with the adapter and the limits bound.
+ * `HOST` code on a page with no WebGPU; with the `ARGUMENT` code for a `chunk` or a `taper` that is
+ * no positive integer, as the forward's constructor refuses it; with the `DEVICE` code when the page
+ * offers no adapter for the request, the adapter refuses the device, the device's limits cannot hold
+ * the plan, or the weights' write reports a validation or an out-of-memory error; and with the
+ * `ABORT` code when the signal aborts. On every rejection after the device is created, it destroys
+ * that device first. Pass it to `createBackbone` through `BackboneInput.forward`, with the adapter,
+ * the limits, the chunk, and the taper bound.
  *
- * @param options - The context and weights the forward runs over, the adapter request, and the
- * device limits
+ * @param options - The context and weights the forward runs over, the adapter request, the device
+ * limits, the most rows one pass runs, and the row at which a pass runs half of them. Default chunk:
+ * `FORWARD_CHUNK`; default taper: `FORWARD_TAPER`
  * @param signal - Cancels the creation
  * @returns The forward, which owns its device
  *

@@ -19,7 +19,8 @@ Terms:
   processor. A *fallback* adapter runs WGSL on the CPU, so it can prove correctness but not speed.
 - **Forward seam:** one asynchronous interface that runs a whole forward pass (every block, the
   final norm, the logits) and saves or restores the delta blocks' state. The CPU implements it with
-  today's mixers and executor, and the graphics path with one command submission and one readback.
+  today's mixers and executor, and the graphics path with one readback per command, its rows in
+  passes of at most `chunk` rows and its blocks in submissions of at most `chunk` row-blocks.
 - **Ticket:** one command run through the shared execution lane. An ordinary ticket is capped at
   five minutes; a *solo* ticket runs alone because it reads a timing (`plan.md` § Practices).
 - **Interleaved:** two arms alternated in one run under one host load (scaffold
@@ -178,9 +179,9 @@ committed strict digest moves (`plan.md` § Stops).
   `DeltaState`'s arrays (20,201,472 bytes on the 0.8B file). The call queue, the cached list, the
   rewind decision, and the generation, accept, step, walk, settle, and draw code stay above it, in
   the one `Backbone`. `s2-types` maps `Backbone.ts`'s forward code to these operations first.
-- **Abort** (F1): the contract checks an abort before each block, and one graphics submission can't.
-  The CPU half keeps the per-block check; the graphics half checks before and after its submission;
-  the contract's wording is split by half, citing both of its tests.
+- **Abort** (F1): the contract checks an abort before each block, and a submitted graphics pass
+  can't. The CPU half keeps the per-block check; the graphics half checks before each pass of rows
+  and after its readback; the contract's wording is split by half, citing both of its tests.
 - **Refused:** an asynchronous executor, which still reads back per step and rewrites the strict
   CPU loop every sealed digest rests on; and a separate graphics backbone, which would repeat the
   accept loop, prefix reuse, `verify`, and the sampler (scaffold `architecture.md`: "Centralize any
@@ -288,7 +289,7 @@ tickets queue one at a time, after step 1's closing gate leaves the lane.
 | Sealed digests | A moved strict digest, including through a change to strict's `Q8_0` rounding | None; the change is wrong |
 | Adapter | Neither route gives a hardware adapter: claim 4's verdict is refused and recorded as a limit; correctness continues on the fallback adapter | Decision 2 |
 | Seam | `s2-seam` can't chain passes with one readback | A design question, before `s2-types` |
-| Graphics gap | At one row, the multiply with readback is slower than the workers | A whole-forward reading in one submission, as a design question |
+| Graphics gap | At one row, the multiply with readback is slower than the workers | A whole-forward reading in one submission, through a `chunk` that holds every block, as a design question |
 | Graphics numerics | A miss on a bound at a decisive position | One repair round, then a design question |
 | CPU bars | A missed bar after the one tuning unit | The user (`ROADMAP.md` item 5) |
 | Encoder | A tiled pass that isn't bit-equal | A design question admitting a bound |

@@ -20560,10 +20560,11 @@ export function buildFeedPasses(input: PassPlanInput, layer: number): readonly P
  * integer, from the normed rows' first element. Buffer 1 holds `buildPassWeights`' bytes. The passes
  * run the embedding rows, then each block's mixer, `buildAttentionPasses` or `buildDeltaPasses`, and
  * its `buildFeedPasses`, so the block's output stands in the residual rows, as the CPU's forward
- * leaves it. A readout's passes follow them. Thrown with the `ARGUMENT` code when `count` is no
- * positive integer, `past` no non-negative one, their sum past the limit, or `depth` outside 0 to the
- * blocks; and with the `DEVICE` code when a buffer passes the device's `buffer` limit, the state
- * passes its `binding` limit, or a pass's binding or workgroups pass theirs.
+ * leaves it. A readout's passes follow them. `spans` counts the embedding rows' passes, then each
+ * block's, so `computePassSubmissions` can group the blocks. Thrown with the `ARGUMENT` code when
+ * `count` is no positive integer, `past` no non-negative one, their sum past the limit, or `depth`
+ * outside 0 to the blocks; and with the `DEVICE` code when a buffer passes the device's `buffer`
+ * limit, the state passes its `binding` limit, or a pass's binding or workgroups pass theirs.
  *
  * @param input - The shape, the weights, the limit, the device's limits, and the rows the forward runs
  * @returns The plan
@@ -20601,30 +20602,132 @@ export function planPasses(input: PassPlanInput): PassPlan {
 		)
 	}
 	const state: PassBinding = { buffer: 0, offset: 0, size: layout.weights }
+	const embedding = buildEmbedPasses(
+		limits,
+		state,
+		{ ...weights.embedding, offset: weights.embedding.offset - layout.weights },
+		{
+			columns: architecture.dimension,
+			ids: layout.activations + layout.normed,
+			destination: layout.activations + layout.residual,
+			count,
+		},
+	)
+	const blocks = weights.blocks
+		.slice(0, depth)
+		.map((block, layer) => [
+			...(block.mixer === 'attention'
+				? buildAttentionPasses(input, layer)
+				: buildDeltaPasses(input, layer)),
+			...buildFeedPasses(input, layer),
+		])
 	return {
 		buffers,
-		passes: [
-			...buildEmbedPasses(
-				limits,
-				state,
-				{ ...weights.embedding, offset: weights.embedding.offset - layout.weights },
-				{
-					columns: architecture.dimension,
-					ids: layout.activations + layout.normed,
-					destination: layout.activations + layout.residual,
-					count,
-				},
-			),
-			...weights.blocks
-				.slice(0, depth)
-				.flatMap((block, layer) => [
-					...(block.mixer === 'attention'
-						? buildAttentionPasses(input, layer)
-						: buildDeltaPasses(input, layer)),
-					...buildFeedPasses(input, layer),
-				]),
-		],
+		passes: [...embedding, ...blocks.flat()],
+		spans: [embedding.length, ...blocks.map((passes) => passes.length)],
 	}
+}
+
+/**
+ * Computes the passes a forward runs rows `from` to before `to` in: runs of at most `chunk` rows, in
+ * order, each `[start, end)`.
+ *
+ * @remarks
+ * With no `taper`, every pass but the last holds `chunk` rows, and the last holds the rest. With a
+ * `taper`, a pass that starts at row `start` holds `max(1, round(chunk × taper / (taper + start)))`
+ * rows, or the rest when fewer remain, so passes shorten as the rows before them grow: `chunk` rows
+ * at row 0, half of `chunk` at row `taper`. A `taper` applies only beside a `chunk`. With no `chunk`
+ * the rows run in one pass, and with `to` equal to `from` they run in none. The CPU half's `chunk`
+ * and the graphics half's `chunk` and `taper` split their rows here. The result and its pairs are
+ * frozen. Thrown with the `ARGUMENT` code when `from` or `to` is no non-negative integer or `to` is
+ * below `from`, and when a `chunk` or a `taper` is given that is no positive integer.
+ *
+ * @param from - The first row the forward runs
+ * @param to - The row after the last one the forward runs
+ * @param chunk - The most rows one pass runs; default: every row in one pass
+ * @param taper - The row at which a pass holds half of `chunk`; default: every pass holds `chunk`
+ * @returns Each pass's first row and the row after its last, in order
+ *
+ * @example
+ * ```ts
+ * computeRowPasses(5, 17, 5) // [[5, 10], [10, 15], [15, 17]]
+ * computeRowPasses(0, 12, 6, 6) // [[0, 6], [6, 9], [9, 11], [11, 12]]
+ * ```
+ */
+export function computeRowPasses(
+	from: number,
+	to: number,
+	chunk?: number,
+	taper?: number,
+): ReadonlyArray<readonly [start: number, end: number]> {
+	if (!matchesCount(from, 0) || !matchesCount(to, 0) || to < from) {
+		throw new LearnError(
+			`A forward's rows run from a non-negative integer row to one at or after it; ${from} to ${to} do not.`,
+			{ code: 'ARGUMENT', context: { from, to } },
+		)
+	}
+	if (chunk !== undefined) checkCount(chunk, 'A forward', 'chunk')
+	if (taper !== undefined) checkCount(taper, 'A forward', 'taper')
+	if (chunk === undefined || taper === undefined) {
+		const size = chunk ?? Math.max(1, to - from)
+		return Object.freeze(
+			Array.from({ length: Math.ceil((to - from) / size) }, (_, index) =>
+				Object.freeze([from + index * size, Math.min(to, from + (index + 1) * size)] as const),
+			),
+		)
+	}
+	if (to === from) return Object.freeze([])
+	const end = Math.min(to, from + Math.max(1, Math.round((chunk * taper) / (taper + from))))
+	return Object.freeze([
+		Object.freeze([from, end] as const),
+		...computeRowPasses(end, to, chunk, taper),
+	])
+}
+
+/**
+ * Computes how many passes each submission of one pass of rows holds: at most `chunk` row-blocks a
+ * submission, the embedding rows' passes in the first.
+ *
+ * @remarks
+ * `spans` is a plan's `spans`: the embedding rows' pass count, then each block's. A pass of `count`
+ * rows puts `max(1, floor(chunk / count))` consecutive blocks in each submission, so a one-row step
+ * keeps every block of a base of up to `chunk` blocks in one submission, and a pass of `chunk` rows
+ * submits one block at a time. The counts sum to the passes `spans` counts, and spans with no block
+ * take one submission. Thrown with the `ARGUMENT` code when `count` or `chunk` is no positive
+ * integer, or when `spans` is empty or holds a count that is no non-negative integer.
+ *
+ * @param spans - The embedding rows' pass count, then each block's
+ * @param count - The number of rows the pass runs
+ * @param chunk - The most row-blocks one submission holds
+ * @returns Each submission's pass count, in order
+ *
+ * @example
+ * ```ts
+ * computePassSubmissions([1, 20, 20, 20], 47, 128) // [41, 20]
+ * ```
+ */
+export function computePassSubmissions(
+	spans: readonly number[],
+	count: number,
+	chunk: number,
+): readonly number[] {
+	checkCount(count, 'A pass grouping', 'count')
+	checkCount(chunk, 'A pass grouping', 'chunk')
+	const [embedding, ...blocks] = spans
+	if (embedding === undefined || !spans.every((span) => matchesCount(span, 0))) {
+		throw new LearnError(
+			`A pass grouping needs the embedding rows' pass count, then each block's, each a non-negative integer; it was given ${spans.length} counts.`,
+			{ code: 'ARGUMENT', context: { spans: [...spans] } },
+		)
+	}
+	const size = Math.max(1, Math.floor(chunk / count))
+	return Object.freeze(
+		Array.from({ length: Math.max(1, Math.ceil(blocks.length / size)) }, (_, group) =>
+			blocks
+				.slice(group * size, (group + 1) * size)
+				.reduce((sum, span) => sum + span, group === 0 ? embedding : 0),
+		),
+	)
 }
 
 /**

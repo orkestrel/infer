@@ -2866,14 +2866,14 @@ export interface ShiftCommand {
  * and the generation's accept, step, walk, settle, and draw, and sends each forward through it as
  * one command. The CPU half runs the forward over the kernel memory with the mixers and the
  * executor, its strict bits equal to the forward it replaces. The graphics half runs it on a
- * graphics device with one submission and one readback per command, and no graphics claim is a bit
- * claim.
+ * graphics device with one readback per command, and no graphics claim is a bit claim.
  *
  * Each command's `check` throws to stop the forward. The CPU half yields to the host before each
  * block after the first and calls `check` then, so an abort or a `destroy` rejects at the next
- * block, and no check follows the last block's. The graphics half cannot stop inside one
- * submission: it calls `check` before it submits and after it reads back, so an abort during the
- * submission rejects once the readback ends.
+ * block, and no check follows the last block's. The graphics half cannot stop inside a pass of rows
+ * it has submitted: it calls `check` before each pass of rows, after the device has finished the
+ * pass before, and after it reads back, so an abort rejects at the next pass or after the readback
+ * ends. Its `predict` runs passes of at most its `chunk` rows, and its `embed` one pass.
  *
  * `verify` and `restore` run a verification round and return the delta blocks to its kept rows,
  * and `prefill` runs a drafted generation's prompt in one forward, keeping each row's final state.
@@ -3181,8 +3181,9 @@ export interface PassPlanInput {
  * @remarks
  * `buffers` holds each device buffer's byte length, each at most the limits' `buffer`. Every
  * binding of `passes` lies inside one of them. `passes` runs the embedding rows and the blocks the
- * input names, in order, so one submission encodes them all; the readout's passes follow them in
- * the same submission.
+ * input names, in order, and the readout's passes follow them. `spans` holds the number of the
+ * embedding rows' passes, then the number of each block's, in order, so it sums to the length of
+ * `passes`; `computePassSubmissions` groups the blocks into submissions by it.
  *
  * @example
  * ```ts
@@ -3194,6 +3195,8 @@ export interface PassPlan {
 	readonly buffers: readonly number[]
 	/** Holds the forward's compute passes, in dispatch order. */
 	readonly passes: readonly PassDispatch[]
+	/** Holds the number of the embedding rows' passes, then of each block's, in order. */
+	readonly spans: readonly number[]
 }
 
 /**

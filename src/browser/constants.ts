@@ -47,6 +47,41 @@ export const PASS_USAGE = Object.freeze({
 })
 
 /**
+ * Holds the most rows one pass of a graphics forward's `predict` runs, and the most row-blocks one
+ * of its submissions holds, when its options name no `chunk`: 320.
+ *
+ * @remarks
+ * A pass from row 0 runs up to 320 rows and submits one block at a time, later passes run fewer as
+ * `FORWARD_TAPER` shortens them, and a one-row step submits up to 320 blocks at once. The value is
+ * fitted on Qwen3.5-0.8B's `Q8_0` file and a GeForce GTX 1660 SUPER (2026-11-30): a pass long enough
+ * that the wait between passes costs under 5% of a prompt, and short enough that a pass on that card
+ * stays under 1 s.
+ *
+ * @example
+ * ```ts
+ * FORWARD_CHUNK // 320
+ * ```
+ */
+export const FORWARD_CHUNK: number = 320
+
+/**
+ * Holds the row at which a pass of a graphics forward's `predict` runs half of its `chunk` rows,
+ * when its options name no `taper`: 1280.
+ *
+ * @remarks
+ * A pass from row `start` runs `max(1, round(chunk × taper / (taper + start)))` rows, as
+ * `computeRowPasses` splits them, so each pass does about the same work as the rows before it grow.
+ * The value is fitted on the same file and card as `FORWARD_CHUNK` (2026-11-30): the ratio of a
+ * row's fixed cost to its cost per cached row.
+ *
+ * @example
+ * ```ts
+ * FORWARD_TAPER // 1280
+ * ```
+ */
+export const FORWARD_TAPER: number = 1280
+
+/**
  * Holds the name of the IndexedDB database a cached source keeps its entries in when its options
  * name none.
  *

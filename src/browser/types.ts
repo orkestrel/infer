@@ -2,7 +2,7 @@ import type { DeviceLimits, ForwardOptions } from '@src/core'
 
 /**
  * Configures the graphics half of the forward seam: the context and weights it runs over, the
- * adapter it requests, and the device limits it requests.
+ * adapter and the device limits it requests, and how many rows each pass runs.
  *
  * @remarks
  * `context` and `weights` are as `ForwardOptions` holds them; the graphics half uploads the
@@ -11,7 +11,18 @@ import type { DeviceLimits, ForwardOptions } from '@src/core'
  * it returns can also depend on how the browser was launched. Default: `{}`. `limits` holds the
  * device limits the graphics half requests by their `DeviceLimits` names, each at most the
  * adapter's value of it, whichever adapter the request returns. Default: the adapter's value of
- * each member.
+ * each member. `createGraphicsForward` reads `adapter` and `limits`.
+ *
+ * `chunk` is the most rows one pass of a `predict` runs, reached by a pass from row 0, and the most
+ * row-blocks one submission holds, a positive integer. `taper` is the row at which a pass runs half
+ * of `chunk`, a positive integer. A `predict` runs its rows in passes, each through every block
+ * before the next starts; a pass from row `start` runs
+ * `max(1, round(chunk × taper / (taper + start)))` rows, as `computeRowPasses` splits them, so
+ * passes shorten as the cache grows. A pass of `count`
+ * rows submits `max(1, floor(chunk / count))` blocks at a time, as `computePassSubmissions` groups
+ * them. An `embed` runs its rows in one pass under the same grouping. Default: `FORWARD_CHUNK` and
+ * `FORWARD_TAPER`. Thrown with the `ARGUMENT` code at construction for a `chunk` or a `taper` that
+ * is no positive integer.
  *
  * @example
  * ```ts
@@ -23,6 +34,10 @@ export interface GraphicsForwardOptions extends ForwardOptions {
 	readonly adapter?: GPURequestAdapterOptions
 	/** Holds the device limits the graphics half requests. */
 	readonly limits?: Partial<DeviceLimits>
+	/** Holds the most rows one pass runs and the most row-blocks one submission holds. */
+	readonly chunk?: number
+	/** Holds the row at which a pass runs half of `chunk` rows. */
+	readonly taper?: number
 }
 
 /**

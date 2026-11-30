@@ -72,6 +72,8 @@ describe('src core entry', () => {
 				'buildDeltaPasses',
 				'buildFeedPasses',
 				'planPasses',
+				'computeRowPasses',
+				'computePassSubmissions',
 				'DEVICE_REFUSALS',
 				'chooseDevice',
 				'DIGIT_PATTERN',

@@ -3,7 +3,6 @@ import type {
 	EmbedCommand,
 	ExecutorContext,
 	ForwardInterface,
-	ForwardOptions,
 	MemoryLayout,
 	PassBinding,
 	PassDispatch,
@@ -11,18 +10,23 @@ import type {
 	PredictCommand,
 	WeightLayout,
 } from '@src/core'
+import type { GraphicsForwardOptions } from '../types.js'
 import {
 	buildMultiplyPasses,
 	buildNormalizePass,
 	buildPassWeights,
 	buildPoolPass,
+	checkCount,
 	checkDestroyed,
 	computeMemoryLayout,
+	computePassSubmissions,
+	computeRowPasses,
 	LearnError,
 	planPasses,
 	resolvePassShader,
+	yieldTurn,
 } from '@src/core'
-import { PASS_USAGE } from '../constants.js'
+import { FORWARD_CHUNK, FORWARD_TAPER, PASS_USAGE } from '../constants.js'
 import {
 	buildPassUniforms,
 	createPassBuffer,
@@ -32,31 +36,36 @@ import {
 } from '../helpers.js'
 
 /**
- * Runs a backbone's whole forward pass on a WebGPU device, with one submission and one readback per
- * command: the graphics half of the forward seam.
+ * Runs a backbone's whole forward pass on a WebGPU device, in submissions of a bounded size with one
+ * readback per command: the graphics half of the forward seam.
  *
  * @remarks
  * The forward holds two device buffers, as `planPasses` lays them out: the state, the kernel
  * memory's bytes before its weights, which starts as zeros and keeps every block's caches between
  * commands; and the weights, `buildPassWeights`' copy of the context memory's weights, each matrix
- * in its file's format, so no matrix widens on the device. Each command writes its rows' token ids,
- * encodes the planned passes and its readout in one compute pass, copies the readout into a mapped
- * buffer in the same submission, and reads it back once. `embed` stops after `depth` blocks and pools
+ * in its file's format, so no matrix widens on the device. A `predict` runs its rows in passes of at
+ * most the options' `chunk` rows, shorter as the cache grows by the options' `taper`, as
+ * `computeRowPasses` splits them, each through every block before the next starts, and an `embed`
+ * runs its rows in one pass. Each pass writes its rows' token ids and submits its planned passes in
+ * the groups `computePassSubmissions` makes, at most `chunk` row-blocks a submission; the embedding
+ * rows ride in a pass's first submission, and the readout and its copy into a mapped buffer in the
+ * command's last, which the command reads back once. `embed` stops after `depth` blocks and pools
  * the final-normalized rows through a `pool` pass. `predict` final-normalizes the last row and
  * multiplies it by the tied embedding. The device decodes each block and multiplies by unrounded
  * activations, so a result sits within a bound of the CPU half's and no claim on it is a bit claim.
  *
  * The forward runs no rounds, so `verify`, `prefill`, and `restore` are absent, and a backbone over
  * it refuses `verify` and a generation with a drafter with the `UNSUPPORTED` code. It writes token
- * ids alone, and rejects a sequence that holds an image embedding with the `ARGUMENT` code. It calls
- * a command's `check` before it submits and after it reads back, since one submission cannot stop
- * partway, so an abort during the submission rejects once the readback ends. A device that reports a
- * validation or an out-of-memory error, or a readback the device cannot map, rejects the command
- * with the `DEVICE` code. The forward trusts its commands as the backbone admits them and runs one at
- * a time, as the backbone sends them. It owns `device`, which `destroy` destroys with both buffers;
- * every later command rejects with the `DESTROYED` code. The constructor writes the weights to the
- * device without awaiting it; `createGraphicsForward` awaits that write and refuses a device that
- * reports an error.
+ * ids alone, and rejects a sequence that holds an image embedding with the `ARGUMENT` code. A pass
+ * it has submitted cannot stop partway, so it calls a command's `check` before each pass, after the
+ * device has finished the pass before, and after it reads back: an abort rejects at the next pass or
+ * after the readback ends. A device that reports a validation or an out-of-memory error, or a
+ * readback the device cannot map, rejects the command with the `DEVICE` code, whose message and
+ * `context` name the device's loss when the device was lost. The forward trusts its commands as the
+ * backbone admits them and runs one at a time, as the backbone sends them. It owns `device`, which
+ * `destroy` destroys with both buffers; every later command rejects with the `DESTROYED` code. The
+ * constructor writes the weights to the device without awaiting it; `createGraphicsForward` awaits
+ * that write and refuses a device that reports an error.
  *
  * @example
  * ```ts
@@ -71,6 +80,8 @@ export class GraphicsForward implements ForwardInterface {
 	readonly #device: GPUDevice
 	readonly #context: ExecutorContext
 	readonly #weights: WeightLayout
+	readonly #chunk: number
+	readonly #taper: number
 	readonly #limits: DeviceLimits
 	readonly #layout: MemoryLayout
 	readonly #buffers: readonly [state: GPUBuffer, weights: GPUBuffer]
@@ -81,17 +92,23 @@ export class GraphicsForward implements ForwardInterface {
 	 * Creates the graphics half of the forward seam over a device, and writes the base's weights to it.
 	 *
 	 * @remarks
-	 * Thrown with the `DEVICE` code when the device's limits cannot hold the plan's buffers or its
-	 * state binding.
+	 * Thrown with the `ARGUMENT` code for a `chunk` or a `taper` that is no positive integer, and with
+	 * the `DEVICE` code when the device's limits cannot hold the plan's buffers or its state binding.
 	 *
 	 * @param device - The device the forward runs on, which the forward then owns
-	 * @param options - The context whose memory holds the base's weights, and where they sit in it
+	 * @param options - The context whose memory holds the base's weights, where they sit in it, the
+	 * most rows one pass runs, and the row at which a pass runs half of them. Default chunk:
+	 * `FORWARD_CHUNK`; default taper: `FORWARD_TAPER`
 	 */
-	constructor(device: GPUDevice, options: ForwardOptions) {
-		const { context, weights } = options
+	constructor(device: GPUDevice, options: GraphicsForwardOptions) {
+		const { context, weights, chunk = FORWARD_CHUNK, taper = FORWARD_TAPER } = options
+		checkCount(chunk, 'A graphics forward', 'chunk')
+		checkCount(taper, 'A graphics forward', 'taper')
 		this.#device = device
 		this.#context = context
 		this.#weights = weights
+		this.#chunk = chunk
+		this.#taper = taper
 		this.#limits = readDeviceLimits(device.limits)
 		this.#layout = computeMemoryLayout(context.architecture, context.limit)
 		const input = this.#input(1, 0, 0)
@@ -112,7 +129,7 @@ export class GraphicsForward implements ForwardInterface {
 		const { tokens, depth, check } = command
 		const { dimension, epsilon } = this.#context.architecture
 		const { activations, residual, normed, weights: base } = this.#layout
-		const { passes } = planPasses(this.#input(tokens.length, 0, depth))
+		const { passes, spans } = planPasses(this.#input(tokens.length, 0, depth))
 		const pool = buildPoolPass(this.#limits, this.#state(), this.#weights.norm - base, {
 			source: activations + residual,
 			count: tokens.length,
@@ -120,14 +137,15 @@ export class GraphicsForward implements ForwardInterface {
 			epsilon,
 			destination: activations + normed,
 		})
-		return this.#run(tokens, [...passes, pool], activations + normed, dimension, check)
+		return this.#run([[tokens, passes, spans]], [pool], activations + normed, dimension, check)
 	}
 
 	/**
 	 * Runs a sequence's rows from `past` on through every block and projects its last row.
 	 *
 	 * @remarks
-	 * Rejects with the `ARGUMENT` code when the sequence holds an image embedding.
+	 * Rejects with the `ARGUMENT` code when the sequence holds an image embedding or no row after
+	 * `past`.
 	 *
 	 * @param command - The sequence, the rows its caches hold, and the stop check
 	 * @returns A fresh array of `architecture.vocabulary` logits
@@ -145,9 +163,19 @@ export class GraphicsForward implements ForwardInterface {
 		const { dimension, vocabulary, epsilon, layers } = this.#context.architecture
 		const { activations, residual, normed, logits, weights: base } = this.#layout
 		const { embedding, norm } = this.#weights
-		const count = tokens.length - past
+		if (tokens.length <= past) {
+			throw new LearnError(
+				`The graphics forward runs at least one row after the ${past} its caches hold; the sequence holds ${tokens.length}.`,
+				{ code: 'ARGUMENT', context: { past, rows: tokens.length } },
+			)
+		}
+		const rows = computeRowPasses(past, tokens.length, this.#chunk, this.#taper)
+		const steps = rows.map(([start, end]) => {
+			const { passes, spans } = planPasses(this.#input(end - start, start, layers))
+			return [tokens.slice(start, end), passes, spans] as const
+		})
+		const count = tokens.length - (rows.at(-1)?.[0] ?? past)
 		const state = this.#state()
-		const { passes } = planPasses(this.#input(count, past, layers))
 		const readout: readonly PassDispatch[] = [
 			buildNormalizePass(this.#limits, state, norm - base, {
 				width: dimension,
@@ -173,13 +201,7 @@ export class GraphicsForward implements ForwardInterface {
 				},
 			),
 		]
-		return this.#run(
-			tokens.slice(past),
-			[...passes, ...readout],
-			activations + logits,
-			vocabulary,
-			check,
-		)
+		return this.#run(steps, readout, activations + logits, vocabulary, check)
 	}
 
 	/** Destroys both device buffers and the device, so every later command rejects; a second call does nothing. */
@@ -220,55 +242,62 @@ export class GraphicsForward implements ForwardInterface {
 		return created
 	}
 
-	// Writes the rows' token ids, runs the passes in one compute pass, and reads `length` state
-	// elements from `offset` back in the same submission, checking before it submits and after it
-	// reads back.
+	// Runs each pass of rows, its token ids and its planned passes, in its groups of submissions, the
+	// readout after the last pass's, and reads `length` state elements from `offset` back once. It
+	// checks before the first submission, before each later pass, and after it reads back.
 	async #run(
-		ids: readonly number[],
-		passes: readonly PassDispatch[],
+		steps: ReadonlyArray<
+			readonly [ids: readonly number[], passes: readonly PassDispatch[], spans: readonly number[]]
+		>,
+		readout: readonly PassDispatch[],
 		offset: number,
 		length: number,
 		check: () => void,
 	): Promise<Float32Array<ArrayBuffer>> {
 		const device = this.#device
-		const [state] = this.#buffers
-		const encoded = await Promise.all(
-			passes.map(async (pass) => [pass, await this.#pipeline(pass)] as const),
+		const last = steps.length - 1
+		const runs = await Promise.all(
+			steps.map(async ([ids, planned, spans], index) => {
+				const passes = index === last ? [...planned, ...readout] : planned
+				const counts = computePassSubmissions(spans, ids.length, this.#chunk)
+				return {
+					ids,
+					passes: await Promise.all(
+						passes.map(async (pass) => [pass, await this.#pipeline(pass)] as const),
+					),
+					counts: index === last ? counts.with(-1, (counts.at(-1) ?? 0) + readout.length) : counts,
+				}
+			}),
 		)
 		check()
 		checkDestroyed(this.#destroyed, 'The forward')
 		device.pushErrorScope('out-of-memory')
 		device.pushErrorScope('validation')
-		const [values, stride] = buildPassUniforms(
-			passes,
-			device.limits.minUniformBufferOffsetAlignment,
-		)
-		const uniform = device.createBuffer({
-			size: Math.max(values.byteLength, 16),
-			usage: PASS_USAGE.uniform | PASS_USAGE.destination,
+		const alignment = device.limits.minUniformBufferOffsetAlignment
+		const prepared = runs.map((run) => {
+			const [values, stride] = buildPassUniforms(
+				run.passes.map(([pass]) => pass),
+				alignment,
+			)
+			const uniform = device.createBuffer({
+				size: Math.max(values.byteLength, 16),
+				usage: PASS_USAGE.uniform | PASS_USAGE.destination,
+			})
+			device.queue.writeBuffer(uniform, 0, values)
+			return { ...run, uniform, stride }
 		})
 		const staging = device.createBuffer({
 			size: 4 * length,
 			usage: PASS_USAGE.read | PASS_USAGE.destination,
 		})
-		device.queue.writeBuffer(uniform, 0, values)
-		device.queue.writeBuffer(
-			state,
-			4 * (this.#layout.activations + this.#layout.normed),
-			Uint32Array.from(ids),
-		)
-		const encoder = device.createCommandEncoder()
-		const compute = encoder.beginComputePass()
-		for (const [index, [pass, pipeline]] of encoded.entries()) {
-			encodePass(device, compute, this.#buffers, pass, pipeline, {
-				buffer: uniform,
-				offset: index * stride,
-				size: stride,
-			})
+		const owned = [staging, ...prepared.map(({ uniform }) => uniform)]
+		try {
+			await this.#submit(prepared, staging, offset, length, check)
+		} catch (cause) {
+			await Promise.allSettled([device.popErrorScope(), device.popErrorScope()])
+			for (const buffer of owned) buffer.destroy()
+			throw cause
 		}
-		compute.end()
-		encoder.copyBufferToBuffer(state, 4 * offset, staging, 0, 4 * length)
-		device.queue.submit([encoder.finish()])
 		const validation = device.popErrorScope()
 		const memory = device.popErrorScope()
 		const mapped = staging.mapAsync(PASS_USAGE.map).then(
@@ -283,16 +312,83 @@ export class GraphicsForward implements ForwardInterface {
 		const result = readable
 			? new Float32Array(staging.getMappedRange().slice(0))
 			: new Float32Array(0)
-		staging.destroy()
-		uniform.destroy()
+		for (const buffer of owned) buffer.destroy()
 		const error = invalid ?? exhausted
 		if (error !== null || !readable) {
+			const lost = await this.#readLoss()
+			const named =
+				lost === undefined
+					? ''
+					: `; the device was lost with the reason '${lost.reason}': ${JSON.stringify(lost.message)}`
 			throw new LearnError(
-				`The graphics device refused the forward: ${error?.message ?? 'its readback could not be mapped'}.`,
-				{ code: 'DEVICE', context: { passes: passes.length }, cause: error ?? refusal },
+				`The graphics device refused the forward: ${error?.message ?? 'its readback could not be mapped'}${named}.`,
+				{
+					code: 'DEVICE',
+					context: {
+						passes: prepared.reduce((sum, run) => sum + run.passes.length, 0),
+						...(lost === undefined ? {} : { lost: { reason: lost.reason, message: lost.message } }),
+					},
+					cause: error ?? refusal,
+				},
 			)
 		}
 		check()
 		return result
+	}
+
+	// Writes each pass of rows' token ids and submits its passes in its groups, awaiting the device and
+	// checking before each pass after the first; the command's last submission also copies `length`
+	// state elements from `offset` into the staging buffer.
+	async #submit(
+		runs: ReadonlyArray<{
+			readonly ids: readonly number[]
+			readonly passes: ReadonlyArray<readonly [pass: PassDispatch, pipeline: GPUComputePipeline]>
+			readonly counts: readonly number[]
+			readonly uniform: GPUBuffer
+			readonly stride: number
+		}>,
+		staging: GPUBuffer,
+		offset: number,
+		length: number,
+		check: () => void,
+	): Promise<void> {
+		const device = this.#device
+		const [state] = this.#buffers
+		const { activations, normed } = this.#layout
+		const last = runs.length - 1
+		for (const [index, { ids, passes, counts, uniform, stride }] of runs.entries()) {
+			if (index > 0) {
+				await device.queue.onSubmittedWorkDone()
+				check()
+				checkDestroyed(this.#destroyed, 'The forward')
+			}
+			device.queue.writeBuffer(state, 4 * (activations + normed), Uint32Array.from(ids))
+			const groups = counts.map(
+				(size, group) =>
+					[counts.slice(0, group).reduce((sum, count) => sum + count, 0), size] as const,
+			)
+			for (const [group, [start, size]] of groups.entries()) {
+				const encoder = device.createCommandEncoder()
+				const compute = encoder.beginComputePass()
+				for (const [slot, [pass, pipeline]] of passes.slice(start, start + size).entries()) {
+					encodePass(device, compute, this.#buffers, pass, pipeline, {
+						buffer: uniform,
+						offset: (start + slot) * stride,
+						size: stride,
+					})
+				}
+				compute.end()
+				if (index === last && group === groups.length - 1) {
+					encoder.copyBufferToBuffer(state, 4 * offset, staging, 0, 4 * length)
+				}
+				device.queue.submit([encoder.finish()])
+			}
+		}
+	}
+
+	// Returns how the device was lost, when it is lost by the time the host's queued tasks have run.
+	async #readLoss(): Promise<GPUDeviceLostInfo | undefined> {
+		await yieldTurn()
+		return Promise.race([this.#device.lost, undefined])
 	}
 }

@@ -477,6 +477,9 @@ import {
 	emitPositions,
 	emitTileItem,
 	chooseDevice,
+	computePassSubmissions,
+	computeRowPasses,
+	planPasses,
 } from '@src/core'
 import type { JudgeRequest } from '@orkestrel/agent'
 import { isJudgeError } from '@orkestrel/agent'
@@ -10901,5 +10904,250 @@ describe('chooseDevice', () => {
 
 	it('admits a run of no bytes on a reading', () => {
 		expect(chooseDevice({ reading, buffer: 0, binding: 0 }).refusals).toStrictEqual([])
+	})
+})
+
+describe('planPasses', () => {
+	it.for<readonly [name: string, base: () => Uint8Array<ArrayBuffer>, limit: number]>([
+		['the tiny Llama base', () => buildTinyBase(), 12],
+		['the tiny hybrid base', () => buildTinyHybridBase(), TINY_HYBRID_LIMIT],
+	])(
+		'spans the embedding rows of %s, then each block through its residual sum, summing to its passes',
+		async ([, base, limit]) => {
+			const options = await createBackboneOptions(base(), limit)
+			await options.executor.destroy()
+			const { architecture } = options.context
+			const { passes, spans } = planPasses({
+				architecture,
+				weights: options.weights,
+				limit,
+				limits: PASS_LIMITS,
+				count: 3,
+				past: 0,
+				depth: architecture.layers,
+			})
+			const embedded = passes.filter((pass) => pass.program === 'embed').length
+			const ends = spans.map((_, index) =>
+				spans.slice(0, index + 1).reduce((sum, span) => sum + span, 0),
+			)
+			expect(spans).toHaveLength(architecture.layers + 1)
+			expect(spans.slice(0, 1)).toStrictEqual([embedded])
+			expect(passes.slice(0, embedded).every((pass) => pass.program === 'embed')).toBe(true)
+			expect(ends.at(-1)).toBe(passes.length)
+			expect(ends.map((end) => passes[end - 1]?.program)).toStrictEqual([
+				'embed',
+				...Array.from({ length: architecture.layers }, () => 'add'),
+			])
+		},
+	)
+
+	it('spans the embedding rows alone at a depth of 0', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		await options.executor.destroy()
+		const { architecture } = options.context
+		const { passes, spans } = planPasses({
+			architecture,
+			weights: options.weights,
+			limit: 12,
+			limits: PASS_LIMITS,
+			count: 1,
+			past: 4,
+			depth: 0,
+		})
+		expect(spans).toStrictEqual([passes.length])
+		expect(passes.every((pass) => pass.program === 'embed')).toBe(true)
+	})
+})
+
+describe('computeRowPasses', () => {
+	it('splits rows into passes of chunk rows, the last one holding the rest', () => {
+		expect(computeRowPasses(5, 17, 5)).toStrictEqual([
+			[5, 10],
+			[10, 15],
+			[15, 17],
+		])
+		expect(computeRowPasses(0, 12, 4)).toStrictEqual([
+			[0, 4],
+			[4, 8],
+			[8, 12],
+		])
+		expect(computeRowPasses(0, 1713, 128)).toHaveLength(14)
+		expect(computeRowPasses(0, 1713, 128).at(-1)).toStrictEqual([1664, 1713])
+	})
+
+	it('runs the rows in one pass with no chunk or a chunk that holds them', () => {
+		expect(computeRowPasses(3, 303)).toStrictEqual([[3, 303]])
+		expect(computeRowPasses(0, 7, 7)).toStrictEqual([[0, 7]])
+		expect(computeRowPasses(0, 7, 128)).toStrictEqual([[0, 7]])
+	})
+
+	it('runs no pass when the rows end where they start, with or without a chunk', () => {
+		expect(computeRowPasses(4, 4)).toStrictEqual([])
+		expect(computeRowPasses(4, 4, 2)).toStrictEqual([])
+		expect(computeRowPasses(0, 0)).toStrictEqual([])
+	})
+
+	it('covers every row once, in order, for every chunk', () => {
+		for (const chunk of [1, 2, 3, 5, 8, 128, 1000]) {
+			const passes = computeRowPasses(11, 314, chunk)
+			expect(
+				passes.flatMap(([start, end]) =>
+					Array.from({ length: end - start }, (_, row) => start + row),
+				),
+			).toStrictEqual(Array.from({ length: 303 }, (_, row) => 11 + row))
+			expect(passes.every(([start, end]) => end - start <= chunk && end > start)).toBe(true)
+		}
+	})
+
+	it('returns a frozen list of frozen pairs', () => {
+		const passes = computeRowPasses(0, 9, 4)
+		expect(Object.isFrozen(passes)).toBe(true)
+		expect(passes.every((pass) => Object.isFrozen(pass))).toBe(true)
+	})
+
+	it('refuses rows that end before they start or are no non-negative integers with ARGUMENT', () => {
+		for (const [from, to] of [
+			[5, 4],
+			[-1, 3],
+			[0, 2.5],
+			[Number.NaN, 3],
+			[0, Number.POSITIVE_INFINITY],
+		] as const) {
+			expect(() => computeRowPasses(from, to, 4)).toThrow(
+				expect.objectContaining({ code: 'ARGUMENT', context: { from, to } }),
+			)
+		}
+	})
+
+	it.each([0, -1, 1.5, Number.NaN])('refuses a chunk of %s with ARGUMENT', (chunk) => {
+		expect(() => computeRowPasses(0, 12, chunk)).toThrow(
+			expect.objectContaining({ code: 'ARGUMENT', context: { chunk } }),
+		)
+	})
+
+	it('shortens each pass with a taper as the rows before it grow, the last one holding the rest', () => {
+		expect(computeRowPasses(0, 1713, 320, 1280).map(([start, end]) => end - start)).toStrictEqual([
+			320, 256, 221, 197, 180, 167, 156, 147, 69,
+		])
+		expect(computeRowPasses(0, 12, 6, 6)).toStrictEqual([
+			[0, 6],
+			[6, 9],
+			[9, 11],
+			[11, 12],
+		])
+		expect(computeRowPasses(5, 12, 6, 6)).toStrictEqual([
+			[5, 8],
+			[8, 11],
+			[11, 12],
+		])
+	})
+
+	it('runs one pass with a taper when chunk rows from row 0 hold every row', () => {
+		expect(computeRowPasses(0, 303, 320, 1280)).toStrictEqual([[0, 303]])
+	})
+
+	it('keeps the passes of chunk 4 and 5 over 12 rows at a taper of 1280', () => {
+		expect(computeRowPasses(0, 12, 4, 1280)).toStrictEqual([
+			[0, 4],
+			[4, 8],
+			[8, 12],
+		])
+		expect(computeRowPasses(0, 12, 5, 1280)).toStrictEqual([
+			[0, 5],
+			[5, 10],
+			[10, 12],
+		])
+		expect(computeRowPasses(5, 12, 4, 1280)).toStrictEqual([
+			[5, 9],
+			[9, 12],
+		])
+	})
+
+	it('runs every row in one pass with a taper and no chunk, and no pass for no rows', () => {
+		expect(computeRowPasses(3, 303, undefined, 6)).toStrictEqual([[3, 303]])
+		expect(computeRowPasses(7, 7, 6, 6)).toStrictEqual([])
+	})
+
+	it('covers every row once, in order, with a taper, each pass at most chunk rows', () => {
+		for (const [chunk, taper] of [
+			[1, 1],
+			[6, 6],
+			[320, 1280],
+			[8, 1280],
+		] as const) {
+			const passes = computeRowPasses(11, 314, chunk, taper)
+			expect(
+				passes.flatMap(([start, end]) =>
+					Array.from({ length: end - start }, (_, row) => start + row),
+				),
+			).toStrictEqual(Array.from({ length: 303 }, (_, row) => 11 + row))
+			expect(passes.every(([start, end]) => end - start <= chunk && end > start)).toBe(true)
+			expect(Object.isFrozen(passes)).toBe(true)
+		}
+	})
+
+	it.each([0, -1, 1.5, Number.NaN])('refuses a taper of %s with ARGUMENT', (taper) => {
+		expect(() => computeRowPasses(0, 12, 6, taper)).toThrow(
+			expect.objectContaining({ code: 'ARGUMENT', context: { taper } }),
+		)
+	})
+})
+
+describe('computePassSubmissions', () => {
+	it('keeps every block of a one-row step in one submission at a chunk that holds them', () => {
+		expect(computePassSubmissions([1, 20, 20, 20], 1, 128)).toStrictEqual([61])
+		expect(computePassSubmissions([2, 13, 21, 13, 21], 1, 4)).toStrictEqual([70])
+	})
+
+	it('submits one block at a time when the pass holds chunk rows or more', () => {
+		expect(computePassSubmissions([1, 20, 20, 20], 128, 128)).toStrictEqual([21, 20, 20])
+		expect(computePassSubmissions([1, 20, 20, 20], 2048, 128)).toStrictEqual([21, 20, 20])
+		expect(computePassSubmissions([2, 13, 21, 13, 21], 4, 4)).toStrictEqual([15, 21, 13, 21])
+	})
+
+	it('submits floor(chunk / count) blocks at a time, the last group short, the embedding in the first', () => {
+		expect(computePassSubmissions([1, 20, 20, 20], 47, 128)).toStrictEqual([41, 20])
+		expect(computePassSubmissions([2, 13, 21, 13, 21], 5, 12)).toStrictEqual([36, 34])
+		expect(computePassSubmissions([1, 20, 20, 20, 20, 20], 2, 5)).toStrictEqual([41, 40, 20])
+	})
+
+	it('takes one submission of the embedding rows alone when the spans hold no block', () => {
+		expect(computePassSubmissions([3], 12, 128)).toStrictEqual([3])
+	})
+
+	it('sums every grouping to the passes its spans count', () => {
+		const spans = [1, 20, 21, 22, 23, 24, 25, 26]
+		const total = 162
+		for (const count of [1, 2, 3, 7, 47, 64, 127, 128, 129, 2048]) {
+			for (const chunk of [1, 4, 5, 32, 128, 4096]) {
+				expect(
+					computePassSubmissions(spans, count, chunk).reduce((sum, size) => sum + size, 0),
+				).toBe(total)
+			}
+		}
+	})
+
+	it('returns a frozen list', () => {
+		expect(Object.isFrozen(computePassSubmissions([1, 20], 1, 128))).toBe(true)
+	})
+
+	it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])(
+		'refuses a count or a chunk of %s with ARGUMENT',
+		(value) => {
+			expect(() => computePassSubmissions([1, 20], value, 128)).toThrow(
+				expect.objectContaining({ code: 'ARGUMENT', context: { count: value } }),
+			)
+			expect(() => computePassSubmissions([1, 20], 1, value)).toThrow(
+				expect.objectContaining({ code: 'ARGUMENT', context: { chunk: value } }),
+			)
+		},
+	)
+
+	it('refuses empty spans and a span that is no non-negative integer with ARGUMENT', () => {
+		for (const spans of [[], [1, -1], [1, 2.5], [Number.NaN]]) {
+			expect(() => computePassSubmissions(spans, 1, 128)).toThrow(
+				expect.objectContaining({ code: 'ARGUMENT', context: { spans } }),
+			)
+		}
 	})
 })

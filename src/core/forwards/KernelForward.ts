@@ -36,6 +36,7 @@ import {
 	computeRotaryPositions,
 	computeRotaryTable,
 	computeRoundLayout,
+	computeRowPasses,
 	computeRowScale,
 	copyDeltaState,
 	countSequenceRows,
@@ -397,22 +398,17 @@ export class KernelForward implements ForwardInterface {
 		check: () => void,
 		states: boolean,
 	): Promise<readonly [count: number, states: readonly Float32Array[]]> {
-		const size = this.#chunk ?? to - from
-		const starts = Array.from(
-			{ length: Math.ceil((to - from) / size) },
-			(_, index) => from + index * size,
-		)
+		const rows = computeRowPasses(from, to, this.#chunk)
 		const passes: Array<readonly Float32Array[]> = []
-		for (const start of starts) {
+		for (const [start, end] of rows) {
 			if (start > from) {
 				await yieldTurn()
 				check()
 			}
-			const end = Math.min(to, start + size)
 			await this.#pass(sequence, start, end, this.#context.architecture.layers, check, false)
 			passes.push(states ? this.#states(end - start) : [])
 		}
-		return [to - (starts.at(-1) ?? from), passes.flat()]
+		return [to - (rows.at(-1)?.[0] ?? from), passes.flat()]
 	}
 
 	// Final-normalizes the first `count` residual rows into the normed rows and returns a copy of each.

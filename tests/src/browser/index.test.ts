@@ -7,6 +7,8 @@ describe('src browser entry', () => {
 			[
 				'WEB_THREAD_BOOTSTRAP',
 				'PASS_USAGE',
+				'FORWARD_CHUNK',
+				'FORWARD_TAPER',
 				'CACHE_NAME',
 				'CACHE_PIECE',
 				'CACHE_STORES',
