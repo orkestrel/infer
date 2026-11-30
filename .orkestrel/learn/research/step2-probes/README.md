@@ -28,6 +28,9 @@ is fixed before a result exists. A probe's readings are recorded here when it re
 | `s2-encoder`, brief 3 (its one tuning step) | `s2-encoder-outcomes-2.md` | `a7708f31383ef05b4312501fe66f2d0120b28963a13f4b4cd111a2c111034497` (as drafted) | its ticket 22; the bar stays 2.13, ticket 10's 1.86 recorded as read |
 | `s2-cache` (a build unit, its readings fixed as a probe's) | `s2-cache-outcomes.md` | `0aaea93b32b7f24204cf7b81a5b45b5e7d76451570dc23e2961d7592c20d9f2a` (as drafted) | its first reading's ticket (its 9th); the cache stop halts the unit on any partial or corrupt read |
 | `s2-rounding` (a build unit, its readings fixed as a probe's) | `s2-rounding-outcomes.md` | `01c31ad0a2d8b8cae1e90b87f9ae058c3eda4c442ce5e82c535718b9fb2934e9` (as drafted) | its first reading's ticket (its 7th); its row tickets run as ordinary heavy tickets, one per file, arm, and part, joined by scenario id |
+| `s2-unpack`, brief 2 | `s2-unpack-outcomes-2.md` | (not recorded) | its brief was sent |
+| `s2-unpack`, brief 4 | `s2-unpack-outcomes-4.md` | (not recorded) | its run |
+| `s2-gpu`, ticket 11 (the placeholder block's timing) | `s2-gpu-11-outcomes.md` | (not recorded) | its ticket |
 
 ## `s2-adapter`, read (2026-11-29)
 
@@ -243,3 +246,366 @@ three AVX2 arms), extrapolated from two scenarios per file in an ordinary heavy 
 one 290 s ticket, so each splits by stratum. Reading the AVX2 verdict on the scenarios that hold the
 13 picks and the two margins alone should cost far less, unpriced. A post-result change: ticket 1's
 one case took a 60 s timeout after it passed the 5 s default, its counts already printed.
+
+## `s2-encoder`, read (2026-11-29 and 2026-11-30, journals `tmp/units/s2-encoder-1` to `-10`, `-11` to `-21`, and `-32` to `-40`)
+
+Claim 8 was read against its outcomes file. Tickets 1 to 10 ran on 2026-11-29 on the merged tree:
+the format, lint, and type checks, `policy` 188, `src:core` 1,654 short only the barrel's 8 names,
+`src:server` 96, `setup` 178, and `service:ollama` `images.test.ts` 25. Ticket 10, the strict factor
+at 4,080 patches, read 1.86 against the 2.13 bar (learn's own pass 6,112 ms median, the tiled pass
+3,280 ms, per round 1.71 to 2.11, the identical side's spread 1.12), every bit held and the control
+differing in 783,355 of 783,360 elements: outcome 4, below the bar, a stop. The Orchestrator ruled one
+tuning step (the brief 3 section covers it).
+
+On 2026-11-30, after the user's ruling on the second miss, brief 4 restored the 15-worker candidate
+(`76776c0`). Tickets 22 to 29 passed again, and ticket 31 read the strict factor at 4,080 patches at
+3.52 (7,701 ms over 2,189 ms), every per-round ratio 2.93 to 4.08 against the bar's 2.13 and past the
+identical sides' spread of 1.40 (journal `tmp/units/s2-encoder-40`). Tickets 11 to 21 then read:
+claim 8 met. Strict speedup over learn's own pass: 3.52 at 4,080 patches and 3.38 at 8,160; fast
+3.45 and 3.27, every round past the identical sides' spread (1.40 strict, 1.46 fast). Every pass was
+bit-equal in both modes at 1,020, 4,080, and 8,160 patches, and all 33 real images were bit-equal in
+both modes. The window control differed in 783,355 of 783,360 elements, the planted one-bit control
+read 1, and the mutation (the window one row short) failed 10 cases and passed restored. A
+16,320-patch block prices at about 32.1 s strict (from 108.4) and 32.9 s fast (from 107.4).
+
+Receipts: outcomes committed before the first ticket (`6454fb9`), the folded unit `4903ec7`, its gate
+`tmp/units/s2-encoder-gate-1` to `-15`, and the probe folder `tmp/probes/s2-encoder/`. No amendment to
+the outcomes file.
+
+## `s2-thread`, read (2026-11-30)
+
+Claim 13's third row read **`gain`**. Row 6, `--solo` with the peers told (147.1 s, exit 0): two
+pooled backbones over `ThreadForward` (8 and 7 kernel workers) served `s2-baseline`'s pool workload at
+21.57 and 24.15 tokens a second, against one backbone on 15 workers at 18.83 and 17.96, then 20.11 and
+19.88. The ratios were 1.17 and 1.21, past `1 + spread` (1.048 and 1.011) in both rounds, every arm's
+tokens equal. The control, two requests forced onto one backbone, read 0.19 in both rounds, against
+at most 0.5. Rows 1 to 5 held on both tiny bases, and each control failed at its own assertion and
+passed restored (22 of 22). Observations: a thread backbone starts in about 6 s, and the stop's latency
+is 83 ms.
+
+Receipts: outcomes committed before any reading (`e9cc399`), the folded unit `3c73a20`, its gate
+`tmp/units/s2-thread-gate-1` to `-16`, and `tmp/probes/s2-thread-build/out/throughput.json`. No
+amendment to the outcomes file.
+
+## `s2-context`, read (2026-11-29)
+
+All four rows hold. Row 1, off by default: every committed strict digest unchanged (`src:core` 1,672,
+`src:server` 96), and a generation without a shift ends with `context` at the limit. Row 2, chunked
+prefill: chunks of 1, 5, and 7 rows give one pass's cache, states, and logits bit for bit on both tiny
+bases, `HYBRID_MEMORY_DIGEST` unchanged unchunked and the caches' digest held chunked, as ruled. Row 3,
+Llama's shift against Ollama 0.40.19 on a dedicated daemon (`size_vram` 0): the counting prompt with
+`num_keep` 4 matched all 290 tokens, 64 past the shift (with `num_keep` 1 too); the fruits prompt was
+refused and the story prompt void. Row 4, Qwen3.5's cut to 14 kept tokens: a cold backbone's tokens
+and the first step's logits bit for bit. Controls: row 2's chunk fault after its one fix failed at
+`readings`; row 4's failed at the tokens; row 3's passed mutated on the `num_keep` 4 candidate, as the
+rehearsal predicted, and after the fix named before the rerun (the `num_keep` 1 candidate deciding)
+failed 51 tokens past the shift at an Ollama margin of 7.38 nats; each passed restored. Observations:
+Qwen3.5's re-prefill of 131 kept rows took 1,204 ms against 44 to 47 ms a normal step, and a pass's
+activations are 236.1 MB at 2,048 rows and 15.7 MB at 128 on the 0.8B shape.
+
+Receipts: outcomes committed before any reading (`fbe0723`), the folded unit `1a79830`, and its gate
+`tmp/units/s2-context-gate-1` to `-15`. Ruled before any reading, as the table's row states: with
+`chunk` on, chunked prefill's gate is the caches' digest. No dated amendment in the outcomes file.
+
+## `s2-harness`, read (2026-11-30, journals `tmp/units/s2-harness-1` to `-84`)
+
+**H1** (`s2-harness-10b`, exit 1) first read as a **stop**: in the page `openHarnessPage` launches, the
+0.8B control-subset read's first forward was refused at its readback. The H1d section and the
+diagnostics it names follow from that stop, and the defect was the graphics forward's single
+submission (the `s2-submit` section). **H1's re-read** after `s2-submit`'s fold (`-55`, 119 s)
+**holds**: the switched page reads NVIDIA Turing and the unswitched Intel Gen 9, neither a fallback;
+both are isolated with 15 workers; the 35 s evaluation returned at 35.0 s; load 39.4 s and read
+37.7 s, 0.92 and 1.01 of `s2-gpu`'s. Ruling 1 stands with no scaffold file.
+
+**Claim 14 on tiny files** holds, 7 of 7 rows through the main-checkout probe config (`-48`): load,
+relay, system, tools, cap, error, and hand-off. M2 (the unseeded provider), M3 (the byte count), and M4
+(the flipped hand-off) each failed their row at its own assertion and passed restored, and M1 (the
+cache) failed the byte count and passed restored. **The rehearsal** runs: the selection control listed
+exactly the four rehearsal cases, agreement over 197 scenarios in 18.5 s, speed over 5 rounds in
+2.0 s, judge over 123 calls in 0.6 s, and the CPU arm 234 rows in 2.4 s. **FT** (`-52`, `--solo`) read
+the **5-run band inside** (0.870 to 1.086 at 5 paired runs, 0.808 to 1.139 at 15), so 5 runs are kept
+and `FIRST_FLOOR` is 0.85. Every arm ran whole on the real file (`-61` to `-70`), the full pass priced
+at about 41 minutes. The CPU judge at depth 12 read 553.5 ms in an ordinary ticket, and SmolLM2-135M's
+one prefill ratio read 3.10 against 3, one round with no claim.
+
+Receipts: outcomes committed before H1 (`35fc561`), the folded unit `0de2ae8`, and the gates
+`tmp/units/s2-harness-gate-4`, `-4b`, and `tmp/units/s2-harness-gate-2-1` to `-7`. The first gate's
+`npm run build` crashed twice with a Windows access violation (exit 3221225477) on a value import of
+`@orkestrel/agent` in `configs/commands.ts`; the fix moved the import inside the relay command, and the
+second gate passed with the build.
+
+Amendment, **2026-11-30, after a result** (ticket 3, journal `tmp/units/s2-harness-22`, landed on the
+committed outcomes in `20171cb`): `createHTTPSource`'s one-byte size probe comes with every source, so
+the load row's cached second load counts range requests for the file's bytes alone. The load row had
+not run.
+
+## `s2-read-cases`, read (2026-11-30, journals `tmp/units/s2-read-cases-1` to `-15b`)
+
+The smoke outcomes passed (`-1` to `-9`): claim 6's timing, 18 runs with tokens equal, one round
+reading 0.970, 0.856, and 0.883; claim 8's first-token row, the daemon stopped and its port free, the
+model on the CPU, the 640 × 480 grid, and each round's three prompt counts 329, 2 rounds in 126.4 s;
+claim 18, three files at 256 tokens a run, one run reading 53.4, 50.8, and 50.2 tokens a second. One
+image round, a warning and no reading, read learn's first token at 24.5 s against Ollama's 2.0 s.
+
+The floors came from three solo runs per file (`-10` to `-12`, the peers told, the host 44 to 56%
+busy): `q8_0` 45, `q6_K` 51, and `q4_K_M` 40 tokens a second, each the slowest ticket's lowest run
+rounded down. Every band was usable, `q4_K_M` narrowly (40.86 against 0.8 × 50.42). The floors are
+committed in `COMPRESSED_FLOORS`.
+
+Receipts: outcomes committed before the first timing ticket (`f2c4941`), the folded unit `9e946c9`, and
+its gate `tmp/units/s2-read-cases-gate-1` to `-7`. No amendment to this outcomes file; the cap
+amendment of 2026-11-30 for ticket 22 (450 s, `8a78532`) is on `s2-read`'s.
+
+## `s2-read`, read (2026-11-30, journals `tmp/units/s2-read-1` to `-25`, `-12b`, `-12c`, `-13b`, and `s2-read-greedy-6`)
+
+Step 2's one pass, by claim. The unit's report is copied at `s2-read-report.md` in this folder. Tree:
+tickets 1 to 7b ran at `dd98b73`, tickets 8 to 10 at `848238a`, and the solo window at `3ed7c93`, clean
+throughout. The resident `ollama` processes, the user's desktop app, were left alone, and no
+`llama-server` was resident.
+
+- **Claim 14, tiny files** (ticket 1): **pass**, 7 of 7.
+- **Claim 3** (tickets 2b, 3, 4b, 5b, 6b, 7b, 7c): **pass**. The control subset read 100% in every
+  stratum with its one-position shift under the bar, the planted exponent flip read under the bar, both
+  halves of the sealed set read (99 and 98 scenarios), and over both halves every stratum read 100%.
+  Ticket 7b's greedy reply **missed** and is recorded as read; the repaired instrument's ticket 7c
+  (70.7 s, NVIDIA Turing, not a fallback) **passed**, the graphics reply equal to the CPU's before
+  each prompt's first non-decisive position (3, 0, and 16 positions).
+- **Claim 4** (ticket 19, solo): **miss inside the spread** on decode 2. Prefill read 2.304 against a
+  highest identical side of 1.489, decode 0 read 1.253 against 1.118, and decode 1 read 1.199 against
+  1.121, each a pass; decode 2 read 1.2312 against 1.2349. To the Orchestrator for its tuning unit.
+- **Claim 5** (tickets 11, 12, 12b, 12c, and 13b): **unread** as written. Qwen3.5-0.8B **passed**
+  (ticket 11: prefill 2.357; decodes 1.506, 1.548, and 1.465; drafted 1.308, 1.434, and 1.390;
+  identical sides 1.005, 0.993, and 1.000). SmolLM2-135M-Instruct's prefill row reads **unread**:
+  ticket 12 and its same-settings re-read 12c were both refused on an identical-sides band that
+  excludes 1 (ticket 12's third band 0.922 to 0.965, 12c's third 0.824 to 0.993; the void prefill
+  medians 2.49 and 2.831). The first-token case (13b) **passed**: 46.68 tokens a second against 35.7,
+  prefill 3,459.6 ms against 3,826, and first token 136.4 ms against 133.1.
+- **Claim 6** (tickets 9 and 21): **pass**. `Drafter` 8 of 8 with its controls; drafted over plain
+  0.960, 0.863, and 0.927, tokens equal.
+- **Claim 7** (tickets 14 to 18): **pass** on the page. Ticket 18's depth-12 p50s were 160.8, 158.7,
+  and 159.9 ms against 450, and depth 24 (316.8, 316.1, and 317.6 ms) held the control. Calibration
+  (14) read 83.7 ms and a p50 of 131.3 ms at the limit. The CPU (15 to 17) is recorded at 548.5, 558.0,
+  and 593.7 ms, with no bar.
+- **Claim 8** (tickets 10 and 22): the image path **passed** 30 of 30; the first-token row **missed
+  outside the spread**: median 11.703 (11.555 to 12.034), identical sides 0.990 (0.961 to 1.002),
+  learn's median 24,661 ms against Ollama's about 2,122 ms, prompt counts 329. To the user.
+- **Claim 18** (tickets 8, 20, and 23 to 25): the compressed page **passed**, each SmolLM2 file's CPU
+  tokens equal to Node's strict tokens. The kernel row **read**, every row present, while the case's own
+  ordering assertion failed on the graphics F32 (3.895 ms at 64 tokens against 4.060 at 1) and
+  `Q5_0` rows (4.010 against 4.035). The file gates **passed**: 50.57 against 45, 52.61 against 51,
+  and 50.50 against 40 tokens a second.
+
+**Brief slips** (the Orchestrator's): the brief's selections joined suite titles with a space and
+collected nothing, so tickets 2 and 4 to 7 reran on the case title (`-2b`, `-4b` to `-7b`),
+ticket 13 reran as 13b on a pattern that matches the ` > ` separator, and tickets 18 and 19 took their
+case titles alone before they ran; ticket 12b's selection, taken from a journal that records no command line,
+collected nothing and reran as 12c on the case title. None of those empty collections counts.
+
+Receipts: outcomes committed before any reading (`52f7273`) and the amendments below; commits
+`26b0c6f` (the greedy repair), `848238a`, `d688a5f`, `aabc470`, `3ed7c93`, and `0027bcc`.
+Amendments: **2026-11-30, before any reading**, ticket 22's cap is 450 s; **2026-11-30, after a result**
+(ticket 7b), the greedy reply reads both halves through the same fixed-length `predict` loop, re-read
+as 7c; **2026-11-30, after a result** (ticket 12), a refused reading stops its ticket, not the solo
+window, and is read once more at the window's end.
+
+## `s2-submit`, read (2026-11-30, journals `tmp/units/s2-submit-1` to `-17`, `-P9c`, `-P9d`, `-T1` to `-T16`)
+
+The split graphics forward. **P2 to P6 and the loss case held** on both routes, P3's row passes within
+bound and unequal in bits (largest gap 2.6e-5), recorded, and mutations 1 to 4 each failed their own
+rows and passed restored. At `chunk` 128, **P7a** returned `qwen-016`'s 1,713-row `predict` on
+the NVIDIA card in 14 passes of 289.5 to 630.9 ms, its `chunk` 512 control reading passes of 1,303 to
+2,116 ms, and **P8a** returned on the Intel card in passes of 2.0 to 4.7 s: outcome 1, `FORWARD_CHUNK`
+128 stands. **P9** (ticket 17, `--solo`) **missed** its bar: the 303-row prefill read 817.3 ms split
+against 762.8 whole, +7.1% against 5%, the identical sides 0.1 ms apart; the one-row step held, and
+ticket 18, the control, did not run.
+
+**P9c** (`--solo`) read outcome 2: one pass of rows in 24 one-block submissions differed by −9.9 ms,
+so the cost rides on passes of rows, and nothing was built. **P9d** read outcome 1: +22.3 ms (2.9%)
+under the 38 ms bar, so the `taper` rule was built (`chunk` 320, `taper` 1280). The `taper`
+build's mutations 1, 2, and 5 each failed their predicted set and passed restored. At the defaults
+**P7a** read 1,713 rows in 9 passes, the worst 795.2 ms under the 1 s bar, its `chunk` 512 control
+reading five passes of 1 s or more; **P8a** returned on the Intel card in 9 passes of 5.7 to 6.5 s, so
+the defaults stand; **P9** (T15, `--solo`) **held** at −1.0% against the 5% bar and the one-row step
+held, its `chunk` 8 control (T16) reading +440%.
+
+Receipts: outcomes committed before any reading (`c7440dd`), the folded unit `4f5c0ac`, its review
+(`tmp/units/s2-submit-review-pass.md`: claim 9 broken, repaired in `f84565a`, journals
+`tmp/units/s2-submit-R0` to `-R11`), and the gates `tmp/units/s2-submit-gate-1` to `-15` and
+`tmp/units/s2-submit-repair-gate-1` to `-9b`. Amendments: **2026-11-30, after a result** (P9),
+P9c's confirming ticket and the `budget` build, on Fable's ruling; **2026-11-30, after a result**
+(P9c outcome 2), the `budget` build lapses and P9d decides the `taper` rule. No bar moved.
+
+## `s2-harness` H1d, read (2026-11-30, journals `tmp/units/s2-harness-11` and `-11b`)
+
+**Outcome 3, B fails too** (`-11b`, 124.6 s; `-11` was the light lane's exit 69): every page, under
+either launcher, was isolated, `nvidia` `turing`, not a fallback adapter, with 15 workers. Arm A, the
+tiny bases, read all 4 cases within bound (largest ratio 0.0028). Arm B, the real file in a Playwright
+page, and arm C, the reference, were both refused at the readback after about 51.5 s. So the failure
+follows the file, the page document, or the code, not the launcher.
+
+The diagnostics after it, each with outcomes fixed first in the ledger: **H1e** (`s2-harness-12`)
+outcome 1, `s2-gpu`'s own read passes, so the harness's page side fails; **H1f** (`-13b`) outcome 2,
+both fresh harness-page arms fail; **H1g** (`-14b`) named the fault, a lost device
+(`DXGI_ERROR_DEVICE_HUNG`); **H1h** (`-15` and `-16b`) outcome 1: `qwen-016`'s 1,713-row
+`predict` took 6,000.4 ms in `s2-gpu`'s page and never returned in the harness page, a defect in
+`GraphicsForward`'s one submission per forward, repaired by `s2-submit`.
+
+Receipts: outcomes committed before the run (`d67b2f0`). No amendment. H1 stays read as a stop, and no
+arm is a timing claim.
+
+## `s2-draft-trim`, read (2026-11-30, journals `tmp/units/s2-draft-trim-1` to `-18`)
+
+The checks passed (`-1` to `-13`), and M1, M2, and M3 each failed their own case alone and passed
+restored. `-14r` **refused** its own reading on the copy-read count, before any part was read. The
+parts (`-14b` fast, `-15` strict): **both candidates kept**. Candidate 1, the round's delta-state
+copy, fell from 4.9–6.2 ms to 2.2–2.6 ms a steady round; candidate 3, the drafter's bookkeeping, fell
+from 1.2–1.8 ms to 0.02–0.05 ms, and at length from 6.8–7.4 ms to under 0.09 ms. Neither moved up, the
+controls held, and tokens were equal. **Claim 6** (`-17`, fast, `--solo`): drafted over plain,
+unsalted, moon 0.955, week 0.864, and 12 × 12 0.864, each a **pass** with tokens equal. Salted, beside
+the verdict: week 0.848 and 12 × 12 0.892 passes, moon 1.0024 a miss outside the spread. Strict
+(`-18`, `--solo`): unsalted 0.977, 0.895, and 0.927 passes; salted week 0.902 and 12 × 12 0.928
+passes and moon 1.047, a miss inside the spread.
+
+Receipts: outcomes committed before any reading (`a9ac7ca`), the folded unit `b004cb8`, its gate
+`tmp/units/s2-draft-trim-gate-1` to `-12`, and `tmp/probes/s2-draft-trim/`. Amendments:
+**2026-11-30, before any reading**, the base build moves to `20171cb`; **2026-11-30, after a result**
+(`-14r`), the copy-read count takes block 0's round check, and the fast reading reran under a new
+suffix.
+
+## `s2-thread-probe`, read (2026-11-29, journals `tmp/units/s2-thread-probe-1`, `-2`, and `-2b`)
+
+Ticket 1: **viable** (7,601 ms). Every forward's strict `predict` through the worker equals the serial
+backbone's bits, the process's threads rise 8 more for the 9-worker forward than the 1-worker one and
+fall by those 8 at `terminate()`, and every control held. Ticket 2: **unread**, its control failing in
+round 0 (the pair run in turn reading 1.20). Ticket 2b, on the amended instrument: **unread** again, the
+control failing in round 1 (1.04) where round 0's held (0.90); the ratios 1.28 and 1.32 with tokens
+equal. The Orchestrator ruled on the evidence to build `s2-thread`; the probe's timing stays unread by
+its committed rule.
+
+Receipts: outcomes committed before the first ticket (`dc6620c`), `tmp/probes/s2-thread/out/`.
+Amendment, **2026-11-29, after ticket 2's control failed in round 0**: one untimed warm-up backbone load
+before round 0, no threshold or control changed.
+
+## `s2-pool`, read (2026-11-29)
+
+**Rows 1 and 2 hold.** Row 1, leases: concurrent strict generations each draw a lone backbone's tokens,
+no double lease, an abort releases, and a `THREAD` backbone is destroyed and replaced. Row 2, slots: a
+conversation's next turn forwards only the rows past its slot on both families, tokens equal to a cold
+backbone's, and the least-recently-used policy, the one-slot default, and the refusals pass. The five
+controls each failed mutated and passed restored; the wrong slot failed earlier than its outcomes line
+names, at the forward-call list, and the Orchestrator ruled that the control holds. **Row 3**, calling
+threads, was not drafted here; `s2-thread` reads it.
+
+Receipts: outcomes committed before any reading (`d5da6bc`), the folded unit `e863529`, and its gate,
+whose first `test:guides` run failed one case for a missing guide fence and passed after the fix. No
+amendment.
+
+## `s2-draft-parts`, read (2026-11-29)
+
+The solo reading (`-2`, `--solo`, 252.7 s, every control passing): **A, no cost defect, does not
+hold** (the drafter under 0.71 T everywhere, the fast verify pass 1.78 to 1.90 T against Ollama's 1.64
+to 1.75); **B, trims alone can meet the claim, holds** (19.7 to 19.8% of a fast round outside kernel
+commands, 28.7 to 29.5% strict); **C, the compact head has room, does not hold** (14.7 to 16.1%);
+**D, read the lazy rows on both arms, holds**, narrowly in fast (the 3-row head 1.36 times the
+1-row). c is about equal on both engines, and drafted over plain read 1.05, 0.90, and 0.79 in learn's
+fast mode against Ollama's 1.01, 0.89, and 0.79.
+
+Rehearsals: `-1b` failed its cut control on three plain steps ending a run, an instrument fault;
+`-1c` failed four planted-delay controls on a host slowdown; `-1d` passed every control.
+
+Receipts: outcomes committed before the first run (`f5c96f3`), `tmp/probes/s2-draft-parts/`.
+Amendments, **2026-11-29**, recorded in the probe's `amendments.md`: the `draw` ends at the
+generation's end mark, and each delay is planted in every other round of its run and compared with that
+run's unplanted rounds.
+
+## `s2-encoder`, brief 3, read (2026-11-29)
+
+The one tuning step, candidate 1 (all 15 workers, one dispatch for the whole pass). Tickets 22 to 28
+passed (`src:core` 1,678 with only the barrel's 8 names short). Ticket 29, the bit check: bit-equal in
+both modes at 1,020 and 4,080 patches, the control differing. Ticket 30: **outcome 3, not kept**. The
+candidate read 1.58 over the one-tile pass at the median, per round 1.26 to 1.79, against a spread of
+1.32, so round 4 fell inside it, and the source was rewritten back (`ff53105`); candidate over learn's
+own pass 3.02 at the median, recorded. Ticket 31 and brief 1's tickets 11 to 21 did not run:
+`FACTOR-MISSED`, the decision going to the user. Candidate 2 is untried. The user ruled to restore the
+candidate and read claim 8's final bar, with ticket 30's keep check alone waived (the `s2-encoder`
+section records that reading).
+
+Receipts: outcomes committed before ticket 22 (`99fabd8`), the miss recorded in `1f9580f`, and
+`tmp/probes/s2-encoder/tune-strict-4080.json`. No amendment to the outcomes file.
+
+## `s2-cache`, read (2026-11-29)
+
+**Claim 11 holds on every row** in Chromium, 33 cases: a second load sends 0 of the first load's 9
+requests with equal digests; a planted abort before the 4th request leaves 3 pieces and no entry, and
+the next load fetches 9 and digests equal; a corrupted byte is refused with `SOURCE` naming piece 4
+with no upstream request; cleared stores fetch again. **Claim 12 holds**: 12 load events over the tiny
+base, never decreasing, the size once and last, a token event before each yield with and without a
+drafter, and throwing listeners reaching `error`; its control failed at `loads.calls` and passed
+restored. **The 0.8B round trip** read 13 requests then 0, both digests `889ea3b9…`.
+
+A defect found and fixed in ticket 9: `@orkestrel/indexeddb`'s `get` and `remove` read an array
+argument as a list of keys. Every failure before it was a refusal, so the cache stop didn't apply, and
+the missing-piece control, which had passed by removing nothing, plants its removal.
+
+Receipts: outcomes committed before any reading (`56f2f9c`), the folded unit `0e2b2e1`, and its gate.
+No amendment.
+
+## `s2-rounding`, unfinished (read through 2026-11-30, journals `tmp/units/s2-rounding-1` to `-27`)
+
+**Read so far.** Block 1 (tickets 1 to 10, worktree head `aa1b379`). **Claim 17:** the controls held
+(by bytes the outside picks are item 3's 13, the margins 0.516 and 0.523), and **the 13 outside picks
+become 9**, four matching Ollama's lone zero-byte alternative (two `<|im_end|>` and two lone bytes),
+which corrects the guide's line that tokens ending inside a character can't be listed. **Claim 16:**
+under the AVX2 rounding, applied by mutation and restored with the digest proven, **9 of the 15 flagged
+positions move**. The block's report reads both margins and 6 outside picks on `q4_K_M` moving onto
+Ollama's top token, and one `q8_0` pick changing to another token still outside; the ledger's row reads
+all 9 as moving onto Ollama's top token, and names the margins and the 6 picks. Across 362 positions 24
+picks change, 17 toward Ollama's token, 6 away, 1 between two tokens that don't match (the block's
+report), and none decisive. By the outcomes this was a design question, and Fable's review
+ruled learn's rounding stays sealed, the choice remaining the user's. **The amendment's 4B check**
+(`-4b-2`, 137.0 s): under the AVX2 arm `qwen4b-012` position 2 holds its pick, so the Deferred row on
+matching Ollama's AVX2 rounding closes on both triggers.
+
+**Claim 15's rows** are read in tickets 11 to 27, each journal showing its one selected case passing
+(journals `tmp/units/s2-rounding-11` to `-27`, with the passing run of tickets 15 to 18 and 23 to 26 in
+the `-2` journal): the quantized and decoded arms of `q8_0` and `q6_K` (parts `short`, `long1`, `long2`,
+and `flipped`) and the quantized arm of `q4_K_M`, part `short`. No score from them is read: the
+figures case reads the rows after their digests are committed.
+
+**Remaining:** tickets 28 to 38: the rest of claim 15's rows, the join and figures, the tracked test,
+and the closing checks. The guide figure needs the AVX2 picks of the 15 scenarios as committed rows.
+
+Receipts: outcomes committed before any reading (`edfca88`), `tmp/units/s2-rounding-block1.md`, and
+commits `2eb4bc5`, `c644536`, and `6503810`. Amendment, **2026-11-30, before its ticket**: the 4B
+miss under the AVX2 arm.
+
+## `s2-gpu`, ticket 11, read (2026-11-29, journal `tmp/units/s2-gpu-11`)
+
+**Fits:** the clean arm's forced-read price is 27.2 s, at most the 150 s bar, on the NVIDIA card
+(`tmp/probes/s2-gpu/price-nvidia-turing.json`; the faulted arm 21.1 s, the control subset 44.0 s, and
+the full sealed set 253.6 s, the scaled load 21.9 s). The ledger's `s2-gpu` row reads the unit's
+ordinary ticket's forced read at 37.2 s, 1.37 times that price. No amendment.
+
+## `s2-image-stages`, read (2026-11-30, journal `tmp/units/s2-image-stages-1`)
+
+An investigation after claim 8's first-token row missed outside its spread, so it claims nothing and
+had no outcomes to fix. Its probe, `tmp/probes/s2-image-stages/stages.test.ts`, loads Qwen3.5-0.8B
+`q8_0` and its projector as `readLoadedImageArm` does (the fast mode, 15 Node workers each), takes the
+sealed `images-004` request, and times each stage of the path apart on an emptied cache, one warm
+round and 3 timed rounds, with a text-only control of the same row count. One `--solo` ticket, exit 0,
+123.5 s.
+
+| Stage | Median of rounds 1 to 3 (ms) |
+| --- | --- |
+| The image's Base64 and pixel decode | 61.6 |
+| Preparation to the 640 × 480 grid | 211.6 |
+| **`encoder.encode`, 1,200 patches** | **21,836.5** |
+| The image sequence's build | 0.4 |
+| The first token over the image sequence, 329 rows | 2,525.0 |
+| The first token over a text sequence, 329 rows (the control) | 2,777.2 |
+
+So the encoder holds about 22 of the row's 24.7 s, and the first token over the image sequence costs no
+more than over text of the same length. The encoder's tuning unit read only its attention, 2,189 ms at
+4,080 synthetic patches in the strict mode (`s2-encoder`'s ticket 31), so most of the encode lies
+outside what that unit timed, or the real path doesn't take its tuned pass; `s2-encoder-profile` reads
+which.
