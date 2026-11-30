@@ -253,7 +253,7 @@ Three read-only lanes ran, each in a clean context and blind to the others, queu
 
 - **The agreement reading** (`55533ad`): learn's next token equals Ollama's at all 4,019 decisive positions of a set sealed before any recording (`f9fca92`), 100% in each of the seven strata, with the shifted read and the exponent flip below the bar in every stratum, and learn's token count equal to `prompt_eval_count` on all 310 prompts.
 - **`@orkestrel/agent`:** one user turn through `createAgent` over a learn provider with `QWEN35_CHAT_TEMPLATE`, on the real file, ended on `<|im_end|>` (`tests/service/generation.test.ts`).
-- **`@orkestrel/train`** (`6bd2786`): a head trains, calibrates, writes, loads, binds, and judges on a tiny two-mixer base in Node and Chromium; on the real file it read a held-out domain at AUC 1.000 against its shuffled control's 0.860 (`research/train-reading/`).
+- **`@orkestrel/train`** (`6bd2786`): a head trains, calibrates, writes, loads, binds, and judges on a tiny two-mixer base in Node and Chromium; on the real file it read a held-out domain at AUC 1.000 against its shuffled control's 0.860 (`guides/learn.md` § Deferred and limits; tag `item-4-first-chunk-closed`).
 - **The closing runs,** read by a `verifier` that ran none of them (`qwn-close-verify`): the judge file, 3 of 3, with Qwen3.5's depth-12 p50 at 499.5 ms, an observation whose bar is `ROADMAP.md` item 5's; `compressed.test.ts`, 29 of 29 in 1,142 s; `recording.test.ts`, 7 of 7 in 578 s; and `tests/studies/qwen.test.ts` with its new template assertion proved by mutation.
 
 ## Findings, reconciled (item 4)

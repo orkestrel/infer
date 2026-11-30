@@ -1,7 +1,7 @@
 # Step 1's sealed sets: the scripts that wrote, sealed, and record them
 
 The scripts in this folder are the probes `s1-sets` ran on 2026-11-28 to author step 1's sets for
-claims 3 to 7 of `designs/qwen35-finish.md`: `renders`, `replies`, `images` (its PNG part), `draft`,
+claims 3 to 7 of step 1 (tag `learn-step1-closed`, `36187ae`): `renders`, `replies`, `images` (its PNG part), `draft`,
 and `penalty`. Each is copied unchanged from `tmp/probes/s1-sets/`. Their imports are relative to that
 folder, so copy a script back there to run it, from learn's root, as its header says.
 

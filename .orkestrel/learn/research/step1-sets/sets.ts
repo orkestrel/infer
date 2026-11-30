@@ -1,5 +1,5 @@
-// The authored content of step 1's sealed sets (claims 3 to 7 of
-// `.orkestrel/learn/designs/qwen35-finish.md`): each scenario's request, its stratum and role, and
+// The authored content of step 1's sealed sets (claims 3 to 7 of step 1, tag `learn-step1-closed`,
+// `36187ae`): each scenario's request, its stratum and role, and
 // the rules each set is read by, committed before Ollama or learn answers any of them. `generate.test.ts`
 // writes the files; this module holds what they hold. Every request sends the options of `OPTIONS`.
 import type { Scene, PNGLayout } from './png.ts'

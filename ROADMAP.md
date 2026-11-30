@@ -28,7 +28,7 @@ follows.
     server when the device can't run it.
   - **`BF16` held resident** (item 3's deferral, from item 4): a BF16 matrix read in its format by
     the CPU and GPU kernels, never widened.
-  - **Candidates, each decided by the harness's measurement** (`.orkestrel/learn/research/delivery.md`):
+  - **Candidates, each decided by the harness's measurement** (`guides/learn.md` § Deferred and limits):
     - the Cache API beside `@orkestrel/indexeddb` for the browser's copy, as Transformers.js caches;
     - a per-device choice among a model's compressed files;
     - general-purpose compression of served bytes, which saved 3% on Ollama's SmolLM2-135M `q4_K_M`

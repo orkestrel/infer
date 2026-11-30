@@ -9,9 +9,8 @@ round of two lanes on one brief, in clean contexts, blind to each other (scaffol
 
 The Orchestrator reconciled them. Each ruling is marked `R1` to `R13` in § 7. Fable then reviewed
 the reconciliation (`s2-fable`) and returned seven changes, `F1` to `F7`, each ruled in § 8 and
-folded in where it is marked. The step 1 designs
-(`designs/qwen35.md`, `designs/qwen35-finish.md`) stand, and this one moves none of their sealed
-digests.
+folded in where it is marked. The step 1 designs (`item-4-first-chunk-closed` at `daeb23f`, `learn-step1-closed` at `36187ae`)
+stand, and this one moves none of their sealed digests.
 
 Terms:
 - **WebGPU and WGSL:** the browser's graphics-processor interface and its shader language.
@@ -79,7 +78,7 @@ committed strict digest moves (`plan.md` § Stops).
      misses the bar.
 6. **The draft is no slower** (O). On the three sealed draft prompts, generation with the draft
    takes no longer than without it, outside the spread, with equal tokens. It read 1.184, 0.994, and
-   1.350 times as long (`plan.md` § State, `research/draft-time/`).
+   1.350 times as long (`plan.md` § State, `.orkestrel/learn/ledger.md:67` / `36187ae`).
    - **Control:** step 1's wrong-`eh_proj` row keeps the tokens and drops the accepted count.
 7. **One judge call takes 450 ms** (S, O). Qwen3.5-0.8B `q8_0`, 128 tokens, depth 12, 15 Node
    workers: the p50 is at or under 450 ms in each of three solo runs, and the slowest run's p50 is
@@ -91,7 +90,7 @@ committed strict digest moves (`plan.md` § Stops).
    - The tiled pass beats learn's untiled pass at 4,080 patches by the factor fixed from `s2-tile`'s
      probe, 2.13 (the unit's brief and the user's ruling of 2026-11-29); a block at 16,320 patches is
      priced at about 32.1 s strict and 32.9 s fast against its 108.4 s and 107.4 s baselines
-     (`research/attend/regenerate.md`), not run. (Corrected 2026-11-30 from "One block at 16,320
+     (`86e08a8`, `guides/learn.md:913`), not run. (Corrected 2026-11-30 from "One block at 16,320
      patches runs under its … baselines", which the ruling replaced.)
    - The 640 × 480 image prompt's time to first token is within about 3 times Ollama's.
    - The embedding stays within `B_real` on the 33 real images.
@@ -307,7 +306,8 @@ tickets queue one at a time, after step 1's closing gate leaves the lane.
 
 **Item 5's four candidates.**
 - **Compressing served bytes:** refused for range reads, since `HTTPSource` admits only exact file
-  offsets and the saving is 3 to 5% on compressed files (`research/delivery.md`). Trigger: a BF16
+  offsets and the saving is 3 to 5% on compressed files (`guides/learn.md` § Deferred and limits /
+  `bb24b76`). Trigger: a BF16
   base served whole over a slow link.
 - **A compressed key-value cache:** deferred. The cache takes about 70 MB at 2,048 tokens. Trigger:
   cache memory at a needed context passes 4 GiB.

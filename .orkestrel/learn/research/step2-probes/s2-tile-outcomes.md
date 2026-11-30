@@ -39,7 +39,7 @@ two arms differ only in that one function body.
   15 of every 16 patch dispatches do no work but still pay one wake of every worker. The peak and
   mass make a scratch round trip at every step.
 - **The rows.** `s1-attend`'s deterministic sequence `sin(index * 0.7) / 2` fills the fused rows,
-  laid out for 4,080 tokens as `research/attend/price.test.ts` laid them out.
+  laid out for 4,080 tokens as `s1-attend` (`86e08a8`) laid them out.
 - **The bit comparison.** Before each pass, every output element is set to the NaN bits
   `0x7fc00001`. After the pass, the probe counts the elements whose 32 bits differ from learn's
   reference pass and names the first one that differs. It also checks that every output element
@@ -141,7 +141,7 @@ The probe is then fixed or rerun in the reserve ticket.
 
 The control is the tiled copy with its window one row short. Its last position is `past − 1`
 instead of `past`, so every query attends every patch except the last, as `s1-attend`'s window
-control did (`research/attend/window.md`). It goes through the same splice and the same comparison
+control did (`s1-attend` `86e08a8` window control). It goes through the same splice and the same comparison
 against the same reference at 4,080 patches. **It must fail:** its differing count must be above
 0, and it should be close to all 3,133,440 elements, because the missing row changes every
 softmax. Every element must still be finite, which shows that the control wrote its whole region

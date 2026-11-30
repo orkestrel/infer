@@ -1270,9 +1270,8 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
 - **Delivery candidates.** Step 2 ruled on four:
   - **Compressing served bytes** is refused, because `HTTPSource` reads exact file offsets by range
     and zstd compression (2026-11-22) saved 3 to 5% on Ollama's compressed files (`q4_K_M` 3%, `q8_0`
-    5%), 22% on learn's BF16 import, and 29% on byte-split BF16
-    (`.orkestrel/learn/research/delivery.md`). It comes in when a BF16 base is served whole over a
-    slow link.
+    5%), 22% on learn's BF16 import, and 29% on byte-split BF16 (`bb24b76`). It comes in when a
+    BF16 base is served whole over a slow link.
   - **A compressed key-value cache** is left out: Qwen3.5-0.8B's cache takes 70,533,120 bytes at a
     2,048-token limit. It comes in when the cache at a needed context passes the 4 GiB memory.
   - **The Cache API beside IndexedDB:** both held the 811,843,520-byte file with equal digests in
