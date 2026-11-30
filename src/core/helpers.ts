@@ -205,6 +205,8 @@ import {
 	END_TOKEN_NAMES,
 	UTF8_ENCODER,
 	ATTEND_LOCALS,
+	ATTEND_TILE,
+	TILE_LOCALS,
 	CONVOLVE_LOCALS,
 	EXPONENTIAL_LARGEST,
 	EXPONENTIAL_LN2_HIGH,
@@ -6289,6 +6291,240 @@ export function emitAttend(strict: boolean): readonly number[] {
 }
 
 /**
+ * Emits a loop that runs a body once per window position, with the `position` local from 0 to the
+ * `last` local.
+ *
+ * @example
+ * ```ts
+ * emitPositions([]).slice(0, 2) // [0x41, 0], the position's reset
+ * ```
+ */
+export function emitPositions(body: readonly number[]): readonly number[] {
+	const { position, last } = ATTEND_LOCALS
+	return [
+		...emitConstant(0),
+		...emitSet(position),
+		...emitLoop(
+			[...emitGet(position), ...emitGet(last), WASM_OPCODES.i32GtS],
+			[...body, ...emitIncrement(position, 1)],
+		),
+	]
+}
+
+/**
+ * Emits one patch's step of a vision tile: when the tile holds that patch, the `query` and `target`
+ * locals pointed at its query and output rows of the item's head, then the body.
+ *
+ * @param member - The patch's position in the tile, from 0 below `ATTEND_TILE`
+ * @param body - The instructions to run for that patch
+ *
+ * @example
+ * ```ts
+ * emitMember(0, []).at(-1) // 0x0b, the end of the patch's guard
+ * ```
+ */
+export function emitMember(member: number, body: readonly number[]): readonly number[] {
+	const { query, target, projection, dimension } = ATTEND_LOCALS
+	const { size, first, row } = TILE_LOCALS
+	const { i32Add, i32Mul, i32GtS, end } = WASM_OPCODES
+	return [
+		...emitGet(size),
+		...emitConstant(member),
+		i32GtS,
+		WASM_OPCODES.if,
+		WASM_TYPES.empty,
+		...emitGet(first),
+		...emitGet(projection),
+		...emitConstant(member * 4),
+		i32Mul,
+		i32Add,
+		...emitSet(query),
+		...emitGet(row),
+		...emitGet(dimension),
+		...emitConstant(member * 4),
+		i32Mul,
+		i32Add,
+		...emitSet(target),
+		...body,
+		end,
+	]
+}
+
+/**
+ * Emits the body of one vision tile item: one head over every patch of the tile, each patch's
+ * arithmetic in `emitItem`'s order.
+ *
+ * @remarks
+ * An item is a tile of `ATTEND_TILE` patches of the run, counted from the run's first patch, times
+ * the heads plus a head; the run's last tile holds the patches that remain. For each of the tile's
+ * patches, element for element, it takes the
+ * peak of the scaled scores over positions 0 to `past`, zeroes the output row, adds each position's
+ * weight to the mass and its weighted value row to the output row in position order, then divides
+ * the output row by the mass, as `emitItem` does for one patch. The loop nest differs: each position
+ * runs every patch of the tile before the next position, so one key row and one value row serve the
+ * whole tile. Each patch's peak and mass stay in its own local between steps.
+ *
+ * @param strict - If `true`, multiplies and adds separately and calls the arithmetic exponential; if
+ * `false`, uses the relaxed fused form and calls the imported `Math.exp`
+ *
+ * @example
+ * ```ts
+ * emitTileItem(true).length > 0 // true
+ * ```
+ */
+export function emitTileItem(strict: boolean): readonly number[] {
+	const locals = ATTEND_LOCALS
+	const { count, size, first, row, peaks, masses } = TILE_LOCALS
+	const opcodes = WASM_OPCODES
+	const members = Array.from({ length: ATTEND_TILE }, (_, member) => member)
+	return [
+		...emitGet(locals.item),
+		...emitGet(locals.heads),
+		opcodes.i32DivU,
+		...emitSet(locals.token),
+		...emitGet(locals.item),
+		...emitGet(locals.token),
+		...emitGet(locals.heads),
+		opcodes.i32Mul,
+		opcodes.i32Sub,
+		...emitSet(locals.index),
+		...emitGet(locals.index),
+		...emitSet(locals.group),
+		...emitGet(locals.token),
+		...emitConstant(ATTEND_TILE),
+		opcodes.i32Mul,
+		...emitSet(locals.token),
+		...emitGet(count),
+		...emitGet(locals.token),
+		opcodes.i32Sub,
+		...emitSet(size),
+		...emitPointer(locals.queries, locals.projection),
+		...emitSet(first),
+		...emitPointer(locals.output, locals.dimension),
+		...emitSet(row),
+		...emitGroupRow(locals.keys),
+		...emitSet(locals.key),
+		...emitGroupRow(locals.values),
+		...emitSet(locals.value),
+		...emitGet(locals.past),
+		...emitSet(locals.last),
+		...members.flatMap((member) => [
+			opcodes.f32Const,
+			...encodeFloat32(Number.NEGATIVE_INFINITY),
+			...emitSet(peaks + member),
+		]),
+		...emitPositions(
+			members.flatMap((member) =>
+				emitMember(member, [
+					...emitDot(strict),
+					...emitGet(peaks + member),
+					...emitGet(locals.score),
+					opcodes.f32Max,
+					...emitSet(peaks + member),
+				]),
+			),
+		),
+		...members.flatMap((member) =>
+			emitMember(member, [
+				...emitSweep([...emitAddress(locals.target, locals.lane), ...emitZero(), ...emitStore()]),
+				opcodes.f64Const,
+				...encodeFloat64(0),
+				...emitSet(masses + member),
+			]),
+		),
+		...emitPositions(
+			members.flatMap((member) =>
+				emitMember(member, [
+					...emitGet(peaks + member),
+					...emitSet(locals.peak),
+					...emitGet(masses + member),
+					...emitSet(locals.mass),
+					...emitPosition(strict),
+					...emitGet(locals.mass),
+					...emitSet(masses + member),
+				]),
+			),
+		),
+		...members.flatMap((member) =>
+			emitMember(member, [
+				...emitGet(masses + member),
+				opcodes.f32DemoteF64,
+				...emitSimd(WASM_SIMD.splat),
+				...emitSet(locals.splat),
+				...emitSweep([
+					...emitAddress(locals.target, locals.lane),
+					...emitAddress(locals.target, locals.lane),
+					...emitLoad(),
+					...emitGet(locals.splat),
+					...emitSimd(WASM_SIMD.div),
+					...emitStore(),
+				]),
+			]),
+		),
+	]
+}
+
+/**
+ * Emits the whole body of the kernel's `attendTile` function, length-prefixed.
+ *
+ * @remarks
+ * The function runs a vision run: `count` patches from the one whose fused row `queries` addresses,
+ * in tiles of `ATTEND_TILE`, each patch attending every patch at positions 0 to `past`, over items
+ * `[start, end)`, where an item is a tile times the heads plus a head, so a run of
+ * `Math.ceil(count / ATTEND_TILE)` tiles holds that many times the heads in items. Each patch's
+ * output elements take the bits `emitAttend`'s body writes for that patch alone, and each key row
+ * and value row is read once per position for a whole tile, as `emitTileItem` states. `TILE_LOCALS` places its parameters and locals. The head width must be a multiple of 4.
+ *
+ * @param strict - If `true`, multiplies and adds separately and calls the arithmetic exponential; if
+ * `false`, uses the relaxed fused form and calls the imported `Math.exp`
+ *
+ * @example
+ * ```ts
+ * emitAttendTile(true).length > 0 // true
+ * ```
+ */
+export function emitAttendTile(strict: boolean): readonly number[] {
+	const locals = ATTEND_LOCALS
+	const opcodes = WASM_OPCODES
+	const declarations = encodeVector([
+		[14, WASM_TYPES.i32],
+		[3, WASM_TYPES.f32],
+		[2, WASM_TYPES.f64],
+		[2, WASM_TYPES.v128],
+		[2, WASM_TYPES.i32],
+		[ATTEND_TILE, WASM_TYPES.f32],
+		[ATTEND_TILE, WASM_TYPES.f64],
+		[1, WASM_TYPES.i32],
+	])
+	const prologue = [
+		...emitGet(locals.head),
+		...emitConstant(2),
+		opcodes.i32Shl,
+		...emitSet(locals.width),
+		...emitGet(locals.span),
+		...emitConstant(2),
+		opcodes.i32Shl,
+		...emitSet(locals.stride),
+		opcodes.f64Const,
+		...encodeFloat64(1),
+		...emitGet(locals.head),
+		opcodes.f64ConvertI32U,
+		opcodes.f64Sqrt,
+		opcodes.f64Div,
+		opcodes.f32DemoteF64,
+		...emitSet(locals.scale),
+		...emitGet(locals.start),
+		...emitSet(locals.item),
+	]
+	const items = emitLoop(
+		[...emitGet(locals.item), ...emitGet(locals.end), opcodes.i32GeS],
+		[...emitTileItem(strict), ...emitIncrement(locals.item, 1)],
+	)
+	const body = [...declarations, ...prologue, ...items, opcodes.end]
+	return [...encodeUnsigned(body.length), ...body]
+}
+
+/**
  * Emits the exact power of two whose `i32` exponent the given instructions leave on the stack, as
  * an `f64`.
  *
@@ -6950,7 +7186,10 @@ export function emitRecur(): readonly number[] {
  * pairs them. `convolve(rows, window, taps, count, channels, stride, start, end)` and `recur(rows,
  * matrix, output, count, keys, values, head, stride, spacing, start, end)` run a share of a delta
  * block's channels and of its value heads over `buildConvolveArguments`' and `buildRecurArguments`'
- * values, to the bits of `convolveRows` and `recurRows`. The block multiplies, the quantizers, the
+ * values, to the bits of `convolveRows` and `recurRows`. `attendTile(queries, keys, values, output,
+ * past, heads, count, head, projection, span, dimension, start, end)` runs a share of one vision
+ * tile's heads over `buildVisionTileArguments`' values, to the bits `attend` writes over each of the
+ * tile's patches in the same build. The block multiplies, the quantizers, the
  * convolution, and the delta rule hold no relaxed instruction in either build, and the delta rule
  * is one body in both. The strict build uses no relaxed operation and exports its own arithmetic
  * `exponentiate`, which matches `exponentiate` bit for bit, and its `gate` and `convolve` call it.
@@ -7022,6 +7261,7 @@ export function buildKernel(strict: boolean, shared: boolean): Uint8Array<ArrayB
 					...blocks,
 					['convolve', 5, emitConvolve(true)],
 					['recur', 6, emitRecur()],
+					['attendTile', 1, emitAttendTile(true)],
 				]
 			: [
 					['multiply', 0, emitMultiply(false)],
@@ -7030,6 +7270,7 @@ export function buildKernel(strict: boolean, shared: boolean): Uint8Array<ArrayB
 					...blocks,
 					['convolve', 5, emitConvolve(false)],
 					['recur', 6, emitRecur()],
+					['attendTile', 1, emitAttendTile(false)],
 				]
 	const first = strict ? 0 : 1
 	const exports = encodeVector([
@@ -11473,6 +11714,88 @@ export function buildVisionAttendArguments(
 		stride,
 		dimension,
 	]
+}
+
+/**
+ * Builds the `attendTile` export's arguments for a run of a vision pass's patches, every one but the
+ * share, refusing what `buildVisionAttendArguments` refuses and a run past the command's patches
+ * with the `ARGUMENT` code.
+ *
+ * @remarks
+ * The run holds `count` patches from `patch`, each attending every patch of the image, in tiles of
+ * `ATTEND_TILE`. It returns `buildVisionAttendArguments`' values for `patch`, with the seventh, the
+ * ratio of 1, replaced by `count`, as `TILE_LOCALS` places it. The share counts the run's tiles times
+ * `projector.heads` items. A run holds from 1 patch to the last below the command's `patches`.
+ *
+ * @param patch - The run's first patch
+ * @param count - The run's patches
+ *
+ * @example
+ * ```ts
+ * buildVisionTileArguments(visionContext, { patches: 20 }, 16, 4)[6] // 4, the run's patches
+ * ```
+ */
+export function buildVisionTileArguments(
+	context: ExecutorContext | VisionContext,
+	command: VisionAttendCommand,
+	patch: number,
+	count: number,
+): readonly [
+	number,
+	number,
+	number,
+	number,
+	number,
+	number,
+	number,
+	number,
+	number,
+	number,
+	number,
+] {
+	const [queries, keys, values, output, past, heads, , head, projection, span, dimension] =
+		buildVisionAttendArguments(context, command, patch)
+	if (!matchesCount(count, 1) || patch + count > command.patches) {
+		throw new LearnError(
+			`A vision run holds at least 1 patch, the last below the pass's ${command.patches}.`,
+			{ code: 'ARGUMENT', context: { patches: command.patches, patch, count } },
+		)
+	}
+	return [queries, keys, values, output, past, heads, count, head, projection, span, dimension]
+}
+
+/**
+ * Splits a share of a vision pass's items into the runs that cover it: the share's whole patches as
+ * one run, and each patch the share covers in part as a run of its own.
+ *
+ * @remarks
+ * An item is a patch times `heads` plus a head. Each run is its first patch, its patches, and the
+ * share of each patch's heads it covers, in item order; together the runs cover every item of
+ * `[start, end)` once. A run of whole patches covers every head. An empty share has no run.
+ *
+ * @param heads - The heads of one patch
+ * @param start - The share's first item
+ * @param end - The item after the share's last
+ *
+ * @example
+ * ```ts
+ * computeVisionRuns(2, 3, 8) // [[1, 1, 1, 2], [2, 2, 0, 2]]
+ * ```
+ */
+export function computeVisionRuns(
+	heads: number,
+	start: number,
+	end: number,
+): ReadonlyArray<readonly [patch: number, count: number, start: number, end: number]> {
+	if (end <= start) return []
+	const opening = Math.floor(start / heads)
+	const closing = Math.floor(end / heads)
+	if (opening === closing) return [[opening, 1, start - opening * heads, end - opening * heads]]
+	const whole = Math.ceil(start / heads)
+	const before = whole > opening ? [[opening, 1, start - opening * heads, heads] as const] : []
+	const runs = closing > whole ? [[whole, closing - whole, 0, heads] as const] : []
+	const after = end > closing * heads ? [[closing, 1, 0, end - closing * heads] as const] : []
+	return [...before, ...runs, ...after]
 }
 
 /**

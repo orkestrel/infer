@@ -8,7 +8,7 @@ import type {
 	VisionAttendCommand,
 	VisionContext,
 } from '../types.js'
-import { ACTIVATION_FORMATS } from '../constants.js'
+import { ACTIVATION_FORMATS, ATTEND_TILE } from '../constants.js'
 import { LearnError } from '../errors.js'
 import {
 	attendRows,
@@ -19,6 +19,7 @@ import {
 	buildQuantizeArguments,
 	buildRecurArguments,
 	buildVisionAttendArguments,
+	buildVisionTileArguments,
 	checkContext,
 	checkShare,
 	checkVisionCommand,
@@ -27,6 +28,7 @@ import {
 	computeQ5_0Dot,
 	computeQ6_KDot,
 	computeQ8_0Dot,
+	computeVisionRuns,
 	convolveRows,
 	gateRows,
 	multiplyBF16Rows,
@@ -158,7 +160,10 @@ export class Kernel {
 	 *
 	 * @remarks
 	 * A decoder's pass is causal, over its context's query heads; a vision encoder's runs each patch of
-	 * the share against every patch, unmasked, over the projector's heads.
+	 * the share against every patch, unmasked, over the projector's heads, in the runs
+	 * `computeVisionRuns` splits the share into: through the module's `attendTile` export one run at
+	 * a time, in tiles of up to `ATTEND_TILE` patches, or through `attendRows` one patch at a time
+	 * where the context carries no module.
 	 *
 	 * @param command - The attention pass to run
 	 * @param start - The share's first item
@@ -169,12 +174,8 @@ export class Kernel {
 		if ('patches' in command) {
 			const [, , , , , heads] = buildVisionAttendArguments(context, command, 0)
 			checkShare(start, end, command.patches * heads)
-			for (let patch = Math.floor(start / heads); patch * heads < end; patch += 1) {
-				this.#attend(
-					buildVisionAttendArguments(context, command, patch),
-					Math.max(start - patch * heads, 0),
-					Math.min(end - patch * heads, heads),
-				)
+			for (const [patch, count, first, last] of computeVisionRuns(heads, start, end)) {
+				this.#run(command, patch, count, first, last)
 			}
 			return
 		}
@@ -241,6 +242,29 @@ export class Kernel {
 		const { memory, strict } = this.#context
 		if (this.#instance === undefined) attendRows(memory, strict, ...values, start, end)
 		else readExport(this.#instance, 'attend')(...values, start, end)
+	}
+
+	// Runs one vision run over a share of each patch's heads: the module's `attendTile` export over
+	// the run's tiles, or the reference over each of its patches.
+	#run(
+		command: VisionAttendCommand,
+		patch: number,
+		count: number,
+		start: number,
+		end: number,
+	): void {
+		const context = this.#context
+		if (this.#instance !== undefined) {
+			const values = buildVisionTileArguments(context, command, patch, count)
+			// A run's items are its tiles times the heads; a run of whole patches covers every head.
+			const later = (Math.ceil(count / ATTEND_TILE) - 1) * values[5]
+			readExport(this.#instance, 'attendTile')(...values, start, end + later)
+			return
+		}
+		for (const member of Array.from({ length: count }, (_, offset) => patch + offset)) {
+			const values = buildVisionAttendArguments(context, command, member)
+			attendRows(context.memory, context.strict, ...values, start, end)
+		}
 	}
 
 	#instantiate(module: WebAssembly.Module): WebAssembly.Instance {

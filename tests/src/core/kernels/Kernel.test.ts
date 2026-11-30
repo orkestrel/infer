@@ -24,9 +24,11 @@ import {
 	createContext,
 	matchesBits,
 	readRegion,
+	readTilePass,
 	TEST_ARCHITECTURE,
 	TEST_MULTIPLY,
 	TEST_WEIGHTS,
+	TILE_CASES,
 	TINY_HYBRID_ARCHITECTURE,
 } from '../../../setup.js'
 
@@ -266,6 +268,21 @@ describe('Kernel', () => {
 		expect(matchesBits(referenced, expected)).toBe(true)
 		expect(computeRelativeError(expected, actual)).toBeLessThan(1e-5)
 	})
+
+	it.for(TILE_CASES)(
+		"runs a vision pass in tiles through the compiled kernel to the bits of the module's per-patch attend export: $name",
+		async ({ strict, patches, shares }) => {
+			const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+			const options = await createEncoderOptions(buildTinyProjector(projector), 8)
+			onTestFinished(() => options.executor.destroy())
+			const module = requireValue(compileKernel(strict, false), 'the module')
+			const context = { ...options.context, strict }
+			expect(readTilePass(context, module, patches, shares)).toStrictEqual({
+				differing: 0,
+				finite: true,
+			})
+		},
+	)
 
 	it('writes a vision pass share over its own patch heads alone, leaving every other head of the output untouched', async () => {
 		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector

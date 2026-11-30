@@ -277,8 +277,17 @@ import {
 	PASS_LIMITS,
 	plantPassFault,
 } from './setup.js'
+import {
+	buildTinyProjector,
+	countSequence,
+	createEncoderOptions,
+	readTilePass,
+	TILE_CASES,
+	TINY_PROJECTORS,
+} from './setup.js'
 import { computeNormedSpread, computeResidualGap } from './setupBrowser.js'
 import {
+	compileKernel,
 	exponentiate,
 	joinBytes,
 	computeActivationOffset,
@@ -711,6 +720,44 @@ describe('setup model fixtures', () => {
 		const sources = buildLlamaSources(2)
 		expect(sources.size).toBe(3 + 2 * 9)
 		expect(sources.get('blk.1.attn_q.weight')).toBe('model.layers.1.self_attn.q_proj.weight')
+	})
+})
+
+describe('setup tile fixtures', () => {
+	it('counts every start of a byte run, overlapping ones included, and finds an empty run nowhere', () => {
+		expect([
+			countSequence([1, 1, 1, 2], [1, 1]),
+			countSequence([1, 2, 1, 2], [1, 2]),
+			countSequence([1, 2], [2, 3]),
+			countSequence([1, 2], []),
+		]).toStrictEqual([2, 2, 0, 0])
+	})
+
+	it('lists tile cases whose shares run every patch head of their pass once, in order', () => {
+		expect(
+			TILE_CASES.map(({ shares }) =>
+				shares.flatMap(([start, end]) =>
+					Array.from({ length: end - start }, (_, at) => start + at),
+				),
+			),
+		).toStrictEqual(
+			TILE_CASES.map(({ patches }) => Array.from({ length: patches * 2 }, (_, at) => at)),
+		)
+	})
+
+	it('reads a whole tiled pass as bit-equal, and counts the head a share one item short leaves unwritten', async () => {
+		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+		const options = await createEncoderOptions(buildTinyProjector(projector), 8)
+		onTestFinished(() => options.executor.destroy())
+		const module = requireValue(compileKernel(true, false), 'the strict module')
+		expect(readTilePass(options.context, module, 20, [[0, 40]])).toStrictEqual({
+			differing: 0,
+			finite: true,
+		})
+		expect(readTilePass(options.context, module, 20, [[0, 39]])).toStrictEqual({
+			differing: 8,
+			finite: false,
+		})
 	})
 })
 

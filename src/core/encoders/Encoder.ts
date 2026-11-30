@@ -50,7 +50,7 @@ import {
  * one row, the hidden projection with its bias, the GELU, and the output projection with its bias,
  * which writes one row of `projection` values per token in raster order of the token grid. The
  * executor runs the projections and the attention, the attention in the arithmetic `attendRows`
- * states where the context carries no module, and through the module's `attend` export where it
+ * states where the context carries no module, and through the module's `attendTile` export where it
  * carries one; the calling thread runs the rest, in the arithmetic each helper states.
  *
  * Calls run one at a time, in the order they arrive, because they share the memory's activation

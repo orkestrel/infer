@@ -12,6 +12,7 @@ import type {
 	VisionContext,
 } from '../types.js'
 import {
+	ATTEND_TILE,
 	CONTROL_SLOTS,
 	KERNEL_BAND,
 	KERNEL_PROGRAM,
@@ -27,6 +28,7 @@ import {
 	buildMultiplyArguments,
 	buildRecurArguments,
 	buildVisionAttendArguments,
+	buildVisionTileArguments,
 	checkCount,
 	checkIsolation,
 	checkSignal,
@@ -45,7 +47,8 @@ import { Kernel } from '../kernels/Kernel.js'
  * The executor owns its host: `start` starts the host's workers on `KERNEL_PROGRAM` with the context
  * and a control buffer the executor holds, and `destroy` stops them and destroys the host. Each `multiply` hands every
  * worker a share of whole two-row bands of weight rows, each decoder `attend` a share of the items,
- * each vision `attend` a share of one patch's heads, one patch after another, each
+ * each vision `attend` a share of every tile's heads through the `attendTile` export in one
+ * dispatch, a tile holding up to `ATTEND_TILE` patches, each
  * `gate` a share of whole runs of `MEMORY_ALIGNMENT` elements, each `convolve` a share of whole runs
  * of `MEMORY_ALIGNMENT` channels, and each `recur` a share of whole value heads, so each value head
  * runs whole on one worker, then blocks the calling thread
@@ -141,7 +144,8 @@ export class ThreadExecutor implements ExecutorInterface {
 
 	/**
 	 * Runs a decoder's attention pass, one share of query heads and tokens per worker, or a vision
-	 * encoder's, one patch at a time by head, and returns when every share is done.
+	 * encoder's, one share of every tile's heads per worker, a tile holding up to `ATTEND_TILE`
+	 * patches, and returns when every share is done.
 	 *
 	 * @param command - The attention pass to run
 	 */
@@ -152,10 +156,9 @@ export class ThreadExecutor implements ExecutorInterface {
 			const [, , , , , heads] = buildVisionAttendArguments(context, command, 0)
 			if (context.module === undefined) kernel.attend(command, 0, command.patches * heads)
 			else {
-				for (let patch = 0; patch < command.patches; patch += 1) {
-					const values = buildVisionAttendArguments(context, command, patch)
-					this.#dispatch(THREAD_OPCODES.attend, values, heads, 1)
-				}
+				const values = buildVisionTileArguments(context, command, 0, command.patches)
+				const total = Math.ceil(command.patches / ATTEND_TILE) * heads
+				this.#dispatch(THREAD_OPCODES.attendTile, values, total, 1)
 			}
 			return
 		}

@@ -96,6 +96,7 @@ describe('compileKernel', () => {
 				)
 				expect(exports.toSorted()).toStrictEqual([
 					'attend',
+					'attendTile',
 					'convolve',
 					'exponentiate',
 					'gate',

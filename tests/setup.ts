@@ -173,6 +173,9 @@ import {
 	repackQ8_0Run,
 	writeNormedRows,
 	writeUnitRows,
+	buildVisionAttendArguments,
+	computeVisionLayout,
+	readExport,
 } from '@src/core'
 import { collectQuestionKeys } from '@orkestrel/agent'
 import { decodeBase64 } from '@orkestrel/codec'
@@ -6017,6 +6020,99 @@ export function rotateReferenceRows(
 			? Math.fround(a * cosine) - Math.fround(b * sine)
 			: Math.fround(a * sine) + Math.fround(b * cosine)
 	})
+}
+
+/** Describes one tiled vision pass a kernel proof reads: its mode, its patches, and the shares of patch heads it runs. */
+export interface TileCase {
+	readonly name: string
+	readonly strict: boolean
+	readonly patches: number
+	readonly shares: ReadonlyArray<readonly [start: number, end: number]>
+}
+
+/**
+ * Lists the tiled vision passes the kernel proofs read on the narrow tiny projector, 2 heads a
+ * patch and at most 32 patches, in both modes: one tile and a partial one, the same by shares that
+ * open and close inside a patch and inside a tile, two whole tiles, and one patch.
+ */
+export const TILE_CASES: readonly TileCase[] = Object.freeze(
+	[true, false].flatMap((strict) => [
+		{ name: `20 patches whole, strict ${strict}`, strict, patches: 20, shares: [[0, 40] as const] },
+		{
+			name: `20 patches by shares, strict ${strict}`,
+			strict,
+			patches: 20,
+			shares: [[0, 3] as const, [3, 3] as const, [3, 34] as const, [34, 40] as const],
+		},
+		{ name: `32 patches whole, strict ${strict}`, strict, patches: 32, shares: [[0, 64] as const] },
+		{ name: `1 patch whole, strict ${strict}`, strict, patches: 1, shares: [[0, 2] as const] },
+	]),
+)
+
+/** Holds how many output elements of a tiled pass differ in any bit from the per-patch pass, and whether every element is finite. */
+export interface TileResult {
+	readonly differing: number
+	readonly finite: boolean
+}
+
+/**
+ * Reads a tiled vision pass against learn's per-patch one on a vision context's memory: fills the
+ * fused rows of `patches` from `Math.sin(index * 0.7) / 2`, runs the module's `attend` export one
+ * patch at a time over every head, sets every output element to a NaN no kernel writes from finite
+ * rows, runs the shares through a `Kernel` over the module, and counts the output elements whose 32
+ * bits differ.
+ *
+ * @param context - A vision context with no module, whose memory the pass writes
+ * @param module - A kernel module over an unshared memory, of the context's mode
+ * @param patches - The pass's patches
+ * @param shares - The shares of patch heads the kernel runs, in order
+ * @returns The differing count, and whether the tiled pass left every element finite
+ */
+export function readTilePass(
+	context: VisionContext,
+	module: WebAssembly.Module,
+	patches: number,
+	shares: ReadonlyArray<readonly [start: number, end: number]>,
+): TileResult {
+	const { projector, limit, memory } = context
+	const { projected, attended } = computeVisionLayout(projector, limit)
+	const view = new Float32Array(memory.buffer)
+	view.set(
+		Float32Array.from(
+			{ length: patches * 3 * projector.dimension },
+			(_, at) => Math.sin(at * 0.7) / 2,
+		),
+		projected,
+	)
+	const instance = new WebAssembly.Instance(module, { env: { memory, exp: Math.exp } })
+	const attend = readExport(instance, 'attend')
+	for (const patch of Array.from({ length: patches }, (_, at) => at)) {
+		attend(...buildVisionAttendArguments(context, { patches }, patch), 0, projector.heads)
+	}
+	const length = patches * projector.dimension
+	const expected = new Uint32Array(readRegion(memory, attended, length).buffer)
+	new Uint32Array(memory.buffer, attended * 4, length).fill(0x7fc0_0001)
+	const kernel = new Kernel({ ...context, module })
+	for (const [start, end] of shares) kernel.attend({ patches }, start, end)
+	const actual = readRegion(memory, attended, length)
+	const bits = new Uint32Array(actual.buffer)
+	return {
+		differing: expected.filter((word, at) => word !== bits[at]).length,
+		finite: actual.every(Number.isFinite),
+	}
+}
+
+/**
+ * Counts the positions of a byte list where a sequence of bytes starts, overlapping runs included.
+ *
+ * @param bytes - The list searched
+ * @param sequence - The run of bytes to find; an empty run is found nowhere
+ * @returns The number of positions
+ */
+export function countSequence(bytes: readonly number[], sequence: readonly number[]): number {
+	if (sequence.length === 0) return 0
+	return bytes.filter((_, at) => sequence.every((byte, offset) => bytes[at + offset] === byte))
+		.length
 }
 
 /**

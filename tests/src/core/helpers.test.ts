@@ -467,6 +467,14 @@ import {
 	decodeImage,
 	encodeImages,
 	findImageChatTokens,
+	ATTEND_TILE,
+	buildVisionTileArguments,
+	computeVisionRuns,
+	emitAttend,
+	emitAttendTile,
+	emitMember,
+	emitPositions,
+	emitTileItem,
 } from '@src/core'
 import type { JudgeRequest } from '@orkestrel/agent'
 import { isJudgeError } from '@orkestrel/agent'
@@ -613,6 +621,7 @@ import {
 	IMAGE_CHAT_PROJECTOR,
 	buildPNGFile,
 	buildStoredZlib,
+	countSequence,
 } from '../../setup.js'
 import { seededRandom } from '@orkestrel/contract'
 import {
@@ -8545,6 +8554,194 @@ describe('buildVisionAttendArguments', () => {
 			'ARGUMENT',
 			'ARGUMENT',
 			'ARGUMENT',
+		])
+	})
+})
+
+describe('buildVisionTileArguments', () => {
+	it("returns the run's first fused row and output row, the pass over every patch, and the run's patches in place of the ratio", () => {
+		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+		const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
+		const context = { memory, strict: true, projector, limit: 8 }
+		// At a limit of 8, the narrow projector places 32 patches: its fused rows start at element
+		// 1408 and its output rows at element 2944, a fused row 48 elements and an output row 16.
+		expect(buildVisionTileArguments(context, { patches: 20 }, 16, 4)).toStrictEqual([
+			4 * (1408 + 16 * 48),
+			4 * (1408 + 16),
+			4 * (1408 + 32),
+			4 * (2944 + 16 * 16),
+			19,
+			2,
+			4,
+			8,
+			48,
+			48,
+			16,
+		])
+		expect(buildVisionTileArguments(context, { patches: 32 }, 0, 32)[6]).toBe(32)
+		expect(buildVisionTileArguments(context, { patches: 1 }, 0, 1)[4]).toBe(0)
+	})
+
+	it("refuses an empty or fractional run, one past the pass's patches, and what the patch's own arguments refuse, with ARGUMENT", () => {
+		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+		const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
+		const context = { memory, strict: true, projector, limit: 8 }
+		const decoder = createContext({ architecture: TEST_ARCHITECTURE, limit: 4, compiled: false })
+		const refusals = [
+			captureError(() => buildVisionTileArguments(context, { patches: 20 }, 0, 0)),
+			captureError(() => buildVisionTileArguments(context, { patches: 20 }, 0, 1.5)),
+			captureError(() => buildVisionTileArguments(context, { patches: 20 }, 0, 21)),
+			captureError(() => buildVisionTileArguments(context, { patches: 20 }, 16, 5)),
+			captureError(() => buildVisionTileArguments(context, { patches: 20 }, 20, 1)),
+			captureError(() => buildVisionTileArguments(context, { patches: 33 }, 0, 16)),
+			captureError(() => buildVisionTileArguments(decoder, { patches: 4 }, 0, 4)),
+		]
+		expect(refusals).toMatchObject(refusals.map(() => ({ code: 'ARGUMENT' })))
+		expect(String(refusals[3])).toContain('at least 1 patch, the last below the pass')
+	})
+})
+
+describe('computeVisionRuns', () => {
+	it("joins a share's whole patches into one run and runs each patch it covers in part alone", () => {
+		expect(computeVisionRuns(2, 0, 40)).toStrictEqual([[0, 20, 0, 2]])
+		expect(computeVisionRuns(2, 0, 64)).toStrictEqual([[0, 32, 0, 2]])
+		expect(computeVisionRuns(2, 3, 35)).toStrictEqual([
+			[1, 1, 1, 2],
+			[2, 15, 0, 2],
+			[17, 1, 0, 1],
+		])
+		expect(computeVisionRuns(2, 0, 3)).toStrictEqual([
+			[0, 1, 0, 2],
+			[1, 1, 0, 1],
+		])
+		expect(computeVisionRuns(12, 5, 7)).toStrictEqual([[0, 1, 5, 7]])
+		expect(computeVisionRuns(2, 3, 3)).toStrictEqual([])
+	})
+
+	it('runs every item of a share once, in item order', () => {
+		const shares = [
+			[2, 0, 40],
+			[2, 3, 34],
+			[12, 5, 7],
+			[12, 7, 400],
+			[1, 0, 33],
+			[3, 1, 98],
+		] as const
+		expect(
+			shares.map(([heads, start, end]) =>
+				computeVisionRuns(heads, start, end).flatMap(([patch, count, first, last]) =>
+					Array.from({ length: count }, (_, member) => patch + member).flatMap((member) =>
+						Array.from({ length: last - first }, (_, head) => member * heads + first + head),
+					),
+				),
+			),
+		).toStrictEqual(
+			shares.map(([, start, end]) => Array.from({ length: end - start }, (_, at) => start + at)),
+		)
+	})
+})
+
+describe('emitPositions', () => {
+	it('emits a loop over the window from position 0 to the last', () => {
+		expect(emitPositions([0x01])).toStrictEqual([
+			0x41, 0, 0x21, 19, 0x02, 0x40, 0x03, 0x40, 0x20, 19, 0x20, 18, 0x4a, 0x0d, 1, 0x01, 0x20, 19,
+			0x41, 1, 0x6a, 0x21, 19, 0x0c, 0, 0x0b, 0x0b,
+		])
+	})
+})
+
+describe('emitMember', () => {
+	it("guards a patch's step on the tile's size and points the query and target at its rows", () => {
+		expect(emitMember(2, [0x01])).toStrictEqual([
+			0x20, 68, 0x41, 2, 0x4a, 0x04, 0x40, 0x20, 34, 0x20, 8, 0x41, 8, 0x6c, 0x6a, 0x21, 17, 0x20,
+			35, 0x20, 10, 0x41, 8, 0x6c, 0x6a, 0x21, 24, 0x01, 0x0b,
+		])
+	})
+})
+
+describe('emitTileItem', () => {
+	it("guards each of the tile's patches in each of its four phases, and reads the window's end from the past", () => {
+		const body = emitTileItem(true)
+		expect(
+			Array.from({ length: ATTEND_TILE }, (_, member) =>
+				countSequence(body, [0x20, 68, 0x41, member, 0x4a, 0x04, 0x40]),
+			),
+		).toStrictEqual(Array.from({ length: ATTEND_TILE }, () => 4))
+		expect(countSequence(body, [0x20, 4, 0x21, 18])).toBe(1)
+	})
+
+	it('calls the arithmetic exponential once per patch with no relaxed instruction in the strict mode, and the imported one in the fast mode', () => {
+		const strict = emitTileItem(true)
+		const fast = emitTileItem(false)
+		expect(countSequence(strict, [0x10, 2])).toBe(ATTEND_TILE)
+		expect(countSequence(strict, [0xfd, 0x85, 0x02])).toBe(0)
+		expect(countSequence(fast, [0x10, 0])).toBe(ATTEND_TILE)
+		expect(countSequence(fast, [0xfd, 0x85, 0x02])).toBeGreaterThan(0)
+	})
+})
+
+describe('emitAttendTile', () => {
+	it("declares attend's locals, then two i32 locals, ATTEND_TILE f32 peaks, ATTEND_TILE f64 masses, and the tile's size", () => {
+		expect(
+			[true, false].map((strict) =>
+				countSequence(
+					emitAttendTile(strict),
+					[8, 14, 0x7f, 3, 0x7d, 2, 0x7c, 2, 0x7b, 2, 0x7f, 16, 0x7d, 16, 0x7c, 1, 0x7f],
+				),
+			),
+		).toStrictEqual([1, 1])
+	})
+
+	it("joins the kernel module as its attendTile export, leaving the attend body's bytes in place", () => {
+		const modules = [true, false].map((strict) => [...buildKernel(strict, false)])
+		expect(
+			[true, false].map((strict, index) => [
+				countSequence(requireValue(modules[index], 'a module'), emitAttend(strict)),
+				countSequence(requireValue(modules[index], 'a module'), emitAttendTile(strict)),
+			]),
+		).toStrictEqual([
+			[1, 1],
+			[1, 1],
+		])
+		expect(
+			[true, false].map((strict) =>
+				WebAssembly.Module.exports(new WebAssembly.Module(buildKernel(strict, false))).map(
+					(entry) => entry.name,
+				),
+			),
+		).toStrictEqual([
+			[
+				'multiply',
+				'attend',
+				'exponentiate',
+				'gate',
+				'multiplyBF16',
+				'multiplyQ5_0',
+				'multiplyQ8_0',
+				'multiplyQ4_K',
+				'multiplyQ6_K',
+				'quantizeQ8_0',
+				'quantizeQ8_K',
+				'convolve',
+				'recur',
+				'attendTile',
+			],
+			[
+				'multiply',
+				'attend',
+				'gate',
+				'multiplyBF16',
+				'multiplyQ5_0',
+				'multiplyQ8_0',
+				'multiplyQ4_K',
+				'multiplyQ6_K',
+				'quantizeQ8_0',
+				'quantizeQ8_K',
+				'convolve',
+				'recur',
+				'attendTile',
+				'exponentiate',
+			],
 		])
 	})
 })

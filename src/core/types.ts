@@ -1337,8 +1337,8 @@ export interface AttendCommand {
  * @remarks
  * The pass reads the block's fused query, key, and value rows, one row per patch from
  * `VisionLayout.projected`, and writes each patch's output row from `VisionLayout.attended`. Its
- * items are a patch times the heads plus a head. A thread executor dispatches one patch's heads at a
- * time.
+ * items are a patch times the heads plus a head. A thread executor dispatches every tile's heads at
+ * once, a tile holding up to `ATTEND_TILE` patches.
  *
  * @example
  * ```ts

@@ -2823,6 +2823,52 @@ export const ATTEND_LOCALS = Object.freeze({
 } as const)
 
 /**
+ * Holds the most patches one tile of a vision attention pass holds.
+ *
+ * @remarks
+ * The kernel's `attendTile` export runs one head of a tile's patches together, so each key row and
+ * value row it reads from memory serves every patch of the tile while the row sits in the cache. At
+ * a head width of 64, a head's 16 query rows and 16 output rows take 8 KiB, which a 32 KiB
+ * first-level data cache holds beside one key row and one value row.
+ *
+ * @example
+ * ```ts
+ * ATTEND_TILE // 16
+ * ```
+ */
+export const ATTEND_TILE = 16
+
+/**
+ * Maps each parameter and local of the kernel's `attendTile` function that differs from `attend`'s
+ * to its local index.
+ *
+ * @remarks
+ * `attendTile` takes `attend`'s parameters in `attend`'s order, except its seventh, `count`, which
+ * holds the run's patches, where `attend` holds `ratio`: a vision pass reads one key-value group per
+ * head. It declares `attend`'s locals in `attend`'s order, so every other index is the one
+ * `ATTEND_LOCALS` names, and the steps `emitDot` and `emitPosition` emit run in it unchanged; its
+ * `token` local holds the item's tile's first patch in the run. Two `i32` locals follow: `first`,
+ * the byte address of the item's head in the tile's first query row, and `row`, the same in its
+ * first output row. Then `ATTEND_TILE` `f32` locals from `peaks`, each patch's peak score, and
+ * `ATTEND_TILE` `f64` locals from `masses`, each patch's softmax mass; a patch's local adds its
+ * position in the tile to the first index. Last, the `i32` local `size` holds the run's patches from
+ * the tile's first, so a patch at a position below it belongs to the tile.
+ *
+ * @example
+ * ```ts
+ * TILE_LOCALS.masses + 3 // 55, the mass of the tile's fourth patch
+ * ```
+ */
+export const TILE_LOCALS = Object.freeze({
+	count: 6,
+	first: 34,
+	row: 35,
+	peaks: 36,
+	masses: 52,
+	size: 68,
+} as const)
+
+/**
  * Maps each parameter and local of the kernel's `gate` function to its local index.
  *
  * @remarks
@@ -3152,7 +3198,8 @@ export const CONTROL_SLOTS = Object.freeze({
  * share. `multiplyQ5_0`, `multiplyQ8_0`, `multiplyQ4_K`, `multiplyQ6_K`, and `multiplyBF16` each run
  * the export of the same name, which multiplies weights of the format the name ends with, so the
  * opcode alone selects the export and no argument slot carries a format. `attend` runs the `attend`
- * export, `gate` runs the `gate` export, `convolve` runs the `convolve` export over a share of a
+ * export, `attendTile` runs the `attendTile` export over a share of a vision run's tile heads, `gate`
+ * runs the `gate` export, `convolve` runs the `convolve` export over a share of a
  * delta block's channels, `recur` runs the `recur` export over a share of its value heads, and
  * `stop` ends the worker's command loop.
  *
@@ -3173,6 +3220,7 @@ export const THREAD_OPCODES = Object.freeze({
 	multiplyBF16: 9,
 	convolve: 10,
 	recur: 11,
+	attendTile: 12,
 } as const)
 
 /**
