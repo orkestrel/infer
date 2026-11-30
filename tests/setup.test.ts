@@ -187,6 +187,15 @@ import {
 	matchesConcurrentMembers,
 	matchesSharedLease,
 	traceCall,
+	computeActivationBytes,
+	computeHybridMemory,
+	computeHybridRegions,
+	createKeepingSampler,
+	HYBRID_MEMORY_DIGEST,
+	matchesCacheBits,
+	FORWARD_RUN_TAIL,
+	matchesForwardRun,
+	readForwardRun,
 } from './setup.js'
 import type { LeaseEvent } from './setup.js'
 import type { AttendCommand, GateCommand, MultiplyCommand } from '@src/core'
@@ -290,6 +299,7 @@ import {
 	digestBytes,
 	KERNEL_PROGRAM,
 	KernelForward,
+	MEMORY_ALIGNMENT,
 	MemorySource,
 	readArchitecture,
 	readCheckpoint,
@@ -2619,5 +2629,99 @@ describe('setup lease tracing', () => {
 			true,
 			false,
 		])
+	})
+})
+
+describe('setup context fixtures', () => {
+	it('records a shift with the rows it drops, and delegates it to the real forward', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		onTestFinished(() => options.executor.destroy())
+		const recording = createRecordingForward(new KernelForward(options))
+		await recording.forward.predict({
+			sequence: [72, 101, 108, 108, 111, 33],
+			past: 0,
+			check: () => undefined,
+		})
+		await recording.forward.shift?.({ keep: 1, discard: 2, rows: 6 })
+		const cache = await recording.forward.save?.({ rows: 4 })
+		expect(recording.commands.calls).toStrictEqual([
+			['predict', 0],
+			['shift', 2],
+			['save', 4],
+		])
+		expect(cache?.rows).toBe(4)
+	})
+
+	it('reads the whole region computeHybridMemory reads with no chunk, and a caches digest that a flipped delta weight moves', async () => {
+		const hybrid = buildTinyHybridBase()
+		const regions = await computeHybridRegions(hybrid)
+		const flipped = await computeHybridRegions(flipTensorBit(hybrid, 'blk.1.ssm_a', 0))
+		expect(regions.memory).toBe(await computeHybridMemory(hybrid))
+		expect(regions.memory).toBe(HYBRID_MEMORY_DIGEST)
+		expect(regions.cache).toMatch(/^[0-9a-f]{64}$/)
+		expect(regions.cache).not.toBe(regions.memory)
+		expect(flipped.cache).not.toBe(regions.cache)
+	})
+
+	it('counts the activation and quantized bytes of a layout of each row count, rising with the rows', () => {
+		// The tiny decoder writes 176 elements a row: 32 projected, 16 attended, 16 residual, 16 normed,
+		// 48 gate and up, 24 product, and 24 quantized; and 264 logits; each region end aligned to 16.
+		const counts = [1, 5, 12, 24].map((rows) => computeActivationBytes(TINY_ARCHITECTURE, rows))
+		const floors = [1, 5, 12, 24].map((rows) => 4 * (176 * rows + 264))
+		expect(counts.every((count, index) => count >= (floors[index] ?? 0))).toBe(true)
+		expect(
+			counts.every((count, index) => count < (floors[index] ?? 0) + 8 * MEMORY_ALIGNMENT),
+		).toBe(true)
+		expect(counts.toSorted((one, two) => one - two)).toStrictEqual(counts)
+		expect(new Set(counts).size).toBe(counts.length)
+	})
+
+	it('matches two copies of one cache bit for bit, and refuses one whose single value row lost one bit', async () => {
+		const options = await createBackboneOptions(buildTinyHybridBase(), TINY_HYBRID_LIMIT)
+		onTestFinished(() => options.executor.destroy())
+		const forward = new KernelForward(options)
+		await forward.predict({ sequence: [72, 101, 108], past: 0, check: () => undefined })
+		const one = await forward.save({ rows: 3 })
+		const two = await forward.save({ rows: 3 })
+		const values = requireValue(two.values[0], "the attention block's value rows")
+		const changed = values.slice()
+		const bits = new Uint32Array(changed.buffer)
+		bits[0] = (bits[0] ?? 0) ^ 1
+		const shorter = await forward.save({ rows: 2 })
+		expect(matchesCacheBits(one, two)).toBe(true)
+		expect(matchesCacheBits(one, { ...two, values: [changed] })).toBe(false)
+		expect(matchesCacheBits(one, shorter)).toBe(false)
+	})
+
+	it('reads a cold predict, its cache, a continued predict, a prefill, and a round from one forward, and matches a second forward’s reading bit for bit, which a moved token misses', async () => {
+		const base = buildTinyHybridBase()
+		const sequence = [72, 101, 108, 108, 111]
+		const runs = await Promise.all(
+			[sequence, sequence, [72, 101, 108, 108, 112]].map(async (tokens) => {
+				const options = await createRoundOptions(base, TINY_HYBRID_LIMIT)
+				onTestFinished(() => options.executor.destroy())
+				return readForwardRun(new KernelForward(options), tokens)
+			}),
+		)
+		const one = requireValue(runs[0], 'the first reading')
+		const two = requireValue(runs[1], 'the second reading')
+		const moved = requireValue(runs[2], 'the moved reading')
+		const cold = await predictCold(base, [...sequence, ...FORWARD_RUN_TAIL], TINY_HYBRID_LIMIT)
+		expect(matchesBits(one.tail, cold)).toBe(true)
+		expect([one.opening.states.length, one.round.logits.length, one.cache.rows]).toStrictEqual([
+			5, 2, 5,
+		])
+		expect(matchesForwardRun(one, two)).toBe(true)
+		expect(matchesForwardRun(one, moved)).toBe(false)
+	})
+
+	it('records a copy of each draw’s logits and draws the highest one', () => {
+		const keeping = createKeepingSampler()
+		const scores = Float32Array.of(0.5, 2, 1)
+		const token = keeping.sampler.sample(scores, [3])
+		scores[1] = 0
+		expect(token).toBe(1)
+		expect(keeping.logits.calls.map(([logits]) => Array.from(logits))).toStrictEqual([[0.5, 2, 1]])
+		expect(keeping.histories.calls).toStrictEqual([[[3], [3]]])
 	})
 })

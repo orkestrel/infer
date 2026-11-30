@@ -20,14 +20,19 @@ import type {
 	RoundResult,
 	SaveCommand,
 	SequenceEntry,
+	ShiftCommand,
 	WeightLayout,
 } from '../types.js'
+import { ARCHITECTURE_FAMILIES } from '../constants.js'
 import { LearnError } from '../errors.js'
 import {
 	buildRunCommands,
+	checkCount,
 	checkDestroyed,
 	computeMemoryLayout,
+	computeRotaryAxes,
 	computeRotaryPositions,
+	computeRotaryTable,
 	computeRoundLayout,
 	computeRowScale,
 	copyDeltaState,
@@ -69,7 +74,18 @@ import { DeltaMixer } from '../mixers/DeltaMixer.js'
  * projects the last row as `predict` does. `restore` writes a round's copy back and reruns every
  * block's state over the kept rows it names. `save` copies each attention block's first `rows` key
  * and value rows, and every delta block's window and matrices, out of the kernel memory, and `load`
- * writes such a copy back, so the blocks hold what they held at the `save`.
+ * writes such a copy back, so the blocks hold what they held at the `save`. `shift`, on a base of
+ * attention blocks alone, moves each attention block's key and value rows after the dropped run down
+ * over it and turns each moved key back by the dropped count: each rotary pair turns by the angle
+ * `computeRotaryTable` holds for that count, in double precision, stored in single precision, and a
+ * pair of the fourth axis does not turn. It refuses a base with delta blocks with the `UNSUPPORTED`
+ * code.
+ *
+ * The options' `chunk` runs a `predict`, a `prefill`, and the rows before a round's checked ones in
+ * passes of at most `chunk` rows, each through every block before the next pass starts, as
+ * `KernelForwardOptions` states; `prefill` copies each pass's final-normalized states out before the
+ * next pass reuses the activation rows. The constructor refuses a `chunk` that is no positive
+ * integer with the `ARGUMENT` code.
  *
  * Before each block after the first, a forward yields to the host and calls its command's `check`,
  * so a throw there rejects the command at that block; no check follows the last block's. The forward
@@ -96,19 +112,30 @@ export class KernelForward implements ForwardInterface {
 	readonly #round: RoundLayout
 	readonly #mixers: ReadonlyMap<BlockMixer, MixerInterface>
 	readonly #view: Float32Array
+	readonly #chunk: number | undefined
+	readonly #rotary: Float64Array
+	readonly #axes: readonly number[]
 	#destroyed = false
 
 	/**
 	 * Creates the CPU half of the forward seam over a started executor's context and a base's weights.
 	 *
+	 * @remarks
+	 * Thrown with the `ARGUMENT` code for a `chunk` that is no positive integer.
+	 *
 	 * @param options - The context the executor started on, where the base's weights sit in its
-	 * memory, and the started executor, which the backbone owns
+	 * memory, the started executor, which the backbone owns, and the most rows one pass runs. Default
+	 * chunk: none, so each forward runs its rows in one pass
 	 */
 	constructor(options: KernelForwardOptions) {
-		const { context, weights, executor } = options
+		const { context, weights, executor, chunk } = options
+		if (chunk !== undefined) checkCount(chunk, 'A forward', 'chunk')
 		this.#context = context
 		this.#executor = executor
 		this.#weights = weights
+		this.#chunk = chunk
+		this.#rotary = computeRotaryTable(context.architecture, context.limit)
+		this.#axes = computeRotaryAxes(context.architecture)
 		this.#layout = computeMemoryLayout(context.architecture, context.limit)
 		this.#round = computeRoundLayout(context.architecture, weights.length)
 		const mixers = new Set(weights.blocks.map((block) => block.mixer))
@@ -132,7 +159,7 @@ export class KernelForward implements ForwardInterface {
 	async embed(command: EmbedCommand): Promise<Float32Array<ArrayBuffer>> {
 		checkDestroyed(this.#destroyed, 'The forward')
 		const { tokens, depth, check } = command
-		await this.#forward(tokens, 0, tokens.length, depth, check, false)
+		await this.#pass(tokens, 0, tokens.length, depth, check, false)
 		return this.#pool(tokens.length)
 	}
 
@@ -145,9 +172,8 @@ export class KernelForward implements ForwardInterface {
 	async predict(command: PredictCommand): Promise<Float32Array<ArrayBuffer>> {
 		checkDestroyed(this.#destroyed, 'The forward')
 		const { sequence, past, check } = command
-		const rows = countSequenceRows(sequence)
-		await this.#forward(sequence, past, rows, this.#context.architecture.layers, check, false)
-		return this.#project(rows - past)
+		const [count] = await this.#forward(sequence, past, countSequenceRows(sequence), check, false)
+		return this.#project(count)
 	}
 
 	/**
@@ -168,13 +194,13 @@ export class KernelForward implements ForwardInterface {
 		const { architecture, memory } = this.#context
 		const rows = countSequenceRows(sequence)
 		const mark = rows - count
-		if (past < mark) await this.#forward(sequence, past, mark, architecture.layers, check, false)
+		if (past < mark) await this.#forward(sequence, past, mark, check, false)
 		const hybrid = this.#mixers.has('delta')
 		// A round from row 0 clears every block before its forward, so the blocks hold another
 		// sequence's state there: it copies none, and a later rewind into it runs cold.
 		const state =
 			hybrid && mark > 0 ? copyDeltaState(memory, architecture, this.#layout, mark) : undefined
-		await this.#forward(sequence, mark, rows, architecture.layers, check, hybrid)
+		await this.#pass(sequence, mark, rows, architecture.layers, check, hybrid)
 		return { ...this.#gather(count), ...(state === undefined ? {} : { state }) }
 	}
 
@@ -194,15 +220,8 @@ export class KernelForward implements ForwardInterface {
 	async prefill(command: PredictCommand): Promise<PrefillResult> {
 		checkDestroyed(this.#destroyed, 'The forward')
 		const { sequence, past, check } = command
-		const { dimension, layers } = this.#context.architecture
 		const rows = countSequenceRows(sequence)
-		const count = rows - past
-		await this.#forward(sequence, past, rows, layers, check, false)
-		const normed = this.#layout.activations + this.#layout.normed
-		this.#normalize(this.#weights.norm, 0, count)
-		const states = Array.from({ length: count }, (_, row) =>
-			this.#view.slice(normed + row * dimension, normed + (row + 1) * dimension),
-		)
+		const [count, states] = await this.#forward(sequence, past, rows, check, true)
 		return { states, logits: this.#project(count) }
 	}
 
@@ -277,6 +296,49 @@ export class KernelForward implements ForwardInterface {
 		}
 	}
 
+	/**
+	 * Drops a run of cache rows after the kept ones and moves the later rows down, turning their keys
+	 * back by the dropped count.
+	 *
+	 * @remarks
+	 * Rejects with the `UNSUPPORTED` code on a base with delta blocks, whose state cannot drop a row.
+	 *
+	 * @param command - The kept rows, the dropped rows, and the rows the blocks hold
+	 *
+	 * @example
+	 * ```ts
+	 * await forward.shift({ keep: 4, discard: 62, rows: 127 }) // the blocks then hold 65 rows
+	 * ```
+	 */
+	async shift(command: ShiftCommand): Promise<void> {
+		checkDestroyed(this.#destroyed, 'The forward')
+		if (this.#mixers.has('delta')) {
+			throw new LearnError(
+				"A forward over delta blocks drops no cache row, since a delta block's state cannot return to an earlier row; run the cut sequence again from row 0.",
+				{ code: 'UNSUPPORTED' },
+			)
+		}
+		const { keep, discard, rows } = command
+		const { groups, head } = this.#context.architecture
+		const span = groups * head
+		const view = this.#view
+		for (const block of this.#attention()) {
+			view.copyWithin(
+				block.keys + keep * span,
+				block.keys + (keep + discard) * span,
+				block.keys + rows * span,
+			)
+			view.copyWithin(
+				block.values + keep * span,
+				block.values + (keep + discard) * span,
+				block.values + rows * span,
+			)
+			for (let row = keep; row < rows - discard; row += 1) {
+				this.#turn(block.keys + row * span, discard)
+			}
+		}
+	}
+
 	/** Marks the forward destroyed, so every later command rejects; a second call does nothing. */
 	async destroy(): Promise<void> {
 		this.#destroyed = true
@@ -287,9 +349,70 @@ export class KernelForward implements ForwardInterface {
 		return this.#layout.blocks.flatMap((block) => (block.mixer === 'attention' ? [block] : []))
 	}
 
-	// Runs rows `from` to before `to` of a sequence through `depth` blocks, yielding and checking
-	// between blocks; a forward from position 0 clears each block before it runs.
+	// Runs rows `from` to before `to` of a sequence through every block in passes of at most the
+	// options' `chunk` rows, yielding and checking before each pass after the first, and returns the
+	// last pass's row count, with each row's final state when `states` is `true`.
 	async #forward(
+		sequence: readonly SequenceEntry[],
+		from: number,
+		to: number,
+		check: () => void,
+		states: boolean,
+	): Promise<readonly [count: number, states: readonly Float32Array[]]> {
+		const size = this.#chunk ?? to - from
+		const starts = Array.from(
+			{ length: Math.ceil((to - from) / size) },
+			(_, index) => from + index * size,
+		)
+		const passes: Array<readonly Float32Array[]> = []
+		for (const start of starts) {
+			if (start > from) {
+				await yieldTurn()
+				check()
+			}
+			const end = Math.min(to, start + size)
+			await this.#pass(sequence, start, end, this.#context.architecture.layers, check, false)
+			passes.push(states ? this.#states(end - start) : [])
+		}
+		return [to - (starts.at(-1) ?? from), passes.flat()]
+	}
+
+	// Final-normalizes the first `count` residual rows into the normed rows and returns a copy of each.
+	#states(count: number): readonly Float32Array[] {
+		const { dimension } = this.#context.architecture
+		const normed = this.#layout.activations + this.#layout.normed
+		this.#normalize(this.#weights.norm, 0, count)
+		return Array.from({ length: count }, (_, row) =>
+			this.#view.slice(normed + row * dimension, normed + (row + 1) * dimension),
+		)
+	}
+
+	// Turns the rotary elements of each key head of one cache row back by `count` positions, each pair
+	// by the angle the rotary table holds for that count, and a pair of the fourth axis not at all.
+	#turn(offset: number, count: number): void {
+		const { family, groups, head, rotary } = this.#context.architecture
+		const { interleaved } = ARCHITECTURE_FAMILIES[family]
+		const half = rotary / 2
+		const view = this.#view
+		const table = this.#rotary
+		for (let index = 0; index < groups * half; index += 1) {
+			const pair = index % half
+			const value = (this.#axes[pair] ?? 3) === 3 ? 0 : count
+			const angle = 2 * (value * half + pair)
+			const cosine = table[angle] ?? 0
+			const sine = table[angle + 1] ?? 0
+			const start = offset + Math.floor(index / half) * head + (interleaved ? 2 * pair : pair)
+			const partner = interleaved ? start + 1 : start + half
+			const first = view[start] ?? 0
+			const second = view[partner] ?? 0
+			view[start] = first * cosine + second * sine
+			view[partner] = second * cosine - first * sine
+		}
+	}
+
+	// Runs rows `from` to before `to` of a sequence through `depth` blocks in one pass, yielding and
+	// checking between blocks; a pass from position 0 clears each block before it runs.
+	async #pass(
 		sequence: readonly SequenceEntry[],
 		from: number,
 		to: number,

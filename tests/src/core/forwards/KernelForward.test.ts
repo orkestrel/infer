@@ -1,10 +1,11 @@
-import { createRecorder, requireValue } from '@orkestrel/test'
-import { Backbone, KernelForward } from '@src/core'
+import { captureError, createRecorder, requireValue } from '@orkestrel/test'
+import { Backbone, isLearnError, KernelForward } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildTinyBase,
 	buildTinyHybridBase,
 	buildTinyWeights,
+	computeHybridRegions,
 	computeReferenceFeature,
 	computeReferenceLogits,
 	computeRelativeError,
@@ -12,8 +13,11 @@ import {
 	createRecordingExecutor,
 	createRecordingForward,
 	createRoundOptions,
+	HYBRID_MEMORY_DIGEST,
 	matchesBits,
+	matchesForwardRun,
 	predictCold,
+	readForwardRun,
 	TINY_ARCHITECTURE,
 	TINY_HYBRID_LIMIT,
 } from '../../../setup.js'
@@ -22,12 +26,151 @@ const BASE = buildTinyBase()
 const HYBRID = buildTinyHybridBase()
 const WEIGHTS = buildTinyWeights()
 const TOKENS: readonly number[] = [263, 0, 5, 200, 33, 17, 90]
+const CHUNKED: readonly number[] = [263, 0, 5, 200, 33, 17, 90, 1, 2, 3, 4, 5]
 const FAMILIES: ReadonlyArray<readonly [base: Uint8Array<ArrayBuffer>, limit: number]> = [
 	[BASE, 16],
 	[HYBRID, TINY_HYBRID_LIMIT],
 ]
 
 describe('KernelForward', () => {
+	describe('chunk', () => {
+		// Row 2 of s2-context's outcomes: 12 rows split as 1 row a pass, 5, 5, and 2, and 7 and 5.
+		// Read at 1,457 ms alone (s2-context ticket 6).
+		it(
+			'runs a predict, its continuation, a prefill, and the rows before a round in passes of 1, 5, or 7 rows to the one-pass cache, states, and logits, bit for bit, on both families',
+			{
+				timeout: 15_000,
+			},
+			async () => {
+				const readings = await Promise.all(
+					FAMILIES.map(async ([base, limit]) => {
+						const whole = await createRoundOptions(base, limit)
+						onTestFinished(() => whole.executor.destroy())
+						const reference = await readForwardRun(new KernelForward(whole), CHUNKED)
+						return Promise.all(
+							[1, 5, 7].map(async (chunk) => {
+								const options = await createRoundOptions(base, limit)
+								onTestFinished(() => options.executor.destroy())
+								const run = await readForwardRun(new KernelForward({ ...options, chunk }), CHUNKED)
+								return matchesForwardRun(run, reference)
+							}),
+						)
+					}),
+				)
+				expect(readings).toStrictEqual([
+					[true, true, true],
+					[true, true, true],
+				])
+			},
+		)
+
+		// Row 2's gate on `HYBRID_MEMORY_DIGEST`: a pass reuses the activation rows from row 0.
+		it('reads the hybrid memory digest unchanged in passes that hold each sequence whole, and the caches unchanged in passes of 1, 5, and 7 rows, whose reused activation rows move the whole region', async () => {
+			const whole = await computeHybridRegions(HYBRID)
+			const wide = await computeHybridRegions(HYBRID, undefined, TINY_HYBRID_LIMIT)
+			const chunked = await Promise.all(
+				[1, 5, 7].map((chunk) => computeHybridRegions(HYBRID, undefined, chunk)),
+			)
+			expect(whole.memory).toBe(HYBRID_MEMORY_DIGEST)
+			expect(wide).toStrictEqual(whole)
+			expect(chunked.map((regions) => regions.cache)).toStrictEqual([
+				whole.cache,
+				whole.cache,
+				whole.cache,
+			])
+			expect(chunked.map((regions) => regions.memory === HYBRID_MEMORY_DIGEST)).toStrictEqual([
+				false,
+				false,
+				false,
+			])
+		})
+
+		it('checks before each pass after the first as before each block, and rejects at the pass whose check throws', async () => {
+			const options = await createBackboneOptions(BASE, 16)
+			onTestFinished(() => options.executor.destroy())
+			const forward = new KernelForward({ ...options, chunk: 5 })
+			const checks = createRecorder<readonly []>()
+			await forward.predict({ sequence: CHUNKED, past: 0, check: checks.handler })
+			// 3 blocks a pass over 3 passes: 2 checks inside each pass, and 1 before each later pass.
+			expect(checks.count).toBe(3 * 2 + 2)
+			const reason = new Error('stop')
+			const stops = createRecorder<readonly []>()
+			await expect(
+				forward.predict({
+					sequence: CHUNKED,
+					past: 0,
+					check: () => {
+						stops.handler()
+						if (stops.count === 3) throw reason
+					},
+				}),
+			).rejects.toBe(reason)
+			expect(stops.count).toBe(3)
+		})
+
+		it('refuses a chunk that is no positive integer with ARGUMENT', async () => {
+			const options = await createBackboneOptions(BASE, 16)
+			onTestFinished(() => options.executor.destroy())
+			const refusals = [0, -1, 2.5, Number.NaN].map((chunk) =>
+				captureError(() => new KernelForward({ ...options, chunk })),
+			)
+			expect(refusals.map((error) => isLearnError(error) && error.code)).toStrictEqual([
+				'ARGUMENT',
+				'ARGUMENT',
+				'ARGUMENT',
+				'ARGUMENT',
+			])
+		})
+	})
+
+	describe('shift()', () => {
+		it("drops a run of rows after the kept ones and moves the later rows down, the first block's values bit for bit and its turned keys within 1e-5 of a cold forward over the cut sequence, which unturned keys miss", async () => {
+			const sequence = [72, 101, 108, 108, 111, 33, 263, 0, 5, 200]
+			const cut = [...sequence.slice(0, 2), ...sequence.slice(5)]
+			const options = await createBackboneOptions(BASE, 16)
+			onTestFinished(() => options.executor.destroy())
+			const forward = new KernelForward(options)
+			await forward.predict({ sequence, past: 0, check: () => undefined })
+			const before = await forward.save({ rows: sequence.length })
+			await forward.shift({ keep: 2, discard: 3, rows: sequence.length })
+			const after = await forward.save({ rows: cut.length })
+			const fresh = await createBackboneOptions(BASE, 16)
+			onTestFinished(() => fresh.executor.destroy())
+			const coldForward = new KernelForward(fresh)
+			await coldForward.predict({ sequence: cut, past: 0, check: () => undefined })
+			const cold = await coldForward.save({ rows: cut.length })
+			// The first block's keys and values read their own token alone, so the cold forward writes
+			// them at the moved rows' positions. The tiny decoder's key rows hold 2 heads of 4 lanes.
+			const span = TINY_ARCHITECTURE.groups * TINY_ARCHITECTURE.head
+			const keys = requireValue(after.keys[0], "the first block's keys")
+			const coldKeys = requireValue(cold.keys[0], "the cold first block's keys")
+			const unturned = requireValue(before.keys[0], "the first block's keys before the shift")
+			expect(
+				matchesBits(
+					requireValue(after.values[0], "the first block's values"),
+					requireValue(cold.values[0], "the cold first block's values"),
+				),
+			).toBe(true)
+			expect(matchesBits(keys.slice(0, 2 * span), coldKeys.slice(0, 2 * span))).toBe(true)
+			expect(computeRelativeError(coldKeys.slice(2 * span), keys.slice(2 * span))).toBeLessThan(
+				1e-5,
+			)
+			expect(
+				computeRelativeError(coldKeys.slice(2 * span), unturned.slice(5 * span)),
+			).toBeGreaterThan(1e-2)
+		})
+
+		it('refuses a base with delta blocks with UNSUPPORTED', async () => {
+			const options = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
+			onTestFinished(() => options.executor.destroy())
+			const forward = new KernelForward(options)
+			await forward.predict({ sequence: TOKENS, past: 0, check: () => undefined })
+			await expect(
+				forward.shift({ keep: 1, discard: 2, rows: TOKENS.length }),
+			).rejects.toMatchObject({ code: 'UNSUPPORTED' })
+		})
+	})
+
 	it("saves a sequence's cache and loads it back after another sequence, so a predict continues it to the bits of a cold forward, which skipping the load misses", async () => {
 		const saved = [72, 101, 108, 108]
 		const next = [...saved, 111]

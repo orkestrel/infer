@@ -2,6 +2,7 @@ import type {
 	BackboneInterface,
 	BackboneOptions,
 	ByteSourceInterface,
+	CacheState,
 	Calibration,
 	ChatTemplateOptions,
 	CheckpointTensor,
@@ -20,9 +21,12 @@ import type {
 	PassDispatch,
 	LearnProviderOptions,
 	PredictCommand,
+	PrefillResult,
 	RestoreCommand,
 	RoundCommand,
+	RoundResult,
 	SaveCommand,
+	ShiftCommand,
 	LoadCommand,
 	SequenceEntry,
 	Architecture,
@@ -2204,6 +2208,34 @@ export function matchesBits(left: Float32Array, right: Float32Array): boolean {
 	const first = new Uint32Array(left.slice().buffer)
 	const second = new Uint32Array(right.slice().buffer)
 	return first.length === second.length && first.every((bits, index) => bits === second[index])
+}
+
+/**
+ * Checks whether two copies a forward's `save` returned hold the same rows, bit for bit: the row
+ * count, each attention block's key and value rows, and the delta blocks' state, its row count, each
+ * window, and each value matrix.
+ */
+export function matchesCacheBits(left: CacheState, right: CacheState): boolean {
+	const one = [
+		...left.keys,
+		...left.values,
+		...(left.delta?.windows ?? []),
+		...(left.delta?.matrices ?? []),
+	]
+	const two = [
+		...right.keys,
+		...right.values,
+		...(right.delta?.windows ?? []),
+		...(right.delta?.matrices ?? []),
+	]
+	return (
+		left.rows === right.rows &&
+		left.keys.length === right.keys.length &&
+		left.delta?.past === right.delta?.past &&
+		left.delta?.windows.length === right.delta?.windows.length &&
+		one.length === two.length &&
+		one.every((rows, index) => matchesBits(rows, two[index] ?? new Float32Array()))
+	)
 }
 
 /**
@@ -5423,8 +5455,8 @@ export function createRecordingExecutor(
 
 /**
  * Creates a forward that records each call's operation, and the rows a `predict`, a `verify`, or a
- * `prefill` command names as held and the rows a `save` copies or a `load` writes back, then
- * delegates the call to a real CPU forward.
+ * `prefill` command names as held, the rows a `save` copies or a `load` writes back, and the rows a
+ * `shift` drops, then delegates the call to a real CPU forward.
  *
  * @param inner - The real forward
  * @returns The recording forward and its recorder
@@ -5461,6 +5493,10 @@ export function createRecordingForward(inner: KernelForward): RecordingForward {
 			load: async (command: LoadCommand) => {
 				commands.handler('load', command.state.rows)
 				await inner.load(command)
+			},
+			shift: async (command: ShiftCommand) => {
+				commands.handler('shift', command.discard)
+				await inner.shift(command)
 			},
 			destroy: async () => {
 				commands.handler('destroy', undefined)
@@ -7386,27 +7422,172 @@ export async function computeHybridMemory(
 	base: Uint8Array<ArrayBuffer>,
 	executor: ExecutorInterface = createSerialExecutor(),
 ): Promise<Digest> {
+	return (await computeHybridRegions(base, executor)).memory
+}
+
+/** Holds what `readForwardRun` reads from one forward, each a fresh copy. */
+export interface ForwardRun {
+	/** Holds the logits of a cold `predict` over the sequence. */
+	readonly logits: Float32Array
+	/** Holds the cache a `save` copies after that `predict`. */
+	readonly cache: CacheState
+	/** Holds the logits of a `predict` that continues the sequence by `FORWARD_RUN_TAIL`. */
+	readonly tail: Float32Array
+	/** Holds what a cold `prefill` over the sequence reads. */
+	readonly opening: PrefillResult
+	/** Holds what a cold `verify` of the sequence's last 2 rows reads. */
+	readonly round: RoundResult
+}
+
+/** Holds the tokens `readForwardRun` continues its sequence with. */
+export const FORWARD_RUN_TAIL: readonly number[] = Object.freeze([6, 7, 8])
+
+/**
+ * Reads one forward's answers over a sequence, in order: a cold `predict` and the `save` of its
+ * rows, a `predict` that continues it by `FORWARD_RUN_TAIL` from the saved rows, a cold `prefill`,
+ * and a cold `verify` of its last 2 rows.
+ *
+ * @remarks
+ * The forward runs over a memory that holds the `RoundLayout` region, as `createRoundOptions` sizes
+ * it, and the context's `limit` holds the sequence and the tail.
+ *
+ * @param forward - The forward
+ * @param sequence - The sequence's token ids, at least 3
+ * @returns What each command read
+ */
+export async function readForwardRun(
+	forward: KernelForward,
+	sequence: readonly number[],
+): Promise<ForwardRun> {
+	const logits = await forward.predict({ sequence, past: 0, check: () => undefined })
+	const cache = await forward.save({ rows: sequence.length })
+	const tail = await forward.predict({
+		sequence: [...sequence, ...FORWARD_RUN_TAIL],
+		past: sequence.length,
+		check: () => undefined,
+	})
+	const opening = await forward.prefill({ sequence, past: 0, check: () => undefined })
+	const round = await forward.verify({ sequence, past: 0, count: 2, check: () => undefined })
+	return { logits, cache, tail, opening, round }
+}
+
+/**
+ * Checks whether two `readForwardRun` readings agree bit for bit: the logits, the cache, the tail's
+ * logits, each prefill state and the prefill's logits, and each round state and logits with the
+ * round's delta state.
+ */
+export function matchesForwardRun(left: ForwardRun, right: ForwardRun): boolean {
+	const one = [
+		left.logits,
+		left.tail,
+		...left.opening.states,
+		left.opening.logits,
+		...left.round.states,
+		...left.round.logits,
+		...(left.round.state?.windows ?? []),
+		...(left.round.state?.matrices ?? []),
+	]
+	const two = [
+		right.logits,
+		right.tail,
+		...right.opening.states,
+		right.opening.logits,
+		...right.round.states,
+		...right.round.logits,
+		...(right.round.state?.windows ?? []),
+		...(right.round.state?.matrices ?? []),
+	]
+	return (
+		matchesCacheBits(left.cache, right.cache) &&
+		left.opening.states.length === right.opening.states.length &&
+		left.round.state?.past === right.round.state?.past &&
+		one.length === two.length &&
+		one.every((rows, index) => matchesBits(rows, two[index] ?? new Float32Array()))
+	)
+}
+
+/** Holds the digests `computeHybridRegions` reads: the whole stored region, and the blocks' caches. */
+export interface HybridRegions {
+	/** Holds the digest of the region from the blocks' caches up to the quantized region. */
+	readonly memory: Digest
+	/** Holds the digest of the blocks' caches alone. */
+	readonly cache: Digest
+}
+
+/**
+ * Computes the digests of two regions of what the tiny hybrid base's strict forward stores, read as
+ * `computeHybridMemory` reads its region, over a forward that runs its rows in passes of at most
+ * `chunk` rows: the region from the blocks' caches up to the quantized region, and the blocks' caches
+ * alone, which end where the activation rows begin.
+ *
+ * @remarks
+ * The backbone runs on a `KernelForward` whose `chunk` is the given one, created through
+ * `BackboneInput.forward` over the executor the load starts. With no `chunk`, the forward runs each
+ * sequence in one pass, as `computeHybridMemory`'s default forward does, so `memory` reads
+ * `HYBRID_MEMORY_DIGEST`. A chunked pass reuses the activation rows from row 0, so the whole
+ * region's digest reads which rows the last pass wrote, while the caches' digest reads what the
+ * blocks hold.
+ *
+ * @param base - The base file's bytes
+ * @param executor - The executor; default: a fresh serial executor
+ * @param chunk - The most rows one pass runs. Default: none, so each sequence runs in one pass
+ * @returns The whole region's digest and the caches' digest
+ */
+export async function computeHybridRegions(
+	base: Uint8Array<ArrayBuffer>,
+	executor: ExecutorInterface = createSerialExecutor(),
+	chunk?: number,
+): Promise<HybridRegions> {
 	const recording = createRecordingExecutor(executor)
 	const backbone = await createBackbone(new MemorySource(base), {
 		executor: recording.executor,
 		strict: true,
 		limit: TINY_HYBRID_LIMIT,
+		forward: async (options) =>
+			new KernelForward({
+				...options,
+				executor: recording.executor,
+				...(chunk === undefined ? {} : { chunk }),
+			}),
 	})
 	try {
 		const [{ memory, architecture, limit }] = requireValue(
 			recording.starts.calls[0],
 			'the context the backbone started its executor on',
 		)
-		const { cache, quantized } = computeMemoryLayout(architecture, limit)
+		const { cache, activations, quantized } = computeMemoryLayout(architecture, limit)
 		const regions: Uint8Array[] = []
 		for (const tokens of HYBRID_SEQUENCES) {
 			await backbone.predict(tokens)
 			regions.push(new Uint8Array(memory.buffer).slice(4 * cache, quantized))
 		}
-		return await digestBytes(joinBytes(regions))
+		const caches = regions.map((region) => region.slice(0, 4 * (activations - cache)))
+		return {
+			memory: await digestBytes(joinBytes(regions)),
+			cache: await digestBytes(joinBytes(caches)),
+		}
 	} finally {
 		await backbone.destroy()
 	}
+}
+
+/**
+ * Computes the bytes of the kernel memory's activation rows and quantized rows that a forward of
+ * `rows` rows writes, read from the memory layout `computeMemoryLayout` lays out for that many rows:
+ * from its `activations` element to its `weights` byte.
+ *
+ * @remarks
+ * Every activation row the layout holds is one row of a forward's pass, so a pass of `chunk` rows
+ * writes what a layout of `chunk` rows holds. The cache before the activations and the weights after
+ * them are left out.
+ *
+ * @param architecture - The decoder's shape
+ * @param rows - The rows one pass runs
+ * @returns The bytes
+ */
+export function computeActivationBytes(architecture: Architecture, rows: number): number {
+	const { activations, weights } = computeMemoryLayout(architecture, rows)
+	return weights - 4 * activations
 }
 
 /**
@@ -9363,25 +9544,31 @@ export interface KeepingSampler {
 	readonly sampler: SamplerInterface
 	/** Records each draw's history as handed, beside a copy taken at the draw. */
 	readonly histories: RecorderInterface<readonly [kept: readonly number[], copy: readonly number[]]>
+	/** Records a copy of each draw's logits. */
+	readonly logits: RecorderInterface<readonly [logits: Float32Array]>
 }
 
 /**
  * Creates a sampler that keeps a reference to each history it is handed, beside a copy taken when
- * it draws, and draws the highest logit, the lowest id among equal logits, as a generation without
- * a sampler does. It implements `SamplerInterface` minimally, to read whether a generation hands it
- * a history that changes after the draw.
+ * it draws, records a copy of each draw's logits, and draws the highest logit, the lowest id among
+ * equal logits, as a generation without a sampler does. It implements `SamplerInterface` minimally,
+ * to read whether a generation hands it a history that changes after the draw, and what each step's
+ * forward gave.
  *
- * @returns The sampler and its recorder
+ * @returns The sampler and its recorders
  */
 export function createKeepingSampler(): KeepingSampler {
 	const histories = createRecorder<readonly [kept: readonly number[], copy: readonly number[]]>()
+	const logits = createRecorder<readonly [logits: Float32Array]>()
 	return {
 		histories,
+		logits,
 		sampler: {
 			seed: 0,
-			sample: (logits: Float32Array, tokens: readonly number[] = []) => {
+			sample: (scores: Float32Array, tokens: readonly number[] = []) => {
 				histories.handler(tokens, [...tokens])
-				return computeTopK(logits, 1)[0] ?? 0
+				logits.handler(scores.slice())
+				return computeTopK(scores, 1)[0] ?? 0
 			},
 		},
 	}

@@ -37,6 +37,7 @@ import {
 	computeSharedPrefix,
 	computeTopK,
 	countSequenceRows,
+	matchesCount,
 	matchesOutOfVocabulary,
 	quoteFaultText,
 	sumDrafterResults,
@@ -90,6 +91,14 @@ import { KernelForward } from '../forwards/KernelForward.js'
  * through the forward's `prefill`, in one forward that keeps every row's state for the drafter, and
  * checks each step's proposals through `verify`. Either way a generation holds no forward between
  * its steps.
+ *
+ * A generation whose options carry a `shift` cuts its sequence once it fills `limit`, as
+ * `ShiftOptions` states, and continues. On a base of attention blocks alone whose cached list holds
+ * the sequence but its last token, the forward's `shift` drops the cut rows from the cache and turns
+ * the later rows' keys, so the next step forwards the last token alone. On a base with delta blocks,
+ * over a forward that leaves `shift` out, and after another call has run on the slot, the backbone
+ * cuts the sequence alone, so the next step's forward runs what the cut sequence does not share with
+ * the cached list: on a base with delta blocks, the whole cut sequence from position 0.
  *
  * The options' `slots` sets how many conversations' caches the backbone keeps. The forward's cache
  * holds one slot; each other slot is a copy the forward's `save` parked, with the sequence it holds.
@@ -273,7 +282,8 @@ export class Backbone implements BackboneInterface {
 	 * Generates token ids after a prompt, one at a time, over the cache.
 	 *
 	 * @param prompt - The prompt's token ids and image embeddings, filling 1 to `limit` − 1 cache rows
-	 * @param options - The sampler, the cap on new tokens, the drafter, and the conversation's slot key
+	 * @param options - The sampler, the cap on new tokens, the drafter, the conversation's slot key,
+	 * and the context shift
 	 * @param signal - Cancels the generation; the pending `next()` then rejects with the `ABORT` code.
 	 * An abort after a step's last block check lets that step yield its token, after which the next
 	 * `next()` rejects, or return `end` for an end token.
@@ -286,7 +296,7 @@ export class Backbone implements BackboneInterface {
 	): AsyncGenerator<number, GenerationResult> {
 		this.#check(signal, 'The generation')
 		const { architecture, limit } = this.#context
-		const { sampler, drafter, slot } = options
+		const { sampler, drafter, slot, shift } = options
 		const sequence = Array.from(prompt)
 		checkGeneration(sequence, options, architecture, limit)
 		if (slot !== undefined && typeof slot !== 'string') {
@@ -308,28 +318,60 @@ export class Backbone implements BackboneInterface {
 			this.#refuse()
 		}
 		const room = limit - (countSequenceRows(sequence) - sequence.length)
-		const end = Math.min(room, sequence.length + (options.limit ?? limit))
 		const tokens = sequence.flatMap((entry) => (typeof entry === 'number' ? [entry] : []))
+		if (shift !== undefined) {
+			const keep = shift.keep ?? 0
+			const discard = shift.discard ?? 1
+			if (!matchesCount(keep, 0) || !matchesCount(discard, 1)) {
+				throw new LearnError(
+					`A generation's shift keeps a non-negative integer of rows and drops a positive integer of them; it keeps ${keep} and drops ${shift.discard ?? 'half the rest'}.`,
+					{ code: 'ARGUMENT', context: { keep, discard } },
+				)
+			}
+			if (drafter !== undefined || tokens.length < sequence.length) {
+				throw new LearnError(
+					`A generation shifts its context only without a drafter and over a prompt of token ids alone, as llama.cpp's server turns its shift off with a projector loaded; this one ${drafter === undefined ? 'holds an image embedding' : 'has a drafter'}.`,
+					{ code: 'UNSUPPORTED' },
+				)
+			}
+		}
 		if (drafter !== undefined && tokens.length === sequence.length) {
+			const end = Math.min(room, sequence.length + (options.limit ?? limit))
 			return yield* this.#accept(tokens, drafter, sampler, end, signal, slot)
 		}
-		while (sequence.length < end) {
+		// The sampler's history: the prompt's token ids and every token drawn, which a shift keeps.
+		const history = Array.from(tokens)
+		const total = tokens.length + (options.limit ?? Number.POSITIVE_INFINITY)
+		for (;;) {
+			const full = sequence.length >= room
+			if (full && shift === undefined) return { reason: 'context' }
+			if (history.length >= total) return { reason: 'limit' }
+			if (full) {
+				// As llama.cpp's `pre_decode` shifts: the cache holds every row but the last token's.
+				const keep = Math.max(0, Math.min(limit - 4, shift?.keep ?? 0))
+				const left = sequence.length - 1 - keep
+				const discard = Math.min(
+					Math.max(0, shift?.discard ?? Math.floor(left / 2)),
+					Math.max(0, left - 1),
+				)
+				if (discard === 0) return { reason: 'context' }
+				await this.#track(
+					this.#shift(Array.from(this.#forwards), sequence, keep, discard, signal, slot),
+				)
+				sequence.splice(keep, discard)
+			}
 			const entries = this.#admit(sequence, signal)
 			const logits = await this.#track(
 				this.#predict(Array.from(this.#forwards), entries, signal, slot),
 			)
-			const token = this.#draw(
-				logits,
-				sequence.filter((entry) => typeof entry === 'number'),
-				sampler,
-			)
+			const token = this.#draw(logits, history, sampler)
 			if (this.#tokenizer.ends.includes(token)) return { reason: 'end' }
 			sequence.push(token)
+			history.push(token)
 			this.#emitter.emit('token', token)
 			yield token
 			this.#check(signal, 'The generation')
 		}
-		return { reason: end === room ? 'context' : 'limit' }
 	}
 
 	/**
@@ -631,6 +673,35 @@ export class Backbone implements BackboneInterface {
 			})) ?? this.#refuse()
 		this.#cached = sequence
 		return opening
+	}
+
+	// Drops a generation's cache rows `keep` to before `keep + discard` through the forward's `shift`,
+	// which moves the later rows down and turns their keys, when the base has attention blocks alone,
+	// the forward shifts, and the cached list holds the sequence but its last token. Otherwise it
+	// leaves the list as it is, so the next forward reruns what the cut sequence does not share with it.
+	async #shift(
+		prior: ReadonlyArray<Promise<unknown>>,
+		sequence: readonly SequenceEntry[],
+		keep: number,
+		discard: number,
+		signal: AbortSignal | undefined,
+		key: string | undefined,
+	): Promise<void> {
+		await this.#follow(prior, signal)
+		await this.#select(key)
+		const held = sequence.slice(0, -1)
+		const cached = this.#cached
+		if (
+			this.#hybrid ||
+			this.#forward.shift === undefined ||
+			cached.length !== held.length ||
+			computeSharedPrefix(cached, held) !== held.length
+		) {
+			return
+		}
+		this.#cached = held.slice(0, keep)
+		await this.#forward.shift({ keep, discard, rows: held.length })
+		this.#cached = [...held.slice(0, keep), ...held.slice(keep + discard)]
 	}
 
 	// Moves the slot a key names into the forward's cache before a forward runs on it. With one slot,

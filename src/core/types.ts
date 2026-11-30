@@ -2433,9 +2433,22 @@ export interface BackboneInterface {
 	 * holds an image embedding, so each step then forwards one token, and the result carries no
 	 * drafter counts.
 	 *
+	 * With `options.shift`, a generation that fills `limit` shifts its context, as `ShiftOptions`
+	 * states, and continues, so it ends with `end`, or with `limit` at its cap, and with `context`
+	 * only when the shift can drop no row; the cap wins over the shift when the token that fills
+	 * `limit` is the last the cap admits, as llama.cpp stops at `n_predict` first with its shift on.
+	 * The sampler still reads every token drawn, the dropped ones included, as llama.cpp's sampler
+	 * keeps its own history. Without a cap, the generation runs until an end token. After a Llama
+	 * shift, the kept rows' turned keys differ in their last bits from the keys a cold forward over
+	 * the cut sequence writes, so a later step's bits depend on whether another call ran on the slot
+	 * between the steps. The first `next()` rejects with the `ARGUMENT` code for a `keep` that is no
+	 * non-negative integer and a `discard` that is no positive integer, and with the `UNSUPPORTED`
+	 * code for a shift beside a drafter, and over a prompt that holds an image embedding, as
+	 * llama.cpp's server turns its shift off with a projector loaded.
+	 *
 	 * @param sequence - The prompt's token ids and image embeddings, filling at least 1 and fewer than
 	 * `limit` cache rows
-	 * @param options - The sampler, the cap on new tokens, and the drafter
+	 * @param options - The sampler, the cap on new tokens, the drafter, the slot key, and the shift
 	 * @param signal - Cancels the generation; the pending `next()` then rejects with the `ABORT` code
 	 * @returns A generator of each drawn token id, returning why the generation ended
 	 *
@@ -2818,6 +2831,32 @@ export interface RestoreCommand {
 }
 
 /**
+ * Describes one `shift`: a run of cache rows dropped after the kept ones, and the rows after that run
+ * moved down to follow them, their keys turned back.
+ *
+ * @remarks
+ * The blocks hold `rows` cache rows of one sequence. Every attention block drops rows `keep` to
+ * before `keep + discard`, moves rows `keep + discard` to before `rows` down by `discard`, and turns
+ * each moved key head's rotary elements back by `discard` positions, so the blocks hold `rows` −
+ * `discard` rows. `keep` runs from 0, `discard` from 1, and `keep + discard` stays below `rows`; the
+ * backbone admits all three, as `ShiftOptions` states, and sends a `shift` only on a base of
+ * attention blocks alone.
+ *
+ * @example
+ * ```ts
+ * const command: ShiftCommand = { keep: 4, discard: 62, rows: 127 }
+ * ```
+ */
+export interface ShiftCommand {
+	/** Holds the number of leading cache rows kept. */
+	readonly keep: number
+	/** Holds the number of cache rows dropped after the kept ones. */
+	readonly discard: number
+	/** Holds the number of cache rows the blocks hold before the shift. */
+	readonly rows: number
+}
+
+/**
  * Runs a backbone's whole forward pass behind one asynchronous seam: the embedding rows, every
  * block, the final normalization, and the readout, and a round's state save and restore.
  *
@@ -2840,9 +2879,11 @@ export interface RestoreCommand {
  * An implementation that runs no rounds, the graphics half, leaves all three out. `save` copies the
  * cache rows the blocks hold of a sequence out of the forward, and `load` writes such a copy back,
  * so a backbone parks one conversation's slot while another's runs; an implementation that keeps no
- * slots, the graphics half, leaves both out. Each command's array results are fresh arrays the
- * caller owns. `destroy` releases what the forward holds; a later command rejects with the
- * `DESTROYED` code.
+ * slots, the graphics half, leaves both out. `shift` drops a run of cache rows on a base of
+ * attention blocks alone and turns the moved rows' keys, for a generation's context shift; an
+ * implementation that leaves it out, the graphics half, makes a backbone run the cut sequence again
+ * instead. Each command's array results are fresh arrays the caller owns. `destroy` releases what
+ * the forward holds; a later command rejects with the `DESTROYED` code.
  *
  * @example
  * ```ts
@@ -2927,6 +2968,18 @@ export interface ForwardInterface {
 	 * ```
 	 */
 	load?(command: LoadCommand): Promise<void>
+	/**
+	 * Drops a run of cache rows after the kept ones and moves the later rows down, turning their keys
+	 * back by the dropped count.
+	 *
+	 * @param command - The kept rows, the dropped rows, and the rows the blocks hold
+	 *
+	 * @example
+	 * ```ts
+	 * await forward.shift?.({ keep: 4, discard: 62, rows: 127 }) // the blocks then hold 65 rows
+	 * ```
+	 */
+	shift?(command: ShiftCommand): Promise<void>
 	/** Releases what the forward holds; a second call does nothing. */
 	destroy(): Promise<void>
 }
@@ -2960,6 +3013,16 @@ export interface ForwardOptions {
  * `executor` is the started executor, which the backbone owns and destroys; the CPU half runs its
  * multiplies, attention passes, gates, convolutions, and delta rules through it.
  *
+ * `chunk` turns chunked prefill on: the most rows one pass through the blocks runs, a positive
+ * integer. A `predict`, a `prefill`, and the rows a `verify` runs before its checked ones then run
+ * in passes of at most `chunk` rows, each through every block before the next starts, so a pass
+ * writes at most `chunk` activation rows, the rows from row 0 that every pass reuses. In the strict
+ * mode each row's cache, state, and logits equal the unchunked forward's bit for bit, as a forward
+ * over the rows its cache holds does. An `embed` and a round's checked rows run in one pass. The
+ * memory stays sized for the context's `limit` activation rows. Default: none, so every forward
+ * runs its rows in one pass. Thrown with the `ARGUMENT` code at construction for a `chunk` that is
+ * no positive integer.
+ *
  * @example
  * ```ts
  * const options: KernelForwardOptions = { context, weights, executor }
@@ -2968,6 +3031,8 @@ export interface ForwardOptions {
 export interface KernelForwardOptions extends ForwardOptions {
 	/** Holds the started executor, which the backbone owns. */
 	readonly executor: ExecutorInterface
+	/** Holds the most rows one pass through the blocks runs, which turns chunked prefill on. */
+	readonly chunk?: number
 }
 
 /**
@@ -3496,7 +3561,7 @@ export interface SamplerInterface {
  * @remarks
  * `end` reports that the backbone drew a token of the tokenizer's end-of-generation set. `limit`
  * reports that the generation reached its caller's token cap. `context` reports that the sequence
- * reached the backbone's `limit`.
+ * reached the backbone's `limit` with the context shift off, or with a shift that can drop no row.
  *
  * @example
  * ```ts
@@ -3521,6 +3586,11 @@ export type GenerationReason = 'end' | 'limit' | 'context'
  * its slot does not hold. A `slot` that is not a string refuses with the `ARGUMENT` code on the
  * first `next()`. Default: none, so the generation runs on the slot the forward holds.
  *
+ * `shift` turns the context shift on, as `ShiftOptions` states: once the prompt and the drawn tokens
+ * fill the backbone's `limit`, the generation drops a run of rows after a kept prefix and continues,
+ * rather than ending with `context`. Default: none, so the shift is off, as llama.cpp's server
+ * leaves it.
+ *
  * @example
  * ```ts
  * const options: GenerationOptions = { sampler: createSampler({ seed: 7 }), limit: 256 }
@@ -3535,6 +3605,38 @@ export interface GenerationOptions {
 	readonly drafter?: DrafterInterface
 	/** Holds the key of the conversation whose cache slot the generation runs on. */
 	readonly slot?: string
+	/** Holds the context shift's kept prefix and dropped run, which turn the shift on. */
+	readonly shift?: ShiftOptions
+}
+
+/**
+ * Configures a generation's context shift: the rows it keeps at the front and the rows it drops after
+ * them, each time the sequence fills the backbone's `limit`.
+ *
+ * @remarks
+ * The shift mirrors llama.cpp's server (`tools/server/server-context.cpp`, `pre_decode`), whose
+ * `n_keep` and `n_discard` request fields these mirror. It runs when the prompt and the drawn tokens
+ * fill `limit` and a drawn token waits to be forwarded, so the cache holds `limit` − 1 rows. `keep`
+ * is the number of leading rows kept, a non-negative integer, capped at `limit` − 4, as llama.cpp
+ * caps `n_keep`; llama.cpp adds 1 to a request's `n_keep` for a file that adds a begin token, and
+ * `keep` takes the count after that addition. Default: 0. `discard` is the number of rows dropped
+ * after them, a positive integer, clamped to 1 fewer than the rows after the kept ones. Default: half
+ * the rows after the kept ones, rounded down. The rows after the dropped run move down to follow the
+ * kept ones, and the generation continues. On a base of attention blocks alone, the forward's
+ * `shift` moves those rows and turns their keys back by `discard` positions, as llama.cpp's key
+ * shift turns them; on a base with delta blocks, whose state cannot drop a row, and over a forward
+ * that leaves `shift` out, the cut sequence runs again from the rows the cache still holds of it.
+ *
+ * @example
+ * ```ts
+ * const options: GenerationOptions = { limit: 512, shift: { keep: 4 } }
+ * ```
+ */
+export interface ShiftOptions {
+	/** Holds the number of leading rows the shift keeps, llama.cpp's `n_keep`. */
+	readonly keep?: number
+	/** Holds the number of rows the shift drops after the kept ones, llama.cpp's `n_discard`. */
+	readonly discard?: number
 }
 
 /**

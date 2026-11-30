@@ -890,22 +890,29 @@ describe('Backbone', () => {
 		expect(alone[1]).not.toStrictEqual(alone[2])
 	})
 
-	it('predicts the promoted reference forward of a hybrid base bit for bit in the strict mode, at every length', async () => {
-		const backbone = new Backbone(await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT))
-		onTestFinished(() => backbone.destroy())
-		for (const tokens of HYBRID_SEQUENCES) {
-			const logits = await predictCold(HYBRID, tokens, TINY_HYBRID_LIMIT)
-			expect(matchesBits(logits, computeHybridLogits(HYBRID, tokens, true))).toBe(true)
-			expect(matchesBits(await backbone.predict(tokens), logits)).toBe(true)
-		}
-		const [one = [], two = []] = HYBRID_SEQUENCES
-		expect(
-			matchesBits(
-				await predictCold(HYBRID, one, TINY_HYBRID_LIMIT),
-				computeHybridLogits(HYBRID, two, true),
-			),
-		).toBe(false)
-	})
+	// Read at 1,830 ms alone (s2-context ticket 6) and 5,647 ms under a loaded lane (s1-fix ticket 7).
+	it(
+		'predicts the promoted reference forward of a hybrid base bit for bit in the strict mode, at every length',
+		{
+			timeout: 20_000,
+		},
+		async () => {
+			const backbone = new Backbone(await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT))
+			onTestFinished(() => backbone.destroy())
+			for (const tokens of HYBRID_SEQUENCES) {
+				const logits = await predictCold(HYBRID, tokens, TINY_HYBRID_LIMIT)
+				expect(matchesBits(logits, computeHybridLogits(HYBRID, tokens, true))).toBe(true)
+				expect(matchesBits(await backbone.predict(tokens), logits)).toBe(true)
+			}
+			const [one = [], two = []] = HYBRID_SEQUENCES
+			expect(
+				matchesBits(
+					await predictCold(HYBRID, one, TINY_HYBRID_LIMIT),
+					computeHybridLogits(HYBRID, two, true),
+				),
+			).toBe(false)
+		},
+	)
 
 	it('continues a hybrid predict only from a cached proper prefix, and gives the bits of a cold predict after an extension, a shorter and a longer divergence, an embed, an abort, and a repeat', async () => {
 		const [
@@ -1999,6 +2006,115 @@ describe('Backbone', () => {
 			)
 			const refusal = await generation.next().catch((caught: unknown) => caught)
 			expect(refusal).toMatchObject({ code: 'ARGUMENT', message: expect.stringContaining('slot') })
+		})
+	})
+
+	describe('shift', () => {
+		const prompt: readonly number[] = [72, 101, 108, 108, 111]
+
+		// Row 1 of s2-context's outcomes: the shift is off by default.
+		it('ends with context at the limit without a shift, and sends the forward no shift', async () => {
+			const options = await createBackboneOptions(BASE, 16)
+			const recording = createRecordingForward(new KernelForward(options))
+			const backbone = new Backbone({ ...options, forward: recording.forward })
+			onTestFinished(() => backbone.destroy())
+			const [tokens, reason] = await collectGeneration(backbone.generate(prompt))
+			expect([tokens.length, reason]).toStrictEqual([11, 'context'])
+			expect(recording.commands.calls.map(([operation]) => operation)).not.toContain('shift')
+		})
+
+		// Row 3's structure on the tiny Llama decoder, as llama.cpp's `pre_decode` shifts: at a limit of
+		// 16 the cache holds 15 rows when the sequence fills it; keeping 2 leaves 13, so the shift drops
+		// 6, and the next step forwards the drawn token alone from row 9.
+		it('drops the rows after the kept ones through the forward each time the sequence fills the limit, forwards the drawn token alone after each shift, and draws to its cap', async () => {
+			const options = await createBackboneOptions(BASE, 16)
+			const recording = createRecordingForward(new KernelForward(options))
+			const backbone = new Backbone({ ...options, forward: recording.forward })
+			onTestFinished(() => backbone.destroy())
+			const [tokens, reason] = await collectGeneration(
+				backbone.generate(prompt, { limit: 20, shift: { keep: 2 } }),
+			)
+			expect([tokens.length, reason]).toStrictEqual([20, 'limit'])
+			expect(recording.commands.calls).toStrictEqual([
+				['predict', 0],
+				...[5, 6, 7, 8, 9, 10, 11, 12, 13, 14].map((past) => ['predict', past]),
+				['shift', 6],
+				...[9, 10, 11, 12, 13, 14].map((past) => ['predict', past]),
+				['shift', 6],
+				...[9, 10, 11].map((past) => ['predict', past]),
+			])
+		})
+
+		it('drops the given count of rows, and lets the cap win over the shift when the token that fills the limit is the last it admits', async () => {
+			const options = await createBackboneOptions(BASE, 16)
+			const recording = createRecordingForward(new KernelForward(options))
+			const backbone = new Backbone({ ...options, forward: recording.forward })
+			onTestFinished(() => backbone.destroy())
+			const [capped, ended] = await collectGeneration(
+				backbone.generate(prompt, { limit: 11, shift: { keep: 2 } }),
+			)
+			const [, shifted] = await collectGeneration(
+				backbone.generate(prompt, { limit: 13, shift: { keep: 2, discard: 3 } }),
+			)
+			expect([capped.length, ended, shifted]).toStrictEqual([11, 'limit', 'limit'])
+			expect(recording.commands.calls.filter(([operation]) => operation === 'shift')).toStrictEqual(
+				[['shift', 3]],
+			)
+		})
+
+		// Row 4 on the tiny hybrid base: at a limit of 24 the cache holds 23 rows when the sequence fills
+		// it; keeping 3 leaves 20, so the cut drops 10 and keeps 14 tokens, which run cold from row 0.
+		it("cuts a hybrid generation to its kept tokens once it fills the limit, then draws a cold backbone's tokens over them, the first step's logits bit for bit", async () => {
+			const options = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
+			const recording = createRecordingForward(new KernelForward(options))
+			const backbone = new Backbone({ ...options, forward: recording.forward })
+			onTestFinished(() => backbone.destroy())
+			const keeping = createKeepingSampler()
+			const [tokens, reason] = await collectGeneration(
+				backbone.generate(prompt, { limit: 25, shift: { keep: 3 }, sampler: keeping.sampler }),
+			)
+			const full = [...prompt, ...tokens.slice(0, 19)]
+			const kept = [...full.slice(0, 3), ...full.slice(13)]
+			const cold = new Backbone(await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT))
+			onTestFinished(() => cold.destroy())
+			const [after] = await collectGeneration(cold.generate(kept, { limit: 6 }))
+			const logits = await cold.predict(kept)
+			expect([tokens.length, reason, kept.length]).toStrictEqual([25, 'limit', 14])
+			expect(tokens.slice(19)).toStrictEqual(after)
+			expect(
+				matchesBits(
+					requireValue(keeping.logits.calls[19], 'the first step after the cut')[0],
+					logits,
+				),
+			).toBe(true)
+			expect(recording.commands.calls.slice(19)).toStrictEqual([
+				['predict', 0],
+				...[14, 15, 16, 17, 18].map((past) => ['predict', past]),
+			])
+		})
+
+		it('refuses a keep or a discard that is no count with ARGUMENT, and a shift beside a drafter or over an image with UNSUPPORTED', async () => {
+			const options = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
+			const backbone = new Backbone(options)
+			onTestFinished(() => backbone.destroy())
+			const { drafter } = createScriptedDrafter(backbone.digest, 2, [])
+			const image = await buildSequenceImage(2, 2, TINY_HYBRID_ARCHITECTURE.dimension, 3)
+			const refusals = await Promise.all(
+				[
+					backbone.generate(prompt, { shift: { keep: -1 } }),
+					backbone.generate(prompt, { shift: { keep: 1.5 } }),
+					backbone.generate(prompt, { shift: { discard: 0 } }),
+					backbone.generate(prompt, { shift: {}, drafter }),
+					backbone.generate([72, image, 101], { shift: {} }),
+				].map((generation) => generation.next().catch((caught: unknown) => caught)),
+			)
+			expect(refusals).toMatchObject([
+				{ code: 'ARGUMENT' },
+				{ code: 'ARGUMENT' },
+				{ code: 'ARGUMENT' },
+				{ code: 'UNSUPPORTED', message: expect.stringContaining('drafter') },
+				{ code: 'UNSUPPORTED', message: expect.stringContaining('image') },
+			])
 		})
 	})
 })
