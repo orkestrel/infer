@@ -227,3 +227,28 @@ inside its lane ticket.
   - **P9**, `--solo`, under a new suffix: `whole` and `twin` at a `chunk` of the limit and a `budget` of the limit times the blocks, `split` at the defaults, the same 5% bar and step bar, the control at `S2_SUBMIT_CHUNK=8`.
   - **P7a**, as one ticket, its threshold unchanged.
   - **P8a**, its outcomes: (1) it returns, so 384 stands; (2) the device is lost, so rerun at `budget` 256, a return making 256 the default after P9 is read again at 256; (3) lost at 256 too: stop, as a design question.
+
+**2026-11-30, after a result (P9c read outcome 2: one pass in 24 one-block submissions read −9.9 ms, so the cost rides on passes of rows), admitted by the Orchestrator on Fable's second ruling (`tmp/units/s2-submit-pass.md`).** The `budget` build lapses. No bar moves; the subject read changes.
+
+- **First, a confirming `--solo` ticket**, P9d: the existing cost probe at `S2_SUBMIT_CHUNK=302`, no code change, so the 303-row prefill runs as passes of 302 rows and 1 row with one wait, the remedy's worst shape. Its outcomes:
+  1. The split's `difference` at most 38 ms (5% of the whole side's 762 ms): build the rule below.
+  2. Above 38 ms: build nothing, and the reading returns to the planner.
+- **On outcome 1, the build:**
+  - `computeRowPasses(from, to, chunk?, taper?)`: with a `taper`, a pass from cached row `start` runs `max(1, round(chunk × taper / (taper + start)))` rows; with none, as today, so the CPU half and every committed digest are untouched.
+  - `GraphicsForwardOptions.taper` with `FORWARD_TAPER` 1280, and `FORWARD_CHUNK` 320; `ARGUMENT` for a `taper` that is no positive integer.
+  - `computePassSubmissions` and `embed` unchanged.
+- **The rows that change:**
+  - Node: `computeRowPasses` with a `taper` (the 1,713-row list 320, 256, 221, 197, 180, 167, 156, 147, 69; `(0, 303, 320, 1280)` one pass; `(0, 12, 6, 6)` 6, 3, 2, 1; refusals at 0 and 1.5).
+  - Check counts: `chunk` 6, `taper` 6 on 12 rows, 5 checks.
+  - Submission counts: `chunk` 6, `taper` 6 on the tiny Llama base, 7, 1, 3.
+  - Within bound: `chunk` 6, `taper` 6, cold and warm from row 5.
+  - A `taper` refusal.
+  - Every existing row unchanged.
+  - A new mutation 5 (no `taper` passed) must fail the new check-count row (3 against 5) and submission row (6 against 7). Mutations 1 and 2 rerun.
+- **Read again, thresholds unchanged:**
+  - **P7a:** every NVIDIA interval under 1 s, nine passes expected; its `chunk` 512 control stands.
+  - **P8a,** its outcomes:
+    1. It returns, so the defaults stand.
+    2. The device is lost, so group submissions by the pass's weight (its rows × (`taper` + `start`) / `taper`) and read again.
+    3. Lost again: stop, as a design question.
+  - **P9,** `--solo`, new suffix, at the defaults: the same 5% bar and step bar, its `chunk` 8 control as committed.
