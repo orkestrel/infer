@@ -2187,7 +2187,8 @@ export interface Projector {
  * `forward` is the forward seam every `embed`, `predict`, and `verify` runs through, which the
  * backbone then owns and destroys before the executor. Default: the CPU half over `context`,
  * `weights`, and `executor`. A forward that leaves `verify` out runs no rounds, so the backbone's
- * `verify` and a generation with a drafter then reject with the `UNSUPPORTED` code. `on` wires the
+ * `verify` and a generation with a drafter then reject with the `UNSUPPORTED` code; a forward that
+ * leaves `prefill` out also refuses a generation with a drafter with that code. `on` wires the
  * initial listeners of the backbone's `BackboneEventMap`, and `error` receives a listener's throw,
  * as `@orkestrel/emitter`'s `EmitterOptions` states.
  *
@@ -2410,16 +2411,17 @@ export interface BackboneInterface {
 	 * that step finish: it yields its token, and the next `next()` rejects with the `ABORT` code, or,
 	 * when the draw is an end token, it returns `end`.
 	 *
-	 * With `options.drafter`, the prompt's rows run through `verify`, `ROUND_ROWS` at a time, so the
-	 * drafter reads the target's state at every position. Each step after the prompt checks the drawn
-	 * token and the drafter's proposals in one `verify`, draws at each position in turn, keeps each
-	 * proposal while it equals the token the sampler draws at its position, and yields the drawn
-	 * tokens, so the generation yields the tokens a generation without the drafter yields, and the next
-	 * `verify` returns the delta blocks to the rows it keeps. A step proposes at most `drafter.count`
-	 * tokens, one fewer than the tokens the cap and `limit` still admit, and none where the drafter's
-	 * own rows would pass `limit`, as llama.cpp's server caps a draft. The result's `drafter` counts the
-	 * proposals and the kept ones. The drafter is off while the prompt holds an image embedding, so each
-	 * step then forwards one token, and the result carries no drafter counts.
+	 * With `options.drafter`, the prompt's rows run through the forward's `prefill`, in one forward,
+	 * so the drafter reads the target's state at every position. Each step after the prompt checks the
+	 * drawn token and the drafter's proposals in one `verify`, draws at each position in turn, keeps
+	 * each proposal while it equals the token the sampler draws at its position, and yields the drawn
+	 * tokens, so the generation yields the tokens a generation without the drafter yields, and the
+	 * next `verify` returns the delta blocks to the rows it keeps. A step proposes at most
+	 * `drafter.count` tokens, one fewer than the tokens the cap and `limit` still admit, and none
+	 * where the drafter's own rows would pass `limit`, as llama.cpp's server caps a draft. The
+	 * result's `drafter` counts the proposals and the kept ones. The drafter is off while the prompt
+	 * holds an image embedding, so each step then forwards one token, and the result carries no
+	 * drafter counts.
 	 *
 	 * @param sequence - The prompt's token ids and image embeddings, filling at least 1 and fewer than
 	 * `limit` cache rows

@@ -16027,7 +16027,8 @@ export function buildGoProperty(value: JSONValue, path: string): GoObject {
 /**
  * Builds a tool schema's `properties` as Ollama's `ToolPropertiesMap` writes it: each property in
  * the request's key order, as `buildGoProperty` builds it. A JavaScript object enumerates
- * integer-like keys first, so the request's order holds for other keys alone.
+ * array-index keys, integers below 2^32 − 1, first, so the request's order holds for other keys
+ * alone.
  *
  * @param value - The `properties` member's JSON value
  * @param path - The member's key path, for a refusal
@@ -16251,8 +16252,8 @@ export function typeToolArgument(text: string, types: readonly string[]): JSONVa
 
 /**
  * Normalizes a JSON value to the form Ollama's reply writes a decoded tool argument in: each
- * object's keys in Go's sorted map order. A JavaScript object enumerates integer-like keys first,
- * so Go's order holds for other keys alone.
+ * object's keys in Go's sorted map order. A JavaScript object enumerates array-index keys,
+ * integers below 2^32 − 1, first, so Go's order holds for other keys alone.
  *
  * @param value - The JSON value
  * @returns The value with each object rebuilt in sorted key order

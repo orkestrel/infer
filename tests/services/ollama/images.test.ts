@@ -1,5 +1,8 @@
+import type { BackboneInterface, EncoderInterface } from '@src/core'
 import {
 	STUDY_QWEN35_ALTERNATIVES_REPLAY,
+	STUDY_QWEN35_FIXTURE_FILES,
+	STUDY_QWEN35_FIXTURE_REPLAY,
 	STUDY_QWEN35_IMAGE_BAND,
 	STUDY_QWEN35_IMAGE_BOUND,
 	STUDY_QWEN35_IMAGE_DECISIVE,
@@ -19,18 +22,26 @@ import {
 	collectStudyQwen35ImageSwaps,
 	countStudyQwen35ImageDecisive,
 	findStudyQwen35Row,
+	loadStudyQwen35Backbone,
+	loadStudyQwen35Encoder,
 	matchesStudyQwen35ImageClear,
 	readStudyQwen35Alternatives,
+	readStudyQwen35FixtureImages,
 	readStudyQwen35Images,
 	readStudyQwen35Pixels,
 	readStudyQwen35Vocabulary,
+	runStudyQwen35FixtureImage,
 } from '../../setupStudy.js'
 import {
 	STUDY_AGREEMENT_MARGIN,
 	computeStudyAgreementMargin,
+	mapStudyAgreementTokens,
+	readStudyAgreementClean,
 } from '../../../studies/generation/index.js'
 import { QWEN35_DIGEST } from '../../setupServer.js'
-import { describe, expect, it } from 'vitest'
+import { matchesBits } from '../../setup.js'
+import { requireValue } from '@orkestrel/test'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 // Claim 5 of step 1's design on Ollama's 0.8B files: learn's image path against Ollama 0.40.19, on the
 // sealed `images` set and on the `jpeg-` strata of the supplement `addenda`, each part under its own
@@ -64,13 +75,18 @@ import { describe, expect, it } from 'vitest'
 // identity, and move one log-probability by twice the bound, which fails, and by half of it, which
 // passes. A margin within 0.01 nat of the 1-nat line takes no class.
 //
-// The pixel oracle is read over a recording a later run writes at
+// The pixel oracle is read over the committed recording
 // tests/services/ollama/fixtures/pixels.json: Ollama's reply to each read raw row's request with
 // the original image replaced by learn's PNG of its decoded and resized pixels, which must repeat
 // the recorded prompt count, tokens, and
 // log-probabilities entry for entry; and its control, the request with one sample of one image changed
-// by one level, which must differ in at least one log-probability. Its cases fail until that recording
-// exists.
+// by one level, which must differ in at least one log-probability.
+//
+// Claim 34's rows are read at tests/services/ollama/fixtures/fixtureImages.json: Ollama's reply to the
+// sealed `images-001` request over a CgBI PNG and over a JPEG with restart markers. Learn decodes and
+// encodes each file in this run, in the strict mode, and must count Ollama's prompt and pick Ollama's
+// token at every decisive position. Its control moves one decoded sample by one level, which must move
+// learn's logits, where a repeat of the unmoved file keeps their bits.
 
 describe('LearnProvider', () => {
 	it.for(STUDY_QWEN35_IMAGE_PARTS)(
@@ -346,6 +362,85 @@ describe('LearnProvider', () => {
 				[],
 			)
 		})
+	})
+
+	describe('decodeImage', () => {
+		const held: { backbone?: BackboneInterface; encoder?: EncoderInterface } = {}
+		beforeAll(async () => {
+			held.backbone = await loadStudyQwen35Backbone(true)
+			held.encoder = await loadStudyQwen35Encoder()
+		}, 120_000)
+		afterAll(async () => {
+			await held.encoder?.destroy()
+			await held.backbone?.destroy()
+		})
+
+		it('reads claim 34’s recording under its pin, a 34-token prompt over the CgBI PNG and a 31-token one over the restart JPEG', async () => {
+			const { digest, rows } = await readStudyQwen35FixtureImages()
+			expect(digest).toBe(STUDY_QWEN35_FIXTURE_REPLAY.digest)
+			expect(rows.map((row) => [row.id, row.status, row.prompt, row.entries.length])).toEqual([
+				['png/apple.png', 200, 34, 36],
+				['jpeg/restart.jpg', 200, 31, 3],
+			])
+		})
+
+		it.for(STUDY_QWEN35_FIXTURE_FILES)(
+			'gives %s pixels over which learn counts Ollama’s prompt and picks Ollama’s token at every decisive position',
+			{ timeout: 120_000 },
+			async (file) => {
+				const backbone = requireValue(held.backbone, 'the strict backbone')
+				const encoder = requireValue(held.encoder, 'the strict encoder')
+				const { rows, prompt } = await readStudyQwen35FixtureImages()
+				const { vocabulary } = await readStudyQwen35Vocabulary()
+				const row = findStudyQwen35Row(rows, file)
+				const ids = mapStudyAgreementTokens(readStudyAgreementClean(row), vocabulary)
+				const learned = await runStudyQwen35FixtureImage(
+					backbone,
+					encoder,
+					prompt,
+					file,
+					ids,
+					false,
+				)
+				const readings = collectStudyQwen35ImageReadings(
+					[{ id: file, prompt: learned.prompt, picks: learned.picks }],
+					rows,
+					vocabulary,
+				)
+				console.info(`${file}: ${JSON.stringify(readings)}`)
+				expect([backbone.digest, encoder.digest]).toEqual([
+					QWEN35_DIGEST,
+					STUDY_QWEN35_PROJECTOR_DIGEST,
+				])
+				expect(ids).toHaveLength(row.entries.length)
+				expect(learned.prompt).toBe(row.prompt)
+				expect(readings.map((reading) => [reading.positions, reading.picks])).toEqual([
+					[ids.length, ids.length],
+				])
+				expect(readings.filter((reading) => reading.decisive === 0)).toEqual([])
+				expect(readings.flatMap((reading) => reading.misses)).toEqual([])
+			},
+		)
+
+		it.for(STUDY_QWEN35_FIXTURE_FILES)(
+			'moves learn’s logits over %s when one decoded sample moves by one level, and not on a repeat',
+			{ timeout: 120_000 },
+			async (file) => {
+				const backbone = requireValue(held.backbone, 'the strict backbone')
+				const encoder = requireValue(held.encoder, 'the strict encoder')
+				const { prompt } = await readStudyQwen35FixtureImages()
+				const [plain, moved, repeat] = [
+					await runStudyQwen35FixtureImage(backbone, encoder, prompt, file, [0], false),
+					await runStudyQwen35FixtureImage(backbone, encoder, prompt, file, [0], true),
+					await runStudyQwen35FixtureImage(backbone, encoder, prompt, file, [0], false),
+				].map((reading) => requireValue(reading.logits[0], 'the first position’s logits'))
+				const first = requireValue(plain, 'the unmoved logits')
+				expect([
+					matchesBits(first, requireValue(moved, 'the moved logits')),
+					matchesBits(first, requireValue(repeat, 'the repeated logits')),
+				]).toEqual([false, true])
+			},
+		)
 	})
 
 	describe('resizeRaster', () => {

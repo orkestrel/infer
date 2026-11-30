@@ -786,9 +786,10 @@ describe('LearnProvider', () => {
 		])
 	})
 
-	it('refuses a typed tag that leaves an image without one with ARGUMENT, before any encode', async () => {
+	it('refuses a typed tag that leaves an image without one with ARGUMENT, before any encode or forward', async () => {
 		const recording = createRecordingExecutor(createSerialExecutor())
-		const { backbone, encoder } = await createImageChat(recording.executor)
+		const decoder = createRecordingExecutor(createSerialExecutor())
+		const { backbone, encoder } = await createImageChat(recording.executor, decoder.executor)
 		onTestFinished(async () => {
 			await Promise.all([backbone.destroy(), encoder.destroy()])
 		})
@@ -800,11 +801,13 @@ describe('LearnProvider', () => {
 			provider.generate([{ id: 'm1', role: 'user', content: 'See [img-9].', images }], SIGNAL),
 		).rejects.toMatchObject({ code: 'ARGUMENT', context: { images: [0, 1] } })
 		expect(recording.multiplies.count).toBe(0)
+		expect(decoder.multiplies.count).toBe(0)
 	})
 
-	it('refuses images whose rows pass the backbone limit with ARGUMENT, before any encode', async () => {
+	it('refuses images whose rows pass the backbone limit with ARGUMENT, before any encode or forward', async () => {
 		const recording = createRecordingExecutor(createSerialExecutor())
-		const { backbone, encoder } = await createImageChat(recording.executor)
+		const decoder = createRecordingExecutor(createSerialExecutor())
+		const { backbone, encoder } = await createImageChat(recording.executor, decoder.executor)
 		onTestFinished(async () => {
 			await Promise.all([backbone.destroy(), encoder.destroy()])
 		})
@@ -824,6 +827,7 @@ describe('LearnProvider', () => {
 			),
 		).rejects.toMatchObject({ code: 'ARGUMENT', context: { rows: expect.any(Number) } })
 		expect(recording.multiplies.count).toBe(0)
+		expect(decoder.multiplies.count).toBe(0)
 	})
 
 	it('admits a typed tag that takes an image', async () => {
@@ -846,7 +850,7 @@ describe('LearnProvider', () => {
 		expect(result.usage?.completion).toBeGreaterThan(0)
 	})
 
-	it('ends an abort in the last image’s last block with a partial of no text and no usage', async () => {
+	it('ends an abort in the last image’s last block with a partial of no text and no usage, running no forward', async () => {
 		const images = [IMAGE_CHAT_FILES.color, IMAGE_CHAT_FILES.palette].map((url) =>
 			url.slice(url.indexOf(',') + 1),
 		)
@@ -862,7 +866,8 @@ describe('LearnProvider', () => {
 		const recording = createRecordingExecutor(createSerialExecutor(), (count) => {
 			if (count === total) controller.abort()
 		})
-		const { backbone, encoder } = await createImageChat(recording.executor)
+		const decoder = createRecordingExecutor(createSerialExecutor())
+		const { backbone, encoder } = await createImageChat(recording.executor, decoder.executor)
 		onTestFinished(async () => {
 			await Promise.all([backbone.destroy(), encoder.destroy()])
 		})
@@ -872,16 +877,18 @@ describe('LearnProvider', () => {
 			(reason: unknown) => reason,
 		)
 		expect(recording.multiplies.count).toBe(total)
+		expect(decoder.multiplies.count).toBe(0)
 		expect(isProviderAbortError(error) && [error.partial, error.cause]).toStrictEqual([
 			{ content: '' },
 			undefined,
 		])
 	})
 
-	it('rejects an abort while the images encode with a ProviderAbortError whose partial holds no text', async () => {
+	it('rejects an abort while the images encode with a ProviderAbortError whose partial holds no text, running no forward', async () => {
 		const controller = new AbortController()
 		const recording = createRecordingExecutor(createSerialExecutor(), () => controller.abort())
-		const { backbone, encoder } = await createImageChat(recording.executor)
+		const decoder = createRecordingExecutor(createSerialExecutor())
+		const { backbone, encoder } = await createImageChat(recording.executor, decoder.executor)
 		onTestFinished(async () => {
 			await Promise.all([backbone.destroy(), encoder.destroy()])
 		})
@@ -901,5 +908,6 @@ describe('LearnProvider', () => {
 			undefined,
 		])
 		expect(recording.multiplies.count).toBeGreaterThan(0)
+		expect(decoder.multiplies.count).toBe(0)
 	})
 })

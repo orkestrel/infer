@@ -217,6 +217,7 @@ import {
 	buildDecodeReference,
 	buildPNGFile,
 	buildStoredZlib,
+	createImageChat,
 	moveSegment,
 	buildDecodeTotal,
 	buildDecodeUnits,
@@ -2310,6 +2311,18 @@ describe('setup decoder helpers', () => {
 describe('the image fixture and segment builders', () => {
 	it('moves the segment one code unit later and keeps the length', () => {
 		expect(moveSegment('a"x, "b', '"x, ', 1)).toBe('a""x, b')
+	})
+
+	it('runs the image chat backbone on the second executor, apart from the encoder on the first', async () => {
+		const encoding = createRecordingExecutor(new SerialExecutor())
+		const decoding = createRecordingExecutor(new SerialExecutor())
+		const { backbone, encoder } = await createImageChat(encoding.executor, decoding.executor)
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		await backbone.predict([0])
+		expect(decoding.multiplies.count).toBeGreaterThan(0)
+		expect(encoding.multiplies.count).toBe(0)
 	})
 
 	it('marks the last stored block final, and none when trailing bytes follow', () => {

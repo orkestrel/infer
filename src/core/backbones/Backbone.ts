@@ -306,10 +306,13 @@ export class Backbone implements BackboneInterface {
 	}
 
 	// Refuses a verification round, and a generation with a drafter, over a forward that runs no rounds
-	// or no prefill.
+	// or no prefill, naming what it leaves out.
 	#refuse(): never {
+		const missing = (['verify', 'prefill'] as const).filter(
+			(method) => this.#forward[method] === undefined,
+		)
 		throw new LearnError(
-			"The backbone's forward runs no verification rounds, so it refuses verify and a generation with a drafter; generate without a drafter, or load the backbone on a forward that runs rounds, such as the default KernelForward.",
+			`The backbone's forward leaves out ${missing.join(' and ')}: verify needs the forward's verify, and a generation with a drafter needs its verify and prefill; generate without a drafter, or load the backbone on a forward that implements both, such as the default KernelForward.`,
 			{ code: 'UNSUPPORTED' },
 		)
 	}

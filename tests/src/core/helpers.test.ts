@@ -474,6 +474,9 @@ import { MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import { decodeBase64, encodeHex } from '@orkestrel/codec'
 import manifest from '../../fixtures/png/manifest.json' with { type: 'json' }
 import jpegManifest from '../../fixtures/jpeg/manifest.json' with { type: 'json' }
+import { Readable } from 'node:stream'
+import { buffer as collectBytes } from 'node:stream/consumers'
+import { createDeflate } from 'node:zlib'
 import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildChatBaseCheckpoint,
@@ -1078,6 +1081,29 @@ describe('decodePNG', () => {
 		)
 		expect(Array.from(decodePNG(buildPNGFile(1, 1, 2, data)).samples)).toStrictEqual([10, 20, 30])
 	})
+
+	it(
+		'decodes a 1 by 1 image over a stream of 2^30 + 1 compressed zero bytes without holding them',
+		{ timeout: 120_000 },
+		async () => {
+			// One MiB of zeros repeated and one byte more, so the compressor holds one piece at a time.
+			const piece = new Uint8Array(2 ** 20)
+			const pieces = [...Array.from({ length: 2 ** 10 }, () => piece), new Uint8Array(1)]
+			const stream = await collectBytes(Readable.from(pieces).pipe(createDeflate({ level: 9 })))
+			const file = buildPNGFile(1, 1, 2, stream)
+			const peak = process.resourceUsage().maxRSS
+			const raster = decodePNG(file)
+			// `maxRSS` counts KiB.
+			const grown = (process.resourceUsage().maxRSS - peak) * 1024
+			// Control: the same stream inflated to 2^28 bytes raises the peak the decode left.
+			const control = inflate(readPNGFile(file).data, 2 ** 28)
+			const raised = (process.resourceUsage().maxRSS - peak) * 1024
+			expect(Array.from(raster.samples)).toStrictEqual([0, 0, 0])
+			expect(grown).toBeLessThan(2 ** 26)
+			expect(control.length).toBe(2 ** 28)
+			expect(raised).toBeGreaterThan(2 ** 27)
+		},
+	)
 
 	it('refuses a 66-byte file declaring 32768 by 32768 pixels before allocating its samples', () => {
 		const file = buildPNGFile(32_768, 32_768, 0, buildStoredZlib([Uint8Array.of(7, 9)]))

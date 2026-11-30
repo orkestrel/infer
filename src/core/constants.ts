@@ -28,8 +28,9 @@ import type {
  * refused a request, raised a validation or an out-of-memory error, or was lost, and a pass plan the
  * device's limits cannot hold. `UNSUPPORTED`
  * names a call the backbone's forward seam does not run: a verification round, or a generation with
- * a drafter, over a forward that runs no rounds, such as the graphics half. `ABORT` names work the
- * caller's signal cancelled. `DESTROYED` names a call on a destroyed entity.
+ * a drafter, over a forward that runs no rounds, such as the graphics half, and a generation with a
+ * drafter over a forward that runs no prefill. `ABORT` names work the caller's signal cancelled.
+ * `DESTROYED` names a call on a destroyed entity.
  *
  * @example
  * ```ts

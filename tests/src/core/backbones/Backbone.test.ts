@@ -1366,7 +1366,7 @@ describe('Backbone', () => {
 			}
 		})
 
-		it("generates a prompt to a fresh backbone's tokens after a drafted generation of it, in the strict and the fast mode", async () => {
+		it("generates a prompt to a fresh backbone's tokens after a round from row 0 over it, in the strict and the fast mode", async () => {
 			const opening = [72, 101, 108]
 			for (const strict of [true, false]) {
 				const options = { executor: new SerialExecutor(), strict, limit: TINY_HYBRID_LIMIT }
@@ -1378,11 +1378,8 @@ describe('Backbone', () => {
 				})
 				onTestFinished(() => fresh.destroy())
 				await warm.predict([1, 2, 3, 4, 5, 6])
-				const { drafter } = createScriptedDrafter(warm.digest, 2, [])
-				const [drafted] = await collectDrafterGeneration(
-					warm.generate(opening, { drafter, limit: 1 }),
-				)
-				expect(drafted).toHaveLength(1)
+				const round = requireValue(await warm.verify?.(opening, opening.length), 'the round')
+				expect(round.logits).toHaveLength(opening.length)
 				const [tokens] = await collectDrafterGeneration(warm.generate(opening, { limit: 4 }))
 				const [expected] = await collectDrafterGeneration(fresh.generate(opening, { limit: 4 }))
 				expect(tokens).toStrictEqual(expected)
@@ -1593,6 +1590,59 @@ describe('Backbone', () => {
 				context: { base: '0'.repeat(64), digest: backbone.digest },
 			})
 			expect(proposals.count).toBe(0)
+		})
+
+		it("predicts a cold backbone's bits after a drafted generation that follows a round, whose delta state it drops, in the strict and the fast mode", async () => {
+			const after = [5, 6, 7, 8, 12]
+			for (const strict of [true, false]) {
+				const options = { strict, limit: TINY_HYBRID_LIMIT }
+				const warm = await createBackbone(new MemorySource(HYBRID), {
+					...options,
+					executor: new SerialExecutor(),
+				})
+				onTestFinished(() => warm.destroy())
+				const cold = await createBackbone(new MemorySource(HYBRID), {
+					...options,
+					executor: new SerialExecutor(),
+				})
+				onTestFinished(() => cold.destroy())
+				await warm.verify?.([20, 21, 22, 23, 24], 2)
+				const { drafter } = createScriptedDrafter(warm.digest, 2, [])
+				const [drafted] = await collectDrafterGeneration(
+					warm.generate([5, 6, 7, 8, 9, 10, 11], { drafter, limit: 1 }),
+				)
+				expect(drafted).toHaveLength(1)
+				expect(matchesBits(await warm.predict(after), await cold.predict(after))).toBe(true)
+			}
+		})
+
+		it("predicts a cold backbone's bits after an aborted drafted generation of a longer prompt, whose unfinished rows it never claims, in the strict and the fast mode", async () => {
+			const after = [1, 2, 3, 9]
+			for (const strict of [true, false]) {
+				const controller = new AbortController()
+				const recording = createRecordingExecutor(new SerialExecutor(), (count) => {
+					if (count === HYBRID_ABORT_MULTIPLY) controller.abort()
+				})
+				const options = { strict, limit: TINY_HYBRID_LIMIT }
+				const warm = await createBackbone(new MemorySource(HYBRID), {
+					...options,
+					executor: recording.executor,
+				})
+				onTestFinished(() => warm.destroy())
+				const cold = await createBackbone(new MemorySource(HYBRID), {
+					...options,
+					executor: new SerialExecutor(),
+				})
+				onTestFinished(() => cold.destroy())
+				await warm.predict([1, 2, 3])
+				expect(recording.multiplies.count).toBe(HYBRID_ABORT_MULTIPLY - 1)
+				const { drafter } = createScriptedDrafter(warm.digest, 2, [])
+				const generation = warm.generate([1, 2, 3, 4, 5, 6], { drafter }, controller.signal)
+				await expect(generation.next()).rejects.toMatchObject({ code: 'ABORT' })
+				// The prompt's first block ran whole before the next block's check threw.
+				expect(recording.multiplies.count).toBe(HYBRID_ABORT_MULTIPLY + 3)
+				expect(matchesBits(await warm.predict(after), await cold.predict(after))).toBe(true)
+			}
 		})
 	})
 

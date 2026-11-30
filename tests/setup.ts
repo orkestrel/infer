@@ -10071,13 +10071,15 @@ export interface ImageChat {
  * executor; the caller destroys both.
  *
  * @param executor - The encoder's executor, not yet started; default: a fresh serial executor
+ * @param decoder - The backbone's executor, not yet started; default: a fresh serial executor
  * @returns The backbone and the encoder
  */
 export async function createImageChat(
 	executor: ExecutorInterface = createSerialExecutor(),
+	decoder: ExecutorInterface = createSerialExecutor(),
 ): Promise<ImageChat> {
 	const backbone = await createBackbone(new MemorySource(buildImageChatBase()), {
-		executor: createSerialExecutor(),
+		executor: decoder,
 		strict: true,
 		limit: IMAGE_CHAT_LIMIT,
 	})

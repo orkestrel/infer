@@ -90,7 +90,8 @@ export class StudyGenerationDaemon {
 	 * @param sources - Each model's name and GGUF file, with its projector, draft, renderer, and parser where it has them.
 	 * @returns Each model's name, inventory digest, and the blob digest of its `file`, in order.
 	 * @throws StudyError - Thrown with code `CONFIG` while the serving daemon runs or when a projector has its model file's name, `FAULT` when the preparation daemon exits or a request fails, `DEADLINE` when it does not listen in time, its signal is already aborted, or its process tree outlives `STUDY_GENERATION_TERMINATION` after its stop, and `CUSTODY` when the store lacks a model's blob.
-	 * @throws Error - Thrown with the name `AbortError`, no `StudyError`, when the options' signal aborts while a file's upload streams its body.
+	 * @throws DOMException - Thrown as no `StudyError` when the options' signal aborts a JSON request, with that signal's reason: the name `AbortError` for a plain abort, and `TimeoutError` for a timeout, which `STUDY_GENERATION_TIMEOUT` also raises on such a request.
+	 * @throws Error - Thrown with the name `AbortError`, no `StudyError`, when the options' signal aborts or times out, or `STUDY_GENERATION_TIMEOUT` elapses, while a file's upload streams its body.
 	 * @example (await daemon.prepare([{ name: 'learn-smollm2:135m-instruct', file }]))[0].blob // the file's SHA-256
 	 */
 	async prepare(
@@ -130,6 +131,8 @@ export class StudyGenerationDaemon {
 	 * @param models - Each model's name and the inventory digest startup verifies.
 	 * @returns The daemon's verified startup identity.
 	 * @throws StudyError - Thrown with code `CONFIG` while a serving daemon runs, and `FAULT` when a model's warm request fails or a model is not loaded on the CPU alone; after startup, every thrown path stops the daemon by its process tree before the error propagates.
+	 * @throws OllamaError - Thrown as no `StudyError` when the serving daemon refuses its startup, with code `aborted` when the options' signal aborts or times out before or during that startup.
+	 * @throws DOMException - Thrown as no `StudyError` when the options' signal aborts a model's warm request or the placement request, with that signal's reason: the name `AbortError` for a plain abort, and `TimeoutError` for a timeout, which `STUDY_GENERATION_TIMEOUT` also raises on such a request.
 	 * @example (await daemon.start([{ name: 'learn-smollm2:135m-instruct', digest }])).pid
 	 */
 	async start(models: readonly OllamaModel[]): Promise<OllamaDaemonIdentity> {

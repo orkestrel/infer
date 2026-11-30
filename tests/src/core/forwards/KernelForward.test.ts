@@ -1,5 +1,5 @@
 import { createRecorder, requireValue } from '@orkestrel/test'
-import { KernelForward } from '@src/core'
+import { Backbone, KernelForward } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildTinyBase,
@@ -10,6 +10,7 @@ import {
 	computeRelativeError,
 	createBackboneOptions,
 	createRecordingExecutor,
+	createRecordingForward,
 	createRoundOptions,
 	matchesBits,
 	predictCold,
@@ -118,6 +119,22 @@ describe('KernelForward', () => {
 			check: () => undefined,
 		})
 		expect(requireValue(later.state, 'the later round').past).toBe(3)
+	})
+
+	it('copies the delta state of a round whose checked rows start at row 1, which a backbone restores to resume from there', async () => {
+		const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+		const recording = createRecordingForward(new KernelForward(options))
+		const backbone = new Backbone({ ...options, forward: recording.forward })
+		onTestFinished(() => backbone.destroy())
+		await backbone.verify([5, 6, 7], 2)
+		const logits = await backbone.predict([5, 6, 9])
+		// The restore replays the kept row 1, so the predict runs from cache row 2 alone.
+		expect(recording.commands.calls).toStrictEqual([
+			['verify', 0],
+			['restore', undefined],
+			['predict', 2],
+		])
+		expect(matchesBits(logits, await predictCold(HYBRID, [5, 6, 9], TINY_HYBRID_LIMIT))).toBe(true)
 	})
 
 	it('keeps no delta state from a round on a base of attention blocks alone', async () => {

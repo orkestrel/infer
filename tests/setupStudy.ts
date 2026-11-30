@@ -77,7 +77,7 @@ import {
 	renderStudyAgreementKey,
 	selectStudyAgreementScenarios,
 } from '../studies/generation/index.js'
-import { buildTinyChatBase, collectGeneration, flipScales } from './setup.js'
+import { buildTinyChatBase, collectGeneration, flipScales, RENDERS_SEGMENT_START } from './setup.js'
 import {
 	INSTRUCT_BASE_DIGEST,
 	INSTRUCT_ROOT,
@@ -2370,6 +2370,101 @@ export async function readStudyQwen35Pixels() {
 }
 
 /**
+ * Lists the files under `tests/fixtures/` claim 34's rows read: a CgBI PNG and a JPEG with restart
+ * markers.
+ */
+export const STUDY_QWEN35_FIXTURE_FILES: readonly string[] = Object.freeze([
+	'png/apple.png',
+	'jpeg/restart.jpg',
+])
+
+/**
+ * Pins claim 34's recording: Ollama 0.40.19's reply to the sealed `images-001` request with its image
+ * replaced by each of `STUDY_QWEN35_FIXTURE_FILES`, on a dedicated CPU-only daemon, recorded on
+ * 2026-11-29, one row a file under the file's name. On that daemon, learn's decoded and resized
+ * pixels of each file read with the same prompt count and entries, and a copy with one sample moved
+ * by one level with another log-probability. No sealed result holds the replies, so the recording
+ * lists no source.
+ */
+export const STUDY_QWEN35_FIXTURE_REPLAY: StudyQwen35Pin = Object.freeze({
+	path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'fixtureImages.json'),
+	digest: '22efde315f6cbfa1f05a2b332c22675fdad54f06675b4fe1c7c458c0533318e4',
+})
+
+/**
+ * Reads claim 34's recording and the prompt its requests sent.
+ * @returns The recording's digest and rows, and the sealed `images-001` request's prompt.
+ * @throws Thrown when the recording does not parse, or that request holds no prompt.
+ * @example (await readStudyQwen35FixtureImages()).rows.map((row) => row.prompt) // [34, 31]
+ */
+export async function readStudyQwen35FixtureImages(): Promise<
+	Readonly<{ digest: string; rows: readonly StudyQwen35Greedy[]; prompt: string }>
+> {
+	const { text, digest } = await readStudyQwen35Fixture(STUDY_QWEN35_FIXTURE_REPLAY)
+	const replay = parseStudyQwen35Replay(text, parseStudyQwen35Greedy)
+	const { prompt } = findStudyQwen35Body(await readStudyQwen35SetRequests('images'), 'images-001')
+	if (replay === undefined) throw new Error(`${STUDY_QWEN35_FIXTURE_REPLAY.path} holds no replay`)
+	if (!isString(prompt)) throw new Error('The request of images-001 holds no prompt')
+	return { digest, rows: replay.rows, prompt }
+}
+
+/**
+ * Loads Ollama's `qwen3.5:0.8b` projector over `STUDY_QWEN35_RUN`'s workers in the strict mode.
+ * @returns The encoder, which the caller destroys.
+ * @example const encoder = await loadStudyQwen35Encoder()
+ */
+export async function loadStudyQwen35Encoder(): Promise<learn.EncoderInterface> {
+	return learn.createEncoder(await createFileSource(join(QWEN35_PIN.root, 'projector.gguf')), {
+		executor: learn.createThreadExecutor(createNodeThreadHost({ size: STUDY_QWEN35_RUN.workers })),
+		strict: true,
+	})
+}
+
+/**
+ * Runs learn forced over one image file: decodes the file under `tests/fixtures/` with
+ * `decodeImage`, encodes the prepared raster, places its rows at the prompt's `[img-0]` tag, and
+ * predicts after each prefix of Ollama's ids.
+ * @param backbone - The backbone.
+ * @param encoder - The encoder.
+ * @param prompt - The prompt, holding the tag `[img-0]`.
+ * @param file - The file's name under `tests/fixtures/`.
+ * @param ids - Ollama's reply as learn's ids; each prefix short of the whole reply is read.
+ * @param moved - If `true`, the red sample of the decoded raster's middle pixel moves by one level
+ * before the encode; if `false`, the raster stays as decoded.
+ * @returns The prompt's row count, the logits after each prefix, and learn's pick of each.
+ * @example await runStudyQwen35FixtureImage(backbone, encoder, prompt, 'png/apple.png', ids, false)
+ */
+export async function runStudyQwen35FixtureImage(
+	backbone: learn.BackboneInterface,
+	encoder: learn.EncoderInterface,
+	prompt: string,
+	file: string,
+	ids: readonly number[],
+	moved: boolean,
+): Promise<
+	Readonly<{ prompt: number; logits: readonly Float32Array[]; picks: readonly number[] }>
+> {
+	const raster = learn.decodeImage(await readFile(join(WORKSPACE_ROOT, 'tests', 'fixtures', file)))
+	const middle = (Math.floor(raster.height / 2) * raster.width + Math.floor(raster.width / 2)) * 3
+	const samples = moved
+		? raster.samples.map((value, at) => (at !== middle ? value : value === 255 ? 254 : value + 1))
+		: raster.samples
+	const embedding = await encoder.encode(
+		learn.prepareImage({ ...raster, samples }, encoder.projector),
+	)
+	const sequence = learn.buildImageSequence(backbone.tokenizer, prompt, [embedding])
+	const logits: Float32Array[] = []
+	for (const position of ids.keys()) {
+		logits.push(await backbone.predict([...sequence, ...ids.slice(0, position)]))
+	}
+	return {
+		prompt: learn.countSequenceRows(sequence),
+		logits,
+		picks: logits.map((row) => learn.computeTopK(row, 1)[0] ?? -1),
+	}
+}
+
+/**
  * Reads claim 5's recording of Ollama's alternatives beside both parts: the recording's rows and
  * digest, the parts' main chat rows, their sealed replay rows, and learn's replies. It compares
  * nothing.
@@ -2926,11 +3021,12 @@ export const STUDY_QWEN35_RUN = Object.freeze({ limit: 256, workers: 15, row: 0 
 /**
  * Holds what claim 3's narrowed reading pins on a main row it excludes: the segment Ollama writes for
  * a wire tool's own `items`, and the byte offset at which such a row first differs from learn's
- * render, as recorded on 2026-11-29.
+ * render, as recorded on 2026-11-29. The offset is one past `RENDERS_SEGMENT_START`, because the
+ * segment and the text of learn's render it displaces both open with a quotation mark.
  */
 export const STUDY_QWEN35_EXCLUSION = Object.freeze({
 	segment: '"items": {"type": "string"}, ',
-	offset: 651,
+	offset: RENDERS_SEGMENT_START + 1,
 })
 
 /** Names the reply classes the replies rubric reads, in the order a reply takes the first it fits. */

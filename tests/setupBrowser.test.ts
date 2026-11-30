@@ -1,0 +1,192 @@
+import type { PassCase } from './setup.js'
+import type { PassDevice } from './setupBrowser.js'
+import { requireValue } from '@orkestrel/test'
+import { readArchitecture, readGGUFHeader } from '@src/core'
+import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
+import {
+	buildPassKernelCase,
+	buildTinyBase,
+	buildTinyHybridBase,
+	buildTinyWeights,
+	computeReferenceFeature,
+	computeReferenceLogits,
+	computeRelativeError,
+	PASS_BLOCK_TOKENS,
+	TINY_ARCHITECTURE,
+	TINY_HYBRID_LIMIT,
+} from './setup.js'
+import {
+	buildEmbedForwardCase,
+	buildPredictForwardCase,
+	FORWARD_CASES,
+	FORWARD_PREDICT_CASES,
+	openPassDevice,
+	readPassPipeline,
+	runPassCase,
+} from './setupBrowser.js'
+
+describe('openPassDevice', () => {
+	it("opens the page's default adapter's device with the adapter's own buffer and binding limits", async () => {
+		const opened = await openPassDevice()
+		onTestFinished(() => opened.device.destroy())
+		const adapter = requireValue(await navigator.gpu.requestAdapter(), 'a WebGPU adapter')
+		expect([opened.limits.buffer, opened.limits.binding]).toStrictEqual([
+			adapter.limits.maxBufferSize,
+			adapter.limits.maxStorageBufferBindingSize,
+		])
+		expect([opened.vendor, opened.architecture]).toStrictEqual([
+			adapter.info.vendor,
+			adapter.info.architecture,
+		])
+	})
+})
+
+describe('readPassPipeline', () => {
+	const held: { opened?: PassDevice } = {}
+	beforeAll(async () => {
+		held.opened = await openPassDevice()
+	})
+
+	it('returns one pipeline per source and entry, and another for a rewritten source', async () => {
+		const { device, limits } = requireValue(held.opened, 'the pass device')
+		const kase = buildPassKernelCase('normalize rows', limits)
+		const pass = requireValue(kase.steps[0]?.passes[0], 'the normalize pass')
+		const memo = new Map<string, Promise<GPUComputePipeline>>()
+		const first = await readPassPipeline(device, memo, pass, undefined)
+		expect(await readPassPipeline(device, memo, pass, undefined)).toBe(first)
+		expect(memo.size).toBe(1)
+		const rewritten = await readPassPipeline(device, memo, pass, (source) => `${source}\n`)
+		expect(rewritten).not.toBe(first)
+		expect(memo.size).toBe(2)
+	})
+})
+
+describe('runPassCase', () => {
+	const held: { opened?: PassDevice } = {}
+	beforeAll(async () => {
+		held.opened = await openPassDevice()
+	})
+
+	it("reads back a case's output elements after its buffers and each step's writes", async () => {
+		const { device } = requireValue(held.opened, 'the pass device')
+		// No pass runs: the step writes 9 over the second of four elements, and the last three are read.
+		const written: PassCase = {
+			name: 'written state',
+			buffers: [new Uint8Array(Float32Array.of(1, 2, 3, 4).buffer)],
+			steps: [{ writes: [[0, 4, new Uint8Array(Float32Array.of(9).buffer)]], passes: [] }],
+			output: [1, 3],
+			reference: Float64Array.of(9, 3, 4),
+			bounds: Float64Array.of(0, 0, 0),
+			width: 3,
+		}
+		expect(Array.from(await runPassCase(device, written))).toStrictEqual([9, 3, 4])
+	})
+
+	it("rejects with the case's name when the device reports a validation error", async () => {
+		const { device } = requireValue(held.opened, 'the pass device')
+		// The write runs 4 bytes past the 16-byte state buffer.
+		const overrun: PassCase = {
+			name: 'overrun state',
+			buffers: [new Uint8Array(16)],
+			steps: [{ writes: [[0, 12, new Uint8Array(8)]], passes: [] }],
+			output: [0, 4],
+			reference: new Float64Array(4),
+			bounds: new Float64Array(4),
+			width: 4,
+		}
+		await expect(runPassCase(device, overrun)).rejects.toThrow('overrun state: ')
+	})
+
+	it('compiles each source as the rewrite leaves it', async () => {
+		const { device, limits } = requireValue(held.opened, 'the pass device')
+		const kase = buildPassKernelCase('normalize rows', limits)
+		await expect(
+			runPassCase(device, kase, (source) => `${source}\nnot a declaration`),
+		).rejects.toMatchObject({ code: 'DEVICE' })
+	})
+})
+
+describe('FORWARD_CASES', () => {
+	it('names a tiny base of each family, each with a stopped depth under its layers', () => {
+		expect(
+			FORWARD_CASES.map(([, base, limit, depth]) => {
+				const { family, layers } = readArchitecture(readGGUFHeader(base()).metadata)
+				return [family, depth < layers, PASS_BLOCK_TOKENS.length <= limit]
+			}),
+		).toStrictEqual([
+			['llama', true, true],
+			['qwen35', true, true],
+		])
+	})
+})
+
+describe('FORWARD_PREDICT_CASES', () => {
+	it('lists a cold and a warm predict of each base, each splitting the tokens after 5 rows', () => {
+		expect(
+			FORWARD_PREDICT_CASES.map(([name, , , split, past]) => [name, split, past]),
+		).toStrictEqual([
+			['the tiny Llama base, cold', 5, 0],
+			['the tiny Llama base, after 5 warm rows', 5, 5],
+			['the tiny hybrid base, cold', 5, 0],
+			['the tiny hybrid base, after 5 warm rows', 5, 5],
+		])
+		expect(PASS_BLOCK_TOKENS.length).toBeGreaterThan(5)
+	})
+})
+
+describe('buildEmbedForwardCase', () => {
+	it('builds the feature at the depth it names, under finite positive bounds', async () => {
+		const weights = buildTinyWeights()
+		const { kase } = await buildEmbedForwardCase(
+			'two blocks',
+			buildTinyBase(),
+			12,
+			PASS_BLOCK_TOKENS,
+			2,
+		)
+		const [near, far] = [2, 3].map((depth) =>
+			computeRelativeError(
+				computeReferenceFeature(weights, TINY_ARCHITECTURE, PASS_BLOCK_TOKENS, depth),
+				Float32Array.from(kase.reference),
+			),
+		)
+		expect(near).toBeLessThan(1e-5)
+		expect(far).toBeGreaterThan(1e-3)
+		expect(kase.output).toStrictEqual([0, TINY_ARCHITECTURE.dimension])
+		expect(kase.bounds).toHaveLength(TINY_ARCHITECTURE.dimension)
+		expect(kase.bounds.every((bound) => bound > 0 && Number.isFinite(bound))).toBe(true)
+	})
+})
+
+describe('buildPredictForwardCase', () => {
+	it("builds every token's logits from the cache row it names, under finite positive bounds", async () => {
+		const weights = buildTinyWeights()
+		const expected = computeReferenceLogits(weights, TINY_ARCHITECTURE, PASS_BLOCK_TOKENS)
+		for (const past of [0, 5]) {
+			const { kase } = await buildPredictForwardCase(
+				`past ${past}`,
+				buildTinyBase(),
+				12,
+				PASS_BLOCK_TOKENS,
+				5,
+				past,
+			)
+			expect(computeRelativeError(expected, Float32Array.from(kase.reference))).toBeLessThan(1e-5)
+			expect(kase.output).toStrictEqual([0, TINY_ARCHITECTURE.vocabulary])
+			expect(kase.bounds.every((bound) => bound > 0 && Number.isFinite(bound))).toBe(true)
+		}
+	})
+
+	it('refuses a base whose embedding is not F32', async () => {
+		await expect(
+			buildPredictForwardCase(
+				'quantized',
+				buildTinyHybridBase(),
+				TINY_HYBRID_LIMIT,
+				PASS_BLOCK_TOKENS,
+				5,
+				5,
+			),
+		).rejects.toThrow('quantized: the embedding is Q8_0, not F32')
+	})
+})
