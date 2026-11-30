@@ -781,7 +781,8 @@ export async function readPageAgreement(input: PageAgreementInput): Promise<Page
 
 /**
  * Reads each prompt's greedy reply on the graphics half, then on the CPU half over Web Workers with
- * the gap between its top two logits at each position, one backbone at a time.
+ * the gap between its top two logits at each position, one backbone at a time. Both halves read the
+ * same fixed-length `predict` loop, so each writes `input.tokens` tokens with no stop on either.
  *
  * @param input - The file, the limit, the prompts, the tokens, and the workers
  * @returns One reading per prompt, in order, and the adapter
@@ -795,8 +796,11 @@ export async function readPageGreedy(
 	try {
 		for (const prompt of input.prompts) {
 			const tokens = []
-			for await (const token of graphics.generate(prompt, { limit: input.tokens }))
-				tokens.push(token)
+			for (const _ of Array.from({ length: input.tokens })) {
+				const logits = await graphics.predict([...prompt, ...tokens])
+				const [first = 0] = computeTopK(logits, 1)
+				tokens.push(first)
+			}
 			replies.push(tokens)
 		}
 	} finally {
