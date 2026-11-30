@@ -100,7 +100,7 @@ describe('the provider invariants', () => {
 				'usage total differs from its sum',
 			],
 		],
-	] as const)('%s', (_, reply, findings) => {
+	] as const)('scans a reply whose invariants %s', (_, reply, findings) => {
 		expect(
 			scanStudyConsumerReply(
 				buildStudyConsumerTurn({ ollama: [1, 2], learned: [1, 2], ended: 'end', reply }),
@@ -141,7 +141,7 @@ describe('a consumer judgment', () => {
 			'invariants',
 			'unsuccessful',
 		],
-	] as const)('%s', (_, options, property, verdict) => {
+	] as const)('judges a recorded turn and %s', (_, options, property, verdict) => {
 		const turn = buildStudyConsumerTurn(options)
 		expect(isStudyConsumerTurn(JSON.parse(JSON.stringify(turn)))).toBe(true)
 		expect(
@@ -164,7 +164,7 @@ describe('a consumer judgment', () => {
 	it.each([
 		['leaves a turn with a harness fault unknown', 'divergence', 'unknown'],
 		['still judges that turn’s provider invariants', 'invariants', 'achieved'],
-	] as const)('%s', (_, property, verdict) => {
+	] as const)('reads a faulted turn and %s', (_, property, verdict) => {
 		const turn = {
 			...buildStudyConsumerTurn({ ollama: [1, 2], learned: [7, 2], ended: 'limit' }),
 			tokens: [],

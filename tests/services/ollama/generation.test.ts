@@ -1,3 +1,4 @@
+import type { AgentChunk } from '@orkestrel/agent'
 import type { BackboneInterface, TokenizerInterface } from '@src/core'
 import { createAgent } from '@orkestrel/agent'
 import { requireValue } from '@orkestrel/test'
@@ -33,7 +34,7 @@ import {
 	SPEED_PREFILL,
 	SPEED_TOKENS,
 	UNCLEAN_TEXT,
-} from '../setup.js'
+} from '../../setup.js'
 import {
 	INSTRUCT_360M_BASE_DIGEST,
 	INSTRUCT_360M_ROOT,
@@ -44,7 +45,7 @@ import {
 	readModelFiles,
 	SERVICE_EXECUTORS,
 	SPEED_FLOOR,
-} from '../setupServer.js'
+} from '../../setupServer.js'
 
 describe.each(INSTRUCT_MODELS)(
 	'greedy generation on $name in the strict mode over 15 Node workers',
@@ -188,10 +189,11 @@ describe('one user turn on Qwen3.5-0.8B q8_0 through createAgent with thinking o
 				prompt: { content: SERVICE_QUESTION },
 				think: false,
 			})
-			const arrivals: Array<readonly [content: string, at: number]> = []
-			for await (const chunk of run.events) {
-				if (chunk.category === 'token') arrivals.push([chunk.content, performance.now()])
-			}
+			const received: Array<readonly [chunk: AgentChunk, at: number]> = []
+			for await (const chunk of run.events) received.push([chunk, performance.now()])
+			const arrivals = received.flatMap(([chunk, at]) =>
+				chunk.category === 'token' ? [[chunk.content, at] as const] : [],
+			)
 			const result = await run.result
 			const elapsed = performance.now() - asked
 			const [sent, tokens, reason] = requireValue(

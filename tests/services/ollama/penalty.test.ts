@@ -25,8 +25,8 @@ import {
 	readStudyQwen35Vocabulary,
 	runStudyQwen35PenaltyRow,
 	runStudyQwen35PresenceRow,
-} from '../setupStudy.js'
-import { QWEN35_DIGEST } from '../setupServer.js'
+} from '../../setupStudy.js'
+import { QWEN35_DIGEST } from '../../setupServer.js'
 import { PRESENCE_WINDOW } from '@src/core'
 import { requireValue } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
@@ -34,19 +34,21 @@ import { describe, expect, it } from 'vitest'
 // Claim 7 of step 1's design, read on the sealed `presence` set: learn is forced, in the strict mode
 // on Ollama's 0.8B file, on each main row's prompt and on Ollama 0.40.19's emitted tokens, and at each
 // position a sampler picks from learn's next-token logits at the sealed presence penalty and at none.
-// Learn's picks are the committed rows tests/service/fixtures/presenceRows.json, recorded on
-// 2026-11-29 before any comparison with Ollama's tokens, and Ollama's output is the committed replay
-// tests/service/fixtures/presence.json, one sealed result a scenario. A row is read up to its first
-// entry whose bytes map to no single id, which cuts `presence-012` at position 65 and no other main
-// row. The rubric's `agree` and `plain` rules read the picks over the decisive positions of the main
-// rows, pooled, and its control from Ollama, the `floor` and `unpenalized` rules, reads the replay
-// alone. The reserve and open rows are not scored. One row is run again here from this source.
+// Learn's picks are the committed rows tests/services/ollama/fixtures/presenceRows.json, recorded
+// on 2026-11-29 before any comparison with Ollama's tokens, and Ollama's output is the committed
+// replay tests/services/ollama/fixtures/presence.json, one sealed result a scenario. A row is read
+// up to its first entry whose bytes map to no single id, which cuts `presence-012` at position 65
+// and no other main row. The rubric's `agree` and `plain` rules read the picks over the decisive
+// positions of the main rows, pooled, and its control from Ollama, the `floor` and `unpenalized`
+// rules, reads the replay alone. The reserve and open rows are not scored. One row is run again
+// here from this source.
 //
 // The `penalty` set's cases keep its sealed reading, which cannot fail by construction, so it decides
 // no part of claim 7. That set reads learn's greedy runs in the fast mode at a presence penalty of 1.5,
-// the committed rows tests/service/fixtures/penaltyRows.json, against the committed replay
-// tests/service/fixtures/penalty.json up to the first position its rubric reads as not decisive; one
-// row is run again here from this source, and its reserve and open rows are not scored.
+// the committed rows tests/services/ollama/fixtures/penaltyRows.json, against the committed replay
+// tests/services/ollama/fixtures/penalty.json up to the first position its rubric reads as not
+// decisive; one row is run again here from this source, and its reserve and open rows are not
+// scored.
 
 describe('Sampler', () => {
 	// The `penalty` set: the sealed reading that cannot fail.

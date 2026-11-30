@@ -1,5 +1,5 @@
 import type { GGUFHeader, SafetensorsTensor } from '@src/core'
-import type { CheckpointFiles, ModelFiles } from '../setupServer.js'
+import type { CheckpointFiles, ModelFiles } from '../../setupServer.js'
 import { requireValue } from '@orkestrel/test'
 import { join } from 'node:path'
 import {
@@ -24,7 +24,7 @@ import {
 	widenTensor,
 } from '@src/core'
 import { beforeAll, describe, expect, it } from 'vitest'
-import { buildLlamaSources, buildShardNames, buildShards } from '../setup.js'
+import { buildLlamaSources, buildShardNames, buildShards } from '../../setup.js'
 import {
 	digestFile,
 	INSTRUCT_BASE_DIGEST,
@@ -32,7 +32,7 @@ import {
 	INSTRUCT_ROOT,
 	readCheckpointFiles,
 	readModelFiles,
-} from '../setupServer.js'
+} from '../../setupServer.js'
 
 describe('importBase on SmolLM2-135M', () => {
 	const held: {
@@ -227,7 +227,7 @@ describe('importBase on SmolLM2-135M', () => {
 })
 
 // SmolLM2-135M-Instruct at Hugging Face commit `12fd25f`, the checkpoint the exit criterion reads,
-// sits beside the pinned base; `tests/setupService.ts` checks its pinned digests before this runs.
+// sits beside the pinned base; `tests/setupServices.ts` checks its pinned digests before this runs.
 describe('importBase on SmolLM2-135M-Instruct, with its tokenizer_config.json', () => {
 	const held: {
 		files?: CheckpointFiles

@@ -457,8 +457,9 @@ describe('NodeThreadHost', () => {
 		).rejects.toMatchObject({ code: 'THREAD' })
 	})
 
-	for (const [fault, program, context] of FAULTING_PROGRAMS) {
-		it(`wakes a blocked wait with THREAD, naming a worker that ${fault} on its first command`, async () => {
+	it.for(FAULTING_PROGRAMS)(
+		'wakes a blocked wait with THREAD, naming a worker that %s on its first command',
+		async ([, program, context]) => {
 			const host = new NodeThreadHost({ size: 2, timeout: 10_000 })
 			onTestFinished(() => host.destroy())
 			const control = new Int32Array(new SharedArrayBuffer((CONTROL_SLOTS.bounds + 3) * 4))
@@ -482,8 +483,8 @@ describe('NodeThreadHost', () => {
 			const after = performance.now()
 			expect(() => host.wait(control, CONTROL_SLOTS.done, value, 30)).not.toThrow()
 			expect(performance.now() - after).toBeGreaterThanOrEqual(25)
-		})
-	}
+		},
+	)
 
 	it('throws THREAD at the next wait for a worker that failed between waits', async () => {
 		const host = new NodeThreadHost({ size: 2, timeout: 10_000 })

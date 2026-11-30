@@ -27,7 +27,7 @@ import {
 	readJinjaMember,
 	renderJinjaType,
 	renderJinjaValue,
-	renderQuoted,
+	quoteFaultText,
 } from '../helpers.js'
 
 /**
@@ -264,7 +264,7 @@ export class ChatTemplate implements ChatTemplateInterface {
 				)
 			}
 			const text = renderJinjaValue(message)
-			throw buildJinjaRefusal(`raised an exception: ${renderQuoted(text)}`, { message: text })
+			throw buildJinjaRefusal(`raised an exception: ${quoteFaultText(text)}`, { message: text })
 		}
 		const value = this.#evaluate(callee, frames)
 		throw buildJinjaRefusal(`calls ${renderJinjaType(value)}, which is not a function`, {

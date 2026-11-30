@@ -1,4 +1,11 @@
-import type { EncoderInput, ForwardOptions, GGUFHeader, GGUFValue } from '@src/core'
+import type {
+	BackboneInterface,
+	EncoderInput,
+	ForwardOptions,
+	GGUFHeader,
+	GGUFValue,
+} from '@src/core'
+import type { HeadFixture } from '../../setup.js'
 import {
 	buildGGUF,
 	buildHeadGGUF,
@@ -43,7 +50,7 @@ import {
 	waitForDelay,
 } from '@orkestrel/test'
 import { MAX_TIMEOUT_MS } from '@orkestrel/timeout'
-import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildHeadFixture,
 	buildTinyDrafterFile,
@@ -592,19 +599,30 @@ describe('createDrafter', () => {
 	})
 })
 
-describe('createHead', async () => {
-	const backbone = await createBackbone(new MemorySource(BASE), {
-		executor: new SerialExecutor(),
-		strict: true,
-	})
-	const fixture = await buildHeadFixture(JUDGE_QUESTIONS.choice, backbone.digest, 2, 7)
-	const bytes = buildHeadGGUF(fixture.record, fixture.weights)
-	const header = readGGUFHeader(bytes)
-	const data = bytes.subarray(header.offset)
+describe('createHead', () => {
+	const held: {
+		backbone?: BackboneInterface
+		fixture?: HeadFixture
+		bytes?: Uint8Array<ArrayBuffer>
+	} = {}
 
-	afterAll(() => backbone.destroy())
+	beforeAll(async () => {
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: new SerialExecutor(),
+			strict: true,
+		})
+		held.backbone = backbone
+		const fixture = await buildHeadFixture(JUDGE_QUESTIONS.choice, backbone.digest, 2, 7)
+		held.fixture = fixture
+		held.bytes = buildHeadGGUF(fixture.record, fixture.weights)
+	})
+
+	afterAll(() => held.backbone?.destroy())
 
 	it('reads a head file bound to its backbone, named by the digest of its bytes', async () => {
+		const backbone = requireValue(held.backbone, 'the backbone')
+		const fixture = requireValue(held.fixture, 'the head fixture')
+		const bytes = requireValue(held.bytes, 'the head file')
 		const head = await createHead(new MemorySource(bytes), { backbone })
 		expect(head.record).toEqual(fixture.record)
 		expect(head.digest).toBe(await digestBytes(bytes))
@@ -612,6 +630,8 @@ describe('createHead', async () => {
 	})
 
 	it('refuses a head fitted on another base, at a depth past the layers, or over another width with BINDING', async () => {
+		const backbone = requireValue(held.backbone, 'the backbone')
+		const fixture = requireValue(held.fixture, 'the head fixture')
 		const narrow = await buildHeadFixture(JUDGE_QUESTIONS.choice, backbone.digest, 2, 7)
 		for (const file of [
 			buildHeadGGUF({ ...fixture.record, base: 'f'.repeat(64) }, fixture.weights),
@@ -630,6 +650,10 @@ describe('createHead', async () => {
 	})
 
 	it('refuses a file without a record with RECORD, without a head tensor with FORMAT, and an aborted read with ABORT', async () => {
+		const backbone = requireValue(held.backbone, 'the backbone')
+		const bytes = requireValue(held.bytes, 'the head file')
+		const header = readGGUFHeader(bytes)
+		const data = bytes.subarray(header.offset)
 		await expect(
 			createHead(new MemorySource(buildGGUF(new Map(), header.tensors, data)), { backbone }),
 		).rejects.toMatchObject({ code: 'RECORD' })
@@ -651,6 +675,8 @@ describe('createHead', async () => {
 	})
 
 	it('creates a learn judge over the backbone and its heads', async () => {
+		const backbone = requireValue(held.backbone, 'the backbone')
+		const bytes = requireValue(held.bytes, 'the head file')
 		const judge = createLearnJudge({
 			backbone,
 			heads: [await createHead(new MemorySource(bytes), { backbone })],

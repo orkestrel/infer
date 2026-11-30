@@ -1,3 +1,4 @@
+import type { BackboneOptions } from '@src/core'
 import { captureError, requireValue } from '@orkestrel/test'
 import {
 	buildMatrixParts,
@@ -15,7 +16,7 @@ import {
 	repackQ8_0Run,
 	resolvePassShader,
 } from '@src/core'
-import { describe, expect, it } from 'vitest'
+import { beforeAll, describe, expect, it } from 'vitest'
 import {
 	buildTinyBase,
 	buildTinyHybridBase,
@@ -26,13 +27,20 @@ import {
 	TINY_HYBRID_LIMIT,
 } from '../../../setup.js'
 
-const LLAMA = await createBackboneOptions(buildTinyBase(), 12)
-const HYBRID = await createBackboneOptions(buildTinyHybridBase(), TINY_HYBRID_LIMIT)
-await Promise.all([LLAMA.executor.destroy(), HYBRID.executor.destroy()])
-
 describe('planPasses', () => {
+	const held: { llama?: BackboneOptions; hybrid?: BackboneOptions } = {}
+
+	beforeAll(async () => {
+		held.llama = await createBackboneOptions(buildTinyBase(), 12)
+		held.hybrid = await createBackboneOptions(buildTinyHybridBase(), TINY_HYBRID_LIMIT)
+		await Promise.all([held.llama.executor.destroy(), held.hybrid.executor.destroy()])
+	})
+
 	it('plans a cold forward whose every binding sits aligned inside its buffer and within the limits', () => {
-		for (const options of [LLAMA, HYBRID]) {
+		for (const options of [
+			requireValue(held.llama, 'the llama options'),
+			requireValue(held.hybrid, 'the hybrid options'),
+		]) {
 			const { architecture, limit } = options.context
 			const plan = planPasses({
 				architecture,
@@ -76,10 +84,11 @@ describe('planPasses', () => {
 	})
 
 	it('runs each block as its mixer and its feed-forward half, the delta blocks cold from row 0 alone', () => {
-		const { architecture, limit } = HYBRID.context
+		const hybrid = requireValue(held.hybrid, 'the hybrid options')
+		const { architecture, limit } = hybrid.context
 		const input = {
 			architecture,
-			weights: HYBRID.weights,
+			weights: hybrid.weights,
 			limit,
 			limits: PASS_LIMITS,
 			count: 2,
@@ -103,11 +112,12 @@ describe('planPasses', () => {
 	})
 
 	it('splits the embedding by rows across bindings, covering each row once, when a small binding holds the state', () => {
-		const { architecture, limit } = LLAMA.context
+		const llama = requireValue(held.llama, 'the llama options')
+		const { architecture, limit } = llama.context
 		const state = computeMemoryLayout(architecture, limit).weights
 		const plan = planPasses({
 			architecture,
-			weights: LLAMA.weights,
+			weights: llama.weights,
 			limit,
 			limits: { ...PASS_LIMITS, binding: state },
 			count: 1,
@@ -128,10 +138,11 @@ describe('planPasses', () => {
 	})
 
 	it('refuses rows past the limit, no rows, and a depth past the blocks with ARGUMENT', () => {
-		const { architecture, limit } = LLAMA.context
+		const llama = requireValue(held.llama, 'the llama options')
+		const { architecture, limit } = llama.context
 		const input = {
 			architecture,
-			weights: LLAMA.weights,
+			weights: llama.weights,
 			limit,
 			limits: PASS_LIMITS,
 			count: 2,
@@ -151,11 +162,12 @@ describe('planPasses', () => {
 	})
 
 	it('refuses a state past the binding limit, and a buffer past the buffer limit, with DEVICE', () => {
-		const { architecture, limit } = LLAMA.context
+		const llama = requireValue(held.llama, 'the llama options')
+		const { architecture, limit } = llama.context
 		const state = computeMemoryLayout(architecture, limit).weights
 		const input = {
 			architecture,
-			weights: LLAMA.weights,
+			weights: llama.weights,
 			limit,
 			limits: PASS_LIMITS,
 			count: 1,
@@ -173,11 +185,19 @@ describe('planPasses', () => {
 })
 
 describe('buildPassWeights', () => {
+	const held: { hybrid?: BackboneOptions } = {}
+
+	beforeAll(async () => {
+		held.hybrid = await createBackboneOptions(buildTinyHybridBase(), TINY_HYBRID_LIMIT)
+		await held.hybrid.executor.destroy()
+	})
+
 	it('copies the weights, repacks each Q8_0 run in place, and appends the rotary table', () => {
-		const { architecture, limit, memory } = HYBRID.context
+		const hybrid = requireValue(held.hybrid, 'the hybrid options')
+		const { architecture, limit, memory } = hybrid.context
 		const input = {
 			architecture,
-			weights: HYBRID.weights,
+			weights: hybrid.weights,
 			limit,
 			limits: PASS_LIMITS,
 			count: 1,
@@ -187,7 +207,7 @@ describe('buildPassWeights', () => {
 		const bytes = new Uint8Array(memory.buffer)
 		const weights = buildPassWeights(bytes, input)
 		const base = computeMemoryLayout(architecture, limit).weights
-		const { embedding, norm } = HYBRID.weights
+		const { embedding, norm } = hybrid.weights
 		expect(embedding.format).toBe('Q8_0')
 		const size = (embedding.rows * architecture.dimension * 34) / 32
 		expect(weights.length).toBe(planPasses(input).buffers[1])

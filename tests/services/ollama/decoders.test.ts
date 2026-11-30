@@ -1,5 +1,5 @@
 import type { ByteSourceInterface, GGUFHeader } from '@src/core'
-import type { DecodeEntry, DecodeRecord } from '../setup.js'
+import type { DecodeEntry, DecodeRecord } from '../../setup.js'
 import { requireValue } from '@orkestrel/test'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
@@ -34,25 +34,26 @@ import {
 	readDecodeTensor,
 	scanDecodeChange,
 	summarizeDecodeEntries,
-} from '../setup.js'
+} from '../../setup.js'
 import {
 	INSTRUCT_ROOT,
 	OLLAMA_MODELS,
 	WORKSPACE_ROOT,
 	readCheckpointFiles,
-} from '../setupServer.js'
+} from '../../setupServer.js'
 import {
 	STUDY_FAULT_REGIONS,
 	STUDY_QWEN4B_TENSOR,
 	flipStudyScales,
 	swapStudyByte,
-} from '../setupStudy.js'
+} from '../../setupStudy.js'
 
 // These proofs read learn's `widenTensor` and its strict kernel against unquantized weights by the
 // decoder rule in tests/setup.ts. The rehearsal reads Ollama's SmolLM2-135M-Instruct files against
-// the pinned safetensors. The 4B suite scores the committed rows tests/service/fixtures/decodeRows.json
-// and reads some of their tensors again from Ollama's `qwen3.5:4b-q4_K_M` and `4b-bf16` blobs, saved
-// git-ignored as tmp/ref/qwen35-4b/model.gguf and tmp/ref/qwen35-4b-bf16/model.gguf.
+// the pinned safetensors. The 4B suite scores the committed rows
+// tests/services/ollama/fixtures/decodeRows.json and reads some of their tensors again from
+// Ollama's `qwen3.5:4b-q4_K_M` and `4b-bf16` blobs, saved git-ignored as
+// tmp/ref/qwen35-4b/model.gguf and tmp/ref/qwen35-4b-bf16/model.gguf.
 
 describe('readDecodeTensor', () => {
 	it('passes a gap of half a step with the Q8_0 allowance and fails a wider one', () => {
@@ -332,7 +333,7 @@ describe('readDecodeTensor', () => {
 
 		beforeAll(async () => {
 			const text = await readFile(
-				join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'decodeRows.json'),
+				join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'decodeRows.json'),
 				'utf8',
 			)
 			read.digest = createHash('sha256').update(text).digest('hex')

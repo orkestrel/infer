@@ -137,7 +137,8 @@ export const STUDY_AGREEMENT_SOURCES: readonly string[] = Object.freeze([
 export const STUDY_AGREEMENT_REPLAY = join(
 	WORKSPACE_ROOT,
 	'tests',
-	'service',
+	'services',
+	'ollama',
 	'fixtures',
 	'recording.json',
 )
@@ -323,7 +324,7 @@ export const STUDY_QWEN_REPLAY: Readonly<{
 	readonly digest: string
 	readonly decisive: Readonly<Record<string, number>>
 }> = Object.freeze({
-	path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'qwen.json'),
+	path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'qwen.json'),
 	digest: '5cae890615a545cb28445413d821cec334765bf061d00373f95026839c59cd6c',
 	decisive: Object.freeze({
 		prose: 395,
@@ -349,7 +350,7 @@ export const STUDY_QWEN_ROWS: Readonly<{
 	readonly clean: string
 	readonly flipped: string
 }> = Object.freeze({
-	path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'qwenRows.json'),
+	path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'qwenRows.json'),
 	clean: '719cc0017804d70bf199dbee3c4f49035138364f0999ae81729caf3240e9411c',
 	flipped: 'cbb8f8122e307cee4cbc18460bddac443d825f6c924d120d601d1ba5bca9a0f5',
 })
@@ -532,7 +533,7 @@ export const STUDY_QWEN4B_REPLAY: Readonly<{
 	readonly digest: string
 	readonly decisive: Readonly<Record<string, number>>
 }> = Object.freeze({
-	path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'qwen4b.json'),
+	path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'qwen4b.json'),
 	digest: '08af09a5db4eb28725fa380a4b90691b83369340abe16ee22b222d28b4bab326',
 	decisive: Object.freeze({ mixed: 641 }),
 })
@@ -550,7 +551,7 @@ export const STUDY_QWEN4B_ROWS: Readonly<{
 	readonly clean: string
 	readonly flipped: string
 }> = Object.freeze({
-	path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'qwen4bRows.json'),
+	path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'qwen4bRows.json'),
 	clean: '729836a7648cf024a41ebe0051eb337d211467ec454f40bc76b998abd7749914',
 	flipped: '3e46a77ce727c4c0a3592d0d963b974ea944923b44aabb31251015e5919b77be',
 })
@@ -658,7 +659,7 @@ export interface StudyCompressedReplay {
 export const STUDY_COMPRESSED_REPLAYS: Readonly<Record<string, StudyCompressedReplay>> =
 	Object.freeze({
 		q8: {
-			path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'compressedQ8.json'),
+			path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'compressedQ8.json'),
 			digest: 'eba30abd5c8975778f3e32019b14c4f15235254470ab9ad57525d62345001ccc',
 			result: '72f73199-bc57-4bdc-b41d-2b9ae731a4bd',
 			rows: 'cd1fc64945954a746fe8a8363bf23f3dead902ceacb628abb87cfa12524bc802',
@@ -673,7 +674,7 @@ export const STUDY_COMPRESSED_REPLAYS: Readonly<Record<string, StudyCompressedRe
 			},
 		},
 		q6k: {
-			path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'compressedQ6K.json'),
+			path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'compressedQ6K.json'),
 			digest: '0cc2934b20d2a6918fdd9112e0a87a0ce819bc4b50a6cbb52af9c6dcb5cfd926',
 			result: '42adfeab-cb31-4861-bd04-25c4a9907c72',
 			rows: '12514c3d1d11838752aa1901d84610f6425d9ada89fbb1750464654b62692787',
@@ -688,7 +689,7 @@ export const STUDY_COMPRESSED_REPLAYS: Readonly<Record<string, StudyCompressedRe
 			},
 		},
 		q4km: {
-			path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'compressedQ4KM.json'),
+			path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'compressedQ4KM.json'),
 			digest: 'f0c13e8d4d2339003eadc82277fc3bb1e14a1babeaef23f3eaeda529b2364035',
 			result: '0b709ecd-0b53-43da-b595-ffa6977c443f',
 			rows: '1cb2904af51426b812f567e3b6102e8d6d9f33f60cf26cf69de40a70f2b5c737',
@@ -1789,7 +1790,7 @@ export const STUDY_QWEN35_PRESENCE_SEALS: Readonly<Record<string, string>> = Obj
  * rendered on 2026-11-29 from the sealed results under the ignored `tmp/studies/presence/`.
  */
 export const STUDY_QWEN35_PRESENCE_REPLAY: StudyQwen35Pin = Object.freeze({
-	path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'presence.json'),
+	path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'presence.json'),
 	digest: '266852ce6d9b5002cdcf3a1d4a1c703f688d022bc9e81c3773ec91e823781aa4',
 })
 
@@ -1798,7 +1799,7 @@ export const STUDY_QWEN35_PRESENCE_REPLAY: StudyQwen35Pin = Object.freeze({
  * on 2026-11-29 before any comparison with Ollama's tokens.
  */
 export const STUDY_QWEN35_PRESENCE_ROWS: StudyQwen35Pin = Object.freeze({
-	path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'presenceRows.json'),
+	path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'presenceRows.json'),
 	digest: '1fdf1995e55443052817da4f0c528da72981eca1fd719749703b94a3954fc3d9',
 })
 
@@ -1819,11 +1820,11 @@ export const STUDY_QWEN35_IMAGE_PARTS: readonly StudyQwen35ImagePart[] = Object.
 export const STUDY_QWEN35_IMAGE_REPLAYS: Readonly<Record<StudyQwen35ImagePart, StudyQwen35Pin>> =
 	Object.freeze({
 		images: {
-			path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'images.json'),
+			path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'images.json'),
 			digest: '3a376d68c6f53cf9297fff67d814a48606032b55b7bb1d996a3ab5cd36782cf1',
 		},
 		jpeg: {
-			path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'jpeg.json'),
+			path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'jpeg.json'),
 			digest: '3d58e504a8488b2c8d8145cdf3a904561eb3a3a31e772ca984225439b4afe849',
 		},
 	})
@@ -1836,11 +1837,11 @@ export const STUDY_QWEN35_IMAGE_REPLAYS: Readonly<Record<StudyQwen35ImagePart, S
 export const STUDY_QWEN35_IMAGE_ROWS: Readonly<Record<StudyQwen35ImagePart, StudyQwen35Pin>> =
 	Object.freeze({
 		images: {
-			path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'imagesRows.json'),
+			path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'imagesRows.json'),
 			digest: '60a58e48b3e94b0c0edcf6c6195af21f48f5199dc982d86c64a269b7cac5267d',
 		},
 		jpeg: {
-			path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'jpegRows.json'),
+			path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'jpegRows.json'),
 			digest: 'd4ee5d36a5150d6750fc8b145761cd4170437a7ecc304dd9abea5889be341b9c',
 		},
 	})
@@ -1852,7 +1853,7 @@ export const STUDY_QWEN35_IMAGE_ROWS: Readonly<Record<StudyQwen35ImagePart, Stud
  * SHA-256 as `result`, and the request bytes by theirs as `seal`.
  */
 export const STUDY_QWEN35_ALTERNATIVES_REPLAY: StudyQwen35Pin = Object.freeze({
-	path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'alternatives.json'),
+	path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'alternatives.json'),
 	digest: '26289b42b88b1cc7659062319a36365fc8d7088fd1f9f3672be53ed0d9108685',
 })
 
@@ -1927,7 +1928,8 @@ export const STUDY_QWEN35_IMAGE_DIVERGENCES: Readonly<
 export const STUDY_QWEN35_PIXELS_REPLAY = join(
 	WORKSPACE_ROOT,
 	'tests',
-	'service',
+	'services',
+	'ollama',
 	'fixtures',
 	'pixels.json',
 )
@@ -2837,19 +2839,19 @@ export const STUDY_QWEN35_REPLAYS: Readonly<
 	Record<'renders' | 'replies' | 'draft' | 'penalty', StudyQwen35Pin>
 > = Object.freeze({
 	renders: {
-		path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'renders.json'),
+		path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'renders.json'),
 		digest: 'c7eaac1859982f5ff92c8df78f68f6e217288dbdc65a9410b69ae8fc641e277a',
 	},
 	replies: {
-		path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'replies.json'),
+		path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'replies.json'),
 		digest: '0e473ada5516f9a8e78c372dcbe9c4f24a9a5c667494dfe35040e9b22ce44898',
 	},
 	draft: {
-		path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'draft.json'),
+		path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'draft.json'),
 		digest: '2ea5bbfe445b24d129439609c788f5a42f0ac35c95f82e4d82e71f5728053c21',
 	},
 	penalty: {
-		path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'penalty.json'),
+		path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'penalty.json'),
 		digest: '26b628451209b6f42a0f1035602822d13808b6dff77d52f5bae76726ffe44ac5',
 	},
 })
@@ -2860,7 +2862,7 @@ export const STUDY_QWEN35_REPLAYS: Readonly<
  * rendered on 2026-11-29 from the sealed results under the ignored `tmp/studies/addenda/`.
  */
 export const STUDY_QWEN35_THINKING_REPLAY: StudyQwen35Pin = Object.freeze({
-	path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'thinking.json'),
+	path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'thinking.json'),
 	digest: '91b8c2fc4ae6c099b069ba346879e35821b6ef171b1cc7dbd54756b69dab5b77',
 })
 
@@ -2893,11 +2895,11 @@ export const STUDY_QWEN35_THINKING_JOURNAL: Readonly<Record<string, string>> = O
 export const STUDY_QWEN35_ROWS: Readonly<Record<'draft' | 'penalty', StudyQwen35Pin>> =
 	Object.freeze({
 		draft: {
-			path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'draftRows.json'),
+			path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'draftRows.json'),
 			digest: '4935987b4aabd51e3acfd61a12f84028df45085594d3643c8a69341f15d83338',
 		},
 		penalty: {
-			path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'penaltyRows.json'),
+			path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'penaltyRows.json'),
 			digest: '0bd0465e2e37b552ed1049700ef8ebc84e8da753b4ddd7b8afc041140036c611',
 		},
 	})

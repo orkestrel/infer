@@ -11,15 +11,15 @@ import {
 	MemorySource,
 } from '@src/core'
 import { createNodeThreadHost } from '@src/server'
-import type { RecordingBackbone } from '../setup.js'
+import type { RecordingBackbone } from '../../setup.js'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
 	createRecordingBackbone,
 	SERVICE_MESSAGES,
 	SERVICE_QUESTION,
 	UNCLEAN_TEXT,
-} from '../setup.js'
-import { INSTRUCT_BASE_DIGEST, INSTRUCT_ROOT, readCheckpointFiles } from '../setupServer.js'
+} from '../../setup.js'
+import { INSTRUCT_BASE_DIGEST, INSTRUCT_ROOT, readCheckpointFiles } from '../../setupServer.js'
 
 // The exit criterion's real consumer: `createAgent` with its default options streams a reply from a
 // learn provider with its default sampler on the Instruct file, through a backbone at its defaults:

@@ -1,3 +1,4 @@
+import type { BackboneInterface } from '@src/core'
 import {
 	buildHeadGGUF,
 	compileKernel,
@@ -11,7 +12,7 @@ import {
 } from '@src/core'
 import { requireValue } from '@orkestrel/test'
 import { createNodeThreadHost } from '@src/server'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
 	buildHeadFixture,
 	buildTinyBase,
@@ -51,8 +52,9 @@ import {
 // KERNEL_PROGRAM on four workers, writes the bits the serial executor writes, the activation
 // quantizer running on the calling thread before the shares.
 describe('the block multiplies over Node worker threads', () => {
-	for (const [format] of BLOCK_MATRICES) {
-		it(`multiplies ${format} blocks on four workers to the serial bits, at 5 and 64 tokens`, async () => {
+	it.for(BLOCK_MATRICES)(
+		'multiplies %s blocks on four workers to the serial bits, at 5 and 64 tokens',
+		async ([format]) => {
 			for (const count of [5, BLOCK_LIMIT]) {
 				const shared = createBlockContext(format, count, { shared: true })
 				const single = createBlockContext(format, count)
@@ -77,23 +79,24 @@ describe('the block multiplies over Node worker threads', () => {
 					),
 				).toBe(true)
 			}
-		})
-	}
+		},
+	)
 })
 
 // K6, the Node-worker half: each compressed fixture reads the digest the serial executor reads,
 // through KERNEL_PROGRAM on three Node workers.
 describe('the strict forward over compressed fixtures on Node worker threads', () => {
-	for (const [name, plan] of COMPRESSED_FIXTURES) {
-		it(`reads the committed digest of the ${name} fixture on three Node workers`, async () => {
+	it.for(COMPRESSED_FIXTURES)(
+		'reads the committed digest of the %s fixture on three Node workers',
+		async ([name, plan]) => {
 			const { compressed } = buildCompressedBase(plan)
 			const digest = await computeCompressedDigest(
 				compressed,
 				createThreadExecutor(createNodeThreadHost({ size: 3 })),
 			)
 			expect(digest).toBe(COMPRESSED_DIGESTS[name])
-		})
-	}
+		},
+	)
 })
 
 const BASE = buildTinyBase()
@@ -104,27 +107,37 @@ const STATES: ReadonlyArray<readonly number[]> = [
 	[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
 ]
 
-describe('a backbone and a judge over Node worker threads', async () => {
-	const threaded = await createBackbone(new MemorySource(BASE), {
-		executor: createThreadExecutor(createNodeThreadHost({ size: 3 })),
-		strict: true,
-		limit: 12,
-	})
-	const serial = await createBackbone(new MemorySource(BASE), {
-		executor: createSerialExecutor(),
-		strict: true,
-		limit: 12,
-	})
-	const fast = await createBackbone(new MemorySource(BASE), {
-		executor: createThreadExecutor(createNodeThreadHost({ size: 3 })),
-		limit: 12,
+describe('a backbone and a judge over Node worker threads', () => {
+	const held: {
+		threaded?: BackboneInterface
+		serial?: BackboneInterface
+		fast?: BackboneInterface
+	} = {}
+
+	beforeAll(async () => {
+		held.threaded = await createBackbone(new MemorySource(BASE), {
+			executor: createThreadExecutor(createNodeThreadHost({ size: 3 })),
+			strict: true,
+			limit: 12,
+		})
+		held.serial = await createBackbone(new MemorySource(BASE), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 12,
+		})
+		held.fast = await createBackbone(new MemorySource(BASE), {
+			executor: createThreadExecutor(createNodeThreadHost({ size: 3 })),
+			limit: 12,
+		})
 	})
 
 	afterAll(async () => {
-		await Promise.all([threaded.destroy(), serial.destroy(), fast.destroy()])
+		await Promise.all([held.threaded?.destroy(), held.serial?.destroy(), held.fast?.destroy()])
 	})
 
 	it('embeds every state at every depth to the bits of the serial executor in the strict mode', async () => {
+		const threaded = requireValue(held.threaded, 'the threaded backbone')
+		const serial = requireValue(held.serial, 'the serial backbone')
 		for (const tokens of STATES) {
 			for (const depth of [1, 2, 3]) {
 				expect(
@@ -135,6 +148,7 @@ describe('a backbone and a judge over Node worker threads', async () => {
 	})
 
 	it('embeds within 1e-5 of the independent forward in the fast mode', async () => {
+		const fast = requireValue(held.fast, 'the fast backbone')
 		const weights = buildTinyWeights()
 		for (const tokens of STATES) {
 			expect(
@@ -147,6 +161,9 @@ describe('a backbone and a judge over Node worker threads', async () => {
 	})
 
 	it('predicts every step over the cache to the bits of the serial executor in the strict mode, and within 1e-5 of the independent forward in the fast mode', async () => {
+		const threaded = requireValue(held.threaded, 'the threaded backbone')
+		const serial = requireValue(held.serial, 'the serial backbone')
+		const fast = requireValue(held.fast, 'the fast backbone')
 		const weights = buildTinyWeights()
 		for (const [tokens] of PREDICT_STEPS) {
 			expect(matchesBits(await threaded.predict(tokens), await serial.predict(tokens))).toBe(true)
@@ -160,6 +177,8 @@ describe('a backbone and a judge over Node worker threads', async () => {
 	})
 
 	it('generates greedily through threads token for token as through one thread, to the end of the limit', async () => {
+		const threaded = requireValue(held.threaded, 'the threaded backbone')
+		const serial = requireValue(held.serial, 'the serial backbone')
 		const prompt = serial.tokenizer.encode('hello world')
 		const alone = await collectGeneration(serial.generate(prompt))
 		expect(await collectGeneration(threaded.generate(prompt))).toStrictEqual(alone)
@@ -167,6 +186,8 @@ describe('a backbone and a judge over Node worker threads', async () => {
 	})
 
 	it('answers a request through threads exactly as through one thread', async () => {
+		const threaded = requireValue(held.threaded, 'the threaded backbone')
+		const serial = requireValue(held.serial, 'the serial backbone')
 		const fixtures = await Promise.all([
 			buildHeadFixture(JUDGE_QUESTIONS.choice, threaded.digest, 2, 11),
 			buildHeadFixture(JUDGE_QUESTIONS.score, threaded.digest, 3, 21),

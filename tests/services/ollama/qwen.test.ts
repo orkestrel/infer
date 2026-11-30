@@ -3,8 +3,8 @@ import type {
 	StudyAgreementReplay,
 	StudyAgreementRows,
 	StudyAgreementStratum,
-} from '../../studies/generation/index.js'
-import type { StudyQwenRows } from '../setupStudy.js'
+} from '../../../studies/generation/index.js'
+import type { StudyQwenRows } from '../../setupStudy.js'
 import { requireValue } from '@orkestrel/test'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
@@ -28,8 +28,8 @@ import {
 	parseStudyAgreementReplay,
 	readStudyAgreementClean,
 	readStudyGenerationSettings,
-} from '../../studies/generation/index.js'
-import { QWEN35_DIGEST, QWEN35_PIN } from '../setupServer.js'
+} from '../../../studies/generation/index.js'
+import { QWEN35_DIGEST, QWEN35_PIN } from '../../setupServer.js'
 import {
 	STUDY_QWEN_FILE,
 	STUDY_QWEN_NAMING,
@@ -49,17 +49,18 @@ import {
 	readStudyPrompts,
 	readStudySealedDigests,
 	scanStudyFault,
-} from '../setupStudy.js'
+} from '../../setupStudy.js'
 
-// These proofs read Ollama's `qwen3.5:0.8b-q8_0` blob, which tests/setupService.ts requires by
-// digest; the committed replay tests/service/fixtures/qwen.json, rendered on 2026-11-25 from the
-// sealed set's 310 recordings, one sealed result a scenario; and learn's forced rows over it, in the
-// committed fixture tests/service/fixtures/qwenRows.json that `STUDY_QWEN_ROWS` names. The rows were computed in the strict mode on 15 Node workers under
-// the limit the `qwen` profile names, in pieces, and their digests were recorded before any score.
-// Reading every row takes longer than one run of this file holds, so the file's rows are scored
-// under those digests, and learn reads part of both arms again here: the control subset, the first
-// four main scenarios of each stratum, less the `long` stratum, and on the clean arm the first
-// `long` scenario too. The planted file fault is built in memory from the clean blob.
+// These proofs read Ollama's `qwen3.5:0.8b-q8_0` blob, which tests/setupServices.ts requires by
+// digest; the committed replay tests/services/ollama/fixtures/qwen.json, rendered on 2026-11-25
+// from the sealed set's 310 recordings, one sealed result a scenario; and learn's forced rows over
+// it, in the committed fixture tests/services/ollama/fixtures/qwenRows.json that `STUDY_QWEN_ROWS`
+// names. The rows were computed in the strict mode on 15 Node workers under the limit the `qwen`
+// profile names, in pieces, and their digests were recorded before any score. Reading every row
+// takes longer than one run of this file holds, so the file's rows are scored under those digests,
+// and learn reads part of both arms again here: the control subset, the first four main scenarios
+// of each stratum, less the `long` stratum, and on the clean arm the first `long` scenario too. The
+// planted file fault is built in memory from the clean blob.
 
 describe('Qwen3.5-0.8B q8_0, read from Ollama’s own file against Ollama’s recording of the sealed set', () => {
 	const read: {

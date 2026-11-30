@@ -4,9 +4,9 @@ A dual-axis index into this repository's guides, by concept and by directory.
 
 ## By concept
 
-| Concept | Spec                   | Source                                                                                        | Tests                                                                                                     |
-| ------- | ---------------------- | --------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| Learn   | [`learn.md`](learn.md) | [`src/core`](../src/core)<br>[`src/server`](../src/server)<br>[`src/browser`](../src/browser) | [`tests/src`](../tests/src)<br>[`tests/service`](../tests/service)<br>[`tests/studies`](../tests/studies) |
+| Concept | Spec                   | Source                                                                                        | Tests                                                                                                                     |
+| ------- | ---------------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| Learn   | [`learn.md`](learn.md) | [`src/core`](../src/core)<br>[`src/server`](../src/server)<br>[`src/browser`](../src/browser) | [`tests/src`](../tests/src)<br>[`tests/services/ollama`](../tests/services/ollama)<br>[`tests/studies`](../tests/studies) |
 
 ## By directory
 

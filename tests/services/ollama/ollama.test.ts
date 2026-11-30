@@ -3,22 +3,22 @@ import { isRunning } from '@orkestrel/test/server'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { StudyGenerationDaemon } from '../../studies/generation/daemons/StudyGenerationDaemon.js'
+import { StudyGenerationDaemon } from '../../../studies/generation/daemons/StudyGenerationDaemon.js'
 import {
 	STUDY_GENERATION_OPTIONS,
 	buildStudyGenerationRequest,
 	readStudyAgreementContinuation,
 	extractStudyGenerationPlacement,
 	readStudyGenerationSettings,
-} from '../../studies/generation/index.js'
-import { WORKSPACE_ROOT } from '../setupServer.js'
+} from '../../../studies/generation/index.js'
+import { WORKSPACE_ROOT } from '../../setupServer.js'
 import {
 	STUDY_IMPORT_PATH,
 	importStudyInstruct,
 	readStudyOllamaExecutable,
 	readStudyPort,
 	readStudyProfile,
-} from '../setupStudy.js'
+} from '../../setupStudy.js'
 
 // The agreement instrument's live preparation on SmolLM2-135M-Instruct: a dedicated store the
 // preparation creates, a dedicated port other than 11434, the CPU-only environment, `/api/ps`

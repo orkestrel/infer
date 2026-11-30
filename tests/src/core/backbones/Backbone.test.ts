@@ -872,10 +872,9 @@ describe('Backbone', () => {
 			backbone.generate(chat, { sampler: createSampler(other) }),
 		]
 		const steps: Array<ReadonlyArray<IteratorResult<number, GenerationResult>>> = []
-		for (;;) {
-			const round = await Promise.all(generations.map(async (generation) => generation.next()))
-			steps.push(round)
-			if (round.every((step) => step.done === true)) break
+		// Rounds run until one finds every generation done, and that round is kept.
+		while (!steps.some((round) => round.every((step) => step.done === true))) {
+			steps.push(await Promise.all(generations.map(async (generation) => generation.next())))
 		}
 		const together = generations.map((_, index) => {
 			const column = steps.map((round) => requireValue(round[index], 'a step'))
@@ -932,21 +931,25 @@ describe('Backbone', () => {
 			code: 'ABORT',
 		})
 		expect(recording.multiplies.count).toBe(HYBRID_ABORT_MULTIPLY + 3)
+		// Each row names the predicts and the embeds, with their depths, that leave the cache before
+		// the predict it reads.
 		const cases: ReadonlyArray<
-			readonly [prior: readonly number[], depth: number, tokens: readonly number[]]
+			readonly [
+				predicts: ReadonlyArray<readonly number[]>,
+				embeds: ReadonlyArray<readonly [state: readonly number[], depth: number]>,
+				tokens: readonly number[],
+			]
 		> = [
-			[[], 0, resumed],
-			[head, 0, extended],
-			[longer, 0, divergent],
-			[longer, 0, branched],
-			[embedded, 2, after],
-			[head, 0, head],
+			[[], [], resumed],
+			[[head], [], extended],
+			[[longer], [], divergent],
+			[[longer], [], branched],
+			[[head], [[embedded, 2]], after],
+			[[head], [], head],
 		]
-		for (const [prior, depth, tokens] of cases) {
-			if (depth > 0) {
-				await backbone.predict(head)
-				await backbone.embed(prior, depth)
-			} else if (prior.length > 0) await backbone.predict(prior)
+		for (const [predicts, embeds, tokens] of cases) {
+			for (const prior of predicts) await backbone.predict(prior)
+			for (const [state, depth] of embeds) await backbone.embed(state, depth)
 			const logits = await backbone.predict(tokens)
 			expect(matchesBits(logits, await predictCold(HYBRID, tokens, TINY_HYBRID_LIMIT))).toBe(true)
 		}

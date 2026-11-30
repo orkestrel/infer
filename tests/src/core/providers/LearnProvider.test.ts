@@ -257,8 +257,10 @@ describe('LearnProvider', () => {
 		})
 		const tokens: string[] = []
 		for await (const chunk of run.events) {
-			if (chunk.category === 'token') tokens.push(chunk.content)
-			if (tokens.length === 2) run.abort(new Error('stop'))
+			tokens.push(...(chunk.category === 'token' ? [chunk.content] : []))
+			// The abort lands as the second token chunk arrives, while the run streams; a repeat of it
+			// changes nothing.
+			for (const _ of tokens.slice(1)) run.abort(new Error('stop'))
 		}
 		const result = await run.result
 		expect([result.partial, result.content]).toStrictEqual([true, tokens.join('')])

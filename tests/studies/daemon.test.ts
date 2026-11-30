@@ -15,7 +15,7 @@ import {
 	writeFileSync,
 } from 'node:fs'
 import { extname, join } from 'node:path'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { StudyGenerationDaemon } from '../../studies/generation/daemons/StudyGenerationDaemon.js'
 import { STUDY_GENERATION_TERMINATION, awaitStudyExit } from '../../studies/generation/index.js'
 import { buildTinyChatBase } from '../setup.js'
@@ -25,12 +25,15 @@ import { STUDY_OLLAMA_FIXTURE, readStudyFreePort, readStudyPort } from '../setup
 // run a Node binary: the Ollama protocol fixture in tests/studies/fixtures/ollama.ts, which plants
 // one refusal by its mode, or an inline script. The daemon class, its process-tree stop, and the
 // installed OllamaDaemon run unreplaced. The cases that run the real Ollama over a model file are in
-// tests/service/daemon.test.ts.
+// tests/services/ollama/daemon.test.ts.
 describe('StudyGenerationDaemon', () => {
 	const model = { name: 'learn-tiny:chat', digest: 'a'.repeat(64) }
 	const scratch = createScratch({ prefix: 'learn-study-daemon-' })
 	const store = join(scratch.path, 'store')
-	mkdirSync(store, { recursive: true })
+
+	beforeAll(() => {
+		mkdirSync(store, { recursive: true })
+	})
 
 	afterAll(() => destroyScratch(scratch))
 
@@ -208,7 +211,10 @@ describe('StudyGenerationDaemon', () => {
 	it('refuses a stop its preparation daemon outlives, at the bound', async () => {
 		const port = await readStudyFreePort()
 		const marker = join(scratch.path, 'survivor-pid')
+		// The variable as this host sets it, restored after the stop; a host that sets none keeps it
+		// unset.
 		const root = process.env.SystemRoot
+		const inherited = root === undefined ? {} : { SystemRoot: root }
 		// The child ignores SIGTERM, which is all a POSIX stop sends. A Windows child cannot ignore
 		// taskkill, so while the stop runs SystemRoot names a directory that holds none, and the kill
 		// fails as it does on a host without the utility. The child ends by itself 60 s after it
@@ -237,10 +243,12 @@ describe('StudyGenerationDaemon', () => {
 			})
 			expect(inspectProcess(Number(readFileSync(marker, 'utf8')))).toBe(true)
 		} finally {
-			if (root === undefined) delete process.env.SystemRoot
-			else process.env.SystemRoot = root
+			Reflect.deleteProperty(process.env, 'SystemRoot')
+			Object.assign(process.env, inherited)
 			const pid = Number(readFileSync(marker, 'utf8'))
-			if (inspectProcess(pid) === true) process.kill(pid, 'SIGKILL')
+			for (const survivor of [pid].filter((candidate) => inspectProcess(candidate) === true)) {
+				process.kill(survivor, 'SIGKILL')
+			}
 			await waitForCondition('the survivor ends', () => inspectProcess(pid) === false, {
 				budget: 10_000,
 			})

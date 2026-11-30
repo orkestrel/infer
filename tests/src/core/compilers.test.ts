@@ -183,26 +183,28 @@ describe('the exported exponential', () => {
 })
 
 describe('the WebAssembly multiply against the TypeScript reference', () => {
-	for (const strict of [true, false]) {
-		for (const shape of MULTIPLY_SHAPES) {
-			it(`sits within 1e-4 on ${shape.rows} by ${shape.columns} over ${shape.count} rows, strict ${strict}`, () => {
-				const reference = createContext({ strict, compiled: false })
-				const compiled = createContext({ strict })
-				const command = {
-					...TEST_MULTIPLY,
-					...shape,
-					output: OUTPUT,
-					stride: shape.rows,
-				}
-				new Kernel(reference).multiply(command, 0, shape.rows)
-				new Kernel(compiled).multiply(command, 0, shape.rows)
-				const length = shape.count * shape.rows
-				const expected = readRegion(reference.memory, ACTIVATIONS + OUTPUT, length)
-				const actual = readRegion(compiled.memory, ACTIVATIONS + OUTPUT, length)
-				expect(computeRelativeError(expected, actual)).toBeLessThan(1e-4)
-			})
+	const cases = [true, false].flatMap((strict) =>
+		MULTIPLY_SHAPES.map(
+			(shape) => [shape.rows, shape.columns, shape.count, strict, shape] as const,
+		),
+	)
+
+	it.for(cases)('sits within 1e-4 on %s by %s over %s rows, strict %s', ([, , , strict, shape]) => {
+		const reference = createContext({ strict, compiled: false })
+		const compiled = createContext({ strict })
+		const command = {
+			...TEST_MULTIPLY,
+			...shape,
+			output: OUTPUT,
+			stride: shape.rows,
 		}
-	}
+		new Kernel(reference).multiply(command, 0, shape.rows)
+		new Kernel(compiled).multiply(command, 0, shape.rows)
+		const length = shape.count * shape.rows
+		const expected = readRegion(reference.memory, ACTIVATIONS + OUTPUT, length)
+		const actual = readRegion(compiled.memory, ACTIVATIONS + OUTPUT, length)
+		expect(computeRelativeError(expected, actual)).toBeLessThan(1e-4)
+	})
 
 	it('fails the bound when the multiply reads four columns fewer', () => {
 		const reference = createContext({ compiled: false })
@@ -284,47 +286,53 @@ describe('the block multiplies against their TypeScript references', () => {
 		}
 	})
 
-	for (const [format] of BLOCK_MATRICES) {
-		for (const count of BLOCK_COUNTS) {
-			it(`quantizes the ${format} multiply's activations byte for byte as the reference at ${count} tokens`, () => {
-				const { context, command } = createBlockContext(format, count)
-				new Kernel(context).quantize(command)
-				const [input, output, columns] = buildQuantizeArguments(context, command)
-				const span = computeActivationBytes(format, columns)
-				const values = new Float32Array(context.memory.buffer)
-				const tokens = Array.from({ length: count }, (_, token) => token)
-				for (const token of tokens) {
-					const written = new Uint8Array(context.memory.buffer, output + token * span, span)
-					const expected =
-						ACTIVATION_FORMATS[format] === 'Q8_0'
-							? quantizeQ8_0Row(values, input / 4 + token * columns, columns)
-							: quantizeQ8_KRow(values, input / 4 + token * columns, columns)
-					expect([...written]).toStrictEqual([...expected])
-				}
-			})
+	const counted = BLOCK_MATRICES.flatMap(([format]) =>
+		BLOCK_COUNTS.map((count) => [format, count] as const),
+	)
 
-			it(`multiplies ${format} blocks to the reference's bits at ${count} tokens`, () => {
-				const { context, command } = createBlockContext(format, count)
-				const kernel = new Kernel(context)
-				kernel.quantize(command)
-				kernel.multiply(command, 0, command.rows)
-				const length = count * command.rows
-				const output = ACTIVATIONS_BLOCK + command.output
-				const actual = readRegion(context.memory, output, length)
-				multiplyBlockRows(
-					context.memory,
-					BLOCK_REFERENCES[format],
-					format,
-					...buildMultiplyArguments(context, command),
-					0,
-					command.rows,
-				)
-				const expected = readRegion(context.memory, output, length)
-				expect(actual.every(Number.isFinite)).toBe(true)
-				expect(matchesBits(actual, expected)).toBe(true)
-			})
-		}
-	}
+	it.for(counted)(
+		"quantizes the %s multiply's activations byte for byte as the reference at %s tokens",
+		([format, count]) => {
+			const { context, command } = createBlockContext(format, count)
+			new Kernel(context).quantize(command)
+			const [input, output, columns] = buildQuantizeArguments(context, command)
+			const span = computeActivationBytes(format, columns)
+			const values = new Float32Array(context.memory.buffer)
+			const tokens = Array.from({ length: count }, (_, token) => token)
+			for (const token of tokens) {
+				const written = new Uint8Array(context.memory.buffer, output + token * span, span)
+				const expected =
+					ACTIVATION_FORMATS[format] === 'Q8_0'
+						? quantizeQ8_0Row(values, input / 4 + token * columns, columns)
+						: quantizeQ8_KRow(values, input / 4 + token * columns, columns)
+				expect([...written]).toStrictEqual([...expected])
+			}
+		},
+	)
+
+	it.for(counted)(
+		"multiplies %s blocks to the reference's bits at %s tokens",
+		([format, count]) => {
+			const { context, command } = createBlockContext(format, count)
+			const kernel = new Kernel(context)
+			kernel.quantize(command)
+			kernel.multiply(command, 0, command.rows)
+			const length = count * command.rows
+			const output = ACTIVATIONS_BLOCK + command.output
+			const actual = readRegion(context.memory, output, length)
+			multiplyBlockRows(
+				context.memory,
+				BLOCK_REFERENCES[format],
+				format,
+				...buildMultiplyArguments(context, command),
+				0,
+				command.rows,
+			)
+			const expected = readRegion(context.memory, output, length)
+			expect(actual.every(Number.isFinite)).toBe(true)
+			expect(matchesBits(actual, expected)).toBe(true)
+		},
+	)
 
 	it('runs the references where the context carries no module, to the compiled bits', () => {
 		for (const [format] of BLOCK_MATRICES) {
@@ -483,17 +491,15 @@ describe('the WebAssembly attention against the TypeScript reference', () => {
 	const total = command.count * TEST_ARCHITECTURE.queries
 	const length = command.count * TEST_ARCHITECTURE.dimension
 
-	for (const strict of [true, false]) {
-		it(`sits within 1e-4 on 5 tokens after 7 cached, strict ${strict}`, () => {
-			const reference = createContext({ strict, compiled: false })
-			const compiled = createContext({ strict })
-			new Kernel(reference).attend(command, 0, total)
-			new Kernel(compiled).attend(command, 0, total)
-			const expected = readRegion(reference.memory, ATTENTION, length)
-			const actual = readRegion(compiled.memory, ATTENTION, length)
-			expect(computeRelativeError(expected, actual)).toBeLessThan(1e-4)
-		})
-	}
+	it.for([true, false])('sits within 1e-4 on 5 tokens after 7 cached, strict %s', (strict) => {
+		const reference = createContext({ strict, compiled: false })
+		const compiled = createContext({ strict })
+		new Kernel(reference).attend(command, 0, total)
+		new Kernel(compiled).attend(command, 0, total)
+		const expected = readRegion(reference.memory, ATTENTION, length)
+		const actual = readRegion(compiled.memory, ATTENTION, length)
+		expect(computeRelativeError(expected, actual)).toBeLessThan(1e-4)
+	})
 
 	it('sits within 1e-4 on a first token, which attends only itself', () => {
 		const reference = createContext({ compiled: false })
@@ -537,22 +543,25 @@ describe('the WebAssembly attention against the TypeScript reference', () => {
 })
 
 describe('the WebAssembly gate against the TypeScript reference', () => {
-	for (const strict of [true, false]) {
-		for (const gate of GATE_COMMANDS) {
-			it(`writes the reference bits, within 1e-4 of the oracle, on ${gate.count} rows of ${gate.width}, strict ${strict}`, () => {
-				const reference = createContext({ strict, compiled: false })
-				const compiled = createContext({ strict })
-				const total = gate.count * gate.width
-				new Kernel(reference).gate(gate, 0, total)
-				new Kernel(compiled).gate(gate, 0, total)
-				const expected = readRegion(reference.memory, ACTIVATIONS + gate.output, total)
-				const actual = readRegion(compiled.memory, ACTIVATIONS + gate.output, total)
-				expect(matchesBits(expected, actual)).toBe(true)
-				const oracle = computeGateReference(compiled.memory, ACTIVATIONS, gate)
-				expect(computeRelativeError(oracle, actual)).toBeLessThan(1e-4)
-			})
-		}
-	}
+	const rows = [true, false].flatMap((strict) =>
+		GATE_COMMANDS.map((gate) => [gate.count, gate.width, strict, gate] as const),
+	)
+
+	it.for(rows)(
+		'writes the reference bits, within 1e-4 of the oracle, on %s rows of %s, strict %s',
+		([, , strict, gate]) => {
+			const reference = createContext({ strict, compiled: false })
+			const compiled = createContext({ strict })
+			const total = gate.count * gate.width
+			new Kernel(reference).gate(gate, 0, total)
+			new Kernel(compiled).gate(gate, 0, total)
+			const expected = readRegion(reference.memory, ACTIVATIONS + gate.output, total)
+			const actual = readRegion(compiled.memory, ACTIVATIONS + gate.output, total)
+			expect(matchesBits(expected, actual)).toBe(true)
+			const oracle = computeGateReference(compiled.memory, ACTIVATIONS, gate)
+			expect(computeRelativeError(oracle, actual)).toBeLessThan(1e-4)
+		},
+	)
 
 	it('fails the bound and the bits when the gate reads its rows one element late', () => {
 		const gate = requireValue(GATE_COMMANDS[0])
@@ -607,93 +616,113 @@ describe('the WebAssembly gate against the TypeScript reference', () => {
 // `convolveRows` or `recurRows` over another such memory: everything below the quantized region,
 // the cache and the activations, bit for bit.
 describe('the WebAssembly convolution and delta rule against their TypeScript references', () => {
-	for (const strict of [true, false]) {
-		for (const { name, architecture, limit, layer, count, channels, heads } of DELTA_CASES) {
+	const shapes = [true, false].flatMap((strict) =>
+		DELTA_CASES.map((entry) => [entry.name, strict, entry] as const),
+	)
+
+	it.for(shapes)(
+		"convolves to the reference's bits whole and on two share splits, at %s, strict %s",
+		([, strict, { architecture, limit, layer, count, channels }]) => {
 			const layout = computeMemoryLayout(architecture, limit)
 			const end = layout.quantized / 4
 			const delta = requireValue(architecture.delta, 'a delta shape')
 			const convolution = { layer, weight: layout.weights, count }
+			const reference = createContext({ architecture, limit, strict, compiled: false })
+			const untouched = readRegion(reference.memory, 0, end)
+			const values = buildConvolveArguments(reference, convolution)
+			convolveRows(reference.memory, strict, ...values, 0, computeChannels(delta))
+			const expected = readRegion(reference.memory, 0, end)
+			expect(matchesBits(expected, untouched)).toBe(false)
+			for (const bounds of [[0, computeChannels(delta)], ...channels]) {
+				const context = createContext({ architecture, limit, strict })
+				const instance = new WebAssembly.Instance(requireValue(context.module), {
+					env: { memory: context.memory, exp: Math.exp },
+				})
+				for (const [index, stop] of bounds.slice(1).entries()) {
+					readExport(instance, 'convolve')(...values, bounds[index], stop)
+				}
+				expect(matchesBits(readRegion(context.memory, 0, end), expected)).toBe(true)
+			}
+		},
+	)
+
+	it.for(shapes)(
+		"runs the delta rule to the reference's bits whole and on two share splits, at %s, strict %s",
+		([, strict, { architecture, limit, layer, count, heads }]) => {
+			const layout = computeMemoryLayout(architecture, limit)
+			const end = layout.quantized / 4
+			const delta = requireValue(architecture.delta, 'a delta shape')
 			const pass = { layer, count }
-
-			it(`convolves to the reference's bits whole and on two share splits, at ${name}, strict ${strict}`, () => {
-				const reference = createContext({ architecture, limit, strict, compiled: false })
-				const untouched = readRegion(reference.memory, 0, end)
-				const values = buildConvolveArguments(reference, convolution)
-				convolveRows(reference.memory, strict, ...values, 0, computeChannels(delta))
-				const expected = readRegion(reference.memory, 0, end)
-				expect(matchesBits(expected, untouched)).toBe(false)
-				for (const bounds of [[0, computeChannels(delta)], ...channels]) {
-					const context = createContext({ architecture, limit, strict })
-					const instance = new WebAssembly.Instance(requireValue(context.module), {
-						env: { memory: context.memory, exp: Math.exp },
-					})
-					for (const [index, stop] of bounds.slice(1).entries()) {
-						readExport(instance, 'convolve')(...values, bounds[index], stop)
-					}
-					expect(matchesBits(readRegion(context.memory, 0, end), expected)).toBe(true)
-				}
-			})
-
-			it(`runs the delta rule to the reference's bits whole and on two share splits, at ${name}, strict ${strict}`, () => {
-				const reference = createContext({ architecture, limit, strict, compiled: false })
-				const untouched = readRegion(reference.memory, 0, end)
-				const values = buildRecurArguments(reference, pass)
-				recurRows(reference.memory, ...values, 0, delta.values)
-				const expected = readRegion(reference.memory, 0, end)
-				expect(matchesBits(expected, untouched)).toBe(false)
-				expect(expected.every(Number.isFinite)).toBe(true)
-				for (const bounds of [[0, delta.values], ...heads]) {
-					const context = createContext({ architecture, limit, strict })
-					const instance = new WebAssembly.Instance(requireValue(context.module), {
-						env: { memory: context.memory, exp: Math.exp },
-					})
-					for (const [index, stop] of bounds.slice(1).entries()) {
-						readExport(instance, 'recur')(...values, bounds[index], stop)
-					}
-					expect(matchesBits(readRegion(context.memory, 0, end), expected)).toBe(true)
-				}
-			})
-
-			it(`disagrees with the reference's rows when the convolution reads its window one channel late, at ${name}, strict ${strict}`, () => {
-				const reference = createContext({ architecture, limit, strict, compiled: false })
-				const values = buildConvolveArguments(reference, convolution)
-				convolveRows(reference.memory, strict, ...values, 0, computeChannels(delta))
+			const reference = createContext({ architecture, limit, strict, compiled: false })
+			const untouched = readRegion(reference.memory, 0, end)
+			const values = buildRecurArguments(reference, pass)
+			recurRows(reference.memory, ...values, 0, delta.values)
+			const expected = readRegion(reference.memory, 0, end)
+			expect(matchesBits(expected, untouched)).toBe(false)
+			expect(expected.every(Number.isFinite)).toBe(true)
+			for (const bounds of [[0, delta.values], ...heads]) {
 				const context = createContext({ architecture, limit, strict })
 				const instance = new WebAssembly.Instance(requireValue(context.module), {
 					env: { memory: context.memory, exp: Math.exp },
 				})
-				const late = values.with(1, values[1] + 4)
-				readExport(instance, 'convolve')(...late, 0, computeChannels(delta))
-				const rows = layout.activations + layout.projected
-				const length = count * computeDeltaProjection(delta)
-				expect(
-					matchesBits(
-						readRegion(context.memory, rows, length),
-						readRegion(reference.memory, rows, length),
-					),
-				).toBe(false)
-			})
+				for (const [index, stop] of bounds.slice(1).entries()) {
+					readExport(instance, 'recur')(...values, bounds[index], stop)
+				}
+				expect(matchesBits(readRegion(context.memory, 0, end), expected)).toBe(true)
+			}
+		},
+	)
 
-			it(`disagrees with the reference's output rows when the delta rule reads its matrices one element late, at ${name}, strict ${strict}`, () => {
-				const reference = createContext({ architecture, limit, strict, compiled: false })
-				const values = buildRecurArguments(reference, pass)
-				recurRows(reference.memory, ...values, 0, delta.values)
-				const context = createContext({ architecture, limit, strict })
-				const instance = new WebAssembly.Instance(requireValue(context.module), {
-					env: { memory: context.memory, exp: Math.exp },
-				})
-				readExport(instance, 'recur')(...values.with(1, values[1] + 4), 0, delta.values)
-				const output = layout.activations + layout.gated
-				const length = count * 2 * delta.values * delta.head
-				expect(
-					matchesBits(
-						readRegion(context.memory, output, length),
-						readRegion(reference.memory, output, length),
-					),
-				).toBe(false)
+	it.for(shapes)(
+		"disagrees with the reference's rows when the convolution reads its window one channel late, at %s, strict %s",
+		([, strict, { architecture, limit, layer, count }]) => {
+			const layout = computeMemoryLayout(architecture, limit)
+			const delta = requireValue(architecture.delta, 'a delta shape')
+			const convolution = { layer, weight: layout.weights, count }
+			const reference = createContext({ architecture, limit, strict, compiled: false })
+			const values = buildConvolveArguments(reference, convolution)
+			convolveRows(reference.memory, strict, ...values, 0, computeChannels(delta))
+			const context = createContext({ architecture, limit, strict })
+			const instance = new WebAssembly.Instance(requireValue(context.module), {
+				env: { memory: context.memory, exp: Math.exp },
 			})
-		}
-	}
+			const late = values.with(1, values[1] + 4)
+			readExport(instance, 'convolve')(...late, 0, computeChannels(delta))
+			const rows = layout.activations + layout.projected
+			const length = count * computeDeltaProjection(delta)
+			expect(
+				matchesBits(
+					readRegion(context.memory, rows, length),
+					readRegion(reference.memory, rows, length),
+				),
+			).toBe(false)
+		},
+	)
+
+	it.for(shapes)(
+		"disagrees with the reference's output rows when the delta rule reads its matrices one element late, at %s, strict %s",
+		([, strict, { architecture, limit, layer, count }]) => {
+			const layout = computeMemoryLayout(architecture, limit)
+			const delta = requireValue(architecture.delta, 'a delta shape')
+			const pass = { layer, count }
+			const reference = createContext({ architecture, limit, strict, compiled: false })
+			const values = buildRecurArguments(reference, pass)
+			recurRows(reference.memory, ...values, 0, delta.values)
+			const context = createContext({ architecture, limit, strict })
+			const instance = new WebAssembly.Instance(requireValue(context.module), {
+				env: { memory: context.memory, exp: Math.exp },
+			})
+			readExport(instance, 'recur')(...values.with(1, values[1] + 4), 0, delta.values)
+			const output = layout.activations + layout.gated
+			const length = count * 2 * delta.values * delta.head
+			expect(
+				matchesBits(
+					readRegion(context.memory, output, length),
+					readRegion(reference.memory, output, length),
+				),
+			).toBe(false)
+		},
+	)
 
 	it('runs the exports through a kernel whose context carries a module, to the bits of one without', () => {
 		for (const strict of [true, false]) {

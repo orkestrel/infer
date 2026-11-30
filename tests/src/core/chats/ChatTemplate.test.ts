@@ -15,14 +15,14 @@ import {
 
 describe('ChatTemplate', () => {
 	describe('admitted features (C11)', () => {
-		for (const entry of CHAT_TEMPLATE_CASES) {
-			it(`renders ${entry.feature}: ${entry.reason}`, () => {
-				const template = new ChatTemplate({ source: entry.source, ...entry.options })
-				expect(
-					template.render(CHAT_TEMPLATE_MESSAGES, { addGenerationPrompt: entry.prompt ?? false }),
-				).toBe(entry.expected)
-			})
-		}
+		const rows = CHAT_TEMPLATE_CASES.map((entry) => [entry.feature, entry.reason, entry] as const)
+
+		it.for(rows)('renders %s: %s', ([, , entry]) => {
+			const template = new ChatTemplate({ source: entry.source, ...entry.options })
+			expect(
+				template.render(CHAT_TEMPLATE_MESSAGES, { addGenerationPrompt: entry.prompt ?? false }),
+			).toBe(entry.expected)
+		})
 	})
 
 	describe('the SmolLM2 template (C13)', () => {
@@ -32,13 +32,13 @@ describe('ChatTemplate', () => {
 			eosToken: '<|im_end|>',
 		})
 
-		for (const fixture of SMOLLM2_RENDERS) {
-			it(`renders ${fixture.name} byte for byte`, () => {
-				expect(template.render(fixture.messages, { addGenerationPrompt: fixture.prompt })).toBe(
-					fixture.expected,
-				)
-			})
-		}
+		const rows = SMOLLM2_RENDERS.map((fixture) => [fixture.name, fixture] as const)
+
+		it.for(rows)('renders %s byte for byte', ([, fixture]) => {
+			expect(template.render(fixture.messages, { addGenerationPrompt: fixture.prompt })).toBe(
+				fixture.expected,
+			)
+		})
 
 		it('renders each fixture again on the same instance, carrying nothing between renders', () => {
 			const first = SMOLLM2_RENDERS.map((fixture) =>
@@ -59,13 +59,13 @@ describe('ChatTemplate', () => {
 	describe('the hybrid option template', () => {
 		const template = new ChatTemplate({ source: HYBRID_OPTION_TEMPLATE })
 
-		for (const fixture of QWEN35_CHAT_RENDERS) {
-			it(`renders ${fixture.name} byte for byte, with thinking off`, () => {
-				expect(template.render(fixture.messages, { addGenerationPrompt: fixture.prompt })).toBe(
-					fixture.expected,
-				)
-			})
-		}
+		const rows = QWEN35_CHAT_RENDERS.map((fixture) => [fixture.name, fixture] as const)
+
+		it.for(rows)('renders %s byte for byte, with thinking off', ([, fixture]) => {
+			expect(template.render(fixture.messages, { addGenerationPrompt: fixture.prompt })).toBe(
+				fixture.expected,
+			)
+		})
 	})
 
 	describe('construction', () => {
@@ -94,14 +94,16 @@ describe('ChatTemplate', () => {
 	})
 
 	describe('render refusals', () => {
-		for (const [index, [feature, source]] of CHAT_TEMPLATE_RENDER_REFUSALS.entries()) {
-			it(`refuses ${feature} at render with ARGUMENT (${index})`, () => {
-				const template = new ChatTemplate({ source })
-				const error = captureError(() => template.render(CHAT_TEMPLATE_MESSAGES))
-				expect(isLearnError(error) && error.code).toBe('ARGUMENT')
-				expect(isLearnError(error) && error.context?.feature).toBe(feature)
-			})
-		}
+		const rows = CHAT_TEMPLATE_RENDER_REFUSALS.map(
+			([feature, source], index) => [feature, index, source] as const,
+		)
+
+		it.for(rows)('refuses %s at render with ARGUMENT (%s)', ([feature, , source]) => {
+			const template = new ChatTemplate({ source })
+			const error = captureError(() => template.render(CHAT_TEMPLATE_MESSAGES))
+			expect(isLearnError(error) && error.code).toBe('ARGUMENT')
+			expect(isLearnError(error) && error.context?.feature).toBe(feature)
+		})
 
 		it("throws raise_exception's message with ARGUMENT, in context.message", () => {
 			const template = new ChatTemplate({

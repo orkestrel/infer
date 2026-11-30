@@ -40,17 +40,21 @@ const HYBRID = buildTinyHybridBase()
 // whose weights cmp-read's decoders widen, which reads the block multiplies against a mechanism that
 // shares no code with them.
 describe('the strict forward over compressed fixtures on the serial executor, in Node', () => {
-	for (const [name, plan] of COMPRESSED_FIXTURES) {
-		it(`reads the committed digest of the ${name} fixture, and another when a block-scale bit flips`, async () => {
+	it.for(COMPRESSED_FIXTURES)(
+		'reads the committed digest of the %s fixture, and another when a block-scale bit flips',
+		async ([name, plan]) => {
 			const { compressed } = buildCompressedBase(plan)
 			const digest = await computeCompressedDigest(compressed)
 			expect(digest).toBe(COMPRESSED_DIGESTS[name])
 			const flipped = await computeCompressedDigest(flipEmbeddingScale(compressed))
 			expect(flipped).toMatch(/^[0-9a-f]{64}$/)
 			expect(flipped).not.toBe(digest)
-		})
+		},
+	)
 
-		it(`predicts the ${name} fixture's logits near its F32 twin's`, async () => {
+	it.for(COMPRESSED_FIXTURES)(
+		"predicts the %s fixture's logits near its F32 twin's",
+		async ([, plan]) => {
 			const { compressed, twin } = buildCompressedBase(plan)
 			const options = { executor: createSerialExecutor(), strict: true, limit: 12 }
 			const resident = await createBackbone(new MemorySource(compressed), options)
@@ -70,8 +74,8 @@ describe('the strict forward over compressed fixtures on the serial executor, in
 				await resident.destroy()
 				await widened.destroy()
 			}
-		})
-	}
+		},
+	)
 })
 
 // Claim 3, the Node half: one base file and one head file give the same decisions in Node and in

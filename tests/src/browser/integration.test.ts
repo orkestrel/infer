@@ -104,8 +104,9 @@ import { seededRandom } from '@orkestrel/contract'
 // KERNEL_PROGRAM on four workers in this cross-origin isolated page, writes the bits the serial
 // executor writes in the same page.
 describe('the block multiplies through ThreadExecutor on Web Workers, in Chromium', () => {
-	for (const [format] of BLOCK_MATRICES) {
-		it(`multiplies ${format} blocks on four workers to the serial bits, at 5 tokens`, async () => {
+	it.for(BLOCK_MATRICES)(
+		'multiplies %s blocks on four workers to the serial bits, at 5 tokens',
+		async ([format]) => {
 			const shared = createBlockContext(format, 5, { shared: true })
 			const single = createBlockContext(format, 5)
 			const threaded = createThreadExecutor(new WebThreadHost({ size: 4 }))
@@ -128,16 +129,17 @@ describe('the block multiplies through ThreadExecutor on Web Workers, in Chromiu
 					readRegion(single.context.memory, output, length),
 				),
 			).toBe(true)
-		})
-	}
+		},
+	)
 })
 
 // K6, the Chromium half: each compressed fixture, built in this page, reads the digest Node's
 // serial executor reads, on the page's serial executor and through KERNEL_PROGRAM on three Web
 // Workers.
 describe('the strict forward over compressed fixtures, in Chromium', () => {
-	for (const [name, plan] of COMPRESSED_FIXTURES) {
-		it(`reads the committed digest of the ${name} fixture serially and on three Web Workers`, async () => {
+	it.for(COMPRESSED_FIXTURES)(
+		'reads the committed digest of the %s fixture serially and on three Web Workers',
+		async ([name, plan]) => {
 			const { compressed } = buildCompressedBase(plan)
 			expect(await computeCompressedDigest(compressed)).toBe(COMPRESSED_DIGESTS[name])
 			const threaded = await computeCompressedDigest(
@@ -145,8 +147,8 @@ describe('the strict forward over compressed fixtures, in Chromium', () => {
 				createThreadExecutor(new WebThreadHost({ size: 3 })),
 			)
 			expect(threaded).toBe(COMPRESSED_DIGESTS[name])
-		})
-	}
+		},
+	)
 })
 
 const BASE = buildTinyBase()
@@ -208,8 +210,9 @@ describe('the strict hybrid forward, in Chromium', () => {
 // answers one user turn under the template option, and a greedy reply reads the committed
 // `HYBRID_CHAT_REPLY` that `tests/src/core/providers/LearnProvider.test.ts` reads in Node.
 describe('createAgent with a learn provider on the tiny hybrid chat base, in Chromium', () => {
-	for (const [name, options] of HYBRID_CHAT_SAMPLINGS) {
-		it(`answers one user turn under the template option, ${name}, its deltas joining to its content and its usage equal to the counts`, async () => {
+	it.for(HYBRID_CHAT_SAMPLINGS)(
+		'answers one user turn under the template option, %s, its deltas joining to its content and its usage equal to the counts',
+		async ([, options]) => {
 			const recording = createRecordingExecutor(createSerialExecutor())
 			const backbone = await createBackbone(new MemorySource(HYBRID_CHAT), {
 				executor: recording.executor,
@@ -225,7 +228,7 @@ describe('createAgent with a learn provider on the tiny hybrid chat base, in Chr
 				const run = createAgent(provider).stream({ prompt: { content: 'hi' } })
 				const deltas: string[] = []
 				for await (const chunk of run.events) {
-					if (chunk.category === 'token') deltas.push(chunk.content)
+					deltas.push(...(chunk.category === 'token' ? [chunk.content] : []))
 				}
 				const result = await run.result
 				const prompt = backbone.tokenizer.encode(HYBRID_CHAT_PROMPT).length
@@ -242,8 +245,8 @@ describe('createAgent with a learn provider on the tiny hybrid chat base, in Chr
 			} finally {
 				await backbone.destroy()
 			}
-		})
-	}
+		},
+	)
 
 	it('writes the committed greedy reply that Node writes', async () => {
 		const backbone = await createBackbone(new MemorySource(HYBRID_CHAT), {

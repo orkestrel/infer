@@ -21,7 +21,7 @@ import {
 	normalizeJinjaSource,
 	readJinjaToken,
 	renderJinjaToken,
-	renderQuoted,
+	quoteFaultText,
 	scanJinjaTokens,
 } from './helpers.js'
 import { isJinjaComparison } from './validators.js'
@@ -209,7 +209,7 @@ export function compileJinjaBlock(
 			if (feature !== undefined) {
 				throw buildJinjaError(
 					name,
-					`writes a ${renderQuoted(feature)} form of {% set %}, which the subset does not admit`,
+					`writes a ${quoteFaultText(feature)} form of {% set %}, which the subset does not admit`,
 					{ feature },
 				)
 			}
@@ -234,7 +234,7 @@ export function compileJinjaBlock(
 		default:
 			throw buildJinjaError(
 				name,
-				`uses the tag ${renderQuoted(name.text)}, which the subset does not admit`,
+				`uses the tag ${quoteFaultText(name.text)}, which the subset does not admit`,
 				{ feature: name.text },
 			)
 	}
@@ -764,7 +764,7 @@ export function compileJinjaUnary(
 			const spelled = dotted ? `${name.text}.${readJinjaToken(tokens, at + 2).text}` : name.text
 			throw buildJinjaError(
 				name,
-				`uses the ${test ? 'test' : 'filter'} ${renderQuoted(spelled)}, which the subset does not admit`,
+				`uses the ${test ? 'test' : 'filter'} ${quoteFaultText(spelled)}, which the subset does not admit`,
 				{ feature: spelled },
 			)
 		}
@@ -850,7 +850,7 @@ export function compileJinjaPrimary(
 			if (!called && JINJA_FUNCTIONS.some((name) => name === token.text)) {
 				throw buildJinjaError(
 					token,
-					`uses the function ${renderQuoted(token.text)}, which the subset does not admit`,
+					`uses the function ${quoteFaultText(token.text)}, which the subset does not admit`,
 					{ feature: token.text },
 				)
 			}

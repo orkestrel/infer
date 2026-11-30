@@ -8,7 +8,7 @@ import {
 	checkSourcePiece,
 	checkSourceSize,
 	readResponseBytes,
-	renderQuoted,
+	quoteFaultText,
 	renderRangeResponse,
 	requestRange,
 	computePieces,
@@ -111,14 +111,14 @@ export class HTTPSource implements ByteSourceInterface {
 		) {
 			await response.body?.cancel()
 			throw new LearnError(
-				`The server answered the range ${offset}-${last} of ${renderQuoted(this.#url)} with ${renderRangeResponse(response)}; a read admits 206 with exactly bytes ${offset}-${last}/${this.#size}.`,
+				`The server answered the range ${offset}-${last} of ${quoteFaultText(this.#url)} with ${renderRangeResponse(response)}; a read admits 206 with exactly bytes ${offset}-${last}/${this.#size}.`,
 				{ code: 'SOURCE', context: { offset, length, status: response.status } },
 			)
 		}
 		const bytes = await readResponseBytes(response, signal)
 		if (bytes.length !== length) {
 			throw new LearnError(
-				`The server sent ${bytes.length} bytes for the ${length}-byte range at ${offset} of ${renderQuoted(this.#url)}.`,
+				`The server sent ${bytes.length} bytes for the ${length}-byte range at ${offset} of ${quoteFaultText(this.#url)}.`,
 				{ code: 'SOURCE', context: { offset, length, received: bytes.length } },
 			)
 		}

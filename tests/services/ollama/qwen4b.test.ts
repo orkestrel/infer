@@ -3,8 +3,8 @@ import type {
 	StudyAgreementRecording,
 	StudyAgreementReplay,
 	StudyAgreementRows,
-} from '../../studies/generation/index.js'
-import type { StudyQwenRows } from '../setupStudy.js'
+} from '../../../studies/generation/index.js'
+import type { StudyQwenRows } from '../../setupStudy.js'
 import { requireValue } from '@orkestrel/test'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
@@ -30,8 +30,8 @@ import {
 	parseStudyAgreementReplay,
 	readStudyAgreementClean,
 	readStudyGenerationSettings,
-} from '../../studies/generation/index.js'
-import { WORKSPACE_ROOT } from '../setupServer.js'
+} from '../../../studies/generation/index.js'
+import { WORKSPACE_ROOT } from '../../setupServer.js'
 import {
 	STUDY_FAULT_REGIONS,
 	STUDY_QWEN4B_AGREEMENT,
@@ -54,17 +54,18 @@ import {
 	scanStudyFault,
 	swapStudyByte,
 	swapStudyNibbles,
-} from '../setupStudy.js'
+} from '../../setupStudy.js'
 
 // These proofs read Ollama's `qwen3.5:4b-q4_K_M` blob, saved git-ignored as
-// tmp/ref/qwen35-4b/model.gguf; the committed replay tests/service/fixtures/qwen4b.json of Ollama's
-// recording of the sealed `qwen4b` set; and learn's forced rows over it in
-// tests/service/fixtures/qwen4bRows.json, computed in the strict mode on 15 Node workers under the
-// limit the `qwen4b` profile names, in pieces, with their digests recorded before any score. Reading
-// every row takes longer than one run of this file holds, so the file's rows are scored under those
-// digests, and learn reads the control subset of both arms again here. Each planted file fault is
-// built in memory from the blob's bytes: the exponent flip, whose control passed, and the nibble
-// swap that replaces it. Each nested suite loads its own models, so a `-t` filter runs one alone.
+// tmp/ref/qwen35-4b/model.gguf; the committed replay tests/services/ollama/fixtures/qwen4b.json of
+// Ollama's recording of the sealed `qwen4b` set; and learn's forced rows over it in
+// tests/services/ollama/fixtures/qwen4bRows.json, computed in the strict mode on 15 Node workers
+// under the limit the `qwen4b` profile names, in pieces, with their digests recorded before any
+// score. Reading every row takes longer than one run of this file holds, so the file's rows are
+// scored under those digests, and learn reads the control subset of both arms again here. Each
+// planted file fault is built in memory from the blob's bytes: the exponent flip, whose control
+// passed, and the nibble swap that replaces it. Each nested suite loads its own models, so a `-t`
+// filter runs one alone.
 
 describe('createBackbone on the qwen3.5:4b-q4_K_M file', () => {
 	const read: {

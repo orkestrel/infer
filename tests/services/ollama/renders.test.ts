@@ -17,19 +17,19 @@ import {
 	readStudyQwen35Set,
 	readStudyQwen35Strata,
 	selectStudyQwen35Renders,
-} from '../setupStudy.js'
-import { RENDERS_SEGMENT_START, moveSegment } from '../setup.js'
+} from '../../setupStudy.js'
+import { RENDERS_SEGMENT_START, moveSegment } from '../../setup.js'
 import { createQwen35Format } from '@src/core'
 import { requireValue } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 
 // Claim 3 of step 1's design, narrowed: learn's renders against Ollama 0.40.19's on the sealed
-// `renders` set, under the committed replay tests/service/fixtures/renders.json, one sealed result a
-// scenario. The sealed `bytes` rule (studies/renders/rubric.json) is unmet on the main rows whose
-// request has a tool with its own `items`, which `ToolDefinition` has no member for. The narrowed
-// claim excludes a row by that request property: every other main row is equal byte for byte, each
-// excluded row differs by that one segment alone, and the reserve rows of an excluded row's stratum
-// hold no such member and are equal byte for byte. The open rows are never read.
+// `renders` set, under the committed replay tests/services/ollama/fixtures/renders.json, one sealed
+// result a scenario. The sealed `bytes` rule (studies/renders/rubric.json) is unmet on the main
+// rows whose request has a tool with its own `items`, which `ToolDefinition` has no member for. The
+// narrowed claim excludes a row by that request property: every other main row is equal byte for
+// byte, each excluded row differs by that one segment alone, and the reserve rows of an excluded
+// row's stratum hold no such member and are equal byte for byte. The open rows are never read.
 
 describe('Qwen35Format', () => {
 	it('reads the committed renders replay under its pinned digest and the set’s seals', async () => {

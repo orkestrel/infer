@@ -1,6 +1,6 @@
 import type { JudgeInterface } from '@orkestrel/agent'
 import type { BackboneInterface } from '@src/core'
-import type { ModelFiles } from '../setupServer.js'
+import type { ModelFiles } from '../../setupServer.js'
 import { requireValue } from '@orkestrel/test'
 import { join } from 'node:path'
 import {
@@ -21,8 +21,8 @@ import {
 	cutState,
 	PROBE_CATEGORIES,
 	PROBE_QUESTIONS,
-} from '../setup.js'
-import { QWEN35_DIGEST, QWEN35_ROOT, readModelFiles } from '../setupServer.js'
+} from '../../setup.js'
+import { QWEN35_DIGEST, QWEN35_ROOT, readModelFiles } from '../../setupServer.js'
 
 // The heads have the P2 heads' shape, a 7-way head and a binary head over 576 features at depth 18,
 // with seeded synthetic weights, so a call does the work a call with the P2 heads does and the

@@ -7,7 +7,7 @@ import {
 	collectEndTokens,
 	joinBytes,
 	escapePattern,
-	renderQuoted,
+	quoteFaultText,
 	splitPieces,
 } from '../helpers.js'
 import { WordMerge } from './WordMerge.js'
@@ -174,7 +174,7 @@ export class Tokenizer implements TokenizerInterface {
 		if (id !== undefined) return id
 		const byte = this.#values.get(token)
 		const named =
-			byte === undefined ? renderQuoted(token) : `0x${byte.toString(16).padStart(2, '0')}`
+			byte === undefined ? quoteFaultText(token) : `0x${byte.toString(16).padStart(2, '0')}`
 		throw new LearnError(
 			`The text holds the byte ${named}, which the vocabulary has no token for; remove that byte from the text to encode it.`,
 			{ code: 'ARGUMENT', context: { byte, token } },

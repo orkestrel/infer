@@ -217,16 +217,15 @@ try {
 	})
 	const parts: Uint8Array[] = []
 	const results: CompletionResult[] = []
-	for (;;) {
+	while (results.at(-1)?.reason === undefined) {
 		const step = await generation.next()
-		if (!step.done) parts.push(tokenizer.bytes(step.value))
+		parts.push(...(step.done ? [] : [tokenizer.bytes(step.value)]))
 		const result = buildCompletion(
 			joinBytes(parts),
 			['\n\n'],
 			step.done ? step.value.reason : undefined,
 		)
 		results.push(result)
-		if (result.reason !== undefined) break
 	}
 	results.every((result, index) => result.text.startsWith(results[index - 1]?.text ?? '')) // true
 	parts.length <= 32 // true
@@ -296,7 +295,7 @@ try {
 	const run = createAgent(provider).stream({ prompt: { content: 'Where is my refund?' } })
 	const deltas: string[] = []
 	for await (const chunk of run.events) {
-		if (chunk.category === 'token') deltas.push(chunk.content)
+		deltas.push(...(chunk.category === 'token' ? [chunk.content] : []))
 	}
 	const result = await run.result
 	deltas.join('') === result.content // true
@@ -974,7 +973,7 @@ digest is `ac4727cfd8fd1802dc5bb4fac7c2cda4c6ea43ba70c17bc4a4ac8255a4a26f23`, an
 dedicated CPU daemon, with `size_vram` 0 in every result, and recorded one sealed Study result per
 scenario on 2026-11-25, committed as one replay under its own digest. Learn read in the strict mode
 on 15 Node workers at a 2,048-token limit on 2026-11-25, and recorded the SHA-256 of its rows
-before it read any score. `tests/service/qwen.test.ts` scores those committed rows under that
+before it read any score. `tests/services/ollama/qwen.test.ts` scores those committed rows under that
 digest. The following table holds, per stratum, the decisive positions that agree of those read,
 and every position that agrees, decisive or not:
 
@@ -1011,7 +1010,7 @@ its SHA-256, `a9d0a3e1d8c91732a3812becd31f8d4a8ff57414903f226306069f0437e2ac50`.
 `qwen4b` set, one mixed stratum of 30 main and 10 reserve scenarios, drawn at seed 20,261,128, apart
 from every preceding set, and sealed before learn answered any of it. Learn read in the strict mode
 on 15 Node workers at a 2,048-token limit, and recorded the SHA-256 of its rows before it read any
-score. [`tests/service/qwen4b.test.ts`](../tests/service/qwen4b.test.ts) scores those rows against
+score. [`tests/services/ollama/qwen4b.test.ts`](../tests/services/ollama/qwen4b.test.ts) scores those rows against
 the committed replay: 640 of 641 decisive positions agree, past the bar and its floor of 384, with
 no reserve scenario drawn, and learn's token count equals Ollama's `prompt_eval_count` on all 40
 prompts. The one decisive disagreement is at position 2 of `qwen4b-012`; what it brings due sits in
@@ -1025,7 +1024,7 @@ The following readings compare learn with Ollama 0.40.19 serving `qwen3.5:0.8b`,
 sealed set, whose rows Ollama answered on a dedicated CPU daemon; the study refuses a daemon whose
 model reports video memory.
 
-- **Renders.** [`tests/service/renders.test.ts`](../tests/service/renders.test.ts) reads learn's
+- **Renders.** [`tests/services/ollama/renders.test.ts`](../tests/services/ollama/renders.test.ts) reads learn's
   renders of the `renders` set against Ollama's `_debug_render_only` text: of its 48 main rows, the
   45 whose requests hold no tool with an `items` field of its own are equal byte for byte, and each
   of the other 3, `renders-038`, `-041`, and `-044`, differs by that one segment alone. The 3
@@ -1033,7 +1032,7 @@ model reports video memory.
   equality on every row, is unmet on those 3 rows; see [Deferred and limits](#deferred-and-limits).
   As the control, a render with the first tool's `name` moved after its other members differs from
   Ollama's prompt on every main row with tools that learn renders equal.
-- **Replies.** [`tests/service/replies.test.ts`](../tests/service/replies.test.ts) feeds learn's
+- **Replies.** [`tests/services/ollama/replies.test.ts`](../tests/services/ollama/replies.test.ts) feeds learn's
   streaming parser each reply's retained text, and learn gives Ollama's `thinking`, `content`, and
   `tool_calls` on all 44 read rows of the `replies` set, which hold no reply of the `thinking`
   class, and on 15 further rows of that set and its supplement, `addenda`: 5 of the `thinking`
@@ -1043,7 +1042,7 @@ model reports video memory.
   `</tool_call>` changes the parse on each of the 11 read rows that hold it, and removing `</think>`
   changes it on each of the 3 closed supplement rows. Before a tool call, removing `</think>` leaves
   the parse unchanged, because `<tool_call>` closes the reasoning itself.
-- **Presence penalty.** [`tests/service/penalty.test.ts`](../tests/service/penalty.test.ts) forces
+- **Presence penalty.** [`tests/services/ollama/penalty.test.ts`](../tests/services/ollama/penalty.test.ts) forces
   learn, in the strict mode, on the prompt and Ollama's emitted tokens of each of the 24 main rows
   of the `presence` set, reading each row up to its first entry whose bytes map to no single token
   id, which cuts `presence-012` after 65 entries. Learn's token count equals Ollama's
@@ -1053,15 +1052,15 @@ model reports video memory.
   1.0 nat. Learn picks Ollama's token at 1,470 of 1,470 decisive positions, past the bar of 99.5%
   over at least 384. As the controls, learn without the penalty picks it at 1,447 of 1,470, under
   the bar, and Ollama's own unpenalized top token equals the emitted one at 1,445 of 1,470.
-- **Image pixels and resize.** [`tests/service/images.test.ts`](../tests/service/images.test.ts)
-  reads a committed recording, `tests/service/fixtures/pixels.json`, in which Ollama, serving the
+- **Image pixels and resize.** [`tests/services/ollama/images.test.ts`](../tests/services/ollama/images.test.ts)
+  reads a committed recording, `tests/services/ollama/fixtures/pixels.json`, in which Ollama, serving the
   model with its projector, answered each read raw row of the `images` set and of the `addenda`
   supplement's JPEG strata with each image of the request replaced by a PNG of learn's decoded and
   resized pixels. All 44 of 44 rows repeat the recorded prompt count, tokens, and log-probabilities
   entry for entry. As the control, all 47 requests that change one sample of one image by one level
   move at least one log-probability. The reading holds learn's decoding and resize alone; the
   following readings hold its encoder and its forward over image rows.
-- **Image prompts.** [`tests/service/images.test.ts`](../tests/service/images.test.ts) scores learn's
+- **Image prompts.** [`tests/services/ollama/images.test.ts`](../tests/services/ollama/images.test.ts) scores learn's
   committed rows, computed on 2026-11-29 before any comparison with Ollama's tokens, in two parts:
   the `images` set, and the `addenda` supplement's JPEG strata. Each part reads its main and swap
   rows and neither its reserve nor its open rows, each raw row in the strict mode, forced on Ollama's
@@ -1081,7 +1080,7 @@ model reports video memory.
   default reply equals Ollama's up to the first non-decisive position on every main chat row of both
   parts. The reading of those margins was decided after the sealed rule's result, on 2026-11-29:
   Ollama alone answered each main chat row's sealed request again with `"top_logprobs":5` added and
-  no other byte changed, recorded in `tests/service/fixtures/alternatives.json`, and each first
+  no other byte changed, recorded in `tests/services/ollama/fixtures/alternatives.json`, and each first
   difference takes its class at the 1-nat margin that the rubrics define for raw rows. The first
   reproduction gate asked each of those second replies to repeat its sealed prompt count, tokens, and
   log-probabilities exactly, and 0 of the 16 rows repeat their log-probabilities exactly, so that
@@ -1167,7 +1166,7 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
 - **SmolLM2-360M-Instruct's compressed files.** The agreement reading runs SmolLM2-135M-Instruct's
   three files alone. The 360M files come in when a defect only a wider row shows; the user left
   them out of item 4 as redundant on 2026-11-28.
-- **The decoders against reference weights.** `tests/service/decoders.test.ts` reads learn's
+- **The decoders against reference weights.** `tests/services/ollama/decoders.test.ts` reads learn's
   decoders against unquantized weights, and its strict kernels against the decoded weights. A
   compressed format stores each run of weights under a step, the spacing between the neighbouring
   values the run can hold. A decoded element passes when it sits within half a step of the reference
@@ -2316,7 +2315,7 @@ from [`constants.ts`](../src/core/constants.ts), [`parsers.ts`](../src/core/pars
 | `computePieces`         | function | `(offset: number, length: number, piece: number) => ReadonlyArray<readonly [offset: number, length: number]>`                | Splits a byte range into consecutive pieces of at most `piece` bytes, in order.                                                                                            |
 | `PIECE_LIMIT`           | const    | `number`                                                                                                                     | Holds the most bytes one host read of a byte source takes, and its default: a longer range reads in pieces of this length, under the 2^31 bytes one `node:fs` read admits. |
 | `buildSourceError`      | function | `(cause: unknown, message: string, signal?: AbortSignal) => LearnError`                                                      | Builds the learn error a byte source raises for a host failure.                                                                                                            |
-| `renderQuoted`          | function | `(text: string) => string`                                                                                                   | Renders untrusted text for a diagnostic: JSON-encoded and capped at 64 UTF-16 code units, so malformed input cannot fake or balloon the message.                           |
+| `quoteFaultText`        | function | `(text: string) => string`                                                                                                   | Renders untrusted text for a diagnostic: JSON-encoded and capped at 64 UTF-16 code units, so malformed input cannot fake or balloon the message.                           |
 | `CONTENT_RANGE_PATTERN` | const    | `RegExp`                                                                                                                     | Holds the pattern a satisfied byte-range response's `Content-Range` header matches: the first and last byte sent and the file's full length.                               |
 | `parseContentRange`     | function | `(value: string \| null) => readonly [first: number, last: number, size: number] \| undefined`                               | Parses a `Content-Range` header of a satisfied byte-range response.                                                                                                        |
 | `parseRangeResponse`    | function | `(response: Response) => readonly [first: number, last: number, size: number] \| undefined`                                  | Parses the satisfied range a byte-range response answers with: its `Content-Range`, read as `parseContentRange` reads it, when its status is `206`.                        |
@@ -2811,9 +2810,9 @@ const generation = backbone.generate(backbone.tokenizer.encode('Refund my order'
 const parts: Uint8Array[] = []
 const results: CompletionResult[] = []
 const deltas: string[] = []
-for (;;) {
+while (results.at(-1)?.reason === undefined) {
 	const step = await generation.next()
-	if (!step.done) parts.push(backbone.tokenizer.bytes(step.value))
+	parts.push(...(step.done ? [] : [backbone.tokenizer.bytes(step.value)]))
 	const result = buildCompletion(
 		joinBytes(parts),
 		['\n\n'],
@@ -2821,7 +2820,6 @@ for (;;) {
 	)
 	results.push(result)
 	deltas.push(result.text.slice(deltas.join('').length))
-	if (result.reason !== undefined) break
 }
 deltas.join('') === results.at(-1)?.text // true
 parts.length <= 8 // true
@@ -3067,15 +3065,15 @@ The proofs behind this guide, by subject:
   `THREAD_FAULT_RECORDER` writes and `checkThreadFault` reads.
 - [`tests/src/core/tokenizers/WordMerge.test.ts`](../tests/src/core/tokenizers/WordMerge.test.ts):
   the merge against the rescanning merge it replaced, over seeded words and merge lists.
-- [`tests/service`](../tests/service): the live readings on SmolLM2-135M, the judge call's latency
+- [`tests/services/ollama`](../tests/services/ollama): the live readings on SmolLM2-135M, the judge call's latency
   at 75 tokens and at the admitted state limit included, on SmolLM2-135M-Instruct and
   SmolLM2-360M-Instruct, each imported with its `tokenizer_config.json`, on Qwen3.5-0.8B from
   Ollama's `q8_0` blob, and on Qwen3.5-4B from Ollama's `q4_K_M` blob, with the readings over
   committed recordings of Ollama:
-  - [`tests/service/backbone.test.ts`](../tests/service/backbone.test.ts): on each Instruct file,
+  - [`tests/services/ollama/backbone.test.ts`](../tests/services/ollama/backbone.test.ts): on each Instruct file,
     `predict` after an extension and after a divergence of the cached sequence, against a fresh
     backbone, bit for bit in the strict mode, on 15 Node workers and on the serial executor;
-  - [`tests/service/generation.test.ts`](../tests/service/generation.test.ts): on each Instruct
+  - [`tests/services/ollama/generation.test.ts`](../tests/services/ollama/generation.test.ts): on each Instruct
     file, a greedy reply to a rendered chat prompt that ends on `<|im_end|>` and decodes cleanly,
     and the generation speed bar in each mode, which fails below 0.8 of the speed recorded on the
     reference host; on SmolLM2-360M-Instruct, a greedy and a seeded generation from the rendered
@@ -3083,55 +3081,55 @@ The proofs behind this guide, by subject:
     workers, where a moved seed writes others; on Qwen3.5-0.8B, one greedy user turn through
     `createAgent` with the Qwen3.5 format and thinking off that decodes cleanly and ends on
     `<|im_end|>`, which the case requires;
-  - [`tests/service/provider.test.ts`](../tests/service/provider.test.ts): a reply streamed through
+  - [`tests/services/ollama/provider.test.ts`](../tests/services/ollama/provider.test.ts): a reply streamed through
     `createAgent` with its default options from a provider with its default sampler, its deltas,
     usage, and model stop checked against the prompt and draws the backbone recorded, and
     `truncated` at a token cap;
-  - [`tests/service/ollama.test.ts`](../tests/service/ollama.test.ts): the agreement reading's
+  - [`tests/services/ollama/ollama.test.ts`](../tests/services/ollama/ollama.test.ts): the agreement reading's
     dedicated Ollama store, created from learn's SmolLM2-135M-Instruct import with the model the
     135M profile pins, then served on its dedicated port with the CPU-only environment, where
     `/api/ps` reports no video memory, for one raw greedy reply, each daemon stopped by its process
     tree;
-  - [`tests/service/compressed.test.ts`](../tests/service/compressed.test.ts): on each of Ollama's
+  - [`tests/services/ollama/compressed.test.ts`](../tests/services/ollama/compressed.test.ts): on each of Ollama's
     three SmolLM2-135M-Instruct files, over the committed replays
-    `tests/service/fixtures/compressed{Q8,Q6K,Q4KM}.json` of the fresh sealed set's recordings, each
+    `tests/services/ollama/fixtures/compressed{Q8,Q6K,Q4KM}.json` of the fresh sealed set's recordings, each
     read under its pinned digest: custody against the census digest, learn's rows under the digest
     recorded before any score, the bar per stratum, the shifted read and each planted file fault
     below the bar, every disagreement's margin, 16 greedy tokens equal on the serial executor and
     on Node workers, and, on the `q4_K_M` file, a reply streamed through `createAgent` with its
     default options;
-  - [`tests/service/recording.test.ts`](../tests/service/recording.test.ts): over the installed
-    guides and the file `tests/service/fixtures/recording.json`, a committed replay of the 2026-11-20 reading's three sealed SmolLM2-135M-Instruct recordings
+  - [`tests/services/ollama/recording.test.ts`](../tests/services/ollama/recording.test.ts): over the installed
+    guides and the file `tests/services/ollama/fixtures/recording.json`, a committed replay of the 2026-11-20 reading's three sealed SmolLM2-135M-Instruct recordings
     read under its pinned digest: the sealed set and its supplements drawn again from their seed
     and prompts to the committed values, whose committed bytes carry the sealed digests, a moved
     seed drawing another set, and the replay read on 15 Node workers to the figures in § Agreement
     with Ollama, with the flipped arm and the shifted read below the bar in every stratum;
-  - [`tests/service/qwen.test.ts`](../tests/service/qwen.test.ts): on Qwen3.5-0.8B's `q8_0` blob,
-    over the committed replay `tests/service/fixtures/qwen.json` of the sealed set's 310 recordings
-    and learn's committed rows `tests/service/fixtures/qwenRows.json`, each under its pinned digest:
+  - [`tests/services/ollama/qwen.test.ts`](../tests/services/ollama/qwen.test.ts): on Qwen3.5-0.8B's `q8_0` blob,
+    over the committed replay `tests/services/ollama/fixtures/qwen.json` of the sealed set's 310 recordings
+    and learn's committed rows `tests/services/ollama/fixtures/qwenRows.json`, each under its pinned digest:
     custody against the blob's digest, every prompt's token count against `prompt_eval_count`, the
     bar per stratum, the shifted read and the exponent flip below the bar, every disagreement's
     margin, and 25 clean and 24 flipped scenarios read again live to the committed rows;
-  - [`tests/service/large.test.ts`](../tests/service/large.test.ts): the 4B blob loaded in pieces
+  - [`tests/services/ollama/large.test.ts`](../tests/services/ollama/large.test.ts): the 4B blob loaded in pieces
     past `SHA256_LIMIT` bytes, its digest equal to `node:crypto`'s and the blob's name, its
     architecture, and one prediction;
-  - [`tests/service/qwen4b.test.ts`](../tests/service/qwen4b.test.ts): on the 4B blob, over the
+  - [`tests/services/ollama/qwen4b.test.ts`](../tests/services/ollama/qwen4b.test.ts): on the 4B blob, over the
     committed replay and rows of the `qwen4b` set, each under its pinned digest: custody, token
     counts, the control subset read again live, the bar over the set, the shifted read and the
     nibble swap below the bar, the exponent flip that passes, and every disagreement's margin;
-  - [`tests/service/decoders.test.ts`](../tests/service/decoders.test.ts): learn's decoders and
+  - [`tests/services/ollama/decoders.test.ts`](../tests/services/ollama/decoders.test.ts): learn's decoders and
     strict kernels against unquantized weights, on hand-built blocks, SmolLM2-135M-Instruct's three
     compressed files, and the 4B file, with each planted fault failing in its place;
-  - [`tests/service/renders.test.ts`](../tests/service/renders.test.ts),
-    [`replies.test.ts`](../tests/service/replies.test.ts),
-    [`penalty.test.ts`](../tests/service/penalty.test.ts), and
-    [`images.test.ts`](../tests/service/images.test.ts): the Qwen3.5 renderer, parser, presence
+  - [`tests/services/ollama/renders.test.ts`](../tests/services/ollama/renders.test.ts),
+    [`replies.test.ts`](../tests/services/ollama/replies.test.ts),
+    [`penalty.test.ts`](../tests/services/ollama/penalty.test.ts), and
+    [`images.test.ts`](../tests/services/ollama/images.test.ts): the Qwen3.5 renderer, parser, presence
     penalty, and image path over committed replays of Ollama's sealed sets and learn's committed
     rows, with each reading's controls, the pixel oracle among the image cases;
-  - [`tests/service/draft.test.ts`](../tests/service/draft.test.ts): learn's committed runs with the
+  - [`tests/services/ollama/draft.test.ts`](../tests/services/ollama/draft.test.ts): learn's committed runs with the
     drafter and without it on the 0.8B files, against each other and Ollama's tokens and daemon-log
     counts, one pair run again live;
-  - [`tests/service/daemon.test.ts`](../tests/service/daemon.test.ts): the study's daemon, over the
+  - [`tests/services/ollama/daemon.test.ts`](../tests/services/ollama/daemon.test.ts): the study's daemon, over the
     real Ollama binary, creating a model with its projector, draft, renderer, and parser, a plain
     source, and a file past 2 GiB, at their pinned digests.
 - [`tests/studies`](../tests/studies): the `@orkestrel/study` studies of agreement with Ollama,

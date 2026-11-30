@@ -10430,9 +10430,9 @@ export const DECODE_REHEARSALS: ReadonlyArray<
 ])
 
 /**
- * Holds the SHA-256 of tests/service/fixtures/decodeRows.json, the rows the rule and the kernel arm
- * read on 2026-11-29 over every compressed tensor of Ollama's `qwen3.5:4b-q4_K_M` file against its
- * `qwen3.5:4b-bf16` file.
+ * Holds the SHA-256 of tests/services/ollama/fixtures/decodeRows.json, the rows the rule and the
+ * kernel arm read on 2026-11-29 over every compressed tensor of Ollama's `qwen3.5:4b-q4_K_M` file
+ * against its `qwen3.5:4b-bf16` file.
  */
 export const DECODE_ROWS_DIGEST: Digest =
 	'27ee2c548f94705347837892e03dcfd8c8b6648da06f75bf28e60c7b137df51c'

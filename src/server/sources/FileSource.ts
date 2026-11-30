@@ -7,7 +7,7 @@ import {
 	checkSourcePiece,
 	checkSourceSize,
 	LearnError,
-	renderQuoted,
+	quoteFaultText,
 	PIECE_LIMIT,
 	computePieces,
 } from '@src/core'
@@ -80,7 +80,7 @@ export class FileSource implements ByteSourceInterface {
 		const handle = await this.#open(this.#path, 'r').catch((error: unknown) => {
 			throw buildSourceError(
 				error,
-				`The file ${renderQuoted(String(this.#path))} cannot be opened.`,
+				`The file ${quoteFaultText(String(this.#path))} cannot be opened.`,
 				signal,
 			)
 		})
@@ -89,7 +89,7 @@ export class FileSource implements ByteSourceInterface {
 				const { bytesRead } = await handle.read(bytes, first - offset, size, first)
 				if (bytesRead !== size) {
 					throw new LearnError(
-						`The file ${renderQuoted(String(this.#path))} returned ${bytesRead} of the ${size} bytes at ${first}; it is shorter than its ${this.#size}-byte size.`,
+						`The file ${quoteFaultText(String(this.#path))} returned ${bytesRead} of the ${size} bytes at ${first}; it is shorter than its ${this.#size}-byte size.`,
 						{ code: 'SOURCE', context: { offset: first, length: size, read: bytesRead } },
 					)
 				}
@@ -97,7 +97,7 @@ export class FileSource implements ByteSourceInterface {
 		} catch (error) {
 			throw buildSourceError(
 				error,
-				`The file ${renderQuoted(String(this.#path))} cannot be read.`,
+				`The file ${quoteFaultText(String(this.#path))} cannot be read.`,
 				signal,
 			)
 		} finally {

@@ -1,5 +1,5 @@
 import type { GGUFHeader, TokenizerInterface } from '@src/core'
-import type { ModelFiles } from '../setupServer.js'
+import type { ModelFiles } from '../../setupServer.js'
 import { join } from 'node:path'
 import {
 	buildGGUF,
@@ -20,14 +20,14 @@ import {
 	MERGE_SEEDS,
 	mergeByRescan,
 	TOKENIZER_SAMPLE,
-} from '../setup.js'
+} from '../../setup.js'
 import {
 	digestFile,
 	INSTRUCT_ROOT,
 	INSTRUCT_SETTINGS_DIGEST,
 	readCheckpointFiles,
 	readModelFiles,
-} from '../setupServer.js'
+} from '../../setupServer.js'
 
 describe('the SmolLM2-135M tokenizer through a GGUF file', () => {
 	const held: {

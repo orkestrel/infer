@@ -6,7 +6,7 @@ import {
 	checkSourcePiece,
 	LearnError,
 	PIECE_LIMIT,
-	renderQuoted,
+	quoteFaultText,
 } from '@src/core'
 import { stat } from 'node:fs/promises'
 import { serveRange } from './handlers.js'
@@ -37,11 +37,15 @@ export async function createFileSource(
 	const signal = input?.signal
 	checkSignal(signal, 'The read')
 	const stats = await stat(path).catch((error: unknown) => {
-		throw buildSourceError(error, `The file ${renderQuoted(String(path))} cannot be read.`, signal)
+		throw buildSourceError(
+			error,
+			`The file ${quoteFaultText(String(path))} cannot be read.`,
+			signal,
+		)
 	})
 	checkSignal(signal, 'The read')
 	if (!stats.isFile()) {
-		throw new LearnError(`The path ${renderQuoted(String(path))} names no regular file.`, {
+		throw new LearnError(`The path ${quoteFaultText(String(path))} names no regular file.`, {
 			code: 'SOURCE',
 			context: { path: String(path) },
 		})

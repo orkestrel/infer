@@ -57,15 +57,16 @@ step on both hosts. The release follows.
     - On the sealed image rows, learn picks Ollama's token at 692 of 692 decisive positions of the
       read raw rows of the `images` set and at 598 of 598 of the JPEG rows, and its default reply
       equals Ollama's up to the first non-decisive position on every main chat row
-      ([`tests/service/images.test.ts`](tests/service/images.test.ts)). The sealed rule of equal
-      replies is unmet on 4 of 8 chat rows in each part. The reading of those rows' margins was
-      decided after that result, on 2026-11-29. Its first reproduction gate, which asked Ollama to
+      ([`tests/services/ollama/images.test.ts`](tests/services/ollama/images.test.ts)). The sealed
+      rule of equal replies is unmet on 4 of 8 chat rows in each part. The reading of those rows'
+      margins was decided after that result, on 2026-11-29. Its first reproduction gate, which asked Ollama to
       repeat each reply exactly, failed, and the gate was amended and a band added after that result,
       the same day. Ollama's chat route repeats the sealed log-probabilities within 6.3e-5 nat, and
       no reading names the cause of the difference.
     - The draft block runs, and learn's greedy tokens with it equal those without it on the 10
       sealed draft prompts, where they equal Ollama's on 9 and first leave them on the tenth at a
-      position that isn't decisive ([`tests/service/draft.test.ts`](tests/service/draft.test.ts)).
+      position that isn't decisive
+      ([`tests/services/ollama/draft.test.ts`](tests/services/ollama/draft.test.ts)).
     - With the draft block, generation in a solo probe on Qwen3.5-0.8B took 1.184, 0.994, and 1.350
       times the time without it on its 3 prompts, the 0.994 inside the spread of the runs without it
       ([`.orkestrel/learn/research/draft-time/regenerate.md`](.orkestrel/learn/research/draft-time/regenerate.md)).

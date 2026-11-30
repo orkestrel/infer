@@ -1,6 +1,6 @@
 import type { AgentChunk } from '@orkestrel/agent'
 import type { BackboneInterface, TokenizerInterface } from '@src/core'
-import type { StudyAgreementReplay, StudyAgreementRows } from '../../studies/generation/index.js'
+import type { StudyAgreementReplay, StudyAgreementRows } from '../../../studies/generation/index.js'
 import { createAgent } from '@orkestrel/agent'
 import { requireValue } from '@orkestrel/test'
 import { createHash } from 'node:crypto'
@@ -25,15 +25,15 @@ import {
 	judgeStudyAgreementStratum,
 	parseStudyAgreementReplay,
 	readStudyGenerationSettings,
-} from '../../studies/generation/index.js'
+} from '../../../studies/generation/index.js'
 import {
 	computeGenerationParity,
 	createRecordingBackbone,
 	SERVICE_MESSAGES,
 	SERVICE_QUESTION,
 	UNCLEAN_TEXT,
-} from '../setup.js'
-import { OLLAMA_MODELS, SERVICE_EXECUTORS } from '../setupServer.js'
+} from '../../setup.js'
+import { OLLAMA_MODELS, SERVICE_EXECUTORS } from '../../setupServer.js'
 import {
 	STUDY_COMPRESSED_FAULTS,
 	STUDY_COMPRESSED_GENERATION,
@@ -47,15 +47,16 @@ import {
 	computeStudyRowsDigest,
 	readStudyProfile,
 	scanStudyFault,
-} from '../setupStudy.js'
+} from '../../setupStudy.js'
 
 // These proofs read the three Ollama files of SmolLM2-135M-Instruct, whose blobs
-// tests/setupService.ts requires by digest, and the three committed replays
-// tests/service/fixtures/compressed{Q8,Q6K,Q4KM}.json, rendered on 2026-11-22 from the fresh sealed
-// set's three recordings, each checked by its own digest. Learn loads each blob as Ollama wrote it,
-// reads its rows in the strict mode on 15 Node workers under the limit the sealed profile names, and
-// scores them against Ollama's recorded continuations. Each planted file fault is built in memory
-// from the clean blob and read on the control subset, the first four main scenarios of each stratum.
+// tests/setupServices.ts requires by digest, and the three committed replays
+// tests/services/ollama/fixtures/compressed{Q8,Q6K,Q4KM}.json, rendered on 2026-11-22 from the
+// fresh sealed set's three recordings, each checked by its own digest. Learn loads each blob as
+// Ollama wrote it, reads its rows in the strict mode on 15 Node workers under the limit the sealed
+// profile names, and scores them against Ollama's recorded continuations. Each planted file fault
+// is built in memory from the clean blob and read on the control subset, the first four main
+// scenarios of each stratum.
 
 describe.each(OLLAMA_MODELS)(
 	'SmolLM2-135M-Instruct $name, read from Ollama’s own file against Ollama’s recording',

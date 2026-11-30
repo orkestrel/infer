@@ -24,22 +24,22 @@ import {
 	readStudyQwen35Vocabulary,
 	runStudyQwen35DraftPair,
 	sumStudyQwen35Counts,
-} from '../setupStudy.js'
-import { QWEN35_DIGEST } from '../setupServer.js'
-import { matchesStudyAgreementDecisive } from '../../studies/generation/index.js'
+} from '../../setupStudy.js'
+import { QWEN35_DIGEST } from '../../setupServer.js'
+import { matchesStudyAgreementDecisive } from '../../../studies/generation/index.js'
 import { requireValue } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 
 // Claim 6 of step 1's design, but for its timing solo: learn's greedy tokens on Ollama's 0.8B files in
 // the fast mode with the draft at 2 and without it, against each other and Ollama's, and learn's
 // accepted and generated draft counts against the daemon log's, within the share the sealed rubric
-// states. Learn's runs are the committed rows tests/service/fixtures/draftRows.json, recorded on
-// 2026-11-29 before any comparison, read against the committed replay tests/service/fixtures/draft.json,
-// one sealed result a scenario; one pair is run again here from this source. The reserve and open rows
-// are not scored. The sealed `tokens` rule (studies/draft/rubric.json) is unmet on its Ollama half:
-// main-4 leaves both of Ollama's rows at position 10. `.orkestrel/learn/plan.md` § Stops, Numerics,
-// reports a non-decisive margin and never stops on it, so no first difference may sit at a decisive
-// position.
+// states. Learn's runs are the committed rows tests/services/ollama/fixtures/draftRows.json,
+// recorded on 2026-11-29 before any comparison, read against the committed replay
+// tests/services/ollama/fixtures/draft.json, one sealed result a scenario; one pair is run again
+// here from this source. The reserve and open rows are not scored. The sealed `tokens` rule
+// (studies/draft/rubric.json) is unmet on its Ollama half: main-4 leaves both of Ollama's rows at
+// position 10. `.orkestrel/learn/plan.md` § Stops, Numerics, reports a non-decisive margin and
+// never stops on it, so no first difference may sit at a decisive position.
 
 describe('Drafter', () => {
 	it('reads the committed replay and learn’s rows under their pinned digests and the set’s seals', async () => {

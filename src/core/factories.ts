@@ -69,7 +69,7 @@ import {
 	readMetadataString,
 	readMetadataStrings,
 	renderArchitectureKey,
-	renderQuoted,
+	quoteFaultText,
 	renderRangeResponse,
 	requestRange,
 	requireMetadata,
@@ -119,14 +119,14 @@ export function createTokenizer(metadata: ReadonlyMap<string, GGUFValue>): Token
 	const model = requireMetadata(readMetadataString(metadata, GGUF_KEYS.model), GGUF_KEYS.model)
 	if (model !== 'gpt2') {
 		throw new LearnError(
-			`The tokenizer model is ${renderQuoted(model)}; the runtime reads the byte-level BPE model "gpt2".`,
+			`The tokenizer model is ${quoteFaultText(model)}; the runtime reads the byte-level BPE model "gpt2".`,
 			{ code: 'FORMAT', context: { key: GGUF_KEYS.model } },
 		)
 	}
 	const pre = requireMetadata(readMetadataString(metadata, GGUF_KEYS.pre), GGUF_KEYS.pre)
 	if (!keyOf(TOKENIZER_PATTERNS)(pre)) {
 		throw new LearnError(
-			`The pre-tokenizer is ${renderQuoted(pre)}; the runtime reads ${Object.keys(
+			`The pre-tokenizer is ${quoteFaultText(pre)}; the runtime reads ${Object.keys(
 				TOKENIZER_PATTERNS,
 			)
 				.map((name) => JSON.stringify(name))
@@ -569,7 +569,7 @@ export async function createHead(
 	const { dimension, layers } = backbone.architecture
 	if (record.base !== backbone.digest || record.depth > layers) {
 		throw new LearnError(
-			`The head was fitted on the base ${renderQuoted(record.base)} at depth ${record.depth}; the backbone is the base ${renderQuoted(backbone.digest)} with ${layers} layers.`,
+			`The head was fitted on the base ${quoteFaultText(record.base)} at depth ${record.depth}; the backbone is the base ${quoteFaultText(backbone.digest)} with ${layers} layers.`,
 			{ code: 'BINDING', context: { base: record.base, depth: record.depth } },
 		)
 	}
@@ -724,8 +724,8 @@ export async function createHTTPSource(
 	if (range === undefined || range[0] !== 0) {
 		throw new LearnError(
 			response.status === 200
-				? `The server at ${renderQuoted(address)} ignores range requests; a byte source reads ranges.`
-				: `The server at ${renderQuoted(address)} answered a one-byte range request with ${renderRangeResponse(response)}; a byte source needs 206 with a readable Content-Range, exposed to a cross-origin page.`,
+				? `The server at ${quoteFaultText(address)} ignores range requests; a byte source reads ranges.`
+				: `The server at ${quoteFaultText(address)} answered a one-byte range request with ${renderRangeResponse(response)}; a byte source needs 206 with a readable Content-Range, exposed to a cross-origin page.`,
 			{ code: 'SOURCE', context: { url: address, status: response.status } },
 		)
 	}

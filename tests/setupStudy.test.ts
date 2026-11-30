@@ -186,7 +186,8 @@ describe('the study harness', () => {
 	})
 
 	it('reads the Ollama binary from STUDY_OLLAMA when a test asks, and refuses it unset or naming no file', () => {
-		const inherited = process.env.STUDY_OLLAMA
+		const executable = process.env.STUDY_OLLAMA
+		const inherited = executable === undefined ? {} : { STUDY_OLLAMA: executable }
 		try {
 			delete process.env.STUDY_OLLAMA
 			expect(() => readStudyOllamaExecutable()).toThrow('Set STUDY_OLLAMA to the path')
@@ -195,8 +196,8 @@ describe('the study harness', () => {
 			process.env.STUDY_OLLAMA = process.execPath
 			expect(readStudyOllamaExecutable()).toBe(process.execPath)
 		} finally {
-			if (inherited === undefined) delete process.env.STUDY_OLLAMA
-			else process.env.STUDY_OLLAMA = inherited
+			Reflect.deleteProperty(process.env, 'STUDY_OLLAMA')
+			Object.assign(process.env, inherited)
 		}
 	})
 

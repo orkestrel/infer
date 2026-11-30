@@ -19,7 +19,7 @@ import {
 	readStudyQwen35Set,
 	readStudyQwen35Strata,
 	readStudyQwen35Thinking,
-} from '../setupStudy.js'
+} from '../../setupStudy.js'
 import { requireValue } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 
@@ -28,17 +28,18 @@ import { describe, expect, it } from 'vitest'
 // parse alike split at their tokens or joined, so the reading witnesses no split. The sealed
 // rubrics class each reply from Ollama's output alone and floor the `thinking` class. That class is
 // short of its floor in the `replies` set and with the supplement `addenda`, and both verdicts stand.
-// The cases over the `replies` set's read rows, replayed in tests/service/fixtures/replies.json, leave
-// its `thinking` rows unscored. Their control removes a closing tag's token, `</think>` or
-// `</tool_call>`; the `</tool_call>` removals meet it, and the `</think>` removals are an observation,
-// because the `<tool_call>` that follows closes the reasoning by itself, as Ollama's parser reads it.
+// The cases over the `replies` set's read rows, replayed in
+// tests/services/ollama/fixtures/replies.json, leave its `thinking` rows unscored. Their control
+// removes a closing tag's token, `</think>` or `</tool_call>`; the `</tool_call>` removals meet it,
+// and the `</think>` removals are an observation, because the `<tool_call>` that follows closes the
+// reasoning by itself, as Ollama's parser reads it.
 // The successor reading, decided on 2026-11-29 after the count, applies the supplement rubric's
-// `classify`, `parse`, and control sentences word for word to the supplement's `parse` rows, replayed
-// in tests/service/fixtures/thinking.json, and to the `replies` set's `thinking` rows. It sets no floor
-// and prints the class's count beside the sealed floor. Its control is read on the supplement's closed
-// rows, those of the `thinking` class; the removal on the `replies` set's closed rows is an
-// observation. Claim 4 closes only when the replay's digest and every class hold, every parse case
-// passes, and the removal changes the parse of each closed supplement row.
+// `classify`, `parse`, and control sentences word for word to the supplement's `parse` rows,
+// replayed in tests/services/ollama/fixtures/thinking.json, and to the `replies` set's `thinking`
+// rows. It sets no floor and prints the class's count beside the sealed floor. Its control is read
+// on the supplement's closed rows, those of the `thinking` class; the removal on the `replies`
+// set's closed rows is an observation. Claim 4 closes only when the replay's digest and every class
+// hold, every parse case passes, and the removal changes the parse of each closed supplement row.
 
 describe('Qwen35Parser', () => {
 	it('reads the committed replies replay under its pinned digest and the set’s seals', async () => {

@@ -18,13 +18,13 @@ import {
 	recoverLastState,
 	SMOLLM_ARCHITECTURE,
 	SPEED_TEXT,
-} from '../setup.js'
+} from '../../setup.js'
 import {
 	INSTRUCT_MODELS,
 	readCheckpointFiles,
 	readModelFiles,
 	SERVICE_EXECUTORS,
-} from '../setupServer.js'
+} from '../../setupServer.js'
 
 describe('the forward on SmolLM2-135M over 15 Node workers', () => {
 	const held: { base?: Uint8Array<ArrayBuffer>; backbone?: BackboneInterface } = {}

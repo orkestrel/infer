@@ -4,7 +4,7 @@ import type {
 	StudyAgreementRows,
 	StudyAgreementSource,
 	StudySetFile,
-} from '../../studies/generation/index.js'
+} from '../../../studies/generation/index.js'
 import { isRecord, isString } from '@orkestrel/contract'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
@@ -31,7 +31,7 @@ import {
 	parseStudyAgreementReplay,
 	readStudyGenerationSettings,
 	renderStudySetFile,
-} from '../../studies/generation/index.js'
+} from '../../../studies/generation/index.js'
 import {
 	STUDY_AGREEMENT_FIGURES,
 	STUDY_AGREEMENT_REPLAY,
@@ -43,14 +43,14 @@ import {
 	readStudyGuides,
 	readStudyProfile,
 	readStudySetFiles,
-} from '../setupStudy.js'
+} from '../../setupStudy.js'
 
 // These proofs read the pinned SmolLM2-135M-Instruct checkpoint under tmp/ref, which
-// tests/setupService.ts requires, the installed scaffold guides, and the committed replay
-// tests/service/fixtures/recording.json, distilled from the 2026-11-20 reading's three sealed
-// recordings, which carries each recording's result id, seal digest, and date and is checked by its
-// own digest. Learn reads the base its own import writes, the file whose SHA-256 the 135M profile
-// pins as the blob Ollama loaded.
+// tests/setupServices.ts requires, the installed scaffold guides, and the committed replay
+// tests/services/ollama/fixtures/recording.json, distilled from the 2026-11-20 reading's three
+// sealed recordings, which carries each recording's result id, seal digest, and date and is checked
+// by its own digest. Learn reads the base its own import writes, the file whose SHA-256 the 135M
+// profile pins as the blob Ollama loaded.
 
 describe('item 2’s sealed set, drawn again by the promoted builders', () => {
 	const drawn: {

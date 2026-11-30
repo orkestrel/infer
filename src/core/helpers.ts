@@ -289,10 +289,10 @@ import {
  *
  * @example
  * ```ts
- * renderQuoted('blk.0') // '"blk.0"'
+ * quoteFaultText('blk.0') // '"blk.0"'
  * ```
  */
-export function renderQuoted(text: string): string {
+export function quoteFaultText(text: string): string {
 	return JSON.stringify(truncateFaultText(text, 64))
 }
 
@@ -527,7 +527,7 @@ export function buildRangeHeaders(
  * refusal.
  *
  * @param response - The response
- * @returns The status and the header quoted through `renderQuoted`, as `"null"` when the response
+ * @returns The status and the header quoted through `quoteFaultText`, as `"null"` when the response
  * carries none
  *
  * @example
@@ -536,7 +536,7 @@ export function buildRangeHeaders(
  * ```
  */
 export function renderRangeResponse(response: Response): string {
-	return `status ${response.status} and Content-Range ${renderQuoted(String(response.headers.get('content-range')))}`
+	return `status ${response.status} and Content-Range ${quoteFaultText(String(response.headers.get('content-range')))}`
 }
 
 /**
@@ -568,7 +568,7 @@ export async function requestRange(
 	try {
 		return await fetcher(url, signal === undefined ? { headers } : { headers, signal })
 	} catch (error) {
-		throw buildSourceError(error, `The request for ${renderQuoted(url)} failed.`, signal)
+		throw buildSourceError(error, `The request for ${quoteFaultText(url)} failed.`, signal)
 	}
 }
 
@@ -597,7 +597,7 @@ export async function readResponseBytes(
 	} catch (error) {
 		throw buildSourceError(
 			error,
-			`The body of ${renderQuoted(response.url)} could not be read.`,
+			`The body of ${quoteFaultText(response.url)} could not be read.`,
 			signal,
 		)
 	}
@@ -1100,7 +1100,7 @@ export function readGGUFMetadata(
 		([key], index) => entries.findIndex(([other]) => other === key) !== index,
 	)
 	if (repeated !== undefined) {
-		throw new LearnError(`The GGUF header holds the key ${renderQuoted(repeated[0])} twice.`, {
+		throw new LearnError(`The GGUF header holds the key ${quoteFaultText(repeated[0])} twice.`, {
 			code: 'FORMAT',
 			context: { key: repeated[0] },
 		})
@@ -1138,7 +1138,7 @@ export function readGGUFTensorRecord(
 	const rank = view.getUint32(after, true)
 	if (rank < 1 || rank > GGUF_DIMENSION_LIMIT) {
 		throw new LearnError(
-			`The GGUF tensor ${renderQuoted(name)} declares ${rank} dimensions; a tensor has 1 to ${GGUF_DIMENSION_LIMIT}.`,
+			`The GGUF tensor ${quoteFaultText(name)} declares ${rank} dimensions; a tensor has 1 to ${GGUF_DIMENSION_LIMIT}.`,
 			{ code: 'FORMAT', context: { offset, name, rank } },
 		)
 	}
@@ -1148,7 +1148,7 @@ export function readGGUFTensorRecord(
 		const extent = view.getBigUint64(start + index * 8, true)
 		if (extent < 1n || extent > BigInt(size)) {
 			throw new LearnError(
-				`The GGUF tensor ${renderQuoted(name)} declares an extent of ${extent}; an extent is 1 to the file's ${size} bytes.`,
+				`The GGUF tensor ${quoteFaultText(name)} declares an extent of ${extent}; an extent is 1 to the file's ${size} bytes.`,
 				{ code: 'FORMAT', context: { offset, name, extent: String(extent) } },
 			)
 		}
@@ -1159,7 +1159,7 @@ export function readGGUFTensorRecord(
 	if (format === undefined) {
 		const named = findGGMLType(code)
 		throw new LearnError(
-			`The GGUF tensor ${renderQuoted(name)} has format ${named === undefined ? String(code) : `${named} (${code})`}; the runtime reads ${Object.entries(
+			`The GGUF tensor ${quoteFaultText(name)} has format ${named === undefined ? String(code) : `${named} (${code})`}; the runtime reads ${Object.entries(
 				GGUF_FORMATS,
 			)
 				.map(([key, id]) => `${key} (${id})`)
@@ -1169,14 +1169,14 @@ export function readGGUFTensorRecord(
 	}
 	if (!matchesBlocks(dimensions, format)) {
 		throw new LearnError(
-			`The GGUF tensor ${renderQuoted(name)} is ${format} with an innermost extent of ${dimensions[0]}; each row holds whole blocks of ${GGUF_BLOCKS[format].elements} elements.`,
+			`The GGUF tensor ${quoteFaultText(name)} is ${format} with an innermost extent of ${dimensions[0]}; each row holds whole blocks of ${GGUF_BLOCKS[format].elements} elements.`,
 			{ code: 'FORMAT', context: { offset, name, format, extent: dimensions[0] } },
 		)
 	}
 	const position = view.getBigUint64(start + rank * 8 + 4, true)
 	if (position > BigInt(size)) {
 		throw new LearnError(
-			`The GGUF tensor ${renderQuoted(name)} starts at data offset ${position}, past the ${size}-byte file.`,
+			`The GGUF tensor ${quoteFaultText(name)} starts at data offset ${position}, past the ${size}-byte file.`,
 			{ code: 'FORMAT', context: { offset, name, position: String(position) } },
 		)
 	}
@@ -1290,7 +1290,7 @@ export function readGGUFHeader(bytes: Uint8Array, size: number = bytes.length): 
 	)
 	if (defect !== undefined) {
 		throw new LearnError(
-			`The GGUF tensor ${renderQuoted(defect.name)} spans data bytes ${defect.offset} to ${defect.offset + computeTensorBytes(defect)}; its offset must be a multiple of ${alignment} and its data must end within the ${size - offset} bytes after the header.`,
+			`The GGUF tensor ${quoteFaultText(defect.name)} spans data bytes ${defect.offset} to ${defect.offset + computeTensorBytes(defect)}; its offset must be a multiple of ${alignment} and its data must end within the ${size - offset} bytes after the header.`,
 			{
 				code: 'FORMAT',
 				context: { name: defect.name, offset: defect.offset, bytes: computeTensorBytes(defect) },
@@ -2037,7 +2037,7 @@ export function checkGGUFTensors(
 	)
 	if (defect !== undefined) {
 		throw new LearnError(
-			`The tensor ${renderQuoted(defect.name)} needs 1 to ${GGUF_DIMENSION_LIMIT} positive extents, an innermost extent of whole ${defect.format} blocks of ${GGUF_BLOCKS[defect.format].elements} elements, and an offset that is a multiple of ${alignment} whose data ends within the ${size} data bytes.`,
+			`The tensor ${quoteFaultText(defect.name)} needs 1 to ${GGUF_DIMENSION_LIMIT} positive extents, an innermost extent of whole ${defect.format} blocks of ${GGUF_BLOCKS[defect.format].elements} elements, and an offset that is a multiple of ${alignment} whose data ends within the ${size} data bytes.`,
 			{
 				code: 'ARGUMENT',
 				context: { name: defect.name, dimensions: defect.dimensions, offset: defect.offset },
@@ -2047,7 +2047,7 @@ export function checkGGUFTensors(
 	const overlap = findTensorOverlap(tensors)
 	if (overlap !== undefined) {
 		throw new LearnError(
-			`The tensor ${renderQuoted(overlap.name)} overlaps the tensor before it.`,
+			`The tensor ${quoteFaultText(overlap.name)} overlaps the tensor before it.`,
 			{
 				code: 'ARGUMENT',
 				context: { name: overlap.name, offset: overlap.offset },
@@ -2123,7 +2123,7 @@ export function buildGGUF(
  */
 export function requireMetadata<T>(value: T | undefined, key: string): T {
 	if (value !== undefined) return value
-	throw new LearnError(`The file lacks the ${renderQuoted(key)} metadata key.`, {
+	throw new LearnError(`The file lacks the ${quoteFaultText(key)} metadata key.`, {
 		code: 'FORMAT',
 		context: { key },
 	})
@@ -2167,7 +2167,7 @@ export function readMetadataInteger(
 			break
 	}
 	throw new LearnError(
-		`The ${renderQuoted(key)} metadata key holds a ${value.encoding} value; it holds a safe integer.`,
+		`The ${quoteFaultText(key)} metadata key holds a ${value.encoding} value; it holds a safe integer.`,
 		{ code: 'FORMAT', context: { key, encoding: value.encoding } },
 	)
 }
@@ -2218,7 +2218,7 @@ export function readMetadataString(
 	const value = metadata.get(key)
 	if (value === undefined || value.encoding === 'string') return value?.value
 	throw new LearnError(
-		`The ${renderQuoted(key)} metadata key holds a ${value.encoding} value; it holds a string.`,
+		`The ${quoteFaultText(key)} metadata key holds a ${value.encoding} value; it holds a string.`,
 		{ code: 'FORMAT', context: { key, encoding: value.encoding } },
 	)
 }
@@ -2245,7 +2245,7 @@ export function readMetadataBoolean(
 	const value = metadata.get(key)
 	if (value === undefined || value.encoding === 'bool') return value?.value
 	throw new LearnError(
-		`The ${renderQuoted(key)} metadata key holds a ${value.encoding} value; it holds a bool.`,
+		`The ${quoteFaultText(key)} metadata key holds a ${value.encoding} value; it holds a bool.`,
 		{ code: 'FORMAT', context: { key, encoding: value.encoding } },
 	)
 }
@@ -2273,7 +2273,7 @@ export function readMetadataStrings(
 	if (value === undefined) return undefined
 	if (value.encoding === 'array' && value.element === 'string') return value.value
 	throw new LearnError(
-		`The ${renderQuoted(key)} metadata key holds a ${value.encoding} value; it holds an array of strings.`,
+		`The ${quoteFaultText(key)} metadata key holds a ${value.encoding} value; it holds an array of strings.`,
 		{ code: 'FORMAT', context: { key, encoding: value.encoding } },
 	)
 }
@@ -2320,7 +2320,7 @@ export function readMetadataIntegers(
 		}
 	}
 	throw new LearnError(
-		`The ${renderQuoted(key)} metadata key holds a ${value.encoding} value; it holds an array of safe integers.`,
+		`The ${quoteFaultText(key)} metadata key holds a ${value.encoding} value; it holds an array of safe integers.`,
 		{ code: 'FORMAT', context: { key, encoding: value.encoding } },
 	)
 }
@@ -2348,7 +2348,7 @@ export function readMetadataBooleans(
 	if (value === undefined) return undefined
 	if (value.encoding === 'array' && value.element === 'bool') return value.value
 	throw new LearnError(
-		`The ${renderQuoted(key)} metadata key holds a ${value.encoding} value; it holds an array of bools.`,
+		`The ${quoteFaultText(key)} metadata key holds a ${value.encoding} value; it holds an array of bools.`,
 		{ code: 'FORMAT', context: { key, encoding: value.encoding } },
 	)
 }
@@ -2390,7 +2390,7 @@ export function readFamily(metadata: ReadonlyMap<string, GGUFValue>): Architectu
 	)
 	if (keyOf(ARCHITECTURE_FAMILIES)(name)) return name
 	throw new LearnError(
-		`The file's architecture is ${renderQuoted(name)}; the runtime reads ${Object.keys(
+		`The file's architecture is ${quoteFaultText(name)}; the runtime reads ${Object.keys(
 			ARCHITECTURE_FAMILIES,
 		)
 			.map((family) => JSON.stringify(family))
@@ -2503,7 +2503,7 @@ export function readRotarySections(
 		sum > rotary / 2
 	) {
 		throw new LearnError(
-			`The ${renderQuoted(key)} metadata key holds ${sections.length} counts summing to ${sum}; it holds four non-negative integers, one of the first three positive, summing to at most ${rotary / 2} rotary pairs.`,
+			`The ${quoteFaultText(key)} metadata key holds ${sections.length} counts summing to ${sum}; it holds four non-negative integers, one of the first three positive, summing to at most ${rotary / 2} rotary pairs.`,
 			{ code: 'FORMAT', context: { key, length: sections.length, sum } },
 		)
 	}
@@ -2633,7 +2633,7 @@ export function readArchitecture(metadata: ReadonlyMap<string, GGUFValue>): Arch
 		!flags.slice(layers).includes(true)
 	if (!agrees) {
 		throw new LearnError(
-			`The ${renderQuoted(key)} metadata key disagrees with the ${renderQuoted(
+			`The ${quoteFaultText(key)} metadata key disagrees with the ${quoteFaultText(
 				renderArchitectureKey(family, 'interval'),
 			)} key over ${blocks} blocks; the runtime reads a delta block wherever the interval places no attention block.`,
 			{ code: 'FORMAT', context: { key, blocks, flags: flags.length } },
@@ -2687,7 +2687,7 @@ export function nestEntries(
 			const leaf = group.find(([path]) => path.length <= 1)
 			if (leaf !== undefined && group.length > 1) {
 				throw new LearnError(
-					`The head record key ${renderQuoted(name)} holds a value and further keys below it.`,
+					`The head record key ${quoteFaultText(name)} holds a value and further keys below it.`,
 					{ code: 'RECORD', context: { key: name } },
 				)
 			}
@@ -2795,7 +2795,7 @@ export function headRecordToMetadata(record: HeadRecord): ReadonlyMap<string, GG
 	const unnamed = metrics.find(([name]) => name.length === 0 || name.includes('.'))
 	if (unnamed !== undefined) {
 		throw new LearnError(
-			`The metric name ${renderQuoted(unnamed[0])} is empty or holds a dot; a metric name is one key segment.`,
+			`The metric name ${quoteFaultText(unnamed[0])} is empty or holds a dot; a metric name is one key segment.`,
 			{ code: 'RECORD', context: { metric: unnamed[0] } },
 		)
 	}
@@ -2876,7 +2876,7 @@ export function readJSONMember<T>(
 	const value = Object.hasOwn(record, key) ? record[key] : undefined
 	if (guard(value)) return value
 	throw new LearnError(
-		`The ${subject} member ${renderQuoted(key)} holds ${renderQuoted(String(JSON.stringify(value)))}, which the importer does not read.`,
+		`The ${subject} member ${quoteFaultText(key)} holds ${quoteFaultText(String(JSON.stringify(value)))}, which the importer does not read.`,
 		{ code: 'FORMAT', context: { subject, key } },
 	)
 }
@@ -3158,7 +3158,7 @@ export function tokenizerToMetadata(
 	const listed = Object.entries(vocab).map(([token, id]): readonly [number, string, number] => {
 		if (!isNonNegativeInteger(id)) {
 			throw new LearnError(
-				`The tokenizer.json vocabulary entry ${renderQuoted(token)} has no non-negative integer id.`,
+				`The tokenizer.json vocabulary entry ${quoteFaultText(token)} has no non-negative integer id.`,
 				{ code: 'FORMAT', context: { token } },
 			)
 		}
@@ -3305,7 +3305,7 @@ export function readSafetensors(
 	const overlap = findTensorOverlap(tensors)
 	if (overlap !== undefined) {
 		throw new LearnError(
-			`The safetensors entry ${renderQuoted(overlap.name)} overlaps the entry before it.`,
+			`The safetensors entry ${quoteFaultText(overlap.name)} overlaps the entry before it.`,
 			{ code: 'FORMAT', context: { name: overlap.name } },
 		)
 	}
@@ -3334,7 +3334,7 @@ export function readSafetensorsEntry(
 	entry: unknown,
 	available: number,
 ): SafetensorsTensor {
-	const subject = `safetensors entry ${renderQuoted(name)}`
+	const subject = `safetensors entry ${quoteFaultText(name)}`
 	if (!isRecord(entry)) {
 		throw new LearnError(`The ${subject} is not an object.`, { code: 'FORMAT', context: { name } })
 	}
@@ -3422,7 +3422,7 @@ export function readShards(
 		Object.entries(map).map(([name, shard]): readonly [string, string] => {
 			if (isString(shard)) return [name, shard]
 			throw new LearnError(
-				`The ${SAFETENSORS_INDEX} weight_map maps the tensor ${renderQuoted(name)} to ${renderQuoted(String(JSON.stringify(shard)))}, which is not a shard file name.`,
+				`The ${SAFETENSORS_INDEX} weight_map maps the tensor ${quoteFaultText(name)} to ${quoteFaultText(String(JSON.stringify(shard)))}, which is not a shard file name.`,
 				{ code: 'FORMAT', context: { subject: SAFETENSORS_INDEX, name } },
 			)
 		}),
@@ -3431,14 +3431,14 @@ export function readShards(
 	const absent = named.find((shard) => !shards.has(shard))
 	if (absent !== undefined) {
 		throw new LearnError(
-			`The ${SAFETENSORS_INDEX} names the shard ${renderQuoted(absent)}, which the call does not supply; it supplies ${[...shards.keys()].map((shard) => renderQuoted(shard)).join(', ') || 'none'}.`,
+			`The ${SAFETENSORS_INDEX} names the shard ${quoteFaultText(absent)}, which the call does not supply; it supplies ${[...shards.keys()].map((shard) => quoteFaultText(shard)).join(', ') || 'none'}.`,
 			{ code: 'ARGUMENT', context: { shard: absent } },
 		)
 	}
 	const unnamed = [...shards.keys()].find((shard) => !named.includes(shard))
 	if (unnamed !== undefined) {
 		throw new LearnError(
-			`The call supplies the shard ${renderQuoted(unnamed)}, which the ${SAFETENSORS_INDEX} names for no tensor.`,
+			`The call supplies the shard ${quoteFaultText(unnamed)}, which the ${SAFETENSORS_INDEX} names for no tensor.`,
 			{ code: 'ARGUMENT', context: { shard: unnamed } },
 		)
 	}
@@ -3449,7 +3449,7 @@ export function readShards(
 			)
 		} catch (error) {
 			if (!isLearnError(error)) throw error
-			throw new LearnError(`The shard ${renderQuoted(shard)} is unreadable: ${error.message}`, {
+			throw new LearnError(`The shard ${quoteFaultText(shard)} is unreadable: ${error.message}`, {
 				code: error.code,
 				context: { ...error.context, shard },
 				cause: error,
@@ -3462,7 +3462,7 @@ export function readShards(
 		const [shard, { name }] = twice
 		const other = holders.get(name) ?? ''
 		throw new LearnError(
-			`The tensor ${renderQuoted(name)} is stored in both the shard ${renderQuoted(shard)} and the shard ${renderQuoted(other)}.`,
+			`The tensor ${quoteFaultText(name)} is stored in both the shard ${quoteFaultText(shard)} and the shard ${quoteFaultText(other)}.`,
 			{ code: 'FORMAT', context: { name, shards: [shard, other] } },
 		)
 	}
@@ -3470,7 +3470,7 @@ export function readShards(
 	if (unlisted !== undefined) {
 		const [shard, { name }] = unlisted
 		throw new LearnError(
-			`The shard ${renderQuoted(shard)} holds the tensor ${renderQuoted(name)}, which the ${SAFETENSORS_INDEX} does not list.`,
+			`The shard ${quoteFaultText(shard)} holds the tensor ${quoteFaultText(name)}, which the ${SAFETENSORS_INDEX} does not list.`,
 			{ code: 'FORMAT', context: { name, shard } },
 		)
 	}
@@ -3478,7 +3478,7 @@ export function readShards(
 	if (misplaced !== undefined) {
 		const [shard, { name }] = misplaced
 		throw new LearnError(
-			`The shard ${renderQuoted(shard)} holds the tensor ${renderQuoted(name)}, which the ${SAFETENSORS_INDEX} maps to the shard ${renderQuoted(mapped.get(name) ?? '')}.`,
+			`The shard ${quoteFaultText(shard)} holds the tensor ${quoteFaultText(name)}, which the ${SAFETENSORS_INDEX} maps to the shard ${quoteFaultText(mapped.get(name) ?? '')}.`,
 			{ code: 'FORMAT', context: { name, shard } },
 		)
 	}
@@ -3486,7 +3486,7 @@ export function readShards(
 	if (missing !== undefined) {
 		const [name, shard] = missing
 		throw new LearnError(
-			`The ${SAFETENSORS_INDEX} maps the tensor ${renderQuoted(name)} to the shard ${renderQuoted(shard)}, which does not hold it.`,
+			`The ${SAFETENSORS_INDEX} maps the tensor ${quoteFaultText(name)} to the shard ${quoteFaultText(shard)}, which does not hold it.`,
 			{ code: 'FORMAT', context: { name, shard } },
 		)
 	}
@@ -3642,7 +3642,7 @@ export function computeTensorDimensions(
 		}
 	}
 	throw new LearnError(
-		`No tensor of the decoder's shape has the GGUF suffix ${renderQuoted(suffix)}.`,
+		`No tensor of the decoder's shape has the GGUF suffix ${quoteFaultText(suffix)}.`,
 		{ code: 'ARGUMENT', context: { suffix } },
 	)
 }
@@ -3838,7 +3838,7 @@ export function importTensors(
 		)
 		const name = reach.find(([source]) => !held.has(source))?.[0] ?? ''
 		throw new LearnError(
-			`The checkpoint lacks the tensor ${renderQuoted(name)}: the num_hidden_layers of ${architecture.layers} in config.json needs at least ${count} tensors, and the checkpoint holds ${kept.length}.`,
+			`The checkpoint lacks the tensor ${quoteFaultText(name)}: the num_hidden_layers of ${architecture.layers} in config.json needs at least ${count} tensors, and the checkpoint holds ${kept.length}.`,
 			{
 				code: 'FORMAT',
 				context: { name, layers: architecture.layers, needed: count, tensors: kept.length },
@@ -3864,7 +3864,7 @@ export function importTensors(
 	)
 	if (stray !== undefined) {
 		throw new LearnError(
-			`The special token id ${String(readMetadataInteger(metadata, stray))} for ${renderQuoted(stray)} names no token of the ${tokens}-token vocabulary.`,
+			`The special token id ${String(readMetadataInteger(metadata, stray))} for ${quoteFaultText(stray)} names no token of the ${tokens}-token vocabulary.`,
 			{ code: 'FORMAT', context: { key: stray, tokens } },
 		)
 	}
@@ -3886,7 +3886,7 @@ export function importTensors(
 		(tensor, index) => kept.findIndex((other) => other.name === tensor.name) !== index,
 	)
 	if (twice !== undefined) {
-		throw new LearnError(`The checkpoint holds two tensors named ${renderQuoted(twice.name)}.`, {
+		throw new LearnError(`The checkpoint holds two tensors named ${quoteFaultText(twice.name)}.`, {
 			code: 'FORMAT',
 			context: { name: twice.name },
 		})
@@ -3911,7 +3911,7 @@ export function importTensors(
 	)
 	if (unmapped !== undefined) {
 		throw new LearnError(
-			`The checkpoint holds the tensor ${renderQuoted(unmapped.name)}, which no Llama GGUF tensor maps.`,
+			`The checkpoint holds the tensor ${quoteFaultText(unmapped.name)}, which no Llama GGUF tensor maps.`,
 			{ code: 'FORMAT', context: { name: unmapped.name } },
 		)
 	}
@@ -3921,7 +3921,7 @@ export function importTensors(
 			throw new LearnError(
 				source === 'lm_head.weight'
 					? 'The checkpoint lacks the tensor "lm_head.weight", which config.json needs, since its tie_word_embeddings is false or absent.'
-					: `The checkpoint lacks the tensor ${renderQuoted(source)}.`,
+					: `The checkpoint lacks the tensor ${quoteFaultText(source)}.`,
 				{ code: 'FORMAT', context: { name: source } },
 			)
 		}
@@ -3930,7 +3930,7 @@ export function importTensors(
 			tensor.bytes.length !== computeElements(dimensions) * GGUF_BLOCKS[tensor.format].bytes
 		) {
 			throw new LearnError(
-				`The tensor ${renderQuoted(source)} has extents [${tensor.dimensions.join(', ')}] in ${tensor.bytes.length} ${tensor.format} bytes; config.json implies [${dimensions.join(', ')}].`,
+				`The tensor ${quoteFaultText(source)} has extents [${tensor.dimensions.join(', ')}] in ${tensor.bytes.length} ${tensor.format} bytes; config.json implies [${dimensions.join(', ')}].`,
 				{ code: 'FORMAT', context: { name: source } },
 			)
 		}
@@ -4204,7 +4204,7 @@ export function checkVocabulary(
 		known.size === tokens.length ? undefined : 'a token that repeats',
 		broken === undefined
 			? undefined
-			: `the merge ${renderQuoted(broken)}, which is not two tokens joining into a token`,
+			: `the merge ${quoteFaultText(broken)}, which is not two tokens joining into a token`,
 		begin === undefined || (Number.isInteger(begin) && begin >= 0 && begin < tokens.length)
 			? undefined
 			: `the beginning-of-sequence id ${String(begin)}, which is not a token id`,
@@ -8056,7 +8056,7 @@ export function readPNGChunks(
 		if (type === 'IEND') return chunks
 		if (offset + 12 + length > bytes.length) {
 			throw new LearnError(
-				`The PNG file's ${renderQuoted(type)} chunk at byte ${offset} holds ${length} bytes and runs past the file's ${bytes.length} bytes.`,
+				`The PNG file's ${quoteFaultText(type)} chunk at byte ${offset} holds ${length} bytes and runs past the file's ${bytes.length} bytes.`,
 				{ code: 'FORMAT', context: { type, offset, length } },
 			)
 		}
@@ -8167,7 +8167,7 @@ export function readPNGFile(bytes: Uint8Array): PNGFile {
 	const first = ordered.at(0)
 	if (first === undefined || first[0] !== 'IHDR') {
 		throw new LearnError(
-			`The PNG file opens with a ${renderQuoted(first?.[0] ?? '')} chunk, not IHDR.`,
+			`The PNG file opens with a ${quoteFaultText(first?.[0] ?? '')} chunk, not IHDR.`,
 			{ code: 'FORMAT', context: { type: first?.[0] } },
 		)
 	}
@@ -8210,7 +8210,7 @@ export function readPNGFile(bytes: Uint8Array): PNGFile {
 		}
 		if (type === 'IEND') return filled === -1 ? ['no IDAT chunk that holds image data'] : []
 		return (type.charCodeAt(0) & 32) === 0
-			? [`an unknown critical chunk ${renderQuoted(type)}`]
+			? [`an unknown critical chunk ${quoteFaultText(type)}`]
 			: []
 	})
 	if (faults.length > 0) {
@@ -10143,7 +10143,7 @@ export function checkBackboneOptions(options: BackboneOptions): void {
 			[
 				{ digest },
 				isString(digest) && SHA256_PATTERN.test(digest),
-				`digest is ${isString(digest) ? renderQuoted(digest) : `of type ${typeof digest}`}, not 64 lowercase hexadecimal characters`,
+				`digest is ${isString(digest) ? quoteFaultText(digest) : `of type ${typeof digest}`}, not 64 lowercase hexadecimal characters`,
 			],
 			[{ tied }, isBoolean(tied), `tied is of type ${typeof tied}, not a boolean`],
 			[
@@ -10299,7 +10299,7 @@ export function buildMultiplyArguments(
 	}
 	if (!Object.hasOwn(ACTIVATION_FORMATS, format)) {
 		throw new LearnError(
-			`A multiply reads F32, BF16, Q5_0, Q8_0, Q4_K, or Q6_K weights; ${renderQuoted(String(format))} is not one.`,
+			`A multiply reads F32, BF16, Q5_0, Q8_0, Q4_K, or Q6_K weights; ${quoteFaultText(String(format))} is not one.`,
 			{ code: 'ARGUMENT', context: { format: String(format) } },
 		)
 	}
@@ -10399,7 +10399,7 @@ export function readProjectorNumbers(
 		return value.value
 	}
 	throw new LearnError(
-		`The ${renderQuoted(key)} metadata key holds a ${value.encoding} value; it holds an array of floats.`,
+		`The ${quoteFaultText(key)} metadata key holds a ${value.encoding} value; it holds an array of floats.`,
 		{ code: 'FORMAT', context: { key, encoding: value.encoding } },
 	)
 }
@@ -10649,7 +10649,7 @@ export function computeProjectorLayout(
 	const named = new Map(tensors.map((tensor) => [tensor.name, tensor]))
 	if (named.has(VISION_PRE_NORM)) {
 		throw new LearnError(
-			`The file holds ${renderQuoted(VISION_PRE_NORM)}, a normalization before the blocks that the encoder does not run.`,
+			`The file holds ${quoteFaultText(VISION_PRE_NORM)}, a normalization before the blocks that the encoder does not run.`,
 			{ code: 'FORMAT', context: { name: VISION_PRE_NORM } },
 		)
 	}
@@ -10657,20 +10657,20 @@ export function computeProjectorLayout(
 	const sizes = shapes.map(([name, dimensions]) => {
 		const tensor = named.get(name)
 		if (tensor === undefined) {
-			throw new LearnError(`The file lacks the tensor ${renderQuoted(name)}.`, {
+			throw new LearnError(`The file lacks the tensor ${quoteFaultText(name)}.`, {
 				code: 'FORMAT',
 				context: { name },
 			})
 		}
 		if (!matchesElements(tensor.dimensions, dimensions)) {
 			throw new LearnError(
-				`The tensor ${renderQuoted(name)} has extents [${tensor.dimensions.join(', ')}]; the encoder reads [${dimensions.join(', ')}].`,
+				`The tensor ${quoteFaultText(name)} has extents [${tensor.dimensions.join(', ')}]; the encoder reads [${dimensions.join(', ')}].`,
 				{ code: 'FORMAT', context: { name, dimensions: tensor.dimensions, expected: dimensions } },
 			)
 		}
 		if (tensor.format !== 'F32' && tensor.format !== 'F16' && tensor.format !== 'BF16') {
 			throw new LearnError(
-				`The tensor ${renderQuoted(name)} is stored as ${tensor.format}; the encoder reads F32, F16, and BF16 tensors.`,
+				`The tensor ${quoteFaultText(name)} is stored as ${tensor.format}; the encoder reads F32, F16, and BF16 tensors.`,
 				{ code: 'FORMAT', context: { name, format: tensor.format } },
 			)
 		}
@@ -10811,7 +10811,7 @@ export function writeProjectorWeights(
 	for (const [index, [name]] of shapes.entries()) {
 		const tensor = named.get(name)
 		if (tensor === undefined) {
-			throw new LearnError(`The file lacks the tensor ${renderQuoted(name)}.`, {
+			throw new LearnError(`The file lacks the tensor ${quoteFaultText(name)}.`, {
 				code: 'FORMAT',
 				context: { name },
 			})
@@ -11257,7 +11257,7 @@ export function checkEncoderOptions(options: EncoderOptions): void {
 			[
 				{ digest },
 				isString(digest) && SHA256_PATTERN.test(digest),
-				`digest is ${isString(digest) ? renderQuoted(digest) : `of type ${typeof digest}`}, not 64 lowercase hexadecimal characters`,
+				`digest is ${isString(digest) ? quoteFaultText(digest) : `of type ${typeof digest}`}, not 64 lowercase hexadecimal characters`,
 			],
 			[
 				{ bytes, needed: weights.length },
@@ -11741,7 +11741,7 @@ export function recordThreadFault(status: Int32Array, worker: number): void {
  * A record that `THREAD_FAULT_RECORDER` wrote for a thrown `Error` holds both texts, one for another
  * thrown value holds the message alone, and one for an exit holds neither. Each text longer than
  * `THREAD_FAULT_LIMIT` code units is cut to that length, ending in `…`, and the refusal's message
- * quotes the error through `renderQuoted`.
+ * quotes the error through `quoteFaultText`.
  *
  * @param status - The host's status buffer, as `createThreadStatus` creates it
  *
@@ -11774,7 +11774,7 @@ export function checkThreadFault(status: Int32Array): void {
 	const raised =
 		message === undefined
 			? ''
-			: `, raising ${renderQuoted(name === undefined ? message : `${name}: ${message}`)}`
+			: `, raising ${quoteFaultText(name === undefined ? message : `${name}: ${message}`)}`
 	throw new LearnError(
 		`Worker thread ${worker} failed after it started${raised}; destroy the host and start another.`,
 		{
@@ -11818,7 +11818,7 @@ export function rejectOnAbort(signal: AbortSignal, scope: AbortSignal): Promise<
  * @remarks
  * It reads `source` through its own property descriptor, so no accessor runs and an accessor
  * `source` is named as one, and quotes each
- * unexpected member name with `renderQuoted`, naming at most eight. A value it cannot inspect, such
+ * unexpected member name with `quoteFaultText`, naming at most eight. A value it cannot inspect, such
  * as a revoked `Proxy` object, is described as unreadable.
  *
  * @param program - The refused value
@@ -11844,7 +11844,7 @@ export function describeThreadProgram(program: unknown): string {
 		const descriptor = Object.getOwnPropertyDescriptor(program, 'source')
 		const source: unknown = descriptor?.value
 		const unexpected = Object.keys(program).filter((key) => key !== 'source')
-		const named = unexpected.slice(0, 8).map((key) => renderQuoted(key))
+		const named = unexpected.slice(0, 8).map((key) => quoteFaultText(key))
 		const fault =
 			descriptor === undefined
 				? 'missing'
@@ -12188,7 +12188,7 @@ export function computeWeightLayout(
 	const entries = placements.map(([name, suffix, fused]) => {
 		const tensor = named.get(name)
 		if (tensor === undefined) {
-			throw new LearnError(`The file lacks the tensor ${renderQuoted(name)}.`, {
+			throw new LearnError(`The file lacks the tensor ${quoteFaultText(name)}.`, {
 				code: 'FORMAT',
 				context: { name },
 			})
@@ -12196,13 +12196,13 @@ export function computeWeightLayout(
 		const dimensions = computeTensorDimensions(suffix, architecture)
 		if (!matchesElements(tensor.dimensions, dimensions)) {
 			throw new LearnError(
-				`The tensor ${renderQuoted(name)} has extents [${tensor.dimensions.join(', ')}]; the runtime reads [${dimensions.join(', ')}].`,
+				`The tensor ${quoteFaultText(name)} has extents [${tensor.dimensions.join(', ')}]; the runtime reads [${dimensions.join(', ')}].`,
 				{ code: 'FORMAT', context: { name, dimensions: tensor.dimensions, expected: dimensions } },
 			)
 		}
 		if (suffix === 'ssm_conv1d.weight' && tensor.format !== 'F32') {
 			throw new LearnError(
-				`The tensor ${renderQuoted(name)} is stored as ${tensor.format}; the runtime reads a convolution's taps as F32.`,
+				`The tensor ${quoteFaultText(name)} is stored as ${tensor.format}; the runtime reads a convolution's taps as F32.`,
 				{ code: 'FORMAT', context: { name, format: tensor.format } },
 			)
 		}
@@ -12339,14 +12339,14 @@ export function readNamedTensor(
 ): Float32Array<ArrayBuffer> {
 	const tensor = header.tensors.find((entry) => entry.name === name)
 	if (tensor === undefined) {
-		throw new LearnError(`The file lacks the tensor ${renderQuoted(name)}.`, {
+		throw new LearnError(`The file lacks the tensor ${quoteFaultText(name)}.`, {
 			code: 'FORMAT',
 			context: { name },
 		})
 	}
 	if (!matchesElements(tensor.dimensions, dimensions)) {
 		throw new LearnError(
-			`The tensor ${renderQuoted(name)} has extents [${tensor.dimensions.join(', ')}]; the runtime reads [${dimensions.join(', ')}].`,
+			`The tensor ${quoteFaultText(name)} has extents [${tensor.dimensions.join(', ')}]; the runtime reads [${dimensions.join(', ')}].`,
 			{ code: 'FORMAT', context: { name, dimensions: tensor.dimensions, expected: dimensions } },
 		)
 	}
@@ -12450,7 +12450,7 @@ export function writeWeights(
 		const members = names.map((name) => {
 			const tensor = named.get(name)
 			if (tensor === undefined) {
-				throw new LearnError(`The file lacks the tensor ${renderQuoted(name)}.`, {
+				throw new LearnError(`The file lacks the tensor ${quoteFaultText(name)}.`, {
 					code: 'FORMAT',
 					context: { name },
 				})
@@ -13082,7 +13082,7 @@ export function readDrafterArchitecture(metadata: ReadonlyMap<string, GGUFValue>
 	const predictors = readMetadataInteger(metadata, key)
 	if (shape.family !== 'qwen35' || predictors !== 1) {
 		throw new LearnError(
-			`A draft file is a qwen35 file of one prediction block; this one is a ${shape.family} file whose ${renderQuoted(key)} holds ${predictors ?? 'nothing'}.`,
+			`A draft file is a qwen35 file of one prediction block; this one is a ${shape.family} file whose ${quoteFaultText(key)} holds ${predictors ?? 'nothing'}.`,
 			{ code: 'FORMAT', context: { family: shape.family, key } },
 		)
 	}
@@ -13120,7 +13120,7 @@ export function mapDrafterTensors(tensors: readonly GGUFTensor[]): readonly GGUF
 	)
 	if (prefix === undefined || stray !== undefined) {
 		throw new LearnError(
-			`A draft file holds one block, whose prefix names ${renderQuoted(DRAFTER_TENSORS.block)}; ${prefix === undefined ? 'no block names it' : `${renderQuoted(stray?.name ?? '')} sits under another block`}.`,
+			`A draft file holds one block, whose prefix names ${quoteFaultText(DRAFTER_TENSORS.block)}; ${prefix === undefined ? 'no block names it' : `${quoteFaultText(stray?.name ?? '')} sits under another block`}.`,
 			{ code: 'FORMAT', context: { prefix: prefix ?? '', name: stray?.name ?? '' } },
 		)
 	}
@@ -13182,7 +13182,7 @@ export function computeDrafterLayout(
 		const tensor = named.get(name)
 		if (tensor === undefined || !matchesElements(tensor.dimensions, dimensions)) {
 			throw new LearnError(
-				`The draft file's ${renderQuoted(name)} ${tensor === undefined ? 'is missing' : `has extents [${tensor.dimensions.join(', ')}]`}; the runtime reads [${dimensions.join(', ')}].`,
+				`The draft file's ${quoteFaultText(name)} ${tensor === undefined ? 'is missing' : `has extents [${tensor.dimensions.join(', ')}]`}; the runtime reads [${dimensions.join(', ')}].`,
 				{ code: 'FORMAT', context: { name, expected: dimensions } },
 			)
 		}
@@ -13239,7 +13239,7 @@ export function writeDrafterWeights(
 		(name) => {
 			const tensor = named.get(name)
 			if (tensor === undefined) {
-				throw new LearnError(`The file lacks the tensor ${renderQuoted(name)}.`, {
+				throw new LearnError(`The file lacks the tensor ${quoteFaultText(name)}.`, {
 					code: 'FORMAT',
 					context: { name },
 				})
@@ -13431,7 +13431,7 @@ export function buildCompletion(
 	const fault = stops.findIndex((stop) => !isStop(stop))
 	if (fault >= 0) {
 		throw new LearnError(
-			`A stop string holds at least one character and is well-formed UTF-16; stop ${fault}, ${renderQuoted(stops[fault] ?? '')}, is not.`,
+			`A stop string holds at least one character and is well-formed UTF-16; stop ${fault}, ${quoteFaultText(stops[fault] ?? '')}, is not.`,
 			{ code: 'ARGUMENT', context: { index: fault } },
 		)
 	}
@@ -14096,7 +14096,7 @@ export function scanJinjaTag(
 				return [
 					{
 						token: 'fault',
-						text: `holds the character ${renderQuoted(match[0])}, which starts no token`,
+						text: `holds the character ${quoteFaultText(match[0])}, which starts no token`,
 						line,
 						column,
 					},
@@ -14244,7 +14244,7 @@ export function buildJinjaRefusal(message: string, context?: LearnErrorContext):
 export function renderJinjaToken(token: ChatTemplateToken): string {
 	if (token.token === 'end') return 'the end of the template'
 	if (token.token === 'text') return 'template text'
-	return renderQuoted(token.text)
+	return quoteFaultText(token.text)
 }
 
 /**
@@ -14322,7 +14322,7 @@ export function checkJinjaToken(
 	const token = readJinjaToken(tokens, index)
 	if (matchesJinjaToken(token, form, text)) return
 	const expected =
-		form === 'close' ? 'the tag to close' : text === undefined ? `a ${form}` : renderQuoted(text)
+		form === 'close' ? 'the tag to close' : text === undefined ? `a ${form}` : quoteFaultText(text)
 	throw buildJinjaError(token, `expects ${expected} and finds ${renderJinjaToken(token)}`)
 }
 
@@ -14402,7 +14402,7 @@ export function checkJinjaTarget(token: ChatTemplateToken): void {
 	if (JINJA_FUNCTIONS.some((name) => name === token.text)) {
 		throw buildJinjaError(
 			token,
-			`assigns to the function ${renderQuoted(token.text)}, which the subset does not admit`,
+			`assigns to the function ${quoteFaultText(token.text)}, which the subset does not admit`,
 			{ feature: token.text },
 		)
 	}
@@ -14432,7 +14432,7 @@ export function checkJinjaLoopMember(
 	if (!JINJA_LOOP_REFUSALS.some((member) => member === name)) return
 	throw buildJinjaError(
 		token,
-		`reads ${renderQuoted(`loop.${String(name)}`)}, which the subset does not admit`,
+		`reads ${quoteFaultText(`loop.${String(name)}`)}, which the subset does not admit`,
 		{ feature: `loop.${String(name)}` },
 	)
 }
@@ -14466,20 +14466,23 @@ export function decodeJinjaString(token: ChatTemplateToken): string {
 				if (body.length > 1 && lead === 'N') {
 					throw buildJinjaError(
 						token,
-						`writes the named escape ${renderQuoted(escape)}, which the subset does not admit`,
+						`writes the named escape ${quoteFaultText(escape)}, which the subset does not admit`,
 						{ feature: 'named escape' },
 					)
 				}
 				if (body.length > 1 && (lead === 'x' || lead === 'u' || lead === 'U')) {
 					const point = Number.parseInt(body.slice(1), 16)
 					if (point > 0x10ffff) {
-						throw buildJinjaError(token, `writes the escape ${renderQuoted(escape)}, past U+10FFFF`)
+						throw buildJinjaError(
+							token,
+							`writes the escape ${quoteFaultText(escape)}, past U+10FFFF`,
+						)
 					}
 					return String.fromCodePoint(point)
 				}
 				if (/^[0-7]/u.test(body)) return String.fromCodePoint(Number.parseInt(body, 8))
 				if (body === 'x' || body === 'u' || body === 'U' || body === 'N') {
-					throw buildJinjaError(token, `writes the truncated escape ${renderQuoted(escape)}`)
+					throw buildJinjaError(token, `writes the truncated escape ${quoteFaultText(escape)}`)
 				}
 				if (body === '\n') return ''
 				if (keyOf(JINJA_ESCAPES)(body)) return JINJA_ESCAPES[body]
@@ -14518,14 +14521,14 @@ export function decodeJinjaNumber(token: ChatTemplateToken): number {
 	if (token.token === 'integer' && !Number.isSafeInteger(value)) {
 		throw buildJinjaError(
 			token,
-			`writes the integer ${renderQuoted(token.text)}, past the integers JavaScript holds exactly`,
+			`writes the integer ${quoteFaultText(token.text)}, past the integers JavaScript holds exactly`,
 			{ feature: 'big integer' },
 		)
 	}
 	if (token.token === 'float' && Number.isInteger(value)) {
 		throw buildJinjaError(
 			token,
-			`writes the float ${renderQuoted(token.text)}, whose whole value the subset holds as an integer`,
+			`writes the float ${quoteFaultText(token.text)}, whose whole value the subset holds as an integer`,
 			{ feature: 'whole float' },
 		)
 	}
@@ -14832,18 +14835,20 @@ export function readJinjaMember(
 ): ChatTemplateValue {
 	if (object === undefined) {
 		throw buildJinjaRefusal(
-			`reads the member ${typeof key === 'string' ? renderQuoted(key) : renderJinjaType(key)} of an undefined value, which Jinja refuses`,
+			`reads the member ${typeof key === 'string' ? quoteFaultText(key) : renderJinjaType(key)} of an undefined value, which Jinja refuses`,
 			{ feature: 'undefined' },
 		)
 	}
 	if (typeof key === 'string' && key.startsWith('__')) {
-		throw buildJinjaRefusal(`reads the private member ${renderQuoted(key)}`, { feature: 'private' })
+		throw buildJinjaRefusal(`reads the private member ${quoteFaultText(key)}`, {
+			feature: 'private',
+		})
 	}
 	if (object === null) return undefined
 	if (typeof object === 'number' || typeof object === 'boolean') {
 		if (typeof key !== 'string') return undefined
 		throw buildJinjaRefusal(
-			`reads the attribute ${renderQuoted(key)} of ${renderJinjaType(object)}`,
+			`reads the attribute ${quoteFaultText(key)} of ${renderJinjaType(object)}`,
 			{
 				feature: 'attribute',
 			},
@@ -14859,7 +14864,7 @@ export function readJinjaMember(
 					: []
 	if (typeof key === 'string' && methods.includes(key)) {
 		throw buildJinjaRefusal(
-			`reads the method ${renderQuoted(key)} of ${renderJinjaType(object)}, which the subset does not admit`,
+			`reads the method ${quoteFaultText(key)} of ${renderJinjaType(object)}, which the subset does not admit`,
 			{ feature: 'method' },
 		)
 	}
@@ -14873,7 +14878,7 @@ export function readJinjaMember(
 	if (typeof key !== 'string') return undefined
 	if (JINJA_LOOP_REFUSALS.some((member) => member === key)) {
 		throw buildJinjaRefusal(
-			`reads ${renderQuoted(`loop.${key}`)}, which the subset does not admit`,
+			`reads ${quoteFaultText(`loop.${key}`)}, which the subset does not admit`,
 			{
 				feature: `loop.${key}`,
 			},
@@ -14950,7 +14955,7 @@ export function applyJinjaFilter(name: string, value: ChatTemplateValue): ChatTe
 	}
 	if (name !== 'length') {
 		throw buildJinjaRefusal(
-			`applies the filter ${renderQuoted(name)}, which the subset does not admit`,
+			`applies the filter ${quoteFaultText(name)}, which the subset does not admit`,
 			{
 				feature: name,
 			},
@@ -14990,7 +14995,7 @@ export function applyJinjaTest(name: string, value: ChatTemplateValue): boolean 
 	if (name === 'none') return value === null
 	if (name === 'string') return typeof value === 'string'
 	throw buildJinjaRefusal(
-		`applies the test ${renderQuoted(name)}, which the subset does not admit`,
+		`applies the test ${quoteFaultText(name)}, which the subset does not admit`,
 		{
 			feature: name,
 		},
@@ -15132,7 +15137,7 @@ export function checkProviderOptions(
 			[
 				{ stop: indices },
 				indices.length === 0,
-				`its stop strings ${indices.map((index) => `${index}, ${renderQuoted(stops[index] ?? '')},`).join(' and ')} are not strings of at least one character in well-formed UTF-16`,
+				`its stop strings ${indices.map((index) => `${index}, ${quoteFaultText(stops[index] ?? '')},`).join(' and ')} are not strings of at least one character in well-formed UTF-16`,
 			],
 			[
 				{ format: true },
@@ -15221,7 +15226,7 @@ export function checkProviderRequest(
 			[
 				{ tools: names },
 				names.length === 0,
-				`tools advertises ${names.map((name) => renderQuoted(name)).join(', ')}, and learn calls no tool without a chat format`,
+				`tools advertises ${names.map((name) => quoteFaultText(name)).join(', ')}, and learn calls no tool without a chat format`,
 			],
 			[
 				{ schema: true },
@@ -15236,12 +15241,12 @@ export function checkProviderRequest(
 			[
 				{ images },
 				images.length === 0,
-				`the messages ${images.map((id) => renderQuoted(id)).join(', ')} carry images, which learn reads only with an encoder beside a chat format`,
+				`the messages ${images.map((id) => quoteFaultText(id)).join(', ')} carry images, which learn reads only with an encoder beside a chat format`,
 			],
 			[
 				{ calls },
 				calls.length === 0,
-				`the messages ${calls.map((id) => renderQuoted(id)).join(', ')} carry tool calls, which learn does not replay without a chat format`,
+				`the messages ${calls.map((id) => quoteFaultText(id)).join(', ')} carry tool calls, which learn does not replay without a chat format`,
 			],
 		],
 		(named) => `A learn provider refuses its request: ${named}. Send it without them.`,
@@ -15400,7 +15405,7 @@ export async function encodeImages(
 			[
 				{ images: faults },
 				faults.length === 0,
-				`the images ${faults.map(({ message, index }) => `${index} of ${renderQuoted(message)}`).join(', ')} are not canonical Base64 text`,
+				`the images ${faults.map(({ message, index }) => `${index} of ${quoteFaultText(message)}`).join(', ')} are not canonical Base64 text`,
 			],
 		],
 		(named) => `A learn provider refuses its request: ${named}.`,
@@ -15891,7 +15896,7 @@ export function collectGoExtras(
 export function buildGoFieldError(path: string, expected: string, value: unknown): LearnError {
 	const found = value === null ? 'null' : isArray(value) ? 'an array' : `of type ${typeof value}`
 	return new LearnError(
-		`A Qwen3.5 format refuses the tool member ${renderQuoted(path)}: it is ${found}, and Ollama's request decoder reads ${expected} there.`,
+		`A Qwen3.5 format refuses the tool member ${quoteFaultText(path)}: it is ${found}, and Ollama's request decoder reads ${expected} there.`,
 		{ code: 'ARGUMENT', context: { path } },
 	)
 }
@@ -16220,7 +16225,7 @@ export function typeToolArgument(text: string, types: readonly string[]): JSONVa
 		if (number !== undefined) {
 			if (Number.isNaN(number)) {
 				throw new LearnError(
-					`A Qwen3.5 reply's tool argument ${renderQuoted(text)} types as NaN under the number type, which a JSON reply cannot carry.`,
+					`A Qwen3.5 reply's tool argument ${quoteFaultText(text)} types as NaN under the number type, which a JSON reply cannot carry.`,
 					{ code: 'FORMAT', context: { text } },
 				)
 			}
@@ -16662,7 +16667,7 @@ export function renderToolCall(call: NonNullable<Message['calls']>[number]): str
 	const parameters = Object.entries(call.arguments).map(([key, value]) => {
 		if (!isJSONValue(value)) {
 			throw new LearnError(
-				`A Qwen3.5 format writes JSON tool arguments; the argument ${renderQuoted(key)} of the call ${renderQuoted(call.id)} is not a JSON value.`,
+				`A Qwen3.5 format writes JSON tool arguments; the argument ${quoteFaultText(key)} of the call ${quoteFaultText(call.id)} is not a JSON value.`,
 				{ code: 'ARGUMENT', context: { call: call.id, argument: key } },
 			)
 		}

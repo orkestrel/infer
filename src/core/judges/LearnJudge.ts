@@ -26,7 +26,7 @@ import {
 	computeSignature,
 	matchesHeadLabels,
 	matchesTokenBound,
-	renderQuoted,
+	quoteFaultText,
 } from '../helpers.js'
 
 /**
@@ -82,7 +82,7 @@ export class LearnJudge implements JudgeInterface {
 		)
 		if (unbound !== undefined) {
 			throw new LearnError(
-				`The head ${renderQuoted(unbound[2])} does not fit the backbone: it was fitted on the base ${renderQuoted(unbound[1].base)} at depth ${unbound[1].depth}, and the backbone is the base ${renderQuoted(backbone.digest)} with ${backbone.architecture.layers} layers.`,
+				`The head ${quoteFaultText(unbound[2])} does not fit the backbone: it was fitted on the base ${quoteFaultText(unbound[1].base)} at depth ${unbound[1].depth}, and the backbone is the base ${quoteFaultText(backbone.digest)} with ${backbone.architecture.layers} layers.`,
 				{ code: 'BINDING', context: { head: unbound[2] } },
 			)
 		}

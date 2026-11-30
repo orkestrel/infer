@@ -6,6 +6,7 @@ import type {
 	ExecutorContext,
 	ThreadSetup,
 	GoValue,
+	BackboneOptions,
 } from '@src/core'
 import type { QuantFormat } from '../../setup.js'
 import {
@@ -135,7 +136,7 @@ import {
 	readSafetensors,
 	readShards,
 	readTokenizerPre,
-	renderQuoted,
+	quoteFaultText,
 	requireMetadata,
 	splitPieces,
 	tokenizerToMetadata,
@@ -473,7 +474,7 @@ import { MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import { decodeBase64, encodeHex } from '@orkestrel/codec'
 import manifest from '../../fixtures/png/manifest.json' with { type: 'json' }
 import jpegManifest from '../../fixtures/jpeg/manifest.json' with { type: 'json' }
-import { describe, expect, it, onTestFinished } from 'vitest'
+import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildChatBaseCheckpoint,
 	buildChatBaseTokenizerJSON,
@@ -1330,9 +1331,9 @@ describe('byte and range helpers', () => {
 	})
 
 	it('quotes and caps untrusted text', () => {
-		expect(renderQuoted('blk.0')).toBe('"blk.0"')
-		expect(renderQuoted('"\n')).toBe('"\\"\\n"')
-		expect(renderQuoted('x'.repeat(500)).length).toBeLessThan(80)
+		expect(quoteFaultText('blk.0')).toBe('"blk.0"')
+		expect(quoteFaultText('"\n')).toBe('"\\"\\n"')
+		expect(quoteFaultText('x'.repeat(500)).length).toBeLessThan(80)
 	})
 
 	it('throws ABORT for an aborted signal and nothing otherwise', () => {
@@ -2317,12 +2318,9 @@ describe('readArchitecture', () => {
 		expect(readArchitecture(sparse)).toMatchObject({ groups: 9, vocabulary: 2, theta: 10_000 })
 	})
 
-	it('refuses another architecture, a missing key, and heads that do not divide', () => {
-		const cases: ReadonlyArray<readonly [string, GGUFValue | undefined]> = [
+	it('refuses another architecture, heads that do not divide, and an unusable value', () => {
+		const cases: ReadonlyArray<readonly [string, GGUFValue]> = [
 			['general.architecture', { encoding: 'string', value: 'gpt2' }],
-			['general.architecture', undefined],
-			['llama.block_count', undefined],
-			['llama.attention.layer_norm_rms_epsilon', undefined],
 			['llama.attention.head_count', { encoding: 'uint32', value: 7 }],
 			['llama.attention.head_count_kv', { encoding: 'uint32', value: 2 }],
 			['llama.block_count', { encoding: 'uint32', value: 0 }],
@@ -2330,9 +2328,19 @@ describe('readArchitecture', () => {
 			['llama.block_count', { encoding: 'string', value: '30' }],
 		]
 		for (const [key, value] of cases) {
+			const changed = new Map(llama).set(key, value)
+			expect(() => readArchitecture(changed)).toThrow(expect.objectContaining({ code: 'FORMAT' }))
+		}
+	})
+
+	it('refuses a missing key', () => {
+		for (const key of [
+			'general.architecture',
+			'llama.block_count',
+			'llama.attention.layer_norm_rms_epsilon',
+		]) {
 			const changed = new Map(llama)
-			if (value === undefined) changed.delete(key)
-			else changed.set(key, value)
+			changed.delete(key)
 			expect(() => readArchitecture(changed)).toThrow(expect.objectContaining({ code: 'FORMAT' }))
 		}
 	})
@@ -4798,16 +4806,22 @@ describe('checkContext', () => {
 	})
 })
 
-describe('checkBackboneOptions', async () => {
-	const options = await createBackboneOptions(buildTinyBase(), 12)
-	const pages = options.context.memory.buffer.byteLength / MEMORY_PAGE
-	const shared = new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true })
+describe('checkBackboneOptions', () => {
+	const held: { options?: BackboneOptions; short?: ExecutorContext } = {}
 	const threaded = createThreadExecutor(createInertHost(2).host)
-	// One page holds what the kernels read at a limit of 128 and not the backbone's whole layout.
-	const short = { ...options.context, memory: new WebAssembly.Memory({ initial: 1 }), limit: 128 }
 	const needed = 4 * computeMemoryLength(TINY_ARCHITECTURE, 128)
 
+	beforeAll(async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		held.options = options
+		// One page holds what the kernels read at a limit of 128 and not the backbone's whole layout.
+		held.short = { ...options.context, memory: new WebAssembly.Memory({ initial: 1 }), limit: 128 }
+	})
+
 	it('admits the options a started executor holds, and a serial executor over a shared memory', () => {
+		const options = requireValue(held.options, 'the backbone options')
+		const pages = options.context.memory.buffer.byteLength / MEMORY_PAGE
+		const shared = new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true })
 		expect(() => checkBackboneOptions(options)).not.toThrow()
 		const context = { ...options.context, memory: shared }
 		expect(() => checkBackboneOptions({ ...options, context })).not.toThrow()
@@ -4815,11 +4829,12 @@ describe('checkBackboneOptions', async () => {
 	})
 
 	it('refuses a digest that is no SHA-256, naming it', () => {
+		const options = requireValue(held.options, 'the backbone options')
 		for (const digest of ['abc', options.digest.toUpperCase(), `${options.digest}0`]) {
 			expect(captureError(() => checkBackboneOptions({ ...options, digest }))).toMatchObject({
 				code: 'ARGUMENT',
 				context: { digest },
-				message: `A backbone refuses its options: digest is ${renderQuoted(digest)}, not 64 lowercase hexadecimal characters.`,
+				message: `A backbone refuses its options: digest is ${quoteFaultText(digest)}, not 64 lowercase hexadecimal characters.`,
 			})
 		}
 		expect(
@@ -4835,6 +4850,7 @@ describe('checkBackboneOptions', async () => {
 	})
 
 	it('admits a qwen35 architecture whose memory holds its layout, and refuses one whose memory does not', () => {
+		const options = requireValue(held.options, 'the backbone options')
 		const architecture = HYBRID_ARCHITECTURE
 		const bytes = 4 * computeMemoryLength(architecture, 8)
 		const memory = new WebAssembly.Memory({ initial: Math.ceil(bytes / MEMORY_PAGE) })
@@ -4850,6 +4866,7 @@ describe('checkBackboneOptions', async () => {
 	})
 
 	it('refuses a tied that is no boolean', () => {
+		const options = requireValue(held.options, 'the backbone options')
 		expect(
 			captureError(() =>
 				invokeUnchecked(undefined, checkBackboneOptions, [{ ...options, tied: 'yes' }]),
@@ -4862,6 +4879,8 @@ describe('checkBackboneOptions', async () => {
 	})
 
 	it('refuses a memory the kernels can run over but the backbone layout passes', () => {
+		const options = requireValue(held.options, 'the backbone options')
+		const short = requireValue(held.short, 'the short context')
 		expect(() => checkContext(short)).not.toThrow()
 		expect(needed).toBeGreaterThan(MEMORY_PAGE)
 		expect(captureError(() => checkBackboneOptions({ ...options, context: short }))).toMatchObject({
@@ -4875,6 +4894,7 @@ describe('checkBackboneOptions', async () => {
 	})
 
 	it('refuses an executor that needs a shared memory over one that is not shared', () => {
+		const options = requireValue(held.options, 'the backbone options')
 		expect(
 			captureError(() => checkBackboneOptions({ ...options, executor: threaded })),
 		).toMatchObject({
@@ -4886,6 +4906,8 @@ describe('checkBackboneOptions', async () => {
 	})
 
 	it('names every fault in one refusal, and refuses a context no executor starts on first', () => {
+		const options = requireValue(held.options, 'the backbone options')
+		const short = requireValue(held.short, 'the short context')
 		const error = captureError(() =>
 			invokeUnchecked(undefined, checkBackboneOptions, [
 				{ ...options, context: short, executor: threaded, digest: 'abc', tied: 1 },
@@ -5390,8 +5412,9 @@ describe('thread helpers', () => {
 		expect(Atomics.load(pending, THREAD_STATUS_SLOTS.fault)).toBe(0)
 	})
 
-	for (const [failure, thrown, context] of RECORDED_FAILURES) {
-		it(`refuses with the record the shipped recorder writes for ${failure}`, () => {
+	it.for(RECORDED_FAILURES)(
+		'refuses with the record the shipped recorder writes for %s',
+		([, thrown, context]) => {
 			const status = createThreadStatus()
 			const control = new Int32Array(new SharedArrayBuffer(8))
 			const record = loadThreadRecorder()
@@ -5401,8 +5424,8 @@ describe('thread helpers', () => {
 			expect(refusal).toMatchObject({ code: 'THREAD' })
 			expect(isLearnError(refusal) && refusal.context).toStrictEqual(context)
 			expect(Array.from(control)).toStrictEqual([0, 0])
-		})
-	}
+		},
+	)
 
 	it('cuts a recorded text at THREAD_FAULT_LIMIT code units, and quotes at most 64 in the message', () => {
 		const record = loadThreadRecorder()

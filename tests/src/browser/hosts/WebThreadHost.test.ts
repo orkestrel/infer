@@ -119,19 +119,21 @@ describe('WebThreadHost', () => {
 		expect(error).toMatchObject({ code: 'ABORT', cause: reason })
 	})
 
-	for (const [size, slots] of SLOT_CASES) {
-		it(`runs a caller program on ${size} Web Workers, each writing its own slot`, async () => {
+	it.for(SLOT_CASES)(
+		'runs a caller program on %s Web Workers, each writing its own slot',
+		async ([size, slots]) => {
 			const host = new WebThreadHost({ size })
 			onTestFinished(() => host.destroy())
 			const control = new Int32Array(new SharedArrayBuffer(size * Int32Array.BYTES_PER_ELEMENT))
 			expect(control.every((slot) => slot === 0)).toBe(true)
 			await host.start(SLOT_PROGRAM, { control: control.buffer })
 			expect(Array.from(control)).toStrictEqual(slots)
-		})
-	}
+		},
+	)
 
-	for (const [fault, program, context] of RAISING_PROGRAMS) {
-		it(`wakes a spinning wait with THREAD, naming a worker that ${fault} on its first command`, async () => {
+	it.for(RAISING_PROGRAMS)(
+		'wakes a spinning wait with THREAD, naming a worker that %s on its first command',
+		async ([, program, context]) => {
 			const host = new WebThreadHost({ size: 3 })
 			onTestFinished(() => host.destroy())
 			const control = new Int32Array(new SharedArrayBuffer((CONTROL_SLOTS.bounds + 4) * 4))
@@ -155,8 +157,8 @@ describe('WebThreadHost', () => {
 			await expect(host.start(SLOT_PROGRAM, { control: control.buffer })).rejects.toMatchObject({
 				code: 'DESTROYED',
 			})
-		})
-	}
+		},
+	)
 
 	it('runs no share when a wake leaves the generation unchanged, and runs the next command', async () => {
 		const host = new WebThreadHost({ size: 3 })

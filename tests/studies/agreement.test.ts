@@ -240,7 +240,7 @@ describe('an agreement judgment', () => {
 			'achieved',
 		],
 		['fails a floor the reserve cannot reach', {}, 'ollama', [2, 2, 0.5], 'unsuccessful'],
-	] as const)('%s', (_, change, goal, margins, verdict) => {
+	] as const)('judges a criterion and %s', (_, change, goal, margins, verdict) => {
 		if (anchor === undefined) throw new Error('No anchor trial')
 		const evidence = Object.fromEntries(
 			manifest.schedule.map((trial) => [trial.id, buildStudyAgreementEvidence(margins)]),
@@ -435,7 +435,7 @@ describe('reading Ollama’s reply', () => {
 			3,
 		],
 		['reads an entry that reports no alternative as merged', [[[72], undefined]], 0],
-	] as const)('%s', (_, rows, clean) => {
+	] as const)('reads the clean entries of a reply and %s', (_, rows, clean) => {
 		const entries = rows.map(([bytes, top]) => ({
 			bytes,
 			logprob: 0,

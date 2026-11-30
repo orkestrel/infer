@@ -24,31 +24,32 @@ import {
 	readStudyQwen35Images,
 	readStudyQwen35Pixels,
 	readStudyQwen35Vocabulary,
-} from '../setupStudy.js'
+} from '../../setupStudy.js'
 import {
 	STUDY_AGREEMENT_MARGIN,
 	computeStudyAgreementMargin,
-} from '../../studies/generation/index.js'
-import { QWEN35_DIGEST } from '../setupServer.js'
+} from '../../../studies/generation/index.js'
+import { QWEN35_DIGEST } from '../../setupServer.js'
 import { describe, expect, it } from 'vitest'
 
 // Claim 5 of step 1's design on Ollama's 0.8B files: learn's image path against Ollama 0.40.19, on the
 // sealed `images` set and on the `jpeg-` strata of the supplement `addenda`, each part under its own
 // rubric's `floor`, `agree`, and `generation` rules and its swap control. Each part's read rows are
-// its main rows and its swap rows, replayed in tests/service/fixtures/images.json and jpeg.json, one
-// sealed result a scenario. Learn's rows are the committed tests/service/fixtures/imagesRows.json and
-// jpegRows.json, computed on 2026-11-29 before any comparison with Ollama's tokens: on each read raw
-// row, in the strict mode, its prompt's row count and its pick at every position forced on Ollama's
-// tokens; on each swap row, also the picks forced on the prompt and tokens of the row it swaps, over
-// its own image; and on each main chat row, `createAgent`'s greedy reply with default options in the
-// fast mode, capped at the row's `num_predict`. No read row waits: the cases require a row of every
-// read row, the `images` set's `images-014`, `images-015`, and `images-036` included, which share one
-// image that prepares at 4,080 tokens. The reserve and open rows are not scored.
+// its main rows and its swap rows, replayed in tests/services/ollama/fixtures/images.json and
+// jpeg.json, one sealed result a scenario. Learn's rows are the committed
+// tests/services/ollama/fixtures/imagesRows.json and jpegRows.json, computed on 2026-11-29 before
+// any comparison with Ollama's tokens: on each read raw row, in the strict mode, its prompt's row
+// count and its pick at every position forced on Ollama's tokens; on each swap row, also the picks
+// forced on the prompt and tokens of the row it swaps, over its own image; and on each main chat
+// row, `createAgent`'s greedy reply with default options in the fast mode, capped at the row's
+// `num_predict`. No read row waits: the cases require a row of every read row, the `images` set's
+// `images-014`, `images-015`, and `images-036` included, which share one image that prepares at
+// 4,080 tokens. The reserve and open rows are not scored.
 //
 // The sealed `generation` rule is unmet in each part on 4 of the 8 main chat rows, whose first
 // differences the cases pin as read on 2026-11-29. Decided after that result, on 2026-11-29: Ollama
-// alone is read again, at tests/service/fixtures/alternatives.json, its reply to each main chat row's
-// sealed body with `"top_logprobs":5` added and no other byte changed; then
+// alone is read again, at tests/services/ollama/fixtures/alternatives.json, its reply to each main
+// chat row's sealed body with `"top_logprobs":5` added and no other byte changed; then
 // `matchesStudyAgreementDecisive` classes each pinned first difference at the 1-nat margin the rubrics
 // define for raw rows, and a runner-up planted on each other chat row checks that the reading can give
 // either class.
@@ -63,9 +64,10 @@ import { describe, expect, it } from 'vitest'
 // identity, and move one log-probability by twice the bound, which fails, and by half of it, which
 // passes. A margin within 0.01 nat of the 1-nat line takes no class.
 //
-// The pixel oracle is read over a recording a later run writes at tests/service/fixtures/pixels.json:
-// Ollama's reply to each read raw row's request with the original image replaced by learn's PNG of its
-// decoded and resized pixels, which must repeat the recorded prompt count, tokens, and
+// The pixel oracle is read over a recording a later run writes at
+// tests/services/ollama/fixtures/pixels.json: Ollama's reply to each read raw row's request with
+// the original image replaced by learn's PNG of its decoded and resized pixels, which must repeat
+// the recorded prompt count, tokens, and
 // log-probabilities entry for entry; and its control, the request with one sample of one image changed
 // by one level, which must differ in at least one log-probability. Its cases fail until that recording
 // exists.

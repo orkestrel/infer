@@ -3,13 +3,13 @@ import { createScratch, destroyScratch } from '@orkestrel/test/server'
 import { mkdirSync, readFileSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { StudyGenerationDaemon } from '../../studies/generation/daemons/StudyGenerationDaemon.js'
+import { StudyGenerationDaemon } from '../../../studies/generation/daemons/StudyGenerationDaemon.js'
 import {
 	STUDY_QWEN4B_FILE,
 	STUDY_QWEN_FILE,
 	readStudyFreePort,
 	readStudyOllamaExecutable,
-} from '../setupStudy.js'
+} from '../../setupStudy.js'
 
 // Each case runs the Ollama binary `STUDY_OLLAMA` names over the files under tmp/ref/qwen35/ and
 // tmp/ref/qwen35-4b/, each into its own store under tmp/studies/ that it removes; an unset variable

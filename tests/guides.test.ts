@@ -155,7 +155,7 @@ await new GuideCommand({
 	const fixture = await buildHeadFixture(JUDGE_QUESTIONS.noul, BASE_DIGEST, 3, 31)
 	const HEAD = buildHeadGGUF(fixture.record, fixture.weights)
 
-	it('manifest lists at least one guide', () => {
+	it('lists at least one guide in the manifest', () => {
 		expect(report.input).toEqual([])
 		expect(rows.length).toBeGreaterThan(0)
 		expect(rows.map((row) => row.entry.spec)).toContain(GUIDE_SPEC)
@@ -166,78 +166,74 @@ await new GuideCommand({
 		expect(report.pitch).toEqual([])
 	})
 
-	for (const { entry, guide, source } of rows) {
-		describe(`${entry.concept}`, () => {
-			it('uses only listed fence languages', () => {
-				expect(report.fences.filter((finding) => finding.spec === entry.spec)).toEqual([])
-			})
-
-			it('extracts a non-empty documented surface', () => {
-				expect(guide.surface().length).toBeGreaterThan(0)
-			})
-
-			it('carries a summary for every documented and declared symbol', () => {
-				expect(guide.surface().filter((symbol) => symbol.summary === undefined)).toEqual([])
-				expect(source.surface().filter((symbol) => symbol.summary === undefined)).toEqual([])
-			})
-
-			it('re-exports every direct declaration', () => {
-				expect(findMissingSymbols(source.exports(), source.surface())).toEqual([])
-			})
-
-			it('re-exports only direct declarations', () => {
-				expect(findMissingSymbols(source.surface(), source.exports())).toEqual([])
-			})
-
-			it('documents every barrel export', () => {
-				expect(findMissingSymbols(source.surface(), guide.surface())).toEqual([])
-			})
-
-			it('documents only barrel exports', () => {
-				expect(findMissingSymbols(guide.surface(), source.surface())).toEqual([])
-			})
-
-			it('exposes no hidden module-scope declarations', () => {
-				expect(source.hidden().map(computeSymbolKey)).toEqual([])
-			})
-
-			it('documents a populated method group', () => {
-				expect(report.sections.filter((finding) => finding.spec === entry.spec)).toEqual([])
-			})
-
-			it('keeps behavioral interfaces and implementing classes in parity', () => {
-				expect(report.methods.filter((finding) => finding.spec === entry.spec)).toEqual([])
-				expect(report.declarations.filter((finding) => finding.spec === entry.spec)).toEqual([])
-			})
-
-			it('keeps every compared summary and signature equal to its source', () => {
-				expect(report.drift.filter((finding) => finding.spec === entry.spec)).toEqual([])
-			})
-
-			it('documents an example for every Surface function', () => {
-				expect(report.examples.fences.filter((finding) => finding.spec === entry.spec)).toEqual([])
-				expect(report.examples.functions.filter((finding) => finding.spec === entry.spec)).toEqual(
-					[],
-				)
-			})
-
-			it('documents an example for every method', () => {
-				expect(report.examples.methods.filter((finding) => finding.spec === entry.spec)).toEqual([])
-			})
-
-			it('imports only real exports in every ```ts fence', () => {
-				expect(report.imports.filter((finding) => finding.spec === entry.spec)).toEqual([])
-			})
-
-			it('resolves every relative link', () => {
-				expect(report.links.filter((finding) => finding.spec === entry.spec)).toEqual([])
-			})
-
-			it('links only to test files that exist', () => {
-				expect(report.tests.filter((finding) => finding.spec === entry.spec)).toEqual([])
-			})
+	describe.for(rows)('$entry.concept', ({ entry, guide, source }) => {
+		it('uses only listed fence languages', () => {
+			expect(report.fences.filter((finding) => finding.spec === entry.spec)).toEqual([])
 		})
-	}
+
+		it('extracts a non-empty documented surface', () => {
+			expect(guide.surface().length).toBeGreaterThan(0)
+		})
+
+		it('carries a summary for every documented and declared symbol', () => {
+			expect(guide.surface().filter((symbol) => symbol.summary === undefined)).toEqual([])
+			expect(source.surface().filter((symbol) => symbol.summary === undefined)).toEqual([])
+		})
+
+		it('re-exports every direct declaration', () => {
+			expect(findMissingSymbols(source.exports(), source.surface())).toEqual([])
+		})
+
+		it('re-exports only direct declarations', () => {
+			expect(findMissingSymbols(source.surface(), source.exports())).toEqual([])
+		})
+
+		it('documents every barrel export', () => {
+			expect(findMissingSymbols(source.surface(), guide.surface())).toEqual([])
+		})
+
+		it('documents only barrel exports', () => {
+			expect(findMissingSymbols(guide.surface(), source.surface())).toEqual([])
+		})
+
+		it('exposes no hidden module-scope declarations', () => {
+			expect(source.hidden().map(computeSymbolKey)).toEqual([])
+		})
+
+		it('documents a populated method group', () => {
+			expect(report.sections.filter((finding) => finding.spec === entry.spec)).toEqual([])
+		})
+
+		it('keeps behavioral interfaces and implementing classes in parity', () => {
+			expect(report.methods.filter((finding) => finding.spec === entry.spec)).toEqual([])
+			expect(report.declarations.filter((finding) => finding.spec === entry.spec)).toEqual([])
+		})
+
+		it('keeps every compared summary and signature equal to its source', () => {
+			expect(report.drift.filter((finding) => finding.spec === entry.spec)).toEqual([])
+		})
+
+		it('documents an example for every Surface function', () => {
+			expect(report.examples.fences.filter((finding) => finding.spec === entry.spec)).toEqual([])
+			expect(report.examples.functions.filter((finding) => finding.spec === entry.spec)).toEqual([])
+		})
+
+		it('documents an example for every method', () => {
+			expect(report.examples.methods.filter((finding) => finding.spec === entry.spec)).toEqual([])
+		})
+
+		it('imports only real exports in every ```ts fence', () => {
+			expect(report.imports.filter((finding) => finding.spec === entry.spec)).toEqual([])
+		})
+
+		it('resolves every relative link', () => {
+			expect(report.links.filter((finding) => finding.spec === entry.spec)).toEqual([])
+		})
+
+		it('links only to test files that exist', () => {
+			expect(report.tests.filter((finding) => finding.spec === entry.spec)).toEqual([])
+		})
+	})
 
 	// The executed half. Every preceding check reads a name from guide or source text; these cases
 	// run the guide's fences over the tiny base the source proofs load and assert what each fence's
@@ -349,9 +345,9 @@ await new GuideCommand({
 				const parts: Uint8Array[] = []
 				const results: CompletionResult[] = []
 				const deltas: string[] = []
-				for (;;) {
+				while (results.at(-1)?.reason === undefined) {
 					const step = await generation.next()
-					if (!step.done) parts.push(backbone.tokenizer.bytes(step.value))
+					parts.push(...(step.done ? [] : [backbone.tokenizer.bytes(step.value)]))
 					const result = buildCompletion(
 						joinBytes(parts),
 						['\n\n'],
@@ -359,7 +355,6 @@ await new GuideCommand({
 					)
 					results.push(result)
 					deltas.push(result.text.slice(deltas.join('').length))
-					if (result.reason !== undefined) break
 				}
 				expect(deltas.join('')).toBe(results.at(-1)?.text)
 				expect(parts.length).toBeLessThanOrEqual(8)
@@ -407,16 +402,15 @@ await new GuideCommand({
 					})
 					const parts: Uint8Array[] = []
 					const results: CompletionResult[] = []
-					for (;;) {
+					while (results.at(-1)?.reason === undefined) {
 						const step = await generation.next()
-						if (!step.done) parts.push(tokenizer.bytes(step.value))
+						parts.push(...(step.done ? [] : [tokenizer.bytes(step.value)]))
 						const result = buildCompletion(
 							joinBytes(parts),
 							['\n\n'],
 							step.done ? step.value.reason : undefined,
 						)
 						results.push(result)
-						if (result.reason !== undefined) break
 					}
 					expect(
 						results.every((result, index) =>
@@ -457,7 +451,7 @@ await new GuideCommand({
 				const run = createAgent(provider).stream({ prompt: { content: 'Where is my refund?' } })
 				const deltas: string[] = []
 				for await (const chunk of run.events) {
-					if (chunk.category === 'token') deltas.push(chunk.content)
+					deltas.push(...(chunk.category === 'token' ? [chunk.content] : []))
 				}
 				const result = await run.result
 				expect(deltas.join('')).toBe(result.content)

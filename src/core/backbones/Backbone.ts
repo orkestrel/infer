@@ -33,7 +33,7 @@ import {
 	computeTopK,
 	countSequenceRows,
 	matchesOutOfVocabulary,
-	renderQuoted,
+	quoteFaultText,
 	sumDrafterResults,
 } from '../helpers.js'
 import { KernelForward } from '../forwards/KernelForward.js'
@@ -451,7 +451,7 @@ export class Backbone implements BackboneInterface {
 		if (!this.#tied) {
 			const name = LLAMA_TENSORS['lm_head.weight']
 			throw new LearnError(
-				`The base stores its own output projection in ${renderQuoted(name)}; predict reads only a base whose output projection is its embedding.`,
+				`The base stores its own output projection in ${quoteFaultText(name)}; predict reads only a base whose output projection is its embedding.`,
 				{ code: 'FORMAT', context: { name } },
 			)
 		}

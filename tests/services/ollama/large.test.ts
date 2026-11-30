@@ -14,8 +14,8 @@ import {
 	SHA256_PIECE,
 } from '@src/core'
 import { createFileSource, createNodeThreadHost } from '@src/server'
-import { WORKSPACE_ROOT } from '../setupServer.js'
-import { STUDY_QWEN4B_FILE } from '../setupStudy.js'
+import { WORKSPACE_ROOT } from '../../setupServer.js'
+import { STUDY_QWEN4B_FILE } from '../../setupStudy.js'
 
 // These proofs read Ollama's `qwen3.5:4b-q4_K_M` blob, 2,648,593,216 bytes, saved git-ignored as
 // tmp/ref/qwen35-4b/model.gguf and named by its SHA-256 in `STUDY_QWEN4B_FILE.blob`. The load is the
