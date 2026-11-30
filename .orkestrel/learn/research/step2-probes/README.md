@@ -609,3 +609,28 @@ more than over text of the same length. The encoder's tuning unit read only its 
 4,080 synthetic patches in the strict mode (`s2-encoder`'s ticket 31), so most of the encode lies
 outside what that unit timed, or the real path doesn't take its tuned pass; `s2-encoder-profile` reads
 which.
+
+## `s2-encoder-profile`, read (2026-11-30, journal `tmp/units/s2-encoder-profile-1`)
+
+An investigation, claiming nothing: one warm encode of the sealed image, then two encodes under Node's
+`--cpu-prof`, by `s2-baseline`'s method (`tmp/probes/s2-encoder-profile/`, its ranking in
+`out/rank.json`). Marker functions bound the window to the two timed encodes, 47,526 ms; the planted
+500 ms function read 500 ms outside it. One `--solo` ticket, exit 0, 80.5 s. The encodes read 23,684 and
+23,839 ms under the profiler, 21,836 ms unprofiled.
+
+- **The calling thread holds the time.** `roundHalf` 52.7% and `computeGELU` 22.4% of the window, with
+  `#activate`'s own loop 4.5%: the GELU, one element at a time in TypeScript, takes about 19.2 s of each
+  encode. Then `wait` on the workers 9.2%, `writeLayerNormRows` 4.6%, and `#shift`'s bias adds 2.1%.
+- **The workers mostly wait:** 91.4% of their 712.9 thread-seconds in `serveThread`. Of the busy time,
+  `attendTile` 44.7% (about 1.4 s of wall time an encode), the `F32` `multiply` 35.8%, and `wasm-to-js`
+  19.4% (inferred to be the fast kernel's imported `Math.exp`, `src/core/kernels/Kernel.ts:273`).
+- **The real path takes the tuned attention:** `Encoder.#encode` calls `executor.attend`
+  (`src/core/encoders/Encoder.ts:189`), which dispatches `attendTile` in tiles of up to 16 patches
+  (`src/core/executors/ThreadExecutor.ts:152-162`), as `s2-encoder`'s fold `4903ec7` built it.
+- **The projector:** 12 blocks, width 768, 12 heads, MLP width 3,072, merge 2, projection 1,024. Its
+  attention, MLP, and merger weights are `BF16`, widened to `F32` at load
+  (`src/core/helpers.ts:11068-11071`), so every projection runs the `F32` multiply on the workers.
+- **Why the GELU costs so much:** `computeGELU` (`src/core/helpers.ts:11466`) reproduces the entry of
+  ggml's `ggml_table_gelu_f16`, a function of the input's half-precision value alone between
+  `-GELU_LIMIT` and `GELU_LIMIT`, and `roundHalf` (`:7744`) finds that value through `Math.log2` and
+  powers of two. A 1,200-patch encode evaluates it 44.2 million times (1,200 × 3,072 × 12).
