@@ -269,6 +269,56 @@ export const QWEN35_PIN: ModelPin = Object.freeze({
 /** Holds the share of a recorded speed below which a service reading fails, per the plan's § Design. */
 export const SPEED_FLOOR = 0.8
 
+/** Holds the band a first-token floor's identical-sides ratios must sit inside, as ratios of one side's time to the other's. */
+export const FIRST_BAND = Object.freeze({ low: 0.8, high: 1.25 })
+
+/** Holds the step a first-token floor rounds down to, so the floor sits outside the band it is fixed from. */
+export const FIRST_STEP = 0.05
+
+/**
+ * Fixes a first-token floor from the identical-sides ratios of one solo reading, per the outcomes
+ * of `s2-harness`'s row FT: the floor is the share of a recorded first-token time a reading must
+ * reach, set at the first step outside the ratios' spread, so every ratio the identical sides read sits inside
+ * the bound it gives. Returns undefined when any ratio falls outside `FIRST_BAND`, where no floor
+ * holds.
+ *
+ * @remarks
+ * A ratio is one side's first-token time over the other side's, within one pair of runs. The floor
+ * is `1 / max(high, 1 / low)` rounded down to `FIRST_STEP`. Thrown when the ratios are empty or
+ * hold a value that is not a finite positive number.
+ *
+ * @param ratios - The identical-sides ratios, one per pair of runs
+ * @returns The floor, or undefined
+ *
+ * @example
+ * ```ts
+ * computeFirstFloor([0.92, 1.04, 1.11]) // 0.9
+ * ```
+ */
+export function computeFirstFloor(ratios: readonly number[]): number | undefined {
+	if (ratios.length === 0 || !ratios.every((ratio) => Number.isFinite(ratio) && ratio > 0)) {
+		throw new Error(
+			`A first-token floor reads finite positive ratios; it was given ${JSON.stringify(ratios)}.`,
+		)
+	}
+	const low = Math.min(...ratios)
+	const high = Math.max(...ratios)
+	if (low < FIRST_BAND.low || high > FIRST_BAND.high) return undefined
+	const spread = Math.max(high, 1 / low)
+	// Counts in thousandths of a step, so a spread exactly at the band's edge rounds to its step.
+	const steps = Math.round(1 / FIRST_STEP)
+	return Math.floor(Math.round((steps * 1000) / spread) / 1000) / steps
+}
+
+/**
+ * Holds the share of a recorded first-token time a service reading must reach, which bounds the
+ * speed shape's first-token median in place of `SPEED_FLOOR`. `s2-harness`'s row FT fixed it by
+ * `computeFirstFloor` on 2026-11-30: SmolLM2-135M-Instruct in the strict mode on 15 Node workers
+ * against itself read an identical-sides band of 0.870 to 1.086 at 5 paired runs, inside
+ * `FIRST_BAND`, so the 5-run reading holds and the floor sits at the first step outside it.
+ */
+export const FIRST_FLOOR = 0.85
+
 /**
  * Holds the speeds the speed shape read on SmolLM2-135M-Instruct over 15 Node workers on this host,
  * an Intel Core i7-10700 with 16 logical processors, in the strict and the fast mode: for each
@@ -517,8 +567,9 @@ export async function readProbeReference(): Promise<ProbeReference> {
 }
 
 /**
- * Answers one `node:http` request through a fetch handler: the request's method, path, and headers
- * go in, and the response's status, headers, and whole body come out.
+ * Answers one `node:http` request through a fetch handler: the request's method, path, headers, and,
+ * for a method other than `GET` and `HEAD`, its whole body go in, and the response's status,
+ * headers, and whole body come out.
  *
  * @remarks
  * Holds the whole body in memory, so a case asks for small ranges of a large file.
@@ -535,9 +586,17 @@ export async function answerRequest(
 	const headers = Object.entries(incoming.headers).flatMap(([name, value]) =>
 		isString(value) ? [[name, value] satisfies [string, string]] : [],
 	)
+	const method = incoming.method ?? 'GET'
+	const chunks: Uint8Array[] = []
+	if (method !== 'GET' && method !== 'HEAD') {
+		for await (const chunk of incoming) {
+			chunks.push(chunk instanceof Uint8Array ? chunk : new TextEncoder().encode(String(chunk)))
+		}
+	}
 	const request = new Request(new URL(incoming.url ?? '/', 'http://127.0.0.1'), {
-		method: incoming.method ?? 'GET',
+		method,
 		headers,
+		...(method === 'GET' || method === 'HEAD' ? {} : { body: Buffer.concat(chunks) }),
 	})
 	const response = await handler(request)
 	const body = new Uint8Array(await response.arrayBuffer())

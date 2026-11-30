@@ -203,6 +203,10 @@ import { Backbone, createSerialExecutor } from '@src/core'
 import { captureError, createRecorder, requireValue, waitForDelay } from '@orkestrel/test'
 import { isRecord, parseJSON } from '@orkestrel/contract'
 import {
+	BLOCK_ARCHITECTURE,
+	BLOCK_LIMIT,
+	BLOCK_MATRICES,
+	createFloatBlockContext,
 	buildTinyHybridBase,
 	buildTinyHybridChatBase,
 	TINY_HYBRID_CHAT_TEMPLATE,
@@ -2771,4 +2775,44 @@ describe('setup context fixtures', () => {
 		expect(keeping.logits.calls.map(([logits]) => Array.from(logits))).toStrictEqual([[0.5, 2, 1]])
 		expect(keeping.histories.calls).toStrictEqual([[[3], [3]]])
 	})
+})
+
+describe('createFloatBlockContext', () => {
+	it.for(BLOCK_MATRICES)(
+		'multiplies the F32 twin of the %s shape to the double-precision product within its rounding bound, at 2 tokens',
+		async ([format, rows, columns]) => {
+			const { context, command } = createFloatBlockContext(format, 2)
+			const executor = createSerialExecutor()
+			await executor.start(context)
+			try {
+				executor.multiply(command)
+			} finally {
+				await executor.destroy()
+			}
+			const memory = new Float32Array(context.memory.buffer)
+			const layout = computeMemoryLayout(BLOCK_ARCHITECTURE, BLOCK_LIMIT)
+			const output = computeActivationOffset(BLOCK_ARCHITECTURE, BLOCK_LIMIT) + command.output
+			const weights = memory.subarray(layout.weights / 4, layout.weights / 4 + rows * columns)
+			const failing = Array.from({ length: 2 * rows }, (_, index) => {
+				const token = Math.floor(index / rows)
+				const row = index % rows
+				const input = memory.subarray(
+					layout.activations + token * columns,
+					layout.activations + (token + 1) * columns,
+				)
+				const products = Array.from(
+					input,
+					(value, column) => value * (weights[row * columns + column] ?? Number.NaN),
+				)
+				const exact = products.reduce((sum, product) => sum + product, 0)
+				const size = products.reduce((sum, product) => sum + Math.abs(product), 0)
+				const got = memory[output + token * command.stride + row] ?? Number.NaN
+				return [index, Math.abs(got - exact) <= 2 * columns * 2 ** -24 * size + 2 ** -126] as const
+			}).filter(([, within]) => !within)
+			expect(command.format).toBe('F32')
+			expect([command.rows, command.columns]).toStrictEqual([rows, columns])
+			expect(weights.some((value) => value !== 0)).toBe(true)
+			expect(failing).toStrictEqual([])
+		},
+	)
 })

@@ -1,0 +1,252 @@
+import { captureError } from '@orkestrel/test'
+import { createBackbone, createSerialExecutor, MemorySource } from '@src/core'
+import { describe, expect, it } from 'vitest'
+import { buildTinyChatBase } from './setup.js'
+import { createStudyGenerationFixture } from './setupStudy.js'
+import {
+	buildOllamaRequest,
+	buildPageCall,
+	callHarnessPage,
+	checkDedicatedOrigin,
+	computeHostBusy,
+	computeTokenRate,
+	findUndecided,
+	HARNESS_CONTEXT,
+	HARNESS_SMOKE_VARIABLE,
+	HARNESS_WORKERS,
+	openHarnessPage,
+	readAgreementReplay,
+	readArrivedLines,
+	readHarnessSmoke,
+	readOllamaGeneration,
+	readPageReply,
+	renderHarnessLabel,
+	selectAgreementPart,
+	summarizeRatio,
+	summarizeSpread,
+} from './setupOllama.js'
+
+// The page host's own proof, which closes the isolated-page harness row: the page it serves is
+// cross-origin isolated, offers a hardware adapter, and starts 15 Web Workers. Its budget covers a
+// Vite start, a Chromium launch, and the pre-bundle on a contended host.
+describe('openHarnessPage', { timeout: 180_000 }, () => {
+	it('serves a cross-origin isolated page with a hardware adapter and 15 Web Workers started', async () => {
+		const host = await openHarnessPage({ switched: true, timeout: 120_000 })
+		try {
+			const reading = await callHarnessPage(
+				host,
+				'readPageHost',
+				{ workers: HARNESS_WORKERS },
+				120_000,
+			)
+			expect(host.origin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/u)
+			expect(reading).toMatchObject({
+				isolated: true,
+				adapter: { fallback: false },
+				workers: HARNESS_WORKERS,
+			})
+		} finally {
+			await host.destroy()
+		}
+	})
+})
+
+describe('buildPageCall', () => {
+	it('imports the harness module and calls the named arm with its input as JSON', () => {
+		expect(buildPageCall('readPageHost', { workers: 15 })).toBe(
+			'import("/tests/setupBrowser.ts").then((module) => module["readPageHost"]({"workers":15}))',
+		)
+	})
+
+	it('refuses an arm outside the harness list', () => {
+		expect(captureError(() => buildPageCall('alert', {}))).toMatchObject({
+			message: expect.stringContaining('"alert"'),
+		})
+	})
+})
+
+describe('readPageReply', () => {
+	it('returns the value of a reply, and throws the page’s exception and on a missing reply', () => {
+		expect(readPageReply({ result: { type: 'number', value: 2 } })).toBe(2)
+		expect(
+			captureError(() =>
+				readPageReply({
+					result: {},
+					exceptionDetails: { exception: { description: 'Error: no adapter' } },
+				}),
+			),
+		).toMatchObject({ message: 'The page arm threw: Error: no adapter' })
+		expect(captureError(() => readPageReply(undefined))).toBeInstanceOf(Error)
+	})
+})
+
+describe('readArrivedLines', () => {
+	it('gives each complete line the time of the piece that completed it, across both terminators', () => {
+		expect(
+			readArrivedLines([
+				['{"a":1}\r\n{"b"', 5],
+				[':2}\n', 9],
+				['{"c"', 12],
+			]),
+		).toStrictEqual([
+			['{"a":1}', 5],
+			['{"b":2}', 9],
+		])
+	})
+
+	it('reads a terminator split across two pieces at the later piece', () => {
+		expect(
+			readArrivedLines([
+				['x\r', 1],
+				['\ny\n', 2],
+			]),
+		).toStrictEqual([
+			['x', 2],
+			['y', 2],
+		])
+	})
+})
+
+describe('readHarnessSmoke', () => {
+	it('reads 1 when LEARN_HARNESS_SMOKE is unset and its count when set, and refuses any other value', () => {
+		const value = process.env[HARNESS_SMOKE_VARIABLE]
+		const inherited = value === undefined ? {} : { [HARNESS_SMOKE_VARIABLE]: value }
+		try {
+			Reflect.deleteProperty(process.env, HARNESS_SMOKE_VARIABLE)
+			expect(readHarnessSmoke()).toBe(1)
+			process.env[HARNESS_SMOKE_VARIABLE] = '3'
+			expect(readHarnessSmoke()).toBe(3)
+			for (const refused of ['0', '-1', '1.5', 'x', '', '03', '9007199254740993']) {
+				process.env[HARNESS_SMOKE_VARIABLE] = refused
+				expect(() => readHarnessSmoke()).toThrow(
+					`${HARNESS_SMOKE_VARIABLE} holds a positive integer`,
+				)
+			}
+		} finally {
+			Reflect.deleteProperty(process.env, HARNESS_SMOKE_VARIABLE)
+			Object.assign(process.env, inherited)
+		}
+	})
+})
+
+describe('summarizeSpread', () => {
+	it('reads the count, the median, the lowest, and the highest', () => {
+		expect(summarizeSpread([3, 1, 2])).toStrictEqual({ count: 3, median: 2, low: 1, high: 3 })
+	})
+
+	it.for([[[]], [[1, Number.NaN]], [[1, 0]], [[1, -2]]] as const)(
+		'refuses the readings %s',
+		([values]) => {
+			expect(captureError(() => summarizeSpread(values))).toBeInstanceOf(Error)
+		},
+	)
+})
+
+describe('summarizeRatio', () => {
+	it('reads paired ratios round by round and refuses unequal sides', () => {
+		expect(summarizeRatio([2, 6, 3], [1, 2, 3]).median).toBe(2)
+		expect(captureError(() => summarizeRatio([1], [1, 2]))).toBeInstanceOf(Error)
+	})
+})
+
+describe('computeHostBusy', () => {
+	it('reads the busy share of the time between two readings', () => {
+		const before = {
+			processors: [[10, 100] as const, [0, 100] as const],
+			free: 1,
+			total: 2,
+			resident: 1,
+		}
+		const after = {
+			processors: [[40, 200] as const, [50, 200] as const],
+			free: 1,
+			total: 2,
+			resident: 1,
+		}
+		expect(computeHostBusy(before, after)).toBe(0.4)
+		expect(computeHostBusy(before, before)).toBeNaN()
+	})
+})
+
+describe('computeTokenRate', () => {
+	it('reads the tokens a second after the first, and NaN for fewer than two', () => {
+		expect(computeTokenRate([0, 50, 100])).toBe(20)
+		expect(computeTokenRate([7])).toBeNaN()
+	})
+})
+
+describe('findUndecided', () => {
+	it('returns the first position under the margin, and the length when every position clears it', () => {
+		expect(findUndecided([2, 1.5, 0.4, 3], 1)).toBe(2)
+		expect(findUndecided([2, 1], 1)).toBe(2)
+		expect(findUndecided([2, Number.NaN], 1)).toBe(1)
+	})
+})
+
+describe('checkDedicatedOrigin', () => {
+	it.for(['http://127.0.0.1:11434', 'http://localhost:11449', 'http://127.0.0.1'])(
+		'refuses %s',
+		(url) => {
+			expect(captureError(() => checkDedicatedOrigin(url))).toBeInstanceOf(Error)
+		},
+	)
+
+	it('returns a dedicated loopback origin unchanged', () => {
+		expect(checkDedicatedOrigin('http://127.0.0.1:11449')).toBe('http://127.0.0.1:11449')
+	})
+})
+
+describe('renderHarnessLabel', () => {
+	it('names the slot by a word and the round and slot digits', () => {
+		expect([renderHarnessLabel(0, 2), renderHarnessLabel(1, 0)]).toStrictEqual([
+			'Cobalt 02',
+			'Dune 10',
+		])
+	})
+})
+
+describe('readOllamaGeneration', () => {
+	it('times the protocol fixture’s reply line from the send and reads its counts', async () => {
+		const backbone = await createBackbone(new MemorySource(buildTinyChatBase()), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 32,
+		})
+		const daemon = await createStudyGenerationFixture(backbone)
+		try {
+			const reading = await readOllamaGeneration(
+				daemon.url,
+				buildOllamaRequest('s2-read:smol', 'abc', 3),
+			)
+			expect(reading.prompt).toBe(backbone.tokenizer.encode('abc').length)
+			expect(reading.tokens).toBeGreaterThan(0)
+			expect(reading.times).toHaveLength(1)
+			expect(reading.times.every((time) => time >= reading.started)).toBe(true)
+			expect(buildOllamaRequest('s2-read:smol', 'abc', 3, 2).options).toStrictEqual({
+				temperature: 0,
+				repeat_penalty: 1,
+				presence_penalty: 0,
+				num_ctx: HARNESS_CONTEXT,
+				num_predict: 3,
+				draft_num_predict: 2,
+			})
+		} finally {
+			await daemon.destroy()
+			await backbone.destroy()
+		}
+	})
+})
+
+describe('selectAgreementPart', () => {
+	it('splits the full set into two disjoint halves and reads the control subset apart', async () => {
+		const { criteria, continuations } = (await readAgreementReplay()).recording
+		const first = selectAgreementPart(criteria, continuations, 'first')
+		const second = selectAgreementPart(criteria, continuations, 'second')
+		const subset = selectAgreementPart(criteria, continuations, 'subset')
+		expect(first.filter((id) => second.includes(id))).toStrictEqual([])
+		expect(first.length - second.length).toBeGreaterThanOrEqual(0)
+		expect(first.length - second.length).toBeLessThanOrEqual(1)
+		expect([...first, ...second]).toHaveLength(197)
+		expect(subset).toHaveLength(25)
+	})
+})

@@ -18,6 +18,9 @@ import {
 	bindThreadForward,
 	buildForwardBases,
 	buildModuleAddress,
+	computeFirstFloor,
+	FIRST_BAND,
+	FIRST_FLOOR,
 	FORWARD_DRIVERS,
 	loadRecordedBackbone,
 	loadThreadBackbone,
@@ -59,6 +62,27 @@ import {
 	SPEED_READINGS,
 	WORKSPACE_ROOT,
 } from './setupServer.js'
+
+describe('computeFirstFloor', () => {
+	it('sets the floor just outside the spread of ratios inside the band, rounded down to its step', () => {
+		expect(computeFirstFloor([0.92, 1.04, 1.11])).toBe(0.9)
+		expect(computeFirstFloor([0.97, 1, 1.02])).toBe(0.95)
+		expect(computeFirstFloor([1])).toBe(1)
+	})
+
+	it('returns undefined for ratios that leave the band, at either end', () => {
+		expect(computeFirstFloor([FIRST_BAND.low - 0.01, 1])).toBeUndefined()
+		expect(computeFirstFloor([1, FIRST_BAND.high + 0.01])).toBeUndefined()
+		expect(computeFirstFloor([FIRST_BAND.low, FIRST_BAND.high])).toBe(0.8)
+	})
+
+	it.for([[[]], [[1, Number.NaN]], [[1, 0]], [[1, -1]]] as const)(
+		'refuses the ratios %s',
+		([ratios]) => {
+			expect(() => computeFirstFloor(ratios)).toThrow('finite positive ratios')
+		},
+	)
+})
 
 describe('setup server helpers', () => {
 	const scratch = createScratch()
@@ -219,7 +243,7 @@ describe('setup server helpers', () => {
 		await Promise.all(executors.map(async (executor) => executor.destroy()))
 	})
 
-	it('records one speed for each kernel mode, each finite and positive, under a floor of 0.8', () => {
+	it('records one speed for each kernel mode, each finite and positive, under a floor of 0.8 and a first-token floor of 0.85', () => {
 		expect(SPEED_READINGS.map((reading) => reading.strict)).toStrictEqual([true, false])
 		expect(
 			SPEED_READINGS.every((reading) =>
@@ -229,6 +253,7 @@ describe('setup server helpers', () => {
 			),
 		).toBe(true)
 		expect(SPEED_FLOOR).toBe(0.8)
+		expect(FIRST_FLOOR).toBe(0.85)
 		expect(INSTRUCT_BASE_DIGEST).toMatch(/^[0-9a-f]{64}$/u)
 	})
 
@@ -277,6 +302,22 @@ describe('setup server helpers', () => {
 			expect(response.status).toBe(206)
 			expect(response.headers.get('x-probe')).toBe('yes')
 			expect(await response.text()).toBe('GET /model bytes=0-1')
+		} finally {
+			await loopback.destroy()
+		}
+	})
+
+	it('carries a POST request’s whole body to the handler, and a GET request with none', async () => {
+		const loopback = await serveLoopback(
+			async (request) => new Response(`${request.method} ${await request.text()}`),
+		)
+		try {
+			const posted = await fetch(`${loopback.url}/relay`, {
+				method: 'POST',
+				body: JSON.stringify({ messages: ['hi'] }),
+			})
+			expect(await posted.text()).toBe('POST {"messages":["hi"]}')
+			expect(await (await fetch(`${loopback.url}/model`)).text()).toBe('GET ')
 		} finally {
 			await loopback.destroy()
 		}

@@ -1,5 +1,6 @@
-import type { AgentChunk } from '@orkestrel/agent'
+import type { AgentChunk, Message } from '@orkestrel/agent'
 import {
+	chooseDevice,
 	compileKernel,
 	computeActivationOffset,
 	createBackbone,
@@ -24,9 +25,11 @@ import {
 	isLearnError,
 	prepareImage,
 } from '@src/core'
-import { WebThreadHost } from '@src/browser'
-import { createAgent } from '@orkestrel/agent'
+import { readDevice, WebThreadHost } from '@src/browser'
+import { createAgent, createRelayProvider, isProviderError } from '@orkestrel/agent'
 import { describe, expect, it } from 'vitest'
+import { commands } from 'vitest/browser'
+import { answerOnPage, readServedBytes, readServedCount } from '../../setupBrowser.js'
 import {
 	collectDrafterGeneration,
 	computeDrafterGenerations,
@@ -625,6 +628,137 @@ describe('Drafter, in Chromium', () => {
 		} finally {
 			await backbone.destroy()
 		}
+	})
+})
+
+// Claim 14 on tiny files, the page half: the tiny chat base served by Node through
+// `createRangeHandler` and cached in this page, and the relay over a seeded learn provider in Node,
+// both through `configs/commands.ts`. Each server counts in band the requests it answered.
+describe('page and server', () => {
+	const signal = new AbortController().signal
+	const system: readonly Message[] = [
+		{ id: 's1', role: 'system', content: 'be brief' },
+		{ id: 'm1', role: 'user', content: 'hi' },
+	]
+
+	it('loads the tiny chat base from Node by range, caches it, and writes Node’s generation digest', async () => {
+		const served = await commands.serve()
+		const first = await readServedBytes(served.url, served.url)
+		const fetched = await readServedCount(served.origin, 'bytes')
+		const second = await readServedBytes(served.url, served.url)
+		const reading = await computeGenerationParity(first)
+		expect(fetched).toBeGreaterThan(0)
+		expect(await readServedCount(served.origin, 'bytes')).toBe(fetched)
+		expect(second).toStrictEqual(first)
+		expect(reading).toStrictEqual(await commands.parity())
+		expect(reading.digest).toBe(GENERATION_DIGEST)
+	})
+
+	it('returns the server’s direct reply through the relay, seeded, and differs from another prompt’s', async () => {
+		const relay = await commands.relay({ seed: 7, system: false, tools: false })
+		const relayed = await createRelayProvider({ url: relay.url, model: 'learn' }).generate(
+			PROVIDER_MESSAGES,
+			signal,
+		)
+		expect(relayed).toStrictEqual(await commands.reply(7, PROVIDER_MESSAGES))
+		expect(relayed).not.toStrictEqual(
+			await commands.reply(7, [{ id: 'm1', role: 'user', content: 'go on' }]),
+		)
+		expect(await readServedCount(relay.origin)).toBe(1)
+		expect(await readServedCount(relay.origin, 'upstream')).toBe(1)
+	})
+
+	it('refuses a page system message with 422 naming messages[0], and admits it under system.accept', async () => {
+		const refused = await commands.relay({ seed: 7, system: false, tools: false })
+		const failure: unknown = await createRelayProvider({ url: refused.url, model: 'learn' })
+			.generate(system, signal)
+			.then(
+				() => undefined,
+				(error: unknown) => error,
+			)
+		expect(isProviderError(failure)).toBe(true)
+		expect(failure).toMatchObject({
+			code: 'HTTP',
+			status: 422,
+			message: expect.stringContaining('messages[0]'),
+		})
+		expect(await readServedCount(refused.origin, 'upstream')).toBe(0)
+		const admitted = await commands.relay({ seed: 7, system: true, tools: false })
+		expect(
+			await createRelayProvider({ url: admitted.url, model: 'learn' }).generate(system, signal),
+		).toStrictEqual(await commands.reply(7, system))
+		expect(await readServedCount(admitted.origin, 'upstream')).toBe(1)
+	})
+
+	it('refuses page tools with 422 naming tools[0]', async () => {
+		const relay = await commands.relay({ seed: 7, system: false, tools: false })
+		const failure: unknown = await createRelayProvider({ url: relay.url, model: 'learn' })
+			.generate(PROVIDER_MESSAGES, signal, [
+				{
+					name: 'read_selection',
+					description: 'Read the selected text.',
+					parameters: { type: 'object', properties: {} },
+				},
+			])
+			.then(
+				() => undefined,
+				(error: unknown) => error,
+			)
+		expect(isProviderError(failure)).toBe(true)
+		expect(failure).toMatchObject({
+			code: 'HTTP',
+			status: 422,
+			message: expect.stringContaining('tools[0]'),
+		})
+		expect(await readServedCount(relay.origin, 'upstream')).toBe(0)
+	})
+
+	it('answers a body of 1,048,576 bytes with 413 and an empty body, and one byte fewer with 200', async () => {
+		const relay = await commands.relay({ seed: 7, system: false, tools: false })
+		const text = JSON.stringify({ messages: PROVIDER_MESSAGES })
+		const at = await fetch(relay.url, { method: 'POST', body: text.padEnd(1_048_576, ' ') })
+		const under = await fetch(relay.url, { method: 'POST', body: text.padEnd(1_048_575, ' ') })
+		expect([at.status, await at.text()]).toStrictEqual([413, ''])
+		expect(under.status).toBe(200)
+		expect(await under.text()).toContain('"channel":"result"')
+	})
+
+	it('hands a page whose device reading refuses to the relay for the server’s direct reply, and answers an admitting one in the page', async () => {
+		const served = await commands.serve()
+		const relay = await commands.relay({ seed: 7, system: false, tools: false })
+		const reading = readDevice(requireValue(await navigator.gpu.requestAdapter(), 'the adapter'))
+		const size = CHAT.length
+		const refused = chooseDevice({
+			reading: { ...reading, fallback: true },
+			buffer: size,
+			binding: size,
+		})
+		const admitted = chooseDevice({ reading, buffer: size, binding: size })
+		const input = { model: served.url, relay: relay.url, messages: PROVIDER_MESSAGES, seed: 7 }
+		const handed = await answerOnPage({ ...input, choice: refused })
+		expect(refused.refusals).toStrictEqual(['fallback'])
+		expect(handed).toStrictEqual({
+			route: 'relay',
+			reply: await commands.reply(7, PROVIDER_MESSAGES),
+		})
+		expect(await readServedCount(served.origin)).toBe(0)
+		const local = await answerOnPage({ ...input, choice: admitted })
+		expect(admitted.refusals).toStrictEqual([])
+		expect(local.route).toBe('page')
+		expect(local.reply.content.length).toBeGreaterThan(0)
+		expect(await readServedCount(served.origin)).toBeGreaterThan(0)
+		expect(await readServedCount(relay.origin)).toBe(1)
+	})
+
+	it('replaces a LearnError with the fixed message after a 200', async () => {
+		const relay = await commands.relay({ seed: 7, system: false, tools: false })
+		const failure: unknown = await createRelayProvider({ url: relay.url, model: 'learn' })
+			.generate(PROVIDER_MESSAGES, signal, undefined, { schema: { type: 'object' } })
+			.then(
+				() => undefined,
+				(error: unknown) => error,
+			)
+		expect(failure).toMatchObject({ code: 'PROVIDER', message: 'relay provider failed' })
 	})
 })
 

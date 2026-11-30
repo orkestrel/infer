@@ -2512,6 +2512,66 @@ export function createBlockContext(
 }
 
 /**
+ * Creates the `F32` twin of a block format's proof context: an executor context over
+ * `BLOCK_ARCHITECTURE` at `BLOCK_LIMIT` holding a seeded Gaussian `F32` matrix of that format's
+ * `BLOCK_MATRICES` shape from the weights' byte, and `count` activation rows from activation element
+ * 0, so the compressed kernels time against the `F32` kernel on one shape.
+ *
+ * @remarks
+ * The activation rows are `writeActivationRows`' with no extreme blocks, because a subnormal input
+ * slows `F32` arithmetic and the twin times what the compressed rows time.
+ *
+ * @param format - The block format whose matrix shape the twin takes
+ * @param count - The activation rows
+ * @param fixture - The context's mode, sharing, and compilation, as `createContext` reads them
+ * @returns The context and the `F32` multiply command over the whole matrix, writing from activation
+ * element 98,304
+ */
+export function createFloatBlockContext(
+	format: Exclude<WeightFormat, 'F32' | 'BF16'>,
+	count: number,
+	fixture: ContextFixture = {},
+): { readonly context: ExecutorContext; readonly command: MultiplyCommand } {
+	const context = createContext({
+		...fixture,
+		architecture: BLOCK_ARCHITECTURE,
+		limit: BLOCK_LIMIT,
+	})
+	const layout = computeMemoryLayout(BLOCK_ARCHITECTURE, BLOCK_LIMIT)
+	const [, rows = 0, columns = 0] = BLOCK_MATRICES.find(([entry]) => entry === format) ?? []
+	const random = seededRandom(0xf32 + columns)
+	new Float32Array(context.memory.buffer).set(
+		Float32Array.from({ length: rows * columns }, () => {
+			const radius = Math.sqrt(-2 * Math.log(1 - random()))
+			return (radius * Math.cos(2 * Math.PI * random())) / Math.sqrt(columns)
+		}),
+		layout.weights / 4,
+	)
+	writeActivationRows(
+		32,
+		new Float32Array(context.memory.buffer),
+		layout.activations,
+		columns,
+		count,
+		0xac7 + count,
+		[],
+	)
+	return {
+		context,
+		command: {
+			weight: layout.weights,
+			format: 'F32',
+			rows,
+			columns,
+			input: 0,
+			output: BLOCK_LIMIT * BLOCK_ARCHITECTURE.width,
+			stride: rows,
+			count,
+		},
+	}
+}
+
+/**
  * Holds the decoder shape the weight-layout proofs lay out: 256 wide over 2 blocks, 4 query heads of
  * 64 lanes over 2 key-value heads, and a width of 512, so every block format holds whole blocks.
  */

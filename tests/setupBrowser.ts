@@ -1,26 +1,63 @@
-import type { DeviceLimits, ForwardOptions, PassDispatch } from '@src/core'
-import type { PassCase } from './setup.js'
+import type {
+	BackboneInterface,
+	DeviceChoiceResult,
+	DeviceLimits,
+	ForwardOptions,
+	PassDispatch,
+	WeightFormat,
+} from '@src/core'
+import type { Message, ProviderResult } from '@orkestrel/agent'
+import type { GenerationParityReading, PassCase } from './setup.js'
 import type { RecorderInterface } from '@orkestrel/test'
-import { computeMemoryLayout, KernelForward, resolvePassShader } from '@src/core'
+import {
+	buildHeadGGUF,
+	computeMemoryLayout,
+	computeTopK,
+	createBackbone,
+	createHead,
+	createHTTPSource,
+	createLearnJudge,
+	createLearnProvider,
+	createSerialExecutor,
+	createThreadExecutor,
+	KernelForward,
+	MemorySource,
+	resolvePassShader,
+} from '@src/core'
 import {
 	buildPassUniforms,
+	createCachedSource,
+	createGraphicsForward,
 	createPassBuffer,
 	createPassPipeline,
+	createWebThreadHost,
 	encodePass,
 	PASS_USAGE,
+	readDevice,
 	readDeviceLimits,
 } from '@src/browser'
+import { createRelayProvider } from '@orkestrel/agent'
 import { createRecorder, requireValue } from '@orkestrel/test'
 import {
+	BLOCK_MATRICES,
+	buildMultiplyCase,
+	buildProbeHeadFixtures,
+	buildSeededProbeHeads,
 	buildTinyBase,
 	buildTinyHybridBase,
 	computeMultiplyDepth,
 	computeNormRelative,
 	computePassGamma,
 	createBackboneOptions,
+	createBlockContext,
+	createFloatBlockContext,
+	cutState,
 	PASS_BLOCK_BOUND,
 	PASS_FLUSH,
+	PASS_SHAPES,
 	PASS_UNIT,
+	PROBE_CATEGORIES,
+	PROBE_QUESTIONS,
 	readRegion,
 	TINY_HYBRID_LIMIT,
 } from './setup.js'
@@ -41,18 +78,14 @@ export interface PassDevice {
  */
 export async function openPassDevice(): Promise<PassDevice> {
 	const adapter = requireValue(await navigator.gpu.requestAdapter(), 'a WebGPU adapter')
+	const { vendor, architecture } = readDevice(adapter)
 	const device = await adapter.requestDevice({
 		requiredLimits: {
 			maxBufferSize: adapter.limits.maxBufferSize,
 			maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
 		},
 	})
-	return {
-		device,
-		vendor: adapter.info.vendor,
-		architecture: adapter.info.architecture,
-		limits: readDeviceLimits(device.limits),
-	}
+	return { device, vendor, architecture, limits: readDeviceLimits(device.limits) }
 }
 
 /**
@@ -472,4 +505,628 @@ export async function buildPredictForwardCase(
 			width: vocabulary,
 		},
 	}
+}
+
+// The page's view of `configs/commands.ts`: each command's arguments after its context, and its
+// result as the page receives it.
+declare module 'vitest/browser' {
+	interface BrowserCommands {
+		/** Serves the tiny chat base by byte range from Node, counted, for the rest of the run. */
+		serve: () => Promise<{ readonly origin: string; readonly url: string }>
+		/** Serves the relay over a seeded learn provider on the tiny chat base, counted, for the rest of the run. */
+		relay: (options: {
+			readonly seed: number
+			readonly system: boolean
+			readonly tools: boolean
+		}) => Promise<{ readonly origin: string; readonly url: string }>
+		/** Writes the seeded provider's direct reply in Node. */
+		reply: (seed: number, messages: readonly Message[]) => Promise<ProviderResult>
+		/** Reads the generation digest Node reads over the tiny chat base. */
+		parity: () => Promise<GenerationParityReading>
+	}
+}
+
+// The page arms of the harness `s2-read` runs. `tests/setupOllama.ts` calls each by name on a page
+// it serves and launches, with an input and a result that are JSON values, so each arm loads what it
+// needs, reads, destroys what it made, and returns plain data the Node side scores.
+
+/** Describes the adapter a page reading ran on: its vendor, its architecture, and whether it is a fallback adapter. */
+export interface PageAdapter {
+	readonly vendor: string
+	readonly architecture: string
+	readonly fallback: boolean
+}
+
+/** Describes the page host's own reading: its isolation, its adapter, and the Web Workers it started. */
+export interface PageHost {
+	/** True if the page is cross-origin isolated; false otherwise. */
+	readonly isolated: boolean
+	/** Holds the page's adapter, or undefined where it offers none. */
+	readonly adapter?: PageAdapter
+	/** Holds the Web Workers a backbone ran a forward on. */
+	readonly workers: number
+	/** Holds `navigator.hardwareConcurrency`. */
+	readonly concurrency: number
+}
+
+/** Carries one page agreement read: the file's URL and digest, the limit, and each scenario's request. */
+export interface PageAgreementInput {
+	readonly url: string
+	readonly limit: number
+	readonly requests: ReadonlyArray<{
+		readonly id: string
+		readonly tokens: readonly number[]
+		readonly ids?: readonly number[]
+	}>
+}
+
+/** Holds one page agreement read: the reads and harness faults, the times, the backbone's digest, and the adapter. */
+export interface PageAgreement {
+	readonly rows: {
+		readonly readings: ReadonlyArray<
+			readonly [
+				id: string,
+				reading: {
+					readonly prompt: number
+					readonly tokens: readonly number[]
+					readonly picks: readonly number[]
+				},
+			]
+		>
+		readonly harness: readonly string[]
+	}
+	readonly load: number
+	readonly read: number
+	readonly custody: string
+	readonly adapter?: PageAdapter
+}
+
+/** Carries one page greedy reading: the file's URL, the limit, the prompts' tokens, the tokens to generate, and the CPU's workers. */
+export interface PageGreedyInput {
+	readonly url: string
+	readonly limit: number
+	readonly prompts: ReadonlyArray<readonly number[]>
+	readonly tokens: number
+	readonly workers: number
+}
+
+/** Holds one prompt's greedy replies: the graphics half's tokens, and the CPU half's tokens with each position's top-two gap. */
+export interface PageGreedy {
+	readonly graphics: readonly number[]
+	readonly cpu: readonly number[]
+	readonly margins: readonly number[]
+}
+
+/** Carries one interleaved page speed reading: the file, the limit, the rounds, the prompts, the prefill, the decode length, and the workers. */
+export interface PageSpeedInput {
+	readonly url: string
+	readonly limit: number
+	readonly rounds: number
+	readonly prompts: ReadonlyArray<readonly number[]>
+	readonly prefill: readonly number[]
+	readonly decode: number
+	readonly workers: number
+}
+
+/** Holds one row of a page speed reading: the round, the side, the measure, the prompt's index, and the value. */
+export interface PageSpeedRow {
+	readonly round: number
+	readonly side: 'graphics' | 'again' | 'workers'
+	readonly measure: 'prefill' | 'decode' | 'first'
+	readonly prompt: number
+	readonly value: number
+}
+
+/** Carries one page judge reading: the file, the limit, the depth, the text the state is cut from, the repeats, and the timed calls. */
+export interface PageJudgeInput {
+	readonly url: string
+	readonly limit: number
+	readonly depth: number
+	readonly readme: string
+	readonly repeats: number
+	readonly calls: number
+}
+
+/** Carries one page kernel timing: the token counts and the timed repeats of each multiply. */
+export interface PageKernelsInput {
+	readonly counts: readonly number[]
+	readonly repeats: number
+}
+
+/** Holds one kernel timing row: the side, the format, the token count, the matrix's rows and columns, and each repeat's milliseconds. */
+export interface PageKernelRow {
+	readonly side: 'cpu' | 'graphics'
+	readonly format: WeightFormat
+	readonly count: number
+	readonly rows: number
+	readonly columns: number
+	readonly times: readonly number[]
+}
+
+/** Carries one page generation: the file, the limit, the prompt's tokens, the tokens to generate, the workers, and the half it runs on. */
+export interface PageGenerationInput {
+	readonly url: string
+	readonly limit: number
+	readonly prompt: readonly number[]
+	readonly tokens: number
+	readonly workers: number
+	/** If `true`, runs on the graphics half; if `false`, on the CPU half over `workers` Web Workers. */
+	readonly graphics: boolean
+	/** If `true`, runs in the strict mode; if `false`, in the fast mode. */
+	readonly strict: boolean
+}
+
+/** Holds one page generation: its tokens, its load and first-token times, its rate after the first token, and the adapter. */
+export interface PageGeneration {
+	readonly tokens: readonly number[]
+	readonly load: number
+	readonly first: number
+	readonly rate: number
+	readonly adapter?: PageAdapter
+}
+
+/**
+ * Reads the page's default WebGPU adapter: its vendor, architecture, and whether it is a fallback
+ * adapter.
+ *
+ * @returns The adapter, or undefined where the page offers none
+ */
+export async function readPageAdapter(): Promise<PageAdapter | undefined> {
+	if (!('gpu' in navigator)) return undefined
+	const adapter = await navigator.gpu.requestAdapter()
+	if (adapter === null) return undefined
+	const { vendor, architecture, fallback } = readDevice(adapter)
+	return { vendor, architecture, fallback }
+}
+
+/**
+ * Loads a backbone in the page from a file served by range, on the graphics half or on the CPU half
+ * over Web Workers, in the strict mode when `strict` asks for it.
+ *
+ * @param url - The file's URL
+ * @param limit - The backbone's limit
+ * @param graphics - If `true`, the graphics half; if `false`, the CPU half
+ * @param workers - The Web Workers of the CPU half
+ * @param strict - If `true`, the strict mode; if `false`, the fast mode
+ * @returns The backbone
+ */
+export async function loadPageBackbone(
+	url: string,
+	limit: number,
+	graphics: boolean,
+	workers: number,
+	strict: boolean,
+): Promise<BackboneInterface> {
+	const source = await createHTTPSource(url)
+	return graphics
+		? createBackbone(source, {
+				executor: createSerialExecutor(),
+				strict,
+				limit,
+				forward: (options, signal) => createGraphicsForward(options, signal),
+			})
+		: createBackbone(source, {
+				executor: createThreadExecutor(createWebThreadHost({ size: workers })),
+				strict,
+				limit,
+			})
+}
+
+/**
+ * Reads the page host: whether the page is cross-origin isolated, its adapter, and a forward of the
+ * tiny base on `workers` Web Workers, which start only on an isolated page.
+ *
+ * @param input - The workers to start
+ * @returns The reading
+ */
+export async function readPageHost(input: { readonly workers: number }): Promise<PageHost> {
+	const adapter = await readPageAdapter()
+	const backbone = await createBackbone(new MemorySource(buildTinyBase()), {
+		executor: createThreadExecutor(createWebThreadHost({ size: input.workers })),
+		strict: true,
+		limit: 16,
+	})
+	try {
+		await backbone.predict([1, 2, 3])
+	} finally {
+		await backbone.destroy()
+	}
+	return {
+		isolated: crossOriginIsolated,
+		...(adapter === undefined ? {} : { adapter }),
+		workers: input.workers,
+		concurrency: navigator.hardwareConcurrency,
+	}
+}
+
+/**
+ * Reads scenarios on the graphics half as `StudyAgreementReader.read` forces them: the prompt
+ * forwarded once, then one position at a time, each pick the highest logit; a scenario with no forced
+ * ids is a harness fault.
+ *
+ * @param input - The file, the limit, and the requests
+ * @returns The reads, the times, the backbone's digest, and the adapter
+ */
+export async function readPageAgreement(input: PageAgreementInput): Promise<PageAgreement> {
+	const adapter = await readPageAdapter()
+	const started = performance.now()
+	const backbone = await loadPageBackbone(input.url, input.limit, true, 1, true)
+	const load = performance.now() - started
+	const begun = performance.now()
+	try {
+		const readings = []
+		for (const { id, tokens, ids } of input.requests) {
+			if (ids === undefined) continue
+			const picks = []
+			for (const position of Array.from({ length: ids.length + 1 }, (_, index) => index)) {
+				const logits = await backbone.predict([...tokens, ...ids.slice(0, position)])
+				picks.push(requireValue(computeTopK(logits, 1)[0], 'the top pick'))
+			}
+			readings.push([id, { prompt: tokens.length, tokens: [...ids], picks }] as const)
+		}
+		return {
+			rows: {
+				readings,
+				harness: input.requests.flatMap(({ id, ids }) => (ids === undefined ? [id] : [])),
+			},
+			load,
+			read: performance.now() - begun,
+			custody: backbone.digest,
+			...(adapter === undefined ? {} : { adapter }),
+		}
+	} finally {
+		await backbone.destroy()
+	}
+}
+
+/**
+ * Reads each prompt's greedy reply on the graphics half, then on the CPU half over Web Workers with
+ * the gap between its top two logits at each position, one backbone at a time.
+ *
+ * @param input - The file, the limit, the prompts, the tokens, and the workers
+ * @returns One reading per prompt, in order, and the adapter
+ */
+export async function readPageGreedy(
+	input: PageGreedyInput,
+): Promise<{ readonly readings: readonly PageGreedy[]; readonly adapter?: PageAdapter }> {
+	const adapter = await readPageAdapter()
+	const graphics = await loadPageBackbone(input.url, input.limit, true, 1, false)
+	const replies = []
+	try {
+		for (const prompt of input.prompts) {
+			const tokens = []
+			for await (const token of graphics.generate(prompt, { limit: input.tokens }))
+				tokens.push(token)
+			replies.push(tokens)
+		}
+	} finally {
+		await graphics.destroy()
+	}
+	const cpu = await loadPageBackbone(input.url, input.limit, false, input.workers, false)
+	try {
+		const readings = []
+		for (const [index, prompt] of input.prompts.entries()) {
+			const tokens = []
+			const margins = []
+			for (const _ of Array.from({ length: input.tokens })) {
+				const logits = await cpu.predict([...prompt, ...tokens])
+				const [first = 0, second = 0] = computeTopK(logits, 2)
+				tokens.push(first)
+				margins.push((logits[first] ?? Number.NaN) - (logits[second] ?? Number.NaN))
+			}
+			readings.push({ graphics: replies[index] ?? [], cpu: tokens, margins })
+		}
+		return { readings, ...(adapter === undefined ? {} : { adapter }) }
+	} finally {
+		await cpu.destroy()
+	}
+}
+
+/**
+ * Reads the page's graphics half against its CPU half on Web Workers, interleaved: each round runs a
+ * prefill and each prompt's greedy decode on the graphics half, again on the graphics half as the
+ * identical side, and on the workers, the order turning every round. Round 0 is a warm round the
+ * Node side does not read.
+ *
+ * @param input - The file, the limit, the rounds, the prompts, the prefill, the decode length, and the workers
+ * @returns Every row, in the order it was read, and the adapter
+ */
+export async function readPageSpeed(
+	input: PageSpeedInput,
+): Promise<{ readonly rows: readonly PageSpeedRow[]; readonly adapter?: PageAdapter }> {
+	const adapter = await readPageAdapter()
+	const graphics = await loadPageBackbone(input.url, input.limit, true, 1, false)
+	const workers = await loadPageBackbone(input.url, input.limit, false, input.workers, false)
+	const rows: PageSpeedRow[] = []
+	try {
+		for (const round of Array.from({ length: input.rounds + 1 }, (_, index) => index)) {
+			const sides: ReadonlyArray<readonly [PageSpeedRow['side'], BackboneInterface]> = [
+				['graphics', graphics],
+				['workers', workers],
+				['again', graphics],
+			]
+			for (const [side, backbone] of round % 2 === 0 ? sides : sides.toReversed()) {
+				await backbone.embed([input.prefill[0] === 1 ? 2 : 1], 1)
+				const begun = performance.now()
+				await backbone.predict(input.prefill)
+				rows.push({
+					round,
+					side,
+					measure: 'prefill',
+					prompt: -1,
+					value: (1000 * input.prefill.length) / (performance.now() - begun),
+				})
+				for (const [prompt, tokens] of input.prompts.entries()) {
+					await backbone.embed([tokens[0] === 1 ? 2 : 1], 1)
+					const started = performance.now()
+					const times = []
+					for await (const _ of backbone.generate(tokens, { limit: input.decode })) {
+						times.push(performance.now())
+					}
+					const first = times[0] ?? Number.NaN
+					const last = times.at(-1) ?? Number.NaN
+					rows.push({ round, side, measure: 'first', prompt, value: first - started })
+					rows.push({
+						round,
+						side,
+						measure: 'decode',
+						prompt,
+						value: (1000 * (times.length - 1)) / (last - first),
+					})
+				}
+			}
+		}
+		return { rows, ...(adapter === undefined ? {} : { adapter }) }
+	} finally {
+		await Promise.all([graphics.destroy(), workers.destroy()])
+	}
+}
+
+/**
+ * Reads one judge call on the graphics half: per repeat, a fresh backbone, a seeded binary head at
+ * the depth, two untimed calls, then the timed calls on a state of the limit's length.
+ *
+ * @param input - The file, the limit, the depth, the text, the repeats, and the calls
+ * @returns Each repeat's call times in milliseconds, and the adapter
+ */
+export async function readPageJudge(
+	input: PageJudgeInput,
+): Promise<{ readonly repeats: ReadonlyArray<readonly number[]>; readonly adapter?: PageAdapter }> {
+	const adapter = await readPageAdapter()
+	const repeats = []
+	for (const _ of Array.from({ length: input.repeats })) {
+		const backbone = await loadPageBackbone(input.url, input.limit, true, 1, false)
+		try {
+			const state = requireValue(
+				cutState(backbone.tokenizer, input.readme, input.limit),
+				`a state of ${input.limit} tokens`,
+			)
+			const [, correction] = await buildProbeHeadFixtures(
+				buildSeededProbeHeads(backbone.architecture.dimension, PROBE_CATEGORIES.length),
+				backbone.digest,
+				input.depth,
+				'd'.repeat(64),
+			)
+			const judge = createLearnJudge({
+				backbone,
+				heads: [
+					await createHead(new MemorySource(buildHeadGGUF(correction.record, correction.weights)), {
+						backbone,
+					}),
+				],
+			})
+			const request = { state, questions: { correction: PROBE_QUESTIONS.correction } }
+			const signal = new AbortController().signal
+			const elapsed = []
+			for (const call of Array.from({ length: input.calls + 2 }, (_call, index) => index - 2)) {
+				const begun = performance.now()
+				const reply = await judge.ask(request, signal)
+				if (Object.keys(reply.answers).join() !== 'correction') {
+					throw new Error(
+						`The judge answered ${Object.keys(reply.answers).join()}, not correction.`,
+					)
+				}
+				elapsed.push([call, performance.now() - begun] as const)
+			}
+			repeats.push(elapsed.flatMap(([call, time]) => (call >= 0 ? [time] : [])))
+		} finally {
+			await backbone.destroy()
+		}
+	}
+	return { repeats, ...(adapter === undefined ? {} : { adapter }) }
+}
+
+/**
+ * Times each block format's multiply at each token count: on the CPU, the WebAssembly kernel over
+ * `createBlockContext`'s planted matrix on the serial executor; on the graphics device, the pass of
+ * `buildMultiplyCase` for every format, `F32` and `BF16` included, read back once.
+ *
+ * @param input - The token counts and the repeats
+ * @returns Every row, and the adapter
+ */
+export async function readPageKernels(
+	input: PageKernelsInput,
+): Promise<{ readonly rows: readonly PageKernelRow[]; readonly adapter?: PageAdapter }> {
+	const adapter = await readPageAdapter()
+	const rows: PageKernelRow[] = []
+	for (const [format] of BLOCK_MATRICES) {
+		for (const count of input.counts) {
+			for (const { context, command } of [
+				createBlockContext(format, count),
+				createFloatBlockContext(format, count),
+			]) {
+				const executor = createSerialExecutor()
+				await executor.start(context)
+				try {
+					const times = Array.from({ length: input.repeats }, () => {
+						const begun = performance.now()
+						executor.multiply(command)
+						return performance.now() - begun
+					})
+					rows.push({
+						side: 'cpu',
+						format: command.format,
+						count,
+						rows: command.rows,
+						columns: command.columns,
+						times,
+					})
+				} finally {
+					await executor.destroy()
+				}
+			}
+		}
+	}
+	const pass = await openPassDevice()
+	try {
+		const formats: readonly WeightFormat[] = [
+			'F32',
+			'BF16',
+			...BLOCK_MATRICES.map(([format]) => format),
+		]
+		for (const format of formats) {
+			for (const count of input.counts) {
+				const kase = buildMultiplyCase(format, count, pass.limits)
+				await runPassCase(pass.device, kase)
+				const times = []
+				for (const _ of Array.from({ length: input.repeats })) {
+					const begun = performance.now()
+					await runPassCase(pass.device, kase)
+					times.push(performance.now() - begun)
+				}
+				const [shapeRows, shapeColumns] = PASS_SHAPES[format]
+				rows.push({
+					side: 'graphics',
+					format,
+					count,
+					rows: shapeRows,
+					columns: shapeColumns,
+					times,
+				})
+			}
+		}
+	} finally {
+		pass.device.destroy()
+	}
+	return { rows, ...(adapter === undefined ? {} : { adapter }) }
+}
+
+/**
+ * Generates greedily in the page from a file served by range, on the graphics half or on the CPU
+ * half over Web Workers, timing the load, the first token, and the rate after it.
+ *
+ * @param input - The file, the limit, the prompt, the tokens, the workers, and the half
+ * @returns The generation
+ */
+export async function readPageGeneration(input: PageGenerationInput): Promise<PageGeneration> {
+	const adapter = await readPageAdapter()
+	const started = performance.now()
+	const backbone = await loadPageBackbone(
+		input.url,
+		input.limit,
+		input.graphics,
+		input.workers,
+		input.strict,
+	)
+	const load = performance.now() - started
+	try {
+		const begun = performance.now()
+		const tokens = []
+		const times = []
+		for await (const token of backbone.generate(input.prompt, { limit: input.tokens })) {
+			tokens.push(token)
+			times.push(performance.now())
+		}
+		const first = times[0] ?? Number.NaN
+		const last = times.at(-1) ?? Number.NaN
+		return {
+			tokens,
+			load,
+			first: first - begun,
+			rate: (1000 * (times.length - 1)) / (last - first),
+			...(adapter === undefined ? {} : { adapter }),
+		}
+	} finally {
+		await backbone.destroy()
+	}
+}
+
+/** Carries one page conversation the device chooser routes: its verdict, the model's and the relay's URLs, the messages, and the seed. */
+export interface PageAnswerInput {
+	readonly choice: DeviceChoiceResult
+	readonly model: string
+	readonly relay: string
+	readonly messages: readonly Message[]
+	readonly seed: number
+}
+
+/** Holds where a page conversation ran, `page` on the graphics half or `relay` on the server, and its reply. */
+export interface PageAnswer {
+	readonly route: 'page' | 'relay'
+	readonly reply: ProviderResult
+}
+
+/**
+ * Answers one conversation as a page consumer of the device chooser does: with no refusal, on the
+ * graphics half over the model served by range, a seeded learn provider writing the reply; with any
+ * refusal, through `createRelayProvider` against the relay, the page loading no model byte.
+ *
+ * @param input - The verdict, the URLs, the messages, and the seed
+ * @returns The route and the reply
+ */
+export async function answerOnPage(input: PageAnswerInput): Promise<PageAnswer> {
+	const signal = new AbortController().signal
+	if (input.choice.refusals.length > 0) {
+		return {
+			route: 'relay',
+			reply: await createRelayProvider({ url: input.relay, model: 'learn' }).generate(
+				input.messages,
+				signal,
+			),
+		}
+	}
+	const backbone = await loadPageBackbone(input.model, 128, true, 1, true)
+	try {
+		return {
+			route: 'page',
+			reply: await createLearnProvider({
+				backbone,
+				sampler: { seed: input.seed },
+				limit: 12,
+			}).generate(input.messages, signal),
+		}
+	} finally {
+		await backbone.destroy()
+	}
+}
+
+/**
+ * Reads a file served by range through a cached source, whole, so a second read of the same key
+ * reads the page's IndexedDB rather than the server.
+ *
+ * @param url - The file's URL
+ * @param key - The cache key
+ * @returns The file's bytes
+ */
+export async function readServedBytes(url: string, key: string): Promise<Uint8Array<ArrayBuffer>> {
+	const source = createCachedSource(await createHTTPSource(url), { key })
+	return source.read(0, source.size)
+}
+
+/**
+ * Reads a harness server's in-band `GET /count` route: the requests it answered, or the calls that
+ * reached its upstream provider.
+ *
+ * @param origin - The server's origin
+ * @param member - `requests` for the server's answers, the `/count` requests not counted; `bytes` for its range requests for a file's bytes, the one-byte size probe not counted; or `upstream` for its provider's calls. Default: `requests`
+ * @returns The count
+ */
+export async function readServedCount(
+	origin: string,
+	member: 'requests' | 'bytes' | 'upstream' = 'requests',
+): Promise<number> {
+	const value: unknown = await (await fetch(`${origin}/count`)).json()
+	const count = typeof value === 'object' && value !== null ? Reflect.get(value, member) : undefined
+	if (typeof count !== 'number') throw new Error(`${origin}/count answered no count.`)
+	return count
 }

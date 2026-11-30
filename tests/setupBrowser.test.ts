@@ -4,6 +4,7 @@ import { requireValue } from '@orkestrel/test'
 import { readArchitecture, readGGUFHeader } from '@src/core'
 import { PASS_USAGE } from '@src/browser'
 import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
+import { commands } from 'vitest/browser'
 import {
 	buildPassKernelCase,
 	buildTinyBase,
@@ -22,10 +23,102 @@ import {
 	FORWARD_CASES,
 	FORWARD_PREDICT_CASES,
 	openPassDevice,
+	readPageAdapter,
+	readPageAgreement,
+	readPageGeneration,
+	readPageKernels,
 	readPassPipeline,
+	readServedBytes,
+	readServedCount,
 	recordDevice,
 	runPassCase,
 } from './setupBrowser.js'
+
+// The harness's page arms on tiny inputs in this unisolated page, so none starts Web Workers; the
+// page host's own proof, on an isolated page with 15 workers, is `tests/setupOllama.test.ts`.
+describe('readPageAdapter', () => {
+	it('reads the page’s hardware adapter by vendor and architecture', async () => {
+		const adapter = requireValue(await readPageAdapter(), 'the page’s adapter')
+		expect(adapter.fallback).toBe(false)
+		expect(adapter.vendor.length).toBeGreaterThan(0)
+	})
+})
+
+describe('readServedBytes', () => {
+	it('reads a served base whole, the second read of its key reading no byte of the file from the server', async () => {
+		const served = await commands.serve()
+		const first = await readServedBytes(served.url, `setup ${served.url}`)
+		const counted = await readServedCount(served.origin, 'bytes')
+		const requested = await readServedCount(served.origin)
+		expect(await readServedBytes(served.url, `setup ${served.url}`)).toStrictEqual(first)
+		expect(counted).toBeGreaterThan(0)
+		expect(await readServedCount(served.origin, 'bytes')).toBe(counted)
+		expect(await readServedCount(served.origin)).toBe(requested + 1)
+		expect(readGGUFHeader(first).tensors.length).toBeGreaterThan(0)
+	})
+})
+
+describe('readPageAgreement', () => {
+	it('forces one scenario on the graphics half, one pick per position, and lists one with no ids as a harness fault', async () => {
+		const served = await commands.serve()
+		const reply = await readPageAgreement({
+			url: served.url,
+			limit: 32,
+			requests: [
+				{ id: 'one', tokens: [1, 2, 3], ids: [4, 5] },
+				{ id: 'none', tokens: [1] },
+			],
+		})
+		expect(reply.rows.harness).toStrictEqual(['none'])
+		expect(reply.rows.readings.map(([id, reading]) => [id, reading.picks.length])).toStrictEqual([
+			['one', 3],
+		])
+		expect(reply.adapter?.fallback).toBe(false)
+	})
+})
+
+describe('readPageGeneration', () => {
+	it('generates on the graphics half from a served base and times it', async () => {
+		const served = await commands.serve()
+		const reply = await readPageGeneration({
+			url: served.url,
+			limit: 32,
+			prompt: [1, 2, 3],
+			tokens: 4,
+			workers: 1,
+			graphics: true,
+			strict: false,
+		})
+		expect(reply.tokens.length).toBeGreaterThan(0)
+		expect(reply.load).toBeGreaterThan(0)
+		expect(reply.adapter?.fallback).toBe(false)
+	})
+})
+
+describe('readPageKernels', () => {
+	it('times every format at each count on the CPU and the graphics device', async () => {
+		const reply = await readPageKernels({ counts: [1], repeats: 1 })
+		expect(reply.rows.map((row) => `${row.side} ${row.format}`)).toStrictEqual([
+			'cpu Q8_0',
+			'cpu F32',
+			'cpu Q5_0',
+			'cpu F32',
+			'cpu Q4_K',
+			'cpu F32',
+			'cpu Q6_K',
+			'cpu F32',
+			'graphics F32',
+			'graphics BF16',
+			'graphics Q8_0',
+			'graphics Q5_0',
+			'graphics Q4_K',
+			'graphics Q6_K',
+		])
+		expect(
+			reply.rows.every((row) => row.times.length === 1 && row.times.every(Number.isFinite)),
+		).toBe(true)
+	})
+})
 
 describe('openPassDevice', () => {
 	it("opens the page's default adapter's device with the adapter's own buffer and binding limits", async () => {

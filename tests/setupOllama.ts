@@ -1,0 +1,1725 @@
+// The service project's own setup for the harness `s2-read` runs: the page host that launches the
+// pinned Chromium with the switch that selects the host's discrete graphics card and serves a cross-
+// origin isolated page of learn's source, the Ollama stream reader and request builder the CPU arm
+// interleaves with learn, the round statistics and the host's load, the sealed agreement requests,
+// and the page replies' parsers. The module only
+// exports; it reads no host object at import, and it loads Vite, the root configuration, and the
+// browser resolver inside the one function that needs them. The rehearsal's daemon is
+// `tests/setupStudy.ts`'s `createStudyGenerationFixture`, and each placement reads through
+// `extractStudyGenerationPlacement`.
+import type { BrowserPageInterface } from '@orkestrel/browser'
+import type {
+	BackboneInterface,
+	ByteSourceInterface,
+	DrafterInterface,
+	SequenceEntry,
+	TokenizerInterface,
+} from '@src/core'
+import type { PageAdapter, PageGeneration, PageGreedy, PageSpeedRow } from './setupBrowser.js'
+import type {
+	StudyAgreementCriterion,
+	StudyAgreementReplay,
+	StudyAgreementRows,
+	StudyGenerationPlacement,
+} from '../studies/generation/index.js'
+import { Browser } from '@orkestrel/browser/server'
+import { isArray, isNumber, isRecord, isString, parseJSON } from '@orkestrel/contract'
+import { requireValue } from '@orkestrel/test'
+import { mkdirSync } from 'node:fs'
+import { readFile, writeFile } from 'node:fs/promises'
+import { cpus, freemem, totalmem } from 'node:os'
+import { dirname, join } from 'node:path'
+import {
+	buildStudyAgreementVocabulary,
+	computeStudyAgreementTokens,
+	extractStudyGenerationPlacement,
+	parseStudyAgreementReplay,
+	selectStudyAgreementScenarios,
+} from '../studies/generation/index.js'
+import { createBackbone, createDrafter, createThreadExecutor } from '@src/core'
+import { createFileSource, createNodeThreadHost, createRangeHandler } from '@src/server'
+import { StudyGenerationDaemon } from '../studies/generation/daemons/StudyGenerationDaemon.js'
+import { computeMedian, cutState } from './setup.js'
+import {
+	OLLAMA_MODELS,
+	QWEN35_ROOT,
+	readModelFiles,
+	serveLoopback,
+	WORKSPACE_ROOT,
+} from './setupServer.js'
+import {
+	parseStudyQwenArm,
+	readStudyOllamaExecutable,
+	readStudyPort,
+	readStudyProfile,
+	STUDY_QWEN_REPLAY,
+} from './setupStudy.js'
+
+/** Holds the Chromium switch that gives the page the host's high-performance graphics card. */
+export const HARNESS_SWITCH = '--force_high_performance_gpu'
+
+/** Holds the path, from the workspace root, of the empty document the page host serves. */
+export const HARNESS_DOCUMENT = '/tests/services/ollama/fixtures/harness.html'
+
+/** Holds the path, from the workspace root, of the module whose page arms the page host calls. */
+export const HARNESS_MODULE = '/tests/setupBrowser.ts'
+
+/** Lists the page arms of `HARNESS_MODULE` the page host calls by name, and no other. */
+export const HARNESS_PAGE_ARMS: readonly string[] = Object.freeze([
+	'readPageHost',
+	'readPageAgreement',
+	'readPageGreedy',
+	'readPageSpeed',
+	'readPageJudge',
+	'readPageKernels',
+	'readPageGeneration',
+])
+
+/** Holds the directory, under the workspace's `tmp/`, where the harness writes its readings and Vite its cache. */
+export const HARNESS_ROOT = join(WORKSPACE_ROOT, 'tmp', 'harness')
+
+/** Holds the workers each CPU arm runs on: 15, one fewer than the host's 16 logical processors. */
+export const HARNESS_WORKERS = 15
+
+/** Holds the paired rounds each interleaved arm reads, after its unread warm round 0. */
+export const HARNESS_ROUNDS = 5
+
+/** Holds the prompt length, in tokens, of each prefill reading. */
+export const HARNESS_PREFILL = 256
+
+/** Holds the greedy tokens each decode reading generates. */
+export const HARNESS_DECODE = 48
+
+/** Holds the context length every request to the dedicated daemon names. */
+export const HARNESS_CONTEXT = 2048
+
+/** Holds the backbone limit of each speed arm. */
+export const HARNESS_LIMIT = 512
+
+/** Holds the proposals each draft round makes, Ollama's `draft_num_predict`. */
+export const HARNESS_COUNT = 2
+
+/** Holds the environment variable that sizes each smoke case: the scenarios, rounds, calls, or repeats one smoke case reads. */
+export const HARNESS_SMOKE_VARIABLE = 'LEARN_HARNESS_SMOKE'
+
+/**
+ * Reads the size each smoke case runs at from `HARNESS_SMOKE_VARIABLE`: the count of scenarios,
+ * rounds, calls, or repeats one smoke case reads on the real file, 1 when the variable is unset. A
+ * smoke case shows its arm runs whole on the real file and times one unit of it, claiming no time.
+ *
+ * @remarks
+ * Read inside the function, never at import, so each ticket sets it for its own run. Thrown when the
+ * variable holds anything but a positive integer written without a leading zero.
+ *
+ * @returns The count
+ *
+ * @example
+ * ```ts
+ * readHarnessSmoke() // 1 when LEARN_HARNESS_SMOKE is unset
+ * ```
+ */
+export function readHarnessSmoke(): number {
+	const value = process.env[HARNESS_SMOKE_VARIABLE]
+	if (value === undefined) return 1
+	const count = Number(value)
+	if (!/^[1-9][0-9]*$/u.test(value) || !Number.isSafeInteger(count)) {
+		throw new Error(
+			`${HARNESS_SMOKE_VARIABLE} holds a positive integer; it holds ${JSON.stringify(value)}.`,
+		)
+	}
+	return count
+}
+
+/** Holds the headers a model file's answers carry, so a cross-origin isolated page reads them by range. */
+export const MODEL_HEADERS: Readonly<Record<string, string>> = Object.freeze({
+	'access-control-allow-origin': '*',
+	'access-control-allow-headers': 'range',
+	'access-control-expose-headers': 'content-range, content-length, accept-ranges',
+	'cross-origin-resource-policy': 'cross-origin',
+})
+
+/** Lists the three sealed draft prompts the decode readings run, each by its name. */
+export const HARNESS_PROMPTS: ReadonlyArray<{ readonly name: string; readonly question: string }> =
+	Object.freeze([
+		Object.freeze({ name: 'moon', question: 'Write three facts about the moon.' }),
+		Object.freeze({ name: 'week', question: 'List the days of the week in order.' }),
+		Object.freeze({ name: 'product', question: 'What is 12 times 12? Answer in one sentence.' }),
+	])
+
+/** Lists the words a request's label opens with, so that no two requests share a cached prefix. */
+export const HARNESS_LABELS: readonly string[] = Object.freeze([
+	'Amber',
+	'Birch',
+	'Cobalt',
+	'Dune',
+	'Ember',
+	'Fjord',
+	'Garnet',
+	'Harbor',
+])
+
+/** Configures the page host: whether the switch is on, and the bound of each of its calls. */
+export interface HarnessPageOptions {
+	/** If `true`, launches Chromium with `HARNESS_SWITCH`; if `false`, with no switch. */
+	readonly switched: boolean
+	/** Holds the milliseconds each launch, navigation, and page call may take. */
+	readonly timeout: number
+}
+
+/** Holds an open page host: the page, the origin its server listens on, and its teardown. */
+export interface HarnessPage {
+	/** Holds the page, on the cross-origin isolated document `HARNESS_DOCUMENT` names. */
+	readonly page: BrowserPageInterface
+	/** Holds the origin of the Vite server that serves the page and learn's source. */
+	readonly origin: string
+	/** Closes the page, the browser, and the server, in that order. */
+	readonly destroy: () => Promise<void>
+}
+
+/** Holds one streamed Ollama generation: when it was sent, when each token arrived, and its counts. */
+export interface OllamaGeneration {
+	/** Holds the `performance.now()` reading when the request was sent. */
+	readonly started: number
+	/** Holds the `performance.now()` reading when each token's line arrived. */
+	readonly times: readonly number[]
+	/** Holds the generated text. */
+	readonly text: string
+	/** Holds `prompt_eval_count`, or `NaN` when the last line carries none. */
+	readonly prompt: number
+	/** Holds `prompt_eval_duration` in milliseconds, or `NaN`. */
+	readonly prefill: number
+	/** Holds `eval_count`, or `NaN`. */
+	readonly tokens: number
+	/** Holds `eval_duration` in milliseconds, or `NaN`. */
+	readonly decode: number
+	/** Holds `draft_count`, where the daemon reports one. */
+	readonly drafted?: number
+	/** Holds `draft_accepted_count`, where the daemon reports one. */
+	readonly accepted?: number
+}
+
+/** Holds one generate request to the dedicated daemon, in Ollama's wire shape. */
+export interface OllamaRequest {
+	readonly model: string
+	readonly prompt: string
+	readonly raw: true
+	readonly stream: true
+	readonly keep_alive: string
+	readonly options: Readonly<Record<string, number>>
+}
+
+/** Holds one round's inputs for one model: a prefill prompt and the generation prompts, per Ollama arm. */
+export interface HarnessInputs {
+	/** Holds one prefill prompt per Ollama arm. */
+	readonly prefill: readonly string[]
+	/** Holds, per Ollama arm, one generation prompt per entry of `HARNESS_PROMPTS`. */
+	readonly generation: ReadonlyArray<readonly string[]>
+}
+
+/** Holds the spread of one measure's readings: the count, the median, and the lowest and highest. */
+export interface Spread {
+	readonly count: number
+	readonly median: number
+	readonly low: number
+	readonly high: number
+}
+
+/** Holds a reading of the host's load: each processor's busy and total times, and its memory. */
+export interface HostLoad {
+	/** Holds, per logical processor, the milliseconds it spent busy and in all, since boot. */
+	readonly processors: ReadonlyArray<readonly [busy: number, total: number]>
+	/** Holds the free bytes of memory. */
+	readonly free: number
+	/** Holds the total bytes of memory. */
+	readonly total: number
+	/** Holds this process's resident bytes. */
+	readonly resident: number
+}
+
+/** Holds one timed learn generation: its tokens, when it started, and when each token arrived. */
+export interface TimedGeneration {
+	readonly tokens: readonly number[]
+	readonly started: number
+	readonly times: readonly number[]
+}
+
+/** Holds one page agreement request: the scenario, its prompt's tokens, and Ollama's forced ids, absent where the recording reads none. */
+export interface AgreementRequest {
+	readonly id: string
+	readonly tokens: readonly number[]
+	readonly ids?: readonly number[]
+}
+
+/** Names the part of the sealed read one ticket holds: the control subset, or either half of the full set. */
+export type AgreementPart = 'subset' | 'first' | 'second'
+
+/**
+ * Opens the page host: a Vite server over the workspace root with the `src:browser` project's
+ * aliases, pre-bundled dependencies, and cross-origin isolation headers, and the pinned Chromium,
+ * launched headless with `HARNESS_SWITCH` when `switched` asks for it, on `HARNESS_DOCUMENT`.
+ *
+ * @remarks
+ * Loads `vite`, the root configuration, and `configs/browsers.ts` inside the call. Vite's cache sits
+ * under `HARNESS_ROOT`. Thrown when the resolver names no executable path, as it does for a channel
+ * or an endpoint override, because the switch reaches only a browser this call launches.
+ *
+ * @param options - Whether the switch is on, and each call's bound
+ * @returns The open host, which the caller destroys
+ *
+ * @example
+ * ```ts
+ * const host = await openHarnessPage({ switched: true, timeout: 120_000 })
+ * await host.destroy()
+ * ```
+ */
+export async function openHarnessPage(options: HarnessPageOptions): Promise<HarnessPage> {
+	const { createServer } = await import('vite')
+	const { srcBrowser } = await import('../vite.config.js')
+	const { resolveBrowser, resolvePinnedBrowser } = await import('../configs/browsers.js')
+	const executable = resolveBrowser(resolvePinnedBrowser(), process.platform, process.env)
+		.launchOptions?.executablePath
+	if (executable === undefined) {
+		throw new Error(
+			'The page host launches the pinned Chromium by its path; the resolver named a channel or an endpoint, which the switch cannot reach.',
+		)
+	}
+	const project = srcBrowser()
+	mkdirSync(HARNESS_ROOT, { recursive: true })
+	const server = await createServer({
+		configFile: false,
+		root: WORKSPACE_ROOT,
+		...(project.resolve === undefined ? {} : { resolve: project.resolve }),
+		...(project.optimizeDeps === undefined ? {} : { optimizeDeps: project.optimizeDeps }),
+		publicDir: false,
+		cacheDir: join(HARNESS_ROOT, 'vite'),
+		logLevel: 'error',
+		appType: 'mpa',
+		server: {
+			host: '127.0.0.1',
+			port: 0,
+			...(project.server?.headers === undefined ? {} : { headers: project.server.headers }),
+			fs: { allow: [WORKSPACE_ROOT] },
+			hmr: false,
+			watch: null,
+		},
+	})
+	await server.listen()
+	const origin = requireValue(server.resolvedUrls?.local[0], 'the page server’s origin').replace(
+		/\/$/u,
+		'',
+	)
+	const browser = new Browser({
+		headless: true,
+		executable,
+		timeout: options.timeout,
+		args: options.switched ? [HARNESS_SWITCH] : [],
+	})
+	try {
+		await browser.connect()
+		const page = await browser.create({
+			url: `${origin}${HARNESS_DOCUMENT}`,
+			timeout: options.timeout,
+		})
+		return {
+			page,
+			origin,
+			destroy: async () => {
+				await page.close()
+				await browser.close()
+				await browser.destroy()
+				await server.close()
+			},
+		}
+	} catch (cause) {
+		await browser.destroy()
+		await server.close()
+		throw cause
+	}
+}
+
+/**
+ * Builds the expression that imports `HARNESS_MODULE` in the page and calls one of its page arms
+ * with an input, which the page receives as JSON.
+ *
+ * @remarks
+ * Thrown when `arm` is not a member of `HARNESS_PAGE_ARMS`, so no other code reaches the page.
+ *
+ * @param arm - The page arm's name
+ * @param input - The arm's input, a JSON value
+ * @returns The expression
+ *
+ * @example
+ * ```ts
+ * buildPageCall('readPageHost', { workers: 15 })
+ * ```
+ */
+export function buildPageCall(arm: string, input: unknown): string {
+	if (!HARNESS_PAGE_ARMS.includes(arm)) {
+		throw new Error(
+			`The page host calls only ${HARNESS_PAGE_ARMS.join(', ')}; it was asked for ${JSON.stringify(arm).slice(0, 80)}.`,
+		)
+	}
+	return `import(${JSON.stringify(HARNESS_MODULE)}).then((module) => module[${JSON.stringify(arm)}](${JSON.stringify(input)}))`
+}
+
+/**
+ * Reads the value of a `Runtime.evaluate` reply: its `result.value`, or a throw that names the page's
+ * exception.
+ *
+ * @param reply - The CDP reply
+ * @returns The value the page returned
+ *
+ * @example
+ * ```ts
+ * readPageReply({ result: { type: 'number', value: 2 } }) // 2
+ * ```
+ */
+export function readPageReply(reply: unknown): unknown {
+	if (!isRecord(reply)) throw new Error('The page answered no evaluation reply.')
+	const { exceptionDetails, result } = reply
+	if (isRecord(exceptionDetails)) {
+		const exception = exceptionDetails.exception
+		const text = isRecord(exception) && isString(exception.description) ? exception.description : ''
+		throw new Error(
+			`The page arm threw: ${text.length > 0 ? text : JSON.stringify(exceptionDetails).slice(0, 400)}`,
+		)
+	}
+	if (!isRecord(result)) throw new Error('The page’s evaluation reply carries no result.')
+	return result.value
+}
+
+/**
+ * Calls one page arm on the host's page through the page's main world, awaiting the promise it
+ * returns and reading its value back as JSON.
+ *
+ * @param host - The open page host
+ * @param arm - The page arm's name, a member of `HARNESS_PAGE_ARMS`
+ * @param input - The arm's input, a JSON value
+ * @param timeout - The milliseconds the call may take
+ * @returns The value the arm resolved with
+ *
+ * @example
+ * ```ts
+ * await callHarnessPage(host, 'readPageHost', { workers: 15 }, 60_000)
+ * ```
+ */
+export async function callHarnessPage(
+	host: HarnessPage,
+	arm: string,
+	input: unknown,
+	timeout: number,
+): Promise<unknown> {
+	return readPageReply(
+		await host.page.send(
+			'Runtime.evaluate',
+			{ expression: buildPageCall(arm, input), awaitPromise: true, returnByValue: true },
+			{ timeout },
+		),
+	)
+}
+
+/**
+ * Renders a Qwen3.5 chat prompt with thinking off, its user turn opened by a label when one is given.
+ *
+ * @param question - The user's question
+ * @param label - The label the turn opens with, or undefined for none
+ * @returns The raw prompt
+ *
+ * @example
+ * ```ts
+ * renderQwenPrompt('Write three facts about the moon.')
+ * ```
+ */
+export function renderQwenPrompt(question: string, label?: string): string {
+	const content = label === undefined ? question : `${label}. ${question}`
+	return `<|im_start|>user\n${content}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n`
+}
+
+/**
+ * Renders a SmolLM2 chat prompt whose user turn opens with a label.
+ *
+ * @param question - The user's question
+ * @param label - The label the turn opens with
+ * @returns The raw prompt
+ *
+ * @example
+ * ```ts
+ * renderSmolPrompt('List the days of the week in order.', 'Amber 00')
+ * ```
+ */
+export function renderSmolPrompt(question: string, label: string): string {
+	return `<|im_start|>user\n${label}. ${question}<|im_end|>\n<|im_start|>assistant\n`
+}
+
+/**
+ * Renders the label of one request slot in one round, a word of `HARNESS_LABELS` and the two digits.
+ *
+ * @param round - The round
+ * @param slot - The request's slot in the round
+ * @returns The label
+ *
+ * @example
+ * ```ts
+ * renderHarnessLabel(0, 2) // 'Cobalt 02'
+ * ```
+ */
+export function renderHarnessLabel(round: number, slot: number): string {
+	return `${HARNESS_LABELS[(round * 3 + slot) % HARNESS_LABELS.length] ?? ''} ${round}${slot}`
+}
+
+/**
+ * Builds the inputs of one round for one model: one prefill prompt of `HARNESS_PREFILL` tokens and the
+ * `HARNESS_PROMPTS` generation prompts, per Ollama arm, each opened by its own label.
+ *
+ * @param family - `qwen` for the Qwen3.5 file, which reads a second, drafted Ollama arm, or `smol`
+ * @param tokenizer - The model's tokenizer
+ * @param readme - The text the prefill prompt is cut from
+ * @param round - The round
+ * @returns The inputs
+ *
+ * @example
+ * ```ts
+ * buildHarnessInputs('smol', backbone.tokenizer, readme, 0).generation[0]?.length // 3
+ * ```
+ */
+export function buildHarnessInputs(
+	family: 'qwen' | 'smol',
+	tokenizer: TokenizerInterface,
+	readme: string,
+	round: number,
+): HarnessInputs {
+	const arms = family === 'qwen' ? [0, 1] : [0]
+	return {
+		prefill: arms.map((arm) =>
+			requireValue(
+				cutState(tokenizer, `${renderHarnessLabel(round, arm)}. ${readme}`, HARNESS_PREFILL),
+				`a ${HARNESS_PREFILL}-token prompt`,
+			),
+		),
+		generation: arms.map((arm) =>
+			HARNESS_PROMPTS.map((entry, index) => {
+				const label = renderHarnessLabel(round, arm * 3 + index + 2)
+				return family === 'qwen'
+					? renderQwenPrompt(entry.question, label)
+					: renderSmolPrompt(entry.question, label)
+			}),
+		),
+	}
+}
+
+/**
+ * Builds one greedy generate request to the dedicated daemon, raw and streamed, with no penalty.
+ *
+ * @param model - The model's name in the daemon's store
+ * @param prompt - The raw prompt
+ * @param predict - The tokens to generate
+ * @param draft - The proposals each draft round makes, or undefined to leave the daemon's default
+ * @returns The request
+ *
+ * @example
+ * ```ts
+ * buildOllamaRequest('s2-read:smol', prompt, 48).options.num_predict // 48
+ * ```
+ */
+export function buildOllamaRequest(
+	model: string,
+	prompt: string,
+	predict: number,
+	draft?: number,
+): OllamaRequest {
+	return {
+		model,
+		prompt,
+		raw: true,
+		stream: true,
+		keep_alive: '30m',
+		options: {
+			temperature: 0,
+			repeat_penalty: 1,
+			presence_penalty: 0,
+			num_ctx: HARNESS_CONTEXT,
+			num_predict: predict,
+			...(draft === undefined ? {} : { draft_num_predict: draft }),
+		},
+	}
+}
+
+/**
+ * Checks that a daemon's origin is a dedicated loopback origin: `127.0.0.1` on a named port other
+ * than Ollama's default 11434.
+ *
+ * @param url - The origin
+ * @returns The origin, unchanged
+ *
+ * @example
+ * ```ts
+ * checkDedicatedOrigin('http://127.0.0.1:11449') // 'http://127.0.0.1:11449'
+ * ```
+ */
+export function checkDedicatedOrigin(url: string): string {
+	const parsed = new URL(url)
+	if (parsed.hostname !== '127.0.0.1' || parsed.port === '' || parsed.port === '11434') {
+		throw new Error(`The origin ${url} is no dedicated loopback origin.`)
+	}
+	return url
+}
+
+/**
+ * Summarizes one measure's readings: their count, their median as `computeMedian` reads it, and the
+ * lowest and highest. Refuses an empty list and any reading that is not a finite positive number.
+ *
+ * @param values - The readings
+ * @returns The spread
+ *
+ * @example
+ * ```ts
+ * summarizeSpread([3, 1, 2]) // { count: 3, median: 2, low: 1, high: 3 }
+ * ```
+ */
+export function summarizeSpread(values: readonly number[]): Spread {
+	if (values.length === 0 || !values.every((value) => Number.isFinite(value) && value > 0)) {
+		throw new Error(
+			`A spread reads finite positive values; it was given ${JSON.stringify(values)}.`,
+		)
+	}
+	return {
+		count: values.length,
+		median: computeMedian(values),
+		low: Math.min(...values),
+		high: Math.max(...values),
+	}
+}
+
+/**
+ * Summarizes paired ratios, each round's top reading over its bottom one.
+ *
+ * @param top - The numerators, by round
+ * @param bottom - The denominators, by round
+ * @returns The ratios' spread
+ *
+ * @example
+ * ```ts
+ * summarizeRatio([2, 4], [1, 2]).median // 2
+ * ```
+ */
+export function summarizeRatio(top: readonly number[], bottom: readonly number[]): Spread {
+	if (top.length !== bottom.length) {
+		throw new Error(
+			`Paired ratios read equal counts; the sides hold ${top.length} and ${bottom.length}.`,
+		)
+	}
+	return summarizeSpread(top.map((value, index) => value / (bottom[index] ?? Number.NaN)))
+}
+
+/**
+ * Reads the host's load: each logical processor's busy and total times, and the memory.
+ *
+ * @returns The reading
+ *
+ * @example
+ * ```ts
+ * readHostLoad().processors.length // 16 on the reference host
+ * ```
+ */
+export function readHostLoad(): HostLoad {
+	return {
+		processors: cpus().map(({ times }) => {
+			const total = times.user + times.nice + times.sys + times.idle + times.irq
+			return [total - times.idle, total] as const
+		}),
+		free: freemem(),
+		total: totalmem(),
+		resident: process.memoryUsage().rss,
+	}
+}
+
+/**
+ * Computes the share of processor time the host spent busy between two load readings.
+ *
+ * @param before - The earlier reading
+ * @param after - The later reading
+ * @returns The busy share, from 0 to 1, or `NaN` when no time passed
+ *
+ * @example
+ * ```ts
+ * computeHostBusy(before, readHostLoad())
+ * ```
+ */
+export function computeHostBusy(before: HostLoad, after: HostLoad): number {
+	const busy = after.processors.reduce(
+		(sum, [spent], index) => sum + spent - (before.processors[index]?.[0] ?? spent),
+		0,
+	)
+	const total = after.processors.reduce(
+		(sum, [, all], index) => sum + all - (before.processors[index]?.[1] ?? all),
+		0,
+	)
+	return total > 0 ? busy / total : Number.NaN
+}
+
+/**
+ * Times one learn generation: when it started and when each token arrived.
+ *
+ * @param generator - The generation
+ * @returns The tokens and their arrival times
+ *
+ * @example
+ * ```ts
+ * await timeGeneration(backbone.generate(prompt, { limit: 48 }))
+ * ```
+ */
+export async function timeGeneration(
+	generator: ReturnType<BackboneInterface['generate']>,
+): Promise<TimedGeneration> {
+	const started = performance.now()
+	const tokens: number[] = []
+	const times: number[] = []
+	for (;;) {
+		const step = await generator.next()
+		if (step.done === true) return { tokens, started, times }
+		tokens.push(step.value)
+		times.push(performance.now())
+	}
+}
+
+/**
+ * Computes the tokens per second after the first token, from the tokens' arrival times.
+ *
+ * @param times - Each token's arrival time, in milliseconds
+ * @returns The rate, or `NaN` when fewer than two tokens arrived
+ *
+ * @example
+ * ```ts
+ * computeTokenRate([0, 50, 100]) // 20
+ * ```
+ */
+export function computeTokenRate(times: readonly number[]): number {
+	const first = times[0] ?? Number.NaN
+	const last = times.at(-1) ?? Number.NaN
+	return times.length < 2 ? Number.NaN : (1000 * (times.length - 1)) / (last - first)
+}
+
+/**
+ * Empties a backbone's cache before a timed run: an embed of one token of another id leaves a hybrid
+ * base's list empty and a Llama base's prefix unshared.
+ *
+ * @param backbone - The backbone
+ * @param sequence - The sequence the timed run reads next
+ *
+ * @example
+ * ```ts
+ * await emptyBackboneCache(backbone, prompt)
+ * ```
+ */
+export async function emptyBackboneCache(
+	backbone: BackboneInterface,
+	sequence: readonly SequenceEntry[],
+): Promise<void> {
+	await backbone.embed([sequence[0] === 1 ? 2 : 1], 1)
+}
+
+/**
+ * Splits a stream's text, which arrived in timed pieces, into its complete lines on `\r\n` or `\n`,
+ * NDJSON's terminator, each with the time of the piece that completed it. Text after the last
+ * terminator is no line.
+ *
+ * @param arrived - Each piece's text and its arrival time, in arrival order
+ * @returns Each complete line and its time
+ *
+ * @example
+ * ```ts
+ * readArrivedLines([['{"a":1}\n{"b"', 5], [':2}\n', 9]]) // [['{"a":1}', 5], ['{"b":2}', 9]]
+ * ```
+ */
+export function readArrivedLines(
+	arrived: ReadonlyArray<readonly [text: string, time: number]>,
+): ReadonlyArray<readonly [line: string, time: number]> {
+	const text = arrived.map(([piece]) => piece).join('')
+	const ends = arrived.reduce<readonly number[]>(
+		(offsets, [piece]) => [...offsets, (offsets.at(-1) ?? 0) + piece.length],
+		[],
+	)
+	const terminators = [...text.matchAll(/\r\n|\n/gu)].map(
+		(match) => [match.index, match.index + match[0].length] as const,
+	)
+	return terminators.map(([at, end], index) => {
+		const start = terminators[index - 1]?.[1] ?? 0
+		const piece = ends.findIndex((offset) => offset >= end)
+		return [text.slice(start, at), arrived[piece]?.[1] ?? Number.NaN] as const
+	})
+}
+
+/**
+ * Reads one numeric member of a record, `NaN` where it is absent or not a number.
+ *
+ * @param record - The record
+ * @param key - The member's key
+ * @returns The number, or `NaN`
+ *
+ * @example
+ * ```ts
+ * readNumberMember({ eval_count: 3 }, 'eval_count') // 3
+ * ```
+ */
+export function readNumberMember(record: Readonly<Record<string, unknown>>, key: string): number {
+	const value = record[key]
+	return isNumber(value) ? value : Number.NaN
+}
+
+/**
+ * Streams one generate request to a daemon and times it from the send to each token's line.
+ *
+ * @remarks
+ * Splits the stream on `\r\n` or `\n`, NDJSON's terminator, and throws when a line carries Ollama's
+ * `error` or the answer is not `ok`.
+ *
+ * @param url - The daemon's dedicated origin
+ * @param request - The request
+ * @returns The generation's timings and counts
+ *
+ * @example
+ * ```ts
+ * await readOllamaGeneration(url, buildOllamaRequest(name, prompt, 48))
+ * ```
+ */
+export async function readOllamaGeneration(
+	url: string,
+	request: OllamaRequest,
+): Promise<OllamaGeneration> {
+	const started = performance.now()
+	const response = await fetch(new URL('/api/generate', url), {
+		method: 'POST',
+		body: JSON.stringify(request),
+		signal: AbortSignal.timeout(120_000),
+	})
+	if (!response.ok || response.body === null) {
+		throw new Error(`Ollama answered ${response.status}: ${await response.text()}`)
+	}
+	const decoder = new TextDecoder()
+	const arrived: Array<readonly [text: string, time: number]> = []
+	for await (const chunk of response.body) {
+		arrived.push([decoder.decode(chunk, { stream: true }), performance.now()])
+	}
+	// The stream's end completes a last line that carries no terminator, at its last piece's time.
+	arrived.push([`${decoder.decode()}\n`, arrived.at(-1)?.[1] ?? performance.now()])
+	const records = readArrivedLines(arrived).flatMap(([line, time]) => {
+		const value = parseJSON(line)
+		return isRecord(value) ? [[value, time] as const] : []
+	})
+	const failure = records.find(([value]) => isString(value.error))
+	if (failure !== undefined) throw new Error(String(failure[0].error))
+	const pieces = records.filter(([value]) => isString(value.response) && value.response !== '')
+	const last = records.findLast(([value]) => value.done === true)?.[0] ?? {}
+	return {
+		started,
+		times: pieces.map(([, time]) => time),
+		text: pieces.map(([value]) => String(value.response)).join(''),
+		prompt: readNumberMember(last, 'prompt_eval_count'),
+		prefill: readNumberMember(last, 'prompt_eval_duration') / 1e6,
+		tokens: readNumberMember(last, 'eval_count'),
+		decode: readNumberMember(last, 'eval_duration') / 1e6,
+		...(isNumber(last.draft_count) ? { drafted: last.draft_count } : {}),
+		...(isNumber(last.draft_accepted_count) ? { accepted: last.draft_accepted_count } : {}),
+	}
+}
+
+/** Describes one model of the CPU arm: its family, its name in the daemon's store, its backbone, and its control and draft. */
+export interface CpuModel {
+	readonly family: 'qwen' | 'smol'
+	readonly name: string
+	readonly backbone: BackboneInterface
+	/** Holds the same file on one worker, the control that must read apart, where the arm reads one. */
+	readonly single?: BackboneInterface
+	/** Holds the drafter of the drafted arm, where the arm reads one. */
+	readonly drafter?: DrafterInterface
+}
+
+/** Holds one row of the CPU arm: the model, the arm, the measure, the prompt's name, the round, and the value. */
+export interface CpuRow {
+	readonly model: string
+	readonly arm: string
+	readonly measure: 'prefill' | 'decode' | 'first' | 'total'
+	readonly prompt: string
+	readonly round: number
+	readonly value: number
+}
+
+/** Holds one check of the CPU arm: the round, the model, the arm, the prompt, and the counts both sides read. */
+export interface CpuCheck {
+	readonly round: number
+	readonly model: string
+	readonly arm: string
+	readonly prompt: string
+	readonly learn: number
+	readonly ollama?: number
+}
+
+/**
+ * Reads learn's CPU against a dedicated daemon on the same files, interleaved round by round: per
+ * model, one cold prefill of `HARNESS_PREFILL` tokens on each side, then each `HARNESS_PROMPTS`
+ * prompt's greedy decode of `HARNESS_DECODE` tokens on each arm, the order turning every round.
+ * Learn's arms are `learn`, `again` (the identical side), `drafted` where a drafter is given, and
+ * `single` where a one-worker control is given; Ollama's arms are `ollama` and, beside a drafter,
+ * `ollamaDrafted` at `HARNESS_COUNT` proposals. Round 0 warms every arm and the reader skips it.
+ *
+ * @param url - The daemon's dedicated origin
+ * @param models - The models, each loaded in learn and in the daemon's store
+ * @param readme - The text the prefill prompts are cut from
+ * @param rounds - The rounds after the warm round
+ * @returns Every row, every count check, and each round's placement
+ *
+ * @example
+ * ```ts
+ * const reading = await readCpuRounds(url, models, readme, HARNESS_ROUNDS)
+ * ```
+ */
+export async function readCpuRounds(
+	url: string,
+	models: readonly CpuModel[],
+	readme: string,
+	rounds: number,
+): Promise<{
+	readonly rows: readonly CpuRow[]
+	readonly checks: readonly CpuCheck[]
+	readonly placements: ReadonlyArray<readonly StudyGenerationPlacement[]>
+}> {
+	const rows: CpuRow[] = []
+	const checks: CpuCheck[] = []
+	const placements: Array<readonly StudyGenerationPlacement[]> = []
+	for (const round of Array.from({ length: rounds + 1 }, (_, index) => index)) {
+		for (const model of models) {
+			const inputs = buildHarnessInputs(model.family, model.backbone.tokenizer, readme, round)
+			const drafting = model.drafter !== undefined
+			const arms = [
+				{ arm: 'learn', backbone: model.backbone, drafter: undefined, cap: HARNESS_DECODE },
+				{ arm: 'again', backbone: model.backbone, drafter: undefined, cap: HARNESS_DECODE },
+				...(model.drafter === undefined
+					? []
+					: [
+							{
+								arm: 'drafted',
+								backbone: model.backbone,
+								drafter: model.drafter,
+								cap: HARNESS_DECODE,
+							},
+						]),
+				...(model.single === undefined
+					? []
+					: [{ arm: 'single', backbone: model.single, drafter: undefined, cap: 16 }]),
+			]
+			const prefill = inputs.prefill[0] ?? ''
+			const tokens = model.backbone.tokenizer.encode(prefill)
+			const prefills = [
+				...arms
+					.filter(({ arm }) => arm === 'learn' || arm === 'again')
+					.map(({ arm, backbone }) => async () => {
+						await emptyBackboneCache(backbone, tokens)
+						const begun = performance.now()
+						await backbone.predict(tokens)
+						rows.push({
+							model: model.family,
+							arm,
+							measure: 'prefill',
+							prompt: 'prefill',
+							round,
+							value: (1000 * tokens.length) / (performance.now() - begun),
+						})
+					}),
+				...['ollama'].map((arm) => async () => {
+					const reply = await readOllamaGeneration(
+						url,
+						buildOllamaRequest(model.name, prefill, 1, drafting ? 0 : undefined),
+					)
+					rows.push({
+						model: model.family,
+						arm,
+						measure: 'prefill',
+						prompt: 'prefill',
+						round,
+						value: (1000 * reply.prompt) / reply.prefill,
+					})
+					checks.push({
+						round,
+						model: model.family,
+						arm,
+						prompt: 'prefill',
+						learn: tokens.length,
+						ollama: reply.prompt,
+					})
+				}),
+			]
+			for (const step of round % 2 === 0 ? prefills : prefills.toReversed()) await step()
+			for (const [index, entry] of HARNESS_PROMPTS.entries()) {
+				const steps = [
+					...arms.map(({ arm, backbone, drafter, cap }) => async () => {
+						const prompt = backbone.tokenizer.encode(inputs.generation[0]?.[index] ?? '')
+						await emptyBackboneCache(backbone, prompt)
+						const run = await timeGeneration(
+							backbone.generate(prompt, {
+								limit: cap,
+								...(drafter === undefined ? {} : { drafter }),
+							}),
+						)
+						const readings: ReadonlyArray<readonly [CpuRow['measure'], number]> = [
+							['decode', computeTokenRate(run.times)],
+							['first', (run.times[0] ?? Number.NaN) - run.started],
+							['total', (run.times.at(-1) ?? Number.NaN) - run.started],
+						]
+						for (const [measure, value] of readings) {
+							rows.push({ model: model.family, arm, measure, prompt: entry.name, round, value })
+						}
+						checks.push({
+							round,
+							model: model.family,
+							arm,
+							prompt: entry.name,
+							learn: prompt.length,
+						})
+					}),
+					...[
+						{ arm: 'ollama', slot: 0, count: drafting ? 0 : undefined },
+						...(drafting ? [{ arm: 'ollamaDrafted', slot: 1, count: HARNESS_COUNT }] : []),
+					].map(({ arm, slot, count }) => async () => {
+						const text = inputs.generation[slot]?.[index] ?? ''
+						const reply = await readOllamaGeneration(
+							url,
+							buildOllamaRequest(model.name, text, HARNESS_DECODE, count),
+						)
+						rows.push({
+							model: model.family,
+							arm,
+							measure: 'decode',
+							prompt: entry.name,
+							round,
+							value: (1000 * (reply.tokens - 1)) / reply.decode,
+						})
+						rows.push({
+							model: model.family,
+							arm,
+							measure: 'first',
+							prompt: entry.name,
+							round,
+							value: (reply.times[0] ?? Number.NaN) - reply.started,
+						})
+						rows.push({
+							model: model.family,
+							arm,
+							measure: 'total',
+							prompt: entry.name,
+							round,
+							value: (reply.times.at(-1) ?? Number.NaN) - reply.started,
+						})
+						checks.push({
+							round,
+							model: model.family,
+							arm,
+							prompt: entry.name,
+							learn: model.backbone.tokenizer.encode(text).length,
+							ollama: reply.prompt,
+						})
+					}),
+				]
+				for (const step of round % 2 === 0 ? steps : steps.toReversed()) await step()
+			}
+		}
+		placements.push(
+			extractStudyGenerationPlacement(
+				parseJSON(await (await fetch(new URL('/api/ps', url))).text()),
+			),
+		)
+	}
+	return { rows, checks, placements }
+}
+
+/** Holds the CPU arm's summary for one model: each ratio's spread, the checks, the placement, and the daemon's stop. */
+export interface CpuArm {
+	/** Holds Ollama's prefill rate over learn's. */
+	readonly prefill: Spread
+	/** Holds Ollama's decode rate over learn's, per prompt. */
+	readonly decodes: readonly Spread[]
+	/** Holds Ollama's drafted decode rate over learn's drafted one, per prompt; empty where the model reads no draft. */
+	readonly drafted: readonly Spread[]
+	/** Holds learn's decode rate over its identical side's, per prompt. */
+	readonly calibration: readonly Spread[]
+	/** Holds learn's decode rate over its one-worker control's, per prompt. */
+	readonly control: readonly Spread[]
+	/** Holds every check where learn and Ollama counted one prompt otherwise. */
+	readonly mismatched: readonly CpuCheck[]
+	/** True if every model sat on the CPU, `size_vram` 0, in every round; false otherwise. */
+	readonly placed: boolean
+	/** Holds the share of processor time the host spent busy during the reading. */
+	readonly busy: number
+	/** True if the daemon stopped and its port was free after; false otherwise. */
+	readonly stopped: boolean
+}
+
+/**
+ * Reads the CPU arm on one model: prepares and starts the dedicated daemon on the `qwen` profile's
+ * loopback origin with the model in a store under `HARNESS_ROOT`, loads learn's backbone on
+ * `HARNESS_WORKERS` workers, its one-worker control, and for Qwen3.5 its drafter, runs
+ * `readCpuRounds`, and stops the daemon.
+ *
+ * @param family - `qwen` for Qwen3.5-0.8B `q8_0` with its draft file, or `smol` for SmolLM2-135M-Instruct `q8_0`
+ * @param rounds - The rounds after the warm round
+ * @returns The summary
+ *
+ * @example
+ * ```ts
+ * (await readCpuArm('smol', HARNESS_ROUNDS)).prefill.median
+ * ```
+ */
+export async function readCpuArm(family: 'qwen' | 'smol', rounds: number): Promise<CpuArm> {
+	const url = checkDedicatedOrigin(
+		requireValue((await readStudyProfile('qwen')).provider, 'the qwen profile’s provider').url,
+	)
+	const port = Number(new URL(url).port)
+	if (!(await readStudyPort(port))) throw new Error(`The daemon's port ${port} is taken.`)
+	const readme = (await readModelFiles()).readme
+	const file =
+		family === 'qwen'
+			? join(QWEN35_ROOT, 'model.gguf')
+			: requireValue(OLLAMA_MODELS[0], 'the q8_0 file').path
+	const draft = join(QWEN35_ROOT, 'draft.gguf')
+	const name = `s2-read:${family}`
+	const daemon = new StudyGenerationDaemon({
+		executable: readStudyOllamaExecutable(),
+		url,
+		store: join(HARNESS_ROOT, 'store'),
+		workspace: '.',
+	})
+	const prepared = await daemon.prepare([
+		family === 'qwen' ? { name, file, draft } : { name, file },
+	])
+	await daemon.start(prepared.map((model) => ({ name: model.name, digest: model.digest })))
+	const summary = await readLoadedCpuArm(url, family, file, readme, rounds).catch(
+		async (cause: unknown) => {
+			await daemon.stop()
+			throw cause
+		},
+	)
+	const stopped = await daemon.stop()
+	return { ...summary, stopped: stopped && (await readStudyPort(port)) }
+}
+
+/**
+ * Loads the CPU arm's backbones for one model against a started daemon, runs `readCpuRounds`, and
+ * destroys them, summarizing each ratio.
+ *
+ * @param url - The started daemon's origin
+ * @param family - The model's family
+ * @param file - The model's file
+ * @param readme - The text the prefill prompts are cut from
+ * @param rounds - The rounds after the warm round
+ * @returns The summary, apart from the daemon's stop
+ *
+ * @example
+ * ```ts
+ * await readLoadedCpuArm(url, 'smol', path, readme, HARNESS_ROUNDS)
+ * ```
+ */
+export async function readLoadedCpuArm(
+	url: string,
+	family: 'qwen' | 'smol',
+	file: string,
+	readme: string,
+	rounds: number,
+): Promise<Omit<CpuArm, 'stopped'>> {
+	const name = `s2-read:${family}`
+	const draft = join(QWEN35_ROOT, 'draft.gguf')
+	const before = readHostLoad()
+	const held: Array<{ destroy(): Promise<void> }> = []
+	try {
+		const backbone = await createBackbone(await createFileSource(file), {
+			executor: createThreadExecutor(createNodeThreadHost({ size: HARNESS_WORKERS })),
+			strict: false,
+			limit: HARNESS_LIMIT,
+		})
+		held.push(backbone)
+		const single = await createBackbone(await createFileSource(file), {
+			executor: createThreadExecutor(createNodeThreadHost({ size: 1 })),
+			strict: false,
+			limit: HARNESS_LIMIT,
+		})
+		held.push(single)
+		const drafter =
+			family === 'qwen'
+				? await createDrafter(await createFileSource(draft), {
+						backbone,
+						executor: createThreadExecutor(createNodeThreadHost({ size: HARNESS_WORKERS })),
+						count: HARNESS_COUNT,
+					})
+				: undefined
+		held.unshift(...(drafter === undefined ? [] : [drafter]))
+		const { rows, checks, placements } = await readCpuRounds(
+			url,
+			[{ family, name, backbone, single, ...(drafter === undefined ? {} : { drafter }) }],
+			readme,
+			rounds,
+		)
+		const names = HARNESS_PROMPTS.map((entry) => entry.name)
+		return {
+			prefill: summarizeRatio(
+				readCpuValues(rows, family, 'ollama', 'prefill', 'prefill'),
+				readCpuValues(rows, family, 'learn', 'prefill', 'prefill'),
+			),
+			decodes: names.map((prompt) =>
+				summarizeRatio(
+					readCpuValues(rows, family, 'ollama', 'decode', prompt),
+					readCpuValues(rows, family, 'learn', 'decode', prompt),
+				),
+			),
+			drafted:
+				drafter === undefined
+					? []
+					: names.map((prompt) =>
+							summarizeRatio(
+								readCpuValues(rows, family, 'ollamaDrafted', 'decode', prompt),
+								readCpuValues(rows, family, 'drafted', 'decode', prompt),
+							),
+						),
+			calibration: names.map((prompt) =>
+				summarizeRatio(
+					readCpuValues(rows, family, 'learn', 'decode', prompt),
+					readCpuValues(rows, family, 'again', 'decode', prompt),
+				),
+			),
+			control: names.map((prompt) =>
+				summarizeRatio(
+					readCpuValues(rows, family, 'learn', 'decode', prompt),
+					readCpuValues(rows, family, 'single', 'decode', prompt),
+				),
+			),
+			mismatched: checks.filter(
+				(check) => check.ollama !== undefined && check.ollama !== check.learn,
+			),
+			placed:
+				placements.every((round) => round.length > 0) &&
+				placements.flat().every((placement) => placement.vram === 0),
+			busy: computeHostBusy(before, readHostLoad()),
+		}
+	} finally {
+		await Promise.all(held.map((entry) => entry.destroy()))
+	}
+}
+
+/**
+ * Reads one measure of the CPU arm's rows for one model, arm, and prompt, round by round, past the
+ * warm round 0.
+ *
+ * @param rows - The rows
+ * @param model - The model's family
+ * @param arm - The arm
+ * @param measure - The measure
+ * @param prompt - The prompt's name, `prefill` for the prefill
+ * @returns The values, in round order
+ *
+ * @example
+ * ```ts
+ * readCpuValues(rows, 'smol', 'learn', 'decode', 'moon')
+ * ```
+ */
+export function readCpuValues(
+	rows: readonly CpuRow[],
+	model: string,
+	arm: string,
+	measure: CpuRow['measure'],
+	prompt: string,
+): readonly number[] {
+	return rows
+		.filter(
+			(row) =>
+				row.round > 0 &&
+				row.model === model &&
+				row.arm === arm &&
+				row.measure === measure &&
+				row.prompt === prompt,
+		)
+		.toSorted((one, two) => one.round - two.round)
+		.map((row) => row.value)
+}
+
+/**
+ * Serves one model file by byte range through learn's `createRangeHandler` on a loopback port, each
+ * answer carrying the CORS and `Cross-Origin-Resource-Policy` headers an isolated page on the page
+ * host's origin needs, a preflight answered with 204.
+ *
+ * @param source - The file's bytes
+ * @returns The file's URL and the server's teardown
+ *
+ * @example
+ * ```ts
+ * const served = await serveModelFile(await createFileSource(path))
+ * await served.destroy()
+ * ```
+ */
+export async function serveModelFile(
+	source: ByteSourceInterface,
+): Promise<{ readonly url: string; readonly destroy: () => Promise<void> }> {
+	const handler = createRangeHandler({ source, headers: MODEL_HEADERS, piece: 2 ** 26 })
+	const loopback = await serveLoopback(async (request) =>
+		request.method === 'OPTIONS'
+			? new Response(null, { status: 204, headers: MODEL_HEADERS })
+			: handler(request),
+	)
+	return { url: `${loopback.url}/model.gguf`, destroy: () => loopback.destroy() }
+}
+
+/**
+ * Fits agreement requests to a tiny base for the rehearsal: each id taken modulo the base's
+ * vocabulary, and each prompt cut so its prompt and forced ids fit the base's limit, the scenario
+ * count kept.
+ *
+ * @param requests - The real requests
+ * @param vocabulary - The tiny base's vocabulary size
+ * @param limit - The tiny base's limit
+ * @returns One fitted request per real one
+ *
+ * @example
+ * ```ts
+ * fitAgreementRequests([{ id: 'a', tokens: [300, 2], ids: [9] }], 16, 3)
+ * ```
+ */
+export function fitAgreementRequests(
+	requests: readonly AgreementRequest[],
+	vocabulary: number,
+	limit: number,
+): readonly AgreementRequest[] {
+	return requests.map(({ id, tokens, ids }) => {
+		const forced = (ids ?? []).slice(0, Math.floor(limit / 2)).map((token) => token % vocabulary)
+		return {
+			id,
+			tokens: tokens
+				.slice(0, Math.max(1, limit - forced.length - 1))
+				.map((token) => token % vocabulary),
+			...(ids === undefined ? {} : { ids: forced }),
+		}
+	})
+}
+
+/**
+ * Reads the committed replay of the Qwen3.5 set, refusing a file that holds none.
+ *
+ * @returns The replay
+ *
+ * @example
+ * ```ts
+ * (await readAgreementReplay()).recording.continuations.size // 310
+ * ```
+ */
+export async function readAgreementReplay(): Promise<StudyAgreementReplay> {
+	return requireValue(
+		parseStudyAgreementReplay(await readFile(STUDY_QWEN_REPLAY.path, 'utf8')),
+		`the replay in ${STUDY_QWEN_REPLAY.path}`,
+	)
+}
+
+/**
+ * Selects the scenarios of one part of the sealed read: the control subset, its `long` stratum cut
+ * to its first main scenario, or either half of the scenarios every `bar` criterion selects, in id
+ * order.
+ *
+ * @param criteria - The replay's criteria
+ * @param continuations - The replay's continuations
+ * @param part - The part
+ * @returns The scenarios' ids, sorted
+ *
+ * @example
+ * ```ts
+ * selectAgreementPart(criteria, continuations, 'first').length // half the full set's scenarios
+ * ```
+ */
+export function selectAgreementPart(
+	criteria: readonly StudyAgreementCriterion[],
+	continuations: StudyAgreementRows['continuations'],
+	part: AgreementPart,
+): readonly string[] {
+	const chosen =
+		part === 'subset'
+			? criteria
+					.filter((criterion) => criterion.id.endsWith('-subset'))
+					.map((criterion) =>
+						criterion.assertion.stratum === 'long'
+							? {
+									...criterion,
+									assertion: { ...criterion.assertion, main: criterion.assertion.main.slice(0, 1) },
+								}
+							: criterion,
+					)
+			: criteria.filter((criterion) => criterion.goal === 'learn' && criterion.id.endsWith('-bar'))
+	const ids = [
+		...new Set(
+			chosen.flatMap(
+				(criterion) => selectStudyAgreementScenarios(criterion.assertion, continuations).scenarios,
+			),
+		),
+	].toSorted()
+	const half = Math.ceil(ids.length / 2)
+	return part === 'first' ? ids.slice(0, half) : part === 'second' ? ids.slice(half) : ids
+}
+
+/**
+ * Builds the page's agreement requests over selected scenarios: each prompt's tokens and Ollama's
+ * forced ids as `StudyAgreementReader.read` maps them, the ids absent where the recording maps none.
+ *
+ * @param replay - The replay
+ * @param ids - The scenarios
+ * @param tokenizer - The file's tokenizer
+ * @param size - The file's vocabulary size
+ * @returns One request per scenario the replay holds a prompt and a continuation for
+ *
+ * @example
+ * ```ts
+ * buildAgreementRequests(replay, ids, backbone.tokenizer, 248_320)
+ * ```
+ */
+export function buildAgreementRequests(
+	replay: StudyAgreementReplay,
+	ids: readonly string[],
+	tokenizer: TokenizerInterface,
+	size: number,
+): readonly AgreementRequest[] {
+	const { prompts, continuations } = replay.recording
+	const vocabulary = buildStudyAgreementVocabulary(tokenizer, size)
+	return ids.flatMap((id) => {
+		const prompt = prompts.get(id)
+		const continuation = continuations.get(id)
+		if (prompt === undefined || continuation === undefined) return []
+		const tokens = tokenizer.encode(prompt)
+		const outcome = computeStudyAgreementTokens(tokens.length, continuation, vocabulary)
+		return [{ id, tokens: [...tokens], ...(outcome.success ? { ids: [...outcome.value] } : {}) }]
+	})
+}
+
+/**
+ * Writes one part's page readings under `HARNESS_ROOT`, so a later ticket's verdict reads both halves.
+ *
+ * @param part - The part
+ * @param rows - The part's reads and harness faults
+ * @returns The written file's path
+ *
+ * @example
+ * ```ts
+ * await writeAgreementPart('first', rows)
+ * ```
+ */
+export async function writeAgreementPart(
+	part: AgreementPart,
+	rows: Pick<StudyAgreementRows, 'readings' | 'harness'>,
+): Promise<string> {
+	const path = join(HARNESS_ROOT, `agreement-${part}.json`)
+	mkdirSync(dirname(path), { recursive: true })
+	await writeFile(
+		path,
+		`${JSON.stringify({ readings: [...rows.readings], harness: [...rows.harness] })}\n`,
+	)
+	return path
+}
+
+/**
+ * Reads one part's page readings that `writeAgreementPart` wrote, refusing a missing or malformed file.
+ *
+ * @param part - The part
+ * @returns The part's reads and harness faults
+ *
+ * @example
+ * ```ts
+ * (await readAgreementPart('first')).readings.size
+ * ```
+ */
+export async function readAgreementPart(
+	part: AgreementPart,
+): Promise<Pick<StudyAgreementRows, 'readings' | 'harness'>> {
+	const path = join(HARNESS_ROOT, `agreement-${part}.json`)
+	return requireValue(
+		parseStudyQwenArm(parseJSON(await readFile(path, 'utf8'))),
+		`the page readings in ${path}`,
+	)
+}
+
+/**
+ * Parses the adapter a page reading recorded: its vendor, architecture, and fallback flag.
+ *
+ * @param value - The page's `adapter` member
+ * @returns The adapter, or undefined when the reading recorded none or it is malformed
+ *
+ * @example
+ * ```ts
+ * parsePageAdapter({ vendor: 'nvidia', architecture: 'turing', fallback: false })?.fallback // false
+ * ```
+ */
+export function parsePageAdapter(value: unknown): PageAdapter | undefined {
+	return isRecord(value) &&
+		isString(value.vendor) &&
+		isString(value.architecture) &&
+		typeof value.fallback === 'boolean'
+		? { vendor: value.vendor, architecture: value.architecture, fallback: value.fallback }
+		: undefined
+}
+
+/**
+ * Parses a page agreement read: its reads and harness faults as `parseStudyQwenArm` reads them, its
+ * load and read times, the backbone's digest, and the adapter.
+ *
+ * @param value - The page's reply
+ * @returns The read, or undefined when the reply is malformed
+ *
+ * @example
+ * ```ts
+ * parseAgreementReply(await callHarnessPage(host, 'readPageAgreement', input, 290_000))
+ * ```
+ */
+export function parseAgreementReply(value: unknown):
+	| {
+			readonly rows: Pick<StudyAgreementRows, 'readings' | 'harness'>
+			readonly load: number
+			readonly read: number
+			readonly custody: string
+			readonly adapter?: PageAdapter
+	  }
+	| undefined {
+	if (
+		!isRecord(value) ||
+		!isNumber(value.load) ||
+		!isNumber(value.read) ||
+		!isString(value.custody)
+	) {
+		return undefined
+	}
+	const rows = parseStudyQwenArm(value.rows)
+	const adapter = parsePageAdapter(value.adapter)
+	return rows === undefined
+		? undefined
+		: {
+				rows,
+				load: value.load,
+				read: value.read,
+				custody: value.custody,
+				...(adapter === undefined ? {} : { adapter }),
+			}
+}
+
+/**
+ * Parses a page speed reading's rows, refusing a row whose round, side, measure, prompt, or value is
+ * malformed.
+ *
+ * @param value - The page's reply
+ * @returns The rows, or undefined when the reply or any row is malformed
+ *
+ * @example
+ * ```ts
+ * parseSpeedRows({ rows: [{ round: 0, side: 'graphics', measure: 'first', prompt: 0, value: 9 }] })?.length // 1
+ * ```
+ */
+export function parseSpeedRows(value: unknown): readonly PageSpeedRow[] | undefined {
+	if (!isRecord(value) || !isArray(value.rows)) return undefined
+	const rows = value.rows.flatMap((row) => {
+		if (!isRecord(row) || !isNumber(row.round) || !isNumber(row.prompt) || !isNumber(row.value)) {
+			return []
+		}
+		const side = PAGE_SIDES.find((entry) => entry === row.side)
+		const measure = PAGE_MEASURES.find((entry) => entry === row.measure)
+		return side === undefined || measure === undefined
+			? []
+			: [{ round: row.round, side, measure, prompt: row.prompt, value: row.value }]
+	})
+	return rows.length === value.rows.length ? rows : undefined
+}
+
+/** Lists the sides a page speed reading names. */
+export const PAGE_SIDES: ReadonlyArray<PageSpeedRow['side']> = Object.freeze([
+	'graphics',
+	'again',
+	'workers',
+])
+
+/** Lists the measures a page speed reading names. */
+export const PAGE_MEASURES: ReadonlyArray<PageSpeedRow['measure']> = Object.freeze([
+	'prefill',
+	'decode',
+	'first',
+])
+
+/**
+ * Reads one measure of a speed reading's rows for one side and prompt, round by round, past the warm
+ * round 0.
+ *
+ * @param rows - The rows
+ * @param side - The side
+ * @param measure - The measure
+ * @param prompt - The prompt's index, -1 for the prefill
+ * @returns The values, in round order
+ *
+ * @example
+ * ```ts
+ * readSpeedValues(rows, 'graphics', 'decode', 0)
+ * ```
+ */
+export function readSpeedValues(
+	rows: readonly PageSpeedRow[],
+	side: PageSpeedRow['side'],
+	measure: PageSpeedRow['measure'],
+	prompt: number,
+): readonly number[] {
+	return rows
+		.filter(
+			(row) =>
+				row.round > 0 && row.side === side && row.measure === measure && row.prompt === prompt,
+		)
+		.toSorted((one, two) => one.round - two.round)
+		.map((row) => row.value)
+}
+
+/**
+ * Parses a list of number lists, such as a page judge reading's `repeats`.
+ *
+ * @param value - The page's member
+ * @returns The lists, or undefined when any entry is not a list of numbers
+ *
+ * @example
+ * ```ts
+ * parseNumberLists([[1, 2], [3]]) // [[1, 2], [3]]
+ * ```
+ */
+export function parseNumberLists(value: unknown): ReadonlyArray<readonly number[]> | undefined {
+	if (!isArray(value)) return undefined
+	const lists = value.flatMap((entry) =>
+		isArray(entry) && entry.every(isNumber) ? [entry.filter(isNumber)] : [],
+	)
+	return lists.length === value.length ? lists : undefined
+}
+
+/**
+ * Parses a page kernel timing's rows: each side, format, token count, and repeat times.
+ *
+ * @param value - The page's reply
+ * @returns The rows, or undefined when the reply or any row is malformed
+ *
+ * @example
+ * ```ts
+ * parseKernelRows({ rows: [] }) // []
+ * ```
+ */
+export function parseKernelRows(value: unknown):
+	| ReadonlyArray<{
+			readonly side: string
+			readonly format: string
+			readonly count: number
+			readonly rows: number
+			readonly columns: number
+			readonly times: readonly number[]
+	  }>
+	| undefined {
+	if (!isRecord(value) || !isArray(value.rows)) return undefined
+	const rows = value.rows.flatMap((row) =>
+		isRecord(row) &&
+		isString(row.side) &&
+		isString(row.format) &&
+		isNumber(row.count) &&
+		isNumber(row.rows) &&
+		isNumber(row.columns) &&
+		isArray(row.times) &&
+		row.times.every(isNumber)
+			? [
+					{
+						side: row.side,
+						format: row.format,
+						count: row.count,
+						rows: row.rows,
+						columns: row.columns,
+						times: row.times.filter(isNumber),
+					},
+				]
+			: [],
+	)
+	return rows.length === value.rows.length ? rows : undefined
+}
+
+/**
+ * Parses a page generation: its tokens, its load and first-token times, its rate, and the adapter.
+ *
+ * @param value - The page's reply
+ * @returns The generation, or undefined when the reply is malformed
+ *
+ * @example
+ * ```ts
+ * parseGenerationReply({ tokens: [1], load: 2, first: 3, rate: 4 })?.tokens // [1]
+ * ```
+ */
+export function parseGenerationReply(value: unknown): PageGeneration | undefined {
+	if (
+		!isRecord(value) ||
+		!isArray(value.tokens) ||
+		!value.tokens.every(isNumber) ||
+		!isNumber(value.load) ||
+		!isNumber(value.first) ||
+		!isNumber(value.rate)
+	) {
+		return undefined
+	}
+	const adapter = parsePageAdapter(value.adapter)
+	return {
+		tokens: value.tokens.filter(isNumber),
+		load: value.load,
+		first: value.first,
+		rate: value.rate,
+		...(adapter === undefined ? {} : { adapter }),
+	}
+}
+
+/**
+ * Parses a page greedy reading: per prompt, the graphics half's tokens and the CPU half's tokens and
+ * margins.
+ *
+ * @param value - The page's reply
+ * @returns The readings and the adapter, or undefined when the reply or any reading is malformed
+ *
+ * @example
+ * ```ts
+ * parseGreedyReply({ readings: [{ graphics: [1], cpu: [1], margins: [2] }] })?.readings.length // 1
+ * ```
+ */
+export function parseGreedyReply(
+	value: unknown,
+): { readonly readings: readonly PageGreedy[]; readonly adapter?: PageAdapter } | undefined {
+	if (!isRecord(value) || !isArray(value.readings)) return undefined
+	const listed = value.readings
+	const adapter = parsePageAdapter(value.adapter)
+	const readings = listed.flatMap((entry) =>
+		isRecord(entry) &&
+		isArray(entry.graphics) &&
+		entry.graphics.every(isNumber) &&
+		isArray(entry.cpu) &&
+		entry.cpu.every(isNumber) &&
+		isArray(entry.margins) &&
+		entry.margins.every(isNumber)
+			? [
+					{
+						graphics: entry.graphics.filter(isNumber),
+						cpu: entry.cpu.filter(isNumber),
+						margins: entry.margins.filter(isNumber),
+					},
+				]
+			: [],
+	)
+	return readings.length === listed.length
+		? { readings, ...(adapter === undefined ? {} : { adapter }) }
+		: undefined
+}
+
+/**
+ * Finds the first position where a CPU greedy reply is not decisive: its top two logits under
+ * `margin` apart. A reply decisive at every position returns its length.
+ *
+ * @param margins - The CPU reply's top-two gap at each position, in nats
+ * @param margin - The decisive margin, in nats
+ * @returns The position
+ *
+ * @example
+ * ```ts
+ * findUndecided([2, 1.5, 0.4, 3], 1) // 2
+ * ```
+ */
+export function findUndecided(margins: readonly number[], margin: number): number {
+	const index = margins.findIndex((gap) => !(gap >= margin))
+	return index === -1 ? margins.length : index
+}
