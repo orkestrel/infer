@@ -20676,29 +20676,36 @@ export function computeRowPasses(
 			),
 		)
 	}
-	if (to === from) return Object.freeze([])
-	const end = Math.min(to, from + Math.max(1, Math.round((chunk * taper) / (taper + from))))
-	return Object.freeze([
-		Object.freeze([from, end] as const),
-		...computeRowPasses(end, to, chunk, taper),
-	])
+	// Each pass starts where the one before it ends, so the walk reads the pass before it; at most
+	// `to - from` passes run, one row each at the least.
+	const passes: Array<readonly [start: number, end: number]> = []
+	for (const _ of Array.from({ length: to - from })) {
+		const start = passes.at(-1)?.[1] ?? from
+		if (start >= to) break
+		const rows = Math.max(1, Math.round((chunk * taper) / (taper + start)))
+		passes.push(Object.freeze([start, Math.min(to, start + rows)] as const))
+	}
+	return Object.freeze(passes)
 }
 
 /**
- * Computes how many passes each submission of one pass of rows holds: at most `chunk` row-blocks a
- * submission, the embedding rows' passes in the first.
+ * Computes how many passes each submission of one pass of rows holds: `max(1, floor(chunk / count))`
+ * blocks a submission, so at most `chunk` row-blocks for a pass of at most `chunk` rows, the
+ * embedding rows' passes in the first.
  *
  * @remarks
  * `spans` is a plan's `spans`: the embedding rows' pass count, then each block's. A pass of `count`
  * rows puts `max(1, floor(chunk / count))` consecutive blocks in each submission, so a one-row step
  * keeps every block of a base of up to `chunk` blocks in one submission, and a pass of `chunk` rows
- * submits one block at a time. The counts sum to the passes `spans` counts, and spans with no block
- * take one submission. Thrown with the `ARGUMENT` code when `count` or `chunk` is no positive
- * integer, or when `spans` is empty or holds a count that is no non-negative integer.
+ * submits one block at a time. A pass of more than `chunk` rows, such as a long `embed`, also submits
+ * one block at a time, so each of its submissions holds more than `chunk` row-blocks. The counts sum
+ * to the passes `spans` counts, and spans with no block take one submission. Thrown with the
+ * `ARGUMENT` code when `count` or `chunk` is no positive integer, or when `spans` is empty or holds a
+ * count that is no non-negative integer.
  *
  * @param spans - The embedding rows' pass count, then each block's
  * @param count - The number of rows the pass runs
- * @param chunk - The most row-blocks one submission holds
+ * @param chunk - The most row-blocks one submission holds for a pass of at most `chunk` rows
  * @returns Each submission's pass count, in order
  *
  * @example

@@ -1,5 +1,6 @@
 import type { DeviceLimits, ForwardOptions, PassDispatch } from '@src/core'
 import type { PassCase } from './setup.js'
+import type { RecorderInterface } from '@orkestrel/test'
 import { computeMemoryLayout, KernelForward, resolvePassShader } from '@src/core'
 import {
 	buildPassUniforms,
@@ -9,7 +10,7 @@ import {
 	PASS_USAGE,
 	readDeviceLimits,
 } from '@src/browser'
-import { requireValue } from '@orkestrel/test'
+import { createRecorder, requireValue } from '@orkestrel/test'
 import {
 	buildTinyBase,
 	buildTinyHybridBase,
@@ -52,6 +53,73 @@ export async function openPassDevice(): Promise<PassDevice> {
 		architecture: adapter.info.architecture,
 		limits: readDeviceLimits(device.limits),
 	}
+}
+
+/**
+ * Describes what `recordDevice` records of a device: each queue submission, each error scope pushed
+ * and popped, and each buffer created, in call order.
+ */
+export interface DeviceRecord {
+	readonly submits: RecorderInterface<readonly [buffers: Iterable<GPUCommandBuffer>]>
+	readonly pushes: RecorderInterface<readonly [filter: GPUErrorFilter]>
+	readonly pops: RecorderInterface<readonly []>
+	readonly buffers: RecorderInterface<readonly [buffer: GPUBuffer]>
+}
+
+/**
+ * Installs pass-through recorders over a device's queue submission, its error scope push and pop,
+ * and its buffer creation: each call reaches the device's own method with its own arguments and
+ * returns that method's result, and the record keeps the call.
+ *
+ * @remarks
+ * The recorders sit as own properties of the device and its queue, which shadow the prototype's
+ * methods for this device alone and leave every other device and every runner global as it was.
+ * Install it after the code under test creates what it must not record.
+ *
+ * @param device - The device to record, which the case owns
+ * @returns The record, its recorders empty until the next call
+ */
+export function recordDevice(device: GPUDevice): DeviceRecord {
+	const record: DeviceRecord = {
+		submits: createRecorder<readonly [buffers: Iterable<GPUCommandBuffer>]>(),
+		pushes: createRecorder<readonly [filter: GPUErrorFilter]>(),
+		pops: createRecorder<readonly []>(),
+		buffers: createRecorder<readonly [buffer: GPUBuffer]>(),
+	}
+	const submit = device.queue.submit.bind(device.queue)
+	const push = device.pushErrorScope.bind(device)
+	const pop = device.popErrorScope.bind(device)
+	const create = device.createBuffer.bind(device)
+	Object.defineProperty(device.queue, 'submit', {
+		configurable: true,
+		value: (buffers: Iterable<GPUCommandBuffer>) => {
+			record.submits.handler(buffers)
+			submit(buffers)
+		},
+	})
+	Object.defineProperty(device, 'pushErrorScope', {
+		configurable: true,
+		value: (filter: GPUErrorFilter) => {
+			record.pushes.handler(filter)
+			push(filter)
+		},
+	})
+	Object.defineProperty(device, 'popErrorScope', {
+		configurable: true,
+		value: () => {
+			record.pops.handler()
+			return pop()
+		},
+	})
+	Object.defineProperty(device, 'createBuffer', {
+		configurable: true,
+		value: (descriptor: GPUBufferDescriptor) => {
+			const buffer = create(descriptor)
+			record.buffers.handler(buffer)
+			return buffer
+		},
+	})
+	return record
 }
 
 /**

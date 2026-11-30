@@ -1,7 +1,7 @@
 import type { ImageEmbedding } from '@src/core'
 import { createRecorder } from '@orkestrel/test'
 import { Backbone, checkSignal, isLearnError } from '@src/core'
-import { createGraphicsForward, FORWARD_CHUNK, GraphicsForward } from '@src/browser'
+import { createGraphicsForward, FORWARD_CHUNK, GraphicsForward, PASS_USAGE } from '@src/browser'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildTinyBase,
@@ -17,6 +17,7 @@ import {
 	FORWARD_CASES,
 	FORWARD_PREDICT_CASES,
 	openPassDevice,
+	recordDevice,
 } from '../../../setupBrowser.js'
 
 // Every case runs on this page's default WebGPU adapter, against the strict CPU forward on the same
@@ -198,15 +199,7 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 			const { device } = await openPassDevice()
 			const forward = new GraphicsForward(device, { ...options, chunk })
 			onTestFinished(() => forward.destroy())
-			const submits = createRecorder<readonly []>()
-			const submit = device.queue.submit.bind(device.queue)
-			Object.defineProperty(device.queue, 'submit', {
-				configurable: true,
-				value: (buffers: Iterable<GPUCommandBuffer>) => {
-					submits.handler()
-					submit(buffers)
-				},
-			})
+			const { submits } = recordDevice(device)
 			await forward.predict({ sequence: ROWS, past: 0, check: () => undefined })
 			expect(submits.count).toBe(prompt)
 			await forward.predict({ sequence: ROWS, past: ROWS.length - 1, check: () => undefined })
@@ -234,15 +227,7 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		const { device } = await openPassDevice()
 		const forward = new GraphicsForward(device, { ...options, chunk: 6, taper: 6 })
 		onTestFinished(() => forward.destroy())
-		const submits = createRecorder<readonly []>()
-		const submit = device.queue.submit.bind(device.queue)
-		Object.defineProperty(device.queue, 'submit', {
-			configurable: true,
-			value: (buffers: Iterable<GPUCommandBuffer>) => {
-				submits.handler()
-				submit(buffers)
-			},
-		})
+		const { submits } = recordDevice(device)
 		await forward.predict({ sequence: ROWS, past: 0, check: () => undefined })
 		expect(submits.count).toBe(7)
 		await forward.predict({ sequence: ROWS, past: ROWS.length - 1, check: () => undefined })
@@ -318,15 +303,7 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 			const { device } = await openPassDevice()
 			const forward = new GraphicsForward(device, { ...options, chunk: 4 })
 			onTestFinished(() => forward.destroy())
-			const submits = createRecorder<readonly []>()
-			const submit = device.queue.submit.bind(device.queue)
-			Object.defineProperty(device.queue, 'submit', {
-				configurable: true,
-				value: (buffers: Iterable<GPUCommandBuffer>) => {
-					submits.handler()
-					submit(buffers)
-				},
-			})
+			const { submits, pushes, pops, buffers } = recordDevice(device)
 			const stop = new AbortController()
 			await expect(
 				forward.predict({
@@ -339,6 +316,28 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 				}),
 			).rejects.toMatchObject({ code: 'ABORT' })
 			expect(submits.count).toBe(options.context.architecture.layers)
+			// The command opened two error scopes and closed both, and created a uniform buffer for each
+			// of its three passes of rows and one staging buffer.
+			expect([pushes.count, pops.count]).toStrictEqual([2, 2])
+			const created = buffers.calls.map(([buffer]) => buffer)
+			expect(created).toHaveLength(4)
+			// A write to a destroyed buffer is a validation error, and to a live one is none.
+			const live = device.createBuffer({ size: 16, usage: PASS_USAGE.destination })
+			onTestFinished(() => live.destroy())
+			const writes = await Promise.all(
+				[...created, live].map(async (buffer) => {
+					device.pushErrorScope('validation')
+					device.queue.writeBuffer(buffer, 0, new Uint32Array(4))
+					return device.popErrorScope()
+				}),
+			)
+			expect(writes.map((error) => error === null)).toStrictEqual([
+				false,
+				false,
+				false,
+				false,
+				true,
+			])
 			const check = checkPassOutput(
 				kase,
 				await forward.predict({ sequence: ROWS, past: 0, check: () => undefined }),
@@ -383,13 +382,47 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		const refusal = await forward
 			.predict({ sequence: PASS_BLOCK_TOKENS, past: 0, check: () => device.destroy() })
 			.catch((caught: unknown) => caught)
+		const lost = await device.lost
 		expect(isLearnError(refusal)).toBe(true)
 		expect(refusal).toMatchObject({
 			code: 'DEVICE',
-			message: expect.stringContaining("the device was lost with the reason 'destroyed'"),
-			context: { lost: { reason: 'destroyed' } },
+			message: expect.stringContaining(
+				`the device was lost with the reason 'destroyed': ${JSON.stringify(lost.message)}`,
+			),
+			context: { lost: { reason: 'destroyed', message: lost.message } },
 		})
 	})
+
+	it(
+		'refuses with DEVICE and no loss when a call inside its open error scopes is invalid, and settles',
+		{ timeout: 30_000 },
+		async () => {
+			const options = await createBackboneOptions(buildTinyBase(), 12)
+			await options.executor.destroy()
+			const { device } = await openPassDevice()
+			const forward = new GraphicsForward(device, { ...options, chunk: 4 })
+			onTestFinished(() => forward.destroy())
+			const checks = createRecorder<readonly []>()
+			// The second check runs between passes, inside the forward's error scopes: a buffer that maps
+			// and binds as a uniform is invalid there.
+			const refusal = await forward
+				.predict({
+					sequence: ROWS,
+					past: 0,
+					check: () => {
+						checks.handler()
+						if (checks.count === 2) {
+							device.createBuffer({ size: 16, usage: PASS_USAGE.read | PASS_USAGE.uniform })
+						}
+					},
+				})
+				.catch((caught: unknown) => caught)
+			expect(isLearnError(refusal)).toBe(true)
+			expect(refusal).toMatchObject({ code: 'DEVICE', context: { passes: expect.any(Number) } })
+			expect(refusal).not.toHaveProperty('context.lost')
+			expect(refusal).not.toHaveProperty('message', expect.stringContaining('the device was lost'))
+		},
+	)
 
 	it('refuses a taper that is no positive integer with ARGUMENT', async () => {
 		const options = await createBackboneOptions(buildTinyBase(), 12)

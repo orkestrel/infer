@@ -11042,6 +11042,14 @@ describe('computeRowPasses', () => {
 		])
 	})
 
+	it('returns every one-row pass of a long prompt at chunk 1 and taper 1, past any call depth', () => {
+		const passes = computeRowPasses(0, 200_000, 1, 1)
+		expect(passes).toHaveLength(200_000)
+		expect(passes[0]).toStrictEqual([0, 1])
+		expect(passes.at(-1)).toStrictEqual([199_999, 200_000])
+		expect(passes.every(([start, end], index) => start === index && end === index + 1)).toBe(true)
+	})
+
 	it('runs one pass with a taper when chunk rows from row 0 hold every row', () => {
 		expect(computeRowPasses(0, 303, 320, 1280)).toStrictEqual([[0, 303]])
 	})

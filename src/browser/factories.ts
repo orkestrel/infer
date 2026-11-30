@@ -69,8 +69,8 @@ export function createWebThreadHost(options?: ThreadHostOptions): ThreadHostInte
  * the limits, the chunk, and the taper bound.
  *
  * @param options - The context and weights the forward runs over, the adapter request, the device
- * limits, the most rows one pass runs, and the row at which a pass runs half of them. Default chunk:
- * `FORWARD_CHUNK`; default taper: `FORWARD_TAPER`
+ * limits, the most rows one pass of a `predict` runs, and the row at which such a pass runs half of
+ * them. Default chunk: `FORWARD_CHUNK`; default taper: `FORWARD_TAPER`
  * @param signal - Cancels the creation
  * @returns The forward, which owns its device
  *

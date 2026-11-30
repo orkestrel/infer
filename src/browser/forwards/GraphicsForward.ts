@@ -47,8 +47,9 @@ import {
  * most the options' `chunk` rows, shorter as the cache grows by the options' `taper`, as
  * `computeRowPasses` splits them, each through every block before the next starts, and an `embed`
  * runs its rows in one pass. Each pass writes its rows' token ids and submits its planned passes in
- * the groups `computePassSubmissions` makes, at most `chunk` row-blocks a submission; the embedding
- * rows ride in a pass's first submission, and the readout and its copy into a mapped buffer in the
+ * the groups `computePassSubmissions` makes, at most `chunk` row-blocks a submission for a pass of at
+ * most `chunk` rows, and one block a submission for a longer `embed`; the embedding rows ride in a
+ * pass's first submission, and the readout and its copy into a mapped buffer in the
  * command's last, which the command reads back once. `embed` stops after `depth` blocks and pools
  * the final-normalized rows through a `pool` pass. `predict` final-normalizes the last row and
  * multiplies it by the tied embedding. The device decodes each block and multiplies by unrounded
@@ -61,9 +62,11 @@ import {
  * device has finished the pass before, and after it reads back: an abort rejects at the next pass or
  * after the readback ends. A device that reports a validation or an out-of-memory error, or a
  * readback the device cannot map, rejects the command with the `DEVICE` code, whose message and
- * `context` name the device's loss when the device was lost. The forward trusts its commands as the
- * backbone admits them and runs one at a time, as the backbone sends them. It owns `device`, which
- * `destroy` destroys with both buffers; every later command rejects with the `DESTROYED` code. The
+ * `context` name the device's loss when the device was lost. It reads the loss one host task after
+ * the readback fails, so a loss the device reports after that task, as a loss from the graphics
+ * process can be, leaves the refusal without it: a recorded limit. The forward trusts its commands
+ * as the backbone admits them and runs one at a time, as the backbone sends them. It owns `device`,
+ * which `destroy` destroys with both buffers; every later command rejects with the `DESTROYED` code. The
  * constructor writes the weights to the device without awaiting it; `createGraphicsForward` awaits
  * that write and refuses a device that reports an error.
  *

@@ -2,6 +2,7 @@ import type { PassCase } from './setup.js'
 import type { PassDevice } from './setupBrowser.js'
 import { requireValue } from '@orkestrel/test'
 import { readArchitecture, readGGUFHeader } from '@src/core'
+import { PASS_USAGE } from '@src/browser'
 import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildPassKernelCase,
@@ -22,6 +23,7 @@ import {
 	FORWARD_PREDICT_CASES,
 	openPassDevice,
 	readPassPipeline,
+	recordDevice,
 	runPassCase,
 } from './setupBrowser.js'
 
@@ -38,6 +40,38 @@ describe('openPassDevice', () => {
 			adapter.info.vendor,
 			adapter.info.architecture,
 		])
+	})
+})
+
+describe('recordDevice', () => {
+	it('records each submission, scope push and pop, and buffer while each call reaches the device', async () => {
+		const { device } = await openPassDevice()
+		onTestFinished(() => device.destroy())
+		const record = recordDevice(device)
+		device.pushErrorScope('validation')
+		const buffer = device.createBuffer({
+			size: 16,
+			usage: PASS_USAGE.read | PASS_USAGE.destination,
+		})
+		device.queue.writeBuffer(buffer, 0, Uint32Array.of(7, 8, 9, 10))
+		device.queue.submit([device.createCommandEncoder().finish()])
+		expect(await device.popErrorScope()).toBeNull()
+		await buffer.mapAsync(PASS_USAGE.map)
+		expect(Array.from(new Uint32Array(buffer.getMappedRange()))).toStrictEqual([7, 8, 9, 10])
+		expect([record.submits.count, record.pushes.count, record.pops.count]).toStrictEqual([1, 1, 1])
+		expect(record.pushes.calls).toStrictEqual([['validation']])
+		expect(record.buffers.calls[0]?.[0]).toBe(buffer)
+	})
+
+	it("returns a scope's error through its recorded pop", async () => {
+		const { device } = await openPassDevice()
+		onTestFinished(() => device.destroy())
+		const record = recordDevice(device)
+		device.pushErrorScope('validation')
+		// A buffer that maps and binds as a uniform is invalid.
+		device.createBuffer({ size: 16, usage: PASS_USAGE.read | PASS_USAGE.uniform })
+		expect(await device.popErrorScope()).toBeInstanceOf(GPUValidationError)
+		expect(record.pops.count).toBe(1)
 	})
 })
 
