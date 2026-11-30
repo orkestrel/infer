@@ -297,6 +297,78 @@ describe('KernelForward', () => {
 		expect(readings).toStrictEqual([true, false])
 	})
 
+	it("reuses one set of arrays for every round's delta state, and the later round still restores to the bits of a cold forward", async () => {
+		const prompt = [72, 101, 108, 108]
+		const kept = [...prompt, 9, 7]
+		const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+		onTestFinished(() => options.executor.destroy())
+		const forward = new KernelForward(options)
+		const first = await forward.verify({
+			sequence: [72, 101, 108, 111, 32],
+			past: 0,
+			count: 2,
+			check: () => undefined,
+		})
+		const second = await forward.verify({
+			sequence: [...prompt, 9, 10],
+			past: 0,
+			count: 2,
+			check: () => undefined,
+		})
+		const one = requireValue(first.state, 'the first round')
+		const two = requireValue(second.state, 'the second round')
+		expect([one.past, two.past]).toStrictEqual([3, 4])
+		// The tiny hybrid base runs 3 delta blocks, each with one window and one set of matrices.
+		expect(two.windows.map((copy, index) => copy === one.windows[index])).toStrictEqual([
+			true,
+			true,
+			true,
+		])
+		expect(two.matrices.map((copy, index) => copy === one.matrices[index])).toStrictEqual([
+			true,
+			true,
+			true,
+		])
+		await forward.restore({ state: two, count: 1 })
+		const logits = await forward.predict({ sequence: kept, past: 5, check: () => undefined })
+		expect(matchesBits(logits, await predictCold(HYBRID, kept, TINY_HYBRID_LIMIT))).toBe(true)
+	})
+
+	it("copies a round's delta state into fresh arrays after a transfer detached the reused ones, and restores it to the bits of a cold forward", async () => {
+		const prompt = [72, 101, 108, 108]
+		const kept = [...prompt, 9, 7]
+		const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+		onTestFinished(() => options.executor.destroy())
+		const forward = new KernelForward(options)
+		const first = await forward.verify({
+			sequence: [72, 101, 108, 111, 32],
+			past: 0,
+			count: 2,
+			check: () => undefined,
+		})
+		const reused = requireValue(first.state, 'the first round')
+		const all = [...reused.windows, ...reused.matrices]
+		const buffers = all.map((copy) => copy.buffer).filter((buffer) => buffer instanceof ArrayBuffer)
+		// The tiny hybrid base runs 3 delta blocks, each with one window and one set of matrices.
+		expect(buffers).toHaveLength(6)
+		// A worker's reply transfers a round's arrays this way, which detaches them where they were.
+		const moved = structuredClone(all, { transfer: buffers })
+		expect(all.map((copy) => copy.length)).toStrictEqual([0, 0, 0, 0, 0, 0])
+		const second = await forward.verify({
+			sequence: [...prompt, 9, 10],
+			past: 0,
+			count: 2,
+			check: () => undefined,
+		})
+		const state = requireValue(second.state, 'the second round')
+		expect([...state.windows, ...state.matrices].map((copy) => copy.length)).toStrictEqual(
+			moved.map((copy) => copy.length),
+		)
+		await forward.restore({ state, count: 1 })
+		const logits = await forward.predict({ sequence: kept, past: 5, check: () => undefined })
+		expect(matchesBits(logits, await predictCold(HYBRID, kept, TINY_HYBRID_LIMIT))).toBe(true)
+	})
+
 	it('copies no delta state from a round from row 0, whose forward clears every block, and still copies one past row 0', async () => {
 		const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
 		onTestFinished(() => options.executor.destroy())

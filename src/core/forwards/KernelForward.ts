@@ -3,6 +3,8 @@ import type {
 	BlockLayout,
 	BlockMixer,
 	CacheState,
+	DeltaCache,
+	DeltaState,
 	EmbedCommand,
 	ExecutorContext,
 	ExecutorInterface,
@@ -69,11 +71,14 @@ import { DeltaMixer } from '../mixers/DeltaMixer.js'
  * them, copies the delta blocks' states on a base with delta blocks when those rows hold at least
  * one, since a round from row 0 clears every block and copies none, then runs the last `count` in
  * one forward that keeps their projection rows, and writes each one's final-normalized state and its
- * logits into the `RoundLayout` region after the weights. `prefill` runs rows `past` onward as
- * `predict` runs them, then copies each row's final-normalized state out of the normed rows and
- * projects the last row as `predict` does. `restore` writes a round's copy back and reruns every
- * block's state over the kept rows it names. `save` copies each attention block's first `rows` key
- * and value rows, and every delta block's window and matrices, out of the kernel memory, and `load`
+ * logits into the `RoundLayout` region after the weights. The copy goes into one set of arrays the
+ * forward allocates at construction and every round reuses, so a round's `state` holds until the
+ * next round; after a transfer detaches those arrays, each round copies into fresh ones. `prefill`
+ * runs rows `past` onward as `predict` runs them, then copies each row's final-normalized state out
+ * of the normed rows and projects the last row as `predict` does. `restore` writes a round's copy
+ * back and reruns every block's state over the kept rows it names. `save` copies each attention
+ * block's first `rows` key and value rows, and every delta block's window and matrices, out of the
+ * kernel memory into fresh arrays, and `load`
  * writes such a copy back, so the blocks hold what they held at the `save`. `shift`, on a base of
  * attention blocks alone, moves each attention block's key and value rows after the dropped run down
  * over it and turns each moved key back by the dropped count: each rotary pair turns by the angle
@@ -115,6 +120,7 @@ export class KernelForward implements ForwardInterface {
 	readonly #chunk: number | undefined
 	readonly #rotary: Float64Array
 	readonly #axes: readonly number[]
+	readonly #copies: DeltaState | undefined
 	#destroyed = false
 
 	/**
@@ -148,6 +154,9 @@ export class KernelForward implements ForwardInterface {
 				: []),
 		])
 		this.#view = new Float32Array(context.memory.buffer)
+		this.#copies = mixers.has('delta')
+			? copyDeltaState(context.memory, context.architecture, this.#layout, 0)
+			: undefined
 	}
 
 	/**
@@ -180,7 +189,8 @@ export class KernelForward implements ForwardInterface {
 	 * Runs a verification round over a sequence's last `count` rows.
 	 *
 	 * @param command - The sequence, the rows its caches hold, the rows to check, and the stop check
-	 * @returns Each checked row's final state and logits, and the delta state before them
+	 * @returns Each checked row's final state and logits, and the delta state before them, in arrays
+	 * the next round reuses
 	 *
 	 * @example
 	 * ```ts
@@ -191,15 +201,14 @@ export class KernelForward implements ForwardInterface {
 	async verify(command: RoundCommand): Promise<RoundResult> {
 		checkDestroyed(this.#destroyed, 'The forward')
 		const { sequence, past, count, check } = command
-		const { architecture, memory } = this.#context
+		const { architecture } = this.#context
 		const rows = countSequenceRows(sequence)
 		const mark = rows - count
 		if (past < mark) await this.#forward(sequence, past, mark, check, false)
 		const hybrid = this.#mixers.has('delta')
 		// A round from row 0 clears every block before its forward, so the blocks hold another
 		// sequence's state there: it copies none, and a later rewind into it runs cold.
-		const state =
-			hybrid && mark > 0 ? copyDeltaState(memory, architecture, this.#layout, mark) : undefined
+		const state = hybrid && mark > 0 ? this.#save(mark) : undefined
 		await this.#pass(sequence, mark, rows, architecture.layers, check, hybrid)
 		return { ...this.#gather(count), ...(state === undefined ? {} : { state }) }
 	}
@@ -347,6 +356,35 @@ export class KernelForward implements ForwardInterface {
 	// Lists the attention blocks' caches, in layer order.
 	#attention(): readonly AttentionCache[] {
 		return this.#layout.blocks.flatMap((block) => (block.mixer === 'attention' ? [block] : []))
+	}
+
+	// Lists the delta blocks' caches, in layer order.
+	#delta(): readonly DeltaCache[] {
+		return this.#layout.blocks.flatMap((block) => (block.mixer === 'delta' ? [block] : []))
+	}
+
+	// Copies every delta block's window and matrices into the arrays the forward keeps for its rounds,
+	// or into fresh arrays once a transfer has detached those, and names the rows the blocks have read.
+	#save(past: number): DeltaState {
+		const { architecture, memory } = this.#context
+		const copies = this.#copies
+		if (
+			copies === undefined ||
+			[...copies.windows, ...copies.matrices].some((copy) => copy.length === 0)
+		) {
+			return copyDeltaState(memory, architecture, this.#layout, past)
+		}
+		const view = this.#view
+		const blocks = this.#delta()
+		for (const [index, copy] of copies.windows.entries()) {
+			const start = blocks[index]?.window ?? 0
+			copy.set(view.subarray(start, start + copy.length))
+		}
+		for (const [index, copy] of copies.matrices.entries()) {
+			const start = blocks[index]?.matrix ?? 0
+			copy.set(view.subarray(start, start + copy.length))
+		}
+		return { past, windows: copies.windows, matrices: copies.matrices }
 	}
 
 	// Runs rows `from` to before `to` of a sequence through every block in passes of at most the

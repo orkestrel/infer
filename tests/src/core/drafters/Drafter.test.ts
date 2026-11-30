@@ -139,6 +139,39 @@ describe('Drafter', () => {
 		])
 	})
 
+	it('trusts a state array it was fed and forwards only the new row after that array changed in place, and forwards from the row whose new array holds other bytes', async () => {
+		const draft = requireValue(held.draft, 'the draft file')
+		const backbone = await createBackbone(new MemorySource(requireValue(held.base, 'the base')), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: TINY_HYBRID_LIMIT,
+		})
+		onTestFinished(() => backbone.destroy())
+		const recording = createRecordingExecutor(new SerialExecutor())
+		const drafter = await createDrafter(new MemorySource(draft), {
+			backbone,
+			executor: recording.executor,
+			count: 1,
+		})
+		onTestFinished(() => drafter.destroy())
+		const states = buildDrafterStates(TOKENS.length, TINY_HYBRID_ARCHITECTURE.dimension, 4)
+		const longer = [...TOKENS, 9]
+		await drafter.propose(TOKENS, states.slice(0, -1))
+		// Row 3 pairs its token with the third state, which changes in place.
+		requireValue(states[2], 'the third state').fill(0.25)
+		const trusted = recording.multiplies.count
+		await drafter.propose(longer, states)
+		// Row 5 pairs its token with the fifth state, which comes in a new array of other bytes.
+		const fifth = requireValue(states[4], 'the fifth state')
+		const changed = [...states.slice(0, 4), fifth.map((value) => value + 1), ...states.slice(5)]
+		const read = recording.multiplies.count
+		await drafter.propose(longer, changed)
+		// The first multiply of a forward is the joining matrix over every row it runs.
+		expect(
+			[trusted, read].map((index) => recording.multiplies.calls[index]?.[0].count),
+		).toStrictEqual([1, longer.length - 5])
+	})
+
 	it('refuses tokens and states it cannot read with ARGUMENT, naming each count', async () => {
 		const draft = requireValue(held.draft, 'the draft file')
 		const backbone = await createBackbone(new MemorySource(requireValue(held.base, 'the base')), {

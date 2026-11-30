@@ -2797,7 +2797,8 @@ export interface RoundCommand extends PredictCommand {
  * `states` and `logits` are as `ForwardResult` holds them. `state` holds every delta block's window
  * and matrices after the rows before the checked ones, which a later `restore` writes back; it is
  * absent on a base of attention blocks alone, whose caches need no copy, and after a round from row
- * 0, which a later rewind runs cold.
+ * 0, which a later rewind runs cold. A forward can reuse `state`'s arrays at its next round, as the
+ * default `KernelForward` does, so `state` holds until that round.
  *
  * @example
  * ```ts
@@ -3333,7 +3334,10 @@ export interface DeviceChoiceResult {
  * one attention block with a cache of its own, in a memory of its own. Its row `p` pairs the target's
  * token at position `p` with the target's final state at position `p − 1`, and row 0 with a state of
  * zeros, as llama.cpp's draft context catches up. `propose` keeps the leading rows its cache holds
- * whose token and state equal what it last fed, short of the last token, and feeds the rest through the embedding's and the state's normalizations, the joining matrix, the block, the
+ * whose token and state equal what it last fed, short of the last token, and can trust a state
+ * array it was fed before to hold the bytes it held then, so a changed state comes in a new array.
+ * It feeds the rest through the embedding's and the state's normalizations, the joining matrix, the
+ * block, the
  * shared normalization, and the embedding's logits. It then takes its own top token `count` times,
  * the lowest id among equal logits, each step feeding the token it took with its own state at the
  * next row, and resolves those tokens, as llama.cpp's greedy draft does. Calls run one at a time, in

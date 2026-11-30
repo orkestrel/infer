@@ -45,14 +45,17 @@ import { AttentionMixer } from '../mixers/AttentionMixer.js'
  * is the proposal. The executor runs the projections, the attention pass, and the gate; the calling
  * thread runs the rest in double precision, storing each element in single precision.
  *
- * The drafter keeps the tokens and a copy of the target's states its cache rows hold. A `propose`
- * keeps the leading rows whose token and state bytes equal what it was fed, as
- * `computeDrafterPrefix` counts them, short of the last token, and forwards the rest, each row pairing a token with the target's state at the row before it and row 0
- * with zeros. The list is shortened before the forward and set to the tokens after it, so an abort
- * or a thread fault leaves it claiming only rows that hold its tokens. Each further proposal feeds the
- * one before it with the drafter's own state at the next row; those rows stay out of the list. Calls
- * run one at a time, in the order they arrive, and each checks its signal and `destroy` when its turn
- * comes and between steps.
+ * The drafter keeps the tokens its cache rows hold, a copy of the target's states there, and the
+ * state arrays it was fed. A `propose` keeps the leading rows whose token equals what it was fed and
+ * whose state is the very array it was fed there, reading none of that array's bytes, so it trusts
+ * an array it was fed to keep its bytes and a changed state must come in a new array; past those, it
+ * keeps the rows whose token and state bytes equal what it was fed, as `computeDrafterPrefix` counts
+ * them. It stops short of the last token and forwards the rest, each row pairing a token with the
+ * target's state at the row before it and row 0 with zeros. The lists are shortened before the
+ * forward and set to the call's after it, so an abort or a thread fault leaves them claiming only
+ * rows that hold its tokens. Each further proposal feeds the one before it with the drafter's own
+ * state at the next row; those rows stay out of the lists. Calls run one at a time, in the order they
+ * arrive, and each checks its signal and `destroy` when its turn comes and between steps.
  *
  * @example
  * ```ts
@@ -75,6 +78,7 @@ export class Drafter implements DrafterInterface {
 	readonly #forwards = new Set<Promise<unknown>>()
 	#cached: readonly number[] = []
 	#states: readonly Float32Array[] = []
+	#given: readonly Float32Array[] = []
 	#destroyed = false
 
 	/**
@@ -191,16 +195,32 @@ export class Drafter implements DrafterInterface {
 	): Promise<readonly number[]> {
 		await Promise.allSettled(prior)
 		this.#check(signal)
-		const shared = computeDrafterPrefix(tokens, states, this.#cached, this.#states)
+		const cached = this.#cached
+		const given = this.#given
+		// The leading rows fed the same token and the very state array as before; their bytes go unread.
+		const held = tokens.findIndex(
+			(token, row) => token !== cached[row] || (row > 0 && states[row - 1] !== given[row - 1]),
+		)
+		const from = Math.max(0, (held < 0 ? Math.min(tokens.length, cached.length) : held) - 1)
+		const shared =
+			from +
+			computeDrafterPrefix(
+				tokens.slice(from),
+				states.slice(from),
+				cached.slice(from),
+				this.#states.slice(from),
+			)
 		const past = Math.min(shared, tokens.length - 1)
 		const kept = this.#states.slice(0, Math.max(0, past - 1))
 		this.#cached = tokens.slice(0, past)
 		this.#states = kept
+		this.#given = states.slice(0, kept.length)
 		const zeros = new Float32Array(this.#context.architecture.dimension)
 		const fed = [zeros, ...states].slice(past)
 		const [token, state] = this.#forward(tokens.slice(past), fed, past)
 		this.#cached = tokens
 		this.#states = [...kept, ...states.slice(kept.length).map((row) => Float32Array.from(row))]
+		this.#given = states
 		return [token, ...(await this.#draft(token, state, tokens.length, this.#count - 1, signal))]
 	}
 
