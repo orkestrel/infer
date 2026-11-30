@@ -102,7 +102,7 @@
 		"@orkestrel/ollama": "^0.0.46",
 		"@orkestrel/probe": "^0.0.33",
 		"@orkestrel/process": "^0.0.23",
-		"@orkestrel/scaffold": "^0.0.147",
+		"@orkestrel/scaffold": "^0.0.148",
 		"@orkestrel/study": "^0.0.30",
 		"@orkestrel/test": "^0.0.45",
 		"@types/node": "^24.19.2",

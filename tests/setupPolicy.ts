@@ -966,7 +966,7 @@ export const POLICY_DIST_ROOT = 'dist'
  * authored Markdown and the suppression population.
  */
 export const POLICY_TEXT_GLOB: readonly string[] = Object.freeze([
-	'{.agents,.claude,.codex,.cursor}/**/*.{toml,yaml,yml,mdc,json}',
+	'{.agents,.claude,.codex,.cursor,.gemini}/**/*.{toml,yaml,yml,mdc,json}',
 	'*.json',
 	'.*.json',
 	'.gitattributes',
@@ -1047,7 +1047,7 @@ export const POLICY_TEXT_MARK = 0xfeff
  */
 export const POLICY_PORTABILITY_GLOB: readonly string[] = Object.freeze([
 	'{src,app,configs,tests,scripts,guides}/**/*',
-	'{.agents,.claude,.codex,.cursor,.github}/**/*',
+	'{.agents,.claude,.codex,.cursor,.gemini,.github}/**/*',
 	'*',
 	'.*',
 ])
@@ -6459,25 +6459,25 @@ export const TEXT_POLICY_CONTROLS: readonly PolicyControl[] = Object.freeze([
 		},
 		{
 			label: 'rejects a bell control character in a JSON file below an instruction folder',
-			membership: 'JSON files below .agents, .claude, .codex, and .cursor, C0 controls',
+			membership: 'JSON files below .agents, .claude, .codex, .cursor, and .gemini, C0 controls',
 			path: '.claude/settings.json',
 			content: '{\n\t"note": "a\u0007b"\n}\n',
 		},
 		{
 			label: 'rejects a bell control character in a TOML role file',
-			membership: 'TOML files below .agents, .claude, .codex, and .cursor, C0 controls',
+			membership: 'TOML files below .agents, .claude, .codex, .cursor, and .gemini, C0 controls',
 			path: '.codex/agents/sample.toml',
 			content: 'name = "sample"\nnote = "a\u0007b"\n',
 		},
 		{
 			label: 'rejects a bell control character in a skill metadata file',
-			membership: 'YAML files below .agents, .claude, .codex, and .cursor, C0 controls',
+			membership: 'YAML files below .agents, .claude, .codex, .cursor, and .gemini, C0 controls',
 			path: '.agents/skills/sample/agents/openai.yaml',
 			content: "interface:\n  display_name: 'a\u0007b'\n",
 		},
 		{
 			label: 'rejects a bell control character in a Cursor rule file',
-			membership: 'MDC files below .agents, .claude, .codex, and .cursor, C0 controls',
+			membership: 'MDC files below .agents, .claude, .codex, .cursor, and .gemini, C0 controls',
 			path: '.cursor/rules/sample.mdc',
 			content: '---\nalwaysApply: true\n---\na\u0007b\n',
 		},
