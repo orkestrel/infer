@@ -37,6 +37,17 @@ Every runtime row read a copy of the tag. The Orchestrator reproduced claims 1, 
   - **Claim 35's wording:** the decisive count also reads learn's tokenizer for the prompt; recorded only.
   - **A2 and A3, advisory:** quadratic cost over empty ancillary chunks, and a copy per deflate block; deferred, trigger: a PNG decode past one second in a reading.
 
+## The fix round, its re-audit, and the settling lane (2026-11-29)
+
+- **The fix round:** `s1-fix` (claims 1, 16, 18 with A1, 22, 36, 13, 14, 37, S1, the decoder edges, the `@throws`) folded as `7fd9570`; `s2-cpu-speed` brief 2 (claims 3, 5, S2) as `65fcef5`. Each code fix failed its mutation and passed restored.
+- **The re-audit, `s1-reaudit`:** part S (`reviewer`, Sonnet 5.5, over Opus's repairs: 3, 5, S2) and part O (`reviewer`, Opus 5.5, over Sonnet's: 1, 16, 18, 22, 36, the guide lines for 13, 14, and 37, S1, the `@throws`, the decoder edges) each read `VERDICT: PASS`; part G (`verifier`, Haiku 5.5) ran `studies` (154) and `src:browser` (292) on `main`. Their findings below the bar, F1 to F5 and O1 to O5, with the audit's `setupBrowser` proof, are unit `s1-refix`; F6 and F7 are recorded.
+- **The settling lane, `s1-audit-settle`** (`verifier`, Sonnet 5.5), on `main`:
+  - **11, 15, and 17: CONFIRMED.** All 45 files of the Ollama copy equal tag `v0.40.19`'s blobs (`8ae8acb8…`), the control matching 0 times. 11 and 17 stand on the lanes' readings; 15's Go hex float typed `number` is recorded as a limit.
+  - **43: witnessed by source and unit rows,** as ruled: `DefaultOptions()` sets `RepeatLastN: 64` (`api/types.go:1352`, equal at the tag).
+  - **34: CONFIRMED** on a dedicated daemon (`size_vram` 0, stopped after): Ollama reads the CgBI PNG and the restart JPEG as their original bytes on learn's decoding, each one-sample control differing. `s1-refix` promotes the two rows.
+  - **30, the Chromium half: CONFIRMED** on `main` (`3ab9f91`), the precondition that the files equal the tag replaced by `mutate.ts`'s exact-once match: the `Q6_K` scale index mutation (`+ quarter` to `+ (1 - quarter)`) fails both `Q6_K` cases at `tests/src/browser/kernels/integration.test.ts:138` and `:151`, the `Q4_K` cases passing, and all four pass restored.
+- **Step 1's audit closes** with every claim read: confirmed, corrected and re-audited, or ruled.
+
 ## Breaches recorded
 
 `s1-audit-opus` ran `python3 --version` while drafting, against `AGENTS.md`'s Python ban; several lanes read with shell commands while drafting against their briefs' no-process line; one ran a stray `sed -i` on `/dev/null`. None changed a file.
