@@ -267,6 +267,10 @@ gives its reason.
   - a per-device choice among compressed files: settled by this pass's per-format graphics reading.
     The consumer's policy stays outside learn.
 
+## Amendments
+
+**2026-11-30, before any reading: ticket 22's cap.** `s2-read-cases`' smoke ticket read the image row's 2 rounds in 126.4 s, about 51 s a round (two learn encodes of about 24.5 s and Ollama's request) after about 25 s of start and loads. So ticket 22's 6 rounds price at about 330 s. Ticket 22 runs as a long solo ticket with a cap of 450 s, as tickets 11 and 18 do; no threshold or outcome changes. Ticket 21 (claim 6's timing) prices at about 100 s and keeps the 290 s cap. The case titles of tickets 21 to 25 are those `research/step2-probes/s2-read-cases-outcomes.md` names.
+
 ## The report
 
 `tmp/units/s2-read-report.md` gives, per ticket: its journal, its exit, its seconds, the cases
