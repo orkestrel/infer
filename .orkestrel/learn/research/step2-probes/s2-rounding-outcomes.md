@@ -129,3 +129,38 @@ alone.
 A reading that resolves no scenario, lists no row, or reports a missing or non-finite number is
 refused, never read as zero or a pass. A ticket that passes its cap is split by its part's
 scenarios and rerun; the split is recorded and changes no outcome.
+
+## Amendment, 2026-11-30, before its ticket: the 4B miss under the AVX2 arm (Fable's next check)
+
+Added after readings 1 and 2 exist, at the Orchestrator's instruction, as a new reading; nothing
+above changes.
+
+**Question.** Does the AVX2 rounding turn the campaign's one decisive disagreement, `qwen4b-012`
+position 2 on Ollama's `qwen3.5:4b-q4_K_M` file (Ollama picks a newline at a 1.04-nat margin; learn
+picks Ollama's third choice, a space and backquote), to Ollama's newline?
+
+**Population.** `qwen4b-012` positions 0 to 3 of the committed replay `STUDY_QWEN4B_REPLAY`, the
+file at `tmp/ref/qwen35-4b/model.gguf`; the file's `Q8_0` matrices (the delta blocks' alpha and
+beta projections) are where the rounding reaches.
+
+**Instrument.** `mutate.ts --edits tmp/probes/s2-rounding/fourb.md -- <test:probe
+tmp/probes/s2-rounding/fourb.test.ts>`, the same four edits as `avx2.md`: the mutated run reads the
+AVX2 arm, the restored run learn's sealed arm, each strict on 15 Node workers at the `qwen4b`
+profile's limit, learn's top five and their log-probabilities at each position.
+
+**Controls:**
+
+- On one serial forward of the prompt's first 8 tokens, the mutated run's kernel bytes equal the
+  AVX2 copy (`avx2` 0) and differ from learn's sealed rounding (`original` above 0); the restored
+  run reads the reverse. Either failing voids the reading.
+- The restored run reproduces the recorded miss: position 2 picks the space and backquote, and
+  positions 0, 1, and 3 agree. A different restored reading voids the AVX2 reading.
+- `mutate.ts` proves the restored file's digest.
+
+| Outcome | Meaning |
+| --- | --- |
+| Position 2 turns to Ollama's newline under the AVX2 arm | The design's Rounding row is met (§ 5: the AVX2 arm turns a decisive position toward Ollama); it goes to the user as a design question, since adoption moves sealed digests |
+| Position 2 holds its pick under the AVX2 arm | The Deferred row closes on both triggers: the AVX2 rounding doesn't explain the one decisive disagreement, as it doesn't explain the near ties' remainder; learn's rounding stays sealed |
+| Position 0, 1, or 3 changes under the AVX2 arm | Reported beside the verdict; each position reads Ollama's forced prefix, so a change there is the rounding's own, not a consequence of position 2 |
+
+Learn's newline log-probability at position 2 is reported on both arms, as an observation.
