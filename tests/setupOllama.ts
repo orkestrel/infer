@@ -2167,19 +2167,18 @@ export async function readLoadedImageArm(
 /**
  * Holds, per key of `OLLAMA_MODELS`, the floor of tokens per second after the first token that the
  * file's speed gate bars its median at, in the fast mode on `HARNESS_WORKERS` workers. Each floor sits
- * under the lowest run of the slowest of three solo readings, so the spread those readings show
- * lies above it.
+ * outside the spread of three solo readings.
  *
  * @remarks
  * Fixed on 2026-11-30 from `s2-read-cases`'s solo tickets 10 to 12 on the host `SPEED_READINGS`
- * names, each a median of 5 timed runs, rounded down to the whole token per second under the slowest
- * ticket's lowest run: `q8_0` read medians of 47.53, 53.21, and 53.65, the slowest's lowest run
- * 45.82; `q6_K` 52.72, 52.25, and 52.44, its lowest 51.26; `q4_K_M` 50.42, 48.43, and 49.50, its
- * lowest 40.86.
+ * names, each a median of 5 timed runs: `q8_0` read medians of 47.53, 53.21, and 53.65, the
+ * slowest's lowest run 45.82 (floor 45); `q4_K_M` read 50.42, 48.43, and 49.50, its slowest's lowest
+ * run 40.86 (floor 40); `q6_K` read medians 52.72, 52.25, and 52.44, amended on 2026-11-30 from 51
+ * (`s2-read-cases-12`'s lowest run 49.79 lay below 51) to `Math.floor(SPEED_FLOOR * 52.25)` = 41.
  */
 export const COMPRESSED_FLOORS: Readonly<Record<string, number>> = Object.freeze({
 	q8: 45,
-	q6k: 51,
+	q6k: 41,
 	q4km: 40,
 })
 

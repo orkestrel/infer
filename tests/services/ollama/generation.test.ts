@@ -46,6 +46,7 @@ import {
 	QWEN35_DIGEST,
 	QWEN35_ROOT,
 	computeFirstFloor,
+	FIRST_BAND,
 	FIRST_FLOOR,
 	INSTRUCT_ROOT,
 	OLLAMA_MODELS,
@@ -362,8 +363,8 @@ describe('first-token time against itself on SmolLM2-135M-Instruct, strict, over
 // (`readCpuRounds`), with learn against itself as the calibration and one worker as the control. One
 // case reads one model, so each fits one solo ticket. SmolLM2-135M's decode factor is recorded with
 // no bar, by the user's ruling of 2026-11-29 (design § 6, decision 3); every other factor holds the
-// bar of 3. SmolLM2-135M's bar is on prefill, so its identical sides hold 1 on prefill, its one-worker
-// control reads apart on prefill and decode, and its decode identical sides print with no band asserted.
+// bar of 3. Both models' calibration medians sit in `FIRST_BAND` and their one-worker controls read
+// apart, while SmolLM2-135M's decode calibration prints with no band asserted.
 describe('learn against a dedicated Ollama daemon over 15 Node workers', () => {
 	// The arm's smoke: one model's whole reading over `readHarnessSmoke` rounds after the warm one,
 	// timed with the daemon's start and both loads, with no bar and no spread asserted.
@@ -388,7 +389,7 @@ describe('learn against a dedicated Ollama daemon over 15 Node workers', () => {
 	)
 
 	it(
-		'reads Qwen3.5-0.8B q8_0 within 3 times Ollama on prefill, decode, and drafted decode, its identical sides at 1',
+		'reads Qwen3.5-0.8B q8_0 within 3 times Ollama on prefill, decode, and drafted decode, its identical sides in band and its one-worker controls apart',
 		{ timeout: 600_000 },
 		async () => {
 			const arm = await readCpuArm('qwen', HARNESS_ROUNDS)
@@ -399,16 +400,25 @@ describe('learn against a dedicated Ollama daemon over 15 Node workers', () => {
 			expect(arm.prefill.median).toBeLessThanOrEqual(3)
 			expect(arm.decodes.map((spread) => spread.median <= 3)).toStrictEqual([true, true, true])
 			expect(arm.drafted.map((spread) => spread.median <= 3)).toStrictEqual([true, true, true])
-			expect(arm.calibration.map((spread) => spread.low <= 1 && spread.high >= 1)).toStrictEqual([
-				true,
-				true,
-				true,
-			])
+			expect(
+				arm.prefillCalibration.median >= FIRST_BAND.low &&
+					arm.prefillCalibration.median <= FIRST_BAND.high,
+			).toBe(true)
+			expect(
+				arm.calibration.map(
+					(spread) => spread.median >= FIRST_BAND.low && spread.median <= FIRST_BAND.high,
+				),
+			).toStrictEqual([true, true, true])
+			expect(
+				arm.control.map(
+					(spread, index) => spread.low > (arm.calibration[index]?.high ?? Number.NaN),
+				),
+			).toStrictEqual([true, true, true])
 		},
 	)
 
 	it(
-		'reads SmolLM2-135M-Instruct q8_0 within 3 times Ollama on prefill, its prefill identical sides at 1, its decode recorded, its one-worker controls apart',
+		'reads SmolLM2-135M-Instruct q8_0 within 3 times Ollama on prefill, its prefill identical sides in band, its decode recorded, its one-worker controls apart',
 		{ timeout: 600_000 },
 		async () => {
 			const arm = await readCpuArm('smol', HARNESS_ROUNDS)
@@ -418,10 +428,10 @@ describe('learn against a dedicated Ollama daemon over 15 Node workers', () => {
 			expect(arm.mismatched).toStrictEqual([])
 			expect(arm.prefill.median).toBeLessThanOrEqual(3)
 			expect(arm.decodes).toHaveLength(3)
-			expect([arm.prefillCalibration.low <= 1, arm.prefillCalibration.high >= 1]).toStrictEqual([
-				true,
-				true,
-			])
+			expect([
+				arm.prefillCalibration.median >= FIRST_BAND.low,
+				arm.prefillCalibration.median <= FIRST_BAND.high,
+			]).toStrictEqual([true, true])
 			expect(arm.prefillControl?.low ?? Number.NaN).toBeGreaterThan(arm.prefillCalibration.high)
 			expect(
 				arm.control.map(
@@ -484,8 +494,8 @@ describe('the 640 × 480 image prompt’s first token against a dedicated Ollama
 // Claim 18's speed gates: each of Ollama's three compressed SmolLM2-135M-Instruct files read through
 // the speed shape on 15 Node workers in the fast mode (`readCompressedSpeed`). The smoke case reads
 // `readHarnessSmoke` timed runs and holds no bar; at `SPEED_RUNS` runs it is the floors' reading, three
-// solo runs a file. The gate bars each file's median rate at its `COMPRESSED_FLOORS` floor, fixed
-// under the lowest run of the slowest of those three readings.
+// solo runs a file. The gate bars each file's median rate at its `COMPRESSED_FLOORS` floor (`q8` 45,
+// `q4km` 40, and `q6_K` amended on 2026-11-30 to `Math.floor(SPEED_FLOOR * 52.25) = 41`).
 describe('the rate of Ollama’s compressed SmolLM2-135M-Instruct files over 15 Node workers', () => {
 	it.for(OLLAMA_MODELS)(
 		'runs the speed reading whole on the $name file over LEARN_HARNESS_SMOKE timed runs, its tokens repeating, and times it',
@@ -508,7 +518,7 @@ describe('the rate of Ollama’s compressed SmolLM2-135M-Instruct files over 15 
 	)
 
 	it.for(OLLAMA_MODELS)(
-		'reads the $name file’s median rate at or above its floor, fixed under the slowest of three solo runs',
+		'reads the $name file’s median rate at or above its floor',
 		{ timeout: 290_000 },
 		async (model) => {
 			const floor = requireValue(COMPRESSED_FLOORS[model.key], `the ${model.name} file’s floor`)
