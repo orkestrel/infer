@@ -386,6 +386,77 @@ export function matchesStudyAgreementDecisive(entry: StudyAgreementEntry): boole
 }
 
 /**
+ * Checks whether Ollama prints a token's bytes as some text: whether they open with a complete UTF-8 character.
+ * @remarks
+ * Read from the recorded replays, not from Ollama's source: Ollama 0.40.16 reports each alternative
+ * by the text it prints, and its replays hold zero-byte alternatives beside non-ASCII text and two
+ * one-space alternatives at one position, where learn ranks tokens that end inside a character. A
+ * token whose bytes open inside or short of a character reads as printing no bytes.
+ * @param bytes - The token's bytes.
+ * @returns True if the bytes open with a complete UTF-8 character; false otherwise.
+ * @example matchesStudyAgreementPrinted([32, 195]) // true
+ */
+export function matchesStudyAgreementPrinted(bytes: ArrayLike<number>): boolean {
+	const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+	const held = Array.from(bytes)
+	return Array.from({ length: Math.min(4, held.length) }, (_, index) => index + 1).some(
+		(length) => attempt(() => decoder.decode(Uint8Array.from(held.slice(0, length)))).success,
+	)
+}
+
+/**
+ * Collects the ids Ollama prints with no bytes: each `control` token, and each token whose bytes open with no complete UTF-8 character.
+ * @param tokenizer - The base file's tokenizer.
+ * @param size - The vocabulary's size.
+ * @param controls - The ids whose `tokenizer.ggml.token_type` is `control`.
+ * @returns The ids.
+ * @example collectStudyAgreementSilent(tokenizer, 49152, new Set([2])).has(2) // true
+ */
+export function collectStudyAgreementSilent(
+	tokenizer: Pick<TokenizerInterface, 'bytes'>,
+	size: number,
+	controls: ReadonlySet<number>,
+): ReadonlySet<number> {
+	return new Set(
+		Array.from({ length: size }, (_, id) => id).filter(
+			(id) => controls.has(id) || !matchesStudyAgreementPrinted(tokenizer.bytes(id)),
+		),
+	)
+}
+
+/**
+ * Finds the alternative of Ollama's that stands for learn's pick at a position: the one with the pick's bytes, or, for a pick Ollama prints with no bytes, Ollama's one zero-byte alternative while learn ranks no other such token.
+ * @remarks
+ * Ollama reports a token it prints with no bytes by its log-probability alone, so a zero-byte
+ * alternative names no token. It stands for learn's silent pick only when nothing else can fill it
+ * on either side: Ollama lists one zero-byte alternative, and learn's top choices, as many as Ollama
+ * lists, hold no other silent token.
+ * @param entry - Ollama's entry at the position.
+ * @param ranked - Learn's top choices at the position, its pick first.
+ * @param tokenizer - The tokenizer that gives each of learn's ids its bytes.
+ * @param silent - The ids Ollama prints with no bytes, as `collectStudyAgreementSilent` collects them.
+ * @returns The alternative, or undefined when none stands for the pick or `ranked` holds fewer choices than Ollama lists.
+ * @example findStudyAgreementChoice(entry, [2, 198, 216, 1576, 11298], tokenizer, silent)?.logprob // -1.467
+ */
+export function findStudyAgreementChoice(
+	entry: StudyAgreementEntry,
+	ranked: readonly number[],
+	tokenizer: Pick<TokenizerInterface, 'bytes'>,
+	silent: ReadonlySet<number>,
+): StudyAgreementChoice | undefined {
+	const [pick] = ranked
+	if (pick === undefined || ranked.length < entry.top.length) return undefined
+	if (!silent.has(pick)) {
+		const key = renderStudyAgreementKey(tokenizer.bytes(pick))
+		return entry.top.find((choice) => renderStudyAgreementKey(choice.bytes) === key)
+	}
+	const zero = entry.top.filter((choice) => choice.bytes.length === 0)
+	const rivals = ranked.slice(0, entry.top.length).filter((id) => silent.has(id))
+	const [choice] = zero
+	return zero.length === 1 && rivals.length === 1 ? choice : undefined
+}
+
+/**
  * Builds a base file's bytes with one bit of one F32 element flipped, the planted weight fault.
  * @param bytes - The base file's bytes; they stay unchanged.
  * @param header - The base file's header.

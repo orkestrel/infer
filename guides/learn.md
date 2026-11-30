@@ -1186,18 +1186,28 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   fault planted in memory in its own block or tensor. A difference inside the rule's bound doesn't
   show, and the kernel check reads one row of each tensor with one set of activations. A wider
   reading comes in when a decisive disagreement the agreement reading can't explain shows.
-- **A yield pilot and a fidelity reading before the kernels.** No reading of the decoders alone,
-  through the F32 kernel, preceded the multiplies on compressed blocks, and the agreement reading
-  needs neither. Both are due in item 5, beside its kernel work, before publication: at the 4B
-  `q4_K_M` file's one decisive disagreement, Ollama's own `4b-bf16` file picks learn's token. The
-  two margins past 0.5 nat (0.516 on `q6_K`, 0.523 on `q4_K_M`) come from activation quantization at
-  positions where learn itself rates its top two tokens within 0.294 nat, and an F32 copy of the
-  same weights picks Ollama's top token there. Of the 13 picks outside Ollama's five alternatives, 9
-  are shared with the F32 copy: six tokens that end inside a UTF-8 character, which Ollama merges
-  into its next entry and can't list, two `<|im_end|>` picks against a zero-byte entry, and one
-  whole token on `q8_0`. Matching Ollama's AVX2 `Q8_0` rounding, and the reader's byte match of
-  zero-byte special tokens, are due with them. Qwen3.5-0.8B's `q8_0` file shows no decisive
-  disagreement, and no margin past 0.159 nats.
+- **The rounding readings on SmolLM2-135M-Instruct's compressed files.** About a third of each
+  file's positions are close, Ollama's top two under 1 nat apart. `tests/services/ollama/fidelity.test.ts`
+  reads learn's rows on each file, quantized as Ollama wrote it and decoded to F32, from fixtures
+  committed under their digests: the arms pick differently at 120 clean positions on `q8_0`, 156
+  on `q6_K`, and 145 on `q4_K_M`, none decisive. The decoded arm agrees with Ollama at 69, 81, and
+  72 of them and the quantized arm at 49, 68, and 56; at both margins past 0.5 nat (0.516 on
+  `q6_K`, 0.523 on `q4_K_M`) the decoded arm picks Ollama's top token. The decoded arm meets the bar at every decisive position of every stratum, as the
+  quantized arm does, and the planted exponent flip reads below the bar on it. Ollama prints a
+  control token, and a token whose bytes open inside a UTF-8 character, with no bytes: such a token
+  is listed as a zero-byte entry, never left out of the list. The agreement reader matches a pick
+  Ollama prints with no bytes to Ollama's one zero-byte alternative where learn's own top five hold
+  no other such token (`findStudyAgreementChoice`). Two `<|im_end|>` picks and two picks of one byte
+  that opens a character match that way, so 9 of the 13 picks outside Ollama's five alternatives
+  stay outside. Ollama's AVX2 `Q8_0` activation rounding (llama.cpp `b12177`), applied to both of
+  learn's quantizers by temporary mutation, moves 9 of item 3's 15 flagged positions: both margins
+  past 0.5 nat and 6 of the outside picks on `q4_K_M` become Ollama's top token, and one `q8_0`
+  pick moves to another token outside the five. It changes 24 of the 362 positions those scenarios
+  read, none decisive. At the 4B `q4_K_M` file's one decisive disagreement, `qwen4b-012` position
+  2, the AVX2 rounding keeps learn's pick and moves learn's newline further from Ollama's (from
+  -4.002 to -4.881), so learn's own rounding stays as sealed; adopting the AVX2 rounding remains the
+  user's choice.
+  Qwen3.5-0.8B's `q8_0` file shows no decisive disagreement, and no margin past 0.159 nats.
 - **A repair round on the agreement reading.** The fresh set holds no second draw for a repair
   round. The bar was met, and a repair round would draw fresh.
 - **Speed against Ollama and llama.cpp.** No benchmark compares learn with either on the same file.

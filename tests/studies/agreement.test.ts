@@ -2,6 +2,7 @@ import type { StudyDefinition } from '@orkestrel/study'
 import type { StudyAgreementPools } from '../../studies/generation/index.js'
 import type { StudyGenerationSeries } from '../setupStudy.js'
 import { isRecord, seededRandom } from '@orkestrel/contract'
+import { requireValue } from '@orkestrel/test'
 import { createScratch, destroyScratch } from '@orkestrel/test/server'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -9,8 +10,11 @@ import {
 	computeTopK,
 	createBackbone,
 	createSerialExecutor,
+	createTokenizer,
 	MemorySource,
 	readGGUFHeader,
+	readMetadataIntegers,
+	TOKEN_TYPES,
 } from '@src/core'
 import { StudyGenerationDaemon } from '../../studies/generation/daemons/StudyGenerationDaemon.js'
 import {
@@ -22,10 +26,13 @@ import {
 	collectStudyAgreementPools,
 	collectStudyAgreementRecording,
 	collectStudyAgreementRows,
+	collectStudyAgreementSilent,
 	computeStudyAgreementStratum,
 	computeStudyAgreementTokens,
 	countStudyAgreementDecisive,
 	extractStudyGuideBlocks,
+	findStudyAgreementChoice,
+	matchesStudyAgreementPrinted,
 	readStudyAgreementClean,
 	flipStudyAgreementBit,
 	isStudyAgreementContinuation,
@@ -458,6 +465,95 @@ describe('reading Ollama’s reply', () => {
 		expect(() => mapStudyAgreementTokens([{ bytes: [34] }], vocabulary)).toThrow(
 			'position 0 maps to 2',
 		)
+	})
+})
+
+describe('a zero-byte alternative', () => {
+	const header = readGGUFHeader(buildTinyChatBase())
+	const tokenizer = createTokenizer(header.metadata)
+	const vocabulary = buildStudyAgreementVocabulary(tokenizer, 266)
+	const types = requireValue(
+		readMetadataIntegers(header.metadata, 'tokenizer.ggml.token_type'),
+		'the token types',
+	)
+	const controls = new Set(types.flatMap((type, id) => (type === TOKEN_TYPES.control ? [id] : [])))
+	const silent = collectStudyAgreementSilent(tokenizer, 266, controls)
+	const line = requireValue(vocabulary.get('10')?.[0], 'the line break’s token')
+	const space = requireValue(vocabulary.get('32')?.[0], 'the space’s token')
+	const hash = requireValue(vocabulary.get('35')?.[0], 'the number sign’s token')
+	const letter = requireValue(vocabulary.get('83')?.[0], 'the letter S’s token')
+	const lead = requireValue(vocabulary.get('195')?.[0], 'the token of the lead byte 195')
+	// Ollama's alternatives at q6_K sealed-229 position 3: a line break, one zero-byte entry, a space,
+	// and two words.
+	const entry = {
+		bytes: [10],
+		logprob: -1.397,
+		top: [
+			{ bytes: [10], logprob: -1.397 },
+			{ bytes: [], logprob: -1.467 },
+			{ bytes: [32], logprob: -2.363 },
+			{ bytes: [32, 83, 116, 97, 121], logprob: -3.971 },
+			{ bytes: [32, 35], logprob: -4.069 },
+		],
+	}
+
+	it('reads a complete leading character as printed, and a partial or absent one as silent', () => {
+		expect(
+			[[32, 195], [227, 129, 130], [97], [195], [129], [240, 159], []].map((bytes) =>
+				matchesStudyAgreementPrinted(bytes),
+			),
+		).toEqual([true, true, true, false, false, false, false])
+	})
+
+	it('collects each control token and each token that opens inside a character as silent', () => {
+		expect([264, 265, lead, line, space, letter].map((id) => silent.has(id))).toEqual([
+			true,
+			true,
+			true,
+			false,
+			false,
+			false,
+		])
+	})
+
+	it('matches a silent pick to the one zero-byte alternative while learn ranks no other silent token', () => {
+		expect(
+			findStudyAgreementChoice(entry, [265, line, space, hash, letter], tokenizer, silent),
+		).toEqual({ bytes: [], logprob: -1.467 })
+	})
+
+	it('matches a pick with bytes by its bytes alone, and never to the zero-byte alternative', () => {
+		expect(
+			findStudyAgreementChoice(entry, [line, 265, space, hash, letter], tokenizer, silent),
+		).toEqual({ bytes: [10], logprob: -1.397 })
+		expect(
+			findStudyAgreementChoice(entry, [letter, 265, line, space, hash], tokenizer, silent),
+		).toBeUndefined()
+	})
+
+	it('never matches a zero-byte alternative that may stand for another silent token learn ranks', () => {
+		expect(
+			findStudyAgreementChoice(entry, [265, 264, line, space, hash], tokenizer, silent),
+		).toBeUndefined()
+		expect(
+			findStudyAgreementChoice(entry, [265, line, lead, space, hash], tokenizer, silent),
+		).toBeUndefined()
+		expect(
+			findStudyAgreementChoice(entry, [265, line, space, hash, 264], tokenizer, silent),
+		).toBeUndefined()
+	})
+
+	it('never matches a silent pick where Ollama lists two zero-byte alternatives or none', () => {
+		const ranked = [265, line, space, hash, letter]
+		const twice = { ...entry, top: [...entry.top.slice(0, 4), { bytes: [], logprob: -4.069 }] }
+		const none = { ...entry, top: entry.top.filter((choice) => choice.bytes.length > 0) }
+		expect(findStudyAgreementChoice(twice, ranked, tokenizer, silent)).toBeUndefined()
+		expect(findStudyAgreementChoice(none, ranked, tokenizer, silent)).toBeUndefined()
+	})
+
+	it('never matches where learn ranks fewer choices than Ollama lists', () => {
+		expect(findStudyAgreementChoice(entry, [265, line], tokenizer, silent)).toBeUndefined()
+		expect(findStudyAgreementChoice(entry, [], tokenizer, silent)).toBeUndefined()
 	})
 })
 

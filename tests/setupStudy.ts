@@ -725,6 +725,244 @@ export function computeStudyRowsDigest(
 		.digest('hex')
 }
 
+/**
+ * Describes one committed rows file of the fidelity reading: where it sits, and the SHA-256
+ * `computeStudyRowsDigest` reads over each of its arms, recorded when the rows were generated and
+ * before any score was read. Its `clean` arm reads every scenario the reserve rule selects; its
+ * `flipped` arm reads the copy that carries the exponent flip `flipStudyScales` plants, over the
+ * control subset.
+ */
+export interface StudyFidelityArm {
+	/** Holds the rows file's path. */
+	readonly path: string
+	/** Holds the digest of the `clean` arm. */
+	readonly clean: string
+	/** Holds the digest of the `flipped` arm. */
+	readonly flipped: string
+}
+
+/** Holds one stratum's agreement reading, as `computeStudyAgreementStratum` counts it. */
+export interface StudyFidelityStratum {
+	/** Counts the decisive positions that agree. */
+	readonly settled: number
+	/** Counts the decisive positions read. */
+	readonly decisive: number
+	/** Counts every position that agrees. */
+	readonly agreed: number
+	/** Counts every position read. */
+	readonly positions: number
+}
+
+/** Holds learn's top five choices on the quantized arm at one position where its pick lies outside Ollama's five alternatives by bytes. */
+export interface StudyFidelityRank {
+	/** Holds the scenario's id. */
+	readonly scenario: string
+	/** Holds the position in the continuation's clean prefix. */
+	readonly position: number
+	/** Holds learn's five best ids there, its pick first. */
+	readonly ranked: readonly number[]
+}
+
+/**
+ * Describes the AVX2 arm of one compressed file: learn's strict picks over the scenarios that hold
+ * item 3's flagged positions, with llama.cpp `b12177`'s AVX2 `Q8_0` activation rounding applied to
+ * both of learn's quantizers by temporary mutation, and the figures read against the quantized arm.
+ */
+export interface StudyFidelityRounding {
+	/** Holds the arm's rows file, one `{ readings, harness }` arm. */
+	readonly path: string
+	/** Holds the SHA-256 `computeStudyRowsDigest` reads over the arm. */
+	readonly digest: string
+	/** Holds item 3's flagged positions in these scenarios: the outside picks and the margins past 0.5 nat. */
+	readonly flagged: ReadonlyArray<{ readonly scenario: string; readonly position: number }>
+	/** Counts the flagged positions whose pick the AVX2 arm changes. */
+	readonly moved: number
+	/** Counts the clean positions of these scenarios whose pick the AVX2 arm changes. */
+	readonly changed: number
+	/** Counts those changes onto Ollama's token. */
+	readonly toward: number
+	/** Counts those changes off Ollama's token. */
+	readonly away: number
+}
+
+/**
+ * Describes the fidelity reading of one SmolLM2-135M-Instruct compressed file: learn's rows on the
+ * file as Ollama wrote it and on the same file with every tensor decoded to F32, and the figures
+ * read from those committed rows.
+ */
+export interface StudyFidelityFile {
+	/** Holds the quantized arm's rows: learn's strict reading of Ollama's file. */
+	readonly quantized: StudyFidelityArm
+	/** Holds the decoded arm's rows: the same reading through the F32 kernel over the decoded tensors. */
+	readonly decoded: StudyFidelityArm
+	/** Counts the clean positions where the two arms pick differently. */
+	readonly differences: number
+	/** Counts those differences where the decoded arm agrees with Ollama and the quantized arm does not. */
+	readonly mended: number
+	/** Counts those differences where the quantized arm agrees with Ollama and the decoded arm does not. */
+	readonly broken: number
+	/** Counts those differences at decisive positions. */
+	readonly decisive: number
+	/** Holds the decoded arm's agreement with Ollama, per stratum in `STUDY_AGREEMENT_STRATA` order. */
+	readonly agreement: readonly StudyFidelityStratum[]
+	/** Holds learn's top five at each quantized-arm pick outside Ollama's alternatives by bytes. */
+	readonly ranks: readonly StudyFidelityRank[]
+	/** Counts the quantized arm's picks still outside Ollama's alternatives under the zero-byte match. */
+	readonly outside: number
+	/** Holds the AVX2 arm over the scenarios that hold item 3's flagged positions. */
+	readonly rounding: StudyFidelityRounding
+}
+
+/**
+ * Holds the fidelity reading of the three SmolLM2-135M-Instruct compressed files, by file. The
+ * quantized arm's `clean` digest equals the `rows` digest item 3 recorded in
+ * `STUDY_COMPRESSED_REPLAYS`. Both arms were read in the strict mode on 15 Node workers at the
+ * limit each sealed profile names, by stratum in ordinary tickets joined by scenario id, on
+ * 2026-11-29 (`s2-rounding`). The `ranks` were read on the quantized arm over the scenarios that
+ * hold item 3's 13 outside picks, before the zero-byte match counted them again, and the `rounding`
+ * arm over the same scenarios under a temporary mutation that `mutate.ts` restored and proved.
+ */
+export const STUDY_FIDELITY_FILES: Readonly<Record<string, StudyFidelityFile>> = Object.freeze({
+	q8: {
+		quantized: {
+			path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'quantizedQ8.json'),
+			clean: 'cd1fc64945954a746fe8a8363bf23f3dead902ceacb628abb87cfa12524bc802',
+			flipped: '278ea692cbc5afe469f9d2308501d2c3036eb30bc37cbe1919dafa7fa95ec959',
+		},
+		decoded: {
+			path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'fidelityQ8.json'),
+			clean: 'c82d3205b17bdea231411346852deb3f636dc8596888fefa2ec87440d81dd092',
+			flipped: 'e16a3c45f36c7e88e33298e528e1673e21e8b68e7d16e477a4fdc2e05a266513',
+		},
+		differences: 120,
+		mended: 69,
+		broken: 49,
+		decisive: 0,
+		agreement: [
+			{ settled: 392, decisive: 392, agreed: 775, positions: 800 },
+			{ settled: 436, decisive: 436, agreed: 579, positions: 593 },
+			{ settled: 400, decisive: 400, agreed: 502, positions: 512 },
+			{ settled: 663, decisive: 663, agreed: 1165, positions: 1210 },
+			{ settled: 392, decisive: 392, agreed: 639, positions: 656 },
+			{ settled: 461, decisive: 461, agreed: 559, positions: 565 },
+			{ settled: 403, decisive: 403, agreed: 544, positions: 555 },
+		],
+		ranks: [{ scenario: 'sealed-055', position: 0, ranked: [420, 5549, 297, 47316, 267] }],
+		outside: 1,
+		rounding: {
+			path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'roundingQ8.json'),
+			digest: '6df17eaafb8d70a1a9c1ce63537927fc3124ae8614dde050ba29585587e8b9a4',
+			flagged: [{ scenario: 'sealed-055', position: 0 }],
+			moved: 1,
+			changed: 2,
+			toward: 1,
+			away: 0,
+		},
+	},
+	q6k: {
+		quantized: {
+			path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'quantizedQ6K.json'),
+			clean: '12514c3d1d11838752aa1901d84610f6425d9ada89fbb1750464654b62692787',
+			flipped: '74cc83784966c2fc1c746f6b63ad6d95932d82836738f2e1dedbb7fadbdf64e4',
+		},
+		decoded: {
+			path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'fidelityQ6K.json'),
+			clean: 'f8c7594cbd000198f9ee3ca9c62a8f3c418ce22505bdf95dded124022e49e25a',
+			flipped: 'dd45da18e02888c6ae985dadce159335ebc8b966307bdee61f619e33fccaf71b',
+		},
+		differences: 156,
+		mended: 81,
+		broken: 68,
+		decisive: 0,
+		agreement: [
+			{ settled: 390, decisive: 390, agreed: 683, positions: 704 },
+			{ settled: 429, decisive: 429, agreed: 571, positions: 578 },
+			{ settled: 402, decisive: 402, agreed: 502, positions: 512 },
+			{ settled: 608, decisive: 608, agreed: 1097, positions: 1168 },
+			{ settled: 395, decisive: 395, agreed: 612, positions: 634 },
+			{ settled: 445, decisive: 445, agreed: 532, positions: 544 },
+			{ settled: 396, decisive: 396, agreed: 554, positions: 572 },
+		],
+		ranks: [
+			{ scenario: 'sealed-187', position: 1, ranked: [5549, 329, 310, 262, 1917] },
+			{ scenario: 'sealed-221', position: 0, ranked: [14787, 27819, 16936, 163, 10805] },
+			{ scenario: 'sealed-224', position: 0, ranked: [5470, 216, 21986, 38106, 21985] },
+			{ scenario: 'sealed-229', position: 3, ranked: [2, 198, 15107, 907, 13138] },
+		],
+		outside: 3,
+		rounding: {
+			path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'roundingQ6K.json'),
+			digest: '0716270e5cb3ccc88a8b1cc3d5a539967e88a0252642a728cd3af1287dba11b6',
+			flagged: [
+				{ scenario: 'sealed-157', position: 4 },
+				{ scenario: 'sealed-187', position: 1 },
+				{ scenario: 'sealed-221', position: 0 },
+				{ scenario: 'sealed-224', position: 0 },
+				{ scenario: 'sealed-229', position: 3 },
+			],
+			moved: 1,
+			changed: 5,
+			toward: 4,
+			away: 1,
+		},
+	},
+	q4km: {
+		quantized: {
+			path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'quantizedQ4KM.json'),
+			clean: '1cb2904af51426b812f567e3b6102e8d6d9f33f60cf26cf69de40a70f2b5c737',
+			flipped: '4c6d2c2af8ce9fe22f9ab9973012db267785a6fbd96a0f0a48ff093ad96a2bc9',
+		},
+		decoded: {
+			path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'fidelityQ4KM.json'),
+			clean: '43e0f2b6f90e5e47a989f637db0055362703fa9ce4fe196a2a8d640d25cee79a',
+			flipped: 'dc541812ab8714bbed2d8134256dcd7690623744804fd94179f36cfacbf20df5',
+		},
+		differences: 145,
+		mended: 72,
+		broken: 56,
+		decisive: 0,
+		agreement: [
+			{ settled: 432, decisive: 432, agreed: 682, positions: 704 },
+			{ settled: 428, decisive: 428, agreed: 578, positions: 593 },
+			{ settled: 393, decisive: 393, agreed: 478, positions: 480 },
+			{ settled: 622, decisive: 622, agreed: 1119, positions: 1193 },
+			{ settled: 388, decisive: 388, agreed: 580, positions: 602 },
+			{ settled: 515, decisive: 515, agreed: 583, positions: 586 },
+			{ settled: 392, decisive: 392, agreed: 530, positions: 542 },
+		],
+		ranks: [
+			{ scenario: 'sealed-056', position: 27, ranked: [40, 35, 39, 38, 41] },
+			{ scenario: 'sealed-066', position: 5, ranked: [2, 198, 669, 378, 1216] },
+			{ scenario: 'sealed-109', position: 12, ranked: [16775, 99, 305, 2016, 12297] },
+			{ scenario: 'sealed-158', position: 0, ranked: [144, 501, 18811, 304, 1892] },
+			{ scenario: 'sealed-199', position: 25, ranked: [5549, 4132, 7314, 13035, 421] },
+			{ scenario: 'sealed-218', position: 14, ranked: [5470, 21985, 21986, 216, 40275] },
+			{ scenario: 'sealed-229', position: 3, ranked: [15107, 198, 2, 13138, 3717] },
+			{ scenario: 'sealed-240', position: 3, ranked: [143, 391, 15486, 30, 5415] },
+		],
+		outside: 5,
+		rounding: {
+			path: join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'roundingQ4KM.json'),
+			digest: 'a7706df72d990301ed7ab0e2db6d13ea2c297f36494e127371b40463bba24e6f',
+			flagged: [
+				{ scenario: 'sealed-056', position: 27 },
+				{ scenario: 'sealed-066', position: 5 },
+				{ scenario: 'sealed-109', position: 12 },
+				{ scenario: 'sealed-135', position: 19 },
+				{ scenario: 'sealed-158', position: 0 },
+				{ scenario: 'sealed-199', position: 25 },
+				{ scenario: 'sealed-218', position: 14 },
+				{ scenario: 'sealed-229', position: 3 },
+				{ scenario: 'sealed-240', position: 3 },
+			],
+			moved: 7,
+			changed: 17,
+			toward: 12,
+			away: 5,
+		},
+	},
+})
+
 /** Holds the tensor the exponent flip plants its fault in. */
 export const STUDY_FAULT_TENSOR = 'blk.0.attn_q.weight'
 
