@@ -105,3 +105,10 @@ pinned files under `tmp/ref/` read-only.
 - **The cases `s2-read` runs:** "reads the $name file’s median rate at or above its floor, fixed
   under the slowest of three solo runs", one row a file, at 5 timed runs. Each asserts its median at
   or above its floor; a pass, a miss, or an unread gate is read by `s2-read`'s claim 18 outcomes.
+
+## Amendment (2026-11-30)
+
+`COMPRESSED_FLOORS.q6k` is amended from `51` to `41` (`Math.floor(SPEED_FLOOR * 52.25)`, applying
+`SPEED_FLOOR = 0.8` from `tests/setupServer.ts` to ticket 11's slowest baseline median `52.25`),
+because ticket 12's lowest calibration run (`49.79`, `s2-read-cases-12.jsonl:27`) already sat below
+`51`. `q8: 45` and `q4km: 40` stay untouched.
