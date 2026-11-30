@@ -1,9 +1,30 @@
+import { requireValue, waitForCondition } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
+import { once } from 'node:events'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { SerialExecutor, ThreadExecutor } from '@src/core'
-import { afterAll, describe, expect, it } from 'vitest'
+import { Worker } from 'node:worker_threads'
 import {
+	createKernelForward,
+	createSerialExecutor,
+	KernelForward,
+	SerialExecutor,
+	ThreadExecutor,
+} from '@src/core'
+import { ThreadForward } from '@src/server'
+import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
+import { matchesBits, TINY_HYBRID_LIMIT } from './setup.js'
+import {
+	bindThreadForward,
+	buildForwardBases,
+	buildModuleAddress,
+	FORWARD_DRIVERS,
+	loadRecordedBackbone,
+	loadThreadBackbone,
+	openForwardChannel,
+	passCheck,
+	readInstalledForward,
+	readWrittenWhileBlocked,
 	decodeLabelledRow,
 	digestFile,
 	E1_ROOT,
@@ -270,5 +291,118 @@ describe('setup server helpers', () => {
 		} finally {
 			await loopback.destroy()
 		}
+	})
+})
+
+describe('setup server thread forward helpers', () => {
+	const scratch = createScratch()
+
+	afterAll(() => {
+		scratch.destroy()
+	})
+
+	it('builds a data address a worker imports as the module its source declares', async () => {
+		const worker = new Worker(
+			"const threads = require('node:worker_threads'); import(threads.workerData.address).then((module) => threads.parentPort.postMessage(module.answer))",
+			{
+				eval: true,
+				workerData: {
+					address: buildModuleAddress('export const answer = 6 * 7 // a #, a %, and a space'),
+				},
+			},
+		)
+		onTestFinished(async () => {
+			await worker.terminate()
+		})
+		const [answer] = await once(worker, 'message')
+		expect(answer).toBe(42)
+	})
+
+	it('builds the Llama and the Qwen3.5 tiny bases with their limits and block counts', () => {
+		expect(
+			buildForwardBases().map(([name, , limit, layers]) => [name, limit, layers]),
+		).toStrictEqual([
+			['the tiny Llama base', 16, 3],
+			['the tiny Qwen3.5 base', TINY_HYBRID_LIMIT, 4],
+		])
+	})
+
+	it('loads a backbone on the forward its function created, and a thread backbone on a thread forward', async () => {
+		const [, base, limit] = requireValue(buildForwardBases()[0], 'the Llama base')
+		const executor = createSerialExecutor()
+		const recorded = await loadRecordedBackbone(base, {
+			limit,
+			executor,
+			forward: async (options) => createKernelForward({ ...options, executor }),
+		})
+		onTestFinished(() => recorded.backbone.destroy())
+		const thread = await loadThreadBackbone(base, limit)
+		onTestFinished(() => thread.backbone.destroy())
+		expect(recorded.forward).toBeInstanceOf(KernelForward)
+		expect(recorded.options.context.limit).toBe(limit)
+		expect(thread.forward).toBeInstanceOf(ThreadForward)
+		const check = passCheck
+		expect(passCheck()).toBeUndefined()
+		expect(
+			matchesBits(
+				await thread.forward.predict({ sequence: [263, 0, 5], past: 0, check }),
+				await recorded.backbone.predict([263, 0, 5]),
+			),
+		).toBe(true)
+		const bound = await bindThreadForward({ host: { size: 2 } })(thread.options)
+		onTestFinished(() => bound.destroy())
+		expect(bound).toBeInstanceOf(ThreadForward)
+	})
+
+	it('serves a forward worker on a channel whose replies it records', async () => {
+		const channel = openForwardChannel()
+		onTestFinished(() => channel.close())
+		channel.port.postMessage({ context: {} })
+		await waitForCondition('the worker refuses its setup', () => channel.replies.count === 1)
+		expect(channel.replies.calls).toStrictEqual([
+			[{ error: expect.stringContaining('received no setup') }],
+		])
+		expect(Atomics.load(channel.stop, 0)).toBe(0)
+	})
+
+	it('reads a write another thread makes while it blocks, and no write when none comes', async () => {
+		const buffer = new SharedArrayBuffer(8 * Float32Array.BYTES_PER_ELEMENT)
+		const view = new Float32Array(buffer)
+		const worker = new Worker(
+			"const { workerData } = require('node:worker_threads'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20); new Float32Array(workerData.buffer)[5] = 1",
+			{ eval: true, workerData: { buffer } },
+		)
+		onTestFinished(async () => {
+			await worker.terminate()
+		})
+		expect(readWrittenWhileBlocked(view, 4, 4, 2_000)).toBe(true)
+		expect(readWrittenWhileBlocked(view, 0, 4, 50)).toBe(false)
+	})
+
+	it("reads a driver's exit, the bits it prints, and its standard error when it fails", () => {
+		const base = Uint8Array.of(1, 2, 3)
+		expect(
+			readInstalledForward(
+				scratch.path,
+				[
+					'print.mjs',
+					"import { readFileSync } from 'node:fs'\nprocess.stdout.write(JSON.stringify([...readFileSync(process.argv[2]), ...JSON.parse(process.argv[3])]))\n",
+				],
+				base,
+				[9],
+			),
+		).toStrictEqual({ exit: 0, bits: [1, 2, 3, 9], error: '' })
+		const failed = readInstalledForward(
+			scratch.path,
+			['fail.mjs', "throw new Error('The driver failed.')\n"],
+			base,
+			[9],
+		)
+		expect(failed).toMatchObject({
+			exit: 1,
+			bits: undefined,
+			error: expect.stringContaining('The driver failed.'),
+		})
+		expect(FORWARD_DRIVERS.map(([name]) => name)).toStrictEqual(['forward.mjs', 'forward.cjs'])
 	})
 })

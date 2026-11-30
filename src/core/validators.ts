@@ -1,8 +1,18 @@
-import type { ThreadProgram } from './types.js'
+import type {
+	CacheState,
+	DeltaState,
+	ForwardResult,
+	PrefillResult,
+	RoundResult,
+	ThreadProgram,
+} from './types.js'
 import {
 	andOf,
 	arrayOf,
+	holds,
+	isArrayBuffer,
 	isFiniteNumber,
+	isFloat32Array,
 	isInteger,
 	isNonEmptyString,
 	isNonNegativeInteger,
@@ -179,4 +189,138 @@ export function isThreadProgram(value: unknown): value is ThreadProgram {
  */
 export function isJinjaComparison(value: unknown): value is (typeof JINJA_COMPARISONS)[number] {
 	return JINJA_COMPARISONS.some((operator) => operator === value)
+}
+
+/**
+ * Checks whether a value is a `Float32Array` over an `ArrayBuffer` of its own, such as a forward's
+ * fresh result array, rather than over a `SharedArrayBuffer`.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a `Float32Array` whose buffer is an `ArrayBuffer`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isUnsharedFloat32Array(new Float32Array(4)) // true
+ * isUnsharedFloat32Array(new Float32Array(new SharedArrayBuffer(16))) // false
+ * ```
+ */
+export function isUnsharedFloat32Array(value: unknown): value is Float32Array<ArrayBuffer> {
+	return holds(() => isFloat32Array(value) && isArrayBuffer(value.buffer))
+}
+
+/**
+ * Checks whether a value is a delta state record: exactly its `past`, a non-negative integer, and
+ * its `windows` and `matrices`, each a list of `Float32Array` copies.
+ *
+ * @remarks
+ * It reads the record's shape, never the arrays' lengths against a base, which a forward's layout
+ * fixes.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a record of exactly those members; false otherwise
+ *
+ * @example
+ * ```ts
+ * isDeltaState({ past: 3, windows: [new Float32Array(8)], matrices: [new Float32Array(16)] }) // true
+ * isDeltaState({ past: -1, windows: [], matrices: [] }) // false
+ * ```
+ */
+export function isDeltaState(value: unknown): value is DeltaState {
+	return recordOf({
+		past: isNonNegativeInteger,
+		windows: arrayOf(isFloat32Array),
+		matrices: arrayOf(isFloat32Array),
+	})(value)
+}
+
+/**
+ * Checks whether a value is a verification forward's result record: exactly its `states` and its
+ * `logits`, each a list of `Float32Array` rows.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a record of exactly those members; false otherwise
+ *
+ * @example
+ * ```ts
+ * isForwardResult({ states: [new Float32Array(4)], logits: [new Float32Array(9)] }) // true
+ * isForwardResult({ states: [], logits: [[0.5]] }) // false
+ * ```
+ */
+export function isForwardResult(value: unknown): value is ForwardResult {
+	return recordOf({
+		states: arrayOf(isFloat32Array),
+		logits: arrayOf(isFloat32Array),
+	})(value)
+}
+
+/**
+ * Checks whether a value is a verification round's result record: a forward result's `states` and
+ * `logits`, and an optional delta `state`, and no other member.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a record of exactly those members, `state` absent or a delta state;
+ * false otherwise
+ *
+ * @example
+ * ```ts
+ * isRoundResult({ states: [], logits: [] }) // true
+ * isRoundResult({ states: [], logits: [], state: undefined }) // false
+ * ```
+ */
+export function isRoundResult(value: unknown): value is RoundResult {
+	return recordOf(
+		{
+			states: arrayOf(isFloat32Array),
+			logits: arrayOf(isFloat32Array),
+			state: isDeltaState,
+		},
+		['state'],
+	)(value)
+}
+
+/**
+ * Checks whether a value is a prefill's result record: exactly its `states`, a list of
+ * `Float32Array` rows, and its `logits`, one `Float32Array` over an `ArrayBuffer` of its own.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a record of exactly those members; false otherwise
+ *
+ * @example
+ * ```ts
+ * isPrefillResult({ states: [new Float32Array(4)], logits: new Float32Array(9) }) // true
+ * isPrefillResult({ states: [], logits: [new Float32Array(9)] }) // false
+ * ```
+ */
+export function isPrefillResult(value: unknown): value is PrefillResult {
+	return recordOf({
+		states: arrayOf(isFloat32Array),
+		logits: isUnsharedFloat32Array,
+	})(value)
+}
+
+/**
+ * Checks whether a value is a cache copy record: its `rows`, a positive integer, its `keys` and
+ * `values`, each a list of `Float32Array` copies, and an optional delta `delta`, and no other
+ * member.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a record of exactly those members, `delta` absent or a delta state;
+ * false otherwise
+ *
+ * @example
+ * ```ts
+ * isCacheState({ rows: 2, keys: [new Float32Array(8)], values: [new Float32Array(8)] }) // true
+ * isCacheState({ rows: 0, keys: [], values: [] }) // false
+ * ```
+ */
+export function isCacheState(value: unknown): value is CacheState {
+	return recordOf(
+		{
+			rows: isPositiveInteger,
+			keys: arrayOf(isFloat32Array),
+			values: arrayOf(isFloat32Array),
+			delta: isDeltaState,
+		},
+		['delta'],
+	)(value)
 }

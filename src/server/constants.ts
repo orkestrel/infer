@@ -22,3 +22,25 @@ import { THREAD_FAULT_RECORDER } from '@src/core'
  * ```
  */
 export const NODE_THREAD_BOOTSTRAP: string = `((port) => port.once('message', ({ setup, status }) => { const report = ${THREAD_FAULT_RECORDER}; process.once('exit', (code) => { if (code !== 0) report(status, setup.control, setup.index) }); try { serveThread(setup, (message) => port.postMessage(message)) } catch (error) { report(status, setup.control, setup.index, { error }); throw error } }))(require('node:worker_threads').parentPort)`
+
+/**
+ * Holds the source a thread forward's worker evaluates: it imports the module at the worker's
+ * `workerData.address` and hands its parent port to that module's `createForwardWorker`.
+ *
+ * @remarks
+ * `createThreadForward` starts each forward worker from this source with the `eval` option and the
+ * address in `workerData`, so one bundle per face serves as the worker's module: the default
+ * address is the built `@orkestrel/learn/server` entry itself. The source reads
+ * `createForwardWorker` from the module's named exports, or from its `default` export where a
+ * CommonJS entry carries them there. When the import fails or the module exports no such function,
+ * it posts `{ error }` as the worker's first message, naming the address and the `address` option,
+ * which the forward's start refuses with the `THREAD` code. The source declares no binding outside
+ * its own callbacks.
+ *
+ * @example
+ * ```ts
+ * new Worker(FORWARD_BOOTSTRAP, { eval: true, workerData: { address } })
+ * ```
+ */
+export const FORWARD_BOOTSTRAP: string =
+	"((threads) => import(threads.workerData.address).then((module) => { const create = typeof module.createForwardWorker === 'function' ? module.createForwardWorker : module.default?.createForwardWorker; if (typeof create !== 'function') throw new TypeError('it exports no createForwardWorker function'); create(threads.parentPort) }).catch((error) => threads.parentPort.postMessage({ error: 'The forward worker cannot load ' + threads.workerData.address + ': ' + (error instanceof Error ? error.message : String(error)) + '. Pass the address option a module that exports createForwardWorker, such as the built @orkestrel/learn/server entry.' })))(require('node:worker_threads'))"

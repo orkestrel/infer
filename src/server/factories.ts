@@ -1,14 +1,29 @@
-import type { ThreadHostInterface, ThreadHostOptions } from '@src/core'
-import type { FileSourceInput, RangeHandlerOptions } from './types.js'
+import type { ForwardInterface, ThreadHostInterface, ThreadHostOptions } from '@src/core'
+import type { MessagePort } from 'node:worker_threads'
+import type {
+	FileSourceInput,
+	ForwardSetup,
+	RangeHandlerOptions,
+	ThreadForwardInput,
+} from './types.js'
 import {
 	buildSourceError,
 	checkSignal,
 	checkSourcePiece,
+	checkThreadReply,
+	createThreadDeadline,
 	LearnError,
 	PIECE_LIMIT,
 	quoteFaultText,
+	raceThreadStart,
+	resolveThreadTimeout,
 } from '@src/core'
+import { once } from 'node:events'
 import { stat } from 'node:fs/promises'
+import { Worker } from 'node:worker_threads'
+import { FORWARD_BOOTSTRAP } from './constants.js'
+import { ForwardWorker } from './forwards/ForwardWorker.js'
+import { ThreadForward } from './forwards/ThreadForward.js'
 import { serveRange } from './handlers.js'
 import { NodeThreadHost } from './hosts/NodeThreadHost.js'
 import { FileSource } from './sources/FileSource.js'
@@ -94,4 +109,100 @@ export function createRangeHandler(
 	checkSourcePiece(piece, 'A range handler')
 	const settled: RangeHandlerOptions = { source, headers: { ...headers }, piece }
 	return (request) => serveRange(request, settled)
+}
+
+/**
+ * Creates a forward seam that runs a backbone's forwards on a thread of its own: starts a forward
+ * worker over the context's shared memory and resolves once it reports ready.
+ *
+ * @remarks
+ * The worker evaluates `FORWARD_BOOTSTRAP`, which imports the module at `input.address`, by default
+ * the built `@orkestrel/learn/server` entry this factory runs from, and calls its
+ * `createForwardWorker` on the worker's parent port. The setup it posts carries the context, the
+ * weights, `input.host`, and a fresh one-slot stop buffer. The worker then starts a thread executor
+ * of its own over a `NodeThreadHost` of `input.host`, so the backbone's own executor needs no more
+ * than one kernel worker, and answers ready. Pass it to `createBackbone` through
+ * `BackboneInput.forward`, with a thread executor, whose memory is shared, as the backbone's
+ * executor, and with the host bound.
+ *
+ * Rejects before it creates a worker: with the `ARGUMENT` code when the context's memory is not
+ * shared, when `input.timeout` is not a positive integer up to `MAX_TIMEOUT_MS`, or when the signal
+ * is not a native `AbortSignal`, and with the `ABORT` code when the signal has already aborted. Once
+ * the worker exists, it rejects with the `THREAD` code when the worker cannot load its module, its
+ * executor fails to start, it raises or exits, or it misses the start bound, `input.timeout`, and
+ * with the `ABORT` code when the signal aborts; the worker is terminated before it rejects.
+ *
+ * @param input - The context and weights the forward runs over, the kernel host's options, the
+ * module the worker imports, and the bound of the worker's start and destroy
+ * @param signal - Cancels the creation
+ * @returns The forward, which owns its worker
+ *
+ * @example
+ * ```ts
+ * const backbone = await createBackbone(await createFileSource('qwen35.gguf'), {
+ * 	executor: createThreadExecutor(createNodeThreadHost({ size: 1 })),
+ * 	forward: (options, signal) => createThreadForward({ ...options, host: { size: 8 } }, signal),
+ * })
+ * ```
+ */
+export async function createThreadForward(
+	input: ThreadForwardInput,
+	signal?: AbortSignal,
+): Promise<ForwardInterface> {
+	const { context, weights, host = {}, address = import.meta.url } = input
+	if (!(context.memory.buffer instanceof SharedArrayBuffer)) {
+		throw new LearnError(
+			'A thread forward runs over a shared memory, and the context memory is not shared; load the backbone on a thread executor, such as createThreadExecutor(createNodeThreadHost({ size: 1 })).',
+			{ code: 'ARGUMENT' },
+		)
+	}
+	const timeout = resolveThreadTimeout(input.timeout)
+	const deadline = createThreadDeadline(timeout, signal)
+	const stop = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
+	const worker = new Worker(FORWARD_BOOTSTRAP, {
+		eval: true,
+		workerData: { address: String(address) },
+	})
+	const setup: ForwardSetup = { context, weights, host, stop }
+	worker.postMessage(setup)
+	await raceThreadStart(
+		async (scope) => {
+			const [reply]: readonly unknown[] = await Promise.race([
+				once(worker, 'message', { signal: scope }),
+				once(worker, 'exit', { signal: scope }).then((codes: readonly unknown[]) => {
+					throw new LearnError(
+						`The forward worker exited with code ${String(codes[0])} before it reported ready.`,
+						{ code: 'THREAD', context: { exit: codes[0] } },
+					)
+				}),
+			])
+			checkThreadReply(reply, 0)
+		},
+		() => worker.terminate(),
+		deadline,
+		signal,
+	)
+	return new ThreadForward(worker, { stop, timeout })
+}
+
+/**
+ * Creates the worker's side of a thread forward over the worker's parent port, which then serves
+ * the forward's setup and requests.
+ *
+ * @remarks
+ * `FORWARD_BOOTSTRAP` calls it once the worker's module has loaded, so a module a thread forward's
+ * `address` names must export it. Call it only inside a worker a thread forward started.
+ *
+ * @param port - The worker's parent port
+ * @returns The worker's side of the seam
+ *
+ * @example
+ * ```ts
+ * import { parentPort } from 'node:worker_threads'
+ *
+ * if (parentPort !== null) createForwardWorker(parentPort)
+ * ```
+ */
+export function createForwardWorker(port: MessagePort): ForwardWorker {
+	return new ForwardWorker(port)
 }

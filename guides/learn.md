@@ -1259,10 +1259,12 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   one slot, so generations that interleave there forward again what they do not share, and on a
   Qwen3.5 base a step that follows the other generation's step forwards its whole sequence again.
   The graphics half keeps one slot. A `BackbonePool` leases its backbones in arrival order, so a
-  conversation's next turn that lands on another backbone starts its slot there cold, and its
-  backbones share one calling thread, which waits on each one's kernels in turn: the pool serves
-  concurrent calls without adding throughput. Without a drafter, a prompt runs in one forward. A
-  backbone on a calling thread of its own comes in with item 5.
+  conversation's next turn that lands on another backbone starts its slot there cold. Over the
+  default forward its backbones share one calling thread, which waits on each one's kernels in
+  turn, so the pool serves concurrent calls without adding throughput; over a `ThreadForward` each
+  backbone's forwards run on a worker thread of their own, while its sampler stays on the calling
+  thread. `ThreadForward` is in the Node face alone: a page's graphics forward already returns to
+  its event loop while the device runs. Without a drafter, a prompt runs in one forward.
 - **Chunked prefill and context shift.** Both are off by default, as llama.cpp's server leaves
   them: a forward runs its rows in one pass, and a generation ends with `context` at the backbone's
   `limit`. A `KernelForward` whose `chunk` option is set runs a `predict`, a `prefill`, and the rows
@@ -1750,13 +1752,40 @@ The constants of the arithmetic exponential the strict mode computes, from
 
 The value guards, from [`validators.ts`](../src/core/validators.ts):
 
-| Name                | Kind     | Signature                                        | Summary                                                                                            |
-| ------------------- | -------- | ------------------------------------------------ | -------------------------------------------------------------------------------------------------- |
-| `isAbsent`          | function | `(value: unknown) => value is null \| undefined` | Checks whether a value is absent from a JSON document: `undefined` or `null`.                      |
-| `isPositiveInteger` | function | `(value: unknown) => value is number`            | Checks whether a value is a safe integer above zero.                                               |
-| `isPositiveNumber`  | function | `(value: unknown) => value is number`            | Checks whether a value is a finite number above zero.                                              |
-| `isIntegerList`     | function | `(value: unknown) => value is readonly number[]` | Checks whether a value is a list of non-negative safe integers.                                    |
-| `isStop`            | function | `(value: unknown) => value is string`            | Checks whether a value is a stop string: a string of at least one character in well-formed UTF-16. |
+| Name                     | Kind     | Signature                                                | Summary                                                                                                                                                                                           |
+| ------------------------ | -------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `isAbsent`               | function | `(value: unknown) => value is null \| undefined`         | Checks whether a value is absent from a JSON document: `undefined` or `null`.                                                                                                                     |
+| `isPositiveInteger`      | function | `(value: unknown) => value is number`                    | Checks whether a value is a safe integer above zero.                                                                                                                                              |
+| `isPositiveNumber`       | function | `(value: unknown) => value is number`                    | Checks whether a value is a finite number above zero.                                                                                                                                             |
+| `isIntegerList`          | function | `(value: unknown) => value is readonly number[]`         | Checks whether a value is a list of non-negative safe integers.                                                                                                                                   |
+| `isStop`                 | function | `(value: unknown) => value is string`                    | Checks whether a value is a stop string: a string of at least one character in well-formed UTF-16.                                                                                                |
+| `isUnsharedFloat32Array` | function | `(value: unknown) => value is Float32Array<ArrayBuffer>` | Checks whether a value is a `Float32Array` over an `ArrayBuffer` of its own, such as a forward's fresh result array, rather than over a `SharedArrayBuffer`.                                      |
+| `isDeltaState`           | function | `(value: unknown) => value is DeltaState`                | Checks whether a value is a delta state record: exactly its `past`, a non-negative integer, and its `windows` and `matrices`, each a list of `Float32Array` copies.                               |
+| `isForwardResult`        | function | `(value: unknown) => value is ForwardResult`             | Checks whether a value is a verification forward's result record: exactly its `states` and its `logits`, each a list of `Float32Array` rows.                                                      |
+| `isRoundResult`          | function | `(value: unknown) => value is RoundResult`               | Checks whether a value is a verification round's result record: a forward result's `states` and `logits`, and an optional delta `state`, and no other member.                                     |
+| `isPrefillResult`        | function | `(value: unknown) => value is PrefillResult`             | Checks whether a value is a prefill's result record: exactly its `states`, a list of `Float32Array` rows, and its `logits`, one `Float32Array` over an `ArrayBuffer` of its own.                  |
+| `isCacheState`           | function | `(value: unknown) => value is CacheState`                | Checks whether a value is a cache copy record: its `rows`, a positive integer, its `keys` and `values`, each a list of `Float32Array` copies, and an optional delta `delta`, and no other member. |
+
+The forward results' guards read a thread forward's replies, which arrive as `unknown`:
+
+```ts
+import {
+	isCacheState,
+	isDeltaState,
+	isUnsharedFloat32Array,
+	isForwardResult,
+	isPrefillResult,
+	isRoundResult,
+} from '@orkestrel/learn'
+
+isUnsharedFloat32Array(new Float32Array(4)) // true
+isUnsharedFloat32Array(new Float32Array(new SharedArrayBuffer(16))) // false
+isDeltaState({ past: 3, windows: [new Float32Array(8)], matrices: [new Float32Array(16)] }) // true
+isForwardResult({ states: [new Float32Array(4)], logits: [new Float32Array(9)] }) // true
+isRoundResult({ states: [], logits: [], state: undefined }) // false
+isPrefillResult({ states: [new Float32Array(4)], logits: new Float32Array(9) }) // true
+isCacheState({ rows: 0, keys: [], values: [] }) // false
+```
 
 ### Wide declarations
 
@@ -2728,26 +2757,137 @@ The names, by concern:
 The Node adapters, published through `@orkestrel/learn/server`, from
 [`factories.ts`](../src/server/factories.ts), [`handlers.ts`](../src/server/handlers.ts),
 [`FileSource.ts`](../src/server/sources/FileSource.ts),
-[`NodeThreadHost.ts`](../src/server/hosts/NodeThreadHost.ts), [`types.ts`](../src/server/types.ts),
-and [`constants.ts`](../src/server/constants.ts):
+[`NodeThreadHost.ts`](../src/server/hosts/NodeThreadHost.ts),
+[`ThreadForward.ts`](../src/server/forwards/ThreadForward.ts),
+[`ForwardWorker.ts`](../src/server/forwards/ForwardWorker.ts), [`types.ts`](../src/server/types.ts),
+[`constants.ts`](../src/server/constants.ts), [`validators.ts`](../src/server/validators.ts), and
+[`helpers.ts`](../src/server/helpers.ts):
 
-| Name                    | Kind      | Signature                                                                      | Summary                                                                                                                                  |
-| ----------------------- | --------- | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `createFileSource`      | function  | `(path: string \| URL, input?: FileSourceInput) => Promise<FileSource>`        | Creates a byte source over a local file, reading its size first.                                                                         |
-| `createNodeThreadHost`  | function  | `(options?: ThreadHostOptions) => ThreadHostInterface`                         | Creates a thread host over `node:worker_threads`.                                                                                        |
-| `FileSource`            | class     | `new (path: string \| URL, options: FileSourceOptions) => ByteSourceInterface` | Reads a model file from the local file system through `node:fs`.                                                                         |
-| `FileSourceOptions`     | interface | `{ size, piece?, open? }`                                                      | Configures a byte source over a local file: the file's length, the most bytes one host read takes, and the function that opens the file. |
-| `FileSourceInput`       | interface | `{ signal? }`                                                                  | Carries what `createFileSource` reads a local file's size with: the read's signal.                                                       |
-| `RangeHandlerOptions`   | interface | `{ source, headers?, piece? }`                                                 | Configures a request handler that serves one model file by byte range.                                                                   |
-| `NodeThreadHost`        | class     | `new (options?: ThreadHostOptions) => ThreadHostInterface`                     | Starts, waits on, and destroys `node:worker_threads` workers for a thread program.                                                       |
-| `NODE_THREAD_BOOTSTRAP` | const     | `string`                                                                       | Holds the bootstrap line a `NodeThreadHost` appends to a program's source before a worker evaluates it.                                  |
-| `createRangeHandler`    | function  | `(options: RangeHandlerOptions) => (request: Request) => Promise<Response>`    | Creates a request handler that serves one model file whole or by byte range, through `serveRange`.                                       |
-| `serveRange`            | function  | `(request: Request, options: RangeHandlerOptions) => Promise<Response>`        | Answers one request for a model file, whole or by byte range.                                                                            |
+| Name                    | Kind      | Signature                                                                                                                                | Summary                                                                                                                                                                                                                                     |
+| ----------------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `createFileSource`      | function  | `(path: string \| URL, input?: FileSourceInput) => Promise<FileSource>`                                                                  | Creates a byte source over a local file, reading its size first.                                                                                                                                                                            |
+| `createNodeThreadHost`  | function  | `(options?: ThreadHostOptions) => ThreadHostInterface`                                                                                   | Creates a thread host over `node:worker_threads`.                                                                                                                                                                                           |
+| `FileSource`            | class     | `new (path: string \| URL, options: FileSourceOptions) => ByteSourceInterface`                                                           | Reads a model file from the local file system through `node:fs`.                                                                                                                                                                            |
+| `FileSourceOptions`     | interface | `{ size, piece?, open? }`                                                                                                                | Configures a byte source over a local file: the file's length, the most bytes one host read takes, and the function that opens the file.                                                                                                    |
+| `FileSourceInput`       | interface | `{ signal? }`                                                                                                                            | Carries what `createFileSource` reads a local file's size with: the read's signal.                                                                                                                                                          |
+| `RangeHandlerOptions`   | interface | `{ source, headers?, piece? }`                                                                                                           | Configures a request handler that serves one model file by byte range.                                                                                                                                                                      |
+| `NodeThreadHost`        | class     | `new (options?: ThreadHostOptions) => ThreadHostInterface`                                                                               | Starts, waits on, and destroys `node:worker_threads` workers for a thread program.                                                                                                                                                          |
+| `NODE_THREAD_BOOTSTRAP` | const     | `string`                                                                                                                                 | Holds the bootstrap line a `NodeThreadHost` appends to a program's source before a worker evaluates it.                                                                                                                                     |
+| `createRangeHandler`    | function  | `(options: RangeHandlerOptions) => (request: Request) => Promise<Response>`                                                              | Creates a request handler that serves one model file whole or by byte range, through `serveRange`.                                                                                                                                          |
+| `serveRange`            | function  | `(request: Request, options: RangeHandlerOptions) => Promise<Response>`                                                                  | Answers one request for a model file, whole or by byte range.                                                                                                                                                                               |
+| `createThreadForward`   | function  | `(input: ThreadForwardInput, signal?: AbortSignal) => Promise<ForwardInterface>`                                                         | Creates a forward seam that runs a backbone's forwards on a thread of its own: starts a forward worker over the context's shared memory and resolves once it reports ready.                                                                 |
+| `createForwardWorker`   | function  | `(port: MessagePort) => ForwardWorker`                                                                                                   | Creates the worker's side of a thread forward over the worker's parent port, which then serves the forward's setup and requests.                                                                                                            |
+| `ThreadForward`         | class     | `new (worker: Worker, options: ThreadForwardOptions) => Required<ForwardInterface>`                                                      | Runs a backbone's whole forward pass on a thread of its own: the calling thread's side of a forward worker that runs the CPU half over the backbone's shared memory.                                                                        |
+| `ForwardWorker`         | class     | `new (port: MessagePort) => ForwardWorker`                                                                                               | Serves a thread forward's requests inside its worker: the worker's side of the forward seam, which runs a `KernelForward` and a thread executor of its own over the backbone's shared memory.                                               |
+| `FORWARD_BOOTSTRAP`     | const     | `string`                                                                                                                                 | Holds the source a thread forward's worker evaluates: it imports the module at the worker's `workerData.address` and hands its parent port to that module's `createForwardWorker`.                                                          |
+| `ThreadForwardInput`    | interface | `{ host?, address?, timeout? }`                                                                                                          | Configures a thread forward's creation: the context and weights it runs over, the kernel host its worker starts, the module its worker loads, and its bound.                                                                                |
+| `ThreadForwardOptions`  | interface | `{ stop, timeout? }`                                                                                                                     | Configures a thread forward over a started forward worker: the shared stop slot the worker reads, and the bound of its destroy.                                                                                                             |
+| `ForwardSetup`          | interface | `{ context, weights, host, stop }`                                                                                                       | Carries the first message a thread forward posts its worker: the context and weights, the kernel host's options, and the shared stop slot.                                                                                                  |
+| `ForwardInputMap`       | interface | `{ embed, predict, verify, prefill, restore, save, load, shift, destroy }`                                                               | Maps each command a thread forward sends its worker to the input its request carries: the seam command with its `check` left out.                                                                                                           |
+| `ForwardCommand`        | type      | `keyof ForwardInputMap`                                                                                                                  | Names a command a thread forward sends its worker: a seam operation, or `destroy`.                                                                                                                                                          |
+| `ForwardRequest`        | type      | `{ readonly [C in ForwardCommand]: { readonly id: number; readonly command: C; readonly input: ForwardInputMap[C]; }; }[ForwardCommand]` | Carries one request a thread forward posts its worker: its id, its command, and that command's input.                                                                                                                                       |
+| `ForwardFault`          | interface | `{ code, message, context? }`                                                                                                            | Carries a failure a forward worker reports in place of a value: a learn error's code, message, and context.                                                                                                                                 |
+| `ForwardValueReply`     | interface | `{ id, outcome, value? }`                                                                                                                | Carries a forward worker's answer to a request: the command's value.                                                                                                                                                                        |
+| `ForwardFaultReply`     | interface | `{ id, outcome, fault }`                                                                                                                 | Carries a forward worker's answer to a request that failed: the failure.                                                                                                                                                                    |
+| `ForwardBlockReply`     | interface | `{ id, outcome }`                                                                                                                        | Carries a forward worker's report that a request's forward reached a block after its first: the calling thread runs the request's `check` on it.                                                                                            |
+| `ForwardReply`          | type      | `ForwardValueReply \| ForwardFaultReply \| ForwardBlockReply`                                                                            | Carries one reply a forward worker posts: a request's value, its fault, or a block its forward reached.                                                                                                                                     |
+| `ForwardValue`          | type      | `Float32Array<ArrayBuffer> \| RoundResult \| PrefillResult \| CacheState`                                                                | Names the result of any command a forward worker answers with a value.                                                                                                                                                                      |
+| `ForwardCall`           | interface | `{ check, stop, reply }`                                                                                                                 | Carries one request a thread forward has in flight: its stop check, the controller that records the check's first throw, and the resolvers of its settling reply.                                                                           |
+| `WorkerForward`         | interface | `{ forward, executor, stop }`                                                                                                            | Carries what a forward worker runs once its setup has started: the CPU half of the forward seam, its started executor, and the shared stop slot.                                                                                            |
+| `isMatrixLayout`        | function  | `(value: unknown) => value is MatrixLayout`                                                                                              | Checks whether a value is a matrix's place in a kernel memory: exactly its `offset`, its `format`, a weight format, and its `rows`.                                                                                                         |
+| `isWeightLayout`        | function  | `(value: unknown) => value is WeightLayout`                                                                                              | Checks whether a value is a weight layout: exactly its `embedding` matrix, its `blocks`, each an attention or a delta block's layout, its `norm`, and its `length`.                                                                         |
+| `isExecutorContext`     | function  | `(value: unknown) => value is ExecutorContext`                                                                                           | Checks whether a value is an executor context: exactly its `memory`, its optional `module`, its `strict` mode, its `architecture`, and its `limit`.                                                                                         |
+| `isForwardSequence`     | function  | `(value: unknown) => value is readonly SequenceEntry[]`                                                                                  | Checks whether a value is a forward's sequence: a list whose every entry is a token id, a number, or an image embedding of exactly its `grid`, its `values`, a `Float32Array`, and its `digest`, a string.                                  |
+| `isForwardSetup`        | function  | `(value: unknown) => value is ForwardSetup`                                                                                              | Checks whether a value is a forward worker's setup: exactly its `context`, an executor context over a shared memory, its `weights`, a weight layout, its `host` options, and its `stop`, a `SharedArrayBuffer` of at least one 32-bit slot. |
+| `isForwardRequest`      | function  | `(value: unknown) => value is ForwardRequest`                                                                                            | Checks whether a value is a thread forward's request: exactly its `id`, a positive integer, its `command`, and the input that command carries, as `ForwardInputMap` maps it.                                                                |
+| `isForwardReply`        | function  | `(value: unknown) => value is ForwardReply`                                                                                              | Checks whether a value is a forward worker's reply: exactly its `id`, a positive integer, its `outcome`, and what that outcome carries.                                                                                                     |
+| `collectForwardBuffers` | function  | `(value: ForwardValue \| undefined) => readonly ArrayBuffer[]`                                                                           | Collects the buffers a forward worker transfers with a command's value: the `ArrayBuffer` under each of its arrays, each once.                                                                                                              |
 
 `createRangeHandler` serves a file to `HTTPSource`. A cross-origin isolated page reads it when
 `headers` carries `Cross-Origin-Resource-Policy`, and, from another origin,
 `Access-Control-Allow-Origin` and an `Access-Control-Expose-Headers` that lists `Content-Range` and
 `Content-Length`.
+
+`createThreadForward` runs a backbone's forwards on a worker thread of their own, so the
+backbones of a `BackbonePool` stop waiting on each other's kernels. Load each backbone on a thread
+executor of one kernel worker, whose memory is shared, and give the forward worker its own kernel
+host. The worker runs the unchanged CPU half, so a strict backbone over it returns the default
+forward's bits. Each command's `check` runs before the request, on each block the worker reaches
+after its first, and once its value arrives, so an abort stops the worker's forward at its next
+block, and the call settles only once the worker has stopped. The worker imports the built
+`@orkestrel/learn/server` entry by default; a consumer that bundles learn again passes `address`,
+a module that exports `createForwardWorker`. The following fence loads two backbones on 8 and 7
+kernel workers into a pool, calls every seam command on a forward of its own, and reads one reply
+through the protocol's guards:
+
+```ts
+import {
+	createBackbone,
+	createBackbonePool,
+	createThreadExecutor,
+	MemorySource,
+} from '@orkestrel/learn'
+import {
+	collectForwardBuffers,
+	createForwardWorker,
+	createNodeThreadHost,
+	createThreadForward,
+	isExecutorContext,
+	isForwardReply,
+	isForwardRequest,
+	isForwardSequence,
+	isForwardSetup,
+	isMatrixLayout,
+	isWeightLayout,
+} from '@orkestrel/learn/server'
+import { parentPort } from 'node:worker_threads'
+
+const sizes = [8, 7].values()
+const create = () =>
+	createBackbone(new MemorySource(bytes), {
+		executor: createThreadExecutor(createNodeThreadHost({ size: 1 })),
+		strict: true,
+		forward: (options, signal) =>
+			createThreadForward({ ...options, host: { size: sizes.next().value ?? 1 } }, signal),
+	})
+const pool = await createBackbonePool({ create, size: 2 })
+const prompt = pool.tokenizer.encode('Refund my order')
+const [first, second] = await Promise.all([pool.predict(prompt), pool.predict(prompt)])
+first.length === second.length // true
+
+const forward = await createThreadForward({ context, weights, host: { size: 2 } })
+const check = () => undefined
+const feature = await forward.embed({ tokens: prompt, depth: 2, check })
+const logits = await forward.predict({ sequence: prompt, past: 0, check })
+const opening = await forward.prefill?.({ sequence: prompt, past: 0, check })
+const round = await forward.verify?.({
+	sequence: [...prompt, 9],
+	past: prompt.length,
+	count: 1,
+	check,
+})
+const cache = await forward.save?.({ rows: prompt.length })
+await forward.load?.({ state: cache ?? { rows: 1, keys: [], values: [] } })
+await forward.restore?.({ state: round?.state ?? { past: 0, windows: [], matrices: [] }, count: 0 })
+await forward.shift?.({ keep: 1, discard: 1, rows: prompt.length })
+await forward.destroy()
+feature.length === context.architecture.dimension // true
+logits.length === context.architecture.vocabulary // true
+opening?.states.length === prompt.length // true
+
+// Inside the worker a forward started, as its bootstrap does:
+if (parentPort !== null) createForwardWorker(parentPort)
+
+isForwardReply({ id: 1, outcome: 'block' }) // true
+isForwardRequest({ id: 1, command: 'save', input: { rows: 2 } }) // true
+isForwardSequence([263, 0, 5]) // true
+isForwardSetup({ context, weights, host: {}, stop: new SharedArrayBuffer(4) }) // true
+isExecutorContext(context) // true
+isWeightLayout(weights) // true
+isMatrixLayout(weights.embedding) // true
+collectForwardBuffers(logits) // [logits.buffer]
+await pool.destroy()
+```
 
 ### Browser face
 
@@ -3071,6 +3211,20 @@ parts.length <= 8 // true
 | `wait`    | `void`          | Blocks the calling thread in `Atomics.wait` while `control[index]` holds `value`, for at most `timeout` milliseconds. |
 | `destroy` | `Promise<void>` | Terminates every worker; a second call does nothing.                                                                  |
 
+#### `ThreadForward`
+
+| Method    | Returns                              | Summary                                                                                                                                          |
+| --------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `embed`   | `Promise<Float32Array<ArrayBuffer>>` | Runs a state cold through its first `depth` blocks on the worker and pools its final-normalized rows.                                            |
+| `predict` | `Promise<Float32Array<ArrayBuffer>>` | Runs a sequence's rows from `past` on through every block on the worker and projects its last row.                                               |
+| `verify`  | `Promise<RoundResult>`               | Runs a verification round over a sequence's last `count` rows on the worker.                                                                     |
+| `prefill` | `Promise<PrefillResult>`             | Runs a sequence's rows from `past` on through every block in one forward on the worker, keeps each row's final state, and projects its last row. |
+| `restore` | `Promise<void>`                      | Writes a round's delta state back and reruns the first `count` of its kept rows on the worker.                                                   |
+| `save`    | `Promise<CacheState>`                | Copies the cache rows the worker's blocks hold of a sequence's first `rows` rows.                                                                |
+| `load`    | `Promise<void>`                      | Writes a saved copy back through the worker, sending it as a copy, so the caller's arrays keep their bytes.                                      |
+| `shift`   | `Promise<void>`                      | Drops a run of cache rows after the kept ones on the worker and moves the later rows down, turning their keys back by the dropped count.         |
+| `destroy` | `Promise<void>`                      | Stops the worker's forward in flight, destroys its executor, and terminates it, so every later command rejects; a second call does nothing.      |
+
 #### `WebThreadHost`
 
 | Method    | Returns         | Summary                                                                                           |
@@ -3162,6 +3316,22 @@ The proofs behind this guide, by subject:
   cross-origin isolated page.
 - [`tests/src/server/integration.test.ts`](../tests/src/server/integration.test.ts): the threaded
   backbone and judge against the serial executor, bit for bit.
+- [`tests/src/server/forwards/ThreadForward.test.ts`](../tests/src/server/forwards/ThreadForward.test.ts):
+  on both tiny bases, a strict backbone over a thread forward, and a pool of two, against a lone
+  serial backbone's `embed`, `predict`, and `verify` bits and generation tokens; `prefill`,
+  `verify`, and `restore` against the serial CPU half; a predict's logits written while the calling
+  thread blocks, which the default forward never writes; a check once per block plus one, a
+  throwing check's own error and cold bits after it; a slot's `save` and `load` with the caller's
+  arrays kept; a worker that exits, latched as `THREAD`, a reply outside the protocol, a pool that
+  replaces the exited backbone, and `DESTROYED` after `destroy`.
+- [`tests/src/server/forwards/ForwardWorker.test.ts`](../tests/src/server/forwards/ForwardWorker.test.ts):
+  the worker side over a message channel: ready, a block reply before each block after the first,
+  the logits, a refused setup, an `ARGUMENT` fault, a dropped message with no id, an `ABORT` at
+  the stop slot, and `DESTROYED` after a destroy request.
+- [`tests/src/server/validators.test.ts`](../tests/src/server/validators.test.ts) and
+  [`tests/src/server/helpers.test.ts`](../tests/src/server/helpers.test.ts): the protocol's guards
+  over a real context and weight layout, each member changed or added, and hostile values; the
+  transfer list's buffers, each once, with no shared buffer.
 - [`tests/src/server/handlers.test.ts`](../tests/src/server/handlers.test.ts): the range handler's
   `206`, `416`, and `200` answers, `HTTPSource` over it on a loopback socket against `FileSource`,
   an offset past 2^32 on a sparse file among them, and the refusal of a whole-body answer.

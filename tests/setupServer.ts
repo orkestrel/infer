@@ -1,16 +1,35 @@
-import type { ExecutorInterface } from '@src/core'
+import type {
+	BackboneInterface,
+	ExecutorInterface,
+	ForwardFunction,
+	ForwardInterface,
+	ForwardOptions,
+} from '@src/core'
+import type { ThreadForwardInput } from '@src/server'
+import type { RecorderInterface } from '@orkestrel/test'
 import type { LoopbackInterface } from '@orkestrel/test/server'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { MessagePort } from 'node:worker_threads'
+import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { MessageChannel } from 'node:worker_threads'
 import { isArray, isNumber, isRecord, isString, parseJSON } from '@orkestrel/contract'
+import { createRecorder } from '@orkestrel/test'
 import { createLoopback } from '@orkestrel/test/server'
-import { createSerialExecutor, createThreadExecutor } from '@src/core'
-import { createNodeThreadHost } from '@src/server'
+import { createBackbone, createSerialExecutor, createThreadExecutor, MemorySource } from '@src/core'
+import { createForwardWorker, createNodeThreadHost, createThreadForward } from '@src/server'
+import {
+	buildTinyBase,
+	buildTinyHybridBase,
+	TINY_ARCHITECTURE,
+	TINY_HYBRID_ARCHITECTURE,
+	TINY_HYBRID_LIMIT,
+} from './setup.js'
 
 /** Holds one E1 labelled row: its id, the state text the probes embedded, and its label. */
 export interface LabelledRow {
@@ -540,4 +559,320 @@ export function serveLoopback(
 			answerRequest(handler, incoming, outgoing).catch(() => outgoing.destroy())
 		}),
 	)
+}
+
+/**
+ * Holds the address of `tests/fixtures/forward.ts`, the forward worker's module for the source
+ * tests, which loads the server face from its TypeScript source.
+ */
+export const FORWARD_ENTRY: string = pathToFileURL(
+	join(WORKSPACE_ROOT, 'tests', 'fixtures', 'forward.ts'),
+).href
+
+/**
+ * Builds the `data:` address of a JavaScript module from its source, for a forward worker to
+ * import.
+ *
+ * @param source - The module's source
+ * @returns The address, the source percent-encoded
+ */
+export function buildModuleAddress(source: string): string {
+	return `data:text/javascript,${encodeURIComponent(source)}`
+}
+
+/** Holds the address of a forward worker module that reports ready, then exits with code 3 at its first request. */
+export const FORWARD_EXITING_ENTRY: string = buildModuleAddress(
+	"export function createForwardWorker(port) { port.on('message', (message) => { if ('context' in message) port.postMessage({ ready: true }); else process.exit(3) }) }",
+)
+
+/**
+ * Holds the address of a forward worker module that never answers its setup: its listener keeps the
+ * worker's port open, so the worker neither answers nor exits.
+ */
+export const FORWARD_SILENT_ENTRY: string = buildModuleAddress(
+	"export function createForwardWorker(port) { port.on('message', () => undefined) }",
+)
+
+/** Holds the address of a module that exports no `createForwardWorker`. */
+export const FORWARD_EMPTY_ENTRY: string = buildModuleAddress('export const forward = 1')
+
+/**
+ * Holds the address of a forward worker module that reports ready, then answers each request with
+ * a reply outside the protocol.
+ */
+export const FORWARD_LOOSE_ENTRY: string = buildModuleAddress(
+	"export function createForwardWorker(port) { port.on('message', (message) => port.postMessage('context' in message ? { ready: true } : { id: message.id, outcome: 'answer' })) }",
+)
+
+/** Holds one base a thread forward's proofs run on: its name, its bytes, its limit, and its block count. */
+export type ForwardBase = readonly [
+	name: string,
+	base: Uint8Array<ArrayBuffer>,
+	limit: number,
+	layers: number,
+]
+
+/**
+ * Builds the bases a thread forward's proofs run on, each as a `ForwardBase`: the tiny Llama base of
+ * 3 attention blocks, and the tiny Qwen3.5 base of 3 delta blocks and 1 attention block.
+ *
+ * @returns The bases, the Llama base first
+ */
+export function buildForwardBases(): readonly ForwardBase[] {
+	return [
+		['the tiny Llama base', buildTinyBase(), 16, TINY_ARCHITECTURE.layers],
+		[
+			'the tiny Qwen3.5 base',
+			buildTinyHybridBase(),
+			TINY_HYBRID_LIMIT,
+			TINY_HYBRID_ARCHITECTURE.layers,
+		],
+	]
+}
+
+/** Returns without throwing: the stop check of a forward command that nothing stops. */
+export function passCheck(): void {
+	return undefined
+}
+
+/** Configures a backbone whose forward a test reads: the limit, the executor, and the forward function. */
+export interface RecordedBackboneInput {
+	/** Holds the backbone's state limit. */
+	readonly limit: number
+	/** Holds the executor, which has not started. */
+	readonly executor: ExecutorInterface
+	/** Holds the function that creates the backbone's forward. */
+	readonly forward: ForwardFunction
+}
+
+/** Holds a strict backbone, the forward it runs on, and the options its forward was created over. */
+export interface RecordedBackbone {
+	/** Holds the backbone, which owns the forward. */
+	readonly backbone: BackboneInterface
+	/** Holds the forward the backbone's forward function created. */
+	readonly forward: ForwardInterface
+	/** Holds the context and weights the forward runs over. */
+	readonly options: ForwardOptions
+}
+
+/**
+ * Loads a strict backbone over a base's bytes and hands back the forward its forward function
+ * created, with the options it was created over.
+ *
+ * @param base - The base file's bytes
+ * @param input - The limit, the executor, and the forward function
+ * @returns The backbone, its forward, and the forward's options
+ */
+export async function loadRecordedBackbone(
+	base: Uint8Array<ArrayBuffer>,
+	input: RecordedBackboneInput,
+): Promise<RecordedBackbone> {
+	const created = Promise.withResolvers<readonly [ForwardInterface, ForwardOptions]>()
+	const backbone = await createBackbone(new MemorySource(base), {
+		executor: input.executor,
+		strict: true,
+		limit: input.limit,
+		forward: async (options, signal) => {
+			const forward = await input.forward(options, signal)
+			created.resolve([forward, options])
+			return forward
+		},
+	})
+	const [forward, options] = await created.promise
+	return { backbone, forward, options }
+}
+
+/**
+ * Binds a thread forward's creation to `createBackbone`'s forward option, over the fixture entry
+ * and one kernel worker unless the input names others.
+ *
+ * @param input - The forward worker's module address, its kernel host's options, and its bound
+ * @returns The forward function
+ */
+export function bindThreadForward(
+	input?: Pick<ThreadForwardInput, 'address' | 'host' | 'timeout'>,
+): ForwardFunction {
+	const settled = { address: FORWARD_ENTRY, host: { size: 1 }, ...input }
+	return (options, signal) => createThreadForward({ ...options, ...settled }, signal)
+}
+
+/**
+ * Loads a strict backbone over a base's bytes on a thread forward: a thread executor of one idle
+ * kernel worker, whose memory the forward worker shares, and the forward the input binds.
+ *
+ * @param base - The base file's bytes
+ * @param limit - The backbone's state limit
+ * @param input - The forward worker's module address, its kernel host's options, and its bound
+ * @returns The backbone, its thread forward, and the forward's options
+ */
+export function loadThreadBackbone(
+	base: Uint8Array<ArrayBuffer>,
+	limit: number,
+	input?: Pick<ThreadForwardInput, 'address' | 'host' | 'timeout'>,
+): Promise<RecordedBackbone> {
+	return loadRecordedBackbone(base, {
+		limit,
+		executor: createThreadExecutor(createNodeThreadHost({ size: 1 })),
+		forward: bindThreadForward(input),
+	})
+}
+
+/** Holds a forward worker served over a message channel on the calling thread, and the channel's other end. */
+export interface ForwardChannel {
+	/** Holds the end a test posts the setup and the requests to. */
+	readonly port: MessagePort
+	/** Records each message the worker posts, in order. */
+	readonly replies: RecorderInterface<[message: unknown]>
+	/** Holds the shared stop slot a setup carries to the worker. */
+	readonly stop: Int32Array<SharedArrayBuffer>
+	/** Closes both ends of the channel. */
+	readonly close: () => void
+}
+
+/**
+ * Opens a message channel on the calling thread and serves a `ForwardWorker` on one end of it,
+ * recording every message the worker posts on the other.
+ *
+ * @returns The test's end, the worker's replies, a fresh stop slot, and the channel's close
+ */
+export function openForwardChannel(): ForwardChannel {
+	const channel = new MessageChannel()
+	const replies = createRecorder<[message: unknown]>()
+	channel.port2.on('message', replies.handler)
+	createForwardWorker(channel.port1)
+	return {
+		port: channel.port2,
+		replies,
+		stop: new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)),
+		close: () => {
+			channel.port1.close()
+			channel.port2.close()
+		},
+	}
+}
+
+/**
+ * Blocks the calling thread synchronously for at most `budget` milliseconds, reading after each
+ * short wait whether any of `length` elements of a view from `offset` holds a value other than 0.
+ *
+ * @remarks
+ * The claim it reads is about a calling thread that never returns to its event loop, so it waits in
+ * `Atomics.wait` on a private slot rather than through `waitForCondition`, which yields to the event
+ * loop between readings. Each wait asks for 1 millisecond and the host's timer may hold it longer,
+ * about 15.6 milliseconds on Windows, so the block ends at the budget read by `performance.now()`,
+ * never at a count of waits.
+ *
+ * @param view - The view over the shared memory
+ * @param offset - The first element to read
+ * @param length - The number of elements to read
+ * @param budget - The longest block, in milliseconds
+ * @returns True if an element changed from 0 within the budget; false otherwise
+ */
+export function readWrittenWhileBlocked(
+	view: Float32Array,
+	offset: number,
+	length: number,
+	budget: number,
+): boolean {
+	const pause = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT))
+	const begun = performance.now()
+	Array.from({ length: budget }, (_, step) => step).some(() => {
+		Atomics.wait(pause, 0, 0, 1)
+		return (
+			performance.now() - begun >= budget ||
+			view.subarray(offset, offset + length).some((element) => element !== 0)
+		)
+	})
+	return view.subarray(offset, offset + length).some((element) => element !== 0)
+}
+
+/**
+ * Holds the installed-package drivers of a thread forward, each a file name and its source: an ESM
+ * entry that imports `@orkestrel/learn` and `@orkestrel/learn/server`, and a CommonJS entry that
+ * requires them.
+ *
+ * @remarks
+ * Each loads a strict backbone of limit 16 from the base file its first argument names, on a thread
+ * executor of one kernel worker and a thread forward at its default address, predicts the state its
+ * second argument holds as JSON, destroys the backbone, and writes the logits' bits as a JSON list
+ * of 32-bit unsigned integers.
+ */
+export const FORWARD_DRIVERS: ReadonlyArray<readonly [name: string, source: string]> =
+	Object.freeze([
+		[
+			'forward.mjs',
+			`import { readFileSync } from 'node:fs'
+import { createBackbone, createThreadExecutor, MemorySource } from '@orkestrel/learn'
+import { createNodeThreadHost, createThreadForward } from '@orkestrel/learn/server'
+const backbone = await createBackbone(new MemorySource(new Uint8Array(readFileSync(process.argv[2]))), {
+	executor: createThreadExecutor(createNodeThreadHost({ size: 1 })),
+	strict: true,
+	limit: 16,
+	forward: (options, signal) => createThreadForward({ ...options, host: { size: 1 } }, signal),
+})
+const logits = await backbone.predict(JSON.parse(process.argv[3]))
+await backbone.destroy()
+process.stdout.write(JSON.stringify(Array.from(new Uint32Array(logits.buffer))))
+`,
+		],
+		[
+			'forward.cjs',
+			`const { readFileSync } = require('node:fs')
+const { createBackbone, createThreadExecutor, MemorySource } = require('@orkestrel/learn')
+const { createNodeThreadHost, createThreadForward } = require('@orkestrel/learn/server')
+createBackbone(new MemorySource(new Uint8Array(readFileSync(process.argv[2]))), {
+	executor: createThreadExecutor(createNodeThreadHost({ size: 1 })),
+	strict: true,
+	limit: 16,
+	forward: (options, signal) => createThreadForward({ ...options, host: { size: 1 } }, signal),
+}).then(async (backbone) => {
+	const logits = await backbone.predict(JSON.parse(process.argv[3]))
+	await backbone.destroy()
+	process.stdout.write(JSON.stringify(Array.from(new Uint32Array(logits.buffer))))
+})
+`,
+		],
+	])
+
+/** Holds what one installed-package driver run returned: its exit code, the logits' bits, and its standard error when it failed. */
+export interface InstalledForward {
+	/** Holds the driver's exit code. */
+	readonly exit: number | null
+	/** Holds the logits' bits, or undefined when the output held no list of numbers. */
+	readonly bits: readonly number[] | undefined
+	/** Holds the driver's standard error when it exited with another code than 0, and '' otherwise. */
+	readonly error: string
+}
+
+/**
+ * Runs one installed-package driver of a thread forward in a consumer directory, over a base file
+ * it writes there, and reads the logits' bits it prints.
+ *
+ * @param consumer - The consumer directory the package is installed in
+ * @param driver - The driver's file name and source, a `FORWARD_DRIVERS` row
+ * @param base - The base file's bytes
+ * @param state - The token ids the driver predicts
+ * @returns The driver's exit code, the bits, and its standard error when it failed
+ */
+export function readInstalledForward(
+	consumer: string,
+	driver: readonly [name: string, source: string],
+	base: Uint8Array,
+	state: readonly number[],
+): InstalledForward {
+	const [name, source] = driver
+	const path = join(consumer, 'forward.gguf')
+	writeFileSync(path, base)
+	writeFileSync(join(consumer, name), source)
+	const result = spawnSync(process.execPath, [name, path, JSON.stringify(state)], {
+		cwd: consumer,
+		encoding: 'utf8',
+		windowsHide: true,
+	})
+	const parsed = parseJSON(result.stdout)
+	return {
+		exit: result.status,
+		bits: isArray(parsed) && parsed.every(isNumber) ? parsed : undefined,
+		error: result.status === 0 ? '' : result.stderr,
+	}
 }

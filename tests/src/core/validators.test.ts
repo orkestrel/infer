@@ -2,10 +2,16 @@ import {
 	buildCompletion,
 	checkProviderOptions,
 	isAbsent,
+	isCacheState,
+	isDeltaState,
+	isUnsharedFloat32Array,
+	isForwardResult,
 	isIntegerList,
 	isJinjaComparison,
 	isPositiveInteger,
 	isPositiveNumber,
+	isPrefillResult,
+	isRoundResult,
 	isSeed,
 	isStop,
 	isTemperature,
@@ -173,5 +179,59 @@ describe('isJinjaComparison', () => {
 		for (const value of createHostileValues()) {
 			expect(() => isJinjaComparison(value)).not.toThrow()
 		}
+	})
+
+	it('recognizes a Float32Array over an ArrayBuffer of its own, and refuses one over shared memory or another array', () => {
+		expect(isUnsharedFloat32Array(new Float32Array(4))).toBe(true)
+		expect(isUnsharedFloat32Array(new Float32Array(new ArrayBuffer(16), 4, 2))).toBe(true)
+		expect(
+			[
+				new Float32Array(new SharedArrayBuffer(16)),
+				new Float64Array(4),
+				[0.5],
+				new Proxy(new Float32Array(4), {}),
+				undefined,
+			].some((value) => isUnsharedFloat32Array(value)),
+		).toBe(false)
+	})
+
+	it('recognizes the forward results a seam returns, and refuses each with a member changed or added', () => {
+		const row = new Float32Array(4)
+		const state = { past: 2, windows: [row], matrices: [row] }
+		expect(isDeltaState(state)).toBe(true)
+		expect(isForwardResult({ states: [row], logits: [row] })).toBe(true)
+		expect(isRoundResult({ states: [row], logits: [row] })).toBe(true)
+		expect(isRoundResult({ states: [], logits: [], state })).toBe(true)
+		expect(isPrefillResult({ states: [row], logits: new Float32Array(9) })).toBe(true)
+		expect(isCacheState({ rows: 2, keys: [row], values: [row] })).toBe(true)
+		expect(isCacheState({ rows: 2, keys: [], values: [], delta: state })).toBe(true)
+		expect(
+			[
+				isDeltaState({ ...state, past: -1 }),
+				isDeltaState({ ...state, windows: [[0]] }),
+				isDeltaState({ ...state, extra: 1 }),
+				isForwardResult({ states: [row] }),
+				isForwardResult({ states: [], logits: [[0.5]] }),
+				isRoundResult({ states: [], logits: [], state: undefined }),
+				isRoundResult({ states: [], logits: [], state: { ...state, past: 0.5 } }),
+				isPrefillResult({ states: [], logits: [row] }),
+				isPrefillResult({ states: [], logits: new Float32Array(new SharedArrayBuffer(16)) }),
+				isCacheState({ rows: 0, keys: [], values: [] }),
+				isCacheState({ rows: 2, keys: [], values: [], delta: {} }),
+				isCacheState({ rows: 2, keys: [], values: [], extra: 1 }),
+			].some(Boolean),
+		).toBe(false)
+	})
+
+	it('reads hostile values as no forward result, without throwing', () => {
+		const guards = [
+			isUnsharedFloat32Array,
+			isDeltaState,
+			isForwardResult,
+			isRoundResult,
+			isPrefillResult,
+			isCacheState,
+		]
+		expect(createHostileValues().some((value) => guards.some((guard) => guard(value)))).toBe(false)
 	})
 })
