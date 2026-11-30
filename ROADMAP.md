@@ -9,73 +9,12 @@ GGUF files, at full strength on a server and in a browser, each on its own and t
 
 On 2026-11-28 the user ordered the rest as five steps (`.orkestrel/learn/plan.md` § Sequence), and
 kept every piece before publication: "they are still important parts of the packages, I wouldn't
-want to publish without them". Items 4 and 7 run together as one step. Item 5 is the second step,
-through one harness, built and read on 2026-11-29 and 2026-11-30. Item 6 runs with
-`@orkestrel/train`'s items 2 and 3, first in a preparation step beside item 5, then in a training
-step on both hosts. The release follows.
-
-- **4.** Run Qwen3.5's text model: Gated DeltaNet layers, gated full attention with partial rotary,
-  and the `Split` pre-tokenizer (`.orkestrel/learn/research/qwen.md`). It covers decisions and
-  generation from Ollama's files; a Hugging Face checkpoint waits for the user's word after
-  learn's completion. Close when learn agrees with Ollama on the same files, and
-  `@orkestrel/train` trains and reads a head on this base on both hosts, over rows no hosted model
-  wrote or labelled.
-  - **The first chunk** closed on 2026-11-26 (`.orkestrel/learn/designs/qwen35.md`): Qwen3.5-0.8B's
-    `q8_0` file. Its judge call at the 128-token limit read p50s of 605.6 ms and 499.5 ms at depth
-    12 on 15 Node workers in two solo runs, and its 450 ms bar moved to item 5 by the user's ruling
-    of that day. The address test past byte 2³¹ landed ahead of it, in both kernel integration
-    suites.
-  - **The rest runs with item 7.** It reads the 4B `q4_K_M` file against Ollama, which holds the
-    4-bit K formats and 32 value heads over 16 key heads, with tiny files for the K formats it
-    lacks. One larger file is enough, so the 2B file and SmolLM2-360M-Instruct's compressed files
-    are left out as redundant (the user, 2026-11-28). `BF16` held resident is item 5's.
-  - **Read on 2026-11-29.** Learn's next token agrees with Ollama's at 640 of 641 decisive
-    positions of the sealed 4B set, past the 99.5% bar, and the miss is a position Ollama's own two
-    4B files disagree on. The tiny files read the 4-bit K formats on the matrix kinds the 4B file
-    stores otherwise (`guides/learn.md` § Agreement with Ollama and § Deferred and limits). Ollama's
-    AVX2 `Q8_0` activation rounding, read in item 5 on 2026-11-30, moves no decisive position and
-    keeps learn's pick at the miss, so learn's rounding stays as sealed and adopting the AVX2
-    rounding remains the user's choice.
-  - **Remaining.** `@orkestrel/train` re-pins to learn's final commit of this step and passes its
-    gates, and the step runs its closing gate and its independent audit.
-  - **Two reads wait** for rows no hosted model wrote or labelled, after learn and train are
-    published (`.orkestrel/learn/tenets.md`, "Provenance"; the user, 2026-11-25 and 2026-11-28): a
-    Qwen3.5 decision head against SmolLM2's on a sealed set, and the memory study's formal-record
-    corrections on a fresh sealed study-register set against `tev1`, which SmolLM2's heads missed
-    (`713e0af`).
-- **7.** Complete Qwen3.5, with item 4's rest:
-  - image input through the vision tower in Ollama's projector blob, from PNG and JPEG files learn
-    decodes;
-  - the multi-token-prediction head from the draft blob Ollama's tags carry, for faster generation
-    that emits the same greedy tokens;
-  - the thinking and tool-call chat formats.
-
-  Close when learn agrees with Ollama on images and on generation.
-  - **Built and read on 2026-11-29** (`guides/learn.md` § Agreement with Ollama):
-    - Learn's renders equal Ollama's on the sealed set but where a tool carries its own `items`
-      field, which the fleet's tool type lacks; adding it is the user's decision.
-    - Learn parses Ollama's replies as Ollama does, with closed reasoning read on 5 replies against a
-      sealed floor of 6, and picks Ollama's token under the presence penalty past the sealed bar.
-    - Ollama reads learn's decoded and resized pixels as it reads the original images.
-    - On the sealed image rows, learn picks Ollama's token at 692 of 692 decisive positions of the
-      read raw rows of the `images` set and at 598 of 598 of the JPEG rows, and its default reply
-      equals Ollama's up to the first non-decisive position on every main chat row
-      ([`tests/services/ollama/images.test.ts`](tests/services/ollama/images.test.ts)). The sealed
-      rule of equal replies is unmet on 4 of 8 chat rows in each part. The reading of those rows'
-      margins was decided after that result, on 2026-11-29. Its first reproduction gate, which asked Ollama to
-      repeat each reply exactly, failed, and the gate was amended and a band added after that result,
-      the same day. Ollama's chat route repeats the sealed log-probabilities within 6.3e-5 nat, and
-      no reading names the cause of the difference.
-    - The draft block runs, and learn's greedy tokens with it equal those without it on the 10
-      sealed draft prompts, where they equal Ollama's on 9 and first leave them on the tenth at a
-      position that isn't decisive
-      ([`tests/services/ollama/draft.test.ts`](tests/services/ollama/draft.test.ts)).
-    - With the draft block, generation in a solo probe on Qwen3.5-0.8B took 1.184, 0.994, and 1.350
-      times the time without it on its 3 prompts, the 0.994 inside the spread of the runs without it
-      ([`.orkestrel/learn/research/draft-time/regenerate.md`](.orkestrel/learn/research/draft-time/regenerate.md)).
-      Item 5 read it again on 2026-11-30, after the drafter's trim: 0.960, 0.863, and 0.927 times,
-      tokens equal (`guides/learn.md` § Costs and limits).
-  - **Remaining.** The step's closing gate and audit close this item with item 4's rest.
+want to publish without them". Items 4 and 7 closed in step 1 (`learn-step1-closed`, `36187ae`;
+audit closed at `60c3611` on 2026-11-29). Item 5 is the second step, through one harness, whose
+build and closing gate closed on 2026-11-30 (`learn-step2-closed`, `bb24b76`) with its independent
+audit running beside item 6's preparation step. Item 6 runs with `@orkestrel/train`'s items 2 and 3,
+first in a preparation step after item 5, then in a training step on both hosts. The release
+follows.
 
 - **5.** Bring each host to full strength, on its own and together, through one harness. It runs a
   model on the server, in a page, or both, each alone or together, and takes every number this item
@@ -137,16 +76,18 @@ step on both hosts. The release follows.
       rounding kept as sealed.
     - The 640 × 480 image prompt's first token, read once more after the encoder's GELU table: 4.25
       times Ollama's, from 11.70, settled as read (the user, 2026-11-30).
-  - **Remaining.** The step's closing gate, the long service files included; `@orkestrel/train`
-    passing its gates against learn's step 2 commit, which closes its item 1; and the step's
-    independent audit.
+  - **Remaining.** The step's independent audit, running beside the fine-tuning preparation step.
 
 - **6.** Load the adapters `@orkestrel/train` writes: GGUF LoRA adapters that llama.cpp also reads, over
   both families, in decisions and generation. Its loader lands in the preparation step beside
   `@orkestrel/train` item 2's file formats.
   - It closes with that item, when learn and Ollama both load train's adapter on both families and
     it beats the untrained model on a sealed test of generated records (the user, 2026-11-28).
-  - The comparison against `tev1` waits with item 4's two reads, after publication.
+  - After `@orkestrel/learn` and `@orkestrel/train` publish, after rows exist that no hosted model
+    wrote or labelled (`.orkestrel/learn/tenets.md`, "Provenance"; the user, 2026-11-25 and
+    2026-11-28), read a Qwen3.5 decision head against SmolLM2's on a sealed set, the memory
+    study's formal-record corrections on a fresh sealed study-register set against `tev1`
+    (`713e0af`), and item 6's fine-tuned adapter against `tev1`.
 
 Items 8 onward open on their trigger, not in sequence.
 

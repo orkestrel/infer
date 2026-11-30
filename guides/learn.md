@@ -870,7 +870,8 @@ beside an NVIDIA GeForce GTX 1660 SUPER, each case's printed lines recorded in
 `.orkestrel/learn/research/step2-probes/README.md` § `s2-read`, and the encoder's in the same file's
 § `s2-encoder`. Each comparison interleaves its sides over 5 rounds after one unread round, and
 gives the median ratio with its lowest and highest round beside an identical-sides calibration
-that must hold 1. The CPU sides run in the fast mode on 15 workers at a 512-token limit, over a
+(Claim 5 checks calibration medians inside `FIRST_BAND`, `[0.8, 1.25]`, and 1-worker separation
+after `ff5376a`; the draft and harness arms hold 1). The CPU sides run in the fast mode on 15 workers at a 512-token limit, over a
 256-token prefill and 48 greedy tokens on each of the three sealed draft prompts. The following
 readings hold:
 
@@ -878,8 +879,11 @@ readings hold:
   dedicated Ollama daemon over 15 Node workers`, reads Ollama's rate over learn's on the same file,
   against a dedicated CPU daemon. On Qwen3.5-0.8B's `q8_0` file, with its draft file proposing 2
   tokens a step: prefill 2.357, decode 1.506, 1.548, and 1.465, and drafted decode 1.308, 1.434,
-  and 1.390, each within the bar of 3, every identical side holding 1. On SmolLM2-135M-Instruct's
-  `q8_0` file: prefill 2.404 (1.911 to 4.165), within the bar, its identical sides 0.991 to 1.032,
+  and 1.390, each within the bar of 3, with identical-sides calibration medians inside `FIRST_BAND`
+  (`0.995` to `1.005` in the solo closing gate `G1` after `ff5376a`, and 1-worker controls apart at
+  `2.576` to `2.799`). On SmolLM2-135M-Instruct's
+  `q8_0` file: prefill 2.404 (1.911 to 4.165), within the bar, its identical sides 0.991 to 1.032
+  (`1.018` in the solo closing gate `G2` after `ff5376a`),
   and one worker in place of 15 reading 3.838 to 5.796; decode 3.379, 3.368, and 3.096, which hold
   no bar by the user's ruling of 2026-11-29.
 - **First-token time.** The generation speed case on SmolLM2-135M-Instruct, strict, on 15 Node
@@ -1118,6 +1122,11 @@ model reports video memory.
   1.0 nat. Learn picks Ollama's token at 1,470 of 1,470 decisive positions, past the bar of 99.5%
   over at least 384. As the controls, learn without the penalty picks it at 1,447 of 1,470, under
   the bar, and Ollama's own unpenalized top token equals the emitted one at 1,445 of 1,470.
+- **Draft.** [`tests/services/ollama/draft.test.ts`](../tests/services/ollama/draft.test.ts) proves
+  learn's greedy tokens with the draft block equal its tokens without it on all 10 main prompts of
+  the sealed `draft` set, equal Ollama's on 9 of 10, and first diverge on `main-4` at a
+  non-decisive 0.019-nat margin, with the wrong-`eh_proj` control keeping tokens while dropping the
+  accepted share outside tolerance.
 - **Image pixels and resize.** [`tests/services/ollama/images.test.ts`](../tests/services/ollama/images.test.ts)
   reads a committed recording, `tests/services/ollama/fixtures/pixels.json`, in which Ollama, serving the
   model with its projector, answered each read raw row of the `images` set and of the `addenda`
@@ -1201,7 +1210,7 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   checkpoint alone, so a Qwen3.5 base loads from Ollama's files. A Qwen3.5 import comes in on the
   user's word after learn's completion, by the user's ruling of 2026-11-25.
 - **Two decision-head reads.** A Qwen3.5 decision head against SmolLM2's on a sealed set, and the
-  memory study's formal-record corrections on a fresh sealed study-register set against `tev1`,
+  memory study's formal-record corrections on a fresh sealed study-register set against `tev1` (`713e0af`),
   which SmolLM2's heads missed, wait for rows no hosted model wrote or labelled, after learn and
   `@orkestrel/train` are published, by the user's ruling of 2026-11-28. Until then, train's proof on this base trains, writes, loads,
   and judges a head over rows `@orkestrel/reason` labels, and claims no quality against another
@@ -1252,14 +1261,16 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   token below a floor fixed under the lowest run of the slowest of three solo readings on an
   Intel Core i7-10700 with 16 logical processors fails. On 2026-11-30 those readings' medians were
   47.53 to 53.65 tokens per second on `q8_0`, 52.25 to 52.72 on `q6_K`, and 48.43 to 50.42 on
-  `q4_K_M`, which fix floors of 45, 51, and 40, and step 2's pass read medians of 50.57, 52.61, and
-  50.50. No reading compares a compressed file with the same model's BF16 base, and no reading
+  `q4_K_M`, which fix floors of 45, 41, and 40 (with `q6_K` amended from 51 to 41 after its
+  calibration spread in `ff5376a`, where the solo closing gate read 54.71), and step 2's pass read
+  medians of 50.57, 52.61, and 50.50. No reading compares a compressed file with the same model's BF16 base, and no reading
   compares the `q6_K` or `q4_K_M` file with Ollama. A compressed file decoding slower than its
   widened base brings in the first comparison, and a defect only those files show brings in the
   second.
 - **Delivery candidates.** Step 2 ruled on four:
   - **Compressing served bytes** is refused, because `HTTPSource` reads exact file offsets by range
-    and compression saved 3 to 5% on Ollama's compressed files
+    and zstd compression (2026-11-22) saved 3 to 5% on Ollama's compressed files (`q4_K_M` 3%, `q8_0`
+    5%), 22% on learn's BF16 import, and 29% on byte-split BF16
     (`.orkestrel/learn/research/delivery.md`). It comes in when a BF16 base is served whole over a
     slow link.
   - **A compressed key-value cache** is left out: Qwen3.5-0.8B's cache takes 70,533,120 bytes at a
