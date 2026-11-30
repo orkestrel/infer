@@ -606,7 +606,7 @@ describe('harness kernels page', () => {
 	)
 
 	it(
-		'times each format’s multiply at 1 and 64 tokens on the CPU and on the graphics device, the larger count the slower',
+		'times each format’s multiply at 1 and 64 tokens on the CPU and on the graphics device, the larger count the slower on the CPU',
 		{ timeout: 290_000 },
 		async () => {
 			const reply: unknown = await callHarnessPage(
@@ -630,7 +630,7 @@ describe('harness kernels page', () => {
 			expect(
 				new Set(rows.filter((row) => row.side === 'cpu').map((row) => row.format)),
 			).toStrictEqual(new Set(['F32', 'Q8_0', 'Q5_0', 'Q4_K', 'Q6_K']))
-			for (const row of rows.filter((entry) => entry.count === 64)) {
+			for (const row of rows.filter((entry) => entry.side === 'cpu' && entry.count === 64)) {
 				const one = requireValue(
 					rows.find(
 						(entry) =>

@@ -851,6 +851,8 @@ export interface CpuModel {
 	readonly backbone: BackboneInterface
 	/** Holds the same file on one worker, the control that must read apart, where the arm reads one. */
 	readonly single?: BackboneInterface
+	/** True if the one-worker control's prefill is timed too; false or absent otherwise. */
+	readonly prefilled?: boolean
 	/** Holds the drafter of the drafted arm, where the arm reads one. */
 	readonly drafter?: DrafterInterface
 }
@@ -879,6 +881,7 @@ export interface CpuCheck {
  * Reads learn's CPU against a dedicated daemon on the same files, interleaved round by round: per
  * model, one cold prefill of `HARNESS_PREFILL` tokens on each side, then each `HARNESS_PROMPTS`
  * prompt's greedy decode of `HARNESS_DECODE` tokens on each arm, the order turning every round.
+ * The prefill reads `single` too where the model sets `prefilled`.
  * Learn's arms are `learn`, `again` (the identical side), `drafted` where a drafter is given, and
  * `single` where a one-worker control is given; Ollama's arms are `ollama` and, beside a drafter,
  * `ollamaDrafted` at `HARNESS_COUNT` proposals. Round 0 warms every arm and the reader skips it.
@@ -932,7 +935,10 @@ export async function readCpuRounds(
 			const tokens = model.backbone.tokenizer.encode(prefill)
 			const prefills = [
 				...arms
-					.filter(({ arm }) => arm === 'learn' || arm === 'again')
+					.filter(
+						({ arm }) =>
+							arm === 'learn' || arm === 'again' || (arm === 'single' && model.prefilled === true),
+					)
 					.map(({ arm, backbone }) => async () => {
 						await emptyBackboneCache(backbone, tokens)
 						const begun = performance.now()
@@ -1052,6 +1058,14 @@ export async function readCpuRounds(
 	return { rows, checks, placements }
 }
 
+/** Holds one round's `learn` and `again` rates for the prefill or one prompt of the CPU arm. */
+export interface CpuPair {
+	readonly round: number
+	readonly prompt: string
+	readonly learn: number
+	readonly again: number
+}
+
 /** Holds the CPU arm's summary for one model: each ratio's spread, the checks, the placement, and the daemon's stop. */
 export interface CpuArm {
 	/** Holds Ollama's prefill rate over learn's. */
@@ -1064,6 +1078,12 @@ export interface CpuArm {
 	readonly calibration: readonly Spread[]
 	/** Holds learn's decode rate over its one-worker control's, per prompt. */
 	readonly control: readonly Spread[]
+	/** Holds learn's prefill rate over its identical side's. */
+	readonly prefillCalibration: Spread
+	/** Holds learn's prefill rate over the one-worker control's, present where its prefill ran. */
+	readonly prefillControl?: Spread
+	/** Holds, per round past round 0, the `learn` and `again` rates of the prefill and each prompt. */
+	readonly pairs: readonly CpuPair[]
 	/** Holds every check where learn and Ollama counted one prompt otherwise. */
 	readonly mismatched: readonly CpuCheck[]
 	/** True if every model sat on the CPU, `size_vram` 0, in every round; false otherwise. */
@@ -1171,13 +1191,24 @@ export async function readLoadedCpuArm(
 					})
 				: undefined
 		held.unshift(...(drafter === undefined ? [] : [drafter]))
+		const prefilled = family === 'smol'
 		const { rows, checks, placements } = await readCpuRounds(
 			url,
-			[{ family, name, backbone, single, ...(drafter === undefined ? {} : { drafter }) }],
+			[
+				{
+					family,
+					name,
+					backbone,
+					single,
+					prefilled,
+					...(drafter === undefined ? {} : { drafter }),
+				},
+			],
 			readme,
 			rounds,
 		)
 		const names = HARNESS_PROMPTS.map((entry) => entry.name)
+		const learnPrefill = readCpuValues(rows, family, 'learn', 'prefill', 'prefill')
 		return {
 			prefill: summarizeRatio(
 				readCpuValues(rows, family, 'ollama', 'prefill', 'prefill'),
@@ -1210,6 +1241,28 @@ export async function readLoadedCpuArm(
 					readCpuValues(rows, family, 'single', 'decode', prompt),
 				),
 			),
+			prefillCalibration: summarizeRatio(
+				learnPrefill,
+				readCpuValues(rows, family, 'again', 'prefill', 'prefill'),
+			),
+			...(prefilled
+				? {
+						prefillControl: summarizeRatio(
+							learnPrefill,
+							readCpuValues(rows, family, 'single', 'prefill', 'prefill'),
+						),
+					}
+				: {}),
+			pairs: ['prefill', ...names].flatMap((prompt) => {
+				const measure = prompt === 'prefill' ? 'prefill' : 'decode'
+				const again = readCpuValues(rows, family, 'again', measure, prompt)
+				return readCpuValues(rows, family, 'learn', measure, prompt).map((learn, index) => ({
+					round: index + 1,
+					prompt,
+					learn,
+					again: again[index] ?? Number.NaN,
+				}))
+			}),
 			mismatched: checks.filter(
 				(check) => check.ollama !== undefined && check.ollama !== check.learn,
 			),

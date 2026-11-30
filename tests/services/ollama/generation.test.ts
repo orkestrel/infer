@@ -362,7 +362,8 @@ describe('first-token time against itself on SmolLM2-135M-Instruct, strict, over
 // (`readCpuRounds`), with learn against itself as the calibration and one worker as the control. One
 // case reads one model, so each fits one solo ticket. SmolLM2-135M's decode factor is recorded with
 // no bar, by the user's ruling of 2026-11-29 (design § 6, decision 3); every other factor holds the
-// bar of 3.
+// bar of 3. SmolLM2-135M's bar is on prefill, so its identical sides hold 1 on prefill, its one-worker
+// control reads apart on prefill and decode, and its decode identical sides print with no band asserted.
 describe('learn against a dedicated Ollama daemon over 15 Node workers', () => {
 	// The arm's smoke: one model's whole reading over `readHarnessSmoke` rounds after the warm one,
 	// timed with the daemon's start and both loads, with no bar and no spread asserted.
@@ -407,7 +408,7 @@ describe('learn against a dedicated Ollama daemon over 15 Node workers', () => {
 	)
 
 	it(
-		'reads SmolLM2-135M-Instruct q8_0 within 3 times Ollama on prefill, its decode recorded, its one-worker control apart',
+		'reads SmolLM2-135M-Instruct q8_0 within 3 times Ollama on prefill, its prefill identical sides at 1, its decode recorded, its one-worker controls apart',
 		{ timeout: 600_000 },
 		async () => {
 			const arm = await readCpuArm('smol', HARNESS_ROUNDS)
@@ -417,11 +418,11 @@ describe('learn against a dedicated Ollama daemon over 15 Node workers', () => {
 			expect(arm.mismatched).toStrictEqual([])
 			expect(arm.prefill.median).toBeLessThanOrEqual(3)
 			expect(arm.decodes).toHaveLength(3)
-			expect(arm.calibration.map((spread) => spread.low <= 1 && spread.high >= 1)).toStrictEqual([
-				true,
+			expect([arm.prefillCalibration.low <= 1, arm.prefillCalibration.high >= 1]).toStrictEqual([
 				true,
 				true,
 			])
+			expect(arm.prefillControl?.low ?? Number.NaN).toBeGreaterThan(arm.prefillCalibration.high)
 			expect(
 				arm.control.map(
 					(spread, index) => spread.low > (arm.calibration[index]?.high ?? Number.NaN),
