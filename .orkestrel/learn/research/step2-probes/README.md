@@ -668,3 +668,27 @@ An investigation, claiming nothing: one warm encode of the sealed image, then tw
   ggml's `ggml_table_gelu_f16`, a function of the input's half-precision value alone between
   `-GELU_LIMIT` and `GELU_LIMIT`, and `roundHalf` (`:7744`) finds that value through `Math.log2` and
   powers of two. A 1,200-patch encode evaluates it 44.2 million times (1,200 × 3,072 × 12).
+
+## `s2-gelu`, read (2026-11-30, journals `tmp/units/s2-gelu-1` to `-19`, gates `s2-gelu-gate-1` to `-11`)
+
+Claim 8's one exact fix, by the user's ruling. The encoder's `#activate` reads its GELU from a table of
+every half-precision input: `narrowHalf` turns a single-precision value's bits into its half-precision
+bits, ties to even; `buildGELUTable` fills 65,536 entries from `computeGELU` itself, one table per
+encoder (about 27 ms to build); `computeTableGELU` keeps `computeGELU`'s two limit branches and reads the
+table. Folded as `fcf9d27`.
+
+- **A premise corrected by its test:** the brief's entry `computeGELU(widenHalf(h))` fails at exactly
+  ±10, where an input just inside the limit rounds to ±10 and the tanh form gives -0 while
+  `computeGELU(-10)` takes its limit branch and gives +0. The first test run caught it (1 case, 3
+  inputs); the ±10 entries come from a value inside the limit that rounds to ±10.
+- **Equality:** the table path and `narrowHalf` equal `computeGELU` and `roundHalf(Math.fround(·))` by
+  `Object.is` on 256,036 inputs (every half-precision value, every midpoint and its two single-precision
+  neighbours in both signs, ±10 and their neighbours, both zeros, NaN with payloads, subnormals, the
+  largest single-precision values). A mutation of the tie rule to ties away from zero failed 2 cases,
+  one with 31,744 mismatches; restored, all passed.
+- **The encoder's bytes unchanged:** 34 encodes (the sealed `images-004` image and 33 real images) in
+  each mode read the same digests before and after (`tmp/probes/s2-gelu/digests-{before,after}-{strict,fast}.json`).
+- **Speed, the stages probe solo:** the 1,200-patch encode 6,042.1 ms against 21,836.5 before; decode
+  62.3, preparation 212.0, the sequence's build 0.4, the first token over the image sequence 3,044.8 ms
+  and over the text control 3,042.5 ms (both about 265 ms above the earlier reading, so a host
+  difference, not the change). The strict digest ticket dropped from 176.1 s to 53.3 s.
