@@ -1414,6 +1414,41 @@ export function widenHalf(bits: number): number {
 }
 
 /**
+ * Narrows a single-precision value's 32 bits to the 16 bits of its nearest half-precision value,
+ * ties to even.
+ *
+ * @remarks
+ * It rounds by bit arithmetic alone, as `roundHalf` rounds the same value: a magnitude that rounds to
+ * 65,520 or more gives the infinity of its sign, a magnitude at or below half the smallest subnormal
+ * gives the zero of its sign, an infinity keeps its sign, and NaN gives the quiet NaN `0x7e00` with
+ * its sign.
+ *
+ * @param bits - The single-precision value's 32 bits, as an unsigned integer
+ * @returns The half-precision value's 16 bits
+ *
+ * @example
+ * ```ts
+ * narrowHalf(0x3f80_0000) // 0x3c00, which is 1
+ * ```
+ */
+export function narrowHalf(bits: number): number {
+	const sign = (bits >>> 16) & 0x8000
+	const exponent = (bits >>> 23) & 0xff
+	const fraction = bits & 0x7f_ffff
+	if (exponent === 0xff) return sign | (fraction === 0 ? 0x7c00 : 0x7e00)
+	if (exponent > 142) return sign | 0x7c00
+	const normal = exponent > 112
+	const shift = normal ? 13 : 126 - exponent
+	if (shift > 24) return sign
+	const significand = normal ? ((exponent - 112) << 23) | fraction : fraction | 0x80_0000
+	const quotient = significand >>> shift
+	const rest = significand & ((1 << shift) - 1)
+	const halfway = 1 << (shift - 1)
+	const round = rest > halfway || (rest === halfway && (quotient & 1) === 1) ? 1 : 0
+	return sign | (quotient + round)
+}
+
+/**
  * Reads one block's half-precision scale and refuses a scale that is infinite or NaN.
  *
  * @remarks
@@ -11474,6 +11509,53 @@ export function computeGELU(value: number): number {
 	return roundHalf(
 		Math.fround(Math.fround(0.5 * x) * Math.fround(1 + Math.fround(Math.tanh(inner)))),
 	)
+}
+
+/**
+ * Builds the table of `computeGELU` at every half-precision value, indexed by the value's 16 bits.
+ *
+ * @remarks
+ * Entry `bits` holds what `computeGELU` returns for every number strictly between `-GELU_LIMIT`
+ * and `GELU_LIMIT` that rounds to that half-precision value: `computeGELU(widenHalf(bits))`, and at
+ * `±GELU_LIMIT` the GELU of a number inside the limit that rounds to it, because `computeGELU`
+ * returns 0 at `-GELU_LIMIT` itself where the rounded tanh form gives -0. 65,536 entries in 256 KB.
+ *
+ * @returns The table
+ *
+ * @example
+ * ```ts
+ * buildGELUTable()[0x3c00] // 0.84130859375, the GELU of 1
+ * ```
+ */
+export function buildGELUTable(): Float32Array<ArrayBuffer> {
+	return Float32Array.from({ length: 0x1_0000 }, (_, bits) => {
+		const value = widenHalf(bits)
+		return computeGELU(Math.abs(value) === GELU_LIMIT ? value * (1 - 2 ** -24) : value)
+	})
+}
+
+/**
+ * Computes `computeGELU` of a single-precision number through the table `buildGELUTable` builds.
+ *
+ * @remarks
+ * It returns what `computeGELU` returns for the same number, bit for bit: 0 at or below
+ * `-GELU_LIMIT`, the number itself at or above `GELU_LIMIT`, and otherwise the table's entry at the
+ * half-precision bits `narrowHalf` rounds the number to.
+ *
+ * @param table - The table `buildGELUTable` builds
+ * @param value - The number, a single-precision value
+ * @param bits - The number's 32 bits
+ * @returns The GELU, a half-precision value
+ *
+ * @example
+ * ```ts
+ * computeTableGELU(buildGELUTable(), 1, 0x3f80_0000) // 0.84130859375
+ * ```
+ */
+export function computeTableGELU(table: Float32Array, value: number, bits: number): number {
+	if (value <= -GELU_LIMIT) return 0
+	if (value >= GELU_LIMIT) return value
+	return table[narrowHalf(bits)] ?? Number.NaN
 }
 
 /**

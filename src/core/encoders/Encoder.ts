@@ -13,13 +13,14 @@ import type {
 	VisionLayout,
 } from '../types.js'
 import {
+	buildGELUTable,
 	checkDestroyed,
 	checkEncoderImage,
 	checkEncoderOptions,
 	checkSignal,
-	computeGELU,
 	computePatchAngles,
 	computePatchPositions,
+	computeTableGELU,
 	computeVisionLayout,
 	digestBytes,
 	rotatePatchRows,
@@ -74,6 +75,8 @@ export class Encoder implements EncoderInterface {
 	readonly #weights: ProjectorLayout
 	readonly #layout: VisionLayout
 	readonly #view: Float32Array
+	readonly #words: Uint32Array
+	readonly #table: Float32Array
 	readonly #encodes = new Set<Promise<ImageEmbedding>>()
 	#destroyed = false
 
@@ -97,6 +100,8 @@ export class Encoder implements EncoderInterface {
 		this.#weights = weights
 		this.#layout = computeVisionLayout(context.projector, context.limit)
 		this.#view = new Float32Array(context.memory.buffer)
+		this.#words = new Uint32Array(context.memory.buffer)
+		this.#table = buildGELUTable()
 	}
 
 	get projector(): Projector {
@@ -272,11 +277,17 @@ export class Encoder implements EncoderInterface {
 		}
 	}
 
-	// Replaces `length` elements in place with their GELU.
+	// Replaces `length` elements in place with their GELU, read from the encoder's half-precision table.
 	#activate(offset: number, length: number): void {
 		const view = this.#view
+		const words = this.#words
+		const table = this.#table
 		for (let index = 0; index < length; index += 1) {
-			view[offset + index] = computeGELU(view[offset + index] ?? 0)
+			view[offset + index] = computeTableGELU(
+				table,
+				view[offset + index] ?? 0,
+				words[offset + index] ?? 0,
+			)
 		}
 	}
 }

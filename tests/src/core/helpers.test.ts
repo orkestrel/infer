@@ -142,6 +142,7 @@ import {
 	splitPieces,
 	tokenizerToMetadata,
 	widenHalf,
+	narrowHalf,
 	widenTensor,
 	attendRows,
 	buildAttendArguments,
@@ -385,6 +386,8 @@ import {
 	checkVisionCommand,
 	checkVisionContext,
 	computeGELU,
+	buildGELUTable,
+	computeTableGELU,
 	computePatchAngles,
 	computePatchOrder,
 	computePatchPositions,
@@ -8859,6 +8862,80 @@ describe('computeGELU', () => {
 		expect([computeGELU(1), computeGELU(-1)]).toStrictEqual([0.84130859375, -0.1588134765625])
 		expect(computeGELU(1.0001)).toBe(computeGELU(1))
 		expect(computeGELU(9.99)).toBe(9.9921875)
+	})
+})
+
+describe('narrowHalf', () => {
+	it('returns the half-precision bits nearest a single-precision value, ties to even, overflow to infinity, and NaN quiet', () => {
+		expect(
+			[
+				0x3f80_0000, 0x3f80_1000, 0x3f80_3000, 0xbf80_2000, 0x3300_0000, 0x3340_0000, 0x477f_efff,
+				0x477f_f000, 0x8000_0000, 0x0000_0001, 0x7f80_0000, 0xff80_0000, 0x7fc0_0001, 0xffff_ffff,
+			].map((bits) => narrowHalf(bits)),
+		).toStrictEqual([
+			0x3c00, 0x3c00, 0x3c02, 0xbc01, 0x0000, 0x0001, 0x7bff, 0x7c00, 0x8000, 0x0000, 0x7c00,
+			0xfc00, 0x7e00, 0xfe00,
+		])
+	})
+})
+
+describe('buildGELUTable', () => {
+	it('holds what computeGELU gives every number inside the limits that rounds to each half-precision value, at its 16 bits', () => {
+		const table = buildGELUTable()
+		expect(table).toHaveLength(0x1_0000)
+		expect([table[0x3c00], table[0xbc00], table[0x0000], table[0x48ff]]).toStrictEqual([
+			0.84130859375, -0.1588134765625, 0, 9.9921875,
+		])
+		expect(Object.is(table[0x8000], -0)).toBe(true)
+		expect(table[0x7e00]).toBeNaN()
+		expect([Object.is(table[0xc900], -0), table[0x4900]]).toStrictEqual([true, 10])
+	})
+})
+
+describe('computeTableGELU', () => {
+	it("returns computeGELU's value, and `narrowHalf` the bits roundHalf rounds to, on every half-precision value, each midpoint and its neighbours, and the limits", () => {
+		const middles = new Uint32Array(
+			Float32Array.from(
+				{ length: 0x7c00 },
+				(_, bits) => (widenHalf(bits) + Math.min(widenHalf(bits + 1), 65_536)) / 2,
+			).buffer,
+		)
+		const limits = new Uint32Array(
+			Float32Array.of(10, -10, 10.5, -10.5, 65_519, 65_520, -65_520, 1e6, -1e6).buffer,
+		)
+		const words = Uint32Array.from([
+			...new Uint32Array(
+				Float32Array.from({ length: 0x1_0000 }, (_, bits) => widenHalf(bits)).buffer,
+			),
+			...[...middles].flatMap((word) =>
+				[word - 1, word, word + 1].flatMap((step) => [step, step + 0x8000_0000]),
+			),
+			...[...limits].flatMap((word) => [word - 1, word, word + 1]),
+			0x0000_0001,
+			0x007f_ffff,
+			0x8000_0001,
+			0x807f_ffff,
+			0x7f7f_ffff,
+			0xff7f_ffff,
+			0x7fc0_0001,
+			0xffff_ffff,
+			0x7f80_0001,
+		])
+		const inputs = new Float32Array(words.buffer)
+		const table = buildGELUTable()
+		expect(inputs).toHaveLength(256_036)
+		expect(
+			Array.from(inputs).filter(
+				(value, index) => !Object.is(widenHalf(narrowHalf(words[index] ?? 0)), roundHalf(value)),
+			),
+		).toStrictEqual([])
+		expect(
+			Array.from(inputs).filter(
+				(value, index) =>
+					!Object.is(computeTableGELU(table, value, words[index] ?? 0), computeGELU(value)),
+			),
+		).toStrictEqual([])
+		expect(computeTableGELU(table, 1, 0x3f80_0000)).toBe(0.84130859375)
 	})
 })
 
