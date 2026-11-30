@@ -26,14 +26,21 @@ import {
 	sumStudyQwen35Counts,
 } from '../../setupStudy.js'
 import { QWEN35_DIGEST } from '../../setupServer.js'
+import {
+	HARNESS_DRAFT_ARMS,
+	HARNESS_PROMPTS,
+	HARNESS_ROUNDS,
+	readDraftArm,
+	readHarnessSmoke,
+} from '../../setupOllama.js'
 import { matchesStudyAgreementDecisive } from '../../../studies/generation/index.js'
 import { requireValue } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 
-// Claim 6 of step 1's design, but for its timing solo: learn's greedy tokens on Ollama's 0.8B files in
-// the fast mode with the draft at 2 and without it, against each other and Ollama's, and learn's
-// accepted and generated draft counts against the daemon log's, within the share the sealed rubric
-// states. Learn's runs are the committed rows tests/services/ollama/fixtures/draftRows.json,
+// Claim 6 of step 1's design, its timing in the last suite: learn's greedy tokens on Ollama's 0.8B
+// files in the fast mode with the draft at 2 and without it, against each other and Ollama's, and
+// learn's accepted and generated draft counts against the daemon log's, within the share the sealed
+// rubric states. Learn's runs are the committed rows tests/services/ollama/fixtures/draftRows.json,
 // recorded on 2026-11-29 before any comparison, read against the committed replay
 // tests/services/ollama/fixtures/draft.json, one sealed result a scenario; one pair is run again
 // here from this source. The reserve and open rows are not scored. The sealed `tokens` rule
@@ -317,6 +324,54 @@ describe('Drafter', () => {
 			} finally {
 				await backbone.destroy()
 			}
+		},
+	)
+})
+
+// Claim 6's timing, promoted from `s2-draft-trim`'s solo reading (journal `s2-draft-trim-17`), run
+// `--solo`: the drafted run against the plain run on the three sealed draft prompts, unsalted, in the
+// fast mode on 15 Node workers, with the plain run's identical side, interleaved with the order
+// turning each round, read rounds after one unread round (`readDraftArm`). The verdict is read from
+// the printed lines; the case asserts equal tokens and an identical-sides band that holds 1.
+describe('the draft against plain generation on the three sealed draft prompts, fast and unsalted, over 15 Node workers', () => {
+	// The timing's smoke: the whole reading over `readHarnessSmoke` rounds after the unread one, timed
+	// with both loads, with no band asserted.
+	it(
+		'runs the draft timing whole over LEARN_HARNESS_SMOKE rounds after the unread one, its tokens equal, and times it',
+		{ timeout: 290_000 },
+		async () => {
+			const rounds = readHarnessSmoke()
+			const started = performance.now()
+			const arm = await readDraftArm(rounds)
+			console.info(
+				`smoke, claim 6: ${rounds} rounds after the unread one in ${((performance.now() - started) / 1000).toFixed(1)} s with both loads; ${JSON.stringify(arm)}`,
+			)
+			expect([arm.digest, arm.draft]).toStrictEqual([QWEN35_DIGEST, STUDY_QWEN35_DRAFT_DIGEST])
+			expect(arm.rows).toBe((rounds + 1) * HARNESS_PROMPTS.length * HARNESS_DRAFT_ARMS.length)
+			expect(
+				arm.prompts.map((entry) => [entry.prompt, entry.ratio.count, entry.equal]),
+			).toStrictEqual(HARNESS_PROMPTS.map((entry) => [entry.name, rounds, true]))
+		},
+	)
+
+	it(
+		'reads each prompt’s drafted total over plain with equal tokens, its identical sides holding 1',
+		{ timeout: 600_000 },
+		async () => {
+			const arm = await readDraftArm(HARNESS_ROUNDS)
+			for (const entry of arm.prompts) {
+				console.info(
+					`claim 6, ${entry.prompt}: drafted over plain median ${entry.ratio.median.toFixed(3)}, lowest ${entry.ratio.low.toFixed(3)}, highest ${entry.ratio.high.toFixed(3)}; identical sides ${entry.identical.low.toFixed(3)} to ${entry.identical.high.toFixed(3)}; tokens equal ${String(entry.equal)}; drafted ${entry.drafted.median.toFixed(1)} ms, plain ${entry.plain.median.toFixed(1)} ms`,
+				)
+			}
+			console.info(`claim 6, the host busy ${arm.busy.toFixed(3)}; ${JSON.stringify(arm)}`)
+			expect([arm.digest, arm.draft]).toStrictEqual([QWEN35_DIGEST, STUDY_QWEN35_DRAFT_DIGEST])
+			expect(
+				arm.prompts.map((entry) => [entry.prompt, entry.ratio.count, entry.equal]),
+			).toStrictEqual(HARNESS_PROMPTS.map((entry) => [entry.name, HARNESS_ROUNDS, true]))
+			expect(
+				arm.prompts.map((entry) => entry.identical.low <= 1 && entry.identical.high >= 1),
+			).toStrictEqual(HARNESS_PROMPTS.map(() => true))
 		},
 	)
 })

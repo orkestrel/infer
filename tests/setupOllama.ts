@@ -12,10 +12,13 @@ import type {
 	BackboneInterface,
 	ByteSourceInterface,
 	DrafterInterface,
+	ImageTensor,
 	SequenceEntry,
 	TokenizerInterface,
 } from '@src/core'
+import type { SpeedReading } from './setup.js'
 import type { PageAdapter, PageGeneration, PageGreedy, PageSpeedRow } from './setupBrowser.js'
+import type { RegistryFile } from './setupServer.js'
 import type {
 	StudyAgreementCriterion,
 	StudyAgreementReplay,
@@ -23,6 +26,7 @@ import type {
 	StudyGenerationPlacement,
 } from '../studies/generation/index.js'
 import { Browser } from '@orkestrel/browser/server'
+import { decodeBase64 } from '@orkestrel/codec'
 import { isArray, isNumber, isRecord, isString, parseJSON } from '@orkestrel/contract'
 import { requireValue } from '@orkestrel/test'
 import { mkdirSync } from 'node:fs'
@@ -36,10 +40,25 @@ import {
 	parseStudyAgreementReplay,
 	selectStudyAgreementScenarios,
 } from '../studies/generation/index.js'
-import { createBackbone, createDrafter, createThreadExecutor } from '@src/core'
+import {
+	buildImageSequence,
+	countSequenceRows,
+	createBackbone,
+	createDrafter,
+	createEncoder,
+	createThreadExecutor,
+	decodeImage,
+	prepareImage,
+} from '@src/core'
 import { createFileSource, createNodeThreadHost, createRangeHandler } from '@src/server'
 import { StudyGenerationDaemon } from '../studies/generation/daemons/StudyGenerationDaemon.js'
-import { computeMedian, cutState } from './setup.js'
+import {
+	buildSpeedShape,
+	computeMedian,
+	cutState,
+	readGenerationSpeed,
+	SPEED_PREFILL,
+} from './setup.js'
 import {
 	OLLAMA_MODELS,
 	QWEN35_ROOT,
@@ -48,10 +67,12 @@ import {
 	WORKSPACE_ROOT,
 } from './setupServer.js'
 import {
+	findStudyQwen35Body,
 	parseStudyQwenArm,
 	readStudyOllamaExecutable,
 	readStudyPort,
 	readStudyProfile,
+	readStudyQwen35SetRequests,
 	STUDY_QWEN_REPLAY,
 } from './setupStudy.js'
 
@@ -1722,4 +1743,442 @@ export function parseGreedyReply(
 export function findUndecided(margins: readonly number[], margin: number): number {
 	const index = margins.findIndex((gap) => !(gap >= margin))
 	return index === -1 ? margins.length : index
+}
+
+/** Lists the arms of the draft timing, in the order an even round runs them: the plain run, its identical side, and the drafted run. */
+export const HARNESS_DRAFT_ARMS: ReadonlyArray<{ readonly arm: string; readonly draft: boolean }> =
+	Object.freeze([
+		Object.freeze({ arm: 'learn', draft: false }),
+		Object.freeze({ arm: 'again', draft: false }),
+		Object.freeze({ arm: 'drafted', draft: true }),
+	])
+
+/** Holds one run of the draft timing: the prompt's name, the arm, the round, the total time, and the tokens. */
+export interface DraftRow {
+	readonly prompt: string
+	readonly arm: string
+	readonly round: number
+	/** Holds the milliseconds from the generation's start to its last token. */
+	readonly total: number
+	readonly tokens: readonly number[]
+}
+
+/** Holds the draft timing's summary for one prompt, over the read rounds. */
+export interface DraftPrompt {
+	/** Holds the prompt's name in `HARNESS_PROMPTS`. */
+	readonly prompt: string
+	/** Holds the drafted run's total time over the plain run's, by round. */
+	readonly ratio: Spread
+	/** Holds the identical side's total time over the plain run's, by round. */
+	readonly identical: Spread
+	/** Holds the drafted run's total times, in milliseconds. */
+	readonly drafted: Spread
+	/** Holds the plain run's total times, in milliseconds. */
+	readonly plain: Spread
+	/** True if every arm's tokens equal the plain run's in its round, the unread round's included; false otherwise. */
+	readonly equal: boolean
+}
+
+/** Holds the draft timing's reading: the files' digests, each prompt's summary, the runs, and the host's load. */
+export interface DraftArm {
+	/** Holds the backbone's digest. */
+	readonly digest: string
+	/** Holds the draft file's digest. */
+	readonly draft: string
+	readonly prompts: readonly DraftPrompt[]
+	/** Holds the count of runs read, the unread round's included. */
+	readonly rows: number
+	/** Holds the share of processor time the host spent busy during the reading. */
+	readonly busy: number
+}
+
+/**
+ * Reads claim 6's timing: generation with the draft against without it on Qwen3.5-0.8B's `q8_0` file
+ * and its draft file, in the fast mode on `HARNESS_WORKERS` workers at `HARNESS_LIMIT`, each
+ * `HARNESS_PROMPTS` prompt rendered unsalted with thinking off and generating `HARNESS_DECODE`
+ * greedy tokens, the draft at `HARNESS_COUNT` proposals. Each round runs every prompt on each
+ * `HARNESS_DRAFT_ARMS` arm on an emptied cache, the order turning every round; round 0 warms every
+ * arm and the summary skips it.
+ *
+ * @remarks
+ * `s2-draft-trim`'s solo reading (journal `s2-draft-trim-17`) read 0.955, 0.864, and 0.864 by this
+ * method. Thrown as `summarizeRatio` throws on an empty or non-finite reading.
+ *
+ * @param rounds - The rounds after the warm round
+ * @returns The reading
+ *
+ * @example
+ * ```ts
+ * (await readDraftArm(HARNESS_ROUNDS)).prompts.map((entry) => entry.ratio.median)
+ * ```
+ */
+export async function readDraftArm(rounds: number): Promise<DraftArm> {
+	const before = readHostLoad()
+	const backbone = await createBackbone(await createFileSource(join(QWEN35_ROOT, 'model.gguf')), {
+		executor: createThreadExecutor(createNodeThreadHost({ size: HARNESS_WORKERS })),
+		strict: false,
+		limit: HARNESS_LIMIT,
+	})
+	try {
+		const drafter = await createDrafter(await createFileSource(join(QWEN35_ROOT, 'draft.gguf')), {
+			backbone,
+			executor: createThreadExecutor(createNodeThreadHost({ size: HARNESS_WORKERS })),
+			count: HARNESS_COUNT,
+		})
+		try {
+			const rows: DraftRow[] = []
+			for (const round of Array.from({ length: rounds + 1 }, (_, index) => index)) {
+				for (const entry of HARNESS_PROMPTS) {
+					const prompt = backbone.tokenizer.encode(renderQwenPrompt(entry.question))
+					const arms = round % 2 === 0 ? HARNESS_DRAFT_ARMS : HARNESS_DRAFT_ARMS.toReversed()
+					for (const { arm, draft } of arms) {
+						await emptyBackboneCache(backbone, prompt)
+						const run = await timeGeneration(
+							backbone.generate(prompt, {
+								limit: HARNESS_DECODE,
+								...(draft ? { drafter } : {}),
+							}),
+						)
+						rows.push({
+							prompt: entry.name,
+							arm,
+							round,
+							total: (run.times.at(-1) ?? Number.NaN) - run.started,
+							tokens: run.tokens,
+						})
+					}
+				}
+			}
+			return {
+				digest: backbone.digest,
+				draft: drafter.digest,
+				prompts: HARNESS_PROMPTS.map(({ name }) => {
+					const own = rows.filter((row) => row.prompt === name)
+					const [plain = [], again = [], drafted = []] = HARNESS_DRAFT_ARMS.map(({ arm }) =>
+						own.filter((row) => row.arm === arm && row.round > 0).map((row) => row.total),
+					)
+					return {
+						prompt: name,
+						ratio: summarizeRatio(drafted, plain),
+						identical: summarizeRatio(again, plain),
+						drafted: summarizeSpread(drafted),
+						plain: summarizeSpread(plain),
+						equal: own.every(
+							(row) =>
+								row.tokens.join(',') ===
+								own
+									.find((other) => other.round === row.round && other.arm === 'learn')
+									?.tokens.join(','),
+						),
+					}
+				}),
+				rows: rows.length,
+				busy: computeHostBusy(before, readHostLoad()),
+			}
+		} finally {
+			await drafter.destroy()
+		}
+	} finally {
+		await backbone.destroy()
+	}
+}
+
+/** Names the sealed `images` request whose one image, 650 × 490 pixels, prepares to a 640 × 480 grid of 300 rows. */
+export const HARNESS_IMAGE_SCENARIO = 'images-004'
+
+/** Holds the grid the image of `HARNESS_IMAGE_SCENARIO` prepares to on Qwen3.5-0.8B's projector. */
+export const HARNESS_IMAGE_GRID: ImageTensor['grid'] = Object.freeze({
+	width: 640,
+	height: 480,
+	columns: 20,
+	rows: 15,
+})
+
+/** Holds the name the image arm's model takes in the dedicated daemon's store. */
+export const HARNESS_IMAGE_MODEL = 's2-read:image'
+
+/** Holds the tokens each image request to the dedicated daemon generates: more than one, so the reply streams a line with text even when its first token's bytes end inside a character. */
+export const HARNESS_IMAGE_PREDICT = 4
+
+/** Lists the arms of the image arm, in the order an even round runs them: learn, its identical side, and Ollama. */
+export const HARNESS_IMAGE_ARMS: readonly string[] = Object.freeze(['learn', 'again', 'ollama'])
+
+/** Holds one generate request to the dedicated daemon that carries images, in Ollama's wire shape. */
+export interface OllamaImageRequest extends OllamaRequest {
+	/** Holds each image, as Base64 text. */
+	readonly images: readonly string[]
+}
+
+/** Holds one reading of the image arm: the arm, the round, the time to the first token, and the prompt's rows. */
+export interface ImageRow {
+	readonly arm: string
+	readonly round: number
+	/** Holds the milliseconds from the request's start to its first token. */
+	readonly value: number
+	/** Holds the prompt's rows: learn's sequence rows, or Ollama's `prompt_eval_count`. */
+	readonly count: number
+}
+
+/** Holds the image arm's summary: the first-token ratios, each side's times, the counts, the grid, the placement, and the daemon's stop. */
+export interface ImageArm {
+	/** Holds learn's time to the first token over Ollama's, by round. */
+	readonly ratio: Spread
+	/** Holds the identical side's time to the first token over learn's, by round. */
+	readonly identical: Spread
+	/** Holds learn's times to the first token, in milliseconds. */
+	readonly learn: Spread
+	/** Holds Ollama's time to the first token in each round, in milliseconds, the warm round 0 first. */
+	readonly ollama: readonly number[]
+	/** Holds, per round, the prompt rows each learn side counted and Ollama counted, in `HARNESS_IMAGE_ARMS` order. */
+	readonly counts: ReadonlyArray<readonly number[]>
+	/** Holds the grid the image prepared to. */
+	readonly grid: ImageTensor['grid']
+	/** Holds the backbone's and the projector's digests. */
+	readonly digests: readonly string[]
+	/** True if the model sat on the CPU, `size_vram` 0, in every round; false otherwise. */
+	readonly placed: boolean
+	/** Holds the share of processor time the host spent busy during the reading. */
+	readonly busy: number
+	/** True if the daemon stopped and its port was free after; false otherwise. */
+	readonly stopped: boolean
+}
+
+/**
+ * Reads claim 8's first-token row: the image prompt of `HARNESS_IMAGE_SCENARIO`, sent to a dedicated
+ * daemon on the `qwen` profile's loopback origin with Qwen3.5-0.8B's `q8_0` file and its projector in
+ * a store under `HARNESS_ROOT`, against learn on the same files over `HARNESS_WORKERS` workers in the
+ * fast mode, interleaved by `readLoadedImageArm`; then stops the daemon.
+ *
+ * @remarks
+ * Thrown when the daemon's port is taken, or when the sealed request carries no prompt or image.
+ *
+ * @param rounds - The rounds after the warm round
+ * @returns The summary
+ *
+ * @example
+ * ```ts
+ * (await readImageArm(HARNESS_ROUNDS)).ratio.median
+ * ```
+ */
+export async function readImageArm(rounds: number): Promise<ImageArm> {
+	const url = checkDedicatedOrigin(
+		requireValue((await readStudyProfile('qwen')).provider, 'the qwen profile’s provider').url,
+	)
+	const port = Number(new URL(url).port)
+	if (!(await readStudyPort(port))) throw new Error(`The daemon's port ${port} is taken.`)
+	const body = findStudyQwen35Body(
+		await readStudyQwen35SetRequests('images'),
+		HARNESS_IMAGE_SCENARIO,
+	)
+	const daemon = new StudyGenerationDaemon({
+		executable: readStudyOllamaExecutable(),
+		url,
+		store: join(HARNESS_ROOT, 'store'),
+		workspace: '.',
+	})
+	const prepared = await daemon.prepare([
+		{
+			name: HARNESS_IMAGE_MODEL,
+			file: join(QWEN35_ROOT, 'model.gguf'),
+			projector: join(QWEN35_ROOT, 'projector.gguf'),
+		},
+	])
+	await daemon.start(prepared.map((model) => ({ name: model.name, digest: model.digest })))
+	const summary = await readLoadedImageArm(url, body, rounds).catch(async (cause: unknown) => {
+		await daemon.stop()
+		throw cause
+	})
+	const stopped = await daemon.stop()
+	return { ...summary, stopped: stopped && (await readStudyPort(port)) }
+}
+
+/**
+ * Reads the image arm against a started daemon: loads learn's backbone and encoder, then per round
+ * opens the sealed prompt's user turn with the round's label, so no request shares a cached prefix
+ * with an earlier one, and times the first token on each `HARNESS_IMAGE_ARMS` arm, the order turning
+ * every round. A learn side times the image's Base64 decode, its decode and preparation, the encode,
+ * and the first token on an emptied cache; Ollama's side times the request from its send to the first
+ * token's line. Round 0 warms every arm and the ratios skip it.
+ *
+ * @param url - The started daemon's origin
+ * @param body - The sealed request's body, with its `prompt` and its `images`
+ * @param rounds - The rounds after the warm round
+ * @returns The summary, apart from the daemon's stop
+ *
+ * @example
+ * ```ts
+ * await readLoadedImageArm(url, body, HARNESS_ROUNDS)
+ * ```
+ */
+export async function readLoadedImageArm(
+	url: string,
+	body: Readonly<Record<string, unknown>>,
+	rounds: number,
+): Promise<Omit<ImageArm, 'stopped'>> {
+	const { prompt, images } = body
+	const image = isArray(images) ? images[0] : undefined
+	if (!isString(prompt) || !isString(image)) {
+		throw new Error(`The sealed ${HARNESS_IMAGE_SCENARIO} request carries no prompt or image.`)
+	}
+	const before = readHostLoad()
+	const backbone = await createBackbone(await createFileSource(join(QWEN35_ROOT, 'model.gguf')), {
+		executor: createThreadExecutor(createNodeThreadHost({ size: HARNESS_WORKERS })),
+		strict: false,
+		limit: HARNESS_LIMIT,
+	})
+	try {
+		const encoder = await createEncoder(
+			await createFileSource(join(QWEN35_ROOT, 'projector.gguf')),
+			{
+				executor: createThreadExecutor(createNodeThreadHost({ size: HARNESS_WORKERS })),
+				strict: false,
+			},
+		)
+		try {
+			const grid = prepareImage(
+				decodeImage(requireValue(decodeBase64(image), 'the image’s bytes')),
+				encoder.projector,
+			).grid
+			const rows: ImageRow[] = []
+			const placements: Array<readonly StudyGenerationPlacement[]> = []
+			for (const round of Array.from({ length: rounds + 1 }, (_, index) => index)) {
+				const text = prompt.replace(
+					'<|im_start|>user\n',
+					`<|im_start|>user\n${renderHarnessLabel(round, 0)}. `,
+				)
+				const steps = [
+					...HARNESS_IMAGE_ARMS.filter((arm) => arm !== 'ollama').map((arm) => async () => {
+						await emptyBackboneCache(backbone, backbone.tokenizer.encode(text))
+						const begun = performance.now()
+						const raster = decodeImage(requireValue(decodeBase64(image), 'the image’s bytes'))
+						const embedding = await encoder.encode(prepareImage(raster, encoder.projector))
+						const sequence = buildImageSequence(backbone.tokenizer, text, [embedding])
+						const run = await timeGeneration(backbone.generate(sequence, { limit: 1 }))
+						rows.push({
+							arm,
+							round,
+							value: (run.times[0] ?? Number.NaN) - begun,
+							count: countSequenceRows(sequence),
+						})
+					}),
+					...HARNESS_IMAGE_ARMS.filter((arm) => arm === 'ollama').map((arm) => async () => {
+						const request: OllamaImageRequest = {
+							...buildOllamaRequest(HARNESS_IMAGE_MODEL, text, HARNESS_IMAGE_PREDICT),
+							images: [image],
+						}
+						const reply = await readOllamaGeneration(url, request)
+						rows.push({
+							arm,
+							round,
+							value: (reply.times[0] ?? Number.NaN) - reply.started,
+							count: reply.prompt,
+						})
+					}),
+				]
+				for (const step of round % 2 === 0 ? steps : steps.toReversed()) await step()
+				placements.push(
+					extractStudyGenerationPlacement(
+						parseJSON(await (await fetch(new URL('/api/ps', url))).text()),
+					),
+				)
+			}
+			const [learn = [], again = [], ollama = []] = HARNESS_IMAGE_ARMS.map((arm) =>
+				rows.filter((row) => row.arm === arm && row.round > 0).map((row) => row.value),
+			)
+			return {
+				ratio: summarizeRatio(learn, ollama),
+				identical: summarizeRatio(again, learn),
+				learn: summarizeSpread(learn),
+				ollama: rows.filter((row) => row.arm === 'ollama').map((row) => row.value),
+				counts: Array.from({ length: rounds + 1 }, (_, round) =>
+					HARNESS_IMAGE_ARMS.map(
+						(arm) =>
+							rows.find((row) => row.round === round && row.arm === arm)?.count ?? Number.NaN,
+					),
+				),
+				grid,
+				digests: [backbone.digest, encoder.digest],
+				placed:
+					placements.every((round) => round.length > 0) &&
+					placements.flat().every((placement) => placement.vram === 0),
+				busy: computeHostBusy(before, readHostLoad()),
+			}
+		} finally {
+			await encoder.destroy()
+		}
+	} finally {
+		await backbone.destroy()
+	}
+}
+
+/**
+ * Holds, per key of `OLLAMA_MODELS`, the floor of tokens per second after the first token that the
+ * file's speed gate bars its median at, in the fast mode on `HARNESS_WORKERS` workers. Each floor sits
+ * under the lowest run of the slowest of three solo readings, so the spread those readings show
+ * lies above it.
+ *
+ * @remarks
+ * Fixed on 2026-11-30 from `s2-read-cases`'s solo tickets 10 to 12 on the host `SPEED_READINGS`
+ * names, each a median of 5 timed runs, rounded down to the whole token per second under the slowest
+ * ticket's lowest run: `q8_0` read medians of 47.53, 53.21, and 53.65, the slowest's lowest run
+ * 45.82; `q6_K` 52.72, 52.25, and 52.44, its lowest 51.26; `q4_K_M` 50.42, 48.43, and 49.50, its
+ * lowest 40.86.
+ */
+export const COMPRESSED_FLOORS: Readonly<Record<string, number>> = Object.freeze({
+	q8: 45,
+	q6k: 51,
+	q4km: 40,
+})
+
+/** Holds one compressed file's speed reading: the backbone's digest, the reading, and the host's load. */
+export interface CompressedSpeed {
+	/** Holds the backbone's digest, which equals the file's blob digest. */
+	readonly digest: string
+	readonly reading: SpeedReading
+	/** Holds the share of processor time the host spent busy during the reading. */
+	readonly busy: number
+	/** Holds the host's free bytes of memory after the reading. */
+	readonly free: number
+}
+
+/**
+ * Reads one of Ollama's compressed SmolLM2-135M-Instruct files' generation speed: the speed shape of
+ * `buildSpeedShape` over the model card's text, with `runs` timed runs after the warm-up, on a
+ * backbone over `HARNESS_WORKERS` workers in the fast mode at `SPEED_PREFILL`.
+ *
+ * @param file - The file, a member of `OLLAMA_MODELS`
+ * @param runs - The timed runs
+ * @returns The reading
+ *
+ * @example
+ * ```ts
+ * (await readCompressedSpeed(file, SPEED_RUNS)).reading.rate
+ * ```
+ */
+export async function readCompressedSpeed(
+	file: RegistryFile,
+	runs: number,
+): Promise<CompressedSpeed> {
+	const before = readHostLoad()
+	const [source, card] = await Promise.all([createFileSource(file.path), readModelFiles()])
+	const backbone = await createBackbone(source, {
+		executor: createThreadExecutor(createNodeThreadHost({ size: HARNESS_WORKERS })),
+		strict: false,
+		limit: SPEED_PREFILL,
+	})
+	try {
+		const reading = await readGenerationSpeed(backbone, {
+			...buildSpeedShape(backbone.tokenizer, card.readme),
+			runs,
+		})
+		const after = readHostLoad()
+		return {
+			digest: backbone.digest,
+			reading,
+			busy: computeHostBusy(before, after),
+			free: after.free,
+		}
+	} finally {
+		await backbone.destroy()
+	}
 }

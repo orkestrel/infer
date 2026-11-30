@@ -35,6 +35,7 @@ import {
 	SERVICE_PROMPT,
 	SERVICE_QUESTION,
 	SPEED_PREFILL,
+	SPEED_RUNS,
 	SPEED_TOKENS,
 	UNCLEAN_TEXT,
 } from '../../setup.js'
@@ -47,21 +48,26 @@ import {
 	computeFirstFloor,
 	FIRST_FLOOR,
 	INSTRUCT_ROOT,
+	OLLAMA_MODELS,
 	readCheckpointFiles,
 	readModelFiles,
 	SERVICE_EXECUTORS,
 	SPEED_FLOOR,
 } from '../../setupServer.js'
 import {
+	COMPRESSED_FLOORS,
+	HARNESS_IMAGE_GRID,
 	HARNESS_LIMIT,
 	HARNESS_PROMPTS,
 	HARNESS_ROUNDS,
 	HARNESS_WORKERS,
+	readCompressedSpeed,
 	readCpuArm,
 	readHarnessSmoke,
 	readCpuRounds,
+	readImageArm,
 } from '../../setupOllama.js'
-import { createStudyGenerationFixture } from '../../setupStudy.js'
+import { createStudyGenerationFixture, STUDY_QWEN35_PROJECTOR_DIGEST } from '../../setupStudy.js'
 
 describe.each(INSTRUCT_MODELS)(
 	'greedy generation on $name in the strict mode over 15 Node workers',
@@ -421,6 +427,100 @@ describe('learn against a dedicated Ollama daemon over 15 Node workers', () => {
 					(spread, index) => spread.low > (arm.calibration[index]?.high ?? Number.NaN),
 				),
 			).toStrictEqual([true, true, true])
+		},
+	)
+})
+
+// Claim 8's first-token row, beside claim 5's CPU arm and against the same kind of dedicated CPU-only
+// daemon, run `--solo`: the sealed `images-004` request, whose one image prepares to a 640 × 480 grid,
+// with its user turn opened by each round's label, timed from the request's start to its first token
+// on learn over 15 Node workers in the fast mode and on Ollama, with learn against itself as the
+// identical side, interleaved over the read rounds after one unread round (`readImageArm`). The verdict
+// is read from the printed lines; the case asserts equal prompt counts and an identical-sides band
+// that holds 1.
+describe('the 640 × 480 image prompt’s first token against a dedicated Ollama daemon over 15 Node workers', () => {
+	// The row's smoke: the whole reading over `readHarnessSmoke` rounds after the unread one, timed with
+	// the daemon's start and the loads, with no band asserted.
+	it(
+		'runs the first-token row whole on the sealed images-004 request over LEARN_HARNESS_SMOKE rounds, its prompt counts equal, and times it',
+		{ timeout: 290_000 },
+		async () => {
+			const rounds = readHarnessSmoke()
+			const started = performance.now()
+			const arm = await readImageArm(rounds)
+			console.info(
+				`smoke, claim 8's first token: ${rounds} rounds after the unread one in ${((performance.now() - started) / 1000).toFixed(1)} s with the daemon's start and the loads; ${JSON.stringify(arm)}`,
+			)
+			expect(arm.stopped).toBe(true)
+			expect(arm.placed).toBe(true)
+			expect(arm.digests).toStrictEqual([QWEN35_DIGEST, STUDY_QWEN35_PROJECTOR_DIGEST])
+			expect(arm.grid).toStrictEqual(HARNESS_IMAGE_GRID)
+			expect(arm.counts.filter((counts) => new Set(counts).size !== 1)).toStrictEqual([])
+			expect([arm.ratio.count, arm.ollama.length]).toStrictEqual([rounds, rounds + 1])
+		},
+	)
+
+	it(
+		'reads learn’s first token on the 640 × 480 image prompt over Ollama’s, its prompt counts equal and its identical sides holding 1',
+		{ timeout: 900_000 },
+		async () => {
+			const arm = await readImageArm(HARNESS_ROUNDS)
+			console.info(
+				`claim 8's first token: learn over Ollama median ${arm.ratio.median.toFixed(3)}, lowest ${arm.ratio.low.toFixed(3)}, highest ${arm.ratio.high.toFixed(3)}; identical sides ${arm.identical.low.toFixed(3)} to ${arm.identical.high.toFixed(3)}; learn ${arm.learn.median.toFixed(1)} ms, Ollama by round ${arm.ollama.map((value) => value.toFixed(1)).join(', ')} ms; the host busy ${arm.busy.toFixed(3)}`,
+			)
+			console.info(`claim 8's first token: ${JSON.stringify(arm)}`)
+			expect(arm.stopped).toBe(true)
+			expect(arm.placed).toBe(true)
+			expect(arm.digests).toStrictEqual([QWEN35_DIGEST, STUDY_QWEN35_PROJECTOR_DIGEST])
+			expect(arm.grid).toStrictEqual(HARNESS_IMAGE_GRID)
+			expect(arm.counts.filter((counts) => new Set(counts).size !== 1)).toStrictEqual([])
+			expect(arm.ratio.count).toBe(HARNESS_ROUNDS)
+			expect([arm.identical.low <= 1, arm.identical.high >= 1]).toStrictEqual([true, true])
+		},
+	)
+})
+
+// Claim 18's speed gates: each of Ollama's three compressed SmolLM2-135M-Instruct files read through
+// the speed shape on 15 Node workers in the fast mode (`readCompressedSpeed`). The smoke case reads
+// `readHarnessSmoke` timed runs and holds no bar; at `SPEED_RUNS` runs it is the floors' reading, three
+// solo runs a file. The gate bars each file's median rate at its `COMPRESSED_FLOORS` floor, fixed
+// under the lowest run of the slowest of those three readings.
+describe('the rate of Ollama’s compressed SmolLM2-135M-Instruct files over 15 Node workers', () => {
+	it.for(OLLAMA_MODELS)(
+		'runs the speed reading whole on the $name file over LEARN_HARNESS_SMOKE timed runs, its tokens repeating, and times it',
+		{ timeout: 290_000 },
+		async (model) => {
+			const runs = readHarnessSmoke()
+			const started = performance.now()
+			const { digest, reading, busy, free } = await readCompressedSpeed(model, runs)
+			const rates = reading.runs.map((run) => run.rate)
+			console.info(
+				`speed reading on the ${model.name} file: median ${reading.rate.toFixed(2)} tokens/s, lowest ${Math.min(...rates).toFixed(2)}, highest ${Math.max(...rates).toFixed(2)} (runs ${rates.map((rate) => rate.toFixed(2)).join(', ')}); prefill ${reading.prefill.toFixed(1)} ms, first token ${reading.first.toFixed(1)} ms; ${runs} timed runs in ${((performance.now() - started) / 1000).toFixed(1)} s with the load; the host busy ${busy.toFixed(3)}, ${(free / 2 ** 30).toFixed(1)} GiB free`,
+			)
+			expect(digest).toBe(model.digest)
+			expect(reading.runs.map((run) => [run.tokens.length, run.reason])).toStrictEqual(
+				reading.runs.map(() => [SPEED_TOKENS, 'limit']),
+			)
+			expect(reading.runs).toHaveLength(runs)
+			expect(new Set(reading.runs.map((run) => run.tokens.join(','))).size).toBe(1)
+		},
+	)
+
+	it.for(OLLAMA_MODELS)(
+		'reads the $name file’s median rate at or above its floor, fixed under the slowest of three solo runs',
+		{ timeout: 290_000 },
+		async (model) => {
+			const floor = requireValue(COMPRESSED_FLOORS[model.key], `the ${model.name} file’s floor`)
+			const { digest, reading, busy, free } = await readCompressedSpeed(model, SPEED_RUNS)
+			const rates = reading.runs.map((run) => run.rate)
+			console.info(
+				`speed gate on the ${model.name} file: median ${reading.rate.toFixed(2)} tokens/s against the floor ${floor}, lowest ${Math.min(...rates).toFixed(2)}, highest ${Math.max(...rates).toFixed(2)} (runs ${rates.map((rate) => rate.toFixed(2)).join(', ')}); the host busy ${busy.toFixed(3)}, ${(free / 2 ** 30).toFixed(1)} GiB free`,
+			)
+			expect(digest).toBe(model.digest)
+			expect(reading.runs.map((run) => [run.tokens.length, run.reason])).toStrictEqual(
+				reading.runs.map(() => [SPEED_TOKENS, 'limit']),
+			)
+			expect(reading.rate).toBeGreaterThanOrEqual(floor)
 		},
 	)
 })

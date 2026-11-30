@@ -1158,8 +1158,13 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
 - **Compressed files in Chromium.** Tiny compressed fixtures carry the strict digests on the serial
   executor, Node workers, and Chromium Web Workers, and Ollama's files read on Node. A real
   compressed file generating in Chromium through the page harness comes with item 5's browser work.
-- **Compressed-file speed.** No speed gate reads a compressed file, and no reading compares one with
-  the same model's BF16 base or with Ollama on the same file. No reading times the built compressed
+- **Compressed-file speed.** The service gates bar each of SmolLM2-135M-Instruct's three Ollama
+  files at the generation shape on 15 Node workers in the fast mode: a median rate after the first
+  token below a floor fixed under the lowest run of the slowest of three solo readings on an
+  Intel Core i7-10700 with 16 logical processors fails. On 2026-11-30 those readings' medians were
+  47.53 to 53.65 tokens per second on `q8_0`, 52.25 to 52.72 on `q6_K`, and 48.43 to 50.42 on
+  `q4_K_M`, which fix floors of 45, 51, and 40. No reading compares a compressed file with the same
+  model's BF16 base or with Ollama on the same file. No reading times the built compressed
   kernels against the F32 kernel at 1 and 64 tokens, and the `Q5_0` and `Q6_K` kernels are untimed.
   Item 5's speed bar takes the first reading, and a compressed file decoding slower than its widened
   base brings it in.
