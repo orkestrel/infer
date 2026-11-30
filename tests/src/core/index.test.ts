@@ -32,6 +32,7 @@ describe('src core entry', () => {
 				'SHA256_ROUNDS',
 				'SHA256_START',
 				'PIECE_LIMIT',
+				'LOAD_PIECES',
 				'PASS_PROGRAMS',
 				'PASS_WORKGROUP',
 				'PASS_DECODE',

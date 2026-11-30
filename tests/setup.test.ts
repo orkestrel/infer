@@ -37,6 +37,7 @@ import {
 	buildTokenizerConfigJSON,
 	CHAT_BASE_TEMPLATE,
 	collectGeneration,
+	collectHeardGeneration,
 	COMPLETION_CASES,
 	computeGenerationParity,
 	computeReferenceLogits,
@@ -1762,6 +1763,33 @@ describe('setup completion and generation fixtures', () => {
 		expect(await backbone.embed(prompt, 1)).toStrictEqual(await inner.embed(prompt, 1))
 		await backbone.destroy()
 		await expect(inner.predict(prompt)).rejects.toMatchObject({ code: 'DESTROYED' })
+	})
+
+	it('`collectHeardGeneration` pairs each yielded token with the count its recorder held at the yield', async () => {
+		const heard = createRecorder<[token: number]>()
+		const quiet = createRecorder<[token: number]>()
+		const backbone = await createBackbone(new MemorySource(buildTinyChatBase()), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 12,
+			on: { token: heard.handler },
+		})
+		onTestFinished(() => backbone.destroy())
+		const prompt = backbone.tokenizer.encode('hello world')
+		expect(
+			await collectHeardGeneration(backbone.generate(prompt, { limit: 3 }), heard),
+		).toStrictEqual([
+			[49, 1],
+			[3, 2],
+			[49, 3],
+		])
+		expect(
+			await collectHeardGeneration(backbone.generate(prompt, { limit: 3 }), quiet),
+		).toStrictEqual([
+			[49, 0],
+			[3, 0],
+			[49, 0],
+		])
 	})
 })
 

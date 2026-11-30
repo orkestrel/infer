@@ -350,6 +350,16 @@ export interface RangeFixture {
 	readonly recorder: RecorderInterface<[range: string | null, headers: Headers]>
 }
 
+/**
+ * Holds three SHA-256 digests, of the texts `''`, `'a'`, and `'abc'`, as a cached source's entry
+ * stores them for a file of three pieces.
+ */
+export const CACHE_DIGESTS: readonly string[] = Object.freeze([
+	'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+	'ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb',
+	'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+])
+
 /** Holds a byte source that records every read's offset and length. */
 export interface RecordingSource {
 	readonly source: ByteSourceInterface
@@ -9352,6 +9362,23 @@ export async function collectDrafterGeneration(
 		if (step.done) return [tokens, step.value]
 		tokens.push(step.value)
 	}
+}
+
+/**
+ * Collects a generation's tokens, each beside the count of calls a recorder held when the generator
+ * yielded it, so a case reads whether an event reached the recorder before its token's yield.
+ *
+ * @param generation - The generation
+ * @param recorder - The recorder the generation's `token` events reach, or one they don't
+ * @returns Each yielded token and the recorder's count at its yield, in order
+ */
+export async function collectHeardGeneration(
+	generation: AsyncGenerator<number, GenerationResult>,
+	recorder: RecorderInterface<[token: number]>,
+): Promise<ReadonlyArray<readonly [token: number, heard: number]>> {
+	const steps: Array<readonly [token: number, heard: number]> = []
+	for await (const token of generation) steps.push([token, recorder.count])
+	return steps
 }
 
 /**

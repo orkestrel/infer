@@ -1,6 +1,7 @@
 import type { JudgeInterface, ProviderInterface } from '@orkestrel/agent'
 import type { TimeoutInterface } from '@orkestrel/timeout'
 import type {
+	BackboneEventMap,
 	BackboneInput,
 	BackboneInterface,
 	ByteSourceInterface,
@@ -27,6 +28,7 @@ import type {
 	ThreadHostInterface,
 } from './types.js'
 import { keyOf } from '@orkestrel/contract'
+import { createEmitter } from '@orkestrel/emitter'
 import { createTimeout, isTimeoutSignal } from '@orkestrel/timeout'
 import { compileKernel } from './compilers.js'
 import {
@@ -36,7 +38,9 @@ import {
 	GGUF_KEYS,
 	KERNEL_PAGES,
 	LLAMA_TENSORS,
+	LOAD_PIECES,
 	MEMORY_PAGE,
+	PIECE_LIMIT,
 	THREAD_FAULT_LIMIT,
 	THREAD_STATUS_SLOTS,
 	TOKEN_TYPES,
@@ -50,6 +54,8 @@ import {
 	checkSignal,
 	computeDrafterLayout,
 	computeMemoryLength,
+	computePieces,
+	digestBytes,
 	readDrafterArchitecture,
 	writeDrafterWeights,
 	computeProjectorLayout,
@@ -61,6 +67,7 @@ import {
 	computeWeightLayout,
 	readArchitecture,
 	readGGUFFile,
+	readGGUFHeader,
 	readHeadRecord,
 	readHeadWeights,
 	readMetadataBoolean,
@@ -271,6 +278,13 @@ export function createThreadDeadline(
  * the executor and rejects with the creation's failure. Without one, the backbone runs a
  * `KernelForward` over the executor.
  *
+ * The file is read in order, in pieces of a power-of-two length, at most `LOAD_PIECES` of them as
+ * that constant states, and each read starts on a piece boundary of a cached source whose pieces are
+ * a power of two long. After each piece the load emits `load` with the bytes read so far and the file's size, to the
+ * `on` hooks alone, through an emitter of its own that routes a listener's throw to `error`; the last
+ * piece's event reports the size, and a file of 0 bytes reports one event of 0 bytes. The backbone
+ * it returns takes the same `on` and `error`.
+ *
  * Nothing is built per layer before two checks pass. A header holding fewer tensors than
  * `computeTensorCount` gives for its family's `block_count` refuses with the `FORMAT` code, naming
  * the declared count. Then the memory is counted in bytes before any of it exists: first the
@@ -283,7 +297,7 @@ export function createThreadDeadline(
  *
  * @param source - The base file's bytes
  * @param input - The executor, which has not started, the kernel mode, the state limit, the load's
- * signal, and the function that creates the forward seam
+ * signal, the function that creates the forward seam, and the event hooks and their error handler
  * @returns The loaded backbone
  *
  * @example
@@ -304,7 +318,17 @@ export async function createBackbone(
 	const limit = input.limit ?? BACKBONE_LIMIT
 	checkCount(limit, 'A backbone', 'limit')
 	checkSignal(signal, 'The backbone load')
-	const [bytes, digest, header] = await readGGUFFile(source, 'The backbone load', signal)
+	const { size } = source
+	const emitter = createEmitter<BackboneEventMap>(input)
+	const piece = Math.min(PIECE_LIMIT, 2 ** Math.max(0, Math.ceil(Math.log2(size / LOAD_PIECES))))
+	const bytes = new Uint8Array(size)
+	for (const [offset, length] of size === 0 ? [[0, 0] as const] : computePieces(0, size, piece)) {
+		bytes.set(await source.read(offset, length, signal), offset)
+		emitter.emit('load', offset + length, size)
+	}
+	const digest = await digestBytes(bytes)
+	checkSignal(signal, 'The backbone load')
+	const header = readGGUFHeader(bytes)
 	const architecture = readArchitecture(header.metadata)
 	const { family, layers } = architecture
 	const tokenizer = createTokenizer(header.metadata)
@@ -368,6 +392,8 @@ export async function createBackbone(
 			tokenizer,
 			tied,
 			...(forward === undefined ? {} : { forward }),
+			...(input.on === undefined ? {} : { on: input.on }),
+			...(input.error === undefined ? {} : { error: input.error }),
 		})
 	} catch (error) {
 		await executor.destroy()

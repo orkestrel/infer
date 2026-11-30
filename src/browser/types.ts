@@ -34,7 +34,7 @@ export interface GraphicsForwardOptions extends ForwardOptions {
  * stores the file's bytes under `key` through `@orkestrel/indexeddb`. `key` names the file's entry,
  * such as its URL. `name` is the database's name, passed to `createIndexedDBDatabase`. Default:
  * `'learn'`. `piece` is the most bytes one stored record holds and one upstream read asks for, an
- * integer from 1 to `PIECE_LIMIT`. Default: `PIECE_LIMIT`. An entry is readable only once every
+ * integer from 1 to `PIECE_LIMIT`. Default: `CACHE_PIECE`. An entry is readable only once every
  * piece of it is stored, so a store aborted partway leaves no entry a later load reads, and an
  * entry whose bytes no longer match its digest is refused with the `SOURCE` code.
  *

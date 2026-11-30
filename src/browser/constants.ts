@@ -1,3 +1,4 @@
+import type { IndexedDBSchema } from '@orkestrel/indexeddb'
 import { THREAD_FAULT_RECORDER } from '@src/core'
 
 /**
@@ -43,4 +44,49 @@ export const PASS_USAGE = Object.freeze({
 	uniform: 0x0040,
 	storage: 0x0080,
 	map: 0x0001,
+})
+
+/**
+ * Holds the name of the IndexedDB database a cached source keeps its entries in when its options
+ * name none.
+ *
+ * @example
+ * ```ts
+ * CACHE_NAME // 'learn'
+ * ```
+ */
+export const CACHE_NAME: string = 'learn'
+
+/**
+ * Holds the most bytes one record of a cached source holds and one of its upstream reads asks for,
+ * when its options name no piece length: 64 MiB.
+ *
+ * @remarks
+ * A power of two, so each piece `createBackbone` reads starts on a piece boundary.
+ *
+ * @example
+ * ```ts
+ * CACHE_PIECE // 67108864
+ * ```
+ */
+export const CACHE_PIECE = 2 ** 26
+
+/**
+ * Holds the object stores of a cached source's database, each by its name and key path.
+ *
+ * @remarks
+ * `entries` holds one record per file, keyed by its `key`: the file's `size`, the `piece` length
+ * its bytes were stored in, and `digests`, each piece's SHA-256 digest in order. A cached source
+ * writes it only once every piece of the file is stored, so an entry names a whole file. `pieces`
+ * holds one record per stored piece, keyed by the file's `key` and the piece's `index`, with its
+ * `bytes`.
+ *
+ * @example
+ * ```ts
+ * createIndexedDBDatabase({ name: CACHE_NAME, stores: CACHE_STORES })
+ * ```
+ */
+export const CACHE_STORES: IndexedDBSchema = Object.freeze({
+	entries: Object.freeze({ path: 'key' }),
+	pieces: Object.freeze({ path: Object.freeze(['key', 'index']) }),
 })

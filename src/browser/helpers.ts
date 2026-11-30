@@ -1,5 +1,6 @@
-import type { DeviceLimits, PassDispatch } from '@src/core'
-import { alignOffset, LearnError, recordThreadFault } from '@src/core'
+import type { DeviceLimits, Digest, PassDispatch } from '@src/core'
+import { isArray, isRecord, isString, isUint8Array } from '@orkestrel/contract'
+import { alignOffset, LearnError, recordThreadFault, SHA256_PATTERN } from '@src/core'
 import { PASS_USAGE } from './constants.js'
 
 /**
@@ -245,4 +246,116 @@ export function encodePass(
 	)
 	const [x, y, z] = pass.groups
 	compute.dispatchWorkgroups(x, y, z)
+}
+
+/**
+ * Splits a byte range of a file stored in pieces into the part of each piece the range covers, in
+ * order.
+ *
+ * @param offset - The range's first byte, a non-negative integer
+ * @param length - The range's length in bytes, a non-negative integer
+ * @param piece - The length of every piece but the last, a positive integer
+ * @returns Each covered piece's index, then the first byte and the end of the covered part, counted
+ * from the piece's first byte; none for an empty range
+ *
+ * @example
+ * ```ts
+ * computeCachedSpans(6, 6, 4) // [[1, 2, 4], [2, 0, 4]]
+ * ```
+ */
+export function computeCachedSpans(
+	offset: number,
+	length: number,
+	piece: number,
+): ReadonlyArray<readonly [index: number, start: number, end: number]> {
+	if (length === 0) return []
+	const first = Math.floor(offset / piece)
+	const last = Math.floor((offset + length - 1) / piece)
+	return Array.from({ length: last - first + 1 }, (_, step) => {
+		const base = (first + step) * piece
+		return [
+			first + step,
+			Math.max(offset, base) - base,
+			Math.min(offset + length, base + piece) - base,
+		] as const
+	})
+}
+
+/**
+ * Extracts the piece digests from a cached source's entry record, when the record describes a whole
+ * file of `size` bytes stored in `piece`-byte pieces.
+ *
+ * @remarks
+ * The record is what the `entries` store of `CACHE_STORES` returned, read as untrusted data. It
+ * describes the file when its `size` and `piece` equal the arguments and its `digests` holds one
+ * SHA-256 digest, 64 lowercase hexadecimal characters, per piece: `Math.ceil(size / piece)` of them.
+ *
+ * @param record - The stored record, or `undefined` for a missing entry
+ * @param size - The file's length in bytes
+ * @param piece - The piece length the cached source stores the file in
+ * @returns The digests, in piece order; `undefined` when the record describes no such file
+ *
+ * @example
+ * ```ts
+ * extractCachedDigests({ key: 'a.gguf', size: 4, piece: 4, digests: [digest] }, 4, 4) // [digest]
+ * extractCachedDigests({ key: 'a.gguf', size: 4, piece: 2, digests: [digest] }, 4, 4) // undefined
+ * ```
+ */
+export function extractCachedDigests(
+	record: unknown,
+	size: number,
+	piece: number,
+): readonly Digest[] | undefined {
+	if (!isRecord(record) || record.size !== size || record.piece !== piece) return undefined
+	const { digests } = record
+	if (!isArray(digests) || digests.length !== Math.ceil(size / piece)) return undefined
+	const valid = digests.filter(
+		(digest): digest is Digest => isString(digest) && SHA256_PATTERN.test(digest),
+	)
+	return valid.length === digests.length ? valid : undefined
+}
+
+/**
+ * Extracts the bytes from a cached source's piece record, when they are an array of `length` bytes.
+ *
+ * @remarks
+ * The record is what the `pieces` store of `CACHE_STORES` returned, read as untrusted data. The
+ * returned array views the record's own buffer.
+ *
+ * @param record - The stored record, or `undefined` for a missing piece
+ * @param length - The piece's length in bytes
+ * @returns The piece's bytes; `undefined` when the record holds no array of that length
+ *
+ * @example
+ * ```ts
+ * extractPieceBytes({ key: 'a.gguf', index: 0, bytes: Uint8Array.of(1, 2) }, 2) // Uint8Array [1, 2]
+ * extractPieceBytes({ key: 'a.gguf', index: 0, bytes: Uint8Array.of(1, 2) }, 3) // undefined
+ * ```
+ */
+export function extractPieceBytes(
+	record: unknown,
+	length: number,
+): Uint8Array<ArrayBuffer> | undefined {
+	const bytes = isRecord(record) ? record.bytes : undefined
+	if (!isUint8Array(bytes) || bytes.length !== length) return undefined
+	const { buffer } = bytes
+	return buffer instanceof ArrayBuffer
+		? new Uint8Array(buffer, bytes.byteOffset, bytes.length)
+		: undefined
+}
+
+/**
+ * Builds the key range over every piece a cached source stores of one file.
+ *
+ * @param key - The file's key
+ * @returns The range from piece 0 of the file to its last piece, over the `pieces` store's
+ * `[key, index]` keys
+ *
+ * @example
+ * ```ts
+ * buildPieceRange('a.gguf').includes(['a.gguf', 3]) // true
+ * ```
+ */
+export function buildPieceRange(key: string): IDBKeyRange {
+	return IDBKeyRange.bound([key, 0], [key, Number.POSITIVE_INFINITY])
 }

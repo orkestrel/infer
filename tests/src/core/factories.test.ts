@@ -74,6 +74,7 @@ import {
 	FIXTURE_SPECIAL,
 	createInertHost,
 	createRangeFetch,
+	createRecordingSource,
 	HOSTILE_LAYERS,
 	JUDGE_QUESTIONS,
 	QWEN35_TEXTS,
@@ -467,6 +468,57 @@ describe('createBackbone', () => {
 		expect(
 			computeRelativeError(computeHybridLogits(base, tokens, true), await backbone.predict(tokens)),
 		).toBeLessThan(1e-5)
+	})
+
+	it('emits one load event after each read, its bytes never decreasing and reaching the size exactly once, last', async () => {
+		const loads = createRecorder<[bytes: number, size: number]>()
+		const { source, recorder } = createRecordingSource(BASE)
+		const backbone = await createBackbone(source, {
+			executor: new SerialExecutor(),
+			on: { load: loads.handler },
+		})
+		onTestFinished(() => backbone.destroy())
+		expect(recorder.count).toBeGreaterThan(1)
+		expect(recorder.calls.at(0)?.[0]).toBe(0)
+		expect(loads.calls).toStrictEqual(
+			recorder.calls.map(([offset, length]) => [offset + length, BASE.length]),
+		)
+		const bytes = loads.calls.map(([read]) => read)
+		expect(bytes).toStrictEqual(bytes.toSorted((left, right) => left - right))
+		expect(bytes.filter((read) => read === BASE.length)).toHaveLength(1)
+		expect(loads.calls.at(-1)).toStrictEqual([BASE.length, BASE.length])
+		expect(backbone.digest).toBe(await digestBytes(BASE))
+	})
+
+	it('emits one load event of 0 bytes for an empty file, then refuses it with FORMAT', async () => {
+		const loads = createRecorder<[bytes: number, size: number]>()
+		await expect(
+			createBackbone(new MemorySource(new Uint8Array(0)), {
+				executor: new SerialExecutor(),
+				on: { load: loads.handler },
+			}),
+		).rejects.toMatchObject({ code: 'FORMAT' })
+		expect(loads.calls).toStrictEqual([[0, 0]])
+	})
+
+	it('routes a throwing load listener to the error handler and completes the load', async () => {
+		const failure = new Error('the listener threw')
+		const errors = createRecorder<[error: unknown, event: string]>()
+		const { source, recorder } = createRecordingSource(BASE)
+		const backbone = await createBackbone(source, {
+			executor: new SerialExecutor(),
+			on: {
+				load: () => {
+					throw failure
+				},
+			},
+			error: errors.handler,
+		})
+		onTestFinished(() => backbone.destroy())
+		expect(recorder.count).toBeGreaterThan(1)
+		expect(errors.calls).toStrictEqual(recorder.calls.map(() => [failure, 'load']))
+		expect(backbone.digest).toBe(await digestBytes(BASE))
+		expect(await backbone.embed([1, 2], 1)).toHaveLength(16)
 	})
 
 	it('destroys the started executor when its forward function rejects, and rejects with that failure', async () => {

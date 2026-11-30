@@ -1,5 +1,7 @@
+import type { EmitterInterface } from '@orkestrel/emitter'
 import type {
 	Architecture,
+	BackboneEventMap,
 	BackboneInterface,
 	BackboneOptions,
 	DeltaState,
@@ -19,6 +21,7 @@ import type {
 	SequenceEntry,
 	TokenizerInterface,
 } from '../types.js'
+import { Emitter } from '@orkestrel/emitter'
 import { LLAMA_TENSORS, ROUND_ROWS } from '../constants.js'
 import { LearnError } from '../errors.js'
 import {
@@ -93,7 +96,11 @@ import { KernelForward } from '../forwards/KernelForward.js'
  * `DESTROYED` code at the next block. No check follows the last block's, so an abort that lands after
  * it lets the forward complete, and `predict` resolves with its logits. A generation checks them
  * again each time it resumes after a token. `destroy` waits for the forwards in flight, then
- * destroys the forward, then the executor.
+ * destroys the forward, then the executor, then the emitter.
+ *
+ * `emitter` carries the backbone's events, created over the options' `on` hooks and `error`
+ * handler: a generation emits `token` once per token, before the generator yields it, on both its
+ * paths. A listener's throw reaches the `error` handler and stops nothing.
  *
  * @example
  * ```ts
@@ -113,6 +120,7 @@ export class Backbone implements BackboneInterface {
 	readonly #tied: boolean
 	readonly #hybrid: boolean
 	readonly #round: RoundLayout
+	readonly #emitter: Emitter<BackboneEventMap>
 	readonly #forwards = new Set<Promise<unknown>>()
 	#cached: readonly SequenceEntry[] = []
 	#state: DeltaState | undefined
@@ -127,9 +135,9 @@ export class Backbone implements BackboneInterface {
 	 *
 	 * @param options - The context the executor started on, where the base's weights sit in its
 	 * memory, the started executor, which the backbone then owns, the digest and the tokenizer of the
-	 * base file, whether the base ties its output projection to its embedding, and the forward seam,
-	 * which the backbone then owns. Default: a `KernelForward` over the context, the weights, and the
-	 * executor.
+	 * base file, whether the base ties its output projection to its embedding, the forward seam,
+	 * which the backbone then owns, and the event hooks and their error handler. Default forward: a
+	 * `KernelForward` over the context, the weights, and the executor.
 	 */
 	constructor(options: BackboneOptions) {
 		checkBackboneOptions(options)
@@ -149,10 +157,15 @@ export class Backbone implements BackboneInterface {
 		this.#tied = tied
 		this.#hybrid = weights.blocks.some((block) => block.mixer === 'delta')
 		this.#round = computeRoundLayout(context.architecture, weights.length)
+		this.#emitter = new Emitter<BackboneEventMap>(options)
 	}
 
 	get architecture(): Architecture {
 		return this.#context.architecture
+	}
+
+	get emitter(): EmitterInterface<BackboneEventMap> {
+		return this.#emitter
 	}
 
 	get digest(): Digest {
@@ -279,6 +292,7 @@ export class Backbone implements BackboneInterface {
 			)
 			if (this.#tokenizer.ends.includes(token)) return { reason: 'end' }
 			sequence.push(token)
+			this.#emitter.emit('token', token)
 			yield token
 			this.#check(signal, 'The generation')
 		}
@@ -296,7 +310,7 @@ export class Backbone implements BackboneInterface {
 		try {
 			await this.#forward.destroy()
 		} finally {
-			await this.#executor.destroy()
+			await this.#executor.destroy().finally(() => this.#emitter.destroy())
 		}
 	}
 
@@ -440,6 +454,7 @@ export class Backbone implements BackboneInterface {
 			if (this.#tokenizer.ends.includes(token)) return 'end'
 			sequence.push(token)
 			states.push(rows[index] ?? new Float32Array())
+			this.#emitter.emit('token', token)
 			yield token
 			this.#check(signal, 'The generation')
 			if (sequence.length >= end) return end === this.#context.limit ? 'context' : 'limit'

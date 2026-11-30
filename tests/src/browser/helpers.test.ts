@@ -3,16 +3,20 @@ import { createRecorder, requireValue, waitForCondition } from '@orkestrel/test'
 import { PASS_SOURCES, THREAD_STATUS_SLOTS } from '@src/core'
 import {
 	buildPassUniforms,
+	buildPieceRange,
+	computeCachedSpans,
 	createPassBuffer,
 	createPassPipeline,
 	encodePass,
+	extractCachedDigests,
+	extractPieceBytes,
 	PASS_USAGE,
 	readDeviceLimits,
 	resolveRequiredLimits,
 	watchThreadWorker,
 } from '@src/browser'
 import { describe, expect, it, onTestFinished } from 'vitest'
-import { PASS_LIMITS } from '../../setup.js'
+import { CACHE_DIGESTS, PASS_LIMITS } from '../../setup.js'
 
 // These cases hand the listeners a status buffer over an ordinary ArrayBuffer, which Atomics also
 // writes on the calling thread, so they hold whether or not a page is cross-origin isolated.
@@ -219,5 +223,105 @@ describe('encodePass', () => {
 				size: 256,
 			}),
 		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+	})
+})
+
+describe('computeCachedSpans', () => {
+	it('splits a range into the covered part of each piece, in piece order', () => {
+		expect(computeCachedSpans(6, 6, 4)).toStrictEqual([
+			[1, 2, 4],
+			[2, 0, 4],
+		])
+		expect(computeCachedSpans(0, 8, 4)).toStrictEqual([
+			[0, 0, 4],
+			[1, 0, 4],
+		])
+		expect(computeCachedSpans(3, 1, 4)).toStrictEqual([[0, 3, 4]])
+		expect(computeCachedSpans(0, 10, 4)).toStrictEqual([
+			[0, 0, 4],
+			[1, 0, 4],
+			[2, 0, 2],
+		])
+		expect(computeCachedSpans(9, 3, 1)).toStrictEqual([
+			[9, 0, 1],
+			[10, 0, 1],
+			[11, 0, 1],
+		])
+	})
+
+	it('returns no span for an empty range', () => {
+		expect(computeCachedSpans(5, 0, 4)).toStrictEqual([])
+		expect(computeCachedSpans(0, 0, 4)).toStrictEqual([])
+	})
+})
+
+describe('extractCachedDigests', () => {
+	it('extracts the digests of an entry for the file size and piece length, in order', () => {
+		expect(
+			extractCachedDigests({ key: 'a', size: 10, piece: 4, digests: CACHE_DIGESTS }, 10, 4),
+		).toStrictEqual(CACHE_DIGESTS)
+		expect(extractCachedDigests({ key: 'a', size: 0, piece: 4, digests: [] }, 0, 4)).toStrictEqual(
+			[],
+		)
+	})
+
+	it('returns undefined for a missing entry, another size or piece length, another digest count, and a digest that is no SHA-256', () => {
+		const [first = '', second = ''] = CACHE_DIGESTS
+		for (const record of [
+			undefined,
+			'entry',
+			{ key: 'a', size: 9, piece: 4, digests: CACHE_DIGESTS },
+			{ key: 'a', size: 10, piece: 8, digests: CACHE_DIGESTS },
+			{ key: 'a', size: 10, piece: 4, digests: [first, second] },
+			{ key: 'a', size: 10, piece: 4, digests: [...CACHE_DIGESTS, first] },
+			{ key: 'a', size: 10, piece: 4, digests: [first, second, first.toUpperCase()] },
+			{ key: 'a', size: 10, piece: 4, digests: [first, second, first.slice(1)] },
+			{ key: 'a', size: 10, piece: 4, digests: [first, second, 7] },
+			{ key: 'a', size: 10, piece: 4, digests: first },
+			{ key: 'a', size: '10', piece: 4, digests: CACHE_DIGESTS },
+		]) {
+			expect(extractCachedDigests(record, 10, 4)).toBeUndefined()
+		}
+	})
+})
+
+describe('extractPieceBytes', () => {
+	it('extracts the bytes of the given length, viewing the record buffer', () => {
+		const bytes = Uint8Array.of(1, 2, 3)
+		const extracted = requireValue(extractPieceBytes({ key: 'a', index: 0, bytes }, 3), 'the bytes')
+		expect(Array.from(extracted)).toStrictEqual([1, 2, 3])
+		expect(extracted.buffer).toBe(bytes.buffer)
+		const view = new Uint8Array(new ArrayBuffer(8), 2, 3)
+		expect(extractPieceBytes({ bytes: view }, 3)?.byteOffset).toBe(2)
+	})
+
+	it('returns undefined for a missing record, another length, and bytes that are no Uint8Array', () => {
+		for (const record of [
+			undefined,
+			{},
+			{ bytes: Uint8Array.of(1, 2) },
+			{ bytes: [1, 2, 3] },
+			{ bytes: Int8Array.of(1, 2, 3) },
+			{ bytes: new Uint8Array(new SharedArrayBuffer(3)) },
+		]) {
+			expect(extractPieceBytes(record, 3)).toBeUndefined()
+		}
+	})
+})
+
+describe('buildPieceRange', () => {
+	it('covers every piece key of its file and no key of another file', () => {
+		const range = buildPieceRange('a.gguf')
+		expect([
+			range.includes(['a.gguf', 0]),
+			range.includes(['a.gguf', 12]),
+			range.includes(['a.gguf', 2 ** 40]),
+		]).toStrictEqual([true, true, true])
+		expect([
+			range.includes(['a.ggu', 0]),
+			range.includes(['a.gguff', 0]),
+			range.includes(['a.gguf']),
+			range.includes('a.gguf'),
+		]).toStrictEqual([false, false, false, false])
 	})
 })

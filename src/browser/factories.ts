@@ -1,9 +1,43 @@
-import type { ForwardInterface, ThreadHostInterface, ThreadHostOptions } from '@src/core'
-import type { GraphicsForwardOptions } from './types.js'
+import type {
+	ByteSourceInterface,
+	ForwardInterface,
+	ThreadHostInterface,
+	ThreadHostOptions,
+} from '@src/core'
+import type { CachedSourceOptions, GraphicsForwardOptions } from './types.js'
 import { checkSignal, LearnError } from '@src/core'
 import { GraphicsForward } from './forwards/GraphicsForward.js'
 import { readDeviceLimits, resolveRequiredLimits } from './helpers.js'
 import { WebThreadHost } from './hosts/WebThreadHost.js'
+import { CachedSource } from './sources/CachedSource.js'
+
+/**
+ * Creates a byte source that reads a model file through an upstream source once and from the
+ * page's IndexedDB after that.
+ *
+ * @remarks
+ * The source opens its database at its first read and stores each piece the first time a read
+ * covers it, as `CachedSource` states; a later source over the same `key` reads the file without
+ * the upstream source once every piece is stored. Pass it to `createBackbone` in place of the
+ * upstream source. Throws with the `ARGUMENT` code for an empty `key` and a `piece` that is not an
+ * integer from 1 to `PIECE_LIMIT`, and with the `HOST` code on a page with no IndexedDB.
+ *
+ * @param source - The upstream source, such as an HTTP source, read on a miss
+ * @param options - The file's key, the database's name, and the piece length
+ * @returns The cached source
+ *
+ * @example
+ * ```ts
+ * const source = createCachedSource(await createHTTPSource(url), { key: url })
+ * const backbone = await createBackbone(source, { executor: createSerialExecutor() })
+ * ```
+ */
+export function createCachedSource(
+	source: ByteSourceInterface,
+	options: CachedSourceOptions,
+): ByteSourceInterface {
+	return new CachedSource(source, options)
+}
 
 /**
  * Creates a thread host over Web Workers, which starts only on a cross-origin isolated page.

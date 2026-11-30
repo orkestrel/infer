@@ -1,12 +1,17 @@
-import { requireValue } from '@orkestrel/test'
+import { createIndexedDBDatabase } from '@orkestrel/indexeddb'
+import { createRecorder, requireValue } from '@orkestrel/test'
 import {
+	CACHE_STORES,
+	CachedSource,
+	createCachedSource,
 	createGraphicsForward,
 	createWebThreadHost,
 	GraphicsForward,
 	WebThreadHost,
 } from '@src/browser'
+import { createBackbone, createSerialExecutor, digestBytes, HTTPSource } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
-import { buildTinyBase, createBackboneOptions } from '../../setup.js'
+import { buildTinyBase, createBackboneOptions, createRangeFetch } from '../../setup.js'
 
 // The factory's refusal of a page with no `navigator.gpu` is not driven here: every page this
 // project's browser runs offers WebGPU, and replacing the platform's `gpu` member would test a fake.
@@ -51,5 +56,34 @@ describe('browser factories', () => {
 		await expect(createGraphicsForward(options, controller.signal)).rejects.toMatchObject({
 			code: 'ABORT',
 		})
+	})
+
+	it('creates a cached source a backbone loads through twice, the second load sending no range request', async () => {
+		const name = 'cache-backbone'
+		onTestFinished(() => createIndexedDBDatabase({ name, stores: CACHE_STORES }).drop())
+		const base = buildTinyBase()
+		const fixture = createRangeFetch(base)
+		const upstream = new HTTPSource('https://example.com/base.gguf', {
+			size: base.length,
+			fetch: fixture.fetch,
+		})
+		const options = { key: 'base.gguf', name, piece: 256 }
+		const loads = createRecorder<[bytes: number, size: number]>()
+		const source = createCachedSource(upstream, options)
+		expect(source).toBeInstanceOf(CachedSource)
+		const first = await createBackbone(source, {
+			executor: createSerialExecutor(),
+			on: { load: loads.handler },
+		})
+		onTestFinished(() => first.destroy())
+		expect(fixture.recorder.count).toBe(Math.ceil(base.length / 256))
+		expect(loads.calls.at(-1)).toStrictEqual([base.length, base.length])
+		const second = await createBackbone(createCachedSource(upstream, options), {
+			executor: createSerialExecutor(),
+		})
+		onTestFinished(() => second.destroy())
+		expect(fixture.recorder.count).toBe(Math.ceil(base.length / 256))
+		expect(second.digest).toBe(first.digest)
+		expect(first.digest).toBe(await digestBytes(base))
 	})
 })

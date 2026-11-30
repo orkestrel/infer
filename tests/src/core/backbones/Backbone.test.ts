@@ -1,5 +1,5 @@
 import type { BackboneInterface, GenerationResult, ImageEmbedding, SequenceEntry } from '@src/core'
-import { captureError, requireValue } from '@orkestrel/test'
+import { captureError, createRecorder, requireValue } from '@orkestrel/test'
 import {
 	Backbone,
 	checkContext,
@@ -24,6 +24,7 @@ import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildTinyDrafterFile,
 	collectDrafterGeneration,
+	collectHeardGeneration,
 	createKeepingSampler,
 	createScriptedDrafter,
 	buildRotaryHybridBase,
@@ -1504,6 +1505,81 @@ describe('Backbone', () => {
 				expect(drafted).toStrictEqual(tokens)
 			}
 			expect(tokens.length).toBeGreaterThan(4)
+		})
+
+		it('emits one token event per yielded token, before the generator yields it, without and with a drafter', async () => {
+			const heard = createRecorder<[token: number]>()
+			const backbone = await createBackbone(new MemorySource(HYBRID), {
+				executor: new SerialExecutor(),
+				strict: true,
+				limit: TINY_HYBRID_LIMIT,
+				on: { token: heard.handler },
+			})
+			onTestFinished(() => backbone.destroy())
+			const alone = await createBackbone(new MemorySource(HYBRID), {
+				executor: new SerialExecutor(),
+				strict: true,
+				limit: TINY_HYBRID_LIMIT,
+			})
+			onTestFinished(() => alone.destroy())
+			const [tokens] = await collectDrafterGeneration(alone.generate(prompt, { limit: 9 }))
+			expect(tokens.length).toBeGreaterThan(1)
+			expect(
+				await collectHeardGeneration(backbone.generate(prompt, { limit: 9 }), heard),
+			).toStrictEqual(tokens.map((token, index) => [token, index + 1]))
+			const { drafter } = createScriptedDrafter(backbone.digest, 2, [...prompt, ...tokens])
+			expect(
+				await collectHeardGeneration(backbone.generate(prompt, { drafter, limit: 9 }), heard),
+			).toStrictEqual(tokens.map((token, index) => [token, tokens.length + index + 1]))
+			expect(heard.calls).toStrictEqual([...tokens, ...tokens].map((token) => [token]))
+		})
+
+		it('isolates a throwing token listener through the error handler: the generation yields every token', async () => {
+			const failure = new Error('the listener threw')
+			const errors = createRecorder<[error: unknown, event: string]>()
+			const backbone = await createBackbone(new MemorySource(HYBRID), {
+				executor: new SerialExecutor(),
+				strict: true,
+				limit: TINY_HYBRID_LIMIT,
+				on: {
+					token: () => {
+						throw failure
+					},
+				},
+				error: errors.handler,
+			})
+			onTestFinished(() => backbone.destroy())
+			const alone = await createBackbone(new MemorySource(HYBRID), {
+				executor: new SerialExecutor(),
+				strict: true,
+				limit: TINY_HYBRID_LIMIT,
+			})
+			onTestFinished(() => alone.destroy())
+			const [tokens, result] = await collectDrafterGeneration(
+				backbone.generate(prompt, { limit: 9 }),
+			)
+			expect([tokens, result]).toStrictEqual(
+				await collectDrafterGeneration(alone.generate(prompt, { limit: 9 })),
+			)
+			expect(tokens.length).toBeGreaterThan(1)
+			expect(errors.calls).toStrictEqual(tokens.map(() => [failure, 'token']))
+		})
+
+		it('reaches a listener added through the emitter after creation, and destroys the emitter with the backbone', async () => {
+			const heard = createRecorder<[token: number]>()
+			const backbone = await createBackbone(new MemorySource(HYBRID), {
+				executor: new SerialExecutor(),
+				strict: true,
+				limit: TINY_HYBRID_LIMIT,
+			})
+			onTestFinished(() => backbone.destroy())
+			const emitter = requireValue(backbone.emitter, 'the emitter')
+			emitter.on('token', heard.handler)
+			const [tokens] = await collectDrafterGeneration(backbone.generate(prompt, { limit: 9 }))
+			expect(heard.calls).toStrictEqual(tokens.map((token) => [token]))
+			expect(emitter.destroyed).toBe(false)
+			await backbone.destroy()
+			expect(emitter.destroyed).toBe(true)
 		})
 
 		it('hands the drafter the whole sequence and one state per position but the last, from the prompt and its first draw on', async () => {

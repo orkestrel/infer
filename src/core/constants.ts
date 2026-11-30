@@ -4081,3 +4081,19 @@ export const SHA256_BLOCKS = 1024
  * ```
  */
 export const PIECE_LIMIT = 2 ** 30
+
+/**
+ * Holds the most pieces `createBackbone` reads a base file in, one `load` event after each, for a
+ * file below 16 GiB.
+ *
+ * @remarks
+ * Each piece is the smallest power of two that splits the file into at most this many, capped at
+ * `PIECE_LIMIT` bytes, so a file of 16 GiB or more reads in more pieces, and every read starts on a
+ * piece boundary of a cached source whose pieces are a power of two long.
+ *
+ * @example
+ * ```ts
+ * LOAD_PIECES // 16
+ * ```
+ */
+export const LOAD_PIECES = 16
