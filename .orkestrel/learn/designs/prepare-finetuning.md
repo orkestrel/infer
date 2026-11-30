@@ -246,3 +246,21 @@
 | WebGPU `GraphicsForward` buffer `2` alignment or 2 s submission limit | Low | Medium | Align adapter matrices and scratch to `limits.alignment`, keep LoRA dispatches inside block spans, test on NVIDIA + Intel Chromium |
 | `traceHead` float cancellation on long prefixes | Medium | Low | Accumulate `(t + 1)e_{t+1} - t e_t` in `Float64` and assert max logit reconstruction error `<= 1e-4` against `Head.predict` |
 | `scaffold surface` collision across 3 repos | Medium | Low | Prefix template exports with `Template*`, import `MAX_DEPTH` from `@orkestrel/html`, gate each unit with `scaffold surface` |
+
+---
+
+## 7. Matrix Proofs (`orkestrel-matrix` / `@orkestrel/test@0.0.46`)
+
+Adopt `@orkestrel/scaffold` `^0.0.149` and `@orkestrel/test` `^0.0.46` ahead of Step 3 Wave 2, adding multi-axis state/decision matrices under `tests/fixtures/matrices/` for composite components (leaving low-level binary parsers and math kernels on existing targeted unit tests):
+
+- **`@orkestrel/template` (`../template/tests/fixtures/matrices/`):**
+  - `template.md`: `Template` missing policies, `TemplateManager` lifecycle, `TemplateErrorCode`, and `templateToHTML` / `templateToMarkdown` projection safety (`TextNode` escaping and HTML sanitization).
+- **`@orkestrel/learn` (`tests/fixtures/matrices/`):**
+  - `backbone.md`: `Backbone`, `BackbonePool`, and `Adapter` binding plus multi-slot `save`/`load` and cache clearing on `adapt()`.
+  - `provider.md`: `LearnProvider` option and capability admission (`schema`, `tools`, `stream`, `abort`, slot keying).
+  - `qwen35Parser.md`: `Qwen35Parser` streaming state machine across `<think>`, `<tool_call>`, plain text, and truncated splits.
+  - `browserRouting.md`: `chooseDevice` and `CachedSource` routing plus IndexedDB cache lifecycle (`abort`, byte corruption, and clear).
+- **`@orkestrel/train` (`../train/tests/fixtures/matrices/`):**
+  - `checkpoint.md`: GGUF v3 checkpoint store lifecycle across `FileCheckpointStore` and `IndexedDBCheckpointStore` (`mode: 'adapter' | 'section'`, omitted `fold`, `BINDING` refusal, atomic write).
+  - `adapterFormat.md`: PEFT <-> GGUF bijection and streaming `mergeSafetensors` / `mergeGGUF` family compatibility (`llama`, `qwen35` 0.8B vs 4B head permutation, unsupported options).
+  - `provenance.md`: `.orkestrel/learn/tenets.md:35` provenance and `group`-fold admission cross-checked against `@orkestrel/reason` using `scanMatrixReason` (plus `trainer.md` added in Step 4).

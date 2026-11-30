@@ -10,73 +10,10 @@ GGUF files, at full strength on a server and in a browser, each on its own and t
 On 2026-11-28 the user ordered the rest as five steps (`.orkestrel/learn/plan.md` § Sequence), and
 kept every piece before publication: "they are still important parts of the packages, I wouldn't
 want to publish without them". Items 4 and 7 closed in step 1 (`learn-step1-closed`, `36187ae`;
-audit closed at `60c3611` on 2026-11-29). Item 5 is the second step, through one harness, whose
-build and closing gate closed on 2026-11-30 (`learn-step2-closed`, `bb24b76`) with its independent
-audit running beside item 6's preparation step. Item 6 runs with `@orkestrel/train`'s items 2 and 3,
-first in a preparation step after item 5, then in a training step on both hosts. The release
-follows.
-
-- **5.** Bring each host to full strength, on its own and together, through one harness. It runs a
-  model on the server, in a page, or both, each alone or together, and takes every number this item
-  reads in one pass, in sequence (the user, 2026-11-28):
-  - **Browser:** WebGPU kernels in WGSL for every format learn reads, on both families (TypeGPU
-    waits for the user's word). The base file is cached through `@orkestrel/indexeddb`, and load and
-    generation progress comes through `@orkestrel/emitter`.
-  - **Server:** concurrent requests over a pool of backbones through `@orkestrel/pool`, and model files
-    served by byte range to browsers.
-  - **Together:** a page loads a model from the server and runs it locally, or hands the work to the
-    server when the device can't run it.
-  - **`BF16` held resident** (item 3's deferral, from item 4): a BF16 matrix read in its format by
-    the CPU and GPU kernels, never widened.
-  - **Candidates, each decided by the harness's measurement** (`guides/learn.md` § Deferred and limits):
-    - the Cache API beside `@orkestrel/indexeddb` for the browser's copy, as Transformers.js caches;
-    - a per-device choice among a model's compressed files;
-    - general-purpose compression of served bytes, which saved 3% on Ollama's SmolLM2-135M `q4_K_M`
-      file, 5% on its `q8_0` file, 22% on learn's BF16 import, and 29% on BF16 with each value's
-      bytes split by position (zstd, 2026-11-22);
-    - a compressed key-value cache.
-  - **Item 3's speed deferrals:** the built compressed kernels timed against the F32 kernel at 1 and
-    64 tokens (`Q5_0` and `Q6_K` untimed), a speed gate per compressed file, and a real compressed
-    file generating in Chromium through the page harness.
-  - **Item 4's latency bar:** a judge call on Qwen3.5-0.8B's `q8_0` file at the 128-token limit
-    within 450 ms at depth 12 on 15 Node workers, where it read p50s of 605.6 ms on 2026-11-25 and
-    499.5 ms on 2026-11-26 (the user's ruling, 2026-11-26). Read the spread over repeated solo runs,
-    with the host's other load recorded and only the model under test loaded, before the bar is held
-    (`.orkestrel/debrief.md` D92). By the user's ruling of 2026-11-29 the bar sits on the graphics
-    path in a page, and the CPU reading is recorded with no bar.
-
-  Close when each host meets its speed bar and a page-and-server proof runs both ways. On the CPU,
-  the bar is within about 3× of Ollama's CPU daemon on the same file, set exactly from the item's
-  first reading. In the browser, the GPU path must be faster than the CPU path. A missed bar gets one
-  tuning unit, item 9 among it, and then goes to the user. By the user's ruling of 2026-11-30, a
-  missed speed bar whose reading is a reasonable time is recorded as read and settled.
-  - **Built and read on 2026-11-29 and 2026-11-30** (`.orkestrel/learn/designs/both-hosts.md`;
-    `guides/learn.md` § Costs and limits, § Agreement with Ollama, and § Deferred and limits):
-    - The whole forward runs on the graphics device behind one forward seam under the one
-      `Backbone`, with WGSL kernels for every format learn reads, on both families, in short
-      submissions that keep each pass under Windows' 2 s limit on the NVIDIA card. In a page,
-      Qwen3.5-0.8B's graphics half agrees with Ollama at every decisive position of the sealed set,
-      and reads faster than 15 Web Workers in median on prefill and on each decode prompt, level
-      with its identical side on one decode prompt, which the user's ruling of 2026-11-30 settles.
-    - The CPU reads within 3 times Ollama on Qwen3.5-0.8B's prefill and decode with the draft on,
-      and on SmolLM2-135M-Instruct's prefill. SmolLM2-135M-Instruct's decode, 3.096 to 3.379 times,
-      holds no bar by the user's ruling of 2026-11-29. Drafted generation reads no slower than plain
-      on the three sealed draft prompts.
-    - A judge call on Qwen3.5-0.8B reads p50s of 158.7 to 160.8 ms at depth 12 on the graphics half
-      in a page, within 450 ms, and 548.5 to 593.7 ms on 15 Node workers, recorded with no bar.
-    - `BF16` held resident; the pool of backbones, each over a thread forward of its own, with
-      cache slots keyed to their conversations; chunked prefill and context shift, off by default;
-      files served by byte range; the page's IndexedDB cache; progress events; and the page and the
-      server handing work to each other, proved both ways on tiny files.
-    - The vision encoder's tiled attention reads 3.52 times as fast at 4,080 patches in the strict
-      mode, its bits unchanged.
-    - Item 3's speed deferrals: the compressed kernels timed against F32 on the CPU, a speed gate
-      per compressed file, and each compressed file generating in Chromium. The four candidates are
-      ruled in `guides/learn.md` § Deferred and limits, and the rounding rows read with learn's
-      rounding kept as sealed.
-    - The 640 × 480 image prompt's first token, read once more after the encoder's GELU table: 4.25
-      times Ollama's, from 11.70, settled as read (the user, 2026-11-30).
-  - **Remaining.** The step's independent audit, running beside the fine-tuning preparation step.
+audit closed at `60c3611` on 2026-11-29). Item 5 closed in step 2 on 2026-11-30
+(`learn-step2-closed`, `bb24b76`; independent `orkestrel-falsify` audit closed at `a153502`,
+`VERDICT: PASS`). Item 6 runs with `@orkestrel/train`'s items 2 and 3, first in a preparation step
+after item 5, then in a training step on both hosts. The release follows.
 
 - **6.** Load the adapters `@orkestrel/train` writes: GGUF LoRA adapters that llama.cpp also reads, over
   both families, in decisions and generation. Its loader lands in the preparation step beside
