@@ -81,8 +81,15 @@ follows.
 - **6.** Load the adapters `@orkestrel/train` writes: GGUF LoRA adapters that llama.cpp also reads, over
   both families, in decisions and generation. Its loader lands in the preparation step beside
   `@orkestrel/train` item 2's file formats.
-  - It closes with that item, when learn and Ollama both load train's adapter on both families and
-    it beats the untrained model on a sealed test of generated records (the user, 2026-11-28).
+  - Because `ollama.exe` `0.40.19` removed runtime LoRA `ADAPTER` support (2026-11-30 probe and
+    user ruling), runtime unmerged GGUF LoRA interop is proved against `learn` and bundled
+    `llama.cpp` (`llama-server --lora`) across both families before any training, while
+    `ollama.exe` `0.40.19` loads and serves `@orkestrel/train`'s `mergeGGUF`-merged weights
+    through `/api/create` on both families.
+  - It closes with `@orkestrel/train` item 2, when learn and bundled `llama.cpp` load train's
+    adapter across both families, `ollama.exe` `0.40.19` serves the `mergeGGUF`-merged file, and
+    the fine-tuned adapter beats the untrained model on a sealed test of generated records (the
+    user, 2026-11-28 and 2026-11-30).
   - After `@orkestrel/learn` and `@orkestrel/train` publish, after rows exist that no hosted model
     wrote or labelled (`.orkestrel/learn/tenets.md`, "Provenance"; the user, 2026-11-25 and
     2026-11-28), read a Qwen3.5 decision head against SmolLM2's on a sealed set, the memory
@@ -163,3 +170,23 @@ Items 8 onward open on their trigger, not in sequence.
   `granite3.1-moe:1b-instruct-q4_K_M` from Ollama (1.33 billion weights, about 0.43 billion active,
   834 MB), read against Ollama on a sealed set (`.orkestrel/learn/research/clustering-moe.md`; 6 to
   8 hours, and about 2 for the browser's GPU path). `@orkestrel/train` item 13 trains it.
+- **22.** **Schema and grammar-constrained decoding** (prioritized right after step 5 publication):
+  lift `LearnProvider`'s refusal of `options.schema` (`guides/learn.md` § Deferred and limits) by
+  implementing JSON-schema and grammar-constrained token masking in `src/core` over
+  `@orkestrel/contract` schemas on both Node and Chromium so 135M–1.5B models reliably emit
+  structured tool and JSON outputs.
+- **23.** **WebGPU (`GraphicsForward`) feature parity and hybrid-GPU diagnostics** (prioritized right
+  after step 5 publication): bring `GraphicsForward` to parity with CPU `ThreadForward` by adding
+  WGSL vision `Encoder` passes, GPU multi-slot KV and DeltaNet `save`/`load`, WebGPU MTP `Drafter`
+  support, and explicit selected-adapter diagnostics (vendor, architecture, integrated-vs-discrete
+  visibility, and measured buffer/memory ceilings) in `chooseDevice`.
+- **24.** **Offline-first single-bundle static PWA and local COOP/COEP launcher** (after step 5
+  publication): package the offline browser app as a static-served-offline PWA (Service Worker
+  asset caching, `@orkestrel/indexeddb` `CachedSource` for base GGUFs, and `IndexedDBCheckpointStore`
+  for resumable adapters and checkpoints, plus a 1-command local `http://127.0.0.1` launcher built
+  on `@orkestrel/server` with `COOP: same-origin` and `COEP: require-corp` security headers) so the
+  app runs offline after first load with full WebGPU, 15-worker `SharedArrayBuffer` WebAssembly, and
+  persistent IndexedDB. Capitalize on `@orkestrel/worker` — extending it with a `./browser` Service
+  Worker and Web Worker surface and reusing its core `createWorker` (`Queue` plus `Pool`) for
+  background inference, training, and merge jobs — while keeping raw `file://` as an optional
+  degraded single-threaded (`SerialExecutor` plus `<input type="file">`) fallback only.

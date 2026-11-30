@@ -5,7 +5,7 @@ import type {
 	GGUFHeader,
 	GGUFValue,
 } from '@src/core'
-import type { HeadFixture } from '../../setup.js'
+import type { HeadFixture, RecordingForward } from '../../setup.js'
 import {
 	buildGGUF,
 	buildHeadGGUF,
@@ -29,6 +29,7 @@ import {
 	createThreadStatus,
 	isLearnError,
 	isSeed,
+	KernelForward,
 	LearnJudge,
 	LearnProvider,
 	matchesElements,
@@ -61,6 +62,7 @@ import {
 	computeReferenceLogits,
 	computeRelativeError,
 	createBackboneOptions,
+	createRecordingForward,
 	createRoundlessForward,
 	TINY_HYBRID_ARCHITECTURE,
 	TINY_HYBRID_LIMIT,
@@ -530,6 +532,44 @@ describe('createBackbone', () => {
 				forward: () => Promise.reject(reason),
 			}),
 		).rejects.toBe(reason)
+		expect([inert.starts.count, inert.destroys.count]).toStrictEqual([1, 1])
+	})
+
+	it('refuses a non-positive slot count with ARGUMENT before invoking forward, leaving the executor unstarted', async () => {
+		const inert = createInertHost(2)
+		const forward = createRecorder<readonly [ForwardOptions, AbortSignal | undefined]>()
+		await expect(
+			createBackbone(new MemorySource(BASE), {
+				executor: createThreadExecutor(inert.host),
+				slots: 0,
+				forward: async (options, signal) => {
+					forward.handler(options, signal)
+					return createRoundlessForward(
+						createKernelForward({ ...options, executor: new SerialExecutor() }),
+					)
+				},
+			}),
+		).rejects.toMatchObject({ code: 'ARGUMENT', context: { slots: 0 } })
+		expect([forward.count, inert.starts.count, inert.destroys.count]).toStrictEqual([0, 0, 0])
+	})
+
+	it('refuses a multi-slot forward without save or load with UNSUPPORTED after destroying both the forward and the executor', async () => {
+		const inert = createInertHost(2)
+		const executor = createThreadExecutor(inert.host)
+		const forwards: RecordingForward[] = []
+		await expect(
+			createBackbone(new MemorySource(BASE), {
+				executor,
+				slots: 2,
+				forward: async (options) => {
+					const recording = createRecordingForward(new KernelForward({ ...options, executor }))
+					forwards.push(recording)
+					return createRoundlessForward(recording.forward)
+				},
+			}),
+		).rejects.toMatchObject({ code: 'UNSUPPORTED', context: { slots: 2 } })
+		expect(forwards).toHaveLength(1)
+		expect(forwards[0]?.commands.calls).toStrictEqual([['destroy', undefined]])
 		expect([inert.starts.count, inert.destroys.count]).toStrictEqual([1, 1])
 	})
 })

@@ -8,6 +8,8 @@ The live campaign is the road to a finished, publishable pair, in the five steps
 | `ledger.md` | one row per dispatched unit and per user ruling, from item 4's first chunk's close on |
 | `tenets.md` | the user's standing directives, which every `ROADMAP.md` item holds |
 | `designs/both-hosts.md` | step 2 reconciled design (`ROADMAP.md` item 5): 19 claims, rulings `R1`–`R13`, review changes `F1`–`F7` |
+| `designs/prepare-finetuning.md` | step 3 reconciled design (`ROADMAP.md` items 6 and 16, `@orkestrel/train` items 2 and 3): `@orkestrel/template` Option A + 10 Qwen3.5 Jinja features, dynamic GGUF LoRA across all three forwards, PEFT <-> GGUF bijection, `mergeSafetensors` + `mergeGGUF`, GGUF v3 checkpoints, `traceHead`, `countFlips`, `group` folds, `studies/records/`, claims `C1`–`C15` |
+| `s2-audit-verdict.md` | step 2 `orkestrel-falsify` reconciled verdict (`22/25` confirmed; `F1`, Claim 5b, and Claim 19 assigned to `s2-audit-fix`, kept until step 2's audit closes) |
 | `research/compressed.md` | the compressed GGUF formats Ollama's files use, their block layouts, llama.cpp's quantized multiply, and the quantizers Ollama 0.40.16 runs, read for `ROADMAP.md` item 3 and used by item 4 |
 | `research/narrate.md` | `reason` and `interpret` from typed state to text, read on 2026-11-25 for learn and train: the decision-head readings with their controls, the text readings, and what the consultation decided |
 | `research/clustering-moe.md` | e-means and mixture-of-experts research for `ROADMAP.md` item 21 and `@orkestrel/train` item 13 |

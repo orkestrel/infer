@@ -267,7 +267,7 @@ export function createThreadDeadline(
  * `shared` is `true`, compiles the kernel for
  * the mode, and starts the executor. The memory holds
  * every block, so one backbone embeds at every depth from 1 to `architecture.layers`. Rejects with
- * the `ARGUMENT` code for a `limit` that is not a positive integer or whose memory exceeds one
+ * the `ARGUMENT` code for a `limit` or `slots` that is not a positive integer or whose memory exceeds one
  * WebAssembly memory of `KERNEL_PAGES` pages, the `ABORT` code when the signal aborts, the `FORMAT`
  * code for a file that is not a Llama or Qwen3.5 base the forward reads or that exceeds that memory
  * at a limit of 1, the `SOURCE` code
@@ -276,9 +276,9 @@ export function createThreadDeadline(
  * the executor's start fails, it destroys the executor and rejects with the start's failure.
  *
  * With a `forward` function, it creates the backbone's forward seam over the context and the weights
- * once the executor has started, passing the load's signal; when that creation rejects, it destroys
- * the executor and rejects with the creation's failure. Without one, the backbone runs a
- * `KernelForward` over the executor.
+ * once the executor has started, passing the load's signal; when that creation or the backbone's
+ * construction rejects, it destroys any created forward and the executor and rejects with that failure.
+ * Without one, the backbone runs a `KernelForward` over the executor.
  *
  * The file is read in order, in pieces of a power-of-two length, at most `LOAD_PIECES` of them as
  * that constant states, and each read starts on a piece boundary of a cached source whose pieces are
@@ -320,6 +320,7 @@ export async function createBackbone(
 	const strict = input.strict ?? false
 	const limit = input.limit ?? BACKBONE_LIMIT
 	checkCount(limit, 'A backbone', 'limit')
+	if (input.slots !== undefined) checkCount(input.slots, 'A backbone', 'slots')
 	checkSignal(signal, 'The backbone load')
 	const { size } = source
 	const emitter = createEmitter<BackboneEventMap>(input)
@@ -379,26 +380,26 @@ export async function createBackbone(
 	}
 	try {
 		await executor.start(context, signal)
-	} catch (error) {
-		await executor.destroy()
-		throw error
-	}
-	try {
 		const forward = await input.forward?.({ context, weights }, signal)
-		const output = LLAMA_TENSORS['lm_head.weight']
-		const tied = !header.tensors.some((tensor) => tensor.name === output)
-		return new Backbone({
-			context,
-			weights,
-			executor,
-			digest,
-			tokenizer,
-			tied,
-			...(forward === undefined ? {} : { forward }),
-			...(input.on === undefined ? {} : { on: input.on }),
-			...(input.error === undefined ? {} : { error: input.error }),
-			...(input.slots === undefined ? {} : { slots: input.slots }),
-		})
+		try {
+			const output = LLAMA_TENSORS['lm_head.weight']
+			const tied = !header.tensors.some((tensor) => tensor.name === output)
+			return new Backbone({
+				context,
+				weights,
+				executor,
+				digest,
+				tokenizer,
+				tied,
+				...(forward === undefined ? {} : { forward }),
+				...(input.on === undefined ? {} : { on: input.on }),
+				...(input.error === undefined ? {} : { error: input.error }),
+				...(input.slots === undefined ? {} : { slots: input.slots }),
+			})
+		} catch (error) {
+			await forward?.destroy()
+			throw error
+		}
 	} catch (error) {
 		await executor.destroy()
 		throw error
