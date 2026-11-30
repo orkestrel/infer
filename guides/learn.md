@@ -865,6 +865,72 @@ fuse differently. The browser tests run on a cross-origin isolated page, where `
 a caller program on Web Workers, carries the parity digest through `ThreadExecutor`, and wakes a
 spinning wait with the `THREAD` code for a worker that fails after the start.
 
+Step 2's readings come from one pass of solo tickets on 2026-11-30, on the same Intel Core i7-10700
+beside an NVIDIA GeForce GTX 1660 SUPER, each case's printed lines recorded in
+`.orkestrel/learn/research/step2-probes/README.md` § `s2-read`, and the encoder's in the same file's
+§ `s2-encoder`. Each comparison interleaves its sides over 5 rounds after one unread round, and
+gives the median ratio with its lowest and highest round beside an identical-sides calibration
+that must hold 1. The CPU sides run in the fast mode on 15 workers at a 512-token limit, over a
+256-token prefill and 48 greedy tokens on each of the three sealed draft prompts. The following
+readings hold:
+
+- **The CPU against Ollama.** `tests/services/ollama/generation.test.ts`, under `learn against a
+  dedicated Ollama daemon over 15 Node workers`, reads Ollama's rate over learn's on the same file,
+  against a dedicated CPU daemon. On Qwen3.5-0.8B's `q8_0` file, with its draft file proposing 2
+  tokens a step: prefill 2.357, decode 1.506, 1.548, and 1.465, and drafted decode 1.308, 1.434,
+  and 1.390, each within the bar of 3, every identical side holding 1. On SmolLM2-135M-Instruct's
+  `q8_0` file: prefill 2.404 (1.911 to 4.165), within the bar, its identical sides 0.991 to 1.032,
+  and one worker in place of 15 reading 3.838 to 5.796; decode 3.379, 3.368, and 3.096, which hold
+  no bar by the user's ruling of 2026-11-29.
+- **First-token time.** The generation speed case on SmolLM2-135M-Instruct, strict, on 15 Node
+  workers, read 46.68 tokens per second, the 1,024-token prefill in 3,459.6 ms, and the first token
+  in 136.4 ms, against the recorded 35.7, 3,826, and 133.1. The case bars the first-token median at
+  0.85 of the recorded speed, and the rate and the prefill at 0.8.
+- **The draft.** `tests/services/ollama/draft.test.ts`, under `the draft against plain generation
+  on the three sealed draft prompts, fast and unsalted, over 15 Node workers`, reads drafted
+  generation's time over plain generation's on Qwen3.5-0.8B: 0.960 (0.908 to 1.054) on the moon
+  prompt, 0.863 (0.788 to 0.869) on the days of the week, and 0.927 (0.740 to 0.980) on 12 times 12,
+  every drafted run's tokens equal to the plain run's.
+- **The judge.** In a page, `tests/services/ollama/harness.test.ts`, under `harness judge page`,
+  reads one judge call on Qwen3.5-0.8B's `q8_0` file on the graphics half, at the 128-token limit
+  through a seeded binary head: p50s of 160.8, 158.7, and 159.9 ms at depth 12 over three repeats of
+  41 calls, within the 450 ms bar, and 316.8, 316.1, and 317.6 ms at depth 24. On 15 Node workers,
+  `tests/services/ollama/judge.test.ts` read p50s of 548.5, 558.0, and 593.7 ms at depth 12 over 101
+  calls in three solo runs, and 1,096.7, 1,098.5, and 1,195.0 ms at depth 24. The bar sits on the
+  graphics path in a page by the user's ruling of 2026-11-29, and the CPU reading holds none.
+  SmolLM2-135M's calibration read a median of 83.7 ms at a 75-token state and a p50 of 131.3 ms at
+  the 128-token limit, each at depth 18.
+- **The graphics half against the workers.** `harness speed page` reads, in one page on the NVIDIA
+  card, the graphics half's rate over 15 Web Workers' on Qwen3.5-0.8B's `q8_0` file: prefill 2.304
+  (2.026 to 3.155), and decode 1.253 (1.034 to 1.441), 1.199 (1.075 to 1.279), and 1.231 (1.099 to
+  1.596). The graphics half reads faster in median and in every round of every line. On the third
+  decode line the median sits inside its identical sides' spread, 0.840 to 1.235, so that line reads
+  level with the workers, and the user's ruling of 2026-11-30 settles the reading as read.
+- **The vision encoder.** The tiled attention pass against the untiled pass it replaced reads 3.52
+  times as fast at 4,080 patches in the strict mode (2,189 ms against 7,701 ms) and 3.38 at 8,160,
+  and 3.45 and 3.27 in the fast mode, every round past its identical sides' spread, and every
+  encode equal bit for bit in both modes at 1,020, 4,080, and 8,160 patches and on the 33 real
+  images. A block at 16,320 patches prices at about 32.1 s strict and 32.9 s fast, from 108.4 s and
+  107.4 s. The factor reads at 4,080 patches by the user's ruling of 2026-11-29. On the 640 × 480
+  image prompt, 329 prompt rows on Qwen3.5-0.8B's `q8_0` file in the fast mode over 15 Node workers,
+  learn's time to the first token reads 4.251 times a dedicated CPU-only Ollama daemon's (3.359 to
+  4.523, about 9.3 s against 2.0 to 2.9 s), its identical sides holding 1: the encode takes about
+  6.0 s of it, with the GELU read from a table of every half-precision input (`buildGELUTable`).
+  It read 11.70 before that table, and the user's ruling of 2026-11-30 settles the reading as read
+  (`tests/services/ollama/generation.test.ts`, `describe('the 640 × 480 image prompt’s first token
+  against a dedicated Ollama daemon over 15 Node workers')`; the record,
+  `.orkestrel/learn/research/step2-probes/README.md` § `s2-read` and § `s2-gelu`).
+- **The kernels.** `harness kernels page` times each format's multiply at 1 and 64 tokens in the
+  page, the median of 9 repeats. On the page's CPU kernels: `Q8_0` 0.035 and 0.255 ms against
+  0.015 and 0.130 ms for F32 at its shape, `Q5_0` 0.020 and 0.295 against 0.005 and 0.130, `Q4_K`
+  0.050 and 1.135 against 0.050 and 0.980, and `Q6_K` 0.070 and 1.345 against 0.035 and 1.000, each
+  64-token median past its 1-token one, as the case asserts. On the graphics device every row, F32,
+  BF16, `Q8_0`, `Q5_0`, `Q4_K`, and `Q6_K` at either count, reads 3.480 to 4.085 ms, a fixed cost of
+  about 4 ms a call rather than the multiply's; see [Deferred and limits](#deferred-and-limits).
+- **Compressed files in a page.** `harness compressed page` generates each of
+  SmolLM2-135M-Instruct's three Ollama files in the page to Node's strict tokens on the CPU half,
+  and the graphics half writes the same count of tokens on the hardware adapter.
+
 ### Agreement with Ollama
 
 On the same GGUF file, learn's next token agrees with Ollama's at every decisive position read, on
@@ -1097,6 +1163,20 @@ model reports video memory.
   at 4.48 to 7.43 nat, and one planted at the first non-decisive position reads non-decisive, at 0.19
   to 0.89 nat.
 
+The graphics half agrees with Ollama in a page. `tests/services/ollama/harness.test.ts`, under
+`harness agreement`, forces the sealed Qwen3.5-0.8B set's continuations through `predict` on a
+backbone over `createGraphicsForward`, in the pinned Chromium on the NVIDIA card, not a fallback
+adapter, with the `q8_0` file served by byte range through `createRangeHandler` and its digest
+asserted. On 2026-11-30, over both halves of the set, the 197 scenarios the CPU reading reads,
+every decisive position of every stratum agrees, as recorded in
+`.orkestrel/learn/research/step2-probes/README.md` § `s2-read`. The control subset agrees at the
+bar in every stratum with its one-position shift below it, and the exponent flip in
+`blk.0.ssm_out.weight` reads below the bar and below the clean subset in every stratum. Read
+through the same fixed-length `predict` loop as the page's CPU half on Web Workers, the graphics
+half's greedy reply equals the CPU half's before each prompt's first non-decisive position: 3, 0,
+and 16 positions on the three sealed draft prompts. The graphics half makes no bit claim, because
+its results sit within a bound of the CPU half's.
+
 ## Deferred and limits
 
 Learn leaves out the following, on both families unless a bullet names one. Each bullet names the
@@ -1115,7 +1195,8 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   [`tests/src/server/kernels/integration.test.ts`](../tests/src/server/kernels/integration.test.ts)
   and its Chromium twin. The 2B file is left out as redundant, by the user's ruling of 2026-11-28.
   The image readings run the 0.8B file alone, and a 4B image reading comes in when a defect shows on
-  a 4B image alone.
+  a 4B image alone. The graphics half's readings run the 0.8B file and SmolLM2-135M-Instruct's
+  files, and the 4B file on the graphics half comes in when a defect only the 4B file shows.
 - **Qwen3.5 from a Hugging Face checkpoint.** `importBase` and `importShards` read a Llama
   checkpoint alone, so a Qwen3.5 base loads from Ollama's files. A Qwen3.5 import comes in on the
   user's word after learn's completion, by the user's ruling of 2026-11-25.
@@ -1131,23 +1212,29 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
     within the rows the preceding `verify` checked. Snapshots come in when a consumer replays a
     shorter prefix.
   - **A relaxed `recur`.** `recur` runs one body in both modes, with no relaxed SIMD instruction.
-    A fast-mode body with relaxed instructions comes with item 5's speed bar.
+    A fast-mode body with relaxed instructions comes in when a profile shows `recur` holding a
+    share of a forward worth the change: on 2026-11-29 it held 2.4% of the kernel threads' self
+    time in a Qwen3.5-0.8B forward on 15 Node workers
+    (`.orkestrel/learn/research/step2-probes/README.md` § `s2-baseline`).
   - **Arithmetic `log1p`, `cos`, and `sin`.** The softplus reads the host's `Math.log1p`, and the
     rotary table the host's `Math.cos` and `Math.sin`, in both modes, and Node and Chromium return
     doubles one unit apart from them on a share of inputs. Arithmetic functions come in when a
     committed digest or the hybrid memory digest reads different across hosts, when a host whose
-    engine is not V8 is admitted, or with item 5's unit that moves work between a page and the
-    server.
+    engine is not V8 is admitted, or with a hand-off between a page and the server that carries a
+    cache or a state. The relay hand-off carries a conversation and no state, and a page's strict
+    generation digest on the tiny chat base equals Node's
+    ([`tests/src/browser/integration.test.ts`](../tests/src/browser/integration.test.ts), `page and
+    server`).
   - **A head at depth 24.** Train's reading on the 0.8B file fitted its head at depth 12. Depth 24
     comes in when a head at depth 12 does not beat its shuffled-label control.
   - **Qwen3.5's own template.** The subset refuses the file's template at `namespace`. Rendering it
     comes with the template language of item 16.
-  - **The real file in Chromium.** The browser gates read a tiny Qwen3.5 base, and the 0.8B file in
-    a page comes with item 5's page harness.
-- **The 450 ms bar on Qwen3.5-0.8B.** A judge call on the 0.8B file at the 128-token limit read p50s
-  of 605.6 ms and 499.5 ms at depth 12 on 15 Node workers in two solo runs, past the bar
-  SmolLM2-135M meets, and the service gates report it at depths 12 and 24 with no bar. The bar
-  comes with item 5's speed bar, at the same limit, by the user's ruling of 2026-11-26.
+- **The 450 ms bar on Qwen3.5-0.8B's CPU path.** A judge call on the 0.8B file at the 128-token
+  limit meets the bar on the graphics half in a page, and reads past it on 15 Node workers, at p50s
+  of 548.5 to 593.7 ms at depth 12 (see [Costs and limits](#costs-and-limits)). By the user's
+  ruling of 2026-11-29 the bar sits on the graphics path, and the service gates report the CPU
+  reading at depths 12 and 24 with no bar. Item 9 moves more of the call into the kernel when a
+  consumer's bar on the CPU path falls under that reading.
 - **Other ggml formats.** A base loads F32, F16, BF16, `Q5_0`, `Q8_0`, `Q4_K`, and `Q6_K` tensors.
   Every other ggml type (`Q4_0`, `Q4_1`, `Q5_1`, `Q2_K`, `Q3_K`, `Q5_K`, the IQ and TQ families,
   `MXFP4`, and the FP8 types) refuses with the `FORMAT` code, and each comes in when a file the
@@ -1155,19 +1242,38 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
 - **Widened matrices.** An F16 matrix widens to F32 on load, so it takes 4 bytes a weight in memory.
   An F16 matrix stays resident in its format when a fleet file's F16 matrices pass the memory
   widened, or when a speed reading on one asks. The vision encoder widens its F16 and BF16 matrices.
-- **Compressed files in Chromium.** Tiny compressed fixtures carry the strict digests on the serial
-  executor, Node workers, and Chromium Web Workers, and Ollama's files read on Node. A real
-  compressed file generating in Chromium through the page harness comes with item 5's browser work.
+- **Compressed files on the graphics half.** Tiny compressed fixtures carry the strict digests on
+  the serial executor, Node workers, and Chromium Web Workers, and each of SmolLM2-135M-Instruct's
+  three Ollama files generates Node's strict tokens on a page's CPU half. On the graphics half the
+  page compares the count of tokens alone, because that half makes no bit claim. Bit equality on
+  the graphics half comes in when a consumer claims it.
 - **Compressed-file speed.** The service gates bar each of SmolLM2-135M-Instruct's three Ollama
   files at the generation shape on 15 Node workers in the fast mode: a median rate after the first
   token below a floor fixed under the lowest run of the slowest of three solo readings on an
   Intel Core i7-10700 with 16 logical processors fails. On 2026-11-30 those readings' medians were
   47.53 to 53.65 tokens per second on `q8_0`, 52.25 to 52.72 on `q6_K`, and 48.43 to 50.42 on
-  `q4_K_M`, which fix floors of 45, 51, and 40. No reading compares a compressed file with the same
-  model's BF16 base or with Ollama on the same file. No reading times the built compressed
-  kernels against the F32 kernel at 1 and 64 tokens, and the `Q5_0` and `Q6_K` kernels are untimed.
-  Item 5's speed bar takes the first reading, and a compressed file decoding slower than its widened
-  base brings it in.
+  `q4_K_M`, which fix floors of 45, 51, and 40, and step 2's pass read medians of 50.57, 52.61, and
+  50.50. No reading compares a compressed file with the same model's BF16 base, and no reading
+  compares the `q6_K` or `q4_K_M` file with Ollama. A compressed file decoding slower than its
+  widened base brings in the first comparison, and a defect only those files show brings in the
+  second.
+- **Delivery candidates.** Step 2 ruled on four:
+  - **Compressing served bytes** is refused, because `HTTPSource` reads exact file offsets by range
+    and compression saved 3 to 5% on Ollama's compressed files
+    (`.orkestrel/learn/research/delivery.md`). It comes in when a BF16 base is served whole over a
+    slow link.
+  - **A compressed key-value cache** is left out: Qwen3.5-0.8B's cache takes 70,533,120 bytes at a
+    2,048-token limit. It comes in when the cache at a needed context passes the 4 GiB memory.
+  - **The Cache API beside IndexedDB:** both held the 811,843,520-byte file with equal digests in
+    Playwright's Chromium (`.orkestrel/learn/research/step2-probes/README.md` § `s2-adapter`), so
+    `CachedSource` keeps IndexedDB, through `@orkestrel/indexeddb`.
+  - **A per-device choice among compressed files** is the consumer's policy: each compressed file
+    runs on the graphics half, and the following bullet states what its timing reads.
+- **The graphics device's own multiply time.** At the shapes the kernels case reads, every device
+  multiply reads about 4 ms a call whatever its format and count, so the case reads the device's
+  fixed cost per call and orders the CPU rows alone. A device timing at shapes where the multiply
+  outweighs that cost comes in when a consumer's choice among compressed files for a device asks
+  for it; the choice itself is the consumer's policy, outside learn.
 - **SmolLM2-360M-Instruct's compressed files.** The agreement reading runs SmolLM2-135M-Instruct's
   three files alone. The 360M files come in when a defect only a wider row shows; the user left
   them out of item 4 as redundant on 2026-11-28.
@@ -1210,12 +1316,11 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   Qwen3.5-0.8B's `q8_0` file shows no decisive disagreement, and no margin past 0.159 nats.
 - **A repair round on the agreement reading.** The fresh set holds no second draw for a repair
   round. The bar was met, and a repair round would draw fresh.
-- **Speed against Ollama and llama.cpp.** No benchmark compares learn with either on the same file.
-  The agreement recording on SmolLM2-135M-Instruct, on 2026-11-20 on the host of the agreement
-  readings, read Ollama decoding about 100 tokens per second against learn's 36 on Node workers, and prefilling
-  about 1,400 to 1,900 tokens per second against learn's 268 (the recorded strict prefill, 1,024
-  tokens in 3,826.0 ms). Item 5 sets the CPU bar within about
-  3 times Ollama's speed on the same file.
+- **Speed against Ollama and llama.cpp.** The CPU readings compare learn with Ollama on the
+  `q8_0` files of Qwen3.5-0.8B and SmolLM2-135M-Instruct, in the fast mode on 15 Node workers (see
+  [Costs and limits](#costs-and-limits)), and SmolLM2-135M-Instruct's decode stays past 3 times
+  Ollama's, recorded with no bar. No reading compares learn with llama.cpp's command line, which
+  comes in when a consumer runs llama.cpp in place of Ollama.
 - **Sampling.** The sampler holds a presence penalty, temperature, top-k, top-p, and a seed. It has
   no repetition or frequency penalty, no min-p, typical-p, DRY (don't repeat yourself), XTC (exclude
   top choices), mirostat, or top-n-sigma, and no logit bias; they come in when a consumer sets one,
@@ -1252,16 +1357,12 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   on `cmyk.jpg` with one byte changed in memory and on hand-worked samples. A file of either form
   from an outside encoder brings in that reading.
 - **The drafter.** `generate` runs without a drafter while a prompt holds an image embedding, and
-  `LearnProvider` passes no drafter. A solo probe of 2026-11-29, recorded in
-  `.orkestrel/learn/research/draft-time/regenerate.md`, timed greedy generation on Qwen3.5-0.8B's
-  `q8_0` file and its draft file on a host with 16 logical processors, in the fast mode on 15 Node
-  workers at a 256-token limit, 2 proposed tokens a step, and a 48-token cap, as the median of 3 runs
-  after one warm run. With the drafter, a run took 1.184 times the time of one without it on a prompt
-  asking for three facts about the moon, where the backbone kept 26 of 40 proposed tokens; 0.994
-  times on a prompt asking for the days of the week (29 of 35), inside the spread of the runs without
-  it; and 1.350 times on a prompt asking for 12 times 12 (8 of 8). Every drafted run's tokens equal
-  those of the run without it. No gate runs the probe. Item 5's CPU speed bar reads generation with
-  the drafter, before publication.
+  `LearnProvider` passes no drafter. The graphics half refuses a drafter with the `UNSUPPORTED`
+  code, and the draft block on the graphics half comes in when a page consumer passes a drafter. It
+  also rejects a sequence that holds an image embedding with the `ARGUMENT` code, and the vision
+  encoder on the graphics half comes in when a consumer reads images in a page.
+  Drafted generation reads no slower than plain generation on the three sealed draft prompts (see
+  [Costs and limits](#costs-and-limits)).
 - **An untied output projection.** `predict` and `generate` refuse a base that stores
   `output.weight` with the `FORMAT` code, though the base loads and embeds. It comes in when an
   adopted base stores its own projection.
@@ -1303,8 +1404,26 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   publication, in the preparation step for `@orkestrel/train`'s fine-tuning, by the user's ruling of
   2026-11-28, and learn and train then render chat templates through it, item 16.
 - **Hosts.** Only the strict mode is proven identical across hosts; the fast mode across CPUs comes
-  in when a consumer claims it. The browser gates run a tiny base, and a real model's browser gate
-  comes with item 5, when a browser project reads model files.
+  in when a consumer claims it. The browser gates run tiny bases, and the real files run in a page
+  from the `service:ollama` project's harness, which launches the pinned Chromium with
+  `--force_high_performance_gpu` so that WebGPU takes the NVIDIA card rather than the integrated
+  one. Which card a consumer's browser picks is outside learn.
+- **The graphics half on a slow card.** A pass the device has started can't stop partway, so an
+  abort waits for the pass running when it lands. On the integrated Intel UHD Graphics 630, at the
+  defaults, Qwen3.5-0.8B's 1,713-row prompt returned in 9 passes of 5.7 to 6.5 s, so an abort there
+  waits up to about 6.5 s, which no bar covers (`.orkestrel/learn/research/step2-probes/README.md`
+  § `s2-submit`). A device lost after the readback fails names its loss in the `DEVICE` refusal
+  only when the device reports it within one host task; a loss the graphics process reports later
+  leaves the refusal without it. A bound on the abort's wait comes in when a consumer runs the
+  graphics half on such a card.
+- **The hand-off and the judge relay.** When `chooseDevice` refuses a page's device, the page can
+  hand a conversation to the server through `@orkestrel/agent`'s relay, `createRelay` over a learn
+  provider on the server and `createRelayProvider` in the page, and the reply equals the server's
+  direct reply when the provider is seeded. The relay refuses a page system message or page tools
+  with `422` unless the server admits them, answers a body at its cap of 1,048,576 bytes with `413`
+  and no reason, and replaces a `LearnError` with the fixed message `relay provider failed`, so the
+  page can't read learn's refusal code across the hop. `@orkestrel/agent` ships no judge relay, so a
+  decision can't be handed from a page to the server; it comes in when the package ships one.
 - **Long outputs.** `buildCompletion` scans the whole text for stop strings at every step, and the
   provider's `stream` joins its deltas again at every step, so both costs grow with the square of
   the output's length. Neither shows at the lengths read here, and they change when a consumer's
