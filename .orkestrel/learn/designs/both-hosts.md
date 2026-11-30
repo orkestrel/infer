@@ -88,8 +88,11 @@ committed strict digest moves (`plan.md` § Stops).
      harness on SmolLM2-135M reads its recorded p50 within its spread.
 8. **The vision encoder beats its baseline, its strict bits unchanged** (S, O).
    - The encoder's strict digest passes bit for bit.
-   - One block at 16,320 patches runs under its 108.4 s strict and 107.4 s fast baselines
-     (`research/attend/regenerate.md`), by a factor fixed from `s2-tile`'s probe before the change.
+   - The tiled pass beats learn's untiled pass at 4,080 patches by the factor fixed from `s2-tile`'s
+     probe, 2.13 (the unit's brief and the user's ruling of 2026-11-29); a block at 16,320 patches is
+     priced at about 32.1 s strict and 32.9 s fast against its 108.4 s and 107.4 s baselines
+     (`research/attend/regenerate.md`), not run. (Corrected 2026-11-30 from "One block at 16,320
+     patches runs under its … baselines", which the ruling replaced.)
    - The 640 × 480 image prompt's time to first token is within about 3 times Ollama's.
    - The embedding stays within `B_real` on the 33 real images.
    - **Control:** a window one row short fails the digest, and the window fault lands past `B_real`.
