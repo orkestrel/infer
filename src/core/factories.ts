@@ -397,11 +397,19 @@ export async function createBackbone(
 				...(input.slots === undefined ? {} : { slots: input.slots }),
 			})
 		} catch (error) {
-			await forward?.destroy()
+			try {
+				await forward?.destroy()
+			} catch {
+				// Keep the construction failure as createBackbone's rejection.
+			}
 			throw error
 		}
 	} catch (error) {
-		await executor.destroy()
+		try {
+			await executor.destroy()
+		} catch {
+			// Keep the original failure as createBackbone's rejection.
+		}
 		throw error
 	}
 }

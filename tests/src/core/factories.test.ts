@@ -572,6 +572,32 @@ describe('createBackbone', () => {
 		expect(forwards[0]?.commands.calls).toStrictEqual([['destroy', undefined]])
 		expect([inert.starts.count, inert.destroys.count]).toStrictEqual([1, 1])
 	})
+
+	it('retains the construction failure with UNSUPPORTED when forward destroy rejects, still destroying the executor', async () => {
+		const inert = createInertHost(2)
+		const executor = createThreadExecutor(inert.host)
+		const destroys = createRecorder<readonly []>()
+		await expect(
+			createBackbone(new MemorySource(BASE), {
+				executor,
+				slots: 2,
+				forward: async (options) => {
+					const inner = createRoundlessForward(new KernelForward({ ...options, executor }))
+					return {
+						embed: inner.embed,
+						predict: inner.predict,
+						destroy: async () => {
+							destroys.handler()
+							await inner.destroy()
+							throw new Error('destroy refused')
+						},
+					}
+				},
+			}),
+		).rejects.toMatchObject({ code: 'UNSUPPORTED', context: { slots: 2 } })
+		expect(destroys.count).toBe(1)
+		expect([inert.starts.count, inert.destroys.count]).toStrictEqual([1, 1])
+	})
 })
 
 describe('createKernelForward', () => {
