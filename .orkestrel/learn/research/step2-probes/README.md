@@ -393,7 +393,12 @@ throughout. The resident `ollama` processes, the user's desktop app, were left a
   and 593.7 ms, with no bar.
 - **Claim 8** (tickets 10 and 22): the image path **passed** 30 of 30; the first-token row **missed
   outside the spread**: median 11.703 (11.555 to 12.034), identical sides 0.990 (0.961 to 1.002),
-  learn's median 24,661 ms against Ollama's about 2,122 ms, prompt counts 329. To the user.
+  learn's median 24,661 ms against Ollama's about 2,122 ms, prompt counts 329. To the user, who ruled
+  that performance at a reasonable time settles; after the one exact fix (`s2-gelu`, `fcf9d27`), ticket
+  `22b` (154.3 s, solo) read **11.70 down to 4.251** (3.359 to 4.523, every round over 3, so a miss
+  outside the spread by the row's names), learn's median 9,329.8 ms (8,963.4 to 9,738.6) against
+  Ollama's 1,981.8 to 2,899.5 ms by round, the identical sides 1.004 (0.975 to 1.076), prompt counts
+  329 and 330, host busy 0.509. **Settled as read** by the user's ruling, with no further tuning.
 - **Claim 18** (tickets 8, 20, and 23 to 25): the compressed page **passed**, each SmolLM2 file's CPU
   tokens equal to Node's strict tokens. The kernel row **read**, every row present, while the case's own
   ordering assertion failed on the graphics F32 (3.895 ms at 64 tokens against 4.060 at 1) and
