@@ -79,7 +79,7 @@ export class AttentionMixer implements MixerInterface {
 		this.#context = context
 		this.#executor = executor
 		this.#weights = weights
-		this.#layout = computeMemoryLayout(context.architecture, context.limit)
+		this.#layout = computeMemoryLayout(context.architecture, context.limit, context.offset)
 		this.#rotary = computeRotaryTable(context.architecture, context.limit)
 		this.#axes = computeRotaryAxes(context.architecture)
 		this.#view = new Float32Array(context.memory.buffer)

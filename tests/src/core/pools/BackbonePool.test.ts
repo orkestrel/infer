@@ -3,10 +3,17 @@ import { createRecorder, requireValue } from '@orkestrel/test'
 import {
 	Backbone,
 	BackbonePool,
+	computeContextRound,
+	computeSharedPoolLayout,
 	createAdapter,
+	createBackbone,
 	createBackbonePool,
+	createSerialExecutor,
+	createSharedBackbone,
+	createSharedWeights,
 	isLearnError,
 	LearnError,
+	MEMORY_ALIGNMENT,
 	MemorySource,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
@@ -242,5 +249,151 @@ describe('BackbonePool', () => {
 				await held.return({ reason: 'limit' })
 			}),
 		)
+	})
+
+	it('shares one read-only SharedArrayBuffer weight allocation across N pooled slots on llama and qwen35 with bit-identical concurrent output and slot reuse after THREAD faults', async () => {
+		const configs: ReadonlyArray<readonly [name: string, bytes: Uint8Array, limit: number]> = [
+			['llama', BASE, 16],
+			['qwen35', HYBRID, TINY_HYBRID_LIMIT],
+		]
+		for (const [name, bytes, limit] of configs) {
+			const shared = await createSharedWeights(new MemorySource(bytes), { slots: 4, limit })
+			expect(shared.memory.buffer, `${name} SAB`).toBeInstanceOf(SharedArrayBuffer)
+			expect(shared.offsets).toHaveLength(4)
+			expect(shared.offsets[0]).toBe(0)
+			for (let index = 1; index < shared.offsets.length; index += 1) {
+				const prev = shared.offsets[index - 1] ?? 0
+				const curr = shared.offsets[index] ?? 0
+				expect(curr).toBeGreaterThan(prev)
+				expect(curr % MEMORY_ALIGNMENT).toBe(0)
+			}
+			const singleLayout = computeSharedPoolLayout(
+				shared.architecture,
+				limit,
+				shared.weights.length,
+				1,
+			)
+			const quadLayout = computeSharedPoolLayout(
+				shared.architecture,
+				limit,
+				shared.weights.length,
+				4,
+			)
+			// Base weights are stored once rather than duplicated across all 4 slots.
+			expect(quadLayout.length, `${name} shared layout avoids 4x weights`).toBeLessThan(
+				singleLayout.length + 3 * shared.weights.length,
+			)
+			const slot1Round = computeContextRound(
+				{
+					memory: shared.memory,
+					strict: true,
+					architecture: shared.architecture,
+					limit,
+					offset: shared.offsets[1] ?? 0,
+				},
+				shared.weights.length,
+			)
+			expect(slot1Round.length).toBeLessThanOrEqual(shared.memory.buffer.byteLength)
+
+			const assignedSlots = createRecorder<[slot: number]>()
+			const pool = await createBackbonePool({
+				size: 4,
+				create: async (slot = 0) => {
+					assignedSlots.handler(slot)
+					return createSharedBackbone(shared, {
+						slot,
+						executor: createSerialExecutor(),
+						strict: true,
+					})
+				},
+			})
+			onTestFinished(() => pool.destroy())
+			const lone = await createBackbone(new MemorySource(bytes), {
+				executor: createSerialExecutor(),
+				strict: true,
+				limit,
+			})
+			onTestFinished(() => lone.destroy())
+
+			const prompts: ReadonlyArray<readonly number[]> = [ONE, TWO, [1, 2, 3, 4], [5, 6, 7, 8]]
+			const [generations, predictions, feature, round] = await Promise.all([
+				Promise.all(
+					prompts.map((prompt) => collectGeneration(pool.generate(prompt, { limit: 3 }))),
+				),
+				Promise.all(prompts.map((prompt) => pool.predict(prompt))),
+				pool.embed(ONE, 2),
+				requireValue(pool.verify, 'shared pool verify').call(pool, [...ONE, 9], 2),
+			])
+			for (let index = 0; index < prompts.length; index += 1) {
+				const prompt = requireValue(prompts[index], 'prompt')
+				expect(generations[index], `${name} gen ${index}`).toStrictEqual(
+					await collectGeneration(lone.generate(prompt, { limit: 3 })),
+				)
+				expect(
+					matchesBits(requireValue(predictions[index], 'logits'), await lone.predict(prompt)),
+					`${name} predict ${index}`,
+				).toBe(true)
+			}
+			expect(matchesBits(feature, await lone.embed(ONE, 2))).toBe(true)
+			const aloneRound = await requireValue(lone.verify, 'lone verify').call(lone, [...ONE, 9], 2)
+			expect(
+				round.logits.map((row, index) =>
+					matchesBits(row, aloneRound.logits[index] ?? new Float32Array()),
+				),
+			).toStrictEqual([true, true])
+			expect(new Set(assignedSlots.calls.map(([slot]) => slot)).size).toBeGreaterThanOrEqual(2)
+		}
+
+		// Reuses the freed slot index after a THREAD fault without exceeding `shared.offsets.length`.
+		const singleShared = await createSharedWeights(new MemorySource(BASE), { slots: 1, limit: 16 })
+		const seenSlots = createRecorder<[slot: number]>()
+		const faultingExec = createRecordingExecutor(createSerialExecutor(), (count) => {
+			if (count === 2) {
+				throw new LearnError('Worker thread 0 failed.', { code: 'THREAD', context: { worker: 0 } })
+			}
+		})
+		const first = await createSharedBackbone(singleShared, {
+			slot: 0,
+			executor: faultingExec.executor,
+			strict: true,
+		})
+		const recoveryPool = new BackbonePool(first, {
+			size: 1,
+			create: async (slot = 0) => {
+				seenSlots.handler(slot)
+				return createSharedBackbone(singleShared, {
+					slot,
+					executor: createSerialExecutor(),
+					strict: true,
+				})
+			},
+		})
+		onTestFinished(() => recoveryPool.destroy())
+		await expect(collectGeneration(recoveryPool.generate(ONE, { limit: 2 }))).rejects.toMatchObject(
+			{
+				code: 'THREAD',
+			},
+		)
+		const recovered = await recoveryPool.predict(TWO)
+		const refLone = await createBackbone(new MemorySource(BASE), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 16,
+		})
+		onTestFinished(() => refLone.destroy())
+		expect(matchesBits(recovered, await refLone.predict(TWO))).toBe(true)
+		expect(seenSlots.calls).toStrictEqual([[0]])
+
+		// Refuses invalid slot counts and out-of-range slot indices with ARGUMENT.
+		await expect(
+			createSharedWeights(new MemorySource(BASE), { slots: 0, limit: 16 }),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+		await expect(
+			createSharedBackbone(singleShared, {
+				slot: 1,
+				executor: createSerialExecutor(),
+				strict: true,
+			}),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
 	})
 })

@@ -30,9 +30,11 @@ import type {
 	ArchitectureFamily,
 	AttendCommand,
 	BackboneOptions,
+	BatchPage,
 	BlockCache,
 	BlockLayout,
 	BlockMixer,
+	CacheFormat,
 	CheckFault,
 	CheckpointTensor,
 	CompactTensor,
@@ -64,6 +66,7 @@ import type {
 	RotateCommand,
 	RoundLayout,
 	SequenceEntry,
+	SharedPoolLayout,
 	EncoderInterface,
 	EncoderOptions,
 	ProjectorLayout,
@@ -12774,8 +12777,16 @@ export function checkContext(context: ExecutorContext | VisionContext): void {
 			{ code: 'ARGUMENT', context: { head } },
 		)
 	}
+	const offset = context.offset ?? 0
+	if (!matchesCount(offset, 0) || offset % MEMORY_ALIGNMENT !== 0) {
+		throw new LearnError(
+			`A context workspace offset must be a non-negative integer multiple of ${MEMORY_ALIGNMENT}; it received ${offset}.`,
+			{ code: 'ARGUMENT', context: { offset } },
+		)
+	}
 	const needed =
-		(computeActivationOffset(architecture, limit) +
+		(offset +
+			computeActivationOffset(architecture, limit) +
 			limit * (computeProjectedWidth(architecture) + queries * head)) *
 		4
 	if (memory.buffer.byteLength < needed) {
@@ -12812,7 +12823,7 @@ export function checkBackboneOptions(options: BackboneOptions): void {
 	checkContext(context)
 	const { architecture, limit, memory } = context
 	const bytes = memory.buffer.byteLength
-	const needed = 4 * computeMemoryLength(architecture, limit)
+	const needed = 4 * ((context.offset ?? 0) + computeMemoryLength(architecture, limit))
 	checkFaults(
 		[
 			[
@@ -12994,7 +13005,7 @@ export function buildMultiplyArguments(
 	const layout =
 		'projector' in context
 			? computeVisionLayout(context.projector, limit)
-			: computeMemoryLayout(context.architecture, limit)
+			: computeMemoryLayout(context.architecture, limit, context.offset)
 	const length = memory.buffer.byteLength
 	const quantized = ACTIVATION_FORMATS[format] !== 'F32'
 	const reading = quantized ? count * computeActivationBytes(format, columns) : 0
@@ -13045,7 +13056,7 @@ export function buildQuantizeArguments(
 	const activations =
 		'projector' in context
 			? computeVisionLayout(context.projector, context.limit).activations
-			: computeActivationOffset(context.architecture, context.limit)
+			: (context.offset ?? 0) + computeActivationOffset(context.architecture, context.limit)
 	return [4 * (activations + command.input), quantized, command.columns, command.count]
 }
 
@@ -14147,7 +14158,7 @@ export function buildMultiplyTransposeArguments(
 	const layout =
 		'projector' in context
 			? computeVisionLayout(context.projector, limit)
-			: computeMemoryLayout(context.architecture, limit)
+			: computeMemoryLayout(context.architecture, limit, context.offset)
 	const length = memory.buffer.byteLength
 	if (
 		weight + (rows * columns * bytes) / elements > length ||
@@ -14576,7 +14587,7 @@ export function buildAttendArguments(
 	const { layer, count, past } = command
 	const { architecture, limit } = context
 	const { layers, queries, groups, head } = architecture
-	const layout = computeMemoryLayout(architecture, limit)
+	const layout = computeMemoryLayout(architecture, limit, context.offset)
 	const cache = layout.blocks[layer]
 	if (
 		cache?.mixer !== 'attention' ||
@@ -14787,7 +14798,7 @@ export function buildGateArguments(
 			{ code: 'ARGUMENT', context: { input, output, width, count } },
 		)
 	}
-	const activations = computeActivationOffset(architecture, limit)
+	const activations = (context.offset ?? 0) + computeActivationOffset(architecture, limit)
 	const length = memory.buffer.byteLength / 4
 	if (
 		activations + input + 2 * count * width > length ||
@@ -14822,7 +14833,7 @@ export function buildConvolveArguments(
 ): readonly [number, number, number, number, number, number] {
 	const { layer, weight, count } = command
 	const { architecture, limit, memory } = context
-	const layout = computeMemoryLayout(architecture, limit)
+	const layout = computeMemoryLayout(architecture, limit, context.offset)
 	const cache = layout.blocks[layer]
 	const { delta } = architecture
 	const channels = delta === undefined ? 0 : computeChannels(delta)
@@ -14870,7 +14881,7 @@ export function buildRecurArguments(
 ): readonly [number, number, number, number, number, number, number, number, number] {
 	const { layer, count } = command
 	const { architecture, limit } = context
-	const layout = computeMemoryLayout(architecture, limit)
+	const layout = computeMemoryLayout(architecture, limit, context.offset)
 	const cache = layout.blocks[layer]
 	const { delta } = architecture
 	if (cache?.mixer !== 'delta' || delta === undefined || !matchesCount(count, 1) || count > limit) {
@@ -15358,10 +15369,14 @@ export async function raceThreadStart(
  * computeMemoryLayout(architecture, 128).blocks[0] // { mixer: 'attention', keys: 0, values: 24576 }, for SmolLM2-135M's shape
  * ```
  */
-export function computeMemoryLayout(architecture: Architecture, limit: number): MemoryLayout {
+export function computeMemoryLayout(
+	architecture: Architecture,
+	limit: number,
+	offset = 0,
+): MemoryLayout {
 	const { family, dimension, queries, groups, head, width, vocabulary, delta } = architecture
 	const window = delta === undefined ? 0 : (delta.taps - 1) * computeChannels(delta)
-	const activations = computeActivationOffset(architecture, limit)
+	const activations = offset + computeActivationOffset(architecture, limit)
 	const attended = limit * computeProjectedWidth(architecture)
 	const residual = attended + limit * queries * head
 	const normed = residual + limit * dimension
@@ -15373,12 +15388,12 @@ export function computeMemoryLayout(architecture: Architecture, limit: number): 
 	const quantized = alignOffset(activations + end, MEMORY_ALIGNMENT)
 	const widest = Math.max(dimension, queries * head, width)
 	return {
-		cache: computeCacheOffset(architecture),
+		cache: offset + computeCacheOffset(architecture),
 		blocks: computeMixers(architecture).map((mixer, layer): BlockCache => {
-			const offset = computeBlockOffset(architecture, limit, layer)
+			const blockOffset = offset + computeBlockOffset(architecture, limit, layer)
 			return mixer === 'attention'
-				? { mixer, keys: offset, values: offset + limit * groups * head }
-				: { mixer, window: offset, matrix: offset + window }
+				? { mixer, keys: blockOffset, values: blockOffset + limit * groups * head }
+				: { mixer, window: blockOffset, matrix: blockOffset + window }
 		}),
 		activations,
 		projected: 0,
@@ -26282,4 +26297,567 @@ export async function digestParameterPayload(
 		parts.push(new Uint8Array(array.buffer, array.byteOffset, array.byteLength))
 	}
 	return digestBytes(joinBytes(parts))
+}
+
+/**
+ * Computes the round region layout for an executor context: directly after `weightsLength` for
+ * slot 0 (`offset` absent or `0`), or directly after the slot's private workspace when `offset > 0`.
+ *
+ * @param context - The executor context
+ * @param weightsLength - The byte length of the base weight layout
+ * @returns The slot's disjoint `RoundLayout`
+ *
+ * @example
+ * ```ts
+ * computeContextRound(context, weights.length).states >= weights.length // true
+ * ```
+ */
+export function computeContextRound(context: ExecutorContext, weightsLength: number): RoundLayout {
+	const offset = context.offset ?? 0
+	return computeRoundLayout(
+		context.architecture,
+		offset === 0
+			? weightsLength
+			: 4 * (offset + computeMemoryLength(context.architecture, context.limit)),
+	)
+}
+
+/**
+ * Computes disjoint per-slot workspace offsets and total byte length for a shared-weight
+ * `WebAssembly.Memory` holding one read-only base weight copy and `slots` concurrent workspaces.
+ *
+ * @param architecture - The decoder architecture shape
+ * @param limit - The maximum sequence rows per slot
+ * @param weightsLength - The byte end of the single read-only base weight region
+ * @param slots - The positive integer number of concurrent slots sharing the weights
+ * @returns The ordered 32-bit float element offsets and total byte length
+ *
+ * @example
+ * ```ts
+ * computeSharedPoolLayout(architecture, 128, weights.length, 4).offsets[0] // 0
+ * ```
+ */
+export function computeSharedPoolLayout(
+	architecture: Architecture,
+	limit: number,
+	weightsLength: number,
+	slots: number,
+): SharedPoolLayout {
+	checkCount(slots, 'A shared pool', 'slots')
+	const round0 = computeRoundLayout(architecture, weightsLength)
+	const workspaceBytes = 4 * computeMemoryLength(architecture, limit)
+	const roundBytes = computeRoundLayout(architecture, 0).length
+	const strideBytes = alignOffset(workspaceBytes + roundBytes, 4 * MEMORY_ALIGNMENT)
+	const firstExtraByte = alignOffset(round0.length, 4 * MEMORY_ALIGNMENT)
+	const offsets = Array.from({ length: slots }, (_, index) =>
+		index === 0 ? 0 : (firstExtraByte + (index - 1) * strideBytes) / 4,
+	)
+	const length = slots === 1 ? round0.length : firstExtraByte + (slots - 1) * strideBytes
+	return { offsets, length }
+}
+
+/**
+ * Computes the stored byte width of one attention key or value row of `span` elements (`groups * head`)
+ * under a paged `CacheFormat` (`F32`, `F16`, or `Q8_0`).
+ *
+ * @param span - The number of elements per key or value row (`groups * head`)
+ * @param format - The paged attention KV storage format
+ * @returns The row byte width
+ *
+ * @example
+ * ```ts
+ * computeCacheRowBytes(192, 'F32') // 768
+ * computeCacheRowBytes(192, 'F16') // 384
+ * computeCacheRowBytes(192, 'Q8_0') // 204
+ * ```
+ */
+export function computeCacheRowBytes(span: number, format: CacheFormat): number {
+	if (format === 'F32') return span * 4
+	if (format === 'F16') return span * 2
+	return Math.ceil(span / 32) * 2 + span
+}
+
+/**
+ * Computes the total byte size of one physical paged attention KV block storing `block` token rows
+ * of keys and values across every attention block in `architecture`.
+ *
+ * @param architecture - The decoder architecture shape
+ * @param block - The number of token rows per physical page
+ * @param format - The paged attention KV storage format
+ * @returns The page byte length (`0` if the architecture holds no attention blocks)
+ *
+ * @example
+ * ```ts
+ * computeCachePageBytes(architecture, 16, 'F16') * 2 === computeCachePageBytes(architecture, 16, 'F32') // true
+ * ```
+ */
+export function computeCachePageBytes(
+	architecture: Architecture,
+	block: number,
+	format: CacheFormat,
+): number {
+	const attentionLayers = computeMixers(architecture).filter(
+		(mixer) => mixer === 'attention',
+	).length
+	const span = architecture.groups * architecture.head
+	return 2 * attentionLayers * block * computeCacheRowBytes(span, format)
+}
+
+/**
+ * Encodes and writes one key or value row of `span` floats into a physical `BatchPage` at
+ * `(layerRank, isValue, inPage)` in `page.format` (`F32`, `F16`, or `Q8_0`).
+ *
+ * @param page - The physical KV page written to
+ * @param layerRank - The zero-based attention-block index
+ * @param isValue - If `true`, writes into the layer's value slice; if `false`, into its key slice
+ * @param inPage - The zero-based token slot inside `[0, page.block)`
+ * @param source - The source `Float32Array` holding the row
+ * @param offset - The element offset of the row's first value in `source`
+ * @param span - The number of elements (`groups * head`)
+ *
+ * @example
+ * ```ts
+ * writeCacheRow(page, 0, false, 0, Float32Array.of(1, 2, 3, 4), 0, 4)
+ * ```
+ */
+export function writeCacheRow(
+	page: BatchPage,
+	layerRank: number,
+	isValue: boolean,
+	inPage: number,
+	source: Float32Array,
+	offset: number,
+	span: number,
+): void {
+	const baseByte = ((layerRank * 2 + (isValue ? 1 : 0)) * page.block + inPage) * page.stride
+	if (page.format === 'F32') {
+		new Float32Array(page.buffer, baseByte, span).set(source.subarray(offset, offset + span))
+		return
+	}
+	const view = new DataView(page.buffer, baseByte, page.stride)
+	if (page.format === 'F16') {
+		for (let index = 0; index < span; index += 1) {
+			view.setUint16(index * 2, narrowHalf(readFloatBits(source[offset + index] ?? 0)), true)
+		}
+		return
+	}
+	const blocks = Math.ceil(span / 32)
+	let cursor = 0
+	for (let block = 0; block < blocks; block += 1) {
+		const start = block * 32
+		const count = Math.min(32, span - start)
+		let peak = 0
+		for (let index = 0; index < count; index += 1) {
+			const magnitude = Math.abs(source[offset + start + index] ?? 0)
+			if (magnitude > peak) peak = magnitude
+		}
+		const step = peak / 127
+		const scaleBits = narrowHalf(readFloatBits(roundHalf(step)))
+		const inverse = step === 0 ? 0 : 1 / step
+		view.setUint16(cursor, scaleBits, true)
+		cursor += 2
+		for (let index = 0; index < count; index += 1) {
+			const scaled = Math.fround((source[offset + start + index] ?? 0) * inverse)
+			const quantized = Math.max(-128, Math.min(127, roundAway(scaled)))
+			view.setInt8(cursor + index, quantized)
+		}
+		cursor += count
+	}
+}
+
+/**
+ * Reads and decodes one key or value row of `span` floats from a physical `BatchPage` at
+ * `(layerRank, isValue, inPage)` into `target` starting at `offset`.
+ *
+ * @param page - The physical KV page read from
+ * @param layerRank - The zero-based attention-block index
+ * @param isValue - If `true`, reads the layer's value slice; if `false`, its key slice
+ * @param inPage - The zero-based token slot inside `[0, page.block)`
+ * @param target - The destination `Float32Array`
+ * @param offset - The element offset in `target`
+ * @param span - The number of elements (`groups * head`)
+ *
+ * @example
+ * ```ts
+ * readCacheRow(page, 0, false, 0, new Float32Array(4), 0, 4)
+ * ```
+ */
+export function readCacheRow(
+	page: BatchPage,
+	layerRank: number,
+	isValue: boolean,
+	inPage: number,
+	target: Float32Array,
+	offset: number,
+	span: number,
+): void {
+	const baseByte = ((layerRank * 2 + (isValue ? 1 : 0)) * page.block + inPage) * page.stride
+	if (page.format === 'F32') {
+		target.set(new Float32Array(page.buffer, baseByte, span), offset)
+		return
+	}
+	const view = new DataView(page.buffer, baseByte, page.stride)
+	if (page.format === 'F16') {
+		for (let index = 0; index < span; index += 1) {
+			target[offset + index] = widenHalf(view.getUint16(index * 2, true))
+		}
+		return
+	}
+	const blocks = Math.ceil(span / 32)
+	let cursor = 0
+	for (let block = 0; block < blocks; block += 1) {
+		const start = block * 32
+		const count = Math.min(32, span - start)
+		const scale = widenHalf(view.getUint16(cursor, true))
+		cursor += 2
+		for (let index = 0; index < count; index += 1) {
+			target[offset + start + index] = Math.fround(view.getInt8(cursor + index) * scale)
+		}
+		cursor += count
+	}
+}
+
+/**
+ * Computes causal GQA attention for one contiguous request span `[rowOffset, rowOffset + count)`
+ * inside a coalesced batch activation slab over paged KV blocks in `F32`, `F16`, or `Q8_0`.
+ *
+ * @remarks
+ * Under `F32`, matches `attendRows` bit for bit: sequential `Float64` query-key dot products scaled
+ * by `1 / Math.sqrt(head)`, `computeMasses(scores, strict)` softmax weights, and `Float64` weighted
+ * value sums divided by total mass before storing `Float32`.
+ *
+ * @param view - The kernel memory's `Float32Array` view
+ * @param architecture - The decoder architecture shape
+ * @param strict - If `true`, uses `exponentiate`; if `false`, `Math.exp`
+ * @param queriesBase - Element offset of the projected activation slab (`activations + projected`)
+ * @param attendedBase - Element offset of the attended output slab (`activations + attended`)
+ * @param rowOffset - First row index of this span inside the packed batch slab
+ * @param count - Number of rows in this span
+ * @param past - Number of previously cached positions preceding this span
+ * @param pages - Ordered physical KV pages covering positions `0 .. past + count - 1`
+ * @param layerRank - Zero-based attention-block index
+ *
+ * @example
+ * ```ts
+ * attendPagedSpan(view, architecture, true, queriesBase, attendedBase, 0, 1, 0, pages, 0)
+ * ```
+ */
+export function attendPagedSpan(
+	view: Float32Array,
+	architecture: Architecture,
+	strict: boolean,
+	queriesBase: number,
+	attendedBase: number,
+	rowOffset: number,
+	count: number,
+	past: number,
+	pages: readonly BatchPage[],
+	layerRank: number,
+): void {
+	const { queries, groups, head } = architecture
+	const projection = computeProjection(architecture)
+	const span = groups * head
+	const width = queries * head
+	const ratio = queries / groups
+	const scale = 1 / Math.sqrt(head)
+	const totalPositions = past + count
+	const firstPage = pages[0]
+	const block = firstPage?.block ?? 1
+	const format = firstPage?.format ?? 'F32'
+
+	// Materialize decoded key/value rows once for quantized formats; read directly from F32 page views.
+	const keyScratch = format === 'F32' ? undefined : new Float32Array(totalPositions * span)
+	const valScratch = format === 'F32' ? undefined : new Float32Array(totalPositions * span)
+	if (keyScratch !== undefined && valScratch !== undefined) {
+		for (let pos = 0; pos < totalPositions; pos += 1) {
+			const pageIdx = Math.floor(pos / block)
+			const inPage = pos - pageIdx * block
+			const page = pages[pageIdx]
+			if (page === undefined) continue
+			readCacheRow(page, layerRank, false, inPage, keyScratch, pos * span, span)
+			readCacheRow(page, layerRank, true, inPage, valScratch, pos * span, span)
+		}
+	}
+	const keyViews =
+		format === 'F32'
+			? pages.map(
+					(page) =>
+						new Float32Array(
+							page.buffer,
+							layerRank * 2 * page.block * page.stride,
+							page.block * span,
+						),
+				)
+			: undefined
+	const valViews =
+		format === 'F32'
+			? pages.map(
+					(page) =>
+						new Float32Array(
+							page.buffer,
+							(layerRank * 2 + 1) * page.block * page.stride,
+							page.block * span,
+						),
+				)
+			: undefined
+
+	for (let token = 0; token < count; token += 1) {
+		const row = rowOffset + token
+		const positions = past + token + 1
+		const scores = new Float64Array(positions)
+		for (let index = 0; index < queries; index += 1) {
+			const group = Math.floor(index / ratio)
+			const queryOffset = queriesBase + row * projection + index * head
+			const groupOffset = group * head
+			for (let pos = 0; pos < positions; pos += 1) {
+				const pageIdx = Math.floor(pos / block)
+				const kSource = keyViews === undefined ? keyScratch : keyViews[pageIdx]
+				const kBase =
+					keyViews === undefined
+						? pos * span + groupOffset
+						: (pos - pageIdx * block) * span + groupOffset
+				let dot = 0
+				for (let lane = 0; lane < head; lane += 1) {
+					dot += (view[queryOffset + lane] ?? 0) * (kSource?.[kBase + lane] ?? 0)
+				}
+				scores[pos] = dot * scale
+			}
+			const weights = computeMasses(scores, strict)
+			const mass = weights.reduce((total, weight) => total + weight, 0)
+			const targetOffset = attendedBase + row * width + index * head
+			for (let lane = 0; lane < head; lane += 1) {
+				let sum = 0
+				for (let pos = 0; pos < positions; pos += 1) {
+					const pageIdx = Math.floor(pos / block)
+					const vSource = valViews === undefined ? valScratch : valViews[pageIdx]
+					const vBase =
+						valViews === undefined
+							? pos * span + groupOffset + lane
+							: (pos - pageIdx * block) * span + groupOffset + lane
+					sum += (weights[pos] ?? 0) * (vSource?.[vBase] ?? 0)
+				}
+				view[targetOffset + lane] = sum / mass
+			}
+		}
+	}
+}
+
+/**
+ * Advances one hybrid delta block over a contiguous request span `[rowOffset, rowOffset + count)`
+ * inside a coalesced batch activation slab, mutating that request's exclusive `F32` `window` and
+ * `matrix` state buffers in place.
+ *
+ * @remarks
+ * Mirrors `DeltaMixer.#advance` (`convolveRows`, `writeUnitRows`, `computeSigmoid`, `computeDecay`,
+ * and `recurRows` 4-lane `Math.fround` recurrence) bit for bit without touching other slots' state.
+ *
+ * @param view - The kernel memory's `Float32Array` view
+ * @param architecture - The hybrid decoder architecture shape
+ * @param strict - If `true`, uses `exponentiate`; if `false`, `Math.exp`
+ * @param projectedBase - Element offset of the fused delta projection slab (`activations + projected`)
+ * @param gatedBase - Element offset of the gated output slab (`activations + gated`)
+ * @param rowOffset - First row index of this span inside the packed batch slab
+ * @param count - Number of rows in this span
+ * @param tapsByte - Byte offset of `ssm_conv1d.weight` in kernel memory
+ * @param biasByte - Byte offset of `ssm_dt.bias` in kernel memory
+ * @param decayByte - Byte offset of `ssm_a` in kernel memory
+ * @param window - The slot's exclusive `F32` convolution window buffer (mutated in place)
+ * @param matrix - The slot's exclusive `F32` recurrent state matrix buffer (mutated in place)
+ * @param convOverride - Optional out-of-band `ssm_conv1d` section override
+ * @param biasOverride - Optional out-of-band `ssm_dt` section override
+ * @param factorOverride - Optional out-of-band `ssm_a` section override
+ *
+ * @example
+ * ```ts
+ * stepDeltaSpan(view, architecture, true, projectedBase, gatedBase, 0, 1, tapsByte, biasByte, decayByte, window, matrix)
+ * ```
+ */
+export function stepDeltaSpan(
+	view: Float32Array,
+	architecture: Architecture,
+	strict: boolean,
+	projectedBase: number,
+	gatedBase: number,
+	rowOffset: number,
+	count: number,
+	tapsByte: number,
+	biasByte: number,
+	decayByte: number,
+	window: Float32Array,
+	matrix: Float32Array,
+	convOverride?: Float32Array,
+	biasOverride?: Float32Array,
+	factorOverride?: Float32Array,
+): void {
+	const { delta, epsilon } = architecture
+	if (delta === undefined) return
+	const { keys, values, head } = delta
+	const channels = computeChannels(delta)
+	const stride = computeDeltaProjection(delta)
+	const inner = values * head
+	const spanStart = projectedBase + rowOffset * stride
+	const tapsOffset = tapsByte / 4
+
+	// 1. Causal 4-tap depthwise convolution + SiLU updating exclusive `window`.
+	for (let channel = 0; channel < channels; channel += 1) {
+		const tapBase = channel * CONVOLUTION_TAPS
+		const oldest =
+			convOverride === undefined ? (view[tapsOffset + tapBase] ?? 0) : (convOverride[tapBase] ?? 0)
+		const older =
+			convOverride === undefined
+				? (view[tapsOffset + tapBase + 1] ?? 0)
+				: (convOverride[tapBase + 1] ?? 0)
+		const old =
+			convOverride === undefined
+				? (view[tapsOffset + tapBase + 2] ?? 0)
+				: (convOverride[tapBase + 2] ?? 0)
+		const own =
+			convOverride === undefined
+				? (view[tapsOffset + tapBase + 3] ?? 0)
+				: (convOverride[tapBase + 3] ?? 0)
+		let first = window[channel] ?? 0
+		let second = window[channels + channel] ?? 0
+		let third = window[2 * channels + channel] ?? 0
+		for (let token = 0; token < count; token += 1) {
+			const at = spanStart + token * stride + channel
+			const input = view[at] ?? 0
+			const sum = oldest * first + older * second + old * third + own * input
+			view[at] = sum / (1 + (strict ? exponentiate(-sum) : Math.exp(-sum)))
+			first = second
+			second = third
+			third = input
+		}
+		window[channel] = first
+		window[channels + channel] = second
+		window[2 * channels + channel] = third
+	}
+
+	// 2. Unit L2 normalization on Q and K heads, plus beta sigmoid and alpha decay.
+	const biases = biasByte / 4
+	const factors = decayByte / 4
+	for (let token = 0; token < count; token += 1) {
+		const row = spanStart + token * stride
+		writeUnitRows(view, row, 2 * keys, head, epsilon)
+		const betas = row + channels + inner
+		const alphas = betas + values
+		for (let index = 0; index < values; index += 1) {
+			view[betas + index] = computeSigmoid(view[betas + index] ?? 0, strict)
+			const bias =
+				biasOverride === undefined ? (view[biases + index] ?? 0) : (biasOverride[index] ?? 0)
+			const factor =
+				factorOverride === undefined ? (view[factors + index] ?? 0) : (factorOverride[index] ?? 0)
+			view[alphas + index] = computeDecay(view[alphas + index] ?? 0, bias, factor, strict)
+		}
+	}
+
+	// 3. Gated delta recurrence matching `recurRows` / `decayLine` / `correctLine` 4-lane rounding.
+	const scale = Math.fround(1 / Math.sqrt(head))
+	for (let index = 0; index < values; index += 1) {
+		const lane = (index % keys) * head
+		const cells = index * head * head
+		for (let token = 0; token < count; token += 1) {
+			const row = spanStart + token * stride
+			const query = row + lane
+			const key = row + keys * head + lane
+			const value = row + 2 * keys * head + index * head
+			const beta = view[row + channels + inner + index] ?? 0
+			const decay = view[row + channels + inner + values + index] ?? 0
+			const target = gatedBase + 2 * (rowOffset + token) * inner + inner + index * head
+			for (let line = 0; line < head; line += 1) {
+				const cell = cells + line * head
+				let dOne = 0
+				let dTwo = 0
+				let dThree = 0
+				let dFour = 0
+				for (let column = 0; column < head; column += 4) {
+					const at = cell + column
+					const f1 = Math.fround((matrix[at] ?? 0) * decay)
+					const f2 = Math.fround((matrix[at + 1] ?? 0) * decay)
+					const f3 = Math.fround((matrix[at + 2] ?? 0) * decay)
+					const f4 = Math.fround((matrix[at + 3] ?? 0) * decay)
+					matrix[at] = f1
+					matrix[at + 1] = f2
+					matrix[at + 2] = f3
+					matrix[at + 3] = f4
+					dOne = Math.fround(dOne + Math.fround(f1 * (view[key + column] ?? 0)))
+					dTwo = Math.fround(dTwo + Math.fround(f2 * (view[key + column + 1] ?? 0)))
+					dThree = Math.fround(dThree + Math.fround(f3 * (view[key + column + 2] ?? 0)))
+					dFour = Math.fround(dFour + Math.fround(f4 * (view[key + column + 3] ?? 0)))
+				}
+				const predicted = Math.fround(Math.fround(dOne + dTwo) + Math.fround(dThree + dFour))
+				const change = Math.fround(Math.fround((view[value + line] ?? 0) - predicted) * beta)
+				let cOne = 0
+				let cTwo = 0
+				let cThree = 0
+				let cFour = 0
+				for (let column = 0; column < head; column += 4) {
+					const at = cell + column
+					const f1 = Math.fround(
+						(matrix[at] ?? 0) + Math.fround(change * (view[key + column] ?? 0)),
+					)
+					const f2 = Math.fround(
+						(matrix[at + 1] ?? 0) + Math.fround(change * (view[key + column + 1] ?? 0)),
+					)
+					const f3 = Math.fround(
+						(matrix[at + 2] ?? 0) + Math.fround(change * (view[key + column + 2] ?? 0)),
+					)
+					const f4 = Math.fround(
+						(matrix[at + 3] ?? 0) + Math.fround(change * (view[key + column + 3] ?? 0)),
+					)
+					matrix[at] = f1
+					matrix[at + 1] = f2
+					matrix[at + 2] = f3
+					matrix[at + 3] = f4
+					cOne = Math.fround(cOne + Math.fround(f1 * (view[query + column] ?? 0)))
+					cTwo = Math.fround(cTwo + Math.fround(f2 * (view[query + column + 1] ?? 0)))
+					cThree = Math.fround(cThree + Math.fround(f3 * (view[query + column + 2] ?? 0)))
+					cFour = Math.fround(cFour + Math.fround(f4 * (view[query + column + 3] ?? 0)))
+				}
+				const readout = Math.fround(Math.fround(cOne + cTwo) + Math.fround(cThree + cFour))
+				view[target + line] = Math.fround(readout * scale)
+			}
+		}
+	}
+}
+
+/**
+ * Computes a deterministic 128-bit hexadecimal prefix cache hash over an adapter binding key, a
+ * prior block hash, and a slice of sequence entries (token ids or image embeddings).
+ *
+ * @param adapterKey - Canonical adapter identity (`none` or `<digest>:<scale>`)
+ * @param priorHash - Hash of the preceding prefix block (`''` at root)
+ * @param entries - The sequence entries belonging to this prefix block
+ * @returns A 32-character lowercase hexadecimal hash
+ *
+ * @example
+ * ```ts
+ * computePrefixHash('none', '', [1, 2, 3]).length // 32
+ * ```
+ */
+export function computePrefixHash(
+	adapterKey: string,
+	priorHash: string,
+	entries: readonly SequenceEntry[],
+): string {
+	const mask = 0xffff_ffff_ffff_ffffn
+	const primeA = 0x0000_0100_0000_01b3n
+	const primeB = 0x0000_0100_0000_0163n
+	const parts = [
+		adapterKey,
+		priorHash,
+		...entries.map((entry) =>
+			typeof entry === 'number'
+				? `t:${entry}`
+				: `i:${entry.digest}:${entry.grid.columns}x${entry.grid.rows}`,
+		),
+	]
+	const payload = UTF8_ENCODER.encode(parts.join('|'))
+	let hashA = 0xcbf2_9ce4_8422_2325n
+	let hashB = 0x8422_2325_cbf2_9ce4n
+	for (let index = 0; index < payload.length; index += 1) {
+		const byte = BigInt(payload[index] ?? 0)
+		hashA = ((hashA ^ byte) * primeA) & mask
+		hashB = ((hashB ^ (byte + 0x9en)) * primeB) & mask
+	}
+	return `${hashA.toString(16).padStart(16, '0')}${hashB.toString(16).padStart(16, '0')}`
 }

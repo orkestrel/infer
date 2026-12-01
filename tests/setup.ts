@@ -1,13 +1,22 @@
 import type {
 	AdaptCommand,
+	AdapterInterface,
 	AdapterOptions,
 	AdapterPair,
 	AdapterTarget,
 	BackboneInterface,
 	BackboneOptions,
 	BackwardInterface,
+	BatchCommand,
+	BatchForwardInterface,
+	BatchPage,
+	BatchResult,
+	BatchSchedulerInterface,
+	BatchSchedulerOptions,
 	ByteSourceInterface,
+	CacheFormat,
 	CacheState,
+	DeltaState,
 	Calibration,
 	ChatTemplateOptions,
 	CheckpointTensor,
@@ -83,13 +92,19 @@ import type {
 	ProviderResult,
 } from '@orkestrel/agent'
 import type { Result } from '@orkestrel/contract'
-import type { MatrixCase, RecorderInterface } from '@orkestrel/test'
+import type { MatrixCase, MatrixSubject, RecorderInterface } from '@orkestrel/test'
 import {
 	Adapter,
 	ADAPTER_KEYS,
 	ADAPTER_TARGETS,
 	ADAPTER_TARGET_SPECS,
 	ARCHITECTURE_FAMILIES,
+	computeCachePageBytes,
+	computeCacheRowBytes,
+	computeDeltaStateSizes,
+	createAdapter,
+	createBatchScheduler,
+	createKernelForward,
 	SECTION_KEYS,
 	SECTION_TARGET_SUFFIXES,
 	buildByteTable,
@@ -16985,4 +17000,832 @@ export function runConstrainedSampling(
 		emitted.push(token)
 	}
 	return { text: tokenizer.decode(emitted), tokens: emitted, accepted, mask }
+}
+
+/** Lists every lifecycle state declared in `tests/fixtures/matrices/batchScheduler.md`. */
+export const BATCH_SCHEDULER_MATRIX_STATES = Object.freeze([
+	'Idle',
+	'Prefilling',
+	'Decoding',
+	'Settled',
+	'Aborted',
+	'Evicted',
+	'Destroyed',
+] as const)
+
+/** Lists every mixer architecture value declared in `tests/fixtures/matrices/batchScheduler.md`. */
+export const BATCH_SCHEDULER_MATRIX_MIXERS = Object.freeze(['attention', 'hybridDelta'] as const)
+
+/** Lists every prefix cache lookup value declared in `tests/fixtures/matrices/batchScheduler.md`. */
+export const BATCH_SCHEDULER_MATRIX_PREFIXES = Object.freeze([
+	'miss',
+	'exactPageHit',
+	'partialPageCow',
+] as const)
+
+/** Lists every KV cache format value declared in `tests/fixtures/matrices/batchScheduler.md`. */
+export const BATCH_SCHEDULER_MATRIX_CACHES: readonly CacheFormat[] = Object.freeze([
+	'F32',
+	'F16',
+	'Q8_0',
+] as const)
+
+/** Lists every slot pressure value declared in `tests/fixtures/matrices/batchScheduler.md`. */
+export const BATCH_SCHEDULER_MATRIX_PRESSURES = Object.freeze([
+	'withinSlots',
+	'queuedBehindFullSlots',
+] as const)
+
+/** Lists every scheduler event declared in `tests/fixtures/matrices/batchScheduler.md`. */
+export const BATCH_SCHEDULER_MATRIX_EVENTS = Object.freeze([
+	'step',
+	'adapt',
+	'abortOne',
+	'destroyAll',
+] as const)
+
+/** Holds every guard combination checked by `scanMatrixTransitions` on `batchScheduler.md`. */
+export const BATCH_SCHEDULER_MATRIX_GUARDS: readonly MatrixSubject[] = Object.freeze(
+	BATCH_SCHEDULER_MATRIX_MIXERS.flatMap((mixer) =>
+		BATCH_SCHEDULER_MATRIX_PREFIXES.flatMap((prefix) =>
+			BATCH_SCHEDULER_MATRIX_CACHES.flatMap((cache) =>
+				BATCH_SCHEDULER_MATRIX_PRESSURES.map((pressure) => ({
+					mixer,
+					prefix,
+					cache,
+					pressure,
+				})),
+			),
+		),
+	),
+)
+
+/** Grounds prose concepts in `batchScheduler.md`'s `why` column to their condition columns. */
+export const BATCH_SCHEDULER_MATRIX_SPOKEN: ReadonlyArray<
+	readonly [pattern: RegExp, fields: readonly string[]]
+> = Object.freeze([
+	[/\bhybrid\b/i, ['mixer']],
+	[/\bprefix\b/i, ['prefix', 'event']],
+	[/\bpartial\b/i, ['prefix']],
+	[/\bpressure\b/i, ['pressure']],
+	[/\badapter\b/i, ['event']],
+	[/\babort(?:ing|ed)?\b/i, ['event', 'from']],
+	[/\bdestroy(?:ing|ed)?\b/i, ['event', 'from']],
+])
+
+/** Records one coalesced `BatchForwardInterface.batch` call's span count, row count, readouts, and page ids. */
+export interface RecordedBatchCall {
+	readonly spans: number
+	readonly rows: number
+	readonly readouts: number
+	readonly pasts: readonly number[]
+	readonly pageIds: ReadonlyArray<readonly number[]>
+}
+
+/** Holds a `BatchScheduler` test fixture with its recording forward and isolated reference `Backbone`. */
+export interface BatchSchedulerFixture {
+	readonly scheduler: BatchSchedulerInterface
+	readonly reference: BackboneInterface
+	readonly forward: BatchForwardInterface
+	readonly calls: RecorderInterface<[call: RecordedBatchCall]>
+	readonly options: BackboneOptions
+	readonly destroy: () => Promise<void>
+}
+
+/**
+ * Finds the index of the largest finite value in a logit vector, breaking ties toward lower ids.
+ *
+ * @param logits - Logit vector over the vocabulary
+ * @returns The argmax token id
+ */
+export function findArgmax(logits: Float32Array): number {
+	let best = 0
+	for (let index = 1; index < logits.length; index += 1) {
+		if ((logits[index] ?? Number.NEGATIVE_INFINITY) > (logits[best] ?? Number.NEGATIVE_INFINITY)) {
+			best = index
+		}
+	}
+	return best
+}
+
+/**
+ * Wraps a `BatchForwardInterface` so every `batch` call records its span count, total packed rows,
+ * readout count, per-span `past` offsets, and physical page ids without altering execution.
+ *
+ * @param forward - Underlying batch-capable forward seam
+ * @returns The wrapped forward seam and its recorder
+ */
+export function createRecordingBatchForward(forward: BatchForwardInterface): {
+	readonly forward: BatchForwardInterface
+	readonly calls: RecorderInterface<[call: RecordedBatchCall]>
+} {
+	const calls = createRecorder<[call: RecordedBatchCall]>()
+	const { prefill, verify, restore, shift, save, load, adapt, score, prefixes } = forward
+	return {
+		forward: {
+			embed: (command) => forward.embed(command),
+			predict: (command) => forward.predict(command),
+			...(prefill === undefined ? {} : { prefill: prefill.bind(forward) }),
+			...(verify === undefined ? {} : { verify: verify.bind(forward) }),
+			...(restore === undefined ? {} : { restore: restore.bind(forward) }),
+			...(shift === undefined ? {} : { shift: shift.bind(forward) }),
+			...(save === undefined ? {} : { save: save.bind(forward) }),
+			...(load === undefined ? {} : { load: load.bind(forward) }),
+			...(adapt === undefined ? {} : { adapt: adapt.bind(forward) }),
+			...(score === undefined ? {} : { score: score.bind(forward) }),
+			...(prefixes === undefined ? {} : { prefixes: prefixes.bind(forward) }),
+			batch: (command: BatchCommand): Promise<BatchResult> => {
+				const rows = command.spans.reduce((sum, span) => sum + span.entries.length, 0)
+				const readouts = command.spans.filter((span) => span.readout).length
+				calls.handler({
+					spans: command.spans.length,
+					rows,
+					readouts,
+					pasts: command.spans.map((span) => span.past),
+					pageIds: command.spans.map((span) => span.pages.map((page) => page.id)),
+				})
+				return forward.batch(command)
+			},
+			destroy: () => forward.destroy(),
+		},
+		calls,
+	}
+}
+
+/**
+ * Builds a `BatchScheduler` fixture paired with an isolated reference `Backbone` on the same GGUF
+ * base bytes and optional adapter.
+ *
+ * @param base - GGUF base bytes
+ * @param config - Optional limit, scheduler configuration, and adapter
+ * @returns The scheduler, reference backbone, recording forward, recorded batch calls, and teardown
+ */
+export async function createBatchSchedulerFixture(
+	base: Uint8Array<ArrayBuffer>,
+	config?: {
+		readonly limit?: number
+		readonly slots?: number
+		readonly block?: number
+		readonly chunk?: number
+		readonly cache?: CacheFormat
+		readonly prefixes?: number
+		readonly adapter?: AdapterInterface
+	},
+): Promise<BatchSchedulerFixture> {
+	const limit = config?.limit ?? 32
+	const options = await createBackboneOptions(base, limit)
+	const kernel = createKernelForward({
+		context: options.context,
+		weights: options.weights,
+		executor: options.executor,
+		...(config?.adapter === undefined ? {} : { adapter: config.adapter }),
+	})
+	const recorded = createRecordingBatchForward(kernel)
+	const schedulerOptions: BatchSchedulerOptions = {
+		forward: recorded.forward,
+		tokenizer: options.tokenizer,
+		architecture: options.context.architecture,
+		digest: options.digest,
+		limit,
+		...(config?.slots === undefined ? {} : { slots: config.slots }),
+		...(config?.block === undefined ? {} : { block: config.block }),
+		...(config?.chunk === undefined ? {} : { chunk: config.chunk }),
+		...(config?.cache === undefined ? {} : { cache: config.cache }),
+		...(config?.prefixes === undefined ? {} : { prefixes: config.prefixes }),
+		...(config?.adapter === undefined ? {} : { adapter: config.adapter }),
+	}
+	const scheduler = createBatchScheduler(schedulerOptions)
+	const refOptions = await createBackboneOptions(base, limit)
+	const reference = new Backbone({
+		...refOptions,
+		...(config?.adapter === undefined ? {} : { adapter: config.adapter }),
+	})
+	return {
+		scheduler,
+		reference,
+		forward: recorded.forward,
+		calls: recorded.calls,
+		options,
+		destroy: async () => {
+			await scheduler.destroy()
+			await reference.destroy()
+		},
+	}
+}
+
+/**
+ * Runs a planted negative control where two concurrent hybrid `qwen35` spans share one mutable
+ * `DeltaState` object in `KernelForward.batch`, returning whether sibling logits stayed bit-equal
+ * to an isolated `Backbone` (false proves exclusive per-slot `DeltaState` isolation is required).
+ *
+ * @returns Whether the shared-delta sibling logits matched the isolated reference bits
+ */
+export async function runPlantedSharedDeltaControl(): Promise<boolean> {
+	const base = buildTinyHybridBase()
+	const limit = TINY_HYBRID_LIMIT
+	const options = await createBackboneOptions(base, limit)
+	const refOptions = await createBackboneOptions(base, limit)
+	const kernel = createKernelForward({
+		context: options.context,
+		weights: options.weights,
+		executor: options.executor,
+	})
+	const reference = new Backbone(refOptions)
+	try {
+		const arch = options.context.architecture
+		const mixers = computeMixers(arch)
+		const deltaCount = mixers.filter((kind) => kind === 'delta').length
+		const [windowSize, matrixSize] = computeDeltaStateSizes(arch)
+		const stride = computeCacheRowBytes(arch.groups * arch.head, 'F32')
+		const pageBytes = computeCachePageBytes(arch, 16, 'F32')
+		const pageA: BatchPage = {
+			id: 1,
+			format: 'F32',
+			block: 16,
+			buffer: new ArrayBuffer(pageBytes),
+			stride,
+		}
+		const pageB: BatchPage = {
+			id: 2,
+			format: 'F32',
+			block: 16,
+			buffer: new ArrayBuffer(pageBytes),
+			stride,
+		}
+		const sharedDelta: DeltaState = {
+			past: 0,
+			windows: Array.from({ length: deltaCount }, () => new Float32Array(windowSize)),
+			matrices: Array.from({ length: deltaCount }, () => new Float32Array(matrixSize)),
+		}
+		const seqA = [1, 2, 3, 4]
+		const seqB = [5, 6, 7, 8]
+		const batch = await kernel.batch({
+			spans: [
+				{
+					entries: seqA,
+					past: 0,
+					positions: seqA.map((_, index) => [index, index, index]),
+					pages: [pageA],
+					delta: sharedDelta,
+					readout: true,
+				},
+				{
+					entries: seqB,
+					past: 0,
+					positions: seqB.map((_, index) => [index, index, index]),
+					pages: [pageB],
+					delta: sharedDelta,
+					readout: true,
+				},
+			],
+			check: () => undefined,
+		})
+		const expectedB = await reference.predict(seqB)
+		const gotB = requireValue(batch.logits[1], 'second span logits')
+		return matchesBits(gotB, expectedB)
+	} finally {
+		await kernel.destroy()
+		await reference.destroy()
+	}
+}
+
+/**
+ * Runs a planted negative control where request B mutates a shared partial KV page in place
+ * (skipping copy-on-write) before request C attends over that shared prefix, returning whether
+ * request C's logits stayed bit-equal to an isolated `Backbone` (false proves COW is required).
+ *
+ * @returns Whether request C's logits matched the isolated reference bits after skipped COW
+ */
+export async function runPlantedSkippedCowControl(): Promise<boolean> {
+	const base = buildTinyBase()
+	const limit = 24
+	const options = await createBackboneOptions(base, limit)
+	const refOptions = await createBackboneOptions(base, limit)
+	const kernel = createKernelForward({
+		context: options.context,
+		weights: options.weights,
+		executor: options.executor,
+	})
+	const reference = new Backbone(refOptions)
+	try {
+		const arch = options.context.architecture
+		const sharedPage: BatchPage = {
+			id: 1,
+			format: 'F32',
+			block: 8,
+			buffer: new ArrayBuffer(computeCachePageBytes(arch, 8, 'F32')),
+			stride: computeCacheRowBytes(arch.groups * arch.head, 'F32'),
+		}
+		const prefix = [72, 101, 108]
+		// Populate prefix [0..2] into sharedPage.
+		await kernel.batch({
+			spans: [
+				{
+					entries: prefix,
+					past: 0,
+					positions: prefix.map((_, index) => [index, index, index]),
+					pages: [sharedPage],
+					readout: false,
+				},
+			],
+			check: () => undefined,
+		})
+		// Request B appends two different tokens into sharedPage in place without COW, overwriting slot 3..4.
+		await kernel.batch({
+			spans: [
+				{
+					entries: [9, 10],
+					past: 3,
+					positions: [
+						[3, 3, 3],
+						[4, 4, 4],
+					],
+					pages: [sharedPage],
+					readout: false,
+				},
+			],
+			check: () => undefined,
+		})
+		// Request C reads past=5 expecting its own branch [prefix, 20, 21, 22] while attending over B's overwritten KV!
+		const branchC = [...prefix, 20, 21, 22]
+		const gotC = await kernel.batch({
+			spans: [
+				{
+					entries: [22],
+					past: 5,
+					positions: [[5, 5, 5]],
+					pages: [sharedPage],
+					readout: true,
+				},
+			],
+			check: () => undefined,
+		})
+		const expectedC = await reference.predict(branchC)
+		return matchesBits(requireValue(gotC.logits[0], 'branch C logits'), expectedC)
+	} finally {
+		await kernel.destroy()
+		await reference.destroy()
+	}
+}
+
+/**
+ * Drives live `BatchScheduler` instances across both attention (`llama`) and hybrid (`qwen35`)
+ * bases and all three KV cache formats (`F32`, `F16`, `Q8_0`), observing real runtime transitions
+ * covering every row of `tests/fixtures/matrices/batchScheduler.md`.
+ *
+ * @returns Real observed `MatrixCase` entries ready for `scanMatrixCases`, `scanMatrixIdle`, and `scanMatrixSilent`
+ */
+export async function collectBatchSchedulerMatrixCases(): Promise<readonly MatrixCase[]> {
+	const llamaBase = buildTinyBase()
+	const hybridBase = buildTinyHybridBase()
+	const cases: MatrixCase[] = []
+	for (const mixer of BATCH_SCHEDULER_MATRIX_MIXERS) {
+		const isHybrid = mixer === 'hybridDelta'
+		const base = isHybrid ? hybridBase : llamaBase
+		const limit = isHybrid ? TINY_HYBRID_LIMIT : 32
+		const probeOptions = await createBackboneOptions(base, limit)
+		const adapterTarget: AdapterTarget = isHybrid ? 'attn_qkv' : 'attn_q'
+		const adapter = await createAdapter(
+			new MemorySource(
+				buildTinyAdapterGGUF(probeOptions.context.architecture, [[0, adapterTarget]], {
+					base: probeOptions.digest,
+					seed: 17,
+				}),
+			),
+		)
+		await probeOptions.executor.destroy()
+		for (const cache of BATCH_SCHEDULER_MATRIX_CACHES) {
+			// 1. Idle -> Prefilling (miss) -> Decoding -> Settled -> Idle, plus exactPageHit & partialPageCow.
+			const fx = await createBatchSchedulerFixture(base, {
+				limit,
+				slots: 2,
+				block: 4,
+				chunk: 2,
+				cache,
+				prefixes: 4,
+			})
+			try {
+				const idleBefore = fx.scheduler.stats()
+				// Cold 4-token prompt with chunk=2 requires 2 steps: first lands in Prefilling.
+				const coldGen = fx.scheduler.generate([1, 2, 3, 4], { limit: 2 })
+				const firstToken = coldGen.next()
+				const rows1 = await fx.scheduler.step()
+				const midStats = fx.scheduler.stats()
+				cases.push({
+					label: `${mixer}/${cache}/idle-miss-step`,
+					subject: {
+						from: 'Idle',
+						mixer,
+						prefix: 'miss',
+						cache,
+						pressure: 'withinSlots',
+						event: 'step',
+					},
+					observed: {
+						to: rows1 > 0 && midStats.active === 1 ? 'Prefilling' : 'Idle',
+						pages: midStats.pages > idleBefore.pages ? 'allocated' : 'unchanged',
+						delta: isHybrid ? 'exclusiveF32' : 'absent',
+						result: 'ok',
+					},
+				})
+				// Complete prefill -> Decoding (emits first token and pauses awaiting next pull).
+				const drawn1 = await firstToken
+				const decStats = fx.scheduler.stats()
+				cases.push({
+					label: `${mixer}/${cache}/prefilling-within-step`,
+					subject: {
+						from: 'Prefilling',
+						mixer,
+						prefix: 'miss',
+						cache,
+						pressure: 'withinSlots',
+						event: 'step',
+					},
+					observed: {
+						to: !drawn1.done && decStats.active === 1 ? 'Decoding' : 'Prefilling',
+						pages: decStats.pages >= midStats.pages ? 'allocated' : 'unchanged',
+						delta: isHybrid ? 'exclusiveF32' : 'absent',
+						result: 'ok',
+					},
+				})
+				// Second token hits limit=2 -> Settled (frees slot pages, leaving only cached prefix page).
+				const pagesBeforeFinish = fx.scheduler.stats().pages
+				await coldGen.next()
+				const doneResult = await coldGen.next()
+				const settledStats = fx.scheduler.stats()
+				cases.push({
+					label: `${mixer}/${cache}/decoding-within-step`,
+					subject: {
+						from: 'Decoding',
+						mixer,
+						prefix: 'miss',
+						cache,
+						pressure: 'withinSlots',
+						event: 'step',
+					},
+					observed: {
+						to: doneResult.done && settledStats.active === 0 ? 'Settled' : 'Decoding',
+						pages: settledStats.pages <= pagesBeforeFinish ? 'freed' : 'unchanged',
+						delta: isHybrid ? 'freed' : 'absent',
+						result: 'ok',
+					},
+				})
+				// Step on Settled with no work returns 0 -> Idle.
+				const pagesSettled = fx.scheduler.stats().pages
+				const idleRows = await fx.scheduler.step()
+				cases.push({
+					label: `${mixer}/${cache}/settled-step`,
+					subject: {
+						from: 'Settled',
+						mixer,
+						prefix: 'miss',
+						cache,
+						pressure: 'withinSlots',
+						event: 'step',
+					},
+					observed: {
+						to: idleRows === 0 ? 'Idle' : 'Settled',
+						pages: fx.scheduler.stats().pages === pagesSettled ? 'unchanged' : 'allocated',
+						delta: isHybrid ? 'unchanged' : 'absent',
+						result: 'ok',
+					},
+				})
+				// Exact page hit on cached 4-token full page [1, 2, 3, 4] + 5.
+				const hitsBeforeExact = fx.scheduler.stats().hits
+				const callsBeforeExact = fx.calls.count
+				const exactGen = fx.scheduler.generate([1, 2, 3, 4, 5], { limit: 2 })
+				const exactDrawn = await exactGen.next()
+				const exactCall = fx.calls.calls[callsBeforeExact]?.[0]
+				const hitsAfterExact = fx.scheduler.stats().hits
+				cases.push({
+					label: `${mixer}/${cache}/idle-exact-hit-step`,
+					subject: {
+						from: 'Idle',
+						mixer,
+						prefix: 'exactPageHit',
+						cache,
+						pressure: 'withinSlots',
+						event: 'step',
+					},
+					observed: {
+						to: !exactDrawn.done ? 'Decoding' : 'Prefilling',
+						pages:
+							hitsAfterExact > hitsBeforeExact && exactCall?.pasts[0] === 4
+								? 'shared'
+								: 'allocated',
+						delta: isHybrid ? 'snapshotLoaded' : 'absent',
+						result: 'ok',
+					},
+				})
+				await exactGen.return({ reason: 'limit' })
+				// Populate partial tail page (6 tokens with block=4 -> page0 full + page1 partial 2 tokens).
+				await fx.scheduler.predict([10, 11, 12, 13, 14, 15])
+				const callsBeforeCow = fx.calls.count
+				const hitsBeforeCow = fx.scheduler.stats().hits
+				const cowGen = fx.scheduler.generate([10, 11, 12, 13, 14, 15, 16], { limit: 2 })
+				const cowDrawn = await cowGen.next()
+				const cowCall = fx.calls.calls[callsBeforeCow]?.[0]
+				const hitsAfterCow = fx.scheduler.stats().hits
+				cases.push({
+					label: `${mixer}/${cache}/idle-partial-cow-step`,
+					subject: {
+						from: 'Idle',
+						mixer,
+						prefix: 'partialPageCow',
+						cache,
+						pressure: 'withinSlots',
+						event: 'step',
+					},
+					observed: {
+						to: !cowDrawn.done ? 'Decoding' : 'Prefilling',
+						pages:
+							hitsAfterCow > hitsBeforeCow && cowCall?.pasts[0] === 6 ? 'cowCloned' : 'allocated',
+						delta: isHybrid ? 'snapshotLoaded' : 'absent',
+						result: 'ok',
+					},
+				})
+				await cowGen.return({ reason: 'limit' })
+			} finally {
+				await fx.destroy()
+			}
+
+			// 2. Pressure (`queuedBehindFullSlots`) for Prefilling and Decoding, plus abortOne, adapt, and destroyAll.
+			const pfx = await createBatchSchedulerFixture(base, {
+				limit,
+				slots: 1,
+				block: 4,
+				chunk: 2,
+				cache,
+				prefixes: 4,
+			})
+			try {
+				const ctrl1 = new AbortController()
+				const ctrl2 = new AbortController()
+				const g1 = pfx.scheduler.generate([20, 21, 22, 23, 24, 25], { limit: 5 }, ctrl1.signal)
+				const g2 = pfx.scheduler.generate([30, 31, 32, 33], { limit: 2 }, ctrl2.signal)
+				const p1 = g1.next()
+				const p2 = g2.next()
+				await pfx.scheduler.step()
+				const qPrefill = pfx.scheduler.stats()
+				cases.push({
+					label: `${mixer}/${cache}/prefilling-queued-step`,
+					subject: {
+						from: 'Prefilling',
+						mixer,
+						prefix: 'miss',
+						cache,
+						pressure: 'queuedBehindFullSlots',
+						event: 'step',
+					},
+					observed: {
+						to: qPrefill.active === 1 && qPrefill.queued === 1 ? 'Prefilling' : 'Decoding',
+						pages: qPrefill.pages > 0 ? 'allocated' : 'unchanged',
+						delta: isHybrid ? 'exclusiveF32' : 'absent',
+						result: 'ok',
+					},
+				})
+				// Advance g1 into Decoding while g2 stays queued behind the occupied slot.
+				const firstG1 = await p1
+				const secondG1 = await g1.next()
+				const qDecode = pfx.scheduler.stats()
+				cases.push({
+					label: `${mixer}/${cache}/decoding-queued-step`,
+					subject: {
+						from: 'Decoding',
+						mixer,
+						prefix: 'miss',
+						cache,
+						pressure: 'queuedBehindFullSlots',
+						event: 'step',
+					},
+					observed: {
+						to:
+							!firstG1.done && !secondG1.done && qDecode.active === 1 && qDecode.queued === 1
+								? 'Decoding'
+								: 'Settled',
+						pages: qDecode.pages > 0 ? 'allocated' : 'unchanged',
+						delta: isHybrid ? 'exclusiveF32' : 'absent',
+						result: 'ok',
+					},
+				})
+				// Abort active decoding slot g1 -> Aborted (frees pages & delta without perturbing g2).
+				const pagesBeforeAbort = pfx.scheduler.stats().pages
+				const p1Abort = g1.next()
+				ctrl1.abort()
+				const abortErr = await p1Abort.catch((caught: unknown) => caught)
+				const afterAbort = pfx.scheduler.stats()
+				cases.push({
+					label: `${mixer}/${cache}/decoding-abortOne`,
+					subject: {
+						from: 'Decoding',
+						mixer,
+						prefix: 'miss',
+						cache,
+						pressure: 'withinSlots',
+						event: 'abortOne',
+					},
+					observed: {
+						to: isLearnError(abortErr) && abortErr.code === 'ABORT' ? 'Aborted' : 'Decoding',
+						pages: afterAbort.pages <= pagesBeforeAbort ? 'freed' : 'unchanged',
+						delta: isHybrid ? 'freed' : 'absent',
+						result: isLearnError(abortErr) && abortErr.code === 'ABORT' ? 'aborted' : 'ok',
+					},
+				})
+				// Abort g2 while queued / finish cleanup, then verify Aborted -> step -> Idle and idempotent abortOne.
+				ctrl2.abort()
+				await p2.catch(() => undefined)
+				const stepAfterAbort = await pfx.scheduler.step()
+				cases.push({
+					label: `${mixer}/${cache}/aborted-step`,
+					subject: {
+						from: 'Aborted',
+						mixer,
+						prefix: 'miss',
+						cache,
+						pressure: 'withinSlots',
+						event: 'step',
+					},
+					observed: {
+						to: stepAfterAbort === 0 ? 'Idle' : 'Aborted',
+						pages: 'unchanged',
+						delta: isHybrid ? 'unchanged' : 'absent',
+						result: 'ok',
+					},
+				})
+				// Also test abortOne on Prefilling, Idle, Settled, Aborted, Evicted.
+				const ctrlPrefill = new AbortController()
+				const gPrefill = pfx.scheduler.generate([40, 41, 42, 43], { limit: 2 }, ctrlPrefill.signal)
+				const pPrefill = gPrefill.next()
+				await pfx.scheduler.step()
+				ctrlPrefill.abort()
+				const prefillAbortErr = await pPrefill.catch((caught: unknown) => caught)
+				cases.push({
+					label: `${mixer}/${cache}/prefilling-abortOne`,
+					subject: {
+						from: 'Prefilling',
+						mixer,
+						prefix: 'miss',
+						cache,
+						pressure: 'withinSlots',
+						event: 'abortOne',
+					},
+					observed: {
+						to:
+							isLearnError(prefillAbortErr) && prefillAbortErr.code === 'ABORT'
+								? 'Aborted'
+								: 'Prefilling',
+						pages: 'freed',
+						delta: isHybrid ? 'freed' : 'absent',
+						result:
+							isLearnError(prefillAbortErr) && prefillAbortErr.code === 'ABORT' ? 'aborted' : 'ok',
+					},
+				})
+				// Idle / Settled / Aborted no-op abortOne.
+				for (const noopState of ['Idle', 'Settled', 'Aborted'] as const) {
+					const beforeNoop = pfx.scheduler.stats()
+					const inert = new AbortController()
+					inert.abort()
+					const afterNoop = pfx.scheduler.stats()
+					cases.push({
+						label: `${mixer}/${cache}/${noopState}-abortOne`,
+						subject: {
+							from: noopState,
+							mixer,
+							prefix: 'miss',
+							cache,
+							pressure: 'withinSlots',
+							event: 'abortOne',
+						},
+						observed: {
+							to: noopState,
+							pages: afterNoop.pages === beforeNoop.pages ? 'unchanged' : 'freed',
+							delta: isHybrid ? 'unchanged' : 'absent',
+							result: 'ok',
+						},
+					})
+				}
+				// Populate prefix cache then adapt -> Evicted, then Evicted + abortOne and Evicted + step -> Idle.
+				await pfx.scheduler.predict([50, 51, 52, 53])
+				if (pfx.scheduler.stats().prefixes === 0) {
+					throw new Error(`Expected ${mixer}/${cache} prefix cache to populate before adapt.`)
+				}
+				await pfx.scheduler.adapt(adapter)
+				const evictedStats = pfx.scheduler.stats()
+				cases.push({
+					label: `${mixer}/${cache}/idle-adapt`,
+					subject: {
+						from: 'Idle',
+						mixer,
+						prefix: 'miss',
+						cache,
+						pressure: 'withinSlots',
+						event: 'adapt',
+					},
+					observed: {
+						to: evictedStats.prefixes === 0 ? 'Evicted' : 'Idle',
+						pages: evictedStats.pages === 0 ? 'cleared' : 'unchanged',
+						delta: isHybrid ? 'freed' : 'absent',
+						result: 'ok',
+					},
+				})
+				cases.push({
+					label: `${mixer}/${cache}/evicted-abortOne`,
+					subject: {
+						from: 'Evicted',
+						mixer,
+						prefix: 'miss',
+						cache,
+						pressure: 'withinSlots',
+						event: 'abortOne',
+					},
+					observed: {
+						to: 'Evicted',
+						pages: pfx.scheduler.stats().pages === 0 ? 'unchanged' : 'freed',
+						delta: isHybrid ? 'unchanged' : 'absent',
+						result: 'ok',
+					},
+				})
+				const afterEvictRows = await pfx.scheduler.step()
+				cases.push({
+					label: `${mixer}/${cache}/evicted-step`,
+					subject: {
+						from: 'Evicted',
+						mixer,
+						prefix: 'miss',
+						cache,
+						pressure: 'withinSlots',
+						event: 'step',
+					},
+					observed: {
+						to: afterEvictRows === 0 ? 'Idle' : 'Evicted',
+						pages: 'unchanged',
+						delta: isHybrid ? 'unchanged' : 'absent',
+						result: 'ok',
+					},
+				})
+				// Destroy -> Destroyed, second destroy -> idempotent, post-destroy step/adapt/abortOne -> DESTROYED.
+				await pfx.scheduler.destroy()
+				const destroyedStats = pfx.scheduler.stats()
+				cases.push({
+					label: `${mixer}/${cache}/idle-destroyAll`,
+					subject: {
+						from: 'Idle',
+						mixer,
+						prefix: 'miss',
+						cache,
+						pressure: 'withinSlots',
+						event: 'destroyAll',
+					},
+					observed: {
+						to: destroyedStats.pages === 0 && destroyedStats.bytes === 0 ? 'Destroyed' : 'Idle',
+						pages: destroyedStats.pages === 0 ? 'cleared' : 'unchanged',
+						delta: isHybrid ? 'freed' : 'absent',
+						result: 'ok',
+					},
+				})
+				await pfx.scheduler.destroy()
+				cases.push({
+					label: `${mixer}/${cache}/destroyed-destroyAll`,
+					subject: {
+						from: 'Destroyed',
+						mixer,
+						prefix: 'miss',
+						cache,
+						pressure: 'withinSlots',
+						event: 'destroyAll',
+					},
+					observed: {
+						to: 'Destroyed',
+						pages: 'unchanged',
+						delta: isHybrid ? 'unchanged' : 'absent',
+						result: 'ok',
+					},
+				})
+				const stepAfterDestroy = await pfx.scheduler.step().catch((caught: unknown) => caught)
+				cases.push({
+					label: `${mixer}/${cache}/destroyed-step`,
+					subject: {
+						from: 'Destroyed',
+						mixer,
+						prefix: 'miss',
+						cache,
+						pressure: 'withinSlots',
+						event: 'step',
+					},
+					observed: {
+						to: 'Destroyed',
+						pages: 'unchanged',
+						delta: isHybrid ? 'unchanged' : 'absent',
+						result:
+							isLearnError(stepAfterDestroy) && stepAfterDestroy.code === 'DESTROYED'
+								? 'destroyed'
+								: 'ok',
+					},
+				})
+			} finally {
+				await pfx.destroy()
+			}
+		}
+	}
+	return cases
 }

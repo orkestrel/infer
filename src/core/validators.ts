@@ -4,6 +4,9 @@ import type {
 	AdapterPair,
 	AdapterSlot,
 	AdapterTarget,
+	BatchPage,
+	BatchStats,
+	CacheFormat,
 	CacheState,
 	DeltaState,
 	ForwardInterface,
@@ -57,6 +60,7 @@ import {
 	ADAPTER_TARGETS,
 	ADAPTER_TARGET_SPECS,
 	ARCHITECTURE_FAMILIES,
+	CACHE_FORMATS,
 	SECTION_FORMATS,
 	SECTION_TARGETS,
 	SECTION_TARGET_SUFFIXES,
@@ -923,4 +927,75 @@ export function isSelectResult(value: unknown): value is SelectResult {
  */
 export function isSelectForward(forward: ForwardInterface): forward is SelectForwardInterface {
 	return 'select' in forward && isFunction(forward.select)
+}
+
+/**
+ * Checks whether a value is one of the admitted paged attention KV cache formats (`F32`, `F16`, or
+ * `Q8_0`).
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a member of `CACHE_FORMATS`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isCacheFormat('Q8_0') // true
+ * isCacheFormat('BF16') // false
+ * ```
+ */
+export function isCacheFormat(value: unknown): value is CacheFormat {
+	return holds(() => literalOf(CACHE_FORMATS)(value))
+}
+
+/**
+ * Checks whether a value is a physical paged attention KV block holding a non-negative integer id,
+ * a valid cache format, positive block and stride counts, and an `ArrayBuffer` payload.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `BatchPage`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isBatchPage({ id: 0, format: 'F32', block: 16, buffer: new ArrayBuffer(64), stride: 4 }) // true
+ * isBatchPage({ id: -1, format: 'F32', block: 16, buffer: new ArrayBuffer(64), stride: 4 }) // false
+ * ```
+ */
+export function isBatchPage(value: unknown): value is BatchPage {
+	return holds(() =>
+		recordOf({
+			id: andOf(isNonNegativeInteger, isSafeInteger),
+			format: isCacheFormat,
+			block: isPositiveInteger,
+			buffer: isArrayBuffer,
+			stride: isPositiveInteger,
+		})(value),
+	)
+}
+
+/**
+ * Checks whether a value is a `BatchStats` telemetry snapshot carrying non-negative queue, slot,
+ * page, cache, epoch, and byte counts.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `BatchStats`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isBatchStats({ queued: 0, active: 0, slots: 8, pages: 0, capacity: 16, hits: 0, misses: 0, prefixes: 0, epoch: 0, bytes: 0 }) // true
+ * ```
+ */
+export function isBatchStats(value: unknown): value is BatchStats {
+	return holds(() =>
+		recordOf({
+			queued: andOf(isNonNegativeInteger, isSafeInteger),
+			active: andOf(isNonNegativeInteger, isSafeInteger),
+			slots: isPositiveInteger,
+			pages: andOf(isNonNegativeInteger, isSafeInteger),
+			capacity: isPositiveInteger,
+			hits: andOf(isNonNegativeInteger, isSafeInteger),
+			misses: andOf(isNonNegativeInteger, isSafeInteger),
+			prefixes: andOf(isNonNegativeInteger, isSafeInteger),
+			epoch: andOf(isNonNegativeInteger, isSafeInteger),
+			bytes: andOf(isNonNegativeInteger, isSafeInteger),
+		})(value),
+	)
 }

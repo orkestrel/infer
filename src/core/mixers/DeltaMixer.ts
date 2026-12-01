@@ -20,11 +20,11 @@ import {
 	applySectionMatrix,
 	buildRunCommands,
 	computeChannels,
+	computeContextRound,
 	computeDecay,
 	computeDeltaProjection,
 	computeMemoryLayout,
 	computeMixers,
-	computeRoundLayout,
 	computeRowScale,
 	computeSigmoid,
 	exponentiate,
@@ -87,8 +87,8 @@ export class DeltaMixer implements MixerInterface {
 		this.#executor = executor
 		this.#weights = weights
 		this.#delta = delta
-		this.#layout = computeMemoryLayout(context.architecture, context.limit)
-		this.#round = computeRoundLayout(context.architecture, weights.length)
+		this.#layout = computeMemoryLayout(context.architecture, context.limit, context.offset)
+		this.#round = computeContextRound(context, weights.length)
 		this.#ranks = new Map(
 			computeMixers(context.architecture)
 				.flatMap((mixer, layer) => (mixer === 'delta' ? [layer] : []))

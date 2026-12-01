@@ -2,15 +2,20 @@ import type {
 	AdaptCommand,
 	AdapterInterface,
 	AttentionCache,
+	AttentionLayout,
+	BatchCommand,
+	BatchForwardInterface,
+	BatchResult,
+	BatchSpan,
 	BlockLayout,
 	BlockMixer,
 	CacheState,
 	DeltaCache,
+	DeltaLayout,
 	DeltaState,
 	EmbedCommand,
 	ExecutorContext,
 	ExecutorInterface,
-	ForwardInterface,
 	ForwardResult,
 	KernelForwardOptions,
 	LoadCommand,
@@ -20,6 +25,7 @@ import type {
 	PrefillResult,
 	PrefixesCommand,
 	RestoreCommand,
+	RotaryPosition,
 	RoundCommand,
 	RoundLayout,
 	RoundResult,
@@ -38,23 +44,30 @@ import { LearnError } from '../errors.js'
 import {
 	applyLayerAdapters,
 	applySectionMatrix,
+	attendPagedSpan,
 	buildRunCommands,
 	checkAdapterBinding,
 	checkCount,
 	checkDestroyed,
 	checkSectionBinding,
+	computeChannels,
+	computeContextRound,
+	computeDeltaProjection,
 	computeMemoryLayout,
+	computeProjection,
 	computeRotaryAxes,
 	computeRotarySlice,
 	computeRotaryTable,
-	computeRoundLayout,
 	computeRowPasses,
 	computeRowScale,
+	computeSigmoid,
 	copyDeltaState,
 	countSequenceRows,
 	exponentiate,
 	renderNumber,
 	restoreDeltaState,
+	stepDeltaSpan,
+	writeCacheRow,
 	writeNormedRows,
 	writeSequenceRows,
 	yieldTurn,
@@ -124,7 +137,7 @@ import { DeltaMixer } from '../mixers/DeltaMixer.js'
  * await forward.destroy()
  * ```
  */
-export class KernelForward implements ForwardInterface {
+export class KernelForward implements BatchForwardInterface {
 	readonly #context: ExecutorContext
 	readonly #executor: ExecutorInterface
 	readonly #weights: WeightLayout
@@ -176,8 +189,8 @@ export class KernelForward implements ForwardInterface {
 		this.#patch = patch
 		this.#rotary = computeRotaryTable(context.architecture, context.limit)
 		this.#axes = computeRotaryAxes(context.architecture)
-		this.#layout = computeMemoryLayout(context.architecture, context.limit)
-		this.#round = computeRoundLayout(context.architecture, weights.length)
+		this.#layout = computeMemoryLayout(context.architecture, context.limit, context.offset)
+		this.#round = computeContextRound(context, weights.length)
 		const mixers = new Set(weights.blocks.map((block) => block.mixer))
 		this.#mixers = new Map<BlockMixer, MixerInterface>([
 			...(mixers.has('attention')
@@ -601,6 +614,145 @@ export class KernelForward implements ForwardInterface {
 		return out
 	}
 
+	/**
+	 * Executes one coalesced ragged batch iteration over packed request spans, reading and writing
+	 * paged attention KV blocks and exclusive per-slot delta states, and returns next-token logits
+	 * for each span with `readout: true`.
+	 *
+	 * @param command - The packed ragged spans and stop check
+	 * @returns Next-token logits per requesting span, in span order
+	 */
+	async batch(command: BatchCommand): Promise<BatchResult> {
+		checkDestroyed(this.#destroyed, 'The forward')
+		const { spans, check } = command
+		if (spans.length === 0) return { logits: [] }
+		const { architecture, limit } = this.#context
+		const { dimension, vocabulary } = architecture
+		const spanRows = spans.map((span) => countSequenceRows(span.entries))
+		const total = spanRows.reduce((sum, count) => sum + count, 0)
+		if (total === 0) return { logits: [] }
+		if (total > limit) {
+			throw new LearnError(
+				`A coalesced batch iteration holds ${total} packed rows, exceeding the context limit of ${limit}.`,
+				{ code: 'ARGUMENT', context: { total, limit } },
+			)
+		}
+		const rowOffsets = new Uint32Array(spans.length)
+		let cursor = 0
+		for (let index = 0; index < spans.length; index += 1) {
+			rowOffsets[index] = cursor
+			cursor += spanRows[index] ?? 0
+		}
+		const residual = this.#layout.activations + this.#layout.residual
+		const tokenOverride = this.#patch?.entry('token_embd')?.values
+		for (let index = 0; index < spans.length; index += 1) {
+			const span = spans[index]
+			const count = spanRows[index] ?? 0
+			if (span === undefined || count === 0) continue
+			writeSequenceRows(
+				this.#context.memory,
+				this.#weights.embedding,
+				dimension,
+				span.entries,
+				0,
+				count,
+				residual + (rowOffsets[index] ?? 0) * dimension,
+				tokenOverride,
+			)
+		}
+		let attnRank = 0
+		let deltaRank = 0
+		for (let layer = 0; layer < this.#weights.blocks.length; layer += 1) {
+			const block = this.#weights.blocks[layer]
+			if (block === undefined) continue
+			if (layer > 0) {
+				await yieldTurn()
+				check()
+			}
+			if (block.mixer === 'attention') {
+				this.#batchAttention(layer, attnRank, block, spans, rowOffsets, spanRows, total)
+				attnRank += 1
+			} else {
+				this.#batchDelta(layer, deltaRank, block, spans, rowOffsets, spanRows, total)
+				deltaRank += 1
+			}
+			this.#add(total)
+			this.#feed(layer, block, total)
+		}
+		const readoutRows = spans.flatMap((span, index) => {
+			const count = spanRows[index] ?? 0
+			return span.readout && count > 0 ? [(rowOffsets[index] ?? 0) + count - 1] : []
+		})
+		if (readoutRows.length === 0) return { logits: [] }
+		if (readoutRows.length === 1) {
+			const targetRow = readoutRows[0] ?? 0
+			return { logits: [this.#project(targetRow + 1)] }
+		}
+		const view = this.#view
+		const { activations, normed, logits } = this.#layout
+		for (let dst = 0; dst < readoutRows.length; dst += 1) {
+			const src = readoutRows[dst] ?? 0
+			if (dst !== src) {
+				view.copyWithin(
+					residual + dst * dimension,
+					residual + src * dimension,
+					residual + (src + 1) * dimension,
+				)
+			}
+		}
+		this.#normalize(
+			this.#weights.norm,
+			0,
+			readoutRows.length,
+			this.#patch?.entry('output_norm')?.values,
+		)
+		const outputs = Array.from({ length: readoutRows.length }, () => new Float32Array(vocabulary))
+		const readoutPatch =
+			this.#patch?.entry('output') ??
+			(this.#weights.output === undefined ? this.#patch?.entry('token_embd') : undefined)
+		const readout = this.#weights.output ?? this.#weights.embedding
+		const { elements: blockElements, bytes: blockBytes } = GGUF_BLOCKS[readout.format]
+		const rowBytes = (dimension / blockElements) * blockBytes
+		const maxBatch = Math.min(readoutRows.length, vocabulary)
+		const stripWidth = Math.min(VOCABULARY_STRIP, Math.max(1, Math.floor(vocabulary / maxBatch)))
+		for (let batch = 0; batch < readoutRows.length; batch += maxBatch) {
+			const bCount = Math.min(maxBatch, readoutRows.length - batch)
+			for (let v0 = 0; v0 < vocabulary; v0 += stripWidth) {
+				const vRows = Math.min(stripWidth, vocabulary - v0)
+				if (readoutPatch !== undefined) {
+					applySectionMatrix(
+						view,
+						readoutPatch.values,
+						v0,
+						vRows,
+						dimension,
+						activations + normed + batch * dimension,
+						activations + logits,
+						vRows,
+						bCount,
+						this.#context.strict,
+					)
+				} else {
+					this.#executor.multiply({
+						weight: readout.offset + v0 * rowBytes,
+						format: readout.format,
+						rows: vRows,
+						columns: dimension,
+						input: normed + batch * dimension,
+						output: logits,
+						stride: vRows,
+						count: bCount,
+					})
+				}
+				for (let r = 0; r < bCount; r += 1) {
+					const srcOff = activations + logits + r * vRows
+					outputs[batch + r]?.set(view.subarray(srcOff, srcOff + vRows), v0)
+				}
+			}
+		}
+		return { logits: outputs }
+	}
+
 	/** Marks the forward destroyed, so every later command rejects; a second call does nothing. */
 	async destroy(): Promise<void> {
 		this.#destroyed = true
@@ -979,6 +1131,469 @@ export class KernelForward implements ForwardInterface {
 			logits: Array.from({ length: count }, (_, row) =>
 				view.slice(logits + row * vocabulary, logits + (row + 1) * vocabulary),
 			),
+		}
+	}
+
+	// Runs one attention block over `total` packed ragged rows: coalesced RMSNorm and QKV GEMM,
+	// per-row gate/norm/RoPE, paged KV scatter, per-span causal paged attention, and coalesced output GEMM.
+	#batchAttention(
+		layer: number,
+		attnRank: number,
+		block: AttentionLayout,
+		spans: readonly BatchSpan[],
+		rowOffsets: Uint32Array,
+		spanRows: readonly number[],
+		total: number,
+	): void {
+		const { architecture, strict } = this.#context
+		const { family, dimension, queries, groups, head, rotary, epsilon } = architecture
+		const { gated, interleaved, normed: headNormed } = ARCHITECTURE_FAMILIES[family]
+		const projection = computeProjection(architecture)
+		const width = queries * head
+		const spanWidth = groups * head
+		const keyed = (gated ? 2 : 1) * width
+		const { activations, projected, attended, normed, gates } = this.#layout
+		const view = this.#view
+		this.#normalize(block.attention, 0, total, this.#patch?.entry('attn_norm', layer)?.values)
+		const qPatch = this.#patch?.entry('attn_q', layer)
+		const kPatch = this.#patch?.entry('attn_k', layer)
+		const vPatch = this.#patch?.entry('attn_v', layer)
+		if (qPatch === undefined || kPatch === undefined || vPatch === undefined) {
+			for (const command of buildRunCommands(
+				block.projection,
+				dimension,
+				normed,
+				projected,
+				projection,
+				total,
+			)) {
+				this.#executor.multiply(command)
+			}
+		}
+		if (qPatch !== undefined) {
+			applySectionMatrix(
+				view,
+				qPatch.values,
+				0,
+				qPatch.rows,
+				dimension,
+				activations + normed,
+				activations + projected,
+				projection,
+				total,
+				strict,
+			)
+		}
+		if (kPatch !== undefined) {
+			applySectionMatrix(
+				view,
+				kPatch.values,
+				0,
+				kPatch.rows,
+				dimension,
+				activations + normed,
+				activations + projected + keyed,
+				projection,
+				total,
+				strict,
+			)
+		}
+		if (vPatch !== undefined) {
+			applySectionMatrix(
+				view,
+				vPatch.values,
+				0,
+				vPatch.rows,
+				dimension,
+				activations + normed,
+				activations + projected + keyed + spanWidth,
+				projection,
+				total,
+				strict,
+			)
+		}
+		applyLayerAdapters(
+			view,
+			this.#adapter,
+			layer,
+			[
+				['attn_q', activations + normed, activations + projected, projection],
+				['attn_k', activations + normed, activations + projected + keyed, projection],
+				['attn_v', activations + normed, activations + projected + keyed + spanWidth, projection],
+			],
+			total,
+			strict,
+		)
+		const qNormPatch = this.#patch?.entry('attn_q_norm', layer)
+		const kNormPatch = this.#patch?.entry('attn_k_norm', layer)
+		for (let spanIndex = 0; spanIndex < spans.length; spanIndex += 1) {
+			const span = spans[spanIndex]
+			const count = spanRows[spanIndex] ?? 0
+			const baseRow = rowOffsets[spanIndex] ?? 0
+			if (span === undefined || count === 0) continue
+			for (let token = 0; token < count; token += 1) {
+				const row = baseRow + token
+				const projRow = activations + projected + row * projection
+				if (gated) this.#batchGate(projRow, activations + gates + row * width, strict)
+				if (headNormed) {
+					this.#batchNormHeads(
+						block.query ?? 0,
+						qNormPatch?.values,
+						projRow,
+						queries,
+						head,
+						epsilon,
+					)
+					this.#batchNormHeads(
+						block.key ?? 0,
+						kNormPatch?.values,
+						projRow + keyed,
+						groups,
+						head,
+						epsilon,
+					)
+				}
+				const slot = span.past + token
+				const position = span.positions[token] ?? ([slot, slot, slot] as const)
+				this.#batchRotate(projRow, queries, position, interleaved, rotary, head)
+				this.#batchRotate(projRow + keyed, groups, position, interleaved, rotary, head)
+				const firstPage = span.pages[0]
+				const pageBlock = firstPage?.block ?? 1
+				const pageIndex = Math.floor(slot / pageBlock)
+				const inPage = slot - pageIndex * pageBlock
+				const page = span.pages[pageIndex]
+				if (page === undefined) {
+					throw new LearnError(
+						`The batch span is missing physical KV page ${pageIndex} for position ${slot}.`,
+						{ code: 'ARGUMENT', context: { pageIndex, slot } },
+					)
+				}
+				writeCacheRow(page, attnRank, false, inPage, view, projRow + keyed, spanWidth)
+				writeCacheRow(page, attnRank, true, inPage, view, projRow + keyed + spanWidth, spanWidth)
+			}
+			attendPagedSpan(
+				view,
+				architecture,
+				strict,
+				activations + projected,
+				activations + attended,
+				baseRow,
+				count,
+				span.past,
+				span.pages,
+				attnRank,
+			)
+		}
+		if (gated) {
+			const output = activations + attended
+			const scales = activations + gates
+			for (let index = 0; index < total * width; index += 1) {
+				view[output + index] = (view[output + index] ?? 0) * (view[scales + index] ?? 0)
+			}
+		}
+		const outPatch = this.#patch?.entry('attn_output', layer)
+		if (outPatch !== undefined) {
+			applySectionMatrix(
+				view,
+				outPatch.values,
+				0,
+				outPatch.rows,
+				width,
+				activations + attended,
+				activations + normed,
+				dimension,
+				total,
+				strict,
+			)
+		} else {
+			for (const command of buildRunCommands(
+				[block.output],
+				width,
+				attended,
+				normed,
+				dimension,
+				total,
+			)) {
+				this.#executor.multiply(command)
+			}
+		}
+		applyLayerAdapters(
+			view,
+			this.#adapter,
+			layer,
+			[['attn_output', activations + attended, activations + normed, dimension]],
+			total,
+			strict,
+		)
+	}
+
+	// Runs one hybrid delta block over `total` packed ragged rows: coalesced RMSNorm and projection
+	// GEMM, per-span exclusive DeltaState recurrence, coalesced ssm_norm + SwiGLU gate + ssm_out GEMM.
+	#batchDelta(
+		layer: number,
+		deltaRank: number,
+		block: DeltaLayout,
+		spans: readonly BatchSpan[],
+		rowOffsets: Uint32Array,
+		spanRows: readonly number[],
+		total: number,
+	): void {
+		const { architecture, strict } = this.#context
+		const { dimension, epsilon, delta } = architecture
+		if (delta === undefined) return
+		const channels = computeChannels(delta)
+		const { values, head } = delta
+		const stride = computeDeltaProjection(delta)
+		const inner = values * head
+		const { activations, projected, normed, gated, product } = this.#layout
+		const view = this.#view
+		this.#normalize(block.delta, 0, total, this.#patch?.entry('attn_norm', layer)?.values)
+		const qkvPatch = this.#patch?.entry('attn_qkv', layer)
+		const gatePatch = this.#patch?.entry('attn_gate', layer)
+		const betaPatch = this.#patch?.entry('ssm_beta', layer)
+		const alphaPatch = this.#patch?.entry('ssm_alpha', layer)
+		if (
+			qkvPatch === undefined ||
+			gatePatch === undefined ||
+			betaPatch === undefined ||
+			alphaPatch === undefined
+		) {
+			for (const command of buildRunCommands(
+				block.projection,
+				dimension,
+				normed,
+				projected,
+				stride,
+				total,
+			)) {
+				this.#executor.multiply(command)
+			}
+		}
+		if (qkvPatch !== undefined) {
+			applySectionMatrix(
+				view,
+				qkvPatch.values,
+				0,
+				qkvPatch.rows,
+				dimension,
+				activations + normed,
+				activations + projected,
+				stride,
+				total,
+				strict,
+			)
+		}
+		if (gatePatch !== undefined) {
+			applySectionMatrix(
+				view,
+				gatePatch.values,
+				0,
+				gatePatch.rows,
+				dimension,
+				activations + normed,
+				activations + projected + channels,
+				stride,
+				total,
+				strict,
+			)
+		}
+		if (betaPatch !== undefined) {
+			applySectionMatrix(
+				view,
+				betaPatch.values,
+				0,
+				betaPatch.rows,
+				dimension,
+				activations + normed,
+				activations + projected + channels + inner,
+				stride,
+				total,
+				strict,
+			)
+		}
+		if (alphaPatch !== undefined) {
+			applySectionMatrix(
+				view,
+				alphaPatch.values,
+				0,
+				alphaPatch.rows,
+				dimension,
+				activations + normed,
+				activations + projected + channels + inner + values,
+				stride,
+				total,
+				strict,
+			)
+		}
+		applyLayerAdapters(
+			view,
+			this.#adapter,
+			layer,
+			[
+				['attn_qkv', activations + normed, activations + projected, stride],
+				['attn_gate', activations + normed, activations + projected + channels, stride],
+				['ssm_beta', activations + normed, activations + projected + channels + inner, stride],
+				[
+					'ssm_alpha',
+					activations + normed,
+					activations + projected + channels + inner + values,
+					stride,
+				],
+			],
+			total,
+			strict,
+		)
+		const convOverride = this.#patch?.entry('ssm_conv1d', layer)?.values
+		const biasOverride = this.#patch?.entry('ssm_dt', layer)?.values
+		const factorOverride = this.#patch?.entry('ssm_a', layer)?.values
+		for (let spanIndex = 0; spanIndex < spans.length; spanIndex += 1) {
+			const span = spans[spanIndex]
+			const count = spanRows[spanIndex] ?? 0
+			const baseRow = rowOffsets[spanIndex] ?? 0
+			if (span === undefined || count === 0) continue
+			const window = span.delta?.windows[deltaRank]
+			const matrix = span.delta?.matrices[deltaRank]
+			if (window === undefined || matrix === undefined) {
+				throw new LearnError(
+					`The batch span is missing an exclusive DeltaState slot for delta block ${layer}.`,
+					{ code: 'ARGUMENT', context: { layer, deltaRank } },
+				)
+			}
+			stepDeltaSpan(
+				view,
+				architecture,
+				strict,
+				activations + projected,
+				activations + gated,
+				baseRow,
+				count,
+				block.taps,
+				block.bias,
+				block.decay,
+				window,
+				matrix,
+				convOverride,
+				biasOverride,
+				factorOverride,
+			)
+		}
+		const ssmNormPatch = this.#patch?.entry('ssm_norm', layer)?.values
+		for (let row = 0; row < total; row += 1) {
+			const dst = activations + gated + 2 * row * inner
+			this.#batchNormHeads(block.norm, ssmNormPatch, dst + inner, values, head, epsilon)
+			const gateSrc = activations + projected + row * stride + channels
+			view.copyWithin(dst, gateSrc, gateSrc + inner)
+		}
+		this.#executor.gate({ input: gated, output: product, width: inner, count: total })
+		const outPatch = this.#patch?.entry('ssm_out', layer)
+		if (outPatch !== undefined) {
+			applySectionMatrix(
+				view,
+				outPatch.values,
+				0,
+				outPatch.rows,
+				inner,
+				activations + product,
+				activations + normed,
+				dimension,
+				total,
+				strict,
+			)
+		} else {
+			for (const command of buildRunCommands(
+				[block.output],
+				inner,
+				product,
+				normed,
+				dimension,
+				total,
+			)) {
+				this.#executor.multiply(command)
+			}
+		}
+		applyLayerAdapters(
+			view,
+			this.#adapter,
+			layer,
+			[['ssm_out', activations + product, activations + normed, dimension]],
+			total,
+			strict,
+		)
+	}
+
+	// Stores each query head's post-attention gate sigmoid and compacts query heads in place.
+	#batchGate(row: number, target: number, strict: boolean): void {
+		const { queries, head } = this.#context.architecture
+		const view = this.#view
+		for (let index = 0; index < queries * head; index += 1) {
+			const lane = index % head
+			const gate = view[row + (index - lane) * 2 + head + lane] ?? 0
+			view[target + index] = computeSigmoid(gate, strict)
+		}
+		for (let index = 1; index < queries; index += 1) {
+			view.copyWithin(row + index * head, row + 2 * index * head, row + 2 * index * head + head)
+		}
+	}
+
+	// Normalizes `rows` contiguous heads of `width` elements in place using a gain offset or override.
+	#batchNormHeads(
+		gainByte: number,
+		override: Float32Array | undefined,
+		base: number,
+		rows: number,
+		width: number,
+		epsilon: number,
+	): void {
+		const view = this.#view
+		if (override !== undefined) {
+			for (let row = 0; row < rows; row += 1) {
+				const at = base + row * width
+				const scale = computeRowScale(view, at, width, epsilon)
+				for (let lane = 0; lane < width; lane += 1) {
+					view[at + lane] = (override[lane] ?? 0) * (view[at + lane] ?? 0) * scale
+				}
+			}
+			return
+		}
+		if (this.#executor.normalize !== undefined) {
+			this.#executor.normalize({
+				gain: gainByte,
+				source: base,
+				target: base,
+				rows,
+				width,
+				epsilon,
+			})
+			return
+		}
+		writeNormedRows(view, gainByte / 4, base, base, rows, width, epsilon)
+	}
+
+	// Rotates `heads` heads of one row in place by its rotary position.
+	#batchRotate(
+		offset: number,
+		heads: number,
+		position: RotaryPosition,
+		interleaved: boolean,
+		rotary: number,
+		head: number,
+	): void {
+		const half = rotary / 2
+		const view = this.#view
+		const table = this.#rotary
+		const axes = this.#axes
+		for (let index = 0; index < heads * half; index += 1) {
+			const pair = index % half
+			const value = position[axes[pair] ?? 3] ?? 0
+			const angle = 2 * (value * half + pair)
+			const cosine = table[angle] ?? 0
+			const sine = table[angle + 1] ?? 0
+			const start = offset + Math.floor(index / half) * head + (interleaved ? 2 * pair : pair)
+			const partner = interleaved ? start + 1 : start + half
+			const first = view[start] ?? 0
+			const second = view[partner] ?? 0
+			view[start] = first * cosine - second * sine
+			view[partner] = second * cosine + first * sine
 		}
 	}
 }

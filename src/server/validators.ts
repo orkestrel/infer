@@ -192,8 +192,9 @@ export function isExecutorContext(value: unknown): value is ExecutorContext {
 				['delta', 'sections'],
 			),
 			limit: isNumber,
+			offset: isNumber,
 		},
-		['module'],
+		['module', 'offset'],
 	)(value)
 }
 

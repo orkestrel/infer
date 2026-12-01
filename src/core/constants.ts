@@ -6231,3 +6231,45 @@ export const SECTION_NORM_TARGETS = Object.freeze([
 	'post_attention_norm',
 	'output_norm',
 ] as const)
+
+/**
+ * Holds the default maximum concurrent request slots admitted by `BatchScheduler`.
+ *
+ * @example
+ * ```ts
+ * BATCH_SLOTS // 8
+ * ```
+ */
+export const BATCH_SLOTS = 8
+
+/**
+ * Holds the default number of token rows stored per physical paged attention KV block.
+ *
+ * @example
+ * ```ts
+ * BATCH_BLOCK // 16
+ * ```
+ */
+export const BATCH_BLOCK = 16
+
+/**
+ * Holds the default maximum packed activation rows per coalesced CPU `BatchScheduler.step`
+ * iteration (`M = B_dec + rows_prefill`).
+ *
+ * @example
+ * ```ts
+ * BATCH_CHUNK // 32
+ * ```
+ */
+export const BATCH_CHUNK = 32
+
+/**
+ * Holds the default maximum number of hybrid `DeltaState` prefix boundary snapshots retained in the
+ * LRU prefix cache.
+ *
+ * @example
+ * ```ts
+ * BATCH_PREFIXES // 4
+ * ```
+ */
+export const BATCH_PREFIXES = 4

@@ -292,6 +292,20 @@ import {
 	readTilePass,
 	TILE_CASES,
 	TINY_PROJECTORS,
+	BATCH_SCHEDULER_MATRIX_CACHES,
+	BATCH_SCHEDULER_MATRIX_EVENTS,
+	BATCH_SCHEDULER_MATRIX_GUARDS,
+	BATCH_SCHEDULER_MATRIX_MIXERS,
+	BATCH_SCHEDULER_MATRIX_PREFIXES,
+	BATCH_SCHEDULER_MATRIX_PRESSURES,
+	BATCH_SCHEDULER_MATRIX_SPOKEN,
+	BATCH_SCHEDULER_MATRIX_STATES,
+	collectBatchSchedulerMatrixCases,
+	createBatchSchedulerFixture,
+	createRecordingBatchForward,
+	findArgmax,
+	runPlantedSharedDeltaControl,
+	runPlantedSkippedCowControl,
 } from './setup.js'
 import { computeNormedSpread, computeResidualGap } from './setupBrowser.js'
 import {
@@ -2853,5 +2867,31 @@ describe('buildAdapterPair', () => {
 		const unchanged = computeAdapterReference(view, pair, 0, pair.columns, pair.rows, 1, 0)
 		expect(Array.from(unchanged)).toStrictEqual(Array.from(view))
 		expect(updated.length).toBe(view.length)
+	})
+})
+
+describe('batch scheduler fixtures', () => {
+	it('exposes frozen matrix catalogs, finds argmax, records batch calls, and detects planted controls', async () => {
+		expect(BATCH_SCHEDULER_MATRIX_STATES).toHaveLength(7)
+		expect(BATCH_SCHEDULER_MATRIX_MIXERS).toHaveLength(2)
+		expect(BATCH_SCHEDULER_MATRIX_PREFIXES).toHaveLength(3)
+		expect(BATCH_SCHEDULER_MATRIX_CACHES).toHaveLength(3)
+		expect(BATCH_SCHEDULER_MATRIX_PRESSURES).toHaveLength(2)
+		expect(BATCH_SCHEDULER_MATRIX_EVENTS).toHaveLength(4)
+		expect(BATCH_SCHEDULER_MATRIX_GUARDS).toHaveLength(36)
+		expect(BATCH_SCHEDULER_MATRIX_SPOKEN.length).toBeGreaterThan(0)
+		expect(findArgmax(Float32Array.of(-2, 3.5, 3.5, 1))).toBe(1)
+
+		const fx = await createBatchSchedulerFixture(buildTinyBase(), { slots: 2, block: 4, chunk: 4 })
+		onTestFinished(() => fx.destroy())
+		const logits = await fx.scheduler.predict([1, 2, 3])
+		expect(logits.length).toBe(TINY_ARCHITECTURE.vocabulary)
+		expect(fx.calls.count).toBeGreaterThan(0)
+		const wrapped = createRecordingBatchForward(fx.forward)
+		expect(wrapped.calls.count).toBe(0)
+		expect(await runPlantedSharedDeltaControl()).toBe(false)
+		expect(await runPlantedSkippedCowControl()).toBe(false)
+		const cases = await collectBatchSchedulerMatrixCases()
+		expect(cases.length).toBeGreaterThan(0)
 	})
 })

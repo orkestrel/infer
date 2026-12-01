@@ -61,6 +61,8 @@ export class BackbonePool implements BackboneInterface {
 	readonly #limit: number
 	readonly #adapter: AdapterInterface | undefined
 	readonly #patch: SectionInterface | undefined
+	readonly #slots: number[]
+	readonly #assigned = new Map<BackboneInterface, number>()
 	#first: BackboneInterface | undefined
 	#destroyed = false
 
@@ -83,9 +85,11 @@ export class BackbonePool implements BackboneInterface {
 		this.#limit = backbone.limit
 		this.#adapter = backbone.adapter
 		this.#patch = backbone.patch
+		this.#slots = Array.from({ length: options.size - 1 }, (_, index) => index + 1)
+		this.#assigned.set(backbone, 0)
 		this.#pool = createPool<BackboneInterface>({
 			create: () => this.#make(),
-			destroy: (member) => member.destroy(),
+			destroy: (member) => this.#destroyMember(member),
 			max: options.size,
 		})
 	}
@@ -303,12 +307,35 @@ export class BackbonePool implements BackboneInterface {
 		await token.destroy().catch(() => undefined)
 	}
 
-	// Hands the pool the backbone it was created with, then creates each later one, destroying and
-	// refusing one of another base, mode, limit, or adapter binding.
+	// Destroys a pooled member and returns its assigned slot index to the free slot list so a
+	// replacement member on shared weights reuses that workspace without allocating new weight memory.
+	async #destroyMember(member: BackboneInterface): Promise<void> {
+		const slot = this.#assigned.get(member)
+		this.#assigned.delete(member)
+		try {
+			await member.destroy()
+		} finally {
+			if (slot !== undefined && !this.#destroyed) {
+				this.#slots.push(slot)
+			}
+		}
+	}
+
+	// Hands the pool the backbone it was created with, then creates each later one with the next
+	// free slot index, destroying and refusing one of another base, mode, limit, or adapter binding.
 	async #make(): Promise<BackboneInterface> {
 		const first = this.#first
 		this.#first = undefined
-		const backbone = first ?? (await this.#create())
+		if (first !== undefined) return first
+		const slot = this.#slots.shift() ?? 0
+		const outcome = await this.#create(slot)
+			.then((backbone) => ({ ok: true as const, backbone }))
+			.catch((error: unknown) => ({ ok: false as const, error }))
+		if (!outcome.ok) {
+			if (!this.#destroyed) this.#slots.push(slot)
+			throw outcome.error
+		}
+		const { backbone } = outcome
 		const { digest, strict, limit, adapter, patch } = backbone
 		if (
 			digest === this.#digest &&
@@ -318,9 +345,11 @@ export class BackbonePool implements BackboneInterface {
 			adapter?.scale === this.#adapter?.scale &&
 			patch?.digest === this.#patch?.digest
 		) {
+			this.#assigned.set(backbone, slot)
 			return backbone
 		}
 		await backbone.destroy()
+		if (!this.#destroyed) this.#slots.push(slot)
 		throw new LearnError(
 			`A backbone pool holds backbones of the base ${quoteFaultText(this.#digest)} in the ${this.#strict ? 'strict' : 'fast'} mode at a limit of ${this.#limit} with adapter ${quoteFaultText(this.#adapter?.digest ?? 'none')} (scale ${String(this.#adapter?.scale ?? 'none')}) and patch ${quoteFaultText(this.#patch?.digest ?? 'none')}, and its create function loaded the base ${quoteFaultText(digest)} in the ${strict ? 'strict' : 'fast'} mode at a limit of ${limit} with adapter ${quoteFaultText(adapter?.digest ?? 'none')} (scale ${String(adapter?.scale ?? 'none')}) and patch ${quoteFaultText(patch?.digest ?? 'none')}; create every backbone of a pool with one base, mode, limit, adapter, and section patch binding.`,
 			{

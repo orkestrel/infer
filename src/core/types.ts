@@ -711,6 +711,8 @@ export interface ExecutorContext {
 	readonly architecture: Architecture
 	/** Holds the most state tokens one forward admits. */
 	readonly limit: number
+	/** Holds the optional 32-bit float element offset of this slot's private workspace in a shared memory. */
+	readonly offset?: number
 }
 
 /**
@@ -4550,7 +4552,7 @@ export interface CacheSlot {
  * const create: BackboneFunction = () => createBackbone(source, { executor: createSerialExecutor() })
  * ```
  */
-export type BackboneFunction = () => Promise<BackboneInterface>
+export type BackboneFunction = (slot?: number) => Promise<BackboneInterface>
 
 /**
  * Configures a pool of backbones over one base: the function that creates each one, and the most it
@@ -5721,4 +5723,386 @@ export interface SchemaMaskInterface {
 	 * ```
 	 */
 	accepts(state: MaskState): boolean
+}
+
+/**
+ * Carries one physical attention KV page storing `block` token rows across every attention block
+ * in the configured cache format (`F32`, `F16`, or `Q8_0`).
+ *
+ * @example
+ * ```ts
+ * const page: BatchPage = { id: 0, format: 'F32', block: 16, buffer: new ArrayBuffer(64), stride: 4 }
+ * ```
+ */
+export interface BatchPage {
+	/** Holds the unique physical page identifier inside the paged KV arena. */
+	readonly id: number
+	/** Holds the attention KV element format stored in this page. */
+	readonly format: CacheFormat
+	/** Holds the number of token rows per page. */
+	readonly block: number
+	/** Holds the byte buffer storing packed keys and values for every attention block in this page. */
+	readonly buffer: ArrayBuffer
+	/** Holds the byte length of one layer's key or value row in `buffer`. */
+	readonly stride: number
+}
+
+/**
+ * Describes one sequence's ragged slice packed into a coalesced batch iteration.
+ *
+ * @example
+ * ```ts
+ * const span: BatchSpan = { entries: [1, 2], past: 0, positions: [[0, 0, 0], [1, 1, 1]], pages: [], readout: true }
+ * ```
+ */
+export interface BatchSpan {
+	/** Holds the contiguous row slice of token ids or image embeddings processed in this iteration. */
+	readonly entries: readonly SequenceEntry[]
+	/** Holds the number of cached sequence rows preceding `entries`. */
+	readonly past: number
+	/** Holds the rotary position for each row in `entries`. */
+	readonly positions: readonly RotaryPosition[]
+	/** Holds the ordered physical KV pages covering positions `0` through `past + rows - 1`. */
+	readonly pages: readonly BatchPage[]
+	/** Holds the sequence's exclusive mutable `DeltaState` slot on hybrid architectures, if any. */
+	readonly delta?: DeltaState
+	/** True if the forward computes and returns next-token logits for this span's last row; false otherwise. */
+	readonly readout: boolean
+}
+
+/**
+ * Describes one coalesced ragged batch iteration submitted to a batch-capable forward seam.
+ *
+ * @example
+ * ```ts
+ * const command: BatchCommand = { spans: [], check: () => undefined }
+ * ```
+ */
+export interface BatchCommand {
+	/** Holds the ordered sequence spans packed into contiguous activation rows for this iteration. */
+	readonly spans: readonly BatchSpan[]
+	/** Throws when the batch iteration must stop for an abort or teardown. */
+	readonly check: () => void
+}
+
+/**
+ * Carries the next-token logits produced by one coalesced batch iteration.
+ *
+ * @example
+ * ```ts
+ * const result: BatchResult = { logits: [new Float32Array(264)] }
+ * ```
+ */
+export interface BatchResult {
+	/** Holds the fresh `[vocabulary]` logits for each span with `readout: true`, in span order. */
+	readonly logits: ReadonlyArray<Float32Array<ArrayBuffer>>
+}
+
+/**
+ * Extends `ForwardInterface` with coalesced ragged iteration execution over paged attention KV
+ * blocks and exclusive per-slot delta states.
+ *
+ * @example
+ * ```ts
+ * const result = await forward.batch({ spans, check: () => undefined })
+ * result.logits.length // readout span count
+ * ```
+ */
+export interface BatchForwardInterface extends ForwardInterface {
+	/**
+	 * Executes one coalesced ragged iteration over packed request spans and returns next-token
+	 * logits for each span requesting readout.
+	 *
+	 * @param command - The packed ragged spans and stop check
+	 * @returns The readout logits per requesting span, in span order
+	 */
+	batch(command: BatchCommand): Promise<BatchResult>
+}
+
+/**
+ * Carries live queue, slot, paged KV arena, prefix cache, and epoch telemetry from a continuous
+ * batch scheduler.
+ *
+ * @example
+ * ```ts
+ * const snapshot: BatchStats = scheduler.stats()
+ * snapshot.active <= snapshot.slots // true
+ * ```
+ */
+export interface BatchStats {
+	/** Holds the number of admitted requests waiting behind full active slots or an adapter fence. */
+	readonly queued: number
+	/** Holds the number of active concurrent request slots. */
+	readonly active: number
+	/** Holds the maximum concurrent slot capacity. */
+	readonly slots: number
+	/** Holds the number of allocated live physical KV pages. */
+	readonly pages: number
+	/** Holds the number of tokens stored per physical KV page. */
+	readonly capacity: number
+	/** Holds the cumulative count of prefix cache token hits. */
+	readonly hits: number
+	/** Holds the cumulative count of prefix cache misses. */
+	readonly misses: number
+	/** Holds the number of cached radix prefix nodes. */
+	readonly prefixes: number
+	/** Holds the monotonically increasing adapter epoch counter. */
+	readonly epoch: number
+	/** Holds the total resident bytes across live paged KV buffers, delta slots, and prefix snapshots. */
+	readonly bytes: number
+}
+
+/**
+ * Names the events a continuous batch scheduler emits, each to its listener's arguments.
+ *
+ * @example
+ * ```ts
+ * const on: EmitterHooks<BatchEventMap> = { step: (rows, active) => void [rows, active] }
+ * ```
+ */
+export type BatchEventMap = {
+	readonly step: readonly [rows: number, active: number]
+	readonly token: readonly [slot: number, token: number]
+	readonly adapt: readonly [epoch: number, digest: Digest | undefined]
+	readonly evict: readonly [prefixes: number]
+}
+
+/**
+ * Configures an iteration-level continuous batch scheduler over a batch-capable forward seam.
+ *
+ * @remarks
+ * `forward` runs coalesced ragged `batch` iterations and is owned by the scheduler on `destroy`.
+ * `slots` caps concurrent active sequences (default `BATCH_SLOTS`). `block` sets tokens per paged
+ * attention KV block (default `BATCH_BLOCK`). `chunk` caps total packed rows `M = B_dec + rows_prefill`
+ * per iteration (default `BATCH_CHUNK`). `cache` selects attention KV storage format (`'F32'`,
+ * `'F16'`, or `'Q8_0'`; default `'F32'`), while hybrid `DeltaState` always remains `'F32'`.
+ * `prefixes` caps LRU `DeltaState` prefix boundary snapshots (default `BATCH_PREFIXES`).
+ *
+ * @example
+ * ```ts
+ * const options: BatchSchedulerOptions = { forward, tokenizer, architecture, digest, slots: 8 }
+ * ```
+ */
+export interface BatchSchedulerOptions {
+	/** Holds the batch-capable forward seam owned by the scheduler. */
+	readonly forward: BatchForwardInterface
+	/** Holds the tokenizer matching the base model. */
+	readonly tokenizer: TokenizerInterface
+	/** Holds the decoder architecture shape. */
+	readonly architecture: Architecture
+	/** Holds the 64-character lowercase SHA-256 digest of the bound base file. */
+	readonly digest: Digest
+	/** Holds the maximum sequence length per request. Default: `BACKBONE_LIMIT`. */
+	readonly limit?: number
+	/** Holds the maximum concurrent active slots. Default: `BATCH_SLOTS`. */
+	readonly slots?: number
+	/** Holds the number of tokens per paged attention KV block. Default: `BATCH_BLOCK`. */
+	readonly block?: number
+	/** Holds the maximum packed rows per coalesced iteration. Default: `BATCH_CHUNK`. */
+	readonly chunk?: number
+	/** Holds the attention KV cache storage format. Default: `'F32'`. */
+	readonly cache?: CacheFormat
+	/** Holds the maximum cached hybrid `DeltaState` prefix snapshots. Default: `BATCH_PREFIXES`. */
+	readonly prefixes?: number
+	/** Holds the initial LoRA adapter already bound to `forward`, if any. */
+	readonly adapter?: AdapterInterface
+	/** Holds the event hooks registered on the scheduler's emitter. */
+	readonly on?: EmitterHooks<BatchEventMap>
+	/** Holds the error handler for throwing event listeners. */
+	readonly error?: EmitterErrorHandler
+}
+
+/**
+ * Runs iteration-level continuous batching with paged attention KV blocks, exclusive per-slot
+ * hybrid delta states, LRU radix prefix caching, and epoch-fenced adapter swaps.
+ *
+ * @example
+ * ```ts
+ * const scheduler = createBatchScheduler({ forward, tokenizer, architecture, digest })
+ * const logits = await scheduler.predict([1, 2, 3])
+ * await scheduler.destroy()
+ * ```
+ */
+export interface BatchSchedulerInterface {
+	/** Holds the decoder architecture shape. */
+	readonly architecture: Architecture
+	/** Holds the bound base file's SHA-256 digest. */
+	readonly digest: Digest
+	/** Holds the tokenizer bound to the base model. */
+	readonly tokenizer: TokenizerInterface
+	/** Holds the maximum sequence rows admitted per request. */
+	readonly limit: number
+	/** Holds the active LoRA adapter, or undefined when unadapted. */
+	readonly adapter: AdapterInterface | undefined
+	/** Holds the scheduler's typed event emitter. */
+	readonly emitter: EmitterInterface<BatchEventMap>
+	/**
+	 * Executes one coalesced iteration over active decode and chunked prefill requests, returning
+	 * the total packed token rows `M` processed (`0` when idle).
+	 *
+	 * @param signal - Cancels the iteration; rejects with the `ABORT` code
+	 * @returns The total packed row count processed in this iteration
+	 */
+	step(signal?: AbortSignal): Promise<number>
+	/**
+	 * Generates token ids after a prompt through continuous batched iterations.
+	 *
+	 * @param sequence - Prompt token ids and optional image embeddings
+	 * @param options - Optional sampler and new-token cap
+	 * @param signal - Cancels this request without disturbing sibling slots
+	 * @returns An async generator yielding drawn token ids and settling with `GenerationResult`
+	 */
+	generate(
+		sequence: readonly SequenceEntry[],
+		options?: GenerationOptions,
+		signal?: AbortSignal,
+	): AsyncGenerator<number, GenerationResult>
+	/**
+	 * Predicts next-token logits for a sequence through continuous batching and prefix caching.
+	 *
+	 * @param sequence - Token ids and optional image embeddings
+	 * @param signal - Cancels this request without disturbing sibling slots
+	 * @returns A fresh `[vocabulary]` logit array
+	 */
+	predict(
+		sequence: readonly SequenceEntry[],
+		signal?: AbortSignal,
+	): Promise<Float32Array<ArrayBuffer>>
+	/**
+	 * Evaluates teacher-forced cross-entropy loss and per-position log-probabilities over a sequence.
+	 *
+	 * @param sequence - Token ids and optional prompt image embeddings
+	 * @param options - Optional prompt boundary and abort signal
+	 * @returns Mean cross-entropy loss, scored token count, and per-position log-probabilities
+	 */
+	score(sequence: readonly SequenceEntry[], options?: ScoreInput): Promise<ScoreResult>
+	/**
+	 * Computes packed `[tokens.length, architecture.dimension]` mean-pooled prefix embeddings in one pass.
+	 *
+	 * @param tokens - Token ids, from 1 to `limit`
+	 * @param options - Optional layer depth and abort signal
+	 * @returns Packed prefix embeddings
+	 */
+	prefixes(
+		tokens: Uint32Array | readonly number[],
+		options?: PrefixInput,
+	): Promise<Float32Array<ArrayBuffer>>
+	/**
+	 * Drains the active adapter epoch behind a fence, switches or clears the active LoRA adapter,
+	 * and clears the prefix cache whenever `(adapter?.digest, scale)` changes.
+	 *
+	 * @param adapter - The LoRA adapter to bind, or undefined to clear
+	 * @param options - Optional scale override and abort signal
+	 */
+	adapt(adapter?: AdapterInterface, options?: AdaptOptions): Promise<void>
+	/**
+	 * Returns a point-in-time snapshot of queue, slot, paged KV, prefix cache, and epoch telemetry.
+	 *
+	 * @returns The telemetry snapshot
+	 */
+	stats(): BatchStats
+	/**
+	 * Rejects pending work, releases all slots, KV pages, delta pools, and prefix snapshots, and
+	 * destroys the underlying forward and emitter; a second call does nothing.
+	 */
+	destroy(): Promise<void>
+}
+
+/**
+ * Describes the disjoint per-slot workspace offsets and total byte length of a shared-weight
+ * `WebAssembly.Memory` pool.
+ *
+ * @example
+ * ```ts
+ * const layout: SharedPoolLayout = computeSharedPoolLayout(architecture, 128, weights.length, 4)
+ * layout.offsets.length // 4
+ * ```
+ */
+export interface SharedPoolLayout {
+	/** Holds the 32-bit float element offset of each slot's private workspace inside the shared memory. */
+	readonly offsets: readonly number[]
+	/** Holds the total byte length required by the shared memory. */
+	readonly length: number
+}
+
+/**
+ * Holds a single shared read-only base weight allocation inside one `SharedArrayBuffer`-backed
+ * `WebAssembly.Memory` with disjoint per-slot workspace offsets for pooled backbones.
+ *
+ * @example
+ * ```ts
+ * const shared = await createSharedWeights(source, { slots: 4, limit: 128 })
+ * shared.offsets.length // 4
+ * ```
+ */
+export interface SharedWeights {
+	/** Holds the single shared `WebAssembly.Memory` storing one copy of base weights and `slots` workspaces. */
+	readonly memory: WebAssembly.Memory
+	/** Holds where the single read-only base weights sit inside `memory`. */
+	readonly weights: WeightLayout
+	/** Holds the decoder architecture shape. */
+	readonly architecture: Architecture
+	/** Holds the 64-character lowercase SHA-256 digest of the base file. */
+	readonly digest: Digest
+	/** Holds the tokenizer parsed from the base file. */
+	readonly tokenizer: TokenizerInterface
+	/** True if the base ties its output projection to its embedding; false otherwise. */
+	readonly tied: boolean
+	/** Holds the maximum sequence rows per slot. */
+	readonly limit: number
+	/** Holds the 32-bit float element offset of each slot's disjoint private workspace inside `memory`. */
+	readonly offsets: readonly number[]
+}
+
+/**
+ * Carries what `createSharedWeights` loads one shared-weight base allocation with: slot count,
+ * state limit, progress hooks, and abort signal.
+ *
+ * @example
+ * ```ts
+ * const input: SharedWeightsInput = { slots: 4, limit: 128 }
+ * ```
+ */
+export interface SharedWeightsInput {
+	/** Holds the number of disjoint concurrent slot workspaces allocated beside the single weight copy. */
+	readonly slots: number
+	/** Holds the maximum sequence rows per slot. Default: `BACKBONE_LIMIT`. */
+	readonly limit?: number
+	/** Cancels the base load; rejects with the `ABORT` code. */
+	readonly signal?: AbortSignal
+	/** Holds optional load progress event hooks. */
+	readonly on?: EmitterHooks<BackboneEventMap>
+	/** Holds optional error handler for throwing load event listeners. */
+	readonly error?: EmitterErrorHandler
+}
+
+/**
+ * Carries what `createSharedBackbone` binds one pooled slot over `SharedWeights` with.
+ *
+ * @example
+ * ```ts
+ * const input: SharedBackboneInput = { slot: 0, executor: createSerialExecutor(), strict: true }
+ * ```
+ */
+export interface SharedBackboneInput {
+	/** Holds the zero-based slot index into `SharedWeights.offsets`. */
+	readonly slot: number
+	/** Holds the unstarted executor owned by the created backbone. */
+	readonly executor: ExecutorInterface
+	/** If `true`, compiles and runs the strict kernel; if `false`, the fast kernel. Default: `false`. */
+	readonly strict?: boolean
+	/** Cancels executor startup and forward creation; rejects with the `ABORT` code. */
+	readonly signal?: AbortSignal
+	/** Holds an optional forward seam factory such as `createThreadForward`. */
+	readonly forward?: ForwardFunction
+	/** Holds an optional initial LoRA adapter bound to this backbone. */
+	readonly adapter?: AdapterInterface
+	/** Holds an optional initial full-rank section patch bound to this backbone. */
+	readonly patch?: SectionInterface
+	/** Holds optional backbone event hooks. */
+	readonly on?: EmitterHooks<BackboneEventMap>
+	/** Holds optional error handler for throwing event listeners. */
+	readonly error?: EmitterErrorHandler
+	/** Holds the maximum parked cache slots kept by this backbone. Default: `1`. */
+	readonly slots?: number
 }

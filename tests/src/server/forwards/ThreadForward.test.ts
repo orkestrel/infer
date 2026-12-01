@@ -9,6 +9,8 @@ import {
 	createBackbonePool,
 	createKernelForward,
 	createSerialExecutor,
+	createSharedBackbone,
+	createSharedWeights,
 	createThreadExecutor,
 	isLearnError,
 	LearnError,
@@ -762,4 +764,47 @@ describe('ThreadForward', () => {
 		const kernelPrefixes = await requireValue(kernel.prefixes).call(kernel, tokens, { depth: 1 })
 		expect(matchesBits(threadPrefixes, kernelPrefixes)).toBe(true)
 	})
+
+	it.for(BASES)(
+		"shares one SharedArrayBuffer weight allocation across two pooled ThreadForward server slots on %s to a lone serial backbone's bits",
+		async ([, base, limit]) => {
+			const shared = await createSharedWeights(new MemorySource(base), { slots: 2, limit })
+			expect(shared.memory.buffer).toBeInstanceOf(SharedArrayBuffer)
+			const pool = await createBackbonePool({
+				size: 2,
+				create: async (slot = 0) =>
+					createSharedBackbone(shared, {
+						slot,
+						executor: createThreadExecutor(createNodeThreadHost({ size: 1 })),
+						strict: true,
+						forward: bindThreadForward({ host: { size: 1 } }),
+					}),
+			})
+			onTestFinished(() => pool.destroy())
+			const lone = await createBackbone(new MemorySource(base), {
+				executor: createSerialExecutor(),
+				strict: true,
+				limit,
+			})
+			onTestFinished(() => lone.destroy())
+			const verify = requireValue(pool.verify, 'shared thread pool verify').bind(pool)
+			const [feature, logits, round, first, second] = await Promise.all([
+				pool.embed(ONE, 2),
+				pool.predict(TWO),
+				verify([...ONE, 9], 2),
+				collectGeneration(pool.generate(ONE, { limit: 4 })),
+				collectGeneration(pool.generate(TWO, { limit: 4 })),
+			])
+			expect(matchesBits(feature, await lone.embed(ONE, 2))).toBe(true)
+			expect(matchesBits(logits, await lone.predict(TWO))).toBe(true)
+			const alone = await requireValue(lone.verify, 'lone verify').call(lone, [...ONE, 9], 2)
+			expect(
+				round.logits.map((row, index) =>
+					matchesBits(row, alone.logits[index] ?? new Float32Array()),
+				),
+			).toStrictEqual([true, true])
+			expect(first).toStrictEqual(await collectGeneration(lone.generate(ONE, { limit: 4 })))
+			expect(second).toStrictEqual(await collectGeneration(lone.generate(TWO, { limit: 4 })))
+		},
+	)
 })

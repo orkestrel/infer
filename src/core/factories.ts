@@ -8,6 +8,8 @@ import type {
 	BackboneInterface,
 	BackbonePoolOptions,
 	BackwardInterface,
+	BatchSchedulerInterface,
+	BatchSchedulerOptions,
 	ByteSourceInterface,
 	ChatFormatInterface,
 	ChatTemplateInterface,
@@ -18,7 +20,7 @@ import type {
 	EncoderInterface,
 	ExecutorContext,
 	ExecutorInterface,
-	ForwardInterface,
+	BatchForwardInterface,
 	VisionContext,
 	GGUFValue,
 	HeadInput,
@@ -34,6 +36,9 @@ import type {
 	SchemaMaskOptions,
 	SectionInput,
 	SectionInterface,
+	SharedBackboneInput,
+	SharedWeights,
+	SharedWeightsInput,
 	ThreadHostInterface,
 } from './types.js'
 import { isFiniteNumber, keyOf } from '@orkestrel/contract'
@@ -61,11 +66,13 @@ import {
 	checkAdapterBinding,
 	checkCount,
 	checkDrafterBinding,
+	checkIsolation,
 	checkSectionBinding,
 	checkSignal,
 	computeDrafterLayout,
 	computeMemoryLength,
 	computePieces,
+	computeSharedPoolLayout,
 	digestBytes,
 	readAdapter,
 	readDrafterArchitecture,
@@ -114,6 +121,7 @@ import { SchemaMask } from './masks/SchemaMask.js'
 import { BackbonePool } from './pools/BackbonePool.js'
 import { LearnProvider } from './providers/LearnProvider.js'
 import { Sampler } from './samplers/Sampler.js'
+import { BatchScheduler } from './schedulers/BatchScheduler.js'
 import { Section } from './sections/Section.js'
 import { HTTPSource } from './sources/HTTPSource.js'
 import { Tokenizer } from './tokenizers/Tokenizer.js'
@@ -469,7 +477,7 @@ export async function createBackbone(
  */
 export async function createBackbonePool(options: BackbonePoolOptions): Promise<BackboneInterface> {
 	checkCount(options.size, 'A backbone pool', 'size')
-	return new BackbonePool(await options.create(), options)
+	return new BackbonePool(await options.create(0), options)
 }
 
 /**
@@ -491,7 +499,7 @@ export async function createBackbonePool(options: BackbonePoolOptions): Promise<
  * logits.length === context.architecture.vocabulary // true
  * ```
  */
-export function createKernelForward(options: KernelForwardOptions): ForwardInterface {
+export function createKernelForward(options: KernelForwardOptions): BatchForwardInterface {
 	return new KernelForward(options)
 }
 
@@ -937,4 +945,199 @@ export async function createHTTPSource(
  */
 export function createSchemaMask(options: SchemaMaskOptions): SchemaMaskInterface {
 	return new SchemaMask(options)
+}
+
+/**
+ * Creates an iteration-level continuous batch scheduler over a batch-capable forward seam, behind
+ * `BatchSchedulerInterface`.
+ *
+ * @param options - The forward seam, tokenizer, architecture, digest, slot/page/chunk/cache
+ * bounds, prefix snapshot budget, initial adapter, and emitter hooks
+ * @returns The continuous batch scheduler
+ *
+ * @example
+ * ```ts
+ * const scheduler = createBatchScheduler({ forward, tokenizer, architecture, digest, slots: 8 })
+ * const stats = scheduler.stats()
+ * stats.slots // 8
+ * ```
+ */
+export function createBatchScheduler(options: BatchSchedulerOptions): BatchSchedulerInterface {
+	return new BatchScheduler(options)
+}
+
+/**
+ * Loads one base GGUF file once into a single `SharedArrayBuffer`-backed `WebAssembly.Memory`
+ * containing one read-only weight copy and `input.slots` disjoint per-slot workspaces so pooled
+ * backbones share one weight allocation instead of duplicating base weights per slot.
+ *
+ * @param source - The base file's byte source
+ * @param input - The slot count, state limit, progress hooks, and abort signal
+ * @returns The shared read-only weight allocation and disjoint per-slot workspace offsets
+ *
+ * @example
+ * ```ts
+ * const shared = await createSharedWeights(new MemorySource(bytes), { slots: 2, limit: 16 })
+ * shared.offsets.length // 2
+ * ```
+ */
+export async function createSharedWeights(
+	source: ByteSourceInterface,
+	input: SharedWeightsInput,
+): Promise<SharedWeights> {
+	checkIsolation(typeof SharedArrayBuffer === 'function')
+	const { slots, signal } = input
+	const limit = input.limit ?? BACKBONE_LIMIT
+	checkCount(slots, 'Shared weights', 'slots')
+	checkCount(limit, 'Shared weights', 'limit')
+	checkSignal(signal, 'The shared weights load')
+	const { size } = source
+	const emitter = createEmitter<BackboneEventMap>(input)
+	const piece = Math.min(PIECE_LIMIT, 2 ** Math.max(0, Math.ceil(Math.log2(size / LOAD_PIECES))))
+	const bytes = new Uint8Array(size)
+	for (const [offset, length] of size === 0 ? [[0, 0] as const] : computePieces(0, size, piece)) {
+		bytes.set(await source.read(offset, length, signal), offset)
+		emitter.emit('load', offset + length, size)
+	}
+	const digest = await digestBytes(bytes)
+	checkSignal(signal, 'The shared weights load')
+	const header = readGGUFHeader(bytes)
+	const architecture = readArchitecture(header.metadata)
+	const { family, layers } = architecture
+	const tokenizer = createTokenizer(header.metadata)
+	const count = computeTensorCount(architecture, true)
+	if (header.tensors.length < count) {
+		throw new LearnError(
+			`The base declares ${layers} layers in ${renderArchitectureKey(family, 'layers')}, which need at least ${count} tensors; its header holds ${header.tensors.length}.`,
+			{ code: 'FORMAT', context: { layers, needed: count, tensors: header.tensors.length } },
+		)
+	}
+	const most = KERNEL_PAGES * MEMORY_PAGE
+	const regions = 4 * computeMemoryLength(architecture, limit)
+	const weights =
+		regions > most ? undefined : computeWeightLayout(architecture, limit, header.tensors)
+	const poolLayout =
+		weights === undefined
+			? undefined
+			: computeSharedPoolLayout(architecture, limit, weights.length, slots)
+	const pages = Math.ceil((poolLayout?.length ?? regions) / MEMORY_PAGE)
+	if (weights === undefined || poolLayout === undefined || pages > KERNEL_PAGES) {
+		throw new LearnError(
+			`The shared weights for ${slots} slots at a limit of ${limit} need ${pages} memory pages; one WebAssembly memory holds ${KERNEL_PAGES}.`,
+			{ code: 'ARGUMENT', context: { slots, limit, pages } },
+		)
+	}
+	const memory = new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true })
+	writeWeights(memory, bytes, header, weights)
+	const output = LLAMA_TENSORS['lm_head.weight']
+	const tied = !header.tensors.some((tensor) => tensor.name === output)
+	return {
+		memory,
+		weights,
+		architecture,
+		digest,
+		tokenizer,
+		tied,
+		limit,
+		offsets: poolLayout.offsets,
+	}
+}
+
+/**
+ * Binds one pooled backbone slot onto a `SharedWeights` allocation, sharing its single read-only
+ * `SharedArrayBuffer` weight region while isolating this slot's cache, activations, quantized
+ * scratch, and verification round region at `shared.offsets[input.slot]`.
+ *
+ * @param shared - The loaded shared-weight memory allocation
+ * @param input - The slot index, unstarted executor, strict mode, optional forward seam, adapter,
+ * section patch, and abort signal
+ * @returns The bound backbone sharing `shared.memory`
+ *
+ * @example
+ * ```ts
+ * const shared = await createSharedWeights(new MemorySource(bytes), { slots: 2, limit: 16 })
+ * const pool = await createBackbonePool({
+ * 	size: 2,
+ * 	create: (slot = 0) => createSharedBackbone(shared, { slot, executor: createSerialExecutor(), strict: true }),
+ * })
+ * ```
+ */
+export async function createSharedBackbone(
+	shared: SharedWeights,
+	input: SharedBackboneInput,
+): Promise<BackboneInterface> {
+	const { slot, executor, signal, adapter, patch } = input
+	const strict = input.strict ?? false
+	if (!Number.isInteger(slot) || slot < 0 || slot >= shared.offsets.length) {
+		throw new LearnError(
+			`A shared backbone slot must be an integer from 0 to ${shared.offsets.length - 1}; it received ${String(slot)}.`,
+			{ code: 'ARGUMENT', context: { slot, slots: shared.offsets.length } },
+		)
+	}
+	if (input.slots !== undefined) checkCount(input.slots, 'A backbone', 'slots')
+	if (adapter !== undefined) {
+		if (!isFiniteNumber(adapter.scale)) {
+			throw new LearnError(
+				`A backbone adapter needs a finite scale; it received ${renderNumber(adapter.scale)}.`,
+				{ code: 'ARGUMENT', context: { scale: adapter.scale } },
+			)
+		}
+		checkAdapterBinding(adapter, shared.architecture, shared.digest)
+	}
+	if (patch !== undefined) {
+		checkSectionBinding(patch, shared.architecture, shared.digest)
+	}
+	checkSignal(signal, 'The shared backbone bind')
+	const offset = shared.offsets[slot] ?? 0
+	const module = compileKernel(strict, true)
+	const context: ExecutorContext = {
+		memory: shared.memory,
+		strict,
+		architecture: shared.architecture,
+		limit: shared.limit,
+		...(offset === 0 ? {} : { offset }),
+		...(module === undefined ? {} : { module }),
+	}
+	try {
+		await executor.start(context, signal)
+		const forward = await input.forward?.(
+			{
+				context,
+				weights: shared.weights,
+				...(adapter === undefined ? {} : { adapter }),
+				...(patch === undefined ? {} : { patch }),
+			},
+			signal,
+		)
+		try {
+			return new Backbone({
+				context,
+				weights: shared.weights,
+				executor,
+				digest: shared.digest,
+				tokenizer: shared.tokenizer,
+				tied: shared.tied,
+				...(adapter === undefined ? {} : { adapter }),
+				...(patch === undefined ? {} : { patch }),
+				...(forward === undefined ? {} : { forward }),
+				...(input.on === undefined ? {} : { on: input.on }),
+				...(input.error === undefined ? {} : { error: input.error }),
+				...(input.slots === undefined ? {} : { slots: input.slots }),
+			})
+		} catch (error) {
+			try {
+				await forward?.destroy()
+			} catch {
+				// Keep the construction failure as createSharedBackbone's rejection.
+			}
+			throw error
+		}
+	} catch (error) {
+		try {
+			await executor.destroy()
+		} catch {
+			// Keep the original failure as createSharedBackbone's rejection.
+		}
+		throw error
+	}
 }

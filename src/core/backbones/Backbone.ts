@@ -44,7 +44,7 @@ import {
 	checkRound,
 	checkSectionBinding,
 	checkSignal,
-	computeRoundLayout,
+	computeContextRound,
 	computeSharedPrefix,
 	computeTopK,
 	countSequenceRows,
@@ -241,7 +241,7 @@ export class Backbone implements BackboneInterface {
 		this.#digest = digest
 		this.#tokenizer = tokenizer
 		this.#hybrid = weights.blocks.some((block) => block.mixer === 'delta')
-		this.#round = computeRoundLayout(context.architecture, weights.length)
+		this.#round = computeContextRound(context, weights.length)
 		this.#adapter = adapter
 		this.#patch = patch
 		this.#emitter = new Emitter<BackboneEventMap>(options)
