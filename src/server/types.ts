@@ -1,6 +1,8 @@
 import type {
+	AdapterOptions,
 	ByteSourceInterface,
 	CacheState,
+	Digest,
 	EmbedCommand,
 	ExecutorContext,
 	ExecutorInterface,
@@ -139,17 +141,19 @@ export interface ThreadForwardOptions {
 	readonly stop: SharedArrayBuffer
 	/** Holds the bound of the worker's destroy, in milliseconds. */
 	readonly timeout?: number
+	/** Holds the digest of the initial adapter already loaded in the worker, when setup carried one. */
+	readonly adapter?: Digest
 }
 
 /**
  * Carries the first message a thread forward posts its worker: the context and weights, the kernel
- * host's options, and the shared stop slot.
+ * host's options, the shared stop slot, and an optional initial LoRA adapter descriptor.
  *
  * @remarks
  * `context` carries the backbone's shared memory and compiled module, so the worker's kernels read
  * and write the bytes the calling thread's backbone holds; `weights` locates the base's weights in
- * it. `host` configures the `NodeThreadHost` the worker starts, and `stop` is the slot the worker's
- * `check` reads.
+ * it. `host` configures the `NodeThreadHost` the worker starts, `stop` is the slot the worker's
+ * `check` reads, and `adapter` holds an optional plain `AdapterOptions` descriptor loaded at start.
  *
  * @example
  * ```ts
@@ -165,7 +169,24 @@ export interface ForwardSetup {
 	readonly host: ThreadHostOptions
 	/** Holds the shared stop slot the worker's `check` reads. */
 	readonly stop: SharedArrayBuffer
+	/** Holds the optional initial LoRA adapter descriptor loaded when the worker starts. */
+	readonly adapter?: AdapterOptions
 }
+
+/**
+ * Carries an `adapt` request's input across the worker boundary: an empty record to clear the
+ * active adapter, a `{ digest, scale }` rescale transferring zero weight bytes when the worker
+ * already holds that adapter, or `{ adapter, scale? }` carrying a full `AdapterOptions` descriptor.
+ *
+ * @example
+ * ```ts
+ * const rescale: ForwardAdaptInput = { digest: 'a'.repeat(64), scale: 0.5 }
+ * ```
+ */
+export type ForwardAdaptInput =
+	| Readonly<Record<string, never>>
+	| { readonly digest: Digest; readonly scale: number }
+	| { readonly adapter: AdapterOptions; readonly scale?: number }
 
 /**
  * Maps each command a thread forward sends its worker to the input its request carries: the seam
@@ -173,7 +194,8 @@ export interface ForwardSetup {
  *
  * @remarks
  * A `check` is a function, which cannot cross a thread, so the calling thread keeps it and runs it
- * on each `block` reply. `destroy` carries an empty input.
+ * on each `block` reply. `adapt` carries a `ForwardAdaptInput`, and `destroy` carries an empty
+ * input.
  *
  * @example
  * ```ts
@@ -197,6 +219,8 @@ export interface ForwardInputMap {
 	readonly load: LoadCommand
 	/** Holds a `shift` request's kept, discarded, and cached rows. */
 	readonly shift: ShiftCommand
+	/** Holds an `adapt` request's clear, lightweight rescale, or full adapter descriptor. */
+	readonly adapt: ForwardAdaptInput
 	/** Holds a `destroy` request's empty input. */
 	readonly destroy: Readonly<Record<string, never>>
 }
@@ -258,9 +282,9 @@ export interface ForwardFault {
  * Carries a forward worker's answer to a request: the command's value.
  *
  * @remarks
- * `value` is absent for `restore`, `load`, `shift`, and `destroy`, and is the seam command's result for the
- * others, its arrays transferred rather than copied; the calling thread narrows it again by the
- * command the request named.
+ * `value` is absent for `restore`, `load`, `shift`, `adapt`, and `destroy`, and is the seam
+ * command's result for the others, its arrays transferred rather than copied; the calling thread
+ * narrows it again by the command the request named.
  *
  * @example
  * ```ts

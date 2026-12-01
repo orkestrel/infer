@@ -11,6 +11,7 @@ describe('src server entry', () => {
 				'NODE_THREAD_BOOTSTRAP',
 				'NodeThreadHost',
 				'ThreadForward',
+				'adapterToOptions',
 				'collectForwardBuffers',
 				'createFileSource',
 				'createForwardWorker',

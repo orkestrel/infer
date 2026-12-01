@@ -81,6 +81,7 @@ export const PASS_PROGRAMS = Object.freeze([
 	'decay',
 	'recur',
 	'pool',
+	'lora',
 ] as const)
 
 /**
@@ -595,16 +596,19 @@ export const EMBED_SOURCES: Readonly<Record<WeightFormat, string>> = Object.free
 })
 
 /**
- * Maps each pass program that decodes no weight format to its WGSL source, whose one entry is `main`.
+ * Maps each pass program that decodes no weight format to its WGSL source: `main` for every program
+ * except `lora`, which carries `project` and `accumulate`.
  *
  * @remarks
  * Every source binds the state, the kernel memory's region before its weights, as its first storage
  * binding, and its uniform block at group 1, binding 0, every member a 32-bit unsigned integer: a
  * float travels as its single-precision bits, as `readFloatBits` gives them. A source that reads
- * weights binds them next, from the weights' buffer. Each program's builder (`buildNormalizePass`
- * and its siblings) writes the uniform members in order and states what each pass computes. Every
- * product, sum, and quotient rounds to single precision, and `exp`, `log`, and `inverseSqrt` are the
- * device's, so no pass is a bit claim against the CPU: `copy` and `embed` alone move bits unchanged.
+ * weights binds them next, from the weights' buffer, and `lora` binds device buffer 2 (the adapter
+ * weights and rank scratch) as its second storage binding. Each program's builder
+ * (`buildNormalizePass` and its siblings) writes the uniform members in order and states what each
+ * pass computes. Every product, sum, and quotient rounds to single precision, and `exp`, `log`, and
+ * `inverseSqrt` are the device's, so no pass is a bit claim against the CPU: `copy` and `embed`
+ * alone move bits unchanged.
  *
  * @example
  * ```ts
@@ -1193,6 +1197,70 @@ fn main(@builtin(local_invocation_index) local: u32) {
 	for (var lane = local; lane < shape.width; lane += 64u) {
 		state[shape.destination + lane] = state[shape.destination + lane] / f32(shape.count);
 	}
+}
+`,
+		lora: /* wgsl */ `
+struct Shape {
+	mode: u32,
+	matrix: u32,
+	scratch: u32,
+	offset: u32,
+	stride: u32,
+	rows: u32,
+	columns: u32,
+	rank: u32,
+	count: u32,
+	factor: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<f32>;
+@group(0) @binding(1) var<storage, read_write> adapter: array<f32>;
+@group(1) @binding(0) var<uniform> shape: Shape;
+${PASS_FRAGMENTS.place}${PASS_FRAGMENTS.sum}
+@compute @workgroup_size(64)
+fn project(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let item = readPlace(place, places);
+	let live = item < shape.count * shape.rank;
+	let token = item / shape.rank;
+	let index = item % shape.rank;
+	var sum = 0.0;
+	if (live) {
+		let input = shape.offset + token * shape.columns;
+		let weight = shape.matrix + index * shape.columns;
+		for (var column = local; column < shape.columns; column += 64u) {
+			sum = sum + state[input + column] * adapter[weight + column];
+		}
+	}
+	let total = sumPartials(local, sum);
+	if (live && local == 0u) {
+		adapter[shape.scratch + item] = total;
+	}
+}
+
+@compute @workgroup_size(64)
+fn accumulate(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let item = readPlace(place, places) * 64u + local;
+	if (item >= shape.count * shape.rows) {
+		return;
+	}
+	let token = item / shape.rows;
+	let out = item % shape.rows;
+	let hidden = shape.scratch + token * shape.rank;
+	let weight = shape.matrix + out * shape.rank;
+	var sum = 0.0;
+	for (var index = 0u; index < shape.rank; index += 1u) {
+		sum = sum + adapter[weight + index] * adapter[hidden + index];
+	}
+	let at = shape.offset + token * shape.stride + out;
+	state[at] = state[at] + bitcast<f32>(shape.factor) * sum;
 }
 `,
 	})

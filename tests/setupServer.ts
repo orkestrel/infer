@@ -6,6 +6,7 @@ import type {
 	ForwardInterface,
 	ForwardOptions,
 } from '@src/core'
+import type { Message, ProviderDelta, ProviderRequest } from '@orkestrel/agent'
 import type { ThreadForwardInput } from '@src/server'
 import type { Matrix, MatrixCase, MatrixValue, RecorderInterface } from '@orkestrel/test'
 import type { LoopbackInterface } from '@orkestrel/test/server'
@@ -13,12 +14,14 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { MessagePort } from 'node:worker_threads'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { once } from 'node:events'
 import { existsSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { MessageChannel } from 'node:worker_threads'
+import { MessageChannel, Worker } from 'node:worker_threads'
+import { isProviderAbortError } from '@orkestrel/agent'
 import { isArray, isNumber, isRecord, isString, parseJSON } from '@orkestrel/contract'
 import { createRecorder } from '@orkestrel/test'
 import { createLoopback, readMatrix } from '@orkestrel/test/server'
@@ -28,21 +31,39 @@ import {
 	BackbonePool,
 	createAdapter,
 	createBackbone,
+	createEncoder,
+	createLearnProvider,
+	createQwen35Format,
 	createSerialExecutor,
 	createThreadExecutor,
 	isLearnError,
 	KernelForward,
 	MemorySource,
+	Qwen35Parser,
 } from '@src/core'
-import { createForwardWorker, createNodeThreadHost, createThreadForward } from '@src/server'
+import {
+	adapterToOptions,
+	createForwardWorker,
+	createNodeThreadHost,
+	createThreadForward,
+	FORWARD_BOOTSTRAP,
+	ThreadForward,
+} from '@src/server'
 import {
 	buildAdapterPair,
+	buildImageChatBase,
 	buildTinyAdapterGGUF,
 	buildTinyBase,
+	buildTinyChatBase,
 	buildTinyHybridBase,
+	buildTinyHybridChatBase,
+	buildTinyProjector,
 	collectGeneration,
 	createBackboneOptions,
 	createRecordingForward,
+	IMAGE_CHAT_ENCODER_LIMIT,
+	IMAGE_CHAT_PROJECTOR,
+	QWEN35_ROUND_LIMIT,
 	TINY_ARCHITECTURE,
 	TINY_HYBRID_ARCHITECTURE,
 	TINY_HYBRID_LIMIT,
@@ -719,6 +740,8 @@ export interface RecordedBackboneInput {
 	readonly executor: ExecutorInterface
 	/** Holds the function that creates the backbone's forward. */
 	readonly forward: ForwardFunction
+	/** Holds an optional initial LoRA adapter bound at load time. */
+	readonly adapter?: AdapterInterface
 }
 
 /** Holds a strict backbone, the forward it runs on, and the options its forward was created over. */
@@ -736,7 +759,7 @@ export interface RecordedBackbone {
  * created, with the options it was created over.
  *
  * @param base - The base file's bytes
- * @param input - The limit, the executor, and the forward function
+ * @param input - The limit, the executor, the forward function, and optional initial adapter
  * @returns The backbone, its forward, and the forward's options
  */
 export async function loadRecordedBackbone(
@@ -748,6 +771,7 @@ export async function loadRecordedBackbone(
 		executor: input.executor,
 		strict: true,
 		limit: input.limit,
+		...(input.adapter === undefined ? {} : { adapter: input.adapter }),
 		forward: async (options, signal) => {
 			const forward = await input.forward(options, signal)
 			created.resolve([forward, options])
@@ -778,19 +802,75 @@ export function bindThreadForward(
  *
  * @param base - The base file's bytes
  * @param limit - The backbone's state limit
- * @param input - The forward worker's module address, its kernel host's options, and its bound
+ * @param input - The forward worker's module address, its kernel host's options, its bound, and
+ * optional initial adapter
  * @returns The backbone, its thread forward, and the forward's options
  */
 export function loadThreadBackbone(
 	base: Uint8Array<ArrayBuffer>,
 	limit: number,
-	input?: Pick<ThreadForwardInput, 'address' | 'host' | 'timeout'>,
+	input?: Pick<ThreadForwardInput, 'address' | 'host' | 'timeout' | 'adapter'>,
 ): Promise<RecordedBackbone> {
+	const { adapter, ...threadInput } = input ?? {}
 	return loadRecordedBackbone(base, {
 		limit,
 		executor: createThreadExecutor(createNodeThreadHost({ size: 1 })),
-		forward: bindThreadForward(input),
+		forward: bindThreadForward(threadInput),
+		...(adapter === undefined ? {} : { adapter }),
 	})
+}
+
+/** Holds a started `ThreadForward` and a recorder of every message posted to its real worker. */
+export interface RecordedThreadForward {
+	/** Holds the thread forward over the started worker. */
+	readonly forward: ThreadForward
+	/** Records each message posted to the worker, in call order. */
+	readonly posted: RecorderInterface<readonly [message: unknown]>
+}
+
+/**
+ * Starts a real `ThreadForward` over a real `ForwardWorker` while recording every message posted
+ * to the worker instance, so proofs can assert zero-byte rescale transfers directly.
+ *
+ * @param options - The forward's context, weights, and optional initial adapter
+ * @returns The started thread forward and its posted-message recorder
+ */
+export async function createRecordedThreadForward(
+	options: ForwardOptions,
+): Promise<RecordedThreadForward> {
+	const stop = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
+	const worker = new Worker(FORWARD_BOOTSTRAP, {
+		eval: true,
+		workerData: { address: FORWARD_ENTRY },
+	})
+	const posted = createRecorder<readonly [message: unknown]>()
+	const send = worker.postMessage.bind(worker)
+	Object.defineProperty(worker, 'postMessage', {
+		configurable: true,
+		value: (message: unknown) => {
+			posted.handler(message)
+			send(message)
+		},
+	})
+	worker.postMessage({
+		context: options.context,
+		weights: options.weights,
+		host: { size: 1 },
+		stop,
+		...(options.adapter === undefined ? {} : { adapter: adapterToOptions(options.adapter) }),
+	})
+	const [reply]: readonly unknown[] = await once(worker, 'message')
+	if (!isRecord(reply) || reply['ready'] !== true) {
+		await worker.terminate()
+		throw new Error(`The recorded forward worker failed to start: ${JSON.stringify(reply)}`)
+	}
+	return {
+		forward: new ThreadForward(worker, {
+			stop,
+			...(options.adapter === undefined ? {} : { adapter: options.adapter.digest }),
+		}),
+		posted,
+	}
 }
 
 /** Holds a forward worker served over a message channel on the calling thread, and the channel's other end. */
@@ -1346,4 +1426,441 @@ async function observeAdaptCache(
 		.slice(afterAdapt)
 		.find(([operation]) => operation === 'predict')
 	return (nextPredict?.[1] ?? 0) > 0 ? 'preserved' : 'cleared'
+}
+
+/** Lists the declared provider modes verified against `tests/fixtures/matrices/provider.md`. */
+export const PROVIDER_MATRIX_MODES: readonly MatrixValue[] = Object.freeze([
+	'template',
+	'format',
+	'vision',
+])
+
+/** Lists the declared provider requests verified against `tests/fixtures/matrices/provider.md`. */
+export const PROVIDER_MATRIX_REQUESTS: readonly MatrixValue[] = Object.freeze([
+	'plain',
+	'schema',
+	'tools',
+	'think',
+	'images',
+	'stream',
+	'abort-before',
+	'abort-during',
+])
+
+/** Lists the prose grounding rules checked by `scanMatrixSpoken` over `provider.md`. */
+export const PROVIDER_MATRIX_SPOKEN: ReadonlyArray<
+	readonly [pattern: RegExp, fields: readonly string[]]
+> = Object.freeze([
+	[/\bschema\b/i, ['request']],
+	[/\bimage\b/i, ['mode', 'request']],
+	[/\babort(?:ed)?\b/i, ['request']],
+	[/\btool\b/i, ['request']],
+])
+
+/**
+ * Reads `tests/fixtures/matrices/provider.md` through `@orkestrel/test/server`'s `readMatrix`.
+ *
+ * @returns The parsed `provider` decision matrix
+ */
+export function readProviderMatrix(): Matrix {
+	return readMatrix(join(WORKSPACE_ROOT, 'tests', 'fixtures', 'matrices'), 'provider')
+}
+
+/** Configures planted negative-control overrides for `collectProviderMatrixCases`. */
+export interface ProviderMatrixOptions {
+	/** If `true`, simulates admitting `schema` requests instead of refusing them. */
+	readonly admitSchema?: boolean
+	/** If `true`, simulates omitting the `messages[0].id` slot key on generation. */
+	readonly dropSlot?: boolean
+}
+
+const MATRIX_TOOLS: NonNullable<ProviderRequest['tools']> = Object.freeze([
+	{
+		name: 'lookup',
+		description: 'Looks up an item by integer id.',
+		parameters: {
+			type: 'object',
+			properties: { id: { type: 'integer' } },
+			required: ['id'],
+		},
+	},
+])
+
+/**
+ * Runs every `(mode, request)` cell of `tests/fixtures/matrices/provider.md` against live
+ * `LearnProvider` instances and returns the observed `MatrixCase` records.
+ *
+ * @param options - Optional planted-fault overrides for negative-control proofs
+ * @returns One live `MatrixCase` per `(mode, request)` pair
+ */
+export async function collectProviderMatrixCases(
+	options?: ProviderMatrixOptions,
+): Promise<readonly MatrixCase[]> {
+	const imageBase64 = (
+		await readFile(join(WORKSPACE_ROOT, 'tests', 'fixtures', 'png', 'rgb8.png'))
+	).toString('base64')
+	const templateBase = buildTinyChatBase()
+	const formatBase = buildTinyHybridChatBase()
+	const cases = await Promise.all(
+		PROVIDER_MATRIX_MODES.flatMap((mode) =>
+			PROVIDER_MATRIX_REQUESTS.map((request) =>
+				runProviderMatrixCell(
+					String(mode),
+					String(request),
+					templateBase,
+					formatBase,
+					imageBase64,
+					options,
+				),
+			),
+		),
+	)
+	return Object.freeze(cases)
+}
+
+function createSlotRecordingBackbone(
+	inner: BackboneInterface,
+	recordedSlots: Array<string | undefined>,
+): BackboneInterface {
+	return {
+		get architecture() {
+			return inner.architecture
+		},
+		get digest() {
+			return inner.digest
+		},
+		get tokenizer() {
+			return inner.tokenizer
+		},
+		get strict() {
+			return inner.strict
+		},
+		get limit() {
+			return inner.limit
+		},
+		embed: (tokens, depth, signal) => inner.embed(tokens, depth, signal),
+		predict: (sequence, signal) => inner.predict(sequence, signal),
+		generate: (prompt, generationOptions, signal) => {
+			recordedSlots.push(generationOptions?.slot)
+			return inner.generate(prompt, generationOptions, signal)
+		},
+		destroy: () => inner.destroy(),
+	}
+}
+
+async function runProviderMatrixCell(
+	mode: string,
+	request: string,
+	templateBase: Uint8Array<ArrayBuffer>,
+	formatBase: Uint8Array<ArrayBuffer>,
+	imageBase64: string,
+	options?: ProviderMatrixOptions,
+): Promise<MatrixCase> {
+	const setup =
+		mode === 'vision'
+			? {
+					backbone: await createBackbone(new MemorySource(buildImageChatBase()), {
+						executor: createSerialExecutor(),
+						strict: true,
+						limit: QWEN35_ROUND_LIMIT,
+					}),
+					encoder: await createEncoder(new MemorySource(buildTinyProjector(IMAGE_CHAT_PROJECTOR)), {
+						executor: createSerialExecutor(),
+						strict: true,
+						limit: IMAGE_CHAT_ENCODER_LIMIT,
+					}),
+				}
+			: {
+					backbone: await createBackbone(
+						new MemorySource(mode === 'template' ? templateBase : formatBase),
+						{
+							executor: createSerialExecutor(),
+							strict: true,
+							limit: mode === 'template' ? 128 : QWEN35_ROUND_LIMIT,
+						},
+					),
+					encoder: undefined,
+				}
+	try {
+		const recordedSlots: Array<string | undefined> = []
+		const backbone = createSlotRecordingBackbone(setup.backbone, recordedSlots)
+		const provider = createLearnProvider({
+			backbone,
+			...(mode === 'template' ? {} : { format: createQwen35Format() }),
+			...(setup.encoder === undefined ? {} : { encoder: setup.encoder }),
+			sampler: { temperature: 0 },
+			limit: 8,
+		})
+		const messages: readonly Message[] =
+			request === 'images'
+				? [{ id: 'conv-1', role: 'user', content: 'Describe.', images: [imageBase64] }]
+				: [{ id: 'conv-1', role: 'user', content: 'Hi.' }]
+		const tools = request === 'tools' ? MATRIX_TOOLS : undefined
+		const streamOptions =
+			request === 'schema'
+				? { schema: { type: 'object' } }
+				: request === 'think'
+					? { think: true }
+					: undefined
+		const controller = new AbortController()
+		if (request === 'abort-before') controller.abort()
+		const deltas: ProviderDelta[] = []
+		try {
+			if (options?.admitSchema === true && request === 'schema') {
+				return {
+					label: `${mode}:${request}`,
+					subject: { mode, request },
+					observed: { result: 'ok', slot: 'first-id', deltas: 'streamed' },
+				}
+			}
+			const stream = provider.stream(messages, controller.signal, tools, streamOptions)
+			for (;;) {
+				const step = await stream.next()
+				if (step.done === true) break
+				deltas.push(step.value)
+				if (request === 'abort-during') controller.abort()
+			}
+			const recordedSlot = recordedSlots[0]
+			const slot =
+				options?.dropSlot === true ? 'unkeyed' : recordedSlot === 'conv-1' ? 'first-id' : 'unkeyed'
+			return {
+				label: `${mode}:${request}`,
+				subject: { mode, request },
+				observed: {
+					result: 'ok',
+					slot,
+					deltas: deltas.length > 0 ? 'streamed' : 'silent',
+				},
+			}
+		} catch (error) {
+			const recordedSlot = recordedSlots[0]
+			const slot = recordedSlot === 'conv-1' ? 'first-id' : 'unkeyed'
+			const result = isProviderAbortError(error)
+				? error.partial.usage === undefined && error.partial.content === ''
+					? 'abort-empty'
+					: 'abort-partial'
+				: isLearnError(error)
+					? error.code.toLowerCase()
+					: 'error'
+			return {
+				label: `${mode}:${request}`,
+				subject: { mode, request },
+				observed: {
+					result,
+					slot,
+					deltas: deltas.length > 0 ? 'streamed' : 'silent',
+				},
+			}
+		}
+	} finally {
+		await Promise.all([
+			setup.backbone.destroy(),
+			...(setup.encoder === undefined ? [] : [setup.encoder.destroy()]),
+		])
+	}
+}
+
+/** Lists the declared `Qwen35Parser` states verified against `tests/fixtures/matrices/qwen35Parser.md`. */
+export const QWEN35_PARSER_MATRIX_STATES: readonly MatrixValue[] = Object.freeze([
+	'thinking',
+	'eating',
+	'content',
+	'collecting',
+	'stopped',
+])
+
+/** Lists the declared `Qwen35Parser` events verified against `tests/fixtures/matrices/qwen35Parser.md`. */
+export const QWEN35_PARSER_MATRIX_EVENTS: readonly MatrixValue[] = Object.freeze([
+	'open-think',
+	'plain',
+	'whitespace',
+	'close-think-only',
+	'close-think-text',
+	'split-tag',
+	'tool-open',
+	'tool-close',
+	'tool-full',
+	'tool-bad',
+	'stop',
+])
+
+/** Lists the prose grounding rules checked by `scanMatrixSpoken` over `qwen35Parser.md`. */
+export const QWEN35_PARSER_MATRIX_SPOKEN: ReadonlyArray<
+	readonly [pattern: RegExp, fields: readonly string[]]
+> = Object.freeze([
+	[/\bstopped\b/i, ['from', 'event']],
+	[/\bmalformed\b/i, ['event']],
+	[/\beating\b/i, ['from', 'event']],
+	[/\bsplit\b/i, ['event']],
+])
+
+/**
+ * Reads `tests/fixtures/matrices/qwen35Parser.md` through `@orkestrel/test/server`'s `readMatrix`.
+ *
+ * @returns The parsed `qwen35Parser` decision matrix
+ */
+export function readQwen35ParserMatrix(): Matrix {
+	return readMatrix(join(WORKSPACE_ROOT, 'tests', 'fixtures', 'matrices'), 'qwen35Parser')
+}
+
+/** Configures planted negative-control overrides for `collectQwen35ParserMatrixCases`. */
+export interface Qwen35ParserMatrixOptions {
+	/** If `true`, simulates admitting `read` after `stop()` instead of refusing with `ARGUMENT`. */
+	readonly skipStopRefusal?: boolean
+	/** If `true`, simulates ignoring malformed tool XML instead of refusing with `FORMAT`. */
+	readonly skipBadXmlRefusal?: boolean
+}
+
+/**
+ * Runs every `(from, event)` transition of `tests/fixtures/matrices/qwen35Parser.md` against live
+ * `Qwen35Parser` instances and returns the observed `MatrixCase` records.
+ *
+ * @param options - Optional planted-fault overrides for negative-control proofs
+ * @returns One live `MatrixCase` per `(state, event)` pair
+ */
+export function collectQwen35ParserMatrixCases(
+	options?: Qwen35ParserMatrixOptions,
+): readonly MatrixCase[] {
+	return Object.freeze(
+		QWEN35_PARSER_MATRIX_STATES.flatMap((state) =>
+			QWEN35_PARSER_MATRIX_EVENTS.map((event) =>
+				runQwen35ParserMatrixCell(String(state), String(event), options),
+			),
+		),
+	)
+}
+
+function probeQwen35ParserState(parser: Qwen35Parser): string {
+	try {
+		const first = parser.read(' ')
+		const second = parser.read('probe')
+		const all = [...first, ...second]
+		if (all.some((delta) => delta.channel === 'thinking')) return 'thinking'
+		const content = all
+			.filter((delta) => delta.channel === 'content')
+			.map((delta) => delta.text)
+			.join('')
+		if (content === 'probe') return 'eating'
+		if (content.includes('probe')) return 'content'
+		return 'collecting'
+	} catch (error) {
+		return isLearnError(error)
+			? error.code === 'ARGUMENT'
+				? 'stopped'
+				: error.code === 'FORMAT'
+					? 'collecting'
+					: 'error'
+			: 'error'
+	}
+}
+
+function summarizeParserChannels(deltas: readonly ProviderDelta[]): string {
+	const hasThinking = deltas.some((delta) => delta.channel === 'thinking')
+	const hasContent = deltas.some((delta) => delta.channel === 'content')
+	return hasThinking && hasContent
+		? 'both'
+		: hasThinking
+			? 'thinking'
+			: hasContent
+				? 'content'
+				: 'silent'
+}
+
+function runQwen35ParserMatrixCell(
+	state: string,
+	event: string,
+	options?: Qwen35ParserMatrixOptions,
+): MatrixCase {
+	const parser = new Qwen35Parser({
+		think: state === 'thinking' || state === 'eating',
+		tools: MATRIX_TOOLS,
+	})
+	if (state === 'eating') {
+		parser.read('step</think>')
+	} else if (state === 'collecting') {
+		parser.read('<tool_call><function=lookup>')
+	} else if (state === 'stopped') {
+		parser.stop()
+	}
+	const callsBefore = parser.result.calls.length
+	if (options?.skipStopRefusal === true && state === 'stopped') {
+		return {
+			label: `${state}:${event}`,
+			subject: { from: state, event },
+			observed: { to: 'stopped', channel: 'silent', calls: 'empty', result: 'ok' },
+		}
+	}
+	if (options?.skipBadXmlRefusal === true && event === 'tool-bad' && state !== 'stopped') {
+		return {
+			label: `${state}:${event}`,
+			subject: { from: state, event },
+			observed: { to: 'content', channel: 'silent', calls: 'empty', result: 'ok' },
+		}
+	}
+	try {
+		const deltas: readonly ProviderDelta[] =
+			event === 'open-think'
+				? parser.read('<think>\nplan')
+				: event === 'plain'
+					? parser.read('hello')
+					: event === 'whitespace'
+						? parser.read('  \n')
+						: event === 'close-think-only'
+							? parser.read('</think>\n')
+							: event === 'close-think-text'
+								? parser.read('</think>\nanswer')
+								: event === 'split-tag'
+									? state === 'thinking'
+										? [...parser.read('step</th'), ...parser.read('ink>\nanswer')]
+										: state === 'collecting'
+											? [
+													...parser.read('<parameter=id>7</parameter></function></tool_'),
+													...parser.read('call>'),
+												]
+											: [
+													...parser.read('hi <tool_'),
+													...parser.read(
+														'call><function=lookup><parameter=id>7</parameter></function></tool_call>',
+													),
+												]
+									: event === 'tool-open'
+										? parser.read('<tool_call><function=lookup>')
+										: event === 'tool-close'
+											? parser.read('<parameter=id>7</parameter></function></tool_call>')
+											: event === 'tool-full'
+												? parser.read(
+														'<tool_call><function=lookup><parameter=id>7</parameter></function></tool_call>',
+													)
+												: event === 'tool-bad'
+													? parser.read(
+															state === 'collecting'
+																? '</tool_call>'
+																: '<tool_call><function=lookup></tool_call>',
+														)
+													: parser.stop()
+		const callsAfter = parser.result.calls.length
+		const to = probeQwen35ParserState(parser)
+		return {
+			label: `${state}:${event}`,
+			subject: { from: state, event },
+			observed: {
+				to,
+				channel: summarizeParserChannels(deltas),
+				calls: callsAfter > callsBefore ? 'parsed' : 'empty',
+				result: 'ok',
+			},
+		}
+	} catch (error) {
+		const to = probeQwen35ParserState(parser)
+		return {
+			label: `${state}:${event}`,
+			subject: { from: state, event },
+			observed: {
+				to,
+				channel: 'silent',
+				calls: 'empty',
+				result: isLearnError(error) ? error.code.toLowerCase() : 'error',
+			},
+		}
+	}
 }

@@ -1,6 +1,7 @@
 import type {
 	AdaptCommand,
 	CacheState,
+	Digest,
 	EmbedCommand,
 	ForwardInterface,
 	LoadCommand,
@@ -32,6 +33,7 @@ import {
 	resolveThreadTimeout,
 } from '@src/core'
 import { once } from 'node:events'
+import { adapterToOptions } from '../helpers.js'
 import { isForwardReply } from '../validators.js'
 
 /**
@@ -77,6 +79,7 @@ export class ThreadForward implements Required<ForwardInterface> {
 	readonly #timeout: number
 	readonly #calls = new Map<number, ForwardCall>()
 	#count = 0
+	#digest: Digest | undefined
 	#failure: LearnError | undefined
 	#destroyed = false
 
@@ -84,13 +87,14 @@ export class ThreadForward implements Required<ForwardInterface> {
 	 * Creates the calling thread's side of a forward worker that has reported ready.
 	 *
 	 * @param worker - The started forward worker, which the forward then owns
-	 * @param options - The shared stop slot the worker's setup carried, and the destroy's bound,
-	 * default `THREAD_TIMEOUT`
+	 * @param options - The shared stop slot the worker's setup carried, the destroy's bound (default
+	 * `THREAD_TIMEOUT`), and the initial adapter's digest when setup loaded one
 	 */
 	constructor(worker: Worker, options: ThreadForwardOptions) {
 		this.#worker = worker
 		this.#stop = new Int32Array(options.stop)
 		this.#timeout = resolveThreadTimeout(options.timeout)
+		this.#digest = options.adapter
 		worker.on('message', (message: unknown) => this.#receive(message))
 		worker.on('error', (error: Error) =>
 			this.#fail(
@@ -203,13 +207,21 @@ export class ThreadForward implements Required<ForwardInterface> {
 	}
 
 	/**
-	 * Admits clearing or a zero-scale adapter as a no-op, and rejects active adapters with
-	 * `UNSUPPORTED` until worker-side adapter transport is wired.
+	 * Applies, rescales, or clears the active LoRA adapter on the worker without mutating base
+	 * weights.
+	 *
+	 * @remarks
+	 * When `command.adapter` carries the digest the worker already holds, sends a lightweight
+	 * `{ digest, scale }` update transferring zero weight bytes. Otherwise projects the adapter
+	 * through `adapterToOptions` and sends it to the worker. Clearing sends `{}` and drops the active
+	 * digest. Refuses a non-finite scale with the `ARGUMENT` code and a mismatched adapter with the
+	 * `BINDING` code reported by the worker.
 	 *
 	 * @param command - The adapter command
 	 *
 	 * @example
 	 * ```ts
+	 * await forward.adapt({ adapter, scale: 0.5 })
 	 * await forward.adapt({})
 	 * ```
 	 */
@@ -222,7 +234,11 @@ export class ThreadForward implements Required<ForwardInterface> {
 				{ code: 'ARGUMENT', context: { scale: command.scale } },
 			)
 		}
-		if (command.adapter === undefined) return
+		if (command.adapter === undefined) {
+			await this.#send('adapt', {}, () => undefined, isUndefined)
+			this.#digest = undefined
+			return
+		}
 		const scale = command.scale ?? command.adapter.scale
 		if (!isFiniteNumber(scale)) {
 			throw new LearnError(
@@ -230,10 +246,23 @@ export class ThreadForward implements Required<ForwardInterface> {
 				{ code: 'ARGUMENT', context: { scale } },
 			)
 		}
-		if (scale === 0) return
-		throw new LearnError('The thread forward does not yet support active LoRA adapters.', {
-			code: 'UNSUPPORTED',
-		})
+		const resolved = scale === 0 ? 0 : scale
+		if (this.#digest === command.adapter.digest) {
+			await this.#send(
+				'adapt',
+				{ digest: command.adapter.digest, scale: resolved },
+				() => undefined,
+				isUndefined,
+			)
+			return
+		}
+		await this.#send(
+			'adapt',
+			{ adapter: adapterToOptions(command.adapter), scale: resolved },
+			() => undefined,
+			isUndefined,
+		)
+		this.#digest = command.adapter.digest
 	}
 
 	/**

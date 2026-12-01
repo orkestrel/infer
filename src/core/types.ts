@@ -3124,8 +3124,8 @@ export type BackboneEventMap = {
  * a gate or a beta replaced by its sigmoid, `rotate` the rotary turn, `copy` a row copy, `attend`
  * the causal attention pass, `scale` the gated attention output, `add` the residual sum, `gate` the
  * SwiGLU gate, `convolve` a delta block's convolution, `unit` the unit-length query and key heads,
- * `decay` an alpha replaced by its decay, `recur` the gated delta rule, and `pool` the mean of the
- * final-normalized rows.
+ * `decay` an alpha replaced by its decay, `recur` the gated delta rule, `pool` the mean of the
+ * final-normalized rows, and `lora` a low-rank adapter projection and in-place accumulation.
  *
  * @example
  * ```ts
@@ -3133,6 +3133,40 @@ export type BackboneEventMap = {
  * ```
  */
 export type PassProgram = (typeof PASS_PROGRAMS)[number]
+
+/**
+ * Locates one LoRA adapter pair's aligned `down` and `up` weight matrices inside device buffer 2.
+ *
+ * @example
+ * ```ts
+ * const entry: PassAdapterPair = { down: 256, up: 1024 }
+ * ```
+ */
+export interface PassAdapterPair {
+	/** Holds the byte offset of the pair's `[rank, columns]` `down` matrix in buffer 2. */
+	readonly down: number
+	/** Holds the byte offset of the pair's `[rows, rank]` `up` matrix in buffer 2. */
+	readonly up: number
+}
+
+/**
+ * Locates the rank scratch region and every adapter pair's matrices inside device buffer 2, each
+ * aligned to the device's storage buffer offset alignment.
+ *
+ * @example
+ * ```ts
+ * const layout = computePassAdapterLayout(adapter, 128, 256)
+ * layout.scratch // 0
+ * ```
+ */
+export interface PassAdapterLayout {
+	/** Holds the byte offset of the `h` rank scratch region in buffer 2. */
+	readonly scratch: number
+	/** Holds each pair's aligned byte offsets in buffer 2, in `adapter.pairs` order. */
+	readonly pairs: readonly PassAdapterPair[]
+	/** Holds the total byte length of buffer 2. */
+	readonly length: number
+}
 
 /**
  * Locates one storage binding of a compute pass: a byte window of one device buffer.
@@ -3215,6 +3249,8 @@ export interface PassPlanInput {
 	readonly past: number
 	/** Holds the number of decoder blocks the forward runs. */
 	readonly depth: number
+	/** Holds an optional active LoRA adapter whose pairs run in device buffer 2. */
+	readonly adapter?: AdapterInterface
 }
 
 /**

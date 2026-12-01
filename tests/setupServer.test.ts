@@ -22,7 +22,10 @@ import {
 	buildForwardBases,
 	buildModuleAddress,
 	collectBackboneMatrixCases,
+	collectProviderMatrixCases,
+	collectQwen35ParserMatrixCases,
 	computeFirstFloor,
+	createRecordedThreadForward,
 	FIRST_BAND,
 	FIRST_FLOOR,
 	FORWARD_DRIVERS,
@@ -30,8 +33,16 @@ import {
 	loadThreadBackbone,
 	openForwardChannel,
 	passCheck,
+	PROVIDER_MATRIX_MODES,
+	PROVIDER_MATRIX_REQUESTS,
+	PROVIDER_MATRIX_SPOKEN,
+	QWEN35_PARSER_MATRIX_EVENTS,
+	QWEN35_PARSER_MATRIX_SPOKEN,
+	QWEN35_PARSER_MATRIX_STATES,
 	readBackboneMatrix,
 	readInstalledForward,
+	readProviderMatrix,
+	readQwen35ParserMatrix,
 	readWrittenWhileBlocked,
 	decodeLabelledRow,
 	digestFile,
@@ -398,6 +409,10 @@ describe('setup server thread forward helpers', () => {
 		const bound = await bindThreadForward({ host: { size: 2 } })(thread.options)
 		onTestFinished(() => bound.destroy())
 		expect(bound).toBeInstanceOf(ThreadForward)
+		const recordedForward = await createRecordedThreadForward(thread.options)
+		onTestFinished(() => recordedForward.forward.destroy())
+		expect(recordedForward.forward).toBeInstanceOf(ThreadForward)
+		expect(recordedForward.posted.count).toBe(1)
 	})
 
 	it('serves a forward worker on a channel whose replies it records', async () => {
@@ -462,5 +477,22 @@ describe('readBackboneMatrix', () => {
 		expect(BACKBONE_MATRIX_SPOKEN.length).toBeGreaterThan(0)
 		const cases = await collectBackboneMatrixCases()
 		expect(cases.length).toBe(BACKBONE_MATRIX_STATES.length * BACKBONE_MATRIX_EVENTS.length)
+	})
+})
+
+describe('readProviderMatrix and readQwen35ParserMatrix', () => {
+	it('reads the provider and qwen35Parser matrix fixtures and collects live cases', async () => {
+		const provider = readProviderMatrix()
+		expect(provider.scope).toBe('provider')
+		expect(PROVIDER_MATRIX_SPOKEN.length).toBeGreaterThan(0)
+		expect((await collectProviderMatrixCases()).length).toBe(
+			PROVIDER_MATRIX_MODES.length * PROVIDER_MATRIX_REQUESTS.length,
+		)
+		const parser = readQwen35ParserMatrix()
+		expect(parser.scope).toBe('qwen35Parser')
+		expect(QWEN35_PARSER_MATRIX_SPOKEN.length).toBeGreaterThan(0)
+		expect(collectQwen35ParserMatrixCases().length).toBe(
+			QWEN35_PARSER_MATRIX_STATES.length * QWEN35_PARSER_MATRIX_EVENTS.length,
+		)
 	})
 })

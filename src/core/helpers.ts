@@ -87,6 +87,8 @@ import type {
 	DeviceChoiceResult,
 	DeviceLimits,
 	DeviceRefusal,
+	PassAdapterLayout,
+	PassAdapterPair,
 	PassBinding,
 	PassDispatch,
 	PassPlan,
@@ -19276,13 +19278,186 @@ export function buildPassWeights(
 }
 
 /**
+ * Computes the aligned byte offsets of the rank scratch region and every LoRA adapter pair's `down`
+ * and `up` weight matrices inside device buffer 2.
+ *
+ * @remarks
+ * Places the `h` scratch region at byte 0 with room for `limit * maxRank` single-precision values,
+ * then places each pair's `down` (`[rank, columns]`) and `up` (`[rows, rank]`) matrices in
+ * `adapter.pairs` order, every region aligned to `alignment` bytes.
+ *
+ * @param adapter - The LoRA adapter whose pairs buffer 2 holds
+ * @param limit - The backbone's state limit in rows
+ * @param alignment - The device's storage buffer offset alignment in bytes
+ * @returns The frozen buffer 2 layout
+ *
+ * @example
+ * ```ts
+ * const layout = computePassAdapterLayout(adapter, 128, 256)
+ * layout.scratch // 0
+ * ```
+ */
+export function computePassAdapterLayout(
+	adapter: AdapterInterface,
+	limit: number,
+	alignment: number,
+): PassAdapterLayout {
+	const maxRank = Math.max(1, ...adapter.pairs.map((pair) => pair.rank))
+	const scratchBytes = alignOffset(Math.max(16, 4 * limit * maxRank), alignment)
+	const spans = adapter.pairs.map(
+		(pair) =>
+			[
+				alignOffset(pair.down.byteLength, alignment),
+				alignOffset(pair.up.byteLength, alignment),
+			] as const,
+	)
+	const pairs = spans.map(([downSpan], index): PassAdapterPair => {
+		const prior = spans
+			.slice(0, index)
+			.reduce((total, [downBytes, upBytes]) => total + downBytes + upBytes, scratchBytes)
+		return Object.freeze({ down: prior, up: prior + downSpan })
+	})
+	const length = spans.reduce(
+		(total, [downBytes, upBytes]) => total + downBytes + upBytes,
+		scratchBytes,
+	)
+	return Object.freeze({
+		scratch: 0,
+		pairs: Object.freeze(pairs),
+		length,
+	})
+}
+
+/**
+ * Packs a LoRA adapter's `down` and `up` single-precision weight matrices behind its zeroed rank
+ * scratch region for upload into device buffer 2.
+ *
+ * @param adapter - The LoRA adapter to pack
+ * @param limit - The backbone's state limit in rows
+ * @param limits - The device's limits whose `alignment` aligns every region
+ * @returns A fresh byte array whose length equals `computePassAdapterLayout(...).length`
+ *
+ * @example
+ * ```ts
+ * const bytes = buildPassAdapter(adapter, 128, limits)
+ * bytes.length === computePassAdapterLayout(adapter, 128, limits.alignment).length // true
+ * ```
+ */
+export function buildPassAdapter(
+	adapter: AdapterInterface,
+	limit: number,
+	limits: DeviceLimits,
+): Uint8Array<ArrayBuffer> {
+	const layout = computePassAdapterLayout(adapter, limit, limits.alignment)
+	const bytes = new Uint8Array(layout.length)
+	for (const [index, pair] of adapter.pairs.entries()) {
+		const offsets = layout.pairs[index]
+		if (offsets === undefined) continue
+		bytes.set(
+			new Uint8Array(pair.down.buffer, pair.down.byteOffset, pair.down.byteLength),
+			offsets.down,
+		)
+		bytes.set(new Uint8Array(pair.up.buffer, pair.up.byteOffset, pair.up.byteLength), offsets.up)
+	}
+	return bytes
+}
+
+/**
+ * Builds the `lora` project and accumulate passes for every pair of `adapter` matching a decoder
+ * layer and its projection slices.
+ *
+ * @remarks
+ * Emits no pass when `adapter` is undefined, `adapter.scale === 0`, or `count === 0`. For each
+ * matched pair with non-zero effective factor `scale * (alpha / rank)`, emits one `project`
+ * dispatch computing `h = x * A^T` into buffer 2 scratch followed by one `accumulate` dispatch
+ * adding `factor * (h * B^T)` into the slice of buffer 0 (`state`).
+ *
+ * @param limits - The device's limits
+ * @param state - The state's binding (buffer 0)
+ * @param adapter - Optional active LoRA adapter
+ * @param adapterLayout - Buffer 2 layout computed by `computePassAdapterLayout`
+ * @param layer - Zero-based decoder block index
+ * @param slices - Target stems paired with their `(input, output, stride)` element offsets in buffer 0
+ * @param count - Number of token rows in the pass
+ * @returns The LoRA passes, in dispatch order
+ *
+ * @example
+ * ```ts
+ * buildLoraPasses(limits, state, adapter, adapterLayout, 0, [['ffn_gate', 0, 16, 32]], 1)
+ * ```
+ */
+export function buildLoraPasses(
+	limits: DeviceLimits,
+	state: PassBinding,
+	adapter: AdapterInterface | undefined,
+	adapterLayout: PassAdapterLayout | undefined,
+	layer: number,
+	slices: ReadonlyArray<
+		readonly [target: AdapterTarget, input: number, output: number, stride: number]
+	>,
+	count: number,
+): readonly PassDispatch[] {
+	if (adapter === undefined || adapterLayout === undefined || adapter.scale === 0 || count === 0) {
+		return []
+	}
+	const binding: PassBinding = { buffer: 2, offset: 0, size: adapterLayout.length }
+	return slices.flatMap(([target, input, output, stride]): readonly PassDispatch[] => {
+		const index = adapter.pairs.findIndex(
+			(candidate) => candidate.layer === layer && candidate.target === target,
+		)
+		const pair = index === -1 ? undefined : adapter.pairs[index]
+		const offsets = index === -1 ? undefined : adapterLayout.pairs[index]
+		if (pair === undefined || offsets === undefined) return []
+		const factor = adapter.scale * (pair.alpha / pair.rank)
+		if (factor === 0) return []
+		return [
+			{
+				program: 'lora',
+				bindings: [state, binding],
+				groups: computePassGroups(count * pair.rank, limits),
+				parameters: [
+					0,
+					offsets.down / 4,
+					adapterLayout.scratch / 4,
+					input,
+					pair.columns,
+					pair.rows,
+					pair.columns,
+					pair.rank,
+					count,
+					0,
+				],
+			},
+			{
+				program: 'lora',
+				bindings: [state, binding],
+				groups: computePassGroups(Math.ceil((count * pair.rows) / PASS_WORKGROUP), limits),
+				parameters: [
+					1,
+					offsets.up / 4,
+					adapterLayout.scratch / 4,
+					output,
+					stride,
+					pair.rows,
+					pair.columns,
+					pair.rank,
+					count,
+					readFloatBits(factor),
+				],
+			},
+		]
+	})
+}
+
+/**
  * Picks the WGSL source and the entry point that run a pass.
  *
  * @remarks
  * A `multiply` pass runs its format's `MULTIPLY_SOURCES` entry, `decode` below `PASS_DECODE`
  * activation rows, its parameters' eighth member, and `tile` from there; an `embed` pass runs its
- * format's `EMBED_SOURCES` entry; every other pass runs its program's `PASS_SOURCES` entry. Every
- * entry but the multiply's is `main`. Thrown with the `ARGUMENT` code when a `multiply` or an
+ * format's `EMBED_SOURCES` entry; a `lora` pass runs `PASS_SOURCES.lora` with entry `project` when
+ * its first parameter is 0 and `accumulate` otherwise; every other pass runs its program's
+ * `PASS_SOURCES` entry with entry `main`. Thrown with the `ARGUMENT` code when a `multiply` or an
  * `embed` pass names no format.
  *
  * @param dispatch - The pass
@@ -19307,6 +19482,9 @@ export function resolvePassShader(
 		return program === 'multiply'
 			? [MULTIPLY_SOURCES[format], (parameters[7] ?? 0) < PASS_DECODE ? 'decode' : 'tile']
 			: [EMBED_SOURCES[format], 'main']
+	}
+	if (program === 'lora') {
+		return [PASS_SOURCES.lora, (parameters[0] ?? 0) === 0 ? 'project' : 'accumulate']
 	}
 	return [PASS_SOURCES[program], 'main']
 }
@@ -19358,6 +19536,12 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 	const attended = layout.activations + layout.attended
 	const gates = layout.activations + layout.gates
 	const table = computePassTable(input)
+	const activeAdapter =
+		input.adapter !== undefined && input.adapter.scale !== 0 ? input.adapter : undefined
+	const adapterLayout =
+		activeAdapter === undefined
+			? undefined
+			: computePassAdapterLayout(activeAdapter, limit, limits.alignment)
 	return [
 		buildNormalizePass(limits, state, block.attention - base, {
 			width: dimension,
@@ -19384,6 +19568,19 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 					},
 				},
 			),
+		),
+		...buildLoraPasses(
+			limits,
+			state,
+			activeAdapter,
+			adapterLayout,
+			layer,
+			[
+				['attn_q', normedRows, projected, projection],
+				['attn_k', normedRows, projected + keyed, projection],
+				['attn_v', normedRows, projected + keyed + span, projection],
+			],
+			count,
 		),
 		...(gated
 			? [
@@ -19473,6 +19670,15 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 				destination: { offset: normedRows, stride: dimension },
 			},
 		),
+		...buildLoraPasses(
+			limits,
+			state,
+			activeAdapter,
+			adapterLayout,
+			layer,
+			[['attn_output', attended, normedRows, dimension]],
+			count,
+		),
 		buildAddPass(limits, state, { base: residual, source: normedRows, length: count * dimension }),
 	]
 }
@@ -19523,6 +19729,12 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 	const betas = projected + channels + inner
 	const outputs = { offset: gatedRows + inner, stride: 2 * inner, pitch: head }
 	const cold = past === 0
+	const activeAdapter =
+		input.adapter !== undefined && input.adapter.scale !== 0 ? input.adapter : undefined
+	const adapterLayout =
+		activeAdapter === undefined
+			? undefined
+			: computePassAdapterLayout(activeAdapter, limit, limits.alignment)
 	return [
 		buildNormalizePass(limits, state, block.delta - base, {
 			width: dimension,
@@ -19549,6 +19761,20 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 					},
 				},
 			),
+		),
+		...buildLoraPasses(
+			limits,
+			state,
+			activeAdapter,
+			adapterLayout,
+			layer,
+			[
+				['attn_qkv', normedRows, projected, stride],
+				['attn_gate', normedRows, projected + channels, stride],
+				['ssm_beta', normedRows, projected + channels + inner, stride],
+				['ssm_alpha', normedRows, projected + channels + inner + values, stride],
+			],
+			count,
 		),
 		buildConvolvePass(limits, state, block.taps - base, {
 			rows: projected,
@@ -19615,6 +19841,15 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 				destination: { offset: normedRows, stride: dimension },
 			},
 		),
+		...buildLoraPasses(
+			limits,
+			state,
+			activeAdapter,
+			adapterLayout,
+			layer,
+			[['ssm_out', product, normedRows, dimension]],
+			count,
+		),
 		buildAddPass(limits, state, { base: residual, source: normedRows, length: count * dimension }),
 	]
 }
@@ -19650,6 +19885,12 @@ export function buildFeedPasses(input: PassPlanInput, layer: number): readonly P
 	const normedRows = layout.activations + layout.normed
 	const gatedRows = layout.activations + layout.gated
 	const product = layout.activations + layout.product
+	const activeAdapter =
+		input.adapter !== undefined && input.adapter.scale !== 0 ? input.adapter : undefined
+	const adapterLayout =
+		activeAdapter === undefined
+			? undefined
+			: computePassAdapterLayout(activeAdapter, limit, limits.alignment)
 	return [
 		buildNormalizePass(limits, state, block.feedforward - base, {
 			width: dimension,
@@ -19676,6 +19917,18 @@ export function buildFeedPasses(input: PassPlanInput, layer: number): readonly P
 				},
 			),
 		),
+		...buildLoraPasses(
+			limits,
+			state,
+			activeAdapter,
+			adapterLayout,
+			layer,
+			[
+				['ffn_gate', normedRows, gatedRows, 2 * width],
+				['ffn_up', normedRows, gatedRows + width, 2 * width],
+			],
+			count,
+		),
 		buildGatePass(limits, state, { source: gatedRows, destination: product, width, count }),
 		...buildMultiplyPasses(
 			limits,
@@ -19688,27 +19941,40 @@ export function buildFeedPasses(input: PassPlanInput, layer: number): readonly P
 				destination: { offset: normedRows, stride: dimension },
 			},
 		),
+		...buildLoraPasses(
+			limits,
+			state,
+			activeAdapter,
+			adapterLayout,
+			layer,
+			[['ffn_down', product, normedRows, dimension]],
+			count,
+		),
 		buildAddPass(limits, state, { base: residual, source: normedRows, length: count * dimension }),
 	]
 }
 
 /**
- * Plans one graphics forward's passes: its two device buffers, the embedding rows, and the first
- * `depth` blocks over `count` rows into cache rows `past` onward.
+ * Plans one graphics forward's passes: its two or three device buffers, the embedding rows, and the
+ * first `depth` blocks over `count` rows into cache rows `past` onward.
  *
  * @remarks
  * Buffer 0 holds the state, the kernel memory's bytes before its weights, which every pass binds
  * whole as its first binding; the forward writes each row's token id there, as a 32-bit unsigned
- * integer, from the normed rows' first element. Buffer 1 holds `buildPassWeights`' bytes. The passes
- * run the embedding rows, then each block's mixer, `buildAttentionPasses` or `buildDeltaPasses`, and
- * its `buildFeedPasses`, so the block's output stands in the residual rows, as the CPU's forward
- * leaves it. A readout's passes follow them. `spans` counts the embedding rows' passes, then each
- * block's, so `computePassSubmissions` can group the blocks. Thrown with the `ARGUMENT` code when
- * `count` is no positive integer, `past` no non-negative one, their sum past the limit, or `depth`
- * outside 0 to the blocks; and with the `DEVICE` code when a buffer passes the device's `buffer`
- * limit, the state passes its `binding` limit, or a pass's binding or workgroups pass theirs.
+ * integer, from the normed rows' first element. Buffer 1 holds `buildPassWeights`' bytes. When
+ * `input.adapter` is present with non-zero `scale`, buffer 2 holds the rank scratch region and
+ * aligned LoRA matrices laid out by `computePassAdapterLayout`. The passes run the embedding rows,
+ * then each block's mixer, `buildAttentionPasses` or `buildDeltaPasses`, and its `buildFeedPasses`,
+ * so the block's output stands in the residual rows, as the CPU's forward leaves it. A readout's
+ * passes follow them. `spans` counts the embedding rows' passes, then each block's (including any
+ * LoRA dispatches inside that block), so `computePassSubmissions` can group the blocks. Thrown with
+ * the `ARGUMENT` code when `count` is no positive integer, `past` no non-negative one, their sum
+ * past the limit, or `depth` outside 0 to the blocks; and with the `DEVICE` code when a buffer
+ * passes the device's `buffer` limit, a whole-buffer binding passes its `binding` limit, or a
+ * pass's binding or workgroups pass theirs.
  *
- * @param input - The shape, the weights, the limit, the device's limits, and the rows the forward runs
+ * @param input - The shape, the weights, the limit, the device's limits, optional active adapter,
+ * and the rows the forward runs
  * @returns The plan
  *
  * @example
@@ -19733,13 +19999,21 @@ export function planPasses(input: PassPlanInput): PassPlan {
 	}
 	const layout = computeMemoryLayout(architecture, limit)
 	const attention = weights.blocks.some((block) => block.mixer === 'attention')
+	const activeAdapter =
+		input.adapter !== undefined && input.adapter.scale !== 0 ? input.adapter : undefined
+	const adapterLayout =
+		activeAdapter === undefined
+			? undefined
+			: computePassAdapterLayout(activeAdapter, limit, limits.alignment)
 	const buffers = [
 		layout.weights,
 		computePassTable(input) + (attention ? 4 * limit * architecture.rotary : 0),
+		...(adapterLayout === undefined ? [] : [adapterLayout.length]),
 	]
-	if (buffers.some((bytes) => bytes > limits.buffer) || layout.weights > limits.binding) {
+	const widestBinding = Math.max(layout.weights, adapterLayout?.length ?? 0)
+	if (buffers.some((bytes) => bytes > limits.buffer) || widestBinding > limits.binding) {
 		throw new LearnError(
-			`A pass plan needs buffers of ${buffers.join(' and ')} bytes and a state binding of ${layout.weights}; the device admits ${limits.buffer} and ${limits.binding}.`,
+			`A pass plan needs buffers of ${buffers.join(' and ')} bytes and a binding of ${widestBinding}; the device admits ${limits.buffer} and ${limits.binding}.`,
 			{ code: 'DEVICE', context: { buffers, buffer: limits.buffer, binding: limits.binding } },
 		)
 	}

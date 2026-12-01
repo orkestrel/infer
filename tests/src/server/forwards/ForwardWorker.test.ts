@@ -2,6 +2,7 @@ import type { ForwardOptions } from '@src/core'
 import { isRecord } from '@orkestrel/contract'
 import { requireValue, waitForCondition } from '@orkestrel/test'
 import {
+	createAdapter,
 	createBackbone,
 	createKernelForward,
 	createSerialExecutor,
@@ -9,9 +10,9 @@ import {
 	isUnsharedFloat32Array,
 	MemorySource,
 } from '@src/core'
-import { createNodeThreadHost } from '@src/server'
+import { adapterToOptions, createNodeThreadHost } from '@src/server'
 import { describe, expect, it, onTestFinished } from 'vitest'
-import { matchesBits } from '../../../setup.js'
+import { buildTinyAdapterGGUF, matchesBits } from '../../../setup.js'
 import {
 	buildForwardBases,
 	loadRecordedBackbone,
@@ -107,5 +108,121 @@ describe('ForwardWorker', () => {
 			[{ id: 4, outcome: 'value' }],
 			[{ id: 5, outcome: 'fault', fault: { code: 'DESTROYED', message: expect.any(String) } }],
 		])
+	})
+
+	it('loads an initial adapter from setup, rescales by digest alone without weights, rejects unknown digests with BINDING, and clears to base bits', async () => {
+		const [, base, limit, layers] = requireValue(LLAMA, 'the Llama base')
+		const executor = createThreadExecutor(createNodeThreadHost({ size: 1 }))
+		const { backbone, options } = await loadRecordedBackbone(base, {
+			limit,
+			executor,
+			forward: async (settled: ForwardOptions) => createKernelForward({ ...settled, executor }),
+		})
+		onTestFinished(() => backbone.destroy())
+		const adapter = await createAdapter(
+			new MemorySource(
+				buildTinyAdapterGGUF(
+					options.context.architecture,
+					[
+						[0, 'attn_q'],
+						[1, 'ffn_gate'],
+					],
+					{ seed: 19 },
+				),
+			),
+		)
+		const lone = await createBackbone(new MemorySource(base), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit,
+			adapter,
+		})
+		onTestFinished(() => lone.destroy())
+		const channel = openForwardChannel()
+		onTestFinished(() => channel.close())
+		channel.port.postMessage({
+			...options,
+			host: { size: 1 },
+			stop: channel.stop.buffer,
+			adapter: adapterToOptions(adapter),
+		})
+		await waitForCondition('the worker reports ready', () => channel.replies.count === 1)
+		expect(channel.replies.calls[0]).toStrictEqual([{ ready: true }])
+		channel.port.postMessage({ id: 1, command: 'predict', input: { sequence: TWO, past: 0 } })
+		await waitForCondition(
+			'initial adapted predict finishes',
+			() => channel.replies.count === layers + 1,
+		)
+		const initialAnswer = channel.replies.calls.at(-1)?.[0]
+		const expectedInitial = await lone.predict(TWO)
+		expect(
+			isRecord(initialAnswer) &&
+				isUnsharedFloat32Array(initialAnswer['value']) &&
+				matchesBits(initialAnswer['value'], expectedInitial),
+		).toBe(true)
+
+		// Rescale using digest + scale only (zero weight bytes on the wire).
+		const beforeRescale = channel.replies.count
+		channel.port.postMessage({
+			id: 2,
+			command: 'adapt',
+			input: { digest: adapter.digest, scale: 0.5 },
+		})
+		await waitForCondition(
+			'rescale adapt finishes',
+			() => channel.replies.count === beforeRescale + 1,
+		)
+		expect(channel.replies.calls.at(-1)).toStrictEqual([{ id: 2, outcome: 'value' }])
+		await requireValue(lone.adapt, 'lone adapt').call(lone, adapter, { scale: 0.5 })
+		const beforeHalf = channel.replies.count
+		channel.port.postMessage({ id: 3, command: 'predict', input: { sequence: TWO, past: 0 } })
+		await waitForCondition(
+			'rescaled predict finishes',
+			() => channel.replies.count === beforeHalf + layers,
+		)
+		const halfAnswer = channel.replies.calls.at(-1)?.[0]
+		const expectedHalf = await lone.predict(TWO)
+		expect(
+			isRecord(halfAnswer) &&
+				isUnsharedFloat32Array(halfAnswer['value']) &&
+				matchesBits(halfAnswer['value'], expectedHalf),
+		).toBe(true)
+		expect(matchesBits(expectedInitial, expectedHalf)).toBe(false)
+
+		// Unknown digest fails closed with BINDING.
+		const beforeBad = channel.replies.count
+		channel.port.postMessage({
+			id: 4,
+			command: 'adapt',
+			input: { digest: 'f'.repeat(64), scale: 1 },
+		})
+		await waitForCondition('mismatched digest fails', () => channel.replies.count === beforeBad + 1)
+		expect(channel.replies.calls.at(-1)?.[0]).toMatchObject({
+			id: 4,
+			outcome: 'fault',
+			fault: { code: 'BINDING' },
+		})
+
+		// Clear returns to exact base bits.
+		const beforeClear = channel.replies.count
+		channel.port.postMessage({ id: 5, command: 'adapt', input: {} })
+		await waitForCondition('clear adapt finishes', () => channel.replies.count === beforeClear + 1)
+		await requireValue(lone.adapt, 'lone adapt').call(lone, undefined)
+		const beforeBase = channel.replies.count
+		channel.port.postMessage({ id: 6, command: 'predict', input: { sequence: TWO, past: 0 } })
+		await waitForCondition(
+			'cleared predict finishes',
+			() => channel.replies.count === beforeBase + layers,
+		)
+		const clearedAnswer = channel.replies.calls.at(-1)?.[0]
+		expect(
+			isRecord(clearedAnswer) &&
+				isUnsharedFloat32Array(clearedAnswer['value']) &&
+				matchesBits(clearedAnswer['value'], await lone.predict(TWO)),
+		).toBe(true)
+
+		const beforeDestroy = channel.replies.count
+		channel.port.postMessage({ id: 7, command: 'destroy', input: {} })
+		await waitForCondition('destroy finishes', () => channel.replies.count === beforeDestroy + 1)
 	})
 })

@@ -6,8 +6,10 @@ import type {
 	RangeHandlerOptions,
 	ThreadForwardInput,
 } from './types.js'
+import { isFiniteNumber } from '@orkestrel/contract'
 import {
 	buildSourceError,
+	checkAdapterBinding,
 	checkSignal,
 	checkSourcePiece,
 	checkThreadReply,
@@ -16,6 +18,7 @@ import {
 	PIECE_LIMIT,
 	quoteFaultText,
 	raceThreadStart,
+	renderNumber,
 	resolveThreadTimeout,
 } from '@src/core'
 import { once } from 'node:events'
@@ -25,6 +28,7 @@ import { FORWARD_BOOTSTRAP } from './constants.js'
 import { ForwardWorker } from './forwards/ForwardWorker.js'
 import { ThreadForward } from './forwards/ThreadForward.js'
 import { serveRange } from './handlers.js'
+import { adapterToOptions } from './helpers.js'
 import { NodeThreadHost } from './hosts/NodeThreadHost.js'
 import { FileSource } from './sources/FileSource.js'
 
@@ -149,12 +153,21 @@ export async function createThreadForward(
 	input: ThreadForwardInput,
 	signal?: AbortSignal,
 ): Promise<ForwardInterface> {
-	const { context, weights, host = {}, address = import.meta.url } = input
+	const { context, weights, adapter, host = {}, address = import.meta.url } = input
 	if (!(context.memory.buffer instanceof SharedArrayBuffer)) {
 		throw new LearnError(
 			'A thread forward runs over a shared memory, and the context memory is not shared; load the backbone on a thread executor, such as createThreadExecutor(createNodeThreadHost({ size: 1 })).',
 			{ code: 'ARGUMENT' },
 		)
+	}
+	if (adapter !== undefined) {
+		if (!isFiniteNumber(adapter.scale)) {
+			throw new LearnError(
+				`A thread forward adapter needs a finite scale; it received ${renderNumber(adapter.scale)}.`,
+				{ code: 'ARGUMENT', context: { scale: adapter.scale } },
+			)
+		}
+		checkAdapterBinding(adapter, context.architecture)
 	}
 	const timeout = resolveThreadTimeout(input.timeout)
 	const deadline = createThreadDeadline(timeout, signal)
@@ -163,7 +176,13 @@ export async function createThreadForward(
 		eval: true,
 		workerData: { address: String(address) },
 	})
-	const setup: ForwardSetup = { context, weights, host, stop }
+	const setup: ForwardSetup = {
+		context,
+		weights,
+		host,
+		stop,
+		...(adapter === undefined ? {} : { adapter: adapterToOptions(adapter) }),
+	}
 	worker.postMessage(setup)
 	await raceThreadStart(
 		async (scope) => {
@@ -182,7 +201,11 @@ export async function createThreadForward(
 		deadline,
 		signal,
 	)
-	return new ThreadForward(worker, { stop, timeout })
+	return new ThreadForward(worker, {
+		stop,
+		timeout,
+		...(adapter === undefined ? {} : { adapter: adapter.digest }),
+	})
 }
 
 /**

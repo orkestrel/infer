@@ -29,7 +29,16 @@ import { readDevice, WebThreadHost } from '@src/browser'
 import { createAgent, createRelayProvider, isProviderError } from '@orkestrel/agent'
 import { describe, expect, it } from 'vitest'
 import { commands } from 'vitest/browser'
-import { answerOnPage, readServedBytes, readServedCount } from '../../setupBrowser.js'
+import {
+	answerOnPage,
+	BROWSER_ROUTING_MATRIX_CACHES,
+	BROWSER_ROUTING_MATRIX_DEVICES,
+	BROWSER_ROUTING_MATRIX_SPOKEN,
+	collectBrowserRoutingMatrixCases,
+	readBrowserRoutingMatrix,
+	readServedBytes,
+	readServedCount,
+} from '../../setupBrowser.js'
 import {
 	collectDrafterGeneration,
 	computeDrafterGenerations,
@@ -98,7 +107,19 @@ import {
 	JPEG_CHAT_REPLY,
 } from '../../setup.js'
 import { decodeBase64, encodeHex } from '@orkestrel/codec'
-import { captureError, createRecorder, requireValue } from '@orkestrel/test'
+import {
+	captureError,
+	createRecorder,
+	filterMatrixDistinct,
+	renderMatrixFindings,
+	requireValue,
+	scanMatrix,
+	scanMatrixCases,
+	scanMatrixIdle,
+	scanMatrixSilent,
+	scanMatrixSpoken,
+	scanMatrixUnlisted,
+} from '@orkestrel/test'
 import manifest from '../../fixtures/png/manifest.json' with { type: 'json' }
 import jpegManifest from '../../fixtures/jpeg/manifest.json' with { type: 'json' }
 import { seededRandom } from '@orkestrel/contract'
@@ -771,5 +792,57 @@ describe('verify()', () => {
 				createThreadExecutor(new WebThreadHost({ size: 3 })),
 			),
 		).toBe(ROUND_DIGEST)
+	})
+})
+
+describe('browserRouting decision matrix, in Chromium', () => {
+	it('verifies structure, catalogs, prose grounding, and every live chooseDevice and CachedSource case with zero findings', async () => {
+		const matrix = readBrowserRoutingMatrix()
+		expect(renderMatrixFindings(scanMatrix(matrix))).toBe('')
+		expect(
+			renderMatrixFindings(scanMatrixUnlisted(matrix, 'device', BROWSER_ROUTING_MATRIX_DEVICES)),
+		).toBe('')
+		expect(
+			renderMatrixFindings(scanMatrixUnlisted(matrix, 'cache', BROWSER_ROUTING_MATRIX_CACHES)),
+		).toBe('')
+		expect(renderMatrixFindings(scanMatrixSpoken(matrix, BROWSER_ROUTING_MATRIX_SPOKEN))).toBe('')
+		const cases = filterMatrixDistinct(await collectBrowserRoutingMatrixCases())
+		const subjects = cases.map((entry) => entry.subject)
+		expect(cases).toHaveLength(
+			BROWSER_ROUTING_MATRIX_DEVICES.length * BROWSER_ROUTING_MATRIX_CACHES.length,
+		)
+		expect(renderMatrixFindings(scanMatrixCases(matrix, cases))).toBe('')
+		expect(renderMatrixFindings(scanMatrixSilent(matrix, subjects, 'route'))).toBe('')
+		expect(renderMatrixFindings(scanMatrixSilent(matrix, subjects, 'refusal'))).toBe('')
+		expect(renderMatrixFindings(scanMatrixSilent(matrix, subjects, 'upstream'))).toBe('')
+		expect(renderMatrixFindings(scanMatrixSilent(matrix, subjects, 'result'))).toBe('')
+		expect(renderMatrixFindings(scanMatrixIdle(matrix, subjects))).toBe('')
+	})
+
+	it('catches planted routing, corruption, and matrix defects in negative controls', async () => {
+		const matrix = readBrowserRoutingMatrix()
+		expect(
+			scanMatrixCases(matrix, await collectBrowserRoutingMatrixCases({ ignoreDeviceRefusal: true }))
+				.length,
+		).toBeGreaterThan(0)
+		expect(
+			scanMatrixCases(matrix, await collectBrowserRoutingMatrixCases({ skipCorruptCheck: true }))
+				.length,
+		).toBeGreaterThan(0)
+		const firstRow = requireValue(matrix.rows[0], 'first browserRouting row')
+		const conflicting = {
+			...matrix,
+			rows: [
+				...matrix.rows,
+				{
+					...firstRow,
+					id: 'browserRouting-999',
+					outcomes: firstRow.outcomes.map((outcome) =>
+						outcome.key === 'route' ? { ...outcome, value: 'local' } : outcome,
+					),
+				},
+			],
+		}
+		expect(scanMatrix(conflicting).length).toBeGreaterThan(0)
 	})
 })

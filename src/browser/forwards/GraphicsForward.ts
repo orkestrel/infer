@@ -1,6 +1,8 @@
 import type {
 	AdaptCommand,
+	AdapterInterface,
 	DeviceLimits,
+	Digest,
 	EmbedCommand,
 	ExecutorContext,
 	ForwardInterface,
@@ -16,11 +18,14 @@ import { isFiniteNumber } from '@orkestrel/contract'
 import {
 	buildMultiplyPasses,
 	buildNormalizePass,
+	buildPassAdapter,
 	buildPassWeights,
 	buildPoolPass,
+	checkAdapterBinding,
 	checkCount,
 	checkDestroyed,
 	computeMemoryLayout,
+	computePassAdapterLayout,
 	computePassSubmissions,
 	computeRowPasses,
 	LearnError,
@@ -92,24 +97,31 @@ export class GraphicsForward implements ForwardInterface {
 	readonly #layout: MemoryLayout
 	readonly #buffers: readonly [state: GPUBuffer, weights: GPUBuffer]
 	readonly #pipelines = new Map<string, Promise<GPUComputePipeline>>()
+	#adapter: AdapterInterface | undefined
+	#adapterBuffer: GPUBuffer | undefined
+	#adapterDigest: Digest | undefined
 	#destroyed = false
 
 	/**
-	 * Creates the graphics half of the forward seam over a device, and writes the base's weights to it.
+	 * Creates the graphics half of the forward seam over a device, and writes the base's weights
+	 * (and optional initial LoRA adapter weights) to it.
 	 *
 	 * @remarks
-	 * Thrown with the `ARGUMENT` code for a `chunk` or a `taper` that is no positive integer, and with
-	 * the `DEVICE` code when the device's limits cannot hold the plan's buffers or its state binding.
+	 * Thrown with the `ARGUMENT` code for a `chunk` or a `taper` that is no positive integer or an
+	 * adapter with a non-finite scale, with the `BINDING` code when an initial adapter does not fit
+	 * the architecture, and with the `DEVICE` code when the device's limits cannot hold the plan's
+	 * buffers or bindings.
 	 *
 	 * @param device - The device the forward runs on, which the forward then owns
-	 * @param options - The context whose memory holds the base's weights, where they sit in it, the
-	 * most rows one pass runs, and the row at which a pass runs half of them. Default chunk:
-	 * `FORWARD_CHUNK`; default taper: `FORWARD_TAPER`
+	 * @param options - The context whose memory holds the base's weights, where they sit in it,
+	 * optional initial LoRA adapter, the most rows one pass runs, and the row at which a pass runs
+	 * half of them. Default chunk: `FORWARD_CHUNK`; default taper: `FORWARD_TAPER`
 	 */
 	constructor(device: GPUDevice, options: GraphicsForwardOptions) {
 		const { context, weights, adapter, chunk = FORWARD_CHUNK, taper = FORWARD_TAPER } = options
 		checkCount(chunk, 'A graphics forward', 'chunk')
 		checkCount(taper, 'A graphics forward', 'taper')
+		const limits = readDeviceLimits(device.limits)
 		if (adapter !== undefined) {
 			if (!isFiniteNumber(adapter.scale)) {
 				throw new LearnError(
@@ -117,24 +129,43 @@ export class GraphicsForward implements ForwardInterface {
 					{ code: 'ARGUMENT', context: { scale: adapter.scale } },
 				)
 			}
-			if (adapter.scale !== 0) {
-				throw new LearnError('The graphics forward does not yet support active LoRA adapters.', {
-					code: 'UNSUPPORTED',
-				})
-			}
+			checkAdapterBinding(adapter, context.architecture)
+		}
+		const adapterLength =
+			adapter === undefined
+				? undefined
+				: computePassAdapterLayout(adapter, context.limit, limits.alignment).length
+		if (
+			adapterLength !== undefined &&
+			(adapterLength > limits.buffer || adapterLength > limits.binding)
+		) {
+			throw new LearnError(
+				`A graphics forward adapter buffer of ${adapterLength} bytes passes the device's limits of ${limits.buffer} and ${limits.binding}.`,
+				{
+					code: 'DEVICE',
+					context: { bytes: adapterLength, buffer: limits.buffer, binding: limits.binding },
+				},
+			)
 		}
 		this.#device = device
 		this.#context = context
 		this.#weights = weights
 		this.#chunk = chunk
 		this.#taper = taper
-		this.#limits = readDeviceLimits(device.limits)
+		this.#limits = limits
 		this.#layout = computeMemoryLayout(context.architecture, context.limit)
 		const input = this.#input(1, 0, 0)
 		const [state = 0, stored = 0] = planPasses(input).buffers
 		const bytes = buildPassWeights(new Uint8Array(context.memory.buffer), input)
 		this.#buffers = [createPassBuffer(device, state), createPassBuffer(device, stored)]
 		device.queue.writeBuffer(this.#buffers[1], 0, bytes)
+		if (adapter !== undefined && adapterLength !== undefined) {
+			const adapterBuffer = createPassBuffer(device, adapterLength)
+			device.queue.writeBuffer(adapterBuffer, 0, buildPassAdapter(adapter, context.limit, limits))
+			this.#adapter = adapter
+			this.#adapterBuffer = adapterBuffer
+			this.#adapterDigest = adapter.digest
+		}
 	}
 
 	/**
@@ -224,13 +255,21 @@ export class GraphicsForward implements ForwardInterface {
 	}
 
 	/**
-	 * Admits clearing or a zero-scale adapter as a no-op, and rejects active adapters with
-	 * `UNSUPPORTED` until device-side adapter passes are wired.
+	 * Attaches, swaps, rescales, or clears the active LoRA adapter in device buffer 2 without
+	 * mutating buffer 0 (`state`) or buffer 1 (`weights`).
+	 *
+	 * @remarks
+	 * When `command.adapter` matches the active adapter's digest, updates the scale with zero GPU
+	 * buffer allocation or weight re-upload. Clearing (`command.adapter === undefined`) destroys
+	 * device buffer 2. Refuses a non-finite scale with the `ARGUMENT` code, a mismatched adapter
+	 * with the `BINDING` code, and an adapter buffer that exceeds device limits or fails upload with
+	 * the `DEVICE` code without disturbing the previously active adapter.
 	 *
 	 * @param command - The adapter command
 	 *
 	 * @example
 	 * ```ts
+	 * await forward.adapt({ adapter, scale: 0.5 })
 	 * await forward.adapt({})
 	 * ```
 	 */
@@ -242,7 +281,13 @@ export class GraphicsForward implements ForwardInterface {
 				{ code: 'ARGUMENT', context: { scale: command.scale } },
 			)
 		}
-		if (command.adapter === undefined) return
+		if (command.adapter === undefined) {
+			this.#adapterBuffer?.destroy()
+			this.#adapterBuffer = undefined
+			this.#adapterDigest = undefined
+			this.#adapter = undefined
+			return
+		}
 		const scale = command.scale ?? command.adapter.scale
 		if (!isFiniteNumber(scale)) {
 			throw new LearnError(
@@ -250,16 +295,62 @@ export class GraphicsForward implements ForwardInterface {
 				{ code: 'ARGUMENT', context: { scale } },
 			)
 		}
-		if (scale === 0) return
-		throw new LearnError('The graphics forward does not yet support active LoRA adapters.', {
-			code: 'UNSUPPORTED',
-		})
+		const resolved = scale === 0 ? 0 : scale
+		checkAdapterBinding(command.adapter, this.#context.architecture)
+		const nextAdapter =
+			resolved === command.adapter.scale ? command.adapter : command.adapter.scaled(resolved)
+		if (this.#adapterDigest === command.adapter.digest && this.#adapterBuffer !== undefined) {
+			this.#adapter = nextAdapter
+			return
+		}
+		const { length } = computePassAdapterLayout(
+			nextAdapter,
+			this.#context.limit,
+			this.#limits.alignment,
+		)
+		if (length > this.#limits.buffer || length > this.#limits.binding) {
+			throw new LearnError(
+				`A graphics forward adapter buffer of ${length} bytes passes the device's limits of ${this.#limits.buffer} and ${this.#limits.binding}.`,
+				{
+					code: 'DEVICE',
+					context: { bytes: length, buffer: this.#limits.buffer, binding: this.#limits.binding },
+				},
+			)
+		}
+		const device = this.#device
+		device.pushErrorScope('out-of-memory')
+		device.pushErrorScope('validation')
+		const buffer = createPassBuffer(device, length)
+		device.queue.writeBuffer(
+			buffer,
+			0,
+			buildPassAdapter(nextAdapter, this.#context.limit, this.#limits),
+		)
+		await device.queue.onSubmittedWorkDone()
+		const invalid = await device.popErrorScope()
+		const exhausted = await device.popErrorScope()
+		const error = invalid ?? exhausted
+		if (error !== null) {
+			buffer.destroy()
+			throw new LearnError(`The graphics device refused the adapter weights: ${error.message}`, {
+				code: 'DEVICE',
+				cause: error,
+			})
+		}
+		this.#adapterBuffer?.destroy()
+		this.#adapterBuffer = buffer
+		this.#adapterDigest = nextAdapter.digest
+		this.#adapter = nextAdapter
 	}
 
-	/** Destroys both device buffers and the device, so every later command rejects; a second call does nothing. */
+	/** Destroys all device buffers and the device, so every later command rejects; a second call does nothing. */
 	async destroy(): Promise<void> {
 		if (this.#destroyed) return
 		this.#destroyed = true
+		this.#adapterBuffer?.destroy()
+		this.#adapterBuffer = undefined
+		this.#adapterDigest = undefined
+		this.#adapter = undefined
 		for (const buffer of this.#buffers) buffer.destroy()
 		this.#device.destroy()
 	}
@@ -275,6 +366,7 @@ export class GraphicsForward implements ForwardInterface {
 			count,
 			past,
 			depth,
+			...(this.#adapter === undefined ? {} : { adapter: this.#adapter }),
 		}
 	}
 
@@ -406,6 +498,8 @@ export class GraphicsForward implements ForwardInterface {
 	): Promise<void> {
 		const device = this.#device
 		const [state] = this.#buffers
+		const buffers =
+			this.#adapterBuffer === undefined ? this.#buffers : [...this.#buffers, this.#adapterBuffer]
 		const { activations, normed } = this.#layout
 		const last = runs.length - 1
 		for (const [index, { ids, passes, counts, uniform, stride }] of runs.entries()) {
@@ -423,7 +517,7 @@ export class GraphicsForward implements ForwardInterface {
 				const encoder = device.createCommandEncoder()
 				const compute = encoder.beginComputePass()
 				for (const [slot, [pass, pipeline]] of passes.slice(start, start + size).entries()) {
-					encodePass(device, compute, this.#buffers, pass, pipeline, {
+					encodePass(device, compute, buffers, pass, pipeline, {
 						buffer: uniform,
 						offset: (start + slot) * stride,
 						size: stride,

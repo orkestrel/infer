@@ -18,11 +18,16 @@ import {
 	TINY_HYBRID_LIMIT,
 } from './setup.js'
 import {
+	BROWSER_ROUTING_MATRIX_CACHES,
+	BROWSER_ROUTING_MATRIX_DEVICES,
+	BROWSER_ROUTING_MATRIX_SPOKEN,
 	buildEmbedForwardCase,
 	buildPredictForwardCase,
+	collectBrowserRoutingMatrixCases,
 	FORWARD_CASES,
 	FORWARD_PREDICT_CASES,
 	openPassDevice,
+	readBrowserRoutingMatrix,
 	readPageAdapter,
 	readPageAgreement,
 	readPageGeneration,
@@ -151,7 +156,12 @@ describe('recordDevice', () => {
 		expect(await device.popErrorScope()).toBeNull()
 		await buffer.mapAsync(PASS_USAGE.map)
 		expect(Array.from(new Uint32Array(buffer.getMappedRange()))).toStrictEqual([7, 8, 9, 10])
-		expect([record.submits.count, record.pushes.count, record.pops.count]).toStrictEqual([1, 1, 1])
+		expect([
+			record.submits.count,
+			record.writes.count,
+			record.pushes.count,
+			record.pops.count,
+		]).toStrictEqual([1, 1, 1, 1])
 		expect(record.pushes.calls).toStrictEqual([['validation']])
 		expect(record.buffers.calls[0]?.[0]).toBe(buffer)
 	})
@@ -315,5 +325,17 @@ describe('buildPredictForwardCase', () => {
 				5,
 			),
 		).rejects.toThrow('quantized: the embedding is Q8_0, not F32')
+	})
+})
+
+describe('readBrowserRoutingMatrix', () => {
+	it('parses the browserRouting matrix fixture from its raw import and collects live IndexedDB cases', async () => {
+		const matrix = readBrowserRoutingMatrix()
+		expect(matrix.scope).toBe('browserRouting')
+		expect(BROWSER_ROUTING_MATRIX_SPOKEN.length).toBeGreaterThan(0)
+		const cases = await collectBrowserRoutingMatrixCases()
+		expect(cases).toHaveLength(
+			BROWSER_ROUTING_MATRIX_DEVICES.length * BROWSER_ROUTING_MATRIX_CACHES.length,
+		)
 	})
 })

@@ -12,6 +12,7 @@ import {
 	holds,
 	instanceOf,
 	isBoolean,
+	isFiniteNumber,
 	isFloat32Array,
 	isNumber,
 	isRecord,
@@ -25,6 +26,7 @@ import {
 import {
 	ARCHITECTURE_FAMILIES,
 	GGUF_FORMATS,
+	isAdapterOptions,
 	isCacheState,
 	isDeltaState,
 	isUnsharedFloat32Array,
@@ -32,6 +34,7 @@ import {
 	isPrefillResult,
 	isRoundResult,
 	LEARN_ERROR_CODES,
+	SHA256_PATTERN,
 } from '@src/core'
 
 /**
@@ -207,11 +210,12 @@ export function isForwardSequence(value: unknown): value is readonly SequenceEnt
 
 /**
  * Checks whether a value is a forward worker's setup: exactly its `context`, an executor context
- * over a shared memory, its `weights`, a weight layout, its `host` options, and its `stop`, a
- * `SharedArrayBuffer` of at least one 32-bit slot.
+ * over a shared memory, its `weights`, a weight layout, its `host` options, its `stop`, a
+ * `SharedArrayBuffer` of at least one 32-bit slot, and an optional `adapter` descriptor.
  *
  * @remarks
- * `host` holds at most its `size` and `timeout`, each a number.
+ * `host` holds at most its `size` and `timeout`, each a number, and `adapter`, when present, passes
+ * `isAdapterOptions`.
  *
  * @param value - The value to inspect
  * @returns True if the value is a record of exactly those members; false otherwise
@@ -225,12 +229,16 @@ export function isForwardSequence(value: unknown): value is readonly SequenceEnt
 export function isForwardSetup(value: unknown): value is ForwardSetup {
 	return holds(
 		() =>
-			recordOf({
-				context: isExecutorContext,
-				weights: isWeightLayout,
-				host: recordOf({ size: isNumber, timeout: isNumber }, true),
-				stop: isSharedArrayBuffer,
-			})(value) &&
+			recordOf(
+				{
+					context: isExecutorContext,
+					weights: isWeightLayout,
+					host: recordOf({ size: isNumber, timeout: isNumber }, true),
+					stop: isSharedArrayBuffer,
+					adapter: isAdapterOptions,
+				},
+				['adapter'],
+			)(value) &&
 			value.stop.byteLength >= Int32Array.BYTES_PER_ELEMENT &&
 			isSharedArrayBuffer(value.context.memory.buffer),
 	)
@@ -244,8 +252,9 @@ export function isForwardSetup(value: unknown): value is ForwardSetup {
  * Each input holds exactly its command's members: `embed` its `tokens`, a list of numbers, and
  * `depth`; `predict` and `prefill` their `sequence`, as `isForwardSequence` reads it, and `past`;
  * `verify` those and `count`; `restore` its `state`, a delta state, and `count`; `save` its `rows`;
- * `load` its `state`, a cache copy; `shift` its `keep`, `discard`, and `rows`; and `destroy` none.
- * Every count is a number.
+ * `load` its `state`, a cache copy; `shift` its `keep`, `discard`, and `rows`; `adapt` an empty
+ * record, `{ digest, scale }`, or `{ adapter, scale? }`; and `destroy` none. Every count is a
+ * number.
  *
  * @param value - The value to inspect
  * @returns True if the value is a record of exactly those members; false otherwise
@@ -292,6 +301,19 @@ export function isForwardRequest(value: unknown): value is ForwardRequest {
 			id: isPositiveInteger,
 			command: literalOf('shift'),
 			input: recordOf({ keep: isNumber, discard: isNumber, rows: isNumber }),
+		}),
+		recordOf({
+			id: isPositiveInteger,
+			command: literalOf('adapt'),
+			input: unionOf(
+				recordOf({}),
+				recordOf({
+					digest: (candidate): candidate is string =>
+						isString(candidate) && SHA256_PATTERN.test(candidate),
+					scale: isFiniteNumber,
+				}),
+				recordOf({ adapter: isAdapterOptions, scale: isFiniteNumber }, ['scale']),
+			),
 		}),
 		recordOf({ id: isPositiveInteger, command: literalOf('destroy'), input: recordOf({}) }),
 	)(value)

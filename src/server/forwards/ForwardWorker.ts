@@ -1,11 +1,14 @@
+import type { AdapterInterface } from '@src/core'
 import type { ForwardFault, ForwardRequest, ForwardValue, WorkerForward } from '../types.js'
 import type { MessagePort } from 'node:worker_threads'
 import { isRecord } from '@orkestrel/contract'
 import {
+	Adapter,
 	isLearnError,
 	isPositiveInteger,
 	KernelForward,
 	LearnError,
+	quoteFaultText,
 	ThreadExecutor,
 } from '@src/core'
 import { collectForwardBuffers } from '../helpers.js'
@@ -44,6 +47,7 @@ import { isForwardRequest, isForwardSetup } from '../validators.js'
 export class ForwardWorker {
 	readonly #port: MessagePort
 	#started: Promise<WorkerForward | undefined> | undefined
+	#adapter: AdapterInterface | undefined
 	#destroyed = false
 
 	/**
@@ -79,7 +83,7 @@ export class ForwardWorker {
 			})
 			return undefined
 		}
-		const { context, weights, host, stop } = message
+		const { context, weights, host, stop, adapter: raw } = message
 		const executor = new ThreadExecutor(new NodeThreadHost(host))
 		try {
 			await executor.start(context)
@@ -90,11 +94,27 @@ export class ForwardWorker {
 			})
 			return undefined
 		}
-		this.#port.postMessage({ ready: true })
-		return {
-			forward: new KernelForward({ context, weights, executor }),
-			executor,
-			stop: new Int32Array(stop),
+		try {
+			const adapter = raw === undefined ? undefined : new Adapter(raw)
+			const forward = new KernelForward({
+				context,
+				weights,
+				executor,
+				...(adapter === undefined ? {} : { adapter }),
+			})
+			this.#adapter = adapter
+			this.#port.postMessage({ ready: true })
+			return {
+				forward,
+				executor,
+				stop: new Int32Array(stop),
+			}
+		} catch (error) {
+			await executor.destroy()
+			this.#port.postMessage({
+				error: `The forward worker failed to bind its forward: ${error instanceof Error ? error.message : String(error)}`,
+			})
+			return undefined
 		}
 	}
 
@@ -153,8 +173,39 @@ export class ForwardWorker {
 			case 'shift':
 				await forward.shift(request.input)
 				return undefined
+			case 'adapt': {
+				const { input } = request
+				if ('adapter' in input) {
+					const next = new Adapter(input.adapter)
+					await forward.adapt({
+						adapter: next,
+						...(input.scale === undefined ? {} : { scale: input.scale }),
+					})
+					this.#adapter =
+						input.scale === undefined || input.scale === next.scale
+							? next
+							: next.scaled(input.scale)
+					return undefined
+				}
+				if ('digest' in input) {
+					const active = this.#adapter
+					if (active === undefined || active.digest !== input.digest) {
+						throw new LearnError(
+							`The forward worker holds no active adapter matching digest ${quoteFaultText(input.digest)}.`,
+							{ code: 'BINDING', context: { digest: input.digest, active: active?.digest } },
+						)
+					}
+					await forward.adapt({ adapter: active, scale: input.scale })
+					this.#adapter = active.scale === input.scale ? active : active.scaled(input.scale)
+					return undefined
+				}
+				await forward.adapt({})
+				this.#adapter = undefined
+				return undefined
+			}
 			case 'destroy':
 				this.#destroyed = true
+				this.#adapter = undefined
 				try {
 					await forward.destroy()
 				} finally {

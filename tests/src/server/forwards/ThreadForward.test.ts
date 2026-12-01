@@ -1,6 +1,10 @@
+import type { AdapterTarget } from '@src/core'
+import { isRecord } from '@orkestrel/contract'
 import { createRecorder, requireValue, waitForCondition } from '@orkestrel/test'
 import {
+	Adapter,
 	computeMemoryLayout,
+	createAdapter,
 	createBackbone,
 	createBackbonePool,
 	createKernelForward,
@@ -12,10 +16,17 @@ import {
 } from '@src/core'
 import { createNodeThreadHost, ThreadForward } from '@src/server'
 import { describe, expect, it, onTestFinished } from 'vitest'
-import { collectGeneration, matchesBits } from '../../../setup.js'
+import {
+	buildAdapterPair,
+	buildTinyAdapterGGUF,
+	collectGeneration,
+	matchesBits,
+	TINY_ARCHITECTURE,
+} from '../../../setup.js'
 import {
 	bindThreadForward,
 	buildForwardBases,
+	createRecordedThreadForward,
 	FORWARD_ENTRY,
 	FORWARD_EXITING_ENTRY,
 	FORWARD_LOOSE_ENTRY,
@@ -427,5 +438,299 @@ describe('ThreadForward', () => {
 		})
 		onTestFinished(() => lone.destroy())
 		expect(matchesBits(await backbone.predict(TWO), await lone.predict(TWO))).toBe(true)
+	})
+
+	it.for(BASES)(
+		'matches KernelForward bit for bit on %s across predict, embed, verify, prefill, restore, save, load, and adapt lifecycle',
+		async ([name, base, limit]) => {
+			const unadapted = await createBackbone(new MemorySource(base), {
+				executor: createSerialExecutor(),
+				strict: true,
+				limit,
+			})
+			onTestFinished(() => unadapted.destroy())
+			const architecture = unadapted.architecture
+			const isHybrid = architecture.family === 'qwen35'
+			const specsA: ReadonlyArray<readonly [number, AdapterTarget]> = isHybrid
+				? [
+						[0, 'attn_qkv'],
+						[0, 'attn_gate'],
+						[0, 'ssm_beta'],
+						[0, 'ssm_alpha'],
+						[0, 'ssm_out'],
+						[0, 'ffn_gate'],
+						[3, 'attn_q'],
+						[3, 'attn_output'],
+					]
+				: [
+						[0, 'attn_q'],
+						[0, 'attn_k'],
+						[0, 'attn_v'],
+						[0, 'attn_output'],
+						[1, 'ffn_gate'],
+						[1, 'ffn_up'],
+						[2, 'ffn_down'],
+					]
+			const specsB: ReadonlyArray<readonly [number, AdapterTarget]> = isHybrid
+				? [
+						[1, 'attn_qkv'],
+						[1, 'ssm_out'],
+						[3, 'ffn_down'],
+					]
+				: [
+						[0, 'attn_v'],
+						[2, 'ffn_up'],
+					]
+			const adapterA = await createAdapter(
+				new MemorySource(buildTinyAdapterGGUF(architecture, specsA, { seed: 23 })),
+			)
+			const adapterB = await createAdapter(
+				new MemorySource(buildTinyAdapterGGUF(architecture, specsB, { seed: 41 })),
+			)
+			const baseLogits = await unadapted.predict(TWO)
+
+			// 1. Initial options.adapter parity across predict, embed, verify, prefill, restore, save/load.
+			const thread = await loadThreadBackbone(base, limit, { adapter: adapterA })
+			onTestFinished(() => thread.backbone.destroy())
+			const executor = createSerialExecutor()
+			const kernel = await loadRecordedBackbone(base, {
+				limit,
+				executor,
+				adapter: adapterA,
+				forward: async (options) => createKernelForward({ ...options, executor }),
+			})
+			onTestFinished(() => kernel.backbone.destroy())
+			const [left, right] = [thread.forward, kernel.forward]
+			const check = passCheck
+
+			const adaptedLogits = await left.predict({ sequence: TWO, past: 0, check })
+			expect(
+				matchesBits(adaptedLogits, await right.predict({ sequence: TWO, past: 0, check })),
+			).toBe(true)
+			expect(matchesBits(adaptedLogits, baseLogits), `${name} adapter shifted logits`).toBe(false)
+			expect(
+				matchesBits(
+					await left.embed({ tokens: ONE, depth: 2, check }),
+					await right.embed({ tokens: ONE, depth: 2, check }),
+				),
+			).toBe(true)
+
+			const opening = await requireValue(left.prefill, 'thread prefill').call(left, {
+				sequence: TWO,
+				past: 0,
+				check,
+			})
+			const reference = await requireValue(right.prefill, 'kernel prefill').call(right, {
+				sequence: TWO,
+				past: 0,
+				check,
+			})
+			expect(matchesBits(opening.logits, reference.logits)).toBe(true)
+			expect(
+				opening.states.map((row, index) =>
+					matchesBits(row, reference.states[index] ?? new Float32Array()),
+				),
+			).toStrictEqual([true, true, true])
+
+			const verifyCommand = { sequence: [...TWO, 9, 4], past: TWO.length, count: 2, check }
+			const round = await requireValue(left.verify, 'thread verify').call(left, verifyCommand)
+			const expectedRound = await requireValue(right.verify, 'kernel verify').call(
+				right,
+				verifyCommand,
+			)
+			expect(
+				round.logits.map((row, index) =>
+					matchesBits(row, expectedRound.logits[index] ?? new Float32Array()),
+				),
+			).toStrictEqual([true, true])
+
+			// Save/load parity under active adapter.
+			await left.predict({ sequence: TWO, past: 0, check })
+			await right.predict({ sequence: TWO, past: 0, check })
+			const savedLeft = await requireValue(left.save, 'thread save').call(left, {
+				rows: TWO.length,
+			})
+			const savedRight = await requireValue(right.save, 'kernel save').call(right, {
+				rows: TWO.length,
+			})
+			await left.predict({ sequence: ONE, past: 0, check })
+			await right.predict({ sequence: ONE, past: 0, check })
+			await requireValue(left.load, 'thread load').call(left, { state: savedLeft })
+			await requireValue(right.load, 'kernel load').call(right, { state: savedRight })
+			const nextStep = { sequence: [...TWO, 9], past: TWO.length, check }
+			expect(matchesBits(await left.predict(nextStep), await right.predict(nextStep))).toBe(true)
+
+			// 2. Rescale (scale = 0.5) and zero-scale (scale = 0 matches unadapted base bit-for-bit).
+			const leftAdapt = requireValue(left.adapt, 'thread adapt').bind(left)
+			const rightAdapt = requireValue(right.adapt, 'kernel adapt').bind(right)
+			await leftAdapt({ adapter: adapterA, scale: 0.5 })
+			await rightAdapt({ adapter: adapterA, scale: 0.5 })
+			expect(
+				matchesBits(
+					await left.predict({ sequence: TWO, past: 0, check }),
+					await right.predict({ sequence: TWO, past: 0, check }),
+				),
+			).toBe(true)
+
+			await leftAdapt({ adapter: adapterA, scale: 0 })
+			await rightAdapt({ adapter: adapterA, scale: 0 })
+			const zeroLogits = await left.predict({ sequence: TWO, past: 0, check })
+			expect(matchesBits(zeroLogits, baseLogits)).toBe(true)
+			expect(matchesBits(zeroLogits, await right.predict({ sequence: TWO, past: 0, check }))).toBe(
+				true,
+			)
+
+			// 3. Swap to adapterB, then clear to undefined.
+			await leftAdapt({ adapter: adapterB })
+			await rightAdapt({ adapter: adapterB })
+			const swappedLogits = await left.predict({ sequence: TWO, past: 0, check })
+			expect(
+				matchesBits(swappedLogits, await right.predict({ sequence: TWO, past: 0, check })),
+			).toBe(true)
+			expect(matchesBits(swappedLogits, adaptedLogits)).toBe(false)
+
+			await leftAdapt({})
+			await rightAdapt({})
+			expect(matchesBits(await left.predict({ sequence: TWO, past: 0, check }), baseLogits)).toBe(
+				true,
+			)
+		},
+	)
+
+	it('transfers zero weight bytes when rescaling an already-active adapter digest and refuses mismatched adapters with BINDING', async () => {
+		const [, base, limit] = requireValue(LLAMA, 'the Llama base')
+		const { backbone, options } = await loadThreadBackbone(base, limit)
+		onTestFinished(() => backbone.destroy())
+		const adapter = await createAdapter(
+			new MemorySource(
+				buildTinyAdapterGGUF(
+					options.context.architecture,
+					[
+						[0, 'attn_q'],
+						[1, 'ffn_up'],
+					],
+					{ seed: 31 },
+				),
+			),
+		)
+		const recorded = await createRecordedThreadForward({ ...options, adapter })
+		onTestFinished(() => recorded.forward.destroy())
+		// Setup message carried the initial adapter once; rescaling sends digest + scale only.
+		const before = recorded.posted.count
+		await recorded.forward.adapt({ adapter, scale: 0.25 })
+		const rescaleMessage = recorded.posted.calls[before]?.[0]
+		expect(isRecord(rescaleMessage)).toBe(true)
+		expect(rescaleMessage).toStrictEqual({
+			id: 1,
+			command: 'adapt',
+			input: { digest: adapter.digest, scale: 0.25 },
+		})
+
+		// A mismatched adapter fails with BINDING without disturbing the active digest.
+		const validPair = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 9)
+		const wrongShape = new Adapter({
+			digest: 'e'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			pairs: [
+				{
+					...validPair,
+					columns: validPair.columns + 2,
+					down: new Float32Array(validPair.rank * (validPair.columns + 2)),
+				},
+			],
+		})
+		await expect(recorded.forward.adapt({ adapter: wrongShape })).rejects.toMatchObject({
+			code: 'BINDING',
+		})
+
+		// Non-finite scale is refused before posting to the worker.
+		const beforeBadScale = recorded.posted.count
+		await expect(
+			recorded.forward.adapt({ adapter, scale: Number.POSITIVE_INFINITY }),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+		expect(recorded.posted.count).toBe(beforeBadScale)
+
+		// Rescaling the original active adapter still sends zero weight bytes after the rejected swap.
+		const beforeSecondRescale = recorded.posted.count
+		await recorded.forward.adapt({ adapter, scale: 0.75 })
+		expect(recorded.posted.calls[beforeSecondRescale]?.[0]).toStrictEqual({
+			id: 3,
+			command: 'adapt',
+			input: { digest: adapter.digest, scale: 0.75 },
+		})
+
+		// Clearing sends an empty input; re-attaching afterwards sends the full descriptor again.
+		const beforeClear = recorded.posted.count
+		await recorded.forward.adapt({})
+		expect(recorded.posted.calls[beforeClear]?.[0]).toStrictEqual({
+			id: 4,
+			command: 'adapt',
+			input: {},
+		})
+		const beforeReattach = recorded.posted.count
+		await recorded.forward.adapt({ adapter, scale: 1 })
+		expect(recorded.posted.calls[beforeReattach]?.[0]).toMatchObject({
+			id: 5,
+			command: 'adapt',
+			input: { adapter: { digest: adapter.digest }, scale: 1 },
+		})
+	})
+
+	it('matches KernelForward bit for bit on restore over an adapted hybrid Qwen3.5 base', async () => {
+		const [, base, limit] = requireValue(buildForwardBases()[1], 'the hybrid base')
+		const unadapted = await loadThreadBackbone(base, limit)
+		const architecture = unadapted.backbone.architecture
+		await unadapted.backbone.destroy()
+		const adapter = await createAdapter(
+			new MemorySource(
+				buildTinyAdapterGGUF(
+					architecture,
+					[
+						[0, 'attn_qkv'],
+						[0, 'ssm_out'],
+					],
+					{ seed: 31 },
+				),
+			),
+		)
+		const thread = await loadThreadBackbone(base, limit, { adapter })
+		onTestFinished(() => thread.backbone.destroy())
+		const executor = createSerialExecutor()
+		const kernel = await loadRecordedBackbone(base, {
+			limit,
+			executor,
+			adapter,
+			forward: async (options) => createKernelForward({ ...options, executor }),
+		})
+		onTestFinished(() => kernel.backbone.destroy())
+		const [left, right] = [thread.forward, kernel.forward]
+		const check = passCheck
+		await requireValue(left.prefill, 'thread prefill').call(left, {
+			sequence: TWO,
+			past: 0,
+			check,
+		})
+		await requireValue(right.prefill, 'kernel prefill').call(right, {
+			sequence: TWO,
+			past: 0,
+			check,
+		})
+		const verifyCommand = { sequence: [...TWO, 9, 4], past: TWO.length, count: 2, check }
+		const round = await requireValue(left.verify, 'thread verify').call(left, verifyCommand)
+		const expectedRound = await requireValue(right.verify, 'kernel verify').call(
+			right,
+			verifyCommand,
+		)
+		await requireValue(left.restore, 'thread restore').call(left, {
+			state: requireValue(round.state, 'thread delta state'),
+			count: 1,
+		})
+		await requireValue(right.restore, 'kernel restore').call(right, {
+			state: requireValue(expectedRound.state, 'kernel delta state'),
+			count: 1,
+		})
+		const resumed = { sequence: [...TWO, 9, 7], past: TWO.length + 1, check }
+		expect(matchesBits(await left.predict(resumed), await right.predict(resumed))).toBe(true)
 	})
 })

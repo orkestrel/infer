@@ -17,7 +17,17 @@ import {
 	BACKBONE_MATRIX_SPOKEN,
 	BACKBONE_MATRIX_STATES,
 	collectBackboneMatrixCases,
+	collectProviderMatrixCases,
+	collectQwen35ParserMatrixCases,
+	PROVIDER_MATRIX_MODES,
+	PROVIDER_MATRIX_REQUESTS,
+	PROVIDER_MATRIX_SPOKEN,
+	QWEN35_PARSER_MATRIX_EVENTS,
+	QWEN35_PARSER_MATRIX_SPOKEN,
+	QWEN35_PARSER_MATRIX_STATES,
 	readBackboneMatrix,
+	readProviderMatrix,
+	readQwen35ParserMatrix,
 } from '../../setupServer.js'
 import {
 	buildCompressedBase,
@@ -261,6 +271,103 @@ describe('backbone decision matrix', () => {
 		expect(scanMatrix(conflicting).length).toBeGreaterThan(0)
 		expect(
 			scanMatrixUnlisted(matrix, 'event', [...BACKBONE_MATRIX_EVENTS, 'unlisted-event']).length,
+		).toBeGreaterThan(0)
+	})
+})
+
+describe('provider decision matrix', () => {
+	it('verifies structure, catalogs, prose grounding, and every live LearnProvider admission case with zero findings', async () => {
+		const matrix = readProviderMatrix()
+		expect(renderMatrixFindings(scanMatrix(matrix))).toBe('')
+		expect(renderMatrixFindings(scanMatrixUnlisted(matrix, 'mode', PROVIDER_MATRIX_MODES))).toBe('')
+		expect(
+			renderMatrixFindings(scanMatrixUnlisted(matrix, 'request', PROVIDER_MATRIX_REQUESTS)),
+		).toBe('')
+		expect(renderMatrixFindings(scanMatrixSpoken(matrix, PROVIDER_MATRIX_SPOKEN))).toBe('')
+		const cases = filterMatrixDistinct(await collectProviderMatrixCases())
+		const subjects = cases.map((entry) => entry.subject)
+		expect(cases).toHaveLength(PROVIDER_MATRIX_MODES.length * PROVIDER_MATRIX_REQUESTS.length)
+		expect(renderMatrixFindings(scanMatrixCases(matrix, cases))).toBe('')
+		expect(renderMatrixFindings(scanMatrixSilent(matrix, subjects, 'result'))).toBe('')
+		expect(renderMatrixFindings(scanMatrixSilent(matrix, subjects, 'slot'))).toBe('')
+		expect(renderMatrixFindings(scanMatrixSilent(matrix, subjects, 'deltas'))).toBe('')
+		expect(renderMatrixFindings(scanMatrixIdle(matrix, subjects))).toBe('')
+	})
+
+	it('catches planted runtime and matrix defects in negative controls', async () => {
+		const matrix = readProviderMatrix()
+		const admittedSchema = await collectProviderMatrixCases({ admitSchema: true })
+		expect(scanMatrixCases(matrix, admittedSchema).length).toBeGreaterThan(0)
+		const droppedSlot = await collectProviderMatrixCases({ dropSlot: true })
+		expect(scanMatrixCases(matrix, droppedSlot).length).toBeGreaterThan(0)
+		const firstRow = requireValue(matrix.rows[0], 'first provider row')
+		const conflicting = {
+			...matrix,
+			rows: [
+				...matrix.rows,
+				{
+					...firstRow,
+					id: 'provider-999',
+					outcomes: firstRow.outcomes.map((outcome) =>
+						outcome.key === 'result' ? { ...outcome, value: 'argument' } : outcome,
+					),
+				},
+			],
+		}
+		expect(scanMatrix(conflicting).length).toBeGreaterThan(0)
+	})
+})
+
+describe('qwen35Parser decision matrix', () => {
+	it('verifies structure, transitions, catalogs, prose grounding, and every live Qwen35Parser case with zero findings', () => {
+		const matrix = readQwen35ParserMatrix()
+		expect(renderMatrixFindings(scanMatrix(matrix))).toBe('')
+		expect(
+			renderMatrixFindings(
+				scanMatrixTransitions(matrix, {
+					states: QWEN35_PARSER_MATRIX_STATES,
+					events: QWEN35_PARSER_MATRIX_EVENTS,
+					initial: ['thinking', 'content'],
+					terminal: ['stopped'],
+				}),
+			),
+		).toBe('')
+		expect(
+			renderMatrixFindings(scanMatrixUnlisted(matrix, 'from', QWEN35_PARSER_MATRIX_STATES)),
+		).toBe('')
+		expect(
+			renderMatrixFindings(scanMatrixUnlisted(matrix, 'event', QWEN35_PARSER_MATRIX_EVENTS)),
+		).toBe('')
+		expect(renderMatrixFindings(scanMatrixSpoken(matrix, QWEN35_PARSER_MATRIX_SPOKEN))).toBe('')
+		const cases = filterMatrixDistinct(collectQwen35ParserMatrixCases())
+		const subjects = cases.map((entry) => entry.subject)
+		expect(cases).toHaveLength(
+			QWEN35_PARSER_MATRIX_STATES.length * QWEN35_PARSER_MATRIX_EVENTS.length,
+		)
+		expect(renderMatrixFindings(scanMatrixCases(matrix, cases))).toBe('')
+		expect(renderMatrixFindings(scanMatrixSilent(matrix, subjects, 'to'))).toBe('')
+		expect(renderMatrixFindings(scanMatrixSilent(matrix, subjects, 'channel'))).toBe('')
+		expect(renderMatrixFindings(scanMatrixSilent(matrix, subjects, 'calls'))).toBe('')
+		expect(renderMatrixFindings(scanMatrixSilent(matrix, subjects, 'result'))).toBe('')
+		expect(renderMatrixFindings(scanMatrixIdle(matrix, subjects))).toBe('')
+	})
+
+	it('catches planted runtime and matrix defects in negative controls', () => {
+		const matrix = readQwen35ParserMatrix()
+		expect(
+			scanMatrixCases(matrix, collectQwen35ParserMatrixCases({ skipStopRefusal: true })).length,
+		).toBeGreaterThan(0)
+		expect(
+			scanMatrixCases(matrix, collectQwen35ParserMatrixCases({ skipBadXmlRefusal: true })).length,
+		).toBeGreaterThan(0)
+		const droppedRow = { ...matrix, rows: matrix.rows.slice(1) }
+		expect(
+			scanMatrixTransitions(droppedRow, {
+				states: QWEN35_PARSER_MATRIX_STATES,
+				events: QWEN35_PARSER_MATRIX_EVENTS,
+				initial: ['thinking', 'content'],
+				terminal: ['stopped'],
+			}).length,
 		).toBeGreaterThan(0)
 	})
 })

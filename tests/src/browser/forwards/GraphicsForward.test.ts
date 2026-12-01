@@ -1,15 +1,20 @@
 import type { ImageEmbedding } from '@src/core'
-import { createRecorder } from '@orkestrel/test'
-import { Backbone, checkSignal, isLearnError } from '@src/core'
+import { createRecorder, requireValue } from '@orkestrel/test'
+import { Adapter, Backbone, checkSignal, isLearnError } from '@src/core'
 import { createGraphicsForward, FORWARD_CHUNK, GraphicsForward, PASS_USAGE } from '@src/browser'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
+	buildAdapterPair,
 	buildTinyBase,
+	buildTinyHybridBase,
 	checkPassOutput,
 	createBackboneOptions,
 	createScriptedDrafter,
 	matchesBits,
 	PASS_BLOCK_TOKENS,
+	TINY_ARCHITECTURE,
+	TINY_HYBRID_ARCHITECTURE,
+	TINY_HYBRID_LIMIT,
 } from '../../../setup.js'
 import {
 	buildEmbedForwardCase,
@@ -513,6 +518,326 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		await expect(
 			forward.predict({ sequence: PASS_BLOCK_TOKENS, past: 0, check: () => undefined }),
 		).rejects.toMatchObject({ code: 'DESTROYED' })
+		await expect(
+			requireValue(forward.adapt, 'graphics adapt').call(forward, {}),
+		).rejects.toMatchObject({ code: 'DESTROYED' })
 		await expect(forward.destroy()).resolves.toBeUndefined()
+	})
+
+	it.for<
+		readonly [
+			name: string,
+			base: () => Uint8Array<ArrayBuffer>,
+			limit: number,
+			depth: number,
+			adapter: () => Adapter,
+		]
+	>([
+		[
+			'the tiny Llama base',
+			() => buildTinyBase(),
+			12,
+			2,
+			() =>
+				new Adapter({
+					digest: '1'.repeat(64),
+					family: 'llama',
+					alpha: 4,
+					pairs: [
+						buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 101),
+						buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_k', 2, 4, 102),
+						buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_v', 2, 4, 103),
+						buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_output', 2, 4, 104),
+						buildAdapterPair(TINY_ARCHITECTURE, 1, 'ffn_gate', 2, 4, 105),
+						buildAdapterPair(TINY_ARCHITECTURE, 1, 'ffn_up', 2, 4, 106),
+						buildAdapterPair(TINY_ARCHITECTURE, 1, 'ffn_down', 2, 4, 107),
+					],
+				}),
+		],
+		[
+			'the tiny hybrid base',
+			() => buildTinyHybridBase(13, 264, [], 'F32'),
+			TINY_HYBRID_LIMIT,
+			2,
+			() =>
+				new Adapter({
+					digest: '2'.repeat(64),
+					family: 'qwen35',
+					alpha: 4,
+					pairs: [
+						buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'attn_qkv', 2, 4, 201),
+						buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'attn_gate', 2, 4, 202),
+						buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'ssm_beta', 2, 4, 203),
+						buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'ssm_alpha', 2, 4, 204),
+						buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'ssm_out', 2, 4, 205),
+						buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'ffn_gate', 2, 4, 206),
+						buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 3, 'attn_q', 2, 4, 207),
+						buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 3, 'attn_output', 2, 4, 208),
+						buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 3, 'ffn_up', 2, 4, 209),
+						buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 3, 'ffn_down', 2, 4, 210),
+					],
+				}),
+		],
+	])(
+		'matches the CPU forward for adapted %s across embed, cold and warm predict, chunked passes, and returns base bits at scale 0',
+		async ([name, base, limit, depth, buildAdapter]) => {
+			const adapter = buildAdapter()
+			const unadapted = await buildPredictForwardCase(
+				`${name} base`,
+				base(),
+				limit,
+				PASS_BLOCK_TOKENS,
+				5,
+				0,
+			)
+			const embedded = await buildEmbedForwardCase(
+				`${name} adapted embed`,
+				base(),
+				limit,
+				PASS_BLOCK_TOKENS,
+				depth,
+				adapter,
+			)
+			const cold = await buildPredictForwardCase(
+				`${name} adapted cold`,
+				base(),
+				limit,
+				ROWS,
+				ROWS.length,
+				0,
+				adapter,
+			)
+			const warm = await buildPredictForwardCase(
+				`${name} adapted warm`,
+				base(),
+				limit,
+				ROWS,
+				5,
+				5,
+				adapter,
+			)
+			const baseForward = await createGraphicsForward(unadapted.options)
+			onTestFinished(() => baseForward.destroy())
+			const baseLogits = await baseForward.predict({
+				sequence: PASS_BLOCK_TOKENS,
+				past: 0,
+				check: () => undefined,
+			})
+			const baseFeature = await baseForward.embed({
+				tokens: PASS_BLOCK_TOKENS,
+				depth,
+				check: () => undefined,
+			})
+
+			// Scale 0 adapter produces strict bit-equal output to the unadapted base.
+			const zeroForward = await createGraphicsForward({
+				...unadapted.options,
+				adapter: adapter.scaled(0),
+			})
+			onTestFinished(() => zeroForward.destroy())
+			expect(
+				matchesBits(
+					baseLogits,
+					await zeroForward.predict({
+						sequence: PASS_BLOCK_TOKENS,
+						past: 0,
+						check: () => undefined,
+					}),
+				),
+			).toBe(true)
+			expect(
+				matchesBits(
+					baseFeature,
+					await zeroForward.embed({
+						tokens: PASS_BLOCK_TOKENS,
+						depth,
+						check: () => undefined,
+					}),
+				),
+			).toBe(true)
+
+			// Adapted forward matches KernelForward within tolerance and shifts away from base.
+			const adaptedForward = await createGraphicsForward({ ...cold.options, chunk: 4 })
+			onTestFinished(() => adaptedForward.destroy())
+			const adaptedFeature = await adaptedForward.embed({
+				tokens: PASS_BLOCK_TOKENS,
+				depth,
+				check: () => undefined,
+			})
+			const embedCheck = checkPassOutput(embedded.kase, adaptedFeature)
+			expect(embedCheck.refusal).toBeUndefined()
+			expect(embedCheck.ratio, `${name} embed: element ${embedCheck.worst}`).toBeLessThanOrEqual(1)
+			expect(matchesBits(baseFeature, adaptedFeature)).toBe(false)
+
+			await adaptedForward.predict({
+				sequence: ROWS.slice(0, 5),
+				past: 0,
+				check: () => undefined,
+			})
+			const warmLogits = await adaptedForward.predict({
+				sequence: ROWS,
+				past: 5,
+				check: () => undefined,
+			})
+			const warmCheck = checkPassOutput(warm.kase, warmLogits)
+			expect(warmCheck.refusal).toBeUndefined()
+			expect(warmCheck.ratio, `${name} warm: logit ${warmCheck.worst}`).toBeLessThanOrEqual(1)
+
+			const coldLogits = await adaptedForward.predict({
+				sequence: ROWS,
+				past: 0,
+				check: () => undefined,
+			})
+			const coldCheck = checkPassOutput(cold.kase, coldLogits)
+			expect(coldCheck.refusal).toBeUndefined()
+			expect(coldCheck.ratio, `${name} cold: logit ${coldCheck.worst}`).toBeLessThanOrEqual(1)
+		},
+	)
+
+	it('attaches, rescales without uploading weight bytes, swaps, clears, and refuses invalid adapters without disturbing active state', async () => {
+		const adapterA = new Adapter({
+			digest: '3'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			pairs: [
+				buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 301),
+				buildAdapterPair(TINY_ARCHITECTURE, 1, 'ffn_down', 2, 4, 302),
+			],
+		})
+		const adapterB = new Adapter({
+			digest: '4'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			pairs: [
+				buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_k', 2, 4, 303),
+				buildAdapterPair(TINY_ARCHITECTURE, 2, 'ffn_gate', 2, 4, 304),
+			],
+		})
+		const halfCase = await buildPredictForwardCase(
+			'half scale',
+			buildTinyBase(),
+			12,
+			PASS_BLOCK_TOKENS,
+			PASS_BLOCK_TOKENS.length,
+			0,
+			adapterA.scaled(0.5),
+		)
+		const swapCase = await buildPredictForwardCase(
+			'swapped',
+			buildTinyBase(),
+			12,
+			PASS_BLOCK_TOKENS,
+			PASS_BLOCK_TOKENS.length,
+			0,
+			adapterB,
+		)
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		await options.executor.destroy()
+		const { device } = await openPassDevice()
+		const forward = new GraphicsForward(device, options)
+		onTestFinished(() => forward.destroy())
+
+		const baseLogits = await forward.predict({
+			sequence: PASS_BLOCK_TOKENS,
+			past: 0,
+			check: () => undefined,
+		})
+		const record = recordDevice(device)
+
+		// Attach adapter A: creates and writes buffer 2 once.
+		await forward.adapt({ adapter: adapterA })
+		expect(record.buffers.count).toBe(1)
+		expect(record.writes.count).toBe(1)
+		const firstAdapterBuffer = requireValue(record.buffers.calls[0]?.[0], 'first adapter buffer')
+
+		// Rescale matching digest: zero buffer allocations and zero queue writes.
+		const buffersBeforeRescale = record.buffers.count
+		const writesBeforeRescale = record.writes.count
+		await forward.adapt({ adapter: adapterA, scale: 0.5 })
+		expect(record.buffers.count).toBe(buffersBeforeRescale)
+		expect(record.writes.count).toBe(writesBeforeRescale)
+		const halfLogits = await forward.predict({
+			sequence: PASS_BLOCK_TOKENS,
+			past: 0,
+			check: () => undefined,
+		})
+		const halfCheck = checkPassOutput(halfCase.kase, halfLogits)
+		expect(halfCheck.refusal).toBeUndefined()
+		expect(halfCheck.ratio).toBeLessThanOrEqual(1)
+		expect(matchesBits(baseLogits, halfLogits)).toBe(false)
+
+		// Rescale matching digest to 0: zero allocations/writes and exact base bits.
+		const buffersBeforeZero = record.buffers.count
+		const writesBeforeZero = record.writes.count
+		await forward.adapt({ adapter: adapterA, scale: 0 })
+		expect(record.buffers.count).toBe(buffersBeforeZero)
+		expect(record.writes.count).toBe(writesBeforeZero)
+		expect(
+			matchesBits(
+				baseLogits,
+				await forward.predict({ sequence: PASS_BLOCK_TOKENS, past: 0, check: () => undefined }),
+			),
+		).toBe(true)
+
+		// Restore scale 0.5, then test invalid calls preserve active adapter state.
+		await forward.adapt({ adapter: adapterA, scale: 0.5 })
+		await expect(forward.adapt({ adapter: adapterA, scale: Number.NaN })).rejects.toMatchObject({
+			code: 'ARGUMENT',
+		})
+		const mismatched = new Adapter({
+			digest: '5'.repeat(64),
+			family: 'qwen35',
+			alpha: 4,
+			pairs: [buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'attn_qkv', 2, 4, 305)],
+		})
+		await expect(forward.adapt({ adapter: mismatched })).rejects.toMatchObject({ code: 'BINDING' })
+		expect(
+			matchesBits(
+				halfLogits,
+				await forward.predict({ sequence: PASS_BLOCK_TOKENS, past: 0, check: () => undefined }),
+			),
+		).toBe(true)
+
+		// Swap to adapter B: allocates a fresh buffer 2, destroys prior buffer 2, and matches B.
+		const buffersBeforeSwap = record.buffers.count
+		await forward.adapt({ adapter: adapterB })
+		expect(record.buffers.count).toBe(buffersBeforeSwap + 1)
+		const swapLogits = await forward.predict({
+			sequence: PASS_BLOCK_TOKENS,
+			past: 0,
+			check: () => undefined,
+		})
+		const swapCheck = checkPassOutput(swapCase.kase, swapLogits)
+		expect(swapCheck.refusal).toBeUndefined()
+		expect(swapCheck.ratio).toBeLessThanOrEqual(1)
+		expect(matchesBits(halfLogits, swapLogits)).toBe(false)
+
+		// Writing to the destroyed first adapter buffer reports a WebGPU validation error.
+		device.pushErrorScope('validation')
+		device.queue.writeBuffer(firstAdapterBuffer, 0, new Uint32Array(4))
+		expect(await device.popErrorScope()).not.toBeNull()
+
+		// Clear destroys buffer 2 and restores exact unadapted base bits.
+		await forward.adapt({})
+		expect(
+			matchesBits(
+				baseLogits,
+				await forward.predict({ sequence: PASS_BLOCK_TOKENS, past: 0, check: () => undefined }),
+			),
+		).toBe(true)
+	})
+
+	it('refuses invalid initial options.adapter in constructor with ARGUMENT or BINDING', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		await options.executor.destroy()
+		const mismatched = new Adapter({
+			digest: '6'.repeat(64),
+			family: 'qwen35',
+			alpha: 4,
+			pairs: [buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'attn_qkv', 2, 4, 306)],
+		})
+		await expect(createGraphicsForward({ ...options, adapter: mismatched })).rejects.toMatchObject({
+			code: 'BINDING',
+		})
 	})
 })

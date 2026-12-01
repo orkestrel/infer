@@ -449,13 +449,19 @@ import {
 	Adapter,
 	applyAdapterPair,
 	applyLayerAdapters,
+	buildLoraPasses,
+	buildPassAdapter,
 	checkAdapterBinding,
 	checkAdapterOptions,
 	chooseDevice,
+	computePassAdapterLayout,
 	computePassSubmissions,
 	computeRowPasses,
+	PASS_PROGRAMS,
+	PASS_SOURCES,
 	planPasses,
 	readAdapter,
+	resolvePassShader,
 } from '@src/core'
 import type { JudgeRequest } from '@orkestrel/agent'
 import { isJudgeError } from '@orkestrel/agent'
@@ -11074,5 +11080,264 @@ describe('applyLayerAdapters', () => {
 		expect(Array.from(new Uint32Array(applied.buffer))).toStrictEqual(
 			Array.from(new Uint32Array(expected.buffer)),
 		)
+	})
+})
+
+describe('computePassAdapterLayout', () => {
+	it('aligns scratch and every pair down and up matrix to the device storage alignment', () => {
+		const qPair = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 17)
+		const ffnPair = buildAdapterPair(TINY_ARCHITECTURE, 1, 'ffn_down', 4, 8, 29)
+		const adapter = new Adapter({
+			digest: 'a'.repeat(64),
+			family: 'llama',
+			alpha: 8,
+			pairs: [qPair, ffnPair],
+		})
+		const layout = computePassAdapterLayout(adapter, 12, PASS_LIMITS.alignment)
+		expect(layout.scratch).toBe(0)
+		expect(layout.pairs).toHaveLength(2)
+		const first = requireValue(layout.pairs[0])
+		const second = requireValue(layout.pairs[1])
+		expect(first.down % PASS_LIMITS.alignment).toBe(0)
+		expect(first.up % PASS_LIMITS.alignment).toBe(0)
+		expect(second.down % PASS_LIMITS.alignment).toBe(0)
+		expect(second.up % PASS_LIMITS.alignment).toBe(0)
+		expect(first.down).toBeGreaterThanOrEqual(12 * 4 * 4)
+		expect(first.up).toBeGreaterThanOrEqual(first.down + qPair.down.byteLength)
+		expect(second.down).toBeGreaterThanOrEqual(first.up + qPair.up.byteLength)
+		expect(layout.length).toBeGreaterThanOrEqual(second.up + ffnPair.up.byteLength)
+	})
+})
+
+describe('buildPassAdapter', () => {
+	it('writes zeroed scratch followed by exact pair weights at each aligned byte offset', () => {
+		const pair = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 19)
+		const adapter = new Adapter({
+			digest: 'b'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			pairs: [pair],
+		})
+		const layout = computePassAdapterLayout(adapter, 8, PASS_LIMITS.alignment)
+		const bytes = buildPassAdapter(adapter, 8, PASS_LIMITS)
+		expect(bytes.byteLength).toBe(layout.length)
+		const slot = requireValue(layout.pairs[0])
+		expect(bytes.subarray(0, slot.down).every((byte) => byte === 0)).toBe(true)
+		expect(Array.from(new Float32Array(bytes.buffer, slot.down, pair.down.length))).toStrictEqual(
+			Array.from(pair.down),
+		)
+		expect(Array.from(new Float32Array(bytes.buffer, slot.up, pair.up.length))).toStrictEqual(
+			Array.from(pair.up),
+		)
+	})
+})
+
+describe('buildLoraPasses and resolvePassShader', () => {
+	it('emits project and accumulate dispatches per matching target and resolves their WGSL entries', () => {
+		expect(PASS_PROGRAMS).toContain('lora')
+		const pair = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 23)
+		const adapter = new Adapter({
+			digest: 'c'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			scale: 0.75,
+			pairs: [pair],
+		})
+		const layout = computePassAdapterLayout(adapter, 12, PASS_LIMITS.alignment)
+		const state = { buffer: 0, offset: 0, size: 4096 }
+		const passes = buildLoraPasses(
+			PASS_LIMITS,
+			state,
+			adapter,
+			layout,
+			0,
+			[['attn_q', 16, 128, 64]],
+			3,
+		)
+		expect(passes).toHaveLength(2)
+		const project = requireValue(passes[0])
+		const accumulate = requireValue(passes[1])
+		expect(resolvePassShader(project)).toStrictEqual([PASS_SOURCES.lora, 'project'])
+		expect(resolvePassShader(accumulate)).toStrictEqual([PASS_SOURCES.lora, 'accumulate'])
+		expect(project.bindings.map((binding) => binding.buffer)).toStrictEqual([0, 2])
+		expect(accumulate.bindings.map((binding) => binding.buffer)).toStrictEqual([0, 2])
+		expect(
+			buildLoraPasses(
+				PASS_LIMITS,
+				state,
+				adapter.scaled(0),
+				layout,
+				0,
+				[['attn_q', 16, 128, 64]],
+				3,
+			),
+		).toStrictEqual([])
+		expect(
+			buildLoraPasses(PASS_LIMITS, state, adapter, layout, 1, [['attn_q', 16, 128, 64]], 3),
+		).toStrictEqual([])
+	})
+})
+
+describe('planPasses with adapter', () => {
+	it.for<
+		readonly [
+			name: string,
+			base: () => Uint8Array<ArrayBuffer>,
+			limit: number,
+			targets: ReadonlyArray<
+				readonly [
+					layer: number,
+					target: 'attn_q' | 'attn_output' | 'attn_qkv' | 'ssm_out' | 'ffn_gate' | 'ffn_down',
+				]
+			>,
+		]
+	>([
+		[
+			'the tiny Llama base',
+			() => buildTinyBase(),
+			12,
+			[
+				[0, 'attn_q'],
+				[0, 'attn_output'],
+				[1, 'ffn_gate'],
+				[1, 'ffn_down'],
+			],
+		],
+		[
+			'the tiny hybrid base',
+			() => buildTinyHybridBase(),
+			TINY_HYBRID_LIMIT,
+			[
+				[0, 'attn_qkv'],
+				[0, 'ssm_out'],
+				[3, 'attn_q'],
+				[3, 'ffn_down'],
+			],
+		],
+	])(
+		'adds buffer 2 and emits LoRA passes inside block spans for %s, and omits them at scale 0',
+		async ([, base, limit, targets]) => {
+			const options = await createBackboneOptions(base(), limit)
+			await options.executor.destroy()
+			const { architecture } = options.context
+			const pairs = targets.map(([layer, target], index) =>
+				buildAdapterPair(architecture, layer, target, 2, 4, 51 + index),
+			)
+			const adapter = new Adapter({
+				digest: 'd'.repeat(64),
+				family: architecture.family,
+				alpha: 4,
+				pairs,
+			})
+			const plain = planPasses({
+				architecture,
+				weights: options.weights,
+				limit,
+				limits: PASS_LIMITS,
+				count: 3,
+				past: 0,
+				depth: architecture.layers,
+			})
+			const zero = planPasses({
+				architecture,
+				weights: options.weights,
+				limit,
+				limits: PASS_LIMITS,
+				count: 3,
+				past: 0,
+				depth: architecture.layers,
+				adapter: adapter.scaled(0),
+			})
+			expect(zero.buffers).toStrictEqual(plain.buffers)
+			expect(zero.passes).toStrictEqual(plain.passes)
+			expect(zero.spans).toStrictEqual(plain.spans)
+
+			const adapted = planPasses({
+				architecture,
+				weights: options.weights,
+				limit,
+				limits: PASS_LIMITS,
+				count: 3,
+				past: 0,
+				depth: architecture.layers,
+				adapter,
+			})
+			const adapterLayout = computePassAdapterLayout(adapter, limit, PASS_LIMITS.alignment)
+			expect(adapted.buffers).toStrictEqual([...plain.buffers, adapterLayout.length])
+			expect(adapted.spans).toHaveLength(architecture.layers + 1)
+			expect(adapted.spans.reduce((sum, span) => sum + span, 0)).toBe(adapted.passes.length)
+			expect(adapted.passes.filter((pass) => pass.program === 'lora')).toHaveLength(
+				targets.length * 2,
+			)
+			const ends = adapted.spans.map((_, index) =>
+				adapted.spans.slice(0, index + 1).reduce((sum, span) => sum + span, 0),
+			)
+			expect(ends.map((end) => adapted.passes[end - 1]?.program)).toStrictEqual([
+				'embed',
+				...Array.from({ length: architecture.layers }, () => 'add'),
+			])
+		},
+	)
+
+	it('refuses an adapter buffer that exceeds device buffer or binding limits with DEVICE', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		await options.executor.destroy()
+		const { architecture } = options.context
+		const adapter = new Adapter({
+			digest: 'e'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			pairs: [buildAdapterPair(architecture, 0, 'attn_q', 2, 4, 61)],
+		})
+		const adapterLayout = computePassAdapterLayout(adapter, 12, PASS_LIMITS.alignment)
+		const basePlan = planPasses({
+			architecture,
+			weights: options.weights,
+			limit: 12,
+			limits: PASS_LIMITS,
+			count: 1,
+			past: 0,
+			depth: 1,
+		})
+		const tightBuffer = Math.max(basePlan.buffers[0] ?? 0, basePlan.buffers[1] ?? 0)
+		// Construct a larger adapter so buffer 2 exceeds tight limits while buffers 0 and 1 fit.
+		const largeAdapter = new Adapter({
+			digest: 'f'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			pairs: [
+				buildAdapterPair(architecture, 0, 'attn_q', 128, 256, 62),
+				buildAdapterPair(architecture, 0, 'attn_k', 128, 256, 63),
+				buildAdapterPair(architecture, 0, 'attn_v', 128, 256, 64),
+				buildAdapterPair(architecture, 0, 'ffn_gate', 128, 256, 65),
+			],
+		})
+		const largeLayout = computePassAdapterLayout(largeAdapter, 12, PASS_LIMITS.alignment)
+		expect(largeLayout.length).toBeGreaterThan(tightBuffer)
+		expect(adapterLayout.length).toBeGreaterThan(0)
+		expect(() =>
+			planPasses({
+				architecture,
+				weights: options.weights,
+				limit: 12,
+				limits: { ...PASS_LIMITS, buffer: tightBuffer, binding: largeLayout.length },
+				count: 1,
+				past: 0,
+				depth: 1,
+				adapter: largeAdapter,
+			}),
+		).toThrow(expect.objectContaining({ code: 'DEVICE' }))
+		expect(() =>
+			planPasses({
+				architecture,
+				weights: options.weights,
+				limit: 12,
+				limits: { ...PASS_LIMITS, buffer: largeLayout.length, binding: tightBuffer },
+				count: 1,
+				past: 0,
+				depth: 1,
+				adapter: largeAdapter,
+			}),
+		).toThrow(expect.objectContaining({ code: 'DEVICE' }))
 	})
 })

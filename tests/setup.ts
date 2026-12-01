@@ -73,12 +73,16 @@ import type {
 import type { Result } from '@orkestrel/contract'
 import type { RecorderInterface } from '@orkestrel/test'
 import {
+	Adapter,
 	ADAPTER_KEYS,
 	ADAPTER_TARGET_SPECS,
 	buildByteTable,
 	buildCompletion,
 	buildGGUF,
 	buildHeadGGUF,
+	buildLoraPasses,
+	buildPassAdapter,
+	computePassAdapterLayout,
 	CONTROL_SLOTS,
 	findMergePair,
 	MemorySource,
@@ -13246,6 +13250,68 @@ export function buildPoolCase(limits: DeviceLimits): PassCase {
 }
 
 /**
+ * Builds the `lora` kernel case: projects and accumulates one rank-4 LoRA pair over 3 rows into a
+ * strided output slice of buffer 0 (`state`) from buffer 2 (`adapter`), bounded against
+ * `computeAdapterReference`.
+ *
+ * @param limits - The device's limits
+ * @returns The case
+ */
+export function buildLoraCase(limits: DeviceLimits): PassCase {
+	const pair = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 4, 8, 73)
+	const adapter = new Adapter({
+		digest: '9'.repeat(64),
+		family: 'llama',
+		alpha: 8,
+		scale: 0.75,
+		pairs: [pair],
+	})
+	const count = 3
+	const stride = pair.rows + 4
+	const inputLength = count * pair.columns
+	const outputLength = count * stride
+	const state = drawPassValues(inputLength + outputLength, PASS_SEED + 26, -2, 2)
+	const layout = computePassAdapterLayout(adapter, count, limits.alignment)
+	const expected = computeAdapterReference(
+		state,
+		pair,
+		0,
+		inputLength,
+		stride,
+		count,
+		adapter.scale,
+	).subarray(inputLength, inputLength + outputLength)
+	const gamma = computePassGamma(pair.columns + pair.rank + 6)
+	const reference = Float64Array.from(expected)
+	return {
+		name: 'lora',
+		buffers: [
+			new Uint8Array(state.buffer),
+			new Uint8Array(4),
+			buildPassAdapter(adapter, count, limits),
+		],
+		steps: [
+			{
+				writes: [],
+				passes: buildLoraPasses(
+					limits,
+					bindPassState(state),
+					adapter,
+					layout,
+					0,
+					[['attn_q', 0, inputLength, stride]],
+					count,
+				),
+			},
+		],
+		output: [inputLength, outputLength],
+		reference,
+		bounds: Float64Array.from(reference, (value) => gamma * (Math.abs(value) + 2) + PASS_FLUSH),
+		width: stride,
+	}
+}
+
+/**
  * Lists every kernel case of the pass programs, each alone on hand tensors, by name, with the
  * builder that reads the device's limits.
  */
@@ -13277,6 +13343,7 @@ export const PASS_KERNEL_CASES: ReadonlyArray<
 	['recur warm', (limits) => buildRecurCase(false, limits)],
 	['recur cold', (limits) => buildRecurCase(true, limits)],
 	['pool', buildPoolCase],
+	['lora', buildLoraCase],
 ])
 
 /**

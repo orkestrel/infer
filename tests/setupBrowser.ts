@@ -1,16 +1,21 @@
 import type {
+	AdapterInterface,
 	BackboneInterface,
+	ByteSourceInterface,
 	DeviceChoiceResult,
 	DeviceLimits,
+	DeviceReading,
 	ForwardOptions,
 	PassDispatch,
 	WeightFormat,
 } from '@src/core'
 import type { Message, ProviderResult } from '@orkestrel/agent'
 import type { GenerationParityReading, PassCase } from './setup.js'
-import type { RecorderInterface } from '@orkestrel/test'
+import type { Matrix, MatrixCase, MatrixValue, RecorderInterface } from '@orkestrel/test'
+import { createIndexedDBDatabase } from '@orkestrel/indexeddb'
 import {
 	buildHeadGGUF,
+	chooseDevice,
 	computeMemoryLayout,
 	computeTopK,
 	createBackbone,
@@ -20,12 +25,14 @@ import {
 	createLearnProvider,
 	createSerialExecutor,
 	createThreadExecutor,
+	isLearnError,
 	KernelForward,
 	MemorySource,
 	resolvePassShader,
 } from '@src/core'
 import {
 	buildPassUniforms,
+	CACHE_STORES,
 	createCachedSource,
 	createGraphicsForward,
 	createPassBuffer,
@@ -37,7 +44,8 @@ import {
 	readDeviceLimits,
 } from '@src/browser'
 import { createRelayProvider } from '@orkestrel/agent'
-import { createRecorder, requireValue } from '@orkestrel/test'
+import { createRecorder, parseMatrix, requireValue } from '@orkestrel/test'
+import browserRoutingMatrixSource from './fixtures/matrices/browserRouting.md?raw'
 import {
 	BLOCK_MATRICES,
 	buildMultiplyCase,
@@ -51,9 +59,11 @@ import {
 	createBackboneOptions,
 	createBlockContext,
 	createFloatBlockContext,
+	createRecordingSource,
 	cutState,
 	PASS_BLOCK_BOUND,
 	PASS_FLUSH,
+	PASS_LIMITS,
 	PASS_SHAPES,
 	PASS_UNIT,
 	PROBE_CATEGORIES,
@@ -89,20 +99,21 @@ export async function openPassDevice(): Promise<PassDevice> {
 }
 
 /**
- * Describes what `recordDevice` records of a device: each queue submission, each error scope pushed
- * and popped, and each buffer created, in call order.
+ * Describes what `recordDevice` records of a device: each queue submission, each queue buffer write,
+ * each error scope pushed and popped, and each buffer created, in call order.
  */
 export interface DeviceRecord {
 	readonly submits: RecorderInterface<readonly [buffers: Iterable<GPUCommandBuffer>]>
+	readonly writes: RecorderInterface<readonly [buffer: GPUBuffer, offset: number]>
 	readonly pushes: RecorderInterface<readonly [filter: GPUErrorFilter]>
 	readonly pops: RecorderInterface<readonly []>
 	readonly buffers: RecorderInterface<readonly [buffer: GPUBuffer]>
 }
 
 /**
- * Installs pass-through recorders over a device's queue submission, its error scope push and pop,
- * and its buffer creation: each call reaches the device's own method with its own arguments and
- * returns that method's result, and the record keeps the call.
+ * Installs pass-through recorders over a device's queue submission, queue buffer writes, its error
+ * scope push and pop, and its buffer creation: each call reaches the device's own method with its
+ * own arguments and returns that method's result, and the record keeps the call.
  *
  * @remarks
  * The recorders sit as own properties of the device and its queue, which shadow the prototype's
@@ -115,11 +126,13 @@ export interface DeviceRecord {
 export function recordDevice(device: GPUDevice): DeviceRecord {
 	const record: DeviceRecord = {
 		submits: createRecorder<readonly [buffers: Iterable<GPUCommandBuffer>]>(),
+		writes: createRecorder<readonly [buffer: GPUBuffer, offset: number]>(),
 		pushes: createRecorder<readonly [filter: GPUErrorFilter]>(),
 		pops: createRecorder<readonly []>(),
 		buffers: createRecorder<readonly [buffer: GPUBuffer]>(),
 	}
 	const submit = device.queue.submit.bind(device.queue)
+	const write = device.queue.writeBuffer.bind(device.queue)
 	const push = device.pushErrorScope.bind(device)
 	const pop = device.popErrorScope.bind(device)
 	const create = device.createBuffer.bind(device)
@@ -128,6 +141,19 @@ export function recordDevice(device: GPUDevice): DeviceRecord {
 		value: (buffers: Iterable<GPUCommandBuffer>) => {
 			record.submits.handler(buffers)
 			submit(buffers)
+		},
+	})
+	Object.defineProperty(device.queue, 'writeBuffer', {
+		configurable: true,
+		value: (
+			buffer: GPUBuffer,
+			offset: number,
+			data: AllowSharedBufferSource,
+			dataOffset?: number,
+			size?: number,
+		) => {
+			record.writes.handler(buffer, offset)
+			write(buffer, offset, data, dataOffset, size)
 		},
 	})
 	Object.defineProperty(device, 'pushErrorScope', {
@@ -398,11 +424,17 @@ export async function buildEmbedForwardCase(
 	limit: number,
 	tokens: readonly number[],
 	depth: number,
+	adapter?: AdapterInterface,
 ): Promise<ForwardCase> {
 	const { context, weights, executor } = await createBackboneOptions(base, limit)
 	const { architecture, memory } = context
 	const { dimension, epsilon } = architecture
-	const feature = await new KernelForward({ context, weights, executor }).embed({
+	const feature = await new KernelForward({
+		context,
+		weights,
+		executor,
+		...(adapter === undefined ? {} : { adapter }),
+	}).embed({
 		tokens,
 		depth,
 		check: () => undefined,
@@ -427,7 +459,7 @@ export async function buildEmbedForwardCase(
 		return gap + gamma * size + PASS_FLUSH
 	})
 	return {
-		options: { context, weights },
+		options: { context, weights, ...(adapter === undefined ? {} : { adapter }) },
 		kase: {
 			name,
 			buffers: [],
@@ -453,6 +485,7 @@ export async function buildEmbedForwardCase(
  * @param tokens - The sequence's tokens
  * @param split - The tokens the first forward runs from row 0
  * @param past - The cache row the second forward runs from
+ * @param adapter - Optional LoRA adapter to bind on both the reference CPU forward and returned options
  * @returns The case, its options over the CPU forward's own context and weights
  * @throws Thrown when the base's embedding is not `F32`
  */
@@ -463,6 +496,7 @@ export async function buildPredictForwardCase(
 	tokens: readonly number[],
 	split: number,
 	past: number,
+	adapter?: AdapterInterface,
 ): Promise<ForwardCase> {
 	const { context, weights, executor } = await createBackboneOptions(base, limit)
 	const { architecture, memory } = context
@@ -470,7 +504,12 @@ export async function buildPredictForwardCase(
 	if (weights.embedding.format !== 'F32') {
 		throw new Error(`${name}: the embedding is ${weights.embedding.format}, not F32`)
 	}
-	const forward = new KernelForward({ context, weights, executor })
+	const forward = new KernelForward({
+		context,
+		weights,
+		executor,
+		...(adapter === undefined ? {} : { adapter }),
+	})
 	await forward.predict({ sequence: tokens.slice(0, split), past: 0, check: () => undefined })
 	const logits = await forward.predict({ sequence: tokens, past, check: () => undefined })
 	await executor.destroy()
@@ -494,7 +533,7 @@ export async function buildPredictForwardCase(
 		return gap + gamma * size + PASS_FLUSH
 	})
 	return {
-		options: { context, weights },
+		options: { context, weights, ...(adapter === undefined ? {} : { adapter }) },
 		kase: {
 			name,
 			buffers: [],
@@ -1133,4 +1172,201 @@ export async function readServedCount(
 	const count = typeof value === 'object' && value !== null ? Reflect.get(value, member) : undefined
 	if (typeof count !== 'number') throw new Error(`${origin}/count answered no count.`)
 	return count
+}
+
+/** Lists the declared device conditions verified against `tests/fixtures/matrices/browserRouting.md`. */
+export const BROWSER_ROUTING_MATRIX_DEVICES: readonly MatrixValue[] = Object.freeze([
+	'admitted',
+	'absent',
+	'fallback',
+	'over-buffer',
+	'over-binding',
+	'all-refused',
+])
+
+/** Lists the declared IndexedDB cache states verified against `tests/fixtures/matrices/browserRouting.md`. */
+export const BROWSER_ROUTING_MATRIX_CACHES: readonly MatrixValue[] = Object.freeze([
+	'cold',
+	'aborted-partial',
+	'warm',
+	'corrupt-piece',
+	'cleared',
+])
+
+/** Lists the prose grounding rules checked by `scanMatrixSpoken` over `browserRouting.md`. */
+export const BROWSER_ROUTING_MATRIX_SPOKEN: ReadonlyArray<
+	readonly [pattern: RegExp, fields: readonly string[]]
+> = Object.freeze([
+	[/\bfallback\b/i, ['device']],
+	[/\bmutated\b/i, ['cache']],
+	[/\baborted\b/i, ['cache']],
+	[/\bclearing\b/i, ['cache']],
+])
+
+/**
+ * Parses `tests/fixtures/matrices/browserRouting.md` from its raw Vite asset import without Node
+ * filesystem APIs.
+ *
+ * @returns The parsed `browserRouting` decision matrix
+ */
+export function readBrowserRoutingMatrix(): Matrix {
+	return parseMatrix('browserRouting', browserRoutingMatrixSource)
+}
+
+/** Configures planted negative-control overrides for `collectBrowserRoutingMatrixCases`. */
+export interface BrowserRoutingMatrixOptions {
+	/** If `true`, simulates routing a refused device locally instead of to relay. */
+	readonly ignoreDeviceRefusal?: boolean
+	/** If `true`, simulates ignoring a corrupted IndexedDB piece instead of refusing with `SOURCE`. */
+	readonly skipCorruptCheck?: boolean
+}
+
+/**
+ * Runs every `(device, cache)` cell of `tests/fixtures/matrices/browserRouting.md` against live
+ * `chooseDevice` and Chromium IndexedDB `CachedSource` instances.
+ *
+ * @param options - Optional planted-fault overrides for negative-control proofs
+ * @returns One live `MatrixCase` per `(device, cache)` pair
+ */
+export async function collectBrowserRoutingMatrixCases(
+	options?: BrowserRoutingMatrixOptions,
+): Promise<readonly MatrixCase[]> {
+	const sample = Uint8Array.from({ length: 64 }, (_, index) => (index * 13 + 7) & 0xff)
+	const cases = await Promise.all(
+		BROWSER_ROUTING_MATRIX_DEVICES.flatMap((device) =>
+			BROWSER_ROUTING_MATRIX_CACHES.map((cache) =>
+				runBrowserRoutingMatrixCell(String(device), String(cache), sample, options),
+			),
+		),
+	)
+	return Object.freeze(cases)
+}
+
+function createAbortingSource(
+	sample: Uint8Array<ArrayBuffer>,
+	piece: number,
+	stop: AbortController,
+): ByteSourceInterface {
+	const inner = new MemorySource(sample)
+	return {
+		size: inner.size,
+		read: async (offset, length, signal) => {
+			if (offset >= piece) stop.abort()
+			return inner.read(offset, length, signal)
+		},
+	}
+}
+
+async function runBrowserRoutingMatrixCell(
+	device: string,
+	cache: string,
+	sample: Uint8Array<ArrayBuffer>,
+	options?: BrowserRoutingMatrixOptions,
+): Promise<MatrixCase> {
+	const baseReading: DeviceReading = {
+		vendor: 'browser',
+		architecture: 'webgpu',
+		fallback: false,
+		limits: PASS_LIMITS,
+		features: [],
+		language: [],
+	}
+	const choice = chooseDevice(
+		device === 'absent'
+			? { buffer: 1024, binding: 1024 }
+			: device === 'fallback'
+				? { reading: { ...baseReading, fallback: true }, buffer: 1024, binding: 1024 }
+				: device === 'over-buffer'
+					? { reading: baseReading, buffer: PASS_LIMITS.buffer + 1, binding: 1024 }
+					: device === 'over-binding'
+						? { reading: baseReading, buffer: 1024, binding: PASS_LIMITS.binding + 1 }
+						: device === 'all-refused'
+							? {
+									reading: { ...baseReading, fallback: true },
+									buffer: PASS_LIMITS.buffer + 1,
+									binding: PASS_LIMITS.binding + 1,
+								}
+							: { reading: baseReading, buffer: 1024, binding: 1024 },
+	)
+	const refusal = choice.refusals.length === 0 ? 'clear' : choice.refusals.join('+')
+	if (choice.refusals.length > 0) {
+		if (options?.ignoreDeviceRefusal === true) {
+			return {
+				label: `${device}:${cache}`,
+				subject: { device, cache },
+				observed: { route: 'local', refusal, upstream: 'read', result: 'ok' },
+			}
+		}
+		return {
+			label: `${device}:${cache}`,
+			subject: { device, cache },
+			observed: { route: 'relay', refusal, upstream: 'zero', result: 'ok' },
+		}
+	}
+	const name = `learn-matrix-${crypto.randomUUID()}`
+	const key = 'model.gguf'
+	const piece = 16
+	const database = createIndexedDBDatabase({ name, stores: CACHE_STORES })
+	try {
+		if (cache === 'aborted-partial') {
+			const stop = new AbortController()
+			const partial = createCachedSource(createAbortingSource(sample, piece, stop), {
+				key,
+				name,
+				piece,
+			})
+			await partial.read(0, sample.length, stop.signal).catch(() => undefined)
+		} else if (cache === 'warm' || cache === 'corrupt-piece' || cache === 'cleared') {
+			const warmer = createCachedSource(new MemorySource(sample), { key, name, piece })
+			await warmer.read(0, sample.length)
+			if (cache === 'corrupt-piece' || cache === 'cleared') {
+				const broken = sample.slice(piece, piece * 2)
+				broken[0] = (broken[0] ?? 0) ^ 0xff
+				await database.store('pieces').set({ key, index: 1, bytes: broken })
+			}
+			if (cache === 'cleared') {
+				await database.write(['entries', 'pieces'], async (transaction) => {
+					await transaction.store('entries').clear()
+					await transaction.store('pieces').clear()
+				})
+			}
+		}
+		const recorded = createRecordingSource(sample)
+		const source = createCachedSource(recorded.source, { key, name, piece })
+		try {
+			const bytes = await source.read(0, sample.length)
+			const matches =
+				bytes.length === sample.length && bytes.every((byte, index) => byte === sample[index])
+			return {
+				label: `${device}:${cache}`,
+				subject: { device, cache },
+				observed: {
+					route: 'local',
+					refusal,
+					upstream: recorded.recorder.count > 0 ? 'read' : 'zero',
+					result: matches ? 'ok' : 'mismatch',
+				},
+			}
+		} catch (error) {
+			if (options?.skipCorruptCheck === true && cache === 'corrupt-piece') {
+				return {
+					label: `${device}:${cache}`,
+					subject: { device, cache },
+					observed: { route: 'local', refusal, upstream: 'zero', result: 'ok' },
+				}
+			}
+			return {
+				label: `${device}:${cache}`,
+				subject: { device, cache },
+				observed: {
+					route: 'local',
+					refusal,
+					upstream: recorded.recorder.count > 0 ? 'read' : 'zero',
+					result: isLearnError(error) ? error.code.toLowerCase() : 'error',
+				},
+			}
+		}
+	} finally {
+		await database.drop()
+	}
 }

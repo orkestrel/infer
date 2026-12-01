@@ -10,12 +10,20 @@ import {
 	isWeightLayout,
 } from '@src/server'
 import { describe, expect, it, onTestFinished } from 'vitest'
+import { buildAdapterPair, TINY_ARCHITECTURE } from '../../setup.js'
 import { buildForwardBases, loadRecordedBackbone, loadThreadBackbone } from '../../setupServer.js'
 
 const BASES = buildForwardBases()
 const [LLAMA] = BASES
 const STATE = { past: 2, windows: [new Float32Array(4)], matrices: [new Float32Array(8)] }
 const CACHE = { rows: 2, keys: [new Float32Array(8)], values: [new Float32Array(8)] }
+const ADAPTER = {
+	digest: 'a'.repeat(64),
+	family: 'llama' as const,
+	alpha: 4,
+	scale: 1,
+	pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 7)],
+}
 
 describe('validators', () => {
 	it.for(BASES)(
@@ -62,12 +70,14 @@ describe('validators', () => {
 		const stop = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
 		expect(isForwardSetup({ ...options, host: { size: 8 }, stop })).toBe(true)
 		expect(isForwardSetup({ ...options, host: {}, stop })).toBe(true)
+		expect(isForwardSetup({ ...options, host: {}, stop, adapter: ADAPTER })).toBe(true)
 		expect(
 			[
 				{ ...serial.options, host: {}, stop },
 				{ ...options, host: {}, stop: new ArrayBuffer(4) },
 				{ ...options, host: {}, stop: new SharedArrayBuffer(2) },
 				{ ...options, host: { size: '8' }, stop },
+				{ ...options, host: {}, stop, adapter: { ...ADAPTER, pairs: [] } },
 				{ ...options, stop },
 			].some((value) => isForwardSetup(value)),
 		).toBe(false)
@@ -101,6 +111,10 @@ describe('validators', () => {
 				{ id: 7, command: 'load', input: { state: CACHE } },
 				{ id: 8, command: 'destroy', input: {} },
 				{ id: 9, command: 'shift', input: { keep: 1, discard: 2, rows: 5 } },
+				{ id: 10, command: 'adapt', input: {} },
+				{ id: 11, command: 'adapt', input: { digest: ADAPTER.digest, scale: 0.5 } },
+				{ id: 12, command: 'adapt', input: { adapter: ADAPTER } },
+				{ id: 13, command: 'adapt', input: { adapter: ADAPTER, scale: 0 } },
 			].every((value) => isForwardRequest(value)),
 		).toBe(true)
 		expect(
@@ -112,6 +126,10 @@ describe('validators', () => {
 				{ id: 1, command: 'destroy', input: { now: true } },
 				{ id: 1, command: 'load', input: { state: { ...CACHE, rows: 0 } } },
 				{ id: 1, command: 'shift', input: { keep: 1, discard: 2 } },
+				{ id: 1, command: 'adapt', input: { digest: 'short', scale: 1 } },
+				{ id: 1, command: 'adapt', input: { digest: ADAPTER.digest, scale: Number.NaN } },
+				{ id: 1, command: 'adapt', input: { adapter: { ...ADAPTER, pairs: [] } } },
+				{ id: 1, command: 'adapt', input: { scale: 1 } },
 			].some((value) => isForwardRequest(value)),
 		).toBe(false)
 	})
