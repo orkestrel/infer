@@ -5174,3 +5174,149 @@ export interface BackwardInterface {
 	/** Releases all training buffers, workers, and device resources. */
 	destroy(): Promise<void>
 }
+
+/**
+ * Configures the CPU backward engine over a started executor's context and a base's weights.
+ *
+ * @example
+ * ```ts
+ * const options: KernelBackwardOptions = { context, weights, executor }
+ * ```
+ */
+export interface KernelBackwardOptions {
+	/** Holds the context the executor started on. */
+	readonly context: ExecutorContext
+	/** Holds where the base's weights sit in the context's memory. */
+	readonly weights: WeightLayout
+	/** Holds the started executor whose kernels run base multiplies and transposes. */
+	readonly executor: ExecutorInterface
+	/** Holds the optional 64-character lowercase SHA-256 digest of the bound base file. */
+	readonly base?: Digest
+}
+
+/**
+ * Holds a compact inactive full-rank overlay tensor stored in `F32`, `BF16`, or `Q8_0` between
+ * LISA block rotations without keeping optimizer moments.
+ *
+ * @example
+ * ```ts
+ * const compact: CompactTensor = { format: 'F32', rows: 1, columns: 4, floats: new Float32Array(4) }
+ * ```
+ */
+export interface CompactTensor {
+	/** Names the compact storage encoding used for the overlay values. */
+	readonly format: SectionFormat
+	/** Holds the row count (`1` for 1D gain, bias, or factor vectors). */
+	readonly rows: number
+	/** Holds the column count (vector width for 1D tensors). */
+	readonly columns: number
+	/** Holds full-precision values when `format` is `'F32'`. */
+	readonly floats?: Float32Array
+	/** Holds packed bfloat16 code units when `format` is `'BF16'`. */
+	readonly halves?: Uint16Array
+	/** Holds packed Q8_0 block bytes when `format` is `'Q8_0'`. */
+	readonly bytes?: Uint8Array
+}
+
+/**
+ * Holds one active trainable parameter buffer together with its gradient accumulator and AdamW
+ * moment buffers.
+ *
+ * @example
+ * ```ts
+ * const slot: TrainSlot = {
+ * 	name: 'output_norm.weight',
+ * 	shape: [4],
+ * 	values: new Float32Array(4),
+ * 	grad: new Float32Array(4),
+ * 	first: new Float32Array(4),
+ * 	second: new Float32Array(4),
+ * }
+ * ```
+ */
+export interface TrainSlot {
+	/** Holds the canonical GGUF parameter name. */
+	readonly name: string
+	/** Holds the tensor shape dimensions in row-major order. */
+	readonly shape: readonly number[]
+	/** Holds the trainable `F32` parameter values. */
+	readonly values: Float32Array
+	/** Holds the accumulated `F32` gradients. */
+	readonly grad: Float32Array
+	/** Holds the `F32` AdamW first-moment buffer. */
+	readonly first: Float32Array
+	/** Holds the `F32` AdamW second-moment buffer. */
+	readonly second: Float32Array
+}
+
+/**
+ * Holds one active LoRA adapter pair's trainable `down` and `up` parameter slots beside its target
+ * metadata.
+ *
+ * @example
+ * ```ts
+ * const pair: TrainAdapterSlot = {
+ * 	name: 'blk.0.attn_q.weight',
+ * 	layer: 0,
+ * 	target: 'attn_q',
+ * 	rows: 4,
+ * 	columns: 4,
+ * 	rank: 2,
+ * 	alpha: 4,
+ * 	down,
+ * 	up,
+ * }
+ * ```
+ */
+export interface TrainAdapterSlot {
+	/** Holds the base GGUF tensor name this pair adapts. */
+	readonly name: string
+	/** Holds the zero-based decoder block index. */
+	readonly layer: number
+	/** Names the GGUF target stem. */
+	readonly target: AdapterTarget
+	/** Holds the output width of the base linear projection. */
+	readonly rows: number
+	/** Holds the input width of the base linear projection. */
+	readonly columns: number
+	/** Holds the low-rank inner dimension. */
+	readonly rank: number
+	/** Holds the positive scaling numerator applied as `alpha / rank`. */
+	readonly alpha: number
+	/** Holds the `[rank, columns]` `lora_a` trainable slot. */
+	readonly down: TrainSlot
+	/** Holds the `[rows, rank]` `lora_b` trainable slot. */
+	readonly up: TrainSlot
+}
+
+/**
+ * Holds one active full-rank section parameter slot beside its canonical target metadata.
+ *
+ * @example
+ * ```ts
+ * const entry: TrainSectionSlot = {
+ * 	name: 'output_norm.weight',
+ * 	target: 'output_norm',
+ * 	rows: 1,
+ * 	columns: 4,
+ * 	anchor: true,
+ * 	slot,
+ * }
+ * ```
+ */
+export interface TrainSectionSlot {
+	/** Holds the canonical GGUF tensor name. */
+	readonly name: string
+	/** Holds the zero-based decoder block index, or undefined for top-level tensors. */
+	readonly layer?: number
+	/** Names the weight target stem replaced by this slot. */
+	readonly target: SectionTarget
+	/** Holds the row count (`1` for 1D vectors). */
+	readonly rows: number
+	/** Holds the column count. */
+	readonly columns: number
+	/** True when this slot is a persistent anchor norm kept active across LISA rotations. */
+	readonly anchor: boolean
+	/** Holds the active trainable parameter and optimizer moment buffers. */
+	readonly slot: TrainSlot
+}

@@ -4228,3 +4228,32 @@ export const SECTION_KEYS = Object.freeze({
  */
 export const SECTION_TENSOR_PATTERN =
 	/^(?:blk\.(\d+)\.([a-z0-9_]+(?:\.(?:weight|bias))?)|(token_embd|output_norm|output)\.weight)$/
+
+/**
+ * Holds the default activation checkpointing segment width in tokens for segmented backward passes.
+ *
+ * @example
+ * ```ts
+ * BACKWARD_SEGMENT // 64
+ * ```
+ */
+export const BACKWARD_SEGMENT = 64
+
+/**
+ * Lists the full-rank section target stems that hold 1D RMS normalization gains kept active as
+ * persistent anchors during LISA block rotation.
+ *
+ * @example
+ * ```ts
+ * SECTION_NORM_TARGETS.includes('output_norm') // true
+ * ```
+ */
+export const SECTION_NORM_TARGETS = Object.freeze([
+	'attn_norm',
+	'attn_q_norm',
+	'attn_k_norm',
+	'ssm_norm',
+	'ffn_norm',
+	'post_attention_norm',
+	'output_norm',
+] as const)

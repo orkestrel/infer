@@ -1,0 +1,375 @@
+import { requireValue } from '@orkestrel/test'
+import {
+	Adapter,
+	computeMemoryLayout,
+	createKernelBackward,
+	createKernelForward,
+	digestBytes,
+	isAdapterOptions,
+	isLearnError,
+	isSectionOptions,
+	KernelBackward,
+	Section,
+} from '@src/core'
+import { describe, expect, it, onTestFinished } from 'vitest'
+import {
+	buildCompressedBase,
+	buildFormatPlan,
+	buildTinyBase,
+	buildTinyHybridBase,
+	buildTinyUntiedBase,
+	checkKernelFiniteDiff,
+	createBackboneOptions,
+	createConfiguredBackward,
+	matchesParameterSnapshots,
+	probeBackwardGradients,
+	requireAdapterOptions,
+	requireSectionOptions,
+	runBackwardSteps,
+	TINY_HYBRID_LIMIT,
+} from '../../../setup.js'
+
+const LLAMA_SPAN = { tokens: Uint32Array.of(1, 3, 5, 7, 2, 4, 6, 8), prompt: 2 } as const
+const HYBRID_SPAN = {
+	tokens: Uint32Array.of(2, 5, 1, 7, 4, 9, 3, 6, 8, 10, 11, 12, 13, 14, 15, 16),
+	prompt: 3,
+} as const
+const HYBRID_SECTION_SPAN = {
+	tokens: Uint32Array.of(2, 5, 1, 7, 4, 9, 3, 6),
+	prompt: 2,
+} as const
+
+describe('KernelBackward', () => {
+	it(
+		'matches Tier 2 central finite differences on Q4_K llama base with rank-4 lora across all 7 targets',
+		{ timeout: 25_000 },
+		async () => {
+			const { compressed } = buildCompressedBase(buildFormatPlan('Q4_K'))
+			const { backward, options } = await createConfiguredBackward(compressed, 16, {
+				mode: 'adapter',
+				segment: 64,
+				adapter: { rank: 4, alpha: 8, seed: 11 },
+			})
+			onTestFinished(async () => {
+				await backward.destroy()
+				await options.executor.destroy()
+			})
+			// Step once so lora_b is non-zero and exercises both down and up gradients.
+			await runBackwardSteps(backward, LLAMA_SPAN, 1, 1, 5e-2)
+			const report = await checkKernelFiniteDiff(backward, LLAMA_SPAN, 1e-3, 4)
+			expect(backward).toBeInstanceOf(KernelBackward)
+			expect(report.checked).toBeGreaterThan(80)
+			expect(report.cosine).toBeGreaterThanOrEqual(0.99995)
+			expect(report.maxError).toBeLessThanOrEqual(2e-3)
+		},
+	)
+
+	it(
+		'matches Tier 2 central finite differences on Q8_0 qwen35 base with rank-4 lora across all 12 adapter targets',
+		{ timeout: 25_000 },
+		async () => {
+			const base = buildTinyHybridBase(13, undefined, [], 'Q8_0')
+			const { backward, options } = await createConfiguredBackward(base, TINY_HYBRID_LIMIT, {
+				mode: 'adapter',
+				segment: 64,
+				adapter: { rank: 4, alpha: 8, seed: 19 },
+			})
+			onTestFinished(async () => {
+				await backward.destroy()
+				await options.executor.destroy()
+			})
+			await runBackwardSteps(backward, HYBRID_SPAN, 1, 1, 5e-2)
+			const report = await checkKernelFiniteDiff(backward, HYBRID_SPAN, 1e-3, 3)
+			expect(report.checked).toBeGreaterThan(100)
+			expect(report.cosine).toBeGreaterThanOrEqual(0.99995)
+			expect(report.maxError).toBeLessThanOrEqual(2e-3)
+		},
+	)
+
+	it('matches Tier 2 central finite differences across untied llama section targets including embeddings, norms, and output', async () => {
+		const base = buildTinyUntiedBase()
+		const { backward, options } = await createConfiguredBackward(base, 16, {
+			mode: 'section',
+			segment: 4,
+			section: {
+				layers: [0, 1],
+				targets: [
+					'attn_norm',
+					'attn_q',
+					'attn_k',
+					'attn_v',
+					'attn_output',
+					'ffn_norm',
+					'ffn_gate',
+					'ffn_up',
+					'ffn_down',
+					'token_embd',
+					'output_norm',
+					'output',
+				],
+			},
+		})
+		onTestFinished(async () => {
+			await backward.destroy()
+			await options.executor.destroy()
+		})
+		const report = await checkKernelFiniteDiff(backward, LLAMA_SPAN, 1e-3, 6)
+		expect(report.checked).toBeGreaterThan(100)
+		expect(report.cosine).toBeGreaterThanOrEqual(0.99995)
+		expect(report.maxError).toBeLessThanOrEqual(2e-3)
+	})
+
+	it(
+		'matches Tier 2 central finite differences across all qwen35 section targets including delta conv, dt, a, ssm_norm, and q/k norms',
+		{ timeout: 25_000 },
+		async () => {
+			const base = buildTinyHybridBase(13, undefined, [], 'Q8_0')
+			const { backward, options } = await createConfiguredBackward(base, TINY_HYBRID_LIMIT, {
+				mode: 'section',
+				segment: 5,
+				section: {
+					layers: [2, 3],
+					targets: [
+						'attn_norm',
+						'attn_q',
+						'attn_k',
+						'attn_v',
+						'attn_q_norm',
+						'attn_k_norm',
+						'attn_output',
+						'attn_qkv',
+						'attn_gate',
+						'ssm_beta',
+						'ssm_alpha',
+						'ssm_conv1d',
+						'ssm_dt',
+						'ssm_a',
+						'ssm_norm',
+						'ssm_out',
+						'post_attention_norm',
+						'ffn_gate',
+						'ffn_up',
+						'ffn_down',
+						'output_norm',
+					],
+				},
+			})
+			onTestFinished(async () => {
+				await backward.destroy()
+				await options.executor.destroy()
+			})
+			const report = await checkKernelFiniteDiff(backward, HYBRID_SECTION_SPAN, 1e-3, 3)
+			expect(report.checked).toBeGreaterThan(80)
+			expect(report.cosine).toBeGreaterThanOrEqual(0.99995)
+			expect(report.maxError).toBeLessThanOrEqual(2e-3)
+		},
+	)
+
+	it('matches segmented K=5 gradients against unsegmented K=L gradients within 1e-6 on Q8_0 qwen35', async () => {
+		const base = buildTinyHybridBase(19, undefined, [], 'Q8_0')
+		const segmented = await createConfiguredBackward(base, TINY_HYBRID_LIMIT, {
+			mode: 'adapter',
+			segment: 5,
+			adapter: { rank: 4, alpha: 8, seed: 29 },
+		})
+		const full = await createConfiguredBackward(base, TINY_HYBRID_LIMIT, {
+			mode: 'adapter',
+			segment: HYBRID_SPAN.tokens.length,
+			adapter: { rank: 4, alpha: 8, seed: 29 },
+		})
+		onTestFinished(async () => {
+			await segmented.backward.destroy()
+			await segmented.options.executor.destroy()
+			await full.backward.destroy()
+			await full.options.executor.destroy()
+		})
+		await runBackwardSteps(full.backward, HYBRID_SPAN, 1, 1, 2e-2)
+		const sharedWeights = await full.backward.snapshot()
+		await segmented.backward.restore(sharedWeights)
+		const gradSeg = await probeBackwardGradients(segmented.backward, HYBRID_SPAN)
+		const gradFull = await probeBackwardGradients(full.backward, HYBRID_SPAN)
+		const maxDiff = gradSeg.reduce((worst, state, idx) => {
+			const other = requireValue(gradFull[idx], 'matching full grad')
+			return state.first.reduce((inner, val, elem) => {
+				const ref = other.first[elem] ?? 0
+				const denom = Math.max(1, Math.abs(val), Math.abs(ref))
+				return Math.max(inner, Math.abs(val - ref) / denom)
+			}, worst)
+		}, 0)
+		expect(maxDiff).toBeLessThanOrEqual(1e-6)
+	})
+
+	it('leaves frozen base weight bytes in kernel memory SHA-256 immutable across adapter and LISA training', async () => {
+		const base = buildTinyHybridBase(23, undefined, [], 'Q8_0')
+		const { backward, options } = await createConfiguredBackward(base, TINY_HYBRID_LIMIT, {
+			mode: 'section',
+			segment: 64,
+			section: { blocks: 1, interval: 2, norms: true, format: 'BF16' },
+		})
+		onTestFinished(async () => {
+			await backward.destroy()
+			await options.executor.destroy()
+		})
+		const layout = computeMemoryLayout(options.context.architecture, options.context.limit)
+		const rawBytes = new Uint8Array(
+			options.context.memory.buffer,
+			layout.weights,
+			options.weights.length - layout.weights,
+		)
+		const digestBefore = await digestBytes(rawBytes.slice())
+		await runBackwardSteps(backward, HYBRID_SPAN, 1, 5, 1e-2)
+		const digestAfter = await digestBytes(rawBytes.slice())
+		expect(digestAfter).toBe(digestBefore)
+	})
+
+	it('rotates LISA active blocks while preserving anchor norms, bounding active moments, and exporting a valid section patch', async () => {
+		const base = buildTinyHybridBase(29, undefined, [], 'Q8_0')
+		const { backward, options } = await createConfiguredBackward(base, TINY_HYBRID_LIMIT, {
+			mode: 'section',
+			segment: 64,
+			section: { blocks: 1, interval: 2, norms: true, format: 'Q8_0' },
+		})
+		onTestFinished(async () => {
+			await backward.destroy()
+			await options.executor.destroy()
+		})
+		const snap0 = await backward.snapshot()
+		const activeLayers0 = new Set(
+			snap0
+				.filter((state) => state.first.length > 0 && state.name.includes('ffn_down'))
+				.map((state) => state.name),
+		)
+		expect(activeLayers0.size).toBe(1)
+		await runBackwardSteps(backward, HYBRID_SPAN, 1, 4, 1e-2)
+		const snap4 = await backward.snapshot()
+		const activeDown4 = snap4.filter(
+			(state) => state.first.length > 0 && state.name.includes('ffn_down'),
+		)
+		const inactiveOverlays4 = snap4.filter((state) => state.first.length === 0)
+		const anchorNorms4 = snap4.filter(
+			(state) => state.first.length > 0 && state.name.includes('norm'),
+		)
+		expect(activeDown4).toHaveLength(1)
+		expect(inactiveOverlays4.length).toBeGreaterThan(0)
+		expect(anchorNorms4.length).toBeGreaterThanOrEqual(8)
+
+		const exported = await backward.export()
+		expect(isSectionOptions(exported)).toBe(true)
+		const section = new Section(requireSectionOptions(exported))
+		const forward = createKernelForward({
+			context: options.context,
+			weights: options.weights,
+			executor: options.executor,
+			patch: section,
+		})
+		onTestFinished(() => forward.destroy())
+		const scored = await requireValue(forward.score, 'forward score').call(forward, {
+			sequence: Array.from(HYBRID_SPAN.tokens),
+			prompt: HYBRID_SPAN.prompt,
+			check: () => undefined,
+		})
+		await backward.zero()
+		const reading = await backward.accumulate(HYBRID_SPAN)
+		expect(Math.abs(scored.loss - reading.loss)).toBeLessThanOrEqual(1e-2)
+	})
+
+	it('produces bit-exact 10-step weights across 5-step snapshot, restore, and 5-step resume in adapter and LISA section modes', async () => {
+		const base = buildTinyBase()
+		const plans = [
+			{ mode: 'adapter' as const, segment: 4, adapter: { rank: 4, alpha: 8, seed: 37 } },
+			{
+				mode: 'section' as const,
+				segment: 4,
+				section: { blocks: 1, interval: 3, norms: true, format: 'BF16' as const },
+			},
+		] as const
+		for (const plan of plans) {
+			const continuous = await createConfiguredBackward(base, 16, plan)
+			const resumed = await createConfiguredBackward(base, 16, plan)
+			onTestFinished(async () => {
+				await continuous.backward.destroy()
+				await continuous.options.executor.destroy()
+				await resumed.backward.destroy()
+				await resumed.options.executor.destroy()
+			})
+			await runBackwardSteps(continuous.backward, LLAMA_SPAN, 1, 10, 1e-2)
+			await runBackwardSteps(resumed.backward, LLAMA_SPAN, 1, 5, 1e-2)
+			const checkpoint = await resumed.backward.snapshot()
+			const fresh = await createConfiguredBackward(base, 16, plan)
+			onTestFinished(async () => {
+				await fresh.backward.destroy()
+				await fresh.options.executor.destroy()
+			})
+			await fresh.backward.restore(checkpoint)
+			await runBackwardSteps(fresh.backward, LLAMA_SPAN, 6, 5, 1e-2)
+			const expected = await continuous.backward.snapshot()
+			const actual = await fresh.backward.snapshot()
+			expect(matchesParameterSnapshots(actual, expected)).toBe(true)
+		}
+	})
+
+	it('exports a valid Adapter whose KernelForward score matches the backward training loss', async () => {
+		const base = buildTinyBase()
+		const { backward, options } = await createConfiguredBackward(base, 16, {
+			mode: 'adapter',
+			segment: 64,
+			adapter: { rank: 4, alpha: 8, seed: 43 },
+		})
+		onTestFinished(async () => {
+			await backward.destroy()
+			await options.executor.destroy()
+		})
+		const { losses } = await runBackwardSteps(backward, LLAMA_SPAN, 1, 5, 5e-2)
+		expect(losses.at(-1)).toBeLessThan(losses[0] ?? Number.POSITIVE_INFINITY)
+		const exported = await backward.export()
+		expect(isAdapterOptions(exported)).toBe(true)
+		const adapter = new Adapter(requireAdapterOptions(exported))
+		const forward = createKernelForward({
+			context: options.context,
+			weights: options.weights,
+			executor: options.executor,
+			adapter,
+		})
+		onTestFinished(() => forward.destroy())
+		const scored = await requireValue(forward.score, 'forward score').call(forward, {
+			sequence: Array.from(LLAMA_SPAN.tokens),
+			prompt: LLAMA_SPAN.prompt,
+			check: () => undefined,
+		})
+		await backward.zero()
+		const reading = await backward.accumulate(LLAMA_SPAN)
+		expect(Math.abs(scored.loss - reading.loss)).toBeLessThanOrEqual(1e-5)
+	})
+
+	it('rejects aborted signals with ABORT, unconfigured calls with ARGUMENT, and calls after destroy with DESTROYED', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 16)
+		const backward = createKernelBackward({
+			context: options.context,
+			weights: options.weights,
+			executor: options.executor,
+			base: options.digest,
+		})
+		onTestFinished(async () => {
+			await backward.destroy()
+			await options.executor.destroy()
+		})
+		const unconfigured = await backward.zero().catch((error: unknown) => error)
+		expect(isLearnError(unconfigured)).toBe(true)
+		expect(unconfigured).toMatchObject({ code: 'ARGUMENT' })
+
+		await backward.configure({ mode: 'adapter', adapter: { rank: 2, alpha: 4 } })
+		const controller = new AbortController()
+		controller.abort('stop')
+		const aborted = await backward
+			.accumulate(LLAMA_SPAN, controller.signal)
+			.catch((error: unknown) => error)
+		expect(isLearnError(aborted)).toBe(true)
+		expect(aborted).toMatchObject({ code: 'ABORT' })
+
+		await backward.destroy()
+		await backward.destroy()
+		const destroyed = await backward.zero().catch((error: unknown) => error)
+		expect(isLearnError(destroyed)).toBe(true)
+		expect(destroyed).toMatchObject({ code: 'DESTROYED' })
+	})
+})

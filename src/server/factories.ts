@@ -1,9 +1,16 @@
-import type { ForwardInterface, ThreadHostInterface, ThreadHostOptions } from '@src/core'
+import type {
+	BackwardInterface,
+	ForwardInterface,
+	ThreadHostInterface,
+	ThreadHostOptions,
+} from '@src/core'
 import type { MessagePort } from 'node:worker_threads'
 import type {
+	BackwardSetup,
 	FileSourceInput,
 	ForwardSetup,
 	RangeHandlerOptions,
+	ThreadBackwardInput,
 	ThreadForwardInput,
 } from './types.js'
 import { isFiniteNumber } from '@orkestrel/contract'
@@ -25,7 +32,9 @@ import {
 import { once } from 'node:events'
 import { stat } from 'node:fs/promises'
 import { Worker } from 'node:worker_threads'
-import { FORWARD_BOOTSTRAP } from './constants.js'
+import { BACKWARD_BOOTSTRAP, FORWARD_BOOTSTRAP } from './constants.js'
+import { BackwardWorker } from './backwards/BackwardWorker.js'
+import { ThreadBackward } from './backwards/ThreadBackward.js'
 import { ForwardWorker } from './forwards/ForwardWorker.js'
 import { ThreadForward } from './forwards/ThreadForward.js'
 import { serveRange } from './handlers.js'
@@ -234,4 +243,82 @@ export async function createThreadForward(
  */
 export function createForwardWorker(port: MessagePort): ForwardWorker {
 	return new ForwardWorker(port)
+}
+
+/**
+ * Creates a backward training seam that runs `KernelBackward` inside a dedicated Node worker
+ * thread over shared WebAssembly memory, resolving once the worker reports ready.
+ *
+ * @param input - Shared-memory context, base weights, optional base digest, kernel host options,
+ * module address, and timeout
+ * @param signal - Cancels the worker start; it then rejects with the `ABORT` code
+ * @returns The off-thread backward engine
+ *
+ * @example
+ * ```ts
+ * const backward = await createThreadBackward({ context, weights, host: { size: 4 } })
+ * await backward.destroy()
+ * ```
+ */
+export async function createThreadBackward(
+	input: ThreadBackwardInput,
+	signal?: AbortSignal,
+): Promise<BackwardInterface> {
+	const { context, weights, base, host = {}, address = import.meta.url } = input
+	if (!(context.memory.buffer instanceof SharedArrayBuffer)) {
+		throw new LearnError(
+			'A thread backward runs over a shared memory, and the context memory is not shared.',
+			{ code: 'ARGUMENT' },
+		)
+	}
+	const timeout = resolveThreadTimeout(input.timeout)
+	const deadline = createThreadDeadline(timeout, signal)
+	const stop = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
+	const worker = new Worker(BACKWARD_BOOTSTRAP, {
+		eval: true,
+		workerData: { address: String(address) },
+	})
+	const setup: BackwardSetup = {
+		context,
+		weights,
+		...(base === undefined ? {} : { base }),
+		host,
+		stop,
+	}
+	worker.postMessage(setup)
+	await raceThreadStart(
+		async (scope) => {
+			const [reply]: readonly unknown[] = await Promise.race([
+				once(worker, 'message', { signal: scope }),
+				once(worker, 'exit', { signal: scope }).then((codes: readonly unknown[]) => {
+					throw new LearnError(
+						`The backward worker exited with code ${String(codes[0])} before it reported ready.`,
+						{ code: 'THREAD', context: { exit: codes[0] } },
+					)
+				}),
+			])
+			checkThreadReply(reply, 0)
+		},
+		() => worker.terminate(),
+		deadline,
+		signal,
+	)
+	return new ThreadBackward(worker, { stop, timeout })
+}
+
+/**
+ * Creates the worker side of a thread backward over the worker's parent port.
+ *
+ * @param port - The worker's parent port
+ * @returns The backward worker instance
+ *
+ * @example
+ * ```ts
+ * import { parentPort } from 'node:worker_threads'
+ *
+ * if (parentPort !== null) createBackwardWorker(parentPort)
+ * ```
+ */
+export function createBackwardWorker(port: MessagePort): BackwardWorker {
+	return new BackwardWorker(port)
 }

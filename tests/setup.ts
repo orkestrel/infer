@@ -1,9 +1,11 @@
 import type {
 	AdaptCommand,
+	AdapterOptions,
 	AdapterPair,
 	AdapterTarget,
 	BackboneInterface,
 	BackboneOptions,
+	BackwardInterface,
 	ByteSourceInterface,
 	CacheState,
 	Calibration,
@@ -44,12 +46,14 @@ import type {
 	GGUFTensor,
 	LearnErrorContext,
 	MultiplyCommand,
+	ParameterState,
 	SafetensorsFormat,
 	SamplerInterface,
 	SamplerOptions,
 	ScoreResult,
 	SectionEntry,
 	SectionFormat,
+	SectionOptions,
 	SectionTarget,
 	EncoderInterface,
 	EncoderOptions,
@@ -61,7 +65,9 @@ import type {
 	ThreadHostOptions,
 	ThreadProgram,
 	ThreadSetup,
+	TokenSpan,
 	TokenizerInterface,
+	TrainPlan,
 	WeightFormat,
 	JPEGBits,
 	JPEGFrame,
@@ -79,7 +85,9 @@ import type { RecorderInterface } from '@orkestrel/test'
 import {
 	Adapter,
 	ADAPTER_KEYS,
+	ADAPTER_TARGETS,
 	ADAPTER_TARGET_SPECS,
+	ARCHITECTURE_FAMILIES,
 	SECTION_KEYS,
 	SECTION_TARGET_SUFFIXES,
 	buildByteTable,
@@ -103,6 +111,7 @@ import {
 	computeTensorDimensions,
 	createBackbone,
 	createHead,
+	createKernelBackward,
 	createSampler,
 	createSerialExecutor,
 	createThreadExecutor,
@@ -157,6 +166,8 @@ import {
 	createDrafter,
 	ACTIVATION_FORMATS,
 	buildQuantizeArguments,
+	isAdapterOptions,
+	isSectionOptions,
 	Kernel,
 	KernelForward,
 	attendRows,
@@ -179,6 +190,9 @@ import {
 	computeDecay,
 	computeRotaryImage,
 	computeRotaryTable,
+	computeRotaryAxes,
+	computeChannels,
+	computeRowPasses,
 	computeRowScale,
 	computeSigmoid,
 	convolveRows,
@@ -13977,4 +13991,2329 @@ export function computeTransposeReference(
 		}
 	}
 	return out
+}
+
+/** Names a planted mathematical defect injected into the Tier 1 Float64 backward reference. */
+export type F64BackwardFault =
+	| 'flipRopeSin'
+	| 'dropGqaGroup'
+	| 'dropDeltaOuter'
+	| 'zeroCrossSegmentDS'
+	| 'flipSoftplusHighZ'
+	| 'perturbBoundaryWindow'
+
+/** Holds a synthetic Float64 decoder model for Tier 1 central finite-difference proofs. */
+export interface F64Model {
+	readonly architecture: Architecture
+	readonly tied: boolean
+	readonly params: ReadonlyMap<string, Float64Array>
+	readonly loraRank?: number
+	readonly loraAlpha?: number
+}
+
+/** Reports the worst finite-difference error and cosine similarity across checked coordinates. */
+export interface FiniteDiffReport {
+	readonly checked: number
+	readonly maxError: number
+	readonly worstName: string
+	readonly cosine: number
+}
+
+/** Holds the Tier 1 tiny Llama architecture (`layers=2, dim=16, width=32, queries=4, groups=2, head=4, vocab=24`). */
+export const F64_LLAMA_ARCH: Architecture = Object.freeze({
+	family: 'llama',
+	dimension: 16,
+	layers: 2,
+	queries: 4,
+	groups: 2,
+	head: 4,
+	rotary: 4,
+	width: 32,
+	vocabulary: 24,
+	theta: 10_000,
+	epsilon: 1e-5,
+})
+
+/** Holds the Tier 1 tiny Qwen3.5 architecture with `Gk = Gv = 2` and partial `rotary = 4` of `head = 8`. */
+export const F64_QWEN35_EQUAL_ARCH: Architecture = Object.freeze({
+	family: 'qwen35',
+	dimension: 16,
+	layers: 4,
+	queries: 4,
+	groups: 2,
+	head: 8,
+	rotary: 4,
+	width: 32,
+	vocabulary: 24,
+	theta: 10_000,
+	epsilon: 1e-6,
+	delta: Object.freeze({ interval: 2, keys: 2, values: 2, head: 8, taps: 4 }),
+	sections: Object.freeze([1, 1, 0]),
+})
+
+/** Holds the Tier 1 tiny Qwen3.5 architecture with 4B-style grouped `Gk = 2, Gv = 4` and partial `rotary = 4` of `head = 8`. */
+export const F64_QWEN35_GROUPED_ARCH: Architecture = Object.freeze({
+	family: 'qwen35',
+	dimension: 16,
+	layers: 4,
+	queries: 4,
+	groups: 2,
+	head: 8,
+	rotary: 4,
+	width: 32,
+	vocabulary: 24,
+	theta: 10_000,
+	epsilon: 1e-6,
+	delta: Object.freeze({ interval: 2, keys: 2, values: 4, head: 8, taps: 4 }),
+	sections: Object.freeze([1, 1, 0]),
+})
+
+/**
+ * Builds a deterministic Float64 decoder model with optional untied output, LoRA pairs, and
+ * `z > 20.5` softplus threshold coverage.
+ *
+ * @param architecture - Decoder shape
+ * @param options - Tied/untied flag, seed, optional LoRA rank/alpha, and optional high-z flag
+ * @returns The constructed `F64Model`
+ */
+export function buildF64Model(
+	architecture: Architecture,
+	options: {
+		readonly tied: boolean
+		readonly seed: number
+		readonly lora?: { readonly rank: number; readonly alpha: number }
+		readonly highZ?: boolean
+	},
+): F64Model {
+	const rand = seededRandom(options.seed)
+	const params = new Map<string, Float64Array>()
+	const { family, dimension, layers, vocabulary, delta } = architecture
+	const mixers = computeMixers(architecture)
+	const tables = BLOCK_TENSORS[family]
+
+	const emb = new Float64Array(vocabulary * dimension)
+	for (let i = 0; i < emb.length; i += 1) emb[i] = (rand() * 2 - 1) * 0.25
+	params.set('token_embd.weight', emb)
+
+	const outNorm = new Float64Array(dimension)
+	for (let i = 0; i < outNorm.length; i += 1) outNorm[i] = 0.8 + rand() * 0.4
+	params.set('output_norm.weight', outNorm)
+
+	if (!options.tied) {
+		const out = new Float64Array(vocabulary * dimension)
+		for (let i = 0; i < out.length; i += 1) out[i] = (rand() * 2 - 1) * 0.25
+		params.set('output.weight', out)
+	}
+
+	for (let layer = 0; layer < layers; layer += 1) {
+		const mixer = mixers[layer] ?? 'attention'
+		for (const suffix of Object.keys(tables[mixer])) {
+			const dims = computeTensorDimensions(suffix, architecture)
+			const size = computeElements(dims)
+			const arr = new Float64Array(size)
+			if (suffix.endsWith('_norm.weight')) {
+				for (let i = 0; i < size; i += 1) arr[i] = 0.8 + rand() * 0.4
+			} else if (suffix === 'ssm_a') {
+				for (let i = 0; i < size; i += 1) arr[i] = -(0.02 + rand() * 0.06)
+			} else if (suffix === 'ssm_dt.bias') {
+				for (let i = 0; i < size; i += 1) {
+					arr[i] = options.highZ === true && i === 0 ? 21.5 : -0.5 + rand() * 1.0
+				}
+			} else if (suffix === 'ssm_conv1d.weight') {
+				for (let i = 0; i < size; i += 1) arr[i] = (rand() * 2 - 1) * 0.35
+			} else {
+				const scale = 0.2 / Math.sqrt(dims[0] ?? 1)
+				for (let i = 0; i < size; i += 1) arr[i] = (rand() * 2 - 1) * scale
+			}
+			params.set(`blk.${layer}.${suffix}`, arr)
+		}
+		if (options.lora !== undefined) {
+			const { rank } = options.lora
+			for (const target of ADAPTER_TARGETS) {
+				const suffix = `${target}.weight`
+				if (!Object.hasOwn(tables[mixer], suffix)) continue
+				const dims = computeTensorDimensions(suffix, architecture)
+				const cols = dims[0] ?? 1
+				const rows = dims[1] ?? 1
+				const down = new Float64Array(rank * cols)
+				const up = new Float64Array(rows * rank)
+				for (let i = 0; i < down.length; i += 1) down[i] = (rand() * 2 - 1) * 0.2
+				for (let i = 0; i < up.length; i += 1) up[i] = (rand() * 2 - 1) * 0.2
+				params.set(`blk.${layer}.${target}.weight.lora_a`, down)
+				params.set(`blk.${layer}.${target}.weight.lora_b`, up)
+			}
+		}
+	}
+	void delta
+	return {
+		architecture,
+		tied: options.tied,
+		params,
+		...(options.lora === undefined
+			? {}
+			: { loraRank: options.lora.rank, loraAlpha: options.lora.alpha }),
+	}
+}
+
+/**
+ * Runs one Float64 linear projection `Y = X * W^T (+ factor * X * A^T * B^T)` for `count` rows.
+ *
+ * @param x - Input rows `[count, cols]`
+ * @param w - Base weights `[rows, cols]`
+ * @param rows - Output width
+ * @param cols - Input width
+ * @param count - Row count
+ * @param down - Optional LoRA `lora_a` `[rank, cols]`
+ * @param up - Optional LoRA `lora_b` `[rows, rank]`
+ * @param rank - Optional LoRA rank
+ * @param factor - Optional LoRA scaling factor
+ * @returns Output rows `[count, rows]`
+ */
+export function forwardF64Linear(
+	x: Float64Array,
+	w: Float64Array,
+	rows: number,
+	cols: number,
+	count: number,
+	down?: Float64Array,
+	up?: Float64Array,
+	rank = 0,
+	factor = 0,
+): Float64Array {
+	const y = new Float64Array(count * rows)
+	for (let t = 0; t < count; t += 1) {
+		for (let r = 0; r < rows; r += 1) {
+			let sum = 0
+			for (let c = 0; c < cols; c += 1) {
+				sum += (x[t * cols + c] ?? 0) * (w[r * cols + c] ?? 0)
+			}
+			y[t * rows + r] = sum
+		}
+	}
+	if (down !== undefined && up !== undefined && rank > 0 && factor !== 0) {
+		const h = new Float64Array(count * rank)
+		for (let t = 0; t < count; t += 1) {
+			for (let r = 0; r < rank; r += 1) {
+				let sum = 0
+				for (let c = 0; c < cols; c += 1) sum += (x[t * cols + c] ?? 0) * (down[r * cols + c] ?? 0)
+				h[t * rank + r] = sum
+			}
+		}
+		for (let t = 0; t < count; t += 1) {
+			for (let out = 0; out < rows; out += 1) {
+				let sum = 0
+				for (let r = 0; r < rank; r += 1) sum += (up[out * rank + r] ?? 0) * (h[t * rank + r] ?? 0)
+				y[t * rows + out] = (y[t * rows + out] ?? 0) + factor * sum
+			}
+		}
+	}
+	return y
+}
+
+/**
+ * Runs one Float64 linear projection backward, accumulating `dX`, `dW`, and optional LoRA `dA`/`dB`.
+ *
+ * @param x - Forward input `[count, cols]`
+ * @param dy - Upstream gradient `[count, rows]`
+ * @param w - Base weights `[rows, cols]`
+ * @param dx - Input gradient accumulator `[count, cols]`
+ * @param dw - Weight gradient accumulator `[rows, cols]`
+ * @param rows - Output width
+ * @param cols - Input width
+ * @param count - Row count
+ * @param down - Optional LoRA `lora_a`
+ * @param up - Optional LoRA `lora_b`
+ * @param dDown - Optional LoRA `lora_a` grad
+ * @param dUp - Optional LoRA `lora_b` grad
+ * @param rank - Optional LoRA rank
+ * @param factor - Optional LoRA factor
+ */
+export function backwardF64Linear(
+	x: Float64Array,
+	dy: Float64Array,
+	w: Float64Array,
+	dx: Float64Array,
+	dw: Float64Array,
+	rows: number,
+	cols: number,
+	count: number,
+	down?: Float64Array,
+	up?: Float64Array,
+	dDown?: Float64Array,
+	dUp?: Float64Array,
+	rank = 0,
+	factor = 0,
+): void {
+	for (let t = 0; t < count; t += 1) {
+		for (let c = 0; c < cols; c += 1) {
+			let sum = dx[t * cols + c] ?? 0
+			for (let r = 0; r < rows; r += 1) sum += (dy[t * rows + r] ?? 0) * (w[r * cols + c] ?? 0)
+			dx[t * cols + c] = sum
+		}
+	}
+	for (let r = 0; r < rows; r += 1) {
+		for (let c = 0; c < cols; c += 1) {
+			let sum = dw[r * cols + c] ?? 0
+			for (let t = 0; t < count; t += 1) sum += (dy[t * rows + r] ?? 0) * (x[t * cols + c] ?? 0)
+			dw[r * cols + c] = sum
+		}
+	}
+	if (
+		down !== undefined &&
+		up !== undefined &&
+		dDown !== undefined &&
+		dUp !== undefined &&
+		rank > 0 &&
+		factor !== 0
+	) {
+		const h = new Float64Array(count * rank)
+		const dh = new Float64Array(count * rank)
+		for (let t = 0; t < count; t += 1) {
+			for (let r = 0; r < rank; r += 1) {
+				let hSum = 0
+				for (let c = 0; c < cols; c += 1) hSum += (x[t * cols + c] ?? 0) * (down[r * cols + c] ?? 0)
+				h[t * rank + r] = hSum
+				let dhSum = 0
+				for (let out = 0; out < rows; out += 1) {
+					dhSum += (dy[t * rows + out] ?? 0) * (up[out * rank + r] ?? 0)
+				}
+				dh[t * rank + r] = factor * dhSum
+			}
+		}
+		for (let out = 0; out < rows; out += 1) {
+			for (let r = 0; r < rank; r += 1) {
+				let sum = dUp[out * rank + r] ?? 0
+				for (let t = 0; t < count; t += 1) {
+					sum += factor * (dy[t * rows + out] ?? 0) * (h[t * rank + r] ?? 0)
+				}
+				dUp[out * rank + r] = sum
+			}
+		}
+		for (let r = 0; r < rank; r += 1) {
+			for (let c = 0; c < cols; c += 1) {
+				let sum = dDown[r * cols + c] ?? 0
+				for (let t = 0; t < count; t += 1) sum += (dh[t * rank + r] ?? 0) * (x[t * cols + c] ?? 0)
+				dDown[r * cols + c] = sum
+			}
+		}
+		for (let t = 0; t < count; t += 1) {
+			for (let c = 0; c < cols; c += 1) {
+				let sum = dx[t * cols + c] ?? 0
+				for (let r = 0; r < rank; r += 1) sum += (dh[t * rank + r] ?? 0) * (down[r * cols + c] ?? 0)
+				dx[t * cols + c] = sum
+			}
+		}
+	}
+}
+
+/**
+ * Runs Float64 RMS normalization forward over `rows` rows of width `width`.
+ *
+ * @param x - Input rows
+ * @param gain - Gain vector
+ * @param rows - Number of rows
+ * @param width - Width of each row
+ * @param epsilon - Variance stability floor
+ * @returns Normalized rows
+ */
+export function forwardF64Norm(
+	x: Float64Array,
+	gain: Float64Array,
+	rows: number,
+	width: number,
+	epsilon: number,
+): Float64Array {
+	const out = new Float64Array(rows * width)
+	for (let r = 0; r < rows; r += 1) {
+		const base = r * width
+		let sq = 0
+		for (let j = 0; j < width; j += 1) {
+			const v = x[base + j] ?? 0
+			sq += v * v
+		}
+		const scale = 1 / Math.sqrt(sq / width + epsilon)
+		for (let j = 0; j < width; j += 1) {
+			out[base + j] = (gain[j] ?? 0) * (x[base + j] ?? 0) * scale
+		}
+	}
+	return out
+}
+
+/**
+ * Runs Float64 RMS normalization backward over `rows` rows of width `width`.
+ *
+ * @param x - Forward input rows
+ * @param dy - Upstream gradients
+ * @param gain - Gain vector
+ * @param dGain - Gain gradient accumulator
+ * @param rows - Number of rows
+ * @param width - Width of each row
+ * @param epsilon - Variance stability floor
+ * @returns Input gradients `dX`
+ */
+export function backwardF64Norm(
+	x: Float64Array,
+	dy: Float64Array,
+	gain: Float64Array,
+	dGain: Float64Array,
+	rows: number,
+	width: number,
+	epsilon: number,
+): Float64Array {
+	const dx = new Float64Array(rows * width)
+	for (let r = 0; r < rows; r += 1) {
+		const base = r * width
+		let sq = 0
+		for (let j = 0; j < width; j += 1) {
+			const v = x[base + j] ?? 0
+			sq += v * v
+		}
+		const scale = 1 / Math.sqrt(sq / width + epsilon)
+		let dot = 0
+		for (let j = 0; j < width; j += 1) {
+			const xv = x[base + j] ?? 0
+			const dyv = dy[base + j] ?? 0
+			const gv = gain[j] ?? 0
+			dot += gv * dyv * xv
+			dGain[j] = (dGain[j] ?? 0) + dyv * xv * scale
+		}
+		const coeff = ((scale * scale) / width) * dot
+		for (let j = 0; j < width; j += 1) {
+			dx[base + j] = scale * ((gain[j] ?? 0) * (dy[base + j] ?? 0) - coeff * (x[base + j] ?? 0))
+		}
+	}
+	return dx
+}
+
+/**
+ * Rotates Float64 query or key heads in place, forward (`sign = 1`) or backward transpose (`sign = -1`).
+ *
+ * @param data - `[count, heads * head]` heads rotated in place
+ * @param heads - Number of heads per token
+ * @param head - Width of each head
+ * @param rotary - Leading rotary width
+ * @param interleaved - Interleaved vs half-split pairing
+ * @param table - Precomputed `(cos, sin)` table
+ * @param axes - Axis map per rotary pair
+ * @param startPos - First token position
+ * @param count - Token count
+ * @param sign - `+1` for forward rotation, `-1` for backward transpose
+ */
+export function rotateF64Heads(
+	data: Float64Array,
+	heads: number,
+	head: number,
+	rotary: number,
+	interleaved: boolean,
+	table: Float64Array,
+	axes: readonly number[],
+	startPos: number,
+	count: number,
+	sign: 1 | -1,
+): void {
+	const half = rotary / 2
+	for (let t = 0; t < count; t += 1) {
+		const pos = startPos + t
+		for (let h = 0; h < heads; h += 1) {
+			const base = (t * heads + h) * head
+			for (let pair = 0; pair < half; pair += 1) {
+				const value = (axes[pair] ?? 3) === 3 ? 0 : pos
+				const angle = 2 * (value * half + pair)
+				const cos = table[angle] ?? 1
+				const sin = (table[angle + 1] ?? 0) * sign
+				const offA = base + (interleaved ? 2 * pair : pair)
+				const offB = base + (interleaved ? 2 * pair + 1 : pair + half)
+				const a = data[offA] ?? 0
+				const b = data[offB] ?? 0
+				data[offA] = a * cos - b * sin
+				data[offB] = b * cos + a * sin
+			}
+		}
+	}
+}
+
+/**
+ * Evaluates pure Float64 segmented forward + exact analytical backward for an `F64Model`, returning
+ * scalar cross-entropy loss and exact parameter gradients (with optional planted fault controls).
+ *
+ * @param model - Float64 synthetic decoder model
+ * @param tokens - Token id sequence
+ * @param prompt - Leading prompt token count excluded from loss
+ * @param segment - Activation checkpointing segment width
+ * @param fault - Optional planted negative-control defect
+ * @returns Scalar loss and map of Float64 gradients for every parameter tensor
+ */
+export function evaluateF64Backward(
+	model: F64Model,
+	tokens: readonly number[],
+	prompt: number,
+	segment: number,
+	fault?: F64BackwardFault,
+	lossOnly = false,
+): { readonly loss: number; readonly grads: ReadonlyMap<string, Float64Array> } {
+	const { architecture, tied, params, loraRank = 0, loraAlpha = 0 } = model
+	const {
+		family,
+		dimension,
+		layers,
+		queries,
+		groups,
+		head,
+		rotary,
+		width,
+		vocabulary,
+		epsilon,
+		delta,
+	} = architecture
+	const { gated, interleaved, normed } = ARCHITECTURE_FAMILIES[family]
+	const mixers = computeMixers(architecture)
+	const loraFactor = loraRank > 0 ? loraAlpha / loraRank : 0
+	const totalLen = tokens.length
+	const targetCount = totalLen - prompt
+	const gradScale = 1 / targetCount
+	const table = computeRotaryTable(architecture, totalLen + 1)
+	const axes = computeRotaryAxes(architecture)
+	const segments = computeRowPasses(0, totalLen, segment)
+	const grads = new Map<string, Float64Array>()
+	for (const [name, arr] of params.entries()) grads.set(name, new Float64Array(arr.length))
+
+	const blockEntry: Float64Array[] = Array.from(
+		{ length: layers + 1 },
+		() => new Float64Array(totalLen * dimension),
+	)
+	const emb = requireValue(params.get('token_embd.weight'), 'token_embd')
+	const entryZero = requireValue(blockEntry[0], 'entry 0')
+	for (let t = 0; t < totalLen; t += 1) {
+		const id = tokens[t] ?? 0
+		entryZero.set(emb.subarray(id * dimension, (id + 1) * dimension), t * dimension)
+	}
+
+	const attnKCache = new Map<number, Float64Array>()
+	const attnVCache = new Map<number, Float64Array>()
+	const deltaBounds = new Map<
+		number,
+		Array<{ readonly window: Float64Array; readonly matrix: Float64Array }>
+	>()
+	const qWidth = queries * head
+	const kvSpan = groups * head
+	const ratio = queries / groups
+
+	// Forward checkpointing pass.
+	for (let layer = 0; layer < layers; layer += 1) {
+		const mixer = mixers[layer] ?? 'attention'
+		const xIn = requireValue(blockEntry[layer], 'xIn')
+		const xOut = requireValue(blockEntry[layer + 1], 'xOut')
+		const ffnNormName =
+			family === 'qwen35'
+				? `blk.${layer}.post_attention_norm.weight`
+				: `blk.${layer}.ffn_norm.weight`
+		if (mixer === 'attention') {
+			const kAll = new Float64Array(totalLen * kvSpan)
+			const vAll = new Float64Array(totalLen * kvSpan)
+			attnKCache.set(layer, kAll)
+			attnVCache.set(layer, vAll)
+			const attnNorm = requireValue(params.get(`blk.${layer}.attn_norm.weight`), 'attn_norm')
+			const wQ = requireValue(params.get(`blk.${layer}.attn_q.weight`), 'attn_q')
+			const wK = requireValue(params.get(`blk.${layer}.attn_k.weight`), 'attn_k')
+			const wV = requireValue(params.get(`blk.${layer}.attn_v.weight`), 'attn_v')
+			const wO = requireValue(params.get(`blk.${layer}.attn_output.weight`), 'attn_output')
+			const xNorm = forwardF64Norm(xIn, attnNorm, totalLen, dimension, epsilon)
+			const rawQ = forwardF64Linear(
+				xNorm,
+				wQ,
+				(gated ? 2 : 1) * qWidth,
+				dimension,
+				totalLen,
+				params.get(`blk.${layer}.attn_q.weight.lora_a`),
+				params.get(`blk.${layer}.attn_q.weight.lora_b`),
+				loraRank,
+				loraFactor,
+			)
+			const rawK = forwardF64Linear(
+				xNorm,
+				wK,
+				kvSpan,
+				dimension,
+				totalLen,
+				params.get(`blk.${layer}.attn_k.weight.lora_a`),
+				params.get(`blk.${layer}.attn_k.weight.lora_b`),
+				loraRank,
+				loraFactor,
+			)
+			const rawV = forwardF64Linear(
+				xNorm,
+				wV,
+				kvSpan,
+				dimension,
+				totalLen,
+				params.get(`blk.${layer}.attn_v.weight.lora_a`),
+				params.get(`blk.${layer}.attn_v.weight.lora_b`),
+				loraRank,
+				loraFactor,
+			)
+			const qHeads = new Float64Array(totalLen * qWidth)
+			const gateSig = new Float64Array(totalLen * qWidth)
+			if (gated) {
+				for (let t = 0; t < totalLen; t += 1) {
+					for (let h = 0; h < queries; h += 1) {
+						const src = t * 2 * qWidth + 2 * h * head
+						const dst = (t * queries + h) * head
+						for (let lane = 0; lane < head; lane += 1) {
+							qHeads[dst + lane] = rawQ[src + lane] ?? 0
+							gateSig[dst + lane] = 1 / (1 + Math.exp(-(rawQ[src + head + lane] ?? 0)))
+						}
+					}
+				}
+			} else {
+				qHeads.set(rawQ)
+			}
+			const qNormed = normed
+				? forwardF64Norm(
+						qHeads,
+						requireValue(params.get(`blk.${layer}.attn_q_norm.weight`), 'q_norm'),
+						totalLen * queries,
+						head,
+						epsilon,
+					)
+				: qHeads
+			const kNormed = normed
+				? forwardF64Norm(
+						rawK,
+						requireValue(params.get(`blk.${layer}.attn_k_norm.weight`), 'k_norm'),
+						totalLen * groups,
+						head,
+						epsilon,
+					)
+				: rawK
+			rotateF64Heads(qNormed, queries, head, rotary, interleaved, table, axes, 0, totalLen, 1)
+			rotateF64Heads(kNormed, groups, head, rotary, interleaved, table, axes, 0, totalLen, 1)
+			kAll.set(kNormed)
+			vAll.set(rawV)
+			const attended = new Float64Array(totalLen * qWidth)
+			const invSqrt = 1 / Math.sqrt(head)
+			for (let t = 0; t < totalLen; t += 1) {
+				for (let h = 0; h < queries; h += 1) {
+					const g = Math.floor(h / ratio)
+					const qOff = (t * queries + h) * head
+					const scores = new Float64Array(t + 1)
+					let m = Number.NEGATIVE_INFINITY
+					for (let u = 0; u <= t; u += 1) {
+						let dot = 0
+						for (let lane = 0; lane < head; lane += 1) {
+							dot += (qNormed[qOff + lane] ?? 0) * (kAll[(u * groups + g) * head + lane] ?? 0)
+						}
+						const sc = dot * invSqrt
+						scores[u] = sc
+						if (sc > m) m = sc
+					}
+					let sum = 0
+					for (let u = 0; u <= t; u += 1) {
+						const w = Math.exp((scores[u] ?? 0) - m)
+						scores[u] = w
+						sum += w
+					}
+					for (let lane = 0; lane < head; lane += 1) {
+						let acc = 0
+						for (let u = 0; u <= t; u += 1) {
+							acc += ((scores[u] ?? 0) / sum) * (vAll[(u * groups + g) * head + lane] ?? 0)
+						}
+						attended[qOff + lane] = gated ? acc * (gateSig[qOff + lane] ?? 0) : acc
+					}
+				}
+			}
+			const mOut = forwardF64Linear(
+				attended,
+				wO,
+				dimension,
+				qWidth,
+				totalLen,
+				params.get(`blk.${layer}.attn_output.weight.lora_a`),
+				params.get(`blk.${layer}.attn_output.weight.lora_b`),
+				loraRank,
+				loraFactor,
+			)
+			const xMid = new Float64Array(totalLen * dimension)
+			for (let i = 0; i < xMid.length; i += 1) xMid[i] = (xIn[i] ?? 0) + (mOut[i] ?? 0)
+			const fNorm = forwardF64Norm(
+				xMid,
+				requireValue(params.get(ffnNormName), 'ffn_norm'),
+				totalLen,
+				dimension,
+				epsilon,
+			)
+			const fg = forwardF64Linear(
+				fNorm,
+				requireValue(params.get(`blk.${layer}.ffn_gate.weight`), 'ffn_gate'),
+				width,
+				dimension,
+				totalLen,
+				params.get(`blk.${layer}.ffn_gate.weight.lora_a`),
+				params.get(`blk.${layer}.ffn_gate.weight.lora_b`),
+				loraRank,
+				loraFactor,
+			)
+			const fu = forwardF64Linear(
+				fNorm,
+				requireValue(params.get(`blk.${layer}.ffn_up.weight`), 'ffn_up'),
+				width,
+				dimension,
+				totalLen,
+				params.get(`blk.${layer}.ffn_up.weight.lora_a`),
+				params.get(`blk.${layer}.ffn_up.weight.lora_b`),
+				loraRank,
+				loraFactor,
+			)
+			const fp = new Float64Array(totalLen * width)
+			for (let i = 0; i < fp.length; i += 1) {
+				const gv = fg[i] ?? 0
+				fp[i] = (gv / (1 + Math.exp(-gv))) * (fu[i] ?? 0)
+			}
+			const fOut = forwardF64Linear(
+				fp,
+				requireValue(params.get(`blk.${layer}.ffn_down.weight`), 'ffn_down'),
+				dimension,
+				width,
+				totalLen,
+				params.get(`blk.${layer}.ffn_down.weight.lora_a`),
+				params.get(`blk.${layer}.ffn_down.weight.lora_b`),
+				loraRank,
+				loraFactor,
+			)
+			for (let i = 0; i < xOut.length; i += 1) xOut[i] = (xMid[i] ?? 0) + (fOut[i] ?? 0)
+		} else if (delta !== undefined) {
+			const { keys: dKeys, values: dValues, head: dHead } = delta
+			const channels = computeChannels(delta)
+			const inner = dValues * dHead
+			const qkWidth = dKeys * dHead
+			const win = new Float64Array(3 * channels)
+			const mat = new Float64Array(dValues * dHead * dHead)
+			const bList: Array<{ readonly window: Float64Array; readonly matrix: Float64Array }> = []
+			deltaBounds.set(layer, bList)
+			const attnNorm = requireValue(params.get(`blk.${layer}.attn_norm.weight`), 'attn_norm')
+			const convTaps = requireValue(params.get(`blk.${layer}.ssm_conv1d.weight`), 'ssm_conv1d')
+			const biasVec = requireValue(params.get(`blk.${layer}.ssm_dt.bias`), 'ssm_dt')
+			const factorVec = requireValue(params.get(`blk.${layer}.ssm_a`), 'ssm_a')
+			const ssmNorm = requireValue(params.get(`blk.${layer}.ssm_norm.weight`), 'ssm_norm')
+			const recurScale = 1 / Math.sqrt(dHead)
+
+			for (const [t0, t1] of segments) {
+				bList.push({ window: win.slice(), matrix: mat.slice() })
+				const segLen = t1 - t0
+				const xSeg = xIn.subarray(t0 * dimension, t1 * dimension)
+				const xNorm = forwardF64Norm(xSeg, attnNorm, segLen, dimension, epsilon)
+				const preConv = forwardF64Linear(
+					xNorm,
+					requireValue(params.get(`blk.${layer}.attn_qkv.weight`), 'attn_qkv'),
+					channels,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.attn_qkv.weight.lora_a`),
+					params.get(`blk.${layer}.attn_qkv.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const gateRaw = forwardF64Linear(
+					xNorm,
+					requireValue(params.get(`blk.${layer}.attn_gate.weight`), 'attn_gate'),
+					inner,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.attn_gate.weight.lora_a`),
+					params.get(`blk.${layer}.attn_gate.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const betaRaw = forwardF64Linear(
+					xNorm,
+					requireValue(params.get(`blk.${layer}.ssm_beta.weight`), 'ssm_beta'),
+					dValues,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.ssm_beta.weight.lora_a`),
+					params.get(`blk.${layer}.ssm_beta.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const alphaRaw = forwardF64Linear(
+					xNorm,
+					requireValue(params.get(`blk.${layer}.ssm_alpha.weight`), 'ssm_alpha'),
+					dValues,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.ssm_alpha.weight.lora_a`),
+					params.get(`blk.${layer}.ssm_alpha.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const postConv = new Float64Array(segLen * channels)
+				for (let c = 0; c < channels; c += 1) {
+					const w0 = convTaps[c * 4] ?? 0
+					const w1 = convTaps[c * 4 + 1] ?? 0
+					const w2 = convTaps[c * 4 + 2] ?? 0
+					const w3 = convTaps[c * 4 + 3] ?? 0
+					let f1 = win[c] ?? 0
+					let f2 = win[channels + c] ?? 0
+					let f3 = win[2 * channels + c] ?? 0
+					for (let t = 0; t < segLen; t += 1) {
+						const inp = preConv[t * channels + c] ?? 0
+						const sVal = w0 * f1 + w1 * f2 + w2 * f3 + w3 * inp
+						postConv[t * channels + c] = sVal / (1 + Math.exp(-sVal))
+						f1 = f2
+						f2 = f3
+						f3 = inp
+					}
+					win[c] = f1
+					win[channels + c] = f2
+					win[2 * channels + c] = f3
+				}
+				const qUnit = new Float64Array(segLen * qkWidth)
+				const kUnit = new Float64Array(segLen * qkWidth)
+				const vVal = new Float64Array(segLen * inner)
+				for (let t = 0; t < segLen; t += 1) {
+					for (let h = 0; h < dKeys; h += 1) {
+						const qSrc = t * channels + h * dHead
+						const kSrc = t * channels + qkWidth + h * dHead
+						let qSq = 0
+						let kSq = 0
+						for (let lane = 0; lane < dHead; lane += 1) {
+							const qv = postConv[qSrc + lane] ?? 0
+							const kv = postConv[kSrc + lane] ?? 0
+							qSq += qv * qv
+							kSq += kv * kv
+						}
+						const qScale = 1 / Math.sqrt(qSq + epsilon)
+						const kScale = 1 / Math.sqrt(kSq + epsilon)
+						for (let lane = 0; lane < dHead; lane += 1) {
+							qUnit[(t * dKeys + h) * dHead + lane] = (postConv[qSrc + lane] ?? 0) * qScale
+							kUnit[(t * dKeys + h) * dHead + lane] = (postConv[kSrc + lane] ?? 0) * kScale
+						}
+					}
+					vVal.set(postConv.subarray(t * channels + 2 * qkWidth, (t + 1) * channels), t * inner)
+				}
+				const recurOut = new Float64Array(segLen * inner)
+				for (let t = 0; t < segLen; t += 1) {
+					for (let h = 0; h < dValues; h += 1) {
+						const g = h % dKeys
+						const bVal = 1 / (1 + Math.exp(-(betaRaw[t * dValues + h] ?? 0)))
+						const z = (alphaRaw[t * dValues + h] ?? 0) + (biasVec[h] ?? 0)
+						const sp = z > 20 ? z : Math.log1p(Math.exp(z))
+						const gVal = Math.exp(sp * (factorVec[h] ?? 0))
+						const cells = h * dHead * dHead
+						const qOff = (t * dKeys + g) * dHead
+						const kOff = (t * dKeys + g) * dHead
+						const vOff = (t * dValues + h) * dHead
+						for (let line = 0; line < dHead; line += 1) {
+							const rowOff = cells + line * dHead
+							let pred = 0
+							for (let col = 0; col < dHead; col += 1) {
+								const decayed = (mat[rowOff + col] ?? 0) * gVal
+								mat[rowOff + col] = decayed
+								pred += decayed * (kUnit[kOff + col] ?? 0)
+							}
+							const corr = bVal * ((vVal[vOff + line] ?? 0) - pred)
+							let outDot = 0
+							for (let col = 0; col < dHead; col += 1) {
+								const updated = (mat[rowOff + col] ?? 0) + corr * (kUnit[kOff + col] ?? 0)
+								mat[rowOff + col] = updated
+								outDot += updated * (qUnit[qOff + col] ?? 0)
+							}
+							recurOut[vOff + line] = outDot * recurScale
+						}
+					}
+				}
+				const normedOut = forwardF64Norm(recurOut, ssmNorm, segLen * dValues, dHead, epsilon)
+				const gatedProd = new Float64Array(segLen * inner)
+				for (let i = 0; i < gatedProd.length; i += 1) {
+					const gv = gateRaw[i] ?? 0
+					gatedProd[i] = (gv / (1 + Math.exp(-gv))) * (normedOut[i] ?? 0)
+				}
+				const mOut = forwardF64Linear(
+					gatedProd,
+					requireValue(params.get(`blk.${layer}.ssm_out.weight`), 'ssm_out'),
+					dimension,
+					inner,
+					segLen,
+					params.get(`blk.${layer}.ssm_out.weight.lora_a`),
+					params.get(`blk.${layer}.ssm_out.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const xMid = new Float64Array(segLen * dimension)
+				for (let i = 0; i < xMid.length; i += 1) xMid[i] = (xSeg[i] ?? 0) + (mOut[i] ?? 0)
+				const fNorm = forwardF64Norm(
+					xMid,
+					requireValue(params.get(ffnNormName), 'ffn_norm'),
+					segLen,
+					dimension,
+					epsilon,
+				)
+				const fg = forwardF64Linear(
+					fNorm,
+					requireValue(params.get(`blk.${layer}.ffn_gate.weight`), 'ffn_gate'),
+					width,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.ffn_gate.weight.lora_a`),
+					params.get(`blk.${layer}.ffn_gate.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const fu = forwardF64Linear(
+					fNorm,
+					requireValue(params.get(`blk.${layer}.ffn_up.weight`), 'ffn_up'),
+					width,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.ffn_up.weight.lora_a`),
+					params.get(`blk.${layer}.ffn_up.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const fp = new Float64Array(segLen * width)
+				for (let i = 0; i < fp.length; i += 1) {
+					const gv = fg[i] ?? 0
+					fp[i] = (gv / (1 + Math.exp(-gv))) * (fu[i] ?? 0)
+				}
+				const fOut = forwardF64Linear(
+					fp,
+					requireValue(params.get(`blk.${layer}.ffn_down.weight`), 'ffn_down'),
+					dimension,
+					width,
+					segLen,
+					params.get(`blk.${layer}.ffn_down.weight.lora_a`),
+					params.get(`blk.${layer}.ffn_down.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				for (let i = 0; i < segLen * dimension; i += 1) {
+					xOut[t0 * dimension + i] = (xMid[i] ?? 0) + (fOut[i] ?? 0)
+				}
+			}
+		}
+	}
+
+	// Final RMSNorm + Cross-Entropy forward & backward.
+	const lastEntry = requireValue(blockEntry[layers], 'lastEntry')
+	const outNorm = requireValue(params.get('output_norm.weight'), 'output_norm')
+	const dOutNorm = requireValue(grads.get('output_norm.weight'), 'dOutNorm')
+	const readoutName = tied ? 'token_embd.weight' : 'output.weight'
+	const readout = requireValue(params.get(readoutName), 'readout')
+	const dReadout = requireValue(grads.get(readoutName), 'dReadout')
+	const dResidual = new Float64Array(totalLen * dimension)
+	const hitStart = prompt - 1
+	const hitEnd = totalLen - 1
+	const hitCount = hitEnd - hitStart
+	const xLast = lastEntry.subarray(hitStart * dimension, hitEnd * dimension)
+	const hLast = forwardF64Norm(xLast, outNorm, hitCount, dimension, epsilon)
+	const logits = forwardF64Linear(hLast, readout, vocabulary, dimension, hitCount)
+	const dLogits = new Float64Array(hitCount * vocabulary)
+	let lossSum = 0
+	for (let r = 0; r < hitCount; r += 1) {
+		const target = tokens[hitStart + r + 1] ?? 0
+		const base = r * vocabulary
+		let m = Number.NEGATIVE_INFINITY
+		for (let v = 0; v < vocabulary; v += 1) {
+			const val = logits[base + v] ?? 0
+			if (val > m) m = val
+		}
+		let sum = 0
+		for (let v = 0; v < vocabulary; v += 1) sum += Math.exp((logits[base + v] ?? 0) - m)
+		const logZ = m + Math.log(sum)
+		lossSum += logZ - (logits[base + target] ?? 0)
+		for (let v = 0; v < vocabulary; v += 1) {
+			const p = Math.exp((logits[base + v] ?? 0) - logZ)
+			dLogits[base + v] = gradScale * (p - (v === target ? 1 : 0))
+		}
+	}
+	const dH = new Float64Array(hitCount * dimension)
+	if (lossOnly) return { loss: lossSum / targetCount, grads }
+	backwardF64Linear(hLast, dLogits, readout, dH, dReadout, vocabulary, dimension, hitCount)
+	const dXLast = backwardF64Norm(xLast, dH, outNorm, dOutNorm, hitCount, dimension, epsilon)
+	dResidual.set(dXLast, hitStart * dimension)
+
+	// Reverse layer sweep.
+	for (let layer = layers - 1; layer >= 0; layer -= 1) {
+		const mixer = mixers[layer] ?? 'attention'
+		const xIn = requireValue(blockEntry[layer], 'xIn')
+		const ffnNormName =
+			family === 'qwen35'
+				? `blk.${layer}.post_attention_norm.weight`
+				: `blk.${layer}.ffn_norm.weight`
+		const ffnNorm = requireValue(params.get(ffnNormName), 'ffn_norm')
+		const dFfnNorm = requireValue(grads.get(ffnNormName), 'dFfnNorm')
+		const wFG = requireValue(params.get(`blk.${layer}.ffn_gate.weight`), 'ffn_gate')
+		const dWFG = requireValue(grads.get(`blk.${layer}.ffn_gate.weight`), 'dWFG')
+		const wFU = requireValue(params.get(`blk.${layer}.ffn_up.weight`), 'ffn_up')
+		const dWFU = requireValue(grads.get(`blk.${layer}.ffn_up.weight`), 'dWFU')
+		const wFD = requireValue(params.get(`blk.${layer}.ffn_down.weight`), 'ffn_down')
+		const dWFD = requireValue(grads.get(`blk.${layer}.ffn_down.weight`), 'dWFD')
+
+		if (mixer === 'attention') {
+			const kAll = requireValue(attnKCache.get(layer), 'kAll')
+			const vAll = requireValue(attnVCache.get(layer), 'vAll')
+			const dKTotal = new Float64Array(totalLen * kvSpan)
+			const dVTotal = new Float64Array(totalLen * kvSpan)
+			const attnNorm = requireValue(params.get(`blk.${layer}.attn_norm.weight`), 'attn_norm')
+			const dAttnNorm = requireValue(grads.get(`blk.${layer}.attn_norm.weight`), 'dAttnNorm')
+			const wQ = requireValue(params.get(`blk.${layer}.attn_q.weight`), 'attn_q')
+			const dWQ = requireValue(grads.get(`blk.${layer}.attn_q.weight`), 'dWQ')
+			const wK = requireValue(params.get(`blk.${layer}.attn_k.weight`), 'attn_k')
+			const dWK = requireValue(grads.get(`blk.${layer}.attn_k.weight`), 'dWK')
+			const wV = requireValue(params.get(`blk.${layer}.attn_v.weight`), 'attn_v')
+			const dWV = requireValue(grads.get(`blk.${layer}.attn_v.weight`), 'dWV')
+			const wO = requireValue(params.get(`blk.${layer}.attn_output.weight`), 'attn_output')
+			const dWO = requireValue(grads.get(`blk.${layer}.attn_output.weight`), 'dWO')
+
+			for (let s = segments.length - 1; s >= 0; s -= 1) {
+				const [t0, t1] = requireValue(segments[s], 'seg')
+				const segLen = t1 - t0
+				const xSeg = xIn.subarray(t0 * dimension, t1 * dimension)
+				const xNorm = forwardF64Norm(xSeg, attnNorm, segLen, dimension, epsilon)
+				const rawQ = forwardF64Linear(
+					xNorm,
+					wQ,
+					(gated ? 2 : 1) * qWidth,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.attn_q.weight.lora_a`),
+					params.get(`blk.${layer}.attn_q.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const rawK = forwardF64Linear(
+					xNorm,
+					wK,
+					kvSpan,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.attn_k.weight.lora_a`),
+					params.get(`blk.${layer}.attn_k.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const qPreNorm = new Float64Array(segLen * qWidth)
+				const gateSig = new Float64Array(segLen * qWidth)
+				if (gated) {
+					for (let t = 0; t < segLen; t += 1) {
+						for (let h = 0; h < queries; h += 1) {
+							const src = t * 2 * qWidth + 2 * h * head
+							const dst = (t * queries + h) * head
+							for (let lane = 0; lane < head; lane += 1) {
+								qPreNorm[dst + lane] = rawQ[src + lane] ?? 0
+								gateSig[dst + lane] = 1 / (1 + Math.exp(-(rawQ[src + head + lane] ?? 0)))
+							}
+						}
+					}
+				} else {
+					qPreNorm.set(rawQ)
+				}
+				const qRot = normed
+					? forwardF64Norm(
+							qPreNorm,
+							requireValue(params.get(`blk.${layer}.attn_q_norm.weight`), 'q_norm'),
+							segLen * queries,
+							head,
+							epsilon,
+						)
+					: qPreNorm.slice()
+				rotateF64Heads(qRot, queries, head, rotary, interleaved, table, axes, t0, segLen, 1)
+				const attRaw = new Float64Array(segLen * qWidth)
+				const statsM = new Float64Array(segLen * queries)
+				const statsL = new Float64Array(segLen * queries)
+				const invSqrt = 1 / Math.sqrt(head)
+				for (let r = 0; r < segLen; r += 1) {
+					const t = t0 + r
+					for (let h = 0; h < queries; h += 1) {
+						const g = Math.floor(h / ratio)
+						const qOff = (r * queries + h) * head
+						let m = Number.NEGATIVE_INFINITY
+						for (let u = 0; u <= t; u += 1) {
+							let dot = 0
+							for (let lane = 0; lane < head; lane += 1) {
+								dot += (qRot[qOff + lane] ?? 0) * (kAll[(u * groups + g) * head + lane] ?? 0)
+							}
+							const sc = dot * invSqrt
+							if (sc > m) m = sc
+						}
+						let l = 0
+						for (let u = 0; u <= t; u += 1) {
+							let dot = 0
+							for (let lane = 0; lane < head; lane += 1) {
+								dot += (qRot[qOff + lane] ?? 0) * (kAll[(u * groups + g) * head + lane] ?? 0)
+							}
+							const w = Math.exp(dot * invSqrt - m)
+							l += w
+							for (let lane = 0; lane < head; lane += 1) {
+								attRaw[qOff + lane] =
+									(attRaw[qOff + lane] ?? 0) + w * (vAll[(u * groups + g) * head + lane] ?? 0)
+							}
+						}
+						statsM[r * queries + h] = m
+						statsL[r * queries + h] = l
+						for (let lane = 0; lane < head; lane += 1) {
+							attRaw[qOff + lane] = (attRaw[qOff + lane] ?? 0) / l
+						}
+					}
+				}
+				const attGated = new Float64Array(segLen * qWidth)
+				for (let i = 0; i < attGated.length; i += 1) {
+					attGated[i] = gated ? (attRaw[i] ?? 0) * (gateSig[i] ?? 0) : (attRaw[i] ?? 0)
+				}
+				const mOut = forwardF64Linear(
+					attGated,
+					wO,
+					dimension,
+					qWidth,
+					segLen,
+					params.get(`blk.${layer}.attn_output.weight.lora_a`),
+					params.get(`blk.${layer}.attn_output.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const xMid = new Float64Array(segLen * dimension)
+				for (let i = 0; i < xMid.length; i += 1) xMid[i] = (xSeg[i] ?? 0) + (mOut[i] ?? 0)
+
+				// FFN backward.
+				const dOutSeg = dResidual.slice(t0 * dimension, t1 * dimension)
+				const fNorm = forwardF64Norm(xMid, ffnNorm, segLen, dimension, epsilon)
+				const fg = forwardF64Linear(
+					fNorm,
+					wFG,
+					width,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.ffn_gate.weight.lora_a`),
+					params.get(`blk.${layer}.ffn_gate.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const fu = forwardF64Linear(
+					fNorm,
+					wFU,
+					width,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.ffn_up.weight.lora_a`),
+					params.get(`blk.${layer}.ffn_up.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const fp = new Float64Array(segLen * width)
+				for (let i = 0; i < fp.length; i += 1) {
+					const gv = fg[i] ?? 0
+					fp[i] = (gv / (1 + Math.exp(-gv))) * (fu[i] ?? 0)
+				}
+				const dFp = new Float64Array(segLen * width)
+				backwardF64Linear(
+					fp,
+					dOutSeg,
+					wFD,
+					dFp,
+					dWFD,
+					dimension,
+					width,
+					segLen,
+					params.get(`blk.${layer}.ffn_down.weight.lora_a`),
+					params.get(`blk.${layer}.ffn_down.weight.lora_b`),
+					grads.get(`blk.${layer}.ffn_down.weight.lora_a`),
+					grads.get(`blk.${layer}.ffn_down.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const dFg = new Float64Array(segLen * width)
+				const dFu = new Float64Array(segLen * width)
+				for (let i = 0; i < fp.length; i += 1) {
+					const gv = fg[i] ?? 0
+					const sig = 1 / (1 + Math.exp(-gv))
+					dFu[i] = (dFp[i] ?? 0) * gv * sig
+					dFg[i] = (dFp[i] ?? 0) * (fu[i] ?? 0) * sig * (1 + gv * (1 - sig))
+				}
+				const dFNorm = new Float64Array(segLen * dimension)
+				backwardF64Linear(
+					fNorm,
+					dFg,
+					wFG,
+					dFNorm,
+					dWFG,
+					width,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.ffn_gate.weight.lora_a`),
+					params.get(`blk.${layer}.ffn_gate.weight.lora_b`),
+					grads.get(`blk.${layer}.ffn_gate.weight.lora_a`),
+					grads.get(`blk.${layer}.ffn_gate.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				backwardF64Linear(
+					fNorm,
+					dFu,
+					wFU,
+					dFNorm,
+					dWFU,
+					width,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.ffn_up.weight.lora_a`),
+					params.get(`blk.${layer}.ffn_up.weight.lora_b`),
+					grads.get(`blk.${layer}.ffn_up.weight.lora_a`),
+					grads.get(`blk.${layer}.ffn_up.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const dXFromFfn = backwardF64Norm(
+					xMid,
+					dFNorm,
+					ffnNorm,
+					dFfnNorm,
+					segLen,
+					dimension,
+					epsilon,
+				)
+				const dXMid = new Float64Array(segLen * dimension)
+				for (let i = 0; i < dXMid.length; i += 1) dXMid[i] = (dOutSeg[i] ?? 0) + (dXFromFfn[i] ?? 0)
+
+				// Attention backward.
+				const dAttGated = new Float64Array(segLen * qWidth)
+				backwardF64Linear(
+					attGated,
+					dXMid,
+					wO,
+					dAttGated,
+					dWO,
+					dimension,
+					qWidth,
+					segLen,
+					params.get(`blk.${layer}.attn_output.weight.lora_a`),
+					params.get(`blk.${layer}.attn_output.weight.lora_b`),
+					grads.get(`blk.${layer}.attn_output.weight.lora_a`),
+					grads.get(`blk.${layer}.attn_output.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const dAttRaw = new Float64Array(segLen * qWidth)
+				const dGateRaw = new Float64Array(segLen * qWidth)
+				for (let i = 0; i < dAttRaw.length; i += 1) {
+					const dy = dAttGated[i] ?? 0
+					const sig = gateSig[i] ?? 0
+					dAttRaw[i] = gated ? dy * sig : dy
+					dGateRaw[i] = gated ? dy * (attRaw[i] ?? 0) * sig * (1 - sig) : 0
+				}
+				const dQ = new Float64Array(segLen * qWidth)
+				for (let r = 0; r < segLen; r += 1) {
+					const t = t0 + r
+					for (let h = 0; h < queries; h += 1) {
+						const g = Math.floor(h / ratio)
+						const qOff = (r * queries + h) * head
+						const m = statsM[r * queries + h] ?? 0
+						const l = statsL[r * queries + h] ?? 1
+						let dDot = 0
+						for (let lane = 0; lane < head; lane += 1) {
+							dDot += (attRaw[qOff + lane] ?? 0) * (dAttRaw[qOff + lane] ?? 0)
+						}
+						const writeKv = fault !== 'dropGqaGroup' || h % ratio === 0
+						for (let u = 0; u <= t; u += 1) {
+							const kvOff = (u * groups + g) * head
+							let scDot = 0
+							let dvDot = 0
+							for (let lane = 0; lane < head; lane += 1) {
+								scDot += (qRot[qOff + lane] ?? 0) * (kAll[kvOff + lane] ?? 0)
+								dvDot += (dAttRaw[qOff + lane] ?? 0) * (vAll[kvOff + lane] ?? 0)
+							}
+							const prob = Math.exp(scDot * invSqrt - m) / l
+							const ds = prob * (dvDot - dDot) * invSqrt
+							for (let lane = 0; lane < head; lane += 1) {
+								dQ[qOff + lane] = (dQ[qOff + lane] ?? 0) + ds * (kAll[kvOff + lane] ?? 0)
+								if (writeKv) {
+									dVTotal[kvOff + lane] =
+										(dVTotal[kvOff + lane] ?? 0) + prob * (dAttRaw[qOff + lane] ?? 0)
+									dKTotal[kvOff + lane] =
+										(dKTotal[kvOff + lane] ?? 0) + ds * (qRot[qOff + lane] ?? 0)
+								}
+							}
+						}
+					}
+				}
+				const dKSeg = dKTotal.slice(t0 * kvSpan, t1 * kvSpan)
+				const dVSeg = dVTotal.slice(t0 * kvSpan, t1 * kvSpan)
+				const ropeSign: 1 | -1 = fault === 'flipRopeSin' ? 1 : -1
+				rotateF64Heads(dQ, queries, head, rotary, interleaved, table, axes, t0, segLen, ropeSign)
+				rotateF64Heads(dKSeg, groups, head, rotary, interleaved, table, axes, t0, segLen, ropeSign)
+				const dQPost = normed
+					? backwardF64Norm(
+							qPreNorm,
+							dQ,
+							requireValue(params.get(`blk.${layer}.attn_q_norm.weight`), 'q_norm'),
+							requireValue(grads.get(`blk.${layer}.attn_q_norm.weight`), 'dq_norm'),
+							segLen * queries,
+							head,
+							epsilon,
+						)
+					: dQ
+				const dKPost = normed
+					? backwardF64Norm(
+							rawK,
+							dKSeg,
+							requireValue(params.get(`blk.${layer}.attn_k_norm.weight`), 'k_norm'),
+							requireValue(grads.get(`blk.${layer}.attn_k_norm.weight`), 'dk_norm'),
+							segLen * groups,
+							head,
+							epsilon,
+						)
+					: dKSeg
+				const dQProj = new Float64Array(segLen * (gated ? 2 : 1) * qWidth)
+				if (gated) {
+					for (let t = 0; t < segLen; t += 1) {
+						for (let h = 0; h < queries; h += 1) {
+							const src = (t * queries + h) * head
+							const dst = t * 2 * qWidth + 2 * h * head
+							dQProj.set(dQPost.subarray(src, src + head), dst)
+							dQProj.set(dGateRaw.subarray(src, src + head), dst + head)
+						}
+					}
+				} else {
+					dQProj.set(dQPost)
+				}
+				const dXNorm = new Float64Array(segLen * dimension)
+				backwardF64Linear(
+					xNorm,
+					dQProj,
+					wQ,
+					dXNorm,
+					dWQ,
+					(gated ? 2 : 1) * qWidth,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.attn_q.weight.lora_a`),
+					params.get(`blk.${layer}.attn_q.weight.lora_b`),
+					grads.get(`blk.${layer}.attn_q.weight.lora_a`),
+					grads.get(`blk.${layer}.attn_q.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				backwardF64Linear(
+					xNorm,
+					dKPost,
+					wK,
+					dXNorm,
+					dWK,
+					kvSpan,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.attn_k.weight.lora_a`),
+					params.get(`blk.${layer}.attn_k.weight.lora_b`),
+					grads.get(`blk.${layer}.attn_k.weight.lora_a`),
+					grads.get(`blk.${layer}.attn_k.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				backwardF64Linear(
+					xNorm,
+					dVSeg,
+					wV,
+					dXNorm,
+					dWV,
+					kvSpan,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.attn_v.weight.lora_a`),
+					params.get(`blk.${layer}.attn_v.weight.lora_b`),
+					grads.get(`blk.${layer}.attn_v.weight.lora_a`),
+					grads.get(`blk.${layer}.attn_v.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const dXFromAttn = backwardF64Norm(
+					xSeg,
+					dXNorm,
+					attnNorm,
+					dAttnNorm,
+					segLen,
+					dimension,
+					epsilon,
+				)
+				for (let i = 0; i < segLen * dimension; i += 1) {
+					dResidual[t0 * dimension + i] = (dXMid[i] ?? 0) + (dXFromAttn[i] ?? 0)
+				}
+			}
+		} else if (delta !== undefined) {
+			const { keys: dKeys, values: dValues, head: dHead } = delta
+			const channels = computeChannels(delta)
+			const inner = dValues * dHead
+			const qkWidth = dKeys * dHead
+			const headSq = dHead * dHead
+			const stateStep = dValues * headSq
+			const bList = requireValue(deltaBounds.get(layer), 'deltaBounds')
+			const attnNorm = requireValue(params.get(`blk.${layer}.attn_norm.weight`), 'attn_norm')
+			const dAttnNorm = requireValue(grads.get(`blk.${layer}.attn_norm.weight`), 'dAttnNorm')
+			const convTaps = requireValue(params.get(`blk.${layer}.ssm_conv1d.weight`), 'ssm_conv1d')
+			const dConvTaps = requireValue(grads.get(`blk.${layer}.ssm_conv1d.weight`), 'dConvTaps')
+			const biasVec = requireValue(params.get(`blk.${layer}.ssm_dt.bias`), 'ssm_dt')
+			const dBiasVec = requireValue(grads.get(`blk.${layer}.ssm_dt.bias`), 'dBiasVec')
+			const factorVec = requireValue(params.get(`blk.${layer}.ssm_a`), 'ssm_a')
+			const dFactorVec = requireValue(grads.get(`blk.${layer}.ssm_a`), 'dFactorVec')
+			const ssmNorm = requireValue(params.get(`blk.${layer}.ssm_norm.weight`), 'ssm_norm')
+			const dSsmNorm = requireValue(grads.get(`blk.${layer}.ssm_norm.weight`), 'dSsmNorm')
+			const recurScale = 1 / Math.sqrt(dHead)
+			const dState = new Float64Array(stateStep)
+			const dsFuture = new Float64Array(3 * channels)
+
+			for (let s = segments.length - 1; s >= 0; s -= 1) {
+				if (fault === 'zeroCrossSegmentDS' && s < segments.length - 1) dState.fill(0)
+				const [t0, t1] = requireValue(segments[s], 'seg')
+				const boundary = requireValue(bList[s], 'boundary')
+				const winIn = boundary.window.slice()
+				if (fault === 'perturbBoundaryWindow' && s > 0) winIn[0] = (winIn[0] ?? 0) + 0.25
+				const segLen = t1 - t0
+				const xSeg = xIn.subarray(t0 * dimension, t1 * dimension)
+				const xNorm = forwardF64Norm(xSeg, attnNorm, segLen, dimension, epsilon)
+				const preConv = forwardF64Linear(
+					xNorm,
+					requireValue(params.get(`blk.${layer}.attn_qkv.weight`), 'attn_qkv'),
+					channels,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.attn_qkv.weight.lora_a`),
+					params.get(`blk.${layer}.attn_qkv.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const gateRaw = forwardF64Linear(
+					xNorm,
+					requireValue(params.get(`blk.${layer}.attn_gate.weight`), 'attn_gate'),
+					inner,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.attn_gate.weight.lora_a`),
+					params.get(`blk.${layer}.attn_gate.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const betaRaw = forwardF64Linear(
+					xNorm,
+					requireValue(params.get(`blk.${layer}.ssm_beta.weight`), 'ssm_beta'),
+					dValues,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.ssm_beta.weight.lora_a`),
+					params.get(`blk.${layer}.ssm_beta.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const alphaRaw = forwardF64Linear(
+					xNorm,
+					requireValue(params.get(`blk.${layer}.ssm_alpha.weight`), 'ssm_alpha'),
+					dValues,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.ssm_alpha.weight.lora_a`),
+					params.get(`blk.${layer}.ssm_alpha.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const convSum = new Float64Array(segLen * channels)
+				const postConv = new Float64Array(segLen * channels)
+				for (let c = 0; c < channels; c += 1) {
+					const w0 = convTaps[c * 4] ?? 0
+					const w1 = convTaps[c * 4 + 1] ?? 0
+					const w2 = convTaps[c * 4 + 2] ?? 0
+					const w3 = convTaps[c * 4 + 3] ?? 0
+					let f1 = winIn[c] ?? 0
+					let f2 = winIn[channels + c] ?? 0
+					let f3 = winIn[2 * channels + c] ?? 0
+					for (let t = 0; t < segLen; t += 1) {
+						const inp = preConv[t * channels + c] ?? 0
+						const sVal = w0 * f1 + w1 * f2 + w2 * f3 + w3 * inp
+						convSum[t * channels + c] = sVal
+						postConv[t * channels + c] = sVal / (1 + Math.exp(-sVal))
+						f1 = f2
+						f2 = f3
+						f3 = inp
+					}
+				}
+				const qUnit = new Float64Array(segLen * qkWidth)
+				const kUnit = new Float64Array(segLen * qkWidth)
+				const vVal = new Float64Array(segLen * inner)
+				for (let t = 0; t < segLen; t += 1) {
+					for (let h = 0; h < dKeys; h += 1) {
+						const qSrc = t * channels + h * dHead
+						const kSrc = t * channels + qkWidth + h * dHead
+						let qSq = 0
+						let kSq = 0
+						for (let lane = 0; lane < dHead; lane += 1) {
+							const qv = postConv[qSrc + lane] ?? 0
+							const kv = postConv[kSrc + lane] ?? 0
+							qSq += qv * qv
+							kSq += kv * kv
+						}
+						const qScale = 1 / Math.sqrt(qSq + epsilon)
+						const kScale = 1 / Math.sqrt(kSq + epsilon)
+						for (let lane = 0; lane < dHead; lane += 1) {
+							qUnit[(t * dKeys + h) * dHead + lane] = (postConv[qSrc + lane] ?? 0) * qScale
+							kUnit[(t * dKeys + h) * dHead + lane] = (postConv[kSrc + lane] ?? 0) * kScale
+						}
+					}
+					vVal.set(postConv.subarray(t * channels + 2 * qkWidth, (t + 1) * channels), t * inner)
+				}
+				const betaSig = new Float64Array(segLen * dValues)
+				const decayVal = new Float64Array(segLen * dValues)
+				const trajS = new Float64Array((segLen + 1) * stateStep)
+				trajS.set(boundary.matrix, 0)
+				const recurOut = new Float64Array(segLen * inner)
+				for (let t = 0; t < segLen; t += 1) {
+					trajS.set(trajS.subarray(t * stateStep, (t + 1) * stateStep), (t + 1) * stateStep)
+					for (let h = 0; h < dValues; h += 1) {
+						const g = h % dKeys
+						const bVal = 1 / (1 + Math.exp(-(betaRaw[t * dValues + h] ?? 0)))
+						const z = (alphaRaw[t * dValues + h] ?? 0) + (biasVec[h] ?? 0)
+						const sp = z > 20 ? z : Math.log1p(Math.exp(z))
+						const gVal = Math.exp(sp * (factorVec[h] ?? 0))
+						betaSig[t * dValues + h] = bVal
+						decayVal[t * dValues + h] = gVal
+						const cells = (t + 1) * stateStep + h * headSq
+						const qOff = (t * dKeys + g) * dHead
+						const kOff = (t * dKeys + g) * dHead
+						const vOff = (t * dValues + h) * dHead
+						for (let line = 0; line < dHead; line += 1) {
+							const rowOff = cells + line * dHead
+							let pred = 0
+							for (let col = 0; col < dHead; col += 1) {
+								const decayed = (trajS[rowOff + col] ?? 0) * gVal
+								trajS[rowOff + col] = decayed
+								pred += decayed * (kUnit[kOff + col] ?? 0)
+							}
+							const corr = bVal * ((vVal[vOff + line] ?? 0) - pred)
+							let outDot = 0
+							for (let col = 0; col < dHead; col += 1) {
+								const updated = (trajS[rowOff + col] ?? 0) + corr * (kUnit[kOff + col] ?? 0)
+								trajS[rowOff + col] = updated
+								outDot += updated * (qUnit[qOff + col] ?? 0)
+							}
+							recurOut[vOff + line] = outDot * recurScale
+						}
+					}
+				}
+				const normedOut = forwardF64Norm(recurOut, ssmNorm, segLen * dValues, dHead, epsilon)
+				const gatedProd = new Float64Array(segLen * inner)
+				for (let i = 0; i < gatedProd.length; i += 1) {
+					const gv = gateRaw[i] ?? 0
+					gatedProd[i] = (gv / (1 + Math.exp(-gv))) * (normedOut[i] ?? 0)
+				}
+				const mOut = forwardF64Linear(
+					gatedProd,
+					requireValue(params.get(`blk.${layer}.ssm_out.weight`), 'ssm_out'),
+					dimension,
+					inner,
+					segLen,
+					params.get(`blk.${layer}.ssm_out.weight.lora_a`),
+					params.get(`blk.${layer}.ssm_out.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const xMid = new Float64Array(segLen * dimension)
+				for (let i = 0; i < xMid.length; i += 1) xMid[i] = (xSeg[i] ?? 0) + (mOut[i] ?? 0)
+
+				// FFN backward.
+				const dOutSeg = dResidual.slice(t0 * dimension, t1 * dimension)
+				const fNorm = forwardF64Norm(xMid, ffnNorm, segLen, dimension, epsilon)
+				const fg = forwardF64Linear(
+					fNorm,
+					wFG,
+					width,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.ffn_gate.weight.lora_a`),
+					params.get(`blk.${layer}.ffn_gate.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const fu = forwardF64Linear(
+					fNorm,
+					wFU,
+					width,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.ffn_up.weight.lora_a`),
+					params.get(`blk.${layer}.ffn_up.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const fp = new Float64Array(segLen * width)
+				for (let i = 0; i < fp.length; i += 1) {
+					const gv = fg[i] ?? 0
+					fp[i] = (gv / (1 + Math.exp(-gv))) * (fu[i] ?? 0)
+				}
+				const dFp = new Float64Array(segLen * width)
+				backwardF64Linear(
+					fp,
+					dOutSeg,
+					wFD,
+					dFp,
+					dWFD,
+					dimension,
+					width,
+					segLen,
+					params.get(`blk.${layer}.ffn_down.weight.lora_a`),
+					params.get(`blk.${layer}.ffn_down.weight.lora_b`),
+					grads.get(`blk.${layer}.ffn_down.weight.lora_a`),
+					grads.get(`blk.${layer}.ffn_down.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const dFg = new Float64Array(segLen * width)
+				const dFu = new Float64Array(segLen * width)
+				for (let i = 0; i < fp.length; i += 1) {
+					const gv = fg[i] ?? 0
+					const sig = 1 / (1 + Math.exp(-gv))
+					dFu[i] = (dFp[i] ?? 0) * gv * sig
+					dFg[i] = (dFp[i] ?? 0) * (fu[i] ?? 0) * sig * (1 + gv * (1 - sig))
+				}
+				const dFNorm = new Float64Array(segLen * dimension)
+				backwardF64Linear(
+					fNorm,
+					dFg,
+					wFG,
+					dFNorm,
+					dWFG,
+					width,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.ffn_gate.weight.lora_a`),
+					params.get(`blk.${layer}.ffn_gate.weight.lora_b`),
+					grads.get(`blk.${layer}.ffn_gate.weight.lora_a`),
+					grads.get(`blk.${layer}.ffn_gate.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				backwardF64Linear(
+					fNorm,
+					dFu,
+					wFU,
+					dFNorm,
+					dWFU,
+					width,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.ffn_up.weight.lora_a`),
+					params.get(`blk.${layer}.ffn_up.weight.lora_b`),
+					grads.get(`blk.${layer}.ffn_up.weight.lora_a`),
+					grads.get(`blk.${layer}.ffn_up.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const dXFromFfn = backwardF64Norm(
+					xMid,
+					dFNorm,
+					ffnNorm,
+					dFfnNorm,
+					segLen,
+					dimension,
+					epsilon,
+				)
+				const dXMid = new Float64Array(segLen * dimension)
+				for (let i = 0; i < dXMid.length; i += 1) dXMid[i] = (dOutSeg[i] ?? 0) + (dXFromFfn[i] ?? 0)
+
+				// Delta mixer backward.
+				const dGatedProd = new Float64Array(segLen * inner)
+				backwardF64Linear(
+					gatedProd,
+					dXMid,
+					requireValue(params.get(`blk.${layer}.ssm_out.weight`), 'ssm_out'),
+					dGatedProd,
+					requireValue(grads.get(`blk.${layer}.ssm_out.weight`), 'dSsmOut'),
+					dimension,
+					inner,
+					segLen,
+					params.get(`blk.${layer}.ssm_out.weight.lora_a`),
+					params.get(`blk.${layer}.ssm_out.weight.lora_b`),
+					grads.get(`blk.${layer}.ssm_out.weight.lora_a`),
+					grads.get(`blk.${layer}.ssm_out.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const dGateRaw = new Float64Array(segLen * inner)
+				const dNormedOut = new Float64Array(segLen * inner)
+				for (let i = 0; i < gatedProd.length; i += 1) {
+					const gv = gateRaw[i] ?? 0
+					const sig = 1 / (1 + Math.exp(-gv))
+					dNormedOut[i] = (dGatedProd[i] ?? 0) * gv * sig
+					dGateRaw[i] = (dGatedProd[i] ?? 0) * (normedOut[i] ?? 0) * sig * (1 + gv * (1 - sig))
+				}
+				const dRecurOut = backwardF64Norm(
+					recurOut,
+					dNormedOut,
+					ssmNorm,
+					dSsmNorm,
+					segLen * dValues,
+					dHead,
+					epsilon,
+				)
+				const dQUnit = new Float64Array(segLen * qkWidth)
+				const dKUnit = new Float64Array(segLen * qkWidth)
+				const dVVal = new Float64Array(segLen * inner)
+				const dBetaSig = new Float64Array(segLen * dValues)
+				const dDecayVal = new Float64Array(segLen * dValues)
+				const diff = new Float64Array(dHead)
+				const corr = new Float64Array(dHead)
+				for (let t = segLen - 1; t >= 0; t -= 1) {
+					for (let h = 0; h < dValues; h += 1) {
+						const g = h % dKeys
+						const qBase = (t * dKeys + g) * dHead
+						const kBase = (t * dKeys + g) * dHead
+						const vBase = (t * dValues + h) * dHead
+						const bVal = betaSig[t * dValues + h] ?? 0
+						const gVal = decayVal[t * dValues + h] ?? 0
+						const sPrevBase = t * stateStep + h * headSq
+						const sCurrBase = (t + 1) * stateStep + h * headSq
+						const dSBase = h * headSq
+						for (let line = 0; line < dHead; line += 1) {
+							const doVal = recurScale * (dRecurOut[vBase + line] ?? 0)
+							const rowOff = line * dHead
+							for (let col = 0; col < dHead; col += 1) {
+								dQUnit[qBase + col] =
+									(dQUnit[qBase + col] ?? 0) + doVal * (trajS[sCurrBase + rowOff + col] ?? 0)
+								dState[dSBase + rowOff + col] =
+									(dState[dSBase + rowOff + col] ?? 0) + doVal * (qUnit[qBase + col] ?? 0)
+							}
+						}
+						for (let line = 0; line < dHead; line += 1) {
+							const rowOff = line * dHead
+							let pred = 0
+							for (let col = 0; col < dHead; col += 1) {
+								pred += gVal * (trajS[sPrevBase + rowOff + col] ?? 0) * (kUnit[kBase + col] ?? 0)
+							}
+							const dVal = (vVal[vBase + line] ?? 0) - pred
+							diff[line] = dVal
+							corr[line] = bVal * dVal
+						}
+						let dBetaAcc = 0
+						let dGammaAcc = 0
+						for (let line = 0; line < dHead; line += 1) {
+							const rowOff = line * dHead
+							let dc = 0
+							for (let col = 0; col < dHead; col += 1) {
+								dc += (dState[dSBase + rowOff + col] ?? 0) * (kUnit[kBase + col] ?? 0)
+							}
+							dVVal[vBase + line] = bVal * dc
+							dBetaAcc += dc * (diff[line] ?? 0)
+							const dp = -bVal * dc
+							const cLine = corr[line] ?? 0
+							for (let col = 0; col < dHead; col += 1) {
+								const sPrevVal = trajS[sPrevBase + rowOff + col] ?? 0
+								const sPrimeVal = gVal * sPrevVal
+								const dSVal = dState[dSBase + rowOff + col] ?? 0
+								dKUnit[kBase + col] = (dKUnit[kBase + col] ?? 0) + dSVal * cLine + sPrimeVal * dp
+								const dSPrimeVal =
+									fault === 'dropDeltaOuter' ? dSVal : dSVal + dp * (kUnit[kBase + col] ?? 0)
+								dGammaAcc += dSPrimeVal * sPrevVal
+								dState[dSBase + rowOff + col] = gVal * dSPrimeVal
+							}
+						}
+						dBetaSig[t * dValues + h] = dBetaAcc
+						dDecayVal[t * dValues + h] = dGammaAcc
+					}
+				}
+				const dBetaRaw = new Float64Array(segLen * dValues)
+				const dAlphaRaw = new Float64Array(segLen * dValues)
+				for (let t = 0; t < segLen; t += 1) {
+					for (let h = 0; h < dValues; h += 1) {
+						const idx = t * dValues + h
+						const bVal = betaSig[idx] ?? 0
+						dBetaRaw[idx] = (dBetaSig[idx] ?? 0) * bVal * (1 - bVal)
+						const z = (alphaRaw[idx] ?? 0) + (biasVec[h] ?? 0)
+						const sp = z > 20 ? z : Math.log1p(Math.exp(z))
+						const aVal = factorVec[h] ?? 0
+						const gVal = Math.exp(sp * aVal)
+						const dg = dDecayVal[idx] ?? 0
+						const spPrime =
+							z > 20 ? (fault === 'flipSoftplusHighZ' ? 0 : 1) : 1 / (1 + Math.exp(-z))
+						const dA = dg * gVal * aVal * spPrime
+						dAlphaRaw[idx] = dA
+						dBiasVec[h] = (dBiasVec[h] ?? 0) + dA
+						dFactorVec[h] = (dFactorVec[h] ?? 0) + dg * gVal * sp
+					}
+				}
+				const dPostConv = new Float64Array(segLen * channels)
+				for (let t = 0; t < segLen; t += 1) {
+					for (let h = 0; h < dKeys; h += 1) {
+						const qSrc = t * channels + h * dHead
+						const kSrc = t * channels + qkWidth + h * dHead
+						const qOff = (t * dKeys + h) * dHead
+						let qSq = 0
+						let qDot = 0
+						let kSq = 0
+						let kDot = 0
+						for (let lane = 0; lane < dHead; lane += 1) {
+							const qv = postConv[qSrc + lane] ?? 0
+							const kv = postConv[kSrc + lane] ?? 0
+							qSq += qv * qv
+							kSq += kv * kv
+							qDot += (qUnit[qOff + lane] ?? 0) * (dQUnit[qOff + lane] ?? 0)
+							kDot += (kUnit[qOff + lane] ?? 0) * (dKUnit[qOff + lane] ?? 0)
+						}
+						const rQ = 1 / Math.sqrt(qSq + epsilon)
+						const rK = 1 / Math.sqrt(kSq + epsilon)
+						for (let lane = 0; lane < dHead; lane += 1) {
+							dPostConv[qSrc + lane] =
+								rQ * ((dQUnit[qOff + lane] ?? 0) - (qUnit[qOff + lane] ?? 0) * qDot)
+							dPostConv[kSrc + lane] =
+								rK * ((dKUnit[qOff + lane] ?? 0) - (kUnit[qOff + lane] ?? 0) * kDot)
+						}
+					}
+					dPostConv.set(
+						vVal.length > 0 ? dVVal.subarray(t * inner, (t + 1) * inner) : [],
+						t * channels + 2 * qkWidth,
+					)
+				}
+				const dsAll = new Float64Array((segLen + 3) * channels)
+				const dPreConv = new Float64Array(segLen * channels)
+				for (let c = 0; c < channels; c += 1) {
+					const w0 = convTaps[c * 4] ?? 0
+					const w1 = convTaps[c * 4 + 1] ?? 0
+					const w2 = convTaps[c * 4 + 2] ?? 0
+					const w3 = convTaps[c * 4 + 3] ?? 0
+					for (let t = 0; t < segLen; t += 1) {
+						const sVal = convSum[t * channels + c] ?? 0
+						const sig = 1 / (1 + Math.exp(-sVal))
+						dsAll[t * channels + c] =
+							(dPostConv[t * channels + c] ?? 0) * sig * (1 + sVal * (1 - sig))
+					}
+					for (let k = 0; k < 3; k += 1) {
+						dsAll[(segLen + k) * channels + c] = dsFuture[k * channels + c] ?? 0
+					}
+					let dw0 = 0
+					let dw1 = 0
+					let dw2 = 0
+					let dw3 = 0
+					for (let t = 0; t < segLen; t += 1) {
+						const ds = dsAll[t * channels + c] ?? 0
+						const x0 =
+							t - 3 < 0 ? (winIn[t * channels + c] ?? 0) : (preConv[(t - 3) * channels + c] ?? 0)
+						const x1 =
+							t - 2 < 0
+								? (winIn[(t + 1) * channels + c] ?? 0)
+								: (preConv[(t - 2) * channels + c] ?? 0)
+						const x2 =
+							t - 1 < 0
+								? (winIn[(t + 2) * channels + c] ?? 0)
+								: (preConv[(t - 1) * channels + c] ?? 0)
+						const x3 = preConv[t * channels + c] ?? 0
+						dw0 += ds * x0
+						dw1 += ds * x1
+						dw2 += ds * x2
+						dw3 += ds * x3
+					}
+					dConvTaps[c * 4] = (dConvTaps[c * 4] ?? 0) + dw0
+					dConvTaps[c * 4 + 1] = (dConvTaps[c * 4 + 1] ?? 0) + dw1
+					dConvTaps[c * 4 + 2] = (dConvTaps[c * 4 + 2] ?? 0) + dw2
+					dConvTaps[c * 4 + 3] = (dConvTaps[c * 4 + 3] ?? 0) + dw3
+					for (let t = 0; t < segLen; t += 1) {
+						dPreConv[t * channels + c] =
+							w3 * (dsAll[t * channels + c] ?? 0) +
+							w2 * (dsAll[(t + 1) * channels + c] ?? 0) +
+							w1 * (dsAll[(t + 2) * channels + c] ?? 0) +
+							w0 * (dsAll[(t + 3) * channels + c] ?? 0)
+					}
+					for (let k = 0; k < 3; k += 1) dsFuture[k * channels + c] = dsAll[k * channels + c] ?? 0
+				}
+				const dXNorm = new Float64Array(segLen * dimension)
+				backwardF64Linear(
+					xNorm,
+					dPreConv,
+					requireValue(params.get(`blk.${layer}.attn_qkv.weight`), 'attn_qkv'),
+					dXNorm,
+					requireValue(grads.get(`blk.${layer}.attn_qkv.weight`), 'dQkv'),
+					channels,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.attn_qkv.weight.lora_a`),
+					params.get(`blk.${layer}.attn_qkv.weight.lora_b`),
+					grads.get(`blk.${layer}.attn_qkv.weight.lora_a`),
+					grads.get(`blk.${layer}.attn_qkv.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				backwardF64Linear(
+					xNorm,
+					dGateRaw,
+					requireValue(params.get(`blk.${layer}.attn_gate.weight`), 'attn_gate'),
+					dXNorm,
+					requireValue(grads.get(`blk.${layer}.attn_gate.weight`), 'dGate'),
+					inner,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.attn_gate.weight.lora_a`),
+					params.get(`blk.${layer}.attn_gate.weight.lora_b`),
+					grads.get(`blk.${layer}.attn_gate.weight.lora_a`),
+					grads.get(`blk.${layer}.attn_gate.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				backwardF64Linear(
+					xNorm,
+					dBetaRaw,
+					requireValue(params.get(`blk.${layer}.ssm_beta.weight`), 'ssm_beta'),
+					dXNorm,
+					requireValue(grads.get(`blk.${layer}.ssm_beta.weight`), 'dBeta'),
+					dValues,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.ssm_beta.weight.lora_a`),
+					params.get(`blk.${layer}.ssm_beta.weight.lora_b`),
+					grads.get(`blk.${layer}.ssm_beta.weight.lora_a`),
+					grads.get(`blk.${layer}.ssm_beta.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				backwardF64Linear(
+					xNorm,
+					dAlphaRaw,
+					requireValue(params.get(`blk.${layer}.ssm_alpha.weight`), 'ssm_alpha'),
+					dXNorm,
+					requireValue(grads.get(`blk.${layer}.ssm_alpha.weight`), 'dAlpha'),
+					dValues,
+					dimension,
+					segLen,
+					params.get(`blk.${layer}.ssm_alpha.weight.lora_a`),
+					params.get(`blk.${layer}.ssm_alpha.weight.lora_b`),
+					grads.get(`blk.${layer}.ssm_alpha.weight.lora_a`),
+					grads.get(`blk.${layer}.ssm_alpha.weight.lora_b`),
+					loraRank,
+					loraFactor,
+				)
+				const dXFromDelta = backwardF64Norm(
+					xSeg,
+					dXNorm,
+					attnNorm,
+					dAttnNorm,
+					segLen,
+					dimension,
+					epsilon,
+				)
+				for (let i = 0; i < segLen * dimension; i += 1) {
+					dResidual[t0 * dimension + i] = (dXMid[i] ?? 0) + (dXFromDelta[i] ?? 0)
+				}
+			}
+		}
+	}
+
+	// Input embedding scatter-add.
+	const dEmb = requireValue(grads.get('token_embd.weight'), 'dEmb')
+	for (let t = 0; t < totalLen; t += 1) {
+		const id = tokens[t] ?? 0
+		for (let lane = 0; lane < dimension; lane += 1) {
+			dEmb[id * dimension + lane] =
+				(dEmb[id * dimension + lane] ?? 0) + (dResidual[t * dimension + lane] ?? 0)
+		}
+	}
+
+	return { loss: lossSum / targetCount, grads }
+}
+
+/**
+ * Checks central finite differences `(L(theta + eps) - L(theta - eps)) / (2 * eps)` against the
+ * analytical Float64 gradients across every parameter tensor of an `F64Model`.
+ *
+ * @param model - Float64 model to check
+ * @param tokens - Input tokens
+ * @param prompt - Prompt length
+ * @param segment - Checkpointing segment width
+ * @param eps - Finite-difference step (default `1e-5`)
+ * @param stride - Optional element stride per large tensor (`1` checks every element)
+ * @param fault - Optional planted negative-control defect
+ * @returns Report with checked count, maximum relative/absolute error, worst tensor name, and cosine similarity
+ */
+export function checkF64FiniteDiff(
+	model: F64Model,
+	tokens: readonly number[],
+	prompt: number,
+	segment: number,
+	eps = 1e-5,
+	stride = 1,
+	fault?: F64BackwardFault,
+): FiniteDiffReport {
+	const { grads } = evaluateF64Backward(model, tokens, prompt, segment, fault)
+	const entries = [...model.params.entries()]
+	const records: Array<{
+		readonly err: number
+		readonly name: string
+		readonly ana: number
+		readonly num: number
+	}> = []
+	for (const [name, param] of entries) {
+		const grad = requireValue(grads.get(name), `grad for ${name}`)
+		const step = param.length <= 64 ? 1 : stride
+		for (let idx = 0; idx < param.length; idx += step) {
+			const orig = param[idx] ?? 0
+			param[idx] = orig + eps
+			const lossPlus = evaluateF64Backward(
+				model,
+				tokens,
+				prompt,
+				tokens.length,
+				undefined,
+				true,
+			).loss
+			param[idx] = orig - eps
+			const lossMinus = evaluateF64Backward(
+				model,
+				tokens,
+				prompt,
+				tokens.length,
+				undefined,
+				true,
+			).loss
+			param[idx] = orig
+			const num = (lossPlus - lossMinus) / (2 * eps)
+			const ana = grad[idx] ?? 0
+			const denom = Math.max(1, Math.abs(num), Math.abs(ana))
+			records.push({ err: Math.abs(num - ana) / denom, name: `${name}[${idx}]`, ana, num })
+		}
+	}
+	let dot = 0
+	let normA = 0
+	let normB = 0
+	let maxError = 0
+	let worstName = ''
+	for (let i = 0; i < records.length; i += 1) {
+		const rec = records[i]
+		if (rec === undefined) continue
+		dot += rec.ana * rec.num
+		normA += rec.ana * rec.ana
+		normB += rec.num * rec.num
+		if (rec.err > maxError) {
+			maxError = rec.err
+			worstName = rec.name
+		}
+	}
+	const cosine = normA === 0 || normB === 0 ? 1 : dot / (Math.sqrt(normA) * Math.sqrt(normB))
+	return { checked: records.length, maxError, worstName, cosine }
+}
+
+/**
+ * Extracts exact accumulated gradients from any `BackwardInterface` through a zero-rate AdamW probe
+ * (`rate=0, first=0, second=0, clip=0`), leaving trainable parameter values unchanged.
+ *
+ * @param backward - Configured backward engine
+ * @param example - Token span to differentiate
+ * @returns Snapshot states where each entry's `first` buffer equals the exact accumulated gradient
+ */
+export async function probeBackwardGradients(
+	backward: BackwardInterface,
+	example: TokenSpan,
+): Promise<readonly ParameterState[]> {
+	const before = await backward.snapshot()
+	await backward.zero()
+	await backward.accumulate(example)
+	await backward.step({
+		step: 1,
+		rate: 0,
+		decay: 0,
+		first: 0,
+		second: 0,
+		epsilon: 1e-8,
+		clip: 0,
+	})
+	const after = await backward.snapshot()
+	await backward.restore(before)
+	return after
+}
+
+/**
+ * Evaluates Tier 2 central finite differences over a live `BackwardInterface` (WASM SIMD `F32`
+ * over frozen `Q8_0`/`Q4_K`/`F32` base weights) across every active trainable parameter tensor.
+ *
+ * @param backward - Configured backward engine
+ * @param example - Token span to differentiate
+ * @param eps - Perturbation step (`1e-3` or `1e-4`)
+ * @param maxPerTensor - Maximum sampled coordinates per tensor (all elements when `length <= maxPerTensor`)
+ * @returns Report with checked coordinate count, maximum relative/abs error, worst tensor, and cosine similarity
+ */
+export async function checkKernelFiniteDiff(
+	backward: BackwardInterface,
+	example: TokenSpan,
+	eps = 1e-3,
+	maxPerTensor = 12,
+): Promise<FiniteDiffReport> {
+	const baseline = await backward.snapshot()
+	const probed = await probeBackwardGradients(backward, example)
+	const records: Array<{
+		readonly err: number
+		readonly name: string
+		readonly ana: number
+		readonly num: number
+	}> = []
+	for (let k = 0; k < baseline.length; k += 1) {
+		const baseState = baseline[k]
+		const gradState = probed[k]
+		if (baseState === undefined || gradState === undefined || gradState.first.length === 0) continue
+		const len = baseState.values.length
+		const step = len <= maxPerTensor ? 1 : Math.max(1, Math.floor(len / maxPerTensor))
+		const mutable = baseline.map((item) => ({
+			name: item.name,
+			shape: item.shape,
+			values: item.values.slice(),
+			first: item.first.slice(),
+			second: item.second.slice(),
+		}))
+		const target = mutable[k]
+		if (target === undefined) continue
+		for (let idx = 0; idx < len; idx += step) {
+			const orig = baseState.values[idx] ?? 0
+			target.values[idx] = Math.fround(orig + eps)
+			await backward.restore(mutable)
+			await backward.zero()
+			const plus = await backward.accumulate(example)
+			target.values[idx] = Math.fround(orig - eps)
+			await backward.restore(mutable)
+			await backward.zero()
+			const minus = await backward.accumulate(example)
+			target.values[idx] = orig
+			const actualDelta = Math.fround(orig + eps) - Math.fround(orig - eps)
+			const num = (plus.loss - minus.loss) / actualDelta
+			const ana = gradState.first[idx] ?? 0
+			const denom = Math.max(1, Math.abs(num), Math.abs(ana))
+			records.push({
+				err: Math.abs(num - ana) / denom,
+				name: `${baseState.name}[${idx}] (ana=${ana}, num=${num})`,
+				ana,
+				num,
+			})
+		}
+	}
+	await backward.restore(baseline)
+	let dot = 0
+	let normA = 0
+	let normB = 0
+	let maxError = 0
+	let worstName = ''
+	for (let i = 0; i < records.length; i += 1) {
+		const rec = records[i]
+		if (rec === undefined) continue
+		dot += rec.ana * rec.num
+		normA += rec.ana * rec.ana
+		normB += rec.num * rec.num
+		if (rec.err > maxError) {
+			maxError = rec.err
+			worstName = rec.name
+		}
+	}
+	const cosine = normA === 0 || normB === 0 ? 1 : dot / (Math.sqrt(normA) * Math.sqrt(normB))
+	return { checked: records.length, maxError, worstName, cosine }
+}
+
+/**
+ * Builds an untied tiny Llama base GGUF file carrying a distinct `output.weight` projection beside
+ * `token_embd.weight`.
+ *
+ * @returns The untied tiny Llama GGUF file bytes
+ */
+export function buildTinyUntiedBase(): Uint8Array<ArrayBuffer> {
+	const tied = buildTinyBase()
+	const header = readGGUFHeader(tied)
+	const arch = readArchitecture(header.metadata)
+	const rand = seededRandom(71)
+	const outVals = new Float32Array(arch.vocabulary * arch.dimension)
+	for (let i = 0; i < outVals.length; i += 1) {
+		outVals[i] = Math.fround((rand() * 2 - 1) * 0.25)
+	}
+	const outBytes = new Uint8Array(outVals.buffer, outVals.byteOffset, outVals.byteLength)
+	const parts: Array<{
+		readonly name: string
+		readonly dimensions: readonly number[]
+		readonly format: GGUFFormat
+		readonly bytes: Uint8Array
+	}> = header.tensors.map((tensor) => {
+		const start = header.offset + tensor.offset
+		const len = computeTensorBytes(tensor)
+		return {
+			name: tensor.name,
+			dimensions: tensor.dimensions,
+			format: tensor.format,
+			bytes: tied.subarray(start, start + len),
+		}
+	})
+	parts.push({
+		name: 'output.weight',
+		dimensions: [arch.dimension, arch.vocabulary],
+		format: 'F32',
+		bytes: outBytes,
+	})
+	const offsets = parts.map((_, index) =>
+		parts
+			.slice(0, index)
+			.reduce((total, part) => alignOffset(total + part.bytes.length, GGUF_ALIGNMENT), 0),
+	)
+	const data = new Uint8Array(
+		alignOffset((offsets.at(-1) ?? 0) + (parts.at(-1)?.bytes.length ?? 0), GGUF_ALIGNMENT),
+	)
+	for (const [index, part] of parts.entries()) data.set(part.bytes, offsets[index] ?? 0)
+	return buildGGUF(
+		header.metadata,
+		parts.map((part, index): GGUFTensor => ({
+			name: part.name,
+			dimensions: part.dimensions,
+			format: part.format,
+			offset: offsets[index] ?? 0,
+		})),
+		data,
+	)
+}
+
+/**
+ * Checks whether two `ParameterState` arrays match bit-for-bit across names, shapes, values, and
+ * AdamW moment buffers.
+ *
+ * @param left - First snapshot
+ * @param right - Second snapshot
+ * @returns True if every entry matches bit-for-bit; false otherwise
+ */
+export function matchesParameterSnapshots(
+	left: readonly ParameterState[],
+	right: readonly ParameterState[],
+): boolean {
+	if (left.length !== right.length) return false
+	return left.every((entry, index) => {
+		const other = right[index]
+		if (other === undefined) return false
+		return (
+			entry.name === other.name &&
+			entry.shape.length === other.shape.length &&
+			entry.shape.every((dim, dIdx) => dim === other.shape[dIdx]) &&
+			matchesBits(entry.values, other.values) &&
+			matchesBits(entry.first, other.first) &&
+			matchesBits(entry.second, other.second)
+		)
+	})
+}
+
+/**
+ * Runs a deterministic sequence of AdamW training steps on a configured `BackwardInterface` and
+ * returns the per-step losses and pre-clip gradient norms.
+ *
+ * @param backward - Configured backward engine
+ * @param example - Token span trained on each step
+ * @param startStep - First 1-based step index
+ * @param count - Number of optimizer steps to run
+ * @param rate - Learning rate
+ * @returns Step losses and pre-clip gradient norms
+ */
+export async function runBackwardSteps(
+	backward: BackwardInterface,
+	example: TokenSpan,
+	startStep: number,
+	count: number,
+	rate = 1e-2,
+): Promise<{ readonly losses: readonly number[]; readonly norms: readonly number[] }> {
+	const losses: number[] = []
+	const norms: number[] = []
+	for (let idx = 0; idx < count; idx += 1) {
+		await backward.zero()
+		const reading = await backward.accumulate(example)
+		const norm = await backward.step({
+			step: startStep + idx,
+			rate,
+			decay: 0.01,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+		})
+		losses.push(reading.loss)
+		norms.push(norm)
+	}
+	return { losses, norms }
+}
+
+/**
+ * Creates a compiled WASM SIMD `BackboneOptions` setup over a GGUF base file's bytes, honoring
+ * `executor.shared` when allocating `WebAssembly.Memory`.
+ *
+ * @param base - Base GGUF bytes
+ * @param limit - Sequence limit
+ * @param executor - Optional executor (defaults to a fresh serial executor)
+ * @returns The started options with compiled WASM SIMD module
+ */
+export async function createBackwardOptions(
+	base: Uint8Array<ArrayBuffer>,
+	limit: number,
+	executor: ExecutorInterface = createSerialExecutor(),
+): Promise<BackboneOptions> {
+	const header = readGGUFHeader(base)
+	const architecture = readArchitecture(header.metadata)
+	const weights = computeWeightLayout(architecture, limit, header.tensors)
+	const pages = Math.ceil(weights.length / MEMORY_PAGE)
+	const memory = new WebAssembly.Memory({
+		initial: pages,
+		maximum: pages,
+		shared: executor.shared,
+	})
+	writeWeights(memory, base, header, weights)
+	const module = compileKernel(true, executor.shared)
+	const context: ExecutorContext = {
+		memory,
+		strict: true,
+		architecture,
+		limit,
+		...(module === undefined ? {} : { module }),
+	}
+	await executor.start(context)
+	return {
+		context,
+		weights,
+		executor,
+		digest: await digestBytes(base),
+		tokenizer: createTokenizer(header.metadata),
+		tied: !header.tensors.some((tensor) => tensor.name === LLAMA_TENSORS['lm_head.weight']),
+	}
+}
+
+/**
+ * Creates a `KernelBackward` setup over a GGUF base file's bytes with WASM SIMD enabled, ready for
+ * Tier 2 tests.
+ *
+ * @param bytes - Base GGUF bytes
+ * @param limit - Sequence limit
+ * @param plan - Initial training plan to configure
+ * @returns The created backward engine, executor, context, weights, and base digest
+ */
+export async function createConfiguredBackward(
+	bytes: Uint8Array<ArrayBuffer>,
+	limit: number,
+	plan: TrainPlan,
+): Promise<{
+	readonly backward: BackwardInterface
+	readonly options: BackboneOptions
+}> {
+	const options = await createBackwardOptions(bytes, limit)
+	const backward = createKernelBackward({
+		context: options.context,
+		weights: options.weights,
+		executor: options.executor,
+		base: options.digest,
+	})
+	await backward.configure(plan)
+	return { backward, options }
+}
+
+/**
+ * Narrows an exported training payload to `AdapterOptions`, throwing if it is another shape.
+ *
+ * @param value - Exported payload returned by `BackwardInterface.export`
+ * @returns Validated `AdapterOptions`
+ */
+export function requireAdapterOptions(value: AdapterOptions | SectionOptions): AdapterOptions {
+	if (!isAdapterOptions(value)) throw new Error('Expected AdapterOptions from export().')
+	return value
+}
+
+/**
+ * Narrows an exported training payload to `SectionOptions`, throwing if it is another shape.
+ *
+ * @param value - Exported payload returned by `BackwardInterface.export`
+ * @returns Validated `SectionOptions`
+ */
+export function requireSectionOptions(value: AdapterOptions | SectionOptions): SectionOptions {
+	if (!isSectionOptions(value)) throw new Error('Expected SectionOptions from export().')
+	return value
 }

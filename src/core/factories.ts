@@ -7,6 +7,7 @@ import type {
 	BackboneInput,
 	BackboneInterface,
 	BackbonePoolOptions,
+	BackwardInterface,
 	ByteSourceInterface,
 	ChatFormatInterface,
 	ChatTemplateInterface,
@@ -23,6 +24,7 @@ import type {
 	HeadInput,
 	HeadInterface,
 	HTTPSourceInput,
+	KernelBackwardOptions,
 	KernelForwardOptions,
 	LearnJudgeOptions,
 	LearnProviderOptions,
@@ -96,6 +98,7 @@ import {
 import { parseRangeResponse } from './parsers.js'
 import { Adapter } from './adapters/Adapter.js'
 import { Backbone } from './backbones/Backbone.js'
+import { KernelBackward } from './backwards/KernelBackward.js'
 import { ChatTemplate } from './chats/ChatTemplate.js'
 import { Drafter } from './drafters/Drafter.js'
 import { Encoder } from './encoders/Encoder.js'
@@ -487,6 +490,22 @@ export async function createBackbonePool(options: BackbonePoolOptions): Promise<
  */
 export function createKernelForward(options: KernelForwardOptions): ForwardInterface {
 	return new KernelForward(options)
+}
+
+/**
+ * Creates a CPU backward engine over a started executor's context and a base's frozen weights.
+ *
+ * @param options - The started executor's context, base weight layout, executor, and optional base digest
+ * @returns The backward engine
+ *
+ * @example
+ * ```ts
+ * const backward = createKernelBackward({ context, weights, executor })
+ * await backward.configure({ mode: 'adapter', adapter: { rank: 4, alpha: 8 } })
+ * ```
+ */
+export function createKernelBackward(options: KernelBackwardOptions): BackwardInterface {
+	return new KernelBackward(options)
 }
 
 /**

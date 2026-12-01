@@ -1,13 +1,14 @@
 import type {
 	AdapterInterface,
 	BackboneInterface,
+	BackwardInterface,
 	ExecutorInterface,
 	ForwardFunction,
 	ForwardInterface,
 	ForwardOptions,
 } from '@src/core'
 import type { Message, ProviderDelta, ProviderRequest } from '@orkestrel/agent'
-import type { ThreadForwardInput } from '@src/server'
+import type { ThreadBackwardInput, ThreadForwardInput } from '@src/server'
 import type { Matrix, MatrixCase, MatrixValue, RecorderInterface } from '@orkestrel/test'
 import type { LoopbackInterface } from '@orkestrel/test/server'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -32,6 +33,7 @@ import {
 	createAdapter,
 	createBackbone,
 	createEncoder,
+	createKernelBackward,
 	createLearnProvider,
 	createQwen35Format,
 	createSerialExecutor,
@@ -45,6 +47,7 @@ import {
 	adapterToOptions,
 	createForwardWorker,
 	createNodeThreadHost,
+	createThreadBackward,
 	createThreadForward,
 	FORWARD_BOOTSTRAP,
 	ThreadForward,
@@ -60,6 +63,7 @@ import {
 	buildTinyProjector,
 	collectGeneration,
 	createBackboneOptions,
+	createBackwardOptions,
 	createRecordingForward,
 	IMAGE_CHAT_ENCODER_LIMIT,
 	IMAGE_CHAT_PROJECTOR,
@@ -665,6 +669,68 @@ export function serveLoopback(
 export const FORWARD_ENTRY: string = pathToFileURL(
 	join(WORKSPACE_ROOT, 'tests', 'fixtures', 'forward.ts'),
 ).href
+
+/** Holds the file URL of the backward worker fixture module for source tests. */
+export const BACKWARD_ENTRY: string = pathToFileURL(
+	join(WORKSPACE_ROOT, 'tests', 'fixtures', 'backward.ts'),
+).href
+
+/** Holds the address of a backward worker module that reports ready, then exits with code 3 at its first request. */
+export const BACKWARD_EXITING_ENTRY: string = buildModuleAddress(
+	"export function createBackwardWorker(port) { port.on('message', (message) => { if ('context' in message) port.postMessage({ ready: true }); else process.exit(3) }) }",
+)
+
+/** Holds the address of a backward worker module that answers requests with an unrecognized outcome. */
+export const BACKWARD_LOOSE_ENTRY: string = buildModuleAddress(
+	"export function createBackwardWorker(port) { port.on('message', (message) => port.postMessage('context' in message ? { ready: true } : { id: message.id, outcome: 'answer' })) }",
+)
+
+/**
+ * Loads a shared-memory base and creates a `ThreadBackward` backed by `BACKWARD_ENTRY` alongside a
+ * serial `KernelBackward` over the identical base bytes for bit-exact parity tests.
+ *
+ * @param base - Base GGUF bytes
+ * @param limit - Context token limit
+ * @param overrides - Optional overrides for `createThreadBackward`
+ * @returns Both backward engines and their cleanup callback
+ */
+export async function loadThreadBackwardPair(
+	base: Uint8Array<ArrayBuffer>,
+	limit: number,
+	overrides: Partial<Omit<ThreadBackwardInput, 'context' | 'weights'>> = {},
+): Promise<{
+	readonly thread: BackwardInterface
+	readonly kernel: BackwardInterface
+	readonly destroy: () => Promise<void>
+}> {
+	const sharedExecutor = createThreadExecutor(createNodeThreadHost({ size: 1 }))
+	const serialOptions = await createBackwardOptions(base, limit)
+	const sharedOptions = await createBackwardOptions(base, limit, sharedExecutor)
+	const thread = await createThreadBackward({
+		context: sharedOptions.context,
+		weights: sharedOptions.weights,
+		base: sharedOptions.digest,
+		address: BACKWARD_ENTRY,
+		host: { size: 1 },
+		...overrides,
+	})
+	const kernel = createKernelBackward({
+		context: serialOptions.context,
+		weights: serialOptions.weights,
+		executor: serialOptions.executor,
+		base: serialOptions.digest,
+	})
+	return {
+		thread,
+		kernel,
+		destroy: async () => {
+			await thread.destroy()
+			await kernel.destroy()
+			await sharedOptions.executor.destroy()
+			await serialOptions.executor.destroy()
+		},
+	}
+}
 
 /**
  * Builds the `data:` address of a JavaScript module from its source, for a forward worker to

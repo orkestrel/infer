@@ -1,6 +1,6 @@
 import type { AdapterInterface, AdapterOptions, SectionInterface, SectionOptions } from '@src/core'
-import type { ForwardValue } from './types.js'
-import { isArrayBuffer } from '@orkestrel/contract'
+import type { BackwardValue, ForwardValue } from './types.js'
+import { isArray, isArrayBuffer, isNumber } from '@orkestrel/contract'
 
 /**
  * Projects a live `AdapterInterface` into a plain structured-cloneable `AdapterOptions` record for
@@ -114,5 +114,29 @@ export function collectForwardBuffers(value: ForwardValue | undefined): readonly
 								...('state' in value ? (value.state?.windows ?? []) : []),
 								...('state' in value ? (value.state?.matrices ?? []) : []),
 							]
+	return [...new Set(arrays.map((array) => array.buffer))].filter(isArrayBuffer)
+}
+
+/**
+ * Collects the buffers a backward worker transfers with a command's value: the `ArrayBuffer` under
+ * each returned parameter, adapter, or section `Float32Array`, each once.
+ *
+ * @param value - The command's value, or undefined for a command that returns none
+ * @returns The transferable buffers, in first-seen order
+ *
+ * @example
+ * ```ts
+ * collectBackwardBuffers(undefined) // []
+ * ```
+ */
+export function collectBackwardBuffers(value: BackwardValue | undefined): readonly ArrayBuffer[] {
+	if (value === undefined || isNumber(value)) return []
+	const arrays: readonly Float32Array[] = isArray(value)
+		? value.flatMap((state) => [state.values, state.first, state.second])
+		: 'pairs' in value
+			? value.pairs.flatMap((pair) => [pair.down, pair.up])
+			: 'entries' in value
+				? value.entries.map((entry) => entry.values)
+				: []
 	return [...new Set(arrays.map((array) => array.buffer))].filter(isArrayBuffer)
 }

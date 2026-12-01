@@ -44,3 +44,19 @@ export const NODE_THREAD_BOOTSTRAP: string = `((port) => port.once('message', ({
  */
 export const FORWARD_BOOTSTRAP: string =
 	"((threads) => import(threads.workerData.address).then((module) => { const create = typeof module.createForwardWorker === 'function' ? module.createForwardWorker : module.default?.createForwardWorker; if (typeof create !== 'function') throw new TypeError('it exports no createForwardWorker function'); create(threads.parentPort) }).catch((error) => threads.parentPort.postMessage({ error: 'The forward worker cannot load ' + threads.workerData.address + ': ' + (error instanceof Error ? error.message : String(error)) + '. Pass the address option a module that exports createForwardWorker, such as the built @orkestrel/learn/server entry.' })))(require('node:worker_threads'))"
+
+/**
+ * Holds the source a thread backward's worker evaluates: it imports the module at the worker's
+ * `workerData.address` and hands its parent port to that module's `createBackwardWorker`.
+ *
+ * @remarks
+ * `createThreadBackward` starts each backward worker from this source with the `eval` option and
+ * the address in `workerData`, mirroring `FORWARD_BOOTSTRAP`.
+ *
+ * @example
+ * ```ts
+ * new Worker(BACKWARD_BOOTSTRAP, { eval: true, workerData: { address } })
+ * ```
+ */
+export const BACKWARD_BOOTSTRAP: string =
+	"((threads) => import(threads.workerData.address).then((module) => { const create = typeof module.createBackwardWorker === 'function' ? module.createBackwardWorker : module.default?.createBackwardWorker; if (typeof create !== 'function') throw new TypeError('it exports no createBackwardWorker function'); create(threads.parentPort) }).catch((error) => threads.parentPort.postMessage({ error: 'The backward worker cannot load ' + threads.workerData.address + ': ' + (error instanceof Error ? error.message : String(error)) + '. Pass the address option a module that exports createBackwardWorker, such as the built @orkestrel/learn/server entry.' })))(require('node:worker_threads'))"

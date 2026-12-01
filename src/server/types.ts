@@ -1,5 +1,6 @@
 import type {
 	AdapterOptions,
+	BackwardInterface,
 	ByteSourceInterface,
 	CacheState,
 	Digest,
@@ -11,6 +12,8 @@ import type {
 	LearnErrorCode,
 	LearnErrorContext,
 	LoadCommand,
+	OptimizerStep,
+	ParameterState,
 	PredictCommand,
 	PrefillResult,
 	PrefixesCommand,
@@ -22,7 +25,10 @@ import type {
 	ScoreResult,
 	SectionOptions,
 	ShiftCommand,
+	StepReading,
 	ThreadHostOptions,
+	TokenSpan,
+	TrainPlan,
 	WeightLayout,
 } from '@src/core'
 import type { open } from 'node:fs/promises'
@@ -429,5 +435,212 @@ export interface WorkerForward {
 	/** Holds the started executor its kernels run on, which the worker destroys. */
 	readonly executor: ExecutorInterface
 	/** Holds the shared stop slot each forward's check reads. */
+	readonly stop: Int32Array<SharedArrayBuffer>
+}
+
+/**
+ * Configures a thread backward's creation: the shared-memory context and base weights, optional
+ * base digest, kernel host options, worker module address, and start/destroy timeout.
+ *
+ * @example
+ * ```ts
+ * const input: ThreadBackwardInput = { context, weights, host: { size: 4 } }
+ * ```
+ */
+export interface ThreadBackwardInput {
+	/** Holds the context whose shared memory the backward worker's kernels run over. */
+	readonly context: ExecutorContext
+	/** Holds where the base's weights sit in that memory. */
+	readonly weights: WeightLayout
+	/** Holds the optional 64-character lowercase SHA-256 digest of the bound base file. */
+	readonly base?: Digest
+	/** Holds the options of the kernel host the backward worker starts. */
+	readonly host?: ThreadHostOptions
+	/** Holds the address of the module the backward worker imports. */
+	readonly address?: string | URL
+	/** Holds the bound of the backward worker's start and destroy, in milliseconds. */
+	readonly timeout?: number
+}
+
+/**
+ * Configures a thread backward over a started backward worker: its shared stop slot and destroy
+ * timeout bound.
+ *
+ * @example
+ * ```ts
+ * const options: ThreadBackwardOptions = { stop: new SharedArrayBuffer(4), timeout: 10_000 }
+ * ```
+ */
+export interface ThreadBackwardOptions {
+	/** Holds the shared stop slot the worker reads. */
+	readonly stop: SharedArrayBuffer
+	/** Holds the bound of the worker's destroy, in milliseconds. */
+	readonly timeout?: number
+}
+
+/**
+ * Carries the first message a thread backward posts its worker: the shared-memory context, base
+ * weight layout, optional base digest, kernel host options, and shared stop slot.
+ *
+ * @example
+ * ```ts
+ * const setup: BackwardSetup = { context, weights, host: { size: 4 }, stop: new SharedArrayBuffer(4) }
+ * ```
+ */
+export interface BackwardSetup {
+	/** Holds the context whose shared memory the worker's kernels run over. */
+	readonly context: ExecutorContext
+	/** Holds where the base's weights sit in that memory. */
+	readonly weights: WeightLayout
+	/** Holds the optional 64-character lowercase SHA-256 digest of the bound base file. */
+	readonly base?: Digest
+	/** Holds the options of the kernel host the worker starts. */
+	readonly host: ThreadHostOptions
+	/** Holds the shared stop slot the worker reads. */
+	readonly stop: SharedArrayBuffer
+}
+
+/**
+ * Maps each command a thread backward sends its worker to the input its request carries.
+ *
+ * @example
+ * ```ts
+ * const input: BackwardInputMap['zero'] = {}
+ * ```
+ */
+export interface BackwardInputMap {
+	/** Holds a `configure` request's training plan. */
+	readonly configure: { readonly plan: TrainPlan }
+	/** Holds a `zero` request's empty input. */
+	readonly zero: Readonly<Record<string, never>>
+	/** Holds an `accumulate` request's token span. */
+	readonly accumulate: { readonly example: TokenSpan }
+	/** Holds a `step` request's optimizer update. */
+	readonly step: { readonly update: OptimizerStep }
+	/** Holds a `snapshot` request's empty input. */
+	readonly snapshot: Readonly<Record<string, never>>
+	/** Holds a `restore` request's checkpoint states. */
+	readonly restore: { readonly states: readonly ParameterState[] }
+	/** Holds an `export` request's empty input. */
+	readonly export: Readonly<Record<string, never>>
+	/** Holds an `abort` request naming the in-flight request id to cancel. */
+	readonly abort: { readonly target: number }
+	/** Holds a `destroy` request's empty input. */
+	readonly destroy: Readonly<Record<string, never>>
+}
+
+/**
+ * Names a command a thread backward sends its worker.
+ *
+ * @example
+ * ```ts
+ * const command: BackwardCommand = 'accumulate'
+ * ```
+ */
+export type BackwardCommand = keyof BackwardInputMap
+
+/**
+ * Carries one request a thread backward posts its worker: its id, its command, and its input.
+ *
+ * @example
+ * ```ts
+ * const request: BackwardRequest = { id: 1, command: 'zero', input: {} }
+ * ```
+ */
+export type BackwardRequest = {
+	readonly [C in BackwardCommand]: {
+		readonly id: number
+		readonly command: C
+		readonly input: BackwardInputMap[C]
+	}
+}[BackwardCommand]
+
+/**
+ * Names the result of any command a backward worker answers with a value.
+ *
+ * @example
+ * ```ts
+ * const value: BackwardValue = { loss: 1.2, count: 4 }
+ * ```
+ */
+export type BackwardValue =
+	| StepReading
+	| number
+	| readonly ParameterState[]
+	| AdapterOptions
+	| SectionOptions
+
+/**
+ * Carries a backward worker's value answer to a request.
+ *
+ * @example
+ * ```ts
+ * const reply: BackwardValueReply = { id: 1, outcome: 'value', value: 0.5 }
+ * ```
+ */
+export interface BackwardValueReply {
+	/** Holds the id of the request it answers. */
+	readonly id: number
+	/** Names the reply's outcome. */
+	readonly outcome: 'value'
+	/** Holds the command's result, where it returns one. */
+	readonly value?: BackwardValue
+}
+
+/**
+ * Carries a backward worker's fault answer to a request that failed.
+ *
+ * @example
+ * ```ts
+ * const reply: BackwardFaultReply = { id: 1, outcome: 'fault', fault: { code: 'ABORT', message: 'aborted' } }
+ * ```
+ */
+export interface BackwardFaultReply {
+	/** Holds the id of the request it answers. */
+	readonly id: number
+	/** Names the reply's outcome. */
+	readonly outcome: 'fault'
+	/** Holds the failure. */
+	readonly fault: ForwardFault
+}
+
+/**
+ * Carries one reply a backward worker posts: a request's value or its fault.
+ *
+ * @example
+ * ```ts
+ * const reply: BackwardReply = { id: 1, outcome: 'value' }
+ * ```
+ */
+export type BackwardReply = BackwardValueReply | BackwardFaultReply
+
+/**
+ * Carries one request a thread backward has in flight: the resolvers of its settling reply.
+ *
+ * @example
+ * ```ts
+ * const call: BackwardCall = { reply: Promise.withResolvers() }
+ * ```
+ */
+export interface BackwardCall {
+	/** Holds the resolvers of the request's value or fault reply. */
+	readonly reply: PromiseWithResolvers<BackwardReply>
+}
+
+/**
+ * Carries what a backward worker runs once its setup has started: the `KernelBackward` instance,
+ * its started executor, and the shared stop slot.
+ *
+ * @example
+ * ```ts
+ * const started: WorkerBackward = { backward, executor, stop }
+ * ```
+ */
+export interface WorkerBackward {
+	/** Holds the CPU backward engine the worker runs each command on. */
+	readonly backward: BackwardInterface
+	/** Holds the started executor its kernels run on, which the worker destroys. */
+	readonly executor: ExecutorInterface
+	/** Holds the shared stop slot each worker request checks. */
 	readonly stop: Int32Array<SharedArrayBuffer>
 }

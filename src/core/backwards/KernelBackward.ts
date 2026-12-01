@@ -1,0 +1,3209 @@
+import type {
+	AdapterOptions,
+	AdapterPair,
+	AttentionCache,
+	AttentionLayout,
+	BackwardInterface,
+	BlockLayout,
+	CompactTensor,
+	DeltaCache,
+	DeltaLayout,
+	Digest,
+	ExecutorContext,
+	ExecutorInterface,
+	KernelBackwardOptions,
+	MatrixLayout,
+	MemoryLayout,
+	OptimizerStep,
+	ParameterState,
+	SectionEntry,
+	SectionFormat,
+	SectionOptions,
+	SectionTarget,
+	StepReading,
+	TokenSpan,
+	TrainAdapterSlot,
+	TrainPlan,
+	TrainSectionSlot,
+	TrainSlot,
+	WeightLayout,
+} from '../types.js'
+import {
+	ADAPTER_TARGETS,
+	ADAPTER_TARGET_SPECS,
+	ARCHITECTURE_FAMILIES,
+	ATTEND_TILE,
+	BACKWARD_SEGMENT,
+	BLOCK_TENSORS,
+	CONVOLUTION_TAPS,
+	GGUF_BLOCKS,
+	SECTION_NORM_TARGETS,
+	SECTION_TARGETS,
+	SECTION_TARGET_SUFFIXES,
+	SECTION_TENSOR_PATTERN,
+	VOCABULARY_STRIP,
+} from '../constants.js'
+import { LearnError } from '../errors.js'
+import {
+	accumulateSectionGrad,
+	applyAdapterPair,
+	applySectionMatrix,
+	backwardAdapterPair,
+	backwardAttentionTile,
+	backwardConvolveRows,
+	backwardDeltaDecay,
+	backwardDeltaRecur,
+	backwardNormRows,
+	backwardRotaryRows,
+	backwardSwiGLU,
+	backwardUnitRows,
+	checkDestroyed,
+	checkOptimizerStep,
+	checkSignal,
+	checkTokenSpan,
+	checkTrainPlan,
+	computeChannels,
+	computeDecay,
+	computeDeltaProjection,
+	computeMemoryLayout,
+	computeMixers,
+	computeProjection,
+	computeRotaryAxes,
+	computeRotaryTable,
+	computeRowPasses,
+	computeRowScale,
+	computeSigmoid,
+	computeTensorDimensions,
+	correctLine,
+	decayLine,
+	decodeCompactTensor,
+	digestParameterPayload,
+	encodeCompactTensor,
+	exponentiate,
+	fillAdapterDown,
+	multiplyDequantRows,
+	multiplyTransposeRows,
+	multiplyTransposeSection,
+	quoteFaultText,
+	readBaseMatrix,
+	resolveAdapterTargets,
+	resolveSectionTargets,
+	selectLisaLayers,
+	sliceMatrixRuns,
+	stepAdamW,
+	writeNormedRows,
+	writeSequenceRows,
+	writeUnitRows,
+	yieldTurn,
+} from '../helpers.js'
+import { isParameterState } from '../validators.js'
+
+/**
+ * Runs exact analytical backward passes, 64-token segment activation checkpointing, quantized base
+ * transpose multiplies, decoupled AdamW optimization, checkpoint snapshotting, and adapter/section
+ * export on the CPU over immutable base weights.
+ *
+ * @remarks
+ * Base weights remain frozen in `context.memory` in their native quantized or floating formats; no
+ * training operation mutates base bytes. Supports `mode: 'adapter'` (LoRA) and `mode: 'section'`
+ * (static surgical unfreezing and LISA block rotation with compact `BF16`/`Q8_0`/`F32` inactive
+ * overlays and persistent anchor norms) across both `llama` and `qwen35` architectures, tied and
+ * untied readout heads.
+ *
+ * @example
+ * ```ts
+ * const backward = new KernelBackward({ context, weights, executor })
+ * await backward.configure({ mode: 'adapter', adapter: { rank: 4, alpha: 8 } })
+ * await backward.zero()
+ * const reading = await backward.accumulate({ tokens: Uint32Array.of(1, 2, 3, 4), prompt: 2 })
+ * reading.count // 2
+ * await backward.destroy()
+ * ```
+ */
+export class KernelBackward implements BackwardInterface {
+	readonly #context: ExecutorContext
+	readonly #weights: WeightLayout
+	readonly #executor: ExecutorInterface
+	readonly #base: Digest | undefined
+	readonly #layout: MemoryLayout
+	readonly #rotary: Float64Array
+	readonly #axes: readonly number[]
+	readonly #view: Float32Array
+	#plan: TrainPlan | undefined
+	#segment = BACKWARD_SEGMENT
+	#adapters: readonly TrainAdapterSlot[] = []
+	readonly #adapterIndex = new Map<string, TrainAdapterSlot>()
+	readonly #sections = new Map<string, TrainSectionSlot>()
+	readonly #overlays = new Map<string, CompactTensor>()
+	readonly #overlayMeta = new Map<
+		string,
+		{
+			readonly name: string
+			readonly layer?: number
+			readonly target: SectionTarget
+			readonly rows: number
+			readonly columns: number
+		}
+	>()
+	#lisaPool: readonly number[] = []
+	readonly #lisaActive = new Set<number>()
+	#lisaTargets: readonly SectionTarget[] = []
+	#lisaBlocks = 1
+	#lisaInterval: number | undefined
+	#lisaFormat: SectionFormat = 'BF16'
+	#destroyed = false
+
+	/**
+	 * Creates a CPU backward engine over a started executor's context and a base model's weights.
+	 *
+	 * @param options - The started executor's context, base weight layout, executor, and optional base digest
+	 */
+	constructor(options: KernelBackwardOptions) {
+		const { context, weights, executor, base } = options
+		this.#context = context
+		this.#weights = weights
+		this.#executor = executor
+		this.#base = base
+		this.#layout = computeMemoryLayout(context.architecture, context.limit)
+		this.#rotary = computeRotaryTable(context.architecture, context.limit)
+		this.#axes = computeRotaryAxes(context.architecture)
+		this.#view = new Float32Array(context.memory.buffer)
+	}
+
+	/**
+	 * Initializes trainable parameter slabs and AdamW moment buffers for a LoRA adapter or full-rank
+	 * section training plan.
+	 *
+	 * @param plan - The training mode, checkpoint segment width, and target selection
+	 */
+	async configure(plan: TrainPlan): Promise<void> {
+		checkDestroyed(this.#destroyed, 'The backward engine')
+		const { architecture } = this.#context
+		checkTrainPlan(plan, architecture)
+		this.#plan = plan
+		this.#segment = plan.segment ?? BACKWARD_SEGMENT
+		this.#adapters = []
+		this.#adapterIndex.clear()
+		this.#sections.clear()
+		this.#overlays.clear()
+		this.#overlayMeta.clear()
+		this.#lisaPool = []
+		this.#lisaActive.clear()
+		this.#lisaTargets = []
+		this.#lisaBlocks = 1
+		this.#lisaInterval = undefined
+		this.#lisaFormat = 'BF16'
+		if (plan.mode === 'adapter') {
+			this.#configureAdapter(plan)
+			return
+		}
+		this.#configureSection(plan)
+	}
+
+	/** Clears all active accumulated gradient buffers to zero ahead of a new optimizer batch. */
+	async zero(): Promise<void> {
+		checkDestroyed(this.#destroyed, 'The backward engine')
+		this.#requirePlan()
+		for (const pair of this.#adapters) {
+			pair.down.grad.fill(0)
+			pair.up.grad.fill(0)
+		}
+		for (const entry of this.#sections.values()) {
+			entry.slot.grad.fill(0)
+		}
+	}
+
+	/**
+	 * Runs teacher-forced forward and segmented backward passes for one token span, adding its
+	 * exact parameter gradients into the active gradient accumulators.
+	 *
+	 * @param example - The token sequence, prompt length, and optional loss weight
+	 * @param signal - Cancels the pass; it then rejects with the `ABORT` code
+	 * @returns The example's cross-entropy loss and scored token count
+	 */
+	async accumulate(example: TokenSpan, signal?: AbortSignal): Promise<StepReading> {
+		checkDestroyed(this.#destroyed, 'The backward engine')
+		this.#requirePlan()
+		checkSignal(signal, 'The backward pass')
+		const { architecture, limit } = this.#context
+		const { dimension, layers, vocabulary, delta } = architecture
+		checkTokenSpan(example, limit, vocabulary)
+		const tokens = example.tokens
+		const totalLen = tokens.length
+		const prompt = example.prompt
+		const count = totalLen - prompt
+		const scale = example.scale ?? 1
+		const gradScale = scale / count
+		const segments = computeRowPasses(0, totalLen, this.#segment)
+
+		// Checkpointed forward pass: store only block-entry residuals and DeltaNet segment boundaries.
+		const blockEntry: Float32Array[] = Array.from(
+			{ length: layers + 1 },
+			() => new Float32Array(totalLen * dimension),
+		)
+		const deltaBounds = new Map<
+			number,
+			Array<{ readonly window: Float32Array; readonly matrix: Float32Array }>
+		>()
+		const entryZero = blockEntry[0]
+		if (entryZero !== undefined) {
+			this.#embedForward(tokens, entryZero)
+		}
+
+		for (let layer = 0; layer < layers; layer += 1) {
+			if (layer > 0) {
+				await yieldTurn()
+				checkSignal(signal, 'The backward pass')
+			}
+			const block = this.#weights.blocks[layer]
+			const xIn = blockEntry[layer]
+			const xOut = blockEntry[layer + 1]
+			if (block === undefined || xIn === undefined || xOut === undefined) continue
+			if (block.mixer === 'attention') {
+				for (const [t0, t1] of segments) {
+					this.#attentionBlockForward(layer, block, xIn, xOut, t0, t1 - t0)
+				}
+			} else if (delta !== undefined) {
+				const cache = this.#readDeltaCache(layer)
+				this.#view.fill(0, cache.window, cache.matrix + delta.values * delta.head * delta.head)
+				const list: Array<{ readonly window: Float32Array; readonly matrix: Float32Array }> = []
+				deltaBounds.set(layer, list)
+				const winLen = (CONVOLUTION_TAPS - 1) * computeChannels(delta)
+				const matLen = delta.values * delta.head * delta.head
+				for (const [t0, t1] of segments) {
+					list.push({
+						window: this.#view.slice(cache.window, cache.window + winLen),
+						matrix: this.#view.slice(cache.matrix, cache.matrix + matLen),
+					})
+					this.#deltaBlockForward(layer, block, cache, xIn, xOut, t0, t1 - t0)
+				}
+			}
+		}
+
+		await yieldTurn()
+		checkSignal(signal, 'The backward pass')
+
+		// Final RMSNorm + strip-mined cross-entropy forward & backward.
+		const dResidual = new Float32Array(totalLen * dimension)
+		const lastEntry = blockEntry[layers] ?? new Float32Array(totalLen * dimension)
+		const lossSum = this.#readoutBackward(tokens, prompt, lastEntry, dResidual, segments, gradScale)
+
+		// Reverse layer sweep with single-block segment recomputation.
+		for (let layer = layers - 1; layer >= 0; layer -= 1) {
+			await yieldTurn()
+			checkSignal(signal, 'The backward pass')
+			const block = this.#weights.blocks[layer]
+			const xIn = blockEntry[layer]
+			if (block === undefined || xIn === undefined) continue
+			if (block.mixer === 'attention') {
+				this.#attentionBlockBackward(layer, block, xIn, dResidual, segments, totalLen)
+			} else if (delta !== undefined) {
+				const bounds = deltaBounds.get(layer) ?? []
+				this.#deltaBlockBackward(layer, block, xIn, dResidual, segments, bounds)
+			}
+		}
+
+		// Input embedding scatter-add when token_embd is active in section mode.
+		const embSlot = this.#sections.get('top:token_embd')
+		if (embSlot !== undefined) {
+			for (let t = 0; t < totalLen; t += 1) {
+				const id = tokens[t] ?? 0
+				const gBase = id * dimension
+				const dBase = t * dimension
+				for (let lane = 0; lane < dimension; lane += 1) {
+					embSlot.slot.grad[gBase + lane] = Math.fround(
+						(embSlot.slot.grad[gBase + lane] ?? 0) + (dResidual[dBase + lane] ?? 0),
+					)
+				}
+			}
+		}
+
+		return { loss: (lossSum / count) * scale, count }
+	}
+
+	/**
+	 * Clips accumulated gradients to `update.clip`, applies one decoupled AdamW step in place,
+	 * rotates LISA blocks when scheduled, and returns the pre-clip global L2 gradient norm.
+	 *
+	 * @param update - The optimizer step index, learning rate, decay, moments, epsilon, and clip bound
+	 * @param signal - Cancels the step; it then rejects with the `ABORT` code
+	 * @returns The pre-clip global L2 gradient norm
+	 */
+	async step(update: OptimizerStep, signal?: AbortSignal): Promise<number> {
+		checkDestroyed(this.#destroyed, 'The backward engine')
+		const plan = this.#requirePlan()
+		checkSignal(signal, 'The optimizer step')
+		checkOptimizerStep(update)
+		const gradScale = update.scale ?? 1
+		const slots = this.#activeSlots()
+		let normSq = 0
+		for (let s = 0; s < slots.length; s += 1) {
+			const slot = slots[s]
+			if (slot === undefined) continue
+			const grad = slot.grad
+			for (let index = 0; index < grad.length; index += 1) {
+				const val = (grad[index] ?? 0) * gradScale
+				normSq += val * val
+			}
+		}
+		const norm = Math.sqrt(normSq)
+		const clipScale = update.clip > 0 && norm > update.clip ? update.clip / (norm + 1e-12) : 1
+		if (plan.mode === 'adapter') {
+			for (const slot of slots) {
+				stepAdamW(
+					slot.values,
+					slot.grad,
+					slot.first,
+					slot.second,
+					update,
+					gradScale,
+					clipScale,
+					update.step,
+				)
+			}
+		} else {
+			const keys = [...this.#sections.keys()].toSorted((left, right) =>
+				this.#compareSectionKey(left, right),
+			)
+			for (const key of keys) {
+				const entry = this.#sections.get(key)
+				if (entry === undefined) continue
+				const localStep = this.#computeSectionStep(entry, update.step)
+				stepAdamW(
+					entry.slot.values,
+					entry.slot.grad,
+					entry.slot.first,
+					entry.slot.second,
+					update,
+					gradScale,
+					clipScale,
+					localStep,
+				)
+			}
+		}
+		if (
+			plan.mode === 'section' &&
+			this.#lisaInterval !== undefined &&
+			update.step % this.#lisaInterval === 0
+		) {
+			this.#rotateLisa(Math.floor(update.step / this.#lisaInterval))
+		}
+		return norm
+	}
+
+	/**
+	 * Materializes all trainable parameter values and AdamW moments as ordered `F32` triples for
+	 * bit-exact checkpoint persistence.
+	 *
+	 * @param signal - Cancels the snapshot; it then rejects with the `ABORT` code
+	 * @returns Ordered `F32` parameter and moment triples
+	 */
+	async snapshot(signal?: AbortSignal): Promise<readonly ParameterState[]> {
+		checkDestroyed(this.#destroyed, 'The backward engine')
+		const plan = this.#requirePlan()
+		checkSignal(signal, 'The checkpoint snapshot')
+		if (plan.mode === 'adapter') {
+			const out: ParameterState[] = []
+			for (const pair of this.#adapters) {
+				out.push(
+					{
+						name: pair.down.name,
+						shape: [...pair.down.shape],
+						values: pair.down.values.slice(),
+						first: pair.down.first.slice(),
+						second: pair.down.second.slice(),
+					},
+					{
+						name: pair.up.name,
+						shape: [...pair.up.shape],
+						values: pair.up.values.slice(),
+						first: pair.up.first.slice(),
+						second: pair.up.second.slice(),
+					},
+				)
+			}
+			return Object.freeze(out)
+		}
+		const keys = [...new Set([...this.#sections.keys(), ...this.#overlays.keys()])].toSorted(
+			(left, right) => this.#compareSectionKey(left, right),
+		)
+		const out: ParameterState[] = []
+		for (const key of keys) {
+			const active = this.#sections.get(key)
+			if (active !== undefined) {
+				out.push({
+					name: active.name,
+					shape: [...active.slot.shape],
+					values: active.slot.values.slice(),
+					first: active.slot.first.slice(),
+					second: active.slot.second.slice(),
+				})
+				continue
+			}
+			const compact = this.#overlays.get(key)
+			const meta = this.#overlayMeta.get(key)
+			if (compact !== undefined && meta !== undefined) {
+				out.push({
+					name: meta.name,
+					shape: meta.rows === 1 ? [meta.columns] : [meta.rows, meta.columns],
+					values: decodeCompactTensor(compact),
+					first: new Float32Array(0),
+					second: new Float32Array(0),
+				})
+			}
+		}
+		return Object.freeze(out)
+	}
+
+	/**
+	 * Restores trainable parameter values and AdamW moments from a prior checkpoint snapshot,
+	 * preserving exact bit-for-bit continuation across both adapter and section/LISA plans.
+	 *
+	 * @param states - Ordered `F32` parameter and moment triples previously returned by `snapshot`
+	 * @param signal - Cancels the restore; it then rejects with the `ABORT` code
+	 */
+	async restore(states: readonly ParameterState[], signal?: AbortSignal): Promise<void> {
+		checkDestroyed(this.#destroyed, 'The backward engine')
+		const plan = this.#requirePlan()
+		checkSignal(signal, 'The checkpoint restore')
+		for (const state of states) {
+			if (!isParameterState(state)) {
+				throw new LearnError('A checkpoint restore state is malformed.', { code: 'ARGUMENT' })
+			}
+		}
+		if (plan.mode === 'adapter') {
+			const byName = new Map<string, TrainSlot>()
+			for (const pair of this.#adapters) {
+				byName.set(pair.down.name, pair.down)
+				byName.set(pair.up.name, pair.up)
+			}
+			if (states.length !== byName.size) {
+				throw new LearnError(
+					`Checkpoint restore received ${states.length} adapter tensors; the configured plan holds ${byName.size}.`,
+					{ code: 'BINDING', context: { received: states.length, expected: byName.size } },
+				)
+			}
+			const seen = new Set<string>()
+			for (const state of states) {
+				const slot = byName.get(state.name)
+				if (slot === undefined || seen.has(state.name)) {
+					throw new LearnError(
+						`Checkpoint restore tensor ${quoteFaultText(state.name)} does not match the configured adapter plan.`,
+						{ code: 'BINDING', context: { name: state.name } },
+					)
+				}
+				if (
+					state.values.length !== slot.values.length ||
+					state.first.length !== slot.first.length ||
+					state.second.length !== slot.second.length
+				) {
+					throw new LearnError(
+						`Checkpoint restore tensor ${quoteFaultText(state.name)} has mismatched shape or moments.`,
+						{ code: 'BINDING', context: { name: state.name } },
+					)
+				}
+				seen.add(state.name)
+			}
+			for (const state of states) {
+				const slot = byName.get(state.name)
+				if (slot === undefined) continue
+				slot.values.set(state.values)
+				slot.first.set(state.first)
+				slot.second.set(state.second)
+				slot.grad.fill(0)
+			}
+			return
+		}
+		this.#restoreSection(states)
+	}
+
+	/**
+	 * Materializes the trained parameters as immutable `AdapterOptions` or `SectionOptions` with a
+	 * deterministic SHA-256 digest over the exported tensor bytes.
+	 *
+	 * @param signal - Cancels the export; it then rejects with the `ABORT` code
+	 * @returns Immutable adapter or section patch options
+	 */
+	async export(signal?: AbortSignal): Promise<AdapterOptions | SectionOptions> {
+		checkDestroyed(this.#destroyed, 'The backward engine')
+		const plan = this.#requirePlan()
+		checkSignal(signal, 'The trained export')
+		const { family } = this.#context.architecture
+		if (plan.mode === 'adapter') {
+			const pairs: AdapterPair[] = this.#adapters.map((pair) => {
+				const spec = ADAPTER_TARGET_SPECS[pair.target]
+				return Object.freeze({
+					name: pair.name,
+					layer: pair.layer,
+					group: spec.group,
+					slot: spec.slot,
+					target: pair.target,
+					columns: pair.columns,
+					rows: pair.rows,
+					rank: pair.rank,
+					alpha: pair.alpha,
+					down: pair.down.values.slice(),
+					up: pair.up.values.slice(),
+				})
+			})
+			const alpha = plan.adapter?.alpha ?? 1
+			const arrays = pairs.flatMap((pair) => [pair.down, pair.up])
+			const header = `adapter:${family}:${alpha}:${pairs.map((pair) => `${pair.name}:${pair.rank}:${pair.rows}x${pair.columns}`).join(',')}`
+			const digest = await digestParameterPayload(header, arrays)
+			checkSignal(signal, 'The trained export')
+			return {
+				digest,
+				family,
+				alpha,
+				scale: 1,
+				...(this.#base === undefined ? {} : { base: this.#base }),
+				pairs: Object.freeze(pairs),
+			}
+		}
+		const keys = [...new Set([...this.#sections.keys(), ...this.#overlays.keys()])].toSorted(
+			(left, right) => this.#compareSectionKey(left, right),
+		)
+		const entries: SectionEntry[] = []
+		for (const key of keys) {
+			const active = this.#sections.get(key)
+			if (active !== undefined) {
+				entries.push(
+					Object.freeze({
+						name: active.name,
+						...(active.layer === undefined ? {} : { layer: active.layer }),
+						target: active.target,
+						rows: active.rows,
+						columns: active.columns,
+						values: active.slot.values.slice(),
+					}),
+				)
+				continue
+			}
+			const compact = this.#overlays.get(key)
+			const meta = this.#overlayMeta.get(key)
+			if (compact !== undefined && meta !== undefined) {
+				entries.push(
+					Object.freeze({
+						name: meta.name,
+						...(meta.layer === undefined ? {} : { layer: meta.layer }),
+						target: meta.target,
+						rows: meta.rows,
+						columns: meta.columns,
+						values: decodeCompactTensor(compact),
+					}),
+				)
+			}
+		}
+		const header = `section:${family}:${entries.map((entry) => `${entry.name}:${entry.rows}x${entry.columns}`).join(',')}`
+		const digest = await digestParameterPayload(
+			header,
+			entries.map((entry) => entry.values),
+		)
+		checkSignal(signal, 'The trained export')
+		return {
+			digest,
+			family,
+			...(this.#base === undefined ? {} : { base: this.#base }),
+			entries: Object.freeze(entries),
+		}
+	}
+
+	/** Releases all training parameter slabs and marks the backward engine destroyed. */
+	async destroy(): Promise<void> {
+		this.#destroyed = true
+		this.#plan = undefined
+		this.#adapters = []
+		this.#adapterIndex.clear()
+		this.#sections.clear()
+		this.#overlays.clear()
+		this.#overlayMeta.clear()
+		this.#lisaActive.clear()
+	}
+
+	// Computes the deterministic local AdamW step for a section slot so checkpoint resume is bit-exact.
+	#computeSectionStep(entry: TrainSectionSlot, globalStep: number): number {
+		const interval = this.#lisaInterval
+		if (interval === undefined || entry.anchor || entry.layer === undefined) return globalStep
+		const currentRound = Math.floor((globalStep - 1) / interval)
+		let contiguousRounds = 0
+		for (let round = currentRound - 1; round >= 0; round -= 1) {
+			if (!selectLisaLayers(this.#lisaPool, this.#lisaBlocks, round).includes(entry.layer)) break
+			contiguousRounds += 1
+		}
+		return contiguousRounds * interval + ((globalStep - 1) % interval) + 1
+	}
+
+	// Returns the active training plan or refuses with ARGUMENT when configure has not run.
+	#requirePlan(): TrainPlan {
+		if (this.#plan === undefined) {
+			throw new LearnError(
+				'The backward engine has not been configured; call configure(plan) first.',
+				{
+					code: 'ARGUMENT',
+				},
+			)
+		}
+		return this.#plan
+	}
+
+	// Initializes LoRA adapter slots for all configured layers and targets.
+	#configureAdapter(plan: TrainPlan): void {
+		const adapter = plan.adapter
+		if (adapter === undefined) return
+		const { architecture } = this.#context
+		const layers =
+			adapter.layers ?? Array.from({ length: architecture.layers }, (_, index) => index)
+		const baseSeed = adapter.seed ?? 0
+		const slots: TrainAdapterSlot[] = []
+		for (const layer of layers) {
+			for (const target of resolveAdapterTargets(architecture, layer, adapter.targets)) {
+				const dims = computeTensorDimensions(`${target}.weight`, architecture)
+				const columns = dims[0] ?? 1
+				const rows = dims[1] ?? 1
+				const downValues = new Float32Array(adapter.rank * columns)
+				const pairSeed =
+					(baseSeed * 1_664_525 + layer * 10_007 + ADAPTER_TARGETS.indexOf(target) * 97 + 1) >>> 0
+				fillAdapterDown(downValues, columns, pairSeed)
+				const upValues = new Float32Array(rows * adapter.rank)
+				const name = `blk.${layer}.${target}.weight`
+				const entry: TrainAdapterSlot = {
+					name,
+					layer,
+					target,
+					rows,
+					columns,
+					rank: adapter.rank,
+					alpha: adapter.alpha,
+					down: {
+						name: `${name}.lora_a`,
+						shape: [adapter.rank, columns],
+						values: downValues,
+						grad: new Float32Array(downValues.length),
+						first: new Float32Array(downValues.length),
+						second: new Float32Array(downValues.length),
+					},
+					up: {
+						name: `${name}.lora_b`,
+						shape: [rows, adapter.rank],
+						values: upValues,
+						grad: new Float32Array(upValues.length),
+						first: new Float32Array(upValues.length),
+						second: new Float32Array(upValues.length),
+					},
+				}
+				slots.push(entry)
+				this.#adapterIndex.set(`${layer}:${target}`, entry)
+			}
+		}
+		if (slots.length === 0) {
+			throw new LearnError(
+				'The adapter training plan matched no projection targets on this architecture.',
+				{ code: 'ARGUMENT' },
+			)
+		}
+		this.#adapters = Object.freeze(slots)
+	}
+
+	// Initializes static surgical or LISA rotating full-rank section slots.
+	#configureSection(plan: TrainPlan): void {
+		const section = plan.section
+		if (section === undefined) return
+		const { architecture } = this.#context
+		const allLayers = Array.from({ length: architecture.layers }, (_, index) => index)
+		const pool = section.layers ?? allLayers
+		const normSet = new Set<SectionTarget>(SECTION_NORM_TARGETS)
+		const includeNorms = section.norms === true
+		const requestedTargets = section.targets
+
+		if (section.interval === undefined) {
+			// Static surgical unfreezing.
+			for (const layer of pool) {
+				const blockTargets = resolveSectionTargets(architecture, layer, requestedTargets)
+				for (const target of blockTargets) {
+					this.#activateSectionSlot(layer, target, normSet.has(target))
+				}
+			}
+			if (includeNorms) {
+				for (const layer of allLayers) {
+					for (const target of resolveSectionTargets(architecture, layer, SECTION_NORM_TARGETS)) {
+						this.#activateSectionSlot(layer, target, true)
+					}
+				}
+				this.#activateSectionSlot(undefined, 'output_norm', true)
+			}
+			if (requestedTargets !== undefined) {
+				for (const top of ['token_embd', 'output_norm', 'output'] as const) {
+					if (requestedTargets.includes(top)) {
+						this.#activateSectionSlot(undefined, top, top === 'output_norm')
+					}
+				}
+			}
+			if (this.#sections.size === 0) {
+				throw new LearnError(
+					'The section training plan matched no weight targets on this architecture.',
+					{ code: 'ARGUMENT' },
+				)
+			}
+			return
+		}
+
+		// LISA rotating block mode.
+		if (pool.length === 0) {
+			throw new LearnError('A LISA section plan requires at least one candidate layer.', {
+				code: 'ARGUMENT',
+			})
+		}
+		this.#lisaPool = Object.freeze([...pool])
+		this.#lisaBlocks = section.blocks ?? 1
+		this.#lisaInterval = section.interval
+		this.#lisaFormat = section.format ?? 'BF16'
+		this.#lisaTargets =
+			requestedTargets === undefined
+				? SECTION_TARGETS.filter(
+						(target) =>
+							target !== 'token_embd' &&
+							target !== 'output_norm' &&
+							target !== 'output' &&
+							(!includeNorms || !normSet.has(target)),
+					)
+				: requestedTargets.filter(
+						(target) => target !== 'token_embd' && target !== 'output_norm' && target !== 'output',
+					)
+
+		if (includeNorms) {
+			for (const layer of allLayers) {
+				for (const target of resolveSectionTargets(architecture, layer, SECTION_NORM_TARGETS)) {
+					this.#activateSectionSlot(layer, target, true)
+				}
+			}
+			this.#activateSectionSlot(undefined, 'output_norm', true)
+		}
+		if (requestedTargets !== undefined) {
+			for (const top of ['token_embd', 'output_norm', 'output'] as const) {
+				if (requestedTargets.includes(top)) {
+					this.#activateSectionSlot(undefined, top, true)
+				}
+			}
+		}
+		const initial = selectLisaLayers(this.#lisaPool, this.#lisaBlocks, 0)
+		for (const layer of initial) {
+			this.#lisaActive.add(layer)
+			for (const target of resolveSectionTargets(architecture, layer, this.#lisaTargets)) {
+				this.#activateSectionSlot(layer, target, false)
+			}
+		}
+		if (this.#sections.size === 0) {
+			throw new LearnError(
+				'The LISA section training plan matched no weight targets on this architecture.',
+				{ code: 'ARGUMENT' },
+			)
+		}
+	}
+
+	// Activates one full-rank section slot from its compact overlay or frozen base bytes.
+	#activateSectionSlot(layer: number | undefined, target: SectionTarget, anchor: boolean): void {
+		const key = `${layer ?? 'top'}:${target}`
+		if (this.#sections.has(key)) return
+		const suffix = SECTION_TARGET_SUFFIXES[target]
+		const name = layer === undefined ? suffix : `blk.${layer}.${suffix}`
+		const dims = computeTensorDimensions(suffix, this.#context.architecture)
+		const columns = dims[0] ?? 1
+		const rows = dims[1] ?? 1
+		const compact = this.#overlays.get(key)
+		const values =
+			compact !== undefined
+				? decodeCompactTensor(compact)
+				: this.#readBaseTarget(layer, target, rows, columns)
+		if (compact !== undefined) {
+			this.#overlays.delete(key)
+			this.#overlayMeta.delete(key)
+		}
+		const size = rows * columns
+		this.#sections.set(key, {
+			name,
+			...(layer === undefined ? {} : { layer }),
+			target,
+			rows,
+			columns,
+			anchor,
+			slot: {
+				name,
+				shape: rows === 1 ? [columns] : [rows, columns],
+				values,
+				grad: new Float32Array(size),
+				first: new Float32Array(size),
+				second: new Float32Array(size),
+			},
+		})
+	}
+
+	// Rotates active LISA blocks: compacts leaving blocks and activates entering blocks.
+	#rotateLisa(round: number): void {
+		const { architecture } = this.#context
+		const nextLayers = new Set<number>(selectLisaLayers(this.#lisaPool, this.#lisaBlocks, round))
+		for (const layer of [...this.#lisaActive]) {
+			if (nextLayers.has(layer)) continue
+			for (const [key, entry] of [...this.#sections.entries()]) {
+				if (entry.layer === layer && !entry.anchor) {
+					this.#overlays.set(
+						key,
+						encodeCompactTensor(entry.slot.values, entry.rows, entry.columns, this.#lisaFormat),
+					)
+					this.#overlayMeta.set(key, {
+						name: entry.name,
+						layer: entry.layer,
+						target: entry.target,
+						rows: entry.rows,
+						columns: entry.columns,
+					})
+					this.#sections.delete(key)
+				}
+			}
+			this.#lisaActive.delete(layer)
+		}
+		for (const layer of nextLayers) {
+			if (this.#lisaActive.has(layer)) continue
+			this.#lisaActive.add(layer)
+			for (const target of resolveSectionTargets(architecture, layer, this.#lisaTargets)) {
+				this.#activateSectionSlot(layer, target, false)
+			}
+		}
+	}
+
+	// Restores active and inactive section tensors from a checkpoint snapshot.
+	#restoreSection(states: readonly ParameterState[]): void {
+		const { architecture } = this.#context
+		const normSet = new Set<SectionTarget>(SECTION_NORM_TARGETS)
+		const suffixToTarget = new Map<string, SectionTarget>(
+			SECTION_TARGETS.map((target) => [SECTION_TARGET_SUFFIXES[target], target]),
+		)
+		const mixers = computeMixers(architecture)
+		const tables = BLOCK_TENSORS[architecture.family]
+		const parsed: Array<{
+			readonly key: string
+			readonly name: string
+			readonly layer?: number
+			readonly target: SectionTarget
+			readonly rows: number
+			readonly columns: number
+			readonly state: ParameterState
+		}> = []
+		const seen = new Set<string>()
+		for (const state of states) {
+			const match = SECTION_TENSOR_PATTERN.exec(state.name)
+			const rawLayer = match?.[1]
+			const rawSuffix = match?.[2]
+			const rawTop = match?.[3]
+			const target =
+				rawTop !== undefined
+					? suffixToTarget.get(`${rawTop}.weight`)
+					: rawSuffix === undefined
+						? undefined
+						: suffixToTarget.get(rawSuffix)
+			const layer = rawLayer === undefined ? undefined : Number(rawLayer)
+			if (match === null || target === undefined || seen.has(state.name)) {
+				throw new LearnError(
+					`Checkpoint restore tensor ${quoteFaultText(state.name)} is invalid or duplicated.`,
+					{ code: 'BINDING', context: { name: state.name } },
+				)
+			}
+			if (layer !== undefined) {
+				const mixer = mixers[layer]
+				if (mixer === undefined || !Object.hasOwn(tables[mixer], SECTION_TARGET_SUFFIXES[target])) {
+					throw new LearnError(
+						`Checkpoint restore tensor ${quoteFaultText(state.name)} does not fit this architecture.`,
+						{ code: 'BINDING', context: { name: state.name } },
+					)
+				}
+			}
+			const dims = computeTensorDimensions(SECTION_TARGET_SUFFIXES[target], architecture)
+			const columns = dims[0] ?? 1
+			const rows = dims[1] ?? 1
+			if (state.values.length !== rows * columns) {
+				throw new LearnError(
+					`Checkpoint restore tensor ${quoteFaultText(state.name)} has length ${state.values.length}; expected ${rows * columns}.`,
+					{ code: 'BINDING', context: { name: state.name } },
+				)
+			}
+			seen.add(state.name)
+			parsed.push({
+				key: `${layer ?? 'top'}:${target}`,
+				name: state.name,
+				...(layer === undefined ? {} : { layer }),
+				target,
+				rows,
+				columns,
+				state,
+			})
+		}
+		this.#sections.clear()
+		this.#overlays.clear()
+		this.#overlayMeta.clear()
+		this.#lisaActive.clear()
+		for (const item of parsed) {
+			if (item.state.first.length === 0 && item.state.second.length === 0) {
+				this.#overlays.set(
+					item.key,
+					encodeCompactTensor(item.state.values, item.rows, item.columns, this.#lisaFormat),
+				)
+				this.#overlayMeta.set(item.key, {
+					name: item.name,
+					...(item.layer === undefined ? {} : { layer: item.layer }),
+					target: item.target,
+					rows: item.rows,
+					columns: item.columns,
+				})
+				continue
+			}
+			const anchor =
+				this.#lisaInterval === undefined
+					? normSet.has(item.target)
+					: item.layer === undefined || normSet.has(item.target)
+			if (item.layer !== undefined && !anchor) this.#lisaActive.add(item.layer)
+			this.#sections.set(item.key, {
+				name: item.name,
+				...(item.layer === undefined ? {} : { layer: item.layer }),
+				target: item.target,
+				rows: item.rows,
+				columns: item.columns,
+				anchor,
+				slot: {
+					name: item.name,
+					shape: item.rows === 1 ? [item.columns] : [item.rows, item.columns],
+					values: item.state.values.slice(),
+					grad: new Float32Array(item.state.values.length),
+					first: item.state.first.slice(),
+					second: item.state.second.slice(),
+				},
+			})
+		}
+	}
+
+	// Reads one base target tensor from frozen kernel memory as a fresh F32 array.
+	#readBaseTarget(
+		layer: number | undefined,
+		target: SectionTarget,
+		rows: number,
+		columns: number,
+	): Float32Array {
+		const { memory, architecture } = this.#context
+		if (layer === undefined) {
+			if (target === 'output_norm') {
+				const start = this.#weights.norm / 4
+				return this.#view.slice(start, start + columns)
+			}
+			const matrix =
+				target === 'output'
+					? (this.#weights.output ?? this.#weights.embedding)
+					: this.#weights.embedding
+			return readBaseMatrix(memory, [matrix], columns, 0, rows)
+		}
+		const block = this.#weights.blocks[layer]
+		if (block === undefined) return new Float32Array(rows * columns)
+		if (target === 'attn_norm') {
+			const offset = block.mixer === 'attention' ? block.attention : block.delta
+			return this.#view.slice(offset / 4, offset / 4 + columns)
+		}
+		if (target === 'ffn_norm' || target === 'post_attention_norm') {
+			return this.#view.slice(block.feedforward / 4, block.feedforward / 4 + columns)
+		}
+		if (target === 'ffn_gate') return readBaseMatrix(memory, block.gate, columns, 0, rows)
+		if (target === 'ffn_up') {
+			return readBaseMatrix(memory, block.gate, columns, architecture.width, rows)
+		}
+		if (target === 'ffn_down') return readBaseMatrix(memory, [block.down], columns, 0, rows)
+		if (block.mixer === 'attention') {
+			const gated = ARCHITECTURE_FAMILIES[architecture.family].gated
+			const keyed = (gated ? 2 : 1) * architecture.queries * architecture.head
+			const span = architecture.groups * architecture.head
+			if (target === 'attn_q') return readBaseMatrix(memory, block.projection, columns, 0, rows)
+			if (target === 'attn_k') return readBaseMatrix(memory, block.projection, columns, keyed, rows)
+			if (target === 'attn_v') {
+				return readBaseMatrix(memory, block.projection, columns, keyed + span, rows)
+			}
+			if (target === 'attn_q_norm') {
+				const off = (block.query ?? 0) / 4
+				return this.#view.slice(off, off + columns)
+			}
+			if (target === 'attn_k_norm') {
+				const off = (block.key ?? 0) / 4
+				return this.#view.slice(off, off + columns)
+			}
+			if (target === 'attn_output') return readBaseMatrix(memory, [block.output], columns, 0, rows)
+		}
+		if (block.mixer === 'delta' && architecture.delta !== undefined) {
+			const channels = computeChannels(architecture.delta)
+			const inner = architecture.delta.values * architecture.delta.head
+			const vals = architecture.delta.values
+			if (target === 'attn_qkv') return readBaseMatrix(memory, block.projection, columns, 0, rows)
+			if (target === 'attn_gate') {
+				return readBaseMatrix(memory, block.projection, columns, channels, rows)
+			}
+			if (target === 'ssm_beta') {
+				return readBaseMatrix(memory, block.projection, columns, channels + inner, rows)
+			}
+			if (target === 'ssm_alpha') {
+				return readBaseMatrix(memory, block.projection, columns, channels + inner + vals, rows)
+			}
+			if (target === 'ssm_conv1d') {
+				const off = block.taps / 4
+				return this.#view.slice(off, off + rows * columns)
+			}
+			if (target === 'ssm_dt') {
+				const off = block.bias / 4
+				return this.#view.slice(off, off + columns)
+			}
+			if (target === 'ssm_a') {
+				const off = block.decay / 4
+				return this.#view.slice(off, off + columns)
+			}
+			if (target === 'ssm_norm') {
+				const off = block.norm / 4
+				return this.#view.slice(off, off + columns)
+			}
+			if (target === 'ssm_out') return readBaseMatrix(memory, [block.output], columns, 0, rows)
+		}
+		return new Float32Array(rows * columns)
+	}
+
+	// Returns the active or decoded inactive section overlay values for a key, or undefined.
+	#readSectionValues(layer: number | undefined, target: SectionTarget): Float32Array | undefined {
+		const key = `${layer ?? 'top'}:${target}`
+		const active = this.#sections.get(key)
+		if (active !== undefined) return active.slot.values
+		const compact = this.#overlays.get(key)
+		return compact === undefined ? undefined : decodeCompactTensor(compact)
+	}
+
+	// Returns the active section slot for a key, or undefined.
+	#readActiveSection(
+		layer: number | undefined,
+		target: SectionTarget,
+	): TrainSectionSlot | undefined {
+		return this.#sections.get(`${layer ?? 'top'}:${target}`)
+	}
+
+	// Returns all active TrainSlot buffers in canonical order.
+	#activeSlots(): readonly TrainSlot[] {
+		if (this.#plan?.mode === 'adapter') {
+			return this.#adapters.flatMap((pair) => [pair.down, pair.up])
+		}
+		return [...this.#sections.keys()]
+			.toSorted((left, right) => this.#compareSectionKey(left, right))
+			.flatMap((key) => {
+				const entry = this.#sections.get(key)
+				return entry === undefined ? [] : [entry.slot]
+			})
+	}
+
+	// Compares two `${layer ?? 'top'}:${target}` keys in canonical layer and SECTION_TARGETS order.
+	#compareSectionKey(left: string, right: string): number {
+		const [lLayer = 'top', lTarget = ''] = left.split(':')
+		const [rLayer = 'top', rTarget = ''] = right.split(':')
+		const lNum = lLayer === 'top' ? Number.MAX_SAFE_INTEGER : Number(lLayer)
+		const rNum = rLayer === 'top' ? Number.MAX_SAFE_INTEGER : Number(rLayer)
+		if (lNum !== rNum) return lNum - rNum
+		return (
+			SECTION_TARGETS.findIndex((item) => item === lTarget) -
+			SECTION_TARGETS.findIndex((item) => item === rTarget)
+		)
+	}
+
+	// Embeds all tokens into `dst` (`[L, dimension]`) using token_embd section overlay or frozen base.
+	#embedForward(tokens: Uint32Array, dst: Float32Array): void {
+		const { dimension } = this.#context.architecture
+		const embOverride = this.#readSectionValues(undefined, 'token_embd')
+		const { activations, residual } = this.#layout
+		const list = Array.from(tokens)
+		const passes = computeRowPasses(0, tokens.length, this.#segment)
+		for (const [t0, t1] of passes) {
+			writeSequenceRows(
+				this.#context.memory,
+				this.#weights.embedding,
+				dimension,
+				list,
+				t0,
+				t1,
+				activations + residual,
+				embOverride,
+			)
+			dst.set(
+				this.#view.subarray(activations + residual, activations + residual + (t1 - t0) * dimension),
+				t0 * dimension,
+			)
+		}
+	}
+
+	// Runs RMSNorm from `source` to `target` in kernel memory, honoring section gain overrides.
+	#normalizeMem(
+		gainByteOffset: number,
+		override: Float32Array | undefined,
+		source: number,
+		target: number,
+		rows: number,
+		width: number,
+	): void {
+		const { epsilon } = this.#context.architecture
+		if (override !== undefined) {
+			for (let r = 0; r < rows; r += 1) {
+				const src = source + r * width
+				const dst = target + r * width
+				const scale = computeRowScale(this.#view, src, width, epsilon)
+				for (let lane = 0; lane < width; lane += 1) {
+					this.#view[dst + lane] = (override[lane] ?? 0) * (this.#view[src + lane] ?? 0) * scale
+				}
+			}
+			return
+		}
+		if (this.#executor.normalize !== undefined) {
+			this.#executor.normalize({ gain: gainByteOffset, source, target, rows, width, epsilon })
+			return
+		}
+		writeNormedRows(this.#view, gainByteOffset / 4, source, target, rows, width, epsilon)
+	}
+
+	// Runs one linear projection slice forward (`Y = X * W^T + LoRA(X)`) into kernel memory activations.
+	#linearForward(
+		runs: readonly MatrixLayout[],
+		sliceStart: number,
+		sliceRows: number,
+		columns: number,
+		inputEl: number,
+		outputEl: number,
+		stride: number,
+		count: number,
+		layer: number,
+		target: SectionTarget,
+	): void {
+		const { activations } = this.#layout
+		const { strict } = this.#context
+		const secValues = this.#readSectionValues(layer, target)
+		if (secValues !== undefined) {
+			applySectionMatrix(
+				this.#view,
+				secValues,
+				0,
+				sliceRows,
+				columns,
+				activations + inputEl,
+				activations + outputEl,
+				stride,
+				count,
+				strict,
+			)
+		} else {
+			for (const [run, relRow] of sliceMatrixRuns(runs, columns, sliceStart, sliceRows)) {
+				if (run.format === 'F32' || run.format === 'BF16') {
+					this.#executor.multiply({
+						weight: run.offset,
+						format: run.format,
+						rows: run.rows,
+						columns,
+						input: inputEl,
+						output: outputEl + relRow,
+						stride,
+						count,
+					})
+				} else {
+					multiplyDequantRows(
+						this.#context.memory,
+						run.format,
+						run.offset,
+						activations + inputEl,
+						activations + outputEl + relRow,
+						run.rows,
+						columns,
+						count,
+						stride,
+					)
+				}
+			}
+		}
+		const adapterSlot = this.#adapterIndex.get(`${layer}:${target}`)
+		if (adapterSlot !== undefined) {
+			const spec = ADAPTER_TARGET_SPECS[adapterSlot.target]
+			applyAdapterPair(
+				this.#view,
+				{
+					name: adapterSlot.name,
+					layer: adapterSlot.layer,
+					group: spec.group,
+					slot: spec.slot,
+					target: adapterSlot.target,
+					columns: adapterSlot.columns,
+					rows: adapterSlot.rows,
+					rank: adapterSlot.rank,
+					alpha: adapterSlot.alpha,
+					down: adapterSlot.down.values,
+					up: adapterSlot.up.values,
+				},
+				activations + inputEl,
+				activations + outputEl,
+				stride,
+				count,
+				1,
+				strict,
+			)
+		}
+	}
+
+	// Runs one linear projection slice backward (`dX += dY * W`, plus active section or LoRA grads).
+	#linearBackward(
+		runs: readonly MatrixLayout[],
+		sliceStart: number,
+		sliceRows: number,
+		columns: number,
+		xEl: number,
+		xStride: number,
+		dyEl: number,
+		dyStride: number,
+		dxEl: number,
+		count: number,
+		layer: number,
+		target: SectionTarget,
+	): void {
+		const { activations } = this.#layout
+		const { strict, memory, module } = this.#context
+		const activeSec = this.#readActiveSection(layer, target)
+		const secValues = activeSec?.slot.values ?? this.#readSectionValues(layer, target)
+		if (secValues !== undefined) {
+			multiplyTransposeSection(
+				this.#view,
+				activations + dyEl,
+				dyStride,
+				secValues,
+				0,
+				sliceRows,
+				columns,
+				this.#view,
+				activations + dxEl,
+				count,
+				strict,
+			)
+			if (activeSec !== undefined) {
+				accumulateSectionGrad(
+					this.#view,
+					activations + dyEl,
+					dyStride,
+					this.#view,
+					activations + xEl,
+					xStride,
+					activeSec.slot.grad,
+					0,
+					sliceRows,
+					columns,
+					count,
+				)
+			}
+		} else {
+			for (const [run, relRow] of sliceMatrixRuns(runs, columns, sliceStart, sliceRows)) {
+				const canSimd =
+					this.#executor.multiplyTranspose !== undefined &&
+					((run.format !== 'F32' && run.format !== 'BF16') ||
+						module === undefined ||
+						columns % 4 === 0)
+				if (canSimd && this.#executor.multiplyTranspose !== undefined) {
+					this.#executor.multiplyTranspose({
+						weight: run.offset,
+						format: run.format,
+						rows: run.rows,
+						columns,
+						input: dyEl + relRow,
+						output: dxEl,
+						stride: dyStride,
+						count,
+					})
+				} else {
+					multiplyTransposeRows(
+						memory,
+						run.format,
+						run.offset,
+						4 * (activations + dyEl + relRow),
+						4 * (activations + dxEl),
+						run.rows,
+						columns,
+						count,
+						dyStride,
+						0,
+						columns,
+					)
+				}
+			}
+		}
+		const adapterSlot = this.#adapterIndex.get(`${layer}:${target}`)
+		if (adapterSlot !== undefined) {
+			backwardAdapterPair(
+				this.#view,
+				activations + xEl,
+				xStride,
+				this.#view,
+				activations + dyEl,
+				dyStride,
+				this.#view,
+				activations + dxEl,
+				columns,
+				adapterSlot.down.values,
+				adapterSlot.up.values,
+				adapterSlot.down.grad,
+				adapterSlot.up.grad,
+				sliceRows,
+				columns,
+				adapterSlot.rank,
+				adapterSlot.alpha / adapterSlot.rank,
+				count,
+			)
+		}
+	}
+
+	// Runs one attention block forward (mixer + FFN) for segment `[startPos, startPos + count)`.
+	#attentionBlockForward(
+		layer: number,
+		block: AttentionLayout,
+		xIn: Float32Array,
+		xOut: Float32Array,
+		startPos: number,
+		count: number,
+	): void {
+		const { architecture, strict } = this.#context
+		const { family, dimension, queries, groups, head, rotary } = architecture
+		const { gated, interleaved, normed } = ARCHITECTURE_FAMILIES[family]
+		const projection = computeProjection(architecture)
+		const qWidth = queries * head
+		const span = groups * head
+		const keyed = (gated ? 2 : 1) * qWidth
+		const { activations, residual, normed: normedOff, projected, attended, gates } = this.#layout
+		const cache = this.#readAttentionCache(layer)
+		const view = this.#view
+
+		view.set(
+			xIn.subarray(startPos * dimension, (startPos + count) * dimension),
+			activations + residual,
+		)
+		this.#normalizeMem(
+			block.attention,
+			this.#readSectionValues(layer, 'attn_norm'),
+			activations + residual,
+			activations + normedOff,
+			count,
+			dimension,
+		)
+		this.#linearForward(
+			block.projection,
+			0,
+			keyed,
+			dimension,
+			normedOff,
+			projected,
+			projection,
+			count,
+			layer,
+			'attn_q',
+		)
+		this.#linearForward(
+			block.projection,
+			keyed,
+			span,
+			dimension,
+			normedOff,
+			projected + keyed,
+			projection,
+			count,
+			layer,
+			'attn_k',
+		)
+		this.#linearForward(
+			block.projection,
+			keyed + span,
+			span,
+			dimension,
+			normedOff,
+			projected + keyed + span,
+			projection,
+			count,
+			layer,
+			'attn_v',
+		)
+
+		const qNormOverride = this.#readSectionValues(layer, 'attn_q_norm')
+		const kNormOverride = this.#readSectionValues(layer, 'attn_k_norm')
+		for (let token = 0; token < count; token += 1) {
+			const row = activations + projected + token * projection
+			if (gated) {
+				const gateTarget = activations + gates + token * qWidth
+				for (let index = 0; index < qWidth; index += 1) {
+					const lane = index % head
+					const gVal = view[row + (index - lane) * 2 + head + lane] ?? 0
+					view[gateTarget + index] = computeSigmoid(gVal, strict)
+				}
+				for (let h = 1; h < queries; h += 1) {
+					view.copyWithin(row + h * head, row + 2 * h * head, row + 2 * h * head + head)
+				}
+			}
+			if (normed) {
+				this.#normalizeMem(block.query ?? 0, qNormOverride, row, row, queries, head)
+				this.#normalizeMem(block.key ?? 0, kNormOverride, row + keyed, row + keyed, groups, head)
+			}
+			const pos = startPos + token
+			this.#rotateForward(row, queries, head, rotary, interleaved, pos)
+			this.#rotateForward(row + keyed, groups, head, rotary, interleaved, pos)
+			view.copyWithin(cache.keys + pos * span, row + keyed, row + keyed + span)
+			view.copyWithin(cache.values + pos * span, row + keyed + span, row + keyed + 2 * span)
+		}
+		this.#executor.attend({ layer, count, past: startPos })
+		if (gated) {
+			const outBase = activations + attended
+			const gateBase = activations + gates
+			for (let index = 0; index < count * qWidth; index += 1) {
+				view[outBase + index] = (view[outBase + index] ?? 0) * (view[gateBase + index] ?? 0)
+			}
+		}
+		this.#linearForward(
+			[block.output],
+			0,
+			dimension,
+			qWidth,
+			attended,
+			normedOff,
+			dimension,
+			count,
+			layer,
+			'attn_output',
+		)
+		this.#addResidual(count * dimension)
+		this.#feedForward(layer, block, count)
+		xOut.set(
+			view.subarray(activations + residual, activations + residual + count * dimension),
+			startPos * dimension,
+		)
+	}
+
+	// Runs one delta block forward (mixer + FFN) for segment `[startPos, startPos + count)`.
+	#deltaBlockForward(
+		layer: number,
+		block: DeltaLayout,
+		cache: DeltaCache,
+		xIn: Float32Array,
+		xOut: Float32Array,
+		startPos: number,
+		count: number,
+	): void {
+		const { architecture, strict } = this.#context
+		const { dimension, epsilon, delta } = architecture
+		if (delta === undefined) return
+		const channels = computeChannels(delta)
+		const { keys, values, head } = delta
+		const inner = values * head
+		const stride = computeDeltaProjection(delta)
+		const { activations, residual, normed, projected, gated, product } = this.#layout
+		const view = this.#view
+
+		view.set(
+			xIn.subarray(startPos * dimension, (startPos + count) * dimension),
+			activations + residual,
+		)
+		this.#normalizeMem(
+			block.delta,
+			this.#readSectionValues(layer, 'attn_norm'),
+			activations + residual,
+			activations + normed,
+			count,
+			dimension,
+		)
+		this.#linearForward(
+			block.projection,
+			0,
+			channels,
+			dimension,
+			normed,
+			projected,
+			stride,
+			count,
+			layer,
+			'attn_qkv',
+		)
+		this.#linearForward(
+			block.projection,
+			channels,
+			inner,
+			dimension,
+			normed,
+			projected + channels,
+			stride,
+			count,
+			layer,
+			'attn_gate',
+		)
+		this.#linearForward(
+			block.projection,
+			channels + inner,
+			values,
+			dimension,
+			normed,
+			projected + channels + inner,
+			stride,
+			count,
+			layer,
+			'ssm_beta',
+		)
+		this.#linearForward(
+			block.projection,
+			channels + inner + values,
+			values,
+			dimension,
+			normed,
+			projected + channels + inner + values,
+			stride,
+			count,
+			layer,
+			'ssm_alpha',
+		)
+
+		const convOverride = this.#readSectionValues(layer, 'ssm_conv1d')
+		const projBase = activations + projected
+		if (convOverride !== undefined) {
+			this.#convolveWithOverride(convOverride, cache.window, projBase, count, channels, stride)
+		} else {
+			this.#executor.convolve({ layer, weight: block.taps, count })
+		}
+		for (let token = 0; token < count; token += 1) {
+			writeUnitRows(view, projBase + token * stride, 2 * keys, head, epsilon)
+		}
+		const biasOverride = this.#readSectionValues(layer, 'ssm_dt')
+		const factorOverride = this.#readSectionValues(layer, 'ssm_a')
+		const biasBase = block.bias / 4
+		const factorBase = block.decay / 4
+		for (let token = 0; token < count; token += 1) {
+			const row = projBase + token * stride
+			const betas = row + channels + inner
+			const alphas = betas + values
+			for (let h = 0; h < values; h += 1) {
+				view[betas + h] = computeSigmoid(view[betas + h] ?? 0, strict)
+				const bVal = biasOverride === undefined ? (view[biasBase + h] ?? 0) : (biasOverride[h] ?? 0)
+				const aVal =
+					factorOverride === undefined ? (view[factorBase + h] ?? 0) : (factorOverride[h] ?? 0)
+				view[alphas + h] = computeDecay(view[alphas + h] ?? 0, bVal, aVal, strict)
+			}
+		}
+		this.#executor.recur({ layer, count })
+		const ssmNormOverride = this.#readSectionValues(layer, 'ssm_norm')
+		for (let token = 0; token < count; token += 1) {
+			const row = activations + gated + 2 * token * inner
+			this.#normalizeMem(block.norm, ssmNormOverride, row + inner, row + inner, values, head)
+			const gateSrc = projBase + token * stride + channels
+			view.copyWithin(row, gateSrc, gateSrc + inner)
+		}
+		this.#executor.gate({ input: gated, output: product, width: inner, count })
+		this.#linearForward(
+			[block.output],
+			0,
+			dimension,
+			inner,
+			product,
+			normed,
+			dimension,
+			count,
+			layer,
+			'ssm_out',
+		)
+		this.#addResidual(count * dimension)
+		this.#feedForward(layer, block, count)
+		xOut.set(
+			view.subarray(activations + residual, activations + residual + count * dimension),
+			startPos * dimension,
+		)
+	}
+
+	// Runs one block's feed-forward half forward in kernel memory (`residual += ffn(residual)`).
+	#feedForward(layer: number, block: BlockLayout, count: number): void {
+		const { family, dimension, width } = this.#context.architecture
+		const { activations, residual, normed, gated, product } = this.#layout
+		const ffnNormTarget: SectionTarget = family === 'qwen35' ? 'post_attention_norm' : 'ffn_norm'
+		this.#normalizeMem(
+			block.feedforward,
+			this.#readSectionValues(layer, ffnNormTarget),
+			activations + residual,
+			activations + normed,
+			count,
+			dimension,
+		)
+		this.#linearForward(
+			block.gate,
+			0,
+			width,
+			dimension,
+			normed,
+			gated,
+			2 * width,
+			count,
+			layer,
+			'ffn_gate',
+		)
+		this.#linearForward(
+			block.gate,
+			width,
+			width,
+			dimension,
+			normed,
+			gated + width,
+			2 * width,
+			count,
+			layer,
+			'ffn_up',
+		)
+		this.#executor.gate({ input: gated, output: product, width, count })
+		this.#linearForward(
+			[block.down],
+			0,
+			dimension,
+			width,
+			product,
+			normed,
+			dimension,
+			count,
+			layer,
+			'ffn_down',
+		)
+		this.#addResidual(count * dimension)
+	}
+
+	// Runs feed-forward forward recomputation + backward for a segment, returning `dXMid = dOut + dXMidFromFfn`.
+	#feedBackward(
+		layer: number,
+		block: BlockLayout,
+		xMid: Float32Array,
+		dOut: Float32Array,
+		dXMidOut: Float32Array,
+		count: number,
+	): void {
+		const { family, dimension, width, epsilon } = this.#context.architecture
+		const { strict } = this.#context
+		const { activations, residual, normed, gated, product } = this.#layout
+		const view = this.#view
+		const ffnNormTarget: SectionTarget = family === 'qwen35' ? 'post_attention_norm' : 'ffn_norm'
+		const normSlot = this.#readActiveSection(layer, ffnNormTarget)
+		const normOverride = normSlot?.slot.values ?? this.#readSectionValues(layer, ffnNormTarget)
+
+		// Recompute ffn_norm(xMid), ffn_gate, ffn_up, SwiGLU product.
+		view.set(xMid, activations + residual)
+		this.#normalizeMem(
+			block.feedforward,
+			normOverride,
+			activations + residual,
+			activations + normed,
+			count,
+			dimension,
+		)
+		const xNormed = view.slice(activations + normed, activations + normed + count * dimension)
+		this.#linearForward(
+			block.gate,
+			0,
+			width,
+			dimension,
+			normed,
+			gated,
+			2 * width,
+			count,
+			layer,
+			'ffn_gate',
+		)
+		this.#linearForward(
+			block.gate,
+			width,
+			width,
+			dimension,
+			normed,
+			gated + width,
+			2 * width,
+			count,
+			layer,
+			'ffn_up',
+		)
+		const gateVals = new Float32Array(count * width)
+		const upVals = new Float32Array(count * width)
+		for (let t = 0; t < count; t += 1) {
+			const gOff = activations + gated + t * 2 * width
+			gateVals.set(view.subarray(gOff, gOff + width), t * width)
+			upVals.set(view.subarray(gOff + width, gOff + 2 * width), t * width)
+		}
+		this.#executor.gate({ input: gated, output: product, width, count })
+
+		// Backward through ffn_down: xEl = product, dyEl = normed (dOut), dxEl = gated (dProduct).
+		view.set(dOut, activations + normed)
+		view.fill(0, activations + gated, activations + gated + count * width)
+		this.#linearBackward(
+			[block.down],
+			0,
+			dimension,
+			width,
+			product,
+			width,
+			normed,
+			dimension,
+			gated,
+			count,
+			layer,
+			'ffn_down',
+		)
+		const dProd = view.slice(activations + gated, activations + gated + count * width)
+		const dGate = new Float32Array(count * width)
+		const dUp = new Float32Array(count * width)
+		backwardSwiGLU(gateVals, upVals, dProd, dGate, dUp, count * width, strict)
+
+		// Pack [dGate, dUp] into gated, xNormed into normed, accumulate dNormed into residual.
+		view.set(xNormed, activations + normed)
+		for (let t = 0; t < count; t += 1) {
+			const dst = activations + gated + t * 2 * width
+			view.set(dGate.subarray(t * width, (t + 1) * width), dst)
+			view.set(dUp.subarray(t * width, (t + 1) * width), dst + width)
+		}
+		view.fill(0, activations + residual, activations + residual + count * dimension)
+		this.#linearBackward(
+			block.gate,
+			0,
+			width,
+			dimension,
+			normed,
+			dimension,
+			gated,
+			2 * width,
+			residual,
+			count,
+			layer,
+			'ffn_gate',
+		)
+		this.#linearBackward(
+			block.gate,
+			width,
+			width,
+			dimension,
+			normed,
+			dimension,
+			gated + width,
+			2 * width,
+			residual,
+			count,
+			layer,
+			'ffn_up',
+		)
+		const dNormed = view.slice(activations + residual, activations + residual + count * dimension)
+		const dXFromFfn = new Float32Array(count * dimension)
+		backwardNormRows(
+			xMid,
+			0,
+			dNormed,
+			0,
+			normOverride ?? view,
+			normOverride === undefined ? block.feedforward / 4 : 0,
+			dXFromFfn,
+			0,
+			normSlot?.slot.grad,
+			count,
+			dimension,
+			epsilon,
+		)
+		for (let index = 0; index < count * dimension; index += 1) {
+			dXMidOut[index] = Math.fround((dOut[index] ?? 0) + (dXFromFfn[index] ?? 0))
+		}
+	}
+
+	// Runs final RMSNorm + strip-mined cross-entropy forward & backward, returning unweighted loss sum.
+	#readoutBackward(
+		tokens: Uint32Array,
+		prompt: number,
+		lastEntry: Float32Array,
+		dResidual: Float32Array,
+		segments: ReadonlyArray<readonly [start: number, end: number]>,
+		gradScale: number,
+	): number {
+		const { dimension, vocabulary, epsilon } = this.#context.architecture
+		const { strict, memory, module } = this.#context
+		const { activations, residual, normed, logits } = this.#layout
+		const view = this.#view
+		const totalRows = tokens.length
+		const normSlot = this.#readActiveSection(undefined, 'output_norm')
+		const normOverride = normSlot?.slot.values ?? this.#readSectionValues(undefined, 'output_norm')
+		const outputSlot = this.#readActiveSection(undefined, 'output')
+		const tiedEmbSlot =
+			this.#weights.output === undefined && outputSlot === undefined
+				? this.#readActiveSection(undefined, 'token_embd')
+				: undefined
+		const readoutActiveSlot = outputSlot ?? tiedEmbSlot
+		const readoutOverride =
+			outputSlot?.slot.values ??
+			this.#readSectionValues(undefined, 'output') ??
+			(this.#weights.output === undefined
+				? (tiedEmbSlot?.slot.values ?? this.#readSectionValues(undefined, 'token_embd'))
+				: undefined)
+		const readout = this.#weights.output ?? this.#weights.embedding
+		const { elements: blockElements, bytes: blockBytes } = GGUF_BLOCKS[readout.format]
+		const rowBytes = (dimension / blockElements) * blockBytes
+		const stripWidth = Math.min(VOCABULARY_STRIP, vocabulary)
+		const batchSize = Math.max(1, Math.floor(vocabulary / stripWidth))
+		const singleStrip = vocabulary <= stripWidth
+		let lossSum = 0
+
+		for (let s = 0; s < segments.length; s += 1) {
+			const seg = segments[s]
+			if (seg === undefined) continue
+			const [t0, t1] = seg
+			const hitStart = Math.max(t0, prompt - 1)
+			const hitEnd = Math.min(t1, totalRows - 1)
+			if (hitEnd <= hitStart) continue
+			const hitCount = hitEnd - hitStart
+			const xSlice = lastEntry.subarray(hitStart * dimension, hitEnd * dimension)
+			view.set(xSlice, activations + residual)
+			this.#normalizeMem(
+				this.#weights.norm,
+				normOverride,
+				activations + residual,
+				activations + normed,
+				hitCount,
+				dimension,
+			)
+			const dHAll = new Float32Array(hitCount * dimension)
+			for (let batch = 0; batch < hitCount; batch += batchSize) {
+				const bCount = Math.min(batchSize, hitCount - batch)
+				const maxVal = new Float64Array(bCount).fill(Number.NEGATIVE_INFINITY)
+				const sumExp = new Float64Array(bCount)
+				const targetLogit = new Float64Array(bCount)
+
+				// Pass 1: online Float64 logsumexp across strips.
+				for (let v0 = 0; v0 < vocabulary; v0 += stripWidth) {
+					const vRows = Math.min(stripWidth, vocabulary - v0)
+					if (readoutOverride !== undefined) {
+						applySectionMatrix(
+							view,
+							readoutOverride,
+							v0,
+							vRows,
+							dimension,
+							activations + normed + batch * dimension,
+							activations + logits,
+							vRows,
+							bCount,
+							strict,
+						)
+					} else if (readout.format === 'F32' || readout.format === 'BF16') {
+						this.#executor.multiply({
+							weight: readout.offset + v0 * rowBytes,
+							format: readout.format,
+							rows: vRows,
+							columns: dimension,
+							input: normed + batch * dimension,
+							output: logits,
+							stride: vRows,
+							count: bCount,
+						})
+					} else {
+						multiplyDequantRows(
+							memory,
+							readout.format,
+							readout.offset + v0 * rowBytes,
+							activations + normed + batch * dimension,
+							activations + logits,
+							vRows,
+							dimension,
+							bCount,
+							vRows,
+						)
+					}
+					for (let r = 0; r < bCount; r += 1) {
+						const rowOff = activations + logits + r * vRows
+						const targetId = tokens[hitStart + batch + r + 1] ?? 0
+						if (targetId >= v0 && targetId < v0 + vRows) {
+							targetLogit[r] = view[rowOff + (targetId - v0)] ?? 0
+						}
+						let stripMax = Number.NEGATIVE_INFINITY
+						for (let c = 0; c < vRows; c += 1) {
+							const val = view[rowOff + c] ?? 0
+							if (val > stripMax) stripMax = val
+						}
+						const prevMax = maxVal[r] ?? Number.NEGATIVE_INFINITY
+						const newMax = stripMax > prevMax ? stripMax : prevMax
+						const prevSum = sumExp[r] ?? 0
+						const rescaled =
+							prevSum > 0 && newMax > prevMax
+								? prevSum * (strict ? exponentiate(prevMax - newMax) : Math.exp(prevMax - newMax))
+								: prevSum
+						let sum = rescaled
+						for (let c = 0; c < vRows; c += 1) {
+							const diff = (view[rowOff + c] ?? 0) - newMax
+							sum += strict ? exponentiate(diff) : Math.exp(diff)
+						}
+						maxVal[r] = newMax
+						sumExp[r] = sum
+					}
+				}
+				const logZ = new Float64Array(bCount)
+				for (let r = 0; r < bCount; r += 1) {
+					const lz = (maxVal[r] ?? 0) + Math.log(sumExp[r] ?? 1)
+					logZ[r] = lz
+					lossSum += lz - (targetLogit[r] ?? 0)
+				}
+
+				// Pass 2: form exact dZ strip and accumulate dH += dZ @ W_out (+ dW_out if active).
+				view.fill(0, activations + residual, activations + residual + bCount * dimension)
+				for (let v0 = 0; v0 < vocabulary; v0 += stripWidth) {
+					const vRows = Math.min(stripWidth, vocabulary - v0)
+					if (!singleStrip) {
+						if (readoutOverride !== undefined) {
+							applySectionMatrix(
+								view,
+								readoutOverride,
+								v0,
+								vRows,
+								dimension,
+								activations + normed + batch * dimension,
+								activations + logits,
+								vRows,
+								bCount,
+								strict,
+							)
+						} else if (readout.format === 'F32' || readout.format === 'BF16') {
+							this.#executor.multiply({
+								weight: readout.offset + v0 * rowBytes,
+								format: readout.format,
+								rows: vRows,
+								columns: dimension,
+								input: normed + batch * dimension,
+								output: logits,
+								stride: vRows,
+								count: bCount,
+							})
+						} else {
+							multiplyDequantRows(
+								memory,
+								readout.format,
+								readout.offset + v0 * rowBytes,
+								activations + normed + batch * dimension,
+								activations + logits,
+								vRows,
+								dimension,
+								bCount,
+								vRows,
+							)
+						}
+					}
+					for (let r = 0; r < bCount; r += 1) {
+						const rowOff = activations + logits + r * vRows
+						const targetId = tokens[hitStart + batch + r + 1] ?? 0
+						const lz = logZ[r] ?? 0
+						for (let c = 0; c < vRows; c += 1) {
+							const diff = (view[rowOff + c] ?? 0) - lz
+							const prob = strict ? exponentiate(diff) : Math.exp(diff)
+							const indicator = v0 + c === targetId ? 1 : 0
+							view[rowOff + c] = Math.fround(gradScale * (prob - indicator))
+						}
+					}
+					if (readoutOverride !== undefined) {
+						multiplyTransposeSection(
+							view,
+							activations + logits,
+							vRows,
+							readoutOverride,
+							v0,
+							vRows,
+							dimension,
+							view,
+							activations + residual,
+							bCount,
+							strict,
+						)
+						if (readoutActiveSlot !== undefined) {
+							accumulateSectionGrad(
+								view,
+								activations + logits,
+								vRows,
+								view,
+								activations + normed + batch * dimension,
+								dimension,
+								readoutActiveSlot.slot.grad,
+								v0,
+								vRows,
+								dimension,
+								bCount,
+							)
+						}
+					} else {
+						const canSimd =
+							this.#executor.multiplyTranspose !== undefined &&
+							((readout.format !== 'F32' && readout.format !== 'BF16') ||
+								module === undefined ||
+								dimension % 4 === 0)
+						if (canSimd && this.#executor.multiplyTranspose !== undefined) {
+							this.#executor.multiplyTranspose({
+								weight: readout.offset + v0 * rowBytes,
+								format: readout.format,
+								rows: vRows,
+								columns: dimension,
+								input: logits,
+								output: residual,
+								stride: vRows,
+								count: bCount,
+							})
+						} else {
+							multiplyTransposeRows(
+								memory,
+								readout.format,
+								readout.offset + v0 * rowBytes,
+								4 * (activations + logits),
+								4 * (activations + residual),
+								vRows,
+								dimension,
+								bCount,
+								vRows,
+								0,
+								dimension,
+							)
+						}
+					}
+				}
+				dHAll.set(
+					view.subarray(activations + residual, activations + residual + bCount * dimension),
+					batch * dimension,
+				)
+			}
+			backwardNormRows(
+				xSlice,
+				0,
+				dHAll,
+				0,
+				normOverride ?? view,
+				normOverride === undefined ? this.#weights.norm / 4 : 0,
+				dResidual,
+				hitStart * dimension,
+				normSlot?.slot.grad,
+				hitCount,
+				dimension,
+				epsilon,
+			)
+		}
+		return lossSum
+	}
+
+	// Runs one attention block backward in reverse segment order (single pass over causal KV).
+	#attentionBlockBackward(
+		layer: number,
+		block: AttentionLayout,
+		xIn: Float32Array,
+		dResidual: Float32Array,
+		segments: ReadonlyArray<readonly [start: number, end: number]>,
+		totalLen: number,
+	): void {
+		const { architecture, strict } = this.#context
+		const { family, dimension, queries, groups, head, rotary, epsilon } = architecture
+		const { gated, interleaved, normed } = ARCHITECTURE_FAMILIES[family]
+		const projection = computeProjection(architecture)
+		const qWidth = queries * head
+		const span = groups * head
+		const keyed = (gated ? 2 : 1) * qWidth
+		const { activations, residual, normed: normedOff, projected, attended } = this.#layout
+		const cache = this.#readAttentionCache(layer)
+		const view = this.#view
+
+		const dKTotal = new Float64Array(totalLen * span)
+		const dVTotal = new Float64Array(totalLen * span)
+		const attnNormSlot = this.#readActiveSection(layer, 'attn_norm')
+		const attnNormOverride =
+			attnNormSlot?.slot.values ?? this.#readSectionValues(layer, 'attn_norm')
+		const qNormSlot = this.#readActiveSection(layer, 'attn_q_norm')
+		const qNormOverride = qNormSlot?.slot.values ?? this.#readSectionValues(layer, 'attn_q_norm')
+		const kNormSlot = this.#readActiveSection(layer, 'attn_k_norm')
+		const kNormOverride = kNormSlot?.slot.values ?? this.#readSectionValues(layer, 'attn_k_norm')
+
+		const useF64 = segments.length > 1
+		const layerSlots = useF64 ? this.#layerSlots(layer) : []
+		const slotTotals = layerSlots.map((slot) => Float64Array.from(slot.grad))
+
+		for (let s = segments.length - 1; s >= 0; s -= 1) {
+			const seg = segments[s]
+			if (seg === undefined) continue
+			if (useF64) {
+				for (const slot of layerSlots) slot.grad.fill(0)
+			}
+			const [t0, t1] = seg
+			const segLen = t1 - t0
+			const xSeg = xIn.subarray(t0 * dimension, t1 * dimension)
+
+			// Recompute segment attention forward, capturing Q, K_pre_norm, gate_sig, attended, and Flash stats (m, l).
+			view.set(xSeg, activations + residual)
+			this.#normalizeMem(
+				block.attention,
+				attnNormOverride,
+				activations + residual,
+				activations + normedOff,
+				segLen,
+				dimension,
+			)
+			const xNormed = view.slice(
+				activations + normedOff,
+				activations + normedOff + segLen * dimension,
+			)
+			this.#linearForward(
+				block.projection,
+				0,
+				keyed,
+				dimension,
+				normedOff,
+				projected,
+				projection,
+				segLen,
+				layer,
+				'attn_q',
+			)
+			this.#linearForward(
+				block.projection,
+				keyed,
+				span,
+				dimension,
+				normedOff,
+				projected + keyed,
+				projection,
+				segLen,
+				layer,
+				'attn_k',
+			)
+			const qPreNorm = new Float32Array(segLen * qWidth)
+			const kPreNorm = new Float32Array(segLen * span)
+			const gateSig = gated ? new Float32Array(segLen * qWidth) : undefined
+			const qRot = new Float32Array(segLen * qWidth)
+
+			for (let token = 0; token < segLen; token += 1) {
+				const row = activations + projected + token * projection
+				if (gated && gateSig !== undefined) {
+					for (let index = 0; index < qWidth; index += 1) {
+						const lane = index % head
+						const gVal = view[row + (index - lane) * 2 + head + lane] ?? 0
+						gateSig[token * qWidth + index] = Math.fround(computeSigmoid(gVal, strict))
+					}
+					for (let h = 1; h < queries; h += 1) {
+						view.copyWithin(row + h * head, row + 2 * h * head, row + 2 * h * head + head)
+					}
+				}
+				qPreNorm.set(view.subarray(row, row + qWidth), token * qWidth)
+				kPreNorm.set(view.subarray(row + keyed, row + keyed + span), token * span)
+				if (normed) {
+					this.#normalizeMem(block.query ?? 0, qNormOverride, row, row, queries, head)
+				}
+				this.#rotateForward(row, queries, head, rotary, interleaved, t0 + token)
+				qRot.set(view.subarray(row, row + qWidth), token * qWidth)
+			}
+
+			// Recompute causal attended output + exact Flash softmax stats (m, l) with zero O(L^2) storage.
+			const attendedRaw = new Float32Array(segLen * qWidth)
+			const statsM = new Float64Array(segLen * queries)
+			const statsL = new Float64Array(segLen * queries)
+			this.#attendFlashForward(
+				qRot,
+				cache.keys,
+				cache.values,
+				attendedRaw,
+				statsM,
+				statsL,
+				t0,
+				segLen,
+			)
+			const attendedGated = new Float32Array(segLen * qWidth)
+			if (gated && gateSig !== undefined) {
+				for (let index = 0; index < segLen * qWidth; index += 1) {
+					attendedGated[index] = Math.fround((attendedRaw[index] ?? 0) * (gateSig[index] ?? 0))
+				}
+			} else {
+				attendedGated.set(attendedRaw)
+			}
+			view.set(attendedGated, activations + attended)
+			this.#linearForward(
+				[block.output],
+				0,
+				dimension,
+				qWidth,
+				attended,
+				normedOff,
+				dimension,
+				segLen,
+				layer,
+				'attn_output',
+			)
+			const xMid = new Float32Array(segLen * dimension)
+			for (let index = 0; index < segLen * dimension; index += 1) {
+				xMid[index] = Math.fround((xSeg[index] ?? 0) + (view[activations + normedOff + index] ?? 0))
+			}
+
+			// Feed-forward backward on segment `[t0, t1)`.
+			const dOutSeg = dResidual.slice(t0 * dimension, t1 * dimension)
+			const dXMid = new Float32Array(segLen * dimension)
+			this.#feedBackward(layer, block, xMid, dOutSeg, dXMid, segLen)
+
+			// attn_output backward: x = attendedGated in attended, dy = dXMid in normed, dx -> projected.
+			view.set(attendedGated, activations + attended)
+			view.set(dXMid, activations + normedOff)
+			view.fill(0, activations + projected, activations + projected + segLen * qWidth)
+			this.#linearBackward(
+				[block.output],
+				0,
+				dimension,
+				qWidth,
+				attended,
+				qWidth,
+				normedOff,
+				dimension,
+				projected,
+				segLen,
+				layer,
+				'attn_output',
+			)
+			const dAttendedGated = view.slice(
+				activations + projected,
+				activations + projected + segLen * qWidth,
+			)
+			const dAttended = new Float32Array(segLen * qWidth)
+			const dGateRaw = gated ? new Float32Array(segLen * qWidth) : undefined
+			if (gated && gateSig !== undefined && dGateRaw !== undefined) {
+				for (let index = 0; index < segLen * qWidth; index += 1) {
+					const dyVal = dAttendedGated[index] ?? 0
+					const sig = gateSig[index] ?? 0
+					const aVal = attendedRaw[index] ?? 0
+					dAttended[index] = Math.fround(dyVal * sig)
+					dGateRaw[index] = Math.fround(dyVal * aVal * sig * (1 - sig))
+				}
+			} else {
+				dAttended.set(dAttendedGated)
+			}
+
+			// Flash-style tiled causal GQA backward into dQ, dKTotal, dVTotal.
+			const dQ = new Float32Array(segLen * qWidth)
+			backwardAttentionTile(
+				qRot,
+				view,
+				cache.keys,
+				view,
+				cache.values,
+				attendedRaw,
+				statsM,
+				statsL,
+				dAttended,
+				dQ,
+				dKTotal,
+				dVTotal,
+				t0,
+				segLen,
+				queries,
+				groups,
+				head,
+				strict,
+			)
+
+			// Reverse segment sweep guarantees dKTotal[t0..t1) and dVTotal[t0..t1) are now 100% complete!
+			const dKSeg = Float32Array.from(dKTotal.subarray(t0 * span, t1 * span))
+			const dVSeg = Float32Array.from(dVTotal.subarray(t0 * span, t1 * span))
+			backwardRotaryRows(
+				dQ,
+				0,
+				qWidth,
+				queries,
+				head,
+				rotary,
+				interleaved,
+				this.#rotary,
+				this.#axes,
+				t0,
+				segLen,
+			)
+			backwardRotaryRows(
+				dKSeg,
+				0,
+				span,
+				groups,
+				head,
+				rotary,
+				interleaved,
+				this.#rotary,
+				this.#axes,
+				t0,
+				segLen,
+			)
+			const dQFinal = new Float32Array(segLen * qWidth)
+			const dKFinal = new Float32Array(segLen * span)
+			if (normed) {
+				backwardNormRows(
+					qPreNorm,
+					0,
+					dQ,
+					0,
+					qNormOverride ?? view,
+					qNormOverride === undefined ? (block.query ?? 0) / 4 : 0,
+					dQFinal,
+					0,
+					qNormSlot?.slot.grad,
+					segLen * queries,
+					head,
+					epsilon,
+				)
+				backwardNormRows(
+					kPreNorm,
+					0,
+					dKSeg,
+					0,
+					kNormOverride ?? view,
+					kNormOverride === undefined ? (block.key ?? 0) / 4 : 0,
+					dKFinal,
+					0,
+					kNormSlot?.slot.grad,
+					segLen * groups,
+					head,
+					epsilon,
+				)
+			} else {
+				dQFinal.set(dQ)
+				dKFinal.set(dKSeg)
+			}
+
+			// Pack [dQ_interleaved_or_dQ, dKFinal, dVSeg] into activations + projected and xNormed into normedOff.
+			view.set(xNormed, activations + normedOff)
+			for (let token = 0; token < segLen; token += 1) {
+				const dst = activations + projected + token * projection
+				if (gated && dGateRaw !== undefined) {
+					for (let h = 0; h < queries; h += 1) {
+						const qSrc = token * qWidth + h * head
+						view.set(dQFinal.subarray(qSrc, qSrc + head), dst + 2 * h * head)
+						view.set(dGateRaw.subarray(qSrc, qSrc + head), dst + (2 * h + 1) * head)
+					}
+				} else {
+					view.set(dQFinal.subarray(token * qWidth, (token + 1) * qWidth), dst)
+				}
+				view.set(dKFinal.subarray(token * span, (token + 1) * span), dst + keyed)
+				view.set(dVSeg.subarray(token * span, (token + 1) * span), dst + keyed + span)
+			}
+			view.fill(0, activations + residual, activations + residual + segLen * dimension)
+			this.#linearBackward(
+				block.projection,
+				0,
+				keyed,
+				dimension,
+				normedOff,
+				dimension,
+				projected,
+				projection,
+				residual,
+				segLen,
+				layer,
+				'attn_q',
+			)
+			this.#linearBackward(
+				block.projection,
+				keyed,
+				span,
+				dimension,
+				normedOff,
+				dimension,
+				projected + keyed,
+				projection,
+				residual,
+				segLen,
+				layer,
+				'attn_k',
+			)
+			this.#linearBackward(
+				block.projection,
+				keyed + span,
+				span,
+				dimension,
+				normedOff,
+				dimension,
+				projected + keyed + span,
+				projection,
+				residual,
+				segLen,
+				layer,
+				'attn_v',
+			)
+			const dNormed = view.slice(
+				activations + residual,
+				activations + residual + segLen * dimension,
+			)
+			const dXFromAttn = new Float32Array(segLen * dimension)
+			backwardNormRows(
+				xSeg,
+				0,
+				dNormed,
+				0,
+				attnNormOverride ?? view,
+				attnNormOverride === undefined ? block.attention / 4 : 0,
+				dXFromAttn,
+				0,
+				attnNormSlot?.slot.grad,
+				segLen,
+				dimension,
+				epsilon,
+			)
+			for (let index = 0; index < segLen * dimension; index += 1) {
+				dResidual[t0 * dimension + index] = Math.fround(
+					(dXMid[index] ?? 0) + (dXFromAttn[index] ?? 0),
+				)
+			}
+			if (useF64) {
+				this.#mergeLayerTotals(layerSlots, slotTotals)
+			}
+		}
+		if (useF64) {
+			this.#flushLayerTotals(layerSlots, slotTotals)
+		}
+	}
+
+	// Runs one delta block backward in reverse segment order with exact dS and 3-row dWindow handoffs.
+	#deltaBlockBackward(
+		layer: number,
+		block: DeltaLayout,
+		xIn: Float32Array,
+		dResidual: Float32Array,
+		segments: ReadonlyArray<readonly [start: number, end: number]>,
+		bounds: ReadonlyArray<{ readonly window: Float32Array; readonly matrix: Float32Array }>,
+	): void {
+		const { architecture, strict } = this.#context
+		const { dimension, epsilon, delta } = architecture
+		if (delta === undefined) return
+		const { keys, values, head } = delta
+		const channels = computeChannels(delta)
+		const inner = values * head
+		const stride = computeDeltaProjection(delta)
+		const qkWidth = keys * head
+		const { activations, residual, normed, projected, gated, product } = this.#layout
+		const view = this.#view
+
+		const attnNormSlot = this.#readActiveSection(layer, 'attn_norm')
+		const attnNormOverride =
+			attnNormSlot?.slot.values ?? this.#readSectionValues(layer, 'attn_norm')
+		const convSlot = this.#readActiveSection(layer, 'ssm_conv1d')
+		const convTaps =
+			convSlot?.slot.values ??
+			this.#readSectionValues(layer, 'ssm_conv1d') ??
+			view.slice(block.taps / 4, block.taps / 4 + channels * CONVOLUTION_TAPS)
+		const biasSlot = this.#readActiveSection(layer, 'ssm_dt')
+		const biasVec =
+			biasSlot?.slot.values ??
+			this.#readSectionValues(layer, 'ssm_dt') ??
+			view.slice(block.bias / 4, block.bias / 4 + values)
+		const factorSlot = this.#readActiveSection(layer, 'ssm_a')
+		const factorVec =
+			factorSlot?.slot.values ??
+			this.#readSectionValues(layer, 'ssm_a') ??
+			view.slice(block.decay / 4, block.decay / 4 + values)
+		const ssmNormSlot = this.#readActiveSection(layer, 'ssm_norm')
+		const ssmNormOverride = ssmNormSlot?.slot.values ?? this.#readSectionValues(layer, 'ssm_norm')
+
+		const dState = new Float64Array(values * head * head)
+		const dsFuture = new Float64Array((CONVOLUTION_TAPS - 1) * channels)
+		const useF64 = segments.length > 1
+		const layerSlots = useF64 ? this.#layerSlots(layer) : []
+		const slotTotals = layerSlots.map((slot) => Float64Array.from(slot.grad))
+
+		for (let s = segments.length - 1; s >= 0; s -= 1) {
+			const seg = segments[s]
+			const boundary = bounds[s]
+			if (seg === undefined || boundary === undefined) continue
+			if (useF64) {
+				for (const slot of layerSlots) slot.grad.fill(0)
+			}
+			const [t0, t1] = seg
+			const segLen = t1 - t0
+			const xSeg = xIn.subarray(t0 * dimension, t1 * dimension)
+
+			// Recompute segment forward from boundary (window, S).
+			view.set(xSeg, activations + residual)
+			this.#normalizeMem(
+				block.delta,
+				attnNormOverride,
+				activations + residual,
+				activations + normed,
+				segLen,
+				dimension,
+			)
+			const xNormed = view.slice(activations + normed, activations + normed + segLen * dimension)
+			this.#linearForward(
+				block.projection,
+				0,
+				channels,
+				dimension,
+				normed,
+				projected,
+				stride,
+				segLen,
+				layer,
+				'attn_qkv',
+			)
+			this.#linearForward(
+				block.projection,
+				channels,
+				inner,
+				dimension,
+				normed,
+				projected + channels,
+				stride,
+				segLen,
+				layer,
+				'attn_gate',
+			)
+			this.#linearForward(
+				block.projection,
+				channels + inner,
+				values,
+				dimension,
+				normed,
+				projected + channels + inner,
+				stride,
+				segLen,
+				layer,
+				'ssm_beta',
+			)
+			this.#linearForward(
+				block.projection,
+				channels + inner + values,
+				values,
+				dimension,
+				normed,
+				projected + channels + inner + values,
+				stride,
+				segLen,
+				layer,
+				'ssm_alpha',
+			)
+
+			const preConv = new Float32Array(segLen * channels)
+			const gateRaw = new Float32Array(segLen * inner)
+			const betaRaw = new Float32Array(segLen * values)
+			const alphaRaw = new Float32Array(segLen * values)
+			for (let t = 0; t < segLen; t += 1) {
+				const row = activations + projected + t * stride
+				preConv.set(view.subarray(row, row + channels), t * channels)
+				gateRaw.set(view.subarray(row + channels, row + channels + inner), t * inner)
+				betaRaw.set(
+					view.subarray(row + channels + inner, row + channels + inner + values),
+					t * values,
+				)
+				alphaRaw.set(
+					view.subarray(row + channels + inner + values, row + channels + inner + 2 * values),
+					t * values,
+				)
+			}
+
+			// Recompute causal conv1d + inline SiLU, recording pre-SiLU convSum and post-SiLU postConv.
+			const convSum = new Float32Array(segLen * channels)
+			const postConv = new Float32Array(segLen * channels)
+			for (let c = 0; c < channels; c += 1) {
+				const wBase = c * CONVOLUTION_TAPS
+				const w0 = convTaps[wBase] ?? 0
+				const w1 = convTaps[wBase + 1] ?? 0
+				const w2 = convTaps[wBase + 2] ?? 0
+				const w3 = convTaps[wBase + 3] ?? 0
+				let first = boundary.window[c] ?? 0
+				let second = boundary.window[channels + c] ?? 0
+				let third = boundary.window[2 * channels + c] ?? 0
+				for (let t = 0; t < segLen; t += 1) {
+					const input = preConv[t * channels + c] ?? 0
+					const sum = w0 * first + w1 * second + w2 * third + w3 * input
+					convSum[t * channels + c] = Math.fround(sum)
+					postConv[t * channels + c] = Math.fround(
+						sum / (1 + (strict ? exponentiate(-sum) : Math.exp(-sum))),
+					)
+					first = second
+					second = third
+					third = input
+				}
+			}
+
+			// Split Q, K, V and apply L2 unit norm to Q and K heads only.
+			const qUnit = new Float32Array(segLen * qkWidth)
+			const kUnit = new Float32Array(segLen * qkWidth)
+			const vVal = new Float32Array(segLen * inner)
+			for (let t = 0; t < segLen; t += 1) {
+				const base = t * channels
+				qUnit.set(postConv.subarray(base, base + qkWidth), t * qkWidth)
+				kUnit.set(postConv.subarray(base + qkWidth, base + 2 * qkWidth), t * qkWidth)
+				vVal.set(postConv.subarray(base + 2 * qkWidth, base + channels), t * inner)
+				writeUnitRows(qUnit, t * qkWidth, keys, head, epsilon)
+				writeUnitRows(kUnit, t * qkWidth, keys, head, epsilon)
+			}
+
+			// Recompute beta sigmoid and decay factor.
+			const betaSig = new Float32Array(segLen * values)
+			const decayVal = new Float32Array(segLen * values)
+			for (let t = 0; t < segLen; t += 1) {
+				for (let h = 0; h < values; h += 1) {
+					const idx = t * values + h
+					betaSig[idx] = Math.fround(computeSigmoid(betaRaw[idx] ?? 0, strict))
+					decayVal[idx] = Math.fround(
+						computeDecay(alphaRaw[idx] ?? 0, biasVec[h] ?? 0, factorVec[h] ?? 0, strict),
+					)
+				}
+			}
+
+			// Recompute DeltaNet recurrence trajectory trajS[0..segLen] and recurOut.
+			const headSq = head * head
+			const stateStep = values * headSq
+			const trajS = new Float32Array((segLen + 1) * stateStep)
+			const recurOut = new Float32Array(segLen * inner)
+			const recurScale = Math.fround(1 / Math.sqrt(head))
+			this.#recurTrajectoryForward(
+				boundary.matrix,
+				qUnit,
+				kUnit,
+				vVal,
+				betaSig,
+				decayVal,
+				trajS,
+				recurOut,
+				segLen,
+				keys,
+				values,
+				head,
+				recurScale,
+			)
+
+			// Recompute ssm_norm + SwiGLU gated readout + ssm_out + residual xMid.
+			const normedOut = new Float32Array(segLen * inner)
+			const ssmGain = ssmNormOverride ?? view.slice(block.norm / 4, block.norm / 4 + head)
+			for (let row = 0; row < segLen * values; row += 1) {
+				const base = row * head
+				const scale = computeRowScale(recurOut, base, head, epsilon)
+				for (let lane = 0; lane < head; lane += 1) {
+					normedOut[base + lane] = Math.fround(
+						(ssmGain[lane] ?? 0) * (recurOut[base + lane] ?? 0) * scale,
+					)
+				}
+			}
+			const gatedProd = new Float32Array(segLen * inner)
+			for (let index = 0; index < segLen * inner; index += 1) {
+				const g = gateRaw[index] ?? 0
+				const u = normedOut[index] ?? 0
+				gatedProd[index] = Math.fround((g / (1 + (strict ? exponentiate(-g) : Math.exp(-g)))) * u)
+			}
+			view.set(gatedProd, activations + product)
+			this.#linearForward(
+				[block.output],
+				0,
+				dimension,
+				inner,
+				product,
+				normed,
+				dimension,
+				segLen,
+				layer,
+				'ssm_out',
+			)
+			const xMid = new Float32Array(segLen * dimension)
+			for (let index = 0; index < segLen * dimension; index += 1) {
+				xMid[index] = Math.fround((xSeg[index] ?? 0) + (view[activations + normed + index] ?? 0))
+			}
+
+			// Feed-forward backward on segment `[t0, t1)`.
+			const dOutSeg = dResidual.slice(t0 * dimension, t1 * dimension)
+			const dXMid = new Float32Array(segLen * dimension)
+			this.#feedBackward(layer, block, xMid, dOutSeg, dXMid, segLen)
+
+			// ssm_out backward: x = gatedProd in product, dy = dXMid in normed, dx -> gated.
+			view.set(gatedProd, activations + product)
+			view.set(dXMid, activations + normed)
+			view.fill(0, activations + gated, activations + gated + segLen * inner)
+			this.#linearBackward(
+				[block.output],
+				0,
+				dimension,
+				inner,
+				product,
+				inner,
+				normed,
+				dimension,
+				gated,
+				segLen,
+				layer,
+				'ssm_out',
+			)
+			const dGatedProd = view.slice(activations + gated, activations + gated + segLen * inner)
+
+			// SwiGLU gated readout backward.
+			const dGateRaw = new Float32Array(segLen * inner)
+			const dNormedOut = new Float32Array(segLen * inner)
+			backwardSwiGLU(gateRaw, normedOut, dGatedProd, dGateRaw, dNormedOut, segLen * inner, strict)
+
+			// ssm_norm per-head RMSNorm backward.
+			const dRecurOut = new Float32Array(segLen * inner)
+			backwardNormRows(
+				recurOut,
+				0,
+				dNormedOut,
+				0,
+				ssmGain,
+				0,
+				dRecurOut,
+				0,
+				ssmNormSlot?.slot.grad,
+				segLen * values,
+				head,
+				epsilon,
+			)
+
+			// Exact reverse-time DeltaNet recurrence backward.
+			const dQUnit = new Float32Array(segLen * qkWidth)
+			const dKUnit = new Float32Array(segLen * qkWidth)
+			const dVVal = new Float32Array(segLen * inner)
+			const dBetaSig = new Float32Array(segLen * values)
+			const dDecayVal = new Float32Array(segLen * values)
+			backwardDeltaRecur(
+				qUnit,
+				kUnit,
+				vVal,
+				betaSig,
+				decayVal,
+				trajS,
+				dRecurOut,
+				dState,
+				dQUnit,
+				dKUnit,
+				dVVal,
+				dBetaSig,
+				dDecayVal,
+				segLen,
+				keys,
+				values,
+				head,
+			)
+
+			// Decay and beta gate backward.
+			const dBetaRaw = new Float32Array(segLen * values)
+			const dAlphaRaw = new Float32Array(segLen * values)
+			backwardDeltaDecay(
+				alphaRaw,
+				betaSig,
+				biasVec,
+				factorVec,
+				dBetaSig,
+				dDecayVal,
+				dBetaRaw,
+				dAlphaRaw,
+				biasSlot?.slot.grad,
+				factorSlot?.slot.grad,
+				segLen,
+				values,
+				strict,
+			)
+
+			// Per-head L2 unit norm backward for Q and K; V passes through unchanged.
+			const dPostConv = new Float32Array(segLen * channels)
+			backwardUnitRows(
+				postConv,
+				0,
+				channels,
+				qUnit,
+				0,
+				qkWidth,
+				dQUnit,
+				0,
+				qkWidth,
+				dPostConv,
+				0,
+				channels,
+				keys,
+				head,
+				epsilon,
+				segLen,
+			)
+			backwardUnitRows(
+				postConv,
+				qkWidth,
+				channels,
+				kUnit,
+				0,
+				qkWidth,
+				dKUnit,
+				0,
+				qkWidth,
+				dPostConv,
+				qkWidth,
+				channels,
+				keys,
+				head,
+				epsilon,
+				segLen,
+			)
+			for (let t = 0; t < segLen; t += 1) {
+				dPostConv.set(dVVal.subarray(t * inner, (t + 1) * inner), t * channels + 2 * qkWidth)
+			}
+
+			// Causal 4-tap depthwise conv1d + inline SiLU backward with 3-row dsFuture carry.
+			const dPreConv = new Float32Array(segLen * channels)
+			backwardConvolveRows(
+				preConv,
+				convSum,
+				boundary.window,
+				convTaps,
+				dPostConv,
+				dsFuture,
+				dPreConv,
+				convSlot?.slot.grad,
+				segLen,
+				channels,
+				strict,
+			)
+
+			// Fused delta projection backward into dNormed.
+			view.set(xNormed, activations + normed)
+			for (let t = 0; t < segLen; t += 1) {
+				const dst = activations + projected + t * stride
+				view.set(dPreConv.subarray(t * channels, (t + 1) * channels), dst)
+				view.set(dGateRaw.subarray(t * inner, (t + 1) * inner), dst + channels)
+				view.set(dBetaRaw.subarray(t * values, (t + 1) * values), dst + channels + inner)
+				view.set(dAlphaRaw.subarray(t * values, (t + 1) * values), dst + channels + inner + values)
+			}
+			view.fill(0, activations + residual, activations + residual + segLen * dimension)
+			this.#linearBackward(
+				block.projection,
+				0,
+				channels,
+				dimension,
+				normed,
+				dimension,
+				projected,
+				stride,
+				residual,
+				segLen,
+				layer,
+				'attn_qkv',
+			)
+			this.#linearBackward(
+				block.projection,
+				channels,
+				inner,
+				dimension,
+				normed,
+				dimension,
+				projected + channels,
+				stride,
+				residual,
+				segLen,
+				layer,
+				'attn_gate',
+			)
+			this.#linearBackward(
+				block.projection,
+				channels + inner,
+				values,
+				dimension,
+				normed,
+				dimension,
+				projected + channels + inner,
+				stride,
+				residual,
+				segLen,
+				layer,
+				'ssm_beta',
+			)
+			this.#linearBackward(
+				block.projection,
+				channels + inner + values,
+				values,
+				dimension,
+				normed,
+				dimension,
+				projected + channels + inner + values,
+				stride,
+				residual,
+				segLen,
+				layer,
+				'ssm_alpha',
+			)
+			const dNormed = view.slice(
+				activations + residual,
+				activations + residual + segLen * dimension,
+			)
+			const dXFromDelta = new Float32Array(segLen * dimension)
+			backwardNormRows(
+				xSeg,
+				0,
+				dNormed,
+				0,
+				attnNormOverride ?? view,
+				attnNormOverride === undefined ? block.delta / 4 : 0,
+				dXFromDelta,
+				0,
+				attnNormSlot?.slot.grad,
+				segLen,
+				dimension,
+				epsilon,
+			)
+			for (let index = 0; index < segLen * dimension; index += 1) {
+				dResidual[t0 * dimension + index] = Math.fround(
+					(dXMid[index] ?? 0) + (dXFromDelta[index] ?? 0),
+				)
+			}
+			if (useF64) {
+				this.#mergeLayerTotals(layerSlots, slotTotals)
+			}
+		}
+		if (useF64) {
+			this.#flushLayerTotals(layerSlots, slotTotals)
+		}
+	}
+
+	// Lists all active TrainSlot buffers owned by one decoder layer.
+	#layerSlots(layer: number): readonly TrainSlot[] {
+		if (this.#plan?.mode === 'adapter') {
+			return this.#adapters
+				.filter((pair) => pair.layer === layer)
+				.flatMap((pair) => [pair.down, pair.up])
+		}
+		const slots: TrainSlot[] = []
+		for (const entry of this.#sections.values()) {
+			if (entry.layer === layer) slots.push(entry.slot)
+		}
+		return slots
+	}
+
+	// Merges one segment's F32 slot gradients into per-block Float64 accumulators.
+	#mergeLayerTotals(slots: readonly TrainSlot[], totals: readonly Float64Array[]): void {
+		for (let s = 0; s < slots.length; s += 1) {
+			const slot = slots[s]
+			const acc = totals[s]
+			if (slot === undefined || acc === undefined) continue
+			const grad = slot.grad
+			for (let index = 0; index < grad.length; index += 1) {
+				acc[index] = (acc[index] ?? 0) + (grad[index] ?? 0)
+			}
+		}
+	}
+
+	// Flushes per-block Float64 gradient accumulators back to each slot's F32 grad buffer.
+	#flushLayerTotals(slots: readonly TrainSlot[], totals: readonly Float64Array[]): void {
+		for (let s = 0; s < slots.length; s += 1) {
+			const slot = slots[s]
+			const acc = totals[s]
+			if (slot === undefined || acc === undefined) continue
+			const grad = slot.grad
+			for (let index = 0; index < grad.length; index += 1) {
+				grad[index] = Math.fround(acc[index] ?? 0)
+			}
+		}
+	}
+
+	// Runs exact single-precision DeltaNet forward recurrence recording `trajS[0..count]` and `out`.
+	#recurTrajectoryForward(
+		initS: Float32Array,
+		qUnit: Float32Array,
+		kUnit: Float32Array,
+		vVal: Float32Array,
+		betaSig: Float32Array,
+		decayVal: Float32Array,
+		trajS: Float32Array,
+		out: Float32Array,
+		count: number,
+		keys: number,
+		values: number,
+		head: number,
+		scale: number,
+	): void {
+		const headSq = head * head
+		const stateStep = values * headSq
+		trajS.set(initS, 0)
+		const scratch = new Float32Array(3 * head)
+		for (let t = 0; t < count; t += 1) {
+			const prevBase = t * stateStep
+			const nextBase = (t + 1) * stateStep
+			trajS.set(trajS.subarray(prevBase, prevBase + stateStep), nextBase)
+			for (let h = 0; h < values; h += 1) {
+				const g = h % keys
+				const qOff = (t * keys + g) * head
+				const kOff = (t * keys + g) * head
+				const vOff = (t * values + h) * head
+				const bVal = betaSig[t * values + h] ?? 0
+				const gVal = decayVal[t * values + h] ?? 0
+				const cells = nextBase + h * headSq
+				scratch.set(kUnit.subarray(kOff, kOff + head), head)
+				scratch.set(qUnit.subarray(qOff, qOff + head), 2 * head)
+				for (let line = 0; line < head; line += 1) {
+					const cell = cells + line * head
+					scratch.set(trajS.subarray(cell, cell + head), 0)
+					const predicted = decayLine(scratch, 0, head, head, gVal)
+					const change = Math.fround(Math.fround((vVal[vOff + line] ?? 0) - predicted) * bVal)
+					out[vOff + line] = Math.fround(
+						correctLine(scratch, 0, head, 2 * head, head, change) * scale,
+					)
+					trajS.set(scratch.subarray(0, head), cell)
+				}
+			}
+		}
+	}
+
+	// Runs Flash-style online tiled causal GQA forward, writing attended output and exact (m, l) stats.
+	#attendFlashForward(
+		q: Float32Array,
+		kBase: number,
+		vBase: number,
+		out: Float32Array,
+		statsM: Float64Array,
+		statsL: Float64Array,
+		startPos: number,
+		count: number,
+	): void {
+		const { queries, groups, head } = this.#context.architecture
+		const { strict } = this.#context
+		const view = this.#view
+		const ratio = queries / groups
+		const scale = 1 / Math.sqrt(head)
+		const qWidth = queries * head
+		const kvSpan = groups * head
+		const acc = new Float64Array(head)
+		const tileScores = new Float64Array(ATTEND_TILE)
+
+		for (let r = 0; r < count; r += 1) {
+			const t = startPos + r
+			for (let h = 0; h < queries; h += 1) {
+				const g = Math.floor(h / ratio)
+				const qOff = r * qWidth + h * head
+				acc.fill(0)
+				let m = Number.NEGATIVE_INFINITY
+				let l = 0
+				for (let tileStart = 0; tileStart <= t; tileStart += ATTEND_TILE) {
+					const tileEnd = Math.min(tileStart + ATTEND_TILE, t + 1)
+					const tileLen = tileEnd - tileStart
+					let tileMax = Number.NEGATIVE_INFINITY
+					for (let idx = 0; idx < tileLen; idx += 1) {
+						const kvOff = (tileStart + idx) * kvSpan + g * head
+						let dot = 0
+						for (let lane = 0; lane < head; lane += 1) {
+							dot += (q[qOff + lane] ?? 0) * (view[kBase + kvOff + lane] ?? 0)
+						}
+						const score = dot * scale
+						tileScores[idx] = score
+						if (score > tileMax) tileMax = score
+					}
+					const newMax = tileMax > m ? tileMax : m
+					const rescale =
+						l > 0 && newMax > m ? (strict ? exponentiate(m - newMax) : Math.exp(m - newMax)) : 1
+					if (rescale !== 1) {
+						l *= rescale
+						for (let lane = 0; lane < head; lane += 1) {
+							acc[lane] = (acc[lane] ?? 0) * rescale
+						}
+					}
+					for (let idx = 0; idx < tileLen; idx += 1) {
+						const shifted = (tileScores[idx] ?? 0) - newMax
+						const w = strict ? exponentiate(shifted) : Math.exp(shifted)
+						l += w
+						const kvOff = (tileStart + idx) * kvSpan + g * head
+						for (let lane = 0; lane < head; lane += 1) {
+							acc[lane] = (acc[lane] ?? 0) + w * (view[vBase + kvOff + lane] ?? 0)
+						}
+					}
+					m = newMax
+				}
+				statsM[r * queries + h] = m
+				statsL[r * queries + h] = l
+				for (let lane = 0; lane < head; lane += 1) {
+					out[qOff + lane] = Math.fround((acc[lane] ?? 0) / l)
+				}
+			}
+		}
+	}
+
+	// Rotates `heads` heads of one token row forward in place in kernel memory.
+	#rotateForward(
+		offset: number,
+		heads: number,
+		head: number,
+		rotary: number,
+		interleaved: boolean,
+		pos: number,
+	): void {
+		const half = rotary / 2
+		const view = this.#view
+		const table = this.#rotary
+		const axes = this.#axes
+		for (let h = 0; h < heads; h += 1) {
+			const headBase = offset + h * head
+			for (let pair = 0; pair < half; pair += 1) {
+				const value = (axes[pair] ?? 3) === 3 ? 0 : pos
+				const angle = 2 * (value * half + pair)
+				const cos = table[angle] ?? 1
+				const sin = table[angle + 1] ?? 0
+				const offA = headBase + (interleaved ? 2 * pair : pair)
+				const offB = headBase + (interleaved ? 2 * pair + 1 : pair + half)
+				const a = view[offA] ?? 0
+				const b = view[offB] ?? 0
+				view[offA] = a * cos - b * sin
+				view[offB] = b * cos + a * sin
+			}
+		}
+	}
+
+	// Runs causal 4-tap depthwise convolution with an out-of-band Float32Array taps override.
+	#convolveWithOverride(
+		taps: Float32Array,
+		window: number,
+		source: number,
+		count: number,
+		channels: number,
+		stride: number,
+	): void {
+		const view = this.#view
+		const { strict } = this.#context
+		for (let c = 0; c < channels; c += 1) {
+			const base = c * CONVOLUTION_TAPS
+			const w0 = taps[base] ?? 0
+			const w1 = taps[base + 1] ?? 0
+			const w2 = taps[base + 2] ?? 0
+			const w3 = taps[base + 3] ?? 0
+			let first = view[window + c] ?? 0
+			let second = view[window + channels + c] ?? 0
+			let third = view[window + 2 * channels + c] ?? 0
+			for (let t = 0; t < count; t += 1) {
+				const at = source + t * stride + c
+				const input = view[at] ?? 0
+				const sum = w0 * first + w1 * second + w2 * third + w3 * input
+				view[at] = sum / (1 + (strict ? exponentiate(-sum) : Math.exp(-sum)))
+				first = second
+				second = third
+				third = input
+			}
+			view[window + c] = first
+			view[window + channels + c] = second
+			view[window + 2 * channels + c] = third
+		}
+	}
+
+	// Adds `normed` into `residual` in kernel memory.
+	#addResidual(length: number): void {
+		const { activations, residual, normed } = this.#layout
+		if (this.#executor.add !== undefined) {
+			this.#executor.add({ base: activations + residual, source: activations + normed, length })
+			return
+		}
+		for (let index = 0; index < length; index += 1) {
+			this.#view[activations + residual + index] =
+				(this.#view[activations + residual + index] ?? 0) +
+				(this.#view[activations + normed + index] ?? 0)
+		}
+	}
+
+	// Reads an attention block's cache from the memory layout.
+	#readAttentionCache(layer: number): AttentionCache {
+		const cache = this.#layout.blocks[layer]
+		if (cache?.mixer !== 'attention') {
+			throw new LearnError(`Block ${layer} is no attention block.`, {
+				code: 'ARGUMENT',
+				context: { layer },
+			})
+		}
+		return cache
+	}
+
+	// Reads a delta block's cache from the memory layout.
+	#readDeltaCache(layer: number): DeltaCache {
+		const cache = this.#layout.blocks[layer]
+		if (cache?.mixer !== 'delta') {
+			throw new LearnError(`Block ${layer} is no delta block.`, {
+				code: 'ARGUMENT',
+				context: { layer },
+			})
+		}
+		return cache
+	}
+}

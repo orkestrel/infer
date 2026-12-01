@@ -7,6 +7,8 @@ import type {
 	CacheState,
 	DeltaState,
 	ForwardResult,
+	OptimizerStep,
+	ParameterState,
 	PrefillResult,
 	RoundResult,
 	ScoreResult,
@@ -14,13 +16,19 @@ import type {
 	SectionFormat,
 	SectionOptions,
 	SectionTarget,
+	StepReading,
 	ThreadProgram,
+	TokenSpan,
+	TrainAdapterPlan,
+	TrainPlan,
+	TrainSectionPlan,
 } from './types.js'
 import {
 	andOf,
 	arrayOf,
 	holds,
 	isArrayBuffer,
+	isBoolean,
 	isFiniteNumber,
 	isFloat32Array,
 	isInteger,
@@ -30,8 +38,10 @@ import {
 	isNumber,
 	isSafeInteger,
 	isString,
+	isUint32Array,
 	isUndefined,
 	keyOf,
+	literalOf,
 	recordOf,
 } from '@orkestrel/contract'
 import {
@@ -601,5 +611,196 @@ export function isSectionOptions(value: unknown): value is SectionOptions {
 		const keys = new Set(value.entries.map((entry) => `${entry.layer ?? 'top'}:${entry.target}`))
 		const names = new Set(value.entries.map((entry) => entry.name))
 		return keys.size === value.entries.length && names.size === value.entries.length
+	})
+}
+
+/**
+ * Checks whether a value is a valid `TrainAdapterPlan` record with positive rank and alpha and
+ * optional targets, layers, and seed.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `TrainAdapterPlan`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isTrainAdapterPlan({ rank: 4, alpha: 8 }) // true
+ * ```
+ */
+export function isTrainAdapterPlan(value: unknown): value is TrainAdapterPlan {
+	return holds(() =>
+		recordOf(
+			{
+				rank: isPositiveInteger,
+				alpha: isPositiveNumber,
+				targets: arrayOf(isAdapterTarget),
+				layers: arrayOf(andOf(isNonNegativeInteger, isSafeInteger)),
+				seed: andOf(isNonNegativeInteger, isSafeInteger),
+			},
+			['targets', 'layers', 'seed'],
+		)(value),
+	)
+}
+
+/**
+ * Checks whether a value is a valid `TrainSectionPlan` record with optional layers, targets,
+ * rotation block count, rotation interval, norm anchor flag, and compact format.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `TrainSectionPlan`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isTrainSectionPlan({ blocks: 1, interval: 5, norms: true }) // true
+ * ```
+ */
+export function isTrainSectionPlan(value: unknown): value is TrainSectionPlan {
+	return holds(() =>
+		recordOf(
+			{
+				layers: arrayOf(andOf(isNonNegativeInteger, isSafeInteger)),
+				targets: arrayOf(isSectionTarget),
+				blocks: isPositiveInteger,
+				interval: isPositiveInteger,
+				norms: isBoolean,
+				format: isSectionFormat,
+			},
+			['layers', 'targets', 'blocks', 'interval', 'norms', 'format'],
+		)(value),
+	)
+}
+
+/**
+ * Checks whether a value is a valid `TrainPlan` record for adapter or full-rank section training.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `TrainPlan`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isTrainPlan({ mode: 'adapter', adapter: { rank: 4, alpha: 8 } }) // true
+ * ```
+ */
+export function isTrainPlan(value: unknown): value is TrainPlan {
+	return holds(() =>
+		recordOf(
+			{
+				mode: literalOf('adapter', 'section'),
+				segment: isPositiveInteger,
+				adapter: isTrainAdapterPlan,
+				section: isTrainSectionPlan,
+			},
+			['segment', 'adapter', 'section'],
+		)(value),
+	)
+}
+
+/**
+ * Checks whether a value is a valid `TokenSpan` record carrying token ids, a positive prompt length,
+ * and an optional positive finite loss scale.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `TokenSpan`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isTokenSpan({ tokens: Uint32Array.of(1, 2, 3), prompt: 1 }) // true
+ * ```
+ */
+export function isTokenSpan(value: unknown): value is TokenSpan {
+	return holds(() =>
+		recordOf(
+			{
+				tokens: isUint32Array,
+				prompt: isPositiveInteger,
+				scale: isPositiveNumber,
+			},
+			['scale'],
+		)(value),
+	)
+}
+
+/**
+ * Checks whether a value is a valid `StepReading` record carrying a finite loss and positive scored
+ * token count.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `StepReading`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isStepReading({ loss: 1.5, count: 4 }) // true
+ * ```
+ */
+export function isStepReading(value: unknown): value is StepReading {
+	return holds(() => recordOf({ loss: isFiniteNumber, count: isPositiveInteger })(value))
+}
+
+/**
+ * Checks whether a value is a valid `OptimizerStep` record carrying AdamW hyperparameters and
+ * gradient clipping controls.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `OptimizerStep`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isOptimizerStep({ step: 1, rate: 1e-4, decay: 0.01, first: 0.9, second: 0.999, epsilon: 1e-8, clip: 1 }) // true
+ * ```
+ */
+export function isOptimizerStep(value: unknown): value is OptimizerStep {
+	return holds(() =>
+		recordOf(
+			{
+				step: isPositiveInteger,
+				rate: isFiniteNumber,
+				decay: isFiniteNumber,
+				first: isFiniteNumber,
+				second: isFiniteNumber,
+				epsilon: isPositiveNumber,
+				clip: isFiniteNumber,
+				scale: isPositiveNumber,
+			},
+			['scale'],
+		)(value),
+	)
+}
+
+/**
+ * Checks whether a value is a valid `ParameterState` record carrying a parameter name, positive
+ * shape dimensions, finite `F32` values, and matching or empty `F32` optimizer moment buffers.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `ParameterState`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isParameterState({ name: 'output_norm.weight', shape: [2], values: new Float32Array(2), first: new Float32Array(2), second: new Float32Array(2) }) // true
+ * ```
+ */
+export function isParameterState(value: unknown): value is ParameterState {
+	return holds(() => {
+		if (
+			!recordOf({
+				name: isNonEmptyString,
+				shape: arrayOf(isPositiveInteger),
+				values: isFloat32Array,
+				first: isFloat32Array,
+				second: isFloat32Array,
+			})(value)
+		) {
+			return false
+		}
+		const size = value.shape.reduce((product, extent) => product * extent, 1)
+		const momentsOk =
+			(value.first.length === size && value.second.length === size) ||
+			(value.first.length === 0 && value.second.length === 0)
+		return (
+			value.shape.length > 0 &&
+			value.values.length === size &&
+			momentsOk &&
+			value.values.every(Number.isFinite) &&
+			value.first.every(Number.isFinite) &&
+			value.second.every(Number.isFinite)
+		)
 	})
 }

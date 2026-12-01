@@ -35,6 +35,7 @@ import type {
 	BlockMixer,
 	CheckFault,
 	CheckpointTensor,
+	CompactTensor,
 	CompletionResult,
 	ConvolveCommand,
 	DecayCommand,
@@ -88,6 +89,7 @@ import type {
 	LearnProviderOptions,
 	MemoryLayout,
 	MultiplyCommand,
+	OptimizerStep,
 	DeviceChoiceInput,
 	DeviceChoiceResult,
 	DeviceLimits,
@@ -102,13 +104,16 @@ import type {
 	SafetensorsTensor,
 	SamplerOptions,
 	SectionEntry,
+	SectionFormat,
 	SectionInterface,
 	SectionOptions,
 	SectionTarget,
 	SHA256State,
 	ThreadMessage,
 	ThreadSetup,
+	TokenSpan,
 	TokenizerInterface,
+	TrainPlan,
 	MatrixLayout,
 	WeightFormat,
 	WeightLayout,
@@ -134,10 +139,12 @@ import {
 	isRecord,
 	isSharedArrayBuffer,
 	isString,
+	isUint32Array,
 	isUndefined,
 	keyOf,
 	literalOf,
 	parseJSON,
+	seededRandom,
 	truncateFaultText,
 } from '@orkestrel/contract'
 import type { TimeoutInterface } from '@orkestrel/timeout'
@@ -296,6 +303,7 @@ import {
 	isPositiveInteger,
 	isPositiveNumber,
 	isSectionEntry,
+	isSectionFormat,
 	isSectionTarget,
 	isSeed,
 	isStop,
@@ -23994,4 +24002,1498 @@ export function applySectionMatrix(
 			view[destination + out] = sum
 		}
 	}
+}
+
+/**
+ * Validates a `TrainPlan` against a decoder architecture, refusing mismatched modes, invalid
+ * segment widths, out-of-range layer indices, or unsupported targets with the `ARGUMENT` code.
+ *
+ * @param plan - The training plan to validate
+ * @param architecture - The decoder architecture the plan targets
+ *
+ * @example
+ * ```ts
+ * checkTrainPlan({ mode: 'adapter', adapter: { rank: 4, alpha: 8 } }, architecture)
+ * ```
+ */
+export function checkTrainPlan(plan: TrainPlan, architecture: Architecture): void {
+	if (plan.mode !== 'adapter' && plan.mode !== 'section') {
+		throw new LearnError(
+			`A training plan selects mode "adapter" or "section"; it received ${quoteFaultText(String(plan.mode))}.`,
+			{ code: 'ARGUMENT', context: { mode: plan.mode } },
+		)
+	}
+	if (plan.segment !== undefined && !isPositiveInteger(plan.segment)) {
+		throw new LearnError(
+			`A training plan segment width must be a positive integer; it received ${renderNumber(plan.segment)}.`,
+			{ code: 'ARGUMENT', context: { segment: plan.segment } },
+		)
+	}
+	if (plan.mode === 'adapter') {
+		if (plan.section !== undefined) {
+			throw new LearnError('An adapter training plan cannot also carry section settings.', {
+				code: 'ARGUMENT',
+			})
+		}
+		const adapter = plan.adapter
+		if (adapter === undefined) {
+			throw new LearnError('An adapter training plan requires adapter settings.', {
+				code: 'ARGUMENT',
+			})
+		}
+		if (!isPositiveInteger(adapter.rank) || !isPositiveNumber(adapter.alpha)) {
+			throw new LearnError(
+				`An adapter training plan requires positive integer rank and positive finite alpha; it received rank ${renderNumber(adapter.rank)} and alpha ${renderNumber(adapter.alpha)}.`,
+				{ code: 'ARGUMENT', context: { rank: adapter.rank, alpha: adapter.alpha } },
+			)
+		}
+		if (
+			adapter.seed !== undefined &&
+			(!isNonNegativeInteger(adapter.seed) || !Number.isSafeInteger(adapter.seed))
+		) {
+			throw new LearnError(
+				`An adapter training plan seed must be a non-negative safe integer; it received ${renderNumber(adapter.seed)}.`,
+				{ code: 'ARGUMENT', context: { seed: adapter.seed } },
+			)
+		}
+		if (adapter.layers !== undefined) {
+			const seen = new Set<number>()
+			for (const layer of adapter.layers) {
+				if (
+					!Number.isInteger(layer) ||
+					layer < 0 ||
+					layer >= architecture.layers ||
+					seen.has(layer)
+				) {
+					throw new LearnError(
+						`An adapter training plan layer ${renderNumber(layer)} is duplicated or outside 0..${architecture.layers - 1}.`,
+						{ code: 'ARGUMENT', context: { layer, layers: architecture.layers } },
+					)
+				}
+				seen.add(layer)
+			}
+			if (adapter.layers.length === 0) {
+				throw new LearnError('An adapter training plan requires at least one layer.', {
+					code: 'ARGUMENT',
+				})
+			}
+		}
+		if (adapter.targets !== undefined) {
+			if (adapter.targets.length === 0 || !adapter.targets.every(isAdapterTarget)) {
+				throw new LearnError(
+					'An adapter training plan targets list must hold supported adapter stems.',
+					{
+						code: 'ARGUMENT',
+					},
+				)
+			}
+		}
+		return
+	}
+	if (plan.adapter !== undefined) {
+		throw new LearnError('A section training plan cannot also carry adapter settings.', {
+			code: 'ARGUMENT',
+		})
+	}
+	const section = plan.section
+	if (section === undefined) {
+		throw new LearnError('A section training plan requires section settings.', {
+			code: 'ARGUMENT',
+		})
+	}
+	if (section.interval !== undefined && !isPositiveInteger(section.interval)) {
+		throw new LearnError(
+			`A section rotation interval must be a positive integer; it received ${renderNumber(section.interval)}.`,
+			{ code: 'ARGUMENT', context: { interval: section.interval } },
+		)
+	}
+	if (section.blocks !== undefined) {
+		if (section.interval === undefined) {
+			throw new LearnError('Section rotation blocks require a positive rotation interval.', {
+				code: 'ARGUMENT',
+			})
+		}
+		if (!isPositiveInteger(section.blocks) || section.blocks > architecture.layers) {
+			throw new LearnError(
+				`Section rotation blocks must be an integer from 1 to ${architecture.layers}; it received ${renderNumber(section.blocks)}.`,
+				{ code: 'ARGUMENT', context: { blocks: section.blocks, layers: architecture.layers } },
+			)
+		}
+	}
+	if (section.format !== undefined && !isSectionFormat(section.format)) {
+		throw new LearnError(
+			`A section overlay format must be F32, BF16, or Q8_0; it received ${quoteFaultText(String(section.format))}.`,
+			{ code: 'ARGUMENT', context: { format: section.format } },
+		)
+	}
+	if (section.layers !== undefined) {
+		const seen = new Set<number>()
+		for (const layer of section.layers) {
+			if (
+				!Number.isInteger(layer) ||
+				layer < 0 ||
+				layer >= architecture.layers ||
+				seen.has(layer)
+			) {
+				throw new LearnError(
+					`A section training plan layer ${renderNumber(layer)} is duplicated or outside 0..${architecture.layers - 1}.`,
+					{ code: 'ARGUMENT', context: { layer, layers: architecture.layers } },
+				)
+			}
+			seen.add(layer)
+		}
+	}
+	if (section.targets !== undefined) {
+		if (section.targets.length === 0 || !section.targets.every(isSectionTarget)) {
+			throw new LearnError(
+				'A section training plan targets list must hold supported section stems.',
+				{
+					code: 'ARGUMENT',
+				},
+			)
+		}
+	}
+}
+
+/**
+ * Validates a `TokenSpan` against the context token limit and vocabulary size, refusing invalid
+ * lengths, prompt boundaries, token ids, or loss scales with the `ARGUMENT` code.
+ *
+ * @param example - The token span to validate
+ * @param limit - The context's maximum sequence length
+ * @param vocabulary - The architecture's vocabulary size
+ *
+ * @example
+ * ```ts
+ * checkTokenSpan({ tokens: Uint32Array.of(1, 2, 3), prompt: 1 }, 16, 32)
+ * ```
+ */
+export function checkTokenSpan(example: TokenSpan, limit: number, vocabulary: number): void {
+	if (
+		!isUint32Array(example.tokens) ||
+		example.tokens.length < 2 ||
+		example.tokens.length > limit
+	) {
+		throw new LearnError(
+			`A training example needs 2 to ${limit} tokens; it received ${isUint32Array(example.tokens) ? example.tokens.length : typeof example.tokens}.`,
+			{
+				code: 'ARGUMENT',
+				context: { length: isUint32Array(example.tokens) ? example.tokens.length : 0, limit },
+			},
+		)
+	}
+	if (!isPositiveInteger(example.prompt) || example.prompt >= example.tokens.length) {
+		throw new LearnError(
+			`A training example prompt must be an integer from 1 to ${example.tokens.length - 1}; it received ${renderNumber(example.prompt)}.`,
+			{ code: 'ARGUMENT', context: { prompt: example.prompt, length: example.tokens.length } },
+		)
+	}
+	if (example.scale !== undefined && !isPositiveNumber(example.scale)) {
+		throw new LearnError(
+			`A training example scale must be a positive finite number; it received ${renderNumber(example.scale)}.`,
+			{ code: 'ARGUMENT', context: { scale: example.scale } },
+		)
+	}
+	for (let index = 0; index < example.tokens.length; index += 1) {
+		const token = example.tokens[index] ?? vocabulary
+		if (token >= vocabulary) {
+			throw new LearnError(
+				`Token ${token} at position ${index} lies outside the vocabulary of ${vocabulary} tokens.`,
+				{ code: 'ARGUMENT', context: { index, token, vocabulary } },
+			)
+		}
+	}
+}
+
+/**
+ * Validates an `OptimizerStep` record, refusing invalid step indices, rates, moment decays,
+ * epsilon, clip bounds, or gradient scales with the `ARGUMENT` code.
+ *
+ * @param update - The optimizer step configuration to validate
+ *
+ * @example
+ * ```ts
+ * checkOptimizerStep({ step: 1, rate: 1e-4, decay: 0.01, first: 0.9, second: 0.999, epsilon: 1e-8, clip: 1 })
+ * ```
+ */
+export function checkOptimizerStep(update: OptimizerStep): void {
+	checkFaults(
+		[
+			[
+				{ step: update.step },
+				isPositiveInteger(update.step),
+				`its step is ${renderNumber(update.step)}, not a positive integer`,
+			],
+			[
+				{ rate: update.rate },
+				isFiniteNumber(update.rate) && update.rate >= 0,
+				`its rate is ${renderNumber(update.rate)}, not a non-negative finite number`,
+			],
+			[
+				{ decay: update.decay },
+				isFiniteNumber(update.decay) && update.decay >= 0,
+				`its decay is ${renderNumber(update.decay)}, not a non-negative finite number`,
+			],
+			[
+				{ first: update.first },
+				isFiniteNumber(update.first) && update.first >= 0 && update.first < 1,
+				`its first is ${renderNumber(update.first)}, not in [0, 1)`,
+			],
+			[
+				{ second: update.second },
+				isFiniteNumber(update.second) && update.second >= 0 && update.second < 1,
+				`its second is ${renderNumber(update.second)}, not in [0, 1)`,
+			],
+			[
+				{ epsilon: update.epsilon },
+				isPositiveNumber(update.epsilon),
+				`its epsilon is ${renderNumber(update.epsilon)}, not a positive finite number`,
+			],
+			[
+				{ clip: update.clip },
+				isFiniteNumber(update.clip) && update.clip >= 0,
+				`its clip is ${renderNumber(update.clip)}, not a non-negative finite number`,
+			],
+			[
+				{ scale: update.scale },
+				update.scale === undefined || isPositiveNumber(update.scale),
+				`its scale is ${renderNumber(update.scale)}, not a positive finite number`,
+			],
+		],
+		(named) => `An optimizer step refuses: ${named}.`,
+	)
+}
+
+/**
+ * Resolves the canonical ordered adapter targets applicable to one decoder block mixer.
+ *
+ * @param architecture - The decoder architecture
+ * @param layer - The zero-based decoder block index
+ * @param targets - Optional caller-selected target stems
+ * @returns The ordered adapter targets that belong to the block's mixer
+ *
+ * @example
+ * ```ts
+ * resolveAdapterTargets(architecture, 0).includes('ffn_down') // true
+ * ```
+ */
+export function resolveAdapterTargets(
+	architecture: Architecture,
+	layer: number,
+	targets?: readonly AdapterTarget[],
+): readonly AdapterTarget[] {
+	const mixer = computeMixers(architecture)[layer]
+	if (mixer === undefined) return []
+	const table = BLOCK_TENSORS[architecture.family][mixer]
+	const allowed = targets === undefined ? ADAPTER_TARGETS : targets
+	const set = new Set<AdapterTarget>(allowed)
+	return ADAPTER_TARGETS.filter(
+		(target) => set.has(target) && Object.hasOwn(table, `${target}.weight`),
+	)
+}
+
+/**
+ * Resolves the canonical ordered full-rank section targets applicable to one decoder block layer.
+ *
+ * @param architecture - The decoder architecture
+ * @param layer - The zero-based decoder block index
+ * @param targets - Optional caller-selected section stems
+ * @returns The ordered section targets that belong to the block's mixer
+ *
+ * @example
+ * ```ts
+ * resolveSectionTargets(architecture, 0).includes('ffn_down') // true
+ * ```
+ */
+export function resolveSectionTargets(
+	architecture: Architecture,
+	layer: number,
+	targets?: readonly SectionTarget[],
+): readonly SectionTarget[] {
+	const mixer = computeMixers(architecture)[layer]
+	if (mixer === undefined) return []
+	const table = BLOCK_TENSORS[architecture.family][mixer]
+	const allowed = targets === undefined ? SECTION_TARGETS : targets
+	const set = new Set<SectionTarget>(allowed)
+	return SECTION_TARGETS.filter(
+		(target) =>
+			target !== 'token_embd' &&
+			target !== 'output_norm' &&
+			target !== 'output' &&
+			set.has(target) &&
+			Object.hasOwn(table, SECTION_TARGET_SUFFIXES[target]),
+	)
+}
+
+/**
+ * Selects `count` distinct layer indices deterministically from `pool` for a LISA rotation round.
+ *
+ * @param pool - Candidate decoder layer indices
+ * @param count - Number of active blocks to select
+ * @param round - Zero-based LISA rotation index
+ * @returns Sorted selected layer indices
+ *
+ * @example
+ * ```ts
+ * selectLisaLayers([0, 1, 2, 3], 1, 0).length // 1
+ * ```
+ */
+export function selectLisaLayers(
+	pool: readonly number[],
+	count: number,
+	round: number,
+): readonly number[] {
+	const clamped = Math.min(count, pool.length)
+	if (clamped >= pool.length) return [...pool].toSorted((left, right) => left - right)
+	const copy = [...pool]
+	const next = seededRandom((round + 1) * 2_654_435_761)
+	for (let index = 0; index < clamped; index += 1) {
+		const pick = index + Math.floor(next() * (copy.length - index))
+		const chosen = copy[pick] ?? 0
+		copy[pick] = copy[index] ?? 0
+		copy[index] = chosen
+	}
+	return copy.slice(0, clamped).toSorted((left, right) => left - right)
+}
+
+/**
+ * Fills a LoRA `down` (`lora_a`) matrix with deterministic Kaiming-uniform values in
+ * `[-1 / sqrt(columns), 1 / sqrt(columns)]`.
+ *
+ * @param down - The `[rank, columns]` row-major `F32` array to populate
+ * @param columns - The input fan-in width
+ * @param seed - The deterministic PRNG seed
+ *
+ * @example
+ * ```ts
+ * const down = new Float32Array(8)
+ * fillAdapterDown(down, 4, 7)
+ * ```
+ */
+export function fillAdapterDown(down: Float32Array, columns: number, seed: number): void {
+	const bound = 1 / Math.sqrt(columns)
+	const next = seededRandom(seed)
+	for (let index = 0; index < down.length; index += 1) {
+		down[index] = Math.fround((next() * 2 - 1) * bound)
+	}
+}
+
+/**
+ * Widens a contiguous row slice `[rowStart, rowStart + rowCount)` from one or more frozen base
+ * `MatrixLayout` runs in kernel memory into a fresh `Float32Array` without mutating the memory.
+ *
+ * @param memory - The kernel memory holding frozen base weights
+ * @param runs - The matrix's runs in row order
+ * @param columns - The matrix's column count
+ * @param rowStart - First row to extract
+ * @param rowCount - Number of rows to extract
+ * @returns A fresh `[rowCount, columns]` `Float32Array`
+ *
+ * @example
+ * ```ts
+ * readBaseMatrix(memory, [weights.embedding], 8, 0, 2).length // 16
+ * ```
+ */
+export function readBaseMatrix(
+	memory: WebAssembly.Memory,
+	runs: readonly MatrixLayout[],
+	columns: number,
+	rowStart: number,
+	rowCount: number,
+): Float32Array {
+	const bytes = new Uint8Array(memory.buffer)
+	const out = new Float32Array(rowCount * columns)
+	const slices = sliceMatrixRuns(runs, columns, rowStart, rowCount)
+	for (const [run, relRow] of slices) {
+		const { elements, bytes: blockBytes } = GGUF_BLOCKS[run.format]
+		const byteLen = (run.rows * columns * blockBytes) / elements
+		const widened = widenTensor(bytes.subarray(run.offset, run.offset + byteLen), run.format)
+		out.set(widened, relRow * columns)
+	}
+	return out
+}
+
+/**
+ * Slices a fused matrix's `MatrixLayout` runs to the sub-runs intersecting `[rowStart, rowStart +
+ * rowCount)`, returning each sub-run paired with its row offset relative to `rowStart`.
+ *
+ * @param runs - The matrix's runs in row order
+ * @param columns - The matrix's column count
+ * @param rowStart - First row of the requested slice
+ * @param rowCount - Number of rows in the requested slice
+ * @returns Intersecting sub-runs paired with their relative row offset
+ *
+ * @example
+ * ```ts
+ * sliceMatrixRuns([{ offset: 0, format: 'F32', rows: 8 }], 4, 2, 4)[0]?.[0].rows // 4
+ * ```
+ */
+export function sliceMatrixRuns(
+	runs: readonly MatrixLayout[],
+	columns: number,
+	rowStart: number,
+	rowCount: number,
+): ReadonlyArray<readonly [run: MatrixLayout, offset: number]> {
+	const rowEnd = rowStart + rowCount
+	const out: Array<readonly [MatrixLayout, number]> = []
+	let cursor = 0
+	for (let index = 0; index < runs.length; index += 1) {
+		const run = runs[index]
+		if (run === undefined) continue
+		const runStart = cursor
+		const runEnd = cursor + run.rows
+		cursor = runEnd
+		const lo = Math.max(runStart, rowStart)
+		const hi = Math.min(runEnd, rowEnd)
+		if (hi <= lo) continue
+		const { elements, bytes } = GGUF_BLOCKS[run.format]
+		const rowBytes = (columns / elements) * bytes
+		out.push([
+			{
+				offset: run.offset + (lo - runStart) * rowBytes,
+				format: run.format,
+				rows: hi - lo,
+			},
+			lo - rowStart,
+		])
+	}
+	return out
+}
+
+/**
+ * Encodes a full-rank `Float32Array` tensor into a compact inactive overlay (`F32`, `BF16`, or
+ * `Q8_0`), falling back to `BF16` when `Q8_0` is requested on a width that is not a multiple of 32.
+ *
+ * @param values - The `F32` tensor values of length `rows * columns`
+ * @param rows - The row count
+ * @param columns - The column count
+ * @param format - The requested compact storage format
+ * @returns The encoded compact tensor
+ *
+ * @example
+ * ```ts
+ * encodeCompactTensor(new Float32Array(4), 1, 4, 'BF16').format // 'BF16'
+ * ```
+ */
+export function encodeCompactTensor(
+	values: Float32Array,
+	rows: number,
+	columns: number,
+	format: SectionFormat,
+): CompactTensor {
+	if (format === 'F32') {
+		return { format: 'F32', rows, columns, floats: values.slice() }
+	}
+	if (format === 'Q8_0' && columns % GGUF_BLOCKS.Q8_0.elements === 0) {
+		const blockElems = GGUF_BLOCKS.Q8_0.elements
+		const blockBytes = GGUF_BLOCKS.Q8_0.bytes
+		const totalBlocks = values.length / blockElems
+		const bytes = new Uint8Array(totalBlocks * blockBytes)
+		const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+		const scratch = new ArrayBuffer(4)
+		const f32 = new Float32Array(scratch)
+		const u32 = new Uint32Array(scratch)
+		for (let block = 0; block < totalBlocks; block += 1) {
+			const srcBase = block * blockElems
+			const dstBase = block * blockBytes
+			let peak = 0
+			for (let lane = 0; lane < blockElems; lane += 1) {
+				const abs = Math.abs(values[srcBase + lane] ?? 0)
+				if (abs > peak) peak = abs
+			}
+			f32[0] = peak === 0 ? 0 : peak / 127
+			const scaleBits = narrowHalf(u32[0] ?? 0)
+			const scale = widenHalf(scaleBits)
+			const inv = scale === 0 ? 0 : 1 / scale
+			view.setUint16(dstBase, scaleBits, true)
+			for (let lane = 0; lane < blockElems; lane += 1) {
+				const q = Math.max(-127, Math.min(127, Math.round((values[srcBase + lane] ?? 0) * inv)))
+				view.setInt8(dstBase + 2 + lane, q)
+			}
+		}
+		return { format: 'Q8_0', rows, columns, bytes }
+	}
+	const scratch = new ArrayBuffer(4)
+	const f32 = new Float32Array(scratch)
+	const u32 = new Uint32Array(scratch)
+	const halves = new Uint16Array(values.length)
+	for (let index = 0; index < values.length; index += 1) {
+		f32[0] = values[index] ?? 0
+		const bits = u32[0] ?? 0
+		const exponent = (bits >>> 23) & 0xff
+		if (exponent === 0xff) {
+			const mantissa = bits & 0x7fffff
+			halves[index] = ((bits >>> 16) & 0xffff) | (mantissa !== 0 ? 0x0040 : 0)
+		} else {
+			const rounded = bits + 0x7fff + ((bits >>> 16) & 1)
+			halves[index] = (rounded >>> 16) & 0xffff
+		}
+	}
+	return { format: 'BF16', rows, columns, halves }
+}
+
+/**
+ * Decodes a compact inactive overlay (`F32`, `BF16`, or `Q8_0`) back into a fresh `Float32Array`.
+ *
+ * @param compact - The compact tensor to decode
+ * @returns The widened `Float32Array` of length `compact.rows * compact.columns`
+ *
+ * @example
+ * ```ts
+ * decodeCompactTensor(encodeCompactTensor(Float32Array.of(1, -2), 1, 2, 'BF16')).length // 2
+ * ```
+ */
+export function decodeCompactTensor(compact: CompactTensor): Float32Array {
+	if (compact.format === 'F32' && compact.floats !== undefined) {
+		return compact.floats.slice()
+	}
+	if (compact.format === 'Q8_0' && compact.bytes !== undefined) {
+		return widenTensor(compact.bytes, 'Q8_0')
+	}
+	const halves = compact.halves ?? new Uint16Array(0)
+	const out = new Float32Array(halves.length)
+	const u32 = new Uint32Array(out.buffer, out.byteOffset, halves.length)
+	for (let index = 0; index < halves.length; index += 1) {
+		u32[index] = (halves[index] ?? 0) << 16
+	}
+	return out
+}
+
+/**
+ * Multiplies `F32` activation rows against one frozen quantized base matrix `W` (`Q8_0`, `Q5_0`,
+ * `Q4_K`, or `Q6_K`) by widening one row at a time into transient scratch, keeping base weights
+ * immutable and un-widened while preserving smooth `F32` forward activations for exact backward
+ * differentiation.
+ *
+ * @param memory - The kernel memory holding weights and activations
+ * @param format - Storage format of weight matrix `W`
+ * @param weights - Byte offset of `W`
+ * @param input - Element offset of the first input activation row in `memory` (`stride = columns`)
+ * @param output - Element offset of the first output row in `memory`
+ * @param rows - Number of rows of `W`
+ * @param columns - Number of columns of `W`
+ * @param count - Number of token rows
+ * @param stride - Element stride between consecutive output rows
+ *
+ * @example
+ * ```ts
+ * multiplyDequantRows(memory, 'Q8_0', 0, 0, 32, 1, 32, 1, 1)
+ * ```
+ */
+export function multiplyDequantRows(
+	memory: WebAssembly.Memory,
+	format: WeightFormat,
+	weights: number,
+	input: number,
+	output: number,
+	rows: number,
+	columns: number,
+	count: number,
+	stride: number,
+): void {
+	const bytes = new Uint8Array(memory.buffer)
+	const floats = new Float32Array(memory.buffer)
+	const { elements, bytes: blockBytes } = GGUF_BLOCKS[format]
+	const rowBytes = (columns / elements) * blockBytes
+	for (let row = 0; row < rows; row += 1) {
+		const widened = widenTensor(
+			bytes.subarray(weights + row * rowBytes, weights + (row + 1) * rowBytes),
+			format,
+		)
+		for (let tok = 0; tok < count; tok += 1) {
+			const src = input + tok * columns
+			let sum = 0
+			for (let col = 0; col < columns; col += 1) {
+				sum += (floats[src + col] ?? 0) * (widened[col] ?? 0)
+			}
+			floats[output + tok * stride + row] = Math.fround(sum)
+		}
+	}
+}
+
+/**
+ * Accumulates a transposed full-rank section multiply `dX[t, c] += sum_r dY[t, r] * W[rowStart + r, c]`.
+ *
+ * @param dy - Upstream output gradients
+ * @param dyOffset - Element offset of the first upstream row
+ * @param dyStride - Element stride between consecutive upstream rows
+ * @param weights - Row-major `F32` section matrix `[totalRows, columns]`
+ * @param rowStart - First matrix row to multiply
+ * @param rowCount - Number of matrix rows to multiply
+ * @param columns - Input width (`dX` row width)
+ * @param dx - Destination input gradient buffer updated in place
+ * @param dxOffset - Element offset of the first destination row (stride `columns`)
+ * @param count - Number of token rows
+ * @param strict - If `true`, accumulate in `Float64`; otherwise in `Float32`
+ *
+ * @example
+ * ```ts
+ * multiplyTransposeSection(new Float32Array(4), 0, 2, new Float32Array(4), 0, 2, 2, new Float32Array(4), 0, 2, true)
+ * ```
+ */
+export function multiplyTransposeSection(
+	dy: Float32Array,
+	dyOffset: number,
+	dyStride: number,
+	weights: Float32Array,
+	rowStart: number,
+	rowCount: number,
+	columns: number,
+	dx: Float32Array,
+	dxOffset: number,
+	count: number,
+	strict: boolean,
+): void {
+	for (let tok = 0; tok < count; tok += 1) {
+		const yBase = dyOffset + tok * dyStride
+		const xBase = dxOffset + tok * columns
+		for (let col = 0; col < columns; col += 1) {
+			let sum = dx[xBase + col] ?? 0
+			for (let r = 0; r < rowCount; r += 1) {
+				const prod = (dy[yBase + r] ?? 0) * (weights[(rowStart + r) * columns + col] ?? 0)
+				sum = strict ? sum + prod : Math.fround(sum + Math.fround(prod))
+			}
+			dx[xBase + col] = Math.fround(sum)
+		}
+	}
+}
+
+/**
+ * Accumulates the full-rank weight gradient `dW[rowStart + r, c] += sum_t dY[t, r] * X[t, c]` in
+ * `Float64` before storing `Float32`.
+ *
+ * @param dy - Upstream output gradients
+ * @param dyOffset - Element offset of the first upstream row
+ * @param dyStride - Element stride between consecutive upstream rows
+ * @param x - Forward input activations
+ * @param xOffset - Element offset of the first input row
+ * @param xStride - Element stride between consecutive input rows
+ * @param grad - Weight gradient buffer `[totalRows, columns]` updated in place
+ * @param rowStart - First matrix row to update
+ * @param rowCount - Number of matrix rows to update
+ * @param columns - Input width
+ * @param count - Number of token rows
+ *
+ * @example
+ * ```ts
+ * accumulateSectionGrad(new Float32Array(4), 0, 2, new Float32Array(4), 0, 2, new Float32Array(4), 0, 2, 2, 2)
+ * ```
+ */
+export function accumulateSectionGrad(
+	dy: Float32Array,
+	dyOffset: number,
+	dyStride: number,
+	x: Float32Array,
+	xOffset: number,
+	xStride: number,
+	grad: Float32Array,
+	rowStart: number,
+	rowCount: number,
+	columns: number,
+	count: number,
+): void {
+	for (let r = 0; r < rowCount; r += 1) {
+		const gBase = (rowStart + r) * columns
+		for (let col = 0; col < columns; col += 1) {
+			let sum = grad[gBase + col] ?? 0
+			for (let tok = 0; tok < count; tok += 1) {
+				sum += (dy[dyOffset + tok * dyStride + r] ?? 0) * (x[xOffset + tok * xStride + col] ?? 0)
+			}
+			grad[gBase + col] = Math.fround(sum)
+		}
+	}
+}
+
+/**
+ * Runs exact LoRA backward for one adapted projection: recomputes `H = X * A^T`, accumulates
+ * `dB += factor * dY^T * H`, `dH = factor * dY * B`, `dA += dH^T * X`, and `dX += dH * A`.
+ *
+ * @param x - Forward input activations
+ * @param xOffset - Element offset of the first input row
+ * @param xStride - Element stride between consecutive input rows
+ * @param dy - Upstream output gradients
+ * @param dyOffset - Element offset of the first upstream row
+ * @param dyStride - Element stride between consecutive upstream rows
+ * @param dx - Input gradient buffer accumulated in place
+ * @param dxOffset - Element offset of the first `dX` row
+ * @param dxStride - Element stride between consecutive `dX` rows
+ * @param down - LoRA `lora_a` weights `[rank, columns]`
+ * @param up - LoRA `lora_b` weights `[rows, rank]`
+ * @param dDown - LoRA `lora_a` gradient accumulator `[rank, columns]`
+ * @param dUp - LoRA `lora_b` gradient accumulator `[rows, rank]`
+ * @param rows - Output projection width
+ * @param columns - Input projection width
+ * @param rank - LoRA rank
+ * @param factor - Effective scaling factor `scale * alpha / rank`
+ * @param count - Number of token rows
+ *
+ * @example
+ * ```ts
+ * backwardAdapterPair(new Float32Array(4), 0, 2, new Float32Array(4), 0, 2, new Float32Array(4), 0, 2, new Float32Array(2), new Float32Array(2), new Float32Array(2), new Float32Array(2), 2, 2, 1, 1, 2)
+ * ```
+ */
+export function backwardAdapterPair(
+	x: Float32Array,
+	xOffset: number,
+	xStride: number,
+	dy: Float32Array,
+	dyOffset: number,
+	dyStride: number,
+	dx: Float32Array,
+	dxOffset: number,
+	dxStride: number,
+	down: Float32Array,
+	up: Float32Array,
+	dDown: Float32Array,
+	dUp: Float32Array,
+	rows: number,
+	columns: number,
+	rank: number,
+	factor: number,
+	count: number,
+): void {
+	if (factor === 0 || count === 0) return
+	const hidden = new Float64Array(count * rank)
+	const dHidden = new Float64Array(count * rank)
+	for (let tok = 0; tok < count; tok += 1) {
+		const xBase = xOffset + tok * xStride
+		const yBase = dyOffset + tok * dyStride
+		const hBase = tok * rank
+		for (let r = 0; r < rank; r += 1) {
+			const aBase = r * columns
+			let hSum = 0
+			for (let c = 0; c < columns; c += 1) {
+				hSum += (x[xBase + c] ?? 0) * (down[aBase + c] ?? 0)
+			}
+			hidden[hBase + r] = hSum
+			let dhSum = 0
+			for (let out = 0; out < rows; out += 1) {
+				dhSum += (dy[yBase + out] ?? 0) * (up[out * rank + r] ?? 0)
+			}
+			dHidden[hBase + r] = factor * dhSum
+		}
+	}
+	for (let out = 0; out < rows; out += 1) {
+		const bBase = out * rank
+		for (let r = 0; r < rank; r += 1) {
+			let sum = dUp[bBase + r] ?? 0
+			for (let tok = 0; tok < count; tok += 1) {
+				sum += factor * (dy[dyOffset + tok * dyStride + out] ?? 0) * (hidden[tok * rank + r] ?? 0)
+			}
+			dUp[bBase + r] = Math.fround(sum)
+		}
+	}
+	for (let r = 0; r < rank; r += 1) {
+		const aBase = r * columns
+		for (let c = 0; c < columns; c += 1) {
+			let sum = dDown[aBase + c] ?? 0
+			for (let tok = 0; tok < count; tok += 1) {
+				sum += (dHidden[tok * rank + r] ?? 0) * (x[xOffset + tok * xStride + c] ?? 0)
+			}
+			dDown[aBase + c] = Math.fround(sum)
+		}
+	}
+	for (let tok = 0; tok < count; tok += 1) {
+		const dxBase = dxOffset + tok * dxStride
+		const dhBase = tok * rank
+		for (let c = 0; c < columns; c += 1) {
+			let sum = dx[dxBase + c] ?? 0
+			for (let r = 0; r < rank; r += 1) {
+				sum += (dHidden[dhBase + r] ?? 0) * (down[r * columns + c] ?? 0)
+			}
+			dx[dxBase + c] = Math.fround(sum)
+		}
+	}
+}
+
+/**
+ * Runs exact RMS normalization backward over contiguous rows using `Float64` reductions, writing
+ * `dX` and optionally accumulating the shared gain gradient `dGain`.
+ *
+ * @param x - Forward pre-normalization input rows
+ * @param xOffset - Element offset of the first input row
+ * @param dy - Upstream post-normalization gradients
+ * @param dyOffset - Element offset of the first upstream gradient row
+ * @param gain - Normalization gain vector (`width` elements)
+ * @param gainOffset - Element offset of the gain vector
+ * @param dx - Output input-gradient buffer
+ * @param dxOffset - Element offset of the first output row
+ * @param dGain - Optional gain gradient accumulator (`width` elements)
+ * @param rows - Number of rows to differentiate
+ * @param width - Width of each row
+ * @param epsilon - Variance stability floor
+ *
+ * @example
+ * ```ts
+ * backwardNormRows(Float32Array.of(1, 2), 0, Float32Array.of(1, 0), 0, Float32Array.of(1, 1), 0, new Float32Array(2), 0, undefined, 1, 2, 1e-5)
+ * ```
+ */
+export function backwardNormRows(
+	x: Float32Array,
+	xOffset: number,
+	dy: Float32Array,
+	dyOffset: number,
+	gain: Float32Array,
+	gainOffset: number,
+	dx: Float32Array,
+	dxOffset: number,
+	dGain: Float32Array | undefined,
+	rows: number,
+	width: number,
+	epsilon: number,
+): void {
+	const gainAcc = dGain === undefined ? undefined : new Float64Array(width)
+	for (let row = 0; row < rows; row += 1) {
+		const xBase = xOffset + row * width
+		const yBase = dyOffset + row * width
+		const outBase = dxOffset + row * width
+		const scale = computeRowScale(x, xBase, width, epsilon)
+		let dot = 0
+		for (let lane = 0; lane < width; lane += 1) {
+			const xv = x[xBase + lane] ?? 0
+			const dyv = dy[yBase + lane] ?? 0
+			const gv = gain[gainOffset + lane] ?? 0
+			dot += gv * dyv * xv
+			if (gainAcc !== undefined) {
+				gainAcc[lane] = (gainAcc[lane] ?? 0) + dyv * xv * scale
+			}
+		}
+		const coeff = ((scale * scale) / width) * dot
+		for (let lane = 0; lane < width; lane += 1) {
+			const xv = x[xBase + lane] ?? 0
+			const dyv = dy[yBase + lane] ?? 0
+			const gv = gain[gainOffset + lane] ?? 0
+			dx[outBase + lane] = Math.fround(scale * (gv * dyv - coeff * xv))
+		}
+	}
+	if (dGain !== undefined && gainAcc !== undefined) {
+		for (let lane = 0; lane < width; lane += 1) {
+			dGain[lane] = Math.fround((dGain[lane] ?? 0) + (gainAcc[lane] ?? 0))
+		}
+	}
+}
+
+/**
+ * Runs exact SwiGLU backward for `y = silu(g) * u`, computing `dGate` and `dUp` in double precision
+ * before storing `Float32`.
+ *
+ * @param gate - Pre-SiLU gate values `g`
+ * @param up - Multiplicand values `u`
+ * @param dy - Upstream output gradients
+ * @param dGate - Output gradient buffer for `g`
+ * @param dUp - Output gradient buffer for `u`
+ * @param length - Number of elements
+ * @param strict - If `true`, exponentiates through `exponentiate`; otherwise through `Math.exp`
+ *
+ * @example
+ * ```ts
+ * backwardSwiGLU(Float32Array.of(0), Float32Array.of(1), Float32Array.of(1), new Float32Array(1), new Float32Array(1), 1, true)
+ * ```
+ */
+export function backwardSwiGLU(
+	gate: Float32Array,
+	up: Float32Array,
+	dy: Float32Array,
+	dGate: Float32Array,
+	dUp: Float32Array,
+	length: number,
+	strict: boolean,
+): void {
+	for (let index = 0; index < length; index += 1) {
+		const g = gate[index] ?? 0
+		const u = up[index] ?? 0
+		const grad = dy[index] ?? 0
+		const sig = computeSigmoid(g, strict)
+		dUp[index] = Math.fround(grad * g * sig)
+		dGate[index] = Math.fround(grad * u * sig * (1 + g * (1 - sig)))
+	}
+}
+
+/**
+ * Runs exact in-place RoPE backward (`-theta` transpose) over query or key head gradients for both
+ * interleaved (`llama`) and partial half-split/multi-axis (`qwen35`) rotary layouts.
+ *
+ * @param dx - Query or key head gradients rotated in place
+ * @param base - Element offset of row 0, head 0
+ * @param stride - Element stride between consecutive token rows
+ * @param heads - Number of heads per token row
+ * @param head - Width of each head
+ * @param rotary - Number of leading rotary elements per head
+ * @param interleaved - True for adjacent pairs `(2p, 2p+1)`; false for half-split `(p, p + rotary/2)`
+ * @param table - Precomputed `Float64Array` `(cos, sin)` rotary table from `computeRotaryTable`
+ * @param axes - Rotary axis map from `computeRotaryAxes`
+ * @param startPosition - First token position of the segment
+ * @param count - Number of token rows
+ *
+ * @example
+ * ```ts
+ * backwardRotaryRows(new Float32Array(4), 0, 4, 1, 4, 4, true, computeRotaryTable(arch, 4), [0, 0], 0, 1)
+ * ```
+ */
+export function backwardRotaryRows(
+	dx: Float32Array,
+	base: number,
+	stride: number,
+	heads: number,
+	head: number,
+	rotary: number,
+	interleaved: boolean,
+	table: Float64Array,
+	axes: readonly number[],
+	startPosition: number,
+	count: number,
+): void {
+	const half = rotary / 2
+	for (let token = 0; token < count; token += 1) {
+		const pos = startPosition + token
+		for (let h = 0; h < heads; h += 1) {
+			const headBase = base + token * stride + h * head
+			for (let pair = 0; pair < half; pair += 1) {
+				const value = (axes[pair] ?? 3) === 3 ? 0 : pos
+				const angle = 2 * (value * half + pair)
+				const cos = table[angle] ?? 1
+				const sin = table[angle + 1] ?? 0
+				const offA = headBase + (interleaved ? 2 * pair : pair)
+				const offB = headBase + (interleaved ? 2 * pair + 1 : pair + half)
+				const da = dx[offA] ?? 0
+				const db = dx[offB] ?? 0
+				dx[offA] = Math.fround(da * cos + db * sin)
+				dx[offB] = Math.fround(db * cos - da * sin)
+			}
+		}
+	}
+}
+
+/**
+ * Runs exact per-head L2 unit normalization backward `du = r * (dy - y * (y^T * dy))` in double
+ * precision over `count * heads` heads.
+ *
+ * @param u - Pre-unit heads
+ * @param uOffset - Element offset of row 0 in `u`
+ * @param uStride - Element stride between token rows in `u`
+ * @param y - Post-unit heads (`y = r * u`)
+ * @param yOffset - Element offset of row 0 in `y`
+ * @param yStride - Element stride between token rows in `y`
+ * @param dy - Upstream gradients with respect to `y`
+ * @param dyOffset - Element offset of row 0 in `dy`
+ * @param dyStride - Element stride between token rows in `dy`
+ * @param du - Output gradients with respect to `u`
+ * @param duOffset - Element offset of row 0 in `du`
+ * @param duStride - Element stride between token rows in `du`
+ * @param heads - Number of contiguous heads per token row
+ * @param width - Width of each head
+ * @param epsilon - Variance stability floor
+ * @param count - Number of token rows
+ *
+ * @example
+ * ```ts
+ * backwardUnitRows(Float32Array.of(3, 4), 0, 2, Float32Array.of(0.6, 0.8), 0, 2, Float32Array.of(1, 0), 0, 2, new Float32Array(2), 0, 2, 1, 2, 1e-6, 1)
+ * ```
+ */
+export function backwardUnitRows(
+	u: Float32Array,
+	uOffset: number,
+	uStride: number,
+	y: Float32Array,
+	yOffset: number,
+	yStride: number,
+	dy: Float32Array,
+	dyOffset: number,
+	dyStride: number,
+	du: Float32Array,
+	duOffset: number,
+	duStride: number,
+	heads: number,
+	width: number,
+	epsilon: number,
+	count: number,
+): void {
+	for (let token = 0; token < count; token += 1) {
+		for (let h = 0; h < heads; h += 1) {
+			const uBase = uOffset + token * uStride + h * width
+			const yBase = yOffset + token * yStride + h * width
+			const dyBase = dyOffset + token * dyStride + h * width
+			const duBase = duOffset + token * duStride + h * width
+			let squares = 0
+			let dot = 0
+			for (let lane = 0; lane < width; lane += 1) {
+				const uv = u[uBase + lane] ?? 0
+				const yv = y[yBase + lane] ?? 0
+				const dyv = dy[dyBase + lane] ?? 0
+				squares += uv * uv
+				dot += yv * dyv
+			}
+			const r = 1 / Math.sqrt(squares + epsilon)
+			for (let lane = 0; lane < width; lane += 1) {
+				const yv = y[yBase + lane] ?? 0
+				const dyv = dy[dyBase + lane] ?? 0
+				du[duBase + lane] = Math.fround(r * (dyv - yv * dot))
+			}
+		}
+	}
+}
+
+/**
+ * Runs exact causal 4-tap depthwise `conv1d` plus inline `SiLU` backward for one segment, updating
+ * the 3-row future `dsFuture` carry buffer in place for the preceding segment.
+ *
+ * @param preConv - Pre-convolution channel rows `[count, channels]`
+ * @param convSum - Pre-SiLU convolution sums `[count, channels]`
+ * @param windowIn - Saved 3-row pre-convolution window entering the segment `[3, channels]`
+ * @param taps - Convolution tap weights `[channels, 4]` (`oldest, older, old, own`)
+ * @param dy - Upstream post-SiLU channel gradients `[count, channels]`
+ * @param dsFuture - Incoming 3-row future `ds` carry `[3, channels]`, overwritten with outgoing carry
+ * @param dx - Output pre-convolution channel gradients `[count, channels]`
+ * @param dTaps - Optional tap weight gradient accumulator `[channels, 4]`
+ * @param count - Number of token rows in this segment
+ * @param channels - Number of channels
+ * @param strict - If `true`, exponentiates through `exponentiate`; otherwise through `Math.exp`
+ *
+ * @example
+ * ```ts
+ * backwardConvolveRows(new Float32Array(2), new Float32Array(2), new Float32Array(6), new Float32Array(8), new Float32Array(2), new Float64Array(6), new Float32Array(2), undefined, 1, 2, true)
+ * ```
+ */
+export function backwardConvolveRows(
+	preConv: Float32Array,
+	convSum: Float32Array,
+	windowIn: Float32Array,
+	taps: Float32Array,
+	dy: Float32Array,
+	dsFuture: Float64Array,
+	dx: Float32Array,
+	dTaps: Float32Array | undefined,
+	count: number,
+	channels: number,
+	strict: boolean,
+): void {
+	const dsAll = new Float64Array((count + 3) * channels)
+	for (let c = 0; c < channels; c += 1) {
+		const wBase = c * CONVOLUTION_TAPS
+		const w0 = taps[wBase] ?? 0
+		const w1 = taps[wBase + 1] ?? 0
+		const w2 = taps[wBase + 2] ?? 0
+		const w3 = taps[wBase + 3] ?? 0
+		for (let t = 0; t < count; t += 1) {
+			const s = convSum[t * channels + c] ?? 0
+			const sig = computeSigmoid(s, strict)
+			const siluPrime = sig * (1 + s * (1 - sig))
+			dsAll[t * channels + c] = (dy[t * channels + c] ?? 0) * siluPrime
+		}
+		for (let k = 0; k < 3; k += 1) {
+			dsAll[(count + k) * channels + c] = dsFuture[k * channels + c] ?? 0
+		}
+		if (dTaps !== undefined) {
+			let dw0 = 0
+			let dw1 = 0
+			let dw2 = 0
+			let dw3 = 0
+			for (let t = 0; t < count; t += 1) {
+				const ds = dsAll[t * channels + c] ?? 0
+				const x0 =
+					t - 3 < 0 ? (windowIn[t * channels + c] ?? 0) : (preConv[(t - 3) * channels + c] ?? 0)
+				const x1 =
+					t - 2 < 0
+						? (windowIn[(t + 1) * channels + c] ?? 0)
+						: (preConv[(t - 2) * channels + c] ?? 0)
+				const x2 =
+					t - 1 < 0
+						? (windowIn[(t + 2) * channels + c] ?? 0)
+						: (preConv[(t - 1) * channels + c] ?? 0)
+				const x3 = preConv[t * channels + c] ?? 0
+				dw0 += ds * x0
+				dw1 += ds * x1
+				dw2 += ds * x2
+				dw3 += ds * x3
+			}
+			dTaps[wBase] = Math.fround((dTaps[wBase] ?? 0) + dw0)
+			dTaps[wBase + 1] = Math.fround((dTaps[wBase + 1] ?? 0) + dw1)
+			dTaps[wBase + 2] = Math.fround((dTaps[wBase + 2] ?? 0) + dw2)
+			dTaps[wBase + 3] = Math.fround((dTaps[wBase + 3] ?? 0) + dw3)
+		}
+		for (let t = 0; t < count; t += 1) {
+			const sum =
+				w3 * (dsAll[t * channels + c] ?? 0) +
+				w2 * (dsAll[(t + 1) * channels + c] ?? 0) +
+				w1 * (dsAll[(t + 2) * channels + c] ?? 0) +
+				w0 * (dsAll[(t + 3) * channels + c] ?? 0)
+			dx[t * channels + c] = Math.fround(sum)
+		}
+		for (let k = 0; k < 3; k += 1) {
+			dsFuture[k * channels + c] = dsAll[k * channels + c] ?? 0
+		}
+	}
+}
+
+/**
+ * Runs exact reverse-time Gated DeltaNet recurrence backward across one segment, handling both
+ * `keys === values` and grouped `values > keys` (`h % keys`) head reductions and updating `dState`
+ * in place for cross-segment handoff.
+ *
+ * @param q - Unit query heads `[count, keys * head]`
+ * @param k - Unit key heads `[count, keys * head]`
+ * @param v - Value heads `[count, values * head]`
+ * @param beta - Post-sigmoid beta gates `[count, values]`
+ * @param decay - Post-exponential decay factors `[count, values]`
+ * @param trajS - Recomputed state trajectory `[(count + 1), values, head, head]`
+ * @param dOut - Upstream recurrence output gradients `[count, values * head]`
+ * @param dState - Incoming future state adjoint `[values, head, head]`, overwritten with outgoing `dS_prev`
+ * @param dq - Output query gradients `[count, keys * head]` (zeroed before accumulation)
+ * @param dk - Output key gradients `[count, keys * head]` (zeroed before accumulation)
+ * @param dv - Output value gradients `[count, values * head]`
+ * @param dBeta - Output beta gate gradients `[count, values]`
+ * @param dDecay - Output decay factor gradients `[count, values]`
+ * @param count - Number of token rows in this segment
+ * @param keys - Number of key/query heads (`Gk`)
+ * @param values - Number of value heads (`Gv`)
+ * @param head - Width of each head
+ *
+ * @example
+ * ```ts
+ * backwardDeltaRecur(new Float32Array(4), new Float32Array(4), new Float32Array(4), new Float32Array(1), new Float32Array(1), new Float32Array(32), new Float32Array(4), new Float64Array(16), new Float32Array(4), new Float32Array(4), new Float32Array(4), new Float32Array(1), new Float32Array(1), 1, 1, 1, 4)
+ * ```
+ */
+export function backwardDeltaRecur(
+	q: Float32Array,
+	k: Float32Array,
+	v: Float32Array,
+	beta: Float32Array,
+	decay: Float32Array,
+	trajS: Float32Array,
+	dOut: Float32Array,
+	dState: Float64Array,
+	dq: Float32Array,
+	dk: Float32Array,
+	dv: Float32Array,
+	dBeta: Float32Array,
+	dDecay: Float32Array,
+	count: number,
+	keys: number,
+	values: number,
+	head: number,
+): void {
+	const scale = 1 / Math.sqrt(head)
+	const headSq = head * head
+	const stateStep = values * headSq
+	const dqAcc = new Float64Array(count * keys * head)
+	const dkAcc = new Float64Array(count * keys * head)
+	const dSWork = new Float64Array(dState.length)
+	for (let index = 0; index < dState.length; index += 1) {
+		dSWork[index] = dState[index] ?? 0
+	}
+	const diff = new Float64Array(head)
+	const corr = new Float64Array(head)
+	for (let t = count - 1; t >= 0; t -= 1) {
+		for (let h = 0; h < values; h += 1) {
+			const g = h % keys
+			const qBase = (t * keys + g) * head
+			const kBase = (t * keys + g) * head
+			const vBase = (t * values + h) * head
+			const oBase = (t * values + h) * head
+			const betaVal = beta[t * values + h] ?? 0
+			const gammaVal = decay[t * values + h] ?? 0
+			const sPrevBase = t * stateStep + h * headSq
+			const sCurrBase = (t + 1) * stateStep + h * headSq
+			const dSBase = h * headSq
+			for (let line = 0; line < head; line += 1) {
+				const doVal = scale * (dOut[oBase + line] ?? 0)
+				const rowOff = line * head
+				for (let col = 0; col < head; col += 1) {
+					dqAcc[qBase + col] =
+						(dqAcc[qBase + col] ?? 0) + doVal * (trajS[sCurrBase + rowOff + col] ?? 0)
+					dSWork[dSBase + rowOff + col] =
+						(dSWork[dSBase + rowOff + col] ?? 0) + doVal * (q[qBase + col] ?? 0)
+				}
+			}
+			for (let line = 0; line < head; line += 1) {
+				const rowOff = line * head
+				let pred = 0
+				for (let col = 0; col < head; col += 1) {
+					pred += gammaVal * (trajS[sPrevBase + rowOff + col] ?? 0) * (k[kBase + col] ?? 0)
+				}
+				const dVal = (v[vBase + line] ?? 0) - pred
+				diff[line] = dVal
+				corr[line] = betaVal * dVal
+			}
+			let dBetaAcc = 0
+			let dGammaAcc = 0
+			for (let line = 0; line < head; line += 1) {
+				const rowOff = line * head
+				let dc = 0
+				for (let col = 0; col < head; col += 1) {
+					dc += (dSWork[dSBase + rowOff + col] ?? 0) * (k[kBase + col] ?? 0)
+				}
+				dv[vBase + line] = Math.fround(betaVal * dc)
+				dBetaAcc += dc * (diff[line] ?? 0)
+				const dp = -betaVal * dc
+				const cLine = corr[line] ?? 0
+				for (let col = 0; col < head; col += 1) {
+					const sPrevVal = trajS[sPrevBase + rowOff + col] ?? 0
+					const sPrimeVal = gammaVal * sPrevVal
+					const dSVal = dSWork[dSBase + rowOff + col] ?? 0
+					dkAcc[kBase + col] = (dkAcc[kBase + col] ?? 0) + dSVal * cLine + sPrimeVal * dp
+					const dSPrimeVal = dSVal + dp * (k[kBase + col] ?? 0)
+					dGammaAcc += dSPrimeVal * sPrevVal
+					dSWork[dSBase + rowOff + col] = gammaVal * dSPrimeVal
+				}
+			}
+			dBeta[t * values + h] = Math.fround(dBetaAcc)
+			dDecay[t * values + h] = Math.fround(dGammaAcc)
+		}
+	}
+	for (let index = 0; index < dq.length; index += 1) {
+		dq[index] = Math.fround(dqAcc[index] ?? 0)
+		dk[index] = Math.fround(dkAcc[index] ?? 0)
+	}
+	for (let index = 0; index < dState.length; index += 1) {
+		dState[index] = dSWork[index] ?? 0
+	}
+}
+
+/**
+ * Runs exact beta sigmoid and decay softplus (`z > 20` piecewise derivative) backward for a delta
+ * block segment, optionally accumulating `ssm_dt` (`dBias`) and `ssm_a` (`dFactor`) gradients.
+ *
+ * @param alphaRaw - Pre-softplus raw alpha projections `[count, values]`
+ * @param betaSig - Post-sigmoid beta values `[count, values]`
+ * @param bias - Value head decay bias `ssm_dt.bias` `[values]`
+ * @param factor - Value head decay factor `ssm_a` `[values]`
+ * @param dBeta - Upstream gradients with respect to `betaSig` `[count, values]`
+ * @param dDecay - Upstream gradients with respect to `gamma` `[count, values]`
+ * @param dBetaRaw - Output gradients with respect to raw beta `[count, values]`
+ * @param dAlphaRaw - Output gradients with respect to raw alpha `[count, values]`
+ * @param dBias - Optional gradient accumulator for `ssm_dt.bias` `[values]`
+ * @param dFactor - Optional gradient accumulator for `ssm_a` `[values]`
+ * @param count - Number of token rows
+ * @param values - Number of value heads
+ * @param strict - If `true`, exponentiates through `exponentiate`; otherwise through `Math.exp`
+ *
+ * @example
+ * ```ts
+ * backwardDeltaDecay(Float32Array.of(0), Float32Array.of(0.5), Float32Array.of(0), Float32Array.of(-1), Float32Array.of(1), Float32Array.of(1), new Float32Array(1), new Float32Array(1), undefined, undefined, 1, 1, true)
+ * ```
+ */
+export function backwardDeltaDecay(
+	alphaRaw: Float32Array,
+	betaSig: Float32Array,
+	bias: Float32Array,
+	factor: Float32Array,
+	dBeta: Float32Array,
+	dDecay: Float32Array,
+	dBetaRaw: Float32Array,
+	dAlphaRaw: Float32Array,
+	dBias: Float32Array | undefined,
+	dFactor: Float32Array | undefined,
+	count: number,
+	values: number,
+	strict: boolean,
+): void {
+	const biasAcc = dBias === undefined ? undefined : new Float64Array(values)
+	const factorAcc = dFactor === undefined ? undefined : new Float64Array(values)
+	for (let t = 0; t < count; t += 1) {
+		for (let h = 0; h < values; h += 1) {
+			const idx = t * values + h
+			const b = betaSig[idx] ?? 0
+			dBetaRaw[idx] = Math.fround((dBeta[idx] ?? 0) * b * (1 - b))
+			const bVal = bias[h] ?? 0
+			const aVal = factor[h] ?? 0
+			const z = (alphaRaw[idx] ?? 0) + bVal
+			const sp = computeSoftplus(z, strict)
+			const gamma = strict ? exponentiate(sp * aVal) : Math.exp(sp * aVal)
+			const dGamma = dDecay[idx] ?? 0
+			const ds = dGamma * gamma * aVal
+			const spPrime = z > 20 ? 1 : computeSigmoid(z, strict)
+			const dAlpha = ds * spPrime
+			dAlphaRaw[idx] = Math.fround(dAlpha)
+			if (biasAcc !== undefined) biasAcc[h] = (biasAcc[h] ?? 0) + dAlpha
+			if (factorAcc !== undefined) factorAcc[h] = (factorAcc[h] ?? 0) + dGamma * gamma * sp
+		}
+	}
+	if (dBias !== undefined && biasAcc !== undefined) {
+		for (let h = 0; h < values; h += 1) {
+			dBias[h] = Math.fround((dBias[h] ?? 0) + (biasAcc[h] ?? 0))
+		}
+	}
+	if (dFactor !== undefined && factorAcc !== undefined) {
+		for (let h = 0; h < values; h += 1) {
+			dFactor[h] = Math.fround((dFactor[h] ?? 0) + (factorAcc[h] ?? 0))
+		}
+	}
+}
+
+/**
+ * Runs Flash-style tiled causal GQA attention backward (`ATTEND_TILE = 32`, zero `O(L^2)` storage)
+ * for one query segment `[startPos, startPos + count)`, writing `dq` and accumulating into
+ * `dKTotal` and `dVTotal`.
+ *
+ * @param q - Rotated query heads `[count, queries * head]`
+ * @param kCache - Buffer holding full causal key cache
+ * @param kBase - Element offset of position 0 in `kCache`
+ * @param vCache - Buffer holding full causal value cache
+ * @param vBase - Element offset of position 0 in `vCache`
+ * @param attended - Forward attended output `[count, queries * head]`
+ * @param statsM - Saved per-query-head max logit `[count * queries]`
+ * @param statsL - Saved per-query-head softmax denominator `[count * queries]`
+ * @param dAttended - Upstream gradients with respect to `attended` `[count, queries * head]`
+ * @param dq - Output query gradients `[count, queries * head]`
+ * @param dKTotal - Full-sequence key gradient accumulator `[L, groups * head]`
+ * @param dVTotal - Full-sequence value gradient accumulator `[L, groups * head]`
+ * @param startPos - Sequence position of token 0 in this segment
+ * @param count - Number of query rows in this segment
+ * @param queries - Number of query heads
+ * @param groups - Number of key-value head groups
+ * @param head - Width of each head
+ * @param strict - If `true`, exponentiates through `exponentiate`; otherwise through `Math.exp`
+ *
+ * @example
+ * ```ts
+ * backwardAttentionTile(new Float32Array(4), new Float32Array(4), 0, new Float32Array(4), 0, new Float32Array(4), new Float64Array(1), Float64Array.of(1), new Float32Array(4), new Float32Array(4), new Float64Array(4), new Float64Array(4), 0, 1, 1, 1, 4, true)
+ * ```
+ */
+export function backwardAttentionTile(
+	q: Float32Array,
+	kCache: Float32Array,
+	kBase: number,
+	vCache: Float32Array,
+	vBase: number,
+	attended: Float32Array,
+	statsM: Float64Array,
+	statsL: Float64Array,
+	dAttended: Float32Array,
+	dq: Float32Array,
+	dKTotal: Float64Array,
+	dVTotal: Float64Array,
+	startPos: number,
+	count: number,
+	queries: number,
+	groups: number,
+	head: number,
+	strict: boolean,
+): void {
+	const ratio = queries / groups
+	const scale = 1 / Math.sqrt(head)
+	const qWidth = queries * head
+	const kvSpan = groups * head
+	const dDot = new Float64Array(count * queries)
+	for (let r = 0; r < count; r += 1) {
+		for (let h = 0; h < queries; h += 1) {
+			const off = r * qWidth + h * head
+			let dot = 0
+			for (let lane = 0; lane < head; lane += 1) {
+				dot += (attended[off + lane] ?? 0) * (dAttended[off + lane] ?? 0)
+			}
+			dDot[r * queries + h] = dot
+		}
+	}
+	const dqAcc = new Float64Array(count * qWidth)
+	const maxKeyEnd = startPos + count
+	for (let tileStart = 0; tileStart < maxKeyEnd; tileStart += ATTEND_TILE) {
+		const tileEnd = Math.min(tileStart + ATTEND_TILE, maxKeyEnd)
+		for (let r = 0; r < count; r += 1) {
+			const t = startPos + r
+			const keyLimit = Math.min(tileEnd, t + 1)
+			if (keyLimit <= tileStart) continue
+			for (let h = 0; h < queries; h += 1) {
+				const g = Math.floor(h / ratio)
+				const qOff = r * qWidth + h * head
+				const m = statsM[r * queries + h] ?? 0
+				const l = statsL[r * queries + h] ?? 1
+				const dVal = dDot[r * queries + h] ?? 0
+				for (let u = tileStart; u < keyLimit; u += 1) {
+					const kvOff = u * kvSpan + g * head
+					let scoreDot = 0
+					let dvDot = 0
+					for (let lane = 0; lane < head; lane += 1) {
+						scoreDot += (q[qOff + lane] ?? 0) * (kCache[kBase + kvOff + lane] ?? 0)
+						dvDot += (dAttended[qOff + lane] ?? 0) * (vCache[vBase + kvOff + lane] ?? 0)
+					}
+					const shifted = scoreDot * scale - m
+					const prob = (strict ? exponentiate(shifted) : Math.exp(shifted)) / l
+					const ds = prob * (dvDot - dVal) * scale
+					for (let lane = 0; lane < head; lane += 1) {
+						const da = dAttended[qOff + lane] ?? 0
+						const kVal = kCache[kBase + kvOff + lane] ?? 0
+						const qVal = q[qOff + lane] ?? 0
+						dVTotal[kvOff + lane] = (dVTotal[kvOff + lane] ?? 0) + prob * da
+						dqAcc[qOff + lane] = (dqAcc[qOff + lane] ?? 0) + ds * kVal
+						dKTotal[kvOff + lane] = (dKTotal[kvOff + lane] ?? 0) + ds * qVal
+					}
+				}
+			}
+		}
+	}
+	for (let index = 0; index < dq.length; index += 1) {
+		dq[index] = Math.fround(dqAcc[index] ?? 0)
+	}
+}
+
+/**
+ * Applies one decoupled AdamW parameter update in place using precomputed gradient scale and
+ * global-norm clip scale.
+ *
+ * @param values - Trainable `F32` parameter values updated in place
+ * @param grad - Accumulated `F32` parameter gradients
+ * @param first - First-moment `F32` buffer updated in place
+ * @param second - Second-moment `F32` buffer updated in place
+ * @param update - Optimizer hyperparameters
+ * @param gradScale - Batch gradient multiplier (`update.scale ?? 1`)
+ * @param clipScale - Global L2 norm clip multiplier in `(0, 1]`
+ * @param localStep - 1-based step count used for bias correction
+ *
+ * @example
+ * ```ts
+ * stepAdamW(Float32Array.of(1), Float32Array.of(0.1), new Float32Array(1), new Float32Array(1), { step: 1, rate: 0.01, decay: 0, first: 0.9, second: 0.999, epsilon: 1e-8, clip: 1 }, 1, 1, 1)
+ * ```
+ */
+export function stepAdamW(
+	values: Float32Array,
+	grad: Float32Array,
+	first: Float32Array,
+	second: Float32Array,
+	update: OptimizerStep,
+	gradScale: number,
+	clipScale: number,
+	localStep: number,
+): void {
+	const { rate, decay, first: beta1, second: beta2, epsilon } = update
+	const corr1 = 1 - beta1 ** localStep
+	const corr2 = 1 - beta2 ** localStep
+	const scale = gradScale * clipScale
+	const retain = 1 - rate * decay
+	for (let index = 0; index < values.length; index += 1) {
+		const g = (grad[index] ?? 0) * scale
+		const m = beta1 * (first[index] ?? 0) + (1 - beta1) * g
+		const v = beta2 * (second[index] ?? 0) + (1 - beta2) * g * g
+		first[index] = Math.fround(m)
+		second[index] = Math.fround(v)
+		const mHat = Math.fround(m) / corr1
+		const vHat = Math.fround(v) / corr2
+		values[index] = Math.fround(
+			(values[index] ?? 0) * retain - (rate * mHat) / (Math.sqrt(vHat) + epsilon),
+		)
+	}
+}
+
+/**
+ * Computes a deterministic SHA-256 digest over a canonical header string and ordered `Float32Array`
+ * payloads for exported adapter or section descriptors.
+ *
+ * @param header - Canonical UTF-8 descriptor header
+ * @param arrays - Ordered `Float32Array` tensors included in the digest
+ * @returns The 64-character lowercase hexadecimal SHA-256 digest
+ *
+ * @example
+ * ```ts
+ * (await digestParameterPayload('adapter', [Float32Array.of(1, 2)])).length // 64
+ * ```
+ */
+export async function digestParameterPayload(
+	header: string,
+	arrays: readonly Float32Array[],
+): Promise<Digest> {
+	const parts: Uint8Array[] = [UTF8_ENCODER.encode(header)]
+	for (const array of arrays) {
+		parts.push(new Uint8Array(array.buffer, array.byteOffset, array.byteLength))
+	}
+	return digestBytes(joinBytes(parts))
 }
