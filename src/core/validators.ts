@@ -22,7 +22,7 @@ import {
 	isUndefined,
 	recordOf,
 } from '@orkestrel/contract'
-import { JINJA_COMPARISONS, SEED_LIMIT } from './constants.js'
+import { SEED_LIMIT } from './constants.js'
 
 /**
  * Checks whether a value is absent from a JSON document: `undefined` or `null`.
@@ -173,22 +173,6 @@ export function isIntegerList(value: unknown): value is readonly number[] {
  */
 export function isThreadProgram(value: unknown): value is ThreadProgram {
 	return recordOf({ source: isNonEmptyString })(value)
-}
-
-/**
- * Checks whether a value is one of the comparison operators Jinja writes as one operator token.
- *
- * @param value - The value to inspect
- * @returns True if the value is a member of `JINJA_COMPARISONS`; false otherwise
- *
- * @example
- * ```ts
- * isJinjaComparison('<=') // true
- * isJinjaComparison('in') // false
- * ```
- */
-export function isJinjaComparison(value: unknown): value is (typeof JINJA_COMPARISONS)[number] {
-	return JINJA_COMPARISONS.some((operator) => operator === value)
 }
 
 /**

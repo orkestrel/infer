@@ -382,7 +382,7 @@ describe('LearnProvider', () => {
 		const refused = await createBackbone(
 			new MemorySource(
 				buildProviderChatBase(
-					new Map([[GGUF_KEYS.template, { encoding: 'string', value: '{{ messages | tojson }}' }]]),
+					new Map([[GGUF_KEYS.template, { encoding: 'string', value: '{{ messages | upper }}' }]]),
 				),
 			),
 			{ executor: new SerialExecutor(), limit: 12 },
@@ -530,8 +530,15 @@ describe('LearnProvider', () => {
 		})
 		onTestFinished(() => backbone.destroy())
 		expect(
-			captureError(() => new LearnProvider({ backbone, template: '{{ messages | tojson }}' })),
-		).toMatchObject({ code: 'FORMAT', context: { feature: 'tojson' } })
+			captureError(() => new LearnProvider({ backbone, template: '{{ messages | upper }}' })),
+		).toMatchObject({ code: 'FORMAT', context: { feature: 'upper' } })
+		const advanced = new LearnProvider({
+			backbone,
+			template:
+				"{%- set ns = namespace(text='') %}{%- for m in messages %}{%- set ns.text = ns.text ~ (m.content | tojson) %}{%- endfor %}{{ ns.text }}",
+			limit: 1,
+		})
+		expect((await advanced.generate(PROVIDER_MESSAGES, SIGNAL)).usage?.prompt).toBeGreaterThan(0)
 		for (const given of [null, 7]) {
 			const options = { backbone }
 			Reflect.set(options, 'template', given)

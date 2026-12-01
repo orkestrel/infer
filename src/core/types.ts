@@ -3707,27 +3707,39 @@ export interface CompletionResult {
  * @remarks
  * `addGenerationPrompt` mirrors Hugging Face's `add_generation_prompt` argument and the template
  * variable of that name. If `true`, the render ends with the text that opens an assistant turn; if
- * `false`, it ends after the last message. Default: `false`, as Hugging Face's.
+ * `false`, it ends after the last message. Default: `false`, as Hugging Face's. `tools` mirrors
+ * Hugging Face's `tools` argument, `documents` mirrors `documents`, `enableThinking` mirrors
+ * `enable_thinking`, and `addVisionId` mirrors `add_vision_id`. When `tools` or `documents` is
+ * omitted, the render passes `null` (`none`), as `transformers` does.
  *
  * @example
  * ```ts
- * const options: ChatTemplateRenderOptions = { addGenerationPrompt: true }
+ * const options: ChatTemplateRenderOptions = { addGenerationPrompt: true, enableThinking: false }
  * ```
  */
 export interface ChatTemplateRenderOptions {
 	/** If `true`, the render ends by opening an assistant turn; if `false`, after the last message. */
 	readonly addGenerationPrompt?: boolean
+	/** Holds the tool definitions the template advertises; mirrors Hugging Face's `tools`. */
+	readonly tools?: ProviderRequest['tools']
+	/** Holds retrieval documents exposed to the template; mirrors Hugging Face's `documents`. */
+	readonly documents?: ReadonlyArray<Readonly<Record<string, unknown>>>
+	/** Controls reasoning output in templates that read Hugging Face's `enable_thinking`. */
+	readonly enableThinking?: boolean
+	/** Enables vision index labels in templates that read Hugging Face's `add_vision_id`. */
+	readonly addVisionId?: boolean
 }
 
 /**
  * Renders a conversation into prompt text with the chat template a base file carries.
  *
  * @remarks
- * The template is a Jinja source, compiled once, that learn's Jinja subset admits. It renders with
+ * The template is a Jinja source compiled once through `@orkestrel/template`. It renders with
  * Hugging Face's `trim_blocks` and `lstrip_blocks` settings and its loop controls. Its variables are
- * `messages`, `add_generation_prompt`, `bos_token`, and `eos_token`, plus `tools` and `documents`
- * as `none`, as Hugging Face passes them on every render. A render the template refuses, through
- * `raise_exception` or a call outside the subset, throws with the `ARGUMENT` code.
+ * `messages`, `add_generation_prompt`, `bos_token`, and `eos_token`, plus optional `tools`,
+ * `documents`, `enable_thinking`, and `add_vision_id` (`tools` and `documents` default to `none`).
+ * A render the template refuses, through `raise_exception` or an invalid runtime operation, throws
+ * with the `ARGUMENT` code.
  *
  * @example
  * ```ts
@@ -3985,131 +3997,6 @@ export interface Qwen35ParserOptions {
 }
 
 /**
- * Describes one expression of a compiled chat template, as plain data.
- *
- * @remarks
- * The `expression` member names the node's form. `literal` holds a string, an integer, a boolean, or
- * `null`, which stands for Jinja's `none`; Jinja tells `none` apart from an undefined variable, so
- * the tree keeps `null` for it. `name` reads a variable. `member` reads `object.key` or
- * `object[key]`. `call` calls `callee` with `arguments`, in order. `filter` applies the filter `name`
- * to `value`, as `value | name` writes it. `test` applies the test `name` to `value`, as
- * `value is name` writes it. `not` negates `value`, and `value is not name` compiles to a `not` over
- * a `test`. `binary` applies `operator` to `left` and `right`; `and` and `or` read `right` only when
- * `left` does not settle the result. `conditional` reads `consequent` when `condition` holds and
- * `alternate` otherwise, as `consequent if condition else alternate` writes it.
- *
- * @example
- * ```ts
- * // message['role'] == 'user'
- * const expression: ChatTemplateExpression = {
- * 	expression: 'binary',
- * 	operator: '==',
- * 	left: {
- * 		expression: 'member',
- * 		object: { expression: 'name', name: 'message' },
- * 		key: { expression: 'literal', value: 'role' },
- * 	},
- * 	right: { expression: 'literal', value: 'user' },
- * }
- * ```
- */
-export type ChatTemplateExpression =
-	| { readonly expression: 'literal'; readonly value: string | number | boolean | null }
-	| { readonly expression: 'name'; readonly name: string }
-	| {
-			readonly expression: 'member'
-			readonly object: ChatTemplateExpression
-			readonly key: ChatTemplateExpression
-	  }
-	| {
-			readonly expression: 'call'
-			readonly callee: ChatTemplateExpression
-			readonly arguments: readonly ChatTemplateExpression[]
-	  }
-	| { readonly expression: 'filter'; readonly name: string; readonly value: ChatTemplateExpression }
-	| { readonly expression: 'test'; readonly name: string; readonly value: ChatTemplateExpression }
-	| { readonly expression: 'not'; readonly value: ChatTemplateExpression }
-	| {
-			readonly expression: 'binary'
-			readonly operator:
-				| '+'
-				| '~'
-				| '=='
-				| '!='
-				| '<'
-				| '>'
-				| '<='
-				| '>='
-				| 'and'
-				| 'or'
-				| 'in'
-				| 'not in'
-			readonly left: ChatTemplateExpression
-			readonly right: ChatTemplateExpression
-	  }
-	| {
-			readonly expression: 'conditional'
-			readonly condition: ChatTemplateExpression
-			readonly consequent: ChatTemplateExpression
-			readonly alternate: ChatTemplateExpression
-	  }
-
-/**
- * Describes one statement of a compiled chat template, as plain data.
- *
- * @remarks
- * The `statement` member names the node's form. `text` writes its text as it stands, after the
- * whitespace settings have trimmed it. `output` writes the value of `{{ value }}`. `if` runs `body`
- * when `condition` holds and `alternate` otherwise; an `elif` compiles to an `alternate` that holds
- * one `if`. `for` runs `body` once for each member of `sequence`, bound to `target`, with Jinja's
- * `loop` variable. `set` binds `target` to `value` in the current scope. `break` and `continue` are
- * Jinja's loop controls. Comments and whitespace markers leave no node.
- *
- * @example
- * ```ts
- * // {% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}
- * const statement: ChatTemplateStatement = {
- * 	statement: 'if',
- * 	condition: { expression: 'name', name: 'add_generation_prompt' },
- * 	body: [
- * 		{ statement: 'output', value: { expression: 'literal', value: '<|im_start|>assistant\n' } },
- * 	],
- * }
- * ```
- */
-export type ChatTemplateStatement =
-	| { readonly statement: 'text'; readonly text: string }
-	| { readonly statement: 'output'; readonly value: ChatTemplateExpression }
-	| {
-			readonly statement: 'if'
-			readonly condition: ChatTemplateExpression
-			readonly body: readonly ChatTemplateStatement[]
-			readonly alternate?: readonly ChatTemplateStatement[]
-	  }
-	| {
-			readonly statement: 'for'
-			readonly target: string
-			readonly sequence: ChatTemplateExpression
-			readonly body: readonly ChatTemplateStatement[]
-	  }
-	| { readonly statement: 'set'; readonly target: string; readonly value: ChatTemplateExpression }
-	| { readonly statement: 'break' }
-	| { readonly statement: 'continue' }
-
-/**
- * Names the operator of a compiled chat template's binary expression.
- *
- * @example
- * ```ts
- * const operator: ChatTemplateOperator = 'not in'
- * ```
- */
-export type ChatTemplateOperator = Extract<
-	ChatTemplateExpression,
-	{ readonly expression: 'binary' }
->['operator']
-
-/**
  * Configures a chat template: its Jinja source and the texts its `bos_token` and `eos_token`
  * variables hold.
  *
@@ -4132,103 +4019,6 @@ export interface ChatTemplateOptions {
 	readonly bosToken?: string
 	/** Holds the text of the end-of-sequence token; mirrors Hugging Face's `eos_token`. */
 	readonly eosToken?: string
-}
-
-/**
- * Carries the position of one `for` loop's iteration, the value a template reads as `loop`.
- *
- * @remarks
- * `index0` counts iterations from 0, and `length` is the number of items the loop iterates. The
- * template reads `loop.index`, `loop.first`, and `loop.last` as values derived from these two.
- *
- * @example
- * ```ts
- * const loop: ChatTemplateLoop = { index0: 0, length: 3 }
- * ```
- */
-export interface ChatTemplateLoop {
-	/** Holds the iteration's position, counted from 0. */
-	readonly index0: number
-	/** Holds the number of items the loop iterates. */
-	readonly length: number
-}
-
-/**
- * Describes one value a chat template computes with, as Jinja's Python objects map onto JavaScript.
- *
- * @remarks
- * `undefined` is Jinja's undefined value, and `null` is `none`. A number is a Python `int` when it
- * is a whole number and a `float` otherwise; the subset refuses a float with a whole value, which
- * Python prints as `1.0`. A readonly array is a list, a `ReadonlyMap` with string keys is a mapping,
- * such as one message, and a `ChatTemplateLoop` is a `for` loop's `loop` value.
- *
- * @example
- * ```ts
- * const message: ChatTemplateValue = new Map([['role', 'user'], ['content', 'Hi']])
- * ```
- */
-export type ChatTemplateValue =
-	| string
-	| number
-	| boolean
-	| null
-	| undefined
-	| readonly ChatTemplateValue[]
-	| ReadonlyMap<string, ChatTemplateValue>
-	| ChatTemplateLoop
-
-/**
- * Carries the names a chat template's render binds, as frames, the outermost first.
- *
- * @remarks
- * The outermost frame holds the render's variables and every top-level `set`. Each `for` loop's
- * turn adds a frame holding its target, `loop`, and every `set` inside the loop, so a binding made
- * in the loop ends with the turn, as Jinja scopes it.
- *
- * @example
- * ```ts
- * const scope: ChatTemplateScope = [new Map([['add_generation_prompt', true]])]
- * ```
- */
-export type ChatTemplateScope = ReadonlyArray<ReadonlyMap<string, ChatTemplateValue>>
-
-/**
- * Describes one token of a chat template's source, as the scanner reads it.
- *
- * @remarks
- * The `token` member names the token's form. `text` holds a run of template text after the
- * whitespace settings have trimmed it. `block` and `variable` open a `{% %}` or `{{ }}` tag, and
- * `close` ends one; their `text` is the delimiter with its whitespace marker. `name`, `string`,
- * `integer`, `float`, and `operator` hold a tag's tokens as the source spells them, a string with
- * its quotes. `fault` holds the description of source the scanner cannot read, which the compiler
- * reports when it reaches the token. `end` closes the token list. `line` and `column` locate the
- * token's first character, both counted from 1; a column counts UTF-16 code units.
- *
- * @example
- * ```ts
- * const token: ChatTemplateToken = { token: 'name', text: 'messages', line: 1, column: 19 }
- * ```
- */
-export interface ChatTemplateToken {
-	/** Names the token's form. */
-	readonly token:
-		| 'text'
-		| 'block'
-		| 'variable'
-		| 'close'
-		| 'name'
-		| 'string'
-		| 'integer'
-		| 'float'
-		| 'operator'
-		| 'fault'
-		| 'end'
-	/** Holds the token's text. */
-	readonly text: string
-	/** Holds the line of the token's first character, counted from 1. */
-	readonly line: number
-	/** Holds the column of the token's first character, counted from 1 in UTF-16 code units. */
-	readonly column: number
 }
 
 /**

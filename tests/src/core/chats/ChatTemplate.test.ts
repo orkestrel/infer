@@ -4,6 +4,7 @@ import { captureError } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 import {
 	CHAT_TEMPLATE_CASES,
+	CHAT_TEMPLATE_MALFORMED,
 	CHAT_TEMPLATE_MESSAGES,
 	CHAT_TEMPLATE_REFUSALS,
 	CHAT_TEMPLATE_RENDER_REFUSALS,
@@ -69,11 +70,26 @@ describe('ChatTemplate', () => {
 	})
 
 	describe('construction', () => {
-		it('refuses a source the subset does not admit with FORMAT, naming the feature', () => {
+		it('refuses a source @orkestrel/template does not admit with FORMAT, naming the feature', () => {
 			for (const [feature, source] of CHAT_TEMPLATE_REFUSALS) {
 				const error = captureError(() => new ChatTemplate({ source }))
 				expect(isLearnError(error) && error.code).toBe('FORMAT')
 				expect(isLearnError(error) && error.context?.feature).toBe(feature)
+			}
+		})
+
+		it('refuses a malformed source with FORMAT at its line and column', () => {
+			for (const [defect, source, line, column] of CHAT_TEMPLATE_MALFORMED) {
+				const error = captureError(() => new ChatTemplate({ source }))
+				expect(
+					isLearnError(error) && [
+						defect,
+						error.code,
+						error.context?.line,
+						error.context?.column,
+						error.context?.feature,
+					],
+				).toStrictEqual([defect, 'FORMAT', line, column, undefined])
 			}
 		})
 
@@ -145,27 +161,111 @@ describe('ChatTemplate', () => {
 			expect(isLearnError(list) && list.code).toBe('ARGUMENT')
 		})
 
-		it('refuses an addGenerationPrompt that is not a boolean', () => {
+		it('refuses options outside boolean, tool, or document contracts with ARGUMENT', () => {
 			const template = new ChatTemplate({ source: SMOLLM2_CHAT_TEMPLATE })
-			const error = captureError(() =>
-				Reflect.apply(template.render, template, [
-					CHAT_TEMPLATE_MESSAGES,
-					{ addGenerationPrompt: 1 },
-				]),
-			)
-			expect(isLearnError(error) && error.code).toBe('ARGUMENT')
+			for (const badOptions of [
+				'bad',
+				{ addGenerationPrompt: 1 },
+				{ enableThinking: 'yes' },
+				{ addVisionId: 0 },
+				{ tools: 'bad' },
+				{ tools: [null] },
+				{ tools: [{ name: 7 }] },
+				{ tools: [{ name: 't', description: 1 }] },
+				{ tools: [{ name: 't', parameters: 'bad' }] },
+				{ documents: 'bad' },
+				{ documents: [1] },
+			]) {
+				const error = captureError(() =>
+					Reflect.apply(template.render, template, [CHAT_TEMPLATE_MESSAGES, badOptions]),
+				)
+				expect(isLearnError(error) && error.code).toBe('ARGUMENT')
+			}
 		})
 
-		it('reads only role and content, and leaves the conversation unchanged', () => {
+		it('projects role, content, reasoning_content, tool_calls, and tool_call_id cleanly without mutating messages', () => {
+			const plain: readonly Message[] = [{ id: 'm1', role: 'user', content: 'Hi' }]
+			const template = new ChatTemplate({
+				source: '{% for key in messages[0] %}{{ key }};{% endfor %}',
+			})
+			expect(template.render(plain)).toBe('role;content;')
 			const messages: readonly Message[] = [
-				{ id: 'm1', role: 'assistant', content: 'Done.', thinking: 'The user is gone.' },
+				{
+					id: 'm1',
+					role: 'assistant',
+					content: 'Done.',
+					thinking: 'The user is gone.',
+					calls: [{ id: 'c1', name: 'lookup', arguments: { q: 'status' } }],
+				},
 			]
 			const before = structuredClone(messages)
-			const template = new ChatTemplate({
-				source: '{% for key in messages[0] %}{{ key }};{% endfor %}{{ messages[0].thinking }}',
+			const full = new ChatTemplate({
+				source:
+					'{% for key in messages[0] %}{{ key }};{% endfor %}{{ messages[0].reasoning_content }}|{{ messages[0].tool_calls[0].function.name }}|{{ messages[0].tool_calls[0].function.arguments | tojson }}',
 			})
-			expect(template.render(messages)).toBe('role;content;')
+			expect(full.render(messages)).toBe(
+				'role;content;reasoning_content;tool_calls;The user is gone.|lookup|{"q": "status"}',
+			)
 			expect(messages).toStrictEqual(before)
+		})
+	})
+
+	describe('extended context and Qwen3.5 constructs', () => {
+		it('passes enableThinking, addVisionId, tools, documents, tool_call_id, and multimodal content', () => {
+			const qwenLike = new ChatTemplate({
+				source: [
+					'{%- if tools %}TOOLS={{ tools | length }};{{ tools[0].function.name }}:{{ tools[0].function.parameters | tojson }};{%- endif %}',
+					'{%- if documents %}DOCS={{ documents | length }};{%- endif %}',
+					'{%- set ns = namespace(images=0) %}',
+					'{%- macro render_part(part, vision) %}',
+					"{%- if part.type == 'image' %}IMG{% if vision %}_{{ ns.images }}{% endif %}:{{ part.image }};{% set ns.images = ns.images + 1 %}",
+					"{%- elif part.type == 'text' %}TXT:{{ part.text }};{%- endif %}",
+					'{%- endmacro %}',
+					'{%- for m in messages %}',
+					'[{{ m.role }}]',
+					'{%- if m.content is string %}{{ m.content }}{%- else %}{%- for p in m.content %}{{ render_part(p, add_vision_id is defined and add_vision_id) }}{%- endfor %}{%- endif %}',
+					'{%- if m.reasoning_content is defined %}<think>{{ m.reasoning_content }}</think>{%- endif %}',
+					'{%- if m.tool_call_id is defined %}<call>{{ m.tool_call_id }}</call>{%- endif %}',
+					'{%- endfor %}',
+					'{%- if add_generation_prompt %}<gen:{% if enable_thinking is defined and enable_thinking is false %}no_think{% else %}think{% endif %}>{%- endif %}',
+				].join(''),
+			})
+			const rendered = qwenLike.render(
+				[
+					{ id: 'u1', role: 'user', content: 'Look', images: ['a.png', 'b.png'] },
+					{ id: 'a1', role: 'assistant', content: 'Wait', thinking: 'hmm' },
+					{ id: 't1', role: 'tool', content: '42', call: 'call_1' },
+				],
+				{
+					addGenerationPrompt: true,
+					enableThinking: false,
+					addVisionId: true,
+					tools: [
+						{
+							name: 'calc',
+							description: 'Compute',
+							parameters: { type: 'object', properties: { x: { type: 'number' } } },
+						},
+					],
+					documents: [{ title: 'Note', text: 'Body' }],
+				},
+			)
+			expect(rendered).toBe(
+				'TOOLS=1;calc:{"type": "object", "properties": {"x": {"type": "number"}}};DOCS=1;[user]IMG_0:a.png;IMG_1:b.png;TXT:Look;[assistant]Wait<think>hmm</think>[tool]42<call>call_1</call><gen:no_think>',
+			)
+			const noFlags = qwenLike.render([{ id: 'u2', role: 'user', content: 'Ping' }], {
+				addGenerationPrompt: true,
+			})
+			expect(noFlags).toBe('[user]Ping<gen:think>')
+		})
+
+		it('records the @orkestrel/template@0.0.18 non-finite float literal limit on 1e400', () => {
+			// `@orkestrel/template@0.0.18` decodes `1e400` through `decodeTemplateNumber` to `Infinity`,
+			// while `isTemplateExpression` rejects non-finite numeric literals during `evaluate()`,
+			// raising `TemplateError('INVALID')` until `@orkestrel/template@0.0.19` aligns both.
+			const overflow = new ChatTemplate({ source: '{{ 1e400 }}' })
+			const error = captureError(() => overflow.render([]))
+			expect(isLearnError(error) && error.code).toBe('ARGUMENT')
 		})
 	})
 })

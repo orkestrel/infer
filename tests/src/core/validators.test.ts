@@ -7,7 +7,6 @@ import {
 	isUnsharedFloat32Array,
 	isForwardResult,
 	isIntegerList,
-	isJinjaComparison,
 	isPositiveInteger,
 	isPositiveNumber,
 	isPrefillResult,
@@ -162,25 +161,7 @@ describe('isStop', () => {
 	})
 })
 
-describe('isJinjaComparison', () => {
-	it('recognizes the comparison operators Jinja writes as one token', () => {
-		expect(['==', '!=', '<', '>', '<=', '>='].every((value) => isJinjaComparison(value))).toBe(true)
-	})
-
-	it('refuses the named comparisons, the other operators, and non-strings', () => {
-		expect(
-			['in', 'not in', '=', '+', '~', '=>', '', 1, null, undefined, ['==']].some((value) =>
-				isJinjaComparison(value),
-			),
-		).toBe(false)
-	})
-
-	it('stays total over hostile values', () => {
-		for (const value of createHostileValues()) {
-			expect(() => isJinjaComparison(value)).not.toThrow()
-		}
-	})
-
+describe('isUnsharedFloat32Array and forward guards', () => {
 	it('recognizes a Float32Array over an ArrayBuffer of its own, and refuses one over shared memory or another array', () => {
 		expect(isUnsharedFloat32Array(new Float32Array(4))).toBe(true)
 		expect(isUnsharedFloat32Array(new Float32Array(new ArrayBuffer(16), 4, 2))).toBe(true)

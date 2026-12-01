@@ -277,44 +277,11 @@ import {
 	digestBytes,
 	computeMemoryLayout,
 	Kernel,
+	buildChatMessages,
 	computeMemoryLength,
 	computeRotaryTable,
 	computeSharedPrefix,
 	computeSignature,
-	addJinjaValues,
-	applyJinjaFilter,
-	applyJinjaTest,
-	bindJinjaName,
-	buildJinjaError,
-	buildJinjaMessages,
-	buildJinjaRefusal,
-	checkJinjaClose,
-	checkJinjaDepth,
-	checkJinjaLoopMember,
-	checkJinjaTarget,
-	checkJinjaToken,
-	collectJinjaItems,
-	compareJinjaValues,
-	decodeJinjaNumber,
-	decodeJinjaString,
-	findJinjaName,
-	JINJA_DEPTH_LIMIT,
-	JINJA_SPACE,
-	locateJinjaOffset,
-	matchesJinjaEqual,
-	matchesJinjaMember,
-	matchesJinjaToken,
-	matchesJinjaTruth,
-	normalizeJinjaSource,
-	readJinjaMember,
-	readJinjaToken,
-	renderJinjaNumber,
-	renderJinjaToken,
-	renderJinjaType,
-	renderJinjaValue,
-	scanJinjaTag,
-	scanJinjaTokens,
-	trimJinjaText,
 	buildCompletion,
 	checkGeneration,
 	computeStopHoldback,
@@ -584,7 +551,6 @@ import {
 	CHAT_TEMPLATE_MESSAGES,
 	createBackboneOptions,
 	createInertHost,
-	JINJA_TRIMS,
 	buildProviderChatBase,
 	GENERATION_CHAT_PROMPT,
 	loadThreadRecorder,
@@ -6903,535 +6869,9 @@ describe('head file helpers', () => {
 	})
 })
 
-describe('Jinja scanning', () => {
-	it('normalizes line breaks and drops one final break, as Jinja reads a source', () => {
-		expect(normalizeJinjaSource('a\r\nb\rc\nd')).toBe('a\nb\nc\nd')
-		expect(normalizeJinjaSource('Hi\r\n\r\n')).toBe('Hi\n')
-		expect(normalizeJinjaSource('Hi\n')).toBe('Hi')
-		expect(normalizeJinjaSource('\n')).toBe('')
-		expect(normalizeJinjaSource('')).toBe('')
-	})
-
-	it('trims text by the tags on either side, as trim_blocks, lstrip_blocks, and the markers do', () => {
-		expect(
-			JINJA_TRIMS.map(([text, closer, opener]) => trimJinjaText(text, closer, opener)),
-		).toStrictEqual(JINJA_TRIMS.map(([, , , expected]) => expected))
-	})
-
-	it("reads Python's whitespace, which differs from JavaScript's", () => {
-		const space = new RegExp(`^${JINJA_SPACE}$`, 'u')
-		expect(['\u001c', '\u001f', '\u0085', '\u{3000}', '\t'].every((text) => space.test(text))).toBe(
-			true,
-		)
-		expect(['\u{feff}', '\u{200b}', 'a'].some((text) => space.test(text))).toBe(false)
-	})
-
-	it('locates an offset by line and column', () => {
-		expect(locateJinjaOffset([0, 4], 5)).toStrictEqual([2, 2])
-		expect(locateJinjaOffset([0], 0)).toStrictEqual([1, 1])
-		expect(locateJinjaOffset([0, 3, 7], 3)).toStrictEqual([2, 1])
-		expect(locateJinjaOffset([0, 3, 7], 2)).toStrictEqual([1, 3])
-	})
-
-	it("scans a tag's tokens in the order Jinja's lexer tries its rules", () => {
-		expect(
-			scanJinjaTag(' loop.first ', 2, [0]).map((token) => [token.text, token.column]),
-		).toStrictEqual([
-			['loop', 4],
-			['.', 8],
-			['first', 9],
-		])
-		expect(
-			scanJinjaTag("1_000 2.5e-3 0x1F x 'y' // == ~ @", 0, [0]).map((token) => token.token),
-		).toStrictEqual([
-			'integer',
-			'float',
-			'integer',
-			'name',
-			'string',
-			'operator',
-			'operator',
-			'operator',
-			'fault',
-		])
-		expect(scanJinjaTag('x.1.5', 0, [0]).map((token) => token.token)).toStrictEqual([
-			'name',
-			'operator',
-			'integer',
-			'operator',
-			'integer',
-		])
-	})
-
-	it('scans a source into text, delimiters, tokens, and an end', () => {
-		expect(scanJinjaTokens('Hi {{ name }}').map((token) => token.token)).toStrictEqual([
-			'text',
-			'variable',
-			'name',
-			'close',
-			'end',
-		])
-		expect(scanJinjaTokens('A{# a note #}B').map((token) => token.text)).toStrictEqual([
-			'A',
-			'B',
-			'',
-		])
-		expect(
-			scanJinjaTokens('a\n{{ b -}}').map((token) => [token.token, token.line, token.column]),
-		).toStrictEqual([
-			['text', 1, 1],
-			['variable', 2, 1],
-			['name', 2, 4],
-			['close', 2, 6],
-			['end', 2, 9],
-		])
-		expect(scanJinjaTokens("{{ '}}' }}").map((token) => token.text)).toStrictEqual([
-			'{{',
-			"'}}'",
-			'}}',
-			'',
-		])
-	})
-
-	it('scans a tag that never closes into a fault, and reads nothing after it', () => {
-		const tokens = scanJinjaTokens('A {% if x\n{{ y }}')
-		expect(tokens.map((token) => [token.token, token.line, token.column])).toStrictEqual([
-			['text', 1, 1],
-			['fault', 1, 3],
-			['end', 2, 8],
-		])
-		expect(scanJinjaTokens('{# note').map((token) => token.text)[0]).toBe(
-			'opens a comment that never closes',
-		)
-	})
-})
-
-describe('Jinja compile helpers', () => {
-	const token = { token: 'name', text: 'x', line: 2, column: 5 } as const
-
-	it('builds a FORMAT error located at a token', () => {
-		const error = buildJinjaError(token, 'uses x', { feature: 'x' })
-		expect([error.code, error.message, error.context]).toStrictEqual([
-			'FORMAT',
-			'At line 2, column 5, the chat template uses x.',
-			{ feature: 'x', line: 2, column: 5 },
-		])
-	})
-
-	it('builds an ARGUMENT refusal for a render', () => {
-		const error = buildJinjaRefusal('adds a string to an integer', { feature: 'addition' })
-		expect([error.code, error.message, error.context]).toStrictEqual([
-			'ARGUMENT',
-			'The chat template adds a string to an integer.',
-			{ feature: 'addition' },
-		])
-		expect(buildJinjaRefusal('raised').context).toBeUndefined()
-	})
-
-	it('names a token for a diagnostic', () => {
-		const [text, end] = scanJinjaTokens('Hi')
-		expect(
-			[text, end].map((each) => (each === undefined ? '' : renderJinjaToken(each))),
-		).toStrictEqual(['template text', 'the end of the template'])
-		expect(renderJinjaToken({ token: 'operator', text: ')', line: 1, column: 9 })).toBe('")"')
-	})
-
-	it('matches a token by its form and, when given, its text', () => {
-		expect(matchesJinjaToken(token, 'name')).toBe(true)
-		expect(matchesJinjaToken(token, 'name', 'x')).toBe(true)
-		expect(matchesJinjaToken(token, 'name', 'y')).toBe(false)
-		expect(matchesJinjaToken(token, 'string', 'x')).toBe(false)
-	})
-
-	it('reads a token, the last past the end, and throws a fault', () => {
-		const tokens = scanJinjaTokens('{{ x }}')
-		expect(readJinjaToken(tokens, 1).text).toBe('x')
-		expect(readJinjaToken(tokens, 99).token).toBe('end')
-		const fault = captureError(() => readJinjaToken(scanJinjaTokens('{{ @ }}'), 1))
-		expect(fault).toMatchObject({ code: 'FORMAT', context: { line: 1, column: 4 } })
-		expect(captureError(() => readJinjaToken([], 0))).toMatchObject({ code: 'ARGUMENT' })
-	})
-
-	it('checks a token and names what it found', () => {
-		const tokens = scanJinjaTokens('{{ x ] }}')
-		expect(() => checkJinjaToken(tokens, 3, 'close')).not.toThrow()
-		expect(captureError(() => checkJinjaToken(tokens, 2, 'close'))).toMatchObject({
-			code: 'FORMAT',
-			message: 'At line 1, column 6, the chat template expects the tag to close and finds "]".',
-		})
-		expect(captureError(() => checkJinjaToken(tokens, 1, 'operator', ')'))).toMatchObject({
-			message: 'At line 1, column 4, the chat template expects ")" and finds "x".',
-		})
-	})
-
-	it("closes a tag's header, with a colon where Jinja admits one", () => {
-		const tokens = scanJinjaTokens('{% else: %}')
-		expect(checkJinjaClose(tokens, 2, true)).toBe(4)
-		expect(captureError(() => checkJinjaClose(tokens, 2, false))).toMatchObject({ code: 'FORMAT' })
-		expect(
-			captureError(() => checkJinjaClose(scanJinjaTokens('{{ 1, 2 }}'), 2, false)),
-		).toMatchObject({ code: 'FORMAT', context: { feature: 'tuple' } })
-	})
-
-	it('refuses a depth past JINJA_DEPTH_LIMIT', () => {
-		expect(() => checkJinjaDepth(JINJA_DEPTH_LIMIT, token)).not.toThrow()
-		expect(captureError(() => checkJinjaDepth(JINJA_DEPTH_LIMIT + 1, token))).toMatchObject({
-			code: 'FORMAT',
-			context: { limit: JINJA_DEPTH_LIMIT, line: 2, column: 5 },
-		})
-	})
-
-	it('refuses a target that is not a name, a constant, or a function', () => {
-		expect(() => checkJinjaTarget(token)).not.toThrow()
-		const constant = captureError(() => checkJinjaTarget({ ...token, text: 'None' }))
-		expect(constant).toMatchObject({ code: 'FORMAT' })
-		expect(isLearnError(constant) && constant.context?.feature).toBeUndefined()
-		expect(captureError(() => checkJinjaTarget({ ...token, text: 'range' }))).toMatchObject({
-			code: 'FORMAT',
-			context: { feature: 'range' },
-		})
-		expect(captureError(() => checkJinjaTarget({ ...token, token: 'string' }))).toMatchObject({
-			code: 'FORMAT',
-		})
-	})
-
-	it("refuses a member of Jinja's loop value the subset leaves out", () => {
-		const loop = { expression: 'name', name: 'loop' } as const
-		expect(
-			captureError(() =>
-				checkJinjaLoopMember(loop, { expression: 'literal', value: 'revindex' }, token),
-			),
-		).toMatchObject({ code: 'FORMAT', context: { feature: 'loop.revindex' } })
-		expect(() =>
-			checkJinjaLoopMember(loop, { expression: 'literal', value: 'index' }, token),
-		).not.toThrow()
-		expect(() =>
-			checkJinjaLoopMember(
-				{ expression: 'name', name: 'other' },
-				{ expression: 'literal', value: 'revindex' },
-				token,
-			),
-		).not.toThrow()
-		expect(() =>
-			checkJinjaLoopMember(loop, { expression: 'name', name: 'revindex' }, token),
-		).not.toThrow()
-	})
-
-	it("decodes a string literal through Python's unicode-escape rules", () => {
-		const cases: ReadonlyArray<readonly [literal: string, value: string]> = [
-			[String.raw`'a\tb\nc'`, 'a\tb\nc'],
-			[String.raw`"\'\"\\"`, `'"\\`],
-			[String.raw`'\a\b\f\v\r'`, '\x07\b\f\v\r'],
-			[String.raw`'\x41é\U0001F600'`, 'Aé😀'],
-			[String.raw`'\101\0\7777'`, 'A\0ǿ7'],
-			[String.raw`'\ud83d'`, '\ud83d'],
-			[String.raw`'\q\8'`, '\\q\\8'],
-			["'a\\\nb'", 'ab'],
-			[String.raw`'\é\😀'`, '\\xe9\\U0001f600'],
-			["'é😀'", 'é😀'],
-		]
-		expect(
-			cases.map(([literal]) =>
-				decodeJinjaString({ token: 'string', text: literal, line: 1, column: 4 }),
-			),
-		).toStrictEqual(cases.map(([, value]) => value))
-	})
-
-	it('refuses a truncated escape, a code point past U+10FFFF, and a named escape', () => {
-		for (const literal of [
-			String.raw`'\x4'`,
-			String.raw`'\u12'`,
-			String.raw`'\U0011'`,
-			String.raw`'\N'`,
-		]) {
-			const error = captureError(() =>
-				decodeJinjaString({ token: 'string', text: literal, line: 1, column: 4 }),
-			)
-			expect(isLearnError(error) && [literal, error.code, error.context?.feature]).toStrictEqual([
-				literal,
-				'FORMAT',
-				undefined,
-			])
-		}
-		expect(
-			captureError(() =>
-				decodeJinjaString({ token: 'string', text: String.raw`'\U00110000'`, line: 1, column: 4 }),
-			),
-		).toMatchObject({ code: 'FORMAT' })
-		expect(
-			captureError(() =>
-				decodeJinjaString({ token: 'string', text: String.raw`'\N{EM DASH}'`, line: 1, column: 4 }),
-			),
-		).toMatchObject({ code: 'FORMAT', context: { feature: 'named escape' } })
-	})
-
-	it('decodes integers by their prefix and floats with their exponent', () => {
-		const cases: ReadonlyArray<readonly [form: 'integer' | 'float', text: string, value: number]> =
-			[
-				['integer', '0x1F', 31],
-				['integer', '0o17', 15],
-				['integer', '0B101', 5],
-				['integer', '1_000', 1000],
-				['integer', '000', 0],
-				['float', '2.5e-3', 0.0025],
-				['float', '1_0.5', 10.5],
-				['float', '1e400', Infinity],
-			]
-		for (const [form, text, value] of cases) {
-			expect(decodeJinjaNumber({ token: form, text, line: 1, column: 4 })).toBe(value)
-		}
-		expect(
-			captureError(() =>
-				decodeJinjaNumber({ token: 'integer', text: '9007199254740992', line: 1, column: 4 }),
-			),
-		).toMatchObject({ code: 'FORMAT', context: { feature: 'big integer' } })
-		for (const text of ['1.0', '1e3', '1e-400']) {
-			expect(
-				captureError(() => decodeJinjaNumber({ token: 'float', text, line: 1, column: 4 })),
-			).toMatchObject({ code: 'FORMAT', context: { feature: 'whole float' } })
-		}
-	})
-})
-
-describe('Jinja values', () => {
-	const loop = { index0: 1, length: 3 }
-	const message = new Map([
-		['role', 'user'],
-		['content', 'Hi'],
-	])
-
-	it('names the Python type a value stands for', () => {
-		expect(
-			[undefined, null, true, 1, 1.5, 'x', [], message, loop].map((value) =>
-				renderJinjaType(value),
-			),
-		).toStrictEqual([
-			'an undefined value',
-			'none',
-			'a boolean',
-			'an integer',
-			'a float',
-			'a string',
-			'a list',
-			'a mapping',
-			'a loop',
-		])
-	})
-
-	it("prints a number as Python's str does", () => {
-		const cases: ReadonlyArray<readonly [value: number, text: string]> = [
-			[42, '42'],
-			[0.5, '0.5'],
-			[1e-5, '1e-05'],
-			[1.5e-7, '1.5e-07'],
-			[2.5e-10, '2.5e-10'],
-			[1e-300, '1e-300'],
-			[0.0001, '0.0001'],
-			[0.00012, '0.00012'],
-			[123.456, '123.456'],
-			[4500000000000000.5, '4500000000000000.5'],
-			[0.1 + 0.2, '0.30000000000000004'],
-			[Infinity, 'inf'],
-			[-Infinity, '-inf'],
-			[Number.NaN, 'nan'],
-		]
-		expect(cases.map(([value]) => renderJinjaNumber(value))).toStrictEqual(
-			cases.map(([, text]) => text),
-		)
-	})
-
-	it('prints a value as Jinja prints it, and refuses a repr', () => {
-		expect(
-			[undefined, null, true, false, 'x', 1.5].map((value) => renderJinjaValue(value)),
-		).toStrictEqual(['', 'None', 'True', 'False', 'x', '1.5'])
-		for (const value of [[], message, loop]) {
-			expect(captureError(() => renderJinjaValue(value))).toMatchObject({
-				code: 'ARGUMENT',
-				context: { feature: 'repr' },
-			})
-		}
-	})
-
-	it("reads a value's truth as Python's bool does", () => {
-		expect(
-			[undefined, null, false, 0, '', [], new Map()].some((value) => matchesJinjaTruth(value)),
-		).toBe(false)
-		expect([true, 1, 0.5, 'x', [0], message, loop].every((value) => matchesJinjaTruth(value))).toBe(
-			true,
-		)
-	})
-
-	it("compares values for equality as Python's == does", () => {
-		expect(matchesJinjaEqual(true, 1)).toBe(true)
-		expect(matchesJinjaEqual(1, '1')).toBe(false)
-		expect(matchesJinjaEqual(undefined, undefined)).toBe(true)
-		expect(matchesJinjaEqual(undefined, null)).toBe(false)
-		expect(matchesJinjaEqual(['a', 1], ['a', true])).toBe(true)
-		expect(matchesJinjaEqual(['a'], ['a', 'b'])).toBe(false)
-		expect(
-			matchesJinjaEqual(
-				message,
-				new Map([
-					['content', 'Hi'],
-					['role', 'user'],
-				]),
-			),
-		).toBe(true)
-		expect(matchesJinjaEqual(message, new Map([['role', 'user']]))).toBe(false)
-		expect(matchesJinjaEqual(loop, { index0: 1, length: 3 })).toBe(false)
-		expect(matchesJinjaEqual(loop, loop)).toBe(true)
-	})
-
-	it('orders strings by code point, as Python does, and refuses a mixed pair', () => {
-		const last = '\u{ffff}'
-		expect(compareJinjaValues(last, '\u{10000}')).toBeLessThan(0)
-		expect(last < '\u{10000}').toBe(false)
-		expect(compareJinjaValues('ab', 'a')).toBeGreaterThan(0)
-		expect(compareJinjaValues('a', 'ab')).toBeLessThan(0)
-		expect(compareJinjaValues('a', 'a')).toBe(0)
-		expect(compareJinjaValues(true, 0)).toBeGreaterThan(0)
-		expect(compareJinjaValues(1.5, Infinity)).toBeLessThan(0)
-		for (const [left, right] of [
-			['a', 1],
-			[undefined, 1],
-			[null, null],
-			[[1], [2]],
-		] as const) {
-			expect(captureError(() => compareJinjaValues(left, right))).toMatchObject({
-				code: 'ARGUMENT',
-				context: { feature: 'ordering' },
-			})
-		}
-	})
-
-	it("looks for a value in a container as Python's in does", () => {
-		expect(matchesJinjaMember('ell', 'hello')).toBe(true)
-		expect(matchesJinjaMember('', 'abc')).toBe(true)
-		expect(matchesJinjaMember('\ud83d', '😀')).toBe(false)
-		expect('😀'.includes('\ud83d')).toBe(true)
-		expect(matchesJinjaMember('\ud83d', 'a\ud83db')).toBe(true)
-		expect(matchesJinjaMember(1, [true, 'x'])).toBe(true)
-		expect(matchesJinjaMember('role', message)).toBe(true)
-		expect(matchesJinjaMember(1, message)).toBe(false)
-		expect(matchesJinjaMember('x', undefined)).toBe(false)
-		for (const [value, container] of [
-			[1, 'abc'],
-			['x', null],
-			['x', 3],
-			['x', loop],
-			[[], message],
-		] as const) {
-			expect(captureError(() => matchesJinjaMember(value, container))).toMatchObject({
-				code: 'ARGUMENT',
-				context: { feature: 'membership' },
-			})
-		}
-	})
-
-	it("adds values as Python's + does for the types the subset admits", () => {
-		expect(addJinjaValues('<|im_start|>', 'user')).toBe('<|im_start|>user')
-		expect(addJinjaValues(2, 3)).toBe(5)
-		expect(addJinjaValues(1, 1.5)).toBe(2.5)
-		expect(addJinjaValues(Infinity, 1)).toBe(Infinity)
-		const refusals: ReadonlyArray<readonly [left: unknown, right: unknown, feature: string]> = [
-			[Number.MAX_SAFE_INTEGER, 1, 'big integer'],
-			[0.5, 0.5, 'whole float'],
-			['a', 1, 'addition'],
-			[true, 1, 'addition'],
-			[undefined, 'a', 'addition'],
-			[[1], [2], 'addition'],
-		]
-		for (const [left, right, feature] of refusals) {
-			expect(
-				captureError(() => Reflect.apply(addJinjaValues, undefined, [left, right])),
-			).toMatchObject({ code: 'ARGUMENT', context: { feature } })
-		}
-	})
-
-	it('reads members as Hugging Face sandboxed Jinja does', () => {
-		expect(readJinjaMember(message, 'role')).toBe('user')
-		expect(readJinjaMember(message, 'name')).toBeUndefined()
-		expect(readJinjaMember(message, 0)).toBeUndefined()
-		expect(readJinjaMember(['a', 'b'], 1)).toBe('b')
-		expect(readJinjaMember(['a', 'b'], true)).toBe('b')
-		expect(readJinjaMember(['a', 'b'], -1)).toBe('b')
-		expect(readJinjaMember(['a', 'b'], 5)).toBeUndefined()
-		expect(readJinjaMember(['a', 'b'], 1.5)).toBeUndefined()
-		expect(readJinjaMember(['a', 'b'], 'x')).toBeUndefined()
-		expect(readJinjaMember('a😀b', 1)).toBe('😀')
-		expect(readJinjaMember(null, 'x')).toBeUndefined()
-		expect(readJinjaMember(3, 0)).toBeUndefined()
-		expect(
-			['index', 'index0', 'first', 'last', 'length', 'other', 0].map((key) =>
-				readJinjaMember(loop, key),
-			),
-		).toStrictEqual([2, 1, false, false, 3, undefined, undefined])
-		expect(readJinjaMember({ index0: 2, length: 3 }, 'last')).toBe(true)
-		const refusals: ReadonlyArray<readonly [object: unknown, key: unknown, feature: string]> = [
-			[undefined, 'content', 'undefined'],
-			[message, '__class__', 'private'],
-			[message, 'items', 'method'],
-			[['a'], 'append', 'method'],
-			['x', 'upper', 'method'],
-			[3, 'real', 'attribute'],
-			[true, 'real', 'attribute'],
-			[loop, 'revindex', 'loop.revindex'],
-		]
-		for (const [object, key, feature] of refusals) {
-			expect(
-				captureError(() => Reflect.apply(readJinjaMember, undefined, [object, key])),
-			).toMatchObject({ code: 'ARGUMENT', context: { feature } })
-		}
-	})
-
-	it('collects the items a for loop iterates', () => {
-		expect(collectJinjaItems(['a', 'b'])).toStrictEqual(['a', 'b'])
-		expect(collectJinjaItems('a😀')).toStrictEqual(['a', '😀'])
-		expect(collectJinjaItems(message)).toStrictEqual(['role', 'content'])
-		expect(collectJinjaItems(undefined)).toStrictEqual([])
-		for (const value of [null, 3, true, loop]) {
-			expect(captureError(() => collectJinjaItems(value))).toMatchObject({
-				code: 'ARGUMENT',
-				context: { feature: 'iteration' },
-			})
-		}
-	})
-
-	it('applies trim and length, and refuses any other filter', () => {
-		expect(applyJinjaFilter('trim', '\u001c\u0085 Hi \t\n')).toBe('Hi')
-		expect(applyJinjaFilter('trim', '\u{feff}Hi')).toBe('\u{feff}Hi')
-		expect(applyJinjaFilter('trim', 1.5)).toBe('1.5')
-		expect(applyJinjaFilter('trim', undefined)).toBe('')
-		expect(
-			['héllo😀', ['a', 'b'], message, undefined].map((value) => applyJinjaFilter('length', value)),
-		).toStrictEqual([6, 2, 2, 0])
-		expect(captureError(() => applyJinjaFilter('length', 3))).toMatchObject({
-			code: 'ARGUMENT',
-			context: { feature: 'length' },
-		})
-		expect(captureError(() => applyJinjaFilter('tojson', message))).toMatchObject({
-			code: 'ARGUMENT',
-			context: { feature: 'tojson' },
-		})
-	})
-
-	it('applies defined, none, and string, and refuses any other test', () => {
-		expect([
-			applyJinjaTest('defined', undefined),
-			applyJinjaTest('defined', null),
-			applyJinjaTest('none', null),
-			applyJinjaTest('none', undefined),
-			applyJinjaTest('string', 'x'),
-			applyJinjaTest('string', 1),
-		]).toStrictEqual([false, true, true, false, true, false])
-		expect(captureError(() => applyJinjaTest('mapping', message))).toMatchObject({
-			code: 'ARGUMENT',
-			context: { feature: 'mapping' },
-		})
-	})
-
-	it("builds the template's messages from a conversation's roles and contents", () => {
-		expect(buildJinjaMessages(CHAT_TEMPLATE_MESSAGES)).toStrictEqual([
+describe('buildChatMessages', () => {
+	it('builds mapped message records with role and content', () => {
+		expect(buildChatMessages(CHAT_TEMPLATE_MESSAGES)).toStrictEqual([
 			new Map([
 				['role', 'user'],
 				['content', 'Hi'],
@@ -7445,27 +6885,149 @@ describe('Jinja values', () => {
 				['content', 'Bye'],
 			]),
 		])
-		expect(
-			captureError(() => Reflect.apply(buildJinjaMessages, undefined, [[{ role: 'user' }]])),
-		).toMatchObject({ code: 'ARGUMENT', context: { index: 0 } })
-		expect(captureError(() => Reflect.apply(buildJinjaMessages, undefined, ['Hi']))).toMatchObject({
-			code: 'ARGUMENT',
-		})
 	})
 
-	it('binds a name in the innermost frame and finds it from the inside out', () => {
-		const outer = new Map([['x', 'outer']])
-		const frames = [outer, new Map([['y', 'inner']])]
-		const bound = bindJinjaName(frames, 'x', 'inner')
-		expect([findJinjaName(bound, 'x'), findJinjaName(frames, 'x')]).toStrictEqual([
-			'inner',
-			'outer',
+	it('projects images, multimodal content parts, thinking, tool calls, and tool call ids', () => {
+		const projected = buildChatMessages([
+			{ id: 'm1', role: 'user', content: 'Describe', images: ['img-1'], thinking: '' },
+			{ id: 'm2', role: 'user', content: 'Only text', images: [] },
+			{
+				id: 'm3',
+				role: 'assistant',
+				content: '',
+				thinking: 'Checking weather',
+				calls: [{ id: 'c1', name: 'weather', arguments: { city: 'Boston' } }],
+			},
+			{ id: 'm4', role: 'tool', content: '{"temp":20}', call: 'c1' },
+			{
+				id: 'm5',
+				role: 'user',
+				content: 'Mixed',
+				images: ['a', 'b'],
+			},
 		])
-		expect(findJinjaName(bound.slice(0, 1), 'x')).toBe('outer')
-		expect(findJinjaName(bindJinjaName(frames, 'x', undefined), 'x')).toBeUndefined()
-		expect(findJinjaName(frames, 'missing')).toBeUndefined()
-		expect(findJinjaName(bindJinjaName([], 'turn', 2), 'turn')).toBe(2)
-		expect(outer.get('x')).toBe('outer')
+		expect(projected).toStrictEqual([
+			new Map<string, unknown>([
+				['role', 'user'],
+				[
+					'content',
+					[
+						new Map([
+							['type', 'image'],
+							['image', 'img-1'],
+						]),
+						new Map([
+							['type', 'text'],
+							['text', 'Describe'],
+						]),
+					],
+				],
+				['reasoning_content', ''],
+			]),
+			new Map([
+				['role', 'user'],
+				['content', 'Only text'],
+			]),
+			new Map<string, unknown>([
+				['role', 'assistant'],
+				['content', ''],
+				['reasoning_content', 'Checking weather'],
+				[
+					'tool_calls',
+					[
+						new Map<string, unknown>([
+							['id', 'c1'],
+							['type', 'function'],
+							[
+								'function',
+								new Map<string, unknown>([
+									['name', 'weather'],
+									['arguments', new Map([['city', 'Boston']])],
+								]),
+							],
+						]),
+					],
+				],
+			]),
+			new Map([
+				['role', 'tool'],
+				['content', '{"temp":20}'],
+				['tool_call_id', 'c1'],
+			]),
+			new Map<string, unknown>([
+				['role', 'user'],
+				[
+					'content',
+					[
+						new Map([
+							['type', 'image'],
+							['image', 'a'],
+						]),
+						new Map([
+							['type', 'image'],
+							['image', 'b'],
+						]),
+						new Map([
+							['type', 'text'],
+							['text', 'Mixed'],
+						]),
+					],
+				],
+			]),
+		])
+	})
+
+	it('projects array content parts into normalized mappings', () => {
+		const mixed = [
+			{
+				id: 'm1',
+				role: 'user',
+				content: [
+					{ type: 'image_url', image_url: { url: 'x' } },
+					{ type: 'text', text: 'See' },
+				],
+			},
+		]
+		expect(Reflect.apply(buildChatMessages, undefined, [mixed])).toStrictEqual([
+			new Map<string, unknown>([
+				['role', 'user'],
+				[
+					'content',
+					[
+						new Map<string, unknown>([
+							['type', 'image_url'],
+							['image_url', new Map([['url', 'x']])],
+						]),
+						new Map<string, unknown>([
+							['type', 'text'],
+							['text', 'See'],
+						]),
+					],
+				],
+			]),
+		])
+	})
+
+	it('refuses non-array conversations and malformed message entries by index', () => {
+		expect(captureError(() => Reflect.apply(buildChatMessages, undefined, ['Hi']))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		for (const bad of [
+			null,
+			{ role: 'user' },
+			{ role: 1, content: 'x' },
+			{ role: 'user', content: 'x', images: [1] },
+			{ role: 'user', content: [{ type: 'text' }], images: ['img'] },
+			{ role: 'user', content: [123] },
+			{ role: 'assistant', content: 'x', thinking: 7 },
+			{ role: 'assistant', content: 'x', calls: 'bad' },
+			{ role: 'assistant', content: 'x', calls: [{ name: 'f', arguments: 'bad' }] },
+			{ role: 'tool', content: 'x', call: 9 },
+		]) {
+			expect(
+				captureError(() => Reflect.apply(buildChatMessages, undefined, [[bad]])),
+			).toMatchObject({ code: 'ARGUMENT', context: { index: 0 } })
+		}
 	})
 })
 

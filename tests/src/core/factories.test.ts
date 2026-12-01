@@ -838,10 +838,10 @@ describe('createChatTemplate', () => {
 	})
 
 	it('refuses as the constructor does', () => {
-		const format = captureError(() => createChatTemplate({ source: '{{ x | tojson }}' }))
+		const format = captureError(() => createChatTemplate({ source: '{{ x | upper }}' }))
 		expect(isLearnError(format) && [format.code, format.context?.feature]).toStrictEqual([
 			'FORMAT',
-			'tojson',
+			'upper',
 		])
 		const argument = captureError(() => Reflect.apply(createChatTemplate, undefined, ['{{ x }}']))
 		expect(isLearnError(argument) && argument.code).toBe('ARGUMENT')

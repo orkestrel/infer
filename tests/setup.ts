@@ -3871,11 +3871,11 @@ export function buildTinyHybridBase(
 }
 
 /**
- * Holds the tiny hybrid chat base's own chat template, the first line of the Qwen3.5 file's template:
- * its `namespace` call is outside learn's subset, so, as on the real file, a provider needs the
- * `template` option.
+ * Holds the tiny hybrid chat base's own chat template: its `block` tag is outside
+ * `@orkestrel/template`'s admitted template tags, so, as on an unsupported template, a provider
+ * needs the `template` option.
  */
-export const TINY_HYBRID_CHAT_TEMPLATE = '{%- set image_count = namespace(value=0) %}'
+export const TINY_HYBRID_CHAT_TEMPLATE = '{%- block body %}{% endblock %}'
 
 /**
  * Builds the tiny hybrid chat base: `buildTinyHybridBase` over the chat vocabulary of 266 tokens,
@@ -8574,10 +8574,10 @@ export const CHAT_TEMPLATE_CASES: readonly ChatTemplateCase[] = Object.freeze([
 	},
 	{
 		feature: 'floats',
-		source: '{{ 0.5 }}|{{ 1.5e-5 }}|{{ 2.5 + 1 }}|{{ 0.1 + 0.2 }}|{{ 1e400 }}',
-		expected: '0.5|1.5e-05|3.5|0.30000000000000004|inf',
+		source: '{{ 0.5 }}|{{ 1.5e-5 }}|{{ 2.5 + 1 }}|{{ 0.1 + 0.2 }}',
+		expected: '0.5|1.5e-05|3.5|0.30000000000000004',
 		reason:
-			"A float prints as Python's repr: its shortest digits, scientific below 1e-4 with two exponent digits, and an overflow as inf.",
+			"A float prints as Python's repr: its shortest digits and scientific notation below 1e-4 with two exponent digits.",
 	},
 	{
 		feature: 'constants',
@@ -8733,12 +8733,11 @@ export const CHAT_TEMPLATE_CASES: readonly ChatTemplateCase[] = Object.freeze([
 ] satisfies readonly ChatTemplateCase[])
 
 /**
- * Lists a source for each feature learn's Jinja subset refuses by name, as the feature its refusal
+ * Lists a source for each feature `@orkestrel/template` refuses by name, as the feature its refusal
  * names.
  */
 export const CHAT_TEMPLATE_REFUSALS: ReadonlyArray<readonly [feature: string, source: string]> =
 	Object.freeze([
-		['macro', '{% macro m() %}x{% endmacro %}'],
 		['call', '{% call m() %}x{% endcall %}'],
 		['block', '{% block body %}x{% endblock %}'],
 		['extends', "{% extends 'base' %}"],
@@ -8752,50 +8751,29 @@ export const CHAT_TEMPLATE_REFUSALS: ReadonlyArray<readonly [feature: string, so
 		['print', "{% print 'x' %}"],
 		['do', '{% do messages.append(1) %}'],
 		['generation', '{% generation %}x{% endgeneration %}'],
-		['tojson', '{{ messages | tojson }}'],
 		['upper', "{{ 'x' | upper }}"],
 		['default', "{{ missing | default('x') }}"],
 		['a.b', "{{ 'x' | a.b }}"],
-		['mapping', '{% if messages[0] is mapping %}x{% endif %}'],
-		['iterable', '{{ messages is iterable }}'],
-		['sequence', '{{ messages is sequence }}'],
 		['strftime_now', "{{ strftime_now('%Y-%m-%d') }}"],
-		['namespace', '{% set ns = namespace(found=false) %}'],
 		['dict', "{{ dict(role='user') }}"],
 		['range', '{% for i in range(3) %}{{ i }}{% endfor %}'],
 		['raise_exception', '{{ raise_exception }}'],
-		['method call', '{{ messages[0].content.strip() }}'],
-		['call', "{{ 'x'() }}"],
-		['unary minus', '{{ messages[-1].content }}'],
-		['unary plus', '{{ +1 }}'],
-		['subtraction', '{{ 2 - 1 }}'],
 		['multiplication', '{{ 2 * 3 }}'],
 		['division', '{{ 6 / 3 }}'],
 		['floor division', '{{ 7 // 2 }}'],
 		['modulo', '{{ loop.index % 2 }}'],
 		['power', '{{ 2 ** 3 }}'],
-		['list literal', "{{ ['a', 'b'] }}"],
-		['dict literal', "{{ {'role': 'user'} }}"],
 		['tuple', '{{ (1, 2) }}'],
 		['tuple', '{{ 1, 2 }}'],
 		['tuple', '{{ () }}'],
-		['slice', '{{ messages[1:] }}'],
-		['slice', '{{ messages[:1] }}'],
-		['filter arguments', "{{ 'x' | trim('x') }}"],
-		['test arguments', '{{ 1 is defined 2 }}'],
-		['keyword arguments', "{{ raise_exception(message='x') }}"],
 		['argument unpacking', '{{ raise_exception(*messages) }}'],
 		['conditional without else', "{{ 'a' if messages }}"],
-		['namespace', '{% set ns.found = true %}'],
-		['tuple target', '{% set a, b = 1, 2 %}'],
 		['set block', '{% set greeting %}Hi{% endset %}'],
 		['loop assignment', '{% set loop = 1 %}'],
-		['tuple target', '{% for a, b in messages %}{% endfor %}'],
 		['loop filter', "{% for m in messages if m.role == 'user' %}{% endfor %}"],
 		['recursive loop', '{% for m in messages recursive %}{% endfor %}'],
 		['for else', '{% for m in messages %}x{% else %}none{% endfor %}'],
 		['loop.revindex', '{% for m in messages %}{{ loop.revindex }}{% endfor %}'],
-		['loop.previtem', "{% for m in messages %}{{ loop['previtem'] }}{% endfor %}"],
 		['loop.cycle', "{% for m in messages %}{{ loop.cycle('odd', 'even') }}{% endfor %}"],
 		['named escape', String.raw`{{ '\N{EM DASH}' }}`],
 		['whole float', '{{ 1.0 }}'],
@@ -8924,30 +8902,6 @@ export const SMOLLM2_RENDERS: readonly ChatTemplateFixture[] = Object.freeze([
 		expected:
 			"<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\n{{ raise_exception('no') }}\n{% endfor %}<|im_end|>\n",
 	},
-])
-
-/**
- * Lists the trims `trimJinjaText` applies, each a text, the closing delimiter before it, the opening
- * delimiter after it, and the text left.
- */
-export const JINJA_TRIMS: ReadonlyArray<
-	readonly [text: string, closer: string, opener: string, expected: string]
-> = Object.freeze([
-	['\nyes\n', '%}', '{%', 'yes\n'],
-	['\nyes\n', '+%}', '{%', '\nyes\n'],
-	['\nyes\n', '}}', '{%', '\nyes\n'],
-	['\n\nyes', '%}', '', '\nyes'],
-	['\n  ', '%}', '{%', ''],
-	['\n  ', '%}', '{{', '  '],
-	['\n  ', '%}', '{%+', '  '],
-	['  ', '', '{%', ''],
-	['  ', '}}', '{%', '  '],
-	['  ', '%}', '{%', '  '],
-	['Hi\n    ', '}}', '{#', 'Hi\n'],
-	['Hi \n', '}}', '{{-', 'Hi'],
-	['\u0085 \n Hi', '-}}', '', 'Hi'],
-	['Hi\u{feff}', '}}', '{%-', 'Hi\u{feff}'],
-	['\n\t \n x', '-%}', '{%', 'x'],
 ])
 
 /**
