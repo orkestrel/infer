@@ -1,9 +1,12 @@
 import { captureError, requireValue } from '@orkestrel/test'
 import {
 	Adapter,
+	computeChannels,
+	computeDeltaProjection,
 	computeMemoryLayout,
 	copyDeltaState,
 	DeltaMixer,
+	readGGUFHeader,
 	restoreDeltaState,
 	ROUND_ROWS,
 } from '@src/core'
@@ -12,6 +15,7 @@ import {
 	buildAdapterPair,
 	buildTinyBase,
 	buildTinyHybridBase,
+	computeRelativeError,
 	createBackboneOptions,
 	createRoundOptions,
 	matchesBits,
@@ -199,5 +203,144 @@ describe('DeltaMixer', () => {
 		expect(
 			new Uint8Array(kept.context.memory.buffer).slice(layout.weights, kept.weights.length),
 		).toStrictEqual(weightsBefore)
+	})
+
+	it('matches unadapted forward and replay over merged F32 target weights for attn_qkv, attn_gate, ssm_beta, ssm_alpha, and ssm_out', async () => {
+		const base = buildTinyHybridBase(13, TINY_HYBRID_ARCHITECTURE.vocabulary, [], 'F32')
+		const adapter = new Adapter({
+			digest: 'c'.repeat(64),
+			family: 'qwen35',
+			alpha: 4,
+			pairs: [
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 1, 'attn_qkv', 2, 4, 11),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 1, 'attn_gate', 2, 4, 13),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 1, 'ssm_beta', 2, 4, 17),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 1, 'ssm_alpha', 2, 4, 19),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 1, 'ssm_out', 2, 4, 23),
+			],
+		}).scaled(0.5)
+		const merged = new Uint8Array(base)
+		const header = readGGUFHeader(merged)
+		for (const pair of adapter.pairs) {
+			const tensor = header.tensors.find((candidate) => candidate.name === pair.name)
+			if (tensor === undefined || tensor.format !== 'F32') {
+				throw new Error(`Expected F32 tensor ${pair.name}`)
+			}
+			const factor = adapter.scale * (pair.alpha / pair.rank)
+			const weights = new Float32Array(
+				merged.buffer,
+				header.offset + tensor.offset,
+				pair.rows * pair.columns,
+			)
+			for (let row = 0; row < pair.rows; row += 1) {
+				for (let column = 0; column < pair.columns; column += 1) {
+					let delta = 0
+					for (let inner = 0; inner < pair.rank; inner += 1) {
+						delta +=
+							(pair.up[row * pair.rank + inner] ?? 0) *
+							(pair.down[inner * pair.columns + column] ?? 0)
+					}
+					weights[row * pair.columns + column] =
+						(weights[row * pair.columns + column] ?? 0) + factor * delta
+				}
+			}
+		}
+		const kept = await createRoundOptions(base, TINY_HYBRID_LIMIT)
+		onTestFinished(() => kept.executor.destroy())
+		const mergedOptions = await createRoundOptions(merged, TINY_HYBRID_LIMIT)
+		onTestFinished(() => mergedOptions.executor.destroy())
+		const layout = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, TINY_HYBRID_LIMIT)
+		const cache = layout.blocks[1]
+		if (cache?.mixer !== 'delta') throw new Error('block 1 is a delta block')
+		const delta = requireValue(TINY_HYBRID_ARCHITECTURE.delta, 'the delta blocks')
+		const channels = computeChannels(delta)
+		const inner = delta.values * delta.head
+		const stride = computeDeltaProjection(delta)
+		const stateSize = cache.matrix + delta.values * delta.head * delta.head - cache.window
+		const residual = Float32Array.from(
+			{ length: 3 * TINY_HYBRID_ARCHITECTURE.dimension },
+			(_, index) => Math.sin(index + 1),
+		)
+
+		const keeper = new DeltaMixer(kept)
+		const mergedMixer = new DeltaMixer(mergedOptions)
+
+		keeper.clear(1)
+		new Float32Array(kept.context.memory.buffer).set(residual, layout.activations + layout.residual)
+		keeper.mix(1, 1, 0)
+		keeper.mix(1, 2, 1)
+		const baseOut = readRegion(
+			kept.context.memory,
+			layout.activations + layout.normed,
+			2 * TINY_HYBRID_ARCHITECTURE.dimension,
+		)
+		const baseProjected = readRegion(
+			kept.context.memory,
+			layout.activations + layout.projected,
+			stride,
+		)
+		const baseState = readRegion(kept.context.memory, cache.window, stateSize)
+
+		keeper.clear(1)
+		new Float32Array(kept.context.memory.buffer).set(residual, layout.activations + layout.residual)
+		keeper.mix(1, 1, 0, undefined, false, adapter)
+		const state = copyDeltaState(kept.context.memory, TINY_HYBRID_ARCHITECTURE, layout, 1)
+		keeper.mix(1, 2, 1, undefined, false, adapter)
+		const adaptedOut = readRegion(
+			kept.context.memory,
+			layout.activations + layout.normed,
+			2 * TINY_HYBRID_ARCHITECTURE.dimension,
+		)
+		const adaptedProjected = readRegion(
+			kept.context.memory,
+			layout.activations + layout.projected,
+			stride,
+		)
+		const adaptedState = readRegion(kept.context.memory, cache.window, stateSize)
+
+		mergedMixer.clear(1)
+		new Float32Array(mergedOptions.context.memory.buffer).set(
+			residual,
+			layout.activations + layout.residual,
+		)
+		mergedMixer.mix(1, 1, 0)
+		mergedMixer.mix(1, 2, 1)
+		const mergedOut = readRegion(
+			mergedOptions.context.memory,
+			layout.activations + layout.normed,
+			2 * TINY_HYBRID_ARCHITECTURE.dimension,
+		)
+		const mergedProjected = readRegion(
+			mergedOptions.context.memory,
+			layout.activations + layout.projected,
+			stride,
+		)
+		const mergedState = readRegion(mergedOptions.context.memory, cache.window, stateSize)
+
+		for (const [start, end] of [
+			[0, channels],
+			[channels, channels + inner],
+			[channels + inner, channels + inner + delta.values],
+			[channels + inner + delta.values, stride],
+		] as const) {
+			expect(
+				computeRelativeError(adaptedProjected.slice(start, end), baseProjected.slice(start, end)),
+			).toBeGreaterThan(1e-3)
+			expect(
+				computeRelativeError(adaptedProjected.slice(start, end), mergedProjected.slice(start, end)),
+			).toBeLessThan(1e-5)
+		}
+		expect(computeRelativeError(adaptedOut, baseOut)).toBeGreaterThan(1e-3)
+		expect(computeRelativeError(adaptedState, baseState)).toBeGreaterThan(1e-3)
+		expect(computeRelativeError(adaptedOut, mergedOut)).toBeLessThan(1e-5)
+		expect(computeRelativeError(adaptedState, mergedState)).toBeLessThan(1e-5)
+
+		restoreDeltaState(kept.context.memory, TINY_HYBRID_ARCHITECTURE, layout, state)
+		new Float32Array(kept.context.memory.buffer).set(residual, layout.activations + layout.residual)
+		keeper.mix(1, 3, 1, undefined, true, adapter)
+		restoreDeltaState(kept.context.memory, TINY_HYBRID_ARCHITECTURE, layout, state)
+		keeper.replay(1, 2)
+		const replayedState = readRegion(kept.context.memory, cache.window, stateSize)
+		expect(computeRelativeError(replayedState, mergedState)).toBeLessThan(1e-5)
 	})
 })

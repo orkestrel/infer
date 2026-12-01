@@ -5,6 +5,7 @@ import {
 	computeMemoryLayout,
 	computeRotaryAxes,
 	DeltaMixer,
+	readGGUFHeader,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
@@ -230,4 +231,115 @@ describe('AttentionMixer', () => {
 		)
 		expect(matchesBits(hybridAdaptedOut, hybridBaseOut)).toBe(false)
 	})
+
+	it.for([
+		['llama', TINY_ARCHITECTURE, buildTinyBase(), 8, 0, [11, 13, 17, 19]],
+		[
+			'qwen35',
+			TINY_HYBRID_ARCHITECTURE,
+			buildTinyHybridBase(13, TINY_HYBRID_ARCHITECTURE.vocabulary, [], 'F32'),
+			TINY_HYBRID_LIMIT,
+			3,
+			[23, 29, 31, 37],
+		],
+	] as const)(
+		'matches unadapted forward over merged F32 target weights for %s LoRA slices',
+		async ([family, architecture, base, limit, layer, seeds]) => {
+			const adapter = new Adapter({
+				digest: 'a'.repeat(64),
+				family,
+				alpha: 4,
+				pairs: [
+					buildAdapterPair(architecture, layer, 'attn_q', 2, 4, seeds[0]),
+					buildAdapterPair(architecture, layer, 'attn_k', 2, 4, seeds[1]),
+					buildAdapterPair(architecture, layer, 'attn_v', 2, 4, seeds[2]),
+					buildAdapterPair(architecture, layer, 'attn_output', 2, 4, seeds[3]),
+				],
+			}).scaled(0.5)
+			const merged = new Uint8Array(base)
+			const header = readGGUFHeader(merged)
+			for (const pair of adapter.pairs) {
+				const tensor = header.tensors.find((candidate) => candidate.name === pair.name)
+				if (tensor === undefined || tensor.format !== 'F32') {
+					throw new Error(`Expected F32 tensor ${pair.name}`)
+				}
+				const factor = adapter.scale * (pair.alpha / pair.rank)
+				const weights = new Float32Array(
+					merged.buffer,
+					header.offset + tensor.offset,
+					pair.rows * pair.columns,
+				)
+				for (let row = 0; row < pair.rows; row += 1) {
+					for (let column = 0; column < pair.columns; column += 1) {
+						let delta = 0
+						for (let inner = 0; inner < pair.rank; inner += 1) {
+							delta +=
+								(pair.up[row * pair.rank + inner] ?? 0) *
+								(pair.down[inner * pair.columns + column] ?? 0)
+						}
+						weights[row * pair.columns + column] =
+							(weights[row * pair.columns + column] ?? 0) + factor * delta
+					}
+				}
+			}
+			const adaptedOptions = await createBackboneOptions(base, limit)
+			onTestFinished(() => adaptedOptions.executor.destroy())
+			const mergedOptions = await createBackboneOptions(merged, limit)
+			onTestFinished(() => mergedOptions.executor.destroy())
+			const adaptedMixer = new AttentionMixer(adaptedOptions)
+			const mergedMixer = new AttentionMixer(mergedOptions)
+			const layout = computeMemoryLayout(architecture, limit)
+			const cache = layout.blocks[layer]
+			if (cache?.mixer !== 'attention') throw new Error(`block ${layer} is an attention block`)
+			const span = 2 * architecture.groups * architecture.head
+			const input = Float32Array.from({ length: 2 * architecture.dimension }, (_, index) =>
+				Math.sin(index + 1),
+			)
+			new Float32Array(adaptedOptions.context.memory.buffer).set(
+				input,
+				layout.activations + layout.residual,
+			)
+			adaptedMixer.mix(layer, 2, 0)
+			const baseOut = readRegion(
+				adaptedOptions.context.memory,
+				layout.activations + layout.normed,
+				2 * architecture.dimension,
+			)
+			const baseKeys = readRegion(adaptedOptions.context.memory, cache.keys, span)
+			const baseValues = readRegion(adaptedOptions.context.memory, cache.values, span)
+
+			new Float32Array(adaptedOptions.context.memory.buffer).set(
+				input,
+				layout.activations + layout.residual,
+			)
+			adaptedMixer.mix(layer, 2, 0, undefined, false, adapter)
+			const adaptedOut = readRegion(
+				adaptedOptions.context.memory,
+				layout.activations + layout.normed,
+				2 * architecture.dimension,
+			)
+			const adaptedKeys = readRegion(adaptedOptions.context.memory, cache.keys, span)
+			const adaptedValues = readRegion(adaptedOptions.context.memory, cache.values, span)
+
+			new Float32Array(mergedOptions.context.memory.buffer).set(
+				input,
+				layout.activations + layout.residual,
+			)
+			mergedMixer.mix(layer, 2, 0)
+			const mergedOut = readRegion(
+				mergedOptions.context.memory,
+				layout.activations + layout.normed,
+				2 * architecture.dimension,
+			)
+			const mergedKeys = readRegion(mergedOptions.context.memory, cache.keys, span)
+			const mergedValues = readRegion(mergedOptions.context.memory, cache.values, span)
+
+			expect(computeRelativeError(adaptedOut, baseOut)).toBeGreaterThan(1e-3)
+			expect(computeRelativeError(adaptedKeys, baseKeys)).toBeGreaterThan(1e-3)
+			expect(computeRelativeError(adaptedValues, baseValues)).toBeGreaterThan(1e-3)
+			expect(computeRelativeError(adaptedOut, mergedOut)).toBeLessThan(1e-5)
+			expect(computeRelativeError(adaptedKeys, mergedKeys)).toBeLessThan(1e-5)
+			expect(computeRelativeError(adaptedValues, mergedValues)).toBeLessThan(1e-5)
+		},
+	)
 })

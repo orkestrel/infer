@@ -10904,6 +10904,21 @@ describe('checkAdapterBinding', () => {
 		expect(() => checkAdapterBinding(wrongShape, TINY_ARCHITECTURE)).toThrow(
 			expect.objectContaining({ code: 'BINDING' }),
 		)
+		const wrongRows = new Adapter({
+			digest,
+			family: 'llama',
+			alpha: 4,
+			pairs: [
+				{
+					...llamaPair,
+					rows: llamaPair.rows + 2,
+					up: new Float32Array((llamaPair.rows + 2) * llamaPair.rank),
+				},
+			],
+		})
+		expect(() => checkAdapterBinding(wrongRows, TINY_ARCHITECTURE)).toThrow(
+			expect.objectContaining({ code: 'BINDING' }),
+		)
 	})
 })
 
