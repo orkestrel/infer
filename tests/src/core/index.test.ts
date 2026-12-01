@@ -799,6 +799,11 @@ describe('src core entry', () => {
 				'selectLisaLayers',
 				'sliceMatrixRuns',
 				'stepAdamW',
+				'SchemaMask',
+				'compileSchemaGrammar',
+				'createSchemaMask',
+				'isMaskState',
+				'isSchemaGrammar',
 			].toSorted(),
 		)
 	})

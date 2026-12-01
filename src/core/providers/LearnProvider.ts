@@ -19,6 +19,7 @@ import type {
 } from '../types.js'
 import { buildProviderResult, ProviderAbortError } from '@orkestrel/agent'
 import { decodeBase64 } from '@orkestrel/codec'
+import { compileSchemaGrammar } from '../compilers.js'
 import { LEARN_MODEL_PREFIX, LEARN_PROVIDER_NAME } from '../constants.js'
 import { isLearnError, LearnError } from '../errors.js'
 import {
@@ -38,6 +39,7 @@ import {
 	resolveProviderSampler,
 } from '../helpers.js'
 import { ChatTemplate } from '../chats/ChatTemplate.js'
+import { SchemaMask } from '../masks/SchemaMask.js'
 import { Sampler } from '../samplers/Sampler.js'
 
 /**
@@ -151,8 +153,9 @@ export class LearnProvider implements ProviderInterface {
 	 * `{ content: '' }` when the signal aborted before the call, and otherwise the text so far with its
 	 * usage
 	 * @param tools - The tools the turn may call; refused without a format when it advertises one
-	 * @param options - Refused when it sets `schema`, and without a format when it sets a `think` of
-	 * `true`
+	 * @param options - Optional reasoning switch and JSON Schema for constrained decoding; refused
+	 * when `think` is `true` without a format or alongside `schema`, and when `schema` is malformed
+	 * or unsatisfiable
 	 * @returns The turn's content, its reasoning and tool calls under a format, its usage, and whether
 	 * it was truncated
 	 *
@@ -184,8 +187,9 @@ export class LearnProvider implements ProviderInterface {
 	 * `{ content: '' }` when the signal aborted before the call, and otherwise the text so far with its
 	 * usage
 	 * @param tools - The tools the turn may call; refused without a format when it advertises one
-	 * @param options - Refused when it sets `schema`, and without a format when it sets a `think` of
-	 * `true`
+	 * @param options - Optional reasoning switch and JSON Schema for constrained decoding; refused
+	 * when `think` is `true` without a format or alongside `schema`, and when `schema` is malformed
+	 * or unsatisfiable
 	 * @returns A generator of each settled delta, returning the turn's content, its reasoning and tool
 	 * calls under a format, its usage, and whether it was truncated
 	 *
@@ -203,18 +207,39 @@ export class LearnProvider implements ProviderInterface {
 	): AsyncGenerator<ProviderDelta, ProviderResult> {
 		if (signal.aborted) throw new ProviderAbortError({ content: '' })
 		const format = this.#format
+		const checkedOptions =
+			options?.schema === undefined
+				? options
+				: options.think === undefined
+					? undefined
+					: { think: options.think }
 		checkProviderRequest(
 			messages,
 			tools,
-			options,
+			checkedOptions,
 			format !== undefined,
 			this.#encoder !== undefined,
 		)
-		const settings: ChatFormatOptions = {
-			...(options?.think === undefined ? {} : { think: options.think }),
-			...(tools === undefined || tools.length === 0 ? {} : { tools }),
+		if (options?.schema !== undefined && options.think === true && format !== undefined) {
+			throw new LearnError(
+				'A learn provider refuses options.think set to true together with options.schema; constrained decoding enforces direct JSON output without a reasoning prefix.',
+				{ code: 'ARGUMENT', context: { schema: true, think: true } },
+			)
 		}
 		const { tokenizer } = this.#backbone
+		const mask =
+			options?.schema === undefined
+				? undefined
+				: new SchemaMask({
+						grammar: compileSchemaGrammar(options.schema),
+						tokenizer,
+						vocabulary: this.#backbone.architecture.vocabulary,
+					})
+		const think = options?.think ?? (mask === undefined ? undefined : false)
+		const settings: ChatFormatOptions = {
+			...(think === undefined ? {} : { think }),
+			...(tools === undefined || tools.length === 0 ? {} : { tools }),
+		}
 		const text =
 			format === undefined
 				? (this.#template?.render(messages, { addGenerationPrompt: true }) ?? '')
@@ -230,7 +255,10 @@ export class LearnProvider implements ProviderInterface {
 		const generation = this.#backbone.generate(
 			prompt,
 			{
-				sampler: new Sampler(this.#sampler),
+				sampler: new Sampler({
+					...this.#sampler,
+					...(mask === undefined ? {} : { mask }),
+				}),
 				...(this.#limit === undefined ? {} : { limit: this.#limit }),
 				...(slot === undefined ? {} : { slot }),
 			},

@@ -1,3 +1,18 @@
+import type { SchemaDocument, SchemaGrammar, SchemaNode, SchemaObjectProperty } from './types.js'
+import {
+	attempt,
+	isArray,
+	isBoolean,
+	isFiniteNumber,
+	isInteger,
+	isNonNegativeInteger,
+	isNull,
+	isRecord,
+	isSafeInteger,
+	isString,
+} from '@orkestrel/contract'
+import { UTF8_ENCODER } from './constants.js'
+import { isLearnError, LearnError } from './errors.js'
 import { buildKernel } from './helpers.js'
 
 /**
@@ -28,4 +43,592 @@ export function compileKernel(strict: boolean, shared: boolean): WebAssembly.Mod
 		if (WebAssembly.validate(fallback)) return new WebAssembly.Module(fallback)
 	}
 	return undefined
+}
+
+/**
+ * Compiles an `@orkestrel/contract` JSON Schema into an immutable pushdown `SchemaGrammar` for
+ * `SchemaMask`, refusing malformed or unsatisfiable schemas upfront with the `ARGUMENT` code.
+ *
+ * @remarks
+ * Supports `object` (`properties`, `required`, `additionalProperties`), `array` (`items`,
+ * `minItems`, `maxItems`), `string` (`minLength`, `maxLength`), `number` and `integer` (`minimum`,
+ * `maximum`, `exclusiveMinimum`, `exclusiveMaximum`), `boolean`, `null`, `const`, `enum`, `anyOf`,
+ * `oneOf`, and unconstrained `{}` schemas. Contradictory bounds, empty `enum`/`anyOf`/`oneOf`,
+ * unsatisfiable `not: {}`, or `required` keys absent from `properties` under
+ * `additionalProperties: false` throw `LearnError` with code `'ARGUMENT'`.
+ *
+ * @param schema - The JSON Schema document to compile
+ * @returns The compiled immutable grammar
+ *
+ * @example
+ * ```ts
+ * const grammar = compileSchemaGrammar({
+ * 	type: 'object',
+ * 	properties: { status: { enum: ['met', 'unmet'] } },
+ * 	required: ['status'],
+ * 	additionalProperties: false,
+ * })
+ * grammar.nodes[grammar.root]?.form // 'object'
+ * ```
+ */
+export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
+	const candidate: unknown = schema
+	if (!isRecord(candidate)) {
+		throw new LearnError('A schema grammar needs a plain JSON Schema object.', {
+			code: 'ARGUMENT',
+			context: { schema: typeof candidate },
+		})
+	}
+	const serial = attempt(() => JSON.stringify(candidate))
+	if (!serial.success) {
+		throw new LearnError('A schema grammar cannot compile a cyclic or unreadable schema.', {
+			code: 'ARGUMENT',
+			cause: serial.error,
+		})
+	}
+	const declaredType = candidate['type']
+	const validTypes = ['null', 'boolean', 'object', 'array', 'number', 'integer', 'string'] as const
+	if (
+		declaredType !== undefined &&
+		(!isString(declaredType) || !validTypes.some((name) => name === declaredType))
+	) {
+		throw new LearnError(
+			`A schema grammar refuses unsupported JSON Schema type ${JSON.stringify(declaredType)}.`,
+			{ code: 'ARGUMENT', context: { type: declaredType } },
+		)
+	}
+	const notClause = candidate['not']
+	if (notClause !== undefined) {
+		if (!isRecord(notClause)) {
+			throw new LearnError('A schema grammar requires `not` to be a schema object.', {
+				code: 'ARGUMENT',
+			})
+		}
+		if (Object.keys(notClause).length === 0) {
+			throw new LearnError('The schema is unsatisfiable because `not: {}` forbids every value.', {
+				code: 'ARGUMENT',
+				context: { unsatisfiable: true },
+			})
+		}
+	}
+	const minLengthRaw = candidate['minLength']
+	const maxLengthRaw = candidate['maxLength']
+	if (
+		minLengthRaw !== undefined &&
+		(!isNonNegativeInteger(minLengthRaw) || !isSafeInteger(minLengthRaw))
+	) {
+		throw new LearnError('A schema grammar requires `minLength` to be a non-negative integer.', {
+			code: 'ARGUMENT',
+			context: { minLength: minLengthRaw },
+		})
+	}
+	if (
+		maxLengthRaw !== undefined &&
+		(!isNonNegativeInteger(maxLengthRaw) || !isSafeInteger(maxLengthRaw))
+	) {
+		throw new LearnError('A schema grammar requires `maxLength` to be a non-negative integer.', {
+			code: 'ARGUMENT',
+			context: { maxLength: maxLengthRaw },
+		})
+	}
+	if (minLengthRaw !== undefined && maxLengthRaw !== undefined && minLengthRaw > maxLengthRaw) {
+		throw new LearnError(
+			`The schema is unsatisfiable because minLength (${minLengthRaw}) exceeds maxLength (${maxLengthRaw}).`,
+			{
+				code: 'ARGUMENT',
+				context: { unsatisfiable: true, minLength: minLengthRaw, maxLength: maxLengthRaw },
+			},
+		)
+	}
+	const minItemsRaw = candidate['minItems']
+	const maxItemsRaw = candidate['maxItems']
+	if (
+		minItemsRaw !== undefined &&
+		(!isNonNegativeInteger(minItemsRaw) || !isSafeInteger(minItemsRaw))
+	) {
+		throw new LearnError('A schema grammar requires `minItems` to be a non-negative integer.', {
+			code: 'ARGUMENT',
+			context: { minItems: minItemsRaw },
+		})
+	}
+	if (
+		maxItemsRaw !== undefined &&
+		(!isNonNegativeInteger(maxItemsRaw) || !isSafeInteger(maxItemsRaw))
+	) {
+		throw new LearnError('A schema grammar requires `maxItems` to be a non-negative integer.', {
+			code: 'ARGUMENT',
+			context: { maxItems: maxItemsRaw },
+		})
+	}
+	if (minItemsRaw !== undefined && maxItemsRaw !== undefined && minItemsRaw > maxItemsRaw) {
+		throw new LearnError(
+			`The schema is unsatisfiable because minItems (${minItemsRaw}) exceeds maxItems (${maxItemsRaw}).`,
+			{
+				code: 'ARGUMENT',
+				context: { unsatisfiable: true, minItems: minItemsRaw, maxItems: maxItemsRaw },
+			},
+		)
+	}
+	const minimumRaw = candidate['minimum']
+	if (minimumRaw !== undefined && !isFiniteNumber(minimumRaw)) {
+		throw new LearnError('A schema grammar requires `minimum` to be a finite number.', {
+			code: 'ARGUMENT',
+			context: { minimum: minimumRaw },
+		})
+	}
+	const maximumRaw = candidate['maximum']
+	if (maximumRaw !== undefined && !isFiniteNumber(maximumRaw)) {
+		throw new LearnError('A schema grammar requires `maximum` to be a finite number.', {
+			code: 'ARGUMENT',
+			context: { maximum: maximumRaw },
+		})
+	}
+	const exclusiveMinRaw = candidate['exclusiveMinimum']
+	if (exclusiveMinRaw !== undefined && !isFiniteNumber(exclusiveMinRaw)) {
+		throw new LearnError('A schema grammar requires `exclusiveMinimum` to be a finite number.', {
+			code: 'ARGUMENT',
+			context: { exclusiveMinimum: exclusiveMinRaw },
+		})
+	}
+	const exclusiveMaxRaw = candidate['exclusiveMaximum']
+	if (exclusiveMaxRaw !== undefined && !isFiniteNumber(exclusiveMaxRaw)) {
+		throw new LearnError('A schema grammar requires `exclusiveMaximum` to be a finite number.', {
+			code: 'ARGUMENT',
+			context: { exclusiveMaximum: exclusiveMaxRaw },
+		})
+	}
+	const minBound =
+		minimumRaw !== undefined && exclusiveMinRaw !== undefined
+			? exclusiveMinRaw >= minimumRaw
+				? ([exclusiveMinRaw, true] as const)
+				: ([minimumRaw, false] as const)
+			: exclusiveMinRaw !== undefined
+				? ([exclusiveMinRaw, true] as const)
+				: minimumRaw !== undefined
+					? ([minimumRaw, false] as const)
+					: ([undefined, false] as const)
+	const maxBound =
+		maximumRaw !== undefined && exclusiveMaxRaw !== undefined
+			? exclusiveMaxRaw <= maximumRaw
+				? ([exclusiveMaxRaw, true] as const)
+				: ([maximumRaw, false] as const)
+			: exclusiveMaxRaw !== undefined
+				? ([exclusiveMaxRaw, true] as const)
+				: maximumRaw !== undefined
+					? ([maximumRaw, false] as const)
+					: ([undefined, false] as const)
+	const unionRaw = candidate['anyOf'] ?? candidate['oneOf']
+	if (unionRaw !== undefined) {
+		if (!isArray(unionRaw)) {
+			throw new LearnError('A schema grammar requires `anyOf` and `oneOf` to be arrays.', {
+				code: 'ARGUMENT',
+			})
+		}
+		if (unionRaw.length === 0) {
+			throw new LearnError('The schema is unsatisfiable because `anyOf`/`oneOf` is empty.', {
+				code: 'ARGUMENT',
+				context: { unsatisfiable: true },
+			})
+		}
+		const nodes: SchemaNode[] = []
+		const branches: number[] = []
+		for (const branch of unionRaw) {
+			if (!isRecord(branch)) {
+				throw new LearnError('Each `anyOf`/`oneOf` branch must be a JSON Schema object.', {
+					code: 'ARGUMENT',
+				})
+			}
+			const compiled = attempt(() => compileSchemaGrammar(branch))
+			if (!compiled.success) {
+				if (isLearnError(compiled.error) && compiled.error.context?.['unsatisfiable'] === true) {
+					continue
+				}
+				throw compiled.error
+			}
+			const offset = nodes.length
+			for (const entry of compiled.value.nodes) {
+				if (entry.form === 'array') {
+					nodes.push({ ...entry, item: entry.item + offset })
+				} else if (entry.form === 'object') {
+					nodes.push({
+						...entry,
+						properties: entry.properties.map((prop) => ({ ...prop, node: prop.node + offset })),
+						additional: entry.additional === false ? false : entry.additional + offset,
+					})
+				} else if (entry.form === 'union') {
+					nodes.push({
+						...entry,
+						branches: entry.branches.map((item) => item + offset),
+					})
+				} else {
+					nodes.push(entry)
+				}
+			}
+			branches.push(compiled.value.root + offset)
+		}
+		if (branches.length === 0) {
+			throw new LearnError('The schema is unsatisfiable because no `anyOf`/`oneOf` branch holds.', {
+				code: 'ARGUMENT',
+				context: { unsatisfiable: true },
+			})
+		}
+		if (branches.length === 1) {
+			return Object.freeze({
+				root: branches[0] ?? 0,
+				nodes: Object.freeze(nodes),
+			})
+		}
+		const root = nodes.length
+		nodes.push(Object.freeze({ form: 'union', branches: Object.freeze(branches) }))
+		return Object.freeze({ root, nodes: Object.freeze(nodes) })
+	}
+	const hasConst = Object.hasOwn(candidate, 'const')
+	const enumRaw = candidate['enum']
+	if (enumRaw !== undefined && !isArray(enumRaw)) {
+		throw new LearnError('A schema grammar requires `enum` to be an array.', {
+			code: 'ARGUMENT',
+		})
+	}
+	if (hasConst || enumRaw !== undefined) {
+		const rawValues: readonly unknown[] = hasConst ? [candidate['const']] : (enumRaw ?? [])
+		const enumList = enumRaw === undefined ? undefined : enumRaw
+		const encoded: string[] = []
+		const seen = new Set<string>()
+		for (const item of rawValues) {
+			if (
+				item === undefined ||
+				(typeof item === 'number' && !Number.isFinite(item)) ||
+				typeof item === 'function' ||
+				typeof item === 'symbol' ||
+				typeof item === 'bigint'
+			) {
+				continue
+			}
+			const jsonText = JSON.stringify(item)
+			if (jsonText === undefined) continue
+			if (
+				hasConst &&
+				enumList !== undefined &&
+				!enumList.some((allowed) => JSON.stringify(allowed) === jsonText)
+			) {
+				continue
+			}
+			const matchesType =
+				declaredType === undefined ||
+				(declaredType === 'null' && isNull(item)) ||
+				(declaredType === 'boolean' && isBoolean(item)) ||
+				(declaredType === 'string' && isString(item)) ||
+				(declaredType === 'number' && isFiniteNumber(item)) ||
+				(declaredType === 'integer' && isInteger(item)) ||
+				(declaredType === 'array' && isArray(item)) ||
+				(declaredType === 'object' && isRecord(item))
+			if (!matchesType) continue
+			if (isString(item)) {
+				if (minLengthRaw !== undefined && item.length < minLengthRaw) continue
+				if (maxLengthRaw !== undefined && item.length > maxLengthRaw) continue
+			}
+			if (isFiniteNumber(item)) {
+				if (minBound[0] !== undefined && (minBound[1] ? item <= minBound[0] : item < minBound[0])) {
+					continue
+				}
+				if (maxBound[0] !== undefined && (maxBound[1] ? item >= maxBound[0] : item > maxBound[0])) {
+					continue
+				}
+			}
+			if (isArray(item)) {
+				if (minItemsRaw !== undefined && item.length < minItemsRaw) continue
+				if (maxItemsRaw !== undefined && item.length > maxItemsRaw) continue
+			}
+			if (!seen.has(jsonText)) {
+				seen.add(jsonText)
+				encoded.push(jsonText)
+			}
+		}
+		if (encoded.length === 0) {
+			throw new LearnError(
+				'The schema is unsatisfiable because no `const`/`enum` value satisfies its constraints.',
+				{ code: 'ARGUMENT', context: { unsatisfiable: true } },
+			)
+		}
+		if (encoded.length === 1) {
+			return Object.freeze({
+				root: 0,
+				nodes: Object.freeze([
+					Object.freeze({
+						form: 'literal',
+						bytes: UTF8_ENCODER.encode(encoded[0] ?? 'null'),
+					}),
+				]),
+			})
+		}
+		return Object.freeze({
+			root: 0,
+			nodes: Object.freeze([
+				Object.freeze({
+					form: 'enum',
+					values: Object.freeze(encoded.map((text) => UTF8_ENCODER.encode(text))),
+				}),
+			]),
+		})
+	}
+	const inferredType =
+		declaredType !== undefined
+			? declaredType
+			: candidate['properties'] !== undefined ||
+				  candidate['required'] !== undefined ||
+				  candidate['additionalProperties'] !== undefined
+				? 'object'
+				: candidate['items'] !== undefined || minItemsRaw !== undefined || maxItemsRaw !== undefined
+					? 'array'
+					: minLengthRaw !== undefined || maxLengthRaw !== undefined
+						? 'string'
+						: minBound[0] !== undefined || maxBound[0] !== undefined
+							? 'number'
+							: undefined
+	if (inferredType === undefined) {
+		return Object.freeze({ root: 0, nodes: Object.freeze([Object.freeze({ form: 'any' })]) })
+	}
+	if (inferredType === 'null') {
+		return Object.freeze({ root: 0, nodes: Object.freeze([Object.freeze({ form: 'null' })]) })
+	}
+	if (inferredType === 'boolean') {
+		return Object.freeze({ root: 0, nodes: Object.freeze([Object.freeze({ form: 'boolean' })]) })
+	}
+	if (inferredType === 'string') {
+		return Object.freeze({
+			root: 0,
+			nodes: Object.freeze([
+				Object.freeze({
+					form: 'string',
+					min: minLengthRaw ?? 0,
+					...(maxLengthRaw === undefined ? {} : { max: maxLengthRaw }),
+				}),
+			]),
+		})
+	}
+	if (inferredType === 'number' || inferredType === 'integer') {
+		const integer = inferredType === 'integer'
+		const min =
+			integer && minBound[0] !== undefined
+				? minBound[1]
+					? Math.floor(minBound[0]) + 1
+					: Math.ceil(minBound[0])
+				: minBound[0]
+		const max =
+			integer && maxBound[0] !== undefined
+				? maxBound[1]
+					? Math.ceil(maxBound[0]) - 1
+					: Math.floor(maxBound[0])
+				: maxBound[0]
+		const minOpen = integer ? false : minBound[1]
+		const maxOpen = integer ? false : maxBound[1]
+		if (
+			min !== undefined &&
+			max !== undefined &&
+			(min > max || (min === max && (minOpen || maxOpen)))
+		) {
+			throw new LearnError(
+				`The schema is unsatisfiable because no ${inferredType} lies between ${min} and ${max}.`,
+				{ code: 'ARGUMENT', context: { unsatisfiable: true, min, max } },
+			)
+		}
+		return Object.freeze({
+			root: 0,
+			nodes: Object.freeze([
+				Object.freeze({
+					form: 'number',
+					integer,
+					...(min === undefined ? {} : { min }),
+					...(max === undefined ? {} : { max }),
+					minOpen,
+					maxOpen,
+				}),
+			]),
+		})
+	}
+	if (inferredType === 'array') {
+		const min = minItemsRaw ?? 0
+		const itemsRaw = candidate['items']
+		if (itemsRaw !== undefined && !isRecord(itemsRaw)) {
+			throw new LearnError('A schema grammar requires `items` to be a JSON Schema object.', {
+				code: 'ARGUMENT',
+			})
+		}
+		const compiledItem =
+			itemsRaw === undefined
+				? { success: true as const, value: { root: 0, nodes: [{ form: 'any' as const }] } }
+				: attempt(() => compileSchemaGrammar(itemsRaw))
+		if (!compiledItem.success) {
+			if (
+				isLearnError(compiledItem.error) &&
+				compiledItem.error.context?.['unsatisfiable'] === true
+			) {
+				if (min > 0) {
+					throw new LearnError(
+						'The schema is unsatisfiable because `minItems` is positive while `items` is unsatisfiable.',
+						{ code: 'ARGUMENT', context: { unsatisfiable: true, minItems: min } },
+					)
+				}
+				return Object.freeze({
+					root: 1,
+					nodes: Object.freeze([
+						Object.freeze({ form: 'any' }),
+						Object.freeze({ form: 'array', item: 0, min: 0, max: 0 }),
+					]),
+				})
+			}
+			throw compiledItem.error
+		}
+		const nodes: SchemaNode[] = [...compiledItem.value.nodes]
+		const root = nodes.length
+		nodes.push(
+			Object.freeze({
+				form: 'array',
+				item: compiledItem.value.root,
+				min,
+				...(maxItemsRaw === undefined ? {} : { max: maxItemsRaw }),
+			}),
+		)
+		return Object.freeze({ root, nodes: Object.freeze(nodes) })
+	}
+	// Object schema
+	const propertiesRaw = candidate['properties']
+	if (propertiesRaw !== undefined && !isRecord(propertiesRaw)) {
+		throw new LearnError('A schema grammar requires `properties` to be an object.', {
+			code: 'ARGUMENT',
+		})
+	}
+	const requiredRaw = candidate['required']
+	if (requiredRaw !== undefined && (!isArray(requiredRaw) || !requiredRaw.every(isString))) {
+		throw new LearnError('A schema grammar requires `required` to be an array of strings.', {
+			code: 'ARGUMENT',
+		})
+	}
+	const requiredList = Array.from(new Set(requiredRaw ?? [])).toSorted()
+	const requiredSet = new Set(requiredList)
+	const additionalRaw = candidate['additionalProperties']
+	if (additionalRaw !== undefined && !isBoolean(additionalRaw) && !isRecord(additionalRaw)) {
+		throw new LearnError(
+			'A schema grammar requires `additionalProperties` to be a boolean or a schema object.',
+			{ code: 'ARGUMENT' },
+		)
+	}
+	const nodes: SchemaNode[] = []
+	const properties: SchemaObjectProperty[] = []
+	const declaredKeys = new Set<string>()
+	for (const [name, propSchema] of Object.entries(propertiesRaw ?? {})) {
+		if (!isRecord(propSchema)) {
+			throw new LearnError(
+				`A schema grammar requires property ${JSON.stringify(name)} to be a JSON Schema object.`,
+				{ code: 'ARGUMENT', context: { property: name } },
+			)
+		}
+		const compiledProp = attempt(() => compileSchemaGrammar(propSchema))
+		if (!compiledProp.success) {
+			if (
+				isLearnError(compiledProp.error) &&
+				compiledProp.error.context?.['unsatisfiable'] === true
+			) {
+				if (requiredSet.has(name)) {
+					throw new LearnError(
+						`The schema is unsatisfiable because required property ${JSON.stringify(name)} is unsatisfiable.`,
+						{ code: 'ARGUMENT', context: { unsatisfiable: true, property: name } },
+					)
+				}
+				continue
+			}
+			throw compiledProp.error
+		}
+		const offset = nodes.length
+		for (const entry of compiledProp.value.nodes) {
+			if (entry.form === 'array') {
+				nodes.push({ ...entry, item: entry.item + offset })
+			} else if (entry.form === 'object') {
+				nodes.push({
+					...entry,
+					properties: entry.properties.map((prop) => ({ ...prop, node: prop.node + offset })),
+					additional: entry.additional === false ? false : entry.additional + offset,
+				})
+			} else if (entry.form === 'union') {
+				nodes.push({
+					...entry,
+					branches: entry.branches.map((item) => item + offset),
+				})
+			} else {
+				nodes.push(entry)
+			}
+		}
+		declaredKeys.add(name)
+		properties.push(
+			Object.freeze({
+				name,
+				bytes: UTF8_ENCODER.encode(JSON.stringify(name)),
+				node: compiledProp.value.root + offset,
+				required: requiredSet.has(name),
+			}),
+		)
+	}
+	const additionalCompiled = isRecord(additionalRaw)
+		? attempt(() => compileSchemaGrammar(additionalRaw))
+		: undefined
+	if (
+		additionalCompiled !== undefined &&
+		!additionalCompiled.success &&
+		!(
+			isLearnError(additionalCompiled.error) &&
+			additionalCompiled.error.context?.['unsatisfiable'] === true
+		)
+	) {
+		throw additionalCompiled.error
+	}
+	const additionalClosed =
+		additionalRaw === false || (additionalCompiled !== undefined && !additionalCompiled.success)
+	if (additionalClosed) {
+		const missing = requiredList.filter((name) => !declaredKeys.has(name))
+		if (missing.length > 0) {
+			throw new LearnError(
+				`The schema is unsatisfiable because required keys ${missing.map((name) => JSON.stringify(name)).join(', ')} are absent from \`properties\` under \`additionalProperties: false\`.`,
+				{ code: 'ARGUMENT', context: { unsatisfiable: true, required: missing } },
+			)
+		}
+	}
+	const additionalOffset = nodes.length
+	if (additionalCompiled !== undefined && additionalCompiled.success) {
+		for (const entry of additionalCompiled.value.nodes) {
+			if (entry.form === 'array') {
+				nodes.push({ ...entry, item: entry.item + additionalOffset })
+			} else if (entry.form === 'object') {
+				nodes.push({
+					...entry,
+					properties: entry.properties.map((prop) => ({
+						...prop,
+						node: prop.node + additionalOffset,
+					})),
+					additional: entry.additional === false ? false : entry.additional + additionalOffset,
+				})
+			} else if (entry.form === 'union') {
+				nodes.push({
+					...entry,
+					branches: entry.branches.map((item) => item + additionalOffset),
+				})
+			} else {
+				nodes.push(entry)
+			}
+		}
+	}
+	const additionalNode: number | false = additionalClosed
+		? false
+		: additionalCompiled !== undefined && additionalCompiled.success
+			? additionalCompiled.value.root + additionalOffset
+			: nodes.push(Object.freeze({ form: 'any' })) - 1
+	const root = nodes.length
+	nodes.push(
+		Object.freeze({
+			form: 'object',
+			properties: Object.freeze(properties),
+			required: Object.freeze(requiredList),
+			additional: additionalNode,
+		}),
+	)
+	return Object.freeze({ root, nodes: Object.freeze(nodes) })
 }

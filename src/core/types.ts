@@ -1,4 +1,5 @@
 import type { Message, ProviderDelta, ProviderRequest, ProviderResult } from '@orkestrel/agent'
+import type { JSONSchema } from '@orkestrel/contract'
 import type { EmitterErrorHandler, EmitterHooks, EmitterInterface } from '@orkestrel/emitter'
 import type {
 	ACTIVATION_FORMATS,
@@ -3728,8 +3729,10 @@ export interface LearnJudgeOptions {
 	readonly name?: string
 	/** Holds the backbone that embeds each state. */
 	readonly backbone: BackboneInterface
-	/** Holds the heads that answer the judge's questions. */
-	readonly heads: readonly HeadInterface[]
+	/** Holds the heads that answer the judge's questions. Default: none. */
+	readonly heads?: readonly HeadInterface[]
+	/** Enables constrained candidate option scoring through `backbone.score` for questions with no bound head. Default: `false`. */
+	readonly readout?: boolean
 }
 
 /**
@@ -3766,6 +3769,8 @@ export interface SamplerOptions {
 	readonly presence?: number
 	/** Holds the seed of the draws, an integer from 0 to 2³² − 1. */
 	readonly seed?: number
+	/** Holds an optional grammar mask that restricts each draw to schema-valid tokens. */
+	readonly mask?: SchemaMaskInterface
 }
 
 /**
@@ -5319,4 +5324,257 @@ export interface TrainSectionSlot {
 	readonly anchor: boolean
 	/** Holds the active trainable parameter and optimizer moment buffers. */
 	readonly slot: TrainSlot
+}
+
+/**
+ * Admits an `@orkestrel/contract` JSON Schema or an open JSON Schema record passed to
+ * `compileSchemaGrammar`.
+ *
+ * @example
+ * ```ts
+ * const schema: SchemaDocument = { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] }
+ * ```
+ */
+export type SchemaDocument = JSONSchema | Readonly<Record<string, unknown>>
+
+/**
+ * Describes one declared property inside a compiled object node of a `SchemaGrammar`.
+ *
+ * @example
+ * ```ts
+ * const property: SchemaObjectProperty = { name: 'ok', bytes: new TextEncoder().encode('"ok"'), node: 1, required: true }
+ * ```
+ */
+export interface SchemaObjectProperty {
+	/** Holds the property name. */
+	readonly name: string
+	/** Holds the UTF-8 bytes of the JSON-encoded property name literal. */
+	readonly bytes: Uint8Array
+	/** Holds the index of the property's value node inside `SchemaGrammar.nodes`. */
+	readonly node: number
+	/** True if the property is listed in the object's `required` array; false otherwise. */
+	readonly required: boolean
+}
+
+/**
+ * Represents one compiled grammar node in a `SchemaGrammar`, discriminated by `form`.
+ *
+ * @example
+ * ```ts
+ * const node: SchemaNode = { form: 'boolean' }
+ * ```
+ */
+export type SchemaNode =
+	| { readonly form: 'null' }
+	| { readonly form: 'boolean' }
+	| { readonly form: 'literal'; readonly bytes: Uint8Array }
+	| { readonly form: 'enum'; readonly values: readonly Uint8Array[] }
+	| { readonly form: 'string'; readonly min: number; readonly max?: number }
+	| {
+			readonly form: 'number'
+			readonly integer: boolean
+			readonly min?: number
+			readonly max?: number
+			readonly minOpen: boolean
+			readonly maxOpen: boolean
+	  }
+	| { readonly form: 'array'; readonly item: number; readonly min: number; readonly max?: number }
+	| {
+			readonly form: 'object'
+			readonly properties: readonly SchemaObjectProperty[]
+			readonly required: readonly string[]
+			readonly additional: number | false
+	  }
+	| { readonly form: 'union'; readonly branches: readonly number[] }
+	| { readonly form: 'any' }
+
+/**
+ * Carries a compiled, immutable JSON Schema grammar ready to drive a `SchemaMask`.
+ *
+ * @example
+ * ```ts
+ * const grammar = compileSchemaGrammar({ type: 'boolean' })
+ * grammar.nodes[grammar.root]?.form // 'boolean'
+ * ```
+ */
+export interface SchemaGrammar {
+	/** Holds the index of the root node inside `nodes`. */
+	readonly root: number
+	/** Holds the compiled grammar nodes indexed by node id. */
+	readonly nodes: readonly SchemaNode[]
+}
+
+/**
+ * Represents one pushdown stack frame inside an active `MaskThread`, discriminated by `phase`.
+ *
+ * @example
+ * ```ts
+ * const frame: MaskFrame = { phase: 'value', node: 0, spaced: true }
+ * ```
+ */
+export type MaskFrame =
+	| { readonly phase: 'value'; readonly node: number; readonly spaced: boolean }
+	| { readonly phase: 'bytes'; readonly bytes: Uint8Array; readonly offset: number }
+	| {
+			readonly phase: 'enum'
+			readonly node: number
+			readonly offset: number
+			readonly choices: readonly number[]
+	  }
+	| {
+			readonly phase: 'string'
+			readonly min: number
+			readonly max?: number
+			readonly length: number
+			readonly escape: 0 | 1 | 2 | 3 | 4 | 5
+			readonly pending: number
+			readonly low: number
+			readonly high: number
+			readonly astral: boolean
+	  }
+	| { readonly phase: 'number'; readonly node: number; readonly text: string }
+	| {
+			readonly phase: 'array'
+			readonly node: number
+			readonly stage: 'open' | 'after' | 'comma'
+			readonly count: number
+			readonly spaced: boolean
+	  }
+	| {
+			readonly phase: 'object'
+			readonly node: number
+			readonly stage: 'open' | 'after' | 'comma' | 'colon' | 'beforeValue'
+			readonly seen: readonly string[]
+			readonly active?: number
+			readonly spaced: boolean
+	  }
+	| {
+			readonly phase: 'key'
+			readonly node: number
+			readonly offset: number
+			readonly choices: readonly number[]
+	  }
+	| {
+			readonly phase: 'openKey'
+			readonly node: number
+			readonly escape: 0 | 1 | 2 | 3 | 4 | 5
+			readonly pending: number
+			readonly low: number
+			readonly high: number
+			readonly raw: string
+	  }
+
+/**
+ * Represents one deterministic pushdown execution thread inside a `MaskState`.
+ *
+ * @example
+ * ```ts
+ * const thread: MaskThread = { key: 'v0:1', frames: [{ phase: 'value', node: 0, spaced: true }] }
+ * ```
+ */
+export interface MaskThread {
+	/** Holds the canonical key identifying this stack configuration. */
+	readonly key: string
+	/** Holds the pushdown stack frames from root (index 0) to active top frame (last element). */
+	readonly frames: readonly MaskFrame[]
+}
+
+/**
+ * Carries an immutable grammar decoding state produced by `SchemaMask.reset` and
+ * `SchemaMask.advance`.
+ *
+ * @example
+ * ```ts
+ * const state = mask.reset()
+ * mask.accepts(state) // false
+ * ```
+ */
+export interface MaskState {
+	/** Holds the canonical cache key identifying this grammar state across token steps. */
+	readonly key: string
+	/** True if the grammar accepts end-of-generation in this state; false otherwise. */
+	readonly accepted: boolean
+	/** Holds the deduplicated live pushdown threads in canonical key order. */
+	readonly threads: readonly MaskThread[]
+}
+
+/**
+ * Configures a `SchemaMask` over a compiled grammar and a tokenizer.
+ *
+ * @example
+ * ```ts
+ * const options: SchemaMaskOptions = { grammar: compileSchemaGrammar({ type: 'boolean' }), tokenizer }
+ * ```
+ */
+export interface SchemaMaskOptions {
+	/** Holds the compiled schema grammar enforcing valid JSON structure. */
+	readonly grammar: SchemaGrammar
+	/** Holds the tokenizer supplying each token's UTF-8 byte piece and end-of-generation ids. */
+	readonly tokenizer: TokenizerInterface
+	/** Holds an optional vocabulary size bound; defaults to the logits length observed on the first mask call. */
+	readonly vocabulary?: number
+}
+
+/**
+ * Masks next-token logits in place against a compiled JSON Schema grammar and advances immutable
+ * grammar states token by token.
+ *
+ * @example
+ * ```ts
+ * const mask = createSchemaMask({ grammar: compileSchemaGrammar({ type: 'boolean' }), tokenizer })
+ * const state = mask.reset()
+ * mask.mask(state, logits)
+ * ```
+ */
+export interface SchemaMaskInterface {
+	/** Holds the compiled schema grammar enforced by this mask. */
+	readonly grammar: SchemaGrammar
+	/**
+	 * Returns a fresh initial mask state positioned before the root JSON value.
+	 *
+	 * @returns The initial immutable mask state
+	 *
+	 * @example
+	 * ```ts
+	 * const state = mask.reset()
+	 * ```
+	 */
+	reset(): MaskState
+	/**
+	 * Masks every disallowed token logit to `-Infinity` in place for the given grammar state.
+	 *
+	 * @param state - The current grammar state
+	 * @param logits - Next-token logits modified in place
+	 *
+	 * @example
+	 * ```ts
+	 * mask.mask(state, logits)
+	 * ```
+	 */
+	mask(state: MaskState, logits: Float32Array): void
+	/**
+	 * Advances a grammar state by one emitted token id, refusing disallowed tokens with `ARGUMENT`.
+	 *
+	 * @param state - The current grammar state
+	 * @param token - The emitted token id
+	 * @returns The next immutable grammar state
+	 *
+	 * @example
+	 * ```ts
+	 * const next = mask.advance(state, token)
+	 * ```
+	 */
+	advance(state: MaskState, token: number): MaskState
+	/**
+	 * Checks whether the grammar state represents a complete valid JSON document.
+	 *
+	 * @param state - The grammar state to inspect
+	 * @returns True if end-of-generation is admitted in this state; false otherwise
+	 *
+	 * @example
+	 * ```ts
+	 * mask.accepts(state) // false before root closes
+	 * ```
+	 */
+	accepts(state: MaskState): boolean
 }

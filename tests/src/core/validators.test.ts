@@ -4,6 +4,7 @@ import {
 	ADAPTER_TARGETS,
 	buildCompletion,
 	checkProviderOptions,
+	compileSchemaGrammar,
 	isAbsent,
 	isAdapterGroup,
 	isAdapterOptions,
@@ -15,10 +16,12 @@ import {
 	isUnsharedFloat32Array,
 	isForwardResult,
 	isIntegerList,
+	isMaskState,
 	isPositiveInteger,
 	isPositiveNumber,
 	isPrefillResult,
 	isRoundResult,
+	isSchemaGrammar,
 	isSeed,
 	isStop,
 	isTemperature,
@@ -304,6 +307,42 @@ describe('isAdapterOptions', () => {
 				{ digest, family: 'llama', alpha: 4, scale: Number.NaN, pairs: [first] },
 				...createHostileValues(),
 			].some((value) => isAdapterOptions(value)),
+		).toBe(false)
+	})
+})
+
+describe('isSchemaGrammar', () => {
+	it('admits compiled schema grammars and refuses empty, out-of-range, or hostile values', () => {
+		expect(isSchemaGrammar(compileSchemaGrammar({ type: 'boolean' }))).toBe(true)
+		expect(
+			[
+				{ root: 0, nodes: [] },
+				{ root: 2, nodes: [{ form: 'boolean' }] },
+				{ root: -1, nodes: [{ form: 'boolean' }] },
+				{ root: 0, nodes: [{}] },
+				...createHostileValues(),
+			].some((value) => isSchemaGrammar(value)),
+		).toBe(false)
+	})
+})
+
+describe('isMaskState', () => {
+	it('admits valid mask states and refuses malformed or hostile values', () => {
+		expect(isMaskState({ key: 'done', accepted: true, threads: [] })).toBe(true)
+		expect(
+			isMaskState({
+				key: 'v0:1',
+				accepted: false,
+				threads: [{ key: 'v0:1', frames: [{ phase: 'value', node: 0, spaced: true }] }],
+			}),
+		).toBe(true)
+		expect(
+			[
+				{ key: 'done', accepted: 'true', threads: [] },
+				{ key: 1, accepted: true, threads: [] },
+				{ key: 'done', accepted: true, threads: [{ key: 'a', frames: ['bad'] }] },
+				...createHostileValues(),
+			].some((value) => isMaskState(value)),
 		).toBe(false)
 	})
 })

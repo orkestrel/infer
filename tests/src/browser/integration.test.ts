@@ -774,7 +774,7 @@ describe('page and server', () => {
 	it('replaces a LearnError with the fixed message after a 200', async () => {
 		const relay = await commands.relay({ seed: 7, system: false, tools: false })
 		const failure: unknown = await createRelayProvider({ url: relay.url, model: 'learn' })
-			.generate(PROVIDER_MESSAGES, signal, undefined, { schema: { type: 'object' } })
+			.generate(PROVIDER_MESSAGES, signal, undefined, { schema: { type: 'string', enum: [] } })
 			.then(
 				() => undefined,
 				(error: unknown) => error,

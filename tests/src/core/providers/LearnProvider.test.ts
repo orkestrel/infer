@@ -1,5 +1,6 @@
 import type { AgentChunk, Message } from '@orkestrel/agent'
 import { createAgent, isProviderAbortError } from '@orkestrel/agent'
+import { admitValue, createContract, parseJSON, schemaToShape } from '@orkestrel/contract'
 import { captureError, createRecorder, requireValue } from '@orkestrel/test'
 import {
 	Backbone,
@@ -45,11 +46,11 @@ import {
 	IMAGE_CHAT_PROJECTOR,
 	IMAGE_CHAT_REPLY,
 	JPEG_CHAT_REPLY,
+	LEARN_PROVIDER_REFUSALS,
 	readPNGFixture,
 	PROVIDER_ADMISSIONS,
 	PROVIDER_CASES,
 	PROVIDER_MESSAGES,
-	PROVIDER_REFUSALS,
 	PROVIDER_STREAMS,
 	QWEN35_REFUND_REPLY,
 	QWEN35_ROUND_LIMIT,
@@ -144,7 +145,7 @@ describe('LearnProvider', () => {
 		},
 	)
 
-	it.each(PROVIDER_REFUSALS)(
+	it.each(LEARN_PROVIDER_REFUSALS)(
 		'refuses %s with ARGUMENT, named in its context, before any forward',
 		async (_name, request, context) => {
 			const recording = createRecordingExecutor(new SerialExecutor())
@@ -950,5 +951,75 @@ describe('LearnProvider', () => {
 		expect(resumed).toStrictEqual(
 			await new LearnProvider({ backbone: fresh, ...settings }).generate(turn, SIGNAL),
 		)
+	})
+
+	it('constrains completions under options.schema so every output parses and validates through createAgent', async () => {
+		const schema = {
+			type: 'object',
+			properties: {
+				verdict: { enum: ['met', 'unmet'] },
+				score: { type: 'integer', minimum: 1, maximum: 5 },
+				ok: { type: 'boolean' },
+			},
+			required: ['verdict', 'score', 'ok'],
+			additionalProperties: false,
+		} as const
+		const contract = createContract(schemaToShape(schema))
+		const backbone = await createBackbone(new MemorySource(CHAT), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: 128,
+		})
+		onTestFinished(() => backbone.destroy())
+		for (const sampler of [{ temperature: 0 }, { temperature: 0.8, seed: 7 }]) {
+			const provider = new LearnProvider({ backbone, sampler, limit: 96 })
+			const result = await createAgent(provider).generate({
+				prompt: { content: 'hi' },
+				schema,
+			})
+			expect(result.partial).toBe(false)
+			const parsed = parseJSON(result.content)
+			expect(parsed).not.toBeUndefined()
+			expect(admitValue(contract, parsed).success).toBe(true)
+		}
+		const hybrid = await createBackbone(new MemorySource(HYBRID_CHAT), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: 128,
+		})
+		onTestFinished(() => hybrid.destroy())
+		const qwenProvider = new LearnProvider({
+			backbone: hybrid,
+			format: createQwen35Format(),
+			sampler: { temperature: 0 },
+			limit: 96,
+		})
+		const qwenResult = await qwenProvider.generate(PROVIDER_MESSAGES, SIGNAL, undefined, { schema })
+		expect(qwenResult.truncated).toBeUndefined()
+		const qwenParsed = parseJSON(qwenResult.content)
+		expect(qwenParsed).not.toBeUndefined()
+		expect(admitValue(contract, qwenParsed).success).toBe(true)
+	})
+
+	it('refuses an unsatisfiable options.schema or think true with options.schema before any forward', async () => {
+		const recording = createRecordingExecutor(new SerialExecutor())
+		const backbone = await createBackbone(new MemorySource(HYBRID_CHAT), {
+			executor: recording.executor,
+			limit: 64,
+		})
+		onTestFinished(() => backbone.destroy())
+		const provider = new LearnProvider({ backbone, format: createQwen35Format() })
+		const unsat = await provider
+			.generate(PROVIDER_MESSAGES, SIGNAL, undefined, { schema: { type: 'string', enum: [] } })
+			.catch((error: unknown) => error)
+		expect(isLearnError(unsat) && unsat.code).toBe('ARGUMENT')
+		const withThink = await provider
+			.generate(PROVIDER_MESSAGES, SIGNAL, undefined, {
+				think: true,
+				schema: { type: 'boolean' },
+			})
+			.catch((error: unknown) => error)
+		expect(isLearnError(withThink) && withThink.code).toBe('ARGUMENT')
+		expect(recording.multiplies.count).toBe(0)
 	})
 })

@@ -30,6 +30,8 @@ import type {
 	LearnProviderOptions,
 	SamplerInterface,
 	SamplerOptions,
+	SchemaMaskInterface,
+	SchemaMaskOptions,
 	SectionInput,
 	SectionInterface,
 	ThreadHostInterface,
@@ -108,6 +110,7 @@ import { Qwen35Format } from './formats/Qwen35Format.js'
 import { KernelForward } from './forwards/KernelForward.js'
 import { Head } from './heads/Head.js'
 import { LearnJudge } from './judges/LearnJudge.js'
+import { SchemaMask } from './masks/SchemaMask.js'
 import { BackbonePool } from './pools/BackbonePool.js'
 import { LearnProvider } from './providers/LearnProvider.js'
 import { Sampler } from './samplers/Sampler.js'
@@ -912,4 +915,26 @@ export async function createHTTPSource(
 		)
 	}
 	return new HTTPSource(url, { ...request, size: range[2] })
+}
+
+/**
+ * Creates a schema mask that enforces a compiled `SchemaGrammar` over next-token logits, behind
+ * `SchemaMaskInterface`.
+ *
+ * @remarks
+ * Throws with the `ARGUMENT` code when `options.grammar` is not a valid compiled `SchemaGrammar` or
+ * `options.vocabulary` is not a positive integer.
+ *
+ * @param options - The compiled grammar, tokenizer, and optional vocabulary size
+ * @returns The schema mask
+ *
+ * @example
+ * ```ts
+ * const mask = createSchemaMask({ grammar: compileSchemaGrammar({ type: 'boolean' }), tokenizer })
+ * const state = mask.reset()
+ * mask.accepts(state) // false
+ * ```
+ */
+export function createSchemaMask(options: SchemaMaskOptions): SchemaMaskInterface {
+	return new SchemaMask(options)
 }

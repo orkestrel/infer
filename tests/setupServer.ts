@@ -1534,8 +1534,8 @@ export function readProviderMatrix(): Matrix {
 
 /** Configures planted negative-control overrides for `collectProviderMatrixCases`. */
 export interface ProviderMatrixOptions {
-	/** If `true`, simulates admitting `schema` requests instead of refusing them. */
-	readonly admitSchema?: boolean
+	/** If `true`, simulates refusing `schema` requests instead of admitting them. */
+	readonly refuseSchema?: boolean
 	/** If `true`, simulates omitting the `messages[0].id` slot key on generation. */
 	readonly dropSlot?: boolean
 }
@@ -1567,6 +1567,8 @@ export async function collectProviderMatrixCases(
 	).toString('base64')
 	const templateBase = buildTinyChatBase()
 	const formatBase = buildTinyHybridChatBase()
+	const imageBase = buildImageChatBase()
+	const imageProjector = buildTinyProjector(IMAGE_CHAT_PROJECTOR)
 	const cases = await Promise.all(
 		PROVIDER_MATRIX_MODES.flatMap((mode) =>
 			PROVIDER_MATRIX_REQUESTS.map((request) =>
@@ -1575,6 +1577,8 @@ export async function collectProviderMatrixCases(
 					String(request),
 					templateBase,
 					formatBase,
+					imageBase,
+					imageProjector,
 					imageBase64,
 					options,
 				),
@@ -1619,18 +1623,20 @@ async function runProviderMatrixCell(
 	request: string,
 	templateBase: Uint8Array<ArrayBuffer>,
 	formatBase: Uint8Array<ArrayBuffer>,
+	imageBase: Uint8Array<ArrayBuffer>,
+	imageProjector: Uint8Array<ArrayBuffer>,
 	imageBase64: string,
 	options?: ProviderMatrixOptions,
 ): Promise<MatrixCase> {
 	const setup =
 		mode === 'vision'
 			? {
-					backbone: await createBackbone(new MemorySource(buildImageChatBase()), {
+					backbone: await createBackbone(new MemorySource(imageBase), {
 						executor: createSerialExecutor(),
 						strict: true,
 						limit: QWEN35_ROUND_LIMIT,
 					}),
-					encoder: await createEncoder(new MemorySource(buildTinyProjector(IMAGE_CHAT_PROJECTOR)), {
+					encoder: await createEncoder(new MemorySource(imageProjector), {
 						executor: createSerialExecutor(),
 						strict: true,
 						limit: IMAGE_CHAT_ENCODER_LIMIT,
@@ -1672,11 +1678,11 @@ async function runProviderMatrixCell(
 		if (request === 'abort-before') controller.abort()
 		const deltas: ProviderDelta[] = []
 		try {
-			if (options?.admitSchema === true && request === 'schema') {
+			if (options?.refuseSchema === true && request === 'schema') {
 				return {
 					label: `${mode}:${request}`,
 					subject: { mode, request },
-					observed: { result: 'ok', slot: 'first-id', deltas: 'streamed' },
+					observed: { result: 'argument', slot: 'unkeyed', deltas: 'silent' },
 				}
 			}
 			const stream = provider.stream(messages, controller.signal, tools, streamOptions)

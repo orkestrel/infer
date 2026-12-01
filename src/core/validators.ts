@@ -9,8 +9,10 @@ import type {
 	ForwardResult,
 	OptimizerStep,
 	ParameterState,
+	MaskState,
 	PrefillResult,
 	RoundResult,
+	SchemaGrammar,
 	ScoreResult,
 	SectionEntry,
 	SectionFormat,
@@ -36,6 +38,7 @@ import {
 	isNonNegativeInteger,
 	isNull,
 	isNumber,
+	isRecord,
 	isSafeInteger,
 	isString,
 	isUint32Array,
@@ -803,4 +806,60 @@ export function isParameterState(value: unknown): value is ParameterState {
 			value.second.every(Number.isFinite)
 		)
 	})
+}
+
+/**
+ * Checks whether a value is a compiled `SchemaGrammar` with a valid root index and non-empty node
+ * table.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `SchemaGrammar`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isSchemaGrammar({ root: 0, nodes: [{ form: 'boolean' }] }) // true
+ * isSchemaGrammar({ root: 1, nodes: [] }) // false
+ * ```
+ */
+export function isSchemaGrammar(value: unknown): value is SchemaGrammar {
+	return holds(() => {
+		if (
+			!recordOf({
+				root: andOf(isNonNegativeInteger, isSafeInteger),
+				nodes: arrayOf(isRecord),
+			})(value)
+		) {
+			return false
+		}
+		if (value.nodes.length === 0 || value.root >= value.nodes.length) return false
+		return value.nodes.every((node) => isNonEmptyString(node['form']))
+	})
+}
+
+/**
+ * Checks whether a value is a `MaskState` carrying a string cache key, an acceptance boolean, and a
+ * list of active grammar threads.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `MaskState`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isMaskState({ key: 'done', accepted: true, threads: [] }) // true
+ * isMaskState({ key: '', accepted: 'yes', threads: [] }) // false
+ * ```
+ */
+export function isMaskState(value: unknown): value is MaskState {
+	return holds(() =>
+		recordOf({
+			key: isString,
+			accepted: isBoolean,
+			threads: arrayOf(
+				recordOf({
+					key: isString,
+					frames: arrayOf(isRecord),
+				}),
+			),
+		})(value),
+	)
 }

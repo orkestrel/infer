@@ -50,6 +50,7 @@ import type {
 	SafetensorsFormat,
 	SamplerInterface,
 	SamplerOptions,
+	SchemaDocument,
 	ScoreResult,
 	SectionEntry,
 	SectionFormat,
@@ -74,6 +75,7 @@ import type {
 	JPEGTables,
 } from '@src/core'
 import type {
+	JudgeAnswer,
 	JudgeQuestion,
 	Message,
 	ProviderDelta,
@@ -81,7 +83,7 @@ import type {
 	ProviderResult,
 } from '@orkestrel/agent'
 import type { Result } from '@orkestrel/contract'
-import type { RecorderInterface } from '@orkestrel/test'
+import type { MatrixCase, RecorderInterface } from '@orkestrel/test'
 import {
 	Adapter,
 	ADAPTER_KEYS,
@@ -204,20 +206,31 @@ import {
 	writeNormedRows,
 	writeUnitRows,
 	buildVisionAttendArguments,
+	compileSchemaGrammar,
+	computeMasses,
 	computeVisionLayout,
+	createSchemaMask,
+	buildHeadAnswer,
+	isLearnError,
 	readExport,
+	SchemaMask,
+	TOKEN_TYPES,
+	Tokenizer,
 } from '@src/core'
 import { collectQuestionKeys } from '@orkestrel/agent'
 import { decodeBase64 } from '@orkestrel/codec'
 import {
+	admitValue,
 	arrayOf,
 	attempt,
+	createContract,
 	isBoolean,
 	isFiniteNumber,
 	isString,
 	literalOf,
 	parseJSON,
 	recordOf,
+	schemaToShape,
 	seededRandom,
 } from '@orkestrel/contract'
 import {
@@ -16268,6 +16281,335 @@ export async function createBackwardOptions(
 	}
 }
 
+/** Lists the requests `LearnProvider` refuses after lifting `options.schema` enforcement. */
+export const LEARN_PROVIDER_REFUSALS: ReadonlyArray<
+	readonly [name: string, request: ProviderRequest, context: Readonly<Record<string, unknown>>]
+> = Object.freeze([
+	[
+		'advertised tools',
+		{
+			messages: PROVIDER_MESSAGES,
+			tools: [{ name: 'lookup_order', description: 'Looks up an order by its number.' }],
+		},
+		{ tools: ['lookup_order'] },
+	],
+	[
+		'a message carrying images',
+		{ messages: [{ id: 'm1', role: 'user', content: 'hi', images: ['aGk='] }] },
+		{ images: ['m1'] },
+	],
+	[
+		'a message carrying tool calls',
+		{
+			messages: [
+				...PROVIDER_MESSAGES,
+				{
+					id: 'm2',
+					role: 'assistant',
+					content: '',
+					calls: [{ id: 'call-1', name: 'lookup_order', arguments: { order: 'BW-20931' } }],
+				},
+				{ id: 'm3', role: 'tool', content: 'Shipped.', call: 'call-1' },
+			],
+		},
+		{ calls: ['m2'] },
+	],
+	['think set to true', { messages: PROVIDER_MESSAGES, options: { think: true } }, { think: true }],
+	[
+		'every refused field at once',
+		{
+			messages: [
+				{ id: 'm1', role: 'user', content: 'hi', images: ['aGk='] },
+				{
+					id: 'm2',
+					role: 'assistant',
+					content: '',
+					calls: [{ id: 'call-1', name: 'lookup_order', arguments: {} }],
+				},
+			],
+			tools: [{ name: 'lookup_order' }, { name: 'refund_order' }],
+			options: { think: true },
+		},
+		{
+			tools: ['lookup_order', 'refund_order'],
+			think: true,
+			images: ['m1'],
+			calls: ['m2'],
+		},
+	],
+])
+
+/** Lists the schema constructs covered in `tests/fixtures/matrices/schemaMask.md`. */
+export const SCHEMA_MASK_CONSTRUCTS = Object.freeze([
+	'objectRequired',
+	'enum',
+	'arrayItems',
+	'numberBounds',
+	'escapedString',
+	'anyOf',
+	'unsatisfiable',
+] as const)
+
+/** Lists the BPE token split categories covered in `tests/fixtures/matrices/schemaMask.md`. */
+export const SCHEMA_MASK_SPLITS = Object.freeze([
+	'wholeToken',
+	'midLiteral',
+	'splitMultiByteUTF8',
+] as const)
+
+/** Lists the decoding steps covered in `tests/fixtures/matrices/schemaMask.md`. */
+export const SCHEMA_MASK_STEPS = Object.freeze([
+	'opening',
+	'interior',
+	'closingAcceptsEOS',
+] as const)
+
+/**
+ * Creates a byte-level BPE `Tokenizer` with all 256 raw single-byte tokens, multi-byte JSON piece
+ * tokens, split UTF-8 fragments, and an end-of-generation control token.
+ */
+export function createSchemaTestTokenizer(): {
+	readonly tokenizer: TokenizerInterface
+	readonly vocabulary: number
+	readonly endId: number
+	readonly ids: Readonly<Record<string, number>>
+} {
+	const alphabet = buildByteTable()
+	const extraEntries: ReadonlyArray<readonly [label: string, bytes: readonly number[]]> = [
+		['true', [0x74, 0x72, 0x75, 0x65]],
+		['false', [0x66, 0x61, 0x6c, 0x73, 0x65]],
+		['null', [0x6e, 0x75, 0x6c, 0x6c]],
+		['"met"', [0x22, 0x6d, 0x65, 0x74, 0x22]],
+		['"unmet"', [0x22, 0x75, 0x6e, 0x6d, 0x65, 0x74, 0x22]],
+		['"caf', [0x22, 0x63, 0x61, 0x66]],
+		['caf_lead', [0x22, 0x63, 0x61, 0x66, 0xc3]],
+		['e_cont_quote', [0xa9, 0x22]],
+		['rocket_hi', [0xf0, 0x9f]],
+		['rocket_lo', [0x9a, 0x80]],
+		['euro_tail', [0x82, 0xac]],
+		['colon_space', [0x3a, 0x20]],
+		['comma_space', [0x2c, 0x20]],
+		['esc_n', [0x5c, 0x6e]],
+		['esc_q', [0x5c, 0x22]],
+		['esc_u0041', [0x5c, 0x75, 0x30, 0x30, 0x34, 0x31]],
+		['open_status', [0x7b, 0x22, 0x73, 0x74, 0x61, 0x74, 0x75, 0x73, 0x22, 0x3a]],
+		['val_15', [0x31, 0x35]],
+	]
+	const tokens = [
+		...alphabet,
+		...extraEntries.map(([, bytes]) => bytes.map((byte) => alphabet[byte] ?? '').join('')),
+		'<|im_end|>',
+	]
+	const endId = tokens.length - 1
+	const types = tokens.map((_, index) =>
+		index === endId ? TOKEN_TYPES.control : TOKEN_TYPES.normal,
+	)
+	const tokenizer = new Tokenizer({
+		tokens,
+		types,
+		merges: [],
+		patterns: [],
+		end: endId,
+		ends: [endId],
+	})
+	const ids = Object.fromEntries(
+		extraEntries.map(([label], index) => [label, alphabet.length + index]),
+	)
+	return { tokenizer, vocabulary: tokens.length, endId, ids }
+}
+
+/**
+ * Evaluates one `(construct, tokenSplit, step)` cell of `tests/fixtures/matrices/schemaMask.md`
+ * against real `compileSchemaGrammar` and `SchemaMask` executions, returning a `MatrixCase`.
+ */
+export function observeSchemaMaskMatrixCase(
+	construct: (typeof SCHEMA_MASK_CONSTRUCTS)[number],
+	tokenSplit: (typeof SCHEMA_MASK_SPLITS)[number],
+	step: (typeof SCHEMA_MASK_STEPS)[number],
+): MatrixCase {
+	const subject = { construct, tokenSplit, step }
+	if (construct === 'unsatisfiable') {
+		const schema: SchemaDocument =
+			tokenSplit === 'wholeToken'
+				? { type: 'string', enum: [] }
+				: tokenSplit === 'midLiteral'
+					? {
+							type: 'object',
+							properties: { a: { type: 'boolean' } },
+							required: ['a', 'missing'],
+							additionalProperties: false,
+						}
+					: { type: 'integer', exclusiveMinimum: 1, exclusiveMaximum: 2 }
+		const error = captureError(() => compileSchemaGrammar(schema))
+		const refused = isLearnError(error) && error.code === 'ARGUMENT'
+		return {
+			label: `${construct}/${tokenSplit}/${step}`,
+			subject,
+			observed: {
+				outcome: refused ? 'refusedArgument' : 'admitsEOS',
+				validJSON: 'absent',
+			},
+		}
+	}
+	const { tokenizer, vocabulary, endId, ids } = createSchemaTestTokenizer()
+	const spec =
+		construct === 'objectRequired'
+			? {
+					schema:
+						tokenSplit === 'splitMultiByteUTF8'
+							? ({
+									type: 'object',
+									properties: { café: { type: 'boolean' } },
+									required: ['café'],
+									additionalProperties: false,
+								} as const)
+							: ({
+									type: 'object',
+									properties: { status: { type: 'boolean' } },
+									required: ['status'],
+									additionalProperties: false,
+								} as const),
+					tokens:
+						tokenSplit === 'wholeToken'
+							? [ids['open_status'] ?? 0, ids['true'] ?? 0, 0x7d]
+							: tokenSplit === 'midLiteral'
+								? Array.from(UTF8_ENCODER.encode('{"status":true}'))
+								: [
+										0x7b,
+										ids['caf_lead'] ?? 0,
+										ids['e_cont_quote'] ?? 0,
+										0x3a,
+										ids['true'] ?? 0,
+										0x7d,
+									],
+					interiorAt: 2,
+				}
+			: construct === 'enum'
+				? {
+						schema:
+							tokenSplit === 'splitMultiByteUTF8'
+								? ({ enum: ['café', 'naïve'] } as const)
+								: ({ enum: ['met', 'unmet'] } as const),
+						tokens:
+							tokenSplit === 'wholeToken'
+								? [ids['"met"'] ?? 0]
+								: tokenSplit === 'midLiteral'
+									? Array.from(UTF8_ENCODER.encode('"unmet"'))
+									: [ids['caf_lead'] ?? 0, ids['e_cont_quote'] ?? 0],
+						interiorAt: 1,
+					}
+				: construct === 'arrayItems'
+					? {
+							schema: { type: 'array', items: { type: 'string' }, minItems: 1 } as const,
+							tokens:
+								tokenSplit === 'wholeToken'
+									? [0x5b, ids['"met"'] ?? 0, 0x5d]
+									: tokenSplit === 'midLiteral'
+										? Array.from(UTF8_ENCODER.encode('["ok"]'))
+										: [0x5b, ids['caf_lead'] ?? 0, ids['e_cont_quote'] ?? 0, 0x5d],
+							interiorAt: 2,
+						}
+					: construct === 'numberBounds'
+						? {
+								schema:
+									tokenSplit === 'splitMultiByteUTF8'
+										? ({
+												type: 'object',
+												properties: { café: { type: 'integer', minimum: 10, maximum: 99 } },
+												required: ['café'],
+												additionalProperties: false,
+											} as const)
+										: ({ type: 'integer', minimum: 10, maximum: 99 } as const),
+								tokens:
+									tokenSplit === 'wholeToken'
+										? [ids['val_15'] ?? 0]
+										: tokenSplit === 'midLiteral'
+											? [0x31, 0x35]
+											: [
+													0x7b,
+													ids['caf_lead'] ?? 0,
+													ids['e_cont_quote'] ?? 0,
+													0x3a,
+													0x31,
+													0x35,
+													0x7d,
+												],
+								interiorAt: tokenSplit === 'splitMultiByteUTF8' ? 2 : 1,
+							}
+						: construct === 'escapedString'
+							? {
+									schema: { type: 'string', minLength: 2 } as const,
+									tokens:
+										tokenSplit === 'wholeToken'
+											? [0x22, ids['esc_n'] ?? 0, ids['esc_q'] ?? 0, 0x22]
+											: tokenSplit === 'midLiteral'
+												? Array.from(UTF8_ENCODER.encode('"a\\nb"'))
+												: [
+														0x22,
+														ids['esc_n'] ?? 0,
+														ids['rocket_hi'] ?? 0,
+														ids['rocket_lo'] ?? 0,
+														0x22,
+													],
+									interiorAt: 3,
+								}
+							: {
+									schema: {
+										anyOf: [
+											{
+												type: 'object',
+												properties: { tag: { enum: ['café'] } },
+												required: ['tag'],
+												additionalProperties: false,
+											},
+											{ type: 'boolean' },
+										],
+									} as const,
+									tokens:
+										tokenSplit === 'wholeToken'
+											? [ids['true'] ?? 0]
+											: tokenSplit === 'midLiteral'
+												? Array.from(UTF8_ENCODER.encode('{"tag":"café"}'))
+												: [
+														...Array.from(UTF8_ENCODER.encode('{"tag":')),
+														ids['caf_lead'] ?? 0,
+														ids['e_cont_quote'] ?? 0,
+														0x7d,
+													],
+									interiorAt: 1,
+								}
+	const grammar = compileSchemaGrammar(spec.schema)
+	const mask = createSchemaMask({ grammar, tokenizer, vocabulary })
+	const count =
+		step === 'opening'
+			? 0
+			: step === 'interior'
+				? Math.min(spec.interiorAt, Math.max(0, spec.tokens.length - 1))
+				: spec.tokens.length
+	let state = mask.reset()
+	for (let index = 0; index < count; index += 1) {
+		const tokenId = spec.tokens[index]
+		if (tokenId !== undefined) {
+			state = mask.advance(state, tokenId)
+		}
+	}
+	const logits = new Float32Array(vocabulary)
+	mask.mask(state, logits)
+	const endAdmitted = logits[endId] !== Number.NEGATIVE_INFINITY
+	const prefixText = tokenizer.decode(spec.tokens.slice(0, count))
+	const parsed = parseJSON(prefixText)
+	const contract = createContract(schemaToShape(spec.schema))
+	const contractValid = parsed !== undefined && admitValue(contract, parsed).success
+	return {
+		label: `${construct}/${tokenSplit}/${step}`,
+		subject,
+		observed: {
+			outcome: endAdmitted && mask.accepts(state) ? 'admitsEOS' : 'masksEOS',
+			validJSON: step === 'closingAcceptsEOS' && contractValid ? 'valid' : 'incomplete',
+		},
+	}
+}
+
 /**
  * Creates a `KernelBackward` setup over a GGUF base file's bytes with WASM SIMD enabled, ready for
  * Tier 2 tests.
@@ -16316,4 +16658,74 @@ export function requireAdapterOptions(value: AdapterOptions | SectionOptions): A
 export function requireSectionOptions(value: AdapterOptions | SectionOptions): SectionOptions {
 	if (!isSectionOptions(value)) throw new Error('Expected SectionOptions from export().')
 	return value
+}
+
+/**
+ * Computes an independent step-by-step `backbone.predict` reference answer for `LearnJudge`
+ * constrained candidate readout over one question.
+ */
+export async function computeReferenceReadoutAnswer(
+	backbone: BackboneInterface,
+	state: string,
+	question: JudgeQuestion,
+): Promise<JudgeAnswer> {
+	const keys = collectQuestionKeys(question)
+	const instructions =
+		question.instructions === undefined
+			? undefined
+			: typeof question.instructions === 'string'
+				? question.instructions
+				: JSON.stringify(question.instructions)
+	const promptText =
+		instructions === undefined ? `${state}\nAnswer:` : `${state}\n${instructions}\nAnswer:`
+	const prompt = backbone.tokenizer.encode(promptText)
+	const prefix = backbone.tokenizer.encode('')
+	const scores = new Float64Array(keys.length)
+	for (let index = 0; index < keys.length; index += 1) {
+		const key = keys[index] ?? ''
+		const encoded = backbone.tokenizer.encode(` ${key}`)
+		const candidate = prefix.length === 1 && encoded[0] === prefix[0] ? encoded.slice(1) : encoded
+		const reference = await computeStepScoreReference(
+			backbone,
+			[...prompt, ...candidate],
+			prompt.length,
+		)
+		scores[index] = reference.logprobs.reduce((sum, value) => sum + value, 0)
+	}
+	const masses = computeMasses(scores, backbone.strict)
+	const total = masses.reduce((sum, mass) => sum + mass, 0)
+	const probabilities = Array.from(masses, (mass) => mass / total)
+	return buildHeadAnswer(question, keys, probabilities)
+}
+
+/**
+ * Runs a seeded constrained sampling loop over `SchemaMask` and `Sampler`, verifying every masked
+ * draw advances cleanly until EOS.
+ */
+export function runConstrainedSampling(
+	schema: SchemaDocument,
+	seed: number,
+	maxTokens = 64,
+): {
+	readonly text: string
+	readonly tokens: readonly number[]
+	readonly accepted: boolean
+	readonly mask: SchemaMask
+} {
+	const { tokenizer, vocabulary, endId } = createSchemaTestTokenizer()
+	const mask = new SchemaMask({ grammar: compileSchemaGrammar(schema), tokenizer, vocabulary })
+	const sampler = createSampler({ temperature: 0.7, topK: 16, topP: 0.95, seed, mask })
+	const random = seededRandom(seed)
+	const emitted: number[] = []
+	let accepted = false
+	for (let step = 0; step < maxTokens; step += 1) {
+		const logits = Float32Array.from({ length: vocabulary }, () => random() * 4 - 2)
+		const token = sampler.sample(logits, emitted)
+		if (token === endId) {
+			accepted = true
+			break
+		}
+		emitted.push(token)
+	}
+	return { text: tokenizer.decode(emitted), tokens: emitted, accepted, mask }
 }

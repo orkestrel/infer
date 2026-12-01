@@ -29,6 +29,7 @@ import {
 	buildTinyWeights,
 	computeReferenceDistribution,
 	computeReferenceFeature,
+	computeReferenceReadoutAnswer,
 	createRecordingExecutor,
 	JUDGE_QUESTIONS,
 	TINY_ARCHITECTURE,
@@ -340,5 +341,121 @@ describe('LearnJudge', () => {
 		const alone = await Promise.all([judge.ask(request, SIGNAL), judge.ask(other, SIGNAL)])
 		expect(answers).toStrictEqual(alone)
 		expect(pooled.model).toBe(judge.model)
+	})
+
+	it('answers unbound choice, score, and noul questions through constrained readout matching step-by-step score', async () => {
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: 96,
+		})
+		onTestFinished(() => backbone.destroy())
+		const judge = new LearnJudge({ backbone, readout: true })
+		expect(judge.model).toBe(`${LEARN_MODEL_PREFIX}${backbone.digest}`)
+		const result = await judge.ask(request, SIGNAL)
+		expect(() => requireJudgeResult(request, result)).not.toThrow()
+		expect(result.refusals).toBeUndefined()
+		for (const [id, question] of Object.entries(JUDGE_QUESTIONS)) {
+			const expected = await computeReferenceReadoutAnswer(backbone, STATE, question)
+			const actual = requireValue(result.answers[id], `a readout answer for ${id}`)
+			expect(scanJudgmentTies(question, actual)).toStrictEqual([])
+			const actualProbs =
+				actual.form === 'noul'
+					? [actual.noul, 1 - actual.noul]
+					: actual.form === 'score'
+						? actual.probabilities
+						: Object.values(actual.probabilities)
+			const expectedProbs =
+				expected.form === 'noul'
+					? [expected.noul, 1 - expected.noul]
+					: expected.form === 'score'
+						? expected.probabilities
+						: Object.values(expected.probabilities)
+			expect(actualProbs).toHaveLength(expectedProbs.length)
+			expect(
+				actualProbs.every((value, lane) => Math.abs(value - (expectedProbs[lane] ?? 0)) < 1e-4),
+			).toBe(true)
+			expect(measureAnswer(actual).probability).toBeGreaterThan(0)
+		}
+	})
+
+	it('combines bound fitted heads with constrained readout for unbound questions and supports pools', async () => {
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: 96,
+		})
+		onTestFinished(() => backbone.destroy())
+		const choiceFixture = await buildHeadFixture(JUDGE_QUESTIONS.choice, backbone.digest, 1, 11)
+		const choiceHead = await createHead(
+			new MemorySource(buildHeadGGUF(choiceFixture.record, choiceFixture.weights)),
+			{ backbone },
+		)
+		const hybrid = new LearnJudge({ backbone, heads: [choiceHead], readout: true })
+		const headOnly = new LearnJudge({ backbone, heads: [choiceHead] })
+		const readoutOnly = new LearnJudge({ backbone, readout: true })
+		const combined = await hybrid.ask(request, SIGNAL)
+		expect(combined.refusals).toBeUndefined()
+		expect(combined.answers['choice']).toStrictEqual(
+			(await headOnly.ask({ state: STATE, questions: { choice: JUDGE_QUESTIONS.choice } }, SIGNAL))
+				.answers['choice'],
+		)
+		expect(combined.answers['noul']).toStrictEqual(
+			(await readoutOnly.ask({ state: STATE, questions: { noul: JUDGE_QUESTIONS.noul } }, SIGNAL))
+				.answers['noul'],
+		)
+
+		const pool = await createBackbonePool({
+			create: async () =>
+				createBackbone(new MemorySource(BASE), {
+					executor: new SerialExecutor(),
+					strict: true,
+					limit: 96,
+				}),
+			size: 2,
+		})
+		onTestFinished(() => pool.destroy())
+		const pooled = new LearnJudge({ backbone: pool, readout: true })
+		expect(
+			await pooled.ask({ state: STATE, questions: { noul: JUDGE_QUESTIONS.noul } }, SIGNAL),
+		).toStrictEqual(
+			await readoutOnly.ask({ state: STATE, questions: { noul: JUDGE_QUESTIONS.noul } }, SIGNAL),
+		)
+	})
+
+	it('refuses a readout prompt past the backbone limit with QUESTION before scoring and preserves partial answers on abort', async () => {
+		const tightRecording = createRecordingExecutor(new SerialExecutor())
+		const tight = await createBackbone(new MemorySource(BASE), {
+			executor: tightRecording.executor,
+			strict: true,
+			limit: 12,
+		})
+		onTestFinished(() => tight.destroy())
+		const tightJudge = new LearnJudge({ backbone: tight, readout: true })
+		const overflow = await tightJudge.ask(request, SIGNAL).catch((caught: unknown) => caught)
+		expect(isJudgeError(overflow)).toBe(true)
+		expect(overflow).toMatchObject({ code: 'QUESTION' })
+		expect(tightRecording.multiplies.count).toBe(0)
+
+		const controller = new AbortController()
+		const stopping = createRecordingExecutor(new SerialExecutor(), (count) => {
+			if (count === 30) controller.abort()
+		})
+		const aborting = await createBackbone(new MemorySource(BASE), {
+			executor: stopping.executor,
+			strict: true,
+			limit: 96,
+		})
+		onTestFinished(() => aborting.destroy())
+		const cancelled = new LearnJudge({ backbone: aborting, readout: true })
+		const abortError = await cancelled
+			.ask(
+				{ state: STATE, questions: { noul: JUDGE_QUESTIONS.noul, choice: JUDGE_QUESTIONS.choice } },
+				controller.signal,
+			)
+			.catch((caught: unknown) => caught)
+		expect(isJudgeAbortError(abortError)).toBe(true)
+		expect(abortError).toHaveProperty(['partial', 'answers', 'noul', 'form'], 'noul')
+		expect(abortError).not.toHaveProperty(['partial', 'answers', 'choice'])
 	})
 })

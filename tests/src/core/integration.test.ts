@@ -296,8 +296,8 @@ describe('provider decision matrix', () => {
 
 	it('catches planted runtime and matrix defects in negative controls', async () => {
 		const matrix = readProviderMatrix()
-		const admittedSchema = await collectProviderMatrixCases({ admitSchema: true })
-		expect(scanMatrixCases(matrix, admittedSchema).length).toBeGreaterThan(0)
+		const refusedSchema = await collectProviderMatrixCases({ refuseSchema: true })
+		expect(scanMatrixCases(matrix, refusedSchema).length).toBeGreaterThan(0)
 		const droppedSlot = await collectProviderMatrixCases({ dropSlot: true })
 		expect(scanMatrixCases(matrix, droppedSlot).length).toBeGreaterThan(0)
 		const firstRow = requireValue(matrix.rows[0], 'first provider row')

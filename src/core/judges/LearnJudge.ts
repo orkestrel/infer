@@ -11,6 +11,7 @@ import type {
 	HeadInterface,
 	HeadRecord,
 	LearnJudgeOptions,
+	ScoreResult,
 } from '../types.js'
 import {
 	buildJudgeResult,
@@ -23,6 +24,7 @@ import { isLearnError, LearnError } from '../errors.js'
 import {
 	admitJudgeRequest,
 	buildHeadAnswer,
+	computeMasses,
 	computeSignature,
 	matchesHeadLabels,
 	matchesTokenBound,
@@ -64,19 +66,19 @@ export class LearnJudge implements JudgeInterface {
 	readonly #model: string
 	readonly #backbone: BackboneInterface
 	readonly #heads: ReadonlyMap<Digest, readonly [head: HeadInterface, record: HeadRecord]>
+	readonly #readout: boolean
 
 	/**
-	 * Creates a judge over a backbone and the heads fitted on it.
+	 * Creates a judge over a backbone, optional fitted heads, and optional constrained candidate
+	 * readout over `backbone.score`.
 	 *
-	 * @param options - The judge's id, name, backbone, and heads
+	 * @param options - The judge's id, name, backbone, heads, and readout switch
 	 */
 	constructor(options: LearnJudgeOptions) {
 		const backbone = options.backbone
-		const heads = options.heads.map((head): readonly [HeadInterface, HeadRecord, Digest] => [
-			head,
-			head.record,
-			head.digest,
-		])
+		const heads = (options.heads ?? []).map(
+			(head): readonly [HeadInterface, HeadRecord, Digest] => [head, head.record, head.digest],
+		)
 		const unbound = heads.find(
 			([, record]) =>
 				record.base !== backbone.digest || record.depth > backbone.architecture.layers,
@@ -103,6 +105,7 @@ export class LearnJudge implements JudgeInterface {
 		].join('+')}`
 		this.#backbone = backbone
 		this.#heads = bindings
+		this.#readout = options.readout ?? false
 	}
 
 	get id(): string {
@@ -144,11 +147,15 @@ export class LearnJudge implements JudgeInterface {
 			},
 		)
 		const answered = new Set(bound.map(([id]) => id))
-		const refusals: Readonly<Record<string, Refusal>> = Object.fromEntries(
-			questions
-				.filter(([id]) => !answered.has(id))
-				.map(([id, question]) => [id, { missing: collectQuestionKeys(question) }]),
-		)
+		const unbound = questions.filter(([id]) => !answered.has(id))
+		const plans = this.#readout
+			? unbound.map(([id, question]) => this.#planReadout(id, state, question))
+			: []
+		const refusals: Readonly<Record<string, Refusal>> = this.#readout
+			? {}
+			: Object.fromEntries(
+					unbound.map(([id, question]) => [id, { missing: collectQuestionKeys(question) }]),
+				)
 		const refused: JudgeResult = {
 			model,
 			answers: {},
@@ -173,7 +180,94 @@ export class LearnJudge implements JudgeInterface {
 				),
 			})
 		}
+		for (const [id, question, keys, prompt, candidates] of plans) {
+			if (signal.aborted) throw new JudgeAbortError(buildJudgeResult(model, [refused, ...log]))
+			const scores = new Float64Array(candidates.length)
+			for (let index = 0; index < candidates.length; index += 1) {
+				if (signal.aborted) throw new JudgeAbortError(buildJudgeResult(model, [refused, ...log]))
+				const candidate = candidates[index] ?? []
+				const reading = await this.#score([...prompt, ...candidate], prompt.length, signal, [
+					refused,
+					...log,
+				])
+				scores[index] = reading.logprobs.reduce((sum, value) => sum + value, 0)
+			}
+			const masses = computeMasses(scores, this.#backbone.strict)
+			const total = masses.reduce((sum, mass) => sum + mass, 0)
+			const probabilities = Array.from(masses, (mass) => mass / total)
+			log.push({
+				model,
+				answers: {
+					[id]: buildHeadAnswer(question, keys, probabilities),
+				},
+			})
+		}
 		return buildJudgeResult(model, [refused, ...log])
+	}
+
+	// Prepares and bounds the prompt and candidate token sequences for one constrained readout question.
+	#planReadout(
+		id: string,
+		state: string,
+		question: JudgeQuestion,
+	): readonly [
+		id: string,
+		question: JudgeQuestion,
+		keys: readonly string[],
+		prompt: readonly number[],
+		candidates: ReadonlyArray<readonly number[]>,
+	] {
+		const { limit } = this.#backbone
+		const keys = collectQuestionKeys(question)
+		const instructions =
+			question.instructions === undefined
+				? undefined
+				: typeof question.instructions === 'string'
+					? question.instructions
+					: JSON.stringify(question.instructions)
+		const promptText =
+			instructions === undefined ? `${state}\nAnswer:` : `${state}\n${instructions}\nAnswer:`
+		const prompt = this.#tokenize(promptText)
+		const prefix = this.#tokenize('')
+		const candidates = keys.map((key) => {
+			const encoded = this.#tokenize(` ${key}`)
+			const stripped = prefix.length === 1 && encoded[0] === prefix[0] ? encoded.slice(1) : encoded
+			const total = prompt.length + stripped.length
+			if (prompt.length === 0 || stripped.length === 0 || total > limit) {
+				throw new JudgeError(
+					'QUESTION',
+					`judge error: constrained readout for ${id} encodes to ${total} tokens; the judge reads 1 to ${limit}`,
+					{ context: { question: id, tokens: total, limit } },
+				)
+			}
+			return stripped
+		})
+		return [id, question, keys, prompt, candidates]
+	}
+
+	// Scores one candidate continuation through backbone.score, translating aborts into JudgeAbortError.
+	async #score(
+		sequence: readonly number[],
+		prompt: number,
+		signal: AbortSignal,
+		finished: readonly JudgeResult[],
+	): Promise<ScoreResult> {
+		if (this.#backbone.score === undefined) {
+			throw new LearnError(
+				'The learn judge readout needs a backbone that supports score; use a backbone whose forward implements score, such as the default KernelForward.',
+				{ code: 'UNSUPPORTED' },
+			)
+		}
+		try {
+			return await this.#backbone.score(sequence, { prompt, signal })
+		} catch (error) {
+			if (!signal.aborted) throw error
+			const cancelled = isLearnError(error) && error.code === 'ABORT'
+			throw new JudgeAbortError(
+				buildJudgeResult(this.#model, finished),
+				cancelled ? undefined : { cause: error },
+			)
+		}
 	}
 
 	// Encodes the state's text, refusing a state past the limit, by its bytes before encoding and by

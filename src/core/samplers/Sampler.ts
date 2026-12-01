@@ -1,5 +1,5 @@
 import type { RandomFunction } from '@orkestrel/contract'
-import type { SamplerInterface, SamplerOptions } from '../types.js'
+import type { MaskState, SamplerInterface, SamplerOptions, SchemaMaskInterface } from '../types.js'
 import { seededRandom } from '@orkestrel/contract'
 import { LearnError } from '../errors.js'
 import {
@@ -42,11 +42,14 @@ export class Sampler implements SamplerInterface {
 	readonly #presence: number
 	readonly #seed: number
 	readonly #random: RandomFunction
+	readonly #mask: SchemaMaskInterface | undefined
+	#state: MaskState | undefined
 
 	/**
 	 * Creates a sampler from its options.
 	 *
-	 * @param options - The temperature, the top-k and top-p cuts, the presence penalty, and the seed
+	 * @param options - The temperature, the top-k and top-p cuts, the presence penalty, the seed, and
+	 * an optional schema mask
 	 */
 	constructor(options: SamplerOptions = {}) {
 		checkSamplerOptions(options)
@@ -57,6 +60,8 @@ export class Sampler implements SamplerInterface {
 		this.#seed =
 			options.seed ?? new DataView(crypto.getRandomValues(new Uint8Array(4)).buffer).getUint32(0)
 		this.#random = seededRandom(this.#seed)
+		this.#mask = options.mask
+		this.#state = options.mask?.reset()
 	}
 
 	get seed(): number {
@@ -89,10 +94,29 @@ export class Sampler implements SamplerInterface {
 				context: { id: fault },
 			})
 		}
-		const scores = penalizePresence(logits, tokens, this.#presence)
-		if (this.#temperature === 0) return computeTopK(scores, 1)[0] ?? 0
-		const order = computeTopK(scores, this.#topK ?? scores.length)
-		const kept = order.subarray(0, computeTopP(scores, order, this.#topP))
-		return kept[computeDraw(computeSoftmax(scores, kept, this.#temperature), this.#random())] ?? 0
+		const penalized = penalizePresence(logits, tokens, this.#presence)
+		const mask = this.#mask
+		const state = this.#state
+		const scores =
+			mask !== undefined && state !== undefined
+				? penalized === logits
+					? new Float32Array(logits)
+					: penalized
+				: penalized
+		if (mask !== undefined && state !== undefined) {
+			mask.mask(state, scores)
+		}
+		const order =
+			this.#temperature === 0 ? undefined : computeTopK(scores, this.#topK ?? scores.length)
+		const kept =
+			order === undefined ? undefined : order.subarray(0, computeTopP(scores, order, this.#topP))
+		const token =
+			kept === undefined
+				? (computeTopK(scores, 1)[0] ?? 0)
+				: (kept[computeDraw(computeSoftmax(scores, kept, this.#temperature), this.#random())] ?? 0)
+		if (mask !== undefined && state !== undefined) {
+			this.#state = mask.advance(state, token)
+		}
+		return token
 	}
 }
