@@ -12,44 +12,49 @@ kept every piece before publication: "they are still important parts of the pack
 want to publish without them". Items 4 and 7 closed in step 1 (`learn-step1-closed`, `36187ae`;
 audit closed at `60c3611` on 2026-11-29). Item 5 closed in step 2 on 2026-11-30
 (`learn-step2-closed`, `bb24b76`; independent `orkestrel-falsify` audit closed at `a153502`,
-`VERDICT: PASS`). Item 6 runs with `@orkestrel/train`'s items 2 and 3, first in a preparation step
-after item 5, then in a training step on both hosts. The release follows.
+`VERDICT: PASS`). Step 3 (`.orkestrel/learn/designs/prepare-finetuning.md`, item 16 and item 6's
+preparation loader alongside `@orkestrel/train` item 2's file formats) closed on 2026-12-01
+(`.orkestrel/learn/step3-audit-verdict.md`, `VERDICT: PASS`; `@orkestrel/template@0.0.18`
+`3bb22d7`, `@orkestrel/learn` `f85c7438`, `@orkestrel/train` `7f0bea4`). Step 4 (Waves 4A–4D,
+`.orkestrel/learn/designs/step4-scope-audit.md` and `.orkestrel/learn/designs/finetune-and-perf.md`)
+executes item 6 alongside pulled items 9, 11, 20a (`traceSections`), 22, 23, continuous batching
+(`BatchScheduler.step`, paged KV, prefix cache, `F16`/`Q8_0` KV), WASM SIMD (`4x4`/`4x8`, Relaxed
+`i8` dot, physical-core `NodeThreadHost`), and Chromium WebGPU acceleration (`subgroups`,
+`shader-f16`, 2D tiled GEMM, GPU `argmax`/`topK`, off-main-thread `WorkerForward`) paired with
+`@orkestrel/train` items 2, 3, 4, 5, 8, 11a (`diffWeights`), 12, and 14. The release follows in
+step 5.
 
 - **6.** Load the adapters `@orkestrel/train` writes: GGUF LoRA adapters that llama.cpp also reads, over
-  both families, in decisions and generation. Its loader lands in the preparation step beside
-  `@orkestrel/train` item 2's file formats.
+  both families, in decisions and generation. Its loader and four-runtime unmerged/merged GGUF LoRA
+  plus PEFT interop landed in step 3 (`f85c7438`).
   - Because `ollama.exe` `0.40.19` removed runtime LoRA `ADAPTER` support (2026-11-30 probe and
     user ruling), runtime unmerged GGUF LoRA interop is proved against `learn` and bundled
-    `llama.cpp` (`llama-server --lora`) across both families before any training, while
-    `ollama.exe` `0.40.19` loads and serves `@orkestrel/train`'s `mergeGGUF`-merged weights
-    through `/api/create` on both families.
-  - It closes with `@orkestrel/train` item 2, when learn and bundled `llama.cpp` load train's
-    adapter across both families, `ollama.exe` `0.40.19` serves the `mergeGGUF`-merged file, and
-    the fine-tuned adapter beats the untrained model on a sealed test of generated records (the
-    user, 2026-11-28 and 2026-11-30).
+    `llama.cpp` (`llama-server --lora`) across both families, while `ollama.exe` `0.40.19` loads and
+    serves `@orkestrel/train`'s `mergeGGUF`-merged weights through `/api/create` on both families.
+  - Step 4 Wave 4D closes item 6 with `@orkestrel/train` item 2, when learn and bundled `llama.cpp`
+    load train's fitted adapter across both families, `ollama.exe` `0.40.19` serves the `mergeGGUF`-merged
+    file (`Q8_0` and `F32`), and both LoRA and surgical/LISA section-retrained models beat the
+    untrained headroom on `../train/studies/records/` (`permit` `countFlips <= 0.01875`, user rulings
+    of 2026-11-28 and 2026-11-30).
   - After `@orkestrel/learn` and `@orkestrel/train` publish, after rows exist that no hosted model
     wrote or labelled (`.orkestrel/learn/tenets.md`, "Provenance"; the user, 2026-11-25 and
     2026-11-28), read a Qwen3.5 decision head against SmolLM2's on a sealed set, the memory
     study's formal-record corrections on a fresh sealed study-register set against `tev1`
     (`713e0af`), and item 6's fine-tuned adapter against `tev1`.
 
-Items 8 onward open on their trigger, not in sequence.
+Items 9 onward list Step 4 pulled capabilities and post-publish triggered items (retired items 8 and 16 closed in main and `@orkestrel/template@0.0.18`).
 
-- **8.** When a host reports a close failure, or at the next unit that edits `FileSource.read` in
-  `src/server/sources/FileSource.ts`, make a failing `handle.close()` in its `finally` keep the read's
-  own outcome. Today it surfaces a raw host error. The R2 closure check raised it as an advisory on
-  2026-11-20.
-- **9.** When a consumer's bar falls under the judge's p50 at the admitted limit (120.6 ms on 15 Node
-  workers, 2026-11-20), move normalize, rotation, and the residual add into the kernel. U10 measured
-  that work at about 15 ms per call on the calling thread. Keep `PARITY_DIGEST` bit-equal under `strict`.
-  Item 4's 450 ms bar on Qwen3.5-0.8B holds on the graphics path in a page, and on 15 Node workers
-  that file's p50 at depth 12 reads 548.5 to 593.7 ms, recorded with no bar (the user, 2026-11-29),
-  so item 9 waits on its trigger.
+- **9.** **Pulled into Step 4 Wave 4A (`s4-learn-core-math`):** emit fused WASM `normalize`, `rotate`,
+  `unit`, `decay`, and `add` exports in `buildKernel` (dispatched across worker shares; `f64` lane
+  order under `strict` keeping `PARITY_DIGEST` bit-equal and vectorized `f32x4` under `strict: false`),
+  eliminating scalar JS loops across both inference and Step 4 training passes while targeting
+  `<= 390 ms` p50 on depth-12 `Qwen3.5-0.8B` (under the 450 ms bar).
 - **10.** When a unit shows a kernel needs to write a typed array its caller passed in, put the
   output-parameter exemption to the user. U10 showed one need: widening the base straight into the
   weight memory, worth up to 110 ms per load. Hold the temporary copy until then. Owner: the user.
-- **11.** When an arm reads it above chance, add a constrained option readout to the judge beside the
-  fitted heads.
+- **11.** **Pulled into Step 4 Wave 4C (`s4-learn-constrained`):** add constrained candidate option readout
+  to `LearnJudge` over `Backbone.score` (and `BatchScheduler` shared prompt KV) beside fitted
+  decision heads, preventing `<think>` and formatting refusals on `noul`/`choice` answers.
 - **12.** On the user's word, adopt TypeGPU and the `webgpu` package for item 5's kernels in place of
   WGSL written directly. Owner: the user.
 - **13.** At the next `@orkestrel/codec` pass, move a byte-join primitive into codec, then replace
@@ -64,16 +69,6 @@ Items 8 onward open on their trigger, not in sequence.
   and `@orkestrel/study/server` imports `@orkestrel/agent` statically. Item 4 met a fourth: Study runs
   one trial or all of them, not a resumable group within a time budget, so the Qwen3.5 recording paid
   one startup per trial (`.orkestrel/debrief.md` D97).
-- **16.** In the preparation step for `@orkestrel/train`'s fine-tuning, before publication (the user,
-  2026-11-28), move learn's Jinja subset into `@orkestrel/template`, by the user's direction of
-  2026-11-20. Learn and train then render chat templates through it. Template becomes a template language in the shape of
-  `@orkestrel/html` and `@orkestrel/markdown`: one parse into a typed tree, then renders as projections
-  of that tree, with nodes that interoperate with theirs, so a section of a chat response can be placed
-  into a tree and rendered later. Keep today's `{{name}}` fill working for `@orkestrel/interpret` and
-  `@orkestrel/scaffold`. Start from `.orkestrel/learn/research/template.md`, the fleet survey the user asked for.
-  Read the moved engine against a second Jinja engine that runs without Python, such as llama.cpp's:
-  item 2's audit (2026-11-21) could check the subset only against references derived by hand from
-  Jinja's documented semantics.
 - **17.** At the next `@orkestrel/test` pass, add a host-load reader to its server face, reading the
   CPU busy share and free memory over a measurement, so every speed reading reports the host's other
   load from one shared reader, as `.claude/rules/quality.md` § Performance asks. Item 2's speed
@@ -96,10 +91,12 @@ Items 8 onward open on their trigger, not in sequence.
 
   No JPEG encoder is needed (the user, 2026-11-28: no npm package for test images).
 
-- **20.** When a sealed read isolates a class of generated-text error that an adapter fit does not fix,
-  trace it to a layer and a position by activation patching and attribution over
-  `@orkestrel/train`'s backward pass, read on SmolLM2-135M or Qwen3.5-0.8B first
-  (`.orkestrel/learn/research/editing.md`). No published work traces Qwen3.5's recurrent layers yet.
+- **20.** **Split between Step 4 and post-publication:** **Step 4 Wave 4C (`20a`, in `s4-train-harness`)**
+  adds `traceSections` (per-layer and per-matrix gradient-norm attribution over Step 4's backward pass
+  in `learn` and `@orkestrel/train`, selecting blocks and matrices for surgical/LISA section retraining).
+  Full `O(layers * tokens)` causal activation-patching sweeps (`20b`, `.orkestrel/learn/research/editing.md`)
+  remain post-publication when a sealed read isolates a generated-text error class that an adapter fit
+  leaves unresolved.
 - **21.** After learn and train are published, as the first model family added then (the user,
   2026-11-29: "Agreed, make sure it is part of the plans"), run mixture-of-experts models: a router
   that sends each token to a few expert blocks, top-k selection, shared experts, the expert matrices
@@ -107,16 +104,17 @@ Items 8 onward open on their trigger, not in sequence.
   `granite3.1-moe:1b-instruct-q4_K_M` from Ollama (1.33 billion weights, about 0.43 billion active,
   834 MB), read against Ollama on a sealed set (`.orkestrel/learn/research/clustering-moe.md`; 6 to
   8 hours, and about 2 for the browser's GPU path). `@orkestrel/train` item 13 trains it.
-- **22.** **Schema and grammar-constrained decoding** (prioritized right after step 5 publication):
+- **22.** **Schema and grammar-constrained decoding (pulled into Step 4 `W4.1b` `s4-learn-schema-mask`):**
   lift `LearnProvider`'s refusal of `options.schema` (`guides/learn.md` § Deferred and limits) by
-  implementing JSON-schema and grammar-constrained token masking in `src/core` over
-  `@orkestrel/contract` schemas on both Node and Chromium so 135M–1.5B models reliably emit
-  structured tool and JSON outputs.
-- **23.** **WebGPU (`GraphicsForward`) feature parity and hybrid-GPU diagnostics** (prioritized right
-  after step 5 publication): bring `GraphicsForward` to parity with CPU `ThreadForward` by adding
-  WGSL vision `Encoder` passes, GPU multi-slot KV and DeltaNet `save`/`load`, WebGPU MTP `Drafter`
-  support, and explicit selected-adapter diagnostics (vendor, architecture, integrated-vs-discrete
-  visibility, and measured buffer/memory ceilings) in `chooseDevice`.
+  implementing `SchemaMask` (`compileSchemaGrammar`) JSON-schema and grammar-constrained token masking
+  in `src/core` over `@orkestrel/contract` schemas on both Node and Chromium so 135M–1.5B models
+  reliably emit structured tool and JSON outputs.
+- **23.** **WebGPU (`GraphicsForward`) feature parity and hybrid-GPU diagnostics (pulled into Step 4
+  Wave 4B `s4-learn-webgpu` / `W4.2b` and `W4.5b`):** bring `GraphicsForward` to parity with CPU
+  `ThreadForward` by adding GPU multi-slot KV and DeltaNet `save`/`load`, `prefill`/`verify` plus
+  WebGPU MTP `Drafter` support, explicit selected-adapter diagnostics (vendor, architecture,
+  integrated-vs-discrete tier, and `subgroups`/`shader-f16` capability flags) in `chooseDevice`, and
+  image-embedding `predict` plus WGSL vision `Encoder` passes.
 - **24.** **Offline-first single-bundle static PWA and local COOP/COEP launcher** (after step 5
   publication): package the offline browser app as a static-served-offline PWA (Service Worker
   asset caching, `@orkestrel/indexeddb` `CachedSource` for base GGUFs, and `IndexedDBCheckpointStore`
