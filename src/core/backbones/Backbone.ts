@@ -1,5 +1,7 @@
 import type { EmitterInterface } from '@orkestrel/emitter'
 import type {
+	AdapterInterface,
+	AdaptOptions,
 	Architecture,
 	BackboneEventMap,
 	BackboneInterface,
@@ -22,10 +24,12 @@ import type {
 	SequenceEntry,
 	TokenizerInterface,
 } from '../types.js'
+import { isFiniteNumber } from '@orkestrel/contract'
 import { Emitter } from '@orkestrel/emitter'
 import { LLAMA_TENSORS, ROUND_ROWS } from '../constants.js'
 import { LearnError } from '../errors.js'
 import {
+	checkAdapterBinding,
 	checkBackboneOptions,
 	checkCount,
 	checkDestroyed,
@@ -40,6 +44,7 @@ import {
 	matchesCount,
 	matchesOutOfVocabulary,
 	quoteFaultText,
+	renderNumber,
 	sumDrafterResults,
 } from '../helpers.js'
 import { KernelForward } from '../forwards/KernelForward.js'
@@ -147,6 +152,7 @@ export class Backbone implements BackboneInterface {
 	#state: DeltaState | undefined
 	#key: string | undefined
 	#parked: ReadonlyMap<string, CacheSlot> = new Map()
+	#adapter: AdapterInterface | undefined
 	#destroyed = false
 
 	/**
@@ -154,20 +160,22 @@ export class Backbone implements BackboneInterface {
 	 *
 	 * @remarks
 	 * Thrown with the `ARGUMENT` code as `checkBackboneOptions` states, when the memory holds fewer
-	 * bytes than the `weights` layout's `length`, and for a `slots` that is no positive integer; and
-	 * with the `UNSUPPORTED` code for more than one slot over a forward that leaves `save` or `load`
-	 * out.
+	 * bytes than the `weights` layout's `length`, for a `slots` that is no positive integer, or for
+	 * an adapter with a non-finite scale; with the `BINDING` code when an initial adapter does not
+	 * fit the base architecture or digest; and with the `UNSUPPORTED` code for more than one slot
+	 * over a forward that leaves `save` or `load` out, or an active initial adapter over a forward
+	 * that leaves `adapt` out.
 	 *
 	 * @param options - The context the executor started on, where the base's weights sit in its
 	 * memory, the started executor, which the backbone then owns, the digest and the tokenizer of the
 	 * base file, whether the base ties its output projection to its embedding, the forward seam,
-	 * which the backbone then owns, the event hooks and their error handler, and the most cache slots
-	 * it keeps. Default forward: a `KernelForward` over the context, the weights, and the executor.
-	 * Default slots: 1.
+	 * which the backbone then owns, an optional initial LoRA adapter, the event hooks and their error
+	 * handler, and the most cache slots it keeps. Default forward: a `KernelForward` over the
+	 * context, the weights, and the executor. Default slots: 1.
 	 */
 	constructor(options: BackboneOptions) {
 		checkBackboneOptions(options)
-		const { context, weights, executor, digest, tokenizer, tied } = options
+		const { context, weights, executor, digest, tokenizer, tied, adapter } = options
 		const slots = options.slots ?? 1
 		checkCount(slots, 'A backbone', 'slots')
 		const bytes = context.memory.buffer.byteLength
@@ -177,11 +185,33 @@ export class Backbone implements BackboneInterface {
 				{ code: 'ARGUMENT', context: { bytes, needed: weights.length } },
 			)
 		}
-		const forward = options.forward ?? new KernelForward({ context, weights, executor })
+		if (adapter !== undefined) {
+			if (!isFiniteNumber(adapter.scale)) {
+				throw new LearnError(
+					`A backbone adapter needs a finite scale; it received ${renderNumber(adapter.scale)}.`,
+					{ code: 'ARGUMENT', context: { scale: adapter.scale } },
+				)
+			}
+			checkAdapterBinding(adapter, context.architecture, digest)
+		}
+		const forward =
+			options.forward ??
+			new KernelForward({
+				context,
+				weights,
+				executor,
+				...(adapter === undefined ? {} : { adapter }),
+			})
 		if (slots > 1 && (forward.save === undefined || forward.load === undefined)) {
 			throw new LearnError(
 				`A backbone keeps ${slots} cache slots only over a forward that saves and loads its cache, and its forward leaves save or load out; load it with one slot, or on a forward that saves and loads, such as the default KernelForward.`,
 				{ code: 'UNSUPPORTED', context: { slots } },
+			)
+		}
+		if (adapter !== undefined && adapter.scale !== 0 && forward.adapt === undefined) {
+			throw new LearnError(
+				'The backbone runs over a forward seam that does not support adapters; use a forward that implements adapt, such as the default KernelForward.',
+				{ code: 'UNSUPPORTED' },
 			)
 		}
 		this.#context = context
@@ -193,6 +223,7 @@ export class Backbone implements BackboneInterface {
 		this.#tied = tied
 		this.#hybrid = weights.blocks.some((block) => block.mixer === 'delta')
 		this.#round = computeRoundLayout(context.architecture, weights.length)
+		this.#adapter = adapter
 		this.#emitter = new Emitter<BackboneEventMap>(options)
 	}
 
@@ -218,6 +249,56 @@ export class Backbone implements BackboneInterface {
 
 	get limit(): number {
 		return this.#context.limit
+	}
+
+	get adapter(): AdapterInterface | undefined {
+		return this.#adapter
+	}
+
+	/**
+	 * Binds, rescales, or clears the active LoRA adapter on this backbone, serialized behind in-flight
+	 * forwards, clearing cached KV/delta/parked slots whenever `(adapter?.digest, scale)` changes.
+	 *
+	 * @remarks
+	 * Rejects with `DESTROYED` after `destroy`, `ABORT` when `options.signal` aborts, `ARGUMENT`
+	 * when the scale is non-finite, `BINDING` when the adapter does not fit the backbone's
+	 * architecture or digest, and `UNSUPPORTED` when an active adapter is requested over a forward
+	 * that leaves `adapt` out.
+	 *
+	 * @param adapter - The LoRA adapter to bind, or undefined to clear
+	 * @param options - Optional scale override and abort signal
+	 */
+	async adapt(adapter?: AdapterInterface, options?: AdaptOptions): Promise<void> {
+		this.#check(options?.signal, 'The adapter switch')
+		if (options?.scale !== undefined && !isFiniteNumber(options.scale)) {
+			throw new LearnError(
+				`A backbone adapter needs a finite scale; it received ${renderNumber(options.scale)}.`,
+				{ code: 'ARGUMENT', context: { scale: options.scale } },
+			)
+		}
+		const scale = options?.scale ?? adapter?.scale
+		if (adapter !== undefined) {
+			if (!isFiniteNumber(scale)) {
+				throw new LearnError(
+					`A backbone adapter needs a finite scale; it received ${renderNumber(scale)}.`,
+					{ code: 'ARGUMENT', context: { scale } },
+				)
+			}
+			checkAdapterBinding(adapter, this.#context.architecture, this.#digest)
+			if (scale !== 0 && this.#forward.adapt === undefined) {
+				throw new LearnError(
+					'The backbone runs over a forward seam that does not support adapters; use a forward that implements adapt, such as the default KernelForward.',
+					{ code: 'UNSUPPORTED' },
+				)
+			}
+		}
+		const next =
+			adapter === undefined
+				? undefined
+				: scale === undefined || scale === adapter.scale
+					? adapter
+					: adapter.scaled(scale)
+		return this.#track(this.#adapt(Array.from(this.#forwards), next, options?.signal))
 	}
 
 	/**
@@ -591,6 +672,27 @@ export class Backbone implements BackboneInterface {
 	): Promise<void> {
 		await Promise.allSettled(prior)
 		this.#check(signal)
+	}
+
+	// Switches or clears the active adapter after earlier forwards settle, clearing cached KV, delta,
+	// and parked slot state whenever `(adapter?.digest, scale)` changes.
+	async #adapt(
+		prior: ReadonlyArray<Promise<unknown>>,
+		next: AdapterInterface | undefined,
+		signal: AbortSignal | undefined,
+	): Promise<void> {
+		await this.#follow(prior, signal)
+		const same = this.#adapter?.digest === next?.digest && this.#adapter?.scale === next?.scale
+		if (this.#forward.adapt !== undefined) {
+			await this.#forward.adapt(next === undefined ? {} : { adapter: next, scale: next.scale })
+		}
+		if (!same) {
+			this.#cached = []
+			this.#state = undefined
+			this.#parked = new Map()
+			this.#key = undefined
+		}
+		this.#adapter = next
 	}
 
 	// Runs a state cold from position 0. On a base of attention blocks alone it keeps the cached prefix

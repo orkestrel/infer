@@ -1,4 +1,7 @@
 import type {
+	AdaptCommand,
+	AdapterPair,
+	AdapterTarget,
 	BackboneInterface,
 	BackboneOptions,
 	ByteSourceInterface,
@@ -70,6 +73,8 @@ import type {
 import type { Result } from '@orkestrel/contract'
 import type { RecorderInterface } from '@orkestrel/test'
 import {
+	ADAPTER_KEYS,
+	ADAPTER_TARGET_SPECS,
 	buildByteTable,
 	buildCompletion,
 	buildGGUF,
@@ -85,6 +90,7 @@ import {
 	computeRoundLayout,
 	computeSignature,
 	computeTensorBytes,
+	computeTensorDimensions,
 	createBackbone,
 	createHead,
 	createSampler,
@@ -5560,6 +5566,10 @@ export function createRecordingForward(inner: KernelForward): RecordingForward {
 			shift: async (command: ShiftCommand) => {
 				commands.handler('shift', command.discard)
 				await inner.shift(command)
+			},
+			adapt: async (command: AdaptCommand) => {
+				commands.handler('adapt', command.scale ?? command.adapter?.scale)
+				await inner.adapt(command)
 			},
 			destroy: async () => {
 				commands.handler('destroy', undefined)
@@ -13502,3 +13512,216 @@ export const PASS_BLOCK_CASES: ReadonlyArray<
 		4,
 	],
 ])
+
+/** Describes one raw tensor entry written into a synthetic LoRA GGUF fixture. */
+export interface AdapterGGUFTensorSpec {
+	readonly name: string
+	readonly dimensions: readonly number[]
+	readonly format?: GGUFFormat
+	readonly values?: readonly number[]
+	readonly bytes?: Uint8Array
+}
+
+/** Configures a synthetic LoRA GGUF file built by `buildAdapterGGUF`. */
+export interface AdapterGGUFOptions {
+	readonly role?: string | null
+	readonly format?: string | null
+	readonly family?: string | null
+	readonly alpha?: number | null
+	readonly base?: string
+	readonly tensors: readonly AdapterGGUFTensorSpec[]
+}
+
+/**
+ * Builds one deterministic, valid `AdapterPair` matching `computeTensorDimensions` for an
+ * architecture layer and target stem, using dyadic values exact in F32, F16, and BF16.
+ *
+ * @param architecture - The target decoder architecture
+ * @param layer - Zero-based decoder block index
+ * @param target - LoRA projection target stem
+ * @param rank - Low-rank inner dimension. Default: `2`
+ * @param alpha - Positive scaling numerator. Default: `4`
+ * @param seed - Deterministic PRNG seed. Default: `7`
+ * @returns The frozen `AdapterPair`
+ */
+export function buildAdapterPair(
+	architecture: Architecture,
+	layer: number,
+	target: AdapterTarget,
+	rank = 2,
+	alpha = 4,
+	seed = 7,
+): AdapterPair {
+	const dimensions = computeTensorDimensions(`${target}.weight`, architecture)
+	const columns = dimensions[0] ?? 1
+	const rows = dimensions[1] ?? 1
+	const spec = ADAPTER_TARGET_SPECS[target]
+	const random = seededRandom(seed)
+	const down = Float32Array.from(
+		{ length: rank * columns },
+		() => (Math.floor(random() * 9) - 4) / 8,
+	)
+	const up = Float32Array.from({ length: rows * rank }, () => (Math.floor(random() * 9) - 4) / 8)
+	return Object.freeze({
+		name: `blk.${layer}.${target}.weight`,
+		layer,
+		group: spec.group,
+		slot: spec.slot,
+		target,
+		columns,
+		rows,
+		rank,
+		alpha,
+		down,
+		up,
+	})
+}
+
+/**
+ * Builds the bytes of a synthetic GGUF LoRA adapter file from metadata overrides and tensor specs.
+ *
+ * @param options - Metadata fields (`null` omits a key) and tensor entries
+ * @returns The encoded GGUF file bytes
+ */
+export function buildAdapterGGUF(options: AdapterGGUFOptions): Uint8Array<ArrayBuffer> {
+	const metadata = new Map<string, GGUFValue>([
+		[GGUF_KEYS.alignment, { encoding: 'uint32', value: GGUF_ALIGNMENT }],
+	])
+	const role = options.role === undefined ? 'adapter' : options.role
+	if (role !== null) metadata.set(ADAPTER_KEYS.role, { encoding: 'string', value: role })
+	const format = options.format === undefined ? 'lora' : options.format
+	if (format !== null) metadata.set(ADAPTER_KEYS.format, { encoding: 'string', value: format })
+	const family = options.family === undefined ? 'llama' : options.family
+	if (family !== null) metadata.set(GGUF_KEYS.architecture, { encoding: 'string', value: family })
+	const alpha = options.alpha === undefined ? 4 : options.alpha
+	if (alpha !== null) metadata.set(ADAPTER_KEYS.alpha, { encoding: 'float32', value: alpha })
+	if (options.base !== undefined) {
+		metadata.set(ADAPTER_KEYS.base, { encoding: 'string', value: options.base })
+	}
+	const encoded = options.tensors.map((tensor) => {
+		const dtype = tensor.format ?? 'F32'
+		const payload =
+			tensor.bytes ??
+			encodeFixtureValues(tensor.values ?? [], dtype === 'F16' || dtype === 'BF16' ? dtype : 'F32')
+		return {
+			name: tensor.name,
+			dimensions: tensor.dimensions,
+			format: dtype,
+			payload,
+		}
+	})
+	const ends = encoded.map((_, index) =>
+		encoded
+			.slice(0, index + 1)
+			.reduce((total, entry) => alignOffset(total + entry.payload.byteLength, GGUF_ALIGNMENT), 0),
+	)
+	const data = new Uint8Array(ends.at(-1) ?? 0)
+	for (const [index, entry] of encoded.entries()) {
+		data.set(entry.payload, ends[index - 1] ?? 0)
+	}
+	return buildGGUF(
+		metadata,
+		encoded.map((entry, index) => ({
+			name: entry.name,
+			dimensions: entry.dimensions,
+			format: entry.format,
+			offset: ends[index - 1] ?? 0,
+		})),
+		data,
+	)
+}
+
+/**
+ * Builds a complete valid GGUF LoRA adapter file targeting the given `(layer, target)` pairs on an
+ * architecture.
+ *
+ * @param architecture - The target decoder architecture
+ * @param specs - Pairs of `(layer, target)` to emit
+ * @param options - Optional rank, alpha, base digest, tensor dtype, and seed
+ * @returns The GGUF bytes
+ */
+export function buildTinyAdapterGGUF(
+	architecture: Architecture,
+	specs: ReadonlyArray<readonly [layer: number, target: AdapterTarget]>,
+	options?: {
+		readonly rank?: number
+		readonly alpha?: number
+		readonly base?: Digest
+		readonly format?: 'F32' | 'F16' | 'BF16'
+		readonly seed?: number
+	},
+): Uint8Array<ArrayBuffer> {
+	const rank = options?.rank ?? 2
+	const alpha = options?.alpha ?? 4
+	const dtype = options?.format ?? 'F32'
+	const baseSeed = options?.seed ?? 11
+	const tensors = specs.flatMap(([layer, target], index) => {
+		const pair = buildAdapterPair(architecture, layer, target, rank, alpha, baseSeed + index * 17)
+		return [
+			{
+				name: `${pair.name}.lora_a`,
+				dimensions: [pair.columns, pair.rank],
+				format: dtype,
+				values: Array.from(pair.down),
+			},
+			{
+				name: `${pair.name}.lora_b`,
+				dimensions: [pair.rank, pair.rows],
+				format: dtype,
+				values: Array.from(pair.up),
+			},
+		]
+	})
+	return buildAdapterGGUF({
+		family: architecture.family,
+		alpha,
+		...(options?.base === undefined ? {} : { base: options.base }),
+		tensors,
+	})
+}
+
+/**
+ * Computes an independent Float64 reference output for applying one LoRA pair to a copy of `view`.
+ *
+ * @param view - The activation buffer before adapter application
+ * @param pair - The LoRA pair
+ * @param input - Input element offset
+ * @param output - Output element offset
+ * @param stride - Output row stride
+ * @param count - Token row count
+ * @param scale - Adapter scale
+ * @returns A fresh copy of `view` with the reference update applied
+ */
+export function computeAdapterReference(
+	view: Float32Array,
+	pair: AdapterPair,
+	input: number,
+	output: number,
+	stride: number,
+	count: number,
+	scale: number,
+): Float32Array<ArrayBuffer> {
+	const result = new Float32Array(view)
+	const factor = scale * (pair.alpha / pair.rank)
+	if (factor === 0 || count === 0) return result
+	for (let row = 0; row < count; row += 1) {
+		const hidden = Array.from({ length: pair.rank }, (_rank, k) =>
+			Array.from({ length: pair.columns }, (_column, c) => c).reduce(
+				(sum, c) =>
+					sum +
+					(view[input + row * pair.columns + c] ?? 0) * (pair.down[k * pair.columns + c] ?? 0),
+				0,
+			),
+		)
+		for (let out = 0; out < pair.rows; out += 1) {
+			const delta = hidden.reduce(
+				(sum, value, k) => sum + (pair.up[out * pair.rank + k] ?? 0) * value,
+				0,
+			)
+			result[output + row * stride + out] = Math.fround(
+				(result[output + row * stride + out] ?? 0) + factor * delta,
+			)
+		}
+	}
+	return result
+}

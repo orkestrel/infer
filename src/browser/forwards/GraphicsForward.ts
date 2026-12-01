@@ -1,4 +1,5 @@
 import type {
+	AdaptCommand,
 	DeviceLimits,
 	EmbedCommand,
 	ExecutorContext,
@@ -11,6 +12,7 @@ import type {
 	WeightLayout,
 } from '@src/core'
 import type { GraphicsForwardOptions } from '../types.js'
+import { isFiniteNumber } from '@orkestrel/contract'
 import {
 	buildMultiplyPasses,
 	buildNormalizePass,
@@ -23,6 +25,7 @@ import {
 	computeRowPasses,
 	LearnError,
 	planPasses,
+	renderNumber,
 	resolvePassShader,
 	yieldTurn,
 } from '@src/core'
@@ -104,9 +107,22 @@ export class GraphicsForward implements ForwardInterface {
 	 * `FORWARD_CHUNK`; default taper: `FORWARD_TAPER`
 	 */
 	constructor(device: GPUDevice, options: GraphicsForwardOptions) {
-		const { context, weights, chunk = FORWARD_CHUNK, taper = FORWARD_TAPER } = options
+		const { context, weights, adapter, chunk = FORWARD_CHUNK, taper = FORWARD_TAPER } = options
 		checkCount(chunk, 'A graphics forward', 'chunk')
 		checkCount(taper, 'A graphics forward', 'taper')
+		if (adapter !== undefined) {
+			if (!isFiniteNumber(adapter.scale)) {
+				throw new LearnError(
+					`A graphics forward adapter needs a finite scale; it received ${renderNumber(adapter.scale)}.`,
+					{ code: 'ARGUMENT', context: { scale: adapter.scale } },
+				)
+			}
+			if (adapter.scale !== 0) {
+				throw new LearnError('The graphics forward does not yet support active LoRA adapters.', {
+					code: 'UNSUPPORTED',
+				})
+			}
+		}
 		this.#device = device
 		this.#context = context
 		this.#weights = weights
@@ -205,6 +221,39 @@ export class GraphicsForward implements ForwardInterface {
 			),
 		]
 		return this.#run(steps, readout, activations + logits, vocabulary, check)
+	}
+
+	/**
+	 * Admits clearing or a zero-scale adapter as a no-op, and rejects active adapters with
+	 * `UNSUPPORTED` until device-side adapter passes are wired.
+	 *
+	 * @param command - The adapter command
+	 *
+	 * @example
+	 * ```ts
+	 * await forward.adapt({})
+	 * ```
+	 */
+	async adapt(command: AdaptCommand): Promise<void> {
+		checkDestroyed(this.#destroyed, 'The graphics forward')
+		if (command.scale !== undefined && !isFiniteNumber(command.scale)) {
+			throw new LearnError(
+				`A graphics forward adapter needs a finite scale; it received ${renderNumber(command.scale)}.`,
+				{ code: 'ARGUMENT', context: { scale: command.scale } },
+			)
+		}
+		if (command.adapter === undefined) return
+		const scale = command.scale ?? command.adapter.scale
+		if (!isFiniteNumber(scale)) {
+			throw new LearnError(
+				`A graphics forward adapter needs a finite scale; it received ${renderNumber(scale)}.`,
+				{ code: 'ARGUMENT', context: { scale } },
+			)
+		}
+		if (scale === 0) return
+		throw new LearnError('The graphics forward does not yet support active LoRA adapters.', {
+			code: 'UNSUPPORTED',
+		})
 	}
 
 	/** Destroys both device buffers and the device, so every later command rejects; a second call does nothing. */

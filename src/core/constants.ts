@@ -1,4 +1,7 @@
 import type {
+	AdapterGroup,
+	AdapterSlot,
+	AdapterTarget,
 	ArchitectureFamily,
 	AttentionLayout,
 	DeltaLayout,
@@ -3866,3 +3869,121 @@ export const PIECE_LIMIT = 2 ** 30
  * ```
  */
 export const LOAD_PIECES = 16
+
+/**
+ * Lists the decoder block groups a LoRA adapter pair can modify.
+ *
+ * @example
+ * ```ts
+ * ADAPTER_GROUPS.includes('delta') // true
+ * ```
+ */
+export const ADAPTER_GROUPS = Object.freeze(['attention', 'delta', 'feedforward'] as const)
+
+/**
+ * Lists the projection slots a LoRA adapter pair can modify within its group.
+ *
+ * @example
+ * ```ts
+ * ADAPTER_SLOTS.includes('qkv') // true
+ * ```
+ */
+export const ADAPTER_SLOTS = Object.freeze([
+	'query',
+	'key',
+	'value',
+	'output',
+	'qkv',
+	'gate',
+	'beta',
+	'alpha',
+	'up',
+	'down',
+] as const)
+
+/**
+ * Lists the GGUF projection target stems a LoRA adapter can modify on Llama and Qwen3.5 blocks.
+ *
+ * @example
+ * ```ts
+ * ADAPTER_TARGETS.includes('attn_qkv') // true
+ * ```
+ */
+export const ADAPTER_TARGETS = Object.freeze([
+	'attn_q',
+	'attn_k',
+	'attn_v',
+	'attn_output',
+	'attn_qkv',
+	'attn_gate',
+	'ssm_beta',
+	'ssm_alpha',
+	'ssm_out',
+	'ffn_gate',
+	'ffn_up',
+	'ffn_down',
+] as const)
+
+/**
+ * Maps each GGUF LoRA target stem to its decoder block group and projection slot.
+ *
+ * @example
+ * ```ts
+ * ADAPTER_TARGET_SPECS.ssm_out // { group: 'delta', slot: 'output' }
+ * ```
+ */
+export const ADAPTER_TARGET_SPECS = Object.freeze({
+	attn_q: Object.freeze({ group: 'attention', slot: 'query' } as const),
+	attn_k: Object.freeze({ group: 'attention', slot: 'key' } as const),
+	attn_v: Object.freeze({ group: 'attention', slot: 'value' } as const),
+	attn_output: Object.freeze({ group: 'attention', slot: 'output' } as const),
+	attn_qkv: Object.freeze({ group: 'delta', slot: 'qkv' } as const),
+	attn_gate: Object.freeze({ group: 'delta', slot: 'gate' } as const),
+	ssm_beta: Object.freeze({ group: 'delta', slot: 'beta' } as const),
+	ssm_alpha: Object.freeze({ group: 'delta', slot: 'alpha' } as const),
+	ssm_out: Object.freeze({ group: 'delta', slot: 'output' } as const),
+	ffn_gate: Object.freeze({ group: 'feedforward', slot: 'gate' } as const),
+	ffn_up: Object.freeze({ group: 'feedforward', slot: 'up' } as const),
+	ffn_down: Object.freeze({ group: 'feedforward', slot: 'down' } as const),
+} as const satisfies Readonly<
+	Record<AdapterTarget, { readonly group: AdapterGroup; readonly slot: AdapterSlot }>
+>)
+
+/**
+ * Maps each GGUF LoRA adapter metadata entry to its key text.
+ *
+ * @remarks
+ * Mirrors llama.cpp's GGUF adapter metadata (`general.type`, `adapter.type`, `adapter.lora.alpha`)
+ * and `@orkestrel/learn`'s optional base binding digest (`orkestrel.base`).
+ *
+ * @example
+ * ```ts
+ * ADAPTER_KEYS.alpha // 'adapter.lora.alpha'
+ * ```
+ */
+export const ADAPTER_KEYS = Object.freeze({
+	role: 'general.type',
+	format: 'adapter.type',
+	alpha: 'adapter.lora.alpha',
+	base: 'orkestrel.base',
+} as const)
+
+/**
+ * Lists the tensor formats a GGUF LoRA adapter file admits, each widened to `F32` on load.
+ *
+ * @example
+ * ```ts
+ * ADAPTER_FORMATS.includes('BF16') // true
+ * ```
+ */
+export const ADAPTER_FORMATS = Object.freeze(['F32', 'F16', 'BF16'] as const)
+
+/**
+ * Matches one GGUF LoRA adapter tensor name: `blk.<layer>.<target>.weight.lora_a` or `.lora_b`.
+ *
+ * @example
+ * ```ts
+ * ADAPTER_TENSOR_PATTERN.test('blk.0.attn_q.weight.lora_a') // true
+ * ```
+ */
+export const ADAPTER_TENSOR_PATTERN = /^blk\.(\d+)\.([a-z0-9_]+)\.weight\.(lora_a|lora_b)$/

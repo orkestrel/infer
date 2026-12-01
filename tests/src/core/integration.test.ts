@@ -1,5 +1,24 @@
+import {
+	filterMatrixDistinct,
+	renderMatrixFindings,
+	requireValue,
+	scanMatrix,
+	scanMatrixCases,
+	scanMatrixIdle,
+	scanMatrixSilent,
+	scanMatrixSpoken,
+	scanMatrixTransitions,
+	scanMatrixUnlisted,
+} from '@orkestrel/test'
 import { createBackbone, createSerialExecutor, MemorySource } from '@src/core'
 import { describe, expect, it } from 'vitest'
+import {
+	BACKBONE_MATRIX_EVENTS,
+	BACKBONE_MATRIX_SPOKEN,
+	BACKBONE_MATRIX_STATES,
+	collectBackboneMatrixCases,
+	readBackboneMatrix,
+} from '../../setupServer.js'
 import {
 	buildCompressedBase,
 	COMPRESSED_DIGESTS,
@@ -175,5 +194,73 @@ describe('verify()', () => {
 		)
 		expect(flipped).toMatch(/^[0-9a-f]{64}$/)
 		expect(flipped).not.toBe(ROUND_DIGEST)
+	})
+})
+
+describe('backbone decision matrix', () => {
+	it('verifies structure, transitions, catalogs, prose grounding, and every live Backbone/BackbonePool/Adapter case with zero findings', async () => {
+		const matrix = readBackboneMatrix()
+		expect(renderMatrixFindings(scanMatrix(matrix))).toBe('')
+		expect(
+			renderMatrixFindings(
+				scanMatrixTransitions(matrix, {
+					states: BACKBONE_MATRIX_STATES,
+					events: BACKBONE_MATRIX_EVENTS,
+					initial: ['cold'],
+					terminal: ['destroyed'],
+				}),
+			),
+		).toBe('')
+		expect(renderMatrixFindings(scanMatrixUnlisted(matrix, 'from', BACKBONE_MATRIX_STATES))).toBe(
+			'',
+		)
+		expect(renderMatrixFindings(scanMatrixUnlisted(matrix, 'event', BACKBONE_MATRIX_EVENTS))).toBe(
+			'',
+		)
+		expect(renderMatrixFindings(scanMatrixSpoken(matrix, BACKBONE_MATRIX_SPOKEN))).toBe('')
+		const cases = filterMatrixDistinct(await collectBackboneMatrixCases())
+		const subjects = cases.map((entry) => entry.subject)
+		expect(cases).toHaveLength(BACKBONE_MATRIX_STATES.length * BACKBONE_MATRIX_EVENTS.length)
+		expect(renderMatrixFindings(scanMatrixCases(matrix, cases))).toBe('')
+		expect(renderMatrixFindings(scanMatrixSilent(matrix, subjects, 'to'))).toBe('')
+		expect(renderMatrixFindings(scanMatrixSilent(matrix, subjects, 'cache'))).toBe('')
+		expect(renderMatrixFindings(scanMatrixSilent(matrix, subjects, 'result'))).toBe('')
+		expect(renderMatrixFindings(scanMatrixIdle(matrix, subjects))).toBe('')
+	})
+
+	it('catches planted runtime and matrix defects in negative controls', async () => {
+		const matrix = readBackboneMatrix()
+		const skippedClear = await collectBackboneMatrixCases({ skipCacheClear: true })
+		expect(scanMatrixCases(matrix, skippedClear).length).toBeGreaterThan(0)
+		const skippedShape = await collectBackboneMatrixCases({ skipShapeCheck: true })
+		expect(scanMatrixCases(matrix, skippedShape).length).toBeGreaterThan(0)
+
+		const droppedRow = { ...matrix, rows: matrix.rows.slice(1) }
+		expect(
+			scanMatrixTransitions(droppedRow, {
+				states: BACKBONE_MATRIX_STATES,
+				events: BACKBONE_MATRIX_EVENTS,
+				initial: ['cold'],
+				terminal: ['destroyed'],
+			}).length,
+		).toBeGreaterThan(0)
+		const firstRow = requireValue(matrix.rows[0], 'first matrix row')
+		const conflicting = {
+			...matrix,
+			rows: [
+				...matrix.rows,
+				{
+					...firstRow,
+					id: 'backbone-999',
+					outcomes: firstRow.outcomes.map((outcome) =>
+						outcome.key === 'to' ? { ...outcome, value: 'adapted' } : outcome,
+					),
+				},
+			],
+		}
+		expect(scanMatrix(conflicting).length).toBeGreaterThan(0)
+		expect(
+			scanMatrixUnlisted(matrix, 'event', [...BACKBONE_MATRIX_EVENTS, 'unlisted-event']).length,
+		).toBeGreaterThan(0)
 	})
 })

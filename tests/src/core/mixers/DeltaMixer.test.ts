@@ -1,5 +1,6 @@
 import { captureError, requireValue } from '@orkestrel/test'
 import {
+	Adapter,
 	computeMemoryLayout,
 	copyDeltaState,
 	DeltaMixer,
@@ -8,6 +9,7 @@ import {
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
+	buildAdapterPair,
 	buildTinyBase,
 	buildTinyHybridBase,
 	createBackboneOptions,
@@ -123,5 +125,79 @@ describe('DeltaMixer', () => {
 			context: { bytes },
 		})
 		expect(() => short.mix(1, 1, 0)).not.toThrow()
+	})
+
+	it('applies delta LoRA slices before keeping rows so replay retains adapted projections, leaves base weights unchanged, and is bit-equal at scale 0', async () => {
+		const kept = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+		onTestFinished(() => kept.executor.destroy())
+		const alone = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+		onTestFinished(() => alone.executor.destroy())
+		const layout = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, TINY_HYBRID_LIMIT)
+		const weightsBefore = new Uint8Array(kept.context.memory.buffer).slice(
+			layout.weights,
+			kept.weights.length,
+		)
+		const cache = layout.blocks[1]
+		if (cache?.mixer !== 'delta') throw new Error('block 1 is a delta block')
+		const { values, head } = requireValue(TINY_HYBRID_ARCHITECTURE.delta, 'the delta blocks')
+		const size = cache.matrix + values * head * head - cache.window
+		const adapter = new Adapter({
+			digest: 'c'.repeat(64),
+			family: 'qwen35',
+			alpha: 4,
+			pairs: [
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 1, 'attn_qkv', 2, 4, 11),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 1, 'attn_gate', 2, 4, 13),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 1, 'ssm_beta', 2, 4, 17),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 1, 'ssm_alpha', 2, 4, 19),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 1, 'ssm_out', 2, 4, 23),
+			],
+		})
+		const residual = Float32Array.from({ length: 3 * 32 }, (_, index) => Math.sin(index + 1))
+		new Float32Array(kept.context.memory.buffer).set(residual, layout.activations + layout.residual)
+		new Float32Array(alone.context.memory.buffer).set(
+			residual,
+			layout.activations + layout.residual,
+		)
+		const keeper = new DeltaMixer(kept)
+		const single = new DeltaMixer(alone)
+		keeper.clear(1)
+		keeper.mix(1, 2, 0)
+		const baseOut = readRegion(kept.context.memory, layout.activations + layout.normed, 2 * 32)
+		keeper.clear(1)
+		new Float32Array(kept.context.memory.buffer).set(residual, layout.activations + layout.residual)
+		keeper.mix(1, 2, 0, undefined, false, adapter.scaled(0))
+		expect(
+			matchesBits(
+				readRegion(kept.context.memory, layout.activations + layout.normed, 2 * 32),
+				baseOut,
+			),
+		).toBe(true)
+
+		keeper.clear(1)
+		new Float32Array(kept.context.memory.buffer).set(residual, layout.activations + layout.residual)
+		keeper.mix(1, 1, 0, undefined, false, adapter)
+		const state = copyDeltaState(kept.context.memory, TINY_HYBRID_ARCHITECTURE, layout, 1)
+		keeper.mix(1, 3, 1, undefined, true, adapter)
+
+		single.clear(1)
+		single.mix(1, 1, 0, undefined, false, adapter)
+		single.mix(1, 2, 1, undefined, false, adapter)
+		const adaptedExpected = readRegion(alone.context.memory, cache.window, size)
+		expect(
+			matchesBits(
+				readRegion(alone.context.memory, layout.activations + layout.normed, 2 * 32),
+				baseOut,
+			),
+		).toBe(false)
+
+		restoreDeltaState(kept.context.memory, TINY_HYBRID_ARCHITECTURE, layout, state)
+		keeper.replay(1, 2)
+		expect(matchesBits(readRegion(kept.context.memory, cache.window, size), adaptedExpected)).toBe(
+			true,
+		)
+		expect(
+			new Uint8Array(kept.context.memory.buffer).slice(layout.weights, kept.weights.length),
+		).toStrictEqual(weightsBefore)
 	})
 })

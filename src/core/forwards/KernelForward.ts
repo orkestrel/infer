@@ -1,4 +1,6 @@
 import type {
+	AdaptCommand,
+	AdapterInterface,
 	AttentionCache,
 	BlockLayout,
 	BlockMixer,
@@ -25,10 +27,13 @@ import type {
 	ShiftCommand,
 	WeightLayout,
 } from '../types.js'
+import { isFiniteNumber } from '@orkestrel/contract'
 import { ARCHITECTURE_FAMILIES } from '../constants.js'
 import { LearnError } from '../errors.js'
 import {
+	applyLayerAdapters,
 	buildRunCommands,
+	checkAdapterBinding,
 	checkCount,
 	checkDestroyed,
 	computeMemoryLayout,
@@ -40,6 +45,7 @@ import {
 	computeRowScale,
 	copyDeltaState,
 	countSequenceRows,
+	renderNumber,
 	restoreDeltaState,
 	writeNormedRows,
 	writeSequenceRows,
@@ -122,25 +128,38 @@ export class KernelForward implements ForwardInterface {
 	readonly #rotary: Float64Array
 	readonly #axes: readonly number[]
 	readonly #copies: DeltaState | undefined
+	#adapter: AdapterInterface | undefined
 	#destroyed = false
 
 	/**
 	 * Creates the CPU half of the forward seam over a started executor's context and a base's weights.
 	 *
 	 * @remarks
-	 * Thrown with the `ARGUMENT` code for a `chunk` that is no positive integer.
+	 * Thrown with the `ARGUMENT` code for a `chunk` that is no positive integer or an adapter with a
+	 * non-finite scale, and with the `BINDING` code when an initial adapter does not fit the
+	 * architecture.
 	 *
 	 * @param options - The context the executor started on, where the base's weights sit in its
-	 * memory, the started executor, which the backbone owns, and the most rows one pass runs. Default
-	 * chunk: none, so each forward runs its rows in one pass
+	 * memory, the started executor, which the backbone owns, optional initial LoRA adapter, and the
+	 * most rows one pass runs. Default chunk: none, so each forward runs its rows in one pass
 	 */
 	constructor(options: KernelForwardOptions) {
-		const { context, weights, executor, chunk } = options
+		const { context, weights, executor, chunk, adapter } = options
 		if (chunk !== undefined) checkCount(chunk, 'A forward', 'chunk')
+		if (adapter !== undefined) {
+			if (!isFiniteNumber(adapter.scale)) {
+				throw new LearnError(
+					`A forward adapter needs a finite scale; it received ${renderNumber(adapter.scale)}.`,
+					{ code: 'ARGUMENT', context: { scale: adapter.scale } },
+				)
+			}
+			checkAdapterBinding(adapter, context.architecture)
+		}
 		this.#context = context
 		this.#executor = executor
 		this.#weights = weights
 		this.#chunk = chunk
+		this.#adapter = adapter
 		this.#rotary = computeRotaryTable(context.architecture, context.limit)
 		this.#axes = computeRotaryAxes(context.architecture)
 		this.#layout = computeMemoryLayout(context.architecture, context.limit)
@@ -349,6 +368,44 @@ export class KernelForward implements ForwardInterface {
 		}
 	}
 
+	/**
+	 * Binds or clears the active LoRA adapter on this forward without mutating base weights.
+	 *
+	 * @remarks
+	 * Rejects with the `DESTROYED` code after `destroy`, with the `ARGUMENT` code when `scale` is
+	 * non-finite, and with the `BINDING` code when the adapter does not fit the architecture.
+	 *
+	 * @param command - The adapter to bind (or undefined to clear) and optional scale override
+	 *
+	 * @example
+	 * ```ts
+	 * await forward.adapt({ adapter, scale: 0.5 })
+	 * ```
+	 */
+	async adapt(command: AdaptCommand): Promise<void> {
+		checkDestroyed(this.#destroyed, 'The forward')
+		if (command.scale !== undefined && !isFiniteNumber(command.scale)) {
+			throw new LearnError(
+				`A forward adapter needs a finite scale; it received ${renderNumber(command.scale)}.`,
+				{ code: 'ARGUMENT', context: { scale: command.scale } },
+			)
+		}
+		if (command.adapter === undefined) {
+			this.#adapter = undefined
+			return
+		}
+		const scale = command.scale ?? command.adapter.scale
+		if (!isFiniteNumber(scale)) {
+			throw new LearnError(
+				`A forward adapter needs a finite scale; it received ${renderNumber(scale)}.`,
+				{ code: 'ARGUMENT', context: { scale } },
+			)
+		}
+		checkAdapterBinding(command.adapter, this.#context.architecture)
+		this.#adapter =
+			scale === command.adapter.scale ? command.adapter : command.adapter.scaled(scale)
+	}
+
 	/** Marks the forward destroyed, so every later command rejects; a second call does nothing. */
 	async destroy(): Promise<void> {
 		this.#destroyed = true
@@ -480,16 +537,16 @@ export class KernelForward implements ForwardInterface {
 				})
 			}
 			if (from === 0) mixer.clear(layer)
-			mixer.mix(layer, count, from, positions, keep)
+			mixer.mix(layer, count, from, positions, keep, this.#adapter)
 			this.#add(count)
-			this.#feed(block, count)
+			this.#feed(layer, block, count)
 		}
 	}
 
 	// Runs one block's feed-forward half: normalize, project to gate and up, gate, project down, add.
-	#feed(block: BlockLayout, count: number): void {
+	#feed(layer: number, block: BlockLayout, count: number): void {
 		const { dimension, width } = this.#context.architecture
-		const { normed, gated, product } = this.#layout
+		const { activations, normed, gated, product } = this.#layout
 		this.#normalize(block.feedforward, 0, count)
 		for (const command of buildRunCommands(
 			block.gate,
@@ -501,6 +558,17 @@ export class KernelForward implements ForwardInterface {
 		)) {
 			this.#executor.multiply(command)
 		}
+		applyLayerAdapters(
+			this.#view,
+			this.#adapter,
+			layer,
+			[
+				['ffn_gate', activations + normed, activations + gated, 2 * width],
+				['ffn_up', activations + normed, activations + gated + width, 2 * width],
+			],
+			count,
+			this.#context.strict,
+		)
 		this.#executor.gate({ input: gated, output: product, width, count })
 		for (const command of buildRunCommands(
 			[block.down],
@@ -512,6 +580,14 @@ export class KernelForward implements ForwardInterface {
 		)) {
 			this.#executor.multiply(command)
 		}
+		applyLayerAdapters(
+			this.#view,
+			this.#adapter,
+			layer,
+			[['ffn_down', activations + product, activations + normed, dimension]],
+			count,
+			this.#context.strict,
+		)
 		this.#add(count)
 	}
 

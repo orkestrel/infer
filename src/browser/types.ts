@@ -2,16 +2,17 @@ import type { DeviceLimits, ForwardOptions } from '@src/core'
 
 /**
  * Configures the graphics half of the forward seam: the context and weights it runs over, the
- * adapter and the device limits it requests, and how many rows each pass runs.
+ * WebGPU adapter request and the device limits it asks for, and how many rows each pass runs.
  *
  * @remarks
- * `context` and `weights` are as `ForwardOptions` holds them; the graphics half uploads the
- * weights' bytes from the context's memory to the device. `adapter` is the request passed to
- * `navigator.gpu.requestAdapter`, such as `{ powerPreference: 'high-performance' }`; which adapter
- * it returns can also depend on how the browser was launched. Default: `{}`. `limits` holds the
- * device limits the graphics half requests by their `DeviceLimits` names, each at most the
- * adapter's value of it, whichever adapter the request returns. Default: the adapter's value of
- * each member. `createGraphicsForward` reads `adapter` and `limits`.
+ * `context`, `weights`, and optional LoRA `adapter` are as `ForwardOptions` holds them; the
+ * graphics half uploads the weights' bytes from the context's memory to the device. `request` is
+ * the request passed to `navigator.gpu.requestAdapter`, such as
+ * `{ powerPreference: 'high-performance' }`; which WebGPU adapter it returns can also depend on how
+ * the browser was launched. Default: `{}`. `limits` holds the device limits the graphics half
+ * requests by their `DeviceLimits` names, each at most the adapter's value of it, whichever adapter
+ * the request returns. Default: the adapter's value of each member. `createGraphicsForward` reads
+ * `request` and `limits`.
  *
  * `chunk` is the most rows one pass of a `predict` runs, reached by a pass from row 0, and the most
  * row-blocks one submission of a `predict` holds, a positive integer. `taper` is the row at which a
@@ -27,12 +28,12 @@ import type { DeviceLimits, ForwardOptions } from '@src/core'
  *
  * @example
  * ```ts
- * const options: GraphicsForwardOptions = { context, weights, adapter: { powerPreference: 'high-performance' } }
+ * const options: GraphicsForwardOptions = { context, weights, request: { powerPreference: 'high-performance' } }
  * ```
  */
 export interface GraphicsForwardOptions extends ForwardOptions {
-	/** Holds the adapter request. */
-	readonly adapter?: GPURequestAdapterOptions
+	/** Holds the WebGPU adapter request passed to `navigator.gpu.requestAdapter`. */
+	readonly request?: GPURequestAdapterOptions
 	/** Holds the device limits the graphics half requests. */
 	readonly limits?: Partial<DeviceLimits>
 	/** Holds the most rows one pass of a `predict` runs and the most row-blocks one of its submissions holds. */

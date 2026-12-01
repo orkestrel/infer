@@ -1,7 +1,8 @@
 import { captureError, createRecorder, requireValue } from '@orkestrel/test'
-import { Backbone, isLearnError, KernelForward } from '@src/core'
+import { Adapter, Backbone, computeMemoryLayout, isLearnError, KernelForward } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
+	buildAdapterPair,
 	buildTinyBase,
 	buildTinyHybridBase,
 	buildTinyWeights,
@@ -19,6 +20,7 @@ import {
 	predictCold,
 	readForwardRun,
 	TINY_ARCHITECTURE,
+	TINY_HYBRID_ARCHITECTURE,
 	TINY_HYBRID_LIMIT,
 } from '../../../setup.js'
 
@@ -528,5 +530,98 @@ describe('KernelForward', () => {
 				requireValue(full.states[0], 'the first cold row'),
 			),
 		).toBe(false)
+	})
+
+	it('applies ffn_gate, ffn_up, and ffn_down LoRA updates, preserves base weights, is bit-equal at scale 0, and keeps verify/restore parity on adapted hybrid delta blocks', async () => {
+		const llamaOptions = await createBackboneOptions(BASE, 16)
+		onTestFinished(() => llamaOptions.executor.destroy())
+		const llamaLayout = computeMemoryLayout(TINY_ARCHITECTURE, 16)
+		const weightsBefore = new Uint8Array(llamaOptions.context.memory.buffer).slice(
+			llamaLayout.weights,
+			llamaOptions.weights.length,
+		)
+		const forward = new KernelForward(llamaOptions)
+		const baseLogits = await forward.predict({ sequence: TOKENS, past: 0, check: () => undefined })
+		const adapter = new Adapter({
+			digest: 'd'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			pairs: [
+				buildAdapterPair(TINY_ARCHITECTURE, 0, 'ffn_gate', 2, 4, 11),
+				buildAdapterPair(TINY_ARCHITECTURE, 1, 'ffn_up', 2, 4, 13),
+				buildAdapterPair(TINY_ARCHITECTURE, 2, 'ffn_down', 2, 4, 17),
+			],
+		})
+		await forward.adapt({ adapter, scale: 0 })
+		const zeroLogits = await forward.predict({ sequence: TOKENS, past: 0, check: () => undefined })
+		expect(matchesBits(zeroLogits, baseLogits)).toBe(true)
+		await forward.adapt({ adapter, scale: 1 })
+		const adaptedLogits = await forward.predict({
+			sequence: TOKENS,
+			past: 0,
+			check: () => undefined,
+		})
+		expect(matchesBits(adaptedLogits, baseLogits)).toBe(false)
+		await forward.adapt({})
+		const clearedLogits = await forward.predict({
+			sequence: TOKENS,
+			past: 0,
+			check: () => undefined,
+		})
+		expect(matchesBits(clearedLogits, baseLogits)).toBe(true)
+		expect(
+			new Uint8Array(llamaOptions.context.memory.buffer).slice(
+				llamaLayout.weights,
+				llamaOptions.weights.length,
+			),
+		).toStrictEqual(weightsBefore)
+		await expect(forward.adapt({ adapter, scale: Number.NaN })).rejects.toMatchObject({
+			code: 'ARGUMENT',
+		})
+		const wrongFamily = new Adapter({
+			digest: 'e'.repeat(64),
+			family: 'qwen35',
+			alpha: 4,
+			pairs: [buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'attn_qkv')],
+		})
+		await expect(forward.adapt({ adapter: wrongFamily })).rejects.toMatchObject({ code: 'BINDING' })
+		await forward.destroy()
+		await expect(forward.adapt({})).rejects.toMatchObject({ code: 'DESTROYED' })
+
+		const hybridA = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+		onTestFinished(() => hybridA.executor.destroy())
+		const hybridB = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+		onTestFinished(() => hybridB.executor.destroy())
+		const hybridAdapter = new Adapter({
+			digest: 'f'.repeat(64),
+			family: 'qwen35',
+			alpha: 4,
+			pairs: [
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'attn_qkv', 2, 4, 19),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 1, 'ssm_out', 2, 4, 23),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 3, 'ffn_gate', 2, 4, 29),
+			],
+		})
+		const roundForward = new KernelForward({ ...hybridA, adapter: hybridAdapter })
+		const coldForward = new KernelForward({ ...hybridB, adapter: hybridAdapter })
+		const prompt = [72, 101, 108]
+		const round = await roundForward.verify({
+			sequence: [...prompt, 108, 111, 32],
+			past: 0,
+			count: 3,
+			check: () => undefined,
+		})
+		await roundForward.restore({ state: requireValue(round.state, 'delta state'), count: 1 })
+		const resumed = await roundForward.predict({
+			sequence: [...prompt, 108, 99],
+			past: 4,
+			check: () => undefined,
+		})
+		const expected = await coldForward.predict({
+			sequence: [...prompt, 108, 99],
+			past: 0,
+			check: () => undefined,
+		})
+		expect(matchesBits(resumed, expected)).toBe(true)
 	})
 })

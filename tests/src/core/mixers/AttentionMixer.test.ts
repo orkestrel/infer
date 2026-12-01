@@ -1,8 +1,16 @@
 import { captureError } from '@orkestrel/test'
-import { AttentionMixer, computeMemoryLayout, computeRotaryAxes, DeltaMixer } from '@src/core'
+import {
+	Adapter,
+	AttentionMixer,
+	computeMemoryLayout,
+	computeRotaryAxes,
+	DeltaMixer,
+} from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
+	buildAdapterPair,
 	buildRotaryHybridBase,
+	buildTinyBase,
 	buildTinyHybridBase,
 	computeRelativeError,
 	createBackboneOptions,
@@ -10,6 +18,7 @@ import {
 	readRegion,
 	rotateRotaryReference,
 	ROTARY_HYBRID_SECTIONS,
+	TINY_ARCHITECTURE,
 	TINY_HYBRID_ARCHITECTURE,
 	TINY_HYBRID_LIMIT,
 } from '../../../setup.js'
@@ -120,5 +129,105 @@ describe('AttentionMixer', () => {
 				context: { count: 2 },
 			})
 		}
+	})
+
+	it('applies attn_q, attn_k, attn_v, and attn_output LoRA slices on Llama and gated Qwen3.5 without mutating base weights, and is bit-equal at scale 0', async () => {
+		const llamaOptions = await createBackboneOptions(buildTinyBase(), 8)
+		onTestFinished(() => llamaOptions.executor.destroy())
+		const llamaMixer = new AttentionMixer(llamaOptions)
+		const llamaLayout = computeMemoryLayout(TINY_ARCHITECTURE, 8)
+		const llamaWeightsBefore = new Uint8Array(llamaOptions.context.memory.buffer).slice(
+			llamaLayout.weights,
+		)
+		const llamaAdapter = new Adapter({
+			digest: 'a'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			pairs: [
+				buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 11),
+				buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_k', 2, 4, 13),
+				buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_v', 2, 4, 17),
+				buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_output', 2, 4, 19),
+			],
+		})
+		const llamaInput = Float32Array.from({ length: 2 * TINY_ARCHITECTURE.dimension }, (_, index) =>
+			Math.sin(index + 1),
+		)
+		new Float32Array(llamaOptions.context.memory.buffer).set(
+			llamaInput,
+			llamaLayout.activations + llamaLayout.residual,
+		)
+		llamaMixer.mix(0, 2, 0)
+		const llamaBaseOut = readRegion(
+			llamaOptions.context.memory,
+			llamaLayout.activations + llamaLayout.normed,
+			2 * TINY_ARCHITECTURE.dimension,
+		)
+		new Float32Array(llamaOptions.context.memory.buffer).set(
+			llamaInput,
+			llamaLayout.activations + llamaLayout.residual,
+		)
+		llamaMixer.mix(0, 2, 0, undefined, false, llamaAdapter.scaled(0))
+		const llamaZeroOut = readRegion(
+			llamaOptions.context.memory,
+			llamaLayout.activations + llamaLayout.normed,
+			2 * TINY_ARCHITECTURE.dimension,
+		)
+		expect(matchesBits(llamaZeroOut, llamaBaseOut)).toBe(true)
+		new Float32Array(llamaOptions.context.memory.buffer).set(
+			llamaInput,
+			llamaLayout.activations + llamaLayout.residual,
+		)
+		llamaMixer.mix(0, 2, 0, undefined, false, llamaAdapter)
+		const llamaAdaptedOut = readRegion(
+			llamaOptions.context.memory,
+			llamaLayout.activations + llamaLayout.normed,
+			2 * TINY_ARCHITECTURE.dimension,
+		)
+		expect(matchesBits(llamaAdaptedOut, llamaBaseOut)).toBe(false)
+		expect(
+			new Uint8Array(llamaOptions.context.memory.buffer).slice(llamaLayout.weights),
+		).toStrictEqual(llamaWeightsBefore)
+
+		const hybridOptions = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
+		onTestFinished(() => hybridOptions.executor.destroy())
+		const hybridMixer = new AttentionMixer(hybridOptions)
+		const hybridLayout = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, TINY_HYBRID_LIMIT)
+		const hybridAdapter = new Adapter({
+			digest: 'b'.repeat(64),
+			family: 'qwen35',
+			alpha: 4,
+			pairs: [
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 3, 'attn_q', 2, 4, 23),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 3, 'attn_k', 2, 4, 29),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 3, 'attn_v', 2, 4, 31),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 3, 'attn_output', 2, 4, 37),
+			],
+		})
+		const hybridInput = Float32Array.from(
+			{ length: 2 * TINY_HYBRID_ARCHITECTURE.dimension },
+			(_, index) => Math.cos(index + 1),
+		)
+		new Float32Array(hybridOptions.context.memory.buffer).set(
+			hybridInput,
+			hybridLayout.activations + hybridLayout.residual,
+		)
+		hybridMixer.mix(3, 2, 0)
+		const hybridBaseOut = readRegion(
+			hybridOptions.context.memory,
+			hybridLayout.activations + hybridLayout.normed,
+			2 * TINY_HYBRID_ARCHITECTURE.dimension,
+		)
+		new Float32Array(hybridOptions.context.memory.buffer).set(
+			hybridInput,
+			hybridLayout.activations + hybridLayout.residual,
+		)
+		hybridMixer.mix(3, 2, 0, undefined, false, hybridAdapter)
+		const hybridAdaptedOut = readRegion(
+			hybridOptions.context.memory,
+			hybridLayout.activations + hybridLayout.normed,
+			2 * TINY_HYBRID_ARCHITECTURE.dimension,
+		)
+		expect(matchesBits(hybridAdaptedOut, hybridBaseOut)).toBe(false)
 	})
 })

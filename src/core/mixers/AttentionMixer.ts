@@ -1,4 +1,5 @@
 import type {
+	AdapterInterface,
 	AttentionCache,
 	AttentionLayout,
 	ExecutorContext,
@@ -12,6 +13,7 @@ import type {
 import { ARCHITECTURE_FAMILIES } from '../constants.js'
 import { LearnError } from '../errors.js'
 import {
+	applyLayerAdapters,
 	buildRunCommands,
 	computeMemoryLayout,
 	computeProjection,
@@ -90,6 +92,7 @@ export class AttentionMixer implements MixerInterface {
 	 * @param positions - Each token's rotary position, in order. Default: `[past + i, past + i, past + i]`
 	 * for token `i`
 	 * @param _keep - Unread: an attention block keeps nothing for `replay`
+	 * @param adapter - Optional active LoRA adapter applied to query, key, value, and output slices
 	 */
 	mix(
 		layer: number,
@@ -97,6 +100,7 @@ export class AttentionMixer implements MixerInterface {
 		past: number,
 		positions?: readonly RotaryPosition[],
 		_keep?: boolean,
+		adapter?: AdapterInterface,
 	): void {
 		const [block, cache] = this.#read(layer)
 		this.#check(count, positions)
@@ -128,6 +132,23 @@ export class AttentionMixer implements MixerInterface {
 		)) {
 			this.#executor.multiply(command)
 		}
+		applyLayerAdapters(
+			view,
+			adapter,
+			layer,
+			[
+				['attn_q', activations + this.#layout.normed, activations + projected, projection],
+				['attn_k', activations + this.#layout.normed, activations + projected + keyed, projection],
+				[
+					'attn_v',
+					activations + this.#layout.normed,
+					activations + projected + keyed + span,
+					projection,
+				],
+			],
+			count,
+			strict,
+		)
 		for (let token = 0; token < count; token += 1) {
 			const slot = past + token
 			const position = positions?.[token] ?? [slot, slot, slot]
@@ -160,6 +181,14 @@ export class AttentionMixer implements MixerInterface {
 		)) {
 			this.#executor.multiply(command)
 		}
+		applyLayerAdapters(
+			view,
+			adapter,
+			layer,
+			[['attn_output', activations + attended, activations + this.#layout.normed, dimension]],
+			count,
+			strict,
+		)
 	}
 
 	/**

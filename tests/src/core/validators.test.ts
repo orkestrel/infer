@@ -1,7 +1,15 @@
 import {
+	ADAPTER_GROUPS,
+	ADAPTER_SLOTS,
+	ADAPTER_TARGETS,
 	buildCompletion,
 	checkProviderOptions,
 	isAbsent,
+	isAdapterGroup,
+	isAdapterOptions,
+	isAdapterPair,
+	isAdapterSlot,
+	isAdapterTarget,
 	isCacheState,
 	isDeltaState,
 	isUnsharedFloat32Array,
@@ -22,7 +30,12 @@ import {
 } from '@src/core'
 import { captureError, createHostileValues } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
-import { MALFORMED_PROGRAMS, SLOT_PROGRAM } from '../../setup.js'
+import {
+	buildAdapterPair,
+	MALFORMED_PROGRAMS,
+	SLOT_PROGRAM,
+	TINY_ARCHITECTURE,
+} from '../../setup.js'
 
 describe('validators', () => {
 	it('recognizes absence as undefined or null only', () => {
@@ -214,5 +227,83 @@ describe('isUnsharedFloat32Array and forward guards', () => {
 			isCacheState,
 		]
 		expect(createHostileValues().some((value) => guards.some((guard) => guard(value)))).toBe(false)
+	})
+})
+
+describe('isAdapterGroup', () => {
+	it('admits every ADAPTER_GROUPS member and refuses other values', () => {
+		expect(ADAPTER_GROUPS.every((group) => isAdapterGroup(group))).toBe(true)
+		expect(['vision', '', null, 1, {}].some((value) => isAdapterGroup(value))).toBe(false)
+	})
+})
+
+describe('isAdapterSlot', () => {
+	it('admits every ADAPTER_SLOTS member and refuses other values', () => {
+		expect(ADAPTER_SLOTS.every((slot) => isAdapterSlot(slot))).toBe(true)
+		expect(['norm', '', null, 0, []].some((value) => isAdapterSlot(value))).toBe(false)
+	})
+})
+
+describe('isAdapterTarget', () => {
+	it('admits every ADAPTER_TARGETS member and refuses other values', () => {
+		expect(ADAPTER_TARGETS.every((target) => isAdapterTarget(target))).toBe(true)
+		expect(['token_embd', 'output', '', null, 2].some((value) => isAdapterTarget(value))).toBe(
+			false,
+		)
+	})
+})
+
+describe('isAdapterPair', () => {
+	it('admits valid adapter pairs and refuses mismatched shapes, metadata, or non-finite weights', () => {
+		const pair = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q')
+		expect(isAdapterPair(pair)).toBe(true)
+		const nonFinite = new Float32Array(pair.down)
+		nonFinite[0] = Number.NaN
+		expect(
+			[
+				{ ...pair, name: 'blk.1.attn_q.weight' },
+				{ ...pair, group: 'delta' },
+				{ ...pair, slot: 'key' },
+				{ ...pair, down: new Float32Array(1) },
+				{ ...pair, up: new Float32Array(1) },
+				{ ...pair, down: nonFinite },
+				{ ...pair, alpha: 0 },
+				{ ...pair, extra: true },
+				...createHostileValues(),
+			].some((value) => isAdapterPair(value)),
+		).toBe(false)
+	})
+})
+
+describe('isAdapterOptions', () => {
+	it('admits valid adapter options and refuses empty, duplicate, or invalid options', () => {
+		const first = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q')
+		const second = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_k')
+		const digest = 'a'.repeat(64)
+		expect(isAdapterOptions({ digest, family: 'llama', alpha: 4, pairs: [first, second] })).toBe(
+			true,
+		)
+		expect(
+			isAdapterOptions({
+				digest,
+				family: 'llama',
+				alpha: 4,
+				base: 'b'.repeat(64),
+				scale: 0.5,
+				pairs: [first],
+			}),
+		).toBe(true)
+		expect(
+			[
+				{ digest, family: 'llama', alpha: 4, pairs: [] },
+				{ digest, family: 'llama', alpha: 4, pairs: [first, first] },
+				{ digest: 'short', family: 'llama', alpha: 4, pairs: [first] },
+				{ digest, family: 'unknown', alpha: 4, pairs: [first] },
+				{ digest, family: 'llama', alpha: 0, pairs: [first] },
+				{ digest, family: 'llama', alpha: 4, base: 'bad', pairs: [first] },
+				{ digest, family: 'llama', alpha: 4, scale: Number.NaN, pairs: [first] },
+				...createHostileValues(),
+			].some((value) => isAdapterOptions(value)),
+		).toBe(false)
 	})
 })

@@ -1,8 +1,17 @@
 import type { LeaseEvent } from '../../../setup.js'
 import { createRecorder, requireValue } from '@orkestrel/test'
-import { Backbone, BackbonePool, createBackbonePool, isLearnError, LearnError } from '@src/core'
+import {
+	Backbone,
+	BackbonePool,
+	createAdapter,
+	createBackbonePool,
+	isLearnError,
+	LearnError,
+	MemorySource,
+} from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
+	buildTinyAdapterGGUF,
 	buildTinyBase,
 	buildTinyHybridBase,
 	collectGeneration,
@@ -171,5 +180,67 @@ describe('BackbonePool', () => {
 		await expect(pool.predict(TWO)).rejects.toMatchObject({ code: 'DESTROYED' })
 		await expect(pool.generate(ONE).next()).rejects.toMatchObject({ code: 'DESTROYED' })
 		await expect(first.predict(TWO)).rejects.toMatchObject({ code: 'DESTROYED' })
+	})
+
+	it('admits pooled members with matching adapter digest and scale, and refuses mismatched digest or scale with BINDING while destroying the mismatch', async () => {
+		const probeOptions = await createBackboneOptions(BASE, 16)
+		const adapterA = await createAdapter(
+			new MemorySource(
+				buildTinyAdapterGGUF(probeOptions.context.architecture, [[0, 'attn_q']], {
+					base: probeOptions.digest,
+					seed: 19,
+				}),
+			),
+		)
+		const adapterB = await createAdapter(
+			new MemorySource(
+				buildTinyAdapterGGUF(probeOptions.context.architecture, [[0, 'attn_k']], {
+					base: probeOptions.digest,
+					seed: 37,
+				}),
+			),
+		)
+		await probeOptions.executor.destroy()
+
+		const matching = await createBackbonePool({
+			create: async () =>
+				new Backbone({ ...(await createBackboneOptions(BASE, 16)), adapter: adapterA }),
+			size: 2,
+		})
+		onTestFinished(() => matching.destroy())
+		expect(matching.adapter).toBe(adapterA)
+		const [firstLogits, secondLogits] = await Promise.all([
+			matching.predict(ONE),
+			matching.predict(TWO),
+		])
+		expect(firstLogits.every(Number.isFinite)).toBe(true)
+		expect(secondLogits.every(Number.isFinite)).toBe(true)
+
+		await Promise.all(
+			[adapterB, adapterA.scaled(0.5), undefined].map(async (mismatched) => {
+				const events = createRecorder<LeaseEvent>()
+				const first = new Backbone({
+					...(await createBackboneOptions(BASE, 16)),
+					adapter: adapterA,
+				})
+				const pool = new BackbonePool(first, {
+					create: async () =>
+						createTracedBackbone(
+							new Backbone({
+								...(await createBackboneOptions(BASE, 16)),
+								...(mismatched === undefined ? {} : { adapter: mismatched }),
+							}),
+							events,
+						),
+					size: 2,
+				})
+				onTestFinished(() => pool.destroy())
+				const held = pool.generate(ONE, { limit: 2 })
+				await held.next()
+				await expect(pool.predict(TWO)).rejects.toMatchObject({ code: 'BINDING' })
+				expect(events.calls.map(([event]) => event)).toStrictEqual(['destroy'])
+				await held.return({ reason: 'limit' })
+			}),
+		)
 	})
 })

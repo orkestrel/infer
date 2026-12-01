@@ -1,4 +1,5 @@
 import type {
+	AdaptCommand,
 	CacheState,
 	EmbedCommand,
 	ForwardInterface,
@@ -18,7 +19,7 @@ import type {
 	ForwardInputMap,
 	ThreadForwardOptions,
 } from '../types.js'
-import { isUndefined } from '@orkestrel/contract'
+import { isFiniteNumber, isUndefined } from '@orkestrel/contract'
 import {
 	checkDestroyed,
 	createThreadDeadline,
@@ -27,6 +28,7 @@ import {
 	isPrefillResult,
 	isRoundResult,
 	LearnError,
+	renderNumber,
 	resolveThreadTimeout,
 } from '@src/core'
 import { once } from 'node:events'
@@ -198,6 +200,40 @@ export class ThreadForward implements Required<ForwardInterface> {
 	async shift(command: ShiftCommand): Promise<void> {
 		const { keep, discard, rows } = command
 		await this.#send('shift', { keep, discard, rows }, () => undefined, isUndefined)
+	}
+
+	/**
+	 * Admits clearing or a zero-scale adapter as a no-op, and rejects active adapters with
+	 * `UNSUPPORTED` until worker-side adapter transport is wired.
+	 *
+	 * @param command - The adapter command
+	 *
+	 * @example
+	 * ```ts
+	 * await forward.adapt({})
+	 * ```
+	 */
+	async adapt(command: AdaptCommand): Promise<void> {
+		checkDestroyed(this.#destroyed, 'The thread forward')
+		if (this.#failure !== undefined) throw this.#failure
+		if (command.scale !== undefined && !isFiniteNumber(command.scale)) {
+			throw new LearnError(
+				`A thread forward adapter needs a finite scale; it received ${renderNumber(command.scale)}.`,
+				{ code: 'ARGUMENT', context: { scale: command.scale } },
+			)
+		}
+		if (command.adapter === undefined) return
+		const scale = command.scale ?? command.adapter.scale
+		if (!isFiniteNumber(scale)) {
+			throw new LearnError(
+				`A thread forward adapter needs a finite scale; it received ${renderNumber(scale)}.`,
+				{ code: 'ARGUMENT', context: { scale } },
+			)
+		}
+		if (scale === 0) return
+		throw new LearnError('The thread forward does not yet support active LoRA adapters.', {
+			code: 'UNSUPPORTED',
+		})
 	}
 
 	/**

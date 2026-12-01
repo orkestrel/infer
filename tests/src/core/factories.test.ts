@@ -7,10 +7,12 @@ import type {
 } from '@src/core'
 import type { HeadFixture, RecordingForward } from '../../setup.js'
 import {
+	Adapter,
 	buildGGUF,
 	buildHeadGGUF,
 	ChatTemplate,
 	computeTensorCount,
+	createAdapter,
 	createChatTemplate,
 	createHTTPSource,
 	digestBytes,
@@ -54,6 +56,7 @@ import { MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildHeadFixture,
+	buildTinyAdapterGGUF,
 	buildTinyDrafterFile,
 	createRecordingExecutor,
 	buildTinyHybridBase,
@@ -924,5 +927,59 @@ describe('createHTTPSource', () => {
 		const pending = createHTTPSource(url, { fetch: fixture.fetch, signal: controller.signal })
 		controller.abort()
 		await expect(pending).rejects.toMatchObject({ code: 'ABORT' })
+	})
+})
+
+describe('createAdapter', () => {
+	it('loads a GGUF LoRA file, applies initial scale, and verifies binding against a backbone', async () => {
+		const base = buildTinyBase()
+		const backbone = await createBackbone(new MemorySource(base), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 12,
+		})
+		onTestFinished(() => backbone.destroy())
+		const bytes = buildTinyAdapterGGUF(
+			backbone.architecture,
+			[
+				[0, 'attn_q'],
+				[1, 'ffn_up'],
+			],
+			{ base: backbone.digest, seed: 29 },
+		)
+		const adapter = await createAdapter(new MemorySource(bytes), { backbone, scale: 0.5 })
+		expect(adapter).toBeInstanceOf(Adapter)
+		expect(adapter.scale).toBe(0.5)
+		expect(adapter.base).toBe(backbone.digest)
+		const adaptedBackbone = await createBackbone(new MemorySource(base), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 12,
+			adapter,
+		})
+		onTestFinished(() => adaptedBackbone.destroy())
+		expect(adaptedBackbone.adapter).toBe(adapter)
+		const mismatchedBytes = buildTinyAdapterGGUF(backbone.architecture, [[0, 'attn_q']], {
+			base: 'f'.repeat(64),
+			seed: 31,
+		})
+		await expect(
+			createAdapter(new MemorySource(mismatchedBytes), { backbone }),
+		).rejects.toMatchObject({ code: 'BINDING' })
+		const mismatchedAdapter = await createAdapter(new MemorySource(mismatchedBytes))
+		await expect(
+			createBackbone(new MemorySource(base), {
+				executor: createSerialExecutor(),
+				strict: true,
+				limit: 12,
+				adapter: mismatchedAdapter,
+			}),
+		).rejects.toMatchObject({ code: 'BINDING' })
+		await expect(
+			createAdapter(new MemorySource(bytes), { scale: Number.NaN }),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+		await expect(
+			createAdapter(new MemorySource(bytes), { signal: AbortSignal.abort() }),
+		).rejects.toMatchObject({ code: 'ABORT' })
 	})
 })

@@ -27,7 +27,7 @@ describe('browser factories', () => {
 		await options.executor.destroy()
 		const forward = await createGraphicsForward({
 			...options,
-			adapter: { powerPreference: 'high-performance' },
+			request: { powerPreference: 'high-performance' },
 		})
 		onTestFinished(() => forward.destroy())
 		expect(forward).toBeInstanceOf(GraphicsForward)

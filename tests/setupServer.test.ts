@@ -15,9 +15,13 @@ import { ThreadForward } from '@src/server'
 import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
 import { matchesBits, TINY_HYBRID_LIMIT } from './setup.js'
 import {
+	BACKBONE_MATRIX_EVENTS,
+	BACKBONE_MATRIX_SPOKEN,
+	BACKBONE_MATRIX_STATES,
 	bindThreadForward,
 	buildForwardBases,
 	buildModuleAddress,
+	collectBackboneMatrixCases,
 	computeFirstFloor,
 	FIRST_BAND,
 	FIRST_FLOOR,
@@ -26,6 +30,7 @@ import {
 	loadThreadBackbone,
 	openForwardChannel,
 	passCheck,
+	readBackboneMatrix,
 	readInstalledForward,
 	readWrittenWhileBlocked,
 	decodeLabelledRow,
@@ -445,5 +450,17 @@ describe('setup server thread forward helpers', () => {
 			error: expect.stringContaining('The driver failed.'),
 		})
 		expect(FORWARD_DRIVERS.map(([name]) => name)).toStrictEqual(['forward.mjs', 'forward.cjs'])
+	})
+})
+
+describe('readBackboneMatrix', () => {
+	it('reads the backbone matrix fixture and collects live cases across declared states and events', async () => {
+		const matrix = readBackboneMatrix()
+		expect(matrix.scope).toBe('backbone')
+		expect(BACKBONE_MATRIX_STATES.length).toBe(5)
+		expect(BACKBONE_MATRIX_EVENTS.length).toBe(11)
+		expect(BACKBONE_MATRIX_SPOKEN.length).toBeGreaterThan(0)
+		const cases = await collectBackboneMatrixCases()
+		expect(cases.length).toBe(BACKBONE_MATRIX_STATES.length * BACKBONE_MATRIX_EVENTS.length)
 	})
 })

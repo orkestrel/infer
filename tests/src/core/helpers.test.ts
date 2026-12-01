@@ -446,10 +446,16 @@ import {
 	emitMember,
 	emitPositions,
 	emitTileItem,
+	Adapter,
+	applyAdapterPair,
+	applyLayerAdapters,
+	checkAdapterBinding,
+	checkAdapterOptions,
 	chooseDevice,
 	computePassSubmissions,
 	computeRowPasses,
 	planPasses,
+	readAdapter,
 } from '@src/core'
 import type { JudgeRequest } from '@orkestrel/agent'
 import { isJudgeError } from '@orkestrel/agent'
@@ -462,12 +468,16 @@ import { buffer as collectBytes } from 'node:stream/consumers'
 import { createDeflate } from 'node:zlib'
 import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
+	buildAdapterGGUF,
+	buildAdapterPair,
 	buildChatBaseCheckpoint,
 	buildChatBaseTokenizerJSON,
 	buildConfigJSON,
 	buildFixtureAdded,
 	buildFixtureCheckpoint,
 	buildFixtureEntries,
+	buildTinyAdapterGGUF,
+	computeAdapterReference,
 	buildFixtureModel,
 	buildFixtureOutput,
 	buildFixtureTensor,
@@ -10796,5 +10806,273 @@ describe('computePassSubmissions', () => {
 				expect.objectContaining({ code: 'ARGUMENT', context: { spans } }),
 			)
 		}
+	})
+})
+
+describe('checkAdapterOptions', () => {
+	it('admits valid adapter options and refuses malformed options with ARGUMENT', () => {
+		const pair = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q')
+		const digest = 'a'.repeat(64)
+		expect(() =>
+			checkAdapterOptions({
+				digest,
+				family: 'llama',
+				alpha: 4,
+				base: 'b'.repeat(64),
+				scale: 1,
+				pairs: [pair],
+			}),
+		).not.toThrow()
+		for (const bad of [
+			{ digest: 'bad', family: 'llama' as const, alpha: 4, pairs: [pair] },
+			{ digest, family: 'llama' as const, alpha: 0, pairs: [pair] },
+			{ digest, family: 'llama' as const, alpha: 4, base: 'bad', pairs: [pair] },
+			{ digest, family: 'llama' as const, alpha: 4, scale: Number.NaN, pairs: [pair] },
+			{ digest, family: 'llama' as const, alpha: 4, pairs: [] },
+			{ digest, family: 'llama' as const, alpha: 4, pairs: [pair, pair] },
+		]) {
+			expect(() => checkAdapterOptions(bad)).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+		}
+	})
+})
+
+describe('checkAdapterBinding', () => {
+	it('admits matching Llama and hybrid Qwen3.5 adapters and refuses family, base, layer, mixer, and shape mismatches with BINDING', () => {
+		const digest = 'a'.repeat(64)
+		const base = 'b'.repeat(64)
+		const llamaPair = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q')
+		const llamaAdapter = new Adapter({
+			digest,
+			family: 'llama',
+			alpha: 4,
+			base,
+			pairs: [llamaPair],
+		})
+		expect(() => checkAdapterBinding(llamaAdapter, TINY_ARCHITECTURE, base)).not.toThrow()
+		const hybridDelta = buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'attn_qkv')
+		const hybridAttn = buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 3, 'attn_q')
+		const hybridAdapter = new Adapter({
+			digest,
+			family: 'qwen35',
+			alpha: 4,
+			pairs: [hybridDelta, hybridAttn],
+		})
+		expect(() => checkAdapterBinding(hybridAdapter, TINY_HYBRID_ARCHITECTURE)).not.toThrow()
+		const wrongFamily = new Adapter({ digest, family: 'qwen35', alpha: 4, pairs: [llamaPair] })
+		expect(() => checkAdapterBinding(wrongFamily, TINY_ARCHITECTURE, base)).toThrow(
+			expect.objectContaining({ code: 'BINDING' }),
+		)
+		expect(() => checkAdapterBinding(llamaAdapter, TINY_ARCHITECTURE, 'c'.repeat(64))).toThrow(
+			expect.objectContaining({ code: 'BINDING' }),
+		)
+		const outOfRange = new Adapter({
+			digest,
+			family: 'llama',
+			alpha: 4,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, TINY_ARCHITECTURE.layers, 'attn_q')],
+		})
+		expect(() => checkAdapterBinding(outOfRange, TINY_ARCHITECTURE)).toThrow(
+			expect.objectContaining({ code: 'BINDING' }),
+		)
+		const wrongMixer = new Adapter({
+			digest,
+			family: 'qwen35',
+			alpha: 4,
+			pairs: [buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'attn_q')],
+		})
+		expect(() => checkAdapterBinding(wrongMixer, TINY_HYBRID_ARCHITECTURE)).toThrow(
+			expect.objectContaining({ code: 'BINDING' }),
+		)
+		const wrongShape = new Adapter({
+			digest,
+			family: 'llama',
+			alpha: 4,
+			pairs: [
+				{
+					...llamaPair,
+					columns: llamaPair.columns + 2,
+					down: new Float32Array(llamaPair.rank * (llamaPair.columns + 2)),
+				},
+			],
+		})
+		expect(() => checkAdapterBinding(wrongShape, TINY_ARCHITECTURE)).toThrow(
+			expect.objectContaining({ code: 'BINDING' }),
+		)
+	})
+})
+
+describe('readAdapter', () => {
+	it.for(['F32', 'F16', 'BF16'] as const)(
+		'reads a valid %s GGUF LoRA file and widens weights to single precision',
+		async (format) => {
+			const base = 'c'.repeat(64)
+			const bytes = buildTinyAdapterGGUF(
+				TINY_ARCHITECTURE,
+				[
+					[0, 'attn_q'],
+					[1, 'ffn_down'],
+				],
+				{ rank: 2, alpha: 4, base, format, seed: 23 },
+			)
+			const parsed = await readAdapter(new MemorySource(bytes))
+			expect(parsed.family).toBe('llama')
+			expect(parsed.alpha).toBe(4)
+			expect(parsed.base).toBe(base)
+			expect(parsed.pairs).toHaveLength(2)
+			expect(parsed.pairs[0]?.target).toBe('attn_q')
+			expect(parsed.pairs[1]?.target).toBe('ffn_down')
+			expect(parsed.pairs[0]?.down).toBeInstanceOf(Float32Array)
+		},
+	)
+
+	it('refuses invalid metadata, empty or unpaired tensors, rank mismatch, non-2D tensors, unsupported dtype, and non-finite weights with FORMAT', async () => {
+		const pair = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q')
+		const validA = {
+			name: `${pair.name}.lora_a`,
+			dimensions: [pair.columns, pair.rank],
+			values: Array.from(pair.down),
+		}
+		const validB = {
+			name: `${pair.name}.lora_b`,
+			dimensions: [pair.rank, pair.rows],
+			values: Array.from(pair.up),
+		}
+		const nanDown = Array.from(pair.down)
+		nanDown[0] = Number.NaN
+		const badFiles = [
+			buildAdapterGGUF({ role: 'model', tensors: [validA, validB] }),
+			buildAdapterGGUF({ role: null, tensors: [validA, validB] }),
+			buildAdapterGGUF({ format: 'ia3', tensors: [validA, validB] }),
+			buildAdapterGGUF({ family: 'gemma', tensors: [validA, validB] }),
+			buildAdapterGGUF({ alpha: 0, tensors: [validA, validB] }),
+			buildAdapterGGUF({ alpha: Number.NaN, tensors: [validA, validB] }),
+			buildAdapterGGUF({ base: 'not-a-digest', tensors: [validA, validB] }),
+			buildAdapterGGUF({ tensors: [] }),
+			buildAdapterGGUF({ tensors: [validA] }),
+			buildAdapterGGUF({
+				tensors: [
+					validA,
+					{
+						name: validB.name,
+						dimensions: [pair.rank + 1, pair.rows],
+						values: Array.from({ length: (pair.rank + 1) * pair.rows }, () => 0.25),
+					},
+				],
+			}),
+			buildAdapterGGUF({
+				tensors: [
+					{
+						name: validA.name,
+						dimensions: [pair.columns],
+						values: Array.from({ length: pair.columns }, () => 0.25),
+					},
+					validB,
+				],
+			}),
+			buildAdapterGGUF({
+				tensors: [{ ...validA, name: 'blk.0.token_embd.weight.lora_a' }, validB],
+			}),
+			buildAdapterGGUF({
+				tensors: [
+					{
+						name: validA.name,
+						dimensions: [32, pair.rank],
+						format: 'Q8_0',
+						bytes: new Uint8Array(pair.rank * 34),
+					},
+					validB,
+				],
+			}),
+			buildAdapterGGUF({
+				tensors: [{ ...validA, values: nanDown }, validB],
+			}),
+		]
+		await Promise.all(
+			badFiles.map((file) =>
+				expect(readAdapter(new MemorySource(file))).rejects.toMatchObject({ code: 'FORMAT' }),
+			),
+		)
+	})
+})
+
+describe('applyAdapterPair', () => {
+	it('matches an independent Float64 reference bit-for-bit in strict mode, runs Float32 in fast mode, and is a no-op at scale 0', () => {
+		const pair = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_k', 2, 4, 31)
+		const stride = pair.rows + 4
+		const count = 2
+		const initial = new Float32Array(count * pair.columns + count * stride)
+		for (let index = 0; index < initial.length; index += 1) {
+			initial[index] = Math.fround(((index % 11) - 5) / 7)
+		}
+		const strictView = new Float32Array(initial)
+		const fastView = new Float32Array(initial)
+		const zeroView = new Float32Array(initial)
+		const outputOffset = count * pair.columns
+		const reference = computeAdapterReference(initial, pair, 0, outputOffset, stride, count, 0.75)
+		applyAdapterPair(strictView, pair, 0, outputOffset, stride, count, 0.75, true)
+		applyAdapterPair(fastView, pair, 0, outputOffset, stride, count, 0.75, false)
+		applyAdapterPair(zeroView, pair, 0, outputOffset, stride, count, 0, true)
+		expect(Array.from(new Uint32Array(strictView.buffer))).toStrictEqual(
+			Array.from(new Uint32Array(reference.buffer)),
+		)
+		expect(Array.from(new Uint32Array(zeroView.buffer))).toStrictEqual(
+			Array.from(new Uint32Array(initial.buffer)),
+		)
+		for (let index = 0; index < fastView.length; index += 1) {
+			expect(Math.abs((fastView[index] ?? 0) - (reference[index] ?? 0))).toBeLessThan(1e-5)
+		}
+		expect(() =>
+			applyAdapterPair(strictView, pair, 0, outputOffset, stride, count, Number.NaN, true),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+	})
+})
+
+describe('applyLayerAdapters', () => {
+	it('applies only matching layer targets and skips when adapter is absent or scale is zero', () => {
+		const pair = buildAdapterPair(TINY_ARCHITECTURE, 1, 'ffn_gate', 2, 4, 41)
+		const adapter = new Adapter({
+			digest: 'a'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			pairs: [pair],
+		})
+		const initial = Float32Array.from(
+			{ length: pair.columns + 2 * pair.rows },
+			(_, i) => ((i % 7) - 3) / 4,
+		)
+		const untouched = new Float32Array(initial)
+		applyLayerAdapters(
+			untouched,
+			undefined,
+			1,
+			[['ffn_gate', 0, pair.columns, 2 * pair.rows]],
+			1,
+			true,
+		)
+		applyLayerAdapters(
+			untouched,
+			adapter.scaled(0),
+			1,
+			[['ffn_gate', 0, pair.columns, 2 * pair.rows]],
+			1,
+			true,
+		)
+		applyLayerAdapters(
+			untouched,
+			adapter,
+			0,
+			[['ffn_gate', 0, pair.columns, 2 * pair.rows]],
+			1,
+			true,
+		)
+		expect(Array.from(new Uint32Array(untouched.buffer))).toStrictEqual(
+			Array.from(new Uint32Array(initial.buffer)),
+		)
+		const applied = new Float32Array(initial)
+		const expected = computeAdapterReference(initial, pair, 0, pair.columns, 2 * pair.rows, 1, 1)
+		applyLayerAdapters(applied, adapter, 1, [['ffn_gate', 0, pair.columns, 2 * pair.rows]], 1, true)
+		expect(Array.from(new Uint32Array(applied.buffer))).toStrictEqual(
+			Array.from(new Uint32Array(expected.buffer)),
+		)
 	})
 })

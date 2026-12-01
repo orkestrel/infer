@@ -1,12 +1,14 @@
 import type { BackboneInterface, GenerationResult, ImageEmbedding, SequenceEntry } from '@src/core'
 import { captureError, createRecorder, requireValue } from '@orkestrel/test'
 import {
+	Adapter,
 	Backbone,
 	checkContext,
 	computeMemoryLayout,
 	computeMemoryLength,
 	readEmbeddingRow,
 	digestBytes,
+	createAdapter,
 	createBackbone,
 	createDrafter,
 	computeTopK,
@@ -22,6 +24,8 @@ import {
 } from '@src/core'
 import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
+	buildAdapterPair,
+	buildTinyAdapterGGUF,
 	buildTinyDrafterFile,
 	collectDrafterGeneration,
 	collectHeardGeneration,
@@ -2115,6 +2119,148 @@ describe('Backbone', () => {
 				{ code: 'UNSUPPORTED', message: expect.stringContaining('drafter') },
 				{ code: 'UNSUPPORTED', message: expect.stringContaining('image') },
 			])
+		})
+	})
+
+	describe('adapt()', () => {
+		it('serializes behind in-flight forwards, clears active and parked caches on digest or scale change, preserves caches when unchanged, and matches unadapted base bit-for-bit at scale 0', async () => {
+			const options = await createBackboneOptions(BASE, 16)
+			const recording = createRecordingForward(new KernelForward(options))
+			const backbone = new Backbone({ ...options, forward: recording.forward, slots: 2 })
+			onTestFinished(() => backbone.destroy())
+			const adapterA = await createAdapter(
+				new MemorySource(
+					buildTinyAdapterGGUF(
+						backbone.architecture,
+						[
+							[0, 'attn_q'],
+							[1, 'ffn_gate'],
+						],
+						{
+							base: backbone.digest,
+							seed: 19,
+						},
+					),
+				),
+			)
+			const adapterB = await createAdapter(
+				new MemorySource(
+					buildTinyAdapterGGUF(
+						backbone.architecture,
+						[
+							[0, 'attn_k'],
+							[2, 'ffn_down'],
+						],
+						{
+							base: backbone.digest,
+							seed: 41,
+						},
+					),
+				),
+			)
+			const unadapted = await backbone.predict([72, 101, 108])
+			// Queue an adapt behind an in-flight predict so the predict finishes unadapted first.
+			const inFlight = backbone.predict([72, 101, 108, 111])
+			const switched = backbone.adapt(adapterA)
+			const [beforeSwitch] = await Promise.all([inFlight, switched])
+			expect(backbone.adapter).toBe(adapterA)
+			const coldUnadapted = await predictCold(BASE, [72, 101, 108, 111], 16)
+			expect(matchesBits(beforeSwitch, coldUnadapted)).toBe(true)
+
+			const beforeAdaptPredict = recording.commands.calls.length
+			const adapted = await backbone.predict([72, 101, 108])
+			expect(recording.commands.calls[beforeAdaptPredict]).toStrictEqual(['predict', 0])
+			expect(matchesBits(adapted, unadapted)).toBe(false)
+
+			// Same (digest, scale) preserves active and parked caches.
+			await collectGeneration(backbone.generate([72, 101], { limit: 1, slot: 'one' }))
+			await collectGeneration(backbone.generate([263, 0], { limit: 1, slot: 'two' }))
+			const beforeSame = recording.commands.calls.length
+			await backbone.adapt(adapterA, { scale: 1 })
+			await collectGeneration(backbone.generate([72, 101], { limit: 1, slot: 'one' }))
+			expect(
+				recording.commands.calls.slice(beforeSame).some(([operation]) => operation === 'load'),
+			).toBe(true)
+
+			// Rescaling clears active and parked caches.
+			const beforeRescale = recording.commands.calls.length
+			await backbone.adapt(adapterA, { scale: 0 })
+			expect(backbone.adapter?.scale).toBe(0)
+			const zeroScale = await backbone.predict([72, 101, 108])
+			expect(matchesBits(zeroScale, unadapted)).toBe(true)
+			expect(
+				recording.commands.calls
+					.slice(beforeRescale)
+					.find(([operation]) => operation === 'predict'),
+			).toStrictEqual(['predict', 0])
+			const beforeSlotAfterClear = recording.commands.calls.length
+			await collectGeneration(backbone.generate([72, 101], { limit: 1, slot: 'one' }))
+			expect(
+				recording.commands.calls
+					.slice(beforeSlotAfterClear)
+					.some(([operation]) => operation === 'load'),
+			).toBe(false)
+
+			// Switching digest clears cache and produces distinct logits from adapterA.
+			await backbone.adapt(adapterB)
+			const adaptedB = await backbone.predict([72, 101, 108])
+			expect(matchesBits(adaptedB, adapted)).toBe(false)
+			expect(matchesBits(adaptedB, unadapted)).toBe(false)
+
+			// Clearing adapter returns to base logits bit-for-bit.
+			await backbone.adapt(undefined)
+			expect(backbone.adapter).toBeUndefined()
+			expect(matchesBits(await backbone.predict([72, 101, 108]), unadapted)).toBe(true)
+		})
+
+		it('refuses mismatched binding with BINDING, non-finite scale with ARGUMENT, unsupported forward with UNSUPPORTED, aborted signal with ABORT, and calls after destroy with DESTROYED', async () => {
+			const options = await createBackboneOptions(BASE, 16)
+			const backbone = new Backbone(options)
+			onTestFinished(() => backbone.destroy())
+			const valid = await createAdapter(
+				new MemorySource(
+					buildTinyAdapterGGUF(backbone.architecture, [[0, 'attn_q']], { base: backbone.digest }),
+				),
+			)
+			const wrongDigest = await createAdapter(
+				new MemorySource(
+					buildTinyAdapterGGUF(backbone.architecture, [[0, 'attn_q']], { base: 'f'.repeat(64) }),
+				),
+			)
+			const badPair = buildAdapterPair(backbone.architecture, 0, 'attn_q')
+			const wrongShape = new Adapter({
+				digest: 'e'.repeat(64),
+				family: backbone.architecture.family,
+				alpha: 4,
+				base: backbone.digest,
+				pairs: [
+					{
+						...badPair,
+						columns: badPair.columns + 2,
+						down: new Float32Array(badPair.rank * (badPair.columns + 2)),
+					},
+				],
+			})
+			await expect(backbone.adapt(wrongDigest)).rejects.toMatchObject({ code: 'BINDING' })
+			await expect(backbone.adapt(wrongShape)).rejects.toMatchObject({ code: 'BINDING' })
+			await expect(backbone.adapt(valid, { scale: Number.NaN })).rejects.toMatchObject({
+				code: 'ARGUMENT',
+			})
+			await expect(backbone.adapt(valid, { signal: AbortSignal.abort() })).rejects.toMatchObject({
+				code: 'ABORT',
+			})
+
+			const roundlessOptions = await createBackboneOptions(BASE, 16)
+			const roundless = new Backbone({
+				...roundlessOptions,
+				forward: createRoundlessForward(new KernelForward(roundlessOptions)),
+			})
+			onTestFinished(() => roundless.destroy())
+			await expect(roundless.adapt(valid)).rejects.toMatchObject({ code: 'UNSUPPORTED' })
+			await expect(roundless.adapt(valid, { scale: 0 })).resolves.toBeUndefined()
+
+			await backbone.destroy()
+			await expect(backbone.adapt(valid)).rejects.toMatchObject({ code: 'DESTROYED' })
 		})
 	})
 })

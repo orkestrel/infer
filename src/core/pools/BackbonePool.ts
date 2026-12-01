@@ -1,5 +1,6 @@
 import type { PoolInterface, PoolToken } from '@orkestrel/pool'
 import type {
+	AdapterInterface,
 	Architecture,
 	BackboneFunction,
 	BackboneInterface,
@@ -54,14 +55,15 @@ export class BackbonePool implements BackboneInterface {
 	readonly #tokenizer: TokenizerInterface
 	readonly #strict: boolean
 	readonly #limit: number
+	readonly #adapter: AdapterInterface | undefined
 	#first: BackboneInterface | undefined
 	#destroyed = false
 
 	/**
 	 * Creates a pool over the backbone it holds first.
 	 *
-	 * @param backbone - The first backbone, loaded, whose base, mode, and limit every later one shares;
-	 * the pool then owns it
+	 * @param backbone - The first backbone, loaded, whose base, mode, limit, and adapter binding
+	 * every later one shares; the pool then owns it
 	 * @param options - The function that creates each later backbone, and the most backbones the pool
 	 * holds
 	 */
@@ -74,6 +76,7 @@ export class BackbonePool implements BackboneInterface {
 		this.#tokenizer = backbone.tokenizer
 		this.#strict = backbone.strict
 		this.#limit = backbone.limit
+		this.#adapter = backbone.adapter
 		this.#pool = createPool<BackboneInterface>({
 			create: () => this.#make(),
 			destroy: (member) => member.destroy(),
@@ -99,6 +102,10 @@ export class BackbonePool implements BackboneInterface {
 
 	get limit(): number {
 		return this.#limit
+	}
+
+	get adapter(): AdapterInterface | undefined {
+		return this.#adapter
 	}
 
 	/**
@@ -246,17 +253,34 @@ export class BackbonePool implements BackboneInterface {
 	}
 
 	// Hands the pool the backbone it was created with, then creates each later one, destroying and
-	// refusing one of another base, mode, or limit.
+	// refusing one of another base, mode, limit, or adapter binding.
 	async #make(): Promise<BackboneInterface> {
 		const first = this.#first
 		this.#first = undefined
 		const backbone = first ?? (await this.#create())
-		const { digest, strict, limit } = backbone
-		if (digest === this.#digest && strict === this.#strict && limit === this.#limit) return backbone
+		const { digest, strict, limit, adapter } = backbone
+		if (
+			digest === this.#digest &&
+			strict === this.#strict &&
+			limit === this.#limit &&
+			adapter?.digest === this.#adapter?.digest &&
+			adapter?.scale === this.#adapter?.scale
+		) {
+			return backbone
+		}
 		await backbone.destroy()
 		throw new LearnError(
-			`A backbone pool holds backbones of the base ${quoteFaultText(this.#digest)} in the ${this.#strict ? 'strict' : 'fast'} mode at a limit of ${this.#limit}, and its create function loaded the base ${quoteFaultText(digest)} in the ${strict ? 'strict' : 'fast'} mode at a limit of ${limit}; create every backbone of a pool from one base file with one mode and limit.`,
-			{ code: 'BINDING', context: { digest, strict, limit } },
+			`A backbone pool holds backbones of the base ${quoteFaultText(this.#digest)} in the ${this.#strict ? 'strict' : 'fast'} mode at a limit of ${this.#limit} with adapter ${quoteFaultText(this.#adapter?.digest ?? 'none')} (scale ${String(this.#adapter?.scale ?? 'none')}), and its create function loaded the base ${quoteFaultText(digest)} in the ${strict ? 'strict' : 'fast'} mode at a limit of ${limit} with adapter ${quoteFaultText(adapter?.digest ?? 'none')} (scale ${String(adapter?.scale ?? 'none')}); create every backbone of a pool with one base, mode, limit, and adapter binding.`,
+			{
+				code: 'BINDING',
+				context: {
+					digest,
+					strict,
+					limit,
+					adapter: adapter?.digest,
+					scale: adapter?.scale,
+				},
+			},
 		)
 	}
 }

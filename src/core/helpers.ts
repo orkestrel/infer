@@ -21,6 +21,10 @@ import {
 } from '@orkestrel/agent'
 import { decodeBase64, decodeUTF8, encodeHex } from '@orkestrel/codec'
 import type {
+	AdapterInterface,
+	AdapterOptions,
+	AdapterPair,
+	AdapterTarget,
 	Architecture,
 	ArchitectureFamily,
 	AttendCommand,
@@ -109,6 +113,7 @@ import {
 	describeFaults,
 	isArray,
 	isBoolean,
+	isFiniteNumber,
 	isFunction,
 	isJSONValue,
 	isMap,
@@ -129,6 +134,11 @@ import { isTimeoutDuration, MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import type { TemplateRuntimeValue } from '@orkestrel/template'
 import { normalizeTemplateValue } from '@orkestrel/template'
 import {
+	ADAPTER_FORMATS,
+	ADAPTER_KEYS,
+	ADAPTER_TARGETS,
+	ADAPTER_TARGET_SPECS,
+	ADAPTER_TENSOR_PATTERN,
 	ARCHITECTURE_FAMILIES,
 	ARCHITECTURE_KEYS,
 	BLOCK_TENSORS,
@@ -264,6 +274,8 @@ import { isLearnError, LearnError } from './errors.js'
 import { parseGoFloat, parseGoInteger } from './parsers.js'
 import {
 	isAbsent,
+	isAdapterPair,
+	isAdapterTarget,
 	isIntegerList,
 	isPositiveInteger,
 	isPositiveNumber,
@@ -19910,4 +19922,496 @@ export function chooseDevice(input: DeviceChoiceInput): DeviceChoiceResult {
 	return Object.freeze({
 		refusals: Object.freeze(DEVICE_REFUSALS.filter((refusal) => found[refusal])),
 	})
+}
+
+/**
+ * Refuses malformed LoRA adapter configuration options with the `ARGUMENT` code.
+ *
+ * @remarks
+ * Verifies that `digest` is a 64-character lowercase SHA-256 hex string, `family` names an
+ * `ARCHITECTURE_FAMILIES` key, `alpha` is a positive finite number, optional `base` is a SHA-256
+ * hex string, optional `scale` is finite, and `pairs` is a non-empty list of valid `AdapterPair`
+ * records with distinct names and `(layer, target)` slots.
+ *
+ * @param options - The adapter options to check
+ *
+ * @example
+ * ```ts
+ * checkAdapterOptions({ digest: 'a'.repeat(64), family: 'llama', alpha: 4, pairs })
+ * ```
+ */
+export function checkAdapterOptions(options: AdapterOptions): void {
+	if (!isString(options.digest) || !SHA256_PATTERN.test(options.digest)) {
+		throw new LearnError(
+			`An adapter needs a 64-character lowercase SHA-256 digest; it received ${quoteFaultText(String(options.digest))}.`,
+			{ code: 'ARGUMENT', context: { digest: options.digest } },
+		)
+	}
+	if (!keyOf(ARCHITECTURE_FAMILIES)(options.family)) {
+		throw new LearnError(
+			`An adapter targets a declared decoder family; ${quoteFaultText(String(options.family))} is not one.`,
+			{ code: 'ARGUMENT', context: { family: options.family } },
+		)
+	}
+	if (!isPositiveNumber(options.alpha)) {
+		throw new LearnError(
+			`An adapter needs a positive finite alpha; it received ${renderNumber(options.alpha)}.`,
+			{ code: 'ARGUMENT', context: { alpha: options.alpha } },
+		)
+	}
+	if (
+		options.base !== undefined &&
+		(!isString(options.base) || !SHA256_PATTERN.test(options.base))
+	) {
+		throw new LearnError(
+			`An adapter base binding needs a 64-character lowercase SHA-256 digest; it received ${quoteFaultText(String(options.base))}.`,
+			{ code: 'ARGUMENT', context: { base: options.base } },
+		)
+	}
+	if (options.scale !== undefined && !isFiniteNumber(options.scale)) {
+		throw new LearnError(
+			`An adapter needs a finite scale; it received ${renderNumber(options.scale)}.`,
+			{ code: 'ARGUMENT', context: { scale: options.scale } },
+		)
+	}
+	if (!isArray(options.pairs) || options.pairs.length === 0) {
+		throw new LearnError('An adapter needs at least one low-rank LoRA pair.', {
+			code: 'ARGUMENT',
+			context: { pairs: isArray(options.pairs) ? options.pairs.length : 0 },
+		})
+	}
+	const seen = new Set<string>()
+	const names = new Set<string>()
+	for (const pair of options.pairs) {
+		if (!isAdapterPair(pair)) {
+			throw new LearnError('An adapter pair failed shape, target, or finite-weight validation.', {
+				code: 'ARGUMENT',
+			})
+		}
+		const slot = `${pair.layer}:${pair.target}`
+		if (seen.has(slot) || names.has(pair.name)) {
+			throw new LearnError(
+				`An adapter holds duplicate pairs for ${quoteFaultText(pair.name)} at layer ${pair.layer}.`,
+				{ code: 'ARGUMENT', context: { name: pair.name, layer: pair.layer, target: pair.target } },
+			)
+		}
+		seen.add(slot)
+		names.add(pair.name)
+	}
+}
+
+/**
+ * Verifies that a LoRA adapter fits a decoder architecture and optional base file digest, refusing
+ * any mismatch with the `BINDING` code.
+ *
+ * @remarks
+ * Refuses a mismatched architecture family, a defined `adapter.base` that disagrees with `digest`,
+ * any pair whose layer index is out of range for `architecture.layers`, any pair whose group
+ * disagrees with that layer's mixer (`attention` versus `delta`), and any pair whose `[columns,
+ * rows]` shape disagrees with `computeTensorDimensions` for `${pair.target}.weight`.
+ *
+ * @param adapter - The adapter to check
+ * @param architecture - The target decoder architecture
+ * @param digest - Optional base file SHA-256 digest to match against `adapter.base`
+ *
+ * @example
+ * ```ts
+ * checkAdapterBinding(adapter, backbone.architecture, backbone.digest)
+ * ```
+ */
+export function checkAdapterBinding(
+	adapter: AdapterInterface,
+	architecture: Architecture,
+	digest?: Digest,
+): void {
+	if (adapter.family !== architecture.family) {
+		throw new LearnError(
+			`The adapter targets family ${quoteFaultText(adapter.family)}; the backbone is ${quoteFaultText(architecture.family)}.`,
+			{ code: 'BINDING', context: { family: adapter.family, architecture: architecture.family } },
+		)
+	}
+	if (adapter.base !== undefined && digest !== undefined && adapter.base !== digest) {
+		throw new LearnError(
+			`The adapter binds to base ${quoteFaultText(adapter.base)}; the backbone is ${quoteFaultText(digest)}.`,
+			{ code: 'BINDING', context: { base: adapter.base, digest } },
+		)
+	}
+	const mixers = computeMixers(architecture)
+	for (const pair of adapter.pairs) {
+		if (!Number.isInteger(pair.layer) || pair.layer < 0 || pair.layer >= architecture.layers) {
+			throw new LearnError(
+				`The adapter pair ${quoteFaultText(pair.name)} targets layer ${pair.layer}; the backbone holds ${architecture.layers} layers.`,
+				{
+					code: 'BINDING',
+					context: { name: pair.name, layer: pair.layer, layers: architecture.layers },
+				},
+			)
+		}
+		const mixer = mixers[pair.layer]
+		if (
+			(pair.group === 'attention' && mixer !== 'attention') ||
+			(pair.group === 'delta' && mixer !== 'delta')
+		) {
+			throw new LearnError(
+				`The adapter pair ${quoteFaultText(pair.name)} targets a ${pair.group} block at layer ${pair.layer}; that layer is a ${mixer ?? 'unknown'} block.`,
+				{
+					code: 'BINDING',
+					context: { name: pair.name, layer: pair.layer, group: pair.group, mixer },
+				},
+			)
+		}
+		const expected = computeTensorDimensions(`${pair.target}.weight`, architecture)
+		if (expected.length !== 2 || expected[0] !== pair.columns || expected[1] !== pair.rows) {
+			throw new LearnError(
+				`The adapter pair ${quoteFaultText(pair.name)} has shape [${pair.columns}, ${pair.rows}]; the backbone expects [${expected.join(', ')}].`,
+				{
+					code: 'BINDING',
+					context: { name: pair.name, dimensions: [pair.columns, pair.rows], expected },
+				},
+			)
+		}
+	}
+}
+
+/**
+ * Reads a GGUF LoRA adapter file through a byte source and returns validated `AdapterOptions`
+ * widened to single precision.
+ *
+ * @remarks
+ * Verifies `general.type === 'adapter'`, `adapter.type === 'lora'`, a declared
+ * `general.architecture` family, a positive finite `adapter.lora.alpha`, an optional SHA-256
+ * `orkestrel.base` digest, at least one complete `.lora_a` / `.lora_b` pair whose format is in
+ * `ADAPTER_FORMATS` (`F32`, `F16`, or `BF16`), exact 2D tensor extents with matching low-rank inner
+ * dimension, and finite widened weights. Refuses any violation with the `FORMAT` code, and respects
+ * `signal` with the `ABORT` code.
+ *
+ * @param source - The adapter GGUF byte source
+ * @param signal - Optional abort signal
+ * @returns The parsed adapter configuration ready for `new Adapter(...)`
+ *
+ * @example
+ * ```ts
+ * const options = await readAdapter(new MemorySource(bytes))
+ * options.family // 'llama'
+ * ```
+ */
+export async function readAdapter(
+	source: ByteSourceInterface,
+	signal?: AbortSignal,
+): Promise<AdapterOptions> {
+	const [bytes, digest, header] = await readGGUFFile(source, 'The adapter load', signal)
+	const role = requireMetadata(
+		readMetadataString(header.metadata, ADAPTER_KEYS.role),
+		ADAPTER_KEYS.role,
+	)
+	if (role !== 'adapter') {
+		throw new LearnError(
+			`The file declares ${ADAPTER_KEYS.role} as ${quoteFaultText(role)}; an adapter file declares "adapter".`,
+			{ code: 'FORMAT', context: { key: ADAPTER_KEYS.role, role } },
+		)
+	}
+	const format = requireMetadata(
+		readMetadataString(header.metadata, ADAPTER_KEYS.format),
+		ADAPTER_KEYS.format,
+	)
+	if (format !== 'lora') {
+		throw new LearnError(
+			`The adapter declares ${ADAPTER_KEYS.format} as ${quoteFaultText(format)}; the runtime reads "lora".`,
+			{ code: 'FORMAT', context: { key: ADAPTER_KEYS.format, format } },
+		)
+	}
+	const family = readFamily(header.metadata)
+	const alpha = requireMetadata(
+		readMetadataNumber(header.metadata, ADAPTER_KEYS.alpha),
+		ADAPTER_KEYS.alpha,
+	)
+	if (!isPositiveNumber(alpha)) {
+		throw new LearnError(
+			`The adapter declares ${ADAPTER_KEYS.alpha} as ${renderNumber(alpha)}; it must be a positive finite number.`,
+			{ code: 'FORMAT', context: { key: ADAPTER_KEYS.alpha, alpha } },
+		)
+	}
+	const base = readMetadataString(header.metadata, ADAPTER_KEYS.base)
+	if (base !== undefined && !SHA256_PATTERN.test(base)) {
+		throw new LearnError(
+			`The adapter declares ${ADAPTER_KEYS.base} as ${quoteFaultText(base)}; it must be a 64-character lowercase SHA-256 digest.`,
+			{ code: 'FORMAT', context: { key: ADAPTER_KEYS.base, base } },
+		)
+	}
+	if (header.tensors.length === 0) {
+		throw new LearnError('The adapter file holds no LoRA tensors.', {
+			code: 'FORMAT',
+			context: { tensors: 0 },
+		})
+	}
+	const grouped = new Map<
+		string,
+		{ readonly layer: number; readonly target: AdapterTarget; a?: GGUFTensor; b?: GGUFTensor }
+	>()
+	for (const tensor of header.tensors) {
+		if (!ADAPTER_FORMATS.some((admitted) => admitted === tensor.format)) {
+			throw new LearnError(
+				`The adapter tensor ${quoteFaultText(tensor.name)} is stored as ${quoteFaultText(tensor.format)}; the runtime reads ${ADAPTER_FORMATS.join(', ')}.`,
+				{ code: 'FORMAT', context: { name: tensor.name, format: tensor.format } },
+			)
+		}
+		const match = ADAPTER_TENSOR_PATTERN.exec(tensor.name)
+		const rawLayer = match?.[1]
+		const rawTarget = match?.[2]
+		const side = match?.[3]
+		if (
+			match === null ||
+			rawLayer === undefined ||
+			(rawLayer.length > 1 && rawLayer.startsWith('0')) ||
+			!isAdapterTarget(rawTarget) ||
+			(side !== 'lora_a' && side !== 'lora_b')
+		) {
+			throw new LearnError(
+				`The adapter tensor ${quoteFaultText(tensor.name)} does not name a supported LoRA target pair.`,
+				{ code: 'FORMAT', context: { name: tensor.name } },
+			)
+		}
+		const layer = Number(rawLayer)
+		if (!Number.isSafeInteger(layer)) {
+			throw new LearnError(
+				`The adapter tensor ${quoteFaultText(tensor.name)} names an out-of-range layer index.`,
+				{ code: 'FORMAT', context: { name: tensor.name, layer: rawLayer } },
+			)
+		}
+		if (
+			tensor.dimensions.length !== 2 ||
+			!isPositiveInteger(tensor.dimensions[0]) ||
+			!isPositiveInteger(tensor.dimensions[1])
+		) {
+			throw new LearnError(
+				`The adapter tensor ${quoteFaultText(tensor.name)} has extents [${tensor.dimensions.join(', ')}]; LoRA tensors are 2D with positive extents.`,
+				{ code: 'FORMAT', context: { name: tensor.name, dimensions: tensor.dimensions } },
+			)
+		}
+		const start = header.offset + tensor.offset
+		const byteLength = computeTensorBytes(tensor)
+		if (start + byteLength > bytes.length) {
+			throw new LearnError(
+				`The adapter tensor ${quoteFaultText(tensor.name)} extends past the end of the file.`,
+				{ code: 'FORMAT', context: { name: tensor.name, start, byteLength, bytes: bytes.length } },
+			)
+		}
+		const name = `blk.${layer}.${rawTarget}.weight`
+		const entry = grouped.get(name) ?? { layer, target: rawTarget }
+		if (
+			(side === 'lora_a' && entry.a !== undefined) ||
+			(side === 'lora_b' && entry.b !== undefined)
+		) {
+			throw new LearnError(
+				`The adapter file holds a duplicate ${side} tensor for ${quoteFaultText(name)}.`,
+				{ code: 'FORMAT', context: { name, side } },
+			)
+		}
+		if (side === 'lora_a') entry.a = tensor
+		else entry.b = tensor
+		grouped.set(name, entry)
+	}
+	const ordered = [...grouped.entries()].sort(
+		([, left], [, right]) =>
+			left.layer - right.layer ||
+			ADAPTER_TARGETS.indexOf(left.target) - ADAPTER_TARGETS.indexOf(right.target),
+	)
+	const pairs: AdapterPair[] = []
+	for (const [name, entry] of ordered) {
+		if (entry.a === undefined || entry.b === undefined) {
+			throw new LearnError(
+				`The adapter pair ${quoteFaultText(name)} is incomplete; every LoRA target needs both lora_a and lora_b.`,
+				{ code: 'FORMAT', context: { name } },
+			)
+		}
+		const [columns, rankA] = entry.a.dimensions
+		const [rankB, rows] = entry.b.dimensions
+		if (
+			columns === undefined ||
+			rankA === undefined ||
+			rankB === undefined ||
+			rows === undefined ||
+			rankA !== rankB
+		) {
+			throw new LearnError(
+				`The adapter pair ${quoteFaultText(name)} has mismatched LoRA ranks: lora_a rank ${String(rankA)} versus lora_b rank ${String(rankB)}.`,
+				{ code: 'FORMAT', context: { name, rankA, rankB } },
+			)
+		}
+		const startA = header.offset + entry.a.offset
+		const down = widenTensor(
+			bytes.subarray(startA, startA + computeTensorBytes(entry.a)),
+			entry.a.format,
+		)
+		const startB = header.offset + entry.b.offset
+		const up = widenTensor(
+			bytes.subarray(startB, startB + computeTensorBytes(entry.b)),
+			entry.b.format,
+		)
+		if (!down.every(Number.isFinite) || !up.every(Number.isFinite)) {
+			throw new LearnError(
+				`The adapter pair ${quoteFaultText(name)} holds a non-finite weight value.`,
+				{ code: 'FORMAT', context: { name } },
+			)
+		}
+		const spec = ADAPTER_TARGET_SPECS[entry.target]
+		pairs.push(
+			Object.freeze({
+				name,
+				layer: entry.layer,
+				group: spec.group,
+				slot: spec.slot,
+				target: entry.target,
+				columns,
+				rows,
+				rank: rankA,
+				alpha,
+				down,
+				up,
+			}),
+		)
+	}
+	return {
+		digest,
+		family,
+		alpha,
+		...(base === undefined ? {} : { base }),
+		pairs: Object.freeze(pairs),
+	}
+}
+
+/**
+ * Adds one LoRA adapter pair's low-rank update `scale * (alpha / rank) * ((x * A^T) * B^T)` into
+ * an output activation slice in place without mutating base weights.
+ *
+ * @remarks
+ * Under `strict`, intermediate dot products and the final addition accumulate in `Float64` with
+ * `Math.fround` stores so results stay bit-identical across hosts; under `fast` (`strict === false`),
+ * intermediate products accumulate in single precision. A zero effective factor (`scale === 0`) or
+ * zero row count returns immediately without touching `view`. Throws with the `ARGUMENT` code when
+ * `scale` is non-finite.
+ *
+ * @param view - The activation buffer view holding input rows and destination output slices
+ * @param pair - The LoRA pair to apply
+ * @param input - Float32 element offset of the first input row (stride `pair.columns`)
+ * @param output - Float32 element offset of the first output slice
+ * @param stride - Float32 element stride between consecutive output rows
+ * @param count - Number of token rows to update
+ * @param scale - Finite adapter scale multiplier
+ * @param strict - If `true`, accumulate in `Float64`; otherwise accumulate in `Float32`
+ *
+ * @example
+ * ```ts
+ * applyAdapterPair(view, pair, 0, 4, 4, 1, 1, true)
+ * ```
+ */
+export function applyAdapterPair(
+	view: Float32Array,
+	pair: AdapterPair,
+	input: number,
+	output: number,
+	stride: number,
+	count: number,
+	scale: number,
+	strict: boolean,
+): void {
+	if (!isFiniteNumber(scale)) {
+		throw new LearnError(
+			`Applying an adapter pair needs a finite scale; it received ${renderNumber(scale)}.`,
+			{ code: 'ARGUMENT', context: { scale } },
+		)
+	}
+	const factor = scale * (pair.alpha / pair.rank)
+	if (factor === 0 || count === 0) return
+	const { columns, rows, rank, down, up } = pair
+	if (strict) {
+		const hidden = new Float64Array(rank)
+		for (let row = 0; row < count; row += 1) {
+			const source = input + row * columns
+			const destination = output + row * stride
+			for (let index = 0; index < rank; index += 1) {
+				const base = index * columns
+				let sum = 0
+				for (let column = 0; column < columns; column += 1) {
+					sum += (view[source + column] ?? 0) * (down[base + column] ?? 0)
+				}
+				hidden[index] = sum
+			}
+			for (let out = 0; out < rows; out += 1) {
+				const base = out * rank
+				let sum = 0
+				for (let index = 0; index < rank; index += 1) {
+					sum += (up[base + index] ?? 0) * (hidden[index] ?? 0)
+				}
+				view[destination + out] = Math.fround((view[destination + out] ?? 0) + factor * sum)
+			}
+		}
+		return
+	}
+	const hidden = new Float32Array(rank)
+	const factor32 = Math.fround(factor)
+	for (let row = 0; row < count; row += 1) {
+		const source = input + row * columns
+		const destination = output + row * stride
+		for (let index = 0; index < rank; index += 1) {
+			const base = index * columns
+			let sum = 0
+			for (let column = 0; column < columns; column += 1) {
+				sum = Math.fround(
+					sum + Math.fround((view[source + column] ?? 0) * (down[base + column] ?? 0)),
+				)
+			}
+			hidden[index] = sum
+		}
+		for (let out = 0; out < rows; out += 1) {
+			const base = out * rank
+			let sum = 0
+			for (let index = 0; index < rank; index += 1) {
+				sum = Math.fround(sum + Math.fround((up[base + index] ?? 0) * (hidden[index] ?? 0)))
+			}
+			view[destination + out] = Math.fround(
+				(view[destination + out] ?? 0) + Math.fround(factor32 * sum),
+			)
+		}
+	}
+}
+
+/**
+ * Applies every LoRA pair of `adapter` matching a decoder layer and a list of projection slices.
+ *
+ * @remarks
+ * Returns immediately with no memory writes when `adapter` is undefined, `adapter.scale === 0`, or
+ * `count === 0`.
+ *
+ * @param view - The activation buffer view
+ * @param adapter - Optional active adapter
+ * @param layer - Zero-based decoder block index
+ * @param slices - Target stems paired with their `(input, output, stride)` element offsets
+ * @param count - Number of token rows to update
+ * @param strict - If `true`, accumulate in `Float64`; otherwise in `Float32`
+ *
+ * @example
+ * ```ts
+ * applyLayerAdapters(view, adapter, 0, [['ffn_gate', 0, 4, 8]], 1, true)
+ * ```
+ */
+export function applyLayerAdapters(
+	view: Float32Array,
+	adapter: AdapterInterface | undefined,
+	layer: number,
+	slices: ReadonlyArray<
+		readonly [target: AdapterTarget, input: number, output: number, stride: number]
+	>,
+	count: number,
+	strict: boolean,
+): void {
+	if (adapter === undefined || adapter.scale === 0 || count === 0) return
+	for (const [target, input, output, stride] of slices) {
+		const pair = adapter.pairs.find(
+			(candidate) => candidate.layer === layer && candidate.target === target,
+		)
+		if (pair !== undefined) {
+			applyAdapterPair(view, pair, input, output, stride, count, adapter.scale, strict)
+		}
+	}
 }

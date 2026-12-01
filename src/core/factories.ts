@@ -1,6 +1,8 @@
 import type { JudgeInterface, ProviderInterface } from '@orkestrel/agent'
 import type { TimeoutInterface } from '@orkestrel/timeout'
 import type {
+	AdapterInput,
+	AdapterInterface,
 	BackboneEventMap,
 	BackboneInput,
 	BackboneInterface,
@@ -28,7 +30,7 @@ import type {
 	SamplerOptions,
 	ThreadHostInterface,
 } from './types.js'
-import { keyOf } from '@orkestrel/contract'
+import { isFiniteNumber, keyOf } from '@orkestrel/contract'
 import { createEmitter } from '@orkestrel/emitter'
 import { createTimeout, isTimeoutSignal } from '@orkestrel/timeout'
 import { compileKernel } from './compilers.js'
@@ -50,6 +52,7 @@ import {
 import { LearnError } from './errors.js'
 import {
 	buildRangeHeaders,
+	checkAdapterBinding,
 	checkCount,
 	checkDrafterBinding,
 	checkSignal,
@@ -57,6 +60,7 @@ import {
 	computeMemoryLength,
 	computePieces,
 	digestBytes,
+	readAdapter,
 	readDrafterArchitecture,
 	writeDrafterWeights,
 	computeProjectorLayout,
@@ -77,6 +81,7 @@ import {
 	readMetadataString,
 	readMetadataStrings,
 	renderArchitectureKey,
+	renderNumber,
 	quoteFaultText,
 	renderRangeResponse,
 	requestRange,
@@ -85,6 +90,7 @@ import {
 	writeWeights,
 } from './helpers.js'
 import { parseRangeResponse } from './parsers.js'
+import { Adapter } from './adapters/Adapter.js'
 import { Backbone } from './backbones/Backbone.js'
 import { ChatTemplate } from './chats/ChatTemplate.js'
 import { Drafter } from './drafters/Drafter.js'
@@ -316,11 +322,17 @@ export async function createBackbone(
 	source: ByteSourceInterface,
 	input: BackboneInput,
 ): Promise<BackboneInterface> {
-	const { executor, signal } = input
+	const { executor, signal, adapter } = input
 	const strict = input.strict ?? false
 	const limit = input.limit ?? BACKBONE_LIMIT
 	checkCount(limit, 'A backbone', 'limit')
 	if (input.slots !== undefined) checkCount(input.slots, 'A backbone', 'slots')
+	if (adapter !== undefined && !isFiniteNumber(adapter.scale)) {
+		throw new LearnError(
+			`A backbone adapter needs a finite scale; it received ${renderNumber(adapter.scale)}.`,
+			{ code: 'ARGUMENT', context: { scale: adapter.scale } },
+		)
+	}
 	checkSignal(signal, 'The backbone load')
 	const { size } = source
 	const emitter = createEmitter<BackboneEventMap>(input)
@@ -334,6 +346,7 @@ export async function createBackbone(
 	checkSignal(signal, 'The backbone load')
 	const header = readGGUFHeader(bytes)
 	const architecture = readArchitecture(header.metadata)
+	if (adapter !== undefined) checkAdapterBinding(adapter, architecture, digest)
 	const { family, layers } = architecture
 	const tokenizer = createTokenizer(header.metadata)
 	const count = computeTensorCount(architecture, true)
@@ -380,7 +393,10 @@ export async function createBackbone(
 	}
 	try {
 		await executor.start(context, signal)
-		const forward = await input.forward?.({ context, weights }, signal)
+		const forward = await input.forward?.(
+			{ context, weights, ...(adapter === undefined ? {} : { adapter }) },
+			signal,
+		)
 		try {
 			const output = LLAMA_TENSORS['lm_head.weight']
 			const tied = !header.tensors.some((tensor) => tensor.name === output)
@@ -391,6 +407,7 @@ export async function createBackbone(
 				digest,
 				tokenizer,
 				tied,
+				...(adapter === undefined ? {} : { adapter }),
 				...(forward === undefined ? {} : { forward }),
 				...(input.on === undefined ? {} : { on: input.on }),
 				...(input.error === undefined ? {} : { error: input.error }),
@@ -643,6 +660,46 @@ export async function createHead(
 		)
 	}
 	return new Head({ digest, record, weights, strict: backbone.strict })
+}
+
+/**
+ * Creates a LoRA adapter by reading a GGUF adapter file through a byte source and optionally
+ * verifying its binding against a backbone.
+ *
+ * @remarks
+ * Rejects with the `ARGUMENT` code when `input.scale` is not a finite number, with the `ABORT` code
+ * when `input.signal` aborts, with the `FORMAT` code when `readAdapter` refuses the file, and with
+ * the `BINDING` code when `input.backbone` is provided and `checkAdapterBinding` refuses the fit.
+ *
+ * @param source - The adapter GGUF byte source
+ * @param input - Optional backbone to bind against, initial finite scale, and abort signal
+ * @returns The immutable LoRA adapter
+ *
+ * @example
+ * ```ts
+ * const adapter = await createAdapter(new MemorySource(bytes), { backbone, scale: 1 })
+ * adapter.pairs.length > 0 // true
+ * ```
+ */
+export async function createAdapter(
+	source: ByteSourceInterface,
+	input?: AdapterInput,
+): Promise<AdapterInterface> {
+	if (input?.scale !== undefined && !isFiniteNumber(input.scale)) {
+		throw new LearnError(
+			`An adapter needs a finite scale; it received ${renderNumber(input.scale)}.`,
+			{ code: 'ARGUMENT', context: { scale: input.scale } },
+		)
+	}
+	checkSignal(input?.signal, 'The adapter load')
+	const options = await readAdapter(source, input?.signal)
+	const adapter = new Adapter(
+		input?.scale === undefined ? options : { ...options, scale: input.scale },
+	)
+	if (input?.backbone !== undefined) {
+		checkAdapterBinding(adapter, input.backbone.architecture, input.backbone.digest)
+	}
+	return adapter
 }
 
 /**

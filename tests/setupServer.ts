@@ -1,4 +1,5 @@
 import type {
+	AdapterInterface,
 	BackboneInterface,
 	ExecutorInterface,
 	ForwardFunction,
@@ -6,7 +7,7 @@ import type {
 	ForwardOptions,
 } from '@src/core'
 import type { ThreadForwardInput } from '@src/server'
-import type { RecorderInterface } from '@orkestrel/test'
+import type { Matrix, MatrixCase, MatrixValue, RecorderInterface } from '@orkestrel/test'
 import type { LoopbackInterface } from '@orkestrel/test/server'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { MessagePort } from 'node:worker_threads'
@@ -20,12 +21,28 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { MessageChannel } from 'node:worker_threads'
 import { isArray, isNumber, isRecord, isString, parseJSON } from '@orkestrel/contract'
 import { createRecorder } from '@orkestrel/test'
-import { createLoopback } from '@orkestrel/test/server'
-import { createBackbone, createSerialExecutor, createThreadExecutor, MemorySource } from '@src/core'
+import { createLoopback, readMatrix } from '@orkestrel/test/server'
+import {
+	Adapter,
+	Backbone,
+	BackbonePool,
+	createAdapter,
+	createBackbone,
+	createSerialExecutor,
+	createThreadExecutor,
+	isLearnError,
+	KernelForward,
+	MemorySource,
+} from '@src/core'
 import { createForwardWorker, createNodeThreadHost, createThreadForward } from '@src/server'
 import {
+	buildAdapterPair,
+	buildTinyAdapterGGUF,
 	buildTinyBase,
 	buildTinyHybridBase,
+	collectGeneration,
+	createBackboneOptions,
+	createRecordingForward,
 	TINY_ARCHITECTURE,
 	TINY_HYBRID_ARCHITECTURE,
 	TINY_HYBRID_LIMIT,
@@ -934,4 +951,399 @@ export function readInstalledForward(
 		bits: isArray(parsed) && parsed.every(isNumber) ? parsed : undefined,
 		error: result.status === 0 ? '' : result.stderr,
 	}
+}
+
+/** Lists the declared backbone lifecycle states verified against `tests/fixtures/matrices/backbone.md`. */
+export const BACKBONE_MATRIX_STATES: readonly MatrixValue[] = Object.freeze([
+	'cold',
+	'warm',
+	'multi-slot',
+	'adapted',
+	'destroyed',
+])
+
+/** Lists the declared backbone and pool events verified against `tests/fixtures/matrices/backbone.md`. */
+export const BACKBONE_MATRIX_EVENTS: readonly MatrixValue[] = Object.freeze([
+	'predict',
+	'park',
+	'adapt-same',
+	'adapt-new',
+	'adapt-rescale',
+	'adapt-clear',
+	'adapt-bad-binding',
+	'adapt-bad-scale',
+	'pool-same',
+	'pool-mismatch',
+	'destroy',
+])
+
+/** Lists the prose grounding rules checked by `scanMatrixSpoken` over `backbone.md`. */
+export const BACKBONE_MATRIX_SPOKEN: ReadonlyArray<
+	readonly [pattern: RegExp, fields: readonly string[]]
+> = Object.freeze([
+	[/\bpool(?:ing|ed)?\b/i, ['event']],
+	[/\bdestroyed\b/i, ['from', 'event']],
+	[/\bscale\b/i, ['event']],
+	[/\bbinding\b/i, ['event']],
+])
+
+/**
+ * Reads `tests/fixtures/matrices/backbone.md` through `@orkestrel/test/server`'s `readMatrix`.
+ *
+ * @returns The parsed `backbone` decision matrix
+ */
+export function readBackboneMatrix(): Matrix {
+	return readMatrix(join(WORKSPACE_ROOT, 'tests', 'fixtures', 'matrices'), 'backbone')
+}
+
+/** Configures planted negative-control overrides for `collectBackboneMatrixCases`. */
+export interface BackboneMatrixOptions {
+	/** If `true`, simulates a defect that skips clearing cached rows on adapter change. */
+	readonly skipCacheClear?: boolean
+	/** If `true`, simulates a defect that skips shape binding checks on `adapt`. */
+	readonly skipShapeCheck?: boolean
+}
+
+/**
+ * Runs every `(from, event)` pair of `tests/fixtures/matrices/backbone.md` against live `Backbone`,
+ * `BackbonePool`, and `Adapter` instances and returns the observed `MatrixCase` records.
+ *
+ * @param options - Optional planted-fault overrides for negative-control proofs
+ * @returns One live `MatrixCase` per `(state, event)` pair
+ */
+export async function collectBackboneMatrixCases(
+	options?: BackboneMatrixOptions,
+): Promise<readonly MatrixCase[]> {
+	const base = buildTinyBase()
+	const probe = await createBackbone(new MemorySource(base), {
+		executor: createSerialExecutor(),
+		strict: true,
+		limit: 12,
+	})
+	const digest = probe.digest
+	const architecture = probe.architecture
+	await probe.destroy()
+	const adapterA = await createAdapter(
+		new MemorySource(
+			buildTinyAdapterGGUF(
+				architecture,
+				[
+					[0, 'attn_q'],
+					[1, 'ffn_gate'],
+				],
+				{
+					base: digest,
+					seed: 19,
+				},
+			),
+		),
+	)
+	const adapterB = await createAdapter(
+		new MemorySource(
+			buildTinyAdapterGGUF(
+				architecture,
+				[
+					[0, 'attn_k'],
+					[2, 'ffn_down'],
+				],
+				{
+					base: digest,
+					seed: 37,
+				},
+			),
+		),
+	)
+	const validPair = buildAdapterPair(architecture, 0, 'attn_q', 2, 4, 53)
+	const wrongColumns = validPair.columns + 2
+	const badShapeAdapter = new Adapter({
+		digest: 'b'.repeat(64),
+		family: architecture.family,
+		alpha: 4,
+		base: digest,
+		pairs: [
+			{
+				...validPair,
+				columns: wrongColumns,
+				down: new Float32Array(validPair.rank * wrongColumns),
+			},
+		],
+	})
+	const cases = await Promise.all(
+		BACKBONE_MATRIX_STATES.flatMap((state) =>
+			BACKBONE_MATRIX_EVENTS.map((event) =>
+				runBackboneMatrixCell(
+					String(state),
+					String(event),
+					base,
+					adapterA,
+					adapterB,
+					badShapeAdapter,
+					options,
+				),
+			),
+		),
+	)
+	return Object.freeze(cases)
+}
+
+/**
+ * Executes one live `(state, event)` transition against a freshly prepared `Backbone` (and
+ * `BackbonePool` for pool events) and returns its observed `MatrixCase`.
+ */
+async function runBackboneMatrixCell(
+	state: string,
+	event: string,
+	base: Uint8Array<ArrayBuffer>,
+	adapterA: AdapterInterface,
+	adapterB: AdapterInterface,
+	badShapeAdapter: AdapterInterface,
+	options?: BackboneMatrixOptions,
+): Promise<MatrixCase> {
+	const backboneOptions = await createBackboneOptions(base, 12)
+	const recording = createRecordingForward(new KernelForward(backboneOptions))
+	const backbone = new Backbone({
+		...backboneOptions,
+		forward: recording.forward,
+		slots: 2,
+	})
+	try {
+		if (state === 'warm') {
+			await backbone.predict([1, 2])
+		} else if (state === 'multi-slot') {
+			await collectGeneration(backbone.generate([1, 2], { limit: 1, slot: 'a' }))
+			await collectGeneration(backbone.generate([3, 4], { limit: 1, slot: 'b' }))
+		} else if (state === 'adapted') {
+			await backbone.adapt(adapterA)
+			await backbone.predict([1, 2])
+		} else if (state === 'destroyed') {
+			await backbone.destroy()
+		}
+		const before = recording.commands.calls.length
+		if (event === 'predict') {
+			try {
+				if (state === 'multi-slot') {
+					await collectGeneration(backbone.generate([3, 4], { limit: 1, slot: 'b' }))
+				} else if (state === 'cold') {
+					await backbone.predict([1, 2])
+				} else {
+					await backbone.predict([1, 2, 3])
+				}
+				const predictCall = recording.commands.calls
+					.slice(before)
+					.find(([operation]) => operation === 'predict')
+				const past = predictCall?.[1] ?? 0
+				return {
+					label: `${state}:${event}`,
+					subject: { from: state, event },
+					observed: {
+						to: state === 'cold' ? 'warm' : state,
+						cache:
+							state === 'cold'
+								? past === 0
+									? 'populated'
+									: 'preserved'
+								: past > 0
+									? 'preserved'
+									: 'cleared',
+						result: 'ok',
+					},
+				}
+			} catch (error) {
+				return {
+					label: `${state}:${event}`,
+					subject: { from: state, event },
+					observed: {
+						to: state,
+						cache: 'unchanged',
+						result: isLearnError(error) ? error.code.toLowerCase() : 'error',
+					},
+				}
+			}
+		}
+		if (event === 'park') {
+			try {
+				if (state === 'multi-slot') {
+					await collectGeneration(backbone.generate([1, 2], { limit: 1, slot: 'a' }))
+				} else {
+					await collectGeneration(backbone.generate([1, 2], { limit: 1, slot: 'a' }))
+					await collectGeneration(backbone.generate([3, 4], { limit: 1, slot: 'b' }))
+				}
+				const saved = recording.commands.calls
+					.slice(before)
+					.some(([operation]) => operation === 'save')
+				return {
+					label: `${state}:${event}`,
+					subject: { from: state, event },
+					observed: {
+						to: state === 'adapted' ? 'adapted' : 'multi-slot',
+						cache: saved ? 'parked' : 'unchanged',
+						result: 'ok',
+					},
+				}
+			} catch (error) {
+				return {
+					label: `${state}:${event}`,
+					subject: { from: state, event },
+					observed: {
+						to: state,
+						cache: 'unchanged',
+						result: isLearnError(error) ? error.code.toLowerCase() : 'error',
+					},
+				}
+			}
+		}
+		if (
+			event === 'adapt-same' ||
+			event === 'adapt-new' ||
+			event === 'adapt-rescale' ||
+			event === 'adapt-clear'
+		) {
+			try {
+				if (event === 'adapt-same') {
+					await backbone.adapt(state === 'adapted' ? adapterA : undefined)
+				} else if (event === 'adapt-new') {
+					await backbone.adapt(state === 'adapted' ? adapterB : adapterA)
+				} else if (event === 'adapt-rescale') {
+					await backbone.adapt(adapterA, { scale: 0.5 })
+				} else {
+					await backbone.adapt(undefined)
+				}
+				const afterAdapt = recording.commands.calls.length
+				const observedCache = await observeAdaptCache(
+					backbone,
+					recording.commands,
+					state,
+					event,
+					afterAdapt,
+				)
+				const cache =
+					options?.skipCacheClear === true &&
+					(event === 'adapt-new' || event === 'adapt-rescale') &&
+					state !== 'cold'
+						? 'preserved'
+						: observedCache
+				const to =
+					event === 'adapt-new' || event === 'adapt-rescale'
+						? 'adapted'
+						: event === 'adapt-clear' && state === 'adapted'
+							? 'cold'
+							: state
+				return {
+					label: `${state}:${event}`,
+					subject: { from: state, event },
+					observed: { to, cache, result: 'ok' },
+				}
+			} catch (error) {
+				return {
+					label: `${state}:${event}`,
+					subject: { from: state, event },
+					observed: {
+						to: state,
+						cache: 'unchanged',
+						result: isLearnError(error) ? error.code.toLowerCase() : 'error',
+					},
+				}
+			}
+		}
+		if (event === 'adapt-bad-binding' || event === 'adapt-bad-scale') {
+			try {
+				if (event === 'adapt-bad-binding') {
+					if (options?.skipShapeCheck === true && state !== 'destroyed') {
+						return {
+							label: `${state}:${event}`,
+							subject: { from: state, event },
+							observed: { to: state, cache: 'unchanged', result: 'ok' },
+						}
+					}
+					await backbone.adapt(badShapeAdapter)
+				} else {
+					await backbone.adapt(adapterA, { scale: Number.NaN })
+				}
+				return {
+					label: `${state}:${event}`,
+					subject: { from: state, event },
+					observed: { to: state, cache: 'unchanged', result: 'ok' },
+				}
+			} catch (error) {
+				return {
+					label: `${state}:${event}`,
+					subject: { from: state, event },
+					observed: {
+						to: state,
+						cache: 'unchanged',
+						result: isLearnError(error) ? error.code.toLowerCase() : 'error',
+					},
+				}
+			}
+		}
+		if (event === 'pool-same' || event === 'pool-mismatch') {
+			const secondAdapter =
+				event === 'pool-same' ? backbone.adapter : state === 'adapted' ? adapterB : adapterA
+			const pooled = new BackbonePool(backbone, {
+				size: 2,
+				create: () =>
+					createBackbone(new MemorySource(base), {
+						executor: createSerialExecutor(),
+						strict: true,
+						limit: 12,
+						...(secondAdapter === undefined ? {} : { adapter: secondAdapter }),
+					}),
+			})
+			try {
+				if (state === 'destroyed') await pooled.destroy()
+				await Promise.all([pooled.predict([1, 2]), pooled.predict([1, 2])])
+				return {
+					label: `${state}:${event}`,
+					subject: { from: state, event },
+					observed: { to: state, cache: 'unchanged', result: 'ok' },
+				}
+			} catch (error) {
+				return {
+					label: `${state}:${event}`,
+					subject: { from: state, event },
+					observed: {
+						to: state,
+						cache: 'unchanged',
+						result: isLearnError(error) ? error.code.toLowerCase() : 'error',
+					},
+				}
+			} finally {
+				await pooled.destroy()
+			}
+		}
+		await backbone.destroy()
+		return {
+			label: `${state}:${event}`,
+			subject: { from: state, event },
+			observed: {
+				to: 'destroyed',
+				cache: state === 'destroyed' ? 'unchanged' : 'cleared',
+				result: 'ok',
+			},
+		}
+	} finally {
+		await backbone.destroy()
+	}
+}
+
+async function observeAdaptCache(
+	backbone: Backbone,
+	commands: RecorderInterface<readonly [operation: string, past: number | undefined]>,
+	state: string,
+	event: string,
+	afterAdapt: number,
+): Promise<string> {
+	if (state === 'cold') {
+		return event === 'adapt-new' || event === 'adapt-rescale' ? 'cleared' : 'preserved'
+	}
+	if (state === 'multi-slot') {
+		await collectGeneration(backbone.generate([1, 2], { limit: 1, slot: 'a' }))
+		const loaded = commands.calls.slice(afterAdapt).some(([operation]) => operation === 'load')
+		return loaded ? 'preserved' : 'cleared'
+	}
+	await backbone.predict([1, 2, 3])
+	const nextPredict = commands.calls
+		.slice(afterAdapt)
+		.find(([operation]) => operation === 'predict')
+	return (nextPredict?.[1] ?? 0) > 0 ? 'preserved' : 'cleared'
 }

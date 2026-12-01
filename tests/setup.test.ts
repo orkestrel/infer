@@ -1,5 +1,9 @@
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
+	buildAdapterGGUF,
+	buildAdapterPair,
+	buildTinyAdapterGGUF,
+	computeAdapterReference,
 	buildCompressedBase,
 	buildCompressedWeights,
 	buildQuantBlock,
@@ -2815,4 +2819,39 @@ describe('createFloatBlockContext', () => {
 			expect(failing).toStrictEqual([])
 		},
 	)
+})
+
+describe('buildAdapterPair', () => {
+	it('builds deterministic adapter pairs, GGUF bytes, and reference updates', () => {
+		const pair = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 13)
+		expect(pair.name).toBe('blk.0.attn_q.weight')
+		expect(pair.columns).toBe(TINY_ARCHITECTURE.dimension)
+		expect(pair.down.length).toBe(pair.rank * pair.columns)
+		expect(pair.up.length).toBe(pair.rows * pair.rank)
+		const raw = buildAdapterGGUF({
+			family: 'llama',
+			alpha: 4,
+			tensors: [
+				{
+					name: `${pair.name}.lora_a`,
+					dimensions: [pair.columns, pair.rank],
+					values: Array.from(pair.down),
+				},
+				{
+					name: `${pair.name}.lora_b`,
+					dimensions: [pair.rank, pair.rows],
+					values: Array.from(pair.up),
+				},
+			],
+		})
+		const tiny = buildTinyAdapterGGUF(TINY_ARCHITECTURE, [[0, 'attn_q']], { format: 'BF16' })
+		expect(raw.byteLength).toBeGreaterThan(0)
+		expect(tiny.byteLength).toBeGreaterThan(0)
+		const view = new Float32Array(pair.columns + pair.rows)
+		view.fill(0.5, 0, pair.columns)
+		const updated = computeAdapterReference(view, pair, 0, pair.columns, pair.rows, 1, 1)
+		const unchanged = computeAdapterReference(view, pair, 0, pair.columns, pair.rows, 1, 0)
+		expect(Array.from(unchanged)).toStrictEqual(Array.from(view))
+		expect(updated.length).toBe(view.length)
+	})
 })

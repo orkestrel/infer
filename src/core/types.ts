@@ -2,6 +2,9 @@ import type { Message, ProviderDelta, ProviderRequest, ProviderResult } from '@o
 import type { EmitterErrorHandler, EmitterHooks, EmitterInterface } from '@orkestrel/emitter'
 import type {
 	ACTIVATION_FORMATS,
+	ADAPTER_GROUPS,
+	ADAPTER_SLOTS,
+	ADAPTER_TARGETS,
 	ARCHITECTURE_FAMILIES,
 	DEVICE_REFUSALS,
 	GGUF_ENCODINGS,
@@ -1544,6 +1547,7 @@ export interface MixerInterface {
 		past: number,
 		positions?: readonly RotaryPosition[],
 		keep?: boolean,
+		adapter?: AdapterInterface,
 	): void
 	/**
 	 * Reruns one block's state over the first `count` projection rows its last kept `mix` holds, after
@@ -2223,6 +2227,8 @@ export interface BackboneOptions {
 	readonly error?: EmitterErrorHandler
 	/** Holds the most conversations whose cache slots the backbone keeps at once. */
 	readonly slots?: number
+	/** Holds the active LoRA adapter bound to the backbone at construction. */
+	readonly adapter?: AdapterInterface
 }
 
 /**
@@ -2267,6 +2273,8 @@ export interface BackboneInput {
 	readonly error?: EmitterErrorHandler
 	/** Holds the most conversations whose cache slots the loaded backbone keeps at once. */
 	readonly slots?: number
+	/** Holds the initial LoRA adapter bound to the loaded backbone. */
+	readonly adapter?: AdapterInterface
 }
 
 /**
@@ -2332,6 +2340,8 @@ export interface BackboneInterface {
 	readonly limit: number
 	/** Holds the emitter of the backbone's events, where the implementation emits them. */
 	readonly emitter?: EmitterInterface<BackboneEventMap>
+	/** Holds the active LoRA adapter bound to the backbone, or undefined when running unadapted. */
+	readonly adapter?: AdapterInterface | undefined
 	/**
 	 * Embeds one state at a feature depth.
 	 *
@@ -2464,6 +2474,26 @@ export interface BackboneInterface {
 		options?: GenerationOptions,
 		signal?: AbortSignal,
 	): AsyncGenerator<number, GenerationResult>
+	/**
+	 * Binds, rescales, or removes a LoRA adapter on the backbone, clearing cached states whenever the
+	 * active digest or scale changes.
+	 *
+	 * @remarks
+	 * Serializes behind forwards in flight. Refuses a non-finite scale with the `ARGUMENT` code, an
+	 * adapter that fails `checkAdapterBinding` with the `BINDING` code, an active adapter over a
+	 * forward that leaves `adapt` out with the `UNSUPPORTED` code, an aborted signal with the `ABORT`
+	 * code, and a call after `destroy` with the `DESTROYED` code.
+	 *
+	 * @param adapter - The LoRA adapter to bind, or undefined to run the base unadapted
+	 * @param options - The optional override scale and abort signal
+	 *
+	 * @example
+	 * ```ts
+	 * await backbone.adapt(adapter, { scale: 0.5 })
+	 * await backbone.adapt(undefined)
+	 * ```
+	 */
+	adapt?(adapter?: AdapterInterface, options?: AdaptOptions): Promise<void>
 	/** Releases the executor's threads and the memory. */
 	destroy(): Promise<void>
 }
@@ -2981,6 +3011,17 @@ export interface ForwardInterface {
 	 * ```
 	 */
 	shift?(command: ShiftCommand): Promise<void>
+	/**
+	 * Applies, rescales, or removes a LoRA adapter on the forward without mutating base weights.
+	 *
+	 * @param command - The adapter to bind, or undefined to clear it, and an optional scale override
+	 *
+	 * @example
+	 * ```ts
+	 * await forward.adapt?.({ adapter, scale: 0.5 })
+	 * ```
+	 */
+	adapt?(command: AdaptCommand): Promise<void>
 	/** Releases what the forward holds; a second call does nothing. */
 	destroy(): Promise<void>
 }
@@ -3004,6 +3045,8 @@ export interface ForwardOptions {
 	readonly context: ExecutorContext
 	/** Holds where the base's weights sit in the context's memory. */
 	readonly weights: WeightLayout
+	/** Holds the initial LoRA adapter bound to the forward, if any. */
+	readonly adapter?: AdapterInterface
 }
 
 /**
@@ -4182,4 +4225,204 @@ export interface BackbonePoolOptions {
 	readonly create: BackboneFunction
 	/** Holds the most backbones the pool holds. */
 	readonly size: number
+}
+
+/**
+ * Names the decoder block group a LoRA adapter pair modifies, one of the `ADAPTER_GROUPS` members.
+ *
+ * @example
+ * ```ts
+ * const group: AdapterGroup = 'attention'
+ * ```
+ */
+export type AdapterGroup = (typeof ADAPTER_GROUPS)[number]
+
+/**
+ * Names the projection slot a LoRA adapter pair modifies within its group, one of the
+ * `ADAPTER_SLOTS` members.
+ *
+ * @example
+ * ```ts
+ * const slot: AdapterSlot = 'query'
+ * ```
+ */
+export type AdapterSlot = (typeof ADAPTER_SLOTS)[number]
+
+/**
+ * Names the GGUF projection target stem a LoRA adapter pair modifies, one of the `ADAPTER_TARGETS`
+ * members.
+ *
+ * @example
+ * ```ts
+ * const target: AdapterTarget = 'attn_q'
+ * ```
+ */
+export type AdapterTarget = (typeof ADAPTER_TARGETS)[number]
+
+/**
+ * Carries one low-rank LoRA matrix pair bound to one decoder block projection.
+ *
+ * @remarks
+ * `name` is the base GGUF tensor name (`blk.<layer>.<target>.weight`). `down` holds the `[rank,
+ * columns]` row-major `lora_a` projection and `up` holds the `[rows, rank]` row-major `lora_b`
+ * projection, both in single precision.
+ *
+ * @example
+ * ```ts
+ * const pair: AdapterPair = {
+ * 	name: 'blk.0.attn_q.weight',
+ * 	layer: 0,
+ * 	group: 'attention',
+ * 	slot: 'query',
+ * 	target: 'attn_q',
+ * 	columns: 16,
+ * 	rows: 16,
+ * 	rank: 2,
+ * 	alpha: 4,
+ * 	down: new Float32Array(32),
+ * 	up: new Float32Array(32),
+ * }
+ * ```
+ */
+export interface AdapterPair {
+	/** Holds the base GGUF tensor name this pair adapts. */
+	readonly name: string
+	/** Holds the zero-based decoder block index. */
+	readonly layer: number
+	/** Names the block group this pair belongs to. */
+	readonly group: AdapterGroup
+	/** Names the projection slot within the group. */
+	readonly slot: AdapterSlot
+	/** Names the GGUF target stem. */
+	readonly target: AdapterTarget
+	/** Holds the input width of the base linear projection. */
+	readonly columns: number
+	/** Holds the output width of the base linear projection. */
+	readonly rows: number
+	/** Holds the low-rank inner dimension shared by `down` and `up`. */
+	readonly rank: number
+	/** Holds the positive scaling numerator applied as `scale * (alpha / rank)`. */
+	readonly alpha: number
+	/** Holds the `[rank, columns]` row-major `lora_a` weights. */
+	readonly down: Float32Array
+	/** Holds the `[rows, rank]` row-major `lora_b` weights. */
+	readonly up: Float32Array
+}
+
+/**
+ * Configures a LoRA adapter: its file digest, architecture family, scaling numerator, pairs,
+ * optional base digest binding, and optional scale multiplier.
+ *
+ * @remarks
+ * `scale` defaults to `1`; `0` disables weight application while keeping binding checks active.
+ *
+ * @example
+ * ```ts
+ * const options: AdapterOptions = { digest, family: 'llama', alpha: 4, pairs }
+ * ```
+ */
+export interface AdapterOptions {
+	/** Holds the SHA-256 digest of the adapter file. */
+	readonly digest: Digest
+	/** Names the decoder family the adapter targets. */
+	readonly family: ArchitectureFamily
+	/** Holds the adapter-level LoRA scaling numerator, a positive finite number. */
+	readonly alpha: number
+	/** Holds the non-empty list of low-rank projection pairs. */
+	readonly pairs: readonly AdapterPair[]
+	/** Holds the optional base file SHA-256 digest the adapter binds to. */
+	readonly base?: Digest | undefined
+	/** Holds the optional finite scale multiplier. Default: `1`. */
+	readonly scale?: number
+}
+
+/**
+ * Holds an immutable LoRA adapter whose pairs modify decoder projections without mutating base
+ * weights.
+ *
+ * @remarks
+ * `scaled` returns a fresh immutable adapter view sharing the underlying `down` and `up` typed
+ * arrays with zero weight copying.
+ *
+ * @example
+ * ```ts
+ * const halved = adapter.scaled(0.5)
+ * halved.scale // 0.5
+ * ```
+ */
+export interface AdapterInterface {
+	/** Holds the SHA-256 digest of the adapter file. */
+	readonly digest: Digest
+	/** Names the decoder family the adapter targets. */
+	readonly family: ArchitectureFamily
+	/** Holds the adapter-level LoRA scaling numerator. */
+	readonly alpha: number
+	/** Holds the optional base file SHA-256 digest the adapter binds to. */
+	readonly base?: Digest | undefined
+	/** Holds the active finite scale multiplier. */
+	readonly scale: number
+	/** Holds the immutable low-rank projection pairs. */
+	readonly pairs: readonly AdapterPair[]
+	/**
+	 * Returns an immutable adapter view with another finite scale, sharing every pair's weight arrays.
+	 *
+	 * @param scale - The finite scale multiplier for the returned view
+	 * @returns The scaled adapter view
+	 *
+	 * @example
+	 * ```ts
+	 * const disabled = adapter.scaled(0)
+	 * disabled.scale // 0
+	 * ```
+	 */
+	scaled(scale: number): AdapterInterface
+}
+
+/**
+ * Carries what `createAdapter` loads a GGUF LoRA file with: an optional backbone to bind against,
+ * an optional initial scale, and an optional abort signal.
+ *
+ * @example
+ * ```ts
+ * const input: AdapterInput = { backbone, scale: 0.5 }
+ * ```
+ */
+export interface AdapterInput {
+	/** Holds the optional backbone to verify binding against during load. */
+	readonly backbone?: BackboneInterface
+	/** Holds the optional finite scale multiplier. Default: `1`. */
+	readonly scale?: number
+	/** Cancels the read; it then rejects with the `ABORT` code. */
+	readonly signal?: AbortSignal
+}
+
+/**
+ * Configures one `Backbone.adapt` call: an optional scale override and an optional abort signal.
+ *
+ * @example
+ * ```ts
+ * const options: AdaptOptions = { scale: 0.5 }
+ * ```
+ */
+export interface AdaptOptions {
+	/** Holds an optional finite scale override applied to the adapter. */
+	readonly scale?: number
+	/** Cancels the wait behind earlier forwards; it then rejects with the `ABORT` code. */
+	readonly signal?: AbortSignal
+}
+
+/**
+ * Describes one `adapt` command sent to a forward seam: the adapter to activate or clear and an
+ * optional scale override.
+ *
+ * @example
+ * ```ts
+ * const command: AdaptCommand = { adapter, scale: 1 }
+ * ```
+ */
+export interface AdaptCommand {
+	/** Holds the adapter to bind, or undefined to clear the active adapter. */
+	readonly adapter?: AdapterInterface
+	/** Holds an optional finite scale override. */
+	readonly scale?: number
 }

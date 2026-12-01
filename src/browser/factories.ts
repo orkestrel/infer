@@ -78,7 +78,7 @@ export function createWebThreadHost(options?: ThreadHostOptions): ThreadHostInte
  * ```ts
  * const backbone = await createBackbone(source, {
  * 	executor: createSerialExecutor(),
- * 	forward: (options, signal) => createGraphicsForward({ ...options, adapter: { powerPreference: 'high-performance' } }, signal),
+ * 	forward: (options, signal) => createGraphicsForward({ ...options, request: { powerPreference: 'high-performance' } }, signal),
  * })
  * ```
  */
@@ -93,11 +93,11 @@ export async function createGraphicsForward(
 			context: { capability: 'navigator.gpu' },
 		})
 	}
-	const adapter = await navigator.gpu.requestAdapter(options.adapter ?? {})
+	const adapter = await navigator.gpu.requestAdapter(options.request ?? {})
 	if (adapter === null) {
 		throw new LearnError('The page offers no WebGPU adapter for the request.', {
 			code: 'DEVICE',
-			context: { adapter: options.adapter ?? {} },
+			context: { request: options.request ?? {} },
 		})
 	}
 	checkSignal(signal, 'The graphics forward')

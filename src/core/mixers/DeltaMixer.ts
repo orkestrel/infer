@@ -1,4 +1,5 @@
 import type {
+	AdapterInterface,
 	DeltaBlock,
 	DeltaCache,
 	DeltaLayout,
@@ -13,6 +14,7 @@ import type {
 } from '../types.js'
 import { LearnError } from '../errors.js'
 import {
+	applyLayerAdapters,
 	buildRunCommands,
 	computeChannels,
 	computeDecay,
@@ -99,6 +101,7 @@ export class DeltaMixer implements MixerInterface {
 	 * @param _positions - Unread: a delta block takes no position
 	 * @param keep - If `true`, keeps the block's projection rows for `replay`; if `false`, keeps
 	 * nothing. Default: `false`
+	 * @param adapter - Optional active LoRA adapter applied to projection and output slices
 	 */
 	mix(
 		layer: number,
@@ -106,13 +109,16 @@ export class DeltaMixer implements MixerInterface {
 		_past: number,
 		_positions?: readonly RotaryPosition[],
 		keep = false,
+		adapter?: AdapterInterface,
 	): void {
 		const [block] = this.#read(layer)
-		const { architecture } = this.#context
+		const { architecture, strict } = this.#context
 		const { dimension, epsilon } = architecture
+		const channels = computeChannels(this.#delta)
+		const { values, head } = this.#delta
 		const stride = computeDeltaProjection(this.#delta)
 		const { activations, projected, normed, product } = this.#layout
-		const inner = this.#delta.values * this.#delta.head
+		const inner = values * head
 		const view = this.#view
 		if (keep) this.#check(count)
 		writeNormedRows(
@@ -134,13 +140,29 @@ export class DeltaMixer implements MixerInterface {
 		)) {
 			this.#executor.multiply(command)
 		}
+		applyLayerAdapters(
+			view,
+			adapter,
+			layer,
+			[
+				['attn_qkv', activations + normed, activations + projected, stride],
+				['attn_gate', activations + normed, activations + projected + channels, stride],
+				['ssm_beta', activations + normed, activations + projected + channels + inner, stride],
+				[
+					'ssm_alpha',
+					activations + normed,
+					activations + projected + channels + inner + values,
+					stride,
+				],
+			],
+			count,
+			strict,
+		)
 		if (keep) {
 			const rows = activations + projected
 			view.copyWithin(this.#kept(layer), rows, rows + count * stride)
 		}
 		this.#advance(layer, block, count)
-		const channels = computeChannels(this.#delta)
-		const { values, head } = this.#delta
 		const { gated } = this.#layout
 		for (let token = 0; token < count; token += 1) {
 			const row = activations + gated + 2 * token * inner
@@ -159,6 +181,14 @@ export class DeltaMixer implements MixerInterface {
 		)) {
 			this.#executor.multiply(command)
 		}
+		applyLayerAdapters(
+			view,
+			adapter,
+			layer,
+			[['ssm_out', activations + product, activations + normed, dimension]],
+			count,
+			strict,
+		)
 	}
 
 	/**

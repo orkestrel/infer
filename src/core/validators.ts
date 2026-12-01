@@ -1,4 +1,9 @@
 import type {
+	AdapterGroup,
+	AdapterOptions,
+	AdapterPair,
+	AdapterSlot,
+	AdapterTarget,
 	CacheState,
 	DeltaState,
 	ForwardResult,
@@ -19,10 +24,20 @@ import {
 	isNull,
 	isNumber,
 	isSafeInteger,
+	isString,
 	isUndefined,
+	keyOf,
 	recordOf,
 } from '@orkestrel/contract'
-import { SEED_LIMIT } from './constants.js'
+import {
+	ADAPTER_GROUPS,
+	ADAPTER_SLOTS,
+	ADAPTER_TARGETS,
+	ADAPTER_TARGET_SPECS,
+	ARCHITECTURE_FAMILIES,
+	SEED_LIMIT,
+	SHA256_PATTERN,
+} from './constants.js'
 
 /**
  * Checks whether a value is absent from a JSON document: `undefined` or `null`.
@@ -307,4 +322,138 @@ export function isCacheState(value: unknown): value is CacheState {
 		},
 		['delta'],
 	)(value)
+}
+
+/**
+ * Checks whether a value is a declared LoRA adapter block group, one of the `ADAPTER_GROUPS`
+ * members.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a declared adapter group; false otherwise
+ *
+ * @example
+ * ```ts
+ * isAdapterGroup('delta') // true
+ * isAdapterGroup('vision') // false
+ * ```
+ */
+export function isAdapterGroup(value: unknown): value is AdapterGroup {
+	return isString(value) && ADAPTER_GROUPS.some((group) => group === value)
+}
+
+/**
+ * Checks whether a value is a declared LoRA adapter projection slot, one of the `ADAPTER_SLOTS`
+ * members.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a declared adapter slot; false otherwise
+ *
+ * @example
+ * ```ts
+ * isAdapterSlot('qkv') // true
+ * isAdapterSlot('norm') // false
+ * ```
+ */
+export function isAdapterSlot(value: unknown): value is AdapterSlot {
+	return isString(value) && ADAPTER_SLOTS.some((slot) => slot === value)
+}
+
+/**
+ * Checks whether a value is a declared LoRA adapter GGUF target stem, one of the `ADAPTER_TARGETS`
+ * members.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a declared adapter target; false otherwise
+ *
+ * @example
+ * ```ts
+ * isAdapterTarget('attn_q') // true
+ * isAdapterTarget('token_embd') // false
+ * ```
+ */
+export function isAdapterTarget(value: unknown): value is AdapterTarget {
+	return isString(value) && ADAPTER_TARGETS.some((target) => target === value)
+}
+
+/**
+ * Checks whether a value is a valid LoRA adapter pair with consistent target metadata, matching
+ * typed array lengths, and finite weight values.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `AdapterPair`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isAdapterPair({ name: 'blk.0.attn_q.weight', layer: 0, group: 'attention', slot: 'query', target: 'attn_q', columns: 2, rows: 2, rank: 1, alpha: 2, down: new Float32Array(2), up: new Float32Array(2) }) // true
+ * ```
+ */
+export function isAdapterPair(value: unknown): value is AdapterPair {
+	return holds(() => {
+		if (
+			!recordOf({
+				name: isNonEmptyString,
+				layer: andOf(isNonNegativeInteger, isSafeInteger),
+				group: isAdapterGroup,
+				slot: isAdapterSlot,
+				target: isAdapterTarget,
+				columns: isPositiveInteger,
+				rows: isPositiveInteger,
+				rank: isPositiveInteger,
+				alpha: isPositiveNumber,
+				down: isFloat32Array,
+				up: isFloat32Array,
+			})(value)
+		) {
+			return false
+		}
+		const spec = ADAPTER_TARGET_SPECS[value.target]
+		return (
+			value.name === `blk.${value.layer}.${value.target}.weight` &&
+			value.group === spec.group &&
+			value.slot === spec.slot &&
+			value.down.length === value.rank * value.columns &&
+			value.up.length === value.rows * value.rank &&
+			value.down.every(Number.isFinite) &&
+			value.up.every(Number.isFinite)
+		)
+	})
+}
+
+/**
+ * Checks whether a value is a valid LoRA adapter configuration record with a SHA-256 digest, a
+ * declared decoder family, a positive finite alpha, a non-empty list of distinct pairs, and
+ * optional valid base digest and finite scale.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `AdapterOptions` record; false otherwise
+ *
+ * @example
+ * ```ts
+ * isAdapterOptions({ digest: 'a'.repeat(64), family: 'llama', alpha: 4, pairs: [] }) // false
+ * ```
+ */
+export function isAdapterOptions(value: unknown): value is AdapterOptions {
+	return holds(() => {
+		if (
+			!recordOf(
+				{
+					digest: (candidate): candidate is string =>
+						isString(candidate) && SHA256_PATTERN.test(candidate),
+					family: keyOf(ARCHITECTURE_FAMILIES),
+					alpha: isPositiveNumber,
+					pairs: arrayOf(isAdapterPair),
+					base: (candidate): candidate is string =>
+						isString(candidate) && SHA256_PATTERN.test(candidate),
+					scale: isFiniteNumber,
+				},
+				['base', 'scale'],
+			)(value) ||
+			value.pairs.length === 0
+		) {
+			return false
+		}
+		const keys = new Set(value.pairs.map((pair) => `${pair.layer}:${pair.target}`))
+		const names = new Set(value.pairs.map((pair) => pair.name))
+		return keys.size === value.pairs.length && names.size === value.pairs.length
+	})
 }
