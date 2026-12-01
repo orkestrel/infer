@@ -5335,8 +5335,8 @@ describe('readExport', () => {
 
 describe('thread helpers', () => {
 	it('resolves the default size from the processors, and keeps an explicit one', () => {
-		expect(resolveThreadSize(undefined, 16)).toBe(8)
-		expect(resolveThreadSize(undefined, 4)).toBe(2)
+		expect(resolveThreadSize(undefined, 16)).toBe(15)
+		expect(resolveThreadSize(undefined, 4)).toBe(3)
 		expect(resolveThreadSize(undefined, 3)).toBe(2)
 		expect(resolveThreadSize(undefined, 2)).toBe(1)
 		expect(resolveThreadSize(undefined, 1)).toBe(1)

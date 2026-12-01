@@ -63,8 +63,8 @@ export class NodeThreadHost implements ThreadHostInterface {
 	 * Creates a host of `size` workers.
 	 *
 	 * @param options - The host's size, default `resolveThreadSize(undefined, availableParallelism())`
-	 * (half the logical processors when at least 4, or one fewer below 4, and at least 1), and its
-	 * start bound, default `THREAD_TIMEOUT`
+	 * (one fewer than the logical processors, and at least 1), and its start bound, default
+	 * `THREAD_TIMEOUT`
 	 */
 	constructor(options?: ThreadHostOptions) {
 		this.#size = resolveThreadSize(options?.size, availableParallelism())

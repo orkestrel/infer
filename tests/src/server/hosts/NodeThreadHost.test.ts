@@ -61,9 +61,9 @@ const GATED = GATE.count * GATE.width
 const FAULT_WAIT = 3_000
 
 describe('NodeThreadHost', () => {
-	it('sizes itself to physical cores by default, or as told', () => {
+	it('sizes itself to one fewer than logical processors by default, or as told', () => {
 		const logical = availableParallelism()
-		const expected = logical >= 4 ? Math.max(1, Math.floor(logical / 2)) : Math.max(1, logical - 1)
+		const expected = Math.max(1, logical - 1)
 		expect(new NodeThreadHost().size).toBe(expected)
 		expect(new NodeThreadHost({ size: 2 }).size).toBe(2)
 		expect(captureError(() => new NodeThreadHost({ size: 0 }))).toMatchObject({ code: 'ARGUMENT' })

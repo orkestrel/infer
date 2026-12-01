@@ -12,12 +12,22 @@ import type {
 	BackboneInterface,
 	ByteSourceInterface,
 	DrafterInterface,
+	ExecutorContext,
 	ImageTensor,
 	SequenceEntry,
+	ShaderFeatures,
+	TokenSpan,
 	TokenizerInterface,
 } from '@src/core'
 import type { SpeedReading } from './setup.js'
-import type { PageAdapter, PageGeneration, PageGreedy, PageSpeedRow } from './setupBrowser.js'
+import type {
+	PageAdapter,
+	PageGeneration,
+	PageGreedy,
+	PageSpeedRow,
+	PageStep4BackwardReading,
+	PageStep4GraphicsReading,
+} from './setupBrowser.js'
 import type { RegistryFile } from './setupServer.js'
 import type {
 	StudyAgreementCriterion,
@@ -27,7 +37,7 @@ import type {
 } from '../studies/generation/index.js'
 import { Browser } from '@orkestrel/browser/server'
 import { decodeBase64 } from '@orkestrel/codec'
-import { isArray, isNumber, isRecord, isString, parseJSON } from '@orkestrel/contract'
+import { isArray, isBoolean, isNumber, isRecord, isString, parseJSON } from '@orkestrel/contract'
 import { requireValue } from '@orkestrel/test'
 import { mkdirSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
@@ -41,21 +51,36 @@ import {
 	selectStudyAgreementScenarios,
 } from '../studies/generation/index.js'
 import {
+	BACKBONE_LIMIT,
+	buildHeadGGUF,
 	buildImageSequence,
+	compileKernel,
 	countSequenceRows,
 	createBackbone,
+	createBatchScheduler,
 	createDrafter,
 	createEncoder,
+	createHead,
+	createKernelBackward,
+	createKernelForward,
+	createLearnJudge,
+	createSharedWeights,
 	createThreadExecutor,
 	decodeImage,
+	MemorySource,
 	prepareImage,
 } from '@src/core'
 import { createFileSource, createNodeThreadHost, createRangeHandler } from '@src/server'
 import { StudyGenerationDaemon } from '../studies/generation/daemons/StudyGenerationDaemon.js'
 import {
+	buildProbeHeadFixtures,
+	buildSeededProbeHeads,
 	buildSpeedShape,
+	collectGeneration,
 	computeMedian,
 	cutState,
+	PROBE_CATEGORIES,
+	PROBE_QUESTIONS,
 	readGenerationSpeed,
 	SPEED_PREFILL,
 } from './setup.js'
@@ -94,6 +119,8 @@ export const HARNESS_PAGE_ARMS: readonly string[] = Object.freeze([
 	'readPageJudge',
 	'readPageKernels',
 	'readPageGeneration',
+	'readPageStep4Graphics',
+	'readPageStep4Backward',
 ])
 
 /** Holds the directory, under the workspace's `tmp/`, where the harness writes its readings and Vite its cache. */
@@ -2232,5 +2259,633 @@ export async function readCompressedSpeed(
 		}
 	} finally {
 		await backbone.destroy()
+	}
+}
+
+/** Holds Step 4 SmolLM2-135M q8_0 CPU speed measurements on physical-core default workers. */
+export interface Step4SmolCpuSpeed {
+	readonly digest: string
+	readonly workers: number
+	readonly reading: SpeedReading
+	readonly busy: number
+	readonly free: number
+}
+
+/**
+ * Measures SmolLM2-135M `q8_0` CPU `M=1` decode rate and 1,024-token prefill latency on default
+ * physical-core `NodeThreadHost` workers in fast mode.
+ *
+ * @param runs - The timed runs after warmup
+ * @returns The measured decode rate, 1,024-token prefill latency, worker count, and host load
+ */
+export async function readStep4SmolCpuSpeed(runs: number): Promise<Step4SmolCpuSpeed> {
+	const model = requireValue(
+		OLLAMA_MODELS.find((entry) => entry.key === 'q8'),
+		'the SmolLM2-135M q8_0 model',
+	)
+	const before = readHostLoad()
+	const host = createNodeThreadHost()
+	const workers = host.size
+	const [source, card] = await Promise.all([createFileSource(model.path), readModelFiles()])
+	const backbone = await createBackbone(source, {
+		executor: createThreadExecutor(host),
+		strict: false,
+		limit: SPEED_PREFILL,
+	})
+	try {
+		const reading = await readGenerationSpeed(backbone, {
+			...buildSpeedShape(backbone.tokenizer, card.readme),
+			runs,
+		})
+		const after = readHostLoad()
+		return {
+			digest: backbone.digest,
+			workers,
+			reading,
+			busy: computeHostBusy(before, after),
+			free: after.free,
+		}
+	} finally {
+		await backbone.destroy()
+	}
+}
+
+/** Holds Step 4 Qwen3.5-0.8B q8_0 CPU decode rate and depth-12 128-token judge latency measurements. */
+export interface Step4QwenCpuSpeed {
+	readonly digest: string
+	readonly workers: number
+	readonly decodeRates: readonly number[]
+	readonly decodeMedian: number
+	readonly decodeCalibration: Spread
+	readonly judgeP50: number
+	readonly judgeP90: number
+	readonly judgeFastest: number
+	readonly judgeSlowest: number
+	readonly busy: number
+	readonly free: number
+}
+
+/**
+ * Measures Qwen3.5-0.8B `q8_0` CPU `M=1` decode rate (48 greedy tokens across `HARNESS_PROMPTS`)
+ * and depth-12 128-token `LearnJudge` p50 latency on default physical-core `NodeThreadHost` workers.
+ *
+ * @param rounds - The timed decode rounds after warmup
+ * @param judgeCalls - The timed depth-12 judge calls after two warmup calls
+ * @returns The measured CPU decode rates, calibration spread, judge percentiles, and host load
+ */
+export async function readStep4QwenCpuSpeed(
+	rounds: number,
+	judgeCalls: number,
+): Promise<Step4QwenCpuSpeed> {
+	const before = readHostLoad()
+	const card = await readModelFiles()
+	const host = createNodeThreadHost()
+	const workers = host.size
+	const backbone = await createBackbone(await createFileSource(join(QWEN35_ROOT, 'model.gguf')), {
+		executor: createThreadExecutor(host),
+		strict: false,
+		limit: HARNESS_LIMIT,
+	})
+	try {
+		const prompts = HARNESS_PROMPTS.map((entry) =>
+			backbone.tokenizer.encode(renderQwenPrompt(entry.question)),
+		)
+		const perPrompt: number[][] = prompts.map(() => [])
+		const againRates: number[] = []
+		for (const round of Array.from({ length: rounds + 1 }, (_, index) => index)) {
+			for (const [index, prompt] of prompts.entries()) {
+				await emptyBackboneCache(backbone, prompt)
+				const run = await timeGeneration(backbone.generate(prompt, { limit: HARNESS_DECODE }))
+				const rate = computeTokenRate(run.times)
+				if (round > 0) perPrompt[index]?.push(rate)
+				if (index === 0) {
+					await emptyBackboneCache(backbone, prompt)
+					const again = await timeGeneration(backbone.generate(prompt, { limit: HARNESS_DECODE }))
+					if (round > 0) againRates.push(computeTokenRate(again.times))
+				}
+			}
+		}
+		const decodeRates = perPrompt.map((values) => computeMedian(values))
+		const decodeCalibration = summarizeRatio(againRates, perPrompt[0] ?? [])
+		const state = requireValue(
+			cutState(backbone.tokenizer, card.readme, BACKBONE_LIMIT),
+			`a state of ${BACKBONE_LIMIT} tokens`,
+		)
+		const [, correction] = await buildProbeHeadFixtures(
+			buildSeededProbeHeads(backbone.architecture.dimension, PROBE_CATEGORIES.length),
+			backbone.digest,
+			12,
+			'd'.repeat(64),
+		)
+		const judge = createLearnJudge({
+			backbone,
+			heads: [
+				await createHead(new MemorySource(buildHeadGGUF(correction.record, correction.weights)), {
+					backbone,
+				}),
+			],
+		})
+		const signal = new AbortController().signal
+		const request = { state, questions: { correction: PROBE_QUESTIONS.correction } }
+		for (const _ of Array.from({ length: 2 })) {
+			await judge.ask(request, signal)
+		}
+		const judgeTimes: number[] = []
+		for (const _ of Array.from({ length: judgeCalls })) {
+			const begun = performance.now()
+			await judge.ask(request, signal)
+			judgeTimes.push(performance.now() - begun)
+		}
+		const sorted = judgeTimes.toSorted((one, two) => one - two)
+		const after = readHostLoad()
+		return {
+			digest: backbone.digest,
+			workers,
+			decodeRates,
+			decodeMedian: computeMedian(decodeRates),
+			decodeCalibration,
+			judgeP50: requireValue(sorted[Math.floor(sorted.length / 2)], 'p50 judge reading'),
+			judgeP90: requireValue(sorted[Math.floor(sorted.length * 0.9)], 'p90 judge reading'),
+			judgeFastest: requireValue(sorted[0], 'fastest judge reading'),
+			judgeSlowest: requireValue(sorted.at(-1), 'slowest judge reading'),
+			busy: computeHostBusy(before, after),
+			free: after.free,
+		}
+	} finally {
+		await backbone.destroy()
+	}
+}
+
+/** Holds Step 4 `BatchScheduler.step` `B=8` concurrent decode measurements against isolated `Backbone`. */
+export interface Step4BatchReading {
+	readonly digest: string
+	readonly workers: number
+	readonly slots: number
+	readonly tokensPerSlot: number
+	readonly weightMemoryBytes: number
+	readonly isolatedRates: readonly number[]
+	readonly batchRates: readonly number[]
+	readonly isolatedMedian: number
+	readonly batchMedian: number
+	readonly speedup: Spread
+	readonly prefixHits: number
+	readonly tokensMatch: boolean
+	readonly busy: number
+}
+
+async function runIsolatedBatchRound(
+	isolated: BackboneInterface,
+	prompts: ReadonlyArray<readonly number[]>,
+	tokensPerSlot: number,
+): Promise<{ readonly rate: number; readonly outputs: ReadonlyArray<readonly number[]> }> {
+	const outputs: Array<readonly number[]> = []
+	const begun = performance.now()
+	for (const prompt of prompts) {
+		await emptyBackboneCache(isolated, prompt)
+		const [tokens] = await collectGeneration(isolated.generate(prompt, { limit: tokensPerSlot }))
+		outputs.push(tokens)
+	}
+	const elapsed = performance.now() - begun
+	const totalTokens = outputs.reduce((sum, tokens) => sum + tokens.length, 0)
+	return { rate: (1000 * totalTokens) / elapsed, outputs }
+}
+
+async function runScheduledBatchRound(
+	scheduler: ReturnType<typeof createBatchScheduler>,
+	prompts: ReadonlyArray<readonly number[]>,
+	tokensPerSlot: number,
+): Promise<{ readonly rate: number; readonly outputs: ReadonlyArray<readonly number[]> }> {
+	const begun = performance.now()
+	const results = await Promise.all(
+		prompts.map((prompt) =>
+			collectGeneration(scheduler.generate(prompt, { limit: tokensPerSlot })),
+		),
+	)
+	const elapsed = performance.now() - begun
+	const outputs = results.map(([tokens]) => tokens)
+	const totalTokens = outputs.reduce((sum, tokens) => sum + tokens.length, 0)
+	return { rate: (1000 * totalTokens) / elapsed, outputs }
+}
+
+/**
+ * Measures `BatchScheduler` `B=8` concurrent greedy decode throughput against isolated sequential
+ * `Backbone` generation on SmolLM2-135M `q8_0` over a single `1x` shared weight memory.
+ *
+ * @param rounds - The interleaved timed rounds after warmup
+ * @returns The isolated and batched aggregate token rates, speedup spread, and parity status
+ */
+export async function readStep4BatchThroughput(rounds: number): Promise<Step4BatchReading> {
+	const model = requireValue(
+		OLLAMA_MODELS.find((entry) => entry.key === 'q8'),
+		'the SmolLM2-135M q8_0 model',
+	)
+	const slots = 8
+	const tokensPerSlot = 64
+	const limit = 160
+	const before = readHostLoad()
+	const source = await createFileSource(model.path)
+	const shared = await createSharedWeights(source, { slots: 1, limit })
+	const batchHost = createNodeThreadHost()
+	const workers = batchHost.size
+	const batchExecutor = createThreadExecutor(batchHost)
+	const module = compileKernel(false, true)
+	const context: ExecutorContext = {
+		memory: shared.memory,
+		strict: false,
+		architecture: shared.architecture,
+		limit,
+		...(module === undefined ? {} : { module }),
+	}
+	await batchExecutor.start(context)
+	const forward = createKernelForward({ context, weights: shared.weights, executor: batchExecutor })
+	const scheduler = createBatchScheduler({
+		forward,
+		tokenizer: shared.tokenizer,
+		architecture: shared.architecture,
+		digest: shared.digest,
+		limit,
+		slots,
+		block: 16,
+		chunk: 64,
+		cache: 'F32',
+		prefixes: 4,
+	})
+	const isolated = await createBackbone(await createFileSource(model.path), {
+		executor: createThreadExecutor(createNodeThreadHost()),
+		strict: false,
+		limit,
+	})
+	try {
+		const baseQuestions = [
+			'Write a detailed explanation of how ocean currents shape coastal climates around the world.',
+			'Describe in detail how the four seasons change plant growth and animal behavior through the year.',
+			'Explain step by step why liquid water expands when it freezes and why ice floats on lakes.',
+			'Describe the history, landmarks, and river geography of Paris in a full detailed paragraph.',
+			'Compare the rocky inner planets and gas giant outer planets of the solar system in detail.',
+			'Explain how weather patterns, daylight length, and temperatures shift across the months of spring.',
+			'Explain step by step how place value and multiplication tables help people multiply two-digit numbers.',
+			'Describe the phases of the moon, ocean tides, and lunar eclipses in a clear detailed explanation.',
+		]
+		const systemPrefix =
+			'<|im_start|>system\nYou are a clear, accurate scientific assistant. Answer every question in complete, well-structured sentences.<|im_end|>\n<|im_start|>user\n'
+		const isolatedRates: number[] = []
+		const batchRates: number[] = []
+		const parity = { equal: true }
+		for (const round of Array.from({ length: rounds + 1 }, (_, index) => index)) {
+			const prompts = baseQuestions.map((question, slot) =>
+				shared.tokenizer.encode(
+					`${systemPrefix}${question} (${renderHarnessLabel(round, slot)})<|im_end|>\n<|im_start|>assistant\n`,
+				),
+			)
+			const firstIsBatch = round % 2 === 1
+			const first = firstIsBatch
+				? await runScheduledBatchRound(scheduler, prompts, tokensPerSlot)
+				: await runIsolatedBatchRound(isolated, prompts, tokensPerSlot)
+			const second = firstIsBatch
+				? await runIsolatedBatchRound(isolated, prompts, tokensPerSlot)
+				: await runScheduledBatchRound(scheduler, prompts, tokensPerSlot)
+			const batchOut = firstIsBatch ? first : second
+			const isoOut = firstIsBatch ? second : first
+			for (const [index, tokens] of batchOut.outputs.entries()) {
+				const expected = isoOut.outputs[index] ?? []
+				if (tokens.join(',') !== expected.join(',')) parity.equal = false
+			}
+			if (round > 0) {
+				isolatedRates.push(isoOut.rate)
+				batchRates.push(batchOut.rate)
+			}
+		}
+		return {
+			digest: shared.digest,
+			workers,
+			slots,
+			tokensPerSlot,
+			weightMemoryBytes: shared.memory.buffer.byteLength,
+			isolatedRates,
+			batchRates,
+			isolatedMedian: computeMedian(isolatedRates),
+			batchMedian: computeMedian(batchRates),
+			speedup: summarizeRatio(batchRates, isolatedRates),
+			prefixHits: scheduler.stats().hits,
+			tokensMatch: parity.equal,
+			busy: computeHostBusy(before, readHostLoad()),
+		}
+	} finally {
+		await scheduler.destroy()
+		await batchExecutor.destroy()
+		await isolated.destroy()
+	}
+}
+
+/** Holds Step 4 single-pass `Backbone.prefixes` vs `L` separate `embed` readings at `L = 128`. */
+export interface Step4PrefixesReading {
+	readonly model: string
+	readonly digest: string
+	readonly length: number
+	readonly depth: number
+	readonly prefixesMs: number
+	readonly separateMs: number
+	readonly speedup: number
+	readonly maxDiff: number
+	readonly busy: number
+}
+
+async function runPrefixesRound(
+	backbone: BackboneInterface,
+	tokens: Uint32Array<ArrayBuffer>,
+	depth: number,
+): Promise<{ readonly elapsed: number; readonly packed: Float32Array }> {
+	const prefixes = requireValue(backbone.prefixes?.bind(backbone), 'backbone.prefixes')
+	const begun = performance.now()
+	const packed = await prefixes(tokens, { depth })
+	return { elapsed: performance.now() - begun, packed }
+}
+
+async function runSeparateEmbedsRound(
+	backbone: BackboneInterface,
+	tokens: readonly number[],
+	depth: number,
+): Promise<{ readonly elapsed: number; readonly rows: readonly Float32Array[] }> {
+	const rows: Float32Array[] = []
+	const begun = performance.now()
+	for (const count of Array.from({ length: tokens.length }, (_, index) => index + 1)) {
+		rows.push(await backbone.embed(tokens.slice(0, count), depth))
+	}
+	return { elapsed: performance.now() - begun, rows }
+}
+
+/**
+ * Measures single-pass `Backbone.prefixes` against `L = 128` separate `embed` calls on SmolLM2-135M
+ * `q8_0` (`depth = 18`) and verifies numerical equivalence.
+ *
+ * @param rounds - The timed rounds after warmup
+ * @returns The single-pass and separate timings, speedup factor, and maximum elementwise difference
+ */
+export async function readStep4PrefixesSpeed(rounds: number): Promise<Step4PrefixesReading> {
+	const model = requireValue(
+		OLLAMA_MODELS.find((entry) => entry.key === 'q8'),
+		'the SmolLM2-135M q8_0 model',
+	)
+	const length = BACKBONE_LIMIT
+	const depth = 18
+	const before = readHostLoad()
+	const [source, card] = await Promise.all([createFileSource(model.path), readModelFiles()])
+	const backbone = await createBackbone(source, {
+		executor: createThreadExecutor(createNodeThreadHost()),
+		strict: false,
+		limit: length,
+	})
+	try {
+		const text = requireValue(cutState(backbone.tokenizer, card.readme, length), '128-token state')
+		const tokenList = backbone.tokenizer.encode(text)
+		const tokens = Uint32Array.from(tokenList)
+		const dim = backbone.architecture.dimension
+		const prefixes = requireValue(backbone.prefixes?.bind(backbone), 'backbone.prefixes')
+		await prefixes(tokens, { depth })
+		await backbone.embed(tokenList.slice(0, 1), depth)
+		const prefixTimes: number[] = []
+		const separateTimes: number[] = []
+		const diff = { max: 0 }
+		for (const round of Array.from({ length: rounds }, (_, index) => index)) {
+			const firstIsPrefixes = round % 2 === 0
+			const prefOut = firstIsPrefixes ? await runPrefixesRound(backbone, tokens, depth) : undefined
+			const sepOut = await runSeparateEmbedsRound(backbone, tokenList, depth)
+			const prefSecond = firstIsPrefixes
+				? requireValue(prefOut, 'prefix reading')
+				: await runPrefixesRound(backbone, tokens, depth)
+			prefixTimes.push(prefSecond.elapsed)
+			separateTimes.push(sepOut.elapsed)
+			if (round === 0) {
+				for (const [rowIndex, row] of sepOut.rows.entries()) {
+					const base = rowIndex * dim
+					for (const col of Array.from({ length: dim }, (_, index) => index)) {
+						const delta = Math.abs((prefSecond.packed[base + col] ?? 0) - (row[col] ?? 0))
+						if (delta > diff.max) diff.max = delta
+					}
+				}
+			}
+		}
+		const prefixesMs = computeMedian(prefixTimes)
+		const separateMs = computeMedian(separateTimes)
+		return {
+			model: 'SmolLM2-135M-Instruct q8_0',
+			digest: backbone.digest,
+			length,
+			depth,
+			prefixesMs,
+			separateMs,
+			speedup: separateMs / prefixesMs,
+			maxDiff: diff.max,
+			busy: computeHostBusy(before, readHostLoad()),
+		}
+	} finally {
+		await backbone.destroy()
+	}
+}
+
+/** Holds Step 4 CPU `KernelBackward` rank-8 LoRA step measurements on Qwen3.5-0.8B `q8_0`. */
+export interface Step4CpuBackwardReading {
+	readonly digest: string
+	readonly workers: number
+	readonly stepMs: readonly number[]
+	readonly medianMs: number
+	readonly losses: readonly number[]
+	readonly norms: readonly number[]
+	readonly wasmMemoryBytes: number
+	readonly rssBeforeBytes: number
+	readonly peakRssBytes: number
+	readonly busy: number
+}
+
+/**
+ * Measures CPU `KernelBackward` rank-8 LoRA step latency (`L = 256`, `K = 64`) and memory footprint
+ * on Qwen3.5-0.8B `q8_0` over default physical-core workers.
+ *
+ * @param steps - The timed optimizer steps after one warmup step
+ * @returns The measured step latencies, losses, norms, and memory bytes
+ */
+export async function readStep4CpuBackward(steps: number): Promise<Step4CpuBackwardReading> {
+	const limit = 256
+	const segment = 64
+	const before = readHostLoad()
+	const rssBeforeBytes = process.memoryUsage().rss
+	const card = await readModelFiles()
+	const source = await createFileSource(join(QWEN35_ROOT, 'model.gguf'))
+	const shared = await createSharedWeights(source, { slots: 1, limit })
+	const host = createNodeThreadHost()
+	const workers = host.size
+	const executor = createThreadExecutor(host)
+	const module = compileKernel(false, true)
+	const context: ExecutorContext = {
+		memory: shared.memory,
+		strict: false,
+		architecture: shared.architecture,
+		limit,
+		...(module === undefined ? {} : { module }),
+	}
+	await executor.start(context)
+	const backward = createKernelBackward({
+		context,
+		weights: shared.weights,
+		executor,
+		base: shared.digest,
+	})
+	try {
+		await backward.configure({
+			mode: 'adapter',
+			segment,
+			adapter: { rank: 8, alpha: 16, seed: 7 },
+		})
+		const text = requireValue(cutState(shared.tokenizer, card.readme, limit), '256-token span')
+		const span: TokenSpan = {
+			tokens: Uint32Array.from(shared.tokenizer.encode(text)),
+			prompt: 64,
+		}
+		const stepMs: number[] = []
+		const losses: number[] = []
+		const norms: number[] = []
+		const peak = { rss: process.memoryUsage().rss }
+		for (const step of Array.from({ length: steps + 1 }, (_, index) => index + 1)) {
+			const started = performance.now()
+			await backward.zero()
+			const reading = await backward.accumulate(span)
+			const norm = await backward.step({
+				step,
+				rate: 1e-4,
+				decay: 0.01,
+				first: 0.9,
+				second: 0.999,
+				epsilon: 1e-8,
+				clip: 1,
+			})
+			const elapsed = performance.now() - started
+			const currentRss = process.memoryUsage().rss
+			if (currentRss > peak.rss) peak.rss = currentRss
+			if (step > 1) {
+				stepMs.push(elapsed)
+				losses.push(reading.loss)
+				norms.push(norm)
+			}
+		}
+		return {
+			digest: shared.digest,
+			workers,
+			stepMs,
+			medianMs: computeMedian(stepMs),
+			losses,
+			norms,
+			wasmMemoryBytes: shared.memory.buffer.byteLength,
+			rssBeforeBytes,
+			peakRssBytes: peak.rss,
+			busy: computeHostBusy(before, readHostLoad()),
+		}
+	} finally {
+		await backward.destroy()
+		await executor.destroy()
+	}
+}
+
+/**
+ * Parses a `ShaderFeatures` record from a page reply.
+ *
+ * @param value - The page reply's `features` member
+ * @returns The shader features, or undefined when malformed
+ */
+export function parseShaderFeatures(value: unknown): ShaderFeatures | undefined {
+	return isRecord(value) && isBoolean(value.subgroups) && isBoolean(value.f16)
+		? { subgroups: value.subgroups, f16: value.f16 }
+		: undefined
+}
+
+/**
+ * Parses the Step 4 Chromium WebGPU speed reply returned by `readPageStep4Graphics`.
+ *
+ * @param value - The page reply
+ * @returns The parsed graphics reading, or undefined when malformed
+ */
+export function parseStep4GraphicsReply(value: unknown): PageStep4GraphicsReading | undefined {
+	if (!isRecord(value)) return undefined
+	const features = parseShaderFeatures(value.features)
+	const prefillMs =
+		isArray(value.prefillMs) && value.prefillMs.every(isNumber) ? value.prefillMs : undefined
+	const prefillAgainMs =
+		isArray(value.prefillAgainMs) && value.prefillAgainMs.every(isNumber)
+			? value.prefillAgainMs
+			: undefined
+	const decodeRates =
+		isArray(value.decodeRates) &&
+		value.decodeRates.every((row) => isArray(row) && row.every(isNumber))
+			? value.decodeRates
+			: undefined
+	const decodeAgainRates =
+		isArray(value.decodeAgainRates) && value.decodeAgainRates.every(isNumber)
+			? value.decodeAgainRates
+			: undefined
+	const firstTokenMs =
+		isArray(value.firstTokenMs) &&
+		value.firstTokenMs.every((row) => isArray(row) && row.every(isNumber))
+			? value.firstTokenMs
+			: undefined
+	if (
+		features === undefined ||
+		prefillMs === undefined ||
+		prefillAgainMs === undefined ||
+		decodeRates === undefined ||
+		decodeAgainRates === undefined ||
+		firstTokenMs === undefined ||
+		!isNumber(value.decodeCreateBufferCalls) ||
+		!isNumber(value.maxBufferBytes) ||
+		!isNumber(value.limitsBuffer)
+	) {
+		return undefined
+	}
+	const adapter = parsePageAdapter(value.adapter)
+	return {
+		...(adapter === undefined ? {} : { adapter }),
+		features,
+		prefillMs,
+		prefillAgainMs,
+		decodeRates,
+		decodeAgainRates,
+		firstTokenMs,
+		decodeCreateBufferCalls: value.decodeCreateBufferCalls,
+		maxBufferBytes: value.maxBufferBytes,
+		limitsBuffer: value.limitsBuffer,
+	}
+}
+
+/**
+ * Parses the Step 4 Chromium WebGPU backward reply returned by `readPageStep4Backward`.
+ *
+ * @param value - The page reply
+ * @returns The parsed backward reading, or undefined when malformed
+ */
+export function parseStep4BackwardReply(value: unknown): PageStep4BackwardReading | undefined {
+	if (!isRecord(value)) return undefined
+	const features = parseShaderFeatures(value.features)
+	const stepMs = isArray(value.stepMs) && value.stepMs.every(isNumber) ? value.stepMs : undefined
+	const losses = isArray(value.losses) && value.losses.every(isNumber) ? value.losses : undefined
+	const norms = isArray(value.norms) && value.norms.every(isNumber) ? value.norms : undefined
+	if (
+		features === undefined ||
+		stepMs === undefined ||
+		losses === undefined ||
+		norms === undefined ||
+		!isNumber(value.maxBufferBytes) ||
+		!isNumber(value.peakLiveBufferBytes) ||
+		!isNumber(value.limitsBuffer)
+	) {
+		return undefined
+	}
+	const adapter = parsePageAdapter(value.adapter)
+	return {
+		...(adapter === undefined ? {} : { adapter }),
+		features,
+		stepMs,
+		losses,
+		norms,
+		maxBufferBytes: value.maxBufferBytes,
+		peakLiveBufferBytes: value.peakLiveBufferBytes,
+		limitsBuffer: value.limitsBuffer,
 	}
 }

@@ -75,6 +75,7 @@ import {
 	FRAME_SLICE_MS,
 	LearnError,
 	PASS_GEMM_MIN,
+	PASS_GEMM_TILE,
 	PASS_SELECT_LIMIT,
 	planPasses,
 	readEmbeddingRow,
@@ -290,6 +291,10 @@ export class GraphicsForward implements SelectForwardInterface {
 			gemmCount >= PASS_GEMM_MIN
 				? planPasses(this.#input(gemmCount, 0, Math.min(1, architecture.layers)))
 				: undefined
+		const tilePlan =
+			limit >= PASS_GEMM_TILE
+				? planPasses(this.#input(PASS_GEMM_TILE, 0, Math.min(1, architecture.layers)))
+				: undefined
 		const state = this.#state()
 		const base = this.#layout.weights
 		const readoutMatrix = this.#weights.output ?? this.#weights.embedding
@@ -334,6 +339,7 @@ export class GraphicsForward implements SelectForwardInterface {
 		const allPasses = [
 			...decodePlan.passes,
 			...(gemmPlan?.passes ?? []),
+			...(tilePlan?.passes ?? []),
 			pool,
 			...readout,
 			...selectOne,

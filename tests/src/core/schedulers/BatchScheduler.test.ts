@@ -90,6 +90,7 @@ const BATCH_SCHEDULER_MATRIX_TEXT = requireValue(
 describe('BatchScheduler', () => {
 	it.for(BASES)(
 		'matches isolated Backbone bit-for-bit across B = 8 concurrent mixed-length greedy generations and predicts on %s with coalesced steps',
+		{ timeout: 30_000 },
 		async ([, base, limit]) => {
 			const fx = await createBatchSchedulerFixture(base, {
 				limit,

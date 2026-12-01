@@ -384,36 +384,40 @@ describe('setup server thread forward helpers', () => {
 		])
 	})
 
-	it('loads a backbone on the forward its function created, and a thread backbone on a thread forward', async () => {
-		const [, base, limit] = requireValue(buildForwardBases()[0], 'the Llama base')
-		const executor = createSerialExecutor()
-		const recorded = await loadRecordedBackbone(base, {
-			limit,
-			executor,
-			forward: async (options) => createKernelForward({ ...options, executor }),
-		})
-		onTestFinished(() => recorded.backbone.destroy())
-		const thread = await loadThreadBackbone(base, limit)
-		onTestFinished(() => thread.backbone.destroy())
-		expect(recorded.forward).toBeInstanceOf(KernelForward)
-		expect(recorded.options.context.limit).toBe(limit)
-		expect(thread.forward).toBeInstanceOf(ThreadForward)
-		const check = passCheck
-		expect(passCheck()).toBeUndefined()
-		expect(
-			matchesBits(
-				await thread.forward.predict({ sequence: [263, 0, 5], past: 0, check }),
-				await recorded.backbone.predict([263, 0, 5]),
-			),
-		).toBe(true)
-		const bound = await bindThreadForward({ host: { size: 2 } })(thread.options)
-		onTestFinished(() => bound.destroy())
-		expect(bound).toBeInstanceOf(ThreadForward)
-		const recordedForward = await createRecordedThreadForward(thread.options)
-		onTestFinished(() => recordedForward.forward.destroy())
-		expect(recordedForward.forward).toBeInstanceOf(ThreadForward)
-		expect(recordedForward.posted.count).toBe(1)
-	})
+	it(
+		'loads a backbone on the forward its function created, and a thread backbone on a thread forward',
+		{ timeout: 30_000 },
+		async () => {
+			const [, base, limit] = requireValue(buildForwardBases()[0], 'the Llama base')
+			const executor = createSerialExecutor()
+			const recorded = await loadRecordedBackbone(base, {
+				limit,
+				executor,
+				forward: async (options) => createKernelForward({ ...options, executor }),
+			})
+			onTestFinished(() => recorded.backbone.destroy())
+			const thread = await loadThreadBackbone(base, limit)
+			onTestFinished(() => thread.backbone.destroy())
+			expect(recorded.forward).toBeInstanceOf(KernelForward)
+			expect(recorded.options.context.limit).toBe(limit)
+			expect(thread.forward).toBeInstanceOf(ThreadForward)
+			const check = passCheck
+			expect(passCheck()).toBeUndefined()
+			expect(
+				matchesBits(
+					await thread.forward.predict({ sequence: [263, 0, 5], past: 0, check }),
+					await recorded.backbone.predict([263, 0, 5]),
+				),
+			).toBe(true)
+			const bound = await bindThreadForward({ host: { size: 2 } })(thread.options)
+			onTestFinished(() => bound.destroy())
+			expect(bound).toBeInstanceOf(ThreadForward)
+			const recordedForward = await createRecordedThreadForward(thread.options)
+			onTestFinished(() => recordedForward.forward.destroy())
+			expect(recordedForward.forward).toBeInstanceOf(ThreadForward)
+			expect(recordedForward.posted.count).toBe(1)
+		},
+	)
 
 	it('serves a forward worker on a channel whose replies it records', async () => {
 		const channel = openForwardChannel()

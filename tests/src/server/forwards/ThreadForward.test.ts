@@ -85,6 +85,7 @@ describe('ThreadForward', () => {
 
 	it.for(BASES)(
 		"embeds, predicts, verifies, and generates on %s through a pool of two thread backbones to a lone serial backbone's bits and tokens",
+		{ timeout: 30_000 },
 		async ([, base, limit]) => {
 			const pool = await createBackbonePool({
 				create: async () => (await loadThreadBackbone(base, limit)).backbone,

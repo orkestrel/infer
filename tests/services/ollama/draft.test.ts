@@ -25,7 +25,7 @@ import {
 	runStudyQwen35DraftPair,
 	sumStudyQwen35Counts,
 } from '../../setupStudy.js'
-import { QWEN35_DIGEST } from '../../setupServer.js'
+import { FIRST_BAND, QWEN35_DIGEST } from '../../setupServer.js'
 import {
 	HARNESS_DRAFT_ARMS,
 	HARNESS_PROMPTS,
@@ -370,7 +370,10 @@ describe('the draft against plain generation on the three sealed draft prompts, 
 				arm.prompts.map((entry) => [entry.prompt, entry.ratio.count, entry.equal]),
 			).toStrictEqual(HARNESS_PROMPTS.map((entry) => [entry.name, HARNESS_ROUNDS, true]))
 			expect(
-				arm.prompts.map((entry) => entry.identical.low <= 1 && entry.identical.high >= 1),
+				arm.prompts.map(
+					(entry) =>
+						entry.identical.median >= FIRST_BAND.low && entry.identical.median <= FIRST_BAND.high,
+				),
 			).toStrictEqual(HARNESS_PROMPTS.map(() => true))
 		},
 	)

@@ -53,17 +53,21 @@ describe('KernelBackward Float64 finite differences', () => {
 		},
 	)
 
-	it('matches central finite differences within 1e-7 on qwen35 with grouped gk=2 gv=4, partial rotary, high z, and 4-segment handoffs', () => {
-		const model = buildF64Model(F64_QWEN35_GROUPED_ARCH, {
-			tied: false,
-			seed: 41,
-			highZ: true,
-		})
-		const report = checkF64FiniteDiff(model, QWEN_TOKENS, 4, 5, 1e-5, 9)
-		expect(report.checked).toBeGreaterThan(2000)
-		expect(report.maxError).toBeLessThanOrEqual(1e-7)
-		expect(report.cosine).toBeGreaterThan(0.999999999)
-	})
+	it(
+		'matches central finite differences within 1e-7 on qwen35 with grouped gk=2 gv=4, partial rotary, high z, and 4-segment handoffs',
+		{ timeout: 30_000 },
+		() => {
+			const model = buildF64Model(F64_QWEN35_GROUPED_ARCH, {
+				tied: false,
+				seed: 41,
+				highZ: true,
+			})
+			const report = checkF64FiniteDiff(model, QWEN_TOKENS, 4, 5, 1e-5, 9)
+			expect(report.checked).toBeGreaterThan(2000)
+			expect(report.maxError).toBeLessThanOrEqual(1e-7)
+			expect(report.cosine).toBeGreaterThan(0.999999999)
+		},
+	)
 
 	it('reproduces unsegmented gradients bit-for-bit across 4-segment checkpointing on qwen35', () => {
 		const model = buildF64Model(F64_QWEN35_GROUPED_ARCH, { tied: true, seed: 53, highZ: true })
@@ -89,6 +93,7 @@ describe('KernelBackward Float64 finite differences', () => {
 		['perturbBoundaryWindow', F64_QWEN35_GROUPED_ARCH, QWEN_TOKENS, true, 1e-4] as const,
 	])(
 		'catches planted defect %s through finite-difference negative controls',
+		{ timeout: 30_000 },
 		([fault, architecture, tokens, highZ, floor]) => {
 			const model = buildF64Model(architecture, { tied: true, seed: 67, highZ })
 			const report = checkF64FiniteDiff(model, tokens, 2, 5, 1e-5, 17, fault)

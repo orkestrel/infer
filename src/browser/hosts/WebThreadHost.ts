@@ -60,9 +60,8 @@ export class WebThreadHost implements ThreadHostInterface {
 	 * Creates a host of `size` workers.
 	 *
 	 * @param options - The host's size, default
-	 * `resolveThreadSize(undefined, navigator.hardwareConcurrency)` (half the logical processors
-	 * when at least 4, or one fewer below 4, and at least 1), and its start bound, default
-	 * `THREAD_TIMEOUT`
+	 * `resolveThreadSize(undefined, navigator.hardwareConcurrency)` (one fewer than the logical
+	 * processors, and at least 1), and its start bound, default `THREAD_TIMEOUT`
 	 */
 	constructor(options?: ThreadHostOptions) {
 		this.#size = resolveThreadSize(options?.size, globalThis.navigator.hardwareConcurrency)

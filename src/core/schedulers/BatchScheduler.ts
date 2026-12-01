@@ -773,9 +773,10 @@ export class BatchScheduler implements BatchSchedulerInterface {
 				if (this.#destroyed || !this.#hasDemand()) break
 				const rows = await this.#serialize(() => this.#runStep(undefined, false))
 				if (rows === 0) break
-				// Yield one microtask so settled generator consumers can enqueue their next pull before
-				// the following coalesced step packs.
-				await Promise.resolve()
+				// Drain microtasks until all active non-aborted generator consumers re-arm their
+				// next pull (async* generate + for-await takes 3+ microtask hops per yielded token)
+				// so all active slots coalesce into one M=B batch step.
+				await this.#yieldConsumers()
 			}
 		} catch {
 			// Request-level failures are delivered directly to their callers inside `#runStep`.
@@ -783,6 +784,25 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			this.#driving = false
 			if (!this.#destroyed && this.#hasDemand()) this.#scheduleDrive()
 		}
+	}
+
+	// Yields microtask hops until every active generator slot has re-armed a pull waiter or a
+	// bounded microtask budget expires, letting concurrent `for await` consumers coalesce.
+	async #yieldConsumers(): Promise<void> {
+		for (let hop = 0; hop < 8; hop += 1) {
+			if (this.#destroyed || this.#allActiveHaveDemand()) return
+			await Promise.resolve()
+		}
+	}
+
+	// Reports whether every non-aborted active generator slot awaits a token.
+	#allActiveHaveDemand(): boolean {
+		if (this.#active.size === 0) return false
+		for (const active of this.#active.values()) {
+			if (this.#aborted.has(active.id)) continue
+			if (active.mode === 'generate' && active.waiters.length === 0) return false
+		}
+		return true
 	}
 
 	// Reports whether any waiting or active request awaits a token or logit result.

@@ -1193,7 +1193,7 @@ export class KernelBackward implements BackwardInterface {
 			)
 		} else {
 			for (const [run, relRow] of sliceMatrixRuns(runs, columns, sliceStart, sliceRows)) {
-				if (run.format === 'F32' || run.format === 'BF16') {
+				if (!strict || run.format === 'F32' || run.format === 'BF16') {
 					this.#executor.multiply({
 						weight: run.offset,
 						format: run.format,
@@ -1883,7 +1883,7 @@ export class KernelBackward implements BackwardInterface {
 							bCount,
 							strict,
 						)
-					} else if (readout.format === 'F32' || readout.format === 'BF16') {
+					} else if (!strict || readout.format === 'F32' || readout.format === 'BF16') {
 						this.#executor.multiply({
 							weight: readout.offset + v0 * rowBytes,
 							format: readout.format,
@@ -1959,7 +1959,7 @@ export class KernelBackward implements BackwardInterface {
 								bCount,
 								strict,
 							)
-						} else if (readout.format === 'F32' || readout.format === 'BF16') {
+						} else if (!strict || readout.format === 'F32' || readout.format === 'BF16') {
 							this.#executor.multiply({
 								weight: readout.offset + v0 * rowBytes,
 								format: readout.format,

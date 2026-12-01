@@ -150,7 +150,8 @@ export class ThreadExecutor implements ExecutorInterface {
 		if (
 			kernel.context.module !== undefined &&
 			activation !== 'F32' &&
-			command.count >= QUANTIZE_PARALLEL_THRESHOLD
+			command.count >= QUANTIZE_PARALLEL_THRESHOLD &&
+			command.count * command.columns >= 32_768
 		) {
 			const [input, output, columns, count] = buildQuantizeArguments(kernel.context, command)
 			this.#dispatch(
@@ -164,11 +165,16 @@ export class ThreadExecutor implements ExecutorInterface {
 		}
 		if (kernel.context.module === undefined) kernel.multiply(command, 0, command.rows)
 		else {
+			const workers =
+				command.count === 1 && this.#host.size >= 4
+					? Math.ceil(this.#host.size / 2)
+					: this.#host.size
 			this.#dispatch(
 				THREAD_OPCODES[renderMultiplyExport(command.format)],
 				buildMultiplyArguments(kernel.context, command),
 				command.rows,
 				KERNEL_BAND,
+				workers,
 			)
 		}
 	}
@@ -195,8 +201,9 @@ export class ThreadExecutor implements ExecutorInterface {
 		}
 		checkVisionCommand(context, 'attend')
 		const total = command.count * context.architecture.queries
-		if (context.module === undefined) kernel.attend(command, 0, total)
-		else {
+		if (context.module === undefined || (command.count === 1 && command.past < 256)) {
+			kernel.attend(command, 0, total)
+		} else {
 			this.#dispatch(THREAD_OPCODES.attend, buildAttendArguments(context, command), total, 1)
 		}
 	}
@@ -211,13 +218,16 @@ export class ThreadExecutor implements ExecutorInterface {
 		const { context } = kernel
 		checkVisionCommand(context, 'gate')
 		const total = command.count * command.width
-		if (context.module === undefined) kernel.gate(command, 0, total)
+		if (context.module === undefined || total < 4096) kernel.gate(command, 0, total)
 		else {
+			const workers =
+				total < 32_768 && this.#host.size >= 4 ? Math.ceil(this.#host.size / 2) : this.#host.size
 			this.#dispatch(
 				THREAD_OPCODES.gate,
 				buildGateArguments(context, command),
 				total,
 				MEMORY_ALIGNMENT,
+				workers,
 			)
 		}
 	}
@@ -234,7 +244,7 @@ export class ThreadExecutor implements ExecutorInterface {
 		checkVisionCommand(context, 'convolve')
 		const values = buildConvolveArguments(context, command)
 		const [, , , , channels] = values
-		if (context.module === undefined) kernel.convolve(command, 0, channels)
+		if (context.module === undefined || command.count === 1) kernel.convolve(command, 0, channels)
 		else this.#dispatch(THREAD_OPCODES.convolve, values, channels, MEMORY_ALIGNMENT)
 	}
 
@@ -279,15 +289,15 @@ export class ThreadExecutor implements ExecutorInterface {
 	}
 
 	/**
-	 * Runs RMS normalization over rows, dispatching across workers when `rows >= 4` and running the
-	 * WASM kernel inline on the calling thread for smaller row counts.
+	 * Runs RMS normalization over rows, dispatching across workers when `rows * width >= 16384` and
+	 * running the WASM kernel inline on the calling thread for smaller slabs.
 	 *
 	 * @param command - The normalization command
 	 */
 	normalize(command: NormalizeCommand): void {
 		const kernel = requireKernel(this.#kernel, this.#destroyed)
 		const { context } = kernel
-		if (context.module === undefined || command.rows < 4) {
+		if (context.module === undefined || command.rows * command.width < 16_384) {
 			kernel.normalize(command, 0, command.rows)
 			return
 		}
@@ -351,14 +361,14 @@ export class ThreadExecutor implements ExecutorInterface {
 
 	/**
 	 * Adds a source float slice into a target float slice in place, dispatching across workers when
-	 * `length >= 4096`.
+	 * `length >= 16384`.
 	 *
 	 * @param command - The addition command
 	 */
 	add(command: AddCommand): void {
 		const kernel = requireKernel(this.#kernel, this.#destroyed)
 		const { context } = kernel
-		if (context.module === undefined || command.length < 4096) {
+		if (context.module === undefined || command.length < 16_384) {
 			kernel.add(command, 0, command.length)
 			return
 		}
@@ -380,10 +390,18 @@ export class ThreadExecutor implements ExecutorInterface {
 	}
 
 	// Writes a command's arguments and every worker's share bounds, wakes the workers, and blocks
-	// until each share is done.
-	#dispatch(opcode: number, values: readonly number[], total: number, band: number): void {
+	// until each share is done. When `workers < size` (for example M=1 decode capped to physical
+	// cores), trailing workers receive empty shares and touch no weight cache lines.
+	#dispatch(
+		opcode: number,
+		values: readonly number[],
+		total: number,
+		band: number,
+		workers: number = this.#host.size,
+	): void {
 		const control = this.#control
 		const size = this.#host.size
+		const active = Math.max(1, Math.min(size, workers))
 		const ready = Atomics.load(control, CONTROL_SLOTS.ready)
 		if (ready !== size) {
 			throw new LearnError(
@@ -396,7 +414,8 @@ export class ThreadExecutor implements ExecutorInterface {
 		}
 		Atomics.store(control, CONTROL_SLOTS.arity, values.length)
 		for (let index = 0; index <= size; index += 1) {
-			Atomics.store(control, CONTROL_SLOTS.bounds + index, computeShare(total, index, size, band))
+			const bound = index <= active ? computeShare(total, index, active, band) : total
+			Atomics.store(control, CONTROL_SLOTS.bounds + index, bound)
 		}
 		Atomics.store(control, CONTROL_SLOTS.done, 0)
 		this.#send(opcode)

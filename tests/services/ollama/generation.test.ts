@@ -486,7 +486,9 @@ describe('the 640 × 480 image prompt’s first token against a dedicated Ollama
 			expect(arm.grid).toStrictEqual(HARNESS_IMAGE_GRID)
 			expect(arm.counts.filter((counts) => new Set(counts).size !== 1)).toStrictEqual([])
 			expect(arm.ratio.count).toBe(HARNESS_ROUNDS)
-			expect([arm.identical.low <= 1, arm.identical.high >= 1]).toStrictEqual([true, true])
+			expect(
+				arm.identical.median >= FIRST_BAND.low && arm.identical.median <= FIRST_BAND.high,
+			).toBe(true)
 		},
 	)
 })

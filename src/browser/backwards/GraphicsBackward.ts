@@ -42,6 +42,10 @@ import {
 	CONVOLUTION_TAPS,
 	FRAME_SLICE_MS,
 	GGUF_BLOCKS,
+	PASS_DECODE,
+	PASS_GEMM_MIN,
+	PASS_GEMM_TILE,
+	PASS_TILE,
 	PASS_WORKGROUP,
 	SECTION_NORM_TARGETS,
 	SECTION_TARGETS,
@@ -58,6 +62,7 @@ import {
 	buildMultiplyPasses,
 	buildNormalizePass,
 	buildOuterPass,
+	buildPassBinding,
 	buildPassWeights,
 	buildRotatePass,
 	buildSigmoidPass,
@@ -351,13 +356,17 @@ export class GraphicsBackward implements BackwardInterface {
 				}
 			}
 			this.#flushBatch()
+			if ((layer + 1) % 2 === 0 || layer === layers - 1) {
+				await this.#device.queue.onSubmittedWorkDone()
+			}
 		}
 
 		await this.#maybeYield(signal)
 
 		// 3. Final RMSNorm + strip-mined cross-entropy forward & backward.
-		this.#readoutBackward(totalLen, prompt, segments, gradScale, wl)
+		await this.#readoutBackward(totalLen, prompt, segments, gradScale, wl)
 		this.#flushBatch()
+		await this.#device.queue.onSubmittedWorkDone()
 
 		// 4. Reverse layer sweep with single-block segment recomputation.
 		for (let layer = layers - 1; layer >= 0; layer -= 1) {
@@ -371,6 +380,7 @@ export class GraphicsBackward implements BackwardInterface {
 				this.#deltaBlockBackward(layer, block, segments, dIdx, deltaBoundStride, wl)
 			}
 			this.#flushBatch()
+			await this.#device.queue.onSubmittedWorkDone()
 		}
 
 		// 5. Input embedding scatter-add when token_embd is active in section mode.
@@ -1432,19 +1442,8 @@ export class GraphicsBackward implements BackwardInterface {
 		const { architecture } = this.#context
 		const { dimension, layers, width, queries, groups, head, vocabulary, delta } = architecture
 		const maxRank = Math.max(1, ...this.#adapters.map((pair) => pair.rank))
-		const readoutBase = this.#weights.output ?? this.#weights.embedding
-		const readoutOverridden =
-			this.#resolveSectionSource(undefined, 'output') !== undefined ||
-			(this.#weights.output === undefined &&
-				this.#resolveSectionSource(undefined, 'token_embd') !== undefined)
-		const readoutStrip =
-			!readoutOverridden && readoutBase.format === 'Q8_0'
-				? vocabulary
-				: Math.min(VOCABULARY_STRIP, vocabulary)
-		const readoutBatch = Math.min(
-			segLen,
-			Math.max(1, Math.floor(Math.min(vocabulary, VOCABULARY_STRIP) / Math.max(1, readoutStrip))),
-		)
+		const readoutStrip = Math.min(VOCABULARY_STRIP, vocabulary)
+		const readoutBatch = segLen
 		const kvSpan = groups * head
 		const qWidth = queries * head
 		const attnProj = computeProjection(architecture)
@@ -3167,13 +3166,13 @@ export class GraphicsBackward implements BackwardInterface {
 	}
 
 	// Runs final RMSNorm + strip-mined cross-entropy forward & backward on GPU.
-	#readoutBackward(
+	async #readoutBackward(
 		totalRows: number,
 		prompt: number,
 		segments: ReadonlyArray<readonly [start: number, end: number]>,
 		gradScale: number,
 		wl: GraphicsWorkLayout,
-	): void {
+	): Promise<void> {
 		const { dimension, layers, vocabulary } = this.#context.architecture
 		const state = this.#stateBinding()
 		const gradBinding: PassBinding = { buffer: 3, offset: 0, size: this.#gradBuf.size }
@@ -3224,7 +3223,7 @@ export class GraphicsBackward implements BackwardInterface {
 				const targetStart = hitStart + batch + 1
 
 				// Pass 1: online logsumexp across vocabulary strips.
-				for (let v0 = 0; v0 < vocabulary; v0 += stripWidth) {
+				for (let v0 = 0, stripIndex = 0; v0 < vocabulary; v0 += stripWidth, stripIndex += 1) {
 					const vRows = Math.min(stripWidth, vocabulary - v0)
 					this.#dispatchReadoutForward(
 						readoutSec,
@@ -3254,6 +3253,10 @@ export class GraphicsBackward implements BackwardInterface {
 						],
 						computePassGroups(bCount, this.#limits),
 					)
+					if ((stripIndex + 1) % 4 === 0 && v0 + stripWidth < vocabulary) {
+						this.#flushBatch()
+						await this.#device.queue.onSubmittedWorkDone()
+					}
 				}
 				// Finalize batch loss into scalars[0]
 				this.#dispatchBwdPass(
@@ -3274,9 +3277,13 @@ export class GraphicsBackward implements BackwardInterface {
 					],
 					[1, 1, 1],
 				)
+				if (!singleStrip) {
+					this.#flushBatch()
+					await this.#device.queue.onSubmittedWorkDone()
+				}
 
 				// Pass 2: form exact dZ strip and accumulate dNormed += dZ @ W_out (+ dW_out if active).
-				for (let v0 = 0; v0 < vocabulary; v0 += stripWidth) {
+				for (let v0 = 0, stripIndex = 0; v0 < vocabulary; v0 += stripWidth, stripIndex += 1) {
 					const vRows = Math.min(stripWidth, vocabulary - v0)
 					if (!singleStrip) {
 						this.#dispatchReadoutForward(
@@ -3308,27 +3315,38 @@ export class GraphicsBackward implements BackwardInterface {
 						],
 						computePassGroups(Math.ceil((bCount * vRows) / PASS_WORKGROUP), this.#limits),
 					)
-					const transRun =
-						readoutSec === undefined
-							? {
-									offset: readoutBase.offset - this.#baseByteOffset + v0 * rowBytes,
-									format: readoutBase.format,
-									rows: vRows,
-								}
-							: {
-									offset: (readoutSec.offset + v0 * dimension) * 4,
-									format: 'F32' as const,
-									rows: vRows,
-								}
-					const transPasses = buildTransposePasses(this.#limits, state, transRun, {
-						columns: dimension,
-						count: bCount,
-						source: { offset: wl.logits, stride: vRows },
-						destination: { offset: wl.dNormed + batch * dimension, stride: dimension },
-						accumulate: true,
-						...(readoutSec === undefined ? {} : { buffer: readoutSec.buffer }),
-					})
-					for (const pass of transPasses) this.#dispatchCorePass(pass)
+					if (readoutSec === undefined && readoutBase.format === 'Q8_0') {
+						this.#dispatchReadoutQ8Transpose(
+							readoutBase,
+							v0,
+							vRows,
+							wl.logits,
+							wl.dNormed + batch * dimension,
+							bCount,
+						)
+					} else {
+						const transRun =
+							readoutSec === undefined
+								? {
+										offset: readoutBase.offset - this.#baseByteOffset + v0 * rowBytes,
+										format: readoutBase.format,
+										rows: vRows,
+									}
+								: {
+										offset: (readoutSec.offset + v0 * dimension) * 4,
+										format: 'F32' as const,
+										rows: vRows,
+									}
+						const transPasses = buildTransposePasses(this.#limits, state, transRun, {
+							columns: dimension,
+							count: bCount,
+							source: { offset: wl.logits, stride: vRows },
+							destination: { offset: wl.dNormed + batch * dimension, stride: dimension },
+							accumulate: true,
+							...(readoutSec === undefined ? {} : { buffer: readoutSec.buffer }),
+						})
+						for (const pass of transPasses) this.#dispatchCorePass(pass)
+					}
 					if (readoutSec?.active !== undefined) {
 						this.#dispatchCorePass(
 							buildOuterPass(this.#limits, state, gradBinding, {
@@ -3342,6 +3360,10 @@ export class GraphicsBackward implements BackwardInterface {
 								accumulate: true,
 							}),
 						)
+					}
+					if ((stripIndex + 1) % 4 === 0 && v0 + stripWidth < vocabulary) {
+						this.#flushBatch()
+						await this.#device.queue.onSubmittedWorkDone()
 					}
 				}
 			}
@@ -3363,6 +3385,69 @@ export class GraphicsBackward implements BackwardInterface {
 		}
 	}
 
+	// Builds aligned repacked Q8_0 code and scale bindings for vocabulary rows [v0, v0 + vRows).
+	#buildReadoutQ8Bindings(
+		readoutBase: MatrixLayout,
+		v0: number,
+		vRows: number,
+	): readonly [codes: PassBinding, scales: PassBinding, codesOffset: number, scalesOffset: number] {
+		const { dimension } = this.#context.architecture
+		const baseOff = readoutBase.offset - this.#baseByteOffset
+		const codesStart = baseOff + v0 * dimension
+		const scalesStart = baseOff + readoutBase.rows * dimension + v0 * (dimension / 16)
+		const [codes, codesOffset] = buildPassBinding(
+			1,
+			codesStart,
+			codesStart + vRows * dimension,
+			this.#limits,
+		)
+		const [scales, scalesOffset] = buildPassBinding(
+			1,
+			scalesStart,
+			scalesStart + vRows * (dimension / 16),
+			this.#limits,
+		)
+		return [codes, scales, codesOffset, scalesOffset]
+	}
+
+	// Dispatches one repacked Q8_0 vocabulary strip transpose (`dNormed += dZ @ W_out`).
+	#dispatchReadoutQ8Transpose(
+		readoutBase: MatrixLayout,
+		v0: number,
+		vRows: number,
+		logitsOffset: number,
+		dNormedOffset: number,
+		count: number,
+	): void {
+		const { dimension } = this.#context.architecture
+		const [codes, scales, codesOffset, scalesOffset] = this.#buildReadoutQ8Bindings(
+			readoutBase,
+			v0,
+			vRows,
+		)
+		const tiled = count >= PASS_GEMM_MIN
+		this.#dispatchCorePass({
+			program: 'transpose',
+			format: 'Q8_0',
+			bindings: [this.#stateBinding(), codes, scales],
+			groups: tiled
+				? [Math.ceil(dimension / PASS_GEMM_TILE), Math.ceil(count / PASS_GEMM_TILE), 1]
+				: computePassGroups(Math.ceil((count * dimension) / PASS_WORKGROUP), this.#limits),
+			parameters: [
+				codesOffset,
+				scalesOffset,
+				vRows,
+				dimension,
+				logitsOffset,
+				vRows,
+				dNormedOffset,
+				dimension,
+				count,
+				1,
+			],
+		})
+	}
+
 	// Dispatches one vocabulary strip readout forward matmul.
 	#dispatchReadoutForward(
 		readoutSec:
@@ -3381,6 +3466,35 @@ export class GraphicsBackward implements BackwardInterface {
 		count: number,
 	): void {
 		const { dimension } = this.#context.architecture
+		if (readoutSec === undefined && readoutBase.format === 'Q8_0') {
+			const [codes, scales, codesOffset, scalesOffset] = this.#buildReadoutQ8Bindings(
+				readoutBase,
+				v0,
+				vRows,
+			)
+			const largeTile = count >= PASS_GEMM_TILE
+			const tiled = count >= PASS_GEMM_MIN
+			const tileWidth = largeTile ? PASS_TILE : PASS_GEMM_TILE
+			this.#dispatchCorePass({
+				program: 'multiply',
+				format: 'Q8_0',
+				bindings: [this.#stateBinding(), codes, scales],
+				groups: tiled
+					? [Math.ceil(vRows / tileWidth), Math.ceil(count / tileWidth), 1]
+					: computePassGroups(Math.ceil(vRows / PASS_DECODE), this.#limits),
+				parameters: [
+					codesOffset,
+					scalesOffset,
+					vRows,
+					dimension,
+					inputOffset,
+					outputOffset,
+					vRows,
+					count,
+				],
+			})
+			return
+		}
 		const run =
 			readoutSec === undefined
 				? {

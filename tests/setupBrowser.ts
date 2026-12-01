@@ -6,10 +6,12 @@ import type {
 	DeviceChoiceResult,
 	DeviceLimits,
 	DeviceReading,
+	ExecutorContext,
 	ForwardOptions,
 	OptimizerStep,
 	ParameterState,
 	PassDispatch,
+	ShaderFeatures,
 	TokenSpan,
 	TrainPlan,
 	WeightFormat,
@@ -22,7 +24,9 @@ import {
 	buildHeadGGUF,
 	chooseDevice,
 	computeMemoryLayout,
+	computePieces,
 	computeTopK,
+	computeWeightLayout,
 	createBackbone,
 	createHead,
 	createHTTPSource,
@@ -33,8 +37,14 @@ import {
 	createThreadExecutor,
 	isLearnError,
 	KernelForward,
+	LOAD_PIECES,
+	MEMORY_PAGE,
 	MemorySource,
+	PIECE_LIMIT,
+	readArchitecture,
+	readGGUFHeader,
 	resolvePassShader,
+	writeWeights,
 } from '@src/core'
 import {
 	buildPassUniforms,
@@ -46,9 +56,14 @@ import {
 	createPassPipeline,
 	createWebThreadHost,
 	encodePass,
+	GraphicsBackward,
+	GraphicsForward,
 	PASS_USAGE,
 	readDevice,
 	readDeviceLimits,
+	readShaderFeatures,
+	resolveRequiredFeatures,
+	resolveRequiredLimits,
 } from '@src/browser'
 import { createRelayProvider } from '@orkestrel/agent'
 import { createRecorder, parseMatrix, requireValue } from '@orkestrel/test'
@@ -896,6 +911,10 @@ export async function readPageSpeed(
 				['again', graphics],
 			]
 			for (const [side, backbone] of round % 2 === 0 ? sides : sides.toReversed()) {
+				// Wake discrete GPU clocks after the ~15 s CPU workers arm before timing prefill.
+				if (side !== 'workers') {
+					await backbone.predict(input.prefill.slice(0, Math.min(64, input.prefill.length)))
+				}
 				await backbone.embed([input.prefill[0] === 1 ? 2 : 1], 1)
 				const begun = performance.now()
 				await backbone.predict(input.prefill)
@@ -1725,4 +1744,268 @@ export function snapshotsMatchBits(
 		}
 	}
 	return true
+}
+
+/** Carries one Step 4 Chromium WebGPU speed reading: model URL, limits, rounds, prefill tokens, and decode prompts. */
+export interface PageStep4GraphicsInput {
+	readonly url: string
+	readonly limit: number
+	readonly rounds: number
+	readonly prefill: readonly number[]
+	readonly prompts: ReadonlyArray<readonly number[]>
+	readonly decode: number
+}
+
+/** Holds one Step 4 Chromium WebGPU speed reading: adapter, shader features, prefill and decode speeds, identical-sides ratios, and buffer allocation counts. */
+export interface PageStep4GraphicsReading {
+	readonly adapter?: PageAdapter
+	readonly features: ShaderFeatures
+	readonly prefillMs: readonly number[]
+	readonly prefillAgainMs: readonly number[]
+	readonly decodeRates: ReadonlyArray<readonly number[]>
+	readonly decodeAgainRates: readonly number[]
+	readonly firstTokenMs: ReadonlyArray<readonly number[]>
+	readonly decodeCreateBufferCalls: number
+	readonly maxBufferBytes: number
+	readonly limitsBuffer: number
+}
+
+/**
+ * Measures Step 4 WebGPU performance on a real model served by range in Chromium: 512-token prefill
+ * latency, M=1 greedy decode rate with GPU top-k selection and ping-pong staging, identical-sides
+ * calibration, steady-state `createBuffer` count, and maximum single `GPUBuffer` byte size.
+ *
+ * @param input - The served model URL, limit, timed rounds, prefill sequence, decode prompts, and decode count
+ * @returns The measured WebGPU timings, features, adapter info, and buffer counts
+ */
+export async function readPageStep4Graphics(
+	input: PageStep4GraphicsInput,
+): Promise<PageStep4GraphicsReading> {
+	const adapterInfo = await readPageAdapter()
+	const adapter = requireValue(
+		await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }),
+		'a WebGPU adapter',
+	)
+	const requiredFeatures = resolveRequiredFeatures(adapter, undefined)
+	const device = await adapter.requestDevice({
+		requiredLimits: resolveRequiredLimits(readDeviceLimits(adapter.limits), undefined),
+		...(requiredFeatures.length === 0 ? {} : { requiredFeatures: [...requiredFeatures] }),
+	})
+	const features = readShaderFeatures(device, false)
+	const limitsBuffer = device.limits.maxBufferSize
+	const record = recordDevice(device)
+	const source = await createHTTPSource(input.url)
+	const backbone = await createBackbone(source, {
+		executor: createSerialExecutor(),
+		strict: false,
+		limit: input.limit,
+		forward: async (options) => {
+			const forward = new GraphicsForward(device, options)
+			await forward.warmup()
+			return forward
+		},
+	})
+	try {
+		const prefillMs: number[] = []
+		const prefillAgainMs: number[] = []
+		const decodeRates: number[][] = input.prompts.map(() => [])
+		const decodeAgainRates: number[] = []
+		const firstTokenMs: number[][] = input.prompts.map(() => [])
+		const steadyCount = { before: 0, after: 0 }
+		for (const round of Array.from({ length: input.rounds + 1 }, (_, index) => index)) {
+			if (round === 1) steadyCount.before = record.buffers.calls.length
+			await backbone.embed([input.prefill[0] === 1 ? 2 : 1], 1)
+			const p0 = performance.now()
+			await backbone.predict(input.prefill)
+			const pElapsed = performance.now() - p0
+			await backbone.embed([input.prefill[0] === 1 ? 2 : 1], 1)
+			const p1 = performance.now()
+			await backbone.predict(input.prefill)
+			const pAgainElapsed = performance.now() - p1
+			if (round > 0) {
+				prefillMs.push(pElapsed)
+				prefillAgainMs.push(pAgainElapsed)
+			}
+			for (const [index, prompt] of input.prompts.entries()) {
+				await backbone.embed([prompt[0] === 1 ? 2 : 1], 1)
+				const started = performance.now()
+				const times: number[] = []
+				for await (const _ of backbone.generate(prompt, { limit: input.decode })) {
+					times.push(performance.now())
+				}
+				const first = times[0] ?? Number.NaN
+				const last = times.at(-1) ?? Number.NaN
+				if (round > 0) {
+					firstTokenMs[index]?.push(first - started)
+					decodeRates[index]?.push((1000 * (times.length - 1)) / (last - first))
+				}
+				if (index === 0) {
+					await backbone.embed([prompt[0] === 1 ? 2 : 1], 1)
+					const againTimes: number[] = []
+					for await (const _ of backbone.generate(prompt, { limit: input.decode })) {
+						againTimes.push(performance.now())
+					}
+					const againFirst = againTimes[0] ?? Number.NaN
+					const againLast = againTimes.at(-1) ?? Number.NaN
+					if (round > 0) {
+						decodeAgainRates.push((1000 * (againTimes.length - 1)) / (againLast - againFirst))
+					}
+				}
+			}
+		}
+		steadyCount.after = record.buffers.calls.length
+		const maxBufferBytes = record.buffers.calls.reduce(
+			(largest, [buffer]) => Math.max(largest, buffer.size),
+			0,
+		)
+		return {
+			...(adapterInfo === undefined ? {} : { adapter: adapterInfo }),
+			features,
+			prefillMs,
+			prefillAgainMs,
+			decodeRates,
+			decodeAgainRates,
+			firstTokenMs,
+			decodeCreateBufferCalls: steadyCount.after - steadyCount.before,
+			maxBufferBytes,
+			limitsBuffer,
+		}
+	} finally {
+		await backbone.destroy()
+		device.destroy()
+	}
+}
+
+/** Carries one Step 4 Chromium WebGPU backward benchmark: model URL, token sequence, prompt length, segment size, LoRA rank/alpha, and step count. */
+export interface PageStep4BackwardInput {
+	readonly url: string
+	readonly limit: number
+	readonly tokens: readonly number[]
+	readonly prompt: number
+	readonly segment: number
+	readonly rank: number
+	readonly alpha: number
+	readonly steps: number
+}
+
+/** Holds one Step 4 Chromium WebGPU backward reading: step times, losses, norms, and GPU buffer memory ceilings. */
+export interface PageStep4BackwardReading {
+	readonly adapter?: PageAdapter
+	readonly features: ShaderFeatures
+	readonly stepMs: readonly number[]
+	readonly losses: readonly number[]
+	readonly norms: readonly number[]
+	readonly maxBufferBytes: number
+	readonly peakLiveBufferBytes: number
+	readonly limitsBuffer: number
+}
+
+/**
+ * Measures Step 4 `GraphicsBackward` rank-8 LoRA step latency (`L = 256`, `K = 64`) and GPU memory
+ * ceilings (`maxBufferBytes <= 2 GiB`, peak live GPU buffer bytes `< 1.6 GiB`) on a real model
+ * served by range in Chromium.
+ *
+ * @param input - The served model URL, sequence span, segment width, LoRA hyperparameters, and timed steps
+ * @returns The measured step latencies, losses, norms, and GPU buffer byte bounds
+ */
+export async function readPageStep4Backward(
+	input: PageStep4BackwardInput,
+): Promise<PageStep4BackwardReading> {
+	const adapterInfo = await readPageAdapter()
+	const source = await createHTTPSource(input.url)
+	const { size } = source
+	const piece = Math.min(PIECE_LIMIT, 2 ** Math.max(0, Math.ceil(Math.log2(size / LOAD_PIECES))))
+	const bytes = new Uint8Array(size)
+	for (const [offset, length] of computePieces(0, size, piece)) {
+		bytes.set(await source.read(offset, length), offset)
+	}
+	const header = readGGUFHeader(bytes)
+	const architecture = readArchitecture(header.metadata)
+	const weights = computeWeightLayout(architecture, input.limit, header.tensors)
+	const pages = Math.ceil(weights.length / MEMORY_PAGE)
+	const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+	writeWeights(memory, bytes, header, weights)
+	const context: ExecutorContext = { memory, strict: false, architecture, limit: input.limit }
+	const adapter = requireValue(
+		await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }),
+		'a WebGPU adapter',
+	)
+	const requiredFeatures = resolveRequiredFeatures(adapter, undefined)
+	const device = await adapter.requestDevice({
+		requiredLimits: resolveRequiredLimits(readDeviceLimits(adapter.limits), undefined),
+		...(requiredFeatures.length === 0 ? {} : { requiredFeatures: [...requiredFeatures] }),
+	})
+	const features = readShaderFeatures(device, false)
+	const limitsBuffer = device.limits.maxBufferSize
+	const live = new Map<GPUBuffer, number>()
+	const stats = { current: 0, peak: 0, maxSingle: 0 }
+	const nativeCreate = device.createBuffer.bind(device)
+	Object.defineProperty(device, 'createBuffer', {
+		configurable: true,
+		value: (descriptor: GPUBufferDescriptor) => {
+			const buffer = nativeCreate(descriptor)
+			live.set(buffer, buffer.size)
+			stats.current += buffer.size
+			if (stats.current > stats.peak) stats.peak = stats.current
+			if (buffer.size > stats.maxSingle) stats.maxSingle = buffer.size
+			const nativeDestroy = buffer.destroy.bind(buffer)
+			Object.defineProperty(buffer, 'destroy', {
+				configurable: true,
+				value: () => {
+					const held = live.get(buffer)
+					if (held !== undefined) {
+						live.delete(buffer)
+						stats.current -= held
+					}
+					nativeDestroy()
+				},
+			})
+			return buffer
+		},
+	})
+	const backward = new GraphicsBackward(device, { context, weights })
+	try {
+		await backward.configure({
+			mode: 'adapter',
+			segment: input.segment,
+			adapter: { rank: input.rank, alpha: input.alpha, seed: 7 },
+		})
+		const span: TokenSpan = { tokens: Uint32Array.from(input.tokens), prompt: input.prompt }
+		const stepMs: number[] = []
+		const losses: number[] = []
+		const norms: number[] = []
+		for (const step of Array.from({ length: input.steps + 1 }, (_, index) => index + 1)) {
+			const started = performance.now()
+			await backward.zero()
+			const reading = await backward.accumulate(span)
+			const norm = await backward.step({
+				step,
+				rate: 1e-4,
+				decay: 0.01,
+				first: 0.9,
+				second: 0.999,
+				epsilon: 1e-8,
+				clip: 1,
+			})
+			const elapsed = performance.now() - started
+			if (step > 1) {
+				stepMs.push(elapsed)
+				losses.push(reading.loss)
+				norms.push(norm)
+			}
+		}
+		return {
+			...(adapterInfo === undefined ? {} : { adapter: adapterInfo }),
+			features,
+			stepMs,
+			losses,
+			norms,
+			maxBufferBytes: stats.maxSingle,
+			peakLiveBufferBytes: stats.peak,
+			limitsBuffer,
+		}
+	} finally {
+		await backward.destroy()
+		device.destroy()
+	}
 }

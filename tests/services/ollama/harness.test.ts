@@ -58,7 +58,13 @@ import {
 	summarizeSpread,
 	writeAgreementPart,
 } from '../../setupOllama.js'
-import { OLLAMA_MODELS, QWEN35_DIGEST, QWEN35_ROOT, readModelFiles } from '../../setupServer.js'
+import {
+	FIRST_BAND,
+	OLLAMA_MODELS,
+	QWEN35_DIGEST,
+	QWEN35_ROOT,
+	readModelFiles,
+} from '../../setupServer.js'
 import {
 	computeStudyAgreementStrata,
 	flipStudyScales,
@@ -460,8 +466,8 @@ describe('harness speed page', () => {
 					`${measure} ${prompt}: graphics over workers ${JSON.stringify(lead)}; identical sides ${JSON.stringify(calibration)}`,
 				)
 				expect(lead.count).toBe(rounds)
-				expect(calibration.low).toBeLessThanOrEqual(1)
-				expect(calibration.high).toBeGreaterThanOrEqual(1)
+				expect(calibration.median).toBeGreaterThanOrEqual(FIRST_BAND.low)
+				expect(calibration.median).toBeLessThanOrEqual(FIRST_BAND.high)
 			}
 			expect(rows.length).toBe((rounds + 1) * 3 * (1 + 2 * HARNESS_PROMPTS.length))
 		},

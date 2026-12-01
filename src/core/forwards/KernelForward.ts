@@ -64,6 +64,7 @@ import {
 	copyDeltaState,
 	countSequenceRows,
 	exponentiate,
+	readCacheRow,
 	renderNumber,
 	restoreDeltaState,
 	stepDeltaSpan,
@@ -666,7 +667,7 @@ export class KernelForward implements BatchForwardInterface {
 			const block = this.#weights.blocks[layer]
 			if (block === undefined) continue
 			if (layer > 0) {
-				await yieldTurn()
+				if ((layer & 7) === 0) await yieldTurn()
 				check()
 			}
 			if (block.mixer === 'attention') {
@@ -1226,6 +1227,9 @@ export class KernelForward implements BatchForwardInterface {
 		)
 		const qNormPatch = this.#patch?.entry('attn_q_norm', layer)
 		const kNormPatch = this.#patch?.entry('attn_k_norm', layer)
+		const cache = this.#layout.blocks[layer]
+		const useWasmAttend = cache?.mixer === 'attention' && this.#context.module !== undefined
+		const attendedScratch = useWasmAttend ? new Float32Array(total * width) : undefined
 		for (let spanIndex = 0; spanIndex < spans.length; spanIndex += 1) {
 			const span = spans[spanIndex]
 			const count = spanRows[spanIndex] ?? 0
@@ -1271,18 +1275,99 @@ export class KernelForward implements BatchForwardInterface {
 				writeCacheRow(page, attnRank, false, inPage, view, projRow + keyed, spanWidth)
 				writeCacheRow(page, attnRank, true, inPage, view, projRow + keyed + spanWidth, spanWidth)
 			}
-			attendPagedSpan(
-				view,
-				architecture,
-				strict,
-				activations + projected,
-				activations + attended,
-				baseRow,
-				count,
-				span.past,
-				span.pages,
-				attnRank,
-			)
+			const totalPositions = span.past + count
+			if (
+				useWasmAttend &&
+				cache?.mixer === 'attention' &&
+				attendedScratch !== undefined &&
+				totalPositions <= this.#context.limit
+			) {
+				const firstPage = span.pages[0]
+				const pageBlock = firstPage?.block ?? 1
+				const pageFormat = firstPage?.format ?? 'F32'
+				const pageCount = Math.ceil(totalPositions / pageBlock)
+				if (pageFormat === 'F32') {
+					for (let pageIdx = 0; pageIdx < pageCount; pageIdx += 1) {
+						const page = span.pages[pageIdx]
+						if (page === undefined) continue
+						const startPos = pageIdx * pageBlock
+						const rowsInPage = Math.min(pageBlock, totalPositions - startPos)
+						const countElements = rowsInPage * spanWidth
+						const keyByteOffset = attnRank * 2 * page.block * page.stride
+						const valByteOffset = (attnRank * 2 + 1) * page.block * page.stride
+						view.set(
+							new Float32Array(page.buffer, keyByteOffset, countElements),
+							cache.keys + startPos * spanWidth,
+						)
+						view.set(
+							new Float32Array(page.buffer, valByteOffset, countElements),
+							cache.values + startPos * spanWidth,
+						)
+					}
+				} else {
+					for (let pos = 0; pos < totalPositions; pos += 1) {
+						const pageIdx = Math.floor(pos / pageBlock)
+						const page = span.pages[pageIdx]
+						if (page === undefined) continue
+						const inPage = pos - pageIdx * pageBlock
+						readCacheRow(
+							page,
+							attnRank,
+							false,
+							inPage,
+							view,
+							cache.keys + pos * spanWidth,
+							spanWidth,
+						)
+						readCacheRow(
+							page,
+							attnRank,
+							true,
+							inPage,
+							view,
+							cache.values + pos * spanWidth,
+							spanWidth,
+						)
+					}
+				}
+				if (baseRow > 0) {
+					view.copyWithin(
+						activations + projected,
+						activations + projected + baseRow * projection,
+						activations + projected + (baseRow + count) * projection,
+					)
+				}
+				this.#executor.attend({ layer, count, past: span.past })
+				attendedScratch.set(
+					view.subarray(activations + attended, activations + attended + count * width),
+					baseRow * width,
+				)
+			} else {
+				attendPagedSpan(
+					view,
+					architecture,
+					strict,
+					activations + projected,
+					activations + attended,
+					baseRow,
+					count,
+					span.past,
+					span.pages,
+					attnRank,
+				)
+				if (attendedScratch !== undefined) {
+					attendedScratch.set(
+						view.subarray(
+							activations + attended + baseRow * width,
+							activations + attended + (baseRow + count) * width,
+						),
+						baseRow * width,
+					)
+				}
+			}
+		}
+		if (attendedScratch !== undefined) {
+			view.set(attendedScratch, activations + attended)
 		}
 		if (gated) {
 			const output = activations + attended

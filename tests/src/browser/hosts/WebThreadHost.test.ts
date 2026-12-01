@@ -48,9 +48,9 @@ const PROGRESS_WAIT = 2_000
 // Workers sharing its memory. `tests/src/core/helpers.test.ts` proves the HOST refusal through
 // `checkIsolation`.
 describe('WebThreadHost', () => {
-	it('sizes itself to physical cores by default, or as told', () => {
+	it('sizes itself to one fewer than logical processors by default, or as told', () => {
 		const logical = navigator.hardwareConcurrency
-		const expected = logical >= 4 ? Math.max(1, Math.floor(logical / 2)) : Math.max(1, logical - 1)
+		const expected = Math.max(1, logical - 1)
 		expect(new WebThreadHost().size).toBe(expected)
 		expect(new WebThreadHost({ size: 2 }).size).toBe(2)
 		expect(captureError(() => new WebThreadHost({ size: 1.5 }))).toMatchObject({

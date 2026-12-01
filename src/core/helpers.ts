@@ -264,6 +264,7 @@ import {
 	PASS_FRAGMENTS,
 	PASS_GEMM_MIN,
 	PASS_GEMM_TILE,
+	PASS_TILE,
 	PASS_SELECT_LIMIT,
 	PASS_SOURCES,
 	PASS_WORKGROUP,
@@ -7327,7 +7328,7 @@ export function emitFastMultiply(bfloat: boolean): readonly number[] {
 	])
 	const bandLoops = (
 		[
-			[4, [8, 4, 1]],
+			[2, [4, 1]],
 			[1, [4, 1]],
 		] as const
 	).flatMap(([height, widths]) => {
@@ -14930,17 +14931,16 @@ export function readExport(instance: WebAssembly.Instance, name: string): AnyFun
  * @param size - The `ThreadHostOptions.size` option, or undefined for the default
  * @param processors - The host's logical processors; a value that is not a positive integer counts
  * as 1
- * @returns The option when given; otherwise `Math.max(1, Math.floor(processors / 2))` when
- * `processors >= 4`, or `processors - 1` when `processors` is 2 or 3, and at least 1
+ * @returns The option when given; otherwise `processors - 1` when `processors` is at least 2, and
+ * 1 below that
  *
  * @example
  * ```ts
- * resolveThreadSize(undefined, 16) // 8
+ * resolveThreadSize(undefined, 16) // 15
  * ```
  */
 export function resolveThreadSize(size: number | undefined, processors: number): number {
 	if (size === undefined) {
-		if (matchesCount(processors, 4)) return Math.max(1, Math.floor(processors / 2))
 		return matchesCount(processors, 2) ? processors - 1 : 1
 	}
 	checkCount(size, 'A thread host', 'size')
@@ -21516,8 +21516,10 @@ export function buildMultiplyPasses(
 	},
 ): readonly PassDispatch[] {
 	const { columns, count, source, destination, buffer = 1 } = options
+	const largeTile = count >= PASS_GEMM_TILE
 	const tiled = count >= PASS_GEMM_MIN
-	if (tiled && Math.ceil(count / PASS_GEMM_TILE) > limits.groups) {
+	const tileWidth = largeTile ? PASS_TILE : PASS_GEMM_TILE
+	if (tiled && Math.ceil(count / tileWidth) > limits.groups) {
 		throw new LearnError(
 			`A multiply of ${count} activation rows passes the device's ${limits.groups} workgroups on an axis.`,
 			{ code: 'DEVICE', context: { count, groups: limits.groups } },
@@ -21529,7 +21531,7 @@ export function buildMultiplyPasses(
 			format: run.format,
 			bindings: [state, ...bindings],
 			groups: tiled
-				? [Math.ceil(rows / PASS_GEMM_TILE), Math.ceil(count / PASS_GEMM_TILE), 1]
+				? [Math.ceil(rows / tileWidth), Math.ceil(count / tileWidth), 1]
 				: computePassGroups(Math.ceil(rows / PASS_DECODE), limits),
 			parameters: [
 				offsets[0] ?? 0,
@@ -22955,7 +22957,8 @@ export function resolvePassShader(
 			})
 		}
 		if (program === 'multiply') {
-			const entry = (parameters[7] ?? 0) < PASS_GEMM_MIN ? 'decode' : 'tile32'
+			const count = parameters[7] ?? 0
+			const entry = count < PASS_GEMM_MIN ? 'decode' : count < PASS_GEMM_TILE ? 'tile32' : 'tile'
 			return [compilePassShader(MULTIPLY_SOURCES[format], entry, features), entry]
 		}
 		if (program === 'transpose') {
@@ -26601,42 +26604,91 @@ export function attendPagedSpan(
 				)
 			: undefined
 
+	const scores = new Float64Array(totalPositions)
+	const accum = new Float64Array(head)
 	for (let token = 0; token < count; token += 1) {
 		const row = rowOffset + token
 		const positions = past + token + 1
-		const scores = new Float64Array(positions)
+		const pageCount = Math.ceil(positions / block)
 		for (let index = 0; index < queries; index += 1) {
 			const group = Math.floor(index / ratio)
 			const queryOffset = queriesBase + row * projection + index * head
 			const groupOffset = group * head
-			for (let pos = 0; pos < positions; pos += 1) {
-				const pageIdx = Math.floor(pos / block)
-				const kSource = keyViews === undefined ? keyScratch : keyViews[pageIdx]
-				const kBase =
-					keyViews === undefined
-						? pos * span + groupOffset
-						: (pos - pageIdx * block) * span + groupOffset
-				let dot = 0
-				for (let lane = 0; lane < head; lane += 1) {
-					dot += (view[queryOffset + lane] ?? 0) * (kSource?.[kBase + lane] ?? 0)
+			if (keyViews === undefined && keyScratch !== undefined) {
+				for (let pos = 0; pos < positions; pos += 1) {
+					const kBase = pos * span + groupOffset
+					let dot = 0
+					for (let lane = 0; lane < head; lane += 1) {
+						dot += (view[queryOffset + lane] ?? 0) * (keyScratch[kBase + lane] ?? 0)
+					}
+					scores[pos] = dot * scale
 				}
-				scores[pos] = dot * scale
+			} else if (keyViews !== undefined) {
+				let pos = 0
+				for (let pageIdx = 0; pageIdx < pageCount; pageIdx += 1) {
+					const kPage = keyViews[pageIdx]
+					const rowsInPage = Math.min(block, positions - pos)
+					if (kPage === undefined) {
+						for (let r = 0; r < rowsInPage; r += 1) {
+							scores[pos] = 0
+							pos += 1
+						}
+						continue
+					}
+					for (let r = 0; r < rowsInPage; r += 1) {
+						const kBase = r * span + groupOffset
+						let dot = 0
+						for (let lane = 0; lane < head; lane += 1) {
+							dot += (view[queryOffset + lane] ?? 0) * (kPage[kBase + lane] ?? 0)
+						}
+						scores[pos] = dot * scale
+						pos += 1
+					}
+				}
 			}
-			const weights = computeMasses(scores, strict)
-			const mass = weights.reduce((total, weight) => total + weight, 0)
+			let peak = Number.NEGATIVE_INFINITY
+			for (let pos = 0; pos < positions; pos += 1) {
+				const value = scores[pos] ?? 0
+				if (value > peak) peak = value
+			}
+			let mass = 0
+			for (let pos = 0; pos < positions; pos += 1) {
+				const delta = (scores[pos] ?? 0) - peak
+				const weight = strict ? exponentiate(delta) : Math.exp(delta)
+				scores[pos] = weight
+				mass += weight
+			}
+			accum.fill(0)
+			if (valViews === undefined && valScratch !== undefined) {
+				for (let pos = 0; pos < positions; pos += 1) {
+					const weight = scores[pos] ?? 0
+					const vBase = pos * span + groupOffset
+					for (let lane = 0; lane < head; lane += 1) {
+						accum[lane] = (accum[lane] ?? 0) + weight * (valScratch[vBase + lane] ?? 0)
+					}
+				}
+			} else if (valViews !== undefined) {
+				let pos = 0
+				for (let pageIdx = 0; pageIdx < pageCount; pageIdx += 1) {
+					const vPage = valViews[pageIdx]
+					const rowsInPage = Math.min(block, positions - pos)
+					if (vPage === undefined) {
+						pos += rowsInPage
+						continue
+					}
+					for (let r = 0; r < rowsInPage; r += 1) {
+						const weight = scores[pos] ?? 0
+						const vBase = r * span + groupOffset
+						for (let lane = 0; lane < head; lane += 1) {
+							accum[lane] = (accum[lane] ?? 0) + weight * (vPage[vBase + lane] ?? 0)
+						}
+						pos += 1
+					}
+				}
+			}
 			const targetOffset = attendedBase + row * width + index * head
 			for (let lane = 0; lane < head; lane += 1) {
-				let sum = 0
-				for (let pos = 0; pos < positions; pos += 1) {
-					const pageIdx = Math.floor(pos / block)
-					const vSource = valViews === undefined ? valScratch : valViews[pageIdx]
-					const vBase =
-						valViews === undefined
-							? pos * span + groupOffset + lane
-							: (pos - pageIdx * block) * span + groupOffset + lane
-					sum += (weights[pos] ?? 0) * (vSource?.[vBase] ?? 0)
-				}
-				view[targetOffset + lane] = sum / mass
+				view[targetOffset + lane] = (accum[lane] ?? 0) / mass
 			}
 		}
 	}
