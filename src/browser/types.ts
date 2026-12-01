@@ -1,4 +1,24 @@
-import type { DeviceLimits, ForwardOptions } from '@src/core'
+import type {
+	AdapterOptions,
+	AdapterTarget,
+	Architecture,
+	CacheState,
+	DeltaState,
+	DeviceLimits,
+	Digest,
+	ForwardOptions,
+	LearnErrorCode,
+	LearnErrorContext,
+	PrefillResult,
+	RoundResult,
+	ScoreResult,
+	SectionOptions,
+	SectionTarget,
+	SelectResult,
+	SequenceEntry,
+	ShaderFeatures,
+	WeightLayout,
+} from '@src/core'
 
 /**
  * Configures the graphics half of the forward seam: the context and weights it runs over, the
@@ -40,6 +60,260 @@ export interface GraphicsForwardOptions extends ForwardOptions {
 	readonly chunk?: number
 	/** Holds the row at which a pass runs half of `chunk` rows. */
 	readonly taper?: number
+	/** Holds optional shader feature overrides (`subgroups`, `f16`) requested from the adapter and passed to WGSL compilation. */
+	readonly features?: Partial<ShaderFeatures>
+}
+
+/**
+ * Configures an off-main-thread WebGPU forward proxy (`WorkerForward`) hosting `GraphicsForward`
+ * inside a dedicated Module Worker with zero main-thread WebGPU API calls.
+ *
+ * @example
+ * ```ts
+ * const options: WorkerForwardOptions = { context, weights, request: { powerPreference: 'high-performance' } }
+ * ```
+ */
+export interface WorkerForwardOptions extends GraphicsForwardOptions {
+	/** Holds the module URL imported by the worker to invoke `createGraphicsWorker`. Default: `import.meta.url`. */
+	readonly address?: string | URL
+	/** Holds the worker startup and destroy timeout in milliseconds. Default: `THREAD_TIMEOUT`. */
+	readonly timeout?: number
+}
+
+/**
+ * Configures the browser WebGPU backward training engine (`GraphicsBackward`).
+ *
+ * @example
+ * ```ts
+ * const options: GraphicsBackwardOptions = { context, weights, base }
+ * ```
+ */
+export interface GraphicsBackwardOptions {
+	/** Holds the started executor's context whose memory holds immutable base weights. */
+	readonly context: ForwardOptions['context']
+	/** Holds where the base's weights sit in the context's memory. */
+	readonly weights: WeightLayout
+	/** Holds the optional 64-character lowercase SHA-256 digest of the bound base file. */
+	readonly base?: Digest
+	/** Holds the WebGPU adapter request passed to `navigator.gpu.requestAdapter`. */
+	readonly request?: GPURequestAdapterOptions
+	/** Holds the device limits the backward engine requests. */
+	readonly limits?: Partial<DeviceLimits>
+	/** Holds optional shader feature overrides (`subgroups`, `f16`). */
+	readonly features?: Partial<ShaderFeatures>
+}
+
+/**
+ * Carries the initial setup message sent from `WorkerForward` to `GraphicsWorker`.
+ *
+ * @example
+ * ```ts
+ * const setup: GraphicsWorkerSetup = { architecture, limit: 128, strict: true, weights, baseOffset: 0, weightBytes: new Uint8Array(0) }
+ * ```
+ */
+export interface GraphicsWorkerSetup {
+	/** Holds the decoder architecture. */
+	readonly architecture: Architecture
+	/** Holds the context state row limit. */
+	readonly limit: number
+	/** Holds whether strict precision mode is active. */
+	readonly strict: boolean
+	/** Holds the base weight layout offsets in kernel memory. */
+	readonly weights: WeightLayout
+	/** Holds the byte offset where base weights begin in kernel memory. */
+	readonly baseOffset: number
+	/** Holds the base weight bytes slice transferred to the worker. */
+	readonly weightBytes: Uint8Array<ArrayBuffer>
+	/** Holds the WebGPU adapter request options. */
+	readonly request?: GPURequestAdapterOptions
+	/** Holds requested device limits. */
+	readonly limits?: Partial<DeviceLimits>
+	/** Holds the row chunk bound. */
+	readonly chunk?: number
+	/** Holds the row taper bound. */
+	readonly taper?: number
+	/** Holds optional shader feature overrides. */
+	readonly features?: Partial<ShaderFeatures>
+	/** Holds an optional initial serialized LoRA adapter. */
+	readonly adapter?: AdapterOptions
+	/** Holds an optional initial serialized full-rank section patch. */
+	readonly patch?: SectionOptions
+}
+
+/**
+ * Names every result payload a `GraphicsWorker` sends back to `WorkerForward` with zero-copy
+ * `Transferable` buffers.
+ *
+ * @example
+ * ```ts
+ * const value: GraphicsWorkerValue = Float32Array.of(1, 2)
+ * ```
+ */
+export type GraphicsWorkerValue =
+	| Float32Array<ArrayBuffer>
+	| SelectResult
+	| RoundResult
+	| PrefillResult
+	| CacheState
+	| ScoreResult
+
+/**
+ * Carries one serialized learn error crossing the `GraphicsWorker` boundary.
+ *
+ * @example
+ * ```ts
+ * const fault: GraphicsWorkerFault = { code: 'DEVICE', message: 'Device lost' }
+ * ```
+ */
+export interface GraphicsWorkerFault {
+	/** Holds the learn error code. */
+	readonly code: LearnErrorCode
+	/** Holds the human-readable fault message. */
+	readonly message: string
+	/** Holds optional structured fault context. */
+	readonly context?: LearnErrorContext
+}
+
+/**
+ * Describes one command request posted from `WorkerForward` to `GraphicsWorker`.
+ *
+ * @example
+ * ```ts
+ * const req: GraphicsWorkerRequest = { id: 1, command: 'destroy' }
+ * ```
+ */
+export type GraphicsWorkerRequest =
+	| {
+			readonly id: number
+			readonly command: 'embed'
+			readonly tokens: readonly number[]
+			readonly depth: number
+	  }
+	| {
+			readonly id: number
+			readonly command: 'predict'
+			readonly sequence: readonly SequenceEntry[]
+			readonly past: number
+	  }
+	| {
+			readonly id: number
+			readonly command: 'select'
+			readonly sequence: readonly SequenceEntry[]
+			readonly past: number
+			readonly limit: number
+	  }
+	| {
+			readonly id: number
+			readonly command: 'verify'
+			readonly sequence: readonly SequenceEntry[]
+			readonly past: number
+			readonly count: number
+	  }
+	| {
+			readonly id: number
+			readonly command: 'prefill'
+			readonly sequence: readonly SequenceEntry[]
+			readonly past: number
+	  }
+	| {
+			readonly id: number
+			readonly command: 'restore'
+			readonly state: DeltaState
+			readonly count: number
+	  }
+	| {
+			readonly id: number
+			readonly command: 'save'
+			readonly rows: number
+	  }
+	| {
+			readonly id: number
+			readonly command: 'load'
+			readonly state: CacheState
+	  }
+	| {
+			readonly id: number
+			readonly command: 'shift'
+			readonly keep: number
+			readonly discard: number
+			readonly rows: number
+	  }
+	| {
+			readonly id: number
+			readonly command: 'adapt'
+			readonly adapter?: AdapterOptions
+			readonly digest?: Digest
+			readonly scale?: number
+	  }
+	| {
+			readonly id: number
+			readonly command: 'section'
+			readonly patch?: SectionOptions
+	  }
+	| {
+			readonly id: number
+			readonly command: 'score'
+			readonly sequence: readonly SequenceEntry[]
+			readonly prompt: number
+	  }
+	| {
+			readonly id: number
+			readonly command: 'prefixes'
+			readonly tokens: Uint32Array<ArrayBuffer>
+			readonly depth: number
+	  }
+	| {
+			readonly id: number
+			readonly command: 'abort'
+			readonly target: number
+	  }
+	| {
+			readonly id: number
+			readonly command: 'destroy'
+	  }
+
+/**
+ * Describes one reply message posted from `GraphicsWorker` to `WorkerForward`.
+ *
+ * @example
+ * ```ts
+ * const reply: GraphicsWorkerReply = { id: 1, outcome: 'value' }
+ * ```
+ */
+export type GraphicsWorkerReply =
+	| { readonly id: number; readonly outcome: 'pass' }
+	| { readonly id: number; readonly outcome: 'value'; readonly value?: GraphicsWorkerValue }
+	| { readonly id: number; readonly outcome: 'fault'; readonly fault: GraphicsWorkerFault }
+
+/**
+ * Tracks one pending command call in `WorkerForward`.
+ *
+ * @example
+ * ```ts
+ * const pending: GraphicsWorkerCall = { check: () => undefined, reply: Promise.withResolvers() }
+ * ```
+ */
+export interface GraphicsWorkerCall {
+	/** Runs the caller's cooperative stop check before and during worker passes. */
+	readonly check: () => void
+	/** Resolves or rejects when the worker settles the command. */
+	readonly reply: PromiseWithResolvers<unknown>
+}
+
+/**
+ * Abstracts the message port used by `GraphicsWorker` (either a dedicated worker global scope or a
+ * `MessagePort`).
+ *
+ * @example
+ * ```ts
+ * const port: GraphicsWorkerPort = new MessageChannel().port1
+ * ```
+ */
+export interface GraphicsWorkerPort {
+	/** Posts a message with optional transferable buffers back to the main thread. */
+	postMessage(message: unknown, transfer?: Transferable[]): void
+	/** Registers a message listener for incoming commands. */
+	addEventListener(type: 'message', listener: (event: MessageEvent) => void): void
 }
 
 /**
@@ -67,4 +341,254 @@ export interface CachedSourceOptions {
 	readonly name?: string
 	/** Holds the most bytes one stored record holds. */
 	readonly piece?: number
+}
+
+/**
+ * Describes one active trainable parameter slice inside `GraphicsBackward`'s contiguous GPU slabs.
+ *
+ * @example
+ * ```ts
+ * const slot: GraphicsTrainSlot = { key: '0:attn_q', name: 'blk.0.attn_q.weight', layer: 0, target: 'attn_q', rows: 4, columns: 4, shape: [4, 4], offset: 0, length: 16, anchor: false }
+ * ```
+ */
+export interface GraphicsTrainSlot {
+	/** Holds the canonical slot key. */
+	readonly key: string
+	/** Holds the GGUF parameter tensor name. */
+	readonly name: string
+	/** Holds the optional block layer index. */
+	readonly layer?: number
+	/** Holds the target identifier. */
+	readonly target: string
+	/** Holds the row count. */
+	readonly rows: number
+	/** Holds the column count. */
+	readonly columns: number
+	/** Holds the tensor shape dimensions. */
+	readonly shape: readonly number[]
+	/** Holds the element offset in the contiguous parameter, gradient, and moment GPU buffers. */
+	readonly offset: number
+	/** Holds the element count. */
+	readonly length: number
+	/** Holds whether this slot stays anchored across LISA rotations. */
+	readonly anchor: boolean
+}
+
+/**
+ * Describes one trainable LoRA adapter pair (`down` and `up`) inside `GraphicsBackward`.
+ *
+ * @example
+ * ```ts
+ * const pair: GraphicsAdapterSlot = { name: 'blk.0.attn_q.weight', layer: 0, target: 'attn_q', rows: 8, columns: 8, rank: 2, alpha: 4, down, up }
+ * ```
+ */
+export interface GraphicsAdapterSlot {
+	/** Holds the adapted base tensor name. */
+	readonly name: string
+	/** Holds the target block layer index. */
+	readonly layer: number
+	/** Holds the adapted projection target. */
+	readonly target: AdapterTarget
+	/** Holds the projection output rows. */
+	readonly rows: number
+	/** Holds the projection input columns. */
+	readonly columns: number
+	/** Holds the LoRA rank. */
+	readonly rank: number
+	/** Holds the LoRA alpha scale. */
+	readonly alpha: number
+	/** Holds the `lora_a` down-projection slot. */
+	readonly down: GraphicsTrainSlot
+	/** Holds the `lora_b` up-projection slot. */
+	readonly up: GraphicsTrainSlot
+}
+
+/**
+ * Describes one inactive LISA overlay slice uploaded into `GraphicsBackward`'s GPU overlay buffer.
+ *
+ * @example
+ * ```ts
+ * const overlay: GraphicsOverlaySlot = { name: 'blk.0.attn_q.weight', layer: 0, target: 'attn_q', rows: 8, columns: 8, offset: 0 }
+ * ```
+ */
+export interface GraphicsOverlaySlot {
+	/** Holds the GGUF tensor name. */
+	readonly name: string
+	/** Holds the optional block layer index. */
+	readonly layer?: number
+	/** Holds the section target identifier. */
+	readonly target: SectionTarget
+	/** Holds the row count. */
+	readonly rows: number
+	/** Holds the column count. */
+	readonly columns: number
+	/** Holds the element offset in the GPU overlay buffer. */
+	readonly offset: number
+}
+
+/**
+ * Describes one sub-target slice inside a fused projection or gate matrix group.
+ *
+ * @example
+ * ```ts
+ * const slice: GraphicsLinearSlice = { target: 'ffn_gate', rowStart: 0, rows: 16, offset: 0 }
+ * ```
+ */
+export interface GraphicsLinearSlice {
+	/** Holds the section/adapter target identifier. */
+	readonly target: SectionTarget
+	/** Holds the starting row index in the fused matrix. */
+	readonly rowStart: number
+	/** Holds the row count of this sub-target. */
+	readonly rows: number
+	/** Holds the element offset within each output row. */
+	readonly offset: number
+}
+
+/**
+ * Holds element offsets for every segment scratch region inside `GraphicsBackward`'s unified GPU
+ * workspace buffer.
+ *
+ * @example
+ * ```ts
+ * const layout: GraphicsWorkLayout = workspaceLayout
+ * ```
+ */
+export interface GraphicsWorkLayout {
+	/** Holds the total number of single-precision floats in the workspace buffer. */
+	readonly totalFloats: number
+	/** Holds the token sequence capacity this workspace covers. */
+	readonly totalLen: number
+	/** Holds the maximum segment width this workspace covers. */
+	readonly segLen: number
+	/** Holds the readout strip width in vocabulary rows. */
+	readonly readoutStrip: number
+	/** Holds the readout batch size in rows. */
+	readonly readoutBatch: number
+	/** Holds the active attention layer's cached keys offset. */
+	readonly layerK: number
+	/** Holds the active attention layer's cached values offset. */
+	readonly layerV: number
+	/** Holds the active attention layer's key gradients offset. */
+	readonly layerDK: number
+	/** Holds the active attention layer's value gradients offset. */
+	readonly layerDV: number
+	/** Holds the segment input residual offset. */
+	readonly xSeg: number
+	/** Holds the segment normalized input offset. */
+	readonly xNormed: number
+	/** Holds the segment post-mixer residual offset. */
+	readonly xMid: number
+	/** Holds the segment upstream gradient offset. */
+	readonly dOut: number
+	/** Holds the segment post-mixer gradient offset. */
+	readonly dXMid: number
+	/** Holds the segment normalized gradient offset. */
+	readonly dNormed: number
+	/** Holds the segment temporary gradient offset. */
+	readonly dTmp: number
+	/** Holds the RMSNorm reciprocal-RMS scales offset. */
+	readonly normScales: number
+	/** Holds the segment projection output offset. */
+	readonly projected: number
+	/** Holds the segment projection gradient offset. */
+	readonly dProjected: number
+	/** Holds the segment gated buffer offset. */
+	readonly gated: number
+	/** Holds the segment gated gradient offset. */
+	readonly dGated: number
+	/** Holds the segment SwiGLU/gate product offset. */
+	readonly product: number
+	/** Holds the segment SwiGLU/gate product gradient offset. */
+	readonly dProduct: number
+	/** Holds the pre-norm queries offset. */
+	readonly qPreNorm: number
+	/** Holds the post-norm/rotated queries offset. */
+	readonly qRot: number
+	/** Holds the query gradients offset. */
+	readonly dQ: number
+	/** Holds the pre-norm query gradients offset. */
+	readonly dQPre: number
+	/** Holds the pre-norm keys offset. */
+	readonly kPreNorm: number
+	/** Holds the segment key gradients offset. */
+	readonly dKSeg: number
+	/** Holds the pre-norm key gradients offset. */
+	readonly dKPre: number
+	/** Holds the segment values offset. */
+	readonly vSeg: number
+	/** Holds the segment value gradients offset. */
+	readonly dVSeg: number
+	/** Holds the attention output offset. */
+	readonly attended: number
+	/** Holds the attention output gradient offset. */
+	readonly dAttended: number
+	/** Holds the post-attention gate gradient offset. */
+	readonly dGateRaw: number
+	/** Holds the online attention row maxima offset. */
+	readonly statsM: number
+	/** Holds the online attention row denominators offset. */
+	readonly statsL: number
+	/** Holds the DeltaNet convolution window offset. */
+	readonly convWin: number
+	/** Holds the DeltaNet pre-SiLU convolution sum offset. */
+	readonly convSum: number
+	/** Holds the DeltaNet pre-convolution inputs offset. */
+	readonly preConv: number
+	/** Holds the DeltaNet reverse convolution carry offset. */
+	readonly dsFuture: number
+	/** Holds the DeltaNet post-convolution outputs offset. */
+	readonly postConv: number
+	/** Holds the DeltaNet post-convolution gradients offset. */
+	readonly dPostConv: number
+	/** Holds the DeltaNet unit-normalized Q/K offset. */
+	readonly qkUnit: number
+	/** Holds the DeltaNet unit-normalized Q/K gradient offset. */
+	readonly dQkUnit: number
+	/** Holds the DeltaNet sigmoid beta offset. */
+	readonly betaSig: number
+	/** Holds the DeltaNet exponential decay offset. */
+	readonly decayVal: number
+	/** Holds the DeltaNet raw alpha offset. */
+	readonly alphaRaw: number
+	/** Holds the DeltaNet forward recurrence trajectory offset. */
+	readonly trajS: number
+	/** Holds the DeltaNet reverse recurrence state gradient offset. */
+	readonly dState: number
+	/** Holds the DeltaNet recurrence output offset. */
+	readonly recurOut: number
+	/** Holds the DeltaNet recurrence output gradient offset. */
+	readonly dRecurOut: number
+	/** Holds the DeltaNet per-value-head dQ offset. */
+	readonly dqHead: number
+	/** Holds the DeltaNet per-value-head dK offset. */
+	readonly dkHead: number
+	/** Holds the DeltaNet recurrence dV offset. */
+	readonly dvRec: number
+	/** Holds the DeltaNet sigmoid dBeta offset. */
+	readonly dBeta: number
+	/** Holds the DeltaNet exponential dDecay offset. */
+	readonly dDecay: number
+	/** Holds the DeltaNet pre-sigmoid dBeta offset. */
+	readonly dBetaRaw: number
+	/** Holds the DeltaNet pre-softplus dAlpha offset. */
+	readonly dAlphaRaw: number
+	/** Holds the DeltaNet normed output offset. */
+	readonly ssmNormed: number
+	/** Holds the DeltaNet normed output gradient offset. */
+	readonly dSsmNormed: number
+	/** Holds the DeltaNet output gate offset. */
+	readonly zGate: number
+	/** Holds the DeltaNet output gate gradient offset. */
+	readonly dZGate: number
+	/** Holds the readout strip logits offset. */
+	readonly logits: number
+	/** Holds the forward LoRA rank hidden offset. */
+	readonly loraHidden: number
+	/** Holds the backward LoRA rank hidden offset. */
+	readonly loraHiddenBwd: number
+	/** Holds the temporary LoRA projection offset. */
+	readonly loraTmp: number
+	/** Holds the temporary token ids offset. */
+	readonly tokenSlot: number
 }

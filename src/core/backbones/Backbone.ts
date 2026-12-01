@@ -26,6 +26,7 @@ import type {
 	ScoreResult,
 	SectionInput,
 	SectionInterface,
+	SelectResult,
 	SequenceEntry,
 	TokenizerInterface,
 } from '../types.js'
@@ -54,6 +55,7 @@ import {
 } from '../helpers.js'
 import { KernelForward } from '../forwards/KernelForward.js'
 import { Sampler } from '../samplers/Sampler.js'
+import { isSelectForward } from '../validators.js'
 
 /**
  * Embeds token states, predicts next-token logits, and generates token ids with a Llama or a Qwen3.5
@@ -564,10 +566,21 @@ export class Backbone implements BackboneInterface {
 				sequence.splice(keep, discard)
 			}
 			const entries = this.#admit(sequence, signal)
-			const logits = await this.#track(
-				this.#predict(Array.from(this.#forwards), entries, signal, slot),
-			)
-			const token = this.#draw(logits, history, sampler)
+			const pickLimit = !isSelectForward(this.#forward)
+				? undefined
+				: sampler === undefined
+					? 1
+					: sampler instanceof Sampler
+						? sampler.limit
+						: undefined
+			const token =
+				pickLimit !== undefined
+					? await this.#pick(Array.from(this.#forwards), entries, pickLimit, sampler, signal, slot)
+					: this.#draw(
+							await this.#track(this.#predict(Array.from(this.#forwards), entries, signal, slot)),
+							history,
+							sampler,
+						)
 			if (this.#tokenizer.ends.includes(token)) return { reason: 'end' }
 			sequence.push(token)
 			history.push(token)
@@ -889,6 +902,54 @@ export class Backbone implements BackboneInterface {
 			? []
 			: this.#cached.slice(0, computeSharedPrefix(this.#cached, tokens))
 		return this.#forward.embed({ tokens, depth, check: () => this.#check(signal) })
+	}
+
+	// Runs every block over the rows the slot a key names does not hold, selects top-k candidates on
+	// the device, and draws one token id without reading back the full vocabulary.
+	async #pick(
+		prior: ReadonlyArray<Promise<unknown>>,
+		sequence: readonly SequenceEntry[],
+		limit: number,
+		sampler: SamplerInterface | undefined,
+		signal: AbortSignal | undefined,
+		key: string | undefined,
+	): Promise<number> {
+		const top = await this.#track(this.#selectTop(prior, sequence, limit, signal, key))
+		const { vocabulary } = this.#context.architecture
+		const token = sampler instanceof Sampler ? sampler.select(top) : (top.ids[0] ?? 0)
+		if (matchesOutOfVocabulary(token, vocabulary)) {
+			throw new LearnError(
+				`The sampler drew ${token}, which is no id of the ${vocabulary}-token vocabulary.`,
+				{ code: 'ARGUMENT', context: { token } },
+			)
+		}
+		return token
+	}
+
+	// Runs device-side top-k selection on a forward seam that implements `SelectForwardInterface`.
+	async #selectTop(
+		prior: ReadonlyArray<Promise<unknown>>,
+		sequence: readonly SequenceEntry[],
+		limit: number,
+		signal: AbortSignal | undefined,
+		key: string | undefined,
+	): Promise<SelectResult> {
+		await this.#follow(prior, signal)
+		await this.#select(key)
+		const past = await this.#rewind(sequence, 1)
+		if (!isSelectForward(this.#forward)) {
+			throw new LearnError('The forward seam supports no device-side top-k selection.', {
+				code: 'UNSUPPORTED',
+			})
+		}
+		const result = await this.#forward.select({
+			sequence,
+			past,
+			limit,
+			check: () => this.#check(signal),
+		})
+		this.#cached = sequence
+		return result
 	}
 
 	// Runs every block over the rows the slot a key names does not hold, then projects the last row

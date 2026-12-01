@@ -1,6 +1,23 @@
-import type { DeviceLimits, DeviceReading, Digest, PassDispatch } from '@src/core'
-import { isArray, isRecord, isString, isUint8Array } from '@orkestrel/contract'
-import { alignOffset, LearnError, recordThreadFault, SHA256_PATTERN } from '@src/core'
+import type {
+	AdapterInterface,
+	AdapterOptions,
+	DeviceLimits,
+	DeviceReading,
+	Digest,
+	PassDispatch,
+	SectionInterface,
+	SectionOptions,
+	ShaderFeatures,
+} from '@src/core'
+import type { GraphicsWorkerValue } from './types.js'
+import { isArray, isArrayBuffer, isRecord, isString, isUint8Array } from '@orkestrel/contract'
+import {
+	alignOffset,
+	inferDeviceTier,
+	LearnError,
+	recordThreadFault,
+	SHA256_PATTERN,
+} from '@src/core'
 import { PASS_USAGE } from './constants.js'
 
 /**
@@ -82,15 +99,189 @@ export function readDeviceLimits(
  * ```
  */
 export function readDevice(adapter: GPUAdapter): DeviceReading {
-	const { vendor, architecture, isFallbackAdapter } = adapter.info
+	const { vendor, architecture, description, isFallbackAdapter } = adapter.info
+	const features = Object.freeze(Array.from(adapter.features).toSorted())
 	return {
 		vendor,
 		architecture,
+		tier: inferDeviceTier(vendor, architecture, isFallbackAdapter, description),
 		fallback: isFallbackAdapter,
+		subgroups: features.includes('subgroups'),
+		f16: features.includes('shader-f16'),
 		limits: readDeviceLimits(adapter.limits),
-		features: Object.freeze(Array.from(adapter.features).toSorted()),
+		features,
 		language: Object.freeze(Array.from(navigator.gpu.wgslLanguageFeatures).toSorted()),
 	}
+}
+
+/**
+ * Resolves the optional WebGPU shader features (`'subgroups'`, `'shader-f16'`) to request from an
+ * adapter, admitting each only when advertised by `adapter.features` and not explicitly disabled.
+ *
+ * @param adapter - The WebGPU adapter
+ * @param requested - Optional feature overrides (`subgroups`, `f16`)
+ * @returns The list of optional `GPUFeatureName` entries for `adapter.requestDevice`
+ *
+ * @example
+ * ```ts
+ * resolveRequiredFeatures(adapter) // ['shader-f16', 'subgroups'] when both are advertised
+ * ```
+ */
+export function resolveRequiredFeatures(
+	adapter: Pick<GPUAdapter, 'features'>,
+	requested?: Partial<ShaderFeatures>,
+): readonly GPUFeatureName[] {
+	const wanted: GPUFeatureName[] = []
+	const candidates: ReadonlyArray<readonly [name: GPUFeatureName, enabled: boolean]> = [
+		['subgroups', requested?.subgroups !== false],
+		['shader-f16', requested?.f16 !== false],
+	]
+	for (const [name, enabled] of candidates) {
+		if (enabled && adapter.features.has(name)) {
+			wanted.push(name)
+		}
+	}
+	return Object.freeze(wanted)
+}
+
+/**
+ * Reads active optional shader features (`subgroups`, `f16`) from a live `GPUDevice` together with
+ * any caller overrides and strict-mode precision constraint.
+ *
+ * @param device - The live WebGPU device
+ * @param strict - When true, disables `f16` tile staging unless explicitly requested so strict bounds hold
+ * @param requested - Optional explicit overrides
+ * @returns Effective `ShaderFeatures` flags for WGSL compilation
+ *
+ * @example
+ * ```ts
+ * readShaderFeatures(device, true).f16 // false unless explicitly requested
+ * ```
+ */
+export function readShaderFeatures(
+	device: Pick<GPUDevice, 'features'>,
+	strict: boolean,
+	requested?: Partial<ShaderFeatures>,
+): ShaderFeatures {
+	const hasSubgroups = device.features.has('subgroups')
+	const hasF16 = device.features.has('shader-f16')
+	return Object.freeze({
+		subgroups: requested?.subgroups === false ? false : hasSubgroups,
+		f16: requested?.f16 === false ? false : requested?.f16 === true ? hasF16 : !strict && hasF16,
+	})
+}
+
+/**
+ * Projects a live `AdapterInterface` into plain `AdapterOptions` suitable for structured cloning
+ * across a WebGPU worker boundary.
+ *
+ * @param adapter - The adapter to project
+ * @returns Plain `AdapterOptions` with cloned arrays
+ *
+ * @example
+ * ```ts
+ * projectAdapterOptions(adapter).digest === adapter.digest // true
+ * ```
+ */
+export function projectAdapterOptions(adapter: AdapterInterface): AdapterOptions {
+	return {
+		digest: adapter.digest,
+		family: adapter.family,
+		alpha: adapter.alpha,
+		scale: adapter.scale,
+		...(adapter.base === undefined ? {} : { base: adapter.base }),
+		pairs: adapter.pairs.map((pair) => ({
+			name: pair.name,
+			layer: pair.layer,
+			group: pair.group,
+			slot: pair.slot,
+			target: pair.target,
+			columns: pair.columns,
+			rows: pair.rows,
+			rank: pair.rank,
+			alpha: pair.alpha,
+			down: pair.down.slice(),
+			up: pair.up.slice(),
+		})),
+	}
+}
+
+/**
+ * Projects a live `SectionInterface` into plain `SectionOptions` suitable for structured cloning
+ * across a WebGPU worker boundary.
+ *
+ * @param patch - The section patch to project
+ * @returns Plain `SectionOptions` with cloned arrays
+ *
+ * @example
+ * ```ts
+ * projectSectionOptions(patch).digest === patch.digest // true
+ * ```
+ */
+export function projectSectionOptions(patch: SectionInterface): SectionOptions {
+	return {
+		digest: patch.digest,
+		family: patch.family,
+		...(patch.base === undefined ? {} : { base: patch.base }),
+		entries: patch.entries.map((entry) => ({
+			name: entry.name,
+			...(entry.layer === undefined ? {} : { layer: entry.layer }),
+			target: entry.target,
+			rows: entry.rows,
+			columns: entry.columns,
+			values: entry.values.slice(),
+		})),
+	}
+}
+
+/**
+ * Collects unique `ArrayBuffer` instances backing a `GraphicsWorkerValue` reply so `postMessage`
+ * transfers them zero-copy across the worker boundary.
+ *
+ * @param value - The reply value, or undefined for void commands
+ * @returns Unique transferable `ArrayBuffer` instances
+ *
+ * @example
+ * ```ts
+ * collectGraphicsBuffers(Float32Array.of(1, 2)).length // 1
+ * ```
+ */
+export function collectGraphicsBuffers(
+	value: GraphicsWorkerValue | undefined,
+): readonly ArrayBuffer[] {
+	if (value === undefined) return []
+	if (value instanceof Float32Array) {
+		return isArrayBuffer(value.buffer) ? [value.buffer] : []
+	}
+	const views: readonly ArrayBufferView[] =
+		'ids' in value
+			? [value.ids, value.logits]
+			: 'logprobs' in value
+				? [value.logprobs]
+				: 'keys' in value
+					? [
+							...value.keys,
+							...value.values,
+							...(value.delta === undefined
+								? []
+								: [...value.delta.windows, ...value.delta.matrices]),
+						]
+					: 'states' in value
+						? [
+								...value.states,
+								...(value.logits instanceof Float32Array ? [value.logits] : value.logits),
+								...('state' in value && value.state !== undefined
+									? [...value.state.windows, ...value.state.matrices]
+									: []),
+							]
+						: []
+	const unique = new Set<ArrayBuffer>()
+	for (const view of views) {
+		if (isArrayBuffer(view.buffer)) {
+			unique.add(view.buffer)
+		}
+	}
+	return Array.from(unique)
 }
 
 /**

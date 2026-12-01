@@ -1,7 +1,28 @@
 import type { ImageEmbedding } from '@src/core'
 import { createRecorder, requireValue } from '@orkestrel/test'
-import { Adapter, Backbone, checkSignal, isLearnError } from '@src/core'
-import { createGraphicsForward, FORWARD_CHUNK, GraphicsForward, PASS_USAGE } from '@src/browser'
+import {
+	Adapter,
+	Backbone,
+	buildSelectPasses,
+	checkSignal,
+	createSampler,
+	isLearnError,
+	KernelForward,
+	PASS_SOURCES,
+	Sampler,
+	Section,
+} from '@src/core'
+import {
+	buildPassUniforms,
+	createGraphicsForward,
+	createPassBuffer,
+	createPassPipeline,
+	encodePass,
+	FORWARD_CHUNK,
+	GraphicsForward,
+	PASS_USAGE,
+	readDeviceLimits,
+} from '@src/browser'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildAdapterPair,
@@ -19,6 +40,7 @@ import {
 import {
 	buildEmbedForwardCase,
 	buildPredictForwardCase,
+	compareVectors,
 	FORWARD_CASES,
 	FORWARD_PREDICT_CASES,
 	openPassDevice,
@@ -321,28 +343,9 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 				}),
 			).rejects.toMatchObject({ code: 'ABORT' })
 			expect(submits.count).toBe(options.context.architecture.layers)
-			// The command opened two error scopes and closed both, and created a uniform buffer for each
-			// of its three passes of rows and one staging buffer.
+			// The command opened two error scopes and closed both, with zero per-pass buffer allocations.
 			expect([pushes.count, pops.count]).toStrictEqual([2, 2])
-			const created = buffers.calls.map(([buffer]) => buffer)
-			expect(created).toHaveLength(4)
-			// A write to a destroyed buffer is a validation error, and to a live one is none.
-			const live = device.createBuffer({ size: 16, usage: PASS_USAGE.destination })
-			onTestFinished(() => live.destroy())
-			const writes = await Promise.all(
-				[...created, live].map(async (buffer) => {
-					device.pushErrorScope('validation')
-					device.queue.writeBuffer(buffer, 0, new Uint32Array(4))
-					return device.popErrorScope()
-				}),
-			)
-			expect(writes.map((error) => error === null)).toStrictEqual([
-				false,
-				false,
-				false,
-				false,
-				true,
-			])
+			expect(buffers.count).toBe(0)
 			const check = checkPassOutput(
 				kase,
 				await forward.predict({ sequence: ROWS, past: 0, check: () => undefined }),
@@ -465,46 +468,344 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		).rejects.toMatchObject({ code: 'ARGUMENT', context: { past: 12, rows: 12 } })
 	})
 
-	it('refuses a sequence that holds an image embedding with ARGUMENT', async () => {
-		const options = await createBackboneOptions(buildTinyBase(), 12)
-		await options.executor.destroy()
-		const forward = await createGraphicsForward(options)
-		onTestFinished(() => forward.destroy())
-		const { dimension } = options.context.architecture
+	it('predicts multimodal sequences carrying image embeddings on qwen35 within bound of CPU KernelForward', async () => {
+		const base = buildTinyHybridBase(13, 264, [], 'F32')
+		const cpuOpts = await createBackboneOptions(base, TINY_HYBRID_LIMIT)
+		const gpuOpts = await createBackboneOptions(base, TINY_HYBRID_LIMIT)
+		await gpuOpts.executor.destroy()
+		const cpuForward = new KernelForward(cpuOpts)
+		const gpuForward = await createGraphicsForward(gpuOpts)
+		onTestFinished(async () => {
+			await gpuForward.destroy()
+			await cpuForward.destroy()
+			await cpuOpts.executor.destroy()
+		})
+		const { dimension } = cpuOpts.context.architecture
 		const image: ImageEmbedding = {
-			grid: { width: 28, height: 28, columns: 1, rows: 1 },
-			values: new Float32Array(dimension),
-			digest: '0'.repeat(64),
+			grid: { width: 28, height: 28, columns: 2, rows: 1 },
+			values: Float32Array.from({ length: 2 * dimension }, (_, index) => ((index % 7) - 3) * 0.1),
+			digest: 'a'.repeat(64),
 		}
-		const refusal = await forward
-			.predict({ sequence: [3, image, 5], past: 0, check: () => undefined })
-			.catch((caught: unknown) => caught)
-		expect(isLearnError(refusal)).toBe(true)
-		expect(refusal).toMatchObject({ code: 'ARGUMENT', context: { images: 1 } })
+		const sequence = [3, image, 5] as const
+		const cpuLogits = await cpuForward.predict({ sequence, past: 0, check: () => undefined })
+		const gpuLogits = await gpuForward.predict({ sequence, past: 0, check: () => undefined })
+		expect(gpuLogits.length).toBe(cpuLogits.length)
+		expect(compareVectors(cpuLogits, gpuLogits).maxDiff).toBeLessThan(1e-3)
 	})
 
-	it('runs no rounds, so a backbone over it refuses verify and a drafted generation with UNSUPPORTED', async () => {
+	it('supports GPU prefill, verify, restore, and speculative Drafter generation on both llama and qwen35', async () => {
+		for (const [base, limit] of [
+			[buildTinyBase(), 16],
+			[buildTinyHybridBase(13, 264, [], 'F32'), TINY_HYBRID_LIMIT],
+		] as const) {
+			const plainOpts = await createBackboneOptions(base, limit)
+			const plainForward = await createGraphicsForward(plainOpts)
+			const plainBackbone = new Backbone({ ...plainOpts, forward: plainForward })
+			const draftOpts = await createBackboneOptions(base, limit)
+			const draftForward = await createGraphicsForward(draftOpts)
+			const draftBackbone = new Backbone({ ...draftOpts, forward: draftForward })
+			onTestFinished(async () => {
+				await plainBackbone.destroy()
+				await draftBackbone.destroy()
+			})
+			expect(draftForward.prefill).toBeDefined()
+			expect(draftForward.verify).toBeDefined()
+			expect(draftForward.restore).toBeDefined()
+			const plainTokens: number[] = []
+			for await (const token of plainBackbone.generate(PASS_BLOCK_TOKENS, {
+				limit: 4,
+				sampler: createSampler({ temperature: 0 }),
+			})) {
+				plainTokens.push(token)
+			}
+			const { drafter, proposals } = createScriptedDrafter(draftBackbone.digest, 2, plainTokens)
+			const draftedTokens: number[] = []
+			for await (const token of draftBackbone.generate(PASS_BLOCK_TOKENS, {
+				limit: 4,
+				sampler: createSampler({ temperature: 0 }),
+				drafter,
+			})) {
+				draftedTokens.push(token)
+			}
+			expect(proposals.count).toBeGreaterThan(0)
+			expect(draftedTokens).toStrictEqual(plainTokens)
+		}
+	})
+
+	it('executes steady-state decode with zero createBuffer calls and matches GPU select against CPU Sampler including tie-order negative control', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 20)
+		await options.executor.destroy()
+		const { device } = await openPassDevice()
+		const forward = new GraphicsForward(device, options)
+		onTestFinished(() => forward.destroy())
+		await forward.warmup()
+		// Prime cache with prompt
+		await forward.predict({ sequence: PASS_BLOCK_TOKENS, past: 0, check: () => undefined })
+		const record = recordDevice(device)
+		const seq = [...PASS_BLOCK_TOKENS]
+		for (let step = 0; step < 5; step += 1) {
+			const picked = await forward.select({
+				sequence: seq,
+				past: seq.length - 1,
+				limit: 1,
+				check: () => undefined,
+			})
+			expect(picked.ids.length).toBe(1)
+			expect(picked.logits.length).toBe(1)
+			seq.push(picked.ids[0] ?? 0)
+		}
+		// Zero steady-state GPUBuffer allocations across 5 decode steps!
+		expect(record.buffers.count).toBe(0)
+
+		// Compare GPU select(k=1) and select(k=8) against full predict + CPU Sampler
+		const fullLogits = await forward.predict({
+			sequence: PASS_BLOCK_TOKENS,
+			past: 0,
+			check: () => undefined,
+		})
+		const sel1 = await forward.select({
+			sequence: PASS_BLOCK_TOKENS,
+			past: 0,
+			limit: 1,
+			check: () => undefined,
+		})
+		const sel8 = await forward.select({
+			sequence: PASS_BLOCK_TOKENS,
+			past: 0,
+			limit: 8,
+			check: () => undefined,
+		})
+		const greedySampler = new Sampler({ temperature: 0 })
+		expect(sel1.ids[0]).toBe(greedySampler.sample(fullLogits))
+		expect(greedySampler.select(sel1)).toBe(sel1.ids[0])
+		const top8Sampler = new Sampler({ temperature: 0.8, topK: 8, topP: 0.9, seed: 42 })
+		const top8SamplerCopy = new Sampler({ temperature: 0.8, topK: 8, topP: 0.9, seed: 42 })
+		expect(top8Sampler.select(sel8)).toBe(top8SamplerCopy.sample(fullLogits))
+
+		// Planted negative control on GPU select tie-order: inverting `idA < idB` to `idA > idB`
+		// MUST fail the lowest-token-id tie rule on tied logits!
+		const tiedLogits = new Float32Array(256).fill(-10)
+		tiedLogits[12] = 3.5
+		tiedLogits[47] = 3.5
+		const state = new Float32Array(1024)
+		state.set(tiedLogits, 0)
+		const stateBuf = createPassBuffer(device, state.byteLength)
+		device.queue.writeBuffer(stateBuf, 0, state)
+		const passes = buildSelectPasses(
+			readDeviceLimits(device.limits),
+			{
+				buffer: 0,
+				offset: 0,
+				size: stateBuf.size,
+			},
+			{
+				source: 0,
+				scratch: 256,
+				destination: 800,
+				length: 256,
+				limit: 1,
+			},
+		)
+		const [uVals, uStride] = buildPassUniforms(
+			passes,
+			device.limits.minUniformBufferOffsetAlignment,
+		)
+		const uBuf = device.createBuffer({
+			size: uVals.byteLength,
+			usage: PASS_USAGE.uniform | PASS_USAGE.destination,
+		})
+		device.queue.writeBuffer(uBuf, 0, uVals)
+		const stage = device.createBuffer({
+			size: 16,
+			usage: PASS_USAGE.read | PASS_USAGE.destination,
+		})
+		onTestFinished(() => {
+			stateBuf.destroy()
+			uBuf.destroy()
+			stage.destroy()
+		})
+		// Genuine shader picks lowest id = 12
+		const p1 = await createPassPipeline(device, PASS_SOURCES.select, 'argmax1')
+		const p2 = await createPassPipeline(device, PASS_SOURCES.select, 'argmax2')
+		const enc = device.createCommandEncoder()
+		const cp = enc.beginComputePass()
+		encodePass(device, cp, [stateBuf], requireValue(passes[0], 'p0'), p1, {
+			buffer: uBuf,
+			offset: 0,
+			size: uStride,
+		})
+		encodePass(device, cp, [stateBuf], requireValue(passes[1], 'p1'), p2, {
+			buffer: uBuf,
+			offset: uStride,
+			size: uStride,
+		})
+		cp.end()
+		enc.copyBufferToBuffer(stateBuf, 800 * 4, stage, 0, 8)
+		device.queue.submit([enc.finish()])
+		await stage.mapAsync(PASS_USAGE.map)
+		const genuineId = new Uint32Array(stage.getMappedRange(0, 8).slice(0))[0]
+		stage.unmap()
+		expect(genuineId).toBe(12)
+
+		// Planted broken tie-order shader (`idA > idB`) picks 47 instead of 12!
+		const brokenSource = PASS_SOURCES.select.replace('return idA < idB;', 'return idA > idB;')
+		const b1 = await createPassPipeline(device, brokenSource, 'argmax1')
+		const b2 = await createPassPipeline(device, brokenSource, 'argmax2')
+		const enc2 = device.createCommandEncoder()
+		const cp2 = enc2.beginComputePass()
+		encodePass(device, cp2, [stateBuf], requireValue(passes[0], 'p0'), b1, {
+			buffer: uBuf,
+			offset: 0,
+			size: uStride,
+		})
+		encodePass(device, cp2, [stateBuf], requireValue(passes[1], 'p1'), b2, {
+			buffer: uBuf,
+			offset: uStride,
+			size: uStride,
+		})
+		cp2.end()
+		enc2.copyBufferToBuffer(stateBuf, 800 * 4, stage, 0, 8)
+		device.queue.submit([enc2.finish()])
+		await stage.mapAsync(PASS_USAGE.map)
+		const brokenId = new Uint32Array(stage.getMappedRange(0, 8).slice(0))[0]
+		stage.unmap()
+		expect(brokenId).toBe(47)
+	})
+
+	it('maintains subgroups and f16 feature-gate parity (<= 1e-4 subgroups, tiled GEMM at count >= 4)', async () => {
 		const options = await createBackboneOptions(buildTinyBase(), 12)
-		const forward = await createGraphicsForward(options)
-		expect(forward).toBeInstanceOf(GraphicsForward)
-		expect([forward.verify, forward.prefill, forward.restore]).toStrictEqual([
-			undefined,
-			undefined,
-			undefined,
-		])
-		const backbone = new Backbone({ ...options, forward })
-		onTestFinished(() => backbone.destroy())
-		await expect(backbone.verify(PASS_BLOCK_TOKENS, 1)).rejects.toMatchObject({
-			code: 'UNSUPPORTED',
-			message: expect.stringContaining('verify'),
+		await options.executor.destroy()
+		const plain = await createGraphicsForward({
+			...options,
+			features: { subgroups: false, f16: false },
 		})
-		const { drafter, proposals } = createScriptedDrafter(backbone.digest, 2, [])
-		await expect(backbone.generate(PASS_BLOCK_TOKENS, { drafter }).next()).rejects.toMatchObject({
-			code: 'UNSUPPORTED',
+		const subgroups = await createGraphicsForward({
+			...options,
+			features: { subgroups: true, f16: false },
 		})
-		expect(proposals.count).toBe(0)
-		const logits = await backbone.predict(PASS_BLOCK_TOKENS)
-		expect(logits.length).toBe(options.context.architecture.vocabulary)
+		const f16 = await createGraphicsForward({
+			...options,
+			features: { subgroups: true, f16: true },
+		})
+		onTestFinished(async () => {
+			await plain.destroy()
+			await subgroups.destroy()
+			await f16.destroy()
+		})
+		const baseLogits = await plain.predict({ sequence: ROWS, past: 0, check: () => undefined })
+		const sgLogits = await subgroups.predict({ sequence: ROWS, past: 0, check: () => undefined })
+		const f16Logits = await f16.predict({ sequence: ROWS, past: 0, check: () => undefined })
+		expect(compareVectors(baseLogits, sgLogits).maxDiff).toBeLessThanOrEqual(1e-4)
+		expect(compareVectors(baseLogits, f16Logits).maxDiff).toBeLessThanOrEqual(2e-2)
+	})
+
+	it('supports GPU save/load/shift, score/prefixes, and full-rank section patches matching CPU KernelForward', async () => {
+		const base = buildTinyBase()
+		const cpuOpts = await createBackboneOptions(base, 16)
+		const gpuOpts = await createBackboneOptions(base, 16)
+		await gpuOpts.executor.destroy()
+		const cpu = new KernelForward(cpuOpts)
+		const gpu = await createGraphicsForward(gpuOpts)
+		onTestFinished(async () => {
+			await gpu.destroy()
+			await cpu.destroy()
+			await cpuOpts.executor.destroy()
+		})
+
+		// Multi-slot save/load round-trip preserves exact decode logits bit-for-bit
+		await gpu.predict({ sequence: PASS_BLOCK_TOKENS, past: 0, check: () => undefined })
+		const saved = await requireValue(gpu.save, 'gpu save').call(gpu, {
+			rows: PASS_BLOCK_TOKENS.length,
+		})
+		const beforeOverwrite = await gpu.predict({
+			sequence: [...PASS_BLOCK_TOKENS, 2],
+			past: PASS_BLOCK_TOKENS.length,
+			check: () => undefined,
+		})
+		await gpu.predict({ sequence: SHIFTED, past: 0, check: () => undefined })
+		await requireValue(gpu.load, 'gpu load').call(gpu, { state: saved })
+		const afterLoad = await gpu.predict({
+			sequence: [...PASS_BLOCK_TOKENS, 2],
+			past: PASS_BLOCK_TOKENS.length,
+			check: () => undefined,
+		})
+		expect(matchesBits(afterLoad, beforeOverwrite)).toBe(true)
+
+		// GPU shift matches CPU KernelForward shift
+		await cpu.predict({ sequence: ROWS, past: 0, check: () => undefined })
+		await gpu.predict({ sequence: ROWS, past: 0, check: () => undefined })
+		await cpu.shift({ keep: 2, discard: 3, rows: ROWS.length })
+		await requireValue(gpu.shift, 'gpu shift').call(gpu, {
+			keep: 2,
+			discard: 3,
+			rows: ROWS.length,
+		})
+		const shiftedSeq = [...ROWS.slice(0, 2), ...ROWS.slice(5), 4]
+		const cpuShifted = await cpu.predict({
+			sequence: shiftedSeq,
+			past: shiftedSeq.length - 1,
+			check: () => undefined,
+		})
+		const gpuShifted = await gpu.predict({
+			sequence: shiftedSeq,
+			past: shiftedSeq.length - 1,
+			check: () => undefined,
+		})
+		expect(compareVectors(cpuShifted, gpuShifted).maxDiff).toBeLessThan(1e-3)
+
+		// GPU score & prefixes match CPU KernelForward
+		const cpuScore = await cpu.score({
+			sequence: PASS_BLOCK_TOKENS,
+			prompt: 2,
+			check: () => undefined,
+		})
+		const gpuScore = await requireValue(gpu.score, 'gpu score').call(gpu, {
+			sequence: PASS_BLOCK_TOKENS,
+			prompt: 2,
+			check: () => undefined,
+		})
+		expect(Math.abs(cpuScore.loss - gpuScore.loss)).toBeLessThan(1e-3)
+		expect(gpuScore.logprobs.length).toBe(cpuScore.logprobs.length)
+
+		const tokArr = Uint32Array.from(PASS_BLOCK_TOKENS)
+		const cpuPref = await cpu.prefixes({ tokens: tokArr, depth: 2, check: () => undefined })
+		const gpuPref = await requireValue(gpu.prefixes, 'gpu prefixes').call(gpu, {
+			tokens: tokArr,
+			depth: 2,
+			check: () => undefined,
+		})
+		expect(gpuPref.length).toBe(cpuPref.length)
+		expect(compareVectors(cpuPref, gpuPref).maxDiff).toBeLessThan(1e-3)
+
+		// GPU full-rank section patch matches CPU KernelForward
+		const { dimension } = cpuOpts.context.architecture
+		const patch = new Section({
+			digest: 'b'.repeat(64),
+			family: 'llama',
+			entries: [
+				{
+					name: 'blk.0.attn_norm.weight',
+					layer: 0,
+					target: 'attn_norm',
+					rows: 1,
+					columns: dimension,
+					values: Float32Array.from({ length: dimension }, (_, i) => 0.75 + (i % 5) * 0.1),
+				},
+			],
+		})
+		await cpu.section({ patch })
+		await requireValue(gpu.section, 'gpu section').call(gpu, { patch })
+		const cpuPatched = await cpu.predict({
+			sequence: PASS_BLOCK_TOKENS,
+			past: 0,
+			check: () => undefined,
+		})
+		const gpuPatched = await gpu.predict({
+			sequence: PASS_BLOCK_TOKENS,
+			past: 0,
+			check: () => undefined,
+		})
+		expect(compareVectors(cpuPatched, gpuPatched).maxDiff).toBeLessThan(1e-3)
 	})
 
 	it('refuses every command after destroy with DESTROYED, and a second destroy does nothing', async () => {

@@ -1,5 +1,5 @@
 import type { AdapterInterface } from '@src/core'
-import type { ForwardFault, ForwardRequest, ForwardValue, WorkerForward } from '../types.js'
+import type { ForwardFault, ForwardRequest, ForwardValue, ForwardWorkerState } from '../types.js'
 import type { MessagePort } from 'node:worker_threads'
 import { isRecord } from '@orkestrel/contract'
 import {
@@ -47,7 +47,7 @@ import { isForwardRequest, isForwardSetup } from '../validators.js'
  */
 export class ForwardWorker {
 	readonly #port: MessagePort
-	#started: Promise<WorkerForward | undefined> | undefined
+	#started: Promise<ForwardWorkerState | undefined> | undefined
 	#adapter: AdapterInterface | undefined
 	#destroyed = false
 
@@ -76,7 +76,7 @@ export class ForwardWorker {
 
 	// Starts the executor and the forward over the setup's context, and answers ready, or the reason
 	// it could not start after destroying the executor.
-	async #start(message: unknown): Promise<WorkerForward | undefined> {
+	async #start(message: unknown): Promise<ForwardWorkerState | undefined> {
 		if (!isForwardSetup(message)) {
 			this.#port.postMessage({
 				error:
@@ -122,7 +122,7 @@ export class ForwardWorker {
 	}
 
 	// Runs one request on the started forward and answers with its value or its fault.
-	async #serve(message: unknown, started: WorkerForward | undefined): Promise<void> {
+	async #serve(message: unknown, started: ForwardWorkerState | undefined): Promise<void> {
 		if (!isForwardRequest(message)) {
 			this.#refuse(
 				message,
@@ -153,7 +153,10 @@ export class ForwardWorker {
 	}
 
 	// Runs one request's command, each forward's check posting a block reply first.
-	async #run(request: ForwardRequest, started: WorkerForward): Promise<ForwardValue | undefined> {
+	async #run(
+		request: ForwardRequest,
+		started: ForwardWorkerState,
+	): Promise<ForwardValue | undefined> {
 		const { id } = request
 		const { forward, executor, stop } = started
 		switch (request.command) {

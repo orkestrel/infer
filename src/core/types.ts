@@ -9,6 +9,7 @@ import type {
 	ARCHITECTURE_FAMILIES,
 	CACHE_FORMATS,
 	DEVICE_REFUSALS,
+	DEVICE_TIERS,
 	GGUF_ENCODINGS,
 	GGUF_FORMATS,
 	LEARN_ERROR_CODES,
@@ -3188,6 +3189,108 @@ export interface ForwardInterface {
 }
 
 /**
+ * Describes one top-k token selection command sent to a forward seam that selects candidates on the
+ * device without reading back the whole vocabulary.
+ *
+ * @example
+ * ```ts
+ * const command: SelectCommand = { sequence: [1, 2, 3], past: 2, limit: 1, check: () => undefined }
+ * ```
+ */
+export interface SelectCommand extends PredictCommand {
+	/** Holds the number of top candidates to return (`1` to `PASS_SELECT_LIMIT`). */
+	readonly limit: number
+}
+
+/**
+ * Carries the top-k token ids and their logits returned by a device-side selection pass, ordered by
+ * descending logit and ascending token id on ties.
+ *
+ * @example
+ * ```ts
+ * const result: SelectResult = { ids: Uint32Array.of(7), logits: Float32Array.of(4.5) }
+ * ```
+ */
+export interface SelectResult {
+	/** Holds the selected token ids, ordered by descending logit and ascending id on ties. */
+	readonly ids: Uint32Array<ArrayBuffer>
+	/** Holds the logit of each selected token id, in the same order. */
+	readonly logits: Float32Array<ArrayBuffer>
+}
+
+/**
+ * Extends `ForwardInterface` with device-side top-k selection for greedy and bounded top-k decoding
+ * without reading back the full vocabulary.
+ *
+ * @example
+ * ```ts
+ * const selected = await forward.select({ sequence: tokens, past: 0, limit: 1, check: () => undefined })
+ * selected.ids[0] // highest-logit token id
+ * ```
+ */
+export interface SelectForwardInterface extends ForwardInterface {
+	/**
+	 * Runs a sequence from `past` onward and returns the top `command.limit` token ids and logits
+	 * selected on the device.
+	 *
+	 * @param command - The sequence, cached row count, candidate limit, and stop check
+	 * @returns The top candidate ids and logits, ordered by descending logit and ascending id on ties
+	 */
+	select(command: SelectCommand): Promise<SelectResult>
+}
+
+/**
+ * Names optional WebGPU shader features enabled when compiling WGSL pass programs.
+ *
+ * @example
+ * ```ts
+ * const features: ShaderFeatures = { subgroups: true, f16: true }
+ * ```
+ */
+export interface ShaderFeatures {
+	/** True when the device enables WGSL `subgroups` (`subgroupAdd` / `subgroupMax`). */
+	readonly subgroups: boolean
+	/** True when the device enables WGSL `shader-f16` (`f16` tile staging with `f32` accumulation). */
+	readonly f16: boolean
+}
+
+/**
+ * Locates one full-rank `Section` replacement tensor inside the graphics section device buffer.
+ *
+ * @example
+ * ```ts
+ * const entry: PassSectionEntry = { offset: 0, size: 1024, rows: 16, columns: 16 }
+ * ```
+ */
+export interface PassSectionEntry {
+	/** Holds the aligned byte offset of the replacement `F32` tensor in the section buffer. */
+	readonly offset: number
+	/** Holds the byte length of the replacement tensor. */
+	readonly size: number
+	/** Holds the row count (`1` for 1D gain, bias, or factor vectors). */
+	readonly rows: number
+	/** Holds the column count. */
+	readonly columns: number
+}
+
+/**
+ * Locates every full-rank `Section` replacement tensor packed into the graphics section device
+ * buffer, aligned to the device's storage buffer offset alignment.
+ *
+ * @example
+ * ```ts
+ * const layout = computePassSectionLayout(patch, 256)
+ * layout.length > 0 // true
+ * ```
+ */
+export interface PassSectionLayout {
+	/** Maps canonical keys (`<layer>:<target>` or `top:<target>`) to their aligned byte locations. */
+	readonly entries: ReadonlyMap<string, PassSectionEntry>
+	/** Holds the total byte length of the packed section buffer. */
+	readonly length: number
+}
+
+/**
  * Carries what every forward seam runs over: the context whose memory holds the base's weights,
  * and where they sit in it.
  *
@@ -3414,6 +3517,8 @@ export interface PassPlanInput {
 	readonly depth: number
 	/** Holds an optional active LoRA adapter whose pairs run in device buffer 2. */
 	readonly adapter?: AdapterInterface
+	/** Holds an optional active full-rank section patch whose replacement tensors run in a dedicated device buffer. */
+	readonly patch?: SectionInterface
 }
 
 /**
@@ -3482,19 +3587,31 @@ export interface DeviceLimits {
 }
 
 /**
- * Carries what a page read of its graphics adapter: who made it, whether it is a fallback adapter,
- * its limits, and its features.
- *
- * @remarks
- * `vendor` and `architecture` mirror `GPUAdapterInfo`'s members of those names, and `fallback` its
- * `isFallbackAdapter`: a fallback adapter runs WGSL on the CPU, so it proves correctness but not
- * speed. `limits` holds the adapter's limits. `features` mirrors the adapter's `features` and
- * `language` the `wgslLanguageFeatures` of `navigator.gpu`, each a list of names. The reading is
- * plain data, so the chooser reads it on every host.
+ * Classifies a WebGPU adapter's hardware tier, one of the `DEVICE_TIERS` members.
  *
  * @example
  * ```ts
- * const reading: DeviceReading = { vendor: 'nvidia', architecture: 'turing', fallback: false, limits, features: ['shader-f16'], language: [] }
+ * const tier: DeviceTier = 'discrete'
+ * ```
+ */
+export type DeviceTier = (typeof DEVICE_TIERS)[number]
+
+/**
+ * Carries what a page read of its graphics adapter: who made it, its hardware tier, whether it is a
+ * fallback adapter, its limits, and its features.
+ *
+ * @remarks
+ * `vendor` and `architecture` mirror `GPUAdapterInfo`'s members of those names, `tier` classifies
+ * the adapter from its metadata and fallback flag, and `fallback` mirrors `isFallbackAdapter`: a
+ * fallback adapter runs WGSL on the CPU, so it proves correctness but not speed. `limits` holds the
+ * adapter's limits. `features` mirrors the adapter's `features` and `language` the
+ * `wgslLanguageFeatures` of `navigator.gpu`, each a list of names, while `subgroups` and `f16`
+ * report whether optional `'subgroups'` and `'shader-f16'` acceleration features are advertised.
+ * The reading is plain data, so the chooser reads it on every host.
+ *
+ * @example
+ * ```ts
+ * const reading: DeviceReading = { vendor: 'nvidia', architecture: 'turing', tier: 'discrete', fallback: false, subgroups: true, f16: true, limits, features: ['shader-f16', 'subgroups'], language: [] }
  * ```
  */
 export interface DeviceReading {
@@ -3502,8 +3619,14 @@ export interface DeviceReading {
 	readonly vendor: string
 	/** Holds the adapter's architecture family. */
 	readonly architecture: string
+	/** Classifies the adapter's hardware tier. */
+	readonly tier: DeviceTier
 	/** True if the adapter is a fallback adapter; false otherwise. */
 	readonly fallback: boolean
+	/** True if the adapter advertises the optional `subgroups` feature; false otherwise. */
+	readonly subgroups: boolean
+	/** True if the adapter advertises the optional `shader-f16` feature; false otherwise. */
+	readonly f16: boolean
 	/** Holds the adapter's limits. */
 	readonly limits: DeviceLimits
 	/** Holds the names of the adapter's features. */
@@ -3551,8 +3674,9 @@ export interface DeviceChoiceInput {
 }
 
 /**
- * Carries the device chooser's verdict: every reason it refuses the graphics run, in
- * `DEVICE_REFUSALS` order.
+ * Carries the device chooser's verdict and adapter diagnostics: every reason it refuses the
+ * graphics run in `DEVICE_REFUSALS` order, together with the adapter's vendor, architecture, tier,
+ * and optional shader feature availability.
  *
  * @remarks
  * An empty `refusals` admits the run. What a refused page does next is the consumer's decision: it
@@ -3566,6 +3690,16 @@ export interface DeviceChoiceInput {
 export interface DeviceChoiceResult {
 	/** Holds each reason the chooser refuses the run, in `DEVICE_REFUSALS` order. */
 	readonly refusals: readonly DeviceRefusal[]
+	/** Holds the adapter's vendor, or an empty string when absent. */
+	readonly vendor: string
+	/** Holds the adapter's architecture family, or an empty string when absent. */
+	readonly architecture: string
+	/** Classifies the adapter's hardware tier (`'unknown'` when absent). */
+	readonly tier: DeviceTier
+	/** True if the adapter advertises the optional `subgroups` feature; false otherwise. */
+	readonly subgroups: boolean
+	/** True if the adapter advertises the optional `shader-f16` feature; false otherwise. */
+	readonly f16: boolean
 }
 
 /**
@@ -3792,6 +3926,8 @@ export interface SamplerOptions {
 export interface SamplerInterface {
 	/** Holds the seed of the draws. */
 	readonly seed: number
+	/** Holds the bounded top-k candidate count when device-side selection can run, or `undefined` when full logits are required. */
+	readonly limit?: number | undefined
 	/**
 	 * Draws one token id from next-token logits.
 	 *
@@ -3806,6 +3942,14 @@ export interface SamplerInterface {
 	 * ```
 	 */
 	sample(logits: Float32Array, tokens?: readonly number[]): number
+	/**
+	 * Draws one token id from pre-selected top-k candidates ordered by descending logit and ascending
+	 * token id on ties.
+	 *
+	 * @param candidates - The top-k token ids and logits returned by device-side selection
+	 * @returns The drawn token id
+	 */
+	select?(candidates: SelectResult): number
 }
 
 /**

@@ -1,6 +1,13 @@
 import type { RandomFunction } from '@orkestrel/contract'
-import type { MaskState, SamplerInterface, SamplerOptions, SchemaMaskInterface } from '../types.js'
+import type {
+	MaskState,
+	SamplerInterface,
+	SamplerOptions,
+	SchemaMaskInterface,
+	SelectResult,
+} from '../types.js'
 import { seededRandom } from '@orkestrel/contract'
+import { PASS_SELECT_LIMIT } from '../constants.js'
 import { LearnError } from '../errors.js'
 import {
 	checkSamplerOptions,
@@ -66,6 +73,48 @@ export class Sampler implements SamplerInterface {
 
 	get seed(): number {
 		return this.#seed
+	}
+
+	/**
+	 * Holds the bounded top-k candidate count (`1` for greedy or `topK <= PASS_SELECT_LIMIT`) when
+	 * device-side selection can run without full-vocabulary readback, or `undefined` when presence
+	 * penalty, schema masking, or wide/unbounded top-k sampling requires full logits.
+	 */
+	get limit(): number | undefined {
+		if (this.#presence !== 0 || this.#mask !== undefined) return undefined
+		if (this.#temperature === 0) return 1
+		if (this.#topK !== undefined && this.#topK <= PASS_SELECT_LIMIT) return this.#topK
+		return undefined
+	}
+
+	/**
+	 * Draws one token id from pre-selected top-k candidates ordered by descending logit and ascending
+	 * token id on ties, matching `sample(fullLogits)` identically when `limit` is defined.
+	 *
+	 * @param candidates - The top-k token ids and logits returned by device-side selection
+	 * @returns The drawn token id
+	 */
+	select(candidates: SelectResult): number {
+		const { ids, logits } = candidates
+		if (ids.length === 0 || ids.length !== logits.length) {
+			throw new LearnError('A sampler selects from at least one candidate pair.', {
+				code: 'ARGUMENT',
+				context: { ids: ids.length, logits: logits.length },
+			})
+		}
+		const fault = logits.findIndex(Number.isNaN)
+		if (fault !== -1) {
+			throw new LearnError(
+				`A sampler reads candidate logits without NaN; candidate ${fault} is NaN.`,
+				{ code: 'ARGUMENT', context: { index: fault } },
+			)
+		}
+		if (this.#temperature === 0) return ids[0] ?? 0
+		const order = Uint32Array.from({ length: ids.length }, (_, index) => index)
+		const kept = order.subarray(0, computeTopP(logits, order, this.#topP))
+		const picked =
+			kept[computeDraw(computeSoftmax(logits, kept, this.#temperature), this.#random())] ?? 0
+		return ids[picked] ?? 0
 	}
 
 	/**

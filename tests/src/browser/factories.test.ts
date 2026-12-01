@@ -4,10 +4,16 @@ import {
 	CACHE_STORES,
 	CachedSource,
 	createCachedSource,
+	createGraphicsBackward,
 	createGraphicsForward,
+	createGraphicsWorker,
 	createWebThreadHost,
+	createWorkerForward,
+	GraphicsBackward,
 	GraphicsForward,
+	GraphicsWorker,
 	WebThreadHost,
+	WorkerForward,
 } from '@src/browser'
 import { createBackbone, createSerialExecutor, digestBytes, HTTPSource } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
@@ -85,5 +91,37 @@ describe('browser factories', () => {
 		expect(fixture.recorder.count).toBe(Math.ceil(base.length / 256))
 		expect(second.digest).toBe(first.digest)
 		expect(first.digest).toBe(await digestBytes(base))
+	})
+
+	it('creates a GraphicsWorker host and a GraphicsBackward training engine', async () => {
+		const channel = new MessageChannel()
+		const host = createGraphicsWorker(channel.port1)
+		expect(host).toBeInstanceOf(GraphicsWorker)
+		channel.port1.close()
+		channel.port2.close()
+
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		await options.executor.destroy()
+		const backward = await createGraphicsBackward({
+			context: options.context,
+			weights: options.weights,
+		})
+		onTestFinished(() => backward.destroy())
+		expect(backward).toBeInstanceOf(GraphicsBackward)
+		await backward.configure({ mode: 'adapter', adapter: { rank: 2, alpha: 4 } })
+		const reading = await backward.accumulate({ tokens: Uint32Array.of(3, 0, 5, 2), prompt: 2 })
+		expect(reading.count).toBe(2)
+		expect(Number.isFinite(reading.loss)).toBe(true)
+	})
+
+	it('creates a WorkerForward off-main-thread WebGPU proxy', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		await options.executor.destroy()
+		const forward = await createWorkerForward(options)
+		onTestFinished(() => forward.destroy())
+		expect(forward).toBeInstanceOf(WorkerForward)
+		const logits = await forward.predict({ sequence: [3, 0, 5], past: 0, check: () => undefined })
+		expect(logits.length).toBe(options.context.architecture.vocabulary)
+		expect(logits.every(Number.isFinite)).toBe(true)
 	})
 })

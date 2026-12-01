@@ -11,10 +11,17 @@ import type {
 } from '@src/core'
 import type { QuantFormat } from '../../setup.js'
 import {
+	buildAdamWPasses,
 	buildConvolveArguments,
+	buildOuterPass,
+	buildPassSection,
 	buildRecurArguments,
 	buildRunCommands,
+	buildSelectPasses,
+	buildTransposePasses,
+	compilePassShader,
 	computeDecay,
+	computePassSectionLayout,
 	computeRowScale,
 	computeSigmoid,
 	computeSoftplus,
@@ -22,9 +29,12 @@ import {
 	convolveRows,
 	correctLine,
 	decayLine,
+	inferDeviceTier,
 	recurRows,
+	Section,
 	writeNormedRows,
 	writeUnitRows,
+	yieldFrame,
 	admitHeadRecord,
 	alignOffset,
 	buildLimitFault,
@@ -10527,23 +10537,38 @@ describe('chooseDevice', () => {
 	const reading: DeviceReading = {
 		vendor: 'maker',
 		architecture: 'family',
+		tier: 'unknown',
 		fallback: false,
+		subgroups: true,
+		f16: false,
 		limits: PASS_LIMITS,
-		features: [],
+		features: ['subgroups'],
 		language: [],
 	}
 	const { buffer, binding } = PASS_LIMITS
 
-	it('admits a run whose buffer and binding equal the limits, in a frozen result', () => {
+	it('admits a run whose buffer and binding equal the limits, in a frozen result with tier and shader flags', () => {
 		const result = chooseDevice({ reading, buffer, binding })
-		expect(result).toStrictEqual({ refusals: [] })
+		expect(result).toStrictEqual({
+			refusals: [],
+			vendor: 'maker',
+			architecture: 'family',
+			tier: 'unknown',
+			subgroups: true,
+			f16: false,
+		})
 		expect([Object.isFrozen(result), Object.isFrozen(result.refusals)]).toStrictEqual([true, true])
 	})
 
-	it('refuses a page with no reading as absent alone', () => {
-		expect(chooseDevice({ buffer: buffer + 1, binding: binding + 1 }).refusals).toStrictEqual([
-			'absent',
-		])
+	it('refuses a page with no reading as absent alone and reports empty diagnostics', () => {
+		expect(chooseDevice({ buffer: buffer + 1, binding: binding + 1 })).toStrictEqual({
+			refusals: ['absent'],
+			vendor: '',
+			architecture: '',
+			tier: 'unknown',
+			subgroups: false,
+			f16: false,
+		})
 	})
 
 	it('refuses a fallback adapter as fallback alone', () => {
@@ -10589,6 +10614,139 @@ describe('chooseDevice', () => {
 
 	it('admits a run of no bytes on a reading', () => {
 		expect(chooseDevice({ reading, buffer: 0, binding: 0 }).refusals).toStrictEqual([])
+	})
+})
+
+describe('inferDeviceTier & WGSL shader helpers', () => {
+	it('classifies discrete, integrated, software, and unknown WebGPU adapters accurately', () => {
+		expect(inferDeviceTier('nvidia', 'turing', false)).toBe('discrete')
+		expect(inferDeviceTier('amd', 'rdna-3', false)).toBe('discrete')
+		expect(inferDeviceTier('apple', 'common-3', false)).toBe('integrated')
+		expect(inferDeviceTier('intel', 'gen-12lp', false)).toBe('integrated')
+		expect(inferDeviceTier('google', 'swiftshader', false)).toBe('software')
+		expect(inferDeviceTier('nvidia', 'turing', true)).toBe('software')
+		expect(inferDeviceTier('custom', 'mystery', false)).toBe('unknown')
+	})
+
+	it('feature-gates subgroups and f16 cleanly in compilePassShader while keeping f32 accumulators', () => {
+		const plain = compilePassShader(PASS_SOURCES.normalize, 'main', {
+			subgroups: false,
+			f16: false,
+		})
+		expect(plain.includes('enable subgroups;')).toBe(false)
+		expect(plain.includes('subgroupAdd(')).toBe(false)
+
+		const sg = compilePassShader(PASS_SOURCES.normalize, 'main', {
+			subgroups: true,
+			f16: false,
+		})
+		expect(sg.startsWith('enable subgroups;')).toBe(true)
+		expect(sg.includes('subgroupAdd(')).toBe(true)
+	})
+
+	it('builds select, transpose, outer, adamw, and section pass helpers cleanly', async () => {
+		const state = { buffer: 0, offset: 0, size: 4096 }
+		const target = { buffer: 1, offset: 0, size: 4096 }
+		const selGreedy = buildSelectPasses(PASS_LIMITS, state, {
+			source: 0,
+			scratch: 128,
+			destination: 512,
+			length: 64,
+			limit: 1,
+		})
+		expect(selGreedy.map((p) => p.parameters[0])).toStrictEqual([0, 1])
+		const selTopK = buildSelectPasses(PASS_LIMITS, state, {
+			source: 0,
+			scratch: 128,
+			destination: 512,
+			length: 64,
+			limit: 8,
+		})
+		expect(selTopK.map((p) => p.parameters[0])).toStrictEqual([2, 3])
+		expect(() =>
+			buildSelectPasses(PASS_LIMITS, state, {
+				source: 0,
+				scratch: 128,
+				destination: 512,
+				length: 64,
+				limit: 65,
+			}),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+
+		const trSmall = buildTransposePasses(
+			PASS_LIMITS,
+			state,
+			{ offset: 0, format: 'F32', rows: 8 },
+			{
+				columns: 16,
+				count: 2,
+				source: { offset: 0, stride: 8 },
+				destination: { offset: 64, stride: 16 },
+				accumulate: false,
+			},
+		)
+		const trTiled = buildTransposePasses(
+			PASS_LIMITS,
+			state,
+			{ offset: 0, format: 'F32', rows: 8 },
+			{
+				columns: 16,
+				count: 4,
+				source: { offset: 0, stride: 8 },
+				destination: { offset: 64, stride: 16 },
+				accumulate: true,
+			},
+		)
+		expect(trSmall[0]?.program).toBe('transpose')
+		expect(trTiled[0]?.groups).toStrictEqual([1, 1, 1])
+
+		const outer = buildOuterPass(PASS_LIMITS, state, target, {
+			left: { offset: 0, stride: 8 },
+			right: { offset: 64, stride: 16 },
+			destination: 0,
+			rows: 8,
+			columns: 16,
+			count: 4,
+			scale: 0.5,
+			accumulate: true,
+		})
+		expect(outer.program).toBe('outer')
+
+		const adam = buildAdamWPasses(PASS_LIMITS, [state, target, state, target, state], {
+			total: 32,
+			update: {
+				step: 1,
+				rate: 1e-3,
+				decay: 1e-2,
+				first: 0.9,
+				second: 0.999,
+				epsilon: 1e-8,
+				clip: 1,
+			},
+			gradScale: 1,
+			slices: [{ offset: 0, length: 32, localStep: 1 }],
+		})
+		expect(adam.map((p) => p.parameters[0])).toStrictEqual([0, 1, 2])
+
+		const patch = new Section({
+			digest: 'a'.repeat(64),
+			family: 'llama',
+			entries: [
+				{
+					name: 'blk.0.attn_norm.weight',
+					layer: 0,
+					target: 'attn_norm',
+					rows: 1,
+					columns: 4,
+					values: Float32Array.of(1, 2, 3, 4),
+				},
+			],
+		})
+		const secLayout = computePassSectionLayout(patch, 256)
+		const secBytes = buildPassSection(patch, PASS_LIMITS)
+		expect(secBytes.byteLength).toBe(secLayout.length)
+		expect(Array.from(new Float32Array(secBytes.buffer, 0, 4))).toStrictEqual([1, 2, 3, 4])
+		await expect(yieldFrame()).resolves.toBeUndefined()
 	})
 })
 

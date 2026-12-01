@@ -174,6 +174,7 @@ import {
 	KernelForward,
 	attendRows,
 	buildAddPass,
+	buildAdamWPasses,
 	buildAttendPass,
 	buildConvolvePass,
 	buildCopyPass,
@@ -182,12 +183,15 @@ import {
 	buildGatePass,
 	buildMultiplyPasses,
 	buildNormalizePass,
+	buildOuterPass,
 	buildPassWeights,
 	buildPoolPass,
 	buildRecurPass,
 	buildRotatePass,
 	buildScalePass,
+	buildSelectPasses,
 	buildSigmoidPass,
+	buildTransposePasses,
 	buildUnitPass,
 	computeDecay,
 	computeRotaryImage,
@@ -199,10 +203,11 @@ import {
 	computeSigmoid,
 	convolveRows,
 	gateRows,
-	PASS_DECODE,
+	PASS_GEMM_MIN,
 	planPasses,
 	recurRows,
 	repackQ8_0Run,
+	stepAdamW,
 	writeNormedRows,
 	writeUnitRows,
 	buildVisionAttendArguments,
@@ -12214,7 +12219,7 @@ export function computeNormRelative(width: number): number {
  * @returns The path's length
  */
 export function computeMultiplyDepth(format: WeightFormat, columns: number, count: number): number {
-	if (count >= PASS_DECODE) return Math.ceil(columns / 32) + 31
+	if (count >= PASS_GEMM_MIN) return Math.ceil(columns / 32) + 31
 	return format === 'Q8_0' ? Math.ceil(columns / 512) + 17 : Math.ceil(columns / 32) + 10
 }
 
@@ -13353,6 +13358,253 @@ export function buildLoraCase(limits: DeviceLimits): PassCase {
 }
 
 /**
+ * Builds the `select` kernel case: runs two-pass GPU top-k selection over 128 logits with an
+ * intentional tie, verifying exact sorted candidate values and lowest-token-id tie order.
+ *
+ * @param limits - The device's limits
+ * @returns The case
+ */
+export function buildSelectCase(limits: DeviceLimits): PassCase {
+	const length = 128
+	const limit = 4
+	const scratch = length
+	const destination = length + 512
+	const logits = drawPassValues(length, PASS_SEED + 31, -3, 2)
+	logits[17] = 5
+	logits[42] = 5
+	logits[5] = 4.5
+	logits[99] = 4.25
+	const state = new Float32Array(destination + 2 * limit)
+	state.set(logits, 0)
+	const expectedIds = Uint32Array.of(17, 42, 5, 99)
+	const expectedVals = Float32Array.of(5, 5, 4.5, 4.25)
+	const refWords = new Uint32Array(2 * limit)
+	const valWords = new Uint32Array(expectedVals.buffer)
+	for (let i = 0; i < limit; i += 1) {
+		refWords[2 * i] = expectedIds[i] ?? 0
+		refWords[2 * i + 1] = valWords[i] ?? 0
+	}
+	const refFloats = new Float32Array(refWords.buffer)
+	return {
+		name: 'select',
+		buffers: [new Uint8Array(state.buffer), new Uint8Array(4)],
+		steps: [
+			{
+				writes: [],
+				passes: buildSelectPasses(limits, bindPassState(state), {
+					source: 0,
+					scratch,
+					destination,
+					length,
+					limit,
+				}),
+			},
+		],
+		output: [destination, 2 * limit],
+		reference: Float64Array.from(refFloats),
+		bounds: new Float64Array(2 * limit).fill(PASS_FLUSH),
+		width: 2,
+	}
+}
+
+/**
+ * Builds a `transpose` (`dX += dY @ W`) kernel case for one weight format and row count (`count < 4`
+ * exercises `decode`; `count >= 4` exercises 2D `32x32` `tile32`).
+ *
+ * @param format - The weight format
+ * @param count - The token row count
+ * @param limits - The device's limits
+ * @returns The case
+ */
+export function buildTransposeCase(
+	format: WeightFormat,
+	count: number,
+	limits: DeviceLimits,
+): PassCase {
+	const rows = 20
+	const columns = 256
+	const raw = buildPassMatrix(format, rows, columns, PASS_SEED + 32)
+	const decoded = widenTensor(raw, format)
+	const weights = format === 'Q8_0' ? repackQ8_0Run(raw) : padPassBytes(raw)
+	const dy = drawPassValues(count * rows, PASS_SEED + 33, -1, 1)
+	const state = new Float32Array(count * rows + count * columns)
+	state.set(dy, 0)
+	const reference = new Float64Array(count * columns)
+	const magnitudes = new Float64Array(count * columns)
+	for (let t = 0; t < count; t += 1) {
+		for (let c = 0; c < columns; c += 1) {
+			let sum = 0
+			let mag = 0
+			for (let r = 0; r < rows; r += 1) {
+				const term = (dy[t * rows + r] ?? 0) * (decoded[r * columns + c] ?? 0)
+				sum += term
+				mag += Math.abs(term)
+			}
+			reference[t * columns + c] = sum
+			magnitudes[t * columns + c] = mag
+		}
+	}
+	const gamma = computePassGamma(rows + 8)
+	return {
+		name: `transpose ${format} ${count}`,
+		buffers: [new Uint8Array(state.buffer), weights],
+		steps: [
+			{
+				writes: [],
+				passes: buildTransposePasses(
+					limits,
+					bindPassState(state),
+					{ offset: 0, format, rows },
+					{
+						columns,
+						count,
+						source: { offset: 0, stride: rows },
+						destination: { offset: count * rows, stride: columns },
+						accumulate: false,
+					},
+				),
+			},
+		],
+		output: [count * rows, count * columns],
+		reference,
+		bounds: Float64Array.from(magnitudes, (mag) => gamma * (mag + 1) + PASS_FLUSH),
+		width: columns,
+	}
+}
+
+/**
+ * Builds the `outer` (`target += scale * left^T @ right`) 2D `32x32` tiled gradient kernel case.
+ *
+ * @param limits - The device's limits
+ * @returns The case
+ */
+export function buildOuterCase(limits: DeviceLimits): PassCase {
+	const [rows, columns, count, scale] = [12, 16, 6, 0.5]
+	const initTarget = drawPassValues(rows * columns, PASS_SEED + 34, -1, 1)
+	const left = drawPassValues(count * rows, PASS_SEED + 35, -1, 1)
+	const right = drawPassValues(count * columns, PASS_SEED + 36, -1, 1)
+	const packedState = Float32Array.from([...left, ...right])
+	const reference = new Float64Array(rows * columns)
+	const magnitudes = new Float64Array(rows * columns)
+	for (let r = 0; r < rows; r += 1) {
+		for (let c = 0; c < columns; c += 1) {
+			let sum = 0
+			let mag = Math.abs(initTarget[r * columns + c] ?? 0)
+			for (let t = 0; t < count; t += 1) {
+				const term = (left[t * rows + r] ?? 0) * (right[t * columns + c] ?? 0)
+				sum += term
+				mag += Math.abs(term) * scale
+			}
+			reference[r * columns + c] = (initTarget[r * columns + c] ?? 0) + scale * sum
+			magnitudes[r * columns + c] = mag
+		}
+	}
+	const gamma = computePassGamma(count + 8)
+	return {
+		name: 'outer',
+		buffers: [new Uint8Array(initTarget.buffer), new Uint8Array(packedState.buffer)],
+		steps: [
+			{
+				writes: [],
+				passes: [
+					buildOuterPass(
+						limits,
+						{ buffer: 1, offset: 0, size: packedState.byteLength },
+						{ buffer: 0, offset: 0, size: initTarget.byteLength },
+						{
+							left: { offset: 0, stride: rows },
+							right: { offset: count * rows, stride: columns },
+							destination: 0,
+							rows,
+							columns,
+							count,
+							scale,
+							accumulate: true,
+						},
+					),
+				],
+			},
+		],
+		output: [0, rows * columns],
+		reference,
+		bounds: Float64Array.from(magnitudes, (mag) => gamma * (mag + 1) + PASS_FLUSH),
+		width: columns,
+	}
+}
+
+/**
+ * Builds the `adamw` on-device global-L2-norm-clipped decoupled AdamW kernel case against CPU
+ * `stepAdamW`.
+ *
+ * @param limits - The device's limits
+ * @returns The case
+ */
+export function buildAdamWCase(limits: DeviceLimits): PassCase {
+	const total = 40
+	const params = drawPassValues(total, PASS_SEED + 37, -1, 1)
+	const grads = drawPassValues(total, PASS_SEED + 38, -2, 2)
+	const firsts = drawPassValues(total, PASS_SEED + 39, -0.5, 0.5)
+	const seconds = drawPassValues(total, PASS_SEED + 40, 0.01, 0.5)
+	const scalars = new Float32Array(260)
+	const update = {
+		step: 3,
+		rate: 1e-2,
+		decay: 1e-2,
+		first: 0.9,
+		second: 0.999,
+		epsilon: 1e-8,
+		clip: 0.5,
+	}
+	const refParams = params.slice()
+	const refFirst = firsts.slice()
+	const refSecond = seconds.slice()
+	let normSq = 0
+	for (let i = 0; i < total; i += 1) {
+		const g = grads[i] ?? 0
+		normSq += g * g
+	}
+	const norm = Math.sqrt(normSq)
+	const clipScale = norm > update.clip ? update.clip / (norm + 1e-12) : 1
+	stepAdamW(refParams, grads, refFirst, refSecond, update, 1, clipScale, update.step)
+	const reference = Float64Array.from(refParams)
+	return {
+		name: 'adamw',
+		buffers: [
+			new Uint8Array(params.buffer),
+			new Uint8Array(grads.buffer),
+			new Uint8Array(firsts.buffer),
+			new Uint8Array(seconds.buffer),
+			new Uint8Array(scalars.buffer),
+		],
+		steps: [
+			{
+				writes: [],
+				passes: buildAdamWPasses(
+					limits,
+					[
+						{ buffer: 0, offset: 0, size: params.byteLength },
+						{ buffer: 1, offset: 0, size: grads.byteLength },
+						{ buffer: 2, offset: 0, size: firsts.byteLength },
+						{ buffer: 3, offset: 0, size: seconds.byteLength },
+						{ buffer: 4, offset: 0, size: scalars.byteLength },
+					],
+					{
+						total,
+						update,
+						gradScale: 1,
+						slices: [{ offset: 0, length: total, localStep: update.step }],
+					},
+				),
+			},
+		],
+		output: [0, total],
+		reference,
+		bounds: Float64Array.from(reference, (val) => 1e-5 * (Math.abs(val) + 1)),
+		width: total,
+	}
+}
+
+/**
  * Lists every kernel case of the pass programs, each alone on hand tensors, by name, with the
  * builder that reads the device's limits.
  */
@@ -13364,6 +13616,8 @@ export const PASS_KERNEL_CASES: ReadonlyArray<
 			[`embed ${format}`, (limits) => buildEmbedCase(format, limits)],
 			[`multiply ${format} 3`, (limits) => buildMultiplyCase(format, 3, limits)],
 			[`multiply ${format} 9`, (limits) => buildMultiplyCase(format, 9, limits)],
+			[`transpose ${format} 3`, (limits) => buildTransposeCase(format, 3, limits)],
+			[`transpose ${format} 6`, (limits) => buildTransposeCase(format, 6, limits)],
 		],
 	),
 	['normalize rows', buildNormalizeCase],
@@ -13385,6 +13639,9 @@ export const PASS_KERNEL_CASES: ReadonlyArray<
 	['recur cold', (limits) => buildRecurCase(true, limits)],
 	['pool', buildPoolCase],
 	['lora', buildLoraCase],
+	['select', buildSelectCase],
+	['outer', buildOuterCase],
+	['adamw', buildAdamWCase],
 ])
 
 /**

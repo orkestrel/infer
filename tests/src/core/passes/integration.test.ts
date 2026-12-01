@@ -251,10 +251,10 @@ describe('computeRotaryImage', () => {
 })
 
 describe('resolvePassShader', () => {
-	it('picks the decode entry below 8 activation rows and the tile entry from 8', () => {
+	it('picks the decode entry below 4 activation rows and the tile32 entry from 4', () => {
 		const pass = { program: 'multiply', format: 'Q8_0', bindings: [], groups: [1, 1, 1] } as const
-		expect(resolvePassShader({ ...pass, parameters: [0, 0, 1, 32, 0, 0, 1, 7] })[1]).toBe('decode')
-		expect(resolvePassShader({ ...pass, parameters: [0, 0, 1, 32, 0, 0, 1, 8] })[1]).toBe('tile')
+		expect(resolvePassShader({ ...pass, parameters: [0, 0, 1, 32, 0, 0, 1, 3] })[1]).toBe('decode')
+		expect(resolvePassShader({ ...pass, parameters: [0, 0, 1, 32, 0, 0, 1, 4] })[1]).toBe('tile32')
 	})
 
 	it('resolves every program to a source declaring its entry, and refuses a format-less multiply with ARGUMENT', () => {

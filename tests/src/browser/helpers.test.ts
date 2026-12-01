@@ -4,6 +4,7 @@ import { PASS_SOURCES, THREAD_STATUS_SLOTS } from '@src/core'
 import {
 	buildPassUniforms,
 	buildPieceRange,
+	collectGraphicsBuffers,
 	computeCachedSpans,
 	createPassBuffer,
 	createPassPipeline,
@@ -13,6 +14,8 @@ import {
 	PASS_USAGE,
 	readDevice,
 	readDeviceLimits,
+	readShaderFeatures,
+	resolveRequiredFeatures,
 	resolveRequiredLimits,
 	watchThreadWorker,
 } from '@src/browser'
@@ -132,7 +135,10 @@ describe('readDevice', () => {
 		expect(reading).toStrictEqual({
 			vendor: 'maker',
 			architecture: 'family',
+			tier: 'software',
 			fallback: true,
+			subgroups: false,
+			f16: true,
 			limits: {
 				buffer: 1,
 				binding: 2,
@@ -146,6 +152,34 @@ describe('readDevice', () => {
 			language: Array.from(navigator.gpu.wgslLanguageFeatures).toSorted(),
 		})
 		expect(Array.from(features)).toStrictEqual(['timestamp-query', 'shader-f16'])
+	})
+
+	it('resolves optional shader features and collects transferable worker buffers without duplicates', async () => {
+		const adapter = requireValue(await navigator.gpu.requestAdapter(), 'a WebGPU adapter')
+		const requested = resolveRequiredFeatures(adapter)
+		expect(requested.every((feat) => adapter.features.has(feat))).toBe(true)
+		expect(resolveRequiredFeatures(adapter, { subgroups: false, f16: false })).toStrictEqual([])
+
+		const device = await adapter.requestDevice({
+			...(requested.length === 0 ? {} : { requiredFeatures: [...requested] }),
+		})
+		onTestFinished(() => device.destroy())
+		const strictFlags = readShaderFeatures(device, true)
+		expect(strictFlags.f16).toBe(false)
+		expect(strictFlags.subgroups).toBe(device.features.has('subgroups'))
+		const disabledFlags = readShaderFeatures(device, false, { subgroups: false, f16: false })
+		expect(disabledFlags).toStrictEqual({ subgroups: false, f16: false })
+
+		const sharedBuf = new ArrayBuffer(16)
+		const first = new Float32Array(sharedBuf, 0, 2)
+		const second = new Float32Array(sharedBuf, 8, 2)
+		expect(
+			collectGraphicsBuffers({
+				rows: 1,
+				keys: [first],
+				values: [second],
+			}),
+		).toStrictEqual([sharedBuf])
 	})
 })
 

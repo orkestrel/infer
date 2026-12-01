@@ -6,6 +6,7 @@ import type {
 	AdapterTarget,
 	CacheState,
 	DeltaState,
+	ForwardInterface,
 	ForwardResult,
 	OptimizerStep,
 	ParameterState,
@@ -18,6 +19,8 @@ import type {
 	SectionFormat,
 	SectionOptions,
 	SectionTarget,
+	SelectForwardInterface,
+	SelectResult,
 	StepReading,
 	ThreadProgram,
 	TokenSpan,
@@ -33,6 +36,7 @@ import {
 	isBoolean,
 	isFiniteNumber,
 	isFloat32Array,
+	isFunction,
 	isInteger,
 	isNonEmptyString,
 	isNonNegativeInteger,
@@ -862,4 +866,61 @@ export function isMaskState(value: unknown): value is MaskState {
 			),
 		})(value),
 	)
+}
+
+/**
+ * Checks whether a value is a `Uint32Array` backed by an ordinary `ArrayBuffer`, never a shared
+ * buffer.
+ *
+ * @param value - The value to inspect
+ * @returns True if `value` is a `Uint32Array` backed by an `ArrayBuffer`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isUnsharedUint32Array(Uint32Array.of(1, 2)) // true
+ * ```
+ */
+export function isUnsharedUint32Array(value: unknown): value is Uint32Array<ArrayBuffer> {
+	return isUint32Array(value) && isArrayBuffer(value.buffer)
+}
+
+/**
+ * Checks whether a value is a `SelectResult` carrying equal-length unshared `ids` and `logits`
+ * typed arrays.
+ *
+ * @param value - The value to inspect
+ * @returns True if `value` is a valid `SelectResult`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isSelectResult({ ids: Uint32Array.of(1), logits: Float32Array.of(2) }) // true
+ * ```
+ */
+export function isSelectResult(value: unknown): value is SelectResult {
+	return holds(() => {
+		if (
+			!recordOf({
+				ids: isUnsharedUint32Array,
+				logits: isUnsharedFloat32Array,
+			})(value)
+		) {
+			return false
+		}
+		return value.ids.length > 0 && value.ids.length === value.logits.length
+	})
+}
+
+/**
+ * Checks whether a forward seam exposes a `select` method for device-side top-k selection.
+ *
+ * @param forward - The forward seam to inspect
+ * @returns True if `forward` implements `SelectForwardInterface`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isSelectForward(forward) // true on GraphicsForward and WorkerForward
+ * ```
+ */
+export function isSelectForward(forward: ForwardInterface): forward is SelectForwardInterface {
+	return 'select' in forward && isFunction(forward.select)
 }

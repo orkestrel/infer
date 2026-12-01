@@ -94,12 +94,15 @@ import type {
 	DeviceChoiceResult,
 	DeviceLimits,
 	DeviceRefusal,
+	DeviceTier,
 	PassAdapterLayout,
 	PassAdapterPair,
 	PassBinding,
 	PassDispatch,
 	PassPlan,
 	PassPlanInput,
+	PassSectionEntry,
+	PassSectionLayout,
 	RecurCommand,
 	SafetensorsTensor,
 	SamplerOptions,
@@ -108,6 +111,7 @@ import type {
 	SectionInterface,
 	SectionOptions,
 	SectionTarget,
+	ShaderFeatures,
 	SHA256State,
 	ThreadMessage,
 	ThreadSetup,
@@ -250,12 +254,17 @@ import {
 	LITTLE_ENDIAN,
 	MEMORY_ALIGNMENT,
 	MULTIPLY_LOCALS,
+	MULTIPLY_PARTS,
 	MULTIPLY_SOURCES,
 	EMBED_SOURCES,
 	PASS_DECODE,
+	PASS_FRAGMENTS,
+	PASS_GEMM_MIN,
+	PASS_GEMM_TILE,
+	PASS_SELECT_LIMIT,
 	PASS_SOURCES,
-	PASS_TILE,
 	PASS_WORKGROUP,
+	TRANSPOSE_SOURCES,
 	SAMPLER_SELECTION_LIMIT,
 	SECTION_FORMATS,
 	SECTION_KEYS,
@@ -17041,6 +17050,26 @@ export async function yieldTurn(): Promise<void> {
 }
 
 /**
+ * Yields cooperatively to the host event loop using Prioritized Task Scheduling (`scheduler.yield`)
+ * when available, falling back to `setTimeout(..., 0)` so main-thread slices stay under one frame.
+ *
+ * @example
+ * ```ts
+ * await yieldFrame()
+ * ```
+ */
+export async function yieldFrame(): Promise<void> {
+	const host: unknown = globalThis
+	if (isRecord(host) && isRecord(host['scheduler']) && isFunction(host['scheduler']['yield'])) {
+		await host['scheduler']['yield']()
+		return
+	}
+	await new Promise<void>((resolve) => {
+		setTimeout(resolve, 0)
+	})
+}
+
+/**
  * Renders a judge question's canonical content: the text whose digest is its signature.
  *
  * @remarks
@@ -21353,6 +21382,7 @@ export function buildMatrixParts(
 	run: MatrixLayout,
 	columns: number,
 	first = 0,
+	buffer = 1,
 ): ReadonlyArray<
 	readonly [
 		first: number,
@@ -21370,7 +21400,7 @@ export function buildMatrixParts(
 	const fits = pitches.map((pitch, index) =>
 		Math.floor((room - (((starts[index] ?? 0) + first * pitch) % limits.alignment)) / pitch),
 	)
-	const rows = Math.min(run.rows - first, PASS_TILE * limits.groups, ...fits)
+	const rows = Math.min(run.rows - first, PASS_GEMM_TILE * limits.groups, ...fits)
 	if (rows < 1) {
 		throw new LearnError(
 			`A binding of ${limits.binding} bytes holds no row of a ${run.format} matrix ${columns} wide.`,
@@ -21379,11 +21409,11 @@ export function buildMatrixParts(
 	}
 	const windows = pitches.map((pitch, index) => {
 		const start = (starts[index] ?? 0) + first * pitch
-		return buildPassBinding(1, start, start + rows * pitch, limits)
+		return buildPassBinding(buffer, start, start + rows * pitch, limits)
 	})
 	return [
 		[first, rows, windows.map(([binding]) => binding), windows.map(([, offset]) => offset)],
-		...buildMatrixParts(limits, run, columns, first + rows),
+		...buildMatrixParts(limits, run, columns, first + rows, buffer),
 	]
 }
 
@@ -21418,10 +21448,11 @@ export function buildEmbedPasses(
 		readonly ids: number
 		readonly destination: number
 		readonly count: number
+		readonly buffer?: number
 	},
 ): readonly PassDispatch[] {
-	const { columns, ids, destination, count } = options
-	return buildMatrixParts(limits, embedding, columns).map(
+	const { columns, ids, destination, count, buffer = 1 } = options
+	return buildMatrixParts(limits, embedding, columns, 0, buffer).map(
 		([first, rows, bindings, offsets]): PassDispatch => ({
 			program: 'embed',
 			format: embedding.format,
@@ -21466,23 +21497,24 @@ export function buildMultiplyPasses(
 		readonly count: number
 		readonly source: number
 		readonly destination: { readonly offset: number; readonly stride: number }
+		readonly buffer?: number
 	},
 ): readonly PassDispatch[] {
-	const { columns, count, source, destination } = options
-	const tiled = count >= PASS_DECODE
-	if (tiled && Math.ceil(count / PASS_TILE) > limits.groups) {
+	const { columns, count, source, destination, buffer = 1 } = options
+	const tiled = count >= PASS_GEMM_MIN
+	if (tiled && Math.ceil(count / PASS_GEMM_TILE) > limits.groups) {
 		throw new LearnError(
 			`A multiply of ${count} activation rows passes the device's ${limits.groups} workgroups on an axis.`,
 			{ code: 'DEVICE', context: { count, groups: limits.groups } },
 		)
 	}
-	return buildMatrixParts(limits, run, columns).map(
+	return buildMatrixParts(limits, run, columns, 0, buffer).map(
 		([first, rows, bindings, offsets]): PassDispatch => ({
 			program: 'multiply',
 			format: run.format,
 			bindings: [state, ...bindings],
 			groups: tiled
-				? [Math.ceil(rows / PASS_TILE), Math.ceil(count / PASS_TILE), 1]
+				? [Math.ceil(rows / PASS_GEMM_TILE), Math.ceil(count / PASS_GEMM_TILE), 1]
 				: computePassGroups(Math.ceil(rows / PASS_DECODE), limits),
 			parameters: [
 				offsets[0] ?? 0,
@@ -21536,10 +21568,11 @@ export function buildNormalizePass(
 			readonly stride: number
 			readonly pitch: number
 		}
+		readonly buffer?: number
 	},
 ): PassDispatch {
-	const { width, epsilon, count, heads, source, destination } = options
-	const [binding, offset] = buildPassBinding(1, gain, gain + 4 * width, limits)
+	const { width, epsilon, count, heads, source, destination, buffer = 1 } = options
+	const [binding, offset] = buildPassBinding(buffer, gain, gain + 4 * width, limits)
 	return {
 		program: 'normalize',
 		bindings: [state, binding],
@@ -21686,15 +21719,42 @@ export function buildRotatePass(
 		readonly interleaved: boolean
 		readonly past: number
 		readonly count: number
+		readonly mode?: 'forward' | 'inverse' | 'shift'
+		readonly buffer?: number
 	},
 ): PassDispatch {
-	const { base, stride, heads, pitch, pairs, interleaved, past, count } = options
-	const [binding, offset] = buildPassBinding(1, table, table + 8 * pairs * (past + count), limits)
+	const {
+		base,
+		stride,
+		heads,
+		pitch,
+		pairs,
+		interleaved,
+		past,
+		count,
+		mode = 'forward',
+		buffer = 1,
+	} = options
+	const tableEnd =
+		mode === 'shift' ? table + 8 * pairs * (past + 1) : table + 8 * pairs * (past + count)
+	const [binding, offset] = buildPassBinding(buffer, table, tableEnd, limits)
+	const modeCode = mode === 'inverse' ? 1 : mode === 'shift' ? 2 : 0
 	return {
 		program: 'rotate',
 		bindings: [state, binding],
 		groups: computePassGroups(Math.ceil((count * heads * pairs) / PASS_WORKGROUP), limits),
-		parameters: [base, stride, heads, pitch, pairs, interleaved ? 1 : 0, past, count, offset / 4],
+		parameters: [
+			base,
+			stride,
+			heads,
+			pitch,
+			pairs,
+			interleaved ? 1 : 0,
+			past,
+			count,
+			offset / 4,
+			...(modeCode === 0 ? [] : [modeCode]),
+		],
 	}
 }
 
@@ -21939,10 +21999,11 @@ export function buildConvolvePass(
 		readonly count: number
 		readonly channels: number
 		readonly cold: boolean
+		readonly buffer?: number
 	},
 ): PassDispatch {
-	const { rows, stride, window, count, channels, cold } = options
-	const [binding, offset] = buildPassBinding(1, taps, taps + 16 * channels, limits)
+	const { rows, stride, window, count, channels, cold, buffer = 1 } = options
+	const [binding, offset] = buildPassBinding(buffer, taps, taps + 16 * channels, limits)
 	return {
 		program: 'convolve',
 		bindings: [state, binding],
@@ -21975,7 +22036,12 @@ export function buildConvolvePass(
 export function buildDecayPass(
 	limits: DeviceLimits,
 	state: PassBinding,
-	weights: { readonly bias: number; readonly factor: number },
+	weights: {
+		readonly bias: number
+		readonly factor: number
+		readonly biasBuffer?: number
+		readonly factorBuffer?: number
+	},
 	options: {
 		readonly base: number
 		readonly stride: number
@@ -21984,8 +22050,18 @@ export function buildDecayPass(
 	},
 ): PassDispatch {
 	const { base, stride, width, count } = options
-	const [biases, bias] = buildPassBinding(1, weights.bias, weights.bias + 4 * width, limits)
-	const [factors, factor] = buildPassBinding(1, weights.factor, weights.factor + 4 * width, limits)
+	const [biases, bias] = buildPassBinding(
+		weights.biasBuffer ?? 1,
+		weights.bias,
+		weights.bias + 4 * width,
+		limits,
+	)
+	const [factors, factor] = buildPassBinding(
+		weights.factorBuffer ?? 1,
+		weights.factor,
+		weights.factor + 4 * width,
+		limits,
+	)
 	return {
 		program: 'decay',
 		bindings: [state, biases, factors],
@@ -22086,10 +22162,11 @@ export function buildPoolPass(
 		readonly width: number
 		readonly epsilon: number
 		readonly destination: number
+		readonly buffer?: number
 	},
 ): PassDispatch {
-	const { source, count, width, epsilon, destination } = options
-	const [binding, offset] = buildPassBinding(1, gain, gain + 4 * width, limits)
+	const { source, count, width, epsilon, destination, buffer = 1 } = options
+	const [binding, offset] = buildPassBinding(buffer, gain, gain + 4 * width, limits)
 	return {
 		program: 'pool',
 		bindings: [state, binding],
@@ -22403,17 +22480,446 @@ export function buildLoraPasses(
 }
 
 /**
- * Picks the WGSL source and the entry point that run a pass.
+ * Computes aligned byte offsets for every replacement tensor in a full-rank `SectionInterface`
+ * packed into a dedicated GPU section buffer.
+ *
+ * @param patch - The full-rank section patch to lay out
+ * @param alignment - The device's storage buffer offset alignment in bytes
+ * @returns The frozen section buffer layout
+ *
+ * @example
+ * ```ts
+ * computePassSectionLayout(patch, 256).length > 0 // true
+ * ```
+ */
+export function computePassSectionLayout(
+	patch: SectionInterface,
+	alignment: number,
+): PassSectionLayout {
+	const entries = new Map<string, PassSectionEntry>()
+	let cursor = 0
+	for (let index = 0; index < patch.entries.length; index += 1) {
+		const entry = patch.entries[index]
+		if (entry === undefined) continue
+		const key = entry.layer === undefined ? `top:${entry.target}` : `${entry.layer}:${entry.target}`
+		const size = entry.values.byteLength
+		entries.set(
+			key,
+			Object.freeze({
+				offset: cursor,
+				size,
+				rows: entry.rows,
+				columns: entry.columns,
+			}),
+		)
+		cursor += alignOffset(Math.max(16, size), alignment)
+	}
+	return Object.freeze({
+		entries,
+		length: Math.max(16, cursor),
+	})
+}
+
+/**
+ * Packs every replacement `F32` tensor of a full-rank `SectionInterface` into a byte array matching
+ * `computePassSectionLayout`.
+ *
+ * @param patch - The full-rank section patch to pack
+ * @param limits - The device's limits whose `alignment` aligns each tensor
+ * @returns Packed section weight bytes ready for `queue.writeBuffer`
+ *
+ * @example
+ * ```ts
+ * buildPassSection(patch, limits).length === computePassSectionLayout(patch, limits.alignment).length // true
+ * ```
+ */
+export function buildPassSection(
+	patch: SectionInterface,
+	limits: DeviceLimits,
+): Uint8Array<ArrayBuffer> {
+	const layout = computePassSectionLayout(patch, limits.alignment)
+	const bytes = new Uint8Array(layout.length)
+	for (const entry of patch.entries) {
+		const key = entry.layer === undefined ? `top:${entry.target}` : `${entry.layer}:${entry.target}`
+		const placed = layout.entries.get(key)
+		if (placed === undefined) continue
+		bytes.set(
+			new Uint8Array(entry.values.buffer, entry.values.byteOffset, entry.values.byteLength),
+			placed.offset,
+		)
+	}
+	return bytes
+}
+
+/**
+ * Builds the two-pass GPU `select` dispatches for greedy argmax (`limit = 1`, `8` B readback) or
+ * bounded top-k selection (`limit <= 64`, `<= 512` B readback) with exact lowest-token-id tie order.
+ *
+ * @param limits - The device's limits
+ * @param state - The state's binding (buffer 0)
+ * @param options - Source logits element offset, scratch offset, destination offset, vocabulary
+ * length, and top-k candidate limit (`1` to `PASS_SELECT_LIMIT`)
+ * @returns Two `select` passes in dispatch order
+ *
+ * @example
+ * ```ts
+ * buildSelectPasses(limits, state, { source: 0, scratch: 1024, destination: 2048, length: 256, limit: 1 }).length // 2
+ * ```
+ */
+export function buildSelectPasses(
+	limits: DeviceLimits,
+	state: PassBinding,
+	options: {
+		readonly source: number
+		readonly scratch: number
+		readonly destination: number
+		readonly length: number
+		readonly limit: number
+	},
+): readonly PassDispatch[] {
+	const { source, scratch, destination, length, limit } = options
+	if (!matchesCount(limit, 1) || limit > PASS_SELECT_LIMIT) {
+		throw new LearnError(
+			`A GPU top-k select pass admits a limit from 1 to ${PASS_SELECT_LIMIT}; it received ${renderNumber(limit)}.`,
+			{ code: 'ARGUMENT', context: { limit } },
+		)
+	}
+	if (!matchesCount(length, 1)) {
+		throw new LearnError(
+			`A GPU top-k select pass needs a positive vocabulary length; it received ${renderNumber(length)}.`,
+			{ code: 'ARGUMENT', context: { length } },
+		)
+	}
+	const k = Math.min(limit, length)
+	const maxBlocks = k === 1 ? 256 : 64
+	const blocks = Math.min(maxBlocks, Math.max(1, Math.ceil(length / 256)), limits.groups)
+	const pass1Mode = k === 1 ? 0 : 2
+	const pass2Mode = k === 1 ? 1 : 3
+	return [
+		{
+			program: 'select',
+			bindings: [state],
+			groups: [blocks, 1, 1],
+			parameters: [pass1Mode, source, scratch, destination, length, k, blocks],
+		},
+		{
+			program: 'select',
+			bindings: [state],
+			groups: [1, 1, 1],
+			parameters: [pass2Mode, source, scratch, destination, length, k, blocks],
+		},
+	]
+}
+
+/**
+ * Builds the `transpose` (`dX += dY @ W`) backward passes for one quantized or floating-point base
+ * matrix run, selecting the 2D `32x32` tiled GEMM from `PASS_GEMM_MIN` rows upward.
+ *
+ * @param limits - The device's limits
+ * @param state - The activation/gradient buffer binding (buffer 0)
+ * @param run - The base matrix layout (offset relative to its weights buffer)
+ * @param options - Columns, row count, upstream `dY` offset/stride, destination `dX` offset/stride,
+ * accumulate flag, and optional buffer index (default `1`)
+ * @returns The transpose passes, in part order
+ *
+ * @example
+ * ```ts
+ * buildTransposePasses(limits, state, run, { columns: 64, count: 4, source: { offset: 0, stride: 32 }, destination: { offset: 128, stride: 64 }, accumulate: false })
+ * ```
+ */
+export function buildTransposePasses(
+	limits: DeviceLimits,
+	state: PassBinding,
+	run: MatrixLayout,
+	options: {
+		readonly columns: number
+		readonly count: number
+		readonly source: { readonly offset: number; readonly stride: number }
+		readonly destination: { readonly offset: number; readonly stride: number }
+		readonly accumulate: boolean
+		readonly buffer?: number
+	},
+): readonly PassDispatch[] {
+	const { columns, count, source, destination, accumulate, buffer = 1 } = options
+	const tiled = count >= PASS_GEMM_MIN
+	return buildMatrixParts(limits, run, columns, 0, buffer).map(
+		([first, rows, bindings, offsets], partIndex): PassDispatch => ({
+			program: 'transpose',
+			format: run.format,
+			bindings: [state, ...bindings],
+			groups: tiled
+				? [Math.ceil(columns / PASS_GEMM_TILE), Math.ceil(count / PASS_GEMM_TILE), 1]
+				: computePassGroups(Math.ceil((count * columns) / PASS_WORKGROUP), limits),
+			parameters: [
+				offsets[0] ?? 0,
+				offsets[1] ?? 0,
+				rows,
+				columns,
+				source.offset + first,
+				source.stride,
+				destination.offset,
+				destination.stride,
+				count,
+				accumulate || partIndex > 0 ? 1 : 0,
+			],
+		}),
+	)
+}
+
+/**
+ * Builds one 2D `32x32` tiled `outer` gradient accumulation pass computing
+ * `target[r, c] += scale * sum_t left[t, r] * right[t, c]`.
+ *
+ * @param limits - The device's limits
+ * @param state - The activation/upstream buffer binding (binding 0)
+ * @param target - The parameter gradient buffer binding (binding 1)
+ * @param options - Left and right offsets/strides, target element offset, output rows/columns,
+ * token count, scalar factor, and accumulate flag
+ * @returns The outer-product pass dispatch
+ *
+ * @example
+ * ```ts
+ * buildOuterPass(limits, state, target, { left: { offset: 0, stride: 16 }, right: { offset: 64, stride: 16 }, destination: 0, rows: 16, columns: 16, count: 4, scale: 1, accumulate: true }).program // 'outer'
+ * ```
+ */
+export function buildOuterPass(
+	limits: DeviceLimits,
+	state: PassBinding,
+	target: PassBinding,
+	options: {
+		readonly left: { readonly offset: number; readonly stride: number }
+		readonly right: { readonly offset: number; readonly stride: number }
+		readonly destination: number
+		readonly rows: number
+		readonly columns: number
+		readonly count: number
+		readonly scale: number
+		readonly accumulate: boolean
+	},
+): PassDispatch {
+	const { left, right, destination, rows, columns, count, scale, accumulate } = options
+	const gx = Math.ceil(rows / PASS_GEMM_TILE)
+	const gy = Math.ceil(columns / PASS_GEMM_TILE)
+	if (gx > limits.groups || gy > limits.groups) {
+		throw new LearnError(
+			`An outer gradient pass of ${rows}x${columns} passes the device's ${limits.groups} workgroups on an axis.`,
+			{ code: 'DEVICE', context: { rows, columns, groups: limits.groups } },
+		)
+	}
+	return {
+		program: 'outer',
+		bindings: [state, target],
+		groups: [gx, gy, 1],
+		parameters: [
+			left.offset,
+			left.stride,
+			right.offset,
+			right.stride,
+			destination,
+			rows,
+			columns,
+			count,
+			readFloatBits(scale),
+			accumulate ? 1 : 0,
+		],
+	}
+}
+
+/**
+ * Builds the three on-device `adamw` passes (`norm`, `reduce`, `update`) for global-L2-norm-clipped
+ * decoupled AdamW over contiguous parameter/gradient/moment slabs.
+ *
+ * @param limits - The device's limits
+ * @param bindings - The five storage bindings (`params`, `grads`, `firsts`, `seconds`, `scalars`)
+ * @param options - Total active parameter count, update hyperparameters, gradient scale, and slices
+ * with their deterministic per-slot `localStep` for bias correction
+ * @returns The `adamw` passes in dispatch order
+ *
+ * @example
+ * ```ts
+ * buildAdamWPasses(limits, bindings, { total: 64, update, gradScale: 1, slices: [{ offset: 0, length: 64, localStep: 1 }] }).length // 3
+ * ```
+ */
+export function buildAdamWPasses(
+	limits: DeviceLimits,
+	bindings: readonly [
+		params: PassBinding,
+		grads: PassBinding,
+		firsts: PassBinding,
+		seconds: PassBinding,
+		scalars: PassBinding,
+	],
+	options: {
+		readonly total: number
+		readonly update: OptimizerStep
+		readonly gradScale: number
+		readonly slices: ReadonlyArray<{
+			readonly offset: number
+			readonly length: number
+			readonly localStep: number
+		}>
+	},
+): readonly PassDispatch[] {
+	const { total, update, gradScale, slices } = options
+	const blocks = Math.min(256, Math.max(1, Math.ceil(total / PASS_WORKGROUP)), limits.groups)
+	const gradScaleBits = readFloatBits(gradScale)
+	const clipBits = readFloatBits(update.clip)
+	const rateBits = readFloatBits(update.rate)
+	const decayBits = readFloatBits(update.decay)
+	const beta1Bits = readFloatBits(update.first)
+	const beta2Bits = readFloatBits(update.second)
+	const epsilonBits = readFloatBits(update.epsilon)
+	return [
+		{
+			program: 'adamw',
+			bindings,
+			groups: [blocks, 1, 1],
+			parameters: [0, 0, total, blocks, gradScaleBits, clipBits, 0, 0, 0, 0, 0, 0, 0],
+		},
+		{
+			program: 'adamw',
+			bindings,
+			groups: [1, 1, 1],
+			parameters: [1, 0, total, blocks, gradScaleBits, clipBits, 0, 0, 0, 0, 0, 0, 0],
+		},
+		...slices.map((slice): PassDispatch => {
+			const corr1 = 1 - update.first ** slice.localStep
+			const corr2 = 1 - update.second ** slice.localStep
+			return {
+				program: 'adamw',
+				bindings,
+				groups: computePassGroups(Math.ceil(slice.length / PASS_WORKGROUP), limits),
+				parameters: [
+					2,
+					slice.offset,
+					slice.length,
+					blocks,
+					gradScaleBits,
+					clipBits,
+					rateBits,
+					decayBits,
+					beta1Bits,
+					beta2Bits,
+					readFloatBits(corr1),
+					readFloatBits(corr2),
+					epsilonBits,
+				],
+			}
+		}),
+	]
+}
+
+/**
+ * Rewrites a WGSL pass source with optional `'subgroups'` (`subgroupAdd` / `subgroupMax`) and
+ * `'shader-f16'` (`vec4<f16>` tile staging with strictly `f32` accumulators) accelerations while
+ * preserving the fallback workgroup-tree source verbatim when features are disabled.
+ *
+ * @param source - The base WGSL source
+ * @param entry - The entry point name
+ * @param features - Optional enabled shader features
+ * @returns The compiled WGSL source ready for `createShaderModule`
+ *
+ * @example
+ * ```ts
+ * compilePassShader(PASS_SOURCES.normalize, 'main', { subgroups: true, f16: false }).includes('enable subgroups;') // true
+ * ```
+ */
+export function compilePassShader(
+	source: string,
+	entry: string,
+	features?: Partial<ShaderFeatures>,
+): string {
+	const useSubgroups = features?.subgroups === true
+	const useF16 = features?.f16 === true
+	if (!useSubgroups && !useF16) return source
+	const withF16 =
+		useF16 && entry === 'tile32' && source.includes(MULTIPLY_PARTS.tile32)
+			? source.replace(MULTIPLY_PARTS.tile32, MULTIPLY_PARTS.tile32F16)
+			: source
+	const f16Active = withF16 !== source
+	const peakOriginal = `fn peakPartials(local: u32, value: f32) -> f32 {
+	partials[local] = value;
+	workgroupBarrier();
+	for (var span = 32u; span > 0u; span >>= 1u) {
+		if (local < span) {
+			partials[local] = max(partials[local], partials[local + span]);
+		}
+		workgroupBarrier();
+	}
+	let peak = partials[0];
+	workgroupBarrier();
+	return peak;
+}`
+	const peakSubgroup = `fn peakPartials(local: u32, sgLane: u32, value: f32) -> f32 {
+	let sgMax = subgroupMax(value);
+	partials[local] = select(-3.4028234663852886e38, sgMax, sgLane == 0u);
+	workgroupBarrier();
+	if (local == 0u) {
+		var peak = -3.4028234663852886e38;
+		for (var i = 0u; i < 64u; i += 1u) {
+			peak = max(peak, partials[i]);
+		}
+		partials[0] = peak;
+	}
+	workgroupBarrier();
+	let peak = partials[0];
+	workgroupBarrier();
+	return peak;
+}`
+	const compiled = !useSubgroups
+		? withF16
+		: withF16.includes(PASS_FRAGMENTS.sum)
+			? withF16
+					.replace(PASS_FRAGMENTS.sum, PASS_FRAGMENTS.sumSubgroup)
+					.replaceAll(
+						'@builtin(local_invocation_index) local: u32',
+						'@builtin(local_invocation_index) local: u32, @builtin(subgroup_invocation_id) sgLane: u32',
+					)
+					.replaceAll('sumPartials(local, ', 'sumPartials(local, sgLane, ')
+			: entry === 'decode' && withF16.includes(MULTIPLY_PARTS.reduce)
+				? withF16
+						.replace(MULTIPLY_PARTS.reduce, MULTIPLY_PARTS.reduceSubgroup)
+						.replace(
+							'fn decode(\n\t@builtin(local_invocation_index) local: u32,',
+							'fn decode(\n\t@builtin(local_invocation_index) local: u32,\n\t@builtin(subgroup_invocation_id) sgLane: u32,\n\t@builtin(subgroup_size) sgSize: u32,',
+						)
+						.replaceAll(
+							'writeRow(local, live, sum, ',
+							'writeRow(local, sgLane, sgSize, live, sum, ',
+						)
+				: withF16.includes(peakOriginal)
+					? withF16
+							.replace(peakOriginal, peakSubgroup)
+							.replaceAll(
+								'@builtin(local_invocation_index) local: u32',
+								'@builtin(local_invocation_index) local: u32, @builtin(subgroup_invocation_id) sgLane: u32',
+							)
+							.replaceAll('peakPartials(local, ', 'peakPartials(local, sgLane, ')
+					: withF16
+	const subgroupsActive = compiled !== withF16
+	const prefix = [
+		...(f16Active ? ['enable f16;'] : []),
+		...(subgroupsActive ? ['enable subgroups;'] : []),
+	]
+	return prefix.length === 0 ? compiled : `${prefix.join('\n')}\n${compiled}`
+}
+
+/**
+ * Picks the WGSL source and the entry point that run a pass, applying optional shader feature flags.
  *
  * @remarks
- * A `multiply` pass runs its format's `MULTIPLY_SOURCES` entry, `decode` below `PASS_DECODE`
- * activation rows, its parameters' eighth member, and `tile` from there; an `embed` pass runs its
- * format's `EMBED_SOURCES` entry; a `lora` pass runs `PASS_SOURCES.lora` with entry `project` when
- * its first parameter is 0 and `accumulate` otherwise; every other pass runs its program's
- * `PASS_SOURCES` entry with entry `main`. Thrown with the `ARGUMENT` code when a `multiply` or an
- * `embed` pass names no format.
+ * A `multiply` pass runs its format's `MULTIPLY_SOURCES` entry, `decode` below `PASS_GEMM_MIN`
+ * activation rows and `tile32` from there; a `transpose` pass runs its format's `TRANSPOSE_SOURCES`
+ * entry (`decode` below `PASS_GEMM_MIN` and `tile32` from there); an `embed` pass runs its format's
+ * `EMBED_SOURCES` entry; a `lora` pass runs `PASS_SOURCES.lora` with entry `project` when its first
+ * parameter is 0 and `accumulate` otherwise; a `select` pass runs `argmax1`/`argmax2`/`topk1`/`topk2`
+ * by mode; an `adamw` pass runs `norm`/`reduce`/`update` by mode; a `rotate` pass runs `main`,
+ * `inverse`, or `shift` by its optional tenth parameter; every other pass runs its program's
+ * `PASS_SOURCES` entry with entry `main`. Thrown with the `ARGUMENT` code when a `multiply`,
+ * `transpose`, or `embed` pass names no format.
  *
  * @param dispatch - The pass
+ * @param features - Optional WebGPU shader feature flags (`subgroups`, `f16`)
  * @returns The source and the entry point's name
  *
  * @example
@@ -22423,23 +22929,46 @@ export function buildLoraPasses(
  */
 export function resolvePassShader(
 	dispatch: PassDispatch,
+	features?: Partial<ShaderFeatures>,
 ): readonly [source: string, entry: string] {
 	const { program, format, parameters } = dispatch
-	if (program === 'multiply' || program === 'embed') {
+	if (program === 'multiply' || program === 'embed' || program === 'transpose') {
 		if (format === undefined) {
 			throw new LearnError(`A ${program} pass names no weight format.`, {
 				code: 'ARGUMENT',
 				context: { program },
 			})
 		}
-		return program === 'multiply'
-			? [MULTIPLY_SOURCES[format], (parameters[7] ?? 0) < PASS_DECODE ? 'decode' : 'tile']
-			: [EMBED_SOURCES[format], 'main']
+		if (program === 'multiply') {
+			const entry = (parameters[7] ?? 0) < PASS_GEMM_MIN ? 'decode' : 'tile32'
+			return [compilePassShader(MULTIPLY_SOURCES[format], entry, features), entry]
+		}
+		if (program === 'transpose') {
+			const entry = (parameters[8] ?? 0) < PASS_GEMM_MIN ? 'decode' : 'tile32'
+			return [compilePassShader(TRANSPOSE_SOURCES[format], entry, features), entry]
+		}
+		return [EMBED_SOURCES[format], 'main']
 	}
 	if (program === 'lora') {
-		return [PASS_SOURCES.lora, (parameters[0] ?? 0) === 0 ? 'project' : 'accumulate']
+		const entry = (parameters[0] ?? 0) === 0 ? 'project' : 'accumulate'
+		return [compilePassShader(PASS_SOURCES.lora, entry, features), entry]
 	}
-	return [PASS_SOURCES[program], 'main']
+	if (program === 'select') {
+		const mode = parameters[0] ?? 0
+		const entry = mode === 0 ? 'argmax1' : mode === 1 ? 'argmax2' : mode === 2 ? 'topk1' : 'topk2'
+		return [PASS_SOURCES.select, entry]
+	}
+	if (program === 'adamw') {
+		const mode = parameters[0] ?? 0
+		const entry = mode === 0 ? 'norm' : mode === 1 ? 'reduce' : 'update'
+		return [compilePassShader(PASS_SOURCES.adamw, entry, features), entry]
+	}
+	if (program === 'rotate') {
+		const mode = parameters[9] ?? 0
+		const entry = mode === 1 ? 'inverse' : mode === 2 ? 'shift' : 'main'
+		return [PASS_SOURCES.rotate, entry]
+	}
+	return [compilePassShader(PASS_SOURCES[program], 'main', features), 'main']
 }
 
 /**
@@ -22495,33 +23024,89 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 		activeAdapter === undefined
 			? undefined
 			: computePassAdapterLayout(activeAdapter, limit, limits.alignment)
+	const sectionLayout =
+		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
+	const sectionBuffer = activeAdapter === undefined ? 2 : 3
+	const attnNormPatch = sectionLayout?.entries.get(`${layer}:attn_norm`)
+	const qPatch = sectionLayout?.entries.get(`${layer}:attn_q`)
+	const kPatch = sectionLayout?.entries.get(`${layer}:attn_k`)
+	const vPatch = sectionLayout?.entries.get(`${layer}:attn_v`)
+	const qNormPatch = sectionLayout?.entries.get(`${layer}:attn_q_norm`)
+	const kNormPatch = sectionLayout?.entries.get(`${layer}:attn_k_norm`)
+	const outPatch = sectionLayout?.entries.get(`${layer}:attn_output`)
+	const allProjPatched = qPatch !== undefined && kPatch !== undefined && vPatch !== undefined
 	return [
-		buildNormalizePass(limits, state, block.attention - base, {
+		buildNormalizePass(limits, state, attnNormPatch?.offset ?? block.attention - base, {
 			width: dimension,
 			epsilon,
 			count,
 			heads: 1,
 			source: { offset: residual, stride: dimension, pitch: dimension },
 			destination: { offset: normedRows, stride: dimension, pitch: dimension },
+			...(attnNormPatch === undefined ? {} : { buffer: sectionBuffer }),
 		}),
-		...block.projection.flatMap((run, index) =>
-			buildMultiplyPasses(
-				limits,
-				state,
-				{ ...run, offset: run.offset - base },
-				{
-					columns: dimension,
-					count,
-					source: normedRows,
-					destination: {
-						offset:
-							projected +
-							block.projection.slice(0, index).reduce((sum, prior) => sum + prior.rows, 0),
-						stride: projection,
+		...(allProjPatched
+			? []
+			: block.projection.flatMap((run, index) =>
+					buildMultiplyPasses(
+						limits,
+						state,
+						{ ...run, offset: run.offset - base },
+						{
+							columns: dimension,
+							count,
+							source: normedRows,
+							destination: {
+								offset:
+									projected +
+									block.projection.slice(0, index).reduce((sum, prior) => sum + prior.rows, 0),
+								stride: projection,
+							},
+						},
+					),
+				)),
+		...(qPatch === undefined
+			? []
+			: buildMultiplyPasses(
+					limits,
+					state,
+					{ offset: qPatch.offset, format: 'F32', rows: qPatch.rows },
+					{
+						columns: dimension,
+						count,
+						source: normedRows,
+						destination: { offset: projected, stride: projection },
+						buffer: sectionBuffer,
 					},
-				},
-			),
-		),
+				)),
+		...(kPatch === undefined
+			? []
+			: buildMultiplyPasses(
+					limits,
+					state,
+					{ offset: kPatch.offset, format: 'F32', rows: kPatch.rows },
+					{
+						columns: dimension,
+						count,
+						source: normedRows,
+						destination: { offset: projected + keyed, stride: projection },
+						buffer: sectionBuffer,
+					},
+				)),
+		...(vPatch === undefined
+			? []
+			: buildMultiplyPasses(
+					limits,
+					state,
+					{ offset: vPatch.offset, format: 'F32', rows: vPatch.rows },
+					{
+						columns: dimension,
+						count,
+						source: normedRows,
+						destination: { offset: projected + keyed + span, stride: projection },
+						buffer: sectionBuffer,
+					},
+				)),
 		...buildLoraPasses(
 			limits,
 			state,
@@ -22547,21 +23132,23 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 			: []),
 		...(normed
 			? [
-					buildNormalizePass(limits, state, (block.query ?? 0) - base, {
+					buildNormalizePass(limits, state, qNormPatch?.offset ?? (block.query ?? 0) - base, {
 						width: head,
 						epsilon,
 						count,
 						heads: queries,
 						source: { offset: projected, stride: projection, pitch },
 						destination: { offset: projected, stride: projection, pitch },
+						...(qNormPatch === undefined ? {} : { buffer: sectionBuffer }),
 					}),
-					buildNormalizePass(limits, state, (block.key ?? 0) - base, {
+					buildNormalizePass(limits, state, kNormPatch?.offset ?? (block.key ?? 0) - base, {
 						width: head,
 						epsilon,
 						count,
 						heads: groups,
 						source: { offset: projected + keyed, stride: projection, pitch: head },
 						destination: { offset: projected + keyed, stride: projection, pitch: head },
+						...(kNormPatch === undefined ? {} : { buffer: sectionBuffer }),
 					}),
 				]
 			: []),
@@ -22615,12 +23202,15 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 		...buildMultiplyPasses(
 			limits,
 			state,
-			{ ...block.output, offset: block.output.offset - base },
+			outPatch === undefined
+				? { ...block.output, offset: block.output.offset - base }
+				: { offset: outPatch.offset, format: 'F32', rows: outPatch.rows },
 			{
 				columns: width,
 				count,
 				source: attended,
 				destination: { offset: normedRows, stride: dimension },
+				...(outPatch === undefined ? {} : { buffer: sectionBuffer }),
 			},
 		),
 		...buildLoraPasses(
@@ -22688,33 +23278,110 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 		activeAdapter === undefined
 			? undefined
 			: computePassAdapterLayout(activeAdapter, limit, limits.alignment)
+	const sectionLayout =
+		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
+	const sectionBuffer = activeAdapter === undefined ? 2 : 3
+	const deltaNormPatch = sectionLayout?.entries.get(`${layer}:attn_norm`)
+	const qkvPatch = sectionLayout?.entries.get(`${layer}:attn_qkv`)
+	const gatePatch = sectionLayout?.entries.get(`${layer}:attn_gate`)
+	const betaPatch = sectionLayout?.entries.get(`${layer}:ssm_beta`)
+	const alphaPatch = sectionLayout?.entries.get(`${layer}:ssm_alpha`)
+	const tapsPatch = sectionLayout?.entries.get(`${layer}:ssm_conv1d`)
+	const biasPatch = sectionLayout?.entries.get(`${layer}:ssm_dt`)
+	const decayPatch = sectionLayout?.entries.get(`${layer}:ssm_a`)
+	const ssmNormPatch = sectionLayout?.entries.get(`${layer}:ssm_norm`)
+	const outPatch = sectionLayout?.entries.get(`${layer}:ssm_out`)
+	const allProjPatched =
+		qkvPatch !== undefined &&
+		gatePatch !== undefined &&
+		betaPatch !== undefined &&
+		alphaPatch !== undefined
 	return [
-		buildNormalizePass(limits, state, block.delta - base, {
+		buildNormalizePass(limits, state, deltaNormPatch?.offset ?? block.delta - base, {
 			width: dimension,
 			epsilon,
 			count,
 			heads: 1,
 			source: { offset: residual, stride: dimension, pitch: dimension },
 			destination: { offset: normedRows, stride: dimension, pitch: dimension },
+			...(deltaNormPatch === undefined ? {} : { buffer: sectionBuffer }),
 		}),
-		...block.projection.flatMap((run, index) =>
-			buildMultiplyPasses(
-				limits,
-				state,
-				{ ...run, offset: run.offset - base },
-				{
-					columns: dimension,
-					count,
-					source: normedRows,
-					destination: {
-						offset:
-							projected +
-							block.projection.slice(0, index).reduce((sum, prior) => sum + prior.rows, 0),
-						stride,
+		...(allProjPatched
+			? []
+			: block.projection.flatMap((run, index) =>
+					buildMultiplyPasses(
+						limits,
+						state,
+						{ ...run, offset: run.offset - base },
+						{
+							columns: dimension,
+							count,
+							source: normedRows,
+							destination: {
+								offset:
+									projected +
+									block.projection.slice(0, index).reduce((sum, prior) => sum + prior.rows, 0),
+								stride,
+							},
+						},
+					),
+				)),
+		...(qkvPatch === undefined
+			? []
+			: buildMultiplyPasses(
+					limits,
+					state,
+					{ offset: qkvPatch.offset, format: 'F32', rows: qkvPatch.rows },
+					{
+						columns: dimension,
+						count,
+						source: normedRows,
+						destination: { offset: projected, stride },
+						buffer: sectionBuffer,
 					},
-				},
-			),
-		),
+				)),
+		...(gatePatch === undefined
+			? []
+			: buildMultiplyPasses(
+					limits,
+					state,
+					{ offset: gatePatch.offset, format: 'F32', rows: gatePatch.rows },
+					{
+						columns: dimension,
+						count,
+						source: normedRows,
+						destination: { offset: projected + channels, stride },
+						buffer: sectionBuffer,
+					},
+				)),
+		...(betaPatch === undefined
+			? []
+			: buildMultiplyPasses(
+					limits,
+					state,
+					{ offset: betaPatch.offset, format: 'F32', rows: betaPatch.rows },
+					{
+						columns: dimension,
+						count,
+						source: normedRows,
+						destination: { offset: projected + channels + inner, stride },
+						buffer: sectionBuffer,
+					},
+				)),
+		...(alphaPatch === undefined
+			? []
+			: buildMultiplyPasses(
+					limits,
+					state,
+					{ offset: alphaPatch.offset, format: 'F32', rows: alphaPatch.rows },
+					{
+						columns: dimension,
+						count,
+						source: normedRows,
+						destination: { offset: projected + channels + inner + values, stride },
+						buffer: sectionBuffer,
+					},
+				)),
 		...buildLoraPasses(
 			limits,
 			state,
@@ -22729,13 +23396,14 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 			],
 			count,
 		),
-		buildConvolvePass(limits, state, block.taps - base, {
+		buildConvolvePass(limits, state, tapsPatch?.offset ?? block.taps - base, {
 			rows: projected,
 			stride,
 			window: cache.window,
 			count,
 			channels,
 			cold,
+			...(tapsPatch === undefined ? {} : { buffer: sectionBuffer }),
 		}),
 		buildUnitPass(limits, state, {
 			base: projected,
@@ -22754,7 +23422,12 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 		buildDecayPass(
 			limits,
 			state,
-			{ bias: block.bias - base, factor: block.decay - base },
+			{
+				bias: biasPatch?.offset ?? block.bias - base,
+				factor: decayPatch?.offset ?? block.decay - base,
+				...(biasPatch === undefined ? {} : { biasBuffer: sectionBuffer }),
+				...(decayPatch === undefined ? {} : { factorBuffer: sectionBuffer }),
+			},
 			{ base: betas + values, stride, width: values, count },
 		),
 		buildRecurPass(limits, state, {
@@ -22768,13 +23441,14 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 			stride,
 			cold,
 		}),
-		buildNormalizePass(limits, state, block.norm - base, {
+		buildNormalizePass(limits, state, ssmNormPatch?.offset ?? block.norm - base, {
 			width: head,
 			epsilon,
 			count,
 			heads: values,
 			source: outputs,
 			destination: outputs,
+			...(ssmNormPatch === undefined ? {} : { buffer: sectionBuffer }),
 		}),
 		buildCopyPass(limits, state, {
 			count,
@@ -22786,12 +23460,15 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 		...buildMultiplyPasses(
 			limits,
 			state,
-			{ ...block.output, offset: block.output.offset - base },
+			outPatch === undefined
+				? { ...block.output, offset: block.output.offset - base }
+				: { offset: outPatch.offset, format: 'F32', rows: outPatch.rows },
 			{
 				columns: inner,
 				count,
 				source: product,
 				destination: { offset: normedRows, stride: dimension },
+				...(outPatch === undefined ? {} : { buffer: sectionBuffer }),
 			},
 		),
 		...buildLoraPasses(
@@ -22844,32 +23521,73 @@ export function buildFeedPasses(input: PassPlanInput, layer: number): readonly P
 		activeAdapter === undefined
 			? undefined
 			: computePassAdapterLayout(activeAdapter, limit, limits.alignment)
+	const sectionLayout =
+		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
+	const sectionBuffer = activeAdapter === undefined ? 2 : 3
+	const ffnNormPatch =
+		sectionLayout?.entries.get(`${layer}:ffn_norm`) ??
+		sectionLayout?.entries.get(`${layer}:post_attention_norm`)
+	const gatePatch = sectionLayout?.entries.get(`${layer}:ffn_gate`)
+	const upPatch = sectionLayout?.entries.get(`${layer}:ffn_up`)
+	const downPatch = sectionLayout?.entries.get(`${layer}:ffn_down`)
 	return [
-		buildNormalizePass(limits, state, block.feedforward - base, {
+		buildNormalizePass(limits, state, ffnNormPatch?.offset ?? block.feedforward - base, {
 			width: dimension,
 			epsilon,
 			count,
 			heads: 1,
 			source: { offset: residual, stride: dimension, pitch: dimension },
 			destination: { offset: normedRows, stride: dimension, pitch: dimension },
+			...(ffnNormPatch === undefined ? {} : { buffer: sectionBuffer }),
 		}),
-		...block.gate.flatMap((run, index) =>
-			buildMultiplyPasses(
-				limits,
-				state,
-				{ ...run, offset: run.offset - base },
-				{
-					columns: dimension,
-					count,
-					source: normedRows,
-					destination: {
-						offset:
-							gatedRows + block.gate.slice(0, index).reduce((sum, prior) => sum + prior.rows, 0),
-						stride: 2 * width,
+		...(gatePatch !== undefined && upPatch !== undefined
+			? []
+			: block.gate.flatMap((run, index) =>
+					buildMultiplyPasses(
+						limits,
+						state,
+						{ ...run, offset: run.offset - base },
+						{
+							columns: dimension,
+							count,
+							source: normedRows,
+							destination: {
+								offset:
+									gatedRows +
+									block.gate.slice(0, index).reduce((sum, prior) => sum + prior.rows, 0),
+								stride: 2 * width,
+							},
+						},
+					),
+				)),
+		...(gatePatch === undefined
+			? []
+			: buildMultiplyPasses(
+					limits,
+					state,
+					{ offset: gatePatch.offset, format: 'F32', rows: gatePatch.rows },
+					{
+						columns: dimension,
+						count,
+						source: normedRows,
+						destination: { offset: gatedRows, stride: 2 * width },
+						buffer: sectionBuffer,
 					},
-				},
-			),
-		),
+				)),
+		...(upPatch === undefined
+			? []
+			: buildMultiplyPasses(
+					limits,
+					state,
+					{ offset: upPatch.offset, format: 'F32', rows: upPatch.rows },
+					{
+						columns: dimension,
+						count,
+						source: normedRows,
+						destination: { offset: gatedRows + width, stride: 2 * width },
+						buffer: sectionBuffer,
+					},
+				)),
 		...buildLoraPasses(
 			limits,
 			state,
@@ -22886,12 +23604,15 @@ export function buildFeedPasses(input: PassPlanInput, layer: number): readonly P
 		...buildMultiplyPasses(
 			limits,
 			state,
-			{ ...block.down, offset: block.down.offset - base },
+			downPatch === undefined
+				? { ...block.down, offset: block.down.offset - base }
+				: { offset: downPatch.offset, format: 'F32', rows: downPatch.rows },
 			{
 				columns: width,
 				count,
 				source: product,
 				destination: { offset: normedRows, stride: dimension },
+				...(downPatch === undefined ? {} : { buffer: sectionBuffer }),
 			},
 		),
 		...buildLoraPasses(
@@ -22958,10 +23679,14 @@ export function planPasses(input: PassPlanInput): PassPlan {
 		activeAdapter === undefined
 			? undefined
 			: computePassAdapterLayout(activeAdapter, limit, limits.alignment)
+	const sectionLayout =
+		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
+	const sectionBuffer = activeAdapter === undefined ? 2 : 3
 	const buffers = [
 		layout.weights,
 		computePassTable(input) + (attention ? 4 * limit * architecture.rotary : 0),
 		...(adapterLayout === undefined ? [] : [adapterLayout.length]),
+		...(sectionLayout === undefined ? [] : [sectionLayout.length]),
 	]
 	const widestBinding = Math.max(layout.weights, adapterLayout?.length ?? 0)
 	if (buffers.some((bytes) => bytes > limits.buffer) || widestBinding > limits.binding) {
@@ -22971,15 +23696,19 @@ export function planPasses(input: PassPlanInput): PassPlan {
 		)
 	}
 	const state: PassBinding = { buffer: 0, offset: 0, size: layout.weights }
+	const embPatch = sectionLayout?.entries.get('top:token_embd')
 	const embedding = buildEmbedPasses(
 		limits,
 		state,
-		{ ...weights.embedding, offset: weights.embedding.offset - layout.weights },
+		embPatch === undefined
+			? { ...weights.embedding, offset: weights.embedding.offset - layout.weights }
+			: { offset: embPatch.offset, format: 'F32', rows: embPatch.rows },
 		{
 			columns: architecture.dimension,
 			ids: layout.activations + layout.normed,
 			destination: layout.activations + layout.residual,
 			count,
+			...(embPatch === undefined ? {} : { buffer: sectionBuffer }),
 		},
 	)
 	const blocks = weights.blocks
@@ -23107,8 +23836,60 @@ export function computePassSubmissions(
 }
 
 /**
+ * Infers a WebGPU adapter's hardware tier (`'discrete'`, `'integrated'`, `'software'`, or
+ * `'unknown'`) from its vendor, architecture, fallback flag, and optional description string.
+ *
+ * @param vendor - Adapter vendor identifier
+ * @param architecture - Adapter architecture family
+ * @param fallback - True when WebGPU marks the adapter as a fallback adapter
+ * @param description - Optional adapter description text
+ * @returns Classified hardware tier
+ *
+ * @example
+ * ```ts
+ * inferDeviceTier('nvidia', 'turing', false) // 'discrete'
+ * inferDeviceTier('google', 'swiftshader', true) // 'software'
+ * ```
+ */
+export function inferDeviceTier(
+	vendor: string,
+	architecture: string,
+	fallback: boolean,
+	description = '',
+): DeviceTier {
+	if (fallback) return 'software'
+	const text = `${vendor} ${architecture} ${description}`.toLowerCase()
+	if (
+		/\b(swiftshader|llvmpipe|lavapipe|warp|software|cpu)\b/.test(text) ||
+		text.includes('microsoft basic render')
+	) {
+		return 'software'
+	}
+	if (
+		/\b(nvidia|geforce|rtx|gtx|quadro|tesla|turing|ampere|ada|hopper|blackwell|pascal|maxwell|rdna|navi|polaris|alchemist|battlemage|arc)\b/.test(
+			text,
+		) ||
+		text.includes('radeon rx') ||
+		text.includes('radeon pro')
+	) {
+		return 'discrete'
+	}
+	if (
+		/\b(apple|intel|uhd|iris|adreno|mali|immortalis|powervr|qualcomm|arm|integrated)\b/.test(
+			text,
+		) ||
+		/\b(gen-?\d+|xe|m[1-9])\b/.test(text) ||
+		text.includes('radeon graphics')
+	) {
+		return 'integrated'
+	}
+	return 'unknown'
+}
+
+/**
  * Judges whether a graphics run fits a page's device, returning every reason to refuse it in
- * `DEVICE_REFUSALS` order.
+ * `DEVICE_REFUSALS` order together with the adapter's vendor, architecture, hardware tier, and
+ * optional shader feature availability.
  *
  * @remarks
  * A page with no reading is refused as `absent` alone. A run whose largest buffer or binding equals
@@ -23116,7 +23897,7 @@ export function computePassSubmissions(
  * code when `buffer` or `binding` is not a non-negative safe integer, naming each such member.
  *
  * @param input - The reading, and the most bytes one buffer and one binding of the run hold
- * @returns The refusals; an empty list admits the run
+ * @returns The refusals and adapter diagnostics; an empty refusal list admits the run
  *
  * @example
  * ```ts
@@ -23148,6 +23929,11 @@ export function chooseDevice(input: DeviceChoiceInput): DeviceChoiceResult {
 	}
 	return Object.freeze({
 		refusals: Object.freeze(DEVICE_REFUSALS.filter((refusal) => found[refusal])),
+		vendor: reading?.vendor ?? '',
+		architecture: reading?.architecture ?? '',
+		tier: reading?.tier ?? 'unknown',
+		subgroups: reading?.subgroups ?? false,
+		f16: reading?.f16 ?? false,
 	})
 }
 

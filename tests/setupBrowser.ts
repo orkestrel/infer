@@ -1,12 +1,17 @@
 import type {
 	AdapterInterface,
 	BackboneInterface,
+	BackwardInterface,
 	ByteSourceInterface,
 	DeviceChoiceResult,
 	DeviceLimits,
 	DeviceReading,
 	ForwardOptions,
+	OptimizerStep,
+	ParameterState,
 	PassDispatch,
+	TokenSpan,
+	TrainPlan,
 	WeightFormat,
 } from '@src/core'
 import type { Message, ProviderResult } from '@orkestrel/agent'
@@ -21,6 +26,7 @@ import {
 	createBackbone,
 	createHead,
 	createHTTPSource,
+	createKernelBackward,
 	createLearnJudge,
 	createLearnProvider,
 	createSerialExecutor,
@@ -34,6 +40,7 @@ import {
 	buildPassUniforms,
 	CACHE_STORES,
 	createCachedSource,
+	createGraphicsBackward,
 	createGraphicsForward,
 	createPassBuffer,
 	createPassPipeline,
@@ -1266,7 +1273,10 @@ async function runBrowserRoutingMatrixCell(
 	const baseReading: DeviceReading = {
 		vendor: 'browser',
 		architecture: 'webgpu',
+		tier: 'unknown',
 		fallback: false,
+		subgroups: false,
+		f16: false,
 		limits: PASS_LIMITS,
 		features: [],
 		language: [],
@@ -1369,4 +1379,350 @@ async function runBrowserRoutingMatrixCell(
 	} finally {
 		await database.drop()
 	}
+}
+
+/**
+ * Computes cosine similarity and max absolute difference between two equal-length float arrays.
+ *
+ * @param left - First vector
+ * @param right - Second vector
+ * @returns Cosine similarity and worst elementwise absolute error
+ */
+export function compareVectors(
+	left: Float32Array | Float64Array,
+	right: Float32Array | Float64Array,
+): { readonly cosine: number; readonly maxDiff: number } {
+	let dot = 0
+	let normL = 0
+	let normR = 0
+	let maxDiff = 0
+	for (let i = 0; i < left.length; i += 1) {
+		const a = left[i] ?? 0
+		const b = right[i] ?? 0
+		dot += a * b
+		normL += a * a
+		normR += b * b
+		const diff = Math.abs(a - b)
+		if (diff > maxDiff) maxDiff = diff
+	}
+	const denom = Math.sqrt(normL) * Math.sqrt(normR)
+	return { cosine: denom === 0 ? 1 : dot / denom, maxDiff }
+}
+
+/**
+ * Verifies `GraphicsBackward` analytical gradients against central finite differences on a sample
+ * of active parameter coordinates (`eps = 1e-3`, comparing `cos >= 0.99995` and `maxDiff <= 2e-3`).
+ *
+ * @param backward - Configured WebGPU backward engine
+ * @param example - Token span to differentiate
+ * @param samplesPerTensor - Number of sampled parameter indices per tensor
+ * @param eps - Finite-difference step size
+ * @returns Cosine similarity, max elementwise error, and sampled coordinate count
+ */
+export async function verifyGpuFiniteDiff(
+	backward: BackwardInterface,
+	example: TokenSpan,
+	samplesPerTensor = 6,
+	eps = 1e-3,
+	lossOracle: BackwardInterface = backward,
+): Promise<{
+	readonly cosine: number
+	readonly maxDiff: number
+	readonly samples: number
+	readonly worst: string
+}> {
+	const base = await backward.snapshot()
+	await backward.zero()
+	await backward.accumulate(example)
+	// Extract exact analytical gradient by taking one tiny pure-SGD-like AdamW probe? No:
+	// Compare GraphicsBackward's 1-step AdamW displacement against central finite-diff gradient
+	// OR better: use beta1 = 0, beta2 = 0, decay = 0, epsilon = 1e-30? Wait: checkOptimizerStep
+	// requires 0 <= first < 1, 0 <= second < 1, epsilon > 0, clip >= 0!
+	// Even cleaner: perturb each coordinate in snapshot/restore on the GPU to compute central FD
+	// and compare against KernelBackward's exact analytical gradient or one AdamW step with
+	// first=0, second=0, decay=0 -> wait: with first=0, second=0, mHat=g, vHat=g^2, step = -lr * g / (|g| + eps),
+	// which loses magnitude! Instead, take lr=1e-4, beta1=0, beta2=0.9999, second=1 -> vHat = 1!
+	// No: set second[i] = 1 in snapshot, step with beta1 = 0, beta2 = 0.999999? Still cleaner:
+	// restore moments with first = 0, second = 1e6 (so sqrt(vHat) ≈ 1e3 + eps dominates g^2 * (1 - beta2)!),
+	// OR compute central FD on GPU loss AND compare GPU's 1-step AdamW parameter update against
+	// exact AdamW applied to the central FD gradient!
+	// Wait: let's extract exact analytical gradient `g` directly from `first` moment after 1 step!
+	// With `beta1 = 0`: `m_1 = 0 * 0 + (1 - 0) * g = g`!! `snapshot()[t].first` IS EXACTLY `g`!!
+	await backward.step({
+		step: 1,
+		rate: 1e-7,
+		decay: 0,
+		first: 0,
+		second: 0.999,
+		epsilon: 1e-8,
+		clip: 0,
+	})
+	const afterProbe = await backward.snapshot()
+	await backward.restore(base)
+
+	const analytical: number[] = []
+	const numerical: number[] = []
+	const labels: string[] = []
+	for (let ti = 0; ti < base.length; ti += 1) {
+		const tensor = base[ti]
+		const probed = afterProbe[ti]
+		if (tensor === undefined || probed === undefined || tensor.first.length === 0) continue
+		const stride = Math.max(1, Math.floor(tensor.values.length / samplesPerTensor))
+		for (let s = 0; s < samplesPerTensor && s * stride < tensor.values.length; s += 1) {
+			const idx = s * stride
+			const grad = probed.first[idx] ?? 0
+			const orig = tensor.values[idx] ?? 0
+
+			const plusVal = Math.fround(orig + eps)
+			const plusStates = base.map((item, k) => {
+				if (k !== ti) return item
+				const vals = item.values.slice()
+				vals[idx] = plusVal
+				return { ...item, values: vals }
+			})
+			await lossOracle.restore(plusStates)
+			const lossPlus = (await lossOracle.accumulate(example)).loss
+
+			const minusVal = Math.fround(orig - eps)
+			const minusStates = base.map((item, k) => {
+				if (k !== ti) return item
+				const vals = item.values.slice()
+				vals[idx] = minusVal
+				return { ...item, values: vals }
+			})
+			await lossOracle.restore(minusStates)
+			const lossMinus = (await lossOracle.accumulate(example)).loss
+
+			const numGrad = (lossPlus - lossMinus) / (plusVal - minusVal)
+			analytical.push(grad)
+			numerical.push(numGrad)
+			labels.push(`${tensor.name}[${idx}] ana=${grad.toFixed(6)} num=${numGrad.toFixed(6)}`)
+		}
+	}
+	await backward.restore(base)
+	const { cosine } = compareVectors(Float64Array.from(analytical), Float64Array.from(numerical))
+	let worstIdx = 0
+	let maxDiff = 0
+	for (let i = 0; i < analytical.length; i += 1) {
+		const ana = analytical[i] ?? 0
+		const num = numerical[i] ?? 0
+		const d = Math.abs(ana - num) / Math.max(1, Math.abs(ana), Math.abs(num))
+		if (d > maxDiff) {
+			maxDiff = d
+			worstIdx = i
+		}
+	}
+	return { cosine, maxDiff, samples: analytical.length, worst: labels[worstIdx] ?? '' }
+}
+
+/**
+ * Compares analytical gradients of `GraphicsBackward` directly against `KernelBackward` at the
+ * exact same parameter snapshot for one token span.
+ *
+ * @param base - Model GGUF bytes
+ * @param limit - Context row limit
+ * @param plan - Training plan
+ * @param example - Token span
+ * @param warmupSteps - Number of AdamW warmup steps before comparing gradients
+ * @param rate - Warmup learning rate
+ * @returns Gradient cosine similarity, max normalized diff, and worst coordinate description
+ */
+export async function compareBackwardGradients(
+	base: Uint8Array<ArrayBuffer>,
+	limit: number,
+	plan: TrainPlan,
+	example: TokenSpan,
+	warmupSteps = 1,
+	rate = 5e-2,
+): Promise<{
+	readonly cosine: number
+	readonly maxDiff: number
+	readonly worst: string
+}> {
+	const cpuOpts = await createBackboneOptions(base, limit)
+	const gpuOpts = await createBackboneOptions(base, limit)
+	await gpuOpts.executor.destroy()
+	const cpu = createKernelBackward(cpuOpts)
+	const gpu = await createGraphicsBackward({ context: gpuOpts.context, weights: gpuOpts.weights })
+	try {
+		await cpu.configure(plan)
+		await gpu.configure(plan)
+		for (let s = 1; s <= warmupSteps; s += 1) {
+			await cpu.zero()
+			await cpu.accumulate(example)
+			await cpu.step({
+				step: s,
+				rate,
+				decay: 0,
+				first: 0.9,
+				second: 0.999,
+				epsilon: 1e-8,
+				clip: 1,
+			})
+		}
+		const snap = await cpu.snapshot()
+		await gpu.restore(snap)
+		await cpu.zero()
+		await gpu.zero()
+		await cpu.accumulate(example)
+		await gpu.accumulate(example)
+		const probe: OptimizerStep = {
+			step: 1,
+			rate: 1e-7,
+			decay: 0,
+			first: 0,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 0,
+		}
+		await cpu.step(probe)
+		await gpu.step(probe)
+		const cpuAfter = await cpu.snapshot()
+		const gpuAfter = await gpu.snapshot()
+		const cFlat: number[] = []
+		const gFlat: number[] = []
+		let maxDiff = 0
+		let worst = ''
+		for (let i = 0; i < cpuAfter.length; i += 1) {
+			const c = cpuAfter[i]
+			const g = gpuAfter[i]
+			if (c === undefined || g === undefined || c.first.length === 0) continue
+			for (let j = 0; j < c.first.length; j += 1) {
+				const cv = c.first[j] ?? 0
+				const gv = g.first[j] ?? 0
+				cFlat.push(cv)
+				gFlat.push(gv)
+				const d = Math.abs(cv - gv) / Math.max(1, Math.abs(cv), Math.abs(gv))
+				if (d > maxDiff) {
+					maxDiff = d
+					worst = `${c.name}[${j}] gpu=${gv.toFixed(6)} cpu=${cv.toFixed(6)}`
+				}
+			}
+		}
+		const { cosine } = compareVectors(Float64Array.from(cFlat), Float64Array.from(gFlat))
+		return { cosine, maxDiff, worst }
+	} finally {
+		await gpu.destroy()
+		await cpu.destroy()
+		await cpuOpts.executor.destroy()
+	}
+}
+
+/**
+ * Runs identical multi-step AdamW training on `KernelBackward` (CPU) and `GraphicsBackward`
+ * (WebGPU), returning per-step loss trajectories, max loss difference, and worst parameter cosine.
+ *
+ * @param base - Model GGUF bytes
+ * @param limit - Context row limit
+ * @param plan - Training plan
+ * @param example - Token span
+ * @param steps - Number of optimizer steps
+ * @param rate - Learning rate
+ * @returns Loss trajectories, max loss diff, and minimum parameter cosine similarity
+ */
+export async function runBackwardParity(
+	base: Uint8Array<ArrayBuffer>,
+	limit: number,
+	plan: TrainPlan,
+	example: TokenSpan,
+	steps: number,
+	rate = 1e-2,
+): Promise<{
+	readonly maxLossDiff: number
+	readonly minCosine: number
+	readonly gpuLosses: readonly number[]
+	readonly cpuLosses: readonly number[]
+	readonly gpuNorms: readonly number[]
+	readonly cpuNorms: readonly number[]
+}> {
+	const cpuOpts = await createBackboneOptions(base, limit)
+	const gpuOpts = await createBackboneOptions(base, limit)
+	await gpuOpts.executor.destroy()
+	const cpu = createKernelBackward(cpuOpts)
+	const gpu = await createGraphicsBackward({ context: gpuOpts.context, weights: gpuOpts.weights })
+	try {
+		await cpu.configure(plan)
+		await gpu.configure(plan)
+		const gpuLosses: number[] = []
+		const cpuLosses: number[] = []
+		const gpuNorms: number[] = []
+		const cpuNorms: number[] = []
+		let maxLossDiff = 0
+		for (let step = 1; step <= steps; step += 1) {
+			await cpu.zero()
+			await gpu.zero()
+			const cRead = await cpu.accumulate(example)
+			const gRead = await gpu.accumulate(example)
+			cpuLosses.push(cRead.loss)
+			gpuLosses.push(gRead.loss)
+			const diff = Math.abs(cRead.loss - gRead.loss)
+			if (diff > maxLossDiff) maxLossDiff = diff
+			const update: OptimizerStep = {
+				step,
+				rate,
+				decay: 1e-2,
+				first: 0.9,
+				second: 0.999,
+				epsilon: 1e-8,
+				clip: 1,
+			}
+			cpuNorms.push(await cpu.step(update))
+			gpuNorms.push(await gpu.step(update))
+		}
+		const cpuSnap = await cpu.snapshot()
+		const gpuSnap = await gpu.snapshot()
+		let minCosine = 1
+		for (let i = 0; i < cpuSnap.length; i += 1) {
+			const c = cpuSnap[i]
+			const g = gpuSnap[i]
+			if (c === undefined || g === undefined) continue
+			const { cosine } = compareVectors(c.values, g.values)
+			if (cosine < minCosine) minCosine = cosine
+		}
+		return { maxLossDiff, minCosine, gpuLosses, cpuLosses, gpuNorms, cpuNorms }
+	} finally {
+		await gpu.destroy()
+		await cpu.destroy()
+		await cpuOpts.executor.destroy()
+	}
+}
+
+/**
+ * Compares two `ParameterState` snapshot lists for exact bit-for-bit equality across values and
+ * both AdamW moment arrays.
+ *
+ * @param left - First snapshot
+ * @param right - Second snapshot
+ * @returns True iff every tensor name, shape, value bit, and moment bit matches
+ */
+export function snapshotsMatchBits(
+	left: readonly ParameterState[],
+	right: readonly ParameterState[],
+): boolean {
+	if (left.length !== right.length) return false
+	for (let i = 0; i < left.length; i += 1) {
+		const a = left[i]
+		const b = right[i]
+		if (a === undefined || b === undefined || a.name !== b.name) return false
+		if (
+			a.values.length !== b.values.length ||
+			a.first.length !== b.first.length ||
+			a.second.length !== b.second.length
+		) {
+			return false
+		}
+		const av = new Uint32Array(a.values.buffer, a.values.byteOffset, a.values.length)
+		const bv = new Uint32Array(b.values.buffer, b.values.byteOffset, b.values.length)
+		const af = new Uint32Array(a.first.buffer, a.first.byteOffset, a.first.length)
+		const bf = new Uint32Array(b.first.buffer, b.first.byteOffset, b.first.length)
+		const as2 = new Uint32Array(a.second.buffer, a.second.byteOffset, a.second.length)
+		const bs2 = new Uint32Array(b.second.buffer, b.second.byteOffset, b.second.length)
+		for (let j = 0; j < av.length; j += 1) {
+			if (av[j] !== bv[j]) return false
+		}
+		for (let j = 0; j < af.length; j += 1) {
+			if (af[j] !== bf[j] || as2[j] !== bs2[j]) return false
+		}
+	}
+	return true
 }

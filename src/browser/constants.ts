@@ -125,3 +125,33 @@ export const CACHE_STORES: IndexedDBSchema = Object.freeze({
 	entries: Object.freeze({ path: 'key' }),
 	pieces: Object.freeze({ path: Object.freeze(['key', 'index']) }),
 })
+
+/**
+ * Holds the module bootstrap source that `createWorkerForward` spawns inside a dedicated WebGPU
+ * Module Worker: it imports the address passed in the first message and hands `self` to
+ * `createGraphicsWorker`.
+ *
+ * @example
+ * ```ts
+ * new Blob([GRAPHICS_WORKER_BOOTSTRAP], { type: 'text/javascript' })
+ * ```
+ */
+export const GRAPHICS_WORKER_BOOTSTRAP: string =
+	"self.addEventListener('message', (event) => { const { address, setup } = event.data; import(address).then((module) => { const create = typeof module.createGraphicsWorker === 'function' ? module.createGraphicsWorker : undefined; if (create === undefined) throw new TypeError('it exports no createGraphicsWorker function'); const worker = create(self); worker.initialize(setup) }).catch((error) => self.postMessage({ error: 'The graphics worker cannot load ' + address + ': ' + (error instanceof Error ? error.message : String(error)) })) }, { once: true })"
+
+/**
+ * Holds buffer sizing and uniform slab limits used by `GraphicsBackward`.
+ *
+ * @example
+ * ```ts
+ * BACKWARD_LIMITS.scalarBytes // 12
+ * ```
+ */
+export const BACKWARD_LIMITS = Object.freeze({
+	uniformStride: 256,
+	uniformWords: 64,
+	uniformCapacity: 2048,
+	scalarWords: 260,
+	scalarBytes: 12,
+	bufferLimit: 2 * 1024 * 1024 * 1024,
+})

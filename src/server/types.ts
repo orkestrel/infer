@@ -426,10 +426,10 @@ export interface ForwardCall {
  *
  * @example
  * ```ts
- * const started: WorkerForward = { forward: new KernelForward({ context, weights, executor }), executor, stop }
+ * const started: ForwardWorkerState = { forward: new KernelForward({ context, weights, executor }), executor, stop }
  * ```
  */
-export interface WorkerForward {
+export interface ForwardWorkerState {
 	/** Holds the CPU half the worker runs each command on. */
 	readonly forward: Required<ForwardInterface>
 	/** Holds the started executor its kernels run on, which the worker destroys. */
