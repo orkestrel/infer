@@ -2582,6 +2582,7 @@ export const WASM_OPCODES = Object.freeze({
 	block: 0x02,
 	loop: 0x03,
 	if: 0x04,
+	else: 0x05,
 	end: 0x0b,
 	br: 0x0c,
 	brIf: 0x0d,
@@ -2592,6 +2593,7 @@ export const WASM_OPCODES = Object.freeze({
 	localSet: 0x21,
 	i32Load: 0x28,
 	f32Load: 0x2a,
+	f64Load: 0x2b,
 	i32Load8S: 0x2c,
 	i32Load8U: 0x2d,
 	i32Load16U: 0x2f,
@@ -2611,9 +2613,12 @@ export const WASM_OPCODES = Object.freeze({
 	f32Ne: 0x5c,
 	f32Lt: 0x5d,
 	f32Gt: 0x5e,
+	f64Eq: 0x61,
 	f64Ne: 0x62,
 	f64Lt: 0x63,
 	f64Gt: 0x64,
+	f64Le: 0x65,
+	f64Ge: 0x66,
 	i32Add: 0x6a,
 	i32Sub: 0x6b,
 	i32Mul: 0x6c,
@@ -2623,13 +2628,20 @@ export const WASM_OPCODES = Object.freeze({
 	i32Or: 0x72,
 	i32Shl: 0x74,
 	i32ShrU: 0x76,
+	i64Add: 0x7c,
+	i64Sub: 0x7d,
+	i64And: 0x83,
+	i64Or: 0x84,
 	i64Shl: 0x86,
+	i64ShrU: 0x88,
 	f32Abs: 0x8b,
+	f32Sqrt: 0x91,
 	f32Add: 0x92,
 	f32Sub: 0x93,
 	f32Mul: 0x94,
 	f32Div: 0x95,
 	f32Max: 0x97,
+	f64Abs: 0x99,
 	f64Neg: 0x9a,
 	f64Floor: 0x9c,
 	f64Sqrt: 0x9f,
@@ -2637,13 +2649,18 @@ export const WASM_OPCODES = Object.freeze({
 	f64Sub: 0xa1,
 	f64Mul: 0xa2,
 	f64Div: 0xa3,
+	i32WrapI64: 0xa7,
 	i32TruncF64S: 0xaa,
 	i64ExtendI32S: 0xac,
+	i64ExtendI32U: 0xad,
+	f32ConvertI32S: 0xb2,
 	f32ConvertI32U: 0xb3,
 	f32DemoteF64: 0xb6,
+	f64ConvertI32S: 0xb7,
 	f64ConvertI32U: 0xb8,
 	f64PromoteF32: 0xbb,
 	i32ReinterpretF32: 0xbc,
+	i64ReinterpretF64: 0xbd,
 	f32ReinterpretI32: 0xbe,
 	f64ReinterpretI64: 0xbf,
 	simd: 0xfd,
@@ -2704,9 +2721,12 @@ export const WASM_SIMD = Object.freeze({
 	i32LowU: 0xa9,
 	i32Shl: 0xab,
 	i32Add: 0xae,
+	i32Sub: 0xb1,
+	i32Mul: 0xb5,
 	i32MinS: 0xb6,
 	i32Dot: 0xba,
 	abs: 0xe0,
+	sqrt: 0xe3,
 	add: 0xe4,
 	sub: 0xe5,
 	mul: 0xe6,
@@ -2715,6 +2735,7 @@ export const WASM_SIMD = Object.freeze({
 	truncate: 0xf8,
 	convert: 0xfa,
 	madd: 0x105,
+	i32RelaxedDotAdd: 0x113,
 } as const)
 
 /**
@@ -3292,6 +3313,19 @@ export const THREAD_OPCODES = Object.freeze({
 	convolve: 10,
 	recur: 11,
 	attendTile: 12,
+	quantizeQ8_0Share: 13,
+	quantizeQ8_KShare: 14,
+	multiplyTranspose: 15,
+	multiplyTransposeBF16: 16,
+	multiplyTransposeQ5_0: 17,
+	multiplyTransposeQ8_0: 18,
+	multiplyTransposeQ4_K: 19,
+	multiplyTransposeQ6_K: 20,
+	normalize: 21,
+	rotate: 22,
+	unit: 23,
+	decay: 24,
+	add: 25,
 } as const)
 
 /**
@@ -4055,3 +4089,142 @@ export const ADAPTER_FORMATS = Object.freeze(['F32', 'F16', 'BF16'] as const)
  * ```
  */
 export const ADAPTER_TENSOR_PATTERN = /^blk\.(\d+)\.([a-z0-9_]+)\.weight\.(lora_a|lora_b)$/
+
+/**
+ * Holds the vocabulary strip width used by strip-mined cross-entropy scoring and readout passes.
+ *
+ * @example
+ * ```ts
+ * VOCABULARY_STRIP // 16384
+ * ```
+ */
+export const VOCABULARY_STRIP = 16_384
+
+/**
+ * Holds the minimum activation row count at which `ThreadExecutor` dispatches activation
+ * quantization across worker threads instead of quantizing on the calling thread.
+ *
+ * @example
+ * ```ts
+ * QUANTIZE_PARALLEL_THRESHOLD // 8
+ * ```
+ */
+export const QUANTIZE_PARALLEL_THRESHOLD = 8
+
+/**
+ * Lists the attention KV cache element formats admitted by paged batch scheduling.
+ *
+ * @example
+ * ```ts
+ * CACHE_FORMATS.includes('Q8_0') // true
+ * ```
+ */
+export const CACHE_FORMATS = Object.freeze(['F32', 'F16', 'Q8_0'] as const)
+
+/**
+ * Lists the tensor formats admitted in a full-rank section patch GGUF file, each widened to `F32`
+ * on load.
+ *
+ * @example
+ * ```ts
+ * SECTION_FORMATS.includes('Q8_0') // true
+ * ```
+ */
+export const SECTION_FORMATS = Object.freeze(['F32', 'BF16', 'Q8_0'] as const)
+
+/**
+ * Lists the GGUF tensor target stems a full-rank `Section` patch can override across decoder
+ * blocks and top-level readout weights.
+ *
+ * @example
+ * ```ts
+ * SECTION_TARGETS.includes('output') // true
+ * ```
+ */
+export const SECTION_TARGETS = Object.freeze([
+	'attn_norm',
+	'attn_q',
+	'attn_k',
+	'attn_v',
+	'attn_q_norm',
+	'attn_k_norm',
+	'attn_output',
+	'attn_qkv',
+	'attn_gate',
+	'ssm_beta',
+	'ssm_alpha',
+	'ssm_conv1d',
+	'ssm_dt',
+	'ssm_a',
+	'ssm_norm',
+	'ssm_out',
+	'ffn_norm',
+	'post_attention_norm',
+	'ffn_gate',
+	'ffn_up',
+	'ffn_down',
+	'token_embd',
+	'output_norm',
+	'output',
+] as const)
+
+/**
+ * Maps each full-rank section target stem to its GGUF tensor suffix.
+ *
+ * @example
+ * ```ts
+ * SECTION_TARGET_SUFFIXES.ssm_dt // 'ssm_dt.bias'
+ * ```
+ */
+export const SECTION_TARGET_SUFFIXES = Object.freeze({
+	attn_norm: 'attn_norm.weight',
+	attn_q: 'attn_q.weight',
+	attn_k: 'attn_k.weight',
+	attn_v: 'attn_v.weight',
+	attn_q_norm: 'attn_q_norm.weight',
+	attn_k_norm: 'attn_k_norm.weight',
+	attn_output: 'attn_output.weight',
+	attn_qkv: 'attn_qkv.weight',
+	attn_gate: 'attn_gate.weight',
+	ssm_beta: 'ssm_beta.weight',
+	ssm_alpha: 'ssm_alpha.weight',
+	ssm_conv1d: 'ssm_conv1d.weight',
+	ssm_dt: 'ssm_dt.bias',
+	ssm_a: 'ssm_a',
+	ssm_norm: 'ssm_norm.weight',
+	ssm_out: 'ssm_out.weight',
+	ffn_norm: 'ffn_norm.weight',
+	post_attention_norm: 'post_attention_norm.weight',
+	ffn_gate: 'ffn_gate.weight',
+	ffn_up: 'ffn_up.weight',
+	ffn_down: 'ffn_down.weight',
+	token_embd: 'token_embd.weight',
+	output_norm: 'output_norm.weight',
+	output: 'output.weight',
+} as const)
+
+/**
+ * Maps each GGUF section patch metadata entry to its key text.
+ *
+ * @example
+ * ```ts
+ * SECTION_KEYS.role // 'general.type'
+ * ```
+ */
+export const SECTION_KEYS = Object.freeze({
+	role: 'general.type',
+	version: 'orkestrel.patch.version',
+	base: 'orkestrel.base',
+} as const)
+
+/**
+ * Matches one GGUF section patch tensor name: a block tensor (`blk.<layer>.<suffix>`) or a
+ * top-level tensor (`token_embd.weight`, `output_norm.weight`, or `output.weight`).
+ *
+ * @example
+ * ```ts
+ * SECTION_TENSOR_PATTERN.test('blk.0.ffn_down.weight') // true
+ * ```
+ */
+export const SECTION_TENSOR_PATTERN =
+	/^(?:blk\.(\d+)\.([a-z0-9_]+(?:\.(?:weight|bias))?)|(token_embd|output_norm|output)\.weight)$/

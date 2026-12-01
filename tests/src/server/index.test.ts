@@ -25,6 +25,7 @@ describe('src server entry', () => {
 				'isForwardSetup',
 				'isMatrixLayout',
 				'isWeightLayout',
+				'sectionToOptions',
 				'serveRange',
 			].toSorted(),
 		)

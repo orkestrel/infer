@@ -4,6 +4,7 @@ import { MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import {
 	compileKernel,
 	computeActivationOffset,
+	computeMemoryLayout,
 	computeProjection,
 	CONTROL_SLOTS,
 	isLearnError,
@@ -18,7 +19,10 @@ import { NodeThreadHost } from '@src/server'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	BROKEN_PROGRAM,
+	BLOCK_ARCHITECTURE,
+	BLOCK_LIMIT,
 	computeRelativeError,
+	createBlockContext,
 	createContext,
 	createProgramHost,
 	EXITING_PROGRAM,
@@ -57,8 +61,10 @@ const GATED = GATE.count * GATE.width
 const FAULT_WAIT = 3_000
 
 describe('NodeThreadHost', () => {
-	it('sizes itself one below the processors, or as told', () => {
-		expect(new NodeThreadHost().size).toBe(Math.max(1, availableParallelism() - 1))
+	it('sizes itself to physical cores by default, or as told', () => {
+		const logical = availableParallelism()
+		const expected = logical >= 4 ? Math.max(1, Math.floor(logical / 2)) : Math.max(1, logical - 1)
+		expect(new NodeThreadHost().size).toBe(expected)
 		expect(new NodeThreadHost({ size: 2 }).size).toBe(2)
 		expect(captureError(() => new NodeThreadHost({ size: 0 }))).toMatchObject({ code: 'ARGUMENT' })
 	})
@@ -89,6 +95,138 @@ describe('NodeThreadHost', () => {
 			true,
 		)
 		await serial.destroy()
+	})
+
+	it('dispatches parallel quantizeQ8_0Share, multiplyTranspose, and fused normalize/rotate/unit/decay/add across three workers to serial bits', async () => {
+		const threadedBlock = createBlockContext('Q8_0', 10, { strict: true, shared: true })
+		const singleBlock = createBlockContext('Q8_0', 10, { strict: true, shared: true })
+		const blockLayout = computeMemoryLayout(BLOCK_ARCHITECTURE, BLOCK_LIMIT)
+		const blockExec = new ThreadExecutor(new NodeThreadHost({ size: 3 }))
+		const blockSerial = new SerialExecutor()
+		onTestFinished(() => blockExec.destroy())
+		await blockExec.start(threadedBlock.context)
+		await blockSerial.start(singleBlock.context)
+		const qCmd = threadedBlock.command
+		blockExec.multiply(qCmd)
+		blockSerial.multiply(qCmd)
+		expect(
+			matchesBits(
+				readRegion(
+					threadedBlock.context.memory,
+					blockLayout.activations + qCmd.output,
+					qCmd.count * qCmd.rows,
+				),
+				readRegion(
+					singleBlock.context.memory,
+					blockLayout.activations + qCmd.output,
+					qCmd.count * qCmd.rows,
+				),
+			),
+		).toBe(true)
+		const tCmd = {
+			weight: blockLayout.weights,
+			format: 'Q8_0' as const,
+			rows: 5,
+			columns: qCmd.columns,
+			input: 0,
+			output: 5000,
+			stride: 8,
+			count: 4,
+		}
+		blockExec.multiplyTranspose(tCmd)
+		blockSerial.multiplyTranspose(tCmd)
+		expect(
+			matchesBits(
+				readRegion(threadedBlock.context.memory, blockLayout.activations + 5000, 4 * qCmd.columns),
+				readRegion(singleBlock.context.memory, blockLayout.activations + 5000, 4 * qCmd.columns),
+			),
+		).toBe(true)
+		await blockSerial.destroy()
+
+		const threaded = createContext({ shared: true })
+		const single = createContext({ shared: true })
+		const layout = computeMemoryLayout(TEST_ARCHITECTURE, 48)
+		const exec = new ThreadExecutor(new NodeThreadHost({ size: 3 }))
+		const ser = new SerialExecutor()
+		onTestFinished(() => exec.destroy())
+		await exec.start(threaded)
+		await ser.start(single)
+		for (const ctx of [threaded, single]) {
+			const table = new Float64Array(ctx.memory.buffer, layout.quantized, 12 * 8)
+			for (let index = 0; index < 48; index += 1) {
+				table[2 * index] = Math.cos((index + 1) * 0.1)
+				table[2 * index + 1] = Math.sin((index + 1) * 0.1)
+			}
+		}
+		const base = layout.activations
+		for (const target of [exec, ser]) {
+			target.normalize({
+				gain: layout.weights,
+				source: base,
+				target: base + 512,
+				rows: 8,
+				width: 32,
+				epsilon: 1e-5,
+			})
+			target.rotate({
+				base: base + 1024,
+				stride: 64,
+				heads: 4,
+				head: 16,
+				pairs: 4,
+				interleaved: true,
+				table: layout.quantized,
+				count: 10,
+			})
+			target.unit({
+				base: base + 2048,
+				stride: 64,
+				rows: 4,
+				width: 16,
+				epsilon: 1e-6,
+				count: 10,
+			})
+			target.decay({
+				base: base + 3072,
+				stride: 16,
+				bias: layout.weights,
+				factor: layout.weights + 64,
+				values: 4,
+				count: 10,
+			})
+			target.add({ base: base + 4096, source: base + 9000, length: 4200 })
+		}
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, base + 512, 8 * 32),
+				readRegion(single.memory, base + 512, 8 * 32),
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, base + 1024, 10 * 64),
+				readRegion(single.memory, base + 1024, 10 * 64),
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, base + 2048, 10 * 64),
+				readRegion(single.memory, base + 2048, 10 * 64),
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, base + 3072, 10 * 16),
+				readRegion(single.memory, base + 3072, 10 * 16),
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, base + 4096, 4200),
+				readRegion(single.memory, base + 4096, 4200),
+			),
+		).toBe(true)
+		await ser.destroy()
 	})
 
 	it('runs fast gate shares on three workers to the bits of the TypeScript reference', async () => {

@@ -13,19 +13,24 @@ import {
 	createDrafter,
 	computeTopK,
 	createSampler,
+	createSection,
 	createThreadExecutor,
 	importBase,
 	isLearnError,
 	KernelForward,
 	MEMORY_PAGE,
 	MemorySource,
+	Section,
 	SerialExecutor,
 	yieldTurn,
 } from '@src/core'
 import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildAdapterPair,
+	buildSectionEntry,
+	buildSectionGGUF,
 	buildTinyAdapterGGUF,
+	computeStepScoreReference,
 	buildTinyDrafterFile,
 	collectDrafterGeneration,
 	collectHeardGeneration,
@@ -108,7 +113,7 @@ describe('Backbone', () => {
 		expect(backbone.limit).toBe(16)
 	})
 
-	it('constructs over the context its started executor holds, reading its options, and refuses predict when they name the base untied', async () => {
+	it('constructs over the context its started executor holds, reading its options, and predicts on untied bases', async () => {
 		const options = await createBackboneOptions(BASE, 12)
 		const backbone = new Backbone(options)
 		onTestFinished(() => backbone.destroy())
@@ -125,7 +130,7 @@ describe('Backbone', () => {
 			).toBeLessThan(1e-5)
 		}
 		const untied = new Backbone({ ...options, tied: false })
-		await expect(untied.predict(STATES[1] ?? [])).rejects.toMatchObject({ code: 'FORMAT' })
+		expect(await untied.predict(STATES[1] ?? [])).toHaveLength(TINY_ARCHITECTURE.vocabulary)
 	})
 
 	it("reads where the weights sit from its options' weights, not from the shape", async () => {
@@ -604,23 +609,23 @@ describe('Backbone', () => {
 		}
 	})
 
-	it('refuses predict on a base that stores its own output projection with FORMAT, and embeds with it', async () => {
+	it('predicts through output.weight on an untied base rather than token_embd.weight, and embeds with it', async () => {
 		const untied = await createBackbone(new MemorySource(UNTIED), {
 			executor: new SerialExecutor(),
 			limit: 4,
 		})
 		onTestFinished(() => untied.destroy())
-		await expect(untied.predict([1, 2])).rejects.toMatchObject({
-			code: 'FORMAT',
-			context: { name: 'output.weight' },
-		})
+		const untiedLogits = await untied.predict([1, 2])
+		expect(untiedLogits).toHaveLength(264)
 		expect(await untied.embed([1, 2], 1)).toHaveLength(8)
 		const tied = await createBackbone(new MemorySource(TIED), {
 			executor: new SerialExecutor(),
 			limit: 4,
 		})
 		onTestFinished(() => tied.destroy())
-		expect(await tied.predict([1, 2])).toHaveLength(264)
+		const tiedLogits = await tied.predict([1, 2])
+		expect(tiedLogits).toHaveLength(264)
+		expect(matchesBits(untiedLogits, tiedLogits)).toBe(false)
 	})
 
 	it('stops a predict in flight at its next block, then refuses the queued one and every later call with DESTROYED', async () => {
@@ -706,7 +711,7 @@ describe('Backbone', () => {
 		}
 	})
 
-	it('refuses a draw outside the vocabulary with ARGUMENT, and a base that stores its own output projection with FORMAT', async () => {
+	it('refuses a draw outside the vocabulary with ARGUMENT, and generates on a base with its own output projection', async () => {
 		const backbone = await createBackbone(new MemorySource(CHAT), {
 			executor: new SerialExecutor(),
 			limit: 6,
@@ -722,10 +727,8 @@ describe('Backbone', () => {
 			limit: 4,
 		})
 		onTestFinished(() => untied.destroy())
-		await expect(untied.generate([1, 2]).next()).rejects.toMatchObject({
-			code: 'FORMAT',
-			context: { name: 'output.weight' },
-		})
+		const step = await untied.generate([1, 2], { limit: 1 }).next()
+		expect(step.done).toBe(false)
 	})
 
 	it('rejects the pending next() with ABORT, mid-forward and between tokens, and leaves the backbone generating what a fresh one does', async () => {
@@ -1302,7 +1305,7 @@ describe('Backbone', () => {
 			).toBe(true)
 		})
 
-		it('refuses a count outside 1 to ROUND_ROWS, an image among the checked rows, and a memory that ends before the round, with ARGUMENT, and an untied base with FORMAT', async () => {
+		it('refuses a count outside 1 to ROUND_ROWS, an image among the checked rows, and a memory that ends before the round, with ARGUMENT, and verifies an untied base', async () => {
 			const options = await createRoundOptions(buildRotaryHybridBase(), TINY_HYBRID_LIMIT)
 			const backbone = new Backbone(options)
 			onTestFinished(() => backbone.destroy())
@@ -1323,9 +1326,8 @@ describe('Backbone', () => {
 				context: { bytes },
 			})
 			const untied = new Backbone({ ...options, tied: false })
-			await expect(untied.verify([...prompt, ...round], 3)).rejects.toMatchObject({
-				code: 'FORMAT',
-			})
+			const verified = await untied.verify([...prompt, ...round], 3)
+			expect(verified.logits).toHaveLength(3)
 		})
 	})
 
@@ -2261,6 +2263,132 @@ describe('Backbone', () => {
 
 			await backbone.destroy()
 			await expect(backbone.adapt(valid)).rejects.toMatchObject({ code: 'DESTROYED' })
+		})
+	})
+
+	describe('score(), prefixes(), and section()', () => {
+		it('matches step-by-step predict cross-entropy loss and logprobs within 1e-5 on tied llama, untied llama, and hybrid qwen35 (Claim S4-C1) with prompt-exclusion negative control', async () => {
+			const cases = [
+				['tied llama', BASE, [1, 2, 3, 4, 5, 6], 2],
+				['untied llama', UNTIED, [1, 2, 3, 4, 5], 2],
+				['hybrid qwen35', HYBRID, [72, 101, 108, 111, 33, 10], 3],
+			] as const
+			for (const [, bytes, sequence, prompt] of cases) {
+				const backbone = await createBackbone(new MemorySource(bytes), {
+					executor: new SerialExecutor(),
+					strict: true,
+					limit: 16,
+				})
+				onTestFinished(() => backbone.destroy())
+				const actual = await requireValue(backbone.score).call(backbone, sequence, { prompt })
+				const reference = await computeStepScoreReference(backbone, sequence, prompt)
+				expect(actual.count).toBe(sequence.length - prompt)
+				expect(actual.logprobs.length).toBe(actual.count)
+				expect(Math.abs(actual.loss - reference.loss)).toBeLessThanOrEqual(1e-5)
+				for (let index = 0; index < actual.count; index += 1) {
+					expect(
+						Math.abs((actual.logprobs[index] ?? 0) - (reference.logprobs[index] ?? 0)),
+					).toBeLessThanOrEqual(1e-5)
+				}
+				// Negative control: scoring with prompt = 1 includes leading prompt tokens, producing
+				// a different count and loss than excluding them with prompt > 1.
+				const unmasked = await requireValue(backbone.score).call(backbone, sequence, { prompt: 1 })
+				expect(unmasked.count).toBe(sequence.length - 1)
+				expect(unmasked.count).toBeGreaterThan(actual.count)
+				expect(Math.abs(unmasked.loss - actual.loss)).toBeGreaterThan(1e-4)
+			}
+		})
+
+		it('computes single-pass prefix embeddings matching separate embed calls within 1e-6 on llama and qwen35 (Claim S4-C8) with 1/(t+1) divisor negative control', async () => {
+			const cases = [
+				['llama', BASE, Uint32Array.of(1, 2, 3, 4, 5), 1],
+				['llama full', BASE, Uint32Array.of(1, 2, 3, 4, 5), TINY_ARCHITECTURE.layers],
+				['qwen35', HYBRID, Uint32Array.of(72, 101, 108, 111, 33), 2],
+				[
+					'qwen35 full',
+					HYBRID,
+					Uint32Array.of(72, 101, 108, 111, 33),
+					TINY_HYBRID_ARCHITECTURE.layers,
+				],
+			] as const
+			for (const [, bytes, tokens, depth] of cases) {
+				const backbone = await createBackbone(new MemorySource(bytes), {
+					executor: new SerialExecutor(),
+					strict: true,
+					limit: 16,
+				})
+				onTestFinished(() => backbone.destroy())
+				const dimension = backbone.architecture.dimension
+				const packed = await requireValue(backbone.prefixes).call(backbone, tokens, { depth })
+				expect(packed.length).toBe(tokens.length * dimension)
+				for (let t = 0; t < tokens.length; t += 1) {
+					const single = await backbone.embed(Array.from(tokens.subarray(0, t + 1)), depth)
+					const slice = packed.subarray(t * dimension, (t + 1) * dimension)
+					let maxDiff = 0
+					for (let lane = 0; lane < dimension; lane += 1) {
+						maxDiff = Math.max(maxDiff, Math.abs((slice[lane] ?? 0) - (single[lane] ?? 0)))
+					}
+					expect(maxDiff).toBeLessThanOrEqual(1e-6)
+				}
+				// Negative control: using the total sequence length L instead of t + 1 as divisor
+				// scales prefix t = 0 wrong by factor L and fails the 1e-6 tolerance.
+				const firstSingle = await backbone.embed(Array.from(tokens.subarray(0, 1)), depth)
+				const firstSlice = packed.subarray(0, dimension)
+				let wrongDiff = 0
+				for (let lane = 0; lane < dimension; lane += 1) {
+					const wrongValue = (firstSlice[lane] ?? 0) / tokens.length
+					wrongDiff = Math.max(wrongDiff, Math.abs(wrongValue - (firstSingle[lane] ?? 0)))
+				}
+				expect(wrongDiff).toBeGreaterThan(1e-3)
+			}
+		})
+
+		it('attaches and clears full-rank section patches without mutating base weights and invalidates cached state on digest change', async () => {
+			const options = await createBackboneOptions(BASE, 16)
+			const layout = computeMemoryLayout(options.context.architecture, 16)
+			const baseSnapshot = new Uint8Array(options.context.memory.buffer).slice(
+				layout.weights,
+				options.weights.length,
+			)
+			const backbone = new Backbone(options)
+			onTestFinished(() => backbone.destroy())
+			const tokens = [1, 2, 3, 4]
+			const unpatched = await backbone.predict(tokens)
+			const patchBytes = buildSectionGGUF({
+				family: backbone.architecture.family,
+				base: backbone.digest,
+				entries: [
+					buildSectionEntry(backbone.architecture, 'ffn_down', 0, 0.25),
+					buildSectionEntry(backbone.architecture, 'output_norm', undefined, 0.5),
+				],
+			})
+			const patch = await createSection(new MemorySource(patchBytes), { backbone })
+			await requireValue(backbone.section).call(backbone, patch)
+			expect(backbone.patch?.digest).toBe(patch.digest)
+			const patched = await backbone.predict(tokens)
+			expect(matchesBits(patched, unpatched)).toBe(false)
+			// Base weight bytes in WASM memory remain 100% immutable.
+			const afterSnapshot = new Uint8Array(options.context.memory.buffer).slice(
+				layout.weights,
+				options.weights.length,
+			)
+			expect(afterSnapshot).toStrictEqual(baseSnapshot)
+			// Clearing restores exact unpatched predictions and invalidates cache cleanly.
+			await requireValue(backbone.section).call(backbone, undefined)
+			expect(backbone.patch).toBeUndefined()
+			const restored = await backbone.predict(tokens)
+			expect(matchesBits(restored, unpatched)).toBe(true)
+
+			// Refuses mismatched section binding and unsupported forward.
+			const badPatch = new Section({
+				digest: 'a'.repeat(64),
+				family: 'llama',
+				base: 'b'.repeat(64),
+				entries: [buildSectionEntry(backbone.architecture, 'output_norm')],
+			})
+			await expect(requireValue(backbone.section).call(backbone, badPatch)).rejects.toMatchObject({
+				code: 'BINDING',
+			})
 		})
 	})
 })

@@ -10,11 +10,14 @@ import type {
 	MixerOptions,
 	RotaryPosition,
 	RoundLayout,
+	SectionInterface,
 	WeightLayout,
 } from '../types.js'
+import { CONVOLUTION_TAPS } from '../constants.js'
 import { LearnError } from '../errors.js'
 import {
 	applyLayerAdapters,
+	applySectionMatrix,
 	buildRunCommands,
 	computeChannels,
 	computeDecay,
@@ -22,7 +25,9 @@ import {
 	computeMemoryLayout,
 	computeMixers,
 	computeRoundLayout,
+	computeRowScale,
 	computeSigmoid,
+	exponentiate,
 	writeNormedRows,
 	writeUnitRows,
 } from '../helpers.js'
@@ -62,6 +67,7 @@ export class DeltaMixer implements MixerInterface {
 	readonly #round: RoundLayout
 	readonly #ranks: ReadonlyMap<number, number>
 	readonly #view: Float32Array
+	#patch: SectionInterface | undefined
 
 	/**
 	 * Creates the delta mixer of a hybrid backbone.
@@ -110,8 +116,10 @@ export class DeltaMixer implements MixerInterface {
 		_positions?: readonly RotaryPosition[],
 		keep = false,
 		adapter?: AdapterInterface,
+		patch?: SectionInterface,
 	): void {
-		const [block] = this.#read(layer)
+		const [block, cache] = this.#read(layer)
+		this.#patch = patch
 		const { architecture, strict } = this.#context
 		const { dimension, epsilon } = architecture
 		const channels = computeChannels(this.#delta)
@@ -121,24 +129,112 @@ export class DeltaMixer implements MixerInterface {
 		const inner = values * head
 		const view = this.#view
 		if (keep) this.#check(count)
-		writeNormedRows(
-			view,
-			block.delta / 4,
-			activations + this.#layout.residual,
-			activations + normed,
-			count,
-			dimension,
-			epsilon,
-		)
-		for (const command of buildRunCommands(
-			block.projection,
-			dimension,
-			normed,
-			projected,
-			stride,
-			count,
-		)) {
-			this.#executor.multiply(command)
+		const normPatch = patch?.entry('attn_norm', layer)
+		if (normPatch !== undefined) {
+			this.#normalizeOverride(
+				normPatch.values,
+				activations + this.#layout.residual,
+				activations + normed,
+				count,
+				dimension,
+				epsilon,
+			)
+		} else if (this.#executor.normalize !== undefined) {
+			this.#executor.normalize({
+				gain: block.delta,
+				source: activations + this.#layout.residual,
+				target: activations + normed,
+				rows: count,
+				width: dimension,
+				epsilon,
+			})
+		} else {
+			writeNormedRows(
+				view,
+				block.delta / 4,
+				activations + this.#layout.residual,
+				activations + normed,
+				count,
+				dimension,
+				epsilon,
+			)
+		}
+		const qkvPatch = patch?.entry('attn_qkv', layer)
+		const gatePatch = patch?.entry('attn_gate', layer)
+		const betaPatch = patch?.entry('ssm_beta', layer)
+		const alphaPatch = patch?.entry('ssm_alpha', layer)
+		if (
+			qkvPatch === undefined ||
+			gatePatch === undefined ||
+			betaPatch === undefined ||
+			alphaPatch === undefined
+		) {
+			for (const command of buildRunCommands(
+				block.projection,
+				dimension,
+				normed,
+				projected,
+				stride,
+				count,
+			)) {
+				this.#executor.multiply(command)
+			}
+		}
+		if (qkvPatch !== undefined) {
+			applySectionMatrix(
+				view,
+				qkvPatch.values,
+				0,
+				qkvPatch.rows,
+				dimension,
+				activations + normed,
+				activations + projected,
+				stride,
+				count,
+				strict,
+			)
+		}
+		if (gatePatch !== undefined) {
+			applySectionMatrix(
+				view,
+				gatePatch.values,
+				0,
+				gatePatch.rows,
+				dimension,
+				activations + normed,
+				activations + projected + channels,
+				stride,
+				count,
+				strict,
+			)
+		}
+		if (betaPatch !== undefined) {
+			applySectionMatrix(
+				view,
+				betaPatch.values,
+				0,
+				betaPatch.rows,
+				dimension,
+				activations + normed,
+				activations + projected + channels + inner,
+				stride,
+				count,
+				strict,
+			)
+		}
+		if (alphaPatch !== undefined) {
+			applySectionMatrix(
+				view,
+				alphaPatch.values,
+				0,
+				alphaPatch.rows,
+				dimension,
+				activations + normed,
+				activations + projected + channels + inner + values,
+				stride,
+				count,
+				strict,
+			)
 		}
 		applyLayerAdapters(
 			view,
@@ -162,24 +258,61 @@ export class DeltaMixer implements MixerInterface {
 			const rows = activations + projected
 			view.copyWithin(this.#kept(layer), rows, rows + count * stride)
 		}
-		this.#advance(layer, block, count)
+		this.#advance(layer, block, cache, count, patch)
 		const { gated } = this.#layout
+		const ssmNormPatch = patch?.entry('ssm_norm', layer)
 		for (let token = 0; token < count; token += 1) {
 			const row = activations + gated + 2 * token * inner
-			writeNormedRows(view, block.norm / 4, row + inner, row + inner, values, head, epsilon)
+			if (ssmNormPatch !== undefined) {
+				this.#normalizeOverride(
+					ssmNormPatch.values,
+					row + inner,
+					row + inner,
+					values,
+					head,
+					epsilon,
+				)
+			} else if (this.#executor.normalize !== undefined) {
+				this.#executor.normalize({
+					gain: block.norm,
+					source: row + inner,
+					target: row + inner,
+					rows: values,
+					width: head,
+					epsilon,
+				})
+			} else {
+				writeNormedRows(view, block.norm / 4, row + inner, row + inner, values, head, epsilon)
+			}
 			const gate = activations + projected + token * stride + channels
 			view.copyWithin(row, gate, gate + inner)
 		}
 		this.#executor.gate({ input: gated, output: product, width: inner, count })
-		for (const command of buildRunCommands(
-			[block.output],
-			inner,
-			product,
-			normed,
-			dimension,
-			count,
-		)) {
-			this.#executor.multiply(command)
+		const outPatch = patch?.entry('ssm_out', layer)
+		if (outPatch !== undefined) {
+			applySectionMatrix(
+				view,
+				outPatch.values,
+				0,
+				outPatch.rows,
+				inner,
+				activations + product,
+				activations + normed,
+				dimension,
+				count,
+				strict,
+			)
+		} else {
+			for (const command of buildRunCommands(
+				[block.output],
+				inner,
+				product,
+				normed,
+				dimension,
+				count,
+			)) {
+				this.#executor.multiply(command)
+			}
 		}
 		applyLayerAdapters(
 			view,
@@ -221,18 +354,24 @@ export class DeltaMixer implements MixerInterface {
 	 * ```
 	 */
 	replay(layer: number, count: number): void {
-		const [block] = this.#read(layer)
+		const [block, cache] = this.#read(layer)
 		this.#check(count)
 		if (count === 0) return
 		const rows = this.#layout.activations + this.#layout.projected
 		const kept = this.#kept(layer)
 		this.#view.copyWithin(rows, kept, kept + count * computeDeltaProjection(this.#delta))
-		this.#advance(layer, block, count)
+		this.#advance(layer, block, cache, count, this.#patch)
 	}
 
 	// Runs the convolution over `count` fused projection rows, then scales each query and key head to
 	// unit length, replaces each beta by its sigmoid and each alpha by its decay, and runs the delta rule.
-	#advance(layer: number, block: DeltaLayout, count: number): void {
+	#advance(
+		layer: number,
+		block: DeltaLayout,
+		cache: DeltaCache,
+		count: number,
+		patch?: SectionInterface,
+	): void {
 		const { strict, architecture } = this.#context
 		const { epsilon } = architecture
 		const { keys, values, head } = this.#delta
@@ -241,25 +380,116 @@ export class DeltaMixer implements MixerInterface {
 		const inner = values * head
 		const start = this.#layout.activations + this.#layout.projected
 		const view = this.#view
-		this.#executor.convolve({ layer, weight: block.taps, count })
-		const biases = block.bias / 4
-		const factors = block.decay / 4
-		for (let token = 0; token < count; token += 1) {
-			const row = start + token * stride
-			writeUnitRows(view, row, 2 * keys, head, epsilon)
-			const betas = row + channels + inner
-			const alphas = betas + values
-			for (let index = 0; index < values; index += 1) {
-				view[betas + index] = computeSigmoid(view[betas + index] ?? 0, strict)
-				view[alphas + index] = computeDecay(
-					view[alphas + index] ?? 0,
-					view[biases + index] ?? 0,
-					view[factors + index] ?? 0,
-					strict,
-				)
+		const convPatch = patch?.entry('ssm_conv1d', layer)
+		if (convPatch !== undefined) {
+			this.#convolveOverride(convPatch.values, cache.window, start, count, channels, stride, strict)
+		} else {
+			this.#executor.convolve({ layer, weight: block.taps, count })
+		}
+		if (this.#executor.unit !== undefined) {
+			this.#executor.unit({
+				base: start,
+				stride,
+				rows: 2 * keys,
+				width: head,
+				epsilon,
+				count,
+			})
+		} else {
+			for (let token = 0; token < count; token += 1) {
+				writeUnitRows(view, start + token * stride, 2 * keys, head, epsilon)
+			}
+		}
+		const biasPatch = patch?.entry('ssm_dt', layer)
+		const factorPatch = patch?.entry('ssm_a', layer)
+		if (
+			biasPatch === undefined &&
+			factorPatch === undefined &&
+			this.#executor.decay !== undefined
+		) {
+			this.#executor.decay({
+				base: start + channels + inner,
+				stride,
+				bias: block.bias,
+				factor: block.decay,
+				values,
+				count,
+			})
+		} else {
+			const biases = block.bias / 4
+			const factors = block.decay / 4
+			for (let token = 0; token < count; token += 1) {
+				const row = start + token * stride
+				const betas = row + channels + inner
+				const alphas = betas + values
+				for (let index = 0; index < values; index += 1) {
+					view[betas + index] = computeSigmoid(view[betas + index] ?? 0, strict)
+					const bias =
+						biasPatch === undefined ? (view[biases + index] ?? 0) : (biasPatch.values[index] ?? 0)
+					const factor =
+						factorPatch === undefined
+							? (view[factors + index] ?? 0)
+							: (factorPatch.values[index] ?? 0)
+					view[alphas + index] = computeDecay(view[alphas + index] ?? 0, bias, factor, strict)
+				}
 			}
 		}
 		this.#executor.recur({ layer, count })
+	}
+
+	// RMS-normalizes `rows` contiguous slices of `width` elements using an out-of-band `Float32Array` gain override.
+	#normalizeOverride(
+		gain: Float32Array,
+		source: number,
+		target: number,
+		rows: number,
+		width: number,
+		epsilon: number,
+	): void {
+		const view = this.#view
+		for (let row = 0; row < rows; row += 1) {
+			const src = source + row * width
+			const dst = target + row * width
+			const scale = computeRowScale(view, src, width, epsilon)
+			for (let lane = 0; lane < width; lane += 1) {
+				view[dst + lane] = (gain[lane] ?? 0) * (view[src + lane] ?? 0) * scale
+			}
+		}
+	}
+
+	// Runs causal 4-tap depthwise convolution with an out-of-band `Float32Array` taps override.
+	#convolveOverride(
+		taps: Float32Array,
+		window: number,
+		source: number,
+		count: number,
+		channels: number,
+		stride: number,
+		strict: boolean,
+	): void {
+		const view = this.#view
+		for (let channel = 0; channel < channels; channel += 1) {
+			const base = channel * CONVOLUTION_TAPS
+			const oldest = taps[base] ?? 0
+			const older = taps[base + 1] ?? 0
+			const old = taps[base + 2] ?? 0
+			const own = taps[base + 3] ?? 0
+			let first = view[window + channel] ?? 0
+			let second = view[window + channels + channel] ?? 0
+			let third = view[window + 2 * channels + channel] ?? 0
+			for (let token = 0; token < count; token += 1) {
+				const at = source + token * stride + channel
+				const input = view[at] ?? 0
+				const sum = oldest * first + older * second + old * third + own * input
+				view[at] = sum / (1 + (strict ? exponentiate(-sum) : Math.exp(-sum)))
+				first = second
+				second = third
+				third = input
+			}
+			view[window + channel] = first
+			view[window + channels + channel] = second
+			view[window + 2 * channels + channel] = third
+		}
 	}
 
 	// Gives the element offset of a delta block's kept projection rows in the round region.

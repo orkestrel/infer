@@ -47,6 +47,10 @@ import type {
 	SafetensorsFormat,
 	SamplerInterface,
 	SamplerOptions,
+	ScoreResult,
+	SectionEntry,
+	SectionFormat,
+	SectionTarget,
 	EncoderInterface,
 	EncoderOptions,
 	ImageGrid,
@@ -76,6 +80,8 @@ import {
 	Adapter,
 	ADAPTER_KEYS,
 	ADAPTER_TARGET_SPECS,
+	SECTION_KEYS,
+	SECTION_TARGET_SUFFIXES,
 	buildByteTable,
 	buildCompletion,
 	buildGGUF,
@@ -3375,7 +3381,7 @@ export async function buildAddressReadings(
 				readings.push({
 					arm,
 					command: `multiply ${format}`,
-					exact: format !== 'F32',
+					exact: strict && format !== 'F32',
 					start: weight,
 					end: weight + size,
 					expected,
@@ -5518,6 +5524,14 @@ export function createRecordingExecutor(
 			},
 			convolve: (command) => inner.convolve(command),
 			recur: (command) => inner.recur(command),
+			...(inner.multiplyTranspose === undefined
+				? {}
+				: { multiplyTranspose: inner.multiplyTranspose.bind(inner) }),
+			...(inner.normalize === undefined ? {} : { normalize: inner.normalize.bind(inner) }),
+			...(inner.rotate === undefined ? {} : { rotate: inner.rotate.bind(inner) }),
+			...(inner.unit === undefined ? {} : { unit: inner.unit.bind(inner) }),
+			...(inner.decay === undefined ? {} : { decay: inner.decay.bind(inner) }),
+			...(inner.add === undefined ? {} : { add: inner.add.bind(inner) }),
 			destroy: async () => inner.destroy(),
 		},
 		starts,
@@ -13791,4 +13805,176 @@ export function computeAdapterReference(
 		}
 	}
 	return result
+}
+
+/**
+ * Builds a deterministic `SectionEntry` matching `architecture`'s exact dimensions for `(target, layer)`.
+ *
+ * @param architecture - Target decoder architecture
+ * @param target - Section weight target stem
+ * @param layer - Optional 0-based layer index for block targets
+ * @param scale - Amplitude multiplier for deterministic values
+ * @returns The constructed section entry
+ */
+export function buildSectionEntry(
+	architecture: Architecture,
+	target: SectionTarget,
+	layer?: number,
+	scale = 0.05,
+): SectionEntry {
+	const suffix = SECTION_TARGET_SUFFIXES[target]
+	const expected = computeTensorDimensions(suffix, architecture)
+	const columns = expected[0] ?? 1
+	const rows = expected[1] ?? 1
+	const values = new Float32Array(rows * columns)
+	for (let index = 0; index < values.length; index += 1) {
+		values[index] = Math.fround((scale * (((index * 7 + (layer ?? 3) * 13) % 19) - 9)) / 9)
+	}
+	const top = target === 'token_embd' || target === 'output_norm' || target === 'output'
+	return {
+		name: top ? suffix : `blk.${layer ?? 0}.${suffix}`,
+		...(top ? {} : { layer: layer ?? 0 }),
+		target,
+		rows,
+		columns,
+		values,
+	}
+}
+
+/**
+ * Builds a valid GGUF v3 full-rank section patch file for `entries` in `F32`, `BF16`, or `Q8_0`.
+ *
+ * @param options - Patch family, optional base digest, entries, and storage format
+ * @returns Encoded GGUF file bytes
+ */
+export function buildSectionGGUF(options: {
+	readonly family?: Architecture['family']
+	readonly base?: Digest
+	readonly role?: string | null
+	readonly version?: number | null
+	readonly format?: SectionFormat
+	readonly entries: readonly SectionEntry[]
+}): Uint8Array<ArrayBuffer> {
+	const metadata = new Map<string, GGUFValue>([
+		[GGUF_KEYS.alignment, { encoding: 'uint32', value: GGUF_ALIGNMENT }],
+	])
+	const role = options.role === undefined ? 'patch' : options.role
+	if (role !== null) metadata.set(SECTION_KEYS.role, { encoding: 'string', value: role })
+	const version = options.version === undefined ? 1 : options.version
+	if (version !== null) metadata.set(SECTION_KEYS.version, { encoding: 'uint32', value: version })
+	metadata.set(GGUF_KEYS.architecture, { encoding: 'string', value: options.family ?? 'llama' })
+	if (options.base !== undefined) {
+		metadata.set(SECTION_KEYS.base, { encoding: 'string', value: options.base })
+	}
+	const dtype = options.format ?? 'F32'
+	const encoded = options.entries.map((entry) => {
+		const is1D = entry.rows === 1 && entry.target !== 'ssm_conv1d'
+		const dimensions = is1D ? [entry.columns] : [entry.columns, entry.rows]
+		const useQ80 = dtype === 'Q8_0' && entry.columns % 32 === 0
+		const payload = useQ80
+			? joinBytes(
+					Array.from({ length: entry.values.length / 32 }, (_, block) => {
+						const slice = entry.values.subarray(block * 32, (block + 1) * 32)
+						const peak = slice.reduce((max, val) => Math.max(max, Math.abs(val)), 0)
+						const scale = peak === 0 ? 0 : roundHalf(peak / 127)
+						const inv = scale === 0 ? 0 : 1 / scale
+						return encodeQ80(
+							scale,
+							Array.from(slice, (val) => Math.max(-127, Math.min(127, Math.round(val * inv)))),
+						)
+					}),
+				)
+			: encodeFixtureValues(Array.from(entry.values), dtype === 'BF16' ? 'BF16' : 'F32')
+		const storedFormat: GGUFFormat = useQ80 ? 'Q8_0' : dtype === 'BF16' ? 'BF16' : 'F32'
+		return { name: entry.name, dimensions, format: storedFormat, payload }
+	})
+	const ends = encoded.map((_, index) =>
+		encoded
+			.slice(0, index + 1)
+			.reduce((total, entry) => alignOffset(total + entry.payload.byteLength, GGUF_ALIGNMENT), 0),
+	)
+	const data = new Uint8Array(ends.at(-1) ?? 0)
+	for (const [index, entry] of encoded.entries()) {
+		data.set(entry.payload, ends[index - 1] ?? 0)
+	}
+	return buildGGUF(
+		metadata,
+		encoded.map((entry, index) => ({
+			name: entry.name,
+			dimensions: entry.dimensions,
+			format: entry.format,
+			offset: ends[index - 1] ?? 0,
+		})),
+		data,
+	)
+}
+
+/**
+ * Computes step-by-step next-token cross-entropy loss and log-probabilities by calling
+ * `backbone.predict` on each prefix `sequence.slice(0, p)` for `p = prompt .. sequence.length - 1`.
+ *
+ * @param backbone - The backbone to evaluate
+ * @param sequence - Token sequence of length >= 2
+ * @param prompt - Leading prompt token count excluded from loss
+ * @returns Reference `ScoreResult`
+ */
+export async function computeStepScoreReference(
+	backbone: BackboneInterface,
+	sequence: readonly number[],
+	prompt: number,
+): Promise<ScoreResult> {
+	const count = sequence.length - prompt
+	const logprobs = new Float32Array(count)
+	let totalLoss = 0
+	for (let p = prompt; p < sequence.length; p += 1) {
+		const logits = await backbone.predict(sequence.slice(0, p))
+		const target = sequence[p] ?? 0
+		let peak = Number.NEGATIVE_INFINITY
+		for (let v = 0; v < logits.length; v += 1) {
+			const val = logits[v] ?? 0
+			if (val > peak) peak = val
+		}
+		let sum = 0
+		for (let v = 0; v < logits.length; v += 1) {
+			sum += Math.exp((logits[v] ?? 0) - peak)
+		}
+		const lp = (logits[target] ?? 0) - (peak + Math.log(sum))
+		logprobs[p - prompt] = Math.fround(lp)
+		totalLoss -= lp
+	}
+	return { loss: totalLoss / count, count, logprobs }
+}
+
+/**
+ * Computes an explicit Float64 reference for `dX += dY @ W` over `[count, rows]` and `[rows, columns]`.
+ *
+ * @param initial - Initial `dX` `[count, columns]`
+ * @param dy - Upstream gradient `dY` `[count, stride]`
+ * @param weights - Widened row-major `W` `[rows, columns]`
+ * @param rows - Number of rows of `W`
+ * @param columns - Number of columns of `W`
+ * @param count - Number of tokens
+ * @param stride - Row stride of `dY`
+ * @returns Reference `dX` `[count, columns]`
+ */
+export function computeTransposeReference(
+	initial: Float32Array,
+	dy: Float32Array,
+	weights: Float32Array,
+	rows: number,
+	columns: number,
+	count: number,
+	stride: number,
+): Float32Array<ArrayBuffer> {
+	const out = new Float32Array(initial)
+	for (let t = 0; t < count; t += 1) {
+		for (let c = 0; c < columns; c += 1) {
+			let sum = out[t * columns + c] ?? 0
+			for (let r = 0; r < rows; r += 1) {
+				sum += (dy[t * stride + r] ?? 0) * (weights[r * columns + c] ?? 0)
+			}
+			out[t * columns + c] = Math.fround(sum)
+		}
+	}
+	return out
 }

@@ -9,6 +9,7 @@ import {
 	KernelForward,
 	LearnError,
 	quoteFaultText,
+	Section,
 	ThreadExecutor,
 } from '@src/core'
 import { collectForwardBuffers } from '../helpers.js'
@@ -83,7 +84,7 @@ export class ForwardWorker {
 			})
 			return undefined
 		}
-		const { context, weights, host, stop, adapter: raw } = message
+		const { context, weights, host, stop, adapter: raw, patch: rawPatch } = message
 		const executor = new ThreadExecutor(new NodeThreadHost(host))
 		try {
 			await executor.start(context)
@@ -96,11 +97,13 @@ export class ForwardWorker {
 		}
 		try {
 			const adapter = raw === undefined ? undefined : new Adapter(raw)
+			const patch = rawPatch === undefined ? undefined : new Section(rawPatch)
 			const forward = new KernelForward({
 				context,
 				weights,
 				executor,
 				...(adapter === undefined ? {} : { adapter }),
+				...(patch === undefined ? {} : { patch }),
 			})
 			this.#adapter = adapter
 			this.#port.postMessage({ ready: true })
@@ -203,6 +206,19 @@ export class ForwardWorker {
 				this.#adapter = undefined
 				return undefined
 			}
+			case 'section': {
+				const { input } = request
+				if ('patch' in input) {
+					await forward.section({ patch: new Section(input.patch) })
+					return undefined
+				}
+				await forward.section({})
+				return undefined
+			}
+			case 'score':
+				return forward.score({ ...request.input, check: () => this.#check(id, stop) })
+			case 'prefixes':
+				return forward.prefixes({ ...request.input, check: () => this.#check(id, stop) })
 			case 'destroy':
 				this.#destroyed = true
 				this.#adapter = undefined

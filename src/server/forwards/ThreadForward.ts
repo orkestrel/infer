@@ -7,10 +7,14 @@ import type {
 	LoadCommand,
 	PredictCommand,
 	PrefillResult,
+	PrefixesCommand,
 	RestoreCommand,
 	RoundCommand,
 	RoundResult,
 	SaveCommand,
+	ScoreCommand,
+	ScoreResult,
+	SectionCommand,
 	ShiftCommand,
 } from '@src/core'
 import type { Worker } from 'node:worker_threads'
@@ -28,12 +32,13 @@ import {
 	isUnsharedFloat32Array,
 	isPrefillResult,
 	isRoundResult,
+	isScoreResult,
 	LearnError,
 	renderNumber,
 	resolveThreadTimeout,
 } from '@src/core'
 import { once } from 'node:events'
-import { adapterToOptions } from '../helpers.js'
+import { adapterToOptions, sectionToOptions } from '../helpers.js'
 import { isForwardReply } from '../validators.js'
 
 /**
@@ -263,6 +268,49 @@ export class ThreadForward implements Required<ForwardInterface> {
 			isUndefined,
 		)
 		this.#digest = command.adapter.digest
+	}
+
+	/**
+	 * Binds or clears an immutable full-rank section patch on the worker without mutating base
+	 * weights.
+	 *
+	 * @param command - The section command
+	 */
+	async section(command: SectionCommand): Promise<void> {
+		checkDestroyed(this.#destroyed, 'The thread forward')
+		if (this.#failure !== undefined) throw this.#failure
+		if (command.patch === undefined) {
+			await this.#send('section', {}, () => undefined, isUndefined)
+			return
+		}
+		await this.#send(
+			'section',
+			{ patch: sectionToOptions(command.patch) },
+			() => undefined,
+			isUndefined,
+		)
+	}
+
+	/**
+	 * Evaluates teacher-forced cross-entropy loss and log-probabilities on the worker.
+	 *
+	 * @param command - The sequence, prompt boundary, and stop check
+	 * @returns Mean cross-entropy loss, scored count, and per-position log-probabilities
+	 */
+	async score(command: ScoreCommand): Promise<ScoreResult> {
+		const { sequence, prompt, check } = command
+		return this.#send('score', { sequence, prompt }, check, isScoreResult)
+	}
+
+	/**
+	 * Computes mean-pooled prefix embeddings on the worker.
+	 *
+	 * @param command - The token ids, layer depth, and stop check
+	 * @returns Packed `[tokens.length, architecture.dimension]` prefix embeddings
+	 */
+	async prefixes(command: PrefixesCommand): Promise<Float32Array<ArrayBuffer>> {
+		const { tokens, depth, check } = command
+		return this.#send('prefixes', { tokens, depth }, check, isUnsharedFloat32Array)
 	}
 
 	/**

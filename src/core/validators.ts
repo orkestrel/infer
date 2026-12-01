@@ -9,6 +9,11 @@ import type {
 	ForwardResult,
 	PrefillResult,
 	RoundResult,
+	ScoreResult,
+	SectionEntry,
+	SectionFormat,
+	SectionOptions,
+	SectionTarget,
 	ThreadProgram,
 } from './types.js'
 import {
@@ -35,6 +40,9 @@ import {
 	ADAPTER_TARGETS,
 	ADAPTER_TARGET_SPECS,
 	ARCHITECTURE_FAMILIES,
+	SECTION_FORMATS,
+	SECTION_TARGETS,
+	SECTION_TARGET_SUFFIXES,
 	SEED_LIMIT,
 	SHA256_PATTERN,
 } from './constants.js'
@@ -455,5 +463,143 @@ export function isAdapterOptions(value: unknown): value is AdapterOptions {
 		const keys = new Set(value.pairs.map((pair) => `${pair.layer}:${pair.target}`))
 		const names = new Set(value.pairs.map((pair) => pair.name))
 		return keys.size === value.pairs.length && names.size === value.pairs.length
+	})
+}
+
+/**
+ * Checks whether a value is a `ScoreResult` carrying a finite loss, a positive scored token count,
+ * and a `Float32Array` of `count` finite log-probabilities.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `ScoreResult`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isScoreResult({ loss: 1.2, count: 2, logprobs: Float32Array.of(-1.1, -1.3) }) // true
+ * ```
+ */
+export function isScoreResult(value: unknown): value is ScoreResult {
+	return holds(
+		() =>
+			recordOf({
+				loss: isFiniteNumber,
+				count: isPositiveInteger,
+				logprobs: isFloat32Array,
+			})(value) &&
+			value.logprobs.length === value.count &&
+			value.logprobs.every(Number.isFinite),
+	)
+}
+
+/**
+ * Checks whether a value is an admitted full-rank section patch storage format, one of the
+ * `SECTION_FORMATS` members.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a declared section format; false otherwise
+ *
+ * @example
+ * ```ts
+ * isSectionFormat('BF16') // true
+ * isSectionFormat('Q4_K') // false
+ * ```
+ */
+export function isSectionFormat(value: unknown): value is SectionFormat {
+	return isString(value) && SECTION_FORMATS.some((format) => format === value)
+}
+
+/**
+ * Checks whether a value is a declared full-rank section target stem, one of the `SECTION_TARGETS`
+ * members.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a declared section target; false otherwise
+ *
+ * @example
+ * ```ts
+ * isSectionTarget('ffn_down') // true
+ * isSectionTarget('unknown') // false
+ * ```
+ */
+export function isSectionTarget(value: unknown): value is SectionTarget {
+	return isString(value) && SECTION_TARGETS.some((target) => target === value)
+}
+
+/**
+ * Checks whether a value is a valid full-rank `SectionEntry` with a canonical GGUF tensor name,
+ * matching layer presence, positive row and column counts, and finite `F32` values.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `SectionEntry`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isSectionEntry({ name: 'output_norm.weight', target: 'output_norm', rows: 1, columns: 4, values: new Float32Array(4) }) // true
+ * ```
+ */
+export function isSectionEntry(value: unknown): value is SectionEntry {
+	return holds(() => {
+		if (
+			!recordOf(
+				{
+					name: isNonEmptyString,
+					layer: andOf(isNonNegativeInteger, isSafeInteger),
+					target: isSectionTarget,
+					rows: isPositiveInteger,
+					columns: isPositiveInteger,
+					values: isFloat32Array,
+				},
+				['layer'],
+			)(value)
+		) {
+			return false
+		}
+		const suffix = SECTION_TARGET_SUFFIXES[value.target]
+		const top =
+			value.target === 'token_embd' || value.target === 'output_norm' || value.target === 'output'
+		const expected = top
+			? value.layer === undefined && value.name === suffix
+			: value.layer !== undefined && value.name === `blk.${value.layer}.${suffix}`
+		return (
+			expected &&
+			value.values.length === value.rows * value.columns &&
+			value.values.every(Number.isFinite)
+		)
+	})
+}
+
+/**
+ * Checks whether a value is a valid `SectionOptions` record with a SHA-256 digest, a declared
+ * decoder family, an optional SHA-256 base digest, and a non-empty list of distinct entries.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `SectionOptions` record; false otherwise
+ *
+ * @example
+ * ```ts
+ * isSectionOptions({ digest: 'a'.repeat(64), family: 'llama', entries: [] }) // false
+ * ```
+ */
+export function isSectionOptions(value: unknown): value is SectionOptions {
+	return holds(() => {
+		if (
+			!recordOf(
+				{
+					digest: (candidate): candidate is string =>
+						isString(candidate) && SHA256_PATTERN.test(candidate),
+					family: keyOf(ARCHITECTURE_FAMILIES),
+					base: (candidate): candidate is string =>
+						isString(candidate) && SHA256_PATTERN.test(candidate),
+					entries: arrayOf(isSectionEntry),
+				},
+				['base'],
+			)(value) ||
+			value.entries.length === 0
+		) {
+			return false
+		}
+		const keys = new Set(value.entries.map((entry) => `${entry.layer ?? 'top'}:${entry.target}`))
+		const names = new Set(value.entries.map((entry) => entry.name))
+		return keys.size === value.entries.length && names.size === value.entries.length
 	})
 }

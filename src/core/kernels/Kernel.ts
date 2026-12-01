@@ -1,23 +1,35 @@
 import type {
+	AddCommand,
 	AttendCommand,
 	ConvolveCommand,
+	DecayCommand,
 	ExecutorContext,
 	GateCommand,
 	MultiplyCommand,
+	NormalizeCommand,
 	RecurCommand,
+	RotateCommand,
+	UnitCommand,
 	VisionAttendCommand,
 	VisionContext,
 } from '../types.js'
 import { ACTIVATION_FORMATS, ATTEND_TILE } from '../constants.js'
 import { LearnError } from '../errors.js'
 import {
+	addRows,
 	attendRows,
+	buildAddArguments,
 	buildAttendArguments,
 	buildConvolveArguments,
+	buildDecayArguments,
 	buildGateArguments,
 	buildMultiplyArguments,
+	buildMultiplyTransposeArguments,
+	buildNormalizeArguments,
 	buildQuantizeArguments,
 	buildRecurArguments,
+	buildRotateArguments,
+	buildUnitArguments,
 	buildVisionAttendArguments,
 	buildVisionTileArguments,
 	checkContext,
@@ -28,17 +40,23 @@ import {
 	computeQ5_0Dot,
 	computeQ6_KDot,
 	computeQ8_0Dot,
+	computeRowScale,
 	computeVisionRuns,
 	convolveRows,
+	decayRows,
 	gateRows,
 	multiplyBF16Rows,
 	multiplyBlockRows,
 	multiplyRows,
+	multiplyTransposeRows,
 	quantizeQ8_0Row,
 	quantizeQ8_KRow,
 	readExport,
 	recurRows,
 	renderMultiplyExport,
+	renderMultiplyTransposeExport,
+	rotateRows,
+	writeUnitRows,
 } from '../helpers.js'
 
 /**
@@ -234,6 +252,134 @@ export class Kernel {
 		checkShare(start, end, values[5])
 		if (this.#instance === undefined) recurRows(context.memory, ...values, start, end)
 		else readExport(this.#instance, 'recur')(...values, start, end)
+	}
+
+	/**
+	 * Runs a transposed matrix multiply `dX += dY * W` over columns `[start, end)`.
+	 *
+	 * @param command - The transposed multiply to run
+	 * @param start - The share's first column
+	 * @param end - The column after the share's last
+	 */
+	multiplyTranspose(command: MultiplyCommand, start: number, end: number): void {
+		const values = buildMultiplyTransposeArguments(this.#context, command)
+		checkShare(start, end, command.columns)
+		if (this.#instance !== undefined) {
+			readExport(this.#instance, renderMultiplyTransposeExport(command.format))(
+				...values,
+				start,
+				end,
+			)
+			return
+		}
+		multiplyTransposeRows(this.#context.memory, command.format, ...values, start, end)
+	}
+
+	/**
+	 * Runs RMS normalization over rows `[start, end)`.
+	 *
+	 * @param command - The normalization command
+	 * @param start - First row
+	 * @param end - One past the last row
+	 */
+	normalize(command: NormalizeCommand, start: number, end: number): void {
+		const values = buildNormalizeArguments(this.#context, command)
+		checkShare(start, end, command.rows)
+		if (this.#instance !== undefined) {
+			readExport(this.#instance, 'normalize')(...values, start, end)
+			return
+		}
+		const view = new Float32Array(this.#context.memory.buffer)
+		const gainEl = command.gain / 4
+		const stride = command.stride ?? command.width
+		const spacing = command.spacing ?? command.width
+		for (let row = start; row < end; row += 1) {
+			const src = command.source + row * stride
+			const dst = command.target + row * spacing
+			const scale = computeRowScale(view, src, command.width, command.epsilon)
+			for (let lane = 0; lane < command.width; lane += 1) {
+				view[dst + lane] = (view[gainEl + lane] ?? 0) * (view[src + lane] ?? 0) * scale
+			}
+		}
+	}
+
+	/**
+	 * Runs in-place rotary turns over work items `[start, end)` (`token * heads + head`).
+	 *
+	 * @param command - The rotation command
+	 * @param start - First work item
+	 * @param end - One past the last work item
+	 */
+	rotate(command: RotateCommand, start: number, end: number): void {
+		const values = buildRotateArguments(this.#context, command)
+		checkShare(start, end, command.count * command.heads)
+		if (this.#instance !== undefined) {
+			readExport(this.#instance, 'rotate')(...values, start, end)
+			return
+		}
+		rotateRows(this.#context.memory, ...values, start, end)
+	}
+
+	/**
+	 * Scales contiguous heads to unit L2 norm in place over items `[start, end)` (`token * rows + head`).
+	 *
+	 * @param command - The unit normalization command
+	 * @param start - First work item
+	 * @param end - One past the last work item
+	 */
+	unit(command: UnitCommand, start: number, end: number): void {
+		const values = buildUnitArguments(this.#context, command)
+		checkShare(start, end, command.count * command.rows)
+		if (this.#instance !== undefined) {
+			readExport(this.#instance, 'unit')(...values, start, end)
+			return
+		}
+		const view = new Float32Array(this.#context.memory.buffer)
+		for (let item = start; item < end; item += 1) {
+			const token = Math.floor(item / command.rows)
+			const h = item - token * command.rows
+			writeUnitRows(
+				view,
+				command.base + token * command.stride + h * command.width,
+				1,
+				command.width,
+				command.epsilon,
+			)
+		}
+	}
+
+	/**
+	 * Applies sigmoid to delta-block betas and decay to alphas over items `[start, end)` (`token * values + head`).
+	 *
+	 * @param command - The decay command
+	 * @param start - First work item
+	 * @param end - One past the last work item
+	 */
+	decay(command: DecayCommand, start: number, end: number): void {
+		const values = buildDecayArguments(this.#context, command)
+		checkShare(start, end, command.count * command.values)
+		if (this.#instance !== undefined) {
+			readExport(this.#instance, 'decay')(...values, start, end)
+			return
+		}
+		decayRows(this.#context.memory, this.#context.strict, ...values, start, end)
+	}
+
+	/**
+	 * Adds a source float slice into a target float slice in place over `[start, end)`.
+	 *
+	 * @param command - The addition command
+	 * @param start - First element
+	 * @param end - One past the last element
+	 */
+	add(command: AddCommand, start: number, end: number): void {
+		const values = buildAddArguments(this.#context, command)
+		checkShare(start, end, command.length)
+		if (this.#instance !== undefined) {
+			readExport(this.#instance, 'add')(...values, start, end)
+			return
+		}
+		addRows(this.#context.memory, ...values, start, end)
 	}
 
 	// Runs one share of the `attend` kernel, the module's export or its reference, over built

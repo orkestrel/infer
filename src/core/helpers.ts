@@ -25,6 +25,7 @@ import type {
 	AdapterOptions,
 	AdapterPair,
 	AdapterTarget,
+	AddCommand,
 	Architecture,
 	ArchitectureFamily,
 	AttendCommand,
@@ -36,6 +37,7 @@ import type {
 	CheckpointTensor,
 	CompletionResult,
 	ConvolveCommand,
+	DecayCommand,
 	DeltaBlock,
 	DeltaState,
 	Digest,
@@ -45,6 +47,7 @@ import type {
 	ImageEmbedding,
 	ImageGrid,
 	ImageTensor,
+	NormalizeCommand,
 	PNGFile,
 	PNGHeader,
 	Projector,
@@ -57,11 +60,13 @@ import type {
 	JPEGScan,
 	JPEGTables,
 	RotaryPosition,
+	RotateCommand,
 	RoundLayout,
 	SequenceEntry,
 	EncoderInterface,
 	EncoderOptions,
 	ProjectorLayout,
+	UnitCommand,
 	VisionAttendCommand,
 	VisionBlockLayout,
 	VisionContext,
@@ -96,6 +101,10 @@ import type {
 	RecurCommand,
 	SafetensorsTensor,
 	SamplerOptions,
+	SectionEntry,
+	SectionInterface,
+	SectionOptions,
+	SectionTarget,
 	SHA256State,
 	ThreadMessage,
 	ThreadSetup,
@@ -241,6 +250,11 @@ import {
 	PASS_TILE,
 	PASS_WORKGROUP,
 	SAMPLER_SELECTION_LIMIT,
+	SECTION_FORMATS,
+	SECTION_KEYS,
+	SECTION_TARGETS,
+	SECTION_TARGET_SUFFIXES,
+	SECTION_TENSOR_PATTERN,
 	SEED_LIMIT,
 	SHA256_PATTERN,
 	SHA256_ROUNDS,
@@ -281,6 +295,8 @@ import {
 	isIntegerList,
 	isPositiveInteger,
 	isPositiveNumber,
+	isSectionEntry,
+	isSectionTarget,
 	isSeed,
 	isStop,
 	isTemperature,
@@ -7250,7 +7266,2337 @@ export function emitRecur(): readonly number[] {
  * WebAssembly.validate(buildKernel(true, false)) // true
  * ```
  */
-export function buildKernel(strict: boolean, shared: boolean): Uint8Array<ArrayBuffer> {
+/**
+ * Emits a 4x8 / 4x4 register-blocked `F32` or `BF16` matrix multiply for fast mode (`strict === false`).
+ *
+ * @param bfloat - If `true`, loads `BF16` weights and widens them; if `false`, loads `F32` weights
+ * @returns The length-prefixed WebAssembly function body
+ *
+ * @example
+ * ```ts
+ * emitFastMultiply(false).length > 0 // true
+ * ```
+ */
+export function emitFastMultiply(bfloat: boolean): readonly number[] {
+	const op = WASM_OPCODES
+	const simd = WASM_SIMD
+	const weights = 0
+	const input = 1
+	const output = 2
+	const columns = 4
+	const count = 5
+	const stride = 6
+	const start = 7
+	const end = 8
+	const pitch = 9
+	const span = 10
+	const limit = 11
+	const tile = 12
+	const stop = 13
+	const row = 14
+	const token = 15
+	const col = 16
+	const bandBase = 17
+	const groupBase = 21
+	const weightBase = 29
+	const val = 33
+	const sumBase = 34
+	const locals = encodeVector([
+		[20, WASM_TYPES.i32],
+		[37, WASM_TYPES.v128],
+	])
+	const bandLoops = (
+		[
+			[4, [8, 4, 1]],
+			[1, [4, 1]],
+		] as const
+	).flatMap(([height, widths]) => {
+		const bands = Array.from({ length: height }, (_, index) => index)
+		const bandPointers = bands.flatMap((band) => [
+			...emitGet(weights),
+			...emitOffset(row, band),
+			...emitGet(pitch),
+			op.i32Mul,
+			op.i32Add,
+			...emitSet(bandBase + band),
+		])
+		const groupLoops = widths.flatMap((width) => {
+			const groups = Array.from({ length: width }, (_, index) => index)
+			const pointers = groups.flatMap((group) => [
+				...emitGet(input),
+				...emitOffset(token, group),
+				...emitGet(span),
+				op.i32Mul,
+				op.i32Add,
+				...emitSet(groupBase + group),
+			])
+			const zeros = bands.flatMap((band) =>
+				groups.flatMap((group) => [...emitZero(), ...emitSet(sumBase + band * 8 + group)]),
+			)
+			const loads = bands.flatMap((band) => [
+				...(bfloat
+					? [
+							...emitGet(bandBase + band),
+							...emitGet(col),
+							...emitConstant(1),
+							op.i32ShrU,
+							op.i32Add,
+							...emitAccess(emitSimd(simd.load64Zero), 0, 0),
+							...emitSimd(simd.i32LowU),
+							...emitConstant(16),
+							...emitSimd(simd.i32Shl),
+						]
+					: [...emitAddress(bandBase + band, col), ...emitLoad()]),
+				...emitSet(weightBase + band),
+			])
+			const mads = groups.flatMap((group) => [
+				...emitAddress(groupBase + group, col),
+				...emitLoad(),
+				...emitSet(val),
+				...bands.flatMap((band) => [
+					...emitGet(weightBase + band),
+					...emitGet(val),
+					...emitGet(sumBase + band * 8 + group),
+					...emitSimd(simd.madd),
+					...emitSet(sumBase + band * 8 + group),
+				]),
+			])
+			const stores = bands.flatMap((band) =>
+				groups.flatMap((group) => [
+					...emitGet(output),
+					...emitOffset(token, group),
+					...emitGet(stride),
+					op.i32Mul,
+					...emitOffset(row, band),
+					op.i32Add,
+					...emitConstant(2),
+					op.i32Shl,
+					op.i32Add,
+					...emitReduce(sumBase + band * 8 + group),
+					op.f32Store,
+					2,
+					0,
+				]),
+			)
+			return emitLoop(
+				[...emitOffset(token, width), ...emitGet(stop), op.i32GtS],
+				[
+					...pointers,
+					...zeros,
+					...emitConstant(0),
+					...emitSet(col),
+					...emitLoop(
+						[...emitGet(col), ...emitGet(limit), op.i32GeS],
+						[...loads, ...mads, ...emitIncrement(col, 16)],
+					),
+					...stores,
+					...emitIncrement(token, width),
+				],
+			)
+		})
+		return emitLoop(
+			[...emitOffset(row, height), ...emitGet(end), op.i32GtS],
+			[
+				...bandPointers,
+				...emitGet(tile),
+				...emitSet(token),
+				...groupLoops,
+				...emitIncrement(row, height),
+			],
+		)
+	})
+	const prologue = [
+		...emitGet(columns),
+		...emitConstant(bfloat ? 1 : 2),
+		op.i32Shl,
+		...emitSet(pitch),
+		...emitGet(columns),
+		...emitConstant(2),
+		op.i32Shl,
+		...emitSet(span),
+		...emitGet(columns),
+		...emitConstant(2),
+		op.i32Shl,
+		...emitSet(limit),
+		...emitConstant(0),
+		...emitSet(tile),
+	]
+	const tiles = emitLoop(
+		[...emitGet(tile), ...emitGet(count), op.i32GeS],
+		[
+			...emitOffset(tile, KERNEL_TILE),
+			...emitGet(count),
+			...emitOffset(tile, KERNEL_TILE),
+			...emitGet(count),
+			op.i32LtS,
+			op.select,
+			...emitSet(stop),
+			...emitGet(start),
+			...emitSet(row),
+			...bandLoops,
+			...emitIncrement(tile, KERNEL_TILE),
+		],
+	)
+	const body = [...locals, ...prologue, ...tiles, op.end]
+	return [...encodeUnsigned(body.length), ...body]
+}
+
+/**
+ * Emits a 4x4 multi-row register-blocked quantized block multiply for fast mode (`strict === false`),
+ * optionally using WebAssembly Relaxed SIMD `i32x4.relaxed_dot_i8x16_i7x16_add_s` for unsigned-code
+ * formats (`Q5_0`, `Q4_K`, `Q6_K`).
+ *
+ * @param format - Quantized block weight format
+ * @param relaxedDot - If `true`, emits `i32x4.relaxed_dot_i8x16_i7x16_add_s` where operands fit `[0, 127]`
+ * @returns The length-prefixed WebAssembly function body
+ *
+ * @example
+ * ```ts
+ * emitFastBlockMultiply('Q4_K', true).length > 0 // true
+ * ```
+ */
+export function emitFastBlockMultiply(
+	format: 'Q8_0' | 'Q5_0' | 'Q4_K' | 'Q6_K',
+	relaxedDot: boolean,
+): readonly number[] {
+	const op = WASM_OPCODES
+	const simd = WASM_SIMD
+	const geometry = GGUF_BLOCKS[format]
+	const activation = computeActivationBytes(format, geometry.elements)
+	const weights = 0
+	const input = 1
+	const output = 2
+	const columns = 4
+	const count = 5
+	const stride = 6
+	const start = 7
+	const end = 8
+	const blocks = 9
+	const pitch = 10
+	const span = 11
+	const tile = 12
+	const stop = 13
+	const row = 14
+	const token = 15
+	const blk = 16
+	const ptrBase = 17
+	const grpBase = 21
+	const quants = 25
+	const scales = 26
+	const sums = 27
+	const scratch = 28
+	const scalesLow = 29
+	const scalesHigh = 30
+	const minsLow = 31
+	const minsHigh = 32
+	const scale = 33
+	const shift = 34
+	const actScaleBase = 35
+	const sumBase = 39
+	const dotBase = 55
+	const act0Base = 59
+	const act1Base = 63
+	const actSumBase = 67
+	const wBase = 71
+	const raw = 75
+	const bits = 76
+	const mult = 77
+	const declaration = encodeVector([
+		[24, WASM_TYPES.i32],
+		[6, WASM_TYPES.f32],
+		[39, WASM_TYPES.v128],
+	])
+	const q5Mask = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128]
+	const q6Runs = [0, 1].flatMap((half) =>
+		[0, 1, 2, 3].flatMap((part) => [0, 1].map((quarter) => [half, part, quarter] as const)),
+	)
+	const rowBands = [4, 1].flatMap((height) => {
+		const bands = Array.from({ length: height }, (_, index) => index)
+		const groupLoops = [KERNEL_GROUP, 1].flatMap((width) => {
+			const groups = Array.from({ length: width }, (_, index) => index)
+			const loadActScales = groups.flatMap((group) => [
+				...emitAddress(grpBase + group, scales),
+				...emitAccess([op.f32Load], 2, 0),
+				...emitSet(actScaleBase + group),
+			])
+			const stepBody =
+				format === 'Q8_0'
+					? [
+							...loadActScales,
+							...groups.flatMap((group) => [
+								...emitVector(emitAddress(grpBase + group, quants), 0),
+								...emitSet(act0Base + group),
+								...emitVector(emitAddress(grpBase + group, quants), 16),
+								...emitSet(act1Base + group),
+							]),
+							...bands.flatMap((band) => [
+								...emitHalf(ptrBase + band, 0, scratch),
+								...emitSet(scale),
+								...emitVector(emitGet(ptrBase + band), 2),
+								...emitSet(raw),
+								...emitGet(raw),
+								...emitSimd(simd.i16LowS),
+								...emitSet(wBase),
+								...emitGet(raw),
+								...emitSimd(simd.i16HighS),
+								...emitSet(wBase + 1),
+								...emitVector(emitGet(ptrBase + band), 18),
+								...emitSet(raw),
+								...emitGet(raw),
+								...emitSimd(simd.i16LowS),
+								...emitSet(wBase + 2),
+								...emitGet(raw),
+								...emitSimd(simd.i16HighS),
+								...emitSet(wBase + 3),
+								...groups.flatMap((group) => [
+									...emitGet(wBase),
+									...emitGet(act0Base + group),
+									...emitSimd(simd.i16LowS),
+									...emitSimd(simd.i32Dot),
+									...emitGet(wBase + 1),
+									...emitGet(act0Base + group),
+									...emitSimd(simd.i16HighS),
+									...emitSimd(simd.i32Dot),
+									...emitSimd(simd.i32Add),
+									...emitGet(wBase + 2),
+									...emitGet(act1Base + group),
+									...emitSimd(simd.i16LowS),
+									...emitSimd(simd.i32Dot),
+									...emitSimd(simd.i32Add),
+									...emitGet(wBase + 3),
+									...emitGet(act1Base + group),
+									...emitSimd(simd.i16HighS),
+									...emitSimd(simd.i32Dot),
+									...emitSimd(simd.i32Add),
+									...emitSimd(simd.convert),
+									...emitGet(scale),
+									...emitGet(actScaleBase + group),
+									op.f32Mul,
+									...emitSimd(simd.splat),
+									...emitGet(sumBase + band * 4 + group),
+									...emitSimd(simd.madd),
+									...emitSet(sumBase + band * 4 + group),
+								]),
+								...emitIncrement(ptrBase + band, geometry.bytes),
+							]),
+						]
+					: format === 'Q5_0'
+						? [
+								...loadActScales,
+								...groups.flatMap((group) => [
+									...emitVector(emitAddress(grpBase + group, quants), 0),
+									...emitSet(act0Base + group),
+									...emitVector(emitAddress(grpBase + group, quants), 16),
+									...emitSet(act1Base + group),
+									...(relaxedDot
+										? [
+												...emitGet(act1Base + group),
+												...emitWords(0x10101010),
+												...emitGet(act0Base + group),
+												...emitWords(0x10101010),
+												...emitZero(),
+												...emitSimd(simd.i32RelaxedDotAdd),
+												...emitSimd(simd.i32RelaxedDotAdd),
+												...emitSet(actSumBase + group),
+											]
+										: []),
+								]),
+								...bands.flatMap((band) => [
+									...emitHalf(ptrBase + band, 0, scratch),
+									...emitSet(scale),
+									...emitGet(ptrBase + band),
+									...emitAccess([op.i32Load], 0, 2),
+									...emitSimd(simd.i32Splat),
+									...emitSet(bits),
+									...[0, 1].flatMap((half) => [
+										...emitVector(emitGet(ptrBase + band), 6),
+										...(half === 0
+											? [...emitWords(0x0f0f0f0f), ...emitSimd(simd.and)]
+											: [...emitConstant(4), ...emitSimd(simd.i8ShrU)]),
+										...emitGet(bits),
+										...emitBytes(
+											Array.from({ length: 16 }, (_, lane) => 2 * half + Math.floor(lane / 8)),
+										),
+										...emitSimd(simd.swizzle),
+										...emitBytes(q5Mask),
+										...emitSimd(simd.and),
+										...emitBytes(q5Mask),
+										...emitSimd(simd.i8Eq),
+										...emitWords(0x10101010),
+										...emitSimd(simd.and),
+										...emitSimd(simd.or),
+										...(relaxedDot
+											? [...emitSet(wBase + half)]
+											: [
+													...emitWords(0x10101010),
+													...emitSimd(simd.i8Sub),
+													...emitSet(raw),
+													...emitGet(raw),
+													...emitSimd(simd.i16LowS),
+													...emitSet(wBase + 2 * half),
+													...emitGet(raw),
+													...emitSimd(simd.i16HighS),
+													...emitSet(wBase + 2 * half + 1),
+												]),
+									]),
+									...groups.flatMap((group) => [
+										...(relaxedDot
+											? [
+													...emitGet(act1Base + group),
+													...emitGet(wBase + 1),
+													...emitGet(act0Base + group),
+													...emitGet(wBase),
+													...emitZero(),
+													...emitSimd(simd.i32RelaxedDotAdd),
+													...emitSimd(simd.i32RelaxedDotAdd),
+													...emitGet(actSumBase + group),
+													...emitSimd(simd.i32Sub),
+												]
+											: [
+													...emitGet(wBase),
+													...emitGet(act0Base + group),
+													...emitSimd(simd.i16LowS),
+													...emitSimd(simd.i32Dot),
+													...emitGet(wBase + 1),
+													...emitGet(act0Base + group),
+													...emitSimd(simd.i16HighS),
+													...emitSimd(simd.i32Dot),
+													...emitSimd(simd.i32Add),
+													...emitGet(wBase + 2),
+													...emitGet(act1Base + group),
+													...emitSimd(simd.i16LowS),
+													...emitSimd(simd.i32Dot),
+													...emitSimd(simd.i32Add),
+													...emitGet(wBase + 3),
+													...emitGet(act1Base + group),
+													...emitSimd(simd.i16HighS),
+													...emitSimd(simd.i32Dot),
+													...emitSimd(simd.i32Add),
+												]),
+										...emitSimd(simd.convert),
+										...emitGet(scale),
+										...emitGet(actScaleBase + group),
+										op.f32Mul,
+										...emitSimd(simd.splat),
+										...emitGet(sumBase + band * 4 + group),
+										...emitSimd(simd.madd),
+										...emitSet(sumBase + band * 4 + group),
+									]),
+									...emitIncrement(ptrBase + band, geometry.bytes),
+								]),
+							]
+						: format === 'Q4_K'
+							? [
+									...loadActScales,
+									...bands.flatMap((band) => {
+										const ptr = ptrBase + band
+										return [
+											...emitHalf(ptr, 0, scratch),
+											...emitSet(scale),
+											...emitHalf(ptr, 2, scratch),
+											...emitSet(shift),
+											...emitGet(ptr),
+											...emitAccess([op.i32Load], 0, 4),
+											...emitConstant(0x3f3f3f3f),
+											op.i32And,
+											...emitSet(scalesLow),
+											...emitGet(ptr),
+											...emitAccess([op.i32Load], 0, 12),
+											...emitConstant(0x0f0f0f0f),
+											op.i32And,
+											...emitGet(ptr),
+											...emitAccess([op.i32Load], 0, 4),
+											...emitConstant(6),
+											op.i32ShrU,
+											...emitConstant(0x03030303),
+											op.i32And,
+											...emitConstant(4),
+											op.i32Shl,
+											op.i32Or,
+											...emitSet(scalesHigh),
+											...emitGet(ptr),
+											...emitAccess([op.i32Load], 0, 8),
+											...emitConstant(0x3f3f3f3f),
+											op.i32And,
+											...emitSet(minsLow),
+											...emitGet(ptr),
+											...emitAccess([op.i32Load], 0, 12),
+											...emitConstant(4),
+											op.i32ShrU,
+											...emitConstant(0x0f0f0f0f),
+											op.i32And,
+											...emitGet(ptr),
+											...emitAccess([op.i32Load], 0, 8),
+											...emitConstant(6),
+											op.i32ShrU,
+											...emitConstant(0x03030303),
+											op.i32And,
+											...emitConstant(4),
+											op.i32Shl,
+											op.i32Or,
+											...emitSet(minsHigh),
+											...groups.flatMap((group) => [...emitZero(), ...emitSet(dotBase + group)]),
+											...[0, 1, 2, 3].flatMap((chunk) =>
+												[0, 1].flatMap((nibble) => {
+													const index = 2 * chunk + nibble
+													const qOff = 64 * chunk + 32 * nibble
+													return relaxedDot
+														? [
+																...emitGet(index < 4 ? scalesLow : scalesHigh),
+																...emitConstant(8 * (index % 4)),
+																op.i32ShrU,
+																...emitConstant(0xff),
+																op.i32And,
+																...emitSimd(simd.i32Splat),
+																...emitSet(mult),
+																...emitVector(emitGet(ptr), 16 + 32 * chunk),
+																...(nibble === 0
+																	? [...emitWords(0x0f0f0f0f), ...emitSimd(simd.and)]
+																	: [...emitConstant(4), ...emitSimd(simd.i8ShrU)]),
+																...emitSet(wBase),
+																...emitVector(emitGet(ptr), 16 + 32 * chunk + 16),
+																...(nibble === 0
+																	? [...emitWords(0x0f0f0f0f), ...emitSimd(simd.and)]
+																	: [...emitConstant(4), ...emitSimd(simd.i8ShrU)]),
+																...emitSet(wBase + 1),
+																...groups.flatMap((group) => [
+																	...emitGet(dotBase + group),
+																	...emitVector(emitAddress(grpBase + group, quants), qOff + 16),
+																	...emitGet(wBase + 1),
+																	...emitVector(emitAddress(grpBase + group, quants), qOff),
+																	...emitGet(wBase),
+																	...emitZero(),
+																	...emitSimd(simd.i32RelaxedDotAdd),
+																	...emitSimd(simd.i32RelaxedDotAdd),
+																	...emitGet(mult),
+																	...emitSimd(simd.i32Mul),
+																	...emitSimd(simd.i32Add),
+																	...emitSet(dotBase + group),
+																]),
+															]
+														: [
+																...emitGet(index < 4 ? scalesLow : scalesHigh),
+																...emitConstant(8 * (index % 4)),
+																op.i32ShrU,
+																...emitConstant(0xff),
+																op.i32And,
+																...emitSimd(simd.i16Splat),
+																...emitSet(mult),
+																...[0, 1].flatMap((quarter) => [
+																	...emitVector(emitGet(ptr), 16 + 32 * chunk + 16 * quarter),
+																	...(nibble === 0
+																		? [...emitWords(0x0f0f0f0f), ...emitSimd(simd.and)]
+																		: [...emitConstant(4), ...emitSimd(simd.i8ShrU)]),
+																	...emitSet(raw),
+																	...emitGet(raw),
+																	...emitSimd(simd.i16LowU),
+																	...emitGet(mult),
+																	...emitSimd(simd.i16Mul),
+																	...emitSet(wBase),
+																	...emitGet(raw),
+																	...emitSimd(simd.i16HighU),
+																	...emitGet(mult),
+																	...emitSimd(simd.i16Mul),
+																	...emitSet(wBase + 1),
+																	...groups.flatMap((group) => [
+																		...emitVector(
+																			emitAddress(grpBase + group, quants),
+																			qOff + 16 * quarter,
+																		),
+																		...emitSet(raw),
+																		...emitGet(dotBase + group),
+																		...emitGet(wBase),
+																		...emitGet(raw),
+																		...emitSimd(simd.i16LowS),
+																		...emitSimd(simd.i32Dot),
+																		...emitSimd(simd.i32Add),
+																		...emitGet(wBase + 1),
+																		...emitGet(raw),
+																		...emitSimd(simd.i16HighS),
+																		...emitSimd(simd.i32Dot),
+																		...emitSimd(simd.i32Add),
+																		...emitSet(dotBase + group),
+																	]),
+																]),
+															]
+												}),
+											),
+											...emitGet(minsLow),
+											...emitSimd(simd.i32Splat),
+											...emitGet(minsHigh),
+											...emitSimd(simd.i32Replace),
+											1,
+											...emitSimd(simd.i16LowU),
+											...emitSet(wBase + 2),
+											...groups.flatMap((group) => [
+												...emitGet(sumBase + band * 4 + group),
+												...emitGet(dotBase + group),
+												...emitSimd(simd.convert),
+												...emitGet(scale),
+												...emitGet(actScaleBase + group),
+												op.f32Mul,
+												...emitSimd(simd.splat),
+												...emitSimd(simd.mul),
+												...emitGet(wBase + 2),
+												...emitVector(emitAddress(grpBase + group, sums), 0),
+												...emitSimd(simd.i32Dot),
+												...emitSimd(simd.convert),
+												...emitGet(shift),
+												...emitGet(actScaleBase + group),
+												op.f32Mul,
+												...emitSimd(simd.splat),
+												...emitSimd(simd.mul),
+												...emitSimd(simd.sub),
+												...emitSimd(simd.add),
+												...emitSet(sumBase + band * 4 + group),
+											]),
+											...emitIncrement(ptr, geometry.bytes),
+										]
+									}),
+								]
+							: [
+									...loadActScales,
+									...bands.flatMap((band) => {
+										const ptr = ptrBase + band
+										return [
+											...emitHalf(ptr, 208, scratch),
+											...emitSet(scale),
+											...groups.flatMap((group) => [...emitZero(), ...emitSet(dotBase + group)]),
+											...q6Runs.flatMap(([half, part, quarter]) => {
+												const qOff = 128 * half + 32 * part + 16 * quarter
+												const unpackU6 = [
+													...emitVector(emitGet(ptr), 64 * half + 32 * (part % 2) + 16 * quarter),
+													...(part < 2
+														? [...emitWords(0x0f0f0f0f), ...emitSimd(simd.and)]
+														: [...emitConstant(4), ...emitSimd(simd.i8ShrU)]),
+													...emitVector(emitGet(ptr), 128 + 32 * half + 16 * quarter),
+													...(part === 0
+														? []
+														: [...emitConstant(2 * part), ...emitSimd(simd.i8ShrU)]),
+													...emitWords(0x03030303),
+													...emitSimd(simd.and),
+													...emitConstant(4),
+													...emitSimd(simd.i8Shl),
+													...emitSimd(simd.or),
+												]
+												return relaxedDot
+													? [
+															...emitGet(ptr),
+															...emitAccess([op.i32Load8S], 0, 192 + 8 * half + 2 * part + quarter),
+															...emitSimd(simd.i32Splat),
+															...emitSet(mult),
+															...unpackU6,
+															...emitSet(wBase),
+															...groups.flatMap((group) => [
+																...emitVector(emitAddress(grpBase + group, quants), qOff),
+																...emitSet(raw),
+																...emitGet(dotBase + group),
+																...emitGet(raw),
+																...emitGet(wBase),
+																...emitZero(),
+																...emitSimd(simd.i32RelaxedDotAdd),
+																...emitGet(raw),
+																...emitWords(0x20202020),
+																...emitZero(),
+																...emitSimd(simd.i32RelaxedDotAdd),
+																...emitSimd(simd.i32Sub),
+																...emitGet(mult),
+																...emitSimd(simd.i32Mul),
+																...emitSimd(simd.i32Add),
+																...emitSet(dotBase + group),
+															]),
+														]
+													: [
+															...emitGet(ptr),
+															...emitAccess([op.i32Load8S], 0, 192 + 8 * half + 2 * part + quarter),
+															...emitSimd(simd.i16Splat),
+															...emitSet(mult),
+															...unpackU6,
+															...emitWords(0x20202020),
+															...emitSimd(simd.i8Sub),
+															...emitSet(raw),
+															...emitGet(raw),
+															...emitSimd(simd.i16LowS),
+															...emitGet(mult),
+															...emitSimd(simd.i16Mul),
+															...emitSet(wBase),
+															...emitGet(raw),
+															...emitSimd(simd.i16HighS),
+															...emitGet(mult),
+															...emitSimd(simd.i16Mul),
+															...emitSet(wBase + 1),
+															...groups.flatMap((group) => [
+																...emitVector(emitAddress(grpBase + group, quants), qOff),
+																...emitSet(raw),
+																...emitGet(dotBase + group),
+																...emitGet(wBase),
+																...emitGet(raw),
+																...emitSimd(simd.i16LowS),
+																...emitSimd(simd.i32Dot),
+																...emitSimd(simd.i32Add),
+																...emitGet(wBase + 1),
+																...emitGet(raw),
+																...emitSimd(simd.i16HighS),
+																...emitSimd(simd.i32Dot),
+																...emitSimd(simd.i32Add),
+																...emitSet(dotBase + group),
+															]),
+														]
+											}),
+											...groups.flatMap((group) => [
+												...emitGet(dotBase + group),
+												...emitSimd(simd.convert),
+												...emitGet(scale),
+												...emitGet(actScaleBase + group),
+												op.f32Mul,
+												...emitSimd(simd.splat),
+												...emitGet(sumBase + band * 4 + group),
+												...emitSimd(simd.madd),
+												...emitSet(sumBase + band * 4 + group),
+											]),
+											...emitIncrement(ptr, geometry.bytes),
+										]
+									}),
+								]
+			return emitLoop(
+				[...emitOffset(token, width), ...emitGet(stop), op.i32GtS],
+				[
+					...groups.flatMap((group) => [
+						...emitGet(input),
+						...emitOffset(token, group),
+						...emitGet(span),
+						op.i32Mul,
+						op.i32Add,
+						...emitSet(grpBase + group),
+					]),
+					...bands.flatMap((band) => [
+						...emitGet(weights),
+						...emitOffset(row, band),
+						...emitGet(pitch),
+						op.i32Mul,
+						op.i32Add,
+						...emitSet(ptrBase + band),
+						...groups.flatMap((group) => [...emitZero(), ...emitSet(sumBase + band * 4 + group)]),
+					]),
+					...emitConstant(0),
+					...emitSet(quants),
+					...emitGet(columns),
+					...emitSet(scales),
+					...emitGet(columns),
+					...emitGet(blocks),
+					...emitConstant(2),
+					op.i32Shl,
+					op.i32Add,
+					...emitSet(sums),
+					...emitConstant(0),
+					...emitSet(blk),
+					...emitLoop(
+						[...emitGet(blk), ...emitGet(blocks), op.i32GeS],
+						[
+							...stepBody,
+							...emitIncrement(quants, geometry.elements),
+							...emitIncrement(scales, 4),
+							...emitIncrement(sums, 16),
+							...emitIncrement(blk, 1),
+						],
+					),
+					...bands.flatMap((band) =>
+						groups.flatMap((group) => [
+							...emitGet(output),
+							...emitOffset(token, group),
+							...emitGet(stride),
+							op.i32Mul,
+							...emitOffset(row, band),
+							op.i32Add,
+							...emitConstant(2),
+							op.i32Shl,
+							op.i32Add,
+							...emitReduce(sumBase + band * 4 + group),
+							op.f32Store,
+							2,
+							0,
+						]),
+					),
+					...emitIncrement(token, width),
+				],
+			)
+		})
+		return emitLoop(
+			[...emitOffset(row, height), ...emitGet(end), op.i32GtS],
+			[...emitGet(tile), ...emitSet(token), ...groupLoops, ...emitIncrement(row, height)],
+		)
+	})
+	const prologue = [
+		...emitGet(columns),
+		...emitConstant(Math.log2(geometry.elements)),
+		op.i32ShrU,
+		...emitSet(blocks),
+		...emitGet(blocks),
+		...emitConstant(geometry.bytes),
+		op.i32Mul,
+		...emitSet(pitch),
+		...emitGet(blocks),
+		...emitConstant(activation),
+		op.i32Mul,
+		...emitSet(span),
+		...emitConstant(0),
+		...emitSet(tile),
+	]
+	const tiles = emitLoop(
+		[...emitGet(tile), ...emitGet(count), op.i32GeS],
+		[
+			...emitOffset(tile, KERNEL_TILE),
+			...emitGet(count),
+			...emitOffset(tile, KERNEL_TILE),
+			...emitGet(count),
+			op.i32LtS,
+			op.select,
+			...emitSet(stop),
+			...emitGet(start),
+			...emitSet(row),
+			...rowBands,
+			...emitIncrement(tile, KERNEL_TILE),
+		],
+	)
+	const body = [...declaration, ...prologue, ...tiles, op.end]
+	return [...encodeUnsigned(body.length), ...body]
+}
+
+/**
+ * Emits a share wrapper around an activation quantizer: `quantizeShare(input, output, columns,
+ * start, end)` quantizes rows `[start, end)` by forwarding offset pointers into the base quantizer.
+ *
+ * @param elements - Values per quantized block (`32` for `Q8_0`, `256` for `Q8_K`)
+ * @param activation - Bytes per quantized block
+ * @param targetIndex - Function index of the underlying `quantizeQ8_0` or `quantizeQ8_K` export
+ * @returns The length-prefixed WebAssembly function body
+ *
+ * @example
+ * ```ts
+ * emitQuantizeShare(32, 36, 9).length > 0 // true
+ * ```
+ */
+export function emitQuantizeShare(
+	elements: number,
+	activation: number,
+	targetIndex: number,
+): readonly number[] {
+	const op = WASM_OPCODES
+	const body = [
+		0,
+		...emitGet(0),
+		...emitGet(3),
+		...emitGet(2),
+		op.i32Mul,
+		...emitConstant(2),
+		op.i32Shl,
+		op.i32Add,
+		...emitGet(1),
+		...emitGet(3),
+		...emitGet(2),
+		...emitConstant(Math.log2(elements)),
+		op.i32ShrU,
+		op.i32Mul,
+		...emitConstant(activation),
+		op.i32Mul,
+		op.i32Add,
+		...emitGet(2),
+		...emitGet(4),
+		...emitGet(3),
+		op.i32Sub,
+		op.call,
+		...encodeUnsigned(targetIndex),
+		op.end,
+	]
+	return [...encodeUnsigned(body.length), ...body]
+}
+
+/**
+ * Emits the token scatter-add loop for `emitMultiplyTranspose`, accumulating `dy * w[0..vecCount-1]`
+ * into `output[tok * columns + col + colOffset]`.
+ *
+ * @param strict - If `true`, multiplies and adds separately; if `false`, uses `f32x4.relaxed_madd`
+ * @param vecCount - Number of decoded `f32x4` weight vectors held in locals `22 .. 22 + vecCount - 1`
+ * @param colOffset - Element offset within the current weight block
+ * @returns WebAssembly instructions for the token scatter loop
+ *
+ * @example
+ * ```ts
+ * emitTransposeScatter(true, 1, 0).length > 0 // true
+ * ```
+ */
+export function emitTransposeScatter(
+	strict: boolean,
+	vecCount: number,
+	colOffset: number,
+): readonly number[] {
+	const op = WASM_OPCODES
+	const simd = WASM_SIMD
+	const input = 1
+	const output = 2
+	const columns = 4
+	const count = 5
+	const stride = 6
+	const col = 9
+	const row = 10
+	const tok = 11
+	const dst = 14
+	const wBase = 22
+	const dy = 34
+	return [
+		...emitConstant(0),
+		...emitSet(tok),
+		...emitLoop(
+			[...emitGet(tok), ...emitGet(count), op.i32GeS],
+			[
+				...emitGet(input),
+				...emitGet(tok),
+				...emitGet(stride),
+				op.i32Mul,
+				...emitGet(row),
+				op.i32Add,
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitAccess([op.f32Load], 2, 0),
+				...emitSimd(simd.splat),
+				...emitSet(dy),
+				...emitGet(output),
+				...emitGet(tok),
+				...emitGet(columns),
+				op.i32Mul,
+				...emitOffset(col, colOffset),
+				op.i32Add,
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitSet(dst),
+				...Array.from({ length: vecCount }, (_, index) => [
+					...emitGet(dst),
+					...emitMultiplyAdd(
+						strict,
+						emitGet(dy),
+						emitGet(wBase + index),
+						emitVector(emitGet(dst), 16 * index),
+					),
+					...emitAccess(emitSimd(simd.store), 2, 16 * index),
+				]).flat(),
+				...emitIncrement(tok, 1),
+			],
+		),
+	]
+}
+
+/**
+ * Emits widening of 16 bytes in local `30` (`raw`) into four scaled `f32x4` vectors in locals
+ * `22 + destBase .. 22 + destBase + 3` for `emitMultiplyTranspose`.
+ *
+ * @param destBase - Destination offset among locals `w[0..7]`
+ * @param unsigned - If `true`, widens unsigned nibbles and subtracts `minVec` (`local 33`); if `false`, widens signed bytes
+ * @returns WebAssembly instructions for the widening sequence
+ *
+ * @example
+ * ```ts
+ * emitTransposeWiden16(0, false).length > 0 // true
+ * ```
+ */
+export function emitTransposeWiden16(destBase: number, unsigned: boolean): readonly number[] {
+	const simd = WASM_SIMD
+	const wBase = 22
+	const raw = 30
+	const scVec = 32
+	const minVec = 33
+	const tmp16 = 35
+	const lowOp = unsigned ? simd.i16LowU : simd.i16LowS
+	const highOp = unsigned ? simd.i16HighU : simd.i16HighS
+	const tail = unsigned ? [...emitGet(minVec), ...emitSimd(simd.sub)] : []
+	return [
+		...emitGet(raw),
+		...emitSimd(lowOp),
+		...emitSet(tmp16),
+		...emitGet(tmp16),
+		...emitSimd(simd.i32LowS),
+		...emitSimd(simd.convert),
+		...emitGet(scVec),
+		...emitSimd(simd.mul),
+		...tail,
+		...emitSet(wBase + destBase),
+		...emitGet(tmp16),
+		...emitSimd(simd.i32HighS),
+		...emitSimd(simd.convert),
+		...emitGet(scVec),
+		...emitSimd(simd.mul),
+		...tail,
+		...emitSet(wBase + destBase + 1),
+		...emitGet(raw),
+		...emitSimd(highOp),
+		...emitSet(tmp16),
+		...emitGet(tmp16),
+		...emitSimd(simd.i32LowS),
+		...emitSimd(simd.convert),
+		...emitGet(scVec),
+		...emitSimd(simd.mul),
+		...tail,
+		...emitSet(wBase + destBase + 2),
+		...emitGet(tmp16),
+		...emitSimd(simd.i32HighS),
+		...emitSimd(simd.convert),
+		...emitGet(scVec),
+		...emitSimd(simd.mul),
+		...tail,
+		...emitSet(wBase + destBase + 3),
+	]
+}
+
+/**
+ * Emits a transposed matrix multiply `dX[t, c] += sum_r dY[t, r] * W[r, c]` over column share
+ * `[start, end)` for any declared `WeightFormat`, without widening frozen quantized matrices to
+ * memory.
+ *
+ * @param strict - If `true`, multiplies and adds separately; if `false`, uses `f32x4.relaxed_madd`
+ * @param format - Storage format of weight matrix `W` (`[rows, columns]`)
+ * @returns The length-prefixed WebAssembly function body
+ *
+ * @example
+ * ```ts
+ * emitMultiplyTranspose(true, 'Q8_0').length > 0 // true
+ * ```
+ */
+export function emitMultiplyTranspose(strict: boolean, format: WeightFormat): readonly number[] {
+	const op = WASM_OPCODES
+	const simd = WASM_SIMD
+	const geometry = GGUF_BLOCKS[format]
+	const step = format === 'F32' || format === 'BF16' ? 4 : geometry.elements
+	const weights = 0
+	const rows = 3
+	const columns = 4
+	const start = 7
+	const end = 8
+	const col = 9
+	const row = 10
+	const rowBytes = 12
+	const blkPtr = 13
+	const scratch = 15
+	const scalesLow = 16
+	const scalesHigh = 17
+	const minsLow = 18
+	const minsHigh = 19
+	const scale = 20
+	const shift = 21
+	const wBase = 22
+	const raw = 30
+	const bits = 31
+	const scVec = 32
+	const minVec = 33
+	const declaration = encodeVector([
+		[11, WASM_TYPES.i32],
+		[2, WASM_TYPES.f32],
+		[14, WASM_TYPES.v128],
+	])
+	const q5Mask = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128]
+	const q6Runs = [0, 1].flatMap((half) =>
+		[0, 1, 2, 3].flatMap((part) => [0, 1].map((quarter) => [half, part, quarter] as const)),
+	)
+	const computeRowBytes =
+		format === 'F32'
+			? [...emitGet(columns), ...emitConstant(2), op.i32Shl, ...emitSet(rowBytes)]
+			: format === 'BF16'
+				? [...emitGet(columns), ...emitConstant(1), op.i32Shl, ...emitSet(rowBytes)]
+				: [
+						...emitGet(columns),
+						...emitConstant(Math.log2(geometry.elements)),
+						op.i32ShrU,
+						...emitConstant(geometry.bytes),
+						op.i32Mul,
+						...emitSet(rowBytes),
+					]
+	const computeBlkPtr =
+		format === 'F32'
+			? [
+					...emitGet(weights),
+					...emitGet(row),
+					...emitGet(rowBytes),
+					op.i32Mul,
+					op.i32Add,
+					...emitGet(col),
+					...emitConstant(2),
+					op.i32Shl,
+					op.i32Add,
+					...emitSet(blkPtr),
+				]
+			: format === 'BF16'
+				? [
+						...emitGet(weights),
+						...emitGet(row),
+						...emitGet(rowBytes),
+						op.i32Mul,
+						op.i32Add,
+						...emitGet(col),
+						...emitConstant(1),
+						op.i32Shl,
+						op.i32Add,
+						...emitSet(blkPtr),
+					]
+				: [
+						...emitGet(weights),
+						...emitGet(row),
+						...emitGet(rowBytes),
+						op.i32Mul,
+						op.i32Add,
+						...emitGet(col),
+						...emitConstant(Math.log2(geometry.elements)),
+						op.i32ShrU,
+						...emitConstant(geometry.bytes),
+						op.i32Mul,
+						op.i32Add,
+						...emitSet(blkPtr),
+					]
+	const rowBody =
+		format === 'F32'
+			? [
+					...emitGet(blkPtr),
+					...emitLoad(),
+					...emitSet(wBase),
+					...emitTransposeScatter(strict, 1, 0),
+				]
+			: format === 'BF16'
+				? [
+						...emitGet(blkPtr),
+						...emitAccess(emitSimd(simd.load64Zero), 0, 0),
+						...emitSimd(simd.i32LowU),
+						...emitConstant(16),
+						...emitSimd(simd.i32Shl),
+						...emitSet(wBase),
+						...emitTransposeScatter(strict, 1, 0),
+					]
+				: format === 'Q8_0'
+					? [
+							...emitHalf(blkPtr, 0, scratch),
+							...emitSimd(simd.splat),
+							...emitSet(scVec),
+							...emitVector(emitGet(blkPtr), 2),
+							...emitSet(raw),
+							...emitTransposeWiden16(0, false),
+							...emitVector(emitGet(blkPtr), 18),
+							...emitSet(raw),
+							...emitTransposeWiden16(4, false),
+							...emitTransposeScatter(strict, 8, 0),
+						]
+					: format === 'Q5_0'
+						? [
+								...emitHalf(blkPtr, 0, scratch),
+								...emitSimd(simd.splat),
+								...emitSet(scVec),
+								...emitGet(blkPtr),
+								...emitAccess([op.i32Load], 0, 2),
+								...emitSimd(simd.i32Splat),
+								...emitSet(bits),
+								...[0, 1].flatMap((half) => [
+									...emitVector(emitGet(blkPtr), 6),
+									...(half === 0
+										? [...emitWords(0x0f0f0f0f), ...emitSimd(simd.and)]
+										: [...emitConstant(4), ...emitSimd(simd.i8ShrU)]),
+									...emitGet(bits),
+									...emitBytes(
+										Array.from({ length: 16 }, (_, lane) => 2 * half + Math.floor(lane / 8)),
+									),
+									...emitSimd(simd.swizzle),
+									...emitBytes(q5Mask),
+									...emitSimd(simd.and),
+									...emitBytes(q5Mask),
+									...emitSimd(simd.i8Eq),
+									...emitWords(0x10101010),
+									...emitSimd(simd.and),
+									...emitSimd(simd.or),
+									...emitWords(0x10101010),
+									...emitSimd(simd.i8Sub),
+									...emitSet(raw),
+									...emitTransposeWiden16(4 * half, false),
+								]),
+								...emitTransposeScatter(strict, 8, 0),
+							]
+						: format === 'Q4_K'
+							? [
+									...emitHalf(blkPtr, 0, scratch),
+									...emitSet(scale),
+									...emitHalf(blkPtr, 2, scratch),
+									...emitSet(shift),
+									...emitGet(blkPtr),
+									...emitAccess([op.i32Load], 0, 4),
+									...emitConstant(0x3f3f3f3f),
+									op.i32And,
+									...emitSet(scalesLow),
+									...emitGet(blkPtr),
+									...emitAccess([op.i32Load], 0, 12),
+									...emitConstant(0x0f0f0f0f),
+									op.i32And,
+									...emitGet(blkPtr),
+									...emitAccess([op.i32Load], 0, 4),
+									...emitConstant(6),
+									op.i32ShrU,
+									...emitConstant(0x03030303),
+									op.i32And,
+									...emitConstant(4),
+									op.i32Shl,
+									op.i32Or,
+									...emitSet(scalesHigh),
+									...emitGet(blkPtr),
+									...emitAccess([op.i32Load], 0, 8),
+									...emitConstant(0x3f3f3f3f),
+									op.i32And,
+									...emitSet(minsLow),
+									...emitGet(blkPtr),
+									...emitAccess([op.i32Load], 0, 12),
+									...emitConstant(4),
+									op.i32ShrU,
+									...emitConstant(0x0f0f0f0f),
+									op.i32And,
+									...emitGet(blkPtr),
+									...emitAccess([op.i32Load], 0, 8),
+									...emitConstant(6),
+									op.i32ShrU,
+									...emitConstant(0x03030303),
+									op.i32And,
+									...emitConstant(4),
+									op.i32Shl,
+									op.i32Or,
+									...emitSet(minsHigh),
+									...[0, 1, 2, 3].flatMap((chunk) =>
+										[0, 1].flatMap((nibble) => {
+											const index = 2 * chunk + nibble
+											return [
+												...emitGet(scale),
+												...emitGet(index < 4 ? scalesLow : scalesHigh),
+												...emitConstant(8 * (index % 4)),
+												op.i32ShrU,
+												...emitConstant(0xff),
+												op.i32And,
+												op.f32ConvertI32S,
+												op.f32Mul,
+												...emitSimd(simd.splat),
+												...emitSet(scVec),
+												...emitGet(shift),
+												...emitGet(index < 4 ? minsLow : minsHigh),
+												...emitConstant(8 * (index % 4)),
+												op.i32ShrU,
+												...emitConstant(0xff),
+												op.i32And,
+												op.f32ConvertI32S,
+												op.f32Mul,
+												...emitSimd(simd.splat),
+												...emitSet(minVec),
+												...emitVector(emitGet(blkPtr), 16 + 32 * chunk),
+												...(nibble === 0
+													? [...emitWords(0x0f0f0f0f), ...emitSimd(simd.and)]
+													: [...emitConstant(4), ...emitSimd(simd.i8ShrU)]),
+												...emitSet(raw),
+												...emitTransposeWiden16(0, true),
+												...emitVector(emitGet(blkPtr), 16 + 32 * chunk + 16),
+												...(nibble === 0
+													? [...emitWords(0x0f0f0f0f), ...emitSimd(simd.and)]
+													: [...emitConstant(4), ...emitSimd(simd.i8ShrU)]),
+												...emitSet(raw),
+												...emitTransposeWiden16(4, true),
+												...emitTransposeScatter(strict, 8, 32 * index),
+											]
+										}),
+									),
+								]
+							: [
+									...emitHalf(blkPtr, 208, scratch),
+									...emitSet(scale),
+									...q6Runs.flatMap(([half, part, quarter]) => [
+										...emitGet(scale),
+										...emitGet(blkPtr),
+										...emitAccess([op.i32Load8S], 0, 192 + 8 * half + 2 * part + quarter),
+										op.f32ConvertI32S,
+										op.f32Mul,
+										...emitSimd(simd.splat),
+										...emitSet(scVec),
+										...emitVector(emitGet(blkPtr), 64 * half + 32 * (part % 2) + 16 * quarter),
+										...(part < 2
+											? [...emitWords(0x0f0f0f0f), ...emitSimd(simd.and)]
+											: [...emitConstant(4), ...emitSimd(simd.i8ShrU)]),
+										...emitVector(emitGet(blkPtr), 128 + 32 * half + 16 * quarter),
+										...(part === 0 ? [] : [...emitConstant(2 * part), ...emitSimd(simd.i8ShrU)]),
+										...emitWords(0x03030303),
+										...emitSimd(simd.and),
+										...emitConstant(4),
+										...emitSimd(simd.i8Shl),
+										...emitSimd(simd.or),
+										...emitWords(0x20202020),
+										...emitSimd(simd.i8Sub),
+										...emitSet(raw),
+										...emitTransposeWiden16(0, false),
+										...emitTransposeScatter(strict, 4, 128 * half + 32 * part + 16 * quarter),
+									]),
+								]
+	const body = [
+		...declaration,
+		...computeRowBytes,
+		...emitGet(start),
+		...emitSet(col),
+		...emitLoop(
+			[...emitGet(col), ...emitGet(end), op.i32GeS],
+			[
+				...emitConstant(0),
+				...emitSet(row),
+				...emitLoop(
+					[...emitGet(row), ...emitGet(rows), op.i32GeS],
+					[...computeBlkPtr, ...rowBody, ...emitIncrement(row, 1)],
+				),
+				...emitIncrement(col, step),
+			],
+		),
+		op.end,
+	]
+	return [...encodeUnsigned(body.length), ...body]
+}
+
+/**
+ * Emits the WASM `normalize(gain, source, target, width, stride, spacing, epsLo, epsHi, start,
+ * end)` export. Under `strict === true`, squares sum sequentially in `f64` and elements store as
+ * `f32.demote_f64((gain * value) * scale)` to match `writeNormedRows` bit for bit.
+ *
+ * @param strict - If `true`, uses sequential `f64` reduction; if `false`, uses SIMD `f32x4`
+ * @returns The length-prefixed WebAssembly function body
+ *
+ * @example
+ * ```ts
+ * emitNormalize(true).length > 0 // true
+ * ```
+ */
+export function emitNormalize(strict: boolean): readonly number[] {
+	const op = WASM_OPCODES
+	const simd = WASM_SIMD
+	const gain = 0
+	const source = 1
+	const target = 2
+	const width = 3
+	const stride = 4
+	const spacing = 5
+	const epsLo = 6
+	const epsHi = 7
+	const start = 8
+	const end = 9
+	const row = 10
+	const col = 11
+	const src = 12
+	const dst = 13
+	const eps = 14
+	const acc = 15
+	const vsum = 16
+	const vscale = 17
+	const declaration = encodeVector([
+		[4, WASM_TYPES.i32],
+		[2, WASM_TYPES.f64],
+		[2, WASM_TYPES.v128],
+	])
+	const loadEps = [
+		...emitGet(epsHi),
+		op.i64ExtendI32U,
+		op.i64Const,
+		...encodeUnsigned(32),
+		op.i64Shl,
+		...emitGet(epsLo),
+		op.i64ExtendI32U,
+		op.i64Or,
+		op.f64ReinterpretI64,
+		...emitSet(eps),
+	]
+	const strictRow = [
+		...emitFloat64(0),
+		...emitSet(acc),
+		...emitConstant(0),
+		...emitSet(col),
+		...emitLoop(
+			[...emitGet(col), ...emitGet(width), op.i32GeS],
+			[
+				...emitGet(acc),
+				...emitGet(src),
+				...emitGet(col),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitAccess([op.f32Load], 2, 0),
+				op.f64PromoteF32,
+				...emitGet(src),
+				...emitGet(col),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitAccess([op.f32Load], 2, 0),
+				op.f64PromoteF32,
+				op.f64Mul,
+				op.f64Add,
+				...emitSet(acc),
+				...emitIncrement(col, 1),
+			],
+		),
+		...emitFloat64(1),
+		...emitGet(acc),
+		...emitGet(width),
+		op.f64ConvertI32S,
+		op.f64Div,
+		...emitGet(eps),
+		op.f64Add,
+		op.f64Sqrt,
+		op.f64Div,
+		...emitSet(acc),
+		...emitConstant(0),
+		...emitSet(col),
+		...emitLoop(
+			[...emitGet(col), ...emitGet(width), op.i32GeS],
+			[
+				...emitGet(dst),
+				...emitGet(col),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitGet(gain),
+				...emitGet(col),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitAccess([op.f32Load], 2, 0),
+				op.f64PromoteF32,
+				...emitGet(src),
+				...emitGet(col),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitAccess([op.f32Load], 2, 0),
+				op.f64PromoteF32,
+				op.f64Mul,
+				...emitGet(acc),
+				op.f64Mul,
+				op.f32DemoteF64,
+				op.f32Store,
+				2,
+				0,
+				...emitIncrement(col, 1),
+			],
+		),
+	]
+	const fastRow = [
+		...emitZero(),
+		...emitSet(vsum),
+		...emitConstant(0),
+		...emitSet(col),
+		...emitLoop(
+			[...emitOffset(col, 4), ...emitGet(width), op.i32GtS],
+			[
+				...emitGet(src),
+				...emitGet(col),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitLoad(),
+				...emitSet(vscale),
+				...emitGet(vscale),
+				...emitGet(vscale),
+				...emitGet(vsum),
+				...emitSimd(simd.madd),
+				...emitSet(vsum),
+				...emitIncrement(col, 4),
+			],
+		),
+		...emitLane(vsum, 0),
+		op.f64PromoteF32,
+		...emitLane(vsum, 1),
+		op.f64PromoteF32,
+		op.f64Add,
+		...emitLane(vsum, 2),
+		op.f64PromoteF32,
+		...emitLane(vsum, 3),
+		op.f64PromoteF32,
+		op.f64Add,
+		op.f64Add,
+		...emitSet(acc),
+		...emitLoop(
+			[...emitGet(col), ...emitGet(width), op.i32GeS],
+			[
+				...emitGet(acc),
+				...emitGet(src),
+				...emitGet(col),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitAccess([op.f32Load], 2, 0),
+				op.f64PromoteF32,
+				...emitGet(src),
+				...emitGet(col),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitAccess([op.f32Load], 2, 0),
+				op.f64PromoteF32,
+				op.f64Mul,
+				op.f64Add,
+				...emitSet(acc),
+				...emitIncrement(col, 1),
+			],
+		),
+		...emitFloat64(1),
+		...emitGet(acc),
+		...emitGet(width),
+		op.f64ConvertI32S,
+		op.f64Div,
+		...emitGet(eps),
+		op.f64Add,
+		op.f64Sqrt,
+		op.f64Div,
+		...emitSet(acc),
+		...emitGet(acc),
+		op.f32DemoteF64,
+		...emitSimd(simd.splat),
+		...emitSet(vscale),
+		...emitConstant(0),
+		...emitSet(col),
+		...emitLoop(
+			[...emitOffset(col, 4), ...emitGet(width), op.i32GtS],
+			[
+				...emitGet(dst),
+				...emitGet(col),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitGet(gain),
+				...emitGet(col),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitLoad(),
+				...emitGet(src),
+				...emitGet(col),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitLoad(),
+				...emitSimd(simd.mul),
+				...emitGet(vscale),
+				...emitSimd(simd.mul),
+				...emitStore(),
+				...emitIncrement(col, 4),
+			],
+		),
+		...emitLoop(
+			[...emitGet(col), ...emitGet(width), op.i32GeS],
+			[
+				...emitGet(dst),
+				...emitGet(col),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitGet(gain),
+				...emitGet(col),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitAccess([op.f32Load], 2, 0),
+				op.f64PromoteF32,
+				...emitGet(src),
+				...emitGet(col),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitAccess([op.f32Load], 2, 0),
+				op.f64PromoteF32,
+				op.f64Mul,
+				...emitGet(acc),
+				op.f64Mul,
+				op.f32DemoteF64,
+				op.f32Store,
+				2,
+				0,
+				...emitIncrement(col, 1),
+			],
+		),
+	]
+	const body = [
+		...declaration,
+		...loadEps,
+		...emitGet(start),
+		...emitSet(row),
+		...emitLoop(
+			[...emitGet(row), ...emitGet(end), op.i32GeS],
+			[
+				...emitGet(source),
+				...emitGet(row),
+				...emitGet(stride),
+				op.i32Mul,
+				op.i32Add,
+				...emitSet(src),
+				...emitGet(target),
+				...emitGet(row),
+				...emitGet(spacing),
+				op.i32Mul,
+				op.i32Add,
+				...emitSet(dst),
+				...(strict ? strictRow : fastRow),
+				...emitIncrement(row, 1),
+			],
+		),
+		op.end,
+	]
+	return [...encodeUnsigned(body.length), ...body]
+}
+
+/**
+ * Emits the WASM `rotate(base, stride, heads, head, pairs, interleaved, table, start, end)` export,
+ * matching `turnRotary` bit for bit in `f64` with `f32.demote_f64` stores.
+ *
+ * @returns The length-prefixed WebAssembly function body
+ *
+ * @example
+ * ```ts
+ * emitRotate().length > 0 // true
+ * ```
+ */
+export function emitRotate(): readonly number[] {
+	const op = WASM_OPCODES
+	const base = 0
+	const stride = 1
+	const heads = 2
+	const head = 3
+	const pairs = 4
+	const interleaved = 5
+	const table = 6
+	const start = 7
+	const end = 8
+	const item = 9
+	const rowBase = 10
+	const tabBase = 11
+	const pair = 12
+	const offA = 13
+	const offB = 14
+	const cos = 15
+	const sin = 16
+	const a = 17
+	const b = 18
+	const declaration = encodeVector([
+		[6, WASM_TYPES.i32],
+		[4, WASM_TYPES.f64],
+	])
+	const body = [
+		...declaration,
+		...emitGet(start),
+		...emitSet(item),
+		...emitLoop(
+			[...emitGet(item), ...emitGet(end), op.i32GeS],
+			[
+				...emitGet(base),
+				...emitGet(item),
+				...emitGet(heads),
+				op.i32DivU,
+				...emitGet(stride),
+				op.i32Mul,
+				op.i32Add,
+				...emitGet(item),
+				...emitGet(heads),
+				op.i32RemU,
+				...emitGet(head),
+				op.i32Mul,
+				op.i32Add,
+				...emitSet(rowBase),
+				...emitGet(table),
+				...emitGet(item),
+				...emitGet(heads),
+				op.i32DivU,
+				...emitGet(pairs),
+				op.i32Mul,
+				...emitConstant(4),
+				op.i32Shl,
+				op.i32Add,
+				...emitSet(tabBase),
+				...emitConstant(0),
+				...emitSet(pair),
+				...emitLoop(
+					[...emitGet(pair), ...emitGet(pairs), op.i32GeS],
+					[
+						...emitGet(tabBase),
+						...emitGet(pair),
+						...emitConstant(4),
+						op.i32Shl,
+						op.i32Add,
+						...emitAccess([op.f64Load], 3, 0),
+						...emitSet(cos),
+						...emitGet(tabBase),
+						...emitGet(pair),
+						...emitConstant(4),
+						op.i32Shl,
+						op.i32Add,
+						...emitAccess([op.f64Load], 3, 8),
+						...emitSet(sin),
+						...emitGet(interleaved),
+						op.if,
+						WASM_TYPES.empty,
+						...emitGet(rowBase),
+						...emitGet(pair),
+						...emitConstant(3),
+						op.i32Shl,
+						op.i32Add,
+						...emitSet(offA),
+						...emitGet(offA),
+						...emitConstant(4),
+						op.i32Add,
+						...emitSet(offB),
+						op.else,
+						...emitGet(rowBase),
+						...emitGet(pair),
+						...emitConstant(2),
+						op.i32Shl,
+						op.i32Add,
+						...emitSet(offA),
+						...emitGet(offA),
+						...emitGet(pairs),
+						...emitConstant(2),
+						op.i32Shl,
+						op.i32Add,
+						...emitSet(offB),
+						op.end,
+						...emitGet(offA),
+						...emitAccess([op.f32Load], 2, 0),
+						op.f64PromoteF32,
+						...emitSet(a),
+						...emitGet(offB),
+						...emitAccess([op.f32Load], 2, 0),
+						op.f64PromoteF32,
+						...emitSet(b),
+						...emitGet(offA),
+						...emitGet(a),
+						...emitGet(cos),
+						op.f64Mul,
+						...emitGet(b),
+						...emitGet(sin),
+						op.f64Mul,
+						op.f64Sub,
+						op.f32DemoteF64,
+						op.f32Store,
+						2,
+						0,
+						...emitGet(offB),
+						...emitGet(a),
+						...emitGet(sin),
+						op.f64Mul,
+						...emitGet(b),
+						...emitGet(cos),
+						op.f64Mul,
+						op.f64Add,
+						op.f32DemoteF64,
+						op.f32Store,
+						2,
+						0,
+						...emitIncrement(pair, 1),
+					],
+				),
+				...emitIncrement(item, 1),
+			],
+		),
+		op.end,
+	]
+	return [...encodeUnsigned(body.length), ...body]
+}
+
+/**
+ * Emits the WASM `unit(base, stride, rows, width, epsLo, epsHi, start, end)` export, scaling
+ * contiguous heads to unit L2 norm in place. Under `strict === true`, squares sum sequentially in
+ * `f64` to match `writeUnitRows` bit for bit.
+ *
+ * @param strict - If `true`, uses sequential `f64` reduction; if `false`, uses SIMD `f32x4`
+ * @returns The length-prefixed WebAssembly function body
+ *
+ * @example
+ * ```ts
+ * emitUnit(true).length > 0 // true
+ * ```
+ */
+export function emitUnit(strict: boolean): readonly number[] {
+	const op = WASM_OPCODES
+	const simd = WASM_SIMD
+	const base = 0
+	const stride = 1
+	const rows = 2
+	const width = 3
+	const epsLo = 4
+	const epsHi = 5
+	const start = 6
+	const end = 7
+	const item = 8
+	const col = 9
+	const ptr = 10
+	const rowBytes = 11
+	const eps = 12
+	const acc = 13
+	const vsum = 14
+	const vscale = 15
+	const declaration = encodeVector([
+		[4, WASM_TYPES.i32],
+		[2, WASM_TYPES.f64],
+		[2, WASM_TYPES.v128],
+	])
+	const strictHead = [
+		...emitFloat64(0),
+		...emitSet(acc),
+		...emitConstant(0),
+		...emitSet(col),
+		...emitLoop(
+			[...emitGet(col), ...emitGet(width), op.i32GeS],
+			[
+				...emitGet(acc),
+				...emitGet(ptr),
+				...emitGet(col),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitAccess([op.f32Load], 2, 0),
+				op.f64PromoteF32,
+				...emitGet(ptr),
+				...emitGet(col),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitAccess([op.f32Load], 2, 0),
+				op.f64PromoteF32,
+				op.f64Mul,
+				op.f64Add,
+				...emitSet(acc),
+				...emitIncrement(col, 1),
+			],
+		),
+		...emitFloat64(1),
+		...emitGet(acc),
+		...emitGet(eps),
+		op.f64Add,
+		op.f64Sqrt,
+		op.f64Div,
+		...emitSet(acc),
+		...emitConstant(0),
+		...emitSet(col),
+		...emitLoop(
+			[...emitGet(col), ...emitGet(width), op.i32GeS],
+			[
+				...emitGet(ptr),
+				...emitGet(col),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitGet(ptr),
+				...emitGet(col),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitAccess([op.f32Load], 2, 0),
+				op.f64PromoteF32,
+				...emitGet(acc),
+				op.f64Mul,
+				op.f32DemoteF64,
+				op.f32Store,
+				2,
+				0,
+				...emitIncrement(col, 1),
+			],
+		),
+	]
+	const fastHead = [
+		...emitZero(),
+		...emitSet(vsum),
+		...emitConstant(0),
+		...emitSet(col),
+		...emitLoop(
+			[...emitOffset(col, 4), ...emitGet(width), op.i32GtS],
+			[
+				...emitGet(ptr),
+				...emitGet(col),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitLoad(),
+				...emitSet(vscale),
+				...emitGet(vscale),
+				...emitGet(vscale),
+				...emitGet(vsum),
+				...emitSimd(simd.madd),
+				...emitSet(vsum),
+				...emitIncrement(col, 4),
+			],
+		),
+		...emitLane(vsum, 0),
+		op.f64PromoteF32,
+		...emitLane(vsum, 1),
+		op.f64PromoteF32,
+		op.f64Add,
+		...emitLane(vsum, 2),
+		op.f64PromoteF32,
+		...emitLane(vsum, 3),
+		op.f64PromoteF32,
+		op.f64Add,
+		op.f64Add,
+		...emitSet(acc),
+		...emitLoop(
+			[...emitGet(col), ...emitGet(width), op.i32GeS],
+			[
+				...emitGet(acc),
+				...emitGet(ptr),
+				...emitGet(col),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitAccess([op.f32Load], 2, 0),
+				op.f64PromoteF32,
+				...emitGet(ptr),
+				...emitGet(col),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitAccess([op.f32Load], 2, 0),
+				op.f64PromoteF32,
+				op.f64Mul,
+				op.f64Add,
+				...emitSet(acc),
+				...emitIncrement(col, 1),
+			],
+		),
+		...emitFloat64(1),
+		...emitGet(acc),
+		...emitGet(eps),
+		op.f64Add,
+		op.f64Sqrt,
+		op.f64Div,
+		...emitSet(acc),
+		...emitGet(acc),
+		op.f32DemoteF64,
+		...emitSimd(simd.splat),
+		...emitSet(vscale),
+		...emitConstant(0),
+		...emitSet(col),
+		...emitLoop(
+			[...emitOffset(col, 4), ...emitGet(width), op.i32GtS],
+			[
+				...emitGet(ptr),
+				...emitGet(col),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitGet(ptr),
+				...emitGet(col),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitLoad(),
+				...emitGet(vscale),
+				...emitSimd(simd.mul),
+				...emitStore(),
+				...emitIncrement(col, 4),
+			],
+		),
+		...emitLoop(
+			[...emitGet(col), ...emitGet(width), op.i32GeS],
+			[
+				...emitGet(ptr),
+				...emitGet(col),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitGet(ptr),
+				...emitGet(col),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitAccess([op.f32Load], 2, 0),
+				op.f64PromoteF32,
+				...emitGet(acc),
+				op.f64Mul,
+				op.f32DemoteF64,
+				op.f32Store,
+				2,
+				0,
+				...emitIncrement(col, 1),
+			],
+		),
+	]
+	const body = [
+		...declaration,
+		...emitGet(epsHi),
+		op.i64ExtendI32U,
+		op.i64Const,
+		...encodeUnsigned(32),
+		op.i64Shl,
+		...emitGet(epsLo),
+		op.i64ExtendI32U,
+		op.i64Or,
+		op.f64ReinterpretI64,
+		...emitSet(eps),
+		...emitGet(width),
+		...emitConstant(2),
+		op.i32Shl,
+		...emitSet(rowBytes),
+		...emitGet(start),
+		...emitSet(item),
+		...emitLoop(
+			[...emitGet(item), ...emitGet(end), op.i32GeS],
+			[
+				...emitGet(base),
+				...emitGet(item),
+				...emitGet(rows),
+				op.i32DivU,
+				...emitGet(stride),
+				op.i32Mul,
+				op.i32Add,
+				...emitGet(item),
+				...emitGet(rows),
+				op.i32RemU,
+				...emitGet(rowBytes),
+				op.i32Mul,
+				op.i32Add,
+				...emitSet(ptr),
+				...(strict ? strictHead : fastHead),
+				...emitIncrement(item, 1),
+			],
+		),
+		op.end,
+	]
+	return [...encodeUnsigned(body.length), ...body]
+}
+
+/**
+ * Emits the WASM `decay(base, stride, bias, factor, values, start, end)` export, applying sigmoid
+ * to delta-block betas and softplus-scaled exponential decay to alphas in place using pure-WASM
+ * `f64` `log1p` without extra host imports.
+ *
+ * @param strict - If `true`, calls internal `exponentiate` (index 2); if `false`, calls `env.exp` (index 0)
+ * @returns The length-prefixed WebAssembly function body
+ *
+ * @example
+ * ```ts
+ * emitDecay(true).length > 0 // true
+ * ```
+ */
+export function emitDecay(strict: boolean): readonly number[] {
+	const op = WASM_OPCODES
+	const expFn = strict ? 2 : 0
+	const base = 0
+	const stride = 1
+	const bias = 2
+	const factor = 3
+	const values = 4
+	const start = 5
+	const end = 6
+	const item = 7
+	const head = 8
+	const atBeta = 9
+	const atAlpha = 10
+	const k = 11
+	const bits = 12
+	const raised = 13
+	const u = 14
+	const y = 15
+	const c = 16
+	const s = 17
+	const z = 18
+	const softplus = 19
+	const declaration = encodeVector([
+		[5, WASM_TYPES.i32],
+		[1, WASM_TYPES.i64],
+		[7, WASM_TYPES.f64],
+	])
+	const coeffs = [1 / 19, 1 / 17, 1 / 15, 1 / 13, 1 / 11, 1 / 9, 1 / 7, 1 / 5, 1 / 3]
+	const horner = coeffs.flatMap((coeff, index) =>
+		index === 0
+			? [...emitFloat64(coeff)]
+			: [...emitGet(z), op.f64Mul, ...emitFloat64(coeff), op.f64Add],
+	)
+	const body = [
+		...declaration,
+		...emitGet(start),
+		...emitSet(item),
+		...emitLoop(
+			[...emitGet(item), ...emitGet(end), op.i32GeS],
+			[
+				...emitGet(item),
+				...emitGet(values),
+				op.i32RemU,
+				...emitSet(head),
+				...emitGet(base),
+				...emitGet(item),
+				...emitGet(values),
+				op.i32DivU,
+				...emitGet(stride),
+				op.i32Mul,
+				op.i32Add,
+				...emitGet(head),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitSet(atBeta),
+				...emitGet(atBeta),
+				...emitGet(values),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitSet(atAlpha),
+				...emitGet(atBeta),
+				...emitFloat64(1),
+				...emitFloat64(1),
+				...emitGet(atBeta),
+				...emitAccess([op.f32Load], 2, 0),
+				op.f64PromoteF32,
+				op.f64Neg,
+				op.call,
+				...encodeUnsigned(expFn),
+				op.f64Add,
+				op.f64Div,
+				op.f32DemoteF64,
+				op.f32Store,
+				2,
+				0,
+				...emitGet(atAlpha),
+				...emitAccess([op.f32Load], 2, 0),
+				op.f64PromoteF32,
+				...emitGet(bias),
+				...emitGet(head),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitAccess([op.f32Load], 2, 0),
+				op.f64PromoteF32,
+				op.f64Add,
+				...emitSet(raised),
+				...emitGet(raised),
+				...emitFloat64(20),
+				op.f64Gt,
+				op.if,
+				WASM_TYPES.empty,
+				...emitGet(raised),
+				...emitSet(softplus),
+				op.else,
+				...emitGet(raised),
+				op.call,
+				...encodeUnsigned(expFn),
+				...emitSet(u),
+				...emitGet(u),
+				...emitFloat64(2 ** -54),
+				op.f64Lt,
+				op.if,
+				WASM_TYPES.empty,
+				...emitGet(u),
+				...emitSet(softplus),
+				op.else,
+				...emitFloat64(1),
+				...emitGet(u),
+				op.f64Add,
+				...emitSet(y),
+				...emitGet(u),
+				...emitFloat64(1),
+				op.f64Lt,
+				op.if,
+				WASM_TYPES.empty,
+				...emitFloat64(1),
+				...emitGet(y),
+				op.f64Sub,
+				...emitGet(u),
+				op.f64Add,
+				...emitSet(c),
+				op.else,
+				...emitGet(u),
+				...emitGet(y),
+				op.f64Sub,
+				...emitFloat64(1),
+				op.f64Add,
+				...emitSet(c),
+				op.end,
+				...emitGet(y),
+				op.i64ReinterpretF64,
+				...emitSet(bits),
+				...emitGet(bits),
+				...emitConstant(0x0006a09e),
+				op.i64ExtendI32U,
+				op.i64Const,
+				...encodeUnsigned(32),
+				op.i64Shl,
+				...emitConstant(0x667f3bcd),
+				op.i64ExtendI32U,
+				op.i64Or,
+				op.i64Add,
+				op.i64Const,
+				...encodeUnsigned(52),
+				op.i64ShrU,
+				op.i32WrapI64,
+				...emitConstant(1023),
+				op.i32Sub,
+				...emitSet(k),
+				...emitGet(bits),
+				...emitGet(k),
+				op.i64ExtendI32S,
+				op.i64Const,
+				...encodeUnsigned(52),
+				op.i64Shl,
+				op.i64Sub,
+				op.f64ReinterpretI64,
+				...emitSet(s),
+				...emitGet(s),
+				...emitFloat64(1),
+				op.f64Sub,
+				...emitGet(s),
+				...emitFloat64(1),
+				op.f64Add,
+				op.f64Div,
+				...emitSet(s),
+				...emitGet(s),
+				...emitGet(s),
+				op.f64Mul,
+				...emitSet(z),
+				...emitGet(k),
+				op.f64ConvertI32S,
+				...emitFloat64(EXPONENTIAL_LN2_HIGH),
+				op.f64Mul,
+				...emitGet(k),
+				op.f64ConvertI32S,
+				...emitFloat64(EXPONENTIAL_LN2_LOW),
+				op.f64Mul,
+				...emitFloat64(2),
+				...emitGet(s),
+				op.f64Mul,
+				...horner,
+				...emitGet(z),
+				op.f64Mul,
+				...emitFloat64(1),
+				op.f64Add,
+				op.f64Mul,
+				op.f64Add,
+				...emitGet(c),
+				...emitGet(y),
+				op.f64Div,
+				op.f64Add,
+				op.f64Add,
+				...emitSet(softplus),
+				op.end,
+				op.end,
+				...emitGet(atAlpha),
+				...emitGet(softplus),
+				...emitGet(factor),
+				...emitGet(head),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitAccess([op.f32Load], 2, 0),
+				op.f64PromoteF32,
+				op.f64Mul,
+				op.call,
+				...encodeUnsigned(expFn),
+				op.f32DemoteF64,
+				op.f32Store,
+				2,
+				0,
+				...emitIncrement(item, 1),
+			],
+		),
+		op.end,
+	]
+	return [...encodeUnsigned(body.length), ...body]
+}
+
+/**
+ * Emits the WASM `add(base, source, start, end)` export, adding 32-bit floats from `source` into
+ * `base` in place across `[start, end)` using 4-wide SIMD with a scalar tail.
+ *
+ * @returns The length-prefixed WebAssembly function body
+ *
+ * @example
+ * ```ts
+ * emitAdd().length > 0 // true
+ * ```
+ */
+export function emitAdd(): readonly number[] {
+	const op = WASM_OPCODES
+	const simd = WASM_SIMD
+	const base = 0
+	const source = 1
+	const start = 2
+	const end = 3
+	const index = 4
+	const declaration = encodeVector([[1, WASM_TYPES.i32]])
+	const body = [
+		...declaration,
+		...emitGet(start),
+		...emitSet(index),
+		...emitLoop(
+			[...emitOffset(index, 4), ...emitGet(end), op.i32GtS],
+			[
+				...emitGet(base),
+				...emitGet(index),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitGet(base),
+				...emitGet(index),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitLoad(),
+				...emitGet(source),
+				...emitGet(index),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitLoad(),
+				...emitSimd(simd.add),
+				...emitStore(),
+				...emitIncrement(index, 4),
+			],
+		),
+		...emitLoop(
+			[...emitGet(index), ...emitGet(end), op.i32GeS],
+			[
+				...emitGet(base),
+				...emitGet(index),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitGet(base),
+				...emitGet(index),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitAccess([op.f32Load], 2, 0),
+				...emitGet(source),
+				...emitGet(index),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitAccess([op.f32Load], 2, 0),
+				op.f32Add,
+				op.f32Store,
+				2,
+				0,
+				...emitIncrement(index, 1),
+			],
+		),
+		op.end,
+	]
+	return [...encodeUnsigned(body.length), ...body]
+}
+
+/**
+ * Builds the bytes of the kernel module, whose `multiply`, `attend`, `gate`, `convolve`, `recur`,
+ * `exponentiate`, `multiplyTranspose`, `normalize`, `rotate`, `unit`, `decay`, and `add` exports
+ * run over the memory the module imports.
+ *
+ * @param strict - If `true`, emits strict-mode kernels; if `false`, emits fast-mode kernels
+ * @param shared - If `true`, imports shared memory; if `false`, imports unshared memory
+ * @param relaxedDot - If `true` in fast mode, emits `i32x4.relaxed_dot_i8x16_i7x16_add_s`
+ * @returns The compiled WebAssembly module bytes
+ *
+ * @example
+ * ```ts
+ * WebAssembly.validate(buildKernel(true, false)) // true
+ * ```
+ */
+export function buildKernel(
+	strict: boolean,
+	shared: boolean,
+	relaxedDot = !strict,
+): Uint8Array<ArrayBuffer> {
 	const { i32, f64, function: form } = WASM_TYPES
 	const types = encodeVector([
 		[form, ...encodeVector(Array.from({ length: 9 }, () => [i32])), ...encodeVector([])],
@@ -7260,37 +9606,66 @@ export function buildKernel(strict: boolean, shared: boolean): Uint8Array<ArrayB
 		[form, ...encodeVector(Array.from({ length: 4 }, () => [i32])), ...encodeVector([])],
 		[form, ...encodeVector(Array.from({ length: 8 }, () => [i32])), ...encodeVector([])],
 		[form, ...encodeVector(Array.from({ length: 11 }, () => [i32])), ...encodeVector([])],
+		[form, ...encodeVector(Array.from({ length: 10 }, () => [i32])), ...encodeVector([])],
+		[form, ...encodeVector(Array.from({ length: 7 }, () => [i32])), ...encodeVector([])],
 	])
 	const limits = shared
 		? [0x03, ...encodeUnsigned(0), ...encodeUnsigned(KERNEL_PAGES)]
 		: [0x00, ...encodeUnsigned(0)]
 	const memory = [...encodeName('env'), ...encodeName('memory'), 0x02, ...limits]
 	const exponential = [...encodeName('env'), ...encodeName('exp'), 0x00, ...encodeUnsigned(2)]
-	// The strict bodies call `exponentiate` by its function index, so no export goes before it.
+	const first = strict ? 0 : 1
+	// Strict: [0:multiply, 1:attend, 2:exponentiate, 3:gate, 4:mulBF16, 5:Q5_0, 6:Q8_0, 7:Q4_K, 8:Q6_K, 9:quantQ8_0, 10:quantQ8_K]
+	// Fast:   [0:env.exp, 1:multiply, 2:attend, 3:gate, 4:mulBF16, 5:Q5_0, 6:Q8_0, 7:Q4_K, 8:Q6_K, 9:quantQ8_0, 10:quantQ8_K]
+	const q8Index = 9
+	const qkIndex = 10
 	const blocks: ReadonlyArray<readonly [name: string, type: number, body: readonly number[]]> = [
-		['multiplyBF16', 0, emitMultiply(strict, true)],
+		['multiplyBF16', 0, strict ? emitMultiply(true, true) : emitFastMultiply(true)],
 		[
 			'multiplyQ5_0',
 			0,
-			emitBlockMultiply(GGUF_BLOCKS.Q5_0, computeActivationBytes('Q5_0', 32), emitQ5_0Block),
+			strict
+				? emitBlockMultiply(GGUF_BLOCKS.Q5_0, computeActivationBytes('Q5_0', 32), emitQ5_0Block)
+				: emitFastBlockMultiply('Q5_0', relaxedDot),
 		],
 		[
 			'multiplyQ8_0',
 			0,
-			emitBlockMultiply(GGUF_BLOCKS.Q8_0, computeActivationBytes('Q8_0', 32), emitQ8_0Block),
+			strict
+				? emitBlockMultiply(GGUF_BLOCKS.Q8_0, computeActivationBytes('Q8_0', 32), emitQ8_0Block)
+				: emitFastBlockMultiply('Q8_0', false),
 		],
 		[
 			'multiplyQ4_K',
 			0,
-			emitBlockMultiply(GGUF_BLOCKS.Q4_K, computeActivationBytes('Q4_K', 256), emitQ4_KBlock),
+			strict
+				? emitBlockMultiply(GGUF_BLOCKS.Q4_K, computeActivationBytes('Q4_K', 256), emitQ4_KBlock)
+				: emitFastBlockMultiply('Q4_K', relaxedDot),
 		],
 		[
 			'multiplyQ6_K',
 			0,
-			emitBlockMultiply(GGUF_BLOCKS.Q6_K, computeActivationBytes('Q6_K', 256), emitQ6_KBlock),
+			strict
+				? emitBlockMultiply(GGUF_BLOCKS.Q6_K, computeActivationBytes('Q6_K', 256), emitQ6_KBlock)
+				: emitFastBlockMultiply('Q6_K', relaxedDot),
 		],
 		['quantizeQ8_0', 4, emitQuantize(32, computeActivationBytes('Q8_0', 32), emitQ8_0Quantize())],
 		['quantizeQ8_K', 4, emitQuantize(256, computeActivationBytes('Q4_K', 256), emitQ8_KQuantize())],
+	]
+	const extras: ReadonlyArray<readonly [name: string, type: number, body: readonly number[]]> = [
+		['quantizeQ8_0Share', 3, emitQuantizeShare(32, computeActivationBytes('Q8_0', 32), q8Index)],
+		['quantizeQ8_KShare', 3, emitQuantizeShare(256, computeActivationBytes('Q4_K', 256), qkIndex)],
+		['multiplyTranspose', 0, emitMultiplyTranspose(strict, 'F32')],
+		['multiplyTransposeBF16', 0, emitMultiplyTranspose(strict, 'BF16')],
+		['multiplyTransposeQ5_0', 0, emitMultiplyTranspose(strict, 'Q5_0')],
+		['multiplyTransposeQ8_0', 0, emitMultiplyTranspose(strict, 'Q8_0')],
+		['multiplyTransposeQ4_K', 0, emitMultiplyTranspose(strict, 'Q4_K')],
+		['multiplyTransposeQ6_K', 0, emitMultiplyTranspose(strict, 'Q6_K')],
+		['normalize', 7, emitNormalize(strict)],
+		['rotate', 0, emitRotate()],
+		['unit', 5, emitUnit(strict)],
+		['decay', 8, emitDecay(strict)],
+		['add', 4, emitAdd()],
 	]
 	const defined: ReadonlyArray<readonly [name: string, type: number, body: readonly number[]]> =
 		strict
@@ -7303,17 +9678,18 @@ export function buildKernel(strict: boolean, shared: boolean): Uint8Array<ArrayB
 					['convolve', 5, emitConvolve(true)],
 					['recur', 6, emitRecur()],
 					['attendTile', 1, emitAttendTile(true)],
+					...extras,
 				]
 			: [
-					['multiply', 0, emitMultiply(false)],
+					['multiply', 0, emitFastMultiply(false)],
 					['attend', 1, emitAttend(false)],
 					['gate', 3, emitGate(false)],
 					...blocks,
 					['convolve', 5, emitConvolve(false)],
 					['recur', 6, emitRecur()],
 					['attendTile', 1, emitAttendTile(false)],
+					...extras,
 				]
-	const first = strict ? 0 : 1
 	const exports = encodeVector([
 		...defined.map(([name], index) => [
 			...encodeName(name),
@@ -11669,6 +14045,486 @@ export function renderMultiplyExport(format: WeightFormat): keyof typeof THREAD_
 }
 
 /**
+ * Returns the kernel export and thread opcode name for a transposed multiply of `format`.
+ *
+ * @param format - The weight matrix storage format
+ * @returns The export name
+ *
+ * @example
+ * ```ts
+ * renderMultiplyTransposeExport('Q4_K') // 'multiplyTransposeQ4_K'
+ * ```
+ */
+export function renderMultiplyTransposeExport(format: WeightFormat): keyof typeof THREAD_OPCODES {
+	return format === 'F32' ? 'multiplyTranspose' : (`multiplyTranspose${format}` as const)
+}
+
+/**
+ * Splits a 64-bit IEEE-754 float into two signed 32-bit little-endian integer words so all WASM
+ * kernel exports and `Int32Array` control slots carry uniform `i32` parameters.
+ *
+ * @param value - The 64-bit float to split
+ * @returns `[low, high]` signed 32-bit integer words
+ *
+ * @example
+ * ```ts
+ * splitFloat64(0) // [0, 0]
+ * ```
+ */
+export function splitFloat64(value: number): readonly [low: number, high: number] {
+	const buffer = new ArrayBuffer(8)
+	const view = new DataView(buffer)
+	view.setFloat64(0, value, true)
+	return [view.getInt32(0, true), view.getInt32(4, true)]
+}
+
+/**
+ * Builds the `multiplyTranspose*` arguments for a transposed matrix multiply `dX += dY * W` where
+ * `input` holds `dY` (`[count, stride]`, active width `rows`) and `output` holds `dX`
+ * (`[count, columns]`).
+ *
+ * @param context - The executor context
+ * @param command - The transposed multiply command
+ * @returns `[weights, input, output, rows, columns, count, stride]` byte and element arguments
+ *
+ * @example
+ * ```ts
+ * buildMultiplyTransposeArguments(context, command)[4] === command.columns // true
+ * ```
+ */
+export function buildMultiplyTransposeArguments(
+	context: ExecutorContext | VisionContext,
+	command: MultiplyCommand,
+): readonly [number, number, number, number, number, number, number] {
+	const { weight, format, rows, columns, input, output, stride, count } = command
+	const { limit, memory, module } = context
+	if (
+		![rows, columns, count].every((size) => matchesCount(size, 1)) ||
+		![weight, input, output].every((offset) => matchesCount(offset, 0)) ||
+		!matchesCount(stride, rows)
+	) {
+		throw new LearnError(
+			'A transposed multiply needs positive integer rows, columns, and count, non-negative integer offsets, and an integer stride of at least its rows.',
+			{ code: 'ARGUMENT', context: { weight, rows, columns, input, output, stride, count } },
+		)
+	}
+	if (!Object.hasOwn(ACTIVATION_FORMATS, format)) {
+		throw new LearnError(
+			`A transposed multiply reads F32, BF16, Q5_0, Q8_0, Q4_K, or Q6_K weights; ${quoteFaultText(String(format))} is not one.`,
+			{ code: 'ARGUMENT', context: { format: String(format) } },
+		)
+	}
+	const { elements, bytes } = GGUF_BLOCKS[format]
+	if ((format === 'F32' || format === 'BF16') && module !== undefined && columns % 4 !== 0) {
+		throw new LearnError(
+			`The SIMD transposed kernel writes four columns at a time; ${columns} columns is not a multiple of 4.`,
+			{ code: 'ARGUMENT', context: { columns } },
+		)
+	}
+	if (columns % elements !== 0) {
+		throw new LearnError(
+			`A ${format} row holds whole blocks of ${elements} values; ${columns} columns is not a multiple of ${elements}.`,
+			{ code: 'ARGUMENT', context: { format, columns } },
+		)
+	}
+	const layout =
+		'projector' in context
+			? computeVisionLayout(context.projector, limit)
+			: computeMemoryLayout(context.architecture, limit)
+	const length = memory.buffer.byteLength
+	if (
+		weight + (rows * columns * bytes) / elements > length ||
+		4 * (layout.activations + input + (count - 1) * stride + rows) > length ||
+		4 * (layout.activations + output + count * columns) > length
+	) {
+		throw new LearnError(
+			'A transposed multiply reaches past the memory: the weight matrix, input dY rows, and output dX rows must fit inside the memory.',
+			{
+				code: 'ARGUMENT',
+				context: { weight, format, rows, columns, input, output, stride, count, length },
+			},
+		)
+	}
+	return [
+		weight,
+		4 * (layout.activations + input),
+		4 * (layout.activations + output),
+		rows,
+		columns,
+		count,
+		stride,
+	]
+}
+
+/**
+ * Runs the TypeScript reference transposed matrix multiply `dX[t, c] += sum_r dY[t, r] * W[r, c]`
+ * over columns `[start, end)` for any `WeightFormat`.
+ *
+ * @param memory - The kernel memory
+ * @param format - Storage format of weight matrix `W`
+ * @param weights - Byte offset of `W`
+ * @param input - Byte offset of `dY`
+ * @param output - Byte offset of `dX`
+ * @param rows - Number of rows of `W`
+ * @param columns - Number of columns of `W`
+ * @param count - Number of token rows
+ * @param stride - Element stride of `dY`
+ * @param start - First column of this share
+ * @param end - One past the last column of this share
+ *
+ * @example
+ * ```ts
+ * multiplyTransposeRows(memory, 'F32', 0, 64, 128, 4, 4, 1, 4, 0, 4)
+ * ```
+ */
+export function multiplyTransposeRows(
+	memory: WebAssembly.Memory,
+	format: WeightFormat,
+	weights: number,
+	input: number,
+	output: number,
+	rows: number,
+	columns: number,
+	count: number,
+	stride: number,
+	start: number,
+	end: number,
+): void {
+	const bytes = new Uint8Array(memory.buffer)
+	const floats = new Float32Array(memory.buffer)
+	const { elements, bytes: blockBytes } = GGUF_BLOCKS[format]
+	const rowBytes = (columns / elements) * blockBytes
+	const inputBase = input / 4
+	const outputBase = output / 4
+	for (let row = 0; row < rows; row += 1) {
+		const widened = widenTensor(
+			bytes.subarray(weights + row * rowBytes, weights + (row + 1) * rowBytes),
+			format,
+		)
+		for (let tok = 0; tok < count; tok += 1) {
+			const dy = floats[inputBase + tok * stride + row] ?? 0
+			const dst = outputBase + tok * columns
+			for (let col = start; col < end; col += 1) {
+				floats[dst + col] = Math.fround(
+					(floats[dst + col] ?? 0) + Math.fround(dy * (widened[col] ?? 0)),
+				)
+			}
+		}
+	}
+}
+
+/**
+ * Builds the WASM `normalize` export arguments for a `NormalizeCommand`.
+ *
+ * @param context - The executor context
+ * @param command - The normalization command
+ * @returns `[gain, source, target, width, strideBytes, spacingBytes, epsLo, epsHi]`
+ *
+ * @example
+ * ```ts
+ * buildNormalizeArguments(context, command)[3] === command.width // true
+ * ```
+ */
+export function buildNormalizeArguments(
+	context: ExecutorContext | VisionContext,
+	command: NormalizeCommand,
+): readonly [number, number, number, number, number, number, number, number] {
+	const { gain, source, target, rows, width, epsilon } = command
+	const stride = command.stride ?? width
+	const spacing = command.spacing ?? width
+	const length = context.memory.buffer.byteLength
+	if (
+		![rows, width].every((size) => matchesCount(size, 1)) ||
+		![gain, source, target].every((offset) => matchesCount(offset, 0)) ||
+		!matchesCount(stride, width) ||
+		!matchesCount(spacing, width) ||
+		!isFiniteNumber(epsilon) ||
+		epsilon < 0 ||
+		gain + 4 * width > length ||
+		4 * (source + (rows - 1) * stride + width) > length ||
+		4 * (target + (rows - 1) * spacing + width) > length
+	) {
+		throw new LearnError('A normalize command reaches outside memory or carries invalid bounds.', {
+			code: 'ARGUMENT',
+			context: { gain, source, target, rows, width, stride, spacing, epsilon, length },
+		})
+	}
+	const [epsLo, epsHi] = splitFloat64(epsilon)
+	return [gain, 4 * source, 4 * target, width, 4 * stride, 4 * spacing, epsLo, epsHi]
+}
+
+/**
+ * Builds the WASM `rotate` export arguments for a `RotateCommand`.
+ *
+ * @param context - The executor context
+ * @param command - The rotation command
+ * @returns `[baseBytes, strideBytes, heads, headBytes, pairs, interleavedFlag, tableBytes]`
+ *
+ * @example
+ * ```ts
+ * buildRotateArguments(context, command)[2] === command.heads // true
+ * ```
+ */
+export function buildRotateArguments(
+	context: ExecutorContext | VisionContext,
+	command: RotateCommand,
+): readonly [number, number, number, number, number, number, number] {
+	const { base, stride, heads, head, pairs, interleaved, table, count } = command
+	const length = context.memory.buffer.byteLength
+	if (
+		![heads, head, pairs, count].every((size) => matchesCount(size, 1)) ||
+		![base, table].every((offset) => matchesCount(offset, 0)) ||
+		!matchesCount(stride, heads * head) ||
+		2 * pairs > head ||
+		4 * (base + (count - 1) * stride + heads * head) > length ||
+		table + 16 * count * pairs > length
+	) {
+		throw new LearnError('A rotate command reaches outside memory or carries invalid bounds.', {
+			code: 'ARGUMENT',
+			context: { base, stride, heads, head, pairs, table, count, length },
+		})
+	}
+	return [4 * base, 4 * stride, heads, 4 * head, pairs, interleaved ? 1 : 0, table]
+}
+
+/**
+ * Runs the TypeScript reference in-place rotary turn over work items `[start, end)`.
+ *
+ * @param memory - The kernel memory
+ * @param base - Byte offset of row 0, head 0
+ * @param stride - Byte stride between token rows
+ * @param heads - Heads per token row
+ * @param head - Byte width of one head
+ * @param pairs - Rotary pairs per head
+ * @param interleaved - `1` for interleaved `(2p, 2p+1)`, `0` for half-split `(p, p + pairs)`
+ * @param table - Byte offset of the `f64` `(cos, sin)` pair table
+ * @param start - First item
+ * @param end - One past the last item
+ *
+ * @example
+ * ```ts
+ * rotateRows(memory, 0, 32, 2, 16, 2, 1, 64, 0, 2)
+ * ```
+ */
+export function rotateRows(
+	memory: WebAssembly.Memory,
+	base: number,
+	stride: number,
+	heads: number,
+	head: number,
+	pairs: number,
+	interleaved: number,
+	table: number,
+	start: number,
+	end: number,
+): void {
+	const floats = new Float32Array(memory.buffer)
+	const doubles = new Float64Array(memory.buffer)
+	const baseEl = base / 4
+	const strideEl = stride / 4
+	const headEl = head / 4
+	const tableEl = table / 8
+	for (let item = start; item < end; item += 1) {
+		const token = Math.floor(item / heads)
+		const h = item - token * heads
+		const rowBase = baseEl + token * strideEl + h * headEl
+		const tabBase = tableEl + token * pairs * 2
+		for (let pair = 0; pair < pairs; pair += 1) {
+			const cos = doubles[tabBase + 2 * pair] ?? 1
+			const sin = doubles[tabBase + 2 * pair + 1] ?? 0
+			const offA = rowBase + (interleaved !== 0 ? 2 * pair : pair)
+			const offB = rowBase + (interleaved !== 0 ? 2 * pair + 1 : pair + pairs)
+			const a = floats[offA] ?? 0
+			const b = floats[offB] ?? 0
+			floats[offA] = a * cos - b * sin
+			floats[offB] = a * sin + b * cos
+		}
+	}
+}
+
+/**
+ * Builds the WASM `unit` export arguments for a `UnitCommand`.
+ *
+ * @param context - The executor context
+ * @param command - The unit normalization command
+ * @returns `[baseBytes, strideBytes, rows, width, epsLo, epsHi]`
+ *
+ * @example
+ * ```ts
+ * buildUnitArguments(context, command)[3] === command.width // true
+ * ```
+ */
+export function buildUnitArguments(
+	context: ExecutorContext | VisionContext,
+	command: UnitCommand,
+): readonly [number, number, number, number, number, number] {
+	const { base, stride, rows, width, epsilon, count } = command
+	const length = context.memory.buffer.byteLength
+	if (
+		![rows, width, count].every((size) => matchesCount(size, 1)) ||
+		!matchesCount(base, 0) ||
+		!matchesCount(stride, rows * width) ||
+		!isFiniteNumber(epsilon) ||
+		epsilon < 0 ||
+		4 * (base + (count - 1) * stride + rows * width) > length
+	) {
+		throw new LearnError('A unit command reaches outside memory or carries invalid bounds.', {
+			code: 'ARGUMENT',
+			context: { base, stride, rows, width, epsilon, count, length },
+		})
+	}
+	const [epsLo, epsHi] = splitFloat64(epsilon)
+	return [4 * base, 4 * stride, rows, width, epsLo, epsHi]
+}
+
+/**
+ * Builds the WASM `decay` export arguments for a `DecayCommand`.
+ *
+ * @param context - The executor context
+ * @param command - The decay command
+ * @returns `[baseBytes, strideBytes, biasBytes, factorBytes, values]`
+ *
+ * @example
+ * ```ts
+ * buildDecayArguments(context, command)[4] === command.values // true
+ * ```
+ */
+export function buildDecayArguments(
+	context: ExecutorContext | VisionContext,
+	command: DecayCommand,
+): readonly [number, number, number, number, number] {
+	const { base, stride, bias, factor, values, count } = command
+	const length = context.memory.buffer.byteLength
+	if (
+		![values, count].every((size) => matchesCount(size, 1)) ||
+		![base, bias, factor].every((offset) => matchesCount(offset, 0)) ||
+		!matchesCount(stride, 2 * values) ||
+		4 * (base + (count - 1) * stride + 2 * values) > length ||
+		bias + 4 * values > length ||
+		factor + 4 * values > length
+	) {
+		throw new LearnError('A decay command reaches outside memory or carries invalid bounds.', {
+			code: 'ARGUMENT',
+			context: { base, stride, bias, factor, values, count, length },
+		})
+	}
+	return [4 * base, 4 * stride, bias, factor, values]
+}
+
+/**
+ * Runs the TypeScript reference delta-block beta sigmoid and alpha decay over items `[start, end)`.
+ *
+ * @param memory - The kernel memory
+ * @param strict - If `true`, uses `exponentiate`; otherwise `Math.exp`
+ * @param base - Byte offset of token 0's beta values
+ * @param stride - Byte stride between token rows
+ * @param bias - Byte offset of `ssm_dt.bias`
+ * @param factor - Byte offset of `ssm_a`
+ * @param values - Number of value heads
+ * @param start - First item
+ * @param end - One past the last item
+ *
+ * @example
+ * ```ts
+ * decayRows(memory, true, 0, 32, 64, 80, 4, 0, 4)
+ * ```
+ */
+export function decayRows(
+	memory: WebAssembly.Memory,
+	strict: boolean,
+	base: number,
+	stride: number,
+	bias: number,
+	factor: number,
+	values: number,
+	start: number,
+	end: number,
+): void {
+	const floats = new Float32Array(memory.buffer)
+	const baseEl = base / 4
+	const strideEl = stride / 4
+	const biasEl = bias / 4
+	const factorEl = factor / 4
+	for (let item = start; item < end; item += 1) {
+		const token = Math.floor(item / values)
+		const head = item - token * values
+		const atBeta = baseEl + token * strideEl + head
+		const atAlpha = atBeta + values
+		floats[atBeta] = computeSigmoid(floats[atBeta] ?? 0, strict)
+		floats[atAlpha] = computeDecay(
+			floats[atAlpha] ?? 0,
+			floats[biasEl + head] ?? 0,
+			floats[factorEl + head] ?? 0,
+			strict,
+		)
+	}
+}
+
+/**
+ * Builds the WASM `add` export arguments for an `AddCommand`.
+ *
+ * @param context - The executor context
+ * @param command - The addition command
+ * @returns `[baseBytes, sourceBytes]`
+ *
+ * @example
+ * ```ts
+ * buildAddArguments(context, { base: 0, source: 16, length: 16 }) // [0, 64]
+ * ```
+ */
+export function buildAddArguments(
+	context: ExecutorContext | VisionContext,
+	command: AddCommand,
+): readonly [number, number] {
+	const { base, source, length: count } = command
+	const limit = context.memory.buffer.byteLength
+	if (
+		!matchesCount(count, 1) ||
+		![base, source].every((offset) => matchesCount(offset, 0)) ||
+		4 * (base + count) > limit ||
+		4 * (source + count) > limit
+	) {
+		throw new LearnError('An add command reaches outside memory or carries invalid bounds.', {
+			code: 'ARGUMENT',
+			context: { base, source, length: count, limit },
+		})
+	}
+	return [4 * base, 4 * source]
+}
+
+/**
+ * Runs the TypeScript reference in-place elementwise addition `base[i] += source[i]` over
+ * `[start, end)`.
+ *
+ * @param memory - The kernel memory
+ * @param base - Byte offset of the destination float slice
+ * @param source - Byte offset of the source float slice
+ * @param start - First element index
+ * @param end - One past the last element index
+ *
+ * @example
+ * ```ts
+ * addRows(memory, 0, 16, 0, 4)
+ * ```
+ */
+export function addRows(
+	memory: WebAssembly.Memory,
+	base: number,
+	source: number,
+	start: number,
+	end: number,
+): void {
+	const floats = new Float32Array(memory.buffer)
+	const baseEl = base / 4
+	const sourceEl = source / 4
+	for (let index = start; index < end; index += 1) {
+		floats[baseEl + index] = Math.fround(
+			(floats[baseEl + index] ?? 0) + (floats[sourceEl + index] ?? 0),
+		)
+	}
+}
+
+/**
  * Builds the `attend` export's arguments for a command, every one but the share, refusing a command
  * outside the context's layers and limit with the `ARGUMENT` code.
  *
@@ -12046,15 +14902,19 @@ export function readExport(instance: WebAssembly.Instance, name: string): AnyFun
  * @param size - The `ThreadHostOptions.size` option, or undefined for the default
  * @param processors - The host's logical processors; a value that is not a positive integer counts
  * as 1
- * @returns The option when given; otherwise one fewer than the processors, and at least 1
+ * @returns The option when given; otherwise `Math.max(1, Math.floor(processors / 2))` when
+ * `processors >= 4`, or `processors - 1` when `processors` is 2 or 3, and at least 1
  *
  * @example
  * ```ts
- * resolveThreadSize(undefined, 16) // 15
+ * resolveThreadSize(undefined, 16) // 8
  * ```
  */
 export function resolveThreadSize(size: number | undefined, processors: number): number {
-	if (size === undefined) return matchesCount(processors, 2) ? processors - 1 : 1
+	if (size === undefined) {
+		if (matchesCount(processors, 4)) return Math.max(1, Math.floor(processors / 2))
+		return matchesCount(processors, 2) ? processors - 1 : 1
+	}
 	checkCount(size, 'A thread host', 'size')
 	return size
 }
@@ -12583,6 +15443,7 @@ export function computeWeightLayout(
 ): WeightLayout {
 	const named = new Map(tensors.map((tensor) => [tensor.name, tensor]))
 	const mixers = computeMixers(architecture)
+	const untied = named.has('output.weight')
 	const placements: ReadonlyArray<readonly [name: string, suffix: string, fused: string]> = [
 		['token_embd.weight', 'token_embd.weight', 'embedding'],
 		...mixers.flatMap((mixer, layer) =>
@@ -12595,6 +15456,7 @@ export function computeWeightLayout(
 			),
 		),
 		['output_norm.weight', 'output_norm.weight', 'norm'],
+		...(untied ? [['output.weight', 'output.weight', 'output'] as const] : []),
 	]
 	const entries = placements.map(([name, suffix, fused]) => {
 		const tensor = named.get(name)
@@ -12659,8 +15521,10 @@ export function computeWeightLayout(
 		]),
 	)
 	const empty: MatrixLayout = { offset: 0, format: 'F32', rows: 0 }
+	const output = matrices.get('output')?.[0]
 	return {
 		embedding: matrices.get('embedding')?.[0] ?? empty,
+		...(output === undefined ? {} : { output }),
 		blocks: mixers.map((mixer, layer): BlockLayout => {
 			const shared = {
 				projection: matrices.get(`${layer}:projection`) ?? [],
@@ -12856,6 +15720,7 @@ export function writeWeights(
 				)
 			}),
 			[['output_norm.weight'], [{ offset: weights.norm, format: 'F32', rows: 1 }]],
+			...(weights.output === undefined ? [] : [[['output.weight'], [weights.output]] as const]),
 		]
 	for (const [names, runs] of groups) {
 		const members = names.map((name) => {
@@ -13166,6 +16031,60 @@ export function computeRotaryPositions(
 }
 
 /**
+ * Computes rotary positions for cache rows `[from, to)` of a sequence without materializing earlier
+ * rows, returning `undefined` when every entry before `to` is a token id (where row `p` always sits
+ * at `[p, p, p]`).
+ *
+ * @param sequence - The token ids and image embeddings
+ * @param from - The first cache row to compute
+ * @param to - One past the last cache row to compute
+ * @returns One position per row in `[from, to)`, or `undefined` when every entry is a token id
+ *
+ * @example
+ * ```ts
+ * computeRotarySlice([7, 8, 9], 1, 3) // undefined
+ * ```
+ */
+export function computeRotarySlice(
+	sequence: readonly SequenceEntry[],
+	from: number,
+	to: number,
+): readonly RotaryPosition[] | undefined {
+	if (from >= to) return []
+	if (sequence.every((entry) => typeof entry === 'number')) return undefined
+	const slice: RotaryPosition[] = []
+	let rowCursor = 0
+	let posCursor = 0
+	for (let index = 0; index < sequence.length; index += 1) {
+		const entry = sequence[index]
+		if (entry === undefined || rowCursor >= to) break
+		if (typeof entry === 'number') {
+			if (rowCursor >= from) {
+				slice.push([posCursor, posCursor, posCursor])
+			}
+			rowCursor += 1
+			posCursor += 1
+			continue
+		}
+		const { columns, rows } = entry.grid
+		const count = columns * rows
+		const start = Math.max(from, rowCursor)
+		const stop = Math.min(to, rowCursor + count)
+		for (let row = start; row < stop; row += 1) {
+			const token = row - rowCursor
+			slice.push([
+				posCursor,
+				posCursor + Math.floor(token / columns),
+				posCursor + (token % columns),
+			])
+		}
+		rowCursor += count
+		posCursor += Math.max(columns, rows)
+	}
+	return slice
+}
+
+/**
  * Computes which axis of a `RotaryPosition` each rotary pair turns by, as llama.cpp's interleaved
  * multi-axis rotary assigns them.
  *
@@ -13225,20 +16144,36 @@ export function writeSequenceRows(
 	past: number,
 	end: number,
 	offset: number,
+	override?: Float32Array,
 ): void {
 	const view = new Float32Array(memory.buffer)
-	const rows = sequence.flatMap((entry): Array<number | Float32Array> => {
-		if (typeof entry === 'number') return [entry]
-		const { columns, rows: down } = entry.grid
-		return Array.from({ length: columns * down }, (_, token) =>
-			entry.values.subarray(token * dimension, (token + 1) * dimension),
-		)
-	})
-	for (const [index, row] of rows.slice(past, end).entries()) {
-		view.set(
-			typeof row === 'number' ? readEmbeddingRow(memory, embedding, dimension, row) : row,
-			offset + index * dimension,
-		)
+	let cursor = 0
+	for (let index = 0; index < sequence.length; index += 1) {
+		const entry = sequence[index]
+		if (entry === undefined || cursor >= end) break
+		if (typeof entry === 'number') {
+			if (cursor >= past) {
+				view.set(
+					override === undefined
+						? readEmbeddingRow(memory, embedding, dimension, entry)
+						: override.subarray(entry * dimension, (entry + 1) * dimension),
+					offset + (cursor - past) * dimension,
+				)
+			}
+			cursor += 1
+			continue
+		}
+		const count = entry.grid.columns * entry.grid.rows
+		const from = Math.max(past, cursor)
+		const stop = Math.min(end, cursor + count)
+		for (let row = from; row < stop; row += 1) {
+			const token = row - cursor
+			view.set(
+				entry.values.subarray(token * dimension, (token + 1) * dimension),
+				offset + (row - past) * dimension,
+			)
+		}
+		cursor += count
 	}
 }
 
@@ -16288,12 +19223,21 @@ export function penalizePresence(
 	tokens: readonly number[],
 	presence: number,
 ): Float32Array {
-	const window = new Set(tokens.slice(-PRESENCE_WINDOW))
-	if (presence === 0 || window.size === 0) return logits
+	if (presence === 0 || tokens.length === 0) return logits
+	const window = new Set<number>()
+	const start = Math.max(0, tokens.length - PRESENCE_WINDOW)
+	for (let index = start; index < tokens.length; index += 1) {
+		const id = tokens[index]
+		if (id !== undefined) window.add(id)
+	}
 	const penalty = Math.fround(presence)
-	return Float32Array.from(logits, (logit, id) =>
-		window.has(id) ? Math.fround(logit - penalty) : logit,
-	)
+	const output = new Float32Array(logits)
+	for (const id of window) {
+		if (Number.isInteger(id) && id >= 0 && id < output.length) {
+			output[id] = Math.fround((output[id] ?? 0) - penalty)
+		}
+	}
+	return output
 }
 
 /**
@@ -19259,6 +22203,7 @@ export function buildPassWeights(
 	const inner = (delta?.values ?? 0) * (delta?.head ?? 0)
 	const runs: ReadonlyArray<readonly [run: MatrixLayout, columns: number]> = [
 		[weights.embedding, dimension],
+		...(weights.output === undefined ? [] : [[weights.output, dimension] as const]),
 		...weights.blocks.flatMap((block): ReadonlyArray<readonly [MatrixLayout, number]> => [
 			...block.projection.map((run) => [run, dimension] as const),
 			[block.output, block.mixer === 'attention' ? queries * head : inner],
@@ -20686,6 +23631,367 @@ export function applyLayerAdapters(
 		)
 		if (pair !== undefined) {
 			applyAdapterPair(view, pair, input, output, stride, count, adapter.scale, strict)
+		}
+	}
+}
+
+/**
+ * Validates `SectionOptions` passed to `new Section(...)`, refusing malformed digests, families,
+ * duplicate entries, invalid shapes, or non-finite values with the `ARGUMENT` code.
+ *
+ * @param options - The section patch configuration to validate
+ *
+ * @example
+ * ```ts
+ * checkSectionOptions({ digest, family: 'llama', entries })
+ * ```
+ */
+export function checkSectionOptions(options: SectionOptions): void {
+	if (!isString(options.digest) || !SHA256_PATTERN.test(options.digest)) {
+		throw new LearnError(
+			`A section patch needs a 64-character lowercase SHA-256 digest; it received ${quoteFaultText(String(options.digest))}.`,
+			{ code: 'ARGUMENT', context: { digest: options.digest } },
+		)
+	}
+	if (!keyOf(ARCHITECTURE_FAMILIES)(options.family)) {
+		throw new LearnError(
+			`A section patch needs a declared decoder family; ${quoteFaultText(String(options.family))} is not one.`,
+			{ code: 'ARGUMENT', context: { family: options.family } },
+		)
+	}
+	if (
+		options.base !== undefined &&
+		(!isString(options.base) || !SHA256_PATTERN.test(options.base))
+	) {
+		throw new LearnError(
+			`A section patch's base digest must be a 64-character lowercase SHA-256 digest; it received ${quoteFaultText(String(options.base))}.`,
+			{ code: 'ARGUMENT', context: { base: options.base } },
+		)
+	}
+	if (!isArray(options.entries) || options.entries.length === 0) {
+		throw new LearnError('A section patch needs at least one full-rank replacement entry.', {
+			code: 'ARGUMENT',
+			context: {
+				entries: isArray(options.entries) ? options.entries.length : typeof options.entries,
+			},
+		})
+	}
+	const keys = new Set<string>()
+	const names = new Set<string>()
+	for (const entry of options.entries) {
+		if (!isSectionEntry(entry)) {
+			throw new LearnError(
+				`The section entry ${quoteFaultText(String(isRecord(entry) ? entry['name'] : entry))} is invalid.`,
+				{ code: 'ARGUMENT', context: { entry: isRecord(entry) ? entry['name'] : typeof entry } },
+			)
+		}
+		const key = `${entry.layer ?? 'top'}:${entry.target}`
+		if (keys.has(key) || names.has(entry.name)) {
+			throw new LearnError(
+				`A section patch holds duplicate replacement entries for ${quoteFaultText(entry.name)}.`,
+				{ code: 'ARGUMENT', context: { name: entry.name } },
+			)
+		}
+		keys.add(key)
+		names.add(entry.name)
+	}
+}
+
+/**
+ * Verifies that a full-rank `Section` patch fits a backbone's family, optional base digest, block
+ * count, block mixers, and per-tensor dimensions, refusing mismatches with the `BINDING` code.
+ *
+ * @param patch - The section patch to check
+ * @param architecture - The target backbone's architecture
+ * @param base - The target backbone's SHA-256 base digest
+ *
+ * @example
+ * ```ts
+ * checkSectionBinding(patch, backbone.architecture, backbone.digest)
+ * ```
+ */
+export function checkSectionBinding(
+	patch: SectionInterface,
+	architecture: Architecture,
+	base?: Digest,
+): void {
+	if (patch.family !== architecture.family) {
+		throw new LearnError(
+			`The section patch targets family ${quoteFaultText(patch.family)}, which does not match backbone family ${quoteFaultText(architecture.family)}.`,
+			{ code: 'BINDING', context: { patch: patch.family, backbone: architecture.family } },
+		)
+	}
+	if (patch.base !== undefined && base !== undefined && patch.base !== base) {
+		throw new LearnError(
+			`The section patch binds to base ${patch.base}, which does not match backbone digest ${base}.`,
+			{ code: 'BINDING', context: { patch: patch.base, backbone: base } },
+		)
+	}
+	const mixers = computeMixers(architecture)
+	const tables = BLOCK_TENSORS[architecture.family]
+	for (const entry of patch.entries) {
+		const suffix = SECTION_TARGET_SUFFIXES[entry.target]
+		if (entry.layer !== undefined) {
+			const mixer = mixers[entry.layer]
+			if (mixer === undefined) {
+				throw new LearnError(
+					`The section entry ${quoteFaultText(entry.name)} targets layer ${entry.layer}, outside the backbone's ${architecture.layers} layers.`,
+					{
+						code: 'BINDING',
+						context: { name: entry.name, layer: entry.layer, layers: architecture.layers },
+					},
+				)
+			}
+			if (!Object.hasOwn(tables[mixer], suffix)) {
+				throw new LearnError(
+					`The section entry ${quoteFaultText(entry.name)} does not match ${mixer} block ${entry.layer} of family ${quoteFaultText(architecture.family)}.`,
+					{
+						code: 'BINDING',
+						context: { name: entry.name, layer: entry.layer, mixer, family: architecture.family },
+					},
+				)
+			}
+		}
+		const expected = computeTensorDimensions(suffix, architecture)
+		const columns = expected[0] ?? 1
+		const rows = expected[1] ?? 1
+		if (entry.columns !== columns || entry.rows !== rows) {
+			throw new LearnError(
+				`The section entry ${quoteFaultText(entry.name)} has shape [${entry.rows}, ${entry.columns}]; the backbone expects [${rows}, ${columns}].`,
+				{
+					code: 'BINDING',
+					context: {
+						name: entry.name,
+						rows: entry.rows,
+						columns: entry.columns,
+						expectedRows: rows,
+						expectedColumns: columns,
+					},
+				},
+			)
+		}
+	}
+}
+
+/**
+ * Reads a GGUF full-rank section patch file through a byte source and returns validated
+ * `SectionOptions` widened to single precision.
+ *
+ * @remarks
+ * Verifies `general.type === 'patch'`, `orkestrel.patch.version === 1`, a declared
+ * `general.architecture` family, an optional SHA-256 `orkestrel.base` digest, at least one valid
+ * replacement tensor whose format is in `SECTION_FORMATS` (`F32`, `BF16`, or `Q8_0`), positive 1D
+ * or 2D extents, no duplicates, and finite widened values. Refuses any violation with the `FORMAT`
+ * code, and respects `signal` with the `ABORT` code.
+ *
+ * @param source - The section patch GGUF byte source
+ * @param signal - Optional abort signal
+ * @returns The parsed section configuration ready for `new Section(...)`
+ *
+ * @example
+ * ```ts
+ * const options = await readSection(new MemorySource(bytes))
+ * options.entries.length > 0 // true
+ * ```
+ */
+export async function readSection(
+	source: ByteSourceInterface,
+	signal?: AbortSignal,
+): Promise<SectionOptions> {
+	const [bytes, digest, header] = await readGGUFFile(source, 'The section patch load', signal)
+	const role = requireMetadata(
+		readMetadataString(header.metadata, SECTION_KEYS.role),
+		SECTION_KEYS.role,
+	)
+	if (role !== 'patch') {
+		throw new LearnError(
+			`The file declares ${SECTION_KEYS.role} as ${quoteFaultText(role)}; a section patch declares "patch".`,
+			{ code: 'FORMAT', context: { key: SECTION_KEYS.role, role } },
+		)
+	}
+	const version = requireMetadata(
+		readMetadataInteger(header.metadata, SECTION_KEYS.version),
+		SECTION_KEYS.version,
+	)
+	if (version !== 1) {
+		throw new LearnError(
+			`The section patch declares ${SECTION_KEYS.version} as ${version}; the runtime reads version 1.`,
+			{ code: 'FORMAT', context: { key: SECTION_KEYS.version, version } },
+		)
+	}
+	const family = readFamily(header.metadata)
+	const base = readMetadataString(header.metadata, SECTION_KEYS.base)
+	if (base !== undefined && !SHA256_PATTERN.test(base)) {
+		throw new LearnError(
+			`The section patch declares ${SECTION_KEYS.base} as ${quoteFaultText(base)}; it must be a 64-character lowercase SHA-256 digest.`,
+			{ code: 'FORMAT', context: { key: SECTION_KEYS.base, base } },
+		)
+	}
+	if (header.tensors.length === 0) {
+		throw new LearnError('The section patch file holds no replacement tensors.', {
+			code: 'FORMAT',
+			context: { tensors: 0 },
+		})
+	}
+	const suffixToTarget = new Map<string, SectionTarget>(
+		SECTION_TARGETS.map((target) => [SECTION_TARGET_SUFFIXES[target], target]),
+	)
+	const seen = new Set<string>()
+	const entries: SectionEntry[] = []
+	for (const tensor of header.tensors) {
+		if (!SECTION_FORMATS.some((admitted) => admitted === tensor.format)) {
+			throw new LearnError(
+				`The section tensor ${quoteFaultText(tensor.name)} is stored as ${quoteFaultText(tensor.format)}; the runtime reads ${SECTION_FORMATS.join(', ')}.`,
+				{ code: 'FORMAT', context: { name: tensor.name, format: tensor.format } },
+			)
+		}
+		const match = SECTION_TENSOR_PATTERN.exec(tensor.name)
+		const rawLayer = match?.[1]
+		const rawSuffix = match?.[2]
+		const rawTop = match?.[3]
+		const target =
+			rawTop !== undefined
+				? isSectionTarget(rawTop)
+					? rawTop
+					: undefined
+				: rawSuffix === undefined
+					? undefined
+					: suffixToTarget.get(rawSuffix)
+		if (
+			match === null ||
+			target === undefined ||
+			(rawLayer !== undefined && rawLayer.length > 1 && rawLayer.startsWith('0'))
+		) {
+			throw new LearnError(
+				`The section tensor ${quoteFaultText(tensor.name)} does not name a supported replacement target.`,
+				{ code: 'FORMAT', context: { name: tensor.name } },
+			)
+		}
+		const layer = rawLayer === undefined ? undefined : Number(rawLayer)
+		if (layer !== undefined && !Number.isSafeInteger(layer)) {
+			throw new LearnError(
+				`The section tensor ${quoteFaultText(tensor.name)} names an out-of-range layer index.`,
+				{ code: 'FORMAT', context: { name: tensor.name, layer: rawLayer } },
+			)
+		}
+		if (
+			(tensor.dimensions.length !== 1 && tensor.dimensions.length !== 2) ||
+			!isPositiveInteger(tensor.dimensions[0]) ||
+			(tensor.dimensions.length === 2 && !isPositiveInteger(tensor.dimensions[1]))
+		) {
+			throw new LearnError(
+				`The section tensor ${quoteFaultText(tensor.name)} has extents [${tensor.dimensions.join(', ')}]; replacement tensors are 1D or 2D with positive extents.`,
+				{ code: 'FORMAT', context: { name: tensor.name, dimensions: tensor.dimensions } },
+			)
+		}
+		const key = `${layer ?? 'top'}:${target}`
+		if (seen.has(key)) {
+			throw new LearnError(
+				`The section patch holds duplicate tensors for ${quoteFaultText(tensor.name)}.`,
+				{ code: 'FORMAT', context: { name: tensor.name } },
+			)
+		}
+		seen.add(key)
+		const start = header.offset + tensor.offset
+		const byteLength = computeTensorBytes(tensor)
+		if (start + byteLength > bytes.length) {
+			throw new LearnError(
+				`The section tensor ${quoteFaultText(tensor.name)} extends past the end of the file.`,
+				{ code: 'FORMAT', context: { name: tensor.name, start, byteLength, bytes: bytes.length } },
+			)
+		}
+		const values = widenTensor(bytes.subarray(start, start + byteLength), tensor.format)
+		if (!values.every(Number.isFinite)) {
+			throw new LearnError(
+				`The section tensor ${quoteFaultText(tensor.name)} holds a non-finite weight value.`,
+				{ code: 'FORMAT', context: { name: tensor.name } },
+			)
+		}
+		const columns = tensor.dimensions[0] ?? 1
+		const rows = tensor.dimensions[1] ?? 1
+		entries.push(
+			Object.freeze({
+				name: tensor.name,
+				...(layer === undefined ? {} : { layer }),
+				target,
+				rows,
+				columns,
+				values,
+			}),
+		)
+	}
+	entries.sort(
+		(left, right) =>
+			(left.layer ?? Number.MAX_SAFE_INTEGER) - (right.layer ?? Number.MAX_SAFE_INTEGER) ||
+			SECTION_TARGETS.indexOf(left.target) - SECTION_TARGETS.indexOf(right.target),
+	)
+	return {
+		digest,
+		family,
+		...(base === undefined ? {} : { base }),
+		entries: Object.freeze(entries),
+	}
+}
+
+/**
+ * Multiplies `count` activation rows by an `F32` full-rank replacement matrix slice (`Y = X * W^T`),
+ * writing `rowCount` output values per row into `view` without mutating base kernel weights.
+ *
+ * @param view - The activation buffer view holding input rows and destination output rows
+ * @param values - Row-major `[totalRows, columns]` `F32` replacement weights
+ * @param rowStart - First matrix row to evaluate (default `0`)
+ * @param rowCount - Number of matrix rows to evaluate
+ * @param columns - Number of input columns per row
+ * @param input - Float32 element offset of the first input row (stride `columns`)
+ * @param output - Float32 element offset of the first output row
+ * @param stride - Float32 element stride between consecutive output rows
+ * @param count - Number of activation rows
+ * @param strict - If `true`, accumulate in `Float64`; otherwise in `Float32`
+ *
+ * @example
+ * ```ts
+ * applySectionMatrix(view, weights, 0, 4, 8, 0, 8, 4, 1, true)
+ * ```
+ */
+export function applySectionMatrix(
+	view: Float32Array,
+	values: Float32Array,
+	rowStart: number,
+	rowCount: number,
+	columns: number,
+	input: number,
+	output: number,
+	stride: number,
+	count: number,
+	strict: boolean,
+): void {
+	if (strict) {
+		for (let row = 0; row < count; row += 1) {
+			const source = input + row * columns
+			const destination = output + row * stride
+			for (let out = 0; out < rowCount; out += 1) {
+				const base = (rowStart + out) * columns
+				let sum = 0
+				for (let column = 0; column < columns; column += 1) {
+					sum += (view[source + column] ?? 0) * (values[base + column] ?? 0)
+				}
+				view[destination + out] = Math.fround(sum)
+			}
+		}
+		return
+	}
+	for (let row = 0; row < count; row += 1) {
+		const source = input + row * columns
+		const destination = output + row * stride
+		for (let out = 0; out < rowCount; out += 1) {
+			const base = (rowStart + out) * columns
+			let sum = 0
+			for (let column = 0; column < columns; column += 1) {
+				sum = Math.fround(
+					sum + Math.fround((view[source + column] ?? 0) * (values[base + column] ?? 0)),
+				)
+			}
+			view[destination + out] = sum
 		}
 	}
 }

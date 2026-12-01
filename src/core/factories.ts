@@ -28,6 +28,8 @@ import type {
 	LearnProviderOptions,
 	SamplerInterface,
 	SamplerOptions,
+	SectionInput,
+	SectionInterface,
 	ThreadHostInterface,
 } from './types.js'
 import { isFiniteNumber, keyOf } from '@orkestrel/contract'
@@ -55,6 +57,7 @@ import {
 	checkAdapterBinding,
 	checkCount,
 	checkDrafterBinding,
+	checkSectionBinding,
 	checkSignal,
 	computeDrafterLayout,
 	computeMemoryLength,
@@ -62,6 +65,7 @@ import {
 	digestBytes,
 	readAdapter,
 	readDrafterArchitecture,
+	readSection,
 	writeDrafterWeights,
 	computeProjectorLayout,
 	computeTensorCount,
@@ -104,6 +108,7 @@ import { LearnJudge } from './judges/LearnJudge.js'
 import { BackbonePool } from './pools/BackbonePool.js'
 import { LearnProvider } from './providers/LearnProvider.js'
 import { Sampler } from './samplers/Sampler.js'
+import { Section } from './sections/Section.js'
 import { HTTPSource } from './sources/HTTPSource.js'
 import { Tokenizer } from './tokenizers/Tokenizer.js'
 
@@ -322,7 +327,7 @@ export async function createBackbone(
 	source: ByteSourceInterface,
 	input: BackboneInput,
 ): Promise<BackboneInterface> {
-	const { executor, signal, adapter } = input
+	const { executor, signal, adapter, patch } = input
 	const strict = input.strict ?? false
 	const limit = input.limit ?? BACKBONE_LIMIT
 	checkCount(limit, 'A backbone', 'limit')
@@ -347,6 +352,7 @@ export async function createBackbone(
 	const header = readGGUFHeader(bytes)
 	const architecture = readArchitecture(header.metadata)
 	if (adapter !== undefined) checkAdapterBinding(adapter, architecture, digest)
+	if (patch !== undefined) checkSectionBinding(patch, architecture, digest)
 	const { family, layers } = architecture
 	const tokenizer = createTokenizer(header.metadata)
 	const count = computeTensorCount(architecture, true)
@@ -394,7 +400,12 @@ export async function createBackbone(
 	try {
 		await executor.start(context, signal)
 		const forward = await input.forward?.(
-			{ context, weights, ...(adapter === undefined ? {} : { adapter }) },
+			{
+				context,
+				weights,
+				...(adapter === undefined ? {} : { adapter }),
+				...(patch === undefined ? {} : { patch }),
+			},
 			signal,
 		)
 		try {
@@ -408,6 +419,7 @@ export async function createBackbone(
 				tokenizer,
 				tied,
 				...(adapter === undefined ? {} : { adapter }),
+				...(patch === undefined ? {} : { patch }),
 				...(forward === undefined ? {} : { forward }),
 				...(input.on === undefined ? {} : { on: input.on }),
 				...(input.error === undefined ? {} : { error: input.error }),
@@ -700,6 +712,38 @@ export async function createAdapter(
 		checkAdapterBinding(adapter, input.backbone.architecture, input.backbone.digest)
 	}
 	return adapter
+}
+
+/**
+ * Creates an immutable full-rank section patch by reading a GGUF section patch file through a byte
+ * source and optionally verifying its binding against a backbone.
+ *
+ * @remarks
+ * Rejects with the `ABORT` code when `input.signal` aborts, with the `FORMAT` code when
+ * `readSection` refuses the file, and with the `BINDING` code when `input.backbone` is provided
+ * and `checkSectionBinding` refuses the fit.
+ *
+ * @param source - The section patch GGUF byte source
+ * @param input - Optional backbone to bind against and abort signal
+ * @returns The immutable section patch
+ *
+ * @example
+ * ```ts
+ * const patch = await createSection(new MemorySource(bytes), { backbone })
+ * patch.entries.length > 0 // true
+ * ```
+ */
+export async function createSection(
+	source: ByteSourceInterface,
+	input?: SectionInput,
+): Promise<SectionInterface> {
+	checkSignal(input?.signal, 'The section patch load')
+	const options = await readSection(source, input?.signal)
+	const patch = new Section(options)
+	if (input?.backbone !== undefined) {
+		checkSectionBinding(patch, input.backbone.architecture, input.backbone.digest)
+	}
+	return patch
 }
 
 /**

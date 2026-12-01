@@ -13,10 +13,14 @@ import type {
 	LoadCommand,
 	PredictCommand,
 	PrefillResult,
+	PrefixesCommand,
 	RestoreCommand,
 	RoundCommand,
 	RoundResult,
 	SaveCommand,
+	ScoreCommand,
+	ScoreResult,
+	SectionOptions,
 	ShiftCommand,
 	ThreadHostOptions,
 	WeightLayout,
@@ -143,6 +147,8 @@ export interface ThreadForwardOptions {
 	readonly timeout?: number
 	/** Holds the digest of the initial adapter already loaded in the worker, when setup carried one. */
 	readonly adapter?: Digest
+	/** Holds the digest of the initial section patch already loaded in the worker, when setup carried one. */
+	readonly patch?: Digest
 }
 
 /**
@@ -171,7 +177,22 @@ export interface ForwardSetup {
 	readonly stop: SharedArrayBuffer
 	/** Holds the optional initial LoRA adapter descriptor loaded when the worker starts. */
 	readonly adapter?: AdapterOptions
+	/** Holds the optional initial section patch descriptor loaded when the worker starts. */
+	readonly patch?: SectionOptions
 }
+
+/**
+ * Carries a `section` request's input across the worker boundary: an empty record to clear the
+ * active patch, or `{ patch }` carrying a full `SectionOptions` descriptor.
+ *
+ * @example
+ * ```ts
+ * const clear: ForwardSectionInput = {}
+ * ```
+ */
+export type ForwardSectionInput =
+	| Readonly<Record<string, never>>
+	| { readonly patch: SectionOptions }
 
 /**
  * Carries an `adapt` request's input across the worker boundary: an empty record to clear the
@@ -221,6 +242,12 @@ export interface ForwardInputMap {
 	readonly shift: ShiftCommand
 	/** Holds an `adapt` request's clear, lightweight rescale, or full adapter descriptor. */
 	readonly adapt: ForwardAdaptInput
+	/** Holds a `section` request's clear or full section patch descriptor. */
+	readonly section: ForwardSectionInput
+	/** Holds a `score` request's sequence and prompt boundary. */
+	readonly score: Omit<ScoreCommand, 'check'>
+	/** Holds a `prefixes` request's token ids and layer depth. */
+	readonly prefixes: Omit<PrefixesCommand, 'check'>
 	/** Holds a `destroy` request's empty input. */
 	readonly destroy: Readonly<Record<string, never>>
 }
@@ -356,7 +383,12 @@ export type ForwardReply = ForwardValueReply | ForwardFaultReply | ForwardBlockR
  * const value: ForwardValue = await forward.save({ rows: 12 })
  * ```
  */
-export type ForwardValue = Float32Array<ArrayBuffer> | RoundResult | PrefillResult | CacheState
+export type ForwardValue =
+	| Float32Array<ArrayBuffer>
+	| RoundResult
+	| PrefillResult
+	| CacheState
+	| ScoreResult
 
 /**
  * Carries one request a thread forward has in flight: its stop check, the controller that records

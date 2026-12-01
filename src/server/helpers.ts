@@ -1,4 +1,4 @@
-import type { AdapterInterface, AdapterOptions } from '@src/core'
+import type { AdapterInterface, AdapterOptions, SectionInterface, SectionOptions } from '@src/core'
 import type { ForwardValue } from './types.js'
 import { isArrayBuffer } from '@orkestrel/contract'
 
@@ -43,6 +43,35 @@ export function adapterToOptions(adapter: AdapterInterface): AdapterOptions {
 }
 
 /**
+ * Projects a live `SectionInterface` into a plain structured-cloneable `SectionOptions` record for
+ * transfer to a worker thread.
+ *
+ * @param patch - The live section patch to project
+ * @returns The plain section options record
+ *
+ * @example
+ * ```ts
+ * const options = sectionToOptions(patch)
+ * options.digest === patch.digest // true
+ * ```
+ */
+export function sectionToOptions(patch: SectionInterface): SectionOptions {
+	return {
+		digest: patch.digest,
+		family: patch.family,
+		...(patch.base === undefined ? {} : { base: patch.base }),
+		entries: patch.entries.map((entry) => ({
+			name: entry.name,
+			...(entry.layer === undefined ? {} : { layer: entry.layer }),
+			target: entry.target,
+			rows: entry.rows,
+			columns: entry.columns,
+			values: entry.values,
+		})),
+	}
+}
+
+/**
  * Collects the buffers a forward worker transfers with a command's value: the `ArrayBuffer` under
  * each of its arrays, each once.
  *
@@ -70,18 +99,20 @@ export function collectForwardBuffers(value: ForwardValue | undefined): readonly
 			? []
 			: value instanceof Float32Array
 				? [value]
-				: 'keys' in value
-					? [
-							...value.keys,
-							...value.values,
-							...(value.delta?.windows ?? []),
-							...(value.delta?.matrices ?? []),
-						]
-					: [
-							...value.states,
-							...(value.logits instanceof Float32Array ? [value.logits] : value.logits),
-							...('state' in value ? (value.state?.windows ?? []) : []),
-							...('state' in value ? (value.state?.matrices ?? []) : []),
-						]
+				: 'logprobs' in value
+					? [value.logprobs]
+					: 'keys' in value
+						? [
+								...value.keys,
+								...value.values,
+								...(value.delta?.windows ?? []),
+								...(value.delta?.matrices ?? []),
+							]
+						: [
+								...value.states,
+								...(value.logits instanceof Float32Array ? [value.logits] : value.logits),
+								...('state' in value ? (value.state?.windows ?? []) : []),
+								...('state' in value ? (value.state?.matrices ?? []) : []),
+							]
 	return [...new Set(arrays.map((array) => array.buffer))].filter(isArrayBuffer)
 }

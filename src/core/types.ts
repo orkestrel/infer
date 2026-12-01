@@ -6,12 +6,15 @@ import type {
 	ADAPTER_SLOTS,
 	ADAPTER_TARGETS,
 	ARCHITECTURE_FAMILIES,
+	CACHE_FORMATS,
 	DEVICE_REFUSALS,
 	GGUF_ENCODINGS,
 	GGUF_FORMATS,
 	LEARN_ERROR_CODES,
 	PASS_PROGRAMS,
 	SAFETENSORS_FORMATS,
+	SECTION_FORMATS,
+	SECTION_TARGETS,
 } from './constants.js'
 
 /**
@@ -874,6 +877,8 @@ export interface WeightLayout {
 	readonly blocks: readonly BlockLayout[]
 	/** Holds the byte offset of the final normalization's gain. */
 	readonly norm: number
+	/** Holds the untied output projection matrix when the base stores `output.weight`. */
+	readonly output?: MatrixLayout
 	/** Holds the number of bytes the memory holds. */
 	readonly length: number
 }
@@ -1499,6 +1504,73 @@ export interface ExecutorInterface {
 	 * @param command - The pass to run
 	 */
 	recur(command: RecurCommand): void
+	/**
+	 * Runs a transposed matrix multiply `dX += dY * W`, splitting columns across threads, and returns
+	 * when every share is done.
+	 *
+	 * @param command - The transposed multiply to run
+	 *
+	 * @example
+	 * ```ts
+	 * executor.multiplyTranspose?.(command)
+	 * ```
+	 */
+	multiplyTranspose?(command: MultiplyCommand): void
+	/**
+	 * Runs RMS normalization over rows, writing scaled outputs into kernel memory.
+	 *
+	 * @param command - The normalization pass to run
+	 *
+	 * @example
+	 * ```ts
+	 * executor.normalize?.({ gain: weights.norm, source: 0, target: 64, rows: 4, width: 16, epsilon: 1e-5 })
+	 * ```
+	 */
+	normalize?(command: NormalizeCommand): void
+	/**
+	 * Runs rotary pair turns over attention query or key heads in place.
+	 *
+	 * @param command - The rotation pass to run
+	 *
+	 * @example
+	 * ```ts
+	 * executor.rotate?.({ base: 0, stride: 64, heads: 4, head: 16, pairs: 8, interleaved: true, table: 0, count: 2 })
+	 * ```
+	 */
+	rotate?(command: RotateCommand): void
+	/**
+	 * Scales delta-block query and key heads to unit length in place.
+	 *
+	 * @param command - The unit normalization pass to run
+	 *
+	 * @example
+	 * ```ts
+	 * executor.unit?.({ base: 0, stride: 64, rows: 4, width: 16, epsilon: 1e-6, count: 2 })
+	 * ```
+	 */
+	unit?(command: UnitCommand): void
+	/**
+	 * Applies sigmoid to delta-block betas and decay to alphas in place.
+	 *
+	 * @param command - The decay pass to run
+	 *
+	 * @example
+	 * ```ts
+	 * executor.decay?.({ base: 0, stride: 64, bias: 1024, factor: 1088, values: 4, count: 2 })
+	 * ```
+	 */
+	decay?(command: DecayCommand): void
+	/**
+	 * Adds a source float slice into a target float slice in place.
+	 *
+	 * @param command - The elementwise addition pass to run
+	 *
+	 * @example
+	 * ```ts
+	 * executor.add?.({ base: 0, source: 64, length: 64 })
+	 * ```
+	 */
+	add?(command: AddCommand): void
 	/** Stops every thread and releases it. */
 	destroy(): Promise<void>
 }
@@ -1548,6 +1620,7 @@ export interface MixerInterface {
 		positions?: readonly RotaryPosition[],
 		keep?: boolean,
 		adapter?: AdapterInterface,
+		patch?: SectionInterface,
 	): void
 	/**
 	 * Reruns one block's state over the first `count` projection rows its last kept `mix` holds, after
@@ -2229,6 +2302,8 @@ export interface BackboneOptions {
 	readonly slots?: number
 	/** Holds the active LoRA adapter bound to the backbone at construction. */
 	readonly adapter?: AdapterInterface
+	/** Holds the active full-rank section patch bound to the backbone at construction. */
+	readonly patch?: SectionInterface
 }
 
 /**
@@ -2275,6 +2350,8 @@ export interface BackboneInput {
 	readonly slots?: number
 	/** Holds the initial LoRA adapter bound to the loaded backbone. */
 	readonly adapter?: AdapterInterface
+	/** Holds the initial full-rank section patch bound to the loaded backbone. */
+	readonly patch?: SectionInterface
 }
 
 /**
@@ -2342,6 +2419,8 @@ export interface BackboneInterface {
 	readonly emitter?: EmitterInterface<BackboneEventMap>
 	/** Holds the active LoRA adapter bound to the backbone, or undefined when running unadapted. */
 	readonly adapter?: AdapterInterface | undefined
+	/** Holds the active full-rank section patch bound to the backbone, or undefined when unpatched. */
+	readonly patch?: SectionInterface | undefined
 	/**
 	 * Embeds one state at a feature depth.
 	 *
@@ -2355,9 +2434,9 @@ export interface BackboneInterface {
 	 * Predicts the next-token logits for a sequence, reusing what the cache holds of it.
 	 *
 	 * @remarks
-	 * Rejects with the `FORMAT` code for a base that stores its own output projection,
-	 * `output.weight`, and with the `ARGUMENT` code for an empty sequence, one above `limit`, or an id
-	 * outside the vocabulary.
+	 * Projects the final hidden state through `output.weight` when the base stores an untied output
+	 * projection and through `token_embd.weight` when tied. Rejects with the `ARGUMENT` code for an
+	 * empty sequence, one above `limit`, or an id outside the vocabulary.
 	 *
 	 * The forward checks the signal when its turn comes and before each block after the first, and
 	 * nowhere after the last block's check. An abort that lands after that check rejects nothing: the
@@ -2422,8 +2501,7 @@ export interface BackboneInterface {
 	 * A prompt holds token ids and image embeddings, as a `predict` sequence does, and fills 1 to
 	 * `limit` − 1 cache rows, as llama.cpp refuses a prompt that fills its context. The first `next()`
 	 * rejects with the `ARGUMENT` code for a prompt or an `options.limit` `checkGeneration` refuses,
-	 * and for a prompt `predict` refuses, with the `FORMAT` code for a base that stores its own output
-	 * projection, and with the `DESTROYED` code after `destroy`. A draw outside the vocabulary rejects
+	 * and for a prompt `predict` refuses, and with the `DESTROYED` code after `destroy`. A draw outside the vocabulary rejects
 	 * with the `ARGUMENT` code. An abort rejects the pending `next()` with the `ABORT` code, at the
 	 * forward's next block or when the generation resumes, and ends the generation; a `return()` ends
 	 * it too. Neither leaves a forward running, so the backbone's next call gives what a fresh
@@ -2494,6 +2572,50 @@ export interface BackboneInterface {
 	 * ```
 	 */
 	adapt?(adapter?: AdapterInterface, options?: AdaptOptions): Promise<void>
+	/**
+	 * Binds or clears an immutable full-rank section patch on the backbone, clearing cached states
+	 * whenever the active patch digest changes.
+	 *
+	 * @param patch - The section patch to bind, or undefined to run the base unpatched
+	 * @param options - Optional abort signal
+	 *
+	 * @example
+	 * ```ts
+	 * await backbone.section?.(patch)
+	 * await backbone.section?.(undefined)
+	 * ```
+	 */
+	section?(patch?: SectionInterface, options?: SectionInput): Promise<void>
+	/**
+	 * Evaluates teacher-forced next-token cross-entropy loss and per-position log-probabilities over
+	 * a sequence, excluding tokens before `options.prompt`.
+	 *
+	 * @param sequence - The token ids and optional prompt image embeddings, filling 2 to `limit` rows
+	 * @param options - Optional prompt token boundary (default `1`) and abort signal
+	 * @returns The mean cross-entropy loss, scored token count, and per-position log-probabilities
+	 *
+	 * @example
+	 * ```ts
+	 * const reading = await backbone.score?.(tokens, { prompt: 4 })
+	 * reading?.logprobs.length === reading?.count // true
+	 * ```
+	 */
+	score?(sequence: readonly SequenceEntry[], options?: ScoreInput): Promise<ScoreResult>
+	/**
+	 * Computes mean-pooled prefix embeddings for every prefix `tokens[0..t]` at `options.depth` in a
+	 * single causal forward pass.
+	 *
+	 * @param tokens - The token ids, from 1 to `limit`
+	 * @param options - Optional layer depth (default `architecture.layers`) and abort signal
+	 * @returns Packed `[tokens.length, architecture.dimension]` prefix embeddings
+	 *
+	 * @example
+	 * ```ts
+	 * const vectors = await backbone.prefixes?.(Uint32Array.of(1, 2, 3), { depth: 2 })
+	 * vectors?.length === 3 * backbone.architecture.dimension // true
+	 * ```
+	 */
+	prefixes?(tokens: Uint32Array | readonly number[], options?: PrefixInput): Promise<Float32Array>
 	/** Releases the executor's threads and the memory. */
 	destroy(): Promise<void>
 }
@@ -3022,6 +3144,44 @@ export interface ForwardInterface {
 	 * ```
 	 */
 	adapt?(command: AdaptCommand): Promise<void>
+	/**
+	 * Applies or removes an immutable full-rank section patch on the forward without mutating base
+	 * weights.
+	 *
+	 * @param command - The section patch to bind, or undefined to clear
+	 *
+	 * @example
+	 * ```ts
+	 * await forward.section?.({ patch })
+	 * ```
+	 */
+	section?(command: SectionCommand): Promise<void>
+	/**
+	 * Evaluates teacher-forced next-token cross-entropy loss and per-position log-probabilities over
+	 * a sequence from row 0 using strip-mined vocabulary readout.
+	 *
+	 * @param command - The sequence, prompt boundary, and stop check
+	 * @returns The mean cross-entropy loss, scored token count, and per-position log-probabilities
+	 *
+	 * @example
+	 * ```ts
+	 * const result = await forward.score?.({ sequence: tokens, prompt: 1, check })
+	 * ```
+	 */
+	score?(command: ScoreCommand): Promise<ScoreResult>
+	/**
+	 * Computes packed `[tokens.length, architecture.dimension]` mean-pooled prefix embeddings at
+	 * `command.depth` in one cold causal pass.
+	 *
+	 * @param command - The tokens, depth, and stop check
+	 * @returns Packed prefix embeddings
+	 *
+	 * @example
+	 * ```ts
+	 * const vectors = await forward.prefixes?.({ tokens: [1, 2, 3], depth: 2, check })
+	 * ```
+	 */
+	prefixes?(command: PrefixesCommand): Promise<Float32Array<ArrayBuffer>>
 	/** Releases what the forward holds; a second call does nothing. */
 	destroy(): Promise<void>
 }
@@ -3047,6 +3207,8 @@ export interface ForwardOptions {
 	readonly weights: WeightLayout
 	/** Holds the initial LoRA adapter bound to the forward, if any. */
 	readonly adapter?: AdapterInterface
+	/** Holds the initial full-rank section patch bound to the forward, if any. */
+	readonly patch?: SectionInterface
 }
 
 /**
@@ -4461,4 +4623,554 @@ export interface AdaptCommand {
 	readonly adapter?: AdapterInterface
 	/** Holds an optional finite scale override. */
 	readonly scale?: number
+}
+
+/**
+ * Describes one RMS normalization pass the executor runs over contiguous rows in kernel memory.
+ *
+ * @example
+ * ```ts
+ * const command: NormalizeCommand = { gain: 1024, source: 0, target: 64, rows: 4, width: 16, epsilon: 1e-5 }
+ * ```
+ */
+export interface NormalizeCommand {
+	/** Holds the byte offset of the `width`-element F32 gain vector in kernel memory. */
+	readonly gain: number
+	/** Holds the element offset of the input rows in kernel memory. */
+	readonly source: number
+	/** Holds the element offset of the normalized output rows in kernel memory. */
+	readonly target: number
+	/** Holds the number of rows to normalize. */
+	readonly rows: number
+	/** Holds the number of elements per row. */
+	readonly width: number
+	/** Holds the stride in elements between consecutive input rows, defaulting to `width`. */
+	readonly stride?: number
+	/** Holds the stride in elements between consecutive output rows, defaulting to `width`. */
+	readonly spacing?: number
+	/** Holds the RMS normalization variance floor. */
+	readonly epsilon: number
+}
+
+/**
+ * Describes one in-place rotary turn pass over attention query or key heads in kernel memory.
+ *
+ * @example
+ * ```ts
+ * const command: RotateCommand = { base: 0, stride: 64, heads: 4, head: 16, pairs: 8, interleaved: true, table: 0, count: 2 }
+ * ```
+ */
+export interface RotateCommand {
+	/** Holds the element offset of the first row's first head in kernel memory. */
+	readonly base: number
+	/** Holds the element stride from one token row to the next. */
+	readonly stride: number
+	/** Holds the number of heads per token row to rotate. */
+	readonly heads: number
+	/** Holds the element width of one head. */
+	readonly head: number
+	/** Holds the number of rotary coordinate pairs per head. */
+	readonly pairs: number
+	/** True when rotary pairs occupy adjacent lanes `(2p, 2p+1)`; false for half-split `(p, p+pairs)`. */
+	readonly interleaved: boolean
+	/** Holds the byte offset of the precomputed `f64` `(cos, sin)` pair table `[count, pairs, 2]`. */
+	readonly table: number
+	/** Holds the number of token rows to rotate. */
+	readonly count: number
+}
+
+/**
+ * Describes one in-place L2 unit normalization pass over contiguous heads in kernel memory.
+ *
+ * @example
+ * ```ts
+ * const command: UnitCommand = { base: 0, stride: 64, rows: 4, width: 16, epsilon: 1e-6, count: 2 }
+ * ```
+ */
+export interface UnitCommand {
+	/** Holds the element offset of the first token row's first head in kernel memory. */
+	readonly base: number
+	/** Holds the element stride from one token row to the next. */
+	readonly stride: number
+	/** Holds the number of contiguous heads per token row to normalize. */
+	readonly rows: number
+	/** Holds the element width of each head. */
+	readonly width: number
+	/** Holds the L2 norm variance floor. */
+	readonly epsilon: number
+	/** Holds the number of token rows to normalize. */
+	readonly count: number
+}
+
+/**
+ * Describes one in-place delta-block beta sigmoid and alpha decay transform in kernel memory.
+ *
+ * @example
+ * ```ts
+ * const command: DecayCommand = { base: 0, stride: 64, bias: 1024, factor: 1088, values: 4, count: 2 }
+ * ```
+ */
+export interface DecayCommand {
+	/** Holds the element offset of the first token row's beta values (followed immediately by alpha values). */
+	readonly base: number
+	/** Holds the element stride from one token row to the next. */
+	readonly stride: number
+	/** Holds the byte offset of the `values`-element F32 decay bias vector in kernel memory. */
+	readonly bias: number
+	/** Holds the byte offset of the `values`-element F32 decay factor vector in kernel memory. */
+	readonly factor: number
+	/** Holds the number of value heads per token row. */
+	readonly values: number
+	/** Holds the number of token rows to transform. */
+	readonly count: number
+}
+
+/**
+ * Describes one in-place residual elementwise addition `base[i] += source[i]` in kernel memory.
+ *
+ * @example
+ * ```ts
+ * const command: AddCommand = { base: 0, source: 64, length: 64 }
+ * ```
+ */
+export interface AddCommand {
+	/** Holds the element offset of the target slice updated in place. */
+	readonly base: number
+	/** Holds the element offset of the source slice added to `base`. */
+	readonly source: number
+	/** Holds the number of 32-bit float elements to add. */
+	readonly length: number
+}
+
+/**
+ * Names one attention KV cache element format admitted by paged batch scheduling, one of the
+ * `CACHE_FORMATS` members.
+ *
+ * @example
+ * ```ts
+ * const format: CacheFormat = 'Q8_0'
+ * ```
+ */
+export type CacheFormat = (typeof CACHE_FORMATS)[number]
+
+/**
+ * Configures one `Backbone.score` evaluation: the number of leading prompt rows excluded from loss
+ * and an optional abort signal.
+ *
+ * @example
+ * ```ts
+ * const options: ScoreInput = { prompt: 4 }
+ * ```
+ */
+export interface ScoreInput {
+	/** Holds the number of leading rows excluded from loss targets. Default: `1`. */
+	readonly prompt?: number
+	/** Cancels the scoring forward; it then rejects with the `ABORT` code. */
+	readonly signal?: AbortSignal
+}
+
+/**
+ * Carries what `Backbone.score` computes over a sequence: mean next-token cross-entropy loss, the
+ * number of scored target tokens, and each target token's natural log-probability.
+ *
+ * @example
+ * ```ts
+ * const reading: ScoreResult = { loss: 1.25, count: 3, logprobs: Float32Array.of(-1.1, -1.4, -1.25) }
+ * ```
+ */
+export interface ScoreResult {
+	/** Holds the mean negative log-likelihood across the `count` scored target tokens. */
+	readonly loss: number
+	/** Holds the number of scored target tokens (`sequence.length - prompt`). */
+	readonly count: number
+	/** Holds each scored target token's natural log-probability, in sequence order. */
+	readonly logprobs: Float32Array
+}
+
+/**
+ * Describes one `score` command sent to a forward seam.
+ *
+ * @example
+ * ```ts
+ * const command: ScoreCommand = { sequence: [1, 2, 3], prompt: 1, check: () => {} }
+ * ```
+ */
+export interface ScoreCommand {
+	/** Holds the full token and optional image-embedding sequence to score. */
+	readonly sequence: readonly SequenceEntry[]
+	/** Holds the number of leading sequence rows excluded from loss targets. */
+	readonly prompt: number
+	/** Throws when the forward must stop: the caller's abort and destroy check. */
+	readonly check: () => void
+}
+
+/**
+ * Configures one `Backbone.prefixes` evaluation: the layer depth to pool at and an optional abort
+ * signal.
+ *
+ * @example
+ * ```ts
+ * const options: PrefixInput = { depth: 4 }
+ * ```
+ */
+export interface PrefixInput {
+	/** Holds the number of decoder blocks to run, from `1` to `architecture.layers`. Default: `architecture.layers`. */
+	readonly depth?: number
+	/** Cancels the forward; it then rejects with the `ABORT` code. */
+	readonly signal?: AbortSignal
+}
+
+/**
+ * Describes one `prefixes` command sent to a forward seam.
+ *
+ * @example
+ * ```ts
+ * const command: PrefixesCommand = { tokens: Uint32Array.of(1, 2, 3), depth: 4, check: () => {} }
+ * ```
+ */
+export interface PrefixesCommand {
+	/** Holds the token ids, from 1 to the context's `limit` of them. */
+	readonly tokens: Uint32Array
+	/** Holds the number of decoder blocks to run, from 1 to `architecture.layers`. */
+	readonly depth: number
+	/** Throws when the forward must stop: the caller's abort and destroy check. */
+	readonly check: () => void
+}
+
+/**
+ * Names one tensor storage format admitted in a section patch GGUF file, one of the
+ * `SECTION_FORMATS` members.
+ *
+ * @example
+ * ```ts
+ * const format: SectionFormat = 'BF16'
+ * ```
+ */
+export type SectionFormat = (typeof SECTION_FORMATS)[number]
+
+/**
+ * Names one GGUF weight stem a full-rank `Section` patch can replace, one of the `SECTION_TARGETS`
+ * members.
+ *
+ * @example
+ * ```ts
+ * const target: SectionTarget = 'ffn_down'
+ * ```
+ */
+export type SectionTarget = (typeof SECTION_TARGETS)[number]
+
+/**
+ * Carries one full-rank replacement tensor inside a `Section`: its GGUF tensor name, optional
+ * decoder layer index, target stem, row and column shape, and finite `F32` values.
+ *
+ * @example
+ * ```ts
+ * const entry: SectionEntry = { name: 'output_norm.weight', target: 'output_norm', rows: 1, columns: 64, values: new Float32Array(64) }
+ * ```
+ */
+export interface SectionEntry {
+	/** Holds the canonical GGUF tensor name (for example `blk.0.ffn_down.weight` or `output.weight`). */
+	readonly name: string
+	/** Holds the 0-based decoder block index for block targets; omitted for top-level tensors. */
+	readonly layer?: number
+	/** Names the weight target stem replaced by this tensor. */
+	readonly target: SectionTarget
+	/** Holds the row count (`1` for 1D gain, bias, or factor vectors). */
+	readonly rows: number
+	/** Holds the column count (vector width for 1D tensors). */
+	readonly columns: number
+	/** Holds the row-major `F32` replacement weights of length `rows * columns`. */
+	readonly values: Float32Array
+}
+
+/**
+ * Configures an immutable full-rank `Section` patch: its SHA-256 digest, decoder family, optional
+ * bound base digest, and non-empty distinct replacement entries.
+ *
+ * @example
+ * ```ts
+ * const options: SectionOptions = { digest, family: 'llama', base, entries }
+ * ```
+ */
+export interface SectionOptions {
+	/** Holds the 64-character lowercase hexadecimal SHA-256 digest of the section patch. */
+	readonly digest: Digest
+	/** Names the decoder architecture family this section patch targets. */
+	readonly family: ArchitectureFamily
+	/** Holds the optional 64-character SHA-256 digest of the bound base file. */
+	readonly base?: Digest
+	/** Holds the non-empty list of distinct full-rank replacement tensors. */
+	readonly entries: readonly SectionEntry[]
+}
+
+/**
+ * Configures one `createSection` or `Backbone.section` call: an optional backbone to validate
+ * binding against during load and an optional abort signal.
+ *
+ * @example
+ * ```ts
+ * const options: SectionInput = { backbone }
+ * ```
+ */
+export interface SectionInput {
+	/** Holds the optional backbone to verify binding against during load. */
+	readonly backbone?: BackboneInterface
+	/** Cancels the read or wait behind earlier forwards; it then rejects with the `ABORT` code. */
+	readonly signal?: AbortSignal
+}
+
+/**
+ * Describes one `section` command sent to a forward seam.
+ *
+ * @example
+ * ```ts
+ * const command: SectionCommand = { patch }
+ * ```
+ */
+export interface SectionCommand {
+	/** Holds the full-rank section patch to bind, or undefined to clear the active patch. */
+	readonly patch?: SectionInterface
+}
+
+/**
+ * Holds an immutable full-rank weight patch that overrides named decoder tensors without mutating
+ * the base model's storage.
+ *
+ * @example
+ * ```ts
+ * const entry = patch.entry('output_norm')
+ * entry?.columns // 576
+ * ```
+ */
+export interface SectionInterface {
+	/** Holds the 64-character SHA-256 digest of the section patch. */
+	readonly digest: Digest
+	/** Names the decoder architecture family this section patch targets. */
+	readonly family: ArchitectureFamily
+	/** Holds the optional 64-character SHA-256 digest of the bound base file. */
+	readonly base?: Digest | undefined
+	/** Holds the frozen replacement tensor entries, in canonical order. */
+	readonly entries: readonly SectionEntry[]
+	/**
+	 * Looks up the replacement entry for a target stem and optional block layer index in O(1) time.
+	 *
+	 * @param target - The weight target stem to look up
+	 * @param layer - The 0-based block layer index for block targets; omitted for top-level tensors
+	 * @returns The matching section entry, or undefined if the patch does not override it
+	 */
+	entry(target: SectionTarget, layer?: number): SectionEntry | undefined
+}
+
+/**
+ * Configures LoRA adapter parameters inside a `TrainPlan`.
+ *
+ * @example
+ * ```ts
+ * const plan: TrainAdapterPlan = { rank: 8, alpha: 16, targets: ['attn_q', 'attn_v'] }
+ * ```
+ */
+export interface TrainAdapterPlan {
+	/** Holds the positive LoRA rank. */
+	readonly rank: number
+	/** Holds the positive LoRA alpha scaling numerator. */
+	readonly alpha: number
+	/** Holds the subset of adapter target stems to train; defaults to the family's standard targets. */
+	readonly targets?: readonly AdapterTarget[]
+	/** Holds the 0-based decoder layer indices to adapt; defaults to all layers. */
+	readonly layers?: readonly number[]
+	/** Holds the deterministic PRNG seed used for LoRA `down` initialization. */
+	readonly seed?: number
+}
+
+/**
+ * Configures full-rank surgical or LISA section parameters inside a `TrainPlan`.
+ *
+ * @example
+ * ```ts
+ * const plan: TrainSectionPlan = { blocks: 1, interval: 10, norms: true, format: 'BF16' }
+ * ```
+ */
+export interface TrainSectionPlan {
+	/** Holds the explicit 0-based decoder layers to unfreeze in static surgical mode. */
+	readonly layers?: readonly number[]
+	/** Holds the subset of section target stems to train. */
+	readonly targets?: readonly SectionTarget[]
+	/** Holds the number of active blocks rotated per LISA interval. */
+	readonly blocks?: number
+	/** Holds the number of optimizer steps between LISA block rotations. */
+	readonly interval?: number
+	/** True to keep all RMSNorm gain vectors unfrozen across layers. */
+	readonly norms?: boolean
+	/** Holds the compact storage format used for inactive rotated block overlays. */
+	readonly format?: SectionFormat
+}
+
+/**
+ * Configures one `BackwardInterface.configure` training session: adapter or full-rank section mode,
+ * activation checkpoint segment length, and mode-specific target selection.
+ *
+ * @example
+ * ```ts
+ * const plan: TrainPlan = { mode: 'adapter', segment: 64, adapter: { rank: 8, alpha: 16 } }
+ * ```
+ */
+export interface TrainPlan {
+	/** Selects LoRA adapter fine-tuning or full-rank surgical/LISA section retraining. */
+	readonly mode: 'adapter' | 'section'
+	/** Holds the activation checkpoint segment width in tokens. Default: `64`. */
+	readonly segment?: number
+	/** Holds LoRA configuration when `mode` is `'adapter'`. */
+	readonly adapter?: TrainAdapterPlan
+	/** Holds surgical or LISA configuration when `mode` is `'section'`. */
+	readonly section?: TrainSectionPlan
+}
+
+/**
+ * Carries one teacher-forced training example for `BackwardInterface.accumulate`: token ids, prompt
+ * boundary, and an optional loss scale multiplier.
+ *
+ * @example
+ * ```ts
+ * const span: TokenSpan = { tokens: Uint32Array.of(1, 2, 3, 4), prompt: 2 }
+ * ```
+ */
+export interface TokenSpan {
+	/** Holds the full token id sequence (`2 <= tokens.length <= limit`). */
+	readonly tokens: Uint32Array
+	/** Holds the number of leading prompt tokens excluded from cross-entropy loss (`1 <= prompt < tokens.length`). */
+	readonly prompt: number
+	/** Holds an optional positive weight scaling this example's loss and gradients. Default: `1`. */
+	readonly scale?: number
+}
+
+/**
+ * Carries the scalar cross-entropy loss and scored token count returned by one
+ * `BackwardInterface.accumulate` pass.
+ *
+ * @example
+ * ```ts
+ * const reading: StepReading = { loss: 1.42, count: 16 }
+ * ```
+ */
+export interface StepReading {
+	/** Holds the mean cross-entropy loss across the example's `count` target tokens. */
+	readonly loss: number
+	/** Holds the number of target tokens scored in this example. */
+	readonly count: number
+}
+
+/**
+ * Carries decoupled AdamW hyperparameters and gradient clipping controls for one
+ * `BackwardInterface.step` update.
+ *
+ * @example
+ * ```ts
+ * const update: OptimizerStep = { step: 1, rate: 1e-4, decay: 0.01, first: 0.9, second: 0.999, epsilon: 1e-8, clip: 1 }
+ * ```
+ */
+export interface OptimizerStep {
+	/** Holds the 1-based optimizer step index used for AdamW bias correction. */
+	readonly step: number
+	/** Holds the current learning rate. */
+	readonly rate: number
+	/** Holds the decoupled weight decay coefficient. */
+	readonly decay: number
+	/** Holds the first-moment exponential decay rate (`beta1`). */
+	readonly first: number
+	/** Holds the second-moment exponential decay rate (`beta2`). */
+	readonly second: number
+	/** Holds the denominator stability floor. */
+	readonly epsilon: number
+	/** Holds the maximum global L2 gradient norm before scaling. */
+	readonly clip: number
+	/** Holds an optional multiplier applied to accumulated gradients before norm clipping. */
+	readonly scale?: number
+}
+
+/**
+ * Carries one trainable parameter tensor together with its first and second AdamW moments for
+ * checkpoint snapshotting and exact resume.
+ *
+ * @example
+ * ```ts
+ * const state: ParameterState = { name: 'blk.0.attn_q.weight.lora_a', shape: [8, 576], values: new Float32Array(4608), first: new Float32Array(4608), second: new Float32Array(4608) }
+ * ```
+ */
+export interface ParameterState {
+	/** Holds the canonical parameter tensor name. */
+	readonly name: string
+	/** Holds the tensor shape dimensions in row-major order. */
+	readonly shape: readonly number[]
+	/** Holds the `F32` parameter values. */
+	readonly values: Float32Array
+	/** Holds the `F32` AdamW first-moment buffer. */
+	readonly first: Float32Array
+	/** Holds the `F32` AdamW second-moment buffer. */
+	readonly second: Float32Array
+}
+
+/**
+ * Runs differentiable forward/backward passes, on-device AdamW steps, checkpoint snapshots, and
+ * immutable artifact export over frozen base weights on any host.
+ *
+ * @example
+ * ```ts
+ * await backward.configure({ mode: 'adapter', adapter: { rank: 8, alpha: 16 } })
+ * await backward.zero()
+ * const reading = await backward.accumulate({ tokens, prompt: 4 })
+ * const norm = await backward.step({ step: 1, rate: 1e-4, decay: 0.01, first: 0.9, second: 0.999, epsilon: 1e-8, clip: 1 })
+ * ```
+ */
+export interface BackwardInterface {
+	/**
+	 * Initializes trainable parameter slabs and optimizer moment buffers for a training plan.
+	 *
+	 * @param plan - The training mode, checkpoint segment width, and target selection
+	 */
+	configure(plan: TrainPlan): Promise<void>
+	/**
+	 * Clears all accumulated gradient buffers to zero ahead of a new optimizer batch.
+	 */
+	zero(): Promise<void>
+	/**
+	 * Runs teacher-forced forward and segmented backward passes for one token span, adding its
+	 * parameter gradients into the device gradient accumulators.
+	 *
+	 * @param example - The token sequence, prompt length, and optional loss weight
+	 * @param signal - Cancels the pass; it then rejects with the `ABORT` code
+	 * @returns The example's mean cross-entropy loss and scored token count
+	 */
+	accumulate(example: TokenSpan, signal?: AbortSignal): Promise<StepReading>
+	/**
+	 * Clips accumulated gradients to `update.clip`, applies one decoupled AdamW step in place, and
+	 * returns the pre-clip global L2 gradient norm.
+	 *
+	 * @param update - The optimizer step index, learning rate, decay, moments, epsilon, and clip bound
+	 * @param signal - Cancels the step; it then rejects with the `ABORT` code
+	 * @returns The pre-clip global L2 gradient norm
+	 */
+	step(update: OptimizerStep, signal?: AbortSignal): Promise<number>
+	/**
+	 * Materializes all trainable parameter values and AdamW moments for GGUF checkpoint persistence.
+	 *
+	 * @param signal - Cancels the snapshot; it then rejects with the `ABORT` code
+	 * @returns Ordered `F32` parameter and moment triples
+	 */
+	snapshot(signal?: AbortSignal): Promise<readonly ParameterState[]>
+	/**
+	 * Restores trainable parameter values and AdamW moments from a prior checkpoint snapshot.
+	 *
+	 * @param states - Ordered `F32` parameter and moment triples previously returned by `snapshot`
+	 * @param signal - Cancels the restore; it then rejects with the `ABORT` code
+	 */
+	restore(states: readonly ParameterState[], signal?: AbortSignal): Promise<void>
+	/**
+	 * Materializes the trained weights as immutable `AdapterOptions` or `SectionOptions`.
+	 *
+	 * @param signal - Cancels the export; it then rejects with the `ABORT` code
+	 * @returns Immutable adapter or section patch options ready to instantiate or serialize
+	 */
+	export(signal?: AbortSignal): Promise<AdapterOptions | SectionOptions>
+	/** Releases all training buffers, workers, and device resources. */
+	destroy(): Promise<void>
 }

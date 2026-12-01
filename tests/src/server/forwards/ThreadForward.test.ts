@@ -733,4 +733,33 @@ describe('ThreadForward', () => {
 		const resumed = { sequence: [...TWO, 9, 7], past: TWO.length + 1, check }
 		expect(matchesBits(await left.predict(resumed), await right.predict(resumed))).toBe(true)
 	})
+
+	it('matches KernelForward bit for bit on score, prefixes, and section across worker boundaries', async () => {
+		const [, base, limit] = requireValue(buildForwardBases()[0], 'the Llama base')
+		const thread = await loadThreadBackbone(base, limit)
+		onTestFinished(() => thread.backbone.destroy())
+		const kernel = await createBackbone(new MemorySource(base), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit,
+		})
+		onTestFinished(() => kernel.destroy())
+		const sequence = [1, 2, 3, 4, 5]
+		const threadScore = await requireValue(thread.backbone.score).call(thread.backbone, sequence, {
+			prompt: 2,
+		})
+		const kernelScore = await requireValue(kernel.score).call(kernel, sequence, { prompt: 2 })
+		expect(threadScore.count).toBe(kernelScore.count)
+		expect(threadScore.loss).toBe(kernelScore.loss)
+		expect(matchesBits(threadScore.logprobs, kernelScore.logprobs)).toBe(true)
+
+		const tokens = Uint32Array.of(1, 2, 3, 4)
+		const threadPrefixes = await requireValue(thread.backbone.prefixes).call(
+			thread.backbone,
+			tokens,
+			{ depth: 1 },
+		)
+		const kernelPrefixes = await requireValue(kernel.prefixes).call(kernel, tokens, { depth: 1 })
+		expect(matchesBits(threadPrefixes, kernelPrefixes)).toBe(true)
+	})
 })

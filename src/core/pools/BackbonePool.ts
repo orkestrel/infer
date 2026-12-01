@@ -9,6 +9,10 @@ import type {
 	ForwardResult,
 	GenerationOptions,
 	GenerationResult,
+	PrefixInput,
+	ScoreInput,
+	ScoreResult,
+	SectionInterface,
 	SequenceEntry,
 	TokenizerInterface,
 } from '../types.js'
@@ -56,14 +60,15 @@ export class BackbonePool implements BackboneInterface {
 	readonly #strict: boolean
 	readonly #limit: number
 	readonly #adapter: AdapterInterface | undefined
+	readonly #patch: SectionInterface | undefined
 	#first: BackboneInterface | undefined
 	#destroyed = false
 
 	/**
 	 * Creates a pool over the backbone it holds first.
 	 *
-	 * @param backbone - The first backbone, loaded, whose base, mode, limit, and adapter binding
-	 * every later one shares; the pool then owns it
+	 * @param backbone - The first backbone, loaded, whose base, mode, limit, adapter, and section
+	 * patch binding every later one shares; the pool then owns it
 	 * @param options - The function that creates each later backbone, and the most backbones the pool
 	 * holds
 	 */
@@ -77,6 +82,7 @@ export class BackbonePool implements BackboneInterface {
 		this.#strict = backbone.strict
 		this.#limit = backbone.limit
 		this.#adapter = backbone.adapter
+		this.#patch = backbone.patch
 		this.#pool = createPool<BackboneInterface>({
 			create: () => this.#make(),
 			destroy: (member) => member.destroy(),
@@ -106,6 +112,10 @@ export class BackbonePool implements BackboneInterface {
 
 	get adapter(): AdapterInterface | undefined {
 		return this.#adapter
+	}
+
+	get patch(): SectionInterface | undefined {
+		return this.#patch
 	}
 
 	/**
@@ -165,6 +175,47 @@ export class BackbonePool implements BackboneInterface {
 				)
 			}
 			return backbone.verify(sequence, count, signal)
+		})
+	}
+
+	/**
+	 * Evaluates teacher-forced cross-entropy loss and log-probabilities on a leased backbone.
+	 *
+	 * @param sequence - The token ids and optional prompt image embeddings
+	 * @param options - Optional prompt boundary and abort signal
+	 * @returns The loss, scored count, and per-position log-probabilities
+	 */
+	async score(sequence: readonly SequenceEntry[], options?: ScoreInput): Promise<ScoreResult> {
+		return this.#lease(options?.signal, 'The forward', async (backbone) => {
+			if (backbone.score === undefined) {
+				throw new LearnError(
+					'The backbone pool leased a backbone that does not support score; pool backbones whose forward implements score, such as the default KernelForward.',
+					{ code: 'UNSUPPORTED' },
+				)
+			}
+			return backbone.score(sequence, options)
+		})
+	}
+
+	/**
+	 * Computes mean-pooled prefix embeddings on a leased backbone.
+	 *
+	 * @param tokens - The token ids, from 1 to `limit`
+	 * @param options - Optional layer depth and abort signal
+	 * @returns Packed `[tokens.length, architecture.dimension]` prefix embeddings
+	 */
+	async prefixes(
+		tokens: Uint32Array | readonly number[],
+		options?: PrefixInput,
+	): Promise<Float32Array> {
+		return this.#lease(options?.signal, 'The forward', async (backbone) => {
+			if (backbone.prefixes === undefined) {
+				throw new LearnError(
+					'The backbone pool leased a backbone that does not support prefixes; pool backbones whose forward implements prefixes, such as the default KernelForward.',
+					{ code: 'UNSUPPORTED' },
+				)
+			}
+			return backbone.prefixes(tokens, options)
 		})
 	}
 
@@ -258,19 +309,20 @@ export class BackbonePool implements BackboneInterface {
 		const first = this.#first
 		this.#first = undefined
 		const backbone = first ?? (await this.#create())
-		const { digest, strict, limit, adapter } = backbone
+		const { digest, strict, limit, adapter, patch } = backbone
 		if (
 			digest === this.#digest &&
 			strict === this.#strict &&
 			limit === this.#limit &&
 			adapter?.digest === this.#adapter?.digest &&
-			adapter?.scale === this.#adapter?.scale
+			adapter?.scale === this.#adapter?.scale &&
+			patch?.digest === this.#patch?.digest
 		) {
 			return backbone
 		}
 		await backbone.destroy()
 		throw new LearnError(
-			`A backbone pool holds backbones of the base ${quoteFaultText(this.#digest)} in the ${this.#strict ? 'strict' : 'fast'} mode at a limit of ${this.#limit} with adapter ${quoteFaultText(this.#adapter?.digest ?? 'none')} (scale ${String(this.#adapter?.scale ?? 'none')}), and its create function loaded the base ${quoteFaultText(digest)} in the ${strict ? 'strict' : 'fast'} mode at a limit of ${limit} with adapter ${quoteFaultText(adapter?.digest ?? 'none')} (scale ${String(adapter?.scale ?? 'none')}); create every backbone of a pool with one base, mode, limit, and adapter binding.`,
+			`A backbone pool holds backbones of the base ${quoteFaultText(this.#digest)} in the ${this.#strict ? 'strict' : 'fast'} mode at a limit of ${this.#limit} with adapter ${quoteFaultText(this.#adapter?.digest ?? 'none')} (scale ${String(this.#adapter?.scale ?? 'none')}) and patch ${quoteFaultText(this.#patch?.digest ?? 'none')}, and its create function loaded the base ${quoteFaultText(digest)} in the ${strict ? 'strict' : 'fast'} mode at a limit of ${limit} with adapter ${quoteFaultText(adapter?.digest ?? 'none')} (scale ${String(adapter?.scale ?? 'none')}) and patch ${quoteFaultText(patch?.digest ?? 'none')}; create every backbone of a pool with one base, mode, limit, adapter, and section patch binding.`,
 			{
 				code: 'BINDING',
 				context: {
@@ -279,6 +331,7 @@ export class BackbonePool implements BackboneInterface {
 					limit,
 					adapter: adapter?.digest,
 					scale: adapter?.scale,
+					patch: patch?.digest,
 				},
 			},
 		)

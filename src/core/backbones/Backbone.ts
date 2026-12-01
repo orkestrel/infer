@@ -19,14 +19,19 @@ import type {
 	GenerationReason,
 	GenerationResult,
 	PrefillResult,
+	PrefixInput,
 	RoundLayout,
 	SamplerInterface,
+	ScoreInput,
+	ScoreResult,
+	SectionInput,
+	SectionInterface,
 	SequenceEntry,
 	TokenizerInterface,
 } from '../types.js'
 import { isFiniteNumber } from '@orkestrel/contract'
 import { Emitter } from '@orkestrel/emitter'
-import { LLAMA_TENSORS, ROUND_ROWS } from '../constants.js'
+import { ROUND_ROWS } from '../constants.js'
 import { LearnError } from '../errors.js'
 import {
 	checkAdapterBinding,
@@ -36,6 +41,7 @@ import {
 	checkForward,
 	checkGeneration,
 	checkRound,
+	checkSectionBinding,
 	checkSignal,
 	computeRoundLayout,
 	computeSharedPrefix,
@@ -43,11 +49,11 @@ import {
 	countSequenceRows,
 	matchesCount,
 	matchesOutOfVocabulary,
-	quoteFaultText,
 	renderNumber,
 	sumDrafterResults,
 } from '../helpers.js'
 import { KernelForward } from '../forwards/KernelForward.js'
+import { Sampler } from '../samplers/Sampler.js'
 
 /**
  * Embeds token states, predicts next-token logits, and generates token ids with a Llama or a Qwen3.5
@@ -142,7 +148,6 @@ export class Backbone implements BackboneInterface {
 	readonly #forward: ForwardInterface
 	readonly #digest: Digest
 	readonly #tokenizer: TokenizerInterface
-	readonly #tied: boolean
 	readonly #hybrid: boolean
 	readonly #round: RoundLayout
 	readonly #slots: number
@@ -153,6 +158,7 @@ export class Backbone implements BackboneInterface {
 	#key: string | undefined
 	#parked: ReadonlyMap<string, CacheSlot> = new Map()
 	#adapter: AdapterInterface | undefined
+	#patch: SectionInterface | undefined
 	#destroyed = false
 
 	/**
@@ -161,21 +167,23 @@ export class Backbone implements BackboneInterface {
 	 * @remarks
 	 * Thrown with the `ARGUMENT` code as `checkBackboneOptions` states, when the memory holds fewer
 	 * bytes than the `weights` layout's `length`, for a `slots` that is no positive integer, or for
-	 * an adapter with a non-finite scale; with the `BINDING` code when an initial adapter does not
-	 * fit the base architecture or digest; and with the `UNSUPPORTED` code for more than one slot
-	 * over a forward that leaves `save` or `load` out, or an active initial adapter over a forward
-	 * that leaves `adapt` out.
+	 * an adapter with a non-finite scale; with the `BINDING` code when an initial adapter or section
+	 * patch does not fit the base architecture or digest; and with the `UNSUPPORTED` code for more
+	 * than one slot over a forward that leaves `save` or `load` out, an active initial adapter over a
+	 * forward that leaves `adapt` out, or an initial section patch over a forward that leaves
+	 * `section` out.
 	 *
 	 * @param options - The context the executor started on, where the base's weights sit in its
 	 * memory, the started executor, which the backbone then owns, the digest and the tokenizer of the
 	 * base file, whether the base ties its output projection to its embedding, the forward seam,
-	 * which the backbone then owns, an optional initial LoRA adapter, the event hooks and their error
-	 * handler, and the most cache slots it keeps. Default forward: a `KernelForward` over the
-	 * context, the weights, and the executor. Default slots: 1.
+	 * which the backbone then owns, an optional initial LoRA adapter, an optional initial full-rank
+	 * section patch, the event hooks and their error handler, and the most cache slots it keeps.
+	 * Default forward: a `KernelForward` over the context, the weights, and the executor. Default
+	 * slots: 1.
 	 */
 	constructor(options: BackboneOptions) {
 		checkBackboneOptions(options)
-		const { context, weights, executor, digest, tokenizer, tied, adapter } = options
+		const { context, weights, executor, digest, tokenizer, adapter, patch } = options
 		const slots = options.slots ?? 1
 		checkCount(slots, 'A backbone', 'slots')
 		const bytes = context.memory.buffer.byteLength
@@ -194,6 +202,9 @@ export class Backbone implements BackboneInterface {
 			}
 			checkAdapterBinding(adapter, context.architecture, digest)
 		}
+		if (patch !== undefined) {
+			checkSectionBinding(patch, context.architecture, digest)
+		}
 		const forward =
 			options.forward ??
 			new KernelForward({
@@ -201,6 +212,7 @@ export class Backbone implements BackboneInterface {
 				weights,
 				executor,
 				...(adapter === undefined ? {} : { adapter }),
+				...(patch === undefined ? {} : { patch }),
 			})
 		if (slots > 1 && (forward.save === undefined || forward.load === undefined)) {
 			throw new LearnError(
@@ -214,16 +226,22 @@ export class Backbone implements BackboneInterface {
 				{ code: 'UNSUPPORTED' },
 			)
 		}
+		if (patch !== undefined && forward.section === undefined) {
+			throw new LearnError(
+				'The backbone runs over a forward seam that does not support section patches; use a forward that implements section, such as the default KernelForward.',
+				{ code: 'UNSUPPORTED' },
+			)
+		}
 		this.#context = context
 		this.#executor = executor
 		this.#forward = forward
 		this.#slots = slots
 		this.#digest = digest
 		this.#tokenizer = tokenizer
-		this.#tied = tied
 		this.#hybrid = weights.blocks.some((block) => block.mixer === 'delta')
 		this.#round = computeRoundLayout(context.architecture, weights.length)
 		this.#adapter = adapter
+		this.#patch = patch
 		this.#emitter = new Emitter<BackboneEventMap>(options)
 	}
 
@@ -253,6 +271,10 @@ export class Backbone implements BackboneInterface {
 
 	get adapter(): AdapterInterface | undefined {
 		return this.#adapter
+	}
+
+	get patch(): SectionInterface | undefined {
+		return this.#patch
 	}
 
 	/**
@@ -299,6 +321,106 @@ export class Backbone implements BackboneInterface {
 					? adapter
 					: adapter.scaled(scale)
 		return this.#track(this.#adapt(Array.from(this.#forwards), next, options?.signal))
+	}
+
+	/**
+	 * Binds or clears an immutable full-rank section patch on this backbone, serialized behind
+	 * in-flight forwards, clearing cached KV, delta, and parked slots whenever the active patch
+	 * digest changes.
+	 *
+	 * @remarks
+	 * Rejects with `DESTROYED` after `destroy`, `ABORT` when `options.signal` aborts, `BINDING`
+	 * when the patch does not fit the backbone's architecture or digest, and `UNSUPPORTED` when an
+	 * active patch is requested over a forward that leaves `section` out.
+	 *
+	 * @param patch - The section patch to bind, or undefined to clear
+	 * @param options - Optional abort signal
+	 */
+	async section(patch?: SectionInterface, options?: SectionInput): Promise<void> {
+		this.#check(options?.signal, 'The section patch switch')
+		if (patch !== undefined) {
+			checkSectionBinding(patch, this.#context.architecture, this.#digest)
+			if (this.#forward.section === undefined) {
+				throw new LearnError(
+					'The backbone runs over a forward seam that does not support section patches; use a forward that implements section, such as the default KernelForward.',
+					{ code: 'UNSUPPORTED' },
+				)
+			}
+		}
+		return this.#track(this.#section(Array.from(this.#forwards), patch, options?.signal))
+	}
+
+	/**
+	 * Evaluates teacher-forced next-token cross-entropy loss and per-position natural
+	 * log-probabilities over a sequence, excluding tokens before `options.prompt`.
+	 *
+	 * @param sequence - The token ids and optional prompt image embeddings, filling 2 to `limit` rows
+	 * @param options - Optional prompt boundary (default `1`) and abort signal
+	 * @returns The mean cross-entropy loss, scored token count, and per-position log-probabilities
+	 */
+	async score(sequence: readonly SequenceEntry[], options?: ScoreInput): Promise<ScoreResult> {
+		const signal = options?.signal
+		const entries = this.#admit(sequence, signal)
+		const total = countSequenceRows(entries)
+		const prompt = options?.prompt ?? 1
+		if (!matchesCount(prompt, 1) || prompt >= total) {
+			throw new LearnError(
+				`A score needs a positive integer prompt boundary below the sequence's ${total} rows; it received ${String(prompt)}.`,
+				{ code: 'ARGUMENT', context: { prompt, rows: total } },
+			)
+		}
+		let cursor = 0
+		for (let index = 0; index < entries.length; index += 1) {
+			const entry = entries[index]
+			if (entry === undefined) continue
+			if (typeof entry === 'number') {
+				cursor += 1
+				continue
+			}
+			const span = entry.grid.columns * entry.grid.rows
+			if (cursor + span > prompt) {
+				throw new LearnError(
+					'A score evaluates next-token targets; every entry at or after options.prompt must be a token id.',
+					{ code: 'ARGUMENT', context: { prompt, row: cursor } },
+				)
+			}
+			cursor += span
+		}
+		if (this.#forward.score === undefined) {
+			throw new LearnError(
+				'The backbone runs over a forward seam that does not support score; use a forward that implements score, such as the default KernelForward.',
+				{ code: 'UNSUPPORTED' },
+			)
+		}
+		return this.#track(this.#score(Array.from(this.#forwards), entries, prompt, signal))
+	}
+
+	/**
+	 * Computes mean-pooled prefix embeddings for every prefix `tokens[0..t]` at `options.depth` in a
+	 * single causal forward pass.
+	 *
+	 * @param tokens - The token ids, from 1 to `limit`
+	 * @param options - Optional layer depth (default `architecture.layers`) and abort signal
+	 * @returns Packed `[tokens.length, architecture.dimension]` prefix embeddings
+	 */
+	async prefixes(
+		tokens: Uint32Array | readonly number[],
+		options?: PrefixInput,
+	): Promise<Float32Array> {
+		const signal = options?.signal
+		this.#check(signal)
+		const depth = options?.depth ?? this.#context.architecture.layers
+		const list = Array.from(tokens)
+		checkForward(list, depth, this.#context.architecture, this.#context.limit)
+		if (this.#forward.prefixes === undefined) {
+			throw new LearnError(
+				'The backbone runs over a forward seam that does not support prefixes; use a forward that implements prefixes, such as the default KernelForward.',
+				{ code: 'UNSUPPORTED' },
+			)
+		}
+		return this.#track(
+			this.#prefixes(Array.from(this.#forwards), Uint32Array.from(list), list, depth, signal),
+		)
 	}
 
 	/**
@@ -496,7 +618,7 @@ export class Backbone implements BackboneInterface {
 		const token =
 			sampler === undefined
 				? (computeTopK(logits, 1)[0] ?? 0)
-				: sampler.sample(logits, Array.from(history))
+				: sampler.sample(logits, sampler instanceof Sampler ? history : Array.from(history))
 		if (matchesOutOfVocabulary(token, vocabulary)) {
 			throw new LearnError(
 				`The sampler drew ${token}, which is no id of the ${vocabulary}-token vocabulary.`,
@@ -624,17 +746,9 @@ export class Backbone implements BackboneInterface {
 		return undefined
 	}
 
-	// Refuses a projection through an untied base and a sequence the forward cannot run, and returns
-	// the caller's sequence as a copy.
+	// Refuses a sequence the forward cannot run, and returns the caller's sequence as a copy.
 	#admit(sequence: readonly SequenceEntry[], signal: AbortSignal | undefined): SequenceEntry[] {
 		this.#check(signal)
-		if (!this.#tied) {
-			const name = LLAMA_TENSORS['lm_head.weight']
-			throw new LearnError(
-				`The base stores its own output projection in ${quoteFaultText(name)}; predict reads only a base whose output projection is its embedding.`,
-				{ code: 'FORMAT', context: { name } },
-			)
-		}
 		const { architecture, limit } = this.#context
 		const entries = Array.from(sequence)
 		checkForward(entries, architecture.layers, architecture, limit)
@@ -693,6 +807,72 @@ export class Backbone implements BackboneInterface {
 			this.#key = undefined
 		}
 		this.#adapter = next
+	}
+
+	// Switches or clears the active section patch after earlier forwards settle, clearing cached KV,
+	// delta, and parked slot state whenever the patch digest changes.
+	async #section(
+		prior: ReadonlyArray<Promise<unknown>>,
+		next: SectionInterface | undefined,
+		signal: AbortSignal | undefined,
+	): Promise<void> {
+		await this.#follow(prior, signal)
+		const same = this.#patch?.digest === next?.digest
+		if (this.#forward.section !== undefined) {
+			await this.#forward.section(next === undefined ? {} : { patch: next })
+		}
+		if (!same) {
+			this.#cached = []
+			this.#state = undefined
+			this.#parked = new Map()
+			this.#key = undefined
+		}
+		this.#patch = next
+	}
+
+	// Evaluates teacher-forced cross-entropy loss and logprobs cold from position 0.
+	async #score(
+		prior: ReadonlyArray<Promise<unknown>>,
+		sequence: readonly SequenceEntry[],
+		prompt: number,
+		signal: AbortSignal | undefined,
+	): Promise<ScoreResult> {
+		await this.#follow(prior, signal)
+		this.#state = undefined
+		this.#cached = this.#hybrid
+			? []
+			: this.#cached.slice(0, computeSharedPrefix(this.#cached, sequence))
+		const run = this.#forward.score
+		if (run === undefined) {
+			throw new LearnError(
+				'The backbone runs over a forward seam that does not support score; use a forward that implements score, such as the default KernelForward.',
+				{ code: 'UNSUPPORTED' },
+			)
+		}
+		return run.call(this.#forward, { sequence, prompt, check: () => this.#check(signal) })
+	}
+
+	// Computes single-pass mean-pooled prefix embeddings cold from position 0.
+	async #prefixes(
+		prior: ReadonlyArray<Promise<unknown>>,
+		tokens: Uint32Array,
+		list: readonly number[],
+		depth: number,
+		signal: AbortSignal | undefined,
+	): Promise<Float32Array> {
+		await this.#follow(prior, signal)
+		this.#state = undefined
+		this.#cached = this.#hybrid
+			? []
+			: this.#cached.slice(0, computeSharedPrefix(this.#cached, list))
+		const run = this.#forward.prefixes
+		if (run === undefined) {
+			throw new LearnError(
+				'The backbone runs over a forward seam that does not support prefixes; use a forward that implements prefixes, such as the default KernelForward.',
+				{ code: 'UNSUPPORTED' },
+			)
+		}
+		return run.call(this.#forward, { tokens, depth, check: () => this.#check(signal) })
 	}
 
 	// Runs a state cold from position 0. On a base of attention blocks alone it keeps the cached prefix

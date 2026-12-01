@@ -1,32 +1,47 @@
 import type {
+	AddCommand,
 	AttendCommand,
 	ConvolveCommand,
+	DecayCommand,
 	ExecutorContext,
 	ExecutorInterface,
 	GateCommand,
 	MultiplyCommand,
+	NormalizeCommand,
 	RecurCommand,
+	RotateCommand,
 	ThreadContext,
 	ThreadHostInterface,
+	UnitCommand,
 	VisionAttendCommand,
 	VisionContext,
 } from '../types.js'
 import {
+	ACTIVATION_FORMATS,
 	ATTEND_TILE,
 	CONTROL_SLOTS,
+	GGUF_BLOCKS,
 	KERNEL_BAND,
 	KERNEL_PROGRAM,
 	MEMORY_ALIGNMENT,
+	QUANTIZE_PARALLEL_THRESHOLD,
 	THREAD_OPCODES,
 	THREAD_TIMEOUT,
 } from '../constants.js'
 import { LearnError } from '../errors.js'
 import {
+	buildAddArguments,
 	buildAttendArguments,
 	buildConvolveArguments,
+	buildDecayArguments,
 	buildGateArguments,
 	buildMultiplyArguments,
+	buildMultiplyTransposeArguments,
+	buildNormalizeArguments,
+	buildQuantizeArguments,
 	buildRecurArguments,
+	buildRotateArguments,
+	buildUnitArguments,
 	buildVisionAttendArguments,
 	buildVisionTileArguments,
 	checkCount,
@@ -36,6 +51,7 @@ import {
 	checkVisionCommand,
 	computeShare,
 	renderMultiplyExport,
+	renderMultiplyTransposeExport,
 	requireKernel,
 } from '../helpers.js'
 import { Kernel } from '../kernels/Kernel.js'
@@ -130,7 +146,22 @@ export class ThreadExecutor implements ExecutorInterface {
 	 */
 	multiply(command: MultiplyCommand): void {
 		const kernel = requireKernel(this.#kernel, this.#destroyed)
-		kernel.quantize(command)
+		const activation = ACTIVATION_FORMATS[command.format]
+		if (
+			kernel.context.module !== undefined &&
+			activation !== 'F32' &&
+			command.count >= QUANTIZE_PARALLEL_THRESHOLD
+		) {
+			const [input, output, columns, count] = buildQuantizeArguments(kernel.context, command)
+			this.#dispatch(
+				activation === 'Q8_0' ? THREAD_OPCODES.quantizeQ8_0Share : THREAD_OPCODES.quantizeQ8_KShare,
+				[input, output, columns],
+				count,
+				1,
+			)
+		} else {
+			kernel.quantize(command)
+		}
 		if (kernel.context.module === undefined) kernel.multiply(command, 0, command.rows)
 		else {
 			this.#dispatch(
@@ -221,6 +252,122 @@ export class ThreadExecutor implements ExecutorInterface {
 		const [, , , , , heads] = values
 		if (context.module === undefined) kernel.recur(command, 0, heads)
 		else this.#dispatch(THREAD_OPCODES.recur, values, heads, 1)
+	}
+
+	/**
+	 * Runs a transposed matrix multiply `dX += dY * W`, splitting columns across workers in whole
+	 * block units, and returns when every share is done.
+	 *
+	 * @param command - The transposed multiply to run
+	 */
+	multiplyTranspose(command: MultiplyCommand): void {
+		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		const { context } = kernel
+		const band =
+			command.format === 'F32' || command.format === 'BF16'
+				? 4
+				: GGUF_BLOCKS[command.format].elements
+		if (context.module === undefined) kernel.multiplyTranspose(command, 0, command.columns)
+		else {
+			this.#dispatch(
+				THREAD_OPCODES[renderMultiplyTransposeExport(command.format)],
+				buildMultiplyTransposeArguments(context, command),
+				command.columns,
+				band,
+			)
+		}
+	}
+
+	/**
+	 * Runs RMS normalization over rows, dispatching across workers when `rows >= 4` and running the
+	 * WASM kernel inline on the calling thread for smaller row counts.
+	 *
+	 * @param command - The normalization command
+	 */
+	normalize(command: NormalizeCommand): void {
+		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		const { context } = kernel
+		if (context.module === undefined || command.rows < 4) {
+			kernel.normalize(command, 0, command.rows)
+			return
+		}
+		this.#dispatch(
+			THREAD_OPCODES.normalize,
+			buildNormalizeArguments(context, command),
+			command.rows,
+			1,
+		)
+	}
+
+	/**
+	 * Runs rotary pair turns over heads, dispatching across workers when `count * heads >= 32`.
+	 *
+	 * @param command - The rotation command
+	 */
+	rotate(command: RotateCommand): void {
+		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		const { context } = kernel
+		const total = command.count * command.heads
+		if (context.module === undefined || total < 32) {
+			kernel.rotate(command, 0, total)
+			return
+		}
+		this.#dispatch(THREAD_OPCODES.rotate, buildRotateArguments(context, command), total, 1)
+	}
+
+	/**
+	 * Scales contiguous heads to unit L2 norm in place, dispatching across workers when
+	 * `count * rows >= 32`.
+	 *
+	 * @param command - The unit normalization command
+	 */
+	unit(command: UnitCommand): void {
+		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		const { context } = kernel
+		const total = command.count * command.rows
+		if (context.module === undefined || total < 32) {
+			kernel.unit(command, 0, total)
+			return
+		}
+		this.#dispatch(THREAD_OPCODES.unit, buildUnitArguments(context, command), total, 1)
+	}
+
+	/**
+	 * Applies sigmoid and decay over delta-block value heads, dispatching across workers when
+	 * `count * values >= 32`.
+	 *
+	 * @param command - The decay command
+	 */
+	decay(command: DecayCommand): void {
+		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		const { context } = kernel
+		const total = command.count * command.values
+		if (context.module === undefined || total < 32) {
+			kernel.decay(command, 0, total)
+			return
+		}
+		this.#dispatch(THREAD_OPCODES.decay, buildDecayArguments(context, command), total, 1)
+	}
+
+	/**
+	 * Adds a source float slice into a target float slice in place, dispatching across workers when
+	 * `length >= 4096`.
+	 *
+	 * @param command - The addition command
+	 */
+	add(command: AddCommand): void {
+		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		const { context } = kernel
+		if (context.module === undefined || command.length < 4096) {
+			kernel.add(command, 0, command.length)
+			return
+		}
+		this.#dispatch(
+			THREAD_OPCODES.add,
+			buildAddArguments(context, command),
+			command.length,
+			MEMORY_ALIGNMENT,
+		)
 	}
 
 	/** Stops every worker and destroys the host; a second call does nothing. */

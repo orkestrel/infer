@@ -5325,10 +5325,14 @@ describe('readExport', () => {
 
 describe('thread helpers', () => {
 	it('resolves the default size from the processors, and keeps an explicit one', () => {
-		expect(resolveThreadSize(undefined, 16)).toBe(15)
+		expect(resolveThreadSize(undefined, 16)).toBe(8)
+		expect(resolveThreadSize(undefined, 4)).toBe(2)
+		expect(resolveThreadSize(undefined, 3)).toBe(2)
+		expect(resolveThreadSize(undefined, 2)).toBe(1)
 		expect(resolveThreadSize(undefined, 1)).toBe(1)
 		expect(resolveThreadSize(undefined, Number.NaN)).toBe(1)
 		expect(resolveThreadSize(3, 16)).toBe(3)
+		expect(resolveThreadSize(15, 16)).toBe(15)
 		for (const size of [0, -1, 1.5, Number.NaN]) {
 			expect(captureError(() => resolveThreadSize(size, 16))).toMatchObject({ code: 'ARGUMENT' })
 		}
@@ -8312,6 +8316,19 @@ describe('emitAttendTile', () => {
 				'convolve',
 				'recur',
 				'attendTile',
+				'quantizeQ8_0Share',
+				'quantizeQ8_KShare',
+				'multiplyTranspose',
+				'multiplyTransposeBF16',
+				'multiplyTransposeQ5_0',
+				'multiplyTransposeQ8_0',
+				'multiplyTransposeQ4_K',
+				'multiplyTransposeQ6_K',
+				'normalize',
+				'rotate',
+				'unit',
+				'decay',
+				'add',
 			],
 			[
 				'multiply',
@@ -8327,6 +8344,19 @@ describe('emitAttendTile', () => {
 				'convolve',
 				'recur',
 				'attendTile',
+				'quantizeQ8_0Share',
+				'quantizeQ8_KShare',
+				'multiplyTranspose',
+				'multiplyTransposeBF16',
+				'multiplyTransposeQ5_0',
+				'multiplyTransposeQ8_0',
+				'multiplyTransposeQ4_K',
+				'multiplyTransposeQ6_K',
+				'normalize',
+				'rotate',
+				'unit',
+				'decay',
+				'add',
 				'exponentiate',
 			],
 		])

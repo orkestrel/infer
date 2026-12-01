@@ -1,11 +1,16 @@
 import type {
+	AddCommand,
 	AttendCommand,
 	ConvolveCommand,
+	DecayCommand,
 	ExecutorContext,
 	ExecutorInterface,
 	GateCommand,
 	MultiplyCommand,
+	NormalizeCommand,
 	RecurCommand,
+	RotateCommand,
+	UnitCommand,
 	VisionAttendCommand,
 	VisionContext,
 } from '../types.js'
@@ -121,6 +126,60 @@ export class SerialExecutor implements ExecutorInterface {
 		const { context } = kernel
 		checkVisionCommand(context, 'recur')
 		kernel.recur(command, 0, context.architecture.delta?.values ?? 0)
+	}
+
+	/**
+	 * Runs a transposed matrix multiply `dX += dY * W` over every column on the calling thread.
+	 *
+	 * @param command - The transposed multiply to run
+	 */
+	multiplyTranspose(command: MultiplyCommand): void {
+		requireKernel(this.#kernel, this.#destroyed).multiplyTranspose(command, 0, command.columns)
+	}
+
+	/**
+	 * Runs RMS normalization over every row on the calling thread.
+	 *
+	 * @param command - The normalization command
+	 */
+	normalize(command: NormalizeCommand): void {
+		requireKernel(this.#kernel, this.#destroyed).normalize(command, 0, command.rows)
+	}
+
+	/**
+	 * Runs rotary pair turns over every head on the calling thread.
+	 *
+	 * @param command - The rotation command
+	 */
+	rotate(command: RotateCommand): void {
+		requireKernel(this.#kernel, this.#destroyed).rotate(command, 0, command.count * command.heads)
+	}
+
+	/**
+	 * Scales contiguous heads to unit L2 norm on the calling thread.
+	 *
+	 * @param command - The unit normalization command
+	 */
+	unit(command: UnitCommand): void {
+		requireKernel(this.#kernel, this.#destroyed).unit(command, 0, command.count * command.rows)
+	}
+
+	/**
+	 * Applies sigmoid and decay over every delta-block value head on the calling thread.
+	 *
+	 * @param command - The decay command
+	 */
+	decay(command: DecayCommand): void {
+		requireKernel(this.#kernel, this.#destroyed).decay(command, 0, command.count * command.values)
+	}
+
+	/**
+	 * Adds a source float slice into a target float slice in place on the calling thread.
+	 *
+	 * @param command - The addition command
+	 */
+	add(command: AddCommand): void {
+		requireKernel(this.#kernel, this.#destroyed).add(command, 0, command.length)
 	}
 
 	/** Releases the kernel; a second call does nothing. */

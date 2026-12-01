@@ -27,6 +27,7 @@ import { checkAdapterOptions, renderNumber } from '../helpers.js'
  * ```
  */
 export class Adapter implements AdapterInterface {
+	static readonly #trusted = new WeakSet<AdapterOptions>()
 	readonly #digest: Digest
 	readonly #family: ArchitectureFamily
 	readonly #alpha: number
@@ -41,14 +42,19 @@ export class Adapter implements AdapterInterface {
 	 * low-rank pairs
 	 */
 	constructor(options: AdapterOptions) {
-		checkAdapterOptions(options)
+		const trusted = Adapter.#trusted.delete(options)
+		if (!trusted) {
+			checkAdapterOptions(options)
+		}
 		const scale = options.scale ?? 1
 		this.#digest = options.digest
 		this.#family = options.family
 		this.#alpha = options.alpha
 		this.#base = options.base
 		this.#scale = scale === 0 ? 0 : scale
-		this.#pairs = Object.freeze(options.pairs.map((pair) => Object.freeze({ ...pair })))
+		this.#pairs = trusted
+			? options.pairs
+			: Object.freeze(options.pairs.map((pair) => Object.freeze({ ...pair })))
 	}
 
 	get digest(): Digest {
@@ -98,13 +104,15 @@ export class Adapter implements AdapterInterface {
 				context: { scale },
 			})
 		}
-		return new Adapter({
+		const view: AdapterOptions = {
 			digest: this.#digest,
 			family: this.#family,
 			alpha: this.#alpha,
 			pairs: this.#pairs,
 			scale: scale === 0 ? 0 : scale,
 			...(this.#base === undefined ? {} : { base: this.#base }),
-		})
+		}
+		Adapter.#trusted.add(view)
+		return new Adapter(view)
 	}
 }

@@ -8,17 +8,20 @@ import type {
 	MixerInterface,
 	MixerOptions,
 	RotaryPosition,
+	SectionInterface,
 	WeightLayout,
 } from '../types.js'
 import { ARCHITECTURE_FAMILIES } from '../constants.js'
 import { LearnError } from '../errors.js'
 import {
 	applyLayerAdapters,
+	applySectionMatrix,
 	buildRunCommands,
 	computeMemoryLayout,
 	computeProjection,
 	computeRotaryAxes,
 	computeRotaryTable,
+	computeRowScale,
 	computeSigmoid,
 	writeNormedRows,
 } from '../helpers.js'
@@ -101,36 +104,105 @@ export class AttentionMixer implements MixerInterface {
 		positions?: readonly RotaryPosition[],
 		_keep?: boolean,
 		adapter?: AdapterInterface,
+		patch?: SectionInterface,
 	): void {
 		const [block, cache] = this.#read(layer)
 		this.#check(count, positions)
 		const { architecture, strict } = this.#context
-		const { family, dimension, queries, groups, head, epsilon } = architecture
-		const { gated, normed } = ARCHITECTURE_FAMILIES[family]
+		const { family, dimension, queries, groups, head, rotary, epsilon } = architecture
+		const { gated, interleaved, normed } = ARCHITECTURE_FAMILIES[family]
 		const projection = computeProjection(architecture)
 		const width = queries * head
 		const span = groups * head
 		const keyed = (gated ? 2 : 1) * width
 		const { activations, projected, attended, residual, gates } = this.#layout
 		const view = this.#view
-		writeNormedRows(
-			view,
-			block.attention / 4,
-			activations + residual,
-			activations + this.#layout.normed,
-			count,
-			dimension,
-			epsilon,
-		)
-		for (const command of buildRunCommands(
-			block.projection,
-			dimension,
-			this.#layout.normed,
-			projected,
-			projection,
-			count,
-		)) {
-			this.#executor.multiply(command)
+		const attnNormPatch = patch?.entry('attn_norm', layer)
+		if (attnNormPatch !== undefined) {
+			this.#normalizeOverride(
+				attnNormPatch.values,
+				activations + residual,
+				activations + this.#layout.normed,
+				count,
+				dimension,
+				epsilon,
+			)
+		} else if (this.#executor.normalize !== undefined) {
+			this.#executor.normalize({
+				gain: block.attention,
+				source: activations + residual,
+				target: activations + this.#layout.normed,
+				rows: count,
+				width: dimension,
+				epsilon,
+			})
+		} else {
+			writeNormedRows(
+				view,
+				block.attention / 4,
+				activations + residual,
+				activations + this.#layout.normed,
+				count,
+				dimension,
+				epsilon,
+			)
+		}
+		const qPatch = patch?.entry('attn_q', layer)
+		const kPatch = patch?.entry('attn_k', layer)
+		const vPatch = patch?.entry('attn_v', layer)
+		if (qPatch === undefined || kPatch === undefined || vPatch === undefined) {
+			for (const command of buildRunCommands(
+				block.projection,
+				dimension,
+				this.#layout.normed,
+				projected,
+				projection,
+				count,
+			)) {
+				this.#executor.multiply(command)
+			}
+		}
+		if (qPatch !== undefined) {
+			applySectionMatrix(
+				view,
+				qPatch.values,
+				0,
+				qPatch.rows,
+				dimension,
+				activations + this.#layout.normed,
+				activations + projected,
+				projection,
+				count,
+				strict,
+			)
+		}
+		if (kPatch !== undefined) {
+			applySectionMatrix(
+				view,
+				kPatch.values,
+				0,
+				kPatch.rows,
+				dimension,
+				activations + this.#layout.normed,
+				activations + projected + keyed,
+				projection,
+				count,
+				strict,
+			)
+		}
+		if (vPatch !== undefined) {
+			applySectionMatrix(
+				view,
+				vPatch.values,
+				0,
+				vPatch.rows,
+				dimension,
+				activations + this.#layout.normed,
+				activations + projected + keyed + span,
+				projection,
+				count,
+				strict,
+			)
 		}
 		applyLayerAdapters(
 			view,
@@ -149,17 +221,108 @@ export class AttentionMixer implements MixerInterface {
 			count,
 			strict,
 		)
+		const qNormPatch = patch?.entry('attn_q_norm', layer)
+		const kNormPatch = patch?.entry('attn_k_norm', layer)
+		const half = rotary / 2
+		const canRotateWasm =
+			this.#executor.rotate !== undefined &&
+			this.#layout.quantized + 8 * count * rotary <= this.#layout.weights
 		for (let token = 0; token < count; token += 1) {
-			const slot = past + token
-			const position = positions?.[token] ?? [slot, slot, slot]
 			const row = activations + projected + token * projection
 			if (gated) this.#gate(row, activations + gates + token * width, strict)
 			if (normed) {
-				writeNormedRows(view, (block.query ?? 0) / 4, row, row, queries, head, epsilon)
-				writeNormedRows(view, (block.key ?? 0) / 4, row + keyed, row + keyed, groups, head, epsilon)
+				if (qNormPatch !== undefined) {
+					this.#normalizeOverride(qNormPatch.values, row, row, queries, head, epsilon)
+				} else if (this.#executor.normalize !== undefined) {
+					this.#executor.normalize({
+						gain: block.query ?? 0,
+						source: row,
+						target: row,
+						rows: queries,
+						width: head,
+						epsilon,
+					})
+				} else {
+					writeNormedRows(view, (block.query ?? 0) / 4, row, row, queries, head, epsilon)
+				}
+				if (kNormPatch !== undefined) {
+					this.#normalizeOverride(
+						kNormPatch.values,
+						row + keyed,
+						row + keyed,
+						groups,
+						head,
+						epsilon,
+					)
+				} else if (this.#executor.normalize !== undefined) {
+					this.#executor.normalize({
+						gain: block.key ?? 0,
+						source: row + keyed,
+						target: row + keyed,
+						rows: groups,
+						width: head,
+						epsilon,
+					})
+				} else {
+					writeNormedRows(
+						view,
+						(block.key ?? 0) / 4,
+						row + keyed,
+						row + keyed,
+						groups,
+						head,
+						epsilon,
+					)
+				}
 			}
-			this.#rotate(row, queries, position)
-			this.#rotate(row + keyed, groups, position)
+			if (!canRotateWasm) {
+				const slot = past + token
+				const position = positions?.[token] ?? [slot, slot, slot]
+				this.#rotate(row, queries, position)
+				this.#rotate(row + keyed, groups, position)
+			}
+		}
+		if (canRotateWasm) {
+			const table = new Float64Array(
+				this.#context.memory.buffer,
+				this.#layout.quantized,
+				count * rotary,
+			)
+			for (let token = 0; token < count; token += 1) {
+				const slot = past + token
+				const position = positions?.[token] ?? [slot, slot, slot]
+				const dstBase = token * rotary
+				for (let pair = 0; pair < half; pair += 1) {
+					const value = position[this.#axes[pair] ?? 3] ?? 0
+					const angle = 2 * (value * half + pair)
+					table[dstBase + 2 * pair] = this.#rotary[angle] ?? 1
+					table[dstBase + 2 * pair + 1] = this.#rotary[angle + 1] ?? 0
+				}
+			}
+			this.#executor.rotate?.({
+				base: activations + projected,
+				stride: projection,
+				heads: queries,
+				head,
+				pairs: half,
+				interleaved,
+				table: this.#layout.quantized,
+				count,
+			})
+			this.#executor.rotate?.({
+				base: activations + projected + keyed,
+				stride: projection,
+				heads: groups,
+				head,
+				pairs: half,
+				interleaved,
+				table: this.#layout.quantized,
+				count,
+			})
+		}
+		for (let token = 0; token < count; token += 1) {
+			const slot = past + token
+			const row = activations + projected + token * projection
 			view.copyWithin(cache.keys + slot * span, row + keyed, row + keyed + span)
 			view.copyWithin(cache.values + slot * span, row + keyed + span, row + keyed + 2 * span)
 		}
@@ -171,15 +334,31 @@ export class AttentionMixer implements MixerInterface {
 				view[output + index] = (view[output + index] ?? 0) * (view[scales + index] ?? 0)
 			}
 		}
-		for (const command of buildRunCommands(
-			[block.output],
-			width,
-			attended,
-			this.#layout.normed,
-			dimension,
-			count,
-		)) {
-			this.#executor.multiply(command)
+		const outPatch = patch?.entry('attn_output', layer)
+		if (outPatch !== undefined) {
+			applySectionMatrix(
+				view,
+				outPatch.values,
+				0,
+				outPatch.rows,
+				width,
+				activations + attended,
+				activations + this.#layout.normed,
+				dimension,
+				count,
+				strict,
+			)
+		} else {
+			for (const command of buildRunCommands(
+				[block.output],
+				width,
+				attended,
+				this.#layout.normed,
+				dimension,
+				count,
+			)) {
+				this.#executor.multiply(command)
+			}
 		}
 		applyLayerAdapters(
 			view,
@@ -257,6 +436,26 @@ export class AttentionMixer implements MixerInterface {
 		}
 		for (let index = 1; index < queries; index += 1) {
 			view.copyWithin(row + index * head, row + 2 * index * head, row + 2 * index * head + head)
+		}
+	}
+
+	// RMS-normalizes `rows` contiguous slices of `width` elements using an out-of-band `Float32Array` gain override.
+	#normalizeOverride(
+		gain: Float32Array,
+		source: number,
+		target: number,
+		rows: number,
+		width: number,
+		epsilon: number,
+	): void {
+		const view = this.#view
+		for (let row = 0; row < rows; row += 1) {
+			const src = source + row * width
+			const dst = target + row * width
+			const scale = computeRowScale(view, src, width, epsilon)
+			for (let lane = 0; lane < width; lane += 1) {
+				view[dst + lane] = (gain[lane] ?? 0) * (view[src + lane] ?? 0) * scale
+			}
 		}
 	}
 

@@ -18,33 +18,41 @@ import type {
 	MixerInterface,
 	PredictCommand,
 	PrefillResult,
+	PrefixesCommand,
 	RestoreCommand,
 	RoundCommand,
 	RoundLayout,
 	RoundResult,
 	SaveCommand,
+	ScoreCommand,
+	ScoreResult,
+	SectionCommand,
+	SectionInterface,
 	SequenceEntry,
 	ShiftCommand,
 	WeightLayout,
 } from '../types.js'
 import { isFiniteNumber } from '@orkestrel/contract'
-import { ARCHITECTURE_FAMILIES } from '../constants.js'
+import { ARCHITECTURE_FAMILIES, GGUF_BLOCKS, VOCABULARY_STRIP } from '../constants.js'
 import { LearnError } from '../errors.js'
 import {
 	applyLayerAdapters,
+	applySectionMatrix,
 	buildRunCommands,
 	checkAdapterBinding,
 	checkCount,
 	checkDestroyed,
+	checkSectionBinding,
 	computeMemoryLayout,
 	computeRotaryAxes,
-	computeRotaryPositions,
+	computeRotarySlice,
 	computeRotaryTable,
 	computeRoundLayout,
 	computeRowPasses,
 	computeRowScale,
 	copyDeltaState,
 	countSequenceRows,
+	exponentiate,
 	renderNumber,
 	restoreDeltaState,
 	writeNormedRows,
@@ -129,6 +137,7 @@ export class KernelForward implements ForwardInterface {
 	readonly #axes: readonly number[]
 	readonly #copies: DeltaState | undefined
 	#adapter: AdapterInterface | undefined
+	#patch: SectionInterface | undefined
 	#destroyed = false
 
 	/**
@@ -136,15 +145,16 @@ export class KernelForward implements ForwardInterface {
 	 *
 	 * @remarks
 	 * Thrown with the `ARGUMENT` code for a `chunk` that is no positive integer or an adapter with a
-	 * non-finite scale, and with the `BINDING` code when an initial adapter does not fit the
-	 * architecture.
+	 * non-finite scale, and with the `BINDING` code when an initial adapter or section patch does not
+	 * fit the architecture.
 	 *
 	 * @param options - The context the executor started on, where the base's weights sit in its
-	 * memory, the started executor, which the backbone owns, optional initial LoRA adapter, and the
-	 * most rows one pass runs. Default chunk: none, so each forward runs its rows in one pass
+	 * memory, the started executor, which the backbone owns, optional initial LoRA adapter, optional
+	 * initial full-rank section patch, and the most rows one pass runs. Default chunk: none, so each
+	 * forward runs its rows in one pass
 	 */
 	constructor(options: KernelForwardOptions) {
-		const { context, weights, executor, chunk, adapter } = options
+		const { context, weights, executor, chunk, adapter, patch } = options
 		if (chunk !== undefined) checkCount(chunk, 'A forward', 'chunk')
 		if (adapter !== undefined) {
 			if (!isFiniteNumber(adapter.scale)) {
@@ -155,11 +165,15 @@ export class KernelForward implements ForwardInterface {
 			}
 			checkAdapterBinding(adapter, context.architecture)
 		}
+		if (patch !== undefined) {
+			checkSectionBinding(patch, context.architecture)
+		}
 		this.#context = context
 		this.#executor = executor
 		this.#weights = weights
 		this.#chunk = chunk
 		this.#adapter = adapter
+		this.#patch = patch
 		this.#rotary = computeRotaryTable(context.architecture, context.limit)
 		this.#axes = computeRotaryAxes(context.architecture)
 		this.#layout = computeMemoryLayout(context.architecture, context.limit)
@@ -406,6 +420,187 @@ export class KernelForward implements ForwardInterface {
 			scale === command.adapter.scale ? command.adapter : command.adapter.scaled(scale)
 	}
 
+	/**
+	 * Binds or clears an immutable full-rank section patch on this forward without mutating base
+	 * weights.
+	 *
+	 * @param command - The section patch to bind, or undefined to clear
+	 */
+	async section(command: SectionCommand): Promise<void> {
+		checkDestroyed(this.#destroyed, 'The forward')
+		if (command.patch !== undefined) {
+			checkSectionBinding(command.patch, this.#context.architecture)
+		}
+		this.#patch = command.patch
+	}
+
+	/**
+	 * Evaluates teacher-forced next-token cross-entropy loss and per-position log-probabilities over
+	 * a sequence using vocabulary strip-mining (`VOCABULARY_STRIP`) without exceeding `layout.logits`.
+	 *
+	 * @param command - The sequence, prompt boundary, and stop check
+	 * @returns Mean cross-entropy loss, scored token count, and per-position log-probabilities
+	 */
+	async score(command: ScoreCommand): Promise<ScoreResult> {
+		checkDestroyed(this.#destroyed, 'The forward')
+		const { sequence, prompt, check } = command
+		const { dimension, vocabulary, layers } = this.#context.architecture
+		const { activations, normed, logits } = this.#layout
+		const strict = this.#context.strict
+		const totalRows = countSequenceRows(sequence)
+		const count = totalRows - prompt
+		const targets = new Uint32Array(count)
+		let cursor = 0
+		for (let idx = 0; idx < sequence.length; idx += 1) {
+			const entry = sequence[idx]
+			if (entry === undefined) continue
+			if (typeof entry === 'number') {
+				if (cursor >= prompt) targets[cursor - prompt] = entry
+				cursor += 1
+			} else {
+				cursor += entry.grid.columns * entry.grid.rows
+			}
+		}
+		const logprobs = new Float32Array(count)
+		const lossSum = new Float64Array(1)
+		const readoutPatch =
+			this.#patch?.entry('output') ??
+			(this.#weights.output === undefined ? this.#patch?.entry('token_embd') : undefined)
+		const readout = this.#weights.output ?? this.#weights.embedding
+		const { elements: blockElements, bytes: blockBytes } = GGUF_BLOCKS[readout.format]
+		const rowBytes = (dimension / blockElements) * blockBytes
+		const stripWidth = Math.min(VOCABULARY_STRIP, vocabulary)
+		const batchSize = Math.max(1, Math.floor(vocabulary / stripWidth))
+		const view = this.#view
+		const passes = computeRowPasses(0, totalRows, this.#chunk ?? 64)
+		for (const [start, end] of passes) {
+			if (start > 0) {
+				await yieldTurn()
+				check()
+			}
+			await this.#pass(sequence, start, end, layers, check, false)
+			const hitStart = Math.max(start, prompt - 1)
+			const hitEnd = Math.min(end, totalRows - 1)
+			if (hitEnd <= hitStart) continue
+			const hitCount = hitEnd - hitStart
+			this.#normalize(
+				this.#weights.norm,
+				hitStart - start,
+				hitCount,
+				this.#patch?.entry('output_norm')?.values,
+			)
+			for (let batch = 0; batch < hitCount; batch += batchSize) {
+				const bCount = Math.min(batchSize, hitCount - batch)
+				const maxVal = new Float64Array(bCount).fill(Number.NEGATIVE_INFINITY)
+				const sumExp = new Float64Array(bCount)
+				const targetLogit = new Float64Array(bCount)
+				for (let v0 = 0; v0 < vocabulary; v0 += stripWidth) {
+					const vRows = Math.min(stripWidth, vocabulary - v0)
+					if (readoutPatch !== undefined) {
+						applySectionMatrix(
+							view,
+							readoutPatch.values,
+							v0,
+							vRows,
+							dimension,
+							activations + normed + batch * dimension,
+							activations + logits,
+							vRows,
+							bCount,
+							strict,
+						)
+					} else {
+						this.#executor.multiply({
+							weight: readout.offset + v0 * rowBytes,
+							format: readout.format,
+							rows: vRows,
+							columns: dimension,
+							input: normed + batch * dimension,
+							output: logits,
+							stride: vRows,
+							count: bCount,
+						})
+					}
+					for (let r = 0; r < bCount; r += 1) {
+						const rowOff = activations + logits + r * vRows
+						const targetId = targets[hitStart + batch + r - (prompt - 1)] ?? 0
+						if (targetId >= v0 && targetId < v0 + vRows) {
+							targetLogit[r] = view[rowOff + (targetId - v0)] ?? 0
+						}
+						let stripMax = Number.NEGATIVE_INFINITY
+						for (let c = 0; c < vRows; c += 1) {
+							const val = view[rowOff + c] ?? 0
+							if (val > stripMax) stripMax = val
+						}
+						const prevMax = maxVal[r] ?? Number.NEGATIVE_INFINITY
+						const newMax = stripMax > prevMax ? stripMax : prevMax
+						const prevSum = sumExp[r] ?? 0
+						const rescaled =
+							prevSum > 0 && newMax > prevMax
+								? prevSum * (strict ? exponentiate(prevMax - newMax) : Math.exp(prevMax - newMax))
+								: prevSum
+						let sum = rescaled
+						for (let c = 0; c < vRows; c += 1) {
+							const diff = (view[rowOff + c] ?? 0) - newMax
+							sum += strict ? exponentiate(diff) : Math.exp(diff)
+						}
+						maxVal[r] = newMax
+						sumExp[r] = sum
+					}
+				}
+				for (let r = 0; r < bCount; r += 1) {
+					const pos = hitStart + batch + r - (prompt - 1)
+					const lp = (targetLogit[r] ?? 0) - ((maxVal[r] ?? 0) + Math.log(sumExp[r] ?? 1))
+					logprobs[pos] = Math.fround(lp)
+					lossSum[0] = (lossSum[0] ?? 0) - lp
+				}
+			}
+		}
+		return { loss: (lossSum[0] ?? 0) / count, count, logprobs }
+	}
+
+	/**
+	 * Computes mean-pooled prefix embeddings for every prefix `tokens[0..t]` at `depth` in a single
+	 * causal forward pass using `Float64` running sums.
+	 *
+	 * @param command - The token ids, depth, and stop check
+	 * @returns Packed `[tokens.length, architecture.dimension]` prefix embeddings
+	 */
+	async prefixes(command: PrefixesCommand): Promise<Float32Array<ArrayBuffer>> {
+		checkDestroyed(this.#destroyed, 'The forward')
+		const { tokens, depth, check } = command
+		const { dimension } = this.#context.architecture
+		const { activations, normed } = this.#layout
+		const length = tokens.length
+		const list = Array.from(tokens)
+		const out = new Float32Array(length * dimension)
+		const running = new Float64Array(dimension)
+		const gainOverride = this.#patch?.entry('output_norm')?.values
+		const view = this.#view
+		const passes = computeRowPasses(0, length, this.#chunk ?? 64)
+		for (const [start, end] of passes) {
+			if (start > 0) {
+				await yieldTurn()
+				check()
+			}
+			await this.#pass(list, start, end, depth, check, false)
+			const passCount = end - start
+			this.#normalize(this.#weights.norm, 0, passCount, gainOverride)
+			for (let r = 0; r < passCount; r += 1) {
+				const t = start + r
+				const divisor = t + 1
+				const srcOff = activations + normed + r * dimension
+				const dstOff = t * dimension
+				for (let lane = 0; lane < dimension; lane += 1) {
+					const next = (running[lane] ?? 0) + (view[srcOff + lane] ?? 0)
+					running[lane] = next
+					out[dstOff + lane] = next / divisor
+				}
+			}
+		}
+		return out
+	}
+
 	/** Marks the forward destroyed, so every later command rejects; a second call does nothing. */
 	async destroy(): Promise<void> {
 		this.#destroyed = true
@@ -472,7 +667,7 @@ export class KernelForward implements ForwardInterface {
 	#states(count: number): readonly Float32Array[] {
 		const { dimension } = this.#context.architecture
 		const normed = this.#layout.activations + this.#layout.normed
-		this.#normalize(this.#weights.norm, 0, count)
+		this.#normalize(this.#weights.norm, 0, count, this.#patch?.entry('output_norm')?.values)
 		return Array.from({ length: count }, (_, row) =>
 			this.#view.slice(normed + row * dimension, normed + (row + 1) * dimension),
 		)
@@ -522,8 +717,9 @@ export class KernelForward implements ForwardInterface {
 			from,
 			to,
 			residual,
+			this.#patch?.entry('token_embd')?.values,
 		)
-		const positions = computeRotaryPositions(sequence).slice(from, to)
+		const positions = computeRotarySlice(sequence, from, to)
 		for (const [layer, block] of this.#weights.blocks.slice(0, depth).entries()) {
 			if (layer > 0) {
 				await yieldTurn()
@@ -537,7 +733,7 @@ export class KernelForward implements ForwardInterface {
 				})
 			}
 			if (from === 0) mixer.clear(layer)
-			mixer.mix(layer, count, from, positions, keep, this.#adapter)
+			mixer.mix(layer, count, from, positions, keep, this.#adapter, this.#patch)
 			this.#add(count)
 			this.#feed(layer, block, count)
 		}
@@ -547,16 +743,51 @@ export class KernelForward implements ForwardInterface {
 	#feed(layer: number, block: BlockLayout, count: number): void {
 		const { dimension, width } = this.#context.architecture
 		const { activations, normed, gated, product } = this.#layout
-		this.#normalize(block.feedforward, 0, count)
-		for (const command of buildRunCommands(
-			block.gate,
-			dimension,
-			normed,
-			gated,
-			2 * width,
-			count,
-		)) {
-			this.#executor.multiply(command)
+		const strict = this.#context.strict
+		const ffnNormPatch =
+			this.#patch?.entry('ffn_norm', layer) ?? this.#patch?.entry('post_attention_norm', layer)
+		this.#normalize(block.feedforward, 0, count, ffnNormPatch?.values)
+		const gatePatch = this.#patch?.entry('ffn_gate', layer)
+		const upPatch = this.#patch?.entry('ffn_up', layer)
+		if (gatePatch === undefined || upPatch === undefined) {
+			for (const command of buildRunCommands(
+				block.gate,
+				dimension,
+				normed,
+				gated,
+				2 * width,
+				count,
+			)) {
+				this.#executor.multiply(command)
+			}
+		}
+		if (gatePatch !== undefined) {
+			applySectionMatrix(
+				this.#view,
+				gatePatch.values,
+				0,
+				gatePatch.rows,
+				dimension,
+				activations + normed,
+				activations + gated,
+				2 * width,
+				count,
+				strict,
+			)
+		}
+		if (upPatch !== undefined) {
+			applySectionMatrix(
+				this.#view,
+				upPatch.values,
+				0,
+				upPatch.rows,
+				dimension,
+				activations + normed,
+				activations + gated + width,
+				2 * width,
+				count,
+				strict,
+			)
 		}
 		applyLayerAdapters(
 			this.#view,
@@ -567,18 +798,34 @@ export class KernelForward implements ForwardInterface {
 				['ffn_up', activations + normed, activations + gated + width, 2 * width],
 			],
 			count,
-			this.#context.strict,
+			strict,
 		)
 		this.#executor.gate({ input: gated, output: product, width, count })
-		for (const command of buildRunCommands(
-			[block.down],
-			width,
-			product,
-			normed,
-			dimension,
-			count,
-		)) {
-			this.#executor.multiply(command)
+		const downPatch = this.#patch?.entry('ffn_down', layer)
+		if (downPatch !== undefined) {
+			applySectionMatrix(
+				this.#view,
+				downPatch.values,
+				0,
+				downPatch.rows,
+				width,
+				activations + product,
+				activations + normed,
+				dimension,
+				count,
+				strict,
+			)
+		} else {
+			for (const command of buildRunCommands(
+				[block.down],
+				width,
+				product,
+				normed,
+				dimension,
+				count,
+			)) {
+				this.#executor.multiply(command)
+			}
 		}
 		applyLayerAdapters(
 			this.#view,
@@ -586,33 +833,47 @@ export class KernelForward implements ForwardInterface {
 			layer,
 			[['ffn_down', activations + product, activations + normed, dimension]],
 			count,
-			this.#context.strict,
+			strict,
 		)
 		this.#add(count)
 	}
 
 	// Writes `count` residual rows from row `first`, RMS-normalized and scaled by the gain at a byte
-	// offset, into the normed rows from row 0.
-	#normalize(gain: number, first: number, count: number): void {
+	// offset (or an out-of-band gain override), into the normed rows from row 0.
+	#normalize(gain: number, first: number, count: number, override?: Float32Array): void {
 		const { dimension, epsilon } = this.#context.architecture
 		const { activations, residual, normed } = this.#layout
-		writeNormedRows(
-			this.#view,
-			gain / 4,
-			activations + residual + first * dimension,
-			activations + normed,
-			count,
-			dimension,
-			epsilon,
-		)
+		const source = activations + residual + first * dimension
+		const target = activations + normed
+		if (override !== undefined) {
+			const view = this.#view
+			for (let row = 0; row < count; row += 1) {
+				const src = source + row * dimension
+				const dst = target + row * dimension
+				const scale = computeRowScale(view, src, dimension, epsilon)
+				for (let lane = 0; lane < dimension; lane += 1) {
+					view[dst + lane] = (override[lane] ?? 0) * (view[src + lane] ?? 0) * scale
+				}
+			}
+			return
+		}
+		if (this.#executor.normalize !== undefined) {
+			this.#executor.normalize({ gain, source, target, rows: count, width: dimension, epsilon })
+			return
+		}
+		writeNormedRows(this.#view, gain / 4, source, target, count, dimension, epsilon)
 	}
 
 	// Adds each token's normed row, which holds a projection's output, into its residual row.
 	#add(count: number): void {
 		const length = count * this.#context.architecture.dimension
-		const view = this.#view
 		const residual = this.#layout.activations + this.#layout.residual
 		const normed = this.#layout.activations + this.#layout.normed
+		if (this.#executor.add !== undefined) {
+			this.#executor.add({ base: residual, source: normed, length })
+			return
+		}
+		const view = this.#view
 		for (let index = 0; index < length; index += 1) {
 			view[residual + index] = (view[residual + index] ?? 0) + (view[normed + index] ?? 0)
 		}
@@ -623,17 +884,17 @@ export class KernelForward implements ForwardInterface {
 		const { dimension, epsilon } = this.#context.architecture
 		const view = this.#view
 		const source = this.#layout.activations + this.#layout.residual
+		const override = this.#patch?.entry('output_norm')?.values
 		const gain = this.#weights.norm / 4
 		const scales = Array.from({ length: count }, (_, token) =>
 			computeRowScale(view, source + token * dimension, dimension, epsilon),
 		)
 		return Float32Array.from({ length: dimension }, (_, lane) => {
+			const weight = override === undefined ? (view[gain + lane] ?? 0) : (override[lane] ?? 0)
 			let sum = 0
 			for (let token = 0; token < count; token += 1) {
 				sum += Math.fround(
-					(view[gain + lane] ?? 0) *
-						(view[source + token * dimension + lane] ?? 0) *
-						(scales[token] ?? 0),
+					weight * (view[source + token * dimension + lane] ?? 0) * (scales[token] ?? 0),
 				)
 			}
 			return sum / count
@@ -641,43 +902,75 @@ export class KernelForward implements ForwardInterface {
 	}
 
 	// Final-normalizes the last of `count` residual rows into the first normed row, multiplies it by
-	// the tied embedding into the logits row, and returns a copy of that row.
+	// the output projection (untied `output.weight` or tied `token_embd.weight`, respecting any active
+	// section patch) into the logits row, and returns a copy of that row.
 	#project(count: number): Float32Array<ArrayBuffer> {
 		const { dimension, vocabulary } = this.#context.architecture
 		const { activations, normed, logits } = this.#layout
-		this.#normalize(this.#weights.norm, count - 1, 1)
-		for (const command of buildRunCommands(
-			[this.#weights.embedding],
-			dimension,
-			normed,
-			logits,
-			vocabulary,
-			1,
-		)) {
-			this.#executor.multiply(command)
+		this.#normalize(this.#weights.norm, count - 1, 1, this.#patch?.entry('output_norm')?.values)
+		const readoutPatch =
+			this.#patch?.entry('output') ??
+			(this.#weights.output === undefined ? this.#patch?.entry('token_embd') : undefined)
+		if (readoutPatch !== undefined) {
+			applySectionMatrix(
+				this.#view,
+				readoutPatch.values,
+				0,
+				vocabulary,
+				dimension,
+				activations + normed,
+				activations + logits,
+				vocabulary,
+				1,
+				this.#context.strict,
+			)
+		} else {
+			const readout = this.#weights.output ?? this.#weights.embedding
+			for (const command of buildRunCommands([readout], dimension, normed, logits, vocabulary, 1)) {
+				this.#executor.multiply(command)
+			}
 		}
 		return this.#view.slice(activations + logits, activations + logits + vocabulary)
 	}
 
 	// Final-normalizes the first `count` residual rows into the round's state rows, multiplies them by
-	// the tied embedding into the round's logits rows, and returns a copy of each row.
+	// the output projection into the round's logits rows, and returns a copy of each row.
 	#gather(count: number): ForwardResult {
 		const { dimension, vocabulary } = this.#context.architecture
 		const { activations, normed } = this.#layout
 		const states = this.#round.states / 4
 		const logits = this.#round.logits / 4
 		const view = this.#view
-		this.#normalize(this.#weights.norm, 0, count)
+		this.#normalize(this.#weights.norm, 0, count, this.#patch?.entry('output_norm')?.values)
 		view.copyWithin(states, activations + normed, activations + normed + count * dimension)
-		for (const command of buildRunCommands(
-			[this.#weights.embedding],
-			dimension,
-			normed,
-			logits - activations,
-			vocabulary,
-			count,
-		)) {
-			this.#executor.multiply(command)
+		const readoutPatch =
+			this.#patch?.entry('output') ??
+			(this.#weights.output === undefined ? this.#patch?.entry('token_embd') : undefined)
+		if (readoutPatch !== undefined) {
+			applySectionMatrix(
+				view,
+				readoutPatch.values,
+				0,
+				vocabulary,
+				dimension,
+				activations + normed,
+				logits,
+				vocabulary,
+				count,
+				this.#context.strict,
+			)
+		} else {
+			const readout = this.#weights.output ?? this.#weights.embedding
+			for (const command of buildRunCommands(
+				[readout],
+				dimension,
+				normed,
+				logits - activations,
+				vocabulary,
+				count,
+			)) {
+				this.#executor.multiply(command)
+			}
 		}
 		return {
 			states: Array.from({ length: count }, (_, row) =>

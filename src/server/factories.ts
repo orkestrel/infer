@@ -10,6 +10,7 @@ import { isFiniteNumber } from '@orkestrel/contract'
 import {
 	buildSourceError,
 	checkAdapterBinding,
+	checkSectionBinding,
 	checkSignal,
 	checkSourcePiece,
 	checkThreadReply,
@@ -28,7 +29,7 @@ import { FORWARD_BOOTSTRAP } from './constants.js'
 import { ForwardWorker } from './forwards/ForwardWorker.js'
 import { ThreadForward } from './forwards/ThreadForward.js'
 import { serveRange } from './handlers.js'
-import { adapterToOptions } from './helpers.js'
+import { adapterToOptions, sectionToOptions } from './helpers.js'
 import { NodeThreadHost } from './hosts/NodeThreadHost.js'
 import { FileSource } from './sources/FileSource.js'
 
@@ -153,7 +154,7 @@ export async function createThreadForward(
 	input: ThreadForwardInput,
 	signal?: AbortSignal,
 ): Promise<ForwardInterface> {
-	const { context, weights, adapter, host = {}, address = import.meta.url } = input
+	const { context, weights, adapter, patch, host = {}, address = import.meta.url } = input
 	if (!(context.memory.buffer instanceof SharedArrayBuffer)) {
 		throw new LearnError(
 			'A thread forward runs over a shared memory, and the context memory is not shared; load the backbone on a thread executor, such as createThreadExecutor(createNodeThreadHost({ size: 1 })).',
@@ -169,6 +170,9 @@ export async function createThreadForward(
 		}
 		checkAdapterBinding(adapter, context.architecture)
 	}
+	if (patch !== undefined) {
+		checkSectionBinding(patch, context.architecture)
+	}
 	const timeout = resolveThreadTimeout(input.timeout)
 	const deadline = createThreadDeadline(timeout, signal)
 	const stop = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
@@ -182,6 +186,7 @@ export async function createThreadForward(
 		host,
 		stop,
 		...(adapter === undefined ? {} : { adapter: adapterToOptions(adapter) }),
+		...(patch === undefined ? {} : { patch: sectionToOptions(patch) }),
 	}
 	worker.postMessage(setup)
 	await raceThreadStart(
@@ -205,6 +210,7 @@ export async function createThreadForward(
 		stop,
 		timeout,
 		...(adapter === undefined ? {} : { adapter: adapter.digest }),
+		...(patch === undefined ? {} : { patch: patch.digest }),
 	})
 }
 

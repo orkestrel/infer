@@ -48,6 +48,7 @@ describe('Adapter', () => {
 		expect(adapter.scale).toBe(1)
 		expect(scaled.digest).toBe(adapter.digest)
 		expect(scaled.base).toBe(adapter.base)
+		expect(scaled.pairs).toBe(adapter.pairs)
 		expect(scaled.pairs[0]?.down).toBe(adapter.pairs[0]?.down)
 		expect(scaled.pairs[0]?.up).toBe(adapter.pairs[0]?.up)
 		expect(Object.is(adapter.scaled(-0).scale, 0)).toBe(true)

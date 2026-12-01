@@ -18,6 +18,7 @@ import {
 	isRecord,
 	isSharedArrayBuffer,
 	isString,
+	isUint32Array,
 	literalOf,
 	orOf,
 	recordOf,
@@ -33,6 +34,8 @@ import {
 	isPositiveInteger,
 	isPrefillResult,
 	isRoundResult,
+	isScoreResult,
+	isSectionOptions,
 	LEARN_ERROR_CODES,
 	SHA256_PATTERN,
 } from '@src/core'
@@ -83,42 +86,46 @@ export function isMatrixLayout(value: unknown): value is MatrixLayout {
  * ```
  */
 export function isWeightLayout(value: unknown): value is WeightLayout {
-	return recordOf({
-		embedding: isMatrixLayout,
-		blocks: arrayOf(
-			unionOf(
-				recordOf(
-					{
-						mixer: literalOf('attention'),
-						attention: isNumber,
+	return recordOf(
+		{
+			embedding: isMatrixLayout,
+			output: isMatrixLayout,
+			blocks: arrayOf(
+				unionOf(
+					recordOf(
+						{
+							mixer: literalOf('attention'),
+							attention: isNumber,
+							projection: arrayOf(isMatrixLayout),
+							query: isNumber,
+							key: isNumber,
+							output: isMatrixLayout,
+							feedforward: isNumber,
+							gate: arrayOf(isMatrixLayout),
+							down: isMatrixLayout,
+						},
+						['query', 'key'],
+					),
+					recordOf({
+						mixer: literalOf('delta'),
+						delta: isNumber,
 						projection: arrayOf(isMatrixLayout),
-						query: isNumber,
-						key: isNumber,
+						taps: isNumber,
+						bias: isNumber,
+						decay: isNumber,
+						norm: isNumber,
 						output: isMatrixLayout,
 						feedforward: isNumber,
 						gate: arrayOf(isMatrixLayout),
 						down: isMatrixLayout,
-					},
-					['query', 'key'],
+					}),
 				),
-				recordOf({
-					mixer: literalOf('delta'),
-					delta: isNumber,
-					projection: arrayOf(isMatrixLayout),
-					taps: isNumber,
-					bias: isNumber,
-					decay: isNumber,
-					norm: isNumber,
-					output: isMatrixLayout,
-					feedforward: isNumber,
-					gate: arrayOf(isMatrixLayout),
-					down: isMatrixLayout,
-				}),
 			),
-		),
-		norm: isNumber,
-		length: isNumber,
-	})(value)
+			norm: isNumber,
+			length: isNumber,
+		},
+		['output'],
+	)(value)
 }
 
 /**
@@ -236,8 +243,9 @@ export function isForwardSetup(value: unknown): value is ForwardSetup {
 					host: recordOf({ size: isNumber, timeout: isNumber }, true),
 					stop: isSharedArrayBuffer,
 					adapter: isAdapterOptions,
+					patch: isSectionOptions,
 				},
-				['adapter'],
+				['adapter', 'patch'],
 			)(value) &&
 			value.stop.byteLength >= Int32Array.BYTES_PER_ELEMENT &&
 			isSharedArrayBuffer(value.context.memory.buffer),
@@ -315,6 +323,21 @@ export function isForwardRequest(value: unknown): value is ForwardRequest {
 				recordOf({ adapter: isAdapterOptions, scale: isFiniteNumber }, ['scale']),
 			),
 		}),
+		recordOf({
+			id: isPositiveInteger,
+			command: literalOf('section'),
+			input: unionOf(recordOf({}), recordOf({ patch: isSectionOptions })),
+		}),
+		recordOf({
+			id: isPositiveInteger,
+			command: literalOf('score'),
+			input: recordOf({ sequence: isForwardSequence, prompt: isNumber }),
+		}),
+		recordOf({
+			id: isPositiveInteger,
+			command: literalOf('prefixes'),
+			input: recordOf({ tokens: isUint32Array, depth: isNumber }),
+		}),
 		recordOf({ id: isPositiveInteger, command: literalOf('destroy'), input: recordOf({}) }),
 	)(value)
 }
@@ -344,7 +367,13 @@ export function isForwardReply(value: unknown): value is ForwardReply {
 			{
 				id: isPositiveInteger,
 				outcome: literalOf('value'),
-				value: unionOf(isUnsharedFloat32Array, isRoundResult, isPrefillResult, isCacheState),
+				value: unionOf(
+					isUnsharedFloat32Array,
+					isRoundResult,
+					isPrefillResult,
+					isCacheState,
+					isScoreResult,
+				),
 			},
 			['value'],
 		),

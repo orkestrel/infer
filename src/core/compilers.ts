@@ -22,5 +22,10 @@ import { buildKernel } from './helpers.js'
  */
 export function compileKernel(strict: boolean, shared: boolean): WebAssembly.Module | undefined {
 	const bytes = buildKernel(strict, shared)
-	return WebAssembly.validate(bytes) ? new WebAssembly.Module(bytes) : undefined
+	if (WebAssembly.validate(bytes)) return new WebAssembly.Module(bytes)
+	if (!strict) {
+		const fallback = buildKernel(false, shared, false)
+		if (WebAssembly.validate(fallback)) return new WebAssembly.Module(fallback)
+	}
+	return undefined
 }

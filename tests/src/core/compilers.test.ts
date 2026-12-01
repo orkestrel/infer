@@ -44,7 +44,9 @@ import { describe, expect, it } from 'vitest'
 import {
 	computeGateReference,
 	computeRelativeError,
+	computeTransposeReference,
 	createContext,
+	encodeFixtureValues,
 	GATE_COMMANDS,
 	matchesBits,
 	MULTIPLY_SHAPES,
@@ -76,9 +78,11 @@ describe('compileKernel', () => {
 					(entry) => `${entry.module}.${entry.name}:${entry.kind}`,
 				)
 				expect(exports.toSorted()).toStrictEqual([
+					'add',
 					'attend',
 					'attendTile',
 					'convolve',
+					'decay',
 					'exponentiate',
 					'gate',
 					'multiply',
@@ -87,9 +91,20 @@ describe('compileKernel', () => {
 					'multiplyQ5_0',
 					'multiplyQ6_K',
 					'multiplyQ8_0',
+					'multiplyTranspose',
+					'multiplyTransposeBF16',
+					'multiplyTransposeQ4_K',
+					'multiplyTransposeQ5_0',
+					'multiplyTransposeQ6_K',
+					'multiplyTransposeQ8_0',
+					'normalize',
 					'quantizeQ8_0',
+					'quantizeQ8_0Share',
 					'quantizeQ8_K',
+					'quantizeQ8_KShare',
 					'recur',
+					'rotate',
+					'unit',
 				])
 				expect(imports).toStrictEqual(
 					strict ? ['env.memory:memory'] : ['env.memory:memory', 'env.exp:function'],
@@ -724,6 +739,305 @@ describe('the WebAssembly convolution and delta rule against their TypeScript re
 					readRegion(context.memory, 0, layout.quantized / 4),
 				)
 				expect(matchesBits(requireValue(compiled), requireValue(plain))).toBe(true)
+			}
+		}
+	})
+})
+
+describe('multiplyTranspose and fused WASM kernels', () => {
+	it('computes multiplyTranspose accurately across F32, BF16, Q8_0, Q5_0, Q4_K, and Q6_K in both strict and fast modes', () => {
+		const layout = computeMemoryLayout(BLOCK_ARCHITECTURE, BLOCK_LIMIT)
+		const rows = 5
+		const count = 4
+		const stride = 8
+		const dyOffset = 0
+		const dxOffset = 64
+		for (const format of ['F32', 'BF16'] as const) {
+			for (const strict of [true, false]) {
+				const context = createContext({
+					architecture: BLOCK_ARCHITECTURE,
+					limit: BLOCK_LIMIT,
+					strict,
+				})
+				const kernel = new Kernel(context)
+				const columns = 256
+				const weights = Array.from(
+					{ length: rows * columns },
+					(_, index) => (((index * 17 + 3) % 29) - 14) * 0.05,
+				)
+				new Uint8Array(context.memory.buffer).set(
+					encodeFixtureValues(weights, format),
+					layout.weights,
+				)
+				const view = new Float32Array(context.memory.buffer)
+				const initial = new Float32Array(count * columns)
+				for (let index = 0; index < initial.length; index += 1) {
+					initial[index] = Math.fround(((index % 11) - 5) * 0.03)
+					view[layout.activations + dxOffset + index] = initial[index] ?? 0
+				}
+				const dy = new Float32Array(count * stride)
+				for (let t = 0; t < count; t += 1) {
+					for (let r = 0; r < rows; r += 1) {
+						const val = Math.fround((((t * 7 + r * 3) % 9) - 4) * 0.1)
+						dy[t * stride + r] = val
+						view[layout.activations + dyOffset + t * stride + r] = val
+					}
+				}
+				const { elements, bytes } = GGUF_BLOCKS[format]
+				const rowBytes = (columns / elements) * bytes
+				const widened = widenTensor(
+					new Uint8Array(context.memory.buffer, layout.weights, rows * rowBytes),
+					format,
+				)
+				const expected = computeTransposeReference(
+					initial,
+					dy,
+					widened,
+					rows,
+					columns,
+					count,
+					stride,
+				)
+				kernel.multiplyTranspose(
+					{
+						weight: layout.weights,
+						format,
+						rows,
+						columns,
+						input: dyOffset,
+						output: dxOffset,
+						stride,
+						count,
+					},
+					0,
+					columns,
+				)
+				const actual = readRegion(context.memory, layout.activations + dxOffset, count * columns)
+				expect(computeRelativeError(expected, actual)).toBeLessThan(1e-5)
+			}
+		}
+		for (const format of ['Q8_0', 'Q5_0', 'Q4_K', 'Q6_K'] as const) {
+			for (const strict of [true, false]) {
+				const { context, command } = createBlockContext(format, count, { strict })
+				const kernel = new Kernel(context)
+				const columns = command.columns
+				const view = new Float32Array(context.memory.buffer)
+				const initial = new Float32Array(count * columns)
+				for (let index = 0; index < initial.length; index += 1) {
+					initial[index] = Math.fround(((index % 11) - 5) * 0.03)
+					view[layout.activations + dxOffset + index] = initial[index] ?? 0
+				}
+				const dy = new Float32Array(count * stride)
+				for (let t = 0; t < count; t += 1) {
+					for (let r = 0; r < rows; r += 1) {
+						const val = Math.fround((((t * 7 + r * 3) % 9) - 4) * 0.1)
+						dy[t * stride + r] = val
+						view[layout.activations + dyOffset + t * stride + r] = val
+					}
+				}
+				const { elements, bytes } = GGUF_BLOCKS[format]
+				const rowBytes = (columns / elements) * bytes
+				const widened = widenTensor(
+					new Uint8Array(context.memory.buffer, layout.weights, rows * rowBytes),
+					format,
+				)
+				const expected = computeTransposeReference(
+					initial,
+					dy,
+					widened,
+					rows,
+					columns,
+					count,
+					stride,
+				)
+				kernel.multiplyTranspose(
+					{
+						weight: layout.weights,
+						format,
+						rows,
+						columns,
+						input: dyOffset,
+						output: dxOffset,
+						stride,
+						count,
+					},
+					0,
+					columns,
+				)
+				const actual = readRegion(context.memory, layout.activations + dxOffset, count * columns)
+				expect(computeRelativeError(expected, actual)).toBeLessThan(1e-5)
+			}
+		}
+	})
+
+	it('matches reference TypeScript kernels bit for bit for normalize, rotate, unit, decay, and add under strict mode (Claim S4-C13)', () => {
+		const compiled = createContext({ strict: true })
+		const plain = createContext({ strict: true, compiled: false })
+		const wasmKernel = new Kernel(compiled)
+		const tsKernel = new Kernel(plain)
+		const layout = computeMemoryLayout(TEST_ARCHITECTURE, 48)
+		const base = layout.activations
+		const normalizeCmd = {
+			gain: layout.weights,
+			source: base,
+			target: base + 512,
+			rows: 6,
+			width: 32,
+			epsilon: 1e-5,
+		}
+		wasmKernel.normalize(normalizeCmd, 0, 6)
+		tsKernel.normalize(normalizeCmd, 0, 6)
+		expect(
+			matchesBits(
+				readRegion(compiled.memory, base + 512, 6 * 32),
+				readRegion(plain.memory, base + 512, 6 * 32),
+			),
+		).toBe(true)
+
+		for (const ctx of [compiled, plain]) {
+			const table = new Float64Array(ctx.memory.buffer, layout.quantized, 2 * 8)
+			for (let index = 0; index < 8; index += 1) {
+				const angle = (index + 1) * 0.25
+				table[2 * index] = Math.cos(angle)
+				table[2 * index + 1] = Math.sin(angle)
+			}
+		}
+		for (const interleaved of [true, false]) {
+			const rotateCmd = {
+				base: base + 1024,
+				stride: 64,
+				heads: 4,
+				head: 16,
+				pairs: 4,
+				interleaved,
+				table: layout.quantized,
+				count: 2,
+			}
+			wasmKernel.rotate(rotateCmd, 0, 8)
+			tsKernel.rotate(rotateCmd, 0, 8)
+			expect(
+				matchesBits(
+					readRegion(compiled.memory, base + 1024, 128),
+					readRegion(plain.memory, base + 1024, 128),
+				),
+			).toBe(true)
+		}
+
+		const unitCmd = {
+			base: base + 2048,
+			stride: 64,
+			rows: 4,
+			width: 16,
+			epsilon: 1e-6,
+			count: 3,
+		}
+		wasmKernel.unit(unitCmd, 0, 12)
+		tsKernel.unit(unitCmd, 0, 12)
+		expect(
+			matchesBits(
+				readRegion(compiled.memory, base + 2048, 3 * 64),
+				readRegion(plain.memory, base + 2048, 3 * 64),
+			),
+		).toBe(true)
+
+		const decayCmd = {
+			base: base + 3072,
+			stride: 16,
+			bias: layout.weights,
+			factor: layout.weights + 64,
+			values: 4,
+			count: 3,
+		}
+		wasmKernel.decay(decayCmd, 0, 12)
+		tsKernel.decay(decayCmd, 0, 12)
+		expect(
+			matchesBits(
+				readRegion(compiled.memory, base + 3072, 3 * 16),
+				readRegion(plain.memory, base + 3072, 3 * 16),
+			),
+		).toBe(true)
+
+		const addCmd = { base: base + 4096, source: base + 4224, length: 37 }
+		wasmKernel.add(addCmd, 0, 37)
+		tsKernel.add(addCmd, 0, 37)
+		expect(
+			matchesBits(
+				readRegion(compiled.memory, base + 4096, 37),
+				readRegion(plain.memory, base + 4096, 37),
+			),
+		).toBe(true)
+	})
+
+	it('matches strict block multiply in fast mode with 4x4 and 4x8 multi-row tiling and relaxed i8 dot across batch sizes', () => {
+		const layout = computeMemoryLayout(BLOCK_ARCHITECTURE, BLOCK_LIMIT)
+		for (const format of ['F32', 'BF16'] as const) {
+			for (const count of [1, 5, 9]) {
+				const strictCtx = createContext({
+					architecture: BLOCK_ARCHITECTURE,
+					limit: BLOCK_LIMIT,
+					strict: true,
+				})
+				const fastCtx = createContext({
+					architecture: BLOCK_ARCHITECTURE,
+					limit: BLOCK_LIMIT,
+					strict: false,
+				})
+				const rows = 9
+				const columns = 256
+				const encodedWeights = encodeFixtureValues(
+					Array.from(
+						{ length: rows * columns },
+						(_, index) => (((index * 13 + 5) % 23) - 11) * 0.05,
+					),
+					format,
+				)
+				new Uint8Array(strictCtx.memory.buffer).set(encodedWeights, layout.weights)
+				new Uint8Array(fastCtx.memory.buffer).set(encodedWeights, layout.weights)
+				const cmd = {
+					weight: layout.weights,
+					format,
+					rows,
+					columns,
+					input: 0,
+					output: 4096,
+					stride: rows,
+					count,
+				}
+				const strictKernel = new Kernel(strictCtx)
+				strictKernel.quantize(cmd)
+				strictKernel.multiply(cmd, 0, rows)
+				const fastKernel = new Kernel(fastCtx)
+				fastKernel.quantize(cmd)
+				fastKernel.multiply(cmd, 0, rows)
+				expect(
+					computeRelativeError(
+						readRegion(strictCtx.memory, layout.activations + 4096, count * rows),
+						readRegion(fastCtx.memory, layout.activations + 4096, count * rows),
+					),
+				).toBeLessThan(1e-5)
+			}
+		}
+		for (const format of ['Q8_0', 'Q5_0', 'Q4_K', 'Q6_K'] as const) {
+			for (const count of [1, 5, 9]) {
+				const strictBlock = createBlockContext(format, count, { strict: true })
+				const fastBlock = createBlockContext(format, count, { strict: false })
+				const cmd = strictBlock.command
+				const strictKernel = new Kernel(strictBlock.context)
+				strictKernel.quantize(cmd)
+				strictKernel.multiply(cmd, 0, cmd.rows)
+				const fastKernel = new Kernel(fastBlock.context)
+				fastKernel.quantize(cmd)
+				fastKernel.multiply(cmd, 0, cmd.rows)
+				expect(
+					computeRelativeError(
+						readRegion(
+							strictBlock.context.memory,
+							layout.activations + cmd.output,
+							count * cmd.rows,
+						),
+						readRegion(fastBlock.context.memory, layout.activations + cmd.output, count * cmd.rows),
+					),
+				).toBeLessThan(1e-5)
 			}
 		}
 	})

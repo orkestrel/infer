@@ -212,7 +212,8 @@ export class GraphicsForward implements ForwardInterface {
 		}
 		const { dimension, vocabulary, epsilon, layers } = this.#context.architecture
 		const { activations, residual, normed, logits, weights: base } = this.#layout
-		const { embedding, norm } = this.#weights
+		const { embedding, output, norm } = this.#weights
+		const readoutMatrix = output ?? embedding
 		if (tokens.length <= past) {
 			throw new LearnError(
 				`The graphics forward runs at least one row after the ${past} its caches hold; the sequence holds ${tokens.length}.`,
@@ -242,7 +243,7 @@ export class GraphicsForward implements ForwardInterface {
 			...buildMultiplyPasses(
 				this.#limits,
 				state,
-				{ ...embedding, offset: embedding.offset - base },
+				{ ...readoutMatrix, offset: readoutMatrix.offset - base },
 				{
 					columns: dimension,
 					count: 1,
