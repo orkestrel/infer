@@ -100,10 +100,13 @@ Items 9 onward list Step 4 pulled capabilities and post-publish triggered items 
 - **21.** After learn and train are published, as the first model family added then (the user,
   2026-11-29: "Agreed, make sure it is part of the plans"), run mixture-of-experts models: a router
   that sends each token to a few expert blocks, top-k selection, shared experts, the expert matrices
-  in the GGUF names llama.cpp reads, and the kernels on both hosts. The first file is IBM's
-  `granite3.1-moe:1b-instruct-q4_K_M` from Ollama (1.33 billion weights, about 0.43 billion active,
-  834 MB), read against Ollama on a sealed set (`.orkestrel/learn/research/clustering-moe.md`; 6 to
-  8 hours, and about 2 for the browser's GPU path). `@orkestrel/train` item 13 trains it.
+  in the GGUF names llama.cpp reads, and the kernels on both hosts. Pair LRU hot-expert caching
+  with cold-expert paging over `ByteSourceInterface` / Chromium OPFS `SyncAccessHandle`
+  (`.orkestrel/learn/research/ssd-paging.md`) to exceed Chromium's `2 GiB` WebGPU and `4 GiB`
+  WASM32 total-size ceilings. The first file is IBM's `granite3.1-moe:1b-instruct-q4_K_M` from Ollama
+  (1.33 billion weights, about 0.43 billion active, 834 MB), read against Ollama on a sealed set
+  (`.orkestrel/learn/research/clustering-moe.md`; 6 to 8 hours, and about 2 for the browser's GPU
+  path). `@orkestrel/train` item 13 trains it.
 - **22.** **Schema and grammar-constrained decoding (pulled into Step 4 `W4.1b` `s4-learn-schema-mask`):**
   lift `LearnProvider`'s refusal of `options.schema` (`guides/learn.md` § Deferred and limits) by
   implementing `SchemaMask` (`compileSchemaGrammar`) JSON-schema and grammar-constrained token masking
@@ -117,8 +120,9 @@ Items 9 onward list Step 4 pulled capabilities and post-publish triggered items 
   image-embedding `predict` plus WGSL vision `Encoder` passes.
 - **24.** **Offline-first single-bundle static PWA and local COOP/COEP launcher** (after step 5
   publication): package the offline browser app as a static-served-offline PWA (Service Worker
-  asset caching, `@orkestrel/indexeddb` `CachedSource` for base GGUFs, and `IndexedDBCheckpointStore`
-  for resumable adapters and checkpoints, plus a 1-command local `http://127.0.0.1` launcher built
+  asset caching, `@orkestrel/indexeddb` `CachedSource` for base GGUFs, `IndexedDBCheckpointStore`
+  for resumable adapters and checkpoints, OPFS `SyncAccessHandle` multi-model hot-swapping per
+  `.orkestrel/learn/research/ssd-paging.md`, plus a 1-command local `http://127.0.0.1` launcher built
   on `@orkestrel/server` with `COOP: same-origin` and `COEP: require-corp` security headers) so the
   app runs offline after first load with full WebGPU, 15-worker `SharedArrayBuffer` WebAssembly, and
   persistent IndexedDB. Capitalize on `@orkestrel/worker` — extending it with a `./browser` Service
