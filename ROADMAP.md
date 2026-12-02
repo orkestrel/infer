@@ -154,7 +154,10 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
   `0.78 ms`). In 15 standalone 1-block (`H = 16`, `D = 128`, `C = 64`) forward + backward runs, WebGPU
   dropped `14.8 ms -> 3.0 ms` median (`79.7%` kernel speedup) and CPU dropped `392.81 ms -> 120.48 ms`
   (`69.3%`), yielding **`19.03%` projected whole-step wall gain (`19.91%` GPU compute pass gain)**,
-  clearing the `>= 15%` step-time gate on the whole-step denominator. Scratch savings of `62.75 MiB`
+  clearing the `>= 15%` step-time gate on the whole-step denominator. That projection assumes the
+  standalone `0.2027x` (`3.0 / 14.8 ms`, `1:1` forward:backward) kernel ratio carries over to
+  `GraphicsBackward`'s `2:1` `fwdTraj`/`bwdHead` mix (the `>= 15%` gate holds while real Compact
+  `WY <= 0.372x` real sequential recurrence, to be re-measured on the Step 8 port). Scratch savings of `62.75 MiB`
   WebGPU (`65.50 MiB -> 2.75 MiB`, `5.97%` of the `1,051.8 MiB` step peak) and `62.30 MiB` CPU
   (`65.56 MiB -> 3.27 MiB`, `5.92%`) miss the `>= 10%` memory gate alone, so `GO` rests on whole-step
   time. Parity max scaled error `1.5e-7` normal and `1.0e-7` stiff on CPU, `9.8e-7` and `4.9e-7` on
