@@ -1,7 +1,15 @@
 // Collects one release's bounded bottleneck snapshot: five runs per seam over the built package,
 // each read between two host-load readings, and the first-token calibration against FIRST_BAND.
-// Usage: node studies/collectBottlenecks.ts --version 0.0.1 --out studies/bottlenecks/0.0.1.json
-import type { BackboneInterface, ExecutorContext, TokenizerInterface } from '@orkestrel/infer'
+// A release after 0.0.1, or a call with `--metrics`, also reads the `metric` seams: the Qwen3.5
+// prefill rate and the batch scheduler's gap and stall percentiles, each over its own pass after
+// the silent passes so the boundary seams measure the path with no listener attached.
+// Usage: node studies/collectBottlenecks.ts --version 0.0.2 --out studies/bottlenecks/0.0.2.json
+import type {
+	BackboneInterface,
+	ExecutorContext,
+	InferMetricName,
+	TokenizerInterface,
+} from '@orkestrel/infer'
 import type { HostLoad } from '@orkestrel/test/server'
 import {
 	compileKernel,
@@ -65,6 +73,12 @@ const TAILS: readonly string[] = Object.freeze([
 	' A balanced budget matches the money spent to the money received.',
 ])
 
+/** Holds the most gap or stall values one metric run keeps. */
+const METRIC_CAPACITY = 1024
+
+/** Holds the most tokens each batch request draws. */
+const BATCH_LIMIT = 8
+
 /** Holds the workspace root, which this script sits one directory below. */
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -82,11 +96,20 @@ interface Sample {
 	readonly resident: number
 }
 
+/** Names a metric a collection keeps the values of. */
+type Tallied = 'prefill' | 'gap' | 'stall'
+
+/** Holds the preallocated buffers and the counts one metric run fills. */
+interface Tally {
+	readonly buffers: Readonly<Record<Tallied, Float64Array>>
+	readonly counts: Record<Tallied, number>
+}
+
 /** Describes one seam's collected snapshot. */
 interface Seam {
 	readonly seam: string
 	readonly unit: string
-	readonly source: 'boundary'
+	readonly source: 'boundary' | 'metric'
 	readonly runs: readonly number[]
 	readonly median: number
 	readonly low: number
@@ -109,7 +132,17 @@ function round(value: number): number {
 	return Number(value.toFixed(4))
 }
 
-function summarizeSeam(seam: string, unit: string, samples: readonly Sample[]): Seam {
+function computeRank(values: Float64Array, fraction: number): number {
+	const sorted = values.toSorted((a, b) => a - b)
+	return sorted[Math.max(0, Math.ceil(fraction * sorted.length) - 1)] ?? Number.NaN
+}
+
+function summarizeSeam(
+	seam: string,
+	unit: string,
+	samples: readonly Sample[],
+	source: Seam['source'] = 'boundary',
+): Seam {
 	const values = samples.map((sample) => sample.value)
 	const median = computeMedian(values)
 	const low = Math.min(...values)
@@ -117,7 +150,7 @@ function summarizeSeam(seam: string, unit: string, samples: readonly Sample[]): 
 	return {
 		seam,
 		unit,
-		source: 'boundary',
+		source,
 		runs: values.map(round),
 		median: round(median),
 		low: round(low),
@@ -206,6 +239,26 @@ async function drain(generator: AsyncGenerator<number, unknown>): Promise<number
 	return (await Array.fromAsync(generator)).length
 }
 
+async function runBatch(
+	tokenizer: TokenizerInterface,
+	scheduler: ReturnType<typeof createBatchScheduler>,
+	seed: number,
+): Promise<void> {
+	const prefix = buildPrompt(tokenizer, seed).slice(0, BATCH_SHARED)
+	const prompts = TAILS.slice(0, BATCH_REQUESTS).map((tail) => [
+		...prefix,
+		...tokenizer.encode(tail).slice(0, 16),
+	])
+	const [lead = [], ...followers] = prompts
+	const opening = scheduler.generate(lead, { limit: BATCH_LIMIT })
+	await opening.next()
+	const pending = [
+		drain(opening),
+		...followers.map((prompt) => drain(scheduler.generate(prompt, { limit: BATCH_LIMIT }))),
+	]
+	await Promise.all(pending)
+}
+
 async function collectBatch(
 	tokenizer: TokenizerInterface,
 	scheduler: ReturnType<typeof createBatchScheduler>,
@@ -214,27 +267,97 @@ async function collectBatch(
 	const hits: Sample[] = []
 	const bytes: Sample[] = []
 	for (const seed of seeds) {
-		const prefix = buildPrompt(tokenizer, seed).slice(0, BATCH_SHARED)
-		const prompts = TAILS.slice(0, BATCH_REQUESTS).map((tail) => [
-			...prefix,
-			...tokenizer.encode(tail).slice(0, 16),
-		])
 		const before = readHostLoad()
 		const statsBefore = scheduler.stats()
-		const [lead = [], ...followers] = prompts
-		const opening = scheduler.generate(lead, { limit: 8 })
-		await opening.next()
-		const pending = [
-			drain(opening),
-			...followers.map((prompt) => drain(scheduler.generate(prompt, { limit: 8 }))),
-		]
-		await Promise.all(pending)
+		await runBatch(tokenizer, scheduler, seed)
 		const after = readHostLoad()
 		const stats = scheduler.stats()
 		hits.push(readSample(before, after, stats.hits - statsBefore.hits))
 		bytes.push(readSample(before, after, stats.bytes))
 	}
 	return [summarizeSeam('batch.hits', 'count', hits), summarizeSeam('batch.bytes', 'bytes', bytes)]
+}
+
+function createTally(): Tally {
+	return {
+		buffers: {
+			prefill: new Float64Array(METRIC_CAPACITY),
+			gap: new Float64Array(METRIC_CAPACITY),
+			stall: new Float64Array(METRIC_CAPACITY),
+		},
+		counts: { prefill: 0, gap: 0, stall: 0 },
+	}
+}
+
+function resetTally(tally: Tally): void {
+	tally.counts.prefill = 0
+	tally.counts.gap = 0
+	tally.counts.stall = 0
+}
+
+function recordMetric(tally: Tally, name: InferMetricName, value: number): void {
+	if (name !== 'prefill' && name !== 'gap' && name !== 'stall') return
+	const count = tally.counts[name]
+	if (count >= METRIC_CAPACITY) return
+	tally.buffers[name][count] = value
+	tally.counts[name] = count + 1
+}
+
+function readTally(tally: Tally, name: Tallied, fraction: number): number {
+	const count = tally.counts[name]
+	if (count === 0) throw new Error(`A metric run reported no ${name} metric.`)
+	return computeRank(tally.buffers[name].subarray(0, count), fraction)
+}
+
+async function collectPrefill(
+	backbone: BackboneInterface,
+	seeds: readonly number[],
+): Promise<readonly Seam[]> {
+	const tally = createTally()
+	if (backbone.emitter === undefined) throw new Error('The backbone carries no emitter.')
+	backbone.emitter.on('metric', (name, value) => {
+		recordMetric(tally, name, value)
+	})
+	const rates: Sample[] = []
+	for (const seed of seeds) {
+		resetTally(tally)
+		const before = readHostLoad()
+		await readGeneration(backbone, seed, 1)
+		const after = readHostLoad()
+		rates.push(readSample(before, after, readTally(tally, 'prefill', 0.5)))
+	}
+	return [summarizeSeam('qwen.prefill', 'rows/s', rates, 'metric')]
+}
+
+async function collectSteps(
+	tokenizer: TokenizerInterface,
+	scheduler: ReturnType<typeof createBatchScheduler>,
+	seeds: readonly number[],
+): Promise<readonly Seam[]> {
+	const tally = createTally()
+	scheduler.emitter.on('metric', (name, value) => {
+		recordMetric(tally, name, value)
+	})
+	const gapP50: Sample[] = []
+	const gapP95: Sample[] = []
+	const stallP50: Sample[] = []
+	const stallP95: Sample[] = []
+	for (const seed of seeds) {
+		resetTally(tally)
+		const before = readHostLoad()
+		await runBatch(tokenizer, scheduler, seed)
+		const after = readHostLoad()
+		gapP50.push(readSample(before, after, readTally(tally, 'gap', 0.5)))
+		gapP95.push(readSample(before, after, readTally(tally, 'gap', 0.95)))
+		stallP50.push(readSample(before, after, readTally(tally, 'stall', 0.5)))
+		stallP95.push(readSample(before, after, readTally(tally, 'stall', 0.95)))
+	}
+	return [
+		summarizeSeam('batch.gap.p50', 'ms', gapP50, 'metric'),
+		summarizeSeam('batch.gap.p95', 'ms', gapP95, 'metric'),
+		summarizeSeam('batch.stall.p50', 'ms', stallP50, 'metric'),
+		summarizeSeam('batch.stall.p95', 'ms', stallP95, 'metric'),
+	]
 }
 
 function readDate(): string {
@@ -252,9 +375,11 @@ const { values } = parseArgs({
 	options: {
 		version: { type: 'string' },
 		out: { type: 'string' },
+		metrics: { type: 'boolean' },
 	},
 })
 const version = values.version ?? '0.0.1'
+const metrics = values.metrics === true || version !== '0.0.1'
 const out = resolve(ROOT, values.out ?? join('studies', 'bottlenecks', `${version}.json`))
 const started = performance.now()
 const guard = AbortSignal.timeout(COLLECT_TIMEOUT)
@@ -326,11 +451,24 @@ try {
 		QWEN_DECODE,
 		seeds.map((index) => 2000 + index),
 	)
+	const prefillSeams = metrics
+		? await collectPrefill(
+				qwen,
+				seeds.map((index) => 2100 + index),
+			)
+		: []
 	const batchSeams = await collectBatch(
 		shared.tokenizer,
 		scheduler,
 		seeds.map((index) => 3000 + index * 10),
 	)
+	const stepSeams = metrics
+		? await collectSteps(
+				shared.tokenizer,
+				scheduler,
+				seeds.map((index) => 3500 + index * 10),
+			)
+		: []
 	const ratios = await collectCalibration(
 		smollm2,
 		seeds.map((index) => 4000 + index * 10),
@@ -347,7 +485,7 @@ try {
 			median: round(computeMedian(ratios)),
 			inside: ratios.every((ratio) => ratio >= FIRST_BAND.low && ratio <= FIRST_BAND.high),
 		},
-		seams: [...smollm2Seams, ...qwenSeams, ...batchSeams],
+		seams: [...smollm2Seams, ...qwenSeams, ...prefillSeams, ...batchSeams, ...stepSeams],
 		elapsed: round((performance.now() - started) / 1000),
 	}
 	mkdirSync(dirname(out), { recursive: true })

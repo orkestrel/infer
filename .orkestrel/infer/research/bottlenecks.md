@@ -12,7 +12,7 @@ The table below separates the two collection tiers (`src/` boundary events and `
 
 | Tier | Collection Surface | Tracked Metrics & Units |
 | --- | --- | --- |
-| Runtime | `src/` boundaries (`metric` event) | `first` TTFT (`ms`); `prefill` & `decode` throughput (`tok/s`); concurrent prefill-induced inter-token gap `p50`/`p95` (`ms`); Vision `Encoder` `encode` (`ms`); `Drafter` `proposed`, `accepted`, net `ms/tok`; `DeltaMixer.replay` count & `ms`; `BatchScheduler` KV `hits`, `evicted`, `snapshot` bytes; `GraphicsBackward` step (`ms`) & `peak` (`MiB`); `Finetuner` LISA `rotation` & `step` (`ms`). |
+| Runtime | `src/` boundaries (opt-in `metric` event on `Backbone`, `BatchScheduler`, and `Finetuner`) plus public surfaces already reused | `INFER_METRICS`: `first` (`ms`), `prefill` (`rows/s`), `decode`, `draft`, `restore`, `gap`, `stall` (`ms`); `TRAIN_METRICS`: `step`, `accumulate`, `update`, `rotation` (`ms`); reused: `BatchScheduler.stats()` (`hits`, `misses`, `bytes`), the `evict` event, `GenerationResult.drafter` (`accepted`, `generated`), `Encoder.encode()` call time (`ms`). |
 | Quality | `studies/` over public exports | Held `ECE`, `Brier`, Platt & Venn–Abers `[p_0, p_1]` ambiguity `width`; `countFlips` `negative`, Ville `e`-value, rows read; draft top-32 entropy `H` & varentropy `V`; Empirical Fisher `F`, mean-norm `M`, cancellation `M/(N*F)`; `diffWeights` spectral norm, `SVHT` rank, intruder residual angle; quantization `cos`, logit MSE, token differences. |
 
 ## 2. Step 4 (`0.0.1`) Non-Hardware Baselines (`485abdae` / `train` `5a2d038`)
@@ -39,7 +39,7 @@ The table below records verified `0.0.1` throughput, memory, and evaluation wall
 | Seam | `0.0.1` Measured Baseline | Root Non-Hardware Bottleneck | `0.0.2+` Target / Regression Bar |
 | --- | --- | --- | --- |
 | Vision `Encoder` (`640x480`, `0.8B`) | First token `9,330 ms` (`4.25x` Ollama `2.0–2.9 s`); `6,042 ms` CPU encode (`1,200` patches after GELU LUT) | CPU-only patch & attention loops | Step 6 WGSL WebGPU Vision `Encoder` (`#23`), measured under `#30` |
-| `Backward` (`Qwen3.5-0.8B`, `C = 64`) | CPU `Q8_0` `56.4 s/step`; WebGPU `9.68 s/step` at `1,051.8 MiB` peak; `68.16 MiB/block` sequential `S` | `O(C)` sequential DeltaNet state storage & memory-bound rank-1 recurrences | Step 8 Compact `WY` rehearsal (`#34`): `>= 15%` time or `>= 10%` memory win |
+| `Backward` (`Qwen3.5-0.8B`, `C = 64`) | CPU `Q8_0` `56.4 s/step`; WebGPU `9.68 s/step` at `1,051.8 MiB` peak; `65.0 MiB (68.16 MB)/block` sequential `S` | `O(C)` sequential DeltaNet state storage & memory-bound rank-1 recurrences | Step 8 Compact `WY` rehearsal (`#34`): `>= 15%` time or `>= 10%` memory win |
 | Prefix `DeltaState` cache (`0.8B`) | `19.3 MiB/slot` (`4` cached in `77.2 MiB`) | Uncompressed `F32` snapshots at rest | Step 6 resting `F16` snapshot (`#32`): `<= 0.52x` bytes (`9.65 MiB`), err `<= 5e-4` |
 | Plain & Drafted Decode (`0.8B`/`135M`) | `0.8B` WebGPU `31.88 tok/s`, `B=8` `130.51 tok/s`; `135M` CPU `52.85 tok/s` (`3.10x–3.38x` slower than Ollama); drafted `0.908–1.054x` plain | Prefill slab contention (`ITL` spike) & `DeltaMixer.replay` cost on rejected drafts | `max(5%, 2 * spread)` release regression alarm (`FIRST_FLOOR 0.85`); `M_knee = 32` pacing (`#29`) |
 | Memory & storage bandwidth | `2 GiB` GPU / `4 GiB` WASM32 ceiling; VRAM `336–1,800` vs RAM `40–90` vs OPFS `0.5–2.5 GB/s` | Synchronous stall on cold layer reads | `0.22`-residual 1-layer MoE lookahead + Hawkes-`GDSF` eviction (`#21`/`#27`) |
@@ -53,17 +53,23 @@ The table between the following markers renders from `studies/bottlenecks/*.json
 
 Each cell is the median of five runs on the host its snapshot names.
 
-| Seam | Unit | 0.0.1 median (spread) | Busy median | Delta |
-| --- | --- | --- | --- | --- |
-| `smollm2.first` | ms | 114.9 (0.139) | 0.399 | – |
-| `smollm2.decode` | tok/s | 46.0 (0.069) | 0.399 | – |
-| `qwen.first` | ms | 548.5 (0.050) | 0.471 | – |
-| `qwen.decode` | tok/s | 19.4 (0.034) | 0.471 | – |
-| `batch.hits` | count | 3 (0.000) | 0.570 | – |
-| `batch.bytes` | bytes | 2949120 (0.000) | 0.570 | – |
-| `calibration.first` | ratio | 0.987 (0.219) | – | – |
+| Seam | Unit | 0.0.1 median (spread) | 0.0.2 median (spread) | Busy median | Delta |
+| --- | --- | --- | --- | --- | --- |
+| `smollm2.first` | ms | 114.9 (0.139) | 114.2 (0.170) | 0.380 | -0.006 |
+| `smollm2.decode` | tok/s | 46.0 (0.069) | 47.3 (0.045) | 0.380 | +0.029 |
+| `qwen.first` | ms | 548.5 (0.050) | 532.9 (0.107) | 0.464 | -0.028 |
+| `qwen.decode` | tok/s | 19.4 (0.034) | 19.1 (0.031) | 0.464 | -0.013 |
+| `batch.hits` | count | 3 (0.000) | 3 (0.000) | 0.489 | +0.000 |
+| `batch.bytes` | bytes | 2949120 (0.000) | 2949120 (0.000) | 0.489 | +0.000 |
+| `calibration.first` | ratio | 0.987 (0.219) | 1.029 (0.057) | – | +0.043 |
+| `qwen.prefill` | rows/s | – | 107.123 (0.043) | 0.645 | – |
+| `batch.gap.p50` | ms | – | 31.1 (0.076) | 0.553 | – |
+| `batch.gap.p95` | ms | – | 35.9 (0.054) | 0.553 | – |
+| `batch.stall.p50` | ms | – | 106.9 (0.170) | 0.553 | – |
+| `batch.stall.p95` | ms | – | 106.9 (0.170) | 0.553 | – |
 
 - `0.0.1` on `Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz x16 128GiB win32-x64` at commit `42f55acb` (2026-12-02); calibration inside `FIRST_BAND`.
+- `0.0.2` on `Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz x16 128GiB win32-x64` at commit `6efb335b` (2026-12-02); calibration inside `FIRST_BAND`.
 
 <!-- bottlenecks:end -->
 

@@ -143,7 +143,7 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
 - **34.** **Difference-form Compact `WY` (`C = 64`) Chunkwise Gated DeltaNet backward & prefill** (Step 6a
   `0.5 h` 1-block CPU+WebGPU rehearsal, then Step 8 `3 to 4 h` if rehearsal shows `>= 15%` step-time
   or `>= 10%` peak-memory gain; `math-physics-frontiers.md` `P6`): replace 64 sequential rank-1 steps
-  with `(I + L) T = I` triangular solves and chunk `GEMM`s (`<= 2.1 MiB` vs `68.16 MiB` scratch), using
+  with `(I + L) T = I` triangular solves and chunk `GEMM`s (`~2.5 MiB` vs `65.0 MiB (68.16 MB)` scratch), using
   pairwise difference decays `exp(Lambda_t - Lambda_s)` exclusively.
 - **35.** **Per-block `U_32` Rademacher–Walsh–Hadamard `'Q4_0'` paged KV cache** (Track B, triggered
   only when a long-context workload exceeds the `Q8_0` KV arena budget and real-model RoPE keys clear
