@@ -594,7 +594,7 @@ describe('InferProvider', () => {
 		expect(prompts[2]).not.toContain('[think=')
 	})
 
-	it('rejects a prompt that fills the backbone limit and a call on a destroyed backbone with their learn errors', async () => {
+	it('rejects a prompt that fills the backbone limit and a call on a destroyed backbone with their infer errors', async () => {
 		const full = await createBackbone(new MemorySource(CHAT), {
 			executor: new SerialExecutor(),
 			limit: 21,

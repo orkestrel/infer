@@ -541,7 +541,7 @@ describe('the rate of Ollama’s compressed SmolLM2-135M-Instruct files over 15 
 // The CPU arm's rehearsal: `readCpuRounds` whole, over every round and prompt, against
 // `createStudyGenerationFixture`'s Ollama protocol fixture, with a tiny base in place of each model on
 // both sides, so its own cost reads apart from the models'.
-describe('learn against the Ollama protocol fixture on a tiny base, rehearsed', () => {
+describe('infer against the Ollama protocol fixture on a tiny base, rehearsed', () => {
 	it(
 		'reads every round, prompt, and arm the CPU arm reads, each placement on the CPU',
 		{ timeout: 280_000 },

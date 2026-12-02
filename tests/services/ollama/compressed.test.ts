@@ -269,7 +269,7 @@ describe.each(OLLAMA_MODELS)(
 	},
 )
 
-describe('a learn provider on Ollama’s SmolLM2-135M-Instruct q4_K_M file through createAgent with default options, over 15 Node workers', () => {
+describe('an infer provider on Ollama’s SmolLM2-135M-Instruct q4_K_M file through createAgent with default options, over 15 Node workers', () => {
 	const model = requireValue(
 		OLLAMA_MODELS.find((entry) => entry.key === 'q4km'),
 		'the q4_K_M file',

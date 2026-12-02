@@ -27,7 +27,7 @@ import { QWEN35_DIGEST, QWEN35_ROOT, readModelFiles } from '../../setupServer.js
 // The heads have the P2 heads' shape, a 7-way head and a binary head over 576 features at depth 18,
 // with seeded synthetic weights, so a call does the work a call with the P2 heads does and the
 // project needs the pinned model alone. The weights' values change no forward or readout cost.
-describe('the learn judge on SmolLM2-135M with seeded P2-shaped heads over 15 Node workers', () => {
+describe('the infer judge on SmolLM2-135M with seeded P2-shaped heads over 15 Node workers', () => {
 	const held: { files?: ModelFiles; backbone?: BackboneInterface; judge?: JudgeInterface } = {}
 	const signal = new AbortController().signal
 
@@ -122,7 +122,7 @@ describe('the learn judge on SmolLM2-135M with seeded P2-shaped heads over 15 No
 // alone. The depth of 12 ends on an attention block. Both depths are observations with no bar: the
 // 450 ms bar on this file comes with item 5's speed bar, at the same limit, by the user's ruling of
 // 2026-11-26.
-describe('the learn judge on Qwen3.5-0.8B q8_0 with a seeded binary head over 15 Node workers', () => {
+describe('the infer judge on Qwen3.5-0.8B q8_0 with a seeded binary head over 15 Node workers', () => {
 	const held: { readme?: string; backbone?: BackboneInterface; loaded?: number } = {}
 	const signal = new AbortController().signal
 

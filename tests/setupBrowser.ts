@@ -1760,8 +1760,8 @@ export function snapshotsMatchBits(
 	return true
 }
 
-/** Carries one Step 4 Chromium WebGPU speed reading: model URL, limits, rounds, prefill tokens, and decode prompts. */
-export interface PageStep4GraphicsInput {
+/** Carries one Chromium WebGPU speed reading: model URL, limits, rounds, prefill tokens, and decode prompts. */
+export interface PageGraphicsPerformanceInput {
 	readonly url: string
 	readonly limit: number
 	readonly rounds: number
@@ -1770,8 +1770,8 @@ export interface PageStep4GraphicsInput {
 	readonly decode: number
 }
 
-/** Holds one Step 4 Chromium WebGPU speed reading: adapter, shader features, prefill and decode speeds, identical-sides ratios, and buffer allocation counts. */
-export interface PageStep4GraphicsReading {
+/** Holds one Chromium WebGPU speed reading: adapter, shader features, prefill and decode speeds, identical-sides ratios, and buffer allocation counts. */
+export interface PageGraphicsPerformanceReading {
 	readonly adapter?: PageAdapter
 	readonly features: ShaderFeatures
 	readonly prefillMs: readonly number[]
@@ -1785,16 +1785,16 @@ export interface PageStep4GraphicsReading {
 }
 
 /**
- * Measures Step 4 WebGPU performance on a real model served by range in Chromium: 512-token prefill
+ * Measures WebGPU performance on a real model served by range in Chromium: 512-token prefill
  * latency, M=1 greedy decode rate with GPU top-k selection and ping-pong staging, identical-sides
  * calibration, steady-state `createBuffer` count, and maximum single `GPUBuffer` byte size.
  *
  * @param input - The served model URL, limit, timed rounds, prefill sequence, decode prompts, and decode count
  * @returns The measured WebGPU timings, features, adapter info, and buffer counts
  */
-export async function readPageStep4Graphics(
-	input: PageStep4GraphicsInput,
-): Promise<PageStep4GraphicsReading> {
+export async function readPageGraphicsPerformance(
+	input: PageGraphicsPerformanceInput,
+): Promise<PageGraphicsPerformanceReading> {
 	const adapterInfo = await readPageAdapter()
 	const adapter = requireValue(
 		await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }),
@@ -1890,8 +1890,8 @@ export async function readPageStep4Graphics(
 	}
 }
 
-/** Carries one Step 4 Chromium WebGPU backward benchmark: model URL, token sequence, prompt length, segment size, LoRA rank/alpha, and step count. */
-export interface PageStep4BackwardInput {
+/** Carries one Chromium WebGPU backward benchmark: model URL, token sequence, prompt length, segment size, LoRA rank/alpha, and step count. */
+export interface PageBackwardPerformanceInput {
 	readonly url: string
 	readonly limit: number
 	readonly tokens: readonly number[]
@@ -1902,8 +1902,8 @@ export interface PageStep4BackwardInput {
 	readonly steps: number
 }
 
-/** Holds one Step 4 Chromium WebGPU backward reading: step times, losses, norms, and GPU buffer memory ceilings. */
-export interface PageStep4BackwardReading {
+/** Holds one Chromium WebGPU backward reading: step times, losses, norms, and GPU buffer memory ceilings. */
+export interface PageBackwardPerformanceReading {
 	readonly adapter?: PageAdapter
 	readonly features: ShaderFeatures
 	readonly stepMs: readonly number[]
@@ -1915,16 +1915,16 @@ export interface PageStep4BackwardReading {
 }
 
 /**
- * Measures Step 4 `GraphicsBackward` rank-8 LoRA step latency (`L = 256`, `K = 64`) and GPU memory
+ * Measures `GraphicsBackward` rank-8 LoRA step latency (`L = 256`, `K = 64`) and GPU memory
  * ceilings (`maxBufferBytes <= 2 GiB`, peak live GPU buffer bytes `< 1.6 GiB`) on a real model
  * served by range in Chromium.
  *
  * @param input - The served model URL, sequence span, segment width, LoRA hyperparameters, and timed steps
  * @returns The measured step latencies, losses, norms, and GPU buffer byte bounds
  */
-export async function readPageStep4Backward(
-	input: PageStep4BackwardInput,
-): Promise<PageStep4BackwardReading> {
+export async function readPageBackwardPerformance(
+	input: PageBackwardPerformanceInput,
+): Promise<PageBackwardPerformanceReading> {
 	const adapterInfo = await readPageAdapter()
 	const source = await createHTTPSource(input.url)
 	const { size } = source
@@ -2024,8 +2024,8 @@ export async function readPageStep4Backward(
 	}
 }
 
-/** Carries one Step 4 Chromium WebGPU `BatchScheduler` `B=8` concurrent decode benchmark input. */
-export interface PageStep4WebGpuBatchInput {
+/** Carries one Chromium WebGPU `BatchScheduler` `B=8` concurrent decode benchmark input. */
+export interface PageWebGpuBatchInput {
 	readonly url: string
 	readonly limit: number
 	readonly slots: number
@@ -2034,8 +2034,8 @@ export interface PageStep4WebGpuBatchInput {
 	readonly prompts: ReadonlyArray<ReadonlyArray<readonly number[]>>
 }
 
-/** Holds one Step 4 Chromium WebGPU `BatchScheduler` `B=8` concurrent decode benchmark reading. */
-export interface PageStep4WebGpuBatchReading {
+/** Holds one Chromium WebGPU `BatchScheduler` `B=8` concurrent decode benchmark reading. */
+export interface PageWebGpuBatchReading {
 	readonly adapter?: PageAdapter
 	readonly features: ShaderFeatures
 	readonly slots: number
@@ -2056,9 +2056,9 @@ export interface PageStep4WebGpuBatchReading {
  * @param input - Served model URL, context limit, slot count, tokens per slot, rounds, and per-round prompt lists
  * @returns Isolated and batched token rates, prefix hit count, greedy parity, and GPU buffer ceiling
  */
-export async function readPageStep4WebGpuBatch(
-	input: PageStep4WebGpuBatchInput,
-): Promise<PageStep4WebGpuBatchReading> {
+export async function readPageWebGpuBatch(
+	input: PageWebGpuBatchInput,
+): Promise<PageWebGpuBatchReading> {
 	const adapterInfo = await readPageAdapter()
 	const source = await createHTTPSource(input.url)
 	const { size } = source

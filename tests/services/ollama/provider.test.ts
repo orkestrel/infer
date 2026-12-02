@@ -25,7 +25,7 @@ import { INSTRUCT_BASE_DIGEST, INSTRUCT_ROOT, readCheckpointFiles } from '../../
 // learn provider with its default sampler on the Instruct file, through a backbone at its defaults:
 // the fast mode and a 128-token limit. The recording backbone runs every call on that backbone and
 // records each generation's prompt, tokens, and reason, which the provider's report must match.
-describe('a learn provider on SmolLM2-135M-Instruct through createAgent with default options, over 15 Node workers', () => {
+describe('an infer provider on SmolLM2-135M-Instruct through createAgent with default options, over 15 Node workers', () => {
 	const held: {
 		inner?: BackboneInterface
 		recording?: RecordingBackbone

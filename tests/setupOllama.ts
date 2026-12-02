@@ -22,12 +22,12 @@ import type {
 import type { SpeedReading } from './setup.js'
 import type {
 	PageAdapter,
+	PageBackwardPerformanceReading,
 	PageGeneration,
+	PageGraphicsPerformanceReading,
 	PageGreedy,
 	PageSpeedRow,
-	PageStep4BackwardReading,
-	PageStep4GraphicsReading,
-	PageStep4WebGpuBatchReading,
+	PageWebGpuBatchReading,
 } from './setupBrowser.js'
 import type { RegistryFile } from './setupServer.js'
 import type {
@@ -135,9 +135,9 @@ export const HARNESS_PAGE_ARMS: readonly string[] = Object.freeze([
 	'readPageJudge',
 	'readPageKernels',
 	'readPageGeneration',
-	'readPageStep4Graphics',
-	'readPageStep4Backward',
-	'readPageStep4WebGpuBatch',
+	'readPageGraphicsPerformance',
+	'readPageBackwardPerformance',
+	'readPageWebGpuBatch',
 ])
 
 /** Holds the directory, under the workspace's `tmp/`, where the harness writes its readings and Vite its cache. */
@@ -354,7 +354,7 @@ export async function openHarnessPage(options: HarnessPageOptions): Promise<Harn
 		configFile: false,
 		root: WORKSPACE_ROOT,
 		...(project.resolve === undefined ? {} : { resolve: project.resolve }),
-		...(project.optimizeDeps === undefined ? {} : { optimizeDeps: project.optimizeDeps }),
+		optimizeDeps: { ...(project.optimizeDeps ?? {}), noDiscovery: true },
 		publicDir: false,
 		cacheDir: join(HARNESS_ROOT, 'vite'),
 		logLevel: 'error',
@@ -2279,8 +2279,8 @@ export async function readCompressedSpeed(
 	}
 }
 
-/** Holds Step 4 SmolLM2-135M q8_0 CPU speed measurements on physical-core default workers. */
-export interface Step4SmolCpuSpeed {
+/** Holds SmolLM2-135M q8_0 CPU speed measurements on physical-core default workers. */
+export interface SmolCpuSpeed {
 	readonly digest: string
 	readonly workers: number
 	readonly reading: SpeedReading
@@ -2297,7 +2297,7 @@ export interface Step4SmolCpuSpeed {
  * @param runs - The timed runs after warmup
  * @returns The measured decode rate, calibration spread, 1,024-token prefill latency, worker count, and host load
  */
-export async function readStep4SmolCpuSpeed(runs: number): Promise<Step4SmolCpuSpeed> {
+export async function readSmolCpuSpeed(runs: number): Promise<SmolCpuSpeed> {
 	const model = requireValue(
 		OLLAMA_MODELS.find((entry) => entry.key === 'q8'),
 		'the SmolLM2-135M q8_0 model',
@@ -2333,8 +2333,8 @@ export async function readStep4SmolCpuSpeed(runs: number): Promise<Step4SmolCpuS
 	}
 }
 
-/** Holds Step 4 Qwen3.5-0.8B q8_0 CPU decode rate and depth-12 128-token judge latency measurements. */
-export interface Step4QwenCpuSpeed {
+/** Holds Qwen3.5-0.8B q8_0 CPU decode rate and depth-12 128-token judge latency measurements. */
+export interface QwenCpuSpeed {
 	readonly digest: string
 	readonly workers: number
 	readonly decodeRates: readonly number[]
@@ -2356,10 +2356,7 @@ export interface Step4QwenCpuSpeed {
  * @param judgeCalls - The timed depth-12 judge calls after two warmup calls
  * @returns The measured CPU decode rates, calibration spread, judge percentiles, and host load
  */
-export async function readStep4QwenCpuSpeed(
-	rounds: number,
-	judgeCalls: number,
-): Promise<Step4QwenCpuSpeed> {
+export async function readQwenCpuSpeed(rounds: number, judgeCalls: number): Promise<QwenCpuSpeed> {
 	const before = readHostLoad()
 	const card = await readModelFiles()
 	const host = createNodeThreadHost()
@@ -2439,8 +2436,8 @@ export async function readStep4QwenCpuSpeed(
 	}
 }
 
-/** Holds Step 4 `BatchScheduler.step` `B=8` concurrent decode measurements against isolated `Backbone`. */
-export interface Step4BatchReading {
+/** Holds `BatchScheduler.step` `B=8` concurrent decode measurements against isolated `Backbone`. */
+export interface BatchPerformanceReading {
 	readonly digest: string
 	readonly workers: number
 	readonly slots: number
@@ -2497,7 +2494,7 @@ async function runScheduledBatchRound(
  * @param rounds - The interleaved timed rounds after warmup
  * @returns The isolated and batched aggregate token rates, speedup spread, and parity status
  */
-export async function readStep4BatchThroughput(rounds: number): Promise<Step4BatchReading> {
+export async function readBatchThroughput(rounds: number): Promise<BatchPerformanceReading> {
 	const model = requireValue(
 		OLLAMA_MODELS.find((entry) => entry.key === 'q8'),
 		'the SmolLM2-135M q8_0 model',
@@ -2600,8 +2597,8 @@ export async function readStep4BatchThroughput(rounds: number): Promise<Step4Bat
 	}
 }
 
-/** Holds Step 4 single-pass `Backbone.prefixes` vs `L` separate `embed` readings at `L = 128`. */
-export interface Step4PrefixesReading {
+/** Holds single-pass `Backbone.prefixes` vs `L` separate `embed` readings at `L = 128`. */
+export interface PrefixesPerformanceReading {
 	readonly model: string
 	readonly digest: string
 	readonly length: number
@@ -2644,7 +2641,7 @@ async function runSeparateEmbedsRound(
  * @param rounds - The timed rounds after warmup
  * @returns The single-pass and separate timings, speedup factor, and maximum elementwise difference
  */
-export async function readStep4PrefixesSpeed(rounds: number): Promise<Step4PrefixesReading> {
+export async function readPrefixesSpeed(rounds: number): Promise<PrefixesPerformanceReading> {
 	const model = requireValue(
 		OLLAMA_MODELS.find((entry) => entry.key === 'q8'),
 		'the SmolLM2-135M q8_0 model',
@@ -2706,8 +2703,8 @@ export async function readStep4PrefixesSpeed(rounds: number): Promise<Step4Prefi
 	}
 }
 
-/** Holds Step 4 CPU `KernelBackward` rank-8 LoRA step measurements on Qwen3.5-0.8B `q8_0`. */
-export interface Step4CpuBackwardReading {
+/** Holds CPU `KernelBackward` rank-8 LoRA step measurements on Qwen3.5-0.8B `q8_0`. */
+export interface CpuBackwardReading {
 	readonly digest: string
 	readonly workers: number
 	readonly stepMs: readonly number[]
@@ -2727,7 +2724,7 @@ export interface Step4CpuBackwardReading {
  * @param steps - The timed optimizer steps after one warmup step
  * @returns The measured step latencies, losses, norms, and memory bytes
  */
-export async function readStep4CpuBackward(steps: number): Promise<Step4CpuBackwardReading> {
+export async function readCpuBackward(steps: number): Promise<CpuBackwardReading> {
 	const limit = 256
 	const segment = 64
 	const before = readHostLoad()
@@ -2821,12 +2818,14 @@ export function parseShaderFeatures(value: unknown): ShaderFeatures | undefined 
 }
 
 /**
- * Parses the Step 4 Chromium WebGPU speed reply returned by `readPageStep4Graphics`.
+ * Parses the Chromium WebGPU speed reply returned by `readPageGraphicsPerformance`.
  *
  * @param value - The page reply
  * @returns The parsed graphics reading, or undefined when malformed
  */
-export function parseStep4GraphicsReply(value: unknown): PageStep4GraphicsReading | undefined {
+export function parseGraphicsPerformanceReply(
+	value: unknown,
+): PageGraphicsPerformanceReading | undefined {
 	if (!isRecord(value)) return undefined
 	const features = parseShaderFeatures(value.features)
 	const prefillMs =
@@ -2878,12 +2877,14 @@ export function parseStep4GraphicsReply(value: unknown): PageStep4GraphicsReadin
 }
 
 /**
- * Parses the Step 4 Chromium WebGPU backward reply returned by `readPageStep4Backward`.
+ * Parses the Chromium WebGPU backward reply returned by `readPageBackwardPerformance`.
  *
  * @param value - The page reply
  * @returns The parsed backward reading, or undefined when malformed
  */
-export function parseStep4BackwardReply(value: unknown): PageStep4BackwardReading | undefined {
+export function parseBackwardPerformanceReply(
+	value: unknown,
+): PageBackwardPerformanceReading | undefined {
 	if (!isRecord(value)) return undefined
 	const features = parseShaderFeatures(value.features)
 	const stepMs = isArray(value.stepMs) && value.stepMs.every(isNumber) ? value.stepMs : undefined
@@ -2914,14 +2915,12 @@ export function parseStep4BackwardReply(value: unknown): PageStep4BackwardReadin
 }
 
 /**
- * Parses the Step 4 Chromium WebGPU `BatchScheduler` `B=8` reply returned by `readPageStep4WebGpuBatch`.
+ * Parses the Chromium WebGPU `BatchScheduler` `B=8` reply returned by `readPageWebGpuBatch`.
  *
  * @param value - The page reply
  * @returns The parsed WebGPU batch reading, or undefined when malformed
  */
-export function parseStep4WebGpuBatchReply(
-	value: unknown,
-): PageStep4WebGpuBatchReading | undefined {
+export function parseWebGpuBatchReply(value: unknown): PageWebGpuBatchReading | undefined {
 	if (!isRecord(value)) return undefined
 	const features = parseShaderFeatures(value.features)
 	const isolatedRates =
@@ -2959,7 +2958,7 @@ export function parseStep4WebGpuBatchReply(
 }
 
 /** Holds live real-model `InferProvider` `options.schema` grammar-masked decoding proof results. */
-export interface Step4SchemaProofReading {
+export interface SchemaProofReading {
 	readonly model: string
 	readonly vocabulary: number
 	readonly compileMs: number
@@ -2982,9 +2981,7 @@ export interface Step4SchemaProofReading {
  * @param target - Which live model to load (`'smollm2'` or `'qwen35'`)
  * @returns Schema validation outcomes, mask compile latency, and unmasked negative control reading
  */
-export async function readStep4SchemaProof(
-	target: 'smollm2' | 'qwen35',
-): Promise<Step4SchemaProofReading> {
+export async function readSchemaProof(target: 'smollm2' | 'qwen35'): Promise<SchemaProofReading> {
 	const modelPath =
 		target === 'smollm2'
 			? requireValue(

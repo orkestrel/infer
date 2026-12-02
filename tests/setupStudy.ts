@@ -155,7 +155,7 @@ export const STUDY_AGREEMENT_REPLAY = join(
 
 /**
  * Holds the committed guides item 2's sealed set was drawn over: the guides of `@orkestrel/scaffold`
- * 0.0.145 as gzipped JSON, which `.orkestrel/learn/research/guides/draw.ts` draws.
+ * 0.0.145 as gzipped JSON, which `studies/generators/drawGuides.ts` draws.
  */
 export const STUDY_GUIDES_FIXTURE = join(
 	WORKSPACE_ROOT,
@@ -188,7 +188,7 @@ export const STUDY_AGREEMENT_FIGURES: Readonly<Record<string, number>> = Object.
 export const STUDY_SEALED_SEED = 20_261_122
 
 /**
- * Holds each stratum's size in the fresh set: the item 2 sizing formula (`.orkestrel/learn/plan.md` § State, `bb24b76`), with the non-ASCII stratum capped at
+ * Holds each stratum's size in the fresh set: the item 2 sizing formula (commit `bb24b76`, `v0.0.1`), with the non-ASCII stratum capped at
  * 86 main and 60 reserve where the formula reads 342, for the day's deadline.
  */
 export const STUDY_SEALED_SIZES: Readonly<Record<StudyAgreementStratumName, StudyAgreementSize>> =
@@ -284,7 +284,7 @@ export const STUDY_QWEN_SEED = 20_261_125
 /**
  * Holds each stratum's size in the Qwen3.5 set. A main of 15 reaches the floor of 384 decisive
  * positions at the forward probe's yield, 218 decisive of 256 positions over 8 prompts, so 27 a
- * prompt (`.orkestrel/learn/research/qwen.md` § 12). A reserve of 15 reaches it at 13 a prompt. The
+ * prompt (the Qwen3.5 forward probe yield recorded at tag `v0.0.1`, `60bd63db`). A reserve of 15 reaches it at 13 a prompt. The
  * long stratum's reserve of 9 reaches it at 16 a prompt, and stops there because each of its
  * prompts holds 1,024 to 1,980 tokens for both sides to read. The digits stratum's reserve of 5
  * reaches it at 20 a prompt: the probe's digits prompt was decisive at all 32 positions, and the
@@ -1462,11 +1462,11 @@ export async function readStudySetFiles(
 }
 
 /**
- * Holds nested `@orkestrel/*` copies under `@orkestrel/ollama` and `@orkestrel/study`
- * (`@orkestrel/agent` and `@orkestrel/console`), which the tracked profiles' `roots` omit; the
- * loader proof admits each one present.
+ * Holds `@orkestrel/*` dependencies omitted from the tracked profiles' `roots` (`@orkestrel/agent`
+ * and hoisted or nested `@orkestrel/console`); the loader proof admits each root present on disk.
  */
 export const STUDY_NESTED_ROOTS: readonly string[] = Object.freeze([
+	'node_modules/@orkestrel/console',
 	'node_modules/@orkestrel/ollama/node_modules/@orkestrel/agent',
 	'node_modules/@orkestrel/study/node_modules/@orkestrel/agent',
 	'node_modules/@orkestrel/study/node_modules/@orkestrel/console',

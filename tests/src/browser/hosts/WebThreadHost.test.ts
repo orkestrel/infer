@@ -105,7 +105,7 @@ describe('WebThreadHost', () => {
 		await host.destroy()
 	})
 
-	it('rejects with ABORT and the reason as its cause when the caller aborts mid-start with a learn error', async () => {
+	it('rejects with ABORT and the reason as its cause when the caller aborts mid-start with an infer error', async () => {
 		const host = new WebThreadHost({ size: 2, timeout: 10_000 })
 		onTestFinished(() => host.destroy())
 		const reason = new InferError('caller reason', { code: 'FORMAT' })

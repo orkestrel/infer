@@ -1421,7 +1421,7 @@ describe('byte and range helpers', () => {
 		})
 	})
 
-	it('keeps a learn error, maps an aborted signal to ABORT, and wraps the rest as SOURCE', () => {
+	it('keeps an infer error, maps an aborted signal to ABORT, and wraps the rest as SOURCE', () => {
 		const owned = new InferError('Owned.', { code: 'FORMAT' })
 		expect(buildSourceError(owned, 'x')).toBe(owned)
 		const host = new Error('ENOENT')
@@ -1437,7 +1437,7 @@ describe('byte and range helpers', () => {
 		})
 	})
 
-	it('reports an aborted read as ABORT even when the host rejects with a learn error reason', () => {
+	it('reports an aborted read as ABORT even when the host rejects with an infer error reason', () => {
 		const reason = new InferError('caller reason', { code: 'FORMAT' })
 		const aborted = buildSourceError(reason, 'x', AbortSignal.abort(reason))
 		expect(aborted).not.toBe(reason)
@@ -5376,7 +5376,7 @@ describe('thread helpers', () => {
 		expect(wrapThreadError(cause, new AbortController().signal)).toMatchObject({ code: 'THREAD' })
 	})
 
-	it('names the start bound when it passed, under the caller abort and a learn error', () => {
+	it('names the start bound when it passed, under the caller abort and an infer error', () => {
 		const cause = new Error('timed out')
 		const bounded = wrapThreadError(cause, undefined, 250)
 		expect(bounded).toMatchObject({ code: 'THREAD', context: { timeout: 250 }, cause })
@@ -5391,7 +5391,7 @@ describe('thread helpers', () => {
 		expect(wrapThreadError(known, undefined, 250)).toBe(known)
 	})
 
-	it('reports an aborted start as ABORT with the reason as its cause, even when that reason is a learn error', () => {
+	it('reports an aborted start as ABORT with the reason as its cause, even when that reason is an infer error', () => {
 		const reason = new InferError('caller reason', { code: 'FORMAT' })
 		const aborted = wrapThreadError(reason, AbortSignal.abort(reason))
 		expect(aborted).not.toBe(reason)
@@ -5560,7 +5560,7 @@ describe('thread helpers', () => {
 		expect(describeThreadProgram({ source: 'x', ['k'.repeat(1000)]: 1 }).length).toBeLessThan(200)
 	})
 
-	it('refuses every hostile value as a program with a learn error, reading no accessor', () => {
+	it('refuses every hostile value as a program with an infer error, reading no accessor', () => {
 		const reads = createRecorder<readonly []>()
 		const accessor = Object.defineProperty({}, 'source', {
 			enumerable: true,
@@ -5666,7 +5666,7 @@ describe('raceThreadStart', () => {
 		expect(scopes.calls.map(([scope]) => scope.aborted)).toStrictEqual([true])
 	})
 
-	it('passes a learn error through, and awaits an asynchronous stop before it rejects', async () => {
+	it('passes an infer error through, and awaits an asynchronous stop before it rejects', async () => {
 		const failure = new InferError('Worker thread 0 failed to start: LinkError', {
 			code: 'THREAD',
 			context: { worker: 0 },

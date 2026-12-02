@@ -45,7 +45,7 @@ import { describe, expect, it } from 'vitest'
 // tests/services/ollama/fixtures/draft.json, one sealed result a scenario; one pair is run again
 // here from this source. The reserve and open rows are not scored. The sealed `tokens` rule
 // (studies/draft/rubric.json) is unmet on its Ollama half: main-4 leaves both of Ollama's rows at
-// position 10. `.orkestrel/learn/plan.md` § Stops, Numerics, reports a non-decisive margin and
+// position 10. `guides/infer.md` § Agreement with Ollama reports a non-decisive margin and
 // never stops on it, so no first difference may sit at a decisive position.
 
 describe('Drafter', () => {
@@ -143,7 +143,7 @@ describe('Drafter', () => {
 		).toEqual([['main-4', 10, 10, 10, 10]])
 	})
 
-	// `.orkestrel/learn/plan.md` § Stops, Numerics: "A non-decisive margin is reported, never a stop".
+	// `guides/infer.md` § Agreement with Ollama: "A non-decisive margin is reported, never a stop".
 	it('differs from Ollama first at no decisive position, on either run of a main pair', async () => {
 		const rows = requireValue(
 			parseStudyQwen35Rows(

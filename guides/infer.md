@@ -878,8 +878,8 @@ spinning wait with the `THREAD` code for a worker that fails after the start.
 
 Step 2's readings come from one pass of solo tickets on 2026-11-30, on the same Intel Core i7-10700
 beside an NVIDIA GeForce GTX 1660 SUPER, each case's printed lines recorded in
-`.orkestrel/learn/research/step2-probes/README.md` § `s2-read`, and the encoder's in the same file's
-§ `s2-encoder`. Each comparison interleaves its sides over 5 rounds after one unread round, and
+the immutable release tag `v0.0.1` (`60bd63db`, Step 2 solo readings), and the encoder's in the same
+tag. Each comparison interleaves its sides over 5 rounds after one unread round, and
 gives the median ratio with its lowest and highest round beside an identical-sides calibration
 (the generation, image, draft, and harness arms check identical-sides calibration medians inside
 `FIRST_BAND`, `[0.8, 1.25]`, with 1-worker separation in `generation.test.ts`). The CPU sides run in the fast mode on 15 workers at a 512-token limit, over a
@@ -934,7 +934,7 @@ readings hold:
   It read 11.70 before that table, and the user's ruling of 2026-11-30 settles the reading as read
   (`tests/services/ollama/generation.test.ts`, `describe('the 640 × 480 image prompt’s first token
   against a dedicated Ollama daemon over 15 Node workers')`; the record,
-  `.orkestrel/learn/research/step2-probes/README.md` § `s2-read` and § `s2-gelu`).
+  the immutable release tag `v0.0.1` (`60bd63db`, Step 2 solo readings)).
 - **The kernels.** `harness kernels page` times each format's multiply at 1 and 64 tokens in the
   page, the median of 9 repeats. On the page's CPU kernels: `Q8_0` 0.035 and 0.255 ms against
   0.015 and 0.130 ms for F32 at its shape, `Q5_0` 0.020 and 0.295 against 0.005 and 0.130, `Q4_K`
@@ -946,7 +946,8 @@ readings hold:
   SmolLM2-135M-Instruct's three Ollama files in the page to Node's strict tokens on the CPU half,
   and the graphics half writes the same count of tokens on the hardware adapter.
 
-Step 4's readings come from solo runs of [`tests/services/ollama/step4.test.ts`](../tests/services/ollama/step4.test.ts)
+Step 4's readings come from solo runs of [`tests/services/ollama/performance.test.ts`](../tests/services/ollama/performance.test.ts)
+and [`tests/services/ollama/schema.test.ts`](../tests/services/ollama/schema.test.ts)
 on 2026-12-01 on the same Intel Core i7-10700 beside the NVIDIA GeForce GTX 1660 SUPER
 (`{"vendor":"nvidia","architecture":"turing","fallback":false}`, WebGPU `subgroups` and `f16`
 active):
@@ -1137,6 +1138,7 @@ Infer disagrees with Ollama at 74 positions, none decisive. Each of infer's pick
 Ollama's listed alternatives, so each margin is exact, and the largest is 0.159 nats. Infer's rows
 for both arms took 51,991 token forwards, each a prompt token or a forced position, in 1,033.4 s,
 or 19.88 ms a forward, on the host of the speed readings while another session's runs shared it.
+A non-decisive margin is reported, never a stop; no first difference may sit at a decisive position.
 
 Infer reads Ollama's `qwen3.5:4b-q4_K_M` blob of 2,648,593,216 bytes, and `backbone.digest` equals
 its SHA-256, `a9d0a3e1d8c91732a3812becd31f8d4a8ff57414903f226306069f0437e2ac50`. Its prompts are the
@@ -1241,7 +1243,7 @@ backbone over `createGraphicsForward`, in the pinned Chromium on the NVIDIA card
 adapter, with the `q8_0` file served by byte range through `createRangeHandler` and its digest
 asserted. On 2026-11-30, over both halves of the set, the 197 scenarios the CPU reading reads,
 every decisive position of every stratum agrees, as recorded in
-`.orkestrel/learn/research/step2-probes/README.md` § `s2-read`. The control subset agrees at the
+the immutable release tag `v0.0.1` (`60bd63db`, Step 2 solo readings). The control subset agrees at the
 bar in every stratum with its one-position shift below it, and the exponent flip in
 `blk.0.ssm_out.weight` reads below the bar and below the clean subset in every stratum. Read
 through the same fixed-length `predict` loop as the page's CPU half on Web Workers, the graphics
@@ -1288,7 +1290,7 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
     A fast-mode body with relaxed instructions comes in when a profile shows `recur` holding a
     share of a forward worth the change: on 2026-11-29 it held 2.4% of the kernel threads' self
     time in a Qwen3.5-0.8B forward on 15 Node workers
-    (`.orkestrel/learn/research/step2-probes/README.md` § `s2-baseline`).
+    (the immutable release tag `v0.0.1`, `60bd63db`, Step 2 solo readings).
   - **Arithmetic `log1p`, `cos`, and `sin`.** The softplus reads the host's `Math.log1p`, and the
     rotary table the host's `Math.cos` and `Math.sin`, in both modes, and Node and Chromium return
     doubles one unit apart from them on a share of inputs. Arithmetic functions come in when a
@@ -1339,7 +1341,7 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
     `'F32'`, `'F16'`, and `'Q8_0'` attention KV caches (`cache` option) across `KernelForward`,
     `GraphicsForward`, and `WorkerForward`. `DeltaState` matrices always remain `'F32'`.
   - **The Cache API beside IndexedDB:** both held the 811,843,520-byte file with equal digests in
-    Playwright's Chromium (`.orkestrel/learn/research/step2-probes/README.md` § `s2-adapter`), so
+    Playwright's Chromium (the immutable release tag `v0.0.1`, `60bd63db`, Step 2 solo readings), so
     `CachedSource` keeps IndexedDB, through `@orkestrel/indexeddb`.
   - **A per-device choice among compressed files** is the consumer's policy: each compressed file
     runs on the graphics half, and the following bullet states what its timing reads.
@@ -1492,8 +1494,8 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
 - **The graphics half on a slow card.** A pass the device has started can't stop partway, so an
   abort waits for the pass running when it lands. On the integrated Intel UHD Graphics 630, at the
   defaults, Qwen3.5-0.8B's 1,713-row prompt returned in 9 passes of 5.7 to 6.5 s, so an abort there
-  waits up to about 6.5 s, which no bar covers (`.orkestrel/learn/research/step2-probes/README.md`
-  § `s2-submit`). A device lost after the readback fails names its loss in the `DEVICE` refusal
+  waits up to about 6.5 s, which no bar covers (the immutable release tag `v0.0.1`, `60bd63db`,
+  Step 2 solo readings). A device lost after the readback fails names its loss in the `DEVICE` refusal
   only when the device reports it within one host task; a loss the graphics process reports later
   leaves the refusal without it. A bound on the abort's wait comes in when a consumer runs the
   graphics half on such a card.
