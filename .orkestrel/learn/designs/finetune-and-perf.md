@@ -365,8 +365,8 @@ Wave 4E settled measurements (2026-12-01, Intel Core i7-10700 + NVIDIA GeForce G
 Author three explicit Markdown decision and state-transition matrices evaluated by `@orkestrel/test` (`parseMatrix`, `evaluateMatrix`, `createStateScenario`, `scanMatrixCoverage`):
 
 1. **`../train/tests/fixtures/matrices/trainer.md` (`Finetuner` Lifecycle & Mode Matrix):**
-   - **Axes:** `mode` (`'adapter' | 'section'`), `rotation` (`'static' | 'lisa'`), `host` (`'cpu' | 'webgpu'`), `resume` (`'fresh' | 'matching' | 'mismatchedBase' | 'mismatchedDataset'`), `provenance` (`'clean' | 'hostedMarker'`), `calibration` (`'zeroFlipExists' | 'allScalesFlip'`), `signal` (`'none' | 'abortedMidSegment' | 'destroyed'`).
-   - **Verified outcomes & impossible states:** Hosted provenance throws `'ARGUMENT'` before step `1`; mismatched checkpoint `base`/`dataset` throws `'BINDING'`; `mode === 'adapter'` with `section` settings throws `'ARGUMENT'`; `abortedMidSegment` rejects with `'ABORT'` leaving checkpoint store free of `.part` orphans; `matching` resume equals uninterrupted run bit-for-bit.
+   - **Axes:** `mode` (`'adapter' | 'section'`), `rotation` (`'static' | 'lisa'`), `host` (`'cpu' | 'webgpu'`), `resume` (`'fresh' | 'matching' | 'base' | 'dataset'`), `provenance` (`'clean' | 'hosted'`), `calibration` (`'safe' | 'unsafe'`), `signal` (`'active' | 'aborted' | 'destroyed'`).
+   - **Verified outcomes & impossible states:** Hosted provenance throws `'ARGUMENT'` before step `1`; mismatched checkpoint `base`/`dataset` throws `'BINDING'`; `mode === 'adapter'` with `section` settings throws `'ARGUMENT'`; `aborted` signal rejects with `'ABORT'` leaving checkpoint store free of `.part` orphans; `matching` resume equals uninterrupted run bit-for-bit.
 2. **`tests/fixtures/matrices/batchScheduler.md` (`BatchScheduler` State & Slot Matrix):**
    - **States:** `idle` -> `prefilling` -> `decoding` -> `settled` | `aborted` | `evicted` | `destroyed`.
    - **Axes:** `mixer` (`'attention' | 'hybrid'`), `prefix` (`'miss' | 'exact' | 'partial'`), `cache` (`'float' | 'half' | 'quantized'`), `pressure` (`'available' | 'queued'`), `event` (`'step' | 'adapt' | 'abort' | 'destroy'`).
