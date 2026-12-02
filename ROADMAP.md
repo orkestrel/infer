@@ -7,7 +7,7 @@ decisions and text generation for the Llama family and for Qwen3.5, from compres
 GGUF files, at full strength on a server and in a browser, each on its own and the two together.
 `@orkestrel/train`'s `ROADMAP.md` carries the training half. Every item holds `.orkestrel/learn/tenets.md`.
 
-Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-closed`), Step 3 (`f85c7438`, `VERDICT: PASS`), and Step 4 (`485abdae`, `VERDICT: PASS`; closing items 6, 9, 11, 20a, 22, and the forward/diagnostic portions of item 23 alongside `@orkestrel/train` items 2, 3, 4, 5, 8, 11a, 12, and 14) are closed. Closed items leave this file without reusing their numbers. Step 5 renames `@orkestrel/learn` to `@orkestrel/infer` and publishes alongside `@orkestrel/train`.
+Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-closed`), Step 3 (`f85c7438`, `VERDICT: PASS`), Step 4 (`485abdae`, `VERDICT: PASS`; closing items 6, 9, 11, 20a, 22, and the forward/diagnostic portions of item 23 alongside `@orkestrel/train` items 2, 3, 4, 5, 8, 11a, 12, and 14), and Step 5 (`60bd63db`, `@orkestrel/infer@0.0.1` and `@orkestrel/train@0.0.1` live on npm) are closed. Closed items leave this file without reusing their numbers. Steps **6a–10** cover `0.0.2+`.
 
 - **10.** When a unit shows a kernel needs to write a typed array its caller passed in, put the
   output-parameter exemption to the user. U10 showed one need: widening the base straight into the
@@ -20,18 +20,17 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
   `DIGEST_PATTERN`, and replace infer's `SHA256_PATTERN` with it.
 - **15.** Item 2's agreement read ran as a Study through `@orkestrel/study` (2026-11-21), but kept a
   hand-built set digest. At the next sealed read, take the set's digest from `@orkestrel/study` in
-  place of the hand-built one, after a probe proves the two equal on item 2's sealed set. At the next
-  `@orkestrel/study` pass, fix the three defects item 2 met: its keyed replay re-verifies the whole
-  sealed result for each trial, which is too slow at 336 trials; its loader refuses `worker_threads`;
-  and `@orkestrel/study/server` imports `@orkestrel/agent` statically. Item 4 met a fourth: Study runs
-  one trial or all of them, not a resumable group within a time budget, so the Qwen3.5 recording paid
-  one startup per trial (`.orkestrel/debrief.md` D97); add optional sequential betting `e`-process
-  early-stop hooks (`train` `#20`) to reject bad parameter sweeps early with Ville `alpha <= 0.05`
-  guarantees.
-- **17.** At the next `@orkestrel/test` pass, add a host-load reader to its server face, reading the
-  CPU busy share and free memory over a measurement, so every speed reading reports the host's other
-  load from one shared reader, as `.claude/rules/quality.md` § Performance asks. Item 2's speed
-  probes built five copies of one.
+  place of the hand-built one, after a probe proves the two equal on item 2's sealed set. Before
+  Step 7b and Step 8 open, fix five `@orkestrel/study` defects in a dedicated pass (`2.5–3.5 h`):
+  its keyed replay re-verifies the whole sealed result per trial (too slow at 336 trials); its
+  loader refuses `worker_threads`; `@orkestrel/study/server` imports `@orkestrel/agent` statically;
+  `ArtifactLoader` requires manual `STUDY_NESTED_ROOTS` entries (`tests/setupStudy.ts:1469`) instead
+  of auto-admitting transitive `node_modules/@orkestrel/*` inside trusted Study roots; and Study
+  lacks resumable trial groups within a time budget (`.orkestrel/debrief.md` D97, D104), alongside
+  optional sequential betting `e`-process early-stop hooks (`train` `#20`, Ville `alpha <= 0.05`).
+- **17.** Right ahead of `#30` in Step 6a (`1.0 h`), add a host-load reader to `@orkestrel/test/server`
+  reading CPU busy share and free memory over a measurement, so every speed reading and `#30`
+  release snapshot reads host load from one shared helper (`.claude/rules/quality.md` § Performance).
 - **18.** When a second package streams text from token bytes, or draws from logits, move infer's
   text assembly (`buildCompletion`, `computeStopHoldback`, and `isStop`) or its sampler out of infer,
   after `@orkestrel/codec`. A new package for them is the user's call.
@@ -114,31 +113,33 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
   pacing behind measured inter-token stalls, one `k >= 4` / post-`#32` Varentropy `T = 0` horizon
   re-read (shelved permanently on a second miss), and wider quantization/host coverage read through
   item `#30` after functional milestones ship, on the user's word.
-- **30.** **Opt-in zero-overhead `'trace'` telemetry contract and bottleneck ledger** (Step 6 opening,
-  `3 to 4 h`, paired with `@orkestrel/train` `#21`; `.orkestrel/learn/research/bottlenecks.md`): add an
-  optional `trace?: { record(name, value) }` boundary contract (`< 1 ns` branch when absent, zero kernel
-  loops or extra GPU readbacks, `BatchScheduler.stats` reuse, concurrent inter-token gap `p50`/`p95`),
-  a `@orkestrel/probe` zero-overhead receipt, and `studies/collectBottlenecks.ts` committing 5-run
-  median/spread JSONs under `studies/bottlenecks/` (recording the `0.0.1` baseline first) to render
-  `research/bottlenecks.md` automatically per release.
-- **31.** **Doeblin–Thorisson Maximal Coupling in `Drafter` / `Backbone.#walk` at `T > 0`** (Step 6,
-  `2 to 3 h`, after `#30`; `.orkestrel/learn/research/math-physics-frontiers.md` `P4`): keep greedy
-  `T = 0` bit-identical while coupling stochastic `T > 0` proposals (`min(1, p/q)` accept, residual
-  drawn from `max(p - q, 0) / D_TV`); must hold `TV <= 0.01` over `50k` draws against undrafted runs
-  and beat or match undrafted `Qwen3.5-0.8B` `T = 0.8` latency or stay disabled above `T = 0`.
-- **32.** **Resting-only `F16` `DeltaState` prefix snapshots** (Step 6/8, `1.5 to 2 h`, after `#30`;
+- **30.** **Opt-in zero-overhead boundary telemetry contract and bottleneck ledger** (Step 6a opening,
+  `3 to 4 h`, after `#17` and paired with `@orkestrel/train` `#21`; `.orkestrel/learn/research/bottlenecks.md`):
+  resolve the public option name ahead of landing types (`'trace'` collides with `@orkestrel/train`
+  `traceHead`/`traceSections`, `D110`), add the `< 1 ns`-off-path boundary hook (`BatchScheduler.stats`
+  reuse, zero kernel loops or extra GPU readbacks, concurrent inter-token gap `p50`/`p95`), a
+  `@orkestrel/probe` zero-overhead receipt, and `studies/collectBottlenecks.ts` committing the initial
+  `0.0.1` 5-run baseline JSON under `studies/bottlenecks/` before other `src` edits so `bottlenecks.md`
+  updates deterministically per release.
+- **31.** **Doeblin–Thorisson Maximal Coupling in `Drafter` / `Backbone.#walk` at `T > 0`** (Step 6b,
+  `2 to 3 h`, after `#30`; `.orkestrel/learn/research/math-physics-frontiers.md` `P4`): track the
+  rehearsal generator in Step 6b opening, keep greedy `T = 0` bit-identical while coupling
+  stochastic `T > 0` proposals (`min(1, p/q)` accept, residual drawn from `max(p - q, 0) / D_TV`);
+  must hold `TV <= 0.01` over `50k` draws against undrafted runs and beat or match undrafted
+  `Qwen3.5-0.8B` `T = 0.8` latency or stay disabled above `T = 0`.
+- **32.** **Resting-only `F16` `DeltaState` prefix snapshots** (Step 6b, `1.5 to 2 h`, after `#30`;
   `math-physics-frontiers.md` `P6`): keep live `#deltaPool` strictly `F32` while narrowing cached
   resting prefix snapshots once to binary16 (`19.3 -> 9.65 MiB` per `0.8B` slot, `<= 0.52x` bytes)
   with `F32` fallback on out-of-range values, `100%` sealed token match, and read error `<= 5e-4`.
 - **33.** **Counter-seeded unbiased stochastic rounding primitive & opt-in `BF16` LISA overlay compaction**
-  (Step 7 opening, `1 to 1.5 h`, paired with `@orkestrel/train` `#18`; `math-physics-frontiers.md` `P3`):
+  (Step 7a opening, `1 to 1.5 h`, paired with `@orkestrel/train` `#18`; `math-physics-frontiers.md` `P3`):
   add stateless `u32` hash dithering `(seed, step, tensor, index)` to `encodeCompactTensor` (`BF16`
   overlays, zero extra bytes, exact zero-delta preservation, bit-exact `5 + 5` checkpoint resume).
-- **34.** **Difference-form Compact `WY` (`C = 64`) Chunkwise Gated DeltaNet backward & prefill** (Step 8,
-  `0.5 h` 1-block CPU+WebGPU rehearsal then `3 to 4 h` if rehearsal shows `>= 15%` step-time or `>= 10%`
-  peak-memory gain; `math-physics-frontiers.md` `P6`): replace 64 sequential rank-1 steps with `(I + L) T = I`
-  triangular solves and chunk `GEMM`s (`<= 2.1 MiB` vs `68.16 MiB` scratch), using pairwise
-  difference decays `exp(Lambda_t - Lambda_s)` exclusively.
+- **34.** **Difference-form Compact `WY` (`C = 64`) Chunkwise Gated DeltaNet backward & prefill** (Step 6a
+  `0.5 h` 1-block CPU+WebGPU rehearsal, then Step 8 `3 to 4 h` if rehearsal shows `>= 15%` step-time
+  or `>= 10%` peak-memory gain; `math-physics-frontiers.md` `P6`): replace 64 sequential rank-1 steps
+  with `(I + L) T = I` triangular solves and chunk `GEMM`s (`<= 2.1 MiB` vs `68.16 MiB` scratch), using
+  pairwise difference decays `exp(Lambda_t - Lambda_s)` exclusively.
 - **35.** **Per-block `U_32` Rademacher–Walsh–Hadamard `'Q4_0'` paged KV cache** (Track B, triggered
   only when a long-context workload exceeds the `Q8_0` KV arena budget and real-model RoPE keys clear
   `cos >= 0.995` over unrotated `'Q4_0'`, `3 to 4 h`; `math-physics-frontiers.md` `P1b`): head-wide
