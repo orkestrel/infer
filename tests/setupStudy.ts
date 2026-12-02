@@ -171,7 +171,7 @@ export const STUDY_GUIDES_DIGEST =
 	'ef4c6d974634049b87643437d0e810e5313a6f0e2b54371e32d88d7d07b70079'
 
 /**
- * Holds item 2's committed SmolLM2-135M-Instruct figures, as `guides/learn.md` § Agreement with
+ * Holds item 2's committed SmolLM2-135M-Instruct figures, as `guides/infer.md` § Agreement with
  * Ollama records them: per stratum, the decisive positions read, every one of which agrees.
  */
 export const STUDY_AGREEMENT_FIGURES: Readonly<Record<string, number>> = Object.freeze({
@@ -1462,12 +1462,14 @@ export async function readStudySetFiles(
 }
 
 /**
- * Holds the nested `@orkestrel/agent` copies `@orkestrel/ollama` 0.0.45 and `@orkestrel/study` 0.0.29
- * install, which the tracked profiles' `roots` omit; the loader proof admits each one present.
+ * Holds nested `@orkestrel/*` copies under `@orkestrel/ollama` and `@orkestrel/study`
+ * (`@orkestrel/agent` and `@orkestrel/console`), which the tracked profiles' `roots` omit; the
+ * loader proof admits each one present.
  */
 export const STUDY_NESTED_ROOTS: readonly string[] = Object.freeze([
 	'node_modules/@orkestrel/ollama/node_modules/@orkestrel/agent',
 	'node_modules/@orkestrel/study/node_modules/@orkestrel/agent',
+	'node_modules/@orkestrel/study/node_modules/@orkestrel/console',
 ])
 
 /**

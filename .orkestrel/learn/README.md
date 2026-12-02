@@ -1,6 +1,6 @@
 # Campaign Index (`.orkestrel/learn/`)
 
-Step 2 (`bb24b76`, tag `learn-step2-closed`, `VERDICT: PASS`), Step 3 (`f85c7438` / `train` `7f0bea4`, `VERDICT: PASS`), and Step 4 (`485abdae` / `train` `5a2d038`, `VERDICT: PASS`) are closed. **Step 5** (renaming `@orkestrel/learn` -> `@orkestrel/infer`, adopting the latest published `@orkestrel/*` wave, verifying fresh-clone release gates + consumer smoke run, and publishing `@orkestrel/infer@0.0.1` and `@orkestrel/train@0.0.1`) is **active**, while Steps 6–10 live in `ROADMAP.md` (`#10–#29`) and `../train/ROADMAP.md` (`#6–#17`). Per user direction (`tenets.md`), `.orkestrel/learn/` remains in place until Step 6 migrates active post-v1 records to `.orkestrel/infer/` and `studies/`.
+Step 2 (`bb24b76`, tag `learn-step2-closed`, `VERDICT: PASS`), Step 3 (`f85c7438` / `train` `7f0bea4`, `VERDICT: PASS`), and Step 4 (`485abdae` / `train` `5a2d038`, `VERDICT: PASS`) are closed. **Step 5** (renaming `@orkestrel/learn` -> `@orkestrel/infer`, adopting the latest published `@orkestrel/*` wave, verifying fresh-clone release gates + consumer smoke run, and publishing `@orkestrel/infer@0.0.1` and `@orkestrel/train@0.0.1`) is **active**, while Steps 6–10 live in `ROADMAP.md` (`#10–#35`) and `../train/ROADMAP.md` (`#6–#21`). Per user direction (`tenets.md`), `.orkestrel/learn/` remains in place until Step 6 migrates active post-v1 records to `.orkestrel/infer/` and `studies/`.
 
 ## Root Campaign Files
 
