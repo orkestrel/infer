@@ -2,66 +2,22 @@ Each item is a chunk that reaches green before the next. An item keeps its numbe
 item leaves this file and its number is never reused, so a commit message citing an item by number
 stays true.
 
-The user ruled this sequence on 2026-11-20 as the definition of a finished `@orkestrel/learn`. It runs
+The user ruled this sequence on 2026-11-20 as the definition of a finished `@orkestrel/infer`. It runs
 decisions and text generation for the Llama family and for Qwen3.5, from compressed or full-precision
 GGUF files, at full strength on a server and in a browser, each on its own and the two together.
 `@orkestrel/train`'s `ROADMAP.md` carries the training half. Every item holds `.orkestrel/learn/tenets.md`.
 
-On 2026-11-28 the user ordered the rest as five steps (`.orkestrel/learn/plan.md` § Sequence), and
-kept every piece before publication: "they are still important parts of the packages, I wouldn't
-want to publish without them". Items 4 and 7 closed in step 1 (`learn-step1-closed`, `36187ae`;
-audit closed at `60c3611` on 2026-11-29). Item 5 closed in step 2 on 2026-11-30
-(`learn-step2-closed`, `bb24b76`; independent `orkestrel-falsify` audit closed at `a153502`,
-`VERDICT: PASS`). Step 3 (`.orkestrel/learn/designs/prepare-finetuning.md`, item 16 and item 6's
-preparation loader alongside `@orkestrel/train` item 2's file formats) closed on 2026-12-01
-(`.orkestrel/learn/step3-audit-verdict.md`, `VERDICT: PASS`; `@orkestrel/template@0.0.18`
-`3bb22d7`, `@orkestrel/learn` `f85c7438`, `@orkestrel/train` `7f0bea4`). Step 4 (Waves 4A–4D,
-`.orkestrel/learn/designs/step4-scope-audit.md` and `.orkestrel/learn/designs/finetune-and-perf.md`)
-executes item 6 alongside pulled items 9, 11, 20a (`traceSections`), 22, 23, continuous batching
-(`BatchScheduler.step`, paged KV, prefix cache, `F16`/`Q8_0` KV across CPU and WebGPU), WASM SIMD
-(`2x4` `F32`/`BF16` and `4x4` quantized block tiling, Relaxed `i8 * u7` dot on `Q5_0`/`Q4_K`/`Q6_K`,
-adaptive worker sizing), and Chromium WebGPU acceleration (`subgroups`,
-`shader-f16`, 2D tiled GEMM, GPU `argmax`/`topK`, off-main-thread `WorkerForward`) paired with
-`@orkestrel/train` items 2, 3, 4, 5, 8, 11a (`diffWeights`), 12, and 14. The release follows in
-step 5.
+Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-closed`), Step 3 (`f85c7438`, `VERDICT: PASS`), and Step 4 (`485abdae`, `VERDICT: PASS`; closing items 6, 9, 11, 20a, 22, and the forward/diagnostic portions of item 23 alongside `@orkestrel/train` items 2, 3, 4, 5, 8, 11a, 12, and 14) are closed. Closed items leave this file without reusing their numbers. Step 5 renames `@orkestrel/learn` to `@orkestrel/infer` and publishes alongside `@orkestrel/train`.
 
-- **6.** Load the adapters `@orkestrel/train` writes: GGUF LoRA adapters that llama.cpp also reads, over
-  both families, in decisions and generation. Its loader and four-runtime unmerged/merged GGUF LoRA
-  plus PEFT interop landed in step 3 (`f85c7438`).
-  - Because `ollama.exe` `0.40.19` removed runtime LoRA `ADAPTER` support (2026-11-30 probe and
-    user ruling), runtime unmerged GGUF LoRA interop is proved against `learn` and bundled
-    `llama.cpp` (`llama-server --lora`) across both families, while `ollama.exe` `0.40.19` loads and
-    serves `@orkestrel/train`'s `mergeGGUF`-merged weights through `/api/create` on both families.
-  - Step 4 Wave 4D closes item 6 with `@orkestrel/train` item 2, when learn and bundled `llama.cpp`
-    load train's fitted adapter across both families, `ollama.exe` `0.40.19` serves the `mergeGGUF`-merged
-    file (`Q8_0` and `F32`), and both LoRA and surgical/LISA section-retrained models beat the
-    untrained headroom on `../train/studies/records/` (`permit` `countFlips <= 0.01875`, user rulings
-    of 2026-11-28 and 2026-11-30).
-  - After `@orkestrel/learn` and `@orkestrel/train` publish, after rows exist that no hosted model
-    wrote or labelled (`.orkestrel/learn/tenets.md`, "Provenance"; the user, 2026-11-25 and
-    2026-11-28), read a Qwen3.5 decision head against SmolLM2's on a sealed set, the memory
-    study's formal-record corrections on a fresh sealed study-register set against `tev1`
-    (`713e0af`), and item 6's fine-tuned adapter against `tev1`.
-
-Items 9 onward list Step 4 pulled capabilities and post-publish triggered items (retired items 8 and 16 closed in main and `@orkestrel/template@0.0.18`).
-
-- **9.** **Pulled into Step 4 Wave 4A (`s4-learn-core-math`):** emit fused WASM `normalize`, `rotate`,
-  `unit`, `decay`, and `add` exports in `buildKernel` (dispatched across worker shares; `f64` lane
-  order under `strict` keeping `PARITY_DIGEST` bit-equal and vectorized `f32x4` under `strict: false`),
-  eliminating scalar JS loops across both inference and Step 4 training passes while targeting
-  `<= 390 ms` p50 on depth-12 `Qwen3.5-0.8B` (under the 450 ms bar).
 - **10.** When a unit shows a kernel needs to write a typed array its caller passed in, put the
   output-parameter exemption to the user. U10 showed one need: widening the base straight into the
   weight memory, worth up to 110 ms per load. Hold the temporary copy until then. Owner: the user.
-- **11.** **Pulled into Step 4 Wave 4C (`s4-learn-constrained`):** add constrained candidate option readout
-  to `LearnJudge` over `Backbone.score` (and `BatchScheduler` shared prompt KV) beside fitted
-  decision heads, preventing `<think>` and formatting refusals on `noul`/`choice` answers.
 - **12.** On the user's word, adopt TypeGPU and the `webgpu` package for item 5's kernels in place of
   WGSL written directly. Owner: the user.
 - **13.** At the next `@orkestrel/codec` pass, move a byte-join primitive into codec, then replace
-  learn's `joinBytes` and `@orkestrel/browser`'s `concatBytes` with it.
+  infer's `joinBytes` and `@orkestrel/browser`'s `concatBytes` with it.
 - **14.** When a runtime package owns digests, share one SHA-256 pattern with scaffold's
-  `DIGEST_PATTERN`, and replace learn's `SHA256_PATTERN` with it.
+  `DIGEST_PATTERN`, and replace infer's `SHA256_PATTERN` with it.
 - **15.** Item 2's agreement read ran as a Study through `@orkestrel/study` (2026-11-21), but kept a
   hand-built set digest. At the next sealed read, take the set's digest from `@orkestrel/study` in
   place of the hand-built one, after a probe proves the two equal on item 2's sealed set. At the next
@@ -69,15 +25,17 @@ Items 9 onward list Step 4 pulled capabilities and post-publish triggered items 
   sealed result for each trial, which is too slow at 336 trials; its loader refuses `worker_threads`;
   and `@orkestrel/study/server` imports `@orkestrel/agent` statically. Item 4 met a fourth: Study runs
   one trial or all of them, not a resumable group within a time budget, so the Qwen3.5 recording paid
-  one startup per trial (`.orkestrel/debrief.md` D97).
+  one startup per trial (`.orkestrel/debrief.md` D97); add optional sequential betting `e`-process
+  early-stop hooks (`train` `#20`) to reject bad parameter sweeps early with Ville `alpha <= 0.05`
+  guarantees.
 - **17.** At the next `@orkestrel/test` pass, add a host-load reader to its server face, reading the
   CPU busy share and free memory over a measurement, so every speed reading reports the host's other
   load from one shared reader, as `.claude/rules/quality.md` § Performance asks. Item 2's speed
   probes built five copies of one.
-- **18.** When a second package streams text from token bytes, or draws from logits, move learn's
-  text assembly (`buildCompletion`, `computeStopHoldback`, and `isStop`) or its sampler out of learn,
+- **18.** When a second package streams text from token bytes, or draws from logits, move infer's
+  text assembly (`buildCompletion`, `computeStopHoldback`, and `isStop`) or its sampler out of infer,
   after `@orkestrel/codec`. A new package for them is the user's call.
-- **19.** On the user's word, after learn and train are published, generate images (the user,
+- **19.** On the user's word, after infer and train are published, generate images (the user,
   2026-11-28: "Image generation would be a separate model family, so it's not in the current plan,
   but make sure to record that for a future plan"). Qwen3.5's vision tower reads images and writes
   none, so this is a new model family:
@@ -92,41 +50,96 @@ Items 9 onward list Step 4 pulled capabilities and post-publish triggered items 
 
   No JPEG encoder is needed (the user, 2026-11-28: no npm package for test images).
 
-- **20.** **Split between Step 4 and post-publication:** **Step 4 Wave 4C (`20a`, in `s4-train-harness`)**
-  adds `traceSections` (per-layer and per-matrix gradient-norm attribution over Step 4's backward pass
-  in `learn` and `@orkestrel/train`, selecting blocks and matrices for surgical/LISA section retraining).
-  Full `O(layers * tokens)` causal activation-patching sweeps (`20b`, `.orkestrel/learn/research/editing.md`)
-  remain post-publication when a sealed read isolates a generated-text error class that an adapter fit
-  leaves unresolved.
-- **21.** After learn and train are published, as the first model family added then (the user,
-  2026-11-29: "Agreed, make sure it is part of the plans"), run mixture-of-experts models: a router
-  that sends each token to a few expert blocks, top-k selection, shared experts, the expert matrices
-  in the GGUF names llama.cpp reads, and the kernels on both hosts. Pair LRU hot-expert caching
-  with cold-expert paging over `ByteSourceInterface` / Chromium OPFS `SyncAccessHandle`
-  (`.orkestrel/learn/research/ssd-paging.md`) to exceed Chromium's `2 GiB` WebGPU and `4 GiB`
-  WASM32 total-size ceilings. The first file is IBM's `granite3.1-moe:1b-instruct-q4_K_M` from Ollama
-  (1.33 billion weights, about 0.43 billion active, 834 MB), read against Ollama on a sealed set
-  (`.orkestrel/learn/research/clustering-moe.md`; 6 to 8 hours, and about 2 for the browser's GPU
-  path). `@orkestrel/train` item 13 trains it.
-- **22.** **Schema and grammar-constrained decoding (pulled into Step 4 `W4.1b` `s4-learn-schema-mask`):**
-  lift `LearnProvider`'s refusal of `options.schema` (`guides/learn.md` § Deferred and limits) by
-  implementing `SchemaMask` (`compileSchemaGrammar`) JSON-schema and grammar-constrained token masking
-  in `src/core` over `@orkestrel/contract` schemas on both Node and Chromium so 135M–1.5B models
-  reliably emit structured tool and JSON outputs.
-- **23.** **WebGPU (`GraphicsForward`) feature parity and hybrid-GPU diagnostics (pulled into Step 4
-  Wave 4B `s4-learn-webgpu` / `W4.2b` and `W4.5b`):** bring `GraphicsForward` to parity with CPU
-  `ThreadForward` by adding GPU multi-slot KV and DeltaNet `save`/`load`, `prefill`/`verify` plus
-  WebGPU MTP `Drafter` support, explicit selected-adapter diagnostics (vendor, architecture,
-  integrated-vs-discrete tier, and `subgroups`/`shader-f16` capability flags) in `chooseDevice`, and
-  image-embedding `predict` plus WGSL vision `Encoder` passes.
-- **24.** **Offline-first single-bundle static PWA and local COOP/COEP launcher** (after step 5
-  publication): package the offline browser app as a static-served-offline PWA (Service Worker
-  asset caching, `@orkestrel/indexeddb` `CachedSource` for base GGUFs, `IndexedDBCheckpointStore`
-  for resumable adapters and checkpoints, OPFS `SyncAccessHandle` multi-model hot-swapping per
-  `.orkestrel/learn/research/ssd-paging.md`, plus a 1-command local `http://127.0.0.1` launcher built
-  on `@orkestrel/server` with `COOP: same-origin` and `COEP: require-corp` security headers) so the
-  app runs offline after first load with full WebGPU, 15-worker `SharedArrayBuffer` WebAssembly, and
-  persistent IndexedDB. Capitalize on `@orkestrel/worker` — extending it with a `./browser` Service
-  Worker and Web Worker surface and reusing its core `createWorker` (`Queue` plus `Pool`) for
+- **20.** **Layer/head zeroed-copy ablation and causal activation patching**
+  (`.orkestrel/learn/research/editing.md`, `.orkestrel/learn/research/retraining.md`; item `20a`
+  `traceSections` shipped in Step 4 `s4-train-harness`): run upgraded Empirical-Fisher `traceSections`
+  (`@orkestrel/train` `#19`) first so opposite-polarity defects are not cancelled out; open zeroed-copy
+  layer and head ablation (1 to 2 h) followed by full `O(layers * tokens)` causal activation patching
+  (3 to 4.5 h total with audit) when a sealed read isolates an error class that an adapter fit leaves
+  unresolved (Step 4 recorded a `SmolLM2-135M` numerical-inequality floor at `0.50` that LoRA and
+  LISA `section` fits left open).
+- **21.** After `@orkestrel/infer` and `@orkestrel/train` publish, as the first new model family
+  (the user, 2026-11-29: "Agreed, make sure it is part of the plans"), run mixture-of-experts models:
+  a router that sends each token to a few expert blocks, top-k selection, shared experts, resident
+  `F32` router lookahead (`residual_scale = 0.22` one-layer speculative expert prefetch into staging
+  with synchronous exact verification), the expert matrices in the GGUF names llama.cpp reads, and
+  kernels on both hosts (`src/core` WASM + Chromium WebGPU). The first file is IBM's
+  `granite3.1-moe:1b-instruct-q4_K_M` from Ollama (1.33B weights, 0.43B active, 834 MB, which fits
+  resident in memory without paging), read against Ollama on a sealed set
+  (`.orkestrel/learn/research/clustering-moe.md`; 6 to 8 h for `infer` + 2 h browser GPU + 3 to 5 h
+  `@orkestrel/train` item 13 = 11 to 15 h plus audit; OPFS/SSD cold-expert paging past memory bounds
+  is item 27).
+- **23.** **WGSL WebGPU vision `Encoder` passes** (remainder of item 23 after `GraphicsForward` and
+  `WorkerForward` `ImageEmbedding` `predict`, multi-slot GPU KV/DeltaNet `save`/`load`,
+  `prefill`/`verify`, WebGPU MTP `Drafter`, and `chooseDevice` diagnostics shipped in Step 4):
+  offloading vision `Encoder` passes from CPU/WASM (`~6.0 s` encode / `~9.3 s` TTFT on `0.8B`) to
+  WGSL WebGPU (2 to 3 h plus audit), verified through item `#30`, on the user's word.
+- **24.** **Offline-first static PWA and local COOP/COEP launcher** (after step 5 publication; app
+  home ruled at Step 6 opening between `@orkestrel/train` `app/` and a dedicated consumer repository
+  since `@orkestrel/train` depends on `@orkestrel/infer`): package the offline browser app as a
+  static-served-offline PWA (Service Worker asset caching, `@orkestrel/indexeddb` `CachedSource` for
+  base GGUFs, `IndexedDBCheckpointStore` for resumable adapters and checkpoints, OPFS multi-model
+  hot-swapping through item 27, plus a 1-command local `http://127.0.0.1` launcher built on
+  `@orkestrel/server` with `COOP: same-origin` and `COEP: require-corp` headers) so the app runs
+  offline after first load with full WebGPU, 15-worker `SharedArrayBuffer` WASM, and persistent
+  IndexedDB. Capitalize on `@orkestrel/worker` — extending it with a `./browser` Service Worker and
+  Web Worker surface and `transfer` support first, reusing `createWorker` (`Queue` + `Pool`) for
   background inference, training, and merge jobs — while keeping raw `file://` as an optional
-  degraded single-threaded (`SerialExecutor` plus `<input type="file">`) fallback only.
+  degraded single-threaded (`SerialExecutor` + `<input type="file">`) fallback only (9 to 12 h across
+  `worker/browser` + app).
+- **25.** **Post-publish `tev1` and decision-head evaluations** (1.5 to 2.5 h, carried from item 6;
+  the user, 2026-11-25 and 2026-11-28): once `@orkestrel/infer` and `@orkestrel/train` publish and
+  non-hosted rows exist (`.orkestrel/learn/tenets.md`, "Provenance"), evaluate (a) a Qwen3.5 decision
+  head against SmolLM2's on a sealed set, (b) the memory study's formal-record corrections on a fresh
+  sealed study-register set against `tev1` (`713e0af`), and (c) an item 6 fine-tuned adapter against
+  `tev1`.
+- **26.** **Qwen3.5 Hugging Face Safetensors base loader** (2.5 to 3.5 h; the user, 2026-11-25, asking to
+  support Hugging Face after publication): extend `importBase` and `importShards` beyond
+  Llama checkpoints to import raw Qwen3.5 Safetensors base checkpoints into GGUF, on the user's word
+  after `0.0.1` publishes.
+- **27.** **SSD/OPFS capacity-multiplier streaming and hot-swap** (`.orkestrel/learn/research/ssd-paging.md`,
+  2 to 2.5 h shared pager plus adapter work): build one positioned-slice pager (`ByteSourceInterface` /
+  Chromium OPFS `SyncAccessHandle` in Worker + Node `FileSource`) with Hawkes-`GDSF` frequency-cost
+  eviction (replacing plain LRU) supporting (a) optional 2-layer ping-pong dense streaming for models
+  exceeding `2 GiB` GPU / `4 GiB` WASM32 limits, (b) MoE cold-expert paging alongside LRU/Hawkes
+  hot-expert caching under item 21, and (c) multi-model OPFS hot-swapping under item 24; triggered on
+  the first oversized file or Step 6/8 integration.
+- **28.** **`@orkestrel/template` `Infinity` expression alignment** (triggered on next `@orkestrel/template`
+  release past `0.0.20`): re-enable `{{ 1e400 }}` non-finite literal parity in `ChatTemplate` /
+  `tests/setup.ts` once `isTemplateExpression` aligns with `decodeTemplateNumber` /
+  `renderTemplateNumber`.
+- **29.** **"Works well first, limits later" speed-bars and hardening pass** (`.orkestrel/learn/tenets.md`):
+  close unbarred speed gaps (`SmolLM2-135M` decode past `3x` Ollama's, `Qwen3.5` vision first-token at
+  `4.25x` Ollama's), `4B` graphics/image checks, concurrent `BatchScheduler` `M_knee = 32` prefill
+  pacing behind measured inter-token stalls, one `k >= 4` / post-`#32` Varentropy `T = 0` horizon
+  re-read (shelved permanently on a second miss), and wider quantization/host coverage read through
+  item `#30` after functional milestones ship, on the user's word.
+- **30.** **Opt-in zero-overhead `'trace'` telemetry contract and bottleneck ledger** (Step 6 opening,
+  `3 to 4 h`, paired with `@orkestrel/train` `#21`; `.orkestrel/learn/research/bottlenecks.md`): add an
+  optional `trace?: { record(name, value) }` boundary contract (`< 1 ns` branch when absent, zero kernel
+  loops or extra GPU readbacks, `BatchScheduler.stats` reuse, concurrent inter-token gap `p50`/`p95`),
+  a `@orkestrel/probe` zero-overhead receipt, and `studies/collectBottlenecks.ts` committing 5-run
+  median/spread JSONs under `studies/bottlenecks/` (recording the `0.0.1` baseline first) to render
+  `research/bottlenecks.md` automatically per release.
+- **31.** **Doeblin–Thorisson Maximal Coupling in `Drafter` / `Backbone.#walk` at `T > 0`** (Step 6,
+  `2 to 3 h`, after `#30`; `.orkestrel/learn/research/math-physics-frontiers.md` `P4`): keep greedy
+  `T = 0` bit-identical while coupling stochastic `T > 0` proposals (`min(1, p/q)` accept, residual
+  drawn from `max(p - q, 0) / D_TV`); must hold `TV <= 0.01` over `50k` draws against undrafted runs
+  and beat or match undrafted `Qwen3.5-0.8B` `T = 0.8` latency or stay disabled above `T = 0`.
+- **32.** **Resting-only `F16` `DeltaState` prefix snapshots** (Step 6/8, `1.5 to 2 h`, after `#30`;
+  `math-physics-frontiers.md` `P6`): keep live `#deltaPool` strictly `F32` while narrowing cached
+  resting prefix snapshots once to binary16 (`19.3 -> 9.65 MiB` per `0.8B` slot, `<= 0.52x` bytes)
+  with `F32` fallback on out-of-range values, `100%` sealed token match, and read error `<= 5e-4`.
+- **33.** **Counter-seeded unbiased stochastic rounding primitive & opt-in `BF16` LISA overlay compaction**
+  (Step 7 opening, `1 to 1.5 h`, paired with `@orkestrel/train` `#18`; `math-physics-frontiers.md` `P3`):
+  add stateless `u32` hash dithering `(seed, step, tensor, index)` to `encodeCompactTensor` (`BF16`
+  overlays, zero extra bytes, exact zero-delta preservation, bit-exact `5 + 5` checkpoint resume).
+- **34.** **Difference-form Compact `WY` (`C = 64`) Chunkwise Gated DeltaNet backward & prefill** (Step 8,
+  `0.5 h` 1-block CPU+WebGPU rehearsal then `3 to 4 h` if rehearsal shows `>= 15%` step-time or `>= 10%`
+  peak-memory gain; `math-physics-frontiers.md` `P6`): replace 64 sequential rank-1 steps with `(I + L) T = I`
+  triangular solves and chunk `GEMM`s (`<= 2.1 MiB` vs `68.16 MiB` scratch), using pairwise
+  difference decays `exp(Lambda_t - Lambda_s)` exclusively.
+- **35.** **Per-block `U_32` Rademacher–Walsh–Hadamard `'Q4_0'` paged KV cache** (Track B, triggered
+  only when a long-context workload exceeds the `Q8_0` KV arena budget and real-model RoPE keys clear
+  `cos >= 0.995` over unrotated `'Q4_0'`, `3 to 4 h`; `math-physics-frontiers.md` `P1b`): head-wide
+  `U_256` rotation is permanently closed by `P1` isotropic crest inflation.

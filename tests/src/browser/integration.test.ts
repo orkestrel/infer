@@ -4,7 +4,7 @@ import {
 	compileKernel,
 	computeActivationOffset,
 	createBackbone,
-	createLearnProvider,
+	createInferProvider,
 	createQwen35Format,
 	createSerialExecutor,
 	createThreadExecutor,
@@ -22,7 +22,7 @@ import {
 	digestBytes,
 	inflate,
 	inflateRaw,
-	isLearnError,
+	isInferError,
 	prepareImage,
 } from '@src/core'
 import { readDevice, WebThreadHost } from '@src/browser'
@@ -232,8 +232,8 @@ describe('the strict hybrid forward, in Chromium', () => {
 
 // The provider on the tiny hybrid chat base in Chromium: `createAgent` with its default options
 // answers one user turn under the template option, and a greedy reply reads the committed
-// `HYBRID_CHAT_REPLY` that `tests/src/core/providers/LearnProvider.test.ts` reads in Node.
-describe('createAgent with a learn provider on the tiny hybrid chat base, in Chromium', () => {
+// `HYBRID_CHAT_REPLY` that `tests/src/core/providers/InferProvider.test.ts` reads in Node.
+describe('createAgent with an infer provider on the tiny hybrid chat base, in Chromium', () => {
 	it.for(HYBRID_CHAT_SAMPLINGS)(
 		'answers one user turn under the template option, %s, its deltas joining to its content and its usage equal to the counts',
 		async ([, options]) => {
@@ -244,7 +244,7 @@ describe('createAgent with a learn provider on the tiny hybrid chat base, in Chr
 				limit: HYBRID_CHAT_LIMIT,
 			})
 			try {
-				const provider = createLearnProvider({
+				const provider = createInferProvider({
 					backbone,
 					template: HYBRID_OPTION_TEMPLATE,
 					...options,
@@ -279,7 +279,7 @@ describe('createAgent with a learn provider on the tiny hybrid chat base, in Chr
 			limit: HYBRID_CHAT_LIMIT,
 		})
 		try {
-			const provider = createLearnProvider({
+			const provider = createInferProvider({
 				backbone,
 				template: HYBRID_OPTION_TEMPLATE,
 				sampler: { temperature: 0 },
@@ -326,7 +326,7 @@ describe('Qwen35Format, in Chromium', () => {
 		})
 		try {
 			const recording = createRecordingBackbone(inner)
-			const provider = createLearnProvider({
+			const provider = createInferProvider({
 				backbone: createScriptedBackbone(recording.backbone, QWEN35_REFUND_REPLY),
 				format: createQwen35Format(),
 				sampler: { temperature: 0 },
@@ -411,7 +411,7 @@ describe('decodePNG, in Chromium', () => {
 		const error = captureError(() =>
 			decodePNG(readPNGFixture(requireValue(files[`../../fixtures/png/${file}`]))),
 		)
-		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+		expect(isInferError(error) ? error.code : error).toBe('FORMAT')
 	})
 })
 
@@ -457,7 +457,7 @@ describe('decodeJPEG, in Chromium', () => {
 		const error = captureError(() =>
 			decodeJPEG(readPNGFixture(requireValue(files[`../../fixtures/jpeg/${file}`]))),
 		)
-		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+		expect(isInferError(error) ? error.code : error).toBe('FORMAT')
 	})
 })
 
@@ -479,7 +479,7 @@ describe('prepareImage, in Chromium', () => {
 	})
 })
 
-describe('LearnProvider, in Chromium', () => {
+describe('InferProvider, in Chromium', () => {
 	it('answers a user turn with two images through createAgent with the committed reply Node writes', async () => {
 		const files = import.meta.glob<string>('../../fixtures/png/{rgb8,palette8}.png', {
 			query: '?inline',
@@ -488,7 +488,7 @@ describe('LearnProvider, in Chromium', () => {
 		})
 		const { backbone, encoder } = await createImageChat()
 		try {
-			const provider = createLearnProvider({
+			const provider = createInferProvider({
 				backbone,
 				encoder,
 				format: createQwen35Format(),
@@ -516,7 +516,7 @@ describe('LearnProvider, in Chromium', () => {
 		})
 		const { backbone, encoder } = await createJPEGChat()
 		try {
-			const provider = createLearnProvider({
+			const provider = createInferProvider({
 				backbone,
 				encoder,
 				format: createQwen35Format(),
@@ -677,7 +677,7 @@ describe('page and server', () => {
 
 	it('returns the server’s direct reply through the relay, seeded, and differs from another prompt’s', async () => {
 		const relay = await commands.relay({ seed: 7, system: false, tools: false })
-		const relayed = await createRelayProvider({ url: relay.url, model: 'learn' }).generate(
+		const relayed = await createRelayProvider({ url: relay.url, model: 'infer' }).generate(
 			PROVIDER_MESSAGES,
 			signal,
 		)
@@ -691,7 +691,7 @@ describe('page and server', () => {
 
 	it('refuses a page system message with 422 naming messages[0], and admits it under system.accept', async () => {
 		const refused = await commands.relay({ seed: 7, system: false, tools: false })
-		const failure: unknown = await createRelayProvider({ url: refused.url, model: 'learn' })
+		const failure: unknown = await createRelayProvider({ url: refused.url, model: 'infer' })
 			.generate(system, signal)
 			.then(
 				() => undefined,
@@ -706,14 +706,14 @@ describe('page and server', () => {
 		expect(await readServedCount(refused.origin, 'upstream')).toBe(0)
 		const admitted = await commands.relay({ seed: 7, system: true, tools: false })
 		expect(
-			await createRelayProvider({ url: admitted.url, model: 'learn' }).generate(system, signal),
+			await createRelayProvider({ url: admitted.url, model: 'infer' }).generate(system, signal),
 		).toStrictEqual(await commands.reply(7, system))
 		expect(await readServedCount(admitted.origin, 'upstream')).toBe(1)
 	})
 
 	it('refuses page tools with 422 naming tools[0]', async () => {
 		const relay = await commands.relay({ seed: 7, system: false, tools: false })
-		const failure: unknown = await createRelayProvider({ url: relay.url, model: 'learn' })
+		const failure: unknown = await createRelayProvider({ url: relay.url, model: 'infer' })
 			.generate(PROVIDER_MESSAGES, signal, [
 				{
 					name: 'read_selection',
@@ -771,9 +771,9 @@ describe('page and server', () => {
 		expect(await readServedCount(relay.origin)).toBe(1)
 	})
 
-	it('replaces a LearnError with the fixed message after a 200', async () => {
+	it('replaces a InferError with the fixed message after a 200', async () => {
 		const relay = await commands.relay({ seed: 7, system: false, tools: false })
-		const failure: unknown = await createRelayProvider({ url: relay.url, model: 'learn' })
+		const failure: unknown = await createRelayProvider({ url: relay.url, model: 'infer' })
 			.generate(PROVIDER_MESSAGES, signal, undefined, { schema: { type: 'string', enum: [] } })
 			.then(
 				() => undefined,

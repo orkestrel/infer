@@ -10,7 +10,7 @@ import {
 	checkThreadReply,
 	createThreadDeadline,
 	createThreadStatus,
-	LearnError,
+	InferError,
 	raceThreadStart,
 	recordThreadFault,
 	resolveThreadSize,
@@ -166,7 +166,7 @@ export class NodeThreadHost implements ThreadHostInterface {
 		const [reply]: readonly unknown[] = await Promise.race([
 			once(worker, 'message', { signal }),
 			once(worker, 'exit', { signal }).then((codes: readonly unknown[]) => {
-				throw new LearnError(
+				throw new InferError(
 					`Worker thread ${index} exited with code ${String(codes[0])} before it reported ready.`,
 					{ code: 'THREAD', context: { worker: index } },
 				)

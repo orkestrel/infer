@@ -10,7 +10,7 @@ import type {
 	Digest,
 	HeadInterface,
 	HeadRecord,
-	LearnJudgeOptions,
+	InferJudgeOptions,
 	ScoreResult,
 } from '../types.js'
 import {
@@ -19,8 +19,8 @@ import {
 	JudgeAbortError,
 	JudgeError,
 } from '@orkestrel/agent'
-import { LEARN_JUDGE_NAME, LEARN_MODEL_PREFIX } from '../constants.js'
-import { isLearnError, LearnError } from '../errors.js'
+import { INFER_JUDGE_NAME, INFER_MODEL_PREFIX } from '../constants.js'
+import { InferError, isInferError } from '../errors.js'
 import {
 	admitJudgeRequest,
 	buildHeadAnswer,
@@ -44,7 +44,7 @@ import {
  * enters `refusals`. The backbone then embeds the state once per depth the bound heads read,
  * shallowest first, and each head's distribution becomes its question's answer. A `BackbonePool` as
  * the `backbone` serves concurrent asks, each embed on one leased backbone.
- * `model` is `LEARN_MODEL_PREFIX` followed by the base digest and the head digests in ascending
+ * `model` is `INFER_MODEL_PREFIX` followed by the base digest and the head digests in ascending
  * order, joined by `+`, so it changes whenever a file that changes an answer changes.
  *
  * `ask` throws a `JudgeError` coded `QUESTION` before inference for a request `admitJudgeRequest`
@@ -52,17 +52,17 @@ import {
  * backbone's `limit`. A state of more than `limit` times the tokenizer's `span` UTF-8 bytes refuses
  * before it is encoded, as `matchesTokenBound` reads it, since no encoding of it fits. On a cancel through its signal it throws a `JudgeAbortError` whose `partial`
  * holds the refusals and the answers of every depth that finished. A backbone or head failure
- * rejects with its `LearnError`. Construction refuses a head fitted on another base or reading a
+ * rejects with its `InferError`. Construction refuses a head fitted on another base or reading a
  * depth past the backbone's layers, and two heads that answer one signature, with the `BINDING`
  * code.
  *
  * @example
  * ```ts
- * const judge = new LearnJudge({ backbone, heads: [category, correction] })
+ * const judge = new InferJudge({ backbone, heads: [category, correction] })
  * const result = await judge.ask({ state: 'user: Refund my order', questions }, signal)
  * ```
  */
-export class LearnJudge implements JudgeInterface {
+export class InferJudge implements JudgeInterface {
 	readonly #id: string
 	readonly #name: string
 	readonly #model: string
@@ -76,7 +76,7 @@ export class LearnJudge implements JudgeInterface {
 	 *
 	 * @param options - The judge's id, name, backbone, heads, and readout switch
 	 */
-	constructor(options: LearnJudgeOptions) {
+	constructor(options: InferJudgeOptions) {
 		const backbone = options.backbone
 		const heads = (options.heads ?? []).map(
 			(head): readonly [HeadInterface, HeadRecord, Digest] => [head, head.record, head.digest],
@@ -86,7 +86,7 @@ export class LearnJudge implements JudgeInterface {
 				record.base !== backbone.digest || record.depth > backbone.architecture.layers,
 		)
 		if (unbound !== undefined) {
-			throw new LearnError(
+			throw new InferError(
 				`The head ${quoteFaultText(unbound[2])} does not fit the backbone: it was fitted on the base ${quoteFaultText(unbound[1].base)} at depth ${unbound[1].depth}, and the backbone is the base ${quoteFaultText(backbone.digest)} with ${backbone.architecture.layers} layers.`,
 				{ code: 'BINDING', context: { head: unbound[2] } },
 			)
@@ -95,13 +95,13 @@ export class LearnJudge implements JudgeInterface {
 			heads.map(([head, record]) => [record.signature, [head, record] as const]),
 		)
 		if (bindings.size !== heads.length) {
-			throw new LearnError('Two heads answer one question signature; a signature binds one head.', {
+			throw new InferError('Two heads answer one question signature; a signature binds one head.', {
 				code: 'BINDING',
 			})
 		}
 		this.#id = options.id ?? crypto.randomUUID()
-		this.#name = options.name ?? LEARN_JUDGE_NAME
-		this.#model = `${LEARN_MODEL_PREFIX}${[
+		this.#name = options.name ?? INFER_JUDGE_NAME
+		this.#model = `${INFER_MODEL_PREFIX}${[
 			backbone.digest,
 			...heads.map(([, , digest]) => digest).toSorted(),
 		].join('+')}`
@@ -255,8 +255,8 @@ export class LearnJudge implements JudgeInterface {
 		finished: readonly JudgeResult[],
 	): Promise<ScoreResult> {
 		if (this.#backbone.score === undefined) {
-			throw new LearnError(
-				'The learn judge readout needs a backbone that supports score; use a backbone whose forward implements score, such as the default KernelForward.',
+			throw new InferError(
+				'The infer judge readout needs a backbone that supports score; use a backbone whose forward implements score, such as the default KernelForward.',
 				{ code: 'UNSUPPORTED' },
 			)
 		}
@@ -264,7 +264,7 @@ export class LearnJudge implements JudgeInterface {
 			return await this.#backbone.score(sequence, { prompt, signal })
 		} catch (error) {
 			if (!signal.aborted) throw error
-			const cancelled = isLearnError(error) && error.code === 'ABORT'
+			const cancelled = isInferError(error) && error.code === 'ABORT'
 			throw new JudgeAbortError(
 				buildJudgeResult(this.#model, finished),
 				cancelled ? undefined : { cause: error },
@@ -315,7 +315,7 @@ export class LearnJudge implements JudgeInterface {
 			return await this.#backbone.embed(tokens, depth, signal)
 		} catch (error) {
 			if (!signal.aborted) throw error
-			const cancelled = isLearnError(error) && error.code === 'ABORT'
+			const cancelled = isInferError(error) && error.code === 'ABORT'
 			throw new JudgeAbortError(
 				buildJudgeResult(this.#model, finished),
 				cancelled ? undefined : { cause: error },

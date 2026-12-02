@@ -3,7 +3,7 @@ import {
 	createSampler,
 	createSchemaMask,
 	createTokenizer,
-	isLearnError,
+	isInferError,
 	isSeed,
 	readGGUFHeader,
 	Sampler,
@@ -58,7 +58,7 @@ describe('Sampler', () => {
 
 	it('refuses a presence penalty that is not a finite number with ARGUMENT', () => {
 		const error = captureError(() => new Sampler({ presence: Number.POSITIVE_INFINITY }))
-		expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
+		expect(isInferError(error) && [error.code, error.context]).toStrictEqual([
 			'ARGUMENT',
 			{ presence: Number.POSITIVE_INFINITY },
 		])
@@ -81,20 +81,20 @@ describe('Sampler', () => {
 
 	it.each(SAMPLER_REFUSALS)('refuses %s with ARGUMENT', (_name, options, keys) => {
 		const refusal = captureError(() => invokeUnchecked(undefined, createSampler, [options]))
-		expect(isLearnError(refusal) && refusal.code).toBe('ARGUMENT')
-		expect(isLearnError(refusal) && Object.keys(refusal.context ?? {})).toStrictEqual(keys)
-		for (const key of keys) expect(isLearnError(refusal) && refusal.message).toContain(`${key} is`)
+		expect(isInferError(refusal) && refusal.code).toBe('ARGUMENT')
+		expect(isInferError(refusal) && Object.keys(refusal.context ?? {})).toStrictEqual(keys)
+		for (const key of keys) expect(isInferError(refusal) && refusal.message).toContain(`${key} is`)
 	})
 
 	it('refuses empty logits and a NaN logit with ARGUMENT, greedy or not', () => {
 		for (const sampler of [new Sampler(), new Sampler({ temperature: 1, seed: 7 })]) {
 			const empty = captureError(() => sampler.sample(new Float32Array(0)))
 			const nan = captureError(() => sampler.sample(Float32Array.from([0, Number.NaN, 1])))
-			expect(isLearnError(empty) && [empty.code, empty.context]).toStrictEqual([
+			expect(isInferError(empty) && [empty.code, empty.context]).toStrictEqual([
 				'ARGUMENT',
 				{ length: 0 },
 			])
-			expect(isLearnError(nan) && [nan.code, nan.context]).toStrictEqual(['ARGUMENT', { id: 1 }])
+			expect(isInferError(nan) && [nan.code, nan.context]).toStrictEqual(['ARGUMENT', { id: 1 }])
 		}
 	})
 
@@ -232,8 +232,8 @@ describe('Sampler', () => {
 			[{ bias: { 0: Number.POSITIVE_INFINITY } }, 'bias'],
 		] as const) {
 			const error = captureError(() => new Sampler(bad))
-			expect(isLearnError(error) && error.code).toBe('ARGUMENT')
-			expect(isLearnError(error) && Object.keys(error.context ?? {})).toContain(key)
+			expect(isInferError(error) && error.code).toBe('ARGUMENT')
+			expect(isInferError(error) && Object.keys(error.context ?? {})).toContain(key)
 		}
 	})
 })

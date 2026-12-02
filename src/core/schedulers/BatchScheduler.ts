@@ -34,7 +34,7 @@ import {
 	BATCH_SLOTS,
 	SHA256_PATTERN,
 } from '../constants.js'
-import { LearnError } from '../errors.js'
+import { InferError } from '../errors.js'
 import {
 	checkAdapterBinding,
 	checkCount,
@@ -204,7 +204,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 	constructor(options: BatchSchedulerOptions) {
 		const { forward, tokenizer, architecture, digest, adapter } = options
 		if (!isString(digest) || !SHA256_PATTERN.test(digest)) {
-			throw new LearnError(
+			throw new InferError(
 				`A batch scheduler needs a 64-character lowercase SHA-256 digest; it received ${quoteFaultText(String(digest))}.`,
 				{ code: 'ARGUMENT', context: { digest } },
 			)
@@ -220,20 +220,20 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		checkCount(block, 'A batch scheduler', 'block')
 		checkCount(chunk, 'A batch scheduler', 'chunk')
 		if (!isCacheFormat(cache)) {
-			throw new LearnError(
+			throw new InferError(
 				`A batch scheduler admits F32, F16, or Q8_0 attention KV caches; it received ${quoteFaultText(String(cache))}.`,
 				{ code: 'ARGUMENT', context: { cache } },
 			)
 		}
 		if (!matchesCount(prefixCap, 0)) {
-			throw new LearnError(
+			throw new InferError(
 				`A batch scheduler needs a non-negative integer prefix budget; it received ${String(prefixCap)}.`,
 				{ code: 'ARGUMENT', context: { prefixes: prefixCap } },
 			)
 		}
 		if (adapter !== undefined) {
 			if (!isFiniteNumber(adapter.scale)) {
-				throw new LearnError(
+				throw new InferError(
 					`A batch scheduler adapter needs a finite scale; it received ${renderNumber(adapter.scale)}.`,
 					{ code: 'ARGUMENT', context: { scale: adapter.scale } },
 				)
@@ -362,13 +362,13 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		const entries = Array.from(sequence)
 		checkGeneration(entries, options, this.#architecture, this.#limit)
 		if (options.drafter !== undefined) {
-			throw new LearnError(
+			throw new InferError(
 				'A batch scheduler runs continuous batched decoding without a speculative drafter.',
 				{ code: 'UNSUPPORTED' },
 			)
 		}
 		if (options.shift !== undefined) {
-			throw new LearnError(
+			throw new InferError(
 				'A batch scheduler manages paged KV blocks directly and does not support context shift.',
 				{ code: 'UNSUPPORTED' },
 			)
@@ -401,7 +401,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 				this.#check(signal, 'The generation')
 			}
 		} finally {
-			this.#cancelJob(id, new LearnError('The generation ended.', { code: 'ABORT' }), false)
+			this.#cancelJob(id, new InferError('The generation ended.', { code: 'ABORT' }), false)
 		}
 	}
 
@@ -420,7 +420,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		const total = countSequenceRows(entries)
 		const prompt = options?.prompt ?? 1
 		if (!matchesCount(prompt, 1) || prompt >= total) {
-			throw new LearnError(
+			throw new InferError(
 				`A score needs a positive integer prompt boundary below the sequence's ${total} rows; it received ${String(prompt)}.`,
 				{ code: 'ARGUMENT', context: { prompt, rows: total } },
 			)
@@ -435,7 +435,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			}
 			const span = entry.grid.columns * entry.grid.rows
 			if (cursor + span > prompt) {
-				throw new LearnError(
+				throw new InferError(
 					'A score evaluates next-token targets; every entry at or after options.prompt must be a token id.',
 					{ code: 'ARGUMENT', context: { prompt, row: cursor } },
 				)
@@ -444,7 +444,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		}
 		const run = this.#forward.score
 		if (run === undefined) {
-			throw new LearnError(
+			throw new InferError(
 				'The batch scheduler runs over a forward seam that does not support score.',
 				{ code: 'UNSUPPORTED' },
 			)
@@ -477,7 +477,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		checkForward(list, depth, this.#architecture, this.#limit)
 		const run = this.#forward.prefixes
 		if (run === undefined) {
-			throw new LearnError(
+			throw new InferError(
 				'The batch scheduler runs over a forward seam that does not support prefixes.',
 				{ code: 'UNSUPPORTED' },
 			)
@@ -503,7 +503,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		const signal = options?.signal
 		this.#check(signal, 'The adapter switch')
 		if (options?.scale !== undefined && !isFiniteNumber(options.scale)) {
-			throw new LearnError(
+			throw new InferError(
 				`A batch scheduler adapter needs a finite scale; it received ${renderNumber(options.scale)}.`,
 				{ code: 'ARGUMENT', context: { scale: options.scale } },
 			)
@@ -511,14 +511,14 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		const scale = options?.scale ?? adapter?.scale
 		if (adapter !== undefined) {
 			if (!isFiniteNumber(scale)) {
-				throw new LearnError(
+				throw new InferError(
 					`A batch scheduler adapter needs a finite scale; it received ${renderNumber(scale)}.`,
 					{ code: 'ARGUMENT', context: { scale } },
 				)
 			}
 			checkAdapterBinding(adapter, this.#architecture, this.#digest)
 			if (scale !== 0 && this.#forward.adapt === undefined) {
-				throw new LearnError(
+				throw new InferError(
 					'The batch scheduler runs over a forward seam that does not support adapters.',
 					{ code: 'UNSUPPORTED' },
 				)
@@ -585,7 +585,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 	async destroy(): Promise<void> {
 		if (this.#destroyed) return
 		this.#destroyed = true
-		const failure = new LearnError('The batch scheduler has been destroyed.', { code: 'DESTROYED' })
+		const failure = new InferError('The batch scheduler has been destroyed.', { code: 'DESTROYED' })
 		for (const job of this.#waiting.splice(0, this.#waiting.length)) {
 			job.cleanup()
 			this.#rejectPending(job, failure)
@@ -721,7 +721,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			() => {
 				this.#cancelJob(
 					id,
-					new LearnError('The batch request was aborted.', {
+					new InferError('The batch request was aborted.', {
 						code: 'ABORT',
 						cause: signal.reason,
 					}),
@@ -830,7 +830,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			() => {
 				this.#drainers.delete(waiter)
 				waiter.reject(
-					new LearnError('The adapter switch was aborted.', {
+					new InferError('The adapter switch was aborted.', {
 						code: 'ABORT',
 						cause: signal.reason,
 					}),
@@ -974,7 +974,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			if (logits === undefined) {
 				this.#rejectPending(
 					item.active,
-					new LearnError('The batch forward returned fewer logit rows than requested readouts.', {
+					new InferError('The batch forward returned fewer logit rows than requested readouts.', {
 						code: 'THREAD',
 					}),
 				)
@@ -1389,7 +1389,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		return pageIds.slice(0, lastWrite + 1).map((id) => {
 			const entry = this.#pages.get(id)
 			if (entry === undefined) {
-				throw new LearnError(`Physical KV page ${id} is missing from the paged arena.`, {
+				throw new InferError(`Physical KV page ${id} is missing from the paged arena.`, {
 					code: 'THREAD',
 					context: { page: id },
 				})
@@ -1511,7 +1511,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 					? (computeTopK(logits, 1)[0] ?? 0)
 					: sampler.sample(logits, sampler instanceof Sampler ? history : Array.from(history))
 			if (matchesOutOfVocabulary(token, vocabulary)) {
-				throw new LearnError(
+				throw new InferError(
 					`The sampler drew ${token}, which is no id of the ${vocabulary}-token vocabulary.`,
 					{ code: 'ARGUMENT', context: { token } },
 				)

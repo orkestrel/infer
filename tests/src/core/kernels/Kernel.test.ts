@@ -8,7 +8,7 @@ import {
 	computeVisionLayout,
 	createSerialExecutor,
 	gateRows,
-	isLearnError,
+	isInferError,
 	Kernel,
 	multiplyRows,
 	widenTensor,
@@ -240,7 +240,7 @@ describe('Kernel', () => {
 			captureError(() => kernel.recur({ layer: 0, count: 1 }, 0, 1)),
 		]
 		await options.executor.destroy()
-		expect(refusals.map((fault) => (isLearnError(fault) ? fault.code : fault))).toStrictEqual([
+		expect(refusals.map((fault) => (isInferError(fault) ? fault.code : fault))).toStrictEqual([
 			'ARGUMENT',
 			'ARGUMENT',
 			'ARGUMENT',
@@ -323,7 +323,7 @@ describe('Kernel', () => {
 			captureError(() => decoder.attend({ patches: 4 }, 0, 1)),
 		]
 		expect(() => kernel.attend({ patches: 4 }, 0, 8)).not.toThrow()
-		expect(refusals.map((fault) => (isLearnError(fault) ? fault.code : fault))).toStrictEqual([
+		expect(refusals.map((fault) => (isInferError(fault) ? fault.code : fault))).toStrictEqual([
 			'ARGUMENT',
 			'ARGUMENT',
 			'ARGUMENT',

@@ -1,10 +1,10 @@
-# Learn
+# Infer
 
 > A host-agnostic TypeScript runtime that reads a small decoder model from GGUF files, answers typed
 > decisions behind `JudgeInterface`, and generates text behind `ProviderInterface`: on one thread
 > from `src/core` on any host, or across worker threads from its Node and browser faces.
 
-`@orkestrel/learn` runs a frozen decoder in TypeScript for the two interfaces `@orkestrel/agent`
+`@orkestrel/infer` runs a frozen decoder in TypeScript for the two interfaces `@orkestrel/agent`
 defines: a Llama-family base, or Qwen3.5's text model, whose Gated DeltaNet blocks carry a recurrent
 state between its gated full-attention blocks. Behind `JudgeInterface`, linear heads read the
 decoder's features to answer typed questions: a choice, a score, or a noul. Behind
@@ -15,10 +15,12 @@ base, it also reads images through the vision encoder of a projector file. A bas
 the decoder, its tokenizer, and its chat template. A head file holds one question's readout, bound
 to its base by digest. The forward runs in WebAssembly SIMD kernels whose bytes TypeScript writes at
 run time, beside TypeScript reference kernels that serve as the exactness oracle and as the fallback
-where a host refuses SIMD. The package publishes `src/core` through `@orkestrel/learn`, the Node
-face `src/server` through `@orkestrel/learn/server`, and the browser face `src/browser` through
-`@orkestrel/learn/browser`. Its runtime dependencies are `@orkestrel/agent`, `@orkestrel/contract`,
-`@orkestrel/codec`, `@orkestrel/timeout`, and, in the Node face, `@orkestrel/server`. Source: [`src/core`](../src/core),
+where a host refuses SIMD. The package publishes `src/core` through `@orkestrel/infer`, the Node
+face `src/server` through `@orkestrel/infer/server`, and the browser face `src/browser` through
+`@orkestrel/infer/browser`. Its runtime dependencies are `@orkestrel/agent`, `@orkestrel/codec`,
+`@orkestrel/contract`, `@orkestrel/emitter`, `@orkestrel/indexeddb`, `@orkestrel/pool`,
+`@orkestrel/server`, `@orkestrel/template`, and `@orkestrel/timeout`. `@orkestrel/infer` also owns
+the `BackwardInterface` gradient seam consumed by `@orkestrel/train`. Source: [`src/core`](../src/core),
 [`src/server`](../src/server), and [`src/browser`](../src/browser).
 
 ## The environments
@@ -46,7 +48,7 @@ A byte source answers each read with a fresh array the caller owns. The followin
 GGUF magic of a base file held in memory, where `BASE_BYTES` stands for the file's bytes:
 
 ```ts
-import { GGUF_MAGIC, MemorySource } from '@orkestrel/learn'
+import { GGUF_MAGIC, MemorySource } from '@orkestrel/infer'
 
 const source = new MemorySource(BASE_BYTES)
 const magic = await source.read(0, 4)
@@ -68,8 +70,8 @@ import {
 	createHTTPSource,
 	createSerialExecutor,
 	createThreadExecutor,
-} from '@orkestrel/learn'
-import { createWebThreadHost } from '@orkestrel/learn/browser'
+} from '@orkestrel/infer'
+import { createWebThreadHost } from '@orkestrel/infer/browser'
 
 const executor =
 	globalThis.crossOriginIsolated === true
@@ -89,10 +91,10 @@ import type { JudgeQuestion } from '@orkestrel/agent'
 import {
 	createBackbone,
 	createHead,
-	createLearnJudge,
+	createInferJudge,
 	createThreadExecutor,
-} from '@orkestrel/learn'
-import { createFileSource, createNodeThreadHost } from '@orkestrel/learn/server'
+} from '@orkestrel/infer'
+import { createFileSource, createNodeThreadHost } from '@orkestrel/infer/server'
 
 const refund: JudgeQuestion = {
 	form: 'noul',
@@ -107,10 +109,10 @@ const backbone = await createBackbone(await createFileSource(BASE_PATH), {
 })
 try {
 	const head = await createHead(await createFileSource(HEAD_PATH), { backbone })
-	const judge = createLearnJudge({ backbone, heads: [head] })
+	const judge = createInferJudge({ backbone, heads: [head] })
 	const result = await judge.ask({ state, questions: { refund } }, AbortSignal.timeout(10_000))
 	result.answers.refund?.form // 'noul'
-	result.model === `learn:${backbone.digest}+${head.digest}` // true
+	result.model === `infer:${backbone.digest}+${head.digest}` // true
 } finally {
 	await backbone.destroy()
 }
@@ -162,7 +164,7 @@ probabilities.length === head.record.labels.length // true
 
 ## Generate text
 
-A base file generates text through four public steps, which `LearnProvider` composes for you:
+A base file generates text through four public steps, which `InferProvider` composes for you:
 
 1. `createBackbone` loads the base file, as it does for the judge.
 2. `createChatTemplate` compiles a chat template's Jinja source, the one `tokenizer.template` holds
@@ -183,7 +185,7 @@ base file that carries a chat template, such as SmolLM2-135M-Instruct imported w
 at the first blank line:
 
 ```ts
-import type { CompletionResult } from '@orkestrel/learn'
+import type { CompletionResult } from '@orkestrel/infer'
 import {
 	buildCompletion,
 	createBackbone,
@@ -192,8 +194,8 @@ import {
 	createThreadExecutor,
 	encodeProviderPrompt,
 	joinBytes,
-} from '@orkestrel/learn'
-import { createFileSource, createNodeThreadHost } from '@orkestrel/learn/server'
+} from '@orkestrel/infer'
+import { createFileSource, createNodeThreadHost } from '@orkestrel/infer/server'
 
 const backbone = await createBackbone(await createFileSource(CHAT_PATH), {
 	executor: createThreadExecutor(createNodeThreadHost()),
@@ -269,8 +271,8 @@ never take back. A generation's behavior, by concern:
 
 ### Stream a reply through an agent
 
-`LearnProvider` implements `ProviderInterface` from `@orkestrel/agent` over a backbone, and
-`createLearnProvider` returns one. Each call renders with its `format` option, its `template`
+`InferProvider` implements `ProviderInterface` from `@orkestrel/agent` over a backbone, and
+`createInferProvider` returns one. Each call renders with its `format` option, its `template`
 option, or the chat template the base file carries when the options hold neither, and generates and
 settles the text as the preceding steps do. With an `encoder` option beside a `format`, it also
 reads each message's images; see [Provider helpers and defaults](#provider-helpers-and-defaults).
@@ -281,17 +283,17 @@ The following fence streams a reply through `createAgent` with its default optio
 import { createAgent } from '@orkestrel/agent'
 import {
 	createBackbone,
-	createLearnProvider,
+	createInferProvider,
 	createSerialExecutor,
 	MemorySource,
-} from '@orkestrel/learn'
+} from '@orkestrel/infer'
 
 const backbone = await createBackbone(new MemorySource(CHAT_BYTES), {
 	executor: createSerialExecutor(),
 	strict: true,
 })
 try {
-	const provider = createLearnProvider({ backbone, sampler: { temperature: 0 }, limit: 16 })
+	const provider = createInferProvider({ backbone, sampler: { temperature: 0 }, limit: 16 })
 	const run = createAgent(provider).stream({ prompt: { content: 'Where is my refund?' } })
 	const deltas: string[] = []
 	for await (const chunk of run.events) {
@@ -300,7 +302,7 @@ try {
 	const result = await run.result
 	deltas.join('') === result.content // true
 	result.usage?.completion // 16, the cap the provider's limit sets
-	provider.model === `learn:${backbone.digest}` // true
+	provider.model === `infer:${backbone.digest}` // true
 } finally {
 	await backbone.destroy()
 }
@@ -311,7 +313,7 @@ The provider's behavior, by concern:
 - **Rendering.** Without a `format`, each call renders the messages with the provider's template and
   its generation prompt, with the texts of the tokenizer's `begin` and `end` tokens as `bos_token`
   and `eos_token` (plus `enable_thinking` when `think` is set). The `template` option replaces the
-  base file's template, which learn then never compiles; see [Chat templates](#chat-templates). With
+  base file's template, which infer then never compiles; see [Chat templates](#chat-templates). With
   a `format`, each call renders the messages with it, passing the request's `think` and tools; use
   `createQwen35Format()` when tool calls or `Qwen35Parser` are needed alongside a Qwen3.5 base; see
   [Chat formats](#chat-formats).
@@ -324,7 +326,7 @@ The provider's behavior, by concern:
   double it; `encodeProviderPrompt` keeps one. Where it does not hold, the prompt holds what the
   template wrote.
 - **Sampling.** Each call builds a fresh sampler from the `sampler` option, whose keys each default
-  on their own to Ollama's temperature 0.8, top-k 40, and top-p 0.9, as `LEARN_PROVIDER_SAMPLER`
+  on their own to Ollama's temperature 0.8, top-k 40, and top-p 0.9, as `INFER_PROVIDER_SAMPLER`
   holds them. A set `seed` repeats the same text on every call; without one, each call draws its
   own seed.
 - **Text.** `stream` assembles the tokens' bytes through `buildCompletion` with the `stop` strings,
@@ -353,7 +355,7 @@ The provider's behavior, by concern:
   aborts during the generation, its `partial` holds the `content` and `thinking` the deltas carried
   and the usage so far, which counts the prompt's rows and the tokens the generation yielded. Either
   way the backbone's next call writes what a fresh backbone writes.
-- **Identity.** `model` defaults to `learn:` followed by the base digest unless the constructor's
+- **Identity.** `model` defaults to `infer:` followed by the base digest unless the constructor's
   `model` option overrides it.
 - **Control tokens in messages.** The tokenizer encodes control-token text inside a message, such
   as `<|im_end|>`, as that control token, so a message can close its own turn. The provider escapes
@@ -361,7 +363,7 @@ The provider's behavior, by concern:
 
 ## The judge
 
-`LearnJudge` implements `JudgeInterface` in-process, and `createLearnJudge` returns one. Its
+`InferJudge` implements `JudgeInterface` in-process, and `createInferJudge` returns one. Its
 behavior, by concern:
 
 - **Binding.** The judge binds each question to the head whose record carries the question's
@@ -382,15 +384,15 @@ behavior, by concern:
 - **Depths.** The backbone embeds the state once per depth the bound heads read, shallowest first.
 - **Abort with partial answers.** A cancel through the call's signal throws a `JudgeAbortError`
   whose `partial` holds the refusals and the answers of every depth that finished.
-- **Identity.** `model` is `learn:` followed by the base digest and the head digests in ascending
+- **Identity.** `model` is `infer:` followed by the base digest and the head digests in ascending
   order, joined by `+`, so it changes whenever a file that can change an answer changes.
-- **Construction.** `createLearnJudge` refuses with the `BINDING` code a head fitted on another
+- **Construction.** `createInferJudge` refuses with the `BINDING` code a head fitted on another
   base, a head that reads a depth past the backbone's layers, and two heads that answer one
   signature.
 
 ## The model files
 
-Learn's model files are GGUF files, each identified by the SHA-256 digest of its bytes: a base file,
+Infer's model files are GGUF files, each identified by the SHA-256 digest of its bytes: a base file,
 a head file, and, beside a Qwen3.5 base, the projector file that [`createEncoder`](#vision-encoder)
 reads and the draft file that [`createDrafter`](#drafter) reads. They are data, not code: weights
 adopted from any trainer load the same way.
@@ -476,7 +478,7 @@ on Node, where `CHECKPOINT` names its directory:
 ```ts
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { importBase, readArchitecture, readGGUFHeader } from '@orkestrel/learn'
+import { importBase, readArchitecture, readGGUFHeader } from '@orkestrel/infer'
 
 const base = importBase(
 	await readFile(join(CHECKPOINT, 'model.safetensors')),
@@ -560,8 +562,8 @@ the two digests, `WIDTH` for the base's embedding length, and `MATRIX`, `BIAS`, 
 for the head's `Float32Array` parameters, each owning its buffer:
 
 ```ts
-import type { GGUFTensor, GGUFValue } from '@orkestrel/learn'
-import { alignOffset, buildGGUF, computeSignature, GGUF_ALIGNMENT } from '@orkestrel/learn'
+import type { GGUFTensor, GGUFValue } from '@orkestrel/infer'
+import { alignOffset, buildGGUF, computeSignature, GGUF_ALIGNMENT } from '@orkestrel/infer'
 
 const labels = ['true', 'false']
 const metadata = new Map<string, GGUFValue>([
@@ -608,7 +610,7 @@ is not part of it. The following fence shows the content and the option-order ru
 
 ```ts
 import type { JudgeQuestion } from '@orkestrel/agent'
-import { computeSignature, renderQuestion } from '@orkestrel/learn'
+import { computeSignature, renderQuestion } from '@orkestrel/infer'
 
 renderQuestion(refund)
 // '{"criteria":{"false":"No refund is asked for.","true":"A refund is asked for."},"form":"noul","instructions":"Does the customer ask for money back?"}'
@@ -644,8 +646,8 @@ there. The following fence drives the seam directly, where `CONTEXT` stands for 
 for the byte where its weights begin, `computeMemoryLayout(architecture, limit).weights`:
 
 ```ts
-import { createThreadExecutor } from '@orkestrel/learn'
-import { createNodeThreadHost } from '@orkestrel/learn/server'
+import { createThreadExecutor } from '@orkestrel/infer'
+import { createNodeThreadHost } from '@orkestrel/infer/server'
 
 const executor = createThreadExecutor(createNodeThreadHost({ size: 2 }))
 await executor.start(CONTEXT)
@@ -673,7 +675,7 @@ executors call `Kernel.quantize` before the shares; a caller that drives a `Kern
 the same, where `COMMAND` stands for a `MultiplyCommand` over `Q8_0` weights:
 
 ```ts
-import { Kernel } from '@orkestrel/learn'
+import { Kernel } from '@orkestrel/infer'
 
 const kernel = new Kernel(CONTEXT)
 // Writes the input rows as Q8_0 activation rows into the memory's quantized region.
@@ -690,7 +692,7 @@ its layout names, and clears each block a forward from position 0 runs. In the f
 block 0's convolution taps sit:
 
 ```ts
-import { DeltaMixer } from '@orkestrel/learn'
+import { DeltaMixer } from '@orkestrel/infer'
 
 const mixer = new DeltaMixer(OPTIONS)
 // Zeroes block 0's window and matrices, then runs four tokens through it.
@@ -711,12 +713,12 @@ creates a worker, `WebThreadHost` refuses a page that is not cross-origin isolat
 `HOST` code, and `start` rejects with the `THREAD`
 code when a worker fails, raises, or misses the start bound that the host's `timeout` option sets.
 A start whose signal has aborted by the time it rejects rejects with the `ABORT` code and the
-signal's reason as its cause, whatever that reason is, a learn error included; a worker's failure
+signal's reason as its cause, whatever that reason is, an infer error included; a worker's failure
 under a signal that has not aborted stays `THREAD`. The following fence runs a caller program on three Node workers, each writing `index * size + 1`
 into its own slot:
 
 ```ts
-import { createNodeThreadHost } from '@orkestrel/learn/server'
+import { createNodeThreadHost } from '@orkestrel/infer/server'
 
 const program = {
 	source: `function serveThread(setup, post) {
@@ -835,7 +837,7 @@ calls:
 
 In the same run, loading the file onto 15 Node workers took 5,137.8 ms ahead of the judge calls and
 4,990.6 ms ahead of the generation, each after the service readiness setup had read the file. One
-user turn through `createAgent` over a learn provider, with thinking off and greedy decoding, read a
+user turn through `createAgent` over an infer provider, with thinking off and greedy decoding, read a
 19-token prompt and answered in 45 tokens before it ended on `<|im_end|>`. It generated 20.11 tokens
 per second after the first. The first token chunk arrived 287.0 ms after the run started, and the
 whole turn took 2,522.7 ms.
@@ -884,8 +886,8 @@ gives the median ratio with its lowest and highest round beside an identical-sid
 256-token prefill and 48 greedy tokens on each of the three sealed draft prompts. The following
 readings hold:
 
-- **The CPU against Ollama.** `tests/services/ollama/generation.test.ts`, under `learn against a
-  dedicated Ollama daemon over 15 Node workers`, reads Ollama's rate over learn's on the same file,
+- **The CPU against Ollama.** `tests/services/ollama/generation.test.ts`, under `infer against a
+  dedicated Ollama daemon over 15 Node workers`, reads Ollama's rate over infer's on the same file,
   against a dedicated CPU daemon. On Qwen3.5-0.8B's `q8_0` file, with its draft file proposing 2
   tokens a step: prefill 2.357, decode 1.506, 1.548, and 1.465, and drafted decode 1.308, 1.434,
   and 1.390, each within the bar of 3, with identical-sides calibration medians inside `FIRST_BAND`
@@ -926,7 +928,7 @@ readings hold:
   images. A block at 16,320 patches prices at about 32.1 s strict and 32.9 s fast, from 108.4 s and
   107.4 s. The factor reads at 4,080 patches by the user's ruling of 2026-11-29. On the 640 × 480
   image prompt, 329 prompt rows on Qwen3.5-0.8B's `q8_0` file in the fast mode over 15 Node workers,
-  learn's time to the first token reads 4.251 times a dedicated CPU-only Ollama daemon's (3.359 to
+  infer's time to the first token reads 4.251 times a dedicated CPU-only Ollama daemon's (3.359 to
   4.523, about 9.3 s against 2.0 to 2.9 s), its identical sides holding 1: the encode takes about
   6.0 s of it, with the GELU read from a table of every half-precision input (`buildGELUTable`).
   It read 11.70 before that table, and the user's ruling of 2026-11-30 settles the reading as read
@@ -978,7 +980,7 @@ active):
   `BatchScheduler` reads 24.66 tokens per second against 16.14 for isolated sequential `Backbone`
   runs (1.38x to 1.53x aggregate speedup, 8 prefix cache hits, `tokensMatch: true`, largest
   `GPUBuffer` 763.8 MiB).
-- **Schema-constrained decoding (`LearnProvider` `options.schema`).** On live SmolLM2-135M-Instruct
+- **Schema-constrained decoding (`InferProvider` `options.schema`).** On live SmolLM2-135M-Instruct
   (49,152 vocabulary, 904 multi-byte UTF-8 tokens) and Qwen3.5-0.8B (248,320 vocabulary, 120,253
   multi-byte UTF-8 tokens), `SchemaMask` compiles and indexes its first grammar state in 300.5 ms
   and 822.1 ms respectively, producing 100% schema-valid JSON across nested objects, enums,
@@ -998,16 +1000,16 @@ active):
 
 ### Agreement with Ollama
 
-On the same GGUF file, learn's next token agrees with Ollama's at every decisive position read, on
+On the same GGUF file, infer's next token agrees with Ollama's at every decisive position read, on
 SmolLM2's two Instruct models, on Ollama's three compressed SmolLM2-135M-Instruct files, and on
 Qwen3.5-0.8B, with images and without, each read on its own sealed set, and at 640 of 641 decisive
 positions on the Qwen3.5-4B `q4_K_M` file. The reading forces Ollama's greedy continuation of
-each sealed prompt through `predict` and compares learn's highest logit with Ollama's token at each
+each sealed prompt through `predict` and compares infer's highest logit with Ollama's token at each
 position. A position is decisive where Ollama's top-1 log-probability beats its top-2 by at least
 1.0 nat. A stratum meets the bar when at least 99.5% of its decisive positions agree and it holds
 at least 384 of them, drawing reserve prompts, then sealed supplements, in sealed order while it
 holds fewer. On SmolLM2's two Instruct models, Ollama 0.40.16 ran as a dedicated CPU daemon, and
-learn read on 15 Node workers in the strict mode, on the host of the speed readings. The following
+infer read on 15 Node workers in the strict mode, on the host of the speed readings. The following
 table holds, per stratum, the decisive positions that agree of those read: SmolLM2-135M-Instruct
 read on 2026-11-20, and SmolLM2-360M-Instruct on 2026-11-21:
 
@@ -1026,29 +1028,29 @@ SmolLM2-135M-Instruct and 383 on SmolLM2-360M-Instruct after its reserve and two
 short of the 384 the bar reads, so its bar has no reading; every decisive position it holds agrees.
 It falls short because Ollama merges a token that ends inside a UTF-8 character into its next
 `logprobs` entry, and the reading compares only the positions before the first merged entry. Over
-every position, decisive or not, learn disagrees with Ollama at 21 positions of the 200 prompts read
+every position, decisive or not, infer disagrees with Ollama at 21 positions of the 200 prompts read
 on SmolLM2-135M-Instruct and at 13 of the 208 read on SmolLM2-360M-Instruct, each a near tie that
 Ollama's top two separate by at most 0.065 nats. Two planted controls, a flipped weight bit and a
 reading shifted by one position, agree at no more than 9.66% of the decisive positions of any
 stratum on either model.
 
-A consumer read drove 24 sealed conversations of 3 turns through `createAgent` over a learn
+A consumer read drove 24 sealed conversations of 3 turns through `createAgent` over an infer
 provider on a strict serial backbone, against Ollama's raw greedy turn on the same rendered text, on
 the same dates. On each model all 144 criteria hold: no turn first diverges from Ollama at a
 decisive position, and in every turn the deltas join to the reply's `content`, `truncated` matches
 the generation's reason, and the usage equals the counts.
 
-Learn also reads Ollama's own compressed files of SmolLM2-135M-Instruct, `q8_0`, `q6_K`, and
+Infer also reads Ollama's own compressed files of SmolLM2-135M-Instruct, `q8_0`, `q6_K`, and
 `q4_K_M`, as Ollama's store holds them, with no conversion: `backbone.digest` equals each blob's
 SHA-256, which is its name in Ollama's registry. The prompts are a fresh set, drawn at seed
-20,261,122 and sealed before Ollama's replies to it were recorded and before learn answered any of
+20,261,122 and sealed before Ollama's replies to it were recorded and before infer answered any of
 it. Study's fixtures digest of its declaration is
 `ec78982dd0b3d6055b6e3dbbcddb9a50b5fd1a10684fd6e90796d739ca2f7770`, its rubric digest is
 `569a30c82185ec7f690364ea7dee012f63487d06a8763f61f045aaf694e9bcfe`, and `computeStudySetDigest`
 over the 282 scenario files and the rubric reads
 `cc2dd8ea26f78f253af8b60749c1568de824cb1171a3e7b927cda77c205ff35c`. Ollama 0.40.16 ran as a
 dedicated CPU daemon on each file, with `size_vram` 0 in `/api/ps`, and each recording is a sealed
-Study result of 282 scenarios, committed as a replay under its own digest. Learn read in the strict
+Study result of 282 scenarios, committed as a replay under its own digest. Infer read in the strict
 mode on 15 Node workers on 2026-11-22, and recorded the SHA-256 of its rows on each file before it
 read any score. The following table holds, per stratum, the decisive positions that agree of those
 read, on each file:
@@ -1081,9 +1083,9 @@ clean blob and read on that subset, whose clean reading agrees at every decisive
 - **The `ql` swap.** Swapping the nibbles of every `Q6_K` block's `ql` bytes reads at 3.66% to
   31.96% on `q6_K`.
 
-Learn disagrees with Ollama at 148 positions on `q8_0`, 174 on `q6_K`, and 166 on `q4_K_M`, none
+Infer disagrees with Ollama at 148 positions on `q8_0`, 174 on `q6_K`, and 166 on `q4_K_M`, none
 decisive. A disagreement's margin is Ollama's top-1 log-probability minus its log-probability of
-learn's pick, and the largest listed margins are 0.480, 0.516, and 0.523 nats. Ollama lists five
+infer's pick, and the largest listed margins are 0.480, 0.516, and 0.523 nats. Ollama lists five
 alternatives a position, so a pick outside them has a lower bound only: it happens once on `q8_0`
 (at least 0.198), four times on `q6_K` (at least 0.197 to 2.672), and eight times on `q4_K_M` (at
 least 0.063 to 2.867), each in the non-ASCII stratum, at a position whose top two sit within 1.0 nat.
@@ -1091,18 +1093,18 @@ Each file writes the same 16 greedy tokens on the serial executor and on 15 Node
 reply through `createAgent` with its default options, on the `q4_K_M` file, streams a complete
 answer whose deltas join to its content.
 
-Learn reads Qwen3.5-0.8B from Ollama's `qwen3.5:0.8b-q8_0` blob as Ollama's store holds it, and
+Infer reads Qwen3.5-0.8B from Ollama's `qwen3.5:0.8b-q8_0` blob as Ollama's store holds it, and
 `backbone.digest` equals the blob's SHA-256,
 `889ea3b9143cdc32146c7d530ce5f3d452ec18069086f6f4167ce9ae72a9691f`. Its prompts are a fresh set of
-310 scenarios, 176 main and 134 reserve, drawn at seed 20,261,125 with learn's tokenizer and the
+310 scenarios, 176 main and 134 reserve, drawn at seed 20,261,125 with infer's tokenizer and the
 set's own chat template with thinking off, apart from both earlier sets, and sealed before Ollama's
-replies to it were recorded and before learn answered any of it. Study's fixtures digest of its
+replies to it were recorded and before infer answered any of it. Study's fixtures digest of its
 declaration is `0f5ee632015d725968adc190cb4ada1cc325217699298b2fe390117138aac456`, its rubric
 digest is `ac4727cfd8fd1802dc5bb4fac7c2cda4c6ea43ba70c17bc4a4ac8255a4a26f23`, and
 `computeStudySetDigest` over the 310 scenario files and the rubric reads
 `6ef9a1ae62f817efee9bd8b19694357380ea219ede76c9b27230bf12a3829b76`. Ollama 0.40.18 ran as a
 dedicated CPU daemon, with `size_vram` 0 in every result, and recorded one sealed Study result per
-scenario on 2026-11-25, committed as one replay under its own digest. Learn read in the strict mode
+scenario on 2026-11-25, committed as one replay under its own digest. Infer read in the strict mode
 on 15 Node workers at a 2,048-token limit on 2026-11-25, and recorded the SHA-256 of its rows
 before it read any score. `tests/services/ollama/qwen.test.ts` scores those committed rows under that
 digest. The following table holds, per stratum, the decisive positions that agree of those read,
@@ -1121,7 +1123,7 @@ and every position that agrees, decisive or not:
 The bar is met in every stratum, each at 100% of at least 384 decisive positions, 4,019 in all.
 The reserve rule drew 2 reserve members in prose, 7 in code, 11 in rendered chat, and 1 in long,
 and the non-ASCII stratum's 86 main members reach 1,594 decisive positions although 6 of their
-replies end the reading at Ollama's first merged entry. Learn's token count equals Ollama's
+replies end the reading at Ollama's first merged entry. Infer's token count equals Ollama's
 `prompt_eval_count` on all 310 sealed prompts, 56,227 tokens by Ollama's counts.
 
 Two controls read below the bar in every stratum. The one-position shift reads at most 7.28% of a
@@ -1131,19 +1133,19 @@ in `blk.0.ssm_out.weight`, the first delta block's output matrix, whose result j
 stream with no norm between. It changes the 65,536 bytes it names and no other, and reads at most
 1.64% on the subset, whose clean reading agrees at every decisive position.
 
-Learn disagrees with Ollama at 74 positions, none decisive. Each of learn's picks there is among
-Ollama's listed alternatives, so each margin is exact, and the largest is 0.159 nats. Learn's rows
+Infer disagrees with Ollama at 74 positions, none decisive. Each of infer's picks there is among
+Ollama's listed alternatives, so each margin is exact, and the largest is 0.159 nats. Infer's rows
 for both arms took 51,991 token forwards, each a prompt token or a forced position, in 1,033.4 s,
 or 19.88 ms a forward, on the host of the speed readings while another session's runs shared it.
 
-Learn reads Ollama's `qwen3.5:4b-q4_K_M` blob of 2,648,593,216 bytes, and `backbone.digest` equals
+Infer reads Ollama's `qwen3.5:4b-q4_K_M` blob of 2,648,593,216 bytes, and `backbone.digest` equals
 its SHA-256, `a9d0a3e1d8c91732a3812becd31f8d4a8ff57414903f226306069f0437e2ac50`. Its prompts are the
 `qwen4b` set, one mixed stratum of 30 main and 10 reserve scenarios, drawn at seed 20,261,128, apart
-from every preceding set, and sealed before learn answered any of it. Learn read in the strict mode
+from every preceding set, and sealed before infer answered any of it. Infer read in the strict mode
 on 15 Node workers at a 2,048-token limit, and recorded the SHA-256 of its rows before it read any
 score. [`tests/services/ollama/qwen4b.test.ts`](../tests/services/ollama/qwen4b.test.ts) scores those rows against
 the committed replay: 640 of 641 decisive positions agree, past the bar and its floor of 384, with
-no reserve scenario drawn, and learn's token count equals Ollama's `prompt_eval_count` on all 40
+no reserve scenario drawn, and infer's token count equals Ollama's `prompt_eval_count` on all 40
 prompts. The one decisive disagreement is at position 2 of `qwen4b-012`; what it brings due sits in
 [Deferred and limits](#deferred-and-limits). The one-position shift reads below the bar, over the
 set and over the control subset. The exponent flip, bit 14 of every block's half-precision scale in
@@ -1151,20 +1153,20 @@ set and over the control subset. The exponent flip, bit 14 of every block's half
 passed. Its replacement, declared before its run, swaps the nibbles of every `Q4_K` block's `qs`
 bytes, and reads below the bar over the same subset.
 
-The following readings compare learn with Ollama 0.40.19 serving `qwen3.5:0.8b`, each on its own
+The following readings compare infer with Ollama 0.40.19 serving `qwen3.5:0.8b`, each on its own
 sealed set, whose rows Ollama answered on a dedicated CPU daemon; the study refuses a daemon whose
 model reports video memory.
 
-- **Renders.** [`tests/services/ollama/renders.test.ts`](../tests/services/ollama/renders.test.ts) reads learn's
+- **Renders.** [`tests/services/ollama/renders.test.ts`](../tests/services/ollama/renders.test.ts) reads infer's
   renders of the `renders` set against Ollama's `_debug_render_only` text: of its 48 main rows, the
   45 whose requests hold no tool with an `items` field of its own are equal byte for byte, and each
   of the other 3, `renders-038`, `-041`, and `-044`, differs by that one segment alone. The 3
   reserve rows of their strata, which hold no such field, are equal byte for byte. The sealed rule,
   equality on every row, is unmet on those 3 rows; see [Deferred and limits](#deferred-and-limits).
   As the control, a render with the first tool's `name` moved after its other members differs from
-  Ollama's prompt on every main row with tools that learn renders equal.
-- **Replies.** [`tests/services/ollama/replies.test.ts`](../tests/services/ollama/replies.test.ts) feeds learn's
-  streaming parser each reply's retained text, and learn gives Ollama's `thinking`, `content`, and
+  Ollama's prompt on every main row with tools that infer renders equal.
+- **Replies.** [`tests/services/ollama/replies.test.ts`](../tests/services/ollama/replies.test.ts) feeds infer's
+  streaming parser each reply's retained text, and infer gives Ollama's `thinking`, `content`, and
   `tool_calls` on all 44 read rows of the `replies` set, which hold no reply of the `thinking`
   class, and on 15 further rows of that set and its supplement, `addenda`: 5 of the `thinking`
   class, whose reasoning closes with `</think>` before the reply finishes, and 10 whose reasoning
@@ -1174,45 +1176,45 @@ model reports video memory.
   changes it on each of the 3 closed supplement rows. Before a tool call, removing `</think>` leaves
   the parse unchanged, because `<tool_call>` closes the reasoning itself.
 - **Presence penalty.** [`tests/services/ollama/penalty.test.ts`](../tests/services/ollama/penalty.test.ts) forces
-  learn, in the strict mode, on the prompt and Ollama's emitted tokens of each of the 24 main rows
+  infer, in the strict mode, on the prompt and Ollama's emitted tokens of each of the 24 main rows
   of the `presence` set, reading each row up to its first entry whose bytes map to no single token
-  id, which cuts `presence-012` after 65 entries. Learn's token count equals Ollama's
+  id, which cuts `presence-012` after 65 entries. Infer's token count equals Ollama's
   `prompt_eval_count` on each row. Ollama's log-probabilities carry no penalty, so a position is
   decisive where the token Ollama emitted scores highest after a penalty of 1.5 over the last 64
   tokens, and leads both the next listed score and the last listed log-probability by at least
-  1.0 nat. Learn picks Ollama's token at 1,470 of 1,470 decisive positions, past the bar of 99.5%
-  over at least 384. As the controls, learn without the penalty picks it at 1,447 of 1,470, under
+  1.0 nat. Infer picks Ollama's token at 1,470 of 1,470 decisive positions, past the bar of 99.5%
+  over at least 384. As the controls, infer without the penalty picks it at 1,447 of 1,470, under
   the bar, and Ollama's own unpenalized top token equals the emitted one at 1,445 of 1,470.
 - **Draft.** [`tests/services/ollama/draft.test.ts`](../tests/services/ollama/draft.test.ts) proves
-  learn's greedy tokens with the draft block equal its tokens without it on all 10 main prompts of
+  infer's greedy tokens with the draft block equal its tokens without it on all 10 main prompts of
   the sealed `draft` set, equal Ollama's on 9 of 10, and first diverge on `main-4` at a
   non-decisive 0.019-nat margin, with the wrong-`eh_proj` control keeping tokens while dropping the
   accepted share outside tolerance.
 - **Image pixels and resize.** [`tests/services/ollama/images.test.ts`](../tests/services/ollama/images.test.ts)
   reads a committed recording, `tests/services/ollama/fixtures/pixels.json`, in which Ollama, serving the
   model with its projector, answered each read raw row of the `images` set and of the `addenda`
-  supplement's JPEG strata with each image of the request replaced by a PNG of learn's decoded and
+  supplement's JPEG strata with each image of the request replaced by a PNG of infer's decoded and
   resized pixels. All 44 of 44 rows repeat the recorded prompt count, tokens, and log-probabilities
   entry for entry. As the control, all 47 requests that change one sample of one image by one level
-  move at least one log-probability. The reading holds learn's decoding and resize alone; the
+  move at least one log-probability. The reading holds infer's decoding and resize alone; the
   following readings hold its encoder and its forward over image rows.
-- **Image prompts.** [`tests/services/ollama/images.test.ts`](../tests/services/ollama/images.test.ts) scores learn's
+- **Image prompts.** [`tests/services/ollama/images.test.ts`](../tests/services/ollama/images.test.ts) scores infer's
   committed rows, computed on 2026-11-29 before any comparison with Ollama's tokens, in two parts:
   the `images` set, and the `addenda` supplement's JPEG strata. Each part reads its main and swap
   rows and neither its reserve nor its open rows, each raw row in the strict mode, forced on Ollama's
-  tokens. Learn's prompt row count equals Ollama's `prompt_eval_count` on each of the 22 read raw
-  rows of each part, and learn picks Ollama's token at 692 of 692 decisive positions of the `images`
+  tokens. Infer's prompt row count equals Ollama's `prompt_eval_count` on each of the 22 read raw
+  rows of each part, and infer picks Ollama's token at 692 of 692 decisive positions of the `images`
   part and at 598 of 598 of the JPEG part. The 20 main raw rows of the `images` part hold 640
   decisive positions and those of the JPEG part 547, counted from Ollama's output alone, each past
   the sealed floor of 384. As the control, each swap row, read with the prompt and tokens of the row
   it swaps over its own image, misses decisive positions: 7 on each of the `images` part's 2 swap
   rows, and 8 and 6 on the JPEG part's. Ollama's own tokens on each swap row differ from its tokens
   on the row it swaps from position 0.
-- **Image replies.** On each part's 8 main chat rows, learn's committed `createAgent` reply with
+- **Image replies.** On each part's 8 main chat rows, infer's committed `createAgent` reply with
   default options, in the fast mode and capped at the row's 64 tokens, reads a prompt of Ollama's
   `prompt_eval_count` and equals Ollama's tokens on 4 rows. The sealed rule, equality on every main
   chat row, is unmet on the other 4 rows of each part. Each of those replies first differs at a
-  position that isn't decisive: Ollama's margin there runs from 0.030 to 0.113 nat. So learn's
+  position that isn't decisive: Ollama's margin there runs from 0.030 to 0.113 nat. So infer's
   default reply equals Ollama's up to the first non-decisive position on every main chat row of both
   parts. The reading of those margins was decided after the sealed rule's result, on 2026-11-29:
   Ollama alone answered each main chat row's sealed request again with `"top_logprobs":5` added and
@@ -1229,7 +1231,7 @@ model reports video memory.
   difference. As the amended gate's controls, no row holds its identity against another row's sealed
   reply, none of 32 copies with one log-probability moved by 2e-3 nat passes, and all 32 copies moved
   by 5e-4 nat pass. As the class's control, which the amendment left unchanged, on the 8 rows where
-  learn's reply equals Ollama's, a runner-up planted at the first decisive position reads decisive,
+  infer's reply equals Ollama's, a runner-up planted at the first decisive position reads decisive,
   at 4.48 to 7.43 nat, and one planted at the first non-decisive position reads non-decisive, at 0.19
   to 0.89 nat.
 
@@ -1249,7 +1251,7 @@ its results sit within a bound of the CPU half's.
 
 ## Deferred and limits
 
-Learn leaves out the following, on both families unless a bullet names one. Each bullet names the
+Infer leaves out the following, on both families unless a bullet names one. Each bullet names the
 condition that brings its piece in, and where a `ROADMAP.md` item plans it, the item; see
 [the roadmap](../ROADMAP.md).
 
@@ -1257,7 +1259,7 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   model from Ollama's model file, which holds neither the vision tower nor the multi-token-prediction
   head: Ollama's tag carries the tower in a projector file, which `createEncoder` reads, and the head
   in a draft file, which `createDrafter` reads. Mixture-of-experts models come with item 21, after
-  learn and `@orkestrel/train` are published, and image generation with item 19, on the user's word.
+  infer and `@orkestrel/train` are published, and image generation with item 19, on the user's word.
 - **Qwen3.5's larger files.** The agreement readings run Qwen3.5-0.8B's `q8_0` file and the 4B
   `q4_K_M` file. The 4B file stores each delta block's `ssm_alpha` and `ssm_beta` matrices in
   `Q8_0`, so the 4-bit K formats on those matrix kinds read against the TypeScript reference alone,
@@ -1269,13 +1271,14 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   files, and the 4B file on the graphics half comes in when a defect only the 4B file shows.
 - **Qwen3.5 from a Hugging Face checkpoint.** `importBase` and `importShards` read a Llama
   checkpoint alone, so a Qwen3.5 base loads from Ollama's files. A Qwen3.5 import comes in on the
-  user's word after learn's completion, by the user's ruling of 2026-11-25.
-- **Two decision-head reads.** A Qwen3.5 decision head against SmolLM2's on a sealed set, and the
-  memory study's formal-record corrections on a fresh sealed study-register set against `tev1` (`713e0af`),
-  which SmolLM2's heads missed, wait for rows no hosted model wrote or labelled, after learn and
-  `@orkestrel/train` are published, by the user's ruling of 2026-11-28. Until then, train's proof on this base trains, writes, loads,
-  and judges a head over rows `@orkestrel/reason` labels, and claims no quality against another
-  model.
+  user's word after infer's completion, by the user's ruling of 2026-11-25.
+- **Three post-publish evaluations (`ROADMAP.md` item 25).** A Qwen3.5 decision head against
+  SmolLM2's on a sealed set, the memory study's formal-record corrections on a fresh sealed
+  study-register set against `tev1` (`713e0af`) (which SmolLM2's heads missed), and an item 6
+  fine-tuned adapter against `tev1` wait for rows no hosted model wrote or labelled, after
+  `@orkestrel/infer` and `@orkestrel/train` publish, by the user's ruling of 2026-11-28. Until then,
+  train's proof on this base trains, writes, loads, and judges a head and adapters over local
+  deterministic rows, and claims no quality against `tev1`.
 - **Qwen3.5's first-chunk limits.** Each of the following comes in on its own condition:
   - **Prefix snapshots.** A `qwen35` backbone copies its delta blocks' states for a `verify` round
     that starts past row 0 alone, so a `predict` of the cached sequence or of a shorter prefix runs cold unless it ends
@@ -1329,7 +1332,7 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
 - **Delivery candidates.** Step 2 ruled on four:
   - **Compressing served bytes** is refused, because `HTTPSource` reads exact file offsets by range
     and zstd compression (2026-11-22) saved 3 to 5% on Ollama's compressed files (`q4_K_M` 3%, `q8_0`
-    5%), 22% on learn's BF16 import, and 29% on byte-split BF16 (`bb24b76`). It comes in when a
+    5%), 22% on infer's BF16 import, and 29% on byte-split BF16 (`bb24b76`). It comes in when a
     BF16 base is served whole over a slow link.
   - **A compressed key-value cache** stays off for single-request `Backbone` (`F32` slabs; Qwen3.5-0.8B's
     cache takes 70,533,120 bytes at a 2,048-token limit), while `BatchScheduler` supports paged
@@ -1344,11 +1347,11 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   multiply reads about 4 ms a call whatever its format and count, so the case reads the device's
   fixed cost per call and orders the CPU rows alone. A device timing at shapes where the multiply
   outweighs that cost comes in when a consumer's choice among compressed files for a device asks
-  for it; the choice itself is the consumer's policy, outside learn.
+  for it; the choice itself is the consumer's policy, outside infer.
 - **SmolLM2-360M-Instruct's compressed files.** The agreement reading runs SmolLM2-135M-Instruct's
   three files alone. The 360M files come in when a defect only a wider row shows; the user left
   them out of item 4 as redundant on 2026-11-28.
-- **The decoders against reference weights.** `tests/services/ollama/decoders.test.ts` reads learn's
+- **The decoders against reference weights.** `tests/services/ollama/decoders.test.ts` reads infer's
   decoders against unquantized weights, and its strict kernels against the decoded weights. A
   compressed format stores each run of weights under a step, the spacing between the neighbouring
   values the run can hold. A decoded element passes when it sits within half a step of the reference
@@ -1365,7 +1368,7 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   reading comes in when a decisive disagreement the agreement reading can't explain shows.
 - **The rounding readings on SmolLM2-135M-Instruct's compressed files.** About a third of each
   file's positions are close, Ollama's top two under 1 nat apart. `tests/services/ollama/fidelity.test.ts`
-  reads learn's rows on each file, quantized as Ollama wrote it and decoded to F32, from fixtures
+  reads infer's rows on each file, quantized as Ollama wrote it and decoded to F32, from fixtures
   committed under their digests: the arms pick differently at 120 clean positions on `q8_0`, 156
   on `q6_K`, and 145 on `q4_K_M`, none decisive. The decoded arm agrees with Ollama at 69, 81, and
   72 of them and the quantized arm at 49, 68, and 56; at both margins past 0.5 nat (0.516 on
@@ -1373,31 +1376,32 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   quantized arm does, and the planted exponent flip reads below the bar on it. Ollama prints a
   control token, and a token whose bytes open inside a UTF-8 character, with no bytes: such a token
   is listed as a zero-byte entry, never left out of the list. The agreement reader matches a pick
-  Ollama prints with no bytes to Ollama's one zero-byte alternative where learn's own top five hold
+  Ollama prints with no bytes to Ollama's one zero-byte alternative where infer's own top five hold
   no other such token (`findStudyAgreementChoice`). Two `<|im_end|>` picks and two picks of one byte
   that opens a character match that way, so 9 of the 13 picks outside Ollama's five alternatives
   stay outside. Ollama's AVX2 `Q8_0` activation rounding (llama.cpp `b12177`), applied to both of
-  learn's quantizers by temporary mutation, moves 9 of item 3's 15 flagged positions: both margins
+  infer's quantizers by temporary mutation, moves 9 of item 3's 15 flagged positions: both margins
   past 0.5 nat and 6 of the outside picks on `q4_K_M` become Ollama's top token, and one `q8_0`
   pick moves to another token outside the five. It changes 24 of the 362 positions those scenarios
   read, none decisive. At the 4B `q4_K_M` file's one decisive disagreement, `qwen4b-012` position
-  2, the AVX2 rounding keeps learn's pick and moves learn's newline further from Ollama's (from
-  -4.002 to -4.881), so learn's own rounding stays as sealed; adopting the AVX2 rounding remains the
+  2, the AVX2 rounding keeps infer's pick and moves infer's newline further from Ollama's (from
+  -4.002 to -4.881), so infer's own rounding stays as sealed; adopting the AVX2 rounding remains the
   user's choice.
   Qwen3.5-0.8B's `q8_0` file shows no decisive disagreement, and no margin past 0.159 nats.
 - **A repair round on the agreement reading.** The fresh set holds no second draw for a repair
   round. The bar was met, and a repair round would draw fresh.
-- **Speed against Ollama and llama.cpp.** The CPU readings compare learn with Ollama on the
+- **Speed against Ollama and llama.cpp.** The CPU readings compare infer with Ollama on the
   `q8_0` files of Qwen3.5-0.8B and SmolLM2-135M-Instruct, in the fast mode on 15 Node workers (see
   [Costs and limits](#costs-and-limits)), and SmolLM2-135M-Instruct's decode stays past 3 times
-  Ollama's, recorded with no bar. No reading compares learn with llama.cpp's command line, which
+  Ollama's, recorded with no bar. No reading compares infer with llama.cpp's command line, which
   comes in when a consumer runs llama.cpp in place of Ollama.
 - **Sampling.** `Sampler` supports temperature, top-k, top-p, min-p, presence, frequency, and
   repetition penalties over a configurable window, per-token logit bias, and grammar masking,
-  without typical-p, DRY (don't repeat yourself), XTC (exclude top choices), mirostat, or top-n-sigma.
-  One seed repeats learn's own draws on every host, and it does not reproduce Ollama's or llama.cpp's
+  without typical-p, DRY (don't repeat yourself), XTC (exclude top choices), mirostat, or top-n-sigma
+  (added when a supported model family or consumer requires them).
+  One seed repeats infer's own draws on every host, and it does not reproduce Ollama's or llama.cpp's
   seeded draws, which waits on the package owner's word; greedy decoding is what agrees.
-- **Requests beyond plain text.** `LearnProvider` enforces `options.schema` through `SchemaMask`
+- **Requests beyond plain text.** `InferProvider` enforces `options.schema` through `SchemaMask`
   (`compileSchemaGrammar`) over `@orkestrel/contract` JSON Schemas (`object`, `array`, `string`,
   `enum`, `const`, `number`, `integer`, `boolean`, `null`, `anyOf`), rejecting unsatisfiable
   schemas with the `ARGUMENT` code. It admits `think` in both format mode and template mode (routing
@@ -1406,44 +1410,45 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   a `format` and an `encoder` beside it.
 - **A tool's own `items`.** `ToolDefinition` from `@orkestrel/agent` has no member for the `items`
   field Ollama's request puts beside a tool's `function`, so the format writes none, and a request
-  that carries one renders without that segment of Ollama's prompt. Learn takes the member in when
+  that carries one renders without that segment of Ollama's prompt. Infer takes the member in when
   the fleet's tool type gains it, which is the user's decision.
 - **Array-index keys.** A JavaScript object enumerates array-index keys, integers below 2^32 − 1,
   first, in numeric order, so a tool's properties and a call's arguments keep the request's order
   for other keys alone. A client that stringifies the same object sends that order too. It comes in
   when a request carries its key order apart from the object.
 - **A reply's split.** The `qwen3.5` parser's reading can depend on how the reply's text is split
-  into `read` calls. Learn matches Ollama's parser, whose branch order learn keeps. It changes when
+  into `read` calls. Infer matches Ollama's parser, whose branch order infer keeps. It changes when
   Ollama's parser does.
 - **Image files.** A provider reads PNG and JPEG images from canonical padded Base64 text. Ollama's
-  Go decoder also admits non-zero trailing bits, which learn refuses with the `ARGUMENT` code. Every
+  Go decoder also admits non-zero trailing bits, which infer refuses with the `ARGUMENT` code. Every
   other image format, WebP, BMP, and GIF among them, refuses with the `FORMAT` code. Either comes in
   when a consumer sends it.
 - **Truncated PNG streams.** `inflateRaw` refuses a deflate stream that ends inside a block with the
   `FORMAT` code, where `stb_image`, which Ollama decodes with, reads zeros past the end on some
-  paths and decodes such a malformed file. It comes in when a file Ollama reads and learn refuses
+  paths and decodes such a malformed file. It comes in when a file Ollama reads and infer refuses
   shows up. `decodePNG` inflates only the bytes the header needs, so a stream cut or malformed after
   them decodes.
-- **Four-component JPEG files.** Learn decodes CMYK and YCCK as `stb_image` converts them. No file
+- **Four-component JPEG files.** Infer decodes CMYK and YCCK as `stb_image` converts them. No file
   from an outside encoder in the fixtures holds YCCK, or four components with no Adobe segment, so
   [`tests/src/core/helpers.test.ts`](../tests/src/core/helpers.test.ts) reads those two branches
   on `cmyk.jpg` with one byte changed in memory and on hand-worked samples. A file of either form
   from an outside encoder brings in that reading.
 - **The drafter.** `generate` runs without a drafter while a prompt holds an image embedding, and
-  `LearnProvider` forwards an optional `drafter` into `backbone.generate` (mutually exclusive with
+  `InferProvider` forwards an optional `drafter` into `backbone.generate` (mutually exclusive with
   `shift`). Both CPU forwards and the graphics half (`GraphicsForward` and
   `WorkerForward`) implement `prefill`, `verify`, and `restore` for speculative `Drafter`
   generation and admit sequences carrying `ImageEmbedding` entries in `predict`; vision `Encoder`
   execution remains on the CPU/WASM host until a dedicated WGSL vision encoder lands.
   Drafted generation reads no slower than plain generation on the three sealed draft prompts (see
-  [Costs and limits](#costs-and-limits)).
+  [Costs and limits](#costs-and-limits)); at positive sampling `temperature`, greedy `Drafter`
+  proposals still check against independent `Backbone` draws until coupled verification lands in Step 6.
 - **Untied output projections.** Bases that store their own `output.weight` projection beside
   `token_embd.weight` load into `WeightLayout.output`, and `predict`, `verify`, `prefill`, `score`,
   and `generate` project through `weights.output ?? weights.embedding` on both tied and untied
   bases.
 - **Cache slots and pools.** A backbone keeps its `slots` option's count of conversations' caches:
   one in the forward, and the rest parked as copies the forward's `save` takes, each under the key a
-  generation's `slot` option names, which `LearnProvider` takes from a conversation's first message.
+  generation's `slot` option names, which `InferProvider` takes from a conversation's first message.
   A parked copy holds `8 * rows * groups * head` bytes for each attention block and one `DeltaState`
   beside them. When every slot is held, the parked slot used least recently is dropped, and a switch
   between keys copies one slot out and another in. Generations under one key, or under none, share
@@ -1483,7 +1488,7 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   in when a consumer claims it. The browser gates run tiny bases, and the real files run in a page
   from the `service:ollama` project's harness, which launches the pinned Chromium with
   `--force_high_performance_gpu` so that WebGPU takes the NVIDIA card rather than the integrated
-  one. Which card a consumer's browser picks is outside learn.
+  one. Which card a consumer's browser picks is outside infer.
 - **The graphics half on a slow card.** A pass the device has started can't stop partway, so an
   abort waits for the pass running when it lands. On the integrated Intel UHD Graphics 630, at the
   defaults, Qwen3.5-0.8B's 1,713-row prompt returned in 9 passes of 5.7 to 6.5 s, so an abort there
@@ -1493,12 +1498,12 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   leaves the refusal without it. A bound on the abort's wait comes in when a consumer runs the
   graphics half on such a card.
 - **The hand-off and the judge relay.** When `chooseDevice` refuses a page's device, the page can
-  hand a conversation to the server through `@orkestrel/agent`'s relay, `createRelay` over a learn
+  hand a conversation to the server through `@orkestrel/agent`'s relay, `createRelay` over an infer
   provider on the server and `createRelayProvider` in the page, and the reply equals the server's
   direct reply when the provider is seeded. The relay refuses a page system message or page tools
   with `422` unless the server admits them, answers a body at its cap of 1,048,576 bytes with `413`
-  and no reason, and replaces a `LearnError` with the fixed message `relay provider failed`, so the
-  page can't read learn's refusal code across the hop. `@orkestrel/agent` ships no judge relay, so a
+  and no reason, and replaces an `InferError` with the fixed message `relay provider failed`, so the
+  page can't read infer's refusal code across the hop. `@orkestrel/agent` ships no judge relay, so a
   decision can't be handed from a page to the server; it comes in when the package ships one.
 - **Long outputs.** `buildCompletion` scans the whole text for stop strings at every step, and the
   provider's `stream` joins its deltas again at every step, so both costs grow with the square of
@@ -1518,14 +1523,14 @@ The coded error, its guard, its codes, and the fault table every check refuses t
 
 | Name                | Kind      | Signature                                                                                                                         | Summary                                                                                                                                                         |
 | ------------------- | --------- | --------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `LearnError`        | class     | `new (message: string, options: LearnErrorOptions) => LearnError`                                                                 | Reports one learn failure under a stable condition code.                                                                                                        |
-| `isLearnError`      | function  | `(value: unknown) => value is LearnError`                                                                                         | Checks whether an unknown value is a learn error.                                                                                                               |
-| `LearnErrorCode`    | type      | `(typeof LEARN_ERROR_CODES)[number]`                                                                                              | Names the condition a learn failure carries, one of the `LEARN_ERROR_CODES` members.                                                                            |
-| `LearnErrorContext` | type      | `Readonly<Record<string, unknown>>`                                                                                               | Carries structured facts about a learn failure beside its message.                                                                                              |
-| `LearnErrorOptions` | interface | `{ code, context?, cause? }`                                                                                                      | Configures one learn failure's condition, optional context, and optional cause.                                                                                 |
-| `LEARN_ERROR_CODES` | const     | `readonly ["ARGUMENT", "FORMAT", "RECORD", "BINDING", "SOURCE", "HOST", "THREAD", "DEVICE", "UNSUPPORTED", "ABORT", "DESTROYED"]` | Lists the conditions a learn failure carries.                                                                                                                   |
-| `LEARN_ERROR_BRAND` | const     | `unique symbol`                                                                                                                   | Keys the global brand a learn error carries, so another installed copy recognizes it.                                                                           |
-| `CheckFault`        | type      | `readonly [detail: LearnErrorContext, valid: boolean, fault: string]`                                                             | Carries one row of a check's fault table: the facts the row adds to the refusal's context, whether the checked value passes, and the text that names the fault. |
+| `InferError`        | class     | `new (message: string, options: InferErrorOptions) => InferError`                                                                 | Reports one infer failure under a stable condition code.                                                                                                        |
+| `isInferError`      | function  | `(value: unknown) => value is InferError`                                                                                         | Checks whether an unknown value is an infer error.                                                                                                              |
+| `InferErrorCode`    | type      | `(typeof INFER_ERROR_CODES)[number]`                                                                                              | Names the condition an infer failure carries, one of the `INFER_ERROR_CODES` members.                                                                           |
+| `InferErrorContext` | type      | `Readonly<Record<string, unknown>>`                                                                                               | Carries structured facts about an infer failure beside its message.                                                                                             |
+| `InferErrorOptions` | interface | `{ code, context?, cause? }`                                                                                                      | Configures one infer failure's condition, optional context, and optional cause.                                                                                 |
+| `INFER_ERROR_CODES` | const     | `readonly ["ARGUMENT", "FORMAT", "RECORD", "BINDING", "SOURCE", "HOST", "THREAD", "DEVICE", "UNSUPPORTED", "ABORT", "DESTROYED"]` | Lists the conditions an infer failure carries.                                                                                                                  |
+| `INFER_ERROR_BRAND` | const     | `unique symbol`                                                                                                                   | Keys the global brand an infer error carries, so another installed copy recognizes it.                                                                          |
+| `CheckFault`        | type      | `readonly [detail: InferErrorContext, valid: boolean, fault: string]`                                                             | Carries one row of a check's fault table: the facts the row adds to the refusal's context, whether the checked value passes, and the text that names the fault. |
 | `checkFaults`       | function  | `(faults: readonly CheckFault[], render: (named: string) => string) => void`                                                      | Refuses with the `ARGUMENT` code when a row of a fault table fails, naming every failing row in one refusal.                                                    |
 | `buildLimitFault`   | function  | `(limit: unknown) => CheckFault`                                                                                                  | Builds the fault-table row of a token cap, which passes when it is absent or a positive integer.                                                                |
 | `renderNumber`      | function  | `(value: unknown) => string`                                                                                                      | Renders a value a refusal expects to be a number: a number as `String` writes it, and any other value as `of type` followed by its `typeof` name.               |
@@ -1610,7 +1615,7 @@ from [`types.ts`](../src/core/types.ts):
 | `HeadInterface`         | interface | `{ digest, record, predict() }`                                                                                                                                                     | Turns a backbone feature into a calibrated distribution over its labels.                                                                                                                                                               |
 | `HeadOptions`           | interface | `{ digest, record, weights, strict }`                                                                                                                                               | Configures a head: its file's digest, its record, its weights, and its softmax mode.                                                                                                                                                   |
 | `HeadInput`             | interface | `{ backbone, signal? }`                                                                                                                                                             | Carries what `createHead` binds a head file with: the backbone it was fitted on, and the read's signal.                                                                                                                                |
-| `LearnJudgeOptions`     | interface | `{ id?, name?, backbone, heads?, readout? }`                                                                                                                                        | Configures a learn judge: its identity, the backbone it embeds or scores states with, the heads that answer its questions, and optional constrained-choice log-likelihood `readout` fallback.                                          |
+| `InferJudgeOptions`     | interface | `{ id?, name?, backbone, heads?, readout? }`                                                                                                                                        | Configures an infer judge: its identity, the backbone it embeds or scores states with, the heads that answer its questions, and optional constrained-choice log-likelihood `readout` fallback.                                         |
 
 ### Generation, chat-template, and provider types
 
@@ -1619,29 +1624,29 @@ template a base file carries, and of the provider's options, from
 [`types.ts`](../src/core/types.ts). The template's two syntax-tree unions sit under
 [Wide declarations](#wide-declarations):
 
-| Name                        | Kind      | Signature                                                                                                                                         | Summary                                                                                                                                                                                                               |
-| --------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SamplerOptions`            | interface | `{ temperature?, topK?, topP?, minP?, presence?, frequency?, repeat?, window?, bias?, seed?, mask? }`                                             | Configures a sampler: temperature, top-k/top-p/min-p cuts, presence/frequency/repetition penalties and window, token-id logit bias, schema mask, and seed.                                                            |
-| `SamplerInterface`          | interface | `{ seed, limit?, sample(), select?() }`                                                                                                           | Draws the next token id from a backbone's next-token logits, repeatably under its seed.                                                                                                                               |
-| `GenerationReason`          | type      | `'end' \| 'limit' \| 'context'`                                                                                                                   | Names why a backbone's generation ended.                                                                                                                                                                              |
-| `GenerationOptions`         | interface | `{ sampler?, limit?, drafter?, slot?, shift? }`                                                                                                   | Configures one generation: the sampler that draws each token, the cap on new tokens, and the drafter that proposes tokens ahead.                                                                                      |
-| `ShiftOptions`              | interface | `{ keep?, discard? }`                                                                                                                             | Configures a generation's context shift: the rows it keeps at the front and the rows it drops after them, each time the sequence fills the backbone's `limit`.                                                        |
-| `GenerationResult`          | interface | `{ reason, drafter? }`                                                                                                                            | Carries how a backbone's generation ended, and what its drafter proposed.                                                                                                                                             |
-| `CompletionReason`          | type      | `GenerationReason \| 'stop'`                                                                                                                      | Names why a completion's text ended: a generation reason, or a stop string.                                                                                                                                           |
-| `CompletionResult`          | interface | `{ text, reason? }`                                                                                                                               | Carries the text a completion has settled so far, and why it ended once it has.                                                                                                                                       |
-| `ChatTemplateRenderOptions` | interface | `{ addGenerationPrompt?, tools?, documents?, enableThinking?, addVisionId? }`                                                                     | Configures one render of a chat template.                                                                                                                                                                             |
-| `ChatTemplateInterface`     | interface | `{ source, render() }`                                                                                                                            | Renders a conversation into prompt text with the chat template a base file carries.                                                                                                                                   |
-| `ChatTemplateOptions`       | interface | `{ source, bosToken?, eosToken? }`                                                                                                                | Configures a chat template: its Jinja source and the texts its `bos_token` and `eos_token` variables hold.                                                                                                            |
-| `ChatFormatOptions`         | interface | `{ think?, tools? }`                                                                                                                              | Configures one render of a chat format, and the parse of the reply after it: the reasoning switch and the tools the request advertises.                                                                               |
-| `ChatParserResult`          | interface | `{ thinking, content, calls }`                                                                                                                    | Carries what a chat parser has read of one reply: its reasoning, its content, and its tool calls.                                                                                                                     |
-| `ChatParserInterface`       | interface | `{ result, read(), stop() }`                                                                                                                      | Splits one reply's generated text into reasoning, content, and tool calls as the text streams.                                                                                                                        |
-| `ChatFormatInterface`       | interface | `{ render(), parse() }`                                                                                                                           | Renders a conversation into prompt text and opens the parser of the reply, as one model's chat format writes and reads them.                                                                                          |
-| `GoValue`                   | type      | `null \| boolean \| number \| string \| readonly GoValue[] \| GoObject`                                                                           | Describes a JSON value as Go's `encoding/json` package writes it, each object's members in the order they are written.                                                                                                |
-| `GoObject`                  | interface | `{ members }`                                                                                                                                     | Carries a JSON object as Go writes it: its members, in order.                                                                                                                                                         |
-| `ToolScan`                  | interface | `{ stack, name?, parameters, open?, closed }`                                                                                                     | Carries the scan of one tool call's XML, token by token, as Go's XML decoder unmarshals it.                                                                                                                           |
-| `Qwen35ParserState`         | type      | `'thinking' \| 'eating' \| 'content'`                                                                                                             | Names the state of Ollama's `qwen3.5` reply parser.                                                                                                                                                                   |
-| `Qwen35ParserOptions`       | interface | `{ think?, tools? }`                                                                                                                              | Configures a `Qwen35Parser`: the tools its calls are typed by, and whether the reply opens with reasoning.                                                                                                            |
-| `LearnProviderOptions`      | interface | `{ id?, name?, model?, backbone, template?, format?, encoder?, sampler?, limit?, stop?, think?, replay?, shift?, drafter?, truncate?, timeout? }` | Configures a learn provider: identity, model override, backbone or scheduler, template or format, encoder, sampler, cap, stop strings, think default, replay policy, context shift, drafter, truncation, and timeout. |
+| Name                        | Kind      | Signature                                                                                                                                         | Summary                                                                                                                                                                                                                |
+| --------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SamplerOptions`            | interface | `{ temperature?, topK?, topP?, minP?, presence?, frequency?, repeat?, window?, bias?, seed?, mask? }`                                             | Configures a sampler: temperature, top-k/top-p/min-p cuts, presence/frequency/repetition penalties and window, token-id logit bias, schema mask, and seed.                                                             |
+| `SamplerInterface`          | interface | `{ seed, limit?, sample(), select?() }`                                                                                                           | Draws the next token id from a backbone's next-token logits, repeatably under its seed.                                                                                                                                |
+| `GenerationReason`          | type      | `'end' \| 'limit' \| 'context'`                                                                                                                   | Names why a backbone's generation ended.                                                                                                                                                                               |
+| `GenerationOptions`         | interface | `{ sampler?, limit?, drafter?, slot?, shift? }`                                                                                                   | Configures one generation: the sampler that draws each token, the cap on new tokens, and the drafter that proposes tokens ahead.                                                                                       |
+| `ShiftOptions`              | interface | `{ keep?, discard? }`                                                                                                                             | Configures a generation's context shift: the rows it keeps at the front and the rows it drops after them, each time the sequence fills the backbone's `limit`.                                                         |
+| `GenerationResult`          | interface | `{ reason, drafter? }`                                                                                                                            | Carries how a backbone's generation ended, and what its drafter proposed.                                                                                                                                              |
+| `CompletionReason`          | type      | `GenerationReason \| 'stop'`                                                                                                                      | Names why a completion's text ended: a generation reason, or a stop string.                                                                                                                                            |
+| `CompletionResult`          | interface | `{ text, reason? }`                                                                                                                               | Carries the text a completion has settled so far, and why it ended once it has.                                                                                                                                        |
+| `ChatTemplateRenderOptions` | interface | `{ addGenerationPrompt?, tools?, documents?, enableThinking?, addVisionId? }`                                                                     | Configures one render of a chat template.                                                                                                                                                                              |
+| `ChatTemplateInterface`     | interface | `{ source, render() }`                                                                                                                            | Renders a conversation into prompt text with the chat template a base file carries.                                                                                                                                    |
+| `ChatTemplateOptions`       | interface | `{ source, bosToken?, eosToken? }`                                                                                                                | Configures a chat template: its Jinja source and the texts its `bos_token` and `eos_token` variables hold.                                                                                                             |
+| `ChatFormatOptions`         | interface | `{ think?, tools? }`                                                                                                                              | Configures one render of a chat format, and the parse of the reply after it: the reasoning switch and the tools the request advertises.                                                                                |
+| `ChatParserResult`          | interface | `{ thinking, content, calls }`                                                                                                                    | Carries what a chat parser has read of one reply: its reasoning, its content, and its tool calls.                                                                                                                      |
+| `ChatParserInterface`       | interface | `{ result, read(), stop() }`                                                                                                                      | Splits one reply's generated text into reasoning, content, and tool calls as the text streams.                                                                                                                         |
+| `ChatFormatInterface`       | interface | `{ render(), parse() }`                                                                                                                           | Renders a conversation into prompt text and opens the parser of the reply, as one model's chat format writes and reads them.                                                                                           |
+| `GoValue`                   | type      | `null \| boolean \| number \| string \| readonly GoValue[] \| GoObject`                                                                           | Describes a JSON value as Go's `encoding/json` package writes it, each object's members in the order they are written.                                                                                                 |
+| `GoObject`                  | interface | `{ members }`                                                                                                                                     | Carries a JSON object as Go writes it: its members, in order.                                                                                                                                                          |
+| `ToolScan`                  | interface | `{ stack, name?, parameters, open?, closed }`                                                                                                     | Carries the scan of one tool call's XML, token by token, as Go's XML decoder unmarshals it.                                                                                                                            |
+| `Qwen35ParserState`         | type      | `'thinking' \| 'eating' \| 'content'`                                                                                                             | Names the state of Ollama's `qwen3.5` reply parser.                                                                                                                                                                    |
+| `Qwen35ParserOptions`       | interface | `{ think?, tools? }`                                                                                                                              | Configures a `Qwen35Parser`: the tools its calls are typed by, and whether the reply opens with reasoning.                                                                                                             |
+| `InferProviderOptions`      | interface | `{ id?, name?, model?, backbone, template?, format?, encoder?, sampler?, limit?, stop?, think?, replay?, shift?, drafter?, truncate?, timeout? }` | Configures an infer provider: identity, model override, backbone or scheduler, template or format, encoder, sampler, cap, stop strings, think default, replay policy, context shift, drafter, truncation, and timeout. |
 
 ### Image, encoder, and drafter types
 
@@ -1691,7 +1696,7 @@ it; a listener's throw reaches the `error` handler and stops nothing.
 The chooser refuses a page with no reading:
 
 ```ts
-import { chooseDevice } from '@orkestrel/learn'
+import { chooseDevice } from '@orkestrel/infer'
 
 chooseDevice({ buffer: 64, binding: 64 }).refusals // ['absent']
 ```
@@ -1804,7 +1809,7 @@ bound, from
 | `checkThreadProgram`    | function  | `(program: unknown) => void`                                                                                 | Refuses a value that is not a thread program record, with the `ARGUMENT` code.                                                                                                         |
 | `describeThreadProgram` | function  | `(program: unknown) => string`                                                                               | Describes why a value is not a thread program record, naming each fault it finds.                                                                                                      |
 | `resolveThreadTimeout`  | function  | `(timeout: number \| undefined) => number`                                                                   | Resolves a thread host's start bound from its option, refusing a bound that is not a positive integer up to `MAX_TIMEOUT_MS` with the `ARGUMENT` code.                                 |
-| `wrapThreadError`       | function  | `(error: unknown, signal: AbortSignal \| undefined, timeout?: number) => LearnError`                         | Wraps a failure of a thread host's start in a learn error: `ABORT` when the caller aborted, and `THREAD` otherwise, naming the start bound when it passed.                             |
+| `wrapThreadError`       | function  | `(error: unknown, signal: AbortSignal \| undefined, timeout?: number) => InferError`                         | Wraps a failure of a thread host's start in an infer error: `ABORT` when the caller aborted, and `THREAD` otherwise, naming the start bound when it passed.                            |
 
 ### Thread faults and deadlines
 
@@ -1839,7 +1844,7 @@ The implementing classes and the factories that create them, from
 [`KernelForward.ts`](../src/core/forwards/KernelForward.ts),
 [`KernelBackward.ts`](../src/core/backwards/KernelBackward.ts),
 [`Backbone.ts`](../src/core/backbones/Backbone.ts),
-[`Head.ts`](../src/core/heads/Head.ts), [`LearnJudge.ts`](../src/core/judges/LearnJudge.ts),
+[`Head.ts`](../src/core/heads/Head.ts), [`InferJudge.ts`](../src/core/judges/InferJudge.ts),
 [`BackbonePool.ts`](../src/core/pools/BackbonePool.ts),
 [`factories.ts`](../src/core/factories.ts), and [`compilers.ts`](../src/core/compilers.ts):
 
@@ -1867,7 +1872,7 @@ The implementing classes and the factories that create them, from
 | `Drafter`              | class    | `new (options: DrafterOptions) => DrafterInterface`                                    | Proposes the next tokens of a Qwen3.5 backbone's generation with the draft block of a draft file, Qwen3.5's multi-token-prediction head, whose weights an executor's memory holds, frozen.                                                                                   |
 | `createDrafter`        | function | `(source: ByteSourceInterface, input: DrafterInput) => Promise<DrafterInterface>`      | Creates a drafter by reading a draft file into a memory of its own, bound to the backbone it proposes for, and starting its executor on that memory.                                                                                                                         |
 | `Head`                 | class    | `new (options: HeadOptions) => HeadInterface`                                          | Turns a backbone feature into a calibrated distribution over a head's labels.                                                                                                                                                                                                |
-| `LearnJudge`           | class    | `new (options: LearnJudgeOptions) => JudgeInterface`                                   | Answers typed questions about a state with a frozen backbone and the heads fitted on its features.                                                                                                                                                                           |
+| `InferJudge`           | class    | `new (options: InferJudgeOptions) => JudgeInterface`                                   | Answers typed questions about a state with a frozen backbone and the heads fitted on its features.                                                                                                                                                                           |
 | `createTokenizer`      | function | `(metadata: ReadonlyMap<string, GGUFValue>) => Tokenizer`                              | Creates the tokenizer a GGUF base file's `tokenizer.ggml.*` metadata defines.                                                                                                                                                                                                |
 | `createSerialExecutor` | function | `() => ExecutorInterface`                                                              | Creates an executor that runs the forward's kernels on the calling thread alone.                                                                                                                                                                                             |
 | `createThreadExecutor` | function | `(host: ThreadHostInterface) => ExecutorInterface`                                     | Creates an executor that runs the forward's kernels across a thread host's workers, and owns that host.                                                                                                                                                                      |
@@ -1877,14 +1882,14 @@ The implementing classes and the factories that create them, from
 | `createEncoder`        | function | `(source: ByteSourceInterface, input: EncoderInput) => Promise<EncoderInterface>`      | Creates an encoder by reading a projector file into a memory of its own and starting its executor on that memory.                                                                                                                                                            |
 | `createHead`           | function | `(source: ByteSourceInterface, input: HeadInput) => Promise<HeadInterface>`            | Creates a head by reading a head file and binding it to the backbone it was fitted on.                                                                                                                                                                                       |
 | `createHTTPSource`     | function | `(url: string \| URL, input?: HTTPSourceInput) => Promise<HTTPSource>`                 | Creates a byte source over a file at a URL, reading its size from a one-byte range request.                                                                                                                                                                                  |
-| `createLearnJudge`     | function | `(options: LearnJudgeOptions) => JudgeInterface`                                       | Creates a learn judge over a backbone and its heads, behind `JudgeInterface`.                                                                                                                                                                                                |
+| `createInferJudge`     | function | `(options: InferJudgeOptions) => JudgeInterface`                                       | Creates an infer judge over a backbone and its heads, behind `JudgeInterface`.                                                                                                                                                                                               |
 | `compileKernel`        | function | `(strict: boolean, shared: boolean) => WebAssembly.Module \| undefined`                | Compiles the kernel module for one mode and one memory sharing, or returns undefined where the host refuses its bytes.                                                                                                                                                       |
 | `Sampler`              | class    | `new (options?: SamplerOptions) => SamplerInterface`                                   | Draws the next token id from next-token logits through llama.cpp's chain of recent-token penalties, token bias, optional schema mask, top-k, top-p, min-p, temperature, and draw, repeatably under its seed.                                                                 |
 | `createSampler`        | function | `(options?: SamplerOptions) => SamplerInterface`                                       | Creates a sampler that draws token ids from next-token logits under its options.                                                                                                                                                                                             |
 | `ChatTemplate`         | class    | `new (options: ChatTemplateOptions) => ChatTemplateInterface`                          | Renders a conversation into prompt text with the chat template a base file carries, through `@orkestrel/template`.                                                                                                                                                           |
 | `createChatTemplate`   | function | `(options: ChatTemplateOptions) => ChatTemplateInterface`                              | Creates a chat template from the Jinja source a base file carries, behind `ChatTemplateInterface`.                                                                                                                                                                           |
-| `LearnProvider`        | class    | `new (options: LearnProviderOptions) => ProviderInterface`                             | Generates assistant turns with a frozen backbone, rendering each conversation with its `format` option, its `template` option, or the chat template its base file carries when the options hold neither, and reading each image of a conversation with its `encoder` option. |
-| `createLearnProvider`  | function | `(options: LearnProviderOptions) => ProviderInterface`                                 | Creates a learn provider that generates assistant turns with a backbone, behind `ProviderInterface`.                                                                                                                                                                         |
+| `InferProvider`        | class    | `new (options: InferProviderOptions) => ProviderInterface`                             | Generates assistant turns with a frozen backbone, rendering each conversation with its `format` option, its `template` option, or the chat template its base file carries when the options hold neither, and reading each image of a conversation with its `encoder` option. |
+| `createInferProvider`  | function | `(options: InferProviderOptions) => ProviderInterface`                                 | Creates an infer provider that generates assistant turns with a backbone, behind `ProviderInterface`.                                                                                                                                                                        |
 | `Qwen35Format`         | class    | `new () => ChatFormatInterface`                                                        | Renders a conversation as Ollama 0.40.19's built-in `qwen3.5` renderer writes its prompt, and parses the reply as its `qwen3.5` parser reads it.                                                                                                                             |
 | `Qwen35Parser`         | class    | `new (options?: Qwen35ParserOptions) => ChatParserInterface`                           | Splits one Qwen3.5 reply's text into reasoning, content, and tool calls as Ollama 0.40.19's `qwen3.5` parser does, as the text streams.                                                                                                                                      |
 | `createQwen35Format`   | function | `() => ChatFormatInterface`                                                            | Creates the chat format of Ollama's built-in `qwen3.5` renderer and parser, behind `ChatFormatInterface`.                                                                                                                                                                    |
@@ -1963,8 +1968,8 @@ The head record's prefix, the digest pattern, and the judge's defaults, from
 | `SHA256_PIECE`       | const | `number`            | Holds the most bytes `digestBytes` absorbs between two yields to the event loop on its `updateSHA256` path.                                                                          |
 | `SHA256_BLOCKS`      | const | `1024`              | Holds the most 64-byte blocks `updateSHA256` hands one `compressSHA256` call, so the call's message schedule stays at 256 KiB.                                                       |
 | `BACKBONE_LIMIT`     | const | `128`               | Holds the most state tokens one backbone `embed` admits when its options name no `limit`.                                                                                            |
-| `LEARN_JUDGE_NAME`   | const | `"learn"`           | Holds the display name a learn judge takes when its options name none.                                                                                                               |
-| `LEARN_MODEL_PREFIX` | const | `"learn:"`          | Holds the text that opens every learn judge's `model`, before the base digest and the head digests.                                                                                  |
+| `INFER_JUDGE_NAME`   | const | `"infer"`           | Holds the display name an infer judge takes when its options name none.                                                                                                              |
+| `INFER_MODEL_PREFIX` | const | `"infer:"`          | Holds the text that opens every infer judge's `model`, before the base digest and the head digests.                                                                                  |
 
 ### Kernel and thread constants
 
@@ -2061,7 +2066,7 @@ import {
 	isForwardResult,
 	isPrefillResult,
 	isRoundResult,
-} from '@orkestrel/learn'
+} from '@orkestrel/infer'
 
 isUnsharedFloat32Array(new Float32Array(4)) // true
 isUnsharedFloat32Array(new Float32Array(new SharedArrayBuffer(16))) // false
@@ -2170,7 +2175,7 @@ The typed readers of foreign base metadata, from [`helpers.ts`](../src/core/help
 | `readDeltaBlock`          | function | `(metadata: ReadonlyMap<string, GGUFValue>, width: number) => DeltaBlock`                                                  | Reads the shape of a `qwen35` file's gated delta blocks from its metadata.                                                   |
 | `renderArchitectureKey`   | function | `(family: ArchitectureFamily, name: keyof typeof ARCHITECTURE_KEYS) => string`                                             | Renders the metadata key a decoder family's file holds a shape member under.                                                 |
 | `computeMixers`           | function | `(architecture: Architecture) => readonly BlockMixer[]`                                                                    | Computes the mixer each block of a decoder runs, in layer order.                                                             |
-| `requireMetadata`         | function | `<T>(value: T \| undefined, key: string) => T`                                                                             | Throws a learn error with the `FORMAT` code naming a required metadata key a file lacks.                                     |
+| `requireMetadata`         | function | `<T>(value: T \| undefined, key: string) => T`                                                                             | Throws an infer error with the `FORMAT` code naming a required metadata key a file lacks.                                    |
 | `readMetadataInteger`     | function | `(metadata: ReadonlyMap<string, GGUFValue>, key: string) => number \| undefined`                                           | Reads a metadata value stored in an integer encoding.                                                                        |
 | `readMetadataNumber`      | function | `(metadata: ReadonlyMap<string, GGUFValue>, key: string) => number \| undefined`                                           | Reads a metadata value stored in a number encoding, integer or float.                                                        |
 | `readMetadataString`      | function | `(metadata: ReadonlyMap<string, GGUFValue>, key: string) => string \| undefined`                                           | Reads a metadata value stored as a string.                                                                                   |
@@ -2712,22 +2717,22 @@ The provider's option and request refusals, its prompt encoding, its images, its
 
 | Name                     | Kind     | Signature                                                                                                                                                                         | Summary                                                                                                                                                                                                                     |
 | ------------------------ | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `resolveProviderSampler` | function | `(options?: SamplerOptions) => SamplerOptions`                                                                                                                                    | Resolves the sampler options a learn provider builds each call's sampler from: each key the options set, and the `LEARN_PROVIDER_SAMPLER` value of each other key.                                                          |
-| `checkProviderOptions`   | function | `(options: Pick<LearnProviderOptions, 'model' \| 'limit' \| 'stop' \| 'template' \| 'format' \| 'think' \| 'replay' \| 'shift' \| 'drafter' \| 'truncate' \| 'timeout'>) => void` | Refuses a learn provider's options with the `ARGUMENT` code, naming every fault in one refusal.                                                                                                                             |
+| `resolveProviderSampler` | function | `(options?: SamplerOptions) => SamplerOptions`                                                                                                                                    | Resolves the sampler options an infer provider builds each call's sampler from: each key the options set, and the `INFER_PROVIDER_SAMPLER` value of each other key.                                                         |
+| `checkProviderOptions`   | function | `(options: Pick<InferProviderOptions, 'model' \| 'limit' \| 'stop' \| 'template' \| 'format' \| 'think' \| 'replay' \| 'shift' \| 'drafter' \| 'truncate' \| 'timeout'>) => void` | Refuses an infer provider's options with the `ARGUMENT` code, naming every fault in one refusal.                                                                                                                            |
 | `truncateSequence`       | function | `(sequence: readonly SequenceEntry[], limit: number) => readonly SequenceEntry[]`                                                                                                 | Drops leading prompt entries so the retained suffix fits within `limit` cache rows, returning `sequence` unchanged when it already fits and an empty list when `limit` is below 1 or the final entry alone exceeds `limit`. |
 | `isThinkingReplay`       | function | `(value: unknown) => value is ThinkingReplay`                                                                                                                                     | Checks whether a value is a declared stored-thinking replay policy: `'none'`, `'turn'`, or `'all'`.                                                                                                                         |
 | `isShiftOptions`         | function | `(value: unknown) => value is ShiftOptions`                                                                                                                                       | Checks whether a value is a valid `ShiftOptions` record with an optional non-negative integer `keep` count and an optional positive integer `discard` count.                                                                |
 | `isDrafter`              | function | `(value: unknown) => value is DrafterInterface`                                                                                                                                   | Checks whether a value satisfies the structural `DrafterInterface` contract (an object carrying `digest` and `base` strings, a positive `count`, and `propose` and `destroy` functions).                                    |
-| `encodeProviderPrompt`   | function | `(tokenizer: TokenizerInterface, text: string) => readonly number[]`                                                                                                              | Encodes a learn provider's rendered prompt with the base file's tokenizer, keeping exactly one leading beginning-of-sequence token where the tokenizer prepends one.                                                        |
-| `checkProviderRequest`   | function | `(messages: readonly Message[], tools?: ProviderRequest['tools'], options?: ProviderStreamOptions, formatted?: boolean, encoded?: boolean) => void`                               | Refuses a provider request that asks for more than a learn provider generates, with the `ARGUMENT` code, naming every refused field in one refusal.                                                                         |
+| `encodeProviderPrompt`   | function | `(tokenizer: TokenizerInterface, text: string) => readonly number[]`                                                                                                              | Encodes an infer provider's rendered prompt with the base file's tokenizer, keeping exactly one leading beginning-of-sequence token where the tokenizer prepends one.                                                       |
+| `checkProviderRequest`   | function | `(messages: readonly Message[], tools?: ProviderRequest['tools'], options?: ProviderStreamOptions, formatted?: boolean, encoded?: boolean) => void`                               | Refuses a provider request that asks for more than an infer provider generates, with the `ARGUMENT` code, naming every refused field in one refusal.                                                                        |
 | `findImageChatTokens`    | function | `(tokenizer: TokenizerInterface) => readonly [open: number, close: number] \| undefined`                                                                                          | Finds the ids of the tokens a Qwen3.5 projector's image rows sit between, `<\|vision_start\|>` and `<\|vision_end\|>`, as llama.cpp's `mtmd` writes them for a `qwen3vl_merger` projector.                                  |
-| `checkImageChatOptions`  | function | `(options: Pick<LearnProviderOptions, 'backbone' \| 'format' \| 'encoder'>) => void`                                                                                              | Refuses a learn provider's image encoder when its images cannot reach the backbone, with the `ARGUMENT` code, naming every fault in one refusal.                                                                            |
+| `checkImageChatOptions`  | function | `(options: Pick<InferProviderOptions, 'backbone' \| 'format' \| 'encoder'>) => void`                                                                                              | Refuses an infer provider's image encoder when its images cannot reach the backbone, with the `ARGUMENT` code, naming every fault in one refusal.                                                                           |
 | `decodeImage`            | function | `(bytes: Uint8Array) => Raster`                                                                                                                                                   | Decodes an image file to 8-bit red, green, and blue samples, telling its format by its signature as llama.cpp's `stb_image` does.                                                                                           |
 | `encodeImages`           | function | `(messages: readonly Message[], encoder: EncoderInterface, signal?: AbortSignal) => Promise<readonly ImageEmbedding[]>`                                                           | Encodes every image a conversation's messages carry into embedding rows, in conversation order, as Ollama numbers them.                                                                                                     |
 | `buildImageSequence`     | function | `(tokenizer: TokenizerInterface, text: string, embeddings: readonly ImageEmbedding[]) => readonly SequenceEntry[]`                                                                | Builds a backbone sequence from a rendered prompt and its images' rows, as Ollama's runner and llama.cpp's `mtmd` place them.                                                                                               |
-| `computeCompletionUsage` | function | `(prompt: number, tokens: number, reason?: GenerationReason) => NonNullable<ProviderResult['usage']>`                                                                             | Computes the token usage of one learn provider call: the prompt's tokens, and the generated tokens with an end-of-generation draw counted.                                                                                  |
-| `LEARN_PROVIDER_NAME`    | const    | `"learn"`                                                                                                                                                                         | Holds the display name a learn provider takes when its options name none.                                                                                                                                                   |
-| `LEARN_PROVIDER_SAMPLER` | const    | `Readonly<{ temperature: 0.8; topK: 40; topP: 0.9; }>`                                                                                                                            | Holds the sampler options a learn provider takes for each key its options leave out: a temperature of 0.8, a top-k of 40, and a top-p of 0.9.                                                                               |
+| `computeCompletionUsage` | function | `(prompt: number, tokens: number, reason?: GenerationReason) => NonNullable<ProviderResult['usage']>`                                                                             | Computes the token usage of one infer provider call: the prompt's tokens, and the generated tokens with an end-of-generation draw counted.                                                                                  |
+| `INFER_PROVIDER_NAME`    | const    | `"infer"`                                                                                                                                                                         | Holds the display name an infer provider takes when its options name none.                                                                                                                                                  |
+| `INFER_PROVIDER_SAMPLER` | const    | `Readonly<{ temperature: 0.8; topK: 40; topP: 0.9; }>`                                                                                                                            | Holds the sampler options an infer provider takes for each key its options leave out: a temperature of 0.8, a top-k of 40, and a top-p of 0.9.                                                                              |
 
 With an `encoder` beside its `format`, a provider reads each message's images as Base64 PNG or
 JPEG files, encodes them in the encoder's own memory, and generates after their rows. The following fence
@@ -2740,11 +2745,11 @@ import { createAgent } from '@orkestrel/agent'
 import {
 	createBackbone,
 	createEncoder,
-	createLearnProvider,
+	createInferProvider,
 	createQwen35Format,
 	createSerialExecutor,
 	MemorySource,
-} from '@orkestrel/learn'
+} from '@orkestrel/infer'
 
 const backbone = await createBackbone(new MemorySource(BASE_BYTES), {
 	executor: createSerialExecutor(),
@@ -2753,7 +2758,7 @@ const encoder = await createEncoder(new MemorySource(PROJECTOR_BYTES), {
 	executor: createSerialExecutor(),
 })
 try {
-	const provider = createLearnProvider({
+	const provider = createInferProvider({
 		backbone,
 		encoder,
 		format: createQwen35Format(),
@@ -2810,20 +2815,20 @@ from [`constants.ts`](../src/core/constants.ts), [`parsers.ts`](../src/core/pars
 | `computePieces`         | function | `(offset: number, length: number, piece: number) => ReadonlyArray<readonly [offset: number, length: number]>`                | Splits a byte range into consecutive pieces of at most `piece` bytes, in order.                                                                                            |
 | `PIECE_LIMIT`           | const    | `number`                                                                                                                     | Holds the most bytes one host read of a byte source takes, and its default: a longer range reads in pieces of this length, under the 2^31 bytes one `node:fs` read admits. |
 | `LOAD_PIECES`           | const    | `16`                                                                                                                         | Holds the most pieces `createBackbone` reads a base file in, one `load` event after each, for a file below 16 GiB.                                                         |
-| `buildSourceError`      | function | `(cause: unknown, message: string, signal?: AbortSignal) => LearnError`                                                      | Builds the learn error a byte source raises for a host failure.                                                                                                            |
+| `buildSourceError`      | function | `(cause: unknown, message: string, signal?: AbortSignal) => InferError`                                                      | Builds the infer error a byte source raises for a host failure.                                                                                                            |
 | `quoteFaultText`        | function | `(text: string) => string`                                                                                                   | Renders untrusted text for a diagnostic: JSON-encoded and capped at 64 UTF-16 code units, so malformed input cannot fake or balloon the message.                           |
 | `CONTENT_RANGE_PATTERN` | const    | `RegExp`                                                                                                                     | Holds the pattern a satisfied byte-range response's `Content-Range` header matches: the first and last byte sent and the file's full length.                               |
 | `parseContentRange`     | function | `(value: string \| null) => readonly [first: number, last: number, size: number] \| undefined`                               | Parses a `Content-Range` header of a satisfied byte-range response.                                                                                                        |
 | `parseRangeResponse`    | function | `(response: Response) => readonly [first: number, last: number, size: number] \| undefined`                                  | Parses the satisfied range a byte-range response answers with: its `Content-Range`, read as `parseContentRange` reads it, when its status is `206`.                        |
 | `buildRangeHeaders`     | function | `(headers: Readonly<Record<string, string>> \| undefined, first: number, last: number) => Readonly<Record<string, string>>`  | Builds the headers of one byte-range request: the caller's headers, without any `range` header of theirs, plus the range.                                                  |
 | `renderRangeResponse`   | function | `(response: Response) => string`                                                                                             | Renders the status and the `Content-Range` header a byte-range response answered with, for a refusal.                                                                      |
-| `requestRange`          | function | `(fetcher: typeof fetch, url: string, headers: Readonly<Record<string, string>>, signal?: AbortSignal) => Promise<Response>` | Sends one byte-range request and returns the response, mapping a failure to a learn error.                                                                                 |
-| `readResponseBytes`     | function | `(response: Response, signal?: AbortSignal) => Promise<Uint8Array<ArrayBuffer>>`                                             | Reads a response's whole body, mapping a failure to a learn error.                                                                                                         |
+| `requestRange`          | function | `(fetcher: typeof fetch, url: string, headers: Readonly<Record<string, string>>, signal?: AbortSignal) => Promise<Response>` | Sends one byte-range request and returns the response, mapping a failure to an infer error.                                                                                |
+| `readResponseBytes`     | function | `(response: Response, signal?: AbortSignal) => Promise<Uint8Array<ArrayBuffer>>`                                             | Reads a response's whole body, mapping a failure to an infer error.                                                                                                        |
 
 ### Chat templates
 
-Learn compiles and renders chat templates through `@orkestrel/template` (`createTemplateTree`),
-reading the template a base file carries or one a consumer passes, such as a `LearnProvider`'s
+Infer compiles and renders chat templates through `@orkestrel/template` (`createTemplateTree`),
+reading the template a base file carries or one a consumer passes, such as an `InferProvider`'s
 `template` option. `ChatTemplate` compiles the source once at construction and evaluates renders in
 an immutable sandbox with `trim_blocks`, `lstrip_blocks`, and Jinja's loop controls enabled. Each
 render passes `messages` projected by `buildChatMessages` alongside `add_generation_prompt`,
@@ -2834,7 +2839,7 @@ The following example renders SmolLM2's template, with `SMOLLM2_TEMPLATE` standi
 `chat_template` text of SmolLM2-135M-Instruct's `tokenizer_config.json`:
 
 ```ts
-import { createChatTemplate } from '@orkestrel/learn'
+import { createChatTemplate } from '@orkestrel/infer'
 
 const template = createChatTemplate({ source: SMOLLM2_TEMPLATE })
 template.render([{ id: 'm1', role: 'user', content: 'Hi' }], { addGenerationPrompt: true })
@@ -2844,9 +2849,9 @@ template.render([{ id: 'm1', role: 'user', content: 'Hi' }], { addGenerationProm
 `buildChatMessages` maps each message's `role`, `content` (string or normalized multimodal content
 parts, projecting non-empty `images` beside text into `{ type: 'image', image }` and `{ type: 'text', text }`
 items), `thinking` as `reasoning_content`, `calls` as `tool_calls`, and `call` as `tool_call_id`.
-Compile failures from `@orkestrel/template` (`TemplateError` `'FORMAT'`) translate to `LearnError`
+Compile failures from `@orkestrel/template` (`TemplateError` `'FORMAT'`) translate to `InferError`
 `'FORMAT'` preserving `context.feature`, `context.line`, `context.column`, and `context.limit`.
-Evaluation failures (`TemplateError` `'EVALUATION'` and `'RAISE'`) translate to `LearnError`
+Evaluation failures (`TemplateError` `'EVALUATION'` and `'RAISE'`) translate to `InferError`
 `'ARGUMENT'`, preserving `context.message` on `raise_exception` calls and `context.feature` on
 runtime refusals.
 
@@ -2973,7 +2978,7 @@ integer inverse transform, chroma upsampling, and colour conversion, from
 | `readJPEGByte`             | function  | `(bytes: Uint8Array, offset: number) => readonly [value: number, offset: number]`                                                                                                                                                     | Reads one byte of a JPEG file as `stb_image` reads memory: 0 at or past the end, where the offset stays (`stbi__get8`, `stb_image.h` 2.32).                                                                                                                          |
 | `readJPEGWord`             | function  | `(bytes: Uint8Array, offset: number) => readonly [value: number, offset: number]`                                                                                                                                                     | Reads a big-endian 16-bit word of a JPEG file, each byte as `readJPEGByte` reads it (`stbi__get16be`).                                                                                                                                                               |
 | `readJPEGBytes`            | function  | `(bytes: Uint8Array, offset: number, count: number) => readonly [values: Uint8Array, offset: number]`                                                                                                                                 | Reads a run of a JPEG file's bytes, each as `readJPEGByte` reads it: 0 past the end, where the offset stops.                                                                                                                                                         |
-| `buildJPEGError`           | function  | `(message: string, context: LearnErrorContext) => LearnError`                                                                                                                                                                         | Builds the learn error a JPEG decode raises, with the `FORMAT` code.                                                                                                                                                                                                 |
+| `buildJPEGError`           | function  | `(message: string, context: InferErrorContext) => InferError`                                                                                                                                                                         | Builds the infer error a JPEG decode raises, with the `FORMAT` code.                                                                                                                                                                                                 |
 
 The decoder's constants, from [`constants.ts`](../src/core/constants.ts):
 
@@ -2994,14 +2999,14 @@ The mirror of Ollama 0.40.19's built-in `qwen3.5` renderer and parser, Go's JSON
 XML rules they rest on, and the constants they write, from [`helpers.ts`](../src/core/helpers.ts),
 [`parsers.ts`](../src/core/parsers.ts), [`constants.ts`](../src/core/constants.ts),
 [`Qwen35Format.ts`](../src/core/formats/Qwen35Format.ts), and
-[`Qwen35Parser.ts`](../src/core/formats/Qwen35Parser.ts). A `LearnProvider` given
+[`Qwen35Parser.ts`](../src/core/formats/Qwen35Parser.ts). An `InferProvider` given
 `createQwen35Format()` as its `format` option admits `think`, tools, and tool calls.
 
 The following example renders one user turn with thinking off and reads a reply through the
 parser the format opens for it:
 
 ```ts
-import { createQwen35Format } from '@orkestrel/learn'
+import { createQwen35Format } from '@orkestrel/infer'
 
 const messages = [{ id: 'm1', role: 'user' as const, content: 'Where is order 7?' }]
 const format = createQwen35Format()
@@ -3029,7 +3034,7 @@ The names, by concern:
 | `collectGoExtras`        | function | `(record: Readonly<Record<string, JSONValue>>, known: readonly string[]) => GoObject['members']`                          | Collects the members of a JSON object that Go's tool schema types do not model, in sorted key order, as Ollama's `marshalWithExtra` writes them after the modeled fields.                                                                                                                                |
 | `readGoString`           | function | `(value: unknown, path: string) => string \| undefined`                                                                   | Reads a JSON member Go decodes into a `string` field: absent stays absent, `null` reads as the empty string, and any other value refuses.                                                                                                                                                                |
 | `readGoStrings`          | function | `(value: unknown, path: string) => readonly string[] \| undefined`                                                        | Reads a JSON member Go decodes into a `[]string` field: absent and `null` stay absent, a `null` entry reads as the empty string, and any other value refuses.                                                                                                                                            |
-| `buildGoFieldError`      | function | `(path: string, expected: string, value: unknown) => LearnError`                                                          | Builds the refusal of a tool definition that Ollama's request decoder refuses, with the `ARGUMENT` code.                                                                                                                                                                                                 |
+| `buildGoFieldError`      | function | `(path: string, expected: string, value: unknown) => InferError`                                                          | Builds the refusal of a tool definition that Ollama's request decoder refuses, with the `ARGUMENT` code.                                                                                                                                                                                                 |
 | `buildGoValue`           | function | `(value: JSONValue) => GoValue`                                                                                           | Builds the value Go decodes a JSON value into as an `any` and writes back: each object a map, whose keys Go writes in sorted order.                                                                                                                                                                      |
 | `compareGoKeys`          | function | `(left: string, right: string) => number`                                                                                 | Compares two object keys in the order Go's `encoding/json` writes a map's keys: by their UTF-8 bytes, which is code point order.                                                                                                                                                                         |
 | `findGoMember`           | function | `(value: GoValue \| undefined, key: string) => GoValue \| undefined`                                                      | Finds the first member of a Go object with a key.                                                                                                                                                                                                                                                        |
@@ -3050,7 +3055,7 @@ The names, by concern:
 | `escapeGoXML`            | function | `(text: string) => string`                                                                                                | Escapes text as Go's `xml.EscapeText` does, for the `name` attribute Ollama's tool-call reader writes.                                                                                                                                                                                                   |
 | `escapeToolText`         | function | `(text: string) => string`                                                                                                | Escapes the character data between the elements Ollama's tool-call reader keeps, as its `escapeTextNode` does: `&`, `<`, and `>` alone.                                                                                                                                                                  |
 | `matchesGoXMLCharacter`  | function | `(code: number) => boolean`                                                                                               | Checks whether a code point is in XML's character range, as Go's XML decoder admits it: tab, line feed, carriage return, U+0020 to U+D7FF, U+E000 to U+FFFD, and U+10000 to U+10FFFF.                                                                                                                    |
-| `buildToolXMLError`      | function | `(reason: string) => LearnError`                                                                                          | Builds the refusal of a tool call Go's XML decoder refuses, with the `FORMAT` code.                                                                                                                                                                                                                      |
+| `buildToolXMLError`      | function | `(reason: string) => InferError`                                                                                          | Builds the refusal of a tool call Go's XML decoder refuses, with the `FORMAT` code.                                                                                                                                                                                                                      |
 | `collectToolTypes`       | function | `(tools: readonly GoObject[], name: string, parameter: string) => readonly string[]`                                      | Collects the types a tool call's parameter is typed by, as Ollama's `parseToolCall` reads them: from the first tool of the call's name, the property of the parameter's name, its `anyOf` members' types pooled when it has any, and its own `type` otherwise.                                           |
 | `typeToolArgument`       | function | `(text: string, types: readonly string[]) => JSONValue`                                                                   | Types one tool call argument's text by its declared types, as Ollama's `parseTypedToolValue` does.                                                                                                                                                                                                       |
 | `normalizeToolValue`     | function | `(value: JSONValue) => JSONValue`                                                                                         | Normalizes a JSON value to the form Ollama's reply writes a decoded tool argument in: each object's keys in Go's sorted map order. A JavaScript object enumerates array-index keys, integers below 2^32 − 1, first, so Go's order holds for other keys alone.                                            |
@@ -3099,7 +3104,7 @@ import {
 	isMaskState,
 	isSchemaGrammar,
 	SchemaMask,
-} from '@orkestrel/learn'
+} from '@orkestrel/infer'
 
 const grammar = compileSchemaGrammar({ type: 'boolean' })
 isSchemaGrammar(grammar) // true
@@ -3175,7 +3180,7 @@ import {
 	readCacheRow,
 	stepDeltaSpan,
 	writeCacheRow,
-} from '@orkestrel/learn'
+} from '@orkestrel/infer'
 
 const scheduler = createBatchScheduler({
 	forward,
@@ -3221,7 +3226,7 @@ await directScheduler.destroy()
 
 ### Node face
 
-The Node adapters, published through `@orkestrel/learn/server`, from
+The Node adapters, published through `@orkestrel/infer/server`, from
 [`factories.ts`](../src/server/factories.ts), [`handlers.ts`](../src/server/handlers.ts),
 [`FileSource.ts`](../src/server/sources/FileSource.ts),
 [`NodeThreadHost.ts`](../src/server/hosts/NodeThreadHost.ts),
@@ -3257,7 +3262,7 @@ The Node adapters, published through `@orkestrel/learn/server`, from
 | `ForwardInputMap`        | interface | `{ embed, predict, verify, prefill, restore, save, load, shift, adapt, section, score, prefixes, destroy }`                                                 | Maps each command a thread forward sends its worker to the input its request carries: the seam command with its `check` left out.                                                                                                                                                          |
 | `ForwardCommand`         | type      | `keyof ForwardInputMap`                                                                                                                                     | Names a command a thread forward sends its worker: a seam operation, or `destroy`.                                                                                                                                                                                                         |
 | `ForwardRequest`         | type      | `{ readonly [C in ForwardCommand]: { readonly id: number; readonly command: C; readonly input: ForwardInputMap[C]; }; }[ForwardCommand]`                    | Carries one request a thread forward posts its worker: its id, its command, and that command's input.                                                                                                                                                                                      |
-| `ForwardFault`           | interface | `{ code, message, context? }`                                                                                                                               | Carries a failure a forward worker reports in place of a value: a learn error's code, message, and context.                                                                                                                                                                                |
+| `ForwardFault`           | interface | `{ code, message, context? }`                                                                                                                               | Carries a failure a forward worker reports in place of a value: an infer error's code, message, and context.                                                                                                                                                                               |
 | `ForwardValueReply`      | interface | `{ id, outcome, value? }`                                                                                                                                   | Carries a forward worker's answer to a request: the command's value.                                                                                                                                                                                                                       |
 | `ForwardFaultReply`      | interface | `{ id, outcome, fault }`                                                                                                                                    | Carries a forward worker's answer to a request that failed: the failure.                                                                                                                                                                                                                   |
 | `ForwardBlockReply`      | interface | `{ id, outcome }`                                                                                                                                           | Carries a forward worker's report that a request's forward reached a block after its first: the calling thread runs the request's `check` on it.                                                                                                                                           |
@@ -3309,7 +3314,7 @@ host. The worker runs the unchanged CPU half, so a strict backbone over it retur
 forward's bits. Each command's `check` runs before the request, on each block the worker reaches
 after its first, and once its value arrives, so an abort stops the worker's forward at its next
 block, and the call settles only once the worker has stopped. The worker imports the built
-`@orkestrel/learn/server` entry by default; a consumer that bundles learn again passes `address`,
+`@orkestrel/infer/server` entry by default; a consumer that bundles infer again passes `address`,
 a module that exports `createForwardWorker`. The following fence loads two backbones on 8 and 7
 kernel workers into a pool, calls every seam command on a forward of its own, and reads one reply
 through the protocol's guards:
@@ -3320,7 +3325,7 @@ import {
 	createBackbonePool,
 	createThreadExecutor,
 	MemorySource,
-} from '@orkestrel/learn'
+} from '@orkestrel/infer'
 import {
 	collectForwardBuffers,
 	createForwardWorker,
@@ -3334,7 +3339,7 @@ import {
 	isMatrixLayout,
 	isWeightLayout,
 	sectionToOptions,
-} from '@orkestrel/learn/server'
+} from '@orkestrel/infer/server'
 import { parentPort } from 'node:worker_threads'
 
 const sizes = [8, 7].values()
@@ -3396,7 +3401,7 @@ await pool.destroy()
 
 ### Browser face
 
-The browser adapters, published through `@orkestrel/learn/browser`, from
+The browser adapters, published through `@orkestrel/infer/browser`, from
 [`factories.ts`](../src/browser/factories.ts),
 [`WebThreadHost.ts`](../src/browser/hosts/WebThreadHost.ts),
 [`GraphicsForward.ts`](../src/browser/forwards/GraphicsForward.ts),
@@ -3426,8 +3431,8 @@ code.
 A page reads its adapter and asks the chooser whether the run fits:
 
 ```ts
-import { chooseDevice } from '@orkestrel/learn'
-import { readDevice } from '@orkestrel/learn/browser'
+import { chooseDevice } from '@orkestrel/infer'
+import { readDevice } from '@orkestrel/infer/browser'
 
 const adapter = await navigator.gpu.requestAdapter()
 const reading = adapter === null ? undefined : readDevice(adapter)
@@ -3488,7 +3493,7 @@ const { refusals } = chooseDevice({
 | `GraphicsWorkerSetup`       | interface | `{ architecture, limit, strict, weights, offset, bytes, request?, limits?, chunk?, taper?, features?, adapter?, patch? }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | Carries the initial setup message sent from `WorkerForward` to `GraphicsWorker`.                                                                                                                                                                                                                                                                                            |
 | `GraphicsWorkerBatchResult` | interface | `{ logits, pages, deltas }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Carries one worker-hosted `batch` iteration's transferred logits, packed attention KV page row bytes, and updated hybrid delta states back to `WorkerForward`.                                                                                                                                                                                                              |
 | `GraphicsWorkerValue`       | type      | `Float32Array<ArrayBuffer> \| SelectResult \| RoundResult \| PrefillResult \| CacheState \| ScoreResult \| GraphicsWorkerBatchResult`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Names every result payload a `GraphicsWorker` sends back to `WorkerForward` with zero-copy `Transferable` buffers.                                                                                                                                                                                                                                                          |
-| `GraphicsWorkerFault`       | interface | `{ code, message, context? }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Carries one serialized learn error crossing the `GraphicsWorker` boundary.                                                                                                                                                                                                                                                                                                  |
+| `GraphicsWorkerFault`       | interface | `{ code, message, context? }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Carries one serialized infer error crossing the `GraphicsWorker` boundary.                                                                                                                                                                                                                                                                                                  |
 | `GraphicsWorkerRequest`     | type      | `{ readonly id: number; readonly command: 'embed'; readonly tokens: readonly number[]; readonly depth: number; } \| { readonly id: number; readonly command: 'predict'; readonly sequence: readonly SequenceEntry[]; readonly past: number; } \| { readonly id: number; readonly command: 'select'; readonly sequence: readonly SequenceEntry[]; readonly past: number; readonly limit: number; } \| { readonly id: number; readonly command: 'verify'; readonly sequence: readonly SequenceEntry[]; readonly past: number; readonly count: number; } \| { readonly id: number; readonly command: 'prefill'; readonly sequence: readonly SequenceEntry[]; readonly past: number; } \| { readonly id: number; readonly command: 'restore'; readonly state: DeltaState; readonly count: number; } \| { readonly id: number; readonly command: 'save'; readonly rows: number; } \| { readonly id: number; readonly command: 'load'; readonly state: CacheState; } \| { readonly id: number; readonly command: 'shift'; readonly keep: number; readonly discard: number; readonly rows: number; } \| { readonly id: number; readonly command: 'adapt'; readonly adapter?: AdapterOptions; readonly digest?: Digest; readonly scale?: number; } \| { readonly id: number; readonly command: 'section'; readonly patch?: SectionOptions; } \| { readonly id: number; readonly command: 'score'; readonly sequence: readonly SequenceEntry[]; readonly prompt: number; } \| { readonly id: number; readonly command: 'prefixes'; readonly tokens: Uint32Array<ArrayBuffer>; readonly depth: number; } \| { readonly id: number; readonly command: 'batch'; readonly spans: ReadonlyArray<{ readonly entries: readonly SequenceEntry[]; readonly past: number; readonly positions: readonly RotaryPosition[]; readonly pages: ReadonlyArray<{ readonly id: number; readonly format: CacheFormat; readonly block: number; readonly stride: number; readonly bytes: number; readonly buffer?: ArrayBuffer; }>; readonly delta?: { readonly id: number; readonly state?: DeltaState; }; readonly readout: boolean; }>; } \| { readonly id: number; readonly command: 'abort'; readonly target: number; } \| { readonly id: number; readonly command: 'destroy'; }` | Describes one command request posted from `WorkerForward` to `GraphicsWorker`.                                                                                                                                                                                                                                                                                              |
 | `GraphicsWorkerReply`       | type      | `{ readonly id: number; readonly outcome: 'pass'; } \| { readonly id: number; readonly outcome: 'value'; readonly value?: GraphicsWorkerValue; } \| { readonly id: number; readonly outcome: 'fault'; readonly fault: GraphicsWorkerFault; }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Describes one reply message posted from `GraphicsWorker` to `WorkerForward`.                                                                                                                                                                                                                                                                                                |
 | `GraphicsWorkerCall`        | interface | `{ check, reply }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Tracks one pending command call in `WorkerForward`.                                                                                                                                                                                                                                                                                                                         |
@@ -3608,7 +3613,7 @@ The public methods of each behavioral interface, and of each public class that i
 | `destroy`    | `Promise<void>`                             | Releases all training buffers, workers, and device resources.                                                                                       |
 
 ```ts
-import type { BackwardInterface } from '@orkestrel/learn'
+import type { BackwardInterface } from '@orkestrel/infer'
 
 declare const backward: BackwardInterface
 await backward.configure({ mode: 'adapter', segment: 64, adapter: { rank: 8, alpha: 16 } })
@@ -3666,7 +3671,7 @@ import {
 	createBackbonePool,
 	createSerialExecutor,
 	MemorySource,
-} from '@orkestrel/learn'
+} from '@orkestrel/infer'
 
 const create = () =>
 	createBackbone(new MemorySource(bytes), { executor: createSerialExecutor(), strict: true })
@@ -3695,8 +3700,8 @@ assembles its text through `buildCompletion`, which holds back an unfinished cha
 that could still begin a stop string, so each delta is final:
 
 ```ts
-import type { CompletionResult } from '@orkestrel/learn'
-import { buildCompletion, joinBytes } from '@orkestrel/learn'
+import type { CompletionResult } from '@orkestrel/infer'
+import { buildCompletion, joinBytes } from '@orkestrel/infer'
 
 const generation = backbone.generate(backbone.tokenizer.encode('Refund my order'), { limit: 8 })
 const parts: Uint8Array[] = []
@@ -4002,7 +4007,7 @@ parts.length <= 8 // true
 | `destroy`    | `Promise<void>`                             | Releases all GPU buffers, destroys the owned WebGPU device, and marks the engine destroyed.                                                                                                                                   |
 
 ```ts
-import { createSampler } from '@orkestrel/learn'
+import { createSampler } from '@orkestrel/infer'
 import {
 	createGraphicsBackward,
 	createGraphicsForward,
@@ -4011,7 +4016,7 @@ import {
 	GraphicsForward,
 	GraphicsWorker,
 	WorkerForward,
-} from '@orkestrel/learn/browser'
+} from '@orkestrel/infer/browser'
 
 const sampler = createSampler({ temperature: 0 })
 const gpu = new GraphicsForward(device, { context, weights })
@@ -4071,7 +4076,7 @@ await backward.destroy()
 | `add`               | `void`  | Adds a source float slice into a target float slice in place over `[start, end)`.                                                                                 |
 
 ```ts
-import { Kernel, KernelForward, SerialExecutor, ThreadExecutor } from '@orkestrel/learn'
+import { Kernel, KernelForward, SerialExecutor, ThreadExecutor } from '@orkestrel/infer'
 
 const kernel = new Kernel(context)
 kernel.multiplyTranspose(command, 0, command.columns)
@@ -4104,13 +4109,13 @@ await cpu.prefixes({ tokens: Uint32Array.from(prompt), depth: 2, check })
 await cpu.batch({ spans, check })
 ```
 
-#### `LearnJudge`
+#### `InferJudge`
 
 | Method | Returns                | Summary                                                                            |
 | ------ | ---------------------- | ---------------------------------------------------------------------------------- |
 | `ask`  | `Promise<JudgeResult>` | Asks every question of the request about its state and returns the merged answers. |
 
-#### `LearnProvider`
+#### `InferProvider`
 
 | Method     | Returns                                         | Summary                                                                                         |
 | ---------- | ----------------------------------------------- | ----------------------------------------------------------------------------------------------- |
@@ -4150,7 +4155,7 @@ await cpu.batch({ spans, check })
 | `accepts` | `boolean`   | Checks whether the grammar state represents a complete valid JSON document.                   |
 
 ```ts
-import { compileSchemaGrammar, createSchemaMask, SchemaMask } from '@orkestrel/learn'
+import { compileSchemaGrammar, createSchemaMask, SchemaMask } from '@orkestrel/infer'
 
 const grammar = compileSchemaGrammar({ type: 'boolean' })
 const mask = createSchemaMask({ grammar, tokenizer })
@@ -4212,7 +4217,7 @@ concrete.accepts(initial) // false
 | `destroy`  | `Promise<void>`                            | Rejects pending work, releases all slots, KV pages, delta pools, and prefix snapshots, and destroys the underlying forward and emitter; a second call does nothing.  |
 
 ```ts
-import { BatchScheduler, createBatchScheduler, createKernelForward } from '@orkestrel/learn'
+import { BatchScheduler, createBatchScheduler, createKernelForward } from '@orkestrel/infer'
 
 const batchForward = createKernelForward({ context, weights, executor })
 await batchForward.batch({ spans, check })
@@ -4341,9 +4346,9 @@ The proofs behind this guide, by subject:
 - [`tests/src/core/masks/SchemaMask.test.ts`](../tests/src/core/masks/SchemaMask.test.ts):
   `compileSchemaGrammar`, `SchemaMask`, split multi-byte UTF-8 continuations, planted negative
   controls, and the `tests/fixtures/matrices/schemaMask.md` decision matrix.
-- [`tests/src/core/judges/LearnJudge.test.ts`](../tests/src/core/judges/LearnJudge.test.ts): binding,
+- [`tests/src/core/judges/InferJudge.test.ts`](../tests/src/core/judges/InferJudge.test.ts): binding,
   refusal by key, the state limit, and abort with partial answers.
-- [`tests/src/core/providers/LearnProvider.test.ts`](../tests/src/core/providers/LearnProvider.test.ts):
+- [`tests/src/core/providers/InferProvider.test.ts`](../tests/src/core/providers/InferProvider.test.ts):
   a reply streamed through `createAgent`, each refusal, each reason's `truncated` and usage, a
   cancel's partial text, one beginning-of-sequence token, and the `template` option over an
   admitted, a refused, and an absent file template, with a committed greedy reply on the tiny
@@ -4376,14 +4381,14 @@ The proofs behind this guide, by subject:
     usage, and model stop checked against the prompt and draws the backbone recorded, and
     `truncated` at a token cap;
   - [`tests/services/ollama/ollama.test.ts`](../tests/services/ollama/ollama.test.ts): the agreement reading's
-    dedicated Ollama store, created from learn's SmolLM2-135M-Instruct import with the model the
+    dedicated Ollama store, created from infer's SmolLM2-135M-Instruct import with the model the
     135M profile pins, then served on its dedicated port with the CPU-only environment, where
     `/api/ps` reports no video memory, for one raw greedy reply, each daemon stopped by its process
     tree;
   - [`tests/services/ollama/compressed.test.ts`](../tests/services/ollama/compressed.test.ts): on each of Ollama's
     three SmolLM2-135M-Instruct files, over the committed replays
     `tests/services/ollama/fixtures/compressed{Q8,Q6K,Q4KM}.json` of the fresh sealed set's recordings, each
-    read under its pinned digest: custody against the census digest, learn's rows under the digest
+    read under its pinned digest: custody against the census digest, infer's rows under the digest
     recorded before any score, the bar per stratum, the shifted read and each planted file fault
     below the bar, every disagreement's margin, 16 greedy tokens equal on the serial executor and
     on Node workers, and, on the `q4_K_M` file, a reply streamed through `createAgent` with its
@@ -4396,7 +4401,7 @@ The proofs behind this guide, by subject:
     with Ollama, with the flipped arm and the shifted read below the bar in every stratum;
   - [`tests/services/ollama/qwen.test.ts`](../tests/services/ollama/qwen.test.ts): on Qwen3.5-0.8B's `q8_0` blob,
     over the committed replay `tests/services/ollama/fixtures/qwen.json` of the sealed set's 310 recordings
-    and learn's committed rows `tests/services/ollama/fixtures/qwenRows.json`, each under its pinned digest:
+    and infer's committed rows `tests/services/ollama/fixtures/qwenRows.json`, each under its pinned digest:
     custody against the blob's digest, every prompt's token count against `prompt_eval_count`, the
     bar per stratum, the shifted read and the exponent flip below the bar, every disagreement's
     margin, and 25 clean and 24 flipped scenarios read again live to the committed rows;
@@ -4407,16 +4412,16 @@ The proofs behind this guide, by subject:
     committed replay and rows of the `qwen4b` set, each under its pinned digest: custody, token
     counts, the control subset read again live, the bar over the set, the shifted read and the
     nibble swap below the bar, the exponent flip that passes, and every disagreement's margin;
-  - [`tests/services/ollama/decoders.test.ts`](../tests/services/ollama/decoders.test.ts): learn's decoders and
+  - [`tests/services/ollama/decoders.test.ts`](../tests/services/ollama/decoders.test.ts): infer's decoders and
     strict kernels against unquantized weights, on hand-built blocks, SmolLM2-135M-Instruct's three
     compressed files, and the 4B file, with each planted fault failing in its place;
   - [`tests/services/ollama/renders.test.ts`](../tests/services/ollama/renders.test.ts),
     [`replies.test.ts`](../tests/services/ollama/replies.test.ts),
     [`penalty.test.ts`](../tests/services/ollama/penalty.test.ts), and
     [`images.test.ts`](../tests/services/ollama/images.test.ts): the Qwen3.5 renderer, parser, presence
-    penalty, and image path over committed replays of Ollama's sealed sets and learn's committed
+    penalty, and image path over committed replays of Ollama's sealed sets and infer's committed
     rows, with each reading's controls, the pixel oracle among the image cases;
-  - [`tests/services/ollama/draft.test.ts`](../tests/services/ollama/draft.test.ts): learn's committed runs with the
+  - [`tests/services/ollama/draft.test.ts`](../tests/services/ollama/draft.test.ts): infer's committed runs with the
     drafter and without it on the 0.8B files, against each other and Ollama's tokens and daemon-log
     counts, one pair run again live;
   - [`tests/services/ollama/daemon.test.ts`](../tests/services/ollama/daemon.test.ts): the study's daemon, over the

@@ -5,7 +5,7 @@ import type {
 	GenerationOptions,
 	GenerationResult,
 	TokenizerInterface,
-} from '@orkestrel/learn'
+} from '@orkestrel/infer'
 import type { StudyConsumerBackboneOptions, StudyConsumerGeneration } from '../types.js'
 import { StudyConsumerRecord } from './StudyConsumerRecord.js'
 
@@ -18,7 +18,7 @@ import { StudyConsumerRecord } from './StudyConsumerRecord.js'
  * @example
  * ```ts
  * const recorder = new StudyConsumerBackbone({ backbone })
- * const provider = createLearnProvider({ backbone: recorder, sampler: { temperature: 0 } })
+ * const provider = createInferProvider({ backbone: recorder, sampler: { temperature: 0 } })
  * recorder.generations // one record per generation the provider ran
  * ```
  */

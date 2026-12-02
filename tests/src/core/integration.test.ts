@@ -281,7 +281,7 @@ describe('backbone decision matrix', () => {
 
 describe('provider decision matrix', () => {
 	it(
-		'verifies structure, catalogs, prose grounding, and every live LearnProvider admission case with zero findings',
+		'verifies structure, catalogs, prose grounding, and every live InferProvider admission case with zero findings',
 		{ timeout: 15_000 },
 		async () => {
 			const matrix = readProviderMatrix()

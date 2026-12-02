@@ -33,14 +33,14 @@ import {
 	createHead,
 	createHTTPSource,
 	createKernelBackward,
-	createLearnJudge,
-	createLearnProvider,
+	createInferJudge,
+	createInferProvider,
 	createSampler,
 	createSerialExecutor,
 	createThreadExecutor,
 	createTokenizer,
 	digestBytes,
-	isLearnError,
+	isInferError,
 	KernelForward,
 	LLAMA_TENSORS,
 	LOAD_PIECES,
@@ -983,7 +983,7 @@ export async function readPageJudge(
 				input.depth,
 				'd'.repeat(64),
 			)
-			const judge = createLearnJudge({
+			const judge = createInferJudge({
 				backbone,
 				heads: [
 					await createHead(new MemorySource(buildHeadGGUF(correction.record, correction.weights)), {
@@ -1155,7 +1155,7 @@ export async function answerOnPage(input: PageAnswerInput): Promise<PageAnswer> 
 	if (input.choice.refusals.length > 0) {
 		return {
 			route: 'relay',
-			reply: await createRelayProvider({ url: input.relay, model: 'learn' }).generate(
+			reply: await createRelayProvider({ url: input.relay, model: 'infer' }).generate(
 				input.messages,
 				signal,
 			),
@@ -1165,7 +1165,7 @@ export async function answerOnPage(input: PageAnswerInput): Promise<PageAnswer> 
 	try {
 		return {
 			route: 'page',
-			reply: await createLearnProvider({
+			reply: await createInferProvider({
 				backbone,
 				sampler: { seed: input.seed },
 				limit: 12,
@@ -1346,7 +1346,7 @@ async function runBrowserRoutingMatrixCell(
 			observed: { route: 'relay', refusal, upstream: 'zero', result: 'ok' },
 		}
 	}
-	const name = `learn-matrix-${crypto.randomUUID()}`
+	const name = `infer-matrix-${crypto.randomUUID()}`
 	const key = 'model.gguf'
 	const piece = 16
 	const database = createIndexedDBDatabase({ name, stores: CACHE_STORES })
@@ -1405,7 +1405,7 @@ async function runBrowserRoutingMatrixCell(
 					route: 'local',
 					refusal,
 					upstream: recorded.recorder.count > 0 ? 'read' : 'zero',
-					result: isLearnError(error) ? error.code.toLowerCase() : 'error',
+					result: isInferError(error) ? error.code.toLowerCase() : 'error',
 				},
 			}
 		}

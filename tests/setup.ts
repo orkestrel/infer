@@ -33,7 +33,7 @@ import type {
 	DeviceLimits,
 	PassBinding,
 	PassDispatch,
-	LearnProviderOptions,
+	InferProviderOptions,
 	PredictCommand,
 	PrefillResult,
 	RestoreCommand,
@@ -53,7 +53,7 @@ import type {
 	GGUFFormat,
 	GGUFHeader,
 	GGUFTensor,
-	LearnErrorContext,
+	InferErrorContext,
 	MultiplyCommand,
 	ParameterState,
 	SafetensorsFormat,
@@ -245,8 +245,8 @@ import {
 	computeVisionLayout,
 	createSchemaMask,
 	buildHeadAnswer,
-	isLearnError,
-	LearnError,
+	isInferError,
+	InferError,
 	readExport,
 	SchemaMask,
 	TOKEN_TYPES,
@@ -1884,7 +1884,7 @@ export const STRING_THROWING_PROGRAM: ThreadProgram = Object.freeze({
 export type FaultingProgram = readonly [
 	fault: string,
 	program: ThreadProgram,
-	context: (worker: number) => LearnErrorContext,
+	context: (worker: number) => InferErrorContext,
 ]
 
 /**
@@ -2057,7 +2057,7 @@ export const RECORDED_FAILURES: ReadonlyArray<
 	readonly [
 		failure: string,
 		thrown: { readonly error: unknown } | undefined,
-		context: LearnErrorContext,
+		context: InferErrorContext,
 	]
 > = Object.freeze([
 	[
@@ -9103,7 +9103,7 @@ export const HYBRID_CHAT_REPLY: ProviderResult = Object.freeze({
  * greedy with a cap of 8.
  */
 export const HYBRID_CHAT_SAMPLINGS: ReadonlyArray<
-	readonly [name: string, options: Pick<LearnProviderOptions, 'sampler' | 'limit'>]
+	readonly [name: string, options: Pick<InferProviderOptions, 'sampler' | 'limit'>]
 > = Object.freeze([
 	['with default options', {}],
 	['under a seed with default sampling', { sampler: { seed: 7 }, limit: 8 }],
@@ -9159,7 +9159,7 @@ export const PROVIDER_STREAMS: ReadonlyArray<
 export interface ProviderCase {
 	readonly reason: CompletionReason
 	readonly context: number
-	readonly options: Omit<LearnProviderOptions, 'backbone'>
+	readonly options: Omit<InferProviderOptions, 'backbone'>
 	readonly deltas: readonly string[]
 	readonly result: ProviderResult
 }
@@ -16570,7 +16570,7 @@ export async function createBackwardOptions(
 function waitAbortableDelay(delay: number, signal?: AbortSignal): Promise<void> {
 	return new Promise<void>((resolve, reject) => {
 		if (signal?.aborted) {
-			reject(new LearnError('The generation aborted.', { code: 'ABORT' }))
+			reject(new InferError('The generation aborted.', { code: 'ABORT' }))
 			return
 		}
 		const cleanup = new AbortController()
@@ -16582,7 +16582,7 @@ function waitAbortableDelay(delay: number, signal?: AbortSignal): Promise<void> 
 			'abort',
 			() => {
 				clearTimeout(timer)
-				reject(new LearnError('The generation aborted.', { code: 'ABORT' }))
+				reject(new InferError('The generation aborted.', { code: 'ABORT' }))
 			},
 			{ once: true, signal: cleanup.signal },
 		)
@@ -16633,8 +16633,8 @@ export function createDelayedBackbone(
 	}
 }
 
-/** Lists the requests `LearnProvider` refuses without a format or encoder. */
-export const LEARN_PROVIDER_REFUSALS: ReadonlyArray<
+/** Lists the requests `InferProvider` refuses without a format or encoder. */
+export const INFER_PROVIDER_REFUSALS: ReadonlyArray<
 	readonly [name: string, request: ProviderRequest, context: Readonly<Record<string, unknown>>]
 > = PROVIDER_REFUSALS
 
@@ -16732,7 +16732,7 @@ export function observeSchemaMaskMatrixCase(
 						}
 					: { type: 'integer', exclusiveMinimum: 1, exclusiveMaximum: 2 }
 		const error = captureError(() => compileSchemaGrammar(schema))
-		const refused = isLearnError(error) && error.code === 'ARGUMENT'
+		const refused = isInferError(error) && error.code === 'ARGUMENT'
 		return {
 			label: `${construct}/${split}/${step}`,
 			subject,
@@ -16952,7 +16952,7 @@ export function requireSectionOptions(value: AdapterOptions | SectionOptions): S
 }
 
 /**
- * Computes an independent step-by-step `backbone.predict` reference answer for `LearnJudge`
+ * Computes an independent step-by-step `backbone.predict` reference answer for `InferJudge`
  * constrained candidate readout over one question.
  */
 export async function computeReferenceReadoutAnswer(
@@ -17640,10 +17640,10 @@ export async function collectBatchSchedulerMatrixCases(): Promise<readonly Matri
 						event: 'abort',
 					},
 					observed: {
-						to: isLearnError(abortErr) && abortErr.code === 'ABORT' ? 'aborted' : 'decoding',
+						to: isInferError(abortErr) && abortErr.code === 'ABORT' ? 'aborted' : 'decoding',
 						pages: afterAbort.pages <= pagesBeforeAbort ? 'freed' : 'unchanged',
 						delta: isHybrid ? 'freed' : 'absent',
-						result: isLearnError(abortErr) && abortErr.code === 'ABORT' ? 'aborted' : 'ok',
+						result: isInferError(abortErr) && abortErr.code === 'ABORT' ? 'aborted' : 'ok',
 					},
 				})
 				// Abort g2 while queued / finish cleanup, then verify aborted -> step -> idle and idempotent abort.
@@ -17686,13 +17686,13 @@ export async function collectBatchSchedulerMatrixCases(): Promise<readonly Matri
 					},
 					observed: {
 						to:
-							isLearnError(prefillAbortErr) && prefillAbortErr.code === 'ABORT'
+							isInferError(prefillAbortErr) && prefillAbortErr.code === 'ABORT'
 								? 'aborted'
 								: 'prefilling',
 						pages: 'freed',
 						delta: isHybrid ? 'freed' : 'absent',
 						result:
-							isLearnError(prefillAbortErr) && prefillAbortErr.code === 'ABORT' ? 'aborted' : 'ok',
+							isInferError(prefillAbortErr) && prefillAbortErr.code === 'ABORT' ? 'aborted' : 'ok',
 					},
 				})
 				// idle / settled / aborted no-op abort.
@@ -17832,7 +17832,7 @@ export async function collectBatchSchedulerMatrixCases(): Promise<readonly Matri
 						pages: 'unchanged',
 						delta: isHybrid ? 'unchanged' : 'absent',
 						result:
-							isLearnError(stepAfterDestroy) && stepAfterDestroy.code === 'DESTROYED'
+							isInferError(stepAfterDestroy) && stepAfterDestroy.code === 'DESTROYED'
 								? 'destroyed'
 								: 'ok',
 					},

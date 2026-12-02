@@ -1,5 +1,5 @@
 import type { AgentInterface } from '@orkestrel/agent'
-import type { ChatTemplateInterface } from '@orkestrel/learn'
+import type { ChatTemplateInterface } from '@orkestrel/infer'
 import type { StudyContext, StudyGoal, StudyProduct, StudySessionInterface } from '@orkestrel/study'
 import type {
 	StudyConsumerInput,
@@ -173,7 +173,7 @@ export class StudyConsumerSession implements StudySessionInterface {
 			...(begin === undefined ? {} : { bosToken: loaded.tokenizer.decode([begin]) }),
 			...(end === undefined ? {} : { eosToken: loaded.tokenizer.decode([end]) }),
 		})
-		const provider = subject.createLearnProvider({
+		const provider = subject.createInferProvider({
 			backbone,
 			sampler: { temperature: 0 },
 			limit: settings.reply,

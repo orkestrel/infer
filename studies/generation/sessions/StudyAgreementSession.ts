@@ -1,4 +1,4 @@
-import type { BackboneInterface } from '@orkestrel/learn'
+import type { BackboneInterface } from '@orkestrel/infer'
 import type { StudyContext, StudyGoal, StudyProduct, StudySessionInterface } from '@orkestrel/study'
 import type { StudyAgreementContinuation, StudyAgreementSessionOptions } from '../types.js'
 import { StudyError } from '@orkestrel/study'

@@ -1,13 +1,13 @@
-// The browser commands of learn's page tests: the Node half of claim 14's page-and-server rows. Each
+// The browser commands of infer's page tests: the Node half of claim 14's page-and-server rows. Each
 // command serves one fixture on a loopback port for the rest of the run: `serve` a tiny base by byte
-// range through learn's `createRangeHandler`, `relay` a seeded `LearnProvider` through
+// range through infer's `createRangeHandler`, `relay` a seeded `InferProvider` through
 // `@orkestrel/agent`'s `createRelay`, and `reply` and `parity` read the server's direct answers.
 // Every server answers a cross-origin isolated page: each response carries CORS and
 // `Cross-Origin-Resource-Policy` headers, a preflight `OPTIONS` answers 204, and `GET /count`
 // reports in band how many other requests the server answered and, for the relay, how many calls
 // reached its upstream provider. The module imports only `node:`
 // modules and declared packages, because the configuration bundle resolves no workspace alias, and
-// loads learn's source inside each command through `context.project.vitest.import`.
+// loads infer's source inside each command through `context.project.vitest.import`.
 import type {
 	Message,
 	ProviderDelta,
@@ -327,7 +327,7 @@ export async function buildCommandBase(context: BrowserCommandContext): Promise<
 }
 
 /**
- * Creates a seeded learn provider over the tiny chat base in Node, on the serial executor in the
+ * Creates a seeded infer provider over the tiny chat base in Node, on the serial executor in the
  * strict mode, writing `RELAY_TOKENS` tokens a reply.
  *
  * @param context - The command's context
@@ -343,10 +343,10 @@ export async function createCommandProvider(
 	context: BrowserCommandContext,
 	seed: number,
 ): Promise<unknown> {
-	const { createBackbone, createLearnProvider, createSerialExecutor } = await loadCommandFunctions(
+	const { createBackbone, createInferProvider, createSerialExecutor } = await loadCommandFunctions(
 		context,
 		COMMAND_MODULES.core,
-		['createBackbone', 'createLearnProvider', 'createSerialExecutor'],
+		['createBackbone', 'createInferProvider', 'createSerialExecutor'],
 	)
 	const source = (await loadCommandClass(context, COMMAND_MODULES.core, 'MemorySource'))(
 		await buildCommandBase(context),
@@ -356,11 +356,11 @@ export async function createCommandProvider(
 		strict: true,
 		limit: 128,
 	})
-	return createLearnProvider?.({ backbone, sampler: { seed }, limit: RELAY_TOKENS })
+	return createInferProvider?.({ backbone, sampler: { seed }, limit: RELAY_TOKENS })
 }
 
 /**
- * Serves the tiny chat base by byte range through learn's `createRangeHandler`, counted.
+ * Serves the tiny chat base by byte range through infer's `createRangeHandler`, counted.
  *
  * @param context - The command's context
  * @returns The server's origin and the base's URL
@@ -392,7 +392,7 @@ export async function serveBase(context: BrowserCommandContext): Promise<ServedF
 }
 
 /**
- * Serves `createRelay` over a seeded learn provider on the tiny chat base, counted. The relay's
+ * Serves `createRelay` over a seeded infer provider on the tiny chat base, counted. The relay's
  * `authorize` admits every request, because the fixture listens on loopback for one run and the page
  * holds no credential.
  *
@@ -410,7 +410,7 @@ export async function serveRelay(
 	options: RelayCommandOptions,
 ): Promise<ServedFixture> {
 	const provider: unknown = await createCommandProvider(context, options.seed)
-	if (!isProvider(provider)) throw new Error('createLearnProvider returned no provider.')
+	if (!isProvider(provider)) throw new Error('createInferProvider returned no provider.')
 	const upstream = new UpstreamCounter(provider)
 	// Imported here, when the command first runs: the root config bundles this file into every config
 	// load, and `vite build`'s config load crashed on Windows with an access violation while this
@@ -428,7 +428,7 @@ export async function serveRelay(
 }
 
 /**
- * Writes the seeded learn provider's direct reply to messages in Node, with no relay between.
+ * Writes the seeded infer provider's direct reply to messages in Node, with no relay between.
  *
  * @param context - The command's context
  * @param seed - The sampler's seed
@@ -446,7 +446,7 @@ export async function writeReply(
 	messages: unknown,
 ): Promise<unknown> {
 	const provider: unknown = await createCommandProvider(context, seed)
-	if (!isProvider(provider)) throw new Error('createLearnProvider returned no provider.')
+	if (!isProvider(provider)) throw new Error('createInferProvider returned no provider.')
 	if (!isMessages(messages)) throw new Error('The reply command takes a list of messages.')
 	return provider.generate(messages, new AbortController().signal)
 }

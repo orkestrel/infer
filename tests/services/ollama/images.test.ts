@@ -88,7 +88,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 // token at every decisive position. Its control moves one decoded sample by one level, which must move
 // learn's logits, where a repeat of the unmoved file keeps their bits.
 
-describe('LearnProvider', () => {
+describe('InferProvider', () => {
 	it.for(STUDY_QWEN35_IMAGE_PARTS)(
 		'reads the %s replay and learn’s rows under their pinned digests and the set’s seals',
 		async (part) => {

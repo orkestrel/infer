@@ -17,8 +17,8 @@ import {
 	createBackbonePool,
 	createHead,
 	Head,
-	LEARN_MODEL_PREFIX,
-	LearnJudge,
+	INFER_MODEL_PREFIX,
+	InferJudge,
 	MemorySource,
 	SerialExecutor,
 } from '@src/core'
@@ -40,7 +40,7 @@ const WEIGHTS = buildTinyWeights()
 const STATE = 'hello world'
 const SIGNAL = new AbortController().signal
 
-describe('LearnJudge', () => {
+describe('InferJudge', () => {
 	const recording = createRecordingExecutor(new SerialExecutor())
 	const held: {
 		setup?: {
@@ -48,7 +48,7 @@ describe('LearnJudge', () => {
 			readonly fixtures: readonly HeadFixture[]
 			readonly files: ReadonlyArray<Uint8Array<ArrayBuffer>>
 			readonly heads: readonly HeadInterface[]
-			readonly judge: LearnJudge
+			readonly judge: InferJudge
 		}
 	} = {}
 	const request: JudgeRequest = { state: STATE, questions: JUDGE_QUESTIONS }
@@ -68,7 +68,7 @@ describe('LearnJudge', () => {
 		const heads = await Promise.all(
 			files.map(async (bytes) => createHead(new MemorySource(bytes), { backbone })),
 		)
-		const judge = new LearnJudge({ backbone, heads })
+		const judge = new InferJudge({ backbone, heads })
 		held.setup = { backbone, fixtures, files, heads, judge }
 	})
 
@@ -120,15 +120,15 @@ describe('LearnJudge', () => {
 		const { backbone, files, heads, judge } = requireValue(held.setup, 'the judge setup')
 		const digests = await Promise.all(files.map(async (bytes) => digestBytes(bytes)))
 		expect(judge.model).toBe(
-			`${LEARN_MODEL_PREFIX}${[backbone.digest, ...digests.toSorted()].join('+')}`,
+			`${INFER_MODEL_PREFIX}${[backbone.digest, ...digests.toSorted()].join('+')}`,
 		)
 		expect((await judge.ask(request, SIGNAL)).model).toBe(judge.model)
-		expect(judge.name).toBe('learn')
+		expect(judge.name).toBe('infer')
 		expect(judge.id).toMatch(
 			/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
 		)
-		expect(new LearnJudge({ backbone, heads }).id).not.toBe(judge.id)
-		const named = new LearnJudge({
+		expect(new InferJudge({ backbone, heads }).id).not.toBe(judge.id)
+		const named = new InferJudge({
 			id: 'triage-1',
 			name: 'triage',
 			backbone,
@@ -185,7 +185,7 @@ describe('LearnJudge', () => {
 			weights: fixture.weights,
 			strict: true,
 		})
-		const result = await new LearnJudge({ backbone, heads: [mislabelled] }).ask(
+		const result = await new InferJudge({ backbone, heads: [mislabelled] }).ask(
 			{ state: STATE, questions: { severity: JUDGE_QUESTIONS.score } },
 			SIGNAL,
 		)
@@ -275,7 +275,7 @@ describe('LearnJudge', () => {
 		const bound = await Promise.all(
 			files.map(async (bytes) => createHead(new MemorySource(bytes), { backbone: aborting })),
 		)
-		const cancelled = new LearnJudge({ backbone: aborting, heads: bound })
+		const cancelled = new InferJudge({ backbone: aborting, heads: bound })
 		const error = await cancelled
 			.ask(
 				{ state: STATE, questions: { ...JUDGE_QUESTIONS, bare: { form: 'noul' } } },
@@ -303,7 +303,7 @@ describe('LearnJudge', () => {
 			expect(
 				captureError(
 					() =>
-						new LearnJudge({
+						new InferJudge({
 							backbone,
 							heads: [new Head({ digest: 'f'.repeat(64), record: changed, weights, strict: true })],
 						}),
@@ -317,7 +317,7 @@ describe('LearnJudge', () => {
 			strict: true,
 		})
 		expect(
-			captureError(() => new LearnJudge({ backbone, heads: [heads[0] ?? twin, twin] })),
+			captureError(() => new InferJudge({ backbone, heads: [heads[0] ?? twin, twin] })),
 		).toMatchObject({
 			code: 'BINDING',
 		})
@@ -335,7 +335,7 @@ describe('LearnJudge', () => {
 			size: 2,
 		})
 		onTestFinished(() => pool.destroy())
-		const pooled = new LearnJudge({ backbone: pool, heads })
+		const pooled = new InferJudge({ backbone: pool, heads })
 		const other: JudgeRequest = { state: 'hi there', questions: JUDGE_QUESTIONS }
 		const answers = await Promise.all([pooled.ask(request, SIGNAL), pooled.ask(other, SIGNAL)])
 		const alone = await Promise.all([judge.ask(request, SIGNAL), judge.ask(other, SIGNAL)])
@@ -350,8 +350,8 @@ describe('LearnJudge', () => {
 			limit: 96,
 		})
 		onTestFinished(() => backbone.destroy())
-		const judge = new LearnJudge({ backbone, readout: true })
-		expect(judge.model).toBe(`${LEARN_MODEL_PREFIX}${backbone.digest}`)
+		const judge = new InferJudge({ backbone, readout: true })
+		expect(judge.model).toBe(`${INFER_MODEL_PREFIX}${backbone.digest}`)
 		const result = await judge.ask(request, SIGNAL)
 		expect(() => requireJudgeResult(request, result)).not.toThrow()
 		expect(result.refusals).toBeUndefined()
@@ -391,9 +391,9 @@ describe('LearnJudge', () => {
 			new MemorySource(buildHeadGGUF(choiceFixture.record, choiceFixture.weights)),
 			{ backbone },
 		)
-		const hybrid = new LearnJudge({ backbone, heads: [choiceHead], readout: true })
-		const headOnly = new LearnJudge({ backbone, heads: [choiceHead] })
-		const readoutOnly = new LearnJudge({ backbone, readout: true })
+		const hybrid = new InferJudge({ backbone, heads: [choiceHead], readout: true })
+		const headOnly = new InferJudge({ backbone, heads: [choiceHead] })
+		const readoutOnly = new InferJudge({ backbone, readout: true })
 		const combined = await hybrid.ask(request, SIGNAL)
 		expect(combined.refusals).toBeUndefined()
 		expect(combined.answers['choice']).toStrictEqual(
@@ -415,7 +415,7 @@ describe('LearnJudge', () => {
 			size: 2,
 		})
 		onTestFinished(() => pool.destroy())
-		const pooled = new LearnJudge({ backbone: pool, readout: true })
+		const pooled = new InferJudge({ backbone: pool, readout: true })
 		expect(
 			await pooled.ask({ state: STATE, questions: { noul: JUDGE_QUESTIONS.noul } }, SIGNAL),
 		).toStrictEqual(
@@ -431,7 +431,7 @@ describe('LearnJudge', () => {
 			limit: 12,
 		})
 		onTestFinished(() => tight.destroy())
-		const tightJudge = new LearnJudge({ backbone: tight, readout: true })
+		const tightJudge = new InferJudge({ backbone: tight, readout: true })
 		const overflow = await tightJudge.ask(request, SIGNAL).catch((caught: unknown) => caught)
 		expect(isJudgeError(overflow)).toBe(true)
 		expect(overflow).toMatchObject({ code: 'QUESTION' })
@@ -447,7 +447,7 @@ describe('LearnJudge', () => {
 			limit: 96,
 		})
 		onTestFinished(() => aborting.destroy())
-		const cancelled = new LearnJudge({ backbone: aborting, readout: true })
+		const cancelled = new InferJudge({ backbone: aborting, readout: true })
 		const abortError = await cancelled
 			.ask(
 				{ state: STATE, questions: { noul: JUDGE_QUESTIONS.noul, choice: JUDGE_QUESTIONS.choice } },

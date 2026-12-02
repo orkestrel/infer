@@ -8,7 +8,7 @@ import {
 	computeTopK,
 	createBackbone,
 	createChatTemplate,
-	createLearnProvider,
+	createInferProvider,
 	createQwen35Format,
 	createSerialExecutor,
 	createThreadExecutor,
@@ -202,7 +202,7 @@ describe('one user turn on Qwen3.5-0.8B q8_0 through createAgent with thinking o
 			expect([inner.digest, inner.strict, inner.limit]).toStrictEqual([QWEN35_DIGEST, false, 128])
 			const { backbone, generations } = createRecordingBackbone(inner)
 			const { tokenizer } = backbone
-			const provider = createLearnProvider({
+			const provider = createInferProvider({
 				backbone,
 				format: createQwen35Format(),
 				sampler: { temperature: 0 },
@@ -365,7 +365,7 @@ describe('first-token time against itself on SmolLM2-135M-Instruct, strict, over
 // no bar, by the user's ruling of 2026-11-29 (design § 6, decision 3); every other factor holds the
 // bar of 3. Both models' calibration medians sit in `FIRST_BAND` and their one-worker controls read
 // apart, while SmolLM2-135M's decode calibration prints with no band asserted.
-describe('learn against a dedicated Ollama daemon over 15 Node workers', () => {
+describe('infer against a dedicated Ollama daemon over 15 Node workers', () => {
 	// The arm's smoke: one model's whole reading over `readHarnessSmoke` rounds after the warm one,
 	// timed with the daemon's start and both loads, with no bar and no spread asserted.
 	it.for([

@@ -5,7 +5,7 @@ import type {
 	BatchSpan,
 	DeltaState,
 	ExecutorContext,
-	LearnErrorContext,
+	InferErrorContext,
 	RotaryPosition,
 	SequenceEntry,
 } from '@src/core'
@@ -23,10 +23,10 @@ import {
 	computeMixers,
 	countSequenceRows,
 	isCacheFormat,
-	isLearnError,
+	isInferError,
 	isPositiveInteger,
 	isUnsharedFloat32Array,
-	LearnError,
+	InferError,
 	MEMORY_PAGE,
 	quoteFaultText,
 	Section,
@@ -83,14 +83,14 @@ export class GraphicsWorker {
 	async initialize(setup: GraphicsWorkerSetup): Promise<void> {
 		try {
 			if (!('gpu' in navigator)) {
-				throw new LearnError('The worker offers no WebGPU, which the graphics forward runs on.', {
+				throw new InferError('The worker offers no WebGPU, which the graphics forward runs on.', {
 					code: 'HOST',
 					context: { capability: 'navigator.gpu' },
 				})
 			}
 			const adapter = await navigator.gpu.requestAdapter(setup.request ?? {})
 			if (adapter === null) {
-				throw new LearnError('The worker offers no WebGPU adapter for the request.', {
+				throw new InferError('The worker offers no WebGPU adapter for the request.', {
 					code: 'DEVICE',
 					context: { request: setup.request ?? {} },
 				})
@@ -102,7 +102,7 @@ export class GraphicsWorker {
 					...(requiredFeatures.length === 0 ? {} : { requiredFeatures: [...requiredFeatures] }),
 				})
 				.catch((cause: unknown) => {
-					throw new LearnError('The WebGPU adapter refused a device with the requested limits.', {
+					throw new InferError('The WebGPU adapter refused a device with the requested limits.', {
 						code: 'DEVICE',
 						context: { limits: setup.limits ?? {} },
 						cause,
@@ -136,7 +136,7 @@ export class GraphicsWorker {
 				const exhausted = await device.popErrorScope()
 				const error = invalid ?? exhausted
 				if (error !== null) {
-					throw new LearnError(`The graphics device refused the base's weights: ${error.message}`, {
+					throw new InferError(`The graphics device refused the base's weights: ${error.message}`, {
 						code: 'DEVICE',
 						cause: error,
 					})
@@ -153,7 +153,7 @@ export class GraphicsWorker {
 		} catch (cause) {
 			this.#port.postMessage({
 				error: cause instanceof Error ? cause.message : String(cause),
-				code: isLearnError(cause) ? cause.code : 'DEVICE',
+				code: isInferError(cause) ? cause.code : 'DEVICE',
 			})
 		}
 	}
@@ -180,7 +180,7 @@ export class GraphicsWorker {
 		if (forward === undefined) {
 			this.#refuse(
 				id,
-				new LearnError('The graphics worker has not initialized a forward yet.', {
+				new InferError('The graphics worker has not initialized a forward yet.', {
 					code: 'DEVICE',
 				}),
 			)
@@ -243,7 +243,7 @@ export class GraphicsWorker {
 				!Array.isArray(state['windows']) ||
 				!Array.isArray(state['matrices'])
 			) {
-				throw new LearnError('The graphics worker received a malformed restore state.', {
+				throw new InferError('The graphics worker received a malformed restore state.', {
 					code: 'ARGUMENT',
 				})
 			}
@@ -269,7 +269,7 @@ export class GraphicsWorker {
 				!Array.isArray(state['keys']) ||
 				!Array.isArray(state['values'])
 			) {
-				throw new LearnError('The graphics worker received a malformed load state.', {
+				throw new InferError('The graphics worker received a malformed load state.', {
 					code: 'ARGUMENT',
 				})
 			}
@@ -324,7 +324,7 @@ export class GraphicsWorker {
 			if (typeof digest === 'string' && scale !== undefined) {
 				const active = this.#adapter
 				if (active === undefined || active.digest !== digest) {
-					throw new LearnError(
+					throw new InferError(
 						`The graphics worker holds no active adapter matching digest ${quoteFaultText(digest)}.`,
 						{ code: 'BINDING', context: { digest, active: active?.digest } },
 					)
@@ -376,7 +376,7 @@ export class GraphicsWorker {
 			await forward.destroy()
 			return undefined
 		}
-		throw new LearnError(
+		throw new InferError(
 			`The graphics worker received an unknown command ${quoteFaultText(String(command))}.`,
 			{ code: 'ARGUMENT', context: { command: String(command) } },
 		)
@@ -391,7 +391,7 @@ export class GraphicsWorker {
 		const architecture = this.#architecture
 		const rawSpans = message['spans']
 		if (architecture === undefined || !isArray(rawSpans)) {
-			throw new LearnError('The graphics worker received a malformed batch command.', {
+			throw new InferError('The graphics worker received a malformed batch command.', {
 				code: 'ARGUMENT',
 			})
 		}
@@ -402,7 +402,7 @@ export class GraphicsWorker {
 		const activePageIds = new Set<number>()
 		const spans: BatchSpan[] = rawSpans.map((rawSpan) => {
 			if (!isRecord(rawSpan) || !isArray(rawSpan['entries']) || !isArray(rawSpan['pages'])) {
-				throw new LearnError('The graphics worker received a malformed batch span.', {
+				throw new InferError('The graphics worker received a malformed batch span.', {
 					code: 'ARGUMENT',
 				})
 			}
@@ -421,7 +421,7 @@ export class GraphicsWorker {
 					typeof rawPage['stride'] !== 'number' ||
 					typeof rawPage['bytes'] !== 'number'
 				) {
-					throw new LearnError('The graphics worker received a malformed batch KV page.', {
+					throw new InferError('The graphics worker received a malformed batch KV page.', {
 						code: 'ARGUMENT',
 					})
 				}
@@ -548,7 +548,7 @@ export class GraphicsWorker {
 				})
 				continue
 			}
-			throw new LearnError('The graphics worker received a malformed batch sequence entry.', {
+			throw new InferError('The graphics worker received a malformed batch sequence entry.', {
 				code: 'ARGUMENT',
 			})
 		}
@@ -576,21 +576,21 @@ export class GraphicsWorker {
 		return () => {
 			this.#port.postMessage({ id, outcome: 'pass' })
 			if (this.#destroyed) {
-				throw new LearnError('The graphics worker has been destroyed.', { code: 'DESTROYED' })
+				throw new InferError('The graphics worker has been destroyed.', { code: 'DESTROYED' })
 			}
 			if (this.#aborted.has(id)) {
-				throw new LearnError('The forward was stopped at its caller check.', { code: 'ABORT' })
+				throw new InferError('The forward was stopped at its caller check.', { code: 'ABORT' })
 			}
 		}
 	}
 
-	// Posts a structured LearnError fault back to `WorkerForward`.
+	// Posts a structured InferError fault back to `WorkerForward`.
 	#refuse(id: number, error: unknown): void {
 		const safeContext =
-			isLearnError(error) && error.context !== undefined
+			isInferError(error) && error.context !== undefined
 				? this.#safeContext(error.context)
 				: undefined
-		const fault: GraphicsWorkerFault = isLearnError(error)
+		const fault: GraphicsWorkerFault = isInferError(error)
 			? {
 					code: error.code,
 					message: error.message,
@@ -604,7 +604,7 @@ export class GraphicsWorker {
 	}
 
 	// Strips non-cloneable fields from a fault context so `postMessage` never throws.
-	#safeContext(context: LearnErrorContext): LearnErrorContext | undefined {
+	#safeContext(context: InferErrorContext): InferErrorContext | undefined {
 		try {
 			structuredClone(context)
 			return context

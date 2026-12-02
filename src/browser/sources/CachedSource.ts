@@ -9,7 +9,7 @@ import {
 	checkSignal,
 	checkSourcePiece,
 	digestBytes,
-	LearnError,
+	InferError,
 	quoteFaultText,
 } from '@src/core'
 import { CACHE_NAME, CACHE_PIECE, CACHE_STORES } from '../constants.js'
@@ -69,14 +69,14 @@ export class CachedSource implements ByteSourceInterface {
 	constructor(source: ByteSourceInterface, options: CachedSourceOptions) {
 		const { key, name = CACHE_NAME, piece = CACHE_PIECE } = options
 		if (!isString(key) || key === '') {
-			throw new LearnError(
+			throw new InferError(
 				`A cached source takes a non-empty string key, such as the file's URL; it received ${quoteFaultText(String(key))}.`,
 				{ code: 'ARGUMENT', context: { key: String(key) } },
 			)
 		}
 		checkSourcePiece(piece, 'A cached source')
 		if (!supportsIndexedDB()) {
-			throw new LearnError(
+			throw new InferError(
 				'The page offers no IndexedDB, which a cached source stores its file in; read the upstream source directly.',
 				{ code: 'HOST', context: { capability: 'indexedDB' } },
 			)
@@ -163,14 +163,14 @@ export class CachedSource implements ByteSourceInterface {
 			})
 		const bytes = extractPieceBytes(record, length)
 		if (bytes === undefined) {
-			throw new LearnError(
+			throw new InferError(
 				`The cache holds no ${length}-byte piece ${index} of ${quoteFaultText(this.#key)}; clear its stores so the next source stores the file again.`,
 				{ code: 'SOURCE', context: { key: this.#key, index, length } },
 			)
 		}
 		const found = await digestBytes(bytes)
 		if (found !== digest) {
-			throw new LearnError(
+			throw new InferError(
 				`Piece ${index} of ${quoteFaultText(this.#key)} no longer matches its entry's digest ${digest}: it digests ${found}. Clear the cache's stores so the next source stores the file again.`,
 				{ code: 'SOURCE', context: { key: this.#key, index, digest, found } },
 			)
@@ -223,7 +223,7 @@ export class CachedSource implements ByteSourceInterface {
 	}
 
 	// Builds the `SOURCE` error for an IndexedDB failure, naming the key and the step that failed.
-	#fail(cause: unknown, step: string): LearnError {
+	#fail(cause: unknown, step: string): InferError {
 		return buildSourceError(
 			cause,
 			`The cache of ${quoteFaultText(this.#key)} ${step}: ${cause instanceof Error ? cause.message : String(cause)}`,

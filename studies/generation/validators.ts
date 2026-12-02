@@ -271,7 +271,7 @@ export function isStudyGenerationRuntime(value: unknown): value is StudyGenerati
 				'createBackbone',
 				'createSerialExecutor',
 				'createChatTemplate',
-				'createLearnProvider',
+				'createInferProvider',
 				'readGGUFHeader',
 				'MemorySource',
 			].every((key) => key in value && isFunction(Reflect.get(value, key))),
@@ -282,5 +282,7 @@ export function isStudyGenerationRuntime(value: unknown): value is StudyGenerati
  * @example isStudyGenerationProvider({}) // false
  */
 export function isStudyGenerationProvider(value: unknown): value is StudyGenerationProvider {
-	return holds(() => isObject(value) && 'extractTiming' in value && isFunction(value.extractTiming))
+	return holds(
+		() => isObject(value) && 'extractMetrics' in value && isFunction(value.extractMetrics),
+	)
 }

@@ -16,7 +16,7 @@ import { isArray, isArrayBuffer, isRecord, isString, isUint8Array } from '@orkes
 import {
 	alignOffset,
 	inferDeviceTier,
-	LearnError,
+	InferError,
 	recordThreadFault,
 	SHA256_PATTERN,
 } from '@src/core'
@@ -401,7 +401,7 @@ export async function createPassPipeline(
 		.filter((message) => message.type === 'error')
 		.map((message) => `${message.lineNum}:${message.linePos} ${message.message}`)
 	if (errors.length > 0) {
-		throw new LearnError(`The WGSL entry ${entry} fails to compile: ${errors.join('; ')}`, {
+		throw new InferError(`The WGSL entry ${entry} fails to compile: ${errors.join('; ')}`, {
 			code: 'DEVICE',
 			context: { entry, errors },
 		})
@@ -409,7 +409,7 @@ export async function createPassPipeline(
 	return device
 		.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: entry } })
 		.catch((cause: unknown) => {
-			throw new LearnError(`The device refused the pipeline of the WGSL entry ${entry}.`, {
+			throw new InferError(`The device refused the pipeline of the WGSL entry ${entry}.`, {
 				code: 'DEVICE',
 				context: { entry },
 				cause,
@@ -454,7 +454,7 @@ export function encodePass(
 			entries: pass.bindings.map((binding, index) => {
 				const buffer = buffers[binding.buffer]
 				if (buffer === undefined) {
-					throw new LearnError(
+					throw new InferError(
 						`A ${pass.program} pass binds device buffer ${binding.buffer}; the forward holds ${buffers.length}.`,
 						{ code: 'ARGUMENT', context: { program: pass.program, buffer: binding.buffer } },
 					)

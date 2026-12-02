@@ -4,9 +4,9 @@ import {
 	computeActivationOffset,
 	computeProjection,
 	CONTROL_SLOTS,
-	isLearnError,
+	isInferError,
 	KERNEL_PROGRAM,
-	LearnError,
+	InferError,
 	SerialExecutor,
 	THREAD_OPCODES,
 	ThreadExecutor,
@@ -98,7 +98,7 @@ describe('WebThreadHost', () => {
 		await expect(
 			Reflect.apply(host.start, host, [SLOT_PROGRAM, {}, AbortSignal.abort(reason)]),
 		).rejects.toMatchObject({ code: 'ABORT', cause: reason })
-		const owned = new LearnError('caller reason', { code: 'FORMAT' })
+		const owned = new InferError('caller reason', { code: 'FORMAT' })
 		await expect(
 			Reflect.apply(host.start, host, [SLOT_PROGRAM, {}, AbortSignal.abort(owned)]),
 		).rejects.toMatchObject({ code: 'ABORT', cause: owned })
@@ -108,7 +108,7 @@ describe('WebThreadHost', () => {
 	it('rejects with ABORT and the reason as its cause when the caller aborts mid-start with a learn error', async () => {
 		const host = new WebThreadHost({ size: 2, timeout: 10_000 })
 		onTestFinished(() => host.destroy())
-		const reason = new LearnError('caller reason', { code: 'FORMAT' })
+		const reason = new InferError('caller reason', { code: 'FORMAT' })
 		const controller = new AbortController()
 		const pending = host.start(
 			SILENT_PROGRAM,
@@ -146,12 +146,12 @@ describe('WebThreadHost', () => {
 			const refusal = captureError(() => host.wait(control, CONTROL_SLOTS.done, 0, FAULT_WAIT))
 			expect(performance.now() - spun).toBeLessThan(FAULT_WAIT / 2)
 			expect(refusal).toMatchObject({ code: 'THREAD' })
-			expect(isLearnError(refusal) && refusal.context).toStrictEqual(context(2))
+			expect(isInferError(refusal) && refusal.context).toStrictEqual(context(2))
 			expect(String(refusal)).toContain('Worker thread 2 failed after it started')
 			const resumed = performance.now()
 			const next = captureError(() => host.wait(control, CONTROL_SLOTS.done, 0, FAULT_WAIT))
 			expect(performance.now() - resumed).toBeLessThan(FAULT_WAIT / 2)
-			expect(isLearnError(next) && next.context).toStrictEqual(context(2))
+			expect(isInferError(next) && next.context).toStrictEqual(context(2))
 			await host.destroy()
 			const after = performance.now()
 			expect(() => host.wait(control, CONTROL_SLOTS.done, 0, 30)).not.toThrow()
@@ -207,7 +207,7 @@ describe('WebThreadHost', () => {
 		const trap = readTrap(context)
 		expect(trap.name).toBe('RuntimeError')
 		expect(refusal).toMatchObject({ code: 'THREAD' })
-		expect(isLearnError(refusal) && refusal.context).toStrictEqual({ worker: 2, ...trap })
+		expect(isInferError(refusal) && refusal.context).toStrictEqual({ worker: 2, ...trap })
 		expect(String(refusal)).toContain(`raising "RuntimeError: ${trap.message}"`)
 	})
 

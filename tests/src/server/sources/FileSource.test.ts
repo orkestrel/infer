@@ -1,4 +1,4 @@
-import { LearnError, PIECE_LIMIT, readGGUF, readGGUFHeader } from '@src/core'
+import { InferError, PIECE_LIMIT, readGGUF, readGGUFHeader } from '@src/core'
 import { FileSource } from '@src/server'
 import { createRecorder } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
@@ -78,7 +78,7 @@ describe('FileSource', () => {
 	})
 
 	it('rejects a failed open or a short read with ABORT and the caller reason when the signal aborts in flight', async () => {
-		const reason = new LearnError('The caller stopped.', { code: 'FORMAT' })
+		const reason = new InferError('The caller stopped.', { code: 'FORMAT' })
 		const source = new FileSource(path, { size: bytes.length })
 		truncateSync(path, 4)
 		const short = new AbortController()

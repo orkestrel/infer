@@ -7,9 +7,9 @@ import {
 	computeMemoryLayout,
 	computeProjection,
 	CONTROL_SLOTS,
-	isLearnError,
+	isInferError,
 	KERNEL_PROGRAM,
-	LearnError,
+	InferError,
 	SerialExecutor,
 	THREAD_OPCODES,
 	THREAD_TIMEOUT,
@@ -337,7 +337,7 @@ describe('NodeThreadHost', () => {
 		const trap = readTrap(context)
 		expect(trap.name).toBe('RuntimeError')
 		expect(refusal).toMatchObject({ code: 'THREAD' })
-		expect(isLearnError(refusal) && refusal.context).toStrictEqual({ worker: 1, ...trap })
+		expect(isInferError(refusal) && refusal.context).toStrictEqual({ worker: 1, ...trap })
 		expect(String(refusal)).toContain(`raising "RuntimeError: ${trap.message}"`)
 	})
 
@@ -353,7 +353,6 @@ describe('NodeThreadHost', () => {
 			{ budget: TICK_WAIT },
 		)
 		await host.destroy()
-		await waitForDelay(TICK_WAIT)
 		expect(await readSlotRise(control, TICK_WAIT)).toStrictEqual([0, 0, 0])
 		expect(Array.from(control).every((slot) => slot > 0)).toBe(true)
 	})
@@ -546,7 +545,7 @@ describe('NodeThreadHost', () => {
 	it('rejects with the ABORT code and the reason as its cause when the caller aborts mid-start with a learn error', async () => {
 		const host = new NodeThreadHost({ size: 2, timeout: 10_000 })
 		onTestFinished(() => host.destroy())
-		const reason = new LearnError('caller reason', { code: 'FORMAT' })
+		const reason = new InferError('caller reason', { code: 'FORMAT' })
 		const controller = new AbortController()
 		const pending = host.start(
 			SILENT_PROGRAM,
@@ -608,12 +607,12 @@ describe('NodeThreadHost', () => {
 			const refusal = captureError(() => host.wait(control, CONTROL_SLOTS.done, 0, FAULT_WAIT))
 			expect(performance.now() - blocked).toBeLessThan(FAULT_WAIT / 2)
 			expect(refusal).toMatchObject({ code: 'THREAD' })
-			expect(isLearnError(refusal) && refusal.context).toStrictEqual(context(1))
+			expect(isInferError(refusal) && refusal.context).toStrictEqual(context(1))
 			expect(String(refusal)).toContain('Worker thread 1 failed after it started')
 			const next = performance.now()
 			const value = Atomics.load(control, CONTROL_SLOTS.done)
 			const later = captureError(() => host.wait(control, CONTROL_SLOTS.done, value, FAULT_WAIT))
-			expect(isLearnError(later) && later.context).toStrictEqual(context(1))
+			expect(isInferError(later) && later.context).toStrictEqual(context(1))
 			expect(performance.now() - next).toBeLessThan(FAULT_WAIT / 2)
 			// Every worker's exit settles destroy, and Node emits a dead worker's error event before its
 			// exit, so the host's listener took that event; an unhandled one fails the run instead.

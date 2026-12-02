@@ -4,7 +4,7 @@ import {
 	createSerialExecutor,
 	digestBytes,
 	Encoder,
-	isLearnError,
+	isInferError,
 	MemorySource,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
@@ -114,7 +114,7 @@ describe('Encoder', () => {
 				),
 			),
 		)
-		expect(faults.map((fault) => (isLearnError(fault) ? fault.code : fault))).toStrictEqual([
+		expect(faults.map((fault) => (isInferError(fault) ? fault.code : fault))).toStrictEqual([
 			'ARGUMENT',
 			'ARGUMENT',
 			'ARGUMENT',
@@ -137,7 +137,7 @@ describe('Encoder', () => {
 				}),
 		)
 		expect(
-			[digest, short].map((fault) => (isLearnError(fault) ? fault.code : fault)),
+			[digest, short].map((fault) => (isInferError(fault) ? fault.code : fault)),
 		).toStrictEqual(['ARGUMENT', 'ARGUMENT'])
 		expect(String(short)).toContain('fewer than the')
 	})

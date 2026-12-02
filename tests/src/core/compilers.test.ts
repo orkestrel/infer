@@ -1,4 +1,5 @@
-import { requireValue } from '@orkestrel/test'
+import type { SchemaDocument } from '@src/core'
+import { captureError, requireValue } from '@orkestrel/test'
 import {
 	ACTIVATION_FORMATS,
 	buildAttendArguments,
@@ -8,6 +9,7 @@ import {
 	buildMultiplyArguments,
 	buildQuantizeArguments,
 	buildRecurArguments,
+	compileSchemaGrammar,
 	computeActivationBytes,
 	computeChannels,
 	computeDeltaProjection,
@@ -26,6 +28,7 @@ import {
 	emitQ8_KQuantize,
 	emitQuantize,
 	GGUF_BLOCKS,
+	isInferError,
 	multiplyBlockRows,
 	quantizeQ8_0Row,
 	quantizeQ8_KRow,
@@ -135,7 +138,7 @@ describe('compileKernel', () => {
 	})
 })
 
-describe('the exported exponential', () => {
+describe('compilers exported exponential', () => {
 	const inputs = [
 		...Array.from({ length: 2001 }, (_, index) => -745 + (index * 1454) / 2000),
 		0,
@@ -179,7 +182,7 @@ describe('the exported exponential', () => {
 	})
 })
 
-describe('the WebAssembly multiply against the TypeScript reference', () => {
+describe('compilers WebAssembly multiply against the TypeScript reference', () => {
 	const cases = [true, false].flatMap((strict) =>
 		MULTIPLY_SHAPES.map(
 			(shape) => [shape.rows, shape.columns, shape.count, strict, shape] as const,
@@ -276,7 +279,7 @@ describe('the WebAssembly multiply against the TypeScript reference', () => {
 	})
 })
 
-describe('the block multiplies against their TypeScript references', () => {
+describe('compilers block multiplies against their TypeScript references', () => {
 	it('covers at least 1,000 random blocks per format', () => {
 		for (const [format, rows, columns] of BLOCK_MATRICES) {
 			expect((rows * columns) / GGUF_BLOCKS[format].elements).toBeGreaterThanOrEqual(1000)
@@ -483,7 +486,7 @@ describe('the block multiplies against their TypeScript references', () => {
 	})
 })
 
-describe('the WebAssembly attention against the TypeScript reference', () => {
+describe('compilers WebAssembly attention against the TypeScript reference', () => {
 	const command = { layer: 1, count: 5, past: 7 }
 	const total = command.count * TEST_ARCHITECTURE.queries
 	const length = command.count * TEST_ARCHITECTURE.dimension
@@ -539,7 +542,7 @@ describe('the WebAssembly attention against the TypeScript reference', () => {
 	})
 })
 
-describe('the WebAssembly gate against the TypeScript reference', () => {
+describe('compilers WebAssembly gate against the TypeScript reference', () => {
 	const rows = [true, false].flatMap((strict) =>
 		GATE_COMMANDS.map((gate) => [gate.count, gate.width, strict, gate] as const),
 	)
@@ -612,7 +615,7 @@ describe('the WebAssembly gate against the TypeScript reference', () => {
 // Each arm runs the module's export over its own memory, filled from one seed, and is read against
 // `convolveRows` or `recurRows` over another such memory: everything below the quantized region,
 // the cache and the activations, bit for bit.
-describe('the WebAssembly convolution and delta rule against their TypeScript references', () => {
+describe('compilers WebAssembly convolution and delta rule against their TypeScript references', () => {
 	const shapes = [true, false].flatMap((strict) =>
 		DELTA_CASES.map((entry) => [entry.name, strict, entry] as const),
 	)
@@ -744,7 +747,7 @@ describe('the WebAssembly convolution and delta rule against their TypeScript re
 	})
 })
 
-describe('multiplyTranspose and fused WASM kernels', () => {
+describe('compilers multiplyTranspose and fused WASM kernels', () => {
 	it('computes multiplyTranspose accurately across F32, BF16, Q8_0, Q5_0, Q4_K, and Q6_K in both strict and fast modes', () => {
 		const layout = computeMemoryLayout(BLOCK_ARCHITECTURE, BLOCK_LIMIT)
 		const rows = 5
@@ -1039,6 +1042,74 @@ describe('multiplyTranspose and fused WASM kernels', () => {
 					),
 				).toBeLessThan(1e-5)
 			}
+		}
+	})
+})
+
+describe('compileSchemaGrammar', () => {
+	it('compiles object, array, string, number, integer, boolean, null, const, enum, and anyOf schemas', () => {
+		const schemas: ReadonlyArray<readonly [SchemaDocument, string]> = [
+			[{ type: 'null' }, 'null'],
+			[{ type: 'boolean' }, 'boolean'],
+			[{ const: 'met' }, 'literal'],
+			[{ enum: ['met', 'unmet'] }, 'enum'],
+			[{ type: 'string', minLength: 1, maxLength: 8 }, 'string'],
+			[{ type: 'integer', minimum: 1, maximum: 10 }, 'number'],
+			[{ type: 'number', exclusiveMinimum: 0, maximum: 1 }, 'number'],
+			[{ type: 'array', items: { type: 'boolean' }, minItems: 1, maxItems: 3 }, 'array'],
+			[
+				{
+					type: 'object',
+					properties: { ok: { type: 'boolean' } },
+					required: ['ok'],
+					additionalProperties: false,
+				},
+				'object',
+			],
+			[{ anyOf: [{ type: 'string' }, { type: 'null' }] }, 'union'],
+			[{}, 'any'],
+		]
+		for (const [schema, expectedForm] of schemas) {
+			const grammar = compileSchemaGrammar(schema)
+			expect(grammar.nodes[grammar.root]?.form).toBe(expectedForm)
+		}
+	})
+
+	it('refuses unsatisfiable and malformed schemas upfront with ARGUMENT', () => {
+		const cyclic: Record<string, unknown> = { type: 'object' }
+		cyclic['properties'] = { self: cyclic }
+		const refused: readonly SchemaDocument[] = [
+			{ type: 'string', enum: [] },
+			{ type: 'string', enum: [1, 2] },
+			{ type: 'string', const: 42 },
+			{
+				type: 'object',
+				properties: { a: { type: 'boolean' } },
+				required: ['a', 'missing'],
+				additionalProperties: false,
+			},
+			{
+				type: 'object',
+				properties: { a: { type: 'string', enum: [] } },
+				required: ['a'],
+				additionalProperties: false,
+			},
+			{ type: 'integer', minimum: 5, maximum: 2 },
+			{ type: 'integer', exclusiveMinimum: 1, exclusiveMaximum: 2 },
+			{ type: 'number', minimum: 3, exclusiveMaximum: 3 },
+			{ type: 'string', minLength: 5, maxLength: 2 },
+			{ type: 'array', minItems: 2, maxItems: 1 },
+			{ type: 'array', minItems: 1, items: { type: 'string', enum: [] } },
+			{ anyOf: [] },
+			{ anyOf: [{ type: 'string', enum: [] }] },
+			{ not: {} },
+			{ type: 'bogus' },
+			{ type: 'number', minimum: Number.NaN },
+			cyclic,
+		]
+		for (const schema of refused) {
+			const error = captureError(() => compileSchemaGrammar(schema))
+			expect(isInferError(error) && error.code).toBe('ARGUMENT')
 		}
 	})
 })

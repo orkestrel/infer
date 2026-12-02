@@ -2,10 +2,10 @@ import type { BackwardRequest, BackwardValue, ForwardFault, WorkerBackward } fro
 import type { MessagePort } from 'node:worker_threads'
 import { isRecord } from '@orkestrel/contract'
 import {
-	isLearnError,
+	isInferError,
 	isPositiveInteger,
 	KernelBackward,
-	LearnError,
+	InferError,
 	ThreadExecutor,
 } from '@src/core'
 import { collectBackwardBuffers } from '../helpers.js'
@@ -107,7 +107,7 @@ export class BackwardWorker {
 		if (!isBackwardRequest(message)) {
 			this.#refuse(
 				message,
-				new LearnError('The backward worker received a request outside its protocol.', {
+				new InferError('The backward worker received a request outside its protocol.', {
 					code: 'ARGUMENT',
 				}),
 			)
@@ -116,7 +116,7 @@ export class BackwardWorker {
 		if (started === undefined) {
 			this.#refuse(
 				message,
-				new LearnError('The backward worker never started, so it serves no request.', {
+				new InferError('The backward worker never started, so it serves no request.', {
 					code: 'THREAD',
 				}),
 			)
@@ -125,10 +125,10 @@ export class BackwardWorker {
 		const controller = new AbortController()
 		if (this.#destroyed) {
 			controller.abort(
-				new LearnError('The backward worker has been destroyed.', { code: 'DESTROYED' }),
+				new InferError('The backward worker has been destroyed.', { code: 'DESTROYED' }),
 			)
 		} else if (Atomics.load(started.stop, 0) === message.id) {
-			controller.abort(new LearnError('The backward operation was aborted.', { code: 'ABORT' }))
+			controller.abort(new InferError('The backward operation was aborted.', { code: 'ABORT' }))
 		}
 		this.#controllers.set(message.id, controller)
 		try {
@@ -187,7 +187,7 @@ export class BackwardWorker {
 	#refuse(message: unknown, error: unknown): void {
 		const id = isRecord(message) ? message['id'] : undefined
 		if (!isPositiveInteger(id)) return
-		const fault: ForwardFault = isLearnError(error)
+		const fault: ForwardFault = isInferError(error)
 			? {
 					code: error.code,
 					message: error.message,

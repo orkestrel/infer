@@ -43,7 +43,7 @@ import {
 	SECTION_TENSOR_PATTERN,
 	VOCABULARY_STRIP,
 } from '../constants.js'
-import { LearnError } from '../errors.js'
+import { InferError } from '../errors.js'
 import {
 	accumulateSectionGradient,
 	applyAdapterPair,
@@ -468,7 +468,7 @@ export class KernelBackward implements BackwardInterface {
 		checkSignal(signal, 'The checkpoint restore')
 		for (const state of states) {
 			if (!isParameterState(state)) {
-				throw new LearnError('A checkpoint restore state is malformed.', { code: 'ARGUMENT' })
+				throw new InferError('A checkpoint restore state is malformed.', { code: 'ARGUMENT' })
 			}
 		}
 		if (plan.mode === 'adapter') {
@@ -478,7 +478,7 @@ export class KernelBackward implements BackwardInterface {
 				byName.set(pair.up.name, pair.up)
 			}
 			if (states.length !== byName.size) {
-				throw new LearnError(
+				throw new InferError(
 					`Checkpoint restore received ${states.length} adapter tensors; the configured plan holds ${byName.size}.`,
 					{ code: 'BINDING', context: { received: states.length, expected: byName.size } },
 				)
@@ -487,7 +487,7 @@ export class KernelBackward implements BackwardInterface {
 			for (const state of states) {
 				const slot = byName.get(state.name)
 				if (slot === undefined || seen.has(state.name)) {
-					throw new LearnError(
+					throw new InferError(
 						`Checkpoint restore tensor ${quoteFaultText(state.name)} does not match the configured adapter plan.`,
 						{ code: 'BINDING', context: { name: state.name } },
 					)
@@ -497,7 +497,7 @@ export class KernelBackward implements BackwardInterface {
 					state.first.length !== slot.first.length ||
 					state.second.length !== slot.second.length
 				) {
-					throw new LearnError(
+					throw new InferError(
 						`Checkpoint restore tensor ${quoteFaultText(state.name)} has mismatched shape or moments.`,
 						{ code: 'BINDING', context: { name: state.name } },
 					)
@@ -636,7 +636,7 @@ export class KernelBackward implements BackwardInterface {
 	// Returns the active training plan or refuses with ARGUMENT when configure has not run.
 	#requirePlan(): TrainPlan {
 		if (this.#plan === undefined) {
-			throw new LearnError(
+			throw new InferError(
 				'The backward engine has not been configured; call configure(plan) first.',
 				{
 					code: 'ARGUMENT',
@@ -696,7 +696,7 @@ export class KernelBackward implements BackwardInterface {
 			}
 		}
 		if (slots.length === 0) {
-			throw new LearnError(
+			throw new InferError(
 				'The adapter training plan matched no projection targets on this architecture.',
 				{ code: 'ARGUMENT' },
 			)
@@ -739,7 +739,7 @@ export class KernelBackward implements BackwardInterface {
 				}
 			}
 			if (this.#sections.size === 0) {
-				throw new LearnError(
+				throw new InferError(
 					'The section training plan matched no weight targets on this architecture.',
 					{ code: 'ARGUMENT' },
 				)
@@ -749,7 +749,7 @@ export class KernelBackward implements BackwardInterface {
 
 		// LISA rotating block mode.
 		if (pool.length === 0) {
-			throw new LearnError('A LISA section plan requires at least one candidate layer.', {
+			throw new InferError('A LISA section plan requires at least one candidate layer.', {
 				code: 'ARGUMENT',
 			})
 		}
@@ -793,7 +793,7 @@ export class KernelBackward implements BackwardInterface {
 			}
 		}
 		if (this.#sections.size === 0) {
-			throw new LearnError(
+			throw new InferError(
 				'The LISA section training plan matched no weight targets on this architecture.',
 				{ code: 'ARGUMENT' },
 			)
@@ -902,7 +902,7 @@ export class KernelBackward implements BackwardInterface {
 						: suffixToTarget.get(rawSuffix)
 			const layer = rawLayer === undefined ? undefined : Number(rawLayer)
 			if (match === null || target === undefined || seen.has(state.name)) {
-				throw new LearnError(
+				throw new InferError(
 					`Checkpoint restore tensor ${quoteFaultText(state.name)} is invalid or duplicated.`,
 					{ code: 'BINDING', context: { name: state.name } },
 				)
@@ -910,7 +910,7 @@ export class KernelBackward implements BackwardInterface {
 			if (layer !== undefined) {
 				const mixer = mixers[layer]
 				if (mixer === undefined || !Object.hasOwn(tables[mixer], SECTION_TARGET_SUFFIXES[target])) {
-					throw new LearnError(
+					throw new InferError(
 						`Checkpoint restore tensor ${quoteFaultText(state.name)} does not fit this architecture.`,
 						{ code: 'BINDING', context: { name: state.name } },
 					)
@@ -920,7 +920,7 @@ export class KernelBackward implements BackwardInterface {
 			const columns = dims[0] ?? 1
 			const rows = dims[1] ?? 1
 			if (state.values.length !== rows * columns) {
-				throw new LearnError(
+				throw new InferError(
 					`Checkpoint restore tensor ${quoteFaultText(state.name)} has length ${state.values.length}; expected ${rows * columns}.`,
 					{ code: 'BINDING', context: { name: state.name } },
 				)
@@ -3187,7 +3187,7 @@ export class KernelBackward implements BackwardInterface {
 	#readAttentionCache(layer: number): AttentionCache {
 		const cache = this.#layout.blocks[layer]
 		if (cache?.mixer !== 'attention') {
-			throw new LearnError(`Block ${layer} is no attention block.`, {
+			throw new InferError(`Block ${layer} is no attention block.`, {
 				code: 'ARGUMENT',
 				context: { layer },
 			})
@@ -3199,7 +3199,7 @@ export class KernelBackward implements BackwardInterface {
 	#readDeltaCache(layer: number): DeltaCache {
 		const cache = this.#layout.blocks[layer]
 		if (cache?.mixer !== 'delta') {
-			throw new LearnError(`Block ${layer} is no delta block.`, {
+			throw new InferError(`Block ${layer} is no delta block.`, {
 				code: 'ARGUMENT',
 				context: { layer },
 			})

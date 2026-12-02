@@ -20,7 +20,7 @@ Every following row matches when all non-blank condition cells hold for the subj
 
 | id           | construct     | split | step | outcome | validity | why                                                                                          | state | today |
 | ------------ | ------------- | ----- | ---- | ------- | -------- | -------------------------------------------------------------------------------------------- | ----- | ----- |
-| schemaMask-1 | unsatisfiable |       |      | refused | absent   | Unsatisfiable schemas throw LearnError with code ARGUMENT at compile time before generation. | holds |       |
+| schemaMask-1 | unsatisfiable |       |      | refused | absent   | Unsatisfiable schemas throw InferError with code ARGUMENT at compile time before generation. | holds |       |
 
 ## Non-accepting grammar steps
 

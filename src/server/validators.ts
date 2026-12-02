@@ -48,7 +48,7 @@ import {
 	isStepReading,
 	isTokenSpan,
 	isTrainPlan,
-	LEARN_ERROR_CODES,
+	INFER_ERROR_CODES,
 	SHA256_PATTERN,
 } from '@src/core'
 
@@ -362,7 +362,7 @@ export function isForwardRequest(value: unknown): value is ForwardRequest {
  * @remarks
  * A `value` reply carries an optional `value`: a `Float32Array` over an `ArrayBuffer` of its own, a
  * round result, a prefill result, or a cache copy. A `fault` reply carries its `fault` of exactly
- * its `code`, a `LEARN_ERROR_CODES` member, its `message`, a string, and an optional `context`
+ * its `code`, an `INFER_ERROR_CODES` member, its `message`, a string, and an optional `context`
  * record. A `block` reply carries nothing more.
  *
  * @param value - The value to inspect
@@ -394,7 +394,7 @@ export function isForwardReply(value: unknown): value is ForwardReply {
 			id: isPositiveInteger,
 			outcome: literalOf('fault'),
 			fault: recordOf(
-				{ code: literalOf(LEARN_ERROR_CODES), message: isString, context: isRecord },
+				{ code: literalOf(INFER_ERROR_CODES), message: isString, context: isRecord },
 				['context'],
 			),
 		}),
@@ -510,7 +510,7 @@ export function isBackwardReply(value: unknown): value is BackwardReply {
 			id: isPositiveInteger,
 			outcome: literalOf('fault'),
 			fault: recordOf(
-				{ code: literalOf(LEARN_ERROR_CODES), message: isString, context: isRecord },
+				{ code: literalOf(INFER_ERROR_CODES), message: isString, context: isRecord },
 				['context'],
 			),
 		}),

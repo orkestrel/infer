@@ -28,8 +28,8 @@ import type {
 	HTTPSourceInput,
 	KernelBackwardOptions,
 	KernelForwardOptions,
-	LearnJudgeOptions,
-	LearnProviderOptions,
+	InferJudgeOptions,
+	InferProviderOptions,
 	SamplerInterface,
 	SamplerOptions,
 	SchemaMaskInterface,
@@ -60,7 +60,7 @@ import {
 	TOKEN_TYPES,
 	TOKENIZER_PATTERNS,
 } from './constants.js'
-import { LearnError } from './errors.js'
+import { InferError } from './errors.js'
 import {
 	buildRangeHeaders,
 	checkAdapterBinding,
@@ -116,10 +116,10 @@ import { ThreadExecutor } from './executors/ThreadExecutor.js'
 import { Qwen35Format } from './formats/Qwen35Format.js'
 import { KernelForward } from './forwards/KernelForward.js'
 import { Head } from './heads/Head.js'
-import { LearnJudge } from './judges/LearnJudge.js'
+import { InferJudge } from './judges/InferJudge.js'
 import { SchemaMask } from './masks/SchemaMask.js'
 import { BackbonePool } from './pools/BackbonePool.js'
-import { LearnProvider } from './providers/LearnProvider.js'
+import { InferProvider } from './providers/InferProvider.js'
 import { Sampler } from './samplers/Sampler.js'
 import { BatchScheduler } from './schedulers/BatchScheduler.js'
 import { Section } from './sections/Section.js'
@@ -152,14 +152,14 @@ import { Tokenizer } from './tokenizers/Tokenizer.js'
 export function createTokenizer(metadata: ReadonlyMap<string, GGUFValue>): Tokenizer {
 	const model = requireMetadata(readMetadataString(metadata, GGUF_KEYS.model), GGUF_KEYS.model)
 	if (model !== 'gpt2') {
-		throw new LearnError(
+		throw new InferError(
 			`The tokenizer model is ${quoteFaultText(model)}; the runtime reads the byte-level BPE model "gpt2".`,
 			{ code: 'FORMAT', context: { key: GGUF_KEYS.model } },
 		)
 	}
 	const pre = requireMetadata(readMetadataString(metadata, GGUF_KEYS.pre), GGUF_KEYS.pre)
 	if (!keyOf(TOKENIZER_PATTERNS)(pre)) {
-		throw new LearnError(
+		throw new InferError(
 			`The pre-tokenizer is ${quoteFaultText(pre)}; the runtime reads ${Object.keys(
 				TOKENIZER_PATTERNS,
 			)
@@ -273,7 +273,7 @@ export function createThreadDeadline(
 ): TimeoutInterface {
 	const bound = resolveThreadTimeout(ms)
 	if (signal !== undefined && !isTimeoutSignal(signal)) {
-		throw new LearnError('The thread start needs a native AbortSignal as its signal.', {
+		throw new InferError('The thread start needs a native AbortSignal as its signal.', {
 			code: 'ARGUMENT',
 		})
 	}
@@ -347,7 +347,7 @@ export async function createBackbone(
 	checkCount(limit, 'A backbone', 'limit')
 	if (input.slots !== undefined) checkCount(input.slots, 'A backbone', 'slots')
 	if (adapter !== undefined && !isFiniteNumber(adapter.scale)) {
-		throw new LearnError(
+		throw new InferError(
 			`A backbone adapter needs a finite scale; it received ${renderNumber(adapter.scale)}.`,
 			{ code: 'ARGUMENT', context: { scale: adapter.scale } },
 		)
@@ -371,7 +371,7 @@ export async function createBackbone(
 	const tokenizer = createTokenizer(header.metadata)
 	const count = computeTensorCount(architecture, true)
 	if (header.tensors.length < count) {
-		throw new LearnError(
+		throw new InferError(
 			`The base declares ${layers} layers in ${renderArchitectureKey(family, 'layers')}, which need at least ${count} tensors; its header holds ${header.tensors.length}.`,
 			{ code: 'FORMAT', context: { layers, needed: count, tensors: header.tensors.length } },
 		)
@@ -392,7 +392,7 @@ export async function createBackbone(
 						architecture,
 						computeWeightLayout(architecture, 1, header.tensors).length,
 					).length
-		throw new LearnError(
+		throw new InferError(
 			`The base at a limit of ${limit} needs ${pages} memory pages; one WebAssembly memory holds ${KERNEL_PAGES}.`,
 			{ code: least > most ? 'FORMAT' : 'ARGUMENT', context: { limit, pages } },
 		)
@@ -472,7 +472,7 @@ export async function createBackbone(
  * @example
  * ```ts
  * const pool = await createBackbonePool({ create: () => createBackbone(source, input), size: 2 })
- * const provider = createLearnProvider({ backbone: pool, sampler: { seed: 7 } })
+ * const provider = createInferProvider({ backbone: pool, sampler: { seed: 7 } })
  * ```
  */
 export async function createBackbonePool(options: BackbonePoolOptions): Promise<BackboneInterface> {
@@ -562,7 +562,7 @@ export async function createEncoder(
 		regions > most ? undefined : computeProjectorLayout(projector, limit, header.tensors)
 	const pages = Math.ceil((weights?.length ?? regions) / MEMORY_PAGE)
 	if (weights === undefined || pages > KERNEL_PAGES) {
-		throw new LearnError(
+		throw new InferError(
 			`The projector at a limit of ${limit} needs ${pages} memory pages; one WebAssembly memory holds ${KERNEL_PAGES}.`,
 			{ code: 'ARGUMENT', context: { limit, pages } },
 		)
@@ -634,7 +634,7 @@ export async function createDrafter(
 		regions > most ? undefined : computeDrafterLayout(architecture, limit, header.tensors)
 	const pages = Math.ceil((weights?.length ?? regions) / MEMORY_PAGE)
 	if (weights === undefined || pages > KERNEL_PAGES) {
-		throw new LearnError(
+		throw new InferError(
 			`The draft file at a limit of ${limit} needs ${pages} memory pages; one WebAssembly memory holds ${KERNEL_PAGES}.`,
 			{ code: 'ARGUMENT', context: { limit, pages } },
 		)
@@ -689,14 +689,14 @@ export async function createHead(
 	const record = readHeadRecord(header.metadata)
 	const { dimension, layers } = backbone.architecture
 	if (record.base !== backbone.digest || record.depth > layers) {
-		throw new LearnError(
+		throw new InferError(
 			`The head was fitted on the base ${quoteFaultText(record.base)} at depth ${record.depth}; the backbone is the base ${quoteFaultText(backbone.digest)} with ${layers} layers.`,
 			{ code: 'BINDING', context: { base: record.base, depth: record.depth } },
 		)
 	}
 	const weights = readHeadWeights(bytes, header, record.labels.length)
 	if (weights.mean.length !== dimension) {
-		throw new LearnError(
+		throw new InferError(
 			`The head reads features of ${weights.mean.length} values; the backbone's are ${dimension}.`,
 			{ code: 'BINDING', context: { width: weights.mean.length, dimension } },
 		)
@@ -728,7 +728,7 @@ export async function createAdapter(
 	input?: AdapterInput,
 ): Promise<AdapterInterface> {
 	if (input?.scale !== undefined && !isFiniteNumber(input.scale)) {
-		throw new LearnError(
+		throw new InferError(
 			`An adapter needs a finite scale; it received ${renderNumber(input.scale)}.`,
 			{ code: 'ARGUMENT', context: { scale: input.scale } },
 		)
@@ -798,22 +798,22 @@ export function createSampler(options?: SamplerOptions): SamplerInterface {
 }
 
 /**
- * Creates a learn judge over a backbone and its heads, behind `JudgeInterface`.
+ * Creates an infer judge over a backbone and its heads, behind `JudgeInterface`.
  *
  * @remarks
- * Throws with the `BINDING` code as the `LearnJudge` constructor states.
+ * Throws with the `BINDING` code as the `InferJudge` constructor states.
  *
  * @param options - The judge's id, name, backbone, and heads
  * @returns The judge
  *
  * @example
  * ```ts
- * const judge = createLearnJudge({ backbone, heads: [category, correction] })
+ * const judge = createInferJudge({ backbone, heads: [category, correction] })
  * const result = await judge.ask({ state: 'user: Refund my order', questions }, signal)
  * ```
  */
-export function createLearnJudge(options: LearnJudgeOptions): JudgeInterface {
-	return new LearnJudge(options)
+export function createInferJudge(options: InferJudgeOptions): JudgeInterface {
+	return new InferJudge(options)
 }
 
 /**
@@ -846,7 +846,7 @@ export function createChatTemplate(options: ChatTemplateOptions): ChatTemplateIn
  *
  * @example
  * ```ts
- * const provider = createLearnProvider({ backbone, format: createQwen35Format() })
+ * const provider = createInferProvider({ backbone, format: createQwen35Format() })
  * ```
  */
 export function createQwen35Format(): ChatFormatInterface {
@@ -854,11 +854,11 @@ export function createQwen35Format(): ChatFormatInterface {
 }
 
 /**
- * Creates a learn provider that generates assistant turns with a backbone, behind
+ * Creates an infer provider that generates assistant turns with a backbone, behind
  * `ProviderInterface`.
  *
  * @remarks
- * Throws as the `LearnProvider` constructor states: with the `ARGUMENT` code for sampler options, a
+ * Throws as the `InferProvider` constructor states: with the `ARGUMENT` code for sampler options, a
  * token cap, or stop strings it refuses, and for a `template` option that is not a string; and with
  * the `FORMAT` code for a base that carries no chat template when the options hold none, and for a
  * template the subset does not admit.
@@ -869,12 +869,12 @@ export function createQwen35Format(): ChatFormatInterface {
  *
  * @example
  * ```ts
- * const agent = createAgent(createLearnProvider({ backbone, sampler: { seed: 7 }, limit: 64 }))
+ * const agent = createAgent(createInferProvider({ backbone, sampler: { seed: 7 }, limit: 64 }))
  * const result = await agent.generate({ prompt: { content: 'Where is my refund?' } })
  * ```
  */
-export function createLearnProvider(options: LearnProviderOptions): ProviderInterface {
-	return new LearnProvider(options)
+export function createInferProvider(options: InferProviderOptions): ProviderInterface {
+	return new InferProvider(options)
 }
 
 /**
@@ -915,7 +915,7 @@ export async function createHTTPSource(
 	await response.body?.cancel()
 	const range = parseRangeResponse(response)
 	if (range === undefined || range[0] !== 0) {
-		throw new LearnError(
+		throw new InferError(
 			response.status === 200
 				? `The server at ${quoteFaultText(address)} ignores range requests; a byte source reads ranges.`
 				: `The server at ${quoteFaultText(address)} answered a one-byte range request with ${renderRangeResponse(response)}; a byte source needs 206 with a readable Content-Range, exposed to a cross-origin page.`,
@@ -1007,7 +1007,7 @@ export async function createSharedWeights(
 	const tokenizer = createTokenizer(header.metadata)
 	const count = computeTensorCount(architecture, true)
 	if (header.tensors.length < count) {
-		throw new LearnError(
+		throw new InferError(
 			`The base declares ${layers} layers in ${renderArchitectureKey(family, 'layers')}, which need at least ${count} tensors; its header holds ${header.tensors.length}.`,
 			{ code: 'FORMAT', context: { layers, needed: count, tensors: header.tensors.length } },
 		)
@@ -1022,7 +1022,7 @@ export async function createSharedWeights(
 			: computeSharedPoolLayout(architecture, limit, weights.length, slots)
 	const pages = Math.ceil((poolLayout?.length ?? regions) / MEMORY_PAGE)
 	if (weights === undefined || poolLayout === undefined || pages > KERNEL_PAGES) {
-		throw new LearnError(
+		throw new InferError(
 			`The shared weights for ${slots} slots at a limit of ${limit} need ${pages} memory pages; one WebAssembly memory holds ${KERNEL_PAGES}.`,
 			{ code: 'ARGUMENT', context: { slots, limit, pages } },
 		)
@@ -1069,7 +1069,7 @@ export async function createSharedBackbone(
 	const { slot, executor, signal, adapter, patch } = input
 	const strict = input.strict ?? false
 	if (!Number.isInteger(slot) || slot < 0 || slot >= shared.offsets.length) {
-		throw new LearnError(
+		throw new InferError(
 			`A shared backbone slot must be an integer from 0 to ${shared.offsets.length - 1}; it received ${String(slot)}.`,
 			{ code: 'ARGUMENT', context: { slot, slots: shared.offsets.length } },
 		)
@@ -1077,7 +1077,7 @@ export async function createSharedBackbone(
 	if (input.slots !== undefined) checkCount(input.slots, 'A backbone', 'slots')
 	if (adapter !== undefined) {
 		if (!isFiniteNumber(adapter.scale)) {
-			throw new LearnError(
+			throw new InferError(
 				`A backbone adapter needs a finite scale; it received ${renderNumber(adapter.scale)}.`,
 				{ code: 'ARGUMENT', context: { scale: adapter.scale } },
 			)

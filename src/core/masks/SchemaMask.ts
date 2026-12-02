@@ -10,7 +10,7 @@ import type {
 } from '../types.js'
 import { attempt, parseJSON } from '@orkestrel/contract'
 import { UTF8_ENCODER } from '../constants.js'
-import { LearnError } from '../errors.js'
+import { InferError } from '../errors.js'
 import { isMaskState, isPositiveInteger, isSchemaGrammar } from '../validators.js'
 
 /**
@@ -55,12 +55,12 @@ export class SchemaMask implements SchemaMaskInterface {
 	 */
 	constructor(options: SchemaMaskOptions) {
 		if (!isSchemaGrammar(options.grammar)) {
-			throw new LearnError('A schema mask requires a compiled SchemaGrammar.', {
+			throw new InferError('A schema mask requires a compiled SchemaGrammar.', {
 				code: 'ARGUMENT',
 			})
 		}
 		if (options.vocabulary !== undefined && !isPositiveInteger(options.vocabulary)) {
-			throw new LearnError(
+			throw new InferError(
 				`A schema mask requires a positive integer vocabulary size; it received ${String(options.vocabulary)}.`,
 				{ code: 'ARGUMENT', context: { vocabulary: options.vocabulary } },
 			)
@@ -105,7 +105,7 @@ export class SchemaMask implements SchemaMaskInterface {
 	 */
 	accepts(state: MaskState): boolean {
 		if (!isMaskState(state)) {
-			throw new LearnError('A schema mask requires a valid MaskState.', { code: 'ARGUMENT' })
+			throw new InferError('A schema mask requires a valid MaskState.', { code: 'ARGUMENT' })
 		}
 		return state.accepted
 	}
@@ -118,7 +118,7 @@ export class SchemaMask implements SchemaMaskInterface {
 	 */
 	mask(state: MaskState, logits: Float32Array): void {
 		if (!isMaskState(state)) {
-			throw new LearnError('A schema mask requires a valid MaskState.', { code: 'ARGUMENT' })
+			throw new InferError('A schema mask requires a valid MaskState.', { code: 'ARGUMENT' })
 		}
 		if (logits.length === 0) return
 		if (this.#vocabulary !== logits.length) {
@@ -157,11 +157,11 @@ export class SchemaMask implements SchemaMaskInterface {
 	 */
 	advance(state: MaskState, token: number): MaskState {
 		if (!isMaskState(state)) {
-			throw new LearnError('A schema mask requires a valid MaskState.', { code: 'ARGUMENT' })
+			throw new InferError('A schema mask requires a valid MaskState.', { code: 'ARGUMENT' })
 		}
 		if (this.#endsSet.has(token)) {
 			if (!state.accepted) {
-				throw new LearnError(
+				throw new InferError(
 					`Token ${token} is an end-of-generation token disallowed in non-accepting grammar state ${JSON.stringify(state.key)}.`,
 					{ code: 'ARGUMENT', context: { token, state: state.key } },
 				)
@@ -170,14 +170,14 @@ export class SchemaMask implements SchemaMaskInterface {
 		}
 		const bytes = this.#readTokenBytes(token)
 		if (bytes === undefined || bytes.length === 0) {
-			throw new LearnError(
+			throw new InferError(
 				`Token ${String(token)} carries no content bytes admitted in grammar state ${JSON.stringify(state.key)}.`,
 				{ code: 'ARGUMENT', context: { token, state: state.key } },
 			)
 		}
 		const next = this.#stepBytes(state.threads, bytes)
 		if (next.length === 0) {
-			throw new LearnError(
+			throw new InferError(
 				`Token ${token} is disallowed in grammar state ${JSON.stringify(state.key)}.`,
 				{ code: 'ARGUMENT', context: { token, state: state.key } },
 			)

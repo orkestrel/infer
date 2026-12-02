@@ -7,7 +7,7 @@ import type {
 	ChatTemplateOptions,
 	ChatTemplateRenderOptions,
 } from '../types.js'
-import { LearnError } from '../errors.js'
+import { InferError } from '../errors.js'
 import { buildChatMessages } from '../helpers.js'
 
 /**
@@ -16,12 +16,12 @@ import { buildChatMessages } from '../helpers.js'
  *
  * @remarks
  * The constructor reads its options once and compiles the source with `createTemplateTree`,
- * translating `TemplateError` `'FORMAT'` into `LearnError` `'FORMAT'` (preserving `feature`,
+ * translating `TemplateError` `'FORMAT'` into `InferError` `'FORMAT'` (preserving `feature`,
  * `line`, and `column`). It refuses options that are not an object, a `source` that is not a
  * string, and a `bosToken` or `eosToken` that is not a string, with the `ARGUMENT` code. A render
  * reads `messages`, `add_generation_prompt`, `bos_token`, and `eos_token`, plus `tools` and
  * `documents` (defaulting to `none` when omitted), and optional `enable_thinking` and
- * `add_vision_id`. It translates `TemplateError` `'EVALUATION'` and `'RAISE'` into `LearnError`
+ * `add_vision_id`. It translates `TemplateError` `'EVALUATION'` and `'RAISE'` into `InferError`
  * `'ARGUMENT'` (preserving `context.message` on `raise_exception` and `context.feature` on
  * runtime refusals).
  *
@@ -46,7 +46,7 @@ export class ChatTemplate implements ChatTemplateInterface {
 	constructor(options: ChatTemplateOptions) {
 		const given: unknown = options
 		if (!isObject(given)) {
-			throw new LearnError('A chat template takes an options object holding its source.', {
+			throw new InferError('A chat template takes an options object holding its source.', {
 				code: 'ARGUMENT',
 			})
 		}
@@ -58,7 +58,7 @@ export class ChatTemplate implements ChatTemplateInterface {
 			(bos !== undefined && typeof bos !== 'string') ||
 			(eos !== undefined && typeof eos !== 'string')
 		) {
-			throw new LearnError('A chat template takes its source, bosToken, and eosToken as strings.', {
+			throw new InferError('A chat template takes its source, bosToken, and eosToken as strings.', {
 				code: 'ARGUMENT',
 			})
 		}
@@ -91,7 +91,7 @@ export class ChatTemplate implements ChatTemplateInterface {
 	render(messages: readonly Message[], options?: ChatTemplateRenderOptions): string {
 		const given: unknown = options
 		if (given !== undefined && !isObject(given)) {
-			throw new LearnError('A chat template render takes an options object.', { code: 'ARGUMENT' })
+			throw new InferError('A chat template render takes an options object.', { code: 'ARGUMENT' })
 		}
 		const prompt: unknown =
 			given === undefined ? false : (Reflect.get(given, 'addGenerationPrompt') ?? false)
@@ -105,7 +105,7 @@ export class ChatTemplate implements ChatTemplateInterface {
 			(enableThinking !== undefined && typeof enableThinking !== 'boolean') ||
 			(addVisionId !== undefined && typeof addVisionId !== 'boolean')
 		) {
-			throw new LearnError(
+			throw new InferError(
 				'A chat template render takes addGenerationPrompt, enableThinking, and addVisionId as booleans.',
 				{ code: 'ARGUMENT' },
 			)
@@ -114,7 +114,7 @@ export class ChatTemplate implements ChatTemplateInterface {
 			documents !== undefined &&
 			(!isArray(documents) || !documents.every((item) => isRecord(item) || isMap(item)))
 		) {
-			throw new LearnError('A chat template render takes documents as an array of objects.', {
+			throw new InferError('A chat template render takes documents as an array of objects.', {
 				code: 'ARGUMENT',
 			})
 		}
@@ -138,13 +138,13 @@ export class ChatTemplate implements ChatTemplateInterface {
 	// Projects `@orkestrel/agent` tool definitions into Hugging Face's `{ type: 'function', function }` schema.
 	static #projectTools(tools: unknown): ReadonlyArray<Readonly<Record<string, unknown>>> {
 		if (!isArray(tools)) {
-			throw new LearnError('A chat template render takes tools as an array of tool definitions.', {
+			throw new InferError('A chat template render takes tools as an array of tool definitions.', {
 				code: 'ARGUMENT',
 			})
 		}
 		return tools.map((tool, index) => {
 			if (!isObject(tool)) {
-				throw new LearnError(`The tool at index ${index} is not an object.`, {
+				throw new InferError(`The tool at index ${index} is not an object.`, {
 					code: 'ARGUMENT',
 					context: { index },
 				})
@@ -157,7 +157,7 @@ export class ChatTemplate implements ChatTemplateInterface {
 				(description !== undefined && !isString(description)) ||
 				(parameters !== undefined && !isRecord(parameters))
 			) {
-				throw new LearnError(`The tool at index ${index} holds an invalid tool definition.`, {
+				throw new InferError(`The tool at index ${index} holds an invalid tool definition.`, {
 					code: 'ARGUMENT',
 					context: { index },
 				})
@@ -173,10 +173,10 @@ export class ChatTemplate implements ChatTemplateInterface {
 		})
 	}
 
-	// Translates `@orkestrel/template` errors into `LearnError` codes.
+	// Translates `@orkestrel/template` errors into `InferError` codes.
 	static #translate(error: unknown): unknown {
 		if (!isTemplateError(error)) return error
-		return new LearnError(error.message, {
+		return new InferError(error.message, {
 			code: error.code === 'FORMAT' ? 'FORMAT' : 'ARGUMENT',
 			...(error.context === undefined ? {} : { context: error.context }),
 			cause: error,

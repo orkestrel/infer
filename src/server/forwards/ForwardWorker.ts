@@ -4,10 +4,10 @@ import type { MessagePort } from 'node:worker_threads'
 import { isRecord } from '@orkestrel/contract'
 import {
 	Adapter,
-	isLearnError,
+	isInferError,
 	isPositiveInteger,
 	KernelForward,
-	LearnError,
+	InferError,
 	quoteFaultText,
 	Section,
 	ThreadExecutor,
@@ -28,7 +28,7 @@ import { isForwardRequest, isForwardSetup } from '../validators.js'
  * naming why it could not start, after destroying the executor. Every later message must be a
  * `ForwardRequest`, as `isForwardRequest` reads it. The worker runs each request's command on its
  * `KernelForward` and answers with a `ForwardValueReply`, its arrays in the transfer list, or with a
- * `ForwardFaultReply` carrying the learn error's code, message, and context, the `THREAD` code for a
+ * `ForwardFaultReply` carrying the infer error's code, message, and context, the `THREAD` code for a
  * thrown value of another kind, and the `ARGUMENT` code for a request outside the protocol whose id
  * it can read. It drops a message whose id it cannot read.
  *
@@ -126,7 +126,7 @@ export class ForwardWorker {
 		if (!isForwardRequest(message)) {
 			this.#refuse(
 				message,
-				new LearnError('The forward worker received a request outside its protocol.', {
+				new InferError('The forward worker received a request outside its protocol.', {
 					code: 'ARGUMENT',
 				}),
 			)
@@ -135,7 +135,7 @@ export class ForwardWorker {
 		if (started === undefined) {
 			this.#refuse(
 				message,
-				new LearnError('The forward worker never started, so it serves no request.', {
+				new InferError('The forward worker never started, so it serves no request.', {
 					code: 'THREAD',
 				}),
 			)
@@ -196,7 +196,7 @@ export class ForwardWorker {
 				if ('digest' in input) {
 					const active = this.#adapter
 					if (active === undefined || active.digest !== input.digest) {
-						throw new LearnError(
+						throw new InferError(
 							`The forward worker holds no active adapter matching digest ${quoteFaultText(input.digest)}.`,
 							{ code: 'BINDING', context: { digest: input.digest, active: active?.digest } },
 						)
@@ -239,20 +239,20 @@ export class ForwardWorker {
 	#check(id: number, stop: Int32Array<SharedArrayBuffer>): void {
 		this.#port.postMessage({ id, outcome: 'block' })
 		if (this.#destroyed) {
-			throw new LearnError('The forward worker has been destroyed.', { code: 'DESTROYED' })
+			throw new InferError('The forward worker has been destroyed.', { code: 'DESTROYED' })
 		}
 		if (Atomics.load(stop, 0) === id) {
-			throw new LearnError("The forward was stopped at its caller's check.", { code: 'ABORT' })
+			throw new InferError("The forward was stopped at its caller's check.", { code: 'ABORT' })
 		}
 	}
 
-	// Answers a request whose id can be read with a fault reply: the learn error's code, message, and
+	// Answers a request whose id can be read with a fault reply: the infer error's code, message, and
 	// context, or the THREAD code for another thrown value; a context that cannot cross a thread is
 	// left out.
 	#refuse(message: unknown, error: unknown): void {
 		const id = isRecord(message) ? message['id'] : undefined
 		if (!isPositiveInteger(id)) return
-		const fault: ForwardFault = isLearnError(error)
+		const fault: ForwardFault = isInferError(error)
 			? {
 					code: error.code,
 					message: error.message,

@@ -112,9 +112,9 @@ import {
 	importShards,
 	importTensors,
 	interleaveRotary,
-	isLearnError,
+	isInferError,
 	KERNEL_PAGES,
-	LearnError,
+	InferError,
 	listLlamaTensors,
 	LLAMA_BOOKKEEPING,
 	matchesPrintable,
@@ -314,7 +314,7 @@ import {
 	truncateSequence,
 	computeCompletionUsage,
 	GGUF_KEYS,
-	LEARN_PROVIDER_SAMPLER,
+	INFER_PROVIDER_SAMPLER,
 	buildRangeHeaders,
 	createHTTPSource,
 	HTTPSource,
@@ -921,7 +921,7 @@ describe('readPNGHeader', () => {
 		const error = captureError(() =>
 			readPNGHeader(Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 1, 3, 1, 0, 0, 2), 0, 13),
 		)
-		expect(isLearnError(error) ? error.message : '').toBe(
+		expect(isInferError(error) ? error.message : '').toBe(
 			"The PNG file's IHDR chunk is refused: its width is 0, not 1 to 16777216; its bit depth is 3, not 1, 2, 4, 8, or 16; its colour type is 1, not 0, 2, 3, 4, or 6; its depth 3 stands only for gray or palette, and its colour type is 1; its interlace method is 2, not 0 or 1.",
 		)
 		expect(captureError(() => readPNGHeader(header, 0, 12))).toMatchObject({
@@ -1077,7 +1077,7 @@ describe('decodePNG', () => {
 		const error = captureError(() =>
 			decodePNG(readPNGFixture(requireValue(files[`../../fixtures/png/${file}`]))),
 		)
-		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+		expect(isInferError(error) ? error.code : error).toBe('FORMAT')
 	})
 
 	it('decodes a 1 by 1 image whose stream inflates far past its need, reading nothing after it', () => {
@@ -1422,7 +1422,7 @@ describe('byte and range helpers', () => {
 	})
 
 	it('keeps a learn error, maps an aborted signal to ABORT, and wraps the rest as SOURCE', () => {
-		const owned = new LearnError('Owned.', { code: 'FORMAT' })
+		const owned = new InferError('Owned.', { code: 'FORMAT' })
 		expect(buildSourceError(owned, 'x')).toBe(owned)
 		const host = new Error('ENOENT')
 		expect(buildSourceError(host, 'Unreadable.')).toMatchObject({
@@ -1438,11 +1438,11 @@ describe('byte and range helpers', () => {
 	})
 
 	it('reports an aborted read as ABORT even when the host rejects with a learn error reason', () => {
-		const reason = new LearnError('caller reason', { code: 'FORMAT' })
+		const reason = new InferError('caller reason', { code: 'FORMAT' })
 		const aborted = buildSourceError(reason, 'x', AbortSignal.abort(reason))
 		expect(aborted).not.toBe(reason)
 		expect(aborted).toMatchObject({ code: 'ABORT', cause: reason })
-		const owned = new LearnError('Short read.', { code: 'SOURCE' })
+		const owned = new InferError('Short read.', { code: 'SOURCE' })
 		expect(buildSourceError(owned, 'x', new AbortController().signal)).toBe(owned)
 	})
 
@@ -1490,7 +1490,7 @@ describe('readGGUFHeader', () => {
 
 	it.each(GGUF_REFUSALS)('refuses %s with FORMAT', (_, bytes) => {
 		expect(() => readGGUFHeader(bytes)).toThrow(
-			expect.objectContaining({ name: 'LearnError', code: 'FORMAT' }),
+			expect.objectContaining({ name: 'InferError', code: 'FORMAT' }),
 		)
 	})
 
@@ -1499,12 +1499,12 @@ describe('readGGUFHeader', () => {
 		expect(() => readGGUFHeader(bytes.slice(0, 60), bytes.length)).toThrow(
 			expect.objectContaining({ code: 'FORMAT', context: expect.objectContaining({ end: 64 }) }),
 		)
-		expect(extractTruncation(new LearnError('x', { code: 'FORMAT', context: { end: 64 } }))).toBe(
+		expect(extractTruncation(new InferError('x', { code: 'FORMAT', context: { end: 64 } }))).toBe(
 			64,
 		)
-		expect(extractTruncation(new LearnError('x', { code: 'FORMAT' }))).toBeUndefined()
+		expect(extractTruncation(new InferError('x', { code: 'FORMAT' }))).toBeUndefined()
 		expect(
-			extractTruncation(new LearnError('x', { code: 'SOURCE', context: { end: 4 } })),
+			extractTruncation(new InferError('x', { code: 'SOURCE', context: { end: 4 } })),
 		).toBeUndefined()
 		expect(extractTruncation(new Error('x'))).toBeUndefined()
 		expect(() => checkBytes(new DataView(new ArrayBuffer(4)), 2, 4)).toThrow(
@@ -1682,7 +1682,7 @@ describe('widenTensor', () => {
 	})
 })
 
-describe('ggml type names and block geometry', () => {
+describe('helpers ggml type names and block geometry', () => {
 	it('names every ggml type by its identifier and no retired one', () => {
 		for (const [name, code] of Object.entries(GGML_TYPES)) expect(findGGMLType(code)).toBe(name)
 		for (const code of [4, 5, 31, 32, 33, 36, 37, 38, 44, 99, -1, 0.5]) {
@@ -1728,7 +1728,7 @@ describe('ggml type names and block geometry', () => {
 	})
 })
 
-describe('K1: the reader admits the block formats and refuses the rest by name', () => {
+describe('helpers block format admissions', () => {
 	it.each(QUANT_FORMATS)('reads a %s tensor of whole blocks', (format) => {
 		const code = GGUF_FORMATS[format]
 		const header = readGGUFHeader(
@@ -1758,15 +1758,15 @@ describe('K1: the reader admits the block formats and refuses the rest by name',
 				code: 'FORMAT',
 				context: { name: 'blk.0.attn_q.weight', format: code },
 			})
-			expect(isLearnError(error) && error.message).toContain(`${name} (${code})`)
-			expect(isLearnError(error) && error.message).toContain('Q4_K (12)')
+			expect(isInferError(error) && error.message).toContain(`${name} (${code})`)
+			expect(isInferError(error) && error.message).toContain('Q4_K (12)')
 		}
 	})
 
 	it('refuses an identifier no ggml type holds, naming the number alone', () => {
 		const error = captureHeaderRefusal(99, [32], 64)
 		expect(error).toMatchObject({ code: 'FORMAT', context: { format: 99 } })
-		expect(isLearnError(error) && error.message).toContain('format 99')
+		expect(isInferError(error) && error.message).toContain('format 99')
 	})
 
 	it('refuses a partial block, a partial block in each row, and a truncated tensor', () => {
@@ -1865,7 +1865,7 @@ describe('K1: the reader admits the block formats and refuses the rest by name',
 	})
 })
 
-describe("K2: each block format decodes to its dequantizer's values", () => {
+describe('helpers block format dequantizers', () => {
 	it.each([
 		['Q5_0', decodeQ50],
 		['Q8_0', decodeQ80],
@@ -2056,7 +2056,7 @@ describe("K2: each block format decodes to its dequantizer's values", () => {
 	})
 })
 
-describe('a compressed base reads as its F32 twin, F16 matrices widened and the others resident', () => {
+describe('helpers compressed base reading', () => {
 	const { compressed, twin } = buildCompressedBase()
 
 	it('holds every admitted format, with every innermost extent a multiple of 256', () => {
@@ -2256,7 +2256,7 @@ describe('findTensorOverlap', () => {
 	})
 })
 
-describe('metadata readers', () => {
+describe('helpers metadata readers', () => {
 	const metadata = new Map<string, GGUFValue>([
 		['i', { encoding: 'uint16', value: 7 }],
 		['b', { encoding: 'uint64', value: 9n }],
@@ -2563,7 +2563,7 @@ describe('readArchitecture', () => {
 	})
 })
 
-describe('decoder mixers and tensors', () => {
+describe('helpers decoder mixers and tensors', () => {
 	it('derives the mixer of each block from the interval, and counts the delta blocks the same way', () => {
 		expect(computeMixers(SMOLLM_ARCHITECTURE)).toStrictEqual(
 			Array.from({ length: 30 }, () => 'attention'),
@@ -2632,7 +2632,7 @@ describe('decoder mixers and tensors', () => {
 	})
 })
 
-describe('head records', () => {
+describe('helpers head records', () => {
 	it('round-trips a record through a built and read head file', () => {
 		const bytes = buildGGUF(headRecordToMetadata(HEAD_RECORD_FIXTURE), [], new Uint8Array(0))
 		expect(readHeadRecord(readGGUFHeader(bytes).metadata)).toEqual(HEAD_RECORD_FIXTURE)
@@ -2729,7 +2729,7 @@ describe('head records', () => {
 	})
 })
 
-describe('safetensors', () => {
+describe('helpers safetensors', () => {
 	it('reads entries with GGUF-ordered extents and data-section offsets', () => {
 		const bytes = buildSafetensors([
 			{ name: 'a', dtype: 'BF16', shape: [2, 3], bytes: new Uint8Array(12) },
@@ -3363,7 +3363,7 @@ describe('importBase', () => {
 					buildConfigJSON({ num_hidden_layers: layers }),
 				),
 			)
-			expect(error).toBeInstanceOf(LearnError)
+			expect(error).toBeInstanceOf(InferError)
 			expect(error).toMatchObject({
 				code: 'FORMAT',
 				context: {
@@ -3387,7 +3387,7 @@ describe('importBase', () => {
 				buildConfigJSON({ intermediate_size: 45_000_000 }),
 			),
 		)
-		expect(error).toBeInstanceOf(LearnError)
+		expect(error).toBeInstanceOf(InferError)
 		expect(error).toMatchObject({
 			code: 'FORMAT',
 			context: { subject: 'config.json' },
@@ -3396,7 +3396,7 @@ describe('importBase', () => {
 	})
 })
 
-describe('checkpoint readers', () => {
+describe('helpers checkpoint readers', () => {
 	it('reads one file into tensors that view its data', () => {
 		const entries = buildFixtureEntries('F16')
 		const weights = buildSafetensors(entries)
@@ -3512,7 +3512,7 @@ describe('checkpoint readers', () => {
 		] as const
 		for (const [label, index, supplied, code, context] of cases) {
 			const error = captureError(() => readShards(index, supplied))
-			expect([label, isLearnError(error)]).toStrictEqual([label, true])
+			expect([label, isInferError(error)]).toStrictEqual([label, true])
 			expect([label, error]).toMatchObject([label, { code, context }])
 			for (const value of Object.values(context).flat()) {
 				expect([label, error]).toMatchObject([
@@ -3619,7 +3619,7 @@ describe('matchesElements', () => {
 	})
 })
 
-describe('checkpoint interop', () => {
+describe('helpers checkpoint interop', () => {
 	const tokenizer = buildTokenizerJSON()
 	const formats = ['F32', 'F16', 'BF16'] as const
 
@@ -3901,7 +3901,7 @@ describe('collectEndTokens', () => {
 	})
 })
 
-describe('LEB128 and float encoders', () => {
+describe('helpers LEB128 and float encoders', () => {
 	it('encodes unsigned integers low group first', () => {
 		expect(encodeUnsigned(0)).toStrictEqual([0])
 		expect(encodeUnsigned(127)).toStrictEqual([127])
@@ -3937,7 +3937,7 @@ describe('LEB128 and float encoders', () => {
 	})
 })
 
-describe('instruction emitters', () => {
+describe('helpers instruction emitters', () => {
 	it('emits locals, constants, offsets, and floats', () => {
 		expect(emitGet(3)).toStrictEqual([0x20, 3])
 		expect(emitSet(3)).toStrictEqual([0x21, 3])
@@ -4057,7 +4057,7 @@ describe('computeTopK', () => {
 	it('refuses a count that is not a positive integer with ARGUMENT', () => {
 		for (const count of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
 			const refusal = captureError(() => computeTopK(Float32Array.from([1, 2]), count))
-			expect(isLearnError(refusal) && refusal.code).toBe('ARGUMENT')
+			expect(isInferError(refusal) && refusal.code).toBe('ARGUMENT')
 		}
 	})
 })
@@ -4297,12 +4297,12 @@ describe('checkFaults', () => {
 			),
 		)
 		expect(renders.calls).toStrictEqual([['its prompt holds 0 tokens; the memory is short']])
-		expect(isLearnError(refusal)).toBe(true)
+		expect(isInferError(refusal)).toBe(true)
 		expect(refusal).toMatchObject({
 			code: 'ARGUMENT',
 			message: 'A run refuses its input: its prompt holds 0 tokens; the memory is short.',
 		})
-		const context = isLearnError(refusal) ? refusal.context : undefined
+		const context = isInferError(refusal) ? refusal.context : undefined
 		expect(context).toStrictEqual({ tokens: 0, bytes: 4, needed: 8 })
 		expect(Object.keys(context ?? {})).toStrictEqual(['tokens', 'bytes', 'needed'])
 	})
@@ -4334,7 +4334,7 @@ describe('buildLimitFault', () => {
 		expect(buildLimitFault(Number.NaN)[2]).toBe('its limit is NaN, not a positive integer')
 	})
 
-	it('words the limit refusal of a generation and of a learn provider alike', () => {
+	it('words the limit refusal of a generation and of an infer provider alike', () => {
 		expect(
 			captureError(() => checkGeneration([1], { limit: 0 }, TINY_ARCHITECTURE, 128)),
 		).toMatchObject({
@@ -4344,7 +4344,7 @@ describe('buildLimitFault', () => {
 		})
 		expect(captureError(() => checkProviderOptions({ limit: 0 }))).toMatchObject({
 			code: 'ARGUMENT',
-			message: 'A learn provider refuses its options: its limit is 0, not a positive integer.',
+			message: 'An infer provider refuses its options: its limit is 0, not a positive integer.',
 			context: { limit: 0 },
 		})
 	})
@@ -4360,8 +4360,8 @@ describe('checkSamplerOptions', () => {
 		'refuses %s with ARGUMENT, holding every faulty option in its context',
 		(_name, options, keys) => {
 			const refusal = captureError(() => invokeUnchecked(undefined, checkSamplerOptions, [options]))
-			expect(isLearnError(refusal) && refusal.code).toBe('ARGUMENT')
-			expect(isLearnError(refusal) && refusal.context).toStrictEqual(
+			expect(isInferError(refusal) && refusal.code).toBe('ARGUMENT')
+			expect(isInferError(refusal) && refusal.context).toStrictEqual(
 				Object.fromEntries(keys.map((key) => [key, options[key]])),
 			)
 		},
@@ -4373,13 +4373,13 @@ describe('checkSamplerOptions', () => {
 				{ temperature: '0.8', topK: 0, seed: 2 ** 32 },
 			]),
 		)
-		expect(isLearnError(refusal) && refusal.message).toBe(
+		expect(isInferError(refusal) && refusal.message).toBe(
 			'A sampler refuses its options: temperature is of type string, not a finite number of at least 0; topK is 0, not a positive integer; seed is 4294967296, not an integer from 0 to 4294967295.',
 		)
 	})
 })
 
-describe('memory layout', () => {
+describe('helpers memory layout', () => {
 	it('lays out SmolLM2-135M at its known parameter count', () => {
 		expect(computeProjection(SMOLLM_ARCHITECTURE)).toBe(960)
 		expect(computeProjectedWidth(SMOLLM_ARCHITECTURE)).toBe(960)
@@ -4462,7 +4462,7 @@ describe('checkCount', () => {
 			})
 		}
 		const refusal = captureError(() => checkCount(0, 'A thread host', 'size'))
-		expect(isLearnError(refusal) && [refusal.message, refusal.context]).toStrictEqual([
+		expect(isInferError(refusal) && [refusal.message, refusal.context]).toStrictEqual([
 			'A thread host needs a positive integer size; 0 is not one.',
 			{ size: 0 },
 		])
@@ -4535,7 +4535,7 @@ describe('multiplyBF16Rows', () => {
 	})
 })
 
-describe('block kernel emission', () => {
+describe('helpers block kernel emission', () => {
 	it('emits constants, vectors, and memory accesses with their immediates', () => {
 		expect(emitFloat(1)).toStrictEqual([0x43, 0, 0, 0x80, 0x3f])
 		expect(emitWords(0x0f0f0f0f).slice(-2)).toStrictEqual([0xfd, 0x11])
@@ -4575,7 +4575,7 @@ describe('block kernel emission', () => {
 	})
 })
 
-describe('block kernel references', () => {
+describe('helpers block kernel references', () => {
 	it('counts the bytes of an activation row for each weight format', () => {
 		expect(computeActivationBytes('F32', 8)).toBe(32)
 		expect(computeActivationBytes('BF16', 8)).toBe(32)
@@ -4760,7 +4760,7 @@ describe('checkContext', () => {
 
 	it('refuses counts that are not positive integers, naming each', () => {
 		const error = captureError(() => checkContext({ ...context, limit: 0 }))
-		expect(error).toBeInstanceOf(LearnError)
+		expect(error).toBeInstanceOf(InferError)
 		expect(error).toMatchObject({ code: 'ARGUMENT', message: expect.stringContaining('limit') })
 		expect(captureError(() => checkContext({ ...context, limit: 1.5 }))).toMatchObject({
 			code: 'ARGUMENT',
@@ -4957,7 +4957,7 @@ describe('checkBackboneOptions', () => {
 			code: 'ARGUMENT',
 			context: { digest: 'abc', tied: 1, bytes: MEMORY_PAGE, needed, shared: true },
 		})
-		expect(isLearnError(error) && error.message.split('; ')).toHaveLength(4)
+		expect(isInferError(error) && error.message.split('; ')).toHaveLength(4)
 		expect(
 			captureError(() =>
 				checkBackboneOptions({ ...options, context: { ...short, limit: 0 }, digest: 'abc' }),
@@ -4995,7 +4995,7 @@ describe('checkDestroyed', () => {
 	it('refuses a destroyed entity with DESTROYED, naming it, and passes a live one', () => {
 		expect(checkDestroyed(false, 'The executor')).toBeUndefined()
 		const refusal = captureError(() => checkDestroyed(true, 'The thread host'))
-		expect(isLearnError(refusal)).toBe(true)
+		expect(isInferError(refusal)).toBe(true)
 		expect(refusal).toMatchObject({
 			code: 'DESTROYED',
 			message: 'The thread host has been destroyed.',
@@ -5365,7 +5365,7 @@ describe('thread helpers', () => {
 
 	it('wraps a start failure by whether the caller aborted', () => {
 		const cause = new Error('exit 1')
-		const known = new LearnError('Worker failed.', { code: 'THREAD' })
+		const known = new InferError('Worker failed.', { code: 'THREAD' })
 		expect(wrapThreadError(known, undefined)).toBe(known)
 		expect(wrapThreadError(cause, undefined)).toMatchObject({ code: 'THREAD', cause })
 		const reason = new Error('stop')
@@ -5387,16 +5387,16 @@ describe('thread helpers', () => {
 			code: 'ABORT',
 			cause: reason,
 		})
-		const known = new LearnError('Worker failed.', { code: 'THREAD' })
+		const known = new InferError('Worker failed.', { code: 'THREAD' })
 		expect(wrapThreadError(known, undefined, 250)).toBe(known)
 	})
 
 	it('reports an aborted start as ABORT with the reason as its cause, even when that reason is a learn error', () => {
-		const reason = new LearnError('caller reason', { code: 'FORMAT' })
+		const reason = new InferError('caller reason', { code: 'FORMAT' })
 		const aborted = wrapThreadError(reason, AbortSignal.abort(reason))
 		expect(aborted).not.toBe(reason)
 		expect(aborted).toMatchObject({ code: 'ABORT', cause: reason })
-		const failed = new LearnError('Worker failed.', { code: 'THREAD' })
+		const failed = new InferError('Worker failed.', { code: 'THREAD' })
 		expect(wrapThreadError(failed, AbortSignal.abort(reason), 250)).toMatchObject({
 			code: 'ABORT',
 			cause: reason,
@@ -5443,7 +5443,7 @@ describe('thread helpers', () => {
 		}
 		const refusal = captureError(() => checkThreadFault(status))
 		expect(refusal).toMatchObject({ code: 'THREAD' })
-		expect(isLearnError(refusal) && refusal.context).toStrictEqual({ worker: 0 })
+		expect(isInferError(refusal) && refusal.context).toStrictEqual({ worker: 0 })
 		expect(String(refusal)).toContain(
 			'Worker thread 0 failed after it started; destroy the host and start another.',
 		)
@@ -5466,7 +5466,7 @@ describe('thread helpers', () => {
 			record(status.buffer, control.buffer, 5, { error: new Error('a later failure') })
 			const refusal = captureError(() => checkThreadFault(status))
 			expect(refusal).toMatchObject({ code: 'THREAD' })
-			expect(isLearnError(refusal) && refusal.context).toStrictEqual(context)
+			expect(isInferError(refusal) && refusal.context).toStrictEqual(context)
 			expect(Array.from(control)).toStrictEqual([0, 0])
 		},
 	)
@@ -5477,14 +5477,14 @@ describe('thread helpers', () => {
 		const exact = createThreadStatus()
 		record(exact.buffer, control, 0, { error: 'x'.repeat(THREAD_FAULT_LIMIT) })
 		const kept = captureError(() => checkThreadFault(exact))
-		expect(isLearnError(kept) && kept.context).toStrictEqual({
+		expect(isInferError(kept) && kept.context).toStrictEqual({
 			worker: 0,
 			message: 'x'.repeat(THREAD_FAULT_LIMIT),
 		})
 		const long = createThreadStatus()
 		record(long.buffer, control, 0, { error: new RangeError('y'.repeat(THREAD_FAULT_LIMIT * 3)) })
 		const cut = captureError(() => checkThreadFault(long))
-		const message = isLearnError(cut) ? cut.context?.['message'] : undefined
+		const message = isInferError(cut) ? cut.context?.['message'] : undefined
 		expect(typeof message === 'string' && message.length).toBe(THREAD_FAULT_LIMIT)
 		expect(typeof message === 'string' && message.endsWith('y…')).toBe(true)
 		expect(String(cut)).toContain('raising "RangeError: yyy')
@@ -5500,7 +5500,7 @@ describe('thread helpers', () => {
 		Atomics.store(status, THREAD_STATUS_SLOTS.watch, 3)
 		record(status.buffer, control.buffer, 1)
 		expect(Atomics.load(control, 2)).toBe(~9)
-		expect(isLearnError(captureError(() => checkThreadFault(status)))).toBe(true)
+		expect(isInferError(captureError(() => checkThreadFault(status)))).toBe(true)
 		// A slot that has moved off the watched value is left as it is.
 		const moved = createThreadStatus()
 		Atomics.store(control, 2, 4)
@@ -5513,7 +5513,7 @@ describe('thread helpers', () => {
 	it('passes an isolated page and refuses one that is not with HOST and the reading', () => {
 		expect(() => checkIsolation(true)).not.toThrow()
 		const refusal = captureError(() => checkIsolation(false))
-		expect(isLearnError(refusal)).toBe(true)
+		expect(isInferError(refusal)).toBe(true)
 		expect(refusal).toMatchObject({ code: 'HOST', context: { isolated: false } })
 		expect(String(refusal)).toContain(
 			'serve the document with Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp',
@@ -5573,7 +5573,7 @@ describe('thread helpers', () => {
 		expect(reads.count).toBe(0)
 		for (const value of createHostileValues()) {
 			const refusal = captureError(() => checkThreadProgram(value))
-			expect(refusal === undefined || isLearnError(refusal)).toBe(true)
+			expect(refusal === undefined || isInferError(refusal)).toBe(true)
 		}
 	})
 })
@@ -5667,7 +5667,7 @@ describe('raceThreadStart', () => {
 	})
 
 	it('passes a learn error through, and awaits an asynchronous stop before it rejects', async () => {
-		const failure = new LearnError('Worker thread 0 failed to start: LinkError', {
+		const failure = new InferError('Worker thread 0 failed to start: LinkError', {
 			code: 'THREAD',
 			context: { worker: 0 },
 		})
@@ -5675,7 +5675,8 @@ describe('raceThreadStart', () => {
 		const settled = raceThreadStart(
 			() => Promise.reject(failure),
 			async () => {
-				await waitForDelay(20)
+				await yieldTurn()
+				await yieldTurn()
 				steps.handler('stopped')
 			},
 			createThreadDeadline(60_000, undefined),
@@ -7067,7 +7068,7 @@ describe('buildChatMessages', () => {
 
 describe('resolveProviderSampler', () => {
 	it("defaults each key to Ollama's temperature 0.8, top-k 40, and top-p 0.9 on its own, and leaves an absent seed absent", () => {
-		expect(LEARN_PROVIDER_SAMPLER).toStrictEqual({ temperature: 0.8, topK: 40, topP: 0.9 })
+		expect(INFER_PROVIDER_SAMPLER).toStrictEqual({ temperature: 0.8, topK: 40, topP: 0.9 })
 		expect(resolveProviderSampler()).toStrictEqual({ temperature: 0.8, topK: 40, topP: 0.9 })
 		expect(resolveProviderSampler({})).toStrictEqual({ temperature: 0.8, topK: 40, topP: 0.9 })
 		expect(resolveProviderSampler({ seed: 7 })).toStrictEqual({
@@ -7123,7 +7124,7 @@ describe('checkProviderOptions', () => {
 	it('refuses invalid provider option values and mutually exclusive shift plus drafter with ARGUMENT', () => {
 		for (const limit of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
 			const error = captureError(() => checkProviderOptions({ limit }))
-			expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
+			expect(isInferError(error) && [error.code, error.context]).toStrictEqual([
 				'ARGUMENT',
 				{ limit },
 			])
@@ -7131,15 +7132,15 @@ describe('checkProviderOptions', () => {
 		const stops = captureError(() =>
 			checkProviderOptions({ stop: ['', 'User:', String.fromCodePoint(0xd800)] }),
 		)
-		expect(isLearnError(stops) && [stops.code, stops.context]).toStrictEqual([
+		expect(isInferError(stops) && [stops.code, stops.context]).toStrictEqual([
 			'ARGUMENT',
 			{ stop: [0, 2] },
 		])
 		const both = captureError(() => checkProviderOptions({ limit: 0, stop: [''] }))
-		expect(isLearnError(both) && [both.code, both.context, both.message]).toStrictEqual([
+		expect(isInferError(both) && [both.code, both.context, both.message]).toStrictEqual([
 			'ARGUMENT',
 			{ limit: 0, stop: [0] },
-			'A learn provider refuses its options: its limit is 0, not a positive integer; its stop strings 0, "", are not strings of at least one character in well-formed UTF-16.',
+			'An infer provider refuses its options: its limit is 0, not a positive integer; its stop strings 0, "", are not strings of at least one character in well-formed UTF-16.',
 		])
 		expect(captureError(() => checkProviderOptions({ model: '' }))).toMatchObject({
 			code: 'ARGUMENT',
@@ -7268,7 +7269,7 @@ describe('checkProviderRequest', () => {
 			const error = captureError(() =>
 				checkProviderRequest(request.messages, request.tools, request.options),
 			)
-			expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
+			expect(isInferError(error) && [error.code, error.context]).toStrictEqual([
 				'ARGUMENT',
 				context,
 			])
@@ -7289,8 +7290,8 @@ describe('checkProviderRequest', () => {
 				{ schema: { type: 'object' }, think: true },
 			),
 		)
-		expect(isLearnError(error) && error.message).toBe(
-			'A learn provider refuses its request: tools advertises "lookup_order", and learn calls no tool without a chat format; options.think is true alongside options.schema, and constrained decoding requires direct JSON output without a reasoning prefix; the messages "m\\"1" carry images, which learn reads only with an encoder beside a chat format. Send it without them.',
+		expect(isInferError(error) && error.message).toBe(
+			'An infer provider refuses its request: tools advertises "lookup_order", and infer calls no tool without a chat format; options.think is true alongside options.schema, and constrained decoding requires direct JSON output without a reasoning prefix; the messages "m\\"1" carry images, which infer reads only with an encoder beside a chat format. Send it without them.',
 		)
 		expect(() => checkProviderRequest(PROVIDER_MESSAGES)).not.toThrow()
 		expect(() =>
@@ -7323,7 +7324,7 @@ describe('checkProviderRequest', () => {
 				true,
 			),
 		)
-		expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
+		expect(isInferError(error) && [error.code, error.context]).toStrictEqual([
 			'ARGUMENT',
 			{ schema: true, think: true, images: ['m3'] },
 		])
@@ -7335,7 +7336,7 @@ describe('checkProviderRequest', () => {
 		const error = captureError(() =>
 			checkProviderRequest(images, undefined, undefined, false, true),
 		)
-		expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
+		expect(isInferError(error) && [error.code, error.context]).toStrictEqual([
 			'ARGUMENT',
 			{ images: ['m4'] },
 		])
@@ -7385,7 +7386,7 @@ describe('checkImageChatOptions', () => {
 		})
 		onTestFinished(() => plain.destroy())
 		const error = captureError(() => checkImageChatOptions({ backbone: plain, encoder }))
-		expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
+		expect(isInferError(error) && [error.code, error.context]).toStrictEqual([
 			'ARGUMENT',
 			{ format: false, sections: false, tokens: false },
 		])
@@ -7405,7 +7406,7 @@ describe('checkImageChatOptions', () => {
 		const error = captureError(() =>
 			checkImageChatOptions({ backbone, encoder: other, format: createQwen35Format() }),
 		)
-		expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
+		expect(isInferError(error) && [error.code, error.context]).toStrictEqual([
 			'ARGUMENT',
 			{ projection: 12, dimension: TINY_HYBRID_ARCHITECTURE.dimension },
 		])
@@ -7456,11 +7457,11 @@ describe('decodeImage', () => {
 	it('refuses bytes of neither signature with FORMAT, naming at most their first 8 bytes', () => {
 		const gif = captureError(() => decodeImage(Uint8Array.of(71, 73, 70, 56, 57, 97, 1, 0, 1)))
 		const empty = captureError(() => decodeImage(new Uint8Array(0)))
-		expect(isLearnError(gif) && [gif.code, gif.context]).toStrictEqual([
+		expect(isInferError(gif) && [gif.code, gif.context]).toStrictEqual([
 			'FORMAT',
 			{ signature: '4749463839610100' },
 		])
-		expect(isLearnError(empty) && [empty.code, empty.context]).toStrictEqual([
+		expect(isInferError(empty) && [empty.code, empty.context]).toStrictEqual([
 			'FORMAT',
 			{ signature: '' },
 		])
@@ -7646,7 +7647,7 @@ describe('buildImageSequence', () => {
 		const error = captureError(() =>
 			buildImageSequence(backbone.tokenizer, '[img-0] [img-10]', [one, one]),
 		)
-		expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
+		expect(isInferError(error) && [error.code, error.context]).toStrictEqual([
 			'ARGUMENT',
 			{ images: [1] },
 		])
@@ -7783,7 +7784,7 @@ describe('renderRangeResponse', () => {
 	})
 })
 
-describe('the delta block references', () => {
+describe('helpers delta block references', () => {
 	const architecture = TINY_HYBRID_ARCHITECTURE
 	const delta = requireValue(architecture.delta, 'the tiny hybrid delta blocks')
 	const channels = computeChannels(delta)
@@ -8042,7 +8043,7 @@ describe('readProjector', () => {
 			if (value === undefined) changed.delete(key)
 			else changed.set(key, value)
 			const fault = captureError(() => readProjector(changed))
-			return isLearnError(fault) ? fault.code : fault
+			return isInferError(fault) ? fault.code : fault
 		})
 		expect(codes).toStrictEqual(cases.map(() => 'FORMAT'))
 	})
@@ -8139,7 +8140,7 @@ describe('computeProjectorLayout', () => {
 		expect(
 			variants.map((variant) => {
 				const fault = captureError(() => computeProjectorLayout(projector, 8, variant))
-				return isLearnError(fault) ? fault.code : fault
+				return isInferError(fault) ? fault.code : fault
 			}),
 		).toStrictEqual(['FORMAT', 'FORMAT', 'FORMAT', 'FORMAT'])
 	})
@@ -8205,7 +8206,7 @@ describe('checkVisionContext', () => {
 			{ ...context, limit: 65_536 * pages },
 		].map((variant) => {
 			const fault = captureError(() => checkContext(variant))
-			return isLearnError(fault) ? fault.code : fault
+			return isInferError(fault) ? fault.code : fault
 		})
 		expect(faults).toStrictEqual(['ARGUMENT', 'ARGUMENT', 'ARGUMENT'])
 	})
@@ -8262,7 +8263,7 @@ describe('buildVisionAttendArguments', () => {
 			captureError(() => buildVisionAttendArguments(context, { patches: 4 }, 4)),
 			captureError(() => buildVisionAttendArguments(context, { patches: 4 }, -1)),
 		]
-		expect(refusals.map((fault) => (isLearnError(fault) ? fault.code : fault))).toStrictEqual([
+		expect(refusals.map((fault) => (isInferError(fault) ? fault.code : fault))).toStrictEqual([
 			'ARGUMENT',
 			'ARGUMENT',
 			'ARGUMENT',
@@ -9222,7 +9223,7 @@ describe('buildGoTool', () => {
 		const error = captureError(() =>
 			buildGoTool({ name: 'ping', parameters: { properties: { at: { description: 3 } } } }),
 		)
-		expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
+		expect(isInferError(error) && [error.code, error.context]).toStrictEqual([
 			'ARGUMENT',
 			{ path: 'ping.parameters.properties.at.description' },
 		])
@@ -9260,7 +9261,7 @@ describe('typeToolArgument', () => {
 
 	it('refuses NaN under the number type with FORMAT', () => {
 		const error = captureError(() => typeToolArgument('nan', ['number']))
-		expect(isLearnError(error) && error.code).toBe('FORMAT')
+		expect(isInferError(error) && error.code).toBe('FORMAT')
 	})
 })
 
@@ -9272,7 +9273,7 @@ describe('decodeGoXML', () => {
 	it('refuses an unknown entity and a character outside XML with FORMAT', () => {
 		for (const text of ['&nbsp;', 'a & b', String.fromCodePoint(0x01), '&#1;']) {
 			const error = captureError(() => decodeGoXML(text))
-			expect(isLearnError(error) && error.code).toBe('FORMAT')
+			expect(isInferError(error) && error.code).toBe('FORMAT')
 		}
 	})
 })
@@ -9310,7 +9311,7 @@ describe('readToolCall', () => {
 			'<function=x><parameter=a>1</function>',
 		].map((text) => {
 			const error = captureError(() => readToolCall(text, []))
-			return isLearnError(error) ? error.context?.reason : undefined
+			return isInferError(error) ? error.context?.reason : undefined
 		})
 		expect(reasons).toStrictEqual([
 			'EOF',
@@ -9484,7 +9485,7 @@ describe('seekJPEGMarker', () => {
 
 	it('refuses the end of the file with the FORMAT code', () => {
 		const error = captureError(() => seekJPEGMarker(Uint8Array.of(0, 0), 0))
-		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+		expect(isInferError(error) ? error.code : error).toBe('FORMAT')
 	})
 })
 
@@ -9543,13 +9544,13 @@ describe('buildJPEGHuffman', () => {
 
 	it('refuses codes that overflow their length with the FORMAT code', () => {
 		const error = captureError(() => buildJPEGHuffman([3], Uint8Array.of(1, 2, 3)))
-		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+		expect(isInferError(error) ? error.code : error).toBe('FORMAT')
 	})
 
 	it('refuses more than 256 symbols with the FORMAT code', () => {
 		const counts = [0, 0, 0, 0, 0, 0, 0, 0, 257]
 		const error = captureError(() => buildJPEGHuffman(counts, new Uint8Array(257)))
-		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+		expect(isInferError(error) ? error.code : error).toBe('FORMAT')
 	})
 })
 
@@ -9692,7 +9693,7 @@ describe('decodeJPEGBlock', () => {
 		const error = captureError(() =>
 			decodeJPEGBlock(Uint8Array.of(0x3f), JPEG_BITS, dc, undefined, 10_000, quantizer),
 		)
-		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+		expect(isInferError(error) ? error.code : error).toBe('FORMAT')
 	})
 })
 
@@ -9725,7 +9726,7 @@ describe('decodeJPEGDC', () => {
 		const error = captureError(() =>
 			decodeJPEGDC(Uint8Array.of(0), JPEG_BITS, new Int16Array(64), undefined, 0, scan),
 		)
-		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+		expect(isInferError(error) ? error.code : error).toBe('FORMAT')
 	})
 })
 
@@ -9780,7 +9781,7 @@ describe('decodeJPEGAC', () => {
 		const error = captureError(() =>
 			decodeJPEGAC(Uint8Array.of(0), JPEG_BITS, new Int16Array(64), undefined, 0, scan),
 		)
-		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+		expect(isInferError(error) ? error.code : error).toBe('FORMAT')
 	})
 })
 
@@ -9811,7 +9812,7 @@ describe('refineJPEGAC', () => {
 		const error = captureError(() =>
 			refineJPEGAC(Uint8Array.of(0), JPEG_BITS, new Int16Array(64), table, 0, scan),
 		)
-		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+		expect(isInferError(error) ? error.code : error).toBe('FORMAT')
 	})
 })
 
@@ -10270,7 +10271,7 @@ describe('readJPEGQuantizers', () => {
 		['a length its tables do not fill', Uint8Array.of(0, 68, 0, ...new Array<number>(65).fill(1))],
 	])('refuses %s with the FORMAT code', (_, bytes) => {
 		const error = captureError(() => readJPEGQuantizers(bytes, 0, JPEG_TABLES))
-		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+		expect(isInferError(error) ? error.code : error).toBe('FORMAT')
 	})
 })
 
@@ -10288,7 +10289,7 @@ describe('readHuffmanTables', () => {
 	it('refuses a class past 1 with the FORMAT code', () => {
 		const bytes = Uint8Array.of(0, 21, 0x20, 0, 2, ...new Array<number>(14).fill(0), 3, 4)
 		const error = captureError(() => readHuffmanTables(bytes, 0, JPEG_TABLES))
-		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+		expect(isInferError(error) ? error.code : error).toBe('FORMAT')
 	})
 })
 
@@ -10317,7 +10318,7 @@ describe('readJPEGApplication', () => {
 
 	it('refuses a length under 2 with the FORMAT code', () => {
 		const error = captureError(() => readJPEGApplication(Uint8Array.of(0, 1), 0, 0xe1, JPEG_TABLES))
-		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+		expect(isInferError(error) ? error.code : error).toBe('FORMAT')
 	})
 })
 
@@ -10339,7 +10340,7 @@ describe('readJPEGTables', () => {
 			readJPEGTables(Uint8Array.of(0, 4, 0, 5), 0, marker, JPEG_TABLES),
 		)
 		expect(
-			isLearnError(error) ? [error.code, error.message.includes(phrase)] : error,
+			isInferError(error) ? [error.code, error.message.includes(phrase)] : error,
 		).toStrictEqual(['FORMAT', true])
 	})
 
@@ -10347,7 +10348,7 @@ describe('readJPEGTables', () => {
 		const error = captureError(() =>
 			readJPEGTables(Uint8Array.of(0, 5, 0, 5, 0), 0, 0xdd, JPEG_TABLES),
 		)
-		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+		expect(isInferError(error) ? error.code : error).toBe('FORMAT')
 	})
 })
 
@@ -10390,7 +10391,7 @@ describe('readJPEGFrame', () => {
 		const error = captureError(() => readJPEGFrame(four, 0, false))
 		expect([
 			readJPEGFrame(three, 0, false)[0].width,
-			isLearnError(error) ? [error.code, error.message.includes('32-bit limits')] : error,
+			isInferError(error) ? [error.code, error.message.includes('32-bit limits')] : error,
 		]).toStrictEqual([65_535, ['FORMAT', true]])
 	})
 
@@ -10412,7 +10413,7 @@ describe('readJPEGFrame', () => {
 	])('refuses a frame naming %s with the FORMAT code', (phrase, bytes) => {
 		const error = captureError(() => readJPEGFrame(bytes, 0, false))
 		expect(
-			isLearnError(error) ? [error.code, error.message.includes(phrase)] : error,
+			isInferError(error) ? [error.code, error.message.includes(phrase)] : error,
 		).toStrictEqual(['FORMAT', true])
 	})
 })
@@ -10461,7 +10462,7 @@ describe('readJPEGScan', () => {
 		],
 	])('refuses %s with the FORMAT code', (_, progressive, bytes) => {
 		const error = captureError(() => readJPEGScan(bytes, 0, { ...JPEG_FRAME, progressive }))
-		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+		expect(isInferError(error) ? error.code : error).toBe('FORMAT')
 	})
 
 	it.each(jpegManifest.files)(
@@ -10524,7 +10525,7 @@ describe('readJPEGHeader', () => {
 		['an end before the frame', Uint8Array.of(0xff, 0xd8, 0xff, 0xfe, 0, 2)],
 	])('refuses a file with %s with the FORMAT code', (_, bytes) => {
 		const error = captureError(() => readJPEGHeader(bytes))
-		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+		expect(isInferError(error) ? error.code : error).toBe('FORMAT')
 	})
 })
 
@@ -10540,7 +10541,7 @@ describe('decodeJPEGScans', () => {
 		const cut = bytes.subarray(0, bytes.length - 2)
 		const [frame, tables, offset] = readJPEGHeader(cut)
 		const error = captureError(() => decodeJPEGScans(cut, frame, tables, offset))
-		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+		expect(isInferError(error) ? error.code : error).toBe('FORMAT')
 	})
 })
 
@@ -10628,7 +10629,7 @@ describe('decodeJPEG', () => {
 			decodeJPEG(readPNGFixture(requireValue(files[`../../fixtures/jpeg/${file}`]))),
 		)
 		expect(
-			isLearnError(error) ? [error.code, error.message.includes(phrase)] : error,
+			isInferError(error) ? [error.code, error.message.includes(phrase)] : error,
 		).toStrictEqual(['FORMAT', true])
 	})
 
@@ -10638,12 +10639,12 @@ describe('decodeJPEG', () => {
 		const changed = Uint8Array.from(bytes, (value, index) => (index === at + 5 ? 3 : value))
 		expect(decodeJPEG(bytes).width).toBe(33)
 		const error = captureError(() => decodeJPEG(changed))
-		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+		expect(isInferError(error) ? error.code : error).toBe('FORMAT')
 	})
 
 	it('refuses a file with no start-of-image marker with the FORMAT code', () => {
 		const error = captureError(() => decodeJPEG(Uint8Array.of(0x89, 0x50, 0x4e, 0x47)))
-		expect(isLearnError(error) ? error.code : error).toBe('FORMAT')
+		expect(isInferError(error) ? error.code : error).toBe('FORMAT')
 	})
 })
 

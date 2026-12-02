@@ -8,7 +8,7 @@ import type {
 	MatrixLayout,
 	MemoryLayout,
 } from '../types.js'
-import { LearnError } from '../errors.js'
+import { InferError } from '../errors.js'
 import {
 	buildRunCommands,
 	checkCount,
@@ -98,7 +98,7 @@ export class Drafter implements DrafterInterface {
 		checkCount(count, 'A drafter', 'count')
 		const bytes = context.memory.buffer.byteLength
 		if (bytes < weights.length) {
-			throw new LearnError(
+			throw new InferError(
 				`A drafter refuses its weights: the memory holds ${bytes} bytes, fewer than the ${weights.length} its layout places.`,
 				{ code: 'ARGUMENT', context: { bytes, needed: weights.length } },
 			)
@@ -177,7 +177,7 @@ export class Drafter implements DrafterInterface {
 			states.length === tokens.length - 1 &&
 			narrow < 0
 		if (fits) return
-		throw new LearnError(
+		throw new InferError(
 			`A draft reads 1 to ${limit - this.#count + 1} tokens of the ${vocabulary}-token vocabulary and one ${dimension}-wide state for each but the last; it was given ${tokens.length} tokens${index < 0 ? '' : `, token ${index} outside the vocabulary`}, and ${states.length} states${narrow < 0 ? '' : `, state ${narrow} ${states[narrow]?.length ?? 0} wide`}.`,
 			{
 				code: 'ARGUMENT',

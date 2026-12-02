@@ -24,7 +24,7 @@ import {
 	isParameterState,
 	isSectionOptions,
 	isStepReading,
-	LearnError,
+	InferError,
 	resolveThreadTimeout,
 } from '@src/core'
 import { once } from 'node:events'
@@ -54,7 +54,7 @@ export class ThreadBackward implements BackwardInterface {
 	readonly #timeout: number
 	readonly #calls = new Map<number, BackwardCall>()
 	#count = 0
-	#failure: LearnError | undefined
+	#failure: InferError | undefined
 	#destroyed = false
 
 	/**
@@ -70,7 +70,7 @@ export class ThreadBackward implements BackwardInterface {
 		worker.on('message', (message: unknown) => this.#receive(message))
 		worker.on('error', (error: Error) =>
 			this.#fail(
-				new LearnError(`The backward worker raised ${error.name}: ${error.message}`, {
+				new InferError(`The backward worker raised ${error.name}: ${error.message}`, {
 					code: 'THREAD',
 					context: { name: error.name, message: error.message },
 					cause: error,
@@ -79,7 +79,7 @@ export class ThreadBackward implements BackwardInterface {
 		)
 		worker.on('exit', (code: number) =>
 			this.#fail(
-				new LearnError(`The backward worker exited with code ${code}.`, {
+				new InferError(`The backward worker exited with code ${code}.`, {
 					code: 'THREAD',
 					context: { exit: code },
 				}),
@@ -177,7 +177,7 @@ export class ThreadBackward implements BackwardInterface {
 			deadline.clear()
 			scope.abort()
 			await this.#worker.terminate()
-			const failure = new LearnError('The thread backward has been destroyed.', {
+			const failure = new InferError('The thread backward has been destroyed.', {
 				code: 'DESTROYED',
 			})
 			for (const call of this.#calls.values()) call.reply.reject(failure)
@@ -214,17 +214,17 @@ export class ThreadBackward implements BackwardInterface {
 		try {
 			const reply = await call.reply.promise
 			if (signal?.aborted === true) {
-				throw new LearnError(`The backward ${command} was aborted by its signal.`, {
+				throw new InferError(`The backward ${command} was aborted by its signal.`, {
 					code: 'ABORT',
 					cause: signal.reason,
 				})
 			}
 			if (reply.outcome === 'fault') {
 				const { code, message, context } = reply.fault
-				throw new LearnError(message, { code, ...(context === undefined ? {} : { context }) })
+				throw new InferError(message, { code, ...(context === undefined ? {} : { context }) })
 			}
 			if (guard(reply.value)) return reply.value
-			const failure = new LearnError(
+			const failure = new InferError(
 				`The backward worker answered a ${command} with a value of another shape.`,
 				{ code: 'THREAD', context: { command } },
 			)
@@ -248,7 +248,7 @@ export class ThreadBackward implements BackwardInterface {
 			this.#worker.postMessage({ id, command, input })
 		} catch (cause) {
 			this.#calls.delete(id)
-			throw new LearnError(`The ${command} command cannot cross to the backward worker.`, {
+			throw new InferError(`The ${command} command cannot cross to the backward worker.`, {
 				code: 'ARGUMENT',
 				context: { command },
 				cause,
@@ -261,7 +261,7 @@ export class ThreadBackward implements BackwardInterface {
 	#receive(message: unknown): void {
 		if (!isBackwardReply(message)) {
 			this.#fail(
-				new LearnError('The backward worker posted a message outside its protocol.', {
+				new InferError('The backward worker posted a message outside its protocol.', {
 					code: 'THREAD',
 				}),
 			)
@@ -274,10 +274,10 @@ export class ThreadBackward implements BackwardInterface {
 	}
 
 	// Latches a worker failure and rejects every in-flight request.
-	#fail(error: LearnError): void {
+	#fail(error: InferError): void {
 		if (!this.#destroyed && this.#failure === undefined) this.#failure = error
 		const failure = this.#destroyed
-			? new LearnError('The thread backward has been destroyed.', { code: 'DESTROYED' })
+			? new InferError('The thread backward has been destroyed.', { code: 'DESTROYED' })
 			: error
 		for (const [id, call] of this.#calls) {
 			this.#calls.delete(id)

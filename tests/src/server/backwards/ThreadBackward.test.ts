@@ -1,5 +1,5 @@
 import { requireValue } from '@orkestrel/test'
-import { isAdapterOptions, isLearnError, isSectionOptions } from '@src/core'
+import { isAdapterOptions, isInferError, isSectionOptions } from '@src/core'
 import { createThreadBackward, ThreadBackward } from '@src/server'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
@@ -97,7 +97,7 @@ describe('ThreadBackward', () => {
 			base: serial.digest,
 			address: BACKWARD_ENTRY,
 		}).catch((error: unknown) => error)
-		expect(isLearnError(fault)).toBe(true)
+		expect(isInferError(fault)).toBe(true)
 		expect(fault).toMatchObject({ code: 'ARGUMENT' })
 	})
 
@@ -115,19 +115,19 @@ describe('ThreadBackward', () => {
 		const abortedAccumulate = await pair.thread
 			.accumulate(SPAN, controller.signal)
 			.catch((error: unknown) => error)
-		expect(isLearnError(abortedAccumulate)).toBe(true)
+		expect(isInferError(abortedAccumulate)).toBe(true)
 		expect(abortedAccumulate).toMatchObject({ code: 'ABORT' })
 
 		const abortedExport = await pair.thread
 			.export(controller.signal)
 			.catch((error: unknown) => error)
-		expect(isLearnError(abortedExport)).toBe(true)
+		expect(isInferError(abortedExport)).toBe(true)
 		expect(abortedExport).toMatchObject({ code: 'ABORT' })
 
 		await pair.thread.destroy()
 		await pair.thread.destroy()
 		const destroyedFault = await pair.thread.zero().catch((error: unknown) => error)
-		expect(isLearnError(destroyedFault)).toBe(true)
+		expect(isInferError(destroyedFault)).toBe(true)
 		expect(destroyedFault).toMatchObject({ code: 'DESTROYED' })
 	})
 
@@ -140,7 +140,7 @@ describe('ThreadBackward', () => {
 		const exitFault = await exiting.thread
 			.configure({ mode: 'adapter', adapter: { rank: 2, alpha: 4 } })
 			.catch((error: unknown) => error)
-		expect(isLearnError(exitFault)).toBe(true)
+		expect(isInferError(exitFault)).toBe(true)
 		expect(exitFault).toMatchObject({ code: 'THREAD' })
 
 		const loose = await loadThreadBackwardPair(base, limit, {
@@ -150,7 +150,7 @@ describe('ThreadBackward', () => {
 		const looseFault = await loose.thread
 			.configure({ mode: 'adapter', adapter: { rank: 2, alpha: 4 } })
 			.catch((error: unknown) => error)
-		expect(isLearnError(looseFault)).toBe(true)
+		expect(isInferError(looseFault)).toBe(true)
 		expect(looseFault).toMatchObject({ code: 'THREAD' })
 	})
 })

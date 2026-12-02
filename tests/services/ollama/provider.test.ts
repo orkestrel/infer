@@ -5,7 +5,7 @@ import { requireValue } from '@orkestrel/test'
 import {
 	createBackbone,
 	createChatTemplate,
-	createLearnProvider,
+	createInferProvider,
 	createThreadExecutor,
 	importBase,
 	MemorySource,
@@ -63,7 +63,7 @@ describe('a learn provider on SmolLM2-135M-Instruct through createAgent with def
 			false,
 			128,
 		])
-		const provider = createLearnProvider({ backbone })
+		const provider = createInferProvider({ backbone })
 		const run = createAgent(provider).stream({ prompt: { content: SERVICE_QUESTION } })
 		const chunks: AgentChunk[] = []
 		for await (const chunk of run.events) chunks.push(chunk)
@@ -93,7 +93,7 @@ describe('a learn provider on SmolLM2-135M-Instruct through createAgent with def
 		const { backbone, generations } = requireValue(held.recording, 'the recording backbone')
 		const { tokenizer } = backbone
 		const prompt = requireValue(held.prompt, 'the rendered prompt')
-		const provider = createLearnProvider({ backbone, limit: 4 })
+		const provider = createInferProvider({ backbone, limit: 4 })
 		const reply = await provider.generate(SERVICE_MESSAGES, new AbortController().signal)
 		const [sent, tokens, reason] = requireValue(generations.calls.at(-1), 'the recorded generation')
 		console.info(

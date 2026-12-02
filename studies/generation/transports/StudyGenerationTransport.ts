@@ -42,7 +42,7 @@ export class StudyGenerationTransport {
 			roles: buildStudyGenerationRoles(options.profile, options.predict),
 			signal: options.signal,
 			observe: true,
-			extract: options.provider.extractTiming,
+			extract: options.provider.extractMetrics,
 			...(options.exchanges === undefined ? {} : { exchanges: options.exchanges }),
 			...(options.replay === undefined ? {} : { replay: options.replay }),
 		})

@@ -188,8 +188,7 @@ export const STUDY_AGREEMENT_FIGURES: Readonly<Record<string, number>> = Object.
 export const STUDY_SEALED_SEED = 20_261_122
 
 /**
- * Holds each stratum's size in the fresh set: the plan's formula over item 2's recorded yields
- * (`.orkestrel/learn/plan.md` § Design, "Sizing the fresh sets"), with the non-ASCII stratum capped at
+ * Holds each stratum's size in the fresh set: the item 2 sizing formula (`.orkestrel/learn/plan.md` § State, `bb24b76`), with the non-ASCII stratum capped at
  * 86 main and 60 reserve where the formula reads 342, for the day's deadline.
  */
 export const STUDY_SEALED_SIZES: Readonly<Record<StudyAgreementStratumName, StudyAgreementSize>> =

@@ -28,7 +28,7 @@ import {
 	THREAD_OPCODES,
 	THREAD_TIMEOUT,
 } from '../constants.js'
-import { LearnError } from '../errors.js'
+import { InferError } from '../errors.js'
 import {
 	buildAddArguments,
 	buildAttendArguments,
@@ -125,7 +125,7 @@ export class ThreadExecutor implements ExecutorInterface {
 		checkStart(this.#destroyed, this.#kernel !== undefined, 'The executor')
 		checkSignal(signal, 'The executor start')
 		if (context.module !== undefined && !(context.memory.buffer instanceof SharedArrayBuffer)) {
-			throw new LearnError(
+			throw new InferError(
 				'The thread executor needs a shared memory: create it with `shared: true` and compile its module for a shared memory.',
 				{ code: 'ARGUMENT' },
 			)
@@ -404,7 +404,7 @@ export class ThreadExecutor implements ExecutorInterface {
 		const active = Math.max(1, Math.min(size, workers))
 		const ready = Atomics.load(control, CONTROL_SLOTS.ready)
 		if (ready !== size) {
-			throw new LearnError(
+			throw new InferError(
 				`${ready} of ${size} worker threads are running; start the executor again after destroying it.`,
 				{ code: 'THREAD', context: { ready, size } },
 			)
@@ -440,7 +440,7 @@ export class ThreadExecutor implements ExecutorInterface {
 			if (done >= size) break
 			const remaining = deadline - performance.now()
 			if (remaining <= 0) {
-				throw new LearnError(
+				throw new InferError(
 					`${done} of ${size} worker threads finished their share within ${THREAD_TIMEOUT} ms.`,
 					{ code: 'THREAD', context: { done, size } },
 				)

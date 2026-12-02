@@ -5,7 +5,7 @@ import {
 	computeActivationOffset,
 	createBackbone,
 	createHead,
-	createLearnJudge,
+	createInferJudge,
 	createSerialExecutor,
 	createThreadExecutor,
 	MemorySource,
@@ -196,7 +196,7 @@ describe('a backbone and a judge over Node worker threads', () => {
 		const files = fixtures.map((fixture) => buildHeadGGUF(fixture.record, fixture.weights))
 		const [threads, single] = await Promise.all(
 			[threaded, serial].map(async (backbone) =>
-				createLearnJudge({
+				createInferJudge({
 					backbone,
 					heads: await Promise.all(
 						files.map(async (bytes) => createHead(new MemorySource(bytes), { backbone })),

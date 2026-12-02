@@ -1,6 +1,6 @@
-# LearnProvider
+# InferProvider
 
-How does `LearnProvider` admit requests, key conversation slots, stream deltas, enforce deadlines and truncation, and settle cancellations across template, chat-format, and vision configurations?
+How does `InferProvider` admit requests, key conversation slots, stream deltas, enforce deadlines and truncation, and settle cancellations across template, chat-format, and vision configurations?
 
 ## Reading
 

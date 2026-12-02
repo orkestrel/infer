@@ -87,10 +87,10 @@ export const FORWARD_TAPER: number = 1280
  *
  * @example
  * ```ts
- * CACHE_NAME // 'learn'
+ * CACHE_NAME // 'infer'
  * ```
  */
-export const CACHE_NAME: string = 'learn'
+export const CACHE_NAME: string = 'infer'
 
 /**
  * Holds the most bytes one record of a cached source holds and one of its upstream reads asks for,

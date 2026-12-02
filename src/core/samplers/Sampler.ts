@@ -8,7 +8,7 @@ import type {
 } from '../types.js'
 import { seededRandom } from '@orkestrel/contract'
 import { PASS_SELECT_LIMIT, PRESENCE_WINDOW } from '../constants.js'
-import { LearnError } from '../errors.js'
+import { InferError } from '../errors.js'
 import {
 	biasLogits,
 	checkSamplerOptions,
@@ -116,14 +116,14 @@ export class Sampler implements SamplerInterface {
 	select(candidates: SelectResult): number {
 		const { ids, logits } = candidates
 		if (ids.length === 0 || ids.length !== logits.length) {
-			throw new LearnError('A sampler selects from at least one candidate pair.', {
+			throw new InferError('A sampler selects from at least one candidate pair.', {
 				code: 'ARGUMENT',
 				context: { ids: ids.length, logits: logits.length },
 			})
 		}
 		const fault = logits.findIndex(Number.isNaN)
 		if (fault !== -1) {
-			throw new LearnError(
+			throw new InferError(
 				`A sampler reads candidate logits without NaN; candidate ${fault} is NaN.`,
 				{ code: 'ARGUMENT', context: { index: fault } },
 			)
@@ -150,14 +150,14 @@ export class Sampler implements SamplerInterface {
 	 */
 	sample(logits: Float32Array, tokens: readonly number[] = []): number {
 		if (logits.length === 0) {
-			throw new LearnError('A sampler draws from at least one logit; it received none.', {
+			throw new InferError('A sampler draws from at least one logit; it received none.', {
 				code: 'ARGUMENT',
 				context: { length: 0 },
 			})
 		}
 		const fault = logits.findIndex(Number.isNaN)
 		if (fault !== -1) {
-			throw new LearnError(`A sampler reads logits without NaN; the logit of id ${fault} is NaN.`, {
+			throw new InferError(`A sampler reads logits without NaN; the logit of id ${fault} is NaN.`, {
 				code: 'ARGUMENT',
 				context: { id: fault },
 			})

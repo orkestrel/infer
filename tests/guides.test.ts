@@ -16,9 +16,9 @@ const FENCE_LANGUAGES = Object.freeze(['ts'])
 /** The fence language whose blocks count as worked examples. */
 const EXAMPLE_LANGUAGE = 'ts'
 /** The one guide this package sources, whose tagline the README pitch equals. */
-const GUIDE_SPEC = 'guides/learn.md'
+const GUIDE_SPEC = 'guides/infer.md'
 /** The package identity that binds its manifest, module map, and README pitch. */
-const PACKAGE_NAME = '@orkestrel/learn'
+const PACKAGE_NAME = '@orkestrel/infer'
 /** Each import specifier this package's own guides may resolve against, per published face. */
 const MODULES = Object.freeze({
 	[PACKAGE_NAME]: 'src/core',
@@ -36,7 +36,7 @@ const LONG_STATE = 'a'.repeat(129)
 const FENCE_LINES: readonly string[] = Object.freeze([
 	'new DataView(magic.buffer).getUint32(0, true) === GGUF_MAGIC // true',
 	"result.answers.refund?.form // 'noul'",
-	'result.model === `learn:',
+	'result.model === `infer:',
 	"mixed.refusals // { mood: { missing: ['true', 'false'] } }",
 	"isJudgeError(long) && long.code // 'QUESTION'",
 	'isJudgeAbortError(cancelled) && cancelled.partial.answers // {}',
@@ -63,7 +63,7 @@ const FENCE_LINES: readonly string[] = Object.freeze([
 	"parser.result.content // 'It ships today.'",
 	"deltas.join('') === result.content // true",
 	"result.usage?.completion // 16, the cap the provider's limit sets",
-	'provider.model === `learn:${backbone.digest}` // true',
+	'provider.model === `infer:${backbone.digest}` // true',
 ])
 
 await new GuideCommand({
@@ -95,8 +95,8 @@ await new GuideCommand({
 		createChatTemplate,
 		createHead,
 		createHTTPSource,
-		createLearnJudge,
-		createLearnProvider,
+		createInferJudge,
+		createInferProvider,
 		createQwen35Format,
 		createSampler,
 		createSerialExecutor,
@@ -108,7 +108,7 @@ await new GuideCommand({
 		GGUF_MAGIC,
 		importBase,
 		importShards,
-		isLearnError,
+		isInferError,
 		joinBytes,
 		KERNEL_PROGRAM,
 		MemorySource,
@@ -269,14 +269,14 @@ await new GuideCommand({
 				})
 				try {
 					const head = await createHead(await createFileSource(headPath), { backbone })
-					const judge = createLearnJudge({ backbone, heads: [head] })
+					const judge = createInferJudge({ backbone, heads: [head] })
 					const result = await judge.ask(
 						{ state, questions: { refund } },
 						AbortSignal.timeout(10_000),
 					)
 					const answer = requireValue(result.answers['refund'], 'an answer to refund')
 					expect(answer.form).toBe('noul')
-					expect(result.model).toBe(`learn:${backbone.digest}+${head.digest}`)
+					expect(result.model).toBe(`infer:${backbone.digest}+${head.digest}`)
 					if (answer.form !== 'noul') throw new Error('Expected a noul answer')
 					expect(answer.noul).toBeGreaterThan(0)
 					expect(answer.noul).toBeLessThan(1)
@@ -295,7 +295,7 @@ await new GuideCommand({
 			})
 			try {
 				const head = await createHead(new MemorySource(HEAD), { backbone })
-				const judge = createLearnJudge({ backbone, heads: [head] })
+				const judge = createInferJudge({ backbone, heads: [head] })
 				const refund = JUDGE_QUESTIONS.noul
 				const state = STATE
 				const mood: JudgeQuestion = { form: 'noul', instructions: 'Is the customer angry?' }
@@ -441,13 +441,13 @@ await new GuideCommand({
 			expect(parser.result.content).toBe('It ships today.')
 		})
 
-		it('streams a reply through createAgent with a learn provider on the tiny chat base', async () => {
+		it('streams a reply through createAgent with an infer provider on the tiny chat base', async () => {
 			const backbone = await createBackbone(new MemorySource(buildTinyChatBase()), {
 				executor: createSerialExecutor(),
 				strict: true,
 			})
 			try {
-				const provider = createLearnProvider({ backbone, sampler: { temperature: 0 }, limit: 16 })
+				const provider = createInferProvider({ backbone, sampler: { temperature: 0 }, limit: 16 })
 				const run = createAgent(provider).stream({ prompt: { content: 'Where is my refund?' } })
 				const deltas: string[] = []
 				for await (const chunk of run.events) {
@@ -456,7 +456,7 @@ await new GuideCommand({
 				const result = await run.result
 				expect(deltas.join('')).toBe(result.content)
 				expect(result.usage?.completion).toBe(16)
-				expect(provider.model).toBe(`learn:${backbone.digest}`)
+				expect(provider.model).toBe(`infer:${backbone.digest}`)
 				expect(deltas.length).toBeGreaterThan(1)
 				expect(result.partial).toBe(false)
 			} finally {
@@ -481,7 +481,7 @@ await new GuideCommand({
 			const host = createWebThreadHost({ size: 1 })
 			const context = { ...createContext({ shared: true }), control: new SharedArrayBuffer(64) }
 			const refusal = await host.start(KERNEL_PROGRAM, context).catch((error: unknown) => error)
-			expect(isLearnError(refusal) && refusal.code).toBe('HOST')
+			expect(isInferError(refusal) && refusal.code).toBe('HOST')
 			await host.destroy()
 		})
 
@@ -518,7 +518,7 @@ await new GuideCommand({
 				const extra = { ...FIXTURE_INV_FREQ, name: 'model.layers.0.self_attn.extra.weight' }
 				const unmapped = buildSafetensors([...entries, extra])
 				const refusal = captureError(() => importBase(unmapped, tokenizer, config))
-				expect(isLearnError(refusal) && refusal.code).toBe('FORMAT')
+				expect(isInferError(refusal) && refusal.code).toBe('FORMAT')
 				expect(String(refusal)).toContain('model.layers.0.self_attn.extra.weight')
 			} finally {
 				scratch.destroy()
@@ -649,7 +649,7 @@ await new GuideCommand({
 				const wideFile = buildHandGGUF({ entries: wide, tensors: records, data: bytes })
 				const widePending = createHead(new MemorySource(wideFile), { backbone })
 				const wideRefusal = await widePending.catch((error: unknown) => error)
-				expect(isLearnError(wideRefusal) && wideRefusal.code).toBe('RECORD')
+				expect(isInferError(wideRefusal) && wideRefusal.code).toBe('RECORD')
 
 				const colored = [
 					...entries,
@@ -658,7 +658,7 @@ await new GuideCommand({
 				const coloredFile = buildHandGGUF({ entries: colored, tensors: records, data: bytes })
 				const coloredPending = createHead(new MemorySource(coloredFile), { backbone })
 				const coloredRefusal = await coloredPending.catch((error: unknown) => error)
-				expect(isLearnError(coloredRefusal) && coloredRefusal.code).toBe('RECORD')
+				expect(isInferError(coloredRefusal) && coloredRefusal.code).toBe('RECORD')
 			} finally {
 				await backbone.destroy()
 			}
@@ -743,19 +743,19 @@ await new GuideCommand({
 				const started = performance.now()
 				const refusal = captureError(() => host.wait(control, CONTROL_SLOTS.done, 0, 3_000))
 				expect(performance.now() - started).toBeLessThan(1_500)
-				expect(isLearnError(refusal) && refusal.code).toBe('THREAD')
-				expect(isLearnError(refusal) && refusal.context).toStrictEqual({
+				expect(isInferError(refusal) && refusal.code).toBe('THREAD')
+				expect(isInferError(refusal) && refusal.context).toStrictEqual({
 					worker: 1,
 					name: 'Error',
 					message: 'worker 1 fails on its first command',
 				})
 				const next = captureError(() => host.wait(control, CONTROL_SLOTS.done, 0, 3_000))
-				expect(isLearnError(next) && next.code).toBe('THREAD')
+				expect(isInferError(next) && next.code).toBe('THREAD')
 			} finally {
 				await host.destroy()
 			}
 			const bound = captureError(() => createThreadDeadline(MAX_TIMEOUT_MS + 1, undefined))
-			expect(isLearnError(bound) && bound.code).toBe('ARGUMENT')
+			expect(isInferError(bound) && bound.code).toBe('ARGUMENT')
 			const controller = new AbortController()
 			const deadline = createThreadDeadline(20, controller.signal)
 			deadline.start()

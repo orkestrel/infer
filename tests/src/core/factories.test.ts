@@ -21,19 +21,19 @@ import {
 	createEncoder,
 	createHead,
 	createKernelForward,
-	createLearnJudge,
-	createLearnProvider,
+	createInferJudge,
+	createInferProvider,
 	createSampler,
 	createTokenizer,
 	createSerialExecutor,
 	createThreadDeadline,
 	createThreadExecutor,
 	createThreadStatus,
-	isLearnError,
+	isInferError,
 	isSeed,
 	KernelForward,
-	LearnJudge,
-	LearnProvider,
+	InferJudge,
+	InferProvider,
 	matchesElements,
 	MemorySource,
 	QWEN35_PATTERN,
@@ -415,7 +415,7 @@ describe('createBackbone', () => {
 		for (const layers of HOSTILE_LAYERS) {
 			const source = new MemorySource(buildLayeredBase(layers))
 			const error = await createBackbone(source, { executor }).catch((caught: unknown) => caught)
-			expect(isLearnError(error)).toBe(true)
+			expect(isInferError(error)).toBe(true)
 			expect(error).toMatchObject({
 				code: 'FORMAT',
 				context: {
@@ -637,7 +637,7 @@ describe('createEncoder', () => {
 			loads.map(async ([file, input]) =>
 				createEncoder(new MemorySource(file), input).then(
 					() => undefined,
-					(error: unknown) => (isLearnError(error) ? error.code : error),
+					(error: unknown) => (isInferError(error) ? error.code : error),
 				),
 			),
 		)
@@ -795,15 +795,15 @@ describe('createHead', () => {
 		).rejects.toMatchObject({ code: 'ABORT' })
 	})
 
-	it('creates a learn judge over the backbone and its heads', async () => {
+	it('creates an infer judge over the backbone and its heads', async () => {
 		const backbone = requireValue(held.backbone, 'the backbone')
 		const bytes = requireValue(held.bytes, 'the head file')
-		const judge = createLearnJudge({
+		const judge = createInferJudge({
 			backbone,
 			heads: [await createHead(new MemorySource(bytes), { backbone })],
 		})
-		expect(judge).toBeInstanceOf(LearnJudge)
-		expect(judge.name).toBe('learn')
+		expect(judge).toBeInstanceOf(InferJudge)
+		expect(judge.name).toBe('infer')
 	})
 })
 
@@ -822,7 +822,7 @@ describe('createSampler', () => {
 
 	it('refuses options out of range with ARGUMENT', () => {
 		const refusal = captureError(() => createSampler({ topP: 0 }))
-		expect(isLearnError(refusal) && [refusal.code, refusal.context]).toStrictEqual([
+		expect(isInferError(refusal) && [refusal.code, refusal.context]).toStrictEqual([
 			'ARGUMENT',
 			{ topP: 0 },
 		])
@@ -842,25 +842,25 @@ describe('createChatTemplate', () => {
 
 	it('refuses as the constructor does', () => {
 		const format = captureError(() => createChatTemplate({ source: '{{ x | upper }}' }))
-		expect(isLearnError(format) && [format.code, format.context?.feature]).toStrictEqual([
+		expect(isInferError(format) && [format.code, format.context?.feature]).toStrictEqual([
 			'FORMAT',
 			'upper',
 		])
 		const argument = captureError(() => Reflect.apply(createChatTemplate, undefined, ['{{ x }}']))
-		expect(isLearnError(argument) && argument.code).toBe('ARGUMENT')
+		expect(isInferError(argument) && argument.code).toBe('ARGUMENT')
 	})
 })
 
-describe('createLearnProvider', () => {
-	it('creates a learn provider over a backbone that names its model by the base digest', async () => {
+describe('createInferProvider', () => {
+	it('creates an infer provider over a backbone that names its model by the base digest', async () => {
 		const backbone = await createBackbone(new MemorySource(buildTinyChatBase()), {
 			executor: new SerialExecutor(),
 			limit: 32,
 		})
 		onTestFinished(() => backbone.destroy())
-		const provider = createLearnProvider({ backbone, sampler: { temperature: 0 }, limit: 2 })
-		expect(provider).toBeInstanceOf(LearnProvider)
-		expect(provider.model).toBe(`learn:${backbone.digest}`)
+		const provider = createInferProvider({ backbone, sampler: { temperature: 0 }, limit: 2 })
+		expect(provider).toBeInstanceOf(InferProvider)
+		expect(provider.model).toBe(`infer:${backbone.digest}`)
 		expect(
 			await provider.generate(
 				[{ id: 'm1', role: 'user', content: 'hi' }],
@@ -875,10 +875,10 @@ describe('createLearnProvider', () => {
 			limit: 12,
 		})
 		onTestFinished(() => backbone.destroy())
-		const format = captureError(() => createLearnProvider({ backbone }))
-		expect(isLearnError(format) && format.code).toBe('FORMAT')
-		const argument = captureError(() => createLearnProvider({ backbone, limit: 0 }))
-		expect(isLearnError(argument) && [argument.code, argument.context]).toStrictEqual([
+		const format = captureError(() => createInferProvider({ backbone }))
+		expect(isInferError(format) && format.code).toBe('FORMAT')
+		const argument = captureError(() => createInferProvider({ backbone, limit: 0 }))
+		expect(isInferError(argument) && [argument.code, argument.context]).toStrictEqual([
 			'ARGUMENT',
 			{ limit: 0 },
 		])

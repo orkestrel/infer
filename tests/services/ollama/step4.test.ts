@@ -295,12 +295,12 @@ describe('Step 4 performance proofs', () => {
 		['SmolLM2-135M', 'smollm2'],
 		['Qwen3.5-0.8B (248K vocab)', 'qwen35'],
 	])(
-		'enforces LearnProvider options.schema on live %s across nested objects, enums, numbers, escapes, UTF-8, and unmasked invalid-JSON control',
+		'enforces InferProvider options.schema on live %s across nested objects, enums, numbers, escapes, UTF-8, and unmasked invalid-JSON control',
 		{ timeout: 300_000 },
 		async ([, target]) => {
 			const proof = await readStep4SchemaProof(target)
 			console.info(
-				`step4 LearnProvider schema (${proof.model}, vocab ${proof.vocabulary}, utf8Tokens ${proof.utf8TokenCount}): compile ${proof.compileMs.toFixed(1)} ms, structuredValid ${String(proof.maskedStructuredValid)}, escapeUtf8Valid ${String(proof.maskedEscapeUtf8Valid)}, controlMaskedValid ${String(proof.maskedControlValid)}, unmaskedJson ${String(proof.unmaskedControlParsesAsJson)}`,
+				`step4 InferProvider schema (${proof.model}, vocab ${proof.vocabulary}, utf8Tokens ${proof.utf8TokenCount}): compile ${proof.compileMs.toFixed(1)} ms, structuredValid ${String(proof.maskedStructuredValid)}, escapeUtf8Valid ${String(proof.maskedEscapeUtf8Valid)}, controlMaskedValid ${String(proof.maskedControlValid)}, unmaskedJson ${String(proof.unmaskedControlParsesAsJson)}`,
 			)
 			expect(proof.utf8TokenCount).toBeGreaterThan(0)
 			expect(proof.compileMs).toBeLessThan(15_000)

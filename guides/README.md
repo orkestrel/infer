@@ -6,25 +6,25 @@ A dual-axis index into this repository's guides, by concept and by directory.
 
 | Concept | Spec                   | Source                                                                                        | Tests                                                                                                                     |
 | ------- | ---------------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| Learn   | [`learn.md`](learn.md) | [`src/core`](../src/core)<br>[`src/server`](../src/server)<br>[`src/browser`](../src/browser) | [`tests/src`](../tests/src)<br>[`tests/services/ollama`](../tests/services/ollama)<br>[`tests/studies`](../tests/studies) |
+| Infer   | [`infer.md`](infer.md) | [`src/core`](../src/core)<br>[`src/server`](../src/server)<br>[`src/browser`](../src/browser) | [`tests/src`](../tests/src)<br>[`tests/services/ollama`](../tests/services/ollama)<br>[`tests/studies`](../tests/studies) |
 
 ## By directory
 
 | Directory     | Guide                  |
 | ------------- | ---------------------- |
-| `src/core`    | [`learn.md`](learn.md) |
-| `src/server`  | [`learn.md`](learn.md) |
-| `src/browser` | [`learn.md`](learn.md) |
+| `src/core`    | [`infer.md`](infer.md) |
+| `src/server`  | [`infer.md`](infer.md) |
+| `src/browser` | [`infer.md`](infer.md) |
 
 ## Mirrored dependency guides
 
-[`learn.md`](learn.md) is the only guide sourced here. Every other file in this directory is a
+[`infer.md`](infer.md) is the only guide sourced here. Every other file in this directory is a
 byte-identical mirror of a dependency's own guide, documenting that package's surface rather than
 anything sourced in this repository, and kept here so a reader can follow a boundary this package
 crosses without leaving the guide set.
 
 The runtime dependencies are `@orkestrel/agent` ([`agent.md`](agent.md)), whose `JudgeInterface`
-the learn judge implements and whose `ProviderInterface` the learn provider implements;
+the infer judge implements and whose `ProviderInterface` the infer provider implements;
 `@orkestrel/contract` ([`contract.md`](contract.md)), whose contracts
 admit the head record and whose guards narrow every foreign value; `@orkestrel/codec`
 ([`codec.md`](codec.md)), whose codings decode GGUF strings and encode digests; and

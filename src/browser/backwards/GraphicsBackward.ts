@@ -88,7 +88,7 @@ import {
 	encodeCompactTensor,
 	fillAdapterDown,
 	isParameterState,
-	LearnError,
+	InferError,
 	quoteFaultText,
 	readBaseMatrix,
 	readFloatBits,
@@ -538,7 +538,7 @@ export class GraphicsBackward implements BackwardInterface {
 		checkSignal(signal, 'The checkpoint restore')
 		for (const state of states) {
 			if (!isParameterState(state)) {
-				throw new LearnError('A checkpoint restore state is malformed.', { code: 'ARGUMENT' })
+				throw new InferError('A checkpoint restore state is malformed.', { code: 'ARGUMENT' })
 			}
 		}
 		if (plan.mode === 'adapter') {
@@ -548,7 +548,7 @@ export class GraphicsBackward implements BackwardInterface {
 				byName.set(pair.up.name, pair.up)
 			}
 			if (states.length !== byName.size) {
-				throw new LearnError(
+				throw new InferError(
 					`Checkpoint restore received ${states.length} adapter tensors; the configured plan holds ${byName.size}.`,
 					{ code: 'BINDING', context: { received: states.length, expected: byName.size } },
 				)
@@ -557,7 +557,7 @@ export class GraphicsBackward implements BackwardInterface {
 			for (const state of states) {
 				const slot = byName.get(state.name)
 				if (slot === undefined || seen.has(state.name)) {
-					throw new LearnError(
+					throw new InferError(
 						`Checkpoint restore tensor ${quoteFaultText(state.name)} does not match the configured adapter plan.`,
 						{ code: 'BINDING', context: { name: state.name } },
 					)
@@ -567,7 +567,7 @@ export class GraphicsBackward implements BackwardInterface {
 					state.first.length !== slot.length ||
 					state.second.length !== slot.length
 				) {
-					throw new LearnError(
+					throw new InferError(
 						`Checkpoint restore tensor ${quoteFaultText(state.name)} has mismatched shape or moments.`,
 						{ code: 'BINDING', context: { name: state.name } },
 					)
@@ -733,7 +733,7 @@ export class GraphicsBackward implements BackwardInterface {
 	#checkBufferBound(bytes: number, label: string): void {
 		const maxAllowed = Math.min(this.#limits.buffer, BACKWARD_LIMITS.bufferLimit)
 		if (bytes > maxAllowed) {
-			throw new LearnError(
+			throw new InferError(
 				`The WebGPU backward ${label} buffer needs ${bytes} bytes; the device ceiling is ${maxAllowed} bytes.`,
 				{ code: 'DEVICE', context: { label, bytes, limit: maxAllowed } },
 			)
@@ -753,7 +753,7 @@ export class GraphicsBackward implements BackwardInterface {
 	// Returns the active training plan or throws ARGUMENT if configure has not run.
 	#requirePlan(): TrainPlan {
 		if (this.#plan === undefined) {
-			throw new LearnError(
+			throw new InferError(
 				'The backward engine has not been configured; call configure(plan) first.',
 				{ code: 'ARGUMENT' },
 			)
@@ -870,7 +870,7 @@ export class GraphicsBackward implements BackwardInterface {
 			}
 		}
 		if (pairs.length === 0) {
-			throw new LearnError(
+			throw new InferError(
 				'The adapter training plan matched no projection targets on this architecture.',
 				{ code: 'ARGUMENT' },
 			)
@@ -924,14 +924,14 @@ export class GraphicsBackward implements BackwardInterface {
 				}
 			}
 			if (staged.size === 0) {
-				throw new LearnError(
+				throw new InferError(
 					'The section training plan matched no weight targets on this architecture.',
 					{ code: 'ARGUMENT' },
 				)
 			}
 		} else {
 			if (pool.length === 0) {
-				throw new LearnError('A LISA section plan requires at least one candidate layer.', {
+				throw new InferError('A LISA section plan requires at least one candidate layer.', {
 					code: 'ARGUMENT',
 				})
 			}
@@ -974,7 +974,7 @@ export class GraphicsBackward implements BackwardInterface {
 				}
 			}
 			if (staged.size === 0) {
-				throw new LearnError(
+				throw new InferError(
 					'The LISA section training plan matched no weight targets on this architecture.',
 					{ code: 'ARGUMENT' },
 				)
@@ -1257,7 +1257,7 @@ export class GraphicsBackward implements BackwardInterface {
 						: suffixToTarget.get(rawSuffix)
 			const layer = rawLayer === undefined ? undefined : Number(rawLayer)
 			if (match === null || target === undefined || seen.has(state.name)) {
-				throw new LearnError(
+				throw new InferError(
 					`Checkpoint restore tensor ${quoteFaultText(state.name)} is invalid or duplicated.`,
 					{ code: 'BINDING', context: { name: state.name } },
 				)
@@ -1265,7 +1265,7 @@ export class GraphicsBackward implements BackwardInterface {
 			if (layer !== undefined) {
 				const mixer = mixers[layer]
 				if (mixer === undefined || !Object.hasOwn(tables[mixer], SECTION_TARGET_SUFFIXES[target])) {
-					throw new LearnError(
+					throw new InferError(
 						`Checkpoint restore tensor ${quoteFaultText(state.name)} does not fit this architecture.`,
 						{ code: 'BINDING', context: { name: state.name } },
 					)
@@ -1275,7 +1275,7 @@ export class GraphicsBackward implements BackwardInterface {
 			const columns = dims[0] ?? 1
 			const rows = dims[1] ?? 1
 			if (state.values.length !== rows * columns) {
-				throw new LearnError(
+				throw new InferError(
 					`Checkpoint restore tensor ${quoteFaultText(state.name)} has length ${state.values.length}; expected ${rows * columns}.`,
 					{ code: 'BINDING', context: { name: state.name } },
 				)
@@ -1778,7 +1778,7 @@ export class GraphicsBackward implements BackwardInterface {
 		if (index === 7) return this.#overlayBuf
 		if (index === 8) return this.#tokensBuf
 		if (index === 9 && this.#dResidualBuf !== undefined) return this.#dResidualBuf
-		throw new LearnError(`Unknown GPU backward buffer index ${index}.`, { code: 'DEVICE' })
+		throw new InferError(`Unknown GPU backward buffer index ${index}.`, { code: 'DEVICE' })
 	}
 
 	// Returns the state PassBinding covering #workBuf.

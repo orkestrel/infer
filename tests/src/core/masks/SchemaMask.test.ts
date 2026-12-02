@@ -13,13 +13,7 @@ import {
 	scanMatrixSilent,
 	scanMatrixUnlisted,
 } from '@orkestrel/test'
-import {
-	compileSchemaGrammar,
-	createSchemaMask,
-	isLearnError,
-	SchemaMask,
-	UTF8_ENCODER,
-} from '@src/core'
+import { compileSchemaGrammar, createSchemaMask, SchemaMask, UTF8_ENCODER } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
 	createSchemaTestTokenizer,
@@ -39,74 +33,6 @@ const SCHEMA_MASK_MATRIX_TEXT = requireValue(
 	MATRIX_FILES['../../../fixtures/matrices/schemaMask.md'],
 	'the schemaMask matrix fixture',
 )
-
-describe('compileSchemaGrammar', () => {
-	it('compiles object, array, string, number, integer, boolean, null, const, enum, and anyOf schemas', () => {
-		const schemas: ReadonlyArray<readonly [SchemaDocument, string]> = [
-			[{ type: 'null' }, 'null'],
-			[{ type: 'boolean' }, 'boolean'],
-			[{ const: 'met' }, 'literal'],
-			[{ enum: ['met', 'unmet'] }, 'enum'],
-			[{ type: 'string', minLength: 1, maxLength: 8 }, 'string'],
-			[{ type: 'integer', minimum: 1, maximum: 10 }, 'number'],
-			[{ type: 'number', exclusiveMinimum: 0, maximum: 1 }, 'number'],
-			[{ type: 'array', items: { type: 'boolean' }, minItems: 1, maxItems: 3 }, 'array'],
-			[
-				{
-					type: 'object',
-					properties: { ok: { type: 'boolean' } },
-					required: ['ok'],
-					additionalProperties: false,
-				},
-				'object',
-			],
-			[{ anyOf: [{ type: 'string' }, { type: 'null' }] }, 'union'],
-			[{}, 'any'],
-		]
-		for (const [schema, expectedForm] of schemas) {
-			const grammar = compileSchemaGrammar(schema)
-			expect(grammar.nodes[grammar.root]?.form).toBe(expectedForm)
-		}
-	})
-
-	it('refuses unsatisfiable and malformed schemas upfront with ARGUMENT', () => {
-		const cyclic: Record<string, unknown> = { type: 'object' }
-		cyclic['properties'] = { self: cyclic }
-		const refused: readonly SchemaDocument[] = [
-			{ type: 'string', enum: [] },
-			{ type: 'string', enum: [1, 2] },
-			{ type: 'string', const: 42 },
-			{
-				type: 'object',
-				properties: { a: { type: 'boolean' } },
-				required: ['a', 'missing'],
-				additionalProperties: false,
-			},
-			{
-				type: 'object',
-				properties: { a: { type: 'string', enum: [] } },
-				required: ['a'],
-				additionalProperties: false,
-			},
-			{ type: 'integer', minimum: 5, maximum: 2 },
-			{ type: 'integer', exclusiveMinimum: 1, exclusiveMaximum: 2 },
-			{ type: 'number', minimum: 3, exclusiveMaximum: 3 },
-			{ type: 'string', minLength: 5, maxLength: 2 },
-			{ type: 'array', minItems: 2, maxItems: 1 },
-			{ type: 'array', minItems: 1, items: { type: 'string', enum: [] } },
-			{ anyOf: [] },
-			{ anyOf: [{ type: 'string', enum: [] }] },
-			{ not: {} },
-			{ type: 'bogus' },
-			{ type: 'number', minimum: Number.NaN },
-			cyclic,
-		]
-		for (const schema of refused) {
-			const error = captureError(() => compileSchemaGrammar(schema))
-			expect(isLearnError(error) && error.code).toBe('ARGUMENT')
-		}
-	})
-})
 
 describe('SchemaMask', () => {
 	it('masks end tokens before root completion and admits them once the root object closes', () => {
@@ -370,7 +296,7 @@ describe('SchemaMask', () => {
 	})
 })
 
-describe('schemaMask matrix', () => {
+describe('SchemaMask matrix', () => {
 	it('passes parseMatrix, scanMatrix, scanMatrixUnlisted, scanMatrixCases, scanMatrixIdle, and scanMatrixSilent with zero findings', () => {
 		const matrix = parseMatrix('schemaMask', SCHEMA_MASK_MATRIX_TEXT)
 		expect(matrix.findings).toStrictEqual([])

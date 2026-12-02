@@ -2,7 +2,7 @@ import {
 	createBackbone,
 	createKernelForward,
 	createSerialExecutor,
-	LearnError,
+	InferError,
 	MemorySource,
 	PIECE_LIMIT,
 } from '@src/core'
@@ -67,7 +67,7 @@ describe('createFileSource', () => {
 	})
 
 	it('rejects a failed stat with ABORT and the caller reason when the signal aborts in flight, and SOURCE under a live one', async () => {
-		const reason = new LearnError('The caller stopped.', { code: 'FORMAT' })
+		const reason = new InferError('The caller stopped.', { code: 'FORMAT' })
 		const controller = new AbortController()
 		const created = createFileSource(join(scratch.path, 'absent.bin'), {
 			signal: controller.signal,

@@ -45,8 +45,8 @@ import {
 	isScoreResult,
 	isSelectResult,
 	isUnsharedFloat32Array,
-	LEARN_ERROR_CODES,
-	LearnError,
+	INFER_ERROR_CODES,
+	InferError,
 	renderNumber,
 	resolveThreadTimeout,
 } from '@src/core'
@@ -88,7 +88,7 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 	#nextDeltaId = 0
 	#nextId = 0
 	#adapterDigest: Digest | undefined
-	#failure: LearnError | undefined
+	#failure: InferError | undefined
 	#destroyed = false
 
 	/**
@@ -113,7 +113,7 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 		worker.addEventListener('error', (event: ErrorEvent) => {
 			event.preventDefault()
 			this.#fail(
-				new LearnError(`The graphics worker raised an error: ${event.message}`, {
+				new InferError(`The graphics worker raised an error: ${event.message}`, {
 					code: 'THREAD',
 					context: { message: event.message },
 				}),
@@ -121,7 +121,7 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 		})
 		worker.addEventListener('messageerror', () => {
 			this.#fail(
-				new LearnError('The graphics worker sent a message the page could not deserialize.', {
+				new InferError('The graphics worker sent a message the page could not deserialize.', {
 					code: 'THREAD',
 				}),
 			)
@@ -216,7 +216,7 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 		checkDestroyed(this.#destroyed, 'The worker forward')
 		if (this.#failure !== undefined) throw this.#failure
 		if (command.scale !== undefined && !isFiniteNumber(command.scale)) {
-			throw new LearnError(
+			throw new InferError(
 				`A worker forward adapter needs a finite scale; it received ${renderNumber(command.scale)}.`,
 				{ code: 'ARGUMENT', context: { scale: command.scale } },
 			)
@@ -229,7 +229,7 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 		}
 		const scale = command.scale ?? command.adapter.scale
 		if (!isFiniteNumber(scale)) {
-			throw new LearnError(
+			throw new InferError(
 				`A worker forward adapter needs a finite scale; it received ${renderNumber(scale)}.`,
 				{ code: 'ARGUMENT', context: { scale } },
 			)
@@ -432,7 +432,7 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 	async destroy(): Promise<void> {
 		if (this.#destroyed) return
 		this.#destroyed = true
-		const stopError = new LearnError('The worker forward has been destroyed.', {
+		const stopError = new InferError('The worker forward has been destroyed.', {
 			code: 'DESTROYED',
 		})
 		for (const [id, pending] of this.#calls) {
@@ -476,7 +476,7 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 		const value = await reply.promise
 		check()
 		if (!guard(value)) {
-			throw new LearnError('The graphics worker returned a reply outside its protocol.', {
+			throw new InferError('The graphics worker returned a reply outside its protocol.', {
 				code: 'THREAD',
 			})
 		}
@@ -506,10 +506,10 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 			const fault = message['fault']
 			if (isRecord(fault) && typeof fault['message'] === 'string') {
 				const rawCode = fault['code']
-				const code = literalOf(...LEARN_ERROR_CODES)(rawCode) ? rawCode : 'DEVICE'
+				const code = literalOf(...INFER_ERROR_CODES)(rawCode) ? rawCode : 'DEVICE'
 				const context = isRecord(fault['context']) ? fault['context'] : undefined
 				pending.reply.reject(
-					new LearnError(fault['message'], {
+					new InferError(fault['message'], {
 						code,
 						...(context === undefined ? {} : { context }),
 					}),
@@ -517,7 +517,7 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 				return
 			}
 			pending.reply.reject(
-				new LearnError('The graphics worker reported an unknown fault.', { code: 'DEVICE' }),
+				new InferError('The graphics worker reported an unknown fault.', { code: 'DEVICE' }),
 			)
 			return
 		}
@@ -553,7 +553,7 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 	}
 
 	// Records a terminal worker error and rejects every pending call.
-	#fail(error: LearnError): void {
+	#fail(error: InferError): void {
 		if (this.#failure !== undefined) return
 		this.#failure = error
 		for (const [id, pending] of this.#calls) {

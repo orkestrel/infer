@@ -6,7 +6,7 @@ import {
 	createKernelForward,
 	digestBytes,
 	isAdapterOptions,
-	isLearnError,
+	isInferError,
 	isSectionOptions,
 	KernelBackward,
 	Section,
@@ -354,7 +354,7 @@ describe('KernelBackward', () => {
 			await options.executor.destroy()
 		})
 		const unconfigured = await backward.zero().catch((error: unknown) => error)
-		expect(isLearnError(unconfigured)).toBe(true)
+		expect(isInferError(unconfigured)).toBe(true)
 		expect(unconfigured).toMatchObject({ code: 'ARGUMENT' })
 
 		await backward.configure({ mode: 'adapter', adapter: { rank: 2, alpha: 4 } })
@@ -363,13 +363,13 @@ describe('KernelBackward', () => {
 		const aborted = await backward
 			.accumulate(LLAMA_SPAN, controller.signal)
 			.catch((error: unknown) => error)
-		expect(isLearnError(aborted)).toBe(true)
+		expect(isInferError(aborted)).toBe(true)
 		expect(aborted).toMatchObject({ code: 'ABORT' })
 
 		await backward.destroy()
 		await backward.destroy()
 		const destroyed = await backward.zero().catch((error: unknown) => error)
-		expect(isLearnError(destroyed)).toBe(true)
+		expect(isInferError(destroyed)).toBe(true)
 		expect(destroyed).toMatchObject({ code: 'DESTROYED' })
 	})
 })

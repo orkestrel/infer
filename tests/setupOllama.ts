@@ -75,8 +75,8 @@ import {
 	createHead,
 	createKernelBackward,
 	createKernelForward,
-	createLearnJudge,
-	createLearnProvider,
+	createInferJudge,
+	createInferProvider,
 	createQwen35Format,
 	createSharedWeights,
 	createThreadExecutor,
@@ -2350,7 +2350,7 @@ export interface Step4QwenCpuSpeed {
 
 /**
  * Measures Qwen3.5-0.8B `q8_0` CPU `M=1` decode rate (48 greedy tokens across `HARNESS_PROMPTS`)
- * and depth-12 128-token `LearnJudge` p50 latency on default physical-core `NodeThreadHost` workers.
+ * and depth-12 128-token `InferJudge` p50 latency on default physical-core `NodeThreadHost` workers.
  *
  * @param rounds - The timed decode rounds after warmup
  * @param judgeCalls - The timed depth-12 judge calls after two warmup calls
@@ -2400,7 +2400,7 @@ export async function readStep4QwenCpuSpeed(
 			12,
 			'd'.repeat(64),
 		)
-		const judge = createLearnJudge({
+		const judge = createInferJudge({
 			backbone,
 			heads: [
 				await createHead(new MemorySource(buildHeadGGUF(correction.record, correction.weights)), {
@@ -2958,7 +2958,7 @@ export function parseStep4WebGpuBatchReply(
 	}
 }
 
-/** Holds live real-model `LearnProvider` `options.schema` grammar-masked decoding proof results. */
+/** Holds live real-model `InferProvider` `options.schema` grammar-masked decoding proof results. */
 export interface Step4SchemaProofReading {
 	readonly model: string
 	readonly vocabulary: number
@@ -2975,7 +2975,7 @@ export interface Step4SchemaProofReading {
 }
 
 /**
- * Proves `LearnProvider` `options.schema` grammar-constrained decoding on a live `SmolLM2-135M` or
+ * Proves `InferProvider` `options.schema` grammar-constrained decoding on a live `SmolLM2-135M` or
  * `Qwen3.5-0.8B` (`248K` vocabulary) model over nested objects, enums, numbers, backslash escapes,
  * multi-byte UTF-8 tokens, mask compilation latency, and an unmasked invalid-JSON control.
  *
@@ -3046,7 +3046,7 @@ export async function readStep4SchemaProof(
 				utf8TokenCount += 1
 			}
 		}
-		const provider = createLearnProvider({
+		const provider = createInferProvider({
 			backbone,
 			...(target === 'qwen35' ? { format: createQwen35Format() } : {}),
 			sampler: { temperature: 0 },

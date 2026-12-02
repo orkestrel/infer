@@ -6,7 +6,7 @@ import {
 	checkSignal,
 	checkSourcePiece,
 	checkSourceSize,
-	LearnError,
+	InferError,
 	quoteFaultText,
 	PIECE_LIMIT,
 	computePieces,
@@ -88,7 +88,7 @@ export class FileSource implements ByteSourceInterface {
 			for (const [first, size] of computePieces(offset, length, this.#piece)) {
 				const { bytesRead } = await handle.read(bytes, first - offset, size, first)
 				if (bytesRead !== size) {
-					throw new LearnError(
+					throw new InferError(
 						`The file ${quoteFaultText(String(this.#path))} returned ${bytesRead} of the ${size} bytes at ${first}; it is shorter than its ${this.#size}-byte size.`,
 						{ code: 'SOURCE', context: { offset: first, length: size, read: bytesRead } },
 					)

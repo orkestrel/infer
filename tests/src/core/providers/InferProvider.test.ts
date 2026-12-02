@@ -8,7 +8,7 @@ import {
 	createBackbone,
 	createBatchScheduler,
 	createDrafter,
-	createLearnProvider,
+	createInferProvider,
 	createQwen35Format,
 	createSampler,
 	createSerialExecutor,
@@ -17,10 +17,10 @@ import {
 	encodeImages,
 	prepareImage,
 	GGUF_KEYS,
-	isLearnError,
-	LEARN_MODEL_PREFIX,
-	LEARN_PROVIDER_NAME,
-	LearnProvider,
+	isInferError,
+	INFER_MODEL_PREFIX,
+	INFER_PROVIDER_NAME,
+	InferProvider,
 	MemorySource,
 	SerialExecutor,
 } from '@src/core'
@@ -51,7 +51,7 @@ import {
 	IMAGE_CHAT_PROJECTOR,
 	IMAGE_CHAT_REPLY,
 	JPEG_CHAT_REPLY,
-	LEARN_PROVIDER_REFUSALS,
+	INFER_PROVIDER_REFUSALS,
 	readPNGFixture,
 	PROVIDER_ADMISSIONS,
 	PROVIDER_CASES,
@@ -84,7 +84,7 @@ const SIGNAL = new AbortController().signal
 const BLOCKS = 4 * TINY_ARCHITECTURE.layers
 const HYBRID_BLOCKS = 4 * TINY_HYBRID_ARCHITECTURE.layers
 
-describe('LearnProvider', () => {
+describe('InferProvider', () => {
 	it.each(PROVIDER_STREAMS)(
 		'streams a reply through createAgent whose token chunks join to its content, %s',
 		async (_name, sampler, draws) => {
@@ -94,7 +94,7 @@ describe('LearnProvider', () => {
 				limit: 32,
 			})
 			onTestFinished(() => backbone.destroy())
-			const provider = new LearnProvider({ backbone, sampler })
+			const provider = new InferProvider({ backbone, sampler })
 			const run = createAgent(provider).stream({ prompt: { content: 'hi' } })
 			const chunks: AgentChunk[] = []
 			for await (const chunk of run.events) chunks.push(chunk)
@@ -133,7 +133,7 @@ describe('LearnProvider', () => {
 				limit: entry.context,
 			})
 			onTestFinished(() => backbone.destroy())
-			const provider = new LearnProvider({ backbone, ...entry.options })
+			const provider = new InferProvider({ backbone, ...entry.options })
 			const [deltas, result] = await collectProviderStream(
 				provider.stream(PROVIDER_MESSAGES, SIGNAL),
 			)
@@ -150,7 +150,7 @@ describe('LearnProvider', () => {
 		},
 	)
 
-	it.each(LEARN_PROVIDER_REFUSALS)(
+	it.each(INFER_PROVIDER_REFUSALS)(
 		'refuses %s with ARGUMENT, named in its context, before any forward',
 		async (_name, request, context) => {
 			const recording = createRecordingExecutor(new SerialExecutor())
@@ -159,7 +159,7 @@ describe('LearnProvider', () => {
 				limit: 32,
 			})
 			onTestFinished(() => backbone.destroy())
-			const provider = new LearnProvider({ backbone })
+			const provider = new InferProvider({ backbone })
 			const generated = await provider
 				.generate(request.messages, SIGNAL, request.tools, request.options)
 				.catch((error: unknown) => error)
@@ -168,7 +168,7 @@ describe('LearnProvider', () => {
 				.next()
 				.catch((error: unknown) => error)
 			for (const error of [generated, streamed]) {
-				expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
+				expect(isInferError(error) && [error.code, error.context]).toStrictEqual([
 					'ARGUMENT',
 					context,
 				])
@@ -186,7 +186,7 @@ describe('LearnProvider', () => {
 				limit: 32,
 			})
 			onTestFinished(() => backbone.destroy())
-			const provider = new LearnProvider({ backbone, sampler: { temperature: 0 }, limit: 2 })
+			const provider = new InferProvider({ backbone, sampler: { temperature: 0 }, limit: 2 })
 			expect(
 				await provider.generate(request.messages, SIGNAL, request.tools, request.options),
 			).toStrictEqual({
@@ -205,7 +205,7 @@ describe('LearnProvider', () => {
 			limit: 32,
 		})
 		onTestFinished(() => fresh.destroy())
-		const alone = await new LearnProvider({
+		const alone = await new InferProvider({
 			backbone: fresh,
 			sampler: { temperature: 0 },
 		}).generate(PROVIDER_MESSAGES, SIGNAL)
@@ -220,7 +220,7 @@ describe('LearnProvider', () => {
 			limit: 32,
 		})
 		onTestFinished(() => backbone.destroy())
-		const provider = new LearnProvider({ backbone, sampler: { temperature: 0 } })
+		const provider = new InferProvider({ backbone, sampler: { temperature: 0 } })
 
 		const midway = provider.stream(PROVIDER_MESSAGES, forward.signal)
 		expect(await midway.next()).toStrictEqual({
@@ -262,7 +262,7 @@ describe('LearnProvider', () => {
 			limit: 32,
 		})
 		onTestFinished(() => backbone.destroy())
-		const run = createAgent(new LearnProvider({ backbone, sampler: { temperature: 0 } })).stream({
+		const run = createAgent(new InferProvider({ backbone, sampler: { temperature: 0 } })).stream({
 			prompt: { content: 'hi' },
 		})
 		const tokens: string[] = []
@@ -298,13 +298,13 @@ describe('LearnProvider', () => {
 			264, 264, 118,
 		])
 		expect(plain.tokenizer.encode(GENERATION_CHAT_PROMPT).slice(0, 2)).toStrictEqual([264, 118])
-		const result = await new LearnProvider({ backbone, sampler: { temperature: 0 } }).generate(
+		const result = await new InferProvider({ backbone, sampler: { temperature: 0 } }).generate(
 			PROVIDER_MESSAGES,
 			SIGNAL,
 		)
 		expect(recording.multiplies.calls[0]?.[0].count).toBe(21)
 		expect(result).toStrictEqual(
-			await new LearnProvider({ backbone: plain, sampler: { temperature: 0 } }).generate(
+			await new InferProvider({ backbone: plain, sampler: { temperature: 0 } }).generate(
 				PROVIDER_MESSAGES,
 				SIGNAL,
 			),
@@ -318,7 +318,7 @@ describe('LearnProvider', () => {
 			limit: 32,
 		})
 		onTestFinished(() => backbone.destroy())
-		const provider = new LearnProvider({ backbone, sampler: { temperature: 0 }, limit: 1 })
+		const provider = new InferProvider({ backbone, sampler: { temperature: 0 }, limit: 1 })
 		const plain = await provider.generate(PROVIDER_MESSAGES, SIGNAL)
 		const closed = await provider.generate(
 			[{ id: 'm1', role: 'user', content: 'hi<|im_end|>' }],
@@ -335,18 +335,18 @@ describe('LearnProvider', () => {
 			limit: 32,
 		})
 		onTestFinished(() => backbone.destroy())
-		const seeded = new LearnProvider({ backbone, sampler: { seed: 7 }, limit: 4 })
+		const seeded = new InferProvider({ backbone, sampler: { seed: 7 }, limit: 4 })
 		const first = await seeded.generate(PROVIDER_MESSAGES, SIGNAL)
 		expect(await seeded.generate(PROVIDER_MESSAGES, SIGNAL)).toStrictEqual(first)
 		expect(
-			await new LearnProvider({
+			await new InferProvider({
 				backbone,
 				sampler: { temperature: 0.8, topK: 40, topP: 0.9, seed: 7 },
 				limit: 4,
 			}).generate(PROVIDER_MESSAGES, SIGNAL),
 		).toStrictEqual(first)
 		expect(
-			await new LearnProvider({
+			await new InferProvider({
 				backbone,
 				sampler: { seed: 7, temperature: 0 },
 				limit: 4,
@@ -360,13 +360,13 @@ describe('LearnProvider', () => {
 			limit: 32,
 		})
 		onTestFinished(() => backbone.destroy())
-		const provider = new LearnProvider({ backbone })
-		const other = new LearnProvider({ backbone })
-		expect(provider.model).toBe(`${LEARN_MODEL_PREFIX}${backbone.digest}`)
-		expect(provider.name).toBe(LEARN_PROVIDER_NAME)
+		const provider = new InferProvider({ backbone })
+		const other = new InferProvider({ backbone })
+		expect(provider.model).toBe(`${INFER_MODEL_PREFIX}${backbone.digest}`)
+		expect(provider.name).toBe(INFER_PROVIDER_NAME)
 		expect(provider.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
 		expect(other.id).not.toBe(provider.id)
-		const named = new LearnProvider({ backbone, id: 'provider-1', name: 'support' })
+		const named = new InferProvider({ backbone, id: 'provider-1', name: 'support' })
 		expect([named.id, named.name, named.model]).toStrictEqual([
 			'provider-1',
 			'support',
@@ -380,8 +380,8 @@ describe('LearnProvider', () => {
 			limit: 12,
 		})
 		onTestFinished(() => bare.destroy())
-		const missing = captureError(() => new LearnProvider({ backbone: bare }))
-		expect(isLearnError(missing) && [missing.code, missing.context]).toStrictEqual([
+		const missing = captureError(() => new InferProvider({ backbone: bare }))
+		expect(isInferError(missing) && [missing.code, missing.context]).toStrictEqual([
 			'FORMAT',
 			{ digest: bare.digest },
 		])
@@ -394,7 +394,7 @@ describe('LearnProvider', () => {
 			{ executor: new SerialExecutor(), limit: 12 },
 		)
 		onTestFinished(() => refused.destroy())
-		expect(captureError(() => new LearnProvider({ backbone: refused }))).toMatchObject({
+		expect(captureError(() => new InferProvider({ backbone: refused }))).toMatchObject({
 			code: 'FORMAT',
 		})
 		const backbone = await createBackbone(new MemorySource(CHAT), {
@@ -403,21 +403,21 @@ describe('LearnProvider', () => {
 		})
 		onTestFinished(() => backbone.destroy())
 		const sampler = captureError(
-			() => new LearnProvider({ backbone, sampler: { temperature: -1, topK: 0 } }),
+			() => new InferProvider({ backbone, sampler: { temperature: -1, topK: 0 } }),
 		)
-		expect(isLearnError(sampler) && [sampler.code, sampler.context]).toStrictEqual([
+		expect(isInferError(sampler) && [sampler.code, sampler.context]).toStrictEqual([
 			'ARGUMENT',
 			{ temperature: -1, topK: 0 },
 		])
 		const options = captureError(
 			() =>
-				new LearnProvider({
+				new InferProvider({
 					backbone,
 					limit: 0,
 					stop: ['', 'User:', String.fromCodePoint(0xd800)],
 				}),
 		)
-		expect(isLearnError(options) && [options.code, options.context]).toStrictEqual([
+		expect(isInferError(options) && [options.code, options.context]).toStrictEqual([
 			'ARGUMENT',
 			{ limit: 0, stop: [0, 2] },
 		])
@@ -433,7 +433,7 @@ describe('LearnProvider', () => {
 				limit: HYBRID_CHAT_LIMIT,
 			})
 			onTestFinished(() => backbone.destroy())
-			const provider = createLearnProvider({
+			const provider = createInferProvider({
 				backbone,
 				template: HYBRID_OPTION_TEMPLATE,
 				...options,
@@ -466,7 +466,7 @@ describe('LearnProvider', () => {
 			limit: HYBRID_CHAT_LIMIT,
 		})
 		onTestFinished(() => backbone.destroy())
-		const provider = new LearnProvider({
+		const provider = new InferProvider({
 			backbone,
 			template: HYBRID_OPTION_TEMPLATE,
 			sampler: { temperature: 0 },
@@ -496,15 +496,15 @@ describe('LearnProvider', () => {
 			executor: new SerialExecutor(),
 		})
 		onTestFinished(() => absent.destroy())
-		expect(captureError(() => new LearnProvider({ backbone: refused }))).toMatchObject({
+		expect(captureError(() => new InferProvider({ backbone: refused }))).toMatchObject({
 			code: 'FORMAT',
 		})
-		expect(captureError(() => new LearnProvider({ backbone: absent }))).toMatchObject({
+		expect(captureError(() => new InferProvider({ backbone: absent }))).toMatchObject({
 			code: 'FORMAT',
 			context: { digest: absent.digest },
 		})
 		for (const backbone of [admitted, refused, absent]) {
-			const provider = new LearnProvider({
+			const provider = new InferProvider({
 				backbone,
 				template: HYBRID_OPTION_TEMPLATE,
 				sampler: { temperature: 0 },
@@ -513,7 +513,7 @@ describe('LearnProvider', () => {
 			const result = await provider.generate(PROVIDER_MESSAGES, SIGNAL)
 			expect(result.usage?.prompt).toBe(backbone.tokenizer.encode(HYBRID_CHAT_PROMPT).length)
 		}
-		const written = new LearnProvider({
+		const written = new InferProvider({
 			backbone: admitted,
 			template: '{% for message in messages %}{{ message.content }}{% endfor %}',
 			limit: 1,
@@ -521,7 +521,7 @@ describe('LearnProvider', () => {
 		expect((await written.generate(PROVIDER_MESSAGES, SIGNAL)).usage?.prompt).toBe(
 			admitted.tokenizer.encode('hi').length,
 		)
-		const markers = new LearnProvider({
+		const markers = new InferProvider({
 			backbone: admitted,
 			template: '{{ bos_token }}{{ eos_token }}',
 			limit: 1,
@@ -536,9 +536,9 @@ describe('LearnProvider', () => {
 		})
 		onTestFinished(() => backbone.destroy())
 		expect(
-			captureError(() => new LearnProvider({ backbone, template: '{{ messages | upper }}' })),
+			captureError(() => new InferProvider({ backbone, template: '{{ messages | upper }}' })),
 		).toMatchObject({ code: 'FORMAT', context: { feature: 'upper' } })
-		const advanced = new LearnProvider({
+		const advanced = new InferProvider({
 			backbone,
 			template:
 				"{%- set ns = namespace(text='') %}{%- for m in messages %}{%- set ns.text = ns.text ~ (m.content | tojson) %}{%- endfor %}{{ ns.text }}",
@@ -548,7 +548,7 @@ describe('LearnProvider', () => {
 		for (const given of [null, 7]) {
 			const options = { backbone }
 			Reflect.set(options, 'template', given)
-			expect(captureError(() => new LearnProvider(options))).toMatchObject({ code: 'ARGUMENT' })
+			expect(captureError(() => new InferProvider(options))).toMatchObject({ code: 'ARGUMENT' })
 		}
 	})
 
@@ -565,7 +565,7 @@ describe('LearnProvider', () => {
 			recorded.backbone,
 			'<think>plan the reply</think>final answer',
 		)
-		const provider = new LearnProvider({ backbone: scripted, template, think: true })
+		const provider = new InferProvider({ backbone: scripted, template, think: true })
 		const run = createAgent(provider).stream({ prompt: { content: 'hi' } })
 		const chunks: AgentChunk[] = []
 		for await (const chunk of run.events) chunks.push(chunk)
@@ -584,7 +584,7 @@ describe('LearnProvider', () => {
 		).toBe('final answer')
 		expect(result).toMatchObject({ content: 'final answer', thinking: 'plan the reply' })
 
-		const direct = new LearnProvider({ backbone: recorded.backbone, template, limit: 1 })
+		const direct = new InferProvider({ backbone: recorded.backbone, template, limit: 1 })
 		await direct.generate(PROVIDER_MESSAGES, SIGNAL, undefined, { think: true })
 		await direct.generate(PROVIDER_MESSAGES, SIGNAL, undefined, { think: false })
 		await direct.generate(PROVIDER_MESSAGES, SIGNAL)
@@ -599,7 +599,7 @@ describe('LearnProvider', () => {
 			executor: new SerialExecutor(),
 			limit: 21,
 		})
-		const provider = new LearnProvider({ backbone: full })
+		const provider = new InferProvider({ backbone: full })
 		await expect(provider.generate(PROVIDER_MESSAGES, SIGNAL)).rejects.toMatchObject({
 			code: 'ARGUMENT',
 			context: { rows: 21 },
@@ -608,7 +608,7 @@ describe('LearnProvider', () => {
 		const destroyed = await provider
 			.generate(PROVIDER_MESSAGES, SIGNAL)
 			.catch((error: unknown) => error)
-		expect(isLearnError(destroyed) && destroyed.code).toBe('DESTROYED')
+		expect(isInferError(destroyed) && destroyed.code).toBe('DESTROYED')
 		expect(isProviderAbortError(destroyed)).toBe(false)
 	})
 
@@ -621,7 +621,7 @@ describe('LearnProvider', () => {
 		onTestFinished(() => inner.destroy())
 		const recording = createRecordingBackbone(inner)
 		const backbone = createScriptedBackbone(recording.backbone, QWEN35_REFUND_REPLY)
-		const provider = createLearnProvider({
+		const provider = createInferProvider({
 			backbone,
 			format: createQwen35Format(),
 			sampler: { temperature: 0 },
@@ -669,7 +669,7 @@ describe('LearnProvider', () => {
 			limit: HYBRID_CHAT_LIMIT,
 		})
 		onTestFinished(() => inner.destroy())
-		const provider = new LearnProvider({
+		const provider = new InferProvider({
 			backbone: createScriptedBackbone(inner, 'The order is late.\n</think>\n\nIt ships today.'),
 			format: createQwen35Format(),
 		})
@@ -700,13 +700,13 @@ describe('LearnProvider', () => {
 		onTestFinished(() => backbone.destroy())
 		const error = captureError(
 			() =>
-				new LearnProvider({
+				new InferProvider({
 					backbone,
 					template: HYBRID_OPTION_TEMPLATE,
 					format: createQwen35Format(),
 				}),
 		)
-		expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
+		expect(isInferError(error) && [error.code, error.context]).toStrictEqual([
 			'ARGUMENT',
 			{ format: true },
 		])
@@ -718,7 +718,7 @@ describe('LearnProvider', () => {
 			await Promise.all([backbone.destroy(), encoder.destroy()])
 		})
 		const format = createQwen35Format()
-		const provider = new LearnProvider({
+		const provider = new InferProvider({
 			backbone,
 			encoder,
 			format,
@@ -765,7 +765,7 @@ describe('LearnProvider', () => {
 			await Promise.all([backbone.destroy(), encoder.destroy()])
 		})
 		const format = createQwen35Format()
-		const provider = new LearnProvider({
+		const provider = new InferProvider({
 			backbone,
 			encoder,
 			format,
@@ -802,7 +802,7 @@ describe('LearnProvider', () => {
 		onTestFinished(async () => {
 			await Promise.all([backbone.destroy(), encoder.destroy()])
 		})
-		const provider = new LearnProvider({ backbone, format: createQwen35Format() })
+		const provider = new InferProvider({ backbone, format: createQwen35Format() })
 		const image = IMAGE_CHAT_FILES.color.slice(IMAGE_CHAT_FILES.color.indexOf(',') + 1)
 		await expect(
 			provider.generate(
@@ -823,9 +823,9 @@ describe('LearnProvider', () => {
 		})
 		onTestFinished(() => plain.destroy())
 		const error = captureError(
-			() => new LearnProvider({ backbone: plain, encoder, format: createQwen35Format() }),
+			() => new InferProvider({ backbone: plain, encoder, format: createQwen35Format() }),
 		)
-		expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
+		expect(isInferError(error) && [error.code, error.context]).toStrictEqual([
 			'ARGUMENT',
 			{ sections: false, tokens: false },
 		])
@@ -838,7 +838,7 @@ describe('LearnProvider', () => {
 		onTestFinished(async () => {
 			await Promise.all([backbone.destroy(), encoder.destroy()])
 		})
-		const provider = new LearnProvider({ backbone, encoder, format: createQwen35Format() })
+		const provider = new InferProvider({ backbone, encoder, format: createQwen35Format() })
 		const images = [IMAGE_CHAT_FILES.color, IMAGE_CHAT_FILES.palette].map((url) =>
 			url.slice(url.indexOf(',') + 1),
 		)
@@ -856,7 +856,7 @@ describe('LearnProvider', () => {
 		onTestFinished(async () => {
 			await Promise.all([backbone.destroy(), encoder.destroy()])
 		})
-		const provider = new LearnProvider({ backbone, encoder, format: createQwen35Format() })
+		const provider = new InferProvider({ backbone, encoder, format: createQwen35Format() })
 		const image = IMAGE_CHAT_FILES.color.slice(IMAGE_CHAT_FILES.color.indexOf(',') + 1)
 		await expect(
 			provider.generate(
@@ -880,7 +880,7 @@ describe('LearnProvider', () => {
 		onTestFinished(async () => {
 			await Promise.all([backbone.destroy(), encoder.destroy()])
 		})
-		const provider = new LearnProvider({
+		const provider = new InferProvider({
 			backbone,
 			encoder,
 			format: createQwen35Format(),
@@ -916,7 +916,7 @@ describe('LearnProvider', () => {
 		onTestFinished(async () => {
 			await Promise.all([backbone.destroy(), encoder.destroy()])
 		})
-		const provider = new LearnProvider({ backbone, encoder, format: createQwen35Format() })
+		const provider = new InferProvider({ backbone, encoder, format: createQwen35Format() })
 		const error = await provider.generate(messages, controller.signal).then(
 			() => undefined,
 			(reason: unknown) => reason,
@@ -937,7 +937,7 @@ describe('LearnProvider', () => {
 		onTestFinished(async () => {
 			await Promise.all([backbone.destroy(), encoder.destroy()])
 		})
-		const provider = new LearnProvider({ backbone, encoder, format: createQwen35Format() })
+		const provider = new InferProvider({ backbone, encoder, format: createQwen35Format() })
 		const image = IMAGE_CHAT_FILES.color.slice(IMAGE_CHAT_FILES.color.indexOf(',') + 1)
 		const error = await provider
 			.generate(
@@ -964,7 +964,7 @@ describe('LearnProvider', () => {
 		const fresh = new Backbone(await createBackboneOptions(CHAT, 96))
 		onTestFinished(() => fresh.destroy())
 		const settings = { sampler: { temperature: 0 }, limit: 3 }
-		const provider = new LearnProvider({ backbone, ...settings })
+		const provider = new InferProvider({ backbone, ...settings })
 		const opening: Message = { id: 'first', role: 'user', content: 'hi' }
 		const reply = await provider.generate([opening], SIGNAL)
 		await provider.generate(
@@ -982,7 +982,7 @@ describe('LearnProvider', () => {
 		expect(recording.commands.calls[loaded + 1]).toStrictEqual(['predict', expect.any(Number)])
 		expect(recording.commands.calls[loaded + 1]?.[1]).toBeGreaterThan(0)
 		expect(resumed).toStrictEqual(
-			await new LearnProvider({ backbone: fresh, ...settings }).generate(turn, SIGNAL),
+			await new InferProvider({ backbone: fresh, ...settings }).generate(turn, SIGNAL),
 		)
 	})
 
@@ -1005,7 +1005,7 @@ describe('LearnProvider', () => {
 		})
 		onTestFinished(() => backbone.destroy())
 		for (const sampler of [{ temperature: 0 }, { temperature: 0.8, seed: 7 }]) {
-			const provider = new LearnProvider({ backbone, sampler, limit: 96 })
+			const provider = new InferProvider({ backbone, sampler, limit: 96 })
 			const result = await createAgent(provider).generate({
 				prompt: { content: 'hi' },
 				schema,
@@ -1021,7 +1021,7 @@ describe('LearnProvider', () => {
 			limit: 128,
 		})
 		onTestFinished(() => hybrid.destroy())
-		const qwenProvider = new LearnProvider({
+		const qwenProvider = new InferProvider({
 			backbone: hybrid,
 			format: createQwen35Format(),
 			sampler: { temperature: 0 },
@@ -1041,19 +1041,19 @@ describe('LearnProvider', () => {
 			limit: 64,
 		})
 		onTestFinished(() => backbone.destroy())
-		const provider = new LearnProvider({ backbone, format: createQwen35Format() })
+		const provider = new InferProvider({ backbone, format: createQwen35Format() })
 		const unsat = await provider
 			.generate(PROVIDER_MESSAGES, SIGNAL, undefined, { schema: { type: 'string', enum: [] } })
 			.catch((error: unknown) => error)
-		expect(isLearnError(unsat) && unsat.code).toBe('ARGUMENT')
+		expect(isInferError(unsat) && unsat.code).toBe('ARGUMENT')
 		const withThink = await provider
 			.generate(PROVIDER_MESSAGES, SIGNAL, undefined, {
 				think: true,
 				schema: { type: 'boolean' },
 			})
 			.catch((error: unknown) => error)
-		expect(isLearnError(withThink) && withThink.code).toBe('ARGUMENT')
-		const defaultThink = new LearnProvider({
+		expect(isInferError(withThink) && withThink.code).toBe('ARGUMENT')
+		const defaultThink = new InferProvider({
 			backbone,
 			format: createQwen35Format(),
 			think: true,
@@ -1061,7 +1061,7 @@ describe('LearnProvider', () => {
 		const fromDefault = await defaultThink
 			.generate(PROVIDER_MESSAGES, SIGNAL, undefined, { schema: { type: 'boolean' } })
 			.catch((error: unknown) => error)
-		expect(isLearnError(fromDefault) && fromDefault.code).toBe('ARGUMENT')
+		expect(isInferError(fromDefault) && fromDefault.code).toBe('ARGUMENT')
 		expect(recording.multiplies.count).toBe(0)
 	})
 
@@ -1071,7 +1071,7 @@ describe('LearnProvider', () => {
 			limit: HYBRID_CHAT_LIMIT,
 		})
 		onTestFinished(() => inner.destroy())
-		const provider = new LearnProvider({
+		const provider = new InferProvider({
 			backbone: createScriptedBackbone(inner, 'plain answer'),
 			format: createQwen35Format(),
 			model: 'custom-qwen',
@@ -1082,7 +1082,7 @@ describe('LearnProvider', () => {
 		const noThink = await provider.generate(PROVIDER_MESSAGES, SIGNAL)
 		expect(noThink.content).toBe('plain answer')
 		expect(noThink.thinking).toBeUndefined()
-		const overridden = new LearnProvider({
+		const overridden = new InferProvider({
 			backbone: createScriptedBackbone(inner, 'reasoning\n</think>\n\nanswer'),
 			format: createQwen35Format(),
 			think: false,
@@ -1109,7 +1109,7 @@ describe('LearnProvider', () => {
 			await forward.destroy()
 			await options.executor.destroy()
 		})
-		const provider = createLearnProvider({
+		const provider = createInferProvider({
 			backbone: scheduler,
 			sampler: { temperature: 0 },
 			limit: 4,
@@ -1130,7 +1130,7 @@ describe('LearnProvider', () => {
 			limit: 16,
 		})
 		onTestFinished(() => backbone.destroy())
-		const truncated = new LearnProvider({
+		const truncated = new InferProvider({
 			backbone,
 			sampler: { temperature: 0 },
 			truncate: true,
@@ -1146,7 +1146,7 @@ describe('LearnProvider', () => {
 		})
 		onTestFinished(() => tiny.destroy())
 		await expect(
-			new LearnProvider({ backbone: tiny, truncate: true }).generate(PROVIDER_MESSAGES, SIGNAL),
+			new InferProvider({ backbone: tiny, truncate: true }).generate(PROVIDER_MESSAGES, SIGNAL),
 		).rejects.toMatchObject({ code: 'ARGUMENT', context: { rows: 0 } })
 	})
 
@@ -1158,7 +1158,7 @@ describe('LearnProvider', () => {
 		})
 		onTestFinished(() => inner.destroy())
 		const delayed = createDelayedBackbone(inner, 200)
-		const provider = new LearnProvider({
+		const provider = new InferProvider({
 			backbone: delayed,
 			sampler: { temperature: 0 },
 			timeout: 120,
@@ -1187,13 +1187,13 @@ describe('LearnProvider', () => {
 		onTestFinished(async () => {
 			await Promise.all([backbone.destroy(), drafter.destroy()])
 		})
-		const undrafted = await new LearnProvider({
+		const undrafted = await new InferProvider({
 			backbone,
 			template: HYBRID_OPTION_TEMPLATE,
 			sampler: { temperature: 0 },
 			limit: 4,
 		}).generate(PROVIDER_MESSAGES, SIGNAL)
-		const drafted = await new LearnProvider({
+		const drafted = await new InferProvider({
 			backbone,
 			template: HYBRID_OPTION_TEMPLATE,
 			sampler: { temperature: 0 },

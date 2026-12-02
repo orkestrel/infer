@@ -88,8 +88,8 @@ import type {
 	GGUFValue,
 	HeadRecord,
 	HeadWeights,
-	LearnErrorContext,
-	LearnProviderOptions,
+	InferErrorContext,
+	InferProviderOptions,
 	MemoryLayout,
 	MultiplyCommand,
 	OptimizerStep,
@@ -255,7 +255,7 @@ import {
 	KERNEL_GROUP,
 	KERNEL_PAGES,
 	KERNEL_TILE,
-	LEARN_PROVIDER_SAMPLER,
+	INFER_PROVIDER_SAMPLER,
 	LITTLE_ENDIAN,
 	MEMORY_ALIGNMENT,
 	MULTIPLY_LOCALS,
@@ -308,7 +308,7 @@ import {
 	TOOL_ID_PREFIX,
 } from './constants.js'
 import { headRecordContract } from './contracts.js'
-import { isLearnError, LearnError } from './errors.js'
+import { isInferError, InferError } from './errors.js'
 import { parseGoFloat, parseGoInteger } from './parsers.js'
 import {
 	isAbsent,
@@ -379,7 +379,7 @@ export function renderNumber(value: unknown): string {
  *
  * @example
  * ```ts
- * checkFaults([[{ limit: 0 }, false, 'its limit is 0']], (named) => `A run refuses: ${named}.`) // throws a LearnError with the ARGUMENT code
+ * checkFaults([[{ limit: 0 }, false, 'its limit is 0']], (named) => `A run refuses: ${named}.`) // throws a InferError with the ARGUMENT code
  * ```
  */
 export function checkFaults(
@@ -388,7 +388,7 @@ export function checkFaults(
 ): void {
 	const found = faults.filter(([, valid]) => !valid)
 	if (found.length === 0) return
-	throw new LearnError(render(found.map(([, , fault]) => fault).join('; ')), {
+	throw new InferError(render(found.map(([, , fault]) => fault).join('; ')), {
 		code: 'ARGUMENT',
 		context: Object.fromEntries(found.flatMap(([detail]) => Object.entries(detail))),
 	})
@@ -414,12 +414,12 @@ export function buildLimitFault(limit: unknown): CheckFault {
 }
 
 /**
- * Builds the learn error a byte source raises for a host failure.
+ * Builds the infer error a byte source raises for a host failure.
  *
  * @remarks
  * When the signal has aborted by the time the failure is wrapped, it builds an `ABORT` error carrying
  * the signal's reason, whatever the failure, because a host rejects an aborted request with its own
- * error or with the reason itself, which may be a learn error. Otherwise it returns a learn error
+ * error or with the reason itself, which may be an infer error. Otherwise it returns an infer error
  * unchanged, and every other failure becomes a `SOURCE` error carrying it as the cause.
  *
  * @param cause - The caught failure
@@ -436,15 +436,15 @@ export function buildSourceError(
 	cause: unknown,
 	message: string,
 	signal?: AbortSignal,
-): LearnError {
+): InferError {
 	if (signal?.aborted === true) {
-		return new LearnError('The read was aborted by its signal.', {
+		return new InferError('The read was aborted by its signal.', {
 			code: 'ABORT',
 			cause: signal.reason,
 		})
 	}
-	if (isLearnError(cause)) return cause
-	return new LearnError(message, { code: 'SOURCE', cause })
+	if (isInferError(cause)) return cause
+	return new InferError(message, { code: 'SOURCE', cause })
 }
 
 /**
@@ -460,18 +460,18 @@ export function buildSourceError(
  *
  * @example
  * ```ts
- * checkRead(0, 4, 2) // throws LearnError { code: 'SOURCE' }
+ * checkRead(0, 4, 2) // throws InferError { code: 'SOURCE' }
  * ```
  */
 export function checkRead(offset: number, length: number, size: number): void {
 	if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 0) {
-		throw new LearnError(
+		throw new InferError(
 			`A read takes a non-negative integer offset and length; it received offset ${String(offset)} and length ${String(length)}.`,
 			{ code: 'ARGUMENT', context: { offset, length } },
 		)
 	}
 	if (offset + length > size) {
-		throw new LearnError(
+		throw new InferError(
 			`The read of bytes ${offset} to ${offset + length} ends past the ${size}-byte file.`,
 			{ code: 'SOURCE', context: { offset, length, size } },
 		)
@@ -489,12 +489,12 @@ export function checkRead(offset: number, length: number, size: number): void {
  *
  * @example
  * ```ts
- * checkSourceSize(-1, 'A file source') // throws LearnError { code: 'ARGUMENT', context: { size: -1 } }
+ * checkSourceSize(-1, 'A file source') // throws InferError { code: 'ARGUMENT', context: { size: -1 } }
  * ```
  */
 export function checkSourceSize(size: number, subject: string): void {
 	if (matchesCount(size, 0)) return
-	throw new LearnError(
+	throw new InferError(
 		`${subject} takes a non-negative integer size; it received ${String(size)}.`,
 		{ code: 'ARGUMENT', context: { size } },
 	)
@@ -512,12 +512,12 @@ export function checkSourceSize(size: number, subject: string): void {
  *
  * @example
  * ```ts
- * checkSourcePiece(0, 'A file source') // throws LearnError { code: 'ARGUMENT', context: { piece: 0 } }
+ * checkSourcePiece(0, 'A file source') // throws InferError { code: 'ARGUMENT', context: { piece: 0 } }
  * ```
  */
 export function checkSourcePiece(piece: number, subject: string): void {
 	if (matchesCount(piece, 1) && piece <= PIECE_LIMIT) return
-	throw new LearnError(
+	throw new InferError(
 		`${subject} takes a piece from 1 to ${PIECE_LIMIT} bytes; it received ${String(piece)}.`,
 		{ code: 'ARGUMENT', context: { piece } },
 	)
@@ -592,7 +592,7 @@ export function renderRangeResponse(response: Response): string {
 }
 
 /**
- * Sends one byte-range request and returns the response, mapping a failure to a learn error.
+ * Sends one byte-range request and returns the response, mapping a failure to an infer error.
  *
  * @remarks
  * Rejects with the `ABORT` code when the signal aborts, and with the `SOURCE` code, carrying the
@@ -625,7 +625,7 @@ export async function requestRange(
 }
 
 /**
- * Reads a response's whole body, mapping a failure to a learn error.
+ * Reads a response's whole body, mapping a failure to an infer error.
  *
  * @remarks
  * Rejects with the `ABORT` code when the signal aborts, and with the `SOURCE` code, carrying the
@@ -793,12 +793,12 @@ export function findGGUFFormat(code: number): GGUFFormat | undefined {
  *
  * @example
  * ```ts
- * checkBytes(new DataView(new ArrayBuffer(4)), 0, 8) // throws LearnError { code: 'FORMAT' }
+ * checkBytes(new DataView(new ArrayBuffer(4)), 0, 8) // throws InferError { code: 'FORMAT' }
  * ```
  */
 export function checkBytes(view: DataView, offset: number, length: number): void {
 	if (offset + length <= view.byteLength) return
-	throw new LearnError(
+	throw new InferError(
 		`The GGUF header is truncated: it needs bytes ${offset} to ${offset + length}, past the ${view.byteLength} bytes it holds.`,
 		{ code: 'FORMAT', context: { offset, end: offset + length, available: view.byteLength } },
 	)
@@ -812,11 +812,11 @@ export function checkBytes(view: DataView, offset: number, length: number): void
  *
  * @example
  * ```ts
- * extractTruncation(new LearnError('Truncated.', { code: 'FORMAT', context: { end: 40 } })) // 40
+ * extractTruncation(new InferError('Truncated.', { code: 'FORMAT', context: { end: 40 } })) // 40
  * ```
  */
 export function extractTruncation(error: unknown): number | undefined {
-	if (!isLearnError(error) || error.code !== 'FORMAT') return undefined
+	if (!isInferError(error) || error.code !== 'FORMAT') return undefined
 	const end = error.context?.['end']
 	return isNumber(end) ? end : undefined
 }
@@ -843,7 +843,7 @@ export function readGGUFCount(view: DataView, offset: number, limit: number): nu
 	checkBytes(view, offset, 8)
 	const count = view.getBigUint64(offset, true)
 	if (count > BigInt(Math.max(0, Math.floor(limit)))) {
-		throw new LearnError(
+		throw new InferError(
 			`The GGUF header declares a count of ${count} at byte ${offset}; the file has room for at most ${Math.max(0, Math.floor(limit))}.`,
 			{ code: 'FORMAT', context: { offset, count: String(count), limit } },
 		)
@@ -873,7 +873,7 @@ export function readGGUFString(
 	checkBytes(view, offset + 8, length)
 	const text = decodeUTF8(new Uint8Array(view.buffer, view.byteOffset + offset + 8, length))
 	if (text === undefined) {
-		throw new LearnError(`The GGUF string at byte ${offset} is not well-formed UTF-8.`, {
+		throw new InferError(`The GGUF string at byte ${offset} is not well-formed UTF-8.`, {
 			code: 'FORMAT',
 			context: { offset, length },
 		})
@@ -965,7 +965,7 @@ export function readGGUFBoolean(view: DataView, offset: number): boolean {
 	checkBytes(view, offset, 1)
 	const byte = view.getUint8(offset)
 	if (byte > 1) {
-		throw new LearnError(`The GGUF boolean at byte ${offset} holds ${byte}, neither 0 nor 1.`, {
+		throw new InferError(`The GGUF boolean at byte ${offset} holds ${byte}, neither 0 nor 1.`, {
 			code: 'FORMAT',
 			context: { offset, byte },
 		})
@@ -999,7 +999,7 @@ export function readGGUFValue(
 ): readonly [value: GGUFValue, end: number] {
 	const encoding = findGGUFEncoding(code)
 	if (encoding === undefined) {
-		throw new LearnError(
+		throw new InferError(
 			`The GGUF value at byte ${offset} names encoding ${code}, which no GGUF encoding defines.`,
 			{ code: 'FORMAT', context: { offset, encoding: code } },
 		)
@@ -1054,7 +1054,7 @@ export function readGGUFArray(
 	const code = view.getUint32(offset, true)
 	const element = findGGUFEncoding(code)
 	if (element === undefined || element === 'array') {
-		throw new LearnError(
+		throw new InferError(
 			`The GGUF array at byte ${offset} holds elements of encoding ${code}; an array holds numbers, booleans, or strings.`,
 			{ code: 'FORMAT', context: { offset, element: code } },
 		)
@@ -1152,7 +1152,7 @@ export function readGGUFMetadata(
 		([key], index) => entries.findIndex(([other]) => other === key) !== index,
 	)
 	if (repeated !== undefined) {
-		throw new LearnError(`The GGUF header holds the key ${quoteFaultText(repeated[0])} twice.`, {
+		throw new InferError(`The GGUF header holds the key ${quoteFaultText(repeated[0])} twice.`, {
 			code: 'FORMAT',
 			context: { key: repeated[0] },
 		})
@@ -1189,7 +1189,7 @@ export function readGGUFTensorRecord(
 	checkBytes(view, after, 4)
 	const rank = view.getUint32(after, true)
 	if (rank < 1 || rank > GGUF_DIMENSION_LIMIT) {
-		throw new LearnError(
+		throw new InferError(
 			`The GGUF tensor ${quoteFaultText(name)} declares ${rank} dimensions; a tensor has 1 to ${GGUF_DIMENSION_LIMIT}.`,
 			{ code: 'FORMAT', context: { offset, name, rank } },
 		)
@@ -1199,7 +1199,7 @@ export function readGGUFTensorRecord(
 	const dimensions = Array.from({ length: rank }, (_, index) => {
 		const extent = view.getBigUint64(start + index * 8, true)
 		if (extent < 1n || extent > BigInt(size)) {
-			throw new LearnError(
+			throw new InferError(
 				`The GGUF tensor ${quoteFaultText(name)} declares an extent of ${extent}; an extent is 1 to the file's ${size} bytes.`,
 				{ code: 'FORMAT', context: { offset, name, extent: String(extent) } },
 			)
@@ -1210,7 +1210,7 @@ export function readGGUFTensorRecord(
 	const format = findGGUFFormat(code)
 	if (format === undefined) {
 		const named = findGGMLType(code)
-		throw new LearnError(
+		throw new InferError(
 			`The GGUF tensor ${quoteFaultText(name)} has format ${named === undefined ? String(code) : `${named} (${code})`}; the runtime reads ${Object.entries(
 				GGUF_FORMATS,
 			)
@@ -1220,14 +1220,14 @@ export function readGGUFTensorRecord(
 		)
 	}
 	if (!matchesBlocks(dimensions, format)) {
-		throw new LearnError(
+		throw new InferError(
 			`The GGUF tensor ${quoteFaultText(name)} is ${format} with an innermost extent of ${dimensions[0]}; each row holds whole blocks of ${GGUF_BLOCKS[format].elements} elements.`,
 			{ code: 'FORMAT', context: { offset, name, format, extent: dimensions[0] } },
 		)
 	}
 	const position = view.getBigUint64(start + rank * 8 + 4, true)
 	if (position > BigInt(size)) {
-		throw new LearnError(
+		throw new InferError(
 			`The GGUF tensor ${quoteFaultText(name)} starts at data offset ${position}, past the ${size}-byte file.`,
 			{ code: 'FORMAT', context: { offset, name, position: String(position) } },
 		)
@@ -1308,14 +1308,14 @@ export function readGGUFHeader(bytes: Uint8Array, size: number = bytes.length): 
 	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
 	checkBytes(view, 0, 24)
 	if (view.getUint32(0, true) !== GGUF_MAGIC) {
-		throw new LearnError('The file does not open with the GGUF magic bytes.', {
+		throw new InferError('The file does not open with the GGUF magic bytes.', {
 			code: 'FORMAT',
 			context: { offset: 0, magic: view.getUint32(0, true) },
 		})
 	}
 	const version = view.getUint32(4, true)
 	if (!GGUF_VERSIONS.some((supported) => supported === version)) {
-		throw new LearnError(
+		throw new InferError(
 			`The file is GGUF version ${version}; the reader reads versions ${GGUF_VERSIONS.join(' and ')}.`,
 			{ code: 'FORMAT', context: { offset: 4, version } },
 		)
@@ -1326,7 +1326,7 @@ export function readGGUFHeader(bytes: Uint8Array, size: number = bytes.length): 
 	const [tensors, end] = readGGUFTensors(view, after, tensorCount, size)
 	const alignment = resolveAlignment(metadata.get(GGUF_KEYS.alignment))
 	if (alignment === undefined) {
-		throw new LearnError(`The ${GGUF_KEYS.alignment} key does not hold a positive uint32.`, {
+		throw new InferError(`The ${GGUF_KEYS.alignment} key does not hold a positive uint32.`, {
 			code: 'FORMAT',
 			context: { key: GGUF_KEYS.alignment },
 		})
@@ -1334,14 +1334,14 @@ export function readGGUFHeader(bytes: Uint8Array, size: number = bytes.length): 
 	const offset = alignOffset(end, alignment)
 	const named = new Set(tensors.map((tensor) => tensor.name))
 	if (named.size !== tensors.length) {
-		throw new LearnError('The GGUF header names one tensor twice.', { code: 'FORMAT' })
+		throw new InferError('The GGUF header names one tensor twice.', { code: 'FORMAT' })
 	}
 	const defect = tensors.find(
 		(tensor) =>
 			tensor.offset % alignment !== 0 || offset + tensor.offset + computeTensorBytes(tensor) > size,
 	)
 	if (defect !== undefined) {
-		throw new LearnError(
+		throw new InferError(
 			`The GGUF tensor ${quoteFaultText(defect.name)} spans data bytes ${defect.offset} to ${defect.offset + computeTensorBytes(defect)}; its offset must be a multiple of ${alignment} and its data must end within the ${size - offset} bytes after the header.`,
 			{
 				code: 'FORMAT',
@@ -1382,7 +1382,7 @@ export async function readGGUFPrefix(
 	const end = extractTruncation(outcome.error)
 	if (end === undefined || length >= source.size) throw outcome.error
 	if (end > GGUF_HEADER_LIMIT) {
-		throw new LearnError(
+		throw new InferError(
 			`The GGUF header needs ${end} bytes, past the ${GGUF_HEADER_LIMIT}-byte header limit.`,
 			{ code: 'FORMAT', context: { end, limit: GGUF_HEADER_LIMIT } },
 		)
@@ -1514,7 +1514,7 @@ export function narrowHalf(bits: number): number {
 export function readBlockScale(view: DataView, offset: number, format: GGUFFormat): number {
 	const scale = widenHalf(view.getUint16(offset, true))
 	if (Number.isFinite(scale)) return scale
-	throw new LearnError(
+	throw new InferError(
 		`A ${format} block at data byte ${offset} stores a scale that is ${Number.isNaN(scale) ? 'NaN' : 'infinite'}; the reader refuses a non-finite scale.`,
 		{ code: 'FORMAT', context: { format, offset } },
 	)
@@ -1749,7 +1749,7 @@ export function decodeQ6K(bytes: Uint8Array): Float32Array<ArrayBuffer> {
 export function widenTensor(bytes: Uint8Array, format: GGUFFormat): Float32Array<ArrayBuffer> {
 	const width = GGUF_BLOCKS[format].bytes
 	if (bytes.length % width !== 0) {
-		throw new LearnError(
+		throw new InferError(
 			`A ${format} tensor's data is a multiple of ${width} bytes; it received ${bytes.length}.`,
 			{ code: 'ARGUMENT', context: { format, bytes: bytes.length } },
 		)
@@ -1849,14 +1849,14 @@ export function joinBytes(parts: readonly Uint8Array[]): Uint8Array<ArrayBuffer>
  *
  * @example
  * ```ts
- * checkGGUFNumber('uint8', 256) // throws LearnError { code: 'ARGUMENT' }
+ * checkGGUFNumber('uint8', 256) // throws InferError { code: 'ARGUMENT' }
  * ```
  */
 export function checkGGUFNumber(encoding: GGUFNumberEncoding, value: number): void {
 	if (encoding === 'float32' || encoding === 'float64') return
 	const [lowest, highest] = GGUF_INTEGER_BOUNDS[encoding]
 	if (Number.isInteger(value) && value >= lowest && value <= highest) return
-	throw new LearnError(
+	throw new InferError(
 		`A ${encoding} value is an integer from ${lowest} to ${highest}; it received ${String(value)}.`,
 		{ code: 'ARGUMENT', context: { encoding, value } },
 	)
@@ -1937,7 +1937,7 @@ export function encodeGGUFBigInts(
 	const [lowest, highest] = GGUF_BIGINT_BOUNDS[encoding]
 	const outside = values.find((value) => value < lowest || value > highest)
 	if (outside !== undefined) {
-		throw new LearnError(
+		throw new InferError(
 			`A ${encoding} value is from ${lowest} to ${highest}; it received ${outside}.`,
 			{ code: 'ARGUMENT', context: { encoding, value: String(outside) } },
 		)
@@ -2107,7 +2107,7 @@ export function checkGGUFTensors(
 	alignment: number,
 ): void {
 	if (new Set(tensors.map((tensor) => tensor.name)).size !== tensors.length) {
-		throw new LearnError('A GGUF file names each tensor once; two tensors share a name.', {
+		throw new InferError('A GGUF file names each tensor once; two tensors share a name.', {
 			code: 'ARGUMENT',
 		})
 	}
@@ -2123,7 +2123,7 @@ export function checkGGUFTensors(
 			tensor.offset + computeTensorBytes(tensor) > size,
 	)
 	if (defect !== undefined) {
-		throw new LearnError(
+		throw new InferError(
 			`The tensor ${quoteFaultText(defect.name)} needs 1 to ${GGUF_DIMENSION_LIMIT} positive extents, an innermost extent of whole ${defect.format} blocks of ${GGUF_BLOCKS[defect.format].elements} elements, and an offset that is a multiple of ${alignment} whose data ends within the ${size} data bytes.`,
 			{
 				code: 'ARGUMENT',
@@ -2133,7 +2133,7 @@ export function checkGGUFTensors(
 	}
 	const overlap = findTensorOverlap(tensors)
 	if (overlap !== undefined) {
-		throw new LearnError(
+		throw new InferError(
 			`The tensor ${quoteFaultText(overlap.name)} overlaps the tensor before it.`,
 			{
 				code: 'ARGUMENT',
@@ -2175,7 +2175,7 @@ export function buildGGUF(
 ): Uint8Array<ArrayBuffer> {
 	const alignment = resolveAlignment(metadata.get(GGUF_KEYS.alignment))
 	if (alignment === undefined) {
-		throw new LearnError(`The ${GGUF_KEYS.alignment} key holds a positive uint32 when present.`, {
+		throw new InferError(`The ${GGUF_KEYS.alignment} key holds a positive uint32 when present.`, {
 			code: 'ARGUMENT',
 			context: { key: GGUF_KEYS.alignment },
 		})
@@ -2197,7 +2197,7 @@ export function buildGGUF(
 }
 
 /**
- * Throws a learn error with the `FORMAT` code naming a required metadata key a file lacks.
+ * Throws an infer error with the `FORMAT` code naming a required metadata key a file lacks.
  *
  * @param value - The value read for the key, or undefined when absent
  * @param key - The key
@@ -2210,7 +2210,7 @@ export function buildGGUF(
  */
 export function requireMetadata<T>(value: T | undefined, key: string): T {
 	if (value !== undefined) return value
-	throw new LearnError(`The file lacks the ${quoteFaultText(key)} metadata key.`, {
+	throw new InferError(`The file lacks the ${quoteFaultText(key)} metadata key.`, {
 		code: 'FORMAT',
 		context: { key },
 	})
@@ -2253,7 +2253,7 @@ export function readMetadataInteger(
 		default:
 			break
 	}
-	throw new LearnError(
+	throw new InferError(
 		`The ${quoteFaultText(key)} metadata key holds a ${value.encoding} value; it holds a safe integer.`,
 		{ code: 'FORMAT', context: { key, encoding: value.encoding } },
 	)
@@ -2304,7 +2304,7 @@ export function readMetadataString(
 ): string | undefined {
 	const value = metadata.get(key)
 	if (value === undefined || value.encoding === 'string') return value?.value
-	throw new LearnError(
+	throw new InferError(
 		`The ${quoteFaultText(key)} metadata key holds a ${value.encoding} value; it holds a string.`,
 		{ code: 'FORMAT', context: { key, encoding: value.encoding } },
 	)
@@ -2331,7 +2331,7 @@ export function readMetadataBoolean(
 ): boolean | undefined {
 	const value = metadata.get(key)
 	if (value === undefined || value.encoding === 'bool') return value?.value
-	throw new LearnError(
+	throw new InferError(
 		`The ${quoteFaultText(key)} metadata key holds a ${value.encoding} value; it holds a bool.`,
 		{ code: 'FORMAT', context: { key, encoding: value.encoding } },
 	)
@@ -2359,7 +2359,7 @@ export function readMetadataStrings(
 	const value = metadata.get(key)
 	if (value === undefined) return undefined
 	if (value.encoding === 'array' && value.element === 'string') return value.value
-	throw new LearnError(
+	throw new InferError(
 		`The ${quoteFaultText(key)} metadata key holds a ${value.encoding} value; it holds an array of strings.`,
 		{ code: 'FORMAT', context: { key, encoding: value.encoding } },
 	)
@@ -2406,7 +2406,7 @@ export function readMetadataIntegers(
 				break
 		}
 	}
-	throw new LearnError(
+	throw new InferError(
 		`The ${quoteFaultText(key)} metadata key holds a ${value.encoding} value; it holds an array of safe integers.`,
 		{ code: 'FORMAT', context: { key, encoding: value.encoding } },
 	)
@@ -2434,7 +2434,7 @@ export function readMetadataBooleans(
 	const value = metadata.get(key)
 	if (value === undefined) return undefined
 	if (value.encoding === 'array' && value.element === 'bool') return value.value
-	throw new LearnError(
+	throw new InferError(
 		`The ${quoteFaultText(key)} metadata key holds a ${value.encoding} value; it holds an array of bools.`,
 		{ code: 'FORMAT', context: { key, encoding: value.encoding } },
 	)
@@ -2476,7 +2476,7 @@ export function readFamily(metadata: ReadonlyMap<string, GGUFValue>): Architectu
 		GGUF_KEYS.architecture,
 	)
 	if (keyOf(ARCHITECTURE_FAMILIES)(name)) return name
-	throw new LearnError(
+	throw new InferError(
 		`The file's architecture is ${quoteFaultText(name)}; the runtime reads ${Object.keys(
 			ARCHITECTURE_FAMILIES,
 		)
@@ -2546,7 +2546,7 @@ export function readDeltaBlock(
 		delta.values * delta.head > width ||
 		delta.values * delta.head !== inner
 	) {
-		throw new LearnError(
+		throw new InferError(
 			'The qwen35 metadata describes no delta block the runtime reads: each count is positive, the key heads divide the value heads, and the value heads span the inner size, which the feed-forward width holds.',
 			{ code: 'FORMAT', context: { ...delta, inner, width } },
 		)
@@ -2589,7 +2589,7 @@ export function readRotarySections(
 		!sections.slice(0, 3).some((count) => count > 0) ||
 		sum > rotary / 2
 	) {
-		throw new LearnError(
+		throw new InferError(
 			`The ${quoteFaultText(key)} metadata key holds ${sections.length} counts summing to ${sum}; it holds four non-negative integers, one of the first three positive, summing to at most ${rotary / 2} rotary pairs.`,
 			{ code: 'FORMAT', context: { key, length: sections.length, sum } },
 		)
@@ -2668,7 +2668,7 @@ export function readArchitecture(metadata: ReadonlyMap<string, GGUFValue>): Arch
 		!Number.isFinite(theta) ||
 		!Number.isFinite(epsilon)
 	) {
-		throw new LearnError(
+		throw new InferError(
 			family === 'llama'
 				? 'The llama metadata describes no decoder the runtime reads: each count is positive, the query heads divide the width into an even head size, the key-value heads divide the query heads, and theta and epsilon are positive and finite.'
 				: `The ${family} metadata describes no decoder the runtime reads: each count is positive, the prediction blocks leave a decoder block, the key-value heads divide the query heads, the value heads are as wide as the key heads, an even rotary width fits the head, and theta and epsilon are positive and finite.`,
@@ -2719,7 +2719,7 @@ export function readArchitecture(metadata: ReadonlyMap<string, GGUFValue>): Arch
 		computeMixers(architecture).every((mixer, layer) => flags[layer] === (mixer === 'delta')) &&
 		!flags.slice(layers).includes(true)
 	if (!agrees) {
-		throw new LearnError(
+		throw new InferError(
 			`The ${quoteFaultText(key)} metadata key disagrees with the ${quoteFaultText(
 				renderArchitectureKey(family, 'interval'),
 			)} key over ${blocks} blocks; the runtime reads a delta block wherever the interval places no attention block.`,
@@ -2773,7 +2773,7 @@ export function nestEntries(
 			const group = entries.filter(([path]) => (path[0] ?? '') === name)
 			const leaf = group.find(([path]) => path.length <= 1)
 			if (leaf !== undefined && group.length > 1) {
-				throw new LearnError(
+				throw new InferError(
 					`The head record key ${quoteFaultText(name)} holds a value and further keys below it.`,
 					{ code: 'RECORD', context: { key: name } },
 				)
@@ -2801,20 +2801,20 @@ export function nestEntries(
  *
  * @example
  * ```ts
- * admitHeadRecord({ ...record, color: 'red' }) // throws LearnError { code: 'RECORD' }
+ * admitHeadRecord({ ...record, color: 'red' }) // throws InferError { code: 'RECORD' }
  * ```
  */
 export function admitHeadRecord(value: unknown): HeadRecord {
 	const outcome = admitValue(headRecordContract, value)
 	if (!outcome.success) {
-		throw new LearnError(
+		throw new InferError(
 			`The head record fails its contract. ${describeFaults(outcome.error.faults, headRecordContract.schema)}`,
 			{ code: 'RECORD', context: { faults: outcome.error.faults } },
 		)
 	}
 	const record = outcome.value
 	if (record.calibration.bias.length !== record.labels.length) {
-		throw new LearnError(
+		throw new InferError(
 			`The head record holds ${record.labels.length} labels and ${record.calibration.bias.length} bias values; it holds one bias value per label.`,
 			{
 				code: 'RECORD',
@@ -2823,7 +2823,7 @@ export function admitHeadRecord(value: unknown): HeadRecord {
 		)
 	}
 	if (new Set(record.labels).size !== record.labels.length) {
-		throw new LearnError('The head record repeats a label; each label names one output.', {
+		throw new InferError('The head record repeats a label; each label names one output.', {
 			code: 'RECORD',
 		})
 	}
@@ -2853,7 +2853,7 @@ export function readHeadRecord(metadata: ReadonlyMap<string, GGUFValue>): HeadRe
 		.filter(([key]) => key.startsWith(HEAD_RECORD_PREFIX))
 		.map(([key, value]) => [key.slice(HEAD_RECORD_PREFIX.length).split('.'), value.value] as const)
 	if (entries.length === 0) {
-		throw new LearnError(`The file carries no ${HEAD_RECORD_PREFIX}* head record.`, {
+		throw new InferError(`The file carries no ${HEAD_RECORD_PREFIX}* head record.`, {
 			code: 'RECORD',
 		})
 	}
@@ -2881,7 +2881,7 @@ export function headRecordToMetadata(record: HeadRecord): ReadonlyMap<string, GG
 	const metrics = Object.entries(admitted.metrics)
 	const unnamed = metrics.find(([name]) => name.length === 0 || name.includes('.'))
 	if (unnamed !== undefined) {
-		throw new LearnError(
+		throw new InferError(
 			`The metric name ${quoteFaultText(unnamed[0])} is empty or holds a dot; a metric name is one key segment.`,
 			{ code: 'RECORD', context: { metric: unnamed[0] } },
 		)
@@ -2931,7 +2931,7 @@ export function headRecordToMetadata(record: HeadRecord): ReadonlyMap<string, GG
 export function readJSONRecord(text: string, subject: string): Readonly<Record<string, unknown>> {
 	const value = parseJSON(text)
 	if (isRecord(value)) return value
-	throw new LearnError(`The ${subject} text is not a JSON object.`, {
+	throw new InferError(`The ${subject} text is not a JSON object.`, {
 		code: 'FORMAT',
 		context: { subject },
 	})
@@ -2962,7 +2962,7 @@ export function readJSONMember<T>(
 ): T {
 	const value = Object.hasOwn(record, key) ? record[key] : undefined
 	if (guard(value)) return value
-	throw new LearnError(
+	throw new InferError(
 		`The ${subject} member ${quoteFaultText(key)} holds ${quoteFaultText(String(JSON.stringify(value)))}, which the importer does not read.`,
 		{ code: 'FORMAT', context: { subject, key } },
 	)
@@ -3066,7 +3066,7 @@ export function configToMetadata(config: string): ReadonlyMap<string, GGUFValue>
 		: LLAMA_CONTEXT
 	const head = dimension / queries
 	if (!Number.isInteger(head) || head % 2 !== 0 || queries % groups !== 0) {
-		throw new LearnError(
+		throw new InferError(
 			`The config.json heads do not split the ${dimension}-wide stream: ${queries} query heads give a head size of ${head}, which is not an even integer, or ${groups} key-value heads do not divide them.`,
 			{ code: 'FORMAT', context: { subject: 'config.json', dimension, queries, groups } },
 		)
@@ -3138,7 +3138,7 @@ export function readTokenizerPre(json: Readonly<Record<string, unknown>>): strin
 	) {
 		return digits ? 'smollm' : 'gpt-2'
 	}
-	throw new LearnError(
+	throw new InferError(
 		'The tokenizer.json pre-tokenizer is neither ByteLevel nor Digits then ByteLevel, with no prefix space; the importer reads those two.',
 		{ code: 'FORMAT', context: { subject: 'tokenizer.json', key: 'pre_tokenizer' } },
 	)
@@ -3160,7 +3160,7 @@ export function readTokenizerPre(json: Readonly<Record<string, unknown>>): strin
  */
 export function readMerges(value: unknown): readonly string[] {
 	if (!isArray(value)) {
-		throw new LearnError('The tokenizer.json model.merges member is not a list.', {
+		throw new InferError('The tokenizer.json model.merges member is not a list.', {
 			code: 'FORMAT',
 			context: { key: 'merges' },
 		})
@@ -3170,7 +3170,7 @@ export function readMerges(value: unknown): readonly string[] {
 		if (isArray(merge) && merge.length === 2 && merge.every((part) => isString(part))) {
 			return merge.join(' ')
 		}
-		throw new LearnError(
+		throw new InferError(
 			`The tokenizer.json merge at index ${index} is neither "a b" nor ["a", "b"].`,
 			{ code: 'FORMAT', context: { key: 'merges', index } },
 		)
@@ -3244,7 +3244,7 @@ export function tokenizerToMetadata(
 	const added = readJSONMember(json, 'added_tokens', isArray, 'tokenizer.json')
 	const listed = Object.entries(vocab).map(([token, id]): readonly [number, string, number] => {
 		if (!isNonNegativeInteger(id)) {
-			throw new LearnError(
+			throw new InferError(
 				`The tokenizer.json vocabulary entry ${quoteFaultText(token)} has no non-negative integer id.`,
 				{ code: 'FORMAT', context: { token } },
 			)
@@ -3254,7 +3254,7 @@ export function tokenizerToMetadata(
 	const extra = added.map((entry, index): readonly [number, string, number] => {
 		const path = `tokenizer.json added_tokens[${index}]`
 		if (!isRecord(entry)) {
-			throw new LearnError(`The ${path} entry is not an object.`, {
+			throw new InferError(`The ${path} entry is not an object.`, {
 				code: 'FORMAT',
 				context: { subject: path },
 			})
@@ -3273,7 +3273,7 @@ export function tokenizerToMetadata(
 	])
 	const clash = [...listed, ...extra].find(([id, token]) => byId.get(id)?.[1] !== token)
 	if (clash !== undefined) {
-		throw new LearnError(`The tokenizer.json gives id ${clash[0]} to two different tokens.`, {
+		throw new InferError(`The tokenizer.json gives id ${clash[0]} to two different tokens.`, {
 			code: 'FORMAT',
 			context: { id: clash[0] },
 		})
@@ -3281,7 +3281,7 @@ export function tokenizerToMetadata(
 	const entries = Array.from({ length: byId.size }, (_, id) => byId.get(id))
 	const gap = entries.findIndex((entry) => entry === undefined)
 	if (gap !== -1) {
-		throw new LearnError(
+		throw new InferError(
 			`The tokenizer.json token ids are not dense: id ${gap} is missing below the ${byId.size} ids it holds.`,
 			{ code: 'FORMAT', context: { id: gap } },
 		)
@@ -3289,7 +3289,7 @@ export function tokenizerToMetadata(
 	const tokens = entries.map((entry) => entry?.[1] ?? '')
 	const types = entries.map((entry) => entry?.[2] ?? TOKEN_TYPES.normal)
 	if (new Set(tokens).size !== tokens.length) {
-		throw new LearnError('The tokenizer.json gives one token two ids.', { code: 'FORMAT' })
+		throw new InferError('The tokenizer.json gives one token two ids.', { code: 'FORMAT' })
 	}
 	const merges = readMerges(model['merges'])
 	const config = settings === undefined ? {} : readJSONRecord(settings, 'tokenizer_config.json')
@@ -3364,7 +3364,7 @@ export function readSafetensors(
 	bytes: Uint8Array,
 ): readonly [tensors: readonly SafetensorsTensor[], offset: number] {
 	if (bytes.length < 8) {
-		throw new LearnError(
+		throw new InferError(
 			`The safetensors file holds ${bytes.length} bytes, fewer than its 8-byte header length.`,
 			{ code: 'FORMAT', context: { size: bytes.length } },
 		)
@@ -3374,7 +3374,7 @@ export function readSafetensors(
 		true,
 	)
 	if (length > BigInt(Math.min(SAFETENSORS_HEADER_LIMIT, bytes.length - 8))) {
-		throw new LearnError(
+		throw new InferError(
 			`The safetensors header declares ${length} bytes, past the file or the ${SAFETENSORS_HEADER_LIMIT}-byte limit.`,
 			{ code: 'FORMAT', context: { length: String(length) } },
 		)
@@ -3382,7 +3382,7 @@ export function readSafetensors(
 	const start = 8 + Number(length)
 	const text = decodeUTF8(bytes.subarray(8, start))
 	if (text === undefined) {
-		throw new LearnError('The safetensors header is not well-formed UTF-8.', { code: 'FORMAT' })
+		throw new InferError('The safetensors header is not well-formed UTF-8.', { code: 'FORMAT' })
 	}
 	const json = readJSONRecord(text, 'safetensors header')
 	const available = bytes.length - start
@@ -3391,7 +3391,7 @@ export function readSafetensors(
 		.map(([name, entry]) => readSafetensorsEntry(name, entry, available))
 	const overlap = findTensorOverlap(tensors)
 	if (overlap !== undefined) {
-		throw new LearnError(
+		throw new InferError(
 			`The safetensors entry ${quoteFaultText(overlap.name)} overlaps the entry before it.`,
 			{ code: 'FORMAT', context: { name: overlap.name } },
 		)
@@ -3423,7 +3423,7 @@ export function readSafetensorsEntry(
 ): SafetensorsTensor {
 	const subject = `safetensors entry ${quoteFaultText(name)}`
 	if (!isRecord(entry)) {
-		throw new LearnError(`The ${subject} is not an object.`, { code: 'FORMAT', context: { name } })
+		throw new InferError(`The ${subject} is not an object.`, { code: 'FORMAT', context: { name } })
 	}
 	const format = readJSONMember(entry, 'dtype', literalOf(SAFETENSORS_FORMATS), subject)
 	const shape = readJSONMember(entry, 'shape', isIntegerList, subject)
@@ -3437,7 +3437,7 @@ export function readSafetensorsEntry(
 	const end = last ?? 0
 	const expected = computeElements(shape) * GGUF_BLOCKS[format].bytes
 	if (begin > end || end > available || end - begin !== expected) {
-		throw new LearnError(
+		throw new InferError(
 			`The ${subject} spans data bytes ${begin} to ${end}; its ${format} shape [${shape.join(', ')}] needs ${expected} bytes within the ${available}-byte data section.`,
 			{ code: 'FORMAT', context: { name, begin, end, available } },
 		)
@@ -3508,7 +3508,7 @@ export function readShards(
 	const mapped = new Map(
 		Object.entries(map).map(([name, shard]): readonly [string, string] => {
 			if (isString(shard)) return [name, shard]
-			throw new LearnError(
+			throw new InferError(
 				`The ${SAFETENSORS_INDEX} weight_map maps the tensor ${quoteFaultText(name)} to ${quoteFaultText(String(JSON.stringify(shard)))}, which is not a shard file name.`,
 				{ code: 'FORMAT', context: { subject: SAFETENSORS_INDEX, name } },
 			)
@@ -3517,14 +3517,14 @@ export function readShards(
 	const named = [...new Set(mapped.values())]
 	const absent = named.find((shard) => !shards.has(shard))
 	if (absent !== undefined) {
-		throw new LearnError(
+		throw new InferError(
 			`The ${SAFETENSORS_INDEX} names the shard ${quoteFaultText(absent)}, which the call does not supply; it supplies ${[...shards.keys()].map((shard) => quoteFaultText(shard)).join(', ') || 'none'}.`,
 			{ code: 'ARGUMENT', context: { shard: absent } },
 		)
 	}
 	const unnamed = [...shards.keys()].find((shard) => !named.includes(shard))
 	if (unnamed !== undefined) {
-		throw new LearnError(
+		throw new InferError(
 			`The call supplies the shard ${quoteFaultText(unnamed)}, which the ${SAFETENSORS_INDEX} names for no tensor.`,
 			{ code: 'ARGUMENT', context: { shard: unnamed } },
 		)
@@ -3535,8 +3535,8 @@ export function readShards(
 				(tensor) => [shard, tensor] as const,
 			)
 		} catch (error) {
-			if (!isLearnError(error)) throw error
-			throw new LearnError(`The shard ${quoteFaultText(shard)} is unreadable: ${error.message}`, {
+			if (!isInferError(error)) throw error
+			throw new InferError(`The shard ${quoteFaultText(shard)} is unreadable: ${error.message}`, {
 				code: error.code,
 				context: { ...error.context, shard },
 				cause: error,
@@ -3548,7 +3548,7 @@ export function readShards(
 	if (twice !== undefined) {
 		const [shard, { name }] = twice
 		const other = holders.get(name) ?? ''
-		throw new LearnError(
+		throw new InferError(
 			`The tensor ${quoteFaultText(name)} is stored in both the shard ${quoteFaultText(shard)} and the shard ${quoteFaultText(other)}.`,
 			{ code: 'FORMAT', context: { name, shards: [shard, other] } },
 		)
@@ -3556,7 +3556,7 @@ export function readShards(
 	const unlisted = stored.find(([, tensor]) => !mapped.has(tensor.name))
 	if (unlisted !== undefined) {
 		const [shard, { name }] = unlisted
-		throw new LearnError(
+		throw new InferError(
 			`The shard ${quoteFaultText(shard)} holds the tensor ${quoteFaultText(name)}, which the ${SAFETENSORS_INDEX} does not list.`,
 			{ code: 'FORMAT', context: { name, shard } },
 		)
@@ -3564,7 +3564,7 @@ export function readShards(
 	const misplaced = stored.find(([shard, tensor]) => mapped.get(tensor.name) !== shard)
 	if (misplaced !== undefined) {
 		const [shard, { name }] = misplaced
-		throw new LearnError(
+		throw new InferError(
 			`The shard ${quoteFaultText(shard)} holds the tensor ${quoteFaultText(name)}, which the ${SAFETENSORS_INDEX} maps to the shard ${quoteFaultText(mapped.get(name) ?? '')}.`,
 			{ code: 'FORMAT', context: { name, shard } },
 		)
@@ -3572,7 +3572,7 @@ export function readShards(
 	const missing = [...mapped].find(([name]) => !holders.has(name))
 	if (missing !== undefined) {
 		const [name, shard] = missing
-		throw new LearnError(
+		throw new InferError(
 			`The ${SAFETENSORS_INDEX} maps the tensor ${quoteFaultText(name)} to the shard ${quoteFaultText(shard)}, which does not hold it.`,
 			{ code: 'FORMAT', context: { name, shard } },
 		)
@@ -3728,7 +3728,7 @@ export function computeTensorDimensions(
 				break
 		}
 	}
-	throw new LearnError(
+	throw new InferError(
 		`No tensor of the decoder's shape has the GGUF suffix ${quoteFaultText(suffix)}.`,
 		{ code: 'ARGUMENT', context: { suffix } },
 	)
@@ -3838,7 +3838,7 @@ export function interleaveRotary(
 	const rows = bytes.length / row
 	const head = rows / heads
 	if (!Number.isInteger(rows) || !Number.isInteger(head) || head % 2 !== 0) {
-		throw new LearnError(
+		throw new InferError(
 			`A rotary projection of ${bytes.length} bytes in rows of ${row} does not split into ${heads} heads of an even size.`,
 			{ code: 'ARGUMENT', context: { bytes: bytes.length, heads, row } },
 		)
@@ -3924,7 +3924,7 @@ export function importTensors(
 			true,
 		)
 		const name = reach.find(([source]) => !held.has(source))?.[0] ?? ''
-		throw new LearnError(
+		throw new InferError(
 			`The checkpoint lacks the tensor ${quoteFaultText(name)}: the num_hidden_layers of ${architecture.layers} in config.json needs at least ${count} tensors, and the checkpoint holds ${kept.length}.`,
 			{
 				code: 'FORMAT',
@@ -3934,14 +3934,14 @@ export function importTensors(
 	}
 	const needed = 4 * (computeMemoryLength(architecture, 1) + computeWeightLength(architecture))
 	if (needed > KERNEL_PAGES * MEMORY_PAGE) {
-		throw new LearnError(
+		throw new InferError(
 			`The config.json model needs ${needed} bytes of WebAssembly memory for a 1-token state; the runtime's 32-bit memory holds ${KERNEL_PAGES * MEMORY_PAGE}.`,
 			{ code: 'FORMAT', context: { subject: 'config.json', bytes: needed } },
 		)
 	}
 	const tokens = readMetadataStrings(metadata, GGUF_KEYS.tokens)?.length ?? 0
 	if (tokens !== architecture.vocabulary) {
-		throw new LearnError(
+		throw new InferError(
 			`The tokenizer holds ${tokens} tokens and config.json declares a vocab_size of ${architecture.vocabulary}; the importer reads them equal.`,
 			{ code: 'FORMAT', context: { tokens, vocabulary: architecture.vocabulary } },
 		)
@@ -3950,13 +3950,13 @@ export function importTensors(
 		(key) => (readMetadataInteger(metadata, key) ?? 0) >= tokens,
 	)
 	if (stray !== undefined) {
-		throw new LearnError(
+		throw new InferError(
 			`The special token id ${String(readMetadataInteger(metadata, stray))} for ${quoteFaultText(stray)} names no token of the ${tokens}-token vocabulary.`,
 			{ code: 'FORMAT', context: { key: stray, tokens } },
 		)
 	}
 	if (readMetadataBoolean(metadata, GGUF_KEYS.prepend) === true && !metadata.has(GGUF_KEYS.begin)) {
-		throw new LearnError(
+		throw new InferError(
 			'The tokenizer_config.json sets add_bos_token, and neither it nor config.json names a beginning-of-sequence token to prepend.',
 			{ code: 'FORMAT', context: { key: GGUF_KEYS.prepend } },
 		)
@@ -3973,7 +3973,7 @@ export function importTensors(
 		(tensor, index) => kept.findIndex((other) => other.name === tensor.name) !== index,
 	)
 	if (twice !== undefined) {
-		throw new LearnError(`The checkpoint holds two tensors named ${quoteFaultText(twice.name)}.`, {
+		throw new InferError(`The checkpoint holds two tensors named ${quoteFaultText(twice.name)}.`, {
 			code: 'FORMAT',
 			context: { name: twice.name },
 		})
@@ -3986,7 +3986,7 @@ export function importTensors(
 		embedding !== undefined &&
 		!matchesTensor(output, embedding)
 	) {
-		throw new LearnError(
+		throw new InferError(
 			'The config.json ties the output to the embedding, and the checkpoint\'s "lm_head.weight" holds other values than its "model.embed_tokens.weight".',
 			{ code: 'FORMAT', context: { name: 'lm_head.weight' } },
 		)
@@ -3997,7 +3997,7 @@ export function importTensors(
 		(tensor) => !planned.has(tensor.name) && !(tied && tensor.name === 'lm_head.weight'),
 	)
 	if (unmapped !== undefined) {
-		throw new LearnError(
+		throw new InferError(
 			`The checkpoint holds the tensor ${quoteFaultText(unmapped.name)}, which no Llama GGUF tensor maps.`,
 			{ code: 'FORMAT', context: { name: unmapped.name } },
 		)
@@ -4005,7 +4005,7 @@ export function importTensors(
 	const pairs = plan.map(([source, target, dimensions]) => {
 		const tensor = named.get(source)
 		if (tensor === undefined) {
-			throw new LearnError(
+			throw new InferError(
 				source === 'lm_head.weight'
 					? 'The checkpoint lacks the tensor "lm_head.weight", which config.json needs, since its tie_word_embeddings is false or absent.'
 					: `The checkpoint lacks the tensor ${quoteFaultText(source)}.`,
@@ -4016,7 +4016,7 @@ export function importTensors(
 			!matchesElements(tensor.dimensions, dimensions) ||
 			tensor.bytes.length !== computeElements(dimensions) * GGUF_BLOCKS[tensor.format].bytes
 		) {
-			throw new LearnError(
+			throw new InferError(
 				`The tensor ${quoteFaultText(source)} has extents [${tensor.dimensions.join(', ')}] in ${tensor.bytes.length} ${tensor.format} bytes; config.json implies [${dimensions.join(', ')}].`,
 				{ code: 'FORMAT', context: { name: source } },
 			)
@@ -4303,7 +4303,7 @@ export function checkVocabulary(
 			.map((id) => `the end-of-generation id ${String(id)}, which is not a token id`),
 	].filter((fault) => fault !== undefined)
 	if (faults.length > 0) {
-		throw new LearnError(`The tokenizer vocabulary holds ${faults.join('; ')}.`, {
+		throw new InferError(`The tokenizer vocabulary holds ${faults.join('; ')}.`, {
 			code: 'FORMAT',
 			context: { faults },
 		})
@@ -9819,7 +9819,7 @@ export function exponentiate(value: number): number {
  */
 export function computeTopK(logits: Float32Array, count: number): Uint32Array {
 	if (!isPositiveInteger(count)) {
-		throw new LearnError(
+		throw new InferError(
 			`A top-k cut keeps a positive integer count of tokens; ${count} is not one.`,
 			{
 				code: 'ARGUMENT',
@@ -10016,7 +10016,7 @@ export function computeDraw(probabilities: Float64Array, value: number): number 
  *
  * @example
  * ```ts
- * checkSamplerOptions({ temperature: -1, seed: 7 }) // throws a LearnError with the ARGUMENT code
+ * checkSamplerOptions({ temperature: -1, seed: 7 }) // throws a InferError with the ARGUMENT code
  * ```
  */
 export function checkSamplerOptions(options: SamplerOptions): void {
@@ -10332,7 +10332,7 @@ export function peekInflateBits(bytes: Uint8Array, position: number, count: numb
  */
 export function readInflateBits(bytes: Uint8Array, position: number, count: number): number {
 	if (position + count > bytes.length * 8) {
-		throw new LearnError(
+		throw new InferError(
 			`The deflate stream ends inside a block: it holds ${bytes.length * 8} bits, and the block reads to bit ${position + count}.`,
 			{ code: 'FORMAT', context: { position, count, length: bytes.length } },
 		)
@@ -10372,7 +10372,7 @@ export function buildInflateTable(lengths: ArrayLike<number>): Int32Array {
 		(count, bits) => count > 0 && (firsts[bits] ?? 0) + count > 1 << bits,
 	)
 	if (crowded !== -1) {
-		throw new LearnError(
+		throw new InferError(
 			`The deflate stream's code lengths give ${counts[crowded] ?? 0} codes of length ${crowded}, more than a prefix code holds.`,
 			{ code: 'FORMAT', context: { length: crowded, count: counts[crowded] ?? 0 } },
 		)
@@ -10418,13 +10418,13 @@ export function buildInflateTable(lengths: ArrayLike<number>): Int32Array {
 export function readInflateSymbol(bytes: Uint8Array, position: number, table: Int32Array): number {
 	const entry = table[peekInflateBits(bytes, position, 31 - Math.clz32(table.length))] ?? 0
 	if ((entry & 15) === 0) {
-		throw new LearnError(
+		throw new InferError(
 			`The deflate stream holds a code its Huffman table does not define, at bit ${position}.`,
 			{ code: 'FORMAT', context: { position } },
 		)
 	}
 	if (position + (entry & 15) > bytes.length * 8) {
-		throw new LearnError(
+		throw new InferError(
 			`The deflate stream ends inside a code: it holds ${bytes.length * 8} bits, and the code reads to bit ${position + (entry & 15)}.`,
 			{ code: 'FORMAT', context: { position, length: bytes.length } },
 		)
@@ -10483,14 +10483,14 @@ export function inflateStored(
 	const size = readInflateBits(bytes, start * 8, 16)
 	const check = readInflateBits(bytes, start * 8 + 16, 16)
 	if (check !== (size ^ 0xffff)) {
-		throw new LearnError(
+		throw new InferError(
 			`The deflate stream's stored block gives length ${size} and complement ${check}, which do not match.`,
 			{ code: 'FORMAT', context: { size, check } },
 		)
 	}
 	const end = start + 4 + size
 	if (end > bytes.length) {
-		throw new LearnError(
+		throw new InferError(
 			`The deflate stream's stored block holds ${size} bytes and runs past the stream's ${bytes.length} bytes.`,
 			{ code: 'FORMAT', context: { size, length: bytes.length } },
 		)
@@ -10549,7 +10549,7 @@ export function readInflateTables(
 			const repeat = (symbol === 18 ? 11 : 3) + readInflateBits(bytes, cursor, extra)
 			cursor += extra
 			if ((symbol === 16 && filled === 0) || filled + repeat > total) {
-				throw new LearnError(
+				throw new InferError(
 					`The deflate stream's code lengths repeat ${repeat} times at length ${filled} of ${total}, ${filled === 0 ? 'with no length before them' : 'past the tables'}.`,
 					{ code: 'FORMAT', context: { filled, repeat, total } },
 				)
@@ -10568,7 +10568,7 @@ export function readInflateTables(
 			]
 		}
 	}
-	throw new LearnError('The deflate stream ends its code lengths short of its tables.', {
+	throw new InferError('The deflate stream ends its code lengths short of its tables.', {
 		code: 'FORMAT',
 		context: { filled, total },
 	})
@@ -10622,7 +10622,7 @@ export function inflateBlock(
 		} else {
 			const [base, extra] = PNG_LENGTH_CODES[symbol - 257] ?? [0, -1]
 			if (base === undefined || extra === undefined || extra < 0) {
-				throw new LearnError(`The deflate stream holds length symbol ${symbol}, past 285.`, {
+				throw new InferError(`The deflate stream holds length symbol ${symbol}, past 285.`, {
 					code: 'FORMAT',
 					context: { symbol, position: cursor },
 				})
@@ -10633,7 +10633,7 @@ export function inflateBlock(
 			cursor += code & 15
 			const [start, more] = PNG_DISTANCE_CODES[code >>> 4] ?? [0, -1]
 			if (start === undefined || more === undefined || more < 0) {
-				throw new LearnError(`The deflate stream holds distance symbol ${code >>> 4}, past 29.`, {
+				throw new InferError(`The deflate stream holds distance symbol ${code >>> 4}, past 29.`, {
 					code: 'FORMAT',
 					context: { symbol: code >>> 4, position: cursor },
 				})
@@ -10641,7 +10641,7 @@ export function inflateBlock(
 			const distance = start + readInflateBits(bytes, cursor, more)
 			cursor += more
 			if (distance > end) {
-				throw new LearnError(
+				throw new InferError(
 					`The deflate stream copies from ${distance} bytes back, past the ${end} bytes it has written.`,
 					{ code: 'FORMAT', context: { distance, written: end } },
 				)
@@ -10653,7 +10653,7 @@ export function inflateBlock(
 			end += size
 		}
 	}
-	throw new LearnError('The deflate stream ends inside a block, before its end-of-block code.', {
+	throw new InferError('The deflate stream ends inside a block, before its end-of-block code.', {
 		code: 'FORMAT',
 		context: { position: cursor },
 	})
@@ -10687,7 +10687,7 @@ export function inflateRaw(bytes: Uint8Array, limit = Number.POSITIVE_INFINITY):
 		const final = readInflateBits(bytes, position, 1)
 		const encoding = readInflateBits(bytes, position + 1, 2)
 		if (encoding === 3) {
-			throw new LearnError(
+			throw new InferError(
 				`The deflate stream holds a block of the reserved type 3, at bit ${position}.`,
 				{
 					code: 'FORMAT',
@@ -10722,7 +10722,7 @@ export function inflateRaw(bytes: Uint8Array, limit = Number.POSITIVE_INFINITY):
 		}
 		if (final === 1 || output.length >= limit) return output.slice(0, limit)
 	}
-	throw new LearnError('The deflate stream holds no final block.', {
+	throw new InferError('The deflate stream holds no final block.', {
 		code: 'FORMAT',
 		context: { length: bytes.length },
 	})
@@ -10756,7 +10756,7 @@ export function inflate(bytes: Uint8Array, limit = Number.POSITIVE_INFINITY): Ui
 		(flags & 32) !== 0 ||
 		(method & 15) !== 8
 	) {
-		throw new LearnError(
+		throw new InferError(
 			`The zlib stream opens with bytes ${method} and ${flags}; a PNG's image data opens with a zlib header for method 8, a multiple of 31, with no preset dictionary.`,
 			{ code: 'FORMAT', context: { method, flags, length: bytes.length } },
 		)
@@ -10786,7 +10786,7 @@ export function readPNGChunks(
 	bytes: Uint8Array,
 ): ReadonlyArray<readonly [type: string, offset: number, length: number]> {
 	if (bytes.length < 8 || PNG_SIGNATURE.some((byte, index) => bytes[index] !== byte)) {
-		throw new LearnError('The image does not open with the PNG signature.', {
+		throw new InferError('The image does not open with the PNG signature.', {
 			code: 'FORMAT',
 			context: { length: bytes.length },
 		})
@@ -10801,14 +10801,14 @@ export function readPNGChunks(
 		chunks.push([type, offset + 8, length])
 		if (type === 'IEND') return chunks
 		if (offset + 12 + length > bytes.length) {
-			throw new LearnError(
+			throw new InferError(
 				`The PNG file's ${quoteFaultText(type)} chunk at byte ${offset} holds ${length} bytes and runs past the file's ${bytes.length} bytes.`,
 				{ code: 'FORMAT', context: { type, offset, length } },
 			)
 		}
 		offset += 12 + length
 	}
-	throw new LearnError(`The PNG file ends at byte ${bytes.length}, before its IEND chunk.`, {
+	throw new InferError(`The PNG file ends at byte ${bytes.length}, before its IEND chunk.`, {
 		code: 'FORMAT',
 		context: { length: bytes.length },
 	})
@@ -10836,7 +10836,7 @@ export function readPNGChunks(
  */
 export function readPNGHeader(bytes: Uint8Array, offset: number, length: number): PNGHeader {
 	if (length !== 13 || offset + 13 > bytes.length) {
-		throw new LearnError(`The PNG file's IHDR chunk holds ${length} bytes, not 13.`, {
+		throw new InferError(`The PNG file's IHDR chunk holds ${length} bytes, not 13.`, {
 			code: 'FORMAT',
 			context: { offset, length },
 		})
@@ -10878,7 +10878,7 @@ export function readPNGHeader(bytes: Uint8Array, offset: number, length: number)
 	]
 	const faults = rows.filter(([valid]) => !valid).map(([, fault]) => fault)
 	if (faults.length > 0) {
-		throw new LearnError(`The PNG file's IHDR chunk is refused: ${faults.join('; ')}.`, {
+		throw new InferError(`The PNG file's IHDR chunk is refused: ${faults.join('; ')}.`, {
 			code: 'FORMAT',
 			context: { width, height, depth, color, compression, filter, interlace },
 		})
@@ -10912,7 +10912,7 @@ export function readPNGFile(bytes: Uint8Array): PNGFile {
 	const ordered = chunks.filter(([type]) => type !== 'CgBI')
 	const first = ordered.at(0)
 	if (first === undefined || first[0] !== 'IHDR') {
-		throw new LearnError(
+		throw new InferError(
 			`The PNG file opens with a ${quoteFaultText(first?.[0] ?? '')} chunk, not IHDR.`,
 			{ code: 'FORMAT', context: { type: first?.[0] } },
 		)
@@ -10960,7 +10960,7 @@ export function readPNGFile(bytes: Uint8Array): PNGFile {
 			: []
 	})
 	if (faults.length > 0) {
-		throw new LearnError(`The PNG file's chunks are refused: ${faults.join('; ')}.`, {
+		throw new InferError(`The PNG file's chunks are refused: ${faults.join('; ')}.`, {
 			code: 'FORMAT',
 			context: { faults },
 		})
@@ -11041,7 +11041,7 @@ export function unfilterPNG(
 		const source = offset + row * (stride + 1)
 		const filter = data[source] ?? 0
 		if (filter > 4) {
-			throw new LearnError(`The PNG image's row ${row} names filter type ${filter}, past 4.`, {
+			throw new InferError(`The PNG image's row ${row} names filter type ${filter}, past 4.`, {
 				code: 'FORMAT',
 				context: { row, filter },
 			})
@@ -11170,7 +11170,7 @@ export function decodePNG(bytes: Uint8Array): Raster {
 	const data = file.wrapped ? inflate(file.data, need) : inflateRaw(file.data, need)
 	const short = ends.find((end) => end > data.length)
 	if (short !== undefined) {
-		throw new LearnError(
+		throw new InferError(
 			`The PNG image data holds ${data.length} bytes, short of the ${short} its ${width} by ${height} pixels take.`,
 			{ code: 'FORMAT', context: { length: data.length, needed: short } },
 		)
@@ -11456,7 +11456,7 @@ export function resampleHeight(raster: Raster, height: number): Raster {
  *
  * @example
  * ```ts
- * checkRaster({ width: 1, height: 1, samples: new Uint8Array(2) }) // throws a LearnError with the ARGUMENT code
+ * checkRaster({ width: 1, height: 1, samples: new Uint8Array(2) }) // throws a InferError with the ARGUMENT code
  * ```
  */
 export function checkRaster(raster: Raster): void {
@@ -11522,7 +11522,7 @@ export function resizeRaster(raster: Raster, width: number, height: number): Ras
 		return { width, height, samples: raster.samples.slice() }
 	}
 	if (width > RESAMPLE_LIMIT || height > RESAMPLE_LIMIT) {
-		throw new LearnError(
+		throw new InferError(
 			`A resize to ${width} by ${height} pixels is refused: each side is at most ${RESAMPLE_LIMIT}.`,
 			{ code: 'ARGUMENT', context: { width, height } },
 		)
@@ -12740,12 +12740,12 @@ export function matchesCount(value: number, floor: number): boolean {
  *
  * @example
  * ```ts
- * checkCount(0, 'A backbone', 'limit') // throws LearnError { code: 'ARGUMENT', context: { limit: 0 } }
+ * checkCount(0, 'A backbone', 'limit') // throws InferError { code: 'ARGUMENT', context: { limit: 0 } }
  * ```
  */
 export function checkCount(value: number, subject: string, name: string): void {
 	if (matchesCount(value, 1)) return
-	throw new LearnError(`${subject} needs a positive integer ${name}; ${value} is not one.`, {
+	throw new InferError(`${subject} needs a positive integer ${name}; ${value} is not one.`, {
 		code: 'ARGUMENT',
 		context: { [name]: value },
 	})
@@ -12768,7 +12768,7 @@ export function checkCount(value: number, subject: string, name: string): void {
  *
  * @example
  * ```ts
- * checkContext({ ...context, limit: 0 }) // throws a LearnError with the ARGUMENT code
+ * checkContext({ ...context, limit: 0 }) // throws a InferError with the ARGUMENT code
  * ```
  */
 export function checkContext(context: ExecutorContext | VisionContext): void {
@@ -12801,25 +12801,25 @@ export function checkContext(context: ExecutorContext | VisionContext): void {
 	}
 	const invalid = Object.entries(counts).filter(([, count]) => !matchesCount(count, 1))
 	if (invalid.length > 0) {
-		throw new LearnError(
+		throw new InferError(
 			`The executor context needs positive integers; ${invalid.map(([key]) => key).join(', ')} is not one.`,
 			{ code: 'ARGUMENT', context: counts },
 		)
 	}
 	if (family === 'llama' && (queries * head !== dimension || delta !== undefined)) {
-		throw new LearnError(
+		throw new InferError(
 			`A llama architecture needs its ${queries} query heads of ${head} to span its dimension of ${dimension}, and no delta blocks.`,
 			{ code: 'ARGUMENT', context: { dimension, queries, head, delta } },
 		)
 	}
 	if (queries % groups !== 0) {
-		throw new LearnError(
+		throw new InferError(
 			`The architecture needs its ${groups} key-value heads to divide its ${queries} query heads.`,
 			{ code: 'ARGUMENT', context: { queries, groups } },
 		)
 	}
 	if (rotary % 2 !== 0 || rotary > head || (family === 'llama' && rotary !== head)) {
-		throw new LearnError(
+		throw new InferError(
 			`The architecture needs an even rotary width no wider than its head of ${head}, and a llama one exactly as wide; ${rotary} is not one.`,
 			{ code: 'ARGUMENT', context: { head, rotary } },
 		)
@@ -12828,26 +12828,26 @@ export function checkContext(context: ExecutorContext | VisionContext): void {
 		delta !== undefined &&
 		(delta.values % delta.keys !== 0 || delta.values * delta.head > width)
 	) {
-		throw new LearnError(
+		throw new InferError(
 			`The delta blocks need their ${delta.keys} key heads to divide their ${delta.values} value heads, and value heads of ${delta.head} that fit the feed-forward width of ${width}.`,
 			{ code: 'ARGUMENT', context: { delta, width } },
 		)
 	}
 	if (delta !== undefined && (delta.taps !== CONVOLUTION_TAPS || delta.head % 4 !== 0)) {
-		throw new LearnError(
+		throw new InferError(
 			`The delta blocks need a convolution of ${CONVOLUTION_TAPS} taps and heads whose width is a multiple of 4; ${delta.taps} taps of heads of ${delta.head} is not one.`,
 			{ code: 'ARGUMENT', context: { taps: delta.taps, head: delta.head } },
 		)
 	}
 	if (module !== undefined && head % 4 !== 0) {
-		throw new LearnError(
+		throw new InferError(
 			`The SIMD kernel steps four lanes at a time; a head width of ${head} is not a multiple of 4.`,
 			{ code: 'ARGUMENT', context: { head } },
 		)
 	}
 	const offset = context.offset ?? 0
 	if (!matchesCount(offset, 0) || offset % MEMORY_ALIGNMENT !== 0) {
-		throw new LearnError(
+		throw new InferError(
 			`A context workspace offset must be a non-negative integer multiple of ${MEMORY_ALIGNMENT}; it received ${offset}.`,
 			{ code: 'ARGUMENT', context: { offset } },
 		)
@@ -12858,7 +12858,7 @@ export function checkContext(context: ExecutorContext | VisionContext): void {
 			limit * (computeProjectedWidth(architecture) + queries * head)) *
 		4
 	if (memory.buffer.byteLength < needed) {
-		throw new LearnError(
+		throw new InferError(
 			`The memory holds ${memory.buffer.byteLength} bytes; the weights, the cache, and the attention rows need at least ${needed}.`,
 			{ code: 'ARGUMENT', context: { bytes: memory.buffer.byteLength, needed } },
 		)
@@ -12883,7 +12883,7 @@ export function checkContext(context: ExecutorContext | VisionContext): void {
  *
  * @example
  * ```ts
- * checkBackboneOptions({ ...options, digest: 'abc' }) // throws a LearnError with the ARGUMENT code
+ * checkBackboneOptions({ ...options, digest: 'abc' }) // throws a InferError with the ARGUMENT code
  * ```
  */
 export function checkBackboneOptions(options: BackboneOptions): void {
@@ -12920,12 +12920,12 @@ export function checkBackboneOptions(options: BackboneOptions): void {
  *
  * @example
  * ```ts
- * checkShare(2, 1, 4) // throws a LearnError with the ARGUMENT code
+ * checkShare(2, 1, 4) // throws a InferError with the ARGUMENT code
  * ```
  */
 export function checkShare(start: number, end: number, total: number): void {
 	if (!matchesCount(start, 0) || !matchesCount(end, start) || end > total) {
-		throw new LearnError(
+		throw new InferError(
 			`A share runs from ${start} to ${end}; it needs whole bounds with 0 <= start <= end <= ${total}.`,
 			{ code: 'ARGUMENT', context: { start, end, total } },
 		)
@@ -12941,12 +12941,12 @@ export function checkShare(start: number, end: number, total: number): void {
  *
  * @example
  * ```ts
- * checkSignal(AbortSignal.abort(), 'The start') // throws a LearnError with the ABORT code
+ * checkSignal(AbortSignal.abort(), 'The start') // throws a InferError with the ABORT code
  * ```
  */
 export function checkSignal(signal: AbortSignal | undefined, subject: string): void {
 	if (signal?.aborted === true) {
-		throw new LearnError(`${subject} was aborted.`, { code: 'ABORT', cause: signal.reason })
+		throw new InferError(`${subject} was aborted.`, { code: 'ABORT', cause: signal.reason })
 	}
 }
 
@@ -12959,11 +12959,11 @@ export function checkSignal(signal: AbortSignal | undefined, subject: string): v
  *
  * @example
  * ```ts
- * checkDestroyed(true, 'The executor') // throws a LearnError with the DESTROYED code
+ * checkDestroyed(true, 'The executor') // throws a InferError with the DESTROYED code
  * ```
  */
 export function checkDestroyed(destroyed: boolean, subject: string): void {
-	if (destroyed) throw new LearnError(`${subject} has been destroyed.`, { code: 'DESTROYED' })
+	if (destroyed) throw new InferError(`${subject} has been destroyed.`, { code: 'DESTROYED' })
 }
 
 /**
@@ -12977,13 +12977,13 @@ export function checkDestroyed(destroyed: boolean, subject: string): void {
  *
  * @example
  * ```ts
- * checkStart(false, true, 'The thread host') // throws a LearnError with the ARGUMENT code
+ * checkStart(false, true, 'The thread host') // throws a InferError with the ARGUMENT code
  * ```
  */
 export function checkStart(destroyed: boolean, started: boolean, subject: string): void {
 	checkDestroyed(destroyed, subject)
 	if (started) {
-		throw new LearnError(`${subject} has already started; destroy it and create another.`, {
+		throw new InferError(`${subject} has already started; destroy it and create another.`, {
 			code: 'ARGUMENT',
 		})
 	}
@@ -13000,13 +13000,13 @@ export function checkStart(destroyed: boolean, started: boolean, subject: string
  *
  * @example
  * ```ts
- * requireKernel(undefined, false) // throws a LearnError with the ARGUMENT code
+ * requireKernel(undefined, false) // throws a InferError with the ARGUMENT code
  * ```
  */
 export function requireKernel<T>(kernel: T | undefined, destroyed: boolean): T {
 	checkDestroyed(destroyed, 'The executor')
 	if (kernel === undefined) {
-		throw new LearnError('The executor has not started; call start with a context first.', {
+		throw new InferError('The executor has not started; call start with a context first.', {
 			code: 'ARGUMENT',
 		})
 	}
@@ -13046,26 +13046,26 @@ export function buildMultiplyArguments(
 		![weight, input, output].every((offset) => matchesCount(offset, 0)) ||
 		!matchesCount(stride, rows)
 	) {
-		throw new LearnError(
+		throw new InferError(
 			'A multiply needs positive integer rows, columns, and count, non-negative integer offsets, and an integer stride of at least its rows.',
 			{ code: 'ARGUMENT', context: { weight, rows, columns, input, output, stride, count } },
 		)
 	}
 	if (!Object.hasOwn(ACTIVATION_FORMATS, format)) {
-		throw new LearnError(
+		throw new InferError(
 			`A multiply reads F32, BF16, Q5_0, Q8_0, Q4_K, or Q6_K weights; ${quoteFaultText(String(format))} is not one.`,
 			{ code: 'ARGUMENT', context: { format: String(format) } },
 		)
 	}
 	const { elements, bytes } = GGUF_BLOCKS[format]
 	if ((format === 'F32' || format === 'BF16') && module !== undefined && columns % 4 !== 0) {
-		throw new LearnError(
+		throw new InferError(
 			`The SIMD kernel reduces four columns at a time; ${columns} columns is not a multiple of 4.`,
 			{ code: 'ARGUMENT', context: { columns } },
 		)
 	}
 	if (columns % elements !== 0) {
-		throw new LearnError(
+		throw new InferError(
 			`A ${format} row holds whole blocks of ${elements} values; ${columns} columns is not a multiple of ${elements}.`,
 			{ code: 'ARGUMENT', context: { format, columns } },
 		)
@@ -13083,7 +13083,7 @@ export function buildMultiplyArguments(
 		4 * (layout.activations + output + (count - 1) * stride + rows) > length ||
 		layout.quantized + reading > layout.weights
 	) {
-		throw new LearnError(
+		throw new InferError(
 			'A multiply reaches past its region: the weight matrix must end within the memory, the input and output rows within the memory, and the quantized rows within their region.',
 			{
 				code: 'ARGUMENT',
@@ -13152,7 +13152,7 @@ export function readProjectorNumbers(
 	if (value.encoding === 'array' && (value.element === 'float32' || value.element === 'float64')) {
 		return value.value
 	}
-	throw new LearnError(
+	throw new InferError(
 		`The ${quoteFaultText(key)} metadata key holds a ${value.encoding} value; it holds an array of floats.`,
 		{ code: 'FORMAT', context: { key, encoding: value.encoding } },
 	)
@@ -13195,7 +13195,7 @@ export function readProjector(metadata: ReadonlyMap<string, GGUFValue>): Project
 		gelu !== true ||
 		deepstack.includes(true)
 	) {
-		throw new LearnError(
+		throw new InferError(
 			`The file is no ${CLIP_ARCHITECTURE} projector the encoder runs: it reads a vision encoder of type ${JSON.stringify(CLIP_PROJECTOR)} with ${CLIP_KEYS.gelu} true and no deepstack block.`,
 			{
 				code: 'FORMAT',
@@ -13265,7 +13265,7 @@ export function readProjector(metadata: ReadonlyMap<string, GGUFValue>): Project
 		!(epsilon > 0) ||
 		!Number.isFinite(epsilon)
 	) {
-		throw new LearnError(
+		throw new InferError(
 			'The clip metadata describes no vision encoder the runtime reads: each count is a positive integer, the heads divide the dimension into heads whose width is a multiple of 4, the patch divides the image size, the mean and the scale are three finite numbers with no zero scale, and the epsilon is positive and finite.',
 			{ code: 'FORMAT', context: { ...projector } },
 		)
@@ -13402,7 +13402,7 @@ export function computeProjectorLayout(
 ): ProjectorLayout {
 	const named = new Map(tensors.map((tensor) => [tensor.name, tensor]))
 	if (named.has(VISION_PRE_NORM)) {
-		throw new LearnError(
+		throw new InferError(
 			`The file holds ${quoteFaultText(VISION_PRE_NORM)}, a normalization before the blocks that the encoder does not run.`,
 			{ code: 'FORMAT', context: { name: VISION_PRE_NORM } },
 		)
@@ -13411,19 +13411,19 @@ export function computeProjectorLayout(
 	const sizes = shapes.map(([name, dimensions]) => {
 		const tensor = named.get(name)
 		if (tensor === undefined) {
-			throw new LearnError(`The file lacks the tensor ${quoteFaultText(name)}.`, {
+			throw new InferError(`The file lacks the tensor ${quoteFaultText(name)}.`, {
 				code: 'FORMAT',
 				context: { name },
 			})
 		}
 		if (!matchesElements(tensor.dimensions, dimensions)) {
-			throw new LearnError(
+			throw new InferError(
 				`The tensor ${quoteFaultText(name)} has extents [${tensor.dimensions.join(', ')}]; the encoder reads [${dimensions.join(', ')}].`,
 				{ code: 'FORMAT', context: { name, dimensions: tensor.dimensions, expected: dimensions } },
 			)
 		}
 		if (tensor.format !== 'F32' && tensor.format !== 'F16' && tensor.format !== 'BF16') {
-			throw new LearnError(
+			throw new InferError(
 				`The tensor ${quoteFaultText(name)} is stored as ${tensor.format}; the encoder reads F32, F16, and BF16 tensors.`,
 				{ code: 'FORMAT', context: { name, format: tensor.format } },
 			)
@@ -13557,7 +13557,7 @@ export function writeProjectorWeights(
 	const shapes = listProjectorShapes(readProjector(header.metadata))
 	const regions = listProjectorRegions(weights)
 	if (shapes.length !== regions.length) {
-		throw new LearnError(
+		throw new InferError(
 			`The layout places ${regions.length} regions; the file's projector reads ${shapes.length} tensors.`,
 			{ code: 'ARGUMENT', context: { regions: regions.length, tensors: shapes.length } },
 		)
@@ -13565,7 +13565,7 @@ export function writeProjectorWeights(
 	for (const [index, [name]] of shapes.entries()) {
 		const tensor = named.get(name)
 		if (tensor === undefined) {
-			throw new LearnError(`The file lacks the tensor ${quoteFaultText(name)}.`, {
+			throw new InferError(`The file lacks the tensor ${quoteFaultText(name)}.`, {
 				code: 'FORMAT',
 				context: { name },
 			})
@@ -13594,7 +13594,7 @@ export function writeProjectorWeights(
  *
  * @example
  * ```ts
- * checkVisionContext({ ...context, limit: 0 }) // throws a LearnError with the ARGUMENT code
+ * checkVisionContext({ ...context, limit: 0 }) // throws a InferError with the ARGUMENT code
  * ```
  */
 export function checkVisionContext(context: VisionContext): void {
@@ -13603,20 +13603,20 @@ export function checkVisionContext(context: VisionContext): void {
 	const counts = { dimension, layers, heads, width, projection, patch, merge, size, limit }
 	const invalid = Object.entries(counts).filter(([, count]) => !matchesCount(count, 1))
 	if (invalid.length > 0) {
-		throw new LearnError(
+		throw new InferError(
 			`The vision context needs positive integers; ${invalid.map(([key]) => key).join(', ')} is not one.`,
 			{ code: 'ARGUMENT', context: counts },
 		)
 	}
 	if (dimension % heads !== 0 || (dimension / heads) % 4 !== 0 || size % patch !== 0) {
-		throw new LearnError(
+		throw new InferError(
 			`The projector needs its ${heads} heads to divide its dimension of ${dimension} into heads whose width is a multiple of 4, and its patch of ${patch} to divide its image size of ${size}.`,
 			{ code: 'ARGUMENT', context: { dimension, heads, patch, size } },
 		)
 	}
 	const needed = computeVisionLayout(projector, limit).weights
 	if (memory.buffer.byteLength < needed) {
-		throw new LearnError(
+		throw new InferError(
 			`The memory holds ${memory.buffer.byteLength} bytes; the encoder's activation rows need at least ${needed}.`,
 			{ code: 'ARGUMENT', context: { bytes: memory.buffer.byteLength, needed } },
 		)
@@ -13637,7 +13637,7 @@ export function checkVisionContext(context: VisionContext): void {
  *
  * @example
  * ```ts
- * checkVisionCommand(visionContext, 'attend') // throws a LearnError with the ARGUMENT code
+ * checkVisionCommand(visionContext, 'attend') // throws a InferError with the ARGUMENT code
  * ```
  */
 export function checkVisionCommand(
@@ -13645,7 +13645,7 @@ export function checkVisionCommand(
 	command: string,
 ): asserts context is ExecutorContext {
 	if ('projector' in context) {
-		throw new LearnError(
+		throw new InferError(
 			`An executor started on a vision context runs multiply and the vision attention pass; this ${command} reads a decoder's cache.`,
 			{ code: 'ARGUMENT', context: { command } },
 		)
@@ -14046,7 +14046,7 @@ export function computeTableGELU(table: Float32Array, value: number, bits: numbe
  *
  * @example
  * ```ts
- * checkEncoderOptions({ ...options, digest: 'abc' }) // throws a LearnError with the ARGUMENT code
+ * checkEncoderOptions({ ...options, digest: 'abc' }) // throws a InferError with the ARGUMENT code
  * ```
  */
 export function checkEncoderOptions(options: EncoderOptions): void {
@@ -14090,7 +14090,7 @@ export function checkEncoderOptions(options: EncoderOptions): void {
  *
  * @example
  * ```ts
- * checkEncoderImage({ ...image, values: new Float32Array(1) }, projector, 1024) // throws a LearnError with the ARGUMENT code
+ * checkEncoderImage({ ...image, values: new Float32Array(1) }, projector, 1024) // throws a InferError with the ARGUMENT code
  * ```
  */
 export function checkEncoderImage(image: ImageTensor, projector: Projector, limit: number): void {
@@ -14199,26 +14199,26 @@ export function buildMultiplyTransposeArguments(
 		![weight, input, output].every((offset) => matchesCount(offset, 0)) ||
 		!matchesCount(stride, rows)
 	) {
-		throw new LearnError(
+		throw new InferError(
 			'A transposed multiply needs positive integer rows, columns, and count, non-negative integer offsets, and an integer stride of at least its rows.',
 			{ code: 'ARGUMENT', context: { weight, rows, columns, input, output, stride, count } },
 		)
 	}
 	if (!Object.hasOwn(ACTIVATION_FORMATS, format)) {
-		throw new LearnError(
+		throw new InferError(
 			`A transposed multiply reads F32, BF16, Q5_0, Q8_0, Q4_K, or Q6_K weights; ${quoteFaultText(String(format))} is not one.`,
 			{ code: 'ARGUMENT', context: { format: String(format) } },
 		)
 	}
 	const { elements, bytes } = GGUF_BLOCKS[format]
 	if ((format === 'F32' || format === 'BF16') && module !== undefined && columns % 4 !== 0) {
-		throw new LearnError(
+		throw new InferError(
 			`The SIMD transposed kernel writes four columns at a time; ${columns} columns is not a multiple of 4.`,
 			{ code: 'ARGUMENT', context: { columns } },
 		)
 	}
 	if (columns % elements !== 0) {
-		throw new LearnError(
+		throw new InferError(
 			`A ${format} row holds whole blocks of ${elements} values; ${columns} columns is not a multiple of ${elements}.`,
 			{ code: 'ARGUMENT', context: { format, columns } },
 		)
@@ -14233,7 +14233,7 @@ export function buildMultiplyTransposeArguments(
 		4 * (layout.activations + input + (count - 1) * stride + rows) > length ||
 		4 * (layout.activations + output + count * columns) > length
 	) {
-		throw new LearnError(
+		throw new InferError(
 			'A transposed multiply reaches past the memory: the weight matrix, input dY rows, and output dX rows must fit inside the memory.',
 			{
 				code: 'ARGUMENT',
@@ -14340,7 +14340,7 @@ export function buildNormalizeArguments(
 		4 * (source + (rows - 1) * stride + width) > length ||
 		4 * (target + (rows - 1) * spacing + width) > length
 	) {
-		throw new LearnError('A normalize command reaches outside memory or carries invalid bounds.', {
+		throw new InferError('A normalize command reaches outside memory or carries invalid bounds.', {
 			code: 'ARGUMENT',
 			context: { gain, source, target, rows, width, stride, spacing, epsilon, length },
 		})
@@ -14375,7 +14375,7 @@ export function buildRotateArguments(
 		4 * (base + (count - 1) * stride + heads * head) > length ||
 		table + 16 * count * pairs > length
 	) {
-		throw new LearnError('A rotate command reaches outside memory or carries invalid bounds.', {
+		throw new InferError('A rotate command reaches outside memory or carries invalid bounds.', {
 			code: 'ARGUMENT',
 			context: { base, stride, heads, head, pairs, table, count, length },
 		})
@@ -14464,7 +14464,7 @@ export function buildUnitArguments(
 		epsilon < 0 ||
 		4 * (base + (count - 1) * stride + rows * width) > length
 	) {
-		throw new LearnError('A unit command reaches outside memory or carries invalid bounds.', {
+		throw new InferError('A unit command reaches outside memory or carries invalid bounds.', {
 			code: 'ARGUMENT',
 			context: { base, stride, rows, width, epsilon, count, length },
 		})
@@ -14499,7 +14499,7 @@ export function buildDecayArguments(
 		bias + 4 * values > length ||
 		factor + 4 * values > length
 	) {
-		throw new LearnError('A decay command reaches outside memory or carries invalid bounds.', {
+		throw new InferError('A decay command reaches outside memory or carries invalid bounds.', {
 			code: 'ARGUMENT',
 			context: { base, stride, bias, factor, values, count, length },
 		})
@@ -14580,7 +14580,7 @@ export function buildAddArguments(
 		4 * (base + count) > limit ||
 		4 * (source + count) > limit
 	) {
-		throw new LearnError('An add command reaches outside memory or carries invalid bounds.', {
+		throw new InferError('An add command reaches outside memory or carries invalid bounds.', {
 			code: 'ARGUMENT',
 			context: { base, source, length: count, limit },
 		})
@@ -14663,7 +14663,7 @@ export function buildAttendArguments(
 		!matchesCount(past, 0) ||
 		past + count > limit
 	) {
-		throw new LearnError(
+		throw new InferError(
 			`An attention pass needs a layer below ${layers} whose block is an attention block, a positive count, and a past whose sum with the count is at most the limit of ${limit}.`,
 			{ code: 'ARGUMENT', context: { layer, count, past, limit } },
 		)
@@ -14721,7 +14721,7 @@ export function buildVisionAttendArguments(
 ] {
 	const { patches } = command
 	if (!('projector' in context)) {
-		throw new LearnError(
+		throw new InferError(
 			"A vision attention pass reads a vision context's fused rows; a decoder context holds none.",
 			{ code: 'ARGUMENT', context: { patches, patch } },
 		)
@@ -14734,7 +14734,7 @@ export function buildVisionAttendArguments(
 		!matchesCount(patch, 0) ||
 		patch >= patches
 	) {
-		throw new LearnError(
+		throw new InferError(
 			`A vision attention pass needs from 1 to ${merge * merge * limit} patches and a patch below that count.`,
 			{ code: 'ARGUMENT', context: { patches, patch, limit } },
 		)
@@ -14796,7 +14796,7 @@ export function buildVisionTileArguments(
 	const [queries, keys, values, output, past, heads, , head, projection, span, dimension] =
 		buildVisionAttendArguments(context, command, patch)
 	if (!matchesCount(count, 1) || patch + count > command.patches) {
-		throw new LearnError(
+		throw new InferError(
 			`A vision run holds at least 1 patch, the last below the pass's ${command.patches}.`,
 			{ code: 'ARGUMENT', context: { patches: command.patches, patch, count } },
 		)
@@ -14861,7 +14861,7 @@ export function buildGateArguments(
 		![width, count].every((size) => matchesCount(size, 1)) ||
 		![input, output].every((offset) => matchesCount(offset, 0))
 	) {
-		throw new LearnError(
+		throw new InferError(
 			'A gate needs a positive integer width and count, and non-negative integer offsets.',
 			{ code: 'ARGUMENT', context: { input, output, width, count } },
 		)
@@ -14872,7 +14872,7 @@ export function buildGateArguments(
 		activations + input + 2 * count * width > length ||
 		activations + output + count * width > length
 	) {
-		throw new LearnError(
+		throw new InferError(
 			'A gate reaches past the memory: its gate and up rows and its product rows must end within it.',
 			{ code: 'ARGUMENT', context: { input, output, width, count, length } },
 		)
@@ -14913,7 +14913,7 @@ export function buildConvolveArguments(
 		!matchesCount(weight, 0) ||
 		weight + 4 * CONVOLUTION_TAPS * channels > memory.buffer.byteLength
 	) {
-		throw new LearnError(
+		throw new InferError(
 			`A convolution needs a layer below ${architecture.layers} whose block is a delta block, a positive count of at most the limit of ${limit}, and taps that end within the memory.`,
 			{ code: 'ARGUMENT', context: { layer, weight, count, limit } },
 		)
@@ -14953,7 +14953,7 @@ export function buildRecurArguments(
 	const cache = layout.blocks[layer]
 	const { delta } = architecture
 	if (cache?.mixer !== 'delta' || delta === undefined || !matchesCount(count, 1) || count > limit) {
-		throw new LearnError(
+		throw new InferError(
 			`A delta pass needs a layer below ${architecture.layers} whose block is a delta block, and a positive count of at most the limit of ${limit}.`,
 			{ code: 'ARGUMENT', context: { layer, count, limit } },
 		)
@@ -14983,7 +14983,7 @@ export function buildRecurArguments(
 export function readExport(instance: WebAssembly.Instance, name: string): AnyFunction {
 	const value: unknown = instance.exports[name]
 	if (!isFunction(value)) {
-		throw new LearnError(`The kernel module exports no function named ${JSON.stringify(name)}.`, {
+		throw new InferError(`The kernel module exports no function named ${JSON.stringify(name)}.`, {
 			code: 'ARGUMENT',
 			context: { name },
 		})
@@ -15064,7 +15064,7 @@ export function renderThreadFault(reply: unknown): string {
 export function resolveThreadTimeout(timeout: number | undefined): number {
 	if (timeout === undefined) return THREAD_TIMEOUT
 	if (!matchesCount(timeout, 1) || !isTimeoutDuration(timeout)) {
-		throw new LearnError(
+		throw new InferError(
 			`A thread host needs a positive integer timeout in milliseconds, at most ${MAX_TIMEOUT_MS}; ${timeout} is not one.`,
 			{ code: 'ARGUMENT', context: { timeout } },
 		)
@@ -15113,7 +15113,7 @@ export function recordThreadFault(status: Int32Array, worker: number): void {
  *
  * @example
  * ```ts
- * checkThreadFault(status) // throws a LearnError with the THREAD code after a worker failed
+ * checkThreadFault(status) // throws a InferError with the THREAD code after a worker failed
  * ```
  */
 export function checkThreadFault(status: Int32Array): void {
@@ -15141,7 +15141,7 @@ export function checkThreadFault(status: Int32Array): void {
 		message === undefined
 			? ''
 			: `, raising ${quoteFaultText(name === undefined ? message : `${name}: ${message}`)}`
-	throw new LearnError(
+	throw new InferError(
 		`Worker thread ${worker} failed after it started${raised}; destroy the host and start another.`,
 		{
 			code: 'THREAD',
@@ -15243,12 +15243,12 @@ export function describeThreadProgram(program: unknown): string {
  *
  * @example
  * ```ts
- * checkThreadProgram({ source: 7 }) // throws a LearnError with the ARGUMENT code
+ * checkThreadProgram({ source: 7 }) // throws a InferError with the ARGUMENT code
  * ```
  */
 export function checkThreadProgram(program: unknown): void {
 	if (isThreadProgram(program)) return
-	throw new LearnError(
+	throw new InferError(
 		`A thread program is a plain record with one member, source: the non-empty text of a script that declares serveThread(setup, post). This one fails: ${describeThreadProgram(program)}.`,
 		{ code: 'ARGUMENT' },
 	)
@@ -15267,25 +15267,25 @@ export function checkThreadProgram(program: unknown): void {
  * @example
  * ```ts
  * checkIsolation(true) // returns
- * checkIsolation(false) // throws a LearnError with the HOST code
+ * checkIsolation(false) // throws a InferError with the HOST code
  * ```
  */
 export function checkIsolation(isolated: boolean): void {
 	if (isolated) return
-	throw new LearnError(
+	throw new InferError(
 		'Web Workers can share a memory only on a crossOriginIsolated page: serve the document with Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp.',
 		{ code: 'HOST', context: { isolated } },
 	)
 }
 
 /**
- * Wraps a failure of a thread host's start in a learn error: `ABORT` when the caller aborted, and
+ * Wraps a failure of a thread host's start in an infer error: `ABORT` when the caller aborted, and
  * `THREAD` otherwise, naming the start bound when it passed.
  *
  * @remarks
- * A signal that has aborted by the time the failure is wrapped outranks every failure, a learn error
+ * A signal that has aborted by the time the failure is wrapped outranks every failure, an infer error
  * included, so an aborted start rejects with `ABORT` and the caller's reason as its cause, even when
- * that reason is itself a learn error the start's race rejected with. Otherwise a learn error passes
+ * that reason is itself an infer error the start's race rejected with. Otherwise an infer error passes
  * through unchanged, and any other failure becomes the error's cause. The caller's abort outranks the
  * start bound.
  *
@@ -15303,18 +15303,18 @@ export function wrapThreadError(
 	error: unknown,
 	signal: AbortSignal | undefined,
 	timeout?: number,
-): LearnError {
+): InferError {
 	if (signal?.aborted === true) {
-		return new LearnError('The thread start was aborted.', { code: 'ABORT', cause: signal.reason })
+		return new InferError('The thread start was aborted.', { code: 'ABORT', cause: signal.reason })
 	}
-	if (isLearnError(error)) return error
+	if (isInferError(error)) return error
 	if (timeout !== undefined) {
-		return new LearnError(
+		return new InferError(
 			`Not every worker thread reported ready within the start bound of ${timeout} ms.`,
 			{ code: 'THREAD', context: { timeout }, cause: error },
 		)
 	}
-	return new LearnError('A worker thread failed to start.', { code: 'THREAD', cause: error })
+	return new InferError('A worker thread failed to start.', { code: 'THREAD', cause: error })
 }
 
 /**
@@ -15354,12 +15354,12 @@ export function buildThreadMessage(
  *
  * @example
  * ```ts
- * checkThreadReply({ error: 'LinkError: memory import' }, 2) // throws a LearnError with the THREAD code
+ * checkThreadReply({ error: 'LinkError: memory import' }, 2) // throws a InferError with the THREAD code
  * ```
  */
 export function checkThreadReply(reply: unknown, worker: number): void {
 	if (matchesReady(reply)) return
-	throw new LearnError(`Worker thread ${worker} failed to start: ${renderThreadFault(reply)}`, {
+	throw new InferError(`Worker thread ${worker} failed to start: ${renderThreadFault(reply)}`, {
 		code: 'THREAD',
 		context: { worker },
 	})
@@ -15560,20 +15560,20 @@ export function computeWeightLayout(
 	const entries = placements.map(([name, suffix, fused]) => {
 		const tensor = named.get(name)
 		if (tensor === undefined) {
-			throw new LearnError(`The file lacks the tensor ${quoteFaultText(name)}.`, {
+			throw new InferError(`The file lacks the tensor ${quoteFaultText(name)}.`, {
 				code: 'FORMAT',
 				context: { name },
 			})
 		}
 		const dimensions = computeTensorDimensions(suffix, architecture)
 		if (!matchesElements(tensor.dimensions, dimensions)) {
-			throw new LearnError(
+			throw new InferError(
 				`The tensor ${quoteFaultText(name)} has extents [${tensor.dimensions.join(', ')}]; the runtime reads [${dimensions.join(', ')}].`,
 				{ code: 'FORMAT', context: { name, dimensions: tensor.dimensions, expected: dimensions } },
 			)
 		}
 		if (suffix === 'ssm_conv1d.weight' && tensor.format !== 'F32') {
-			throw new LearnError(
+			throw new InferError(
 				`The tensor ${quoteFaultText(name)} is stored as ${tensor.format}; the runtime reads a convolution's taps as F32.`,
 				{ code: 'FORMAT', context: { name, format: tensor.format } },
 			)
@@ -15713,13 +15713,13 @@ export function readNamedTensor(
 ): Float32Array<ArrayBuffer> {
 	const tensor = header.tensors.find((entry) => entry.name === name)
 	if (tensor === undefined) {
-		throw new LearnError(`The file lacks the tensor ${quoteFaultText(name)}.`, {
+		throw new InferError(`The file lacks the tensor ${quoteFaultText(name)}.`, {
 			code: 'FORMAT',
 			context: { name },
 		})
 	}
 	if (!matchesElements(tensor.dimensions, dimensions)) {
-		throw new LearnError(
+		throw new InferError(
 			`The tensor ${quoteFaultText(name)} has extents [${tensor.dimensions.join(', ')}]; the runtime reads [${dimensions.join(', ')}].`,
 			{ code: 'FORMAT', context: { name, dimensions: tensor.dimensions, expected: dimensions } },
 		)
@@ -15825,7 +15825,7 @@ export function writeWeights(
 		const members = names.map((name) => {
 			const tensor = named.get(name)
 			if (tensor === undefined) {
-				throw new LearnError(`The file lacks the tensor ${quoteFaultText(name)}.`, {
+				throw new InferError(`The file lacks the tensor ${quoteFaultText(name)}.`, {
 					code: 'FORMAT',
 					context: { name },
 				})
@@ -15941,7 +15941,7 @@ export function matchesOutOfVocabulary(token: number, vocabulary: number): boole
  *
  * @example
  * ```ts
- * checkForward([1, 2], 31, smollm, 128) // throws a LearnError with the ARGUMENT code
+ * checkForward([1, 2], 31, smollm, 128) // throws a InferError with the ARGUMENT code
  * ```
  */
 export function checkForward(
@@ -15955,14 +15955,14 @@ export function checkForward(
 		(entry) => typeof entry !== 'number' && !matchesSequenceImage(entry, dimension),
 	)
 	if (image >= 0) {
-		throw new LearnError(
+		throw new InferError(
 			`Entry ${image} of the forward is an image whose grid holds no positive whole columns and rows, or whose values hold no ${dimension}-wide row per token of the grid.`,
 			{ code: 'ARGUMENT', context: { index: image } },
 		)
 	}
 	const rows = countSequenceRows(sequence)
 	if (sequence.length === 0 || rows > limit) {
-		throw new LearnError(`A forward reads 1 to ${limit} tokens; this one holds ${rows}.`, {
+		throw new InferError(`A forward reads 1 to ${limit} tokens; this one holds ${rows}.`, {
 			code: 'ARGUMENT',
 			context: { tokens: rows, limit },
 		})
@@ -15971,26 +15971,26 @@ export function checkForward(
 		(entry) => typeof entry === 'number' && matchesOutOfVocabulary(entry, vocabulary),
 	)
 	if (outside >= 0) {
-		throw new LearnError(
+		throw new InferError(
 			`Token ${outside} of the forward is no id of the ${vocabulary}-token vocabulary.`,
 			{ code: 'ARGUMENT', context: { index: outside } },
 		)
 	}
 	const placed = sequence.findIndex((entry) => typeof entry !== 'number')
 	if (placed >= 0 && sections === undefined) {
-		throw new LearnError(
+		throw new InferError(
 			`Entry ${placed} of the forward is an image, and the ${architecture.family} base holds no rope.dimension_sections to turn its rows by.`,
 			{ code: 'ARGUMENT', context: { index: placed } },
 		)
 	}
 	if (typeof sequence.at(-1) !== 'number') {
-		throw new LearnError('A forward ends with a token id; this one ends with an image.', {
+		throw new InferError('A forward ends with a token id; this one ends with an image.', {
 			code: 'ARGUMENT',
 			context: { index: sequence.length - 1 },
 		})
 	}
 	if (!matchesCount(depth, 1) || depth > architecture.layers) {
-		throw new LearnError(
+		throw new InferError(
 			`A depth runs 1 to ${architecture.layers} decoder blocks; ${depth} is not one of them.`,
 			{ code: 'ARGUMENT', context: { depth, layers: architecture.layers } },
 		)
@@ -16328,7 +16328,7 @@ export function computeRoundLayout(architecture: Architecture, weights: number):
  *
  * @example
  * ```ts
- * checkRound([7, 9], 4, memory, round) // throws a LearnError with the ARGUMENT code
+ * checkRound([7, 9], 4, memory, round) // throws a InferError with the ARGUMENT code
  * ```
  */
 export function checkRound(
@@ -16421,7 +16421,7 @@ export function restoreDeltaState(
 		state.windows.every((copy) => copy.length === window) &&
 		state.matrices.every((copy) => copy.length === matrix)
 	if (!fits) {
-		throw new LearnError(
+		throw new InferError(
 			`A delta state copy holds ${state.windows.length} windows and ${state.matrices.length} sets of matrices; the layout holds ${blocks.length} delta blocks of ${window} and ${matrix} values.`,
 			{ code: 'ARGUMENT', context: { blocks: blocks.length, windows: state.windows.length } },
 		)
@@ -16470,7 +16470,7 @@ export function computeDeltaStateSizes(architecture: Architecture): readonly [nu
  *
  * @example
  * ```ts
- * checkGeneration([], { limit: 0 }, smollm, 128) // throws a LearnError with the ARGUMENT code
+ * checkGeneration([], { limit: 0 }, smollm, 128) // throws a InferError with the ARGUMENT code
  * ```
  */
 export function checkGeneration(
@@ -16526,7 +16526,7 @@ export function readDrafterArchitecture(metadata: ReadonlyMap<string, GGUFValue>
 	const key = renderArchitectureKey(shape.family, 'predictors')
 	const predictors = readMetadataInteger(metadata, key)
 	if (shape.family !== 'qwen35' || predictors !== 1) {
-		throw new LearnError(
+		throw new InferError(
 			`A draft file is a qwen35 file of one prediction block; this one is a ${shape.family} file whose ${quoteFaultText(key)} holds ${predictors ?? 'nothing'}.`,
 			{ code: 'FORMAT', context: { family: shape.family, key } },
 		)
@@ -16564,7 +16564,7 @@ export function mapDrafterTensors(tensors: readonly GGUFTensor[]): readonly GGUF
 			tensor.name.startsWith('blk.') && (prefix === undefined || !tensor.name.startsWith(prefix)),
 	)
 	if (prefix === undefined || stray !== undefined) {
-		throw new LearnError(
+		throw new InferError(
 			`A draft file holds one block, whose prefix names ${quoteFaultText(DRAFTER_TENSORS.block)}; ${prefix === undefined ? 'no block names it' : `${quoteFaultText(stray?.name ?? '')} sits under another block`}.`,
 			{ code: 'FORMAT', context: { prefix: prefix ?? '', name: stray?.name ?? '' } },
 		)
@@ -16610,7 +16610,7 @@ export function computeDrafterLayout(
 ): DrafterLayout {
 	const { dimension, width } = architecture
 	if (width < dimension) {
-		throw new LearnError(
+		throw new InferError(
 			`A drafter's feed-forward width of ${width} holds no joining row of ${2 * dimension} values; it needs a width of at least ${dimension}.`,
 			{ code: 'FORMAT', context: { width, dimension } },
 		)
@@ -16626,7 +16626,7 @@ export function computeDrafterLayout(
 	for (const [name, dimensions] of joined) {
 		const tensor = named.get(name)
 		if (tensor === undefined || !matchesElements(tensor.dimensions, dimensions)) {
-			throw new LearnError(
+			throw new InferError(
 				`The draft file's ${quoteFaultText(name)} ${tensor === undefined ? 'is missing' : `has extents [${tensor.dimensions.join(', ')}]`}; the runtime reads [${dimensions.join(', ')}].`,
 				{ code: 'FORMAT', context: { name, expected: dimensions } },
 			)
@@ -16684,7 +16684,7 @@ export function writeDrafterWeights(
 		(name) => {
 			const tensor = named.get(name)
 			if (tensor === undefined) {
-				throw new LearnError(`The file lacks the tensor ${quoteFaultText(name)}.`, {
+				throw new InferError(`The file lacks the tensor ${quoteFaultText(name)}.`, {
 					code: 'FORMAT',
 					context: { name },
 				})
@@ -16729,7 +16729,7 @@ export function writeDrafterWeights(
  *
  * @example
  * ```ts
- * checkDrafterBinding({ ...architecture, vocabulary: 1000 }, architecture) // throws a LearnError with the BINDING code
+ * checkDrafterBinding({ ...architecture, vocabulary: 1000 }, architecture) // throws a InferError with the BINDING code
  * ```
  */
 export function checkDrafterBinding(drafter: Architecture, backbone: Architecture): void {
@@ -16737,7 +16737,7 @@ export function checkDrafterBinding(drafter: Architecture, backbone: Architectur
 		(member) => drafter[member] !== backbone[member],
 	)
 	if (faults.length === 0) return
-	throw new LearnError(
+	throw new InferError(
 		`A draft file does not fit its backbone: ${faults
 			.map((member) => `its ${member} is ${drafter[member]}, the backbone's ${backbone[member]}`)
 			.join('; ')}.`,
@@ -16875,7 +16875,7 @@ export function buildCompletion(
 ): CompletionResult {
 	const fault = stops.findIndex((stop) => !isStop(stop))
 	if (fault >= 0) {
-		throw new LearnError(
+		throw new InferError(
 			`A stop string holds at least one character and is well-formed UTF-16; stop ${fault}, ${quoteFaultText(stops[fault] ?? '')}, is not.`,
 			{ code: 'ARGUMENT', context: { index: fault } },
 		)
@@ -17091,7 +17091,7 @@ export async function digestBytes(bytes: Uint8Array<ArrayBuffer>): Promise<Diges
 		return finishSHA256(state)
 	}
 	if (typeof crypto !== 'object' || typeof crypto.subtle !== 'object') {
-		throw new LearnError(
+		throw new InferError(
 			'Digests need crypto.subtle, which this host withholds; a page must be a secure context.',
 			{ code: 'HOST' },
 		)
@@ -17186,7 +17186,7 @@ export function renderQuestion(question: JudgeQuestion): string {
 		criteria,
 	})
 	if (text === undefined) {
-		throw new LearnError('The question holds a value JSON cannot carry.', { code: 'ARGUMENT' })
+		throw new InferError('The question holds a value JSON cannot carry.', { code: 'ARGUMENT' })
 	}
 	return text
 }
@@ -17195,7 +17195,7 @@ export function renderQuestion(question: JudgeQuestion): string {
  * Computes a judge question's signature: the SHA-256 digest of its canonical content's UTF-8 bytes.
  *
  * @remarks
- * A head file's record carries the signature of the question it answers, and a learn judge binds a
+ * A head file's record carries the signature of the question it answers, and an infer judge binds a
  * question to the head whose record carries the question's signature. `renderQuestion` states the
  * content. Rejects as `renderQuestion` and `digestBytes` state.
  *
@@ -17327,7 +17327,7 @@ export function buildHeadAnswer(
  *
  * @example
  * ```ts
- * checkHeadWeights({ ...weights, scale: Float32Array.of(0, 1) }, 2) // throws a LearnError with the ARGUMENT code
+ * checkHeadWeights({ ...weights, scale: Float32Array.of(0, 1) }, 2) // throws a InferError with the ARGUMENT code
  * ```
  */
 export function checkHeadWeights(weights: HeadWeights, labels: number): void {
@@ -17339,7 +17339,7 @@ export function checkHeadWeights(weights: HeadWeights, labels: number): void {
 		bias.length !== labels ||
 		scale.length !== width
 	) {
-		throw new LearnError(
+		throw new InferError(
 			`A head over ${labels} labels and ${width} features holds ${labels * width} weights, ${labels} biases, and ${width} means and scales.`,
 			{
 				code: 'ARGUMENT',
@@ -17351,7 +17351,7 @@ export function checkHeadWeights(weights: HeadWeights, labels: number): void {
 		![matrix, bias, mean].every((values) => values.every(Number.isFinite)) ||
 		!scale.every((value) => Number.isFinite(value) && value > 0)
 	) {
-		throw new LearnError(
+		throw new InferError(
 			'A head holds finite weights, biases, and means, and positive finite scales.',
 			{ code: 'ARGUMENT' },
 		)
@@ -17470,13 +17470,13 @@ export function buildHeadGGUF(record: HeadRecord, weights: HeadWeights): Uint8Ar
 export function buildChatMessages(messages: readonly Message[]): readonly TemplateRuntimeValue[] {
 	const conversation: unknown = messages
 	if (!isArray(conversation)) {
-		throw new LearnError('A chat template renders an array of messages.', { code: 'ARGUMENT' })
+		throw new InferError('A chat template renders an array of messages.', { code: 'ARGUMENT' })
 	}
 	const projected: TemplateRuntimeValue[] = []
 	for (let index = 0; index < conversation.length; index += 1) {
 		const message: unknown = conversation[index]
 		if (!isRecord(message) || !isString(message.role)) {
-			throw new LearnError(
+			throw new InferError(
 				`The message at index ${index} holds no string role for the chat template.`,
 				{ code: 'ARGUMENT', context: { index } },
 			)
@@ -17487,14 +17487,14 @@ export function buildChatMessages(messages: readonly Message[]): readonly Templa
 		if (isString(content)) {
 			if (images !== undefined) {
 				if (!isArray(images)) {
-					throw new LearnError(
+					throw new InferError(
 						`The message at index ${index} holds invalid images for the chat template.`,
 						{ code: 'ARGUMENT', context: { index } },
 					)
 				}
 				for (const image of images) {
 					if (!isString(image)) {
-						throw new LearnError(
+						throw new InferError(
 							`The message at index ${index} holds invalid images for the chat template.`,
 							{ code: 'ARGUMENT', context: { index } },
 						)
@@ -17509,21 +17509,21 @@ export function buildChatMessages(messages: readonly Message[]): readonly Templa
 			}
 		} else if (isArray(content)) {
 			if (images !== undefined && (!isArray(images) || images.length > 0)) {
-				throw new LearnError(
+				throw new InferError(
 					`The message at index ${index} cannot mix array content with images for the chat template.`,
 					{ code: 'ARGUMENT', context: { index } },
 				)
 			}
 			for (const part of content) {
 				if (!isRecord(part) && !isMap(part)) {
-					throw new LearnError(
+					throw new InferError(
 						`The message at index ${index} holds an invalid content part for the chat template.`,
 						{ code: 'ARGUMENT', context: { index } },
 					)
 				}
 			}
 		} else {
-			throw new LearnError(
+			throw new InferError(
 				`The message at index ${index} holds no string or array content for the chat template.`,
 				{ code: 'ARGUMENT', context: { index } },
 			)
@@ -17550,7 +17550,7 @@ export function buildChatMessages(messages: readonly Message[]): readonly Templa
 		const thinking: unknown = message.thinking
 		if (thinking !== undefined) {
 			if (!isString(thinking)) {
-				throw new LearnError(
+				throw new InferError(
 					`The message at index ${index} holds non-string thinking for the chat template.`,
 					{ code: 'ARGUMENT', context: { index } },
 				)
@@ -17560,7 +17560,7 @@ export function buildChatMessages(messages: readonly Message[]): readonly Templa
 		const calls: unknown = message.calls
 		if (calls !== undefined) {
 			if (!isArray(calls)) {
-				throw new LearnError(
+				throw new InferError(
 					`The message at index ${index} holds non-array calls for the chat template.`,
 					{ code: 'ARGUMENT', context: { index } },
 				)
@@ -17573,7 +17573,7 @@ export function buildChatMessages(messages: readonly Message[]): readonly Templa
 					!isRecord(item.arguments) ||
 					(item.id !== undefined && !isString(item.id))
 				) {
-					throw new LearnError(
+					throw new InferError(
 						`The message at index ${index} holds an invalid tool call for the chat template.`,
 						{ code: 'ARGUMENT', context: { index } },
 					)
@@ -17592,7 +17592,7 @@ export function buildChatMessages(messages: readonly Message[]): readonly Templa
 		const callId: unknown = message.call
 		if (callId !== undefined) {
 			if (!isString(callId)) {
-				throw new LearnError(
+				throw new InferError(
 					`The message at index ${index} holds a non-string call id for the chat template.`,
 					{ code: 'ARGUMENT', context: { index } },
 				)
@@ -17605,8 +17605,8 @@ export function buildChatMessages(messages: readonly Message[]): readonly Templa
 }
 
 /**
- * Resolves the sampler options a learn provider builds each call's sampler from: each key the
- * options set, and the `LEARN_PROVIDER_SAMPLER` value of each other key.
+ * Resolves the sampler options an infer provider builds each call's sampler from: each key the
+ * options set, and the `INFER_PROVIDER_SAMPLER` value of each other key.
  *
  * @remarks
  * Each key defaults on its own, so a set `seed` keeps the default temperature, top-k, and top-p. An
@@ -17624,9 +17624,9 @@ export function buildChatMessages(messages: readonly Message[]): readonly Templa
  */
 export function resolveProviderSampler(options: SamplerOptions = {}): SamplerOptions {
 	return {
-		temperature: options.temperature ?? LEARN_PROVIDER_SAMPLER.temperature,
-		topK: options.topK ?? LEARN_PROVIDER_SAMPLER.topK,
-		topP: options.topP ?? LEARN_PROVIDER_SAMPLER.topP,
+		temperature: options.temperature ?? INFER_PROVIDER_SAMPLER.temperature,
+		topK: options.topK ?? INFER_PROVIDER_SAMPLER.topK,
+		topP: options.topP ?? INFER_PROVIDER_SAMPLER.topP,
 		...(options.minP === undefined ? {} : { minP: options.minP }),
 		...(options.presence === undefined ? {} : { presence: options.presence }),
 		...(options.frequency === undefined ? {} : { frequency: options.frequency }),
@@ -17638,7 +17638,7 @@ export function resolveProviderSampler(options: SamplerOptions = {}): SamplerOpt
 }
 
 /**
- * Refuses a learn provider's options with the `ARGUMENT` code, naming every fault in one refusal.
+ * Refuses an infer provider's options with the `ARGUMENT` code, naming every fault in one refusal.
  *
  * @remarks
  * `limit` is absent or a positive integer. Each stop string holds at least one character and is
@@ -17653,12 +17653,12 @@ export function resolveProviderSampler(options: SamplerOptions = {}): SamplerOpt
  *
  * @example
  * ```ts
- * checkProviderOptions({ limit: 0, stop: [''] }) // throws a LearnError with the ARGUMENT code
+ * checkProviderOptions({ limit: 0, stop: [''] }) // throws a InferError with the ARGUMENT code
  * ```
  */
 export function checkProviderOptions(
 	options: Pick<
-		LearnProviderOptions,
+		InferProviderOptions,
 		| 'model'
 		| 'limit'
 		| 'stop'
@@ -17729,7 +17729,7 @@ export function checkProviderOptions(
 				`its timeout is ${renderNumber(options.timeout)}, not a positive finite number up to ${MAX_TIMEOUT_MS}`,
 			],
 		],
-		(named) => `A learn provider refuses its options: ${named}.`,
+		(named) => `An infer provider refuses its options: ${named}.`,
 	)
 }
 
@@ -17767,7 +17767,7 @@ export function truncateSequence(
 }
 
 /**
- * Encodes a learn provider's rendered prompt with the base file's tokenizer, keeping exactly one
+ * Encodes an infer provider's rendered prompt with the base file's tokenizer, keeping exactly one
  * leading beginning-of-sequence token where the tokenizer prepends one.
  *
  * @remarks
@@ -17798,7 +17798,7 @@ export function encodeProviderPrompt(
 }
 
 /**
- * Refuses a provider request that asks for more than a learn provider generates, with the
+ * Refuses a provider request that asks for more than an infer provider generates, with the
  * `ARGUMENT` code, naming every refused field in one refusal.
  *
  * @remarks
@@ -17822,7 +17822,7 @@ export function encodeProviderPrompt(
  *
  * @example
  * ```ts
- * checkProviderRequest([{ id: 'm1', role: 'user', content: 'Hi' }], undefined, { schema: { type: 'boolean' }, think: true }) // throws a LearnError with the ARGUMENT code
+ * checkProviderRequest([{ id: 'm1', role: 'user', content: 'Hi' }], undefined, { schema: { type: 'boolean' }, think: true }) // throws a InferError with the ARGUMENT code
  * ```
  */
 export function checkProviderRequest(
@@ -17844,7 +17844,7 @@ export function checkProviderRequest(
 			[
 				{ tools: names },
 				names.length === 0,
-				`tools advertises ${names.map((name) => quoteFaultText(name)).join(', ')}, and learn calls no tool without a chat format`,
+				`tools advertises ${names.map((name) => quoteFaultText(name)).join(', ')}, and infer calls no tool without a chat format`,
 			],
 			[
 				{ schema: true, think: true },
@@ -17854,15 +17854,15 @@ export function checkProviderRequest(
 			[
 				{ images },
 				images.length === 0,
-				`the messages ${images.map((id) => quoteFaultText(id)).join(', ')} carry images, which learn reads only with an encoder beside a chat format`,
+				`the messages ${images.map((id) => quoteFaultText(id)).join(', ')} carry images, which infer reads only with an encoder beside a chat format`,
 			],
 			[
 				{ calls },
 				calls.length === 0,
-				`the messages ${calls.map((id) => quoteFaultText(id)).join(', ')} carry tool calls, which learn does not replay without a chat format`,
+				`the messages ${calls.map((id) => quoteFaultText(id)).join(', ')} carry tool calls, which infer does not replay without a chat format`,
 			],
 		],
-		(named) => `A learn provider refuses its request: ${named}. Send it without them.`,
+		(named) => `An infer provider refuses its request: ${named}. Send it without them.`,
 	)
 }
 
@@ -17897,7 +17897,7 @@ export function findImageChatTokens(
 }
 
 /**
- * Refuses a learn provider's image encoder when its images cannot reach the backbone, with the
+ * Refuses an infer provider's image encoder when its images cannot reach the backbone, with the
  * `ARGUMENT` code, naming every fault in one refusal.
  *
  * @remarks
@@ -17913,11 +17913,11 @@ export function findImageChatTokens(
  *
  * @example
  * ```ts
- * checkImageChatOptions({ backbone, encoder }) // throws a LearnError with the ARGUMENT code: no format
+ * checkImageChatOptions({ backbone, encoder }) // throws a InferError with the ARGUMENT code: no format
  * ```
  */
 export function checkImageChatOptions(
-	options: Pick<LearnProviderOptions, 'backbone' | 'format' | 'encoder'>,
+	options: Pick<InferProviderOptions, 'backbone' | 'format' | 'encoder'>,
 ): void {
 	const { backbone, encoder } = options
 	if (encoder === undefined) return
@@ -17946,7 +17946,7 @@ export function checkImageChatOptions(
 				'its tokenizer holds no <|vision_start|> and <|vision_end|> tokens, which image rows sit between',
 			],
 		],
-		(named) => `A learn provider refuses its options: ${named}.`,
+		(named) => `An infer provider refuses its options: ${named}.`,
 	)
 }
 
@@ -17972,7 +17972,7 @@ export function decodeImage(bytes: Uint8Array): Raster {
 	if (PNG_SIGNATURE.every((byte, index) => bytes[index] === byte)) return decodePNG(bytes)
 	if (bytes[0] === 0xff && bytes[1] === JPEG_MARKERS.start) return decodeJPEG(bytes)
 	const signature = encodeHex(bytes.subarray(0, 8))
-	throw new LearnError(
+	throw new InferError(
 		`The image opens with the bytes ${signature === '' ? '(none)' : signature}, which are neither a PNG nor a JPEG signature; send a PNG or JPEG file.`,
 		{ code: 'FORMAT', context: { signature } },
 	)
@@ -18021,7 +18021,7 @@ export async function encodeImages(
 				`the images ${faults.map(({ message, index }) => `${index} of ${quoteFaultText(message)}`).join(', ')} are not canonical Base64 text`,
 			],
 		],
-		(named) => `A learn provider refuses its request: ${named}.`,
+		(named) => `An infer provider refuses its request: ${named}.`,
 	)
 	const tensors = decoded.flatMap((bytes) =>
 		bytes === undefined ? [] : [prepareImage(decodeImage(bytes), encoder.projector)],
@@ -18065,7 +18065,7 @@ export function buildImageSequence(
 	if (embeddings.length === 0) return encodeProviderPrompt(tokenizer, text)
 	const tokens = findImageChatTokens(tokenizer)
 	if (tokens === undefined) {
-		throw new LearnError(
+		throw new InferError(
 			'The tokenizer holds no <|vision_start|> and <|vision_end|> tokens, which image rows sit between; load a base whose vocabulary holds them.',
 			{ code: 'FORMAT' },
 		)
@@ -18074,7 +18074,7 @@ export function buildImageSequence(
 	const starts = tags.map((tag) => text.indexOf(tag))
 	const missing = starts.flatMap((start, index) => (start < 0 ? [index] : []))
 	if (missing.length > 0) {
-		throw new LearnError(
+		throw new InferError(
 			`The prompt holds no tag for the images ${missing.join(', ')}; each image's rows replace the first copy of its [img-K] tag.`,
 			{ code: 'ARGUMENT', context: { images: missing } },
 		)
@@ -18097,7 +18097,7 @@ export function buildImageSequence(
 }
 
 /**
- * Computes the token usage of one learn provider call: the prompt's tokens, and the generated tokens
+ * Computes the token usage of one infer provider call: the prompt's tokens, and the generated tokens
  * with an end-of-generation draw counted.
  *
  * @remarks
@@ -18499,16 +18499,16 @@ export function collectGoExtras(
  * @param path - The key path of the refused member, from the tool's name
  * @param expected - The shape Go's struct field reads
  * @param value - The refused value
- * @returns The learn error, whose `context` holds `path`
+ * @returns The infer error, whose `context` holds `path`
  *
  * @example
  * ```ts
- * buildGoFieldError('refund.parameters.type', 'a string', 7) // a LearnError with the ARGUMENT code
+ * buildGoFieldError('refund.parameters.type', 'a string', 7) // a InferError with the ARGUMENT code
  * ```
  */
-export function buildGoFieldError(path: string, expected: string, value: unknown): LearnError {
+export function buildGoFieldError(path: string, expected: string, value: unknown): InferError {
 	const found = value === null ? 'null' : isArray(value) ? 'an array' : `of type ${typeof value}`
-	return new LearnError(
+	return new InferError(
 		`A Qwen3.5 format refuses the tool member ${quoteFaultText(path)}: it is ${found}, and Ollama's request decoder reads ${expected} there.`,
 		{ code: 'ARGUMENT', context: { path } },
 	)
@@ -18838,7 +18838,7 @@ export function typeToolArgument(text: string, types: readonly string[]): JSONVa
 		const number = parseGoFloat(text)
 		if (number !== undefined) {
 			if (Number.isNaN(number)) {
-				throw new LearnError(
+				throw new InferError(
 					`A Qwen3.5 reply's tool argument ${quoteFaultText(text)} types as NaN under the number type, which a JSON reply cannot carry.`,
 					{ code: 'FORMAT', context: { text } },
 				)
@@ -19017,15 +19017,15 @@ export function decodeGoXML(text: string): string {
  * Builds the refusal of a tool call Go's XML decoder refuses, with the `FORMAT` code.
  *
  * @param reason - The decoder's reason
- * @returns The learn error, whose `context` holds `reason`
+ * @returns The infer error, whose `context` holds `reason`
  *
  * @example
  * ```ts
- * buildToolXMLError('unexpected EOF') // a LearnError with the FORMAT code
+ * buildToolXMLError('unexpected EOF') // a InferError with the FORMAT code
  * ```
  */
-export function buildToolXMLError(reason: string): LearnError {
-	return new LearnError(
+export function buildToolXMLError(reason: string): InferError {
+	return new InferError(
 		`A Qwen3.5 reply's tool call does not read as Ollama's XML decoder reads it: ${reason}.`,
 		{ code: 'FORMAT', context: { reason } },
 	)
@@ -19280,7 +19280,7 @@ export function splitQwen35Reasoning(
 export function renderToolCall(call: NonNullable<Message['calls']>[number]): string {
 	const parameters = Object.entries(call.arguments).map(([key, value]) => {
 		if (!isJSONValue(value)) {
-			throw new LearnError(
+			throw new InferError(
 				`A Qwen3.5 format writes JSON tool arguments; the argument ${quoteFaultText(key)} of the call ${quoteFaultText(call.id)} is not a JSON value.`,
 				{ code: 'ARGUMENT', context: { call: call.id, argument: key } },
 			)
@@ -19538,7 +19538,7 @@ export function biasLogits(
 }
 
 /**
- * Builds the learn error a JPEG decode raises, with the `FORMAT` code.
+ * Builds the infer error a JPEG decode raises, with the `FORMAT` code.
  *
  * @param message - What the file holds and what the decoder reads instead, after "The JPEG file"
  * @param context - Structured detail, such as the byte offset
@@ -19549,8 +19549,8 @@ export function biasLogits(
  * buildJPEGError('opens with no start-of-image marker', { offset: 0 }).code // 'FORMAT'
  * ```
  */
-export function buildJPEGError(message: string, context: LearnErrorContext): LearnError {
-	return new LearnError(`The JPEG file ${message}.`, { code: 'FORMAT', context })
+export function buildJPEGError(message: string, context: InferErrorContext): InferError {
+	return new InferError(`The JPEG file ${message}.`, { code: 'FORMAT', context })
 }
 
 /**
@@ -21570,7 +21570,7 @@ export function computePassGroups(
 	const x = Math.max(1, Math.min(total, limits.groups))
 	const y = Math.max(1, Math.ceil(total / x))
 	if (y > limits.groups) {
-		throw new LearnError(
+		throw new InferError(
 			`A pass of ${total} workgroups passes the device's ${limits.groups} on each of two axes.`,
 			{ code: 'DEVICE', context: { total, groups: limits.groups } },
 		)
@@ -21606,7 +21606,7 @@ export function buildPassBinding(
 	const offset = start - (start % limits.alignment)
 	const size = alignOffset(end - offset, 4)
 	if (size > limits.binding) {
-		throw new LearnError(
+		throw new InferError(
 			`A binding of ${size} bytes passes the device's limit of ${limits.binding}.`,
 			{ code: 'DEVICE', context: { buffer, start, end, binding: limits.binding } },
 		)
@@ -21662,7 +21662,7 @@ export function buildMatrixParts(
 	)
 	const rows = Math.min(run.rows - first, PASS_GEMM_TILE * limits.groups, ...fits)
 	if (rows < 1) {
-		throw new LearnError(
+		throw new InferError(
 			`A binding of ${limits.binding} bytes holds no row of a ${run.format} matrix ${columns} wide.`,
 			{ code: 'DEVICE', context: { binding: limits.binding, format: run.format, columns } },
 		)
@@ -21765,7 +21765,7 @@ export function buildMultiplyPasses(
 	const tiled = count >= PASS_GEMM_MIN
 	const tileWidth = largeTile ? PASS_TILE : PASS_GEMM_TILE
 	if (tiled && Math.ceil(count / tileWidth) > limits.groups) {
-		throw new LearnError(
+		throw new InferError(
 			`A multiply of ${count} activation rows passes the device's ${limits.groups} workgroups on an axis.`,
 			{ code: 'DEVICE', context: { count, groups: limits.groups } },
 		)
@@ -22105,7 +22105,7 @@ export function buildAttendPass(
 ): PassDispatch {
 	const { query, keys, values, span, destination, past, count, heads, ratio, width } = options
 	if (width > 8 * PASS_WORKGROUP) {
-		throw new LearnError(
+		throw new InferError(
 			`An attention pass holds heads of at most ${8 * PASS_WORKGROUP} lanes; it was asked for ${width}.`,
 			{ code: 'ARGUMENT', context: { width } },
 		)
@@ -22841,13 +22841,13 @@ export function buildSelectPasses(
 ): readonly PassDispatch[] {
 	const { source, scratch, destination, length, limit } = options
 	if (!matchesCount(limit, 1) || limit > PASS_SELECT_LIMIT) {
-		throw new LearnError(
+		throw new InferError(
 			`A GPU top-k select pass admits a limit from 1 to ${PASS_SELECT_LIMIT}; it received ${renderNumber(limit)}.`,
 			{ code: 'ARGUMENT', context: { limit } },
 		)
 	}
 	if (!matchesCount(length, 1)) {
-		throw new LearnError(
+		throw new InferError(
 			`A GPU top-k select pass needs a positive vocabulary length; it received ${renderNumber(length)}.`,
 			{ code: 'ARGUMENT', context: { length } },
 		)
@@ -22963,7 +22963,7 @@ export function buildOuterPass(
 	const gx = Math.ceil(rows / PASS_GEMM_TILE)
 	const gy = Math.ceil(columns / PASS_GEMM_TILE)
 	if (gx > limits.groups || gy > limits.groups) {
-		throw new LearnError(
+		throw new InferError(
 			`An outer gradient pass of ${rows}x${columns} passes the device's ${limits.groups} workgroups on an axis.`,
 			{ code: 'DEVICE', context: { rows, columns, groups: limits.groups } },
 		)
@@ -23196,7 +23196,7 @@ export function resolvePassShader(
 	const { program, format, parameters } = dispatch
 	if (program === 'multiply' || program === 'embed' || program === 'transpose') {
 		if (format === undefined) {
-			throw new LearnError(`A ${program} pass names no weight format.`, {
+			throw new InferError(`A ${program} pass names no weight format.`, {
 				code: 'ARGUMENT',
 				context: { program },
 			})
@@ -23263,7 +23263,7 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 	const block = weights.blocks[layer]
 	const cache = layout.blocks[layer]
 	if (block?.mixer !== 'attention' || cache?.mixer !== 'attention') {
-		throw new LearnError(`Block ${layer} is no attention block of the weights.`, {
+		throw new InferError(`Block ${layer} is no attention block of the weights.`, {
 			code: 'ARGUMENT',
 			context: { layer },
 		})
@@ -23516,7 +23516,7 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 	const block = weights.blocks[layer]
 	const cache = layout.blocks[layer]
 	if (delta === undefined || block?.mixer !== 'delta' || cache?.mixer !== 'delta') {
-		throw new LearnError(`Block ${layer} is no delta block of the weights.`, {
+		throw new InferError(`Block ${layer} is no delta block of the weights.`, {
 			code: 'ARGUMENT',
 			context: { layer },
 		})
@@ -23767,7 +23767,7 @@ export function buildFeedPasses(input: PassPlanInput, layer: number): readonly P
 	const layout = computeMemoryLayout(architecture, limit)
 	const block = weights.blocks[layer]
 	if (block === undefined) {
-		throw new LearnError(`Block ${layer} is no block of the weights.`, {
+		throw new InferError(`Block ${layer} is no block of the weights.`, {
 			code: 'ARGUMENT',
 			context: { layer },
 		})
@@ -23929,7 +23929,7 @@ export function planPasses(input: PassPlanInput): PassPlan {
 		!matchesCount(depth, 0) ||
 		depth > weights.blocks.length
 	) {
-		throw new LearnError(
+		throw new InferError(
 			`A pass plan runs a positive count of rows after a past whose sum with it is at most the limit of ${limit}, through 0 to ${weights.blocks.length} blocks.`,
 			{ code: 'ARGUMENT', context: { count, past, limit, depth } },
 		)
@@ -23953,7 +23953,7 @@ export function planPasses(input: PassPlanInput): PassPlan {
 	]
 	const widestBinding = Math.max(layout.weights, adapterLayout?.length ?? 0)
 	if (buffers.some((bytes) => bytes > limits.buffer) || widestBinding > limits.binding) {
-		throw new LearnError(
+		throw new InferError(
 			`A pass plan needs buffers of ${buffers.join(' and ')} bytes and a binding of ${widestBinding}; the device admits ${limits.buffer} and ${limits.binding}.`,
 			{ code: 'DEVICE', context: { buffers, buffer: limits.buffer, binding: limits.binding } },
 		)
@@ -24022,7 +24022,7 @@ export function computeRowPasses(
 	taper?: number,
 ): ReadonlyArray<readonly [start: number, end: number]> {
 	if (!matchesCount(from, 0) || !matchesCount(to, 0) || to < from) {
-		throw new LearnError(
+		throw new InferError(
 			`A forward's rows run from a non-negative integer row to one at or after it; ${from} to ${to} do not.`,
 			{ code: 'ARGUMENT', context: { from, to } },
 		)
@@ -24083,7 +24083,7 @@ export function computePassSubmissions(
 	checkCount(chunk, 'A pass grouping', 'chunk')
 	const [embedding, ...blocks] = spans
 	if (embedding === undefined || !spans.every((span) => matchesCount(span, 0))) {
-		throw new LearnError(
+		throw new InferError(
 			`A pass grouping needs the embedding rows' pass count, then each block's, each a non-negative integer; it was given ${spans.length} counts.`,
 			{ code: 'ARGUMENT', context: { spans: [...spans] } },
 		)
@@ -24218,19 +24218,19 @@ export function chooseDevice(input: DeviceChoiceInput): DeviceChoiceResult {
  */
 export function checkAdapterOptions(options: AdapterOptions): void {
 	if (!isString(options.digest) || !SHA256_PATTERN.test(options.digest)) {
-		throw new LearnError(
+		throw new InferError(
 			`An adapter needs a 64-character lowercase SHA-256 digest; it received ${quoteFaultText(String(options.digest))}.`,
 			{ code: 'ARGUMENT', context: { digest: options.digest } },
 		)
 	}
 	if (!keyOf(ARCHITECTURE_FAMILIES)(options.family)) {
-		throw new LearnError(
+		throw new InferError(
 			`An adapter targets a declared decoder family; ${quoteFaultText(String(options.family))} is not one.`,
 			{ code: 'ARGUMENT', context: { family: options.family } },
 		)
 	}
 	if (!isPositiveNumber(options.alpha)) {
-		throw new LearnError(
+		throw new InferError(
 			`An adapter needs a positive finite alpha; it received ${renderNumber(options.alpha)}.`,
 			{ code: 'ARGUMENT', context: { alpha: options.alpha } },
 		)
@@ -24239,19 +24239,19 @@ export function checkAdapterOptions(options: AdapterOptions): void {
 		options.base !== undefined &&
 		(!isString(options.base) || !SHA256_PATTERN.test(options.base))
 	) {
-		throw new LearnError(
+		throw new InferError(
 			`An adapter base binding needs a 64-character lowercase SHA-256 digest; it received ${quoteFaultText(String(options.base))}.`,
 			{ code: 'ARGUMENT', context: { base: options.base } },
 		)
 	}
 	if (options.scale !== undefined && !isFiniteNumber(options.scale)) {
-		throw new LearnError(
+		throw new InferError(
 			`An adapter needs a finite scale; it received ${renderNumber(options.scale)}.`,
 			{ code: 'ARGUMENT', context: { scale: options.scale } },
 		)
 	}
 	if (!isArray(options.pairs) || options.pairs.length === 0) {
-		throw new LearnError('An adapter needs at least one low-rank LoRA pair.', {
+		throw new InferError('An adapter needs at least one low-rank LoRA pair.', {
 			code: 'ARGUMENT',
 			context: { pairs: isArray(options.pairs) ? options.pairs.length : 0 },
 		})
@@ -24260,13 +24260,13 @@ export function checkAdapterOptions(options: AdapterOptions): void {
 	const names = new Set<string>()
 	for (const pair of options.pairs) {
 		if (!isAdapterPair(pair)) {
-			throw new LearnError('An adapter pair failed shape, target, or finite-weight validation.', {
+			throw new InferError('An adapter pair failed shape, target, or finite-weight validation.', {
 				code: 'ARGUMENT',
 			})
 		}
 		const slot = `${pair.layer}:${pair.target}`
 		if (seen.has(slot) || names.has(pair.name)) {
-			throw new LearnError(
+			throw new InferError(
 				`An adapter holds duplicate pairs for ${quoteFaultText(pair.name)} at layer ${pair.layer}.`,
 				{ code: 'ARGUMENT', context: { name: pair.name, layer: pair.layer, target: pair.target } },
 			)
@@ -24301,13 +24301,13 @@ export function checkAdapterBinding(
 	digest?: Digest,
 ): void {
 	if (adapter.family !== architecture.family) {
-		throw new LearnError(
+		throw new InferError(
 			`The adapter targets family ${quoteFaultText(adapter.family)}; the backbone is ${quoteFaultText(architecture.family)}.`,
 			{ code: 'BINDING', context: { family: adapter.family, architecture: architecture.family } },
 		)
 	}
 	if (adapter.base !== undefined && digest !== undefined && adapter.base !== digest) {
-		throw new LearnError(
+		throw new InferError(
 			`The adapter binds to base ${quoteFaultText(adapter.base)}; the backbone is ${quoteFaultText(digest)}.`,
 			{ code: 'BINDING', context: { base: adapter.base, digest } },
 		)
@@ -24315,7 +24315,7 @@ export function checkAdapterBinding(
 	const mixers = computeMixers(architecture)
 	for (const pair of adapter.pairs) {
 		if (!Number.isInteger(pair.layer) || pair.layer < 0 || pair.layer >= architecture.layers) {
-			throw new LearnError(
+			throw new InferError(
 				`The adapter pair ${quoteFaultText(pair.name)} targets layer ${pair.layer}; the backbone holds ${architecture.layers} layers.`,
 				{
 					code: 'BINDING',
@@ -24328,7 +24328,7 @@ export function checkAdapterBinding(
 			(pair.group === 'attention' && mixer !== 'attention') ||
 			(pair.group === 'delta' && mixer !== 'delta')
 		) {
-			throw new LearnError(
+			throw new InferError(
 				`The adapter pair ${quoteFaultText(pair.name)} targets a ${pair.group} block at layer ${pair.layer}; that layer is a ${mixer ?? 'unknown'} block.`,
 				{
 					code: 'BINDING',
@@ -24338,7 +24338,7 @@ export function checkAdapterBinding(
 		}
 		const expected = computeTensorDimensions(`${pair.target}.weight`, architecture)
 		if (expected.length !== 2 || expected[0] !== pair.columns || expected[1] !== pair.rows) {
-			throw new LearnError(
+			throw new InferError(
 				`The adapter pair ${quoteFaultText(pair.name)} has shape [${pair.columns}, ${pair.rows}]; the backbone expects [${expected.join(', ')}].`,
 				{
 					code: 'BINDING',
@@ -24381,7 +24381,7 @@ export async function readAdapter(
 		ADAPTER_KEYS.role,
 	)
 	if (role !== 'adapter') {
-		throw new LearnError(
+		throw new InferError(
 			`The file declares ${ADAPTER_KEYS.role} as ${quoteFaultText(role)}; an adapter file declares "adapter".`,
 			{ code: 'FORMAT', context: { key: ADAPTER_KEYS.role, role } },
 		)
@@ -24391,7 +24391,7 @@ export async function readAdapter(
 		ADAPTER_KEYS.format,
 	)
 	if (format !== 'lora') {
-		throw new LearnError(
+		throw new InferError(
 			`The adapter declares ${ADAPTER_KEYS.format} as ${quoteFaultText(format)}; the runtime reads "lora".`,
 			{ code: 'FORMAT', context: { key: ADAPTER_KEYS.format, format } },
 		)
@@ -24402,20 +24402,20 @@ export async function readAdapter(
 		ADAPTER_KEYS.alpha,
 	)
 	if (!isPositiveNumber(alpha)) {
-		throw new LearnError(
+		throw new InferError(
 			`The adapter declares ${ADAPTER_KEYS.alpha} as ${renderNumber(alpha)}; it must be a positive finite number.`,
 			{ code: 'FORMAT', context: { key: ADAPTER_KEYS.alpha, alpha } },
 		)
 	}
 	const base = readMetadataString(header.metadata, ADAPTER_KEYS.base)
 	if (base !== undefined && !SHA256_PATTERN.test(base)) {
-		throw new LearnError(
+		throw new InferError(
 			`The adapter declares ${ADAPTER_KEYS.base} as ${quoteFaultText(base)}; it must be a 64-character lowercase SHA-256 digest.`,
 			{ code: 'FORMAT', context: { key: ADAPTER_KEYS.base, base } },
 		)
 	}
 	if (header.tensors.length === 0) {
-		throw new LearnError('The adapter file holds no LoRA tensors.', {
+		throw new InferError('The adapter file holds no LoRA tensors.', {
 			code: 'FORMAT',
 			context: { tensors: 0 },
 		})
@@ -24426,7 +24426,7 @@ export async function readAdapter(
 	>()
 	for (const tensor of header.tensors) {
 		if (!ADAPTER_FORMATS.some((admitted) => admitted === tensor.format)) {
-			throw new LearnError(
+			throw new InferError(
 				`The adapter tensor ${quoteFaultText(tensor.name)} is stored as ${quoteFaultText(tensor.format)}; the runtime reads ${ADAPTER_FORMATS.join(', ')}.`,
 				{ code: 'FORMAT', context: { name: tensor.name, format: tensor.format } },
 			)
@@ -24442,14 +24442,14 @@ export async function readAdapter(
 			!isAdapterTarget(rawTarget) ||
 			(side !== 'lora_a' && side !== 'lora_b')
 		) {
-			throw new LearnError(
+			throw new InferError(
 				`The adapter tensor ${quoteFaultText(tensor.name)} does not name a supported LoRA target pair.`,
 				{ code: 'FORMAT', context: { name: tensor.name } },
 			)
 		}
 		const layer = Number(rawLayer)
 		if (!Number.isSafeInteger(layer)) {
-			throw new LearnError(
+			throw new InferError(
 				`The adapter tensor ${quoteFaultText(tensor.name)} names an out-of-range layer index.`,
 				{ code: 'FORMAT', context: { name: tensor.name, layer: rawLayer } },
 			)
@@ -24459,7 +24459,7 @@ export async function readAdapter(
 			!isPositiveInteger(tensor.dimensions[0]) ||
 			!isPositiveInteger(tensor.dimensions[1])
 		) {
-			throw new LearnError(
+			throw new InferError(
 				`The adapter tensor ${quoteFaultText(tensor.name)} has extents [${tensor.dimensions.join(', ')}]; LoRA tensors are 2D with positive extents.`,
 				{ code: 'FORMAT', context: { name: tensor.name, dimensions: tensor.dimensions } },
 			)
@@ -24467,7 +24467,7 @@ export async function readAdapter(
 		const start = header.offset + tensor.offset
 		const byteLength = computeTensorBytes(tensor)
 		if (start + byteLength > bytes.length) {
-			throw new LearnError(
+			throw new InferError(
 				`The adapter tensor ${quoteFaultText(tensor.name)} extends past the end of the file.`,
 				{ code: 'FORMAT', context: { name: tensor.name, start, byteLength, bytes: bytes.length } },
 			)
@@ -24478,7 +24478,7 @@ export async function readAdapter(
 			(side === 'lora_a' && entry.a !== undefined) ||
 			(side === 'lora_b' && entry.b !== undefined)
 		) {
-			throw new LearnError(
+			throw new InferError(
 				`The adapter file holds a duplicate ${side} tensor for ${quoteFaultText(name)}.`,
 				{ code: 'FORMAT', context: { name, side } },
 			)
@@ -24495,7 +24495,7 @@ export async function readAdapter(
 	const pairs: AdapterPair[] = []
 	for (const [name, entry] of ordered) {
 		if (entry.a === undefined || entry.b === undefined) {
-			throw new LearnError(
+			throw new InferError(
 				`The adapter pair ${quoteFaultText(name)} is incomplete; every LoRA target needs both lora_a and lora_b.`,
 				{ code: 'FORMAT', context: { name } },
 			)
@@ -24509,7 +24509,7 @@ export async function readAdapter(
 			rows === undefined ||
 			rankA !== rankB
 		) {
-			throw new LearnError(
+			throw new InferError(
 				`The adapter pair ${quoteFaultText(name)} has mismatched LoRA ranks: lora_a rank ${String(rankA)} versus lora_b rank ${String(rankB)}.`,
 				{ code: 'FORMAT', context: { name, rankA, rankB } },
 			)
@@ -24525,7 +24525,7 @@ export async function readAdapter(
 			entry.b.format,
 		)
 		if (!down.every(Number.isFinite) || !up.every(Number.isFinite)) {
-			throw new LearnError(
+			throw new InferError(
 				`The adapter pair ${quoteFaultText(name)} holds a non-finite weight value.`,
 				{ code: 'FORMAT', context: { name } },
 			)
@@ -24592,7 +24592,7 @@ export function applyAdapterPair(
 	strict: boolean,
 ): void {
 	if (!isFiniteNumber(scale)) {
-		throw new LearnError(
+		throw new InferError(
 			`Applying an adapter pair needs a finite scale; it received ${renderNumber(scale)}.`,
 			{ code: 'ARGUMENT', context: { scale } },
 		)
@@ -24705,13 +24705,13 @@ export function applyLayerAdapters(
  */
 export function checkSectionOptions(options: SectionOptions): void {
 	if (!isString(options.digest) || !SHA256_PATTERN.test(options.digest)) {
-		throw new LearnError(
+		throw new InferError(
 			`A section patch needs a 64-character lowercase SHA-256 digest; it received ${quoteFaultText(String(options.digest))}.`,
 			{ code: 'ARGUMENT', context: { digest: options.digest } },
 		)
 	}
 	if (!keyOf(ARCHITECTURE_FAMILIES)(options.family)) {
-		throw new LearnError(
+		throw new InferError(
 			`A section patch needs a declared decoder family; ${quoteFaultText(String(options.family))} is not one.`,
 			{ code: 'ARGUMENT', context: { family: options.family } },
 		)
@@ -24720,13 +24720,13 @@ export function checkSectionOptions(options: SectionOptions): void {
 		options.base !== undefined &&
 		(!isString(options.base) || !SHA256_PATTERN.test(options.base))
 	) {
-		throw new LearnError(
+		throw new InferError(
 			`A section patch's base digest must be a 64-character lowercase SHA-256 digest; it received ${quoteFaultText(String(options.base))}.`,
 			{ code: 'ARGUMENT', context: { base: options.base } },
 		)
 	}
 	if (!isArray(options.entries) || options.entries.length === 0) {
-		throw new LearnError('A section patch needs at least one full-rank replacement entry.', {
+		throw new InferError('A section patch needs at least one full-rank replacement entry.', {
 			code: 'ARGUMENT',
 			context: {
 				entries: isArray(options.entries) ? options.entries.length : typeof options.entries,
@@ -24737,14 +24737,14 @@ export function checkSectionOptions(options: SectionOptions): void {
 	const names = new Set<string>()
 	for (const entry of options.entries) {
 		if (!isSectionEntry(entry)) {
-			throw new LearnError(
+			throw new InferError(
 				`The section entry ${quoteFaultText(String(isRecord(entry) ? entry['name'] : entry))} is invalid.`,
 				{ code: 'ARGUMENT', context: { entry: isRecord(entry) ? entry['name'] : typeof entry } },
 			)
 		}
 		const key = `${entry.layer ?? 'top'}:${entry.target}`
 		if (keys.has(key) || names.has(entry.name)) {
-			throw new LearnError(
+			throw new InferError(
 				`A section patch holds duplicate replacement entries for ${quoteFaultText(entry.name)}.`,
 				{ code: 'ARGUMENT', context: { name: entry.name } },
 			)
@@ -24773,13 +24773,13 @@ export function checkSectionBinding(
 	base?: Digest,
 ): void {
 	if (patch.family !== architecture.family) {
-		throw new LearnError(
+		throw new InferError(
 			`The section patch targets family ${quoteFaultText(patch.family)}, which does not match backbone family ${quoteFaultText(architecture.family)}.`,
 			{ code: 'BINDING', context: { patch: patch.family, backbone: architecture.family } },
 		)
 	}
 	if (patch.base !== undefined && base !== undefined && patch.base !== base) {
-		throw new LearnError(
+		throw new InferError(
 			`The section patch binds to base ${patch.base}, which does not match backbone digest ${base}.`,
 			{ code: 'BINDING', context: { patch: patch.base, backbone: base } },
 		)
@@ -24791,7 +24791,7 @@ export function checkSectionBinding(
 		if (entry.layer !== undefined) {
 			const mixer = mixers[entry.layer]
 			if (mixer === undefined) {
-				throw new LearnError(
+				throw new InferError(
 					`The section entry ${quoteFaultText(entry.name)} targets layer ${entry.layer}, outside the backbone's ${architecture.layers} layers.`,
 					{
 						code: 'BINDING',
@@ -24800,7 +24800,7 @@ export function checkSectionBinding(
 				)
 			}
 			if (!Object.hasOwn(tables[mixer], suffix)) {
-				throw new LearnError(
+				throw new InferError(
 					`The section entry ${quoteFaultText(entry.name)} does not match ${mixer} block ${entry.layer} of family ${quoteFaultText(architecture.family)}.`,
 					{
 						code: 'BINDING',
@@ -24813,7 +24813,7 @@ export function checkSectionBinding(
 		const columns = expected[0] ?? 1
 		const rows = expected[1] ?? 1
 		if (entry.columns !== columns || entry.rows !== rows) {
-			throw new LearnError(
+			throw new InferError(
 				`The section entry ${quoteFaultText(entry.name)} has shape [${entry.rows}, ${entry.columns}]; the backbone expects [${rows}, ${columns}].`,
 				{
 					code: 'BINDING',
@@ -24861,7 +24861,7 @@ export async function readSection(
 		SECTION_KEYS.role,
 	)
 	if (role !== 'patch') {
-		throw new LearnError(
+		throw new InferError(
 			`The file declares ${SECTION_KEYS.role} as ${quoteFaultText(role)}; a section patch declares "patch".`,
 			{ code: 'FORMAT', context: { key: SECTION_KEYS.role, role } },
 		)
@@ -24871,7 +24871,7 @@ export async function readSection(
 		SECTION_KEYS.version,
 	)
 	if (version !== 1) {
-		throw new LearnError(
+		throw new InferError(
 			`The section patch declares ${SECTION_KEYS.version} as ${version}; the runtime reads version 1.`,
 			{ code: 'FORMAT', context: { key: SECTION_KEYS.version, version } },
 		)
@@ -24879,13 +24879,13 @@ export async function readSection(
 	const family = readFamily(header.metadata)
 	const base = readMetadataString(header.metadata, SECTION_KEYS.base)
 	if (base !== undefined && !SHA256_PATTERN.test(base)) {
-		throw new LearnError(
+		throw new InferError(
 			`The section patch declares ${SECTION_KEYS.base} as ${quoteFaultText(base)}; it must be a 64-character lowercase SHA-256 digest.`,
 			{ code: 'FORMAT', context: { key: SECTION_KEYS.base, base } },
 		)
 	}
 	if (header.tensors.length === 0) {
-		throw new LearnError('The section patch file holds no replacement tensors.', {
+		throw new InferError('The section patch file holds no replacement tensors.', {
 			code: 'FORMAT',
 			context: { tensors: 0 },
 		})
@@ -24897,7 +24897,7 @@ export async function readSection(
 	const entries: SectionEntry[] = []
 	for (const tensor of header.tensors) {
 		if (!SECTION_FORMATS.some((admitted) => admitted === tensor.format)) {
-			throw new LearnError(
+			throw new InferError(
 				`The section tensor ${quoteFaultText(tensor.name)} is stored as ${quoteFaultText(tensor.format)}; the runtime reads ${SECTION_FORMATS.join(', ')}.`,
 				{ code: 'FORMAT', context: { name: tensor.name, format: tensor.format } },
 			)
@@ -24919,14 +24919,14 @@ export async function readSection(
 			target === undefined ||
 			(rawLayer !== undefined && rawLayer.length > 1 && rawLayer.startsWith('0'))
 		) {
-			throw new LearnError(
+			throw new InferError(
 				`The section tensor ${quoteFaultText(tensor.name)} does not name a supported replacement target.`,
 				{ code: 'FORMAT', context: { name: tensor.name } },
 			)
 		}
 		const layer = rawLayer === undefined ? undefined : Number(rawLayer)
 		if (layer !== undefined && !Number.isSafeInteger(layer)) {
-			throw new LearnError(
+			throw new InferError(
 				`The section tensor ${quoteFaultText(tensor.name)} names an out-of-range layer index.`,
 				{ code: 'FORMAT', context: { name: tensor.name, layer: rawLayer } },
 			)
@@ -24936,14 +24936,14 @@ export async function readSection(
 			!isPositiveInteger(tensor.dimensions[0]) ||
 			(tensor.dimensions.length === 2 && !isPositiveInteger(tensor.dimensions[1]))
 		) {
-			throw new LearnError(
+			throw new InferError(
 				`The section tensor ${quoteFaultText(tensor.name)} has extents [${tensor.dimensions.join(', ')}]; replacement tensors are 1D or 2D with positive extents.`,
 				{ code: 'FORMAT', context: { name: tensor.name, dimensions: tensor.dimensions } },
 			)
 		}
 		const key = `${layer ?? 'top'}:${target}`
 		if (seen.has(key)) {
-			throw new LearnError(
+			throw new InferError(
 				`The section patch holds duplicate tensors for ${quoteFaultText(tensor.name)}.`,
 				{ code: 'FORMAT', context: { name: tensor.name } },
 			)
@@ -24952,14 +24952,14 @@ export async function readSection(
 		const start = header.offset + tensor.offset
 		const byteLength = computeTensorBytes(tensor)
 		if (start + byteLength > bytes.length) {
-			throw new LearnError(
+			throw new InferError(
 				`The section tensor ${quoteFaultText(tensor.name)} extends past the end of the file.`,
 				{ code: 'FORMAT', context: { name: tensor.name, start, byteLength, bytes: bytes.length } },
 			)
 		}
 		const values = widenTensor(bytes.subarray(start, start + byteLength), tensor.format)
 		if (!values.every(Number.isFinite)) {
-			throw new LearnError(
+			throw new InferError(
 				`The section tensor ${quoteFaultText(tensor.name)} holds a non-finite weight value.`,
 				{ code: 'FORMAT', context: { name: tensor.name } },
 			)
@@ -25067,31 +25067,31 @@ export function applySectionMatrix(
  */
 export function checkTrainPlan(plan: TrainPlan, architecture: Architecture): void {
 	if (plan.mode !== 'adapter' && plan.mode !== 'section') {
-		throw new LearnError(
+		throw new InferError(
 			`A training plan selects mode "adapter" or "section"; it received ${quoteFaultText(String(plan.mode))}.`,
 			{ code: 'ARGUMENT', context: { mode: plan.mode } },
 		)
 	}
 	if (plan.segment !== undefined && !isPositiveInteger(plan.segment)) {
-		throw new LearnError(
+		throw new InferError(
 			`A training plan segment width must be a positive integer; it received ${renderNumber(plan.segment)}.`,
 			{ code: 'ARGUMENT', context: { segment: plan.segment } },
 		)
 	}
 	if (plan.mode === 'adapter') {
 		if (plan.section !== undefined) {
-			throw new LearnError('An adapter training plan cannot also carry section settings.', {
+			throw new InferError('An adapter training plan cannot also carry section settings.', {
 				code: 'ARGUMENT',
 			})
 		}
 		const adapter = plan.adapter
 		if (adapter === undefined) {
-			throw new LearnError('An adapter training plan requires adapter settings.', {
+			throw new InferError('An adapter training plan requires adapter settings.', {
 				code: 'ARGUMENT',
 			})
 		}
 		if (!isPositiveInteger(adapter.rank) || !isPositiveNumber(adapter.alpha)) {
-			throw new LearnError(
+			throw new InferError(
 				`An adapter training plan requires positive integer rank and positive finite alpha; it received rank ${renderNumber(adapter.rank)} and alpha ${renderNumber(adapter.alpha)}.`,
 				{ code: 'ARGUMENT', context: { rank: adapter.rank, alpha: adapter.alpha } },
 			)
@@ -25100,7 +25100,7 @@ export function checkTrainPlan(plan: TrainPlan, architecture: Architecture): voi
 			adapter.seed !== undefined &&
 			(!isNonNegativeInteger(adapter.seed) || !Number.isSafeInteger(adapter.seed))
 		) {
-			throw new LearnError(
+			throw new InferError(
 				`An adapter training plan seed must be a non-negative safe integer; it received ${renderNumber(adapter.seed)}.`,
 				{ code: 'ARGUMENT', context: { seed: adapter.seed } },
 			)
@@ -25114,7 +25114,7 @@ export function checkTrainPlan(plan: TrainPlan, architecture: Architecture): voi
 					layer >= architecture.layers ||
 					seen.has(layer)
 				) {
-					throw new LearnError(
+					throw new InferError(
 						`An adapter training plan layer ${renderNumber(layer)} is duplicated or outside 0..${architecture.layers - 1}.`,
 						{ code: 'ARGUMENT', context: { layer, layers: architecture.layers } },
 					)
@@ -25122,14 +25122,14 @@ export function checkTrainPlan(plan: TrainPlan, architecture: Architecture): voi
 				seen.add(layer)
 			}
 			if (adapter.layers.length === 0) {
-				throw new LearnError('An adapter training plan requires at least one layer.', {
+				throw new InferError('An adapter training plan requires at least one layer.', {
 					code: 'ARGUMENT',
 				})
 			}
 		}
 		if (adapter.targets !== undefined) {
 			if (adapter.targets.length === 0 || !adapter.targets.every(isAdapterTarget)) {
-				throw new LearnError(
+				throw new InferError(
 					'An adapter training plan targets list must hold supported adapter stems.',
 					{
 						code: 'ARGUMENT',
@@ -25140,37 +25140,37 @@ export function checkTrainPlan(plan: TrainPlan, architecture: Architecture): voi
 		return
 	}
 	if (plan.adapter !== undefined) {
-		throw new LearnError('A section training plan cannot also carry adapter settings.', {
+		throw new InferError('A section training plan cannot also carry adapter settings.', {
 			code: 'ARGUMENT',
 		})
 	}
 	const section = plan.section
 	if (section === undefined) {
-		throw new LearnError('A section training plan requires section settings.', {
+		throw new InferError('A section training plan requires section settings.', {
 			code: 'ARGUMENT',
 		})
 	}
 	if (section.interval !== undefined && !isPositiveInteger(section.interval)) {
-		throw new LearnError(
+		throw new InferError(
 			`A section rotation interval must be a positive integer; it received ${renderNumber(section.interval)}.`,
 			{ code: 'ARGUMENT', context: { interval: section.interval } },
 		)
 	}
 	if (section.blocks !== undefined) {
 		if (section.interval === undefined) {
-			throw new LearnError('Section rotation blocks require a positive rotation interval.', {
+			throw new InferError('Section rotation blocks require a positive rotation interval.', {
 				code: 'ARGUMENT',
 			})
 		}
 		if (!isPositiveInteger(section.blocks) || section.blocks > architecture.layers) {
-			throw new LearnError(
+			throw new InferError(
 				`Section rotation blocks must be an integer from 1 to ${architecture.layers}; it received ${renderNumber(section.blocks)}.`,
 				{ code: 'ARGUMENT', context: { blocks: section.blocks, layers: architecture.layers } },
 			)
 		}
 	}
 	if (section.format !== undefined && !isSectionFormat(section.format)) {
-		throw new LearnError(
+		throw new InferError(
 			`A section overlay format must be F32, BF16, or Q8_0; it received ${quoteFaultText(String(section.format))}.`,
 			{ code: 'ARGUMENT', context: { format: section.format } },
 		)
@@ -25184,7 +25184,7 @@ export function checkTrainPlan(plan: TrainPlan, architecture: Architecture): voi
 				layer >= architecture.layers ||
 				seen.has(layer)
 			) {
-				throw new LearnError(
+				throw new InferError(
 					`A section training plan layer ${renderNumber(layer)} is duplicated or outside 0..${architecture.layers - 1}.`,
 					{ code: 'ARGUMENT', context: { layer, layers: architecture.layers } },
 				)
@@ -25194,7 +25194,7 @@ export function checkTrainPlan(plan: TrainPlan, architecture: Architecture): voi
 	}
 	if (section.targets !== undefined) {
 		if (section.targets.length === 0 || !section.targets.every(isSectionTarget)) {
-			throw new LearnError(
+			throw new InferError(
 				'A section training plan targets list must hold supported section stems.',
 				{
 					code: 'ARGUMENT',
@@ -25223,7 +25223,7 @@ export function checkTokenSpan(example: TokenSpan, limit: number, vocabulary: nu
 		example.tokens.length < 2 ||
 		example.tokens.length > limit
 	) {
-		throw new LearnError(
+		throw new InferError(
 			`A training example needs 2 to ${limit} tokens; it received ${isUint32Array(example.tokens) ? example.tokens.length : typeof example.tokens}.`,
 			{
 				code: 'ARGUMENT',
@@ -25232,13 +25232,13 @@ export function checkTokenSpan(example: TokenSpan, limit: number, vocabulary: nu
 		)
 	}
 	if (!isPositiveInteger(example.prompt) || example.prompt >= example.tokens.length) {
-		throw new LearnError(
+		throw new InferError(
 			`A training example prompt must be an integer from 1 to ${example.tokens.length - 1}; it received ${renderNumber(example.prompt)}.`,
 			{ code: 'ARGUMENT', context: { prompt: example.prompt, length: example.tokens.length } },
 		)
 	}
 	if (example.scale !== undefined && !isPositiveNumber(example.scale)) {
-		throw new LearnError(
+		throw new InferError(
 			`A training example scale must be a positive finite number; it received ${renderNumber(example.scale)}.`,
 			{ code: 'ARGUMENT', context: { scale: example.scale } },
 		)
@@ -25246,7 +25246,7 @@ export function checkTokenSpan(example: TokenSpan, limit: number, vocabulary: nu
 	for (let index = 0; index < example.tokens.length; index += 1) {
 		const token = example.tokens[index] ?? vocabulary
 		if (token >= vocabulary) {
-			throw new LearnError(
+			throw new InferError(
 				`Token ${token} at position ${index} lies outside the vocabulary of ${vocabulary} tokens.`,
 				{ code: 'ARGUMENT', context: { index, token, vocabulary } },
 			)

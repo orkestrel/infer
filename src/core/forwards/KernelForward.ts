@@ -40,7 +40,7 @@ import type {
 } from '../types.js'
 import { isFiniteNumber } from '@orkestrel/contract'
 import { ARCHITECTURE_FAMILIES, GGUF_BLOCKS, VOCABULARY_STRIP } from '../constants.js'
-import { LearnError } from '../errors.js'
+import { InferError } from '../errors.js'
 import {
 	applyLayerAdapters,
 	applySectionMatrix,
@@ -172,7 +172,7 @@ export class KernelForward implements BatchForwardInterface {
 		if (chunk !== undefined) checkCount(chunk, 'A forward', 'chunk')
 		if (adapter !== undefined) {
 			if (!isFiniteNumber(adapter.scale)) {
-				throw new LearnError(
+				throw new InferError(
 					`A forward adapter needs a finite scale; it received ${renderNumber(adapter.scale)}.`,
 					{ code: 'ARGUMENT', context: { scale: adapter.scale } },
 				)
@@ -370,7 +370,7 @@ export class KernelForward implements BatchForwardInterface {
 	async shift(command: ShiftCommand): Promise<void> {
 		checkDestroyed(this.#destroyed, 'The forward')
 		if (this.#mixers.has('delta')) {
-			throw new LearnError(
+			throw new InferError(
 				"A forward over delta blocks drops no cache row, since a delta block's state cannot return to an earlier row; run the cut sequence again from row 0.",
 				{ code: 'UNSUPPORTED' },
 			)
@@ -413,7 +413,7 @@ export class KernelForward implements BatchForwardInterface {
 	async adapt(command: AdaptCommand): Promise<void> {
 		checkDestroyed(this.#destroyed, 'The forward')
 		if (command.scale !== undefined && !isFiniteNumber(command.scale)) {
-			throw new LearnError(
+			throw new InferError(
 				`A forward adapter needs a finite scale; it received ${renderNumber(command.scale)}.`,
 				{ code: 'ARGUMENT', context: { scale: command.scale } },
 			)
@@ -424,7 +424,7 @@ export class KernelForward implements BatchForwardInterface {
 		}
 		const scale = command.scale ?? command.adapter.scale
 		if (!isFiniteNumber(scale)) {
-			throw new LearnError(
+			throw new InferError(
 				`A forward adapter needs a finite scale; it received ${renderNumber(scale)}.`,
 				{ code: 'ARGUMENT', context: { scale } },
 			)
@@ -633,7 +633,7 @@ export class KernelForward implements BatchForwardInterface {
 		const total = spanRows.reduce((sum, count) => sum + count, 0)
 		if (total === 0) return { logits: [] }
 		if (total > limit) {
-			throw new LearnError(
+			throw new InferError(
 				`A coalesced batch iteration holds ${total} packed rows, exceeding the context limit of ${limit}.`,
 				{ code: 'ARGUMENT', context: { total, limit } },
 			)
@@ -880,7 +880,7 @@ export class KernelForward implements BatchForwardInterface {
 			}
 			const mixer = this.#mixers.get(block.mixer)
 			if (mixer === undefined) {
-				throw new LearnError(`The forward holds no ${block.mixer} mixer for block ${layer}.`, {
+				throw new InferError(`The forward holds no ${block.mixer} mixer for block ${layer}.`, {
 					code: 'ARGUMENT',
 					context: { layer },
 				})
@@ -1267,7 +1267,7 @@ export class KernelForward implements BatchForwardInterface {
 				const inPage = slot - pageIndex * pageBlock
 				const page = span.pages[pageIndex]
 				if (page === undefined) {
-					throw new LearnError(
+					throw new InferError(
 						`The batch span is missing physical KV page ${pageIndex} for position ${slot}.`,
 						{ code: 'ARGUMENT', context: { pageIndex, slot } },
 					)
@@ -1539,7 +1539,7 @@ export class KernelForward implements BatchForwardInterface {
 			const window = span.delta?.windows[deltaRank]
 			const matrix = span.delta?.matrices[deltaRank]
 			if (window === undefined || matrix === undefined) {
-				throw new LearnError(
+				throw new InferError(
 					`The batch span is missing an exclusive DeltaState slot for delta block ${layer}.`,
 					{ code: 'ARGUMENT', context: { layer, deltaRank } },
 				)

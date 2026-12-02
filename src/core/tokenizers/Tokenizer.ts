@@ -1,6 +1,6 @@
 import type { TokenizerInterface, TokenizerOptions } from '../types.js'
 import { TOKEN_TYPES, UTF8_ENCODER } from '../constants.js'
-import { LearnError } from '../errors.js'
+import { InferError } from '../errors.js'
 import {
 	buildByteTable,
 	checkVocabulary,
@@ -137,7 +137,7 @@ export class Tokenizer implements TokenizerInterface {
 	bytes(token: number): Uint8Array<ArrayBuffer> {
 		const text = Number.isInteger(token) ? this.#tokens[token] : undefined
 		if (text === undefined) {
-			throw new LearnError(
+			throw new InferError(
 				`Token id ${String(token)} is outside the vocabulary of ${this.#tokens.length} tokens.`,
 				{ code: 'ARGUMENT', context: { id: token, size: this.#tokens.length } },
 			)
@@ -175,7 +175,7 @@ export class Tokenizer implements TokenizerInterface {
 		const byte = this.#values.get(token)
 		const named =
 			byte === undefined ? quoteFaultText(token) : `0x${byte.toString(16).padStart(2, '0')}`
-		throw new LearnError(
+		throw new InferError(
 			`The text holds the byte ${named}, which the vocabulary has no token for; remove that byte from the text to encode it.`,
 			{ code: 'ARGUMENT', context: { byte, token } },
 		)

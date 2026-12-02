@@ -5,14 +5,14 @@ import type {
 	computeTopK,
 	createBackbone,
 	createChatTemplate,
-	createLearnProvider,
+	createInferProvider,
 	createSerialExecutor,
 	GenerationReason,
 	MemorySource,
 	readGGUFHeader,
 	TokenizerInterface,
-} from '@orkestrel/learn'
-import type { extractTiming } from '@orkestrel/ollama'
+} from '@orkestrel/infer'
+import type { extractMetrics } from '@orkestrel/ollama'
 import type { OllamaModel } from '@orkestrel/ollama/server'
 import type { StudyProfile } from '@orkestrel/study'
 import type {
@@ -559,7 +559,7 @@ export interface StudyGenerationRuntime {
 	readonly createBackbone: typeof createBackbone
 	readonly createSerialExecutor: typeof createSerialExecutor
 	readonly createChatTemplate: typeof createChatTemplate
-	readonly createLearnProvider: typeof createLearnProvider
+	readonly createInferProvider: typeof createInferProvider
 	readonly readGGUFHeader: typeof readGGUFHeader
 	readonly MemorySource: typeof MemorySource
 }
@@ -568,7 +568,7 @@ export interface StudyGenerationRuntime {
  * @example const provider: StudyGenerationProvider = admittedOllama
  */
 export interface StudyGenerationProvider {
-	readonly extractTiming: typeof extractTiming
+	readonly extractMetrics: typeof extractMetrics
 }
 
 /**

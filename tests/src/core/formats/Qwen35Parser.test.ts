@@ -6,7 +6,7 @@ import {
 	partitionChunks,
 	sliceChunks,
 } from '@orkestrel/test'
-import { isLearnError, Qwen35Parser, TOOL_ID_ALPHABET } from '@src/core'
+import { isInferError, Qwen35Parser, TOOL_ID_ALPHABET } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { QWEN35_PARSER_TOOLS, QWEN35_PARSES } from '../../../setup.js'
 
@@ -123,18 +123,18 @@ describe('Qwen35Parser', () => {
 		const stopped = new Qwen35Parser()
 		stopped.stop()
 		const again = captureError(() => stopped.read('more'))
-		expect(isLearnError(decoded) && [decoded.code, decoded.context]).toStrictEqual([
+		expect(isInferError(decoded) && [decoded.code, decoded.context]).toStrictEqual([
 			'FORMAT',
 			{ reason: 'expected element type <function> but have <parameter>' },
 		])
-		expect(isLearnError(again) && again.code).toBe('ARGUMENT')
+		expect(isInferError(again) && again.code).toBe('ARGUMENT')
 	})
 
 	it('refuses a tool definition Go cannot decode with ARGUMENT at construction', () => {
 		const error = captureError(
 			() => new Qwen35Parser({ tools: [{ name: 'refund', parameters: { required: 'order' } }] }),
 		)
-		expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
+		expect(isInferError(error) && [error.code, error.context]).toStrictEqual([
 			'ARGUMENT',
 			{ path: 'refund.parameters.required' },
 		])

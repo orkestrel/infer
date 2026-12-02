@@ -307,7 +307,6 @@ import {
 	runPlantedSharedDeltaControl,
 	runPlantedSkippedCowControl,
 } from './setup.js'
-import { computeNormedSpread, computeResidualGap } from './setupBrowser.js'
 import {
 	compileKernel,
 	exponentiate,
@@ -324,7 +323,7 @@ import {
 	createBackbone,
 	GGUF_BLOCKS,
 	createChatTemplate,
-	createLearnProvider,
+	createInferProvider,
 	createTokenizer,
 	GGUF_KEYS,
 	digestBytes,
@@ -783,7 +782,7 @@ describe('setup tile fixtures', () => {
 	})
 })
 
-describe('kernel fixtures', () => {
+describe('setup kernel fixtures', () => {
 	it('sizes a memory for the weights, the cache, and every activation row', () => {
 		const memory = createMemory(TEST_ARCHITECTURE, 8, false)
 		const rows = computeProjection(TEST_ARCHITECTURE) + 3 * 64 + 3 * 160
@@ -1944,7 +1943,7 @@ describe('setup provider fixtures', () => {
 			limit: 32,
 		})
 		try {
-			const stream = createLearnProvider({
+			const stream = createInferProvider({
 				backbone,
 				sampler: { temperature: 0 },
 				limit: 2,
@@ -2420,7 +2419,7 @@ describe('setup decoder helpers', () => {
 	})
 })
 
-describe('the image fixture and segment builders', () => {
+describe('setup image fixture and segment builders', () => {
 	it('moves the segment one code unit later and keeps the length', () => {
 		expect(moveSegment('a"x, "b', '"x, ', 1)).toBe('a""x, b')
 	})
@@ -2587,54 +2586,6 @@ describe('plantPassFault', () => {
 		expect(planted[1]?.bindings).toStrictEqual(pass.bindings)
 		expect(planted[1]?.parameters).toStrictEqual(pass.parameters)
 		expect(() => plantPassFault([pass])).toThrow('fewer than two normalize passes')
-	})
-})
-
-describe('computeNormedSpread', () => {
-	it('normalizes each row by its own scale and gains', () => {
-		const [normed] = computeNormedSpread(
-			Float32Array.of(3, 4, 0, 2),
-			Float32Array.of(1, 2),
-			2,
-			0,
-			0,
-		)
-		const expected = [3 / Math.sqrt(12.5), 8 / Math.sqrt(12.5), 0, 4 * Math.sqrt(0.5)]
-		expect(normed.length).toBe(4)
-		expect(
-			Math.max(...Array.from(normed, (value, index) => Math.abs(value - (expected[index] ?? 0)))),
-		).toBeLessThan(1e-12)
-	})
-
-	it("holds every corner of an input gap's box within each element's spread", () => {
-		const rows = Float32Array.of(0.5, -1.25, 2, 0.75, -0.25, 1.5)
-		const gains = Float32Array.of(0.9, 1.1, -1.3)
-		const error = 1e-3
-		const [normed, spread] = computeNormedSpread(rows, gains, 3, 1e-6, error)
-		const corners = Array.from({ length: 8 }, (_, mask) =>
-			Array.from(Array(3).keys(), (lane) => (((mask >> lane) & 1) === 1 ? error : -error)),
-		)
-		const gaps = [0, 1].flatMap((row) =>
-			corners.flatMap((corner) => {
-				const moved = corner.map((shift, lane) => (rows[row * 3 + lane] ?? 0) + shift)
-				const scale = 1 / Math.sqrt(moved.reduce((sum, value) => sum + value * value, 0) / 3 + 1e-6)
-				return moved.map(
-					(value, lane) =>
-						Math.abs((gains[lane] ?? 0) * value * scale - (normed[row * 3 + lane] ?? 0)) /
-						(spread[row * 3 + lane] ?? 0),
-				)
-			}),
-		)
-		expect(gaps.length).toBe(48)
-		expect(Math.max(...gaps)).toBeLessThanOrEqual(1)
-		expect(Math.max(...gaps)).toBeGreaterThan(0.25)
-	})
-})
-
-describe('computeResidualGap', () => {
-	it("takes the block bound's share of the rows' root mean square, plus the flush", () => {
-		expect(computeResidualGap(Float32Array.of(3, 4))).toBe(2 ** -14 * Math.sqrt(12.5) + 2 ** -126)
-		expect(computeResidualGap(new Float32Array(4))).toBe(2 ** -126)
 	})
 })
 
@@ -2870,7 +2821,7 @@ describe('buildAdapterPair', () => {
 	})
 })
 
-describe('batch scheduler fixtures', () => {
+describe('setup batch scheduler fixtures', () => {
 	it('exposes frozen matrix catalogs, finds argmax, records batch calls, and detects planted controls', async () => {
 		expect(BATCH_SCHEDULER_MATRIX_STATES).toHaveLength(7)
 		expect(BATCH_SCHEDULER_MATRIX_MIXERS).toHaveLength(2)

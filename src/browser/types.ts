@@ -8,8 +8,8 @@ import type {
 	DeviceLimits,
 	Digest,
 	ForwardOptions,
-	LearnErrorCode,
-	LearnErrorContext,
+	InferErrorCode,
+	InferErrorContext,
 	PrefillResult,
 	RotaryPosition,
 	RoundResult,
@@ -179,7 +179,7 @@ export type GraphicsWorkerValue =
 	| GraphicsWorkerBatchResult
 
 /**
- * Carries one serialized learn error crossing the `GraphicsWorker` boundary.
+ * Carries one serialized infer error crossing the `GraphicsWorker` boundary.
  *
  * @example
  * ```ts
@@ -187,12 +187,12 @@ export type GraphicsWorkerValue =
  * ```
  */
 export interface GraphicsWorkerFault {
-	/** Holds the learn error code. */
-	readonly code: LearnErrorCode
+	/** Holds the infer error code. */
+	readonly code: InferErrorCode
 	/** Holds the human-readable fault message. */
 	readonly message: string
 	/** Holds optional structured fault context. */
-	readonly context?: LearnErrorContext
+	readonly context?: InferErrorContext
 }
 
 /**
@@ -364,7 +364,7 @@ export interface GraphicsWorkerPort {
  * The cached source reads through an upstream byte source, such as an HTTP source, on a miss, and
  * stores the file's bytes under `key` through `@orkestrel/indexeddb`. `key` names the file's entry,
  * such as its URL. `name` is the database's name, passed to `createIndexedDBDatabase`. Default:
- * `'learn'`. `piece` is the most bytes one stored record holds and one upstream read asks for, an
+ * `'infer'`. `piece` is the most bytes one stored record holds and one upstream read asks for, an
  * integer from 1 to `PIECE_LIMIT`. Default: `CACHE_PIECE`. An entry is readable only once every
  * piece of it is stored, so a store aborted partway leaves no entry a later load reads, and an
  * entry whose bytes no longer match its digest is refused with the `SOURCE` code.

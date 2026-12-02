@@ -1,4 +1,4 @@
-import type { GenerationReason } from '@orkestrel/learn'
+import type { GenerationReason } from '@orkestrel/infer'
 import type { StudyConsumerGeneration, StudyConsumerRecordOptions } from '../types.js'
 
 /**

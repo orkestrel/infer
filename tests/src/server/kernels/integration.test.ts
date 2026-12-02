@@ -3,7 +3,7 @@ import {
 	createEncoder,
 	createSerialExecutor,
 	createThreadExecutor,
-	isLearnError,
+	isInferError,
 	MemorySource,
 } from '@src/core'
 import { createNodeThreadHost } from '@src/server'
@@ -95,7 +95,7 @@ describe('ThreadExecutor', { timeout: 60_000 }, () => {
 			captureError(() => vision.recur({ layer: 0, count: 1 })),
 			captureError(() => decoder.attend({ patches: 4 })),
 		]
-		expect(refusals.map((fault) => (isLearnError(fault) ? fault.code : fault))).toStrictEqual([
+		expect(refusals.map((fault) => (isInferError(fault) ? fault.code : fault))).toStrictEqual([
 			'ARGUMENT',
 			'ARGUMENT',
 			'ARGUMENT',

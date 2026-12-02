@@ -9,8 +9,8 @@ import type {
 	ExecutorInterface,
 	ForwardInterface,
 	ForwardOptions,
-	LearnErrorCode,
-	LearnErrorContext,
+	InferErrorCode,
+	InferErrorContext,
 	LoadCommand,
 	OptimizerStep,
 	ParameterState,
@@ -112,8 +112,8 @@ export interface FileSourceInput {
  * `NodeThreadHost` the forward worker starts for its own kernels: `size` its kernel workers and
  * `timeout` their start bound. Default: `{}`, one fewer kernel worker than the host's logical
  * processors. `address` is the module the forward worker imports, which must export
- * `createForwardWorker`. Default: the built `@orkestrel/learn/server` entry the factory runs from;
- * a consumer that bundles learn again, or runs it from its TypeScript source, passes the address of
+ * `createForwardWorker`. Default: the built `@orkestrel/infer/server` entry the factory runs from;
+ * a consumer that bundles infer again, or runs it from its TypeScript source, passes the address of
  * a module that exports it. `timeout` bounds, in milliseconds, the forward worker's start and its
  * destroy, a positive integer up to `MAX_TIMEOUT_MS`. Default: `THREAD_TIMEOUT`.
  *
@@ -290,12 +290,12 @@ export type ForwardRequest = {
 }[ForwardCommand]
 
 /**
- * Carries a failure a forward worker reports in place of a value: a learn error's code, message, and
+ * Carries a failure a forward worker reports in place of a value: an infer error's code, message, and
  * context.
  *
  * @remarks
- * The calling thread rebuilds it as a `LearnError` with the same code, message, and context. A
- * thrown value that is no learn error crosses with the `THREAD` code and its message.
+ * The calling thread rebuilds it as an `InferError` with the same code, message, and context. A
+ * thrown value that is no infer error crosses with the `THREAD` code and its message.
  *
  * @example
  * ```ts
@@ -304,11 +304,11 @@ export type ForwardRequest = {
  */
 export interface ForwardFault {
 	/** Holds the failure's code. */
-	readonly code: LearnErrorCode
+	readonly code: InferErrorCode
 	/** Holds the failure's message. */
 	readonly message: string
 	/** Holds the failure's structured context, where it carried one. */
-	readonly context?: LearnErrorContext
+	readonly context?: InferErrorContext
 }
 
 /**

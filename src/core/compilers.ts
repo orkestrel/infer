@@ -12,7 +12,7 @@ import {
 	isString,
 } from '@orkestrel/contract'
 import { UTF8_ENCODER } from './constants.js'
-import { isLearnError, LearnError } from './errors.js'
+import { isInferError, InferError } from './errors.js'
 import { buildKernel } from './helpers.js'
 
 /**
@@ -55,7 +55,7 @@ export function compileKernel(strict: boolean, shared: boolean): WebAssembly.Mod
  * `maximum`, `exclusiveMinimum`, `exclusiveMaximum`), `boolean`, `null`, `const`, `enum`, `anyOf`,
  * `oneOf`, and unconstrained `{}` schemas. Contradictory bounds, empty `enum`/`anyOf`/`oneOf`,
  * unsatisfiable `not: {}`, or `required` keys absent from `properties` under
- * `additionalProperties: false` throw `LearnError` with code `'ARGUMENT'`.
+ * `additionalProperties: false` throw `InferError` with code `'ARGUMENT'`.
  *
  * @param schema - The JSON Schema document to compile
  * @returns The compiled immutable grammar
@@ -74,14 +74,14 @@ export function compileKernel(strict: boolean, shared: boolean): WebAssembly.Mod
 export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 	const candidate: unknown = schema
 	if (!isRecord(candidate)) {
-		throw new LearnError('A schema grammar needs a plain JSON Schema object.', {
+		throw new InferError('A schema grammar needs a plain JSON Schema object.', {
 			code: 'ARGUMENT',
 			context: { schema: typeof candidate },
 		})
 	}
 	const serial = attempt(() => JSON.stringify(candidate))
 	if (!serial.success) {
-		throw new LearnError('A schema grammar cannot compile a cyclic or unreadable schema.', {
+		throw new InferError('A schema grammar cannot compile a cyclic or unreadable schema.', {
 			code: 'ARGUMENT',
 			cause: serial.error,
 		})
@@ -92,7 +92,7 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 		declaredType !== undefined &&
 		(!isString(declaredType) || !validTypes.some((name) => name === declaredType))
 	) {
-		throw new LearnError(
+		throw new InferError(
 			`A schema grammar refuses unsupported JSON Schema type ${JSON.stringify(declaredType)}.`,
 			{ code: 'ARGUMENT', context: { type: declaredType } },
 		)
@@ -100,12 +100,12 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 	const notClause = candidate['not']
 	if (notClause !== undefined) {
 		if (!isRecord(notClause)) {
-			throw new LearnError('A schema grammar requires `not` to be a schema object.', {
+			throw new InferError('A schema grammar requires `not` to be a schema object.', {
 				code: 'ARGUMENT',
 			})
 		}
 		if (Object.keys(notClause).length === 0) {
-			throw new LearnError('The schema is unsatisfiable because `not: {}` forbids every value.', {
+			throw new InferError('The schema is unsatisfiable because `not: {}` forbids every value.', {
 				code: 'ARGUMENT',
 				context: { unsatisfiable: true },
 			})
@@ -117,7 +117,7 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 		minLengthRaw !== undefined &&
 		(!isNonNegativeInteger(minLengthRaw) || !isSafeInteger(minLengthRaw))
 	) {
-		throw new LearnError('A schema grammar requires `minLength` to be a non-negative integer.', {
+		throw new InferError('A schema grammar requires `minLength` to be a non-negative integer.', {
 			code: 'ARGUMENT',
 			context: { minLength: minLengthRaw },
 		})
@@ -126,13 +126,13 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 		maxLengthRaw !== undefined &&
 		(!isNonNegativeInteger(maxLengthRaw) || !isSafeInteger(maxLengthRaw))
 	) {
-		throw new LearnError('A schema grammar requires `maxLength` to be a non-negative integer.', {
+		throw new InferError('A schema grammar requires `maxLength` to be a non-negative integer.', {
 			code: 'ARGUMENT',
 			context: { maxLength: maxLengthRaw },
 		})
 	}
 	if (minLengthRaw !== undefined && maxLengthRaw !== undefined && minLengthRaw > maxLengthRaw) {
-		throw new LearnError(
+		throw new InferError(
 			`The schema is unsatisfiable because minLength (${minLengthRaw}) exceeds maxLength (${maxLengthRaw}).`,
 			{
 				code: 'ARGUMENT',
@@ -146,7 +146,7 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 		minItemsRaw !== undefined &&
 		(!isNonNegativeInteger(minItemsRaw) || !isSafeInteger(minItemsRaw))
 	) {
-		throw new LearnError('A schema grammar requires `minItems` to be a non-negative integer.', {
+		throw new InferError('A schema grammar requires `minItems` to be a non-negative integer.', {
 			code: 'ARGUMENT',
 			context: { minItems: minItemsRaw },
 		})
@@ -155,13 +155,13 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 		maxItemsRaw !== undefined &&
 		(!isNonNegativeInteger(maxItemsRaw) || !isSafeInteger(maxItemsRaw))
 	) {
-		throw new LearnError('A schema grammar requires `maxItems` to be a non-negative integer.', {
+		throw new InferError('A schema grammar requires `maxItems` to be a non-negative integer.', {
 			code: 'ARGUMENT',
 			context: { maxItems: maxItemsRaw },
 		})
 	}
 	if (minItemsRaw !== undefined && maxItemsRaw !== undefined && minItemsRaw > maxItemsRaw) {
-		throw new LearnError(
+		throw new InferError(
 			`The schema is unsatisfiable because minItems (${minItemsRaw}) exceeds maxItems (${maxItemsRaw}).`,
 			{
 				code: 'ARGUMENT',
@@ -171,28 +171,28 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 	}
 	const minimumRaw = candidate['minimum']
 	if (minimumRaw !== undefined && !isFiniteNumber(minimumRaw)) {
-		throw new LearnError('A schema grammar requires `minimum` to be a finite number.', {
+		throw new InferError('A schema grammar requires `minimum` to be a finite number.', {
 			code: 'ARGUMENT',
 			context: { minimum: minimumRaw },
 		})
 	}
 	const maximumRaw = candidate['maximum']
 	if (maximumRaw !== undefined && !isFiniteNumber(maximumRaw)) {
-		throw new LearnError('A schema grammar requires `maximum` to be a finite number.', {
+		throw new InferError('A schema grammar requires `maximum` to be a finite number.', {
 			code: 'ARGUMENT',
 			context: { maximum: maximumRaw },
 		})
 	}
 	const exclusiveMinRaw = candidate['exclusiveMinimum']
 	if (exclusiveMinRaw !== undefined && !isFiniteNumber(exclusiveMinRaw)) {
-		throw new LearnError('A schema grammar requires `exclusiveMinimum` to be a finite number.', {
+		throw new InferError('A schema grammar requires `exclusiveMinimum` to be a finite number.', {
 			code: 'ARGUMENT',
 			context: { exclusiveMinimum: exclusiveMinRaw },
 		})
 	}
 	const exclusiveMaxRaw = candidate['exclusiveMaximum']
 	if (exclusiveMaxRaw !== undefined && !isFiniteNumber(exclusiveMaxRaw)) {
-		throw new LearnError('A schema grammar requires `exclusiveMaximum` to be a finite number.', {
+		throw new InferError('A schema grammar requires `exclusiveMaximum` to be a finite number.', {
 			code: 'ARGUMENT',
 			context: { exclusiveMaximum: exclusiveMaxRaw },
 		})
@@ -220,12 +220,12 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 	const unionRaw = candidate['anyOf'] ?? candidate['oneOf']
 	if (unionRaw !== undefined) {
 		if (!isArray(unionRaw)) {
-			throw new LearnError('A schema grammar requires `anyOf` and `oneOf` to be arrays.', {
+			throw new InferError('A schema grammar requires `anyOf` and `oneOf` to be arrays.', {
 				code: 'ARGUMENT',
 			})
 		}
 		if (unionRaw.length === 0) {
-			throw new LearnError('The schema is unsatisfiable because `anyOf`/`oneOf` is empty.', {
+			throw new InferError('The schema is unsatisfiable because `anyOf`/`oneOf` is empty.', {
 				code: 'ARGUMENT',
 				context: { unsatisfiable: true },
 			})
@@ -234,13 +234,13 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 		const branches: number[] = []
 		for (const branch of unionRaw) {
 			if (!isRecord(branch)) {
-				throw new LearnError('Each `anyOf`/`oneOf` branch must be a JSON Schema object.', {
+				throw new InferError('Each `anyOf`/`oneOf` branch must be a JSON Schema object.', {
 					code: 'ARGUMENT',
 				})
 			}
 			const compiled = attempt(() => compileSchemaGrammar(branch))
 			if (!compiled.success) {
-				if (isLearnError(compiled.error) && compiled.error.context?.['unsatisfiable'] === true) {
+				if (isInferError(compiled.error) && compiled.error.context?.['unsatisfiable'] === true) {
 					continue
 				}
 				throw compiled.error
@@ -267,7 +267,7 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 			branches.push(compiled.value.root + offset)
 		}
 		if (branches.length === 0) {
-			throw new LearnError('The schema is unsatisfiable because no `anyOf`/`oneOf` branch holds.', {
+			throw new InferError('The schema is unsatisfiable because no `anyOf`/`oneOf` branch holds.', {
 				code: 'ARGUMENT',
 				context: { unsatisfiable: true },
 			})
@@ -285,7 +285,7 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 	const hasConst = Object.hasOwn(candidate, 'const')
 	const enumRaw = candidate['enum']
 	if (enumRaw !== undefined && !isArray(enumRaw)) {
-		throw new LearnError('A schema grammar requires `enum` to be an array.', {
+		throw new InferError('A schema grammar requires `enum` to be an array.', {
 			code: 'ARGUMENT',
 		})
 	}
@@ -345,7 +345,7 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 			}
 		}
 		if (encoded.length === 0) {
-			throw new LearnError(
+			throw new InferError(
 				'The schema is unsatisfiable because no `const`/`enum` value satisfies its constraints.',
 				{ code: 'ARGUMENT', context: { unsatisfiable: true } },
 			)
@@ -427,7 +427,7 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 			max !== undefined &&
 			(min > max || (min === max && (minOpen || maxOpen)))
 		) {
-			throw new LearnError(
+			throw new InferError(
 				`The schema is unsatisfiable because no ${inferredType} lies between ${min} and ${max}.`,
 				{ code: 'ARGUMENT', context: { unsatisfiable: true, min, max } },
 			)
@@ -449,7 +449,7 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 		const min = minItemsRaw ?? 0
 		const itemsRaw = candidate['items']
 		if (itemsRaw !== undefined && !isRecord(itemsRaw)) {
-			throw new LearnError('A schema grammar requires `items` to be a JSON Schema object.', {
+			throw new InferError('A schema grammar requires `items` to be a JSON Schema object.', {
 				code: 'ARGUMENT',
 			})
 		}
@@ -459,11 +459,11 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 				: attempt(() => compileSchemaGrammar(itemsRaw))
 		if (!compiledItem.success) {
 			if (
-				isLearnError(compiledItem.error) &&
+				isInferError(compiledItem.error) &&
 				compiledItem.error.context?.['unsatisfiable'] === true
 			) {
 				if (min > 0) {
-					throw new LearnError(
+					throw new InferError(
 						'The schema is unsatisfiable because `minItems` is positive while `items` is unsatisfiable.',
 						{ code: 'ARGUMENT', context: { unsatisfiable: true, minItems: min } },
 					)
@@ -493,13 +493,13 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 	// Object schema
 	const propertiesRaw = candidate['properties']
 	if (propertiesRaw !== undefined && !isRecord(propertiesRaw)) {
-		throw new LearnError('A schema grammar requires `properties` to be an object.', {
+		throw new InferError('A schema grammar requires `properties` to be an object.', {
 			code: 'ARGUMENT',
 		})
 	}
 	const requiredRaw = candidate['required']
 	if (requiredRaw !== undefined && (!isArray(requiredRaw) || !requiredRaw.every(isString))) {
-		throw new LearnError('A schema grammar requires `required` to be an array of strings.', {
+		throw new InferError('A schema grammar requires `required` to be an array of strings.', {
 			code: 'ARGUMENT',
 		})
 	}
@@ -507,7 +507,7 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 	const requiredSet = new Set(requiredList)
 	const additionalRaw = candidate['additionalProperties']
 	if (additionalRaw !== undefined && !isBoolean(additionalRaw) && !isRecord(additionalRaw)) {
-		throw new LearnError(
+		throw new InferError(
 			'A schema grammar requires `additionalProperties` to be a boolean or a schema object.',
 			{ code: 'ARGUMENT' },
 		)
@@ -517,7 +517,7 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 	const declaredKeys = new Set<string>()
 	for (const [name, propSchema] of Object.entries(propertiesRaw ?? {})) {
 		if (!isRecord(propSchema)) {
-			throw new LearnError(
+			throw new InferError(
 				`A schema grammar requires property ${JSON.stringify(name)} to be a JSON Schema object.`,
 				{ code: 'ARGUMENT', context: { property: name } },
 			)
@@ -525,11 +525,11 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 		const compiledProp = attempt(() => compileSchemaGrammar(propSchema))
 		if (!compiledProp.success) {
 			if (
-				isLearnError(compiledProp.error) &&
+				isInferError(compiledProp.error) &&
 				compiledProp.error.context?.['unsatisfiable'] === true
 			) {
 				if (requiredSet.has(name)) {
-					throw new LearnError(
+					throw new InferError(
 						`The schema is unsatisfiable because required property ${JSON.stringify(name)} is unsatisfiable.`,
 						{ code: 'ARGUMENT', context: { unsatisfiable: true, property: name } },
 					)
@@ -574,7 +574,7 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 		additionalCompiled !== undefined &&
 		!additionalCompiled.success &&
 		!(
-			isLearnError(additionalCompiled.error) &&
+			isInferError(additionalCompiled.error) &&
 			additionalCompiled.error.context?.['unsatisfiable'] === true
 		)
 	) {
@@ -585,7 +585,7 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 	if (additionalClosed) {
 		const missing = requiredList.filter((name) => !declaredKeys.has(name))
 		if (missing.length > 0) {
-			throw new LearnError(
+			throw new InferError(
 				`The schema is unsatisfiable because required keys ${missing.map((name) => JSON.stringify(name)).join(', ')} are absent from \`properties\` under \`additionalProperties: false\`.`,
 				{ code: 'ARGUMENT', context: { unsatisfiable: true, required: missing } },
 			)

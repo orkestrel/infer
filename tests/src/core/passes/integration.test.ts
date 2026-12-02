@@ -9,7 +9,7 @@ import {
 	computePassTable,
 	computeRotaryImage,
 	computeRotaryTable,
-	isLearnError,
+	isInferError,
 	PASS_PROGRAMS,
 	planPasses,
 	readFloatBits,
@@ -156,7 +156,7 @@ describe('planPasses', () => {
 			{ past: -1 },
 		]) {
 			const error = captureError(() => planPasses({ ...input, ...change }))
-			expect(isLearnError(error) && error.code).toBe('ARGUMENT')
+			expect(isInferError(error) && error.code).toBe('ARGUMENT')
 		}
 		expect(planPasses({ ...input, past: limit - 2 }).passes.length).toBeGreaterThan(0)
 	})
@@ -179,7 +179,7 @@ describe('planPasses', () => {
 			{ ...PASS_LIMITS, buffer: state - 4 },
 		]) {
 			const error = captureError(() => planPasses({ ...input, limits }))
-			expect(isLearnError(error) && error.code).toBe('DEVICE')
+			expect(isInferError(error) && error.code).toBe('DEVICE')
 		}
 	})
 })
@@ -271,7 +271,7 @@ describe('resolvePassShader', () => {
 		const error = captureError(() =>
 			resolvePassShader({ program: 'embed', bindings: [], groups: [1, 1, 1], parameters: [] }),
 		)
-		expect(isLearnError(error) && error.code).toBe('ARGUMENT')
+		expect(isInferError(error) && error.code).toBe('ARGUMENT')
 	})
 })
 
@@ -288,7 +288,7 @@ describe('computePassGroups', () => {
 		expect(computePassGroups(70_000, PASS_LIMITS)).toStrictEqual([65_535, 2, 1])
 		expect(computePassGroups(0, PASS_LIMITS)).toStrictEqual([1, 1, 1])
 		const error = captureError(() => computePassGroups(65_535 * 65_535 + 1, PASS_LIMITS))
-		expect(isLearnError(error) && error.code).toBe('DEVICE')
+		expect(isInferError(error) && error.code).toBe('DEVICE')
 	})
 })
 
@@ -299,7 +299,7 @@ describe('buildPassBinding', () => {
 			232,
 		])
 		const error = captureError(() => buildPassBinding(0, 0, PASS_LIMITS.binding + 1, PASS_LIMITS))
-		expect(isLearnError(error) && error.code).toBe('DEVICE')
+		expect(isInferError(error) && error.code).toBe('DEVICE')
 	})
 })
 
@@ -331,6 +331,6 @@ describe('buildMatrixParts', () => {
 		const error = captureError(() =>
 			buildMatrixParts({ ...PASS_LIMITS, binding: 64 }, { offset: 0, format: 'F32', rows: 4 }, 96),
 		)
-		expect(isLearnError(error) && error.code).toBe('DEVICE')
+		expect(isInferError(error) && error.code).toBe('DEVICE')
 	})
 })

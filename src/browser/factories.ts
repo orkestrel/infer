@@ -18,8 +18,8 @@ import { isRecord, literalOf } from '@orkestrel/contract'
 import {
 	checkSignal,
 	computeMemoryLayout,
-	LEARN_ERROR_CODES,
-	LearnError,
+	INFER_ERROR_CODES,
+	InferError,
 	resolveThreadTimeout,
 } from '@src/core'
 import { GraphicsBackward } from './backwards/GraphicsBackward.js'
@@ -116,14 +116,14 @@ export async function createGraphicsForward(
 ): Promise<SelectForwardInterface & BatchForwardInterface> {
 	checkSignal(signal, 'The graphics forward')
 	if (!('gpu' in navigator)) {
-		throw new LearnError('The page offers no WebGPU, which the graphics forward runs on.', {
+		throw new InferError('The page offers no WebGPU, which the graphics forward runs on.', {
 			code: 'HOST',
 			context: { capability: 'navigator.gpu' },
 		})
 	}
 	const adapter = await navigator.gpu.requestAdapter(options.request ?? {})
 	if (adapter === null) {
-		throw new LearnError('The page offers no WebGPU adapter for the request.', {
+		throw new InferError('The page offers no WebGPU adapter for the request.', {
 			code: 'DEVICE',
 			context: { request: options.request ?? {} },
 		})
@@ -136,7 +136,7 @@ export async function createGraphicsForward(
 			...(requiredFeatures.length === 0 ? {} : { requiredFeatures: [...requiredFeatures] }),
 		})
 		.catch((cause: unknown) => {
-			throw new LearnError('The WebGPU adapter refused a device with the requested limits.', {
+			throw new InferError('The WebGPU adapter refused a device with the requested limits.', {
 				code: 'DEVICE',
 				context: { limits: options.limits ?? {} },
 				cause,
@@ -152,7 +152,7 @@ export async function createGraphicsForward(
 		const exhausted = await device.popErrorScope()
 		const error = invalid ?? exhausted
 		if (error !== null) {
-			throw new LearnError(`The graphics device refused the base's weights: ${error.message}`, {
+			throw new InferError(`The graphics device refused the base's weights: ${error.message}`, {
 				code: 'DEVICE',
 				cause: error,
 			})
@@ -209,7 +209,7 @@ export async function createWorkerForward(
 ): Promise<SelectForwardInterface & BatchForwardInterface> {
 	checkSignal(signal, 'The graphics worker forward')
 	if (typeof Worker !== 'function') {
-		throw new LearnError('The page offers no Web Workers, which the graphics worker runs on.', {
+		throw new InferError('The page offers no Web Workers, which the graphics worker runs on.', {
 			code: 'HOST',
 			context: { capability: 'Worker' },
 		})
@@ -244,7 +244,7 @@ export async function createWorkerForward(
 			const timer = setTimeout(() => {
 				handshake.abort()
 				reject(
-					new LearnError(`The graphics worker did not start within ${timeout} milliseconds.`, {
+					new InferError(`The graphics worker did not start within ${timeout} milliseconds.`, {
 						code: 'THREAD',
 						context: { timeout },
 					}),
@@ -264,13 +264,13 @@ export async function createWorkerForward(
 					if (isRecord(data.error)) {
 						clearTimeout(timer)
 						handshake.abort()
-						const code = literalOf(LEARN_ERROR_CODES)(data.error.code) ? data.error.code : 'THREAD'
+						const code = literalOf(INFER_ERROR_CODES)(data.error.code) ? data.error.code : 'THREAD'
 						const message =
 							typeof data.error.message === 'string'
 								? data.error.message
 								: 'The graphics worker failed to initialize.'
 						reject(
-							new LearnError(message, {
+							new InferError(message, {
 								code,
 								...(isRecord(data.error.context) ? { context: data.error.context } : {}),
 							}),
@@ -280,7 +280,7 @@ export async function createWorkerForward(
 					if (typeof data.error === 'string') {
 						clearTimeout(timer)
 						handshake.abort()
-						reject(new LearnError(data.error, { code: 'THREAD' }))
+						reject(new InferError(data.error, { code: 'THREAD' }))
 					}
 				},
 				{ signal: handshake.signal },
@@ -292,7 +292,7 @@ export async function createWorkerForward(
 					clearTimeout(timer)
 					handshake.abort()
 					reject(
-						new LearnError(`The graphics worker failed during startup: ${event.message}`, {
+						new InferError(`The graphics worker failed during startup: ${event.message}`, {
 							code: 'THREAD',
 							context: { message: event.message },
 						}),
@@ -306,7 +306,7 @@ export async function createWorkerForward(
 					clearTimeout(timer)
 					handshake.abort()
 					reject(
-						new LearnError('The graphics worker forward was aborted.', {
+						new InferError('The graphics worker forward was aborted.', {
 							code: 'ABORT',
 							cause: signal.reason,
 						}),
@@ -358,14 +358,14 @@ export async function createGraphicsBackward(
 ): Promise<BackwardInterface> {
 	checkSignal(signal, 'The graphics backward engine')
 	if (!('gpu' in navigator)) {
-		throw new LearnError('The page offers no WebGPU, which the graphics backward engine runs on.', {
+		throw new InferError('The page offers no WebGPU, which the graphics backward engine runs on.', {
 			code: 'HOST',
 			context: { capability: 'navigator.gpu' },
 		})
 	}
 	const adapter = await navigator.gpu.requestAdapter(options.request ?? {})
 	if (adapter === null) {
-		throw new LearnError('The page offers no WebGPU adapter for the request.', {
+		throw new InferError('The page offers no WebGPU adapter for the request.', {
 			code: 'DEVICE',
 			context: { request: options.request ?? {} },
 		})
@@ -378,7 +378,7 @@ export async function createGraphicsBackward(
 			...(requiredFeatures.length === 0 ? {} : { requiredFeatures: [...requiredFeatures] }),
 		})
 		.catch((cause: unknown) => {
-			throw new LearnError('The WebGPU adapter refused a device with the requested limits.', {
+			throw new InferError('The WebGPU adapter refused a device with the requested limits.', {
 				code: 'DEVICE',
 				context: { limits: options.limits ?? {} },
 				cause,
@@ -393,7 +393,7 @@ export async function createGraphicsBackward(
 		const exhausted = await device.popErrorScope()
 		const error = invalid ?? exhausted
 		if (error !== null) {
-			throw new LearnError(`The graphics device refused the base's weights: ${error.message}`, {
+			throw new InferError(`The graphics device refused the base's weights: ${error.message}`, {
 				code: 'DEVICE',
 				cause: error,
 			})

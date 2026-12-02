@@ -100,7 +100,7 @@ describe('computeFirstFloor', () => {
 	)
 })
 
-describe('setup server helpers', () => {
+describe('setupServer helpers', () => {
 	const scratch = createScratch()
 
 	afterAll(() => {
@@ -351,7 +351,7 @@ describe('setup server helpers', () => {
 	})
 })
 
-describe('setup server thread forward helpers', () => {
+describe('setupServer thread forward helpers', () => {
 	const scratch = createScratch()
 
 	afterAll(() => {

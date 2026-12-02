@@ -14,7 +14,7 @@ import type {
 	VisionContext,
 } from '../types.js'
 import { ACTIVATION_FORMATS, ATTEND_TILE } from '../constants.js'
-import { LearnError } from '../errors.js'
+import { InferError } from '../errors.js'
 import {
 	addRows,
 	attendRows,
@@ -419,7 +419,7 @@ export class Kernel {
 				env: { memory: this.#context.memory, exp: Math.exp },
 			})
 		} catch (error) {
-			throw new LearnError(
+			throw new InferError(
 				'The kernel module does not link to the memory: a shared module needs a shared memory, and an unshared module an unshared one.',
 				{ code: 'ARGUMENT', cause: error },
 			)

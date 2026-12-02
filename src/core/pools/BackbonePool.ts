@@ -17,7 +17,7 @@ import type {
 	TokenizerInterface,
 } from '../types.js'
 import { createPool, isPoolError } from '@orkestrel/pool'
-import { isLearnError, LearnError } from '../errors.js'
+import { isInferError, InferError } from '../errors.js'
 import { checkCount, checkDestroyed, checkSignal, quoteFaultText } from '../helpers.js'
 
 /**
@@ -25,7 +25,7 @@ import { checkCount, checkDestroyed, checkSignal, quoteFaultText } from '../help
  * order the calls arrive.
  *
  * @remarks
- * A pool is a `BackboneInterface` over `@orkestrel/pool`, so `LearnProvider` and `LearnJudge` take
+ * A pool is a `BackboneInterface` over `@orkestrel/pool`, so `InferProvider` and `InferJudge` take
  * one as their `backbone`. It holds the backbone it was created with and at most `size` in all,
  * creating each later one through the options' `create` when a call finds none idle. Every call
  * leases one backbone, queued first in, first out: `embed`, `predict`, and `verify` for their
@@ -173,7 +173,7 @@ export class BackbonePool implements BackboneInterface {
 	): Promise<ForwardResult> {
 		return this.#lease(signal, 'The forward', async (backbone) => {
 			if (backbone.verify === undefined) {
-				throw new LearnError(
+				throw new InferError(
 					'The backbone pool leased a backbone that runs no verification rounds, so it refuses verify; pool backbones whose forward runs rounds, such as the default KernelForward.',
 					{ code: 'UNSUPPORTED' },
 				)
@@ -192,7 +192,7 @@ export class BackbonePool implements BackboneInterface {
 	async score(sequence: readonly SequenceEntry[], options?: ScoreInput): Promise<ScoreResult> {
 		return this.#lease(options?.signal, 'The forward', async (backbone) => {
 			if (backbone.score === undefined) {
-				throw new LearnError(
+				throw new InferError(
 					'The backbone pool leased a backbone that does not support score; pool backbones whose forward implements score, such as the default KernelForward.',
 					{ code: 'UNSUPPORTED' },
 				)
@@ -214,7 +214,7 @@ export class BackbonePool implements BackboneInterface {
 	): Promise<Float32Array> {
 		return this.#lease(options?.signal, 'The forward', async (backbone) => {
 			if (backbone.prefixes === undefined) {
-				throw new LearnError(
+				throw new InferError(
 					'The backbone pool leased a backbone that does not support prefixes; pool backbones whose forward implements prefixes, such as the default KernelForward.',
 					{ code: 'UNSUPPORTED' },
 				)
@@ -303,7 +303,7 @@ export class BackbonePool implements BackboneInterface {
 	// Destroys a leased backbone whose call failed with the THREAD code, so the pool never leases it
 	// again. A failed cleanup stays retained in the pool, whose `destroy` rejects with it.
 	async #fault(token: PoolToken<BackboneInterface>, error: unknown): Promise<void> {
-		if (!isLearnError(error) || error.code !== 'THREAD') return
+		if (!isInferError(error) || error.code !== 'THREAD') return
 		await token.destroy().catch(() => undefined)
 	}
 
@@ -350,7 +350,7 @@ export class BackbonePool implements BackboneInterface {
 		}
 		await backbone.destroy()
 		if (!this.#destroyed) this.#slots.push(slot)
-		throw new LearnError(
+		throw new InferError(
 			`A backbone pool holds backbones of the base ${quoteFaultText(this.#digest)} in the ${this.#strict ? 'strict' : 'fast'} mode at a limit of ${this.#limit} with adapter ${quoteFaultText(this.#adapter?.digest ?? 'none')} (scale ${String(this.#adapter?.scale ?? 'none')}) and patch ${quoteFaultText(this.#patch?.digest ?? 'none')}, and its create function loaded the base ${quoteFaultText(digest)} in the ${strict ? 'strict' : 'fast'} mode at a limit of ${limit} with adapter ${quoteFaultText(adapter?.digest ?? 'none')} (scale ${String(adapter?.scale ?? 'none')}) and patch ${quoteFaultText(patch?.digest ?? 'none')}; create every backbone of a pool with one base, mode, limit, adapter, and section patch binding.`,
 			{
 				code: 'BINDING',

@@ -11,8 +11,8 @@ import {
 	createSerialExecutor,
 	createSharedBackbone,
 	createSharedWeights,
-	isLearnError,
-	LearnError,
+	isInferError,
+	InferError,
 	MEMORY_ALIGNMENT,
 	MemorySource,
 } from '@src/core'
@@ -95,7 +95,7 @@ describe('BackbonePool', () => {
 		// The first backbone's executor reports a worker fault at its second multiply.
 		const executor = createRecordingExecutor(options.executor, (count) => {
 			if (count === 2) {
-				throw new LearnError('Worker thread 0 failed.', { code: 'THREAD', context: { worker: 0 } })
+				throw new InferError('Worker thread 0 failed.', { code: 'THREAD', context: { worker: 0 } })
 			}
 		})
 		const faulty = createTracedBackbone(
@@ -115,7 +115,7 @@ describe('BackbonePool', () => {
 		const fault = await collectGeneration(pool.generate(ONE, { limit: 2 })).catch(
 			(caught: unknown) => caught,
 		)
-		expect(isLearnError(fault)).toBe(true)
+		expect(isInferError(fault)).toBe(true)
 		expect(fault).toMatchObject({ code: 'THREAD' })
 		const [tokens] = await collectGeneration(
 			pool.generate(ONE, { limit: 2 }, AbortSignal.timeout(LEASE_WAIT)),
@@ -349,7 +349,7 @@ describe('BackbonePool', () => {
 		const seenSlots = createRecorder<[slot: number]>()
 		const faultingExec = createRecordingExecutor(createSerialExecutor(), (count) => {
 			if (count === 2) {
-				throw new LearnError('Worker thread 0 failed.', { code: 'THREAD', context: { worker: 0 } })
+				throw new InferError('Worker thread 0 failed.', { code: 'THREAD', context: { worker: 0 } })
 			}
 		})
 		const first = await createSharedBackbone(singleShared, {

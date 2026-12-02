@@ -1,5 +1,5 @@
 import { captureError } from '@orkestrel/test'
-import { createQwen35Format, isLearnError, Qwen35Format, Qwen35Parser } from '@src/core'
+import { createQwen35Format, isInferError, Qwen35Format, Qwen35Parser } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
 	QWEN35_CHAT_RENDERS,
@@ -81,11 +81,11 @@ describe('Qwen35Format', () => {
 					},
 				]),
 			)
-			expect(isLearnError(member) && [member.code, member.context]).toStrictEqual([
+			expect(isInferError(member) && [member.code, member.context]).toStrictEqual([
 				'ARGUMENT',
 				{ path: 'refund.parameters.properties.order.type' },
 			])
-			expect(isLearnError(argument) && [argument.code, argument.context]).toStrictEqual([
+			expect(isInferError(argument) && [argument.code, argument.context]).toStrictEqual([
 				'ARGUMENT',
 				{ call: 'c1', argument: 'order' },
 			])

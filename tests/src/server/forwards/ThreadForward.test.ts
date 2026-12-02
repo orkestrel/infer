@@ -12,8 +12,8 @@ import {
 	createSharedBackbone,
 	createSharedWeights,
 	createThreadExecutor,
-	isLearnError,
-	LearnError,
+	isInferError,
+	InferError,
 	MemorySource,
 } from '@src/core'
 import { createNodeThreadHost, ThreadForward } from '@src/server'
@@ -231,10 +231,10 @@ describe('ThreadForward', () => {
 			.call(kernel.forward, command)
 			.catch((error: unknown) => error)
 		expect(expected).toMatchObject({ code: 'UNSUPPORTED' })
-		expect(isLearnError(expected)).toBe(true)
+		expect(isInferError(expected)).toBe(true)
 		await expect(
 			requireValue(thread.forward.shift, 'the shift').call(thread.forward, command),
-		).rejects.toMatchObject({ code: isLearnError(expected) ? expected.code : 'none' })
+		).rejects.toMatchObject({ code: isInferError(expected) ? expected.code : 'none' })
 	})
 
 	it(
@@ -300,7 +300,7 @@ describe('ThreadForward', () => {
 			})
 			onTestFinished(() => lone.destroy())
 			const checks = createRecorder<[]>()
-			const stop = new LearnError('The caller stopped the forward.', { code: 'ABORT' })
+			const stop = new InferError('The caller stopped the forward.', { code: 'ABORT' })
 			const stopped = forward.predict({
 				sequence: [...ONE, ...TWO],
 				past: 0,
@@ -364,7 +364,7 @@ describe('ThreadForward', () => {
 		const { backbone } = await loadThreadBackbone(base, limit, { address: FORWARD_EXITING_ENTRY })
 		onTestFinished(() => backbone.destroy())
 		const fault = await backbone.predict(TWO).catch((error: unknown) => error)
-		expect(isLearnError(fault)).toBe(true)
+		expect(isInferError(fault)).toBe(true)
 		expect(fault).toMatchObject({ code: 'THREAD', context: { exit: 3 } })
 		const settled = createRecorder<[unknown]>()
 		backbone.predict(ONE).then(settled.handler, settled.handler)

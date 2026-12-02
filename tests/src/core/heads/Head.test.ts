@@ -1,5 +1,5 @@
 import { captureError } from '@orkestrel/test'
-import { Head, LearnError } from '@src/core'
+import { Head, InferError } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
 	buildHeadFixture,
@@ -128,7 +128,7 @@ describe('Head', () => {
 			},
 		]) {
 			const error = captureError(() => new Head({ ...options, weights: changed }))
-			expect(error).toBeInstanceOf(LearnError)
+			expect(error).toBeInstanceOf(InferError)
 			expect(error).toMatchObject({ code: 'ARGUMENT' })
 		}
 	})

@@ -18,7 +18,7 @@ import type {
 	DEVICE_TIERS,
 	GGUF_ENCODINGS,
 	GGUF_FORMATS,
-	LEARN_ERROR_CODES,
+	INFER_ERROR_CODES,
 	PASS_PROGRAMS,
 	SAFETENSORS_FORMATS,
 	SECTION_FORMATS,
@@ -26,24 +26,24 @@ import type {
 } from './constants.js'
 
 /**
- * Names the condition a learn failure carries, one of the `LEARN_ERROR_CODES` members.
+ * Names the condition an infer failure carries, one of the `INFER_ERROR_CODES` members.
  *
  * @example
  * ```ts
- * const code: LearnErrorCode = 'FORMAT'
+ * const code: InferErrorCode = 'FORMAT'
  * ```
  */
-export type LearnErrorCode = (typeof LEARN_ERROR_CODES)[number]
+export type InferErrorCode = (typeof INFER_ERROR_CODES)[number]
 
 /**
- * Carries structured facts about a learn failure beside its message.
+ * Carries structured facts about an infer failure beside its message.
  *
  * @example
  * ```ts
- * const context: LearnErrorContext = { offset: 8, length: 4 }
+ * const context: InferErrorContext = { offset: 8, length: 4 }
  * ```
  */
-export type LearnErrorContext = Readonly<Record<string, unknown>>
+export type InferErrorContext = Readonly<Record<string, unknown>>
 
 /**
  * Carries one row of a check's fault table: the facts the row adds to the refusal's context, whether
@@ -57,21 +57,21 @@ export type LearnErrorContext = Readonly<Record<string, unknown>>
  * const fault: CheckFault = [{ limit: 0 }, false, 'its limit is 0, not a positive integer']
  * ```
  */
-export type CheckFault = readonly [detail: LearnErrorContext, valid: boolean, fault: string]
+export type CheckFault = readonly [detail: InferErrorContext, valid: boolean, fault: string]
 
 /**
- * Configures one learn failure's condition, optional context, and optional cause.
+ * Configures one infer failure's condition, optional context, and optional cause.
  *
  * @example
  * ```ts
- * const options: LearnErrorOptions = { code: 'SOURCE', context: { offset: 0 } }
+ * const options: InferErrorOptions = { code: 'SOURCE', context: { offset: 0 } }
  * ```
  */
-export interface LearnErrorOptions {
+export interface InferErrorOptions {
 	/** Names the failure's condition. */
-	readonly code: LearnErrorCode
+	readonly code: InferErrorCode
 	/** Holds the values that locate the failure. */
-	readonly context?: LearnErrorContext
+	readonly context?: InferErrorContext
 	/** Holds the failure this one wraps, kept without coercion. */
 	readonly cause?: unknown
 }
@@ -1761,7 +1761,7 @@ export type ThreadContext = (ExecutorContext | VisionContext) & ThreadSetup
  * @remarks
  * The host adapter of the thread seam: `src/server` implements it over `node:worker_threads`, and
  * `src/browser` over Web Workers, refusing with the `HOST` code unless `crossOriginIsolated` holds.
- * `start` runs the program its caller names, learn's `KERNEL_PROGRAM` or another package's own, and
+ * `start` runs the program its caller names, infer's `KERNEL_PROGRAM` or another package's own, and
  * refuses a malformed program record with the `ARGUMENT` code. `wait` mirrors `Atomics.wait`, and
  * belongs to the host because a page's main thread may not call `Atomics.wait`: the browser host
  * spins on `Atomics.load` instead. A worker that fails after a successful start never crashes the
@@ -3851,20 +3851,20 @@ export interface DrafterResult {
 }
 
 /**
- * Configures a learn judge: its identity, the backbone it embeds or scores states with, the heads
+ * Configures an infer judge: its identity, the backbone it embeds or scores states with, the heads
  * that answer its questions, and optional constrained-choice log-likelihood `readout` fallback.
  *
  * @remarks
  * The judge binds each question to the head whose record's `signature` is the digest of the
  * question's content, never to the id the request keys it by. `id` defaults to a random UUID, and
- * `name` defaults to `'learn'`.
+ * `name` defaults to `'infer'`.
  *
  * @example
  * ```ts
- * const options: LearnJudgeOptions = { backbone, heads: [category, correction] }
+ * const options: InferJudgeOptions = { backbone, heads: [category, correction] }
  * ```
  */
-export interface LearnJudgeOptions {
+export interface InferJudgeOptions {
 	/** Holds the judge's trace id. */
 	readonly id?: string
 	/** Holds the judge's display name. */
@@ -4430,12 +4430,12 @@ export interface ChatTemplateOptions {
 }
 
 /**
- * Configures a learn provider: identity, model override, backbone or scheduler, template or format,
+ * Configures an infer provider: identity, model override, backbone or scheduler, template or format,
  * encoder, sampler, cap, stop strings, think default, replay policy, context shift, drafter,
  * truncation, and timeout.
  *
  * @remarks
- * `id` defaults to a random UUID, and `name` defaults to `'learn'`. `template` is a chat template's
+ * `id` defaults to a random UUID, and `name` defaults to `'infer'`. `template` is a chat template's
  * Jinja source, in the subset the `ChatTemplate` class admits, which the provider renders in place
  * of the base file's `chat_template`; the file's template is then never compiled, so a base whose own
  * template the subset refuses, or that carries none, takes one here. The tokenizer's `begin` and
@@ -4458,15 +4458,15 @@ export interface ChatTemplateOptions {
  *
  * @example
  * ```ts
- * const options: LearnProviderOptions = { backbone, sampler: { seed: 7 }, limit: 256 }
+ * const options: InferProviderOptions = { backbone, sampler: { seed: 7 }, limit: 256 }
  * ```
  */
-export interface LearnProviderOptions {
+export interface InferProviderOptions {
 	/** Holds the provider's trace id. */
 	readonly id?: string
 	/** Holds the provider's display name. */
 	readonly name?: string
-	/** Holds an optional non-empty model identifier override. Default: `${LEARN_MODEL_PREFIX}${backbone.digest}`. */
+	/** Holds an optional non-empty model identifier override. Default: `${INFER_MODEL_PREFIX}${backbone.digest}`. */
 	readonly model?: string
 	/** Holds the backbone or batch scheduler that generates each turn. */
 	readonly backbone: BackboneInterface | BatchSchedulerInterface

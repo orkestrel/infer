@@ -8,7 +8,7 @@ import type {
 } from '../types.js'
 import { THINK_CLOSE, THINK_OPEN } from '@orkestrel/agent'
 import { QWEN35_TOOL_CLOSE, QWEN35_TOOL_OPEN } from '../constants.js'
-import { LearnError } from '../errors.js'
+import { InferError } from '../errors.js'
 import {
 	buildGoTool,
 	computeHeldSuffix,
@@ -103,7 +103,7 @@ export class Qwen35Parser implements ChatParserInterface {
 	// Refuses a read after the reply ended.
 	#check(): void {
 		if (!this.#stopped) return
-		throw new LearnError('A Qwen3.5 reply parser reads one reply; this one has stopped.', {
+		throw new InferError('A Qwen3.5 reply parser reads one reply; this one has stopped.', {
 			code: 'ARGUMENT',
 			context: { stopped: true },
 		})

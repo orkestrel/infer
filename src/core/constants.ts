@@ -13,11 +13,11 @@ import type {
 } from './types.js'
 
 /**
- * Lists the conditions a learn failure carries.
+ * Lists the conditions an infer failure carries.
  *
  * @remarks
  * `ARGUMENT` names a call the contract refuses, such as a state above the admitted limit or a
- * depth past the last layer. `FORMAT` names bytes or source text learn cannot read: model-file
+ * depth past the last layer. `FORMAT` names bytes or source text infer cannot read: model-file
  * bytes with a wrong magic, an unsupported version, encoding, or tensor format, a truncated header,
  * or a missing architecture or tokenizer key; PNG, deflate, or JPEG bytes a decoder refuses, and an
  * image of any other signature; a chat template `@orkestrel/template` refuses; and a tool call a
@@ -37,10 +37,10 @@ import type {
  *
  * @example
  * ```ts
- * LEARN_ERROR_CODES.includes('FORMAT') // true
+ * INFER_ERROR_CODES.includes('FORMAT') // true
  * ```
  */
-export const LEARN_ERROR_CODES = Object.freeze([
+export const INFER_ERROR_CODES = Object.freeze([
 	'ARGUMENT',
 	'FORMAT',
 	'RECORD',
@@ -3571,7 +3571,7 @@ fn main(
 } as const)
 
 /**
- * Keys the global brand a learn error carries, so another installed copy recognizes it.
+ * Keys the global brand an infer error carries, so another installed copy recognizes it.
  *
  * @remarks
  * The key follows the package-and-class form, `Symbol.for('<package>.<ClassName>')`. The brand is
@@ -3579,10 +3579,10 @@ fn main(
  *
  * @example
  * ```ts
- * LEARN_ERROR_BRAND === Symbol.for('@orkestrel/learn.LearnError') // true
+ * INFER_ERROR_BRAND === Symbol.for('@orkestrel/infer.InferError') // true
  * ```
  */
-export const LEARN_ERROR_BRAND: unique symbol = Symbol.for('@orkestrel/learn.LearnError')
+export const INFER_ERROR_BRAND: unique symbol = Symbol.for('@orkestrel/infer.InferError')
 
 /**
  * Lists the eight bytes that open every PNG file.
@@ -5976,38 +5976,38 @@ export const HEAD_TENSORS = Object.freeze({
 } as const)
 
 /**
- * Holds the display name a learn judge takes when its options name none.
+ * Holds the display name an infer judge takes when its options name none.
  *
  * @example
  * ```ts
- * LEARN_JUDGE_NAME // 'learn'
+ * INFER_JUDGE_NAME // 'infer'
  * ```
  */
-export const LEARN_JUDGE_NAME = 'learn'
+export const INFER_JUDGE_NAME = 'infer'
 
 /**
- * Holds the text that opens every learn judge's `model`, before the base digest and the head
+ * Holds the text that opens every infer judge's `model`, before the base digest and the head
  * digests.
  *
  * @example
  * ```ts
- * judge.model.startsWith(LEARN_MODEL_PREFIX) // true
+ * judge.model.startsWith(INFER_MODEL_PREFIX) // true
  * ```
  */
-export const LEARN_MODEL_PREFIX = 'learn:'
+export const INFER_MODEL_PREFIX = 'infer:'
 
 /**
- * Holds the display name a learn provider takes when its options name none.
+ * Holds the display name an infer provider takes when its options name none.
  *
  * @example
  * ```ts
- * LEARN_PROVIDER_NAME // 'learn'
+ * INFER_PROVIDER_NAME // 'infer'
  * ```
  */
-export const LEARN_PROVIDER_NAME = 'learn'
+export const INFER_PROVIDER_NAME = 'infer'
 
 /**
- * Holds the sampler options a learn provider takes for each key its options leave out: a
+ * Holds the sampler options an infer provider takes for each key its options leave out: a
  * temperature of 0.8, a top-k of 40, and a top-p of 0.9.
  *
  * @remarks
@@ -6015,10 +6015,10 @@ export const LEARN_PROVIDER_NAME = 'learn'
  *
  * @example
  * ```ts
- * LEARN_PROVIDER_SAMPLER.topK // 40
+ * INFER_PROVIDER_SAMPLER.topK // 40
  * ```
  */
-export const LEARN_PROVIDER_SAMPLER = Object.freeze({ temperature: 0.8, topK: 40, topP: 0.9 })
+export const INFER_PROVIDER_SAMPLER = Object.freeze({ temperature: 0.8, topK: 40, topP: 0.9 })
 
 /**
  * Holds how many of the last token ids the presence penalty reads: Ollama's default
@@ -6361,7 +6361,7 @@ export const ADAPTER_TARGET_SPECS = Object.freeze({
  *
  * @remarks
  * Mirrors llama.cpp's GGUF adapter metadata (`general.type`, `adapter.type`, `adapter.lora.alpha`)
- * and `@orkestrel/learn`'s optional base binding digest (`orkestrel.base`).
+ * and `@orkestrel/infer`'s optional base binding digest (`orkestrel.base`).
  *
  * @example
  * ```ts

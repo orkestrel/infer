@@ -18,7 +18,7 @@ import type {
 	DrafterInterface,
 	EncoderInterface,
 	ImageEmbedding,
-	LearnProviderOptions,
+	InferProviderOptions,
 	SamplerOptions,
 	ShiftOptions,
 } from '../types.js'
@@ -26,8 +26,8 @@ import { buildProviderResult, createThinkSplitter, ProviderAbortError } from '@o
 import { decodeBase64 } from '@orkestrel/codec'
 import { Timeout } from '@orkestrel/timeout'
 import { compileSchemaGrammar } from '../compilers.js'
-import { LEARN_MODEL_PREFIX, LEARN_PROVIDER_NAME } from '../constants.js'
-import { isLearnError, LearnError } from '../errors.js'
+import { INFER_MODEL_PREFIX, INFER_PROVIDER_NAME } from '../constants.js'
+import { InferError, isInferError } from '../errors.js'
 import {
 	buildCompletion,
 	buildImageSequence,
@@ -91,8 +91,8 @@ import { Sampler } from '../samplers/Sampler.js'
  * signal that aborts during the generation gives a `partial` whose `content` and `thinking` hold
  * what the deltas carried and whose `usage` counts the prompt and the tokens the generation yielded
  * so far. A refusal, a render's refusal of the conversation, an image's refusal, a parser's refusal
- * of a tool call, and a backbone or encoder failure reject with their `LearnError`. `model` is
- * `LEARN_MODEL_PREFIX` followed by the base digest. Construction refuses options
+ * of a tool call, and a backbone or encoder failure reject with their `InferError`. `model` is
+ * `INFER_MODEL_PREFIX` followed by the base digest. Construction refuses options
  * `checkSamplerOptions`, `checkProviderOptions`, and `checkImageChatOptions` refuse with the
  * `ARGUMENT` code, a base that carries no chat template, when the options hold neither a template
  * nor a format, with
@@ -102,11 +102,11 @@ import { Sampler } from '../samplers/Sampler.js'
  *
  * @example
  * ```ts
- * const provider = new LearnProvider({ backbone, format: createQwen35Format(), sampler: { seed: 7 }, limit: 64 })
+ * const provider = new InferProvider({ backbone, format: createQwen35Format(), sampler: { seed: 7 }, limit: 64 })
  * const result = await provider.generate([{ id: 'm1', role: 'user', content: 'Where is my refund?' }], signal)
  * ```
  */
-export class LearnProvider implements ProviderInterface {
+export class InferProvider implements ProviderInterface {
 	readonly #id: string
 	readonly #name: string
 	readonly #model: string
@@ -132,17 +132,17 @@ export class LearnProvider implements ProviderInterface {
 	 * format, encoder, sampler options, token cap, stop strings, reasoning defaults, replay policy,
 	 * shift or drafter settings, truncation switch, and per-call deadline
 	 */
-	constructor(options: LearnProviderOptions) {
+	constructor(options: InferProviderOptions) {
 		checkSamplerOptions(options.sampler ?? {})
 		checkProviderOptions(options)
 		checkImageChatOptions(options)
 		const backbone = options.backbone
 		this.#format = options.format
 		this.#encoder = options.encoder
-		this.#template = options.format === undefined ? LearnProvider.#compile(options) : undefined
+		this.#template = options.format === undefined ? InferProvider.#compile(options) : undefined
 		this.#id = options.id ?? crypto.randomUUID()
-		this.#name = options.name ?? LEARN_PROVIDER_NAME
-		this.#model = options.model ?? `${LEARN_MODEL_PREFIX}${backbone.digest}`
+		this.#name = options.name ?? INFER_PROVIDER_NAME
+		this.#model = options.model ?? `${INFER_MODEL_PREFIX}${backbone.digest}`
 		this.#backbone = backbone
 		this.#sampler = resolveProviderSampler(options.sampler)
 		this.#limit = options.limit
@@ -313,10 +313,10 @@ export class LearnProvider implements ProviderInterface {
 					const result = buildCompletion(joinBytes(parts), this.#stop, reason)
 					const piece = result.text.slice(settled.join('').length)
 					settled.push(piece)
-					const found = LearnProvider.#read(parser, splitter, piece, result.reason !== undefined)
+					const found = InferProvider.#read(parser, splitter, piece, result.reason !== undefined)
 					yield* found
 					if (result.reason !== undefined) {
-						return LearnProvider.#assemble(
+						return InferProvider.#assemble(
 							parser,
 							splitter,
 							settled.join(''),
@@ -328,14 +328,14 @@ export class LearnProvider implements ProviderInterface {
 			} catch (error) {
 				if (!active.aborted) throw error
 				throw new ProviderAbortError(
-					LearnProvider.#assemble(
+					InferProvider.#assemble(
 						parser,
 						splitter,
 						settled.join(''),
 						computeCompletionUsage(rows, parts.length),
 						undefined,
 					),
-					isLearnError(error) && error.code === 'ABORT' ? undefined : { cause: error },
+					isInferError(error) && error.code === 'ABORT' ? undefined : { cause: error },
 				)
 			}
 		} finally {
@@ -383,21 +383,21 @@ export class LearnProvider implements ProviderInterface {
 			if (!signal.aborted) throw error
 			throw new ProviderAbortError(
 				{ content: '' },
-				isLearnError(error) && error.code === 'ABORT' ? undefined : { cause: error },
+				isInferError(error) && error.code === 'ABORT' ? undefined : { cause: error },
 			)
 		}
 	}
 
 	// Compiles the template option, or the base file's template when the options hold none.
-	static #compile(options: LearnProviderOptions): ChatTemplateInterface {
+	static #compile(options: InferProviderOptions): ChatTemplateInterface {
 		const backbone = options.backbone
 		const { begin, end } = backbone.tokenizer
 		const given = options.template
 		// Only an absent option falls back, so a `null` reaches the template's refusal.
 		const source = given === undefined ? backbone.tokenizer.template : given
 		if (source === undefined) {
-			throw new LearnError(
-				`The base ${backbone.digest} carries no chat template and the options hold no template or format; a learn provider renders each conversation with the format option, the template option, or the template its base file carries.`,
+			throw new InferError(
+				`The base ${backbone.digest} carries no chat template and the options hold no template or format; an infer provider renders each conversation with the format option, the template option, or the template its base file carries.`,
 				{ code: 'FORMAT', context: { digest: backbone.digest } },
 			)
 		}

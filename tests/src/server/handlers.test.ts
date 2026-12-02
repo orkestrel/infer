@@ -1,5 +1,5 @@
 import type { LoopbackInterface } from '@orkestrel/test/server'
-import { createHTTPSource, HTTPSource, LearnError } from '@src/core'
+import { createHTTPSource, HTTPSource, InferError } from '@src/core'
 import { createFileSource, createRangeHandler, serveRange } from '@src/server'
 import { createScratch } from '@orkestrel/test/server'
 import { executeSync } from '@orkestrel/process/server'
@@ -132,7 +132,7 @@ describe('serveRange', () => {
 	})
 
 	it('errors the body when a source read fails', async () => {
-		const failure = new LearnError('The disk failed.', { code: 'SOURCE' })
+		const failure = new InferError('The disk failed.', { code: 'SOURCE' })
 		const response = await serveRange(new Request(address), {
 			source: {
 				size: 4,
@@ -146,7 +146,7 @@ describe('serveRange', () => {
 	})
 })
 
-describe('createRangeHandler over a listening socket', () => {
+describe('serveRange via createRangeHandler over a listening socket', () => {
 	const scratch = createScratch()
 	const path = join(scratch.path, 'model.gguf')
 	// The file's length passes 2^32 and its marked bytes sit past that offset.

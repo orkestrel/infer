@@ -1,5 +1,5 @@
 import { captureError, createRecorder, requireValue } from '@orkestrel/test'
-import { Adapter, Backbone, computeMemoryLayout, isLearnError, KernelForward } from '@src/core'
+import { Adapter, Backbone, computeMemoryLayout, isInferError, KernelForward } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildAdapterPair,
@@ -116,7 +116,7 @@ describe('KernelForward', () => {
 			const refusals = [0, -1, 2.5, Number.NaN].map((chunk) =>
 				captureError(() => new KernelForward({ ...options, chunk })),
 			)
-			expect(refusals.map((error) => isLearnError(error) && error.code)).toStrictEqual([
+			expect(refusals.map((error) => isInferError(error) && error.code)).toStrictEqual([
 				'ARGUMENT',
 				'ARGUMENT',
 				'ARGUMENT',

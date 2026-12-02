@@ -95,7 +95,7 @@ describe('validators', () => {
 	})
 })
 
-describe('sampler guards', () => {
+describe('validators sampler guards', () => {
 	it('recognizes seeds from 0 to 2³² − 1', () => {
 		expect([0, -0, 7, SEED_LIMIT].every((value) => isSeed(value))).toBe(true)
 		expect(

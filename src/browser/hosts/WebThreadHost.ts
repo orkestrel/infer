@@ -8,7 +8,7 @@ import {
 	checkThreadReply,
 	createThreadDeadline,
 	createThreadStatus,
-	LearnError,
+	InferError,
 	raceThreadStart,
 	resolveThreadSize,
 	resolveThreadTimeout,
@@ -166,7 +166,7 @@ export class WebThreadHost implements ThreadHostInterface {
 				'error',
 				(event: ErrorEvent) => {
 					reject(
-						new LearnError(`Worker thread ${index} raised: ${event.message}`, {
+						new InferError(`Worker thread ${index} raised: ${event.message}`, {
 							code: 'THREAD',
 							context: { worker: index },
 						}),
@@ -178,7 +178,7 @@ export class WebThreadHost implements ThreadHostInterface {
 				'messageerror',
 				() => {
 					reject(
-						new LearnError(`Worker thread ${index} sent a reply the page cannot read.`, {
+						new InferError(`Worker thread ${index} sent a reply the page cannot read.`, {
 							code: 'THREAD',
 							context: { worker: index },
 						}),

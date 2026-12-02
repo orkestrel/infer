@@ -33,11 +33,11 @@ import {
 	createBackbone,
 	createEncoder,
 	createKernelBackward,
-	createLearnProvider,
+	createInferProvider,
 	createQwen35Format,
 	createSerialExecutor,
 	createThreadExecutor,
-	isLearnError,
+	isInferError,
 	KernelForward,
 	MemorySource,
 	Qwen35Parser,
@@ -1010,7 +1010,7 @@ export function readWrittenWhileBlocked(
 
 /**
  * Holds the installed-package drivers of a thread forward, each a file name and its source: an ESM
- * entry that imports `@orkestrel/learn` and `@orkestrel/learn/server`, and a CommonJS entry that
+ * entry that imports `@orkestrel/infer` and `@orkestrel/infer/server`, and a CommonJS entry that
  * requires them.
  *
  * @remarks
@@ -1024,8 +1024,8 @@ export const FORWARD_DRIVERS: ReadonlyArray<readonly [name: string, source: stri
 		[
 			'forward.mjs',
 			`import { readFileSync } from 'node:fs'
-import { createBackbone, createThreadExecutor, MemorySource } from '@orkestrel/learn'
-import { createNodeThreadHost, createThreadForward } from '@orkestrel/learn/server'
+import { createBackbone, createThreadExecutor, MemorySource } from '@orkestrel/infer'
+import { createNodeThreadHost, createThreadForward } from '@orkestrel/infer/server'
 const backbone = await createBackbone(new MemorySource(new Uint8Array(readFileSync(process.argv[2]))), {
 	executor: createThreadExecutor(createNodeThreadHost({ size: 1 })),
 	strict: true,
@@ -1040,8 +1040,8 @@ process.stdout.write(JSON.stringify(Array.from(new Uint32Array(logits.buffer))))
 		[
 			'forward.cjs',
 			`const { readFileSync } = require('node:fs')
-const { createBackbone, createThreadExecutor, MemorySource } = require('@orkestrel/learn')
-const { createNodeThreadHost, createThreadForward } = require('@orkestrel/learn/server')
+const { createBackbone, createThreadExecutor, MemorySource } = require('@orkestrel/infer')
+const { createNodeThreadHost, createThreadForward } = require('@orkestrel/infer/server')
 createBackbone(new MemorySource(new Uint8Array(readFileSync(process.argv[2]))), {
 	executor: createThreadExecutor(createNodeThreadHost({ size: 1 })),
 	strict: true,
@@ -1300,7 +1300,7 @@ async function runBackboneMatrixCell(
 					observed: {
 						to: state,
 						cache: 'unchanged',
-						result: isLearnError(error) ? error.code.toLowerCase() : 'error',
+						result: isInferError(error) ? error.code.toLowerCase() : 'error',
 					},
 				}
 			}
@@ -1332,7 +1332,7 @@ async function runBackboneMatrixCell(
 					observed: {
 						to: state,
 						cache: 'unchanged',
-						result: isLearnError(error) ? error.code.toLowerCase() : 'error',
+						result: isInferError(error) ? error.code.toLowerCase() : 'error',
 					},
 				}
 			}
@@ -1380,7 +1380,7 @@ async function runBackboneMatrixCell(
 					observed: {
 						to: state,
 						cache: 'unchanged',
-						result: isLearnError(error) ? error.code.toLowerCase() : 'error',
+						result: isInferError(error) ? error.code.toLowerCase() : 'error',
 					},
 				}
 			}
@@ -1411,7 +1411,7 @@ async function runBackboneMatrixCell(
 					observed: {
 						to: state,
 						cache: 'unchanged',
-						result: isLearnError(error) ? error.code.toLowerCase() : 'error',
+						result: isInferError(error) ? error.code.toLowerCase() : 'error',
 					},
 				}
 			}
@@ -1444,7 +1444,7 @@ async function runBackboneMatrixCell(
 					observed: {
 						to: state,
 						cache: 'unchanged',
-						result: isLearnError(error) ? error.code.toLowerCase() : 'error',
+						result: isInferError(error) ? error.code.toLowerCase() : 'error',
 					},
 				}
 			} finally {
@@ -1553,7 +1553,7 @@ const MATRIX_TOOLS: NonNullable<ProviderRequest['tools']> = Object.freeze([
 
 /**
  * Runs every `(mode, request)` cell of `tests/fixtures/matrices/provider.md` against live
- * `LearnProvider` instances and returns the observed `MatrixCase` records.
+ * `InferProvider` instances and returns the observed `MatrixCase` records.
  *
  * @param options - Optional planted-fault overrides for negative-control proofs
  * @returns One live `MatrixCase` per `(mode, request)` pair
@@ -1672,7 +1672,7 @@ async function runProviderMatrixCell(
 		const baseBackbone =
 			request === 'timeout' ? createDelayedBackbone(setup.backbone, 300) : setup.backbone
 		const backbone = createSlotRecordingBackbone(baseBackbone, recordedSlots)
-		const provider = createLearnProvider({
+		const provider = createInferProvider({
 			backbone,
 			...(mode === 'template' ? {} : { format: createQwen35Format() }),
 			...(setup.encoder === undefined ? {} : { encoder: setup.encoder }),
@@ -1733,7 +1733,7 @@ async function runProviderMatrixCell(
 				? error.partial.usage === undefined && error.partial.content === ''
 					? 'empty'
 					: 'partial'
-				: isLearnError(error)
+				: isInferError(error)
 					? error.code.toLowerCase()
 					: 'error'
 			return {
@@ -1838,7 +1838,7 @@ function probeQwen35ParserState(parser: Qwen35Parser): string {
 		if (content.includes('probe')) return 'content'
 		return 'collecting'
 	} catch (error) {
-		return isLearnError(error)
+		return isInferError(error)
 			? error.code === 'ARGUMENT'
 				? 'stopped'
 				: error.code === 'FORMAT'
@@ -1953,7 +1953,7 @@ function runQwen35ParserMatrixCell(
 				to,
 				channel: 'silent',
 				calls: 'empty',
-				result: isLearnError(error) ? error.code.toLowerCase() : 'error',
+				result: isInferError(error) ? error.code.toLowerCase() : 'error',
 			},
 		}
 	}

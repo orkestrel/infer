@@ -16,7 +16,7 @@ import {
 	createSection,
 	createThreadExecutor,
 	importBase,
-	isLearnError,
+	isInferError,
 	KernelForward,
 	MEMORY_PAGE,
 	MemorySource,
@@ -171,7 +171,7 @@ describe('Backbone', () => {
 				},
 			]),
 		)
-		expect(isLearnError(error)).toBe(true)
+		expect(isInferError(error)).toBe(true)
 		expect(error).toMatchObject({
 			code: 'ARGUMENT',
 			context: { digest: 'abc', tied: 'yes', bytes: MEMORY_PAGE, needed, shared: true },
@@ -1839,7 +1839,7 @@ describe('Backbone', () => {
 			})
 			onTestFinished(() => backbone.destroy())
 			const refusal = await backbone.verify(sequence, 1).catch((caught: unknown) => caught)
-			expect(isLearnError(refusal)).toBe(true)
+			expect(isInferError(refusal)).toBe(true)
 			expect(refusal).toMatchObject({
 				code: 'UNSUPPORTED',
 				message: expect.stringContaining('verify'),

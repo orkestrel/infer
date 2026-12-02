@@ -24,6 +24,8 @@ import {
 	buildEmbedForwardCase,
 	buildPredictForwardCase,
 	collectBrowserRoutingMatrixCases,
+	computeNormedSpread,
+	computeResidualGap,
 	FORWARD_CASES,
 	FORWARD_PREDICT_CASES,
 	openPassDevice,
@@ -337,5 +339,53 @@ describe('readBrowserRoutingMatrix', () => {
 		expect(cases).toHaveLength(
 			BROWSER_ROUTING_MATRIX_DEVICES.length * BROWSER_ROUTING_MATRIX_CACHES.length,
 		)
+	})
+})
+
+describe('computeNormedSpread', () => {
+	it('normalizes each row by its own scale and gains', () => {
+		const [normed] = computeNormedSpread(
+			Float32Array.of(3, 4, 0, 2),
+			Float32Array.of(1, 2),
+			2,
+			0,
+			0,
+		)
+		const expected = [3 / Math.sqrt(12.5), 8 / Math.sqrt(12.5), 0, 4 * Math.sqrt(0.5)]
+		expect(normed.length).toBe(4)
+		expect(
+			Math.max(...Array.from(normed, (value, index) => Math.abs(value - (expected[index] ?? 0)))),
+		).toBeLessThan(1e-12)
+	})
+
+	it("holds every corner of an input gap's box within each element's spread", () => {
+		const rows = Float32Array.of(0.5, -1.25, 2, 0.75, -0.25, 1.5)
+		const gains = Float32Array.of(0.9, 1.1, -1.3)
+		const error = 1e-3
+		const [normed, spread] = computeNormedSpread(rows, gains, 3, 1e-6, error)
+		const corners = Array.from({ length: 8 }, (_, mask) =>
+			Array.from(Array(3).keys(), (lane) => (((mask >> lane) & 1) === 1 ? error : -error)),
+		)
+		const gaps = [0, 1].flatMap((row) =>
+			corners.flatMap((corner) => {
+				const moved = corner.map((shift, lane) => (rows[row * 3 + lane] ?? 0) + shift)
+				const scale = 1 / Math.sqrt(moved.reduce((sum, value) => sum + value * value, 0) / 3 + 1e-6)
+				return moved.map(
+					(value, lane) =>
+						Math.abs((gains[lane] ?? 0) * value * scale - (normed[row * 3 + lane] ?? 0)) /
+						(spread[row * 3 + lane] ?? 0),
+				)
+			}),
+		)
+		expect(gaps.length).toBe(48)
+		expect(Math.max(...gaps)).toBeLessThanOrEqual(1)
+		expect(Math.max(...gaps)).toBeGreaterThan(0.25)
+	})
+})
+
+describe('computeResidualGap', () => {
+	it("takes the block bound's share of the rows' root mean square, plus the flush", () => {
+		expect(computeResidualGap(Float32Array.of(3, 4))).toBe(2 ** -14 * Math.sqrt(12.5) + 2 ** -126)
+		expect(computeResidualGap(new Float32Array(4))).toBe(2 ** -126)
 	})
 })

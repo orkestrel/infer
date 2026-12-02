@@ -7,7 +7,7 @@ import {
 	buildSelectPasses,
 	checkSignal,
 	createSampler,
-	isLearnError,
+	isInferError,
 	KernelForward,
 	PASS_SOURCES,
 	planPasses,
@@ -394,7 +394,7 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 			.predict({ sequence: PASS_BLOCK_TOKENS, past: 0, check: () => device.destroy() })
 			.catch((caught: unknown) => caught)
 		const lost = await device.lost
-		expect(isLearnError(refusal)).toBe(true)
+		expect(isInferError(refusal)).toBe(true)
 		expect(refusal).toMatchObject({
 			code: 'DEVICE',
 			message: expect.stringContaining(
@@ -428,7 +428,7 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 					},
 				})
 				.catch((caught: unknown) => caught)
-			expect(isLearnError(refusal)).toBe(true)
+			expect(isInferError(refusal)).toBe(true)
 			expect(refusal).toMatchObject({ code: 'DEVICE', context: { passes: expect.any(Number) } })
 			expect(refusal).not.toHaveProperty('context.lost')
 			expect(refusal).not.toHaveProperty('message', expect.stringContaining('the device was lost'))
@@ -1349,7 +1349,7 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 				}),
 			)
 			const [abortedOutcome, siblingTokens] = await Promise.all([victimTask, siblingTask])
-			expect(isLearnError(abortedOutcome) && abortedOutcome.code === 'ABORT').toBe(true)
+			expect(isInferError(abortedOutcome) && abortedOutcome.code === 'ABORT').toBe(true)
 			expect(siblingTokens).toStrictEqual(expectedTokens[2])
 			expect(scheduler.stats().active).toBe(0)
 		},

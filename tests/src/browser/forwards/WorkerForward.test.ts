@@ -6,7 +6,7 @@ import {
 	BatchScheduler,
 	checkSignal,
 	createSampler,
-	isLearnError,
+	isInferError,
 	Section,
 } from '@src/core'
 import { createGraphicsForward, createWorkerForward, WorkerForward } from '@src/browser'
@@ -312,7 +312,7 @@ describe('WorkerForward', { timeout: 120_000 }, () => {
 				}),
 			)
 			const [aborted, sibling] = await Promise.all([victimTask, siblingTask])
-			expect(isLearnError(aborted) && aborted.code === 'ABORT').toBe(true)
+			expect(isInferError(aborted) && aborted.code === 'ABORT').toBe(true)
 			expect(sibling).toStrictEqual(expected[2])
 			expect(mainGpuCalls.count).toBe(0)
 		},

@@ -12,7 +12,7 @@ import type {
 	WeightLayout,
 } from '../types.js'
 import { ARCHITECTURE_FAMILIES } from '../constants.js'
-import { LearnError } from '../errors.js'
+import { InferError } from '../errors.js'
 import {
 	applyLayerAdapters,
 	applySectionMatrix,
@@ -72,7 +72,7 @@ export class AttentionMixer implements MixerInterface {
 	constructor(options: MixerOptions) {
 		const { context, executor, weights } = options
 		if (!weights.blocks.some((block) => block.mixer === 'attention')) {
-			throw new LearnError('The weights place no attention block for an attention mixer to run.', {
+			throw new InferError('The weights place no attention block for an attention mixer to run.', {
 				code: 'ARGUMENT',
 			})
 		}
@@ -405,7 +405,7 @@ export class AttentionMixer implements MixerInterface {
 				position.every((value) => Number.isInteger(value) && value >= 0 && value < limit),
 			)
 		if (!fits) {
-			throw new LearnError(
+			throw new InferError(
 				`An attention block turns ${count} tokens by ${positions.length} rotary positions; it needs one per token, each axis an integer from 0 to below ${limit}.`,
 				{ code: 'ARGUMENT', context: { count, positions: positions.length, limit } },
 			)
@@ -417,7 +417,7 @@ export class AttentionMixer implements MixerInterface {
 		const block = this.#weights.blocks[layer]
 		const cache = this.#layout.blocks[layer]
 		if (block?.mixer !== 'attention' || cache?.mixer !== 'attention') {
-			throw new LearnError(`Block ${layer} is no attention block of the weights.`, {
+			throw new InferError(`Block ${layer} is no attention block of the weights.`, {
 				code: 'ARGUMENT',
 				context: { layer },
 			})

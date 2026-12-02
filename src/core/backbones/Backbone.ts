@@ -33,7 +33,7 @@ import type {
 import { isFiniteNumber } from '@orkestrel/contract'
 import { Emitter } from '@orkestrel/emitter'
 import { ROUND_ROWS } from '../constants.js'
-import { LearnError } from '../errors.js'
+import { InferError } from '../errors.js'
 import {
 	checkAdapterBinding,
 	checkBackboneOptions,
@@ -190,14 +190,14 @@ export class Backbone implements BackboneInterface {
 		checkCount(slots, 'A backbone', 'slots')
 		const bytes = context.memory.buffer.byteLength
 		if (bytes < weights.length) {
-			throw new LearnError(
+			throw new InferError(
 				`A backbone refuses its weights: the memory holds ${bytes} bytes, fewer than the ${weights.length} its weight layout places.`,
 				{ code: 'ARGUMENT', context: { bytes, needed: weights.length } },
 			)
 		}
 		if (adapter !== undefined) {
 			if (!isFiniteNumber(adapter.scale)) {
-				throw new LearnError(
+				throw new InferError(
 					`A backbone adapter needs a finite scale; it received ${renderNumber(adapter.scale)}.`,
 					{ code: 'ARGUMENT', context: { scale: adapter.scale } },
 				)
@@ -217,19 +217,19 @@ export class Backbone implements BackboneInterface {
 				...(patch === undefined ? {} : { patch }),
 			})
 		if (slots > 1 && (forward.save === undefined || forward.load === undefined)) {
-			throw new LearnError(
+			throw new InferError(
 				`A backbone keeps ${slots} cache slots only over a forward that saves and loads its cache, and its forward leaves save or load out; load it with one slot, or on a forward that saves and loads, such as the default KernelForward.`,
 				{ code: 'UNSUPPORTED', context: { slots } },
 			)
 		}
 		if (adapter !== undefined && adapter.scale !== 0 && forward.adapt === undefined) {
-			throw new LearnError(
+			throw new InferError(
 				'The backbone runs over a forward seam that does not support adapters; use a forward that implements adapt, such as the default KernelForward.',
 				{ code: 'UNSUPPORTED' },
 			)
 		}
 		if (patch !== undefined && forward.section === undefined) {
-			throw new LearnError(
+			throw new InferError(
 				'The backbone runs over a forward seam that does not support section patches; use a forward that implements section, such as the default KernelForward.',
 				{ code: 'UNSUPPORTED' },
 			)
@@ -295,7 +295,7 @@ export class Backbone implements BackboneInterface {
 	async adapt(adapter?: AdapterInterface, options?: AdaptOptions): Promise<void> {
 		this.#check(options?.signal, 'The adapter switch')
 		if (options?.scale !== undefined && !isFiniteNumber(options.scale)) {
-			throw new LearnError(
+			throw new InferError(
 				`A backbone adapter needs a finite scale; it received ${renderNumber(options.scale)}.`,
 				{ code: 'ARGUMENT', context: { scale: options.scale } },
 			)
@@ -303,14 +303,14 @@ export class Backbone implements BackboneInterface {
 		const scale = options?.scale ?? adapter?.scale
 		if (adapter !== undefined) {
 			if (!isFiniteNumber(scale)) {
-				throw new LearnError(
+				throw new InferError(
 					`A backbone adapter needs a finite scale; it received ${renderNumber(scale)}.`,
 					{ code: 'ARGUMENT', context: { scale } },
 				)
 			}
 			checkAdapterBinding(adapter, this.#context.architecture, this.#digest)
 			if (scale !== 0 && this.#forward.adapt === undefined) {
-				throw new LearnError(
+				throw new InferError(
 					'The backbone runs over a forward seam that does not support adapters; use a forward that implements adapt, such as the default KernelForward.',
 					{ code: 'UNSUPPORTED' },
 				)
@@ -343,7 +343,7 @@ export class Backbone implements BackboneInterface {
 		if (patch !== undefined) {
 			checkSectionBinding(patch, this.#context.architecture, this.#digest)
 			if (this.#forward.section === undefined) {
-				throw new LearnError(
+				throw new InferError(
 					'The backbone runs over a forward seam that does not support section patches; use a forward that implements section, such as the default KernelForward.',
 					{ code: 'UNSUPPORTED' },
 				)
@@ -366,7 +366,7 @@ export class Backbone implements BackboneInterface {
 		const total = countSequenceRows(entries)
 		const prompt = options?.prompt ?? 1
 		if (!matchesCount(prompt, 1) || prompt >= total) {
-			throw new LearnError(
+			throw new InferError(
 				`A score needs a positive integer prompt boundary below the sequence's ${total} rows; it received ${String(prompt)}.`,
 				{ code: 'ARGUMENT', context: { prompt, rows: total } },
 			)
@@ -381,7 +381,7 @@ export class Backbone implements BackboneInterface {
 			}
 			const span = entry.grid.columns * entry.grid.rows
 			if (cursor + span > prompt) {
-				throw new LearnError(
+				throw new InferError(
 					'A score evaluates next-token targets; every entry at or after options.prompt must be a token id.',
 					{ code: 'ARGUMENT', context: { prompt, row: cursor } },
 				)
@@ -389,7 +389,7 @@ export class Backbone implements BackboneInterface {
 			cursor += span
 		}
 		if (this.#forward.score === undefined) {
-			throw new LearnError(
+			throw new InferError(
 				'The backbone runs over a forward seam that does not support score; use a forward that implements score, such as the default KernelForward.',
 				{ code: 'UNSUPPORTED' },
 			)
@@ -415,7 +415,7 @@ export class Backbone implements BackboneInterface {
 		const list = Array.from(tokens)
 		checkForward(list, depth, this.#context.architecture, this.#context.limit)
 		if (this.#forward.prefixes === undefined) {
-			throw new LearnError(
+			throw new InferError(
 				'The backbone runs over a forward seam that does not support prefixes; use a forward that implements prefixes, such as the default KernelForward.',
 				{ code: 'UNSUPPORTED' },
 			)
@@ -505,13 +505,13 @@ export class Backbone implements BackboneInterface {
 		const sequence = Array.from(prompt)
 		checkGeneration(sequence, options, architecture, limit)
 		if (slot !== undefined && typeof slot !== 'string') {
-			throw new LearnError(
+			throw new InferError(
 				`A generation's slot is the key of its conversation, a string; it is of type ${typeof slot}.`,
 				{ code: 'ARGUMENT', context: { slot: typeof slot } },
 			)
 		}
 		if (drafter !== undefined && drafter.base !== this.#digest) {
-			throw new LearnError(
+			throw new InferError(
 				`The drafter proposes for the base ${drafter.base}; this backbone runs ${this.#digest}.`,
 				{ code: 'BINDING', context: { base: drafter.base, digest: this.#digest } },
 			)
@@ -528,13 +528,13 @@ export class Backbone implements BackboneInterface {
 			const keep = shift.keep ?? 0
 			const discard = shift.discard ?? 1
 			if (!matchesCount(keep, 0) || !matchesCount(discard, 1)) {
-				throw new LearnError(
+				throw new InferError(
 					`A generation's shift keeps a non-negative integer of rows and drops a positive integer of them; it keeps ${keep} and drops ${shift.discard ?? 'half the rest'}.`,
 					{ code: 'ARGUMENT', context: { keep, discard } },
 				)
 			}
 			if (drafter !== undefined || tokens.length < sequence.length) {
-				throw new LearnError(
+				throw new InferError(
 					`A generation shifts its context only without a drafter and over a prompt of token ids alone, as llama.cpp's server turns its shift off with a projector loaded; this one ${drafter === undefined ? 'holds an image embedding' : 'has a drafter'}.`,
 					{ code: 'UNSUPPORTED' },
 				)
@@ -617,7 +617,7 @@ export class Backbone implements BackboneInterface {
 		const missing = (['verify', 'prefill'] as const).filter(
 			(method) => this.#forward[method] === undefined,
 		)
-		throw new LearnError(
+		throw new InferError(
 			`The backbone's forward leaves out ${missing.join(' and ')}: verify needs the forward's verify, and a generation with a drafter needs its verify and prefill; generate without a drafter, or load the backbone on a forward that implements both, such as the default KernelForward.`,
 			{ code: 'UNSUPPORTED' },
 		)
@@ -633,7 +633,7 @@ export class Backbone implements BackboneInterface {
 				? (computeTopK(logits, 1)[0] ?? 0)
 				: sampler.sample(logits, sampler instanceof Sampler ? history : Array.from(history))
 		if (matchesOutOfVocabulary(token, vocabulary)) {
-			throw new LearnError(
+			throw new InferError(
 				`The sampler drew ${token}, which is no id of the ${vocabulary}-token vocabulary.`,
 				{ code: 'ARGUMENT', context: { token } },
 			)
@@ -857,7 +857,7 @@ export class Backbone implements BackboneInterface {
 			: this.#cached.slice(0, computeSharedPrefix(this.#cached, sequence))
 		const run = this.#forward.score
 		if (run === undefined) {
-			throw new LearnError(
+			throw new InferError(
 				'The backbone runs over a forward seam that does not support score; use a forward that implements score, such as the default KernelForward.',
 				{ code: 'UNSUPPORTED' },
 			)
@@ -880,7 +880,7 @@ export class Backbone implements BackboneInterface {
 			: this.#cached.slice(0, computeSharedPrefix(this.#cached, list))
 		const run = this.#forward.prefixes
 		if (run === undefined) {
-			throw new LearnError(
+			throw new InferError(
 				'The backbone runs over a forward seam that does not support prefixes; use a forward that implements prefixes, such as the default KernelForward.',
 				{ code: 'UNSUPPORTED' },
 			)
@@ -918,7 +918,7 @@ export class Backbone implements BackboneInterface {
 		const { vocabulary } = this.#context.architecture
 		const token = sampler instanceof Sampler ? sampler.select(top) : (top.ids[0] ?? 0)
 		if (matchesOutOfVocabulary(token, vocabulary)) {
-			throw new LearnError(
+			throw new InferError(
 				`The sampler drew ${token}, which is no id of the ${vocabulary}-token vocabulary.`,
 				{ code: 'ARGUMENT', context: { token } },
 			)
@@ -938,7 +938,7 @@ export class Backbone implements BackboneInterface {
 		await this.#select(key)
 		const past = await this.#rewind(sequence, 1)
 		if (!isSelectForward(this.#forward)) {
-			throw new LearnError('The forward seam supports no device-side top-k selection.', {
+			throw new InferError('The forward seam supports no device-side top-k selection.', {
 				code: 'UNSUPPORTED',
 			})
 		}

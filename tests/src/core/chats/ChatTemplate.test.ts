@@ -1,5 +1,5 @@
 import type { Message } from '@orkestrel/agent'
-import { ChatTemplate, isLearnError } from '@src/core'
+import { ChatTemplate, isInferError } from '@src/core'
 import { captureError } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 import {
@@ -73,8 +73,8 @@ describe('ChatTemplate', () => {
 		it('refuses a source @orkestrel/template does not admit with FORMAT, naming the feature', () => {
 			for (const [feature, source] of CHAT_TEMPLATE_REFUSALS) {
 				const error = captureError(() => new ChatTemplate({ source }))
-				expect(isLearnError(error) && error.code).toBe('FORMAT')
-				expect(isLearnError(error) && error.context?.feature).toBe(feature)
+				expect(isInferError(error) && error.code).toBe('FORMAT')
+				expect(isInferError(error) && error.context?.feature).toBe(feature)
 			}
 		})
 
@@ -82,7 +82,7 @@ describe('ChatTemplate', () => {
 			for (const [defect, source, line, column] of CHAT_TEMPLATE_MALFORMED) {
 				const error = captureError(() => new ChatTemplate({ source }))
 				expect(
-					isLearnError(error) && [
+					isInferError(error) && [
 						defect,
 						error.code,
 						error.context?.line,
@@ -104,7 +104,7 @@ describe('ChatTemplate', () => {
 			]
 			for (const options of given) {
 				const error = captureError(() => Reflect.construct(ChatTemplate, [options]))
-				expect(isLearnError(error) && error.code).toBe('ARGUMENT')
+				expect(isInferError(error) && error.code).toBe('ARGUMENT')
 			}
 		})
 	})
@@ -117,8 +117,8 @@ describe('ChatTemplate', () => {
 		it.for(rows)('refuses %s at render with ARGUMENT (%s)', ([feature, , source]) => {
 			const template = new ChatTemplate({ source })
 			const error = captureError(() => template.render(CHAT_TEMPLATE_MESSAGES))
-			expect(isLearnError(error) && error.code).toBe('ARGUMENT')
-			expect(isLearnError(error) && error.context?.feature).toBe(feature)
+			expect(isInferError(error) && error.code).toBe('ARGUMENT')
+			expect(isInferError(error) && error.context?.feature).toBe(feature)
 		})
 
 		it("throws raise_exception's message with ARGUMENT, in context.message", () => {
@@ -127,8 +127,8 @@ describe('ChatTemplate', () => {
 					"{% for m in messages %}{% if m.role == 'assistant' %}{{ raise_exception('Roles must alternate user and assistant, with a user turn last: ' ~ m.content) }}{% endif %}{% endfor %}",
 			})
 			const error = captureError(() => template.render(CHAT_TEMPLATE_MESSAGES))
-			expect(isLearnError(error) && error.code).toBe('ARGUMENT')
-			expect(isLearnError(error) && error.context?.message).toBe(
+			expect(isInferError(error) && error.code).toBe('ARGUMENT')
+			expect(isInferError(error) && error.context?.message).toBe(
 				'Roles must alternate user and assistant, with a user turn last: Hello!',
 			)
 			expect(
@@ -139,8 +139,8 @@ describe('ChatTemplate', () => {
 		it('refuses raise_exception without exactly one message', () => {
 			for (const source of ['{{ raise_exception() }}', "{{ raise_exception('a', 'b') }}"]) {
 				const error = captureError(() => new ChatTemplate({ source }).render([]))
-				expect(isLearnError(error) && error.code).toBe('ARGUMENT')
-				expect(isLearnError(error) && error.context?.message).toBeUndefined()
+				expect(isInferError(error) && error.code).toBe('ARGUMENT')
+				expect(isInferError(error) && error.context?.message).toBeUndefined()
 			}
 		})
 
@@ -148,17 +148,17 @@ describe('ChatTemplate', () => {
 			const error = captureError(() =>
 				new ChatTemplate({ source: "{{ shout(raise_exception('first')) }}" }).render([]),
 			)
-			expect(isLearnError(error) && error.context?.message).toBe('first')
+			expect(isInferError(error) && error.context?.message).toBe('first')
 		})
 
 		it('refuses a conversation whose message lacks a string role or content, by index', () => {
 			const template = new ChatTemplate({ source: SMOLLM2_CHAT_TEMPLATE })
 			const given: unknown = [CHAT_TEMPLATE_MESSAGES[0], { id: 'm2', role: 'user' }]
 			const error = captureError(() => Reflect.apply(template.render, template, [given]))
-			expect(isLearnError(error) && error.code).toBe('ARGUMENT')
-			expect(isLearnError(error) && error.context?.index).toBe(1)
+			expect(isInferError(error) && error.code).toBe('ARGUMENT')
+			expect(isInferError(error) && error.context?.index).toBe(1)
 			const list = captureError(() => Reflect.apply(template.render, template, ['Hi']))
-			expect(isLearnError(list) && list.code).toBe('ARGUMENT')
+			expect(isInferError(list) && list.code).toBe('ARGUMENT')
 		})
 
 		it('refuses options outside boolean, tool, or document contracts with ARGUMENT', () => {
@@ -179,7 +179,7 @@ describe('ChatTemplate', () => {
 				const error = captureError(() =>
 					Reflect.apply(template.render, template, [CHAT_TEMPLATE_MESSAGES, badOptions]),
 				)
-				expect(isLearnError(error) && error.code).toBe('ARGUMENT')
+				expect(isInferError(error) && error.code).toBe('ARGUMENT')
 			}
 		})
 
@@ -265,7 +265,7 @@ describe('ChatTemplate', () => {
 			// raising `TemplateError('INVALID')` until `@orkestrel/template@0.0.19` aligns both.
 			const overflow = new ChatTemplate({ source: '{{ 1e400 }}' })
 			const error = captureError(() => overflow.render([]))
-			expect(isLearnError(error) && error.code).toBe('ARGUMENT')
+			expect(isInferError(error) && error.code).toBe('ARGUMENT')
 		})
 	})
 })

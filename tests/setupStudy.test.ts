@@ -48,7 +48,7 @@ import {
 	writeStudyGenerationStore,
 } from './setupStudy.js'
 
-describe('the study harness', () => {
+describe('setupStudy harness', () => {
 	it('writes the tiny chat base as the store blob its SHA-256 names, under a profile the driver admits', async () => {
 		const scratch = createScratch({ prefix: 'learn-setup-study-' })
 		try {

@@ -24,9 +24,9 @@
 			"@src/core": ["./src/core/index.ts"],
 			"@src/browser": ["./src/browser/index.ts"],
 			"@src/server": ["./src/server/index.ts"],
-			"@orkestrel/learn/browser": ["./src/browser/index.ts"],
-			"@orkestrel/learn/server": ["./src/server/index.ts"],
-			"@orkestrel/learn": ["./src/core/index.ts"]
+			"@orkestrel/infer/browser": ["./src/browser/index.ts"],
+			"@orkestrel/infer/server": ["./src/server/index.ts"],
+			"@orkestrel/infer": ["./src/core/index.ts"]
 		}
 	},
 	"exclude": ["node_modules", "dist", "tmp"]

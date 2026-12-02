@@ -85,7 +85,7 @@ import {
 	CONVOLUTION_TAPS,
 	countSequenceRows,
 	FRAME_SLICE_MS,
-	LearnError,
+	InferError,
 	PASS_GEMM_MIN,
 	PASS_GEMM_TILE,
 	PASS_SELECT_LIMIT,
@@ -206,7 +206,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const limits = readDeviceLimits(device.limits)
 		if (adapter !== undefined) {
 			if (!isFiniteNumber(adapter.scale)) {
-				throw new LearnError(
+				throw new InferError(
 					`A graphics forward adapter needs a finite scale; it received ${renderNumber(adapter.scale)}.`,
 					{ code: 'ARGUMENT', context: { scale: adapter.scale } },
 				)
@@ -224,7 +224,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			adapterLength !== undefined &&
 			(adapterLength > limits.buffer || adapterLength > limits.binding)
 		) {
-			throw new LearnError(
+			throw new InferError(
 				`A graphics forward adapter buffer of ${adapterLength} bytes passes the device's limits of ${limits.buffer} and ${limits.binding}.`,
 				{
 					code: 'DEVICE',
@@ -238,7 +238,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			sectionLayout !== undefined &&
 			(sectionLayout.length > limits.buffer || sectionLayout.length > limits.binding)
 		) {
-			throw new LearnError(
+			throw new InferError(
 				`A graphics forward section buffer of ${sectionLayout.length} bytes passes the device's limits of ${limits.buffer} and ${limits.binding}.`,
 				{
 					code: 'DEVICE',
@@ -430,7 +430,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const { activations, logits } = this.#layout
 		const totalRows = countSequenceRows(sequence)
 		if (totalRows <= past) {
-			throw new LearnError(
+			throw new InferError(
 				`The graphics forward runs at least one row after the ${past} its caches hold; the sequence holds ${totalRows}.`,
 				{ code: 'ARGUMENT', context: { past, rows: totalRows } },
 			)
@@ -453,7 +453,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		checkDestroyed(this.#destroyed, 'The forward')
 		const { sequence, past, limit, check } = command
 		if (!Number.isInteger(limit) || limit < 1 || limit > PASS_SELECT_LIMIT) {
-			throw new LearnError(
+			throw new InferError(
 				`The graphics forward selects from 1 to ${PASS_SELECT_LIMIT} candidates; it received ${renderNumber(limit)}.`,
 				{ code: 'ARGUMENT', context: { limit } },
 			)
@@ -462,7 +462,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const { activations, logits } = this.#layout
 		const totalRows = countSequenceRows(sequence)
 		if (totalRows <= past) {
-			throw new LearnError(
+			throw new InferError(
 				`The graphics forward runs at least one row after the ${past} its caches hold; the sequence holds ${totalRows}.`,
 				{ code: 'ARGUMENT', context: { past, rows: totalRows } },
 			)
@@ -557,7 +557,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const { activations, residual, normed, logits } = this.#layout
 		const totalRows = countSequenceRows(sequence)
 		if (totalRows <= past) {
-			throw new LearnError(
+			throw new InferError(
 				`The graphics forward prefills at least one row after ${past}; the sequence holds ${totalRows}.`,
 				{ code: 'ARGUMENT', context: { past, rows: totalRows } },
 			)
@@ -643,7 +643,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const savedDelta = hasDelta && mark > 0 ? await this.#readDeltaState(mark) : undefined
 		const roundStep = this.#planSequence(sequence, mark, totalRows, true).steps[0]
 		if (roundStep === undefined) {
-			throw new LearnError('A verify round requires at least one checked row.', {
+			throw new InferError('A verify round requires at least one checked row.', {
 				code: 'ARGUMENT',
 				context: { count },
 			})
@@ -926,7 +926,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	async shift(command: ShiftCommand): Promise<void> {
 		checkDestroyed(this.#destroyed, 'The forward')
 		if (this.#deltaCaches().length > 0) {
-			throw new LearnError(
+			throw new InferError(
 				"A graphics forward over delta blocks drops no cache row, since a delta block's state cannot return to an earlier row; run the cut sequence again from row 0.",
 				{ code: 'UNSUPPORTED' },
 			)
@@ -1009,7 +1009,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	async adapt(command: AdaptCommand): Promise<void> {
 		checkDestroyed(this.#destroyed, 'The graphics forward')
 		if (command.scale !== undefined && !isFiniteNumber(command.scale)) {
-			throw new LearnError(
+			throw new InferError(
 				`A graphics forward adapter needs a finite scale; it received ${renderNumber(command.scale)}.`,
 				{ code: 'ARGUMENT', context: { scale: command.scale } },
 			)
@@ -1027,7 +1027,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		}
 		const scale = command.scale ?? command.adapter.scale
 		if (!isFiniteNumber(scale)) {
-			throw new LearnError(
+			throw new InferError(
 				`A graphics forward adapter needs a finite scale; it received ${renderNumber(scale)}.`,
 				{ code: 'ARGUMENT', context: { scale } },
 			)
@@ -1049,7 +1049,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			this.#limits.alignment,
 		)
 		if (length > this.#limits.buffer || length > this.#limits.binding) {
-			throw new LearnError(
+			throw new InferError(
 				`A graphics forward adapter buffer of ${length} bytes passes the device's limits of ${this.#limits.buffer} and ${this.#limits.binding}.`,
 				{
 					code: 'DEVICE',
@@ -1072,7 +1072,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const error = invalid ?? exhausted
 		if (error !== null) {
 			buffer.destroy()
-			throw new LearnError(`The graphics device refused the adapter weights: ${error.message}`, {
+			throw new InferError(`The graphics device refused the adapter weights: ${error.message}`, {
 				code: 'DEVICE',
 				cause: error,
 			})
@@ -1111,7 +1111,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		}
 		const layout = computePassSectionLayout(command.patch, this.#limits.alignment)
 		if (layout.length > this.#limits.buffer || layout.length > this.#limits.binding) {
-			throw new LearnError(
+			throw new InferError(
 				`A graphics forward section buffer of ${layout.length} bytes passes the device's limits of ${this.#limits.buffer} and ${this.#limits.binding}.`,
 				{
 					code: 'DEVICE',
@@ -1134,7 +1134,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const error = invalid ?? exhausted
 		if (error !== null) {
 			buffer.destroy()
-			throw new LearnError(`The graphics device refused the section weights: ${error.message}`, {
+			throw new InferError(`The graphics device refused the section weights: ${error.message}`, {
 				code: 'DEVICE',
 				cause: error,
 			})
@@ -1195,7 +1195,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const accumBuf = this.#scoreAccumBuffer
 		const tokenBuf = this.#scoreTokenBuffer
 		if (accumBuf === undefined || tokenBuf === undefined) {
-			throw new LearnError('The graphics forward failed to allocate score scratch buffers.', {
+			throw new InferError('The graphics forward failed to allocate score scratch buffers.', {
 				code: 'DEVICE',
 			})
 		}
@@ -1393,7 +1393,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const total = spanRows.reduce((sum, count) => sum + count, 0)
 		if (total === 0) return { logits: [] }
 		if (total > limit) {
-			throw new LearnError(
+			throw new InferError(
 				`A coalesced batch iteration holds ${total} packed rows, exceeding the context limit of ${limit}.`,
 				{ code: 'ARGUMENT', context: { total, limit } },
 			)
@@ -1411,7 +1411,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			rowCursor += count
 			if (span === undefined || count === 0) continue
 			if (span.past + count > limit) {
-				throw new LearnError(
+				throw new InferError(
 					`A batch span reaches position ${span.past + count}, exceeding the context limit of ${limit}.`,
 					{ code: 'ARGUMENT', context: { past: span.past, count, limit } },
 				)
@@ -1422,7 +1422,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					const pos = span.past + step
 					const pageIndex = Math.floor(pos / pageBlock)
 					if (span.pages[pageIndex] === undefined) {
-						throw new LearnError(
+						throw new InferError(
 							`The batch span is missing physical KV page ${pageIndex} for position ${pos}.`,
 							{ code: 'ARGUMENT', context: { pageIndex, slot: pos } },
 						)
@@ -1435,7 +1435,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 						span.delta?.windows[dRank] === undefined ||
 						span.delta.matrices[dRank] === undefined
 					) {
-						throw new LearnError(
+						throw new InferError(
 							`The batch span is missing an exclusive DeltaState slot for delta block ${dRank}.`,
 							{ code: 'ARGUMENT', context: { deltaRank: dRank } },
 						)
@@ -1611,7 +1611,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				lost === undefined
 					? ''
 					: `; the device was lost with the reason '${lost.reason}': ${JSON.stringify(lost.message)}`
-			throw new LearnError(
+			throw new InferError(
 				`The graphics device refused the batch forward: ${error?.message ?? 'its readback could not be mapped'}${named}.`,
 				{
 					code: 'DEVICE',
@@ -2070,7 +2070,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	#acquireStaging(byteLength: number): GPUBuffer {
 		const needed = alignOffset(Math.max(byteLength, 16), 16)
 		if (needed > this.#limits.buffer) {
-			throw new LearnError(
+			throw new InferError(
 				`A graphics forward staging readback of ${needed} bytes passes the device's buffer limit of ${this.#limits.buffer}.`,
 				{ code: 'DEVICE', context: { bytes: needed, buffer: this.#limits.buffer } },
 			)
@@ -2204,7 +2204,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				entries: pass.bindings.map((binding, index) => {
 					const buffer = buffers[binding.buffer]
 					if (buffer === undefined) {
-						throw new LearnError(
+						throw new InferError(
 							`A ${pass.program} pass binds device buffer ${binding.buffer}; the forward holds ${buffers.length}.`,
 							{ code: 'ARGUMENT', context: { program: pass.program, buffer: binding.buffer } },
 						)
@@ -2359,7 +2359,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				lost === undefined
 					? ''
 					: `; the device was lost with the reason '${lost.reason}': ${JSON.stringify(lost.message)}`
-			throw new LearnError(
+			throw new InferError(
 				`The graphics device refused the forward: ${error?.message ?? 'its readback could not be mapped'}${named}.`,
 				{
 					code: 'DEVICE',
@@ -2537,7 +2537,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		}
 		const totalBytes = targetSlots * slotBytes
 		if (totalBytes > this.#limits.buffer || totalBytes > this.#limits.binding) {
-			throw new LearnError(
+			throw new InferError(
 				`A graphics forward batch slot buffer of ${totalBytes} bytes for ${targetSlots} slots passes the device's limits of ${this.#limits.buffer} and ${this.#limits.binding}.`,
 				{
 					code: 'DEVICE',
@@ -2570,7 +2570,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			return this.#batchReadoutBuffer
 		}
 		if (needed > this.#limits.buffer || needed > this.#limits.binding) {
-			throw new LearnError(
+			throw new InferError(
 				`A graphics forward batch readout buffer of ${needed} bytes passes the device's limits of ${this.#limits.buffer} and ${this.#limits.binding}.`,
 				{
 					code: 'DEVICE',

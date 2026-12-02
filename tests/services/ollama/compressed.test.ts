@@ -10,7 +10,7 @@ import {
 	computeTopK,
 	createBackbone,
 	createChatTemplate,
-	createLearnProvider,
+	createInferProvider,
 	createThreadExecutor,
 	MemorySource,
 	readGGUFHeader,
@@ -297,7 +297,7 @@ describe('a learn provider on Ollama’s SmolLM2-135M-Instruct q4_K_M file throu
 			}).render(SERVICE_MESSAGES, { addGenerationPrompt: true }),
 		)
 		expect([inner.digest, inner.strict, inner.limit]).toStrictEqual([model.digest, false, 128])
-		const run = createAgent(createLearnProvider({ backbone })).stream({
+		const run = createAgent(createInferProvider({ backbone })).stream({
 			prompt: { content: SERVICE_QUESTION },
 		})
 		const chunks: AgentChunk[] = []

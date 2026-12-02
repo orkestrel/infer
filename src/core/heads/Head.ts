@@ -1,6 +1,6 @@
 import type { Digest, HeadInterface, HeadOptions, HeadRecord, HeadWeights } from '../types.js'
 import { SHA256_PATTERN } from '../constants.js'
-import { LearnError } from '../errors.js'
+import { InferError } from '../errors.js'
 import { admitHeadRecord, checkHeadWeights, computeMasses } from '../helpers.js'
 
 /**
@@ -37,7 +37,7 @@ export class Head implements HeadInterface {
 	constructor(options: HeadOptions) {
 		const { digest, record, weights, strict } = options
 		if (!SHA256_PATTERN.test(digest)) {
-			throw new LearnError('A head digest is 64 lowercase hexadecimal characters.', {
+			throw new InferError('A head digest is 64 lowercase hexadecimal characters.', {
 				code: 'ARGUMENT',
 			})
 		}
@@ -76,7 +76,7 @@ export class Head implements HeadInterface {
 		const { matrix, bias, mean, scale } = this.#weights
 		const width = mean.length
 		if (feature.length !== width || !feature.every(Number.isFinite)) {
-			throw new LearnError(
+			throw new InferError(
 				`A head over ${width} features reads a finite feature of ${width} values; it received ${feature.length}.`,
 				{ code: 'ARGUMENT', context: { width, length: feature.length } },
 			)

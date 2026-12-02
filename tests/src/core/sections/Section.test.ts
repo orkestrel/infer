@@ -6,7 +6,7 @@ import {
 	isSectionFormat,
 	isSectionOptions,
 	isSectionTarget,
-	LearnError,
+	InferError,
 	MemorySource,
 	readSection,
 	Section,
@@ -85,10 +85,10 @@ describe('Section', () => {
 	it('refuses invalid section options with ARGUMENT and mismatched bindings with BINDING', () => {
 		const entry = buildSectionEntry(TINY_ARCHITECTURE, 'ffn_down', 0)
 		expect(() => checkSectionOptions({ digest: 'bad', family: 'llama', entries: [entry] })).toThrow(
-			LearnError,
+			InferError,
 		)
 		expect(() => checkSectionOptions({ digest: DIGEST, family: 'llama', entries: [] })).toThrow(
-			LearnError,
+			InferError,
 		)
 		const patch = new Section({
 			digest: DIGEST,
@@ -97,13 +97,13 @@ describe('Section', () => {
 			entries: [entry],
 		})
 		expect(() => checkSectionBinding(patch, TINY_ARCHITECTURE, BASE)).not.toThrow()
-		expect(() => checkSectionBinding(patch, TINY_ARCHITECTURE, 'e'.repeat(64))).toThrow(LearnError)
-		expect(() => checkSectionBinding(patch, TINY_HYBRID_ARCHITECTURE, BASE)).toThrow(LearnError)
+		expect(() => checkSectionBinding(patch, TINY_ARCHITECTURE, 'e'.repeat(64))).toThrow(InferError)
+		expect(() => checkSectionBinding(patch, TINY_HYBRID_ARCHITECTURE, BASE)).toThrow(InferError)
 		const wrongMixer = new Section({
 			digest: DIGEST,
 			family: 'qwen35',
 			entries: [buildSectionEntry(TINY_HYBRID_ARCHITECTURE, 'ssm_out', 3)],
 		})
-		expect(() => checkSectionBinding(wrongMixer, TINY_HYBRID_ARCHITECTURE)).toThrow(LearnError)
+		expect(() => checkSectionBinding(wrongMixer, TINY_HYBRID_ARCHITECTURE)).toThrow(InferError)
 	})
 })

@@ -5,7 +5,7 @@ import {
 	computeMemoryLayout,
 	computeProjection,
 	computeVisionLayout,
-	isLearnError,
+	isInferError,
 	Kernel,
 	SerialExecutor,
 } from '@src/core'
@@ -199,7 +199,7 @@ describe('SerialExecutor', () => {
 		]
 		await executor.destroy()
 		await options.executor.destroy()
-		expect(refusals.map((fault) => (isLearnError(fault) ? fault.code : fault))).toStrictEqual([
+		expect(refusals.map((fault) => (isInferError(fault) ? fault.code : fault))).toStrictEqual([
 			'ARGUMENT',
 			'ARGUMENT',
 			'ARGUMENT',

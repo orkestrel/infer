@@ -33,7 +33,7 @@ import {
 	isPrefillResult,
 	isRoundResult,
 	isScoreResult,
-	LearnError,
+	InferError,
 	renderNumber,
 	resolveThreadTimeout,
 } from '@src/core'
@@ -60,7 +60,7 @@ import { isForwardReply } from '../validators.js'
  * block plus one. When `check` throws on a `block` reply, the forward stores the request's id in the
  * shared stop slot, which the worker's own check reads at its next block, and the request rejects
  * with the error `check` threw once the worker's reply arrives: a request never settles ahead of its
- * forward. A fault the worker reports rejects the request with a `LearnError` of the fault's code,
+ * forward. A fault the worker reports rejects the request with a `InferError` of the fault's code,
  * message, and context. When the worker raises or exits, every request in flight rejects with the
  * `THREAD` code, and every later command rejects with that error until `destroy`. The forward trusts
  * its commands as the backbone admits them and sends them one at a time, as the backbone does.
@@ -85,7 +85,7 @@ export class ThreadForward implements Required<ForwardInterface> {
 	readonly #calls = new Map<number, ForwardCall>()
 	#count = 0
 	#digest: Digest | undefined
-	#failure: LearnError | undefined
+	#failure: InferError | undefined
 	#destroyed = false
 
 	/**
@@ -103,7 +103,7 @@ export class ThreadForward implements Required<ForwardInterface> {
 		worker.on('message', (message: unknown) => this.#receive(message))
 		worker.on('error', (error: Error) =>
 			this.#fail(
-				new LearnError(`The forward worker raised ${error.name}: ${error.message}`, {
+				new InferError(`The forward worker raised ${error.name}: ${error.message}`, {
 					code: 'THREAD',
 					context: { name: error.name, message: error.message },
 					cause: error,
@@ -112,7 +112,7 @@ export class ThreadForward implements Required<ForwardInterface> {
 		)
 		worker.on('exit', (code: number) =>
 			this.#fail(
-				new LearnError(`The forward worker exited with code ${code}.`, {
+				new InferError(`The forward worker exited with code ${code}.`, {
 					code: 'THREAD',
 					context: { exit: code },
 				}),
@@ -234,7 +234,7 @@ export class ThreadForward implements Required<ForwardInterface> {
 		checkDestroyed(this.#destroyed, 'The thread forward')
 		if (this.#failure !== undefined) throw this.#failure
 		if (command.scale !== undefined && !isFiniteNumber(command.scale)) {
-			throw new LearnError(
+			throw new InferError(
 				`A thread forward adapter needs a finite scale; it received ${renderNumber(command.scale)}.`,
 				{ code: 'ARGUMENT', context: { scale: command.scale } },
 			)
@@ -246,7 +246,7 @@ export class ThreadForward implements Required<ForwardInterface> {
 		}
 		const scale = command.scale ?? command.adapter.scale
 		if (!isFiniteNumber(scale)) {
-			throw new LearnError(
+			throw new InferError(
 				`A thread forward adapter needs a finite scale; it received ${renderNumber(scale)}.`,
 				{ code: 'ARGUMENT', context: { scale } },
 			)
@@ -336,7 +336,7 @@ export class ThreadForward implements Required<ForwardInterface> {
 			deadline.clear()
 			scope.abort()
 			await this.#worker.terminate()
-			const failure = new LearnError('The thread forward has been destroyed.', {
+			const failure = new InferError('The thread forward has been destroyed.', {
 				code: 'DESTROYED',
 			})
 			for (const call of this.#calls.values()) call.reply.reject(failure)
@@ -361,11 +361,11 @@ export class ThreadForward implements Required<ForwardInterface> {
 		if (call.stop.signal.aborted) throw call.stop.signal.reason
 		if (reply.outcome === 'fault') {
 			const { code, message, context } = reply.fault
-			throw new LearnError(message, { code, ...(context === undefined ? {} : { context }) })
+			throw new InferError(message, { code, ...(context === undefined ? {} : { context }) })
 		}
 		check()
 		if (guard(reply.value)) return reply.value
-		const failure = new LearnError(
+		const failure = new InferError(
 			`The forward worker answered a ${command} with a value of another shape.`,
 			{ code: 'THREAD', context: { command } },
 		)
@@ -392,7 +392,7 @@ export class ThreadForward implements Required<ForwardInterface> {
 			this.#worker.postMessage({ id, command, input })
 		} catch (cause) {
 			this.#calls.delete(id)
-			throw new LearnError(`The ${command} command cannot cross to the forward worker.`, {
+			throw new InferError(`The ${command} command cannot cross to the forward worker.`, {
 				code: 'ARGUMENT',
 				context: { command },
 				cause,
@@ -406,7 +406,7 @@ export class ThreadForward implements Required<ForwardInterface> {
 	#receive(message: unknown): void {
 		if (!isForwardReply(message)) {
 			this.#fail(
-				new LearnError('The forward worker posted a message outside its protocol.', {
+				new InferError('The forward worker posted a message outside its protocol.', {
 					code: 'THREAD',
 				}),
 			)
@@ -436,10 +436,10 @@ export class ThreadForward implements Required<ForwardInterface> {
 
 	// Rejects every request in flight with a worker's failure, which later commands then reject with,
 	// or with the DESTROYED code once the forward is destroyed.
-	#fail(error: LearnError): void {
+	#fail(error: InferError): void {
 		if (!this.#destroyed && this.#failure === undefined) this.#failure = error
 		const failure = this.#destroyed
-			? new LearnError('The thread forward has been destroyed.', { code: 'DESTROYED' })
+			? new InferError('The thread forward has been destroyed.', { code: 'DESTROYED' })
 			: error
 		for (const [id, call] of this.#calls) {
 			this.#calls.delete(id)

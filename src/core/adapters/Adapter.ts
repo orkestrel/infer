@@ -6,7 +6,7 @@ import type {
 	Digest,
 } from '../types.js'
 import { isFiniteNumber } from '@orkestrel/contract'
-import { LearnError } from '../errors.js'
+import { InferError } from '../errors.js'
 import { checkAdapterOptions, renderNumber } from '../helpers.js'
 
 /**
@@ -99,7 +99,7 @@ export class Adapter implements AdapterInterface {
 	 */
 	scaled(scale: number): AdapterInterface {
 		if (!isFiniteNumber(scale)) {
-			throw new LearnError(`An adapter needs a finite scale; it received ${renderNumber(scale)}.`, {
+			throw new InferError(`An adapter needs a finite scale; it received ${renderNumber(scale)}.`, {
 				code: 'ARGUMENT',
 				context: { scale },
 			})

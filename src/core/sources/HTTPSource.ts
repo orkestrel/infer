@@ -1,6 +1,6 @@
 import type { ByteSourceInterface, HTTPSourceOptions } from '../types.js'
 import { PIECE_LIMIT } from '../constants.js'
-import { LearnError } from '../errors.js'
+import { InferError } from '../errors.js'
 import {
 	buildRangeHeaders,
 	checkRead,
@@ -110,14 +110,14 @@ export class HTTPSource implements ByteSourceInterface {
 			range[2] !== this.#size
 		) {
 			await response.body?.cancel()
-			throw new LearnError(
+			throw new InferError(
 				`The server answered the range ${offset}-${last} of ${quoteFaultText(this.#url)} with ${renderRangeResponse(response)}; a read admits 206 with exactly bytes ${offset}-${last}/${this.#size}.`,
 				{ code: 'SOURCE', context: { offset, length, status: response.status } },
 			)
 		}
 		const bytes = await readResponseBytes(response, signal)
 		if (bytes.length !== length) {
-			throw new LearnError(
+			throw new InferError(
 				`The server sent ${bytes.length} bytes for the ${length}-byte range at ${offset} of ${quoteFaultText(this.#url)}.`,
 				{ code: 'SOURCE', context: { offset, length, received: bytes.length } },
 			)

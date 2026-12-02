@@ -555,7 +555,7 @@ describe('BatchScheduler', () => {
 	})
 })
 
-describe('batchScheduler matrix', () => {
+describe('BatchScheduler matrix', () => {
 	it(
 		'passes parseMatrix, scanMatrix, scanMatrixTransitions, scanMatrixUnlisted, scanMatrixSpoken, scanMatrixCases, scanMatrixIdle, and scanMatrixSilent with zero findings',
 		{ timeout: 15_000 },

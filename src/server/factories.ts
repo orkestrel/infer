@@ -22,7 +22,7 @@ import {
 	checkSourcePiece,
 	checkThreadReply,
 	createThreadDeadline,
-	LearnError,
+	InferError,
 	PIECE_LIMIT,
 	quoteFaultText,
 	raceThreadStart,
@@ -74,7 +74,7 @@ export async function createFileSource(
 	})
 	checkSignal(signal, 'The read')
 	if (!stats.isFile()) {
-		throw new LearnError(`The path ${quoteFaultText(String(path))} names no regular file.`, {
+		throw new InferError(`The path ${quoteFaultText(String(path))} names no regular file.`, {
 			code: 'SOURCE',
 			context: { path: String(path) },
 		})
@@ -102,7 +102,7 @@ export function createNodeThreadHost(options?: ThreadHostOptions): ThreadHostInt
  * `serveRange`.
  *
  * @remarks
- * Throws a `LearnError` with the `ARGUMENT` code when `options.piece` is not an integer from 1 to
+ * Throws a `InferError` with the `ARGUMENT` code when `options.piece` is not an integer from 1 to
  * `PIECE_LIMIT`. The handler copies `options.headers` at creation, and it serves any route of an
  * `@orkestrel/router` dispatcher.
  *
@@ -131,7 +131,7 @@ export function createRangeHandler(
  *
  * @remarks
  * The worker evaluates `FORWARD_BOOTSTRAP`, which imports the module at `input.address`, by default
- * the built `@orkestrel/learn/server` entry this factory runs from, and calls its
+ * the built `@orkestrel/infer/server` entry this factory runs from, and calls its
  * `createForwardWorker` on the worker's parent port. The setup it posts carries the context, the
  * weights, `input.host`, and a fresh one-slot stop buffer. The worker then starts a thread executor
  * of its own over a `NodeThreadHost` of `input.host`, so the backbone's own executor needs no more
@@ -165,14 +165,14 @@ export async function createThreadForward(
 ): Promise<ForwardInterface> {
 	const { context, weights, adapter, patch, host = {}, address = import.meta.url } = input
 	if (!(context.memory.buffer instanceof SharedArrayBuffer)) {
-		throw new LearnError(
+		throw new InferError(
 			'A thread forward runs over a shared memory, and the context memory is not shared; load the backbone on a thread executor, such as createThreadExecutor(createNodeThreadHost({ size: 1 })).',
 			{ code: 'ARGUMENT' },
 		)
 	}
 	if (adapter !== undefined) {
 		if (!isFiniteNumber(adapter.scale)) {
-			throw new LearnError(
+			throw new InferError(
 				`A thread forward adapter needs a finite scale; it received ${renderNumber(adapter.scale)}.`,
 				{ code: 'ARGUMENT', context: { scale: adapter.scale } },
 			)
@@ -203,7 +203,7 @@ export async function createThreadForward(
 			const [reply]: readonly unknown[] = await Promise.race([
 				once(worker, 'message', { signal: scope }),
 				once(worker, 'exit', { signal: scope }).then((codes: readonly unknown[]) => {
-					throw new LearnError(
+					throw new InferError(
 						`The forward worker exited with code ${String(codes[0])} before it reported ready.`,
 						{ code: 'THREAD', context: { exit: codes[0] } },
 					)
@@ -266,7 +266,7 @@ export async function createThreadBackward(
 ): Promise<BackwardInterface> {
 	const { context, weights, base, host = {}, address = import.meta.url } = input
 	if (!(context.memory.buffer instanceof SharedArrayBuffer)) {
-		throw new LearnError(
+		throw new InferError(
 			'A thread backward runs over a shared memory, and the context memory is not shared.',
 			{ code: 'ARGUMENT' },
 		)
@@ -291,7 +291,7 @@ export async function createThreadBackward(
 			const [reply]: readonly unknown[] = await Promise.race([
 				once(worker, 'message', { signal: scope }),
 				once(worker, 'exit', { signal: scope }).then((codes: readonly unknown[]) => {
-					throw new LearnError(
+					throw new InferError(
 						`The backward worker exited with code ${String(codes[0])} before it reported ready.`,
 						{ code: 'THREAD', context: { exit: codes[0] } },
 					)

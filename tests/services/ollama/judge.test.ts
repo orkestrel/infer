@@ -8,7 +8,7 @@ import {
 	buildHeadGGUF,
 	createBackbone,
 	createHead,
-	createLearnJudge,
+	createInferJudge,
 	createThreadExecutor,
 	importBase,
 	MemorySource,
@@ -45,7 +45,7 @@ describe('the learn judge on SmolLM2-135M with seeded P2-shaped heads over 15 No
 			18,
 			'd'.repeat(64),
 		)
-		held.judge = createLearnJudge({
+		held.judge = createInferJudge({
 			backbone,
 			heads: await Promise.all(
 				fixtures.map(async (fixture) =>
@@ -166,7 +166,7 @@ describe('the learn judge on Qwen3.5-0.8B q8_0 with a seeded binary head over 15
 					depth,
 					'd'.repeat(64),
 				)
-				const judge = createLearnJudge({
+				const judge = createInferJudge({
 					backbone,
 					heads: [
 						await createHead(

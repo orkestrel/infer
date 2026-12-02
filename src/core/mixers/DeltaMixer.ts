@@ -14,7 +14,7 @@ import type {
 	WeightLayout,
 } from '../types.js'
 import { CONVOLUTION_TAPS } from '../constants.js'
-import { LearnError } from '../errors.js'
+import { InferError } from '../errors.js'
 import {
 	applyLayerAdapters,
 	applySectionMatrix,
@@ -79,7 +79,7 @@ export class DeltaMixer implements MixerInterface {
 		const { context, executor, weights } = options
 		const { delta } = context.architecture
 		if (delta === undefined) {
-			throw new LearnError('The architecture has no delta blocks for a delta mixer to run.', {
+			throw new InferError('The architecture has no delta blocks for a delta mixer to run.', {
 				code: 'ARGUMENT',
 			})
 		}
@@ -504,7 +504,7 @@ export class DeltaMixer implements MixerInterface {
 		const { rows, length } = this.#round
 		const bytes = this.#context.memory.buffer.byteLength
 		if (!Number.isInteger(count) || count < 0 || count > rows || bytes < length) {
-			throw new LearnError(
+			throw new InferError(
 				`A delta block keeps 0 to ${rows} rows in a round region ending at byte ${length}; it was asked for ${count} in a memory of ${bytes} bytes.`,
 				{ code: 'ARGUMENT', context: { count, rows, bytes, length } },
 			)
@@ -516,7 +516,7 @@ export class DeltaMixer implements MixerInterface {
 		const block = this.#weights.blocks[layer]
 		const cache = this.#layout.blocks[layer]
 		if (block?.mixer !== 'delta' || cache?.mixer !== 'delta') {
-			throw new LearnError(`Block ${layer} is no delta block of the weights.`, {
+			throw new InferError(`Block ${layer} is no delta block of the weights.`, {
 				code: 'ARGUMENT',
 				context: { layer },
 			})

@@ -1,6 +1,6 @@
 import type { ChildProcess } from 'node:child_process'
 import type { JSONValue, RandomFunction, Result } from '@orkestrel/contract'
-import type { GGUFHeader, TokenizerInterface } from '@orkestrel/learn'
+import type { GGUFHeader, TokenizerInterface } from '@orkestrel/infer'
 import type { StudyEvidence, StudyManifest, StudyProfile, StudyRubric } from '@orkestrel/study'
 import type {
 	StudyAdjudication,

@@ -1,4 +1,4 @@
-import { Adapter, LearnError } from '@src/core'
+import { Adapter, InferError } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { buildAdapterPair, TINY_ARCHITECTURE } from '../../../setup.js'
 
@@ -58,12 +58,12 @@ describe('Adapter', () => {
 		const pair = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q')
 		expect(
 			() => new Adapter({ digest: 'short', family: 'llama', alpha: 4, pairs: [pair] }),
-		).toThrow(LearnError)
+		).toThrow(InferError)
 		expect(() => new Adapter({ digest: DIGEST, family: 'llama', alpha: 0, pairs: [pair] })).toThrow(
-			LearnError,
+			InferError,
 		)
 		expect(() => new Adapter({ digest: DIGEST, family: 'llama', alpha: 4, pairs: [] })).toThrow(
-			LearnError,
+			InferError,
 		)
 		expect(
 			() =>
@@ -74,17 +74,17 @@ describe('Adapter', () => {
 					scale: Number.POSITIVE_INFINITY,
 					pairs: [pair],
 				}),
-		).toThrow(LearnError)
+		).toThrow(InferError)
 		expect(
 			() => new Adapter({ digest: DIGEST, family: 'llama', alpha: 4, pairs: [pair, pair] }),
-		).toThrow(LearnError)
+		).toThrow(InferError)
 	})
 
 	it('refuses non-finite scale values passed to scaled with ARGUMENT', () => {
 		const pair = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q')
 		const adapter = new Adapter({ digest: DIGEST, family: 'llama', alpha: 4, pairs: [pair] })
-		expect(() => adapter.scaled(Number.NaN)).toThrow(LearnError)
-		expect(() => adapter.scaled(Number.POSITIVE_INFINITY)).toThrow(LearnError)
-		expect(() => adapter.scaled(Number.NEGATIVE_INFINITY)).toThrow(LearnError)
+		expect(() => adapter.scaled(Number.NaN)).toThrow(InferError)
+		expect(() => adapter.scaled(Number.POSITIVE_INFINITY)).toThrow(InferError)
+		expect(() => adapter.scaled(Number.NEGATIVE_INFINITY)).toThrow(InferError)
 	})
 })
