@@ -145,6 +145,12 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
   or `>= 10%` peak-memory gain; `math-physics-frontiers.md` `P6`): replace 64 sequential rank-1 steps
   with `(I + L) T = I` triangular solves and chunk `GEMM`s (`~2.5 MiB` vs `65.0 MiB (68.16 MB)` scratch), using
   pairwise difference decays `exp(Lambda_t - Lambda_s)` exclusively.
+  **Step 6a rehearsal ruled GO (2026-12-02, `studies/generators/rehearseWY.ts` (`tmp/units/u4-wy-rehearsal.json`, 2026-12-02, `H = 16`, `D = 128`, `C = 64`, 15 runs, one block, forward + backward)):** WebGPU `15.6 ms` sequential vs `3.2 ms` Compact `WY`
+  median (`79.5%` faster, gate `>= 15%`); CPU `390.5525 ms` vs `117.4783 ms` (`69.9%` faster); scratch
+  `65.5625 MiB (68.747264 MB)` vs `3.265625 MiB (3.424256 MB)`, `5.92%` of the `1,051.8 MiB` step peak
+  (memory gate `>= 10%` missed, so GO rests on step time). Parity max scaled error `1.5e-7` normal and `1.0e-7`
+  stiff on CPU, `9.8e-7` and `4.9e-7` on WebGPU; the naive `exp(Lambda_t) / exp(Lambda_s)` quotient returns
+  `79,872` non-finite outputs at `Lambda = -256`. Step 8 keeps this item.
 - **35.** **Per-block `U_32` Rademacher–Walsh–Hadamard `'Q4_0'` paged KV cache** (Track B, triggered
   only when a long-context workload exceeds the `Q8_0` KV arena budget and real-model RoPE keys clear
   `cos >= 0.995` over unrotated `'Q4_0'`, `3 to 4 h`; `math-physics-frontiers.md` `P1b`): head-wide
