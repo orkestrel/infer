@@ -89,6 +89,27 @@ export const PASS_PROGRAMS = Object.freeze([
 ] as const)
 
 /**
+ * Lists the metrics a backbone and a batch scheduler report to a `metric` listener.
+ *
+ * @remarks
+ * `InferMetricName` names each member. A `first`, `decode`, `draft`, `restore`, `gap`, or `stall` value is a duration in milliseconds; a `prefill` value is rows per second.
+ *
+ * @example
+ * ```ts
+ * INFER_METRICS.includes('first') // true
+ * ```
+ */
+export const INFER_METRICS = Object.freeze([
+	'first',
+	'prefill',
+	'decode',
+	'draft',
+	'restore',
+	'gap',
+	'stall',
+] as const)
+
+/**
  * Lists the reasons the device chooser refuses a graphics run, in the order it reports them.
  *
  * @remarks

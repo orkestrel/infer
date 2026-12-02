@@ -1,4 +1,10 @@
-import type { BackboneInterface, GenerationResult, ImageEmbedding, SequenceEntry } from '@src/core'
+import type {
+	BackboneInterface,
+	GenerationResult,
+	ImageEmbedding,
+	InferMetricName,
+	SequenceEntry,
+} from '@src/core'
 import { captureError, createRecorder, requireValue } from '@orkestrel/test'
 import {
 	Adapter,
@@ -1545,6 +1551,102 @@ describe('Backbone', () => {
 				await collectHeardGeneration(backbone.generate(prompt, { drafter, limit: 9 }), heard),
 			).toStrictEqual(tokens.map((token, index) => [token, tokens.length + index + 1]))
 			expect(heard.calls).toStrictEqual([...tokens, ...tokens].map((token) => [token]))
+		})
+
+		it('reports the first, prefill, decode, draft, and restore metrics over a drafted generation that rejects every proposal', async () => {
+			const heard = createRecorder<[name: InferMetricName, value: number]>()
+			const alone = await createBackbone(new MemorySource(HYBRID), {
+				executor: new SerialExecutor(),
+				strict: true,
+				limit: TINY_HYBRID_LIMIT,
+			})
+			onTestFinished(() => alone.destroy())
+			const backbone = await createBackbone(new MemorySource(HYBRID), {
+				executor: new SerialExecutor(),
+				strict: true,
+				limit: TINY_HYBRID_LIMIT,
+				on: { metric: heard.handler },
+			})
+			onTestFinished(() => backbone.destroy())
+			const [tokens] = await collectDrafterGeneration(alone.generate(prompt, { limit: 9 }))
+			const { drafter } = createScriptedDrafter(backbone.digest, 2, [
+				...prompt,
+				...tokens.map((token) => (token + 1) % 264),
+			])
+			const [drafted, ended] = await collectDrafterGeneration(
+				backbone.generate(prompt, { drafter, limit: 9 }),
+			)
+			expect(drafted).toStrictEqual(tokens)
+			expect(ended.drafter?.accepted).toBe(0)
+			expect(Array.from(new Set(heard.calls.map(([name]) => name))).toSorted()).toStrictEqual([
+				'decode',
+				'draft',
+				'first',
+				'prefill',
+				'restore',
+			])
+			for (const [, value] of heard.calls) {
+				expect(Number.isFinite(value)).toBe(true)
+				expect(value).toBeGreaterThanOrEqual(0)
+			}
+			expect(heard.calls.filter(([name]) => name === 'first')).toHaveLength(1)
+			expect(heard.calls.filter(([name]) => name === 'first' || name === 'decode')).toHaveLength(
+				tokens.length,
+			)
+		})
+
+		it('reports the first and decode metrics of a generation without a drafter, one per yielded token', async () => {
+			const heard = createRecorder<[name: InferMetricName, value: number]>()
+			const backbone = await createBackbone(new MemorySource(HYBRID), {
+				executor: new SerialExecutor(),
+				strict: true,
+				limit: TINY_HYBRID_LIMIT,
+				on: { metric: heard.handler },
+			})
+			onTestFinished(() => backbone.destroy())
+			const [tokens] = await collectDrafterGeneration(backbone.generate(prompt, { limit: 5 }))
+			const names = heard.calls.map(([name]) => name)
+			expect(names.filter((name) => name === 'first' || name === 'decode')).toHaveLength(
+				tokens.length,
+			)
+			expect(names.filter((name) => name === 'first')).toHaveLength(1)
+			expect(names).toContain('prefill')
+			expect(names).not.toContain('draft')
+		})
+
+		it('keeps the tokens and the final logits bit for bit with a metric listener attached, without and with a drafter, in the strict mode', async () => {
+			const heard = createRecorder<[name: InferMetricName, value: number]>()
+			const plain = await createBackbone(new MemorySource(HYBRID), {
+				executor: new SerialExecutor(),
+				strict: true,
+				limit: TINY_HYBRID_LIMIT,
+			})
+			onTestFinished(() => plain.destroy())
+			const metered = await createBackbone(new MemorySource(HYBRID), {
+				executor: new SerialExecutor(),
+				strict: true,
+				limit: TINY_HYBRID_LIMIT,
+				on: { metric: heard.handler },
+			})
+			onTestFinished(() => metered.destroy())
+			const [tokens] = await collectDrafterGeneration(plain.generate(prompt, { limit: 9 }))
+			const script = [
+				...prompt,
+				...tokens.map((token, index) => (index % 3 === 2 ? (token + 1) % 264 : token)),
+			]
+			for (const drafting of [false, true]) {
+				const runs: Array<readonly [readonly number[], GenerationResult, string]> = []
+				for (const backbone of [plain, metered]) {
+					const { drafter } = createScriptedDrafter(backbone.digest, 2, script)
+					const [yielded, result] = await collectDrafterGeneration(
+						backbone.generate(prompt, drafting ? { drafter, limit: 9 } : { limit: 9 }),
+					)
+					const logits = await backbone.predict([...prompt, ...yielded])
+					runs.push([yielded, result, await digestBytes(new Uint8Array(logits.slice().buffer))])
+				}
+				expect(runs[1]).toStrictEqual(runs[0])
+			}
+			expect(heard.count).toBeGreaterThan(0)
 		})
 
 		it('isolates a throwing token listener through the error handler: the generation yields every token', async () => {

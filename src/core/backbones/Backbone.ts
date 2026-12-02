@@ -504,6 +504,10 @@ export class Backbone implements BackboneInterface {
 		const { sampler, drafter, slot, shift } = options
 		const sequence = Array.from(prompt)
 		checkGeneration(sequence, options, architecture, limit)
+		// Holds the generation's start, its last token's time, and its token count; a local, since
+		// concurrent generations interleave.
+		const clock =
+			this.#emitter.count('metric') > 0 ? Float64Array.of(performance.now(), 0, 0) : undefined
 		if (slot !== undefined && typeof slot !== 'string') {
 			throw new InferError(
 				`A generation's slot is the key of its conversation, a string; it is of type ${typeof slot}.`,
@@ -542,7 +546,7 @@ export class Backbone implements BackboneInterface {
 		}
 		if (drafter !== undefined && tokens.length === sequence.length) {
 			const end = Math.min(room, sequence.length + (options.limit ?? limit))
-			return yield* this.#accept(tokens, drafter, sampler, end, signal, slot)
+			return yield* this.#accept(tokens, drafter, sampler, end, signal, slot, clock)
 		}
 		// The sampler's history: the prompt's token ids and every token drawn, which a shift keeps.
 		const history = Array.from(tokens)
@@ -585,6 +589,7 @@ export class Backbone implements BackboneInterface {
 			sequence.push(token)
 			history.push(token)
 			this.#emitter.emit('token', token)
+			if (clock !== undefined) this.#mark(clock)
 			yield token
 			this.#check(signal, 'The generation')
 		}
@@ -650,6 +655,7 @@ export class Backbone implements BackboneInterface {
 		end: number,
 		signal: AbortSignal | undefined,
 		key: string | undefined,
+		clock: Float64Array | undefined,
 	): AsyncGenerator<number, GenerationResult> {
 		const { limit } = this.#context
 		const steps: DrafterResult[] = []
@@ -666,18 +672,23 @@ export class Backbone implements BackboneInterface {
 			opening.states.slice(-1),
 			end,
 			signal,
+			clock,
 		)
 		if (reason !== undefined) return { reason, drafter: sumDrafterResults(steps) }
 		while (sequence.length < end) {
 			const room = Math.min(drafter.count, end - sequence.length - 1)
 			const fits = room > 0 && sequence.length + drafter.count - 1 <= limit
+			const begun = clock !== undefined && fits ? performance.now() : 0
 			const proposals = fits ? (await drafter.propose(sequence, states, signal)).slice(0, room) : []
+			if (clock !== undefined && fits) {
+				this.#emitter.emit('metric', 'draft', performance.now() - begun)
+			}
 			const [samples, rows] = await this.#step(sequence, proposals, sampler, signal, key)
 			steps.push({
 				accepted: samples.filter((token, index) => token === proposals[index]).length,
 				generated: proposals.length,
 			})
-			const settled = yield* this.#settle(sequence, states, samples, rows, end, signal)
+			const settled = yield* this.#settle(sequence, states, samples, rows, end, signal, clock)
 			if (settled !== undefined) return { reason: settled, drafter: sumDrafterResults(steps) }
 		}
 		return { reason: end === limit ? 'context' : 'limit', drafter: sumDrafterResults(steps) }
@@ -746,17 +757,30 @@ export class Backbone implements BackboneInterface {
 		rows: readonly Float32Array[],
 		end: number,
 		signal: AbortSignal | undefined,
+		clock: Float64Array | undefined,
 	): AsyncGenerator<number, GenerationReason | undefined> {
 		for (const [index, token] of samples.entries()) {
 			if (this.#tokenizer.ends.includes(token)) return 'end'
 			sequence.push(token)
 			states.push(rows[index] ?? new Float32Array())
 			this.#emitter.emit('token', token)
+			if (clock !== undefined) this.#mark(clock)
 			yield token
 			this.#check(signal, 'The generation')
 			if (sequence.length >= end) return end === this.#context.limit ? 'context' : 'limit'
 		}
 		return undefined
+	}
+
+	// Reports a yielded token's time to a `metric` listener: `first` since the generation began for its
+	// first token, `decode` since the token before for every later one, and moves the clock on.
+	#mark(clock: Float64Array): void {
+		const now = performance.now()
+		const count = clock[2] ?? 0
+		const since = (count === 0 ? clock[0] : clock[1]) ?? now
+		this.#emitter.emit('metric', count === 0 ? 'first' : 'decode', now - since)
+		clock[1] = now
+		clock[2] = count + 1
 	}
 
 	// Refuses a sequence the forward cannot run, and returns the caller's sequence as a copy.
@@ -942,12 +966,15 @@ export class Backbone implements BackboneInterface {
 				code: 'UNSUPPORTED',
 			})
 		}
+		const metered = this.#emitter.count('metric') > 0
+		const begun = metered ? performance.now() : 0
 		const result = await this.#forward.select({
 			sequence,
 			past,
 			limit,
 			check: () => this.#check(signal),
 		})
+		if (metered) this.#rate(countSequenceRows(sequence) - past, begun)
 		this.#cached = sequence
 		return result
 	}
@@ -963,11 +990,14 @@ export class Backbone implements BackboneInterface {
 		await this.#follow(prior, signal)
 		await this.#select(key)
 		const past = await this.#rewind(sequence, 1)
+		const metered = this.#emitter.count('metric') > 0
+		const begun = metered ? performance.now() : 0
 		const logits = await this.#forward.predict({
 			sequence,
 			past,
 			check: () => this.#check(signal),
 		})
+		if (metered) this.#rate(countSequenceRows(sequence) - past, begun)
 		this.#cached = sequence
 		return logits
 	}
@@ -1008,12 +1038,15 @@ export class Backbone implements BackboneInterface {
 		await this.#select(key)
 		this.#state = undefined
 		this.#cached = []
+		const metered = this.#emitter.count('metric') > 0
+		const begun = metered ? performance.now() : 0
 		const opening =
 			(await this.#forward.prefill?.({
 				sequence,
 				past: 0,
 				check: () => this.#check(signal),
 			})) ?? this.#refuse()
+		if (metered) this.#rate(countSequenceRows(sequence), begun)
 		this.#cached = sequence
 		return opening
 	}
@@ -1103,7 +1136,17 @@ export class Backbone implements BackboneInterface {
 		if (shared === cached.length && cached.length <= bound) return countSequenceRows(cached)
 		const kept = countSequenceRows(sequence.slice(0, Math.min(shared, bound)))
 		if (state === undefined || kept < state.past || this.#forward.restore === undefined) return 0
+		const metered = this.#emitter.count('metric') > 0
+		const begun = metered ? performance.now() : 0
 		await this.#forward.restore({ state, count: kept - state.past })
+		if (metered) this.#emitter.emit('metric', 'restore', performance.now() - begun)
 		return kept
+	}
+
+	// Reports a forward's prompt rate to a `metric` listener as `prefill`, in rows per second, when it
+	// ran more than one row over a measurable time.
+	#rate(rows: number, begun: number): void {
+		const elapsed = performance.now() - begun
+		if (rows > 1 && elapsed > 0) this.#emitter.emit('metric', 'prefill', (rows * 1000) / elapsed)
 	}
 }

@@ -858,6 +858,8 @@ export class BatchScheduler implements BatchSchedulerInterface {
 	// updates prefix cache, draws tokens, and frees completed/aborted slots immediately.
 	async #runStep(signal: AbortSignal | undefined, explicit: boolean): Promise<number> {
 		this.#check(signal, 'The batch step')
+		const metered = this.#emitter.count('metric') > 0
+		const begun = metered ? performance.now() : 0
 		this.#purgeAborted()
 		this.#admitWaiting()
 		const budget = Math.min(this.#chunk, this.#limit)
@@ -1023,6 +1025,9 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			})
 		}
 		this.#purgeAborted()
+		if (metered && decodeRows > 0) {
+			this.#emitter.emit('metric', prefillRows > 0 ? 'stall' : 'gap', performance.now() - begun)
+		}
 		this.#emitter.emit('step', usedRows, this.#active.size)
 		this.#notifyDrained()
 		return usedRows

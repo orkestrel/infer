@@ -19,6 +19,7 @@ import type {
 	GGUF_ENCODINGS,
 	GGUF_FORMATS,
 	INFER_ERROR_CODES,
+	INFER_METRICS,
 	PASS_PROGRAMS,
 	SAFETENSORS_FORMATS,
 	SECTION_FORMATS,
@@ -3376,8 +3377,9 @@ export type ForwardFunction = (
  * @remarks
  * `load` reports the bytes of the base file read so far and the file's size: its `bytes` never
  * decrease, and it reports `bytes` equal to `size` exactly once, last. `token` reports each token a
- * generation yields, once per token, before the generator yields it. A throwing listener never
- * stops the work; its error reaches the `error` handler.
+ * generation yields, once per token, before the generator yields it. `metric` reports one named
+ * measure of a generation; with no `metric` listener attached, a generation reads no clock. A
+ * throwing listener never stops the work; its error reaches the `error` handler.
  *
  * @example
  * ```ts
@@ -3387,7 +3389,18 @@ export type ForwardFunction = (
 export type BackboneEventMap = {
 	readonly load: readonly [bytes: number, size: number]
 	readonly token: readonly [token: number]
+	readonly metric: readonly [name: InferMetricName, value: number]
 }
+
+/**
+ * Names a metric a backbone or a batch scheduler reports to a `metric` listener, one of the `INFER_METRICS` members.
+ *
+ * @example
+ * ```ts
+ * const name: InferMetricName = 'decode'
+ * ```
+ */
+export type InferMetricName = (typeof INFER_METRICS)[number]
 
 /**
  * Names a program a graphics forward's compute pass runs, one of the `PASS_PROGRAMS` members.
@@ -5891,6 +5904,11 @@ export interface BatchStats {
 /**
  * Names the events a continuous batch scheduler emits, each to its listener's arguments.
  *
+ * @remarks
+ * `metric` reports the duration of a step that ran decode rows: `gap` for a decode-only step and
+ * `stall` for a step that also ran prefill rows. With no `metric` listener attached, a step reads
+ * no clock.
+ *
  * @example
  * ```ts
  * const on: EmitterHooks<BatchEventMap> = { step: (rows, active) => void [rows, active] }
@@ -5901,6 +5919,7 @@ export type BatchEventMap = {
 	readonly token: readonly [slot: number, token: number]
 	readonly adapt: readonly [epoch: number, digest: Digest | undefined]
 	readonly evict: readonly [prefixes: number]
+	readonly metric: readonly [name: InferMetricName, value: number]
 }
 
 /**

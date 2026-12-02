@@ -1,4 +1,4 @@
-import type { AdapterTarget, BatchPage, CacheFormat } from '@src/core'
+import type { AdapterTarget, BatchPage, CacheFormat, InferMetricName } from '@src/core'
 import {
 	captureError,
 	createHostileValues,
@@ -28,6 +28,7 @@ import {
 	createAdapter,
 	createBatchScheduler,
 	createKernelForward,
+	INFER_METRICS,
 	isBatchPage,
 	isBatchStats,
 	isCacheFormat,
@@ -139,6 +140,53 @@ describe('BatchScheduler', () => {
 			expect(fx.scheduler.stats().active).toBe(0)
 		},
 	)
+
+	it('reports the gap metric on decode-only steps and the stall metric on steps that mix prefill and decode, with the same tokens as without a listener', async () => {
+		const fx = await createBatchSchedulerFixture(LLAMA_BASE, {
+			limit: 32,
+			slots: 8,
+			block: 4,
+			chunk: 4,
+			cache: 'F32',
+			prefixes: 4,
+		})
+		onTestFinished(() => fx.destroy())
+		const plain = await createBatchSchedulerFixture(LLAMA_BASE, {
+			limit: 32,
+			slots: 8,
+			block: 4,
+			chunk: 4,
+			cache: 'F32',
+			prefixes: 4,
+		})
+		onTestFinished(() => plain.destroy())
+		const heard = createRecorder<[name: InferMetricName, value: number]>()
+		fx.scheduler.emitter.on('metric', heard.handler)
+		const generations = await Promise.all(
+			MIXED_PROMPTS.map((prompt) => collectGeneration(fx.scheduler.generate(prompt, { limit: 4 }))),
+		)
+		const expected = await Promise.all(
+			MIXED_PROMPTS.map((prompt) =>
+				collectGeneration(plain.scheduler.generate(prompt, { limit: 4 })),
+			),
+		)
+		expect(generations).toStrictEqual(expected)
+		const names = new Set(heard.calls.map(([name]) => name))
+		expect(Array.from(names).toSorted()).toStrictEqual(['gap', 'stall'])
+		for (const [, value] of heard.calls) {
+			expect(Number.isFinite(value)).toBe(true)
+			expect(value).toBeGreaterThanOrEqual(0)
+		}
+		// The backbone reports every other member; see the Backbone suite.
+		const backboneNames: readonly InferMetricName[] = [
+			'first',
+			'prefill',
+			'decode',
+			'draft',
+			'restore',
+		]
+		expect(new Set([...backboneNames, ...names])).toStrictEqual(new Set(INFER_METRICS))
+	})
 
 	it('reduces attention KV bytes under F16 and Q8_0 and preserves >= 98% top-1 token agreement against isolated F32', async () => {
 		// Verify exact page-byte accounting for real model span=64 and tiny architectures.

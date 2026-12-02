@@ -124,6 +124,7 @@ describe('src core entry', () => {
 				'Kernel',
 				'INFER_ERROR_BRAND',
 				'INFER_ERROR_CODES',
+				'INFER_METRICS',
 				'LLAMA_BLOCK_TENSORS',
 				'LLAMA_CONTEXT',
 				'LLAMA_TENSORS',
