@@ -7,7 +7,7 @@ decisions and text generation for the Llama family and for Qwen3.5, from compres
 GGUF files, at full strength on a server and in a browser, each on its own and the two together.
 `@orkestrel/train`'s `ROADMAP.md` carries the training half. Every item holds `.orkestrel/infer/tenets.md`.
 
-Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-closed`), Step 3 (`f85c7438`, `VERDICT: PASS`), Step 4 (`485abdae`, `VERDICT: PASS`; closing items 6, 9, 11, 20a, 22, and the forward/diagnostic portions of item 23 alongside `@orkestrel/train` items 2, 3, 4, 5, 8, 11a, 12, and 14), and Step 5 (`60bd63db`, `@orkestrel/infer@0.0.1` and `@orkestrel/train@0.0.1` live on npm) are closed. Closed items leave this file without reusing their numbers. Steps **6a–10** cover `0.0.2+`.
+Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-closed`), Step 3 (`f85c7438`, `VERDICT: PASS`), Step 4 (`485abdae`, `VERDICT: PASS`; closing items 6, 9, 11, 20a, 22, and the forward/diagnostic portions of item 23 alongside `@orkestrel/train` items 2, 3, 4, 5, 8, 11a, 12, and 14), Step 5 (`60bd63db`, `@orkestrel/infer@0.0.1` and `@orkestrel/train@0.0.1` live on npm), and Step 6a (`b66c262`, tag `v0.0.2`, `VERDICT: PASS WITH NOTES`; closing items 17 and 30 alongside `@orkestrel/train` item 21 part 1 and `@orkestrel/test@0.0.53` `b575a36`) are closed. Closed items leave this file without reusing their numbers. Steps **6b–10** cover `0.0.2+`.
 
 - **10.** When a unit shows a kernel needs to write a typed array its caller passed in, put the
   output-parameter exemption to the user. U10 showed one need: widening the base straight into the
@@ -29,9 +29,6 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
   inside trusted Study roots; and Study lacks resumable trial groups within a time budget
   (`.orkestrel/debrief.md` D97, D104), alongside optional sequential betting `e`-process early-stop
   hooks (`train` `#20`, Ville `alpha <= 0.05`).
-- **17.** Right ahead of `#30` in Step 6a (`1.0 h`), add a host-load reader to `@orkestrel/test/server`
-  reading CPU busy share and free memory over a measurement, so every speed reading and `#30`
-  release snapshot reads host load from one shared helper (`.claude/rules/quality.md` § Performance).
 - **18.** When a second package streams text from token bytes, or draws from logits, move infer's
   text assembly (`buildCompletion`, `computeStopHoldback`, and `isStop`) or its sampler out of infer,
   after `@orkestrel/codec`. A new package for them is the user's call.
@@ -114,18 +111,6 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
   pacing behind measured inter-token stalls, one `k >= 4` / post-`#32` Varentropy `T = 0` horizon
   re-read (shelved permanently on a second miss), and wider quantization/host coverage read through
   item `#30` after functional milestones ship, on the user's word.
-- **30.** **Opt-in zero-overhead boundary telemetry contract and bottleneck ledger** (Step 6a opening,
-  `3 to 4 h`, after `#17` and paired with `@orkestrel/train` `#21`; `.orkestrel/infer/research/bottlenecks.md`):
-  the user ruled the telemetry name at Step 6a opening: a `metric` event on the existing
-  `@orkestrel/emitter` (`BackboneEventMap.metric` and `BatchEventMap.metric`, each
-  `readonly metric: readonly [name: InferMetricName, value: number]`), emitted only while
-  `emitter.count('metric') > 0` so the off path costs `< 1 ns`, and `trace` stays exclusive to
-  causal attribution in `@orkestrel/train` `traceHead` and `traceSections` (`D110`); add the hook
-  (`BatchScheduler.stats` reuse, zero kernel loops or extra GPU readbacks, concurrent inter-token
-  gap `p50`/`p95`), a
-  `@orkestrel/probe` metric completeness receipt alongside 20-round `interleave.js` latency check, and `studies/collectBottlenecks.ts` committing the initial
-  `0.0.1` 5-run baseline JSON under `studies/bottlenecks/` before other `src` edits so `bottlenecks.md`
-  updates deterministically per release.
 - **31.** **Doeblin–Thorisson Maximal Coupling in `Drafter` / `Backbone.#walk` at `T > 0`** (Step 6b,
   `2 to 3 h`, after `#30`; `.orkestrel/infer/research/math-physics-frontiers.md` `P4`): track the
   rehearsal generator in Step 6b opening, keep greedy `T = 0` bit-identical while coupling

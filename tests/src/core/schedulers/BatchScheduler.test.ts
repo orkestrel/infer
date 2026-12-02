@@ -1,4 +1,4 @@
-import type { AdapterTarget, BatchPage, CacheFormat, InferMetricName } from '@src/core'
+import type { AdapterTarget, BatchPage, CacheFormat, DeltaState, InferMetricName } from '@src/core'
 import {
 	captureError,
 	createHostileValues,
@@ -24,16 +24,23 @@ import {
 	BatchScheduler,
 	computeCachePageBytes,
 	computeCacheRowBytes,
+	computeDeltaSnapshotBytes,
 	computePrefixHash,
 	createAdapter,
 	createBatchScheduler,
 	createKernelForward,
+	decodeDeltaSnapshot,
+	DELTA_SNAPSHOT_MAX,
+	encodeDeltaSnapshot,
 	INFER_METRICS,
 	isBatchPage,
 	isBatchStats,
 	isCacheFormat,
+	isDeltaSnapshot,
 	MemorySource,
 	readCacheRow,
+	readFloatBits,
+	widenHalf,
 	writeCacheRow,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
@@ -629,6 +636,150 @@ describe('BatchScheduler', () => {
 	it('fails planted negative controls when DeltaState is shared mutably or partial-page COW is skipped', async () => {
 		expect(await runPlantedSharedDeltaControl()).toBe(false)
 		expect(await runPlantedSkippedCowControl()).toBe(false)
+	})
+
+	it('encodes resting F16 DeltaSnapshot buffers at half bytes with widenHalf parity and F32 fallback on overflow', () => {
+		expect(DELTA_SNAPSHOT_MAX).toBe(65_504)
+		const stateWindow = Float32Array.of(-0, 0, 1.25, -3.5, 2 ** -15, DELTA_SNAPSHOT_MAX)
+		const stateMatrix = Float32Array.of(0.125, -0.375, 2 ** -24, 15.75)
+		const state: DeltaState = {
+			past: 6,
+			windows: [stateWindow],
+			matrices: [stateMatrix],
+		}
+		const encoded = encodeDeltaSnapshot(state)
+		expect(encoded.format).toBe('F16')
+		expect(isDeltaSnapshot(encoded)).toBe(true)
+		expect(computeDeltaSnapshotBytes(encoded)).toBe(
+			(stateWindow.length + stateMatrix.length) * Uint16Array.BYTES_PER_ELEMENT,
+		)
+		const restoredWindow = new Float32Array(stateWindow.length)
+		const restoredMatrix = new Float32Array(stateMatrix.length)
+		const restored: DeltaState = {
+			past: 0,
+			windows: [restoredWindow],
+			matrices: [restoredMatrix],
+		}
+		decodeDeltaSnapshot(encoded, restored)
+		for (const [listIdx, dst] of restored.windows.entries()) {
+			const encodedBits = encoded.format === 'F16' ? encoded.windows[listIdx] : undefined
+			expect(encodedBits).toBeDefined()
+			for (let idx = 0; idx < dst.length; idx += 1) {
+				expect(readFloatBits(dst[idx] ?? 0)).toBe(readFloatBits(widenHalf(encodedBits?.[idx] ?? 0)))
+			}
+		}
+		const combinedSource = [...stateWindow, ...stateMatrix]
+		const combinedRestored = [...restoredWindow, ...restoredMatrix]
+		const baseNorm = Math.sqrt(combinedSource.reduce((sum, v) => sum + v * v, 0))
+		const errNorm = Math.sqrt(
+			combinedSource.reduce((sum, v, idx) => sum + (v - (combinedRestored[idx] ?? 0)) ** 2, 0),
+		)
+		expect(errNorm / baseNorm).toBeLessThanOrEqual(5e-4)
+
+		for (const extreme of [65_505, -70_000, Number.POSITIVE_INFINITY, Number.NaN]) {
+			const overflowState: DeltaState = {
+				past: 2,
+				windows: [Float32Array.of(0.5, extreme)],
+				matrices: [Float32Array.of(1.5)],
+			}
+			const fallback = encodeDeltaSnapshot(overflowState)
+			expect(fallback.format).toBe('F32')
+			expect(isDeltaSnapshot(fallback)).toBe(true)
+			const fallbackOut: DeltaState = {
+				past: 0,
+				windows: [new Float32Array(2)],
+				matrices: [new Float32Array(1)],
+			}
+			decodeDeltaSnapshot(fallback, fallbackOut)
+			expect(readFloatBits(fallbackOut.windows[0]?.[1] ?? 0)).toBe(readFloatBits(extreme))
+		}
+
+		expect(
+			captureError(() =>
+				decodeDeltaSnapshot(encoded, {
+					past: 0,
+					windows: [new Float32Array(2)],
+					matrices: [new Float32Array(4)],
+				}),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+	})
+
+	it('narrows resting hybrid delta prefix snapshots under F16 and Q8_0 cache modes with exact prefix-hit parity and planted drift control', async () => {
+		const fxF32 = await createBatchSchedulerFixture(HYBRID_BASE, {
+			limit: TINY_HYBRID_LIMIT,
+			slots: 2,
+			block: 4,
+			chunk: 16,
+			cache: 'F32',
+			prefixes: 4,
+		})
+		const fxF16 = await createBatchSchedulerFixture(HYBRID_BASE, {
+			limit: TINY_HYBRID_LIMIT,
+			slots: 2,
+			block: 4,
+			chunk: 16,
+			cache: 'F16',
+			prefixes: 4,
+		})
+		onTestFinished(async () => {
+			await fxF32.destroy()
+			await fxF16.destroy()
+		})
+		const prefix = [1, 2, 3, 4, 5, 6]
+		await fxF32.scheduler.predict(prefix)
+		await fxF16.scheduler.predict(prefix)
+		const statsF32 = fxF32.scheduler.stats()
+		const statsF16 = fxF16.scheduler.stats()
+		expect(statsF16.bytes).toBeLessThan(statsF32.bytes)
+		expect(statsF16.prefixes).toBe(statsF32.prefixes)
+
+		const follow = [...prefix, 7, 8]
+		const tokensF32 = await collectGeneration(fxF32.scheduler.generate(follow, { limit: 4 }))
+		const tokensF16 = await collectGeneration(fxF16.scheduler.generate(follow, { limit: 4 }))
+		expect(fxF16.scheduler.stats().hits).toBe(1)
+		expect(tokensF16).toStrictEqual(tokensF32)
+
+		// Negative control: every-step F16 narrowing drifts past resting single-narrow error.
+		const target = Float32Array.from({ length: 16 }, (_, idx) => (idx - 8) * 0.17 + 0.03)
+		const onceWindow = Float32Array.from(target)
+		const once: DeltaState = {
+			past: 1,
+			windows: [onceWindow],
+			matrices: [Float32Array.from(target)],
+		}
+		const decodedOnceWindow = new Float32Array(16)
+		const decodedOnce: DeltaState = {
+			past: 0,
+			windows: [decodedOnceWindow],
+			matrices: [new Float32Array(16)],
+		}
+		decodeDeltaSnapshot(encodeDeltaSnapshot(once), decodedOnce)
+		const repeatedWindow = Float32Array.from(target)
+		const repeated: DeltaState = {
+			past: 0,
+			windows: [repeatedWindow],
+			matrices: [Float32Array.from(target)],
+		}
+		for (let step = 0; step < 16; step += 1) {
+			for (const arr of repeated.windows) {
+				for (let idx = 0; idx < arr.length; idx += 1) {
+					arr[idx] = Math.fround((arr[idx] ?? 0) * 0.997 + 0.0011)
+				}
+			}
+			decodeDeltaSnapshot(encodeDeltaSnapshot(repeated), repeated)
+			for (let idx = 0; idx < onceWindow.length; idx += 1) {
+				onceWindow[idx] = Math.fround((onceWindow[idx] ?? 0) * 0.997 + 0.0011)
+				decodedOnceWindow[idx] = Math.fround((decodedOnceWindow[idx] ?? 0) * 0.997 + 0.0011)
+			}
+		}
+		const onceErr = Math.max(
+			...Array.from(onceWindow, (v, idx) => Math.abs(v - (decodedOnceWindow[idx] ?? 0))),
+		)
+		const repeatErr = Math.max(
+			...Array.from(onceWindow, (v, idx) => Math.abs(v - (repeatedWindow[idx] ?? 0))),
+		)
+		expect(repeatErr).toBeGreaterThan(onceErr)
 	})
 })
 

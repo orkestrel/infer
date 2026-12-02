@@ -6625,3 +6625,14 @@ export const BATCH_CHUNK = 32
  * ```
  */
 export const BATCH_PREFIXES = 4
+
+/**
+ * Holds the maximum finite magnitude representable in an `'F16'` resting `DeltaSnapshot` before
+ * `encodeDeltaSnapshot` preserves exact `'F32'` arrays instead.
+ *
+ * @example
+ * ```ts
+ * DELTA_SNAPSHOT_MAX // 65504
+ * ```
+ */
+export const DELTA_SNAPSHOT_MAX = 65_504

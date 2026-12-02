@@ -9,6 +9,7 @@ import type {
 	BatchStats,
 	CacheFormat,
 	CacheState,
+	DeltaSnapshot,
 	DeltaState,
 	DrafterInterface,
 	ForwardInterface,
@@ -375,6 +376,36 @@ export function isDeltaState(value: unknown): value is DeltaState {
 		windows: arrayOf(isFloat32Array),
 		matrices: arrayOf(isFloat32Array),
 	})(value)
+}
+
+/**
+ * Checks whether a value is a resting `DeltaSnapshot` record in `'F16'` or `'F32'` format with
+ * matching window and matrix counts per block.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `DeltaSnapshot`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isDeltaSnapshot({ past: 2, format: 'F16', windows: [new Uint16Array(4)], matrices: [new Uint16Array(8)] }) // true
+ * isDeltaSnapshot({ past: -1, format: 'F32', windows: [], matrices: [] }) // false
+ * ```
+ */
+export function isDeltaSnapshot(value: unknown): value is DeltaSnapshot {
+	const f16 = recordOf({
+		past: isNonNegativeInteger,
+		format: literalOf(['F16']),
+		windows: arrayOf((entry): entry is Uint16Array => entry instanceof Uint16Array),
+		matrices: arrayOf((entry): entry is Uint16Array => entry instanceof Uint16Array),
+	})
+	const f32 = recordOf({
+		past: isNonNegativeInteger,
+		format: literalOf(['F32']),
+		windows: arrayOf(isFloat32Array),
+		matrices: arrayOf(isFloat32Array),
+	})
+	if (!f16(value) && !f32(value)) return false
+	return value.windows.length === value.matrices.length
 }
 
 /**

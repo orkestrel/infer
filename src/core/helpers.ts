@@ -42,6 +42,7 @@ import type {
 	ConvolveCommand,
 	DecayCommand,
 	DeltaBlock,
+	DeltaSnapshot,
 	DeltaState,
 	Digest,
 	DrafterLayout,
@@ -179,6 +180,7 @@ import {
 	VISION_PRE_NORM,
 	VISION_THETA,
 	CONVOLUTION_TAPS,
+	DELTA_SNAPSHOT_MAX,
 	DEVICE_REFUSALS,
 	GGUF_ALIGNMENT,
 	GGUF_BIGINT_BOUNDS,
@@ -27157,4 +27159,144 @@ export function computePrefixHash(
 		hashB = ((hashB ^ (byte + 0x9en)) * primeB) & mask
 	}
 	return `${hashA.toString(16).padStart(16, '0')}${hashB.toString(16).padStart(16, '0')}`
+}
+
+/**
+ * Encodes a live single-precision `DeltaState` into a compact resting `DeltaSnapshot`, narrowing to
+ * IEEE-754 binary16 (`'F16'`) unless any value exceeds `DELTA_SNAPSHOT_MAX` or is non-finite, in
+ * which case exact single-precision arrays (`'F32'`) are preserved.
+ *
+ * @param state - The live delta state to snapshot
+ * @returns The encoded resting snapshot
+ *
+ * @example
+ * ```ts
+ * encodeDeltaSnapshot({ past: 1, windows: [Float32Array.of(1, -2)], matrices: [Float32Array.of(0.5)] }).format // 'F16'
+ * ```
+ */
+export function encodeDeltaSnapshot(state: DeltaState): DeltaSnapshot {
+	const maxBits = readFloatBits(DELTA_SNAPSHOT_MAX)
+	const combined = [...state.windows, ...state.matrices]
+	const views = combined.map(
+		(array) => new Uint32Array(array.buffer, array.byteOffset, array.length),
+	)
+	const overflow = views.some((bits) => {
+		for (let index = 0; index < bits.length; index += 1) {
+			if (((bits[index] ?? 0) & 0x7fff_ffff) > maxBits) return true
+		}
+		return false
+	})
+	if (overflow) {
+		return {
+			past: state.past,
+			format: 'F32',
+			windows: state.windows.map((entry) => Float32Array.from(entry)),
+			matrices: state.matrices.map((entry) => Float32Array.from(entry)),
+		}
+	}
+	const split = state.windows.length
+	const encoded = views.map((bits) => {
+		const out = new Uint16Array(bits.length)
+		for (let index = 0; index < bits.length; index += 1) {
+			out[index] = narrowHalf(bits[index] ?? 0)
+		}
+		return out
+	})
+	return {
+		past: state.past,
+		format: 'F16',
+		windows: encoded.slice(0, split),
+		matrices: encoded.slice(split),
+	}
+}
+
+/**
+ * Restores a resting `DeltaSnapshot` (`'F16'` or `'F32'`) into a live single-precision
+ * `DeltaState`, refusing mismatched block or buffer lengths with the `ARGUMENT` code.
+ *
+ * @param snapshot - The resting snapshot to restore
+ * @param target - The destination live `DeltaState` whose buffers are updated in place
+ *
+ * @example
+ * ```ts
+ * const target: DeltaState = { past: 0, windows: [new Float32Array(2)], matrices: [new Float32Array(1)] }
+ * decodeDeltaSnapshot(encodeDeltaSnapshot({ past: 1, windows: [Float32Array.of(1, 2)], matrices: [Float32Array.of(3)] }), target)
+ * ```
+ */
+export function decodeDeltaSnapshot(snapshot: DeltaSnapshot, target: DeltaState): void {
+	const pairs: ReadonlyArray<
+		readonly [
+			source: ReadonlyArray<Uint16Array | Float32Array>,
+			destination: readonly Float32Array[],
+		]
+	> = [
+		[snapshot.windows, target.windows],
+		[snapshot.matrices, target.matrices],
+	]
+	for (const [sourceList, destList] of pairs) {
+		if (sourceList.length !== destList.length) {
+			throw new InferError(
+				`A delta snapshot holds ${snapshot.windows.length} windows and ${snapshot.matrices.length} matrices; the target holds ${target.windows.length} and ${target.matrices.length}.`,
+				{ code: 'ARGUMENT' },
+			)
+		}
+		for (let index = 0; index < sourceList.length; index += 1) {
+			const src = sourceList[index]
+			const dst = destList[index]
+			if (src === undefined || dst === undefined || src.length !== dst.length) {
+				throw new InferError(
+					`Delta snapshot buffer ${index} holds ${src?.length ?? 0} elements; the target buffer holds ${dst?.length ?? 0}.`,
+					{ code: 'ARGUMENT' },
+				)
+			}
+		}
+	}
+	for (const [sourceList, destList] of pairs) {
+		for (let index = 0; index < sourceList.length; index += 1) {
+			const src = sourceList[index]
+			const dst = destList[index]
+			if (src === undefined || dst === undefined) continue
+			if (src instanceof Float32Array) {
+				dst.set(src)
+				continue
+			}
+			const out = new Uint32Array(dst.buffer, dst.byteOffset, dst.length)
+			for (let offset = 0; offset < src.length; offset += 1) {
+				const bits = src[offset] ?? 0
+				const sign = (bits & 0x8000) << 16
+				const exponent = (bits >>> 10) & 0x1f
+				const fraction = bits & 0x03ff
+				if (exponent === 0) {
+					if (fraction === 0) {
+						out[offset] = sign
+					} else {
+						const shift = Math.clz32(fraction) - 21
+						out[offset] = sign | ((113 - shift) << 23) | (((fraction << shift) & 0x03ff) << 13)
+					}
+				} else if (exponent === 31) {
+					out[offset] = sign | 0x7f80_0000 | (fraction === 0 ? 0 : 0x0040_0000 | (fraction << 13))
+				} else {
+					out[offset] = sign | ((exponent + 112) << 23) | (fraction << 13)
+				}
+			}
+		}
+	}
+}
+
+/**
+ * Computes the total buffer byte size held by a resting `DeltaSnapshot`.
+ *
+ * @param snapshot - The resting snapshot to measure
+ * @returns Total payload bytes across every stored window and matrix buffer
+ *
+ * @example
+ * ```ts
+ * computeDeltaSnapshotBytes({ past: 1, format: 'F16', windows: [new Uint16Array(2)], matrices: [new Uint16Array(4)] }) // 12
+ * ```
+ */
+export function computeDeltaSnapshotBytes(snapshot: DeltaSnapshot): number {
+	return [...snapshot.windows, ...snapshot.matrices].reduce(
+		(sum, array) => sum + array.byteLength,
+		0,
+	)
 }

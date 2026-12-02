@@ -1081,6 +1081,37 @@ export interface DeltaState {
 }
 
 /**
+ * Carries a resting hybrid `DeltaState` prefix snapshot stored either narrowed once to IEEE-754
+ * binary16 (`'F16'`) or kept at full single precision (`'F32'` or overflow fallback).
+ *
+ * @example
+ * ```ts
+ * const snapshot: DeltaSnapshot = { past: 4, format: 'F16', windows: [new Uint16Array(4)], matrices: [new Uint16Array(8)] }
+ * ```
+ */
+export type DeltaSnapshot =
+	| {
+			/** Holds the number of cache rows read when the snapshot was taken. */
+			readonly past: number
+			/** Identifies IEEE-754 binary16 encoded resting snapshot storage. */
+			readonly format: 'F16'
+			/** Holds each delta block's binary16 convolution window bits, in layer order. */
+			readonly windows: readonly Uint16Array[]
+			/** Holds each delta block's binary16 value matrix bits, in layer order. */
+			readonly matrices: readonly Uint16Array[]
+	  }
+	| {
+			/** Holds the number of cache rows read when the snapshot was taken. */
+			readonly past: number
+			/** Identifies full single-precision resting snapshot storage. */
+			readonly format: 'F32'
+			/** Holds each delta block's convolution window, in layer order. */
+			readonly windows: readonly Float32Array[]
+			/** Holds each delta block's value matrices, in layer order. */
+			readonly matrices: readonly Float32Array[]
+	  }
+
+/**
  * Locates one layer normalization's gain and bias in a vision encoder's memory, each from byte 0.
  *
  * @remarks
@@ -5936,8 +5967,10 @@ export type BatchEventMap = {
  * `slots` caps concurrent active sequences (default `BATCH_SLOTS`). `block` sets tokens per paged
  * attention KV block (default `BATCH_BLOCK`). `chunk` caps total packed rows `M = B_dec + rows_prefill`
  * per iteration (default `BATCH_CHUNK`). `cache` selects attention KV storage format (`'F32'`,
- * `'F16'`, or `'Q8_0'`; default `'F32'`), while hybrid `DeltaState` always remains `'F32'`.
- * `prefixes` caps LRU `DeltaState` prefix boundary snapshots (default `BATCH_PREFIXES`).
+ * `'F16'`, or `'Q8_0'`; default `'F32'`), keeping live hybrid `#deltaPool` slots strictly `'F32'`
+ * while narrowing resting `'F16'`/`'Q8_0'` prefix snapshots once to `'F16'` with `'F32'` fallback
+ * on out-of-range values. `prefixes` caps LRU `DeltaState` prefix boundary snapshots (default
+ * `BATCH_PREFIXES`).
  *
  * @example
  * ```ts

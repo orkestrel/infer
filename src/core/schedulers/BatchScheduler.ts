@@ -11,6 +11,7 @@ import type {
 	BatchSpan,
 	BatchStats,
 	CacheFormat,
+	DeltaSnapshot,
 	DeltaState,
 	Digest,
 	GenerationOptions,
@@ -44,12 +45,15 @@ import {
 	checkSignal,
 	computeCachePageBytes,
 	computeCacheRowBytes,
+	computeDeltaSnapshotBytes,
 	computeDeltaStateSizes,
 	computeMixers,
 	computePrefixHash,
 	computeRotaryPositions,
 	computeTopK,
 	countSequenceRows,
+	decodeDeltaSnapshot,
+	encodeDeltaSnapshot,
 	matchesCount,
 	matchesOutOfVocabulary,
 	quoteFaultText,
@@ -70,8 +74,9 @@ import { Sampler } from '../samplers/Sampler.js'
  * table and `DeltaState` slot isolated. Attention KV pages store `block` tokens in `'F32'`,
  * `'F16'`, or `'Q8_0'`, allocate on demand, share read-only across prefix-cache hits with
  * reference counting and copy-on-write on partial-page append, and release immediately on EOS,
- * abort, or `destroy`. On hybrid `qwen35` architectures, `DeltaState` slots and prefix snapshots
- * always remain `'F32'` and are never shared mutably across requests.
+ * abort, or `destroy`. On hybrid `qwen35` architectures, live `DeltaState` pool slots remain
+ * strictly `'F32'` and are never shared mutably across requests, while resting prefix snapshots
+ * under `'F16'` or `'Q8_0'` narrow once to `'F16'` (falling back to `'F32'` on overflow).
  *
  * `adapt` places an admission fence, drains active slots of the prior epoch, updates the forward's
  * adapter, and clears the prefix cache whenever `(adapter?.digest, scale)` changes. `destroy`
@@ -115,7 +120,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			readonly rows: number
 			readonly full: boolean
 			readonly pageId: number
-			readonly delta?: DeltaState
+			readonly delta?: DeltaSnapshot
 			readonly order: number
 		}
 	>()
@@ -559,11 +564,14 @@ export class BatchScheduler implements BatchSchedulerInterface {
 	 */
 	stats(): BatchStats {
 		const pageBytes = this.#pages.size * this.#pageBytes
-		const deltaSnapshots = this.#hybrid
-			? Array.from(this.#prefixNodes.values()).filter((node) => node.delta !== undefined).length
+		const snapshotBytes = this.#hybrid
+			? Array.from(this.#prefixNodes.values()).reduce(
+					(sum, node) =>
+						sum + (node.delta === undefined ? 0 : computeDeltaSnapshotBytes(node.delta)),
+					0,
+				)
 			: 0
 		const poolBytes = this.#destroyed ? 0 : this.#slots * this.#deltaBytes
-		const snapshotBytes = deltaSnapshots * this.#deltaBytes
 		return {
 			queued: this.#waiting.length,
 			active: this.#active.size,
@@ -1125,7 +1133,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			readonly hash: string
 			readonly pageId: number
 			readonly depth: number
-			readonly delta?: DeltaState
+			readonly delta?: DeltaSnapshot
 		}> = []
 		const fullBlocks = Math.floor(maxMatch / this.#block)
 		let priorHash = ''
@@ -1250,7 +1258,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		rows: number,
 		full: boolean,
 		pageId: number,
-		delta: DeltaState | undefined,
+		delta: DeltaSnapshot | undefined,
 	): void {
 		this.#retainPage(pageId)
 		this.#prefixOrder += 1
@@ -1467,38 +1475,40 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		for (const matrix of state.matrices) matrix.fill(0)
 	}
 
-	// Deep-copies a cached `DeltaState` snapshot into an exclusive active slot's buffers.
-	#copyDeltaIntoSlot(snapshot: DeltaState, slot: number): void {
+	// Restores a cached resting `DeltaSnapshot` into an exclusive active slot's live `F32` buffers.
+	#copyDeltaIntoSlot(snapshot: DeltaSnapshot, slot: number): void {
 		const target = this.#deltaPool[slot]
 		if (target === undefined) return
-		for (let index = 0; index < this.#deltaCount; index += 1) {
-			const srcW = snapshot.windows[index]
-			const dstW = target.windows[index]
-			if (srcW !== undefined && dstW !== undefined) dstW.set(srcW)
-			const srcM = snapshot.matrices[index]
-			const dstM = target.matrices[index]
-			if (srcM !== undefined && dstM !== undefined) dstM.set(srcM)
-		}
+		decodeDeltaSnapshot(snapshot, target)
 	}
 
-	// Snapshots an active slot's `DeltaState` into fresh independent `Float32Array` buffers.
-	#snapshotDeltaSlot(slot: number, past: number): DeltaState {
+	// Snapshots an active slot's `DeltaState`, narrowing once to `'F16'` (with `'F32'` overflow
+	// fallback) under quantized KV modes while preserving exact `'F32'` under `cache: 'F32'`.
+	#snapshotDeltaSlot(slot: number, past: number): DeltaSnapshot {
 		const source = this.#deltaPool[slot]
-		return {
-			past,
-			windows: Array.from({ length: this.#deltaCount }, (_, index) => {
-				const copy = new Float32Array(this.#deltaWindowSize)
-				const src = source?.windows[index]
-				if (src !== undefined) copy.set(src)
-				return copy
-			}),
-			matrices: Array.from({ length: this.#deltaCount }, (_, index) => {
-				const copy = new Float32Array(this.#deltaMatrixSize)
-				const src = source?.matrices[index]
-				if (src !== undefined) copy.set(src)
-				return copy
-			}),
+		if (this.#cache === 'F32') {
+			return {
+				past,
+				format: 'F32',
+				windows: Array.from({ length: this.#deltaCount }, (_, index) => {
+					const copy = new Float32Array(this.#deltaWindowSize)
+					const src = source?.windows[index]
+					if (src !== undefined) copy.set(src)
+					return copy
+				}),
+				matrices: Array.from({ length: this.#deltaCount }, (_, index) => {
+					const copy = new Float32Array(this.#deltaMatrixSize)
+					const src = source?.matrices[index]
+					if (src !== undefined) copy.set(src)
+					return copy
+				}),
+			}
 		}
+		return encodeDeltaSnapshot({
+			past,
+			windows: source?.windows ?? [],
+			matrices: source?.matrices ?? [],
+		})
 	}
 
 	// Draws one token id safely from logits using the request's sampler or greedy argmax.
