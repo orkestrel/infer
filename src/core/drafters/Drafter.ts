@@ -3,10 +3,12 @@ import type {
 	DrafterInterface,
 	DrafterLayout,
 	DrafterOptions,
+	DraftProposal,
 	ExecutorContext,
 	ExecutorInterface,
 	MatrixLayout,
 	MemoryLayout,
+	SamplerInterface,
 } from '../types.js'
 import { InferError } from '../errors.js'
 import {
@@ -151,6 +153,49 @@ export class Drafter implements DrafterInterface {
 		}
 	}
 
+	/**
+	 * Feeds the target's tokens and states its cache does not hold, then samples `count`
+	 * `DraftProposal` entries through `sampler.distribute` and `sampler.draw` for maximal coupling.
+	 *
+	 * @param tokens - The target's sequence: its prompt, the tokens it drew, and the token it drew last
+	 * @param states - The target's final state at each position of `tokens` but the last
+	 * @param sampler - The sampler supplying distribution normalization and random draws
+	 * @param signal - Cancels the forward; it then rejects with the `ABORT` code
+	 * @returns The proposed token ids paired with their normalized distributions, in order
+	 */
+	async draft(
+		tokens: readonly number[],
+		states: readonly Float32Array[],
+		sampler: SamplerInterface,
+		signal?: AbortSignal,
+	): Promise<readonly DraftProposal[]> {
+		this.#check(signal)
+		this.#admit(tokens, states)
+		const distribute = sampler.distribute?.bind(sampler)
+		const draw = sampler.draw?.bind(sampler)
+		if (distribute === undefined || draw === undefined) {
+			throw new InferError(
+				'Drafting coupled proposals needs a sampler that implements distribute and draw.',
+				{ code: 'UNSUPPORTED' },
+			)
+		}
+		const prior = Array.from(this.#forwards)
+		const forward = this.#runDraft(
+			prior,
+			Array.from(tokens),
+			Array.from(states),
+			distribute,
+			draw,
+			signal,
+		)
+		this.#forwards.add(forward)
+		try {
+			return await forward
+		} finally {
+			this.#forwards.delete(forward)
+		}
+	}
+
 	/** Waits for the forwards in flight, then destroys the executor; a second call does nothing. */
 	async destroy(): Promise<void> {
 		if (this.#destroyed) return
@@ -186,15 +231,11 @@ export class Drafter implements DrafterInterface {
 		)
 	}
 
-	// Waits for every earlier call, feeds the rows the cache does not hold, then drafts.
-	async #propose(
-		prior: ReadonlyArray<Promise<unknown>>,
+	// Prepares the cache prefix for a new sequence of target tokens and states.
+	#prepare(
 		tokens: readonly number[],
 		states: readonly Float32Array[],
-		signal: AbortSignal | undefined,
-	): Promise<readonly number[]> {
-		await Promise.allSettled(prior)
-		this.#check(signal)
+	): readonly [past: number, fed: readonly Float32Array[]] {
 		const cached = this.#cached
 		const given = this.#given
 		// The leading rows fed the same token and the very state array as before; their bytes go unread.
@@ -216,12 +257,64 @@ export class Drafter implements DrafterInterface {
 		this.#states = kept
 		this.#given = states.slice(0, kept.length)
 		const zeros = new Float32Array(this.#context.architecture.dimension)
-		const fed = [zeros, ...states].slice(past)
-		const [token, state] = this.#forward(tokens.slice(past), fed, past)
+		return [past, [zeros, ...states].slice(past)]
+	}
+
+	// Waits for every earlier call, feeds the rows the cache does not hold, then drafts greedy tokens.
+	async #propose(
+		prior: ReadonlyArray<Promise<unknown>>,
+		tokens: readonly number[],
+		states: readonly Float32Array[],
+		signal: AbortSignal | undefined,
+	): Promise<readonly number[]> {
+		await Promise.allSettled(prior)
+		this.#check(signal)
+		const [past, fed] = this.#prepare(tokens, states)
+		const [scores, state] = this.#forwardLogits(tokens.slice(past), fed, past)
+		const token = computeTopK(scores, 1)[0] ?? 0
 		this.#cached = tokens
-		this.#states = [...kept, ...states.slice(kept.length).map((row) => Float32Array.from(row))]
+		this.#states = [
+			...this.#states,
+			...states.slice(this.#states.length).map((row) => Float32Array.from(row)),
+		]
 		this.#given = states
 		return [token, ...(await this.#draft(token, state, tokens.length, this.#count - 1, signal))]
+	}
+
+	// Waits for every earlier call, feeds missing rows, and samples coupled DraftProposals.
+	async #runDraft(
+		prior: ReadonlyArray<Promise<unknown>>,
+		tokens: readonly number[],
+		states: readonly Float32Array[],
+		distribute: NonNullable<SamplerInterface['distribute']>,
+		draw: NonNullable<SamplerInterface['draw']>,
+		signal: AbortSignal | undefined,
+	): Promise<readonly DraftProposal[]> {
+		await Promise.allSettled(prior)
+		this.#check(signal)
+		const [past, fed] = this.#prepare(tokens, states)
+		const [scores, state] = this.#forwardLogits(tokens.slice(past), fed, past)
+		const distribution = distribute(scores, tokens)
+		const token = draw(distribution)
+		this.#cached = tokens
+		this.#states = [
+			...this.#states,
+			...states.slice(this.#states.length).map((row) => Float32Array.from(row)),
+		]
+		this.#given = states
+		return [
+			{ token, distribution },
+			...(await this.#draftCoupled(
+				token,
+				state,
+				[...tokens, token],
+				tokens.length,
+				this.#count - 1,
+				distribute,
+				draw,
+				signal,
+			)),
+		]
 	}
 
 	// Feeds each proposal with the drafter's own state at the next row, `left` more times.
@@ -235,17 +328,50 @@ export class Drafter implements DrafterInterface {
 		if (left === 0) return []
 		await yieldTurn()
 		this.#check(signal)
-		const [next, own] = this.#forward([token], [state], row)
+		const [scores, own] = this.#forwardLogits([token], [state], row)
+		const next = computeTopK(scores, 1)[0] ?? 0
 		return [next, ...(await this.#draft(next, own, row + 1, left - 1, signal))]
 	}
 
+	// Feeds each sampled proposal with the drafter's own state and collects normalized proposals.
+	async #draftCoupled(
+		token: number,
+		state: Float32Array,
+		history: readonly number[],
+		row: number,
+		left: number,
+		distribute: NonNullable<SamplerInterface['distribute']>,
+		draw: NonNullable<SamplerInterface['draw']>,
+		signal: AbortSignal | undefined,
+	): Promise<readonly DraftProposal[]> {
+		if (left === 0) return []
+		await yieldTurn()
+		this.#check(signal)
+		const [scores, own] = this.#forwardLogits([token], [state], row)
+		const distribution = distribute(scores, history)
+		const next = draw(distribution)
+		return [
+			{ token: next, distribution },
+			...(await this.#draftCoupled(
+				next,
+				own,
+				[...history, next],
+				row + 1,
+				left - 1,
+				distribute,
+				draw,
+				signal,
+			)),
+		]
+	}
+
 	// Runs rows `past` onward, each a token with a state, through the joining stage and the block, and
-	// returns the last row's top token and the drafter's own state there.
-	#forward(
+	// returns the last row's logits view and the drafter's own state there.
+	#forwardLogits(
 		tokens: readonly number[],
 		states: readonly Float32Array[],
 		past: number,
-	): readonly [token: number, state: Float32Array] {
+	): readonly [scores: Float32Array, state: Float32Array] {
 		const { dimension, vocabulary, epsilon } = this.#context.architecture
 		const { activations, residual, normed, gated, logits } = this.#layout
 		const weights = this.#weights
@@ -299,9 +425,8 @@ export class Drafter implements DrafterInterface {
 			epsilon,
 		)
 		this.#multiply([weights.embedding], dimension, normed, logits, vocabulary, 1)
-		const scores = view.subarray(activations + logits, activations + logits + vocabulary)
 		return [
-			computeTopK(scores, 1)[0] ?? 0,
+			view.subarray(activations + logits, activations + logits + vocabulary),
 			view.slice(activations + normed, activations + normed + dimension),
 		]
 	}

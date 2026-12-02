@@ -1,5 +1,9 @@
 import {
 	compileSchemaGrammar,
+	computeDraw,
+	computeResidual,
+	computeTotalVariation,
+	coupleProposal,
 	createSampler,
 	createSchemaMask,
 	createTokenizer,
@@ -235,5 +239,105 @@ describe('Sampler', () => {
 			expect(isInferError(error) && error.code).toBe('ARGUMENT')
 			expect(isInferError(error) && Object.keys(error.context ?? {})).toContain(key)
 		}
+	})
+
+	it('exposes temperature, distribute, and draw matching sample bit-for-bit without advancing rng on distribute', () => {
+		const greedy = new Sampler()
+		expect(greedy.temperature).toBe(0)
+		const logits = Float32Array.of(0.5, 2.2, 1.4, -0.3)
+		const greedyDist = greedy.distribute(logits)
+		expect(Array.from(greedyDist.ids)).toStrictEqual([1])
+		expect(Array.from(greedyDist.probabilities)).toStrictEqual([1])
+		expect(greedy.draw(greedyDist)).toBe(1)
+
+		const sampler = new Sampler({ temperature: 0.8, topK: 3, topP: 0.95, seed: 42 })
+		const replica = new Sampler({ temperature: 0.8, topK: 3, topP: 0.95, seed: 42 })
+		expect(sampler.temperature).toBe(0.8)
+		const dist = sampler.distribute(logits)
+		// Calling distribute must not consume RNG draws before sample().
+		expect(sampler.sample(logits)).toBe(replica.sample(logits))
+		expect(dist.probabilities.reduce((sum, p) => sum + p, 0)).toBeCloseTo(1, 12)
+		const emptyDist = captureError(() =>
+			sampler.draw({ ids: new Uint32Array(0), probabilities: new Float64Array(0) }),
+		)
+		expect(isInferError(emptyDist) && emptyDist.code).toBe('ARGUMENT')
+	})
+
+	it('computes maximal-coupling residuals and total variation with exact Monte Carlo marginals over 50,000 draws and broken-residual control', () => {
+		const target = {
+			ids: Uint32Array.of(10, 20, 30, 40, 50),
+			probabilities: Float64Array.of(0.45, 0.3, 0.15, 0.06, 0.04),
+		}
+		const proposal = {
+			ids: Uint32Array.of(10, 20, 30, 40, 50),
+			probabilities: Float64Array.of(0.5, 0.25, 0.12, 0.08, 0.05),
+		}
+		const tvExact = computeTotalVariation(target, proposal)
+		expect(tvExact).toBeCloseTo(0.08, 12)
+		const residual = computeResidual(target, proposal)
+		expect(Array.from(residual.ids)).toStrictEqual([20, 30])
+		expect(residual.probabilities.reduce((sum, p) => sum + p, 0)).toBeCloseTo(1, 12)
+
+		const draws = 50_000
+		const proposalRand = seededRandom(2026_06_31)
+		const coupleRand = seededRandom(9001)
+		const coupledCounts = new Float64Array(target.ids.length)
+		const controlCounts = new Float64Array(target.ids.length)
+		const idToSlot = new Map<number, number>(
+			Array.from(target.ids, (id, index) => [id, index] as const),
+		)
+		const acceptedCount = { value: 0 }
+		for (let i = 0; i < draws; i += 1) {
+			const qIdx = computeDraw(proposal.probabilities, proposalRand())
+			const qToken = proposal.ids[qIdx] ?? 10
+			const [tok, accepted] = coupleProposal(
+				target,
+				{ token: qToken, distribution: proposal },
+				coupleRand,
+			)
+			acceptedCount.value += accepted ? 1 : 0
+			const slot = idToSlot.get(tok) ?? 0
+			coupledCounts[slot] = (coupledCounts[slot] ?? 0) + 1
+			// Broken negative control: draws from raw target instead of residual when rejected.
+			const controlTok = accepted
+				? qToken
+				: (target.ids[computeDraw(target.probabilities, proposalRand())] ?? 10)
+			const cSlot = idToSlot.get(controlTok) ?? 0
+			controlCounts[cSlot] = (controlCounts[cSlot] ?? 0) + 1
+		}
+		const empirical = {
+			ids: target.ids,
+			probabilities: Float64Array.from(coupledCounts, (c) => c / draws),
+		}
+		const control = {
+			ids: target.ids,
+			probabilities: Float64Array.from(controlCounts, (c) => c / draws),
+		}
+		expect(computeTotalVariation(empirical, target)).toBeLessThanOrEqual(0.01)
+		expect(Math.abs(acceptedCount.value / draws - (1 - tvExact))).toBeLessThanOrEqual(0.015)
+		expect(computeTotalVariation(control, target)).toBeGreaterThan(0.01)
+
+		// Disjoint-support fallback and mismatched-length refusals.
+		const disjointTarget = {
+			ids: Uint32Array.of(5, 6),
+			probabilities: Float64Array.of(0.7, 0.3),
+		}
+		const disjointProposal = {
+			token: 99,
+			distribution: { ids: Uint32Array.of(99), probabilities: Float64Array.of(1) },
+		}
+		const [drawnDisjoint, disjointAccepted] = new Sampler({
+			temperature: 0.8,
+			seed: 7,
+		}).couple(disjointTarget, disjointProposal)
+		expect(disjointAccepted).toBe(false)
+		expect([5, 6]).toContain(drawnDisjoint)
+		const badPair = captureError(() =>
+			computeResidual(
+				{ ids: Uint32Array.of(1, 2), probabilities: Float64Array.of(1) },
+				disjointTarget,
+			),
+		)
+		expect(isInferError(badPair) && badPair.code).toBe('ARGUMENT')
 	})
 })

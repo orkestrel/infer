@@ -1,4 +1,4 @@
-import type { AnyFunction, JSONValue } from '@orkestrel/contract'
+import type { AnyFunction, JSONValue, RandomFunction } from '@orkestrel/contract'
 import type {
 	JudgeAnswer,
 	JudgeQuestion,
@@ -43,6 +43,8 @@ import type {
 	DecayCommand,
 	DeltaBlock,
 	DeltaSnapshot,
+	DraftProposal,
+	TokenDistribution,
 	DeltaState,
 	Digest,
 	DrafterLayout,
@@ -27298,5 +27300,162 @@ export function computeDeltaSnapshotBytes(snapshot: DeltaSnapshot): number {
 	return [...snapshot.windows, ...snapshot.matrices].reduce(
 		(sum, array) => sum + array.byteLength,
 		0,
+	)
+}
+
+/**
+ * Computes the normalized positive-excess residual distribution `(p(x) - q(x))_+ / TV(p, q)` used
+ * when Doeblin–Thorisson maximal coupling rejects a draft token, returning an empty distribution
+ * when `p <= q` everywhere.
+ *
+ * @param target - The target `TokenDistribution` `p`
+ * @param proposal - The proposal `TokenDistribution` `q`
+ * @returns The normalized residual `TokenDistribution`
+ *
+ * @example
+ * ```ts
+ * computeResidual({ ids: Uint32Array.of(0, 1), probabilities: Float64Array.of(0.5, 0.5) }, { ids: Uint32Array.of(0, 1), probabilities: Float64Array.of(0.8, 0.2) }).ids // Uint32Array [1]
+ * ```
+ */
+export function computeResidual(
+	target: TokenDistribution,
+	proposal: TokenDistribution,
+): TokenDistribution {
+	if (
+		target.ids.length !== target.probabilities.length ||
+		proposal.ids.length !== proposal.probabilities.length
+	) {
+		throw new InferError('A token distribution needs equal id and probability lengths.', {
+			code: 'ARGUMENT',
+			context: {
+				targetIds: target.ids.length,
+				targetProbabilities: target.probabilities.length,
+				proposalIds: proposal.ids.length,
+				proposalProbabilities: proposal.probabilities.length,
+			},
+		})
+	}
+	const proposalMap = new Map<number, number>()
+	for (let index = 0; index < proposal.ids.length; index += 1) {
+		const id = proposal.ids[index] ?? 0
+		proposalMap.set(id, (proposalMap.get(id) ?? 0) + (proposal.probabilities[index] ?? 0))
+	}
+	const kept: Array<readonly [id: number, weight: number]> = []
+	for (let index = 0; index < target.ids.length; index += 1) {
+		const id = target.ids[index] ?? 0
+		const excess = (target.probabilities[index] ?? 0) - (proposalMap.get(id) ?? 0)
+		if (excess > 0) kept.push([id, excess])
+	}
+	const total = kept.reduce((sum, [, weight]) => sum + weight, 0)
+	if (total <= 0) {
+		return { ids: new Uint32Array(0), probabilities: new Float64Array(0) }
+	}
+	return {
+		ids: Uint32Array.from(kept, ([id]) => id),
+		probabilities: Float64Array.from(kept, ([, weight]) => weight / total),
+	}
+}
+
+/**
+ * Executes one Doeblin–Thorisson maximal-coupling step: accepts `proposal.token` with probability
+ * `min(1, p(x) / q(x))`, or rejects it and draws from `computeResidual(target, proposal.distribution)`.
+ *
+ * @param target - The target `TokenDistribution` `p`
+ * @param proposal - The drafted token `x` paired with its normalized `TokenDistribution` `q`
+ * @param random - Uniform `[0, 1)` PRNG function
+ * @returns The sampled token whose exact marginal equals `target`, and whether the proposal was accepted
+ *
+ * @example
+ * ```ts
+ * coupleProposal({ ids: Uint32Array.of(0, 1), probabilities: Float64Array.of(0.6, 0.4) }, { token: 0, distribution: { ids: Uint32Array.of(0, 1), probabilities: Float64Array.of(0.5, 0.5) } }, () => 0.1) // [0, true]
+ * ```
+ */
+export function coupleProposal(
+	target: TokenDistribution,
+	proposal: DraftProposal,
+	random: RandomFunction,
+): readonly [token: number, accepted: boolean] {
+	if (
+		target.ids.length === 0 ||
+		target.ids.length !== target.probabilities.length ||
+		proposal.distribution.ids.length !== proposal.distribution.probabilities.length
+	) {
+		throw new InferError(
+			'Maximal coupling needs non-empty target and balanced token distributions.',
+			{
+				code: 'ARGUMENT',
+				context: {
+					targetIds: target.ids.length,
+					targetProbabilities: target.probabilities.length,
+					proposalIds: proposal.distribution.ids.length,
+					proposalProbabilities: proposal.distribution.probabilities.length,
+				},
+			},
+		)
+	}
+	const targetMass = target.probabilities.reduce(
+		(sum, weight, index) => (target.ids[index] === proposal.token ? sum + weight : sum),
+		0,
+	)
+	const proposalMass = proposal.distribution.probabilities.reduce(
+		(sum, weight, index) =>
+			proposal.distribution.ids[index] === proposal.token ? sum + weight : sum,
+		0,
+	)
+	const acceptDraw = random()
+	if (proposalMass > 0 && (targetMass >= proposalMass || acceptDraw * proposalMass < targetMass)) {
+		return [proposal.token, true]
+	}
+	const residual = computeResidual(target, proposal.distribution)
+	const pool = residual.ids.length > 0 ? residual : target
+	const drawn = computeDraw(pool.probabilities, random())
+	const fallback = drawn === -1 ? pool.ids.length - 1 : drawn
+	return [pool.ids[fallback] ?? 0, false]
+}
+
+/**
+ * Computes half the L1 total variation distance between two token distributions.
+ *
+ * @param left - First `TokenDistribution`
+ * @param right - Second `TokenDistribution`
+ * @returns Total variation distance in `[0, 1]`
+ *
+ * @example
+ * ```ts
+ * computeTotalVariation({ ids: Uint32Array.of(0, 1), probabilities: Float64Array.of(0.8, 0.2) }, { ids: Uint32Array.of(0, 1), probabilities: Float64Array.of(0.5, 0.5) }) // 0.3
+ * ```
+ */
+export function computeTotalVariation(left: TokenDistribution, right: TokenDistribution): number {
+	if (
+		left.ids.length !== left.probabilities.length ||
+		right.ids.length !== right.probabilities.length
+	) {
+		throw new InferError('A token distribution needs equal id and probability lengths.', {
+			code: 'ARGUMENT',
+			context: {
+				leftIds: left.ids.length,
+				leftProbabilities: left.probabilities.length,
+				rightIds: right.ids.length,
+				rightProbabilities: right.probabilities.length,
+			},
+		})
+	}
+	const leftMap = new Map<number, number>()
+	for (let index = 0; index < left.ids.length; index += 1) {
+		const id = left.ids[index] ?? 0
+		leftMap.set(id, (leftMap.get(id) ?? 0) + (left.probabilities[index] ?? 0))
+	}
+	const rightMap = new Map<number, number>()
+	for (let index = 0; index < right.ids.length; index += 1) {
+		const id = right.ids[index] ?? 0
+		rightMap.set(id, (rightMap.get(id) ?? 0) + (right.probabilities[index] ?? 0))
+	}
+	const ids = new Set<number>([...leftMap.keys(), ...rightMap.keys()])
+	return (
+		0.5 *
+		Array.from(ids).reduce(
+			(sum, id) => sum + Math.abs((leftMap.get(id) ?? 0) - (rightMap.get(id) ?? 0)),
+			0,
+		)
 	)
 }

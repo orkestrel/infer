@@ -1,10 +1,12 @@
 import type { RandomFunction } from '@orkestrel/contract'
 import type {
+	DraftProposal,
 	MaskState,
 	SamplerInterface,
 	SamplerOptions,
 	SchemaMaskInterface,
 	SelectResult,
+	TokenDistribution,
 } from '../types.js'
 import { seededRandom } from '@orkestrel/contract'
 import { PASS_SELECT_LIMIT, PRESENCE_WINDOW } from '../constants.js'
@@ -17,6 +19,7 @@ import {
 	computeSoftmax,
 	computeTopK,
 	computeTopP,
+	coupleProposal,
 	penalizeLogits,
 } from '../helpers.js'
 
@@ -89,6 +92,11 @@ export class Sampler implements SamplerInterface {
 		return this.#seed
 	}
 
+	/** Holds the configured sampling temperature, `0` for greedy sampling. */
+	get temperature(): number {
+		return this.#temperature
+	}
+
 	/**
 	 * Holds the bounded top-k candidate count (`1` for greedy or `topK <= PASS_SELECT_LIMIT`) when
 	 * device-side selection can run without full-vocabulary readback, or `undefined` when recent
@@ -137,6 +145,79 @@ export class Sampler implements SamplerInterface {
 	}
 
 	/**
+	 * Computes the candidate token distribution induced by penalties, bias, optional schema mask,
+	 * top-k, top-p, min-p, and temperature without advancing the RNG stream or schema mask state.
+	 *
+	 * @param logits - The score of each token in the vocabulary, by id
+	 * @param tokens - The token ids the logits follow, whose last `window` penalties read
+	 * @returns The normalized candidate `TokenDistribution`
+	 */
+	distribute(logits: Float32Array, tokens: readonly number[] = []): TokenDistribution {
+		const scores = this.#scores(logits, tokens)
+		if (this.#temperature === 0) {
+			return {
+				ids: Uint32Array.of(computeTopK(scores, 1)[0] ?? 0),
+				probabilities: Float64Array.of(1),
+			}
+		}
+		const order = computeTopK(scores, this.#topK ?? scores.length)
+		const topped = order.subarray(0, computeTopP(scores, order, this.#topP))
+		const kept =
+			this.#minP > 0 ? topped.subarray(0, computeMinP(scores, topped, this.#minP)) : topped
+		const probabilities = computeSoftmax(scores, kept, this.#temperature)
+		return {
+			ids: Uint32Array.from(kept),
+			probabilities,
+		}
+	}
+
+	/**
+	 * Draws one token id from a precomputed `TokenDistribution` using this sampler's RNG stream.
+	 *
+	 * @param distribution - Normalized candidate token distribution
+	 * @returns The drawn token id
+	 */
+	draw(distribution: TokenDistribution): number {
+		if (
+			distribution.ids.length === 0 ||
+			distribution.ids.length !== distribution.probabilities.length
+		) {
+			throw new InferError(
+				'A sampler draws from a non-empty TokenDistribution with equal id and probability lengths.',
+				{
+					code: 'ARGUMENT',
+					context: {
+						ids: distribution.ids.length,
+						probabilities: distribution.probabilities.length,
+					},
+				},
+			)
+		}
+		if (this.#temperature === 0) return distribution.ids[0] ?? 0
+		const index = computeDraw(distribution.probabilities, this.#random())
+		return distribution.ids[index === -1 ? distribution.ids.length - 1 : index] ?? 0
+	}
+
+	/**
+	 * Executes one Doeblin–Thorisson maximal-coupling step between a target distribution and a draft
+	 * proposal, advancing schema mask state when active.
+	 *
+	 * @param target - Normalized target `TokenDistribution` `p`
+	 * @param proposal - Drafted token paired with its normalized `TokenDistribution` `q`
+	 * @returns The sampled token matching `target` marginally, and whether `proposal.token` was accepted
+	 */
+	couple(
+		target: TokenDistribution,
+		proposal: DraftProposal,
+	): readonly [token: number, accepted: boolean] {
+		const [token, accepted] = coupleProposal(target, proposal, this.#random)
+		if (this.#mask !== undefined && this.#state !== undefined) {
+			this.#state = this.#mask.advance(this.#state, token)
+		}
+		return [token, accepted]
+	}
+
+	/**
 	 * Draws one token id from next-token logits.
 	 *
 	 * @remarks
@@ -149,6 +230,14 @@ export class Sampler implements SamplerInterface {
 	 * @returns The drawn token id
 	 */
 	sample(logits: Float32Array, tokens: readonly number[] = []): number {
+		const token = this.draw(this.distribute(logits, tokens))
+		if (this.#mask !== undefined && this.#state !== undefined) {
+			this.#state = this.#mask.advance(this.#state, token)
+		}
+		return token
+	}
+
+	#scores(logits: Float32Array, tokens: readonly number[]): Float32Array {
 		if (logits.length === 0) {
 			throw new InferError('A sampler draws from at least one logit; it received none.', {
 				code: 'ARGUMENT',
@@ -180,23 +269,6 @@ export class Sampler implements SamplerInterface {
 		if (mask !== undefined && state !== undefined) {
 			mask.mask(state, scores)
 		}
-		const order =
-			this.#temperature === 0 ? undefined : computeTopK(scores, this.#topK ?? scores.length)
-		const topped =
-			order === undefined ? undefined : order.subarray(0, computeTopP(scores, order, this.#topP))
-		const kept =
-			topped === undefined
-				? undefined
-				: this.#minP > 0
-					? topped.subarray(0, computeMinP(scores, topped, this.#minP))
-					: topped
-		const token =
-			kept === undefined
-				? (computeTopK(scores, 1)[0] ?? 0)
-				: (kept[computeDraw(computeSoftmax(scores, kept, this.#temperature), this.#random())] ?? 0)
-		if (mask !== undefined && state !== undefined) {
-			this.#state = mask.advance(state, token)
-		}
-		return token
+		return scores
 	}
 }

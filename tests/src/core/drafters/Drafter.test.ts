@@ -1,5 +1,12 @@
 import { requireValue } from '@orkestrel/test'
-import { createBackbone, createDrafter, Drafter, MemorySource, SerialExecutor } from '@src/core'
+import {
+	createBackbone,
+	createDrafter,
+	createSampler,
+	Drafter,
+	MemorySource,
+	SerialExecutor,
+} from '@src/core'
 import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildDrafterStates,
@@ -230,5 +237,57 @@ describe('Drafter', () => {
 		await drafter.destroy()
 		await drafter.destroy()
 		await expect(drafter.propose([1], [])).rejects.toMatchObject({ code: 'DESTROYED' })
+	})
+
+	it('drafts coupled DraftProposals deterministically per seed with cache reuse and lifecycle refusals', async () => {
+		const draftFile = requireValue(held.draft, 'the draft file')
+		const backbone = await createBackbone(new MemorySource(requireValue(held.base, 'the base')), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: TINY_HYBRID_LIMIT,
+		})
+		onTestFinished(() => backbone.destroy())
+		const drafter = await createDrafter(new MemorySource(draftFile), {
+			backbone,
+			executor: new SerialExecutor(),
+			count: 2,
+		})
+		const { dimension } = TINY_HYBRID_ARCHITECTURE
+		const states = buildDrafterStates(TOKENS.length - 1, dimension, 5)
+		const runOne = await drafter.draft(
+			TOKENS,
+			states,
+			createSampler({ temperature: 0.8, topK: 8, seed: 19 }),
+		)
+		const runTwo = await drafter.draft(
+			TOKENS,
+			states,
+			createSampler({ temperature: 0.8, topK: 8, seed: 19 }),
+		)
+		expect(runOne).toHaveLength(2)
+		for (const proposal of runOne) {
+			expect(proposal.distribution.ids.length).toBeGreaterThan(0)
+			expect(proposal.distribution.ids).toContain(proposal.token)
+			expect(proposal.distribution.probabilities.reduce((sum, p) => sum + p, 0)).toBeCloseTo(1, 10)
+		}
+		expect(runOne.map((item) => item.token)).toStrictEqual(runTwo.map((item) => item.token))
+
+		await expect(drafter.draft(TOKENS, states, { seed: 1, sample: () => 0 })).rejects.toMatchObject(
+			{
+				code: 'UNSUPPORTED',
+			},
+		)
+		await expect(
+			drafter.draft(
+				[1],
+				[],
+				createSampler({ temperature: 0.8, seed: 7 }),
+				AbortSignal.abort(new Error('stop')),
+			),
+		).rejects.toMatchObject({ code: 'ABORT' })
+		await drafter.destroy()
+		await expect(
+			drafter.draft([1], [], createSampler({ temperature: 0.8, seed: 7 })),
+		).rejects.toMatchObject({ code: 'DESTROYED' })
 	})
 })

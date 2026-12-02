@@ -3817,6 +3817,22 @@ export interface DrafterInterface {
 		states: readonly Float32Array[],
 		signal?: AbortSignal,
 	): Promise<readonly number[]>
+	/**
+	 * Feeds the target's tokens and states its cache does not hold, then proposes `count`
+	 * candidate tokens together with each step's `TokenDistribution` for maximal coupling.
+	 *
+	 * @param tokens - The target's sequence: its prompt, the tokens it drew, and the token it drew last
+	 * @param states - The target's final state at each position of `tokens` but the last
+	 * @param sampler - The sampler supplying distribution normalization and random draws
+	 * @param signal - Cancels the forward; it then rejects with the `ABORT` code
+	 * @returns The proposed tokens paired with their exact sampling distributions, in order
+	 */
+	draft?(
+		tokens: readonly number[],
+		states: readonly Float32Array[],
+		sampler: SamplerInterface,
+		signal?: AbortSignal,
+	): Promise<readonly DraftProposal[]>
 	/** Releases the executor's threads and the memory. */
 	destroy(): Promise<void>
 }
@@ -3976,6 +3992,38 @@ export interface SamplerOptions {
 }
 
 /**
+ * Holds a normalized candidate sampling distribution over sorted token ids and matching
+ * double-precision probabilities summing to `1`.
+ *
+ * @example
+ * ```ts
+ * const distribution: TokenDistribution = { ids: Uint32Array.of(0, 1), probabilities: Float64Array.of(0.75, 0.25) }
+ * ```
+ */
+export interface TokenDistribution {
+	/** Holds candidate token ids in sampling order. */
+	readonly ids: Uint32Array
+	/** Holds the probability of each id in `ids`, summing to `1` when non-empty. */
+	readonly probabilities: Float64Array
+}
+
+/**
+ * Carries one speculative draft proposal paired with the exact normalized candidate distribution it
+ * was drawn from, enabling exact Doeblin–Thorisson maximal coupling at positive temperatures.
+ *
+ * @example
+ * ```ts
+ * const proposal: DraftProposal = { token: 0, distribution: { ids: Uint32Array.of(0, 1), probabilities: Float64Array.of(0.75, 0.25) } }
+ * ```
+ */
+export interface DraftProposal {
+	/** Holds the proposed token id drawn from `distribution`. */
+	readonly token: number
+	/** Holds the normalized proposal distribution from which `token` was drawn. */
+	readonly distribution: TokenDistribution
+}
+
+/**
  * Draws the next token id from a backbone's next-token logits, repeatably under its seed.
  *
  * @remarks
@@ -3994,6 +4042,8 @@ export interface SamplerOptions {
 export interface SamplerInterface {
 	/** Holds the seed of the draws. */
 	readonly seed: number
+	/** Holds the configured sampling temperature, `0` for greedy sampling. */
+	readonly temperature?: number | undefined
 	/** Holds the bounded top-k candidate count when device-side selection can run, or `undefined` when full logits are required. */
 	readonly limit?: number | undefined
 	/**
@@ -4018,6 +4068,34 @@ export interface SamplerInterface {
 	 * @returns The drawn token id
 	 */
 	select?(candidates: SelectResult): number
+	/**
+	 * Computes the candidate token distribution induced by this sampler's penalties, bias, mask,
+	 * top-k, top-p, min-p, and temperature without advancing the RNG stream.
+	 *
+	 * @param logits - The score of each token in the vocabulary, by id
+	 * @param tokens - Preceding token ids read by recent-token penalties
+	 * @returns The normalized candidate token distribution
+	 */
+	distribute?(logits: Float32Array, tokens?: readonly number[]): TokenDistribution
+	/**
+	 * Draws one token id from a precomputed `TokenDistribution` using this sampler's RNG stream.
+	 *
+	 * @param distribution - Normalized candidate token distribution
+	 * @returns The drawn token id
+	 */
+	draw?(distribution: TokenDistribution): number
+	/**
+	 * Executes one exact Doeblin–Thorisson maximal-coupling step between a target distribution `p`
+	 * and a draft proposal `(x, q)` using this sampler's RNG stream.
+	 *
+	 * @param target - The target model's normalized `TokenDistribution` `p`
+	 * @param proposal - The drafter's `DraftProposal` `{ token, distribution: q }`
+	 * @returns The sampled token matching `p` marginally, and whether the draft token was accepted
+	 */
+	couple?(
+		target: TokenDistribution,
+		proposal: DraftProposal,
+	): readonly [token: number, accepted: boolean]
 }
 
 /**

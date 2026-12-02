@@ -1495,7 +1495,7 @@ describe('Backbone', () => {
 			}
 		})
 
-		it('draws each position with the sampler in turn, so a seeded generation yields the same tokens with and without a drafter', async () => {
+		it('draws each position with the sampler in turn, preserving exact uncoupled parity for scripted and T=0 drafters and deterministic maximal coupling at T > 0', async () => {
 			const draft = requireValue(held.draft, 'the draft file')
 			const backbone = await createBackbone(new MemorySource(HYBRID), {
 				executor: new SerialExecutor(),
@@ -1517,12 +1517,31 @@ describe('Backbone', () => {
 				count: 2,
 			})
 			onTestFinished(() => drafter.destroy())
-			for (const proposer of [scripted, drafter]) {
-				const [drafted] = await collectDrafterGeneration(
-					backbone.generate(prompt, { sampler: createSampler(sampler), drafter: proposer }),
-				)
-				expect(drafted).toStrictEqual(tokens)
-			}
+			const [scriptedTokens] = await collectDrafterGeneration(
+				backbone.generate(prompt, { sampler: createSampler(sampler), drafter: scripted }),
+			)
+			expect(scriptedTokens).toStrictEqual(tokens)
+
+			const [greedyPlain] = await collectDrafterGeneration(backbone.generate(prompt, { limit: 6 }))
+			const [greedyDrafted] = await collectDrafterGeneration(
+				backbone.generate(prompt, { limit: 6, drafter }),
+			)
+			expect(greedyDrafted).toStrictEqual(greedyPlain)
+
+			const [coupledFirst, firstResult] = await collectDrafterGeneration(
+				backbone.generate(prompt, { sampler: createSampler(sampler), drafter }),
+			)
+			const [coupledSecond] = await collectDrafterGeneration(
+				backbone.generate(prompt, { sampler: createSampler(sampler), drafter }),
+			)
+			expect(coupledFirst).toStrictEqual(coupledSecond)
+			expect(firstResult.drafter?.generated ?? 0).toBeGreaterThan(0)
+			expect(
+				coupledFirst.every(
+					(token) =>
+						Number.isInteger(token) && token >= 0 && token < TINY_HYBRID_ARCHITECTURE.vocabulary,
+				),
+			).toBe(true)
 			expect(tokens.length).toBeGreaterThan(4)
 		})
 

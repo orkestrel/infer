@@ -11,6 +11,7 @@ import type {
 	Digest,
 	DrafterInterface,
 	DrafterResult,
+	DraftProposal,
 	ExecutorContext,
 	ExecutorInterface,
 	ForwardInterface,
@@ -678,7 +679,38 @@ export class Backbone implements BackboneInterface {
 		while (sequence.length < end) {
 			const room = Math.min(drafter.count, end - sequence.length - 1)
 			const fits = room > 0 && sequence.length + drafter.count - 1 <= limit
+			const distribute = sampler?.distribute?.bind(sampler)
+			const couple = sampler?.couple?.bind(sampler)
+			const draft = drafter.draft?.bind(drafter)
+			const coupled =
+				sampler !== undefined &&
+				(sampler.temperature ?? 0) > 0 &&
+				distribute !== undefined &&
+				sampler.draw !== undefined &&
+				couple !== undefined &&
+				draft !== undefined
 			const begun = clock !== undefined && fits ? performance.now() : 0
+			if (coupled) {
+				const proposals = fits
+					? (await draft(sequence, states, sampler, signal)).slice(0, room)
+					: []
+				if (clock !== undefined && fits) {
+					this.#emitter.emit('metric', 'draft', performance.now() - begun)
+				}
+				const [samples, rows, accepted] = await this.#stepCoupled(
+					sequence,
+					proposals,
+					sampler,
+					distribute,
+					couple,
+					signal,
+					key,
+				)
+				steps.push({ accepted, generated: proposals.length })
+				const settled = yield* this.#settle(sequence, states, samples, rows, end, signal, clock)
+				if (settled !== undefined) return { reason: settled, drafter: sumDrafterResults(steps) }
+				continue
+			}
 			const proposals = fits ? (await drafter.propose(sequence, states, signal)).slice(0, room) : []
 			if (clock !== undefined && fits) {
 				this.#emitter.emit('metric', 'draft', performance.now() - begun)
@@ -746,6 +778,89 @@ export class Backbone implements BackboneInterface {
 		const [proposal, ...rest] = proposals
 		if (token !== proposal || this.#tokenizer.ends.includes(token)) return [token]
 		return [token, ...this.#walk(later, rest, [...history, token], sampler)]
+	}
+
+	// Checks coupled draft proposals in chunks through #queueRound, accepting or rejecting through
+	// maximal coupling while preserving exact marginal target probabilities.
+	async #stepCoupled(
+		sequence: readonly number[],
+		proposals: readonly DraftProposal[],
+		sampler: SamplerInterface,
+		distribute: NonNullable<SamplerInterface['distribute']>,
+		couple: NonNullable<SamplerInterface['couple']>,
+		signal: AbortSignal | undefined,
+		key: string | undefined,
+	): Promise<
+		readonly [samples: readonly number[], states: readonly Float32Array[], accepted: number]
+	> {
+		const chunk = proposals.slice(0, ROUND_ROWS - 1)
+		const round = await this.#queueRound(
+			[...sequence, ...chunk.map((item) => item.token)],
+			chunk.length + 1,
+			signal,
+			key,
+		)
+		const [samples, accepted] = this.#walkCoupled(
+			round.logits,
+			proposals.slice(0, chunk.length + 1),
+			sequence,
+			sampler,
+			distribute,
+			couple,
+		)
+		const states = round.states.slice(0, samples.length)
+		const last = samples.at(-1) ?? -1
+		const holds =
+			samples.length === chunk.length + 1 &&
+			accepted === chunk.length + 1 &&
+			!this.#tokenizer.ends.includes(last)
+		if (!holds) return [samples, states, accepted]
+		const [more, rows, moreAccepted] = await this.#stepCoupled(
+			[...sequence, ...samples],
+			proposals.slice(chunk.length + 1),
+			sampler,
+			distribute,
+			couple,
+			signal,
+			key,
+		)
+		return [[...samples, ...more], [...states, ...rows], accepted + moreAccepted]
+	}
+
+	// Walks one verified chunk's target logits with Doeblin–Thorisson maximal coupling.
+	#walkCoupled(
+		logits: readonly Float32Array[],
+		proposals: readonly DraftProposal[],
+		history: readonly number[],
+		sampler: SamplerInterface,
+		distribute: NonNullable<SamplerInterface['distribute']>,
+		couple: NonNullable<SamplerInterface['couple']>,
+	): readonly [samples: readonly number[], accepted: number] {
+		const [row, ...later] = logits
+		if (row === undefined) return [[], 0]
+		const [proposal, ...rest] = proposals
+		if (proposal === undefined) {
+			return [[this.#draw(row, history, sampler)], 0]
+		}
+		const target = distribute(row, history)
+		const [token, matched] = couple(target, proposal)
+		const { vocabulary } = this.#context.architecture
+		if (matchesOutOfVocabulary(token, vocabulary)) {
+			throw new InferError(
+				`The sampler drew ${token}, which is no id of the ${vocabulary}-token vocabulary.`,
+				{ code: 'ARGUMENT', context: { token } },
+			)
+		}
+		if (!matched || this.#tokenizer.ends.includes(token)) return [[token], matched ? 1 : 0]
+		const [tail, accepted] = this.#walkCoupled(
+			later,
+			rest,
+			[...history, token],
+			sampler,
+			distribute,
+			couple,
+		)
+		return [[token, ...tail], 1 + accepted]
 	}
 
 	// Yields each draw after the sequence, with the state of the row before it, until an end token,
