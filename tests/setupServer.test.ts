@@ -1,7 +1,8 @@
 import { requireValue, waitForCondition } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
 import { once } from 'node:events'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, writeFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import {
@@ -499,4 +500,35 @@ describe('readProviderMatrix and readQwen35ParserMatrix', () => {
 			QWEN35_PARSER_MATRIX_STATES.length * QWEN35_PARSER_MATRIX_EVENTS.length,
 		)
 	})
+})
+
+describe('bottleneck snapshots', () => {
+	const directory = join(WORKSPACE_ROOT, 'studies', 'bottlenecks')
+
+	it('lists the 0.0.1 snapshot among the release snapshots', () => {
+		expect(readdirSync(directory)).toContain('0.0.1.json')
+	})
+
+	it.for(readdirSync(directory).filter((name) => name.endsWith('.json')))(
+		'reads %s with the FIRST_BAND calibration and five runs per seam',
+		async (name) => {
+			const snapshot = JSON.parse(await readFile(join(directory, name), 'utf8'))
+			expect(snapshot.schema).toBe(1)
+			expect(`${snapshot.version}.json`).toBe(name)
+			expect(snapshot.commit).toMatch(/^[0-9a-f]{40}$/)
+			expect(snapshot.band).toStrictEqual(FIRST_BAND)
+			expect(snapshot.calibration.ratios).toHaveLength(5)
+			expect(
+				snapshot.calibration.ratios.every((ratio: number) => Number.isFinite(ratio) && ratio > 0),
+			).toBe(true)
+			expect(snapshot.calibration.inside).toBe(
+				snapshot.calibration.ratios.every(
+					(ratio: number) => ratio >= FIRST_BAND.low && ratio <= FIRST_BAND.high,
+				),
+			)
+			expect(
+				snapshot.seams.map((seam: { runs: readonly number[] }) => seam.runs.length),
+			).toStrictEqual(snapshot.seams.map(() => 5))
+		},
+	)
 })

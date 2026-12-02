@@ -50,9 +50,9 @@ import {
 	schemaToShape,
 } from '@orkestrel/contract'
 import { requireValue } from '@orkestrel/test'
+import { computeHostBusy, readHostLoad } from '@orkestrel/test/server'
 import { mkdirSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
-import { cpus, freemem, totalmem } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
 	buildStudyAgreementVocabulary,
@@ -116,6 +116,9 @@ import {
 	readStudyQwen35SetRequests,
 	STUDY_QWEN_REPLAY,
 } from './setupStudy.js'
+
+export type { HostLoad } from '@orkestrel/test/server'
+export { computeHostBusy, readHostLoad }
 
 /** Holds the Chromium switch that gives the page the host's high-performance graphics card. */
 export const HARNESS_SWITCH = '--force_high_performance_gpu'
@@ -287,18 +290,6 @@ export interface Spread {
 	readonly median: number
 	readonly low: number
 	readonly high: number
-}
-
-/** Holds a reading of the host's load: each processor's busy and total times, and its memory. */
-export interface HostLoad {
-	/** Holds, per logical processor, the milliseconds it spent busy and in all, since boot. */
-	readonly processors: ReadonlyArray<readonly [busy: number, total: number]>
-	/** Holds the free bytes of memory. */
-	readonly free: number
-	/** Holds the total bytes of memory. */
-	readonly total: number
-	/** Holds this process's resident bytes. */
-	readonly resident: number
 }
 
 /** Holds one timed learn generation: its tokens, when it started, and when each token arrived. */
@@ -674,52 +665,6 @@ export function summarizeRatio(top: readonly number[], bottom: readonly number[]
 		)
 	}
 	return summarizeSpread(top.map((value, index) => value / (bottom[index] ?? Number.NaN)))
-}
-
-/**
- * Reads the host's load: each logical processor's busy and total times, and the memory.
- *
- * @returns The reading
- *
- * @example
- * ```ts
- * readHostLoad().processors.length // 16 on the reference host
- * ```
- */
-export function readHostLoad(): HostLoad {
-	return {
-		processors: cpus().map(({ times }) => {
-			const total = times.user + times.nice + times.sys + times.idle + times.irq
-			return [total - times.idle, total] as const
-		}),
-		free: freemem(),
-		total: totalmem(),
-		resident: process.memoryUsage().rss,
-	}
-}
-
-/**
- * Computes the share of processor time the host spent busy between two load readings.
- *
- * @param before - The earlier reading
- * @param after - The later reading
- * @returns The busy share, from 0 to 1, or `NaN` when no time passed
- *
- * @example
- * ```ts
- * computeHostBusy(before, readHostLoad())
- * ```
- */
-export function computeHostBusy(before: HostLoad, after: HostLoad): number {
-	const busy = after.processors.reduce(
-		(sum, [spent], index) => sum + spent - (before.processors[index]?.[0] ?? spent),
-		0,
-	)
-	const total = after.processors.reduce(
-		(sum, [, all], index) => sum + all - (before.processors[index]?.[1] ?? all),
-		0,
-	)
-	return total > 0 ? busy / total : Number.NaN
 }
 
 /**

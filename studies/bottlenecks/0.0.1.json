@@ -1,0 +1,100 @@
+{
+	"schema": 1,
+	"version": "0.0.1",
+	"commit": "42f55acb41a8c58d6dfa2b230a4a1a79680b228e",
+	"date": "2026-12-02",
+	"host": {
+		"key": "Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz x16 128GiB win32-x64",
+		"node": "v24.22.3"
+	},
+	"band": {
+		"low": 0.8,
+		"high": 1.25
+	},
+	"calibration": {
+		"ratios": [0.9872, 1.1133, 0.9776, 1.0012, 0.8967],
+		"median": 0.9872,
+		"inside": true
+	},
+	"seams": [
+		{
+			"seam": "smollm2.first",
+			"unit": "ms",
+			"source": "boundary",
+			"runs": [127.3545, 119.1272, 111.7723, 114.8898, 111.3905],
+			"median": 114.8898,
+			"low": 111.3905,
+			"high": 127.3545,
+			"spread": 0.139,
+			"busy": 0.3994,
+			"free": 103376719872,
+			"resident": 2524434432
+		},
+		{
+			"seam": "smollm2.decode",
+			"unit": "tok/s",
+			"source": "boundary",
+			"runs": [42.8779, 45.5254, 46.0338, 46.0297, 46.0124],
+			"median": 46.0124,
+			"low": 42.8779,
+			"high": 46.0338,
+			"spread": 0.0686,
+			"busy": 0.3994,
+			"free": 103376719872,
+			"resident": 2524434432
+		},
+		{
+			"seam": "qwen.first",
+			"unit": "ms",
+			"source": "boundary",
+			"runs": [539.9019, 546.1603, 548.4727, 559.3877, 567.0495],
+			"median": 548.4727,
+			"low": 539.9019,
+			"high": 567.0495,
+			"spread": 0.0495,
+			"busy": 0.4714,
+			"free": 103327838208,
+			"resident": 2581999616
+		},
+		{
+			"seam": "qwen.decode",
+			"unit": "tok/s",
+			"source": "boundary",
+			"runs": [19.3493, 19.3515, 19.5802, 19.6306, 18.9666],
+			"median": 19.3515,
+			"low": 18.9666,
+			"high": 19.6306,
+			"spread": 0.0343,
+			"busy": 0.4714,
+			"free": 103327838208,
+			"resident": 2581999616
+		},
+		{
+			"seam": "batch.hits",
+			"unit": "count",
+			"source": "boundary",
+			"runs": [3, 3, 3, 3, 3],
+			"median": 3,
+			"low": 3,
+			"high": 3,
+			"spread": 0,
+			"busy": 0.5699,
+			"free": 103243829248,
+			"resident": 2598842368
+		},
+		{
+			"seam": "batch.bytes",
+			"unit": "bytes",
+			"source": "boundary",
+			"runs": [2949120, 2949120, 2949120, 2949120, 2949120],
+			"median": 2949120,
+			"low": 2949120,
+			"high": 2949120,
+			"spread": 0,
+			"busy": 0.5699,
+			"free": 103243829248,
+			"resident": 2598842368
+		}
+	],
+	"elapsed": 30.7265
+}

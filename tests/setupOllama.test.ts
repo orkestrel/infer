@@ -1,4 +1,9 @@
 import { captureError } from '@orkestrel/test'
+import type { HostLoad } from '@orkestrel/test/server'
+import {
+	computeHostBusy as sharedComputeHostBusy,
+	readHostLoad as sharedReadHostLoad,
+} from '@orkestrel/test/server'
 import { createBackbone, createSerialExecutor, MemorySource } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { buildTinyChatBase } from './setup.js'
@@ -18,6 +23,7 @@ import {
 	readAgreementReplay,
 	readArrivedLines,
 	readHarnessSmoke,
+	readHostLoad,
 	readOllamaGeneration,
 	readPageReply,
 	renderHarnessLabel,
@@ -150,21 +156,38 @@ describe('summarizeRatio', () => {
 })
 
 describe('computeHostBusy', () => {
-	it('reads the busy share of the time between two readings', () => {
-		const before = {
-			processors: [[10, 100] as const, [0, 100] as const],
+	it('reads the busy share of the time between two readings through the shared server helper', () => {
+		const before: HostLoad = {
+			processors: [
+				[10, 100],
+				[0, 100],
+			],
 			free: 1,
 			total: 2,
 			resident: 1,
 		}
-		const after = {
-			processors: [[40, 200] as const, [50, 200] as const],
+		const after: HostLoad = {
+			processors: [
+				[40, 200],
+				[50, 200],
+			],
 			free: 1,
 			total: 2,
 			resident: 1,
 		}
 		expect(computeHostBusy(before, after)).toBe(0.4)
 		expect(computeHostBusy(before, before)).toBeNaN()
+		expect(computeHostBusy).toBe(sharedComputeHostBusy)
+	})
+})
+
+describe('readHostLoad', () => {
+	it('reads one busy and total pair per logical processor through the shared server helper', () => {
+		const load = readHostLoad()
+		expect(readHostLoad).toBe(sharedReadHostLoad)
+		expect(load.processors.length).toBeGreaterThan(0)
+		expect(load.free).toBeGreaterThan(0)
+		expect(load.resident).toBeGreaterThan(0)
 	})
 })
 

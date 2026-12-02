@@ -45,6 +45,28 @@ The table below records verified `0.0.1` throughput, memory, and evaluation wall
 | Memory & storage bandwidth | `2 GiB` GPU / `4 GiB` WASM32 ceiling; VRAM `336–1,800` vs RAM `40–90` vs OPFS `0.5–2.5 GB/s` | Synchronous stall on cold layer reads | `0.22`-residual 1-layer MoE lookahead + Hawkes-`GDSF` eviction (`#21`/`#27`) |
 | Fixed Study / Gate duration | `compressed` `~19 min`, `recording` `~10 min`, `train` `studies` `~32 min`, `calibrate` `160` rows | Fixed-horizon exhaustive sweep without bad-candidate early abort | `@orkestrel/study` `#15` resumable groups + `e`-process early abort (`#20`) |
 
+### Automated Release Snapshots
+
+The table between the following markers renders from `studies/bottlenecks/*.json` through `studies/renderBottlenecks.ts`; each snapshot comes from `studies/collectBottlenecks.ts`. A cell shows the median with its spread, the share of the median between the lowest and highest run.
+
+<!-- bottlenecks:begin -->
+
+Each cell is the median of five runs on the host its snapshot names.
+
+| Seam | Unit | 0.0.1 median (spread) | Busy median | Delta |
+| --- | --- | --- | --- | --- |
+| `smollm2.first` | ms | 114.9 (0.139) | 0.399 | – |
+| `smollm2.decode` | tok/s | 46.0 (0.069) | 0.399 | – |
+| `qwen.first` | ms | 548.5 (0.050) | 0.471 | – |
+| `qwen.decode` | tok/s | 19.4 (0.034) | 0.471 | – |
+| `batch.hits` | count | 3 (0.000) | 0.570 | – |
+| `batch.bytes` | bytes | 2949120 (0.000) | 0.570 | – |
+| `calibration.first` | ratio | 0.987 (0.219) | – | – |
+
+- `0.0.1` on `Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz x16 128GiB win32-x64` at commit `42f55acb` (2026-12-02); calibration inside `FIRST_BAND`.
+
+<!-- bottlenecks:end -->
+
 ## 3. Settled Empirical `KILL`s & Regression Escalation Rule
 
 - **Never re-probe without a domain shift:** Head-wide `U_256` Hadamard KV (crest inflation on i.i.d. Gaussian blocks), Riemannian `ScaledGD` LoRA (`AdamW` already normalizes coordinate scaling), Kahan 2-`BF16` overlay (`F32` exact + `BF16 SR` suffice), and `Muon` on anisotropic `<10M` scratch micro-models (`13.9x` worse loss than `AdamW`).
